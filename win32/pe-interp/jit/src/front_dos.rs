@@ -161,8 +161,7 @@ pub(super) fn refused(i: &Instruction) -> Option<&'static str> {
         _ if stop_of(i).is_some() => return None,
         Maskmovq | Maskmovdqu => return Some("maskmov through a segment"),
         _ if (0..i.op_count()).any(string) => return Some("16-bit string addressing"),
-        Push if i.stack_pointer_increment() == -2 => return None,
-        Pop if i.stack_pointer_increment() == 2 => return None,
+        Push | Pop if short_sreg(i) => return None,
         Pusha | Popa => return None,
         Xlatb if !(i.has_rep_prefix() || i.has_repne_prefix()) => return None,
         _ => {}
@@ -198,6 +197,15 @@ const PUSHAW: [Register; 8] = [
     Register::DI,
 ];
 
+/// A push or pop of a segment register, 2 bytes (the 66h prefix). Of other operands they are a
+/// Windows module's too.
+fn short_sreg(i: &Instruction) -> bool {
+    matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Pop)
+        && i.stack_pointer_increment().abs() == 2
+        && i.op0_kind() == OpKind::Register
+        && i.op0_register().is_segment_register()
+}
+
 /// The addressing size of a memory operand is 16 bits.
 fn short_address(i: &Instruction) -> bool {
     let (b, x) = (i.memory_base(), i.memory_index());
@@ -215,10 +223,6 @@ impl Fe<'_> {
         if let Some(n) = stop_of(i) {
             let (at, func) = (self.c(i.ip32()), self.c(self.f.pc));
             self.call_dos(STOP + n, at, func);
-            return true;
-        }
-        if tcfn::is_rep_bulk(&plain) {
-            self.rep_bulk(i);
             return true;
         }
         if is_string(&plain) {
@@ -300,32 +304,13 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
-            Push if i.stack_pointer_increment() == -2 => {
-                let v = match i.op0_kind() {
-                    OpKind::Register if i.op0_register().is_segment_register() => {
-                        self.get_sreg(i.op0_register())
-                    }
-                    OpKind::Memory => {
-                        let a = self.ea(i);
-                        self.load(2, false, a)
-                    }
-                    _ => self.read(i, 0, 2, None),
-                };
+            Push if short_sreg(i) => {
+                let v = self.get_sreg(i.op0_register());
                 self.push(2, v);
             }
-            Pop if i.stack_pointer_increment() == 2 => {
+            Pop if short_sreg(i) => {
                 let v = self.pop(2);
-                match i.op0_kind() {
-                    OpKind::Memory => {
-                        // Addressed with esp already incremented (Intel SDM vol. 2B POP).
-                        let a = self.ea(i);
-                        self.store(2, a, v);
-                    }
-                    _ if i.op0_register().is_segment_register() => {
-                        self.set_sreg(i.op0_register(), v)
-                    }
-                    _ => self.set_reg(i.op0_register(), v),
-                }
+                self.set_sreg(i.op0_register(), v);
             }
             // pushaw: ax, cx, dx, bx, the sp it started with, bp, si, di (Intel SDM vol. 2B
             // PUSHA/PUSHAD), on esp.
@@ -628,7 +613,8 @@ impl Fe<'_> {
 pub(super) fn poll_loop_heads(f: &Formed, d: &DosForm, r: &mut Region) {
     for bi in 0..f.blocks.len() {
         let pc = f.blocks[bi].pc;
-        if !d.is_due(pc) {
+        // (A rep movs' element loop has its head's pc, which serves before it.)
+        if !d.is_due(pc) || f.blocks[bi].end == End::RepLoop {
             continue;
         }
         let edge = |to: usize, args: [V; NP]| {

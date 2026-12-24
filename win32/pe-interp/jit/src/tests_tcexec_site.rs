@@ -322,7 +322,7 @@ fn tc_site_unknown_version() {
     let r = front::tcfn::lower(&formed).0;
     ir::verify(&r).unwrap();
     llvm::tc_check(&r).unwrap();
-    let ll = llvm::module_tc_target(&[&r], &|_| None, false, false);
+    let ll = llvm::module_tc_target(&[&r], &|_| None, false);
     let Some(m) = load(&ll, &stubs(&Default::default()), "site_unknown", &[CODE]) else {
         return;
     };
@@ -385,7 +385,7 @@ fn tc_calls_a_routine_it_wrote() {
     let r = front::tcfn::lower(&front::tcfn::form_dos(CODE, &refs, false).unwrap()).0;
     ir::verify(&r).unwrap();
     llvm::tc_check(&r).unwrap();
-    let ll = llvm::module_tc_target(&[&r], &|_| None, false, false);
+    let ll = llvm::module_tc_target(&[&r], &|_| None, false);
     assert!(ll.contains("call i32 @tcir_dispatch("), "{ll}");
     let Some(m) = load(&ll, &stubs(&Default::default()), "wrote_routine", &[CODE]) else {
         return;

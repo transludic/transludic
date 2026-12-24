@@ -27,6 +27,12 @@ pub(crate) fn forced(_: &[(u32, FuncFn)], _: u32, _: FuncFn) -> bool {
     false
 }
 
+/// Code with blocks without an entry doesn't compile with such a runtime (interp.rs `dropped`).
+#[inline(always)]
+pub(crate) fn is_dropped_row(_: FuncFn) -> bool {
+    false
+}
+
 pub fn set_enabled(_: bool) {}
 pub fn set_log(_: bool) {}
 pub fn set_heap_code(_: bool) {}
@@ -44,7 +50,7 @@ pub fn thread_exiting() {}
 /// tc IR's trap helper (see interp.rs): without the interpreter, Rust mode's translation gap
 /// at the trap, a failure naming it.
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
-pub(crate) fn trap_step(ctx: &mut Context, pc: u32) -> crate::tcir::TrapGo {
+pub(crate) fn step_at(ctx: &mut Context, pc: u32) -> crate::tcir::TrapGo {
     crate::tcir::TrapGo::Ret(translation_gap(ctx, pc, "a trap (tc IR)"))
 }
 

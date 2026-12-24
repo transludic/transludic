@@ -178,8 +178,10 @@ pub struct Context {
     pub memory: Memory<'static>,
     /// Nothing: the fields after it start at `CPU`'s alignment.
     _cpu_align: [CPU; 0],
-    /// All of an alignment step but `depth`'s four bytes.
+    /// All of an alignment step but the eight bytes of `left` and `depth`.
     _depth_pad: [u8; DEPTH_PAD],
+    /// Compiled code's own (`exit_kind::LEFT_OFF`).
+    pub left: u32,
     /// Translated calls currently nested as host calls. A translated function (or a builtin
     /// reached by dispatch) entered at `interrupt::max_depth()` returns its own address to the
     /// trampoline instead (see tc's gen_wrapper), unwinding the host stack: every frame's state
@@ -200,25 +202,27 @@ pub struct Context {
     /// Set by a builtin that transfers control somewhere other than its return address
     /// (exception dispatch, longjmp); translated code checks it after every builtin call.
     pub redirect: u32,
+    /// Set while a non-local transfer (a return to an unexpected address, or a builtin
+    /// redirect) propagates up through translated frames, so that only the innermost frame
+    /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
+    pub unwinding: bool,
     /// A builtin's address, when dispatch has just refused the call at the depth bound
     /// (`run_builtin`): the trampoline handed that address back must make the call, with the return
     /// address still on the guest stack, and not treat it as a place code returned to
     /// (`Context::resume`, which takes it). 0: none.
     pub refused: u32,
-    /// Set while a non-local transfer (a return to an unexpected address, or a builtin
-    /// redirect) propagates up through translated frames, so that only the innermost frame
-    /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
-    pub unwinding: bool,
     /// 64-bit code's registers (unused by 32-bit code).
     #[cfg(feature = "x64")]
     pub cpu64: Cpu64,
 }
 
-const DEPTH_PAD: usize = std::mem::align_of::<CPU>() - std::mem::size_of::<u32>();
+const DEPTH_PAD: usize = std::mem::align_of::<CPU>() - 2 * std::mem::size_of::<u32>();
 
 const _: () = assert!(
     std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64
         == crate::exit_kind::DEPTH_OFF
+        && std::mem::offset_of!(Context, left) as i64 - std::mem::offset_of!(Context, cpu) as i64
+            == crate::exit_kind::LEFT_OFF
 );
 
 /// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss
@@ -308,22 +312,6 @@ impl Context {
         self.indirect_miss(addr, addr_str)
     }
 
-    /// Where the trampoline goes on after dispatch handed back `pc`. Mostly code that a `ret` or an
-    /// unwind went to: `indirect32`. But at the depth bound it can also be a builtin whose call was
-    /// refused (`refused`), and that call has yet to be made as translated code makes it, through
-    /// dispatch: `run_builtin` pops the return address the caller pushed, tells the builtin its
-    /// caller (`eip_context`) and follows its `redirect`. A raw builtin run as a Cont of its own,
-    /// as `indirect32` would give it, has neither (RaiseException, longjmp, _setjmp). The
-    /// builtins that code does return to (winapi's SEH_AFTER_HANDLER and others) are never
-    /// refused, have no return address on the stack, and stay `indirect32`'s.
-    pub(crate) fn resume(&mut self, pc: u32) -> Cont {
-        let refused = std::mem::take(&mut self.refused);
-        if refused != 0 && refused == pc {
-            return Cont(Context::enter_func, pc);
-        }
-        self.indirect32(pc)
-    }
-
     /// Keep lookup, code validation and diagnostics off cached jumps.
     #[cold]
     #[inline(never)]
@@ -407,8 +395,9 @@ impl Context {
                 .wrapping_add(5)
                 .wrapping_add(self.memory.read::<u32>(pc.wrapping_add(1)));
             match self.find_func(to) {
-                Some(g) => (f, pc) = (g, to),
-                None => break,
+                // A jump to a block without an entry stays in its function's translation.
+                Some(g) if !crate::interp::is_dropped_row(g) => (f, pc) = (g, to),
+                _ => break,
             }
         }
         (f, pc)
@@ -446,7 +435,7 @@ impl Context {
         }
         match target {
             Some(Target::Func(f, entry)) => f(self, entry),
-            Some(Target::Builtin(b)) => self.run_builtin(pc, b),
+            Some(Target::Builtin(b)) => self.run_builtin(b),
             None => self.dispatch_slow(pc),
         }
     }
@@ -468,10 +457,10 @@ impl Context {
         }
         if let Some(b) = self.find_block(pc) {
             self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
-            return self.run_builtin(pc, b);
+            return self.run_builtin(b);
         }
-        // Not cached under the copy's address: the copy is checked against the original once,
-        // and could be replaced later.
+        // Code the program copied from a translated function (code_copy.rs). Not cached under
+        // the copy's address: the copy is compared with the original at every dispatch.
         if let Some(src) = self.copied_code(pc) {
             if let Some((f, entry)) = self.lookup_func(src) {
                 return f(self, entry);
@@ -492,17 +481,39 @@ impl Context {
         );
     }
 
-    /// A builtin (stdcall ContFn) reached by dispatch, at `pc`. It pops a return address and its
+    /// A builtin (stdcall ContFn) reached by dispatch. It pops a return address and its
     /// arguments; run it against a marker return address and hand back the real one.
-    /// Refused at the depth bound like a translated function (tc's gen_wrapper), so a program
-    /// polling through a function pointer, e.g. a COM method, is still interrupted. The trampoline
-    /// then makes the call (`resume`).
+    /// At the depth bound it runs, unlike a translated function: it is a leaf of the guest's
+    /// calls (a callback inside it has a trampoline of its own, below the bound), and going
+    /// back to the trampoline would unwind the caller's compiled frames for it. A pending
+    /// interrupt is served right here, so a program polling through a function pointer, e.g. a
+    /// COM method, is still interrupted: this is a guest call, its state is in the Context.
+    /// So the trampoline never gets a builtin's address to call, only ones that code returns to
+    /// (winapi's SEH_AFTER_HANDLER), which pop nothing: `indirect32` (tests_refused.rs).
     #[inline(never)]
-    fn run_builtin(&mut self, pc: u32, b: ContFn) -> u32 {
+    fn run_builtin(&mut self, b: ContFn) -> u32 {
         if self.depth >= crate::interrupt::max_depth() {
-            self.refused = pc;
-            return pc;
+            return self.run_builtin_at_bound(b);
         }
+        self.run_builtin_now(b)
+    }
+
+    /// `run_builtin` where a translated function would go back to the trampoline.
+    #[cold]
+    #[inline(never)]
+    fn run_builtin_at_bound(&mut self, b: ContFn) -> u32 {
+        crate::interrupt::serve(self);
+        let ret = self.run_builtin_now(b);
+        // The handler may want the next one when the call it came before is over
+        // (interrupt::request_after_return), as Context::enter_func does it.
+        if crate::interrupt::take_after_return() {
+            crate::interrupt::request();
+        }
+        ret
+    }
+
+    #[inline(always)]
+    fn run_builtin_now(&mut self, b: ContFn) -> u32 {
         #[cfg(feature = "x64")]
         if self.cpu.long_mode {
             let ret = self.pop64() as u32;
@@ -549,10 +560,10 @@ impl Context {
             recent: [Context::return_from_x86; 4],
             cont_pc: 0,
             redirect: 0,
-            refused: 0,
             unwinding: false,
             _cpu_align: [],
             _depth_pad: [0; DEPTH_PAD],
+            left: 0,
             depth: 0,
             #[cfg(feature = "x64")]
             cpu64: Default::default(),

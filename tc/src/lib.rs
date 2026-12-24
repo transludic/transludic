@@ -9,6 +9,9 @@ pub mod exe;
 // The JIT's region IR, x86 front end and LLVM back end (win32/pe-interp/jit/src), included rather
 // than depended on (theseus-jit brings wasmtime) for tc IR mode (codegen/tcir.rs). A shared crate
 // replaces these once the JIT lanes settle; the JIT lanes own the files.
+#[path = "../../win32/pe-interp/jit/src/calls.rs"]
+#[allow(dead_code, clippy::all)]
+mod calls;
 #[path = "../../win32/pe-interp/jit/src/front.rs"]
 #[allow(dead_code, clippy::all)]
 mod front;
@@ -23,14 +26,17 @@ mod llvm;
 mod memory;
 pub mod stubreport;
 /// llvm.rs is the JIT's file and calls its test crate's check of each written module
-/// (jit/src/tests_tcgeneric.rs `written`: no x86-only text in the generic variant) under
+/// (jit/src/tests_tcgeneric.rs `written`: no x86-only text in the generic variant; `wasm_loads`:
+/// the text for wasm differs only in its shared words' loads) under
 /// `cfg(test)`. That check runs in the JIT's tests; tc's own tests compile the same line and
 /// need the name.
 #[cfg(test)]
 mod tests_tcgeneric {
     pub(crate) fn written(_native: bool, _ll: &str) {}
+    pub(crate) fn wasm_loads(_ll: &str, _wasm: &str) {}
 }
-pub use codegen::{RUSTFMT, SSE32};
+pub use codegen::func::x87_test_plan;
+pub use codegen::{REGISTER_CALLS, RUSTFMT, SSE32, TARGET, Target};
 
 /// tc --report-indirect (State::report_indirect).
 pub static REPORT_INDIRECT: std::sync::atomic::AtomicBool =
@@ -67,6 +73,11 @@ pub struct WindowsModule {
     pub reloc_pointers: Vec<u32>,
     /// The same, stored outside code (vtables, initializer tables): entry points.
     pub reloc_entries: Vec<u32>,
+    /// Every relocated word whose value is a code address: (address of the word, value),
+    /// sorted. `reloc_pointers` and `reloc_entries` are the values alone; the word's own
+    /// address tells a switch table's entry (a label inside one function, reached by that
+    /// function's own jump) from a pointer that names code from outside it (gather's `taken`).
+    pub reloc_code: Vec<(u32, u32)>,
     /// Exported (name, address) pairs, and (ordinal, address) pairs.
     pub export_names: Vec<(String, u32)>,
     pub export_ordinals: Vec<(u32, u32)>,
@@ -206,6 +217,11 @@ pub struct State {
     /// Indirect call/jump address -> the code address discovery found it reaches (constflow; 0:
     /// an import, through a register loaded from its IAT slot).
     pub resolved_indirect: HashMap<u32, u32>,
+    /// Blocks whose address is written down somewhere as a value (an export, a relocated word
+    /// outside recognised jump tables, an immediate, a scan hit), sorted: what an indirect call
+    /// or jump, a callback or an exception can enter from outside the block's function. See
+    /// gather/taken.rs; function mode's kept-entry lists start from it (codegen/kept.rs).
+    pub taken: Vec<u32>,
     /// Self-modifying code that rewrites instructions, not only their operands (see detect_smc):
     /// the sites, sorted by start.
     pub smc_sites: Vec<SmcSite>,
@@ -252,6 +268,7 @@ impl Default for State {
             layout: None,
             entries: Default::default(),
             resolved_indirect: Default::default(),
+            taken: Default::default(),
             smc_sites: Default::default(),
             smc_observed: Default::default(),
             smc_writable16: Default::default(),
@@ -569,8 +586,9 @@ impl State {
     }
 
     pub fn gather(&mut self, gather: Gather) {
-        let (blocks, report, jump_targets, entries, resolved) = gather.run(self);
+        let (blocks, report, jump_targets, entries, resolved, taken) = gather.run(self);
         self.entries = entries;
+        self.taken = taken;
         self.resolved_indirect = resolved;
         self.blocks = blocks;
         self.report = report;

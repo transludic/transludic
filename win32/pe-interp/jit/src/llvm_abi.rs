@@ -50,10 +50,19 @@ impl Defs {
 /// side exit or implicit state access is a barrier. Start only at the
 /// resolved primary PC, never at one of the alternate dispatch entries.
 pub(super) fn summary(r: &Region) -> Option<Summary> {
-    if r.split || r.blocks.len() > 64 {
-        return None;
+    summary_why(r).ok()
+}
+
+/// `summary`, or what rules it out.
+pub(super) fn summary_why(r: &Region) -> Result<Summary, &'static str> {
+    if r.split {
+        return Err("split function");
     }
-    let entry = r.entries.iter().find(|e| e.0 == r.pc)?.1 as usize;
+    if r.blocks.len() > 64 {
+        return Err("more than 64 blocks");
+    }
+    let entry = r.entries.iter().find(|e| e.0 == r.pc);
+    let entry = entry.ok_or("no primary entry")?.1 as usize;
     let mut incoming = vec![None; r.blocks.len()];
     let mut work = vec![entry];
     incoming[entry] = Some(Defs { may: 0, must: 0 });
@@ -61,7 +70,7 @@ pub(super) fn summary(r: &Region) -> Option<Summary> {
     let mut live = 0;
     while let Some(i) = work.pop() {
         let block = &r.blocks[i];
-        let before = incoming[i]?;
+        let before = incoming[i].ok_or("no state at a block")?;
         let mut read = |v: V| {
             if let Op::Param(k) = block.ops[v as usize] {
                 live |= (1 << k) & !before.must;
@@ -84,10 +93,10 @@ pub(super) fn summary(r: &Region) -> Option<Summary> {
                 | Op::Eqz(_)
                 | Op::Popcnt(_)
                 | Op::Select(..) => {
-                    x87win::inputs(op, &mut read);
+                    inputs(op, &mut read);
                     continue;
                 }
-                _ => return None,
+                _ => return Err(barrier(op)),
             };
             let args = match target {
                 Target::Block(e) if e.poll.is_none() => &e.args,
@@ -95,7 +104,8 @@ pub(super) fn summary(r: &Region) -> Option<Summary> {
                     read(x.pc);
                     &x.state
                 }
-                _ => return None,
+                Target::Block(_) => return Err("loop that polls"),
+                Target::Out(x) => return Err(side_exit(x.kind)),
             };
             let changed = changed_args(block, args);
             for (k, &v) in args.iter().enumerate() {
@@ -119,8 +129,48 @@ pub(super) fn summary(r: &Region) -> Option<Summary> {
             }
         }
     }
-    let Defs { may, must } = returns?;
-    Some(Summary { live, may, must })
+    let Defs { may, must } = returns.ok_or("no return")?;
+    Ok(Summary { live, may, must })
+}
+
+/// What an op that lets other code see the CPU is, for the report (`refusals`).
+fn barrier(op: &Op) -> &'static str {
+    match op {
+        Op::Call(c) if c.cont.is_none() => "call without a continuation",
+        Op::Call(_) => "call",
+        Op::DivError { .. } | Op::Div { .. } => "division",
+        Op::Spin(_) => "loop that may wait",
+        Op::X87(_) => "x87",
+        Op::LoadState(k) | Op::StoreState(k, _) if *k <= S_FLAGS => "register read from the CPU",
+        Op::LoadState(_) | Op::StoreState(..) => "x87 or vector state",
+        Op::RepStr { .. } => "rep movs or stos",
+        _ if op.is_helper() => "runtime helper",
+        _ => "vector or other op",
+    }
+}
+
+fn side_exit(kind: u32) -> &'static str {
+    match kind {
+        EXIT_JUMP | EXIT_NEXT => "jump out of the function",
+        EXIT_TRAP => "trap",
+        EXIT_GUARD => "self-modified code",
+        EXIT_UNWIND => "unwinding exit",
+        _ => "other exit",
+    }
+}
+
+/// What this module and llvm_leaf.rs refuse `r`, for tc's refused.tsv: passing the registers of
+/// a direct call as values, and, in a function without calls, inlining it.
+pub(super) fn refusals(r: &Region) -> Vec<(&'static str, &'static str)> {
+    let mut v = Vec::new();
+    if let Err(why) = summary_why(r).and_then(|s| Signature::new_why(r, s)) {
+        v.push(("direct call", why));
+    }
+    let calls = r.blocks.iter().flat_map(|b| &b.ops);
+    if !calls.clone().any(|op| matches!(op, Op::Call(_))) {
+        v.extend(leaf::refusal(r).map(|why| ("leaf", why)));
+    }
+    v
 }
 
 #[cfg(test)]
@@ -198,14 +248,26 @@ pub(super) struct Signature {
 
 impl Signature {
     pub fn new(r: &Region, s: Summary) -> Option<Self> {
+        Self::new_why(r, s).ok()
+    }
+
+    /// `new`, or what rules it out.
+    pub fn new_why(r: &Region, s: Summary) -> Result<Self, &'static str> {
         // An output set on only some paths must also be available as an
         // input for the paths where it is unchanged. CALL clears flags.
         let inputs = (s.live | (s.may & !s.must) | 1 << 6) & !(1 << P_FLAGS);
         let results = s.may & GPRS;
-        if results == 0 || inputs.count_ones() > 5 || vec_mask(r) != 0 {
-            return None;
+        if results == 0 {
+            return Err("no register result");
         }
-        let entry = r.entries.iter().find(|e| e.0 == r.pc)?.1 as usize;
+        if inputs.count_ones() > 5 {
+            return Err("more than five registers in");
+        }
+        if vec_mask(r) != 0 {
+            return Err("x87 or vector state");
+        }
+        let entry = r.entries.iter().find(|e| e.0 == r.pc);
+        let entry = entry.ok_or("no primary entry")?.1 as usize;
         let mut offsets = vec![None; r.blocks.len()];
         offsets[entry] = Some(0i32);
         let mut todo = vec![entry];
@@ -220,10 +282,10 @@ impl Signature {
                     Target::Block(e) => e.args[6],
                     Target::Out(x) => x.state[6],
                 };
-                let (6, delta) = ranges::displacement(ops, sp)? else {
-                    return None;
+                let Some((6, delta)) = ranges::displacement(ops, sp) else {
+                    return Err("ESP computed");
                 };
-                let end = offsets[i]?.wrapping_add(delta);
+                let end = offsets[i].ok_or("no state at a block")?.wrapping_add(delta);
                 let slot = match t {
                     Target::Block(e) => {
                         if offsets[e.to as usize].is_none() {
@@ -234,21 +296,21 @@ impl Signature {
                     Target::Out(_) => &mut pop,
                 };
                 if *slot.get_or_insert(end) != end {
-                    return None;
+                    return Err("paths leave ESP different");
                 }
             }
         }
         // Do not emit unreachable secondary entries with unproved exits.
         if offsets.contains(&None) {
-            return None;
+            return Err("block the entry doesn't reach");
         }
-        Some(Self {
+        Ok(Self {
             pc: r.pc,
             entry,
             inputs,
             outputs: s.may | 1 << P_FLAGS,
             result: results.trailing_zeros(),
-            pop: pop?,
+            pop: pop.ok_or("no return")?,
             words: [None; 2],
         })
     }
@@ -301,12 +363,9 @@ pub(super) fn signatures(
                 continue;
             }
             let inline = selected.get_or_insert_with(|| {
-                leaf::select(
-                    caller,
-                    &by_pc,
-                    &|p| available(p).then(|| format!("tcc_{p:x}")),
-                    false,
-                )
+                leaf::select(caller, &by_pc, &|p| {
+                    available(p).then(|| format!("tcc_{p:x}"))
+                })
             });
             if !inline.iter().any(|r| r.pc == pc)
                 && let Some(mut sig) = Signature::new(by_pc[&pc], summary)
@@ -399,15 +458,7 @@ impl Lx<'_> {
         self.label(blocked);
         self.commit_masked(&c.exit.state, !(1 << 6));
         self.store_state(param_off(6), &format!("{me}sp"));
-        // An integer block's x87 state is the CPU's already (see call_tc's `send`).
-        if self.x87_live.is_none_or(|mask| mask[self.bi]) {
-            vec_copy(
-                &mut self.body,
-                self.vmask,
-                false,
-                &format!("{}blocked", &me[1..]),
-            );
-        }
+        self.vec_out();
         self.ret_tc(EXIT_UNWIND, &sig.pc.to_string());
         self.label(run);
         self.declare(sig.head(false));
@@ -446,7 +497,7 @@ impl Lx<'_> {
         vals
     }
 
-    /// A redirected return or a resumed x87 window needs the real CPU.
+    /// A redirected return needs the real CPU.
     /// The callee has already published its secondary outputs. Preserved
     /// inputs need writing only if they were pending at the call.
     pub(super) fn flush_call(

@@ -102,9 +102,8 @@ fn check(name: &str, patch: bool, callee: Asm, words: usize, want: impl Fn(u32, 
     ];
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let plan = llvm::Indirect::new(&regions, &[], |_| true);
-    let [caller, callee] = [&regions[0], &regions[1]].map(|r| {
-        llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &plan).0
-    });
+    let [caller, callee] = [&regions[0], &regions[1]]
+        .map(|r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), &plan).0);
     assert!(
         caller.contains("call { i32, i32 } @t_1200_fast("),
         "{caller}"

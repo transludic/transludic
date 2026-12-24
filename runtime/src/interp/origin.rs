@@ -118,8 +118,10 @@ pub(super) fn written_jumps_to_gap(ctx: &Context, prev: &super::Block, pc: u32) 
     // A store into `prev` may have ended it before its jump.
     let inside = pc.wrapping_sub(prev.pc) < prev.bytes.len() as u32;
     let loaded = Some(Origin::Image { changed: None });
+    // A translated block without an entry (`dropped`) isn't one tc missed.
     jumps
         && !inside
+        && ctx.find_func_raw(pc).is_none()
         && of(ctx, prev.pc) != loaded
         && matches!(of(ctx, pc), Some(Origin::Image { .. }))
 }

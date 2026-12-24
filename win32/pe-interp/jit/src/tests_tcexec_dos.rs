@@ -763,7 +763,7 @@ fn tc_dos_system_instructions_stop() {
         let r = front::tcfn::lower(&f).0;
         ir::verify(&r).unwrap();
         llvm::tc_check(&r).unwrap();
-        let ll = llvm::module_tc_target(&[&r], &|_| None, false, false);
+        let ll = llvm::module_tc_target(&[&r], &|_| None, false);
         let tag = format!("dos_stop{n}");
         let Some(m) = load(&ll, &stubs(&Default::default()), &tag, &[CODE]) else {
             return;

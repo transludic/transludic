@@ -826,6 +826,35 @@ fn run_rm_code(ctx: &mut Context, at: u32, target: (u16, u16), frame: Frame) {
     }
 }
 
+/// The selectors `note_code16` reported.
+static CODE16_SEEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A program made `sel` a 16-bit code segment: reported once per selector. Descriptors keep only
+/// their base here, so code run through it would be taken for flat 32-bit code (deusex-web issue
+/// 3073). `access` is a descriptor's byte 5, `flags` its byte 6: S and the type's code bit (bits
+/// 4 and 3), and D (bit 6; Intel SDM vol. 3A 3.4.5, "Segment Descriptors").
+#[cold]
+fn note_code16(sel: u16, base: u32, access: u8, flags: u8) {
+    if access & 0x18 != 0x18 || flags & 0x40 != 0 {
+        return;
+    }
+    let mut seen = CODE16_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.insert(sel) {
+        todo_once(format!(
+            "DPMI: selector {sel:#x} (base {base:#x}) set to 16-bit code: 16-bit \
+             protected-mode code isn't supported"
+        ));
+    }
+}
+
+/// Whether `note_code16` reported `sel`.
+#[cfg(test)]
+pub(super) fn code16_noted(sel: u16) -> bool {
+    let seen = CODE16_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.contains(&sel)
+}
+
 pub fn int31(ctx: &mut Context) {
     let ax = ctx.cpu.regs.get_ax();
     set_cf(ctx, false);
@@ -876,8 +905,15 @@ pub fn int31(ctx: &mut Context) {
             let base = ((ctx.cpu.regs.get_cx() as u32) << 16) | ctx.cpu.regs.get_dx() as u32;
             runtime::dos::set_seg_base(ctx.cpu.regs.get_bx(), base);
         }
-        // Set limit, access rights: nothing checks them.
-        0x0008 | 0x0009 => {}
+        // Set limit: nothing checks it.
+        0x0008 => {}
+        // Set access rights (CL the access byte, CH the byte with D in bit 6): nothing checks
+        // them, but 16-bit code is reported.
+        0x0009 => {
+            let sel = ctx.cpu.regs.get_bx();
+            let [access, flags] = ctx.cpu.regs.get_cx().to_le_bytes();
+            note_code16(sel, runtime::dos::seg_base_of(sel), access, flags);
+        }
         // Create an alias descriptor (same base).
         0x000a => {
             let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_bx());
@@ -905,11 +941,16 @@ pub fn int31(ctx: &mut Context) {
         // Set descriptor from es:edi.
         0x000c => {
             let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
+            // The program's pointer: the descriptor may run past 4 GB, where addresses wrap.
             let m = &ctx.memory;
-            let base = m.read::<u16>(at + 2) as u32
-                | (m.read::<u8>(at + 4) as u32) << 16
-                | (m.read::<u8>(at + 7) as u32) << 24;
-            runtime::dos::set_seg_base(ctx.cpu.regs.get_bx(), base);
+            let base = m.read::<u16>(at.wrapping_add(2)) as u32
+                | (m.read::<u8>(at.wrapping_add(4)) as u32) << 16
+                | (m.read::<u8>(at.wrapping_add(7)) as u32) << 24;
+            let access = m.read::<u8>(at.wrapping_add(5));
+            let flags = m.read::<u8>(at.wrapping_add(6));
+            let sel = ctx.cpu.regs.get_bx();
+            runtime::dos::set_seg_base(sel, base);
+            note_code16(sel, base, access, flags);
         }
         // Allocate conventional memory: bx paragraphs -> ax segment, dx selector.
         0x0100 => {

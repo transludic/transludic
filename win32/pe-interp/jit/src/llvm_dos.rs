@@ -11,9 +11,8 @@ impl Lx<'_> {
                     // runtime's meanwhile. The front end reads the parameters back.
                     self.invalidate_indirect();
                     self.commit_state(state);
-                    self.fcw_note();
-                    let mask = self.vmask;
-                    vec_copy(&mut self.body, mask, false, &format!("{}do", &me[1..]));
+                    self.spill_fpu(&format!("{}do", &me[1..]));
+                    self.vec_out();
                 }
                 let (a, b) = (self.val(*a), self.val(*b));
                 self.declare("declare i32 @tcir_dos(ptr, i32, i32, i32)".into());
@@ -21,15 +20,15 @@ impl Lx<'_> {
                     self.body,
                     "  {me} = call i32 @tcir_dos(ptr %st, i32 {id}, i32 {a}, i32 {b})"
                 );
-                if state.is_some() {
-                    let mask = self.vmask;
-                    vec_copy(&mut self.body, mask, true, &format!("{}di", &me[1..]));
+                if let (Some(_), Some(d)) = (state, self.depth) {
+                    exchange(&mut self.body, d, true, &format!("{}di", &me[1..]));
                 }
             }
             Op::DosDue => {
+                let load = self.shared_load(Shared::MaxDepth);
                 let _ = writeln!(
                     self.body,
-                    "  {me}l = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4
+                    "  {me}l = {load}
   {me}z = icmp eq i32 {me}l, 0
   {me} = zext i1 {me}z to i32"
                 );

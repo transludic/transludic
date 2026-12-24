@@ -501,6 +501,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     runtime::set_divide_error_hook(kernel32::seh_divide_error);
+    runtime::set_illegal_instruction_hook(kernel32::seh_illegal_instruction);
     program::hooks::install_all();
     crate::trace::init(&host::trace_spec());
 
@@ -937,9 +938,16 @@ pub mod test_util {
             }
             cmd.env(k, v);
         }
-        cmd.args([test, "--exact", "--test-threads=1", "--nocapture"])
-            .env("SDL_VIDEODRIVER", "dummy")
-            .env("SDL_AUDIODRIVER", "dummy");
+        // (--include-ignored: the parent may be an ignored test that was asked for.)
+        cmd.args([
+            test,
+            "--exact",
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("SDL_VIDEODRIVER", "dummy")
+        .env("SDL_AUDIODRIVER", "dummy");
         cmd
     }
 

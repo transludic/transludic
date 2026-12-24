@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Result, anyhow, bail};
+mod callflags;
 mod control_flow;
 mod coverage;
 mod dataflow;
@@ -9,6 +10,7 @@ mod fpu;
 mod frame;
 pub(crate) mod func;
 mod guards;
+mod kept;
 mod math;
 mod misc;
 mod mmx;
@@ -24,12 +26,15 @@ mod tcir;
 #[path = "tcir_build.rs"]
 mod tcir_build;
 mod tcir_dos;
+mod tcir_facts;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_addr16;
 #[cfg(test)]
 mod tests_atomics;
+#[cfg(test)]
+mod tests_callflags;
 #[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
@@ -38,6 +43,8 @@ mod tests_dsbase;
 mod tests_farcall;
 #[cfg(test)]
 mod tests_farptr;
+#[cfg(test)]
+mod tests_kept;
 #[cfg(test)]
 mod tests_long;
 #[cfg(test)]
@@ -50,6 +57,8 @@ mod tests_outs16;
 mod tests_plain_locks;
 #[cfg(test)]
 mod tests_realmode;
+#[cfg(test)]
+mod tests_refused;
 #[cfg(test)]
 mod tests_retfw;
 #[cfg(test)]
@@ -67,11 +76,17 @@ mod tests_tcir;
 #[cfg(test)]
 mod tests_tcir_barrier;
 #[cfg(test)]
+mod tests_tcir_bswap;
+#[cfg(test)]
 mod tests_tcir_cache;
+#[cfg(test)]
+mod tests_tcir_chunk;
 #[cfg(test)]
 mod tests_tcir_dos;
 #[cfg(test)]
 mod tests_tcir_dos_error;
+#[cfg(test)]
+mod tests_tcir_extra_llc;
 #[cfg(test)]
 mod tests_tcir_femms;
 #[cfg(test)]
@@ -79,7 +94,15 @@ mod tests_tcir_frame;
 #[cfg(test)]
 mod tests_tcir_overlap;
 #[cfg(test)]
+mod tests_tcir_push16;
+#[cfg(test)]
+mod tests_tcir_pushfw;
+#[cfg(test)]
+mod tests_tcir_smsw;
+#[cfg(test)]
 mod tests_tcir_tables;
+#[cfg(test)]
+mod tests_tcir_whole;
 #[cfg(test)]
 mod tests_waits;
 #[cfg(test)]
@@ -175,6 +198,40 @@ pub fn long_mode() -> bool {
 /// the runtime's x64 feature (tools/translate_program.sh turns it on). Off, 32-bit SSE stays
 /// untranslated and the output is as without the option.
 pub static SSE32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the output is compiled for (tc --target).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// A native target: a function lowered to IR stays one function whatever its size
+    /// (func::MAX_FUNC_BLOCKS).
+    Native,
+    /// A browser's wasm.
+    Wasm,
+}
+
+impl std::str::FromStr for Target {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "native" => Ok(Target::Native),
+            "wasm" => Ok(Target::Wasm),
+            _ => Err(format!("{s}: the targets are native and wasm")),
+        }
+    }
+}
+
+/// tc --register-calls: on x86-64 and wasm a direct call between lowered functions passes the guest's
+/// registers in host registers (jit llvm_body.rs). Else every call has them in the CPU state.
+pub static REGISTER_CALLS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The target tc was given (`target` reads it).
+pub static TARGET: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
+
+/// What the output is compiled for. None: portable, it has to do for every target.
+fn target() -> Option<Target> {
+    TARGET.get().copied()
+}
 
 /// Whether this module's SSE instructions are translated.
 pub fn sse() -> bool {
@@ -831,6 +888,10 @@ pub struct CodeGen<'a> {
     jump_targets: &'a HashMap<u32, Vec<u32>>,
     /// Blocks that must start functions (State::entries).
     entries: &'a [u32],
+    /// Blocks whose address is taken (State::taken) and the indirect jumps discovery resolved:
+    /// for the kept-entry lists (kept.rs).
+    taken: &'a [u32],
+    resolved_indirect: &'a HashMap<u32, u32>,
     trace: bool,
     /// Translate whole functions instead of single blocks (see func.rs).
     functions: bool,
@@ -872,6 +933,17 @@ pub struct CodeGen<'a> {
     /// Function mode: the functions that return with the x87 control word they were called
     /// with (x87cw.rs): no `x87p` refresh after a call to one.
     cw_keeps: std::collections::HashSet<u32>,
+    /// Which blocks stay enterable by address (kept.rs): set before any function is generated.
+    kept: Option<kept::Kept>,
+    /// The IR functions that store the flags they return with (callflags.rs); None: all.
+    returns_flags: Option<callflags::Marks>,
+    /// IR in a Windows image: the functions a direct call hands flags (func::flag_modes'
+    /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
+    /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
+    ir_call_flags: Option<(
+        std::collections::HashSet<u32>,
+        std::collections::HashSet<u32>,
+    )>,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -933,6 +1005,8 @@ impl<'a> CodeGen<'a> {
             blocks: &state.blocks,
             jump_targets: &state.jump_targets,
             entries: &state.entries,
+            taken: &state.taken,
+            resolved_indirect: &state.resolved_indirect,
             trace,
             functions,
             fpu_depth: Default::default(),
@@ -967,6 +1041,9 @@ impl<'a> CodeGen<'a> {
             ebp_frame: Default::default(),
             reg_writes: Default::default(),
             cw_keeps: Default::default(),
+            kept: None,
+            returns_flags: None,
+            ir_call_flags: None,
             call_guards: if functions {
                 guards::load()
             } else {
@@ -1604,6 +1681,64 @@ regs.esp = {stack_pointer:#x};
         Ok(parts)
     }
 
+    /// The module's functions. For a native target, those the IR takes (`sel`: TC_IR's selection)
+    /// aren't split at any size. One the IR refuses goes to rustc, which can't have it whole, so
+    /// it is split as without --target, and its chunks are tried one by one; so is one with a
+    /// TC_IR_SKIP address in it (a chunk's, from a split build). `kept`: TC_KEEP_FUNCS is set,
+    /// and the functions it leaves out go to rustc whatever they are, so all are split as without
+    /// --target. An explicit `limit` (TC_MAX_FUNC_BLOCKS) splits every function above it, large
+    /// switch tables included.
+    fn partition(
+        &self,
+        sel: Option<&tcir::Selection>,
+        target: Option<Target>,
+        kept: bool,
+        limit: Option<usize>,
+    ) -> func::Partition {
+        let whole = target == Some(Target::Native) && !kept && limit.is_none();
+        let mut refused = std::collections::BTreeSet::new();
+        loop {
+            let part = func::partition_selected(
+                self.blocks,
+                self.jump_targets,
+                self.module.entry_point().to_addr(),
+                self.entries,
+                |pc| sel.is_some_and(|s| s.wants(pc)),
+                |f| {
+                    whole
+                        && !refused.contains(&f.entry)
+                        && sel.is_some_and(|s| {
+                            s.wants(f.entry) && !f.blocks.iter().any(|b| s.skip.contains(b))
+                        })
+                },
+                limit,
+            );
+            if !whole {
+                return part;
+            }
+            let large = |f: &&func::Func| f.blocks.len() > func::MAX_FUNC_BLOCKS;
+            let before = refused.len();
+            for f in part.funcs.iter().filter(large) {
+                if !refused.contains(&f.entry) && self.try_ir(f, &part, self.blocks).is_err() {
+                    refused.insert(f.entry);
+                }
+            }
+            if refused.len() == before {
+                log::info!(
+                    "functions over {} blocks: {} whole, {} refused by the IR",
+                    func::MAX_FUNC_BLOCKS,
+                    part.funcs
+                        .iter()
+                        .filter(large)
+                        .filter(|f| !refused.contains(&f.entry))
+                        .count(),
+                    refused.len()
+                );
+                return part;
+            }
+        }
+    }
+
     /// Function mode counterpart of gen_blocks: one Rust function per recovered x86 function.
     fn gen_funcs(&mut self, outdir: &str) -> Result<Vec<String>> {
         if self
@@ -1625,13 +1760,10 @@ regs.esp = {stack_pointer:#x};
                 fold_low: self.fold_low,
             })
         });
-        let part = func::partition_selected(
-            blocks,
-            self.jump_targets,
-            self.module.entry_point().to_addr(),
-            self.entries,
-            |pc| ir_sel.is_some_and(|s| s.wants(pc)),
-            // An explicit limit also applies to large switch tables.
+        let part = self.partition(
+            ir_sel,
+            target(),
+            func::keep_list().is_some(),
             std::env::var("TC_MAX_FUNC_BLOCKS")
                 .ok()
                 .and_then(|v| v.parse().ok()),
@@ -1652,6 +1784,35 @@ regs.esp = {stack_pointer:#x};
         if let Err(e) = func::write_funcs_map(outdir, &part, blocks, &ret_depths) {
             log::warn!("funcs.map: {e}");
         }
+        // Which blocks stay enterable by address (kept.rs): the entry switches and code map rows
+        // of the functions IR mode lowers. Rust mode's functions stay enterable at each block.
+        // Every block stays one where the interpreter can't take a dropped pc: segmented code,
+        // and 64-bit code, which it doesn't run.
+        let kept = if self.module.segment_addressed() || self.module.bitness() == 64 {
+            kept::Kept::every(&part)
+        } else {
+            // Return addresses on native targets too: a call that came back through the
+            // trampoline has unwound every frame above, and each is entered at one.
+            let returns = true;
+            let stops = |ins: &[crate::Instr], k: usize| {
+                ins.get(k)
+                    .is_some_and(|i| crate::front::tcfn::is_trap(&i.iced))
+                    || !matches!(self.smc_emit(ins, k), smc::SiteEmit::None)
+            };
+            kept::Kept::new(
+                &part,
+                blocks,
+                self.taken,
+                self.resolved_indirect,
+                returns,
+                &stops,
+            )
+        };
+        kept.log();
+        if let Err(e) = kept.write(outdir, &part) {
+            log::warn!("kept.map: {e}");
+        }
+        self.kept = Some(kept);
         if self.module.is_flat_dos() {
             let taken: std::collections::HashSet<u32> = match &self.module {
                 Module::Windows(m) => m
@@ -1663,6 +1824,14 @@ regs.esp = {stack_pointer:#x};
                 Module::DOS(_) => Default::default(),
             };
             func::find_flag_readers(&part, blocks, &taken);
+        } else if ir_sel.is_some() && !self.module.is_dos() {
+            // Compiled code hands no flags through a pointer (callflags.rs' scan), so no
+            // address counts as taken.
+            if let flaglive::CallFlags::Readers { entry, ret } =
+                func::flag_modes(&part, blocks, &Default::default())
+            {
+                self.ir_call_flags = Some((entry, ret));
+            }
         }
         // Register masks (regmask.rs); TC_REGMASK=0 for full spills. Not combined with frame
         // lifting or --abi-trust, which have their own spill rules.
@@ -1742,6 +1911,11 @@ regs.esp = {stack_pointer:#x};
                 _ => None,
             };
             if let Some(r) = lowered {
+                if let Some(depths) =
+                    func::ir_depths(f, &part, blocks, &ret_depths, r.blocks.iter().map(|b| b.pc))
+                {
+                    ir.depths.insert(f.entry, depths);
+                }
                 let n = r.blocks.len();
                 let instrs = f
                     .blocks
@@ -1771,12 +1945,38 @@ regs.esp = {stack_pointer:#x};
         }
         self.cur_cold.set(false);
         if ir_sel.is_some() {
-            self.finish_ir(outdir, &ir, &part)?;
+            let exports: &[u32] = match self.module {
+                crate::Module::Windows(m) => &m.exports,
+                crate::Module::DOS(_) => &[],
+            };
+            if !self.module.is_dos() && !self.module.is_flat_dos() {
+                let start = std::time::Instant::now();
+                let marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports)
+                    .map_err(anyhow::Error::msg)?;
+                // A function that returns flags its callers read had them handed at its calls
+                // (front::Formed::need): both analyses must say so.
+                if let Some((entry, ret)) = &self.ir_call_flags {
+                    callflags::check_returners(&marks, entry, ret, &part, blocks)
+                        .map_err(anyhow::Error::msg)?;
+                }
+                log::info!(
+                    "tc IR: {} of {} functions return flags, {} read them at entry ({} ms)",
+                    marks.returned.len(),
+                    ir.regions.len(),
+                    marks.read.len(),
+                    start.elapsed().as_millis()
+                );
+                self.returns_flags = Some(marks);
+            }
+            self.finish_ir(outdir, &ir, &part, target())?;
             // After the reports (ir/unlowered.txt).
             if let Some(e) = refused.error() {
                 bail!("{e}");
             }
             boundaries.push(self.buf.len());
+            if tcir_facts::on() {
+                tcir_facts::dump(outdir, &ir, &part, blocks, &self.mem.bytes, exports)?;
+            }
         } else {
             tcir::clear_ir(outdir);
         }
@@ -1797,6 +1997,8 @@ regs.esp = {stack_pointer:#x};
         }
         if std::env::var_os("TC_DATAFLOW_STATS").is_some() {
             regflow::stats(&part, blocks);
+            let dos = self.module.is_flat_dos();
+            func::refused::write(outdir, &part, blocks, &ret_depths, &ir, dos)?;
         }
         let text = std::mem::replace(&mut self.buf, module_buf);
         let mut parts = self.write_parts(outdir, text, &boundaries, "part", false)?;
@@ -1834,8 +2036,23 @@ regs.esp = {stack_pointer:#x};
             "const FUNCS: [(u32, FuncFn); {}] = [",
             part.owner.len()
         ));
+        // A block that isn't an entry keeps its row (a code address is still told from other
+        // numbers by it), with the interpreter as its function.
+        let lowered: std::collections::HashSet<u32> = ir.lowered.iter().map(|f| f.0).collect();
+        let mut dropped = 0;
         for (addr, owner) in &part.owner {
-            self.line(format!("({addr:#x}, {}),", Self::func_name(*owner)));
+            if lowered.contains(owner) && !self.is_entry(*addr) {
+                dropped += 1;
+                self.line(format!("({addr:#x}, runtime::interp_api::dropped),"));
+            } else {
+                self.line(format!("({addr:#x}, {}),", Self::func_name(*owner)));
+            }
+        }
+        if ir_sel.is_some() {
+            log::info!(
+                "tc IR: {dropped} of {} blocks have no entry",
+                part.owner.len()
+            );
         }
         self.line(
             "];
@@ -1892,6 +2109,11 @@ regs.esp = {stack_pointer:#x};
         Ok(())
     }
 
+    /// Whether the function dispatch has for block `pc` can be entered there.
+    fn is_entry(&self, pc: u32) -> bool {
+        self.kept.as_ref().is_none_or(|k| k.keeps(pc))
+    }
+
     /// tc --layout: `pub mod exports`, the entry points other modules' crates call directly
     /// (guards.rs): `x_<addr>` for every export, and for each target here of another module's
     /// guarded call site. One that isn't translated code here is dispatched.
@@ -1923,7 +2145,9 @@ use runtime::Context;",
         for a in addrs {
             let body = match func::resolve_call(blocks, a) {
                 func::CallTarget::Code(c)
-                    if part.owner.contains_key(&c) && !self.cold.contains(&part.owner[&c]) =>
+                    if part.owner.contains_key(&c)
+                        && !self.cold.contains(&part.owner[&c])
+                        && self.is_entry(c) =>
                 {
                     format!("{}(ctx, {c:#x})", Self::func_name(part.owner[&c]))
                 }

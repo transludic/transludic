@@ -252,7 +252,6 @@ fn run(name: &str, f: Fun, inputs: &[(Shape, Input)], inspect: impl FnOnce(&str)
                 )]
             },
         },
-        false,
         inspect,
     );
 }
@@ -603,7 +602,7 @@ fn the_compare_as_a_called_leaf() {
         let by_pc: HashMap<u32, &ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
         let plan = llvm::Indirect::new(&regions, &[], |_| true);
         let resolve = |pc| Some(format!("tcc_{pc:x}"));
-        let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, false, &plan).0;
+        let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0;
         let (calling, called) = (emit(&regions[0]), emit(&regions[1]));
         // The caller's module has the leaf's body and its vector compare.
         let copy = format!("define internal i64 @t_{LEAF:x}");

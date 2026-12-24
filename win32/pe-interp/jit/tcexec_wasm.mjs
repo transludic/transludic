@@ -229,7 +229,7 @@ function instantiate(load) {
     new DataView(r.memory.buffer).setBigInt64(at(name), r.X.tcx_layout(k), true);
   });
   const state = {};
-  for (const name of ['tcx_parallel', 'tcx_spins', 'tcir_count', 'tcir_x87_pc_force', 'tcx_limit', 'tcx_requests']) state[name] = at(name);
+  for (const name of ['tcx_parallel', 'tcx_spins', 'tcir_count', 'tcx_limit', 'tcx_requests']) state[name] = at(name);
   return { ...r, C, state, st: r.X.tcx_st() >>> 0, mem: r.X.tcx_mem() >>> 0, memLen: r.X.tcx_mem_len() >>> 0 };
 }
 
@@ -240,10 +240,37 @@ const OUT = [
   ['xmm0-7', 124, 128], ['mm0-7', 252, 64], ['data window', 316, 0x200], ['stack window', 828, 0x204],
 ];
 const OUT_LEN = 828 + 0x204;
+const X87_TOP = OUT.find(([n]) => n === 'x87 top')[1];
 const hex = (b) => Buffer.from(b).toString('hex');
 
-/// The fields `got` and `want` differ in; the flags only in `mask`'s bits.
-function diff(got, want, mask) {
+/// The first byte at which `got` and `want` differ, or -1: with `widths` (4, 8 or both, or'd),
+/// not inside a float of such a width that is a NaN in both. The tests' `first_apart`
+/// (tests_tcexec_fns.rs).
+function firstApart(got, want, widths) {
+  const nan = (b, o, w) => Number.isNaN(w === 4 ? b.readFloatLE(o) : b.readDoubleLE(o));
+  bytes: for (let o = 0; o < got.length; ) {
+    if (got[o] === want[o]) {
+      o++;
+      continue;
+    }
+    for (const w of [4, 8]) {
+      if (!(widths & w)) continue;
+      for (let s = Math.max(0, o + 1 - w); s <= o && s + w <= got.length; s++) {
+        if (nan(got, s, w) && nan(want, s, w)) {
+          o = s + w;
+          continue bytes;
+        }
+      }
+    }
+    return o;
+  }
+  return -1;
+}
+
+/// The fields `got` and `want` differ in; the flags only in `mask`'s bits. With `nan` (a record's
+/// widths of the NaNs that count as the same: in registers, in memory) as the tests' `compare`:
+/// the x87 registers in use only, any NaN there for a NaN. Without it, every bit.
+function diff(got, want, mask, nan) {
   if (got.length !== OUT_LEN || want.length !== OUT_LEN) return [`an end of ${got.length} bytes, want ${want.length}`];
   const bad = [];
   for (const [name, at, len] of OUT) {
@@ -252,8 +279,17 @@ function diff(got, want, mask) {
       const [a, b] = [g.readUInt32LE(0), w.readUInt32LE(0)];
       if (((a ^ b) & mask) >>> 0) bad.push(`flags ${a.toString(16)} want ${b.toString(16)}`);
     } else if (!g.equals(w)) {
-      let o = 0;
-      while (g[o] === w[o]) o++;
+      let o;
+      if (nan && name === 'st') {
+        const live = 8 * Math.min(8, want.readUInt32LE(X87_TOP));
+        o = firstApart(g.subarray(live), w.subarray(live), 8);
+        if (o >= 0) o += live;
+      } else if (nan && ['eax..ebp', 'xmm0-7', 'data window', 'stack window'].includes(name)) {
+        o = firstApart(g, w, nan[name.endsWith('window') ? 1 : 0]);
+      } else {
+        o = firstApart(g, w, 0);
+      }
+      if (o < 0) continue;
       const from = Math.floor(o / 4) * 4;
       bad.push(`${name} +${from}: ${hex(g.subarray(from, from + 16))} want ${hex(w.subarray(from, from + 16))}`);
     }
@@ -303,7 +339,6 @@ function startCase(m, c) {
   dv.setUint8(m.state.tcx_parallel, c.parallel);
   dv.setUint32(m.state.tcx_spins, 0, true);
   for (let k = 0; k < 4; k++) dv.setBigUint64(m.state.tcir_count + 8 * k, 0n, true);
-  dv.setUint16(m.state.tcir_x87_pc_force, c.pc_force, true);
   dv.setUint32(m.state.tcx_limit, c.limit, true);
   // The loop barriers' request word, and the loop heads the runner's interpreter has its
   // safepoints at (none: a run without loop barriers).
@@ -373,8 +408,8 @@ const PLATFORM = [
 
 /// How `got` differs from `want`: { other: [fields that aren't x87 registers or memory],
 /// slots: [[where, got's 8 bytes, want's]] } for the x87 registers and the windows' 8-byte
-/// slots.
-function slots(got, want, mask) {
+/// slots, without what `diff` lets pass by `nan`.
+function slots(got, want, mask, nan) {
   const r = { other: [], slots: [] };
   for (const [name, at, len] of OUT) {
     const [g, w] = [got.subarray(at, at + len), want.subarray(at, at + len)];
@@ -383,9 +418,11 @@ function slots(got, want, mask) {
     } else if (g.equals(w)) {
       continue;
     } else if (name === 'st' || name === 'data window' || name === 'stack window') {
-      for (let o = 0; o < len; o += 8) {
+      const live = nan && name === 'st' ? 8 * Math.min(8, want.readUInt32LE(X87_TOP)) : 0;
+      const widths = nan ? (name === 'st' ? 8 : nan[1]) : 0;
+      for (let o = live; o < len; o += 8) {
         const [a, b] = [g.subarray(o, o + 8), w.subarray(o, o + 8)];
-        if (a.equals(b)) continue;
+        if (firstApart(a, b, widths) < 0) continue;
         if (a.length < 8) r.other.push(`${name} +${o}`);
         else r.slots.push([`${name === 'st' ? 'st' : name} +${o}`, a, b]);
       }
@@ -399,8 +436,8 @@ function slots(got, want, mask) {
 /// The PLATFORM entry a run's difference is, or undefined: `ops` is what the runner's
 /// interpreter stepped for the same run (tcx_ops). The entry names every listed instruction
 /// the run stepped: with one it doesn't name, nothing says which made the difference.
-function platformOf(got, want, mask, ops) {
-  const d = slots(got, want, mask);
+function platformOf(got, want, mask, ops, nan) {
+  const d = slots(got, want, mask, nan);
   const did = stepped(ops);
   if (d.other.length || !d.slots.length || !did.length) return undefined;
   const p = PLATFORM.find((e) => did.every((o) => e.ops.includes(o)) && d.slots.every(([, a, b]) => e.slot(a, b)));
@@ -450,14 +487,50 @@ function selfTest() {
   assert.equal(kind([[DATA + 4, one + 1n]], [[DATA + 4, one]], bit('fsin')), undefined);
   assert.equal(kind([[STACK + 0x1f8, one + 1n]], [[STACK + 0x1f8, one]], bit('fsin')), 'libm');
   assert.equal(kind([[STACK + 0x1fc, one + (1n << 32n)]], [[STACK + 0x1fc, one]], bit('fsin')), undefined);
+  // Any NaN for a NaN (a record's `nan`): of the width said, in the fields said, nothing else.
+  const apart = (got, want, nan) => diff(end(got), end(want), 0xffffffff, nan).length;
+  const [snan4, qnan4, inf4] = [0x7f800123n, 0xffc12345n, 0x7f800000n];
+  const XMM = OUT.find(([n]) => n === 'xmm0-7')[1];
+  assert.equal(apart([[XMM, snan]], [[XMM, qnan]], [8, 0]), 0);
+  assert.equal(apart([[XMM, snan]], [[XMM, qnan]], [0, 8]), 1);
+  assert.equal(apart([[XMM, snan]], [[XMM, qnan]], undefined), 1);
+  assert.equal(apart([[XMM, snan4]], [[XMM, qnan4]], [4, 0]), 0);
+  assert.equal(apart([[XMM, snan4]], [[XMM, qnan4]], [8, 0]), 1);
+  assert.equal(apart([[XMM, inf4]], [[XMM, qnan4]], [4, 0]), 1);
+  assert.equal(apart([[DATA + 4, snan]], [[DATA + 4, qnan]], [0, 8]), 0);
+  assert.equal(apart([[DATA + 4, snan]], [[DATA + 4, qnan]], [8, 0]), 1);
+  assert.equal(apart([[DATA + 4, snan], [DATA + 24, 1n]], [[DATA + 4, qnan]], [0, 8]), 1);
+  // The x87's: any NaN, and only the registers in use (top 1: not st's first slot).
+  const top = [X87_TOP, 1n];
+  assert.equal(apart([top, [ST + 8, snan]], [top, [ST + 8, qnan]], [0, 0]), 0);
+  assert.equal(apart([top, [ST, one]], [top], [0, 0]), 0);
+  assert.equal(apart([top, [ST + 8, one]], [top], [0, 0]), 1);
+  // What passes by it doesn't keep a listed difference from being one.
+  assert.equal(platformOf(end([[ST, one + 1n], [ST + 8, snan]]), end([[ST, one], [ST + 8, qnan]]), 0xffffffff, bit('fsin'), [0, 0])?.entry.name, 'libm');
   // Equal ends are no platform difference either (the caller passes them).
   assert.equal(kind([[ST, one]], [[ST, one]], bit('fsin')), undefined);
   // Every entry has its issue, and names only instructions the runner reports.
   for (const e of PLATFORM) assert.ok(e.issue > 0 && e.ops.every((o) => OPS.includes(o)), e.name);
   console.log('tcexec_wasm.mjs: self-test ok');
 }
+
+/// Builtins called at the depth bound and with an interrupt requested, by the runner's runtime
+/// (tcexec-wasm/src/bound.rs; issue 3048), in a runner of its own.
+function boundTest() {
+  const r = newRunner();
+  let n;
+  try {
+    n = r.X.tcx_bound();
+  } catch (e) {
+    console.log(`tcexec_wasm.mjs: a builtin at the depth bound: ${e.message}; ${text(r, r.X.tcx_panic())}`);
+    process.exit(1);
+  }
+  assert.equal(n, 12);
+  console.log(`tcexec_wasm.mjs: builtins at the depth bound ok (${n} cases)`);
+}
 if (opts['self-test']) {
   selfTest();
+  boundTest();
   process.exit(0);
 }
 
@@ -509,8 +582,8 @@ function runCase(m, c) {
     const wantFailure = c.failure ? [c.failure[0], String(c.failure[1])] : null;
     if (JSON.stringify(failure) !== JSON.stringify(wantFailure)) fail.push(`reported ${JSON.stringify(failure)}, want ${JSON.stringify(wantFailure)}`);
     const end = take(m, X.tcx_out(c.failure ? c.failure[1] : 0));
-    fail.push(...diff(end, want, c.mask).map((d) => `at the trap: ${d}`));
-    return { fail, apart: diff(end, host, 0xffffffff), trapped: true };
+    fail.push(...diff(end, want, c.mask, c.nan).map((d) => `at the trap: ${d}`));
+    return { fail, apart: diff(end, host, 0xffffffff, c.nan), trapped: true };
   }
   if (c.trap !== undefined) return { fail: [`returned ${x.toString(16)}, the test's run trapped ("${c.trap}")`] };
   const fail = [];
@@ -539,14 +612,14 @@ function runCase(m, c) {
     }
   }
   const end = take(m, X.tcx_out(pc));
-  const apart = diff(end, host, 0xffffffff);
-  const state = diff(end, want, c.mask);
+  const apart = diff(end, host, 0xffffffff, c.nan);
+  const state = diff(end, want, c.mask, c.nan);
   if (state.length && !fail.length) {
     const own = ownEnd(m, c, kind === EXIT.GAP || kind === EXIT.GUARD ? pc : null);
     if (own === null) return { fail: [...state, "this build's interpreter doesn't finish the run"], trapped: true };
     const ops = X.tcx_ops(0);
-    const same = !diff(end, own, c.mask).length;
-    const platform = same ? platformOf(end, want, c.mask, ops) : undefined;
+    const same = !diff(end, own, c.mask, c.nan).length;
+    const platform = same ? platformOf(end, want, c.mask, ops, c.nan) : undefined;
     if (platform) return { fail, platform: { ...platform, ops: stepped(ops) }, apart };
     state.push(`(this build's interpreter ${same ? 'ends the same way' : 'ends another way'}; of PLATFORM's instructions it stepped ${stepped(ops).join(', ') || 'none'}: not a difference PLATFORM lists)`);
   }

@@ -107,7 +107,6 @@ fn pseudo_handle_is_not_another_thread() {
         || {
             let mut ctx = thread_context();
             let other = lock().objects.add(Object::thread(9, true));
-            super::thread::SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(ResumeThread(&mut ctx, crate::HANDLE::from_raw(PSEUDO)), 0);
             assert_eq!(ResumeThread(&mut ctx, other), 1);
         },
