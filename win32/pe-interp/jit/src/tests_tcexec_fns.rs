@@ -643,8 +643,9 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
     ]
 }
 
-/// TCX_REGISTERS=1: `check` runs every case in the form that calls with the registers in host
-/// registers (llvm_body.rs). The caller's text checks are of the other form and aren't made.
+/// TCX_REGISTERS=1: every check runs its cases in the form that calls with the registers in host
+/// registers (llvm_body.rs), here and as wasm. The caller's text checks are of the other form
+/// and aren't made.
 fn registers() -> bool {
     std::env::var("TCX_REGISTERS").is_ok_and(|v| v == "1")
 }
@@ -1110,7 +1111,57 @@ pub(crate) fn check_addressed(
     addresses: llvm::Addresses,
     inspect: impl FnOnce(&mut String),
 ) -> bool {
-    let cases = cases.as_ref();
+    let form = Form {
+        native_sse,
+        addresses,
+        registers: registers(),
+        reads_flags: None,
+    };
+    check_form(name, cases.as_ref(), runs, hooks, form, inspect)
+}
+
+/// The cases as functions of one program, the registers of their calls in host registers: one
+/// calls another by its address (number n is at `CODE + n * SPAN`: none has `Fun::callees`), and
+/// those at `reads` read the flags they are entered with. The same is repeated as wasm
+/// (tests_tcwasm.rs).
+pub(crate) fn check_bodies(
+    name: &str,
+    cases: &[Fun],
+    reads: &[u32],
+    runs: usize,
+    hooks: &Hooks,
+) -> bool {
+    assert!(cases.iter().all(|f| f.callees.is_empty()), "{name}");
+    let form = Form {
+        native_sse: true,
+        addresses: llvm::Addresses::Wrapping,
+        registers: true,
+        reads_flags: Some(&reads.iter().copied().collect()),
+    };
+    check_form(name, cases, runs, hooks, form, |_| {})
+}
+
+/// How a check's cases are compiled.
+#[derive(Clone, Copy)]
+struct Form<'a> {
+    /// With x86-64's own instructions (llvm::module_tc_target).
+    native_sse: bool,
+    addresses: llvm::Addresses,
+    /// With the registers of calls in host registers (llvm_body.rs), as the functions of a
+    /// Windows program are for x86-64 and wasm32; else through the CPU state.
+    registers: bool,
+    /// With `registers`: the cases that read the flags they are entered with; None: each may.
+    reads_flags: Option<&'a BTreeSet<u32>>,
+}
+
+fn check_form(
+    name: &str,
+    cases: &[Fun],
+    runs: usize,
+    hooks: &Hooks,
+    form: Form,
+    inspect: impl FnOnce(&mut String),
+) -> bool {
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(
         CPU::default(),
@@ -1298,20 +1349,34 @@ pub(crate) fn check_addressed(
         entries.push(at);
         regions.push(r);
     }
+    let Form {
+        native_sse,
+        addresses,
+        registers,
+        reads_flags,
+    } = form;
+    // A call or jump from one case to another goes to its body.
+    if registers {
+        callees.extend(&entries);
+    }
     let known = callees.clone();
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
     let plain: Vec<u8> = refs.iter().map(|r| plain_fp(r)).collect();
-    let registers = registers();
     let module = |sse| llvm::module_tc_addressed(&refs, &resolve, sse, Some(&depths), addresses);
+    let bodies = |row| llvm::module_tc_registers(&refs, &resolve, row, Some(&depths), reads_flags);
     let mut ll = if registers {
-        llvm::module_tc_registers(&refs, &resolve, &crate::calls::X86_64, Some(&depths))
+        bodies(&crate::calls::X86_64)
     } else {
         module(native_sse)
     };
-    // What wasm32 and aarch64 compile for these functions: the generic module.
-    if native_sse && !registers {
-        let generic = module(false);
+    // What wasm32 compiles for these functions, and without `registers` aarch64 too.
+    let generic = if registers {
+        Some(bodies(&crate::calls::WASM32))
+    } else {
+        native_sse.then(|| module(false))
+    };
+    if let Some(generic) = generic {
         crate::tests_tcgeneric::check_generic(name, &generic);
         crate::tests_tcwasm::instead(generic);
     }
@@ -1492,6 +1557,7 @@ pub(crate) fn check_addressed(
                 (None, (ir::EXIT_UNWIND, pc)) if registers => (ir::EXIT_JUMP, pc),
                 (None, left) => left,
             };
+            let exit = runtime::exit_kind::pack(kind, pc);
             let pc = match kind {
                 ir::EXIT_RET => pc,
                 ir::EXIT_NEXT | ir::EXIT_JUMP if f.leaves => {
@@ -1588,7 +1654,7 @@ pub(crate) fn check_addressed(
                 f.name,
                 bad.join("; ")
             );
-            wasm.end(x, called, (&c, &i), ARITH, (stored, STEPS.get()));
+            wasm.end(exit, called, (&c, &i), ARITH, (stored, STEPS.get()));
         }
         assert!(!f.leaves || left > 0, "{}: no run left mid-way", f.name);
         if let Some((_, n)) = &f.site {

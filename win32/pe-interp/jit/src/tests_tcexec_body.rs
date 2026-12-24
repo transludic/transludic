@@ -88,7 +88,7 @@ pub(crate) fn link_predicted(
             plan.bodies = facts;
             if let Some(marks) = returns_flags {
                 plan.return_flags(marks.iter().copied().collect());
-                plan.reads_flags = Some(BTreeSet::new());
+                plan.read_flags(BTreeSet::new());
             }
             if !predict.is_empty() {
                 // bind_profile keeps the calls whose target isn't a constant.

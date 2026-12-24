@@ -596,7 +596,13 @@ fn rewritten_site_in_ir() {
 #[test]
 fn a_step_or_an_unlowered_version_stays_in_ir() {
     use crate::ir::{EXIT_TRAP, Op, Target};
-    let steps = |s: &mut State| s.ir_steps = Some(super::tcir_steps::Steps::default());
+    // `state`'s module is a flat DOS one, which has no steps: a Windows one here.
+    let steps = |s: &mut State| {
+        if let Module::Windows(m) = &mut s.module {
+            m.flat_dos = false;
+        }
+        s.ir_steps = Some(super::tcir_steps::Steps::default());
+    };
     let traps = |r: &crate::ir::Region| {
         let ops = r.blocks.iter().flat_map(|b| &b.ops);
         ops.filter_map(|op| match op {

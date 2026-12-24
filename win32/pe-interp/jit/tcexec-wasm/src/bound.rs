@@ -152,11 +152,10 @@ static BLOCKS: [(u32, ContFn); 4] = [
     (RETURN_FROM_X86_ADDR32, marker),
 ];
 
-/// Every case: a panic for a wrong one, else how many there were.
-pub fn cases() -> u32 {
+/// Every case, in `memory` (64 KiB or more): a panic for a wrong one, else how many there were.
+pub fn cases(memory: Memory<'static>) -> u32 {
     interrupt::set_handler(handler);
     interrupt::set_max_depth(BOUND);
-    let memory = Memory::leak_new(0x1_0000);
     let mut ctx = Context::new(
         CPU::default(),
         0,

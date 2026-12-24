@@ -6,7 +6,9 @@ use crate::ir::S_FLAGS;
 use crate::tests_exec::Asm;
 use crate::tests_tcexec_body::{Linked, at, link_regions, none};
 use crate::tests_tcexec_chunks::{blocks_of, lower};
-use crate::tests_tcexec_fns::{CODE, DATA, DONE, assemble, b, install_leaf};
+use crate::tests_tcexec_fns::{
+    CODE, DATA, DONE, Hooks, assemble, b, check_bodies, fun, install_leaf,
+};
 use iced_x86::Mnemonic::{Cld, Std};
 use iced_x86::code_asm::*;
 use runtime::{CPU, Context, Memory};
@@ -17,8 +19,9 @@ const POINTER: u32 = DATA + 0x40;
 
 /// Function k of `funs` at `at(k)`, those with a number as two parts, the first of so many
 /// blocks, and `rust` more that stayed in Rust mode, with tc's marks: every part returns its
-/// flags, those that write the direction flag are known, and no function reads the flags it is
-/// entered with. The parts' texts are where the function would be, in order.
+/// flags (and function 0, whose flags are compared at the end), those that write the direction
+/// flag are known, and no function reads the flags it is entered with. The parts' texts are
+/// where the function would be, in order.
 fn link(name: &str, funs: Vec<(Asm, Option<usize>)>, rust: Vec<Asm>) -> Option<Linked> {
     let mut ctx = Context::new(
         CPU::default(),
@@ -56,8 +59,9 @@ fn link(name: &str, funs: Vec<(Asm, Option<usize>)>, rust: Vec<Asm>) -> Option<L
     }
     let owner = |pc| owner.get(&pc).copied().unwrap_or(pc);
     link_regions(name, ctx, &regions, &callees, owner, |plan| {
+        parts.insert(CODE);
         plan.return_flags(&parts | &direction);
-        plan.reads_flags = Some(BTreeSet::new());
+        plan.read_flags(BTreeSet::new());
         plan.direction = direction;
     })
 }
@@ -102,7 +106,7 @@ fn parts_get_the_flags_they_are_entered_with() {
 /// Part one ends with the direction flag set, and that is in the state when the second starts,
 /// clears it and calls: a function in Rust mode through a pointer, and one that makes such a
 /// call itself, by a call and by a jump. Code the runtime runs must find the flag clear, and
-/// only the function that clears it pays for that.
+/// the last function, which never writes it, pays nothing for that.
 #[test]
 fn the_direction_flag_is_clear_at_calls() {
     let _serial = crate::tests_exec::serial();
@@ -138,7 +142,55 @@ fn the_direction_flag_is_clear_at_calls() {
     let Some(mut l) = link("direction_at_calls", funs, vec![copies]) else {
         return;
     };
-    assert_eq!(CODE, at(0));
-    assert_eq!(stores(&l.text[0]) + stores(&l.text[3]), 0, "{:?}", l.text);
+    assert!(stores(&l.text[2]) != 0, "{}", l.text[2]);
+    assert_eq!(stores(&l.text[3]), 0, "{}", l.text[3]);
     l.run(DONE, |ctx| ctx.memory.write::<u32>(POINTER, at(3)));
+}
+
+/// A function that reads the flags it is entered with gets its caller's: by a call, from every
+/// level of a recursion and by a jump. Here, and as wasm (tcexec_wasm.sh with this test's name).
+#[test]
+fn a_body_gets_the_flags_it_reads() {
+    let calls = b(|a| {
+        a.cmp(ecx, 3)?;
+        a.call(at(1) as u64)?;
+        a.mov(dword_ptr(edi), eax)?;
+        a.ret()
+    });
+    let borrow = b(|a| {
+        a.sbb(eax, eax)?;
+        a.ret()
+    });
+    let starts = b(|a| {
+        a.mov(eax, 3)?;
+        a.cmp(ecx, 3)?;
+        a.call(at(3) as u64)?;
+        a.mov(dword_ptr(edi), edx)?;
+        a.ret()
+    });
+    let recurses = b(|a| {
+        let mut done = a.create_label();
+        a.adc(edx, 0x10)?;
+        a.and(eax, 3)?;
+        a.jz(done)?;
+        a.sub(eax, 1)?;
+        a.cmp(eax, 2)?;
+        a.call(at(3) as u64)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let jumps = b(|a| {
+        a.cmp(ecx, 3)?;
+        a.jmp(at(1) as u64)
+    });
+    let cases = [
+        ("a call", calls),
+        ("the borrow it is entered with", borrow),
+        ("a recursion from outside", starts),
+        ("a recursion", recurses),
+        ("a jump", jumps),
+    ];
+    let cases = cases.map(|(name, body)| fun(name, body, Vec::new()));
+    let reads = [at(1), at(3)];
+    check_bodies("flags_into_bodies", &cases, &reads, 16, &Hooks::none());
 }

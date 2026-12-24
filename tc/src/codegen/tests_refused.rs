@@ -12,6 +12,8 @@
 
 #[path = "tests_refused_chunk.rs"]
 mod chunk;
+#[path = "tests_refused_flags.rs"]
+mod flags;
 #[path = "tests_refused_steps.rs"]
 mod steps;
 #[path = "../../../win32/pe-interp/jit/src/tests_child.rs"]
@@ -104,14 +106,19 @@ fn program(cases: Vec<Case>) -> Program {
 }
 
 fn translate(p: &Program, out: &Path) -> anyhow::Result<()> {
-    translate_with(p, out, None)
+    translate_with(p, out, None, true)
 }
 
-/// `steps`: the instructions left to an interpreter step (State::ir_steps).
-fn translate_with(p: &Program, out: &Path, steps: Option<super::Steps>) -> anyhow::Result<()> {
+/// `steps`: the instructions left to an interpreter step (State::ir_steps); `sse`: tc --sse.
+fn translate_with(
+    p: &Program,
+    out: &Path,
+    steps: Option<super::Steps>,
+    sse: bool,
+) -> anyhow::Result<()> {
     // As `tc --no-rustfmt --sse`, the options of the programs refusals.py reads.
     crate::RUSTFMT.store(false, std::sync::atomic::Ordering::Relaxed);
-    crate::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::SSE32.store(sse, std::sync::atomic::Ordering::Relaxed);
     let end = IMAGE + p.image.len() as u32;
     let imports = p.cases.iter().enumerate().filter_map(|(k, c)| {
         Some(Import {
@@ -397,11 +404,18 @@ fn command(c: &mut Command) {
     assert!(o.status.success(), "{c:?}: {text}");
 }
 
+const HOST: &str = "x86_64-unknown-linux-gnu";
+
+/// The modules a build of TC_REFUSED_TARGET compiles, else of this host. Those of ARM64 are LLVM
+/// IR for any CPU: compiled for this host they show what ARM64's calls do.
+fn sources(out: &Path) -> Vec<PathBuf> {
+    let target = std::env::var("TC_REFUSED_TARGET");
+    module_sources(&out.join("ir"), target.as_deref().unwrap_or(HOST))
+}
+
 /// The modules' objects, with the arguments the generated build.rs has.
-fn compile(out: &Path, opt: &Path, llc: &Path) -> Vec<PathBuf> {
-    let target = "x86_64-unknown-linux-gnu";
-    let cfg = Config::for_target(target, "", String::new());
-    let sources = module_sources(&out.join("ir"), target);
+fn compile(sources: &[PathBuf], opt: &Path, llc: &Path) -> Vec<PathBuf> {
+    let cfg = Config::for_target(HOST, "", String::new());
     assert!(!sources.is_empty());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let one = |ll: &PathBuf| {
@@ -448,9 +462,9 @@ fn compile(out: &Path, opt: &Path, llc: &Path) -> Vec<PathBuf> {
 
 /// The symbols the modules use and don't define: a `jmp` through a slot for each function of
 /// the runtime (by name) and each C entry (tcc_X, tcic_X), and the runtime's data.
-fn stubs(out: &Path) -> String {
+fn stubs(sources: &[PathBuf]) -> String {
     let mut names = BTreeSet::new();
-    for ll in module_sources(&out.join("ir"), "x86_64-unknown-linux-gnu") {
+    for ll in sources {
         let text = std::fs::read_to_string(ll).unwrap();
         for l in text.lines() {
             let external = l.starts_with("declare ") || l.contains(" = external ");
@@ -521,9 +535,10 @@ fn load(out: &Path) -> &'static Loaded {
             "no opt and llc: the toolchain needs llvm-tools, or TCIR_LLVM_BIN a folder with them"
         );
     };
-    let objs = compile(out, &opt, &llc);
+    let sources = sources(out);
+    let objs = compile(&sources, &opt, &llc);
     let (asm, so) = (out.join("stubs.s"), out.join("cases.so"));
-    std::fs::write(&asm, stubs(out)).unwrap();
+    std::fs::write(&asm, stubs(&sources)).unwrap();
     command(
         Command::new("cc")
             .args(["-shared", "-nostartfiles", "-Wl,-z,defs", "-o"])

@@ -12,9 +12,9 @@
 //! instruction and be resumed by dispatching that address again; that is what makes the
 //! boundary simple:
 //! - a `call` pushes the return address and dispatches the target (translated, builtin, or
-//!   interpreted again); a result other than the pushed address (an exception unwinding, a
-//!   builtin's redirect, a call refused at the depth bound) is handed upward unchanged, as
-//!   translated code does, and the trampoline resumes it;
+//!   interpreted again); a result other than a return to the pushed address (an exception
+//!   unwinding, a builtin's redirect, a call refused at the depth bound; `came_back`) is handed
+//!   upward unchanged, as translated code does, and the trampoline resumes it;
 //! - a jump or fall-through onto a block the translation knows is a tail call: `dispatch`
 //!   enters the translated function containing that block, mid-function if need be (wherever
 //!   tc kept an entry: `dropped` has the others), and its eventual `ret` is ours. Only where the
@@ -1293,6 +1293,16 @@ fn body(ctx: &mut Context, pc: u32) -> u32 {
     body_from(ctx, pc, None)
 }
 
+/// Whether a call dispatched from here, which ended at `r`, returned to `next`, the address
+/// after it. The address alone doesn't say: a longjmp, or a handler that resumes the program,
+/// can lead to the same one with another frame's state, and is a jump, marked by
+/// `ctx.unwinding`, that the trampoline takes. A mark left standing by mistake costs only the
+/// way through the trampoline, which goes on at `next` with the same state; the result is the
+/// same.
+fn came_back(ctx: &Context, r: u32, next: u32) -> bool {
+    r == next && !ctx.unwinding
+}
+
 /// Where a block hook's exit goes, handled as the interpreter handles the same flow from a
 /// step (the block loop below; without its per-instruction `stay` cache): Ok(the next block
 /// head), or Err(what `body` returns).
@@ -1315,7 +1325,7 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
         Flow::Call(t) => {
             ctx.push32(x.next);
             let r = ctx.dispatch(t);
-            if r != x.next {
+            if !came_back(ctx, r, x.next) {
                 note_resume(x.next);
                 return Err(r);
             }
@@ -1433,7 +1443,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                 Flow::Call(t) => {
                     ctx.push32(next);
                     let r = ctx.dispatch(t);
-                    if r != next {
+                    if !came_back(ctx, r, next) {
                         note_resume(next);
                         return r;
                     }
@@ -1457,6 +1467,8 @@ pub(crate) mod tests;
     not(any(feature = "guest-fold", feature = "null_page_check"))
 ))]
 mod tests_addr16;
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod tests_bit_strings;
 #[cfg(test)]
 mod tests_cache;
 #[cfg(test)]
