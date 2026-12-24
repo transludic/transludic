@@ -95,6 +95,9 @@ pub fn unimplemented(ctx: &Context, i: &Instruction, why: &str) -> ! {
 #[inline(never)]
 pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
     let ip = i.ip32();
+    if !why.is_empty() {
+        note_absent(ctx, i, why);
+    }
     if let Some(to) = ctx.illegal_instruction(ip) {
         return to;
     }
@@ -107,15 +110,45 @@ pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
     unimplemented(ctx, i, why)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `note_absent`'s reports on this thread, for tests_ud.rs.
+    pub(crate) static ABSENT_NOTED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The program ran an instruction that is an invalid opcode only because our cpuid doesn't
+/// report its extension. It asked cpuid and got a wrong answer, or never asked: a warning, once
+/// per address, whatever its handler then does (deusex-web issue 2958).
+fn note_absent(ctx: &Context, i: &Instruction, why: &str) {
+    static NOTED: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let ip = i.ip32();
+    if !NOTED.lock().unwrap().insert(ip) {
+        return;
+    }
+    let bytes: Vec<String> = (0..i.len() as u32)
+        .map(|k| format!("{:02x}", ctx.memory.read::<u8>(ip.wrapping_add(k))))
+        .collect();
+    let what = format!(
+        "invalid opcode at {ip:#x}: {:?} ({}): {why}",
+        i.mnemonic(),
+        bytes.join(" ")
+    );
+    log::warn!("{what}");
+    #[cfg(test)]
+    ABSENT_NOTED.with(|n| n.borrow_mut().push(what));
+}
+
 /// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2, and
-/// xgetbv, which raises #UD while CR4.OSXSAVE is 0 (Intel SDM vol. 2D XGETBV, "Protected Mode
-/// Exceptions"); cpuid shows a program that bit as leaf 1's ECX bit 27 (vol. 2A CPUID, table
-/// 3-10), and ours has it 0 (tests_ud.rs holds the two together). What `illegal` says of it
-/// where nothing delivers the fault.
+/// the instructions of extensions cpuid doesn't report (steppable.rs `absent`: SSSE3 and up, and
+/// xgetbv). What `illegal` says of it where nothing delivers the fault.
 pub(super) fn raises_ud(i: &Instruction) -> Option<&'static str> {
     match i.mnemonic() {
         Mnemonic::INVALID | Mnemonic::Ud2 => Some(""),
-        Mnemonic::Xgetbv => Some("cpuid shows no OSXSAVE, so it is an invalid opcode"),
+        _ if super::absent(i) => {
+            Some("cpuid doesn't report its extension, so it is an invalid opcode")
+        }
         _ => None,
     }
 }
@@ -1571,7 +1604,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             host_fence(std::sync::atomic::Ordering::SeqCst)
         }
         Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
-        | Prefetchw | Endbr32 | Nop | Wait => {}
+        | Prefetch | Prefetchw | Endbr32 | Nop | Wait => {}
         Cmp => {
             binop_flags(ctx, i, true);
         }

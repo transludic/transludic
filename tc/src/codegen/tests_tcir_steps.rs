@@ -2,7 +2,7 @@
 //! lowered with them, where they leave the compiled code, and what tc reports.
 
 use super::CodeGen;
-use super::tcir_steps::{Kind, Site, Steps, list};
+use super::tcir_steps::{Kind, Reach, Site, Steps, list, mark_reach, stops_warning};
 use crate::gather::{EntryPoint, Gather, IP};
 use crate::{Module, State, WindowsModule, ir};
 use std::collections::BTreeSet;
@@ -118,6 +118,7 @@ fn ir_steps_lower_the_function() {
         bytes: bytes.to_vec(),
         kind,
         in_loop,
+        reach: Reach::Found,
     };
     let verrs = [
         site(
@@ -154,8 +155,8 @@ fn ir_steps_lower_the_function() {
     assert_eq!(
         lines,
         [
-            "1000 1002 0f00e0 step loop verr ax",
-            "1020 1020 0f00c0 stops - sldt eax"
+            "1000 1002 0f00e0 step loop found verr ax",
+            "1020 1020 0f00c0 stops - found sldt eax"
         ]
     );
 }
@@ -199,4 +200,147 @@ fn ir_steps_need_the_split() {
         lower(&s, 0x1000).err(),
         Some(("step inside a block", 0x1002))
     );
+}
+
+/// Data behind a call that doesn't return, taken for code (bc's yyparse calls its fatal error
+/// function, and a table follows): the function is lowered whole, in the blocks it has without
+/// that data, and leaves the compiled code only at the data's two instructions (the runtime
+/// steps lock adc; the program would stop at arpl).
+///   1000: 33 c0               xor eax, eax
+///   1002: 85 c9               test ecx, ecx
+///   1004: 75 06               jne 0x100c
+///   1006: 40                  inc eax
+///   1007: 3b c1               cmp eax, ecx
+///   1009: 72 fb               jb 0x1006
+///   100b: c3                  ret
+///   100c: e8 1f 00 00 00      call 0x1030
+///   1011: f0 10 04 01         lock adc [ecx+eax], al      (data)
+///   1015: 63 c8               arpl ax, cx                 (data)
+///   1017: c3                  ret                         (data)
+///   1030: eb fe               jmp 0x1030
+#[test]
+fn ir_steps_data_behind_a_call_that_does_not_return() {
+    let mut code = vec![
+        0x33, 0xc0, 0x85, 0xc9, 0x75, 0x06, 0x40, 0x3b, 0xc1, 0x72, 0xfb, 0xc3, 0xe8, 0x1f, 0x00,
+        0x00, 0x00,
+    ];
+    let module = |code: &[u8]| {
+        let mut s = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                code_memory: 0x1000..0x2000,
+                entry_point: 0x1000,
+                ..Default::default()
+            }),
+            ir_steps: on(&[]),
+            ..Default::default()
+        };
+        s.mem.reserve("code".into(), 0x1000, 0x1000);
+        s.mem.write_bytes(0x1000, code);
+        s.mem.write_bytes(0x1030, &[0xeb, 0xfe]);
+        s.gather(Gather {
+            entry_points: vec![EntryPoint::Single(IP::Flat(0x1000))],
+            ..Default::default()
+        });
+        s
+    };
+    // The code alone, a ret where the data is.
+    code.push(0xc3);
+    let clean = module(&code);
+    let (plain, sites) = lower(&clean, 0x1000).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(sites.is_empty());
+    code.pop();
+    code.extend([0xf0, 0x10, 0x04, 0x01, 0x63, 0xc8, 0xc3]);
+    let s = module(&code);
+    let (r, mut sites) = lower(&s, 0x1000).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(traps(&r), BTreeSet::from([0x1011, 0x1015]));
+    // The real code: the same blocks, with the same operations.
+    let real = |r: &ir::Region| {
+        let own = r.blocks.iter().filter(|b| b.pc < 0x1011);
+        own.map(|b| (b.pc, b.ops.len())).collect::<Vec<_>>()
+    };
+    assert_eq!(real(&r), real(&plain));
+    // The entry point's calls and jumps lead to both; the build log names the one that stops.
+    let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+    mark_reach(&mut sites, &s.module, &part, &s.blocks);
+    let seen: Vec<_> = sites.iter().map(|s| (s.at, s.kind, s.reach)).collect();
+    assert_eq!(
+        seen,
+        [
+            (0x1011, Kind::Step, Reach::Direct),
+            (0x1015, Kind::Stops, Reach::Direct)
+        ]
+    );
+    let warning = stops_warning(&sites).expect("a warning");
+    assert!(
+        warning.contains("STOPS at 1 instructions") && warning.contains("1015 arpl"),
+        "{warning}"
+    );
+}
+
+/// How the translator came to a site: 0x1000 (the entry point) calls 0x1020 (sldt); nothing but
+/// a relocated pointer leads to 0x1030 when that is stepped, and nothing at all without it. Only
+/// sites that stop the program in code the entry point reaches are named in the build log.
+#[test]
+fn ir_steps_reach() {
+    let mut s = state(on(&[0x1030]));
+    let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+    let mut sites: Vec<Site> = [0x1000, 0x1020, 0x1030]
+        .iter()
+        .flat_map(|&f| lower(&s, f).unwrap_or_else(|e| panic!("{e:?}")).1)
+        .collect();
+    let reach = |s: &State, sites: &mut Vec<Site>| {
+        mark_reach(sites, &s.module, &part, &s.blocks);
+        sites.iter().map(|s| (s.at, s.reach)).collect::<Vec<_>>()
+    };
+    let direct = [
+        (0x1002, Reach::Direct),
+        (0x100b, Reach::Direct),
+        (0x1020, Reach::Direct),
+    ];
+    let got = reach(&s, &mut sites);
+    assert_eq!(got[..3], direct);
+    assert_eq!(got[3..], [(0x1030, Reach::Found)]);
+    let warning = stops_warning(&sites).expect("a warning");
+    assert!(warning.contains("STOPS at 1 instructions"), "{warning}");
+    if let Module::Windows(m) = &mut s.module {
+        m.reloc_entries = vec![0x1030];
+        m.entry_point = 0x1030;
+    }
+    assert_eq!(reach(&s, &mut sites)[3], (0x1030, Reach::Direct));
+    // The sldt isn't reached now: nothing to warn of.
+    assert_eq!(stops_warning(&sites), None);
+    if let Module::Windows(m) = &mut s.module {
+        m.entry_point = 0x1000;
+    }
+    assert_eq!(reach(&s, &mut sites)[3], (0x1030, Reach::Pointer));
+}
+
+/// An SSSE3 instruction (66 0f 38 00 c1: pshufb xmm0, xmm1), which cpuid tells programs the
+/// processor lacks, is an invalid opcode where it runs, and no gap the build log names; with and
+/// without tc --sse it leaves the compiled code.
+#[test]
+fn ir_steps_of_an_extension_cpuid_does_not_report() {
+    let mut s = state(on(&[]));
+    s.mem
+        .write_bytes(0x1800, &[0x66, 0x0f, 0x38, 0x00, 0xc1, 0xc3]);
+    s.gather(Gather {
+        entry_points: vec![EntryPoint::Single(IP::Flat(0x1800))],
+        ..Default::default()
+    });
+    let (r, mut sites) = lower(&s, 0x1800).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(traps(&r), BTreeSet::from([0x1800]));
+    let want = if crate::codegen::sse() {
+        Kind::NoCpu
+    } else {
+        Kind::NoSse
+    };
+    assert_eq!(sites.iter().map(|s| s.kind).collect::<Vec<_>>(), [want]);
+    if let Module::Windows(m) = &mut s.module {
+        m.entry_point = 0x1800;
+    }
+    let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+    mark_reach(&mut sites, &s.module, &part, &s.blocks);
+    assert_eq!(sites[0].reach, Reach::Direct);
+    assert_eq!(stops_warning(&sites), None);
 }

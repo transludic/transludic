@@ -502,6 +502,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Jb
             | Jbe
             | Je
+            | Jcxz
             | Jecxz
             | Jmp
             | Jne
@@ -612,13 +613,16 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Pmullw
             | Pmuludq
             | Pop
+            | Popa
             | Popad
             | Popfd
             | Por
+            | Prefetch
             | Prefetchnta
             | Prefetcht0
             | Prefetcht1
             | Prefetcht2
+            | Prefetchw
             | Psadbw
             | Pshufd
             | Pshufhw
@@ -651,6 +655,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Punpcklqdq
             | Punpcklwd
             | Push
+            | Pusha
             | Pushad
             | Pushfd
             | Pxor
@@ -778,8 +783,6 @@ pub(super) fn tc_supported_dos(m: Mnemonic) -> bool {
                 | Outsb
                 | Outsd
                 | Outsw
-                | Popa
-                | Pusha
                 | Sgdt
                 | Sidt
                 | Sldt
@@ -1514,12 +1517,17 @@ impl CodeGen<'_> {
                 |f: fn(&super::tcir_steps::Site) -> bool| ir.steps.iter().filter(|s| f(s)).count();
             log::info!(
                 "tc IR: {} instructions left to an interpreter step ({} in loops, {} SSE ones \
-                 without --sse, {} that stop the program if they run): {steps}",
+                 without --sse, {} of extensions cpuid doesn't report, {} that stop the program if \
+                 they run): {steps}",
                 ir.steps.len(),
                 count(|s| s.in_loop),
                 count(|s| s.kind == super::tcir_steps::Kind::NoSse),
+                count(|s| s.kind == super::tcir_steps::Kind::NoCpu),
                 count(|s| s.kind == super::tcir_steps::Kind::Stops)
             );
+            if let Some(w) = super::tcir_steps::stops_warning(&ir.steps) {
+                log::warn!("{w}");
+            }
         }
         let mut top: Vec<(usize, String)> = mn.into_iter().map(|(k, v)| (v, k)).collect();
         top.sort_unstable_by(|a, b| b.cmp(a));
