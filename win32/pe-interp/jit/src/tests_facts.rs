@@ -19,7 +19,7 @@ const G: u32 = 0x2000;
 /// No function is there.
 const NOWHERE: u32 = 0x9000;
 
-const STRICT: Options = Options {
+pub const STRICT: Options = Options {
     mode: Mode::Strict,
     div_side: false,
     table_side: true,
@@ -38,11 +38,16 @@ const PRIVATE: Options = Options {
     ..STRICT
 };
 
-type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+pub type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
 /// The function `body` assembles to at `pc`; `extra`: more block starts; `with`: the front
 /// end's settings.
-fn region_with(pc: u32, body: Body, extra: &[u32], with: impl FnOnce(Formed) -> Formed) -> Region {
+pub fn region_with(
+    pc: u32,
+    body: Body,
+    extra: &[u32],
+    with: impl FnOnce(Formed) -> Formed,
+) -> Region {
     let code = assemble(&b(body), pc, "facts");
     let blocks = blocks_of(&code, pc, extra);
     let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
@@ -52,7 +57,7 @@ fn region_with(pc: u32, body: Body, extra: &[u32], with: impl FnOnce(Formed) -> 
     r
 }
 
-fn region(pc: u32, body: Body) -> Region {
+pub fn region(pc: u32, body: Body) -> Region {
     region_with(pc, body, &[], |f| f)
 }
 

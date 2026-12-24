@@ -38,6 +38,9 @@
 //!   IR, the offset from the entry esp, the size, the class (`certain`, `maybe`, `pointer`),
 //!   and the block's entry esp and ebp as offsets from the entry esp (to find the instruction:
 //!   `[esp + at - block_esp]`, when esp hasn't moved in the block).
+//! - `xmm.tsv`: one row per lowered function (the rule): the words of the vector registers as
+//!   `facts::lanes::Func` has them, and the loads and stores between them and the runtime CPU,
+//!   with every word of each register the function names moved and by the facts.
 //! - `module.tsv`: one row per variant: what the continuations of calls through pointers read.
 //! - `flags.tsv`: `FlagFacts` per lowered function (the rule: variant `strict+ptr`).
 //! - `chunks.tsv`: one row per variant and block of a chunk of a split function: what the
@@ -466,6 +469,19 @@ impl<'b> Told<'b> {
         facts::return_regs(facts, &callers, pointer)
     }
 
+    /// The words of the vector registers each function takes, keeps and returns, and what has to
+    /// move at its entry, calls and returns (`facts`: by the rule).
+    pub(super) fn lanes(&self, ir: &Ir, facts: &Facts) -> BTreeMap<u32, facts::lanes::Func> {
+        let regions: Vec<&crate::ir::Region> = ir.regions.iter().collect();
+        let callers = Callers {
+            open: &|pc| self.open(pc),
+            direct: &self.unseen_direct,
+            indirect: 0,
+            whole: &|pc| self.split.get(&pc).copied(),
+        };
+        facts::lanes::analyze(&regions, facts, &|at| self.said_at(at), &callers)
+    }
+
     /// The flags each function's returns must leave, with the code that wasn't seen taken to
     /// read whatever it gets back (`seen_only` off) or to read nothing.
     fn return_flags(&self, facts: &Facts, seen_only: bool) -> facts::ReturnFlags {
@@ -579,6 +595,61 @@ impl FlagFacts {
     pub(super) fn kills_incoming(&self, pc: u32) -> bool {
         self.funcs.get(&pc).is_some_and(|f| f.1)
     }
+}
+
+/// `xmm.tsv`, and the log of what goes missing through pointers.
+fn dump_lanes(dir: &str, told: &Told, ir: &Ir, facts: &Facts) -> std::io::Result<()> {
+    use facts::lanes::{Kind, MM, XMM};
+    let all = told.lanes(ir, facts);
+    for (pc, words) in facts::lanes::unfed(&all, facts, &|pc| told.open(pc)) {
+        log::warn!(
+            "{pc:x} reads words of xmm/mm registers it is entered with ({words:x}) and is only \
+             reached through a pointer, which hands it none"
+        );
+    }
+    let mut out = String::from(
+        "pc\treads\tmay\tmust\tneed\town\tenter\tcalls\tlost\tloads_whole\tstores_whole\t\
+         loads\tstores\tmm_loads\tmm_stores\n",
+    );
+    for (pc, f) in &all {
+        let calls = f.sites.iter().filter(|s| s.kind == Kind::Call).count();
+        // Every word of each register the function names: at its entry and after each call, and
+        // before each call, jump out and return.
+        let whole = 4 * (0..8).filter(|r| f.own >> (4 * r) & 15 != 0).count();
+        let (mut loads, mut stores, mut lost) = ([0; 2], [0; 2], 0);
+        for (k, m) in [XMM, MM].into_iter().enumerate() {
+            loads[k] = (f.enter & m).count_ones();
+            for s in &f.sites {
+                loads[k] += (s.load & f.own & m).count_ones();
+                stores[k] += (s.store & m).count_ones();
+            }
+        }
+        for s in f.sites.iter().filter(|s| s.lost != 0) {
+            lost += 1;
+            log::info!(
+                "{:x}: xmm/mm words {:x} read after a call through a pointer",
+                s.at,
+                s.lost
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{pc:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{calls}\t{lost}\t{}\t{}\t{}\t{}\t{}\t{}",
+            f.reads,
+            f.may,
+            f.must,
+            f.need,
+            f.own,
+            f.enter,
+            whole * (1 + calls),
+            whole * f.sites.len(),
+            loads[0],
+            stores[0],
+            loads[1],
+            stores[1],
+        );
+    }
+    std::fs::write(format!("{dir}/xmm.tsv"), out)
 }
 
 pub(super) fn dump(
@@ -712,6 +783,7 @@ pub(super) fn dump(
                      through a pointer, which hands it none"
                 );
             }
+            dump_lanes(&dir, &told, ir, &facts)?;
             let ff = FlagFacts::of(&told, &facts);
             for &pc in ff.funcs.keys() {
                 let _ = writeln!(
