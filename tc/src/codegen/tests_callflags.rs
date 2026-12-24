@@ -27,7 +27,7 @@ fn marks_with(
     rust: &[u32],
     steps: Option<Steps>,
 ) -> Result<callflags::Marks, String> {
-    let state = State {
+    let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
             ..Default::default()
@@ -35,6 +35,11 @@ fn marks_with(
         ir_steps: steps,
         ..Default::default()
     };
+    // The steps' list has their code bytes.
+    state.mem.reserve("code".into(), 0x1000, 0x1000);
+    for &(pc, bytes) in code.iter().flat_map(|f| f.1) {
+        state.mem.write_bytes(pc, bytes);
+    }
     let mut blocks = HashMap::new();
     let mut funcs = Vec::new();
     let mut owner = BTreeMap::new();

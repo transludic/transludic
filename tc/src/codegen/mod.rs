@@ -1771,15 +1771,17 @@ regs.esp = {stack_pointer:#x};
         let blocks = self.blocks;
         // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit code,
         // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
-        let ir_sel = self.ir_select.filter(|_| {
-            tcir::ir_allowed(tcir::IrBlockers {
-                long: long_mode(),
-                coverage: coverage::on(),
-                call_profile: func::call_profile_on(),
-                trace: self.trace,
-                fold_low: self.fold_low,
-            })
-        });
+        let blockers = tcir::IrBlockers {
+            long: long_mode(),
+            coverage: coverage::on(),
+            call_profile: func::call_profile_on(),
+            trace: self.trace,
+            fold_low: self.fold_low,
+        };
+        let ir_sel = self.ir_select.filter(|_| tcir::ir_allowed(blockers));
+        if let (Some(_), Some(why)) = (self.ir_select, tcir::kept_out(blockers)) {
+            log::warn!("{why}");
+        }
         // A 64-bit module in IR mode (tcir_long.rs).
         let mut long_sel = tcir_long::selection(self)?;
         let part = self.partition(
