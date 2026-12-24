@@ -339,3 +339,63 @@ fn e14_e33_real_mode_divide_error_and_aam_zero_deliver_ivt0() {
     run_real(&mut ctx, 0x1000, 0, (0x1000, 4), &mut NoHost, 100).unwrap();
     assert_eq!(ctx.cpu.regs.get_ax(), 0x0006);
 }
+
+// ---- E8.1: Fault-atomic stack and memory-RMW operations.
+
+#[test]
+fn e81_pop_esp_relative_and_stack_ops() {
+    let mut ctx = fresh_ctx();
+    // pop dword ptr [esp+4] (8f 44 24 04): EA uses post-increment ESP (0x8004 + 4 = 0x8008).
+    ctx.cpu.regs.esp = 0x8000;
+    ctx.memory.write::<u32>(0x8000, 0x1122_3344);
+    ctx.memory.write::<u32>(0x8004, 0);
+    ctx.memory.write::<u32>(0x8008, 0);
+    step(&mut ctx, &decode32(0x1000, &[0x8f, 0x44, 0x24, 0x04]));
+    assert_eq!(ctx.cpu.regs.esp, 0x8004);
+    assert_eq!(ctx.memory.read::<u32>(0x8004), 0);
+    assert_eq!(ctx.memory.read::<u32>(0x8008), 0x1122_3344);
+
+    // pop word ptr [esp+2] (66 8f 44 24 02): EA uses post-increment ESP (0x8002 + 2 = 0x8004).
+    ctx.cpu.regs.esp = 0x8000;
+    ctx.memory.write::<u16>(0x8000, 0xabcd);
+    ctx.memory.write::<u16>(0x8002, 0);
+    ctx.memory.write::<u16>(0x8004, 0);
+    step(&mut ctx, &decode32(0x1000, &[0x66, 0x8f, 0x44, 0x24, 0x02]));
+    assert_eq!(ctx.cpu.regs.esp, 0x8002);
+    assert_eq!(ctx.memory.read::<u16>(0x8004), 0xabcd);
+
+    // pop esp (5c) and pop sp (66 5c).
+    ctx.cpu.regs.esp = 0x8000;
+    ctx.memory.write::<u32>(0x8000, 0x1234_5678);
+    step(&mut ctx, &decode32(0x1000, &[0x5c]));
+    assert_eq!(ctx.cpu.regs.esp, 0x1234_5678);
+
+    ctx.cpu.regs.esp = 0x0002_fffe;
+    ctx.memory.write::<u16>(0x0002_fffe, 0x4321);
+    step(&mut ctx, &decode32(0x1000, &[0x66, 0x5c]));
+    // new_esp = 0x0003_0000, low 16 bits replaced with 0x4321 -> 0x0003_4321.
+    assert_eq!(ctx.cpu.regs.esp, 0x0003_4321);
+
+    // pushad / popad round-trip.
+    let mut ctx = fresh_ctx();
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ecx, r.edx, r.ebx) = (1, 2, 3, 4);
+    (r.esp, r.ebp, r.esi, r.edi) = (0x8000, 6, 7, 8);
+    ctx.pushad();
+    assert_eq!(ctx.cpu.regs.esp, 0x7fe0);
+    assert_eq!(ctx.memory.read::<u32>(0x7fe0), 8, "pushed edi");
+    assert_eq!(
+        ctx.memory.read::<u32>(0x7fec),
+        0x8000,
+        "pushed original esp"
+    );
+    assert_eq!(ctx.memory.read::<u32>(0x7ffc), 1, "pushed eax");
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ecx, r.edx, r.ebx, r.ebp, r.esi, r.edi) = (0, 0, 0, 0, 0, 0, 0);
+    ctx.popad();
+    let r = &ctx.cpu.regs;
+    assert_eq!(
+        (r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi),
+        (1, 2, 3, 4, 0x8000, 6, 7, 8)
+    );
+}

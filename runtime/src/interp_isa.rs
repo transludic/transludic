@@ -754,10 +754,11 @@ macro_rules! by_size {
     };
 }
 
-/// `dst = op(dst, src)` at the operand size (tc math.rs's binary operations).
-fn binop(ctx: &mut Context, i: &Dec, m: Mnemonic) -> u32 {
+/// `dst = op(dst, src)` at the operand size (tc math.rs's binary operations), updating a
+/// caller-owned `Flags` copy so memory-destination stores can commit flags only after the
+/// store succeeds (E8.1).
+fn binop(ctx: &Context, i: &Dec, m: Mnemonic, f: &mut Flags) -> u32 {
     let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
-    let f = &mut ctx.cpu.flags;
     // Shift and rotate counts are a byte (cl or an immediate).
     let n = y as u8;
     use Mnemonic::*;
@@ -1225,30 +1226,34 @@ fn math(ctx: &mut Context, i: &Dec) -> bool {
     let m = i.mnemonic();
     match m {
         And | Or | Add | Sub | Sbb | Xor | Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr => {
-            let v = binop(ctx, i, m);
+            let mut f = ctx.cpu.flags;
+            let v = binop(ctx, i, m, &mut f);
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         Adc => {
-            let carry = ctx.cpu.flags.contains(Flags::CF) as u32;
+            let mut f = ctx.cpu.flags;
+            let carry = f.contains(Flags::CF) as u32;
             let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
-            let f = &mut ctx.cpu.flags;
             let v = by_size!(size_of(i, 0), ctx, i, |T| addc(
-                x as T, y as T, carry as T, f
+                x as T, y as T, carry as T, &mut f
             ));
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         Shld | Shrd => {
             if size_of(i, 0) != 4 {
                 unimplemented(ctx, i, "16-bit form (tc has none)");
             }
             let (x, y, n) = (get(ctx, i, 0), get(ctx, i, 1), get(ctx, i, 2) as u8);
-            let f = &mut ctx.cpu.flags;
+            let mut f = ctx.cpu.flags;
             let v = if m == Shld {
-                shld(x, y, n, f)
+                shld(x, y, n, &mut f)
             } else {
-                shrd(x, y, n, f)
+                shrd(x, y, n, &mut f)
             };
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         Mul => {
             let y = get(ctx, i, 0);
@@ -1303,13 +1308,14 @@ fn math(ctx: &mut Context, i: &Dec) -> bool {
         }
         Neg | Dec | Inc => {
             let x = get(ctx, i, 0);
-            let f = &mut ctx.cpu.flags;
+            let mut f = ctx.cpu.flags;
             let v = by_size!(size_of(i, 0), ctx, i, |T| match m {
-                Neg => neg(x as T, f),
-                Dec => dec(x as T, f),
-                _ => inc(x as T, f),
+                Neg => neg(x as T, &mut f),
+                Dec => dec(x as T, &mut f),
+                _ => inc(x as T, &mut f),
             });
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         _ => return false,
     }
@@ -1581,13 +1587,28 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             }
         }
         Pop => {
-            // pop [esp+n] addresses with esp already incremented, as the translation does
-            // (it pops first, then computes the address).
-            let v = match size_of(i, 0) {
-                2 => ctx.pop16_flat() as u32,
-                _ => ctx.pop32(),
+            // pop [esp+n] addresses with esp already incremented (Intel SDM POP), but ESP is
+            // committed only after a memory destination write succeeds (E8.1).
+            let size = size_of(i, 0);
+            let old_esp = ctx.cpu.regs.esp;
+            let (v, new_esp) = match size {
+                2 => (
+                    ctx.memory.read_low::<u16>(old_esp) as u32,
+                    old_esp.wrapping_add(2),
+                ),
+                _ => (ctx.memory.read_low::<u32>(old_esp), old_esp.wrapping_add(4)),
             };
-            set(ctx, i, 0, v);
+            if i.op_kind(0) == OpKind::Memory {
+                let a = ea_with_esp(ctx, i, new_esp);
+                match size {
+                    2 => ctx.memory.write::<u16>(a, v as u16),
+                    _ => ctx.memory.write::<u32>(a, v),
+                }
+                ctx.cpu.regs.esp = new_esp;
+            } else {
+                ctx.cpu.regs.esp = new_esp;
+                set(ctx, i, 0, v);
+            }
         }
         Pushad => ctx.pushad(),
         Popad => ctx.popad(),
@@ -1656,10 +1677,11 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         }
         Xadd => {
             let (old, other) = (get(ctx, i, 0), get(ctx, i, 1));
-            let f = &mut ctx.cpu.flags;
-            let sum = by_size!(size_of(i, 0), ctx, i, |T| add(old as T, other as T, f));
+            let mut f = ctx.cpu.flags;
+            let sum = by_size!(size_of(i, 0), ctx, i, |T| add(old as T, other as T, &mut f));
             // Memory first: the source register may be in its address, which the processor
-            // forms once. A register last: xadd eax, eax leaves the sum (SDM vol. 2D XADD).
+            // forms once, and flags/registers commit only after the store succeeds (E8.1).
+            // A register last: xadd eax, eax leaves the sum (SDM vol. 2D XADD).
             if i.op_kind(0) == OpKind::Memory {
                 set(ctx, i, 0, sum);
                 set(ctx, i, 1, old);
@@ -1667,6 +1689,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 set(ctx, i, 1, old);
                 set(ctx, i, 0, sum);
             }
+            ctx.cpu.flags = f;
         }
         Cmpxchg => {
             let acc = match size_of(i, 0) {
@@ -1676,13 +1699,14 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             };
             let (d, s) = (get(ctx, i, 0), get(ctx, i, 1));
             let a = reg_get(ctx, acc);
-            let f = &mut ctx.cpu.flags;
-            let _ = by_size!(size_of(i, 0), ctx, i, |T| sub(a as T, d as T, f));
-            if ctx.cpu.flags.contains(Flags::ZF) {
+            let mut f = ctx.cpu.flags;
+            let _ = by_size!(size_of(i, 0), ctx, i, |T| sub(a as T, d as T, &mut f));
+            if f.contains(Flags::ZF) {
                 set(ctx, i, 0, s);
             } else {
                 reg_set(ctx, acc, d);
             }
+            ctx.cpu.flags = f;
         }
         // Not in tc (no translation has needed it): edx:eax against the qword; equal, it gets
         // ecx:ebx and ZF, else edx:eax gets it. (Not atomic, as cmpxchg isn't.)
@@ -1748,8 +1772,13 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         Enter => ctx.enter(i.immediate16(), i.immediate8_2nd()),
         Xchg => {
             let (a, b) = (get(ctx, i, 0), get(ctx, i, 1));
-            set(ctx, i, 0, b);
-            set(ctx, i, 1, a);
+            if i.op_kind(1) == OpKind::Memory {
+                set(ctx, i, 1, a);
+                set(ctx, i, 0, b);
+            } else {
+                set(ctx, i, 0, b);
+                set(ctx, i, 1, a);
+            }
         }
         Not => {
             let v = !get(ctx, i, 0);
@@ -1773,20 +1802,20 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 } else {
                     ctx.memory.read::<u32>(at)
                 };
-                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
                 if m != Bt && word {
                     ctx.memory.write::<u16>(at, apply(v, bit) as u16);
                 } else if m != Bt {
                     ctx.memory.write::<u32>(at, apply(v, bit));
                 }
+                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
             } else {
                 let size = size_of(i, 0) * 8;
                 let bit = get(ctx, i, 1) % size;
                 let v = get(ctx, i, 0);
-                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
                 if m != Bt {
                     set(ctx, i, 0, apply(v, bit));
                 }
+                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
             }
         }
         Bsf | Bsr => {
@@ -1912,6 +1941,54 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         _ => return false,
     }
     true
+}
+
+/// `ea` evaluated with `ESP` substituted by `new_esp`, without mutating `ctx.cpu.regs.esp`
+/// (used by `POP [mem]` so `POP [ESP+n]` uses post-increment ESP while remaining fault-atomic).
+pub(super) fn ea_with_esp_any(ctx: &Context, i: &Instruction, new_esp: u32) -> u32 {
+    if i.memory_base() != Register::ESP
+        && i.memory_index() != Register::ESP
+        && i.memory_base() != Register::SP
+        && i.memory_index() != Register::SP
+    {
+        return ea_any(ctx, i);
+    }
+    let mut regs = ctx.cpu.regs;
+    regs.esp = new_esp;
+    let get_r = |r: Register| -> u32 {
+        if let Some((n, shift, mask)) = gpr_part(r) {
+            (gpr(&regs, n) >> shift) & mask
+        } else {
+            reg_get(ctx, r)
+        }
+    };
+    let mut a = i.memory_displacement32();
+    if i.memory_base() != Register::None {
+        a = a.wrapping_add(get_r(i.memory_base()));
+    }
+    if i.memory_index() != Register::None {
+        a = a.wrapping_add(get_r(i.memory_index()).wrapping_mul(i.memory_index_scale()));
+    }
+    if addr16(i) {
+        a &= 0xffff;
+    }
+    if ctx.cpu.real_mode {
+        let seg = reg_get(ctx, i.memory_segment()) as u16;
+        crate::segofs::segofs(seg, 0).wrapping_add(a)
+    } else {
+        a.wrapping_add(segment_base(ctx, i.memory_segment()))
+    }
+}
+
+fn ea_with_esp(ctx: &Context, i: &Dec, new_esp: u32) -> u32 {
+    if i.memory_base() != Register::ESP
+        && i.memory_index() != Register::ESP
+        && i.memory_base() != Register::SP
+        && i.memory_index() != Register::SP
+    {
+        return ea(ctx, i);
+    }
+    ea_with_esp_any(ctx, i.instr, new_esp)
 }
 
 /// lea's address: the offset without a segment base (tc gen_addr_offset applies fs's base to

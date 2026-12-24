@@ -147,8 +147,8 @@ fn err(ctx: &Context, i: &Instruction, why: &str) -> String {
 fn push(ctx: &mut Context, size: u32, v: u32) {
     if size == 4 {
         let sp = ctx.cpu.regs.get_sp().wrapping_sub(4);
-        ctx.cpu.regs.set_sp(sp);
         ctx.memory.write::<u32>(segofs(ctx.cpu.regs.ss, sp), v);
+        ctx.cpu.regs.set_sp(sp);
     } else {
         ctx.push16(v as u16);
     }
@@ -270,21 +270,53 @@ fn step(
             } else {
                 2
             };
-            let ip = pop(ctx, size) as u16;
-            if i.mnemonic() == Retf {
-                ctx.cpu.regs.cs = pop(ctx, size) as u16;
-            }
-            if i.op_count() == 1 {
-                let sp = ctx.cpu.regs.get_sp().wrapping_add(i.immediate16());
-                ctx.cpu.regs.set_sp(sp);
+            let ss = ctx.cpu.regs.ss;
+            let sp = ctx.cpu.regs.get_sp();
+            let ip = if size == 4 {
+                ctx.memory.read::<u32>(segofs(ss, sp)) as u16
+            } else {
+                ctx.memory.read::<u16>(segofs(ss, sp))
+            };
+            let cs = if i.mnemonic() == Retf {
+                let sp2 = sp.wrapping_add(size as u16);
+                Some(if size == 4 {
+                    ctx.memory.read::<u32>(segofs(ss, sp2)) as u16
+                } else {
+                    ctx.memory.read::<u16>(segofs(ss, sp2))
+                })
+            } else {
+                None
+            };
+            let pops = (size * if i.mnemonic() == Retf { 2 } else { 1 }) as u16;
+            let extra = if i.op_count() == 1 {
+                i.immediate16()
+            } else {
+                0
+            };
+            ctx.cpu
+                .regs
+                .set_sp(sp.wrapping_add(pops).wrapping_add(extra));
+            if let Some(cs) = cs {
+                ctx.cpu.regs.cs = cs;
             }
             Some(ip)
         }
         Iret | Iretd => {
             let size = if i.mnemonic() == Iretd { 4 } else { 2 };
-            let ip = pop(ctx, size) as u16;
-            ctx.cpu.regs.cs = pop(ctx, size) as u16;
-            let f = pop(ctx, size);
+            let ss = ctx.cpu.regs.ss;
+            let sp = ctx.cpu.regs.get_sp();
+            let read_at = |off: u16| {
+                if size == 4 {
+                    ctx.memory.read::<u32>(segofs(ss, off))
+                } else {
+                    ctx.memory.read::<u16>(segofs(ss, off)) as u32
+                }
+            };
+            let ip = read_at(sp) as u16;
+            let cs = read_at(sp.wrapping_add(size as u16)) as u16;
+            let f = read_at(sp.wrapping_add((size * 2) as u16));
+            ctx.cpu.regs.set_sp(sp.wrapping_add((size * 3) as u16));
+            ctx.cpu.regs.cs = cs;
             ctx.cpu.flags = if size == 4 {
                 Flags::from_bits_retain(f)
             } else {
@@ -367,25 +399,58 @@ fn step(
             } else {
                 opsize(i)
             };
-            let v = pop(ctx, size);
-            // pop [mem] addresses with SP already incremented (Intel SDM POP).
-            isa::set_any(ctx, i, 0, v);
-            None
-        }
-        Pusha | Pushad => {
-            let size = if i.mnemonic() == Pusha { 2 } else { 4 };
-            let r = ctx.cpu.regs;
-            let sp = if size == 2 { r.esp & 0xffff } else { r.esp };
-            for v in [r.eax, r.ecx, r.edx, r.ebx, sp, r.ebp, r.esi, r.edi] {
-                push(ctx, size, v);
+            let ss = ctx.cpu.regs.ss;
+            let old_sp = ctx.cpu.regs.get_sp();
+            let v = if size == 4 {
+                ctx.memory.read::<u32>(segofs(ss, old_sp))
+            } else {
+                ctx.memory.read::<u16>(segofs(ss, old_sp)) as u32
+            };
+            let new_sp = old_sp.wrapping_add(size as u16);
+            if i.op0_kind() == OpKind::Memory {
+                let new_esp = (ctx.cpu.regs.esp & !0xffff) | new_sp as u32;
+                let a = isa::ea_with_esp_any(ctx, i, new_esp);
+                match size {
+                    2 => ctx.memory.write::<u16>(a, v as u16),
+                    _ => ctx.memory.write::<u32>(a, v),
+                }
+                ctx.cpu.regs.set_sp(new_sp);
+            } else {
+                ctx.cpu.regs.set_sp(new_sp);
+                isa::set_any(ctx, i, 0, v);
             }
             None
         }
+        Pusha | Pushad => {
+            let size = if i.mnemonic() == Pusha { 2u32 } else { 4u32 };
+            let r = ctx.cpu.regs;
+            let sp0 = if size == 2 { r.esp & 0xffff } else { r.esp };
+            let vals = [r.eax, r.ecx, r.edx, r.ebx, sp0, r.ebp, r.esi, r.edi];
+            let ss = r.ss;
+            let new_sp = r.get_sp().wrapping_sub((8 * size) as u16);
+            for (k, v) in vals.into_iter().enumerate() {
+                let off = new_sp.wrapping_add(((7 - k) as u32 * size) as u16);
+                if size == 4 {
+                    ctx.memory.write::<u32>(segofs(ss, off), v);
+                } else {
+                    ctx.memory.write::<u16>(segofs(ss, off), v as u16);
+                }
+            }
+            ctx.cpu.regs.set_sp(new_sp);
+            None
+        }
         Popa | Popad => {
-            let size = if i.mnemonic() == Popa { 2 } else { 4 };
+            let size = if i.mnemonic() == Popa { 2u32 } else { 4u32 };
+            let ss = ctx.cpu.regs.ss;
+            let sp = ctx.cpu.regs.get_sp();
             let mut vals = [0u32; 8];
-            for v in vals.iter_mut() {
-                *v = pop(ctx, size);
+            for (k, v) in vals.iter_mut().enumerate() {
+                let off = sp.wrapping_add((k as u32 * size) as u16);
+                *v = if size == 4 {
+                    ctx.memory.read::<u32>(segofs(ss, off))
+                } else {
+                    ctx.memory.read::<u16>(segofs(ss, off)) as u32
+                };
             }
             // edi, esi, ebp, (esp skipped), ebx, edx, ecx, eax
             let set = |old: u32, v: u32| {
@@ -403,6 +468,7 @@ fn step(
             r.edx = set(r.edx, vals[5]);
             r.ecx = set(r.ecx, vals[6]);
             r.eax = set(r.eax, vals[7]);
+            r.set_sp(sp.wrapping_add((8 * size) as u16));
             None
         }
         Pushf | Pushfd => {
@@ -425,35 +491,55 @@ fn step(
             let size = opsize_stack(i);
             let alloc = i.immediate16();
             let level = i.immediate8_2nd() & 31;
+            let ss = ctx.cpu.regs.ss;
             let old_bp = ctx.cpu.regs.get_bp();
-            push(ctx, size, ctx.cpu.regs.ebp);
-            let frame = ctx.cpu.regs.get_sp();
+            let mut sp = ctx.cpu.regs.get_sp().wrapping_sub(size as u16);
+            if size == 4 {
+                ctx.memory.write::<u32>(segofs(ss, sp), ctx.cpu.regs.ebp);
+            } else {
+                ctx.memory.write::<u16>(segofs(ss, sp), old_bp);
+            }
+            let frame = sp;
             for k in 1..level {
                 let bp = old_bp.wrapping_sub(k as u16 * size as u16);
                 let v = if size == 4 {
-                    ctx.memory.read::<u32>(segofs(ctx.cpu.regs.ss, bp))
+                    ctx.memory.read::<u32>(segofs(ss, bp))
                 } else {
-                    ctx.memory.read::<u16>(segofs(ctx.cpu.regs.ss, bp)) as u32
+                    ctx.memory.read::<u16>(segofs(ss, bp)) as u32
                 };
-                push(ctx, size, v);
+                sp = sp.wrapping_sub(size as u16);
+                if size == 4 {
+                    ctx.memory.write::<u32>(segofs(ss, sp), v);
+                } else {
+                    ctx.memory.write::<u16>(segofs(ss, sp), v as u16);
+                }
             }
             if level > 0 {
-                push(ctx, size, frame as u32);
+                sp = sp.wrapping_sub(size as u16);
+                if size == 4 {
+                    ctx.memory.write::<u32>(segofs(ss, sp), frame as u32);
+                } else {
+                    ctx.memory.write::<u16>(segofs(ss, sp), frame);
+                }
             }
             if size == 4 {
                 ctx.cpu.regs.ebp = frame as u32;
             } else {
                 ctx.cpu.regs.set_bp(frame);
             }
-            let sp = ctx.cpu.regs.get_sp().wrapping_sub(alloc);
-            ctx.cpu.regs.set_sp(sp);
+            ctx.cpu.regs.set_sp(sp.wrapping_sub(alloc));
             None
         }
         Leave => {
             let size = opsize_stack(i);
+            let ss = ctx.cpu.regs.ss;
             let bp = ctx.cpu.regs.get_bp();
-            ctx.cpu.regs.set_sp(bp);
-            let v = pop(ctx, size);
+            let v = if size == 4 {
+                ctx.memory.read::<u32>(segofs(ss, bp))
+            } else {
+                ctx.memory.read::<u16>(segofs(ss, bp)) as u32
+            };
+            ctx.cpu.regs.set_sp(bp.wrapping_add(size as u16));
             if size == 2 {
                 ctx.cpu.regs.set_bp(v as u16);
             } else {
