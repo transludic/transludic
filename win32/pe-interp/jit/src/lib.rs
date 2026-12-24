@@ -85,6 +85,8 @@ mod tests_tcexec_aam;
 #[cfg(test)]
 mod tests_tcexec_accumulators;
 #[cfg(test)]
+mod tests_tcexec_barrier;
+#[cfg(test)]
 mod tests_tcexec_bytepair;
 #[cfg(test)]
 mod tests_tcexec_callargs;
@@ -125,6 +127,8 @@ mod tests_tcexec_loopcall;
 #[cfg(test)]
 mod tests_tcexec_loopplans;
 #[cfg(test)]
+mod tests_tcexec_mmxvalues;
+#[cfg(test)]
 mod tests_tcexec_native;
 #[cfg(test)]
 mod tests_tcexec_ops;
@@ -134,6 +138,8 @@ mod tests_tcexec_ops2;
 mod tests_tcexec_ops2_forget;
 #[cfg(test)]
 mod tests_tcexec_opt;
+#[cfg(test)]
+mod tests_tcexec_outline;
 #[cfg(test)]
 mod tests_tcexec_parallel;
 #[cfg(test)]
@@ -148,6 +154,8 @@ mod tests_tcexec_ranges;
 mod tests_tcexec_rebind;
 #[cfg(test)]
 mod tests_tcexec_rep;
+#[cfg(test)]
+mod tests_tcexec_repflags;
 #[cfg(test)]
 mod tests_tcexec_simd;
 #[cfg(test)]
@@ -186,6 +194,20 @@ mod tests_tcexec_x87win;
 mod tests_tcexec_x87win3;
 #[cfg(test)]
 mod tests_tcexec_x87wrap;
+#[cfg(test)]
+mod tests_tcfn_farjmp;
+#[cfg(test)]
+mod tests_tcfn_femms;
+#[cfg(test)]
+mod tests_tcfn_iretd;
+#[cfg(test)]
+mod tests_tcfn_overlap;
+#[cfg(test)]
+mod tests_tcfn_tables;
+#[cfg(test)]
+mod tests_tcgeneric;
+#[cfg(test)]
+mod tests_tcwasm;
 #[cfg(test)]
 mod tests_tso_fence;
 #[cfg(test)]

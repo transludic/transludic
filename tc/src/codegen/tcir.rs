@@ -273,6 +273,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fdivp
             | Fdivr
             | Fdivrp
+            | Femms
             | Ffree
             | Fiadd
             | Ficom
@@ -597,12 +598,27 @@ pub(super) const JIT_ONLY: &[Mnemonic] = &[];
 
 /// What Rust mode translates otherwise in a flat DOS module than in a Windows one, and the
 /// front end only as the latter: the interrupt flag, the ports, and a far return's selector
-/// (ignored in a flat DOS module).
+/// (ignored in a flat DOS module). And iretd, an interrupt handler's return there (the runtime
+/// restores the flags, runtime::dos): the same translation in both, kept in Rust mode in a DOS
+/// module until IR mode's DOS support takes it (2968).
 pub(super) fn dos_only(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        Pushfd | Popfd | Cli | Sti | In | Out | Insb | Insw | Insd | Outsb | Outsw | Outsd | Retf
+        Pushfd
+            | Popfd
+            | Cli
+            | Sti
+            | In
+            | Out
+            | Insb
+            | Insw
+            | Insd
+            | Outsb
+            | Outsw
+            | Outsd
+            | Retf
+            | Iretd
     )
 }
 
@@ -762,7 +778,12 @@ impl CodeGen<'_> {
             // A flat DOS program's pushfd/popfd carry runtime::dos's IF, and its port I/O and
             // cli/sti reach the emulated hardware (Rust mode's codegen/misc.rs, string.rs); the
             // front end's are the Windows ones.
-            if let Some(i) = is.iter().find(|i| dos && dos_only(i.iced.mnemonic())) {
+            // And a far jump through memory, which the front end takes as Rust mode does in a
+            // Windows module; a DOS module's stays in Rust mode (2968).
+            let rust_only = |i: &crate::Instr| {
+                dos_only(i.iced.mnemonic()) || i.iced.code() == iced_x86::Code::Jmp_m1632
+            };
+            if let Some(i) = is.iter().find(|i| dos && rust_only(i)) {
                 return Err((
                     "dos pushfd/popfd, port I/O, cli/sti, retf",
                     Some((i.ip.to_addr(), i.iced.mnemonic())),
@@ -782,9 +803,13 @@ impl CodeGen<'_> {
                 spins.insert(b, true);
             }
         }
-        if func::loop_barriers() && !func::barrier_heads(self.module, f, part, blocks).is_empty() {
-            return Err(("loop barrier", None));
-        }
+        // The loop barriers, where Rust mode has them (gen_block: none in a flat DOS module,
+        // then func::barrier_heads').
+        let barriers = if func::loop_barriers() && !dos {
+            func::barrier_heads(self.module, f, part, blocks)
+        } else {
+            HashSet::new()
+        };
         // Rust mode reads a patchable instruction's displacement and immediate from the code
         // bytes at run time (smc_offsets: a writable section's, detect_smc's patched ones); so
         // does the IR (front::Formed::with_patched).
@@ -807,6 +832,7 @@ impl CodeGen<'_> {
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
             .with_spins(spins)
+            .with_barriers(barriers.clone())
             .with_atomics(self.atomics_on())
             .with_patched(patched)
             .with_checks(checks.clone())
@@ -839,6 +865,17 @@ impl CodeGen<'_> {
         }
         llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
         ir::verify(&r).map_err(|_| ("verify", None))?;
+        // Every barrier head got its barrier (a head that isn't the start of one of the IR's
+        // blocks would have none): else the function stays Rust.
+        let barred: HashSet<u32> = r
+            .blocks
+            .iter()
+            .filter(|b| b.ops.contains(&ir::Op::Barrier))
+            .map(|b| b.pc)
+            .collect();
+        if barred != barriers {
+            return Err(("loop barrier head", None));
+        }
         // Every site guarded: a block's last instruction (a jump, call, ret or rep string
         // instruction) has no guard in the IR, and the function stays Rust.
         let guarded = guard_addrs(&r);

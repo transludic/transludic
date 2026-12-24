@@ -142,10 +142,11 @@ pub(super) static FUNCS: &[(u32, FuncFn)] = &[
 ];
 
 /// Interrupt requests are global (interrupt::MAX_DEPTH): the tests that run the interpreter take
-/// turns, so one test's request doesn't refuse another's entry.
+/// turns, so one test's request doesn't refuse another's entry. So does any other test of this
+/// crate that reads the bound (tcir.rs: `call_leaf`).
 static SERIAL: Mutex<()> = Mutex::new(());
 
-pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 pub(super) static BLOCKS: &[(u32, ContFn)] = &[(0xfafb_fc00, builtin)];

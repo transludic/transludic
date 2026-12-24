@@ -143,6 +143,8 @@ pub struct Formed {
     jumps: HashMap<u32, Vec<u32>>,
     /// tc: the loop heads with a spin check (`ir::Op::Spin`), true for every time round.
     spins: HashMap<u32, bool>,
+    /// tc: the loop heads with a loop barrier (`ir::Op::Barrier`).
+    barriers: HashSet<u32>,
     /// tc: cpuid's leaves, as Rust mode's (`runtime::cpuid_leaves`, sse or not); none, it stays
     /// a fallback (the JIT's, 64-bit code's).
     cpuid: Option<bool>,
@@ -252,6 +254,13 @@ impl Formed {
     /// The loop heads that get a spin check (tc's func::spin_heads), true for every time round.
     pub fn with_spins(mut self, spins: HashMap<u32, bool>) -> Self {
         self.spins = spins;
+        self
+    }
+
+    /// tc: a loop barrier (`ir::Op::Barrier`) heads each of these blocks (tc's
+    /// func::barrier_heads: where Rust mode calls `runtime::loop_barrier()`).
+    pub fn with_barriers(mut self, barriers: HashSet<u32>) -> Self {
+        self.barriers = barriers;
         self
     }
 
@@ -413,6 +422,7 @@ pub fn form(
         inner: HashSet::new(),
         jumps: HashMap::new(),
         spins: HashMap::new(),
+        barriers: HashSet::new(),
         cpuid: None,
         atomics: false,
         siblings: None,
@@ -1222,6 +1232,7 @@ impl Fe<'_> {
         let b = &self.f.blocks[self.f.block_of(target, self.frame)?];
         if b.end != End::Jcc
             || self.f.spins.contains_key(&target)
+            || self.f.barriers.contains(&target)
             || self.f.checks.contains_key(&target)
         {
             return None;
@@ -1578,7 +1589,14 @@ impl Fe<'_> {
                 } else {
                     0
                 };
-                let imm = if far { imm.wrapping_add(4) } else { imm };
+                // irops: iretd (tc only): eip popped, then cs and eflags dropped unread, as
+                // Rust mode's and the interpreter's (tc codegen func.rs; runtime interp_isa.rs
+                // control_flow).
+                let imm = match i.code() {
+                    Code::Iretd => 8,
+                    _ if far => imm.wrapping_add(4),
+                    _ => imm,
+                };
                 let sp = self.binc(Bin::Add, esp, 4u32.wrapping_add(imm));
                 self.set_reg32(Register::ESP, sp);
                 // Back into the inline caller when the address is the one its call pushed.
@@ -1663,20 +1681,46 @@ impl Fe<'_> {
                 self.string_step(i);
                 let c = self.binc(Bin::Sub, ecx, 1);
                 self.set_reg32(Register::ECX, c);
-                if is_cmps_scas(i.mnemonic()) {
-                    let f = self.cur_flags();
-                    let zf = self.binc(Bin::And, f, ZF);
+                if is_cmps_scas(i.mnemonic()) && !self.f.count {
+                    // Only the instruction's end shows the compare's flags: an iteration that
+                    // goes on is followed by another compare, which writes all of them. So the
+                    // back edge is taken only when another compare follows (ZF says go on and
+                    // ecx isn't 0 yet), with the flags the block came in with, and the flags
+                    // of the last compare are made once, on the way out. (The block's head
+                    // still tests ecx for the entries from outside.) Kept apart from the
+                    // counted build, whose edges count the head's test.
+                    let p = self.pending.take().expect("cmps and scas set flags");
+                    let zero = self.c(0);
+                    let same = self.bin(Bin::Eq, p.r, zero);
                     // repe goes on while ZF = 1, repne while ZF = 0.
-                    let stop = if i.has_repe_prefix() {
-                        self.emit(Op::Eqz(zf))
+                    let on = if i.has_repe_prefix() {
+                        same
                     } else {
-                        zf
+                        self.emit(Op::Eqz(same))
                     };
+                    let more = self.bin(Bin::Ne, c, zero);
+                    let go = self.bin(Bin::And, on, more);
+                    let again = self.target(pc, frame, EXIT_JUMP, pc, n);
+                    self.emit(Op::BrIf(go, again));
+                    self.set_pending(p);
                     let done = self.target(next, frame, EXIT_NEXT, pc, n);
-                    self.emit(Op::BrIf(stop, done));
+                    self.emit(Op::Br(done));
+                } else {
+                    if is_cmps_scas(i.mnemonic()) {
+                        let f = self.cur_flags();
+                        let zf = self.binc(Bin::And, f, ZF);
+                        // repe goes on while ZF = 1, repne while ZF = 0.
+                        let stop = if i.has_repe_prefix() {
+                            self.emit(Op::Eqz(zf))
+                        } else {
+                            zf
+                        };
+                        let done = self.target(next, frame, EXIT_NEXT, pc, n);
+                        self.emit(Op::BrIf(stop, done));
+                    }
+                    let again = self.target(pc, frame, EXIT_JUMP, pc, n);
+                    self.emit(Op::Br(again));
                 }
-                let again = self.target(pc, frame, EXIT_JUMP, pc, n);
-                self.emit(Op::Br(again));
             }
             End::RepBulk(lp) => {
                 // What the one instruction does, in its three ranges of ecx. 0: nothing, and
@@ -3547,9 +3591,21 @@ impl Fe<'_> {
                 let d = vr(i.op0_register());
                 let (d0, d1) = (self.xget(d, 0), self.xget(d, 1));
                 let (s0, s1) = (get(self, 1, 0), get(self, 1, 1));
-                let lo = self.pack16(d0, d1);
-                let hi = self.pack16(s0, s1);
-                put(self, &[lo, hi]);
+                // tc: whole (ir::Op::Packed), as `packed`'s forms.
+                if self.f.tc {
+                    let of = self.emit(Op::Packed {
+                        op: Packed::PackSD,
+                        wide: false,
+                        a: [d0, d1, d0, d1],
+                        b: [s0, s1, s0, s1],
+                    });
+                    let hi = self.emit(Op::PackedLane { of, lane: 1 });
+                    put(self, &[of, hi]);
+                } else {
+                    let lo = self.pack16(d0, d1);
+                    let hi = self.pack16(s0, s1);
+                    put(self, &[lo, hi]);
+                }
             }
             // The XMM form: d's four dwords, then the source's (runtime ops/mmx.rs packssdw).
             // tc only.
@@ -3557,13 +3613,27 @@ impl Fe<'_> {
                 let d = vr(i.op0_register());
                 let dl: Vec<V> = (0..4).map(|l| self.xget(d, l)).collect();
                 let sl: Vec<V> = (0..4).map(|l| get(self, 1, l)).collect();
-                let w = [
-                    self.pack16(dl[0], dl[1]),
-                    self.pack16(dl[2], dl[3]),
-                    self.pack16(sl[0], sl[1]),
-                    self.pack16(sl[2], sl[3]),
-                ];
-                put(self, &w);
+                if self.f.tc {
+                    let of = self.emit(Op::Packed {
+                        op: Packed::PackSD,
+                        wide: true,
+                        a: [dl[0], dl[1], dl[2], dl[3]],
+                        b: [sl[0], sl[1], sl[2], sl[3]],
+                    });
+                    let mut r = vec![of];
+                    for lane in 1..4 {
+                        r.push(self.emit(Op::PackedLane { of, lane }));
+                    }
+                    put(self, &r);
+                } else {
+                    let w = [
+                        self.pack16(dl[0], dl[1]),
+                        self.pack16(dl[2], dl[3]),
+                        self.pack16(sl[0], sl[1]),
+                        self.pack16(sl[2], sl[3]),
+                    ];
+                    put(self, &w);
+                }
             }
             Cvttps2pi_mm_xmmm64 | Cvtps2pi_mm_xmmm64 => {
                 let near = i.code() == Cvtps2pi_mm_xmmm64;
@@ -3818,8 +3888,30 @@ impl Fe<'_> {
                 Psubd_mm_mmm64 | Psubd_xmm_xmmm128 => Some(Packed::SubD),
                 Psllq_mm_mmm64 | Psllq_xmm_xmmm128 => Some(Packed::ShlQ),
                 Psrlq_mm_mmm64 | Psrlq_xmm_xmmm128 => Some(Packed::ShrQ),
+                // The word, dword and qword forms that are shifts and masks on the lanes
+                // below: whole, a chain of them with the forms above and `packed_moves`'s
+                // stays in a vector register.
+                Paddw_mm_mmm64 | Paddw_xmm_xmmm128 => Some(Packed::AddW),
+                Psubw_mm_mmm64 | Psubw_xmm_xmmm128 => Some(Packed::SubW),
+                Paddsw_mm_mmm64 | Paddsw_xmm_xmmm128 => Some(Packed::AddSW),
+                Psubsw_mm_mmm64 | Psubsw_xmm_xmmm128 => Some(Packed::SubSW),
+                Psubusw_mm_mmm64 | Psubusw_xmm_xmmm128 => Some(Packed::SubUW),
+                Pmaxsw_mm_mmm64 | Pmaxsw_xmm_xmmm128 => Some(Packed::MaxSW),
+                Pminsw_mm_mmm64 | Pminsw_xmm_xmmm128 => Some(Packed::MinSW),
+                Psllw_mm_mmm64 | Psllw_xmm_xmmm128 => Some(Packed::ShlW),
+                Psrlw_mm_mmm64 | Psrlw_xmm_xmmm128 => Some(Packed::ShrW),
+                Psraw_mm_mmm64 | Psraw_xmm_xmmm128 => Some(Packed::SarW),
+                Pslld_mm_mmm64 | Pslld_xmm_xmmm128 => Some(Packed::ShlD),
+                Psrld_mm_mmm64 | Psrld_xmm_xmmm128 => Some(Packed::ShrD),
+                Psrad_mm_mmm64 | Psrad_xmm_xmmm128 => Some(Packed::SarD),
+                Pcmpeqd_mm_mmm64 | Pcmpeqd_xmm_xmmm128 => Some(Packed::EqD),
+                Pcmpgtd_mm_mmm64 | Pcmpgtd_xmm_xmmm128 => Some(Packed::GtD),
+                Paddq_mm_mmm64 | Paddq_xmm_xmmm128 => Some(Packed::AddQ),
+                Psubq_mm_mmm64 | Psubq_xmm_xmmm128 => Some(Packed::SubQ),
                 _ => None,
             };
+            // A register with itself: on the lanes whatever is a constant or the register
+            // there (pxor, psubw, pcmpeqd, pand ..).
             let op = op.filter(|o| {
                 d != s
                     || matches!(
@@ -3829,6 +3921,15 @@ impl Fe<'_> {
                             | Packed::MulHUW
                             | Packed::ShlQ
                             | Packed::ShrQ
+                            | Packed::AddW
+                            | Packed::AddSW
+                            | Packed::ShlW
+                            | Packed::ShrW
+                            | Packed::SarW
+                            | Packed::ShlD
+                            | Packed::ShrD
+                            | Packed::SarD
+                            | Packed::AddQ
                     )
             });
             if let Some(op) = op {
@@ -3966,6 +4067,13 @@ impl Fe<'_> {
                 if k > 15 && op != Bin::ShrS {
                     let z = self.c(0);
                     vec![z; n]
+                } else if self.f.tc && k != 0 {
+                    let whole = match op {
+                        Bin::Shl => Packed::ShlW,
+                        Bin::ShrU => Packed::ShrW,
+                        _ => Packed::SarW,
+                    };
+                    self.packed_by(whole, d, k.min(15))
                 } else {
                     let kv = self.c(k.min(15));
                     d.iter().map(|&x| self.wshift(op, x, kv)).collect()
@@ -4051,6 +4159,11 @@ impl Fe<'_> {
             Psllq_mm_imm8 | Psllq_xmm_imm8 | Psrlq_mm_imm8 | Psrlq_xmm_imm8 => {
                 let k = i.immediate8() as u32;
                 let left = matches!(c, Psllq_mm_imm8 | Psllq_xmm_imm8);
+                // tc: whole, but for the counts that only move or clear lanes.
+                if self.f.tc && !matches!(k, 0 | 32 | 64..) {
+                    let whole = if left { Packed::ShlQ } else { Packed::ShrQ };
+                    return self.packed_by(whole, d, k);
+                }
                 let mut r = Vec::with_capacity(n);
                 for q in 0..n / 2 {
                     let (lo, hi) = (d[2 * q], d[2 * q + 1]);
@@ -4125,6 +4238,13 @@ impl Fe<'_> {
                 if k > 31 {
                     let z = self.c(0);
                     vec![z; n]
+                } else if self.f.tc && k != 0 {
+                    let whole = match op {
+                        Bin::Shl => Packed::ShlD,
+                        Bin::ShrU => Packed::ShrD,
+                        _ => Packed::SarD,
+                    };
+                    self.packed_by(whole, d, k)
                 } else {
                     d.iter().map(|&x| self.binc(op, x, k)).collect()
                 }
@@ -4161,6 +4281,24 @@ impl Fe<'_> {
         }
     }
 
+    /// tc: a shift of ir::Packed (ShlW .. SarD, ShlQ, ShrQ) of the lanes `d` by the count `k`
+    /// of an immediate form, which the caller has brought into the form's range.
+    fn packed_by(&mut self, op: Packed, d: &[V], k: u32) -> Vec<V> {
+        let n = d.len();
+        let (kv, z) = (self.c(k), self.c(0));
+        let of = self.emit(Op::Packed {
+            op,
+            wide: n == 4,
+            a: [d[0], d[1], d[n - 2], d[n - 1]],
+            b: [kv, z, z, z],
+        });
+        let mut r = vec![of];
+        for lane in 1..n as u8 {
+            r.push(self.emit(Op::PackedLane { of, lane }));
+        }
+        r
+    }
+
     /// `packed`'s lane moves (unpacks, shufps) and single arithmetic.
     fn packed_moves(
         &mut self,
@@ -4189,8 +4327,9 @@ impl Fe<'_> {
             r
         };
         // tc: one shuffle of the two registers (ir::Packed::UnpackB, UnpackW). The MMX low
-        // forms' 32-bit memory source stays on the lanes.
-        if self.f.tc && s.len() == n {
+        // forms read 32 bits of their source, register or memory: its upper lane, which the
+        // low shuffle doesn't select, is given as 0, and a memory source's load stays 32 bits.
+        if self.f.tc {
             let op = match c {
                 Punpcklbw_mm_mmm32 | Punpcklbw_xmm_xmmm128 => Some(Packed::UnpackB(false)),
                 Punpckhbw_mm_mmm64 | Punpckhbw_xmm_xmmm128 => Some(Packed::UnpackB(true)),
@@ -4199,7 +4338,19 @@ impl Fe<'_> {
                 _ => None,
             };
             if let Some(op) = op {
-                return pk(self, op);
+                if s.len() == n {
+                    return pk(self, op);
+                }
+                if let (2, &[low], Packed::UnpackB(false) | Packed::UnpackW(false)) = (n, s, op) {
+                    let z = self.c(0);
+                    let of = self.emit(Op::Packed {
+                        op,
+                        wide: false,
+                        a: [d[0], d[1], d[0], d[1]],
+                        b: [low, z, low, z],
+                    });
+                    return vec![of, self.emit(Op::PackedLane { of, lane: 1 })];
+                }
             }
         }
         match c {
@@ -5595,8 +5746,10 @@ impl Fe<'_> {
             // (the spin check, ir::Op::Spin, is the loop head's).
             Nop | Pause | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
             // tc: no-ops in the model (runtime interp_isa.rs; MMX state is kept apart from the
-            // x87's, so emms has nothing to do); mfence a fence where Rust mode emits one.
-            Sfence | Lfence | Emms => {}
+            // x87's, so emms has nothing to do, nor has 3DNow!'s femms, which is emms but for
+            // leaving the registers' contents undefined); mfence a fence where Rust mode emits
+            // one.
+            Sfence | Lfence | Emms | Femms => {}
             Mfence => {
                 if self.f.atomics {
                     // A load after the fence reads memory, not a store from before it: another
@@ -5994,6 +6147,11 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             frame: b.frame,
             n: 0,
         };
+        // A loop barrier is the head block's first op, as Rust mode's `runtime::loop_barrier()`
+        // comes before its spin check and its code. `fe.mem` is empty here (a block's own).
+        if f.barriers.contains(&b.pc) {
+            fe.emit(Op::Barrier);
+        }
         // A spin check heads the loop's head block, before its code (Rust mode's place).
         if b.end != End::RepLoop
             && let Some(&every) = f.spins.get(&b.pc)
@@ -6261,7 +6419,7 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 /// backend has no libm. rdtsc, f2xm1 .. fyl2xp1, rcp/rsqrt: runtime externs (`tcir_*`).
 /// pushfd/popfd and the single min/max: lowered for tc first, the JIT's regions unchanged.
 /// fnstenv .. frstor: tc's helper call (`tcir_fpu_image`). The segment register moves: tc's
-/// state words (`TC_SREGS`). The fences, emms, bt .. btc, bsf/bsr/tzcnt, haddps/hsubps,
+/// state words (`TC_SREGS`). The fences, emms, femms, bt .. btc, bsf/bsr/tzcnt, haddps/hsubps,
 /// movntq, the XMM packssdw and the rounding conversions (`Op::F32ToI32Near`): tc only.
 pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
@@ -6354,6 +6512,7 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Lfence
                 | Mnemonic::Mfence
                 | Mnemonic::Emms
+                | Mnemonic::Femms
                 | Mnemonic::Bt
                 | Mnemonic::Bts
                 | Mnemonic::Btr
@@ -6563,6 +6722,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Lfence
             | Mfence
             | Emms
+            | Femms
             | Bt
             | Bts
             | Btr
@@ -7254,6 +7414,11 @@ pub mod tcfn {
             FlowControl::IndirectBranch if ind_operand_ok(i) && i.mnemonic() == Mnemonic::Jmp => {
                 End::JmpInd
             }
+            // irops: a far jump through memory (`jmp m16:32`), to the pointer's offset: the
+            // dword `ind_target` loads at the operand's address. The selector is not read, as
+            // in Rust mode and the interpreter (tc codegen func.rs indirect_target; runtime
+            // interp_isa.rs control_flow).
+            FlowControl::IndirectBranch if i.code() == Code::Jmp_m1632 && mem_ok(i) => End::JmpInd,
             FlowControl::Return
                 if i.mnemonic() == Mnemonic::Ret
                     && matches!(i.op_count(), 0 | 1)
@@ -7263,6 +7428,8 @@ pub mod tcfn {
             }
             // irops: a far return with 32-bit operands.
             FlowControl::Return if matches!(i.code(), Code::Retfd | Code::Retfd_imm16) => End::Ret,
+            // irops: iretd, the return Rust mode makes of it (eip, then 8 bytes dropped).
+            FlowControl::Return if i.code() == Code::Iretd => End::Ret,
             _ => return Some(Err(())),
         }))
     }
@@ -7329,6 +7496,40 @@ pub mod tcfn {
         v
     }
 
+    /// What `form` refuses a function for when two of its pieces start at one address and
+    /// aren't the same code.
+    const TWICE: &str = "block twice";
+
+    /// The piece of one of tc's blocks that starts at `pc`, `f.instrs[from..]`, ending with
+    /// `end`: a block of the function. tc's blocks may overlap (one decoded from the middle of
+    /// another's instruction, a false entry a scan found, falls back into step with it), and
+    /// each is split after its calls, so two of them can each hold a piece starting at the
+    /// same address. Both were decoded from the same bytes there, so they are the same code as
+    /// far as the shorter goes, and where one stops first it falls through to the block that
+    /// holds the rest: the function keeps the first and drops this one. Err: the two differ
+    /// in their first instruction (none: the piece is only a trap's stop), which decoding the
+    /// same bytes can't give.
+    fn piece(f: &mut Formed, pc: u32, from: usize, end: End) -> Result<(), ()> {
+        if let Some(&k) = f.index.get(&(pc, 0)) {
+            let first = |from: usize, to: usize| f.instrs[from..to].first().map(|i| (i.ip32(), *i));
+            let kept = &f.blocks[k];
+            if first(kept.from, kept.to) != first(from, f.instrs.len()) {
+                return Err(());
+            }
+            f.instrs.truncate(from);
+            return Ok(());
+        }
+        f.index.insert((pc, 0), f.blocks.len());
+        f.blocks.push(SBlock {
+            pc,
+            frame: 0,
+            from,
+            to: f.instrs.len(),
+            end,
+        });
+        Ok(())
+    }
+
     /// The function at `entry` from its blocks (start address, instructions; the entry's block
     /// first is not required). A block runs on past calls (tc's builtin calls): it is split
     /// after each, the next instruction starting a block of its own. All or nothing: Err names
@@ -7347,6 +7548,7 @@ pub mod tcfn {
             inner: HashSet::new(),
             jumps: HashMap::new(),
             spins: HashMap::new(),
+            barriers: HashSet::new(),
             cpuid: None,
             atomics: false,
             siblings: None,
@@ -7364,6 +7566,9 @@ pub mod tcfn {
         let mut order: Vec<(u32, &[Instruction])> = blocks.to_vec();
         // The entry's block is block 0 (the region's pc).
         order.sort_by_key(|&(pc, _)| (pc != entry, pc));
+        // Where tc's blocks start, and the pieces after a call, a trap or a loop: entries, also
+        // where another block that overlaps goes on after a rep movs (`inner`).
+        let mut named: HashSet<u32> = order.iter().map(|&(pc, _)| pc).collect();
         for (pc, ins) in order {
             if ins.is_empty() {
                 continue;
@@ -7379,18 +7584,10 @@ pub mod tcfn {
                     // resume, starts a block. (An EXIT_NEXT at the trap would have the
                     // interpreter step it, or, at the start of one of tc's blocks, a dispatch
                     // entry of this function, come straight back.)
-                    if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                        return Err(reject(i, "block twice"));
-                    }
-                    f.blocks.push(SBlock {
-                        pc: at,
-                        frame: 0,
-                        from,
-                        to: f.instrs.len(),
-                        end: End::Gap(i.ip32()),
-                    });
+                    piece(&mut f, at, from, End::Gap(i.ip32())).map_err(|()| reject(i, TWICE))?;
                     at = i.next_ip32();
                     from = f.instrs.len();
+                    named.insert(at);
                     continue;
                 }
                 if is_rep_bulk(i) {
@@ -7399,17 +7596,12 @@ pub mod tcfn {
                     // no entry unless tc's block ends here too (`inner`). Its element loop's
                     // block comes after all of these (`loops`).
                     f.instrs.push(*i);
-                    if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                        return Err(reject(i, "block twice"));
+                    let head = f.blocks.len();
+                    piece(&mut f, at, from, End::RepBulk(usize::MAX))
+                        .map_err(|()| reject(i, TWICE))?;
+                    if f.blocks.len() > head {
+                        loops.push(head);
                     }
-                    loops.push(f.blocks.len());
-                    f.blocks.push(SBlock {
-                        pc: at,
-                        frame: 0,
-                        from,
-                        to: f.instrs.len(),
-                        end: End::RepBulk(usize::MAX),
-                    });
                     at = i.next_ip32();
                     from = f.instrs.len();
                     if k + 1 < ins.len() {
@@ -7421,30 +7613,15 @@ pub mod tcfn {
                     // A block of its own, looping on itself (End::Rep); the block so far falls
                     // into it, the code after it starts another.
                     if at != i.ip32() {
-                        if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                            return Err(reject(i, "block twice"));
-                        }
-                        f.blocks.push(SBlock {
-                            pc: at,
-                            frame: 0,
-                            from,
-                            to: f.instrs.len(),
-                            end: End::Stop(i.ip32()),
-                        });
+                        piece(&mut f, at, from, End::Stop(i.ip32()))
+                            .map_err(|()| reject(i, TWICE))?;
                     }
-                    if f.index.insert((i.ip32(), 0), f.blocks.len()).is_some() {
-                        return Err(reject(i, "block twice"));
-                    }
+                    let rep = f.instrs.len();
                     f.instrs.push(*i);
-                    f.blocks.push(SBlock {
-                        pc: i.ip32(),
-                        frame: 0,
-                        from: f.instrs.len() - 1,
-                        to: f.instrs.len(),
-                        end: End::Rep,
-                    });
+                    piece(&mut f, i.ip32(), rep, End::Rep).map_err(|()| reject(i, TWICE))?;
                     at = i.next_ip32();
                     from = f.instrs.len();
+                    named.insert(at);
                     continue;
                 }
                 let end = match end_of(i) {
@@ -7459,18 +7636,10 @@ pub mod tcfn {
                     Some(Ok(e)) => e,
                 };
                 f.instrs.push(*i);
-                if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                    return Err(reject(i, "block twice"));
-                }
-                f.blocks.push(SBlock {
-                    pc: at,
-                    frame: 0,
-                    from,
-                    to: f.instrs.len(),
-                    end,
-                });
+                piece(&mut f, at, from, end).map_err(|()| reject(i, TWICE))?;
                 at = i.next_ip32();
                 from = f.instrs.len();
+                named.insert(at);
                 if k + 1 < ins.len() && !matches!(end, End::Call | End::CallInd) {
                     return Err(reject(i, "code after a branch"));
                 }
@@ -7478,18 +7647,10 @@ pub mod tcfn {
             if from < f.instrs.len() {
                 // Falls through to the next block.
                 let next = f.instrs.last().map_or(at, |l| l.next_ip32());
-                if f.index.insert((at, 0), f.blocks.len()).is_some() {
-                    return Err(reject(&ins[0], "block twice"));
-                }
-                f.blocks.push(SBlock {
-                    pc: at,
-                    frame: 0,
-                    from,
-                    to: f.instrs.len(),
-                    end: End::Stop(next),
-                });
+                piece(&mut f, at, from, End::Stop(next)).map_err(|()| reject(&ins[0], TWICE))?;
             }
         }
+        f.inner.retain(|pc| !named.contains(pc));
         // The element loops, after the blocks an address names, which keep their numbers.
         for head in loops {
             let at = f.blocks[head].to - 1;

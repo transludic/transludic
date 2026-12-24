@@ -293,6 +293,16 @@ pub enum Op {
     /// 4096th time, by a count from 0 at the function's entry that its loops share. tc only
     /// (`tcir_spin`).
     Spin(bool),
+    /// A loop barrier at the head of a loop another thread may wait on or watch (tc's
+    /// func::barrier_heads, as Rust mode's `runtime::loop_barrier()`), the head block's first
+    /// op, before any spin check: a compiler barrier, so no guest memory access is forwarded,
+    /// hoisted or sunk across it (the loop's reads and writes happen in memory each time
+    /// round), then a safepoint: one load of the runtime's request word
+    /// (`tcir_safepoint_requests`) and, when it isn't 0, a call that returns
+    /// (`tcir_safepoint`: a suspended thread waits there). It reads and writes no guest CPU
+    /// state. A pass that replaces a loop's body, or carries guest memory across its head,
+    /// declines at a block that starts with one. No value. tc only.
+    Barrier,
     /// The value: rdtsc's low 32 bits from one reading of the counter (runtime::rdtsc, as Rust
     /// mode's `rdtsc()`); `RdtscHi` takes the same reading's high 32 bits. tc only
     /// (`tcir_rdtsc`).
@@ -488,6 +498,35 @@ pub enum Packed {
     MaddW,
     /// psadbw: per 8 bytes, the sum of |a - b| of the unsigned bytes, in 16 bits, the rest 0.
     SadB,
+    /// tc only, from here on (front.rs `packed`): the word, dword and qword forms that the
+    /// other back ends compute on the dword lanes.
+    /// paddw, psubw: wrapping words.
+    AddW,
+    SubW,
+    /// paddsw, psubsw: signed saturation; psubusw: unsigned.
+    AddSW,
+    SubSW,
+    SubUW,
+    /// pmaxsw, pminsw.
+    MaxSW,
+    MinSW,
+    /// psllw, psrlw, psraw and pslld, psrld, psrad by the low qword of b (an immediate count
+    /// is that qword as constants). A count past 15 or 31 zeros every lane of the logical
+    /// ones and fills every lane of the arithmetic ones with its sign.
+    ShlW,
+    ShrW,
+    SarW,
+    ShlD,
+    ShrD,
+    SarD,
+    /// packssdw: `a`'s signed dwords to words, saturated, then `b`'s.
+    PackSD,
+    /// pcmpeqd, pcmpgtd (signed): all ones or 0.
+    EqD,
+    GtD,
+    /// paddq, psubq: wrapping qwords.
+    AddQ,
+    SubQ,
 }
 
 /// The x87 stack as the interpreter keeps it (runtime fpu.rs): f64 st[8] at S_ST and the top
@@ -1039,7 +1078,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
-                Op::Spin(_) | Op::Rdtsc | Op::Fence | Op::Count(_) => true,
+                Op::Spin(_) | Op::Barrier | Op::Rdtsc | Op::Fence | Op::Count(_) => true,
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
                 }

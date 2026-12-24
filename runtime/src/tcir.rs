@@ -273,6 +273,11 @@ fn translated_exit_kinds() {
     use crate::exit_kind::{self, pack};
     use crate::machine::{Target, func_slot};
 
+    // `call_leaf` reads the process-wide bound on nested calls (interrupt::max_depth), which
+    // an interpreter test holds at 0 from its interrupt request until it is served: a leaf
+    // called then is refused and its wrapper returns the entry. Take turns with those tests.
+    #[cfg(feature = "interp")]
+    let _serial = crate::interp::tests::serial();
     const PC: u32 = 0xfedc_ba98;
     unsafe extern "C-unwind" fn body(st: *mut u8, _: *mut u8, _: u32) -> u64 {
         let ctx = unsafe { ctx_of(st) };
@@ -412,6 +417,14 @@ pub unsafe fn shim(st: *mut u8, entry: u32, f: FuncFn) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tcir_spin() {
     crate::spin_wait();
+}
+
+/// A loop barrier's safepoint (jit ir::Op::Barrier), called only while the request word
+/// (`tcir_safepoint_requests`, interrupt.rs SAFEPOINT_REQUESTS) isn't 0: what Rust mode's
+/// `runtime::loop_barrier()` calls then. It returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_safepoint() {
+    crate::interrupt::safepoint();
 }
 
 /// rdtsc (jit ir::Op::Rdtsc): `runtime::rdtsc`, as Rust mode's `rdtsc()`.

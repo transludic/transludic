@@ -412,6 +412,23 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 self.pass_state(ip.to_addr());
                 break;
             }
+            if self.traverse.stop_at(ip.to_addr()) {
+                // A jump table starts here (tables.rs): the block ends before it, and
+                // padding alone is no block.
+                if instrs
+                    .iter()
+                    .all(|i: &Instr| super::tables::is_padding(&i.iced))
+                {
+                    anyhow::bail!("a jump table starts at {:08x}", ip.to_addr());
+                }
+                let last = instrs.last().map(|i| i.iced.to_string());
+                log::info!(
+                    "block {block_ip} ends at jump table {:08x} after {}",
+                    ip.to_addr(),
+                    last.unwrap_or_default()
+                );
+                break;
+            }
             Self::check_empty(&data[decoder.position()..])?;
 
             let instr = decoder.decode();

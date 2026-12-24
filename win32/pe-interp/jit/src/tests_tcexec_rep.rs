@@ -4,6 +4,8 @@
 //! runtime path, so what they must do is held to a model of the Intel SDM's here (vol. 2B
 //! MOVS, STOS, REP), and what a program does with a copy of its code (runtime code_copy.rs)
 //! to calls through the copy.
+//! And `repe`/`repne` `cmps` and `scas` (front.rs End::Rep, a loop in the compiled code), held
+//! to a model of the SDM's CMPS, SCAS and REPE/REPNE and to values worked out by hand.
 
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
@@ -16,13 +18,16 @@ use runtime::{Context, Flags, FuncFn};
 
 use crate::tests_exec::{Asm, case};
 use crate::tests_ir::tc_blocks;
-use crate::tests_tcexec_fns::{DATA, DATA_LEN, Hooks, STACK, check_hooked, fun};
+use crate::tests_tcexec_fns::{
+    DATA, DATA_LEN, Fun, Hooks, STACK, check_hooked, check_hooked_ran, fun,
+};
 use crate::{front, ir};
 
 /// `Out::regs`' order.
 const EAX: usize = 0;
 const ECX: usize = 1;
 const EDX: usize = 2;
+const EBX: usize = 3;
 const ESI: usize = 4;
 const EDI: usize = 5;
 const EBP: usize = 7;
@@ -376,6 +381,15 @@ fn tc_rep_bulk_columns() {
     assert_eq!(
         count_in(&[
             (0x1000, &[0xf3, 0xa5][..]),
+            (0x1002, &[0xf3, 0xaa, 0xc3][..])
+        ]),
+        (2, 0, 5, vec![0x1000, 0x1002], 3)
+    );
+    // The first block runs on over the second (front.rs `piece`): each rep once, and the
+    // second block's start an entry although the first goes on there too.
+    assert_eq!(
+        count_in(&[
+            (0x1000, &[0xf3, 0xa5, 0xf3, 0xaa, 0xc3][..]),
             (0x1002, &[0xf3, 0xaa, 0xc3][..])
         ]),
         (2, 0, 5, vec![0x1000, 0x1002], 3)
@@ -961,4 +975,615 @@ fn fault_in(name: &str, mode: String) {
     };
     check_hooked(name, vec![fun(&case_name, body, vec![])], 1, &hooks);
     panic!("no fault (stack {STACK:#x})");
+}
+
+/// The tracked flags (CF PF ZF SF OF) of `a - b` on `size` bytes (Intel SDM vol. 2B CMP, SUB).
+fn sub_flags(a: u32, b: u32, size: u32) -> u32 {
+    let bits = size * 8;
+    let mask = if bits == 32 { !0 } else { (1 << bits) - 1 };
+    let (a, b) = (a & mask, b & mask);
+    let r = a.wrapping_sub(b) & mask;
+    let sign = 1 << (bits - 1);
+    let mut f = 0;
+    if a < b {
+        f |= 1;
+    }
+    if (r as u8).count_ones() % 2 == 0 {
+        f |= 4;
+    }
+    if r == 0 {
+        f |= 0x40;
+    }
+    if r & sign != 0 {
+        f |= 0x80;
+    }
+    if (a ^ b) & (a ^ r) & sign != 0 {
+        f |= 0x800;
+    }
+    f
+}
+
+/// The setcc results the cases store after the instruction, from the tracked flags: b, z, s, o,
+/// p, l, be, le.
+fn conditions(f: u32) -> [u8; 8] {
+    let (cf, pf, zf) = (f & 1 != 0, f & 4 != 0, f & 0x40 != 0);
+    let (sf, of) = (f & 0x80 != 0, f & 0x800 != 0);
+    [cf, zf, sf, of, pf, sf != of, cf || zf, zf || sf != of].map(|c| c as u8)
+}
+
+/// REPE/REPNE CMPS/SCAS as the SDM's operation sections give them (vol. 2B CMPS, SCAS and
+/// REP/REPE/REPNE): while ecx isn't 0, compare, step by the size (down with DF), ecx - 1, and
+/// stop if ZF isn't the prefix's. A count of 0 compares nothing and leaves the flags.
+/// Returns esi, edi, ecx, the flags and how it ended (0: no iteration, 1: stopped by ZF with
+/// the count not yet 0, 2: the count ran out).
+#[allow(clippy::too_many_arguments)]
+fn compare_model(
+    m: &[u8],
+    (mut src, mut dst, mut count): (u32, u32, u32),
+    acc: u32,
+    mut flags: u32,
+    size: u32,
+    down: bool,
+    repe: bool,
+    scas: bool,
+) -> (u32, u32, u32, u32, usize) {
+    let step = if down { size.wrapping_neg() } else { size };
+    let mut how = 0;
+    while count != 0 {
+        let a = if scas { acc } else { get(m, src, size) };
+        flags = sub_flags(a, get(m, dst, size), size);
+        if !scas {
+            src = src.wrapping_add(step);
+        }
+        dst = dst.wrapping_add(step);
+        count -= 1;
+        how = 2;
+        if (flags & 0x40 != 0) != repe {
+            how = if count != 0 { 1 } else { 2 };
+            break;
+        }
+    }
+    (src, dst, count, flags, how)
+}
+
+const ARITH: u32 = 0x8c5;
+/// The arrays of the compare cases, 8 elements of up to 4 bytes each: A; B, equal to A but at
+/// one element; C, different from A but at one element; D, the accumulator's value but at one
+/// element; E, other values than the accumulator's but at one element.
+const ARRAYS: [u32; 5] = [0x40, 0x60, 0x80, 0xa0, 0xc0];
+/// Where the cases store their setcc results.
+const CONDS: u32 = 0x1f0;
+
+type Form = (&'static str, u32, bool, bool, Rep);
+
+fn compare_forms() -> [Form; 12] {
+    [
+        ("repe cmpsb", 1, true, false, |a| a.repe().cmpsb()),
+        ("repe cmpsw", 2, true, false, |a| a.repe().cmpsw()),
+        ("repe cmpsd", 4, true, false, |a| a.repe().cmpsd()),
+        ("repne cmpsb", 1, false, false, |a| a.repne().cmpsb()),
+        ("repne cmpsw", 2, false, false, |a| a.repne().cmpsw()),
+        ("repne cmpsd", 4, false, false, |a| a.repne().cmpsd()),
+        ("repe scasb", 1, true, true, |a| a.repe().scasb()),
+        ("repe scasw", 2, true, true, |a| a.repe().scasw()),
+        ("repe scasd", 4, true, true, |a| a.repe().scasd()),
+        ("repne scasb", 1, false, true, |a| a.repne().scasb()),
+        ("repne scasw", 2, false, true, |a| a.repne().scasw()),
+        ("repne scasd", 4, false, true, |a| a.repne().scasd()),
+    ]
+}
+
+/// What follows a repeated compare before the conditions are read: nothing (they read its
+/// flags), a compare that replaces every flag (its own are dead on the way out), or an inc,
+/// which keeps its CF and replaces the rest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    Read,
+    Dead,
+    Carry,
+}
+
+/// A compare case: the pointers set, flags from a compare of edx, the instruction, `after`,
+/// then every kind of condition read from the flags (also what the function leaves for its
+/// caller).
+fn compare_case(form: Form, down: bool, after: After) -> (String, Asm) {
+    let (what, size, repe, scas, rep) = form;
+    let tail = ["", ", flags dead", ", carry kept"][after as usize];
+    let first = if down { 7 * size } else { 0 };
+    let other = match (scas, repe) {
+        (false, true) => ARRAYS[1],
+        (false, false) => ARRAYS[2],
+        (true, true) => ARRAYS[3],
+        (true, false) => ARRAYS[4],
+    };
+    case(format!("{what}, df {down}{tail}"), move |a| {
+        a.mov(esi, (DATA + ARRAYS[0] + first) as i32)?;
+        a.mov(edi, (DATA + other + first) as i32)?;
+        a.cmp(edx, 0x4000_0000)?;
+        if down {
+            a.std()?;
+        }
+        rep(a)?;
+        match after {
+            After::Read => {}
+            After::Dead => a.cmp(ebx, ebx)?,
+            After::Carry => a.inc(ebx)?,
+        }
+        a.setb(byte_ptr(DATA + CONDS))?;
+        a.setz(byte_ptr(DATA + CONDS + 1))?;
+        a.sets(byte_ptr(DATA + CONDS + 2))?;
+        a.seto(byte_ptr(DATA + CONDS + 3))?;
+        a.setp(byte_ptr(DATA + CONDS + 4))?;
+        a.setl(byte_ptr(DATA + CONDS + 5))?;
+        a.setbe(byte_ptr(DATA + CONDS + 6))?;
+        a.setle(byte_ptr(DATA + CONDS + 7))?;
+        if down {
+            a.cld()?;
+        }
+        a.ret()
+    })
+}
+
+/// Every width, prefix, instruction and direction: counts 0 to 8 over 8 elements, the element
+/// that ends the scan at each place and nowhere (the count runs out), differences of every sign
+/// and carry, flags from before the instruction (kept when the count is 0), and all of esi,
+/// edi, ecx, the flags left for the caller and the conditions read after it against the
+/// model, for the compiled code and the interpreter alike. Each form must end all three ways.
+#[test]
+fn tc_rep_compare() {
+    for form in compare_forms() {
+        for down in [false, true] {
+            compare_grid(form, down, After::Read, false);
+        }
+    }
+}
+
+/// The same grid with the instruction's flags not read after it, or only its CF: the edges out
+/// of the block then carry a part of the flags word, or none of it (a memcmp whose result is
+/// only its pointers, or an sbb after it).
+#[test]
+fn tc_rep_compare_flags_unread() {
+    for form in compare_forms() {
+        for (down, after) in [(false, After::Dead), (true, After::Carry)] {
+            compare_grid(form, down, after, false);
+        }
+    }
+    let forms = compare_forms();
+    for form in [forms[0], forms[10]] {
+        for (down, after) in [(true, After::Dead), (false, After::Carry)] {
+            compare_grid(form, down, after, false);
+        }
+    }
+}
+
+/// The counted build (TC_IR_COUNT) keeps the loop through the head's test of ecx: the grid's
+/// states in which that head runs once (see `compare_grid`), and the instructions counted are
+/// the interpreter's steps.
+#[test]
+fn tc_rep_compare_counted() {
+    let forms = compare_forms();
+    for (form, down) in [
+        (forms[0], false),
+        (forms[4], true),
+        (forms[8], false),
+        (forms[9], true),
+    ] {
+        compare_grid(form, down, After::Read, true);
+    }
+}
+
+/// One form and direction of `tc_rep_compare`'s grid, in the counted build or not.
+fn compare_grid(form: Form, down: bool, after: After, counted: bool) {
+    // Flags of every kind before the instruction: equal; borrow; negative; overflow alone.
+    const EDX_IN: [u32; 4] = [0x4000_0000, 0x3fff_ffff, 0xc000_0000, 0x8000_0001];
+    const EBX_IN: [u32; 4] = [0x7fff_ffff, 0xffff_ffff, 0, 0x1234_56fe];
+    const ACC: [u32; 4] = [0, 0x80ff_7f01, 0x1234_5678, 0xffff_ffff];
+    let (what, size, repe, scas, _) = form;
+    let bits = size * 8;
+    let mask = if bits == 32 { !0 } else { (1u32 << bits) - 1 };
+    let (name, body) = compare_case(form, down, after);
+    // Each run's memory and esi, edi (as the case sets them), ecx, eax and edx.
+    let pre: Mutex<BTreeMap<usize, (Vec<u8>, [u32; 4])>> = Mutex::new(BTreeMap::new());
+    let ends = Mutex::new([0u32; 3]);
+    // The counted build counts the block's head every time it runs, and the interpreter the
+    // whole instruction once, so their counts agree only when the head runs once (reported to
+    // the coordinator, 2026-12-23): its grid keeps the states with a count of 0 and those that
+    // stop at the first pair.
+    let first = if down { 7 } else { 0 };
+    let once: Vec<usize> = (0..9 * 9 * 4)
+        .filter(|s| s % 9 == 0 || s / 9 % 9 == first)
+        .collect();
+    let state = |k: usize| if counted { once[k % once.len()] } else { k };
+    let prep = |k: usize, ctx: &mut Context| {
+        let s = state(k);
+        let (count, at, v) = (s as u32 % 9, s as u32 / 9 % 9, s / 81);
+        let acc = ACC[v];
+        // Never 0 on `size` bytes: 1, the sign bit, -1, the largest positive value.
+        let delta =
+            |j: u32| [1, 1 << (bits - 1), mask, (1 << (bits - 1)) - 1][(v + j as usize) % 4];
+        let mut m: Vec<u8> = (0..DATA_LEN)
+            .map(|n| (k as u32 * 29 + n * 13) as u8)
+            .collect();
+        for j in 0..8 {
+            let a = get(&m, DATA + ARRAYS[0] + j * size, size);
+            let (near, far) = (a.wrapping_add(delta(j)), acc.wrapping_add(delta(j)));
+            let hit = j == at;
+            for (n, x) in [
+                (1, if hit { near } else { a }),
+                (2, if hit { a } else { near }),
+                (3, if hit { far } else { acc }),
+                (4, if hit { acc } else { far }),
+            ] {
+                put(&mut m, DATA + ARRAYS[n] + j * size, size, x);
+            }
+        }
+        for (n, &x) in m.iter().enumerate() {
+            ctx.memory.write::<u8>(DATA + n as u32, x);
+        }
+        let r = &mut ctx.cpu.regs;
+        (r.ecx, r.eax, r.edx) = (count, acc, EDX_IN[k % 4]);
+        r.ebx = EBX_IN[k / 4 % 4];
+        pre.lock()
+            .unwrap()
+            .insert(k, (m, [r.ecx, r.eax, r.edx, r.ebx]));
+    };
+    let oracle = |_: &str, k: usize, c: &_, i: &_| {
+        let (m, [count0, acc0, edx0, ebx0]) = pre.lock().unwrap()[&k].clone();
+        let first = if down { 7 * size } else { 0 };
+        let other = match (scas, repe) {
+            (false, true) => ARRAYS[1],
+            (false, false) => ARRAYS[2],
+            (true, true) => ARRAYS[3],
+            (true, false) => ARRAYS[4],
+        };
+        let (src0, dst0) = (DATA + ARRAYS[0] + first, DATA + other + first);
+        let before = sub_flags(edx0, 0x4000_0000, 4);
+        let (src, dst, count, flags, how) = compare_model(
+            &m,
+            (src0, dst0, count0),
+            acc0,
+            before,
+            size,
+            down,
+            repe,
+            scas,
+        );
+        ends.lock().unwrap()[how] += 1;
+        let (flags, ebx_out) = match after {
+            After::Read => (flags, ebx0),
+            After::Dead => (sub_flags(ebx0, ebx0, 4), ebx0),
+            After::Carry => {
+                // inc: the sum's ZF, SF and PF, OF from the largest positive value,
+                // and CF as the compare left it.
+                let sum = ebx0.wrapping_add(1);
+                let of = if sum == 0x8000_0000 { 0x800 } else { 0 };
+                (sub_flags(sum, 0, 4) & 0xc4 | of | flags & 1, sum)
+            }
+        };
+        let mut bad = Vec::new();
+        for (who, o) in [("compiled", c), ("interp", i)] {
+            let o: &crate::tests_tcexec_fns::Out = o;
+            for (r, v) in [
+                (ESI, src),
+                (EDI, dst),
+                (ECX, count),
+                (EAX, acc0),
+                (EDX, edx0),
+                (EBX, ebx_out),
+            ] {
+                if o.regs[r] != v {
+                    bad.push(format!("{who}: reg {r} {:#x}, want {v:#x}", o.regs[r]));
+                }
+            }
+            if o.flags & ARITH != flags {
+                bad.push(format!(
+                    "{who}: flags {:#x}, want {flags:#x}",
+                    o.flags & ARITH
+                ));
+            }
+            let conds = &o.mem[CONDS as usize..CONDS as usize + 8];
+            if conds != conditions(flags) {
+                bad.push(format!("{who}: conditions {conds:?}, flags {flags:#x}"));
+            }
+            if o.mem[..CONDS as usize] != m[..CONDS as usize] {
+                bad.push(format!("{who}: memory"));
+            }
+        }
+        bad
+    };
+    let hooks = Hooks {
+        prep: &prep,
+        oracle: &oracle,
+    };
+    let ran = check_hooked_ran(
+        "tc_rep_compare",
+        vec![Fun {
+            count: counted.then_some(0),
+            ..fun(&name, body, vec![])
+        }],
+        9 * 9 * 4,
+        &hooks,
+    );
+    // The harness skipped (no llvm-tools or cc on this host): nothing ended any way.
+    if !ran {
+        return;
+    }
+    let ends = *ends.lock().unwrap();
+    assert!(
+        ends.iter().all(|&n| n >= 16),
+        "{what}, df {down}: ends {ends:?}"
+    );
+}
+
+/// Values worked out by hand, not by the model: memcmp and strlen as VC 7.1 inlines them, a
+/// scan down that finds nothing, a compare that runs out equal, and a count of 0.
+#[test]
+fn tc_rep_compare_known() {
+    let text = |ctx: &mut Context, at: u32, s: &[u8]| {
+        for (n, &b) in s.iter().enumerate() {
+            ctx.memory.write::<u8>(DATA + at + n as u32, b);
+        }
+    };
+    // (the case, its inputs, then esi, edi, ecx and the tracked flags it must leave).
+    type Known = (
+        (String, Asm),
+        fn(&mut Context, &dyn Fn(&mut Context, u32, &[u8])),
+        [u32; 4],
+        Option<u32>,
+    );
+    let v: Vec<Known> = vec![
+        (
+            // "abcdX..." against "abcdY...", 8 bytes: the fifth pair differs, 3 left;
+            // 0x58 - 0x59 = 0xff: borrow, negative, eight bits set (even parity), no overflow.
+            // The flags before the instruction are none of these (8 - 1 = 7, three bits).
+            case("memcmp differs", |a| {
+                a.mov(esi, (DATA + 0x40) as i32)?;
+                a.mov(edi, (DATA + 0x60) as i32)?;
+                a.mov(ecx, 8)?;
+                a.cmp(ecx, 1)?;
+                a.repe().cmpsb()?;
+                a.ret()
+            }),
+            |ctx, text| {
+                text(ctx, 0x40, b"abcdXfgh");
+                text(ctx, 0x60, b"abcdYfgh");
+            },
+            [DATA + 0x45, DATA + 0x65, 3, 0x85],
+            None,
+        ),
+        (
+            // Equal throughout: the count runs out on an equal pair (0: zero, even parity).
+            // The flags before the instruction are those of 2 - 9 (borrow, negative, not zero).
+            case("memcmp equal", |a| {
+                a.mov(esi, (DATA + 0x40) as i32)?;
+                a.mov(edi, (DATA + 0x60) as i32)?;
+                a.mov(ecx, 2)?;
+                a.cmp(ecx, 9)?;
+                a.repe().cmpsd()?;
+                a.ret()
+            }),
+            |ctx, text| {
+                text(ctx, 0x40, b"abcdXfgh");
+                text(ctx, 0x60, b"abcdXfgh");
+            },
+            [DATA + 0x48, DATA + 0x68, 0, 0x44],
+            None,
+        ),
+        (
+            // strlen("hello"): six bytes scanned from a count of -1, the last one equal to al.
+            // The flags before the instruction are the or's (-1: negative, not zero).
+            case("strlen", |a| {
+                a.mov(edi, (DATA + 0x40) as i32)?;
+                a.xor(eax, eax)?;
+                a.or(ecx, -1)?;
+                a.repne().scasb()?;
+                a.ret()
+            }),
+            |ctx, text| text(ctx, 0x40, b"hello\0xy"),
+            [DATA, DATA + 0x46, 0xffff_fff9, 0x44],
+            Some(0),
+        ),
+        (
+            // Down from the third dword, none equal to eax: the count runs out on
+            // 0x8000_0000 - 1 = 0x7fff_ffff: overflow, low byte 0xff (even parity), no borrow.
+            case("scan down, not found", |a| {
+                a.mov(edi, (DATA + 0x48) as i32)?;
+                a.mov(ecx, 3)?;
+                a.mov(eax, 0x8000_0000u32 as i32)?;
+                a.std()?;
+                a.repne().scasd()?;
+                a.cld()?;
+                a.ret()
+            }),
+            |ctx, text| text(ctx, 0x40, &[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]),
+            [DATA, DATA + 0x3c, 0, 0x804],
+            Some(0x8000_0000),
+        ),
+        (
+            // A count of 0: nothing compared, the flags of 1 - 2 (borrow, negative, 0xff) stay.
+            case("count 0", |a| {
+                a.mov(edi, (DATA + 0x40) as i32)?;
+                a.mov(eax, 1)?;
+                a.cmp(eax, 2)?;
+                a.mov(ecx, 0)?;
+                a.repe().scasw()?;
+                a.ret()
+            }),
+            |_, _| {},
+            [DATA, DATA + 0x40, 0, 0x85],
+            Some(1),
+        ),
+        (
+            // memcmp's result as VC 7.1 makes it: the fifth pair's borrow (0x58 - 0x59) into
+            // sbb, which reads only CF: -1, with its own flags (borrow, negative, 0xff). The
+            // flags before the instruction have no borrow (8 - 1).
+            case("memcmp below, sbb", |a| {
+                a.mov(esi, (DATA + 0x40) as i32)?;
+                a.mov(edi, (DATA + 0x60) as i32)?;
+                a.mov(ecx, 8)?;
+                a.cmp(ecx, 1)?;
+                a.repe().cmpsb()?;
+                a.sbb(eax, eax)?;
+                a.ret()
+            }),
+            |ctx, text| {
+                text(ctx, 0x40, b"abcdXfgh");
+                text(ctx, 0x60, b"abcdYfgh");
+            },
+            [DATA + 0x45, DATA + 0x65, 3, 0x85],
+            Some(0xffff_ffff),
+        ),
+        (
+            // The other way round, 0x59 - 0x58: no borrow, sbb gives 0 (zero, even parity),
+            // though the flags before the instruction had one (8 - 9).
+            case("memcmp above, sbb", |a| {
+                a.mov(esi, (DATA + 0x40) as i32)?;
+                a.mov(edi, (DATA + 0x60) as i32)?;
+                a.mov(ecx, 8)?;
+                a.cmp(ecx, 9)?;
+                a.repe().cmpsb()?;
+                a.sbb(eax, eax)?;
+                a.ret()
+            }),
+            |ctx, text| {
+                text(ctx, 0x40, b"abcdYfgh");
+                text(ctx, 0x60, b"abcdXfgh");
+            },
+            [DATA + 0x45, DATA + 0x65, 3, 0x44],
+            Some(0),
+        ),
+        (
+            // DF is still set after a compare down: three equal bytes from the last one, then
+            // lodsb reads the 'X' at +0x44 and steps esi down once more. The flags before the
+            // instruction are those of 3 - 9 (borrow, negative, not zero).
+            case("compare down, then lodsb", |a| {
+                a.mov(eax, 0)?;
+                a.mov(esi, (DATA + 0x47) as i32)?;
+                a.mov(edi, (DATA + 0x67) as i32)?;
+                a.mov(ecx, 3)?;
+                a.cmp(ecx, 9)?;
+                a.std()?;
+                a.repe().cmpsb()?;
+                a.lodsb()?;
+                a.cld()?;
+                a.ret()
+            }),
+            |ctx, text| {
+                text(ctx, 0x40, b"abcdXfgh");
+                text(ctx, 0x60, b"abcdXfgh");
+            },
+            [DATA + 0x43, DATA + 0x64, 0, 0x44],
+            Some(0x58),
+        ),
+    ];
+    for ((name, body), set, [src, dst, count, flags], acc) in v {
+        let prep = |_: usize, ctx: &mut Context| {
+            ctx.cpu.regs.esi = DATA;
+            set(ctx, &text);
+        };
+        let oracle = |_: &str, _: usize, c: &crate::tests_tcexec_fns::Out, i: &_| {
+            for o in [c, i] {
+                let o: &crate::tests_tcexec_fns::Out = o;
+                assert_eq!(
+                    (o.regs[ESI], o.regs[EDI], o.regs[ECX], o.flags & ARITH),
+                    (src, dst, count, flags),
+                    "{name}"
+                );
+                if let Some(acc) = acc {
+                    assert_eq!(o.regs[EAX], acc, "{name}: eax");
+                }
+            }
+            Vec::new()
+        };
+        let hooks = Hooks {
+            prep: &prep,
+            oracle: &oracle,
+        };
+        check_hooked(
+            "tc_rep_compare_known",
+            vec![fun(&name, body, vec![])],
+            2,
+            &hooks,
+        );
+    }
+}
+
+/// The compare's flags are made where the instruction ends, not each time round: the block
+/// that loops on itself has no parity count (PF, the costliest flag) before its back edge.
+/// The counted build keeps the edge through the head's test of ecx.
+#[test]
+fn tc_rep_compare_shape() {
+    let (name, body) = compare_case(compare_forms()[0], false, After::Read);
+    crate::tests_tcexec_fns::check_ir(
+        "tc_rep_compare_shape",
+        vec![fun(&name, body, vec![])],
+        4,
+        &Hooks::none(),
+        false,
+        |ll| {
+            // A block's text is cut into parts at its branches (`b1`, `b1_t1`, `b1_f2`, ..).
+            // The parts of the block that loops on itself, each with its text and the labels
+            // it branches to.
+            let mut loops = 0;
+            for f in ll.split("\ndefine ").skip(1) {
+                let mut parts: Vec<(&str, &str)> = Vec::new();
+                for part in f.split("\nb").skip(1) {
+                    let Some((label, text)) = part.split_once(":\n") else {
+                        continue;
+                    };
+                    parts.push((label, text));
+                }
+                let targets = |text: &str| -> Vec<String> {
+                    text.split("label %b")
+                        .skip(1)
+                        .map(|t| {
+                            t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .next()
+                                .unwrap()
+                                .to_string()
+                        })
+                        .collect()
+                };
+                let block = |label: &str| label.split('_').next().unwrap().to_string();
+                for &(head, _) in parts.iter().filter(|(l, _)| !l.contains('_')) {
+                    // The parts of this block from which its own head is reached again.
+                    let own: Vec<&(&str, &str)> =
+                        parts.iter().filter(|(l, _)| block(l) == head).collect();
+                    let mut back: Vec<&str> = Vec::new();
+                    loop {
+                        let n = back.len();
+                        for (l, text) in &own {
+                            if !back.contains(l)
+                                && targets(text)
+                                    .iter()
+                                    .any(|t| t == head || back.contains(&t.as_str()))
+                            {
+                                back.push(l);
+                            }
+                        }
+                        if back.len() == n {
+                            break;
+                        }
+                    }
+                    if back.is_empty() {
+                        continue;
+                    }
+                    loops += 1;
+                    assert!(back.contains(&head), "the head is on the loop:\n{f}");
+                    for (l, text) in &own {
+                        assert!(
+                            !back.contains(l) || !text.contains("ctpop"),
+                            "flags built on the way round the loop, in b{l}:\n{f}"
+                        );
+                    }
+                    // The exit builds them.
+                    assert!(
+                        own.iter().any(|(_, text)| text.contains("ctpop")),
+                        "no flags at the exit:\n{f}"
+                    );
+                }
+            }
+            assert!(loops > 0, "no block loops on itself:\n{ll}");
+        },
+    );
 }

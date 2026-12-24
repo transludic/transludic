@@ -1575,6 +1575,8 @@ pub(super) fn loops(
     let mut exclude = vec![false; r.blocks.len()];
     exclude[entry] = true;
     for (i, b) in r.blocks.iter().enumerate() {
+        // A loop barrier heads the block: no versioned copy, each round's accesses as written.
+        exclude[i] |= b.ops.contains(&Op::Barrier);
         for op in &b.ops {
             match op {
                 Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) if e.to as usize != i => {
