@@ -4120,13 +4120,13 @@ fn module_tc_inner(
         // preempt LLVM's vectorizer on independent ranges.
         s += "!12 = distinct !{!12, !13}\n!13 = !{!\"llvm.loop.vectorize.followup_epilogue\", !14}\n!14 = !{!\"llvm.loop.unroll.count\", i32 4}\n";
     }
-    // The object cache keys the entire module text. Unused branch weights
-    // would invalidate unrelated functions when switching x87 modes.
     if s.contains("@tcir_safepoint_requests") {
         // ir::Op::Barrier: the runtime's request word (interrupt.rs SAFEPOINT_REQUESTS) and
         // its hook's entry (runtime tcir.rs).
         s += "@tcir_safepoint_requests = external hidden global i32\ndeclare void @tcir_safepoint() cold\n";
     }
+    // The object cache keys the entire module text. Unused branch weights
+    // would invalidate unrelated functions when switching x87 modes.
     if s.contains("call i32 @tcir_call_nested(") {
         s += "declare i32 @tcir_call_nested(ptr, i32, i32, ptr)\n";
     }
