@@ -1580,12 +1580,11 @@ regs.esp = {stack_pointer:#x};
             bail!("--extern blocks are not supported with --functions");
         }
         let blocks = self.blocks;
-        // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit or flat DOS code,
+        // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit code,
         // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
         let ir_sel = tcir::selection().filter(|_| {
             tcir::ir_allowed(tcir::IrBlockers {
                 long: long_mode(),
-                flat_dos: self.module.is_flat_dos(),
                 coverage: coverage::on(),
                 call_profile: func::call_profile_on(),
                 trace: self.trace,

@@ -47,13 +47,14 @@ fn read_list(path: &str) -> HashSet<u32> {
         .collect()
 }
 
-/// What keeps a module in Rust mode whatever TC_IR picks: 64-bit or flat DOS code, the Rust-only
+/// What keeps a module in Rust mode whatever TC_IR picks: 64-bit code, the Rust-only
 /// instrumentation (coverage, call profiles, --trace), and TC_FOLD_LOW (runtime's guest-fold:
-/// IR code adds guest addresses to `mem` unfolded; issue 2425).
+/// IR code adds guest addresses to `mem` unfolded; issue 2425). Not a flat DOS module (issue
+/// 2852): its functions are lowered as front_dos.rs has them, each refused for itself
+/// (`try_ir`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct IrBlockers {
     pub long: bool,
-    pub flat_dos: bool,
     pub coverage: bool,
     pub call_profile: bool,
     pub trace: bool,
@@ -62,7 +63,7 @@ pub(super) struct IrBlockers {
 
 /// Whether a module may lower functions to IR.
 pub(super) fn ir_allowed(b: IrBlockers) -> bool {
-    !(b.long || b.flat_dos || b.coverage || b.call_profile || b.trace || b.fold_low)
+    !(b.long || b.coverage || b.call_profile || b.trace || b.fold_low)
 }
 
 /// The warning for the self-checks that are only in Rust-mode functions, if one is asked for
@@ -1211,14 +1212,14 @@ mod tests {
         assert!(w.contains("TC_ABI=check, TC_CMP=check: "), "{w}");
     }
 
-    /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425).
+    /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425). A flat
+    /// DOS module is none of them (issue 2852; tests_tcir_dos.rs).
     #[test]
     fn ir_blockers() {
         use super::{IrBlockers, ir_allowed};
         assert!(ir_allowed(IrBlockers::default()));
-        let each: [fn(&mut IrBlockers); 6] = [
+        let each: [fn(&mut IrBlockers); 5] = [
             |b| b.long = true,
-            |b| b.flat_dos = true,
             |b| b.coverage = true,
             |b| b.call_profile = true,
             |b| b.trace = true,
