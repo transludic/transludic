@@ -113,6 +113,10 @@
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// The words of the vector registers across calls.
+#[path = "facts_lanes.rs"]
+pub mod lanes;
+
 pub const EBX: usize = 3;
 pub const ESI: usize = 4;
 pub const EDI: usize = 5;
