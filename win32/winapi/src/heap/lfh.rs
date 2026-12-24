@@ -17,7 +17,7 @@ use runtime::Memory;
 
 use crate::fxhash::FxHashMap;
 
-use super::{BINNED, Heap, SLACK};
+use super::{BINNED, Core, SLACK};
 
 /// Blocks in a group (Wine: GROUP_BLOCK_COUNT, the bits of free_bits less GROUP_FLAG_FREE).
 pub(super) const GROUP_SLOTS: u32 = 31;
@@ -109,7 +109,7 @@ fn wine_bin_size(bin: usize) -> u64 {
     min.saturating_add(i.saturating_add(1).saturating_mul(step))
 }
 
-impl Heap {
+impl Core {
     /// HeapCreate's flags that matter after: HEAP_NO_SERIALIZE (no LFH, and HeapSetInformation
     /// can't turn it on). A growable heap without it gets the LFH front end (Wine: RtlCreateHeap
     /// allocates heap->bins for HEAP_GROWABLE heaps), as the reported Windows version has it:
@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn counters_survive_lfh_opt_in() {
         let mut mem = Memory::leak_new(0x20000);
-        let mut h = Heap::new(0x10000, 0x10000);
+        let mut h = Core::new(0x10000, 0x10000);
         h.lfh = Some(Default::default());
         h.lfh_opt_in = true;
         // The first bin enables after 16 requests, but never before opt-in.
@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn first_enabled_bin_activates_groups_automatically() {
         let mut mem = Memory::leak_new(0x20000);
-        let mut h = Heap::new(0x10000, 0x10000);
+        let mut h = Core::new(0x10000, 0x10000);
         h.lfh = Some(Default::default());
         for _ in 0..16 {
             let p = h.alloc(&mut mem, 8);
@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn open_groups_are_ordered_and_separated_by_slot_size() {
         let mut mem = Memory::leak_new(0x20000);
-        let mut h = Heap::new(0x10000, 0x10000);
+        let mut h = Core::new(0x10000, 0x10000);
         h.lfh = Some(Default::default());
         let mut first = Vec::new();
         for size in [8, 24] {
