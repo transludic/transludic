@@ -83,6 +83,8 @@ mod tests_tcir_overlap;
 #[cfg(test)]
 mod tests_tcir_tables;
 #[cfg(test)]
+mod tests_tcir_whole;
+#[cfg(test)]
 mod tests_waits;
 #[cfg(test)]
 mod tests_wordframe;
@@ -172,6 +174,35 @@ pub fn long_mode() -> bool {
 /// the runtime's x64 feature (tools/translate_program.sh turns it on). Off, 32-bit SSE stays
 /// untranslated and the output is as without the option.
 pub static SSE32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the output is compiled for (tc --target).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// A native target: a function lowered to IR stays one function whatever its size
+    /// (func::MAX_FUNC_BLOCKS).
+    Native,
+    /// A browser's wasm.
+    Wasm,
+}
+
+impl std::str::FromStr for Target {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "native" => Ok(Target::Native),
+            "wasm" => Ok(Target::Wasm),
+            _ => Err(format!("{s}: the targets are native and wasm")),
+        }
+    }
+}
+
+/// The target tc was given (`target` reads it).
+pub static TARGET: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
+
+/// What the output is compiled for. None: portable, it has to do for every target.
+fn target() -> Option<Target> {
+    TARGET.get().copied()
+}
 
 /// Whether this module's SSE instructions are translated.
 pub fn sse() -> bool {
@@ -1613,6 +1644,64 @@ regs.esp = {stack_pointer:#x};
         Ok(parts)
     }
 
+    /// The module's functions. For a native target, those the IR takes (`sel`: TC_IR's selection)
+    /// aren't split at any size. One the IR refuses goes to rustc, which can't have it whole, so
+    /// it is split as without --target, and its chunks are tried one by one; so is one with a
+    /// TC_IR_SKIP address in it (a chunk's, from a split build). `kept`: TC_KEEP_FUNCS is set,
+    /// and the functions it leaves out go to rustc whatever they are, so all are split as without
+    /// --target. An explicit `limit` (TC_MAX_FUNC_BLOCKS) splits every function above it, large
+    /// switch tables included.
+    fn partition(
+        &self,
+        sel: Option<&tcir::Selection>,
+        target: Option<Target>,
+        kept: bool,
+        limit: Option<usize>,
+    ) -> func::Partition {
+        let whole = target == Some(Target::Native) && !kept && limit.is_none();
+        let mut refused = std::collections::BTreeSet::new();
+        loop {
+            let part = func::partition_selected(
+                self.blocks,
+                self.jump_targets,
+                self.module.entry_point().to_addr(),
+                self.entries,
+                |pc| sel.is_some_and(|s| s.wants(pc)),
+                |f| {
+                    whole
+                        && !refused.contains(&f.entry)
+                        && sel.is_some_and(|s| {
+                            s.wants(f.entry) && !f.blocks.iter().any(|b| s.skip.contains(b))
+                        })
+                },
+                limit,
+            );
+            if !whole {
+                return part;
+            }
+            let large = |f: &&func::Func| f.blocks.len() > func::MAX_FUNC_BLOCKS;
+            let before = refused.len();
+            for f in part.funcs.iter().filter(large) {
+                if !refused.contains(&f.entry) && self.try_ir(f, &part, self.blocks).is_err() {
+                    refused.insert(f.entry);
+                }
+            }
+            if refused.len() == before {
+                log::info!(
+                    "functions over {} blocks: {} whole, {} refused by the IR",
+                    func::MAX_FUNC_BLOCKS,
+                    part.funcs
+                        .iter()
+                        .filter(large)
+                        .filter(|f| !refused.contains(&f.entry))
+                        .count(),
+                    refused.len()
+                );
+                return part;
+            }
+        }
+    }
+
     /// Function mode counterpart of gen_blocks: one Rust function per recovered x86 function.
     fn gen_funcs(&mut self, outdir: &str) -> Result<Vec<String>> {
         if self
@@ -1635,13 +1724,10 @@ regs.esp = {stack_pointer:#x};
                 fold_low: self.fold_low,
             })
         });
-        let part = func::partition_selected(
-            blocks,
-            self.jump_targets,
-            self.module.entry_point().to_addr(),
-            self.entries,
-            |pc| ir_sel.is_some_and(|s| s.wants(pc)),
-            // An explicit limit also applies to large switch tables.
+        let part = self.partition(
+            ir_sel,
+            target(),
+            func::keep_list().is_some(),
             std::env::var("TC_MAX_FUNC_BLOCKS")
                 .ok()
                 .and_then(|v| v.parse().ok()),

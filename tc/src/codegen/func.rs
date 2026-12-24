@@ -67,11 +67,16 @@ pub struct Partition {
 }
 
 /// Larger functions are split into consecutive chunks, each compiled as its own function,
-/// except for compact IR switches below. LLVM's time grows faster than linearly with function size
-/// (SoftDrv's 2127-block DrawComplexSurface took 20+ minutes on its own). A chunk can't be
-/// structured, and every call into a split function returns through the trampoline, so its
-/// caller resumes mid-function. Render's OccludeBsp has 485 blocks.
-const MAX_FUNC_BLOCKS: usize = 500;
+/// except for compact IR switches below and, with --target native, every function lowered to
+/// IR. rustc's time grows faster than linearly with function size (SoftDrv's 2127-block
+/// DrawComplexSurface took 20+ minutes on its own; opt and llc take its IR whole in under a
+/// minute), and in a browser a large body with many entries has more locals than its first
+/// compiler tier's frames bear. A split function costs run time: a chunk can't be structured,
+/// a jump into another chunk goes through the trampoline, and the first one after a call
+/// unwinds every caller, which resumes mid-function. (The trampoline also serves interrupts: a
+/// loop without calls in one function isn't interrupted, whatever its size.) Render's OccludeBsp
+/// has 485 blocks.
+pub(super) const MAX_FUNC_BLOCKS: usize = 500;
 
 thread_local! {
     /// Set while gen_func_instr catches a codegen panic, whose message the panic hook (see
@@ -231,16 +236,19 @@ pub fn partition(
         module_entry,
         extra_entries,
         |_| false,
+        |_| false,
         None,
     )
 }
 
+/// `whole`: the functions that stay whole at any size, unless `limit` sets one.
 pub(super) fn partition_selected(
     blocks: &HashMap<u32, Block>,
     jump_targets: &HashMap<u32, Vec<u32>>,
     module_entry: u32,
     extra_entries: &[u32],
     wants_ir: impl Fn(u32) -> bool,
+    whole: impl Fn(&Func) -> bool,
     limit: Option<usize>,
 ) -> Partition {
     let mut succs: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -330,8 +338,9 @@ pub(super) fn partition_selected(
     funcs.retain(|f| {
         if f.blocks.len() <= max
             || (limit.is_none()
-                && f.blocks.iter().copied().all(&wants_ir)
-                && compact_switch(f, blocks, &succs))
+                && (whole(f)
+                    || (f.blocks.iter().copied().all(&wants_ir)
+                        && compact_switch(f, blocks, &succs))))
         {
             return true;
         }
