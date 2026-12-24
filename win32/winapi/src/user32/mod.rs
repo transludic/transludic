@@ -214,6 +214,8 @@ mod tests_raw_input_buffer;
 #[cfg(test)]
 mod tests_rawinput;
 #[cfg(test)]
+mod tests_resource_accel;
+#[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;

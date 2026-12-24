@@ -2174,9 +2174,16 @@ pub fn PostThreadMessageW(
     post_thread_message(ctx, idThread, Msg, wParam, lParam)
 }
 
-/// One accelerator of a table (RT_ACCELERATOR's ACCELTABLEENTRY: fFlags, wAnsi, wId, padding;
-/// 0x80 in fFlags marks the last one).
+/// One accelerator of a table (CreateAcceleratorTableA/W handle first, else RT_ACCELERATOR's
+/// ACCELTABLEENTRY: fFlags, wAnsi, wId, padding; 0x80 in fFlags marks the last one).
 fn accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
+    if let Some(entries) = super::resource::lookup_accel_table(table) {
+        return entries;
+    }
+    read_resource_accelerators(ctx, table)
+}
+
+pub(super) fn read_resource_accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
     let mut out = Vec::new();
     let mut at = table;
     while table != 0 && out.len() < 0x1000 {

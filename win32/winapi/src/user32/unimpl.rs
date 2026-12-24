@@ -17,22 +17,6 @@ pub fn CreateIconFromResource(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3:
     crate::unimplemented_call!("user32!CreateIconFromResource", 0x0u32, a0, a1, a2, a3)
 }
 
-/// Wine: dlls/win32u/menu.c NtUserDestroyAcceleratorTable: FALSE for a handle that isn't a
-/// table (NULL included), else the table is freed and TRUE. A table here is its module's
-/// RT_ACCELERATOR resource (LoadAcceleratorsA's handle is its address): nothing is freed, and
-/// any non-NULL handle is taken as one (faked).
-#[win32_derive::dllexport]
-pub fn DestroyAcceleratorTable(_ctx: &mut Context, hAccel: u32) -> u32 {
-    if hAccel == 0 {
-        return 0;
-    }
-    crate::faked::faked!(
-        "user32",
-        "DestroyAcceleratorTable: nothing is freed (a table is its module's resource), any non-NULL handle TRUE"
-    );
-    1
-}
-
 /// Wine: dlls/win32u/cursoricon.c NtUserDestroyCursor (DestroyCursor and DestroyIcon): FALSE for
 /// a handle that isn't a cursor or icon (NULL included), TRUE once freed (or for a shared one,
 /// which stays). Cursors and icons here are stable handles with nothing behind them to free, so
