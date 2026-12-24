@@ -686,7 +686,8 @@ impl Heap {
     }
 
     /// Free a block of the free list's, and give back the grown segment it was the last block
-    /// of.
+    /// of. `segment`: the segment of the block's header, from `live_block` just before (with
+    /// nothing done to the free list since), or None for a block that wasn't checked.
     fn backend_free(&self, mem: &mut Memory, addr: u32, header: u32, segment: Option<usize>) {
         let at = addr.wrapping_sub(4);
         // The first segment owns the heap itself. A heap which has never
@@ -695,7 +696,7 @@ impl Heap {
             self.segment_prot.is_some() && segment != Some(0) && self.segments.borrow().len() > 1;
         let mut f = self.freelist.borrow_mut();
         let large = can_release && f.large.contains(&at);
-        f.free_header(mem, at, header);
+        let freed = f.free_header(mem, at, header);
         if !can_release {
             return;
         }
@@ -708,25 +709,51 @@ impl Heap {
         if k == 0 {
             return;
         }
-        let Some(node) = segments
-            .get(k)
-            .and_then(|r| Self::empty_segment_node(&f, r))
-        else {
+        let Some(r) = segments.get(k) else {
             return;
+        };
+        // The segment is empty when one free range is all of its blocks' space. `live_block`
+        // found this block's header inside that space and in no free range, so no range was all
+        // of it then, and one that is now is the range this free made or extended: nothing to
+        // search for, and nothing at all for a block that went to a bin (no range changed).
+        // A block that wasn't checked, or a header in the segment's last bytes (past its
+        // blocks), has the range looked up.
+        let all = Self::segment_blocks(r);
+        let node = match freed {
+            Freed::Binned if segment.is_some() && all.range().contains(&at) => return,
+            Freed::Range(node) if segment.is_some() && all.range().contains(&at) => {
+                if node != all {
+                    return;
+                }
+                node
+            }
+            _ => match Self::empty_segment_node(&f, r) {
+                Some(node) => node,
+                None => return,
+            },
         };
         drop(segments);
         drop(f);
         self.release_empty_segment(k, node, large);
     }
 
+    /// The space of segment `r`'s blocks, from its first header (at 4 mod 8) on: as a free range,
+    /// what an empty segment is.
+    fn segment_blocks(r: &std::ops::Range<u32>) -> FreeNode {
+        let first = r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK);
+        FreeNode {
+            addr: first,
+            size: r.end.saturating_sub(first) & !SLACK,
+        }
+    }
+
     /// The free list node that is all of grown segment `r` (it is empty).
     fn empty_segment_node(f: &FreeList, r: &std::ops::Range<u32>) -> Option<FreeNode> {
-        let first = r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK);
-        let size = r.end.saturating_sub(first) & !SLACK;
+        let all = Self::segment_blocks(r);
         f.nodes
-            .starting_at(first)
+            .starting_at(all.addr)
             .map(|(_, n)| n)
-            .filter(|n| n.size == size)
+            .filter(|n| n.size == all.size)
     }
 
     /// A grown segment of a HeapCreate heap with nothing left in it but one free block is given
@@ -1031,10 +1058,10 @@ impl FreeList {
         self.free_header(mem, at, header);
     }
 
-    fn free_header(&mut self, mem: &mut Memory, addr: u32, header: u32) {
+    fn free_header(&mut self, mem: &mut Memory, addr: u32, header: u32) -> Freed {
         if header & BINNED != 0 {
             log::warn!("ignoring double free");
-            return;
+            return Freed::Ignored;
         }
         if let Some(busy) = &mut self.busy {
             busy.remove(&addr.wrapping_add(4));
@@ -1053,13 +1080,13 @@ impl FreeList {
             if let Some(bin) = self.bins.get_mut(i) {
                 bin.push(addr);
             }
-            return;
+            return Freed::Binned;
         }
-        self.release(mem, addr);
+        self.release(mem, addr)
     }
 
     /// Return the block with its header at `addr` to the sorted list, coalescing.
-    fn release(&mut self, mem: &mut Memory, addr: u32) {
+    fn release(&mut self, mem: &mut Memory, addr: u32) -> Freed {
         let size = mem.read::<u32>(addr) & !SLACK;
         let at = self.nodes.upper_bound(addr);
         let before = self.nodes.prev(at);
@@ -1067,7 +1094,7 @@ impl FreeList {
         if prev.is_some_and(|prev| prev.range().contains(&addr)) {
             // address is within already free block
             log::warn!("ignoring double free");
-            return;
+            return Freed::Ignored;
         }
         // The block joins the free node that ends where it starts, the one that starts where it
         // ends, or both; else it is a node of its own.
@@ -1098,7 +1125,18 @@ impl FreeList {
                 None => self.nodes.insert(at, free),
             },
         }
+        Freed::Range(free)
     }
+}
+
+/// What freeing a block did to the free list.
+enum Freed {
+    /// Nothing: it was free already.
+    Ignored,
+    /// The block waits in its size's bin: the free ranges are as they were.
+    Binned,
+    /// The block is in this free range (joined with the free ranges around it).
+    Range(FreeNode),
 }
 
 #[cfg(test)]
