@@ -5,11 +5,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced_x86::code_asm::*;
 use iced_x86::{Decoder, DecoderOptions, IcedError};
+use runtime::{CPU, Context, Memory};
 
 use crate::facts::*;
 use crate::front::{self, Formed};
-use crate::ir::{self, Region};
-use crate::tests_tcexec_fns::{assemble, b, blocks_of};
+use crate::ir::{self, Bin, Op, Region, V};
+use crate::tests_tcexec_fns::{
+    CODE, DATA, DATA_LEN, DONE, STACK, assemble, b, blocks_of, diff, init, interp_until, out,
+};
 
 const F: u32 = 0x1000;
 const G: u32 = 0x2000;
@@ -26,6 +29,7 @@ const STRICT: Options = Options {
     fault_flags: true,
     pointer_tails: false,
     pointer_regs: POINTER_REGS_UNKNOWN,
+    pointer_pass: POINTER_PASS_UNKNOWN,
     abi_results: true,
     unset: false,
 };
@@ -66,6 +70,21 @@ fn ips(pc: u32, body: Body) -> Vec<u32> {
 fn facts(regions: &[Region], opt: Options) -> Facts {
     let facts = analyze(&regions.iter().collect::<Vec<_>>(), opt, &|_| None);
     checked(&facts);
+    // The backward pass over registers against the forward one: a use the forward rule finds is
+    // a use. The forward rule goes by whole registers and takes a mask for a read (`mov al, 1`
+    // keeps the rest of eax by one), so this holds where no function masks a register.
+    let masks = regions.iter().flat_map(|r| &r.blocks).any(|b| {
+        let reg = |v: V| matches!(b.ops[v as usize], Op::Param(k) if (k as usize) < 8);
+        let mask = |v: V| matches!(b.ops[v as usize], Op::Const(_));
+        b.ops.iter().any(
+            |op| matches!(*op, Op::Bin(Bin::And, x, y) if reg(x) && mask(y) || reg(y) && mask(x)),
+        )
+    });
+    for (pc, f) in facts.funcs.iter().filter(|(_, f)| f.lost().is_none()) {
+        if !masks && f.sum.cleanup != Cleanup::NoReturn {
+            assert_eq!(f.sum.reads & !f.sum.live, 0, "{pc:x}: read and not live");
+        }
+    }
     facts
 }
 
@@ -82,14 +101,21 @@ fn checked(facts: &Facts) {
             );
         }
         // The backward pass over registers agrees with the forward facts: a register kept is
-        // one that may come back, and a use the forward rule finds is a use.
+        // one that may come back.
         if s.cleanup != Cleanup::NoReturn && f.lost().is_none() {
             assert_eq!(s.kept & s.must_write, 0, "{pc:x}: kept and written");
-            assert_eq!(s.reads & !s.live, 0, "{pc:x}: read and not live");
         }
         assert_eq!(s.live, f.live.regs | f.live.exposed, "{pc:x}");
         assert_eq!(s.live_exposed, f.live.exposed & !f.live.regs, "{pc:x}");
         assert_eq!(s.live_known & !s.live, 0, "{pc:x}");
+        for (k, bits) in s
+            .live_bits
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| ALL & (1 << k) != 0)
+        {
+            assert_eq!(s.live & (1 << k) != 0, *bits != 0, "{pc:x}: {k}");
+        }
         assert_eq!(s.ret_wild & s.must_write, 0, "{pc:x}");
         for x in f.sites.iter().filter(|x| x.kind == SiteKind::Call) {
             let all = (x.after[0] | x.after[1] | x.after[2]) & ARITH;
@@ -1614,7 +1640,24 @@ fn flags_a_function_is_entered_with() {
         };
         let (all, ..) = analyze_closed(&refs, opt, &|_| None, &|pc| pc == V, [0; 3]);
         assert_eq!(entered(&all), BTreeMap::from([(F, f), (V, CF)]));
+        // Nobody can hand V its carry.
+        let need = return_flags(&all, &nobody);
+        assert_eq!(all.flags_unfed(&need, &|pc| pc == V), [(V, CF)]);
+        assert_eq!(
+            all.flags_unfed(&need, &|pc| pc == F).len(),
+            pointer_flags as usize
+        );
+        assert!(all.flags_unfed(&need, &|_| false).is_empty());
     }
+    // Once a direct call goes to V too, its caller can.
+    let calls = region(F, |a| {
+        a.call(V as u64)?;
+        a.ret()
+    });
+    let all = facts(&[calls, regions[1].clone()], STRICT);
+    let need = return_flags(&all, &nobody);
+    assert_eq!(all.flags_in(&need, V) & ARITH, CF);
+    assert!(all.flags_unfed(&need, &|pc| pc == V).is_empty());
 }
 
 #[test]
@@ -3128,4 +3171,314 @@ fn a_jump_out_of_a_split_function_is_a_tail_call() {
     assert_eq!(need(&regions, G, &whole), ((0, None), 0));
     let all = facts(&regions, STRICT);
     assert!(all.funcs[&B].sites.is_empty() && all.funcs[&F].sites.is_empty());
+}
+
+#[test]
+fn a_byte_written_is_no_use_of_the_register() {
+    // A character loaded into al, tested and widened (trie's hot function): nothing of the
+    // eax the function was entered with is used, in one block or across them.
+    let f: Body = |a| {
+        let mut done = a.create_label();
+        a.mov(edx, dword_ptr(esp + 4))?;
+        a.mov(al, byte_ptr(edx))?;
+        a.test(al, al)?;
+        a.jz(done)?;
+        a.movzx(eax, al)?;
+        a.add(eax, 1)?;
+        a.set_label(&mut done)?;
+        a.movzx(eax, al)?;
+        a.ret()
+    };
+    for s in [both(f).0, both(f).1] {
+        assert_eq!(s.sum.live & (EAX | ECX | EDX), 0, "{:x?}", s.sum);
+        assert_eq!(s.sum.must_write & EAX, EAX);
+    }
+    // The low byte read: that much of ecx is used, and none of eax.
+    let reads: Body = |a| {
+        a.movzx(eax, cl)?;
+        a.ret()
+    };
+    let s = both(reads).1.sum;
+    assert_eq!((s.live, s.live_bits[1]), (ECX, 0xff));
+    // The low byte written and all of the register used after: the rest is the entry value.
+    let mixes: Body = |a| {
+        a.mov(al, 1)?;
+        a.add(eax, 1)?;
+        a.ret()
+    };
+    let s = both(mixes).1.sum;
+    assert_eq!((s.live, s.live_bits[0]), (EAX, 0xffff_ff00));
+    // The low word, and the second byte.
+    let word: Body = |a| {
+        a.mov(ax, 1)?;
+        a.mov(ch, 2)?;
+        a.add(eax, ecx)?;
+        a.ret()
+    };
+    let s = both(word).1.sum;
+    assert_eq!(s.live, EAX | ECX);
+    assert_eq!((s.live_bits[0], s.live_bits[1]), (0xffff_0000, 0xffff_00ff));
+    // One register's byte into another's: the byte is used, the other register isn't.
+    let moves: Body = |a| {
+        a.mov(al, cl)?;
+        a.movzx(eax, al)?;
+        a.ret()
+    };
+    let s = both(moves).1.sum;
+    assert_eq!((s.live, s.live_bits[1]), (ECX, 0xff));
+    // A byte stored: the byte.
+    let stores: Body = |a| {
+        a.mov(edx, dword_ptr(esp + 4))?;
+        a.mov(byte_ptr(edx), cl)?;
+        a.ret()
+    };
+    let s = both(stores).1.sum;
+    assert_eq!((s.live, s.live_bits[1]), (ECX, 0xff));
+}
+
+#[test]
+fn a_bool_in_al_doesnt_pass_eax_through() {
+    // G returns a bool in al: the rest of eax comes back as it was, and its caller, which
+    // tests al only, uses nothing of the eax it was entered with.
+    const H: u32 = 0x3000;
+    const I: u32 = 0x4000;
+    let g: Body = |a| {
+        a.cmp(dword_ptr(esp + 4), 0)?;
+        a.setne(al)?;
+        a.ret()
+    };
+    let f: Body = |a| {
+        let mut done = a.create_label();
+        a.push(dword_ptr(esp + 4))?;
+        a.call(G as u64)?;
+        a.add(esp, 4)?;
+        a.test(al, al)?;
+        a.jz(done)?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.set_label(&mut done)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    };
+    // H uses all of eax after G: the upper bits are those it was entered with.
+    let h: Body = |a| {
+        a.push(dword_ptr(esp + 4))?;
+        a.call(G as u64)?;
+        a.add(esp, 4)?;
+        a.add(eax, 1)?;
+        a.ret()
+    };
+    // I hands G's al on: its own eax passes in the same bits G's does.
+    let i: Body = |a| a.jmp(G as u64);
+    let regions = [region(F, f), region(G, g), region(H, h), region(I, i)];
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&regions, opt);
+        let sum = |pc: u32| got.funcs[&pc].sum;
+        assert_eq!(sum(G).live & EAX, 0);
+        assert_eq!(sum(G).must_write & EAX, 0);
+        assert_eq!(sum(G).pass_bits[0], 0xffff_ff00);
+        assert_eq!(sum(G).through(0)[0], 0xffff_ff00);
+        assert_eq!(sum(F).live & EAX, 0, "{:?}", opt.mode);
+        assert_eq!(sum(F).must_write & EAX, EAX);
+        let site = &got.funcs[&F].sites[0];
+        assert_eq!(site.regs_after[0] & EAX, EAX);
+        assert_eq!(site.bits_after[0], 0xff);
+        assert_eq!(sum(H).live & EAX, EAX);
+        assert_eq!(sum(H).live_bits[0], 0xffff_ff00);
+        assert_eq!(got.funcs[&H].sites[0].bits_after[0], !0);
+        assert_eq!(sum(I).live & EAX, 0);
+        assert_eq!(sum(I).pass_bits[0], 0xffff_ff00);
+    }
+}
+
+#[test]
+fn a_callee_that_reads_cl_uses_the_low_byte() {
+    // G reads cl; F sets cl and calls it: nothing of F's own ecx is used. H calls it with the
+    // ecx it was entered with: the low byte.
+    const H: u32 = 0x3000;
+    let g: Body = |a| {
+        a.movzx(eax, cl)?;
+        a.ret()
+    };
+    let f: Body = |a| {
+        a.mov(cl, 1)?;
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let h: Body = |a| {
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g), region(H, h)];
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&regions, opt);
+        let sum = |pc: u32| got.funcs[&pc].sum;
+        assert_eq!((sum(G).live, sum(G).live_bits[1]), (ECX, 0xff));
+        assert_eq!(sum(F).live & ECX, 0);
+        assert_eq!((sum(H).live, sum(H).live_bits[1]), (ECX, 0xff));
+    }
+}
+
+#[test]
+fn a_partial_value_pushed_counts_as_used() {
+    // `mov al, [ecx]` then `push eax`: the word pushed has the upper bits eax was entered
+    // with, and the store isn't followed by bits. Counted, so that it can be told apart.
+    let f: Body = |a| {
+        a.mov(al, byte_ptr(ecx))?;
+        a.push(eax)?;
+        a.call(G as u64)?;
+        a.add(esp, 4)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.movzx(eax, byte_ptr(esp + 4))?;
+        a.ret()
+    };
+    let got = facts(&[region(F, f), region(G, g)], PRIVATE);
+    let ff = &got.funcs[&F];
+    assert_eq!(ff.counts.partial_stores, 1);
+    assert_eq!(ff.sum.live & EAX, EAX);
+    assert_eq!(ff.sum.live_bits[0], 0xffff_ff00);
+}
+
+/// The facts on `live_bits` and `pass_bits` against the interpreter: `regions[0]`'s function, run
+/// with each register's unused bits flipped, does the same to memory and to every other register,
+/// and returns with that register different in no bit but those said to pass.
+fn unused_bits_do_nothing(regions: &[(u32, Body)]) {
+    assert_eq!(regions[0].0, CODE);
+    let lowered: Vec<Region> = regions.iter().map(|&(pc, f)| region(pc, f)).collect();
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for &(pc, f) in regions {
+        for (k, byte) in assemble(&b(f), pc, "facts").into_iter().enumerate() {
+            ctx.memory.write::<u8>(pc + k as u32, byte);
+        }
+    }
+    for opt in [STRICT, PRIVATE] {
+        let sum = facts(&lowered, opt).funcs[&CODE].sum;
+        let through = sum.through(0);
+        for start in 0..4 {
+            let mut run = |k: usize, flip: u32| {
+                init(&mut ctx, start);
+                for (word, at) in [(1, DATA), (2, DATA + 0x40)] {
+                    ctx.memory.write::<u32>(STACK + 4 * word, at);
+                }
+                let r = &mut ctx.cpu.regs;
+                (r.ecx, r.edx) = (DATA + 0x20, DATA + 0x30 + start as u32);
+                let regs = [
+                    &mut r.eax, &mut r.ecx, &mut r.edx, &mut r.ebx, &mut r.esi, &mut r.edi,
+                    &mut r.esp, &mut r.ebp,
+                ];
+                *regs.into_iter().nth(k).unwrap() ^= flip;
+                let ret = interp_until(&mut ctx, CODE, 1000, None).unwrap();
+                assert_eq!(ret, DONE);
+                out(&ctx, ret)
+            };
+            let want = run(0, 0);
+            for k in (0..8).filter(|&k| k != ESP) {
+                let flip = !sum.live_bits[k];
+                let mut got = run(k, flip);
+                let changed = got.regs[k] ^ want.regs[k];
+                assert_eq!(
+                    changed & !(flip & through[k]),
+                    0,
+                    "{:?}: {k}: {changed:x}",
+                    opt.mode
+                );
+                got.regs[k] = want.regs[k];
+                // Below the stack pointer nothing is left to compare.
+                let stack = got.mem.len() - 4;
+                got.mem[DATA_LEN as usize..stack]
+                    .copy_from_slice(&want.mem[DATA_LEN as usize..stack]);
+                let bad = diff(&got, &want, !0);
+                assert!(
+                    bad.is_empty(),
+                    "{:?}: register {k}, start {start}: {bad:?}",
+                    opt.mode
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bits_not_used_change_nothing() {
+    let g: Body = |a| {
+        a.cmp(dword_ptr(esp + 4), DATA + 1)?;
+        a.setne(al)?;
+        a.ret()
+    };
+    let bodies: [Body; 9] = [
+        |a| {
+            let mut done = a.create_label();
+            a.mov(edx, dword_ptr(esp + 4))?;
+            a.mov(al, byte_ptr(edx))?;
+            a.test(al, al)?;
+            a.jz(done)?;
+            a.movzx(eax, al)?;
+            a.add(eax, 1)?;
+            a.set_label(&mut done)?;
+            a.movzx(eax, al)?;
+            a.ret()
+        },
+        // Bytes and words from and to each half, and a mix used whole.
+        |a| {
+            a.mov(ah, cl)?;
+            a.mov(cl, dh)?;
+            a.mov(dx, ax)?;
+            a.ret()
+        },
+        |a| {
+            a.mov(ax, 1)?;
+            a.mov(ch, 2)?;
+            a.add(eax, ecx)?;
+            a.ret()
+        },
+        |a| {
+            a.add(al, cl)?;
+            a.adc(ah, 0)?;
+            a.xor(bl, bl)?;
+            a.or(edx, 0xff)?;
+            a.ret()
+        },
+        |a| {
+            a.shl(cl, 2)?;
+            a.shl(eax, 8)?;
+            a.mov(al, cl)?;
+            a.ret()
+        },
+        |a| {
+            a.and(eax, 0xff00)?;
+            a.xor(eax, ecx)?;
+            a.movzx(eax, ax)?;
+            a.movsx(ecx, cl)?;
+            a.ret()
+        },
+        // Through the stack: a mixed value pushed, a byte of it read back.
+        |a| {
+            a.mov(al, byte_ptr(ecx))?;
+            a.push(eax)?;
+            a.movzx(edx, byte_ptr(esp))?;
+            a.pop(eax)?;
+            a.movzx(eax, al)?;
+            a.ret()
+        },
+        // The callee's bool in al: tested, and used whole.
+        |a| {
+            a.push(dword_ptr(esp + 4))?;
+            a.call(G as u64)?;
+            a.add(esp, 4)?;
+            a.movzx(eax, al)?;
+            a.ret()
+        },
+        |a| {
+            a.push(dword_ptr(esp + 4))?;
+            a.call(G as u64)?;
+            a.add(esp, 4)?;
+            a.mov(ecx, eax)?;
+            a.jmp(G as u64)
+        },
+    ];
+    for body in bodies {
+        unused_bits_do_nothing(&[(CODE, body), (G, g)]);
+    }
 }
