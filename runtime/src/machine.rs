@@ -206,11 +206,6 @@ pub struct Context {
     /// redirect) propagates up through translated frames, so that only the innermost frame
     /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
     pub unwinding: bool,
-    /// A builtin's address, when dispatch has just refused the call at the depth bound
-    /// (`run_builtin`): the trampoline handed that address back must make the call, with the return
-    /// address still on the guest stack, and not treat it as a place code returned to
-    /// (`Context::resume`, which takes it). 0: none.
-    pub refused: u32,
     /// 64-bit code's registers (unused by 32-bit code).
     #[cfg(feature = "x64")]
     pub cpu64: Cpu64,

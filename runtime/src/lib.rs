@@ -36,6 +36,9 @@ mod sse;
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 pub mod tcir;
 pub mod tcir_dos;
+/// The same for 64-bit code (ticket 2853).
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+pub mod tcir_long;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests_fpu_native;
 #[cfg(test)]
