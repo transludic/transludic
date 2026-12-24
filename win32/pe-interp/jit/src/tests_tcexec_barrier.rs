@@ -643,8 +643,13 @@ impl LeafWait {
     /// The caller's module, with the leaves tc lets it take in.
     fn module(&self, (caller, leaf): (Head, Head)) -> String {
         let leaf = lowered_with(&self.leaf, LEAF, leaf);
+        let mut caller = lowered_with(&self.caller, CODE, caller);
+        if self.heads.0 == Head::Barrier {
+            // Entered in the loop, the stack could be anywhere (`polls_apart`).
+            caller.entries.retain(|e| e.0 == CODE);
+        }
         llvm::module_tc_linked(
-            &lowered_with(&self.caller, CODE, caller),
+            &caller,
             &HashMap::from([(LEAF, &leaf)]),
             &|pc| Some(format!("tcc_{pc:x}")),
             &Default::default(),
@@ -690,6 +695,22 @@ fn leaf_waits() -> Vec<LeafWait> {
             a.call(LEAF as u64)?;
             a.test(eax, eax)?;
             a.je(again)?;
+            a.ret()
+        })
+    };
+    // The same on a stack at a known place. The call stores its return address every round, and as
+    // long as LLVM can't tell that place from DATA it reads the word again without a barrier too.
+    let polls_apart = || {
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(dword_ptr(DATA + 4), 1)?;
+            a.mov(esi, esp)?;
+            a.mov(esp, DATA + 256)?;
+            a.set_label(&mut again)?;
+            a.call(LEAF as u64)?;
+            a.test(eax, eax)?;
+            a.je(again)?;
+            a.mov(esp, esi)?;
             a.ret()
         })
     };
@@ -757,14 +778,14 @@ fn leaf_waits() -> Vec<LeafWait> {
         wait("turns, two words", polls(), sums(), true, (Counted, Bare)),
         wait(
             "parallel, asks once",
-            polls(),
+            polls_apart(),
             asks(),
             true,
             (Barrier, Bare),
         ),
         wait(
             "parallel, two words",
-            polls(),
+            polls_apart(),
             sums(),
             true,
             (Barrier, Bare),
@@ -906,8 +927,12 @@ fn a_leaf_with_a_pause_or_a_barrier_stays_a_call() {
                 heads: (Head::Bare, head),
             };
             let ll = w.module(w.heads);
+            let calls = [
+                format!("call i32 @tcc_{LEAF:x}("),
+                format!("call i64 @t_{LEAF:x}("),
+            ];
             assert_eq!(
-                !ll.contains(&format!("call i32 @tcc_{LEAF:x}(")),
+                !calls.iter().any(|c| ll.contains(c)),
                 taken,
                 "{what}:\n{ll}"
             );
