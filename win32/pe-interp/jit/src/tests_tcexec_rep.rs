@@ -482,7 +482,7 @@ fn tc_rep_at_a_jump_target() {
 }
 
 /// The module `ll` after the passes it is built with, as text; None without the tools.
-fn optimized(ll: &str, name: &str) -> Option<String> {
+pub(crate) fn optimized(ll: &str, name: &str) -> Option<String> {
     static FILES: AtomicU32 = AtomicU32::new(0);
     let opt = crate::tests_ir::tool("opt")?;
     let n = FILES.fetch_add(1, Ordering::Relaxed);
