@@ -66,6 +66,8 @@ mod tests_tcir;
 #[cfg(test)]
 mod tests_tcir_cache;
 #[cfg(test)]
+mod tests_tcir_exclude;
+#[cfg(test)]
 mod tests_wordframe;
 #[cfg(test)]
 mod tests_x87cw;
@@ -1695,6 +1697,15 @@ regs.esp = {stack_pointer:#x};
                             None
                         }
                     }
+                }
+                // Held back by TC_IR_SKIP: said and counted, as a refusal is.
+                Some(sel) if sel.excludes(f.entry) && !self.cur_cold.get() => {
+                    log::info!(
+                        "tc IR: {:x} stays Rust mode: excluded (TC_IR_SKIP)",
+                        f.entry
+                    );
+                    ir.unlowered.push((f.entry, tcir::EXCLUDED, None));
+                    None
                 }
                 _ => None,
             };

@@ -3,7 +3,9 @@
 //! instead of emitted as Rust text. The rest stay Rust mode; both share `FuncFn`.
 //!
 //! `TC_IR=all` or `TC_IR=<file>` (function entries in hex, one per line, `#` comments) picks
-//! the functions to try; `TC_IR_SKIP=<file>` drops entries (bisecting against Rust mode). v1 is
+//! the functions to try; `TC_IR_SKIP=<file>` (the same format) holds entries back in Rust mode
+//! (bisecting against it, or a function whose IR is wrong until tc is fixed): each one TC_IR
+//! picked is logged and counted as "excluded". v1 is
 //! all or nothing per function: one that doesn't lower whole stays Rust mode, and tc lists why
 //! in `<crate>/ir/unlowered.txt` (`<crate>/ir/lowered.txt` the others). The crate's `build.rs`
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
@@ -24,27 +26,47 @@ use crate::{Block, IP, front, ir, llvm, write_if_changed};
 
 /// The functions TC_IR / TC_IR_SKIP pick.
 pub struct Selection {
-    all: bool,
-    list: HashSet<u32>,
-    skip: HashSet<u32>,
+    pub(super) all: bool,
+    pub(super) list: HashSet<u32>,
+    pub(super) skip: HashSet<u32>,
 }
+
+/// Why a function TC_IR picks and TC_IR_SKIP holds back stays Rust mode: its reason in
+/// `<crate>/ir/unlowered.txt` and in the summary's "stayed Rust" counts.
+pub const EXCLUDED: &str = "excluded";
 
 impl Selection {
     pub fn wants(&self, entry: u32) -> bool {
-        (self.all || self.list.contains(&entry)) && !self.skip.contains(&entry)
+        self.picks(entry) && !self.skip.contains(&entry)
+    }
+
+    /// TC_IR picks the function and TC_IR_SKIP holds it back: it is logged and counted
+    /// (`EXCLUDED`). One TC_IR doesn't pick is neither, in the skip list or not.
+    pub fn excludes(&self, entry: u32) -> bool {
+        self.picks(entry) && self.skip.contains(&entry)
+    }
+
+    fn picks(&self, entry: u32) -> bool {
+        self.all || self.list.contains(&entry)
     }
 }
 
-fn read_list(path: &str) -> HashSet<u32> {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("TC_IR list {path}: {e}"));
+/// A TC_IR / TC_IR_SKIP list: function entries in hex (with `0x` or without), one per line;
+/// `#` starts a comment. The error names the line.
+pub(super) fn parse_list(text: &str) -> Result<HashSet<u32>, String> {
     text.lines()
         .map(|l| l.split('#').next().unwrap_or("").trim())
         .filter(|l| !l.is_empty())
         .map(|l| {
             let h = l.trim_start_matches("0x");
-            u32::from_str_radix(h, 16).unwrap_or_else(|e| panic!("TC_IR list {path}: {l}: {e}"))
+            u32::from_str_radix(h, 16).map_err(|e| format!("{l}: {e}"))
         })
         .collect()
+}
+
+fn read_list(path: &str) -> HashSet<u32> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("TC_IR list {path}: {e}"));
+    parse_list(&text).unwrap_or_else(|e| panic!("TC_IR list {path}: {e}"))
 }
 
 /// What keeps a module in Rust mode whatever TC_IR picks: 64-bit or flat DOS code, the Rust-only
