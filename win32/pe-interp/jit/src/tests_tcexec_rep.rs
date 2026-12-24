@@ -1,7 +1,9 @@
-//! tc's `rep movs` and `rep stos` (ir::Op::RepStr, runtime `tcir_rep_movs`/`tcir_rep_stos`).
-//! The interpreter shares the general runtime path, so what they must do is held
-//! to a model of the Intel SDM's here (vol. 2B MOVS, STOS, REP), and what they do beyond
-//! registers and memory (noting copied code, runtime code_copy.rs) to calls through the copy.
+//! tc's `rep movs` and `rep stos`: nothing for a count of 0, loads and stores in line up to
+//! `front::REP_INLINE` elements (front.rs End::RepBulk, End::RepLoop), the runtime above
+//! (ir::Op::RepStr, `tcir_rep_movs`/`tcir_rep_stos`). The interpreter shares the general
+//! runtime path, so what they must do is held to a model of the Intel SDM's here (vol. 2B
+//! MOVS, STOS, REP), and what a program does with a copy of its code (runtime code_copy.rs)
+//! to calls through the copy.
 
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
@@ -39,8 +41,25 @@ fn put(m: &mut [u8], a: u32, size: u32, v: u32) {
 
 type Rep = fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
-/// Counts 0 to 9, up and down, source and destination apart and overlapping by less than and
-/// by whole elements both ways (a smear or a move, as the element loop gives), repne as rep.
+/// `tc_rep_bulk`'s counts: none, the in-line loop's up to its last (`front::REP_INLINE`), and
+/// the runtime's from its first.
+const COUNTS: [u32; 12] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    7,
+    front::REP_INLINE - 1,
+    front::REP_INLINE,
+    front::REP_INLINE + 1,
+    front::REP_INLINE + 2,
+    33,
+];
+
+/// `COUNTS`, up and down, source and destination apart and overlapping by less than and by
+/// whole elements both ways (a smear or a move, as the element loop gives), repne as rep.
 /// Around it: a load from the destination before and after, a register set just before, and a
 /// compare whose carry is read after.
 #[test]
@@ -81,9 +100,11 @@ fn tc_rep_bulk() {
                     ctx.memory.write::<u8>(DATA + n, v);
                 }
                 let r = &mut ctx.cpu.regs;
-                r.ecx = k as u32 % 10;
-                r.esi = DATA + 0x80;
-                r.edi = r.esi.wrapping_add_signed(DELTA[k / 10]);
+                r.ecx = COUNTS[k % COUNTS.len()];
+                // 33 dwords up from the highest destination end below the flag byte at 0x1f0;
+                // down, they start at 0x3c.
+                r.esi = DATA + 0xc0;
+                r.edi = r.esi.wrapping_add_signed(DELTA[k / COUNTS.len()]);
                 r.ebx = r.edi;
                 let regs = [r.esi, r.edi, r.ecx, r.edx];
                 let m = (0..DATA_LEN).map(|n| ctx.memory.read::<u8>(DATA + n));
@@ -133,15 +154,37 @@ fn tc_rep_bulk() {
             check_hooked(
                 "tc_rep_bulk",
                 vec![fun(&name, body, vec![])],
-                10 * DELTA.len(),
+                COUNTS.len() * DELTA.len(),
                 &hooks,
             );
         }
     }
 }
 
+/// `tc_rep_movs_tail`'s lengths in bytes: each of the two instructions with no elements, with
+/// a few, and the first with more than run in line.
+const TAIL: [u32; 16] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    7,
+    8,
+    11,
+    4 * front::REP_INLINE - 1,
+    4 * front::REP_INLINE,
+    4 * front::REP_INLINE + 3,
+    4 * front::REP_INLINE + 4,
+    4 * front::REP_INLINE + 6,
+    100,
+    103,
+];
+
 /// A word copy followed by a byte tail uses the updated indices and
-/// copies from the state left by the first instruction, even on overlap.
+/// copies from the state left by the first instruction, even on overlap,
+/// whichever of the two ran in line, in the runtime or not at all.
 #[test]
 fn tc_rep_movs_tail() {
     let (name, body) = case("dynamic movsd + movsb", |a| {
@@ -162,11 +205,11 @@ fn tc_rep_movs_tail() {
         }
         ctx.cpu.regs.esi = src;
         ctx.cpu.regs.edi = dst(k);
-        ctx.cpu.regs.ecx = (k % 16) as u32;
+        ctx.cpu.regs.ecx = TAIL[k % 16];
     };
     let oracle = |_: &str, k: usize, c: &crate::tests_tcexec_fns::Out, _: &_| {
         let mut mem: Vec<u8> = (0..DATA_LEN as usize).map(initial).collect();
-        let n = (k % 16) as u32;
+        let n = TAIL[k % 16];
         let mut off = 0;
         while off < n {
             let width = if n - off >= 4 { 4 } else { 1 };
@@ -190,9 +233,19 @@ fn tc_rep_movs_tail() {
         },
         false,
         |ll| {
-            let between = ll.split("call void @tcir_rep_movs(").nth(1).unwrap();
-            // ECX, ESI, EDI and the flags produced by AND.
-            assert_eq!(between.matches("store i32 ").count(), 4);
+            // Each has its call for a long count, and nothing is stored to the state on the
+            // way to either's test of ecx: the first store is after the first compare with
+            // the limit.
+            assert_eq!(ll.matches("call void @tcir_rep_movs(").count(), 2);
+            let body = ll.split("\nb0:").nth(1).unwrap();
+            let limit = format!(", {}\n", front::REP_INLINE);
+            let (before, after) = body.split_once("icmp ule i32 ").expect("the limit's test");
+            assert!(
+                after
+                    .split_once(&limit)
+                    .is_some_and(|(v, _)| !v.contains('\n'))
+            );
+            assert!(!before.contains("store i32 "), "{before}");
         },
     );
 }
@@ -298,24 +351,219 @@ fn tc_rep_movsd_count_hint() {
     }
 }
 
-/// tc's coverage columns: a rep movs or rep stos is one helper call, whatever it copies, in the
-/// block it is in; a repe cmps stays a loop, with no helper.
+/// tc's coverage columns: a rep movs or rep stos is one helper call, whatever it copies (its
+/// short counts' loop is a block more, and it ends the block it is in); a repe cmps stays a
+/// loop, with no helper. The loops' blocks are the last ones; neither they nor the blocks that
+/// go on after a rep inside one of tc's blocks are entries, but a block tc starts after a rep
+/// is.
 ///   0x1000: rep movsd / rep stosb / ret
 #[test]
 fn tc_rep_bulk_columns() {
-    let count = |code: &[u8]| {
-        let code = tc_blocks(&[(0x1000, code)]);
+    let count_in = |blocks: &[(u32, &[u8])]| {
+        let code = tc_blocks(blocks);
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             code.iter().map(|(p, v)| (*p, &v[..])).collect();
         let (r, st) = front::tcfn::lower(&front::tcfn::form(0x1000, &refs).expect("formed"));
         ir::verify(&r).unwrap();
         assert_eq!(st.fallbacks, 0);
         let h = r.helper_ops();
-        (h.helpers, h.steps, r.blocks.len())
+        for &(pc, b) in &r.entries {
+            assert_eq!(r.blocks[b as usize].pc, pc);
+        }
+        let entries: Vec<u32> = r.entries.iter().map(|e| e.0).collect();
+        assert_eq!(st.instrs, st.lowered);
+        (h.helpers, h.steps, r.blocks.len(), entries, st.instrs)
     };
-    let plain = count(&[0xc3]).2;
-    assert_eq!(count(&[0xf3, 0xa5, 0xf3, 0xaa, 0xc3]), (2, 0, plain));
+    let count = |code: &[u8]| count_in(&[(0x1000, code)]);
+    let plain = count(&[0xc3]);
+    assert_eq!((plain.2, plain.4), (1, 1));
+    assert_eq!(
+        count(&[0xf3, 0xa5, 0xf3, 0xaa, 0xc3]),
+        (2, 0, 5, vec![0x1000], 3)
+    );
+    // tc's second block starts after the rep: an entry.
+    assert_eq!(
+        count_in(&[
+            (0x1000, &[0xf3, 0xa5][..]),
+            (0x1002, &[0xf3, 0xaa, 0xc3][..])
+        ]),
+        (2, 0, 5, vec![0x1000, 0x1002], 3)
+    );
     assert_eq!(count(&[0xf3, 0xa6, 0xc3]).0, 0);
+    // The last instruction of the function's code, so its next address is no block: it leaves
+    // there from both the test of ecx and the loop's end.
+    let alone = count(&[0x89, 0xd1, 0xf3, 0xa4]);
+    assert_eq!((alone.0, alone.2, alone.3), (1, 2, vec![0x1000]));
+}
+
+/// A rep that a jump lands on: the first instruction of its block, with nothing before it to
+/// say what ecx is. Every count, a copy up and a fill down.
+///   jmp 2f / 1: ret / 2: rep movsb / std / mov ecx, edx / rep stosw / cld / jmp 1b
+#[test]
+fn tc_rep_at_a_jump_target() {
+    let (name, body) = case("rep at a jump target", |a| {
+        let (mut back, mut rep) = (a.create_label(), a.create_label());
+        a.jmp(rep)?;
+        a.set_label(&mut back)?;
+        a.ret()?;
+        a.set_label(&mut rep)?;
+        a.rep().movsb()?;
+        a.std()?;
+        a.mov(ecx, edx)?;
+        a.rep().stosw()?;
+        a.cld()?;
+        a.jmp(back)
+    });
+    let initial = |i: usize| (i * 11 + 5) as u8;
+    let (src, dst) = (DATA + 0x40, DATA + 0x100);
+    let prep = |k: usize, ctx: &mut Context| {
+        for i in 0..DATA_LEN {
+            ctx.memory.write::<u8>(DATA + i, initial(i as usize));
+        }
+        let r = &mut ctx.cpu.regs;
+        (r.esi, r.edi, r.eax) = (src, dst, 0x1234_abcd);
+        r.ecx = COUNTS[k % COUNTS.len()];
+        r.edx = COUNTS[k / COUNTS.len()];
+    };
+    let oracle = |_: &str, k: usize, c: &crate::tests_tcexec_fns::Out, i: &_| {
+        let (n, fill) = (COUNTS[k % COUNTS.len()], COUNTS[k / COUNTS.len()]);
+        let mut mem: Vec<u8> = (0..DATA_LEN as usize).map(initial).collect();
+        for b in 0..n {
+            let v = get(&mem, src + b, 1);
+            put(&mut mem, dst + b, 1, v);
+        }
+        // The fill starts where the copy ended and goes down from there.
+        for w in 0..fill {
+            put(&mut mem, dst + n - 2 * w, 2, 0xabcd);
+        }
+        let want = [(ESI, src + n), (EDI, dst + n - 2 * fill), (ECX, 0)];
+        let mut bad = Vec::new();
+        for (who, o) in [("compiled", c), ("interp", i)] {
+            let o: &crate::tests_tcexec_fns::Out = o;
+            for (r, v) in want {
+                if o.regs[r] != v {
+                    bad.push(format!("{who}: reg {r} {:#x}, want {v:#x}", o.regs[r]));
+                }
+            }
+            if o.mem[..DATA_LEN as usize] != mem[..] {
+                bad.push(format!("{who}: memory"));
+            }
+        }
+        bad
+    };
+    check_hooked(
+        "tc_rep_at_a_jump_target",
+        vec![fun(&name, body, vec![])],
+        COUNTS.len() * COUNTS.len(),
+        &Hooks {
+            prep: &prep,
+            oracle: &oracle,
+        },
+    );
+}
+
+/// The module `ll` after the passes it is built with, as text; None without the tools.
+fn optimized(ll: &str, name: &str) -> Option<String> {
+    static FILES: AtomicU32 = AtomicU32::new(0);
+    let opt = crate::tests_ir::tool("opt")?;
+    let n = FILES.fetch_add(1, Ordering::Relaxed);
+    let src = std::env::temp_dir().join(format!("theseus-{name}-{}-{n}.ll", std::process::id()));
+    std::fs::write(&src, ll).unwrap();
+    let out = std::process::Command::new(opt)
+        .args(crate::tests_tcexec_fma::tool_args(ll).0)
+        .args(["-S", "-o", "-"])
+        .arg(&src)
+        .output()
+        .expect("opt");
+    let _ = std::fs::remove_file(&src);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(String::from_utf8(out.stdout).unwrap())
+}
+
+/// A count the block sets itself: no elements, one, the most that run in line and one more.
+/// The built function has a call into the runtime only for the last: the tests of ecx fold,
+/// and what is left of a count in line is its loads and stores.
+#[test]
+fn tc_rep_constant_count() {
+    use crate::tests_tcexec_fns::check_ir;
+    let forms: [(&str, u32, bool, Rep); 4] = [
+        ("rep movsd", 4, true, |a| a.rep().movsd()),
+        ("rep movsb", 1, true, |a| a.rep().movsb()),
+        ("rep stosd", 4, false, |a| a.rep().stosd()),
+        ("rep stosb", 1, false, |a| a.rep().stosb()),
+    ];
+    for (what, size, movs, rep) in forms {
+        for count in [0, 1, front::REP_INLINE, front::REP_INLINE + 1] {
+            let (name, body) = case(format!("{what}, ecx {count}"), move |a| {
+                a.mov(ecx, count)?;
+                rep(a)?;
+                a.ret()
+            });
+            let initial = |i: usize| (i * 7 + 3) as u8;
+            let src = DATA + 0x21;
+            // Apart, and one element up: a smear.
+            let dst = |k: usize| [DATA + 0x103, src + size][k];
+            let prep = |k: usize, ctx: &mut Context| {
+                for i in 0..DATA_LEN {
+                    ctx.memory.write::<u8>(DATA + i, initial(i as usize));
+                }
+                let r = &mut ctx.cpu.regs;
+                (r.esi, r.edi, r.eax, r.ecx) = (src, dst(k), 0x9182_7364, 77);
+            };
+            let oracle = |_: &str, k: usize, c: &crate::tests_tcexec_fns::Out, i: &_| {
+                let mut mem: Vec<u8> = (0..DATA_LEN as usize).map(initial).collect();
+                for n in 0..count {
+                    let v = if movs {
+                        get(&mem, src + n * size, size)
+                    } else {
+                        0x9182_7364
+                    };
+                    put(&mut mem, dst(k) + n * size, size, v);
+                }
+                let end = count * size;
+                let want = [
+                    (ESI, if movs { src + end } else { src }),
+                    (EDI, dst(k) + end),
+                    (ECX, 0),
+                ];
+                let mut bad = Vec::new();
+                for (who, o) in [("compiled", c), ("interp", i)] {
+                    let o: &crate::tests_tcexec_fns::Out = o;
+                    for (r, v) in want {
+                        if o.regs[r] != v {
+                            bad.push(format!("{who}: reg {r} {:#x}, want {v:#x}", o.regs[r]));
+                        }
+                    }
+                    if o.mem[..DATA_LEN as usize] != mem[..] {
+                        bad.push(format!("{who}: memory"));
+                    }
+                }
+                bad
+            };
+            check_ir(
+                "tc_rep_constant_count",
+                vec![fun(&name, body, vec![])],
+                2,
+                &Hooks {
+                    prep: &prep,
+                    oracle: &oracle,
+                },
+                false,
+                |ll| {
+                    let Some(built) = optimized(ll, "tc_rep_constant_count") else {
+                        return;
+                    };
+                    let calls = built.contains("call void @tcir_rep_")
+                        || built.contains("call void @tcir_movsd_");
+                    assert_eq!(calls, count > front::REP_INLINE, "{what} {count}: {built}");
+                },
+            );
+        }
+    }
 }
 
 // ---- Code copied out of the program and run from the copy (runtime code_copy.rs).
@@ -575,30 +823,27 @@ pub(crate) fn fault_line(test: &str, mode: &str) -> String {
         .to_string()
 }
 
-/// `rep movsd` into a read-only page, across a page, within it or down (the element loop): at the
-/// fault the runtime CPU is as Rust mode's call leaves it, every register the function had
-/// changed before included. Each in a process of its own, which the fault ends.
+/// The faulting copies' count: more elements than run in line, so the runtime's.
+const LONG: u32 = front::REP_INLINE + 8;
+
+/// `rep movsd` of more elements than run in line (the runtime's copy, one bulk move up or
+/// down), into a read-only page, across a page, within it or down: at the fault the runtime
+/// CPU is as Rust mode's call leaves it, every register the function had changed before
+/// included ("tail": by a short copy in line too), and the three of the instruction as before
+/// it (Intel SDM vol. 2B REP has them as before the iteration that faults; the bulk move has
+/// no iterations to count). Each in a process of its own, which the fault ends.
 #[test]
 fn tc_rep_movs_fault() {
     const NAME: &str = "tests_tcexec_rep::tc_rep_movs_fault";
     let Ok(mode) = std::env::var(CHILD) else {
-        for (way, count, done) in [
-            ("up", 8, 0),
-            ("within", 8, 0),
-            ("partial", 7, 0),
-            ("down", 8, 3),
-            ("tail", 8, 0),
-        ] {
+        for way in ["up", "within", "down", "tail"] {
             let at = |who: &str| fault_line(NAME, &format!("{who} {way}"));
             let (rust, ir) = (at("rust"), at("ir"));
             assert_eq!(ir, rust, "{way}");
-            // The bulk copy counts at its end; the loop has counted the elements it stored. Only
-            // in the debug build: the release build may keep the element loop's ecx in a register
-            // and store it once at the end (rep32 owes the fault handler no earlier store), as Rust
-            // mode and the IR alike (the equality above). Issue 2769.
-            if cfg!(debug_assertions) {
-                assert!(rust.contains(&format!("ecx {} ", count - done)), "{rust}");
-            }
+            assert!(rust.contains(&format!(" ecx {LONG} ")), "{rust}");
+            assert!(rust.contains(" eax 0x77 "), "{rust}");
+            let ebx = if way == "tail" { 0xf00d } else { 0x5eed };
+            assert!(rust.contains(&format!(" ebx {ebx:#x} ")), "{rust}");
             assert!(rust.contains(&format!("df {}", way == "down")), "{rust}");
         }
         return;
@@ -606,19 +851,32 @@ fn tc_rep_movs_fault() {
     fault_in(NAME, mode);
 }
 
-/// `rep movsb` of 5 bytes, a count the translator doesn't see (tcir_rep_movs then makes one short
-/// move): nothing was stored, so the registers are as before the instruction (Intel SDM vol. 2B
-/// REP: ECX, ESI and EDI at a fault are those before the iteration that faults).
+/// `rep movsb` of 5 bytes, a count the translator doesn't see: the loads and stores in line.
+/// A fault in one is a fault in any `mov` of the function (tests_tcexec_storefault.rs): the
+/// bytes before it are stored ("across": two of the five), and the runtime CPU, which a crash
+/// report shows, has the registers the function was entered with, not what its instructions
+/// since have made of them (eax, ebx; the count and the two addresses are the instruction's
+/// own from the start). Rust mode's call has them as before the instruction; so has a count
+/// above `front::REP_INLINE` (`tc_rep_movs_fault`).
 #[test]
 fn tc_rep_movsb_short_fault() {
     const NAME: &str = "tests_tcexec_rep::tc_rep_movsb_short_fault";
     let Ok(mode) = std::env::var(CHILD) else {
-        let (rust, ir) = (fault_line(NAME, "rust short"), fault_line(NAME, "ir short"));
-        assert_eq!(ir, rust);
-        let start = format!("FAULT esi {:#x} edi ", DATA + 0x80);
-        assert!(ir.starts_with(&start), "{ir}");
-        let end = format!(" past 0 bytes {:02x?}", [0xccu8; 32]);
-        assert!(ir.contains(" ecx 5 ") && ir.ends_with(&end), "{ir}");
+        let mut stored = [0xccu8; 32];
+        for (way, done) in [("ir short", 0), ("ir across short", 2)] {
+            let ir = fault_line(NAME, way);
+            let start = format!("FAULT esi {:#x} edi ", DATA + 0x80);
+            assert!(ir.starts_with(&start), "{ir}");
+            assert!(ir.contains(" ecx 5 eax 0x0 edx 0x5 ebx 0x0 "), "{ir}");
+            stored[..done].copy_from_slice(&[0, 1][..done]);
+            let end = format!(" past 0 bytes {stored:02x?}");
+            assert!(ir.ends_with(&end), "{ir}");
+        }
+        let rust = fault_line(NAME, "rust short");
+        assert!(
+            rust.contains(" ecx 5 eax 0x7c edx 0x5 ebx 0x5eed "),
+            "{rust}"
+        );
         return;
     };
     fault_in(NAME, mode);
@@ -629,13 +887,8 @@ fn fault_in(name: &str, mode: String) {
     let down = mode.ends_with("down");
     let short = mode.ends_with("short");
     let tail = mode.ends_with("tail");
-    let (count, size) = if short {
-        (5, 1)
-    } else if mode.ends_with("partial") {
-        (7, 4)
-    } else {
-        (8, 4)
-    };
+    let across = mode.contains("across");
+    let (count, size) = if short { (5, 1) } else { (LONG, 4) };
     let prep = |_: usize, ctx: &mut Context| {
         const PAGE: usize = 4096;
         let base = ctx.memory.base_ptr() as usize;
@@ -650,7 +903,9 @@ fn fault_in(name: &str, mode: String) {
         // Two elements short of the page going up; three past it going down.
         r.edi = if down {
             page + 0x1008
-        } else if short || mode.ends_with("within") || mode.ends_with("partial") {
+        } else if across {
+            page - 2
+        } else if short || mode.ends_with("within") {
             page + 0x80
         } else {
             page - 8
