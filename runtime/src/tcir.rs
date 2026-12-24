@@ -724,6 +724,18 @@ pub unsafe extern "C-unwind" fn tcir_left(st: *mut u8, pc: u32) -> u64 {
     left(unsafe { ctx_of(st) }, pc)
 }
 
+/// The call of `target`, its return address pushed: where a pointer goes, or a Windows
+/// function. Where the program went on after it, as a body says it.
+///
+/// # Safety
+/// As for `tcir_left`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    let pc = ctx.dispatch(target);
+    left(ctx, pc)
+}
+
 /// The jump to `target`, which has no body the compiled code knows.
 ///
 /// # Safety

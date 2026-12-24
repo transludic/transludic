@@ -1387,6 +1387,7 @@ impl CodeGen<'_> {
         if let Some(marks) = self.returns_flags.take() {
             plan.return_flags(marks.returned);
             plan.reads_flags = Some(marks.read);
+            plan.direction = marks.direction;
             plan.bodies = marks.bodies;
             if let Some(kept) = kept {
                 for entries in plan.bodies.owners.values_mut() {

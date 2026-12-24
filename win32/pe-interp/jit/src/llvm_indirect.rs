@@ -42,6 +42,9 @@ pub struct Indirect<'a> {
     /// Guest call instruction -> checked dispatch shim. Unlike the static
     /// promotions these do not require the target body in the caller.
     pub(super) profiled: HashMap<u32, String>,
+    /// Guest call instruction -> the targets `bind_profile` took for it. A body calls each one
+    /// directly where the target is that (llvm_body.rs `call_registers`); no shim.
+    pub(super) predicted: HashMap<u32, Vec<u32>>,
     dispatch: BTreeSet<u32>,
     foreign: BTreeSet<u32>,
     pub(super) dead_returns: BTreeSet<u32>,
@@ -58,6 +61,9 @@ pub struct Indirect<'a> {
     pub(super) returns_flags: Option<BTreeSet<u32>>,
     /// The functions that read the flags they are entered with; None: every one may.
     pub reads_flags: Option<BTreeSet<u32>>,
+    /// The functions with an instruction that writes the direction flag (tc callflags.rs): what
+    /// they do about it is llvm_body.rs `hand_flags`.
+    pub direction: BTreeSet<u32>,
     /// The row of the x86-64 modules (llvm_body.rs's form; tc always sets it, and writes the
     /// wasm32 modules in that form too). None: the portable form, the registers in the state.
     pub bodies: BodyFacts,
@@ -549,6 +555,7 @@ impl<'a> Indirect<'a> {
     ) -> BTreeMap<Vec<u32>, String> {
         let mut shims = BTreeMap::new();
         self.profiled.clear();
+        self.predicted.clear();
         if hints.is_empty() {
             return shims;
         }
@@ -575,6 +582,7 @@ impl<'a> Indirect<'a> {
                 if pcs.is_empty() {
                     continue;
                 }
+                self.predicted.insert(c.exit.at, pcs.clone());
                 let name = shims.entry(pcs).or_insert_with_key(|pcs| {
                     // Not `tcip`: with one target that is the name of a loop's own copy of
                     // the callee (`@tcip_X`, llvm.rs), which the same module can have, and
@@ -589,6 +597,30 @@ impl<'a> Indirect<'a> {
             }
         }
         shims
+    }
+
+    /// The targets predicted for each call through a pointer in `r`, by call instruction: the
+    /// bodies chosen for its sites (`sites`) and the hints `bind_profile` took, each once.
+    pub(super) fn predictions(&self, r: &Region) -> HashMap<u32, Vec<u32>> {
+        let mut out = HashMap::new();
+        let chosen = self.sites.get(&r.pc);
+        for (bi, b) in r.blocks.iter().enumerate() {
+            let Some(Op::Call(c)) = b.ops.last() else {
+                continue;
+            };
+            let bodies = chosen.and_then(|s| s.get(&bi)).into_iter().flatten();
+            let hints = self.predicted.get(&c.exit.at).into_iter().flatten();
+            let mut pcs: Vec<u32> = Vec::new();
+            for pc in bodies.map(|l| l.pc).chain(hints.copied()) {
+                if !pcs.contains(&pc) {
+                    pcs.push(pc);
+                }
+            }
+            if !pcs.is_empty() {
+                out.insert(c.exit.at, pcs);
+            }
+        }
+        out
     }
 
     pub fn targets(&self) -> BTreeSet<u32> {
