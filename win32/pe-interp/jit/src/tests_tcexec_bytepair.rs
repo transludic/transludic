@@ -31,6 +31,8 @@ enum Shape {
     Last,
     /// Another loop: its second compare loads CL, which the first one doesn't write.
     Kept,
+    /// `Kept`'s loop with one more instruction: the first compare copies its byte to CL.
+    Copied,
 }
 
 /// What the strings have at the first index where they differ or end.
@@ -91,7 +93,7 @@ fn way(shape: Shape) -> u32 {
     match shape {
         Shape::Second => 1,
         Shape::Last => 2,
-        Shape::Plain | Shape::Kept => 0,
+        Shape::Plain | Shape::Kept | Shape::Copied => 0,
     }
 }
 
@@ -128,9 +130,11 @@ fn by_hand(shape: Shape, input: &Input) -> Want {
         Shape::Plain | Shape::Second | Shape::Last => [first, second, first],
         // The first compare loads DL and the second CL; the other string's byte is compared in
         // memory. So a first compare leaves CL as the pair before left it.
-        Shape::Kept if is_second => [text(n - 1), kept_b, first],
+        Shape::Kept | Shape::Copied if is_second => [text(n - 1), kept_b, first],
         Shape::Kept if n == 0 => [first, kept_b, kept_c],
         Shape::Kept => [first, kept_b, text(n - 1)],
+        // The first compare loads DL and copies it to CL.
+        Shape::Copied => [first, kept_b, first],
     };
     // SBB EAX, EAX after CMP: 0 - CF, and CF is the borrow of first - second. Its flags are
     // those of 0 (ZF, PF) or of -1 (CF, SF, PF). XOR EAX, EAX: 0, ZF and PF.
@@ -192,6 +196,18 @@ fn the_expected_values() {
     assert_eq!(
         row(Shape::Kept, 0, End::Below),
         (u32::MAX, 0x2000, [0x7f, 0x88, 0xcc], 0x85)
+    );
+    assert_eq!(
+        row(Shape::Copied, 6, End::Above),
+        (0, 0x2006, [0x80, 0x88, 0x80], 0x44)
+    );
+    assert_eq!(
+        row(Shape::Copied, 7, End::Nul),
+        (0, 0x2008, [0xe9, 0x88, 0], 0x44)
+    );
+    assert_eq!(
+        row(Shape::Copied, 0, End::Below),
+        (u32::MAX, 0x2000, [0x7f, 0x88, 0x7f], 0x85)
     );
 }
 
@@ -257,9 +273,13 @@ fn near(offset: u32) -> u32 {
     PAGE_END - 4096 + offset - 2
 }
 
-/// Zero, one and two vector compares, and the trips between them: the vector compare reads 16
-/// bytes only where both pointers are at most 4080 into a page, so from 4061 there are two of
-/// them and then scalar trips up to the page's end; from 4081 none before the next page.
+/// Zero, one and two vector compares, and the trips between them. The vector compare reads 16
+/// bytes only where both pointers are at most 4080 into a page, the guest's and the host's
+/// (llvm_strcmp.rs tests the host address too, and guest memory needn't start at a host page's
+/// start). So which trips take it depends on the host. Where guest memory is page-aligned: from
+/// 4061 there are two of them and then scalar trips up to the page's end; from 4081 none before
+/// the next page. Elsewhere some of these start later or are scalar. What the loop leaves is
+/// the same on either path, and that is what is compared.
 #[test]
 fn compared_pairs_by_hand() {
     let mut inputs = Vec::new();
@@ -286,8 +306,10 @@ fn compared_pairs_by_hand() {
     );
 }
 
-/// A string that starts 32 bytes below 4 GiB and goes on at address 0: one vector compare
-/// before the wrap (from 0xffffffe2), scalar trips over it, another at address 0.
+/// A string that starts 32 bytes below 4 GiB and goes on at address 0. Where guest memory is
+/// page-aligned on the host: one vector compare before the wrap (from 0xffffffe2), scalar trips
+/// over it, another at address 0. Elsewhere the compares start at other trips; what the loop
+/// leaves is the same.
 #[test]
 fn compared_pairs_across_4_gib() {
     const HIGH: u32 = 0xffff_ffe0;
@@ -315,15 +337,24 @@ fn compared_pairs_across_4_gib() {
     );
 }
 
-/// The loop with a first compare through DL and a second one through CL.
-fn kept() -> Fun {
-    let (name, code) = case("paired compare that keeps CL", |a| {
+/// The loop with a first compare through DL and a second one through CL. `copied`: the first
+/// also writes CL.
+fn kept(copied: bool) -> Fun {
+    let name = if copied {
+        "paired compare that copies to CL"
+    } else {
+        "paired compare that keeps CL"
+    };
+    let (name, code) = case(name, move |a| {
         let mut head = a.create_label();
         let mut equal = a.create_label();
         let mut miss = a.create_label();
         a.mov(eax, edi)?;
         a.set_label(&mut head)?;
         a.mov(dl, byte_ptr(eax))?;
+        if copied {
+            a.mov(cl, dl)?;
+        }
         a.cmp(dl, byte_ptr(esi))?;
         a.jne(miss)?;
         a.test(dl, dl)?;
@@ -349,21 +380,39 @@ fn kept() -> Fun {
 /// leaves CL as the pair before loaded it. A vector compare would pass over that pair: the loop
 /// must not get one (llvm_strcmp.rs `discards_low`). With a difference or a 0 at an even index
 /// from 4 on, one would start after the first pair and leave CL as that pair's second byte.
+///
+/// The control is the same loop with `mov cl, dl` in its first block: nothing of CL's incoming
+/// value is left to read, and that loop must get the vector compare. So it is the kept byte that
+/// refuses the first loop, and not something else about the loop's form (memory operands in
+/// its compares, no BL).
 #[test]
 fn a_scratch_byte_the_head_keeps() {
     let mut inputs = Vec::new();
+    let mut control = Vec::new();
     for n in 0..=20 {
         for end in [End::Above, End::Below, End::Nul] {
             let (x, y) = (PAGE_END - 0x800, ORDINARY);
             inputs.push((Shape::Kept, Input { x, y, n, end }));
+            control.push((Shape::Copied, Input { x, y, n, end }));
         }
         // Or the runs couldn't tell the first pair's second byte from the last pair's.
         assert!(n < 3 || text(n - 1) != text(1), "index {n}");
     }
-    run("a_scratch_byte_the_head_keeps", kept(), &inputs, |ll| {
-        assert!(!sites(ll).iter().any(|s| s.kind == "strcmp"), "{ll}");
-        assert!(!ll.contains("load <16 x i8>"), "{ll}");
-    });
+    run(
+        "a_scratch_byte_the_head_writes",
+        kept(true),
+        &control,
+        compared,
+    );
+    run(
+        "a_scratch_byte_the_head_keeps",
+        kept(false),
+        &inputs,
+        |ll| {
+            assert!(!sites(ll).iter().any(|s| s.kind == "strcmp"), "{ll}");
+            assert!(!ll.contains("load <16 x i8>"), "{ll}");
+        },
+    );
 }
 
 /// Codex's loop with two more ways in, by EBP's low bits: both compare byte 0 themselves; one

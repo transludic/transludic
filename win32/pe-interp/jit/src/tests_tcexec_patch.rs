@@ -9,7 +9,7 @@ use iced_x86::code_asm::*;
 use iced_x86::{Decoder, DecoderOptions};
 
 use crate::tests_exec::{Asm, DATA};
-use crate::tests_tcexec_fns::{CODE, Fun, SPAN, check, fun};
+use crate::tests_tcexec_fns::{CODE, Fun, Hooks, Out, SPAN, WVALS, check_hooked, fun};
 
 /// The patched instructions, after the 5-byte call at CODE: (bytes, the offset of the constant
 /// the callee patches, which is a displacement (else the immediate), its size).
@@ -73,8 +73,19 @@ fn at(n: usize) -> i32 {
 /// run (16 runs: k = 0..15): a displacement (with a base register and alone), a moffs, imm8
 /// (sign-extended or not), imm16, imm32, and the counts of shl (0 in the first run), shld, rol
 /// and rcr.
+///
+/// The absolute load's result is also worked out by hand. It is the last write of EDX, and no
+/// store of the function or of the patcher goes to the data: EDX at the end is the dword that
+/// the harness's `init` left at DATA + 8k (k < 16, so 8k & 0x78 is 8k). `init` fills word w of
+/// the data with WVALS[(k + 7w) % 16], and this is word 2k: WVALS[15k % 16], which is
+/// WVALS[(16 - k) % 16]. (Its doubles start at DATA + 0x80, above every address read here; a
+/// displacement left as the image has it reads the first of them.)
 #[test]
 fn tc_patched_operands() {
+    // Run 0 reads word 0 (WVALS[0]) and run 1 word 2 (WVALS[(1 + 14) % 16]).
+    let loaded = |k: usize| WVALS[(16 - k) % 16];
+    assert_eq!((loaded(0), loaded(1)), (0x3f80_0000, 0x3eaa_aaab));
+    assert_eq!(loaded(5), WVALS[(5 + 7 * 10) % 16]);
     // The table's offsets are where iced (as tc's smc_offsets) puts the constants.
     let mut ip = CODE as u64 + 5;
     for (n, (b, o, disp, size)) in SECTION.iter().enumerate() {
@@ -142,5 +153,18 @@ fn tc_patched_operands() {
         writable: true,
         ..fun("patched operands", body, vec![patcher])
     };
-    check("patched operands", vec![f], 16);
+    check_hooked(
+        "patched operands",
+        vec![f],
+        16,
+        &Hooks {
+            prep: &|_, _| {},
+            oracle: &|_, k, c: &Out, _| {
+                if c.regs[2] == loaded(k) {
+                    return Vec::new();
+                }
+                vec![format!("edx {:x}, by hand {:x}", c.regs[2], loaded(k))]
+            },
+        },
+    );
 }
