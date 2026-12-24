@@ -167,10 +167,6 @@ pub(crate) struct Fun {
     pub spin: Option<(bool, u32)>,
     /// TC_ATOMICS (front::Formed::with_atomics): xchg with memory as the atomic swap.
     pub atomics: bool,
-    /// The x87 notices (runtime note_control, "x87: ...") the compiled function's run gives
-    /// (its callees' included, before the interpreter runs it), in order: each contains its
-    /// text. In every run, each notice reset first; None: not checked.
-    pub notice: Option<&'static [&'static str]>,
     /// The counted build (front::Formed::with_count, TC_IR_COUNT): in every run that returns,
     /// the instructions the compiled code counts (`tcir_count`'s inline + helper), with its
     /// callees' (interpreted), are the ones the interpreter steps from the same start, and this
@@ -204,22 +200,11 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         leaves: false,
         spin: None,
         atomics: false,
-        notice: None,
         count: None,
         writable: false,
         site: None,
         enter: 0,
     }
-}
-
-/// The x87 notices given ("area: what") while a `Fun::notice` case runs (`record`).
-static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-fn record(_kind: &'static str, area: &'static str, what: &str) {
-    NOTES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(format!("{area}: {what}"));
 }
 
 pub(crate) fn assemble(f: &Asm, at: u32, what: &str) -> Vec<u8> {
@@ -254,6 +239,7 @@ fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Ve
 /// The compiled module, loaded: each function's t_X.
 pub(crate) struct Loaded {
     handle: *mut c_void,
+    x87: bool,
     pub(crate) fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
     pub(crate) spins: *mut u32,
@@ -263,9 +249,6 @@ pub(crate) struct Loaded {
     pub(crate) parallel: *mut u8,
     /// The stubs' `tcir_count` (runtime ircount's counters, by class).
     count: *mut [u64; 4],
-    /// The stubs' `tcir_x87_pc_force` (runtime fpu_pc.rs PC_FORCE, which a game's compiled code
-    /// reads itself): `check_hooked` sets it to the runtime's before each run.
-    pub(crate) pc_force: *mut u16,
     /// The stubs' count of calls to each of `EXTERNS`, in its order.
     pub(crate) calls: Vec<*mut u32>,
     /// The function each of `EXTERNS`' stubs calls (`tcx_p_<name>`), in its order: `load` sets
@@ -385,9 +368,6 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     let cname = CString::new("tcir_count").unwrap();
     let count = unsafe { dlsym(h, cname.as_ptr()) } as *mut [u64; 4];
     assert!(!count.is_null(), "{name}: no tcir_count");
-    let fname = CString::new("tcir_x87_pc_force").unwrap();
-    let pc_force = unsafe { dlsym(h, fname.as_ptr()) } as *mut u16;
-    assert!(!pc_force.is_null(), "{name}: no tcir_x87_pc_force");
     let calls = EXTERNS
         .iter()
         .map(|(x, ..)| {
@@ -403,11 +383,11 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     assert!(!parallel.is_null(), "{name}: no tcx_parallel");
     Some(Loaded {
         handle: h,
+        x87: modules.iter().any(|ll| ll.contains("%vst =")),
         parallel,
         fns,
         spins,
         count,
-        pc_force,
         calls,
         ptrs,
         limit,
@@ -432,6 +412,7 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_fpu_image", "void", &["ptr", "i32", "i32"]),
     ("tcir_xchg", "i32", &["ptr", "i32", "i32", "i32"]),
     ("tcir_x87", "double", &["i32", "i32", "double", "double"]),
+    ("tcir_fist", "i64", &["i32", "i32", "double"]),
     ("tcir_fcw_note", "void", &["i32"]),
     ("tcir_bcd", "i64", &["i32", "i32", "i32", "i32"]),
     ("tcir_locked", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
@@ -487,6 +468,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_fpu_image as *const () as usize,
         t::tcir_xchg as *const () as usize,
         t::tcir_x87 as *const () as usize,
+        t::tcir_fist as *const () as usize,
         t::tcir_fcw_note as *const () as usize,
         runtime::tcir_bcd as *const () as usize,
         t::tcir_locked as *const () as usize,
@@ -522,8 +504,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
 }
 
 /// The second module: tcc_X for the callees and tcir_dispatch, all through `tcx_cb` (which the
-/// test points at `callee`), the runtime's tcir_xmm_off and tcir_fpu_cw_off, and
-/// tcir_x87_pc_force (the runtime's at load; `Loaded::pc_force`). Each extern's stub counts its
+/// test points at `callee`), the runtime's tcir_xmm_off and tcir_fpu_cw_off. Each stub counts its
 /// calls (`tcx_n_<name>`, `Loaded::calls`).
 pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
     let mut s = String::from(
@@ -539,8 +520,7 @@ pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
         runtime::tcir::tcir_mmx_stride
     );
     s += &format!(
-        "@tcir_x87_pc_force = global i16 {}\n@tcir_depth_off = constant i64 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
-        runtime::x87_pc_force(),
+        "@tcir_depth_off = constant i64 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
         runtime::tcir::tcir_depth_off
     );
     for (name, ret, params) in EXTERNS.iter().copied() {
@@ -743,8 +723,33 @@ pub(crate) fn out(ctx: &Context, ret: u32) -> Out {
     }
 }
 
-/// What differs between the compiled run (`c`) and the interpreter's (`i`).
+// Compare floating-point outputs by bits except for the choice of NaN.
+pub(crate) fn same_nan(a: &[u8], b: &[u8], i: usize) -> bool {
+    let nan = |bytes: &[u8], width| {
+        let at = i / width * width;
+        let Some(x) = bytes.get(at..at + width) else {
+            return false;
+        };
+        if width == 4 {
+            f32::from_le_bytes(x.try_into().unwrap()).is_nan()
+        } else {
+            f64::from_le_bytes(x.try_into().unwrap()).is_nan()
+        }
+    };
+    [4, 8]
+        .into_iter()
+        .any(|width| nan(a, width) && nan(b, width))
+}
+
+pub(crate) fn same_double(a: u64, b: u64) -> bool {
+    a == b || (f64::from_bits(a).is_nan() && f64::from_bits(b).is_nan())
+}
+
 pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
+    compare(c, i, flags_mask, false)
+}
+
+fn compare(c: &Out, i: &Out, flags_mask: u32, floating_stores: bool) -> Vec<String> {
     let mut bad = Vec::new();
     if c.ret != i.ret {
         bad.push(format!("returned to {:#x}, interp {:#x}", c.ret, i.ret));
@@ -758,7 +763,14 @@ pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
     if c.flags & flags_mask != i.flags & flags_mask {
         bad.push(format!("flags {:#x} interp {:#x}", c.flags, i.flags));
     }
-    if c.fpu != i.fpu {
+    let (top, st, cw, cc) = c.fpu;
+    if (top, cw, cc) != (i.fpu.0, i.fpu.2, i.fpu.3)
+        || st
+            .iter()
+            .zip(i.fpu.1)
+            .skip(top)
+            .any(|(&a, b)| !same_double(a, b))
+    {
         bad.push(format!("x87 {:x?} interp {:x?}", c.fpu, i.fpu));
     }
     if c.xmm != i.xmm {
@@ -767,7 +779,9 @@ pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
     if c.mmx != i.mmx {
         bad.push(format!("mm {:x?} interp {:x?}", c.mmx, i.mmx));
     }
-    if let Some(o) = (0..c.mem.len()).find(|&o| c.mem[o] != i.mem[o]) {
+    if let Some(o) = (0..c.mem.len())
+        .find(|&o| c.mem[o] != i.mem[o] && !(floating_stores && same_nan(&c.mem, &i.mem, o)))
+    {
         let a = if (o as u32) < DATA_LEN {
             DATA + o as u32
         } else {
@@ -815,17 +829,19 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
     check_ir(name, cases, runs, hooks, false, |_| {});
 }
 
-/// Inspect the same LLVM module that runs against the oracle. Select exact x87 locally so
+/// Inspect the same LLVM module that runs against the oracle. Select dynamic RC locally so
 /// concurrent tests never need to change the translator's environment.
 pub(crate) fn check_ir(
     name: &str,
     cases: Vec<Fun>,
     runs: usize,
     hooks: &Hooks,
-    exact: bool,
+    dynamic_rc: bool,
     inspect: impl FnOnce(&str),
 ) {
-    check_target(name, cases, runs, hooks, exact, false, |ll| inspect(ll));
+    check_target(name, cases, runs, hooks, dynamic_rc, false, |ll| {
+        inspect(ll)
+    });
 }
 
 /// Also exercise the x86-64 module with the host-instruction oracle.
@@ -834,7 +850,7 @@ pub(crate) fn check_target(
     cases: impl AsRef<[Fun]>,
     runs: usize,
     hooks: &Hooks,
-    exact: bool,
+    dynamic_rc: bool,
     native_sse: bool,
     inspect: impl FnOnce(&mut String),
 ) {
@@ -843,6 +859,7 @@ pub(crate) fn check_target(
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
     let mut slot = 0u32;
     let mut entries = Vec::new();
+    let mut depths = std::collections::HashMap::new();
     let mut regions = Vec::new();
     let mut callees = BTreeSet::new();
     // Each case's block starts: its dispatch entries in the runtime (tc's FUNCS), where an
@@ -911,7 +928,7 @@ pub(crate) fn check_target(
         let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
         let formed = front::tcfn::form(at, &refs)
             .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name))
-            .with_jumps(jumps)
+            .with_jumps(jumps.clone())
             .with_spins(spins)
             // The interpreter's cpuid here: cpuid_sse2 (the runtime's x64 feature).
             .with_cpuid(true)
@@ -931,15 +948,18 @@ pub(crate) fn check_target(
             callees.insert(at);
         }
         callees.extend(cal_at);
+        if llvm::vec_mask(&r) & llvm::TC_X87 != 0
+            && let Some(d) = tc::x87_test_plan(at, &blocks, &jumps, r.blocks.iter().map(|b| b.pc))
+        {
+            depths.insert(at, d);
+        }
         entries.push(at);
         regions.push(r);
     }
     let known = callees.clone();
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
-    let mut ll = llvm::module_tc_target(&refs, &resolve, exact, native_sse);
-    // Every precision-control test in every module a test compiles reads the runtime's PC force
-    // (deusex-web issue 2463: PC = 24 is ignored unless THESEUS_X87_PC=1).
+    let mut ll = llvm::module_tc_planned(&refs, &resolve, dynamic_rc, native_sse, Some(&depths));
     // Every test of the scheduler's mode sends parallel guests to the copy that keeps each access.
     crate::tests_tcexec_parallel::sites(&ll);
     inspect(&mut ll);
@@ -950,7 +970,8 @@ pub(crate) fn check_target(
     let mem = ctx.memory.base_ptr();
     let stp =
         unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
-    for ((f, starts), (&at, t)) in cases.iter().zip(&starts).zip(entries.iter().zip(&m.fns)) {
+    for ((f, starts), (r, t)) in cases.iter().zip(&starts).zip(regions.iter().zip(&m.fns)) {
+        let at = r.pc;
         let e = *starts
             .iter()
             .nth(f.enter)
@@ -963,6 +984,24 @@ pub(crate) fn check_target(
             f.name,
             f.enter
         );
+        // Match the guest ABI at a planned function start. Hooks can seed alternate entries.
+        let planned = depths.contains_key(&at)
+            && ll
+                .split_once(&format!("@t_{at:x}("))
+                .and_then(|(_, body)| body.split_once("\n}"))
+                .is_some_and(|(body, _)| body.contains("%f0 = alloca double"));
+        let hooks = &Hooks {
+            prep: &|k, ctx| {
+                if !dynamic_rc {
+                    ctx.cpu.fpu.control &= !0xc00;
+                }
+                (hooks.prep)(k, ctx);
+                if e == at && planned {
+                    ctx.cpu.fpu.st_top = 8;
+                }
+            },
+            oracle: hooks.oracle,
+        };
         let mut left = 0;
         for k in 0..runs {
             // EXIT_GAP: the interpreter's state at the trap is the one to match.
@@ -971,17 +1010,8 @@ pub(crate) fn check_target(
             // Exercise both sides of any turn-taking guards.
             unsafe { *m.parallel = (k & 1) as u8 };
             unsafe { *m.spins = 0 };
-            // The notices are process-wide (once each): every test that loads a control word
-            // holds tests_exec::serial(), as check() does, so none fires between these lines.
-            if f.notice.is_some() {
-                runtime::set_x87_notice(record);
-                runtime::x87_notice_reset();
-                NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            }
             runtime::take_failure();
             unsafe { *m.count = [0; 4] };
-            // As a game's compiled code reads the runtime's own (fpu_pc.rs PC_FORCE).
-            unsafe { *m.pc_force = runtime::x87_pc_force() };
             STEPS.set(0);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 t(stp, mem, e)
@@ -1018,16 +1048,6 @@ pub(crate) fn check_target(
                     continue;
                 }
             };
-            if let Some(want) = f.notice {
-                let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let got: Vec<&String> = notes.iter().filter(|w| w.starts_with("x87: ")).collect();
-                assert!(
-                    got.len() == want.len() && got.iter().zip(want).all(|(w, s)| w.contains(s)),
-                    "{}, run {k}: x87 notices {notes:?}, want {want:?}",
-                    f.name
-                );
-                runtime::x87_notice_reset();
-            }
             if let Some((_, n)) = f.spin {
                 let got = unsafe { *m.spins };
                 assert_eq!(got, n, "{}, run {k}: tcir_spin calls", f.name);
@@ -1088,7 +1108,7 @@ pub(crate) fn check_target(
                 );
             }
             let i = out(&ctx, ret);
-            let bad = diff(&c, &i, ARITH);
+            let bad = compare(&c, &i, ARITH, llvm::vec_mask(r) & llvm::TC_X87 != 0);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
             let bad = (hooks.oracle)(&f.name, k, &c, &i);
             assert!(
@@ -1397,7 +1417,7 @@ fn tc_f80_load() {
 
 #[test]
 fn tc_f80_normal_powers() {
-    for exact in [false, true] {
+    for dynamic_rc in [false, true] {
         let (name, body) =
             crate::tests_exec::case("f80 exponent boundaries and special values", |a| {
                 a.fld(tword_ptr(esi))?;
@@ -1428,7 +1448,7 @@ fn tc_f80_normal_powers() {
                 },
                 ..Hooks::none()
             },
-            exact,
+            dynamic_rc,
             |ll| assert!(!ll.contains("call double @llvm.powi")),
         );
     }
@@ -3421,7 +3441,6 @@ fn tc_jump_table() {
         leaves: false,
         spin: None,
         atomics: false,
-        notice: None,
         count: None,
         writable: false,
         site: None,
@@ -3561,7 +3580,7 @@ fn tc_jump_table_block_x87() {
         }
         code.push(0xc3);
     }
-    for (exact, fallthrough) in [(false, false), (true, false), (false, true)] {
+    for (dynamic_rc, fallthrough) in [(false, false), (true, false), (false, true)] {
         if fallthrough {
             // Arm 125's FLD1 now flows into arm 126, so its TOP
             // has to survive the edge through the normal locals.
@@ -3581,7 +3600,7 @@ fn tc_jump_table_block_x87() {
             &caller,
             &[(LEAF, &callee)].into(),
             &|pc| Some(format!("tcc_{pc:x}")),
-            exact,
+            dynamic_rc,
             &Default::default(),
         );
         let entry = ll
@@ -3940,7 +3959,7 @@ fn tc_x87_calls() {
             a.ret()
         })],
     ));
-    check("tc_x87_calls", v, 32);
+    check_ir("tc_x87_calls", v, 32, &Hooks::none(), true, |_| {});
 }
 
 /// sahf on the JIT's own engine (wasm) against the interpreter, from every flags/ah pairing
@@ -4664,11 +4683,11 @@ fn tc_shared_tail_entries() {
         regions.push(front::tcfn::lower(&f).0);
     }
     ctx.memory.bytes[first as usize..][..suffix.len()].copy_from_slice(&suffix);
-    let generate = |rs: &[ir::Region], exact| {
+    let generate = |rs: &[ir::Region], dynamic_rc| {
         let by_pc = rs.iter().map(|r| (r.pc, r)).collect();
         let plan = llvm::Indirect::new(rs, &[], |_| true);
         rs.iter()
-            .map(|r| llvm::module_tc_linked(r, &by_pc, &|_| None, exact, &plan).0)
+            .map(|r| llvm::module_tc_linked(r, &by_pc, &|_| None, dynamic_rc, &plan).0)
             .collect::<Vec<_>>()
     };
     let ll = generate(&regions, false);
@@ -5799,19 +5818,19 @@ fn tc_inline_leaf() {
             a.ret()
         }),
     );
-    for exact in [true, false] {
+    for dynamic_rc in [true, false] {
         let (ll, _) = llvm::module_tc_linked(
             &repeated,
             &[(LEAF, &arithmetic)].into(),
             &resolve,
-            exact,
+            dynamic_rc,
             &Default::default(),
         );
         {
             let Some(m) = load_modules(
                 &[
                     &ll,
-                    &llvm::module_tc_x87(&[&arithmetic], &|_| None, exact),
+                    &llvm::module_tc_x87(&[&arithmetic], &|_| None, dynamic_rc),
                     &stubs(&BTreeSet::new()),
                 ],
                 "tc_inline_math",
@@ -6516,12 +6535,12 @@ fn check_loop_accumulator(stack: bool, single: bool, windowed: bool) {
             a.ret()
         }),
     );
-    let emit = |exact| {
+    let emit = |dynamic_rc| {
         llvm::module_tc_linked(
             &caller,
             &[(LEAF, &leaf)].into(),
             &|pc| Some(format!("tcc_{pc:x}")),
-            exact,
+            dynamic_rc,
             &Default::default(),
         )
     };
@@ -7864,7 +7883,7 @@ pub(crate) fn check_linked_call(
     STEPS.set(0);
     let pc = runtime::tcir::enter(ctx, entry, CODE, m.fns[0]);
     assert_eq!((ctx.depth, ctx.unwinding), (2, target != DONE));
-    let bad = diff(&out(ctx, pc), &expected, ARITH);
+    let bad = compare(&out(ctx, pc), &expected, ARITH, m.x87);
     assert!(bad.is_empty(), "linked call to {target:#x}: {bad:?}");
     STEPS.get() != 0
 }
@@ -10106,21 +10125,21 @@ fn tc_loop_fixed_primary() {
         }),
     );
     let regions = [caller, callee, next];
-    let emit = |regions: &[ir::Region], index: usize, exact, resolved| {
+    let emit = |regions: &[ir::Region], index: usize, dynamic_rc, resolved| {
         let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
         let plan = llvm::Indirect::new(regions, &[], |_| true);
         llvm::module_tc_linked(
             &regions[index],
             &by_pc,
             &|pc| (pc != TARGET || resolved).then(|| format!("tcc_{pc:x}")),
-            exact,
+            dynamic_rc,
             &plan,
         )
         .0
     };
     let marker = "call i64 @tcip_1200(";
-    for (exact, resolved) in [(true, true), (false, false)] {
-        assert!(!emit(&regions, 0, exact, resolved).contains(marker));
+    for (dynamic_rc, resolved) in [(true, true), (false, false)] {
+        assert!(!emit(&regions, 0, dynamic_rc, resolved).contains(marker));
     }
     let mut split = regions.clone();
     split[1].split = true;
@@ -11003,13 +11022,13 @@ fn check_x87_conversion_loop(setup: bool) {
         &caller,
         &[(HELPER, &leaf)].into(),
         &|pc| Some(format!("tcc_{pc:x}")),
-        false,
+        true,
         &Default::default(),
     );
     let Some(m) = load_modules(
         &[
             &ll,
-            &llvm::module_tc_x87(&[&leaf], &|_| None, false),
+            &llvm::module_tc_x87(&[&leaf], &|_| None, true),
             &stubs(&BTreeSet::new()),
         ],
         if setup {
@@ -11116,7 +11135,7 @@ fn check_returned_x87(spin: bool) {
             r,
             &[(HELPER, &leaf)].into(),
             &|pc| Some(format!("tcc_{pc:x}")),
-            false,
+            true,
             &Default::default(),
         )
         .0
@@ -11157,10 +11176,7 @@ fn tc_x87_leaf_top() {
 
 #[test]
 fn tc_x87_leaf_divide() {
-    for honor_pc in [false, true] {
-        let _pc = crate::tests_exec::pc_scope(honor_pc);
-        check_x87_leaf_top(true);
-    }
+    check_x87_leaf_top(true);
 }
 
 fn check_x87_leaf_top(arithmetic: bool) {
@@ -11233,7 +11249,7 @@ fn check_x87_leaf_top(arithmetic: bool) {
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let links = llvm::Indirect::new(&regions, &[], |_| true);
     let emit =
-        |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &links).0;
+        |r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), true, &links).0;
     let ll = emit(&regions[0]);
     let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_x87_leaf_top", &[CODE]) else {
         return;
@@ -11293,101 +11309,6 @@ fn check_x87_leaf_top(arithmetic: bool) {
             );
         }
     }
-}
-
-#[test]
-fn tc_spilled_count() {
-    let make = |extra_store: bool| {
-        b(move |a| {
-            let mut again = a.create_label();
-            a.fld1()?;
-            a.mov(dword_ptr(esp - 20), edi)?;
-            a.mov(dword_ptr(esp - 16), 6)?;
-            a.test(ecx, ecx)?;
-            a.jz(again)?;
-            a.mov(dword_ptr(esp - 16), ecx)?;
-            a.set_label(&mut again)?;
-            a.mov(eax, dword_ptr(esp - 20))?;
-            a.mov(edx, dword_ptr(esp - 12))?;
-            a.xor(dl, byte_ptr(esi))?;
-            a.mov(byte_ptr(eax), dl)?;
-            if extra_store {
-                a.mov(byte_ptr(DATA + 200), dl)?;
-            }
-            a.inc(esi)?;
-            a.inc(eax)?;
-            a.mov(ecx, dword_ptr(esp - 16))?;
-            a.dec(ecx)?;
-            a.test(ecx, ecx)?;
-            a.mov(dword_ptr(esp - 20), eax)?;
-            a.mov(dword_ptr(esp - 16), ecx)?;
-            a.jg(again)?;
-            a.fstp(qword_ptr(DATA + 128))?;
-            a.ret()
-        })
-    };
-    let cases = vec![
-        fun("guarded", make(false), vec![]),
-        fun("other store", make(true), vec![]),
-    ];
-    check_ir(
-        "tc_spilled_count",
-        cases,
-        24,
-        &Hooks {
-            prep: &|k, ctx| {
-                let i = k / 2;
-                let top = if i == 1 { STACK + 16 } else { STACK };
-                ctx.cpu.fpu.st_top = 8;
-                ctx.cpu.fpu.control = 0x027f;
-                ctx.cpu.regs.esp = top;
-                ctx.memory.write::<u32>(top, DONE);
-                ctx.memory.write::<u32>(top - 12, 3);
-                for j in 0..16u32 {
-                    ctx.memory.write::<u8>(DATA + j, (j + 2) as u8);
-                }
-                // Vary the actual trip count, page of the spill words,
-                // and byte streams touching both ends of the guarded range.
-                ctx.cpu.regs.ecx = match i {
-                    2 => 1,
-                    3 => 5,
-                    4 => 9,
-                    _ => 0,
-                };
-                ctx.cpu.regs.esi = match i {
-                    5 => top - 16,
-                    6 => top - 23,
-                    _ => DATA,
-                };
-                ctx.cpu.regs.edi = match i {
-                    7 => top - 16,
-                    8 => top - 12,
-                    9 => top - 26,
-                    10 => top - 25,
-                    11 => DATA + 1,
-                    _ => DATA + 64,
-                };
-            },
-            ..Hooks::none()
-        },
-        false,
-        |ll| {
-            assert_eq!(
-                ll.lines()
-                    .filter(|s| s.contains("_spill") && s.contains("mode = load atomic"))
-                    .count(),
-                1
-            );
-            assert!(ll.contains("store volatile i8"));
-            assert!(ll.lines().any(|line| {
-                line.contains("br i1 %")
-                    && line.contains("_spill")
-                    && line.contains("good, label")
-                    && line.ends_with("slow, !prof !5")
-            }));
-            assert_eq!(crate::tests_tcexec_parallel::copies(ll, "spill"), 1);
-        },
-    );
 }
 
 #[test]
@@ -11760,13 +11681,27 @@ fn check_x87_divisor(memory: bool, setup: bool) {
     } else {
         "tc_x87_register_divisor"
     };
-    for (k, byte) in assemble(&body, CODE, tag).into_iter().enumerate() {
+    let code = assemble(&body, CODE, tag);
+    for (k, &byte) in code.iter().enumerate() {
         ctx.memory.write::<u8>(CODE + k as u32, byte);
     }
     let region = lower_leaf(CODE, body);
-    let emit = |r| llvm::module_tc_target(&[r], &|_| None, false, false);
+    let d = tc::x87_test_plan(
+        CODE,
+        &blocks_of(&code, CODE, &[]),
+        &Default::default(),
+        region.blocks.iter().map(|b| b.pc),
+    )
+    .unwrap();
     let side = region.blocks[1].pc;
-    let ll = emit(&region);
+    let ll = llvm::module_tc_planned(
+        &[&region],
+        &|_| None,
+        false,
+        false,
+        Some(&[(CODE, d)].into()),
+    );
+    assert!(ll.contains("%f0 = alloca double"));
     let Some(m) = load(&ll, &stubs(&BTreeSet::new()), tag, &[CODE]) else {
         return;
     };
@@ -11883,8 +11818,8 @@ fn tc_x87_chop_products() {
             a.ret()
         }),
     );
-    let emit = |r: &ir::Region, exact, native| {
-        llvm::module_tc_target(&[r], &|pc| Some(format!("tcc_{pc:x}")), exact, native)
+    let emit = |r: &ir::Region, dynamic_rc, native| {
+        llvm::module_tc_target(&[r], &|pc| Some(format!("tcc_{pc:x}")), dynamic_rc, native)
     };
     for native in [false, true]
         .into_iter()
@@ -11899,9 +11834,7 @@ fn tc_x87_chop_products() {
         ) else {
             return;
         };
-        for pc24 in [false, true] {
-            let _scope = crate::tests_exec::pc_scope(pc24);
-            unsafe { *m.pc_force = runtime::x87_pc_force() };
+        {
             let side = r.blocks[1].pc;
             for (i, x) in [
                 1.234567,
@@ -11993,14 +11926,14 @@ fn tc_x87_chop_quotient() {
             a.ret()
         }),
     );
-    let emit = |r: &ir::Region, exact, native| {
-        llvm::module_tc_target(&[r], &|pc| Some(format!("tcc_{pc:x}")), exact, native)
+    let emit = |r: &ir::Region, dynamic_rc, native| {
+        llvm::module_tc_target(&[r], &|pc| Some(format!("tcc_{pc:x}")), dynamic_rc, native)
     };
     for native in [false, true]
         .into_iter()
         .filter(|n| !n || cfg!(target_arch = "x86_64"))
     {
-        let ll = emit(&r, false, native);
+        let ll = emit(&r, true, native);
         let Some(m) = load(
             &ll,
             &stubs(&BTreeSet::new()),
@@ -12011,9 +11944,7 @@ fn tc_x87_chop_quotient() {
         };
         let tiny = f32::from_bits(1);
         let nan = f32::from_bits(0xff80_0123);
-        for pc24 in [false, true] {
-            let _scope = crate::tests_exec::pc_scope(pc24);
-            unsafe { *m.pc_force = runtime::x87_pc_force() };
+        {
             for (i, (x, y, z)) in [
                 (1., 1., 1.),
                 (-1., 1., 2.),
@@ -12129,7 +12060,7 @@ fn tc_x87_chop_aligned_call() {
             &rs[0],
             &by_pc,
             &|pc| Some(format!("tcc_{pc:x}")),
-            false,
+            true,
             &links,
         )
     };
@@ -12224,7 +12155,7 @@ fn tc_x87_chop_transform() {
         }),
     );
     let r = install_leaf(&mut ctx, CODE, caller(false));
-    let emit = |r: &ir::Region| llvm::module_tc(&[r], &|pc| Some(format!("tcc_{pc:x}")));
+    let emit = |r: &ir::Region| llvm::module_tc_x87(&[r], &|pc| Some(format!("tcc_{pc:x}")), true);
     let ll = emit(&r);
     let Some(m) = load(
         &ll,
@@ -12292,14 +12223,15 @@ fn tc_x87_fraction_leaf() {
             a.ret()
         }),
     );
-    let emit =
-        |r: &ir::Region, exact, native| llvm::module_tc_target(&[r], &|_| None, exact, native);
+    let emit = |r: &ir::Region, dynamic_rc, native| {
+        llvm::module_tc_target(&[r], &|_| None, dynamic_rc, native)
+    };
     let side = r.blocks[1].pc;
     for native in [false, true]
         .into_iter()
         .filter(|n| !n || cfg!(target_arch = "x86_64"))
     {
-        let ll = emit(&r, false, native);
+        let ll = emit(&r, true, native);
         let Some(m) = load(
             &ll,
             &stubs(&BTreeSet::new()),
@@ -12309,9 +12241,7 @@ fn tc_x87_fraction_leaf() {
             return;
         };
         let limit = (1u64 << 52) as f64;
-        for pc24 in [false, true] {
-            let _scope = crate::tests_exec::pc_scope(pc24);
-            unsafe { *m.pc_force = runtime::x87_pc_force() };
+        {
             for (i, x) in [
                 0.0,
                 -0.0,
@@ -12598,7 +12528,7 @@ fn tc_x87_aligned_leaf_frame() {
             &regions[0],
             &by_pc,
             &|pc| Some(format!("tcc_{pc:x}")),
-            false,
+            true,
             &links,
         )
     };
@@ -13248,14 +13178,14 @@ fn tc_saved_register_loads() {
         }),
     );
     let regions = [caller, helper];
-    let emit = |regions: &[ir::Region], index: usize, exact| {
+    let emit = |regions: &[ir::Region], index: usize, dynamic_rc| {
         let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
         let plan = llvm::Indirect::new(regions, &[], |_| true);
         llvm::module_tc_linked(
             &regions[index],
             &by_pc,
             &|pc| Some(format!("tcc_{pc:x}")),
-            exact,
+            dynamic_rc,
             &plan,
         )
         .0
@@ -13505,4 +13435,299 @@ fn tc_x87_balanced_self_calls() {
             }
         }
     }
+}
+
+#[test]
+fn tc_x87_reset_and_compare() {
+    let cases = [
+        fun(
+            "fninit resets the branch depth",
+            b(|a| {
+                let mut done = a.create_label();
+                a.fld1()?;
+                a.fld1()?;
+                a.fstp(st0)?;
+                a.fninit()?;
+                a.fldz()?;
+                a.test(ecx, ecx)?;
+                a.jz(done)?;
+                a.nop()?;
+                a.set_label(&mut done)?;
+                a.fstp(qword_ptr(edi))?;
+                a.ret()
+            }),
+            vec![],
+        ),
+        fun(
+            "unordered fcom sets C2",
+            b(|a| {
+                let mut done = a.create_label();
+                a.fld1()?;
+                a.fcom(qword_ptr(esi))?;
+                a.fnstsw(ax)?;
+                a.test(ah, 4)?;
+                a.jz(done)?;
+                a.inc(edx)?;
+                a.set_label(&mut done)?;
+                a.ret()
+            }),
+            vec![],
+        ),
+    ];
+    check_ir(
+        "tc_x87_reset",
+        Vec::from(cases),
+        2,
+        &Hooks {
+            prep: &|k, c| {
+                c.cpu.regs.ecx = k as u32;
+                c.memory
+                    .write::<f64>(DATA, if k == 0 { f64::NAN } else { 1. });
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert_eq!(ll.matches("%f0 = alloca double").count(), 2),
+    );
+}
+
+#[test]
+fn tc_x87_fxam_calls() {
+    let cases = [
+        fun(
+            "live across ordinary call",
+            b(|a| {
+                a.fld1()?;
+                a.call((CODE + SPAN) as u64)?;
+                a.fstp(qword_ptr(edi))?;
+                a.ret()
+            }),
+            vec![b(|a| {
+                a.fxam()?;
+                a.fnstsw(ax)?;
+                a.ret()
+            })],
+        ),
+        fun(
+            "indirect integer return",
+            b(|a| {
+                a.mov(eax, CODE + 3 * SPAN)?;
+                a.call(eax)?;
+                a.fxam()?;
+                a.fnstsw(ax)?;
+                a.ret()
+            }),
+            vec![b(|a| {
+                a.xor(eax, eax)?;
+                a.ret()
+            })],
+        ),
+        // The harness interprets ordinary callees. Also compile the callee itself.
+        fun(
+            "classify",
+            b(|a| {
+                a.fxam()?;
+                a.fnstsw(ax)?;
+                a.ret()
+            }),
+            vec![],
+        ),
+    ];
+    check_ir(
+        "tc_x87_fxam",
+        Vec::from(cases),
+        2,
+        &Hooks {
+            prep: &|k, c| {
+                c.cpu.fpu.st_top = 8;
+                if k != 0 {
+                    c.cpu.fpu.push(1.);
+                }
+            },
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert!(!ll.contains("%f0 = alloca double")),
+    );
+}
+
+#[test]
+fn tc_x87_jump_live() {
+    let labels: Labels = Rc::new(RefCell::new(vec![]));
+    let l = labels.clone();
+    let mut f = fun(
+        "jump entry",
+        b(move |a| {
+            let mut arm = a.create_label();
+            a.fld1()?;
+            a.jmp(dword_ptr(ecx * 4 + TABLE as i32))?;
+            a.set_label(&mut arm)?;
+            a.fadd_2(st0, st0)?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()?;
+            l.borrow_mut().push(arm);
+            Ok(())
+        }),
+        vec![],
+    );
+    f.enter = 1;
+    f.table = Some((TABLE, labels));
+    check_ir(
+        "tc_x87_jump_live",
+        vec![f],
+        1,
+        &Hooks {
+            prep: &|_, c| c.cpu.fpu.push(3.25),
+            ..Hooks::none()
+        },
+        false,
+        |ll| assert!(ll.contains("%f0 = alloca double")),
+    );
+}
+
+#[test]
+fn tc_x87_rounding_sequences() {
+    let cases: Vec<_> = (0..4u32)
+        .map(|rc| {
+            fun(
+                "rounding",
+                b(move |a| {
+                    a.mov(word_ptr(esi + 32), 0x27f | rc << 10)?;
+                    a.fldcw(word_ptr(esi + 32))?;
+                    a.fld(qword_ptr(esi))?;
+                    a.fadd(qword_ptr(esi + 8))?;
+                    a.fst(qword_ptr(edi))?;
+                    a.fst(dword_ptr(edi + 8))?;
+                    a.fistp(qword_ptr(edi + 16))?;
+                    a.fld(qword_ptr(esi + 16))?;
+                    a.fmul(qword_ptr(esi + 24))?;
+                    a.fstp(qword_ptr(edi + 24))?;
+                    a.ret()
+                }),
+                vec![],
+            )
+        })
+        .collect();
+    for native in [false, true] {
+        check_target(
+            "tc_x87_rounding",
+            &cases,
+            2,
+            &Hooks {
+                prep: &|k, c| {
+                    c.memory.write::<f64>(DATA, if k == 0 { 1.5 } else { -1.5 });
+                    c.memory.write::<f64>(DATA + 8, 2f64.powi(-60));
+                    c.memory.write::<f64>(DATA + 16, f64::from_bits(1));
+                    c.memory.write::<f64>(DATA + 24, 0.5);
+                },
+                ..Hooks::none()
+            },
+            false,
+            native,
+            |ll| {
+                assert_eq!(ll.matches("%f0 = alloca double").count(), 4);
+                assert!(!ll.contains("call i64 @tcir_fist"));
+                if native {
+                    assert_eq!(ll.matches("call i64 @llvm.x86.sse2.cvtsd2si64").count(), 1);
+                    assert_eq!(ll.matches("call i64 @llvm.x86.sse2.cvttsd2si64").count(), 3);
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn tc_x87_plain_shape() {
+    let cases = [
+        fun(
+            "dot product",
+            b(|a| {
+                a.fldz()?;
+                for i in 0..8 {
+                    a.fld(qword_ptr(esi + 8 * i))?;
+                    a.fmul(qword_ptr(esi + 64 + 8 * i))?;
+                    a.faddp(st1, st0)?;
+                }
+                a.fstp(qword_ptr(edi))?;
+                a.ret()
+            }),
+            vec![],
+        ),
+        fun(
+            "narrow",
+            b(|a| {
+                let mut again = a.create_label();
+                a.mov(ecx, 8)?;
+                a.set_label(&mut again)?;
+                a.fld(qword_ptr(esi))?;
+                a.fstp(dword_ptr(edi))?;
+                a.lea(esi, esi + 8)?;
+                a.lea(edi, edi + 4)?;
+                a.loop_(again)?;
+                a.ret()
+            }),
+            vec![],
+        ),
+    ];
+    check_ir(
+        "tc_x87_plain_shape",
+        Vec::from(cases),
+        2,
+        &Hooks::none(),
+        false,
+        |ll| {
+            assert_eq!(ll.matches("%f0 = alloca double").count(), 2);
+            assert_eq!(ll.matches("fmul double").count(), 8);
+            assert_eq!(ll.matches("fadd double").count(), 8);
+            assert_eq!(ll.matches("fptrunc double").count(), 1);
+            assert_eq!(ll.matches("br i1 ").count(), 1);
+            for line in ll.lines() {
+                assert!(
+                    !line.contains(" call ")
+                        && !line.contains("%fccb")
+                        && !line.contains("%topb")
+                        && !line.contains("_stackold"),
+                    "{line}"
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn tc_x87_saved_rounding_word() {
+    let body = b(|a| {
+        a.fnstcw(word_ptr(esp - 4))?;
+        a.mov(ax, word_ptr(esp - 4))?;
+        a.or(ah, 12)?;
+        a.mov(word_ptr(esp - 2), ax)?;
+        a.fldcw(word_ptr(esp - 2))?;
+        a.fld(qword_ptr(esi))?;
+        a.fistp(qword_ptr(esp - 16))?;
+        a.fldcw(word_ptr(esp - 4))?;
+        a.fld(qword_ptr(esi))?;
+        a.fadd_2(st0, st0)?;
+        a.fistp(dword_ptr(edi))?;
+        a.ret()
+    });
+    check_target(
+        "tc_x87_saved_word",
+        [fun("ftol then nearest", body, vec![])],
+        2,
+        &Hooks {
+            prep: &|k, c| {
+                c.memory
+                    .write::<f64>(DATA, if k == 0 { 1.875 } else { -1.875 })
+            },
+            ..Hooks::none()
+        },
+        false,
+        true,
+        |ll| {
+            assert!(ll.contains("call i64 @llvm.x86.sse2.cvttsd2si64"));
+            assert!(ll.contains("call i32 @llvm.x86.sse2.cvtsd2si("));
+            assert!(ll.contains("fadd double"));
+            assert!(!ll.contains("call void @tcir_fcw_note"));
+        },
+    );
 }

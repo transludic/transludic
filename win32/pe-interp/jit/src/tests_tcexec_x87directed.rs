@@ -24,7 +24,7 @@ pub(crate) fn check<T: Copy, const N: usize>(
     rows: &[Row<T, N>],
     put: fn(&mut runtime::Memory, T),
 ) {
-    let _pc = pc_scope(true);
+    let _pc = pc_scope(false);
     let pick = |k: usize| (rows[k / (2 * N)], k / 2 % N);
     check_ir(
         name,
@@ -50,7 +50,7 @@ pub(crate) fn check<T: Copy, const N: usize>(
                 )]
             },
         },
-        false,
+        true,
         |_| {},
     );
 }

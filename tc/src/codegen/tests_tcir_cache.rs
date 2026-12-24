@@ -69,7 +69,7 @@ fn ir_modules_check_the_runtime_features() {
 #[test]
 fn x87_mode_preserves_unrelated_modules() {
     for r in [a(), b(), c()] {
-        let text = |exact| crate::llvm::module_tc_x87(&[&r], &resolve, exact);
+        let text = |dynamic_rc| crate::llvm::module_tc_x87(&[&r], &resolve, dynamic_rc);
         assert_eq!(text(false), text(true));
         assert!(!text(false).contains("branch_weights"));
     }

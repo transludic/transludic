@@ -1699,7 +1699,9 @@ regs.esp = {stack_pointer:#x};
                 _ => None,
             };
             if let Some(r) = lowered {
-                if let Some(depths) = func::ir_depths(f, &part, blocks, &ret_depths, &r) {
+                if let Some(depths) =
+                    func::ir_depths(f, &part, blocks, &ret_depths, r.blocks.iter().map(|b| b.pc))
+                {
                     ir.depths.insert(f.entry, depths);
                 }
                 let n = r.blocks.len();

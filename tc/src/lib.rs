@@ -22,6 +22,7 @@ pub mod layout;
 mod llvm;
 mod memory;
 pub mod stubreport;
+pub use codegen::func::x87_test_plan;
 pub use codegen::{RUSTFMT, SSE32};
 
 /// tc --report-indirect (State::report_indirect).

@@ -94,7 +94,7 @@ fn tc_x87_window_repeated_inputs() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -124,7 +124,7 @@ fn tc_x87_window_guards() {
         vec![fun(&name, body, vec![])],
         4,
         &hooks,
-        false,
+        true,
         |_| {},
     );
 }
@@ -151,7 +151,7 @@ fn tc_x87_window_frndint() {
         f64::from_bits(0xfff8_0123_4567_89ab),
         f64::from_bits(0x7ff0_0000_0000_0001),
     ];
-    for exact in [false, true] {
+    {
         let (name, body) = case("FRNDINT with live precision and rounding direction", |a| {
             a.fld(qword_ptr(esi))?;
             a.frndint()?;
@@ -171,7 +171,7 @@ fn tc_x87_window_frndint() {
                 },
                 ..Hooks::none()
             },
-            exact,
+            true,
             |_| {},
         );
     }
@@ -205,7 +205,7 @@ fn tc_x87_window_return() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -249,7 +249,7 @@ fn tc_x87_window_return_after_call() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -317,7 +317,7 @@ fn tc_x87_window_transfers() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -397,7 +397,7 @@ fn tc_x87_window_comparison_leaf() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -509,9 +509,7 @@ fn tc_x87_window_rename() {
 }
 
 #[test]
-fn tc_x87_window_exact_nan() {
-    // tests_x87nan's native probe: the larger of two quiet significands wins, even
-    // for subtraction with the smaller one in st(0).
+fn tc_x87_nan_subtraction() {
     let (name, body) = case("qA - qB", |a| {
         a.fld(qword_ptr(esi))?;
         a.fsub(qword_ptr(esi + 8))?;
@@ -524,15 +522,12 @@ fn tc_x87_window_exact_nan() {
             ctx.memory.write::<u64>(DATA + 8, 0x7ffc_0000_0000_0000);
         },
         oracle: &|_, _, out, _| {
-            assert_eq!(
-                out.mem[0x100..0x108],
-                0x7ffc_0000_0000_0000u64.to_le_bytes()
-            );
+            assert!(f64::from_le_bytes(out.mem[0x100..0x108].try_into().unwrap()).is_nan());
             vec![]
         },
     };
     check_ir(
-        "tc_x87_window_exact_nan",
+        "tc_x87_nan_subtraction",
         vec![fun(&name, body, vec![])],
         1,
         &hooks,
@@ -551,7 +546,7 @@ fn tc_x87_window_exact_nan() {
         vec![fun(&name, body, vec![])],
         4,
         &Hooks::none(),
-        false,
+        true,
         |_| {},
     );
 }
@@ -710,7 +705,7 @@ fn tc_x87_window_balanced_loop() {
         vec![fun(&name, body, vec![])],
         38,
         &hooks,
-        false,
+        true,
         |_| {},
     );
 }
@@ -1265,7 +1260,7 @@ fn tc_x87_window_loop_with_setup_calls() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -1369,7 +1364,7 @@ fn tc_x87_window_after_call() {
         vec![fun(&name, body, vec![callee])],
         4,
         &hooks,
-        false,
+        true,
         |_| {},
     );
 }
@@ -1530,7 +1525,7 @@ fn tc_x87_native_branch_sqrt() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             native,
             |_| {},
         );
@@ -1582,7 +1577,7 @@ fn tc_x87_native_sqrt_inputs() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             native,
             |_| {},
         );
@@ -1600,7 +1595,7 @@ fn tc_x87_native_sqrt_updates() {
         f64::NEG_INFINITY,
         f64::from_bits(0xfff0_0000_0000_0102),
     ];
-    for (native, exact) in [(true, false), (false, false), (true, true)] {
+    for native in [false, true] {
         let (name, body) = case("stored sums and differences after fsqrt", |a| {
             let mut top = a.create_label();
             a.mov(ecx, 3)?;
@@ -1636,7 +1631,7 @@ fn tc_x87_native_sqrt_updates() {
                 },
                 ..Hooks::none()
             },
-            exact,
+            true,
             native,
             |_| {},
         );
@@ -1650,11 +1645,7 @@ fn tc_x87_forward_divide() {
     // Either IDIV can fault. Its handler can replace registers or push
     // onto the x87 stack and change rounding. Exercise both resumed
     // branches and make any replay of the pre-fault stores observable.
-    for (mode, exact) in [
-        (DivMode::Resume, false),
-        (DivMode::Push, false),
-        (DivMode::Push, true),
-    ] {
+    for mode in [DivMode::Resume, DivMode::Push] {
         let (name, body) = case("division before conditional floating point work", |a| {
             let mut init = a.create_label();
             let mut divide = a.create_label();
@@ -1704,7 +1695,7 @@ fn tc_x87_forward_divide() {
                     },
                     ..Hooks::none()
                 },
-                exact,
+                true,
                 |_| {},
             );
         });
@@ -1780,7 +1771,7 @@ fn tc_x87_native_paired_outputs() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             native,
             |_| {},
         );
@@ -1837,7 +1828,7 @@ fn tc_x87_indexed_row_updates() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             native,
             |_| {},
         );
@@ -1886,7 +1877,7 @@ fn tc_x87_native_mixed_updates() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             true,
             |_| {},
         );
@@ -1933,7 +1924,7 @@ fn tc_x87_native_scaled_recurrence() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             true,
             |_| {},
         );
@@ -1981,7 +1972,7 @@ fn tc_x87_native_scaled_stores() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             native,
             |_| {},
         );
@@ -2034,7 +2025,7 @@ fn tc_x87_native_intermediates() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             native,
             |_| {},
         );
@@ -2086,7 +2077,7 @@ fn tc_x87_window_native_fist() {
         vec![fun(&name, body, vec![])],
         4 * values.len(),
         &hooks,
-        false,
+        true,
         true,
         |_| {},
     );
@@ -2183,14 +2174,14 @@ fn tc_x87_window_chop() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
 
 #[test]
 fn tc_x87_directed_sum_max() {
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("directed sum with an overflowing residual", |a| {
         a.fadd_2(st0, st1)?;
         a.ret()
@@ -2221,14 +2212,14 @@ fn tc_x87_directed_sum_max() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
 
 #[test]
 fn tc_x87_directed_double_memory() {
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let values = [
         1.0 + f64::EPSILON,
         f64::from_bits(1),
@@ -2270,7 +2261,7 @@ fn tc_x87_directed_double_memory() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -2278,7 +2269,7 @@ fn tc_x87_directed_double_memory() {
 
 #[test]
 fn tc_x87_directed_signs() {
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("sign operations in a directed product", |a| {
         a.fchs()?;
         a.fmul(dword_ptr(esi))?;
@@ -2313,14 +2304,14 @@ fn tc_x87_directed_signs() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
 
 #[test]
 fn tc_x87_directed_exact_sums() {
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let tiny = f32::from_bits(1);
     let cases = [
         (1.5, -2.0, 0.75, 1.25),
@@ -2427,7 +2418,7 @@ fn tc_x87_directed_exact_sums() {
                 },
                 ..Hooks::none()
             },
-            shape == 4,
+            true,
             |_| {},
         );
     }
@@ -2435,7 +2426,7 @@ fn tc_x87_directed_exact_sums() {
 
 #[test]
 fn tc_x87_directed_live_sums() {
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let cases = [
         (1.5, 0.25),
         (1.0, -2f32.powi(-55)),
@@ -2450,7 +2441,7 @@ fn tc_x87_directed_live_sums() {
         (1.0, f32::from_bits(0x7f80_0001)),
     ];
     let modes = [0x027f, 0x0e7f, 0x0f7f, 0x0a7f, 0x0c7f, 0x087f, 0x0d7f];
-    for exact in [false, true] {
+    {
         let (name, body) = case("check live x87 inputs before rounding a group", |a| {
             a.fadd(dword_ptr(esi))?;
             a.fxch(st0, st1)?;
@@ -2481,7 +2472,7 @@ fn tc_x87_directed_live_sums() {
                 },
                 ..Hooks::none()
             },
-            exact,
+            true,
             |_| {},
         );
     }
@@ -2489,7 +2480,7 @@ fn tc_x87_directed_live_sums() {
 
 #[test]
 fn tc_x87_directed_scale_pair() {
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let values = [
         1.0,
         -1.25,
@@ -2539,7 +2530,7 @@ fn tc_x87_directed_scale_pair() {
                 },
                 ..Hooks::none()
             },
-            shape == 3,
+            true,
             cfg!(target_arch = "x86_64"),
             |_| {},
         );
@@ -2550,7 +2541,7 @@ fn tc_x87_directed_scale_pair() {
 fn tc_x87_directed_sum_sign() {
     // Exercise both precision copies, including cases where just one
     // order of subtraction detects the discarded operand.
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let values = [
         (1.0, 2f32.powi(-60)),
         (1.0, 2f32.powi(-53)),
@@ -2592,7 +2583,7 @@ fn tc_x87_directed_sum_sign() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -2659,14 +2650,14 @@ pub(crate) fn tc_x87_window_wide_product() {
                 )]
             },
         },
-        false,
+        true,
         |_| {},
     );
 }
 
 #[test]
 fn tc_x87_directed_product_width() {
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("directed multiplication by a single on either side", |a| {
         a.fld(dword_ptr(esi))?;
         a.fmul_2(st0, st1)?;
@@ -2705,14 +2696,14 @@ fn tc_x87_directed_product_width() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
 
 #[test]
 fn tc_x87_window_single_bounds() {
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let tiny = f32::from_bits(1);
     let values = [
         [tiny, tiny, tiny, -tiny],
@@ -2761,7 +2752,7 @@ fn tc_x87_window_single_bounds() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -2769,7 +2760,7 @@ fn tc_x87_window_single_bounds() {
 
 #[test]
 fn tc_x87_window_chop_division_sign() {
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let tiny = f64::from_bits(1);
     let cases = [
         (1., 3.),  // nearest below
@@ -2809,7 +2800,7 @@ fn tc_x87_window_chop_division_sign() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -2819,7 +2810,7 @@ fn tc_x87_window_chop_division_sign() {
 fn tc_x87_window_chop_live() {
     // Exercise the full direction and precision matrix with and without
     // enough stack operands. Other tests cover the default PC force.
-    let _pc = crate::tests_exec::pc_scope(true);
+    let _pc = crate::tests_exec::pc_scope(false);
     let (name, body) = case("values left on the stack across fldcw", |a| {
         a.fdivr(dword_ptr(esi))?;
         a.fmulp(st1, st0)?;
@@ -2857,7 +2848,7 @@ fn tc_x87_window_chop_live() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -2901,7 +2892,7 @@ fn tc_x87_window_directed_integer() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -2948,7 +2939,7 @@ fn tc_x87_window_directed_branch() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -2982,7 +2973,7 @@ fn tc_x87_directed_inline_limit() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -2995,8 +2986,7 @@ fn tc_x87_directed_retry_after_compare() {
     // Zero forces a retry after the compare. The retried FCC and stack
     // must both reach the caller even when the first attempt changed FCC.
     let divisor = [3.0, 0.0, -3.0, f32::INFINITY];
-    for pc in [false, true] {
-        let _pc = crate::tests_exec::pc_scope(pc);
+    {
         let (name, body) = case("compare then divide before reading status", |a| {
             a.fld(dword_ptr(esi))?;
             a.fmul(dword_ptr(esi + 4))?;
@@ -3024,7 +3014,7 @@ fn tc_x87_directed_retry_after_compare() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -3036,8 +3026,7 @@ fn tc_x87_directed_retry_after_stores() {
     // must retry from the saved TOP without repeating the first store.
     let modes = [0x023f, 0x083f, 0x0c3f, 0x0a3f, 0x0e3f];
     let divisors = [3.0, 0.0, -3.0, f32::NAN];
-    for pc in [false, true] {
-        let _pc = crate::tests_exec::pc_scope(pc);
+    {
         let (name, body) = case("directed arithmetic between guest stores", |a| {
             a.fld(dword_ptr(esi))?;
             for off in [0, 4] {
@@ -3067,7 +3056,7 @@ fn tc_x87_directed_retry_after_stores() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -3113,7 +3102,7 @@ fn tc_x87_window_directed_suffix() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -3168,7 +3157,7 @@ fn tc_x87_window_directed_fist() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             native,
             |_| {},
         );
@@ -3204,7 +3193,7 @@ fn tc_x87_window_short_difference() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -3235,11 +3224,10 @@ fn tc_x87_directed_conversions() {
         f64::NAN,
         f64::from_bits(0xfff1_2345_6789_abcd),
     ];
-    for (native, exact) in [
-        (false, false),
-        (false, true),
+    for native in [
+        false,
         #[cfg(target_arch = "x86_64")]
-        (true, false),
+        true,
     ] {
         let (name, body) = case("FST and FIST in a conversion-only window", |a| {
             a.fld(st0)?;
@@ -3265,7 +3253,7 @@ fn tc_x87_directed_conversions() {
                 },
                 ..Hooks::none()
             },
-            exact,
+            true,
             native,
             |_| {},
         );
@@ -3304,7 +3292,7 @@ fn tc_x87_window_f32_roundtrip() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -3505,7 +3493,7 @@ fn tc_balanced_x87_registers() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -3550,7 +3538,7 @@ fn tc_balanced_x87_live_slots() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -3759,7 +3747,7 @@ fn tc_balanced_x87_integer_fill() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -3805,7 +3793,7 @@ fn tc_balanced_x87_integer_transfers() {
                 },
                 ..Hooks::none()
             },
-            false,
+            true,
             |_| {},
         );
     }
@@ -4058,7 +4046,7 @@ fn tc_balanced_x87_fixed_point() {
                 },
                 ..Hooks::none()
             },
-            shape == 9, // exact mode always runs the original operations
+            true,
             |_| {},
         );
     }
@@ -4117,7 +4105,7 @@ fn tc_balanced_x87_numeric_helpers() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -4198,7 +4186,7 @@ fn tc_balanced_x87_trig() {
             },
             ..Hooks::none()
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -4561,7 +4549,7 @@ fn tc_x87_window_extrema() {
 
 #[test]
 fn tc_x87_independent_sums() {
-    for (step, exact) in [(0, false), (8, false), (0, true)] {
+    for step in [0, 8] {
         let (name, body) = case("several sums carried through memory", move |a| {
             let mut again = a.create_label();
             a.fld1()?;
@@ -4626,7 +4614,7 @@ fn tc_x87_independent_sums() {
                 },
                 ..Hooks::none()
             },
-            exact,
+            true,
             true,
             |_| {},
         );

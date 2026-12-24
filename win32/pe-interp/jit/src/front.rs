@@ -2720,27 +2720,10 @@ impl Fe<'_> {
         self.bin(Bin::Sub, c32, n)
     }
 
-    /// The control word `v` to S_FCW (fldcw, fninit), and recorded when PC isn't 53 bits, for
-    /// the notice of what the x87 model approximates under it (ir::S_FCWNOTE): branch-free, no
-    /// host call.
     fn set_fcw(&mut self, v: V) {
         self.emit(Op::StoreState(S_FCW, v));
         self.dirty = true;
         self.fcw = Some(v);
-        // The JIT gives the notice by leaving (`note_exit`, EXIT_NOTE); tc's whole functions
-        // record it for their exit instead (ir::S_FCWNOTE).
-        if !self.f.tc {
-            return;
-        }
-        let m = self.c(0x300);
-        let pc = self.bin(Bin::And, v, m);
-        let p53 = self.c(0x200);
-        let odd = self.bin(Bin::Ne, pc, p53);
-        let k = self.c(0x1_0000);
-        let tagged = self.bin(Bin::Or, v, k);
-        let old = self.emit(Op::LoadState(S_FCWNOTE));
-        let n = self.emit(Op::Select(odd, tagged, old));
-        self.emit(Op::StoreState(S_FCWNOTE, n));
     }
 
     fn x87(&mut self, i: &Instruction, addr: Option<V>) {

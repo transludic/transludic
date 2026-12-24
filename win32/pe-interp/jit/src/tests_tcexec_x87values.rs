@@ -67,7 +67,7 @@ fn chopped_quotients_of_registers() {
 /// exactly at 53 bits, so the factors are doubles on the stack.
 #[test]
 fn chopped_pair_of_products() {
-    let _pc = pc_scope(true);
+    let _pc = pc_scope(false);
     // RC towards zero, up, to nearest; PC = 53 bits.
     const MODES: [u16; 3] = [0x0e7f, 0x0a7f, 0x027f];
     const SIGN: u64 = 1 << 63;
@@ -150,7 +150,7 @@ fn chopped_pair_of_products() {
                 )]
             },
         },
-        false,
+        true,
         paired,
         |_| {},
     );
@@ -209,7 +209,7 @@ fn precision_24_ignored_in_a_chopped_window() {
                 )]
             },
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -221,7 +221,7 @@ fn precision_24_ignored_in_a_chopped_window() {
 /// payload (SDM vol. 1 4.8.3.5 and table 4-7): 0x7f800001 is 0x7ff8000020000000 as a double.
 #[test]
 fn dependent_products_rounded_down() {
-    let _pc = pc_scope(true);
+    let _pc = pc_scope(false);
     // RC down, up, towards zero, to nearest; PC = 53 bits.
     const MODES: [u16; 4] = [0x067f, 0x0a7f, 0x0e7f, 0x027f];
     const NAN: u64 = 0x7ff8_0000_2000_0000;
@@ -319,7 +319,7 @@ fn dependent_products_rounded_down() {
                 )]
             },
         },
-        false,
+        true,
         |_| {},
     );
 }
@@ -332,7 +332,7 @@ fn dependent_products_rounded_down() {
 /// and the one at 2^-958.
 #[test]
 fn chopped_pair_of_tiny_products() {
-    let _pc = pc_scope(true);
+    let _pc = pc_scope(false);
     // RC towards zero, up, down, to nearest; PC = 53 bits.
     const MODES: [u16; 4] = [0x0e7f, 0x0a7f, 0x067f, 0x027f];
     const SIGN: u64 = 1 << 63;
@@ -408,7 +408,7 @@ fn chopped_pair_of_tiny_products() {
                 )]
             },
         },
-        false,
+        true,
         paired,
         |_| {},
     );

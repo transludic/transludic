@@ -399,7 +399,7 @@ fn chain_call_ret_jump() {
         (r.flow, r.at, r.last, r.frame),
         ((RET, DONE), at(2) + 5, at(2), 0)
     );
-    assert_eq!(r.open, []);
+    assert!(r.open.is_empty());
     assert_eq!([at(1), K, at(2)].map(|h| r.runs(h)), [1, 1, 1]);
     // call; add, ret; jmp, add, jmp; add, ret.
     assert_eq!(r.instrs, 8);

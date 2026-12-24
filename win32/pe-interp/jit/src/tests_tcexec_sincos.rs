@@ -1,4 +1,4 @@
-//! Both results have the interpreter's bits, and lie as close to the host's own x87 as the two
+//! Both results match the interpreter, and lie as close to the host's own x87 as the two
 //! accuracies allow (`allowed`).
 
 use crate::tests_exec::{Asm, case};
@@ -56,7 +56,7 @@ fn hardware(x: f64) -> [[f64; 2]; 2] {
 /// - the x87's reduction with a 66-bit pi (SDM vol. 1, 8.3.8: 0.C90FDAA22168C234C * 4), too small by
 ///   1.2875e-21 of itself: it takes the sine of an angle that much larger, so x times that.
 ///
-/// Zeros and NaNs are exact (SDM vol. 2A FSIN, FCOS: the sine of -0 is -0, its cosine 1).
+/// Zero signs are exact (SDM vol. 2A FSIN, FCOS: the sine of -0 is -0, its cosine 1).
 fn allowed(x: f64, want: f64) -> f64 {
     if x == 0.0 || x.is_nan() {
         return 0.0;
@@ -102,7 +102,7 @@ fn check(name: &str, body: Asm, form: Form) {
                     let bytes = &c.mem[0x100 + 8 * at..][..8];
                     let got = f64::from_bits(u64::from_le_bytes(bytes.try_into().unwrap()));
                     let ok = if want == 0.0 || want.is_nan() {
-                        got.to_bits() == want.to_bits()
+                        crate::tests_tcexec_fns::same_double(got.to_bits(), want.to_bits())
                     } else {
                         // Doubles this close differ by an exact amount.
                         (got - want).abs() <= allowed(x, want)

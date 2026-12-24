@@ -12,7 +12,6 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 pub struct Indirect<'a> {
     /// tc's Rust-mode plans, indexed by function and then block PC.
     pub depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
-    pub cw_keeps: Option<&'a std::collections::HashSet<u32>>,
     pub(super) sites: HashMap<u32, Sites<'a>>,
     /// Guest call instruction -> checked dispatch shim. Unlike the static
     /// promotions these do not require the target body in the caller.

@@ -440,51 +440,41 @@ pub extern "C" fn tcir_fprem_cc(a: f64, b: f64, nearest: u32) -> u32 {
     crate::FPU::remainder(a, b, nearest != 0).1 as u32
 }
 
-/// X87::Arith and fsqrt under a control word that isn't plain (jit llvm.rs x87_pc): the
-/// runtime's x87_add .. x87_sqrt, the helpers Rust mode's codegen/fpu.rs calls. `op`: llvm.rs
-/// TC_X87_ADD (0), TC_X87_SUB, TC_X87_MUL, TC_X87_DIV, TC_X87_SQRT (4: of `a`).
+/// IR arithmetic always uses FP64. Only RC is taken from the guest.
 #[unsafe(no_mangle)]
 pub extern "C" fn tcir_x87(op: u32, cw: u32, a: f64, b: f64) -> f64 {
-    let cw = cw as u16;
-    // PC=24, directed rounding. This is also common outside the single-input
-    // windows, e.g. after a comparison or when dividing. A normal f64
-    // strictly between two 24-bit values cannot have rounded across a
-    // boundary. Add one unit to the truncated magnitude for rounding
-    // away from zero.
-    // On a boundary, round_cw needs the exact residual to decide.
-    // PC is read with the force ORed in (fpu_pc.rs x87_pc_force, as round_cw): by default
-    // PC = 24 is ignored and this path is never taken.
-    let forced = cw | crate::x87_pc_force();
-    if forced & 0x300 == 0 && cw & 0xc00 != 0 {
-        let x = match op {
-            0 => a + b,
-            1 => a - b,
-            2 => a * b,
-            3 => a / b,
-            _ => a.sqrt(),
-        };
-        const LOW: u64 = (1 << (53 - 24)) - 1;
-        if x.is_normal() && x.to_bits() & LOW != 0 {
-            let away = if x.is_sign_negative() { 0x400 } else { 0x800 };
-            let bump = if cw & 0xc00 == away { LOW + 1 } else { 0 };
-            return f64::from_bits((x.to_bits() & !LOW) + bump);
-        }
-    }
+    let cw = (cw as u16 & 0xc00) | 0x200;
     match op {
         0 => crate::x87_add(cw, a, b),
         1 => crate::x87_sub(cw, a, b),
         2 => crate::x87_mul(cw, a, b),
         3 => crate::x87_div(cw, a, b),
-        _ => crate::x87_sqrt(cw, a),
+        4 => crate::x87_sqrt(cw, a),
+        5 => crate::x87_to_f32(cw, a) as f64,
+        _ => crate::FPU {
+            control: cw,
+            ..Default::default()
+        }
+        .round(a),
     }
 }
 
-/// The last control word a tc function's fldcw loaded with PC other than 53 bits (jit
-/// ir::S_FCWNOTE: it | 0x10000), at the function's exit or call (llvm.rs fcw_note):
-/// note_control, as the interpreter's FPU::set_control and Rust mode's fldcw give it.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_fist(width: u32, cw: u32, a: f64) -> i64 {
+    let f = crate::FPU {
+        control: cw as u16,
+        ..Default::default()
+    };
+    match width {
+        16 => f.to_i16(a) as i64,
+        32 => f.to_i32(a) as i64,
+        _ => f.to_i64(a),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tcir_fcw_note(cw: u32) {
-    crate::note_control(cw as u16);
+    crate::note_x87_rc(cw as u16);
 }
 
 /// ldmxcsr of `v` (jit ir::Op::Ldmxcsr; irsimd): MXCSR isn't modelled, a mode it asks for is
@@ -911,7 +901,7 @@ fn directed_rounding_matches_control_word_arithmetic() {
         f64::MAX,
         f64::INFINITY,
     ];
-    for cw in [0x047f, 0x087f, 0x0c7f] {
+    for cw in [0x067f, 0x0a7f, 0x0e7f] {
         for a in values {
             for b in values {
                 let expected = [

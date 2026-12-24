@@ -2,7 +2,7 @@ use super::*;
 
 /// Bits definitely one and definitely zero. All other bits (including
 /// incoming flags and the TOP field of FNSTSW) are unconstrained.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Bits(u32, u32);
 
 impl Bits {
@@ -72,4 +72,106 @@ pub(super) fn passes_bit(ops: &[Op], cmp: usize, value: V) -> bool {
         && [0, 1].into_iter().all(|bit| {
             outcome(&ops[..=value as usize], cmp, value, bit).and_then(Bits::value) == Some(bit)
         })
+}
+
+/// Known RC bits at each instruction that may see a non-default control
+/// word. Calls return in nearest mode. A merge keeps only agreed bits.
+pub(super) fn rounding(r: &Region) -> HashMap<(usize, usize), Option<u32>> {
+    const RC: u32 = 0xc00;
+    let mut modes = HashMap::new();
+    if !r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+        matches!(
+            op,
+            Op::StoreState(S_FCW, _)
+                | Op::FpuImage(
+                    FpuImage::Ldenv(_) | FpuImage::Rstor(_) | FpuImage::FxRstor,
+                    _
+                )
+        )
+    }) {
+        return modes;
+    }
+    let nearest = Bits(0, RC);
+    let mut incoming = vec![None; r.blocks.len()];
+    let mut work = vec![0];
+    incoming[0] = Some(nearest);
+    while let Some(i) = work.pop() {
+        let mut cw = incoming[i].unwrap();
+        let ops = &r.blocks[i].ops;
+        let mut values: Vec<Bits> = Vec::with_capacity(ops.len());
+        // Remember saved words while no overlapping write is possible.
+        // Offsets are guest u32s and can wrap in either direction.
+        let mut words: HashMap<(u32, u32), Bits> = HashMap::new();
+        let address = |v| match ops[v as usize] {
+            Op::Const(a) => Some((u32::MAX, a)),
+            _ => ranges::displacement(ops, v).map(|(k, d)| (k, d as u32)),
+        };
+        for (v, op) in ops.iter().enumerate() {
+            let rc = ((cw.0 | cw.1) & RC == RC).then_some(cw.0 & RC);
+            if rc != Some(0) {
+                modes.insert((i, v), rc);
+            }
+            let mut result = Bits::default();
+            match *op {
+                Op::Const(n) => result = Bits::exact(n),
+                Op::Bin(bin, a, b) => result = values[a as usize].binary(bin, values[b as usize]),
+                Op::LoadState(S_FCW) => result = cw,
+                Op::StoreState(S_FCW, x) => {
+                    let Bits(a, b) = values[x as usize];
+                    cw = Bits(a & RC, b & RC);
+                }
+                Op::Load {
+                    addr, size: 2 | 4, ..
+                } => {
+                    if let Some(bits) = address(addr).and_then(|p| words.get(&p)) {
+                        result = *bits;
+                    }
+                }
+                Op::Store { addr, val, size } => {
+                    if let Some((k, d)) = address(addr) {
+                        words.retain(|&(b, o), _| {
+                            b == k && o.wrapping_sub(d) >= size as u32 && d.wrapping_sub(o) >= 2
+                        });
+                        if size >= 2 {
+                            let Bits(a, b) = values[val as usize];
+                            words.insert((k, d), Bits(a & 0xffff, b & 0xffff));
+                        }
+                    } else {
+                        words.clear();
+                    }
+                }
+                Op::FpuImage(k, _) => {
+                    words.clear();
+                    match k {
+                        FpuImage::Save(_) => cw = nearest,
+                        FpuImage::Ldenv(_) | FpuImage::Rstor(_) | FpuImage::FxRstor => {
+                            cw = Bits::default()
+                        }
+                        _ => {}
+                    }
+                }
+                Op::Store64(..)
+                | Op::Store128(..)
+                | Op::CmpXchg { .. }
+                | Op::CmpXchg8 { .. }
+                | Op::X87(X87::StoreF64(_))
+                | Op::DivError { .. } => words.clear(),
+                _ if op.is_helper() => words.clear(),
+                _ => {}
+            }
+            values.push(result);
+            let (to, next) = match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => (e.to, cw),
+                Op::Call(c) if c.cont.is_some() => (c.cont.unwrap(), nearest),
+                _ => continue,
+            };
+            let old = &mut incoming[to as usize];
+            let joined = old.map_or(next, |b| Bits(b.0 & next.0, b.1 & next.1));
+            if *old != Some(joined) {
+                *old = Some(joined);
+                work.push(to as usize);
+            }
+        }
+    }
+    modes
 }

@@ -379,7 +379,7 @@ fn ir_x87_plain() {
     let mut depths = HashMap::new();
     for f in &part.funcs {
         let r = cg.try_ir(f, &part, &state.blocks).unwrap();
-        if let Some(d) = ir_depths(f, &part, &state.blocks, &ret, &r) {
+        if let Some(d) = ir_depths(f, &part, &state.blocks, &ret, r.blocks.iter().map(|b| b.pc)) {
             depths.insert(r.pc, d);
         }
         regions.push(r);
@@ -387,10 +387,8 @@ fn ir_x87_plain() {
     assert_eq!(depths[&0x1100][&0x1105], 2);
     assert_eq!(depths[&0x1200][&0x1207], 1);
     assert!(!depths.contains_key(&0x1300));
-    let keeps = super::x87cw::keeps(&part, &state.blocks, false);
     let mut plan = llvm::Indirect::default();
     plan.depths = Some(&depths);
-    plan.cw_keeps = Some(&keeps);
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let dir = std::env::temp_dir().join(format!("tc-x87-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -398,8 +396,7 @@ fn ir_x87_plain() {
     cmd.current_dir(&dir)
         .args(["-O2", "-Wno-override-module", "-o", "run", "main.c"]);
     for r in &regions {
-        let emit = |exact| llvm::module_tc_linked(r, &by_pc, &|_| None, exact, &plan).0;
-        let ll = emit(false);
+        let ll = llvm::module_tc_linked(r, &by_pc, &|_| None, false, &plan).0;
         assert_eq!(
             ll.contains("%f0 = alloca double"),
             !matches!(r.pc, 0x1300 | 0x1800 | 0x1d00),
@@ -407,12 +404,6 @@ fn ir_x87_plain() {
             r.pc
         );
         assert!(!ll.contains("_windows") && !ll.contains("@tcir_x87_nan"));
-        if r.pc == 0x1900 {
-            let exact = emit(true);
-            assert!(!exact.contains("%f0 = alloca double"));
-            fs::write(dir.join("exact.ll"), exact.replace("@t_1900(", "@exact(")).unwrap();
-            cmd.arg("exact.ll");
-        }
         let file = format!("{:x}.ll", r.pc);
         fs::write(dir.join(&file), ll).unwrap();
         cmd.arg(file);
@@ -425,11 +416,14 @@ fn ir_x87_plain() {
 #include <math.h>
 typedef struct { uint32_t r[14]; double st[8]; uintptr_t top; uint16_t cc,cw; } Cpu;
 typedef uint64_t Fn(Cpu*,void*,uint32_t);
-extern Fn t_1000,t_1100,t_1200,t_1300,t_1400,t_1500,t_1600,t_1700,t_1800,t_1900,t_1a00,t_1b00,t_1c00,exact;
-uint16_t tcir_x87_pc_force=512;
+extern Fn t_1000,t_1100,t_1200,t_1300,t_1400,t_1500,t_1600,t_1700,t_1800,t_1900,t_1a00,t_1b00,t_1c00;
 void tcir_fcw_note(uint32_t n) {}
 void tcir_spin(void) {}
-double tcir_x87(int op,int cw,double a,double b) { __builtin_trap(); }
+double tcir_x87(int op,int cw,double a,double b) {
+    assert(op==6);
+    switch((cw>>10)&3) {case 1:return floor(a);case 2:return ceil(a);case 3:return trunc(a);default:return nearbyint(a);}
+}
+int64_t tcir_fist(int width,int cw,double a) {return tcir_x87(6,cw,a,0);}
 static union { double d[1024]; uint64_t u[1024]; uint16_t w[4096]; } mem;
 static int unwind;
 uint32_t tcir_dispatch(Cpu *c,uint32_t pc) {
@@ -496,8 +490,6 @@ int main(void) {
     mem.u[0]=0x7ff0000000000007ULL;
     run(t_1900,0x1900,0);
     assert(isnan(mem.d[1]));
-    run(exact,0x1900,0);
-    assert(mem.u[1]==0x7ff8000000000007ULL);
 }
 "#,
     )

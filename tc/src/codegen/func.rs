@@ -1305,7 +1305,13 @@ fn returns_float(blocks: &HashMap<u32, Block>, following: &[Instr]) -> usize {
         // fnsave, which reinitializes the FPU once saved, replaces the stack: the call's result
         // doesn't matter. fnstenv and fxsave only store the state, leaving the stack as it is:
         // look on past them.
-        if replaces_fpu_stack(instr.iced.mnemonic()) {
+        // FXAM can ask whether an empty stack is empty.
+        if replaces_fpu_stack(instr.iced.mnemonic())
+            || matches!(
+                instr.iced.mnemonic(),
+                Mnemonic::Fxam | Mnemonic::Fninit | Mnemonic::Finit
+            )
+        {
             return 0;
         }
         if is_fpu_state_image(instr.iced.mnemonic()) {
@@ -1382,9 +1388,9 @@ pub(super) fn ir_depths(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
-    r: &crate::ir::Region,
+    pcs: impl Iterator<Item = u32>,
 ) -> Option<HashMap<u32, usize>> {
-    let mut depths = r.blocks.iter().map(|b| (b.pc, 0)).collect();
+    let mut depths = pcs.map(|pc| (pc, 0)).collect();
     let plan = function_fpu(f, part, blocks, ret_depths, Some(&mut depths)).ok()??;
     for (pc, d) in &mut depths {
         if let Some(&entry) = plan.depth_in.get(pc) {
@@ -1392,6 +1398,39 @@ pub(super) fn ir_depths(
         }
     }
     Some(depths)
+}
+
+/// Feed the JIT execution tests' decoded blocks through tc's production planner.
+#[doc(hidden)]
+pub fn x87_test_plan(
+    entry: u32,
+    code: &[(u32, Vec<iced_x86::Instruction>)],
+    jumps: &HashMap<u32, Vec<u32>>,
+    pcs: impl Iterator<Item = u32>,
+) -> Option<HashMap<u32, usize>> {
+    let blocks = code
+        .iter()
+        .map(|(pc, body)| {
+            (
+                *pc,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(
+                        body.iter()
+                            .map(|&iced| Instr {
+                                ip: crate::IP::Flat(iced.ip32()),
+                                iced,
+                                hint: None,
+                            })
+                            .collect(),
+                    ),
+                },
+            )
+        })
+        .collect();
+    let part = partition_selected(&blocks, jumps, entry, &[], |_| true, None);
+    let f = part.funcs.iter().find(|f| f.entry == entry)?;
+    ir_depths(f, &part, &blocks, &ret_depths(&part, &blocks), pcs)
 }
 
 /// Compute the static x87 plan for `f`, or None if its stack depth isn't consistent.
@@ -1470,6 +1509,13 @@ impl Analysis for FpuDepth<'_> {
                 *slot = d as usize;
             }
             let m = instr.iced.mnemonic();
+            if matches!(m, Mnemonic::Fninit | Mnemonic::Finit) {
+                d = 0;
+                continue;
+            }
+            if m == Mnemonic::Fxam && d == 0 {
+                return Err(reject(cfg, instr, d, "fxam examines the incoming stack"));
+            }
             if is_fpu_state_image(m) {
                 // fnsave empties the stack; the restores are assumed to bring back the depth
                 // they are at (fpu.rs checks it).

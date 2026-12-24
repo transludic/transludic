@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Bumped whenever what goes into an object changes outside the key's inputs.
-const FORMAT: &[u8] = b"tcir-obj 1";
+const FORMAT: &[u8] = b"tcir-obj 2";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
 

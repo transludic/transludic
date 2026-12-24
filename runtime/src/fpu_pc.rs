@@ -28,7 +28,7 @@
 //! Precision control is opt-in (user, 2026-12-21): by default PC = 24 is ignored and computed at
 //! 53 bits, as if PC were 53 (`x87_pc_force`), and reported once (`note_control`). RC always
 //! applies. THESEUS_X87_PC=1, read once at startup (winapi interp::configure, dos flat::run;
-//! `set_x87_pc`), turns PC = 24 on in every engine: the interpreter and tc's Rust through
+//! `set_x87_pc`), turns PC = 24 on for the interpreter and tc's Rust through
 //! `x87_cw_plain` and `round_cw`, the JIT through its modes (jit ir.rs X87Mode::of and the
 //! control-word tests it emits).
 
@@ -39,14 +39,7 @@ use std::sync::{Mutex, MutexGuard};
 mod force_tests;
 
 /// The bits OR'd into the control word before its precision control is read: 0x200 (PC = 53)
-/// while PC = 24 is ignored (the default), 0 with THESEUS_X87_PC=1. Exported as
-/// `tcir_x87_pc_force`: tc IR mode's compiled functions read it at run time, before their
-/// inline test of the control word (theseus-jit llvm.rs x87_pc), as `x87_cw_plain` does.
-///
-/// 0 and 0x200 are its only values. A compiled function may tell LLVM so (theseus-jit llvm.rs,
-/// `!range` on its load), so any other value would be undefined behaviour there: change both
-/// together.
-#[unsafe(export_name = "tcir_x87_pc_force")]
+/// while PC = 24 is ignored (the default), 0 with THESEUS_X87_PC=1. tc IR always computes at FP64.
 static PC_FORCE: AtomicU16 = AtomicU16::new(0x200);
 
 /// Whether precision control applies (THESEUS_X87_PC=1): set once at startup, before any code
@@ -99,7 +92,7 @@ pub fn x87_pc_force() -> u16 {
 /// `x87_pc_force`), any control word with RC nearest.
 #[inline(always)]
 pub fn x87_cw_plain(cw: u16) -> bool {
-    matches!((cw | x87_pc_force()) & 0xf00, 0x100..=0x300)
+    cw & 0xc00 == 0 && (cw & 0x300 != 0 || x87_pc_force() != 0)
 }
 
 /// fadd and its forms: `a + b` under the control word `cw`.
@@ -284,6 +277,10 @@ pub fn mul_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
         return overflow_cw(cw, x);
     }
     round_cw(cw, x, || {
+        // Even the scaled product can underflow. Only its sign is needed.
+        if x == 0.0 && a != 0.0 && b != 0.0 {
+            return 1.0f64.copysign(x);
+        }
         if x.abs() < TINY {
             // (No overflow: b is at least 2^-1074, so a is below 2^175.)
             (a * UP).mul_add(b, -(x * UP))
@@ -303,6 +300,13 @@ pub fn div_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
     }
     // a/b - x = (a - x*b) / b: the residual's sign, flipped for a negative divisor.
     round_cw(cw, x, || {
+        if x == 0.0 {
+            return if a != 0.0 && b.is_finite() {
+                1.0f64.copysign(x)
+            } else {
+                0.0
+            };
+        }
         let r = if a.abs() < TINY {
             // (No overflow: b is at least 2^-1074, so x is below 2^175.)
             (-(x * UP)).mul_add(b, a * UP)
@@ -370,12 +374,26 @@ fn overflow_cw(cw: u16, x: f64) -> f64 {
 
 /// `x` (a result rounded to nearest double) rounded by the control word's PC and RC, given
 /// `delta`: a value with the sign of (exact result - x), 0 when x is exact; called only when the
-/// sign decides. NaN, infinities and zeros pass through.
+/// sign decides. NaN, infinities and exact zeros pass through.
 #[inline]
 pub fn round_cw(cw: u16, x: f64, delta: impl FnOnce() -> f64) -> f64 {
-    let cw = cw | x87_pc_force();
-    if !x.is_finite() || x == 0.0 {
+    let cw = if cw & 0x300 == 0 {
+        cw | x87_pc_force()
+    } else {
+        cw
+    };
+    if !x.is_finite() {
         return x;
+    }
+    // A nonzero exact result can be nearer signed zero than the first
+    // subnormal. Directed rounding away from zero still needs one ulp.
+    if x == 0.0 {
+        let away = if x.is_sign_negative() { 0x400 } else { 0x800 };
+        return if cw & 0xc00 == away && delta() != 0.0 {
+            f64::from_bits(1).copysign(x)
+        } else {
+            x
+        };
     }
     let bits = x.to_bits();
     let sign = bits & 1 << 63;
@@ -512,5 +530,12 @@ fn note_slow(bit: u8, cw: u16) {
         // SAFETY: only `set_x87_notice` stores, a NoticeFn.
         let f: NoticeFn = unsafe { std::mem::transmute::<*mut (), NoticeFn>(f) };
         f("differs", "x87", &what);
+    }
+}
+
+pub fn note_x87_rc(cw: u16) {
+    static WARN: std::sync::Once = std::sync::Once::new();
+    if cw & 0xc00 != 0 {
+        WARN.call_once(|| eprintln!("x87 rounding mode left non-nearest (CW {cw:#06x}). Rebuild IR with TC_X87_RC=1 to honor it across calls."));
     }
 }

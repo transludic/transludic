@@ -165,13 +165,9 @@ mod tests_tcexec_x87directed;
 #[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]
-mod tests_tcexec_x87pcdefault;
-#[cfg(test)]
 mod tests_tcexec_x87pcfixed;
 #[cfg(test)]
 mod tests_tcexec_x87pcvec;
-#[cfg(test)]
-mod tests_tcexec_x87pcwin;
 #[cfg(test)]
 mod tests_tcexec_x87values;
 #[cfg(test)]
