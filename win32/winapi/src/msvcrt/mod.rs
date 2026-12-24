@@ -103,6 +103,8 @@ mod string;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_path_mbcs;
+#[cfg(test)]
 mod tests_string_bounds;
 #[cfg(test)]
 mod tests_wcsnlen;
