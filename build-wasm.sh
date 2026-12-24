@@ -243,6 +243,14 @@ for package in $packages; do
         # program's crates measured before the link. The module that will run must still fit
         # that (web/wasm_frames.py; issue 3001), or the build fails here.
         python3 -I web/wasm_frames.py $out_dir/${file}/${file}_bg.wasm
+        # WASM_CHECK=<script>: `<script> --wasm <module>` before the module is split, and its status
+        # is the build's (deusex-web tools/verify_ir.py: a loop that nothing can end and that isn't
+        # in the program's list of accepted ones, issue 3037).
+        if [[ -n "${WASM_CHECK:-}" ]]; then
+            python3 -I "$WASM_CHECK" --wasm "$path"
+        else
+            echo "$file: no WASM_CHECK: its loops were not checked"
+        fi
     fi
     # No zero-fill of .bss (the guest memory) at startup: the page's memory is always new, so
     # already zero, and the fill made every guest page resident (web/wasm_bss.py).
