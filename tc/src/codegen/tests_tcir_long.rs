@@ -41,7 +41,7 @@ fn state(blocks: &[(u32, &[u8], Option<&str>)]) -> State {
 
 /// Every function, those not lowered left to Rust mode (`TC_IR_LONG=mixed`).
 fn everything() -> Long {
-    Long::new(false, Box::new(|_| true))
+    Long::new(false, Box::new(|_, _| true))
 }
 
 /// The module's functions run through the driver: the run, and the text written.
@@ -136,7 +136,7 @@ fn a_function_lowers_and_gets_its_wrapper() {
 #[test]
 fn a_function_not_picked_stays_rust_mode() {
     let state = state(&[(0x1000, MOV_RET, None)]);
-    let mut long = Long::new(false, Box::new(|pc| pc != 0x1000));
+    let mut long = Long::new(false, Box::new(|pc, _| pc != 0x1000));
     let (_, text, took) = run(&state, &mut long);
     assert_eq!(took, [(0x1000, false)]);
     assert!(text.is_empty() && long.lowered.is_empty() && long.refused.is_empty());
@@ -221,7 +221,7 @@ fn where_everything_must_lower_tc_fails_with_the_whole_list() {
     let _ = std::fs::remove_dir_all(&dir);
     let two = two_refused();
     // 0x1000 is not picked (TC_IR), 0x1010 has two instructions that don't lower.
-    let mut long = Long::new(true, Box::new(|pc| pc != 0x1000));
+    let mut long = Long::new(true, Box::new(|pc, _| pc != 0x1000));
     let part = func::partition(&two.blocks, &two.jump_targets, 0x1000, &[0x1010]);
     let mut cg = CodeGen::new(&two, false, true, false);
     for f in &part.funcs {
@@ -256,7 +256,7 @@ fn where_everything_must_lower_tc_fails_with_the_whole_list() {
 
     // Everything lowered: no error.
     let state = state(&[(0x1000, MOV_RET, None)]);
-    let mut long = Long::new(true, Box::new(|_| true));
+    let mut long = Long::new(true, Box::new(|_, _| true));
     let (_, _, took) = run(&state, &mut long);
     assert_eq!(took, [(0x1000, true)]);
     assert!(long.refused.is_empty());

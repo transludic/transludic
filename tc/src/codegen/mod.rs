@@ -1893,7 +1893,8 @@ regs.esp = {stack_pointer:#x};
             );
         }
         // Listed functions the list isn't what keeps in Rust mode: they aren't counted as excluded.
-        if let Some(sel) = self.ir_select {
+        // (Not with TC_IR_LONG: there the list does keep a 64-bit function in Rust mode.)
+        if let Some(sel) = self.ir_select.filter(|_| long_sel.is_none()) {
             for f in part.funcs.iter().filter(|f| sel.skip.contains(&f.entry)) {
                 let e = f.entry;
                 if ir_sel.is_none() || self.cold.contains(&e) || !sel.excludes(e, &part) {
