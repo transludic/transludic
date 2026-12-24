@@ -1,7 +1,7 @@
 //! facts_lanes.rs (deusex-web issue 3097): the vector registers' words across calls, on small
 //! functions through tc's front end.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced_x86::code_asm::*;
 
@@ -37,10 +37,15 @@ fn with(
     lanes::analyze(&refs, &facts, &|_| None, &callers)
 }
 
-/// A chunk of a split function whose other chunk is at `sibling`.
-fn chunk(pc: u32, sibling: u32, body: Body) -> Region {
+/// A chunk of a split function whose other chunk is at `sibling`, with the jumps between them
+/// as constant returns, or as chunk exits (`chunks`).
+fn chunk(pc: u32, sibling: u32, chunks: bool, body: Body) -> Region {
     region_with(pc, body, &[], |f: Formed| {
-        f.with_siblings(HashSet::from([sibling]))
+        if chunks {
+            f.with_chunks(HashMap::from([(sibling, sibling)]), pc.min(sibling))
+        } else {
+            f.with_siblings(HashSet::from([sibling]))
+        }
     })
 }
 
@@ -287,24 +292,26 @@ fn a_loop() {
 /// function reads what a chunk behind the first reads.
 #[test]
 fn chunks_of_a_split_function() {
-    let regions = [
-        chunk(F, F + 0x100, |a| {
-            a.movss(xmm0, dword_ptr(DATA))?;
-            a.movss(xmm2, dword_ptr(DATA))?;
-            a.jmp((F + 0x100) as u64)
-        }),
-        chunk(F + 0x100, F, |a| {
-            a.addss(xmm0, xmm1)?;
-            a.movss(dword_ptr(DATA), xmm0)?;
-            a.ret()
-        }),
-    ];
-    let all = with(&regions, &[], &|_| Some(F));
-    let (a, b) = (&all[&F], &all[&(F + 0x100)]);
-    assert_eq!((a.reads, b.reads), (x(1, 1), x(1, 1)));
-    // xmm1 stays in the runtime CPU on the way; nobody reads xmm2.
-    assert_eq!((a.enter, a.sites[0].store), (0, x(0, 1)));
-    assert_eq!(b.enter, x(0, 1) | x(1, 1));
+    for chunks in [false, true] {
+        let regions = [
+            chunk(F, F + 0x100, chunks, |a| {
+                a.movss(xmm0, dword_ptr(DATA))?;
+                a.movss(xmm2, dword_ptr(DATA))?;
+                a.jmp((F + 0x100) as u64)
+            }),
+            chunk(F + 0x100, F, chunks, |a| {
+                a.addss(xmm0, xmm1)?;
+                a.movss(dword_ptr(DATA), xmm0)?;
+                a.ret()
+            }),
+        ];
+        let all = with(&regions, &[], &|_| Some(F));
+        let (a, b) = (&all[&F], &all[&(F + 0x100)]);
+        assert_eq!((a.reads, b.reads), (x(1, 1), x(1, 1)));
+        // xmm1 stays in the runtime CPU on the way; nobody reads xmm2.
+        assert_eq!((a.enter, a.sites[0].store), (0, x(0, 1)));
+        assert_eq!(b.enter, x(0, 1) | x(1, 1));
+    }
 }
 
 /// The mm registers, two words each.

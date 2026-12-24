@@ -584,8 +584,8 @@ pub fn analyze(
                 _ => Way::Anything,
             };
             let out = |x: &Exit| match (x.kind, konst(x.pc)) {
-                // The jump to a sibling chunk (front.rs `Formed::with_siblings`).
-                (EXIT_RET, Some(t)) if r.split => code(t),
+                // The jump to a sibling chunk (front.rs `Formed::with_siblings`, `with_chunks`).
+                (EXIT_RET | EXIT_CHUNK, Some(t)) if r.split => code(t),
                 (EXIT_RET, _) => Way::Return,
                 (EXIT_JUMP | EXIT_NEXT, Some(t)) => match code(t) {
                     Way::Anything if outside(x.at).is_some() => Way::Nothing,
