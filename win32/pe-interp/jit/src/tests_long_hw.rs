@@ -17,12 +17,13 @@ use crate::front_long::{self, Env, Refusal, Target};
 use crate::ir;
 use crate::ir_long::{self, Callee, Flag};
 use crate::llvm_long;
+use crate::tests_tcgeneric::{Sig, runtime_sigs};
 use iced_x86::code_asm::*;
 use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 use runtime::tcir::{self, TFn};
 use runtime::{CPU, Context, FuncFn, Memory, tcir_long};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::mem::offset_of;
 use std::sync::{Mutex, OnceLock};
@@ -378,6 +379,7 @@ pub(crate) fn lower(b: &Built) -> Result<ir_long::Func, Refusal> {
             hinted: &|_| None,
             siblings: &HashSet::new(),
             spins: &HashMap::new(),
+            barriers: &HashSet::new(),
         },
     )
 }
@@ -431,12 +433,58 @@ fn runtime_syms() -> HashMap<String, usize> {
     m
 }
 
+/// The signatures of the runtime's entries, in LLVM's types: the ones long mode has to itself
+/// and those it shares with 32-bit code.
+fn sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'static str>)> {
+    fn of<F: Sig>(_: F) -> (&'static str, Vec<&'static str>) {
+        F::sig()
+    }
+    let mut m = runtime_sigs();
+    // (It doesn't return, which has no type here.)
+    m.insert("tcir_long_divide_error", ("void", vec!["ptr", "i32"]));
+    m.extend([
+        (
+            "tcir_long_cpuid",
+            of(tcir_long::tcir_long_cpuid as unsafe extern "C-unwind" fn(_) -> _),
+        ),
+        (
+            "tcir_long_string",
+            of(tcir_long::tcir_long_string as unsafe extern "C-unwind" fn(_, _, _, _) -> _),
+        ),
+        (
+            "tcir_long_builtin_at",
+            of(tcir_long::tcir_long_builtin_at as unsafe extern "C-unwind" fn(_, _, _) -> _),
+        ),
+        (
+            "tcir_long_xchg",
+            of(tcir_long::tcir_long_xchg as unsafe extern "C-unwind" fn(_, _, _) -> _),
+        ),
+        (
+            "tcir_long_fld80",
+            of(tcir_long::tcir_long_fld80 as extern "C" fn(_, _) -> _),
+        ),
+        (
+            "tcir_long_fst80_low",
+            of(tcir_long::tcir_long_fst80_low as extern "C" fn(_) -> _),
+        ),
+        (
+            "tcir_long_fst80_high",
+            of(tcir_long::tcir_long_fst80_high as extern "C" fn(_) -> _),
+        ),
+    ]);
+    m
+}
+
 /// What the module declares, defined for the shared object (the test binary exports
 /// nothing): each forwards to the runtime's entry, `tcc_*` to this harness's `tcc`, and
 /// `extra` names to the addresses given.
 fn stubs(ll: &str, extra: &[(&str, usize)]) -> String {
-    let syms = runtime_syms();
+    let (syms, sigs) = (runtime_syms(), sigs());
     let mut s = String::new();
+    if ll.contains("@tcir_safepoint_requests") {
+        // A thread is asked to stop (tests_long_edge.rs counts the calls).
+        s += "@tcir_safepoint_requests = global i32 1\n";
+    }
     for (name, v) in [
         ("tcir_long_regs_off", tcir_long::tcir_long_regs_off),
         ("tcir_xmm_off", tcir::tcir_xmm_off),
@@ -461,11 +509,13 @@ fn stubs(ll: &str, extra: &[(&str, usize)]) -> String {
                 .get(name)
                 .unwrap_or_else(|| panic!("tests_long_hw: nothing defines {name}")),
         };
-        let types: Vec<&str> = params
-            .trim_end_matches(')')
-            .split(", ")
+        let types: Vec<&str> = (params.split_once(')').unwrap().0.split(", "))
             .filter(|t| !t.is_empty())
             .collect();
+        if name.starts_with("tcir_") {
+            let (r, p) = (sigs.get(name)).unwrap_or_else(|| panic!("no signature of {name}"));
+            assert_eq!((rt, &types), (*r, p), "{name}: declared, and the runtime's");
+        }
         let (defs, args): (Vec<String>, Vec<String>) = types
             .iter()
             .enumerate()

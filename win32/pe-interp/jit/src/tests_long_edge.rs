@@ -607,6 +607,7 @@ fn lower_with_builtins(b: &Built) -> Func {
         },
         siblings: &HashSet::new(),
         spins: &HashMap::new(),
+        barriers: &HashSet::new(),
     };
     lower_env(b, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", b.name))
 }
@@ -849,6 +850,7 @@ fn a_split_function_runs_as_the_whole_one() {
             hinted: &|_| None,
             siblings: &theirs,
             spins: &HashMap::new(),
+            barriers: &HashSet::new(),
         };
         lower_env(me, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", me.name))
     };
@@ -921,6 +923,7 @@ fn lower_with_spins(b: &Built, every: bool) -> Func {
         hinted: &|_| None,
         siblings: &HashSet::new(),
         spins: &spins,
+        barriers: &HashSet::new(),
     };
     lower_env(b, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", b.name))
 }
@@ -969,6 +972,37 @@ fn spin_checks_run_where_rust_mode_has_them() {
     let plain = lower(&built[0]).unwrap();
     let (ll, _) = llvm_long::module(std::slice::from_ref(&plain), true);
     assert!(!ll.contains("tcir_spin"));
+}
+
+/// A loop barrier's safepoint is called each time round while a thread is asked to stop (the
+/// harness's request word is 1), and never written where there is no barrier.
+#[test]
+fn a_barrier_calls_the_safepoint_each_time_round() {
+    let l = lay();
+    let built = assemble(&[two_loops(5, 3)], &l);
+    let b = &built[0];
+    let first = b.instrs.iter().find(|i| i.mnemonic() == Mnemonic::Jne);
+    let head = first.unwrap().near_branch_target() as u32;
+    let env = Env {
+        direct: &|_| Target::Dispatch,
+        hinted: &|_| None,
+        siblings: &HashSet::new(),
+        spins: &HashMap::new(),
+        barriers: &HashSet::from([head]),
+    };
+    let func = lower_env(b, &env).unwrap();
+    let (mut xl, _lib) = load(
+        &[b],
+        std::slice::from_ref(&func),
+        "edge-barrier",
+        &[("tcir_safepoint", spin_stub as *const () as usize)],
+    );
+    let (state, mem) = inputs(&l).swap_remove(0);
+    SPUN.set(0);
+    let (out, _) = xl.run(b.start, &state, &mem);
+    assert_eq!((out.gpr[0], SPUN.get()), (15 + 6, 5));
+    let (ll, _) = llvm_long::module(&[lower(b).unwrap()], true);
+    assert!(!ll.contains("safepoint"));
 }
 
 // ---- cpuid.

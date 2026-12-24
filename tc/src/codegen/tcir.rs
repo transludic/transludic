@@ -277,6 +277,8 @@ pub struct Ir {
     pub unlowered: Vec<(u32, &'static str, Option<(u32, Mnemonic)>)>,
     /// For the unlowered ones the front end refused: every refused mnemonic (distinct, sorted).
     pub blockers: HashMap<u32, Vec<String>>,
+    /// With loop barriers: ir/loops.txt's lines (looplist.rs).
+    pub loops: String,
     /// The instructions left to an interpreter step (tcir_steps.rs).
     pub steps: Vec<super::tcir_steps::Site>,
 }
@@ -1340,6 +1342,12 @@ impl CodeGen<'_> {
             let _ = writeln!(lowered, "{e:x} {b} {n}");
         }
         write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
+        let loops = format!("{dir}/loops.txt");
+        if ir.loops.is_empty() {
+            let _ = std::fs::remove_file(loops);
+        } else {
+            write_if_changed(&loops, ir.loops.as_bytes())?;
+        }
         let mut unl = String::from("# entry why at mnemonic (stayed Rust mode)\n");
         let mut mn: BTreeMap<String, usize> = BTreeMap::new();
         // Functions only one refused mnemonic keeps out (what lowering it would gain).
