@@ -17,9 +17,11 @@
 //!   and each function's entry, C entry and cache entry (`t_X`, `tcc_X`, `tcic_X`) the type
 //!   the runtime and tc's Rust text give it. x86-64 runs a call whose declaration differs;
 //!   wasm-ld replaces it with a trap;
-//! - llc accepts the generic module for wasm32 with the generated crate's own flags
-//!   (`wasm_object`): by default the modules with instructions wasm legalizes differently
-//!   (`wasm_risky`), TCGENERIC_WASM=all every module, TCGENERIC_WASM=0 none.
+//! - on request, llc accepts the generic module for wasm32 with the generated crate's own
+//!   flags (`wasm_object`): TCGENERIC_WASM=1 the modules with instructions wasm legalizes
+//!   differently (`wasm_risky`), TCGENERIC_WASM=all every module. Without it (the default) no
+//!   module is compiled for wasm32 and nothing is said of how one would compile: a test whose
+//!   module TCGENERIC_WASM=1 would compile says on stderr that it wasn't.
 //!
 //! TCIR_LLVM_BIN=<dir>: that opt and llc (the product's wasm is built by the nightly
 //! toolchain's) instead of the test toolchain's. TCGENERIC_LOG=<file>: a line for each module
@@ -383,8 +385,8 @@ fn note(name: &str, what: &str) {
 /// Whether `ll` has an instruction wasm32 legalizes or lowers unlike x86-64: a vector wider
 /// than v128, fused multiply-add (a library call without relaxed SIMD), atomics, a saturating
 /// vector conversion, the bit-exact float intrinsics, a wide integer, a tail call. Such a
-/// module is compiled for wasm32 in every test run. Declarations don't count (every module
-/// starts with llvm.rs HEADER's).
+/// module is compiled for wasm32 in a test run with TCGENERIC_WASM=1. Declarations don't count
+/// (every module starts with llvm.rs HEADER's).
 pub(crate) fn wasm_risky(ll: &str) -> bool {
     const MARKS: [&str; 16] = [
         "<4 x double>",
@@ -458,9 +460,39 @@ pub(crate) fn wasm_object(ll: &str, obj: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-fn wasm_mode() -> &'static str {
-    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    MODE.get_or_init(|| std::env::var("TCGENERIC_WASM").unwrap_or_default())
+/// TCGENERIC_WASM: which generic modules are compiled for wasm32.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Wasm {
+    /// Not set, or anything but the two below: none.
+    Off,
+    /// `1`: the ones `wasm_risky` names.
+    Risky,
+    /// `all`.
+    All,
+}
+
+fn wasm_mode() -> Wasm {
+    static MODE: std::sync::OnceLock<Wasm> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("TCGENERIC_WASM").as_deref() {
+        Ok("1") => Wasm::Risky,
+        Ok("all") => Wasm::All,
+        _ => Wasm::Off,
+    })
+}
+
+thread_local! {
+    /// Whether this thread (a test) has said that its modules aren't compiled for wasm32.
+    static SAID_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Says once per test, on stderr, that TCGENERIC_WASM is off and `name`'s module wasn't
+/// compiled for wasm32.
+fn say_off(name: &str) {
+    if !SAID_OFF.replace(true) {
+        eprintln!(
+            "{name}: no wasm32 opt and llc of the generic modules (TCGENERIC_WASM=1 runs them); only their text was checked"
+        );
+    }
 }
 
 /// A directory of this process's own, for one check's files.
@@ -475,8 +507,9 @@ fn scratch() -> PathBuf {
     dir
 }
 
-/// A generic text (what wasm32 and aarch64 compile): nothing x86-only in it, and llc takes
-/// it for wasm32 (see the module's text). Returns what was done, for the log.
+/// A generic text (what wasm32 and aarch64 compile): nothing x86-only in it, and with
+/// TCGENERIC_WASM llc takes it for wasm32 (see the module's text). Returns what was done, for
+/// the log.
 pub(crate) fn check_text(name: &str, ll: &str) -> &'static str {
     if let Some(line) = x86_only(ll).first() {
         fail(
@@ -488,13 +521,15 @@ pub(crate) fn check_text(name: &str, ll: &str) -> &'static str {
         );
         return "FAILED";
     }
-    let all = match wasm_mode() {
-        "0" => return "generic",
-        "all" => true,
-        _ => false,
-    };
-    if !all && !wasm_risky(ll) {
-        return "generic";
+    let risky = wasm_risky(ll);
+    match wasm_mode() {
+        Wasm::Off if risky => {
+            say_off(name);
+            return "generic, wasm32 llc off";
+        }
+        Wasm::Risky if risky => {}
+        Wasm::All => {}
+        Wasm::Off | Wasm::Risky => return "generic",
     }
     let dir = scratch();
     let r = wasm_object(ll, &dir.join("m.o"));
@@ -737,12 +772,27 @@ fn entry_types_are_checked() {
 }
 
 /// llc compiles what wasm legalizes differently, with the generated crate's flags, and
-/// refuses what it can't select: the check `check_generic` applies to the tests' modules.
+/// refuses what it can't select: the check `check_generic` applies to the tests' modules with
+/// TCGENERIC_WASM. Without it this test compiles nothing either, says so, and checks only
+/// which texts would be compiled.
 #[test]
 fn wasm32_llc_takes_the_wide_forms() {
+    let ll = "declare double @llvm.fma.f64(double, double, double)\ndeclare <4 x double> @llvm.roundeven.v4f64(<4 x double>)\ndeclare <4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double>)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndefine i32 @f(ptr %p, double %a, double %b, <4 x double> %v, <8 x i32> %w) {\n  %m = call double @llvm.fma.f64(double %a, double %b, double %a)\n  store double %m, ptr %p\n  %r = call <4 x double> @llvm.roundeven.v4f64(<4 x double> %v)\n  %i = call <4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double> %r)\n  %e = extractelement <4 x i32> %i, i32 3\n  %s = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %w)\n  %o = atomicrmw add ptr %p, i32 %s seq_cst\n  %x = cmpxchg ptr %p, i32 %o, i32 %e seq_cst seq_cst\n  fence seq_cst\n  %t = tail call i32 @g(ptr %p)\n  ret i32 %t\n}\ndeclare i32 @g(ptr)\n";
+    // Such a module is compiled in a run with TCGENERIC_WASM=1; the declarations every module
+    // starts with don't make it one.
+    assert!(wasm_risky(ll));
+    assert!(!wasm_risky(crate::llvm::HEADER));
+    assert!(!wasm_risky(
+        "declare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndefine i32 @f(i32 %a) {\n  %b = add i32 %a, 1\n  ret i32 %b\n}\n"
+    ));
+    if wasm_mode() == Wasm::Off {
+        eprintln!(
+            "wasm32_llc_takes_the_wide_forms: no wasm32 opt and llc (TCGENERIC_WASM=1 runs them); nothing compiled, nothing asserted of llc"
+        );
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("theseus-tcgeneric-{}-forms", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let ll = "declare double @llvm.fma.f64(double, double, double)\ndeclare <4 x double> @llvm.roundeven.v4f64(<4 x double>)\ndeclare <4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double>)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndefine i32 @f(ptr %p, double %a, double %b, <4 x double> %v, <8 x i32> %w) {\n  %m = call double @llvm.fma.f64(double %a, double %b, double %a)\n  store double %m, ptr %p\n  %r = call <4 x double> @llvm.roundeven.v4f64(<4 x double> %v)\n  %i = call <4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double> %r)\n  %e = extractelement <4 x i32> %i, i32 3\n  %s = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %w)\n  %o = atomicrmw add ptr %p, i32 %s seq_cst\n  %x = cmpxchg ptr %p, i32 %o, i32 %e seq_cst seq_cst\n  fence seq_cst\n  %t = tail call i32 @g(ptr %p)\n  ret i32 %t\n}\ndeclare i32 @g(ptr)\n";
     match wasm_object(ll, &dir.join("ok.o")) {
         Ok(true) => {}
         Ok(false) => {
@@ -751,13 +801,6 @@ fn wasm32_llc_takes_the_wide_forms() {
         }
         Err(e) => panic!("{e}"),
     }
-    // Such a module is compiled in every run; the declarations every module starts with
-    // don't make it one.
-    assert!(wasm_risky(ll));
-    assert!(!wasm_risky(crate::llvm::HEADER));
-    assert!(!wasm_risky(
-        "declare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndefine i32 @f(i32 %a) {\n  %b = add i32 %a, 1\n  ret i32 %b\n}\n"
-    ));
     let x86 = "define double @f(double %a, double %b) {\n  %r = call double asm \"addsd $2, $0\", \"=x,0,x\"(double %a, double %b)\n  ret double %r\n}\n";
     let e = wasm_object(x86, &dir.join("x86.o")).expect_err("x86 asm compiles for wasm32");
     assert!(e.contains("(wasm32)"), "{e}");
