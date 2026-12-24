@@ -99,6 +99,15 @@ fn locked() -> Asm {
 /// The function `body` at CODE, lowered with a barrier at each loop head (the targets of its
 /// backward branches) or with none, as tc ships it: (the generic text, the x86-64 text).
 fn emit(body: &Asm, name: &str, barriers: bool) -> (String, String) {
+    emit_planned(body, name, barriers, &Default::default())
+}
+
+fn emit_planned(
+    body: &Asm,
+    name: &str,
+    barriers: bool,
+    plan: &llvm::Indirect<'_>,
+) -> (String, String) {
     let blocks = blocks_of(&assemble(body, CODE, name), CODE, &[]);
     let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
     let mut heads = HashSet::new();
@@ -116,7 +125,7 @@ fn emit(body: &Asm, name: &str, barriers: bool) -> (String, String) {
     ir::verify(&r).unwrap_or_else(|e| panic!("{name}: {e}"));
     llvm::tc_check(&r).unwrap_or_else(|e| panic!("{name}: tc_check: {e}"));
     let by_pc = HashMap::from([(r.pc, &r)]);
-    let (generic, native) = llvm::module_tc_linked(&r, &by_pc, &|_| None, &Default::default());
+    let (generic, native) = llvm::module_tc_linked(&r, &by_pc, &|_| None, plan);
     let native = native.unwrap_or_else(|| generic.clone());
     (generic, native)
 }
@@ -272,6 +281,114 @@ fn loops() -> [(&'static str, Asm, (usize, usize)); 4] {
 /// with the x86-64 passes, the generic text for wasm32 (with build-wasm.sh's features) and for
 /// arm64.
 const TARGETS: [&str; 3] = ["x86_64", "wasm32-unknown-unknown", "aarch64-apple-darwin"];
+
+/// `ll` through llc for wasm32, as text; None without the tools.
+fn wasm_text(ll: &str, what: &str) -> Option<String> {
+    let llc = tool("llc")?;
+    let dir = std::env::temp_dir().join(format!("theseus-wasm-{what}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, out) = (dir.join("m.ll"), dir.join("m.s"));
+    std::fs::write(&src, ll).unwrap();
+    let args = flags(WASM, ll).1;
+    let o = std::process::Command::new(&llc)
+        .args(args.iter().filter(|a| !a.starts_with("-filetype=")))
+        .arg("-filetype=asm")
+        .arg("-o")
+        .arg(&out)
+        .arg(&src)
+        .output()
+        .unwrap();
+    let text = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        o.status.success(),
+        "{what}: {}\n{ll}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    Some(text)
+}
+
+const WASM: &str = "wasm32-unknown-unknown";
+
+/// For wasm alone (tc --target wasm) the shared words are read with plain loads: an atomic load
+/// is an atomic add to Safari's compiler. Each stays in the loop it is written in through opt and
+/// llc, and in the barrier's loops the safepoint's call stays beside it, which is what keeps the
+/// browser from moving the load out (web/wasm_requests.py checks a built module for that).
+#[test]
+fn wasm_reads_the_shared_words_plainly_in_the_loop() {
+    // Which of a wasm text's lines are between a loop and its end.
+    let looped = |text: &str| {
+        let mut depth = 0;
+        let mut lines = Vec::new();
+        for l in text.lines().map(str::trim) {
+            depth += i32::from(l.starts_with("loop"));
+            if depth > 0 {
+                lines.push(l.to_owned());
+            }
+            depth -= i32::from(l.starts_with("end_loop"));
+        }
+        lines
+    };
+    // Whether a load, by the words of its line, reads the symbol.
+    let reads = |l: &str, op: &str, word: &str| {
+        let mut w = l.split_ascii_whitespace();
+        w.next() == Some(op) && w.next().is_some_and(|a| a.starts_with(word))
+    };
+    let mut plan = llvm::Indirect::default();
+    plan.wasm = true;
+    for (name, body, _) in loops() {
+        let ll = emit_planned(&body, name, true, &plan).0;
+        assert!(!ll.contains("load atomic"), "{name}: {ll}");
+        let Some(opt) = optimised(&ll, WASM, name) else {
+            return;
+        };
+        let text = wasm_text(&opt, name).unwrap();
+        assert!(!text.contains("atomic.load"), "{name}: {text}");
+        let lines = looped(&text);
+        assert!(
+            lines
+                .iter()
+                .any(|l| reads(l, "i32.load", "tcir_safepoint_requests"))
+                && lines
+                    .iter()
+                    .any(|l| l.starts_with("call") && l.contains("tcir_safepoint")),
+            "{name}: {text}"
+        );
+    }
+    for (word, op, symbol) in [
+        (llvm::Shared::MaxDepth, "i32.load", "tcir_max_depth"),
+        (
+            llvm::Shared::Requests,
+            "i32.load",
+            "tcir_safepoint_requests",
+        ),
+        (llvm::Shared::Parallel, "i32.load8_u", "tcir_parallel"),
+    ] {
+        let load = llvm::shared_load(word, true);
+        let ty = if op == "i32.load" { "i32" } else { "i8" };
+        let ll = format!(
+            "@{symbol} = external global {ty}
+define i32 @f(i32 %n) {{
+  br label %l
+l:
+  %i = phi i32 [ 0, %0 ], [ %j, %l ]
+  %v = {load}
+  %z = icmp eq {ty} %v, 0
+  %j = add i32 %i, 1
+  %e = icmp ult i32 %j, %n
+  %c = and i1 %e, %z
+  br i1 %c, label %l, label %d
+d:
+  ret i32 %i
+}}
+"
+        );
+        let text = wasm_text(&optimised(&ll, WASM, symbol).unwrap(), symbol).unwrap();
+        assert!(!text.contains("atomic.load"), "{text}");
+        let found = looped(&text);
+        assert!(found.iter().any(|l| reads(l, op, symbol)), "{text}");
+    }
+}
 
 /// Static, both outputs: the head block starts with the fence, then the request word's plain
 /// (relaxed) load, a branch weighted against the call, and the call in a block of its own; the

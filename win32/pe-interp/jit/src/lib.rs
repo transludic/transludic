@@ -66,6 +66,8 @@ mod tests_ext;
 #[cfg(test)]
 mod tests_facts;
 #[cfg(test)]
+mod tests_facts_lanes;
+#[cfg(test)]
 mod tests_facts_pops;
 #[cfg(test)]
 mod tests_flags;
@@ -96,7 +98,11 @@ mod tests_tcexec_aam;
 #[cfg(test)]
 mod tests_tcexec_accumulators;
 #[cfg(test)]
+mod tests_tcexec_asm;
+#[cfg(test)]
 mod tests_tcexec_barrier;
+#[cfg(test)]
+mod tests_tcexec_body;
 #[cfg(test)]
 mod tests_tcexec_bytepair;
 #[cfg(test)]
@@ -105,6 +111,8 @@ mod tests_tcexec_callargs;
 mod tests_tcexec_chop;
 #[cfg(test)]
 mod tests_tcexec_countdown;
+#[cfg(test)]
+mod tests_tcexec_decided;
 #[cfg(test)]
 mod tests_tcexec_dirty;
 #[cfg(test)]
@@ -156,6 +164,8 @@ mod tests_tcexec_patch;
 #[cfg(test)]
 mod tests_tcexec_patch_flags;
 #[cfg(test)]
+mod tests_tcexec_plainfp;
+#[cfg(test)]
 mod tests_tcexec_products;
 #[cfg(test)]
 mod tests_tcexec_ranges;
@@ -163,6 +173,8 @@ mod tests_tcexec_ranges;
 mod tests_tcexec_rebind;
 #[cfg(test)]
 mod tests_tcexec_rep;
+#[cfg(test)]
+mod tests_tcexec_exitflags;
 #[cfg(test)]
 mod tests_tcexec_repflags;
 #[cfg(test)]
@@ -649,7 +661,7 @@ unsafe impl MemoryCreator for Creator {
         reserved: Option<usize>,
         guard: usize,
     ) -> Result<Box<dyn LinearMemory>, String> {
-        // The runtime's allocation: 4 GiB plus runtime::memory NATIVE_TAIL (64 KiB).
+        // The runtime's allocation: 4 GiB, then runtime::NATIVE_GUARD (64 KiB).
         if reserved.unwrap_or(1 << 32) > 1 << 32 || guard > 64 << 10 {
             return Err(format!(
                 "guest memory: reservation {reserved:?} guard {guard}"

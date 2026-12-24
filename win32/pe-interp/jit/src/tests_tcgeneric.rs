@@ -37,7 +37,9 @@ use crate::tests_tcexec_opt::build;
 
 /// The lines of `ll` that only an x86 target compiles.
 pub(crate) fn x86_only(ll: &str) -> Vec<&str> {
-    const MARKS: [&str; 9] = [
+    const MARKS: [&str; 10] = [
+        // The bodies that take the registers in host registers (calls.rs).
+        "x86_regcallcc ",
         "llvm.x86.",
         " asm \"",
         " asm sideeffect ",
@@ -233,6 +235,7 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
         ("tcir_rcpss", e!(c t::tcir_rcpss, _)),
         ("tcir_rsqrtss", e!(c t::tcir_rsqrtss, _)),
         ("tcir_f2xm1", e!(c t::tcir_f2xm1, _)),
+        ("tcir_fist", e!(c t::tcir_fist, _, _, _)),
         ("tcir_fscale", e!(c t::tcir_fscale, _, _)),
         ("tcir_fyl2x", e!(c t::tcir_fyl2x, _, _)),
         ("tcir_fyl2xp1", e!(c t::tcir_fyl2xp1, _, _)),
@@ -246,6 +249,9 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
             e!(ucu t::tcir_divide_error, _, _, _, _, _),
         ),
         ("tcir_trap", e!(ucu t::tcir_trap, _, _)),
+        ("tcir_left", e!(ucu t::tcir_left, _, _)),
+        ("tcir_jump", e!(ucu t::tcir_jump, _, _)),
+        ("tcir_leave", e!(ucu t::tcir_leave, _, _, _)),
         ("tcir_xchg", e!(ucu t::tcir_xchg, _, _, _, _)),
         ("tcir_maskmov", e!(ucu t::tcir_maskmov, _, _, _, _)),
         ("tcir_rep_movs", e!(ucu t::tcir_rep_movs, _, _, _)),
@@ -423,7 +429,10 @@ pub(crate) fn wasm_object(ll: &str, obj: &Path) -> Result<bool, String> {
     let (Some(opt), Some(llc)) = (llvm_tool("opt"), llvm_tool("llc")) else {
         return Ok(false);
     };
-    let cfg = build::Config::for_target("wasm32-unknown-unknown", "", String::new());
+    let mut cfg = build::Config::for_target("wasm32-unknown-unknown", "", String::new());
+    if ll.contains(" @tr_") {
+        cfg.wasm_bodies();
+    }
     let src = obj.with_extension("ll");
     let bc = obj.with_extension("bc");
     std::fs::write(&src, ll).map_err(|e| format!("{}: {e}", src.display()))?;
@@ -576,7 +585,9 @@ pub(crate) fn check_loaded(name: &str, modules: &[&str]) {
             std::fs::write(dir.join(format!("m{k}.ll")), ll).unwrap();
         }
     }
-    if let Some(cycle) = tail_cycle(modules) {
+    // Bodies jump to each other with `musttail`, a jump on every target.
+    let bodies = modules.iter().any(|ll| ll.contains(" @tr_"));
+    if let Some(cycle) = tail_cycle(modules).filter(|_| !bodies) {
         fail(
             name,
             format!(
@@ -765,6 +776,32 @@ fn entry_types_are_checked() {
             "tcic_4010b0: i32 (ptr, i32), its type is i32 (ptr)",
         ]
     );
+}
+
+/// llvm.rs `module_tc_linked`: a module's text for wasm alone (`Indirect::wasm`) is the one for
+/// every target with the shared words' loads made plain, at every place that reads one, and
+/// nothing else.
+pub(crate) fn wasm_loads(ll: &str, wasm: &str) {
+    use crate::llvm::{Shared, shared_load};
+    let mut want = ll.to_owned();
+    for word in [Shared::MaxDepth, Shared::Requests, Shared::Parallel] {
+        want = want.replace(shared_load(word, false), shared_load(word, true));
+    }
+    if let Some((a, b)) = want.lines().zip(wasm.lines()).find(|(a, b)| a != b) {
+        fail(
+            "module_tc_linked",
+            format!("the text for wasm has\n{b}\nfor\n{a}"),
+        );
+    }
+    let left = wasm
+        .lines()
+        .find(|l| l.contains(" = load atomic ") && l.contains("ptr @tcir_"));
+    if want.len() != wasm.len() || left.is_some() {
+        fail(
+            "module_tc_linked",
+            format!("the text for wasm differs, or loads a runtime word atomically: {left:?}"),
+        );
+    }
 }
 
 /// llc compiles what wasm legalizes differently, with the generated crate's flags, and

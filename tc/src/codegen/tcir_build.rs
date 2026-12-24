@@ -10,6 +10,11 @@
 // a native ThinLTO partial link over this PE before archiving. Rust's own LTO
 // setting is independent. Only opt produces cached files in this mode.
 //
+// TCIR_EXTRA_LLC=<options> is for measurements only and unset in ordinary builds: the options are
+// added to every llc run (for example -align-all-functions=6, to see whether a cycle difference
+// between two builds is code placement). They are llc arguments, so part of the object cache key.
+// With TCIR_THINLTO=1 there is no llc run and they are ignored, with a warning.
+//
 // Object cache: every object is kept in
 // TCIR_CACHE_DIR (default ~/.cache/tcir-obj; TCIR_CACHE=0 turns it off) under a 128-bit key over
 // the exact bytes opt reads (the function and its callee declarations), the opt and llc arguments
@@ -121,6 +126,16 @@ pub fn reduction_pass(ir: &str) -> Option<&'static str> {
 }
 
 impl Config {
+    /// Only tc-generated objects use the multivalue ABI. All calls into Rust
+    /// still have scalar parameters and at most one scalar result.
+    pub fn wasm_bodies(&mut self) {
+        let features = "-mattr=+atomics,+bulk-memory,+simd128,+multivalue,+tail-call";
+        self.opt_args.push(features.into());
+        self.llc_args.retain(|a| !a.starts_with("-mattr="));
+        self.llc_args
+            .extend([features.into(), "-target-abi=experimental-mv".into()]);
+    }
+
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
         let wasm = target.starts_with("wasm32");
         let triple = if wasm {
@@ -187,6 +202,13 @@ impl Config {
             llc_args,
             version,
         }
+    }
+
+    /// Extra llc options of a measurement build (TCIR_EXTRA_LLC), split at white space. They join
+    /// `llc_args`, so every key covers them; without any the configuration stays as it was.
+    pub fn extra_llc(&mut self, options: &str) {
+        self.llc_args
+            .extend(options.split_whitespace().map(String::from));
     }
 
     /// These modules already have explicit packed operations. SLP can
@@ -552,11 +574,18 @@ fn version(tool: &Path) -> String {
 pub fn module_sources(dir: &Path, target: &str) -> Vec<PathBuf> {
     let mut lls = Vec::new();
     let mut native = HashSet::new();
+    let variant = if target.starts_with("wasm32-") {
+        "ll-wasm32"
+    } else if target.starts_with("x86_64-") {
+        "ll-x86_64"
+    } else {
+        ""
+    };
     for entry in std::fs::read_dir(dir).expect("ir/") {
         let path = entry.expect("ir/ entry").path();
         match path.extension().and_then(|s| s.to_str()) {
             Some("ll") => lls.push(path),
-            Some("ll-x86_64") if target.starts_with("x86_64-") => {
+            Some(ext) if ext == variant => {
                 native.insert(path.with_extension("ll"));
             }
             _ => {}
@@ -565,7 +594,7 @@ pub fn module_sources(dir: &Path, target: &str) -> Vec<PathBuf> {
     lls.sort();
     for path in &mut lls {
         if native.contains(path) {
-            path.set_extension("ll-x86_64");
+            path.set_extension(variant);
         }
     }
     lls
@@ -586,6 +615,7 @@ fn main() {
         "TCIR_LLVM_BIN",
         "TCIR_LLC_JOBS",
         "TCIR_THINLTO",
+        "TCIR_EXTRA_LLC",
         "TCIR_CACHE",
         "TCIR_CACHE_DIR",
         "TCIR_CACHE_MAX_MB",
@@ -617,10 +647,21 @@ fn main() {
     let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let x86_64 = target.starts_with("x86_64-");
     let mut cfg = Config::for_target(&target, &features, version(&bin.join("opt")));
+    let extra = std::env::var("TCIR_EXTRA_LLC").unwrap_or_default();
+    cfg.extra_llc(&extra);
     if thin {
+        if !extra.trim().is_empty() {
+            println!("cargo:warning=TCIR_EXTRA_LLC is ignored with TCIR_THINLTO=1 (no llc run)");
+        }
         cfg.enable_thinlto();
     } else {
         cfg.version += &version(&bin.join("llc"));
+    }
+    if lls
+        .iter()
+        .any(|p| p.extension().is_some_and(|s| s == "ll-wasm32"))
+    {
+        cfg.wasm_bodies();
     }
     let ckey = cfg.key();
     let sse = cfg.native_sse();

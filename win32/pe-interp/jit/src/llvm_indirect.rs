@@ -10,6 +10,9 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 /// The selected inlinable bodies for each caller and call site.
 #[derive(Default)]
 pub struct Indirect<'a> {
+    /// The text is for wasm alone (tc --target wasm): shared words are read with plain loads
+    /// (`shared_load`). Off, it does for every target.
+    pub wasm: bool,
     /// tc's Rust-mode plans, indexed by function and then block PC.
     pub depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
     pub(super) sites: HashMap<u32, Sites<'a>>,
@@ -21,12 +24,20 @@ pub struct Indirect<'a> {
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
     pub(super) signatures: HashMap<u32, abi::Signature>,
+    /// The form of every module's guest addresses. tc picks Flat only
+    /// for a module that meets its conditions (ranges::guest_ptr).
+    pub addresses: Addresses,
     /// Function -> the pcs it can be entered at from outside (tc codegen/kept.rs); without
     /// this list, or without the function in it, at each of its blocks.
     pub kept: Option<HashMap<u32, BTreeSet<u32>>>,
     /// The functions that leave the flags word in the CPU state at an ordinary return (tc
     /// codegen/callflags.rs); None: every one does.
     pub(super) returns_flags: Option<BTreeSet<u32>>,
+    /// The functions that read the flags they are entered with; None: every one may.
+    pub reads_flags: Option<BTreeSet<u32>>,
+    /// tc --calls registers: the x86-64 modules are written in llvm_body.rs's form.
+    pub bodies: BodyFacts,
+    pub registers: Option<&'static crate::calls::Row>,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {
@@ -444,7 +455,7 @@ impl<'a> Indirect<'a> {
     }
 
     pub fn dispatch_entry(&self, pc: u32) -> bool {
-        self.dispatch.contains(&pc)
+        self.registers.is_none() && self.dispatch.contains(&pc)
     }
 
     /// A cross-module hint is never proof of the current binding. The
@@ -837,14 +848,13 @@ impl Lx<'_> {
 
     // A dispatch miss can observe and change the complete Context. Move
     // all private guest state to the CPU before it and reload on return.
-    pub(super) fn dispatch_state(&mut self, into: bool, tag: &str) {
+    pub(super) fn dispatch_state(&mut self, into: bool) {
         self.private_regs = !into;
         let args: Vec<_> = (0..NP as u32)
             .map(|k| self.load_state(param_off(k)))
             .collect();
         self.private_regs = into;
         self.flush_regs(&args);
-        vec_copy(&mut self.body, self.vmask, into, tag);
     }
 
     // Give LLVM a direct path from a private callback's stores to the
@@ -1037,14 +1047,14 @@ impl Lx<'_> {
         }
         let private = self.private_regs;
         if private {
-            self.dispatch_state(false, &format!("{}out", &me[1..]));
+            self.dispatch_state(false);
         }
         let _ = writeln!(
             self.body,
             "  {me}dispatch = call i32 @tcir_dispatch(ptr %st, i32 {target})"
         );
         if private {
-            self.dispatch_state(true, &format!("{}in", &me[1..]));
+            self.dispatch_state(true);
         }
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(join);

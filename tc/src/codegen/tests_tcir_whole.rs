@@ -177,3 +177,44 @@ fn a_refused_compact_switch_stays_whole() {
         assert!(cg.try_ir(&part.funcs[0], &part, &state.blocks).is_err());
     }
 }
+
+/// tc --target wasm reaches the IR's text: the bound on nested calls, read before each call, is
+/// a plain load there. The text for native is the one for every target. A crate that wasn't
+/// translated for wasm doesn't build for it, and says which option it lacks.
+#[test]
+fn a_wasm_target_reads_shared_words_plainly() {
+    // call 0x1010; inc eax; call 0x1010; ret, and a ret there
+    let mut code = vec![0xe8, 0x0b, 0, 0, 0, 0x40, 0xe8, 0x05, 0, 0, 0, 0xc3];
+    code.resize(0x10, 0xcc);
+    code.push(0xc3);
+    let state = discover(&[(START, code)]);
+    let d = std::env::temp_dir().join(format!("tc-ir-target-{}", std::process::id()));
+    let text = |target| {
+        let mut cg = CodeGen::new(&state, false, true, false);
+        let part = cg.partition(Some(&all()), target, false, None);
+        let regions = part.funcs.iter();
+        let ir = super::tcir::Ir {
+            regions: regions
+                .map(|f| cg.try_ir(f, &part, &state.blocks).unwrap())
+                .collect(),
+            ..Default::default()
+        };
+        cg.finish_ir(d.to_str().unwrap(), &ir, &part, target)
+            .unwrap();
+        let refusals = cg
+            .buf
+            .matches("#[cfg(target_arch = \"wasm32\")]\ncompile_error!(")
+            .count();
+        let named = cg.buf.matches("with tc --target wasm\");\n").count();
+        let want = usize::from(target != Some(Target::Wasm));
+        assert_eq!((refusals, named), (want, want), "{target:?}: {}", cg.buf);
+        std::fs::read_to_string(d.join(format!("ir/t_{START:x}.ll"))).unwrap()
+    };
+    let (portable, native, wasm) = (text(None), text(NATIVE), text(Some(Target::Wasm)));
+    std::fs::remove_dir_all(&d).unwrap();
+    assert_eq!(portable, native);
+    let atomic = "load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4";
+    let plain = "load volatile i32, ptr @tcir_max_depth, align 4";
+    assert!(portable.contains(atomic), "{portable}");
+    assert_eq!(portable.replace(atomic, plain), wasm);
+}

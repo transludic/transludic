@@ -43,7 +43,12 @@ pub type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
 
 /// The function `body` assembles to at `pc`; `extra`: more block starts; `with`: the front
 /// end's settings.
-fn region_with(pc: u32, body: Body, extra: &[u32], with: impl FnOnce(Formed) -> Formed) -> Region {
+pub fn region_with(
+    pc: u32,
+    body: Body,
+    extra: &[u32],
+    with: impl FnOnce(Formed) -> Formed,
+) -> Region {
     let code = assemble(&b(body), pc, "facts");
     let blocks = blocks_of(&code, pc, extra);
     let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();

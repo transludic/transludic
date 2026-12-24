@@ -333,7 +333,7 @@ fn ir_patched_operands() {
 #[test]
 fn ir_x87_plain() {
     use super::func::{ir_depths, partition_selected, ret_depths};
-    use crate::{BlockType, llvm};
+    use crate::{BlockType, ir, llvm};
     use std::{collections::HashMap, fs, process::Command};
     if Command::new("clang").arg("--version").output().is_err() {
         eprintln!("x87 execution requires clang");
@@ -378,6 +378,7 @@ fn ir_x87_plain() {
         0x1100,
         &entries,
         |_| true,
+        |_| false,
         None,
     );
     let ret = ret_depths(&part, &state.blocks);
@@ -403,6 +404,13 @@ fn ir_x87_plain() {
     let mut cmd = Command::new("clang");
     cmd.current_dir(&dir)
         .args(["-O2", "-Wno-override-module", "-o", "run", "main.c"]);
+    for (name, kind) in [
+        ("RET", ir::EXIT_RET),
+        ("UNWIND", ir::EXIT_UNWIND),
+        ("GUARD", ir::EXIT_GUARD),
+    ] {
+        cmd.arg(format!("-D{name}=((uint64_t){kind}<<32)"));
+    }
     for r in &regions {
         let ll = llvm::module_tc_linked(r, &by_pc, &|_| None, &plan).0;
         assert_eq!(
@@ -447,7 +455,7 @@ uint32_t tcir_dispatch(Cpu *c,uint32_t pc) {
 uint64_t tcir_trap(Cpu *c,uint32_t pc) {
     assert(pc==0x1b02 && c->top==7 && c->st[7]==1);
     c->st[7]=12;
-    return 0x40000007bULL;
+    return RET|0x7b;
 }
 static Cpu run(Fn *f,int pc,int depth) {
     Cpu c={.top=8-depth,.cw=0x37f};
@@ -456,7 +464,7 @@ static Cpu run(Fn *f,int pc,int depth) {
     c.st[6]=5;
     mem.u[32]=123;
     uint64_t result=f(&c,&mem,pc);
-    assert(result==(unwind ? 0xd00009876ULL : 0x40000007bULL));
+    assert(result==(unwind ? UNWIND|0x9876 : RET|0x7b));
     return c;
 }
 int main(void) {
@@ -479,7 +487,7 @@ int main(void) {
     c=run(t_1b00,0x1b00,0);
     assert(c.top==7 && c.st[7]==12);
     c=(Cpu){.top=8,.cw=0x37f};
-    assert(t_1c00(&c,&mem,0x1c00)==0xb00001c02ULL);
+    assert(t_1c00(&c,&mem,0x1c00)==(GUARD|0x1c02));
     assert(c.top==7 && c.st[7]==1);
     mem.d[0]=-2.75;
     for(int mode=1;mode<=3;mode++) {

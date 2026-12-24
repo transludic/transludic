@@ -113,6 +113,9 @@
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// The words of the vector registers across calls.
+#[path = "facts_lanes.rs"]
+pub mod lanes;
 /// The calls' stack cleanups.
 #[path = "facts_pops.rs"]
 pub mod pops;

@@ -267,6 +267,10 @@ for package in $packages; do
         # that (web/wasm_frames.py; issue 3001), or the build fails here.
         python3 -I web/wasm_frames.py $out_dir/${file}/${file}_bg.wasm
     fi
+    # A loop that polls for stop requests must go on polling in a browser, which may move a plain
+    # load out of a loop that nothing can change memory in: such a loop in the module that will
+    # run fails the build here (web/wasm_requests.py).
+    python3 -I web/wasm_requests.py $out_dir/${file}/${file}_bg.wasm
     # No zero-fill of .bss (the guest memory) at startup: the page's memory is always new, so
     # already zero, and the fill made every guest page resident (web/wasm_bss.py).
     python3 -I web/wasm_bss.py $out_dir/${file}/${file}_bg.wasm

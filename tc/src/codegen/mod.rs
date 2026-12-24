@@ -76,6 +76,8 @@ mod tests_tcir_barrier;
 #[cfg(test)]
 mod tests_tcir_cache;
 #[cfg(test)]
+mod tests_tcir_extra_llc;
+#[cfg(test)]
 mod tests_tcir_femms;
 #[cfg(test)]
 mod tests_tcir_frame;
@@ -196,6 +198,11 @@ impl std::str::FromStr for Target {
         }
     }
 }
+
+/// tc --register-calls: on x86-64 and wasm a direct call between lowered functions passes the guest's
+/// registers in host registers (jit llvm_body.rs). Else every call has them in the CPU state.
+pub static REGISTER_CALLS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The target tc was given (`target` reads it).
 pub static TARGET: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
@@ -908,7 +915,14 @@ pub struct CodeGen<'a> {
     /// Which blocks stay enterable by address (kept.rs): set before any function is generated.
     kept: Option<kept::Kept>,
     /// The IR functions that store the flags they return with (callflags.rs); None: all.
-    returns_flags: Option<std::collections::BTreeSet<u32>>,
+    returns_flags: Option<callflags::Marks>,
+    /// IR in a Windows image: the functions a direct call hands flags (func::flag_modes'
+    /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
+    /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
+    ir_call_flags: Option<(
+        std::collections::HashSet<u32>,
+        std::collections::HashSet<u32>,
+    )>,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -1008,6 +1022,7 @@ impl<'a> CodeGen<'a> {
             cw_keeps: Default::default(),
             kept: None,
             returns_flags: None,
+            ir_call_flags: None,
             call_guards: if functions {
                 guards::load()
             } else {
@@ -1789,6 +1804,14 @@ regs.esp = {stack_pointer:#x};
                 Module::DOS(_) => Default::default(),
             };
             func::find_flag_readers(&part, blocks, &taken);
+        } else if ir_sel.is_some() && !self.module.is_dos() {
+            // Compiled code hands no flags through a pointer (callflags.rs' scan), so no
+            // address counts as taken.
+            if let flaglive::CallFlags::Readers { entry, ret } =
+                func::flag_modes(&part, blocks, &Default::default())
+            {
+                self.ir_call_flags = Some((entry, ret));
+            }
         }
         // Register masks (regmask.rs); TC_REGMASK=0 for full spills. Not combined with frame
         // lifting or --abi-trust, which have their own spill rules.
@@ -1903,15 +1926,22 @@ regs.esp = {stack_pointer:#x};
                 let slots = pops::slots(self.module, self.layout.map(|(l, _)| l));
                 let marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports, &slots)
                     .map_err(anyhow::Error::msg)?;
+                // A function that returns flags its callers read had them handed at its calls
+                // (front::Formed::need): both analyses must say so.
+                if let Some((entry, ret)) = &self.ir_call_flags {
+                    callflags::check_returners(&marks, entry, ret, &part, blocks)
+                        .map_err(anyhow::Error::msg)?;
+                }
                 log::info!(
-                    "tc IR: {} of {} functions return flags ({} ms)",
-                    marks.len(),
+                    "tc IR: {} of {} functions return flags, {} read them at entry ({} ms)",
+                    marks.returned.len(),
                     ir.regions.len(),
+                    marks.read.len(),
                     start.elapsed().as_millis()
                 );
                 self.returns_flags = Some(marks);
             }
-            self.finish_ir(outdir, &ir, &part)?;
+            self.finish_ir(outdir, &ir, &part, target())?;
             boundaries.push(self.buf.len());
             if tcir_facts::on() {
                 let slots = pops::slots(self.module, self.layout.map(|(l, _)| l));

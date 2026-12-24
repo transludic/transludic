@@ -24,12 +24,15 @@ use crate::ir::*;
 
 #[path = "llvm_indirect.rs"]
 mod indirect;
+pub use body::BodyFacts;
 pub use indirect::Indirect;
 
 #[path = "llvm_abi.rs"]
 mod abi;
 #[path = "llvm_args.rs"]
 mod args;
+#[path = "llvm_body.rs"]
+mod body;
 #[path = "llvm_check.rs"]
 pub(crate) mod check;
 #[path = "llvm_div.rs"]
@@ -49,68 +52,11 @@ mod recurrence;
 mod reduce;
 #[path = "llvm_scan.rs"]
 mod scan;
+#[path = "llvm_vec.rs"]
+mod vec_state;
 
 pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i64 @tcir_fist(i32, i32, double)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
-
-// LLVM may choose any NaN. Only a NaN result needs the x86 payload
-// rules (quiet the first NaN, else the second, else indefinite). Keep
-// the ordinary result in an FP register until its next use.
-const F32_RESULT: &str = r#"
-define internal i32 @tcir_result32(float %r, i32 %x, i32 %y) alwaysinline {
-  %ok = fcmp ord float %r, %r
-  br i1 %ok, label %normal, label %fix, !prof !5
-normal:
-  %bits = bitcast float %r to i32
-  ret i32 %bits
-fix:
-  %fixed = call i32 @tcir_nan32(i32 %x, i32 %y)
-  ret i32 %fixed
-}
-define internal i32 @tcir_nan32(i32 %x, i32 %y) noinline cold {
-  %ax = and i32 %x, 2147483647
-  %ay = and i32 %y, 2147483647
-  %nx = icmp ugt i32 %ax, 2139095040
-  %ny = icmp ugt i32 %ay, 2139095040
-  %qx = or i32 %x, 4194304
-  %qy = or i32 %y, 4194304
-  %dy = select i1 %ny, i32 %qy, i32 -4194304
-  %dx = select i1 %nx, i32 %qx, i32 %dy
-  ret i32 %dx
-}
-"#;
-
-// One check for all lanes. The cold path selects the corrected payload
-// only in lanes that actually produced NaN.
-const F32X4_RESULT: &str = r#"
-declare i1 @llvm.vector.reduce.or.v4i1(<4 x i1>)
-define internal <4 x i32> @tcir_result4(<4 x float> %r, <4 x i32> %x, <4 x i32> %y) alwaysinline {
-  %bits = bitcast <4 x float> %r to <4 x i32>
-  %nan = fcmp uno <4 x float> %r, %r
-  %any = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> %nan)
-  %ok = xor i1 %any, true
-  br i1 %ok, label %normal, label %fix, !prof !5
-normal:
-  ret <4 x i32> %bits
-fix:
-  %fixed = call <4 x i32> @tcir_nan4(<4 x i32> %bits, <4 x i32> %x, <4 x i32> %y)
-  ret <4 x i32> %fixed
-}
-define internal <4 x i32> @tcir_nan4(<4 x i32> %r, <4 x i32> %x, <4 x i32> %y) noinline cold {
-  %ax = and <4 x i32> %x, splat (i32 2147483647)
-  %ay = and <4 x i32> %y, splat (i32 2147483647)
-  %ar = and <4 x i32> %r, splat (i32 2147483647)
-  %nx = icmp ugt <4 x i32> %ax, splat (i32 2139095040)
-  %ny = icmp ugt <4 x i32> %ay, splat (i32 2139095040)
-  %nr = icmp ugt <4 x i32> %ar, splat (i32 2139095040)
-  %qx = or <4 x i32> %x, splat (i32 4194304)
-  %qy = or <4 x i32> %y, splat (i32 4194304)
-  %dy = select <4 x i1> %ny, <4 x i32> %qy, <4 x i32> splat (i32 -4194304)
-  %dx = select <4 x i1> %nx, <4 x i32> %qx, <4 x i32> %dy
-  %out = select <4 x i1> %nr, <4 x i32> %dx, <4 x i32> %r
-  ret <4 x i32> %out
-}
-"#;
 
 /// A whole module: HEADER, the regions, FOOTER.
 pub fn module(regions: &[&Region]) -> String {
@@ -295,6 +241,21 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
     }
 }
 
+/// How a guest address `r + c`, c a small constant, reaches the host
+/// (ranges::guest_ptr). The guest computes it modulo 2^32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Addresses {
+    /// `%mem + zext(r + c mod 2^32)`: exact for every r and c.
+    #[default]
+    Wrapping,
+    /// `%mem + zext(r) + c`. The same address unless `r + c` leaves the
+    /// 32-bit range, where this one reaches the runtime's reserve before
+    /// or after the guest's 4 GiB.
+    Flat,
+    /// Flat, after comparing it with Wrapping: a difference traps.
+    Checked,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
@@ -315,9 +276,67 @@ struct Links<'a> {
     returns_flags: Option<&'a std::collections::BTreeSet<u32>>,
     /// Only a linked tc translation can call another LLVM definition.
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
+    /// Registers travel in host registers between the functions (llvm_body.rs), as calls are
+    /// made on this target; None: in the state.
+    row: Option<&'static crate::calls::Row>,
+    /// The functions that read the flags they are entered with; None: every one may.
+    reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    /// The body for the middle takes the function's start too.
+    mid_start: bool,
+    facts: Option<&'a BodyFacts>,
+    addresses: Addresses,
+    /// The text is for wasm alone (`Indirect::wasm`).
+    wasm: bool,
+}
+
+/// A word of the runtime that compiled code reads and another thread may write. Nothing else is
+/// synchronized by any of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shared {
+    /// `tcir_max_depth`: the bound on nested calls, 0 while an interrupt is requested. Read
+    /// before a call, which keeps the read in a loop. Where the callee was inlined, and neither
+    /// it nor the loop stores or calls, the read may happen once for the loop: the interrupt
+    /// then waits for the loop's end. It has one: a loop that waits for memory to change has a
+    /// call of its own (Op::Spin, Op::Barrier).
+    MaxDepth,
+    /// `tcir_safepoint_requests`: threads asked to stop at their next loop head (Op::Barrier).
+    /// The one word a loop must read again each time round: a loop only another thread ends
+    /// would never see the request. The barrier's call of `tcir_safepoint` is in the loop and
+    /// may write anything, so no compiler can move the read out. A built module is checked for
+    /// it (web/wasm_requests.py).
+    Requests,
+    /// `tcir_parallel`: guest threads run in parallel. Set before guest code starts and fixed
+    /// from then on (runtime interrupt.rs ATOMIC_LOCKED), and no loop waits for it to change: a
+    /// read before the loop is as good as one in it.
+    Parallel,
+}
+
+/// The load of a shared word: its instruction, up to the metadata.
+///
+/// Relaxed atomic in general. For wasm a plain load, which reads an aligned word whole there
+/// too: wasm has no relaxed atomic, and Safari compiles its (sequentially consistent) atomic
+/// load as an atomic add of 0, some 20 times the price. Volatile, so that LLVM keeps the load
+/// where it is written. That binds LLVM only: Safari's optimising compiler moves a plain load
+/// out of a loop that neither stores nor calls, so each word says above why that does no harm
+/// or can't happen.
+pub(crate) fn shared_load(word: Shared, wasm: bool) -> &'static str {
+    match (word, wasm) {
+        (Shared::MaxDepth, false) => {
+            "load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4"
+        }
+        (Shared::MaxDepth, true) => "load volatile i32, ptr @tcir_max_depth, align 4",
+        (Shared::Requests, false) => {
+            "load atomic i32, ptr @tcir_safepoint_requests monotonic, align 4"
+        }
+        (Shared::Requests, true) => "load volatile i32, ptr @tcir_safepoint_requests, align 4",
+        (Shared::Parallel, false) => "load atomic i8, ptr @tcir_parallel monotonic, align 1",
+        (Shared::Parallel, true) => "load volatile i8, ptr @tcir_parallel, align 1",
+    }
 }
 
 struct Lx<'a> {
+    /// The text is for wasm alone (`Indirect::wasm`).
+    wasm: bool,
     depths: Option<&'a HashMap<u32, usize>>,
     depth: Option<usize>,
     bad_depth: bool,
@@ -344,6 +363,10 @@ struct Lx<'a> {
     private_regs: bool,
     can_forward: bool,
     forward_callbacks: bool,
+    /// The form of a guest address with a small constant, and the block's
+    /// addresses that keep the wrapping one.
+    addresses: Addresses,
+    apart: ranges::Apart,
     native_sse: bool,
     /// Short integer leaves often spend more code on flags than on the result.
     integer_leaf: bool,
@@ -367,6 +390,13 @@ struct Lx<'a> {
     carry_returns: &'a [u32],
     /// Something may read the flags this function returns with.
     returns_flags: bool,
+    /// As in `Links`.
+    row: Option<&'static crate::calls::Row>,
+    reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    flag_returns: Option<&'a std::collections::BTreeSet<u32>>,
+    /// This is the body for the middle: %esp isn't what it was at the function's start.
+    mid: bool,
+    facts: Option<&'a BodyFacts>,
     guarded_return: bool,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
@@ -396,6 +426,10 @@ struct Lx<'a> {
     decls: Vec<String>,
     /// tc: the vector and x87 state the function uses (`vec_mask`).
     vmask: u32,
+    /// Where xmm and mm registers are copied from and to the runtime CPU.
+    vec: Option<&'a vec_state::Flow>,
+    /// The operation being emitted.
+    at: usize,
     /// SSA definitions in the fast copy get a suffix. Live-outs regain their usual
     /// names at the join with the outlined copy.
     fast: std::ops::Range<usize>,
@@ -433,6 +467,11 @@ fn indefinite_use(ops: &[Op], index: usize, x: V) -> Option<usize> {
 }
 
 impl Lx<'_> {
+    /// `shared_load` for this module's target.
+    fn shared_load(&self, word: Shared) -> &'static str {
+        shared_load(word, self.wasm)
+    }
+
     fn val(&self, v: V) -> String {
         self.val_at(self.bi, v)
     }
@@ -543,9 +582,6 @@ impl Lx<'_> {
         if self.private_regs && off <= S_FLAGS {
             return ("%leaf_regs", off);
         }
-        if self.vmask & TC_DIRECT_XMM != 0 && (S_XMM..S_MM).contains(&off) {
-            return ("%xmmb", off - S_XMM);
-        }
         match self.tc {
             Some(_) => tc_base(off),
             None => ("%st", off),
@@ -584,11 +620,11 @@ impl Lx<'_> {
         );
     }
 
-    /// Push the double whose bits are `w` (ir::X87): nothing at top 0.
+    /// Push the double `w` (ir::X87): nothing at top 0.
     fn x87_push(&mut self, w: &str, me: &str) {
         if let Some(d) = self.depth {
             self.bad_depth |= d >= 8;
-            let _ = writeln!(self.body, "  store i64 {w}, ptr %f{d}, align 8");
+            let _ = writeln!(self.body, "  store double {w}, ptr %f{d}, align 8");
             self.depth = Some(d + 1);
             return;
         }
@@ -596,7 +632,7 @@ impl Lx<'_> {
         let (base, bias) = self.sbase(S_ST);
         let _ = writeln!(
             self.body,
-            "  {me}n0 = icmp eq i32 {top}, 0\n  {me}d = sub i32 {top}, 1\n  {me}t = select i1 {me}n0, i32 0, i32 {me}d\n  {me}x = zext i32 {me}t to i64\n  {me}y = shl i64 {me}x, 3\n  {me}z = add i64 {me}y, {bias}\n  {me}p = getelementptr inbounds i8, ptr {base}, i64 {me}z\n  {me}old = load i64, ptr {me}p, align 8\n  {me}w = select i1 {me}n0, i64 {me}old, i64 {w}\n  store i64 {me}w, ptr {me}p, align 8"
+            "  {me}n0 = icmp eq i32 {top}, 0\n  {me}d = sub i32 {top}, 1\n  {me}t = select i1 {me}n0, i32 0, i32 {me}d\n  {me}x = zext i32 {me}t to i64\n  {me}y = shl i64 {me}x, 3\n  {me}z = add i64 {me}y, {bias}\n  {me}p = getelementptr inbounds i8, ptr {base}, i64 {me}z\n  {me}old = load double, ptr {me}p, align 8\n  {me}w = select i1 {me}n0, double {me}old, double {w}\n  store double {me}w, ptr {me}p, align 8"
         );
         let t = format!("{me}t");
         self.store_state(S_FTOP, &t);
@@ -748,10 +784,11 @@ impl Lx<'_> {
         self.widen32_nan(v, me, 0x7ff8_0000_0000_0000);
     }
 
+    /// The single whose bits are `v`, widened: the double `{me}e`.
     fn extend32(&mut self, v: &str, me: &str) {
         let _ = writeln!(
             self.body,
-            "  {me}f = bitcast i32 {v} to float\n  {me}e = fpext float {me}f to double\n  {me}w = bitcast double {me}e to i64"
+            "  {me}f = bitcast i32 {v} to float\n  {me}e = fpext float {me}f to double"
         );
     }
 
@@ -763,48 +800,46 @@ impl Lx<'_> {
         );
     }
 
-    /// The double (bits) X87::Arith's or X87::Com's source operand holds, as `{me}y`: st(k), a
-    /// single widened (`widen32`), or a double's halves joined.
-    fn x87_src(&mut self, src: FSrc, me: &str) {
+    /// The double X87::Arith's or X87::Com's source operand holds, by its name: st(k), a single
+    /// widened, a double in memory or a double's halves joined.
+    fn x87_src(&mut self, src: FSrc, me: &str) -> String {
         match src {
             FSrc::St(k) => {
                 let q = format!("{me}q");
                 self.st_ptr(k, &q);
-                let _ = writeln!(self.body, "  {me}y = load i64, ptr {q}, align 8");
+                let _ = writeln!(self.body, "  {me}y = load double, ptr {q}, align 8");
             }
             FSrc::F32(v) => {
                 let v = self.val(v);
                 self.extend32(&v, &format!("{me}c"));
-                let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
+                return format!("{me}ce");
             }
             FSrc::Mem64(a) => {
                 let p = self.guest_ptr(a, me, true);
-                let _ = writeln!(self.body, "  {me}y = load i64, ptr {p}, align 1, !tbaa !4");
-            }
-            FSrc::F64(lo, hi) => {
-                let (lo, hi) = (self.val(lo), self.val(hi));
                 let _ = writeln!(
                     self.body,
-                    "  {me}yh = zext i32 {hi} to i64\n  {me}yh2 = shl i64 {me}yh, 32\n  {me}yl = zext i32 {lo} to i64\n  {me}y = or i64 {me}yh2, {me}yl"
+                    "  {me}y = load double, ptr {p}, align 1, !tbaa !4"
                 );
+            }
+            FSrc::F64(lo, hi) => {
+                self.join64(lo, hi, me);
+                let _ = writeln!(self.body, "  {me}y = bitcast i64 {me}yw to double");
             }
             FSrc::I32(v) => {
                 let v = self.val(v);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}yi = sitofp i32 {v} to double\n  {me}y = bitcast double {me}yi to i64"
-                );
+                let _ = writeln!(self.body, "  {me}y = sitofp i32 {v} to double");
             }
         }
+        format!("{me}y")
     }
 
-    fn xmm_alignment(&self) -> u32 {
-        // Match the word alignment of vec_copy on all supported targets.
-        if self.vmask & TC_DIRECT_XMM != 0 {
-            4
-        } else {
-            8
-        }
+    /// The double whose halves are `lo` and `hi`, as the bits `{me}yw`.
+    fn join64(&mut self, lo: V, hi: V, me: &str) {
+        let (lo, hi) = (self.val(lo), self.val(hi));
+        let _ = writeln!(
+            self.body,
+            "  {me}yh = zext i32 {hi} to i64\n  {me}yh2 = shl i64 {me}yh, 32\n  {me}yl = zext i32 {lo} to i64\n  {me}yw = or i64 {me}yh2, {me}yl"
+        );
     }
 
     /// An Sd op's source double (bits) as `{me}y`.
@@ -813,13 +848,15 @@ impl Lx<'_> {
         match src {
             SdSrc::Xmm(k) => {
                 let (base, off) = self.sbase(xmm_off(k, lane));
-                let align = self.xmm_alignment();
                 let _ = writeln!(
                     self.body,
-                    "  {me}yp = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}y = load i64, ptr {me}yp, align {align}"
+                    "  {me}yp = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}y = load i64, ptr {me}yp, align 8"
                 );
             }
-            SdSrc::Mem(lo, hi) => self.x87_src(FSrc::F64(lo, hi), me),
+            SdSrc::Mem(lo, hi) => {
+                self.join64(lo, hi, me);
+                let _ = writeln!(self.body, "  {me}y = or i64 {me}yw, 0");
+            }
             SdSrc::I32(v) => {
                 let v = self.val(v);
                 let _ = writeln!(
@@ -830,26 +867,21 @@ impl Lx<'_> {
             // irsimd: cvtss2sd, cvtps2pd.
             SdSrc::F32(v) => {
                 let v = self.val(v);
-                self.widen32(&v, &format!("{me}c"));
-                let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
+                let _ = writeln!(
+                    self.body,
+                    "  {me}cf = bitcast i32 {v} to float\n  {me}ce = fpext float {me}cf to double\n  {me}y = bitcast double {me}ce to i64"
+                );
             }
         }
     }
 
     /// Scalar double operations on the XMM registers selected by `sbase`.
     fn sd(&mut self, x: &Sd, me: &str) {
-        let (abs, inf, qb, dn) = (
-            i64::MAX,
-            0x7ff0_0000_0000_0000i64,
-            1i64 << 51,
-            0xfff8_0000_0000_0000u64 as i64,
-        );
-        let align = self.xmm_alignment();
         let load_d = |s: &mut Self, d: u32, lane: u32| {
             let (base, off) = s.sbase(xmm_off(d, lane));
             let _ = writeln!(
                 s.body,
-                "  {me}p = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}x = load i64, ptr {me}p, align {align}\n  {me}xf = bitcast i64 {me}x to double"
+                "  {me}p = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}x = load i64, ptr {me}p, align 8\n  {me}xf = bitcast i64 {me}x to double"
             );
         };
         match *x {
@@ -868,27 +900,29 @@ impl Lx<'_> {
                         };
                         let _ = writeln!(
                             self.body,
-                            "  {me}rf = {ins} double {me}xf, {me}yd\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}am = and i64 {me}x, {abs}\n  {me}an = icmp ugt i64 {me}am, {inf}\n  {me}bm = and i64 {me}y, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}aq = or i64 {me}x, {qb}\n  {me}bq = or i64 {me}y, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}s2 = select i1 {me}an, i64 {me}aq, i64 {me}s1\n  {me}r = select i1 {me}rn, i64 {me}s2, i64 {me}r0"
+                            "  {me}rf = {ins} double {me}xf, {me}yd\n  {me}r = bitcast double {me}rf to i64"
                         );
                     }
+                    // A select of the doubles, not of their bits: the form that is one minsd or
+                    // maxsd where the target has x86's (the source for a NaN or two zeros).
                     SdOp::Min | SdOp::Max => {
                         let c = if op == SdOp::Min { "olt" } else { "ogt" };
                         let _ = writeln!(
                             self.body,
-                            "  {me}c = fcmp {c} double {me}xf, {me}yd\n  {me}r = select i1 {me}c, i64 {me}x, i64 {me}y"
+                            "  {me}c = fcmp {c} double {me}xf, {me}yd\n  {me}rf = select i1 {me}c, double {me}xf, double {me}yd\n  {me}r = bitcast double {me}rf to i64"
                         );
                     }
                     SdOp::Sqrt => {
                         let _ = writeln!(
                             self.body,
-                            "  {me}rf = call double @llvm.sqrt.f64(double {me}yd)\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}bm = and i64 {me}y, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}bq = or i64 {me}y, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}r = select i1 {me}rn, i64 {me}s1, i64 {me}r0"
+                            "  {me}rf = call double @llvm.sqrt.f64(double {me}yd)\n  {me}r = bitcast double {me}rf to i64"
                         );
                     }
                     SdOp::Mov => {
                         let _ = writeln!(self.body, "  {me}r = or i64 {me}y, 0");
                     }
                 }
-                let _ = writeln!(self.body, "  store i64 {me}r, ptr {me}p, align {align}");
+                let _ = writeln!(self.body, "  store i64 {me}r, ptr {me}p, align 8");
             }
             Sd::Cmp(d, src) => {
                 load_d(self, d, 0);
@@ -898,23 +932,47 @@ impl Lx<'_> {
                     "  {me}yd = bitcast i64 {me}y to double\n  {me}un = fcmp uno double {me}xf, {me}yd\n  {me}lt = fcmp olt double {me}xf, {me}yd\n  {me}eq = fcmp oeq double {me}xf, {me}yd\n  {me}c0 = select i1 {me}eq, i32 64, i32 0\n  {me}c1 = select i1 {me}lt, i32 1, i32 {me}c0\n  {me} = select i1 {me}un, i32 69, i32 {me}c1"
                 );
             }
+            // cvttsd2si, cvtsd2si and a lane of cvt(t)pd2dq. On x86-64 the instruction itself:
+            // the host's MXCSR is never changed, so the second rounds to nearest even, and
+            // both give the integer indefinite for a NaN or a value out of range. Elsewhere a
+            // saturating conversion, with the indefinite for what x86 calls invalid and
+            // saturation doesn't already turn into it: a NaN (0 saturated) and a rounded
+            // value of 2^31 or more (0x7fffffff saturated). Below -2^31 both give 0x80000000.
             Sd::ToI32(src, round) => {
                 self.sd_src(src, me, 0);
-                let f = if round { "roundeven" } else { "trunc" };
-                let (lo, hi) = ((-2147483648.0f64).to_bits(), 2147483648.0f64.to_bits());
-                let _ = writeln!(
-                    self.body,
-                    "  {me}yd = bitcast i64 {me}y to double\n  {me}r = call double @llvm.{f}.f64(double {me}yd)\n  {me}ge = fcmp oge double {me}r, 0x{lo:016X}\n  {me}lt = fcmp olt double {me}r, 0x{hi:016X}\n  {me}in = and i1 {me}ge, {me}lt\n  {me}k = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)\n  {me} = select i1 {me}in, i32 {me}k, i32 {}",
-                    i32::MIN
-                );
+                let _ = writeln!(self.body, "  {me}yd = bitcast i64 {me}y to double");
+                if self.native_sse {
+                    let t = if round { "" } else { "t" };
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}w = insertelement <2 x double> zeroinitializer, double {me}yd, i32 0\n  {me} = call i32 @llvm.x86.sse2.cvt{t}sd2si(<2 x double> {me}w)"
+                    );
+                } else {
+                    // Truncation doesn't move a value across 2^31, so the unrounded one is
+                    // compared; the saturating conversion truncates by itself.
+                    let r = if round {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}r = call double @llvm.roundeven.f64(double {me}yd)"
+                        );
+                        format!("{me}r")
+                    } else {
+                        format!("{me}yd")
+                    };
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}lt = fcmp olt double {r}, 0x{:016X}\n  {me}k = call i32 @llvm.fptosi.sat.i32.f64(double {r})\n  {me} = select i1 {me}lt, i32 {me}k, i32 {}",
+                        2147483648.0f64.to_bits(),
+                        i32::MIN
+                    );
+                }
             }
-            // irsimd: fptrunc, or for a NaN quiet(y) narrowed (sign, 0x7fc00000, the payload's
-            // bits 29-50).
+            // irsimd: cvtsd2ss, cvtpd2ps.
             Sd::ToF32(src) => {
                 self.sd_src(src, me, 0);
                 let _ = writeln!(
                     self.body,
-                    "  {me}yd = bitcast i64 {me}y to double\n  {me}f = fptrunc double {me}yd to float\n  {me}b = bitcast float {me}f to i32\n  {me}m = and i64 {me}y, {abs}\n  {me}nan = icmp ugt i64 {me}m, {inf}\n  {me}s = lshr i64 {me}y, 32\n  {me}s1 = trunc i64 {me}s to i32\n  {me}s2 = and i32 {me}s1, -2147483648\n  {me}pl = lshr i64 {me}y, 29\n  {me}p1 = trunc i64 {me}pl to i32\n  {me}p2 = and i32 {me}p1, 4194303\n  {me}q0 = or i32 {me}s2, 2143289344\n  {me}q = or i32 {me}q0, {me}p2\n  {me} = select i1 {me}nan, i32 {me}q, i32 {me}b"
+                    "  {me}yd = bitcast i64 {me}y to double\n  {me}f = fptrunc double {me}yd to float\n  {me} = bitcast float {me}f to i32"
                 );
             }
         }
@@ -940,8 +998,7 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "  store double {me}d, ptr %f{d}, align 8");
                         self.depth = Some(d + 1);
                     } else {
-                        let _ = writeln!(self.body, "  {me}w = bitcast double {me}d to i64");
-                        self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                        self.x87_push(&format!("{me}d"), &format!("{me}_"));
                     }
                 } else {
                     let _ = writeln!(
@@ -953,19 +1010,16 @@ impl Lx<'_> {
             X87::PushF32(v) => {
                 let v = self.val(v);
                 self.extend32(&v, me);
-                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                self.x87_push(&format!("{me}e"), &format!("{me}_"));
             }
             X87::PushF64(lo, hi) => {
-                let (lo, hi) = (self.val(lo), self.val(hi));
-                let _ = writeln!(
-                    self.body,
-                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}w = or i64 {me}h2, {me}l"
-                );
+                self.join64(lo, hi, me);
+                let _ = writeln!(self.body, "  {me}w = bitcast i64 {me}yw to double");
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
             X87::PushSt(k) => {
                 self.st_ptr(k, &format!("{me}p"));
-                let _ = writeln!(self.body, "  {me}w = load i64, ptr {me}p, align 8");
+                let _ = writeln!(self.body, "  {me}w = load double, ptr {me}p, align 8");
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
             X87::SetSt(k) => {
@@ -973,7 +1027,7 @@ impl Lx<'_> {
                 self.st_ptr(k, &format!("{me}d"));
                 let _ = writeln!(
                     self.body,
-                    "  {me}w = load i64, ptr {me}s, align 8\n  store i64 {me}w, ptr {me}d, align 8"
+                    "  {me}w = load double, ptr {me}s, align 8\n  store double {me}w, ptr {me}d, align 8"
                 );
             }
             X87::Patan => {
@@ -1023,7 +1077,7 @@ impl Lx<'_> {
                 }
                 let _ = writeln!(
                     self.body,
-                    "  {me}x = load i64, ptr {me}p, align 8\n  {me}e = icmp eq i32 {top}, 8\n  {me}sg = lshr i64 {me}x, 63\n  {me}s1 = trunc i64 {me}sg to i32\n  {me}s = shl i32 {me}s1, 9\n  {me}a = and i64 {me}x, {abs}\n  {me}z = icmp eq i64 {me}a, 0\n  {me}fin = icmp ult i64 {me}a, {inf}\n  {me}inf = icmp eq i64 {me}a, {inf}\n  {me}k3 = select i1 {me}inf, i32 1280, i32 256\n  {me}k2 = select i1 {me}fin, i32 1024, i32 {me}k3\n  {me}k1 = select i1 {me}z, i32 16384, i32 {me}k2\n  {me}k = select i1 {me}e, i32 16640, i32 {me}k1\n  {me} = or i32 {me}k, {me}s"
+                    "  {me}xd = load double, ptr {me}p, align 8\n  {me}x = bitcast double {me}xd to i64\n  {me}e = icmp eq i32 {top}, 8\n  {me}sg = lshr i64 {me}x, 63\n  {me}s1 = trunc i64 {me}sg to i32\n  {me}s = shl i32 {me}s1, 9\n  {me}a = and i64 {me}x, {abs}\n  {me}z = icmp eq i64 {me}a, 0\n  {me}fin = icmp ult i64 {me}a, {inf}\n  {me}inf = icmp eq i64 {me}a, {inf}\n  {me}k3 = select i1 {me}inf, i32 1280, i32 256\n  {me}k2 = select i1 {me}fin, i32 1024, i32 {me}k3\n  {me}k1 = select i1 {me}z, i32 16384, i32 {me}k2\n  {me}k = select i1 {me}e, i32 16640, i32 {me}k1\n  {me} = or i32 {me}k, {me}s"
                 );
             }
             // irsimd: fcomi, fucomi (ir::X87::Comi): st(0) against st(i), as Sd::Cmp's bits.
@@ -1044,7 +1098,7 @@ impl Lx<'_> {
                 self.st_ptr(k, &pk);
                 let _ = writeln!(
                     self.body,
-                    "  {me}x = load i64, ptr {p0}, align 8\n  {me}y = load i64, ptr {pk}, align 8\n  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, i64 {me}y, i64 {me}x\n  store i64 {me}r, ptr {p0}, align 8"
+                    "  {me}x = load double, ptr {p0}, align 8\n  {me}y = load double, ptr {pk}, align 8\n  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, double {me}y, double {me}x\n  store double {me}r, ptr {p0}, align 8"
                 );
             }
             // irsimd: fprem, fprem1 (ir::X87::Prem): runtime fpu.rs FPU::remainder through its
@@ -1093,16 +1147,13 @@ impl Lx<'_> {
                 let sh = if *x == X87::St0Hi { 32 } else { 0 };
                 let _ = writeln!(
                     self.body,
-                    "  {me}w = load i64, ptr {me}p, align 8\n  {me}h = lshr i64 {me}w, {sh}\n  {me} = trunc i64 {me}h to i32"
+                    "  {me}d = load double, ptr {me}p, align 8\n  {me}w = bitcast double {me}d to i64\n  {me}h = lshr i64 {me}w, {sh}\n  {me} = trunc i64 {me}h to i32"
                 );
             }
             X87::PushI32(v) => {
                 let v = self.val(v);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}d = sitofp i32 {v} to double\n  {me}w = bitcast double {me}d to i64"
-                );
-                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                let _ = writeln!(self.body, "  {me}d = sitofp i32 {v} to double");
+                self.x87_push(&format!("{me}d"), &format!("{me}_"));
             }
             X87::PushF80(lo, hi, se) => {
                 // f80_to_f64: exponent 0x7fff is inf (mantissa << 1 == 0) or the default NaN; a
@@ -1152,7 +1203,8 @@ impl Lx<'_> {
   {me}is = select i1 {me}neg, i64 -4503599627370496, i64 9218868437227405312
   {me}iv = select i1 {me}inf, i64 {me}is, i64 9221120237041090560
   {me}top = icmp eq i32 {me}ex, 32767
-  {me}w = select i1 {me}top, i64 {me}iv, i64 {me}vz"
+  {me}wi = select i1 {me}top, i64 {me}iv, i64 {me}vz
+  {me}w = bitcast i64 {me}wi to double"
                 );
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
@@ -1160,16 +1212,16 @@ impl Lx<'_> {
                 let (lo, hi) = (self.val(lo), self.val(hi));
                 let _ = writeln!(
                     self.body,
-                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}i = or i64 {me}h2, {me}l\n  {me}d = sitofp i64 {me}i to double\n  {me}w = bitcast double {me}d to i64"
+                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}i = or i64 {me}h2, {me}l\n  {me}d = sitofp i64 {me}i to double"
                 );
-                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                self.x87_push(&format!("{me}d"), &format!("{me}_"));
             }
             X87::Xch(k) => {
                 self.st_ptr(0, &format!("{me}a"));
                 self.st_ptr(k, &format!("{me}b"));
                 let _ = writeln!(
                     self.body,
-                    "  {me}x = load i64, ptr {me}a, align 8\n  {me}y = load i64, ptr {me}b, align 8\n  store i64 {me}x, ptr {me}b, align 8\n  store i64 {me}y, ptr {me}a, align 8"
+                    "  {me}x = load double, ptr {me}a, align 8\n  {me}y = load double, ptr {me}b, align 8\n  store double {me}x, ptr {me}b, align 8\n  store double {me}y, ptr {me}a, align 8"
                 );
             }
             X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
@@ -1180,12 +1232,13 @@ impl Lx<'_> {
                 // fsubr/fdivr), r = a op b.
                 let p = format!("{me}p");
                 self.st_ptr(d, &p);
-                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
-                self.x87_src(src, me);
+                let _ = writeln!(self.body, "  {me}x = load double, ptr {p}, align 8");
+                let y = self.x87_src(src, me);
+                let x = format!("{me}x");
                 let (a, b) = if matches!(op, FOp::SubR | FOp::DivR) {
-                    (format!("{me}y"), format!("{me}x"))
+                    (y, x)
                 } else {
-                    (format!("{me}x"), format!("{me}y"))
+                    (x, y)
                 };
                 let ins = match op {
                     FOp::Add => "fadd",
@@ -1193,12 +1246,8 @@ impl Lx<'_> {
                     FOp::Mul => "fmul",
                     FOp::Div | FOp::DivR => "fdiv",
                 };
-                let _ = writeln!(
-                    self.body,
-                    "  {me}af = bitcast i64 {a} to double\n  {me}bf = bitcast i64 {b} to double"
-                );
                 if self.rc == Some(0) {
-                    let _ = writeln!(self.body, "  {me}rf = {ins} double {me}af, {me}bf");
+                    let _ = writeln!(self.body, "  {me}rf = {ins} double {a}, {b}");
                 } else {
                     let op = match op {
                         FOp::Add => TC_X87_ADD,
@@ -1206,28 +1255,25 @@ impl Lx<'_> {
                         FOp::Mul => TC_X87_MUL,
                         FOp::Div | FOp::DivR => TC_X87_DIV,
                     };
-                    self.helper(
-                        &format!("{me}rf"),
-                        op,
-                        &format!("{me}af"),
-                        &format!("{me}bf"),
-                    );
+                    self.helper(&format!("{me}rf"), op, &a, &b);
                 }
                 let _ = writeln!(self.body, "  store double {me}rf, ptr {p}, align 8");
             }
             X87::Un(op) => {
                 let p = format!("{me}p");
                 self.st_ptr(0, &p);
-                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
+                let _ = writeln!(self.body, "  {me}xf = load double, ptr {p}, align 8");
                 match op {
                     FUn::Chs => {
-                        let _ = writeln!(self.body, "  {me}r = xor i64 {me}x, {}", i64::MIN);
+                        let _ = writeln!(self.body, "  {me}rf = fneg double {me}xf");
                     }
                     FUn::Abs => {
-                        let _ = writeln!(self.body, "  {me}r = and i64 {me}x, {}", i64::MAX);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}rf = call double @llvm.fabs.f64(double {me}xf)"
+                        );
                     }
                     FUn::Sqrt | FUn::Round => {
-                        let _ = writeln!(self.body, "  {me}xf = bitcast i64 {me}x to double");
                         let sqrt = matches!(op, FUn::Sqrt);
                         let (dst, src) = (format!("{me}rf"), format!("{me}xf"));
                         if sqrt && self.rc != Some(0) {
@@ -1241,28 +1287,24 @@ impl Lx<'_> {
                                 );
                             });
                         }
-                        let _ = writeln!(self.body, "  {me}r = bitcast double {me}rf to i64");
                     }
                     FUn::Sin | FUn::Cos | FUn::Tan => {
                         let f = trig_function(op);
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}xf = bitcast i64 {me}x to double\n  {me}rf = call double @{f}(double {me}xf)\n  {me}r = bitcast double {me}rf to i64"
-                        );
+                        let _ = writeln!(self.body, "  {me}rf = call double @{f}(double {me}xf)");
                     }
                 }
-                let _ = writeln!(self.body, "  store i64 {me}r, ptr {p}, align 8");
+                let _ = writeln!(self.body, "  store double {me}rf, ptr {p}, align 8");
             }
             X87::Com(src) => {
                 // x = st(0), y = the source; st(0) < y ? C0 : == ? C3 : > ? 0 : C3|C2|C0
                 // (unordered; runtime fpu.rs FPU::compared).
                 let p = format!("{me}p");
                 self.st_ptr(0, &p);
-                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
-                self.x87_src(src, me);
+                let _ = writeln!(self.body, "  {me}af = load double, ptr {p}, align 8");
+                let b = self.x87_src(src, me);
                 let _ = writeln!(
                     self.body,
-                    "  {me}af = bitcast i64 {me}x to double\n  {me}bf = bitcast i64 {me}y to double\n  {me}lt = fcmp olt double {me}af, {me}bf\n  {me}eq = fcmp oeq double {me}af, {me}bf\n  {me}gt = fcmp ogt double {me}af, {me}bf\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
+                    "  {me}lt = fcmp olt double {me}af, {b}\n  {me}eq = fcmp oeq double {me}af, {b}\n  {me}gt = fcmp ogt double {me}af, {b}\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
                 );
             }
         }
@@ -1325,6 +1367,9 @@ impl Lx<'_> {
     }
 
     fn exit(&mut self, x: &Exit) {
+        if self.row.is_some() {
+            return self.exit_body(x);
+        }
         if let Some(plan) = self.self_loop {
             plan.resume(self, x);
         }
@@ -1382,7 +1427,7 @@ impl Lx<'_> {
             let pc = self.val(x.pc);
             let tag = self.fresh("vo");
             self.spill_fpu(&tag);
-            vec_copy(&mut self.body, self.vmask, false, &tag);
+            self.vec_out();
             if x.kind == EXIT_TRAP {
                 // The interpreter's step in place (runtime tcir_trap): its report and panic,
                 // or the exit to take after the instruction it ran.
@@ -1415,7 +1460,9 @@ impl Lx<'_> {
         {
             // Seed both PHIs. Leaving the first word undefined lets the
             // previous outer iteration's value stay live across the reset.
-            self.body += "  %exchange_mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+            let load = self.shared_load(Shared::Parallel);
+            let _ = writeln!(self.body, "  %exchange_mode = {load}");
+            self.body += "\
   %exchange_serial = icmp eq i8 %exchange_mode, 0
   store i32 0, ptr %exchange_slot, align 4
   store i1 false, ptr %exchange_valid, align 1\n";
@@ -1464,6 +1511,7 @@ impl Lx<'_> {
         } else {
             ""
         };
+        self.vec_edge(to as usize);
         let _ = writeln!(self.body, "  br label %b{to}{hint}");
         self.incoming
             .entry(to as usize)
@@ -1585,9 +1633,11 @@ impl Lx<'_> {
         self.body.push_str("  ], !tc.bounded.switch !{}\n");
         for (i, _, target) in cases {
             self.label(format!("b{}_case{i}", self.bi));
+            self.at = i;
             self.target(target);
         }
         self.label(unknown);
+        self.at = ops.len();
         self.target(default);
         Some(())
     }
@@ -1617,6 +1667,8 @@ impl Lx<'_> {
         let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
         for v in range {
             let op = &b.ops[v];
+            self.at = v;
+            self.vec_read();
             self.rc = self
                 .modes
                 .get(&(self.bi, v))
@@ -1793,40 +1845,9 @@ impl Lx<'_> {
                         Bin::FDiv => Some("fdiv"),
                         _ => None,
                     } {
-                        if self.native_sse {
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float"
-                            );
-                            sse_op(
-                                &mut self.body,
-                                &me,
-                                &f[1..],
-                                false,
-                                &format!("{me}fx"),
-                                &format!("{me}fy"),
-                            );
-                            continue;
-                        }
-                        if self.tc.is_some() {
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}fr = {f} float {me}fx, {me}fy\n  {me} = call i32 @tcir_result32(float {me}fr, i32 {x}, i32 {y})"
-                            );
-                            continue;
-                        }
-                        // ir::Bin::FAdd: x86's NaN when the result is one (LLVM leaves it open).
-                        let nan = |v: &str, n: &str| {
-                            format!(
-                                "  {me}{n}a = and i32 {v}, 2147483647\n  {me}{n} = icmp ugt i32 {me}{n}a, 2139095040\n"
-                            )
-                        };
-                        let _ = write!(
+                        let _ = writeln!(
                             self.body,
-                            "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}fr = {f} float {me}fx, {me}fy\n  {me}r = bitcast float {me}fr to i32\n{}{}{}  {me}qx = or i32 {x}, 4194304\n  {me}qy = or i32 {y}, 4194304\n  {me}dy = select i1 {me}ny, i32 {me}qy, i32 -4194304\n  {me}dx = select i1 {me}nx, i32 {me}qx, i32 {me}dy\n  {me} = select i1 {me}nr, i32 {me}dx, i32 {me}r\n",
-                            nan(&x, "nx"),
-                            nan(&y, "ny"),
-                            nan(&format!("{me}r"), "nr"),
+                            "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}fr = {f} float {me}fx, {me}fy\n  {me} = bitcast float {me}fr to i32"
                         );
                     } else if *bo == Bin::MulHU {
                         let _ = writeln!(
@@ -1866,35 +1887,52 @@ impl Lx<'_> {
                     );
                 }
                 Op::F32ToI32(x) | Op::F32ToI32Near(x) => {
-                    if self.native_sse
-                        && let Some(i) = indefinite_use(&b.ops, v, *x)
-                    {
+                    let near = matches!(op, Op::F32ToI32Near(_));
+                    let whole = indefinite_use(&b.ops, v, *x);
+                    let x = self.val(*x);
+                    let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
+                    if let Some(i) = whole {
+                        // With the front end's range select (Fe::cvt), which then is a copy.
                         converted = Some(i);
+                    }
+                    if whole.is_some() && self.native_sse {
                         // cvttss2si, cvtss2si themselves: the host's MXCSR is never changed, so
                         // the second rounds to nearest even, and both give the integer indefinite
                         // for a NaN or a value out of range. The same bits as the portable forms
                         // below for every input the front end's range select lets through.
-                        let t = if matches!(op, Op::F32ToI32(_)) {
-                            "t"
-                        } else {
-                            ""
-                        };
-                        let x = self.val(*x);
+                        let t = if near { "" } else { "t" };
                         let _ = writeln!(
                             self.body,
-                            "  {me}f = bitcast i32 {x} to float\n  {me}w = insertelement <4 x float> zeroinitializer, float {me}f, i32 0\n  {me} = call i32 @llvm.x86.sse.cvt{t}ss2si(<4 x float> {me}w)"
+                            "  {me}w = insertelement <4 x float> zeroinitializer, float {me}f, i32 0\n  {me} = call i32 @llvm.x86.sse.cvt{t}ss2si(<4 x float> {me}w)"
                         );
-                    } else if matches!(op, Op::F32ToI32(_)) {
-                        let x = self.val(*x);
+                    } else if whole.is_some() {
+                        // As Sd::ToI32's portable form: saturation, and the indefinite for a NaN
+                        // and for 2^31 or more. A single that large is an integer already, so
+                        // the unrounded value is compared.
+                        let r = if near {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}r = call float @llvm.roundeven.f32(float {me}f)"
+                            );
+                            format!("{me}r")
+                        } else {
+                            format!("{me}f")
+                        };
                         let _ = writeln!(
                             self.body,
-                            "  {me}f = bitcast i32 {x} to float\n  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
+                            "  {me}lt = fcmp olt float {me}f, 0x{:016X}\n  {me}k = call i32 @llvm.fptosi.sat.i32.f32(float {r})\n  {me} = select i1 {me}lt, i32 {me}k, i32 {}",
+                            2147483648.0f64.to_bits(),
+                            i32::MIN
+                        );
+                    } else if !near {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
                         );
                     } else {
-                        let x = self.val(*x);
                         let _ = writeln!(
                             self.body,
-                            "  {me}f = bitcast i32 {x} to float\n  {me}d = fpext float {me}f to double\n  {me}r = call double @llvm.roundeven.f64(double {me}d)\n  {me} = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)"
+                            "  {me}d = fpext float {me}f to double\n  {me}r = call double @llvm.roundeven.f64(double {me}d)\n  {me} = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)"
                         );
                     }
                 }
@@ -2031,6 +2069,22 @@ impl Lx<'_> {
                 Op::Select(_, a, _) if converted == Some(v) => {
                     let _ = writeln!(self.body, "  {me} = add i32 {}, 0", self.val(*a));
                 }
+                // minss, maxss and a lane of minps, maxps (front.rs: a select between the two
+                // operands of their own ordered less-than): a select of the singles, not of
+                // their bits. That is one min or max instruction where the target has x86's
+                // (the source for a NaN or two zeros), a compare and a select of floats
+                // elsewhere; a select of the bits is a compare and a conditional move after
+                // both operands went to general registers.
+                Op::Select(c, a, bb)
+                    if matches!(b.ops[*c as usize], Op::Bin(Bin::FLt, p, q)
+                        if (p, q) == (*a, *bb) || (p, q) == (*bb, *a)) =>
+                {
+                    let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}c = icmp ne i32 {c}, 0\n  {me}fa = bitcast i32 {a} to float\n  {me}fb = bitcast i32 {bb} to float\n  {me}fr = select i1 {me}c, float {me}fa, float {me}fb\n  {me} = bitcast float {me}fr to i32"
+                    );
+                }
                 Op::Select(c, a, bb) => {
                     let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
                     let _ = writeln!(
@@ -2090,42 +2144,38 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "{w}");
                 }
                 Op::Load128(addr) | Op::Store128(addr, _) => {
-                    let a = self.val(*addr);
+                    let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
-                    );
                     if let Op::Store128(_, lanes) = op {
                         let values = lanes.map(|v| self.val(v));
                         let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
                         let _ = writeln!(
                             self.body,
-                            "  store {vol}<4 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
+                            "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4"
                         );
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}v = load {vol}<4 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                            "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
                         );
                     }
                 }
                 Op::Store64(addr, lanes) => {
-                    let a = self.val(*addr);
+                    let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
                     let values = lanes.map(|v| self.val(v));
                     let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
                     let _ = writeln!(
                         self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  store {vol}<2 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
+                        "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4"
                     );
                 }
                 Op::Load64(addr) => {
-                    let a = self.val(*addr);
+                    let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
                     let _ = writeln!(
                         self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}v = load {vol}<2 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                        "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4\n  {me} = extractelement <2 x i32> {me}v, i32 0"
                     );
                 }
                 Op::Load { size, signed, addr } => {
@@ -2202,9 +2252,10 @@ impl Lx<'_> {
                     // load and a cold call that returns. Nothing is spilled for it: the hook
                     // reads no guest CPU state (winapi gil.rs safepoint), as in Rust mode.
                     let (go, sp) = (self.fresh("bag"), self.fresh("bas"));
+                    let load = self.shared_load(Shared::Requests);
                     let _ = writeln!(
                         self.body,
-                        "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = load atomic i32, ptr @tcir_safepoint_requests monotonic, align 4\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
+                        "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = {load}\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
                     );
                     self.label(sp);
                     let _ = writeln!(self.body, "  call void @tcir_safepoint()\n  br label %{go}");
@@ -2240,24 +2291,12 @@ impl Lx<'_> {
                         self.bi
                     );
                 }
-                // irsimd: sqrtss, sqrtps: x86's NaN when the result is one (ir::Op::F32Sqrt).
+                // irsimd: sqrtss.
                 Op::F32Sqrt(x) => {
                     let x = self.val(*x);
-                    if self.native_sse {
-                        let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
-                        sse_op(&mut self.body, &me, "sqrt", false, "", &format!("{me}f"));
-                        continue;
-                    }
-                    if self.tc.is_some() {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me} = call i32 @tcir_result32(float {me}q, i32 {x}, i32 0)"
-                        );
-                        continue;
-                    }
                     let _ = writeln!(
                         self.body,
-                        "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me}r = bitcast float {me}q to i32\n  {me}ra = and i32 {me}r, 2147483647\n  {me}rn = icmp ugt i32 {me}ra, 2139095040\n  {me}xa = and i32 {x}, 2147483647\n  {me}xn = icmp ugt i32 {me}xa, 2139095040\n  {me}xq = or i32 {x}, 4194304\n  {me}d = select i1 {me}xn, i32 {me}xq, i32 -4194304\n  {me} = select i1 {me}rn, i32 {me}d, i32 {me}r"
+                        "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me} = bitcast float {me}q to i32"
                     );
                 }
                 // irsimd: maskmovq, maskmovdqu.
@@ -2316,26 +2355,17 @@ impl Lx<'_> {
                 }
                 Op::FpuImage(k, a) => {
                     // As around a call: the x87 locals to the runtime CPU and back (the image
-                    // operations touch nothing else of it).
+                    // operations touch nothing else of it), and the registers in the image
+                    // (vec_state's events).
                     let a = self.val(*a);
                     let tag = &me[1..];
-                    // irsimd: fxsave and fxrstor's image holds the MMX and xmm registers too.
-                    // fnsave/fsave read the MMX registers (an empty slot's register is the
-                    // aliasing mm, runtime fpu.rs image_reg) and frstor writes all eight
-                    // (load_stack): the mm locals (bits 8-15) go and come back (issue 2881).
-                    let x87 = match k {
-                        FpuImage::FxSave | FpuImage::FxRstor => self.vmask,
-                        FpuImage::Save(_) | FpuImage::Rstor(_) => self.vmask & (TC_X87 | 0xff00),
-                        _ => self.vmask & (TC_X87),
-                    };
                     self.spill_fpu(&format!("{tag}fo"));
-                    vec_copy(&mut self.body, x87, false, &format!("{tag}fo"));
+                    self.vec_out();
                     let _ = writeln!(
                         self.body,
                         "  call void @tcir_fpu_image(ptr %st, i32 {}, i32 {a})",
                         k.code()
                     );
-                    vec_copy(&mut self.body, x87, true, &format!("{tag}fi"));
                     if let Some(d) = self.depth {
                         let after = match k {
                             FpuImage::Save(_) => 0,
@@ -2379,12 +2409,12 @@ impl Lx<'_> {
                     let private = self.private_regs;
                     if private {
                         debug_assert_eq!(self.vmask, 0);
-                        self.dispatch_state(false, "divide_out");
+                        self.dispatch_state(false);
                     }
                     // A notice an fldcw before it owes goes first, as before a call.
                     let tag = &me[1..];
                     self.spill_fpu(&format!("{tag}do"));
-                    vec_copy(&mut self.body, self.vmask, false, &format!("{tag}do"));
+                    self.vec_out();
                     // Mark only the exceptional call site cold. This keeps
                     // the common declaration and its cache keys unchanged.
                     let (at, next) = (*at as i32, *next as i32);
@@ -2393,7 +2423,7 @@ impl Lx<'_> {
                         "  {me}r = call i32 @tcir_divide_error(ptr %st, i32 {at}, i32 {next}, i32 {y}, i32 {op}) cold"
                     );
                     if private {
-                        self.dispatch_state(true, "divide_in");
+                        self.dispatch_state(true);
                     }
                     let _ = writeln!(
                         self.body,
@@ -2401,9 +2431,13 @@ impl Lx<'_> {
                     );
                     // Unwinding: the runtime holds the state at the instruction (issue 2433).
                     self.label(unw);
-                    self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
+                    if self.row.is_some() {
+                        self.leave_at(&format!("{me}r"));
+                    } else {
+                        self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
+                    }
                     self.label(back);
-                    vec_copy(&mut self.body, self.vmask, true, &format!("{tag}di"));
+                    self.vec_back();
                     if let Some(d) = self.depth {
                         exchange(&mut self.body, d, true, &format!("{tag}di"));
                     }
@@ -2459,6 +2493,66 @@ impl Lx<'_> {
                     seg,
                     state,
                 } => {
+                    // x86-64: the instruction itself, as the original runs it, when the
+                    // direction is up and neither range runs past the guest's 4 GiB (the
+                    // host's string instruction copies element by element as the guest's
+                    // does, overlap included). Only esi, edi and ecx change, and they are
+                    // what comes back from the state after it (Fe::rep_bulk).
+                    let join = self.native_sse && (!*movs || *seg == 3);
+                    let (host, call, done) =
+                        (self.fresh("reph"), self.fresh("repc"), self.fresh("repd"));
+                    if join {
+                        let [a, c, s, d, f] =
+                            [0, 1, 4, 5, P_FLAGS as usize].map(|k| self.val(state[k]));
+                        let sfx = match size {
+                            1 => "b",
+                            2 => "w",
+                            _ => "l",
+                        };
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}df = and i32 {f}, 1024\n  {me}up = icmp eq i32 {me}df, 0\n  {me}c = zext i32 {c} to i64\n  {me}len = mul i64 {me}c, {size}\n  {me}d = zext i32 {d} to i64\n  {me}de = add i64 {me}d, {me}len\n  {me}dk = icmp ule i64 {me}de, 4294967296\n  {me}k0 = and i1 {me}up, {me}dk"
+                        );
+                        let ok = if *movs {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}s = zext i32 {s} to i64\n  {me}se = add i64 {me}s, {me}len\n  {me}sk = icmp ule i64 {me}se, 4294967296\n  {me}k1 = and i1 {me}k0, {me}sk"
+                            );
+                            format!("{me}k1")
+                        } else {
+                            format!("{me}k0")
+                        };
+                        let _ = writeln!(self.body, "  br i1 {ok}, label %{host}, label %{call}");
+                        self.label(host);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}pd = getelementptr i8, ptr %mem, i64 {me}d\n  {me}l32 = trunc i64 {me}len to i32\n  {me}nd = add i32 {d}, {me}l32"
+                        );
+                        if *movs {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}ps = getelementptr i8, ptr %mem, i64 {me}s\n  {me}r = call {{ ptr, ptr, i64 }} asm sideeffect \"rep movs{sfx}\", \"={{di}},={{si}},={{cx}},0,1,2,~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(ptr {me}pd, ptr {me}ps, i64 {me}c)\n  {me}ns = add i32 {s}, {me}l32"
+                            );
+                            self.store_state(param_off(4), &format!("{me}ns"));
+                        } else {
+                            let (t, v) = match size {
+                                1 => ("i8", format!("{me}a8")),
+                                2 => ("i16", format!("{me}a8")),
+                                _ => ("i32", a.clone()),
+                            };
+                            if *size != 4 {
+                                let _ = writeln!(self.body, "  {me}a8 = trunc i32 {a} to {t}");
+                            }
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}r = call {{ ptr, i64 }} asm sideeffect \"rep stos{sfx}\", \"={{di}},={{cx}},0,1,{{ax}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(ptr {me}pd, i64 {me}c, {t} {v})"
+                            );
+                        }
+                        self.store_state(param_off(5), &format!("{me}nd"));
+                        self.store_state(param_off(1), "0");
+                        let _ = writeln!(self.body, "  br label %{done}");
+                        self.label(call);
+                    }
                     // The helper reads the CPU, and so does a fault in it.
                     for (j, &x) in state.iter().enumerate() {
                         let s = self.val(x);
@@ -2472,6 +2566,10 @@ impl Lx<'_> {
                     } else {
                         writeln!(self.body, "  call void @tcir_rep_stos(ptr %st, i32 {size})")
                     };
+                    if join {
+                        let _ = writeln!(self.body, "  br label %{done}");
+                        self.label(done);
+                    }
                 }
                 Op::Spin(false) => {
                     let (go, sp) = (self.fresh("spg"), self.fresh("sps"));
@@ -2482,11 +2580,11 @@ impl Lx<'_> {
                     self.label(sp);
                     let private = self.private_regs;
                     if private {
-                        self.dispatch_state(false, "spin_out");
+                        self.dispatch_state(false);
                     }
                     self.body += "  call void @tcir_spin()\n";
                     if private {
-                        self.dispatch_state(true, "spin_in");
+                        self.dispatch_state(true);
                     }
                     let _ = writeln!(self.body, "  br label %{go}");
                     self.label(go);
@@ -2600,6 +2698,9 @@ impl Lx<'_> {
     /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
     /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
     fn call_tc(&mut self, c: &Call, me: &str) {
+        if self.row.is_some() {
+            return self.call_registers(c, me);
+        }
         let target = match self.r.blocks[self.bi].ops.get(c.exit.pc as usize) {
             Some(Op::Const(k)) => Some(*k),
             _ => None,
@@ -2625,17 +2726,7 @@ impl Lx<'_> {
         // counters, skipped frames and unresolved entries keep their shims.
         let primary = target
             .filter(|_| !guarded && self.tail.is_none() && inline.is_none())
-            .and_then(|pc| self.by_pc?.get(&pc).copied())
-            .filter(|r| {
-                !r.split
-                    && r.entries.iter().any(|&(p, _)| p == r.pc)
-                    && self.tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc))
-                    && !r
-                        .blocks
-                        .iter()
-                        .flat_map(|b| &b.ops)
-                        .any(|op| matches!(op, Op::Count(_)))
-            });
+            .and_then(|pc| direct_entry(pc, self.by_pc, self.tc));
         let summary = primary
             .filter(|_| c.cont.is_some())
             .and_then(|r| self.summaries?.get(&r.pc).copied());
@@ -2654,8 +2745,14 @@ impl Lx<'_> {
             && target.is_none()
             && self.tail.is_none();
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
-        let defer =
-            self.depth.is_none() && self.vmask != 0 && (integer || callback || fast.is_some());
+        let kept = self.vec.is_some_and(|f| f.kept(self.bi));
+        // A call `Flow` thinks leaves the registers alone has to be one of these: the copies
+        // stay as they are across it.
+        assert!(
+            !kept || integer || fast.is_some(),
+            "{:x}: kept call",
+            self.r.pc
+        );
         // By the whole function, as `forwardable` and `dirty_params` go: a block without vector
         // state has `vmask` 0 in any function.
         let conditional = vec_mask(self.r) == 0
@@ -2684,21 +2781,18 @@ impl Lx<'_> {
         }
         let next = c.exit.next as i32;
         let esp = self.val(c.exit.state[6]);
+        let _ = writeln!(self.body, "  {me}sp = sub i32 {esp}, 4");
+        let slot = self.return_slot(c.exit.state[6], &me);
         let _ = writeln!(
             self.body,
-            "  {me}sp = sub i32 {esp}, 4\n  {me}spz = zext i32 {me}sp to i64\n  {me}spp = getelementptr i8, ptr %mem, i64 {me}spz\n  store i32 {next}, ptr {me}spp, align 1, !tbaa !4"
+            "  store i32 {next}, ptr {slot}, align 1, !tbaa !4"
         );
         if fast.is_none() {
             self.store_state(param_off(6), &format!("{me}sp"));
         }
         self.spill_fpu(&me[1..]);
-        if !defer {
-            vec_copy(
-                &mut self.body,
-                self.vmask,
-                false,
-                &format!("{}vo", &me[1..]),
-            );
+        if !kept {
+            self.vec_out();
         }
         let t = self.val(c.exit.pc);
         let mut direct_values = None;
@@ -2762,7 +2856,7 @@ impl Lx<'_> {
             // pushed return address. Copy back even on redirects.
             let private = self.private_regs;
             if private {
-                self.dispatch_state(false, "nested_out");
+                self.dispatch_state(false);
             }
             if nested {
                 let _ = writeln!(
@@ -2788,7 +2882,7 @@ impl Lx<'_> {
                 let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
             }
             if private {
-                self.dispatch_state(true, "nested_in");
+                self.dispatch_state(true);
             }
         }
         let forwarded = direct_values.or_else(|| {
@@ -2811,23 +2905,14 @@ impl Lx<'_> {
         if let Some(args) = &forwarded {
             self.flush_call(c, fast, inline, args);
         }
-        if defer {
-            vec_copy(
-                &mut self.body,
-                self.vmask,
-                false,
-                &format!("{}vo", &me[1..]),
-            );
+        if kept {
+            self.vec_out();
         }
         if let Some(plan) = self.self_loop {
             plan.leaf_redirect(self, me);
         }
         self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
         self.label(go);
-        if !defer {
-            let mask = self.vmask;
-            vec_copy(&mut self.body, mask, true, &format!("{}vi", &me[1..]));
-        }
         match c.cont {
             Some(cont) => {
                 if let Some(depths) = self.depths {
@@ -2905,37 +2990,6 @@ fn tc_offset_ok(off: u32) -> bool {
 /// uses the build target's width even when tc runs on a different host.
 pub const TC_FPU_ST: u32 = 56;
 pub const TC_FPU_TOP: u32 = 120;
-
-/// The guest and x86-64 have identical SSE NaN semantics. Tie the first
-/// input to the destination so even commutative ops keep the first NaN's
-/// payload. The asm has no memory effects and touches no integer flags.
-/// A scalar result exposes only the low lane of the physical XMM register.
-fn sse_op(s: &mut String, me: &str, op: &str, packed: bool, a: &str, b: &str) {
-    let (t, suffix) = if packed {
-        ("<4 x float>", "ps")
-    } else {
-        ("float", "ss")
-    };
-    if op == "sqrt" {
-        let _ = writeln!(
-            s,
-            r#"  {me}r = call {t} asm "sqrt{suffix} $1, $0", "=x,x"({t} {b})"#
-        );
-    } else {
-        let _ = writeln!(
-            s,
-            r#"  {me}r = call {t} asm "{op}{suffix} $2, $0", "=x,0,x"({t} {a}, {t} {b})"#
-        );
-    }
-    if packed {
-        let _ = writeln!(
-            s,
-            "  {me}v = bitcast {t} {me}r to <4 x i32>\n  {me} = extractelement <4 x i32> {me}v, i32 0"
-        );
-    } else {
-        let _ = writeln!(s, "  {me} = bitcast float {me}r to i32");
-    }
-}
 
 fn pack_lanes(s: &mut String, name: &str, lanes: &[String]) -> String {
     let n = lanes.len();
@@ -3038,22 +3092,11 @@ fn packed(
                 DivPs => "div",
                 _ => "sqrt",
             };
-            if native_sse {
-                sse_op(s, me, f, true, &p, &q);
-                return;
-            }
-            let args = if op == SqrtPs {
+            if op == SqrtPs {
                 let _ = writeln!(s, "  {me}r = call {t} @llvm.sqrt.v4f32({t} {q})");
-                format!("{dv} {me}b3, {dv} zeroinitializer")
             } else {
                 let _ = writeln!(s, "  {me}r = f{f} {t} {p}, {q}");
-                format!("{dv} {me}a3, {dv} {me}b3")
-            };
-            let _ = writeln!(
-                s,
-                "  {me}v = call {dv} @tcir_result4({t} {me}r, {args})\n  {me} = extractelement {dv} {me}v, i32 0"
-            );
-            return;
+            }
         }
         CmpPs(pred) => {
             let c = ["oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord"][pred as usize & 7];
@@ -3072,29 +3115,25 @@ fn packed(
         }
         // The instruction itself on x86-64 (the host's MXCSR is never changed, so cvtps2dq
         // rounds to nearest even; both give the integer indefinite out of range, as the scalar
-        // forms above). Elsewhere the scalar forms' own steps on four lanes.
+        // forms above). Elsewhere the scalar forms' own steps on four lanes: saturation, and the
+        // indefinite for a NaN and for 2^31 or more.
         CvtPs2Dq(near) if native_sse => {
             let f = if near { "cvtps2dq" } else { "cvttps2dq" };
             let _ = writeln!(s, "  {me}r = call {dv} @llvm.x86.sse2.{f}({t} {q})");
             rt = dv.clone();
         }
         CvtPs2Dq(near) => {
-            if near {
-                let _ = writeln!(
-                    s,
-                    "  {me}d = fpext {t} {q} to <4 x double>\n  {me}e = call <4 x double> @llvm.roundeven.v4f64(<4 x double> {me}d)\n  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f64(<4 x double> {me}e)"
-                );
+            let r = if near {
+                let _ = writeln!(s, "  {me}e = call {t} @llvm.roundeven.v4f32({t} {q})");
+                format!("{me}e")
             } else {
-                let _ = writeln!(
-                    s,
-                    "  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f32({t} {q})"
-                );
-            }
+                q.clone()
+            };
+            let two31 = format!("float 0x{:016X}", 2147483648.0f64.to_bits());
             let _ = writeln!(
                 s,
-                "  {me}m = and {dv} {me}b3, {}\n  {me}o = icmp ult {dv} {me}m, {}\n  {me}r = select <4 x i1> {me}o, {dv} {me}k, {dv} {}",
-                splat(4, "i32", 0x7fff_ffff),
-                splat(4, "i32", 0x4f00_0000),
+                "  {me}k = call {dv} @llvm.fptosi.sat.v4i32.v4f32({t} {r})\n  {me}o = fcmp olt {t} {q}, <{}>\n  {me}r = select <4 x i1> {me}o, {dv} {me}k, {dv} {}",
+                [two31.as_str(); 4].join(", "),
                 splat(4, "i32", i32::MIN)
             );
             rt = dv.clone();
@@ -3287,9 +3326,6 @@ pub const TC_X87_SQRT: i32 = 4;
 /// `vec_mask`'s bits for mm0-7.
 const TC_MM: u32 = 0xff00;
 
-/// Use the CPU’s XMM slots directly.
-const TC_DIRECT_XMM: u32 = 1 << 23;
-
 /// `%st` for the GPRs and flags, `%vst` for st[0..8], `%vs` for the rest.
 fn tc_base(off: u32) -> (&'static str, u32) {
     if off == S_FTOP {
@@ -3380,51 +3416,6 @@ pub(crate) fn ops_mask<'a>(ops: impl Iterator<Item = &'a Op>) -> u32 {
     m
 }
 
-fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
-    // (runtime base, runtime offset, local, local offset, runtime type)
-    let mut words: Vec<(String, u32, &str, u32, &str)> = Vec::new();
-    for r in (0..8).filter(|r| mask & 1 << r != 0) {
-        for l in 0..4 {
-            let o = 16 * r + 4 * l;
-            words.push(("%xmmb".into(), o, "%vx", o, "i32"));
-        }
-    }
-    // mm r: the low 8 bytes of its M64 (`%mmb<r>`, the prologue's).
-    for r in (0..8).filter(|r| mask & 1 << (8 + r) != 0) {
-        for l in 0..2 {
-            words.push((
-                format!("%mmb{r}"),
-                4 * l,
-                "%vs",
-                S_MM + 8 * r + 4 * l,
-                "i32",
-            ));
-        }
-    }
-    for (n, (rb, ro, lb, lo, ty)) in words.into_iter().enumerate() {
-        let (rp, lp, v) = (
-            format!("%{tag}_r{n}"),
-            format!("%{tag}_l{n}"),
-            format!("%{tag}_v{n}"),
-        );
-        let _ = writeln!(
-            out,
-            "  {rp} = getelementptr inbounds i8, ptr {rb}, i64 {ro}\n  {lp} = getelementptr inbounds i8, ptr {lb}, i64 {lo}"
-        );
-        let al = if ty == "i32" { 4 } else { 8 };
-        let (src, from, dst, to) = if into {
-            (rp, al, lp, 4)
-        } else {
-            (lp, 4, rp, al)
-        };
-        let _ = writeln!(
-            out,
-            "  {v} = load {ty}, ptr {src}, align {from}, !tbaa !2
-  store {ty} {v}, ptr {dst}, align {to}, !tbaa !2"
-        );
-    }
-}
-
 /// Whether tc's flavour can take the region: no fallbacks, host calls or polls, and no state
 /// words beyond those accepted by `tc_offset_ok`.
 pub fn tc_check(r: &Region) -> Result<(), String> {
@@ -3467,13 +3458,45 @@ pub fn module_tc_planned(
     native_sse: bool,
     depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
 ) -> String {
+    let form = Addresses::Wrapping;
+    module_tc_addressed(regions, resolve, native_sse, depths, form)
+}
+
+/// As module_tc_planned, with the guest address form tc chooses for the
+/// image (tc tcir.rs flat_addresses). Every other entry here keeps
+/// Addresses::Wrapping, as the JIT's `emit` does.
+pub fn module_tc_addressed(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    native_sse: bool,
+    depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
+    addresses: Addresses,
+) -> String {
+    let links = Links {
+        depths,
+        addresses,
+        ..Links::default()
+    };
+    check::module(module_tc_inner(regions, resolve, native_sse, &[], links))
+}
+
+/// `module_tc` with the registers of calls between `regions` in host registers.
+pub fn module_tc_registers(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    row: &'static crate::calls::Row,
+    depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
+) -> String {
+    let by_pc = regions.iter().map(|&r| (r.pc, r)).collect();
     check::module(module_tc_inner(
         regions,
         resolve,
-        native_sse,
+        row.arch == "x86_64",
         &[],
         Links {
             depths,
+            by_pc: Some(&by_pc),
+            row: Some(row),
             ..Links::default()
         },
     ))
@@ -3544,32 +3567,17 @@ pub fn module_tc_linked(
         carry_returns: &carry_returns,
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
+        addresses: plan.addresses,
+        wasm: plan.wasm,
         returns_flags: plan.returns_flags.as_ref(),
+        ..Links::default()
     };
-    let emit = |native| {
-        let mut enter = plan.entries_of(r);
-        let ll = loop {
-            let narrow = enter.as_ref().map(|enter| entries::Narrow {
-                pc: r.pc,
-                enter,
-                cases: Default::default(),
-            });
-            let links = Links {
-                narrow: narrow.as_ref(),
-                ..links
-            };
-            let ll = module_tc_inner(&regions, resolve, native, &regions[1..], links);
-            let more = narrow.map(|n| n.missing(r, &ll)).unwrap_or_default();
-            match &mut enter {
-                Some(enter) if !more.is_empty() => enter.extend(more),
-                _ => break ll,
-            }
-        };
-        #[cfg(test)]
-        crate::tests_tcgeneric::written(native, &ll);
-        check::module(ll)
-    };
-    let ll = emit(false);
+    let emit =
+        |native, regions: &[&Region], links| emit_linked(r, resolve, plan, native, regions, links);
+    let ll = emit(false, &regions, links);
+    if let Some(row) = plan.registers {
+        return (ll, Some(module_tc_body(r, by_pc, resolve, plan, row)));
+    }
     // An inlined body can introduce FIST even if the caller has none.
     let fist = regions
         .iter()
@@ -3579,7 +3587,8 @@ pub fn module_tc_linked(
             use X87::*;
             matches!(op, Op::X87(St0I16 | St0I32 | St0I64Lo | St0I64Hi))
         });
-    // cvt(t)ss2si, cvt(t)ps2dq and cvt(t)ps2pi: the instructions themselves on x86-64.
+    // cvt(t)ss2si, cvt(t)sd2si, cvt(t)ps2dq, cvt(t)pd2dq and cvt(t)ps2pi: the instructions
+    // themselves on x86-64.
     let cvt = regions
         .iter()
         .flat_map(|r| &r.blocks)
@@ -3589,6 +3598,7 @@ pub fn module_tc_linked(
                 op,
                 Op::F32ToI32(_)
                     | Op::F32ToI32Near(_)
+                    | Op::Sd(Sd::ToI32(..))
                     | Op::Packed {
                         op: Packed::CvtPs2Dq(_),
                         ..
@@ -3599,16 +3609,94 @@ pub fn module_tc_linked(
         .iter()
         .flat_map(|r| &r.blocks)
         .any(|b| reduce::word_mask(&b.ops).is_some());
+    // rep movs and rep stos: the host's own (Op::RepStr's lowering).
+    let reps = regions
+        .iter()
+        .flat_map(|r| &r.blocks)
+        .flat_map(|b| &b.ops)
+        .any(|op| matches!(op, Op::RepStr { .. }));
     let native = (fist
         || cvt
         || masks
+        || reps
         || regions
             .iter()
-            .any(|r| division::repeated_divisor(r).is_some())
-        || ll.contains("@tcir_result32(")
-        || ll.contains("@tcir_result4("))
-    .then(|| emit(true));
+            .any(|r| division::repeated_divisor(r).is_some()))
+    .then(|| emit(true, &regions, links));
     (ll, native)
+}
+
+fn emit_linked(
+    r: &Region,
+    resolve: &dyn Fn(u32) -> Option<String>,
+    plan: &Indirect<'_>,
+    native: bool,
+    regions: &[&Region],
+    links: Links<'_>,
+) -> String {
+    let mut enter = plan.entries_of(r);
+    let ll = loop {
+        let narrow = enter.as_ref().map(|enter| entries::Narrow {
+            pc: r.pc,
+            enter,
+            cases: Default::default(),
+        });
+        let links = Links {
+            narrow: narrow.as_ref(),
+            ..links
+        };
+        let ll = module_tc_inner(regions, resolve, native, &regions[1..], links);
+        let more = narrow.map(|n| n.missing(r, &ll)).unwrap_or_default();
+        match &mut enter {
+            Some(enter) if !more.is_empty() => enter.extend(more),
+            _ => break ll,
+        }
+    };
+    #[cfg(test)]
+    {
+        crate::tests_tcgeneric::written(native, &ll);
+        if !native && !links.wasm {
+            let narrow = enter.as_ref().map(|enter| entries::Narrow {
+                pc: r.pc,
+                enter,
+                cases: Default::default(),
+            });
+            let links = Links {
+                wasm: true,
+                narrow: narrow.as_ref(),
+                ..links
+            };
+            let wasm = module_tc_inner(regions, resolve, false, &regions[1..], links);
+            crate::tests_tcgeneric::wasm_loads(&ll, &wasm);
+        }
+    }
+    check::module(ll)
+}
+
+/// Register form for one target, sharing the portable module's resolution and kept entries.
+pub fn module_tc_body(
+    r: &Region,
+    by_pc: &HashMap<u32, &Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+    plan: &Indirect<'_>,
+    row: &'static crate::calls::Row,
+) -> String {
+    let mut inlined = leaf::select(r, by_pc, resolve);
+    inlined.retain(|l| leaf::inline_return(l));
+    inlined.insert(0, r);
+    let links = Links {
+        row: Some(row),
+        depths: plan.depths,
+        caller: Some(r),
+        by_pc: Some(by_pc),
+        returns_flags: plan.returns_flags.as_ref(),
+        reads_flags: plan.reads_flags.as_ref(),
+        facts: Some(&plan.bodies),
+        addresses: plan.addresses,
+        wasm: plan.wasm,
+        ..Links::default()
+    };
+    emit_linked(r, resolve, plan, row.arch == "x86_64", &inlined, links)
 }
 
 fn module_tc_inner(
@@ -3651,12 +3739,20 @@ fn module_tc_inner(
             &[],
             Links {
                 dead_returns: links.dead_returns,
+                addresses: links.addresses,
+                wasm: links.wasm,
                 returns_flags: links.returns_flags,
                 ..Links::default()
             },
         );
     }
-    for r in regions {
+    if let Some(row) = links.row {
+        for r in regions {
+            body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, leaves, links);
+        }
+        body::declarations(row, &mut s, &mut decls);
+    }
+    for r in regions.iter().filter(|_| links.row.is_none()) {
         let primary = (vec_mask(r) & TC_X87 == 0)
             .then(|| {
                 primary_entry(r, leaves).or_else(|| {
@@ -3742,12 +3838,8 @@ fn module_tc_inner(
             "<4 x i32> @llvm.x86.sse2.cvttps2dq(<4 x float>)",
         ),
         (
-            "llvm.roundeven.v4f64",
-            "<4 x double> @llvm.roundeven.v4f64(<4 x double>)",
-        ),
-        (
-            "llvm.fptosi.sat.v4i32.v4f64",
-            "<4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double>)",
+            "llvm.roundeven.v4f32",
+            "<4 x float> @llvm.roundeven.v4f32(<4 x float>)",
         ),
         (
             "llvm.fptosi.sat.v4i32.v4f32",
@@ -3780,6 +3872,9 @@ fn module_tc_inner(
     if s.contains("@llvm.sqrt.v4f32(") {
         s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";
     }
+    if s.contains("@llvm.roundeven.f32(") {
+        s += "declare float @llvm.roundeven.f32(float)\n";
+    }
     if s.contains("@llvm.x86.sse2.cvttsd2si(") {
         s += "declare i32 @llvm.x86.sse2.cvttsd2si(<2 x double>)\n";
     }
@@ -3797,12 +3892,6 @@ fn module_tc_inner(
     }
     if s.contains("@llvm.x86.sse2.cvtsd2si64(") {
         s += "declare i64 @llvm.x86.sse2.cvtsd2si64(<2 x double>)\n";
-    }
-    if s.contains("@tcir_result4(") {
-        s += F32X4_RESULT;
-    }
-    if s.contains("@tcir_result32(") {
-        s += F32_RESULT;
     }
     if s.contains("!llvm.loop !6") {
         s += "!6 = distinct !{!6, !7}\n!7 = !{!\"llvm.loop.unroll.count\", i32 2}\n";
@@ -3843,7 +3932,7 @@ fn module_tc_inner(
         s += "@tcir_parallel = external hidden global i8\n";
     }
     let limit = s.contains("@tcir_max_depth");
-    if limit || links.dispatch.is_some() {
+    if limit || links.dispatch.is_some() || (links.row.is_some() && s.contains("!tbaa !9")) {
         if limit {
             // The runtime and the generated objects are linked into the
             // same image. Bind the atomic without an indirect pointer.
@@ -3859,6 +3948,9 @@ fn module_tc_inner(
     }
     if s.contains("!prof !5") {
         s += "!5 = !{!\"branch_weights\", i32 2000, i32 1}\n";
+    }
+    if s.contains("!prof !19") {
+        s += "!19 = !{!\"branch_weights\", i32 1, i32 2000}\n";
     }
     if regions.iter().any(|r| load_branch_chain(r)) {
         s += "!tc.load.branch.chain = !{}\n";
@@ -4358,61 +4450,23 @@ fn dirty_params(
     writes
 }
 
-struct XmmPaths {
-    live: Vec<u32>,
-    acyclic: bool,
-}
-
-/// A mixed scalar/SIMD function can choose between disjoint implementations.
-/// Keep each local XMM register only along paths that reach an access or
-/// could still carry its value. A call on a clean path into a shared join
-/// must also reload the CPU's value: a different incoming edge can make
-/// that join write the local copy back.
-fn xmm_paths(r: &Region) -> XmmPaths {
-    let mut next = vec![Vec::new(); r.blocks.len()];
-    let mut prev = next.clone();
-    let mut mask = Vec::with_capacity(r.blocks.len());
-    for (i, b) in r.blocks.iter().enumerate() {
-        mask.push(ops_mask(b.ops.iter()) & 0xff);
-        for op in &b.ops {
-            let Some(to) = (match op {
-                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => Some(e.to),
-                Op::Call(c) => c.cont,
-                _ => None,
-            }) else {
-                continue;
-            };
-            let to = to as usize;
-            next[i].push(to);
-            prev[to].push(i);
-        }
-    }
-    for edges in [&next, &prev] {
-        let mut work: Vec<_> = (0..mask.len()).filter(|&i| mask[i] != 0).collect();
-        while let Some(i) = work.pop() {
-            for &to in &edges[i] {
-                if mask[i] & !mask[to] != 0 {
-                    mask[to] |= mask[i];
-                    work.push(to);
-                }
-            }
-        }
-    }
-    // A backwards branch to a shared exit need not be a loop.
-    let mut degree: Vec<_> = prev.iter().map(Vec::len).collect();
-    let mut ready: Vec<_> = (0..degree.len()).filter(|&i| degree[i] == 0).collect();
-    while let Some(i) = ready.pop() {
-        for &to in &next[i] {
-            degree[to] -= 1;
-            if degree[to] == 0 {
-                ready.push(to);
-            }
-        }
-    }
-    XmmPaths {
-        live: mask,
-        acyclic: degree.iter().all(|&n| n == 0),
-    }
+/// The function a direct call of `pc` can enter without its C entry: a whole one of this
+/// translation, whose C entry is the plain wrapper.
+fn direct_entry<'a>(
+    pc: u32,
+    by_pc: Option<&HashMap<u32, &'a Region>>,
+    tc: Option<&dyn Fn(u32) -> Option<String>>,
+) -> Option<&'a Region> {
+    by_pc?.get(&pc).copied().filter(|r| {
+        !r.split
+            && r.entries.iter().any(|&(p, _)| p == r.pc)
+            && tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc))
+            && !r
+                .blocks
+                .iter()
+                .flat_map(|b| &b.ops)
+                .any(|op| matches!(op, Op::Count(_)))
+    })
 }
 
 /// Only a call that receives the flag parameter unchanged can
@@ -4482,14 +4536,22 @@ fn emit_with<'a>(
     // for divide-fault reloads on paths leading to these callbacks.
     let guarded_compare = vec_mask(r) == 0
         && sites.is_some_and(|s| s.values().flatten().any(|l| leaf::guarded_regs(l, leaves)));
-    let forwarded = leaf::forwardable(r, leaves, guarded_compare);
-    let resumed =
-        if tc.is_some() && sites.is_none() && matches!(mode, EntryMode::Normal) && vec_mask(r) == 0
-        {
-            leaf::split_call_entries(r, leaves, &forwarded)
-        } else {
-            None
-        };
+    let bodies_form = links.row.is_some();
+    let forwarded = if bodies_form {
+        Vec::new()
+    } else {
+        leaf::forwardable(r, leaves, guarded_compare)
+    };
+    let resumed = if tc.is_some()
+        && !bodies_form
+        && sites.is_none()
+        && matches!(mode, EntryMode::Normal)
+        && vec_mask(r) == 0
+    {
+        leaf::split_call_entries(r, leaves, &forwarded)
+    } else {
+        None
+    };
     let r = resumed.as_ref().unwrap_or(r);
     // A pure integer callback can use the same private frame as a direct
     // integer leaf. Check each site independently: a destructor elsewhere
@@ -4537,7 +4599,8 @@ fn emit_with<'a>(
         EntryMode::Values(sig) => Some(sig),
         _ => None,
     };
-    let guarded_regs = leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
+    let guarded_regs =
+        !bodies_form && leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
     let borrowed_check =
         links.reusable.contains(&r.pc) && (guarded_regs || callback_body && !leaf::eligible(r));
     let (params, regs) = if borrowed_check && !guarded_regs {
@@ -4550,7 +4613,30 @@ fn emit_with<'a>(
         ("ptr %st", "%st")
     };
     let mut eargs = Vec::new();
-    for k in 0..NP as u32 {
+    if bodies_form {
+        if links.facts.is_some_and(|f| f.owner(r.pc)) {
+            if matches!(mode, EntryMode::OtherEntry) || !links.row.unwrap().mid_apart {
+                let _ = writeln!(
+                    entry,
+                    "  %activation = call i64 @frame_{:x}(i32 %pc_in, i32 %esp, i32 %ebp)",
+                    r.pc
+                );
+            } else {
+                entry += "  %activation = zext i32 %esp to i64\n";
+            }
+        }
+        eargs.extend(crate::calls::REGS.map(|r| format!("%{r}")));
+        let start = !matches!(mode, EntryMode::OtherEntry) && !r.split;
+        let read = !start || links.reads_flags.is_none_or(|m| m.contains(&r.pc));
+        if read {
+            let _ = writeln!(
+                entry,
+                "  %eflags_p = getelementptr inbounds i8, ptr %st, i64 {S_FLAGS}\n  %eflags = load i32, ptr %eflags_p, align 4, !tbaa !2"
+            );
+        }
+        eargs.push(if read { "%eflags" } else { "0" }.into());
+    }
+    for k in (0..NP as u32).filter(|_| !bodies_form) {
         if let Some(sig) = values {
             eargs.push(if sig.inputs & (1 << k) != 0 {
                 format!("%e{k}")
@@ -4579,28 +4665,14 @@ fn emit_with<'a>(
             "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
         );
     }
-    let mut vmask = if tc.is_some() { vec_mask(r) } else { 0 };
-    let xmm = (vmask & TC_X87 != 0
-        && vmask & 0xff != 0
-        && matches!(
-            mode,
-            EntryMode::OtherEntry | EntryMode::Normal | EntryMode::Primary(_)
-        ))
-    .then(|| xmm_paths(r));
-    let split_xmm = r.entries.len() > 1
-        && r.entries[0] == (r.pc, 0)
-        && !matches!(mode, EntryMode::OtherEntry)
-        && xmm.as_ref().is_some_and(|paths| paths.live.contains(&0));
-    // Acyclic helpers can take the scalar path without loading any XMM
-    // register. Keep the private allocation on loops so LLVM can promote
-    // their arithmetic across repeated guest memory operations.
-    let direct_xmm = split_xmm && xmm.as_ref().is_some_and(|paths| paths.acyclic);
+    let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
+    let vectors = vmask & (TC_MM | 0xff) != 0;
     let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
     let big_switch = tc.is_some()
         && !r.split
         && !matches!(mode, EntryMode::OtherEntry)
         && r.entries.len() >= 128
-        && r.entries[0] == (r.pc, 0)
+        && r.entries.first() == Some(&(r.pc, 0))
         && r.blocks.iter().any(|b| {
             b.ops
                 .iter()
@@ -4619,11 +4691,7 @@ fn emit_with<'a>(
             );
         }
         if vmask & 0xff != 0 {
-            if direct_xmm {
-                vmask = (vmask & !0xff) | TC_DIRECT_XMM;
-            } else {
-                let _ = writeln!(entry, "  %vx = alloca [128 x i8], align 16");
-            }
+            let _ = writeln!(entry, "  %vx = alloca [128 x i8], align 16");
             let _ = writeln!(
                 entry,
                 "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
@@ -4662,18 +4730,33 @@ fn emit_with<'a>(
                 let _ = writeln!(entry, "  %f{k} = alloca double, align 8");
             }
         }
-        vec_copy(&mut entry, vmask, true, "vin");
     }
+    // Where in `entry` a block is entered, to load the registers it needs there.
+    let mut entered: Vec<(usize, usize)> = Vec::new();
     if let Some(sig) = values {
         if sig.words[0].is_some() {
-            entry += "  %parallel_args = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %serial_args = icmp eq i8 %parallel_args, 0\n";
+            let load = shared_load(Shared::Parallel, links.wasm);
+            let _ = writeln!(
+                entry,
+                "  %parallel_args = {load}\n  %serial_args = icmp eq i8 %parallel_args, 0"
+            );
         }
         let _ = writeln!(entry, "  br label %b{}", sig.entry);
         incoming
             .entry(sig.entry)
             .or_default()
             .push(("entry".into(), eargs));
+    } else if bodies_form && !matches!(mode, EntryMode::OtherEntry) {
+        let b = body::start(r);
+        exchange(&mut entry, depth_at(r.pc).unwrap_or(0), true, "take");
+        entered.push((entry.len(), b as usize));
+        let _ = writeln!(entry, "  br label %b{b}");
+        incoming
+            .entry(b as usize)
+            .or_default()
+            .push(("entry".into(), eargs));
     } else if let EntryMode::Primary(b) = mode {
+        entered.push((entry.len(), b));
         let _ = writeln!(
             entry,
             "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_resume({params}, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
@@ -4681,16 +4764,20 @@ fn emit_with<'a>(
         );
         incoming.entry(b).or_default().push(("entry".into(), eargs));
     } else if r.entries.is_empty() {
+        entered.push((entry.len(), 0));
         let _ = writeln!(entry, "  br label %b0");
         incoming.entry(0).or_default().push(("entry".into(), eargs));
     } else {
         // A large jump table otherwise needs two dispatches on every
         // ordinary call: a sparse search for the initial guest PC, then
         // the actual switch. Leave the full search to trampoline resumes.
-        // Mixed scalar and SIMD paths similarly bypass XMM/GPR shuffles.
         let mut entries = r.entries.as_slice();
+        if bodies_form && !links.mid_start && entries.first().is_some_and(|e| e.0 == r.pc) {
+            entries = &entries[1..];
+        }
         let narrow = links.narrow.filter(|n| n.pc == r.pc);
-        let dispatch = if (split_xmm || big_switch) && depth_at(r.pc).unwrap_or(0) == 0 {
+        let dispatch = if big_switch && depth_at(r.pc).unwrap_or(0) == 0 {
+            entered.push((entry.len(), 0));
             let _ = writeln!(
                 entry,
                 "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b0, label %resume, !prof !5\nresume:",
@@ -4717,7 +4804,7 @@ fn emit_with<'a>(
         let cases: Vec<String> = entries
             .iter()
             .map(|&(_, pc, b)| {
-                let prefix = if depth_at(pc).unwrap_or(0) > 0 {
+                let prefix = if vectors || depth_at(pc).unwrap_or(0) > 0 {
                     "take"
                 } else {
                     "b"
@@ -4751,10 +4838,12 @@ fn emit_with<'a>(
         entry.push('\n');
         for &(_, pc, b) in &entries {
             let mut dispatch = dispatch.to_owned();
-            if let Some(d @ 1..) = depth_at(pc) {
+            let d = depth_at(pc).unwrap_or(0);
+            if vectors || d > 0 {
                 dispatch = format!("take{b}");
                 let _ = writeln!(entry, "{dispatch}:");
                 exchange(&mut entry, d, true, &dispatch);
+                entered.push((entry.len(), b as usize));
                 let _ = writeln!(entry, "  br label %b{b}");
             }
             incoming
@@ -4764,7 +4853,13 @@ fn emit_with<'a>(
         }
         // An entry none of the blocks is.
         let _ = writeln!(entry, "noentry:");
-        if tc.is_some() {
+        if bodies_form {
+            // The report and the panic.
+            let _ = writeln!(
+                entry,
+                "  %ne = call i64 @tcir_leave(ptr %st, i32 %pc_in, i32 {EXIT_ENTRY})\n  unreachable"
+            );
+        } else if tc.is_some() {
             let _ = writeln!(
                 entry,
                 "  %ne = zext i32 %pc_in to i64\n  %ner = or i64 %ne, {}\n  ret i64 %ner",
@@ -4780,7 +4875,7 @@ fn emit_with<'a>(
     let (recurrence, tail) = match mode {
         // Only a whole function's entry is guaranteed to clear flags
         // on each recursive call (runtime::tcir::enter).
-        EntryMode::Primary(entry) if !r.split => {
+        EntryMode::Primary(entry) if !r.split && !bodies_form => {
             let plans = (recurrence::plan(r, entry), recurrence::tail(r, entry));
             // Asking the resolver about a function can request a C entry for it.
             if (plans.0.is_some() || plans.1.is_some())
@@ -4796,6 +4891,7 @@ fn emit_with<'a>(
     let self_loop = match mode {
         EntryMode::Primary(i)
             if !r.split
+                && !bodies_form
                 && tail.is_none()
                 && recurrence.is_none()
                 && links.by_pc.is_some_and(|m| m.contains_key(&r.pc)) =>
@@ -4807,6 +4903,7 @@ fn emit_with<'a>(
     };
     let deferred = self_loop.and_then(|plan| plan.deferred(r));
     let r = deferred.as_ref().unwrap_or(r);
+    let copies = r.blocks.len();
     let divided = match mode {
         EntryMode::Normal if tc.is_some() => division::loop_copy(r),
         _ => None,
@@ -4833,7 +4930,7 @@ fn emit_with<'a>(
     } else {
         Vec::new()
     };
-    let writes = tc.filter(|_| self_loop.is_none()).map(|_| {
+    let writes = tc.filter(|_| self_loop.is_none() && !bodies_form).map(|_| {
         dirty_params(
             r,
             &forwarded,
@@ -4889,15 +4986,55 @@ fn emit_with<'a>(
     let mut div_merges = std::collections::BTreeSet::new();
     let original_count = r.blocks.len();
     let r = copy.as_ref().map_or(r, |(_, copy)| copy);
-    let xmm = xmm.as_ref().filter(|_| !direct_xmm && divided.is_none());
+    let flow = vectors.then(|| {
+        // A leaf's copy or a call of its values, neither with any registers in it.
+        let kept = |(bi, b): (usize, &Block)| {
+            let Some(Op::Call(c)) = b.ops.last() else {
+                return false;
+            };
+            let Op::Const(pc) = b.ops[c.exit.pc as usize] else {
+                return false;
+            };
+            let guarded = !bodies_form
+                && (callback_body
+                    || leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_body(r, true));
+            c.cont.is_some()
+                && !guarded
+                && match leaves.iter().find(|l| l.pc == pc) {
+                    Some(l) => tail.is_none() && vec_mask(l) == 0 && leaf::inline_return(l),
+                    None if bodies_form => false,
+                    None => {
+                        let site = calls.get(bi).copied().flatten();
+                        site.is_some_and(|s| s.signature.pc == pc)
+                            && direct_entry(pc, links.by_pc, tc).is_some()
+                    }
+                }
+        };
+        vec_state::Flow::new(r, r.blocks.iter().enumerate().map(kept).collect())
+    });
+    if let Some(flow) = &flow {
+        for (i, &(at, to)) in entered.iter().enumerate().rev() {
+            let mut load = String::new();
+            vec_state::copy(&mut load, flow.entry(to), true, &format!("vin{i}"));
+            entry.insert_str(at, &load);
+        }
+    }
     let mut link_slots = Vec::new();
     let predict = tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Normal);
+    let live = if bodies_form {
+        body::reachable(r, incoming.keys().copied().chain(copies..r.blocks.len()))
+    } else {
+        vec![true; r.blocks.len()]
+    };
     for bi in 0..r.blocks.len() {
+        if !live[bi] {
+            bodies.push((String::new(), Vec::new()));
+            continue;
+        }
         let link = predict.then(|| ranges::link(r, bi)).flatten();
         if link.and_then(ranges::Link::store).is_some() {
             link_slots.push(bi);
         }
-        let vmask = xmm.as_ref().map_or(vmask, |m| (vmask & !0xff) | m.live[bi]);
         let copied_return = copy
             .as_ref()
             .and_then(|(source, _)| (*source == bi).then_some(original_count as B));
@@ -4929,6 +5066,7 @@ fn emit_with<'a>(
                 resumed: 0,
             });
         let mut lx = Lx {
+            wasm: links.wasm,
             depths,
             depth: depth_at(r.blocks[bi].pc),
             bad_depth: false,
@@ -4955,6 +5093,11 @@ fn emit_with<'a>(
             returns_flags: guarded_regs
                 || values.is_some()
                 || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
+            row: links.row,
+            reads_flags: links.reads_flags,
+            flag_returns: links.returns_flags,
+            mid: matches!(mode, EntryMode::OtherEntry),
+            facts: links.facts,
             guarded_return,
             forward_callbacks: private_callbacks.get(bi).is_some_and(Option::is_some)
                 || guarded_sites.get(bi) == Some(&true),
@@ -4977,6 +5120,12 @@ fn emit_with<'a>(
             self_loop,
             div_merges: &mut div_merges,
             linear_bases: 0,
+            addresses: links.addresses,
+            apart: if links.addresses == Addresses::Wrapping {
+                ranges::Apart::default()
+            } else {
+                ranges::neighbours_apart(&r.blocks[bi])
+            },
             native_sse,
             dirty: write.pending,
             resumed: write.resumed,
@@ -4990,6 +5139,8 @@ fn emit_with<'a>(
             tc,
             decls: std::mem::take(decls),
             vmask,
+            vec: flow.as_ref(),
+            at: 0,
             fast: 0..0,
             fast_suffix: None,
             preserve_accesses: tc.is_some()
@@ -5080,7 +5231,21 @@ fn emit_with<'a>(
         }
         bodies.push((lx.body, lx.cold_flags));
     }
+    let leaf_copy = leaves.iter().any(|l| l.pc == r.pc);
     let head = match (tc.is_some(), &mode) {
+        _ if links.row.is_some() => {
+            let row = links.row.unwrap();
+            let (name, linkage, more) = match mode {
+                EntryMode::OtherEntry if row.mid_apart => {
+                    (body::mid_symbol(r.pc), "dso_local ", row.mid_section)
+                }
+                _ if leaf_copy => (body::leaf_symbol(r.pc), "internal ", " alwaysinline"),
+                // Bodies are externally linked within the generated image.
+                // Direct calls need no indirection through the GOT.
+                _ => (body::symbol(r.pc), "dso_local ", ""),
+            };
+            row.define_as(&name, linkage, more).trim_end().to_string()
+        }
         (true, _) if values.is_some() => values.unwrap().head(true),
         (true, EntryMode::OtherEntry) => format!(
             "define internal i64 @t_{:x}_resume({params}, ptr %mem, i32 %pc_in) noinline cold {{",
@@ -5114,6 +5279,8 @@ fn emit_with<'a>(
             r.pc
         ),
     };
+    let mut texts: Vec<&mut String> = bodies.iter_mut().map(|(body, _)| body).collect();
+    body::thread_state(links.row, &mut entry, &mut texts);
     let _ = writeln!(out, "{head}\nentry:");
     for bi in link_slots {
         let _ = writeln!(
@@ -5128,7 +5295,7 @@ fn emit_with<'a>(
         plan.init(out);
     }
     let _ = writeln!(out, "{entry}");
-    for (bi, (body, cold_flags)) in bodies.iter().enumerate() {
+    for (bi, (body, cold_flags)) in bodies.iter().enumerate().filter(|(bi, _)| live[*bi]) {
         let _ = writeln!(out, "b{bi}:");
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
         let wide = tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc));

@@ -1446,7 +1446,7 @@ pub fn x87_test_plan(
             )
         })
         .collect();
-    let part = partition_selected(&blocks, jumps, entry, &[], |_| true, None);
+    let part = partition_selected(&blocks, jumps, entry, &[], |_| true, |_| false, None);
     let f = part.funcs.iter().find(|f| f.entry == entry)?;
     ir_depths(f, &part, &blocks, &ret_depths(&part, &blocks), pcs)
 }

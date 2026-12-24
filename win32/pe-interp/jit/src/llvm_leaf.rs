@@ -917,9 +917,10 @@ impl Lx<'_> {
                 depth_slot(&format!("{me}dp"))
             );
         }
+        let load = self.shared_load(Shared::MaxDepth);
         let _ = writeln!(
             self.body,
-            "  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
+            "  {me}limit = {load}, !tbaa !9
   {me}ok = icmp ult i32 {me}depth, {me}limit
   br i1 {me}ok, label %{run}, label %{blocked}, !prof !5"
         );
@@ -1055,14 +1056,14 @@ impl Lx<'_> {
             }
             self.label(slow.clone());
             if private {
-                self.dispatch_state(false, "finish_out");
+                self.dispatch_state(false);
             }
             let _ = writeln!(
                 self.body,
                 "  {me}other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 {me}res)"
             );
             if private {
-                self.dispatch_state(true, "finish_in");
+                self.dispatch_state(true);
             }
             let _ = writeln!(self.body, "  br label %{join}");
             extra = format!(", [ {me}other, %{slow} ]");

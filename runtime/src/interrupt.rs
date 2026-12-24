@@ -14,6 +14,27 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::Context;
 
+/// The value of a word another thread may write, for code that reads it all the time (a call, a
+/// loop head, an x87 operation): a relaxed load.
+///
+/// On wasm a plain load, which reads an aligned word whole there too: wasm has no relaxed atomic,
+/// and Safari compiles its atomic load as an atomic add of 0. Nothing else is synchronized by any
+/// of these words. Volatile, so that LLVM keeps the load where it is written; but Safari may still
+/// move a plain load out of a loop that neither stores nor calls, so each use says why that does
+/// no harm or can't happen. tc's IR reads them the same way (jit llvm.rs shared_load).
+macro_rules! polled {
+    ($word:expr) => {{
+        #[cfg(target_family = "wasm")]
+        // SAFETY: the word is a static atomic's, so valid and aligned; a race with a store gives
+        // the old or the new value.
+        let value = unsafe { $word.as_ptr().read_volatile() };
+        #[cfg(not(target_family = "wasm"))]
+        let value = $word.load(std::sync::atomic::Ordering::Relaxed);
+        value
+    }};
+}
+pub(crate) use polled;
+
 /// The current bound on nested translated calls: the configured one (`LIMIT`), or 0 while an
 /// interrupt is requested.
 #[unsafe(export_name = "tcir_max_depth")]
@@ -24,12 +45,9 @@ static HANDLER: OnceLock<fn(&mut Context)> = OnceLock::new();
 /// The bound translated calls compare their depth with (read at every call).
 #[inline(always)]
 pub fn max_depth() -> u32 {
-    // On the web the page writes it: a plain load of shared memory (an atomic load is a
-    // stronger, costlier instruction on some engines, and nothing else is synchronized by it).
-    #[cfg(target_family = "wasm")]
-    return unsafe { MAX_DEPTH.as_ptr().read_volatile() };
-    #[cfg(not(target_family = "wasm"))]
-    MAX_DEPTH.load(Ordering::Relaxed)
+    // Read before a call. Read once for a loop whose calls were all inlined, it would only make
+    // an interrupt wait for the loop's end.
+    polled!(MAX_DEPTH)
 }
 
 pub fn set_max_depth(limit: u32) {
@@ -255,7 +273,8 @@ pub fn set_atomic_locked(on: bool) {
 
 #[inline(always)]
 pub fn atomic_locked() -> bool {
-    ATOMIC_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
+    // Fixed while guest code runs: a loop may as well read it once.
+    polled!(ATOMIC_LOCKED)
 }
 
 /// Translated modules whose lock-prefixed instructions (and xchg with memory) are atomic: tc
@@ -332,7 +351,9 @@ pub fn set_safepoint_hook(f: fn()) {
 #[inline(always)]
 pub fn loop_barrier() {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    if SAFEPOINT_REQUESTS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+    // The loop must read this each time round. The call below is in the loop and may write
+    // anything, so the load stays there (checked in the built module, web/wasm_requests.py).
+    if polled!(SAFEPOINT_REQUESTS) != 0 {
         safepoint();
     }
 }

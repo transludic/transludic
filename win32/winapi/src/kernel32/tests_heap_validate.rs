@@ -44,15 +44,16 @@ fn heap_validate_checks_handle_and_pointer() {
             assert!(!HeapValidate(&mut ctx, heap, 0, buffer + 0x40)); // 283-285
             assert_eq!(last_error(), 0xdead_beef);
 
-            // The inlined heap paths still take kernel32's state lock.
+            // The heap paths take the heap's own lock and not kernel32's state lock: the
+            // handle was asked for above, so the heap's table has it (heap/owner.rs).
             let locks = state::LOCKS_TAKEN.get();
             let ptr = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0); // 287
-            assert_eq!(state::LOCKS_TAKEN.get(), locks + 1);
+            assert_eq!(state::LOCKS_TAKEN.get(), locks);
             assert_ne!(ptr, 0);
             assert!(HeapValidate(&mut ctx, heap, 0, ptr)); // 295-296
             let locks = state::LOCKS_TAKEN.get();
             assert!(HeapFree(&mut ctx, heap, 0, crate::Ptr::new(ptr)));
-            assert_eq!(state::LOCKS_TAKEN.get(), locks + 1);
+            assert_eq!(state::LOCKS_TAKEN.get(), locks);
             assert!(!HeapValidate(&mut ctx, heap, 0, ptr)); // 299-301
             assert_eq!(last_error(), 0xdead_beef);
             // Another heap's block.

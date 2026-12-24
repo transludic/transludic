@@ -482,9 +482,10 @@ impl SelfLoop {
         if self.relative {
             let _ = writeln!(lx.body, "  {me}depth = add nuw i32 {me}index, %outer");
         }
+        let load = lx.shared_load(Shared::MaxDepth);
         let _ = writeln!(
             lx.body,
-            "  {me}limit = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9
+            "  {me}limit = {load}, !tbaa !9
   {me}ok = icmp ult i32 {me}depth, {me}limit
   br i1 {me}ok, label %{go}, label %{blocked}, !prof !5"
         );

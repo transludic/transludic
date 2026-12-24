@@ -82,21 +82,24 @@ fn tc_rep_bulk() {
     const DELTA: [i32; 8] = [0x40, 1, 2, 4, -1, -2, -4, 0];
     for (what, size, movs, rep) in forms {
         for down in [false, true] {
-            let (name, body): (String, Asm) = case(format!("{what}, df {down}"), move |a| {
-                a.mov(ebp, dword_ptr(ebx))?;
-                a.lea(eax, dword_ptr(edx + 0x1234_5678))?;
-                a.cmp(edx, 0x4000_0000)?;
-                if down {
-                    a.std()?;
-                }
-                rep(a)?;
-                if down {
-                    a.cld()?;
-                }
-                a.setb(byte_ptr(DATA + 0x1f0))?;
-                a.mov(edx, dword_ptr(ebx))?;
-                a.ret()
-            });
+            let mk = || -> (String, Asm) {
+                case(format!("{what}, df {down}"), move |a| {
+                    a.mov(ebp, dword_ptr(ebx))?;
+                    a.lea(eax, dword_ptr(edx + 0x1234_5678))?;
+                    a.cmp(edx, 0x4000_0000)?;
+                    if down {
+                        a.std()?;
+                    }
+                    rep(a)?;
+                    if down {
+                        a.cld()?;
+                    }
+                    a.setb(byte_ptr(DATA + 0x1f0))?;
+                    a.mov(edx, dword_ptr(ebx))?;
+                    a.ret()
+                })
+            };
+            let name = mk().0;
             // Each run's memory, esi, edi, ecx and edx at the start.
             let pre: Mutex<BTreeMap<usize, (Vec<u8>, [u32; 4])>> = Mutex::new(BTreeMap::new());
             let prep = |k: usize, ctx: &mut Context| {
@@ -156,12 +159,26 @@ fn tc_rep_bulk() {
                 prep: &prep,
                 oracle: &oracle,
             };
-            check_hooked(
-                "tc_rep_bulk",
-                vec![fun(&name, body, vec![])],
-                COUNTS.len() * DELTA.len(),
-                &hooks,
-            );
+            // x86-64: the long counts are the host's own rep movs or stos when the direction
+            // is up; down they stay the runtime's.
+            for native in [false, true] {
+                crate::tests_tcexec_fns::check_target(
+                    "tc_rep_bulk",
+                    vec![fun(&name, mk().1, vec![])],
+                    COUNTS.len() * DELTA.len(),
+                    &hooks,
+                    native,
+                    |ll| {
+                        let host = format!("asm sideeffect \"rep {}", &what[what.len() - 5..]);
+                        let host = host.replace("movsd", "movsl").replace("stosd", "stosl");
+                        assert_eq!(ll.contains(&host), native, "{name}: {host}");
+                        assert!(
+                            ll.contains("@tcir_rep_"),
+                            "{name}: the runtime's call stays"
+                        );
+                    },
+                );
+            }
         }
     }
 }
@@ -465,14 +482,14 @@ fn tc_rep_at_a_jump_target() {
 }
 
 /// The module `ll` after the passes it is built with, as text; None without the tools.
-fn optimized(ll: &str, name: &str) -> Option<String> {
+pub(crate) fn optimized(ll: &str, name: &str) -> Option<String> {
     static FILES: AtomicU32 = AtomicU32::new(0);
     let opt = crate::tests_ir::tool("opt")?;
     let n = FILES.fetch_add(1, Ordering::Relaxed);
     let src = std::env::temp_dir().join(format!("theseus-{name}-{}-{n}.ll", std::process::id()));
     std::fs::write(&src, ll).unwrap();
     let out = std::process::Command::new(opt)
-        .args(crate::tests_tcexec_fma::tool_args(ll).0)
+        .args(crate::tests_tcexec_opt::opt_args(ll))
         .args(["-S", "-o", "-"])
         .arg(&src)
         .output()
@@ -554,7 +571,6 @@ fn tc_rep_constant_count() {
                     prep: &prep,
                     oracle: &oracle,
                 },
-                false,
                 |ll| {
                     let Some(built) = optimized(ll, "tc_rep_constant_count") else {
                         return;

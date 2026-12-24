@@ -55,8 +55,8 @@ fn arguments(text: &str) -> Vec<&str> {
 /// What the names of compiled functions and of their helpers start with: a function and its other
 /// bodies, a loop's copy of a helper, the helpers of a profiled call in the same module and in
 /// another one, and a function's entries for the dispatcher and for a profiled call.
-const PREFIXES: [&str; 7] = [
-    "@t_", "@tcip_", "@tcig_", "@tcipa_", "@tg_", "@tgp_", "@tgd_",
+const PREFIXES: [&str; 10] = [
+    "@t_", "@tcip_", "@tcig_", "@tcipa_", "@tg_", "@tgp_", "@tgd_", "@tr_", "@tm_", "@tl_",
 ];
 
 /// Each use of a name that starts with one of `PREFIXES`: the word before it that says what it is
