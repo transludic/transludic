@@ -1463,6 +1463,9 @@ mod tests_addr16;
 #[cfg(test)]
 mod tests_cache;
 #[cfg(test)]
+#[path = "../../win32/pe-interp/jit/src/tests_child.rs"]
+mod tests_child;
+#[cfg(test)]
 mod tests_code_copy;
 #[cfg(test)]
 mod tests_divide;

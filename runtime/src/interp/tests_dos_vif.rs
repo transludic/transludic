@@ -16,8 +16,12 @@ const DOS_IF: &[u8] = &[
 /// the context's flags. The context's own IF is set first, so a pass shows the virtual one.
 #[test]
 fn flat_dos_interrupt_flag() {
+    // In a process of its own: the hooks stay, and the tests of a Windows program need none.
+    let name = concat!(module_path!(), "::flat_dos_interrupt_flag");
+    if !super::tests_epoch::in_child("THESEUS_DOS_VIF_TEST_CHILD", name) {
+        return;
+    }
     let _serial = serial();
-    // The same hooks as tests_real's: the first set stays.
     crate::dos::set_hooks(crate::dos::Hooks {
         int: super::tests_real::hook_int,
         port_in: super::tests_real::hook_in,
