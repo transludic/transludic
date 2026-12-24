@@ -1911,13 +1911,13 @@ impl<'a> Fe<'a> {
             }
             End::JmpInd => {
                 let t = self.ind_target(i);
-                // A jump table (tc): the known targets that are blocks, by compare and branch
-                // (LLVM makes the chain a switch); any other address leaves.
+                // A jump table (tc): the known targets, by compare and branch (LLVM makes the
+                // chain a switch). One that is no block here (another function's entry, a
+                // sibling chunk's block) leaves as a direct jump to it does: the facts take
+                // the way out behind the compares for one the table never takes
+                // (facts.rs `table_default`).
                 let known = self.f.jumps.get(&i.ip32()).cloned().unwrap_or_default();
                 for pc in known {
-                    if self.f.block_of(pc, frame).is_none() {
-                        continue;
-                    }
                     let want = self.c(pc);
                     let same = self.bin(Bin::Eq, t, want);
                     let tg = self.target(pc, frame, EXIT_JUMP, at, n);

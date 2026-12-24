@@ -588,12 +588,13 @@ pub fn analyze(
             let out = |x: &Exit| match (x.kind, konst(x.pc)) {
                 // The jump to a sibling chunk (front.rs `Formed::with_siblings`, `with_chunks`).
                 (EXIT_RET | EXIT_CHUNK, Some(t)) if r.split => code(t),
-                (EXIT_RET, _) => Way::Return,
+                // An indirect jump out of a chunk leaves so too: only a `ret` returns.
+                (EXIT_RET, _) if !r.split || Walk::pops(x, &b.ops) => Way::Return,
                 (EXIT_JUMP | EXIT_NEXT, Some(t)) => match code(t) {
                     Way::Anything if outside(x.at).is_some() => Way::Nothing,
                     w => w,
                 },
-                (EXIT_JUMP | EXIT_NEXT, None) => {
+                (EXIT_RET | EXIT_JUMP | EXIT_NEXT, None) => {
                     if Walk::table_default(&b.ops, x.pc) {
                         Way::Side
                     } else if outside(x.at).is_some() || tails.contains(&x.at) {
