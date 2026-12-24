@@ -2309,6 +2309,19 @@ impl Lx<'_> {
                 Op::Spin(true) => {
                     let _ = writeln!(self.body, "  call void @tcir_spin()");
                 }
+                Op::Barrier => {
+                    // Rust mode's `runtime::loop_barrier()`: compiler_fence, then one relaxed
+                    // load and a cold call that returns. Nothing is spilled for it: the hook
+                    // reads no guest CPU state (winapi gil.rs safepoint), as in Rust mode.
+                    let (go, sp) = (self.fresh("bag"), self.fresh("bas"));
+                    let _ = writeln!(
+                        self.body,
+                        "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = load atomic i32, ptr @tcir_safepoint_requests monotonic, align 4\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
+                    );
+                    self.label(sp);
+                    let _ = writeln!(self.body, "  call void @tcir_safepoint()\n  br label %{go}");
+                    self.label(go);
+                }
                 Op::Rdtsc => {
                     let _ = writeln!(
                         self.body,
@@ -4106,6 +4119,11 @@ fn module_tc_inner(
         // and output alias. Hint only that path, so unrolling does not
         // preempt LLVM's vectorizer on independent ranges.
         s += "!12 = distinct !{!12, !13}\n!13 = !{!\"llvm.loop.vectorize.followup_epilogue\", !14}\n!14 = !{!\"llvm.loop.unroll.count\", i32 4}\n";
+    }
+    if s.contains("@tcir_safepoint_requests") {
+        // ir::Op::Barrier: the runtime's request word (interrupt.rs SAFEPOINT_REQUESTS) and
+        // its hook's entry (runtime tcir.rs).
+        s += "@tcir_safepoint_requests = external hidden global i32\ndeclare void @tcir_safepoint() cold\n";
     }
     // The object cache keys the entire module text. Unused branch weights
     // would invalidate unrelated functions when switching x87 modes.
