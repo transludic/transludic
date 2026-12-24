@@ -301,6 +301,8 @@ pub(crate) struct Fun {
     /// compare before each of these addresses, and how many of the runs must leave there
     /// (EXIT_GUARD), in the state the interpreter reaches it in; the other runs return.
     pub site: Option<(Vec<(u32, Vec<front::ByteCheck>)>, usize)>,
+    /// Of those sites, the ones with other versions compiled in (front::Formed::with_versions).
+    pub versions: Vec<(u32, front::Versions)>,
     /// Enter at this block start (its index among the function's blocks) instead of the
     /// function's own address, the compiled function and the interpreter alike: tc's dispatch
     /// enters a function at any block (front::tcfn::lower's entries).
@@ -345,6 +347,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         count: None,
         writable: false,
         site: None,
+        versions: Vec::new(),
         enter: 0,
         dos: None,
         overlap: Vec::new(),
@@ -1151,6 +1154,7 @@ pub(crate) fn check_target(
             .with_atomics(f.atomics)
             .with_patched(patched)
             .with_checks(f.site.iter().flat_map(|(c, _)| c.iter().cloned()).collect())
+            .with_versions(f.versions.iter().cloned().collect())
             .with_count(f.count.is_some());
         let (r, st) = front::tcfn::lower(&formed);
         assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);

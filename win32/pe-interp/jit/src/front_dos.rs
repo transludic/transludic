@@ -91,10 +91,14 @@ pub(super) fn bare(i: &Instruction) -> Instruction {
 }
 
 /// The traps of a flat DOS module: the exceptions and privileged stops of `tcfn::is_trap`,
-/// without int n, ins and outs of bytes and words, which are lowered.
+/// without int n, ins and outs, which are lowered.
 pub(super) fn is_trap(i: &Instruction) -> bool {
     use Mnemonic::*;
-    tcfn::is_trap(i) && !matches!(i.mnemonic(), Int | Insb | Insw | Outsb | Outsw)
+    tcfn::is_trap(i)
+        && !matches!(
+            i.mnemonic(),
+            Int | Insb | Insw | Insd | Outsb | Outsw | Outsd
+        )
 }
 
 /// How `i` ends a block, as `tcfn::end_of` (`other`) says for a Windows module.
@@ -113,6 +117,34 @@ pub(super) fn end_of(
     }
 }
 
+/// The system instruction `i` is, as an index of runtime's `STOPS`: the compiled code stops
+/// there with a report.
+fn stop_of(i: &Instruction) -> Option<u32> {
+    use Mnemonic::*;
+    let system = |n| {
+        let r = i.op_register(n);
+        i.op_kind(n) == OpKind::Register && (r.is_cr() || r.is_dr() || r.is_tr())
+    };
+    let name = match i.mnemonic() {
+        Mov if system(0) || system(1) => return Some(0),
+        Clts => "clts",
+        Invd => "invd",
+        Wbinvd => "wbinvd",
+        Invlpg => "invlpg",
+        Lgdt => "lgdt",
+        Lidt => "lidt",
+        Lldt => "lldt",
+        Lmsw => "lmsw",
+        Ltr => "ltr",
+        Sgdt => "sgdt",
+        Sidt => "sidt",
+        Sldt => "sldt",
+        Str => "str",
+        _ => return None,
+    };
+    STOPS.iter().position(|s| s.0 == name).map(|n| n as u32)
+}
+
 /// Why an instruction inside a block can't be lowered.
 pub(super) fn refused(i: &Instruction) -> Option<&'static str> {
     use Code::*;
@@ -124,7 +156,8 @@ pub(super) fn refused(i: &Instruction) -> Option<&'static str> {
         )
     };
     match i.mnemonic() {
-        Insb | Insw | Outsb | Outsw => return None,
+        Insb | Insw | Insd | Outsb | Outsw | Outsd | Lar | Lsl => return None,
+        _ if stop_of(i).is_some() => return None,
         Maskmovq | Maskmovdqu => return Some("maskmov through a segment"),
         _ if (0..i.op_count()).any(string) => return Some("16-bit string addressing"),
         Push if i.stack_pointer_increment() == -2 => return None,
@@ -165,6 +198,11 @@ impl Fe<'_> {
     pub(super) fn dos(&mut self, i: &Instruction) -> bool {
         use Mnemonic::*;
         let plain = bare(i);
+        if let Some(n) = stop_of(i) {
+            let (at, func) = (self.c(i.ip32()), self.c(self.f.pc));
+            self.call_dos(STOP + n, at, func);
+            return true;
+        }
         if tcfn::is_rep_bulk(&plain) {
             self.rep_bulk(i);
             return true;
@@ -199,7 +237,8 @@ impl Fe<'_> {
                 };
                 self.call_dos(id, port, v);
             }
-            Insb | Insw | Outsb | Outsw => {
+            Lar | Lsl => self.descriptor(i),
+            Insb | Insw | Insd | Outsb | Outsw | Outsd => {
                 let how = self.string_port(i);
                 let (how, zero) = (self.c(how), self.c(0));
                 self.call_dos(STR_IO, how, zero);
@@ -369,14 +408,56 @@ impl Fe<'_> {
         };
         let on = |c: bool, bit: u32| if c { bit } else { 0 };
         on(
-            matches!(i.mnemonic(), Mnemonic::Outsb | Mnemonic::Outsw),
+            matches!(
+                i.mnemonic(),
+                Mnemonic::Outsb | Mnemonic::Outsw | Mnemonic::Outsd
+            ),
             STR_OUT,
+        ) | on(
+            matches!(i.mnemonic(), Mnemonic::Insd | Mnemonic::Outsd),
+            STR_DWORD,
         ) | on(
             matches!(i.mnemonic(), Mnemonic::Insw | Mnemonic::Outsw),
             STR_WORD,
         ) | on(i.has_rep_prefix() || i.has_repne_prefix(), STR_REP)
             | on(short, STR_ADDR16)
             | seg << STR_SEG
+    }
+
+    /// lar and lsl (Intel SDM vol. 2A): the selector is the source's low word; ZF set and the
+    /// destination loaded where it has a descriptor, else ZF clear and the destination kept.
+    /// The other flags stay.
+    fn descriptor(&mut self, i: &Instruction) {
+        let sel = match i.op1_kind() {
+            OpKind::Memory => {
+                let a = self.ea(i);
+                self.load(2, false, a)
+            }
+            _ => {
+                let v = self.reg32(i.op1_register().full_register32());
+                self.binc(Bin::And, v, 0xffff)
+            }
+        };
+        let zero = self.c(0);
+        let rights = self.ask_dos(LAR, sel, zero);
+        let v = if i.mnemonic() == Mnemonic::Lar {
+            rights
+        } else {
+            self.ask_dos(LSL, sel, zero)
+        };
+        let none = self.emit(Op::Eqz(rights));
+        let (to, size) = (i.op0_register(), i.op0_register().size() as u8);
+        let v = self.mask(v, size);
+        let old = self.get_reg(to);
+        let v = self.emit(Op::Select(none, old, v));
+        self.set_reg(to, v);
+        let f = self.cur_flags();
+        let f = self.binc(Bin::And, f, !ZF);
+        let some = self.emit(Op::Eqz(none));
+        let z = self.binc(Bin::Shl, some, 6);
+        self.flags = Some(self.bin(Bin::Or, f, z));
+        self.pending = None;
+        self.applied = false;
     }
 
     fn push(&mut self, size: u8, v: V) {
@@ -425,7 +506,7 @@ impl Fe<'_> {
         if !short_address(i) {
             return self.ea_offset(i);
         }
-        let mut a = match self.f.patched.get(&i.ip32()).map(|p| p.disp) {
+        let mut a = match self.patched.get(&i.ip32()).map(|p| p.disp) {
             Some((o, n @ (1 | 2))) => {
                 let at = self.c(i.ip32().wrapping_add(o as u32));
                 self.load(n, n == 1, at)

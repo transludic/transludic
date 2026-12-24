@@ -121,6 +121,16 @@ fn on_out(ctx: &mut Context, port: u16, size: usize, v: u32) {
     note(ctx, "out", port as u32, size as u32, v);
 }
 
+/// The selectors' descriptors: es's a 4 GB data segment, fs's a 16-bit one of 64 KB; no others.
+fn descriptor(sel: u16) -> Option<dos::Descriptor> {
+    let (limit, rights) = match sel {
+        SEL_ES => (0xffff_ffff, 0x00c0_f200),
+        SEL_FS => (0x0000_ffff, 0x0000_f300),
+        _ => return None,
+    };
+    Some(dos::Descriptor { limit, rights })
+}
+
 /// The tick's handler: counts at DATA + 0x10 and, for ebp = 1, changes edx and CF.
 fn on_irq(ctx: &mut Context) {
     note(ctx, "irq", 0, 0, 0);
@@ -140,6 +150,7 @@ fn alone(name: &str) -> bool {
             int: on_int,
             port_in: on_in,
             port_out: on_out,
+            descriptor,
         });
         interrupt::set_handler(on_irq);
         for (sel, base) in BASES {
@@ -504,6 +515,187 @@ fn tc_dos_string_ports() {
             bad
         },
     );
+}
+
+/// insd and outsd (Intel SDM vol. 2A INS, vol. 2B OUTS): four bytes a step, both directions.
+#[test]
+fn tc_dos_string_ports_dword() {
+    if !alone("tc_dos_string_ports_dword") {
+        return;
+    }
+    run(
+        "tc_dos_string_ports_dword",
+        false,
+        one(case("insd and outsd", |a| {
+            a.mov(edx, 0x1f0)?;
+            a.outsd()?;
+            a.mov(ecx, 2)?;
+            a.rep().outsd()?;
+            a.insd()?;
+            a.lea(edi, dword_ptr(edi + 8))?;
+            a.std()?;
+            a.mov(ecx, 2)?;
+            a.rep().insd()?;
+            a.cld()?;
+            a.ret()
+        })),
+        none,
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            let src = |n: u32| ("out", 0x1f0, 32, get(&p.mem, DATA + 4 * n, 4));
+            let mut asked = vec![src(0), src(1), src(2)];
+            asked.extend([("in", 0x1f0, 32, 0); 3]);
+            want(&mut bad, "asked", e.asked(), asked);
+            want(&mut bad, "esi", e.out.regs[ESI], DATA + 12);
+            want(&mut bad, "edi", e.out.regs[EDI], p.regs[EDI] + 4);
+            want(&mut bad, "ecx", e.out.regs[ECX], 0);
+            for (at, n) in [(0, 1), (12, 2), (8, 3)] {
+                want(&mut bad, "insd", e.mem(p.regs[EDI] + at, 4), input(n));
+            }
+            bad
+        },
+    );
+}
+
+/// lar and lsl (Intel SDM vol. 2A): with a descriptor, ZF set and the destination loaded (its
+/// low word with a 66h prefix, the rest of the register kept); a selector without one, or a
+/// null one, ZF clear and the destination kept. The selector is the source's low word; the
+/// other flags stay. The interpreter has neither.
+#[test]
+fn tc_dos_descriptors() {
+    if !alone("tc_dos_descriptors") {
+        return;
+    }
+    const SELS: [u32; 6] = [
+        SEL_ES as u32,
+        0xabcd_0000 | SEL_FS as u32,
+        SEL_GS as u32,
+        0,
+        3,
+        0xffff_0000 | SEL_ES as u32,
+    ];
+    let sel = |k: usize| SELS[k % SELS.len()];
+    // The flags before each: CF and ZF from k. setcc's bytes go to esi.
+    let body = case("lar and lsl", |a| {
+        for (n, bytes) in [
+            &[0x0f, 0x02, 0xc1][..],   // lar eax, ecx
+            &[0x0f, 0x03, 0xd1],       // lsl edx, ecx
+            &[0x66, 0x0f, 0x02, 0xd9], // lar bx, cx
+            &[0x66, 0x0f, 0x03, 0x2f], // lsl bp, [edi]
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = 0x40 + 2 * n as i32;
+            a.cmp(eax, eax)?; // ZF
+            a.bt(dword_ptr(edi + 4), 0)?; // CF; ZF stays
+            a.db(bytes)?;
+            a.sete(byte_ptr(esi + at))?;
+            a.setb(byte_ptr(esi + at + 1))?;
+        }
+        a.ret()
+    });
+    run(
+        "tc_dos_descriptors",
+        false,
+        one(body),
+        |k, ctx| {
+            ctx.cpu.regs.ecx = sel(k);
+            let at = ctx.cpu.regs.edi;
+            ctx.memory.write::<u32>(at, sel(k));
+            ctx.memory.write::<u32>(at + 4, k as u32 / 6 & 1);
+        },
+        &|_, k, p, e| {
+            let mut bad = Vec::new();
+            let d = descriptor(sel(k) as u16);
+            let kept = |r: usize| p.regs[r];
+            let low = |r: usize, v: Option<u32>| {
+                v.map_or(kept(r), |v| kept(r) & 0xffff_0000 | v & 0xffff)
+            };
+            let (limit, rights) = (d.map(|d| d.limit), d.map(|d| d.rights));
+            let regs = [
+                rights.unwrap_or(kept(EAX)),
+                limit.unwrap_or(kept(EDX)),
+                low(EBX, rights),
+                low(7, limit),
+            ];
+            let r = &e.out.regs;
+            want(
+                &mut bad,
+                "eax edx ebx ebp",
+                [r[EAX], r[EDX], r[EBX], r[7]],
+                regs,
+            );
+            let flags = d.is_some() as u32 | (k as u32 / 6 & 1) << 8;
+            for n in 0..4 {
+                want(&mut bad, "ZF, CF", e.mem(DATA + 0x40 + 2 * n, 2), flags);
+            }
+            bad
+        },
+    );
+}
+
+/// System instructions (runtime tcir_dos STOPS): the compiled code stops with a report that
+/// names the instruction, its address and its function. The code after one never runs, nor
+/// does the interpreter.
+#[test]
+fn tc_dos_system_instructions_stop() {
+    use crate::tests_tcexec_fns::{CODE, blocks_of, init, load, stubs};
+    use crate::{front, ir, llvm};
+    if !alone("tc_dos_system_instructions_stop") {
+        return;
+    }
+    for (n, (name, bytes)) in [
+        ("mov to or from a control", &[0x0f, 0x20, 0xc0][..]), // mov eax, cr0
+        ("mov to or from a control", &[0x0f, 0x22, 0xc0]),     // mov cr0, eax
+        ("mov to or from a control", &[0x0f, 0x23, 0xf8]),     // mov dr7, eax
+        ("sidt", &[0x0f, 0x01, 0x0c, 0x24]),
+        ("sgdt", &[0x0f, 0x01, 0x04, 0x24]),
+        ("lidt", &[0x0f, 0x01, 0x1c, 0x24]),
+        ("lgdt", &[0x0f, 0x01, 0x14, 0x24]),
+        ("lmsw", &[0x0f, 0x01, 0xf0]),
+        ("invlpg", &[0x0f, 0x01, 0x38]),
+        ("sldt", &[0x0f, 0x00, 0xc0]),
+        ("str", &[0x0f, 0x00, 0xc8]),
+        ("lldt", &[0x0f, 0x00, 0xd0]),
+        ("ltr", &[0x0f, 0x00, 0xd8]),
+        ("clts", &[0x0f, 0x06]),
+        ("invd", &[0x0f, 0x08]),
+        ("wbinvd", &[0x0f, 0x09]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // mov ecx, 7; the instruction; mov ecx, 8; ret
+        let code = [&[0xb9, 7, 0, 0, 0][..], bytes, &[0xb9, 8, 0, 0, 0, 0xc3]].concat();
+        let blocks = blocks_of(&code, CODE, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let f =
+            front::tcfn::form_dos(CODE, &refs, false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let r = front::tcfn::lower(&f).0;
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        let ll = llvm::module_tc_target(&[&r], &|_| None, false, false);
+        let tag = format!("dos_stop{n}");
+        let Some(m) = load(&ll, &stubs(&Default::default()), &tag, &[CODE]) else {
+            return;
+        };
+        let mut ctx = crate::tests_exec::test_ctx(1);
+        init(&mut ctx, 0);
+        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0])
+        }))
+        .expect_err(name);
+        let text = e.downcast_ref::<String>().cloned().unwrap_or_default();
+        let at = CODE + 5;
+        assert!(
+            text.contains(name) && text.contains(&format!("at {at:#x} in function {CODE:#x}")),
+            "{name}: {text}"
+        );
+        let failure = runtime::take_failure();
+        assert_eq!(failure, Some(("dos-system-instruction", at)), "{name}");
+        assert_eq!(ctx.cpu.regs.ecx, 7, "{name}: the state at the stop");
+    }
 }
 
 // ---- The interrupt flag (Intel SDM vol. 2A CLI, vol. 2B STI, PUSHF, POPF: eflags bit 9).

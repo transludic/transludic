@@ -602,7 +602,33 @@ pub(super) const JIT_ONLY: &[Mnemonic] = &[];
 /// tests_tcexec_dos.rs has a test of each).
 pub(super) fn tc_supported_dos(m: Mnemonic) -> bool {
     use Mnemonic::*;
-    tc_supported(m) || matches!(m, Insb | Insw | Iretd | Outsb | Outsw | Popf | Pushf)
+    tc_supported(m)
+        || matches!(
+            m,
+            Clts | Insb
+                | Insd
+                | Insw
+                | Invd
+                | Invlpg
+                | Iretd
+                | Lar
+                | Lgdt
+                | Lidt
+                | Lldt
+                | Lmsw
+                | Lsl
+                | Ltr
+                | Outsb
+                | Outsd
+                | Outsw
+                | Popf
+                | Pushf
+                | Sgdt
+                | Sidt
+                | Sldt
+                | Str
+                | Wbinvd
+        )
 }
 
 /// The addresses `r` has a self-modified code guard at (EXIT_GUARD), in order.
@@ -687,9 +713,27 @@ pub(super) fn chunk_siblings(entry: u32, part: &Partition) -> Option<HashSet<u32
 /// Whether `i` uses vector state IR mode doesn't take: SSE when Rust mode leaves it
 /// untranslated (no tc --sse in 32-bit code). x87, MMX (Rust mode's codegen/mmx.rs, always)
 /// and translated SSE are lowered (llvm.rs vec_copy: a tc function's locals).
-fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
+pub(super) fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
     (0..i.op_count()).any(|k| {
         i.op_kind(k) == iced_x86::OpKind::Register && i.op_register(k).is_xmm() && !super::sse()
+    })
+}
+
+/// Why `i` isn't lowered though the front end could: no executed test, or the JIT's only.
+/// `dos`: in a flat DOS module.
+pub(super) fn untested(i: &iced_x86::Instruction, dos: bool) -> Option<&'static str> {
+    let m = i.mnemonic();
+    let no = if dos {
+        front::dos_lowers(i) && !tc_supported_dos(m)
+    } else {
+        front::supported(i) && !tc_supported(m)
+    };
+    no.then(|| {
+        if JIT_ONLY.contains(&m) {
+            "jit only"
+        } else {
+            "no tc test"
+        }
     })
 }
 
@@ -726,40 +770,48 @@ impl CodeGen<'_> {
             HashMap::new()
         };
         let mut checks: HashMap<u32, Vec<front::ByteCheck>> = HashMap::new();
+        let mut versions: HashMap<u32, front::Versions> = HashMap::new();
         for &(b, is) in &code {
             // Code the program rewrites (smc.rs): where Rust mode compares a site's bytes, so
             // does the IR (front::Formed::with_checks), other bytes running in the interpreter.
-            // A site with variants Rust mode translates stays Rust.
+            // The variants Rust mode translates are compiled in too (with_versions).
             for (k, i) in is.iter().enumerate() {
                 use super::smc::SiteEmit;
-                let (SiteEmit::Check(site) | SiteEmit::Full(site, _)) = self.smc_emit(is, k) else {
+                let (site, n) = match self.smc_emit(is, k) {
+                    SiteEmit::None => continue,
+                    SiteEmit::Check(site) => (site, 0),
+                    SiteEmit::Full(site, n) => (site, n),
+                };
+                let c = self.smc_byte_checks(site, i.iced.ip32());
+                if c.is_empty() {
+                    continue;
+                }
+                checks.insert(i.iced.ip32(), c);
+                let Some(v) = self.smc_versions(site, i, n, |to| f.blocks.contains(&to)) else {
                     continue;
                 };
-                if site.variants.len() > 1 {
-                    return Err(("smc site", Some((i.ip.to_addr(), i.iced.mnemonic()))));
+                for i in v.other.iter().flat_map(|o| &o.instrs) {
+                    let lowers = if dos {
+                        front::dos_lowers(i)
+                    } else {
+                        front::supported(i) || n == 0
+                    };
+                    let why = if lowers {
+                        untested(i, dos)
+                    } else {
+                        Some("unsupported")
+                    };
+                    if let Some(why) = why {
+                        return Err((why, Some((i.ip32(), i.mnemonic()))));
+                    }
                 }
-                let c = self.smc_byte_checks(site, i.iced.ip32());
-                if !c.is_empty() {
-                    checks.insert(i.iced.ip32(), c);
-                }
+                versions.insert(i.iced.ip32(), v);
             }
             if let Some(i) = is.iter().find(|i| vector_unsupported(&i.iced)) {
                 return Err(("mmx/sse", Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
-            if let Some(i) = is.iter().find(|i| {
-                if dos {
-                    front::dos_lowers(&i.iced) && !tc_supported_dos(i.iced.mnemonic())
-                } else {
-                    front::supported(&i.iced) && !tc_supported(i.iced.mnemonic())
-                }
-            }) {
-                let m = i.iced.mnemonic();
-                let why = if JIT_ONLY.contains(&m) {
-                    "jit only"
-                } else {
-                    "no tc test"
-                };
-                return Err((why, Some((i.ip.to_addr(), m))));
+            if let Some((i, why)) = is.iter().find_map(|i| Some((i, untested(&i.iced, dos)?))) {
+                return Err((why, Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
             let Some(last) = is.last() else { continue };
             if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
@@ -820,6 +872,7 @@ impl CodeGen<'_> {
             .with_atomics(self.atomics_on())
             .with_patched(patched)
             .with_checks(checks.clone())
+            .with_versions(versions)
             .with_count(super::func::count_on());
         let formed = match siblings {
             Some(s) => formed.with_siblings(s),
@@ -860,8 +913,7 @@ impl CodeGen<'_> {
         if barred != barriers {
             return Err(("loop barrier head", None));
         }
-        // Every site guarded: a block's last instruction (a jump, call, ret or rep string
-        // instruction) has no guard in the IR, and the function stays Rust.
+        // Every site guarded.
         let guarded = guard_addrs(&r);
         for (_, is) in &iced {
             if let Some(i) = is
@@ -891,7 +943,8 @@ impl CodeGen<'_> {
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             code.iter().map(|(b, v)| (*b, &v[..])).collect();
         let refused = if dos {
-            front::tcfn::blockers_dos(&refs)
+            let all = front::tcfn::blockers_dos(&refs);
+            all.into_iter().map(|r| (r.why, r.mnemonic)).collect()
         } else {
             front::tcfn::blockers(&refs)
         };

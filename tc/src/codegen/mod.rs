@@ -23,6 +23,7 @@ mod tcir;
 #[cfg(test)]
 #[path = "tcir_build.rs"]
 mod tcir_build;
+mod tcir_dos;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -69,6 +70,8 @@ mod tests_tcir_barrier;
 mod tests_tcir_cache;
 #[cfg(test)]
 mod tests_tcir_dos;
+#[cfg(test)]
+mod tests_tcir_dos_error;
 #[cfg(test)]
 mod tests_tcir_femms;
 #[cfg(test)]
@@ -153,6 +156,11 @@ fn install_quiet_hook() {
 /// Per thread, like FLAT_DOS below (parallel unit tests).
 thread_local! {
     static LONG_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether TC_IR asks for IR mode.
+pub fn ir_mode() -> bool {
+    tcir::selection().is_some()
 }
 
 pub fn long_mode() -> bool {
@@ -1699,6 +1707,8 @@ regs.esp = {stack_pointer:#x};
         let mut cold_boundaries = vec![0usize];
         let mut static_fpu = 0;
         let mut ir = tcir::Ir::default();
+        // What a flat DOS module in IR mode has that isn't lowered: an error (tcir_dos.rs).
+        let mut refused = tcir_dos::Refused::default();
         // Codegen gaps are caught per instruction (gen_instr_caught), which keeps their panics'
         // messages out of the log.
         for f in &part.funcs {
@@ -1717,6 +1727,9 @@ regs.esp = {stack_pointer:#x};
                                     f.entry,
                                     Self::ir_blockers(f, blocks, self.module.is_flat_dos()),
                                 );
+                            }
+                            if self.module.is_flat_dos() {
+                                refused.add(f, blocks, (why, at));
                             }
                             ir.unlowered.push((f.entry, why, at));
                             None
@@ -1756,6 +1769,10 @@ regs.esp = {stack_pointer:#x};
         self.cur_cold.set(false);
         if ir_sel.is_some() {
             self.finish_ir(outdir, &ir, &part)?;
+            // After the reports (ir/unlowered.txt).
+            if let Some(e) = refused.error() {
+                bail!("{e}");
+            }
             boundaries.push(self.buf.len());
         } else {
             tcir::clear_ir(outdir);

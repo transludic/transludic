@@ -119,8 +119,14 @@ fn dos_instructions_lower() {
         ("retf 8", &[0xca, 0x08, 0x00]),
         ("retfw", &[0x66, 0xcb]),
         ("call fword [ebx]; ret", &[0xff, 0x1b, 0xc3]),
+        ("jmp fword [ebx]", &[0xff, 0x2b]),
         ("mov ax, [bx+si]", &[0x67, 0x66, 0x8b, 0x00, 0xc3]),
         ("rep movsd", &[0xf3, 0xa5, 0xc3]),
+        ("insd; outsd", &[0x6d, 0x6f, 0xc3]),
+        ("lar ebx, ebx", &[0x0f, 0x02, 0xdb, 0xc3]),
+        ("lsl eax, [ebx]", &[0x0f, 0x03, 0x03, 0xc3]),
+        ("mov cr0, eax", &[0x0f, 0x22, 0xc0, 0xc3]),
+        ("sidt [esp]", &[0x0f, 0x01, 0x0c, 0x24, 0xc3]),
         ("rep stosd", &[0xf3, 0xab, 0xc3]),
     ] {
         if let Err(e) = one(true, &[(0x1000, bytes)]) {
@@ -212,13 +218,12 @@ fn refused_with_a_reason() {
         ),
         (&[0x66, 0xc3], "control flow", Mnemonic::Ret),
         (&[0x66, 0xcf], "control flow", Mnemonic::Iret),
-        (&[0xff, 0x2b], "control flow", Mnemonic::Jmp),
         (
             &[0x9a, 0, 0, 0, 0, 0x10, 0x00, 0xc3],
             "control flow",
             Mnemonic::Call,
         ),
-        (&[0x0f, 0x22, 0xc0, 0xc3], "unsupported", Mnemonic::Mov),
+        (&[0x0f, 0x00, 0xe0, 0xc3], "unsupported", Mnemonic::Verr),
     ] {
         assert_eq!(
             one(true, &[(0x1000, bytes)]).err(),

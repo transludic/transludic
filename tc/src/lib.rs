@@ -1023,6 +1023,12 @@ impl State {
         out_dir: &str,
     ) -> anyhow::Result<()> {
         self.module.check_mode(functions)?;
+        if self.module.segment_addressed() && codegen::ir_mode() {
+            anyhow::bail!(
+                "tc IR (TC_IR): this module is real-mode code, which IR mode doesn't lower, \
+                 and DOS code has no fallback"
+            );
+        }
         self.dump_blocks();
         self.detect_smc();
         if functions {
