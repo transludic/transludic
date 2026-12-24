@@ -91,6 +91,9 @@ pub const ROWS: &[Row] = &[
     guest("tcir_dispatch"),
     // The handler of a divide error is the guest's.
     guest("tcir_divide_error"),
+    // Flat DOS programs' services: an interrupt's handler is the guest's, and int 21h may end
+    // the program.
+    guest("tcir_dos"),
     pure("tcir_f2xm1"),
     // It dispatches a jump out of the function, or interprets on.
     guest("tcir_finish"),

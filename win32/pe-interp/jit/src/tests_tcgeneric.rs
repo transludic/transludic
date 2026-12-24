@@ -248,6 +248,7 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
             "tcir_divide_error",
             e!(ucu t::tcir_divide_error, _, _, _, _, _),
         ),
+        ("tcir_dos", e!(ucu runtime::tcir_dos::tcir_dos, _, _, _, _)),
         ("tcir_trap", e!(ucu t::tcir_trap, _, _)),
         ("tcir_left", e!(ucu t::tcir_left, _, _)),
         ("tcir_jump", e!(ucu t::tcir_jump, _, _)),
