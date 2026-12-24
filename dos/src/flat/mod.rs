@@ -619,6 +619,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         recent: [Context::return_from_x86; 4],
         cont_pc: 0,
         redirect: 0,
+        refused: 0,
         unwinding: false,
         depth: 0,
     };

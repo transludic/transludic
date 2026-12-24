@@ -306,6 +306,10 @@ struct Lx<'a> {
     /// Keep the original guest accesses on a loop with no scheduler check.
     preserve_accesses: bool,
     spill_slow: bool,
+    /// The copy of an x87 window that `window` outlines into a function of its own is being
+    /// written. It is given the i32 values its operations use (`x87win::inputs`) and nothing
+    /// else of the function it is called from (deusex-web issue 3033).
+    outlined: bool,
     slow: String,
     /// Shared return buffer for the outlined copies' integer live-outs, in i32s.
     scratch: usize,
@@ -1719,8 +1723,12 @@ impl Lx<'_> {
                 Op::StoreState(off, x) => {
                     // A whole packed result into its register: one store of the vector, so
                     // that LLVM keeps the register a vector across blocks (four dword stores
-                    // become four scalars, which it then joins two by two).
-                    if let Some(rest) = packed_store(&b.ops[..end], v, *off, *x) {
+                    // become four scalars, which it then joins two by two). The vector is a
+                    // value of the function its operation is in, never of a window's outlined
+                    // copy (they are barriers): that copy stores the four dwords it is given.
+                    if !self.outlined
+                        && let Some(rest) = packed_store(&b.ops[..end], v, *off, *x)
+                    {
                         lane_stored.extend(rest);
                         self.n += 1;
                         let p = format!("%b{}_s{}", self.bi, self.n);
@@ -5766,6 +5774,7 @@ windows:"#,
                     && (reduce::fill(&r.blocks[bi], bi as B).is_some()
                         || reduce::descending(&r.blocks[bi], bi as B).is_some()),
             spill_slow: false,
+            outlined: false,
             slow,
             scratch,
         };

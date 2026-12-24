@@ -77,6 +77,25 @@ fn counts() -> Asm {
     })
 }
 
+/// A read lock's wait for the writer to go: the lock's address is in the frame, `mov [ebp-20h],
+/// DATA`; the writer has it, `mov byte [DATA+2], 1`, `mov [DATA+4], 1`; then
+/// `again: mov edx,[ebp-20h]; mov dl,[edx+2]; test dl,dl; jne again; ret`.
+fn locked() -> Asm {
+    b(|a| {
+        let mut again = a.create_label();
+        a.mov(ebp, (DATA + 0x40) as i32)?;
+        a.mov(dword_ptr(ebp - 0x20), DATA as i32)?;
+        a.mov(byte_ptr(DATA + 2), 1)?;
+        a.mov(dword_ptr(DATA + 4), 1)?;
+        a.set_label(&mut again)?;
+        a.mov(edx, dword_ptr(ebp - 0x20))?;
+        a.mov(dl, byte_ptr(edx + 2))?;
+        a.test(dl, dl)?;
+        a.jne(again)?;
+        a.ret()
+    })
+}
+
 /// The function `body` at CODE, lowered with a barrier at each loop head (the targets of its
 /// backward branches) or with none, as tc ships it: (the generic text, the x86-64 text).
 fn emit(body: &Asm, name: &str, barriers: bool) -> (String, String) {
@@ -233,13 +252,14 @@ fn kept(ll: &str) -> (usize, usize) {
     (loads / fences, stores / fences)
 }
 
-/// The three loops' guest accesses per round, in the x86 code: (loads, stores).
-fn loops() -> [(&'static str, Asm, (usize, usize)); 3] {
+/// The loops' guest accesses per round, in the x86 code: (loads, stores).
+fn loops() -> [(&'static str, Asm, (usize, usize)); 4] {
     [
         ("waits", waits(), (1, 0)),
         ("publishes", publishes(), (0, 1)),
         // inc [m]: a load and a store; cmp [m], 0: a load.
         ("counts", counts(), (2, 1)),
+        ("locked", locked(), (2, 0)),
     ]
 }
 
@@ -409,15 +429,145 @@ fn at_the_loop(mem: usize, thread: &std::thread::JoinHandle<(u32, u32)>) {
 #[test]
 fn a_wait_ends_on_another_threads_write() {
     let _serial = crate::tests_exec::serial();
-    let Some(m) = loaded("a_wait_ends_on_another_threads_write", &waits(), (1, 0)) else {
+    // Each loop, and what the other thread writes at DATA to end it: the word set, the lock
+    // let go.
+    for (name, body, loads, write) in [("waits", waits(), 1, 1), ("locked", locked(), 2, 0)] {
+        let Some(m) = loaded(name, &body, (loads, 0)) else {
+            return;
+        };
+        assert_eq!(unsafe { *m.requests }, 0);
+        let (mem, thread) = start_thread(m.fns[0]);
+        at_the_loop(mem, &thread);
+        word(mem, DATA).store(write, Ordering::SeqCst);
+        let (to, _) = thread.join().unwrap();
+        assert_eq!(to, DONE, "{name}");
+    }
+}
+
+/// The page side of `a_wait_ends_on_another_threads_write_in_wasm`: the module's function on a
+/// worker, with shared memory; at its loop, this thread writes the word. Prints "ended" when the
+/// function returns, "waiting" when it hasn't after the given time.
+const WASM_THREADS: &str = r#"
+const { Worker, isMainThread, workerData, parentPort } = require('worker_threads');
+if (!isMainThread) {
+  const { mod, memory, st, mem, pc } = workerData;
+  const i = new WebAssembly.Instance(mod, { env: { memory } });
+  i.exports['t_' + pc.toString(16)](st, mem, pc);
+  parentPort.postMessage('ended');
+} else {
+  const [file, pages, st, mem, pc, data, write, wait] =
+    process.argv.slice(2).map((x, n) => (n ? Number(x) : x));
+  const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true });
+  const mod = new WebAssembly.Module(require('fs').readFileSync(file));
+  const w = new Worker(__filename, { workerData: { mod, memory, st, mem, pc } });
+  const words = new Int32Array(memory.buffer);
+  const done = (s) => { console.log(s); process.exit(0); };
+  w.on('message', done);
+  w.on('error', (e) => { console.error(e); process.exit(1); });
+  const poll = () => {
+    if (Atomics.load(words, (mem + data + 4) >> 2) !== 1) return setTimeout(poll, 1);
+    Atomics.store(words, (mem + data) >> 2, write);
+    if (wait) setTimeout(() => done('waiting'), wait);
+  };
+  poll();
+}
+"#;
+
+/// The same under wasm, as a browser runs it: the function on a worker, the write from the
+/// thread that started it. With the barrier it ends. The control, without: LLVM has read the
+/// word before the loop, and the function never sees the write. (The time in the control only
+/// bounds how long it is watched: it can't end, however long that is.)
+#[test]
+fn a_wait_ends_on_another_threads_write_in_wasm() {
+    let name = "a_wait_ends_on_another_threads_write_in_wasm";
+    let (Some(opt), Some(llc), Some(lld)) = (tool("opt"), tool("llc"), tool("rust-lld")) else {
+        eprintln!("{name}: no llvm-tools in the toolchain; skipped");
         return;
     };
-    assert_eq!(unsafe { *m.requests }, 0);
-    let (mem, thread) = start_thread(m.fns[0]);
-    at_the_loop(mem, &thread);
-    word(mem, DATA).store(1, Ordering::SeqCst);
-    let (to, _) = thread.join().unwrap();
-    assert_eq!(to, DONE);
+    let run = |c: &mut std::process::Command| {
+        let o = c.output().unwrap_or_else(|e| panic!("{name}: {c:?}: {e}"));
+        let text = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            o.status.success(),
+            "{name}: {c:?}: {}\n{text}\n{err}",
+            o.status
+        );
+        text
+    };
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("{name}: no node; skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("theseus-tcexec-wait-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let js = dir.join("threads.js");
+    std::fs::write(&js, WASM_THREADS).unwrap();
+    let target = "wasm32-unknown-unknown";
+    let object = |stem: &str, ll: &str| {
+        let (src, bc, obj) = (
+            dir.join(format!("{stem}.ll")),
+            dir.join(format!("{stem}.bc")),
+            dir.join(format!("{stem}.o")),
+        );
+        std::fs::write(&src, ll).unwrap();
+        let (opt_args, llc_args) = flags(target, ll);
+        run(std::process::Command::new(&opt)
+            .args(opt_args)
+            .arg("-o")
+            .arg(&bc)
+            .arg(&src));
+        run(std::process::Command::new(&llc)
+            .args(llc_args)
+            .arg("-o")
+            .arg(&obj)
+            .arg(&bc));
+        obj
+    };
+    let stubs = object("stubs", &stubs(&BTreeSet::new()));
+    // The guest's megabyte after the module's own data and stack, then the CPU state.
+    const PAGES: u32 = 64;
+    let (mem, st) = (0x20_0000u32, 0x30_0000u32);
+    for (body, what, write) in [(waits(), "waits", 1), (locked(), "locked", 0)] {
+        for barriers in [true, false] {
+            let stem = format!("{what}-{barriers}");
+            let code = object(&stem, &emit(&body, what, barriers).0);
+            let wasm = dir.join(format!("{stem}.wasm"));
+            run(std::process::Command::new(&lld)
+                .args([
+                    "-flavor",
+                    "wasm",
+                    "--no-entry",
+                    "--import-memory",
+                    "--shared-memory",
+                ])
+                .arg(format!("--initial-memory={}", PAGES << 16))
+                .arg(format!("--max-memory={}", PAGES << 16))
+                .arg(format!("--export=t_{CODE:x}"))
+                .arg("-o")
+                .arg(&wasm)
+                .args([&code, &stubs]));
+            let args = [
+                PAGES,
+                st,
+                mem,
+                CODE,
+                DATA,
+                write,
+                if barriers { 0 } else { 2000 },
+            ];
+            let got = run(std::process::Command::new("node")
+                .arg(&js)
+                .arg(&wasm)
+                .args(args.map(|x| x.to_string())));
+            assert_eq!(got, if barriers { "ended" } else { "waiting" }, "{stem}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The suspended thread's safepoint (`parks`): how many times it was reached, and whether the
