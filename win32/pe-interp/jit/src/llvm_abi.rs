@@ -46,8 +46,8 @@ impl Defs {
     }
 }
 
-/// Absence means the full CPU can be observed. A call, poll, helper, trap,
-/// side exit or implicit state access is a barrier. Start only at the
+/// Absence means the full CPU can be observed. Calls, polls, traps, side
+/// exits and helpers that can observe the CPU are barriers. Start at the
 /// resolved primary PC, never at one of the alternate dispatch entries.
 pub(super) fn summary(r: &Region) -> Option<Summary> {
     summary_why(r).ok()
@@ -68,6 +68,7 @@ pub(super) fn summary_why(r: &Region) -> Result<Summary, &'static str> {
     incoming[entry] = Some(Defs { may: 0, must: 0 });
     let mut returns = None;
     let mut live = 0;
+    let mut numeric = None;
     while let Some(i) = work.pop() {
         let block = &r.blocks[i];
         let before = incoming[i].ok_or("no state at a block")?;
@@ -96,6 +97,16 @@ pub(super) fn summary_why(r: &Region) -> Result<Summary, &'static str> {
                 | Op::Eqz(_)
                 | Op::Popcnt(_)
                 | Op::Select(..) => {
+                    inputs(op, &mut read);
+                    continue;
+                }
+                // The leaf check excludes any x87 helper that can observe
+                // the Context. Numeric operations can still read incoming
+                // registers, including the addresses of floating-point
+                // loads and stores.
+                Op::X87(_) | Op::LoadState(_) | Op::StoreState(..)
+                    if *numeric.get_or_insert_with(|| leaf::eligible(r)) =>
+                {
                     inputs(op, &mut read);
                     continue;
                 }
@@ -179,6 +190,56 @@ pub(super) fn refusals(r: &Region) -> Vec<(&'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_register_inputs() {
+        let mut ops = (0..NP as u32).map(Op::Param).collect::<Vec<_>>();
+        let mut state: [V; NP] = std::array::from_fn(|i| i as V);
+        state[0] = 2;
+        ops.extend([
+            Op::X87(X87::PushI32(0)),
+            Op::X87(X87::Arith(FOp::Add, 0, FSrc::Mem64(1))),
+            Op::X87(X87::StoreF64(5)),
+            Op::X87(X87::Pop),
+            Op::StoreState(S_FCC, 3),
+            Op::Br(Target::Out(Exit {
+                kind: EXIT_RET,
+                pc: 6,
+                at: 0,
+                count: 0,
+                frame: 0,
+                next: 0,
+                state,
+            })),
+        ]);
+        let mut r = Region {
+            entries: vec![(0, 0)],
+            blocks: vec![Block { pc: 0, ops }],
+            ..Region::default()
+        };
+        let s = summary(&r).unwrap();
+        assert_eq!(s.live, 1 | 2 | 4 | 8 | (1 << 5) | (1 << 6));
+        assert_eq!(s.overwritten(), 0);
+        assert_eq!(s.preserved(), GPRS & !1);
+        assert!(Signature::new(&r, s).is_none());
+        r.blocks[0].ops[NP] = Op::X87(X87::PushF64(1, 7));
+        let s = summary(&r).unwrap();
+        assert_eq!(s.overwritten(), 1);
+        assert_ne!(s.live & (1 << 7), 0);
+        for barrier in [
+            Op::LoadState(S_FLAGS),
+            Op::StoreState(S_FCW, 3),
+            Op::RepStr {
+                movs: true,
+                size: 4,
+                seg: 3,
+                state,
+            },
+        ] {
+            r.blocks[0].ops[NP + 4] = barrier;
+            assert!(summary(&r).is_none());
+        }
+    }
 
     #[test]
     fn direct_register_flow() {

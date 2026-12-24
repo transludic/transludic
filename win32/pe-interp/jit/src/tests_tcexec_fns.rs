@@ -6371,8 +6371,10 @@ fn tc_inline_branchy_limits() {
         }
     }
     assert!(!selected(&jump, 1, true));
-    let b = &mut leaf.blocks[0];
-    b.ops.insert(b.ops.len() - 1, ir::Op::Spin(true));
+    let at = leaf.blocks[0].ops.len() - 1;
+    leaf.blocks[0].ops.insert(at, ir::Op::Spin(false));
+    assert!(selected(&leaf, 1, true));
+    leaf.blocks[0].ops[at] = ir::Op::Spin(true);
     assert!(!selected(&leaf, 1, true));
 }
 
@@ -6607,11 +6609,12 @@ fn tc_inline_leaf_pending_stores() {
 fn tc_inline_nested_integer_loop() {
     let _serial = crate::tests_exec::serial();
     for sites in 1..=3 {
-        check_nested_integer_loop(sites);
+        check_nested_integer_loop(sites, false);
     }
+    check_nested_integer_loop(1, true);
 }
 
-fn check_nested_integer_loop(sites: usize) {
+fn check_nested_integer_loop(sites: usize, counted: bool) {
     const SCAN: u32 = CODE + SPAN;
     const NEXT: u32 = SCAN + SPAN;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -6655,7 +6658,7 @@ fn check_nested_integer_loop(sites: usize) {
             a.ret()
         })
     };
-    let scan = install_leaf(&mut ctx, SCAN, body(7));
+    let mut scan = install_leaf(&mut ctx, SCAN, body(7));
     let next = install_leaf(
         &mut ctx,
         NEXT,
@@ -6676,6 +6679,12 @@ fn check_nested_integer_loop(sites: usize) {
         }),
     );
     assert_eq!(scan.blocks.len(), 12);
+    if counted {
+        // A loop that may wait counts its trips at its head.
+        let ops = &mut scan.blocks[0].ops;
+        ops.insert(ops.len() - 2, ir::Op::Spin(false));
+        ir::verify(&scan).unwrap();
+    }
     let ll = llvm::module_tc_linked(
         &caller,
         &[(SCAN, &scan), (NEXT, &next)].into(),
@@ -7707,6 +7716,143 @@ fn tc_inline_leaf_vectors() {
 }
 
 #[test]
+fn tc_inline_loop_wrappers() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    const RELAY: u32 = HELPER + SPAN;
+    const CHILD: u32 = RELAY + SPAN;
+    fn execute(ctx: &mut Context, pc: u32) -> u32 {
+        assert_eq!(ctx.depth, 3);
+        assert_eq!(pc, CHILD);
+        interp(ctx, pc, 100).unwrap()
+    }
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        &[],
+        &[(CHILD, execute)],
+    );
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(|a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            a.call(HELPER as u64)?;
+            a.call(RELAY as u64)?;
+            a.call(RELAY as u64)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let helper = install_leaf(
+        &mut ctx,
+        HELPER,
+        b(|a| {
+            a.add(eax, 1)?;
+            a.call(CHILD as u64)?;
+            a.adc(eax, 3)?;
+            a.call(edx)?;
+            a.adc(eax, 5)?;
+            a.ret()
+        }),
+    );
+    let relay = install_leaf(
+        &mut ctx,
+        RELAY,
+        b(|a| {
+            a.add(eax, 7)?;
+            a.call(CHILD as u64)?;
+            a.adc(eax, 9)?;
+            a.ret()
+        }),
+    );
+    install_leaf(
+        &mut ctx,
+        CHILD,
+        b(|a| {
+            let mut done = a.create_label();
+            a.inc(edi)?;
+            a.cmp(edi, ebx)?;
+            a.jne(done)?;
+            a.mov(dword_ptr(esp), ebp)?;
+            a.set_label(&mut done)?;
+            a.mov(dword_ptr(esi), eax)?;
+            a.stc()?;
+            a.ret()
+        }),
+    );
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let emit = |r: &ir::Region, h: &ir::Region, w: &ir::Region| {
+        llvm::module_tc_linked(
+            r,
+            &[(HELPER, h), (RELAY, w)].into(),
+            &resolve,
+            &Default::default(),
+        )
+        .0
+    };
+    let ll = emit(&caller, &helper, &relay);
+    for t in ["1200", "1400"] {
+        assert!(ll.contains(&format!("define internal i64 @t_{t}(")));
+    }
+    assert!(ll.contains("deeper = add i32"));
+    assert!(ll.contains("call i32 @tcir_finish("));
+    assert!(!ll.contains("call i32 @tcir_call_nested("));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::from([CHILD])),
+        "tc_inline_loop_wrappers",
+        &[CODE],
+    ) else {
+        return;
+    };
+    // Enter at the loop header and at the second CALL. A nested RET
+    // redirect from either helper must unwind through the physical frame.
+    for (entry, limit, redirect, target) in [
+        (CODE, 4, 0, DONE),
+        (CODE, 4, 1, DONE - 4),
+        (CODE, 4, 2, DONE - 4),
+        (CODE, 4, 3, DONE - 4),
+        (CODE, 2, 0, HELPER),
+        (CODE + 5, 4, 0, DONE),
+        (CODE + 5, 2, 0, RELAY),
+    ] {
+        unsafe { *m.limit = limit };
+        let called = check_linked_call(&mut ctx, &m, entry, target, |ctx| {
+            ctx.cpu.regs.eax = 0x7fff_fff8;
+            ctx.cpu.regs.ecx = 2;
+            ctx.cpu.regs.edx = CHILD;
+            ctx.cpu.regs.ebx = redirect;
+            ctx.cpu.regs.edi = 0;
+            ctx.cpu.regs.ebp = DONE - 4;
+        });
+        assert_eq!(called, limit == 4);
+    }
+
+    // Do not make an alwaysinline cycle or expand one site inside
+    // another. A split caller cannot start a new set of clones.
+    for pc in [CODE, HELPER, RELAY] {
+        let other = lower_leaf(
+            RELAY,
+            b(move |a| {
+                a.call(pc as u64)?;
+                a.ret()
+            }),
+        );
+        assert!(!emit(&caller, &helper, &other).contains("define internal i64 @t_1400("));
+    }
+    let mut split = caller;
+    split.split = true;
+    let plain = emit(&split, &helper, &relay);
+    assert!(!plain.contains("define internal i64 @t_1200("));
+    assert!(!plain.contains("define internal i64 @t_1400("));
+}
+
+#[test]
 fn tc_inline_guarded_call_entry() {
     check_guarded_entry(false);
     check_guarded_entry(true);
@@ -8419,8 +8565,10 @@ fn tc_inline_repeated_child() {
     };
     let mut split = child.clone();
     split.split = true;
+    // The helper alone is still cloned, as a wrapper called in a loop.
     for ll in [emit(&split, true), emit(&child, false), emit(&caller, true)] {
-        assert!(!ll.contains("define internal i64 @t_1200("));
+        assert!(ll.contains("define internal i64 @t_1200("));
+        assert!(!ll.contains("define internal i64 @t_1400("));
     }
     let ll = emit(&child, true);
     assert!(ll.contains("define internal i64 @t_1200("));
@@ -10786,6 +10934,80 @@ fn tc_loop_fixed_primary() {
 }
 
 #[test]
+fn tc_numeric_register_call() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    for uses_eax in [true, false] {
+        let caller = install_leaf(
+            &mut ctx,
+            CODE,
+            b(|a| {
+                a.mov(eax, DATA)?;
+                a.mov(edi, DATA + 16)?;
+                a.add(ebx, 13)?;
+                a.call(HELPER as u64)?;
+                a.add(eax, edi)?;
+                a.add(eax, ebx)?;
+                a.ret()
+            }),
+        );
+        let helper = install_leaf(
+            &mut ctx,
+            HELPER,
+            b(move |a| {
+                // Whether EAX is an input depends on the floating load.
+                a.fld(qword_ptr(if uses_eax { eax } else { edx }))?;
+                a.fadd(qword_ptr(edx))?;
+                a.fstp(qword_ptr(edi))?;
+                a.mov(eax, ecx)?;
+                let mut done = a.create_label();
+                a.test(esi, esi)?;
+                a.jz(done)?;
+                a.mov(dword_ptr(esp), DATA)?;
+                a.set_label(&mut done)?;
+                a.ret()
+            }),
+        );
+        let regions = [caller, helper];
+        let plan = llvm::Indirect::new(&regions, &[], |_| true);
+        let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+        let emit = |i: usize| {
+            llvm::module_tc_linked(
+                &regions[i],
+                &by_pc,
+                &|pc| Some(format!("tcc_{pc:x}")),
+                &plan,
+            )
+            .0
+        };
+        let (caller, helper) = (emit(0), emit(1));
+        let (_, after) = caller.split_once("res = call i64 @t_1200").unwrap();
+        assert!(!after.contains("getelementptr inbounds i8, ptr %st, i64 12\n"));
+        let Some(m) = load_modules(
+            &[&caller, &helper, &stubs(&BTreeSet::new())],
+            "tc_numeric_register_call",
+            &[CODE],
+        ) else {
+            return;
+        };
+        for (limit, end) in [(2, HELPER), (3, DONE), (3, DATA)] {
+            unsafe { *m.limit = limit };
+            for (cw, top) in [(0x027f, 8), (0x007f, 4), (0x0e7f, 0)] {
+                assert!(!check_linked_call(&mut ctx, &m, CODE, end, |ctx| {
+                    ctx.cpu.fpu.control = cw;
+                    ctx.cpu.fpu.st_top = top;
+                    ctx.cpu.regs.edx = DATA + 8;
+                    ctx.cpu.regs.esi = u32::from(end == DATA);
+                    ctx.memory.write::<f64>(DATA, 1.25);
+                    ctx.memory.write::<f64>(DATA + 8, 0.75);
+                }));
+            }
+        }
+    }
+}
+
+#[test]
 fn tc_linked_primary() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
@@ -11641,6 +11863,94 @@ fn check_x87_conversion_loop(setup: bool) {
                 ctx.memory.write::<i32>(DATA + 8, -3);
                 ctx.memory.write::<f64>(DATA + 16, 1.5);
             });
+        }
+    }
+}
+
+/// The only call of an integer loop, into an x87 computation that copies
+/// its result to a buffer of the caller's.
+#[test]
+fn tc_inline_loop_result_copy() {
+    let _serial = crate::tests_exec::serial();
+    const HELPER: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let helper = |dwords: u32| {
+        b(move |a| {
+            let mut done = a.create_label();
+            a.push(esi)?;
+            a.push(edi)?;
+            a.fld(qword_ptr(eax))?;
+            a.fmul(qword_ptr(DATA))?;
+            a.fst(qword_ptr(DATA + 32))?;
+            a.fadd(qword_ptr(DATA + 8))?;
+            a.fstp(qword_ptr(DATA + 40))?;
+            a.mov(esi, DATA + 32)?;
+            a.mov(edi, edx)?;
+            a.mov(ecx, dwords)?;
+            a.rep().movsd()?;
+            a.pop(edi)?;
+            a.pop(esi)?;
+            a.test(ebp, ebp)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebp)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        })
+    };
+    let calling = |x87: bool| {
+        b(move |a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            a.call(HELPER as u64)?;
+            if x87 {
+                a.fld1()?;
+                a.fstp(qword_ptr(DATA + 48))?;
+            }
+            a.add(eax, 8)?;
+            a.add(edx, 16)?;
+            a.dec(ebx)?;
+            a.jnz(again)?;
+            a.ret()
+        })
+    };
+    let emit = |caller: &ir::Region, leaf: &ir::Region| {
+        llvm::module_tc_linked(
+            caller,
+            &[(HELPER, leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            &Default::default(),
+        )
+        .0
+    };
+    let inlined = |ll: &str| ll.contains("define internal i64 @t_1200(");
+    let caller = install_leaf(&mut ctx, CODE, calling(false));
+    let leaf = install_leaf(&mut ctx, HELPER, helper(4));
+    // Too long a copy is a call into the runtime, which can see the CPU.
+    assert!(!inlined(&emit(&caller, &lower_leaf(HELPER, helper(17)))));
+    assert!(!inlined(&emit(&lower_leaf(CODE, calling(true)), &leaf)));
+    let ll = emit(&caller, &leaf);
+    assert!(inlined(&ll));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_loop_result_copy",
+        &[CODE],
+    ) else {
+        return;
+    };
+    // The buffer runs into the next source in the second case.
+    for (limit, redirect, stop) in [(3, 0, DONE), (2, 0, HELPER), (3, DATA + 96, DATA + 96)] {
+        unsafe { *m.limit = limit };
+        for to in [DATA + 128, DATA + 16] {
+            assert!(!check_linked_call(&mut ctx, &m, CODE, stop, |ctx| {
+                ctx.cpu.regs.eax = DATA + 8;
+                ctx.cpu.regs.edx = to;
+                ctx.cpu.regs.ebx = 3;
+                ctx.cpu.regs.ebp = redirect;
+                for (i, v) in [1.5, 0.375, -3.0, 0.1].into_iter().enumerate() {
+                    ctx.memory.write::<f64>(DATA + i as u32 * 8, v);
+                }
+            }));
         }
     }
 }

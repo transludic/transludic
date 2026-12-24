@@ -70,7 +70,6 @@ fn depth(cfg: &Cfg, part: &Partition, ret_depths: &HashMap<u32, usize>) -> Vec<R
             after_call: HashMap::new(),
             call_effect: HashMap::new(),
             ret: None,
-            proven: None,
         },
         block: entry,
     };
