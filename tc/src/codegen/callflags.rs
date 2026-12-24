@@ -92,13 +92,22 @@ pub(super) fn marks(
     // the lowering went by (front::Formed::with_call_reads): its callers handed the flags to
     // a reader, and read them after the call of a returner. A chunk of a split function
     // stores them at its returns too: one leaves for a sibling through a jump with no known
-    // target as a return (front.rs), and the sibling may read them. (A chunk always takes the
-    // flags it is entered with: llvm.rs.) None: every function reads and returns them.
+    // target as a return (front.rs), and the sibling may read them. A chunk counts as reading
+    // the flags it is entered with, as llvm.rs has it. None: every function reads and returns
+    // them.
     let (read, mut returned): (BTreeSet<u32>, BTreeSet<u32>) = match flags {
         Some((entry, ret)) => {
-            let read = facts.funcs.keys().copied().filter(|pc| entry.contains(pc));
-            let chunk = |pc: &u32| ret.contains(pc) || part.split.contains_key(pc);
-            let returned = facts.funcs.keys().copied().filter(chunk);
+            let chunk = |pc: &u32| part.split.contains_key(pc);
+            let read = facts
+                .funcs
+                .keys()
+                .copied()
+                .filter(|pc| entry.contains(pc) || chunk(pc));
+            let returned = facts
+                .funcs
+                .keys()
+                .copied()
+                .filter(|pc| ret.contains(pc) || chunk(pc));
             (read.collect(), returned.collect())
         }
         None => (

@@ -273,6 +273,21 @@ fn a_need_goes_through_a_split_function() {
     assert_eq!(m.unwrap(), [ADD, PASSER, NEXT].into());
 }
 
+/// Every chunk of a split function reads the flags it is entered with (from its siblings, in
+/// the middle of anything) and stores them at its returns.
+#[test]
+fn a_chunk_reads_and_returns_the_flags() {
+    const NEXT: u32 = PASSER + 0x10;
+    // PASSER: sub eax, 1; jmp NEXT. NEXT: ret.
+    let code: Code = &[
+        (PASSER, &[(PASSER, &[0x83, 0xe8, 0x01, 0xeb, 0x0b])]),
+        (NEXT, &[(NEXT, &[0xc3])]),
+    ];
+    let m = marks_with(code, &[(PASSER, PASSER), (NEXT, PASSER)], &[], None).unwrap();
+    assert_eq!(m.read, [PASSER, NEXT].into());
+    assert_eq!(m.returned, [PASSER, NEXT].into());
+}
+
 /// A function in Rust mode returns no flags: a lowered caller that reads them fails the build.
 #[test]
 fn flags_of_a_function_that_was_not_lowered() {
