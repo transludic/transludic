@@ -192,6 +192,7 @@ fn in_place(op: &Op) -> (Lanes, Lanes) {
         },
         // The JIT's: the host runs an instruction or a builtin on the state.
         Op::Fallback { .. } | Op::Ext { .. } => (EVERY, EVERY),
+        Op::Dos { state: Some(_), .. } => (EVERY, EVERY),
         _ => (0, 0),
     }
 }
@@ -267,7 +268,8 @@ fn sources(ops: &[Op], op: &Op, mut f: impl FnMut(V)) {
     }
     if let Op::Packed { op, wide, a, b } = op {
         // These read `b` alone.
-        let one = matches!(op, Packed::SqrtPs | Packed::CvtPs2Dq(_) | Packed::CvtDq2Ps);
+        let one =
+            op.is_mask() || matches!(op, Packed::SqrtPs | Packed::CvtPs2Dq(_) | Packed::CvtDq2Ps);
         let n = if *wide { 4 } else { 2 };
         b[..n].iter().for_each(|&v| f(v));
         if !one {

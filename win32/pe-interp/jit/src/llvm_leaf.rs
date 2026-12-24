@@ -61,29 +61,51 @@ pub(super) fn inline_return(r: &Region) -> bool {
     eligible(r) || integer_leaf(r)
 }
 
+/// Why no caller may inline `r`, a function without calls (`inline_return`): its first op
+/// that isn't allowed, else its size. For tc's refused.tsv.
+pub(super) fn refusal(r: &Region) -> Option<&'static str> {
+    if inline_return(r) {
+        return None;
+    }
+    if r.split {
+        return Some("split function");
+    }
+    for op in r.blocks.iter().flat_map(|b| &b.ops) {
+        return Some(match op {
+            _ if scalar(op) => continue,
+            Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {
+                continue;
+            }
+            Op::Br(Target::Block(_)) | Op::BrIf(_, Target::Block(_)) => "loop that polls",
+            Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) => match x.kind {
+                EXIT_RET => continue,
+                EXIT_JUMP | EXIT_NEXT => "jump out of the function",
+                EXIT_TRAP => "trap",
+                _ => "other exit",
+            },
+            Op::Spin(_) => "loop that may wait",
+            Op::DivError { .. } | Op::Div { .. } => "division",
+            Op::RepStr { .. } => "rep movs or stos",
+            Op::LoadState(_) | Op::StoreState(..) => "state read or written",
+            _ if op.is_helper() => "runtime helper",
+            _ => "vector or other op",
+        });
+    }
+    Some(if return_body(r, false) {
+        "too large"
+    } else {
+        "no return"
+    })
+}
+
 fn return_body(r: &Region, integer: bool) -> bool {
     let allowed = if integer { integer_op } else { scalar };
     let mut returns = false;
-    let mut terminal_spin = false;
-    for (b, op) in r
-        .blocks
-        .iter()
-        .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
-    {
+    for op in r.blocks.iter().flat_map(|b| &b.ops) {
         match op {
             _ if allowed(op) => {}
-            // A backward jump to a shared RET can insert a loop counter.
-            // A single counter in a terminal block can run at most once
-            // per invocation, so it cannot reach the spin helper.
-            Op::Spin(false)
-                if !integer
-                    && !terminal_spin
-                    && !b.ops.iter().any(|op| {
-                        matches!(op, Op::Br(Target::Block(_)) | Op::BrIf(_, Target::Block(_)))
-                    }) =>
-            {
-                terminal_spin = true;
-            }
+            // A counted hand-over: the hook gets no CPU state and reads none.
+            Op::Spin(false) if !integer => {}
             Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {}
             Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) if x.kind == EXIT_RET => {
                 returns = true;

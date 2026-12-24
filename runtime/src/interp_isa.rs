@@ -84,6 +84,84 @@ pub fn unimplemented(ctx: &Context, i: &Instruction, why: &str) -> ! {
     );
 }
 
+/// An invalid opcode (#UD) at `i`: bytes that are no instruction, ud2, or an SSE instruction in
+/// a build without XMM registers, whose cpuid reports no SSE (`why` says so). It goes to the
+/// program's handler (Context::illegal_instruction; Windows: kernel32 seh.rs
+/// seh_illegal_instruction), whose address is returned: the instruction ran nothing, so the
+/// state is the one it was reached in. With no delivery (a DOS program, a test), the report and
+/// panic from before the hook: kind `interp-invalid` for bytes that are no instruction,
+/// `unimplemented`'s for the others (deusex-web issue 2821).
+#[cold]
+#[inline(never)]
+pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
+    let ip = i.ip32();
+    if let Some(to) = ctx.illegal_instruction(ip) {
+        return to;
+    }
+    if i.is_invalid() {
+        ctx.dump();
+        let bytes = ctx.memory.read::<[u8; 15]>(ip);
+        crate::note_failure("interp-invalid", ip);
+        panic!("interp: invalid instruction at {ip:#x} ({bytes:02x?})");
+    }
+    unimplemented(ctx, i, why)
+}
+
+/// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2, and
+/// xgetbv, which raises #UD while CR4.OSXSAVE is 0 (Intel SDM vol. 2D XGETBV, "Protected Mode
+/// Exceptions"); cpuid shows a program that bit as leaf 1's ECX bit 27 (vol. 2A CPUID, table
+/// 3-10), and ours has it 0 (tests_ud.rs holds the two together). What `illegal` says of it
+/// where nothing delivers the fault.
+pub(super) fn raises_ud(i: &Instruction) -> Option<&'static str> {
+    match i.mnemonic() {
+        Mnemonic::INVALID | Mnemonic::Ud2 => Some(""),
+        Mnemonic::Xgetbv => Some("cpuid shows no OSXSAVE, so it is an invalid opcode"),
+        _ => None,
+    }
+}
+
+/// verr's answer for `sel` in a 32-bit Windows program: whether it names a segment the program
+/// may read (Intel SDM vol. 2C VERR/VERW: not null, within the descriptor table, a data or
+/// readable code segment its privilege level reaches). Windows gives such a program three: the
+/// flat code (18h) and data (20h) segments and the thread's (38h), which its programs hold
+/// with RPL 3, as the CONTEXT of a new thread has them (win32 child_context.rs); it has no
+/// local descriptor table (bit 2).
+fn readable_selector(sel: u16) -> bool {
+    matches!(sel & !3, 0x18 | 0x20 | 0x38)
+}
+
+/// Whether an operand of `i` is an XMM register.
+#[inline(always)]
+fn has_xmm(i: &Instruction) -> bool {
+    (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm())
+}
+
+/// MXCSR's load and store and the scalar conversions to a general register: SSE instructions
+/// whose operands needn't name an XMM register.
+#[inline(always)]
+fn sse_without_xmm(i: &Instruction) -> bool {
+    matches!(
+        i.mnemonic(),
+        Mnemonic::Ldmxcsr
+            | Mnemonic::Stmxcsr
+            | Mnemonic::Cvttss2si
+            | Mnemonic::Cvtss2si
+            | Mnemonic::Cvttsd2si
+            | Mnemonic::Cvtsd2si
+    )
+}
+
+/// Whether `i` is one of the instructions `step` sends to `sse`.
+#[cfg(not(feature = "x64"))]
+pub(super) fn takes_xmm(i: &Instruction) -> bool {
+    has_xmm(i) || sse_without_xmm(i)
+}
+
+/// Why an SSE instruction is an invalid opcode without the `x64` feature.
+#[cfg(not(feature = "x64"))]
+pub(super) const NO_SSE: &str =
+    "SSE needs the runtime's x64 feature (its XMM registers), as tc --sse does";
+
 // ---- Registers.
 
 /// The 32-bit register with x86 number `n` (EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI).
@@ -188,14 +266,7 @@ pub fn ea_any(ctx: &Context, i: &Instruction) -> u32 {
         let seg = reg_get(ctx, i.memory_segment()) as u16;
         return crate::segofs::segofs(seg, 0).wrapping_add(ea_offset_any(ctx, i));
     }
-    let mut a = i.memory_displacement32();
-    if i.memory_base() != Register::None {
-        a = a.wrapping_add(reg_get(ctx, i.memory_base()));
-    }
-    if i.memory_index() != Register::None {
-        a = a.wrapping_add(reg_get(ctx, i.memory_index()).wrapping_mul(i.memory_index_scale()));
-    }
-    a.wrapping_add(segment_base(ctx, i.memory_segment()))
+    ea_offset_any(ctx, i).wrapping_add(segment_base(ctx, i.memory_segment()))
 }
 
 /// The base a protected-mode address in segment `r` adds (see `ea_any`).
@@ -378,8 +449,6 @@ struct MemRecipe {
     index: Gpr,
     scale: u32,
     seg: Seg,
-    /// 16-bit addressing (`addr16`): lea's offset wraps at 64K.
-    addr16: bool,
 }
 
 /// How many operands are predecoded.
@@ -391,7 +460,8 @@ pub struct Pre {
     ops: [Opnd; PRE_OPS],
     /// Operand sizes in bytes (`size_of_any`), 0 past `op_count`.
     sizes: [u8; PRE_OPS],
-    /// None: the generic path (`ea_any`, `ea_offset_any`).
+    /// None: the generic path (`ea_any`, `ea_offset_any`). Also for 16-bit addressing, whose
+    /// offset wraps at 64K: the predecoded path has no test for it.
     mem: Option<MemRecipe>,
     mnemonic: Mnemonic,
     /// A lock prefix or xchg: `locked_step` may run it, with LOCKED set.
@@ -425,7 +495,7 @@ impl Pre {
             }
         };
         let mem = match (reg(i.memory_base()), reg(i.memory_index())) {
-            (Some(base), Some(index)) => Some(MemRecipe {
+            (Some(base), Some(index)) if !addr16(i) => Some(MemRecipe {
                 disp: i.memory_displacement32(),
                 base,
                 index,
@@ -437,7 +507,6 @@ impl Pre {
                     Register::DS => Seg::Ds,
                     _ => Seg::Flat,
                 },
-                addr16: addr16(i),
             }),
             _ => None,
         };
@@ -532,11 +601,9 @@ fn ea_offset(ctx: &Context, i: &Dec) -> u32 {
         return ea_offset_any(ctx, i.instr);
     };
     let g = &ctx.cpu.regs;
-    let a = m
-        .disp
+    m.disp
         .wrapping_add(m.base.get(g))
-        .wrapping_add(m.index.get(g).wrapping_mul(m.scale));
-    if m.addr16 { a & 0xffff } else { a }
+        .wrapping_add(m.index.get(g).wrapping_mul(m.scale))
 }
 
 /// Operand `n`'s size in bytes (`size_of_any`, predecoded).
@@ -741,19 +808,13 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     if let Some(flow) = divide(ctx, i) {
         return (flow, DIVIDE);
     }
-    let any_xmm =
-        (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm());
-    if any_xmm
-        || matches!(
-            i.mnemonic(),
-            Mnemonic::Ldmxcsr
-                | Mnemonic::Stmxcsr
-                | Mnemonic::Cvttss2si
-                | Mnemonic::Cvtss2si
-                | Mnemonic::Cvttsd2si
-                | Mnemonic::Cvtsd2si
-        )
-    {
+    let any_xmm = has_xmm(i);
+    if any_xmm || sse_without_xmm(i) {
+        // No XMM registers: the processor this build shows has no SSE (cpuid), where these
+        // are invalid opcodes (Intel SDM vol. 2A 2.5, table 2-21: #UD if CPUID.SSE is 0).
+        #[cfg(not(feature = "x64"))]
+        return (Flow::Jump(illegal(ctx, i, NO_SSE)), UNKNOWN);
+        #[cfg(feature = "x64")]
         if sse(ctx, i) {
             return (Flow::Next, SSE);
         }
@@ -772,6 +833,9 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     }
     if mmx(ctx, i) {
         return (Flow::Next, MMX);
+    }
+    if let Some(why) = raises_ud(i) {
+        return (Flow::Jump(illegal(ctx, i, why)), UNKNOWN);
     }
     unimplemented(ctx, i, "")
 }
@@ -1489,6 +1553,12 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             }
             ctx.cpu.flags.set(Flags::ZF, eq);
         }
+        // ZF alone. The selectors are a 32-bit Windows program's; a DOS extender's or a 64-bit
+        // program's would need tables of their own, and nothing there has asked.
+        Verr if !ctx.cpu.long_mode() && !ctx.cpu.real_mode && !crate::dos::installed() => {
+            let sel = get(ctx, i, 0) as u16;
+            ctx.cpu.flags.set(Flags::ZF, readable_selector(sel));
+        }
         // A spin-wait loop's pause: the turn to a thread waiting for it, as tc emits
         // runtime::spin_wait() for it.
         Pause => crate::interrupt::spin_wait(),
@@ -1704,7 +1774,8 @@ fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
 }
 
 /// Whether the memory operand uses 16-bit addressing (real-mode code without an address-size
-/// prefix: [bx+si+disp16] and the like), whose offset wraps at 64K.
+/// prefix, 32-bit code with one: [bx+si+disp16] and the like), whose offset wraps at 64K before
+/// the segment's base is added (Intel SDM vol. 1 3.3.6, 3.7.5; tests_addr16.rs, the processor).
 fn addr16(i: &Instruction) -> bool {
     let wide = |r: Register| r != Register::None && r.size() == 4;
     !wide(i.memory_base()) && !wide(i.memory_index()) && i.memory_displ_size() <= 2
@@ -2498,11 +2569,7 @@ fn xset_scalar(ctx: &mut Context, i: &Dec, double: bool, v: f64) {
 
 #[cfg(not(feature = "x64"))]
 fn sse(ctx: &mut Context, i: &Dec) -> bool {
-    unimplemented(
-        ctx,
-        i,
-        "SSE needs the runtime's x64 feature (its XMM registers), as tc --sse does",
-    )
+    unimplemented(ctx, i, NO_SSE)
 }
 
 #[cfg(not(feature = "x64"))]

@@ -35,9 +35,12 @@ pub mod calls;
 mod chain;
 pub mod facts;
 pub mod front;
+pub mod front_long;
 pub mod helpers;
 pub mod ir;
+pub mod ir_long;
 pub mod llvm;
+pub mod llvm_long;
 pub mod wasm;
 
 mod diffwin;
@@ -79,6 +82,16 @@ mod tests_hostrun;
 mod tests_hwrev;
 #[cfg(test)]
 mod tests_ir;
+#[cfg(test)]
+mod tests_long_edge;
+#[cfg(test)]
+mod tests_long_flow;
+#[cfg(test)]
+mod tests_long_gen;
+#[cfg(test)]
+mod tests_long_hw;
+#[cfg(test)]
+mod tests_long_x87;
 #[cfg(test)]
 mod tests_lowered2;
 #[cfg(test)]
@@ -124,6 +137,8 @@ mod tests_tcexec_divflags;
 #[cfg(test)]
 mod tests_tcexec_divleaf;
 #[cfg(test)]
+mod tests_tcexec_dos;
+#[cfg(test)]
 mod tests_tcexec_entries;
 #[cfg(test)]
 mod tests_tcexec_exitflags;
@@ -154,6 +169,8 @@ mod tests_tcexec_loopplans;
 #[cfg(test)]
 mod tests_tcexec_mmxvalues;
 #[cfg(test)]
+mod tests_tcexec_movmsk;
+#[cfg(test)]
 mod tests_tcexec_native;
 #[cfg(test)]
 mod tests_tcexec_ops;
@@ -178,6 +195,12 @@ mod tests_tcexec_ranges;
 #[cfg(test)]
 mod tests_tcexec_rebind;
 #[cfg(test)]
+mod tests_tcexec_refused;
+#[cfg(test)]
+mod tests_tcexec_refused_cases;
+#[cfg(test)]
+mod tests_tcexec_refused_cpu;
+#[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]
 mod tests_tcexec_repflags;
@@ -191,6 +214,10 @@ mod tests_tcexec_sincos;
 mod tests_tcexec_site;
 #[cfg(test)]
 mod tests_tcexec_spintrips;
+#[cfg(test)]
+mod tests_tcexec_stepkinds;
+#[cfg(test)]
+mod tests_tcexec_steps;
 #[cfg(test)]
 mod tests_tcexec_storefault;
 #[cfg(test)]

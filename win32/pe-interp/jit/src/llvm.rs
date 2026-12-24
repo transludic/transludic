@@ -40,6 +40,8 @@ mod chunk;
 pub use chunk::PLAIN_VARIANT;
 #[path = "llvm_div.rs"]
 mod division;
+#[path = "llvm_dos.rs"]
+mod dos;
 #[path = "llvm_entries.rs"]
 mod entries;
 pub use entries::handed;
@@ -57,6 +59,11 @@ mod reduce;
 mod scan;
 #[path = "llvm_vec.rs"]
 mod vec_state;
+
+/// tc's TC_DATAFLOW_STATS report (refused.tsv): (analysis, reason) for what refuses `r`.
+pub fn refusals(r: &Region) -> Vec<(&'static str, &'static str)> {
+    abi::refusals(r)
+}
 
 pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i64 @tcir_fist(i32, i32, double)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
@@ -104,6 +111,7 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::Barrier
         | Op::Fence
         | Op::Count(_)
+        | Op::DosDue
         | Op::Rdtsc => {}
         Op::StoreState(_, v)
         | Op::StoreSlot(_, v)
@@ -117,6 +125,7 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::FpuImage(_, v)
         | Op::Ldmxcsr(v)
         | Op::PortIn(v)
+        | Op::SegBase(v)
         | Op::RdtscHi(v)
         | Op::BcdHi(v)
         | Op::CmpXchg8Hi(v)
@@ -219,6 +228,11 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
             use_v(*bad);
             use_v(*y);
             state.iter().copied().for_each(use_v);
+        }
+        Op::Dos { a, b, state, .. } => {
+            use_v(*a);
+            use_v(*b);
+            state.iter().flatten().copied().for_each(use_v);
         }
         Op::RepStr { state, .. } | Op::Fallback { state, .. } | Op::Ext { state, .. } => {
             if let Op::Ext { target, .. } = op {
@@ -1972,6 +1986,7 @@ impl Lx<'_> {
                         "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
                     );
                 }
+                Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => self.dos_op(&me, op),
                 Op::PortIn(p) => {
                     let p = self.val(*p);
                     let _ = writeln!(self.body, "  {me} = call i32 @tcir_port_in(i32 {p})");
@@ -3078,14 +3093,16 @@ fn packed(
     let (m, e) = match op {
         AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps
         | CvtPs2Dq(_) => (n, "float"),
-        And | Or | Xor | AndN | AddD | SubD | ShlD | ShrD | SarD | PackSD | EqD | GtD => (n, "i32"),
-        ShlQ | ShrQ | AddQ | SubQ => (n / 2, "i64"),
+        And | Or | Xor | AndN | AddD | SubD | ShlD | ShrD | SarD | PackSD | EqD | GtD | MaskPs => {
+            (n, "i32")
+        }
+        ShlQ | ShrQ | AddQ | SubQ | MaskPd => (n / 2, "i64"),
         AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW | UnpackW(_) | MulLW | MulHW
         | MulHUW | AddW | SubW | AddSW | SubSW | SubUW | MaxSW | MinSW | ShlW | ShrW | SarW => {
             (2 * n, "i16")
         }
         AddB | SubB | AddSB | SubSB | AddUB | SubUB | AvgB | MinUB | MaxUB | EqB | GtB
-        | UnpackB(_) | SadB => (4 * n, "i8"),
+        | UnpackB(_) | SadB | MaskB => (4 * n, "i8"),
     };
     let t = format!("<{m} x {e}>");
     for (name, x) in [("a", a), ("b", b)] {
@@ -3117,6 +3134,15 @@ fn packed(
             } else {
                 let _ = writeln!(s, "  {me}r = f{f} {t} {p}, {q}");
             }
+        }
+        // Each lane's sign as one bit: movmskps, movmskpd and pmovmskb to x86-64, the bitmask
+        // operations to wasm, and a compare's own bits when `b` is a compare's result.
+        MaskPs | MaskPd | MaskB => {
+            let _ = writeln!(
+                s,
+                "  {me}c = icmp slt {t} {q}, zeroinitializer\n  {me}k = bitcast <{m} x i1> {me}c to i{m}\n  {me} = zext i{m} {me}k to i32"
+            );
+            return;
         }
         CmpPs(pred) => {
             let c = ["oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord"][pred as usize & 7];
@@ -3536,7 +3562,10 @@ pub fn module_tc_linked(
     resolve: &dyn Fn(u32) -> Option<String>,
     plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
-    let mut regions = leaf::select(r, by_pc, resolve);
+    // A flat DOS callee reads and returns the flags and is entered by its address: no private
+    // leaves, and no narrower protocol.
+    let by_pc = Some(by_pc).filter(|_| !r.dos);
+    let mut regions = by_pc.map_or_else(Vec::new, |by_pc| leaf::select(r, by_pc, resolve));
     let sites = plan.sites.get(&r.pc);
     if let Some(sites) = sites {
         for &body in sites.values().flatten() {
@@ -3585,7 +3614,7 @@ pub fn module_tc_linked(
         summaries: (!counted).then_some(&plan.summaries),
         signatures: (!counted).then_some(&plan.signatures),
         carry_returns: &carry_returns,
-        by_pc: (!counted).then_some(by_pc),
+        by_pc: by_pc.filter(|_| !counted),
         dead_returns: (!counted).then_some(&plan.dead_returns),
         addresses: plan.addresses,
         wasm: plan.wasm,
@@ -3595,7 +3624,7 @@ pub fn module_tc_linked(
     let emit =
         |native, regions: &[&Region], links| emit_linked(r, resolve, plan, native, regions, links);
     let ll = emit(false, &regions, links);
-    if let Some(row) = plan.registers {
+    if let (Some(row), Some(by_pc)) = (plan.registers, by_pc) {
         return (ll, Some(module_tc_body(r, by_pc, resolve, plan, row)));
     }
     // The module for every target returns to the trampoline at a jump between chunks; the
@@ -3794,7 +3823,8 @@ fn module_tc_inner(
         body::declarations(row, &mut s, &mut decls);
     }
     for r in regions.iter().filter(|_| links.row.is_none()) {
-        let primary = (vec_mask(r) & TC_X87 == 0)
+        // A flat DOS function has its one general entry.
+        let primary = (vec_mask(r) & TC_X87 == 0 && !r.dos)
             .then(|| {
                 primary_entry(r, leaves).or_else(|| {
                     let sites = sites.filter(|_| r.pc == regions[0].pc)?;
@@ -3971,6 +4001,9 @@ fn module_tc_inner(
     }
     if s.contains("@tcir_parallel") {
         s += "@tcir_parallel = external hidden global i8\n";
+    }
+    if s.contains("@tcir_seg_bases") {
+        s += "@tcir_seg_bases = external hidden global [8192 x i32]\n";
     }
     let limit = s.contains("@tcir_max_depth");
     if limit || links.dispatch.is_some() || (links.row.is_some() && s.contains("!tbaa !9")) {
@@ -4355,7 +4388,7 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
                 Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
                     back |= e.to as usize <= i
                 }
-                Op::Packed { wide: true, .. } => packed = true,
+                Op::Packed { wide: true, op, .. } if !op.is_mask() => packed = true,
                 Op::Call(c) => {
                     if short && matches!(b.ops[c.exit.pc as usize], Op::Const(t) if t == r.pc) {
                         return Some(entry);
@@ -4723,7 +4756,7 @@ fn emit_with<'a>(
     }
     let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
     let vectors = vmask & (TC_MM | 0xff) != 0;
-    let integer_leaf = tc.is_some() && vmask == 0 && leaf::eligible(r);
+    let integer_leaf = tc.is_some() && vmask == 0 && !r.dos && leaf::eligible(r);
     let big_switch = tc.is_some()
         && !r.split
         && !matches!(mode, EntryMode::OtherEntry)
@@ -5103,7 +5136,7 @@ fn emit_with<'a>(
             && ops.len() <= 192
             && ops
                 .iter()
-                .any(|op| matches!(op, Op::Packed { wide: true, .. }))
+                .any(|op| matches!(op, Op::Packed { wide: true, op, .. } if !op.is_mask()))
             && !ops
                 .iter()
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
@@ -5235,6 +5268,7 @@ fn emit_with<'a>(
                     lx.copy_vector_prefix(ops);
                 }
                 if lx.vmask == 0
+                    && !r.dos
                     && let Some((first, c)) = lx.flag_suffix(ops)
                 {
                     lx.ops(0..first);

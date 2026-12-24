@@ -377,8 +377,25 @@ fn run() -> anyhow::Result<()> {
             m.reloc_entries.len(),
             candidates.len()
         );
+        if !m.pointer_tables.is_empty() {
+            log::info!(
+                "{} tables of relocated pointers in the code, {} pointers: no scan hit inside \
+                 one is code",
+                m.pointer_tables.len(),
+                m.pointer_tables
+                    .iter()
+                    .map(|r| (r.end - r.start) / 4)
+                    .sum::<u32>()
+            );
+        }
     }
 
+    // Before discovery, which splits blocks after the instructions IR mode steps: without --sse
+    // the SSE ones are among them.
+    tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
+    if args.functions {
+        state.ir_steps = tc::Steps::from_env();
+    }
     state.gather(tc::Gather {
         scan_immediates: args.scan_immediates,
         scan_memory: args.scan_memory,
@@ -392,7 +409,6 @@ fn run() -> anyhow::Result<()> {
     }
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
     tc::REPORT_INDIRECT.store(args.report_indirect, std::sync::atomic::Ordering::Relaxed);
-    tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
     tc::REGISTER_CALLS.store(args.register_calls, std::sync::atomic::Ordering::Relaxed);
     if let Some(t) = args.target {
         tc::TARGET.set(t).unwrap();

@@ -518,6 +518,11 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     crate::install_panic_report();
     state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
+    // THESEUS_IRCOUNT=<path>: executed guest instructions by how they ran, and the sites of
+    // rewritten code the interpreter ran, written there at exit (runtime ircount.rs).
+    if let Ok(path) = envvar::var("THESEUS_IRCOUNT") {
+        runtime::ircount::init(&path);
+    }
     #[cfg(not(target_family = "wasm"))]
     if let Some(secs) = envvar::var("THESEUS_EXIT_AFTER")
         .ok()
@@ -569,6 +574,8 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     let mut mappings = Mappings::default();
     mappings.set_limit(runtime::guest_size());
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    // The image as loaded tells code tc missed from code the program writes (interp/origin.rs).
+    runtime::interp_api::keep_image(&memory, &mappings);
     // Where the program's objects end: the PSP's 0x5c (DOS/4GW) tells Watcom's startup code.
     let top = mappings
         .vec()
@@ -592,6 +599,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         int: interrupt,
         port_in: hw::port_in,
         port_out: hw::port_out,
+        descriptor: dpmi::descriptor,
     });
     runtime::set_divide_error_hook(exc::divide_error);
 

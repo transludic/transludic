@@ -19,12 +19,17 @@
 //! instruction that writes flags counts as writing them whatever its count is: a read behind
 //! `shl edx, cl` or `repe cmpsb` isn't found, where a count of 0 leaves the flags alone.
 //!
+//! An instruction left to an interpreter step (tcir_steps.rs) reads and writes the flags word in
+//! the CPU state, and the facts take its way out for a trap whose context nobody looks at:
+//! `with_steps` adds the marks it needs.
+//!
 //! Not for DOS programs, whose code is often written by hand: they keep every flag.
 
 use super::func::{self, CallTarget, Partition};
 use super::tcir::Ir;
 use super::tcir_facts::facts::{self, Facts};
 use super::tcir_facts::{RULE, Told};
+use super::tcir_steps::Kind;
 use crate::{Block, Instr};
 use iced_x86::{FlowControl, Mnemonic, RflagsBits};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -60,9 +65,20 @@ pub(super) fn marks(
     let facts = told.analyze(ir, options, RULE.2).0;
     let lowered = |pc: &u32| facts.funcs.contains_key(pc);
     let reads = Reads::new(part, blocks, &lowered);
-    let undefined = reads.undefined(&lowered);
+    // A function with an instruction the runtime doesn't step is mostly data that discovery took
+    // for code, and would stop there. It says what it reads, and the program is built.
+    let stops = ir.steps.iter().filter(|s| s.kind == Kind::Stops);
+    let stops: BTreeSet<u32> = stops.map(|s| s.func).collect();
+    let (warned, undefined): (Vec<_>, Vec<_>) = reads
+        .undefined(&lowered)
+        .into_iter()
+        .partition(|(f, _)| stops.contains(f));
+    for (_, what) in warned {
+        log::warn!("tc IR: {what} (it has an instruction that stops the program)");
+    }
     if !undefined.is_empty() {
-        return Err(undefined.join("\n"));
+        let lines: Vec<String> = undefined.into_iter().map(|(_, what)| what).collect();
+        return Err(lines.join("\n"));
     }
     let need = needed(&facts, part);
     let marked = need.need.iter().filter(|(_, n)| n.0 & facts::ARITH != 0);
@@ -290,20 +306,22 @@ impl<'a> Reads<'a> {
         now
     }
 
-    /// The flags read where nothing defines them. `lowered`: the functions in IR mode.
-    fn undefined(&self, lowered: &dyn Fn(&u32) -> bool) -> Vec<String> {
+    /// The flags read where nothing defines them, by function. `lowered`: the functions in IR
+    /// mode.
+    fn undefined(&self, lowered: &dyn Fn(&u32) -> bool) -> Vec<(u32, String)> {
         let mut found = BTreeSet::new();
         for f in &self.part.funcs {
             let own = self.after(f.entry);
             let mut report = |i: &Instr, bits: u32, what: &str| {
                 if bits != 0 {
-                    found.insert(format!(
+                    let what = format!(
                         "function {:#x}: {} read after the {what} at {:#x}, where nothing \
                          defines them",
                         f.entry,
                         names(bits),
                         i.ip.to_addr()
-                    ));
+                    );
+                    found.insert((f.entry, what));
                 }
             };
             for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
@@ -387,6 +405,73 @@ pub(super) fn check_returners(
     } else {
         Err(missed.join("\n"))
     }
+}
+
+/// The marks the interpreter steps of `ir` need besides those of the facts: a step reads the
+/// flags as the CPU state has them. A stepped function whose flags at its entry are read
+/// (func::flag_modes' `entry`) is handed them, and through its callers, where they hand on
+/// their own; a function whose flags are read after its call (`ret`) stores them if a stepped
+/// function calls it, or one that calls such a reader, and so does one whose flags that one
+/// returns.
+pub(super) fn with_steps(
+    marks: &mut Marks,
+    ir: &Ir,
+    entry: &std::collections::HashSet<u32>,
+    ret: &std::collections::HashSet<u32>,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) {
+    let stepped: BTreeSet<u32> = ir.steps.iter().map(|s| s.func).collect();
+    if stepped.is_empty() {
+        return;
+    }
+    let lowered: BTreeSet<u32> = ir.regions.iter().map(|r| r.pc).collect();
+    let has = |set: &std::collections::HashSet<u32>, f: u32| {
+        set.contains(&f) || part.split.get(&f).is_some_and(|w| set.contains(w))
+    };
+    // The direct calls and jumps between functions.
+    let mut goes: Vec<(u32, u32)> = Vec::new();
+    for f in &part.funcs {
+        for code in (f.blocks.iter()).filter_map(|b| blocks.get(b).and_then(func::instrs)) {
+            if code.is_empty() {
+                continue;
+            }
+            let calls = code.iter().filter_map(|i| {
+                match func::resolve_call(blocks, func::near_target(&i.iced)?) {
+                    CallTarget::Code(t) => Some(t),
+                    CallTarget::Builtin(_) => None,
+                }
+            });
+            let jumps = func::edges(code, &part.jump_targets).0.into_iter();
+            let out = calls.chain(jumps.filter(|t| !f.blocks.contains(t)));
+            goes.extend(out.filter_map(|t| Some((f.entry, *part.owner.get(&t)?))));
+        }
+    }
+    let grow = |from: BTreeSet<u32>, next: &dyn Fn(u32) -> Vec<u32>| {
+        let mut all = from.clone();
+        let mut work: Vec<u32> = from.into_iter().collect();
+        while let Some(f) = work.pop() {
+            work.extend(next(f).into_iter().filter(|&g| all.insert(g)));
+        }
+        all
+    };
+    let callers = |t: u32| -> Vec<u32> {
+        let to = goes.iter().filter(|g| g.1 == t && has(entry, g.0));
+        to.map(|g| g.0).collect()
+    };
+    let callees = |f: u32| -> Vec<u32> {
+        let from = goes.iter().filter(|g| g.0 == f && has(ret, g.1));
+        from.map(|g| g.1).collect()
+    };
+    let readers = stepped.iter().copied().filter(|&f| has(entry, f)).collect();
+    let readers = grow(readers, &callers);
+    let before = goes.iter().filter(|g| readers.contains(&g.1)).map(|g| g.0);
+    let first = stepped.iter().copied().chain(before);
+    let first = first.flat_map(callees).collect();
+    marks.read.extend(readers.intersection(&lowered));
+    marks
+        .returned
+        .extend(grow(first, &callees).intersection(&lowered));
 }
 
 fn direction_writers(part: &Partition, blocks: &HashMap<u32, Block>) -> BTreeSet<u32> {

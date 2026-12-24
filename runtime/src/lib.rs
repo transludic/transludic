@@ -28,14 +28,21 @@ mod ops;
 mod rcp_tables;
 mod registers;
 mod segofs;
+mod smc_miss;
 mod sse;
 /// tc IR mode's glue. Its compiled functions add guest addresses to `mem` unfolded, so it isn't
 /// built with `guest-fold` (an IR-mode crate then fails to compile instead of running unfolded),
 /// nor with `null_page_check`, whose null-page reports their raw accesses would skip (issue 2435).
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 pub mod tcir;
+pub mod tcir_dos;
+/// The same for 64-bit code (ticket 2853).
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+pub mod tcir_long;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests_fpu_native;
+#[cfg(test)]
+mod tests_seg_bases;
 pub mod vga_planar;
 // Used by the interpreter and tcir; unused only in a build with neither.
 #[cfg_attr(
@@ -65,10 +72,14 @@ pub mod interp_api {
         edges_to_spin, entry_hooked, resume, resumed, set_block_hook, step_instr, translated_at,
     };
     pub use crate::interp::{
-        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,
-        set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log, set_report,
-        set_thread_exit_hook, thread_exiting,
+        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, keep_image, run_real,
+        set_enabled, set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log,
+        set_report, set_thread_exit_hook, thread_exiting,
     };
+    /// The forms tc IR may leave to a one-instruction interpreter step, and the state words
+    /// each reads and writes (interp/steppable.rs).
+    #[cfg(feature = "interp")]
+    pub use crate::interp::{FLAGS_WORD, StepWords, can_step, step_words};
 }
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
@@ -114,7 +125,10 @@ pub use exe::{
 };
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
-pub use fault::{DivideErrorHook, default_divide_error, set_divide_error_hook};
+pub use fault::{
+    DivideErrorHook, IllegalInstructionHook, default_divide_error, set_divide_error_hook,
+    set_illegal_instruction_hook,
+};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
     FPU, FakedFn, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,

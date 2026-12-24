@@ -487,7 +487,9 @@ impl Func<'_> {
                         },
                     },
                     Op::Br(t) => Some(t),
-                    Op::Call(_) | Op::Fallback { .. } | Op::Ext { .. } => return None,
+                    Op::Call(_) | Op::Fallback { .. } | Op::Ext { .. } | Op::Dos { .. } => {
+                        return None;
+                    }
                     _ => None,
                 };
                 match t {

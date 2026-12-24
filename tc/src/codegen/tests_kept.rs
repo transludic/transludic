@@ -419,3 +419,80 @@ fn a_gap_in_the_rules_stops_the_build() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Code in a data section that lies between two code sections (Module::in_data_section).
+/// What a direct call leads to there is a function like any other: lowered, called by its
+/// address, and entered at its start and where a stored word names a block of it, so none of
+/// it is left to the interpreter. A stored word alone makes no code there.
+///
+/// ```text
+///   401000  call 402000
+///   401005  ret
+///   402000  xor eax, eax               ; .rdata
+///   402002  inc eax / dec ecx / jnz 402002
+///   402006  ret
+///   402100  xor eax, eax / ret         ; only the word at 404004 names it
+/// data 404000  dd 402002, 402100
+/// ```
+#[test]
+fn a_direct_call_into_a_data_section_calls_a_kept_function() {
+    use crate::ir;
+    const F: u32 = 0x402000;
+    for relocs in [true, false] {
+        let words = [(0x404000, F + 2), (0x404004, F + 0x100)];
+        let mut state = State::default();
+        state.module = Module::Windows(WindowsModule {
+            bits: 32,
+            image_base: 0x400000,
+            entry_point: A,
+            code_memory: 0x401000..0x404000,
+            data_in_code: vec![0x402000..0x403000],
+            reloc_code: if relocs { words.to_vec() } else { Vec::new() },
+            ..Default::default()
+        });
+        for (name, at) in [("code", A), ("rdata", F), ("code2", 0x403000)] {
+            state.mem.reserve(name.into(), at, 0x1000);
+        }
+        state.mem.reserve("data".into(), 0x404000, 0x1000);
+        state
+            .mem
+            .write_bytes(A, &[0xe8, 0xfb, 0x0f, 0x00, 0x00, 0xc3]);
+        state
+            .mem
+            .write_bytes(F, &[0x31, 0xc0, 0x40, 0x49, 0x75, 0xfc, 0xc3]);
+        state.mem.write_bytes(F + 0x100, &[0x31, 0xc0, 0xc3]);
+        for (at, v) in words {
+            state.mem.write::<u32>(at, v);
+        }
+        state.gather(Gather {
+            scan_memory: !relocs,
+            entry_points: vec![EntryPoint::Single(IP::Flat(A))],
+            ..Default::default()
+        });
+        let blocks: BTreeSet<u32> = state.blocks.keys().copied().collect();
+        assert_eq!(blocks, [A, A + 5, F, F + 2, F + 6].into(), "{relocs}");
+
+        let (part, kept) = kept_of(&state, None);
+        let funcs: BTreeSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
+        assert_eq!(funcs, [A, F].into(), "{relocs}");
+        assert_eq!(kept.list(F), [F, F + 2], "{relocs}");
+        assert_eq!(kept.why(F + 2), kept::TAKEN, "{relocs}");
+
+        let cg = super::CodeGen::new(&state, false, false, false);
+        let lowered = |entry: u32| {
+            let f = part.funcs.iter().find(|f| f.entry == entry).unwrap();
+            cg.try_ir(f, &part, &state.blocks)
+                .unwrap_or_else(|e| panic!("{entry:x} not lowered: {e:?}"))
+        };
+        lowered(F);
+        let caller = lowered(A);
+        let calls: Vec<_> = (caller.blocks.iter())
+            .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
+            .filter_map(|(b, op)| match op {
+                ir::Op::Call(c) => Some((&b.ops[c.exit.pc as usize], c.exit.next)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [(&ir::Op::Const(F), A + 5)], "{relocs}");
+    }
+}

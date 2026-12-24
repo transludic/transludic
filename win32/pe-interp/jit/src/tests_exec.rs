@@ -469,7 +469,7 @@ pub(crate) fn case(
 }
 
 /// The 16 conditional jumps, by condition code (o no b ae e ne be a s ns p np l ge le g).
-fn jcc(a: &mut CodeAssembler, cc: usize, l: CodeLabel) -> Result<(), IcedError> {
+pub(crate) fn jcc(a: &mut CodeAssembler, cc: usize, l: CodeLabel) -> Result<(), IcedError> {
     match cc {
         0 => a.jo(l),
         1 => a.jno(l),

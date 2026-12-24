@@ -45,9 +45,18 @@ use crate::{Context, FuncFn};
 
 #[path = "interp_isa.rs"]
 mod isa;
+mod origin;
 mod real;
+mod steppable;
 pub use isa::Flow;
+pub use origin::keep_image;
 pub use real::{RealHost, run_real};
+pub use steppable::{FLAGS_WORD, StepWords, can_step, step_words};
+// tc IR's step helper: only in builds tc IR runs in (lib.rs: `tcir` isn't built under these).
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+mod step;
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+pub(crate) use step::step_at;
 
 // ---- Configuration (winapi sets it from the environment, which on the web the page provides).
 
@@ -272,15 +281,34 @@ fn plausible(ctx: &Context, pc: u32) -> bool {
         .any(|&p| crate::code_copy::page_has_code(ctx, p << 12))
 }
 
-/// Whether the interpreter takes `pc`: on, 32-bit code, and plausibly code.
+/// Whether the interpreter takes `pc`: on, 32-bit code, and plausibly code. Never in a program
+/// running in real mode: `run` decodes 32-bit code at a linear address, and the 16-bit code there
+/// would run as other instructions (deusex-web issue 3073). Real-mode code under a flat DOS
+/// program has its own interpreter (interp/real.rs `run_real`), which doesn't ask here.
 pub fn accepts(ctx: &Context, pc: u32) -> bool {
-    interp_enabled() && !ctx.cpu.long_mode() && plausible(ctx, pc)
+    interp_enabled() && !ctx.cpu.long_mode() && !ctx.cpu.real_mode && plausible(ctx, pc)
 }
 
 /// The interpreter as a dispatch target for `pc` (dispatch caches it like a translated function),
 /// or None if it won't take it.
 pub fn entry(ctx: &Context, pc: u32) -> Option<FuncFn> {
-    accepts(ctx, pc).then_some(run as FuncFn)
+    let f: FuncFn = if crate::ircount::on() {
+        run_counted
+    } else {
+        run
+    };
+    accepts(ctx, pc).then_some(f)
+}
+
+/// `run` for an address the translation doesn't have, while THESEUS_IRCOUNT is set: its entries
+/// and the instructions interpreted from it are counted (smc_miss.rs).
+fn run_counted(ctx: &mut Context, pc: u32) -> u32 {
+    // Refused as `run` refuses it: not an entry.
+    if ctx.depth >= crate::interrupt::max_depth() {
+        return pc;
+    }
+    let _outer = crate::smc_miss::enter(pc, crate::smc_miss::Why::Untranslated);
+    run(ctx, pc)
 }
 
 // ---- Blocks tc kept no entry for (tc codegen/kept.rs).
@@ -473,9 +501,10 @@ fn note_entry(ctx: &Context, pc: u32) {
     {
         return;
     }
-    let region = if is_dropped(ctx, pc) {
+    let translated = ctx.find_func_raw(pc);
+    let mut region = if is_dropped(ctx, pc) {
         "dropped"
-    } else if let Some(f) = ctx.find_func_raw(pc) {
+    } else if let Some(f) = translated {
         if crate::cold::active() && crate::cold::is_cold(ctx.funcs, f) {
             "cold"
         } else {
@@ -493,11 +522,26 @@ fn note_entry(ctx: &Context, pc: u32) {
     } else {
         "image"
     };
+    // With the image kept (DOS programs), its bytes tell a tc gap from the program's own writes.
+    let origin = match translated {
+        Some(_) => None,
+        None => origin::of(ctx, pc),
+    };
+    if let Some(o) = origin {
+        o.log(pc, &code_bytes(ctx, pc));
+        region = match o {
+            origin::Origin::Image { .. } => "image",
+            origin::Origin::Written | origin::Origin::Outside => "heap",
+        };
+    }
     if region == "image" {
         crate::log_missing_addr(pc);
     }
     let p = REPORT.load(Ordering::Relaxed);
     if p.is_null() {
+        if origin.is_some() {
+            return;
+        }
         log::warn!("interp: entered untranslated code at {pc:#x} ({region})");
     } else {
         let f: ReportFn = unsafe { std::mem::transmute(p) };
@@ -506,6 +550,15 @@ fn note_entry(ctx: &Context, pc: u32) {
 }
 
 // ---- Translation gaps.
+
+/// The 16 bytes at `pc`, as hex, for a report.
+fn code_bytes(ctx: &Context, pc: u32) -> String {
+    let at = crate::memory::fold(pc) as usize;
+    let end = ctx.memory.bytes.len().min(at.saturating_add(16));
+    let bytes = ctx.memory.bytes.get(at..end).unwrap_or_default();
+    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    hex.join(" ")
+}
 
 /// Where tc met an instruction it couldn't translate (an operand form or instruction the code
 /// generators don't handle, typically in data decoded as code), its translation calls this
@@ -526,7 +579,10 @@ pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
     // run's own entry report would call it "image": this one is the gap's.
     SEEN.with(|s| s.borrow_mut().insert(pc));
     if first {
-        log::warn!("translation gap at {pc:#x} ({what}): interpreting");
+        log::warn!(
+            "translation gap at {pc:#x} ({what}; bytes {}): interpreting",
+            code_bytes(ctx, pc)
+        );
         let p = REPORT.load(Ordering::Relaxed);
         if !p.is_null() {
             let f: ReportFn = unsafe { std::mem::transmute(p) };
@@ -537,9 +593,14 @@ pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
         return run(ctx, pc);
     }
     crate::note_failure("translation-gap", pc);
+    let why = if ctx.cpu.real_mode {
+        "the interpreter fallback runs 32-bit code only, and this is real-mode (16-bit) code"
+    } else {
+        "the interpreter fallback can't run it here"
+    };
     panic!(
-        "translation gap at {pc:#x}: {what} (tc couldn't translate it, and the interpreter \
-         fallback can't run it here)"
+        "translation gap at {pc:#x}: {what}; bytes {} (tc couldn't translate it, and {why})",
+        code_bytes(ctx, pc)
     );
 }
 
@@ -724,34 +785,6 @@ fn cache_budget_stats(budget: usize) -> (usize, u64) {
     (CACHE_BYTES.get(), FLUSHES.get())
 }
 
-/// tc IR's trap helper (tcir.rs `tcir_trap`): the interpreter's step at `pc`. An instruction
-/// it has no arm for here (int3, int1, ud2, hlt; int n outside a DOS program) gets the same
-/// report (THESEUS_FAIL kind `interp-unimplemented`) and the same panic, from the same function
-/// (interp_isa.rs `unimplemented`); one it runs (retf to another code segment) is run, and
-/// where to go on returned. int n in a DOS program is left for a translation gap to run.
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
-pub(crate) fn trap_step(ctx: &mut Context, pc: u32) -> crate::tcir::TrapGo {
-    use crate::tcir::TrapGo;
-    use iced_x86::Mnemonic;
-    let (i, _) = decode_at(ctx, pc);
-    match i.mnemonic() {
-        Mnemonic::Int if crate::dos::installed() => TrapGo::Gap,
-        Mnemonic::Int | Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Hlt => {
-            isa::unimplemented(ctx, &i, "")
-        }
-        // Counted as a helper's instruction (ircount), not a step: tcir_trap runs it at Rust
-        // mode's parity.
-        _ => match {
-            crate::ircount::add(crate::ircount::HELPER, 1);
-            isa::step(ctx, &i)
-        } {
-            Flow::Next => TrapGo::Jump(i.next_ip32()),
-            Flow::Jump(t) | Flow::Call(t) => TrapGo::Jump(t),
-            Flow::Ret(t) => TrapGo::Ret(t),
-        },
-    }
-}
-
 fn decode_at(ctx: &Context, pc: u32) -> (Instruction, [u8; 15]) {
     let bytes = ctx.memory.read::<[u8; 15]>(pc);
     let mut d = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE);
@@ -901,9 +934,22 @@ fn may_write(info: &mut InstructionInfoFactory, i: &Instruction) -> bool {
 fn decode_block(ctx: &Context, pc: u32) -> Block {
     let (first, bytes) = decode_at(ctx, pc);
     if first.is_invalid() {
-        ctx.dump();
-        crate::note_failure("interp-invalid", pc);
-        panic!("interp: invalid instruction at {pc:#x} ({bytes:02x?})");
+        // Bytes that are no instruction: a block of its own, which fails only when it is run
+        // (#UD, isa::illegal: the program's handler, or the report and panic). All fifteen
+        // bytes are kept, since any of them may be what makes it invalid.
+        return Block {
+            pc,
+            exit: exit_at(ctx, pc),
+            bytes: Box::new(bytes),
+            ins: Box::new([Ins {
+                instr: first,
+                pre: isa::Pre::new(&first),
+                writes: false,
+                stay: std::cell::Cell::new(None),
+                class: std::cell::Cell::new(isa::class::UNKNOWN),
+            }]),
+            succ: Default::default(),
+        };
     }
     let mut info = InstructionInfoFactory::new();
     let mut code = Vec::with_capacity(32);
@@ -962,13 +1008,19 @@ fn successor(ctx: &Context, prev: &Block, pc: u32) -> Rc<Block> {
         link.set(linked);
         return b;
     }
-    let b = block(ctx, pc);
+    let b = block_after(ctx, Some(prev), pc);
     link.set(Some((pc, Rc::downgrade(&b))));
     b
 }
 
 /// The block at `pc`: cached if its bytes are unchanged, else decoded (again).
 fn block(ctx: &Context, pc: u32) -> Rc<Block> {
+    block_after(ctx, None, pc)
+}
+
+/// `block`, run after `prev`: only when it is decoded, code tc missed is reported if code the
+/// program wrote jumps there (origin.rs; other ways into it go through `run`).
+fn block_after(ctx: &Context, prev: Option<&Block>, pc: u32) -> Rc<Block> {
     let hit = BLOCKS.with(|c| {
         let c = c.borrow();
         let b = c.get(slot(pc))?.as_ref()?;
@@ -978,6 +1030,9 @@ fn block(ctx: &Context, pc: u32) -> Rc<Block> {
         return b;
     }
     let b = Rc::new(decode_block(ctx, pc));
+    if b.exit == EXIT_NONE && prev.is_some_and(|p| origin::written_jumps_to_gap(ctx, p, pc)) {
+        note_entry(ctx, pc);
+    }
     store_block(pc, &b);
     b
 }
@@ -1397,6 +1452,13 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_os = "linux",
+    not(any(feature = "guest-fold", feature = "null_page_check"))
+))]
+mod tests_addr16;
 #[cfg(test)]
 mod tests_cache;
 #[cfg(test)]
@@ -1426,9 +1488,13 @@ mod tests_mfence;
 #[cfg(test)]
 mod tests_operands;
 #[cfg(test)]
+mod tests_origin;
+#[cfg(test)]
 mod tests_real;
 #[cfg(test)]
 mod tests_real_hlt;
+#[cfg(test)]
+mod tests_real_refuse;
 #[cfg(test)]
 mod tests_regs;
 #[cfg(test)]
@@ -1439,6 +1505,19 @@ mod tests_retfw_tc;
 mod tests_retro;
 #[cfg(test)]
 mod tests_smc;
+#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+mod tests_step;
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod tests_step_native32;
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_os = "linux",
+    not(any(feature = "guest-fold", feature = "null_page_check"))
+))]
+mod tests_step_rows;
+#[cfg(test)]
+mod tests_ud;
 #[cfg(test)]
 mod tests_x87pc;
 #[cfg(test)]

@@ -49,6 +49,9 @@ use super::structure;
 use super::{CodeGen, get_reg, long_mode};
 use crate::{Block, BlockType, Instr};
 
+#[path = "refused.rs"]
+pub(super) mod refused;
+
 pub struct Func {
     pub entry: u32,
     pub blocks: BTreeSet<u32>,
@@ -469,10 +472,9 @@ impl CodeGen<'_> {
         addr: u32,
     ) -> bool {
         let mut heads = self.barrier_heads.borrow_mut();
-        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
-            *heads = (f.entry, barrier_heads(self.module, f, part, blocks));
-        }
-        heads.1.contains(&addr)
+        heads.take_if(|(entry, _)| *entry != f.entry);
+        let make = || (f.entry, barrier_heads(self.module, f, part, blocks));
+        heads.get_or_insert_with(make).1.contains(&addr)
     }
 
     /// Whether `addr` heads a loop that may wait for another thread with no call in it, and so
@@ -488,10 +490,9 @@ impl CodeGen<'_> {
             return None;
         }
         let mut heads = self.spin_heads.borrow_mut();
-        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
-            *heads = (f.entry, spin_heads(f, part, blocks));
-        }
-        heads.1.get(&addr).copied()
+        heads.take_if(|(entry, _)| *entry != f.entry);
+        let make = || (f.entry, spin_heads(self.module, f, part, blocks));
+        heads.get_or_insert_with(make).1.get(&addr).copied()
     }
 
     /// What crosses calls and returns of the flags: nothing, by the ABI (SPILL_DF); in a flat
@@ -674,6 +675,7 @@ const SPIN_MAX: usize = 8;
 /// A loop is approximated by its head's address range: from the head to the furthest block that
 /// jumps back to it.
 pub(super) fn spin_heads(
+    module: &crate::Module,
     f: &Func,
     part: &Partition,
     blocks: &HashMap<u32, Block>,
@@ -690,7 +692,7 @@ pub(super) fn spin_heads(
         }
     }
     let mut info = iced_x86::InstructionInfoFactory::new();
-    let mut waits = super::waits::Waits::new(f, part, blocks);
+    let mut waits = super::waits::Waits::new(module, f, part, blocks);
     let mut heads = HashMap::new();
     for (&head, &last) in &ends {
         let body: Vec<&iced_x86::Instruction> = f
@@ -913,6 +915,29 @@ pub(super) fn barrier_heads(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> std::collections::HashSet<u32> {
+    loops(module, f, part, blocks)
+        .into_iter()
+        .filter(|(_, l)| l.barrier)
+        .map(|(head, _)| head)
+        .collect()
+}
+
+/// One loop of a function, as CodeGen::needs_barrier judges it.
+pub(super) struct Loop {
+    /// The furthest block that jumps back to the head.
+    pub last: u32,
+    pub barrier: bool,
+    /// What gives it a barrier, or what kind of loop goes without (needs_barrier's list).
+    pub why: &'static str,
+}
+
+/// Every loop of `f` that needs_barrier judges, by its head: the heads are `loop_heads`.
+pub(super) fn loops(
+    module: &crate::Module,
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> BTreeMap<u32, Loop> {
     // Each loop head and the furthest block that jumps back to it.
     let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
     for &b in &f.blocks {
@@ -925,9 +950,9 @@ pub(super) fn barrier_heads(
             }
         }
     }
-    let mut set = std::collections::HashSet::new();
+    let mut set = BTreeMap::new();
     let mut info = iced_x86::InstructionInfoFactory::new();
-    let mut waits = super::waits::Waits::new(f, part, blocks);
+    let mut waits = super::waits::Waits::new(module, f, part, blocks);
     for (&head, &last) in &ends {
         let body: Vec<&[Instr]> = f
             .blocks
@@ -940,7 +965,7 @@ pub(super) fn barrier_heads(
             .map_or(last, |i| i.next_ip().to_addr());
         let inside = |t: u32| t >= head && t < end;
         let mut exits = false;
-        let mut needs = false;
+        let mut needs: Option<&'static str> = None;
         for is in &body {
             let lastf = is.last().map(|i| i.iced.flow_control());
             if matches!(
@@ -958,10 +983,12 @@ pub(super) fn barrier_heads(
                 if matches!(
                     fc,
                     FlowControl::Call | FlowControl::IndirectCall | FlowControl::Interrupt
-                ) || shared_access(module, &i.iced)
-                    || i.iced.mnemonic() == Mnemonic::Pause
-                {
-                    needs = true;
+                ) {
+                    needs = needs.or(Some("call"));
+                } else if shared_access(module, &i.iced) {
+                    needs = needs.or(Some("global"));
+                } else if i.iced.mnemonic() == Mnemonic::Pause {
+                    needs = needs.or(Some("pause"));
                 }
             }
         }
@@ -973,11 +1000,22 @@ pub(super) fn barrier_heads(
             .map(|i| &i.iced)
             .collect();
         if spin_shape(&mut info, &flat) {
-            needs = true;
+            needs = needs.or(Some("spin"));
         }
-        if needs || !exits || waits.waits(head) {
-            set.insert(head);
+        if needs.is_none() && exits && waits.waits(head) {
+            needs = Some("wait");
         }
+        let why = needs.unwrap_or(if !exits {
+            "noexit"
+        } else if flat.iter().any(|i| stores_memory(&mut info, i)) {
+            "stores"
+        } else if flat.len() > SPIN_MAX {
+            "long"
+        } else {
+            "scan"
+        });
+        let barrier = needs.is_some() || !exits;
+        set.insert(head, Loop { last, barrier, why });
     }
     set
 }
