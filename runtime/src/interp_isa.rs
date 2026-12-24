@@ -1118,15 +1118,24 @@ fn math(ctx: &mut Context, i: &Dec) -> bool {
             set(ctx, i, 0, v);
         }
         Shld | Shrd => {
-            if size_of(i, 0) != 4 {
-                unimplemented(ctx, i, "16-bit form (tc has none)");
-            }
             let (x, y, n) = (get(ctx, i, 0), get(ctx, i, 1), get(ctx, i, 2) as u8);
             let f = &mut ctx.cpu.flags;
-            let v = if m == Shld {
-                shld(x, y, n, f)
-            } else {
-                shrd(x, y, n, f)
+            let v = match size_of(i, 0) {
+                2 => {
+                    if m == Shld {
+                        shld16(x as u16, y as u16, n, f) as u32
+                    } else {
+                        shrd16(x as u16, y as u16, n, f) as u32
+                    }
+                }
+                4 => {
+                    if m == Shld {
+                        shld(x, y, n, f)
+                    } else {
+                        shrd(x, y, n, f)
+                    }
+                }
+                _ => unimplemented(ctx, i, "shld/shrd operand size"),
             };
             set(ctx, i, 0, v);
         }
@@ -1289,6 +1298,8 @@ fn bit_offset(ctx: &Context, i: &Dec) -> i32 {
 /// The word of the bit string bt* addresses with a register index, and the bit in it: a word of
 /// the operand's size, the signed offset / the operand's bits away (Intel SDM vol. 2A BT: 2
 /// bytes at the effective address + 2 * (BitOffset DIV 16), or 4 at + 4 * (BitOffset DIV 32)).
+/// Under 16-bit addressing (`addr16`), the signed byte delta wraps within the 64 KB segment
+/// offset before adding the segment base (Intel SDM vol. 1 3.3.6, 3.7.5).
 fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
     let off = bit_offset(ctx, i);
     let (words, bit) = if size_of(i, 0) == 2 {
@@ -1296,7 +1307,19 @@ fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
     } else {
         ((off >> 5) * 4, off & 31)
     };
-    (ea(ctx, i).wrapping_add(words as u32), bit as u32)
+    let at = if addr16(i.instr) {
+        let ofs = ea_offset_any(ctx, i.instr).wrapping_add(words as u32) & 0xffff;
+        let base = if ctx.cpu.real_mode {
+            let seg = reg_get(ctx, i.memory_segment()) as u16;
+            crate::segofs::segofs(seg, 0)
+        } else {
+            segment_base(ctx, i.memory_segment())
+        };
+        base.wrapping_add(ofs)
+    } else {
+        ea(ctx, i).wrapping_add(words as u32)
+    };
+    (at, bit as u32)
 }
 
 /// A locked instruction (or xchg with memory, locked by definition) on its memory operand, done
@@ -1526,11 +1549,14 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         }
         Cmove | Cmovne | Cmovb | Cmovae | Cmova | Cmovbe | Cmovs | Cmovns | Cmovl | Cmovge
         | Cmovg | Cmovle | Cmovo | Cmovno | Cmovp | Cmovnp => {
-            // The destination is written whether or not the condition holds.
+            // Intel SDM vol. 2A CMOVcc (Operation: temp := SRC; IF condition THEN DEST := temp):
+            // memory operands are always read regardless of the condition.
+            let src = get(ctx, i, 1);
+            let dst = get(ctx, i, 0);
             let v = if cond(ctx, i.condition_code()) {
-                get(ctx, i, 1)
+                src
             } else {
-                get(ctx, i, 0)
+                dst
             };
             set(ctx, i, 0, v);
         }
@@ -1741,8 +1767,10 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.regs.set_edx_eax(v);
         }
         Bswap => {
+            // Intel SDM vol. 2A BSWAP: 16-bit register operand is undefined; real Intel/AMD
+            // processors zero the low 16 bits while preserving the upper 16 bits.
             let v = match size_of(i, 0) {
-                2 => (get(ctx, i, 0) as u16).swap_bytes() as u32,
+                2 => 0,
                 _ => get(ctx, i, 0).swap_bytes(),
             };
             set(ctx, i, 0, v);

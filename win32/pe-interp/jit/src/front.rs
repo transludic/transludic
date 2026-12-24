@@ -3619,7 +3619,9 @@ impl<'a> Fe<'a> {
     /// them: CF = the bit, the other flags kept; then set, cleared or flipped. A register or
     /// immediate offset into a register or memory operand is taken modulo its width; a register
     /// offset into memory is bit-string addressing, signed (a 16-bit register's as an i16),
-    /// the dword at the operand's address + (offset >> 5) * 4 and its bit offset & 31.
+    /// touching a word of the operand's size (Intel SDM vol. 2A BT: 2 bytes at
+    /// addr + (offset >> 4) * 2 with bit offset & 15, or 4 bytes at addr + (offset >> 5) * 4
+    /// with bit offset & 31).
     fn bit_test(&mut self, i: &Instruction, addr: Option<V>) {
         let m = i.mnemonic();
         let size = op_size(i, 0);
@@ -3633,11 +3635,12 @@ impl<'a> Fe<'a> {
             } else {
                 off
             };
-            let dw = self.binc(Bin::ShrS, off, 5);
-            let dw = self.binc(Bin::Shl, dw, 2);
-            let at = self.bin(Bin::Add, addr.expect("memory operand"), dw);
-            let v = self.load(4, false, at);
-            (Some(at), v, self.binc(Bin::And, off, 31))
+            let (shift, scale, mask) = if size == 2 { (4, 1, 15) } else { (5, 2, 31) };
+            let word = self.binc(Bin::ShrS, off, shift);
+            let word = self.binc(Bin::Shl, word, scale);
+            let at = self.bin(Bin::Add, addr.expect("memory operand"), word);
+            let v = self.load(size, false, at);
+            (Some(at), v, self.binc(Bin::And, off, mask))
         } else {
             let v = self.read(i, 0, size, addr);
             let n = self.read(i, 1, size, addr);
@@ -3665,7 +3668,7 @@ impl<'a> Fe<'a> {
             _ => self.bin(Bin::Xor, v, b),
         };
         match at {
-            Some(at) => self.store(4, at, new),
+            Some(at) => self.store(size, at, new),
             None => self.write(i, 0, size, addr, new),
         }
     }
@@ -5426,12 +5429,16 @@ impl<'a> Fe<'a> {
                 self.applied = false;
             }
             Shl | Sal | Shr | Sar => {
-                // An immediate count, below the width (supported()); 0 changes nothing.
+                // An immediate count, below the width (supported()); 0 changes nothing, though
+                // a memory operand is still accessed (Intel SDM vol. 2B SAL/SAR/SHL/SHR).
                 let n = (i.immediate8() & 31) as u32;
+                let a = self.read(i, 0, size, addr);
                 if n == 0 {
+                    if addr.is_some() {
+                        self.write(i, 0, size, addr, a);
+                    }
                     return;
                 }
-                let a = self.read(i, 0, size, addr);
                 let (r, kind) = match m {
                     Shr => (self.binc(Bin::ShrU, a, n), Fk::Shr),
                     Sar => {
@@ -5620,16 +5627,20 @@ impl<'a> Fe<'a> {
             }
             Rol | Ror => {
                 // An immediate count, masked to 5 bits, then rotated modulo the width (runtime
-                // ops/shift.rs rol/ror): 0 changes nothing; else only CF and OF change (rol: CF
-                // the result's low bit, OF CF ^ its top bit; ror: CF the top bit, OF the top two
-                // bits differ), even when the rotation is a whole turn.
+                // ops/shift.rs rol/ror): 0 changes nothing, though a memory operand is still
+                // accessed; else only CF and OF change (rol: CF the result's low bit, OF CF ^
+                // its top bit; ror: CF the top bit, OF the top two bits differ), even when the
+                // rotation is a whole turn.
                 let n = (i.immediate8() & 31) as u32;
+                let a = self.read(i, 0, size, addr);
                 if n == 0 {
+                    if addr.is_some() {
+                        self.write(i, 0, size, addr, a);
+                    }
                     return;
                 }
                 let bits = size as u32 * 8;
                 let k = n % bits;
-                let a = self.read(i, 0, size, addr);
                 let r = if k == 0 {
                     a
                 } else {
