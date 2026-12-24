@@ -126,3 +126,18 @@ fn tc_flags_at_a_return() {
         assert_eq!(builds_word(&ll), built, "{what}:\n{ll}");
     }
 }
+
+/// `sub ecx, ebx; div esi; ret`: a divide error's handler isn't handed the flags.
+#[test]
+fn tc_flags_at_a_divide() {
+    let code = [0x29, 0xd9, 0xf7, 0xf6, 0xc3];
+    for (what, reads, built) in [
+        ("the JIT's rule", None, true),
+        ("tc's", Some(&[][..]), false),
+    ] {
+        let Some(ll) = module(&code, &[], &[], reads, false, "tc_flags_at_a_divide") else {
+            return;
+        };
+        assert_eq!(builds_word(&ll), built, "{what}:\n{ll}");
+    }
+}

@@ -239,6 +239,15 @@ impl Formed {
         self
     }
 
+    /// The arithmetic flags a divide error's handler gets (`liveness`).
+    fn fault_need(&self) -> u32 {
+        if self.call_reads.is_some() {
+            0
+        } else {
+            TRACKED
+        }
+    }
+
     /// The arithmetic flags the way out at the end of `l` (a block's last instruction, of
     /// `end`) reads: a call's callee, or what a jump table's dispatch reaches when its address
     /// isn't one the table names. Every other way out reads all of them. Liveness
@@ -633,9 +642,12 @@ fn liveness(f: &Formed) -> Vec<u32> {
             u |= i.rflags_read() & TRACKED & !d;
             // A divide error leaves at the div (Op::Div) with the flags it came in with (the
             // exception's context has them). aam 0 too (Op::DivError; Intel SDM vol. 2A AAM:
-            // #DE with an immediate of 0; issue 2882).
-            if matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
-                || (i.mnemonic() == Mnemonic::Aam && i.immediate8() == 0)
+            // #DE with an immediate of 0; issue 2882). With `call_reads` (tc, a Windows image)
+            // the handler's context is no reader, as callflags.rs takes it (`fault_flags`):
+            // natively it has the flags, and no compiler's handler looks at them.
+            if (matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
+                || (i.mnemonic() == Mnemonic::Aam && i.immediate8() == 0))
+                && f.call_reads.is_none()
             {
                 u |= TRACKED & !d;
             }
@@ -5548,7 +5560,7 @@ impl Fe<'_> {
                 };
                 let bad = self.emit(Op::Eqz(ok));
                 if self.f.tc {
-                    let state = self.state(TRACKED);
+                    let state = self.state(self.f.fault_need());
                     self.emit(Op::DivError {
                         bad,
                         y,
@@ -5954,7 +5966,7 @@ impl Fe<'_> {
             // delivered in place as div's (Intel SDM vol. 2A AAM: #DE for an immediate of 0).
             Aam if i.immediate8() == 0 => {
                 let (bad, y) = (self.c(1), self.c(0));
-                let state = self.state(TRACKED);
+                let state = self.state(self.f.fault_need());
                 self.emit(Op::DivError {
                     bad,
                     y,
