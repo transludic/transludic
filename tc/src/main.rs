@@ -390,6 +390,12 @@ fn run() -> anyhow::Result<()> {
         }
     }
 
+    // Before discovery, which splits blocks after the instructions IR mode steps: without --sse
+    // the SSE ones are among them.
+    tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
+    if args.functions {
+        state.ir_steps = tc::Steps::from_env();
+    }
     state.gather(tc::Gather {
         scan_immediates: args.scan_immediates,
         scan_memory: args.scan_memory,

@@ -185,6 +185,11 @@ pub struct Formed {
     /// func::flag_modes' `ret`), so its returns hand them back. Else a return reads none:
     /// llvm.rs stores no flags at one (callflags.rs' marks, which tc checks are among these).
     returns_flags: bool,
+    /// tc: the instructions left to an interpreter step (`tcfn::form_steps`), by address. Each
+    /// block that reaches one leaves there with `EXIT_TRAP`, which comes back: whatever reads
+    /// the region must take such an exit as reading and writing all the state (the registers,
+    /// the flags word, x87, memory), and the instruction after it as entered by address.
+    pub stepped: HashSet<u32>,
 }
 
 /// Code bytes that must be as they were when the code was compiled: the `size` (1, 2 or 4) at
@@ -513,6 +518,7 @@ pub fn form(
         checks: HashMap::new(),
         call_reads: None,
         returns_flags: true,
+        stepped: HashSet::new(),
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -7667,6 +7673,24 @@ pub mod tcfn {
         )
     }
 
+    /// Whether the front end takes `i` in a Windows module, as a trap or lowered; `prev` is the
+    /// instruction before it in its block. What it doesn't take can only be stepped
+    /// (`form_steps`).
+    pub fn lowers(i: &Instruction, prev: Option<&Instruction>) -> bool {
+        let i = &tc_flat_segment(*i);
+        // fincstp only as the second half of `ffree st(0); fincstp` (`lower`).
+        if i.mnemonic() == Mnemonic::Fincstp {
+            return prev
+                .is_some_and(|p| p.code() == Code::Ffree_sti && p.op0_register() == Register::ST0);
+        }
+        is_trap(i)
+            || is_rep_string(i)
+            || match end_of(i) {
+                None => super::supported(i),
+                Some(end) => end.is_ok(),
+            }
+    }
+
     /// Why `form` refuses an instruction `supported` doesn't take: a lock prefix on a form
     /// lowered without it is a reason of its own.
     fn unsupported(i: &Instruction) -> &'static str {
@@ -7732,6 +7756,17 @@ pub mod tcfn {
     /// after each, the next instruction starting a block of its own. All or nothing: Err names
     /// the first instruction the front end would leave the region at or fall back on.
     pub fn form(entry: u32, blocks: &[(u32, &[Instruction])]) -> Result<Formed, Reject> {
+        form_steps(entry, blocks, HashSet::new())
+    }
+
+    /// `form`, with the instructions at `stepped` left to the interpreter one at a time
+    /// (deusex-web issue 2958: those the IR can't lower, and those a test forces): each ends
+    /// its block as a trap does.
+    pub fn form_steps(
+        entry: u32,
+        blocks: &[(u32, &[Instruction])],
+        stepped: HashSet<u32>,
+    ) -> Result<Formed, Reject> {
         let mut f = Formed {
             pc: entry,
             instrs: Vec::new(),
@@ -7755,6 +7790,7 @@ pub mod tcfn {
             checks: HashMap::new(),
             call_reads: None,
             returns_flags: true,
+            stepped,
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),
@@ -7777,7 +7813,7 @@ pub mod tcfn {
             let mut from = f.instrs.len();
             for (k, i) in ins.iter().enumerate() {
                 let i = &tc_flat_segment(*i);
-                if is_trap(i) {
+                if is_trap(i) || f.stepped.contains(&i.ip32()) {
                     // The block stops before it and leaves with EXIT_TRAP (End::Gap): the
                     // runtime does what the interpreter's step there does (tcir_trap), as Rust
                     // mode's translation gap comes to. The code after it, where a handler may

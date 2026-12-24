@@ -46,7 +46,12 @@ mod tests_tcgeneric {
     pub(crate) fn wasm_loads(_ll: &str, _wasm: &str) {}
 }
 pub use codegen::func::x87_test_plan;
-pub use codegen::{REGISTER_CALLS, RUSTFMT, SSE32, TARGET, Target};
+// The forms the runtime steps for tc IR mode (codegen/tcir_steps.rs), included too: they are
+// behind the runtime's `interp` feature, which brings the whole interpreter.
+#[path = "../../runtime/src/interp/steppable.rs"]
+#[allow(dead_code)]
+mod steppable;
+pub use codegen::{REGISTER_CALLS, RUSTFMT, SSE32, Steps, TARGET, Target};
 
 /// tc --report-indirect (State::report_indirect).
 pub static REPORT_INDIRECT: std::sync::atomic::AtomicBool =
@@ -302,6 +307,8 @@ pub struct State {
     /// Blocks that must start functions, though code also falls or jumps into them (discovery's
     /// promoted scan hits; see gather).
     pub entries: Vec<u32>,
+    /// tc IR mode: the instructions left to an interpreter step (codegen/tcir_steps.rs).
+    pub ir_steps: Option<codegen::Steps>,
     /// Indirect call/jump address -> the code address discovery found it reaches (constflow; 0:
     /// an import, through a register loaded from its IAT slot).
     pub resolved_indirect: HashMap<u32, u32>,
@@ -355,6 +362,7 @@ impl Default for State {
             jump_targets: Default::default(),
             layout: None,
             entries: Default::default(),
+            ir_steps: None,
             resolved_indirect: Default::default(),
             taken: Default::default(),
             smc_sites: Default::default(),
