@@ -179,7 +179,8 @@ fn a_refused_compact_switch_stays_whole() {
 }
 
 /// tc --target wasm reaches the IR's text: the bound on nested calls, read before each call, is
-/// a plain load there. The text for native is the one for every target.
+/// a plain load there. The text for native is the one for every target. A crate that wasn't
+/// translated for wasm doesn't build for it, and says which option it lacks.
 #[test]
 fn a_wasm_target_reads_shared_words_plainly() {
     // call 0x1010; inc eax; call 0x1010; ret, and a ret there
@@ -200,6 +201,13 @@ fn a_wasm_target_reads_shared_words_plainly() {
         };
         cg.finish_ir(d.to_str().unwrap(), &ir, &part, target)
             .unwrap();
+        let refusals = cg
+            .buf
+            .matches("#[cfg(target_arch = \"wasm32\")]\ncompile_error!(")
+            .count();
+        let named = cg.buf.matches("with tc --target wasm\");\n").count();
+        let want = usize::from(target != Some(Target::Wasm));
+        assert_eq!((refusals, named), (want, want), "{target:?}: {}", cg.buf);
         std::fs::read_to_string(d.join(format!("ir/t_{START:x}.ll"))).unwrap()
     };
     let (portable, native, wasm) = (text(None), text(NATIVE), text(Some(Target::Wasm)));
