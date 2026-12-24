@@ -356,6 +356,7 @@ pub extern "C" fn tcx_extern() -> usize {
             match $name {
                 $(stringify!($f) => t::$f as *const () as usize,)*
                 "tcir_bcd" => runtime::tcir_bcd as *const () as usize,
+                "tcir_dos" => runtime::tcir_dos::tcir_dos as *const () as usize,
                 _ => 0,
             }
         };
@@ -427,11 +428,11 @@ pub extern "C" fn tcx_tsc(calls: u32, last: u64) {
     runtime::set_tsc_state((calls, last));
 }
 
-/// The runtime's own calls of builtins at the depth bound (bound.rs): how many cases passed; the
-/// first that doesn't traps.
+/// The runtime's own calls of builtins at the depth bound (bound.rs), in the runner's memory (a
+/// wasm instance has one guest memory): how many cases passed; the first that doesn't traps.
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_bound() -> u32 {
-    bound::cases()
+    bound::cases(runner().ctx.memory.unsafe_clone())
 }
 
 /// The last panic's message into the buffer: its length.
