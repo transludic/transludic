@@ -222,7 +222,7 @@ fn build(
     let mut texts = Vec::new();
     let mut jumps = 0;
     for (_, (r, _)) in &regions {
-        let (ll, x86_64) = llvm::module_tc_linked(r, &by_pc, &resolve, false, &Default::default());
+        let (ll, x86_64) = llvm::module_tc_linked(r, &by_pc, &resolve, &Default::default());
         // The module for every target has neither the tail call nor its test.
         assert!(
             !ll.contains(TAIL) && !ll.contains("tcir_after_return"),
@@ -838,7 +838,7 @@ fn tc_chunk_jump_needs_a_named_lowered_sibling() {
     let both: HashMap<u32, &ir::Region> = [(ra.pc, ra), (rb.pc, rb)].into();
     let named = |pc: u32| Some(format!("tcc_{pc:x}"));
     let plan = Default::default();
-    let (ll, x) = llvm::module_tc_linked(ra, &both, &named, false, &plan);
+    let (ll, x) = llvm::module_tc_linked(ra, &both, &named, &plan);
     let x = x.expect("an x86-64 text for the chunk that jumps");
     // The same module with the two jumps, each behind the test of both requests, and the
     // return of the address where one is wanted.
@@ -860,19 +860,19 @@ fn tc_chunk_jump_needs_a_named_lowered_sibling() {
     assert!(!ll.contains(TAIL) && !ll.contains("tcir_after_return"));
     // Chunk B jumps nowhere: one text.
     assert!(
-        llvm::module_tc_linked(rb, &both, &named, false, &plan)
+        llvm::module_tc_linked(rb, &both, &named, &plan)
             .1
             .is_none()
     );
     // The sibling not lowered, or not named.
     let alone: HashMap<u32, &ir::Region> = [(ra.pc, ra)].into();
     assert!(
-        llvm::module_tc_linked(ra, &alone, &named, false, &plan)
+        llvm::module_tc_linked(ra, &alone, &named, &plan)
             .1
             .is_none()
     );
     let unnamed = |pc: u32| (pc == F).then(|| format!("tcc_{pc:x}"));
-    let (cold, x) = llvm::module_tc_linked(ra, &both, &unnamed, false, &plan);
+    let (cold, x) = llvm::module_tc_linked(ra, &both, &unnamed, &plan);
     assert!(x.is_none());
     // And the text for every target is the same whatever the siblings are.
     assert_eq!(cold, ll);
