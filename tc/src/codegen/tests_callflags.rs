@@ -27,7 +27,7 @@ fn marks_with(
     rust: &[u32],
     steps: Option<Steps>,
 ) -> Result<callflags::Marks, String> {
-    let state = State {
+    let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
             ..Default::default()
@@ -35,6 +35,11 @@ fn marks_with(
         ir_steps: steps,
         ..Default::default()
     };
+    // The steps' list has their code bytes.
+    state.mem.reserve("code".into(), 0x1000, 0x1000);
+    for &(pc, bytes) in code.iter().flat_map(|f| f.1) {
+        state.mem.write_bytes(pc, bytes);
+    }
     let mut blocks = HashMap::new();
     let mut funcs = Vec::new();
     let mut owner = BTreeMap::new();
@@ -67,7 +72,13 @@ fn marks_with(
         owner,
         split: split.iter().copied().collect(),
     };
-    let cg = CodeGen::new(&state, false, false, false);
+    let mut cg = CodeGen::new(&state, false, false, false);
+    // Lowered as tc does: by flag_modes' sets (front::Formed::with_call_reads).
+    if let super::flaglive::CallFlags::Readers { entry, ret } =
+        super::func::flag_modes(&part, &blocks, &Default::default())
+    {
+        cg.ir_call_flags = Some((entry, ret));
+    }
     let mut ir = Ir::default();
     for f in part.funcs.iter().filter(|f| !rust.contains(&f.entry)) {
         let r = cg.try_ir(f, &part, &blocks);
@@ -77,14 +88,16 @@ fn marks_with(
     }
     let image: Vec<u8> = code.iter().flat_map(|f| f.0.to_le_bytes()).collect();
     let exports: Vec<u32> = code.iter().map(|f| f.0).collect();
-    let mut marks = callflags::marks(&ir, &part, &blocks, &image, &exports, &HashMap::new())?;
-    if let super::flaglive::CallFlags::Readers { entry, ret } =
-        super::func::flag_modes(&part, &blocks, &Default::default())
-    {
-        callflags::with_steps(&mut marks, &ir, &entry, &ret, &part, &blocks);
-        callflags::check_returners(&marks, &entry, &ret, &part, &blocks)?;
-    }
-    Ok(marks)
+    let flags = cg.ir_call_flags.as_ref();
+    callflags::marks(
+        &ir,
+        &part,
+        &blocks,
+        &image,
+        &exports,
+        &HashMap::new(),
+        flags,
+    )
 }
 
 const ADD: u32 = 0x1000;
@@ -195,9 +208,9 @@ fn a_jump_through_a_pointer_reads_nothing() {
     ];
     let open: &[(u32, &[u8])] = &[(PASSER, &[0xff, 0xd0]), (PASSER + 2, &[0xc3])];
     marks(&[(OUTER, direct), (PASSER, open)]).unwrap();
-    // push eax; ret after the call: a return to elsewhere, which marks and doesn't refuse.
+    // push eax; ret after the call: a jump through a pointer too, which doesn't refuse.
     let pushed: &[(u32, &[u8])] = &[(PASSER, &[0xff, 0xd0]), (PASSER + 2, &[0x50, 0xc3])];
-    assert_eq!(with_reader(ADD, pushed).unwrap(), [ADD, PASSER].into());
+    assert_eq!(with_reader(ADD, pushed).unwrap(), [ADD].into());
     // call eax; pushfd; pop eax; ret: the start of a test for `cpuid`.
     let word: &[(u32, &[u8])] = &[(PASSER, &[0xff, 0xd0]), (PASSER + 2, &[0x9c, 0x58, 0xc3])];
     assert_eq!(with_reader(ADD, word).unwrap(), [ADD].into());
@@ -322,7 +335,9 @@ fn flags_of_a_function_that_returns_for_a_lowered_one() {
     assert!(e.contains("didn't lower at 0x1050,"), "{e}");
 }
 
-/// Rust mode drops the flags at every call: a reader in it neither fails the build nor marks.
+/// Rust mode drops the flags at every call: a reader in it doesn't fail the build. Its lowered
+/// callee stores the flags it returns with all the same (flag_modes runs before the lowering
+/// and doesn't know who stays in Rust mode): one store, and none once Rust mode is gone.
 #[test]
 fn a_reader_in_rust_mode_is_left_alone() {
     let call = reader(ADD);
@@ -333,7 +348,7 @@ fn a_reader_in_rust_mode_is_left_alone() {
         (READER + 8, &[0xc3]),
     ];
     let code: Code = &[(ADD, ADD_CODE), (READER, reads)];
-    assert_eq!(marks_of(code, &[], &[READER]).unwrap(), [].into());
+    assert_eq!(marks_of(code, &[], &[READER]).unwrap(), [ADD].into());
     assert_eq!(marks_of(code, &[], &[ADD, READER]).unwrap(), [].into());
 }
 
@@ -465,4 +480,26 @@ fn a_function_that_stops_the_program_builds() {
     let e = with(&[0x0f, 0x00, 0xe0]).unwrap_err();
     assert!(e.contains("call through a pointer"), "{e}");
     assert_eq!(with(&[0x0f, 0x00, 0xc0]), Ok(()));
+}
+
+/// gawk 0x41aba4: `push ebp; mov ebp, esp; sub esp, 0xc`, a call, then `cmp; jae`. The sub
+/// sets every flag, so the function reads none it is entered with, and no caller hands it
+/// any. The callee in Rust mode or lowered, the second function marks are taken from.
+#[test]
+fn a_function_that_sets_the_flags_first_reads_none_at_entry() {
+    const FRAME: u32 = PASSER;
+    let call = [&[0xe8][..], &ADD.wrapping_sub(FRAME + 11).to_le_bytes()].concat();
+    let first = [&[0x55, 0x89, 0xe5, 0x83, 0xec, 0x0c][..], &call].concat();
+    let body: &[(u32, &[u8])] = &[
+        (FRAME, &first),
+        (FRAME + 11, &[0x39, 0xce, 0x73, 0x01]), // cmp esi, ecx; jae
+        (FRAME + 15, &[0xc3]),
+        (FRAME + 16, &[0xc3]),
+    ];
+    let code: Code = &[(ADD, ADD_CODE), (FRAME, body)];
+    for rust in [&[ADD][..], &[]] {
+        let m = marks_with(code, &[], rust, None).unwrap();
+        assert_eq!(m.read, [].into(), "{rust:x?}");
+        assert_eq!(m.returned, [].into(), "{rust:x?}");
+    }
 }
