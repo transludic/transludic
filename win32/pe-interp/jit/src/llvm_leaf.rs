@@ -1189,9 +1189,8 @@ impl Lx<'_> {
         } else {
             let _ = writeln!(
                 self.body,
-                "  {me}offset = load i64, ptr @tcir_depth_off
-  {me}dp = getelementptr i8, ptr %st, i64 {me}offset
-  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9"
+                "{}  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9",
+                depth_slot(&format!("{me}dp"))
             );
         }
         let _ = writeln!(
@@ -1319,6 +1318,10 @@ impl Lx<'_> {
                 "  {me}ret = call i32 @tcir_dispatch(ptr %st, i32 {target})"
             );
         } else {
+            // For a `leaf` call this low half is the return address as it stands: nothing below
+            // tests the kind, since a return-only body gives EXIT_RET and nothing else. So such
+            // a body must never return EXIT_KEPT (runtime exit_kind.rs), whose low half is the
+            // address inverted; or this path has to decode it first.
             let _ = writeln!(
                 self.body,
                 "  {me}res = call i64 {call}

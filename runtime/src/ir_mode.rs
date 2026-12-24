@@ -3,9 +3,12 @@
 //! `Memory::read` and `write` would silently not happen in them: `guest-fold`'s folded addresses,
 //! `null_page_check`'s reports and `tso-atomic`'s acquire loads and release stores.
 
-/// In every generated module that has IR-compiled functions: a compile error if the runtime was
-/// built with a feature they'd ignore. (The features are the runtime's, so its build picks the
-/// macro; `cfg!` in one macro's body would ask about the generated crate's.)
+/// In every generated module that has IR-compiled functions, with the number of the IR calling
+/// convention its tc had (exit_kind.rs `ABI`): a compile error if the runtime's is another (the
+/// compiled code and the runtime would read each other's exit kinds and Context layout wrongly,
+/// silently), or if the runtime was built with a feature they'd ignore. (The features are the
+/// runtime's, so its build picks the macro; `cfg!` in one macro's body would ask about the
+/// generated crate's.) Without a number: a crate translated before the convention had one.
 #[cfg(not(any(
     feature = "guest-fold",
     feature = "null_page_check",
@@ -13,14 +16,27 @@
 )))]
 #[macro_export]
 macro_rules! ir_mode_check {
-    () => {};
     // A flat DOS module's.
-    (dos) => {
+    (dos $abi:literal) => {
+        $crate::ir_mode_check!($abi);
         $crate::ir_mode_check_dos!();
+    };
+    ($abi:literal) => {
+        const _: () = assert!(
+            $abi == $crate::exit_kind::ABI,
+            "this module was translated by a tc whose IR calling convention isn't this runtime's \
+             (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
+        );
+    };
+    () => {
+        compile_error!(
+            "this module was translated by a tc older than this runtime's IR calling convention \
+             (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
+        );
     };
 }
 
-/// `ir_mode_check!(dos)`'s part: a program that needs `vga_planar` (mode X) reads and writes
+/// `ir_mode_check!(dos ..)`'s part: a program that needs `vga_planar` (mode X) reads and writes
 /// video memory with ordinary loads and stores, which the feature sends to the VGA's planes.
 #[cfg(not(feature = "vga_planar"))]
 #[macro_export]
@@ -47,7 +63,7 @@ macro_rules! ir_mode_check_dos {
 ))]
 #[macro_export]
 macro_rules! ir_mode_check {
-    ($(dos)?) => {
+    ($(dos)? $($abi:literal)?) => {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR), which don't do what the \
              runtime features guest-fold, null_page_check and tso-atomic add to memory accesses; \
@@ -70,7 +86,10 @@ mod tests {
         // The features the runtime has (a renamed one would leave the check asking about nothing).
         let toml = include_str!("../Cargo.toml");
         let build = |feature: Option<&str>, check: &str| {
-            let text = format!("#[path = {this:?}]\n#[macro_use]\nmod ir_mode;\n{check}\n");
+            let kinds = concat!(env!("CARGO_MANIFEST_DIR"), "/src/exit_kind.rs");
+            let text = format!(
+                "#[path = {kinds:?}]\npub mod exit_kind;\n#[path = {this:?}]\n#[macro_use]\nmod ir_mode;\n{check}\n"
+            );
             std::fs::write(&src, text).unwrap();
             let mut c = std::process::Command::new("rustc");
             c.args([
@@ -92,24 +111,38 @@ mod tests {
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
             (out.status.success(), err)
         };
-        const CHECK: &str = "ir_mode_check!();";
-        let (ok, err) = build(None, CHECK);
+        let check = &format!("ir_mode_check!({});", crate::exit_kind::ABI);
+        let (ok, err) = build(None, check);
         assert!(ok, "{err}");
+        // A crate from a tc with another calling convention, or from before it had a number
+        // (its compiled code would return EXIT_RET as 4): refused, saying what to do.
+        for old in [
+            format!("ir_mode_check!(dos {});", crate::exit_kind::ABI - 1),
+            "ir_mode_check!();".to_string(),
+            format!("ir_mode_check!({});", crate::exit_kind::ABI - 1),
+            format!("ir_mode_check!({});", crate::exit_kind::ABI + 1),
+        ] {
+            let (ok, err) = build(None, &old);
+            assert!(
+                !ok && err.contains("translate the program again"),
+                "{old}: {err}"
+            );
+        }
         // A Windows program has no VGA planes to reach; a DOS one does.
-        const DOS: &str = "ir_mode_check!(dos);";
-        let (ok, err) = build(Some("vga_planar"), CHECK);
+        let dos = &format!("ir_mode_check!(dos {});", crate::exit_kind::ABI);
+        let (ok, err) = build(Some("vga_planar"), check);
         assert!(ok, "{err}");
-        let (ok, err) = build(None, DOS);
+        let (ok, err) = build(None, dos);
         assert!(ok, "{err}");
         for f in ["vga_planar", "guest-fold", "null_page_check", "tso-atomic"] {
-            let (ok, err) = build(Some(f), DOS);
+            let (ok, err) = build(Some(f), dos);
             assert!(!ok && err.contains("ranslate without TC_IR"), "{f}: {err}");
             // Each refusal names its own reason.
             let planes = err.contains("VGA planes of the runtime feature vga_planar");
             assert_eq!(planes, f == "vga_planar", "{f}: {err}");
         }
         for f in ["guest-fold", "null_page_check", "tso-atomic"] {
-            let (ok, err) = build(Some(f), CHECK);
+            let (ok, err) = build(Some(f), check);
             assert!(!ok && err.contains("translate without TC_IR"), "{f}: {err}");
             let (ok, err) = build(Some(f), "");
             assert!(ok, "{f}, no IR functions: {err}");

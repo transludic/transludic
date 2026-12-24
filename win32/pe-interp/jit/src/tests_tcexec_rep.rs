@@ -16,7 +16,9 @@ use runtime::{Context, Flags, FuncFn};
 
 use crate::tests_exec::{Asm, case};
 use crate::tests_ir::tc_blocks;
-use crate::tests_tcexec_fns::{DATA, DATA_LEN, Fun, Hooks, STACK, check_hooked, fun};
+use crate::tests_tcexec_fns::{
+    DATA, DATA_LEN, Fun, Hooks, STACK, check_hooked, check_hooked_ran, fun,
+};
 use crate::{front, ir};
 
 /// `Out::regs`' order.
@@ -1031,7 +1033,7 @@ fn compare_grid(form: Form, down: bool, after: After, counted: bool) {
         prep: &prep,
         oracle: &oracle,
     };
-    check_hooked(
+    let ran = check_hooked_ran(
         "tc_rep_compare",
         vec![Fun {
             count: counted.then_some(0),
@@ -1040,10 +1042,13 @@ fn compare_grid(form: Form, down: bool, after: After, counted: bool) {
         9 * 9 * 4,
         &hooks,
     );
+    // The harness skipped (no llvm-tools or cc on this host): nothing ended any way.
+    if !ran {
+        return;
+    }
     let ends = *ends.lock().unwrap();
-    // No run at all: the harness skipped (no llvm-tools or cc on this host).
     assert!(
-        ends == [0; 3] || ends.iter().all(|&n| n >= 16),
+        ends.iter().all(|&n| n >= 16),
         "{what}, df {down}: ends {ends:?}"
     );
 }

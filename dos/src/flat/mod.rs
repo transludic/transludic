@@ -615,21 +615,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     let layout_top = top.max(heap_end).max(vga::LFB_BASE + vga::VRAM);
     crate::guard::install(&memory, layout_top.saturating_add(0x1_0000), blocks);
 
-    let mut ctx = Context {
-        cpu: CPU::default(),
-        thread_handle: 0,
-        thread_id: 1,
-        memory,
-        blocks,
-        funcs: exe.funcs,
-        cache: Default::default(),
-        func_cache: Context::new_func_cache(),
-        recent: [Context::return_from_x86; 4],
-        cont_pc: 0,
-        redirect: 0,
-        unwinding: false,
-        depth: 0,
-    };
+    let mut ctx = Context::new(CPU::default(), 0, 1, memory, blocks, exe.funcs);
     ctx.cpu.regs = regs;
     // Watcom's startup: es = the PSP, and DOS/4GW's register values on entry.
     ctx.cpu.regs.es = SEL_PSP;

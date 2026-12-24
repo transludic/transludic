@@ -302,7 +302,11 @@ fn wrappers_and_modules() {
     for other in ["call_leaf", "enter_dispatch", "tcir::enter("] {
         assert!(!cg.buf.contains(other), "{other}: {}", cg.buf);
     }
-    assert!(cg.buf.contains("runtime::ir_mode_check!(dos);\n"));
+    let check = format!(
+        "runtime::ir_mode_check!(dos {});\n",
+        runtime::exit_kind::ABI
+    );
+    assert!(cg.buf.contains(&check));
     let caller = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
     assert!(caller.contains("call i32 @tcc_1010(") || caller.contains("@tcc_1010(ptr"));
     assert!(!caller.contains("@t_1010("), "{caller}");

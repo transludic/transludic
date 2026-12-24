@@ -51,7 +51,11 @@ mod tests_diffwin;
 #[cfg(test)]
 mod tests_dirflag;
 #[cfg(test)]
+mod tests_epoch_unread;
+#[cfg(test)]
 mod tests_exec;
+#[cfg(test)]
+mod tests_exit_kind_lint;
 #[cfg(test)]
 mod tests_ext;
 #[cfg(test)]
@@ -115,6 +119,8 @@ mod tests_tcexec_gate;
 #[cfg(test)]
 mod tests_tcexec_guardedregs;
 #[cfg(test)]
+mod tests_tcexec_kinds;
+#[cfg(test)]
 mod tests_tcexec_ldmxcsr;
 #[cfg(test)]
 mod tests_tcexec_linkargs;
@@ -122,6 +128,8 @@ mod tests_tcexec_linkargs;
 mod tests_tcexec_loopcall;
 #[cfg(test)]
 mod tests_tcexec_loopplans;
+#[cfg(test)]
+mod tests_tcexec_mmxvalues;
 #[cfg(test)]
 mod tests_tcexec_native;
 #[cfg(test)]
@@ -132,6 +140,8 @@ mod tests_tcexec_ops2;
 mod tests_tcexec_ops2_forget;
 #[cfg(test)]
 mod tests_tcexec_opt;
+#[cfg(test)]
+mod tests_tcexec_outline;
 #[cfg(test)]
 mod tests_tcexec_parallel;
 #[cfg(test)]
@@ -196,6 +206,10 @@ mod tests_tcfn_iretd;
 mod tests_tcfn_overlap;
 #[cfg(test)]
 mod tests_tcfn_tables;
+#[cfg(test)]
+mod tests_tcgeneric;
+#[cfg(test)]
+mod tests_tcwasm;
 #[cfg(test)]
 mod tests_tso_fence;
 #[cfg(test)]
@@ -736,6 +750,10 @@ struct HostData {
     limits: wasmtime::StoreLimits,
     /// Jit::elide: a fallback that may have written a code page moves the code epoch.
     elide: bool,
+    /// Jit::links exist: the chain helpers read S_EPOCH, so `exec_chain` and `stop_chain` keep
+    /// it. Without them nothing reads it, and the code epoch is left unread (runtime
+    /// code_epoch: it then doesn't move, and a builtin's return pays no locked add).
+    chained: bool,
 }
 
 /// What a running region's host calls need.
@@ -1155,6 +1173,7 @@ fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, 
                 .tables(1 << 20)
                 .build(),
             elide: false,
+            chained: false,
         },
     );
     // One instance per module: past wasmtime's default limit (10,000 per store).
@@ -2325,7 +2344,13 @@ impl Jit {
         // that edge and `body` hands the turn over there, as the interpreter does (issue 2209).
         let poll = POLL.load(Relaxed).max(1).min(edges_to_spin());
         let r = self.regions[i].as_ref().expect("JIT: a live region");
-        let epoch = runtime::code_epoch::get();
+        // S_EPOCH is the chain helpers' (`HostData::chained`): no reader, no read.
+        let chained = self.links.is_some();
+        let epoch = if chained {
+            runtime::code_epoch::get()
+        } else {
+            0
+        };
         #[cfg(test)]
         {
             self.entered_at = epoch;
@@ -2348,6 +2373,7 @@ impl Jit {
         (d.polled, d.left, d.hops) = (poll, left, 0);
         d.stop = None;
         d.elide = self.elide;
+        d.chained = chained;
         // Back to the region before (0) when the call returns or unwinds.
         let region = runtime::jit_region::enter(r.pc);
         let res = match r.func.call(&mut self.store, self.slot_addr as i32) {
@@ -2497,7 +2523,10 @@ fn count_chained(d: &mut HostData) {
 #[inline]
 fn stop_chain(d: &mut HostData, edges: u32) {
     unsafe {
-        (d.slot.add(ir::S_EPOCH as usize) as *mut u64).write_unaligned(runtime::code_epoch::get());
+        if d.chained {
+            (d.slot.add(ir::S_EPOCH as usize) as *mut u64)
+                .write_unaligned(runtime::code_epoch::get());
+        }
         if edges_to_spin() != edges || runtime::interrupt::atomic_locked() {
             let at = d.slot.add(ir::S_LEFT as usize) as *mut u32;
             d.hops += d.left.saturating_sub(at.read());

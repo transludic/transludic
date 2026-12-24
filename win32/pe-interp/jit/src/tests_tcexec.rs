@@ -255,6 +255,7 @@ fn stubs(decls: &[String], tcc: usize) -> String {
 /// The module's .ll compiled with the stubs into a shared object, loaded.
 fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
     crate::tests_tcexec_callargs::check(name, &[ll]);
+    crate::tests_tcgeneric::check_loaded(name, &[ll]);
     // A directory per load: dlopen of a path already open hands back that library.
     static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -660,6 +661,12 @@ pub(crate) fn with_div_mode(mode: DivMode, f: impl FnOnce()) -> u32 {
     DIV_MODE.set(mode);
     f();
     DIV_CALLS.get()
+}
+
+/// This thread's mode, for the wasm recorder (tests_tcwasm.rs), whose runner has the same
+/// handler.
+pub(crate) fn div_mode() -> DivMode {
+    DIV_MODE.get()
 }
 
 /// `f` with `funcs` as the ones `DivMode::Rebind` puts in place on this thread.

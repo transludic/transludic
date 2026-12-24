@@ -33,8 +33,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Bumped whenever what goes into an object changes outside the key's inputs.
-const FORMAT: &[u8] = b"tcir-obj 1";
+/// Bumped whenever what goes into an object changes outside the key's inputs, and with the
+/// IR calling convention (runtime exit_kind.rs ABI; 2: EXIT_RET is 0; 3: the call depth at a
+/// fixed offset).
+const FORMAT: &[u8] = b"tcir-obj 3";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
 
@@ -66,6 +68,9 @@ pub struct Config {
 
 /// The JIT execution tests also use these x86-64 opt arguments.
 pub const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
+
+/// wasm32: O2, then critical edges split for llc (`Config::for_target`).
+pub const WASM_PASSES: &str = "-passes=default<O2>,function(break-crit-edges)";
 
 /// A counted dot product shares two widened stream addresses. SLP packs
 /// the main loop, but the scalar tail can extract the same lane again at
@@ -208,6 +213,11 @@ impl Config {
         // the empty splits. Keep this to the target measured so far.
         let pipeline = if target.starts_with("x86_64-") {
             X86_64_PASSES
+        } else if wasm {
+            // llc gives each value that is live across a critical edge a wasm local of
+            // its own; a function with many entries then has hundreds. Splitting the
+            // edges after O2 gives its coalescing a block to put the copies in.
+            WASM_PASSES
         } else {
             "-O2"
         };

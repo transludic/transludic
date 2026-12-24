@@ -81,6 +81,8 @@ mod tests_tcir_overlap;
 #[cfg(test)]
 mod tests_tcir_tables;
 #[cfg(test)]
+mod tests_waits;
+#[cfg(test)]
 mod tests_wordframe;
 #[cfg(test)]
 mod tests_x87cw;
@@ -92,6 +94,7 @@ mod tests_x87p;
 mod tests_x87pc;
 #[cfg(test)]
 mod tests_xadd;
+mod waits;
 mod x87cw;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};

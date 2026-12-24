@@ -1092,14 +1092,13 @@ slow:
   br label %done
 done:
   %next = phi i32 [ %ret, %entered ], [ %other, %slow ]
-  %step = load i64, ptr @tcir_depth_off
-  %slot = getelementptr i8, ptr %st, i64 %step
-  %depth = load i32, ptr %slot, align 4, !tbaa !9
+{depth}  %depth = load i32, ptr %slot, align 4, !tbaa !9
   %prev = sub i32 %depth, 1
   store i32 %prev, ptr %slot, align 4, !tbaa !9
   ret i32 %next
 }}"#,
         flags = param_off(P_FLAGS),
-        keep = !(runtime::Flags::DF.bits() as i32)
+        keep = !(runtime::Flags::DF.bits() as i32),
+        depth = depth_slot("%slot")
     );
 }

@@ -439,6 +439,7 @@ fn chain_inline(p: &Prog, cw: u16) -> Inline {
                     let mut j = j.borrow_mut();
                     let j = j.as_mut().unwrap();
                     let (first, second) = (index(j, at(0)), index(j, at(1)));
+                    assert!(j.links.is_some(), "chaining is off");
                     let checked = runtime::code_epoch::get();
                     check_all(j, &ctx);
                     let (_, last, frame) = j.exec_chain(&mut ctx, first, CHAIN_MAX);

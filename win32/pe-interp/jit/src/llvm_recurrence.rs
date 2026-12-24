@@ -449,10 +449,9 @@ impl SelfLoop {
         let _ = writeln!(
             out,
             "  %active = alloca i32, align 4
-  %depth_off = load i64, ptr @tcir_depth_off
-  %depth_ptr = getelementptr i8, ptr %st, i64 %depth_off
-  %outer = load i32, ptr %depth_ptr, align 4, !tbaa !9
+{}  %outer = load i32, ptr %depth_ptr, align 4, !tbaa !9
   store i32 {}, ptr %active, align 4",
+            depth_slot("%depth_ptr"),
             self.initial()
         );
         if self.multiple {

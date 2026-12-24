@@ -436,6 +436,8 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
 
 pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
     crate::tests_tcexec_callargs::check(name, modules);
+    crate::tests_tcgeneric::check_loaded(name, modules);
+    crate::tests_tcwasm::loaded(name, modules, entries);
     let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
         eprintln!("{name}: no llvm-tools in the toolchain; skipped");
         return None;
@@ -700,9 +702,8 @@ pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
         runtime::tcir::tcir_mmx_stride
     );
     s += &format!(
-        "@tcir_x87_pc_force = global i16 {}\n@tcir_depth_off = constant i64 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
-        runtime::x87_pc_force(),
-        runtime::tcir::tcir_depth_off
+        "@tcir_x87_pc_force = global i16 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
+        runtime::x87_pc_force()
     );
     for (name, ret, params) in EXTERNS.iter().copied() {
         let decl: Vec<String> = params
@@ -976,6 +977,13 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
     check_ir(name, cases, runs, hooks, false, |_| {});
 }
 
+/// `check_hooked`, and whether the cases ran: false when the host has no llvm-tools or cc and
+/// the harness skipped them, so a test that counts what its oracle saw can tell that apart
+/// from runs that never reached it.
+pub(crate) fn check_hooked_ran(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hooks) -> bool {
+    check_target_ran(name, cases, runs, hooks, false, false, |_| {})
+}
+
 /// Inspect the same LLVM module that runs against the oracle. Select exact x87 locally so
 /// concurrent tests never need to change the translator's environment.
 pub(crate) fn check_ir(
@@ -999,6 +1007,19 @@ pub(crate) fn check_target(
     native_sse: bool,
     inspect: impl FnOnce(&mut String),
 ) {
+    check_target_ran(name, cases, runs, hooks, exact, native_sse, inspect);
+}
+
+/// `check_target`, and whether the module was loaded and every run made (`check_hooked_ran`).
+fn check_target_ran(
+    name: &str,
+    cases: impl AsRef<[Fun]>,
+    runs: usize,
+    hooks: &Hooks,
+    exact: bool,
+    native_sse: bool,
+    inspect: impl FnOnce(&mut String),
+) -> bool {
     let cases = cases.as_ref();
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -1175,6 +1196,12 @@ pub(crate) fn check_target(
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
     let mut ll = llvm::module_tc_target(&refs, &resolve, exact, native_sse);
+    // What wasm32 and aarch64 compile for these functions: the generic module.
+    if native_sse {
+        let generic = llvm::module_tc_target(&refs, &resolve, exact, false);
+        crate::tests_tcgeneric::check_generic(name, &generic);
+        crate::tests_tcwasm::instead(generic);
+    }
     // Every precision-control test in every module a test compiles reads the runtime's PC force
     // (deusex-web issue 2463: PC = 24 is ignored unless THESEUS_X87_PC=1).
     crate::tests_tcexec_x87pcdefault::pc_tests(&ll);
@@ -1216,8 +1243,9 @@ pub(crate) fn check_target(
             );
         }
     }
+    crate::tests_tcgeneric::expect_native(native_sse);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
-        return;
+        return false;
     };
     let image = ctx.memory.bytes.to_vec();
     let mem = ctx.memory.base_ptr();
@@ -1282,6 +1310,7 @@ pub(crate) fn check_target(
             WATCH.set(watch(&mut ctx));
             // As a game's compiled code reads the runtime's own (fpu_pc.rs PC_FORCE).
             unsafe { *m.pc_force = runtime::x87_pc_force() };
+            let mut wasm = crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first, &heads);
             STEPS.set(0);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 t(stp, mem, e)
@@ -1308,13 +1337,15 @@ pub(crate) fn check_target(
                         ),
                     };
                     assert_eq!(got, want, "{}, run {k}: trap vs the interpreter", f.name);
-                    let bad = diff(&c, &out(&ctx, at), ARITH);
+                    let i = out(&ctx, at);
+                    let bad = diff(&c, &i, ARITH);
                     assert!(
                         bad.is_empty(),
                         "{}, run {k}: at the trap: {}",
                         f.name,
                         bad.join("; ")
                     );
+                    wasm.trap(&got, &c, &i, ARITH);
                     left += 1;
                     continue;
                 }
@@ -1333,7 +1364,7 @@ pub(crate) fn check_target(
                 let got = unsafe { *m.spins };
                 assert_eq!(got, n, "{}, run {k}: tcir_spin calls", f.name);
             }
-            let (kind, pc) = ((x >> 32) as u32, x as u32);
+            let (kind, pc) = runtime::exit_kind::unpack(x);
             let pc = match kind {
                 ir::EXIT_RET => pc,
                 ir::EXIT_NEXT | ir::EXIT_JUMP if f.leaves => {
@@ -1385,6 +1416,7 @@ pub(crate) fn check_target(
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
             if let Some(got) = safepoints {
                 let want = WATCH.take().map_or(Vec::new(), |w| w.seen);
+                wasm.safepoints(&want);
                 if let Some(apart) = watch_apart(&got, &want) {
                     // A sweep lists every case (its serial and its parallel run).
                     assert!(sweep, "{}, run {k}: loop barriers: {apart}", f.name);
@@ -1420,12 +1452,14 @@ pub(crate) fn check_target(
                 f.name,
                 bad.join("; ")
             );
+            wasm.end(x, called, (&c, &i), ARITH, STEPS.get());
         }
         assert!(!f.leaves || left > 0, "{}: no run left mid-way", f.name);
         if let Some((_, n)) = &f.site {
             assert_eq!(left, *n, "{}: runs that left at a guard", f.name);
         }
     }
+    true
 }
 
 /// A panic's message (a `String` or `&str` payload).
@@ -10658,10 +10692,9 @@ fn tc_linked_primary() {
     callee.split = true;
     assert!(emit(&callee).contains("call i32 @tcc_1200("));
     let mut support = stubs(&BTreeSet::new());
-    support += r#"define i64 @t_1200(ptr %st, ptr %mem, i32 %pc) {
-  %off = load i64, ptr @tcir_depth_off
-  %dp = getelementptr i8, ptr %st, i64 %off
-  %d = load i32, ptr %dp
+    support += "define i64 @t_1200(ptr %st, ptr %mem, i32 %pc) {\n";
+    support += &llvm::depth_slot("%dp");
+    support += r#"  %d = load i32, ptr %dp
   store i32 %d, ptr %st
   %fp = getelementptr i8, ptr %st, i64 52
   %flags = load i32, ptr %fp
@@ -12031,14 +12064,17 @@ fn check_inline_stack_arguments(retry: bool, check_result: bool) {
     // Run the inner callee in the interpreter via the ordinary direct
     // entry, retaining both caller-side depth checks in the generated IR.
     let stubs = stubs(&[INNER].into())
-        + r#"
-define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {
+        + &format!(
+            r#"
+define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {{
   %ret = call i32 @tcc_1400(ptr %st, i32 %pc)
   %wide = zext i32 %ret to i64
-  %r = or i64 %wide, 17179869184
+  %r = or i64 %wide, {}
   ret i64 %r
-}
-"#;
+}}
+"#,
+            (crate::ir::EXIT_RET as u64) << 32
+        );
     let Some(m) = load(&ll, &stubs, "tc_inline_stack_arguments", &[CODE]) else {
         return;
     };
@@ -12155,11 +12191,9 @@ fn tc_inline_callback_wrapper() {
     // the dispatched target, with the same limit as translated calls.
     let dispatch = stubs(&Default::default())
         .replace("define i32 @tcir_dispatch(", "define i32 @cb_interpret(")
-        + r#"
+        + &r#"
 define i32 @tcir_dispatch(ptr %st, i32 %e) {
-  %off = load i64, ptr @tcir_depth_off
-  %p = getelementptr i8, ptr %st, i64 %off
-  %depth = load i32, ptr %p
+DEPTH_SLOT  %depth = load i32, ptr %p
   store i32 %depth, ptr @tcx_spins
   %limit = load i32, ptr @tcx_limit
   %blocked = icmp uge i32 %depth, %limit
@@ -12170,7 +12204,8 @@ run:
   %pc = call i32 @cb_interpret(ptr %st, i32 %e)
   ret i32 %pc
 }
-"#;
+"#
+        .replace("DEPTH_SLOT", &llvm::depth_slot("%p"));
     let Some(m) = load(&ll, &dispatch, "tc_inline_callback_wrapper", &[CODE]) else {
         return;
     };

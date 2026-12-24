@@ -162,17 +162,31 @@ fn indirect_cache_keeps_block_and_function_continuations_distinct() {
     }
 }
 
-/// With the x64 feature: `repr(C)`, in the order rustc chose for main's (32-bit only) Context
-/// in wasm, with the 64-bit state last: what 32-bit code touches on every call (`cpu`,
-/// `depth`, the dispatch cache) stays at main's offsets. Rustc's own order put `cpu64` among
-/// the 16-byte-aligned fields and moved everything after it.
-#[cfg(feature = "x64")]
+/// `repr(C)`, in the order rustc chose for main's (32-bit only) Context in wasm, with the
+/// 64-bit state last: what 32-bit code touches on every call (`cpu`, `depth`, the dispatch
+/// cache) is at the same offsets with and without the x64 feature. Rustc's own order put
+/// `cpu64` among the 16-byte-aligned fields and moved everything after it.
+///
+/// `depth` is the four bytes just below `cpu` (`exit_kind::DEPTH_OFF`): tc IR mode's compiled
+/// code is given `cpu`'s address and checks the depth at every call, with no offset to load.
+/// The two private fields before it put it there whatever `CPU`'s alignment is on the target.
 #[repr(C)]
 pub struct Context {
     /// Small direct-mapped cache for `dispatch`.
     pub func_cache: [(u32, Option<Target>); FUNC_CACHE],
     // TODO: we currently use a single leaked static memory to allow it to be shared between threads.
     pub memory: Memory<'static>,
+    /// Nothing: the fields after it start at `CPU`'s alignment.
+    _cpu_align: [CPU; 0],
+    /// All of an alignment step but `depth`'s four bytes.
+    _depth_pad: [u8; DEPTH_PAD],
+    /// Translated calls currently nested as host calls. A translated function (or a builtin
+    /// reached by dispatch) entered at `interrupt::max_depth()` returns its own address to the
+    /// trampoline instead (see tc's gen_wrapper), unwinding the host stack: every frame's state
+    /// is in ctx and guest memory, and the trampoline resumes callers at their return
+    /// addresses. This bounds host stack use in deep guest recursion (a browser worker has
+    /// about half a megabyte of stack), and serves interrupts (see interrupt.rs).
+    pub depth: u32,
     pub cpu: CPU,
     pub recent: [ContFn; 4],
     pub blocks: &'static [(u32, ContFn)],
@@ -186,52 +200,26 @@ pub struct Context {
     /// Set by a builtin that transfers control somewhere other than its return address
     /// (exception dispatch, longjmp); translated code checks it after every builtin call.
     pub redirect: u32,
-    /// Translated calls currently nested as host calls. A call made at `interrupt::max_depth()`
-    /// returns its target to the trampoline instead (see tc's call codegen), unwinding the host
-    /// stack: every frame's state is in ctx and guest memory, and the trampoline resumes callers
-    /// at their return addresses. This bounds host stack use in deep guest recursion (a browser
-    /// worker has about half a megabyte of stack), and serves interrupts (see interrupt.rs).
-    pub depth: u32,
+    /// A builtin's address, when dispatch has just refused the call at the depth bound
+    /// (`run_builtin`): the trampoline handed that address back must make the call, with the return
+    /// address still on the guest stack, and not treat it as a place code returned to
+    /// (`Context::resume`, which takes it). 0: none.
+    pub refused: u32,
     /// Set while a non-local transfer (a return to an unexpected address, or a builtin
     /// redirect) propagates up through translated frames, so that only the innermost frame
     /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
     pub unwinding: bool,
     /// 64-bit code's registers (unused by 32-bit code).
+    #[cfg(feature = "x64")]
     pub cpu64: Cpu64,
 }
 
-/// Without the x64 feature: no 64-bit state, and rustc's own layout, as in a 32-bit-only build.
-#[cfg(not(feature = "x64"))]
-pub struct Context {
-    pub cpu: CPU,
-    pub thread_handle: u32,
-    pub thread_id: u32,
-    // TODO: we currently use a single leaked static memory to allow it to be shared between threads.
-    pub memory: Memory<'static>,
-    pub blocks: &'static [(u32, ContFn)],
-    /// Function mode: block address -> containing translated function (see EXEData::funcs).
-    pub funcs: &'static [(u32, FuncFn)],
-    pub cache: RefCell<BlockCache>,
-    /// Small direct-mapped cache for `dispatch`.
-    pub func_cache: [(u32, Option<Target>); FUNC_CACHE],
-    pub recent: [ContFn; 4],
-    /// The pc of the Cont the trampoline is about to run (see `Cont`).
-    pub cont_pc: u32,
-    /// Set by a builtin that transfers control somewhere other than its return address
-    /// (exception dispatch, longjmp); translated code checks it after every builtin call.
-    pub redirect: u32,
-    /// Set while a non-local transfer (a return to an unexpected address, or a builtin
-    /// redirect) propagates up through translated frames, so that only the innermost frame
-    /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
-    pub unwinding: bool,
-    /// Translated calls currently nested as host calls. A translated function (or a builtin
-    /// reached by dispatch) entered at `interrupt::max_depth()` returns its own address to the
-    /// trampoline instead (see tc's gen_wrapper), unwinding the host stack: every frame's state is
-    /// in ctx and guest memory, and the trampoline resumes callers at their return addresses.
-    /// This bounds host stack use in deep guest recursion (a browser worker has about half a
-    /// megabyte of stack), and serves interrupts (see interrupt.rs).
-    pub depth: u32,
-}
+const DEPTH_PAD: usize = std::mem::align_of::<CPU>() - std::mem::size_of::<u32>();
+
+const _: () = assert!(
+    std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64
+        == crate::exit_kind::DEPTH_OFF
+);
 
 /// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss
 /// looks the address up in the program's code index (codemap.rs).
@@ -318,6 +306,22 @@ impl Context {
             return cont;
         }
         self.indirect_miss(addr, addr_str)
+    }
+
+    /// Where the trampoline goes on after dispatch handed back `pc`. Mostly code that a `ret` or an
+    /// unwind went to: `indirect32`. But at the depth bound it can also be a builtin whose call was
+    /// refused (`refused`), and that call has yet to be made as translated code makes it, through
+    /// dispatch: `run_builtin` pops the return address the caller pushed, tells the builtin its
+    /// caller (`eip_context`) and follows its `redirect`. A raw builtin run as a Cont of its own,
+    /// as `indirect32` would give it, has neither (RaiseException, longjmp, _setjmp). The
+    /// builtins that code does return to (winapi's SEH_AFTER_HANDLER and others) are never
+    /// refused, have no return address on the stack, and stay `indirect32`'s.
+    pub(crate) fn resume(&mut self, pc: u32) -> Cont {
+        let refused = std::mem::take(&mut self.refused);
+        if refused != 0 && refused == pc {
+            return Cont(Context::enter_func, pc);
+        }
+        self.indirect32(pc)
     }
 
     /// Keep lookup, code validation and diagnostics off cached jumps.
@@ -491,10 +495,12 @@ impl Context {
     /// A builtin (stdcall ContFn) reached by dispatch, at `pc`. It pops a return address and its
     /// arguments; run it against a marker return address and hand back the real one.
     /// Refused at the depth bound like a translated function (tc's gen_wrapper), so a program
-    /// polling through a function pointer, e.g. a COM method, is still interrupted.
+    /// polling through a function pointer, e.g. a COM method, is still interrupted. The trampoline
+    /// then makes the call (`resume`).
     #[inline(never)]
     fn run_builtin(&mut self, pc: u32, b: ContFn) -> u32 {
         if self.depth >= crate::interrupt::max_depth() {
+            self.refused = pc;
             return pc;
         }
         #[cfg(feature = "x64")]
@@ -543,7 +549,10 @@ impl Context {
             recent: [Context::return_from_x86; 4],
             cont_pc: 0,
             redirect: 0,
+            refused: 0,
             unwinding: false,
+            _cpu_align: [],
+            _depth_pad: [0; DEPTH_PAD],
             depth: 0,
             #[cfg(feature = "x64")]
             cpu64: Default::default(),
