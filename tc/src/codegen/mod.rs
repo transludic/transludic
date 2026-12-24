@@ -66,6 +66,8 @@ mod tests_tcir;
 #[cfg(test)]
 mod tests_tcir_cache;
 #[cfg(test)]
+mod tests_tcir_extra_llc;
+#[cfg(test)]
 mod tests_wordframe;
 #[cfg(test)]
 mod tests_x87cw;

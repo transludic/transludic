@@ -10,6 +10,11 @@
 // a native ThinLTO partial link over this PE before archiving. Rust's own LTO
 // setting is independent. Only opt produces cached files in this mode.
 //
+// TCIR_EXTRA_LLC=<options> is for measurements only and unset in ordinary builds: the options are
+// added to every llc run (for example -align-all-functions=6, to see whether a cycle difference
+// between two builds is code placement). They are llc arguments, so part of the object cache key.
+// With TCIR_THINLTO=1 there is no llc run and they are ignored, with a warning.
+//
 // Object cache: every object is kept in
 // TCIR_CACHE_DIR (default ~/.cache/tcir-obj; TCIR_CACHE=0 turns it off) under a 128-bit key over
 // the exact bytes opt reads (the function and its callee declarations), the opt and llc arguments
@@ -233,6 +238,13 @@ impl Config {
             version,
             packed_divides: false,
         }
+    }
+
+    /// Extra llc options of a measurement build (TCIR_EXTRA_LLC), split at white space. They join
+    /// `llc_args`, so every key covers them; without any the configuration stays as it was.
+    pub fn extra_llc(&mut self, options: &str) {
+        self.llc_args
+            .extend(options.split_whitespace().map(String::from));
     }
 
     /// Honor an explicit deployment CPU. Only resolve the build host for
@@ -654,6 +666,7 @@ fn main() {
         "TCIR_LLVM_BIN",
         "TCIR_LLC_JOBS",
         "TCIR_THINLTO",
+        "TCIR_EXTRA_LLC",
         "TCIR_CACHE",
         "TCIR_CACHE_DIR",
         "TCIR_CACHE_MAX_MB",
@@ -689,7 +702,12 @@ fn main() {
     if x86_64 && let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
         cfg.tune_cpu(&flags);
     }
+    let extra = std::env::var("TCIR_EXTRA_LLC").unwrap_or_default();
+    cfg.extra_llc(&extra);
     if thin {
+        if !extra.trim().is_empty() {
+            println!("cargo:warning=TCIR_EXTRA_LLC is ignored with TCIR_THINLTO=1 (no llc run)");
+        }
         cfg.enable_thinlto();
     } else {
         cfg.version += &version(&bin.join("llc"));
