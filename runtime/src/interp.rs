@@ -1460,6 +1460,8 @@ pub(crate) mod tests;
     not(any(feature = "guest-fold", feature = "null_page_check"))
 ))]
 mod tests_addr16;
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod tests_bit_strings;
 #[cfg(test)]
 mod tests_cache;
 #[cfg(test)]

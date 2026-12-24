@@ -1292,6 +1292,19 @@ fn bit_offset(ctx: &Context, i: &Dec) -> i32 {
     }
 }
 
+/// The word of the bit string bt* addresses with a register index, and the bit in it: a word of
+/// the operand's size, the signed offset / the operand's bits away (Intel SDM vol. 2A BT: 2
+/// bytes at the effective address + 2 * (BitOffset DIV 16), or 4 at + 4 * (BitOffset DIV 32)).
+fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
+    let off = bit_offset(ctx, i);
+    let (words, bit) = if size_of(i, 0) == 2 {
+        ((off >> 4) * 2, off & 15)
+    } else {
+        ((off >> 5) * 4, off & 31)
+    };
+    (ea(ctx, i).wrapping_add(words as u32), bit as u32)
+}
+
 /// A locked instruction (or xchg with memory, locked by definition) on its memory operand, done
 /// atomically as tc's TC_ATOMICS code does it (codegen gen_locked), so guest threads running in
 /// parallel (winapi gil.rs) that meet in the interpreter and in translated code don't lose each
@@ -1322,20 +1335,29 @@ pub(crate) fn locked_step(ctx: &mut Context, i: &Dec) -> bool {
             true
         }
         Bts | Btr | Btc if m == 0 && i.op1_kind() == OpKind::Register => {
-            let off = bit_offset(ctx, i);
-            let at = ea(ctx, i).wrapping_add(((off >> 5) * 4) as u32);
-            let bit = (off & 31) as u32;
-            if crate::vga_planar::overlaps(at, 4) {
+            let (at, bit) = bit_word(ctx, i);
+            let word = size_of(i, 0) == 2;
+            if crate::vga_planar::overlaps(at, if word { 2 } else { 4 }) {
                 return false;
             }
-            let mut old = ctx.memory.atomic_load::<u32>(at);
+            let mut old = if word {
+                ctx.memory.atomic_load::<u16>(at) as u32
+            } else {
+                ctx.memory.atomic_load::<u32>(at)
+            };
             loop {
                 let new = match i.mnemonic() {
                     Bts => old | 1 << bit,
                     Btr => old & !(1 << bit),
                     _ => old ^ 1 << bit,
                 };
-                match ctx.memory.atomic_cas::<u32>(at, old, new) {
+                let r = if word {
+                    let r = ctx.memory.atomic_cas::<u16>(at, old as u16, new as u16);
+                    r.map(u32::from).map_err(u32::from)
+                } else {
+                    ctx.memory.atomic_cas::<u32>(at, old, new)
+                };
+                match r {
                     Ok(_) => break,
                     Err(c) => old = c,
                 }
@@ -1626,12 +1648,17 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 _ => v,
             };
             if i.op0_kind() == OpKind::Memory && i.op1_kind() == OpKind::Register {
-                // Bit-string addressing: the signed offset selects a dword from the operand.
-                let off = bit_offset(ctx, i);
-                let at = ea(ctx, i).wrapping_add(((off >> 5) * 4) as u32);
-                let (v, bit) = (ctx.memory.read::<u32>(at), (off & 31) as u32);
+                let (at, bit) = bit_word(ctx, i);
+                let word = size_of(i, 0) == 2;
+                let v = if word {
+                    ctx.memory.read::<u16>(at) as u32
+                } else {
+                    ctx.memory.read::<u32>(at)
+                };
                 ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
-                if m != Bt {
+                if m != Bt && word {
+                    ctx.memory.write::<u16>(at, apply(v, bit) as u16);
+                } else if m != Bt {
                     ctx.memory.write::<u32>(at, apply(v, bit));
                 }
             } else {
