@@ -817,6 +817,13 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
     check_ir(name, cases, runs, hooks, false, |_| {});
 }
 
+/// `check_hooked`, and whether the cases ran: false when the host has no llvm-tools or cc and
+/// the harness skipped them, so a test that counts what its oracle saw can tell that apart
+/// from runs that never reached it.
+pub(crate) fn check_hooked_ran(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hooks) -> bool {
+    check_target_ran(name, cases, runs, hooks, false, false, |_| {})
+}
+
 /// Inspect the same LLVM module that runs against the oracle. Select exact x87 locally so
 /// concurrent tests never need to change the translator's environment.
 pub(crate) fn check_ir(
@@ -840,6 +847,19 @@ pub(crate) fn check_target(
     native_sse: bool,
     inspect: impl FnOnce(&mut String),
 ) {
+    check_target_ran(name, cases, runs, hooks, exact, native_sse, inspect);
+}
+
+/// `check_target`, and whether the module was loaded and every run made (`check_hooked_ran`).
+fn check_target_ran(
+    name: &str,
+    cases: impl AsRef<[Fun]>,
+    runs: usize,
+    hooks: &Hooks,
+    exact: bool,
+    native_sse: bool,
+    inspect: impl FnOnce(&mut String),
+) -> bool {
     let cases = cases.as_ref();
     let _serial = crate::tests_exec::serial();
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -947,7 +967,7 @@ pub(crate) fn check_target(
     crate::tests_tcexec_parallel::sites(&ll);
     inspect(&mut ll);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
-        return;
+        return false;
     };
     let image = ctx.memory.bytes.to_vec();
     let mem = ctx.memory.base_ptr();
@@ -1106,6 +1126,7 @@ pub(crate) fn check_target(
             assert_eq!(left, *n, "{}: runs that left at a guard", f.name);
         }
     }
+    true
 }
 
 /// A panic's message (a `String` or `&str` payload).
