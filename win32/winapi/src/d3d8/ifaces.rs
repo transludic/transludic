@@ -1328,11 +1328,20 @@ pub mod IDirect3DDevice8 {
     }
 
     /// HRESULT (DWORD * pNumPasses)
-    // Wine: dlls/d3d8/device.c d3d8_device_ValidateDevice
+    // Wine: dlls/d3d8/device.c d3d8_device_ValidateDevice: in d3d8, texture filters are not
+    // validated, so D3DERR_UNSUPPORTEDTEXTUREFILTER is ignored and *pNumPasses is set to 1.
     #[win32_derive::dllexport]
     pub fn ValidateDevice(ctx: &mut Context, this: u32, pNumPasses: u32) -> u32 {
+        const D3DERR_UNSUPPORTEDTEXTUREFILTER: u32 = 0x8876_0822;
         note("IDirect3DDevice8::ValidateDevice");
-        d3d9::IDirect3DDevice9::ValidateDevice(ctx, this, pNumPasses)
+        let hr = d3d9::IDirect3DDevice9::ValidateDevice(ctx, this, pNumPasses);
+        if hr == D3DERR_UNSUPPORTEDTEXTUREFILTER {
+            if pNumPasses != 0 {
+                ctx.memory.write::<u32>(pNumPasses, 1);
+            }
+            return S_OK;
+        }
+        hr
     }
 
     /// HRESULT (DWORD  DevInfoID; void * pDevInfoStruct; DWORD  DevInfoStructSize)

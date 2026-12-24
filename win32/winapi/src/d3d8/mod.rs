@@ -47,6 +47,8 @@ mod ifaces;
 mod tests_device_refcount;
 #[cfg(test)]
 mod tests_legacy_lighting_cleared;
+#[cfg(test)]
+mod tests_validate_device;
 pub mod translate;
 
 pub use ifaces::*;
