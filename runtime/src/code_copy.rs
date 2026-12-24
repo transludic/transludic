@@ -124,7 +124,7 @@ fn code_of(range: &[u8]) -> &[u8] {
 }
 
 /// What the search makes of the bytes at an address.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Found {
     /// A whole copy of the function at `src` (`len` bytes of code), and of no other.
     Copy {

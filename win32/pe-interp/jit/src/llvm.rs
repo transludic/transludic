@@ -1662,38 +1662,6 @@ impl Lx<'_> {
         self.label(no);
     }
 
-    /// A register can carry a recurring copy size across a call. Only
-    /// try a size observed in this same register at another MOVSD in
-    /// the function. The runtime guard checks ECX again at every site.
-    fn movsd_count(&self, value: V) -> Option<u32> {
-        let ops = &self.r.blocks[self.bi].ops;
-        let k = match ops[value as usize] {
-            Op::Const(n @ 1..=16) => return Some(n),
-            Op::Param(k @ (3..=5 | 7)) => k as usize,
-            _ => return None,
-        };
-        let mut hint = None;
-        for b in &self.r.blocks {
-            for op in &b.ops {
-                if let Op::RepStr {
-                    movs: true,
-                    size: 4,
-                    seg: 3,
-                    state,
-                } = op
-                    && let Op::Const(n @ 1..=16) = b.ops[state[1] as usize]
-                    && matches!(b.ops[state[k] as usize], Op::Const(x) if x == n)
-                {
-                    if hint.is_some_and(|old| old != n) {
-                        return None;
-                    }
-                    hint = Some(n);
-                }
-            }
-        }
-        hint
-    }
-
     fn ops(&mut self, range: std::ops::Range<usize>, mut stack: Option<&mut x87win::Stack>) {
         let b = &self.r.blocks[self.bi];
         let start = range.start;
@@ -2544,39 +2512,10 @@ impl Lx<'_> {
                     seg,
                     state,
                 } => {
-                    // Back-to-back string operations often set up a byte tail.
-                    // REP leaves all slots except ECX, ESI and EDI committed.
-                    // Reuse only identical SSA values, with no intervening
-                    // effects or control flow. Faults still see the whole CPU.
-                    let previous = b.ops[start..v].iter().rev().find(|op| {
-                        !matches!(
-                            op,
-                            Op::Param(_)
-                                | Op::Const(_)
-                                | Op::LoadState(_)
-                                | Op::Bin(..)
-                                | Op::Eqz(_)
-                                | Op::Popcnt(_)
-                        )
-                    });
+                    // The helper reads the CPU, and so does a fault in it.
                     for (j, &x) in state.iter().enumerate() {
-                        if !matches!(j, 1 | 4 | 5)
-                            && matches!(previous, Some(Op::RepStr { state: prev, .. }) if prev[j] == x)
-                        {
-                            continue;
-                        }
                         let s = self.val(x);
                         self.store_state(param_off(j as u32), &s);
-                    }
-                    if *movs
-                        && *size == 4
-                        && *seg == 3
-                        && self.tc.is_some()
-                        && let Some(count) = self.movsd_count(state[1])
-                    {
-                        self.declare(format!("declare void @tcir_movsd_{count}(ptr)"));
-                        let _ = writeln!(self.body, "  call void @tcir_movsd_{count}(ptr %st)");
-                        continue;
                     }
                     let _ = if *movs {
                         writeln!(

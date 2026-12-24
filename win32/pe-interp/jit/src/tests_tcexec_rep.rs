@@ -250,7 +250,7 @@ fn tc_rep_movs_tail() {
     );
 }
 
-/// The fixed-size copy must also work with unaligned addresses. Positive
+/// Short copies and unaligned addresses, around the longest that runs in line. Positive
 /// overlap smears each newly produced element into the next source.
 #[test]
 fn tc_rep_movsd_short() {
@@ -300,21 +300,15 @@ fn tc_rep_movsd_short() {
                 oracle: &oracle,
             },
             false,
-            |ll| {
-                assert_eq!(ll.contains("call void @tcir_rep_movs("), count > 16);
-                assert_eq!(
-                    ll.contains(&format!("call void @tcir_movsd_{count}(ptr %st)")),
-                    count <= 16
-                );
-            },
+            |_| {},
         );
     }
 }
 
-/// The same register can be overwritten across a call. Its previous
-/// value is a size hint only. Exercise a hit, a miss and a zero count.
+/// The same register can be overwritten across a call: the second copy is as long as it says
+/// then, whatever the first one's constant was. The same count, another one and zero.
 #[test]
-fn tc_rep_movsd_count_hint() {
+fn tc_rep_movsd_count_after_call() {
     use crate::tests_tcexec_fns::{CODE, SPAN, check_ir};
     for count in [7, 8] {
         let (name, body) = case("repeat copy length after a call", move |a| {
@@ -331,7 +325,7 @@ fn tc_rep_movsd_count_hint() {
             a.ret()
         });
         check_ir(
-            "tc_rep_movsd_count_hint",
+            "tc_rep_movsd_count_after_call",
             vec![fun(&name, body, vec![callee])],
             3,
             &Hooks {
@@ -343,10 +337,7 @@ fn tc_rep_movsd_count_hint() {
                 ..Hooks::none()
             },
             false,
-            |ll| {
-                let pattern = format!("call void @tcir_movsd_{count}(");
-                assert_eq!(ll.matches(&pattern).count(), 2);
-            },
+            |_| {},
         );
     }
 }
@@ -557,8 +548,7 @@ fn tc_rep_constant_count() {
                     let Some(built) = optimized(ll, "tc_rep_constant_count") else {
                         return;
                     };
-                    let calls = built.contains("call void @tcir_rep_")
-                        || built.contains("call void @tcir_movsd_");
+                    let calls = built.contains("call void @tcir_rep_");
                     assert_eq!(calls, count > front::REP_INLINE, "{what} {count}: {built}");
                 },
             );
@@ -842,8 +832,8 @@ fn tc_rep_movs_fault() {
             assert_eq!(ir, rust, "{way}");
             assert!(rust.contains(&format!(" ecx {LONG} ")), "{rust}");
             assert!(rust.contains(" eax 0x77 "), "{rust}");
-            let ebx = if way == "tail" { 0xf00d } else { 0x5eed };
-            assert!(rust.contains(&format!(" ebx {ebx:#x} ")), "{rust}");
+            let want = if way == "tail" { 0xf00d } else { 0x5eed };
+            assert!(rust.contains(&format!(" ebx {want:#x} ")), "{rust}");
             assert!(rust.contains(&format!("df {}", way == "down")), "{rust}");
         }
         return;
