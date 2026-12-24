@@ -444,15 +444,25 @@ impl Func<'_> {
         }
     }
 
-    /// Where the `ret` leaving with `x` pops from (when the load is in the block), and the word
-    /// the code stored there.
+    /// Where the `ret` leaving with `x` pops from, and the word it finds there; no word when it
+    /// loads one that nothing in the function is known to have stored.
+    ///
+    /// The place is the esp that `ret` adds its bytes to. The address it goes to needn't be its
+    /// own load: behind `push eax` it is eax, which may be an earlier load of the return
+    /// address from another slot (`__EH_prolog`), and that slot may hold something else by now.
     fn popped_from(&self, x: &Exit, ops: &[Op], vals: &[Val], st: &Regs) -> (Val, Option<Val>) {
-        let from = match ops.get(x.pc as usize) {
-            Some(Op::Load { size: 4, addr, .. }) => self.vars.norm(vals[*addr as usize]),
-            _ => return (Val::Top, Some(vals[x.pc as usize])),
+        let op = |v: V| ops.get(v as usize);
+        let Some(Op::Bin(Bin::Add, esp, _)) = op(x.state[ESP]) else {
+            return (Val::Top, Some(vals[x.pc as usize]));
         };
-        let had = self.vars.stack(from).and_then(|a| st.mem.get(&a).copied());
-        (from, had)
+        let from = self.vars.norm(vals[*esp as usize]);
+        let word = match op(x.pc) {
+            Some(Op::Load { size: 4, addr, .. }) if addr == esp => {
+                self.vars.stack(from).and_then(|a| st.mem.get(&a).copied())
+            }
+            _ => Some(vals[x.pc as usize]),
+        };
+        (from, word)
     }
 
     fn state(vals: &[Val], args: &[V; NP]) -> [Val; 8] {
@@ -1063,7 +1073,11 @@ fn by_operand(f: &mut Func) -> Sum {
             f.block(b, &st, Some(&mut out));
         }
     }
-    let mut pops = out.rets.iter().map(|r| f.vars.between(r.from, r.esp));
+    // A word the block pushed itself may be anything.
+    let mut pops = out.rets.iter().map(|r| match r.word {
+        None => f.vars.between(r.from, r.esp),
+        Some(_) => None,
+    });
     match pops.next() {
         None => Sum::Unknown,
         Some(Some(n)) if pops.all(|m| m == Some(n)) => Sum::Own(n.wrapping_sub(4)),

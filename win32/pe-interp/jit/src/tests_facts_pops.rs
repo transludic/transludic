@@ -317,6 +317,80 @@ fn a_helper_that_moves_its_return_address() {
     assert_eq!((f.returns, f.returns_placed()), (Sum::Own(0), true));
 }
 
+/// The slot the return address came from says nothing about where the `ret` pops: it may still
+/// hold the address (a helper that makes room), or something else by then (one that makes room
+/// of an argument's size and stores into the slot, as the compiler's `__SEH_prolog` does).
+#[test]
+fn a_return_address_pushed_again() {
+    let all = of(&[
+        (F, |a| {
+            a.call(G as u64)?;
+            a.push(1)?;
+            a.call(dword_ptr(DATA + 4))?;
+            a.add(esp, 8)?;
+            a.ret()
+        }),
+        (F + 0x200, |a| {
+            a.push(0x18)?;
+            a.push(DATA)?;
+            a.call(H as u64)?;
+            a.push(esi)?;
+            a.push(1)?;
+            a.call(dword_ptr(DATA + 4))?;
+            a.pop(esi)?;
+            a.leave()?;
+            a.ret()
+        }),
+        (F + 0x400, |a| {
+            a.push(1)?;
+            a.push(2)?;
+            a.call((G + 0x200) as u64)?;
+            a.ret()
+        }),
+        // Eight bytes of room; the old slot keeps the address.
+        (G, |a| {
+            a.mov(eax, dword_ptr(esp))?;
+            a.sub(esp, 4)?;
+            a.push(eax)?;
+            a.ret()
+        }),
+        // Takes its two arguments off by hand.
+        (G + 0x200, |a| {
+            a.pop(ecx)?;
+            a.add(esp, 8)?;
+            a.push(ecx)?;
+            a.ret()
+        }),
+        (H, |a| {
+            a.push(eax)?;
+            a.mov(eax, dword_ptr(esp + 12))?;
+            a.mov(dword_ptr(esp + 12), ebp)?;
+            a.lea(ebp, dword_ptr(esp + 12))?;
+            a.sub(esp, eax)?;
+            a.push(ebx)?;
+            a.mov(eax, dword_ptr(ebp - 8))?;
+            a.push(eax)?;
+            a.mov(eax, dword_ptr(ebp - 4))?;
+            a.mov(dword_ptr(ebp - 8), eax)?;
+            a.ret()
+        }),
+    ]);
+    let f = |pc: u32| &all.funcs[&pc];
+    assert_eq!(f(G).returns, Sum::Moved(Some(-8)));
+    assert_eq!(f(G + 0x200).returns, Sum::Moved(Some(8)));
+    assert_eq!(f(H).returns, Sum::Moved(None));
+    assert_eq!(popped(f(F)), [Proved(-8), Proved(4)]);
+    // Below the caller's two words: the return address's slot, eax, 24 bytes, ebx.
+    assert_eq!(
+        popped(f(F + 0x200)),
+        [Proved(-(4 + 4 + 0x18 + 4)), Proved(4)]
+    );
+    assert_eq!(popped(f(F + 0x400)), [Proved(8)]);
+    for (pc, n) in [(F, 0), (F + 0x200, 0), (F + 0x400, 0)] {
+        assert_eq!((f(pc).returns, f(pc).returns_placed()), (Sum::Own(n), true));
+    }
+}
+
 /// Room of a size in a register or on the stack: what the caller passes decides.
 #[test]
 fn a_helper_that_makes_room() {
