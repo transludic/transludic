@@ -644,160 +644,16 @@ pub unsafe extern "C-unwind" fn tcir_maskmov(st: *mut u8, addr: u32, v: u32, mas
 
 /// `rep movs` of `size`-byte elements, its source through segment register `seg` (as get_sreg
 /// numbers them), the state written back (jit ir::Op::RepStr): the call Rust mode makes (tc
-/// string.rs), which also notes code copied to run elsewhere (code_copy.rs).
+/// string.rs).
 ///
 /// # Safety
 /// `st` is the `st` a compiled function was entered with.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) {
     let ctx = unsafe { ctx_of(st) };
-    // A variable-size copy often ends in a short REP MOVSB. Keep the
-    // CPU committed to the start of the instruction through the copy.
-    // Test the full product before narrowing, including on 32-bit hosts.
-    let len = u64::from(ctx.cpu.regs.ecx) * u64::from(size);
-    if (1..=8).contains(&len) && flat_copy(ctx, len as u32) {
-        let (src, dst) = (ctx.cpu.regs.esi, ctx.cpu.regs.edi);
-        let p = ctx.memory.bytes.as_mut_ptr();
-        // Both ranges fit within single pages. A lower destination can
-        // overlap the source, so each case uses memmove semantics.
-        unsafe {
-            let (s, d) = (p.add(src as usize), p.add(dst as usize));
-            match len {
-                1 => std::ptr::copy(s, d, 1),
-                2 => std::ptr::copy(s, d, 2),
-                3 => std::ptr::copy(s, d, 3),
-                4 => std::ptr::copy(s, d, 4),
-                5 => std::ptr::copy(s, d, 5),
-                6 => std::ptr::copy(s, d, 6),
-                7 => std::ptr::copy(s, d, 7),
-                _ => std::ptr::copy(s, d, 8),
-            }
-        }
-        // Keep the short data-copy path free of calls. A copy that
-        // needs bookkeeping still has its original CPU state here.
-        if !ctx.untracked_copy(dst, len as u32, src) {
-            return finish_movs(ctx, len as u32);
-        }
-        ctx.cpu.regs.esi = src.wrapping_add(len as u32);
-        ctx.cpu.regs.edi = dst.wrapping_add(len as u32);
-        ctx.cpu.regs.ecx = 0;
-        return;
-    }
     let seg = ctx.get_sreg(seg as u8);
     ctx.rep_movs32(size, seg);
 }
-
-/// Can a short DS:ESI -> ES:EDI REP MOVSD use a fixed-size memmove?
-/// Keep segmented or special memory, the null page, address wrap and
-/// forward smearing on the ordinary rep_movs32 path. Even for a bulk
-/// copy, leave a crossing of host pages to the original implementation
-/// so a fault cannot expose a different partially copied prefix.
-///
-/// # Safety
-/// As for `tcir_rep_movs`. The caller committed the pre-copy CPU state.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tcir_movsd_bulk(st: *mut u8, count: u32) -> u32 {
-    movsd_bulk(unsafe { ctx_of(st) }, count) as u32
-}
-
-#[inline]
-fn movsd_bulk(ctx: &Context, count: u32) -> bool {
-    ctx.cpu.regs.ecx == count && (1..=16).contains(&count) && flat_copy(ctx, 4 * count)
-}
-
-#[inline]
-fn flat_copy(ctx: &Context, bytes: u32) -> bool {
-    let r = &ctx.cpu.regs;
-    if cfg!(any(
-        feature = "seg-bases",
-        feature = "vga_planar",
-        feature = "guest-fold"
-    )) || ctx.cpu.real_mode
-        || ctx.cpu.flags.contains(crate::Flags::DF)
-    {
-        return false;
-    }
-    let base = ctx.memory.bytes.as_ptr() as usize;
-    let valid = |addr: u32| {
-        addr >= 0x1000
-            && u64::from(addr) + u64::from(bytes) <= (ctx.memory.bytes.len() as u64).min(1 << 32)
-            && (base.wrapping_add(addr as usize) & 4095) + bytes as usize <= 4096
-    };
-    valid(r.esi) && valid(r.edi) && (r.edi <= r.esi || r.edi - r.esi >= bytes)
-}
-
-/// Record a completed flat copy before advancing the CPU, just like
-/// rep_movs32. This also invalidates a stale copied-code check (issue 905).
-///
-/// # Safety
-/// As for `tcir_movsd_bulk`, after a successful check and a copy of
-/// exactly ECX dwords, with the pre-copy registers still in the CPU.
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub unsafe extern "C-unwind" fn tcir_movsd_done(st: *mut u8) {
-    let ctx = unsafe { ctx_of(st) };
-    finish_movs(ctx, 4 * ctx.cpu.regs.ecx);
-}
-
-#[inline(never)]
-fn finish_movs(ctx: &mut Context, bytes: u32) {
-    let r = &ctx.cpu.regs;
-    ctx.note_copy(r.edi, bytes, r.esi);
-    let r = &mut ctx.cpu.regs;
-    r.esi = r.esi.wrapping_add(bytes);
-    r.edi = r.edi.wrapping_add(bytes);
-    r.ecx = 0;
-}
-
-// For each short size, keep the bounds, overlap and bookkeeping
-// checks together with the constant-size copy. Keep all registers at
-// the pre-copy state until the copy lands.
-macro_rules! movsd_vectors {
-    ($name:ident, $count:literal) => {
-        /// Short DS:ESI -> ES:EDI REP MOVSD, checking the actual ECX.
-        ///
-        /// # Safety
-        /// As for `tcir_rep_movs`. The caller committed the pre-copy CPU state.
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C-unwind" fn $name(st: *mut u8) {
-            let ctx = unsafe { ctx_of(st) };
-            if !movsd_bulk(ctx, $count) {
-                return ctx.rep_movs32(4, ctx.get_sreg(3));
-            }
-            let (src, dst) = (ctx.cpu.regs.esi, ctx.cpu.regs.edi);
-            let p = ctx.memory.bytes.as_mut_ptr();
-            // The guard proved both ranges lie inside guest memory.
-            // A lower destination may overlap, so this is memmove.
-            unsafe {
-                std::ptr::copy(p.add(src as usize), p.add(dst as usize), 4 * $count);
-            }
-            if !ctx.untracked_copy(dst, 4 * $count, src) {
-                // The original pre-copy registers are still committed.
-                return unsafe { tcir_movsd_done(st) };
-            }
-            ctx.cpu.regs.esi = src.wrapping_add(4 * $count);
-            ctx.cpu.regs.edi = dst.wrapping_add(4 * $count);
-            ctx.cpu.regs.ecx = 0;
-        }
-    };
-}
-
-movsd_vectors!(tcir_movsd_1, 1);
-movsd_vectors!(tcir_movsd_2, 2);
-movsd_vectors!(tcir_movsd_3, 3);
-movsd_vectors!(tcir_movsd_4, 4);
-movsd_vectors!(tcir_movsd_5, 5);
-movsd_vectors!(tcir_movsd_6, 6);
-movsd_vectors!(tcir_movsd_7, 7);
-movsd_vectors!(tcir_movsd_8, 8);
-movsd_vectors!(tcir_movsd_9, 9);
-movsd_vectors!(tcir_movsd_10, 10);
-movsd_vectors!(tcir_movsd_11, 11);
-movsd_vectors!(tcir_movsd_12, 12);
-movsd_vectors!(tcir_movsd_13, 13);
-movsd_vectors!(tcir_movsd_14, 14);
-movsd_vectors!(tcir_movsd_15, 15);
-movsd_vectors!(tcir_movsd_16, 16);
 
 /// `rep stos` of `size`-byte elements, as `tcir_rep_movs`.
 ///

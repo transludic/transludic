@@ -78,7 +78,6 @@ fn rows_and_the_runtimes_functions_agree() {
     assert!(names.is_sorted_by(|a, b| a < b), "one row a name, in order");
     for r in ROWS.iter().chain(FAMILIES) {
         let takes_state = r.name.starts_with("jit_")
-            || r.name == "tcir_movsd_"
             || sigs
                 .get(r.name)
                 .is_some_and(|(_, p)| p.first() == Some(&"ptr"));
@@ -86,8 +85,7 @@ fn rows_and_the_runtimes_functions_agree() {
         assert!(!r.guest || (r.reads, r.writes) == (ALL, ALL), "{r:?}");
     }
     assert!(row("tcir_new").is_err());
-    assert!(row("tcir_movsd_").is_err());
-    assert!(row("tcir_movsd_done").is_err());
+    assert!(row("tcic_").is_err());
     assert_eq!(row("tcic_401000").unwrap().reads, 0);
 }
 
@@ -159,9 +157,6 @@ fn cases() -> Vec<(&'static str, Call)> {
         case!("tcir_locked", |st| t::tcir_locked(st, 0, size, DATA, 77));
         case!("tcir_cmpxchg", |st| t::tcir_cmpxchg(st, size, DATA, 0, 7));
     }
-    // ECX is 3 or 2: the exact count, and the fallback.
-    case!("tcir_movsd_3", |st| t::tcir_movsd_3(st));
-    case!("tcir_movsd_9", |st| t::tcir_movsd_9(st));
     case!("tcir_cmpxchg8b", |st| t::tcir_cmpxchg8b(st, DATA, 0, 7));
     case!("tcir_maskmov", |st| t::tcir_maskmov(st, DATA, 7, !0));
     case!("tcir_recursion_room", |st| t::tcir_recursion_room(st));

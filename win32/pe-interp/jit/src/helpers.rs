@@ -121,9 +121,8 @@ pub const ROWS: &[Row] = &[
     pure("tcir_xchg"),
 ];
 
-/// Rows for names with a number at the end: tcic_X compares a cached address and tcir_movsd_N
-/// is `rep movsd` for a count of N.
-pub const FAMILIES: &[Row] = &[pure("tcic_"), uses("tcir_movsd_", COPY | FLAGS, COPY)];
+/// Rows for names with a number at the end: tcic_X compares a cached address.
+pub const FAMILIES: &[Row] = &[pure("tcic_")];
 
 /// The row of the runtime function `name`.
 pub fn row(name: &str) -> Result<&'static Row, String> {
