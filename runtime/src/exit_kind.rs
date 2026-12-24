@@ -69,8 +69,10 @@ pub const EXIT_CHUNK: u32 = 14;
 /// `pack` and `unpack` do the complement.
 ///
 /// Before anything produces it: one consumer takes a result's low half without testing the
-/// kind, the `leaf` path of the jit's `call_primary` (llvm_leaf.rs, a call of an inlined
-/// return-only body). Either such bodies never return EXIT_KEPT, or that path decodes it.
+/// kind, the `leaf` path of the jit's `call_primary` (llvm_leaf.rs). It is reached by calls
+/// of return-only bodies, which give EXIT_RET, and of guarded helpers, which have a `ret` of
+/// their own and can also give EXIT_UNWIND: both kinds keep the address in the low half.
+/// Either none of those bodies returns EXIT_KEPT, or that path decodes it.
 pub const EXIT_KEPT: u32 = u32::MAX;
 
 /// Every kind, with its name.
