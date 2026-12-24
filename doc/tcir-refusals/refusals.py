@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """refusals.py: the functions tc's analyses refuse or guess about, by analysis and reason.
 
-  refusals.py --tc TC --work DIR [--facts-tc TC2] [--sets a,b] [--list N] [--functions FILE]
+  refusals.py --tc TC --work DIR [--facts-tc TC2] [--sets a,b] [--list N] [--functions FILE] [--save]
+  refusals.py --tc TC --work DIR --x87-guesses [--sets a,b]
   refusals.py --facts-tc TC2 --work DIR --bless-facts EXE
   refusals.py --replay
 
@@ -13,7 +14,12 @@ case says NO CASE, and the exit status is 1 if there is one.
 
   sets        cal (the calibration programs), halo, ut99 (deusex-web tools/ir_diff.py's modules)
   --facts-tc  a tc that writes the calling convention facts (TC_IR_FACTS, issue 2972); default: --tc if it does
+  --save      write the table to table.tsv beside this file too, with the date and the tcs' commits
   --functions every row: set, program, function, analysis, reason, address, instructions, share, calls
+  --x87-guesses  instead, the calls whose x87 result tc guesses and what else is known says it guesses
+              wrong (x87calls.tsv): the callee's own code, a mangled import's result type, or the
+              caller's own stack, which the guess leaves uneven or below what it started with; `accepted`
+              where the caller has a static x87 plan all the same
   --bless-facts  write the cases' own calling convention rows into cases.tsv: EXE is the cases as one program
               (tc's test refused_functions_run_as_on_the_cpu writes it with TC_REFUSED_PE=EXE)
   --replay    replay the recorded inputs of real functions listed in ~/claude-work/ir-perf/refused-replay.txt:
@@ -26,6 +32,7 @@ there. Calls are a call profile's exact counts. Neither is a timing.
 """
 import argparse
 import collections
+import datetime
 import os
 import re
 import shutil
@@ -75,7 +82,15 @@ WORDS = {
     "ret-elsewhere": "returns to another address",
     "recursion": "recursion",
     "not-tc": "exit to the interpreter",
+    "returned": "leaves the caller's",
+    "read": "reads the caller's",
+    "callee-flags": "a callee does",
+    "side-exit": "the caller's, where it may fault",
 }
+# The C library's functions that return a float and that builtin_fpu_effect (tc codegen/func.rs) doesn't
+# name (C99 7.12, 7.20.1; Microsoft's own).
+FLOATS = set("""sinh cosh tanh hypot difftime _atold strtold _copysign _chgsign _scalb _logb _nextafter _cabs _j0
+    _j1 _jn _y0 _y1 _yn""".split())
 
 
 def programs(sets, root):
@@ -201,6 +216,73 @@ def bless(a):
         f.writelines(line + "\n" for line in head + ["\t".join(r) for r in sorted(rows)])
 
 
+def import_float(name):
+    """Whether an import returns a float: by its mangled name, or known. None: not known."""
+    name = re.sub(r"_(stdcall|win64)$", "", name.split("::", 1)[-1])
+    # Microsoft's mangling: the type after the calling convention's letter: a function not in a class
+    # (Y A), a static member (S A, C, K) or a member (its const letter first); M float, N double, O long double.
+    m = re.match(r"\?.*?@@(?:Y|[CKS]|[A-V][A-D])[A-J](\?[AB])?(.)", name)
+    if m:
+        return not m.group(1) and m.group(2) in "MNO"
+    return True if name in FLOATS else None
+
+
+def guesses(a):
+    """--x87-guesses."""
+    total, wrong = collections.Counter(), collections.Counter()
+    names = collections.defaultdict(collections.Counter)
+    for prog in programs(a.sets.split(","), a.root):
+        out = translate(a.tc, a.work, prog, False)
+        net, sites = {}, []
+        with open(os.path.join(out, "refused.tsv")) as rows:
+            refused = {c[1] for c in (r.split("\t") for r in rows) if c[0] == "why" and c[2] == "x87 depth"}
+        plan = lambda f: "refused" if f in refused else "accepted"
+        for line in open(os.path.join(out, "x87calls.tsv")):
+            c = line.rstrip("\n").split("\t")
+            if c[0] == "net":
+                net[c[1]] = c[2:]
+            else:
+                sites.append(c[1:])
+        for f, at, callee, taken, how in sites:
+            if how != "guess":
+                continue
+            kind = "pointer" if callee == "-" else "code" if callee in net else "import"
+            total[kind] += 1
+            taken = int(taken)
+            says = None
+            if callee in net:
+                effect, firm, uneven = net[callee]
+                if firm == "firm" and uneven == "-" and effect != "?" and int(effect) != taken:
+                    says = f"the callee's own effect is {effect}"
+            elif kind == "import":
+                names[callee][taken] += 1
+                known = import_float(callee)
+                if known is not None and known != taken:
+                    says = f"{callee} returns {'a' if known else 'no'} float"
+            if says:
+                wrong[kind] += 1
+                print(f"{prog[1]}\t{f}\t{at}\t{callee}\ttaken as {'a float' if taken else 'none'}\t{says}\t{plan(f)}")
+        # Callers with a guess in them whose own stack doesn't come out: below zero, or uneven.
+        with_guess = {f for f, _, _, _, how in sites if how == "guess"}
+        for f, (effect, _, uneven) in net.items():
+            if f in with_guess and (uneven != "-" or effect not in ("?", "0", "1")):
+                wrong["caller"] += 1
+                print(f"{prog[1]}\t{f}\t{uneven}\t-\tcaller\tits effect is {effect}, uneven at {uneven}\t{plan(f)}")
+    print("guesses: " + ", ".join(f"{k} {total[k]}" for k in total))
+    print("suspect: " + ", ".join(f"{k} {wrong[k]}" for k in wrong))
+    for n, c in sorted(names.items()):
+        if c[1]:
+            print(f"import taken as a float {c[1]} times, as none {c[0]}: {n}")
+
+
+def commit(tc):
+    """The commit a tc was built in, as far as its checkout tells."""
+    git = ["git", "-C", os.path.dirname(tc)]
+    out = [subprocess.run([*git, *c], capture_output=True, text=True).stdout.strip()
+           for c in (["rev-parse", "--short=9", "HEAD"], ["status", "--porcelain", "-uno"])]
+    return out[0] + ("+" if out[1] else "")
+
+
 def replay():
     if not os.path.exists(REPLAY):
         sys.exit(f"{REPLAY}: no such file (it isn't in git)")
@@ -226,6 +308,8 @@ def main():
     p.add_argument("--root", default=f"{HOME}/deusex-web", help="deusex-web checkout with the games")
     p.add_argument("--list", type=int, default=0, metavar="N", help="and each reason's N largest functions")
     p.add_argument("--functions", metavar="FILE")
+    p.add_argument("--save", action="store_true")
+    p.add_argument("--x87-guesses", action="store_true")
     p.add_argument("--bless-facts", metavar="EXE")
     p.add_argument("--replay", action="store_true")
     a = p.parse_args()
@@ -238,6 +322,8 @@ def main():
         p.error("--tc and --work are needed")
     a.tc = os.path.realpath(a.tc)
     a.work = os.path.realpath(a.work)
+    if a.x87_guesses:
+        return guesses(a)
 
     cases = collections.defaultdict(list)
     path = os.path.join(HERE, "cases.tsv")
@@ -276,22 +362,33 @@ def main():
             f.write("set\tprogram\tfunction\tanalysis\treason\tat\tinstructions\tshare\tcalls\n")
             f.writelines("\t".join(map(str, r)) + "\n" for r in listing)
 
-    print("functions: " + ", ".join(f"{s} {total[s]}" for s in sets) + f"; {profiled} programs with a profile")
-    print("\t".join(["analysis", "reason", *sets, "instructions", "share%", "cases"]))
+    table = []
+
+    def say(line):
+        print(line)
+        table.append(line + "\n")
+
+    say("functions: " + ", ".join(f"{s} {total[s]}" for s in sets) + f"; {profiled} programs with a profile")
+    say("\t".join(["analysis", "reason", *sets, "instructions", "share%", "cases"]))
     missing = 0
     order = {k: i for i, k in enumerate(dict.fromkeys(k[0] for k in sorted(count)))}
     for key in sorted(count, key=lambda k: (order[k[0]], -sum(count[k].values()))):
         have = cases.get(key)
         missing += not have
-        print("\t".join([*key, *(str(count[key][s]) for s in sets), str(size[key]),
+        say("\t".join([*key, *(str(count[key][s]) for s in sets), str(size[key]),
                          f"{share[key] / profiled:.1f}" if profiled else "-", ",".join(have) if have else "NO CASE"]))
         for pct, instrs, name in sorted(best[key], reverse=True)[: a.list]:
             print(f"\t  {name}\t{instrs} instructions\t{pct:.2f}%")
     # A case whose reason no program has any more is no failure; it says the analysis got better.
     for key in sorted(set(cases) - set(count)):
-        print(f"case only: {key[0]}: {key[1]} ({','.join(cases[key])})")
+        say(f"case only: {key[0]}: {key[1]} ({','.join(cases[key])})")
     if missing:
-        print(f"{missing} reasons have no case")
+        say(f"{missing} reasons have no case")
+    if a.save:
+        by = f"tc {commit(a.tc)}" + (f", facts by tc {commit(os.path.realpath(a.facts_tc))}" if a.facts_tc else "")
+        with open(os.path.join(HERE, "table.tsv"), "w") as f:
+            f.write(f"# refusals.py --save, {datetime.date.today()}: {by}. What the columns are: refusals.py.\n")
+            f.writelines(table)
     sys.exit(missing != 0)
 
 

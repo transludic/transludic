@@ -9,6 +9,10 @@
 /// The size of the guest memory a run sees, from address 0.
 pub const SIZE: usize = 1 << 20;
 
+/// A division by zero goes on at the address here, with the registers it had, which are put
+/// after it (eax, ecx, edx, ebx, esp, ebp, esi, edi): what an exception handler gets to see.
+pub const FAULT: u32 = 0xc_01c0;
+
 /// The registers a run starts from, or ends with.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Regs {
@@ -67,8 +71,9 @@ pub fn differences(
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod host {
-    use super::{Regs, SIZE};
+    use super::{FAULT, Regs, SIZE};
     use std::ffi::{c_int, c_long, c_void};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     // Copied to a page below 4 GB, where the far jump out of 32-bit code can reach
@@ -94,6 +99,7 @@ mod host {
         popfq
         mov ds, word ptr [rip + 24f]
         mov es, word ptr [rip + 24f]
+        mov fs, word ptr [rip + 24f]
         mov eax, dword ptr [rip + 27f]
         mov ecx, dword ptr [rip + 27f + 4]
         mov edx, dword ptr [rip + 27f + 8]
@@ -121,6 +127,10 @@ mod host {
         mov ss, word ptr [rip + 21f]
         mov ds, word ptr [rip + 22f]
         mov es, word ptr [rip + 23f]
+        mov eax, 158
+        mov edi, 0x1002
+        mov rsi, qword ptr [rip + 25f]
+        syscall
         fnsave [rip + 30f]
         pop r15
         pop r14
@@ -141,6 +151,7 @@ mod host {
         .short 0
     27: .space 32
     28: .quad 0
+    25: .quad 0
     30: .space 108
     refused_cpu_end:
         .popsection
@@ -158,6 +169,8 @@ mod host {
         _pad: u16,
         gpr: [u32; 8],
         flags: u64,
+        /// The host's fs base, put back by arch_prctl(ARCH_SET_FS): the thread's own data.
+        fs: u64,
         fpu: [u8; 108],
     }
 
@@ -170,7 +183,46 @@ mod host {
         -> *mut c_void;
         fn syscall(n: c_long, ...) -> c_long;
         fn sigfillset(set: *mut [u64; 16]) -> c_int;
+        fn sigdelset(set: *mut [u64; 16], signal: c_int) -> c_int;
         fn pthread_sigmask(how: c_int, set: *const [u64; 16], old: *mut [u64; 16]) -> c_int;
+        fn sigaction(signal: c_int, act: *const Action, old: *mut Action) -> c_int;
+        fn sigaltstack(new: *const Stack, old: *mut Stack) -> c_int;
+    }
+
+    /// struct sigaction and stack_t.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Action {
+        handler: usize,
+        mask: [u64; 16],
+        flags: c_int,
+        restorer: usize,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Stack {
+        sp: usize,
+        flags: c_int,
+        size: usize,
+    }
+
+    const SIGFPE: c_int = 8;
+    /// The guest's memory, for `on_fault`: set while a run is on.
+    static GUEST: AtomicUsize = AtomicUsize::new(0);
+
+    /// SIGFPE during a run: the exception dispatch FAULT describes. fs is still the guest's:
+    /// nothing here may use the thread's own data.
+    unsafe extern "C" fn on_fault(_: c_int, _: *mut c_void, context: *mut c_void) {
+        // ucontext_t: the registers (r8-r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip)
+        // from byte 40.
+        unsafe {
+            let regs = context.cast::<u8>().add(40).cast::<u64>();
+            let fault = (GUEST.load(Ordering::Relaxed) + FAULT as usize) as *mut u32;
+            for (n, at) in [13, 14, 12, 11, 15, 10, 9, 8].into_iter().enumerate() {
+                fault.add(1 + n).write(regs.add(at).read() as u32);
+            }
+            regs.add(16).write(fault.read() as u64);
+        }
     }
 
     /// The segments' memory and the page of code after it, both below 4 GB.
@@ -262,6 +314,9 @@ mod host {
         slots.entry = entry;
         slots.gpr = s.gpr;
         slots.flags = s.flags as u64 | 0x202;
+        let old_fs = &raw mut slots.fs;
+        // arch_prctl(ARCH_GET_FS).
+        assert_eq!(unsafe { syscall(158, 0x1003 as c_long, old_fs) }, 0);
         let top = (8 - n) % 8;
         let mut tags = 0xffffu32;
         slots.fpu = [0; 108];
@@ -273,13 +328,33 @@ mod host {
         slots.fpu[4..8].copy_from_slice(&(0xffff_0000 | (top as u32) << 11).to_le_bytes());
         slots.fpu[8..12].copy_from_slice(&(0xffff_0000 | tags).to_le_bytes());
         // Safety: the guest's code can reach only its segments' megabyte. No signal may be
-        // delivered meanwhile: its frame would go to the guest's ESP.
+        // delivered meanwhile but the guest's own SIGFPE, on a stack of its own: the frame would
+        // go to the guest's ESP, and a handler of the host's would find the guest's fs.
         unsafe {
             let code: extern "sysv64" fn() = std::mem::transmute(page);
             let (mut all, mut old) = ([0u64; 16], [0u64; 16]);
             sigfillset(&mut all);
+            sigdelset(&mut all, SIGFPE);
+            let mut room = vec![0u8; 1 << 16];
+            let stack = Stack {
+                sp: room.as_mut_ptr() as usize,
+                size: room.len(),
+                ..Default::default()
+            };
+            // SA_SIGINFO | SA_ONSTACK.
+            let action = Action {
+                handler: on_fault as *const () as usize,
+                flags: 0x0800_0004,
+                ..Default::default()
+            };
+            let (mut old_stack, mut old_action) = (Stack::default(), Action::default());
             assert_eq!(pthread_sigmask(0, &all, &mut old), 0);
+            assert_eq!(sigaltstack(&stack, &mut old_stack), 0);
+            assert_eq!(sigaction(SIGFPE, &action, &mut old_action), 0);
+            GUEST.store(m.base, Ordering::Relaxed);
             code();
+            assert_eq!(sigaction(SIGFPE, &old_action, std::ptr::null_mut()), 0);
+            assert_eq!(sigaltstack(&old_stack, std::ptr::null_mut()), 0);
             assert_eq!(pthread_sigmask(2, &old, std::ptr::null_mut()), 0);
         }
         let slots = unsafe { std::ptr::read_volatile(slots) };
@@ -306,7 +381,8 @@ mod host {
 }
 
 /// Runs the guest code at `entry` over `mem` (SIZE bytes, changed as the code changes it) until
-/// it goes to `done`, where 7 bytes of `mem` are its own meanwhile. None: not on this host.
+/// it goes to `done`, where 7 bytes of `mem` are its own meanwhile. fs is the data segment too,
+/// as in translated code with fs_base 0. None: not on this host.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn run(mem: &mut [u8], entry: u32, done: u32, s: &Regs) -> Option<Regs> {
     host::run(mem, entry, done, s)
@@ -345,4 +421,40 @@ fn the_cpu_runs_32_bit_code() {
     assert_eq!(mem[0x2004], 12);
     assert_eq!(mem[0x2008..0x200a], [0x7f, 0x02]);
     assert_eq!(mem[0x3000..0x3007], [0; 7]);
+}
+
+/// A division by zero and one of a quotient that doesn't fit go on where FAULT says; fs:[0] is
+/// address 0.
+#[test]
+fn the_cpus_divide_error_goes_to_the_handler() {
+    let mut mem = vec![0u8; SIZE];
+    // mov edx, fs:[0]; stc; idiv ecx; hlt
+    let code = [0x64, 0x8b, 0x15, 0, 0, 0, 0, 0xf9, 0xf7, 0xf9, 0xf4];
+    mem[0x1000..][..code.len()].copy_from_slice(&code);
+    // The handler: sbb ebx, ebx; ret
+    mem[0x1100..0x1103].copy_from_slice(&[0x19, 0xdb, 0xc3]);
+    mem[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    mem[0x8000..0x8004].copy_from_slice(&0x3000u32.to_le_bytes());
+    let word = |mem: &[u8], n: u32| {
+        let at = (FAULT + 4 * n) as usize;
+        u32::from_le_bytes(mem[at..at + 4].try_into().unwrap())
+    };
+    for ecx in [0, 1] {
+        mem[FAULT as usize..][..4].copy_from_slice(&0x1100u32.to_le_bytes());
+        let s = Regs {
+            gpr: [7, ecx, 0, 3, 0x8000, 5, 6, 8],
+            cw: 0x027f,
+            st: vec![1.5],
+            ..Default::default()
+        };
+        let Some(e) = run(&mut mem, 0x1000, 0x3000, &s) else {
+            eprintln!("no 32-bit segments on this host: the hardware comparison doesn't run");
+            return;
+        };
+        let (seen, end) = (0x1234_5678, u32::MAX);
+        assert_eq!(e.gpr, [7, ecx, seen, end, 0x8004, 5, 6, 8]);
+        assert_eq!(e.st, [1.5]);
+        let at: Vec<u32> = (1..9).map(|n| word(&mem, n)).collect();
+        assert_eq!(at, [7, ecx, seen, 3, 0x8000, 5, 6, 8]);
+    }
 }

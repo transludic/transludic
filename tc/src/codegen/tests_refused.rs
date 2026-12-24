@@ -28,11 +28,11 @@ use runtime::{CPU, Context, FuncFn};
 
 use super::tcir_build::{Config, module_sources};
 use crate::gather::{EntryPoint, Gather, IP};
-use crate::{Module, State, WindowsModule};
+use crate::{Import, Module, State, WindowsModule};
 use tests_tcexec_refused_cases::{
     Case, DATA, DATA_LEN, DONE, Env, RUNS, STACK, STACK_LO, cases, start,
 };
-use tests_tcexec_refused_cpu::{Regs, SIZE, differences, run};
+use tests_tcexec_refused_cpu::{FAULT, Regs, SIZE, differences, run};
 
 const IMAGE: u32 = 0x1_0000;
 /// Jump tables, 16 bytes each, from here to `CODE`.
@@ -68,6 +68,7 @@ fn program() -> Program {
             at: vec![CODE + 0x8000; c.fns.len()],
             table: TABLES + 0x10 * k as u32,
             labels: Default::default(),
+            import: TABLES + 0x10 * k as u32 + 12,
         };
         assert!(env.table < CODE);
         let mut next = IMAGE + image.len() as u32;
@@ -85,6 +86,10 @@ fn program() -> Program {
                 image[o..o + 4].copy_from_slice(&l.to_le_bytes());
             }
         }
+        if c.import.is_some() {
+            let o = (env.import - IMAGE) as usize;
+            image[o..o + 4].copy_from_slice(&env.at.last().unwrap().to_le_bytes());
+        }
         image.resize((next - IMAGE) as usize, 0xcc);
         at.push(env.at);
     }
@@ -97,12 +102,23 @@ fn translate(p: &Program, out: &Path) {
     crate::RUSTFMT.store(false, std::sync::atomic::Ordering::Relaxed);
     crate::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
     let end = IMAGE + p.image.len() as u32;
+    let imports = p.cases.iter().enumerate().filter_map(|(k, c)| {
+        Some(Import {
+            dll: "msvcrt".into(),
+            func: c.import?.into(),
+            iat_addr: TABLES + 0x10 * k as u32 + 12,
+            addr: *p.at[k].last().unwrap(),
+            data: false,
+            module: false,
+        })
+    });
     let mut s = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
             image_base: IMAGE,
             entry_point: p.at[0][0],
             code_memory: CODE..end,
+            imports: imports.collect(),
             image_size: p.image.len() as u32,
             ..Default::default()
         }),
@@ -260,6 +276,8 @@ enum How {
 struct Loaded {
     /// Block address -> its function's code; none if `lowering` refused it.
     owner: BTreeMap<u32, Option<Code>>,
+    /// `tcir_xmm_off`, 0 if no module reads it.
+    xmm_off: usize,
 }
 static LOADED: OnceLock<Loaded> = OnceLock::new();
 
@@ -416,7 +434,7 @@ fn stubs(out: &Path) -> String {
     for n in names {
         let value = match n.as_str() {
             _ if n.starts_with("llvm.") => continue,
-            // Only programs with SSE translated read it.
+            // `run_all` sets it.
             "tcir_xmm_off" => Some(0),
             "tcir_fpu_cw_off" => Some(runtime::tcir::tcir_fpu_cw_off),
             "tcir_mmx_off" => Some(runtime::tcir::tcir_mmx_off),
@@ -524,7 +542,8 @@ fn load(out: &Path) -> Option<&'static Loaded> {
             (hex(l), code.get(&hex(f)).copied())
         })
         .collect();
-    Some(LOADED.get_or_init(|| Loaded { owner }))
+    let xmm_off = symbol("tcir_xmm_off");
+    Some(LOADED.get_or_init(|| Loaded { owner, xmm_off }))
 }
 
 fn regs(ctx: &Context) -> Regs {
@@ -537,7 +556,20 @@ fn regs(ctx: &Context) -> Regs {
     }
 }
 
-/// Runs every case on the CPU and translated; what differs.
+/// A division by zero, as the CPU's harness handles it (FAULT).
+fn divide_error(ctx: &mut Context, _: u32, _: u32, _: bool) -> Option<u32> {
+    for (n, x) in regs(ctx).gpr.into_iter().enumerate() {
+        ctx.memory.write::<u32>(FAULT + 4 + 4 * n as u32, x);
+    }
+    Some(ctx.memory.read::<u32>(FAULT))
+}
+
+/// Where the compiled code keeps the xmm registers between functions: tc's tests build the
+/// runtime without SSE, so its CPU has none.
+#[repr(align(64))]
+struct Xmm([u8; 256]);
+
+/// Runs every case on the CPU and translated; what differs, except in the `known_wrong` cases.
 fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
     let funcs: Vec<(u32, FuncFn)> = (l.owner.iter())
         .filter(|(_, c)| c.is_some())
@@ -545,8 +577,15 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
         .collect();
     let memory = runtime::Memory::leak_new(SIZE);
     let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], funcs.leak());
+    runtime::set_divide_error_hook(divide_error);
+    let xmm = Box::leak(Box::new(Xmm([0; 256])));
+    if l.xmm_off != 0 {
+        let off = (&raw mut xmm.0 as u64).wrapping_sub(&raw const ctx.cpu as u64);
+        unsafe { *(l.xmm_off as *mut u64) = off };
+    }
     let mut bad = Vec::new();
     for (c, at) in p.cases.iter().zip(&p.at) {
+        let before = bad.len();
         for k in 0..RUNS {
             let mut mem = vec![0; SIZE];
             mem[IMAGE as usize..][..p.image.len()].copy_from_slice(&p.image);
@@ -567,11 +606,21 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
                 pc = ctx.dispatch(pc);
             }
             assert_eq!(ctx.depth, 0, "{}, run {k}: call depth", c.name);
-            let windows = (DATA..DATA + DATA_LEN).chain(STACK_LO..STACK + 4);
+            // fs:[0] is address 0.
+            let windows = (DATA..DATA + DATA_LEN)
+                .chain(0..4)
+                .chain(STACK_LO..STACK + 4);
             let bytes = windows.map(|a| (a, ctx.memory.bytes[a as usize]));
             let d = differences(&regs(&ctx), bytes, &cpu, &mem, STACK_LO..STACK, c.flags);
             if !d.is_empty() {
                 bad.push(format!("{}, run {k}: {}", c.name, d.join("; ")));
+            }
+        }
+        if let Some(why) = c.known_wrong {
+            if bad.len() == before {
+                bad.push(format!("{} agrees now: drop its mark \"{why}\"", c.name));
+            } else {
+                bad.truncate(before);
             }
         }
     }

@@ -1,0 +1,88 @@
+# refusals.py --save, 2026-12-24: tc c05576a49+, facts by tc 5767a3a00. What the columns are: refusals.py.
+functions: cal 10308, halo 8141, ut99 17854; 18 programs with a profile
+analysis	reason	cal	halo	ut99	instructions	share%	cases
+calling convention	call through a pointer	3984	2346	7160	963429	39.6	esp_pointer_call_to_either,x87_import_result_used_in_the_next_block,x87_own_value_after_an_import,x87_pointer_result_passed_to_the_next_call
+calling convention	saved register or ESP read back from memory that may have changed	2166	1792	1413	609785	19.2	division_fault_handled_by_the_caller,esp_from_memory
+calling convention	computed jump	176	277	4806	64516	0.1	esp_computed_jump_clears_arguments,esp_return_address_popped,flags_from_a_computed_jump,flags_over_a_return_through_a_register,x87_kept_over_a_computed_jump
+calling convention	ESP moved by a value (alloca)	293	493	0	52883	3.4	esp_frame_made_and_left_by_helpers,esp_moved_by_a_helper
+calling convention	division that may fault	299	268	40	95092	5.9	division_fault_handled_by_the_caller,flags_until_a_division
+calling convention	paths disagree	0	3	403	7645	0.0	ret_past_the_caller
+calling convention	returns to another address	213	67	15	5369	0.0	ret_never_comes_back,ret_to_a_pushed_address
+calling convention	split function	41	4	23	99928	2.3	split_function,split_function_with_flags_across,split_leaf
+calling convention	register changed	42	4	0	14628	0.1	regs_frame_pointer_set_by_the_callee
+calling convention	value computed	28	1	0	261	0.0	esp_frame_made_and_left_by_helpers
+calling convention	call that doesn't come back	2	4	12	1233	0.7	ret_never_comes_back
+calling convention	tail jump to code that isn't lowered	0	8	8	2648	0.0	jump_out_of_the_module,not_lowered_control_flow
+calling convention	callee changes it	1	5	0	1552	0.4	NO CASE
+calling convention	callee isn't lowered	0	6	0	763	0.0	not_lowered_control_flow,not_lowered_instructions
+control word	calls a function that may change it	4309	3463	5817	639275	41.5	division_fault_handled_by_the_caller,esp_computed_jump_clears_arguments,esp_return_address_popped,flags_from_a_computed_jump,flags_from_a_pointer_call,flags_over_a_return_through_a_register,flags_until_a_division,jump_out_of_the_module,regs_callee_divides,regs_frame_kept_by_a_recursive_callee,ret_never_comes_back,round_after_a_jump_through_a_register,round_around_a_division,round_floor_and_ceil,round_ftol,round_with_a_trap_on_a_dead_path
+control word	call through a pointer	1087	949	4137	753757	8.1	esp_pointer_call_clears_arguments,esp_pointer_call_to_either,flags_from_a_pointer_call,regs_frame_kept_by_a_recursive_callee,round_set_through_a_pointer,x87_own_value_after_a_pointer_call,x87_pointer_call_with_a_result,x87_pointer_call_without_a_result,x87_pointer_result_dropped_after_a_test,x87_pointer_result_passed_to_the_next_call,x87_result_used_later,x87_two_pointer_results,x87_two_results_through_a_pointer
+control word	computed jump	344	371	4170	188014	11.3	esp_computed_jump_clears_arguments,esp_return_address_popped,flags_from_a_computed_jump,flags_over_a_return_through_a_register,round_after_a_jump_through_a_register,x87_kept_over_a_computed_jump,x87_kept_over_a_jump_table
+control word	system call	1278	371	52	146665	2.2	x87_own_value_after_an_import
+control word	division	354	155	23	113557	6.6	division_fault_handled_by_the_caller,flags_until_a_division,regs_callee_divides,round_around_a_division
+control word	interrupt or trap	299	66	54	13108	4.1	round_with_a_trap_on_a_dead_path
+control word	loads the control word	56	61	0	10635	0.0	round_floor_and_ceil,round_ftol,round_kept_over_a_call,round_set_by_a_callee,round_set_through_a_pointer,x87_fninit_drops_a_value
+control word	split function or a jump into one's middle	27	6	9	7345	0.1	split_function,split_function_with_flags_across,split_leaf
+control word	split function	11	3	12	94544	2.2	split_function,split_function_with_flags_across,split_leaf
+control word	code outside the module	0	22	1	1722	0.0	jump_out_of_the_module
+control word	falls out of the function	0	4	5	334	0.0	ret_never_comes_back
+direct call	call	6159	4783	3085	824622	48.9	args_written_by_the_callee,division_fault_handled_by_the_caller,esp_computed_jump_clears_arguments,esp_exception_record,esp_frame_made_and_left_by_helpers,esp_frame_of_any_size,esp_from_memory,esp_moved_by_a_helper,esp_pointer_call_clears_arguments,esp_pointer_call_to_either,esp_return_address_popped,flags_from_a_computed_jump,flags_from_a_pointer_call,flags_from_one_callee_to_the_next,flags_kept_by_the_callee,flags_kept_through_two_calls,flags_over_a_return_through_a_register,flags_read_by_the_callee,flags_until_a_division,jump_out_of_the_module,not_lowered_control_flow,not_lowered_instructions,regs_aligned_frame,regs_callee_calls,regs_callee_divides,regs_callee_fills,regs_callee_locks,regs_callee_saved_changed,regs_callee_uses_mmx,regs_callee_uses_x87,regs_callee_walks_a_list,regs_frame_kept_by_a_recursive_callee,regs_frame_pointer_set_by_the_callee,regs_long_leaf,regs_many_blocks,regs_no_register_result,regs_paths_clear_different_arguments,regs_result_in_the_carry,regs_saved_register_written_by_the_callee,regs_six_inputs,regs_tail_jump,regs_three_way_comparison,ret_address_read,ret_never_comes_back,ret_past_the_caller,ret_to_a_pushed_address,round_after_a_jump_through_a_register,round_with_a_trap_on_a_dead_path,split_function,split_function_with_flags_across,split_leaf,x87_compare_through_a_call,x87_import_result_used_in_the_next_block,x87_pointer_call_with_a_result,x87_pointer_call_without_a_result,x87_pointer_result_dropped_after_a_test,x87_pointer_result_passed_to_the_next_call,x87_recursion,x87_result_passed_to_a_tail_call,x87_result_passed_to_the_next_call,x87_result_used_later,x87_returns_at_two_depths,x87_tail_jump_with_a_value,x87_two_pointer_results,x87_two_results,x87_two_results_through_a_pointer,x87_unknown_callees_result_used_later
+direct call	jump out of the function	341	356	8571	39225	2.4	esp_computed_jump_clears_arguments,esp_return_address_popped,flags_from_a_computed_jump,flags_over_a_return_through_a_register,jump_out_of_the_module,not_lowered_control_flow,round_after_a_jump_through_a_register
+direct call	register read from the CPU	245	49	1844	203508	0.3	esp_exception_record,esp_frame_made_and_left_by_helpers
+direct call	loop that may wait	32	60	1855	15432	1.5	regs_callee_walks_a_list
+direct call	x87	629	851	229	144837	6.2	regs_callee_uses_x87,round_after_a_jump_through_a_register,round_around_a_division,round_floor_and_ceil,round_ftol,round_kept_over_a_call,round_set_through_a_pointer,x87_argument_in_st0,x87_callee_examines_st0,x87_callee_pops,x87_compare_through_a_call,x87_fninit_drops_a_value,x87_kept_over_a_call,x87_kept_over_a_computed_jump,x87_kept_over_a_jump_table,x87_nine_values_on_a_dead_path,x87_own_value_after_a_pointer_call,x87_own_value_after_an_import,x87_paths_meet_uneven,x87_pointer_call_with_a_result,x87_pointer_result_dropped_after_a_test,x87_pointer_result_passed_to_the_next_call,x87_push_in_range_only,x87_pushes_in_a_loop,x87_reads_the_callers_value,x87_recursion,x87_result_passed_to_a_tail_call,x87_result_passed_to_the_next_call,x87_result_used_later,x87_returns_at_two_depths,x87_tail_jump_with_a_value,x87_two_pointer_results,x87_two_results,x87_two_results_through_a_pointer,x87_unknown_callees_result_used_later
+direct call	more than 64 blocks	604	418	262	770141	24.5	regs_many_blocks
+direct call	rep movs or stos	185	301	327	56767	3.0	regs_callee_fills
+direct call	no register result	59	14	396	717	0.0	args_written_by_the_callee,flags_from_a_computed_jump,flags_kept_through_two_calls,regs_no_register_result,regs_result_in_the_carry,ret_past_the_caller,x87_pointer_call_without_a_result
+direct call	more than five registers in	177	198	49	41147	4.9	regs_six_inputs
+direct call	trap	219	57	30	2018	0.0	round_with_a_trap_on_a_dead_path
+direct call	division	178	58	11	19970	1.0	division_fault_handled_by_the_caller,flags_until_a_division,regs_callee_divides,round_around_a_division
+direct call	ESP computed	71	9	151	16309	0.0	division_fault_handled_by_the_caller,esp_frame_of_any_size,esp_from_memory,esp_moved_by_a_helper,ret_never_comes_back
+direct call	x87 or vector state	60	56	71	11358	0.1	regs_callee_uses_mmx,round_floor_and_ceil,round_ftol,round_kept_over_a_call,round_set_by_a_callee,round_set_through_a_pointer
+direct call	vector or other op	1	33	5	4072	0.0	regs_callee_uses_sse
+direct call	split function	11	3	12	94544	2.2	split_function,split_function_with_flags_across,split_leaf
+direct call	runtime helper	2	5	4	958	0.0	regs_callee_locks
+direct call	block the entry doesn't reach	3	7	0	312	0.0	regs_three_way_comparison
+direct call	call without a continuation	0	3	0	29	0.0	ret_never_comes_back
+leaf	jump out of the function	278	302	8576	26522	1.1	esp_computed_jump_clears_arguments,esp_return_address_popped,flags_from_a_computed_jump,flags_over_a_return_through_a_register,jump_out_of_the_module,not_lowered_control_flow,round_after_a_jump_through_a_register,x87_kept_over_a_computed_jump,x87_kept_over_a_jump_table,x87_tail_jump_with_a_value
+leaf	loop that may wait	24	50	1748	11181	0.7	regs_callee_walks_a_list,x87_pushes_in_a_loop
+leaf	rep movs or stos	165	155	326	40222	3.1	regs_callee_fills
+leaf	too large	186	148	47	71840	6.9	regs_many_blocks
+leaf	state read or written	90	57	90	11442	0.0	esp_exception_record,esp_frame_made_and_left_by_helpers,regs_callee_uses_mmx,round_floor_and_ceil,round_ftol,round_set_by_a_callee,round_set_through_a_pointer,x87_fninit_drops_a_value
+leaf	trap	134	41	30	302	0.0	round_with_a_trap_on_a_dead_path
+leaf	division	123	31	7	16001	0.9	division_fault_handled_by_the_caller,flags_until_a_division,regs_callee_divides,round_around_a_division
+leaf	vector or other op	0	29	4	3470	0.0	regs_callee_uses_sse
+leaf	runtime helper	3	6	1	1067	0.0	regs_callee_locks
+leaf	split function	0	0	1	3415	0.0	split_function,split_function_with_flags_across,split_leaf
+lowering	unsupported	0	3	0	121	0.0	not_lowered_instructions
+return flags	computed jump	35	33	3438	8313	0.0	esp_return_address_popped,flags_from_a_computed_jump
+return flags	leaves the caller's	363	235	1203	13593	0.1	division_fault_handled_by_the_caller,esp_frame_made_and_left_by_helpers,esp_from_memory,esp_pointer_call_to_either,flags_kept_by_the_callee,flags_kept_through_two_calls,regs_callee_calls,regs_callee_uses_mmx,regs_callee_uses_sse,regs_frame_kept_by_a_recursive_callee,regs_frame_pointer_set_by_the_callee,ret_address_read,round_after_a_jump_through_a_register,round_set_by_a_callee,round_set_through_a_pointer,split_function,x87_argument_in_st0,x87_callee_examines_st0,x87_callee_pops,x87_compare_through_a_call,x87_import_result_used_in_the_next_block,x87_kept_over_a_call,x87_kept_over_a_computed_jump,x87_own_value_after_a_pointer_call,x87_own_value_after_an_import,x87_pointer_call_with_a_result,x87_pointer_call_without_a_result,x87_pointer_result_dropped_after_a_test,x87_pointer_result_passed_to_the_next_call,x87_push_in_range_only,x87_pushes_in_a_loop,x87_reads_the_callers_value,x87_recursion,x87_result_passed_to_a_tail_call,x87_result_passed_to_the_next_call,x87_result_used_later,x87_tail_jump_with_a_value,x87_two_pointer_results,x87_two_results,x87_two_results_through_a_pointer,x87_unknown_callees_result_used_later
+return flags	a callee does	115	6	1404	42153	0.0	esp_return_address_popped,flags_from_a_computed_jump,flags_until_a_division,ret_to_a_pushed_address,round_after_a_jump_through_a_register,x87_result_passed_to_a_tail_call,x87_tail_jump_with_a_value
+return flags	call through a pointer	0	51	63	3378	0.0	x87_import_result_used_in_the_next_block,x87_own_value_after_an_import,x87_pointer_result_passed_to_the_next_call
+return flags	reads the caller's	1	23	0	3758	0.0	flags_from_one_callee_to_the_next,flags_read_by_the_callee
+return flags	the caller's, where it may fault	5	4	0	255	0.0	flags_until_a_division
+return flags	returns to another address	0	2	5	64	0.0	ret_to_a_pushed_address
+return flags	split function	1	0	2	10382	0.0	NO CASE
+return flags	tail jump to code that isn't lowered	0	1	1	2	0.0	not_lowered_control_flow
+x87 depth	depth below zero	359	89	6	20618	1.7	round_ftol,x87_callee_pops,x87_import_result_used_in_the_next_block,x87_kept_over_a_computed_jump,x87_pointer_result_dropped_after_a_test,x87_pointer_result_passed_to_the_next_call,x87_result_passed_to_a_tail_call,x87_result_passed_to_the_next_call,x87_result_used_later,x87_returns_at_two_depths,x87_two_pointer_results,x87_two_results_through_a_pointer,x87_unknown_callees_result_used_later
+x87 depth	values on the stack at a call	141	268	6	139407	8.2	round_floor_and_ceil,round_ftol,split_function,x87_argument_in_st0,x87_callee_examines_st0,x87_callee_pops,x87_kept_over_a_call,x87_own_value_after_a_pointer_call,x87_pointer_result_passed_to_the_next_call,x87_reads_the_callers_value,x87_recursion,x87_result_passed_to_a_tail_call,x87_result_passed_to_the_next_call,x87_tail_jump_with_a_value,x87_unknown_callees_result_used_later
+x87 depth	operand below the depth	35	19	0	560	0.0	round_floor_and_ceil,x87_argument_in_st0,x87_callee_examines_st0,x87_reads_the_callers_value,x87_tail_jump_with_a_value
+x87 depth	paths merge with different depths	6	7	0	2432	0.0	x87_paths_meet_uneven,x87_pushes_in_a_loop
+x87 depth	conditional stack effect	0	12	1	1587	0.0	x87_push_in_range_only
+x87 depth	tail jump with values on the stack	3	3	0	211	0.9	x87_tail_jump_with_a_value
+x87 depth	far/interrupt return	2	3	0	13	0.0	not_lowered_control_flow
+x87 depth	computed jump with values on the stack	0	0	3	11	0.0	x87_kept_over_a_computed_jump
+x87 depth	returns with different depths	0	1	0	38	0.0	x87_returns_at_two_depths
+x87 return	call through a pointer, taken as none	1272	1045	4163	869143	13.3	esp_pointer_call_clears_arguments,esp_pointer_call_to_either,flags_from_a_pointer_call,regs_frame_kept_by_a_recursive_callee,round_set_through_a_pointer,x87_pointer_call_without_a_result,x87_pointer_result_dropped_after_a_test,x87_pointer_result_passed_to_the_next_call,x87_result_used_later,x87_two_pointer_results
+x87 return	unanalyzed callee, taken as none	660	721	1334	454317	19.8	esp_computed_jump_clears_arguments,esp_return_address_popped,flags_from_a_computed_jump,flags_over_a_return_through_a_register,not_lowered_control_flow,ret_never_comes_back,round_after_a_jump_through_a_register,round_ftol,split_function,x87_callee_pops,x87_result_passed_to_a_tail_call,x87_result_passed_to_the_next_call,x87_returns_at_two_depths,x87_unknown_callees_result_used_later
+x87 return	system call, taken as none	1422	504	60	187168	2.2	x87_import_result_used_in_the_next_block
+x87 return	unanalyzed callee, taken as a float	41	105	20	67605	3.3	x87_recursion,x87_tail_jump_with_a_value
+x87 return	call through a pointer, taken as a float	31	1	114	100592	0.1	x87_own_value_after_a_pointer_call,x87_pointer_call_with_a_result,x87_two_pointer_results,x87_two_results_through_a_pointer
+case only: calling convention: returns pop different amounts (regs_paths_clear_different_arguments)
+case only: direct call: paths leave ESP different (regs_paths_clear_different_arguments)
+case only: lowering: control flow (not_lowered_control_flow)
+case only: lowering: unsupported lock (not_lowered_instructions)
+case only: return flags: callee isn't lowered (not_lowered_control_flow,not_lowered_instructions)
+case only: x87 depth: depth above eight (x87_nine_values_on_a_dead_path)
+case only: x87 return: system call, taken as a float (x87_own_value_after_an_import)
+2 reasons have no case

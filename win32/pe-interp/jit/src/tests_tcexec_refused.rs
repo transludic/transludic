@@ -28,6 +28,7 @@ fn alone(depth: usize) -> (Vec<Fun>, BTreeMap<String, (u32, bool)>) {
                 at: vec![0; c.fns.len()],
                 table: DATA + 0x400 + 0x10 * funs.len() as u32,
                 labels: Labels::default(),
+                import: 0,
             };
             for &n in &order {
                 env.at[n] = free;
