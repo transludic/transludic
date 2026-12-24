@@ -636,6 +636,8 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             // jit tests_tcfn_pushfw.
             | Pushf
             | Popf
+            // jit tests_tcfn_smsw.
+            | Smsw
     )
 }
 

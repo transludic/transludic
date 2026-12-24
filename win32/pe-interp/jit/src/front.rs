@@ -5948,6 +5948,14 @@ impl Fe<'_> {
                 self.set_reg32(Register::EAX, lo);
                 self.set_reg32(Register::EDX, hi);
             }
+            // smsw r32 (0f 01 /4): CR0; smsw r16: its low word, the register's upper half kept
+            // (Intel SDM vol. 2B SMSW). A constant, CR0 as Windows runs a program: PG, WP, NE,
+            // ET, MP and PE set (tc codegen misc.rs; runtime interp_isa.rs Smsw).
+            Smsw => {
+                let r = i.op0_register();
+                let v = self.c(if r.size() == 2 { 0x0033 } else { 0x8001_0033 });
+                self.set_reg(r, v);
+            }
             // The flags word as the interpreter keeps it pushed, and popped back whole (runtime
             // interp_isa.rs Pushfd, Popfd; Rust mode's ctx.cpu.flags.bits()). pushfw (66 9c)
             // pushes its low half, a word (Intel SDM vol. 2B PUSHF). Not in a DOS program,
@@ -6585,7 +6593,8 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 /// unchanged.
 /// fnstenv .. frstor: tc's helper call (`tcir_fpu_image`). The segment register moves: tc's
 /// state words (`TC_SREGS`). The fences, emms, femms, bt .. btc, bsf/bsr/tzcnt, haddps/hsubps,
-/// movntq, the XMM packssdw, the rounding conversions (`Op::F32ToI32Near`) and bswap: tc only.
+/// movntq, the XMM packssdw, the rounding conversions (`Op::F32ToI32Near`), bswap and smsw: tc
+/// only.
 pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
         // irops: tc only (Op::Locked; rol/ror by cl, which no JIT test runs yet).
@@ -6760,6 +6769,7 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Bswap
                 | Mnemonic::Pushf
                 | Mnemonic::Popf
+                | Mnemonic::Smsw
         )
         && i.code() != Code::Fstp_sti_DFD0
         && i.code() != Code::Fstp_sti_DFD8
@@ -6883,6 +6893,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Shrd
             | Cpuid
             | Rdtsc
+            | Smsw
             | Pushf
             | Popf
             | Pushfd
@@ -6994,6 +7005,8 @@ pub fn supported(i: &Instruction) -> bool {
         // A 32-bit register. With a 16-bit one (66 0f c8+rd) the result is undefined (Intel
         // SDM vol. 2A BSWAP): not lowered.
         Bswap => i.code() == Code::Bswap_r32,
+        // Into a register, 16 or 32 bits.
+        Smsw => i.op0_kind() == OpKind::Register,
         // Its forms are the codes themselves.
         _ if vec_code(i.code()) || sd_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.

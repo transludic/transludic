@@ -21,7 +21,7 @@ use crate::{front, ir, llvm};
 
 /// `<bytes>` lowered whole for tc: its first instruction, the sizes of its loads and stores in
 /// order (stores negative), and its exits' kinds.
-fn lowered(bytes: &[u8]) -> (Instruction, Vec<i8>, Vec<u32>) {
+pub(crate) fn lowered(bytes: &[u8]) -> (Instruction, Vec<i8>, Vec<u32>) {
     let blocks = tc_blocks(&[(0x1000, bytes)]);
     let f = front::tcfn::form(0x1000, &[(0x1000, &blocks[0].1[..])]).expect("formed");
     let (r, st) = front::tcfn::lower(&f);
