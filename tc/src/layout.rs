@@ -54,6 +54,15 @@ pub struct LayoutModule {
 }
 
 impl LayoutModule {
+    /// The image as the file has it (not relocated).
+    pub fn image(&self) -> anyhow::Result<Vec<u8>> {
+        let buf = std::fs::read(&self.file)?;
+        let exe::Parse::PE(pe) = exe::parse(&buf)? else {
+            anyhow::bail!("{}: not a PE file", self.file);
+        };
+        Ok(map_image(&buf, &pe))
+    }
+
     /// The page after the image, for the module's import-related data (COM vtables, dynamic
     /// exports).
     pub fn extra_page(&self) -> u32 {

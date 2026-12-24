@@ -15,6 +15,7 @@ mod looplist;
 mod math;
 mod misc;
 mod mmx;
+mod pops;
 mod regflow;
 mod regmask;
 mod smc;
@@ -2016,8 +2017,10 @@ regs.esp = {stack_pointer:#x};
             };
             if !self.module.is_dos() && !self.module.is_flat_dos() {
                 let start = std::time::Instant::now();
-                let mut marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports)
-                    .map_err(anyhow::Error::msg)?;
+                let slots = pops::slots(self.module, self.layout.map(|(l, _)| l));
+                let mut marks =
+                    callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports, &slots)
+                        .map_err(anyhow::Error::msg)?;
                 if let Some((entry, ret)) = &self.ir_call_flags {
                     callflags::with_steps(&mut marks, &ir, entry, ret, &part, blocks);
                 }
@@ -2043,7 +2046,8 @@ regs.esp = {stack_pointer:#x};
             }
             boundaries.push(self.buf.len());
             if tcir_facts::on() {
-                tcir_facts::dump(outdir, &ir, &part, blocks, &self.mem.bytes, exports)?;
+                let slots = pops::slots(self.module, self.layout.map(|(l, _)| l));
+                tcir_facts::dump(outdir, &ir, &part, blocks, &self.mem.bytes, exports, &slots)?;
             }
         } else if let Some(long) = long_sel {
             self.finish_ir_long(outdir, long)?;
