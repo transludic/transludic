@@ -2,11 +2,14 @@
 
 mod block;
 mod constflow;
+mod continuations;
 mod coverage;
 mod ip;
 mod jump_table;
 mod report;
 mod tables;
+#[cfg(test)]
+mod tests_continuations;
 #[cfg(test)]
 mod tests_jump_table;
 #[cfg(test)]
@@ -307,6 +310,7 @@ impl<'a> Traverse<'a> {
         if self.gather.scan_immediates && !self.module.segment_addressed() {
             self.promote_immediates();
         }
+        self.split_at_continuations();
     }
 
     /// --scan-immediates: a code address pushed or stored by mov (a callback: `push offset f`
