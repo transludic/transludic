@@ -9,8 +9,75 @@ const STATUS_SUCCESS: u32 = 0;
 const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
 const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
 const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
+const STATUS_DLL_NOT_FOUND: u32 = 0xc000_0135;
+const STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xc000_0139;
 const STATUS_INVALID_BUFFER_SIZE: u32 = 0xc000_0206;
 const STATUS_INVALID_INFO_CLASS: u32 = 0xc000_0003;
+
+/// LdrLoadDll: loads the DLL named by UNICODE_STRING `module_filename` and writes its handle to
+/// `*module_handle`. Delegates to kernel32::dll::load_library_ex.
+// Wine: dlls/ntdll/loader.c LdrLoadDll
+#[win32_derive::dllexport]
+pub fn LdrLoadDll(
+    ctx: &mut Context,
+    _path: u32,
+    flags: u32,
+    module_filename: u32,
+    module_handle: u32,
+) -> u32 {
+    if module_filename == 0 || module_handle == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(hdr) = crate::guest::bytes(&ctx.memory, module_filename, 8) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let byte_len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+    let buf = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if buf == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(raw) = crate::guest::bytes(&ctx.memory, buf, byte_len) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let units: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let name = String::from_utf16_lossy(&units);
+    let load_flags = if flags != 0 {
+        crate::guest::bytes(&ctx.memory, flags, 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let dont_resolve = load_flags & 1 != 0;
+    let prev_err = crate::kernel32::last_error();
+    let h = crate::kernel32::load_library_ex(
+        ctx,
+        crate::kernel32::trim_trailing_spaces(&name),
+        dont_resolve,
+    );
+    if h != 0 {
+        crate::kernel32::set_last_error(prev_err);
+        if !crate::guest::write_bytes(&mut ctx.memory, module_handle, &h.to_le_bytes()) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        return STATUS_SUCCESS;
+    }
+    let err = crate::kernel32::last_error();
+    crate::kernel32::set_last_error(prev_err);
+    match err {
+        2 | 3 | 126 => STATUS_DLL_NOT_FOUND,
+        127 => STATUS_ENTRYPOINT_NOT_FOUND,
+        193 => STATUS_INVALID_IMAGE_FORMAT,
+        87 => STATUS_INVALID_PARAMETER,
+        _ => STATUS_UNSUCCESSFUL,
+    }
+}
 
 /// NtQueueApcThread: `func(arg1, arg2, arg3)` queued to the thread, run in its next alertable
 /// wait as QueueUserAPC's (whose single argument is the one-argument case of this). A handle

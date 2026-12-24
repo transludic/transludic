@@ -464,10 +464,14 @@ pub fn LoadLibraryExW(
     hFile: u32,
     dwFlags: u32,
 ) -> kernel32::HMODULE {
+    if hFile != 0 {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER (Wine: module.c 390, 397, 447)
+        return 0;
+    }
     if dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY != 0 && lpLibFileName.addr != 0 {
         let name = ctx.memory.read_wstr(lpLibFileName.addr).to_string_lossy();
-        if kernel32::image_file::datafile_missing(&name) {
-            kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+        if let Some(err) = kernel32::image_file::datafile_error(&name) {
+            kernel32::set_last_error(err);
             return 0;
         }
     }
@@ -504,10 +508,14 @@ pub fn LoadLibraryExA(
     hFile: u32,
     dwFlags: u32,
 ) -> kernel32::HMODULE {
+    if hFile != 0 {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER (Wine: module.c 390, 397, 447)
+        return 0;
+    }
     if dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY != 0 && lpLibFileName.addr != 0 {
         let name = ctx.memory.read_str(lpLibFileName.addr);
-        if kernel32::image_file::datafile_missing(&name) {
-            kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+        if let Some(err) = kernel32::image_file::datafile_error(&name) {
+            kernel32::set_last_error(err);
             return 0;
         }
     }
