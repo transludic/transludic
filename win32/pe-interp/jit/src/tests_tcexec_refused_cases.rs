@@ -10,9 +10,11 @@
 //! refuses which function, and why, against doc/tcir-refusals/cases.tsv: an analysis that gets
 //! better changes that file.
 //!
-//! What a case compares: the registers, the x87 stack and control word at the end, the DATA
-//! window and the stack at and above ESP. Never the stack below ESP, popped x87 values, or flags
-//! (`Case::flags` says when they are the result). x87 cases use the C library's control word, 53
+//! What a case compares with the CPU: the registers, the x87 stack and control word at the end,
+//! the DATA window and the stack from the final ESP up to the arguments the first function was
+//! called with and past them. Never the stack below ESP, popped x87 values, or flags (`Case::flags` says
+//! when they are the result). theseus-jit's harness compares all of that with the interpreter
+//! too, as it does for every test it has. x87 cases use the C library's control word, 53
 //! bits to nearest, or change the rounding themselves around a conversion to integer.
 
 use std::cell::RefCell;
@@ -54,8 +56,9 @@ pub struct Case {
     /// The last function stands for this function of msvcrt.dll, called through its import
     /// table slot. tc's run only.
     pub import: Option<&'static str>,
-    /// Translated as a whole program, the case gives a wrong result, for this reason. tc's run
-    /// passes while it does, and fails once the results agree: take the mark away then.
+    /// Translated as a whole program, the case gives a wrong result, for this reason: another
+    /// eax or word at `RESULT`, where it puts what it finds, and nothing else. tc's run passes
+    /// while it does, and fails once the results agree: take the mark away then.
     pub known_wrong: Option<&'static str>,
 }
 
@@ -64,12 +67,17 @@ pub struct Case {
 const FLAGS_AT_CALLS: Option<&str> = Some("issue 3081: flags cleared at a call");
 
 /// Where the data window, the stack and the address the first function returns to are, and the
-/// stack the runs may use: theseus-jit's harness's.
+/// stack the runs may use. The windows are theseus-jit's harness's; the stack starts below the
+/// end of its window, which then holds the first function's arguments and what is above them.
 pub const DATA: u32 = 0xc_0000;
 pub const DATA_LEN: u32 = 0x200;
-pub const STACK: u32 = 0xf_0000;
-pub const STACK_LO: u32 = STACK - 0x200;
+pub const STACK_LO: u32 = 0xe_fe00;
+pub const STACK_END: u32 = 0xf_0004;
+pub const STACK: u32 = 0xe_ffe0;
 pub const DONE: u32 = 0xe_e000;
+
+/// Where edi points at the start.
+pub const RESULT: u32 = DATA + 0x100;
 
 /// The runs of each case.
 pub const RUNS: usize = 8;
@@ -111,7 +119,7 @@ pub fn start(mem: &mut [u8], k: usize, depth: usize) -> Regs {
             STACK,
             0x0bad_f00d,
             DATA,
-            DATA + 0x100,
+            RESULT,
         ],
         flags: 0,
         cw: 0x027f,
@@ -1941,7 +1949,7 @@ fn flags() -> Vec<Case> {
             )
         },
         // The callee's division leaves every flag undefined, and has the caller's until then: only
-        // a fault would show them.
+        // a fault's CONTEXT record would show them, which neither harness has.
         case(
             "flags_until_a_division",
             &[(0, 0), (1, 0)],
@@ -2263,6 +2271,39 @@ fn whole_functions() -> Vec<Case> {
                 },
             ],
         ),
+        // Shifts of a byte by more than its bits, and one through the carry by 6: here they run
+        // (in the interpreter).
+        case(
+            "not_lowered_byte_shifts",
+            &[(0, 0)],
+            &[
+                |a, e| {
+                    a.push(ebx)?;
+                    a.mov(ebx, int(1))?;
+                    a.call(e.at[1] as u64)?;
+                    a.mov(dword_ptr(edi), ebx)?;
+                    a.mov(ebx, int(3))?;
+                    a.call(e.at[2] as u64)?;
+                    a.call(e.at[3] as u64)?;
+                    a.mov(dword_ptr(edi + 4), ebx)?;
+                    a.pop(ebx)?;
+                    a.ret()
+                },
+                |a, _| {
+                    a.shr(bl, 0x30)?;
+                    a.ret()
+                },
+                |a, _| {
+                    a.shl(byte_ptr(edi + 9), 0x8d)?;
+                    a.ret()
+                },
+                |a, _| {
+                    a.cmp(bl, 0x40)?;
+                    a.rcl(bl, 6)?;
+                    a.ret()
+                },
+            ],
+        ),
         // Ends by a call that never comes back: no code follows it.
         case(
             "ret_never_comes_back",
@@ -2315,8 +2356,8 @@ fn whole_functions() -> Vec<Case> {
             ],
         ),
         // A division by zero two calls deep, and the handler its caller has set: where and
-        // with which registers and flags the handler goes on is FAULT's (the harness's
-        // exception dispatch). Every fourth run divides by zero.
+        // with which registers the handler goes on is FAULT's (the harness's exception
+        // dispatch; the flags at the fault aren't looked at). Every fourth run divides by zero.
         case(
             "division_fault_handled_by_the_caller",
             &[],

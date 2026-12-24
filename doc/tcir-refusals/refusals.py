@@ -13,7 +13,8 @@ have the reason (cases.tsv beside this file, which tc's test refused_functions_r
 case says NO CASE, and the exit status is 1 if there is one.
 
   sets        cal (the calibration programs), halo, ut99 (deusex-web tools/ir_diff.py's modules)
-  --facts-tc  a tc that writes the calling convention facts (TC_IR_FACTS, issue 2972); default: --tc if it does
+  --facts-tc  a tc that writes the calling convention facts (TC_IR_FACTS, issue 2972); default: --tc
+  --no-facts  leave those out: no lines for "calling convention" and "return flags"
   --save      write the table to table.tsv beside this file too, with the date and the tcs' commits
   --functions every row: set, program, function, analysis, reason, address, instructions, share, calls
   --x87-guesses  instead, the calls whose x87 result tc guesses and what else is known says it guesses
@@ -120,7 +121,7 @@ def translate(tc, work, prog, facts):
     s, name, exe, layout, _ = prog
     out = os.path.join(work, s, name)
     done = os.path.join(out, "refusals.done")
-    stamp = f"{os.path.getmtime(tc)} {os.path.getmtime(exe)} {facts}"
+    stamp = " ".join(str(os.path.getmtime(f)) for f in (tc, exe, layout) if f) + f" {facts}"
     if not (os.path.exists(done) and open(done).read() == stamp):
         env = {k: v for k, v in os.environ.items() if not k.startswith("TC_")}
         env |= {"TC_IR": "all", "TC_DATAFLOW_STATS": "1"}
@@ -169,18 +170,22 @@ def facts(out):
     """(function, analysis, reason, None) from the calling convention facts."""
     path = os.path.join(out, "facts", "funcs.tsv")
     if not os.path.exists(path):
-        return
+        sys.exit(f"{path}: not written: a tc with calling convention facts is needed (--facts-tc), or --no-facts")
+    any_row = False
     with open(path) as f:
         head = f.readline().rstrip("\n").split("\t")
         for line in f:
             r = dict(zip(head, line.rstrip("\n").split("\t")))
             if r["variant"] != FACTS:
                 continue
+            any_row = True
             pc = int(r["pc"], 16)
             if r["cleanup"] == "?":
                 yield pc, "calling convention", WORDS.get(r["root"], r["root"])
             if (r.get("flags_why") or "-") != "-":
                 yield pc, "return flags", WORDS.get(r["flags_why"], r["flags_why"])
+    if not any_row:
+        sys.exit(f"{path}: no rows of the variant {FACTS}")
 
 
 def read(prog, out, facts_out):
@@ -193,7 +198,8 @@ def read(prog, out, facts_out):
             funcs[of] = funcs.get(of, 0) + int(c[2])
         else:
             rows.append((int(c[1], 16), c[2], c[3], c[4]))
-    rows += [(pc, a, why, "-") for pc, a, why in facts(facts_out)]
+    if facts_out:
+        rows += [(pc, a, why, "-") for pc, a, why in facts(facts_out)]
     rows = [(whole.get(pc, pc), a, why, at) for pc, a, why, at in rows]
     return funcs, dict.fromkeys(rows), shares(prog[4], whole), calls(prog[4], whole)
 
@@ -303,6 +309,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--tc")
     p.add_argument("--facts-tc")
+    p.add_argument("--no-facts", action="store_true")
     p.add_argument("--work")
     p.add_argument("--sets", default="cal,halo,ut99")
     p.add_argument("--root", default=f"{HOME}/deusex-web", help="deusex-web checkout with the games")
@@ -324,6 +331,7 @@ def main():
     a.work = os.path.realpath(a.work)
     if a.x87_guesses:
         return guesses(a)
+    a.facts_tc = os.path.realpath(a.facts_tc or a.tc)
 
     cases = collections.defaultdict(list)
     path = os.path.join(HERE, "cases.tsv")
@@ -339,9 +347,7 @@ def main():
     total, profiled, listing = collections.Counter(), 0, []
     for prog in programs(sets, a.root):
         out = translate(a.tc, a.work, prog, False)
-        facts_out = out
-        if a.facts_tc:
-            facts_out = translate(os.path.realpath(a.facts_tc), a.work + "-facts", prog, True)
+        facts_out = None if a.no_facts else translate(a.facts_tc, a.work + "-facts", prog, True)
         funcs, rows, w, n = read(prog, out, facts_out)
         total[prog[0]] += len(funcs)
         profiled += w is not None
@@ -385,7 +391,7 @@ def main():
     if missing:
         say(f"{missing} reasons have no case")
     if a.save:
-        by = f"tc {commit(a.tc)}" + (f", facts by tc {commit(os.path.realpath(a.facts_tc))}" if a.facts_tc else "")
+        by = f"tc {commit(a.tc)}" + (", no facts" if a.no_facts else f", facts by tc {commit(a.facts_tc)}")
         with open(os.path.join(HERE, "table.tsv"), "w") as f:
             f.write(f"# refusals.py --save, {datetime.date.today()}: {by}. What the columns are: refusals.py.\n")
             f.writelines(table)

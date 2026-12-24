@@ -3,8 +3,8 @@
 //! 1 MiB copy of the guest's memory, so its addresses are the guest's. Included by theseus-jit's
 //! and by tc's tests.
 //!
-//! x86-64 Linux with modify_ldt only; `run` gives None elsewhere, and a test then compares with
-//! the interpreter or not at all, saying so.
+//! x86-64 Linux only: `run` gives None on other hosts, and fails the test on one that should be
+//! able to and isn't (no modify_ldt, no memory below 4 GB that may be executed).
 
 /// The size of the guest memory a run sees, from address 0.
 pub const SIZE: usize = 1 << 20;
@@ -229,7 +229,7 @@ mod host {
     struct Machine {
         base: usize,
     }
-    static MACHINE: OnceLock<Option<Mutex<Machine>>> = OnceLock::new();
+    static MACHINE: OnceLock<Mutex<Machine>> = OnceLock::new();
 
     /// LDT entries: any the process doesn't use.
     const CODE: u32 = 200;
@@ -238,20 +238,20 @@ mod host {
         (entry << 3 | 7) as u16
     }
 
-    fn machine() -> Option<Mutex<Machine>> {
+    fn machine() -> Mutex<Machine> {
         // PROT_READ | WRITE | EXEC, MAP_PRIVATE | ANONYMOUS | 32BIT.
         let p = unsafe { mmap(std::ptr::null_mut(), SIZE + 4096, 7, 0x62, -1, 0) };
         let base = p as usize;
-        if base == usize::MAX || base >> 32 != 0 {
-            return None;
-        }
+        assert!(
+            base != usize::MAX && base >> 32 == 0,
+            "no memory for 32-bit code: mmap gave {base:#x}"
+        );
         // struct user_desc: entry, base, limit in pages; 32-bit, (code,) pages, usable.
         for (entry, bits) in [(CODE, 0b101_0101u32), (DATA, 0b101_0001)] {
             let desc = [entry, base as u32, (SIZE / 4096 - 1) as u32, bits];
             const MODIFY_LDT: c_long = 154;
-            if unsafe { syscall(MODIFY_LDT, 0x11 as c_long, desc.as_ptr(), 16 as c_long) } != 0 {
-                return None;
-            }
+            let r = unsafe { syscall(MODIFY_LDT, 0x11 as c_long, desc.as_ptr(), 16 as c_long) };
+            assert_eq!(r, 0, "no 32-bit segment: modify_ldt failed");
         }
         unsafe {
             let (from, end) = (&raw const refused_cpu_code, &raw const refused_cpu_end);
@@ -259,7 +259,7 @@ mod host {
             assert!(n <= 4096);
             std::ptr::copy_nonoverlapping(from, (base + SIZE) as *mut u8, n);
         }
-        Some(Mutex::new(Machine { base }))
+        Mutex::new(Machine { base })
     }
 
     /// `x` as the 80-bit register image, exactly.
@@ -285,9 +285,9 @@ mod host {
         x
     }
 
-    pub fn run(mem: &mut [u8], entry: u32, done: u32, s: &Regs) -> Option<Regs> {
+    pub fn run(mem: &mut [u8], entry: u32, done: u32, s: &Regs) -> Regs {
         assert_eq!(mem.len(), SIZE);
-        let m = MACHINE.get_or_init(machine).as_ref()?;
+        let m = MACHINE.get_or_init(machine);
         let m = m.lock().unwrap_or_else(|e| e.into_inner());
         let page = (m.base + SIZE) as *mut u8;
         let offset = |p: *const u8| p as usize - (&raw const refused_cpu_code) as usize;
@@ -369,23 +369,23 @@ mod host {
             (n..8).all(|i| !live(i)),
             "x87 registers in use below ST({n})"
         );
-        Some(Regs {
+        Regs {
             gpr: slots.gpr,
             flags: slots.flags as u32,
             cw: word(0),
             st: (0..n)
                 .map(|i| f64_of(&slots.fpu[28 + 10 * i..][..10]))
                 .collect(),
-        })
+        }
     }
 }
 
 /// Runs the guest code at `entry` over `mem` (SIZE bytes, changed as the code changes it) until
 /// it goes to `done`, where 7 bytes of `mem` are its own meanwhile. fs is the data segment too,
-/// as in translated code with fs_base 0. None: not on this host.
+/// as in translated code with fs_base 0. None: not x86-64 Linux.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn run(mem: &mut [u8], entry: u32, done: u32, s: &Regs) -> Option<Regs> {
-    host::run(mem, entry, done, s)
+    Some(host::run(mem, entry, done, s))
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub fn run(_: &mut [u8], _: u32, _: u32, _: &Regs) -> Option<Regs> {
@@ -411,7 +411,7 @@ fn the_cpu_runs_32_bit_code() {
         ..Default::default()
     };
     let Some(e) = run(&mut mem, 0x1000, 0x3000, &s) else {
-        eprintln!("no 32-bit segments on this host: the hardware comparison doesn't run");
+        eprintln!("not x86-64 Linux: no hardware to compare with");
         return;
     };
     assert_eq!(e.gpr, [12, 0x2000, 0, 3, 0x8008, 5, 6, 0xffff_fff8]);
@@ -448,7 +448,7 @@ fn the_cpus_divide_error_goes_to_the_handler() {
             ..Default::default()
         };
         let Some(e) = run(&mut mem, 0x1000, 0x3000, &s) else {
-            eprintln!("no 32-bit segments on this host: the hardware comparison doesn't run");
+            eprintln!("not x86-64 Linux: no hardware to compare with");
             return;
         };
         let (seen, end) = (0x1234_5678, u32::MAX);

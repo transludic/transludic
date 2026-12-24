@@ -145,8 +145,32 @@ fn barrier(op: &Op) -> &'static str {
         Op::LoadState(_) | Op::StoreState(..) => "x87 or vector state",
         Op::RepStr { .. } => "rep movs or stos",
         _ if op.is_helper() => "runtime helper",
-        _ => "vector or other op",
+        _ if vector(op) => "vector op",
+        // Named by no test case, so that the report shows a new kind of op.
+        _ => "other op",
     }
+}
+
+/// An op on vector registers or their singles and doubles, for the report.
+pub(super) fn vector(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Sd(_)
+            | Op::F32ToI32(_)
+            | Op::F32ToI32Near(_)
+            | Op::I32ToF32(_)
+            | Op::RtF32(..)
+            | Op::F32Sqrt(_)
+            | Op::Ldmxcsr(_)
+            | Op::MaskMov { .. }
+            | Op::Load64(_)
+            | Op::Load128(_)
+            | Op::Store64(..)
+            | Op::Store128(..)
+            | Op::Packed { .. }
+            | Op::PackedLane { .. }
+            | Op::FCmp64(..)
+    )
 }
 
 fn side_exit(kind: u32) -> &'static str {

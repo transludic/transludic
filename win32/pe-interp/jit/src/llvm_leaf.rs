@@ -178,7 +178,8 @@ pub(super) fn refusal(r: &Region) -> Option<&'static str> {
             Op::RepStr { .. } => "rep movs or stos",
             Op::LoadState(_) | Op::StoreState(..) => "state read or written",
             _ if op.is_helper() => "runtime helper",
-            _ => "vector or other op",
+            _ if super::abi::vector(op) => "vector op",
+            _ => "other op",
         });
     }
     Some(if return_body(r, false) {
