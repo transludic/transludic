@@ -149,6 +149,10 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x0C22 => st.clear_color.to_vec(),
         0x0C23 => st.color_mask.iter().map(|&m| b(m)).collect(),
         0x0B00 => st.color.to_vec(), // CURRENT_COLOR
+        0x0B03 => st
+            .units
+            .get(st.active)
+            .map_or_else(|| vec![0.0, 0.0, 0.0, 1.0], |u| u.texcoord.to_vec()), // CURRENT_TEXTURE_COORDS
         0x0BE2 => vec![b(st.blend)],
         0x0B71 => vec![b(st.depth_test)],
         0x0B44 => vec![b(st.cull)],
@@ -619,12 +623,109 @@ pub fn glTexCoord4f(_ctx: &mut Context, s: f32, t: f32, r: f32, q: f32) {
 fn unit_of(target: u32) -> usize {
     (target.wrapping_sub(0x84C0) as usize).min(UNITS - 1)
 }
+fn set_multi_texcoord(target: u32, tc: [f32; 4]) {
+    w(|f| {
+        if let Some(u) = f.st.units.get_mut(unit_of(target)) {
+            u.texcoord = tc;
+        }
+    });
+}
+fn read_f32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
+    std::array::from_fn(|i| {
+        ctx.memory
+            .read::<f32>(p.wrapping_add((i as u32).wrapping_mul(4)))
+    })
+}
+fn read_f64s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
+    std::array::from_fn(|i| {
+        ctx.memory
+            .read::<f64>(p.wrapping_add((i as u32).wrapping_mul(8))) as f32
+    })
+}
+fn read_i32s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
+    std::array::from_fn(|i| {
+        ctx.memory
+            .read::<i32>(p.wrapping_add((i as u32).wrapping_mul(4))) as f32
+    })
+}
+fn read_i16s<const N: usize>(ctx: &Context, p: u32) -> [f32; N] {
+    std::array::from_fn(|i| {
+        ctx.memory
+            .read::<i16>(p.wrapping_add((i as u32).wrapping_mul(2))) as f32
+    })
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord1fARB (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord1fARB(_ctx: &mut Context, target: u32, s: f32) {
+    set_multi_texcoord(target, [s, 0.0, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord1fvARB (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord1fvARB(ctx: &mut Context, target: u32, v: u32) {
+    let [s] = read_f32s::<1>(ctx, v);
+    set_multi_texcoord(target, [s, 0.0, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord1d (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord1d(_ctx: &mut Context, target: u32, s: f64) {
+    set_multi_texcoord(target, [s as f32, 0.0, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord1dv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord1dv(ctx: &mut Context, target: u32, v: u32) {
+    let [s] = read_f64s::<1>(ctx, v);
+    set_multi_texcoord(target, [s, 0.0, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord1i (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord1i(_ctx: &mut Context, target: u32, s: u32) {
+    set_multi_texcoord(target, [s as i32 as f32, 0.0, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord1iv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord1iv(ctx: &mut Context, target: u32, v: u32) {
+    let [s] = read_i32s::<1>(ctx, v);
+    set_multi_texcoord(target, [s, 0.0, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord1s (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord1s(_ctx: &mut Context, target: u32, s: u32) {
+    set_multi_texcoord(target, [s as u16 as i16 as f32, 0.0, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord1sv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord1sv(ctx: &mut Context, target: u32, v: u32) {
+    let [s] = read_i16s::<1>(ctx, v);
+    set_multi_texcoord(target, [s, 0.0, 0.0, 1.0]);
+}
 pub fn glMultiTexCoord2fARB(_ctx: &mut Context, target: u32, s: f32, t: f32) {
     w(|f| f.st.units[unit_of(target)].texcoord = [s, t, 0.0, 1.0])
 }
 pub fn glMultiTexCoord2fvARB(ctx: &mut Context, target: u32, v: u32) {
     let v = f4(ctx, v);
     w(|f| f.st.units[unit_of(target)].texcoord = [v[0], v[1], 0.0, 1.0])
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord2d (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord2d(_ctx: &mut Context, target: u32, s: f64, t: f64) {
+    set_multi_texcoord(target, [s as f32, t as f32, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord2dv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord2dv(ctx: &mut Context, target: u32, v: u32) {
+    let [s, t] = read_f64s::<2>(ctx, v);
+    set_multi_texcoord(target, [s, t, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord2i (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord2i(_ctx: &mut Context, target: u32, s: u32, t: u32) {
+    set_multi_texcoord(target, [s as i32 as f32, t as i32 as f32, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord2iv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord2iv(ctx: &mut Context, target: u32, v: u32) {
+    let [s, t] = read_i32s::<2>(ctx, v);
+    set_multi_texcoord(target, [s, t, 0.0, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord2s (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord2s(_ctx: &mut Context, target: u32, s: u32, t: u32) {
+    set_multi_texcoord(
+        target,
+        [s as u16 as i16 as f32, t as u16 as i16 as f32, 0.0, 1.0],
+    );
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord2sv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord2sv(ctx: &mut Context, target: u32, v: u32) {
+    let [s, t] = read_i16s::<2>(ctx, v);
+    set_multi_texcoord(target, [s, t, 0.0, 1.0]);
 }
 pub fn glMultiTexCoord3fARB(_ctx: &mut Context, target: u32, s: f32, t: f32, r: f32) {
     w(|f| f.st.units[unit_of(target)].texcoord = [s, t, r, 1.0])
@@ -633,12 +734,93 @@ pub fn glMultiTexCoord3fvARB(ctx: &mut Context, target: u32, v: u32) {
     let v = f4(ctx, v);
     w(|f| f.st.units[unit_of(target)].texcoord = [v[0], v[1], v[2], 1.0])
 }
+/// Mesa: main/vtxfmt.c MultiTexCoord3d (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord3d(_ctx: &mut Context, target: u32, s: f64, t: f64, r: f64) {
+    set_multi_texcoord(target, [s as f32, t as f32, r as f32, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord3dv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord3dv(ctx: &mut Context, target: u32, v: u32) {
+    let [s, t, r] = read_f64s::<3>(ctx, v);
+    set_multi_texcoord(target, [s, t, r, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord3i (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord3i(_ctx: &mut Context, target: u32, s: u32, t: u32, r: u32) {
+    set_multi_texcoord(
+        target,
+        [s as i32 as f32, t as i32 as f32, r as i32 as f32, 1.0],
+    );
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord3iv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord3iv(ctx: &mut Context, target: u32, v: u32) {
+    let [s, t, r] = read_i32s::<3>(ctx, v);
+    set_multi_texcoord(target, [s, t, r, 1.0]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord3s (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord3s(_ctx: &mut Context, target: u32, s: u32, t: u32, r: u32) {
+    set_multi_texcoord(
+        target,
+        [
+            s as u16 as i16 as f32,
+            t as u16 as i16 as f32,
+            r as u16 as i16 as f32,
+            1.0,
+        ],
+    );
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord3sv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord3sv(ctx: &mut Context, target: u32, v: u32) {
+    let [s, t, r] = read_i16s::<3>(ctx, v);
+    set_multi_texcoord(target, [s, t, r, 1.0]);
+}
 pub fn glMultiTexCoord4fARB(_ctx: &mut Context, target: u32, s: f32, t: f32, r: f32, q: f32) {
     w(|f| f.st.units[unit_of(target)].texcoord = [s, t, r, q])
 }
 pub fn glMultiTexCoord4fvARB(ctx: &mut Context, target: u32, v: u32) {
     let v = f4(ctx, v);
     w(|f| f.st.units[unit_of(target)].texcoord = v)
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord4d (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord4d(_ctx: &mut Context, target: u32, s: f64, t: f64, r: f64, q: f64) {
+    set_multi_texcoord(target, [s as f32, t as f32, r as f32, q as f32]);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord4dv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord4dv(ctx: &mut Context, target: u32, v: u32) {
+    let tc = read_f64s::<4>(ctx, v);
+    set_multi_texcoord(target, tc);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord4i (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord4i(_ctx: &mut Context, target: u32, s: u32, t: u32, r: u32, q: u32) {
+    set_multi_texcoord(
+        target,
+        [
+            s as i32 as f32,
+            t as i32 as f32,
+            r as i32 as f32,
+            q as i32 as f32,
+        ],
+    );
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord4iv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord4iv(ctx: &mut Context, target: u32, v: u32) {
+    let tc = read_i32s::<4>(ctx, v);
+    set_multi_texcoord(target, tc);
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord4s (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord4s(_ctx: &mut Context, target: u32, s: u32, t: u32, r: u32, q: u32) {
+    set_multi_texcoord(
+        target,
+        [
+            s as u16 as i16 as f32,
+            t as u16 as i16 as f32,
+            r as u16 as i16 as f32,
+            q as u16 as i16 as f32,
+        ],
+    );
+}
+/// Mesa: main/vtxfmt.c MultiTexCoord4sv (OpenGL 1.3 spec 2.7).
+pub fn glMultiTexCoord4sv(ctx: &mut Context, target: u32, v: u32) {
+    let tc = read_i16s::<4>(ctx, v);
+    set_multi_texcoord(target, tc);
 }
 pub fn glVertexAttrib4fARB(_ctx: &mut Context, index: u32, x: f32, y: f32, z: f32, ww: f32) {
     w(|f| f.st.attribs[index as usize & 15] = [x, y, z, ww])
@@ -945,6 +1127,39 @@ pub fn glTexSubImage2D(
         )
     })
 }
+/// Mesa: main/teximage.c _mesa_TexSubImage3D (OpenGL 1.2 spec 3.8.2).
+#[allow(clippy::too_many_arguments)]
+pub fn glTexSubImage3D(
+    ctx: &mut Context,
+    target: u32,
+    level: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
+    w(|f| {
+        f.tex_sub_image_3d(
+            &ctx.memory,
+            target,
+            level,
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            format,
+            ty,
+            pixels,
+        )
+    })
+}
 #[allow(clippy::too_many_arguments)]
 pub fn glCompressedTexImage2DARB(
     ctx: &mut Context,
@@ -1146,14 +1361,7 @@ pub fn glGenBuffersARB(ctx: &mut Context, n: u32, buffers: u32) {
 }
 // Mesa: src/mesa/main/bufferobj.c _mesa_BindBuffer
 pub fn glBindBufferARB(_ctx: &mut Context, target: u32, buffer: u32) {
-    w(|f| {
-        f.note_bound(buffer);
-        if target == 0x8893 {
-            f.st.element_buffer = buffer;
-        } else {
-            f.st.array_buffer = buffer;
-        }
-    })
+    w(|f| f.bind_buffer(target, buffer))
 }
 pub fn glDeleteBuffersARB(ctx: &mut Context, n: u32, buffers: u32) {
     let names: Vec<u32> = (0..n)
@@ -1415,7 +1623,7 @@ pub fn swap_buffers(ctx: &mut Context) {
 
 /// The front end is one global: the tests that use it run one at a time.
 #[cfg(test)]
-static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// ARB_multitexture's and EXT_compiled_vertex_array's entry points against their specs and Mesa.
 #[cfg(test)]
@@ -1494,7 +1702,7 @@ mod multitexture_tests {
 
 /// A new compat context, the old ones deleted.
 #[cfg(test)]
-fn fresh() {
+pub(crate) fn fresh() {
     with(|f| f.contexts = 0);
     super::create(64, 64);
 }

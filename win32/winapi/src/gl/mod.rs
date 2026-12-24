@@ -909,6 +909,82 @@ impl Front {
         self.core.count_write(data.len());
     }
 
+    /// OpenGL 1.2 spec 3.8.2 / Mesa: main/teximage.c _mesa_TexSubImage3D.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_3d(
+        &mut self,
+        mem: &runtime::Memory,
+        target: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        w: u32,
+        h: u32,
+        d: u32,
+        format: u32,
+        ty: u32,
+        pixels: u32,
+    ) {
+        if self.bad_level(target, level) {
+            return;
+        }
+        let (name, face) = self.bound_name(target);
+        let Some(t) = self.textures.get(&name) else {
+            return;
+        };
+        let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
+            self.warn("glTexSubImage3D of a compressed or undefined texture".into());
+            return;
+        };
+        let base_internal = match t.base {
+            Base::Rgba => e::RGBA,
+            Base::Rgb => e::RGB,
+            Base::Alpha => e::ALPHA,
+            Base::Luminance => e::LUMINANCE,
+            Base::LuminanceAlpha => e::LUMINANCE_ALPHA,
+            Base::Intensity => e::INTENSITY,
+        };
+        let layer = if t.target == e::TEXTURE_3D {
+            z
+        } else if t.target == e::TEXTURE_CUBE_MAP {
+            face as u32
+        } else {
+            0
+        };
+        let lw = t.w.checked_shr(level).unwrap_or(0).max(1);
+        let lh = t.h.checked_shr(level).unwrap_or(0).max(1);
+        let ld = t.d.checked_shr(level).unwrap_or(0).max(1);
+        if level >= t.levels
+            || (x as u64).saturating_add(w as u64) > lw as u64
+            || (y as u64).saturating_add(h as u64) > lh as u64
+            || (z as u64).saturating_add(d as u64) > ld as u64
+        {
+            self.set_error(0x0501); // INVALID_VALUE
+            return;
+        }
+        if w == 0 || h == 0 || d == 0 || pixels == 0 {
+            return;
+        }
+        let Some(rows_total) = h.checked_mul(d) else {
+            self.set_error(0x0501);
+            return;
+        };
+        let Some(data) = self.unpack_rgba(mem, pixels, w, rows_total, format, ty, base_internal)
+        else {
+            return;
+        };
+        if self.core.used_tex.contains(&tex) {
+            self.core.submit();
+        }
+        self.core.emit_bytes(
+            Op::WriteTexture,
+            &[tex, level, layer, x, y, w, h, d, w.saturating_mul(4), h],
+            &data,
+        );
+        self.core.count_write(data.len());
+    }
+
     /// glCompressedTexImage2DARB: S3TC blocks as BC (when the device has them), else decoded.
     #[allow(clippy::too_many_arguments)]
     pub fn compressed_tex_image(
@@ -1057,6 +1133,25 @@ impl Front {
     }
 
     // ---- Buffers.
+
+    /// OpenGL 1.5 spec 2.9 / Mesa: main/bufferobj.c _mesa_BindBuffer.
+    pub fn bind_buffer(&mut self, target: u32, buffer: u32) {
+        self.note_bound(buffer);
+        if buffer != 0 {
+            self.buffers.entry(buffer).or_insert_with(|| Buffer {
+                data: Vec::new(),
+                gpu: None,
+                gpu_size: 0,
+                dirty: None,
+                mapped: None,
+            });
+        }
+        if target == 0x8893 {
+            self.st.element_buffer = buffer;
+        } else {
+            self.st.array_buffer = buffer;
+        }
+    }
 
     pub fn buffer_data(&mut self, mem: &runtime::Memory, target: u32, size: u32, data: u32) {
         let name = self.st.buffer_binding(target);
