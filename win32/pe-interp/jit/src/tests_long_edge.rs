@@ -13,6 +13,9 @@
 //!   runtime's contract (`call_builtin64`, `Context::redirect`), with the unsplit function's
 //!   result on the processor as the split one's expected value.
 //! - what the front end refuses, by reason.
+//! - spin checks (`Op::Spin`): by construction from Rust mode's rule (tc func.rs: the
+//!   runtime's `spin_wait` every time round a loop head, or every 4096th time the function's
+//!   loop heads come round), with the loops' results by arithmetic.
 //! - a mutation sample: deliberately wrong lowerings each have to differ from the processor.
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -30,7 +33,7 @@ use iced_x86::{Instruction, Mnemonic};
 use runtime::tcir::TFn;
 use runtime::{Cont, Context, tcir_long};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The message of the panic `f` ends in, if it does.
 fn panic_of<T>(f: impl FnOnce() -> T) -> Option<String> {
@@ -573,6 +576,7 @@ fn lower_with_builtins(b: &Built) -> Func {
                 .then_some(Callee::BuiltinAt(BUILTIN_AT))
         },
         siblings: &HashSet::new(),
+        spins: &HashMap::new(),
     };
     lower_env(b, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", b.name))
 }
@@ -812,6 +816,7 @@ fn a_split_function_runs_as_the_whole_one() {
             direct: &direct,
             hinted: &|_| None,
             siblings: &theirs,
+            spins: &HashMap::new(),
         };
         lower_env(me, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", me.name))
     };
@@ -842,6 +847,101 @@ fn a_split_function_runs_as_the_whole_one() {
 // ---- cpuid.
 
 /// cpuid is the runtime's (`Context::cpuid64`, which Rust mode calls): the same registers.
+// ---- Spin checks.
+
+thread_local! {
+    /// How often the test's `tcir_spin` ran.
+    static SPUN: Cell<u32> = const { Cell::new(0) };
+}
+
+extern "C" fn spin_stub() {
+    SPUN.set(SPUN.get() + 1);
+}
+
+/// rax = the sum of 1..=n, in a loop; then of 1..=m in a second one, added.
+fn two_loops(n: u32, m: u32) -> Case {
+    case(format!("loops of {n} and {m}"), move |a, _| {
+        let (mut first, mut second) = (a.create_label(), a.create_label());
+        a.xor(eax, eax)?;
+        a.mov(ecx, n)?;
+        a.set_label(&mut first)?;
+        a.add(rax, rcx)?;
+        a.dec(ecx)?;
+        a.jne(first)?;
+        a.mov(ecx, m)?;
+        a.set_label(&mut second)?;
+        a.add(rax, rcx)?;
+        a.dec(ecx)?;
+        a.jne(second)?;
+        a.ret()
+    })
+}
+
+/// `b` lowered with a spin check at each loop head (the targets of its `jne`s).
+fn lower_with_spins(b: &Built, every: bool) -> Func {
+    let spins: HashMap<u32, bool> = b
+        .instrs
+        .iter()
+        .filter(|i| i.mnemonic() == Mnemonic::Jne)
+        .map(|i| (i.near_branch_target() as u32, every))
+        .collect();
+    assert_eq!(spins.len(), 2);
+    assert!(spins.keys().all(|h| b.blocks.iter().any(|(pc, _)| pc == h)));
+    let env = Env {
+        direct: &|_| Target::Dispatch,
+        hinted: &|_| None,
+        siblings: &HashSet::new(),
+        spins: &spins,
+    };
+    lower_env(b, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", b.name))
+}
+
+#[test]
+fn spin_checks_run_where_rust_mode_has_them() {
+    let l = lay();
+    let sum = |n: u64| n * (n + 1) / 2;
+    // (first loop, second loop, every time round, the calls of spin_wait): every time is one
+    // call a time round; otherwise the function's loops share one count, and every 4096th
+    // time round calls it (Rust mode's `spins & 0xfff == 0`).
+    for (k, (n, m, every, calls)) in [
+        (5u32, 3u32, true, 8u32),
+        (5, 3, false, 0),
+        (3000, 3000, false, 1),
+        (4095, 1, false, 1),
+        (4095, 0x1_0000 - 4096, false, 15),
+        (10000, 2288, false, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let built = assemble(&[two_loops(n, m)], &l);
+        let func = lower_with_spins(&built[0], every);
+        assert_eq!(
+            func.blocks
+                .iter()
+                .filter(|b| b.ops.first() == Some(&Op::Spin(every)))
+                .count(),
+            2
+        );
+        let (mut xl, _lib) = load(
+            &[&built[0]],
+            std::slice::from_ref(&func),
+            &format!("edge-spin-{k}"),
+            &[("tcir_spin", spin_stub as *const () as usize)],
+        );
+        let (state, mem) = inputs(&l).swap_remove(0);
+        SPUN.set(0);
+        let (out, _) = xl.run(built[0].start, &state, &mem);
+        assert_eq!(out.gpr[0], sum(n as u64) + sum(m as u64), "{n} {m}");
+        assert_eq!(SPUN.get(), calls, "{n} {m} {every}");
+    }
+    // Without a check in the map, none: the same function lowers to no call at all.
+    let built = assemble(&[two_loops(5, 3)], &l);
+    let plain = lower(&built[0]).unwrap();
+    let (ll, _) = llvm_long::module(std::slice::from_ref(&plain));
+    assert!(!ll.contains("tcir_spin"));
+}
+
 #[test]
 fn cpuid_is_the_runtimes() {
     let l = lay();

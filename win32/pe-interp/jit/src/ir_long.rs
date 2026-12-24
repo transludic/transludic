@@ -192,6 +192,10 @@ pub enum Op {
     /// A divide error (#DE) at instruction `at` when the i1 is set: the state is written back
     /// and the runtime raises it (it doesn't return).
     Guard(V, u32),
+    /// Rust mode's spin check at a loop head (tc func.rs spin_heads): the runtime's
+    /// `spin_wait` every time round when set, else every 4096th time the function's loops
+    /// with one come round. It reads and writes no guest state.
+    Spin(bool),
     /// A runtime function. `sync`: it reads or writes the registers and flags in the Context,
     /// so the locals are written back before it and read again after. An I128 argument is
     /// passed by address, and an I128 result through a first out pointer; `st` is passed
@@ -286,7 +290,12 @@ impl Op {
             Op::Bin(_, a, _) | Op::Sqrt(a) | Op::FixNan(a, _, _) => of(*a),
             Op::Select(_, a, _) => of(*a),
             Op::Call { ret, .. } => return *ret,
-            Op::SetReg(..) | Op::SetFlag(..) | Op::SetXmm(..) | Op::Store(..) | Op::Guard(..) => {
+            Op::SetReg(..)
+            | Op::SetFlag(..)
+            | Op::SetXmm(..)
+            | Op::Store(..)
+            | Op::Guard(..)
+            | Op::Spin(_) => {
                 return None;
             }
         })
@@ -355,6 +364,7 @@ pub fn verify(f: &Func) -> Result<(), String> {
                     get(*a).is_some_and(Ty::is_float) && get(*a) == get(*c) && get(*a) == get(*r)
                 }
                 Op::Guard(c, _) => is(*c, Ty::I1),
+                Op::Spin(_) => true,
                 Op::Call { args, ret, .. } => {
                     args.iter().all(|a| get(*a).is_some_and(|t| t != Ty::I1))
                         && *ret != Some(Ty::I1)

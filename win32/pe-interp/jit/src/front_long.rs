@@ -12,7 +12,7 @@
 use crate::ir;
 use crate::ir_long::*;
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Why a function is not lowered: the reason, and the instruction.
 #[derive(Debug, Clone)]
@@ -43,6 +43,8 @@ pub struct Env<'a> {
     pub hinted: &'a dyn Fn(u32) -> Option<Callee>,
     /// The blocks of the other chunks of a split function (`Func::siblings`).
     pub siblings: &'a HashSet<u32>,
+    /// The blocks that start with a spin check (`Op::Spin`), and whether every time round.
+    pub spins: &'a HashMap<u32, bool>,
 }
 
 /// Every mnemonic the front end lowers. One not listed refuses its function ("no test").
@@ -1462,8 +1464,30 @@ impl B {
     }
 }
 
-/// Lower the function at `entry`, whose blocks (address and instructions) are `code`.
+/// Lower the function at `entry`, whose blocks (address and instructions) are `code`, or say
+/// what stops it first.
 pub fn lower(entry: u32, code: &[(u32, &[Instruction])], env: &Env) -> Result<Func, Refusal> {
+    lower_or(entry, code, env, false).map_err(|mut all| all.swap_remove(0))
+}
+
+/// `lower`, or everything that stops it: each instruction not lowered, in address order
+/// within its block (there is no 64-bit interpreter, so tc reports them all at once).
+pub fn lower_or_all(
+    entry: u32,
+    code: &[(u32, &[Instruction])],
+    env: &Env,
+) -> Result<Func, Vec<Refusal>> {
+    lower_or(entry, code, env, true)
+}
+
+/// `every`: go on after a refusal for the others; else the Err is the first.
+fn lower_or(
+    entry: u32,
+    code: &[(u32, &[Instruction])],
+    env: &Env,
+    every: bool,
+) -> Result<Func, Vec<Refusal>> {
+    let mut refused: Vec<Refusal> = Vec::new();
     let own: HashSet<u32> = code.iter().map(|(b, _)| *b).collect();
     let goto = |pc: u32| {
         if own.contains(&pc) {
@@ -1484,14 +1508,21 @@ pub fn lower(entry: u32, code: &[(u32, &[Instruction])], env: &Env) -> Result<Fu
     };
     for &(pc, is) in code {
         if is.is_empty() {
-            return Err(Refusal {
+            refused.push(Refusal {
                 why: "an empty block",
                 at: pc,
                 mnemonic: Mnemonic::INVALID,
                 note: String::new(),
             });
+            if every {
+                continue;
+            }
+            return Err(refused);
         }
         let mut b = B::default();
+        if let Some(&each) = env.spins.get(&pc) {
+            b.op(Op::Spin(each));
+        }
         let mut part = 0;
         for (k, i) in is.iter().enumerate() {
             let refuse = |why| Refusal {
@@ -1502,11 +1533,25 @@ pub fn lower(entry: u32, code: &[(u32, &[Instruction])], env: &Env) -> Result<Fu
             };
             let last = k + 1 == is.len();
             let next = i.next_ip32();
-            let term = match b.step(i, env, &goto).map_err(refuse)? {
+            let step = match b.step(i, env, &goto) {
+                Ok(Step::End(_)) if !last => Err("a branch inside a block"),
+                step => step,
+            };
+            let step = match step {
+                Ok(step) => step,
+                Err(why) => {
+                    refused.push(refuse(why));
+                    if every {
+                        // The rest of the block, for what else is refused in it.
+                        continue;
+                    }
+                    return Err(refused);
+                }
+            };
+            let term = match step {
                 Step::Next if last => Term::Jump(goto(next)),
                 Step::Next => continue,
-                Step::End(t) if last => t,
-                Step::End(_) => return Err(refuse("a branch inside a block")),
+                Step::End(t) => t,
                 Step::Builtin(callee) => Term::Call {
                     callee,
                     next,
@@ -1535,12 +1580,17 @@ pub fn lower(entry: u32, code: &[(u32, &[Instruction])], env: &Env) -> Result<Fu
             }
         }
     }
+    if !refused.is_empty() {
+        return Err(refused);
+    }
     // A lowering that made ill-typed IR: a bug here, reported as a refusal that says so.
-    verify(&f).map_err(|note| Refusal {
-        why: "verify",
-        at: entry,
-        mnemonic: Mnemonic::INVALID,
-        note,
+    verify(&f).map_err(|note| {
+        vec![Refusal {
+            why: "verify",
+            at: entry,
+            mnemonic: Mnemonic::INVALID,
+            note,
+        }]
     })?;
     Ok(f)
 }

@@ -168,6 +168,9 @@ impl<'a> Emit<'a> {
         for x in ["%x0", "%x1", "%xr"] {
             self.line(format!("{x} = alloca i128, align 16"));
         }
+        // The spin checks' count of times round (Op::Spin), one for the function's loops.
+        self.line("%spins = alloca i32");
+        self.line("store i32 0, ptr %spins");
         self.load_state();
         let mut sw = "switch i32 %entry, label %noentry [".to_string();
         for b in f.blocks.iter().filter(|b| b.label.part == 0) {
@@ -353,6 +356,25 @@ impl<'a> Emit<'a> {
                 ));
                 self.line("unreachable");
                 self.mark(&format!("{g}_ok"));
+            }
+            Op::Spin(every) => {
+                self.decls.insert("declare void @tcir_spin()".to_string());
+                if *every {
+                    self.line("call void @tcir_spin()");
+                } else {
+                    // Every 4096th time, as Rust mode's `spins & 0xfff == 0`.
+                    let g = format!("g{bi}_{k}");
+                    self.line(format!("%{g}_n = load i32, ptr %spins"));
+                    self.line(format!("%{g}_i = add i32 %{g}_n, 1"));
+                    self.line(format!("store i32 %{g}_i, ptr %spins"));
+                    self.line(format!("%{g}_m = and i32 %{g}_i, 4095"));
+                    self.line(format!("%{g}_z = icmp eq i32 %{g}_m, 0"));
+                    self.line(format!("br i1 %{g}_z, label %{g}_spin, label %{g}_on"));
+                    self.mark(&format!("{g}_spin"));
+                    self.line("call void @tcir_spin()");
+                    self.line(format!("br label %{g}_on"));
+                    self.mark(&format!("{g}_on"));
+                }
             }
             Op::Call {
                 sym,

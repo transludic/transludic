@@ -357,6 +357,7 @@ pub(crate) fn lower(b: &Built) -> Result<ir_long::Func, Refusal> {
             direct: &direct,
             hinted: &|_| None,
             siblings: &HashSet::new(),
+            spins: &HashMap::new(),
         },
     )
 }
