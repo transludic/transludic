@@ -568,8 +568,8 @@ fn a_call_into_the_middle_of_a_function() {
     assert!(entry.contains(&MID), "{entry:x?}");
 }
 
-/// A trap after a call that reads flags (review 3.2, case 4): the handler's context isn't a
-/// reader (callflags.rs: natively it holds the callee's flags too, and nothing looks); an
+/// A rule, no fault that was fixed: at a trap after a call (review 3.2, case 4) the handler's
+/// context isn't a reader (callflags.rs: natively it holds the callee's flags too, and nothing looks); an
 /// instruction the program rewrites is (smc.rs), and a step reads what its instruction does
 /// (a_step_reads_the_flags_a_call_returns).
 #[test]

@@ -1116,6 +1116,7 @@ pub(crate) fn check_addressed(
         addresses,
         registers: registers(),
         reads_flags: None,
+        predict: &[],
     };
     check_form(name, cases.as_ref(), runs, hooks, form, inspect)
 }
@@ -1137,6 +1138,27 @@ pub(crate) fn check_bodies(
         addresses: llvm::Addresses::Wrapping,
         registers: true,
         reads_flags: Some(&reads.iter().copied().collect()),
+        predict: &[],
+    };
+    check_form(name, cases, runs, hooks, form, |_| {})
+}
+
+/// `check_bodies`, a profile predicting the targets given for a function at every call through
+/// a pointer in it. Any function may read the flags it is entered with.
+pub(crate) fn check_predicted(
+    name: &str,
+    cases: &[Fun],
+    predict: &[(u32, Vec<u32>)],
+    runs: usize,
+    hooks: &Hooks,
+) -> bool {
+    assert!(cases.iter().all(|f| f.callees.is_empty()), "{name}");
+    let form = Form {
+        native_sse: true,
+        addresses: llvm::Addresses::Wrapping,
+        registers: true,
+        reads_flags: None,
+        predict,
     };
     check_form(name, cases, runs, hooks, form, |_| {})
 }
@@ -1152,6 +1174,8 @@ struct Form<'a> {
     registers: bool,
     /// With `registers`: the cases that read the flags they are entered with; None: each may.
     reads_flags: Option<&'a BTreeSet<u32>>,
+    /// With `registers`: a function, and the targets predicted at its calls through pointers.
+    predict: &'a [(u32, Vec<u32>)],
 }
 
 fn check_form(
@@ -1347,6 +1371,7 @@ fn check_form(
         addresses,
         registers,
         reads_flags,
+        predict,
     } = form;
     // A call or jump from one case to another goes to its body.
     if registers {
@@ -1357,7 +1382,27 @@ fn check_form(
     let refs: Vec<&ir::Region> = regions.iter().collect();
     let plain: Vec<u8> = refs.iter().map(|r| plain_fp(r)).collect();
     let module = |sse| llvm::module_tc_addressed(&refs, &resolve, sse, Some(&depths), addresses);
-    let bodies = |row| llvm::module_tc_registers(&refs, &resolve, row, Some(&depths), reads_flags);
+    // The call sites, by the address of the call.
+    let mut predicted = std::collections::HashMap::new();
+    for (at, targets) in predict {
+        let r = regions.iter().find(|r| r.pc == *at).unwrap();
+        for op in r.blocks.iter().filter_map(|b| b.ops.last()) {
+            if let ir::Op::Call(c) = op {
+                predicted.insert(c.exit.at, targets.clone());
+            }
+        }
+        assert!(!predicted.is_empty(), "{name}: no call in {at:#x}");
+    }
+    let bodies = |row| {
+        llvm::module_tc_registers(
+            &refs,
+            &resolve,
+            row,
+            Some(&depths),
+            reads_flags,
+            Some(&predicted),
+        )
+    };
     let mut ll = if registers {
         bodies(&crate::calls::X86_64)
     } else {
@@ -1365,7 +1410,13 @@ fn check_form(
     };
     // What wasm32 compiles for these functions, and without `registers` aarch64 too.
     let generic = if registers {
-        Some(bodies(&crate::calls::WASM32))
+        let ll = bodies(&crate::calls::WASM32);
+        for t in predict.iter().flat_map(|(_, targets)| targets) {
+            let direct = format!("@tr_{t:x}(");
+            let mut calls = ll.lines().filter(|l| l.contains(&direct));
+            assert!(calls.any(|l| l.contains(" call ")), "{name}: {t:#x}");
+        }
+        Some(ll)
     } else {
         native_sse.then(|| module(false))
     };

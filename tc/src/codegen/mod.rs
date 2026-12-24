@@ -40,6 +40,8 @@ mod tests_atomics;
 #[cfg(test)]
 mod tests_callflags;
 #[cfg(test)]
+mod tests_chunk_direction;
+#[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
 mod tests_dsbase;

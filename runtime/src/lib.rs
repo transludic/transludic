@@ -512,6 +512,8 @@ mod litmus_tests;
 // Calls `tcir::tcir_safepoint`: built where `tcir` is (the DOS gate's tests turn null_page_check on).
 #[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
 mod tests_safepoint;
+#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+mod tests_tcir_entry_flags;
 
 /// A context with 64 KB of guest memory, for tests of the Context methods.
 #[cfg(test)]
