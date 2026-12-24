@@ -1573,31 +1573,52 @@ fn query_interface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     S_OK
 }
 
-/// (block width in pixels, bytes per block) of a format: 1x1 blocks except DXTn's 4x4.
-pub fn format_block(format: u32) -> (u32, u32) {
+/// (block width, block height, bytes per block) of a format:
+/// - DXT1: 4x4 = 8 bytes; DXT2..5: 4x4 = 16 bytes
+/// - YUY2 / UYVY / R8G8_B8G8 / G8R8_G8B8: 2x1 = 4 bytes
+/// - All other formats: 1x1 = bpp bytes.
+// Wine: dlls/wined3d/utils.c format_block_info
+pub fn format_block_dim(format: u32) -> (u32, u32, u32) {
+    const D3DFMT_UYVY: u32 = u32::from_le_bytes(*b"UYVY");
+    const D3DFMT_YUY2: u32 = u32::from_le_bytes(*b"YUY2");
+    const D3DFMT_R8G8_B8G8: u32 = u32::from_le_bytes(*b"RGBG");
+    const D3DFMT_G8R8_G8B8: u32 = u32::from_le_bytes(*b"GRGB");
     match format {
-        D3DFMT_DXT1 => (4, 8),
-        D3DFMT_DXT2 | D3DFMT_DXT3 | D3DFMT_DXT4 | D3DFMT_DXT5 => (4, 16),
-        20 => (1, 3),
+        D3DFMT_DXT1 => (4, 4, 8),
+        D3DFMT_DXT2 | D3DFMT_DXT3 | D3DFMT_DXT4 | D3DFMT_DXT5 => (4, 4, 16),
+        D3DFMT_UYVY | D3DFMT_YUY2 | D3DFMT_R8G8_B8G8 | D3DFMT_G8R8_G8B8 => (2, 1, 4),
+        20 => (1, 1, 3),
         21 | 22 | 31 | 32 | 33 | 34 | 35 | 62 | 63 | 64 | 67 | 71 | 75 | 77 | 79 | 82 | 83
-        | 102 | 112 | 114 => (1, 4),
-        23..=27 | 29 | 30 | 40 | 51 | 60 | 61 | 70 | 73 | 80 | 81 | 101 | 111 => (1, 2),
-        28 | 41 | 50 | 52 => (1, 1),
-        36 | 110 | 113 | 115 => (1, 8),
-        116 => (1, 16),
+        | 102 | 112 | 114 => (1, 1, 4),
+        23..=27 | 29 | 30 | 40 | 51 | 60 | 61 | 70 | 73 | 80 | 81 | 101 | 111 => (1, 1, 2),
+        28 | 41 | 50 | 52 => (1, 1, 1),
+        36 | 110 | 113 | 115 => (1, 1, 8),
+        116 => (1, 1, 16),
         _ => {
             log::warn!("d3d9: unknown format {format:#x}, taken as 4 bytes per pixel");
-            (1, 4)
+            (1, 1, 4)
         }
     }
 }
 
+/// (block width in pixels, bytes per block) of a format.
+pub fn format_block(format: u32) -> (u32, u32) {
+    let (bw, _, bytes) = format_block_dim(format);
+    (bw, bytes)
+}
+
 /// (pitch, bytes) of a `width` x `height` image of `format`.
-/// Saturating: a size image_fits refuses is never made, so the cap is never used as a size.
+/// Uncompressed formats align row pitch to 4 bytes (Wine: dlls/wined3d/resource.c
+/// wined3d_format_calculate_pitch). Saturating: a size image_fits refuses is never made.
 pub fn image_size(format: u32, width: u32, height: u32) -> (u32, u32) {
-    let (block, bytes) = format_block(format);
-    let pitch = width.div_ceil(block).max(1).saturating_mul(bytes);
-    (pitch, pitch.saturating_mul(height.div_ceil(block).max(1)))
+    let (bw, bh, bytes) = format_block_dim(format);
+    let raw_pitch = width.div_ceil(bw).max(1).saturating_mul(bytes);
+    let pitch = if bw == 1 && bh == 1 {
+        raw_pitch.saturating_add(3) & !3
+    } else {
+        raw_pitch
+    };
+    (pitch, pitch.saturating_mul(height.div_ceil(bh).max(1)))
 }
 
 /// wined3d's WINEDDERR_INVALIDRECT (MAKE_WINED3DHRESULT(150), DDERR_INVALIDRECT's value).
@@ -1608,12 +1629,20 @@ const WINEDDERR_INVALIDRECT: u32 = 0x8876_0096;
 /// driver, not a size that wrapped (a small buffer the program then writes far past) or, with
 /// overflow checks, a panic.
 pub(crate) fn image_fits(format: u32, width: u32, height: u32, depth: u32) -> bool {
-    let (block, bytes) = format_block(format);
+    let (bw, bh, bytes) = format_block_dim(format);
+    let align = |p: u32| -> Option<u32> {
+        if bw == 1 && bh == 1 {
+            p.checked_add(3).map(|v| v & !3)
+        } else {
+            Some(p)
+        }
+    };
     width
-        .div_ceil(block)
+        .div_ceil(bw)
         .max(1)
         .checked_mul(bytes)
-        .and_then(|pitch| pitch.checked_mul(height.div_ceil(block).max(1)))
+        .and_then(align)
+        .and_then(|pitch| pitch.checked_mul(height.div_ceil(bh).max(1)))
         .and_then(|slice| slice.checked_mul(depth.max(1)))
         .is_some()
 }
@@ -2137,18 +2166,18 @@ pub fn memstat() -> Vec<String> {
 const D3DLOCK_READONLY: u32 = 0x10;
 
 /// Wine: dlls/wined3d/resource.c wined3d_resource_check_box_dimensions for a rectangle
-/// (left, top, right, bottom) of a `width` x `height` surface with `block`-pixel blocks.
-fn box_fits(r: [i32; 4], (width, height): (u32, u32), block: u32) -> bool {
+/// (left, top, right, bottom) of a `width` x `height` surface with `(bw, bh)`-pixel blocks.
+fn box_fits(r: [i32; 4], (width, height): (u32, u32), (bw, bh): (u32, u32)) -> bool {
     let [l, t, rr, b] = r.map(|v| u32::try_from(v).unwrap_or(u32::MAX));
-    let off = |v: u32| v.checked_rem(block).unwrap_or(0) != 0;
+    let off = |v: u32, blk: u32| v.checked_rem(blk).unwrap_or(0) != 0;
     l < rr
         && rr <= width
         && t < b
         && b <= height
-        && !off(l)
-        && !off(t)
-        && (!off(rr) || rr == width)
-        && (!off(b) || b == height)
+        && !off(l, bw)
+        && !off(t, bh)
+        && (!off(rr, bw) || rr == width)
+        && (!off(b, bh) || b == height)
 }
 
 /// LockRect of a surface: fills D3DLOCKED_RECT { Pitch, pBits } (pBits at `rect`'s corner).
@@ -2186,8 +2215,10 @@ fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(
     if rect != 0 {
         let r: [i32; 4] = ctx.memory.read(rect);
         let refused = lock().objects.get(&surface).is_some_and(|o| {
-            let (block, _) = format_block(o.format);
-            block > 1 && o.pool == D3DPOOL_DEFAULT && !box_fits(r, (o.width, o.height), block)
+            let (bw, bh, _) = format_block_dim(o.format);
+            (bw > 1 || bh > 1)
+                && o.pool == D3DPOOL_DEFAULT
+                && !box_fits(r, (o.width, o.height), (bw, bh))
         });
         if refused {
             return Err(D3DERR_INVALIDCALL);
@@ -2240,10 +2271,10 @@ fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(
         // test_lockrect_invalid: C&C3 depends on it). The offset is Wine's unsigned 32-bit
         // math (texture.c texture_resource_sub_resource_map), so it wraps rather than panics.
         let [left, top, _, _]: [u32; 4] = ctx.memory.read(rect);
-        let (block, bytes) = format_block(o.format);
+        let (bw, bh, bytes) = format_block_dim(o.format);
         bits = bits
-            .wrapping_add(top.checked_div(block).unwrap_or(0).wrapping_mul(pitch))
-            .wrapping_add(left.checked_div(block).unwrap_or(0).wrapping_mul(bytes));
+            .wrapping_add(top.checked_div(bh).unwrap_or(0).wrapping_mul(pitch))
+            .wrapping_add(left.checked_div(bw).unwrap_or(0).wrapping_mul(bytes));
     }
     Ok((pitch, bits))
 }
@@ -2262,7 +2293,7 @@ fn surface_copy(
     rect: Option<[i32; 4]>,
     point: Option<[i32; 2]>,
 ) -> Option<Vec<(u32, u32, u32)>> {
-    let (block, bytes) = format_block(format);
+    let (bw, bh, bytes) = format_block_dim(format);
     let [dx, dy] = point.unwrap_or([0, 0]);
     let (dx, dy) = (u32::try_from(dx).ok()?, u32::try_from(dy).ok()?);
     let [l, t, r, b] = match rect {
@@ -2278,10 +2309,10 @@ fn surface_copy(
             && t < b
             && r <= w
             && b <= h
-            && l % block == 0
-            && t % block == 0
-            && (r % block == 0 || r == w)
-            && (b % block == 0 || b == h)
+            && l % bw == 0
+            && t % bh == 0
+            && (r % bw == 0 || r == w)
+            && (b % bh == 0 || b == h)
     };
     let (w, h) = (r.checked_sub(l)?, b.checked_sub(t)?);
     if !inside(l, t, r, b, src) || !inside(dx, dy, dx.checked_add(w)?, dy.checked_add(h)?, dst) {
@@ -2291,16 +2322,16 @@ fn surface_copy(
     let (dp, _) = image_size(format, dst.0, dst.1);
     // Offsets in the surfaces' bytes, from guest sizes: computed checked (an overflow copies
     // nothing).
-    let row = w.div_ceil(block).checked_mul(bytes)?;
+    let row = w.div_ceil(bw).checked_mul(bytes)?;
     let at = |row: u32, pitch: u32, x: u32| -> Option<u32> {
         row.checked_mul(pitch)?
-            .checked_add(x.checked_div(block)?.checked_mul(bytes)?)
+            .checked_add(x.checked_div(bw)?.checked_mul(bytes)?)
     };
-    (0..h.div_ceil(block))
+    (0..h.div_ceil(bh))
         .map(|y| {
             Some((
-                at(t.checked_div(block)?.checked_add(y)?, sp, l)?,
-                at(dy.checked_div(block)?.checked_add(y)?, dp, dx)?,
+                at(t.checked_div(bh)?.checked_add(y)?, sp, l)?,
+                at(dy.checked_div(bh)?.checked_add(y)?, dp, dx)?,
                 row,
             ))
         })
@@ -2454,15 +2485,15 @@ pub(crate) fn mark_dirty(o: &mut Object) {
 /// A locked rectangle (left, top, right, bottom) inside a `width` x `height` surface of
 /// `format`, out to whole blocks (DXT) but within the surface.
 fn lock_extent(format: u32, width: u32, height: u32, r: [i32; 4]) -> [u32; 4] {
-    let (block, _) = format_block(format);
+    let (bw, bh, _) = format_block_dim(format);
     let c = |v: i32, max: u32| (v.max(0) as u32).min(max);
     let (l, t) = (c(r[0], width), c(r[1], height));
     let (rr, b) = (c(r[2], width).max(l), c(r[3], height).max(t));
     [
-        l / block * block,
-        t / block * block,
-        rr.div_ceil(block).saturating_mul(block).min(width),
-        b.div_ceil(block).saturating_mul(block).min(height),
+        l / bw * bw,
+        t / bh * bh,
+        rr.div_ceil(bw).saturating_mul(bw).min(width),
+        b.div_ceil(bh).saturating_mul(bh).min(height),
     ]
 }
 
@@ -2704,24 +2735,24 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
     let Some((data, o)) = object_data(ctx, volume) else {
         return fail(ctx, None);
     };
-    let (block, bytes) = format_block(o.format);
+    let (bw, bh, bytes) = format_block_dim(o.format);
     let bx = (bx != 0).then(|| ctx.memory.read::<[u32; 6]>(bx));
     // Wine: dlls/wined3d/resource.c wined3d_resource_check_box_dimensions; for a volume
     // (not a 2D resource) wined3d_device_context_map refuses a box outside it or off its
     // blocks (d3d9 tests test_lockbox_invalid; issue 1045).
     if let Some([l, t, r, b, f, k]) = bx {
-        let off = |v: u32| v.checked_rem(block).unwrap_or(0) != 0;
-        let off_block = |v: u32, end: u32| off(v) && v != end;
+        let off = |v: u32, blk: u32| v.checked_rem(blk).unwrap_or(0) != 0;
+        let off_block = |v: u32, end: u32, blk: u32| off(v, blk) && v != end;
         if l >= r
             || r > o.width
             || t >= b
             || b > o.height
             || f >= k
             || k > o.depth.max(1)
-            || off(l)
-            || off(t)
-            || off_block(r, o.width)
-            || off_block(b, o.height)
+            || off(l, bw)
+            || off(t, bh)
+            || off_block(r, o.width, bw)
+            || off_block(b, o.height, bh)
         {
             return fail(ctx, Some(&o));
         }
@@ -2736,8 +2767,8 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
     if let Some([left, top, _, _, front, _]) = bx {
         bits = bits
             .wrapping_add(front.wrapping_mul(slice))
-            .wrapping_add(top.checked_div(block).unwrap_or(0).wrapping_mul(pitch))
-            .wrapping_add(left.checked_div(block).unwrap_or(0).wrapping_mul(bytes));
+            .wrapping_add(top.checked_div(bh).unwrap_or(0).wrapping_mul(pitch))
+            .wrapping_add(left.checked_div(bw).unwrap_or(0).wrapping_mul(bytes));
     }
     ctx.memory.write::<[u32; 3]>(locked, [pitch, slice, bits]);
     S_OK
@@ -5568,11 +5599,12 @@ pub mod IDirect3DDevice9 {
             if l >= rr || rr > o.width || t >= b || b > o.height {
                 return WINEDDERR_INVALIDRECT;
             }
-            let m = format_block(o.format).0.saturating_sub(1);
-            if l & m != 0
-                || t & m != 0
-                || (rr & m != 0 && rr != o.width)
-                || (b & m != 0 && b != o.height)
+            let (bw, bh, _) = format_block_dim(o.format);
+            let (mw, mh) = (bw.saturating_sub(1), bh.saturating_sub(1));
+            if l & mw != 0
+                || t & mh != 0
+                || (rr & mw != 0 && rr != o.width)
+                || (b & mh != 0 && b != o.height)
             {
                 return D3DERR_INVALIDCALL;
             }
@@ -9971,9 +10003,13 @@ mod tests_d3d9_replica;
 #[cfg(test)]
 mod tests_fog_caps;
 #[cfg(test)]
+mod tests_format_pitch;
+#[cfg(test)]
 mod tests_l6v5u5;
 #[cfg(test)]
 mod tests_replica_unit;
+#[cfg(test)]
+mod tests_shader_fixes;
 #[cfg(test)]
 mod tests_trace_frames;
 
