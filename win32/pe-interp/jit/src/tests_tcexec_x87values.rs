@@ -418,3 +418,45 @@ fn chopped_pair_of_tiny_products() {
         |_| {},
     );
 }
+
+/// x87 values are doubles wherever they go: in the stack's slots, the phis of a loop and the
+/// selects, with no move between an integer and a float register (`bitcast` of i64 and
+/// double) after LLVM's passes.
+#[test]
+fn x87_values_stay_doubles() {
+    let (name, body) = case("a sum of squares of singles, negated, over a loop", |a| {
+        let mut top = a.create_label();
+        a.fldz()?;
+        a.mov(ecx, 8)?;
+        a.set_label(&mut top)?;
+        a.fld(dword_ptr(esi + ecx * 4 - 4))?;
+        a.fmul_2(st0, st0)?;
+        a.faddp(st1, st0)?;
+        a.fchs()?;
+        a.fld(qword_ptr(esi + 0x40))?;
+        a.fcomi(st0, st1)?;
+        a.fcmovb(st0, st1)?;
+        a.fstp(st1)?;
+        a.dec(ecx)?;
+        a.jnz(top)?;
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    check_ir(
+        "x87_values_stay_doubles",
+        vec![fun(&name, body, vec![])],
+        4,
+        &Hooks::none(),
+        |ll| {
+            let Some(built) = crate::tests_tcexec_rep::optimized(ll, "x87_values_stay_doubles")
+            else {
+                return;
+            };
+            let moves: Vec<&str> = (built.lines())
+                .filter(|l| l.contains("bitcast"))
+                .filter(|l| l.contains(" to i64") || l.contains("i64 ") && l.contains(" to double"))
+                .collect();
+            assert!(moves.is_empty(), "{moves:?}\n{built}");
+        },
+    );
+}

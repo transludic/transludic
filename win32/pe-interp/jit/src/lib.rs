@@ -172,6 +172,8 @@ mod tests_tcexec_rebind;
 #[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]
+mod tests_tcexec_exitflags;
+#[cfg(test)]
 mod tests_tcexec_repflags;
 #[cfg(test)]
 mod tests_tcexec_returnflags;

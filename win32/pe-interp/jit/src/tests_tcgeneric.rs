@@ -778,6 +778,32 @@ fn entry_types_are_checked() {
     );
 }
 
+/// llvm.rs `module_tc_linked`: a module's text for wasm alone (`Indirect::wasm`) is the one for
+/// every target with the shared words' loads made plain, at every place that reads one, and
+/// nothing else.
+pub(crate) fn wasm_loads(ll: &str, wasm: &str) {
+    use crate::llvm::{Shared, shared_load};
+    let mut want = ll.to_owned();
+    for word in [Shared::MaxDepth, Shared::Requests, Shared::Parallel] {
+        want = want.replace(shared_load(word, false), shared_load(word, true));
+    }
+    if let Some((a, b)) = want.lines().zip(wasm.lines()).find(|(a, b)| a != b) {
+        fail(
+            "module_tc_linked",
+            format!("the text for wasm has\n{b}\nfor\n{a}"),
+        );
+    }
+    let left = wasm
+        .lines()
+        .find(|l| l.contains(" = load atomic ") && l.contains("ptr @tcir_"));
+    if want.len() != wasm.len() || left.is_some() {
+        fail(
+            "module_tc_linked",
+            format!("the text for wasm differs, or loads a runtime word atomically: {left:?}"),
+        );
+    }
+}
+
 /// llc compiles what wasm legalizes differently, with the generated crate's flags, and
 /// refuses what it can't select: the check `check_generic` applies to the tests' modules with
 /// TCGENERIC_WASM. Without it this test compiles nothing either, says so, and checks only

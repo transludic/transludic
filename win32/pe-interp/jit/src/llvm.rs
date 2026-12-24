@@ -285,9 +285,58 @@ struct Links<'a> {
     mid_start: bool,
     facts: Option<&'a BodyFacts>,
     addresses: Addresses,
+    /// The text is for wasm alone (`Indirect::wasm`).
+    wasm: bool,
+}
+
+/// A word of the runtime that compiled code reads and another thread may write. Nothing else is
+/// synchronized by any of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shared {
+    /// `tcir_max_depth`: the bound on nested calls, 0 while an interrupt is requested. Read
+    /// before a call, which keeps the read in a loop. Where the callee was inlined, and neither
+    /// it nor the loop stores or calls, the read may happen once for the loop: the interrupt
+    /// then waits for the loop's end. It has one: a loop that waits for memory to change has a
+    /// call of its own (Op::Spin, Op::Barrier).
+    MaxDepth,
+    /// `tcir_safepoint_requests`: threads asked to stop at their next loop head (Op::Barrier).
+    /// The one word a loop must read again each time round: a loop only another thread ends
+    /// would never see the request. The barrier's call of `tcir_safepoint` is in the loop and
+    /// may write anything, so no compiler can move the read out. A built module is checked for
+    /// it (web/wasm_requests.py).
+    Requests,
+    /// `tcir_parallel`: guest threads run in parallel. Set before guest code starts and fixed
+    /// from then on (runtime interrupt.rs ATOMIC_LOCKED), and no loop waits for it to change: a
+    /// read before the loop is as good as one in it.
+    Parallel,
+}
+
+/// The load of a shared word: its instruction, up to the metadata.
+///
+/// Relaxed atomic in general. For wasm a plain load, which reads an aligned word whole there
+/// too: wasm has no relaxed atomic, and Safari compiles its (sequentially consistent) atomic
+/// load as an atomic add of 0, some 20 times the price. Volatile, so that LLVM keeps the load
+/// where it is written. That binds LLVM only: Safari's optimising compiler moves a plain load
+/// out of a loop that neither stores nor calls, so each word says above why that does no harm
+/// or can't happen.
+pub(crate) fn shared_load(word: Shared, wasm: bool) -> &'static str {
+    match (word, wasm) {
+        (Shared::MaxDepth, false) => {
+            "load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4"
+        }
+        (Shared::MaxDepth, true) => "load volatile i32, ptr @tcir_max_depth, align 4",
+        (Shared::Requests, false) => {
+            "load atomic i32, ptr @tcir_safepoint_requests monotonic, align 4"
+        }
+        (Shared::Requests, true) => "load volatile i32, ptr @tcir_safepoint_requests, align 4",
+        (Shared::Parallel, false) => "load atomic i8, ptr @tcir_parallel monotonic, align 1",
+        (Shared::Parallel, true) => "load volatile i8, ptr @tcir_parallel, align 1",
+    }
 }
 
 struct Lx<'a> {
+    /// The text is for wasm alone (`Indirect::wasm`).
+    wasm: bool,
     depths: Option<&'a HashMap<u32, usize>>,
     depth: Option<usize>,
     bad_depth: bool,
@@ -418,6 +467,11 @@ fn indefinite_use(ops: &[Op], index: usize, x: V) -> Option<usize> {
 }
 
 impl Lx<'_> {
+    /// `shared_load` for this module's target.
+    fn shared_load(&self, word: Shared) -> &'static str {
+        shared_load(word, self.wasm)
+    }
+
     fn val(&self, v: V) -> String {
         self.val_at(self.bi, v)
     }
@@ -566,11 +620,11 @@ impl Lx<'_> {
         );
     }
 
-    /// Push the double whose bits are `w` (ir::X87): nothing at top 0.
+    /// Push the double `w` (ir::X87): nothing at top 0.
     fn x87_push(&mut self, w: &str, me: &str) {
         if let Some(d) = self.depth {
             self.bad_depth |= d >= 8;
-            let _ = writeln!(self.body, "  store i64 {w}, ptr %f{d}, align 8");
+            let _ = writeln!(self.body, "  store double {w}, ptr %f{d}, align 8");
             self.depth = Some(d + 1);
             return;
         }
@@ -578,7 +632,7 @@ impl Lx<'_> {
         let (base, bias) = self.sbase(S_ST);
         let _ = writeln!(
             self.body,
-            "  {me}n0 = icmp eq i32 {top}, 0\n  {me}d = sub i32 {top}, 1\n  {me}t = select i1 {me}n0, i32 0, i32 {me}d\n  {me}x = zext i32 {me}t to i64\n  {me}y = shl i64 {me}x, 3\n  {me}z = add i64 {me}y, {bias}\n  {me}p = getelementptr inbounds i8, ptr {base}, i64 {me}z\n  {me}old = load i64, ptr {me}p, align 8\n  {me}w = select i1 {me}n0, i64 {me}old, i64 {w}\n  store i64 {me}w, ptr {me}p, align 8"
+            "  {me}n0 = icmp eq i32 {top}, 0\n  {me}d = sub i32 {top}, 1\n  {me}t = select i1 {me}n0, i32 0, i32 {me}d\n  {me}x = zext i32 {me}t to i64\n  {me}y = shl i64 {me}x, 3\n  {me}z = add i64 {me}y, {bias}\n  {me}p = getelementptr inbounds i8, ptr {base}, i64 {me}z\n  {me}old = load double, ptr {me}p, align 8\n  {me}w = select i1 {me}n0, double {me}old, double {w}\n  store double {me}w, ptr {me}p, align 8"
         );
         let t = format!("{me}t");
         self.store_state(S_FTOP, &t);
@@ -730,10 +784,11 @@ impl Lx<'_> {
         self.widen32_nan(v, me, 0x7ff8_0000_0000_0000);
     }
 
+    /// The single whose bits are `v`, widened: the double `{me}e`.
     fn extend32(&mut self, v: &str, me: &str) {
         let _ = writeln!(
             self.body,
-            "  {me}f = bitcast i32 {v} to float\n  {me}e = fpext float {me}f to double\n  {me}w = bitcast double {me}e to i64"
+            "  {me}f = bitcast i32 {v} to float\n  {me}e = fpext float {me}f to double"
         );
     }
 
@@ -745,39 +800,46 @@ impl Lx<'_> {
         );
     }
 
-    /// The double (bits) X87::Arith's or X87::Com's source operand holds, as `{me}y`: st(k), a
-    /// single widened (`widen32`), or a double's halves joined.
-    fn x87_src(&mut self, src: FSrc, me: &str) {
+    /// The double X87::Arith's or X87::Com's source operand holds, by its name: st(k), a single
+    /// widened, a double in memory or a double's halves joined.
+    fn x87_src(&mut self, src: FSrc, me: &str) -> String {
         match src {
             FSrc::St(k) => {
                 let q = format!("{me}q");
                 self.st_ptr(k, &q);
-                let _ = writeln!(self.body, "  {me}y = load i64, ptr {q}, align 8");
+                let _ = writeln!(self.body, "  {me}y = load double, ptr {q}, align 8");
             }
             FSrc::F32(v) => {
                 let v = self.val(v);
                 self.extend32(&v, &format!("{me}c"));
-                let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
+                return format!("{me}ce");
             }
             FSrc::Mem64(a) => {
                 let p = self.guest_ptr(a, me, true);
-                let _ = writeln!(self.body, "  {me}y = load i64, ptr {p}, align 1, !tbaa !4");
-            }
-            FSrc::F64(lo, hi) => {
-                let (lo, hi) = (self.val(lo), self.val(hi));
                 let _ = writeln!(
                     self.body,
-                    "  {me}yh = zext i32 {hi} to i64\n  {me}yh2 = shl i64 {me}yh, 32\n  {me}yl = zext i32 {lo} to i64\n  {me}y = or i64 {me}yh2, {me}yl"
+                    "  {me}y = load double, ptr {p}, align 1, !tbaa !4"
                 );
+            }
+            FSrc::F64(lo, hi) => {
+                self.join64(lo, hi, me);
+                let _ = writeln!(self.body, "  {me}y = bitcast i64 {me}yw to double");
             }
             FSrc::I32(v) => {
                 let v = self.val(v);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}yi = sitofp i32 {v} to double\n  {me}y = bitcast double {me}yi to i64"
-                );
+                let _ = writeln!(self.body, "  {me}y = sitofp i32 {v} to double");
             }
         }
+        format!("{me}y")
+    }
+
+    /// The double whose halves are `lo` and `hi`, as the bits `{me}yw`.
+    fn join64(&mut self, lo: V, hi: V, me: &str) {
+        let (lo, hi) = (self.val(lo), self.val(hi));
+        let _ = writeln!(
+            self.body,
+            "  {me}yh = zext i32 {hi} to i64\n  {me}yh2 = shl i64 {me}yh, 32\n  {me}yl = zext i32 {lo} to i64\n  {me}yw = or i64 {me}yh2, {me}yl"
+        );
     }
 
     /// An Sd op's source double (bits) as `{me}y`.
@@ -791,7 +853,10 @@ impl Lx<'_> {
                     "  {me}yp = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {me}y = load i64, ptr {me}yp, align 8"
                 );
             }
-            SdSrc::Mem(lo, hi) => self.x87_src(FSrc::F64(lo, hi), me),
+            SdSrc::Mem(lo, hi) => {
+                self.join64(lo, hi, me);
+                let _ = writeln!(self.body, "  {me}y = or i64 {me}yw, 0");
+            }
             SdSrc::I32(v) => {
                 let v = self.val(v);
                 let _ = writeln!(
@@ -933,8 +998,7 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "  store double {me}d, ptr %f{d}, align 8");
                         self.depth = Some(d + 1);
                     } else {
-                        let _ = writeln!(self.body, "  {me}w = bitcast double {me}d to i64");
-                        self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                        self.x87_push(&format!("{me}d"), &format!("{me}_"));
                     }
                 } else {
                     let _ = writeln!(
@@ -946,19 +1010,16 @@ impl Lx<'_> {
             X87::PushF32(v) => {
                 let v = self.val(v);
                 self.extend32(&v, me);
-                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                self.x87_push(&format!("{me}e"), &format!("{me}_"));
             }
             X87::PushF64(lo, hi) => {
-                let (lo, hi) = (self.val(lo), self.val(hi));
-                let _ = writeln!(
-                    self.body,
-                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}w = or i64 {me}h2, {me}l"
-                );
+                self.join64(lo, hi, me);
+                let _ = writeln!(self.body, "  {me}w = bitcast i64 {me}yw to double");
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
             X87::PushSt(k) => {
                 self.st_ptr(k, &format!("{me}p"));
-                let _ = writeln!(self.body, "  {me}w = load i64, ptr {me}p, align 8");
+                let _ = writeln!(self.body, "  {me}w = load double, ptr {me}p, align 8");
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
             X87::SetSt(k) => {
@@ -966,7 +1027,7 @@ impl Lx<'_> {
                 self.st_ptr(k, &format!("{me}d"));
                 let _ = writeln!(
                     self.body,
-                    "  {me}w = load i64, ptr {me}s, align 8\n  store i64 {me}w, ptr {me}d, align 8"
+                    "  {me}w = load double, ptr {me}s, align 8\n  store double {me}w, ptr {me}d, align 8"
                 );
             }
             X87::Patan => {
@@ -1016,7 +1077,7 @@ impl Lx<'_> {
                 }
                 let _ = writeln!(
                     self.body,
-                    "  {me}x = load i64, ptr {me}p, align 8\n  {me}e = icmp eq i32 {top}, 8\n  {me}sg = lshr i64 {me}x, 63\n  {me}s1 = trunc i64 {me}sg to i32\n  {me}s = shl i32 {me}s1, 9\n  {me}a = and i64 {me}x, {abs}\n  {me}z = icmp eq i64 {me}a, 0\n  {me}fin = icmp ult i64 {me}a, {inf}\n  {me}inf = icmp eq i64 {me}a, {inf}\n  {me}k3 = select i1 {me}inf, i32 1280, i32 256\n  {me}k2 = select i1 {me}fin, i32 1024, i32 {me}k3\n  {me}k1 = select i1 {me}z, i32 16384, i32 {me}k2\n  {me}k = select i1 {me}e, i32 16640, i32 {me}k1\n  {me} = or i32 {me}k, {me}s"
+                    "  {me}xd = load double, ptr {me}p, align 8\n  {me}x = bitcast double {me}xd to i64\n  {me}e = icmp eq i32 {top}, 8\n  {me}sg = lshr i64 {me}x, 63\n  {me}s1 = trunc i64 {me}sg to i32\n  {me}s = shl i32 {me}s1, 9\n  {me}a = and i64 {me}x, {abs}\n  {me}z = icmp eq i64 {me}a, 0\n  {me}fin = icmp ult i64 {me}a, {inf}\n  {me}inf = icmp eq i64 {me}a, {inf}\n  {me}k3 = select i1 {me}inf, i32 1280, i32 256\n  {me}k2 = select i1 {me}fin, i32 1024, i32 {me}k3\n  {me}k1 = select i1 {me}z, i32 16384, i32 {me}k2\n  {me}k = select i1 {me}e, i32 16640, i32 {me}k1\n  {me} = or i32 {me}k, {me}s"
                 );
             }
             // irsimd: fcomi, fucomi (ir::X87::Comi): st(0) against st(i), as Sd::Cmp's bits.
@@ -1037,7 +1098,7 @@ impl Lx<'_> {
                 self.st_ptr(k, &pk);
                 let _ = writeln!(
                     self.body,
-                    "  {me}x = load i64, ptr {p0}, align 8\n  {me}y = load i64, ptr {pk}, align 8\n  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, i64 {me}y, i64 {me}x\n  store i64 {me}r, ptr {p0}, align 8"
+                    "  {me}x = load double, ptr {p0}, align 8\n  {me}y = load double, ptr {pk}, align 8\n  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, double {me}y, double {me}x\n  store double {me}r, ptr {p0}, align 8"
                 );
             }
             // irsimd: fprem, fprem1 (ir::X87::Prem): runtime fpu.rs FPU::remainder through its
@@ -1086,16 +1147,13 @@ impl Lx<'_> {
                 let sh = if *x == X87::St0Hi { 32 } else { 0 };
                 let _ = writeln!(
                     self.body,
-                    "  {me}w = load i64, ptr {me}p, align 8\n  {me}h = lshr i64 {me}w, {sh}\n  {me} = trunc i64 {me}h to i32"
+                    "  {me}d = load double, ptr {me}p, align 8\n  {me}w = bitcast double {me}d to i64\n  {me}h = lshr i64 {me}w, {sh}\n  {me} = trunc i64 {me}h to i32"
                 );
             }
             X87::PushI32(v) => {
                 let v = self.val(v);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}d = sitofp i32 {v} to double\n  {me}w = bitcast double {me}d to i64"
-                );
-                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                let _ = writeln!(self.body, "  {me}d = sitofp i32 {v} to double");
+                self.x87_push(&format!("{me}d"), &format!("{me}_"));
             }
             X87::PushF80(lo, hi, se) => {
                 // f80_to_f64: exponent 0x7fff is inf (mantissa << 1 == 0) or the default NaN; a
@@ -1145,7 +1203,8 @@ impl Lx<'_> {
   {me}is = select i1 {me}neg, i64 -4503599627370496, i64 9218868437227405312
   {me}iv = select i1 {me}inf, i64 {me}is, i64 9221120237041090560
   {me}top = icmp eq i32 {me}ex, 32767
-  {me}w = select i1 {me}top, i64 {me}iv, i64 {me}vz"
+  {me}wi = select i1 {me}top, i64 {me}iv, i64 {me}vz
+  {me}w = bitcast i64 {me}wi to double"
                 );
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
@@ -1153,16 +1212,16 @@ impl Lx<'_> {
                 let (lo, hi) = (self.val(lo), self.val(hi));
                 let _ = writeln!(
                     self.body,
-                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}i = or i64 {me}h2, {me}l\n  {me}d = sitofp i64 {me}i to double\n  {me}w = bitcast double {me}d to i64"
+                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}i = or i64 {me}h2, {me}l\n  {me}d = sitofp i64 {me}i to double"
                 );
-                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+                self.x87_push(&format!("{me}d"), &format!("{me}_"));
             }
             X87::Xch(k) => {
                 self.st_ptr(0, &format!("{me}a"));
                 self.st_ptr(k, &format!("{me}b"));
                 let _ = writeln!(
                     self.body,
-                    "  {me}x = load i64, ptr {me}a, align 8\n  {me}y = load i64, ptr {me}b, align 8\n  store i64 {me}x, ptr {me}b, align 8\n  store i64 {me}y, ptr {me}a, align 8"
+                    "  {me}x = load double, ptr {me}a, align 8\n  {me}y = load double, ptr {me}b, align 8\n  store double {me}x, ptr {me}b, align 8\n  store double {me}y, ptr {me}a, align 8"
                 );
             }
             X87::St0I16 | X87::St0I32 | X87::St0I64Lo | X87::St0I64Hi => {
@@ -1173,12 +1232,13 @@ impl Lx<'_> {
                 // fsubr/fdivr), r = a op b.
                 let p = format!("{me}p");
                 self.st_ptr(d, &p);
-                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
-                self.x87_src(src, me);
+                let _ = writeln!(self.body, "  {me}x = load double, ptr {p}, align 8");
+                let y = self.x87_src(src, me);
+                let x = format!("{me}x");
                 let (a, b) = if matches!(op, FOp::SubR | FOp::DivR) {
-                    (format!("{me}y"), format!("{me}x"))
+                    (y, x)
                 } else {
-                    (format!("{me}x"), format!("{me}y"))
+                    (x, y)
                 };
                 let ins = match op {
                     FOp::Add => "fadd",
@@ -1186,12 +1246,8 @@ impl Lx<'_> {
                     FOp::Mul => "fmul",
                     FOp::Div | FOp::DivR => "fdiv",
                 };
-                let _ = writeln!(
-                    self.body,
-                    "  {me}af = bitcast i64 {a} to double\n  {me}bf = bitcast i64 {b} to double"
-                );
                 if self.rc == Some(0) {
-                    let _ = writeln!(self.body, "  {me}rf = {ins} double {me}af, {me}bf");
+                    let _ = writeln!(self.body, "  {me}rf = {ins} double {a}, {b}");
                 } else {
                     let op = match op {
                         FOp::Add => TC_X87_ADD,
@@ -1199,28 +1255,25 @@ impl Lx<'_> {
                         FOp::Mul => TC_X87_MUL,
                         FOp::Div | FOp::DivR => TC_X87_DIV,
                     };
-                    self.helper(
-                        &format!("{me}rf"),
-                        op,
-                        &format!("{me}af"),
-                        &format!("{me}bf"),
-                    );
+                    self.helper(&format!("{me}rf"), op, &a, &b);
                 }
                 let _ = writeln!(self.body, "  store double {me}rf, ptr {p}, align 8");
             }
             X87::Un(op) => {
                 let p = format!("{me}p");
                 self.st_ptr(0, &p);
-                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
+                let _ = writeln!(self.body, "  {me}xf = load double, ptr {p}, align 8");
                 match op {
                     FUn::Chs => {
-                        let _ = writeln!(self.body, "  {me}r = xor i64 {me}x, {}", i64::MIN);
+                        let _ = writeln!(self.body, "  {me}rf = fneg double {me}xf");
                     }
                     FUn::Abs => {
-                        let _ = writeln!(self.body, "  {me}r = and i64 {me}x, {}", i64::MAX);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}rf = call double @llvm.fabs.f64(double {me}xf)"
+                        );
                     }
                     FUn::Sqrt | FUn::Round => {
-                        let _ = writeln!(self.body, "  {me}xf = bitcast i64 {me}x to double");
                         let sqrt = matches!(op, FUn::Sqrt);
                         let (dst, src) = (format!("{me}rf"), format!("{me}xf"));
                         if sqrt && self.rc != Some(0) {
@@ -1234,28 +1287,24 @@ impl Lx<'_> {
                                 );
                             });
                         }
-                        let _ = writeln!(self.body, "  {me}r = bitcast double {me}rf to i64");
                     }
                     FUn::Sin | FUn::Cos | FUn::Tan => {
                         let f = trig_function(op);
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}xf = bitcast i64 {me}x to double\n  {me}rf = call double @{f}(double {me}xf)\n  {me}r = bitcast double {me}rf to i64"
-                        );
+                        let _ = writeln!(self.body, "  {me}rf = call double @{f}(double {me}xf)");
                     }
                 }
-                let _ = writeln!(self.body, "  store i64 {me}r, ptr {p}, align 8");
+                let _ = writeln!(self.body, "  store double {me}rf, ptr {p}, align 8");
             }
             X87::Com(src) => {
                 // x = st(0), y = the source; st(0) < y ? C0 : == ? C3 : > ? 0 : C3|C2|C0
                 // (unordered; runtime fpu.rs FPU::compared).
                 let p = format!("{me}p");
                 self.st_ptr(0, &p);
-                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
-                self.x87_src(src, me);
+                let _ = writeln!(self.body, "  {me}af = load double, ptr {p}, align 8");
+                let b = self.x87_src(src, me);
                 let _ = writeln!(
                     self.body,
-                    "  {me}af = bitcast i64 {me}x to double\n  {me}bf = bitcast i64 {me}y to double\n  {me}lt = fcmp olt double {me}af, {me}bf\n  {me}eq = fcmp oeq double {me}af, {me}bf\n  {me}gt = fcmp ogt double {me}af, {me}bf\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
+                    "  {me}lt = fcmp olt double {me}af, {b}\n  {me}eq = fcmp oeq double {me}af, {b}\n  {me}gt = fcmp ogt double {me}af, {b}\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
                 );
             }
         }
@@ -1411,7 +1460,9 @@ impl Lx<'_> {
         {
             // Seed both PHIs. Leaving the first word undefined lets the
             // previous outer iteration's value stay live across the reset.
-            self.body += "  %exchange_mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+            let load = self.shared_load(Shared::Parallel);
+            let _ = writeln!(self.body, "  %exchange_mode = {load}");
+            self.body += "\
   %exchange_serial = icmp eq i8 %exchange_mode, 0
   store i32 0, ptr %exchange_slot, align 4
   store i1 false, ptr %exchange_valid, align 1\n";
@@ -2201,9 +2252,10 @@ impl Lx<'_> {
                     // load and a cold call that returns. Nothing is spilled for it: the hook
                     // reads no guest CPU state (winapi gil.rs safepoint), as in Rust mode.
                     let (go, sp) = (self.fresh("bag"), self.fresh("bas"));
+                    let load = self.shared_load(Shared::Requests);
                     let _ = writeln!(
                         self.body,
-                        "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = load atomic i32, ptr @tcir_safepoint_requests monotonic, align 4\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
+                        "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = {load}\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
                     );
                     self.label(sp);
                     let _ = writeln!(self.body, "  call void @tcir_safepoint()\n  br label %{go}");
@@ -2694,7 +2746,13 @@ impl Lx<'_> {
             && self.tail.is_none();
         let fast = primary.and_then(|r| self.fast_call.filter(|s| s.signature.pc == r.pc));
         let kept = self.vec.is_some_and(|f| f.kept(self.bi));
-        assert!(self.vec.is_none() || kept == (integer || fast.is_some()));
+        // A call `Flow` thinks leaves the registers alone has to be one of these: the copies
+        // stay as they are across it.
+        assert!(
+            !kept || integer || fast.is_some(),
+            "{:x}: kept call",
+            self.r.pc
+        );
         // By the whole function, as `forwardable` and `dirty_params` go: a block without vector
         // state has `vmask` 0 in any function.
         let conditional = vec_mask(self.r) == 0
@@ -3510,6 +3568,7 @@ pub fn module_tc_linked(
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
         addresses: plan.addresses,
+        wasm: plan.wasm,
         returns_flags: plan.returns_flags.as_ref(),
         ..Links::default()
     };
@@ -3594,7 +3653,23 @@ fn emit_linked(
         }
     };
     #[cfg(test)]
-    crate::tests_tcgeneric::written(native, &ll);
+    {
+        crate::tests_tcgeneric::written(native, &ll);
+        if !native && !links.wasm {
+            let narrow = enter.as_ref().map(|enter| entries::Narrow {
+                pc: r.pc,
+                enter,
+                cases: Default::default(),
+            });
+            let links = Links {
+                wasm: true,
+                narrow: narrow.as_ref(),
+                ..links
+            };
+            let wasm = module_tc_inner(regions, resolve, false, &regions[1..], links);
+            crate::tests_tcgeneric::wasm_loads(&ll, &wasm);
+        }
+    }
     check::module(ll)
 }
 
@@ -3618,6 +3693,7 @@ pub fn module_tc_body(
         reads_flags: plan.reads_flags.as_ref(),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
+        wasm: plan.wasm,
         ..Links::default()
     };
     emit_linked(r, resolve, plan, row.arch == "x86_64", &inlined, links)
@@ -3664,6 +3740,7 @@ fn module_tc_inner(
             Links {
                 dead_returns: links.dead_returns,
                 addresses: links.addresses,
+                wasm: links.wasm,
                 returns_flags: links.returns_flags,
                 ..Links::default()
             },
@@ -4658,7 +4735,11 @@ fn emit_with<'a>(
     let mut entered: Vec<(usize, usize)> = Vec::new();
     if let Some(sig) = values {
         if sig.words[0].is_some() {
-            entry += "  %parallel_args = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %serial_args = icmp eq i8 %parallel_args, 0\n";
+            let load = shared_load(Shared::Parallel, links.wasm);
+            let _ = writeln!(
+                entry,
+                "  %parallel_args = {load}\n  %serial_args = icmp eq i8 %parallel_args, 0"
+            );
         }
         let _ = writeln!(entry, "  br label %b{}", sig.entry);
         incoming
@@ -4920,7 +5001,7 @@ fn emit_with<'a>(
             c.cont.is_some()
                 && !guarded
                 && match leaves.iter().find(|l| l.pc == pc) {
-                    Some(l) => vec_mask(l) == 0 && leaf::inline_return(l),
+                    Some(l) => tail.is_none() && vec_mask(l) == 0 && leaf::inline_return(l),
                     None if bodies_form => false,
                     None => {
                         let site = calls.get(bi).copied().flatten();
@@ -4985,6 +5066,7 @@ fn emit_with<'a>(
                 resumed: 0,
             });
         let mut lx = Lx {
+            wasm: links.wasm,
             depths,
             depth: depth_at(r.blocks[bi].pc),
             bad_depth: false,

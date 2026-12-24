@@ -586,9 +586,10 @@ impl Lx<'_> {
             );
             checked = format!("{t}ok{v}");
         }
+        let load = self.shared_load(Shared::Parallel);
         let _ = writeln!(
             self.body,
-            "  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+            "  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   {t}safe = and i1 {t}serial, {checked}
   br i1 {t}safe, label {t}linear, label {t}ordered, !prof !5"
@@ -957,9 +958,10 @@ impl Lx<'_> {
         let src = &args[plan.src as usize];
         let dst = &args[plan.dst as usize];
         let count = &args[plan.count as usize];
+        let load = self.shared_load(Shared::Parallel);
         let _ = writeln!(
             self.body,
-            r#"  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+            r#"  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   {t}in = zext i32 {src} to i64
   {t}last = add i64 {t}in, 4
@@ -1159,12 +1161,13 @@ impl Lx<'_> {
         // Check the highest byte in 64-bit arithmetic, including the
         // guest and host page offsets. A serial guest may widen stores
         // only on a single page. Keep the original scalar loop otherwise.
+        let load = self.shared_load(Shared::Parallel);
         let _ = writeln!(
             self.body,
             r#"  {t}long = icmp uge i32 {index}, {minimum}
   br i1 {t}long, label {t}check, label {t}done
 {tag}check:
-  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   {t}base = zext i32 {base} to i64
   {t}ptr = getelementptr i8, ptr %mem, i64 {t}base

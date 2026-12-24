@@ -14,7 +14,7 @@
 use runtime::Memory;
 
 use super::lfh::GROUP_SLOTS;
-use super::{BINNED, Heap, SLACK};
+use super::{BINNED, Core, SLACK};
 
 /// PROCESS_HEAP_REGION, PROCESS_HEAP_UNCOMMITTED_RANGE, PROCESS_HEAP_ENTRY_BUSY.
 pub const REGION: u16 = 0x1;
@@ -64,7 +64,7 @@ struct Seg {
     commit: u32,
 }
 
-impl Heap {
+impl Core {
     fn walk_seg(&self, k: usize) -> Option<Seg> {
         let r = self.segments.borrow().get(k)?.clone();
         let f = self.freelist.borrow();
