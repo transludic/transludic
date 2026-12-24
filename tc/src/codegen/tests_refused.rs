@@ -852,16 +852,24 @@ fn refused_functions_child() {
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         let l = load(&out);
         let mut unowned = Vec::new();
-        // What runs in the interpreter is what the lowering refused, and no more.
+        // What runs in the interpreter is what the lowering refused, and no more. A function
+        // that stands for an import is the system's to tc (gather `discover`), which has
+        // neither code nor a refusal for it.
         for (c, at) in p.cases.iter().zip(&p.at) {
             for (n, a) in at.iter().enumerate() {
                 let refused = got.iter().any(|(case, k, analysis, _)| {
                     (*case == c.name && *k == n) && analysis == "lowering"
                 });
                 let compiled = l.owner.get(a).is_some_and(Option::is_some);
-                if refused == compiled {
+                let system = c.import.is_some() && n + 1 == at.len();
+                let right = if system {
+                    !refused && !l.owner.contains_key(a)
+                } else {
+                    refused != compiled
+                };
+                if !right {
                     unowned.push(format!(
-                        "{}/{n}: refused {refused}, compiled {compiled}",
+                        "{}/{n}: system {system}, refused {refused}, compiled {compiled}",
                         c.name
                     ));
                 }
