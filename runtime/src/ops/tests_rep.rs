@@ -142,3 +142,288 @@ fn rep_down_at_the_edges() {
     }
     ctx.cpu.flags.remove(Flags::DF);
 }
+
+/// Multi-page transfers (both aligned and page-straddling, both directions, disjoint and
+/// overlapping) match the element-by-element model.
+#[test]
+fn rep_multipage_and_straddling() {
+    let mut ctx = context();
+    const START: u32 = 0x4ffe; // straddles 0x5000 page boundary for word/dword
+    const COUNT: u32 = 1500; // > 1 page for bytes, > 1.4 pages for dwords
+    for size in [1u32, 2, 4] {
+        for down in [false, true] {
+            for apart in [-0x1800i32, -5, -4, 0, 4, 5, 0x1800] {
+                pattern(&mut ctx);
+                ctx.cpu.flags.set(Flags::DF, down);
+                let si = if down { 0x9002 } else { START };
+                let di = si.wrapping_add_signed(apart);
+                let r = &mut ctx.cpu.regs;
+                (r.esi, r.edi, r.ecx) = (si, di, COUNT);
+                let mut want = bytes(&ctx);
+                model(&mut want, size, COUNT, si, di, down, None);
+                ctx.rep_movs32(size, ctx.cpu.regs.ds);
+                let what = format!("movs size={size} down={down} apart={apart}");
+                assert!(bytes(&ctx) == want, "{what}: memory");
+                let delta = if down {
+                    (COUNT * size).wrapping_neg()
+                } else {
+                    COUNT * size
+                };
+                assert_eq!(
+                    (ctx.cpu.regs.esi, ctx.cpu.regs.edi, ctx.cpu.regs.ecx),
+                    (si.wrapping_add(delta), di.wrapping_add(delta), 0),
+                    "{what}: regs"
+                );
+            }
+
+            pattern(&mut ctx);
+            ctx.cpu.flags.set(Flags::DF, down);
+            let di = if down { 0x9002 } else { START };
+            let r = &mut ctx.cpu.regs;
+            (r.edi, r.ecx, r.eax) = (di, COUNT, 0xdead_beef);
+            let mut want = bytes(&ctx);
+            model(&mut want, size, COUNT, 0, di, down, Some(0xdead_beef));
+            ctx.rep_stos32(size);
+            let what = format!("stos size={size} down={down}");
+            assert!(bytes(&ctx) == want, "{what}: memory");
+            let delta = if down {
+                (COUNT * size).wrapping_neg()
+            } else {
+                COUNT * size
+            };
+            assert_eq!(
+                (ctx.cpu.regs.edi, ctx.cpu.regs.ecx),
+                (di.wrapping_add(delta), 0),
+                "{what}: regs"
+            );
+        }
+    }
+    ctx.cpu.flags.remove(Flags::DF);
+}
+
+/// E4.3: mid-transfer page faults in `rep_movs32` and `rep_stos32` leave `esi`/`edi`/`ecx` and
+/// already-completed pages at the exact architectural faulting iteration, in both `DF = 0` and
+/// `DF = 1` directions and for page-straddling elements.
+#[cfg(all(target_os = "linux", not(feature = "guest-fold")))]
+#[test]
+fn rep_mid_transfer_fault_state() {
+    use std::ffi::{c_int, c_void};
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+    const CHILD_ENV: &str = "THESEUS_TEST_REP_FAULT_CASE";
+    const SIGSEGV: c_int = 11;
+    const PROT_NONE: c_int = 0;
+    const PROT_READ: c_int = 1;
+    const PAGE: usize = 4096;
+
+    unsafe extern "C" {
+        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn signal(sig: c_int, handler: usize) -> usize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn _exit(status: c_int) -> !;
+    }
+
+    static CTX_PTR: AtomicPtr<Context> = AtomicPtr::new(std::ptr::null_mut());
+    static PAGE_GUEST: AtomicU32 = AtomicU32::new(0);
+    static WATCH_ADDR: AtomicU32 = AtomicU32::new(0);
+    static WATCH_ADDR2: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn on_segv(_: c_int) {
+        let ctx = unsafe { &*CTX_PTR.load(Ordering::Relaxed) };
+        let r = &ctx.cpu.regs;
+        let p = PAGE_GUEST.load(Ordering::Relaxed);
+        let esi_off = r.esi.wrapping_sub(p) as i32;
+        let edi_off = r.edi.wrapping_sub(p) as i32;
+        let w1 = WATCH_ADDR.load(Ordering::Relaxed);
+        let w2 = WATCH_ADDR2.load(Ordering::Relaxed);
+        let v1 = if w1 != 0 {
+            ctx.memory.read::<u32>(w1)
+        } else {
+            0
+        };
+        let v2 = if w2 != 0 {
+            ctx.memory.read::<u32>(w2)
+        } else {
+            0
+        };
+        let msg = format!(
+            "\nFAULT esi_off={esi_off} edi_off={edi_off} ecx={} v1={:#x} v2={:#x}\n",
+            r.ecx, v1, v2
+        );
+        unsafe {
+            write(1, msg.as_ptr() as *const c_void, msg.len());
+            _exit(7);
+        }
+    }
+
+    let Ok(case) = std::env::var(CHILD_ENV) else {
+        let exe = std::env::current_exe().unwrap();
+        let cases = [
+            // stosd DF=0: EDI=page-4, ECX=8 -> writes [page-4], faults at page (edi_off=0) with ECX=7
+            ("stosd_up", "edi_off=0 ", "ecx=7", "v1=0xaabbccdd", "v2=0x0"),
+            // stosd DF=1: EDI=page+0x1004, ECX=4 -> writes [page+0x1004],[page+0x1000], faults at page+0xffc (edi_off=4092) with ECX=2
+            (
+                "stosd_down",
+                "edi_off=4092 ",
+                "ecx=2",
+                "v1=0xaabbccdd",
+                "v2=0xaabbccdd",
+            ),
+            // stosd DF=0 straddling: EDI=page-2, ECX=4 -> faults on element 0 (edi_off=-2) with ECX=4
+            (
+                "stosd_up_straddle",
+                "edi_off=-2 ",
+                "ecx=4",
+                "v1=0x0",
+                "v2=0x0",
+            ),
+            // stosd DF=1 straddling: EDI=page+0x1002, ECX=4 -> writes [page+0x1002], faults on [page+0xffe] (edi_off=4094) with ECX=3
+            (
+                "stosd_down_straddle",
+                "edi_off=4094 ",
+                "ecx=3",
+                "v1=0xaabbccdd",
+                "v2=0x0",
+            ),
+            // movsd DF=0 src fault: ESI=page-8, EDI=page+0x2000, ECX=10 -> copies 2 dwords, faults at esi=page (esi_off=0, edi_off=8200) with ECX=8
+            (
+                "movsd_up_src_fault",
+                "esi_off=0 edi_off=8200 ",
+                "ecx=8",
+                "v1=0x11111111",
+                "v2=0x22222222",
+            ),
+            // movsd DF=1 dst fault: ESI=page+0x3004, EDI=page+0x1004, ECX=4 -> copies 2 dwords, faults at esi=page+0x2ffc (12284), edi=page+0xffc (4092), ECX=2
+            (
+                "movsd_down_dst_fault",
+                "esi_off=12284 edi_off=4092 ",
+                "ecx=2",
+                "v1=0x33333333",
+                "v2=0x44444444",
+            ),
+        ];
+        for (name, want_off, want_ecx, want_v1, want_v2) in cases {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "ops::tests_rep::rep_mid_transfer_fault_state",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, name)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let line = stdout
+                .lines()
+                .find(|l| l.starts_with("FAULT "))
+                .unwrap_or_else(|| panic!("{name}: expected FAULT line, got: {stdout}"));
+            assert!(
+                line.contains(want_off),
+                "{name}: expected {want_off} in {line}"
+            );
+            assert!(
+                line.contains(want_ecx),
+                "{name}: expected {want_ecx} in {line}"
+            );
+            assert!(
+                line.contains(want_v1),
+                "{name}: expected {want_v1} in {line}"
+            );
+            assert!(
+                line.contains(want_v2),
+                "{name}: expected {want_v2} in {line}"
+            );
+        }
+        return;
+    };
+
+    let mut ctx = context();
+    let base = ctx.memory.bytes.as_mut_ptr() as usize;
+    let host_page = (base + 0x4000).next_multiple_of(PAGE);
+    let page = (host_page - base) as u32;
+    PAGE_GUEST.store(page, Ordering::Relaxed);
+    ctx.cpu.regs.eax = 0xaabb_ccdd;
+    CTX_PTR.store(&mut ctx, Ordering::Relaxed);
+    unsafe { signal(SIGSEGV, on_segv as *const () as usize) };
+
+    match case.as_str() {
+        "stosd_up" => {
+            ctx.cpu.flags.remove(Flags::DF);
+            ctx.cpu.regs.edi = page - 4;
+            ctx.cpu.regs.ecx = 8;
+            WATCH_ADDR.store(page - 4, Ordering::Relaxed);
+            assert_eq!(
+                unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_READ) },
+                0
+            );
+            ctx.rep_stos32(4);
+        }
+        "stosd_down" => {
+            ctx.cpu.flags.insert(Flags::DF);
+            ctx.cpu.regs.edi = page + 0x1004;
+            ctx.cpu.regs.ecx = 4;
+            WATCH_ADDR.store(page + 0x1004, Ordering::Relaxed);
+            WATCH_ADDR2.store(page + 0x1000, Ordering::Relaxed);
+            assert_eq!(
+                unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_READ) },
+                0
+            );
+            ctx.rep_stos32(4);
+        }
+        "stosd_up_straddle" => {
+            ctx.cpu.flags.remove(Flags::DF);
+            ctx.cpu.regs.edi = page - 2;
+            ctx.cpu.regs.ecx = 4;
+            assert_eq!(
+                unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_READ) },
+                0
+            );
+            ctx.rep_stos32(4);
+        }
+        "stosd_down_straddle" => {
+            ctx.cpu.flags.insert(Flags::DF);
+            ctx.cpu.regs.edi = page + 0x1002;
+            ctx.cpu.regs.ecx = 4;
+            WATCH_ADDR.store(page + 0x1002, Ordering::Relaxed);
+            assert_eq!(
+                unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_READ) },
+                0
+            );
+            ctx.rep_stos32(4);
+        }
+        "movsd_up_src_fault" => {
+            ctx.cpu.flags.remove(Flags::DF);
+            let dst = page + 0x2000;
+            ctx.memory.write::<u32>(page - 8, 0x1111_1111);
+            ctx.memory.write::<u32>(page - 4, 0x2222_2222);
+            ctx.cpu.regs.esi = page - 8;
+            ctx.cpu.regs.edi = dst;
+            ctx.cpu.regs.ecx = 10;
+            WATCH_ADDR.store(dst, Ordering::Relaxed);
+            WATCH_ADDR2.store(dst + 4, Ordering::Relaxed);
+            assert_eq!(
+                unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_NONE) },
+                0
+            );
+            ctx.rep_movs32(4, ctx.cpu.regs.ds);
+        }
+        "movsd_down_dst_fault" => {
+            ctx.cpu.flags.insert(Flags::DF);
+            let src = page + 0x3000;
+            ctx.memory.write::<u32>(src + 4, 0x3333_3333);
+            ctx.memory.write::<u32>(src, 0x4444_4444);
+            ctx.cpu.regs.esi = src + 4;
+            ctx.cpu.regs.edi = page + 0x1004;
+            ctx.cpu.regs.ecx = 4;
+            WATCH_ADDR.store(page + 0x1004, Ordering::Relaxed);
+            WATCH_ADDR2.store(page + 0x1000, Ordering::Relaxed);
+            assert_eq!(
+                unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_READ) },
+                0
+            );
+            ctx.rep_movs32(4, ctx.cpu.regs.ds);
+        }
+        other => panic!("unknown case {other}"),
+    }
+    panic!("expected SIGSEGV for {case}");
+}

@@ -328,13 +328,26 @@ impl Context {
 
     #[inline]
     pub fn xlat(&mut self, segment: u16) {
-        let offset = if self.cpu.real_mode {
-            self.cpu.regs.get_bx() as u32
+        let addr16 = self.cpu.real_mode;
+        let base = if addr16 {
+            segofs(segment, 0)
         } else {
-            self.cpu.regs.ebx
+            crate::dos::seg_base_of(segment)
         };
-        let offset = offset.wrapping_add(self.cpu.regs.get_al() as u32);
-        let value = self.memory.read::<u8>(self.addr(segment, offset));
+        self.xlat_base(base, addr16);
+    }
+
+    /// `xlatb` with an explicit segment base (protected-mode `fs_base` / `seg-bases`, or
+    /// real-mode `seg << 4`) and address-size flag (`addr16`: `[bx + al]` wraps at 16 bits).
+    #[inline]
+    pub fn xlat_base(&mut self, base: u32, addr16: bool) {
+        let al = self.cpu.regs.get_al() as u32;
+        let offset = if addr16 {
+            (self.cpu.regs.get_bx() as u32).wrapping_add(al) & 0xffff
+        } else {
+            self.cpu.regs.ebx.wrapping_add(al)
+        };
+        let value = self.memory.read::<u8>(base.wrapping_add(offset));
         self.cpu.regs.set_al(value);
     }
 }
