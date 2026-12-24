@@ -626,6 +626,7 @@ pub(super) fn tc_supported_dos(m: Mnemonic) -> bool {
                 | Sgdt
                 | Sidt
                 | Sldt
+                | Smsw
                 | Str
                 | Wbinvd
         )

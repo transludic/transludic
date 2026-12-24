@@ -157,6 +157,7 @@ pub(super) fn refused(i: &Instruction) -> Option<&'static str> {
     };
     match i.mnemonic() {
         Insb | Insw | Insd | Outsb | Outsw | Outsd | Lar | Lsl => return None,
+        Smsw if i.op0_kind() == OpKind::Memory => return None,
         _ if stop_of(i).is_some() => return None,
         Maskmovq | Maskmovdqu => return Some("maskmov through a segment"),
         _ if (0..i.op_count()).any(string) => return Some("16-bit string addressing"),
@@ -238,6 +239,14 @@ impl Fe<'_> {
                 self.call_dos(id, port, v);
             }
             Lar | Lsl => self.descriptor(i),
+            // smsw to memory: CR0's low word, 16 bits whatever the operand size (Intel SDM
+            // vol. 2B SMSW). The program runs in protected mode under its extender: PE, MP, ET
+            // and NE set, EM and TS clear, as tc's Rust mode has it (tc codegen misc.rs).
+            Smsw if i.op0_kind() == OpKind::Memory => {
+                let a = self.ea(i);
+                let v = self.c(0x0033);
+                self.store(2, a, v);
+            }
             Insb | Insw | Insd | Outsb | Outsw | Outsd => {
                 let how = self.string_port(i);
                 let (how, zero) = (self.c(how), self.c(0));

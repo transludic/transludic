@@ -635,6 +635,47 @@ fn tc_dos_descriptors() {
     );
 }
 
+/// smsw to memory (Intel SDM vol. 2B SMSW): 16 bits with either operand size, the word after
+/// them kept, no flag changed. A program under a DOS extender runs in protected mode with an
+/// FPU (vol. 3A 2.5): PE, MP, ET and NE set, EM and TS clear.
+#[test]
+fn tc_dos_smsw() {
+    if !alone("tc_dos_smsw") {
+        return;
+    }
+    let body = case("smsw", |a| {
+        a.cmp(eax, eax)?; // ZF
+        a.db(&[0x0f, 0x01, 0x27])?; // smsw [edi]
+        a.db(&[0x66, 0x0f, 0x01, 0x67, 0x04])?; // smsw [edi + 4], 66h prefix
+        a.sete(byte_ptr(esi + 0x40))?;
+        a.ret()
+    });
+    run(
+        "tc_dos_smsw",
+        true,
+        one(body),
+        |k, ctx| {
+            let at = ctx.cpu.regs.edi;
+            ctx.memory.write::<u32>(at, 0xa5a5_0000 | k as u32);
+            ctx.memory.write::<u32>(at + 4, 0x5a5a_ffff);
+        },
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            let at = p.regs[EDI];
+            let pe_mp_et_ne = 1 | 1 << 1 | 1 << 4 | 1 << 5;
+            want(&mut bad, "[edi]", e.mem(at, 4), 0xa5a5_0000 | pe_mp_et_ne);
+            want(
+                &mut bad,
+                "[edi+4]",
+                e.mem(at + 4, 4),
+                0x5a5a_0000 | pe_mp_et_ne,
+            );
+            want(&mut bad, "ZF", e.mem(DATA + 0x40, 1), 1);
+            bad
+        },
+    );
+}
+
 /// System instructions (runtime tcir_dos STOPS): the compiled code stops with a report that
 /// names the instruction, its address and its function. The code after one never runs, nor
 /// does the interpreter.
