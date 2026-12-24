@@ -534,7 +534,7 @@ fn vector_words_cross_calls() {
             *x = 0x7654_3210_fedc_ba98_8796_a5b4_c3d2_e1f0 >> (k % 8) ^ (k as u128) << 64;
         }
     };
-    let flows = (0..48).map(|i| vec_flow_case(i, at(1)).into());
+    let flows = (0..48).map(|i| Vec::from(vec_flow_case(i, at(1))));
     // A chain, each second with a tail jump in it.
     let chains = (0..24u64).map(|i| {
         let one = |k: u32| {
@@ -554,7 +554,7 @@ fn vector_words_cross_calls() {
                 a.ret()
             })
         };
-        (0..4).map(one).collect()
+        (0..4).map(one).collect::<Vec<Asm>>()
     });
     for funs in flows.chain(chains) {
         let Some(mut l) = link_words("body_vector_words", funs, &[CODE]) else {
