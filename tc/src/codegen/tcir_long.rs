@@ -121,11 +121,14 @@ impl Refused {
     }
 }
 
+/// Whether TC_IR and TC_IR_SKIP pick the function (or chunk) at this entry of the partition.
+type Wants = Box<dyn Fn(u32, &Partition) -> bool>;
+
 /// A run of the long pipeline over a module's functions.
 pub(super) struct Long {
     /// Everything must lower (`TC_IR_LONG=1`): what doesn't is tc's error at the end.
     strict: bool,
-    wants: Box<dyn Fn(u32) -> bool>,
+    wants: Wants,
     funcs: Vec<ir_long::Func>,
     /// entry, blocks, instructions
     lowered: Vec<(u32, usize, usize)>,
@@ -138,7 +141,7 @@ pub(super) struct Long {
 }
 
 impl Long {
-    fn new(strict: bool, wants: Box<dyn Fn(u32) -> bool>) -> Long {
+    fn new(strict: bool, wants: Wants) -> Long {
         Long {
             strict,
             wants,
@@ -169,7 +172,7 @@ pub(super) fn selection(cg: &CodeGen) -> Option<Long> {
         log::warn!("TC_IR_LONG: {what} is Rust mode's: nothing is lowered");
         return None;
     }
-    Some(Long::new(strict, Box::new(|pc| sel.wants(pc))))
+    Some(Long::new(strict, Box::new(|pc, part| sel.wants(pc, part))))
 }
 
 impl CodeGen<'_> {
@@ -320,7 +323,7 @@ impl CodeGen<'_> {
         // them) and what TC_IR doesn't pick. Where everything must lower, that is said.
         let left = if self.cur_cold.get() {
             Some("cold function")
-        } else if !(long.wants)(f.entry) {
+        } else if !(long.wants)(f.entry, part) {
             Some("not selected (TC_IR)")
         } else {
             None
