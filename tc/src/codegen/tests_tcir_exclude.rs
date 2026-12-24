@@ -140,6 +140,16 @@ fn unmatched_entries_are_reported() {
 
 /// Translate `code` (each entry's bytes: straight blocks) with a selection, as tc does.
 fn translate(name: &str, code: &[(u32, &[u8])], sel: &Selection) -> (Result<(), String>, Files) {
+    translate_breaking(name, code, sel, &[])
+}
+
+/// `translate`, with the IR of the functions in `break_ir` broken after they are lowered.
+fn translate_breaking(
+    name: &str,
+    code: &[(u32, &[u8])],
+    sel: &Selection,
+    break_ir: &[u32],
+) -> (Result<(), String>, Files) {
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
@@ -167,6 +177,7 @@ fn translate(name: &str, code: &[(u32, &[u8])], sel: &Selection) -> (Result<(), 
     std::fs::create_dir_all(d.join("src")).unwrap();
     let mut cg = CodeGen::new(&state, false, true, false);
     cg.ir_select = Some(sel);
+    cg.break_ir = break_ir.iter().copied().collect();
     let r = cg.gen_blocks(d.to_str().unwrap());
     let read = |n: &str| std::fs::read_to_string(d.join("ir").join(n)).unwrap_or_default();
     let mut ll: Vec<String> = std::fs::read_dir(d.join("ir"))
@@ -234,4 +245,20 @@ fn a_listed_function_stays_rust_whole() {
     let held = run("split-skip", &[0x1000]);
     assert_eq!(held.ll, ["t_3000.ll"]);
     assert_eq!(held.excluded.len(), 2, "{held:?}");
+}
+
+/// A function whose IR breaks an invariant stops tc, after the last function: the error names all
+/// of them. What TC_IR_SKIP holds back isn't checked.
+#[test]
+fn every_wrong_function_is_named() {
+    let ret: &[u8] = &[0xb8, 1, 0, 0, 0, 0xc3]; // mov eax, 1; ret
+    let code = [(0x1000, ret), (0x2000, ret), (0x3000, ret)];
+    let run = |n: &str, skip: &[u32], bad: &[u32]| {
+        translate_breaking(n, &code, &sel(true, &[], skip), bad)
+    };
+    let two = "tc IR: 2 functions break an invariant of the IR: 1000 3000";
+    let got = run("wrong", &[], &[0x3000, 0x1000]);
+    assert_eq!(got, (Err(two.into()), Files::default()));
+    let one = files(&["t_2000.ll", "t_3000.ll"], &["1000"]);
+    assert_eq!(run("wrong-skip", &[0x1000], &[0x1000]), (Ok(()), one));
 }

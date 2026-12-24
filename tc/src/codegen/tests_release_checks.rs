@@ -17,9 +17,9 @@ fn an_overflow_in_the_code_generator_stops_tc() {
 /// The error names the function and what is wrong with it.
 #[test]
 #[should_panic(
-    expected = "tc IR: the function at 0x401000 is wrong: block 0 doesn't end in a terminator"
+    expected = "tc IR: a copy of the function at 0x401000 is wrong: block 0 doesn't end in a terminator"
 )]
-fn a_function_that_breaks_an_invariant_stops_tc() {
+fn a_copy_that_breaks_an_invariant_stops_tc() {
     ir::verified(ir::Region {
         pc: 0x40_1000,
         blocks: vec![ir::Block {

@@ -1005,6 +1005,11 @@ pub struct CodeGen<'a> {
     barrier_heads: std::cell::RefCell<Option<(u32, std::collections::HashSet<u32>)>>,
     /// Function mode: the functions TC_IR and TC_IR_SKIP pick for the IR (tcir.rs).
     ir_select: Option<&'a tcir::Selection>,
+    /// The functions whose lowering broke an invariant of the IR (tcir.rs stop_if_wrong).
+    wrong: std::cell::RefCell<std::collections::BTreeSet<u32>>,
+    /// The functions try_ir breaks, for the tests of `wrong`.
+    #[cfg(test)]
+    break_ir: std::collections::HashSet<u32>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -1097,6 +1102,9 @@ impl<'a> CodeGen<'a> {
             smc_cur16: Default::default(),
             barrier_heads: Default::default(),
             ir_select: tcir::selection(),
+            wrong: Default::default(),
+            #[cfg(test)]
+            break_ir: Default::default(),
         }
     }
 
@@ -2009,6 +2017,7 @@ regs.esp = {stack_pointer:#x};
             }
         }
         self.cur_cold.set(false);
+        self.stop_if_wrong()?;
         let sel = self.ir_select.filter(|_| long_sel.is_none());
         if let Some(line) = sel.and_then(|s| s.report(&part, &ir)) {
             log::info!("{line}");

@@ -1285,11 +1285,14 @@ pub fn verify(r: &Region) -> Result<(), String> {
     Ok(())
 }
 
-/// `r`, which tc is about to write: a lowered function, or a copy that the back end rewrote. An
-/// invariant that doesn't hold is a fault in tc and stops it, in every build.
+/// `r`, a copy of a function that the back end rewrote. An invariant that doesn't hold is a fault
+/// in tc and stops it, in every build. (A function as it was lowered: tc's tcir.rs try_ir.)
 pub fn verified(r: Region) -> Region {
     if let Err(why) = verify(&r) {
-        panic!("tc IR: the function at {:#x} is wrong: {why}", r.pc);
+        panic!(
+            "tc IR: a copy of the function at {:#x} is wrong: {why}",
+            r.pc
+        );
     }
     r
 }

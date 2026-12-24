@@ -923,6 +923,19 @@ pub(super) fn untested(i: &iced_x86::Instruction, dos: bool) -> Option<&'static 
 /// In a crate with IR functions translated without --target wasm: a build for a browser stops.
 const NOT_FOR_WASM: &str = "#[cfg(target_arch = \"wasm32\")]\ncompile_error!(\"this crate's LLVM IR wasn't translated for a browser: translate it with tc --target wasm\");";
 
+/// While it lives, tc works on the function at this entry: a panic names it. An overflow's own
+/// message has only the place in tc.
+pub(super) struct At(pub &'static str, pub u32);
+
+impl Drop for At {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let At(what, pc) = self;
+            eprintln!("tc IR: stopped {what} the function at {pc:#x}");
+        }
+    }
+}
+
 impl CodeGen<'_> {
     /// Lower `f` whole, or say why not.
     pub(super) fn try_ir(
@@ -931,6 +944,7 @@ impl CodeGen<'_> {
         part: &Partition,
         blocks: &HashMap<u32, Block>,
     ) -> std::result::Result<ir::Region, (&'static str, Option<(u32, Mnemonic)>)> {
+        let _at = At("lowering", f.entry);
         let siblings = chunk_siblings(f.entry, part);
         if func::is_hooked(f.entry) {
             return Err(("hooked", None));
@@ -1132,7 +1146,16 @@ impl CodeGen<'_> {
             return Err(("fallback", at.map(|i| (i.ip32(), i.mnemonic()))));
         }
         llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
-        let r = ir::verified(r);
+        #[cfg(test)]
+        if self.break_ir.contains(&f.entry) {
+            r.blocks[0].ops.pop();
+        }
+        if let Err(why) = ir::verify(&r) {
+            if self.wrong.borrow_mut().insert(f.entry) {
+                log::error!("tc IR: the function at {:#x} is wrong: {why}", f.entry);
+            }
+            return Err(("verify", None));
+        }
         // Every barrier head got its barrier (a head that isn't the start of one of the IR's
         // blocks would have none): else the function stays Rust.
         let barred: HashSet<u32> = r
@@ -1159,6 +1182,22 @@ impl CodeGen<'_> {
             return Err(("interpreter exit", Some((at, m))));
         }
         Ok(r)
+    }
+
+    /// tc's error if a lowered function broke an invariant of the IR (`ir::verify`). That is a
+    /// fault in tc, never a reason to leave the function to Rust mode; each was logged with what
+    /// is wrong. After the last function, so that all of them are named.
+    pub(super) fn stop_if_wrong(&self) -> Result<()> {
+        let wrong = self.wrong.borrow();
+        if !wrong.is_empty() {
+            let list: Vec<String> = wrong.iter().map(|pc| format!("{pc:x}")).collect();
+            anyhow::bail!(
+                "tc IR: {} functions break an invariant of the IR: {}",
+                list.len(),
+                list.join(" ")
+            );
+        }
+        Ok(())
     }
 
     /// Every mnemonic the front end refuses in `f` (distinct, sorted; tc's coverage report).
@@ -1614,6 +1653,7 @@ pub(crate) fn modules<'a>(
 ) -> impl Iterator<Item = (String, String)> + 'a {
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     regions.iter().flat_map(move |r| {
+        let _at = At("writing", r.pc);
         let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, &plan);
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
         let wasm = plan.registers.map(|_| {
