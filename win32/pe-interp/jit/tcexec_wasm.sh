@@ -78,6 +78,8 @@ if [[ -z $driver_only && -z $keep_dump ]]; then
 fi
 [[ -f $runner && -d $dump ]] || { echo "tcexec_wasm: no $runner or $dump"; exit 2; }
 
+"$node" "$here/tcexec_wasm.mjs" --runner "$runner" --self-test platform ||
+    { echo "tcexec_wasm: FAIL, the driver's self-test"; exit 1; }
 rm -f "$logs"/shard-*
 seq 0 $((jobs - 1)) | xargs -P "$jobs" -I{} bash -c \
     "'$node' '$here/tcexec_wasm.mjs' --runner '$runner' --dump '$dump' --lld '$bin/rust-lld' --shard {}/$jobs \

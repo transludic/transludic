@@ -16,11 +16,11 @@
 // - "platform_<name>": one of the differences listed in PLATFORM below, each with its issue: what
 //   the runtime itself computes differently on wasm than on x86-64, in Rust mode as in IR mode
 //   (the math library behind fsin, which of two NaNs a multiply keeps). A run counts as one only
-//   if it stepped one of that entry's instructions, its end differs from the build host's
-//   interpreter's in nothing but x87 or memory values of that entry's shape, and its end is the
-//   runner's own interpreter's from the same start. Each is printed with its issue and the
-//   listed instructions the run stepped; any other difference fails, whatever the runner's
-//   interpreter makes of it.
+//   if it stepped one of that entry's instructions and none of the runner's list (OPS) that the
+//   entry doesn't name, its end differs from the build host's interpreter's in nothing but x87
+//   or memory values of that entry's shape, and its end is the runner's own interpreter's from
+//   the same start. Each is printed with its issue and the listed instructions the run stepped;
+//   any other difference fails, whatever the runner's interpreter makes of it.
 // - "skipped_beyond": the run started with nonzero bytes above the guest memory a record holds
 //   (its first MiB, all that the other tests use). Natively the guest's allocation covers all
 //   32 bits of addresses: tests put strings at its top for pointers that wrap, where a wasm
@@ -30,9 +30,12 @@
 //
 //   node tcexec_wasm.mjs --runner <tcexec_wasm.wasm> --dump <dir> --lld <rust-lld>
 //        [--shard <i>/<n>] [--only <text in the load's directory name>] [--out <results.jsonl>]
+//   node tcexec_wasm.mjs --runner <tcexec_wasm.wasm> --self-test platform
+//        PLATFORM's rules on made-up ends (tcexec_wasm.sh runs it before the cases)
 //
 // Exit status 0: every recorded run passed and every load with runs was linked; 1: not so;
 // 2: usage or a broken set-up. tcexec_wasm.sh runs the whole thing.
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -48,7 +51,7 @@ for (let a = process.argv.slice(2); a.length; ) {
   if (!k.startsWith('--') || !a.length) usage(`argument ${k}`);
   opts[k.slice(2)] = a.shift();
 }
-for (const k of ['runner', 'dump', 'lld']) if (!opts[k]) usage(`--${k} is required`);
+for (const k of opts['self-test'] ? ['runner'] : ['runner', 'dump', 'lld']) if (!opts[k]) usage(`--${k} is required`);
 const [shard, shards] = (opts.shard ?? '0/1').split('/').map(Number);
 if (!(shards >= 1 && shard >= 0 && shard < shards)) usage(`--shard ${opts.shard}`);
 
@@ -320,7 +323,9 @@ const PLATFORM = [
     // either. The x87 has its own rule (the QNaN before the SNaN, else the larger significand:
     // SDM vol. 1 table 4-7), which neither build follows by design. In the corpus
     // (tc_balanced_x87_scale, 14 runs) the wasm run under V8 on x86-64 ends as the x87 of an
-    // i9-13900H does and the build host's interpreter doesn't; the issue has the rows.
+    // i9-13900H does and the build host's interpreter doesn't; the issue has the rows. It is
+    // closed as not a bug (a NaN's bits aren't a result a program is owed), so this entry is an
+    // allowance that stays.
     name: 'fscale_nan',
     issue: ISSUE_FSCALE_NAN,
     what: 'which NaN fscale keeps when st(0) and st(1) are both NaNs',
@@ -329,12 +334,13 @@ const PLATFORM = [
   },
   {
     // The runtime takes these from the platform's math library: glibc's on the build host,
-    // Rust's own port for wasm32. Neither is the x87's 64-bit-mantissa result. The corpus's
-    // largest difference is 8 units in the last place, after a loop; twice that is allowed.
+    // Rust's own port for wasm32. Neither is the x87's 64-bit-mantissa result. Finite values of
+    // one sign at most 16 units in the last place apart: the corpus's largest difference is 8,
+    // after a loop.
     name: 'libm',
     issue: ISSUE_LIBM,
-    what: 'the last bits of fsin, fcos, fsincos, fptan or f2xm1',
-    ops: ['fsin', 'fcos', 'fsincos', 'fptan', 'f2xm1'],
+    what: 'the last bits of fsin, fcos, fsincos, fptan, fpatan or f2xm1',
+    ops: ['fsin', 'fcos', 'fsincos', 'fptan', 'fpatan', 'f2xm1'],
     slot: (g, w) => {
       const [a, b] = [g.readBigInt64LE(0), w.readBigInt64LE(0)];
       const apart = a > b ? a - b : b - a;
@@ -369,12 +375,68 @@ function slots(got, want, mask) {
 }
 
 /// The PLATFORM entry a run's difference is, or undefined: `ops` is what the runner's
-/// interpreter stepped for the same run (tcx_ops).
+/// interpreter stepped for the same run (tcx_ops). The entry names every listed instruction
+/// the run stepped: with one it doesn't name, nothing says which made the difference.
 function platformOf(got, want, mask, ops) {
   const d = slots(got, want, mask);
-  if (d.other.length || !d.slots.length) return undefined;
-  const p = PLATFORM.find((e) => e.ops.some((o) => stepped(ops).includes(o)) && d.slots.every(([, a, b]) => e.slot(a, b)));
+  const did = stepped(ops);
+  if (d.other.length || !d.slots.length || !did.length) return undefined;
+  const p = PLATFORM.find((e) => did.every((o) => e.ops.includes(o)) && d.slots.every(([, a, b]) => e.slot(a, b)));
   return p && { entry: p, why: d.slots.map(([where, a, b]) => `${where}: ${hex(a)} want ${hex(b)}`) };
+}
+
+/// PLATFORM's rules on made-up ends: what counts as a listed difference, and what must fail.
+function selfTest() {
+  const bit = (...names) => names.reduce((v, o) => v | (1 << OPS.indexOf(o)), 0);
+  const ST = OUT.find(([n]) => n === 'st')[1];
+  const [DATA, STACK] = ['data window', 'stack window'].map((w) => OUT.find(([n]) => n === w)[1]);
+  const FLAGS = OUT.find(([n]) => n === 'flags')[1];
+  // An end with the doubles `v` (as bits) at the offsets `at`.
+  const end = (vals) => {
+    const b = Buffer.alloc(OUT_LEN);
+    for (const [at, v] of vals) b.writeBigUInt64LE(v, at);
+    return b;
+  };
+  const kind = (got, want, ops, mask = 0xffffffff) => platformOf(end(got), end(want), mask, ops)?.entry.name;
+  const one = 0x3ff0000000000000n;
+  const [snan, qnan] = [0x7ff0000000000123n, 0xfff8123456789abcn];
+  // The math library's last bits: finite, one sign, at most 16 units apart, in x87 registers
+  // and the windows' 8-byte slots.
+  assert.equal(kind([[ST, one + 1n]], [[ST, one]], bit('fsin')), 'libm');
+  assert.equal(kind([[ST + 48, one]], [[ST + 48, one + 16n]], bit('fcos', 'fptan', 'fpatan', 'f2xm1', 'fsincos')), 'libm');
+  assert.equal(kind([[DATA + 256, one + 8n], [STACK + 8, one]], [[DATA + 256, one], [STACK + 8, one + 1n]], bit('fsin')), 'libm');
+  assert.equal(kind([[ST, one]], [[ST, one + 17n]], bit('fsin')), undefined);
+  assert.equal(kind([[ST, 0n]], [[ST, 1n << 63n]], bit('fsin')), undefined);
+  assert.equal(kind([[ST, 0x7fefffffffffffffn]], [[ST, 0x7ff0000000000000n]], bit('fsin')), undefined);
+  assert.equal(kind([[ST, snan]], [[ST, snan | (1n << 51n)]], bit('fsin')), undefined);
+  // Which of two NaNs fscale keeps: NaNs on both sides, whatever their bits.
+  assert.equal(kind([[ST + 48, snan | (1n << 51n)]], [[ST + 48, qnan]], bit('fscale')), 'fscale_nan');
+  assert.equal(kind([[ST + 48, one]], [[ST + 48, one + 1n]], bit('fscale')), undefined);
+  assert.equal(kind([[ST + 48, qnan]], [[ST + 48, 0x7ff0000000000000n]], bit('fscale')), undefined);
+  // The run stepped a listed instruction the entry doesn't name, or none at all: no entry.
+  assert.equal(kind([[ST, one + 1n]], [[ST, one]], 0), undefined);
+  assert.equal(kind([[ST, one + 1n]], [[ST, one]], bit('fsin', 'fyl2x')), undefined);
+  assert.equal(kind([[ST, one + 1n]], [[ST, one]], bit('fsin', 'fscale')), undefined);
+  assert.equal(kind([[ST, snan]], [[ST, qnan]], bit('fscale', 'fsin')), undefined);
+  for (const o of ['fyl2x', 'fyl2xp1', 'fprem', 'fprem1']) assert.equal(kind([[ST, one + 1n]], [[ST, one]], bit(o)), undefined, o);
+  // Anything else that differs fails the run: a register, a compared flag, a value that isn't
+  // an 8-byte slot of its own (here the low half of one and the stack window's last 4 bytes).
+  const eax = OUT.find(([n]) => n === 'eax..ebp')[1];
+  assert.equal(kind([[ST, one + 1n], [eax, 1n]], [[ST, one]], bit('fsin')), undefined);
+  assert.equal(kind([[ST, one + 1n], [FLAGS, 1n]], [[ST, one]], bit('fsin'), 1), undefined);
+  assert.equal(kind([[ST, one + 1n], [FLAGS, 1n]], [[ST, one]], bit('fsin'), 0x8c4), 'libm');
+  assert.equal(kind([[DATA + 4, one + 1n]], [[DATA + 4, one]], bit('fsin')), undefined);
+  assert.equal(kind([[STACK + 0x1f8, one + 1n]], [[STACK + 0x1f8, one]], bit('fsin')), 'libm');
+  assert.equal(kind([[STACK + 0x1fc, one + (1n << 32n)]], [[STACK + 0x1fc, one]], bit('fsin')), undefined);
+  // Equal ends are no platform difference either (the caller passes them).
+  assert.equal(kind([[ST, one]], [[ST, one]], bit('fsin')), undefined);
+  // Every entry has its issue, and names only instructions the runner reports.
+  for (const e of PLATFORM) assert.ok(e.issue > 0 && e.ops.every((o) => OPS.includes(o)), e.name);
+  console.log('tcexec_wasm.mjs: self-test ok');
+}
+if (opts['self-test']) {
+  selfTest();
+  process.exit(0);
 }
 
 /// One recorded run in `m` (an instance): { skip: why } for a run a wasm guest can't have, else
