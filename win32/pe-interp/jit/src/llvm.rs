@@ -5333,6 +5333,8 @@ fn emit_with<'a>(
                 incoming.remove(&r.blocks.len()).unwrap_or_default(),
             );
         }
+        // Those of the module's other functions too: a plan given up below must not lose them.
+        *decls = lx.decls;
         // Like Rust mode's fpu_stack_underflow marker, an unmapped
         // operand invalidates the plan for the entire function.
         // Every internal branch must agree with the shared plan, including
@@ -5360,7 +5362,6 @@ fn emit_with<'a>(
                 },
             );
         }
-        *decls = lx.decls;
         late = lx.late;
         for (k, v) in lx.incoming {
             incoming.entry(k).or_default().extend(v);

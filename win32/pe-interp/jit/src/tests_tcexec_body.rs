@@ -712,6 +712,52 @@ fn x87_double_result() {
     }
 }
 
+/// The plan of a leaf that reads its caller's ST(0) is given up while the caller's module is
+/// written: the other calls' declarations stay.
+#[test]
+fn x87_leaf_without_its_plan() {
+    let _serial = crate::tests_exec::serial();
+    let caller = b(|a| {
+        a.fld(qword_ptr(esi))?;
+        a.call(at(1) as u64)?;
+        a.call(at(2) as u64)?;
+        a.call(at(2) as u64)?;
+        a.fstp(qword_ptr(esi + 16))?;
+        a.ret()
+    });
+    let other = b(|a| {
+        a.inc(eax)?;
+        a.call(at(3) as u64)?;
+        a.ret()
+    });
+    let leaf = b(|a| {
+        a.fld(st0)?;
+        a.fmulp(st1, st0)?;
+        a.ret()
+    });
+    let last = b(|a| {
+        a.dec(edx)?;
+        a.ret()
+    });
+    let depths = HashMap::from([(at(2), [(at(2), 0)].into())]);
+    let funs = vec![caller, other, leaf, last];
+    if let Some(mut l) = link_with(
+        "body_leaf_plan",
+        funs,
+        vec![],
+        &depths,
+        llvm::BodyFacts::default(),
+        None,
+    ) {
+        assert!(
+            l.text[0].contains(&format!("@tl_{:x}(", at(2))),
+            "{}",
+            l.text[0]
+        );
+        l.run(DONE, |ctx| ctx.memory.write::<f64>(ctx.cpu.regs.esi, -1.5));
+    }
+}
+
 #[test]
 fn wasm_chunk_tail_call() {
     use crate::{
