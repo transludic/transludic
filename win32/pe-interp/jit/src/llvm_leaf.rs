@@ -61,6 +61,43 @@ pub(super) fn inline_return(r: &Region) -> bool {
     eligible(r) || integer_leaf(r)
 }
 
+/// Why no caller may inline `r`, a function without calls (`inline_return`): its first op
+/// that isn't allowed, else its size. For tc's refused.tsv.
+pub(super) fn refusal(r: &Region) -> Option<&'static str> {
+    if inline_return(r) {
+        return None;
+    }
+    if r.split {
+        return Some("split function");
+    }
+    for op in r.blocks.iter().flat_map(|b| &b.ops) {
+        return Some(match op {
+            _ if scalar(op) => continue,
+            Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.poll.is_none() => {
+                continue;
+            }
+            Op::Br(Target::Block(_)) | Op::BrIf(_, Target::Block(_)) => "loop that polls",
+            Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) => match x.kind {
+                EXIT_RET => continue,
+                EXIT_JUMP | EXIT_NEXT => "jump out of the function",
+                EXIT_TRAP => "trap",
+                _ => "other exit",
+            },
+            Op::Spin(_) => "loop that may wait",
+            Op::DivError { .. } | Op::Div { .. } => "division",
+            Op::RepStr { .. } => "rep movs or stos",
+            Op::LoadState(_) | Op::StoreState(..) => "state read or written",
+            _ if op.is_helper() => "runtime helper",
+            _ => "vector or other op",
+        });
+    }
+    Some(if return_body(r, false) {
+        "too large"
+    } else {
+        "no return"
+    })
+}
+
 fn return_body(r: &Region, integer: bool) -> bool {
     let allowed = if integer { integer_op } else { scalar };
     let mut returns = false;

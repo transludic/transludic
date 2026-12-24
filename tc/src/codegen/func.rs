@@ -49,6 +49,9 @@ use super::structure;
 use super::{CodeGen, get_reg, long_mode};
 use crate::{Block, BlockType, Instr};
 
+#[path = "refused.rs"]
+pub(super) mod refused;
+
 pub struct Func {
     pub entry: u32,
     pub blocks: BTreeSet<u32>,

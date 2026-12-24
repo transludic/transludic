@@ -176,6 +176,12 @@ mod tests_tcexec_ranges;
 #[cfg(test)]
 mod tests_tcexec_rebind;
 #[cfg(test)]
+mod tests_tcexec_refused;
+#[cfg(test)]
+mod tests_tcexec_refused_cases;
+#[cfg(test)]
+mod tests_tcexec_refused_cpu;
+#[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]
 mod tests_tcexec_repflags;
