@@ -259,6 +259,9 @@ pub struct Translated {
     pub consts: usize,
     /// Samplers used (bit per sampler `s<N>`).
     pub samplers: u16,
+    /// Inline `def cN` constants (register, raw IEEE-754 bits), overlaid on the uniform array
+    /// when relative addressing (`c[a0 + N]` / `c[aL + N]`) reads it.
+    pub defs: Vec<(u16, [u32; 4])>,
 }
 
 fn mask_str(mask: u8) -> String {
@@ -304,11 +307,22 @@ struct Gen<'a> {
     /// texm3x2/texm3x3: the rows' dot products so far (pad instructions).
     texm_row: usize,
     texm_regs: [u16; 3],
+    /// Monotonic counter for unique loop/rep/aL-save variable names.
+    counter: usize,
+    /// Stack of open `loop` variable ids for save/restore of `aL` across nested loops.
+    loop_ids: Vec<usize>,
     warnings: Vec<String>,
     indent: usize,
 }
 
 impl Gen<'_> {
+    fn int_const(&self, n: u16) -> String {
+        if self.defis.iter().any(|d| d.0 == n) {
+            format!("vi_d{n}")
+        } else {
+            format!("{}[{n}]", self.int_bool().0)
+        }
+    }
     fn ps1(&self) -> bool {
         self.stage == Stage::Pixel && self.ver < 0x0200
     }
@@ -836,26 +850,29 @@ impl Gen<'_> {
             }
             op::ELSE => ("} else {".into(), -1, 1),
             op::ENDIF | op::ENDREP => ("}".into(), -1, 0),
-            op::ENDLOOP => ("} }".into(), -1, 0),
+            op::ENDLOOP => {
+                // Restore enclosing loop's aL (Wine: dlls/d3d9/tests/visual.c nested_loop_test).
+                let id = self.loop_ids.pop().unwrap_or(0);
+                (format!("}} aL = aL_prev{id}; }}"), -1, 0)
+            }
             op::REP => {
-                let n = i.src[0].reg.num;
+                let c = self.int_const(i.src[0].reg.num);
+                self.counter = self.counter.saturating_add(1);
+                let k = self.counter;
                 (
-                    format!(
-                        "for (int rep{0} = 0; rep{0} < {vi}[{n}].x; rep{0}++) {{",
-                        self.indent,
-                        vi = self.int_bool().0
-                    ),
+                    format!("for (int rep{k} = 0; rep{k} < {c}.x; rep{k}++) {{"),
                     0,
                     1,
                 )
             }
             op::LOOP => {
-                let n = i.src[1].reg.num;
+                let c = self.int_const(i.src[1].reg.num);
+                self.counter = self.counter.saturating_add(1);
+                let k = self.counter;
+                self.loop_ids.push(k);
                 (
                     format!(
-                        "{{ aL = {vi}[{n}].y; for (int lp{0} = 0; lp{0} < {vi}[{n}].x; lp{0}++, aL += {vi}[{n}].z) {{",
-                        self.indent,
-                        vi = self.int_bool().0
+                        "{{ int aL_prev{k} = aL; aL = {c}.y; for (int lp{k} = 0; lp{k} < {c}.x; lp{k}++, aL += {c}.z) {{"
                     ),
                     0,
                     1,
@@ -984,6 +1001,8 @@ fn new_gen(sh: &Shader, vs_key: VsKey, ps_key: PsKey) -> Gen<'_> {
         samplers: 0,
         texm_row: 0,
         texm_regs: [0; 3],
+        counter: 0,
+        loop_ids: Vec::new(),
         warnings: Vec::new(),
         indent: 1,
     };
@@ -1197,6 +1216,7 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
         inputs,
         consts,
         samplers: 0,
+        defs: g.defs,
     })
 }
 
@@ -1278,6 +1298,7 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
         inputs: Vec::new(),
         consts,
         samplers,
+        defs: g.defs,
     })
 }
 

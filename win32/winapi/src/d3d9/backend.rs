@@ -280,6 +280,8 @@ struct Prog {
     vs_inputs: Vec<(u8, u8, u8)>,
     vs_consts: usize,
     ps_consts: usize,
+    vs_defs: Vec<(u16, [u32; 4])>,
+    ps_defs: Vec<(u16, [u32; 4])>,
     /// Samplers the pixel half reads (bit per stage).
     samplers: u16,
 }
@@ -303,6 +305,9 @@ pub struct Backend {
     vbufs: Vec<Buffer>,
     ibuf: Buffer,
     samplers: Vec<Sampler>,
+    /// 1x1 (0, 0, 0, 255) dummy textures for unbound 2D, Cube, and 3D samplers
+    /// (Wine: dlls/d3d9/tests/visual.c:16973-17001).
+    dummies: [Texture; 3],
     /// Attribute arrays enabled now.
     enabled: u32,
     /// Attribute arrays stepping once per instance now (vertex attrib divisor 1, set_divisors).
@@ -465,6 +470,65 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
         for _ in 0..20 {
             samplers.push(gl.create_sampler()?);
         }
+        let px = [0u8, 0, 0, 255];
+        let mut make_dummy = |target: u32| -> Result<Texture, String> {
+            let t = gl.create_texture()?;
+            gl.active_texture(TEXTURE0 + UPLOAD_UNIT);
+            gl.bind_texture(target, Some(t));
+            gl.tex_parameter_i32(target, TEXTURE_MIN_FILTER, NEAREST as i32);
+            gl.tex_parameter_i32(target, TEXTURE_MAG_FILTER, NEAREST as i32);
+            if target == TEXTURE_3D {
+                gl.tex_storage_3d(target, 1, format::GL_RGBA8, 1, 1, 1);
+                gl.tex_sub_image_3d(
+                    target,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    1,
+                    1,
+                    RGBA,
+                    UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&px)),
+                );
+            } else if target == TEXTURE_CUBE_MAP {
+                gl.tex_storage_2d(target, 1, format::GL_RGBA8, 1, 1);
+                for f in 0..6u32 {
+                    gl.tex_sub_image_2d(
+                        TEXTURE_CUBE_MAP_POSITIVE_X + f,
+                        0,
+                        0,
+                        0,
+                        1,
+                        1,
+                        RGBA,
+                        UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&px)),
+                    );
+                }
+            } else {
+                gl.tex_storage_2d(target, 1, format::GL_RGBA8, 1, 1);
+                gl.tex_sub_image_2d(
+                    target,
+                    0,
+                    0,
+                    0,
+                    1,
+                    1,
+                    RGBA,
+                    UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&px)),
+                );
+            }
+            gl.bind_texture(target, None);
+            Ok(t)
+        };
+        let dummies = [
+            make_dummy(TEXTURE_2D)?,
+            make_dummy(TEXTURE_CUBE_MAP)?,
+            make_dummy(TEXTURE_3D)?,
+        ];
         log::info!("d3d9: GL backend ready, window {w}x{h}");
         Ok(Backend {
             thread,
@@ -479,6 +543,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             vbufs,
             ibuf,
             samplers,
+            dummies,
             enabled: 0,
             divisors: 0,
             constants: 0,
@@ -1670,7 +1735,7 @@ impl Backend {
         if self.programs.contains_key(&key) {
             return Some(key);
         }
-        let (vs_src, attribs, vs_inputs, vs_consts) = match vs {
+        let (vs_src, attribs, vs_inputs, vs_consts, vs_defs) = match vs {
             VsHalf::Ffp(k) => (
                 ffp::vertex(&k),
                 ffp::ATTRIB_NAMES
@@ -1679,6 +1744,7 @@ impl Backend {
                     .collect::<Vec<_>>(),
                 Vec::new(),
                 0,
+                Vec::new(),
             ),
             VsHalf::Shader(obj, k) => {
                 let blob = &st.objects.get(&obj)?.blob;
@@ -1693,16 +1759,16 @@ impl Backend {
                     .iter()
                     .map(|&(r, _, _)| (format!("vs_in{r}"), r as u32))
                     .collect();
-                (t.glsl, attribs, t.inputs, t.consts)
+                (t.glsl, attribs, t.inputs, t.consts, t.defs)
             }
         };
-        let (fs_src, ps_consts, samplers) = match ps {
+        let (fs_src, ps_consts, ps_defs, samplers) = match ps {
             PsHalf::Ffp(k) => {
                 let mut samplers = 0;
                 for i in 0..k.count as usize {
                     samplers |= 1 << i;
                 }
-                (ffp::fragment(&k), 0, samplers)
+                (ffp::fragment(&k), 0, Vec::new(), samplers)
             }
             PsHalf::Shader(obj, k) => {
                 let blob = &st.objects.get(&obj)?.blob;
@@ -1712,7 +1778,7 @@ impl Backend {
                 let t = glsl::pixel(&sh, k)
                     .map_err(|e| log::error!("d3d9: pixel shader {obj:#x}: {e}"))
                     .ok()?;
-                (t.glsl, t.consts, t.samplers)
+                (t.glsl, t.consts, t.defs, t.samplers)
             }
         };
         let (vs_src, fs_src) = if Self::flat(ps) {
@@ -1741,6 +1807,8 @@ impl Backend {
                 vs_inputs,
                 vs_consts,
                 ps_consts,
+                vs_defs,
+                ps_defs,
                 samplers,
             },
         );
@@ -1793,7 +1861,13 @@ impl Backend {
                     }
                     match want {
                         Some((target, tex)) => gl.bind_texture(target, Some(tex)),
-                        None => gl.bind_texture(TEXTURE_2D, None),
+                        None => {
+                            gl.bind_texture(TEXTURE_2D, Some(self.dummies[0]));
+                            gl.bind_texture(TEXTURE_CUBE_MAP, Some(self.dummies[1]));
+                            gl.bind_texture(TEXTURE_3D, Some(self.dummies[2]));
+                            gl.bind_sampler(i as u32, None);
+                            cache.sampler_bound &= !(1 << i);
+                        }
                     }
                     cache.bound[i] = Some(want);
                 }
@@ -2963,11 +3037,19 @@ impl Backend {
                 }
             }
             VsHalf::Shader(..) => {
-                let c: Vec<u32> = st.vs_const_f[..vs_consts.min(st.vs_const_f.len())]
+                let mut c: Vec<u32> = st.vs_const_f[..vs_consts.min(st.vs_const_f.len())]
                     .iter()
                     .flatten()
                     .map(|v| v.to_bits())
                     .collect();
+                if let Some(p) = self.programs.get(&key) {
+                    for &(idx, bits) in &p.vs_defs {
+                        let base = (idx as usize).saturating_mul(4);
+                        if let Some(dst) = c.get_mut(base..base.saturating_add(4)) {
+                            dst.copy_from_slice(&bits);
+                        }
+                    }
+                }
                 self.set(key, "vc", 3, &c);
                 let ci: Vec<u32> = st.vs_const_i.iter().flatten().map(|&v| v as u32).collect();
                 self.set(key, "vi", 7, &ci);
@@ -2989,11 +3071,19 @@ impl Backend {
                 self.set(key, "u_tssconst", 3, &fw(&tc));
             }
             PsHalf::Shader(..) => {
-                let c: Vec<u32> = st.ps_const_f[..ps_consts.min(st.ps_const_f.len())]
+                let mut c: Vec<u32> = st.ps_const_f[..ps_consts.min(st.ps_const_f.len())]
                     .iter()
                     .flatten()
                     .map(|v| v.to_bits())
                     .collect();
+                if let Some(p) = self.programs.get(&key) {
+                    for &(idx, bits) in &p.ps_defs {
+                        let base = (idx as usize).saturating_mul(4);
+                        if let Some(dst) = c.get_mut(base..base.saturating_add(4)) {
+                            dst.copy_from_slice(&bits);
+                        }
+                    }
+                }
                 self.set(key, "pc", 3, &c);
                 let ci: Vec<u32> = st.ps_const_i.iter().flatten().map(|&v| v as u32).collect();
                 // The pixel stage's own names (glsl.rs Gen::int_bool; issue 1055).

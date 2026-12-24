@@ -100,6 +100,8 @@ struct Module {
     links: [u16; wgsl::LINKS],
     /// Translated vertex shaders: their input registers.
     inputs: Vec<(u8, u8, u8)>,
+    /// Inline `def cN` constants for relative addressing.
+    defs: Vec<(u16, [u32; 4])>,
 }
 
 /// A vertex attribute as the pipeline sees it: (location, slot, WebGPU format, offset).
@@ -1297,6 +1299,7 @@ impl Gpu {
                         outputs: 0,
                         links: t.links,
                         inputs: t.inputs,
+                        defs: t.defs,
                     },
                 )
             }
@@ -1322,6 +1325,7 @@ impl Gpu {
                         outputs: t.outputs,
                         links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
+                        defs: t.defs,
                     },
                 )
             }
@@ -1338,6 +1342,7 @@ impl Gpu {
                         outputs: 0,
                         links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
+                        defs: Vec::new(),
                     },
                 )
             }
@@ -1357,6 +1362,7 @@ impl Gpu {
                         outputs: 1,
                         links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
+                        defs: Vec::new(),
                     },
                 )
             }
@@ -2531,6 +2537,13 @@ impl Gpu {
                 for (k, c) in st.vs_const_f[..n].iter().enumerate() {
                     b[l.c as usize + k] = c.map(f32::to_bits);
                 }
+                if let Some(m) = self.modules.get(&key) {
+                    for &(idx, bits) in &m.defs {
+                        if let Some(slot) = b.get_mut((l.c as usize).saturating_add(idx as usize)) {
+                            *slot = bits;
+                        }
+                    }
+                }
                 if let Some(i) = l.ints {
                     for (k, c) in st.vs_const_i.iter().take(16).enumerate() {
                         b[i as usize + k] = c.map(|v| v as u32);
@@ -2687,6 +2700,13 @@ impl Gpu {
                 let n = (l.consts as usize).min(st.ps_const_f.len());
                 for (k, c) in st.ps_const_f[..n].iter().enumerate() {
                     b[l.c as usize + k] = c.map(f32::to_bits);
+                }
+                if let Some(m) = self.modules.get(&key) {
+                    for &(idx, bits) in &m.defs {
+                        if let Some(slot) = b.get_mut((l.c as usize).saturating_add(idx as usize)) {
+                            *slot = bits;
+                        }
+                    }
                 }
                 if let Some(i) = l.ints {
                     for (k, c) in st.ps_const_i.iter().take(16).enumerate() {
