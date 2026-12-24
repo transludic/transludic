@@ -1087,7 +1087,7 @@ fn idiom_sweep(sweep: &str, dropped: bool) -> HashMap<&'static str, (usize, Vec<
             e.1.push(rest.to_string());
         } else {
             // "heads <n> barriers <m> forks [..] text .."
-            let heads = rest.split_whitespace().nth(1).and_then(|n| n.parse().ok());
+            let heads = rest.split_whitespace().nth(1).and_then(|n| n.parse::<usize>().ok());
             e.0 += heads.unwrap_or_else(|| panic!("{line}"));
         }
     }

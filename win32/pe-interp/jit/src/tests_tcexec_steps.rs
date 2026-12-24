@@ -201,7 +201,7 @@ fn build(name: &str, cases: &[Case]) -> Option<Built> {
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
     let mut modules: Vec<String> = regions
         .iter()
-        .map(|r| llvm::module_tc_linked(r, &by_pc, &resolve, false, &plan).0)
+        .map(|r| llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0)
         .collect();
     let mut support = stubs(&BTreeSet::new());
     for r in &regions {
@@ -533,7 +533,7 @@ fn tc_steps_in_an_x87_loop() {
             a.neg(eax)?;
             a.set_label(&mut skip)?;
             a.fsub(qword_ptr(esi + 0x38))?;
-            a.fxch()?;
+            a.fxch(st0, st1)?;
             a.dec(ecx)?;
             a.jnz(again)?;
             a.fstp(qword_ptr(esi + 0x70))?;
@@ -748,7 +748,7 @@ fn check_forms(name: &str, cases: &[(&'static str, bool, fn(u64) -> Asm)]) {
     for (case, _, body) in cases {
         let at = CODE;
         for (_, is) in blocks_of(&assemble(&body(0), at, case), at, &[]) {
-            assert_eq!(only_stepped(&is), [], "{case}");
+            assert!(only_stepped(&is).is_empty(), "{case}");
         }
     }
     let cases: Vec<Case> = (cases.iter())
