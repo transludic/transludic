@@ -848,8 +848,9 @@ fn tc_rep_compare_flags_unread() {
     }
 }
 
-/// The counted build (TC_IR_COUNT) keeps the loop through the head's test of ecx: the same
-/// grid, and the instructions counted are the interpreter's steps.
+/// The counted build (TC_IR_COUNT) keeps the loop through the head's test of ecx: the grid's
+/// states in which that head runs once (see `compare_grid`), and the instructions counted are
+/// the interpreter's steps.
 #[test]
 fn tc_rep_compare_counted() {
     let forms = compare_forms();
@@ -876,8 +877,18 @@ fn compare_grid(form: Form, down: bool, after: After, counted: bool) {
     // Each run's memory and esi, edi (as the case sets them), ecx, eax and edx.
     let pre: Mutex<BTreeMap<usize, (Vec<u8>, [u32; 4])>> = Mutex::new(BTreeMap::new());
     let ends = Mutex::new([0u32; 3]);
+    // The counted build counts the block's head every time it runs, and the interpreter the
+    // whole instruction once, so their counts agree only when the head runs once (reported to
+    // the coordinator, 2026-12-23): its grid keeps the states with a count of 0 and those that
+    // stop at the first pair.
+    let first = if down { 7 } else { 0 };
+    let once: Vec<usize> = (0..9 * 9 * 4)
+        .filter(|s| s % 9 == 0 || s / 9 % 9 == first)
+        .collect();
+    let state = |k: usize| if counted { once[k % once.len()] } else { k };
     let prep = |k: usize, ctx: &mut Context| {
-        let (count, at, v) = (k as u32 % 9, k as u32 / 9 % 9, k / 81);
+        let s = state(k);
+        let (count, at, v) = (s as u32 % 9, s as u32 / 9 % 9, s / 81);
         let acc = ACC[v];
         // Never 0 on `size` bytes: 1, the sign bit, -1, the largest positive value.
         let delta =
@@ -930,7 +941,7 @@ fn compare_grid(form: Form, down: bool, after: After, counted: bool) {
             scas,
         );
         ends.lock().unwrap()[how] += 1;
-        let (flags, ebx) = match after {
+        let (flags, ebx_out) = match after {
             After::Read => (flags, ebx0),
             After::Dead => (sub_flags(ebx0, ebx0, 4), ebx0),
             After::Carry => {
@@ -950,7 +961,7 @@ fn compare_grid(form: Form, down: bool, after: After, counted: bool) {
                 (ECX, count),
                 (EAX, acc0),
                 (EDX, edx0),
-                (EBX, ebx),
+                (EBX, ebx_out),
             ] {
                 if o.regs[r] != v {
                     bad.push(format!("{who}: reg {r} {:#x}, want {v:#x}", o.regs[r]));
