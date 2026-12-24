@@ -11,7 +11,7 @@
 //! And the other fixed point of the convention: the call depth just below the state pointer
 //! (exit_kind::DEPTH_OFF).
 
-use runtime::exit_kind::{self, DEPTH_OFF, pack, unpack};
+use runtime::exit_kind::{self, DEPTH_OFF, pack};
 use runtime::{CPU, Context, Memory};
 
 use crate::tests_tcexec_fns::{CODE, DONE, SPAN, STACK, blocks_of, init, load, stubs};
@@ -24,6 +24,12 @@ fn region(ctx: &mut Context, pc: u32, code: &[u8]) -> ir::Region {
     let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
     let f = front::tcfn::form(pc, &refs).unwrap();
     front::tcfn::lower(&f).0
+}
+
+/// The state pointer compiled code is given: `cpu`'s address, derived from the whole Context
+/// (the depth is read below it), as the runtime's own `cpu_ptr`.
+fn state(ctx: &mut Context) -> *mut u8 {
+    unsafe { (ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) }
 }
 
 /// The function `code` at CODE, compiled; None without the tools.
@@ -86,7 +92,7 @@ fn tc_exit_kinds_raw() {
         ctx.cpu.regs.esp = STACK;
         ctx.memory.write::<u32>(STACK, DONE);
         let mem = ctx.memory.base_ptr();
-        let cpu = std::ptr::addr_of_mut!(ctx.cpu).cast();
+        let cpu = state(&mut ctx);
         let got = unsafe { m.fns[0](cpu, mem, entry) };
         assert_eq!(got, want, "{name}: kind {} pc {:#x}", got >> 32, got as u32);
     }
@@ -147,7 +153,7 @@ fn tc_call_depth_is_just_below_the_state() {
         ctx.depth = depth;
         unsafe { *m.limit = limit };
         let mem = ctx.memory.base_ptr();
-        let cpu = std::ptr::addr_of_mut!(ctx.cpu).cast();
+        let cpu = state(&mut ctx);
         let got = unsafe { m.fns[0](cpu, mem, CODE) };
         let what = format!("depth {depth}, bound {limit}: {got:#x}");
         assert_eq!(ctx.depth, depth, "{what}");
@@ -155,7 +161,8 @@ fn tc_call_depth_is_just_below_the_state() {
             assert_eq!(got, u64::from(DONE), "{what}");
             assert_eq!(ctx.cpu.regs.eax, 10, "{what}");
         } else {
-            assert_eq!(unpack(got).1, LEAF, "{what}");
+            // As a return to somewhere else than after the call: the caller's caller unwinds.
+            assert_eq!(got, pack(ir::EXIT_UNWIND, LEAF), "{what}");
             assert_eq!(ctx.cpu.regs.eax, 1, "{what}");
             assert_eq!(ctx.cpu.regs.esp, STACK - 4, "{what}");
             assert_eq!(ctx.memory.read::<u32>(STACK - 4), CODE + 5, "{what}");

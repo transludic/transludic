@@ -607,7 +607,7 @@ pub unsafe extern "C-unwind" fn tcir_trap(st: *mut u8, at: u32) -> u64 {
         TrapGo::Jump(t) => (EXIT_JUMP, t),
         TrapGo::Ret(t) => (EXIT_RET, t),
     };
-    (kind as u64) << 32 | pc as u64
+    crate::exit_kind::pack(kind, pc)
 }
 
 /// xchg with memory under TC_ATOMICS: an atomic swap of guest memory's `size` (1, 2 or 4)

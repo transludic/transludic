@@ -1035,7 +1035,7 @@ pub(crate) fn check_target(
                 let got = unsafe { *m.spins };
                 assert_eq!(got, n, "{}, run {k}: tcir_spin calls", f.name);
             }
-            let (kind, pc) = ((x >> 32) as u32, x as u32);
+            let (kind, pc) = runtime::exit_kind::unpack(x);
             let pc = match kind {
                 ir::EXIT_RET => pc,
                 ir::EXIT_NEXT | ir::EXIT_JUMP if f.leaves => {
@@ -10348,9 +10348,9 @@ fn tc_linked_primary() {
     callee.split = true;
     assert!(emit(&callee).contains("call i32 @tcc_1200("));
     let mut support = stubs(&BTreeSet::new());
-    support += r#"define i64 @t_1200(ptr %st, ptr %mem, i32 %pc) {
-  %dp = getelementptr i8, ptr %st, i64 -4
-  %d = load i32, ptr %dp
+    support += "define i64 @t_1200(ptr %st, ptr %mem, i32 %pc) {\n";
+    support += &llvm::depth_slot("%dp");
+    support += r#"  %d = load i32, ptr %dp
   store i32 %d, ptr %st
   %fp = getelementptr i8, ptr %st, i64 52
   %flags = load i32, ptr %fp
@@ -11847,10 +11847,9 @@ fn tc_inline_callback_wrapper() {
     // the dispatched target, with the same limit as translated calls.
     let dispatch = stubs(&Default::default())
         .replace("define i32 @tcir_dispatch(", "define i32 @cb_interpret(")
-        + r#"
+        + &r#"
 define i32 @tcir_dispatch(ptr %st, i32 %e) {
-  %p = getelementptr i8, ptr %st, i64 -4
-  %depth = load i32, ptr %p
+DEPTH_SLOT  %depth = load i32, ptr %p
   store i32 %depth, ptr @tcx_spins
   %limit = load i32, ptr @tcx_limit
   %blocked = icmp uge i32 %depth, %limit
@@ -11861,7 +11860,8 @@ run:
   %pc = call i32 @cb_interpret(ptr %st, i32 %e)
   ret i32 %pc
 }
-"#;
+"#
+        .replace("DEPTH_SLOT", &llvm::depth_slot("%p"));
     let Some(m) = load(&ll, &dispatch, "tc_inline_callback_wrapper", &[CODE]) else {
         return;
     };

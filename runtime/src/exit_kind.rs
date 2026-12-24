@@ -67,6 +67,10 @@ pub const EXIT_CHUNK: u32 = 14;
 /// be) and the low half is `!pc`. So "returned where I expected, registers kept" is again one
 /// compare with a constant, a sign-extended 32-bit one for addresses below 0x8000_0000.
 /// `pack` and `unpack` do the complement.
+///
+/// Before anything produces it: one consumer takes a result's low half without testing the
+/// kind, the `leaf` path of the jit's `call_primary` (llvm_leaf.rs, a call of an inlined
+/// return-only body). Either such bodies never return EXIT_KEPT, or that path decodes it.
 pub const EXIT_KEPT: u32 = u32::MAX;
 
 /// Every kind, with its name.

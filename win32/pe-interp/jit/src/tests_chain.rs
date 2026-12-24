@@ -1585,6 +1585,7 @@ fn chain_retire_and_flush() {
     let mut ctx = context(&p);
     install(&ctx, &p);
     let mut go = |j: &mut Jit| {
+        assert!(j.links.is_some(), "chaining is off");
         for _ in 0..1000 {
             enter(&mut ctx, 3);
             let g = runtime::code_epoch::get();
