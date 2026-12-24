@@ -26,12 +26,14 @@ mod llvm;
 mod memory;
 pub mod stubreport;
 /// llvm.rs is the JIT's file and calls its test crate's check of each written module
-/// (jit/src/tests_tcgeneric.rs `written`: no x86-only text in the generic variant) under
+/// (jit/src/tests_tcgeneric.rs `written`: no x86-only text in the generic variant; `wasm_loads`:
+/// the text for wasm differs only in its shared words' loads) under
 /// `cfg(test)`. That check runs in the JIT's tests; tc's own tests compile the same line and
 /// need the name.
 #[cfg(test)]
 mod tests_tcgeneric {
     pub(crate) fn written(_native: bool, _ll: &str) {}
+    pub(crate) fn wasm_loads(_ll: &str, _wasm: &str) {}
 }
 pub use codegen::func::x87_test_plan;
 pub use codegen::{REGISTER_CALLS, RUSTFMT, SSE32, TARGET, Target};

@@ -697,8 +697,9 @@ impl Formed {
             .get(b.to.wrapping_sub(1))
             .filter(|_| b.to > b.from);
         let mut v = Vec::new();
-        // The flags the ways out read (`need`).
-        let mut out = 0;
+        // The flags the ways out read: TRACKED where one leaves the region (`add(None)`), and
+        // what `need` says where a call, table jump or return does.
+        let (mut out, mut need) = (0, 0);
         let mut add = |s: Option<usize>, polls: bool| match s {
             Some(s) => v.push((s, polls)),
             None => out = TRACKED,
@@ -714,7 +715,7 @@ impl Formed {
                 add(self.block_of(t, b.frame), is_back(t, l.ip32()));
             }
             (End::Call | End::CallInd, Some(l)) if self.tc => {
-                out |= self.need(b.end, l);
+                need |= self.need(b.end, l);
                 if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
                     v.push((s, false));
                 }
@@ -739,7 +740,7 @@ impl Formed {
                 add(self.block_of(l.next_ip32(), b.frame), false);
             }
             (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&l.ip32()) => {
-                out |= self.need(b.end, l);
+                need |= self.need(b.end, l);
                 for &t in &self.jumps[&l.ip32()] {
                     if let Some(s) = self.block_of(t, 0) {
                         v.push((s, is_back(t, l.ip32())));
@@ -750,7 +751,7 @@ impl Formed {
                 // A mismatched return address (or a declined Op::Ext) leaves; out of the
                 // function itself, a return reads what its callers do (`need`).
                 if b.frame == 0 {
-                    out |= self.need(b.end, l);
+                    need |= self.need(b.end, l);
                 } else {
                     add(None, false);
                 }
@@ -760,7 +761,7 @@ impl Formed {
             }
             _ => add(None, false),
         }
-        (v, out)
+        (v, out | need)
     }
 
     /// The callee's block of a direct call at frame `frame`, if the region runs it inline.
