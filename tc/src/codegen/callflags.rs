@@ -31,7 +31,7 @@ use super::tcir_facts::facts::{self, Facts};
 use super::tcir_facts::{RULE, Told};
 use super::tcir_steps::Kind;
 use crate::{Block, Instr};
-use iced_x86::{FlowControl, Mnemonic, RflagsBits};
+use iced_x86::{FlowControl, Mnemonic, Register, RflagsBits};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The lowered functions with flags that cross a call.
@@ -366,8 +366,86 @@ impl<'a> Reads<'a> {
     }
 }
 
+/// `ir/flag-reads.txt`: every call after which some code reads the flags the call returns, also
+/// after direct calls and in functions that stay in Rust mode (which drops the flags at every
+/// call of a Windows program). An upper bound: some of it is data taken for code. `lowered`: the
+/// functions in IR mode; `stops`: those with an instruction that stops the program.
+pub(super) fn list(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    lowered: &dyn Fn(&u32) -> bool,
+    stops: &BTreeSet<u32>,
+) -> String {
+    let reads = Reads::new(part, blocks, &|_| true);
+    let mut rows = BTreeSet::new();
+    for f in &part.funcs {
+        let own = reads.after(f.entry);
+        let mode = if lowered(&f.entry) { "ir" } else { "rust" };
+        let stop = if stops.contains(&f.entry) {
+            "stops"
+        } else {
+            "-"
+        };
+        for code in f.blocks.iter().filter_map(|b| reads.code(*b)) {
+            reads.walk(code, &mut |i, callee, then| {
+                let bits = then.read | then.pass & own;
+                if bits == 0 {
+                    return;
+                }
+                let (kind, target, kept) = match callee {
+                    Callee::Code(t) => {
+                        let pass = reads.entry.get(&t).copied().unwrap_or_default().pass;
+                        ("direct", format!("{t:x}"), joined(bits & pass, "+"))
+                    }
+                    Callee::Open => {
+                        let builtin =
+                            || match func::resolve_call(blocks, func::near_target(&i.iced)?) {
+                                CallTarget::Builtin(name) => Some(name),
+                                CallTarget::Code(_) => None,
+                            };
+                        match i.hint.as_deref().or_else(builtin) {
+                            Some(name) => ("windows", name.replace(' ', "_"), String::new()),
+                            None if i.iced.memory_index() != Register::None => {
+                                ("table", String::new(), String::new())
+                            }
+                            None => ("pointer", String::new(), String::new()),
+                        }
+                    }
+                };
+                let or = |s: String| if s.is_empty() { "-".to_string() } else { s };
+                let reader = if then.read != 0 { "here" } else { "caller" };
+                rows.insert((
+                    f.entry,
+                    i.ip.to_addr(),
+                    format!(
+                        "{kind} {} {} {} {reader} {mode} {stop} {}",
+                        or(target),
+                        joined(bits, "+"),
+                        or(kept),
+                        i.iced
+                    ),
+                ));
+            });
+        }
+    }
+    let mut t = String::from(
+        "# function address kind target flags kept reader mode stops instruction (calls after \
+         which flags are read; `table`: through a pointer picked by an index register; `kept`: \
+         those of the flags a direct callee may leave as they were before the call, the others it \
+         always writes; `caller`: only the function's own callers read them)\n",
+    );
+    for (f, at, row) in rows {
+        t.push_str(&format!("{f:x} {at:x} {row}\n"));
+    }
+    t
+}
+
 /// "the flags CF ZF are".
 fn names(bits: u32) -> String {
+    format!("the flags {} are", joined(bits, " "))
+}
+
+fn joined(bits: u32, sep: &str) -> String {
     let all = [
         (RflagsBits::CF, "CF"),
         (RflagsBits::PF, "PF"),
@@ -376,7 +454,7 @@ fn names(bits: u32) -> String {
         (RflagsBits::OF, "OF"),
     ];
     let set = all.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n);
-    format!("the flags {} are", set.collect::<Vec<_>>().join(" "))
+    set.collect::<Vec<_>>().join(sep)
 }
 
 /// The functions with an instruction that writes the direction flag.
