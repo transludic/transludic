@@ -79,6 +79,53 @@ pub fn LdrLoadDll(
     }
 }
 
+/// NtQuerySection: queries SectionBasicInformation (0) or SectionImageInformation (1) on a
+/// file-mapping section handle.
+// Wine: dlls/ntdll/unix/virtual.c NtQuerySection
+#[win32_derive::dllexport]
+pub fn NtQuerySection(
+    ctx: &mut Context,
+    handle: HANDLE,
+    info_class: u32,
+    info: u32,
+    len: u32,
+    ret_len: u32,
+) -> u32 {
+    crate::kernel32::nt_query_section(ctx, handle, info_class, info, len, ret_len)
+}
+
+/// NtMapViewOfSection: maps a view of a section into the current process.
+// Wine: dlls/ntdll/unix/virtual.c NtMapViewOfSection
+#[allow(clippy::too_many_arguments)]
+#[win32_derive::dllexport]
+pub fn NtMapViewOfSection(
+    ctx: &mut Context,
+    section: HANDLE,
+    process: HANDLE,
+    base_addr: u32,
+    zero_bits: u32,
+    commit_size: u32,
+    offset: u32,
+    view_size: u32,
+    inherit: u32,
+    alloc_type: u32,
+    protect: u32,
+) -> u32 {
+    crate::kernel32::nt_map_view_of_section(
+        ctx,
+        section,
+        process,
+        base_addr,
+        zero_bits,
+        commit_size,
+        offset,
+        view_size,
+        inherit,
+        alloc_type,
+        protect,
+    )
+}
+
 /// NtQueueApcThread: `func(arg1, arg2, arg3)` queued to the thread, run in its next alertable
 /// wait as QueueUserAPC's (whose single argument is the one-argument case of this). A handle
 /// that is no thread is STATUS_INVALID_HANDLE, a thread that has ended STATUS_UNSUCCESSFUL (with

@@ -1686,6 +1686,356 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     shared_release(base)
 }
 
+fn read_u16_le(d: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        d.get(at..at.checked_add(2)?)?.try_into().ok()?,
+    ))
+}
+
+fn read_u32_le(d: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        d.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+struct PeSectionInfo {
+    entry_rva: u32,
+    image_base: u32,
+    size_of_image: u32,
+    stack_reserve: u32,
+    stack_commit: u32,
+    subsystem: u32,
+    minor_subsys: u16,
+    major_subsys: u16,
+    major_os: u16,
+    minor_os: u16,
+    characteristics: u16,
+    dll_characteristics: u16,
+    machine: u16,
+    contains_code: u8,
+    image_flags: u8,
+    loader_flags: u32,
+    checksum: u32,
+}
+
+fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
+    if data.get(..2)? != b"MZ" {
+        return None;
+    }
+    let nt = read_u32_le(data, 0x3c)? as usize;
+    if data.get(nt..nt.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    let fh = nt.checked_add(4)?;
+    let machine = read_u16_le(data, fh)?;
+    let nsec = read_u16_le(data, fh.checked_add(2)?)? as usize;
+    let opt_size = read_u16_le(data, fh.checked_add(16)?)? as usize;
+    let characteristics = read_u16_le(data, fh.checked_add(18)?)?;
+    let oh = fh.checked_add(20)?;
+    let magic = read_u16_le(data, oh)?;
+    let is_pe64 = match magic {
+        0x10b => false,
+        0x20b => true,
+        _ => return None,
+    };
+    let size_of_code = read_u32_le(data, oh.checked_add(4)?)?;
+    let entry_rva = read_u32_le(data, oh.checked_add(16)?)?;
+    let image_base = if is_pe64 {
+        read_u32_le(data, oh.checked_add(24)?)?
+    } else {
+        read_u32_le(data, oh.checked_add(28)?)?
+    };
+    let major_os = read_u16_le(data, oh.checked_add(40)?)?;
+    let minor_os = read_u16_le(data, oh.checked_add(42)?)?;
+    let major_subsys = read_u16_le(data, oh.checked_add(48)?)?;
+    let minor_subsys = read_u16_le(data, oh.checked_add(50)?)?;
+    let size_of_image = read_u32_le(data, oh.checked_add(56)?)?;
+    let checksum = read_u32_le(data, oh.checked_add(64)?)?;
+    let subsystem = u32::from(read_u16_le(data, oh.checked_add(68)?)?);
+    let dll_characteristics = read_u16_le(data, oh.checked_add(70)?)?;
+    let (stack_reserve, stack_commit, loader_flags) = if is_pe64 {
+        (
+            0x10_0000,
+            0x1_0000,
+            read_u32_le(data, oh.checked_add(104)?)?,
+        )
+    } else {
+        (
+            read_u32_le(data, oh.checked_add(72)?)?,
+            read_u32_le(data, oh.checked_add(76)?)?,
+            read_u32_le(data, oh.checked_add(88)?)?,
+        )
+    };
+    let mut has_code = size_of_code != 0;
+    let sec_start = oh.checked_add(opt_size)?;
+    for i in 0..nsec {
+        let Some(sh) = sec_start.checked_add(i.checked_mul(40)?) else {
+            break;
+        };
+        if let Some(sc) = read_u32_le(data, sh.checked_add(36)?)
+            && sc & 0x20 != 0
+        {
+            has_code = true;
+        }
+    }
+    // ImageDynamicallyRelocated (bit 2 = 0x04) when IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE (0x40).
+    let image_flags = if dll_characteristics & 0x40 != 0 {
+        0x04
+    } else {
+        0
+    };
+    Some(PeSectionInfo {
+        entry_rva,
+        image_base,
+        size_of_image,
+        stack_reserve,
+        stack_commit,
+        subsystem,
+        minor_subsys,
+        major_subsys,
+        major_os,
+        minor_os,
+        characteristics,
+        dll_characteristics,
+        machine,
+        contains_code: u8::from(has_code),
+        image_flags,
+        loader_flags,
+        checksum,
+    })
+}
+
+fn read_mapping_file_bytes(file_h: HANDLE) -> Option<Vec<u8>> {
+    let mut k = lock();
+    let Object::File(file) = k.objects.get_mut(file_h)? else {
+        return None;
+    };
+    let pos = file.stream_position().unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut data = Vec::new();
+    let _ = file.read_to_end(&mut data);
+    let _ = file.seek(SeekFrom::Start(pos));
+    Some(data)
+}
+
+/// NtQuerySection helper backed by kernel32's FileMapping objects.
+// Wine: dlls/ntdll/unix/virtual.c NtQuerySection, virtual_fill_image_information
+pub(crate) fn nt_query_section(
+    ctx: &mut Context,
+    handle: HANDLE,
+    info_class: u32,
+    ptr: u32,
+    len: u32,
+    ret_len: u32,
+) -> u32 {
+    const STATUS_SUCCESS: u32 = 0;
+    const STATUS_INVALID_INFO_CLASS: u32 = 0xc000_0003;
+    const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
+    const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+    const STATUS_SECTION_NOT_IMAGE: u32 = 0xc000_0049;
+
+    match info_class {
+        0 => {
+            // SectionBasicInformation (16 bytes on 32-bit)
+            if len < 16 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if ptr == 0 {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let (attrs, size): (u32, u64) = {
+                let k = lock();
+                let Some(Object::FileMapping(m)) = k.objects.get(handle) else {
+                    return STATUS_INVALID_HANDLE;
+                };
+                let attrs = if m.image {
+                    0x0100_0000 // SEC_IMAGE
+                } else if m.memory.is_some() {
+                    0x0800_0000 // SEC_COMMIT
+                } else {
+                    0x0080_0000 // SEC_FILE
+                };
+                (attrs, m.size)
+            };
+            let mut buf = [0u8; 16];
+            buf[4..8].copy_from_slice(&attrs.to_le_bytes());
+            buf[8..16].copy_from_slice(&size.to_le_bytes());
+            if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if ret_len != 0 {
+                let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &16u32.to_le_bytes());
+            }
+            STATUS_SUCCESS
+        }
+        1 => {
+            // SectionImageInformation (48 bytes on 32-bit)
+            if len < 48 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if ptr == 0 {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let (image, file_h) = {
+                let k = lock();
+                let Some(Object::FileMapping(m)) = k.objects.get(handle) else {
+                    return STATUS_INVALID_HANDLE;
+                };
+                (m.image, m.file)
+            };
+            if !image {
+                return STATUS_SECTION_NOT_IMAGE;
+            }
+            let Some(data) = read_mapping_file_bytes(file_h) else {
+                return STATUS_INVALID_HANDLE;
+            };
+            let Some(pe) = parse_pe_section_info(&data) else {
+                return STATUS_SECTION_NOT_IMAGE;
+            };
+            let transfer = pe.image_base.wrapping_add(pe.entry_rva);
+            let mut buf = [0u8; 48];
+            buf[0..4].copy_from_slice(&transfer.to_le_bytes());
+            // 4..8: ZeroBits = 0
+            buf[8..12].copy_from_slice(&pe.stack_reserve.to_le_bytes());
+            buf[12..16].copy_from_slice(&pe.stack_commit.to_le_bytes());
+            buf[16..20].copy_from_slice(&pe.subsystem.to_le_bytes());
+            buf[20..22].copy_from_slice(&pe.minor_subsys.to_le_bytes());
+            buf[22..24].copy_from_slice(&pe.major_subsys.to_le_bytes());
+            buf[24..26].copy_from_slice(&pe.major_os.to_le_bytes());
+            buf[26..28].copy_from_slice(&pe.minor_os.to_le_bytes());
+            buf[28..30].copy_from_slice(&pe.characteristics.to_le_bytes());
+            buf[30..32].copy_from_slice(&pe.dll_characteristics.to_le_bytes());
+            buf[32..34].copy_from_slice(&pe.machine.to_le_bytes());
+            buf[34] = pe.contains_code;
+            buf[35] = pe.image_flags;
+            buf[36..40].copy_from_slice(&pe.loader_flags.to_le_bytes());
+            buf[40..44].copy_from_slice(&pe.size_of_image.to_le_bytes());
+            buf[44..48].copy_from_slice(&pe.checksum.to_le_bytes());
+            if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if ret_len != 0 {
+                let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &48u32.to_le_bytes());
+            }
+            STATUS_SUCCESS
+        }
+        _ => STATUS_INVALID_INFO_CLASS,
+    }
+}
+
+/// NtMapViewOfSection helper backed by kernel32's FileMapping objects.
+// Wine: dlls/ntdll/unix/virtual.c NtMapViewOfSection
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn nt_map_view_of_section(
+    ctx: &mut Context,
+    section: HANDLE,
+    process: HANDLE,
+    base_addr_ptr: u32,
+    zero_bits: u32,
+    _commit_size: u32,
+    offset_ptr: u32,
+    view_size_ptr: u32,
+    _inherit: u32,
+    _alloc_type: u32,
+    protect: u32,
+) -> u32 {
+    const STATUS_SUCCESS: u32 = 0;
+    const STATUS_IMAGE_NOT_AT_BASE: u32 = 0x4000_0003;
+    const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+    const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+    const STATUS_INVALID_PAGE_PROTECTION: u32 = 0xc000_0045;
+    const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
+    const STATUS_NO_MEMORY: u32 = 0xc000_0017;
+
+    let proc_raw = process.to_raw();
+    if proc_raw != 0xffff_ffff && proc_raw != 0x7fff_ffff && !super::selfproc::is_open(proc_raw) {
+        return STATUS_INVALID_HANDLE;
+    }
+    if base_addr_ptr == 0 || view_size_ptr == 0 {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if zero_bits > 21 {
+        return STATUS_INVALID_PARAMETER_4;
+    }
+    let Some(size_bytes) = crate::guest::bytes(&ctx.memory, view_size_ptr, 4) else {
+        return STATUS_ACCESS_VIOLATION;
+    };
+    let req_size = u32::from_le_bytes([size_bytes[0], size_bytes[1], size_bytes[2], size_bytes[3]]);
+    let offset = if offset_ptr != 0 {
+        let Some(off_bytes) = crate::guest::bytes(&ctx.memory, offset_ptr, 8) else {
+            return STATUS_ACCESS_VIOLATION;
+        };
+        u64::from_le_bytes(off_bytes.try_into().unwrap_or([0; 8]))
+    } else {
+        0
+    };
+    let desired_access = match protect & 0xff {
+        0x01 => 0,    // PAGE_NOACCESS
+        0x02 => 0x04, // PAGE_READONLY -> FILE_MAP_READ
+        0x04 => 0x02, // PAGE_READWRITE -> FILE_MAP_WRITE
+        0x08 => 0x01, // PAGE_WRITECOPY -> FILE_MAP_COPY
+        0x10 => 0x20, // PAGE_EXECUTE -> FILE_MAP_EXECUTE
+        0x20 => 0x24, // PAGE_EXECUTE_READ
+        0x40 => 0x22, // PAGE_EXECUTE_READWRITE
+        0x80 => 0x21, // PAGE_EXECUTE_WRITECOPY
+        _ => return STATUS_INVALID_PAGE_PROTECTION,
+    };
+
+    let (is_image, file_h, map_size) = {
+        let k = lock();
+        let Some(Object::FileMapping(m)) = k.objects.get(section) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        (m.image, m.file, m.size)
+    };
+    let pe_info = if is_image {
+        read_mapping_file_bytes(file_h).and_then(|d| parse_pe_section_info(&d))
+    } else {
+        None
+    };
+
+    let prev_err = super::last_error();
+    let addr = MapViewOfFile(
+        ctx,
+        section,
+        desired_access,
+        (offset >> 32) as u32,
+        offset as u32,
+        req_size,
+    );
+    let err = super::last_error();
+    set_last_error(prev_err);
+    if addr == 0 {
+        return match err {
+            6 => STATUS_INVALID_HANDLE,
+            5 => 0xc000_0022, // STATUS_ACCESS_DENIED
+            _ => STATUS_NO_MEMORY,
+        };
+    }
+
+    let mapped_len = if let Some(ref pe) = pe_info {
+        runtime::round_to_page(pe.size_of_image.max(1))
+    } else if req_size != 0 {
+        runtime::round_to_page(req_size)
+    } else {
+        runtime::round_to_page(map_size.saturating_sub(offset).min(u32::MAX as u64) as u32)
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, base_addr_ptr, &addr.to_le_bytes())
+        || !crate::guest::write_bytes(&mut ctx.memory, view_size_ptr, &mapped_len.to_le_bytes())
+    {
+        UnmapViewOfFile(ctx, addr);
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if let Some(pe) = pe_info
+        && pe.dll_characteristics & 0x40 == 0
+        && addr != pe.image_base
+    {
+        return STATUS_IMAGE_NOT_AT_BASE;
+    }
+    STATUS_SUCCESS
+}
+
 /// The CRT's _endthreadex in a DLL-loaded thread: the library isn't unloaded.
 #[win32_derive::dllexport]
 pub fn FreeLibraryAndExitThread(ctx: &mut Context, hLibModule: u32, dwExitCode: u32) {

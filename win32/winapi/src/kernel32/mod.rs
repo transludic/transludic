@@ -326,6 +326,8 @@ mod tests_module_ldr;
 #[cfg(test)]
 mod tests_mui;
 #[cfg(test)]
+mod tests_nt_section;
+#[cfg(test)]
 mod tests_oem;
 #[cfg(test)]
 mod tests_profile_wine;
