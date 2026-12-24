@@ -13,6 +13,8 @@ mod chop;
 pub(super) use chop::Chop;
 #[path = "llvm_x87_fill.rs"]
 mod fill;
+#[path = "llvm_x87_remainder.rs"]
+mod remainder;
 #[path = "llvm_x87_inputs.rs"]
 mod reuse;
 #[path = "llvm_x87_sums.rs"]
@@ -351,7 +353,7 @@ pub(super) fn scaled_updates(ops: &[Op], bi: usize) -> bool {
 // Butterfly updates store both differences and sums. A separate
 // quieting multiply for each store doubles the number of multiplies.
 // Select only the lowering, preserving every intervening memory access.
-pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
+pub(super) fn paired_outputs(ops: &[Op], bi: usize, butterfly: bool) -> bool {
     if !ops
         .iter()
         .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi))
@@ -373,7 +375,7 @@ pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
         }
     }
     if differences != 0 || sums < 3 {
-        return sums >= 2 && differences >= 2;
+        return butterfly && sums >= 2 && differences >= 2;
     }
     // A second common shape is a row of destination += x * y.
     // The final ADDSD already quiets the result. Keep both loads of
@@ -393,8 +395,13 @@ pub(super) fn paired_outputs(ops: &[Op], bi: usize) -> bool {
         else {
             return false;
         };
-        if !ranges::displacement(ops, add)
-            .is_some_and(|a| Some(a) == ranges::displacement(ops, store))
+        // A register-indexed accumulator can have distinct SSA names
+        // for the two evaluations of the same effective address.
+        let indexed = matches!((&ops[add as usize], &ops[store as usize]),
+            (Op::Bin(Bin::Add, a, b), Op::Bin(Bin::Add, c, d)) if a == c && b == d);
+        if !indexed
+            && !ranges::displacement(ops, add)
+                .is_some_and(|a| Some(a) == ranges::displacement(ops, store))
         {
             return false;
         }
@@ -1024,6 +1031,8 @@ pub(super) struct Fixed {
     pub transfer_call: bool,
     /// Local slots are costly across repeated recursive calls.
     recursive: bool,
+    /// Every direct self call starts with TOP at its checked entry value.
+    pub(super) balanced_self: bool,
     pub(super) tops: Vec<i32>,
     pub(super) extrema: Vec<Option<predicate::Extremum>>,
     pub(super) nested_dot: Option<usize>,
@@ -1037,6 +1046,11 @@ pub(super) struct Fixed {
 }
 
 impl Fixed {
+    /// Taken BrIf edges handled by resume_windows leave this fixed copy.
+    pub(super) fn resumes(&self, from: usize, to: B) -> bool {
+        self.resume.get(from).is_some_and(|v| v.contains(&to))
+    }
+
     // Only ordinary edges and call continuations may enter other blocks.
     pub(super) fn plain_edges(&self, r: &Region) -> bool {
         self.resume.is_empty()
@@ -1090,7 +1104,7 @@ impl Fixed {
         !self.extrema.is_empty() || self.nested_dot.is_some()
     }
 
-    pub(super) fn guard(&self, aligned_leaf: bool) -> String {
+    pub(super) fn guard(&self, aligned_leaf: bool, native_sse: bool) -> String {
         if self.serial_only() || aligned_leaf {
             let kind = if aligned_leaf {
                 "aligned"
@@ -1099,8 +1113,20 @@ impl Fixed {
             } else {
                 "ext"
             };
+            // A native private leaf may join two dword stores at an
+            // eight-byte guest alignment. Check the host base once too.
+            let ready = if aligned_leaf && native_sse {
+                "%aligned_host = ptrtoint ptr %mem to i64
+  %aligned_bits = and i64 %aligned_host, 7
+  %aligned_base = icmp eq i64 %aligned_bits, 0
+  %aligned_ready = and i1 %aligned_empty, %aligned_base
+  %valid_top = and i1 %aligned_serial, %aligned_ready"
+                    .to_owned()
+            } else {
+                format!("%valid_top = and i1 %{kind}_serial, %{kind}_empty")
+            };
             return format!(
-                "%{kind}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %{kind}_serial = icmp eq i8 %{kind}_parallel, 0\n  %{kind}_empty = icmp eq i32 %top, 8\n  %valid_top = and i1 %{kind}_serial, %{kind}_empty"
+                "%{kind}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %{kind}_serial = icmp eq i8 %{kind}_parallel, 0\n  %{kind}_empty = icmp eq i32 %top, 8\n  {ready}"
             );
         }
         if !self.relative() {
@@ -1340,23 +1366,26 @@ fn fixed_barrier(op: &Op, prefixes: &BTreeMap<usize, DividePrefix>, bi: usize) -
 /// counter and yield. Permit it as a barrier only if no branch can get
 /// back to the x87 work or reach a call from this point.
 fn integer_spin_suffix(r: &Region, i: usize) -> bool {
-    r.blocks[i..].iter().flat_map(|b| &b.ops).all(|op| match op {
-        Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
-            e.to as usize >= i && e.poll.is_none()
-        }
-        Op::Br(Target::Out(_))
-        | Op::BrIf(_, Target::Out(_))
-        | Op::Param(_)
-        | Op::Const(_)
-        | Op::Bin(..)
-        | Op::Eqz(_)
-        | Op::Popcnt(_)
-        | Op::Select(..)
-        | Op::Load { .. }
-        | Op::Store { .. }
-        | Op::Spin(false) => true,
-        _ => false,
-    })
+    r.blocks[i..]
+        .iter()
+        .flat_map(|b| &b.ops)
+        .all(|op| match op {
+            Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                e.to as usize >= i && e.poll.is_none()
+            }
+            Op::Br(Target::Out(_))
+            | Op::BrIf(_, Target::Out(_))
+            | Op::Param(_)
+            | Op::Const(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Select(..)
+            | Op::Load { .. }
+            | Op::Store { .. }
+            | Op::Spin(false) => true,
+            _ => false,
+        })
 }
 
 /// A leaf can extract the fractional part by subtracting its own
@@ -1431,6 +1460,7 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     let mut multiblock_loop = false;
     let mut compare_branch = false;
     let mut recursive = false;
+    let mut balanced_self = true;
     let (mut lower, mut upper) = (0, 8);
     let mut windows = 0;
     let mut comparisons = 0;
@@ -1468,7 +1498,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                 // as a window boundary so fixed_block flushes TOP first.
                 Op::LoadState(S_FCC | S_FTOP) => None,
                 Op::Spin(false)
-                    if j == 0 && !hints.is_empty() && r.blocks.len() <= 64
+                    if j == 0
+                        && !hints.is_empty()
+                        && r.blocks.len() <= 64
                         && integer_spin_suffix(r, i) =>
                 {
                     spin = true;
@@ -1516,6 +1548,11 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
             start = j + 1;
             match op {
                 Op::Call(c) => {
+                    // Use the depth *before* replacing it with the prediction
+                    // for the continuation. Only direct self calls qualify.
+                    if matches!(ops[c.exit.pc as usize], Op::Const(t) if t == r.pc) {
+                        balanced_self &= top == 0;
+                    }
                     let change = match ops[c.exit.pc as usize] {
                         Op::Const(pc) => hints.iter().find(|(p, _)| *p == pc),
                         _ => None,
@@ -1536,7 +1573,9 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
                         // continuation if this prediction was wrong.
                         if !hints.is_empty()
                             && let [body @ .., Op::Call(consume)] = next.ops.as_slice()
-                            && !body.iter().any(|op| barrier(op) || matches!(op, Op::X87(_)))
+                            && !body
+                                .iter()
+                                .any(|op| barrier(op) || matches!(op, Op::X87(_)))
                             && let Some(Op::Const(pc)) = body.get(consume.exit.pc as usize)
                             && hints.contains(&(*pc, 1))
                         {
@@ -1642,22 +1681,34 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
     // Repeated floating-point calls can lead into a long acyclic
     // computation. Bound the cold copy and require enough windows
     // to amortize the continuation checks.
+    // A single call can also follow a dense block of integer-to-float
+    // transforms. Keep this exception small and acyclic.
+    let transform = calls == 1
+        && windows >= 3
+        && r.blocks.len() <= 12
+        && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 1024
+        && r.blocks.iter().any(|b| Chop::transform(&b.ops));
     let dense_tail = !back_edge
         && !callback
         && !r.split
         && needs_control
-        && predicted >= 2
-        && calls <= 12
-        && windows >= (4 * calls).max(16)
-        && r.blocks.len() <= 128;
+        && (transform
+            || predicted >= 2
+                && calls <= 12
+                && windows >= (4 * calls).max(16)
+                && r.blocks.len() <= 128);
     // Several conversions in straight-line code can reuse the same
     // private frame. Bound the number of return checks and the cold copy.
     if spin && !forwarded_result {
         return None;
     }
     if forwarded_result
-        && (callback || r.blocks.len() > 64 || calls > 12 || predicted < 2
-            || windows < 2 || !needs_control)
+        && (callback
+            || r.blocks.len() > 64
+            || calls > 12
+            || predicted < 2
+            || windows < 2
+            || !needs_control)
     {
         return None;
     }
@@ -1726,6 +1777,13 @@ fn analyze(r: &Region, resume: Vec<Vec<B>>, hints: &[(u32, i32)]) -> Option<Fixe
         // Only arithmetic additionally needs the control-word check.
         transfer_call: calls > 0 && !needs_control,
         recursive,
+        balanced_self: recursive
+            && balanced_self
+            && !r.split
+            && resume.is_empty()
+            && hints.is_empty()
+            && divisors.is_empty()
+            && prefixes.is_empty(),
         comparison,
         directed,
         chop: None,
@@ -1917,6 +1975,8 @@ enum Slot {
     // In either directed copy, track finite values on a bounded binary grid.
     // Zero denotes a raw f32 which could still be infinite or NaN.
     Single(u8),
+    // A locally converted i32, preserved by x87 stack moves.
+    Integer,
     Dirty,
     // Either a converted integer or an SSE2 arithmetic result. FST can
     // use its bits directly until another operation replaces the slot.
@@ -1966,6 +2026,17 @@ fn paired_words(ops: &[Op]) -> Vec<(usize, V, V)> {
 }
 
 impl Stack {
+    fn integer(&self, src: FSrc) -> bool {
+        match src {
+            FSrc::I32(_) => true,
+            FSrc::St(k) => self
+                .slots
+                .get(&(self.delta + k as i32))
+                .is_some_and(|slot| slot.1 == Slot::Integer),
+            _ => false,
+        }
+    }
+
     fn single(&self, src: FSrc) -> Option<u8> {
         match src {
             FSrc::F32(_) => Some(0),
@@ -1996,7 +2067,9 @@ impl Stack {
     }
 
     fn moved(&self, k: u32) -> Slot {
-        if self.directed.is_some()
+        if self.integer(FSrc::St(k)) {
+            Slot::Integer
+        } else if self.directed.is_some()
             && let Some(n) = self.single(FSrc::St(k))
         {
             Slot::Single(n)
@@ -2075,9 +2148,26 @@ impl Lx<'_> {
         );
     }
 
+    fn conditional_resume(&mut self, cond: V, edge: &Edge) {
+        let (yes, no) = (self.fresh("resume"), self.fresh("case"));
+        let value = self.val(cond);
+        let _ = writeln!(
+            self.body,
+            "  %{no}c = icmp eq i32 {value}, 0\n  br i1 %{no}c, label %{no}, label %{yes}, !prof !5"
+        );
+        self.label(yes.clone());
+        self.resume_windows(edge, &yes);
+        self.label(no);
+    }
+
     /// Commit dirty slots before each branch, including side exits. In the
     /// relative case TOP may return to its entry value after earlier pushes.
-    pub(super) fn fixed_block(&mut self, plan: &Fixed, directed: Option<Precision>) {
+    pub(super) fn fixed_block(
+        &mut self,
+        plan: &Fixed,
+        directed: Option<Precision>,
+        suffix: Option<&remainder::Remainder>,
+    ) {
         let bi = self.bi;
         let source = self.ordinary_source().unwrap_or(bi);
         if let Some(k) = plan.divisors.get(&source) {
@@ -2096,6 +2186,9 @@ impl Lx<'_> {
             self.divisor_source = Some(division::Checked::Input(*k));
         }
         self.check_displacements();
+        if suffix.and_then(|s| s.local_cases(self, plan)).is_some() {
+            return;
+        }
         if let Some(prefix) = plan.divide_prefix.get(&source) {
             self.divide_start(prefix);
             self.fixed_ops(plan, directed, prefix.fault + 1);
@@ -2144,8 +2237,7 @@ impl Lx<'_> {
         // Retain the same paired SSE2 stores a balanced loop used
         // before its containing function gained a fixed stack.
         self.native_pairs = self.native_sse
-            && !plan.divide_prefix.is_empty()
-            && paired_outputs(&self.r.blocks[bi].ops, bi);
+            && paired_outputs(&self.r.blocks[bi].ops, bi, !plan.divide_prefix.is_empty());
         self.fixed_ops(plan, directed, 0);
         self.native_pairs = false;
     }
@@ -2268,6 +2360,16 @@ impl Lx<'_> {
                 None
             };
             let end = deferred.map_or(i, |(first, _)| first);
+            if directed == Some(Precision::Double)
+                && self.bi == plan.entry
+                && start == 0
+                && let Some(prefix) = sums::product_prefix(&ops[..end])
+            {
+                stack.sums = Some(Vec::new());
+                self.ops(0..prefix, Some(&mut stack));
+                stack.finish_sums(self);
+                start = prefix;
+            }
             self.ops(start..end, Some(&mut stack));
             let initial = top;
             top = stack.delta;
@@ -2279,20 +2381,9 @@ impl Lx<'_> {
                 self.copy_flags = Some(first as V);
                 self.call_tc(call, &name);
             } else if let Op::BrIf(cond, Target::Block(edge)) = op
-                && plan
-                    .resume
-                    .get(self.bi)
-                    .is_some_and(|v| v.contains(&edge.to))
+                && plan.resumes(self.bi, edge.to)
             {
-                let (yes, no) = (self.fresh("resume"), self.fresh("case"));
-                let value = self.val(*cond);
-                let _ = writeln!(
-                    self.body,
-                    "  %{no}c = icmp eq i32 {value}, 0\n  br i1 %{no}c, label %{no}, label %{yes}, !prof !5"
-                );
-                self.label(yes.clone());
-                self.resume_windows(edge, &yes);
-                self.label(no);
+                self.conditional_resume(*cond, edge);
             } else if let Op::BrIf(cond, target) = op
                 && let Some((bit, fcc, other)) = self.predicate(i, *cond, target)
             {
@@ -2508,7 +2599,7 @@ impl Lx<'_> {
             }
         }
         self.preserve_accesses = preserve;
-        self.native_pairs = self.native_sse && paired_outputs(ops, bi);
+        self.native_pairs = self.native_sse && paired_outputs(ops, bi, true);
         self.ops(0..branch, Some(&mut stack));
         self.native_pairs = false;
         self.preserve_accesses = false;
@@ -2655,6 +2746,9 @@ impl Lx<'_> {
         let narrow = if single { "try24" } else { "general" };
         let top = self.load_state(S_FTOP);
         let cw = self.load_state(S_FCW);
+        // RC=11 with PC=10 or 11 is a single mask test (0xe00). Include
+        // the stack check before entering the specialized path. The GEP
+        // does not assert bounds and no slot is accessed until room holds.
         let _ = writeln!(
             self.body,
             r#"  %dpf = load atomic i16, ptr @tcir_x87_pc_force monotonic, align 2
@@ -2668,10 +2762,15 @@ impl Lx<'_> {
   %adj = sub i32 {top}, {}
   %room = icmp ule i32 %adj, {}
   %use = and i1 %directed, %room
-  br i1 %use, label %precision, label %general
-precision:
   %idx = zext i32 {top} to i64
   %base = getelementptr double, ptr %vst, i64 %idx
+  %masked = and i32 %dcwf, 3584
+  %toward = icmp eq i32 %masked, 3584
+  %fullchop = and i1 %room, %toward
+  br i1 %fullchop, label %chop53, label %other_mode, !prof !5
+other_mode:
+  br i1 %use, label %precision, label %general
+precision:
   %pc = and i32 %mode, 768
   %wide = icmp uge i32 %pc, 512
   br i1 %wide, label %double, label %{narrow}"#,
@@ -2685,11 +2784,8 @@ precision:
             );
         }
         self.label("double".into());
-        // The control word is stable through this straight-line window.
-        // Choose the 53-bit rounding direction once so LLVM can remove
-        // mode-dependent work from every correction and integer conversion.
-        self.body
-            .push_str("  br i1 %ceil, label %ceil53, label %chop53\n");
+        // A wide directed mode that missed the chop guard can only round up.
+        self.body.push_str("  br label %ceil53\n");
         self.label("chop53".into());
         self.directed_copy(w, outputs, &top, Precision::DoubleChop);
         self.label("ceil53".into());
@@ -2738,8 +2834,12 @@ precision:
         self.fast_suffix = Some(suffix);
         self.fast = w.range.clone();
         if precision == Precision::DoubleChop
-            && w.upper == 8
-            && let Some(end) = sums::end(&self.r.blocks[self.bi].ops, w.range.clone())
+            && self.native_sse
+            && let Some(end) = self.scale_pair(w, &mut stack)
+        {
+            self.ops(end..w.range.end, Some(&mut stack));
+        } else if precision == Precision::DoubleChop
+            && let Some(end) = sums::end(&self.r.blocks[self.bi].ops, w.range.clone(), w.upper < 8)
         {
             stack.sums = Some(Vec::new());
             self.ops(w.range.start..end, Some(&mut stack));
@@ -2761,6 +2861,102 @@ precision:
         self.body.push_str("  ret void\n");
     }
 
+    // FLD ST(0) duplicates a common scale factor. Both FMULs read
+    // older stack entries, so each can use one lane of a packed
+    // residual. Stop before any conversion or guest store. No state
+    // has been committed if either lane needs the general path.
+    fn scale_pair(&mut self, w: &Window, st: &mut Stack) -> Option<usize> {
+        let ops = &self.r.blocks[self.bi].ops[w.range.clone()];
+        let prefix = ops
+            .iter()
+            .take_while(|op| matches!(op, Op::X87(X87::Xch(_))))
+            .count();
+        let [
+            Op::X87(X87::PushSt(0)),
+            Op::X87(X87::Arith(FOp::Mul, 0, FSrc::St(i))),
+            Op::X87(X87::Xch(1)),
+            Op::X87(X87::Arith(FOp::Mul, 0, FSrc::St(j))),
+            ..,
+        ] = ops[prefix..]
+        else {
+            return None;
+        };
+        // ST(0) and ST(1) refer to the exchange or one of its
+        // operands. A reference there could create a dependency.
+        if i < 2 || j < 2 || i == j {
+            return None;
+        }
+        let start = w.range.start + prefix;
+        self.ops(w.range.start..start, Some(st));
+        let scale = st.get(self, 0);
+        let a = st.get(self, i - 1);
+        let b = st.get(self, j - 1);
+        self.declare(
+            "declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)".into(),
+        );
+        self.declare("declare <2 x double> @llvm.fabs.v2f64(<2 x double>)".into());
+        self.declare(r#"define internal <2 x double> @tcir_residual_pair(<2 x double> %a, <2 x double> %b, <2 x double> %r) alwaysinline {
+; tc.residual.pair
+  %neg = fneg <2 x double> %r
+  %error = call <2 x double> @llvm.fma.v2f64(<2 x double> %a, <2 x double> %b, <2 x double> %neg)
+  ret <2 x double> %error
+}"#.into());
+        // As in directed_result, only zero products and those of 2^-959
+        // or more stay on this path: below that an inexact product's
+        // residual can lie under the subnormals, where the FMA gives
+        // zero (issue 2967). Chop subtracts one ULP from the encoding if
+        // the nonzero residual and the nearest product disagree in sign.
+        let _ = writeln!(
+            self.body,
+            r#"  %p0 = insertelement <2 x double> poison, double {scale}, i64 0
+  %p = shufflevector <2 x double> %p0, <2 x double> poison, <2 x i32> zeroinitializer
+  %q0 = insertelement <2 x double> poison, double {a}, i64 0
+  %q = insertelement <2 x double> %q0, double {b}, i64 1
+  %r = fmul <2 x double> %p, %q
+  %bits = bitcast <2 x double> %r to <2 x i64>
+  %abs = call <2 x double> @llvm.fabs.v2f64(<2 x double> %r)
+  %tiny = fcmp olt <2 x double> %abs, <double 0x0400000000000000, double 0x0400000000000000>
+  %finite = fcmp olt <2 x double> %abs, <double 0x7FF0000000000000, double 0x7FF0000000000000>
+  %nonzero = fcmp one <2 x double> %r, zeroinitializer
+  %bad = and <2 x i1> %tiny, %nonzero
+  %good = xor <2 x i1> %bad, <i1 true, i1 true>
+  %ok = and <2 x i1> %good, %finite
+  %mask = bitcast <2 x i1> %ok to i2
+  %all = icmp eq i2 %mask, -1
+  br i1 %all, label %vf, label %general, !prof !5"#
+        );
+        self.label("vf".into());
+        self.body.push_str(r#"  %err = call <2 x double> @tcir_residual_pair(<2 x double> %p, <2 x double> %q, <2 x double> %r)
+  %errbits = bitcast <2 x double> %err to <2 x i64>
+  %sgn = and <2 x i64> %bits, <i64 -9223372036854775808, i64 -9223372036854775808>
+  %delta = xor <2 x i64> %errbits, %sgn
+  %diff = bitcast <2 x i64> %delta to <2 x double>
+  %adjust = fcmp olt <2 x double> %diff, zeroinitializer
+  %step = sext <2 x i1> %adjust to <2 x i64>
+  %resbits = add <2 x i64> %bits, %step
+  %res = bitcast <2 x i64> %resbits to <2 x double>
+  %cut0 = extractelement <2 x double> %res, i32 0
+  %cut1 = extractelement <2 x double> %res, i32 1
+"#);
+        // After FXCH, the first product is in ST(1). Both physical
+        // slots remain observable after either or both are popped.
+        st.set(0, "%cut0".into());
+        st.push("%cut1".into(), Slot::Dirty);
+        Some(start + 4)
+    }
+
+    fn check_bounded_result(&mut self, me: &str) {
+        let good = self.fresh("finite");
+        let _ = writeln!(
+            self.body,
+            r#"  {me}bits = bitcast double {me}r to i64
+  {me}twice = shl i64 {me}bits, 1
+  {me}finite = icmp ult i64 {me}twice, -9007199254740992
+  br i1 {me}finite, label %{good}, label %general, !prof !5"#
+        );
+        self.label(good);
+    }
+
     /// PC=24 keeps the exponent range. A product of two 24-bit operands
     /// fits in 48 bits. A sum can round to a 24-bit boundary in f64, in
     /// which case the sign of its residual decides (runtime round_cw).
@@ -2778,43 +2974,64 @@ precision:
         let add = matches!(op, FOp::Add | FOp::Sub | FOp::SubR);
         let single = precision == Precision::Single;
         let ceil = precision.ceil();
-        let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
-        if !matches!(bounds, Some((_, false))) {
-            let good = self.fresh("finite");
-            if bounds.is_some() {
-                let _ = writeln!(
-                    self.body,
-                    r#"  {me}twice = shl i64 {me}bits, 1
-  {me}finite = icmp ult i64 {me}twice, -9007199254740992
-  br i1 {me}finite, label %{good}, label %general, !prof !5"#
-                );
-            } else {
+        let chop_div = precision == Precision::DoubleChop && matches!(op, FOp::Div | FOp::DivR);
+        if matches!(bounds, Some((_, true))) {
+            self.check_bounded_result(me);
+        } else {
+            let _ = writeln!(self.body, "  {me}bits = bitcast double {me}r to i64");
+            if bounds.is_none() {
+                let good = self.fresh("finite");
                 // Reuse the exponent guard for TwoSum. Below 2^1022 a
                 // sum with either operand >= 2^1023 in magnitude has
                 // exact cancellation by Sterbenz. Otherwise subtracting
                 // either operand from the sum stays below 3 * 2^1022,
                 // and recovering the other differs only by rounding.
                 // Retry the top two bins where recovery could overflow.
-                let limit = if !single && add { 2044 } else { 2046 };
+                //
+                // The FMA residual of a product or quotient has bits down
+                // to 2^-105 of the product (the dividend) and rounds to
+                // zero if they lie below the subnormals. Leave those under
+                // 2^-959 to the runtime, which scales them (issue 2937).
+                let (low, limit) = match op {
+                    _ if single => (1, 2046),
+                    FOp::Mul => (64, 1983),
+                    _ if add => (1, 2044),
+                    _ => (1, 2046),
+                };
                 let _ = writeln!(
                     self.body,
                     r#"  {me}exp = lshr i64 {me}bits, 52
   {me}e = and i64 {me}exp, 2047
-  {me}bias = sub i64 {me}e, 1
+  {me}bias = sub i64 {me}e, {low}
   {me}normal = icmp ult i64 {me}bias, {limit}
-  {me}zero = fcmp oeq double {me}r, 0.0
-  {me}ok = or i1 {me}normal, {me}zero
+  {me}zero = fcmp oeq double {me}r, 0.0"#
+                );
+                let mut fits = format!("{me}normal");
+                if !single && matches!(op, FOp::Div | FOp::DivR) {
+                    // The dividend's biased exponent is 64 or more.
+                    let _ = writeln!(
+                        self.body,
+                        r#"  {me}abits = bitcast double {a} to i64
+  {me}atwice = shl i64 {me}abits, 1
+  {me}large = icmp uge i64 {me}atwice, {}
+  {me}sized = and i1 {fits}, {me}large"#,
+                        64u64 << 53
+                    );
+                    fits = format!("{me}sized");
+                }
+                let _ = writeln!(
+                    self.body,
+                    r#"  {me}ok = or i1 {fits}, {me}zero
   br i1 {me}ok, label %{good}, label %general, !prof !5"#
                 );
+                self.label(good);
             }
-            self.label(good);
         }
         // A widened f32 times a value with at most 29 significant bits
         // fits in f64. A finite, normal product then needs no correction.
-        // At the lowest normal boundary the only possible inexact case
-        // is a half-subnormal tie. Its FMA residual rounds to zero, as it
-        // also does for a product that rounded to zero. The checks above
-        // already sent nonzero subnormal and nonfinite results to general.
+        // The checks above already sent nonfinite and small nonzero results
+        // to general. A product that rounded to zero keeps it: its FMA
+        // residual rounds to zero too.
         let exact = if !single && op == FOp::Mul && (raw_f32.0 || raw_f32.1) {
             if raw_f32.0 && raw_f32.1 {
                 return format!("{me}r");
@@ -2906,6 +3123,17 @@ precision:
                     self.body,
                     "  {me}error = call double @tcir_residual_mul(double {a}, double {b}, double {me}r)"
                 );
+            } else if chop_div {
+                // For q = a / b, chop steps toward zero when the
+                // remainder a - q*b has the opposite sign to a. The
+                // divisor's sign cancels against the quotient's sign.
+                // If q underflows to zero the remainder is a itself.
+                // Zero remainders and 0 * infinity (NaN) both fail
+                // the ordered negative test below.
+                let _ = writeln!(
+                    self.body,
+                    "  {me}error = call double @tcir_residual_div(double {me}r, double {b}, double {a})"
+                );
             } else {
                 // The signed remainder has the opposite sign to the
                 // quotient error for a negative divisor. round_cw keeps
@@ -2927,6 +3155,15 @@ precision:
             // modes decrement the encoding, except ceil on a positive value.
             // Neither signed zero has a correction, so the step for -0 is
             // unused. Ordered comparison rejects either zero residual and NaNs.
+            let sign = if chop_div {
+                let _ = writeln!(
+                    self.body,
+                    "  {me}numvec = insertelement <2 x double> poison, double {a}, i64 0\n  {me}numbits = bitcast <2 x double> {me}numvec to <2 x i64>"
+                );
+                "numbits"
+            } else {
+                "vbits"
+            };
             let _ = writeln!(
                 self.body,
                 r#"  {me}vv = insertelement <2 x double> poison, double {me}r, i64 0
@@ -2934,7 +3171,7 @@ precision:
   {me}vbits = bitcast <2 x double> {me}vv to <2 x i64>
   {me}ebits = bitcast <2 x double> {me}ve to <2 x i64>
   {me}xorrc = select i1 {ceil}, <2 x i64> <i64 -9223372036854775808, i64 poison>, <2 x i64> zeroinitializer
-  {me}sign = and <2 x i64> {me}vbits, <i64 -9223372036854775808, i64 poison>
+  {me}sign = and <2 x i64> {me}{sign}, <i64 -9223372036854775808, i64 poison>
   {me}negate = or <2 x i64> {me}xorrc, {me}sign
   {me}adjbits = xor <2 x i64> {me}ebits, {me}negate
   {me}delta = bitcast <2 x i64> {me}adjbits to <2 x double>
@@ -3566,6 +3803,8 @@ entry:
                     && let Some(n) = st.single(src)
                 {
                     Slot::Single(n)
+                } else if self.chop.is_some() && st.integer(src) {
+                    Slot::Integer
                 } else if matches!(src, FSrc::I32(_)) {
                     Slot::Quiet
                 } else {
@@ -3591,7 +3830,7 @@ entry:
             X87::Pop => st.delta += 1,
             X87::StoreF64(a) => {
                 let (v, state) = st.operand(self, 0);
-                let v = if state == Slot::Quiet {
+                let v = if matches!(state, Slot::Quiet | Slot::Integer) {
                     v
                 } else {
                     self.quiet64(me, &v)
@@ -3677,15 +3916,18 @@ entry:
                 } else {
                     None
                 };
-                // A balanced window without a range plan can consume the
-                // original memory operand directly. Keep its wrapping
-                // address and alignment. No volatile access, saved pair,
-                // forwarded SSA value or preloaded input can be skipped.
+                // A range check may change the address calculation while
+                // leaving the actual reads in place. Keep the same guest
+                // pointer and alignment, including for wrapped indices.
                 let paired = self.native_pairs
                     && op == FOp::Add
                     && matches!(src, FSrc::Mem64(_))
                     && st.inputs.is_none()
-                    && self.loops.get(self.bi).is_none_or(Option::is_none)
+                    && self
+                        .loops
+                        .get(self.bi)
+                        .and_then(Option::as_ref)
+                        .is_none_or(ranges::Loop::plain_reads)
                     && self.paired_words.is_empty()
                     && self.guest_volatile().is_empty()
                     && matches!(
@@ -3842,11 +4084,9 @@ entry:
                 let result = if let Some(precision) = st.directed {
                     let bounds = st.single_result(op, d, src);
                     let raw_f32 = (st.single(FSrc::St(d)) == Some(0), st.single(src) == Some(0));
-                    if let Some(sums) = &mut st.sums
-                        && let Some(bounds) = bounds
-                    {
-                        debug_assert!(op != FOp::Mul || raw_f32 == (true, true));
+                    if let Some(sums) = &mut st.sums {
                         sums.push(sums::Sum {
+                            raw_f32,
                             me: me.to_owned(),
                             a,
                             b,
@@ -3855,7 +4095,10 @@ entry:
                         });
                         st.slots.insert(
                             st.delta + d as i32,
-                            (format!("{me}r"), Slot::Single(bounds.0)),
+                            (
+                                format!("{me}r"),
+                                bounds.map_or(Slot::Dirty, |(n, _)| Slot::Single(n)),
+                            ),
                         );
                         return;
                     }

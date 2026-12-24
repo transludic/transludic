@@ -1,5 +1,5 @@
 //! Blocks with many products of a variable, which LLVM's straight-line strength reduction turns
-//! into sums (tcir_build.rs `product_pipeline`; deusex-web issue 2444, codexrev13). The factors
+//! into sums (tcir_build.rs `module_pipeline`; deusex-web issue 2444, codexrev13). The factors
 //! here wrap at 2^32, in the product and in the sum before it. The expected values are the
 //! products modulo 2^32, computed in 64 bits here (Intel SDM vol. 2A IMUL: the low half).
 
@@ -7,7 +7,7 @@ use iced_x86::code_asm::*;
 
 use crate::tests_exec::case;
 use crate::tests_tcexec_fns::{DATA, Hooks, Out, check_ir, fun};
-use crate::tests_tcexec_opt::build::product_pipeline;
+use crate::tests_tcexec_opt::build::module_pipeline;
 
 /// Products per block.
 const N: u32 = 20;
@@ -54,7 +54,8 @@ fn check(
         false,
         |ll| {
             // Elsewhere the products are only compiled as ever.
-            assert!(product_pipeline(ll).is_some(), "{ll}");
+            let passes = module_pipeline(ll).unwrap_or_default();
+            assert!(passes.contains("slsr"), "{ll}");
         },
     );
 }

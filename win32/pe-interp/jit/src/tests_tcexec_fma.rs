@@ -2,7 +2,12 @@
 //! built for avx and fma gets `+fma` for each module that takes an fma residual
 //! (tcir_build.rs `for_module`), and the residual is then the processor's vfmadd rather than the
 //! C library's fma. The execution tests otherwise only run the latter.
+//!
+//! A crate built for any x86-64 processor chooses between the two when it runs, by a byte the
+//! runtime sets at startup (codex 4414044b9): the tests at the end run whole guest functions with
+//! the byte at 0 and at 1.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::path::Path;
 
@@ -11,6 +16,32 @@ use crate::tests_tcexec_opt::build::Config;
 thread_local! {
     /// Compile this thread's modules for avx and fma: how many call the fma.
     static FUSED: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Give this thread's modules the choice at run time, with this value of the byte; and how
+    /// many product and quotient residuals had it.
+    static CHOICE: Cell<Option<(u8, [usize; 2])>> = const { Cell::new(None) };
+}
+
+/// The module `ll` as a crate compiles it: inside `with_choice`, the one for any x86-64 processor.
+pub(crate) fn module_text(ll: &str) -> Cow<'_, str> {
+    let Some((byte, [products, quotients])) = CHOICE.get() else {
+        return ll.into();
+    };
+    let mut text = ll.as_bytes().to_vec();
+    if !crate::tests_tcexec_opt::build::dynamic_fma(&mut text) {
+        return ll.into();
+    }
+    let text = String::from_utf8(text).unwrap();
+    let count = |instruction| text.matches(instruction).count();
+    let (products, quotients) = (
+        products + count("\"vfmsub213sd "),
+        quotients + count("\"vfnmadd213sd "),
+    );
+    CHOICE.set(Some((byte, [products, quotients])));
+    // The runtime's byte (fpu_pc.rs). LLVM can't take its value for granted: it isn't constant.
+    let extern_byte = "@tcir_has_fma = external global i8";
+    assert_eq!(text.matches(extern_byte).count(), 1);
+    let own = format!("@tcir_has_fma = weak global i8 {byte}");
+    text.replace(extern_byte, &own).into()
 }
 
 /// opt's and llc's flags for the module `ll`: `tests_tcexec_opt`'s, or inside `with_fma` the ones
@@ -88,5 +119,45 @@ fn fma_wide_product() {
     with_fma(
         "fma_wide_product",
         crate::tests_tcexec_x87win::tc_x87_window_wide_product,
+    );
+}
+
+/// Runs `test` without the FMA instruction and with it, in modules that choose at run time. Each
+/// has an exactly rounded result for every row, so the two agree. `kinds`: whether its modules
+/// have residuals of products and of quotients.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn with_choice(name: &str, kinds: [bool; 2], test: fn()) {
+    if crate::tests_ir::tool("llc").is_none() {
+        return skip(name, "no llvm-tools in the toolchain");
+    }
+    let hardware = is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma");
+    for byte in 0..=u8::from(hardware) {
+        CHOICE.set(Some((byte, [0; 2])));
+        test();
+        let (_, counts) = CHOICE.replace(None).unwrap();
+        assert_eq!(counts.map(|n| n > 0), kinds, "{name}, byte {byte}");
+    }
+    if !hardware {
+        skip(name, "no avx and fma here: the instruction");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn products_with_a_choice_at_run_time() {
+    with_choice(
+        "products_with_a_choice_at_run_time",
+        [true, false],
+        crate::tests_tcexec_x87directed::directed_products,
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn quotients_with_a_choice_at_run_time() {
+    with_choice(
+        "quotients_with_a_choice_at_run_time",
+        [false, true],
+        crate::tests_tcexec_x87directed::directed_quotients,
     );
 }

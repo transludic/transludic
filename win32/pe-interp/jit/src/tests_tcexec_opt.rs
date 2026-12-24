@@ -6,7 +6,7 @@ pub(crate) mod build;
 pub(crate) fn opt_args(ll: &str) -> impl Iterator<Item = &'static str> {
     let (pipeline, extra) = if cfg!(target_arch = "x86_64") {
         (
-            build::product_pipeline(ll).unwrap_or(build::X86_64_PASSES),
+            build::module_pipeline(ll).unwrap_or(build::X86_64_PASSES),
             [
                 build::frame_pass(ll),
                 build::dot_pass(ll),

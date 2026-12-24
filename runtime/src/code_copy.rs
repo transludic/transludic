@@ -25,6 +25,21 @@ struct CodeCopy {
     patched: bool,
 }
 
+impl CodeCopy {
+    /// Whether the copy has a byte in `dst..=last`.
+    fn overlaps(&self, dst: u32, last: u32) -> bool {
+        self.dst <= last && dst <= last_byte(self.dst, self.len)
+    }
+}
+
+/// The address of the last of the `len` (not 0) bytes at `dst`: the end is 0 for a range that
+/// ends at 4 GiB, so ranges are compared by this (issue 2939). One that runs past 4 GiB is cut
+/// off there.
+#[inline]
+fn last_byte(dst: u32, len: u32) -> u32 {
+    dst.saturating_add(len.saturating_sub(1))
+}
+
 static COPIES: Mutex<Vec<CodeCopy>> = Mutex::new(Vec::new());
 
 /// The 4 KiB pages that hold translated code, as a bitmap over the address space (128 KiB).
@@ -72,7 +87,7 @@ pub(crate) fn page_has_code(ctx: &Context, addr: u32) -> bool {
 /// the range overlaps.
 pub(crate) fn record(dst: u32, len: u32, src: u32) {
     let mut copies = COPIES.lock().unwrap();
-    copies.retain(|c| c.dst >= dst.wrapping_add(len) || dst >= c.dst.wrapping_add(c.len));
+    copies.retain(|c| !c.overlaps(dst, last_byte(dst, len)));
     copies.push(CodeCopy {
         dst,
         len,
@@ -84,14 +99,14 @@ pub(crate) fn record(dst: u32, len: u32, src: u32) {
     // Published after the record (Release; recheck's loads Acquire): a thread that sees the
     // span finds the record under the lock.
     SPAN_LO.fetch_min(dst, Ordering::Release);
-    SPAN_HI.fetch_max(dst.saturating_add(len), Ordering::Release);
+    SPAN_LAST.fetch_max(last_byte(dst, len), Ordering::Release);
 }
 
 #[inline]
 fn touches_span(dst: u32, len: u32) -> bool {
     len != 0
-        && dst.wrapping_add(len) > SPAN_LO.load(Ordering::Acquire)
-        && dst < SPAN_HI.load(Ordering::Acquire)
+        && last_byte(dst, len) >= SPAN_LO.load(Ordering::Acquire)
+        && dst <= SPAN_LAST.load(Ordering::Acquire)
 }
 
 /// Something other than code was copied over `len` bytes at `dst`: a copy record there may be
@@ -101,25 +116,40 @@ fn touches_span(dst: u32, len: u32) -> bool {
 #[inline]
 fn recheck(dst: u32, len: u32) {
     if touches_span(dst, len) {
-        recheck_overlaps(dst, dst.wrapping_add(len));
+        recheck_overlaps(dst, last_byte(dst, len));
     }
 }
 
+/// `recheck` after `rep movs` ran element by element and wrote `n` bytes: up from `dst`, or with
+/// DF set (`down`) down from the element of `size` bytes at `dst`. Such a copy is never recorded
+/// as code: one that smears its source over itself leaves both ranges equal, but neither like the
+/// translated original.
+pub(crate) fn recheck_loop(dst: u32, n: u64, size: u32, down: bool) {
+    let n = u32::try_from(n).unwrap_or(u32::MAX);
+    // (Cut off at address 0, this covers bytes past the element: compared once more, no harm.)
+    let lo = if down {
+        dst.saturating_sub(n.saturating_sub(size))
+    } else {
+        dst
+    };
+    recheck(lo, n);
+}
+
 #[cold]
-fn recheck_overlaps(dst: u32, end: u32) {
+fn recheck_overlaps(dst: u32, last: u32) {
     let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     for c in copies.iter_mut() {
-        if dst < c.dst.wrapping_add(c.len) && c.dst < end {
+        if c.overlaps(dst, last) {
             c.checked = false;
             c.patched = false;
         }
     }
 }
 
-/// The span of every recorded copy (lowest start, highest end; empty until one is): what a
+/// The span of every recorded copy (lowest start, highest last byte; empty until one is): what a
 /// bulk copy must touch to need recheck's lock, so ordinary memcpys stay lock-free.
 static SPAN_LO: AtomicU32 = AtomicU32::new(u32::MAX);
-static SPAN_HI: AtomicU32 = AtomicU32::new(0);
+static SPAN_LAST: AtomicU32 = AtomicU32::new(0);
 
 impl Context {
     /// The translated address standing in for `pc`, when `pc` lies in copied code.
@@ -140,7 +170,7 @@ impl Context {
                     c.len
                 );
                 c.patched = true;
-                crate::interp::add_code_range(c.dst, c.dst.wrapping_add(c.len), false);
+                crate::interp::add_code_range(c.dst, c.dst.saturating_add(c.len), false);
             }
             c.checked = true;
         }
@@ -247,6 +277,68 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(checked(0x7200_0000), Some(false));
+    }
+
+    /// Issue 2939: ranges that end exactly at 4 GiB, whose end wraps to 0.
+    #[test]
+    fn copies_ending_at_4_gib() {
+        // `checked` of the records at the top of the address space, by address; then all checked.
+        let take = || {
+            let mut copies = COPIES.lock().unwrap();
+            let top = copies.iter_mut().filter(|c| c.dst >= 0xffff_ff00);
+            let mut seen: Vec<_> = top
+                .map(|c| (c.dst, c.src, std::mem::replace(&mut c.checked, true)))
+                .collect();
+            seen.sort();
+            seen
+        };
+        const LOW: u32 = 0xffff_ff00;
+        const TOP: u32 = 0xffff_fff0;
+        let ctx = crate::test_context();
+        record(LOW, 16, 0x401000);
+        record(TOP, 16, 0x401000);
+        take();
+        // (the range copied to, whether it touches LOW's 16 bytes, TOP's 16 bytes)
+        for (dst, len, low, top) in [
+            (TOP, 16, false, true),
+            (TOP + 8, 8, false, true),
+            (u32::MAX, 1, false, true),
+            (TOP - 8, 8, false, false),
+            (LOW, 0x100, true, true),
+            (LOW + 16, 0xe0, false, false),
+        ] {
+            ctx.note_copy(dst, len, 0x1234);
+            let want = [(LOW, 0x401000, !low), (TOP, 0x401000, !top)];
+            assert_eq!(take(), want, "{len} bytes at {dst:#x}");
+        }
+        // A new record replaces the one it overlaps.
+        record(TOP + 8, 8, 0x402000);
+        assert_eq!(take(), [(LOW, 0x401000, true), (TOP + 8, 0x402000, false)]);
+    }
+
+    /// The bytes an element loop wrote: with DF set, the element at `dst` and those below it.
+    #[test]
+    fn element_loop_ranges() {
+        const AT: u32 = 0x7500_0000;
+        record(AT, 16, 0x401000);
+        for (dst, n, size, down, touched) in [
+            (AT + 16, 4, 4, true, false),
+            (AT + 16, 8, 4, true, true),
+            (AT - 4, 8, 4, true, false),
+            (AT, 1, 1, true, true),
+            (AT - 4, 4, 4, false, false),
+            (AT - 4, 5, 1, false, true),
+            (AT + 4, 0, 4, true, false),
+        ] {
+            let set = |to| {
+                let mut copies = COPIES.lock().unwrap();
+                let c = copies.iter_mut().find(|c| c.dst == AT).unwrap();
+                std::mem::replace(&mut c.checked, to)
+            };
+            set(true);
+            recheck_loop(dst, n, size, down);
+            assert_eq!(!set(true), touched, "{n} bytes at {dst:#x}, down {down}");
+        }
     }
 
     #[test]

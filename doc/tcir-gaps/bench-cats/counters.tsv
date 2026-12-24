@@ -1,0 +1,4 @@
+reference	counters	slower	AM_share_pct	log_share_pct
+rust	Higher CPI only	1	100	100
+vc71	More instructions only	8	100	100
+clang	More instructions only	8	100	100

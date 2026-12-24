@@ -63,11 +63,21 @@ pub struct Config {
 /// The JIT execution tests also use these x86-64 opt arguments.
 pub const X86_64_PASSES: &str = "-passes=default<O2>,function(break-crit-edges,sink,simplifycfg)";
 
+/// A counted dot product shares two widened stream addresses. SLP packs
+/// the main loop, but the scalar tail can extract the same lane again at
+/// several joins. A late GVN can reuse extracts on the incoming edges.
+pub fn module_pipeline(ir: &str) -> Option<&'static str> {
+    product_pipeline(ir).or_else(|| {
+        ir.contains("_streamoffset = phi i64 ")
+            .then_some("-passes=default<O2>,function(break-crit-edges,sink,simplifycfg,gvn)")
+    })
+}
+
 /// Late straight-line strength reduction can share address products
 /// after the main pipeline has simplified guest register arithmetic.
 /// Reserve it for blocks with many variable strides. Running it on
 /// sparse products can increase register pressure in unrelated loops.
-pub fn product_pipeline(ir: &str) -> Option<&'static str> {
+fn product_pipeline(ir: &str) -> Option<&'static str> {
     const MIN_PRODUCTS: usize = 16;
     let mul = " = mul i32 %";
     ir.match_indices(mul).nth(MIN_PRODUCTS - 1)?;
@@ -267,7 +277,7 @@ impl Config {
             return None;
         }
         let text = std::str::from_utf8(ir).ok()?;
-        let pipeline = product_pipeline(text);
+        let pipeline = module_pipeline(text);
         let slp = if self.opt_args.iter().any(|a| a == LARGE_SLP_TREES) {
             None
         } else {
@@ -290,7 +300,8 @@ impl Config {
         };
         let bounded = !self.llc_args.is_empty() && text.contains("!tc.bounded.switch ");
         // Emit fused residuals only when the target supports FMA and AVX.
-        let residuals = fma && text.contains("@llvm.fma.f64(");
+        let residuals =
+            fma && (text.contains("@llvm.fma.f64(") || text.contains("@llvm.fma.v2f64("));
         if pipeline.is_none()
             && passes.iter().chain(&machine).all(Option::is_none)
             && !residuals
@@ -500,7 +511,7 @@ fn thin_module(ll: &Path, mut text: Vec<u8>) -> Vec<u8> {
     text
 }
 
-/// Specialize the two portable x87 residual helpers on baseline x86-64.
+/// Specialize the portable x87 residual helpers on baseline x86-64.
 /// Inline assembly confines FMA to the guarded arm. In particular, "sideeffect"
 /// forbids speculating the instruction on a machine without FMA or AVX state.
 /// Keep the original LLVM operation for the fallback and all other targets.
@@ -511,9 +522,10 @@ pub fn dynamic_fma(text: &mut Vec<u8>) -> bool {
     if !ir.contains("; tc.residual.") {
         return false;
     }
-    for (marker, op) in [
-        ("; tc.residual.mul\n", "vfmsub213sd"),  // a * b - r
-        ("; tc.residual.div\n", "vfnmadd213sd"), // -a * b + r
+    for (marker, op, ty) in [
+        ("; tc.residual.mul\n", "vfmsub213sd", "double"), // a * b - r
+        ("; tc.residual.div\n", "vfnmadd213sd", "double"), // -a * b + r
+        ("; tc.residual.pair\n", "vfmsub213pd", "<2 x double>"),
     ] {
         if let Some(i) = std::str::from_utf8(text).unwrap().find(marker) {
             let branch = format!(
@@ -521,8 +533,8 @@ pub fn dynamic_fma(text: &mut Vec<u8>) -> bool {
   %hw = icmp ne i8 %has, 0
   br i1 %hw, label %fused, label %soft, !prof !606
 fused:
-  %e = call double asm sideeffect "{op} $3, $2, $0", "=x,0,x,x"(double %a, double %b, double %r) nounwind willreturn memory(none)
-  ret double %e
+  %e = call {ty} asm sideeffect "{op} $3, $2, $0", "=x,0,x,x"({ty} %a, {ty} %b, {ty} %r) nounwind willreturn memory(none)
+  ret {ty} %e
 soft:
 "#
             );

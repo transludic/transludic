@@ -1,0 +1,8 @@
+reference	counters	slower	AM_share_pct	log_share_pct
+rust	Both higher	1	100	100
+vc71	More instructions only	47	97.2963302	96.71344666
+vc71	Both higher	3	2.131473983	2.53420331
+vc71	Higher CPI only	3	0.5721958137	0.7523500276
+clang	More instructions only	59	74.57554065	72.24519892
+clang	Both higher	17	25.40660311	27.71360552
+clang	Higher CPI only	2	0.0178562398	0.04119556739

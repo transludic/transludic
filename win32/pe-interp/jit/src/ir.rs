@@ -87,7 +87,7 @@ pub enum Conv {
 /// instruction run (`at`), the instructions run in this block (`count`; the back end adds the
 /// region's running total), the next guest pc (a value), the inline-call frame it leaves from
 /// (`Region::frames`), and for a call, its return address (`next`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exit {
     pub kind: u32,
     pub at: u32,
@@ -136,7 +136,7 @@ pub const EXIT_GUARD: u32 = 11;
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead
 /// every so often (the host's interrupt, preemption and thread-yield checks), with the flags in
 /// its `state` materialised even where `args` leave them dead.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edge {
     pub to: B,
     pub args: [V; NP],
@@ -144,7 +144,7 @@ pub struct Edge {
     pub poll: Option<Box<Exit>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Block(Edge),
     Out(Exit),
@@ -164,7 +164,7 @@ pub enum DivPart {
     Rem,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
     pub conv: Conv,
     /// Bytes the callee pops past its return address (`ret n`), when known.
@@ -182,7 +182,7 @@ pub struct Call {
     pub after: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     /// Block parameter k (0..NP).
     Param(u32),

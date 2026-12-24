@@ -1,0 +1,1114 @@
+view	reference	id	family	revision	ref_revision	ref_cpu	weight	cpu	ir_cycles	ref_cycles	ratio	instruction_ratio	cpi_ratio	am_gap	log_gap	clang_output_vs_pe	AM_share_pct	log_share_pct
+ranked	rust	Misc-C++__stepanov_v1p2	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	1031884242	1034521753	0.9974505021	0.757740182	1.316348962	0	0	yes	0	0
+ranked	rust	Adobe-C++__stepanov_vector	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	37979143	38231793	0.9933916257	0.7413213176	1.340028409	0	0	yes	0	0
+ranked	rust	Stanford__RealMM	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	2664708	2690989	0.9902337022	0.848544175	1.166979553	0	0	yes	0	0
+ranked	rust	McGill__chomp	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	967573603	980127592	0.9871914748	0.8454168419	1.167697904	0	0	yes	0	0
+ranked	rust	Misc__flops-7	Floating point and math	01fca2ff3	68974e5c7	3	1	3	37639919	38168036	0.9861633698	0.831387007	1.186166444	0	0	yes	0	0
+ranked	rust	Polybench__ludcmp	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	12051088	12229977	0.9853729079	0.8905291481	1.106502701	0	0	yes	0	0
+ranked	rust	Adobe-C++__stepanov_abstraction	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	5001168	5081652	0.9841618434	0.7648154918	1.286796429	0	0	yes	0	0
+ranked	rust	Shootout-C++__moments	Floating point and math	01fca2ff3	68974e5c7	3	1	3	15579431	15858589	0.9823970468	0.9808599976	1.001567042	0	0	yes	0	0
+ranked	rust	Polybench__floyd-warshall	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	33940062	34568590	0.9818179451	0.8757747883	1.121084962	0	0	yes	0	0
+ranked	rust	Misc__ffbench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	1792797930	1836770831	0.9760596694	0.9332295697	1.045894495	0	0	yes	0	0
+ranked	rust	Polybench__adi	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	10936151	11309436	0.9669934911	0.8006297432	1.207791116	0	0	no	0	0
+ranked	rust	McGill__queens	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1060109815	1099091221	0.9645330567	1.236387411	0.7801220301	0	0	yes	0	0
+ranked	rust	Misc-C++__bigfib	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	137024309	142552413	0.9612205512	0.9543508819	1.007198264	0	0	yes	0	0
+ranked	rust	Misc__salsa20	Other	01fca2ff3	68974e5c7	3	1	3	158527364	165114744	0.9601042291	0.8944716028	1.073375864	0	0	yes	0	0
+ranked	rust	Shootout-C++__hash2	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	831484114	869284101	0.9565159573	0.9679228233	0.9882151079	0	0	yes	0	0
+ranked	rust	Stanford__Quicksort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	100947896	105671811	0.9552963562	0.9067852944	1.053497848	0	0	yes	0	0
+ranked	rust	Adobe-C++__functionobjects	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1847869149	1937662070	0.9536591429	0.9570219107	0.9964862166	0	0	yes	0	0
+ranked	rust	Shootout-C++__ary3	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	105049711	110197218	0.9532882309	0.6954517755	1.370746707	0	0	yes	0	0
+ranked	rust	Misc-C++__stepanov_container	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	18992332735	19928308783	0.953032841	0.9783191339	0.9741533288	0	0	yes	0	0
+ranked	rust	Shootout-C++__ary2	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	6521653	6851635	0.9518389406	0.7685050841	1.238559068	0	0	yes	0	0
+ranked	rust	Shootout__ary3	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	104137807	109590827	0.9502420034	0.7149629937	1.329078584	0	0	yes	0	0
+ranked	rust	Shootout__heapsort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	493363175	521788649	0.9455230119	0.7720173594	1.224743201	0	0	yes	0	0
+ranked	rust	Shootout__lists	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	1890560300	2009802931	0.9406694909	1.086604379	0.8656963925	0	0	yes	0	0
+ranked	rust	Stanford__Treesort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	281125477	299956140	0.9372219452	0.8961551309	1.045825564	0	0	yes	0	0
+ranked	rust	BenchmarkGame__n-body	Floating point and math	01fca2ff3	68974e5c7	3	1	3	2034300706	2172364547	0.9364453626	1.014770554	0.9228148753	0	0	yes	0	0
+ranked	rust	Shootout-C++__heapsort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	491225478	525075174	0.9355336194	0.7720178515	1.211803092	0	0	yes	0	0
+ranked	rust	Misc__flops-1	Floating point and math	01fca2ff3	68974e5c7	3	1	3	43800130	47275534	0.9264862032	0.8023755233	1.154679045	0	0	yes	0	0
+ranked	rust	Polybench__seidel-2d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	17197172	18656310	0.9217884994	0.7557846733	1.21964434	0	0	no	0	0
+ranked	rust	Misc-C++__Large-ray	Copy-heavy ray tracer	01fca2ff3	68974e5c7	3	1	3	1892872145	2067293068	0.915628352	0.9583379877	0.9554336401	0	0	yes	0	0
+ranked	rust	Polybench__lu	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	13093285	14324053	0.9140768329	0.7973340037	1.146416469	0	0	yes	0	0
+ranked	rust	Misc__himenobmtxpa	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4183103757	4593567077	0.9106438824	0.8946419672	1.01788639	0	0	no	0	0
+ranked	rust	Misc__fp-convert	Floating point and math	01fca2ff3	68974e5c7	3	1	3	2055090135	2259960255	0.9093479102	0.8440685558	1.077338925	0	0	no	0	0
+ranked	rust	Adobe-C++__simple_types_loop_invariant	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	460535704	508654397	0.9054000255	0.9222238647	0.9817573153	0	0	yes	0	0
+ranked	rust	Polybench__doitgen	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	3623500	4034183	0.8981992141	0.8291534068	1.083272657	0	0	yes	0	0
+ranked	rust	Adobe-C++__loop_unroll	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	288478906	323265525	0.892389951	0.9269247717	0.9627425852	0	0	yes	0	0
+ranked	rust	Misc__matmul_f64_4x4	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	139446140	157309581	0.8864440367	0.9924307355	0.8932049412	0	0	yes	0	0
+ranked	rust	Shootout-C++__EH-except	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	51869272	59140919	0.8770454176	0.8358855778	1.049240998	0	0	yes	0	0
+ranked	rust	Misc__flops-3	Floating point and math	01fca2ff3	68974e5c7	3	1	3	72780766	83246363	0.8742816308	0.9154909237	0.9549866723	0	0	yes	0	0
+ranked	rust	Shootout-C++__sieve	Other	01fca2ff3	68974e5c7	3	1	3	553712061	639152641	0.8663221044	0.8434174782	1.027156926	0	0	yes	0	0
+ranked	rust	Shootout-C++__ary	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4643793	5410038	0.8583660595	0.7102608077	1.208522349	0	0	yes	0	0
+ranked	rust	Polybench__cholesky	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	7180446	8380528	0.8568011467	0.7565857295	1.132457451	0	0	yes	0	0
+ranked	rust	Misc__ReedSolomon	Other	01fca2ff3	68974e5c7	3	1	3	915549610	1071064822	0.8548031746	0.901541755	0.9481570541	0	0	yes	0	0
+ranked	rust	BenchmarkGame__Large-fasta	Floating point and math	01fca2ff3	68974e5c7	3	1	3	3258429427	3815177888	0.8540701175	0.8207500805	1.040597056	0	0	yes	0	0
+ranked	rust	Misc-C++__oopack_v1p8	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	279290431	327797677	0.8520207756	0.5362876775	1.588738305	0	0	yes	0	0
+ranked	rust	Shootout-C++__random	Other	01fca2ff3	68974e5c7	3	1	3	48368443	57069253	0.8475394448	0.9059821962	0.9354923842	0	0	yes	0	0
+ranked	rust	Shootout-C++__hash	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	183338813	216669229	0.84616913	0.8456346409	1.000632057	0	0	yes	0	0
+ranked	rust	Shootout__random	Other	01fca2ff3	68974e5c7	3	1	3	480195735	567881728	0.8455910999	0.8423391658	1.003860599	0	0	yes	0	0
+ranked	rust	Shootout-C++__strcat	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	111091821	131632167	0.8439564852	0.9221057159	0.9152491635	0	0	yes	0	0
+ranked	rust	Misc__fbench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	6165241947	7332404965	0.8408212553	0.9038044014	0.9303133	0	0	yes	0	0
+ranked	rust	Misc__richards_benchmark	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	275839107	328260875	0.8403045505	0.9606941927	0.8746847403	0	0	yes	0	0
+ranked	rust	Misc__flops-6	Floating point and math	01fca2ff3	68974e5c7	3	1	3	37638724	45051726	0.8354557603	0.5963047773	1.401054951	0	0	yes	0	0
+ranked	rust	Polybench__gemver	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1167485	1411721	0.826994144	0.8127089285	1.017577284	0	0	yes	0	0
+ranked	rust	BenchmarkGame__fannkuch	Other	01fca2ff3	68974e5c7	3	1	3	7650363731	9351478173	0.8180913851	0.9597878508	0.8523668896	0	0	yes	0	0
+ranked	rust	McGill__misr	Other	01fca2ff3	68974e5c7	3	1	3	99419070	121909595	0.8155147263	0.8264824721	0.9867296087	0	0	no	0	0
+ranked	rust	q3	Quake III	01fca2ff3	68974e5c7	3	20	3	43687673276	53750079569	0.8127927182	0.7579873611	1.072303788	0	0	n/a	0	0
+ranked	rust	Shootout__hash	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	949587408	1169089441	0.8122453037	0.8255000752	0.983943343	0	0	yes	0	0
+ranked	rust	Stanford__Queens	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	38638075	47697651	0.8100624284	0.8939072911	0.9062040734	0	0	yes	0	0
+ranked	rust	Shootout-C++__matrix	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	524382459	647587075	0.8097481856	0.5946235288	1.361782954	0	0	yes	0	0
+ranked	rust	Shootout-C++__lists1	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	219924972	271817327	0.8090910702	0.7522679043	1.075535811	0	0	yes	0	0
+ranked	rust	Stanford__IntMM	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1789819	2217699	0.8070612829	0.8708424851	0.9267591978	0	0	yes	0	0
+ranked	rust	Polybench__3mm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	2106405	2610792	0.8068069	0.6807121176	1.185239515	0	0	yes	0	0
+ranked	rust	Shootout__matrix	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	697191628	869702152	0.8016441335	0.6486866321	1.235795674	0	0	yes	0	0
+ranked	rust	Misc__flops-8	Floating point and math	01fca2ff3	68974e5c7	3	1	3	39160328	49014452	0.7989547246	0.5743672551	1.391017189	0	0	yes	0	0
+ranked	rust	Polybench__syr2k	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	2566659	3218786	0.7973997029	0.8217749681	0.9703382724	0	0	no	0	0
+ranked	rust	Misc__flops-5	Floating point and math	01fca2ff3	68974e5c7	3	1	3	39634964	49985847	0.792923725	0.60409008	1.312591865	0	0	yes	0	0
+ranked	rust	Stanford__FloatMM	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1549791775	1955924837	0.7923575312	0.7073099467	1.1202409	0	0	no	0	0
+ranked	rust	BenchmarkGame__nsieve-bits	Other	01fca2ff3	68974e5c7	3	1	3	1328120899	1693049191	0.7844549976	0.9220523389	0.850770574	0	0	yes	0	0
+ranked	rust	Polybench__2mm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1434076	1852193	0.7742584061	0.6738580545	1.148993324	0	0	no	0	0
+ranked	rust	Polybench__fdtd-2d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4944545	6391567	0.7736045011	0.7164485341	1.079776794	0	0	yes	0	0
+ranked	rust	Stanford__Oscar	Floating point and math	01fca2ff3	68974e5c7	3	1	3	7026963	9085392	0.7734353124	0.8173019974	0.9463274468	0	0	yes	0	0
+ranked	rust	Shootout__sieve	Other	01fca2ff3	68974e5c7	3	1	3	1012930540	1326536965	0.7635901349	0.9740117668	0.7839639734	0	0	yes	0	0
+ranked	rust	CoyoteBench__almabench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	101078175	132751043	0.7614115318	0.7760672378	0.9811154172	0	0	yes	0	0
+ranked	rust	Shootout-C++__lists	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	607108468	798181835	0.7606142377	0.7240018359	1.050569488	0	0	yes	0	0
+ranked	rust	Polybench__gramschmidt	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	46572036	61576297	0.7563305731	0.8236576375	0.918258435	0	0	yes	0	0
+ranked	rust	Stanford__Bubblesort	Other	01fca2ff3	68974e5c7	3	1	3	58055861	77004113	0.7539319491	1.193894439	0.6314896227	0	0	yes	0	0
+ranked	rust	Polybench__jacobi-2d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	6009025	7981920	0.7528295197	0.7117931817	1.057652053	0	0	no	0	0
+ranked	rust	Polybench__symm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1253640	1691404	0.7411830645	0.6798678047	1.090187032	0	0	no	0	0
+ranked	rust	Polybench__heat-3d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4726855	6417785	0.7365243616	0.7665284421	0.9608571856	0	0	yes	0	0
+ranked	rust	Misc__whetstone	Floating point and math	01fca2ff3	68974e5c7	3	1	3	55629297	76640030	0.7258517122	0.8156837773	0.8898690061	0	0	no	0	0
+ranked	rust	Misc__flops-2	Floating point and math	01fca2ff3	68974e5c7	3	1	3	57794943	81881956	0.7058324669	0.8701296436	0.8111808075	0	0	yes	0	0
+ranked	rust	Adobe-C++__simple_types_constant_folding	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	86726360	124866788	0.6945510603	0.5564690708	1.248139558	0	0	yes	0	0
+ranked	rust	Polybench__nussinov	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	7127953	10336564	0.6895863074	0.6989352712	0.9866239919	0	0	yes	0	0
+ranked	rust	Polybench__covariance	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1635385	2396150	0.6825052689	0.5724484607	1.192256274	0	0	no	0	0
+ranked	rust	Polybench__syrk	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1600545	2388956	0.6699767597	0.6620051049	1.012041682	0	0	no	0	0
+ranked	rust	Misc__oourafft	Floating point and math	01fca2ff3	68974e5c7	3	1	3	562398100	839714447	0.6697492249	0.7401901662	0.9048339947	0	0	no	0	0
+ranked	rust	CoyoteBench__fftbench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	276335307	420200514	0.6576272465	0.8982079251	0.7321548031	0	0	yes	0	0
+ranked	rust	Polybench__gemm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1922450	2969287	0.6474449927	0.7321369132	0.8843222913	0	0	no	0	0
+ranked	rust	CoyoteBench__lpbench	Other	01fca2ff3	68974e5c7	3	1	3	35775054	55381959	0.6459694573	0.6847026994	0.943430569	0	0	yes	0	0
+ranked	rust	Misc__flops-4	Floating point and math	01fca2ff3	68974e5c7	3	1	3	42763426	66426983	0.6437658925	0.5461784938	1.178673089	0	0	yes	0	0
+ranked	rust	Stanford__Puzzle	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	132582440	213289160	0.6216088994	0.5833870885	1.065517067	0	0	yes	0	0
+ranked	rust	qbench	Quake C	01fca2ff3	68974e5c7	3	20	3	2931636990	4857264967	0.603557148	0.5831451366	1.035003312	0	0	n/a	0	0
+ranked	rust	BenchmarkGame__partialsums	Floating point and math	01fca2ff3	68974e5c7	3	1	3	1393623154	2454563292	0.56776827	0.5949060554	0.9543830742	0	0	no	0	0
+ranked	rust	Linpack__linpack-pc	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1970189169	3486920551	0.5650226726	0.6009678887	0.9401877925	0	0	no	0	0
+ranked	rust	CoyoteBench__huffbench	Other	01fca2ff3	68974e5c7	3	1	3	3330580093	5918746780	0.5627171117	0.3516279557	1.600319607	0	0	yes	0	0
+ranked	rust	Misc__perlin	Floating point and math	01fca2ff3	68974e5c7	3	1	3	3979174479	7322482519	0.5434187748	0.5054535854	1.075111129	0	0	no	0	0
+ranked	rust	Shootout__methcall	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1684070182	3267056890	0.5154701123	0.6023740627	0.8557309224	0	0	yes	0	0
+ranked	rust	Dhrystone__dry	Dhrystone	01fca2ff3	68974e5c7	3	1	3	152481375	300979965	0.5066163623	0.5177848455	0.9784302625	0	0	yes	0	0
+ranked	rust	Misc__dt	Other	01fca2ff3	68974e5c7	3	1	3	537327006	1074285041	0.5001717286	0.6378118557	0.7841994848	0	0	yes	0	0
+ranked	rust	BenchmarkGame__puzzle	Other	01fca2ff3	68974e5c7	3	1	3	344184250	695413404	0.4949347367	0.56507542	0.875873767	0	0	yes	0	0
+ranked	rust	Shootout-C++__methcall	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1800652299	3669153221	0.4907541851	0.5165905611	0.9499867439	0	0	yes	0	0
+ranked	rust	Stanford__Perm	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	62503305	131721691	0.4745103447	0.5975134797	0.7941416567	0	0	yes	0	0
+ranked	rust	Dhrystone__fldry	Dhrystone	01fca2ff3	68974e5c7	3	1	3	533405772	1124615666	0.4743004994	0.5010384422	0.9466349474	0	0	yes	0	0
+ranked	rust	Polybench__deriche	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	7195745	15788862	0.4557481724	0.2817240487	1.617711283	0	0	no	0	0
+ranked	rust	Stanford__Towers	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	57185766	128643879	0.4445276872	0.5681616777	0.7823964633	0	0	yes	0	0
+ranked	rust	Shootout__strcat	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	140240347	331783445	0.4226863911	0.3311077322	1.276582665	0	0	yes	0	0
+ranked	rust	Shootout-C++__ackermann	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1990311523	5392825068	0.3690665835	0.7117969948	0.5184997775	0	0	yes	0	0
+ranked	rust	Misc__pi	Floating point and math	01fca2ff3	68974e5c7	3	1	3	208502019	603524699	0.3454738793	0.2779129674	1.24310097	0	0	no	0	0
+ranked	rust	d3simd	Doom 3 SIMD	01fca2ff3	68974e5c7	3	20	3	73888293377	218273439489	0.3385125261	0.3113682997	1.087177231	0	0	n/a	0	0
+ranked	rust	BenchmarkGame__recursive	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	2465866860	8900186576	0.277057884	0.4120322521	0.6724179541	0	0	yes	0	0
+ranked	rust	Misc-C++__mandel-text	Floating point and math	01fca2ff3	68974e5c7	3	1	3	8566830	47879792	0.1789237096	0.1964938766	0.9105816053	0	0	yes	0	0
+ranked	rust	Shootout__ackermann	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	10044209	61407941	0.1635653115	0.3592786336	0.4552603362	0	0	yes	0	0
+all_positive	rust	Shootout__nestedloop	Other	01fca2ff3	68974e5c7	3	1	3	43049	28073	1.53346632	0.5297541601	2.894675371	0.53346632	0.4275307415	yes	43.2699336	41.24445721
+all_positive	rust	Polybench__gesummv	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	677576	485543	1.395501531	1.550095918	0.9002678574	0.3955015313	0.3332538713	yes	32.07948536	32.1494426
+all_positive	rust	Misc__revertBits	Other	01fca2ff3	68974e5c7	3	1	3	50332	40207	1.251821822	0.633955209	1.974621873	0.2518218221	0.2245999479	no	20.42549476	21.66745462
+all_positive	rust	Polybench__mvt	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	684275	656931	1.041623854	1.276999563	0.8156806659	0.04162385395	0.04078089347	yes	3.376148277	3.934186837
+all_positive	rust	Polybench__bicg	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	529254	523772	1.010466386	1.028544129	0.98242395	0.01046638614	0.01041199272	yes	0.8489380047	1.004458736
+all_positive	rust	Misc-C++__stepanov_v1p2	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	1031884242	1034521753	0.9974505021	0.757740182	1.316348962	0	0	yes	0	0
+all_positive	rust	Adobe-C++__stepanov_vector	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	37979143	38231793	0.9933916257	0.7413213176	1.340028409	0	0	yes	0	0
+all_positive	rust	Stanford__RealMM	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	2664708	2690989	0.9902337022	0.848544175	1.166979553	0	0	yes	0	0
+all_positive	rust	McGill__chomp	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	967573603	980127592	0.9871914748	0.8454168419	1.167697904	0	0	yes	0	0
+all_positive	rust	Misc__flops-7	Floating point and math	01fca2ff3	68974e5c7	3	1	3	37639919	38168036	0.9861633698	0.831387007	1.186166444	0	0	yes	0	0
+all_positive	rust	Polybench__ludcmp	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	12051088	12229977	0.9853729079	0.8905291481	1.106502701	0	0	yes	0	0
+all_positive	rust	Adobe-C++__stepanov_abstraction	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	5001168	5081652	0.9841618434	0.7648154918	1.286796429	0	0	yes	0	0
+all_positive	rust	Shootout-C++__moments	Floating point and math	01fca2ff3	68974e5c7	3	1	3	15579431	15858589	0.9823970468	0.9808599976	1.001567042	0	0	yes	0	0
+all_positive	rust	Polybench__floyd-warshall	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	33940062	34568590	0.9818179451	0.8757747883	1.121084962	0	0	yes	0	0
+all_positive	rust	Misc__ffbench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	1792797930	1836770831	0.9760596694	0.9332295697	1.045894495	0	0	yes	0	0
+all_positive	rust	Polybench__adi	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	10936151	11309436	0.9669934911	0.8006297432	1.207791116	0	0	no	0	0
+all_positive	rust	McGill__queens	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1060109815	1099091221	0.9645330567	1.236387411	0.7801220301	0	0	yes	0	0
+all_positive	rust	Misc-C++__bigfib	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	137024309	142552413	0.9612205512	0.9543508819	1.007198264	0	0	yes	0	0
+all_positive	rust	Misc__salsa20	Other	01fca2ff3	68974e5c7	3	1	3	158527364	165114744	0.9601042291	0.8944716028	1.073375864	0	0	yes	0	0
+all_positive	rust	Shootout-C++__hash2	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	831484114	869284101	0.9565159573	0.9679228233	0.9882151079	0	0	yes	0	0
+all_positive	rust	Stanford__Quicksort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	100947896	105671811	0.9552963562	0.9067852944	1.053497848	0	0	yes	0	0
+all_positive	rust	Adobe-C++__functionobjects	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1847869149	1937662070	0.9536591429	0.9570219107	0.9964862166	0	0	yes	0	0
+all_positive	rust	Polybench__trisolv	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	259211	271819	0.9536161931	0.8132946098	1.172534751	0	0	yes	0	0
+all_positive	rust	Shootout-C++__ary3	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	105049711	110197218	0.9532882309	0.6954517755	1.370746707	0	0	yes	0	0
+all_positive	rust	Misc-C++__stepanov_container	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	18992332735	19928308783	0.953032841	0.9783191339	0.9741533288	0	0	yes	0	0
+all_positive	rust	Shootout-C++__ary2	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	6521653	6851635	0.9518389406	0.7685050841	1.238559068	0	0	yes	0	0
+all_positive	rust	Shootout__ary3	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	104137807	109590827	0.9502420034	0.7149629937	1.329078584	0	0	yes	0	0
+all_positive	rust	Shootout__heapsort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	493363175	521788649	0.9455230119	0.7720173594	1.224743201	0	0	yes	0	0
+all_positive	rust	Shootout__lists	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	1890560300	2009802931	0.9406694909	1.086604379	0.8656963925	0	0	yes	0	0
+all_positive	rust	Stanford__Treesort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	281125477	299956140	0.9372219452	0.8961551309	1.045825564	0	0	yes	0	0
+all_positive	rust	BenchmarkGame__n-body	Floating point and math	01fca2ff3	68974e5c7	3	1	3	2034300706	2172364547	0.9364453626	1.014770554	0.9228148753	0	0	yes	0	0
+all_positive	rust	Shootout-C++__heapsort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	491225478	525075174	0.9355336194	0.7720178515	1.211803092	0	0	yes	0	0
+all_positive	rust	Misc__flops-1	Floating point and math	01fca2ff3	68974e5c7	3	1	3	43800130	47275534	0.9264862032	0.8023755233	1.154679045	0	0	yes	0	0
+all_positive	rust	Polybench__seidel-2d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	17197172	18656310	0.9217884994	0.7557846733	1.21964434	0	0	no	0	0
+all_positive	rust	Misc-C++__Large-ray	Copy-heavy ray tracer	01fca2ff3	68974e5c7	3	1	3	1892872145	2067293068	0.915628352	0.9583379877	0.9554336401	0	0	yes	0	0
+all_positive	rust	Polybench__lu	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	13093285	14324053	0.9140768329	0.7973340037	1.146416469	0	0	yes	0	0
+all_positive	rust	Misc__himenobmtxpa	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4183103757	4593567077	0.9106438824	0.8946419672	1.01788639	0	0	no	0	0
+all_positive	rust	Misc__fp-convert	Floating point and math	01fca2ff3	68974e5c7	3	1	3	2055090135	2259960255	0.9093479102	0.8440685558	1.077338925	0	0	no	0	0
+all_positive	rust	Adobe-C++__simple_types_loop_invariant	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	460535704	508654397	0.9054000255	0.9222238647	0.9817573153	0	0	yes	0	0
+all_positive	rust	Shootout-C++__spellcheck	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	391164	432728	0.9039489009	0.6509647705	1.388629526	0	0	yes	0	0
+all_positive	rust	Shootout-C++__hello	Other	01fca2ff3	68974e5c7	3	1	3	238431	264232	0.9023547489	0.6326067678	1.426407043	0	0	yes	0	0
+all_positive	rust	Polybench__doitgen	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	3623500	4034183	0.8981992141	0.8291534068	1.083272657	0	0	yes	0	0
+all_positive	rust	Adobe-C++__loop_unroll	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	288478906	323265525	0.892389951	0.9269247717	0.9627425852	0	0	yes	0	0
+all_positive	rust	Misc__matmul_f64_4x4	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	139446140	157309581	0.8864440367	0.9924307355	0.8932049412	0	0	yes	0	0
+all_positive	rust	Shootout-C++__EH-except	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	51869272	59140919	0.8770454176	0.8358855778	1.049240998	0	0	yes	0	0
+all_positive	rust	Misc__flops-3	Floating point and math	01fca2ff3	68974e5c7	3	1	3	72780766	83246363	0.8742816308	0.9154909237	0.9549866723	0	0	yes	0	0
+all_positive	rust	Shootout-C++__sieve	Other	01fca2ff3	68974e5c7	3	1	3	553712061	639152641	0.8663221044	0.8434174782	1.027156926	0	0	yes	0	0
+all_positive	rust	Shootout-C++__ary	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4643793	5410038	0.8583660595	0.7102608077	1.208522349	0	0	yes	0	0
+all_positive	rust	Polybench__cholesky	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	7180446	8380528	0.8568011467	0.7565857295	1.132457451	0	0	yes	0	0
+all_positive	rust	Misc__ReedSolomon	Other	01fca2ff3	68974e5c7	3	1	3	915549610	1071064822	0.8548031746	0.901541755	0.9481570541	0	0	yes	0	0
+all_positive	rust	BenchmarkGame__Large-fasta	Floating point and math	01fca2ff3	68974e5c7	3	1	3	3258429427	3815177888	0.8540701175	0.8207500805	1.040597056	0	0	yes	0	0
+all_positive	rust	Misc-C++__oopack_v1p8	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	279290431	327797677	0.8520207756	0.5362876775	1.588738305	0	0	yes	0	0
+all_positive	rust	Shootout-C++__random	Other	01fca2ff3	68974e5c7	3	1	3	48368443	57069253	0.8475394448	0.9059821962	0.9354923842	0	0	yes	0	0
+all_positive	rust	Shootout-C++__hash	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	183338813	216669229	0.84616913	0.8456346409	1.000632057	0	0	yes	0	0
+all_positive	rust	Shootout__random	Other	01fca2ff3	68974e5c7	3	1	3	480195735	567881728	0.8455910999	0.8423391658	1.003860599	0	0	yes	0	0
+all_positive	rust	Shootout-C++__reversefile	Other	01fca2ff3	68974e5c7	3	1	3	265237	314204	0.8441553895	0.6141514649	1.37450684	0	0	yes	0	0
+all_positive	rust	Shootout-C++__strcat	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	111091821	131632167	0.8439564852	0.9221057159	0.9152491635	0	0	yes	0	0
+all_positive	rust	Misc__fbench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	6165241947	7332404965	0.8408212553	0.9038044014	0.9303133	0	0	yes	0	0
+all_positive	rust	Misc__richards_benchmark	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	275839107	328260875	0.8403045505	0.9606941927	0.8746847403	0	0	yes	0	0
+all_positive	rust	Misc__flops-6	Floating point and math	01fca2ff3	68974e5c7	3	1	3	37638724	45051726	0.8354557603	0.5963047773	1.401054951	0	0	yes	0	0
+all_positive	rust	Polybench__jacobi-1d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	207754	250466	0.8294698682	0.7035401982	1.178994278	0	0	no	0	0
+all_positive	rust	Polybench__gemver	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1167485	1411721	0.826994144	0.8127089285	1.017577284	0	0	yes	0	0
+all_positive	rust	BenchmarkGame__fannkuch	Other	01fca2ff3	68974e5c7	3	1	3	7650363731	9351478173	0.8180913851	0.9597878508	0.8523668896	0	0	yes	0	0
+all_positive	rust	McGill__misr	Other	01fca2ff3	68974e5c7	3	1	3	99419070	121909595	0.8155147263	0.8264824721	0.9867296087	0	0	no	0	0
+all_positive	rust	q3	Quake III	01fca2ff3	68974e5c7	3	20	3	43687673276	53750079569	0.8127927182	0.7579873611	1.072303788	0	0	n/a	0	0
+all_positive	rust	Shootout__hash	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	949587408	1169089441	0.8122453037	0.8255000752	0.983943343	0	0	yes	0	0
+all_positive	rust	Shootout-C++__wc	Other	01fca2ff3	68974e5c7	3	1	3	402274	495300	0.8121825156	0.6500144733	1.249483741	0	0	yes	0	0
+all_positive	rust	Stanford__Queens	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	38638075	47697651	0.8100624284	0.8939072911	0.9062040734	0	0	yes	0	0
+all_positive	rust	Shootout-C++__matrix	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	524382459	647587075	0.8097481856	0.5946235288	1.361782954	0	0	yes	0	0
+all_positive	rust	Shootout-C++__lists1	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	219924972	271817327	0.8090910702	0.7522679043	1.075535811	0	0	yes	0	0
+all_positive	rust	Stanford__IntMM	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1789819	2217699	0.8070612829	0.8708424851	0.9267591978	0	0	yes	0	0
+all_positive	rust	Polybench__3mm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	2106405	2610792	0.8068069	0.6807121176	1.185239515	0	0	yes	0	0
+all_positive	rust	Shootout-C++__nestedloop	Other	01fca2ff3	68974e5c7	3	1	3	358816	446888	0.8029215374	0.6448185971	1.245189796	0	0	yes	0	0
+all_positive	rust	Shootout__matrix	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	697191628	869702152	0.8016441335	0.6486866321	1.235795674	0	0	yes	0	0
+all_positive	rust	Misc__flops-8	Floating point and math	01fca2ff3	68974e5c7	3	1	3	39160328	49014452	0.7989547246	0.5743672551	1.391017189	0	0	yes	0	0
+all_positive	rust	Polybench__atax	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	395505	495182	0.7987063342	0.6407474457	1.246522853	0	0	no	0	0
+all_positive	rust	Polybench__syr2k	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	2566659	3218786	0.7973997029	0.8217749681	0.9703382724	0	0	no	0	0
+all_positive	rust	Misc__flops-5	Floating point and math	01fca2ff3	68974e5c7	3	1	3	39634964	49985847	0.792923725	0.60409008	1.312591865	0	0	yes	0	0
+all_positive	rust	Stanford__FloatMM	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1549791775	1955924837	0.7923575312	0.7073099467	1.1202409	0	0	no	0	0
+all_positive	rust	Polybench__durbin	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	810838	1029423	0.7876626032	0.81718159	0.9638770781	0	0	yes	0	0
+all_positive	rust	BenchmarkGame__nsieve-bits	Other	01fca2ff3	68974e5c7	3	1	3	1328120899	1693049191	0.7844549976	0.9220523389	0.850770574	0	0	yes	0	0
+all_positive	rust	Shootout-C++__sumcol	Other	01fca2ff3	68974e5c7	3	1	3	369706	472987	0.781640933	0.647108228	1.207898307	0	0	yes	0	0
+all_positive	rust	Polybench__2mm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1434076	1852193	0.7742584061	0.6738580545	1.148993324	0	0	no	0	0
+all_positive	rust	Polybench__fdtd-2d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4944545	6391567	0.7736045011	0.7164485341	1.079776794	0	0	yes	0	0
+all_positive	rust	Stanford__Oscar	Floating point and math	01fca2ff3	68974e5c7	3	1	3	7026963	9085392	0.7734353124	0.8173019974	0.9463274468	0	0	yes	0	0
+all_positive	rust	Shootout__sieve	Other	01fca2ff3	68974e5c7	3	1	3	1012930540	1326536965	0.7635901349	0.9740117668	0.7839639734	0	0	yes	0	0
+all_positive	rust	CoyoteBench__almabench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	101078175	132751043	0.7614115318	0.7760672378	0.9811154172	0	0	yes	0	0
+all_positive	rust	Shootout-C++__lists	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	607108468	798181835	0.7606142377	0.7240018359	1.050569488	0	0	yes	0	0
+all_positive	rust	Polybench__gramschmidt	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	46572036	61576297	0.7563305731	0.8236576375	0.918258435	0	0	yes	0	0
+all_positive	rust	Stanford__Bubblesort	Other	01fca2ff3	68974e5c7	3	1	3	58055861	77004113	0.7539319491	1.193894439	0.6314896227	0	0	yes	0	0
+all_positive	rust	Polybench__jacobi-2d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	6009025	7981920	0.7528295197	0.7117931817	1.057652053	0	0	no	0	0
+all_positive	rust	Polybench__symm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1253640	1691404	0.7411830645	0.6798678047	1.090187032	0	0	no	0	0
+all_positive	rust	Polybench__heat-3d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4726855	6417785	0.7365243616	0.7665284421	0.9608571856	0	0	yes	0	0
+all_positive	rust	Misc__whetstone	Floating point and math	01fca2ff3	68974e5c7	3	1	3	55629297	76640030	0.7258517122	0.8156837773	0.8898690061	0	0	no	0	0
+all_positive	rust	Misc__flops-2	Floating point and math	01fca2ff3	68974e5c7	3	1	3	57794943	81881956	0.7058324669	0.8701296436	0.8111808075	0	0	yes	0	0
+all_positive	rust	Adobe-C++__simple_types_constant_folding	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	86726360	124866788	0.6945510603	0.5564690708	1.248139558	0	0	yes	0	0
+all_positive	rust	Polybench__nussinov	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	7127953	10336564	0.6895863074	0.6989352712	0.9866239919	0	0	yes	0	0
+all_positive	rust	Polybench__covariance	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1635385	2396150	0.6825052689	0.5724484607	1.192256274	0	0	no	0	0
+all_positive	rust	McGill__exptree	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	105948	157437	0.6729548962	0.6274821176	1.072468645	0	0	yes	0	0
+all_positive	rust	Polybench__syrk	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1600545	2388956	0.6699767597	0.6620051049	1.012041682	0	0	no	0	0
+all_positive	rust	Misc__oourafft	Floating point and math	01fca2ff3	68974e5c7	3	1	3	562398100	839714447	0.6697492249	0.7401901662	0.9048339947	0	0	no	0	0
+all_positive	rust	CoyoteBench__fftbench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	276335307	420200514	0.6576272465	0.8982079251	0.7321548031	0	0	yes	0	0
+all_positive	rust	Polybench__gemm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1922450	2969287	0.6474449927	0.7321369132	0.8843222913	0	0	no	0	0
+all_positive	rust	CoyoteBench__lpbench	Other	01fca2ff3	68974e5c7	3	1	3	35775054	55381959	0.6459694573	0.6847026994	0.943430569	0	0	yes	0	0
+all_positive	rust	Misc__flops-4	Floating point and math	01fca2ff3	68974e5c7	3	1	3	42763426	66426983	0.6437658925	0.5461784938	1.178673089	0	0	yes	0	0
+all_positive	rust	Polybench__trmm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	963440	1502350	0.6412886478	0.5745108151	1.116234248	0	0	yes	0	0
+all_positive	rust	Shootout-C++__wordfreq	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	81686	130005	0.6283296796	0.4718703808	1.331572621	0	0	yes	0	0
+all_positive	rust	Stanford__Puzzle	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	132582440	213289160	0.6216088994	0.5833870885	1.065517067	0	0	yes	0	0
+all_positive	rust	Shootout__hello	Other	01fca2ff3	68974e5c7	3	1	3	27942	46044	0.6068543133	0.5854901864	1.0364893	0	0	yes	0	0
+all_positive	rust	qbench	Quake C	01fca2ff3	68974e5c7	3	20	3	2931636990	4857264967	0.603557148	0.5831451366	1.035003312	0	0	n/a	0	0
+all_positive	rust	BenchmarkGame__partialsums	Floating point and math	01fca2ff3	68974e5c7	3	1	3	1393623154	2454563292	0.56776827	0.5949060554	0.9543830742	0	0	no	0	0
+all_positive	rust	Linpack__linpack-pc	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1970189169	3486920551	0.5650226726	0.6009678887	0.9401877925	0	0	no	0	0
+all_positive	rust	CoyoteBench__huffbench	Other	01fca2ff3	68974e5c7	3	1	3	3330580093	5918746780	0.5627171117	0.3516279557	1.600319607	0	0	yes	0	0
+all_positive	rust	Misc__perlin	Floating point and math	01fca2ff3	68974e5c7	3	1	3	3979174479	7322482519	0.5434187748	0.5054535854	1.075111129	0	0	no	0	0
+all_positive	rust	Shootout__methcall	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1684070182	3267056890	0.5154701123	0.6023740627	0.8557309224	0	0	yes	0	0
+all_positive	rust	Dhrystone__dry	Dhrystone	01fca2ff3	68974e5c7	3	1	3	152481375	300979965	0.5066163623	0.5177848455	0.9784302625	0	0	yes	0	0
+all_positive	rust	Misc__dt	Other	01fca2ff3	68974e5c7	3	1	3	537327006	1074285041	0.5001717286	0.6378118557	0.7841994848	0	0	yes	0	0
+all_positive	rust	BenchmarkGame__puzzle	Other	01fca2ff3	68974e5c7	3	1	3	344184250	695413404	0.4949347367	0.56507542	0.875873767	0	0	yes	0	0
+all_positive	rust	Shootout-C++__methcall	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1800652299	3669153221	0.4907541851	0.5165905611	0.9499867439	0	0	yes	0	0
+all_positive	rust	Stanford__Perm	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	62503305	131721691	0.4745103447	0.5975134797	0.7941416567	0	0	yes	0	0
+all_positive	rust	Dhrystone__fldry	Dhrystone	01fca2ff3	68974e5c7	3	1	3	533405772	1124615666	0.4743004994	0.5010384422	0.9466349474	0	0	yes	0	0
+all_positive	rust	Polybench__deriche	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	7195745	15788862	0.4557481724	0.2817240487	1.617711283	0	0	no	0	0
+all_positive	rust	Stanford__Towers	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	57185766	128643879	0.4445276872	0.5681616777	0.7823964633	0	0	yes	0	0
+all_positive	rust	Shootout__strcat	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	140240347	331783445	0.4226863911	0.3311077322	1.276582665	0	0	yes	0	0
+all_positive	rust	Shootout-C++__ackermann	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1990311523	5392825068	0.3690665835	0.7117969948	0.5184997775	0	0	yes	0	0
+all_positive	rust	Misc__pi	Floating point and math	01fca2ff3	68974e5c7	3	1	3	208502019	603524699	0.3454738793	0.2779129674	1.24310097	0	0	no	0	0
+all_positive	rust	d3simd	Doom 3 SIMD	01fca2ff3	68974e5c7	3	20	3	73888293377	218273439489	0.3385125261	0.3113682997	1.087177231	0	0	n/a	0	0
+all_positive	rust	BenchmarkGame__recursive	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	2465866860	8900186576	0.277057884	0.4120322521	0.6724179541	0	0	yes	0	0
+all_positive	rust	Misc-C++__mandel-text	Floating point and math	01fca2ff3	68974e5c7	3	1	3	8566830	47879792	0.1789237096	0.1964938766	0.9105816053	0	0	yes	0	0
+all_positive	rust	Shootout__ackermann	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	10044209	61407941	0.1635653115	0.3592786336	0.4552603362	0	0	yes	0	0
+all_positive	rust	Shootout-C++__fibo	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	348895	6325986646	5.515266148e-05	1.59000913e-05	3.468700929	0	0	yes	0	0
+all_positive	rust	Shootout__fib2	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	63050	6327156008	9.964982675e-06	1.510971044e-06	6.595085137	0	0	yes	0	0
+whole	rust	Polybench__gesummv	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	3119444	2963204	1.052726711	1.155928861	0.9107192893	0.05272671068	0.05138366545	yes	100	100
+whole	rust	Polybench__mvt	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	3120015	3124301	0.9986281731	1.101859756	0.9063115044	0	0	yes	0	0
+whole	rust	Misc-C++__stepanov_v1p2	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	1034317920	1036972549	0.99744002	0.7580726008	1.315757909	0	0	yes	0	0
+whole	rust	Stanford__RealMM	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	5106694	5139493	0.9936182421	0.8915856242	1.114439505	0	0	yes	0	0
+whole	rust	Adobe-C++__stepanov_vector	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	40412821	40682589	0.9933689569	0.7499889359	1.324511482	0	0	yes	0	0
+whole	rust	Shootout__nestedloop	Other	01fca2ff3	68974e5c7	3	1	3	2477576	2496162	0.9925541692	1.001075612	0.9914877127	0	0	yes	0	0
+whole	rust	Polybench__bicg	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	2971122	3001433	0.9899011572	1.017238772	0.9731256658	0	0	yes	0	0
+whole	rust	Misc__revertBits	Other	01fca2ff3	68974e5c7	3	1	3	2492200	2517868	0.989805661	1.001163166	0.9886556899	0	0	no	0	0
+whole	rust	McGill__chomp	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	970007281	982578388	0.9872060009	0.8457378413	1.167271881	0	0	yes	0	0
+whole	rust	Adobe-C++__stepanov_abstraction	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	7434846	7532448	0.9870424595	0.8194058841	1.204583075	0	0	yes	0	0
+whole	rust	Misc__flops-7	Floating point and math	01fca2ff3	68974e5c7	3	1	3	40081905	40616540	0.9868370127	0.8367092724	1.179426409	0	0	yes	0	0
+whole	rust	Polybench__ludcmp	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	14492549	14706530	0.9854499328	0.8976658533	1.097791488	0	0	yes	0	0
+whole	rust	Polybench__trisolv	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	2694951	2739189	0.9838499644	0.9849282977	0.9989051656	0	0	yes	0	0
+whole	rust	Shootout-C++__moments	Floating point and math	01fca2ff3	68974e5c7	3	1	3	18020892	18335142	0.9828607818	0.9829208376	0.9999389007	0	0	yes	0	0
+whole	rust	Polybench__floyd-warshall	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	36373740	37019386	0.9825592461	0.8780192057	1.119063501	0	0	yes	0	0
+whole	rust	Shootout__hello	Other	01fca2ff3	68974e5c7	3	1	3	2462469	2514133	0.97945057	1.005600483	0.9739957238	0	0	yes	0	0
+whole	rust	Shootout-C++__hello	Other	01fca2ff3	68974e5c7	3	1	3	2674171	2731602	0.9789753412	0.9666102348	1.012792236	0	0	yes	0	0
+whole	rust	Misc__ffbench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	1795239391	1839247384	0.9760728256	0.933300867	1.045828693	0	0	yes	0	0
+whole	rust	Shootout-C++__spellcheck	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	2826904	2900098	0.9747615425	0.9547629839	1.020946098	0	0	yes	0	0
+whole	rust	Polybench__jacobi-1d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	2649622	2728127	0.971223847	0.9662680802	1.00512877	0	0	no	0	0
+whole	rust	Polybench__adi	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	13356850	13753645	0.9711498297	0.832569414	1.166449083	0	0	no	0	0
+whole	rust	Shootout-C++__reversefile	Other	01fca2ff3	68974e5c7	3	1	3	2700977	2781574	0.9710246788	0.962127564	1.009247334	0	0	yes	0	0
+whole	rust	Shootout-C++__wordfreq	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	2516213	2598094	0.9684842042	0.978604629	0.989658311	0	0	yes	0	0
+whole	rust	McGill__exptree	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	2547816	2635098	0.9668771332	0.9905995455	0.97605247	0	0	yes	0	0
+whole	rust	McGill__queens	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1062542930	1101540211	0.9645974967	1.235932724	0.7804611675	0	0	yes	0	0
+whole	rust	Shootout-C++__ary2	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	8954768	9300625	0.9628135744	0.8005249117	1.202727811	0	0	yes	0	0
+whole	rust	Misc-C++__bigfib	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	139457987	145003209	0.961757936	0.9546746116	1.007419622	0	0	yes	0	0
+whole	rust	Misc__salsa20	Other	01fca2ff3	68974e5c7	3	1	3	160957496	167569102	0.9605440029	0.894972746	1.073266205	0	0	yes	0	0
+whole	rust	Shootout-C++__nestedloop	Other	01fca2ff3	68974e5c7	3	1	3	2794556	2914258	0.9589253937	0.9448977076	1.014845719	0	0	yes	0	0
+whole	rust	Shootout-C++__wc	Other	01fca2ff3	68974e5c7	3	1	3	2836801	2963389	0.9572826922	0.943701871	1.014391008	0	0	yes	0	0
+whole	rust	Shootout-C++__hash2	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	833917792	871734897	0.9566185716	0.9679724001	0.9882705039	0	0	yes	0	0
+whole	rust	Stanford__Quicksort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	103381011	108120801	0.9561620895	0.9090952741	1.051773248	0	0	yes	0	0
+whole	rust	Polybench__atax	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	2837373	2972843	0.954430826	0.9173239164	1.040451261	0	0	no	0	0
+whole	rust	Shootout-C++__sumcol	Other	01fca2ff3	68974e5c7	3	1	3	2805446	2940357	0.9541174762	0.9443323917	1.010361907	0	0	yes	0	0
+whole	rust	Shootout-C++__ary3	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	107491172	112673771	0.954003501	0.6982067145	1.366362542	0	0	yes	0	0
+whole	rust	Adobe-C++__functionobjects	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1850295103	1940131154	0.9536958876	0.95705205	0.996493229	0	0	yes	0	0
+whole	rust	Misc-C++__stepanov_container	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	18994774196	19930785336	0.9530369163	0.9783214213	0.9741552168	0	0	yes	0	0
+whole	rust	Shootout__ary3	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	106579268	112067380	0.9510284616	0.7175642436	1.325356538	0	0	yes	0	0
+whole	rust	Shootout__heapsort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	495789129	524257733	0.9456973122	0.7726428935	1.223977235	0	0	yes	0	0
+whole	rust	Shootout__lists	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	1892996163	2012279519	0.940722273	1.086566999	0.865774751	0	0	yes	0	0
+whole	rust	Stanford__Treesort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	283546176	302400349	0.9376516163	0.8966147953	1.045768619	0	0	yes	0	0
+whole	rust	BenchmarkGame__n-body	Floating point and math	01fca2ff3	68974e5c7	3	1	3	2036736569	2174841135	0.9364990096	1.014769813	0.9228684159	0	0	yes	0	0
+whole	rust	Shootout-C++__heapsort	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	493651432	527544258	0.9357535875	0.7726433831	1.211106712	0	0	yes	0	0
+whole	rust	Polybench__gemver	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	3607236	3869949	0.9321146093	0.8959786783	1.04033124	0	0	yes	0	0
+whole	rust	Polybench__seidel-2d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	19665031	21149453	0.9298127474	0.7744877788	1.200551865	0	0	no	0	0
+whole	rust	Misc__flops-1	Floating point and math	01fca2ff3	68974e5c7	3	1	3	46230262	49729892	0.9296272351	0.8061522022	1.153165907	0	0	yes	0	0
+whole	rust	Polybench__doitgen	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	6035812	6493121	0.9295702329	0.8606437478	1.080087127	0	0	yes	0	0
+whole	rust	Polybench__durbin	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	3252706	3507084	0.9274673775	0.9129709273	1.015878326	0	0	yes	0	0
+whole	rust	Polybench__lu	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	15561144	16817196	0.9253114491	0.8081437177	1.14498378	0	0	yes	0	0
+whole	rust	Misc-C++__Large-ray	Copy-heavy ray tracer	01fca2ff3	68974e5c7	3	1	3	1895292844	2069737277	0.9157166299	0.9583567236	0.9555070751	0	0	yes	0	0
+whole	rust	Misc__himenobmtxpa	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4185545218	4596043630	0.9106843962	0.8946631692	1.017907552	0	0	no	0	0
+whole	rust	Misc__fp-convert	Floating point and math	01fca2ff3	68974e5c7	3	1	3	2057516089	2262429339	0.909427779	0.844125367	1.077361035	0	0	no	0	0
+whole	rust	Adobe-C++__simple_types_loop_invariant	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	462968819	511103387	0.9058222481	0.9223841765	0.9820444356	0	0	yes	0	0
+whole	rust	Stanford__IntMM	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4222934	4666689	0.9049100979	0.9080492644	0.9965429558	0	0	yes	0	0
+whole	rust	Shootout-C++__ary	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	7078231	7876428	0.8986600271	0.7667895844	1.171977353	0	0	yes	0	0
+whole	rust	Polybench__2mm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	3868514	4318583	0.895783177	0.7841983443	1.142291594	0	0	no	0	0
+whole	rust	Polybench__3mm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4540843	5077182	0.8943628572	0.7694469483	1.162345057	0	0	yes	0	0
+whole	rust	Adobe-C++__loop_unroll	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	290917357	325715994	0.8931626397	0.9271389816	0.9633535612	0	0	yes	0	0
+whole	rust	Misc__matmul_f64_4x4	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	141872094	159778665	0.8879288984	0.9925179188	0.8946225369	0	0	yes	0	0
+whole	rust	Polybench__cholesky	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	9648305	10873671	0.887308895	0.7782638713	1.140113177	0	0	yes	0	0
+whole	rust	Polybench__symm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	3665952	4150342	0.8832891362	0.7845065672	1.125916816	0	0	no	0	0
+whole	rust	Shootout-C++__EH-except	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	54311258	61589423	0.8818276801	0.8388352838	1.051252489	0	0	yes	0	0
+whole	rust	Polybench__syr2k	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	5034518	5711929	0.8814041631	0.8578513503	1.027455588	0	0	no	0	0
+whole	rust	Misc__flops-3	Floating point and math	01fca2ff3	68974e5c7	3	1	3	75213055	85724637	0.8773796849	0.917090968	0.9566986433	0	0	yes	0	0
+whole	rust	Shootout-C++__sieve	Other	01fca2ff3	68974e5c7	3	1	3	556145176	641601631	0.8668076095	0.8436760638	1.027417568	0	0	yes	0	0
+whole	rust	Polybench__trmm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	3397878	3968740	0.8561603935	0.7332982892	1.16754724	0	0	yes	0	0
+whole	rust	Misc__ReedSolomon	Other	01fca2ff3	68974e5c7	3	1	3	917981899	1073543096	0.8550955266	0.9016096897	0.9484098678	0	0	yes	0	0
+whole	rust	BenchmarkGame__Large-fasta	Floating point and math	01fca2ff3	68974e5c7	3	1	3	3260841739	3817636826	0.8541518975	0.8208244814	1.040602366	0	0	yes	0	0
+whole	rust	Shootout-C++__random	Other	01fca2ff3	68974e5c7	3	1	3	50809904	59545806	0.8532910613	0.9112700638	0.9363756095	0	0	yes	0	0
+whole	rust	Misc-C++__oopack_v1p8	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	281724869	330264067	0.8530291277	0.5376359083	1.586629752	0	0	yes	0	0
+whole	rust	Shootout-C++__hash	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	185777264	219119698	0.8478346114	0.8463651278	1.001736229	0	0	yes	0	0
+whole	rust	Shootout-C++__strcat	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	113530272	134082636	0.8467186758	0.9225369254	0.9178154852	0	0	yes	0	0
+whole	rust	Shootout__random	Other	01fca2ff3	68974e5c7	3	1	3	482629413	570332524	0.8462246018	0.8428568302	1.003995663	0	0	yes	0	0
+whole	rust	Misc__flops-6	Floating point and math	01fca2ff3	68974e5c7	3	1	3	40078475	47509954	0.8435805894	0.6041844479	1.396230228	0	0	yes	0	0
+whole	rust	Misc__richards_benchmark	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	278277558	330711344	0.8414515046	0.9608125067	0.8757707656	0	0	yes	0	0
+whole	rust	Misc__fbench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	6167674236	7334883239	0.8408687685	0.9038168049	0.9303531024	0	0	yes	0	0
+whole	rust	Polybench__covariance	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4067674	4874424	0.8344932653	0.6970168584	1.197235411	0	0	no	0	0
+whole	rust	Polybench__fdtd-2d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	7356857	8850505	0.8312358447	0.7458378217	1.114499454	0	0	yes	0	0
+whole	rust	Polybench__syrk	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4034983	4855346	0.8310392297	0.7442629119	1.116593634	0	0	no	0	0
+whole	rust	Stanford__Oscar	Floating point and math	01fca2ff3	68974e5c7	3	1	3	9465414	11535861	0.820520809	0.8316454934	0.9866232854	0	0	yes	0	0
+whole	rust	Stanford__Queens	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	41076526	50148120	0.8191040063	0.895426165	0.914764431	0	0	yes	0	0
+whole	rust	McGill__misr	Other	01fca2ff3	68974e5c7	3	1	3	101851359	124387869	0.8188206762	0.8275702512	0.9894273929	0	0	no	0	0
+whole	rust	BenchmarkGame__fannkuch	Other	01fca2ff3	68974e5c7	3	1	3	7652796846	9353927163	0.8181373142	0.9597945495	0.8524087937	0	0	yes	0	0
+whole	rust	q3	Quake III	01fca2ff3	68974e5c7	3	20	3	43690109139	53752556157	0.8128005859	0.7579926281	1.072306716	0	0	n/a	0	0
+whole	rust	Shootout__hash	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	952025859	1171539910	0.8126277653	0.8256364752	0.9842440223	0	0	yes	0	0
+whole	rust	Shootout-C++__lists1	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	222345671	274261536	0.8107067227	0.7529920186	1.076647166	0	0	yes	0	0
+whole	rust	Shootout-C++__matrix	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	526850318	650080218	0.8104389326	0.5949836018	1.36211978	0	0	yes	0	0
+whole	rust	Misc__flops-8	Floating point and math	01fca2ff3	68974e5c7	3	1	3	41600079	51472680	0.8081972611	0.5824050059	1.387689414	0	0	yes	0	0
+whole	rust	Polybench__jacobi-2d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	8421337	10440858	0.8065751876	0.7415245117	1.087725591	0	0	no	0	0
+whole	rust	Polybench__heat-3d	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	7159144	8896059	0.8047545548	0.79420929	1.01327769	0	0	yes	0	0
+whole	rust	Misc__flops-5	Floating point and math	01fca2ff3	68974e5c7	3	1	3	42074715	52444075	0.8022777597	0.6117979596	1.311344288	0	0	yes	0	0
+whole	rust	Shootout__matrix	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	699603940	872161090	0.8021499102	0.6489201488	1.23613038	0	0	yes	0	0
+whole	rust	Polybench__gemm	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	4356888	5435677	0.8015354849	0.7906745846	1.013736246	0	0	no	0	0
+whole	rust	Stanford__FloatMM	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1552227638	1958401425	0.7925993201	0.7074569265	1.120349933	0	0	no	0	0
+whole	rust	BenchmarkGame__nsieve-bits	Other	01fca2ff3	68974e5c7	3	1	3	1330533211	1695508129	0.7847400955	0.9221096501	0.8510268767	0	0	yes	0	0
+whole	rust	CoyoteBench__almabench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	103508307	135205401	0.7655634038	0.7776463976	0.9844620976	0	0	yes	0	0
+whole	rust	Polybench__gramschmidt	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	49010487	64026766	0.765468726	0.8263555179	0.9263188899	0	0	yes	0	0
+whole	rust	Shootout__sieve	Other	01fca2ff3	68974e5c7	3	1	3	1015342852	1328995903	0.7639924621	0.9740431565	0.7843517579	0	0	yes	0	0
+whole	rust	Shootout-C++__lists	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	609529167	800626044	0.7613156874	0.7242845371	1.051127904	0	0	yes	0	0
+whole	rust	Stanford__Bubblesort	Other	01fca2ff3	68974e5c7	3	1	3	60491724	79480701	0.7610869461	1.190039965	0.6395473838	0	0	yes	0	0
+whole	rust	Polybench__nussinov	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	9560242	12814838	0.7460290953	0.7176466279	1.039549364	0	0	yes	0	0
+whole	rust	Misc__whetstone	Floating point and math	01fca2ff3	68974e5c7	3	1	3	58071283	79088534	0.7342566623	0.8194194901	0.8960693163	0	0	no	0	0
+whole	rust	Misc__flops-2	Floating point and math	01fca2ff3	68974e5c7	3	1	3	60225075	84336314	0.7141060848	0.8733165908	0.817694399	0	0	yes	0	0
+whole	rust	Adobe-C++__simple_types_constant_folding	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	89194219	127359931	0.7003318728	0.5596441977	1.251387713	0	0	yes	0	0
+whole	rust	Misc__oourafft	Floating point and math	01fca2ff3	68974e5c7	3	1	3	564824054	842183531	0.6706662304	0.7404659164	0.9057354505	0	0	no	0	0
+whole	rust	CoyoteBench__lpbench	Other	01fca2ff3	68974e5c7	3	1	3	38217040	57830463	0.6608461703	0.6891657406	0.9589074607	0	0	yes	0	0
+whole	rust	CoyoteBench__fftbench	Floating point and math	01fca2ff3	68974e5c7	3	1	3	278765439	422654872	0.6595580874	0.8987339339	0.7338746903	0	0	yes	0	0
+whole	rust	Misc__flops-4	Floating point and math	01fca2ff3	68974e5c7	3	1	3	45203177	68885211	0.6562101842	0.5535280336	1.185504879	0	0	yes	0	0
+whole	rust	Stanford__Puzzle	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	135022191	215747388	0.6258346497	0.5848557511	1.070066676	0	0	yes	0	0
+whole	rust	qbench	Quake C	01fca2ff3	68974e5c7	3	20	3	2934072854	4859741555	0.6037508004	0.5832284544	1.035187491	0	0	n/a	0	0
+whole	rust	BenchmarkGame__partialsums	Floating point and math	01fca2ff3	68974e5c7	3	1	3	1396043853	2457007501	0.5681886817	0.5950490431	0.9548602562	0	0	no	0	0
+whole	rust	Linpack__linpack-pc	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	1972615123	3489389635	0.5653181013	0.6010581788	0.940538073	0	0	no	0	0
+whole	rust	CoyoteBench__huffbench	Other	01fca2ff3	68974e5c7	3	1	3	3333013208	5921195770	0.5628952896	0.351744033	1.600298049	0	0	yes	0	0
+whole	rust	Misc__perlin	Floating point and math	01fca2ff3	68974e5c7	3	1	3	3981616465	7324931023	0.5435705063	0.5055168812	1.075276665	0	0	no	0	0
+whole	rust	Polybench__deriche	Array and matrix loops	01fca2ff3	68974e5c7	3	1	3	9663604	18282005	0.5285855682	0.3160940884	1.672241233	0	0	no	0	0
+whole	rust	Shootout__methcall	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1686490881	3269501099	0.5158251458	0.6024586523	0.8562000791	0	0	yes	0	0
+whole	rust	Dhrystone__dry	Dhrystone	01fca2ff3	68974e5c7	3	1	3	154907329	303449049	0.5104887608	0.5187524044	0.9840701586	0	0	yes	0	0
+whole	rust	Misc__dt	Other	01fca2ff3	68974e5c7	3	1	3	539768992	1076733545	0.5013022902	0.6383988123	0.7852494092	0	0	yes	0	0
+whole	rust	BenchmarkGame__puzzle	Other	01fca2ff3	68974e5c7	3	1	3	346614382	697867762	0.4966763058	0.5655574992	0.87820656	0	0	yes	0	0
+whole	rust	Shootout-C++__methcall	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1803088162	3671629809	0.4910865898	0.5166722297	0.9504799399	0	0	yes	0	0
+whole	rust	Stanford__Perm	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	64939168	134198279	0.4839046259	0.5997430336	0.8068532668	0	0	yes	0	0
+whole	rust	Dhrystone__fldry	Dhrystone	01fca2ff3	68974e5c7	3	1	3	535826471	1127059875	0.475419703	0.5013417584	0.9482946413	0	0	yes	0	0
+whole	rust	Stanford__Towers	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	59621629	131120467	0.4547087908	0.5706529999	0.7968218705	0	0	yes	0	0
+whole	rust	Shootout__strcat	Containers, strings and allocation	01fca2ff3	68974e5c7	3	1	3	142670479	334237803	0.4268532097	0.3327726884	1.282717075	0	0	yes	0	0
+whole	rust	Shootout-C++__ackermann	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	1992745961	5395291458	0.3693490846	0.7118588835	0.5188515492	0	0	yes	0	0
+whole	rust	Misc__pi	Floating point and math	01fca2ff3	68974e5c7	3	1	3	210969878	606017842	0.3481248626	0.278966776	1.247907968	0	0	no	0	0
+whole	rust	d3simd	Doom 3 SIMD	01fca2ff3	68974e5c7	3	20	3	73890729240	218275916077	0.3385198448	0.3113706364	1.087192578	0	0	n/a	0	0
+whole	rust	BenchmarkGame__recursive	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	2468299149	8902664850	0.2772539673	0.4120883403	0.6728022615	0	0	yes	0	0
+whole	rust	Misc-C++__mandel-text	Floating point and math	01fca2ff3	68974e5c7	3	1	3	11008816	50328296	0.2187400901	0.2164624965	1.010521885	0	0	yes	0	0
+whole	rust	Shootout__ackermann	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	12474341	63862299	0.1953318499	0.3729118963	0.5238016052	0	0	yes	0	0
+whole	rust	Shootout-C++__fibo	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	2784635	6328454016	0.0004400182087	0.0001264946727	3.478551304	0	0	yes	0	0
+whole	rust	Shootout__fib2	Calls, recursion and dispatch	01fca2ff3	68974e5c7	3	1	3	2497577	6329624097	0.0003945853595	0.000112104321	3.519805089	0	0	yes	0	0
+ranked	vc71	qbench_asm	Quake assembly	01fca2ff3	VC7.1	2	20	3	4327023575	1630770701	2.653361121	3.887511922	0.6825345296	33.06722242	19.51654368	n/a	46.44216042	38.08736082
+ranked	vc71	q3	Quake III	01fca2ff3	VC7.1	2	20	3	43687673276	30288459431	1.442386774	1.985681046	0.7263939878	8.847735472	7.325984463	n/a	12.42644287	14.29696868
+ranked	vc71	qbench	Quake C	01fca2ff3	VC7.1	2	20	3	2931636990	2219452932	1.320882704	1.61380879	0.8184877366	6.417654083	5.566004567	n/a	9.013448928	10.86229344
+ranked	vc71	d3simd	Doom 3 SIMD	01fca2ff3	VC7.1	2	20	3	73888293377	56894802086	1.298682668	1.704981421	0.7616990144	5.973653363	5.22700837	n/a	8.389860034	10.20072801
+ranked	vc71	Shootout-C++__lists1	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	219924972	113867473	1.931411721	2.547488031	0.758163217	0.9314117211	0.6582511972	yes	1.308146539	1.284605065
+ranked	vc71	Shootout-C++__lists	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	607108468	318956059	1.903423531	2.431776801	0.7827295376	0.9034235308	0.6436541231	yes	1.268837764	1.256118257
+ranked	vc71	Polybench__gramschmidt	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	46572036	25447167	1.830146201	2.847330987	0.6427585023	0.8301462006	0.6043958547	yes	1.165921423	1.179504085
+ranked	vc71	Misc__perlin	Floating point and math	01fca2ff3	VC7.1	3	1	3	3979174479	2194335560	1.813384676	3.511195994	0.5164578336	0.8133846762	0.5951950859	no	1.142380244	1.161548396
+ranked	vc71	Shootout-C++__strcat	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	111091821	62943117	1.764955825	6.953022728	0.2538400771	0.7649558251	0.5681256618	yes	1.074363026	1.108721269
+ranked	vc71	Misc-C++__Large-ray	Copy-heavy ray tracer	01fca2ff3	VC7.1	3	1	3	1892872145	1119611218	1.690651286	6.25370072	0.2703441308	0.6906512855	0.5251138307	yes	0.9700039935	1.024781861
+ranked	vc71	Stanford__Perm	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	62503305	37293375	1.675989502	2.668091484	0.6281604331	0.6759895022	0.5164037384	yes	0.9494118528	1.007783747
+ranked	vc71	Stanford__Oscar	Floating point and math	01fca2ff3	VC7.1	3	1	3	7026963	4194920	1.675112517	1.891272456	0.8857066109	0.675112517	0.5158803374	yes	0.9481801472	1.006762308
+ranked	vc71	Shootout__methcall	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1684070182	1031209578	1.633101765	3.941679192	0.414316256	0.6331017651	0.4904811299	yes	0.8891770033	0.9571946797
+ranked	vc71	Dhrystone__fldry	Dhrystone	01fca2ff3	VC7.1	3	1	3	533405772	336610529	1.584637811	2.227814429	0.7112970412	0.5846378115	0.4603558711	yes	0.8211104848	0.8984039624
+ranked	vc71	Shootout-C++__hash	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	183338813	117084273	1.565870533	2.284781666	0.6853479947	0.5658705333	0.4484419206	yes	0.7947522702	0.8751533839
+ranked	vc71	Misc-C++__stepanov_container	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	18992332735	12397024683	1.532007334	2.306886399	0.6641017671	0.5320073341	0.4265788586	yes	0.7471921785	0.8324866931
+ranked	vc71	Shootout__hash	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	949587408	620239353	1.531001545	2.384846908	0.6419705769	0.5310015455	0.4259221261	yes	0.7457795713	0.831205052
+ranked	vc71	BenchmarkGame__partialsums	Floating point and math	01fca2ff3	VC7.1	3	1	3	1393623154	922018203	1.511492018	6.322013965	0.2390839416	0.5114920177	0.4130972542	no	0.7183788841	0.8061767717
+ranked	vc71	Stanford__Queens	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	38638075	26597509	1.452695251	1.738373889	0.8356632943	0.4526952505	0.3734206245	yes	0.6358001643	0.7287461499
+ranked	vc71	Adobe-C++__loop_unroll	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	288478906	199441639	1.446432688	2.138956196	0.6762329638	0.446432688	0.36910031	yes	0.627004538	0.7203148734
+ranked	vc71	Misc__fp-convert	Floating point and math	01fca2ff3	VC7.1	3	1	3	2055090135	1446554379	1.420679488	2.021464544	0.7027971343	0.4206794883	0.3511352701	no	0.5908347559	0.6852553378
+ranked	vc71	Stanford__Towers	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	57185766	40465202	1.413208465	2.241856066	0.6303743074	0.4132084649	0.3458626264	yes	0.5803418737	0.6749655505
+ranked	vc71	Stanford__FloatMM	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1549791775	1098520470	1.410799177	1.712392097	0.8238762484	0.410799177	0.344156336	no	0.5769580837	0.6716356527
+ranked	vc71	Adobe-C++__functionobjects	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1847869149	1340332268	1.378664972	2.881133868	0.4785147221	0.3786649722	0.3211156195	yes	0.5318263253	0.6266707194
+ranked	vc71	Linpack__linpack-pc	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1970189169	1429955275	1.377797756	1.506796209	0.9143889183	0.3777977559	0.3204863955	no	0.5306083398	0.6254427621
+ranked	vc71	Misc__richards_benchmark	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	275839107	201432870	1.369384783	2.390299705	0.5728925038	0.3693847831	0.3143615756	yes	0.5187925112	0.6134899169
+ranked	vc71	Adobe-C++__stepanov_vector	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	37979143	28354955	1.339418208	1.198278323	1.117785561	0.3394182075	0.2922353462	yes	0.4767051385	0.570309644
+ranked	vc71	Adobe-C++__stepanov_abstraction	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	5001168	3738335	1.337806269	1.119929815	1.194544739	0.3378062694	0.29103116	yes	0.4744412082	0.5679596237
+ranked	vc71	Misc-C++__stepanov_v1p2	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	1031884242	773360586	1.334286051	1.203132507	1.109010057	0.3342860506	0.2883963553	yes	0.4694971411	0.5628176908
+ranked	vc71	Misc__oourafft	Floating point and math	01fca2ff3	VC7.1	3	1	3	562398100	424581355	1.324594435	1.356607599	0.9764020455	0.3245944349	0.2811063257	no	0.4558854877	0.5485908896
+ranked	vc71	Shootout-C++__methcall	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1800652299	1370827609	1.313551235	2.626506393	0.5001134734	0.3135512352	0.272734336	yes	0.4403755653	0.5322525974
+ranked	vc71	Misc__matmul_f64_4x4	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	139446140	107213773	1.30063644	2.530493473	0.5139852972	0.3006364397	0.2628537137	yes	0.4222370293	0.5129701448
+ranked	vc71	Stanford__Treesort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	281125477	224316214	1.253255268	2.196923063	0.5704593345	0.2532552685	0.225744381	yes	0.355691254	0.4405497119
+ranked	vc71	Shootout__heapsort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	493363175	402910599	1.224497882	2.466521208	0.4964473356	0.2244978817	0.2025308675	yes	0.3153021595	0.395247558
+ranked	vc71	Shootout-C++__heapsort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	491225478	402946029	1.219085045	2.466426577	0.4942717763	0.2190850453	0.1981006145	yes	0.307699954	0.3866017318
+ranked	vc71	Polybench__ludcmp	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	12051088	10182189	1.183545896	1.356649661	0.8724034878	0.1835458957	0.1685149288	yes	0.2577860283	0.3288640143
+ranked	vc71	Stanford__IntMM	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1789819	1554565	1.15133108	1.279517309	0.8998167292	0.1513310798	0.1409187337	yes	0.2125410533	0.2750088718
+ranked	vc71	BenchmarkGame__fannkuch	Other	01fca2ff3	VC7.1	3	1	3	7650363731	6680273793	1.145217093	1.516664049	0.7550894962	0.1452170926	0.1355942196	yes	0.2039540977	0.2646178571
+ranked	vc71	Adobe-C++__simple_types_loop_invariant	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	460535704	406061418	1.134152824	1.5911175	0.7128026839	0.1341528241	0.1258859618	yes	0.1884145847	0.2456717813
+ranked	vc71	McGill__chomp	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	967573603	866319446	1.116878546	1.571865471	0.7105433426	0.1168785457	0.1105377816	yes	0.1641532543	0.2157191582
+ranked	vc71	Shootout-C++__ary2	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	6521653	5842675	1.116210126	0.8414480226	1.32653485	0.1162101264	0.1099391315	yes	0.1632144745	0.2145508672
+ranked	vc71	Shootout__lists	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	1890560300	1710453448	1.105297722	1.514316369	0.7298988141	0.1052977222	0.1001147305	yes	0.1478882515	0.195378133
+ranked	vc71	McGill__queens	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1060109815	960913968	1.103230726	2.182068151	0.5055894912	0.1032307265	0.09824289925	yes	0.1449852031	0.191725175
+ranked	vc71	Misc__himenobmtxpa	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4183103757	3801980008	1.100243491	1.47473671	0.7460609637	0.1002434911	0.09553151083	no	0.1407896991	0.1864337858
+ranked	vc71	Stanford__Quicksort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	100947896	95165743	1.060758765	1.537852312	0.6897663425	0.06075876484	0.05898446794	yes	0.08533430079	0.1151106851
+ranked	vc71	Shootout-C++__matrix	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	524382459	499483157	1.049850133	0.7984119934	1.314922799	0.04985013338	0.04864742387	yes	0.07001337647	0.0949375062
+ranked	vc71	Misc-C++__bigfib	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	137024309	131331588	1.043346167	1.919463196	0.543561434	0.04334616741	0.04243301684	yes	0.06087870446	0.08280982792
+ranked	vc71	CoyoteBench__huffbench	Other	01fca2ff3	VC7.1	3	1	3	3330580093	3268230615	1.019077441	1.691107502	0.6026094973	0.01907744139	0.01889774879	yes	0.02679383174	0.03687975642
+ranked	vc71	Polybench__seidel-2d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	17197172	17103355	1.005485298	1.178341985	0.8533051618	0.00548529806	0.005470308602	no	0.007703976138	0.01067553871
+ranked	vc71	Misc__ffbench	Floating point and math	01fca2ff3	VC7.1	3	1	3	1792797930	1794812827	0.9988773776	1.25212715	0.7977443648	0	0	yes	0	0
+ranked	vc71	Shootout-C++__hash2	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	831484114	855826158	0.9715572564	1.367888563	0.7102605303	0	0	yes	0	0
+ranked	vc71	Shootout-C++__sieve	Other	01fca2ff3	VC7.1	3	1	3	553712061	570477807	0.970611046	2.561138577	0.3789763875	0	0	yes	0	0
+ranked	vc71	Polybench__lu	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	13093285	13539630	0.9670341804	1.156920879	0.8358688981	0	0	yes	0	0
+ranked	vc71	Misc__flops-7	Floating point and math	01fca2ff3	VC7.1	3	1	3	37639919	39290187	0.9579979602	0.9599008203	0.9980176492	0	0	yes	0	0
+ranked	vc71	Stanford__Bubblesort	Other	01fca2ff3	VC7.1	3	1	3	58055861	60638776	0.9574048955	1.247190667	0.7676491819	0	0	yes	0	0
+ranked	vc71	Polybench__syr2k	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	2566659	2682457	0.9568313677	1.193250481	0.8018696687	0	0	no	0	0
+ranked	vc71	BenchmarkGame__Large-fasta	Floating point and math	01fca2ff3	VC7.1	3	1	3	3258429427	3408470220	0.9559800194	2.205499765	0.4334527869	0	0	yes	0	0
+ranked	vc71	Polybench__adi	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	10936151	11483608	0.9523270909	1.137945037	0.836883206	0	0	no	0	0
+ranked	vc71	Adobe-C++__simple_types_constant_folding	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	86726360	91512488	0.9476997282	0.9212732095	1.028684779	0	0	yes	0	0
+ranked	vc71	Polybench__deriche	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	7195745	7683181	0.936558048	1.02093542	0.9173528801	0	0	no	0	0
+ranked	vc71	Polybench__cholesky	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	7180446	7678891	0.9350889341	1.065021469	0.8780000788	0	0	yes	0	0
+ranked	vc71	Polybench__jacobi-2d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	6009025	6582995	0.9128102027	1.123549959	0.8124340138	0	0	no	0	0
+ranked	vc71	Shootout-C++__moments	Floating point and math	01fca2ff3	VC7.1	3	1	3	15579431	17350992	0.8978985755	1.0286949	0.8728521693	0	0	yes	0	0
+ranked	vc71	Shootout__sieve	Other	01fca2ff3	VC7.1	3	1	3	1012930540	1128223882	0.8978098728	1.380304895	0.6504431563	0	0	yes	0	0
+ranked	vc71	Polybench__fdtd-2d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4944545	5634977	0.8774738566	1.137607662	0.7713325832	0	0	yes	0	0
+ranked	vc71	Shootout__matrix	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	697191628	797138064	0.8746184124	0.9377692477	0.9326584493	0	0	yes	0	0
+ranked	vc71	Polybench__doitgen	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	3623500	4146463	0.8738773263	1.18993734	0.734389364	0	0	yes	0	0
+ranked	vc71	BenchmarkGame__nsieve-bits	Other	01fca2ff3	VC7.1	3	1	3	1328120899	1551438728	0.8560575903	0.9779643306	0.875346435	0	0	yes	0	0
+ranked	vc71	Polybench__symm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1253640	1538848	0.8146613571	1.022796765	0.7965036503	0	0	no	0	0
+ranked	vc71	Shootout-C++__ary	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4643793	5756748	0.8066694947	0.4129710604	1.953331775	0	0	yes	0	0
+ranked	vc71	Misc__pi	Floating point and math	01fca2ff3	VC7.1	3	1	3	208502019	260188824	0.8013488658	1.784045002	0.4491752534	0	0	no	0	0
+ranked	vc71	Polybench__syrk	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1600545	2020921	0.7919879105	0.9797161898	0.8083850392	0	0	no	0	0
+ranked	vc71	Dhrystone__dry	Dhrystone	01fca2ff3	VC7.1	3	1	3	152481375	192574748	0.7918035806	1.219133323	0.6494807135	0	0	yes	0	0
+ranked	vc71	Polybench__2mm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1434076	1833207	0.7822771787	1.013457041	0.7718898259	0	0	no	0	0
+ranked	vc71	BenchmarkGame__n-body	Floating point and math	01fca2ff3	VC7.1	3	1	3	2034300706	2611953782	0.7788425354	1.382739597	0.5632604555	0	0	yes	0	0
+ranked	vc71	Polybench__gemm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1922450	2470958	0.7780180804	1.038876223	0.7489035393	0	0	no	0	0
+ranked	vc71	Polybench__3mm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	2106405	2722388	0.7737343097	1.024029625	0.7555780527	0	0	yes	0	0
+ranked	vc71	Stanford__RealMM	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	2664708	3479657	0.765796169	1.354641288	0.5653128808	0	0	yes	0	0
+ranked	vc71	CoyoteBench__lpbench	Other	01fca2ff3	VC7.1	3	1	3	35775054	48501932	0.737600597	0.969243253	0.7610066872	0	0	yes	0	0
+ranked	vc71	Misc-C++__oopack_v1p8	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	279290431	393015316	0.7106349794	0.6211934427	1.143983388	0	0	yes	0	0
+ranked	vc71	Misc__ReedSolomon	Other	01fca2ff3	VC7.1	3	1	3	915549610	1352638703	0.6768619055	1.514550008	0.4469062771	0	0	yes	0	0
+ranked	vc71	McGill__misr	Other	01fca2ff3	VC7.1	3	1	3	99419070	149097128	0.6668074116	1.583083166	0.4212080742	0	0	no	0	0
+ranked	vc71	Polybench__covariance	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1635385	2472772	0.661356971	0.8204168307	0.8061231149	0	0	no	0	0
+ranked	vc71	Polybench__floyd-warshall	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	33940062	51976750	0.6529854598	0.8003685561	0.8158559639	0	0	yes	0	0
+ranked	vc71	Misc__flops-3	Floating point and math	01fca2ff3	VC7.1	3	1	3	72780766	111775007	0.6511363135	0.8675565817	0.7505404572	0	0	yes	0	0
+ranked	vc71	BenchmarkGame__recursive	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	2465866860	3794764534	0.6498076067	2.061693525	0.3151814752	0	0	yes	0	0
+ranked	vc71	Polybench__heat-3d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4726855	7288786	0.6485106025	1.144929908	0.5664194795	0	0	yes	0	0
+ranked	vc71	Misc__salsa20	Other	01fca2ff3	VC7.1	3	1	3	158527364	252629163	0.6275101501	0.5114805444	1.226850477	0	0	yes	0	0
+ranked	vc71	Shootout-C++__ackermann	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1990311523	3211713575	0.6197039295	3.321700542	0.1865622508	0	0	yes	0	0
+ranked	vc71	Misc__fbench	Floating point and math	01fca2ff3	VC7.1	3	1	3	6165241947	10395602331	0.5930625038	8.101457491	0.07320442087	0	0	yes	0	0
+ranked	vc71	Polybench__nussinov	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	7127953	12401681	0.5747570027	0.7068909875	0.8130772819	0	0	yes	0	0
+ranked	vc71	Misc__flops-1	Floating point and math	01fca2ff3	VC7.1	3	1	3	43800130	77895155	0.5622959477	0.7982020178	0.7044531774	0	0	yes	0	0
+ranked	vc71	Shootout__strcat	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	140240347	258184435	0.5431789372	0.41410349	1.311698525	0	0	yes	0	0
+ranked	vc71	CoyoteBench__fftbench	Floating point and math	01fca2ff3	VC7.1	3	1	3	276335307	520139150	0.5312718856	1.327707631	0.4001422249	0	0	yes	0	0
+ranked	vc71	Misc__flops-2	Floating point and math	01fca2ff3	VC7.1	3	1	3	57794943	112607955	0.5132403213	0.6885065929	0.7454399516	0	0	yes	0	0
+ranked	vc71	Misc__dt	Other	01fca2ff3	VC7.1	3	1	3	537327006	1075786290	0.499473744	1.002141559	0.4984063775	0	0	yes	0	0
+ranked	vc71	Misc__flops-4	Floating point and math	01fca2ff3	VC7.1	3	1	3	42763426	86735620	0.4930318824	0.5948351376	0.8288546712	0	0	yes	0	0
+ranked	vc71	CoyoteBench__almabench	Floating point and math	01fca2ff3	VC7.1	3	1	3	101078175	210347327	0.4805298762	10.00536297	0.04802723077	0	0	yes	0	0
+ranked	vc71	Misc__flops-5	Floating point and math	01fca2ff3	VC7.1	3	1	3	39634964	82665279	0.4794632581	0.6249731895	0.7671741223	0	0	yes	0	0
+ranked	vc71	Misc__flops-6	Floating point and math	01fca2ff3	VC7.1	3	1	3	37638724	80495791	0.4675862369	0.6149133765	0.7604099289	0	0	yes	0	0
+ranked	vc71	Shootout-C++__ary3	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	105049711	231244690	0.4542794518	0.2444207966	1.858595742	0	0	yes	0	0
+ranked	vc71	Misc__flops-8	Floating point and math	01fca2ff3	VC7.1	3	1	3	39160328	86514357	0.4526454262	0.580410857	0.7798707084	0	0	yes	0	0
+ranked	vc71	Shootout__ary3	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	104137807	230391937	0.4520028277	0.2502809684	1.805981616	0	0	yes	0	0
+ranked	vc71	BenchmarkGame__puzzle	Other	01fca2ff3	VC7.1	3	1	3	344184250	806147496	0.4269494748	0.4225886393	1.010319339	0	0	yes	0	0
+ranked	vc71	Shootout__random	Other	01fca2ff3	VC7.1	3	1	3	480195735	1246112952	0.3853549024	2.001636705	0.1925199021	0	0	yes	0	0
+ranked	vc71	Stanford__Puzzle	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	132582440	344920196	0.3843858421	0.6872600143	0.559301915	0	0	yes	0	0
+ranked	vc71	Shootout-C++__random	Other	01fca2ff3	VC7.1	3	1	3	48368443	129469785	0.3735886562	0.8388267092	0.4453704825	0	0	yes	0	0
+ranked	vc71	Shootout__ackermann	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	10044209	33282388	0.30178751	1.472899211	0.2048935241	0	0	yes	0	0
+ranked	vc71	Misc__whetstone	Floating point and math	01fca2ff3	VC7.1	3	1	3	55629297	200066677	0.278053786	2.627375214	0.1058294927	0	0	no	0	0
+ranked	vc71	Shootout-C++__EH-except	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	51869272	194923925	0.2661000798	0.7075384168	0.3760927654	0	0	yes	0	0
+ranked	vc71	Misc-C++__mandel-text	Floating point and math	01fca2ff3	VC7.1	3	1	3	8566830	55708646	0.1537791818	0.2301426222	0.6681907955	0	0	yes	0	0
+all_positive	vc71	qbench_asm	Quake assembly	01fca2ff3	VC7.1	2	20	3	4327023575	1630770701	2.653361121	3.887511922	0.6825345296	33.06722242	19.51654368	n/a	28.85557683	27.89924143
+all_positive	vc71	q3	Quake III	01fca2ff3	VC7.1	2	20	3	43687673276	30288459431	1.442386774	1.985681046	0.7263939878	8.847735472	7.325984463	n/a	7.720833262	10.47262326
+all_positive	vc71	Shootout__nestedloop	Other	01fca2ff3	VC7.1	3	1	3	43049	4775	9.015497382	0.7307074714	12.33803914	8.015497382	2.198945028	yes	6.994594153	3.143430478
+all_positive	vc71	qbench	Quake C	01fca2ff3	VC7.1	2	20	3	2931636990	2219452932	1.320882704	1.61380879	0.8184877366	6.417654083	5.566004567	n/a	5.60026204	7.956701134
+all_positive	vc71	Shootout-C++__wordfreq	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	81686	11097	7.361088582	1.386572557	5.30883764	6.361088582	1.996207827	yes	5.550901071	2.853614094
+all_positive	vc71	d3simd	Doom 3 SIMD	01fca2ff3	VC7.1	2	20	3	73888293377	56894802086	1.298682668	1.704981421	0.7616990144	5.973653363	5.22700837	n/a	5.212811993	7.472100126
+all_positive	vc71	Shootout-C++__reversefile	Other	01fca2ff3	VC7.1	3	1	3	265237	45398	5.842482048	2.116837333	2.760005201	4.842482048	1.765155715	yes	4.22571364	2.523321048
+all_positive	vc71	Polybench__jacobi-1d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	207754	38002	5.466922794	1.366266239	4.001359791	4.466922794	1.698715898	no	3.897987931	2.428344164
+all_positive	vc71	Misc__revertBits	Other	01fca2ff3	VC7.1	3	1	3	50332	12272	4.10136897	0.9216755986	4.449905125	3.10136897	1.411320813	no	2.706359472	2.017507851
+all_positive	vc71	Shootout-C++__wc	Other	01fca2ff3	VC7.1	3	1	3	402274	100816	3.99018013	3.10424778	1.285393568	2.99018013	1.383836375	yes	2.609332329	1.978218365
+all_positive	vc71	Shootout-C++__spellcheck	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	391164	112913	3.46429552	1.828997625	1.894095144	2.46429552	1.242509299	yes	2.150427629	1.776188831
+all_positive	vc71	Shootout-C++__nestedloop	Other	01fca2ff3	VC7.1	3	1	3	358816	104256	3.441682014	3.051664474	1.127804856	2.441682014	1.235960309	yes	2.130694319	1.766826936
+all_positive	vc71	Shootout-C++__sumcol	Other	01fca2ff3	VC7.1	3	1	3	369706	116778	3.16588741	3.206350678	0.9873802739	2.16588741	1.152433399	yes	1.890026619	1.647423753
+all_positive	vc71	Polybench__gesummv	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	677576	274095	2.472048013	3.898574163	0.6340902876	1.472048013	0.905046962	yes	1.28455889	1.293780503
+all_positive	vc71	Shootout-C++__hello	Other	01fca2ff3	VC7.1	3	1	3	238431	98423	2.42251303	2.958009603	0.8189672637	1.42251303	0.8848054437	yes	1.241332989	1.264844898
+all_positive	vc71	Shootout-C++__lists1	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	219924972	113867473	1.931411721	2.547488031	0.758163217	0.9314117211	0.6582511972	yes	0.8127813743	0.9409816295
+all_positive	vc71	Shootout-C++__lists	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	607108468	318956059	1.903423531	2.431776801	0.7827295376	0.9034235308	0.6436541231	yes	0.7883579328	0.9201148561
+all_positive	vc71	Polybench__gramschmidt	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	46572036	25447167	1.830146201	2.847330987	0.6427585023	0.8301462006	0.6043958547	yes	0.7244136557	0.863994473
+all_positive	vc71	Polybench__durbin	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	810838	444362	1.824723986	2.674383434	0.6822970719	0.8247239863	0.6014287352	yes	0.7196820481	0.8597529237
+all_positive	vc71	Misc__perlin	Floating point and math	01fca2ff3	VC7.1	3	1	3	3979174479	2194335560	1.813384676	3.511195994	0.5164578336	0.8133846762	0.5951950859	no	0.7097869826	0.8508418126
+all_positive	vc71	Shootout-C++__strcat	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	111091821	62943117	1.764955825	6.953022728	0.2538400771	0.7649558251	0.5681256618	yes	0.6675263289	0.8121455962
+all_positive	vc71	Misc-C++__Large-ray	Copy-heavy ray tracer	01fca2ff3	VC7.1	3	1	3	1892872145	1119611218	1.690651286	6.25370072	0.2703441308	0.6906512855	0.5251138307	yes	0.6026856742	0.7506594295
+all_positive	vc71	Stanford__Perm	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	62503305	37293375	1.675989502	2.668091484	0.6281604331	0.6759895022	0.5164037384	yes	0.589891306	0.7382081997
+all_positive	vc71	Stanford__Oscar	Floating point and math	01fca2ff3	VC7.1	3	1	3	7026963	4194920	1.675112517	1.891272456	0.8857066109	0.675112517	0.5158803374	yes	0.5891260192	0.7374599888
+all_positive	vc71	Polybench__bicg	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	529254	318552	1.661436751	2.228117251	0.7456684564	0.6614367513	0.5076827409	yes	0.5771920834	0.7257413808
+all_positive	vc71	Shootout__methcall	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1684070182	1031209578	1.633101765	3.941679192	0.414316256	0.6331017651	0.4904811299	yes	0.5524660159	0.7011513763
+all_positive	vc71	Polybench__trisolv	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	259211	160127	1.61878384	1.431186261	1.131078382	0.6187838403	0.4816751515	yes	0.5399717105	0.6885630757
+all_positive	vc71	Dhrystone__fldry	Dhrystone	01fca2ff3	VC7.1	3	1	3	533405772	336610529	1.584637811	2.227814429	0.7112970412	0.5846378115	0.4603558711	yes	0.5101747306	0.6580867906
+all_positive	vc71	Shootout-C++__hash	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	183338813	117084273	1.565870533	2.284781666	0.6853479947	0.5658705333	0.4484419206	yes	0.4937977688	0.6410555894
+all_positive	vc71	Polybench__gemver	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1167485	754949	1.54644221	2.134158883	0.7246143774	0.54644221	0.4359569442	yes	0.4768439568	0.6232080967
+all_positive	vc71	Misc-C++__stepanov_container	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	18992332735	12397024683	1.532007334	2.306886399	0.6641017671	0.5320073341	0.4265788586	yes	0.4642475957	0.6098019588
+all_positive	vc71	Shootout__hash	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	949587408	620239353	1.531001545	2.384846908	0.6419705769	0.5310015455	0.4259221261	yes	0.4633699106	0.6088631483
+all_positive	vc71	BenchmarkGame__partialsums	Floating point and math	01fca2ff3	VC7.1	3	1	3	1393623154	922018203	1.511492018	6.322013965	0.2390839416	0.5114920177	0.4130972542	no	0.4463452367	0.5905297689
+all_positive	vc71	Polybench__mvt	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	684275	453100	1.51020746	2.279200941	0.662603912	0.5102074597	0.4122470319	yes	0.445224288	0.5893143613
+all_positive	vc71	Polybench__atax	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	395505	265587	1.489173039	1.21740192	1.223238616	0.4891730393	0.3982209587	no	0.4268689412	0.5692638437
+all_positive	vc71	Stanford__Queens	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	38638075	26597509	1.452695251	1.738373889	0.8356632943	0.4526952505	0.3734206245	yes	0.3950371888	0.533811331
+all_positive	vc71	Adobe-C++__loop_unroll	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	288478906	199441639	1.446432688	2.138956196	0.6762329638	0.446432688	0.36910031	yes	0.3895722649	0.5276353656
+all_positive	vc71	Misc__fp-convert	Floating point and math	01fca2ff3	VC7.1	3	1	3	2055090135	1446554379	1.420679488	2.021464544	0.7027971343	0.4206794883	0.3511352701	no	0.3670991517	0.5019540261
+all_positive	vc71	Stanford__Towers	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	57185766	40465202	1.413208465	2.241856066	0.6303743074	0.4132084649	0.3458626264	yes	0.3605796839	0.4944166894
+all_positive	vc71	Stanford__FloatMM	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1549791775	1098520470	1.410799177	1.712392097	0.8238762484	0.410799177	0.344156336	no	0.3584772578	0.4919775175
+all_positive	vc71	Adobe-C++__functionobjects	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1847869149	1340332268	1.378664972	2.881133868	0.4785147221	0.3786649722	0.3211156195	yes	0.3304358637	0.4590404091
+all_positive	vc71	Linpack__linpack-pc	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1970189169	1429955275	1.377797756	1.506796209	0.9143889183	0.3777977559	0.3204863955	no	0.3296791015	0.4581409224
+all_positive	vc71	Misc__richards_benchmark	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	275839107	201432870	1.369384783	2.390299705	0.5728925038	0.3693847831	0.3143615756	yes	0.3223376568	0.4493853849
+all_positive	vc71	Adobe-C++__stepanov_vector	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	37979143	28354955	1.339418208	1.198278323	1.117785561	0.3394182075	0.2922353462	yes	0.2961878092	0.417755552
+all_positive	vc71	Adobe-C++__stepanov_abstraction	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	5001168	3738335	1.337806269	1.119929815	1.194544739	0.3378062694	0.29103116	yes	0.2947811775	0.4160341468
+all_positive	vc71	Misc-C++__stepanov_v1p2	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	1031884242	773360586	1.334286051	1.203132507	1.109010057	0.3342860506	0.2883963553	yes	0.2917093155	0.4122676472
+all_positive	vc71	Misc__oourafft	Floating point and math	01fca2ff3	VC7.1	3	1	3	562398100	424581355	1.324594435	1.356607599	0.9764020455	0.3245944349	0.2811063257	no	0.2832520838	0.4018464221
+all_positive	vc71	Shootout-C++__methcall	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1800652299	1370827609	1.313551235	2.626506393	0.5001134734	0.3135512352	0.272734336	yes	0.2736154142	0.389878516
+all_positive	vc71	Misc__matmul_f64_4x4	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	139446140	107213773	1.30063644	2.530493473	0.5139852972	0.3006364397	0.2628537137	yes	0.2623455268	0.3757539931
+all_positive	vc71	Stanford__Treesort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	281125477	224316214	1.253255268	2.196923063	0.5704593345	0.2532552685	0.225744381	yes	0.220999114	0.3227055513
+all_positive	vc71	Shootout__heapsort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	493363175	402910599	1.224497882	2.466521208	0.4964473356	0.2244978817	0.2025308675	yes	0.1959044456	0.2895214267
+all_positive	vc71	Shootout-C++__heapsort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	491225478	402946029	1.219085045	2.466426577	0.4942717763	0.2190850453	0.1981006145	yes	0.1911810214	0.2831883023
+all_positive	vc71	Polybench__ludcmp	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	12051088	10182189	1.183545896	1.356649661	0.8724034878	0.1835458957	0.1685149288	yes	0.1601683573	0.2408950459
+all_positive	vc71	Stanford__IntMM	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1789819	1554565	1.15133108	1.279517309	0.8998167292	0.1513310798	0.1409187337	yes	0.1320566192	0.201445801
+all_positive	vc71	BenchmarkGame__fannkuch	Other	01fca2ff3	VC7.1	3	1	3	7650363731	6680273793	1.145217093	1.516664049	0.7550894962	0.1452170926	0.1355942196	yes	0.1267213472	0.1938343146
+all_positive	vc71	Adobe-C++__simple_types_loop_invariant	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	460535704	406061418	1.134152824	1.5911175	0.7128026839	0.1341528241	0.1258859618	yes	0.1170662923	0.1799561899
+all_positive	vc71	McGill__chomp	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	967573603	866319446	1.116878546	1.571865471	0.7105433426	0.1168785457	0.1105377816	yes	0.1019921726	0.1580156972
+all_positive	vc71	Shootout-C++__ary2	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	6521653	5842675	1.116210126	0.8414480226	1.32653485	0.1162101264	0.1099391315	yes	0.1014088873	0.1571599164
+all_positive	vc71	Shootout__lists	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	1890560300	1710453448	1.105297722	1.514316369	0.7298988141	0.1052977222	0.1001147305	yes	0.09188635426	0.1431157629
+all_positive	vc71	McGill__queens	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1060109815	960913968	1.103230726	2.182068151	0.5055894912	0.1032307265	0.09824289925	yes	0.09008262387	0.1404399473
+all_positive	vc71	Misc__himenobmtxpa	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4183103757	3801980008	1.100243491	1.47473671	0.7460609637	0.1002434911	0.09553151083	no	0.08747586121	0.13656397
+all_positive	vc71	Stanford__Quicksort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	100947896	95165743	1.060758765	1.537852312	0.6897663425	0.06075876484	0.05898446794	yes	0.05302015347	0.08431933127
+all_positive	vc71	Shootout-C++__matrix	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	524382459	499483157	1.049850133	0.7984119934	1.314922799	0.04985013338	0.04864742387	yes	0.04350091265	0.06954234551
+all_positive	vc71	Misc-C++__bigfib	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	137024309	131331588	1.043346167	1.919463196	0.543561434	0.04334616741	0.04243301684	yes	0.03782533194	0.06065874168
+all_positive	vc71	CoyoteBench__huffbench	Other	01fca2ff3	VC7.1	3	1	3	3330580093	3268230615	1.019077441	1.691107502	0.6026094973	0.01907744139	0.01889774879	yes	0.01664762068	0.02701466329
+all_positive	vc71	Polybench__seidel-2d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	17197172	17103355	1.005485298	1.178341985	0.8533051618	0.00548529806	0.005470308602	no	0.004786656636	0.007819902074
+all_positive	vc71	Misc__ffbench	Floating point and math	01fca2ff3	VC7.1	3	1	3	1792797930	1794812827	0.9988773776	1.25212715	0.7977443648	0	0	yes	0	0
+all_positive	vc71	Shootout-C++__hash2	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	831484114	855826158	0.9715572564	1.367888563	0.7102605303	0	0	yes	0	0
+all_positive	vc71	Shootout-C++__sieve	Other	01fca2ff3	VC7.1	3	1	3	553712061	570477807	0.970611046	2.561138577	0.3789763875	0	0	yes	0	0
+all_positive	vc71	Polybench__lu	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	13093285	13539630	0.9670341804	1.156920879	0.8358688981	0	0	yes	0	0
+all_positive	vc71	Shootout__hello	Other	01fca2ff3	VC7.1	3	1	3	27942	28901	0.9668177572	0.5152237512	1.876500753	0	0	yes	0	0
+all_positive	vc71	Misc__flops-7	Floating point and math	01fca2ff3	VC7.1	3	1	3	37639919	39290187	0.9579979602	0.9599008203	0.9980176492	0	0	yes	0	0
+all_positive	vc71	Stanford__Bubblesort	Other	01fca2ff3	VC7.1	3	1	3	58055861	60638776	0.9574048955	1.247190667	0.7676491819	0	0	yes	0	0
+all_positive	vc71	Polybench__syr2k	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	2566659	2682457	0.9568313677	1.193250481	0.8018696687	0	0	no	0	0
+all_positive	vc71	BenchmarkGame__Large-fasta	Floating point and math	01fca2ff3	VC7.1	3	1	3	3258429427	3408470220	0.9559800194	2.205499765	0.4334527869	0	0	yes	0	0
+all_positive	vc71	Polybench__adi	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	10936151	11483608	0.9523270909	1.137945037	0.836883206	0	0	no	0	0
+all_positive	vc71	Adobe-C++__simple_types_constant_folding	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	86726360	91512488	0.9476997282	0.9212732095	1.028684779	0	0	yes	0	0
+all_positive	vc71	Polybench__deriche	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	7195745	7683181	0.936558048	1.02093542	0.9173528801	0	0	no	0	0
+all_positive	vc71	Polybench__cholesky	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	7180446	7678891	0.9350889341	1.065021469	0.8780000788	0	0	yes	0	0
+all_positive	vc71	Polybench__jacobi-2d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	6009025	6582995	0.9128102027	1.123549959	0.8124340138	0	0	no	0	0
+all_positive	vc71	Shootout-C++__moments	Floating point and math	01fca2ff3	VC7.1	3	1	3	15579431	17350992	0.8978985755	1.0286949	0.8728521693	0	0	yes	0	0
+all_positive	vc71	Shootout__sieve	Other	01fca2ff3	VC7.1	3	1	3	1012930540	1128223882	0.8978098728	1.380304895	0.6504431563	0	0	yes	0	0
+all_positive	vc71	Polybench__fdtd-2d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4944545	5634977	0.8774738566	1.137607662	0.7713325832	0	0	yes	0	0
+all_positive	vc71	Shootout__matrix	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	697191628	797138064	0.8746184124	0.9377692477	0.9326584493	0	0	yes	0	0
+all_positive	vc71	Polybench__doitgen	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	3623500	4146463	0.8738773263	1.18993734	0.734389364	0	0	yes	0	0
+all_positive	vc71	BenchmarkGame__nsieve-bits	Other	01fca2ff3	VC7.1	3	1	3	1328120899	1551438728	0.8560575903	0.9779643306	0.875346435	0	0	yes	0	0
+all_positive	vc71	Polybench__symm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1253640	1538848	0.8146613571	1.022796765	0.7965036503	0	0	no	0	0
+all_positive	vc71	Shootout-C++__ary	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4643793	5756748	0.8066694947	0.4129710604	1.953331775	0	0	yes	0	0
+all_positive	vc71	Misc__pi	Floating point and math	01fca2ff3	VC7.1	3	1	3	208502019	260188824	0.8013488658	1.784045002	0.4491752534	0	0	no	0	0
+all_positive	vc71	Polybench__syrk	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1600545	2020921	0.7919879105	0.9797161898	0.8083850392	0	0	no	0	0
+all_positive	vc71	Dhrystone__dry	Dhrystone	01fca2ff3	VC7.1	3	1	3	152481375	192574748	0.7918035806	1.219133323	0.6494807135	0	0	yes	0	0
+all_positive	vc71	Polybench__2mm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1434076	1833207	0.7822771787	1.013457041	0.7718898259	0	0	no	0	0
+all_positive	vc71	BenchmarkGame__n-body	Floating point and math	01fca2ff3	VC7.1	3	1	3	2034300706	2611953782	0.7788425354	1.382739597	0.5632604555	0	0	yes	0	0
+all_positive	vc71	Polybench__gemm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1922450	2470958	0.7780180804	1.038876223	0.7489035393	0	0	no	0	0
+all_positive	vc71	Polybench__3mm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	2106405	2722388	0.7737343097	1.024029625	0.7555780527	0	0	yes	0	0
+all_positive	vc71	Stanford__RealMM	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	2664708	3479657	0.765796169	1.354641288	0.5653128808	0	0	yes	0	0
+all_positive	vc71	Polybench__trmm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	963440	1265759	0.7611559546	0.8758130764	0.8690849396	0	0	yes	0	0
+all_positive	vc71	CoyoteBench__lpbench	Other	01fca2ff3	VC7.1	3	1	3	35775054	48501932	0.737600597	0.969243253	0.7610066872	0	0	yes	0	0
+all_positive	vc71	Misc-C++__oopack_v1p8	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	279290431	393015316	0.7106349794	0.6211934427	1.143983388	0	0	yes	0	0
+all_positive	vc71	McGill__exptree	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	105948	155940	0.6794151597	1.46329262	0.464305738	0	0	yes	0	0
+all_positive	vc71	Misc__ReedSolomon	Other	01fca2ff3	VC7.1	3	1	3	915549610	1352638703	0.6768619055	1.514550008	0.4469062771	0	0	yes	0	0
+all_positive	vc71	McGill__misr	Other	01fca2ff3	VC7.1	3	1	3	99419070	149097128	0.6668074116	1.583083166	0.4212080742	0	0	no	0	0
+all_positive	vc71	Polybench__covariance	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1635385	2472772	0.661356971	0.8204168307	0.8061231149	0	0	no	0	0
+all_positive	vc71	Polybench__floyd-warshall	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	33940062	51976750	0.6529854598	0.8003685561	0.8158559639	0	0	yes	0	0
+all_positive	vc71	Misc__flops-3	Floating point and math	01fca2ff3	VC7.1	3	1	3	72780766	111775007	0.6511363135	0.8675565817	0.7505404572	0	0	yes	0	0
+all_positive	vc71	BenchmarkGame__recursive	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	2465866860	3794764534	0.6498076067	2.061693525	0.3151814752	0	0	yes	0	0
+all_positive	vc71	Polybench__heat-3d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4726855	7288786	0.6485106025	1.144929908	0.5664194795	0	0	yes	0	0
+all_positive	vc71	Misc__salsa20	Other	01fca2ff3	VC7.1	3	1	3	158527364	252629163	0.6275101501	0.5114805444	1.226850477	0	0	yes	0	0
+all_positive	vc71	Shootout-C++__ackermann	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1990311523	3211713575	0.6197039295	3.321700542	0.1865622508	0	0	yes	0	0
+all_positive	vc71	Misc__fbench	Floating point and math	01fca2ff3	VC7.1	3	1	3	6165241947	10395602331	0.5930625038	8.101457491	0.07320442087	0	0	yes	0	0
+all_positive	vc71	Polybench__nussinov	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	7127953	12401681	0.5747570027	0.7068909875	0.8130772819	0	0	yes	0	0
+all_positive	vc71	Misc__flops-1	Floating point and math	01fca2ff3	VC7.1	3	1	3	43800130	77895155	0.5622959477	0.7982020178	0.7044531774	0	0	yes	0	0
+all_positive	vc71	Shootout__strcat	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	140240347	258184435	0.5431789372	0.41410349	1.311698525	0	0	yes	0	0
+all_positive	vc71	CoyoteBench__fftbench	Floating point and math	01fca2ff3	VC7.1	3	1	3	276335307	520139150	0.5312718856	1.327707631	0.4001422249	0	0	yes	0	0
+all_positive	vc71	Misc__flops-2	Floating point and math	01fca2ff3	VC7.1	3	1	3	57794943	112607955	0.5132403213	0.6885065929	0.7454399516	0	0	yes	0	0
+all_positive	vc71	Misc__dt	Other	01fca2ff3	VC7.1	3	1	3	537327006	1075786290	0.499473744	1.002141559	0.4984063775	0	0	yes	0	0
+all_positive	vc71	Misc__flops-4	Floating point and math	01fca2ff3	VC7.1	3	1	3	42763426	86735620	0.4930318824	0.5948351376	0.8288546712	0	0	yes	0	0
+all_positive	vc71	CoyoteBench__almabench	Floating point and math	01fca2ff3	VC7.1	3	1	3	101078175	210347327	0.4805298762	10.00536297	0.04802723077	0	0	yes	0	0
+all_positive	vc71	Misc__flops-5	Floating point and math	01fca2ff3	VC7.1	3	1	3	39634964	82665279	0.4794632581	0.6249731895	0.7671741223	0	0	yes	0	0
+all_positive	vc71	Misc__flops-6	Floating point and math	01fca2ff3	VC7.1	3	1	3	37638724	80495791	0.4675862369	0.6149133765	0.7604099289	0	0	yes	0	0
+all_positive	vc71	Shootout-C++__ary3	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	105049711	231244690	0.4542794518	0.2444207966	1.858595742	0	0	yes	0	0
+all_positive	vc71	Misc__flops-8	Floating point and math	01fca2ff3	VC7.1	3	1	3	39160328	86514357	0.4526454262	0.580410857	0.7798707084	0	0	yes	0	0
+all_positive	vc71	Shootout__ary3	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	104137807	230391937	0.4520028277	0.2502809684	1.805981616	0	0	yes	0	0
+all_positive	vc71	BenchmarkGame__puzzle	Other	01fca2ff3	VC7.1	3	1	3	344184250	806147496	0.4269494748	0.4225886393	1.010319339	0	0	yes	0	0
+all_positive	vc71	Shootout__random	Other	01fca2ff3	VC7.1	3	1	3	480195735	1246112952	0.3853549024	2.001636705	0.1925199021	0	0	yes	0	0
+all_positive	vc71	Stanford__Puzzle	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	132582440	344920196	0.3843858421	0.6872600143	0.559301915	0	0	yes	0	0
+all_positive	vc71	Shootout-C++__random	Other	01fca2ff3	VC7.1	3	1	3	48368443	129469785	0.3735886562	0.8388267092	0.4453704825	0	0	yes	0	0
+all_positive	vc71	Shootout__ackermann	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	10044209	33282388	0.30178751	1.472899211	0.2048935241	0	0	yes	0	0
+all_positive	vc71	Misc__whetstone	Floating point and math	01fca2ff3	VC7.1	3	1	3	55629297	200066677	0.278053786	2.627375214	0.1058294927	0	0	no	0	0
+all_positive	vc71	Shootout-C++__EH-except	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	51869272	194923925	0.2661000798	0.7075384168	0.3760927654	0	0	yes	0	0
+all_positive	vc71	Misc-C++__mandel-text	Floating point and math	01fca2ff3	VC7.1	3	1	3	8566830	55708646	0.1537791818	0.2301426222	0.6681907955	0	0	yes	0	0
+all_positive	vc71	Shootout-C++__fibo	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	348895	1745405786	0.0001998933445	8.480045369e-05	2.357220224	0	0	yes	0	0
+all_positive	vc71	Shootout__fib2	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	63050	1685524498	3.740675385e-05	8.058444307e-06	4.641932415	0	0	yes	0	0
+whole	vc71	qbench_asm	Quake assembly	01fca2ff3	VC7.1	2	20	3	4329459438	1643162323	2.634833685	3.86964781	0.6808975426	32.69667369	19.37640124	n/a	49.64562167	40.94962894
+whole	vc71	q3	Quake III	01fca2ff3	VC7.1	2	20	3	43690109139	30300851053	1.441877295	1.985157181	0.7263290325	8.837545891	7.318918826	n/a	13.41865732	15.46763026
+whole	vc71	qbench	Quake C	01fca2ff3	VC7.1	2	20	3	2934072854	2231844554	1.314640327	1.609697894	0.8167000351	6.292806533	5.471262247	n/a	9.554803504	11.56283646
+whole	vc71	d3simd	Doom 3 SIMD	01fca2ff3	VC7.1	2	20	3	73890729240	56907193708	1.298442682	1.704832304	0.7616248704	5.968853646	5.223312193	n/a	9.062923424	11.03882467
+whole	vc71	Shootout-C++__lists	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	609529167	331312853	1.83973897	2.392698806	0.7688970151	0.8397389702	0.6096236975	yes	1.275033773	1.28836433
+whole	vc71	Misc__perlin	Floating point and math	01fca2ff3	VC7.1	3	1	3	3981616465	2206702479	1.804328632	3.495749631	0.5161492734	0.8043286319	0.5901885735	no	1.221267806	1.247290598
+whole	vc71	Shootout-C++__lists1	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	222345671	126224267	1.761512871	2.433366079	0.7238996577	0.7615128714	0.5661730258	yes	1.156257675	1.196536706
+whole	vc71	Misc-C++__Large-ray	Copy-heavy ray tracer	01fca2ff3	VC7.1	3	1	3	1895292844	1131968012	1.674334278	6.181551633	0.270859871	0.6743342779	0.5154156403	yes	1.023888386	1.089267246
+whole	vc71	Shootout__methcall	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1686490881	1043566372	1.616083966	3.91459764	0.412835268	0.6160839658	0.4800059178	yes	0.9354429068	1.014433174
+whole	vc71	Dhrystone__fldry	Dhrystone	01fca2ff3	VC7.1	3	1	3	535826471	348967323	1.535463167	2.199238168	0.6981795739	0.5354631671	0.4288320731	yes	0.8130307708	0.9062835791
+whole	vc71	Misc-C++__stepanov_container	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	18994774196	12409335553	1.530684227	2.305114647	0.6640382197	0.5306842268	0.4257148425	yes	0.805774575	0.8996956976
+whole	vc71	Shootout-C++__strcat	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	113530272	75362677	1.506452219	5.856747004	0.2572165433	0.506452219	0.4097573626	yes	0.7689814413	0.8659715362
+whole	vc71	Shootout__hash	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	952025859	632658913	1.504801149	2.360237042	0.6375635675	0.5048011487	0.4086607623	yes	0.7664745069	0.8636540072
+whole	vc71	BenchmarkGame__partialsums	Floating point and math	01fca2ff3	VC7.1	3	1	3	1396043853	934374997	1.494093761	6.204122821	0.2408227244	0.4940937605	0.4015198428	no	0.7502167387	0.8485625564
+whole	vc71	Shootout-C++__hash	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	185777264	129503833	1.434531007	2.159040362	0.6644299163	0.4345310073	0.3608379716	yes	0.6597784898	0.7625864503
+whole	vc71	Misc__fp-convert	Floating point and math	01fca2ff3	VC7.1	3	1	3	2057516089	1458866871	1.410352192	2.013534586	0.7004360399	0.4103521918	0.3438394546	no	0.6230661215	0.7266621857
+whole	vc71	Stanford__FloatMM	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1552227638	1110912092	1.397255147	1.702885889	0.8205218892	0.3972551466	0.3345097026	no	0.6031799718	0.7069449081
+whole	vc71	Adobe-C++__loop_unroll	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	290917357	211861199	1.373150716	2.080343967	0.6600594599	0.3731507155	0.3171078917	yes	0.5665805465	0.6701683319
+whole	vc71	Adobe-C++__functionobjects	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1850295103	1352644760	1.36790912	2.857787335	0.4786602219	0.3679091198	0.3132833841	yes	0.558621869	0.6620857077
+whole	vc71	Linpack__linpack-pc	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	1972615123	1442267767	1.367717679	1.502900188	0.9100522375	0.3677176792	0.313143423	no	0.5583311915	0.6617899173
+whole	vc71	Misc-C++__stepanov_v1p2	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	1034317920	785693088	1.316440142	1.191925751	1.104464888	0.3164401416	0.2749312311	yes	0.4804729587	0.581033173
+whole	vc71	Stanford__Perm	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	64939168	49684997	1.30701765	2.383096047	0.5484536182	0.3070176496	0.2677479385	yes	0.4661661373	0.565852172
+whole	vc71	Shootout-C++__methcall	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1803088162	1383219231	1.303544747	2.615560168	0.498380715	0.3035447466	0.2650872819	yes	0.4608929885	0.5602292031
+whole	vc71	Misc__richards_benchmark	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	278277558	213852430	1.301259743	2.325528058	0.5595545226	0.3012597425	0.263332828	yes	0.4574235087	0.5565213817
+whole	vc71	Polybench__gramschmidt	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	49010487	37866727	1.294288968	2.283330411	0.5668426093	0.2942889677	0.2579614847	yes	0.446839299	0.5451697116
+whole	vc71	Misc__oourafft	Floating point and math	01fca2ff3	VC7.1	3	1	3	564824054	436893847	1.292817598	1.345038933	0.9611748528	0.2928175983	0.2568240213	no	0.4446052171	0.5427658232
+whole	vc71	Stanford__Treesort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	283546176	236673008	1.198050333	2.097348572	0.571221374	0.1980503328	0.1806955128	yes	0.3007135217	0.3818776308
+whole	vc71	Shootout__heapsort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	495789129	415223091	1.194030726	2.368758611	0.5040744637	0.1940307265	0.1773347487	yes	0.2946102753	0.3747750713
+whole	vc71	Shootout-C++__heapsort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	493651432	415258521	1.188780981	2.368671874	0.5018765976	0.1887809811	0.1729283964	yes	0.2866392237	0.3654627904
+whole	vc71	Misc__matmul_f64_4x4	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	141872094	119526265	1.186953294	2.400954858	0.4943671849	0.1869532943	0.1713897672	yes	0.2838641205	0.3622110877
+whole	vc71	BenchmarkGame__fannkuch	Other	01fca2ff3	VC7.1	3	1	3	7652796846	6693804544	1.143265656	1.515241084	0.7545107301	0.1432656564	0.1338887781	yes	0.2175301575	0.2829573828
+whole	vc71	Stanford__Towers	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	59621629	52856824	1.127983569	2.022172549	0.5578077746	0.1279835693	0.1204315868	yes	0.1943263074	0.2545172723
+whole	vc71	McGill__chomp	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	970007281	878651948	1.103972151	1.545744611	0.7142008734	0.103972151	0.09891472198	yes	0.1578681098	0.2090440382
+whole	vc71	Adobe-C++__simple_types_loop_invariant	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	462968819	419592169	1.103378121	1.568406676	0.7035025661	0.103378121	0.09837649291	yes	0.1569661529	0.2079065576
+whole	vc71	Shootout__lists	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	1892996163	1722845070	1.098761691	1.509253613	0.7280166049	0.09876169132	0.09418381053	yes	0.1499567084	0.1990458416
+whole	vc71	Misc__himenobmtxpa	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4185545218	3814290878	1.097332467	1.472691994	0.7451201413	0.09733246673	0.09288220442	no	0.1477866178	0.196295058
+whole	vc71	McGill__queens	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1062542930	974444719	1.090408629	2.144098219	0.5085628164	0.09040862892	0.0865525149	yes	0.1372736759	0.1829180416
+whole	vc71	Stanford__Queens	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	41076526	39017069	1.052783488	1.553670414	0.6776105658	0.05278348817	0.05143759774	yes	0.08014482173	0.1087070047
+whole	vc71	Shootout-C++__matrix	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	526850318	511922907	1.02915949	0.7946299086	1.295143159	0.02915949022	0.0287424402	yes	0.0442748713	0.06074359454
+whole	vc71	CoyoteBench__huffbench	Other	01fca2ff3	VC7.1	3	1	3	3333013208	3281761366	1.015617175	1.684296565	0.6029918936	0.01561717513	0.01549648202	yes	0.02371263742	0.03274989925
+whole	vc71	Misc__ffbench	Floating point and math	01fca2ff3	VC7.1	3	1	3	1795239391	1807123697	0.9934236345	1.245290249	0.7977446507	0	0	yes	0	0
+whole	vc71	Adobe-C++__stepanov_vector	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	40412821	40687457	0.9932501065	0.9728574553	1.020961602	0	0	yes	0	0
+whole	vc71	Misc-C++__bigfib	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	139457987	143664090	0.9707226559	1.82115174	0.5330267843	0	0	yes	0	0
+whole	vc71	Shootout-C++__hash2	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	833917792	868158660	0.9605592047	1.358070126	0.7072972051	0	0	yes	0	0
+whole	vc71	BenchmarkGame__Large-fasta	Floating point and math	01fca2ff3	VC7.1	3	1	3	3260841739	3420824877	0.9532325846	2.194258468	0.4344212856	0	0	yes	0	0
+whole	vc71	Shootout-C++__sieve	Other	01fca2ff3	VC7.1	3	1	3	556145176	584008558	0.9522894286	2.50325842	0.3804199442	0	0	yes	0	0
+whole	vc71	Stanford__Quicksort	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	103381011	108696494	0.9510979351	1.309848351	0.7261130147	0	0	yes	0	0
+whole	vc71	Shootout__sieve	Other	01fca2ff3	VC7.1	3	1	3	1015342852	1140578539	0.8901998567	1.373047769	0.6483385918	0	0	yes	0	0
+whole	vc71	Shootout__matrix	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	699603940	809492721	0.864249822	0.9340414909	0.925279905	0	0	yes	0	0
+whole	vc71	Adobe-C++__simple_types_constant_folding	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	89194219	103952238	0.8580307718	0.8781381657	0.9771022434	0	0	yes	0	0
+whole	vc71	BenchmarkGame__nsieve-bits	Other	01fca2ff3	VC7.1	3	1	3	1330533211	1563793385	0.8508369608	0.9751323551	0.8725348476	0	0	yes	0	0
+whole	vc71	Stanford__Bubblesort	Other	01fca2ff3	VC7.1	3	1	3	60491724	73030398	0.8283088365	1.131322925	0.7321595081	0	0	yes	0	0
+whole	vc71	BenchmarkGame__n-body	Floating point and math	01fca2ff3	VC7.1	3	1	3	2036736569	2624345404	0.7760931796	1.378465584	0.5630123732	0	0	yes	0	0
+whole	vc71	Misc__flops-7	Floating point and math	01fca2ff3	VC7.1	3	1	3	40081905	51657106	0.7759223871	0.8379062797	0.9260252679	0	0	yes	0	0
+whole	vc71	Misc__pi	Floating point and math	01fca2ff3	VC7.1	3	1	3	210969878	272628574	0.7738362671	1.708508184	0.452930969	0	0	no	0	0
+whole	vc71	Dhrystone__dry	Dhrystone	01fca2ff3	VC7.1	3	1	3	154907329	204887240	0.756061378	1.194128847	0.63314891	0	0	yes	0	0
+whole	vc71	Misc-C++__oopack_v1p8	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	281724869	405415470	0.6949040918	0.6136572659	1.132397725	0	0	yes	0	0
+whole	vc71	Misc__ReedSolomon	Other	01fca2ff3	VC7.1	3	1	3	917981899	1365032998	0.6724979545	1.507286349	0.4461646953	0	0	yes	0	0
+whole	vc71	Polybench__seidel-2d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	19665031	29543105	0.6656385982	0.7849731076	0.8479763088	0	0	no	0	0
+whole	vc71	BenchmarkGame__recursive	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	2468299149	3807158829	0.6483310153	2.056989328	0.3151844331	0	0	yes	0	0
+whole	vc71	Polybench__ludcmp	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	14492549	22493059	0.644312052	0.9629513653	0.6691013432	0	0	yes	0	0
+whole	vc71	McGill__misr	Other	01fca2ff3	VC7.1	3	1	3	101851359	161491423	0.6306920647	1.503536026	0.4194725327	0	0	no	0	0
+whole	vc71	CoyoteBench__lpbench	Other	01fca2ff3	VC7.1	3	1	3	38217040	60868851	0.6278587385	0.8949246744	0.7015771902	0	0	yes	0	0
+whole	vc71	Shootout-C++__ackermann	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	1992745961	3224113729	0.6180755794	3.305595005	0.1869786161	0	0	yes	0	0
+whole	vc71	Shootout-C++__moments	Floating point and math	01fca2ff3	VC7.1	3	1	3	18020892	29661862	0.6075441926	0.7943226566	0.764858194	0	0	yes	0	0
+whole	vc71	Misc__salsa20	Other	01fca2ff3	VC7.1	3	1	3	160957496	265019332	0.6073424712	0.507300004	1.197205729	0	0	yes	0	0
+whole	vc71	Misc__flops-3	Floating point and math	01fca2ff3	VC7.1	3	1	3	75213055	124169302	0.6057298687	0.8143702564	0.743801562	0	0	yes	0	0
+whole	vc71	Polybench__lu	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	15561144	25979380	0.5989805761	0.8738950084	0.6854148042	0	0	yes	0	0
+whole	vc71	Misc__fbench	Floating point and math	01fca2ff3	VC7.1	3	1	3	6167674236	10407996626	0.5925899534	8.058395412	0.07353696649	0	0	yes	0	0
+whole	vc71	Stanford__Oscar	Floating point and math	01fca2ff3	VC7.1	3	1	3	9465414	16614480	0.5697087119	1.045672765	0.5448250455	0	0	yes	0	0
+whole	vc71	Polybench__floyd-warshall	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	36373740	64309252	0.5656066409	0.7539911709	0.7501502175	0	0	yes	0	0
+whole	vc71	Polybench__adi	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	13356850	23840402	0.5602611063	0.5912224223	0.9476316954	0	0	no	0	0
+whole	vc71	Shootout__strcat	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	142670479	270574604	0.5272870288	0.4104308162	1.284715981	0	0	yes	0	0
+whole	vc71	CoyoteBench__fftbench	Floating point and math	01fca2ff3	VC7.1	3	1	3	278765439	532529319	0.5234743498	1.287376956	0.4066208792	0	0	yes	0	0
+whole	vc71	Misc__flops-1	Floating point and math	01fca2ff3	VC7.1	3	1	3	46230262	90285324	0.5120462546	0.7437712991	0.6884458371	0	0	yes	0	0
+whole	vc71	Misc__dt	Other	01fca2ff3	VC7.1	3	1	3	539768992	1088153209	0.4960413548	0.9914811283	0.500303375	0	0	yes	0	0
+whole	vc71	Misc__flops-2	Floating point and math	01fca2ff3	VC7.1	3	1	3	60225075	124998124	0.481807831	0.6441071279	0.7480243738	0	0	yes	0	0
+whole	vc71	Polybench__deriche	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	9663604	20122931	0.4802284518	0.6122065086	0.7844223233	0	0	no	0	0
+whole	vc71	Polybench__cholesky	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	9648305	20118641	0.4795704143	0.7036898772	0.6815081898	0	0	yes	0	0
+whole	vc71	CoyoteBench__almabench	Floating point and math	01fca2ff3	VC7.1	3	1	3	103508307	222737496	0.4647098439	6.883060698	0.06751500013	0	0	yes	0	0
+whole	vc71	Adobe-C++__stepanov_abstraction	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	7434846	16070837	0.4626296689	0.4768106253	0.970258724	0	0	yes	0	0
+whole	vc71	Shootout-C++__ary2	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	8954768	19373426	0.4622191243	0.5337824161	0.8659317173	0	0	yes	0	0
+whole	vc71	Misc__flops-4	Floating point and math	01fca2ff3	VC7.1	3	1	3	45203177	99196005	0.4556955394	0.5599078769	0.8138759217	0	0	yes	0	0
+whole	vc71	Polybench__jacobi-2d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	8421337	18937652	0.4446874935	0.6723753942	0.6613678866	0	0	no	0	0
+whole	vc71	Misc__flops-5	Floating point and math	01fca2ff3	VC7.1	3	1	3	42074715	95125664	0.4423066629	0.5826861013	0.7590822261	0	0	yes	0	0
+whole	vc71	Shootout-C++__ary3	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	107491172	243555560	0.4413414828	0.2434986868	1.812500464	0	0	yes	0	0
+whole	vc71	Shootout__ary3	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	106579268	242702807	0.4391348799	0.2492612037	1.761745804	0	0	yes	0	0
+whole	vc71	Misc__flops-6	Floating point and math	01fca2ff3	VC7.1	3	1	3	40078475	92956176	0.4311545152	0.5735995868	0.7516646196	0	0	yes	0	0
+whole	vc71	BenchmarkGame__puzzle	Other	01fca2ff3	VC7.1	3	1	3	346614382	818537665	0.4234556293	0.4215735585	1.004464395	0	0	yes	0	0
+whole	vc71	Misc__flops-8	Floating point and math	01fca2ff3	VC7.1	3	1	3	41600079	98974742	0.4203100524	0.5441907986	0.7723578817	0	0	yes	0	0
+whole	vc71	Polybench__fdtd-2d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	7356857	17989634	0.4089497874	0.6772001511	0.6038831899	0	0	yes	0	0
+whole	vc71	Shootout-C++__ary	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	7078231	18156902	0.3898369336	0.3188534172	1.222621156	0	0	yes	0	0
+whole	vc71	Polybench__nussinov	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	9560242	24795976	0.3855561886	0.5737572361	0.671984882	0	0	yes	0	0
+whole	vc71	Shootout__random	Other	01fca2ff3	VC7.1	3	1	3	482629413	1258445454	0.3835123815	1.933593215	0.1983418117	0	0	yes	0	0
+whole	vc71	Stanford__Puzzle	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	135022191	357380581	0.3778106539	0.6766164994	0.5583822657	0	0	yes	0	0
+whole	vc71	Polybench__doitgen	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	6035812	16501120	0.365781959	0.5737524725	0.6375257216	0	0	yes	0	0
+whole	vc71	Polybench__heat-3d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	7159144	19683081	0.3637207	0.6623464499	0.5491396535	0	0	yes	0	0
+whole	vc71	Shootout-C++__random	Other	01fca2ff3	VC7.1	3	1	3	50809904	141780655	0.3583697931	0.7047903469	0.5084771587	0	0	yes	0	0
+whole	vc71	Polybench__syr2k	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	5034518	15122207	0.332922172	0.5445168159	0.6114084309	0	0	no	0	0
+whole	vc71	Stanford__RealMM	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	5106694	15846576	0.3222585119	0.4763317364	0.6765421811	0	0	yes	0	0
+whole	vc71	Polybench__3mm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4540843	15122542	0.3002698224	0.399521834	0.7515729975	0	0	yes	0	0
+whole	vc71	Polybench__gemm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4356888	14871112	0.2929766113	0.4704785363	0.6227204615	0	0	no	0	0
+whole	vc71	Stanford__IntMM	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4222934	15085316	0.2799367279	0.474592374	0.5898466626	0	0	yes	0	0
+whole	vc71	Polybench__syrk	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4034983	14421075	0.2797976572	0.4181235469	0.6691746	0	0	no	0	0
+whole	vc71	Polybench__covariance	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	4067674	14867067	0.2736029911	0.3443693039	0.7945045856	0	0	no	0	0
+whole	vc71	Misc__whetstone	Floating point and math	01fca2ff3	VC7.1	3	1	3	58071283	212433596	0.2733620486	2.015580922	0.1356244473	0	0	no	0	0
+whole	vc71	Shootout__ackermann	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	12474341	45672557	0.2731255226	1.061599269	0.2572774215	0	0	yes	0	0
+whole	vc71	Polybench__gemver	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	3607236	13215334	0.2729583679	0.3639601306	0.7499677711	0	0	yes	0	0
+whole	vc71	Polybench__2mm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	3868514	14233361	0.2717920244	0.3562197621	0.7629897419	0	0	no	0	0
+whole	vc71	Polybench__symm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	3665952	13893505	0.2638608472	0.3651427193	0.7226238763	0	0	no	0	0
+whole	vc71	Shootout-C++__EH-except	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	54311258	207290844	0.2620050985	0.6703031084	0.3908755535	0	0	yes	0	0
+whole	vc71	Polybench__durbin	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	3252706	12860381	0.252924544	0.3269955538	0.7734800705	0	0	yes	0	0
+whole	vc71	Polybench__trmm	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	3397878	13665913	0.248638931	0.3094413945	0.8035089535	0	0	yes	0	0
+whole	vc71	Polybench__gesummv	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	3119444	12690114	0.2458168619	0.2844474719	0.8641907071	0	0	yes	0	0
+whole	vc71	Polybench__mvt	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	3120015	12911884	0.2416390203	0.2926764901	0.8256181431	0	0	yes	0	0
+whole	vc71	Polybench__bicg	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	2971122	12734571	0.2333115108	0.249429511	0.9353805406	0	0	yes	0	0
+whole	vc71	Shootout-C++__wc	Other	01fca2ff3	VC7.1	3	1	3	2836801	12471620	0.2274605063	0.214378186	1.061024494	0	0	yes	0	0
+whole	vc71	Shootout-C++__spellcheck	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	2826904	12571697	0.2248625623	0.2084210668	1.078885958	0	0	yes	0	0
+whole	vc71	Polybench__atax	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	2837373	12681606	0.2237392488	0.2215711791	1.009784981	0	0	no	0	0
+whole	vc71	Shootout-C++__sumcol	Other	01fca2ff3	VC7.1	3	1	3	2805446	12575562	0.2230871272	0.2137940028	1.043467657	0	0	yes	0	0
+whole	vc71	Shootout-C++__nestedloop	Other	01fca2ff3	VC7.1	3	1	3	2794556	12563040	0.2224426572	0.213160645	1.043544681	0	0	yes	0	0
+whole	vc71	Shootout-C++__reversefile	Other	01fca2ff3	VC7.1	3	1	3	2700977	12504182	0.2160058931	0.2029694509	1.064228592	0	0	yes	0	0
+whole	vc71	Polybench__trisolv	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	2694951	12618911	0.2135644669	0.2089798455	1.021938103	0	0	yes	0	0
+whole	vc71	Shootout-C++__hello	Other	01fca2ff3	VC7.1	3	1	3	2674171	12557207	0.2129590601	0.2030904101	1.048592398	0	0	yes	0	0
+whole	vc71	Polybench__jacobi-1d	Array and matrix loops	01fca2ff3	VC7.1	3	1	3	2649622	12454021	0.2127523312	0.207635504	1.024643315	0	0	no	0	0
+whole	vc71	Shootout-C++__wordfreq	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	2516213	12381901	0.2032170181	0.1930128864	1.052867619	0	0	yes	0	0
+whole	vc71	McGill__exptree	Containers, strings and allocation	01fca2ff3	VC7.1	3	1	3	2547816	12571959	0.202658631	0.1941613478	1.043764031	0	0	yes	0	0
+whole	vc71	Misc__revertBits	Other	01fca2ff3	VC7.1	3	1	3	2492200	12428291	0.2005263636	0.1909365245	1.050225273	0	0	no	0	0
+whole	vc71	Shootout__nestedloop	Other	01fca2ff3	VC7.1	3	1	3	2477576	12375579	0.2001987947	0.1897390957	1.055126747	0	0	yes	0	0
+whole	vc71	Shootout__hello	Other	01fca2ff3	VC7.1	3	1	3	2462469	12399705	0.1985909342	0.1891090392	1.05013983	0	0	yes	0	0
+whole	vc71	Misc-C++__mandel-text	Floating point and math	01fca2ff3	VC7.1	3	1	3	11008816	68075565	0.1617146475	0.2243711742	0.7207460947	0	0	yes	0	0
+whole	vc71	Shootout-C++__fibo	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	2784635	1757864570	0.001584100987	0.0006726001752	2.355189673	0	0	yes	0	0
+whole	vc71	Shootout__fib2	Calls, recursion and dispatch	01fca2ff3	VC7.1	3	1	3	2497577	1697895302	0.001470984104	0.0005960786589	2.467768444	0	0	yes	0	0
+ranked	clang	Dhrystone__fldry	Dhrystone	01fca2ff3	Clang21	3	1	3	533405772	18020713	29.59959309	65.19266561	0.4540325635	28.59959309	3.387760614	yes	22.79800144	6.285970719
+ranked	clang	Dhrystone__dry	Dhrystone	01fca2ff3	Clang21	3	1	3	152481375	16011086	9.523487351	25.49811683	0.373497675	8.523487351	2.2537611	yes	6.794449007	4.181841014
+ranked	clang	Shootout-C++__lists	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	607108468	81725267	7.428650775	6.420505551	1.157019602	6.428650775	2.005344251	yes	5.124562057	3.720904951
+ranked	clang	Shootout-C++__lists1	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	219924972	36306210	6.05750289	5.30929463	1.14092423	5.05750289	1.801297651	yes	4.031559393	3.342297635
+ranked	clang	Stanford__FloatMM	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1549791775	297150974	5.215502928	6.244140194	0.8352635858	4.215502928	1.651635523	no	3.360363957	3.0646004
+ranked	clang	Misc__perlin	Floating point and math	01fca2ff3	Clang21	3	1	3	3979174479	826475862	4.814628789	7.553407898	0.6374114644	3.814628789	1.571658948	no	3.040809439	2.916204316
+ranked	clang	Shootout-C++__strcat	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	111091821	23142161	4.800408268	7.038051433	0.6820649598	3.800408268	1.56870097	yes	3.029473632	2.910715806
+ranked	clang	Stanford__Oscar	Floating point and math	01fca2ff3	Clang21	3	1	3	7026963	1526103	4.604514243	4.52008068	1.018679658	3.604514243	1.527037179	yes	2.873317835	2.833408877
+ranked	clang	Misc-C++__Large-ray	Copy-heavy ray tracer	01fca2ff3	Clang21	3	1	3	1892872145	443512680	4.267909871	8.394449327	0.5084204699	3.267909871	1.451124216	yes	2.604995592	2.692552801
+ranked	clang	Polybench__gramschmidt	Array and matrix loops	01fca2ff3	Clang21	3	1	3	46572036	11369263	4.096310904	6.214380336	0.6591664305	3.096310904	1.410086789	yes	2.468206461	2.616408087
+ranked	clang	Misc__matmul_f64_4x4	Array and matrix loops	01fca2ff3	Clang21	3	1	3	139446140	34129878	4.085749735	3.964562778	1.030567547	3.085749735	1.407505245	yes	2.459787685	2.611618047
+ranked	clang	Linpack__linpack-pc	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1970189169	510081345	3.862499949	3.772506833	1.023854991	2.862499949	1.351314629	no	2.2818254	2.507356675
+ranked	clang	Adobe-C++__loop_unroll	Array and matrix loops	01fca2ff3	Clang21	3	1	3	288478906	81314824	3.547679154	4.458470264	0.7957166794	2.547679154	1.26629363	yes	2.030867811	2.349600691
+ranked	clang	BenchmarkGame__partialsums	Floating point and math	01fca2ff3	Clang21	3	1	3	1393623154	412070745	3.381999744	4.095237361	0.8258372947	2.381999744	1.218467175	no	1.89879742	2.260858973
+ranked	clang	Misc__fbench	Floating point and math	01fca2ff3	Clang21	3	1	3	6165241947	2012853769	3.062935839	4.151058392	0.7378686468	2.062935839	1.11937388	yes	1.64445746	2.076991924
+ranked	clang	Shootout-C++__hash	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	183338813	60726962	3.019067758	3.081429248	0.979762154	2.019067758	1.104948094	yes	1.609488271	2.050224959
+ranked	clang	Misc-C++__bigfib	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	137024309	46193919	2.966284567	5.011127695	0.5919395288	1.966284567	1.087310182	yes	1.567412453	2.017497912
+ranked	clang	CoyoteBench__fftbench	Floating point and math	01fca2ff3	Clang21	3	1	3	276335307	93735509	2.948032287	2.719949331	1.08385559	1.948032287	1.081137927	yes	1.552862754	2.006045327
+ranked	clang	Misc__himenobmtxpa	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4183103757	1452900151	2.879140562	5.23540318	0.5499367408	1.879140562	1.057491834	no	1.49794611	1.962170135
+ranked	clang	CoyoteBench__huffbench	Other	01fca2ff3	Clang21	3	1	3	3330580093	1266553764	2.629639726	1.823229578	1.442297645	1.629639726	0.9668468505	yes	1.299057952	1.79397888
+ranked	clang	Polybench__doitgen	Array and matrix loops	01fca2ff3	Clang21	3	1	3	3623500	1515523	2.390923793	2.987402735	0.8003352763	1.390923793	0.8716798157	yes	1.108766916	1.617396983
+ranked	clang	Polybench__jacobi-2d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	6009025	2549198	2.357221762	1.823934942	1.292382589	1.357221762	0.8574837059	no	1.081901535	1.591056182
+ranked	clang	Polybench__deriche	Array and matrix loops	01fca2ff3	Clang21	3	1	3	7195745	3053522	2.356539432	2.696269642	0.8739999127	1.356539432	0.8571942006	no	1.08135762	1.590519006
+ranked	clang	Misc__oourafft	Floating point and math	01fca2ff3	Clang21	3	1	3	562398100	241006996	2.333534334	1.994093856	1.17022292	1.333534334	0.847384	no	1.063019239	1.572316234
+ranked	clang	Shootout__hash	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	949587408	423244326	2.243591584	2.654858235	0.8450890352	1.243591584	0.8080779678	yes	0.9913218919	1.499384113
+ranked	clang	Polybench__heat-3d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4726855	2112393	2.237677837	2.276846124	0.9827971304	1.237677837	0.8054386484	yes	0.9866077823	1.494486871
+ranked	clang	Polybench__fdtd-2d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4944545	2213750	2.2335607	2.220708433	1.005787463	1.2335607	0.8035970386	yes	0.98332583	1.491069774
+ranked	clang	Misc__fp-convert	Floating point and math	01fca2ff3	Clang21	3	1	3	2055090135	928685127	2.212903034	2.633975115	0.8401381704	1.212903034	0.7943052435	no	0.9668586899	1.473828901
+ranked	clang	Polybench__syr2k	Array and matrix loops	01fca2ff3	Clang21	3	1	3	2566659	1162633	2.207626138	2.043825423	1.080144181	1.207626138	0.7919177926	no	0.9626522429	1.469398999
+ranked	clang	Misc-C++__stepanov_container	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	18992332735	8685027774	2.186790098	6.547484534	0.3339893491	1.186790098	0.7824347598	yes	0.9460429128	1.451803285
+ranked	clang	Adobe-C++__functionobjects	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1847869149	883818914	2.090778009	5.215088758	0.4009093815	1.090778009	0.7375362496	yes	0.8695074272	1.368494353
+ranked	clang	Adobe-C++__simple_types_loop_invariant	Array and matrix loops	01fca2ff3	Clang21	3	1	3	460535704	226310025	2.034977036	6.322228753	0.3218765274	1.034977036	0.7104845345	yes	0.8250260026	1.318300048
+ranked	clang	Shootout__matrix	Array and matrix loops	01fca2ff3	Clang21	3	1	3	697191628	350716719	1.98790531	2.20609214	0.9010980431	0.98790531	0.6870814763	yes	0.7875030461	1.274875805
+ranked	clang	Stanford__Perm	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	62503305	31517578	1.983125258	2.77216194	0.7153713602	0.9831252579	0.6846740134	yes	0.783692655	1.270408772
+ranked	clang	Stanford__Towers	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	57185766	28898736	1.978832777	2.487797992	0.7954153766	0.9788327766	0.6825071641	yes	0.7802709282	1.266388195
+ranked	clang	Adobe-C++__simple_types_constant_folding	Array and matrix loops	01fca2ff3	Clang21	3	1	3	86726360	45075617	1.924019365	4.949901296	0.3886985315	0.9240193651	0.6544164172	yes	0.7365767319	1.214265972
+ranked	clang	Stanford__Queens	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	38638075	20176182	1.915034024	2.126543997	0.9005381627	0.9150340238	0.6497353895	yes	0.7294141187	1.205580352
+ranked	clang	Polybench__cholesky	Array and matrix loops	01fca2ff3	Clang21	3	1	3	7180446	4063302	1.767145538	1.636112905	1.08008777	0.7671455383	0.5693655546	yes	0.6115256615	1.056454576
+ranked	clang	Stanford__IntMM	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1789819	1036691	1.72647298	2.802003156	0.6161566864	0.7264729799	0.5460805875	yes	0.5791037651	1.013249451
+ranked	clang	Polybench__lu	Array and matrix loops	01fca2ff3	Clang21	3	1	3	13093285	7606495	1.721329601	1.546806855	1.112827756	0.7213296006	0.5430970158	yes	0.5750037498	1.007713451
+ranked	clang	Polybench__ludcmp	Array and matrix loops	01fca2ff3	Clang21	3	1	3	12051088	7027203	1.714919578	1.592672356	1.076756039	0.7149195775	0.539366186	yes	0.5698940367	1.000790917
+ranked	clang	Stanford__Treesort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	281125477	164730935	1.706573674	3.184744284	0.5358589331	0.7065736742	0.5344876611	yes	0.5632411478	0.9917388418
+ranked	clang	Shootout__methcall	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1684070182	1000201139	1.683731518	4.833338186	0.3483578954	0.6837315179	0.5210124719	yes	0.5450326541	0.9667357042
+ranked	clang	BenchmarkGame__Large-fasta	Floating point and math	01fca2ff3	Clang21	3	1	3	3258429427	2063336691	1.579203938	4.277952746	0.369149458	0.5792039376	0.4569208831	yes	0.4617090935	0.8478141225
+ranked	clang	BenchmarkGame__n-body	Floating point and math	01fca2ff3	Clang21	3	1	3	2034300706	1289046509	1.578143761	1.56773007	1.006642528	0.5781437611	0.4562493217	yes	0.46086398	0.846568044
+ranked	clang	Misc__richards_benchmark	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	275839107	174971530	1.576479939	2.541267052	0.6203519376	0.5764799393	0.4551944751	yes	0.459537674	0.8446107822
+ranked	clang	Shootout-C++__methcall	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1800652299	1168384834	1.541146587	3.513320871	0.4386580797	0.5411465868	0.4325266763	yes	0.4313718948	0.8025508092
+ranked	clang	Shootout-C++__hash2	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	831484114	539811056	1.54032435	2.187421356	0.7041735905	0.5403243501	0.4319930112	yes	0.4307164536	0.8015605967
+ranked	clang	Shootout__lists	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	1890560300	1233762015	1.532354115	2.398578845	0.6388591802	0.5323541145	0.4268051898	yes	0.424363026	0.7919346234
+ranked	clang	CoyoteBench__almabench	Floating point and math	01fca2ff3	Clang21	3	1	3	101078175	68450813	1.47665412	1.624381851	0.9090560316	0.4766541195	0.3897787984	yes	0.3799620948	0.7232323628
+ranked	clang	Misc__pi	Floating point and math	01fca2ff3	Clang21	3	1	3	208502019	148057227	1.408252898	4.148035414	0.3394987645	0.4082528981	0.3423498567	no	0.3254364538	0.6352282289
+ranked	clang	Polybench__nussinov	Array and matrix loops	01fca2ff3	Clang21	3	1	3	7127953	5127974	1.390013483	1.51860213	0.9153243335	0.3900134829	0.329313447	yes	0.3108970088	0.6110392443
+ranked	clang	Shootout-C++__matrix	Array and matrix loops	01fca2ff3	Clang21	3	1	3	524382459	384546540	1.363638479	1.857023226	0.7343141757	0.3636384792	0.3101564797	yes	0.289872326	0.5754935995
+ranked	clang	Shootout__heapsort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	493363175	361901542	1.363252481	2.111423737	0.6456555627	0.363252481	0.3098733747	yes	0.2895646297	0.5749682997
+ranked	clang	Polybench__adi	Array and matrix loops	01fca2ff3	Clang21	3	1	3	10936151	8038396	1.360489207	1.409699075	0.9650919341	0.3604892071	0.3078443461	no	0.2873619018	0.5712034486
+ranked	clang	Shootout-C++__heapsort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	491225478	363168689	1.352609663	2.10047934	0.6439528526	0.3526096629	0.3020358101	yes	0.2810807684	0.5604257427
+ranked	clang	Polybench__floyd-warshall	Array and matrix loops	01fca2ff3	Clang21	3	1	3	33940062	25741353	1.318503421	1.329268278	0.9919016673	0.3185034213	0.2764973217	yes	0.2538931737	0.5130392215
+ranked	clang	Shootout-C++__moments	Floating point and math	01fca2ff3	Clang21	3	1	3	15579431	11967188	1.301845596	1.349199334	0.9649023418	0.3018455965	0.2637829473	yes	0.2406144843	0.4894477714
+ranked	clang	Stanford__Bubblesort	Other	01fca2ff3	Clang21	3	1	3	58055861	47310212	1.227131703	1.509139528	0.8131333647	0.2271317026	0.204679497	yes	0.1810567327	0.3797816527
+ranked	clang	CoyoteBench__lpbench	Other	01fca2ff3	Clang21	3	1	3	35775054	29494079	1.21295715	1.483667829	0.817539564	0.2129571498	0.1930613035	yes	0.1697575693	0.3582241602
+ranked	clang	Polybench__2mm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1434076	1187557	1.207584983	1.366046355	0.8840000039	0.2075849833	0.1886224836	no	0.1654751776	0.3499879549
+ranked	clang	BenchmarkGame__fannkuch	Other	01fca2ff3	Clang21	3	1	3	7650363731	6416070278	1.192375301	1.908339755	0.624823383	0.1923753013	0.1759473692	yes	0.153350867	0.3264693515
+ranked	clang	Shootout-C++__sieve	Other	01fca2ff3	Clang21	3	1	3	553712061	465483204	1.189542515	3.647497456	0.3261256599	0.1895425146	0.1735687917	yes	0.1510927273	0.3220559144
+ranked	clang	McGill__chomp	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	967573603	841360676	1.15001049	1.788493036	0.6430052937	0.1500104897	0.1397710638	yes	0.1195800006	0.2593444208
+ranked	clang	BenchmarkGame__puzzle	Other	01fca2ff3	Clang21	3	1	3	344184250	300034663	1.147148288	1.096301241	1.046380543	0.147148288	0.1372791131	yes	0.117298413	0.2547206204
+ranked	clang	Misc__salsa20	Other	01fca2ff3	Clang21	3	1	3	158527364	138752336	1.142520325	1.106101442	1.032925446	0.1425203248	0.1332366334	yes	0.1136092587	0.2472198221
+ranked	clang	Polybench__covariance	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1635385	1436713	1.138282315	1.48146941	0.7683468235	0.1382823153	0.1295203851	no	0.1102309537	0.2403243444
+ranked	clang	Shootout-C++__ary2	Array and matrix loops	01fca2ff3	Clang21	3	1	3	6521653	5921026	1.101439683	2.519270072	0.4372058776	0.1014396829	0.09661812672	yes	0.08086206085	0.1792743894
+ranked	clang	Stanford__Quicksort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	100947896	93868274	1.075420818	1.193578657	0.901005402	0.0754208179	0.07271204349	yes	0.06012127198	0.1349167867
+ranked	clang	McGill__queens	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1060109815	996102215	1.064258064	2.049228436	0.5193457429	0.06425806412	0.06227790298	yes	0.05122294689	0.1155562978
+ranked	clang	Polybench__3mm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	2106405	1983983	1.061705166	1.17751968	0.9016453684	0.06170516582	0.05987626264	yes	0.04918791867	0.1111000677
+ranked	clang	Misc__ffbench	Floating point and math	01fca2ff3	Clang21	3	1	3	1792797930	1737813600	1.031639947	1.396796711	0.7385755842	0.03163994688	0.03114971751	yes	0.02522160201	0.05779812521
+ranked	clang	Misc-C++__stepanov_v1p2	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	1031884242	1016973753	1.014661626	1.357610522	0.7473878624	0.01466162618	0.01455518369	yes	0.01168743113	0.02700706127
+ranked	clang	Misc__flops-1	Floating point and math	01fca2ff3	Clang21	3	1	3	43800130	43177417	1.014422192	0.8563280998	1.184618597	0.01442219205	0.01431918148	yes	0.01149656759	0.0265691605
+ranked	clang	Misc__flops-3	Floating point and math	01fca2ff3	Clang21	3	1	3	72780766	72297094	1.006690061	0.9270476189	1.085909764	0.006690061429	0.006667782279	yes	0.005332944059	0.01237203243
+ranked	clang	Misc__dt	Other	01fca2ff3	Clang21	3	1	3	537327006	537137065	1.000353617	1.475975956	0.677757394	0.000353617377	0.0003535548691	yes	0.0002818840619	0.0006560190662
+ranked	clang	Shootout-C++__EH-except	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	51869272	51923233	0.9989607542	0.9148568	1.091931277	0	0	yes	0	0
+ranked	clang	Misc__flops-2	Floating point and math	01fca2ff3	Clang21	3	1	3	57794943	58080722	0.9950796238	1.448128932	0.6871485001	0	0	yes	0	0
+ranked	clang	Shootout-C++__ackermann	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1990311523	2004658496	0.9928431835	5.270217468	0.1883875171	0	0	yes	0	0
+ranked	clang	Adobe-C++__stepanov_vector	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	37979143	38726048	0.9807131107	2.156849851	0.4546969786	0	0	yes	0	0
+ranked	clang	Misc__flops-7	Floating point and math	01fca2ff3	Clang21	3	1	3	37639919	38463106	0.9785980103	0.9721149029	1.006669075	0	0	yes	0	0
+ranked	clang	Shootout__random	Other	01fca2ff3	Clang21	3	1	3	480195735	500116231	0.9601682674	2.135413521	0.4496404363	0	0	yes	0	0
+ranked	clang	Shootout__ary3	Array and matrix loops	01fca2ff3	Clang21	3	1	3	104137807	109716258	0.9491556575	0.9100605818	1.042958762	0	0	yes	0	0
+ranked	clang	Shootout-C++__ary3	Array and matrix loops	01fca2ff3	Clang21	3	1	3	105049711	110736574	0.9486451242	0.8832827184	1.073999417	0	0	yes	0	0
+ranked	clang	Shootout-C++__ary	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4643793	4987794	0.9310314339	2.739256854	0.339884678	0	0	yes	0	0
+ranked	clang	McGill__misr	Other	01fca2ff3	Clang21	3	1	3	99419070	107777170	0.9224501812	0.9675032265	0.9534337002	0	0	no	0	0
+ranked	clang	BenchmarkGame__nsieve-bits	Other	01fca2ff3	Clang21	3	1	3	1328120899	1503430902	0.8833933753	1.148483538	0.7691824444	0	0	yes	0	0
+ranked	clang	Adobe-C++__stepanov_abstraction	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	5001168	5913226	0.8457596581	0.9430354669	0.8968481969	0	0	yes	0	0
+ranked	clang	Misc__whetstone	Floating point and math	01fca2ff3	Clang21	3	1	3	55629297	66567678	0.8356802982	1.096510576	0.7621269843	0	0	no	0	0
+ranked	clang	Shootout-C++__random	Other	01fca2ff3	Clang21	3	1	3	48368443	58298300	0.8296715856	0.8828368265	0.9397790857	0	0	yes	0	0
+ranked	clang	Misc__ReedSolomon	Other	01fca2ff3	Clang21	3	1	3	915549610	1181138071	0.7751419013	0.906429739	0.8551593884	0	0	yes	0	0
+ranked	clang	Shootout__sieve	Other	01fca2ff3	Clang21	3	1	3	1012930540	1325886860	0.7639645362	1.37254513	0.5566043109	0	0	yes	0	0
+ranked	clang	Stanford__Puzzle	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	132582440	174478946	0.759876438	0.8677312596	0.8757048103	0	0	yes	0	0
+ranked	clang	BenchmarkGame__recursive	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	2465866860	3292121490	0.7490206141	2.21150426	0.3386928199	0	0	yes	0	0
+ranked	clang	Misc-C++__oopack_v1p8	Array and matrix loops	01fca2ff3	Clang21	3	1	3	279290431	408222580	0.6841621328	0.7424838384	0.9214505386	0	0	yes	0	0
+ranked	clang	Misc__flops-4	Floating point and math	01fca2ff3	Clang21	3	1	3	42763426	67360565	0.6348436359	0.602162593	1.054272788	0	0	yes	0	0
+ranked	clang	Misc__flops-5	Floating point and math	01fca2ff3	Clang21	3	1	3	39634964	66898391	0.5924651312	0.629491713	0.9411801918	0	0	yes	0	0
+ranked	clang	Misc__flops-6	Floating point and math	01fca2ff3	Clang21	3	1	3	37638724	64867774	0.5802376385	0.6193592747	0.9368353106	0	0	yes	0	0
+ranked	clang	Misc__flops-8	Floating point and math	01fca2ff3	Clang21	3	1	3	39160328	67560652	0.57963218	0.5997691731	0.9664254283	0	0	yes	0	0
+ranked	clang	Polybench__seidel-2d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	17197172	40659565	0.4229551398	0.9982353425	0.4237028302	0	0	no	0	0
+ranked	clang	Shootout__strcat	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	140240347	361561773	0.3878738226	1.117557115	0.3470729302	0	0	yes	0	0
+ranked	clang	Shootout__ackermann	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	10044209	28142309	0.356907779	1.648529081	0.2165007479	0	0	yes	0	0
+ranked	clang	Misc-C++__mandel-text	Floating point and math	01fca2ff3	Clang21	3	1	3	8566830	44190535	0.1938611967	0.3210643109	0.6038079916	0	0	yes	0	0
+all_positive	clang	Dhrystone__fldry	Dhrystone	01fca2ff3	Clang21	3	1	3	533405772	18020713	29.59959309	65.19266561	0.4540325635	28.59959309	3.387760614	yes	18.71481071	4.900298011
+all_positive	clang	Dhrystone__dry	Dhrystone	01fca2ff3	Clang21	3	1	3	152481375	16011086	9.523487351	25.49811683	0.373497675	8.523487351	2.2537611	yes	5.577542725	3.260000423
+all_positive	clang	Shootout-C++__lists	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	607108468	81725267	7.428650775	6.420505551	1.157019602	6.428650775	2.005344251	yes	4.206737558	2.900672616
+all_positive	clang	Shootout-C++__lists1	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	219924972	36306210	6.05750289	5.30929463	1.14092423	5.05750289	1.801297651	yes	3.309494963	2.605525095
+all_positive	clang	Stanford__FloatMM	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1549791775	297150974	5.215502928	6.244140194	0.8352635858	4.215502928	1.651635523	no	2.758512651	2.389043143
+all_positive	clang	Misc__perlin	Floating point and math	01fca2ff3	Clang21	3	1	3	3979174479	826475862	4.814628789	7.553407898	0.6374114644	3.814628789	1.571658948	no	2.49619131	2.273359334
+all_positive	clang	Shootout-C++__strcat	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	111091821	23142161	4.800408268	7.038051433	0.6820649598	3.800408268	1.56870097	yes	2.48688578	2.269080705
+all_positive	clang	Stanford__Oscar	Floating point and math	01fca2ff3	Clang21	3	1	3	7026963	1526103	4.604514243	4.52008068	1.018679658	3.604514243	1.527037179	yes	2.358697956	2.208815234
+all_positive	clang	Polybench__jacobi-1d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	207754	48468	4.286415779	3.082606111	1.390516863	3.286415779	1.455450901	no	2.150542808	2.105267747
+all_positive	clang	Shootout__hello	Other	01fca2ff3	Clang21	3	1	3	27942	6543	4.270518111	7.94618984	0.5374296609	3.270518111	1.451735157	yes	2.140139798	2.099893031
+all_positive	clang	Misc-C++__Large-ray	Copy-heavy ray tracer	01fca2ff3	Clang21	3	1	3	1892872145	443512680	4.267909871	8.394449327	0.5084204699	3.267909871	1.451124216	yes	2.138433036	2.099009322
+all_positive	clang	Polybench__gramschmidt	Array and matrix loops	01fca2ff3	Clang21	3	1	3	46572036	11369263	4.096310904	6.214380336	0.6591664305	3.096310904	1.410086789	yes	2.02614325	2.039649868
+all_positive	clang	Misc__matmul_f64_4x4	Array and matrix loops	01fca2ff3	Clang21	3	1	3	139446140	34129878	4.085749735	3.964562778	1.030567547	3.085749735	1.407505245	yes	2.019232302	2.035915739
+all_positive	clang	Linpack__linpack-pc	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1970189169	510081345	3.862499949	3.772506833	1.023854991	2.862499949	1.351314629	no	1.873143598	1.954637633
+all_positive	clang	Polybench__gesummv	Array and matrix loops	01fca2ff3	Clang21	3	1	3	677576	183689	3.688712988	4.573501822	0.8065401812	2.688712988	1.305277613	yes	1.759422047	1.888046418
+all_positive	clang	Adobe-C++__loop_unroll	Array and matrix loops	01fca2ff3	Clang21	3	1	3	288478906	81314824	3.547679154	4.458470264	0.7957166794	2.547679154	1.26629363	yes	1.667133269	1.831657211
+all_positive	clang	Shootout__nestedloop	Other	01fca2ff3	Clang21	3	1	3	43049	12594	3.418215023	8.363243243	0.4087188335	2.418215023	1.229118492	yes	1.582415396	1.777884445
+all_positive	clang	BenchmarkGame__partialsums	Floating point and math	01fca2ff3	Clang21	3	1	3	1393623154	412070745	3.381999744	4.095237361	0.8258372947	2.381999744	1.218467175	no	1.558717083	1.762477622
+all_positive	clang	Polybench__durbin	Array and matrix loops	01fca2ff3	Clang21	3	1	3	810838	242206	3.347720535	5.237326255	0.6392041229	2.347720535	1.208279677	yes	1.536285684	1.747741701
+all_positive	clang	Misc__fbench	Floating point and math	01fca2ff3	Clang21	3	1	3	6165241947	2012853769	3.062935839	4.151058392	0.7378686468	2.062935839	1.11937388	yes	1.349930176	1.61914203
+all_positive	clang	Polybench__trisolv	Array and matrix loops	01fca2ff3	Clang21	3	1	3	259211	84757	3.058284272	2.992765039	1.021892541	2.058284272	1.117854063	yes	1.346886315	1.616943659
+all_positive	clang	Shootout-C++__hash	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	183338813	60726962	3.019067758	3.081429248	0.979762154	2.019067758	1.104948094	yes	1.321224074	1.598275547
+all_positive	clang	Misc-C++__bigfib	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	137024309	46193919	2.966284567	5.011127695	0.5919395288	1.966284567	1.087310182	yes	1.286684162	1.572762816
+all_positive	clang	CoyoteBench__fftbench	Floating point and math	01fca2ff3	Clang21	3	1	3	276335307	93735509	2.948032287	2.719949331	1.08385559	1.948032287	1.081137927	yes	1.274740357	1.563834826
+all_positive	clang	Misc__himenobmtxpa	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4183103757	1452900151	2.879140562	5.23540318	0.5499367408	1.879140562	1.057491834	no	1.22965945	1.529631435
+all_positive	clang	Stanford__RealMM	Array and matrix loops	01fca2ff3	Clang21	3	1	3	2664708	992737	2.684203369	3.419231971	0.7850310807	1.684203369	0.9873839871	yes	1.102097752	1.428222457
+all_positive	clang	CoyoteBench__huffbench	Other	01fca2ff3	Clang21	3	1	3	3330580093	1266553764	2.629639726	1.823229578	1.442297645	1.629639726	0.9668468505	yes	1.06639276	1.398516081
+all_positive	clang	Polybench__doitgen	Array and matrix loops	01fca2ff3	Clang21	3	1	3	3623500	1515523	2.390923793	2.987402735	0.8003352763	1.390923793	0.8716798157	yes	0.910183422	1.26085971
+all_positive	clang	Polybench__jacobi-2d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	6009025	2549198	2.357221762	1.823934942	1.292382589	1.357221762	0.8574837059	no	0.8881297116	1.240325447
+all_positive	clang	Polybench__deriche	Array and matrix loops	01fca2ff3	Clang21	3	1	3	7195745	3053522	2.356539432	2.696269642	0.8739999127	1.356539432	0.8571942006	no	0.8876832135	1.239906686
+all_positive	clang	Misc__oourafft	Floating point and math	01fca2ff3	Clang21	3	1	3	562398100	241006996	2.333534334	1.994093856	1.17022292	1.333534334	0.847384	no	0.8726292912	1.225716514
+all_positive	clang	Polybench__gemm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1922450	836939	2.297001335	2.22855095	1.030715198	1.297001335	0.8316045047	no	0.8487230708	1.202891929
+all_positive	clang	Polybench__gemver	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1167485	518395	2.2521147	3.120550518	0.7217042912	1.2521147	0.8118696416	yes	0.8193504548	1.174346019
+all_positive	clang	Polybench__syrk	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1600545	713241	2.24404514	2.063206249	1.087649449	1.24404514	0.8082801035	no	0.8140699502	1.169153855
+all_positive	clang	Shootout__hash	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	949587408	423244326	2.243591584	2.654858235	0.8450890352	1.243591584	0.8080779678	yes	0.8137731553	1.168861472
+all_positive	clang	Polybench__heat-3d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4726855	2112393	2.237677837	2.276846124	0.9827971304	1.237677837	0.8054386484	yes	0.8099033569	1.165043773
+all_positive	clang	Polybench__fdtd-2d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4944545	2213750	2.2335607	2.220708433	1.005787463	1.2335607	0.8035970386	yes	0.8072092122	1.162379937
+all_positive	clang	Polybench__atax	Array and matrix loops	01fca2ff3	Clang21	3	1	3	395505	177225	2.231654676	1.691142233	1.319613828	1.231654676	0.8027433176	no	0.805961961	1.161145054
+all_positive	clang	Polybench__bicg	Array and matrix loops	01fca2ff3	Clang21	3	1	3	529254	238716	2.217086412	2.377736273	0.9324357953	1.217086412	0.796193907	yes	0.7964288777	1.151671521
+all_positive	clang	Misc__fp-convert	Floating point and math	01fca2ff3	Clang21	3	1	3	2055090135	928685127	2.212903034	2.633975115	0.8401381704	1.212903034	0.7943052435	no	0.7936913864	1.148939624
+all_positive	clang	Polybench__syr2k	Array and matrix loops	01fca2ff3	Clang21	3	1	3	2566659	1162633	2.207626138	2.043825423	1.080144181	1.207626138	0.7919177926	no	0.7902383268	1.145486245
+all_positive	clang	Misc-C++__stepanov_container	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	18992332735	8685027774	2.186790098	6.547484534	0.3339893491	1.186790098	0.7824347598	yes	0.7766037777	1.131769311
+all_positive	clang	Adobe-C++__functionobjects	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1847869149	883818914	2.090778009	5.215088758	0.4009093815	1.090778009	0.7375362496	yes	0.7137760281	1.066824911
+all_positive	clang	Adobe-C++__simple_types_loop_invariant	Array and matrix loops	01fca2ff3	Clang21	3	1	3	460535704	226310025	2.034977036	6.322228753	0.3218765274	1.034977036	0.7104845345	yes	0.6772613606	1.027695386
+all_positive	clang	Polybench__mvt	Array and matrix loops	01fca2ff3	Clang21	3	1	3	684275	343021	1.994848712	2.739047762	0.7283000829	0.9948487119	0.6905682138	yes	0.6510024556	0.9988870023
+all_positive	clang	Shootout__matrix	Array and matrix loops	01fca2ff3	Clang21	3	1	3	697191628	350716719	1.98790531	2.20609214	0.9010980431	0.98790531	0.6870814763	yes	0.6464588786	0.9938435371
+all_positive	clang	Stanford__Perm	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	62503305	31517578	1.983125258	2.77216194	0.7153713602	0.9831252579	0.6846740134	yes	0.6433309401	0.9903612115
+all_positive	clang	Stanford__Towers	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	57185766	28898736	1.978832777	2.487797992	0.7954153766	0.9788327766	0.6825071641	yes	0.6405220549	0.9872269265
+all_positive	clang	McGill__exptree	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	105948	55059	1.924263063	4.105167229	0.4687416994	0.9242630633	0.6545430702	yes	0.6048130903	0.9467776712
+all_positive	clang	Adobe-C++__simple_types_constant_folding	Array and matrix loops	01fca2ff3	Clang21	3	1	3	86726360	45075617	1.924019365	4.949901296	0.3886985315	0.9240193651	0.6544164172	yes	0.6046536207	0.9465944713
+all_positive	clang	Stanford__Queens	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	38638075	20176182	1.915034024	2.126543997	0.9005381627	0.9150340238	0.6497353895	yes	0.5987738531	0.9398234997
+all_positive	clang	Polybench__trmm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	963440	522594	1.84357264	1.814984243	1.015751319	0.8435726396	0.611705341	yes	0.5520114298	0.8848141315
+all_positive	clang	Polybench__cholesky	Array and matrix loops	01fca2ff3	Clang21	3	1	3	7180446	4063302	1.767145538	1.636112905	1.08008777	0.7671455383	0.5693655546	yes	0.5019995737	0.8235708517
+all_positive	clang	Stanford__IntMM	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1789819	1036691	1.72647298	2.802003156	0.6161566864	0.7264729799	0.5460805875	yes	0.4753845366	0.7898898185
+all_positive	clang	Polybench__lu	Array and matrix loops	01fca2ff3	Clang21	3	1	3	13093285	7606495	1.721329601	1.546806855	1.112827756	0.7213296006	0.5430970158	yes	0.4720188463	0.7855741681
+all_positive	clang	Polybench__ludcmp	Array and matrix loops	01fca2ff3	Clang21	3	1	3	12051088	7027203	1.714919578	1.592672356	1.076756039	0.7149195775	0.539366186	yes	0.4678242983	0.7801776303
+all_positive	clang	Stanford__Treesort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	281125477	164730935	1.706573674	3.184744284	0.5358589331	0.7065736742	0.5344876611	yes	0.4623629618	0.7731209849
+all_positive	clang	Shootout__methcall	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1684070182	1000201139	1.683731518	4.833338186	0.3483578954	0.6837315179	0.5210124719	yes	0.4474156641	0.7536295124
+all_positive	clang	Polybench__symm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1253640	777933	1.611501248	1.561011188	1.032344457	0.6115012475	0.4771661964	no	0.4001501022	0.6902071396
+all_positive	clang	BenchmarkGame__Large-fasta	Floating point and math	01fca2ff3	Clang21	3	1	3	3258429427	2063336691	1.579203938	4.277952746	0.369149458	0.5792039376	0.4569208831	yes	0.3790156042	0.6609228778
+all_positive	clang	BenchmarkGame__n-body	Floating point and math	01fca2ff3	Clang21	3	1	3	2034300706	1289046509	1.578143761	1.56773007	1.006642528	0.5781437611	0.4562493217	yes	0.3783218531	0.6599514836
+all_positive	clang	Misc__richards_benchmark	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	275839107	174971530	1.576479939	2.541267052	0.6203519376	0.5764799393	0.4551944751	yes	0.3772330925	0.6584256785
+all_positive	clang	Shootout-C++__methcall	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1800652299	1168384834	1.541146587	3.513320871	0.4386580797	0.5411465868	0.4325266763	yes	0.3541118892	0.6256373613
+all_positive	clang	Shootout-C++__hash2	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	831484114	539811056	1.54032435	2.187421356	0.7041735905	0.5403243501	0.4319930112	yes	0.3535738394	0.6248654301
+all_positive	clang	Shootout__lists	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	1890560300	1233762015	1.532354115	2.398578845	0.6388591802	0.5323541145	0.4268051898	yes	0.3483583299	0.6173613962
+all_positive	clang	CoyoteBench__almabench	Floating point and math	01fca2ff3	Clang21	3	1	3	101078175	68450813	1.47665412	1.624381851	0.9090560316	0.4766541195	0.3897787984	yes	0.3119097392	0.563803789
+all_positive	clang	Misc__pi	Floating point and math	01fca2ff3	Clang21	3	1	3	208502019	148057227	1.408252898	4.148035414	0.3394987645	0.4082528981	0.3423498567	no	0.2671498048	0.4951991929
+all_positive	clang	Polybench__nussinov	Array and matrix loops	01fca2ff3	Clang21	3	1	3	7127953	5127974	1.390013483	1.51860213	0.9153243335	0.3900134829	0.329313447	yes	0.2552144181	0.4763424023
+all_positive	clang	Shootout-C++__matrix	Array and matrix loops	01fca2ff3	Clang21	3	1	3	524382459	384546540	1.363638479	1.857023226	0.7343141757	0.3636384792	0.3101564797	yes	0.2379553193	0.4486324017
+all_positive	clang	Shootout__heapsort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	493363175	361901542	1.363252481	2.111423737	0.6456555627	0.363252481	0.3098733747	yes	0.2377027324	0.4482228985
+all_positive	clang	Polybench__adi	Array and matrix loops	01fca2ff3	Clang21	3	1	3	10936151	8038396	1.360489207	1.409699075	0.9650919341	0.3604892071	0.3078443461	no	0.2358945196	0.4452879671
+all_positive	clang	Shootout-C++__heapsort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	491225478	363168689	1.352609663	2.10047934	0.6439528526	0.3526096629	0.3020358101	yes	0.2307383562	0.4368860873
+all_positive	clang	Polybench__floyd-warshall	Array and matrix loops	01fca2ff3	Clang21	3	1	3	33940062	25741353	1.318503421	1.329268278	0.9919016673	0.3185034213	0.2764973217	yes	0.2084201416	0.3999454004
+all_positive	clang	Shootout-C++__moments	Floating point and math	01fca2ff3	Clang21	3	1	3	15579431	11967188	1.301845596	1.349199334	0.9649023418	0.3018455965	0.2637829473	yes	0.1975197054	0.3815544246
+all_positive	clang	Stanford__Bubblesort	Other	01fca2ff3	Clang21	3	1	3	58055861	47310212	1.227131703	1.509139528	0.8131333647	0.2271317026	0.204679497	yes	0.1486289265	0.2960629886
+all_positive	clang	CoyoteBench__lpbench	Other	01fca2ff3	Clang21	3	1	3	35775054	29494079	1.21295715	1.483667829	0.817539564	0.2129571498	0.1930613035	yes	0.1393534774	0.2792576069
+all_positive	clang	Polybench__2mm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1434076	1187557	1.207584983	1.366046355	0.8840000039	0.2075849833	0.1886224836	no	0.1358380749	0.2728369818
+all_positive	clang	BenchmarkGame__fannkuch	Other	01fca2ff3	Clang21	3	1	3	7650363731	6416070278	1.192375301	1.908339755	0.624823383	0.1923753013	0.1759473692	yes	0.1258852648	0.2545027944
+all_positive	clang	Shootout-C++__sieve	Other	01fca2ff3	Clang21	3	1	3	553712061	465483204	1.189542515	3.647497456	0.3261256599	0.1895425146	0.1735687917	yes	0.1240315648	0.2510622507
+all_positive	clang	McGill__chomp	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	967573603	841360676	1.15001049	1.788493036	0.6430052937	0.1500104897	0.1397710638	yes	0.09816286233	0.2021748122
+all_positive	clang	BenchmarkGame__puzzle	Other	01fca2ff3	Clang21	3	1	3	344184250	300034663	1.147148288	1.096301241	1.046380543	0.147148288	0.1372791131	yes	0.09628991391	0.1985702774
+all_positive	clang	Misc__salsa20	Other	01fca2ff3	Clang21	3	1	3	158527364	138752336	1.142520325	1.106101442	1.032925446	0.1425203248	0.1332366334	yes	0.0932614983	0.1927229471
+all_positive	clang	Polybench__covariance	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1635385	1436713	1.138282315	1.48146941	0.7683468235	0.1382823153	0.1295203851	no	0.09048825789	0.1873475012
+all_positive	clang	Shootout-C++__ary2	Array and matrix loops	01fca2ff3	Clang21	3	1	3	6521653	5921026	1.101439683	2.519270072	0.4372058776	0.1014396829	0.09661812672	yes	0.06637942221	0.1397553334
+all_positive	clang	Stanford__Quicksort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	100947896	93868274	1.075420818	1.193578657	0.901005402	0.0754208179	0.07271204349	yes	0.04935337109	0.1051758736
+all_positive	clang	McGill__queens	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1060109815	996102215	1.064258064	2.049228436	0.5193457429	0.06425806412	0.06227790298	yes	0.04204876283	0.09008319029
+all_positive	clang	Polybench__3mm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	2106405	1983983	1.061705166	1.17751968	0.9016453684	0.06170516582	0.05987626264	yes	0.04037821429	0.08660928682
+all_positive	clang	Misc__ffbench	Floating point and math	01fca2ff3	Clang21	3	1	3	1792797930	1737813600	1.031639947	1.396796711	0.7385755842	0.03163994688	0.03114971751	yes	0.02070433712	0.04505716788
+all_positive	clang	Misc-C++__stepanov_v1p2	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	1031884242	1016973753	1.014661626	1.357610522	0.7473878624	0.01466162618	0.01455518369	yes	0.009594177015	0.02105365337
+all_positive	clang	Misc__flops-1	Floating point and math	01fca2ff3	Clang21	3	1	3	43800130	43177417	1.014422192	0.8563280998	1.184618597	0.01442219205	0.01431918148	yes	0.009437497707	0.02071228298
+all_positive	clang	Misc__flops-3	Floating point and math	01fca2ff3	Clang21	3	1	3	72780766	72297094	1.006690061	0.9270476189	1.085909764	0.006690061429	0.006667782279	yes	0.004377797716	0.009644754739
+all_positive	clang	Misc__dt	Other	01fca2ff3	Clang21	3	1	3	537327006	537137065	1.000353617	1.475975956	0.677757394	0.000353617377	0.0003535548691	yes	0.0002313977774	0.0005114069201
+all_positive	clang	Shootout-C++__EH-except	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	51869272	51923233	0.9989607542	0.9148568	1.091931277	0	0	yes	0	0
+all_positive	clang	Misc__flops-2	Floating point and math	01fca2ff3	Clang21	3	1	3	57794943	58080722	0.9950796238	1.448128932	0.6871485001	0	0	yes	0	0
+all_positive	clang	Shootout-C++__ackermann	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1990311523	2004658496	0.9928431835	5.270217468	0.1883875171	0	0	yes	0	0
+all_positive	clang	Adobe-C++__stepanov_vector	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	37979143	38726048	0.9807131107	2.156849851	0.4546969786	0	0	yes	0	0
+all_positive	clang	Misc__flops-7	Floating point and math	01fca2ff3	Clang21	3	1	3	37639919	38463106	0.9785980103	0.9721149029	1.006669075	0	0	yes	0	0
+all_positive	clang	Shootout__random	Other	01fca2ff3	Clang21	3	1	3	480195735	500116231	0.9601682674	2.135413521	0.4496404363	0	0	yes	0	0
+all_positive	clang	Shootout__ary3	Array and matrix loops	01fca2ff3	Clang21	3	1	3	104137807	109716258	0.9491556575	0.9100605818	1.042958762	0	0	yes	0	0
+all_positive	clang	Shootout-C++__ary3	Array and matrix loops	01fca2ff3	Clang21	3	1	3	105049711	110736574	0.9486451242	0.8832827184	1.073999417	0	0	yes	0	0
+all_positive	clang	Shootout-C++__ary	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4643793	4987794	0.9310314339	2.739256854	0.339884678	0	0	yes	0	0
+all_positive	clang	McGill__misr	Other	01fca2ff3	Clang21	3	1	3	99419070	107777170	0.9224501812	0.9675032265	0.9534337002	0	0	no	0	0
+all_positive	clang	BenchmarkGame__nsieve-bits	Other	01fca2ff3	Clang21	3	1	3	1328120899	1503430902	0.8833933753	1.148483538	0.7691824444	0	0	yes	0	0
+all_positive	clang	Adobe-C++__stepanov_abstraction	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	5001168	5913226	0.8457596581	0.9430354669	0.8968481969	0	0	yes	0	0
+all_positive	clang	Misc__whetstone	Floating point and math	01fca2ff3	Clang21	3	1	3	55629297	66567678	0.8356802982	1.096510576	0.7621269843	0	0	no	0	0
+all_positive	clang	Shootout-C++__random	Other	01fca2ff3	Clang21	3	1	3	48368443	58298300	0.8296715856	0.8828368265	0.9397790857	0	0	yes	0	0
+all_positive	clang	Misc__ReedSolomon	Other	01fca2ff3	Clang21	3	1	3	915549610	1181138071	0.7751419013	0.906429739	0.8551593884	0	0	yes	0	0
+all_positive	clang	Shootout__sieve	Other	01fca2ff3	Clang21	3	1	3	1012930540	1325886860	0.7639645362	1.37254513	0.5566043109	0	0	yes	0	0
+all_positive	clang	Stanford__Puzzle	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	132582440	174478946	0.759876438	0.8677312596	0.8757048103	0	0	yes	0	0
+all_positive	clang	BenchmarkGame__recursive	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	2465866860	3292121490	0.7490206141	2.21150426	0.3386928199	0	0	yes	0	0
+all_positive	clang	Misc-C++__oopack_v1p8	Array and matrix loops	01fca2ff3	Clang21	3	1	3	279290431	408222580	0.6841621328	0.7424838384	0.9214505386	0	0	yes	0	0
+all_positive	clang	Misc__flops-4	Floating point and math	01fca2ff3	Clang21	3	1	3	42763426	67360565	0.6348436359	0.602162593	1.054272788	0	0	yes	0	0
+all_positive	clang	Misc__flops-5	Floating point and math	01fca2ff3	Clang21	3	1	3	39634964	66898391	0.5924651312	0.629491713	0.9411801918	0	0	yes	0	0
+all_positive	clang	Misc__flops-6	Floating point and math	01fca2ff3	Clang21	3	1	3	37638724	64867774	0.5802376385	0.6193592747	0.9368353106	0	0	yes	0	0
+all_positive	clang	Misc__flops-8	Floating point and math	01fca2ff3	Clang21	3	1	3	39160328	67560652	0.57963218	0.5997691731	0.9664254283	0	0	yes	0	0
+all_positive	clang	Polybench__seidel-2d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	17197172	40659565	0.4229551398	0.9982353425	0.4237028302	0	0	no	0	0
+all_positive	clang	Shootout__strcat	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	140240347	361561773	0.3878738226	1.117557115	0.3470729302	0	0	yes	0	0
+all_positive	clang	Shootout__ackermann	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	10044209	28142309	0.356907779	1.648529081	0.2165007479	0	0	yes	0	0
+all_positive	clang	Shootout-C++__wc	Other	01fca2ff3	Clang21	3	1	3	402274	1127471	0.3567932124	0.2074652402	1.719773452	0	0	yes	0	0
+all_positive	clang	Shootout-C++__spellcheck	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	391164	1138939	0.3434459615	0.1677422391	2.047462604	0	0	yes	0	0
+all_positive	clang	Shootout-C++__sumcol	Other	01fca2ff3	Clang21	3	1	3	369706	1118121	0.3306493662	0.2022186734	1.635107978	0	0	yes	0	0
+all_positive	clang	Shootout-C++__nestedloop	Other	01fca2ff3	Clang21	3	1	3	358816	1111677	0.3227700132	0.1984598208	1.626374608	0	0	yes	0	0
+all_positive	clang	Shootout-C++__reversefile	Other	01fca2ff3	Clang21	3	1	3	265237	1111922	0.2385392141	0.1213912517	1.965044521	0	0	yes	0	0
+all_positive	clang	Shootout-C++__hello	Other	01fca2ff3	Clang21	3	1	3	238431	1084656	0.2198217684	0.1193005476	1.842588093	0	0	yes	0	0
+all_positive	clang	Misc-C++__mandel-text	Floating point and math	01fca2ff3	Clang21	3	1	3	8566830	44190535	0.1938611967	0.3210643109	0.6038079916	0	0	yes	0	0
+all_positive	clang	Shootout-C++__wordfreq	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	81686	1081770	0.07551143034	0.04353110939	1.734654398	0	0	yes	0	0
+all_positive	clang	Shootout-C++__fibo	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	348895	1132599903	0.0003080478809	0.0001075712448	2.863663813	0	0	yes	0	0
+all_positive	clang	Misc__revertBits	Other	01fca2ff3	Clang21	3	1	3	50332	397543707	0.0001266074626	3.562182617e-05	3.554210331	0	0	no	0	0
+all_positive	clang	Shootout__fib2	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	63050	1129642806	5.581410306e-05	1.022772747e-05	5.457136319	0	0	yes	0	0
+whole	clang	Dhrystone__fldry	Dhrystone	01fca2ff3	Clang21	3	1	3	535826471	18300892	29.27870789	64.97642346	0.4506051015	28.27870789	3.376860559	yes	12.55714614	3.607742716
+whole	clang	Dhrystone__dry	Dhrystone	01fca2ff3	Clang21	3	1	3	154907329	16289045	9.509908592	25.45163671	0.3736462491	8.509908592	2.252334265	yes	3.778820668	2.406330495
+whole	clang	Shootout__hello	Other	01fca2ff3	Clang21	3	1	3	2462469	283838	8.675614259	17.04456953	0.5089957974	7.675614259	2.160516131	yes	3.408352685	2.308234587
+whole	clang	Shootout__nestedloop	Other	01fca2ff3	Clang21	3	1	3	2477576	289889	8.546636816	17.00948889	0.5024628824	7.546636816	2.145537851	yes	3.351080316	2.292232214
+whole	clang	Polybench__jacobi-1d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	2649622	325750	8.13391251	11.44777345	0.7105235393	7.13391251	2.096042051	no	3.167810294	2.239352296
+whole	clang	McGill__exptree	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	2547816	332341	7.666270487	15.41782575	0.4972342154	6.666270487	2.03683025	yes	2.960154087	2.176092075
+whole	clang	Polybench__trisolv	Array and matrix loops	01fca2ff3	Clang21	3	1	3	2694951	360605	7.47341551	11.10720732	0.6728437934	6.47341551	2.011352125	yes	2.87451693	2.148871963
+whole	clang	Shootout-C++__lists	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	609529167	82005446	7.432788878	6.426022492	1.156670225	6.432788878	2.005901142	yes	2.856476695	2.143048287
+whole	clang	Polybench__gesummv	Array and matrix loops	01fca2ff3	Clang21	3	1	3	3119444	460971	6.767115502	8.674187504	0.7801440191	5.767115502	1.912074926	yes	2.560884764	2.042807
+whole	clang	Polybench__durbin	Array and matrix loops	01fca2ff3	Clang21	3	1	3	3252706	519488	6.261368886	8.416301314	0.7439573101	5.261368886	1.834398833	yes	2.336308231	1.95982005
+whole	clang	Polybench__atax	Array and matrix loops	01fca2ff3	Clang21	3	1	3	2837373	454507	6.242748737	6.500453806	0.960355834	5.242748737	1.831420588	no	2.328039963	1.956638177
+whole	clang	Shootout-C++__lists1	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	222345671	36586389	6.077278383	5.323055224	1.1416899	5.077278383	1.804556961	yes	2.254562935	1.927937835
+whole	clang	Polybench__bicg	Array and matrix loops	01fca2ff3	Clang21	3	1	3	2971122	515998	5.75801069	6.423766717	0.8963604912	4.75801069	1.750592049	yes	2.112792275	1.870283242
+whole	clang	Stanford__Oscar	Floating point and math	01fca2ff3	Clang21	3	1	3	9465414	1798693	5.262384409	4.838558707	1.087593378	4.262384409	1.660584234	yes	1.892709672	1.774121427
+whole	clang	Stanford__FloatMM	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1552227638	297426313	5.218864539	6.246882107	0.8354350939	4.218864539	1.652279857	no	1.873384696	1.765249265
+whole	clang	Polybench__mvt	Array and matrix loops	01fca2ff3	Clang21	3	1	3	3120015	618869	5.041478891	5.624574008	0.8963307948	4.041478891	1.61769947	yes	1.794616687	1.728304553
+whole	clang	Shootout-C++__strcat	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	113530272	23414751	4.848664502	7.059774077	0.6868016525	3.848664502	1.578703307	yes	1.708997554	1.686642151
+whole	clang	Misc__perlin	Floating point and math	01fca2ff3	Clang21	3	1	3	3981616465	826756591	4.815947654	7.55446859	0.6374965488	3.815947654	1.571932839	no	1.694469654	1.679408774
+whole	clang	Polybench__gemver	Array and matrix loops	01fca2ff3	Clang21	3	1	3	3607236	788650	4.573937742	5.070713719	0.902030364	3.573937742	1.520374484	yes	1.587005273	1.62432528
+whole	clang	Misc-C++__Large-ray	Copy-heavy ray tracer	01fca2ff3	Clang21	3	1	3	1895292844	443792859	4.270669988	8.396007412	0.5086548616	3.270669988	1.451770721	yes	1.452339378	1.551030951
+whole	clang	Polybench__trmm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	3397878	804565	4.223248588	3.284651334	1.285752477	3.223248588	1.440604639	yes	1.431281929	1.539101424
+whole	clang	Polybench__gramschmidt	Array and matrix loops	01fca2ff3	Clang21	3	1	3	49010487	11641853	4.209852761	6.284531877	0.6698753135	3.209852761	1.437427674	yes	1.425333519	1.535707243
+whole	clang	Misc__matmul_f64_4x4	Array and matrix loops	01fca2ff3	Clang21	3	1	3	141872094	34407837	4.123249421	3.977819414	1.036560234	3.123249421	1.416641547	yes	1.386877349	1.513499931
+whole	clang	Polybench__syrk	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4034983	995212	4.054395445	2.868211364	1.413562297	3.054395445	1.399801588	no	1.356302775	1.495508593
+whole	clang	Stanford__RealMM	Array and matrix loops	01fca2ff3	Clang21	3	1	3	5106694	1273466	4.010074867	4.487687432	0.8935726758	3.010074867	1.388809911	yes	1.336622244	1.483765395
+whole	clang	Polybench__gemm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4356888	1118910	3.89386814	2.903063984	1.34129601	2.89386814	1.359403044	no	1.285020705	1.452347926
+whole	clang	Linpack__linpack-pc	Array and matrix loops	01fca2ff3	Clang21	3	1	3	1972615123	510359304	3.865149724	3.773595617	1.024261769	2.865149724	1.35200042	no	1.272268307	1.444439171
+whole	clang	Adobe-C++__loop_unroll	Array and matrix loops	01fca2ff3	Clang21	3	1	3	290917357	81587414	3.565713665	4.467457906	0.7981527169	2.565713665	1.27136422	yes	1.139303874	1.358289727
+whole	clang	Polybench__symm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	3665952	1052092	3.484440524	2.472795815	1.409109682	2.484440524	1.248307493	no	1.103214576	1.333656569
+whole	clang	Polybench__syr2k	Array and matrix loops	01fca2ff3	Clang21	3	1	3	5034518	1447157	3.478902427	2.543078103	1.367988825	2.478902427	1.24671685	no	1.100755387	1.33195717
+whole	clang	BenchmarkGame__partialsums	Floating point and math	01fca2ff3	Clang21	3	1	3	1396043853	412350924	3.385572268	4.097055969	0.8263426942	2.385572268	1.219522952	no	1.059312176	1.302903976
+whole	clang	Polybench__doitgen	Array and matrix loops	01fca2ff3	Clang21	3	1	3	6035812	1789682	3.372561159	3.584302671	0.9409253259	2.372561159	1.215672444	yes	1.0535346	1.298790201
+whole	clang	Stanford__IntMM	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4222934	1315651	3.209767636	3.708748357	0.8654584584	2.209767636	1.166198547	yes	0.9812462171	1.245933683
+whole	clang	Misc__fbench	Floating point and math	01fca2ff3	Clang21	3	1	3	6167674236	2013138293	3.063711151	4.151458412	0.7379843049	2.063711151	1.119626975	yes	0.9163899076	1.196177928
+whole	clang	Shootout-C++__hash	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	185777264	60999552	3.045551285	3.094693638	0.9841204466	2.045551285	1.113681931	yes	0.9083260285	1.18982641
+whole	clang	Misc-C++__bigfib	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	139457987	46470149	3.001023022	5.032040658	0.5963829044	2.001023022	1.098953238	yes	0.8885532755	1.174090689
+whole	clang	Polybench__heat-3d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	7159144	2396917	2.986813477	2.599688442	1.148912088	1.986813477	1.094207093	yes	0.8822435342	1.169020041
+whole	clang	Polybench__jacobi-2d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	8421337	2823357	2.982738988	2.073891485	1.438232911	1.982738988	1.092842002	no	0.8804342591	1.167561616
+whole	clang	CoyoteBench__fftbench	Floating point and math	01fca2ff3	Clang21	3	1	3	278765439	94010795	2.965249246	2.731831973	1.085443496	1.965249246	1.086961092	yes	0.872667948	1.161278618
+whole	clang	Polybench__fdtd-2d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	7356857	2487909	2.957044249	2.515565005	1.17549904	1.957044249	1.084190205	yes	0.8690245231	1.15831828
+whole	clang	Polybench__deriche	Array and matrix loops	01fca2ff3	Clang21	3	1	3	9663604	3338046	2.894988266	3.08876499	0.9372640117	1.894988266	1.062981058	no	0.8414685947	1.135659025
+whole	clang	Misc__himenobmtxpa	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4185545218	1453176878	2.880272375	5.236142336	0.5500752635	1.880272375	1.057884864	no	0.8349340109	1.130214395
+whole	clang	Polybench__2mm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	3868514	1469528	2.632487438	2.227606466	1.181756059	1.632487438	0.9679291932	no	0.7249052331	1.03410829
+whole	clang	CoyoteBench__huffbench	Other	01fca2ff3	Clang21	3	1	3	3333013208	1266832724	2.630981301	1.82405406	1.442381209	1.630981301	0.9673568947	yes	0.7242364335	1.033496862
+whole	clang	Polybench__covariance	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4067674	1721237	2.363227144	2.372052636	0.9962793863	1.363227144	0.8600281189	no	0.6053403338	0.9188298208
+whole	clang	Misc__oourafft	Floating point and math	01fca2ff3	Clang21	3	1	3	564824054	241284955	2.340900426	1.996535465	1.172481264	1.340900426	0.8505356529	no	0.5954261658	0.9086883374
+whole	clang	Shootout__hash	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	952025859	423516916	2.247905156	2.656862788	0.8460749897	1.247905156	0.8099987406	yes	0.5541316623	0.865379842
+whole	clang	Polybench__cholesky	Array and matrix loops	01fca2ff3	Clang21	3	1	3	9648305	4347826	2.219110194	1.817060404	1.221263855	1.219110194	0.7971063022	yes	0.5413452741	0.8516059239
+whole	clang	Misc__fp-convert	Floating point and math	01fca2ff3	Clang21	3	1	3	2057516089	928963086	2.214852366	2.634876097	0.8405907087	1.214852366	0.7951857494	no	0.5394545875	0.8495540594
+whole	clang	Misc-C++__stepanov_container	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	18994774196	8685304501	2.187001526	6.547761323	0.3340075207	1.187001526	0.7825314394	yes	0.5270874358	0.8360345509
+whole	clang	Adobe-C++__functionobjects	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1850295103	884096873	2.092864662	5.217163052	0.4011499432	1.092864662	0.738533779	yes	0.4852860082	0.7890286897
+whole	clang	Stanford__Towers	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	59621629	29174075	2.04365105	2.509137767	0.8144833963	1.04365105	0.7147379385	yes	0.4634327284	0.7636058839
+whole	clang	Adobe-C++__simple_types_loop_invariant	Array and matrix loops	01fca2ff3	Clang21	3	1	3	462968819	226588985	2.043209731	6.330002107	0.3227818405	1.043209731	0.7145219687	yes	0.4632367608	0.7633751479
+whole	clang	Stanford__Perm	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	64939168	31792917	2.042567154	2.793402749	0.7312111205	1.042567154	0.7142074256	yes	0.4629514251	0.7630390989
+whole	clang	Shootout-C++__wc	Other	01fca2ff3	Clang21	3	1	3	2836801	1404766	2.019411774	1.462004016	1.381262809	1.019411774	0.702806268	yes	0.45266929	0.7508584232
+whole	clang	Shootout-C++__nestedloop	Other	01fca2ff3	Clang21	3	1	3	2794556	1387525	2.014058125	1.45635946	1.382940257	1.014058125	0.7001516544	yes	0.4502920049	0.7480223088
+whole	clang	Shootout-C++__sumcol	Other	01fca2ff3	Clang21	3	1	3	2805446	1393969	2.01255982	1.456805667	1.381488188	1.01255982	0.6994074542	yes	0.4496266834	0.7472272262
+whole	clang	Stanford__Queens	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	41076526	20448772	2.008752702	2.153746557	0.9326783114	1.008752702	0.697513983	yes	0.4479361343	0.7452042949
+whole	clang	Polybench__3mm	Array and matrix loops	01fca2ff3	Clang21	3	1	3	4540843	2265954	2.003943152	1.750619733	1.144704994	1.003943152	0.6951168153	yes	0.445800456	0.7426432285
+whole	clang	Shootout-C++__spellcheck	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	2826904	1414787	1.99811279	1.417654007	1.409450246	0.9981127901	0.6922031301	yes	0.4432114869	0.7395303293
+whole	clang	Shootout__matrix	Array and matrix loops	01fca2ff3	Clang21	3	1	3	699603940	350990878	1.993225419	2.208018174	0.9027214736	0.9932254194	0.6897541404	yes	0.4410412523	0.7369138976
+whole	clang	Polybench__ludcmp	Array and matrix loops	01fca2ff3	Clang21	3	1	3	14492549	7303930	1.984212472	1.693707618	1.171520073	0.9842124719	0.6852220958	yes	0.4370390575	0.7320719889
+whole	clang	Polybench__lu	Array and matrix loops	01fca2ff3	Clang21	3	1	3	15561144	7891019	1.972006911	1.640613705	1.20199344	0.9720069106	0.6790517606	yes	0.4316191841	0.7254797764
+whole	clang	Adobe-C++__simple_types_constant_folding	Array and matrix loops	01fca2ff3	Clang21	3	1	3	89194219	45360141	1.96635674	4.994729186	0.3936863576	0.9663567404	0.6761824602	yes	0.4291102288	0.7224142967
+whole	clang	Shootout-C++__hello	Other	01fca2ff3	Clang21	3	1	3	2674171	1360504	1.965573787	1.384526132	1.419672581	0.9655737874	0.6757842064	yes	0.4287625589	0.7219888137
+whole	clang	Shootout-C++__reversefile	Other	01fca2ff3	Clang21	3	1	3	2700977	1387770	1.946271356	1.381440866	1.408870553	0.9462713562	0.6659154171	yes	0.420191324	0.7114452771
+whole	clang	Shootout-C++__wordfreq	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	2516213	1359065	1.851429475	1.31622917	1.406616353	0.8514294754	0.6159580301	yes	0.3780768341	0.6580722118
+whole	clang	Polybench__nussinov	Array and matrix loops	01fca2ff3	Clang21	3	1	3	9560242	5412498	1.766327119	1.644623037	1.074001202	0.7663271192	0.5689023167	yes	0.3402871753	0.6077992129
+whole	clang	Stanford__Treesort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	283546176	165011114	1.718345929	3.196317067	0.5376018378	0.7183459291	0.541362159	yes	0.3189811517	0.578376084
+whole	clang	Shootout__methcall	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1686490881	1000481318	1.685679533	4.834543234	0.3486740012	0.6856795331	0.5221687662	yes	0.3044756549	0.5578704037
+whole	clang	Polybench__adi	Array and matrix loops	01fca2ff3	Clang21	3	1	3	13356850	8318575	1.605665634	1.694266522	0.9477054604	0.6056656338	0.4735383957	no	0.2689455228	0.5059150855
+whole	clang	Misc__richards_benchmark	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	278277558	175244120	1.58794234	2.546426235	0.623596442	0.5879423401	0.4624390524	yes	0.261075503	0.4940568596
+whole	clang	BenchmarkGame__Large-fasta	Floating point and math	01fca2ff3	Clang21	3	1	3	3260841739	2063610850	1.58016311	4.279488331	0.3692411307	0.5801631102	0.457528076	yes	0.2576211399	0.4888101108
+whole	clang	BenchmarkGame__n-body	Floating point and math	01fca2ff3	Clang21	3	1	3	2036736569	1289321848	1.579696002	1.568425318	1.007185987	0.5796960023	0.4572324249	yes	0.2574137208	0.4884942455
+whole	clang	Shootout-C++__hash2	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	833917792	540087286	1.544042627	2.189622541	0.7051638344	0.5440426272	0.4344040595	yes	0.2415818574	0.4641050628
+whole	clang	Shootout-C++__methcall	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1803088162	1168660173	1.54286781	3.514223237	0.4390352309	0.5428678102	0.4336428991	yes	0.2410601805	0.4632918604
+whole	clang	Shootout__lists	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	1892996163	1234037354	1.533986112	2.39956053	0.6392779399	0.5339861122	0.4278696496	yes	0.2371162669	0.4571238833
+whole	clang	CoyoteBench__almabench	Floating point and math	01fca2ff3	Clang21	3	1	3	103508307	68726099	1.506098971	1.637257126	0.9198915352	0.5060989712	0.4095228452	yes	0.2247329959	0.4375226741
+whole	clang	Shootout-C++__moments	Floating point and math	01fca2ff3	Clang21	3	1	3	18020892	12243915	1.471824331	1.436501374	1.024589574	0.4718243307	0.3865026726	yes	0.2095133588	0.4129285701
+whole	clang	Shootout-C++__ary2	Array and matrix loops	01fca2ff3	Clang21	3	1	3	8954768	6199986	1.444320681	2.93449415	0.4921872754	0.4443206807	0.3676390939	yes	0.1973003768	0.3927752539
+whole	clang	Misc__pi	Floating point and math	01fca2ff3	Clang21	3	1	3	210969878	148341751	1.422188134	4.16450005	0.3415027294	0.4221881337	0.3521966248	no	0.1874724303	0.3762769548
+whole	clang	Polybench__floyd-warshall	Array and matrix loops	01fca2ff3	Clang21	3	1	3	36373740	26017583	1.398044545	1.35283069	1.033421666	0.3980445455	0.335074507	yes	0.176751482	0.3579841664
+whole	clang	Shootout-C++__matrix	Array and matrix loops	01fca2ff3	Clang21	3	1	3	526850318	384831064	1.369043113	1.859454267	0.7362607072	0.3690431134	0.3141120384	yes	0.1638734105	0.3355884554
+whole	clang	Shootout__heapsort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	495789129	362179501	1.368904446	2.117748678	0.6463960808	0.3689044455	0.3140107451	yes	0.1638118351	0.3354802364
+whole	clang	Shootout-C++__heapsort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	493651432	363446648	1.358250062	2.106776044	0.6447054804	0.3582500615	0.3061971517	yes	0.1590807612	0.3271324133
+whole	clang	Shootout-C++__ary	Array and matrix loops	01fca2ff3	Clang21	3	1	3	7078231	5269765	1.343177732	3.45586271	0.3886664038	0.3431777318	0.2950382482	yes	0.1523879007	0.315210555
+whole	clang	CoyoteBench__lpbench	Other	01fca2ff3	Clang21	3	1	3	38217040	29774808	1.283536068	1.511253492	0.8493188438	0.2835360685	0.2496188226	yes	0.1259040499	0.2666857199
+whole	clang	Stanford__Bubblesort	Other	01fca2ff3	Clang21	3	1	3	60491724	47585551	1.271220417	1.534579464	0.8283835715	0.2712204173	0.2399773976	yes	0.1204352911	0.2563850929
+whole	clang	Adobe-C++__stepanov_abstraction	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	7434846	6189456	1.201211544	1.269341693	0.946326392	0.2012115443	0.1833306677	yes	0.08934788593	0.1958653221
+whole	clang	Shootout-C++__sieve	Other	01fca2ff3	Clang21	3	1	3	556145176	465762164	1.194054002	3.652769745	0.3268900275	0.1940540022	0.1773542419	yes	0.08616958294	0.1894802771
+whole	clang	BenchmarkGame__fannkuch	Other	01fca2ff3	Clang21	3	1	3	7652796846	6416349238	1.192702667	1.908565148	0.6249211182	0.1927026666	0.1762218804	yes	0.08556952304	0.1882704939
+whole	clang	Misc__salsa20	Other	01fca2ff3	Clang21	3	1	3	160957496	139027622	1.157737532	1.111077026	1.041995744	0.1577375322	0.1464676973	yes	0.07004327253	0.1564819628
+whole	clang	BenchmarkGame__puzzle	Other	01fca2ff3	Clang21	3	1	3	346614382	300309949	1.154188808	1.098283796	1.050902155	0.1541888078	0.1433977663	yes	0.06846746323	0.1532021349
+whole	clang	McGill__chomp	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	970007281	841636906	1.152524651	1.792178622	0.6430858155	0.1525246506	0.1419548844	yes	0.06772849505	0.1516606006
+whole	clang	Stanford__Quicksort	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	103381011	94147234	1.098078049	1.22111553	0.8992417357	0.09807804869	0.09356142315	yes	0.04355150863	0.09995838947
+whole	clang	McGill__queens	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1062542930	996381175	1.066402052	2.052245784	0.5196268697	0.06640205241	0.06429041449	yes	0.02948579827	0.0686860682
+whole	clang	Misc__flops-1	Floating point and math	01fca2ff3	Clang21	3	1	3	46230262	43452703	1.063921432	0.8750646073	1.215820436	0.063921432	0.06196154609	yes	0.02838428001	0.06619797078
+whole	clang	Shootout-C++__EH-except	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	54311258	52203962	1.040366591	0.9325967773	1.115558853	0.04036659133	0.03957314271	yes	0.01792476476	0.04227883115
+whole	clang	Misc__flops-3	Floating point and math	01fca2ff3	Clang21	3	1	3	75213055	72581618	1.036254868	0.9431645362	1.098699992	0.03625486828	0.03561312543	yes	0.01609895619	0.03804806022
+whole	clang	Adobe-C++__stepanov_vector	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	40412821	39002278	1.036165657	2.241358004	0.4622936875	0.03616565679	0.03552703143	yes	0.01605934187	0.03795607981
+whole	clang	Misc__flops-7	Floating point and math	01fca2ff3	Clang21	3	1	3	40081905	38743835	1.034536333	1.005747892	1.028623915	0.03453633333	0.03395333922	yes	0.0153358416	0.03627479137
+whole	clang	Misc__ffbench	Floating point and math	01fca2ff3	Clang21	3	1	3	1795239391	1738090327	1.032880376	1.398042008	0.7388049648	0.0328803763	0.03235138121	yes	0.01460051471	0.03456330455
+whole	clang	Misc__flops-2	Floating point and math	01fca2ff3	Clang21	3	1	3	60225075	58356008	1.032028699	1.483281801	0.6957738565	0.03202869874	0.03152647553	yes	0.01422232771	0.03368199856
+whole	clang	Misc-C++__stepanov_v1p2	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	1034317920	1017249983	1.016778508	1.359790643	0.7477463634	0.01677850802	0.01663930379	yes	0.007450488123	0.01777696355
+whole	clang	Misc__dt	Other	01fca2ff3	Clang21	3	1	3	539768992	537417794	1.004374991	1.479332494	0.6789379635	0.004374990978	0.004365448527	yes	0.001942712563	0.004663922259
+whole	clang	Shootout-C++__ackermann	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	1992745961	2004940467	0.9939177715	5.271287052	0.1885531487	0	0	yes	0	0
+whole	clang	Shootout__ary3	Array and matrix loops	01fca2ff3	Clang21	3	1	3	106579268	109992985	0.9689642299	0.9208054708	1.052300687	0	0	yes	0	0
+whole	clang	Shootout-C++__ary3	Array and matrix loops	01fca2ff3	Clang21	3	1	3	107491172	111013301	0.9682729099	0.8939569354	1.083131493	0	0	yes	0	0
+whole	clang	Shootout__random	Other	01fca2ff3	Clang21	3	1	3	482629413	500392461	0.9645017673	2.142256732	0.4502269746	0	0	yes	0	0
+whole	clang	McGill__misr	Other	01fca2ff3	Clang21	3	1	3	101851359	108061694	0.9425297275	0.9740553621	0.9676346584	0	0	no	0	0
+whole	clang	BenchmarkGame__nsieve-bits	Other	01fca2ff3	Clang21	3	1	3	1330533211	1503705061	0.8848365584	1.149224584	0.7699422467	0	0	yes	0	0
+whole	clang	Misc__whetstone	Floating point and math	01fca2ff3	Clang21	3	1	3	58071283	66848407	0.8687010747	1.121054788	0.7748961815	0	0	no	0	0
+whole	clang	Shootout-C++__random	Other	01fca2ff3	Clang21	3	1	3	50809904	58575027	0.8674328737	0.9313430405	0.931378489	0	0	yes	0	0
+whole	clang	Misc__ReedSolomon	Other	01fca2ff3	Clang21	3	1	3	917981899	1181422595	0.7770140023	0.9070163698	0.8566703184	0	0	yes	0	0
+whole	clang	Stanford__Puzzle	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	135022191	174749201	0.7726627088	0.8726365952	0.8854346849	0	0	yes	0	0
+whole	clang	Shootout__sieve	Other	01fca2ff3	Clang21	3	1	3	1015342852	1326161019	0.7656256197	1.373598303	0.5573868417	0	0	yes	0	0
+whole	clang	BenchmarkGame__recursive	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	2468299149	3292406014	0.7496946423	2.211946543	0.3389298194	0	0	yes	0	0
+whole	clang	Misc-C++__oopack_v1p8	Array and matrix loops	01fca2ff3	Clang21	3	1	3	281724869	408504551	0.6896492788	0.7462882028	0.9241058297	0	0	yes	0	0
+whole	clang	Misc__flops-4	Floating point and math	01fca2ff3	Clang21	3	1	3	45203177	67630820	0.6683813238	0.6193802037	1.079113152	0	0	yes	0	0
+whole	clang	Misc__flops-5	Floating point and math	01fca2ff3	Clang21	3	1	3	42074715	67168646	0.6264040963	0.6490010889	0.965181888	0	0	yes	0	0
+whole	clang	Misc__flops-6	Floating point and math	01fca2ff3	Clang21	3	1	3	40078475	65138029	0.6152853504	0.6388805493	0.9630679023	0	0	yes	0	0
+whole	clang	Misc__flops-8	Floating point and math	01fca2ff3	Clang21	3	1	3	41600079	67830907	0.6132909147	0.6187997382	0.9910975666	0	0	yes	0	0
+whole	clang	Polybench__seidel-2d	Array and matrix loops	01fca2ff3	Clang21	3	1	3	19665031	40944089	0.4802898655	1.09645957	0.4380370043	0	0	no	0	0
+whole	clang	Shootout__ackermann	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	12474341	28417595	0.4389654015	1.73755267	0.2526342994	0	0	yes	0	0
+whole	clang	Shootout__strcat	Containers, strings and allocation	01fca2ff3	Clang21	3	1	3	142670479	361837059	0.3942948226	1.125379609	0.3503660628	0	0	yes	0	0
+whole	clang	Misc-C++__mandel-text	Floating point and math	01fca2ff3	Clang21	3	1	3	11008816	44471264	0.247548979	0.3616860312	0.684430577	0	0	yes	0	0
+whole	clang	Misc__revertBits	Other	01fca2ff3	Clang21	3	1	3	2492200	397820989	0.006264626726	0.001781951672	3.515598557	0	0	no	0	0
+whole	clang	Shootout-C++__fibo	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	2784635	1132875751	0.002458023307	0.0008558494683	2.872027615	0	0	yes	0	0
+whole	clang	Shootout__fib2	Calls, recursion and dispatch	01fca2ff3	Clang21	3	1	3	2497577	1129920101	0.002210401424	0.0007588814225	2.912709889	0	0	yes	0	0

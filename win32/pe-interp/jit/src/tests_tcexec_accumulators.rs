@@ -262,6 +262,12 @@ fn a_block_without_x87_code_has_no_x87_state_to_pass() {
         let private = ll
             .matches(&format!("@t_{HELPER:x}(ptr %leaf_regs,"))
             .count();
-        assert_eq!(private, 0, "{helper:?}\n{ll}");
+        // Or the calls are written in a way this doesn't look for.
+        let ordinary = ll
+            .matches(&format!(
+                "= call i64 @t_{HELPER:x}(ptr %st, ptr %mem, i32 {HELPER})"
+            ))
+            .count();
+        assert_eq!((private, ordinary), (0, 2), "{helper:?}\n{ll}");
     }
 }
