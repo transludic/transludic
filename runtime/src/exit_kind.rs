@@ -93,11 +93,18 @@ pub const ALL: [(u32, &str); 16] = [
     (EXIT_KEPT, "EXIT_KEPT"),
 ];
 
-// An ordinary return is the bare address, and no two kinds share a number.
+/// Where a word holds either a kind or the address of an ordinary return (theseus-jit calls.rs,
+/// ARM64), a smaller number is a kind. No code lies below it, and every kind that a call can
+/// come back with is smaller.
+pub const RET_FROM: u32 = 64;
+
+// An ordinary return is the bare address, no two kinds share a number, and each is below
+// RET_FROM.
 const _: () = {
     assert!(EXIT_RET == 0);
     let mut i = 0;
     while i < ALL.len() {
+        assert!(ALL[i].0 < RET_FROM || ALL[i].0 == EXIT_KEPT);
         let mut j = i + 1;
         while j < ALL.len() {
             assert!(ALL[i].0 != ALL[j].0);

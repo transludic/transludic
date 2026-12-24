@@ -10,6 +10,7 @@
 //! test recorded on the build host.
 #![cfg(target_arch = "wasm32")]
 
+mod bound;
 // `save` is the recorder's half (theseus-jit tests_tcwasm.rs).
 #[allow(dead_code)]
 mod state;
@@ -426,6 +427,13 @@ pub extern "C" fn tcx_pc_force(set: i32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_tsc(calls: u32, last: u64) {
     runtime::set_tsc_state((calls, last));
+}
+
+/// The runtime's own calls of builtins at the depth bound (bound.rs): how many cases passed; the
+/// first that doesn't traps.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcx_bound() -> u32 {
+    bound::cases()
 }
 
 /// The last panic's message into the buffer: its length.

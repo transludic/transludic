@@ -41,7 +41,15 @@ fn ir_compact_switch() {
     };
     let (mut blocks, targets) = table(512, &[0xc3]);
     let plan = |blocks: &_, skip, limit| {
-        partition_selected(blocks, &targets, START, &[], |pc| pc != skip, limit)
+        partition_selected(
+            blocks,
+            &targets,
+            START,
+            &[],
+            |pc| pc != skip,
+            |_| false,
+            limit,
+        )
     };
     let p = plan(&blocks, 0, None);
     assert!(p.split.is_empty());
@@ -63,7 +71,7 @@ fn ir_compact_switch() {
         (512, &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc3][..]),
     ] {
         let (blocks, targets) = table(n, body);
-        let p = partition_selected(&blocks, &targets, START, &[], |_| true, None);
+        let p = partition_selected(&blocks, &targets, START, &[], |_| true, |_| false, None);
         assert!(!p.split.is_empty());
     }
 }

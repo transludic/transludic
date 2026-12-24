@@ -301,6 +301,7 @@ pub(crate) fn declare_mismatches(ll: &str) -> Vec<String> {
     let sigs = runtime_sigs();
     let mut bad = Vec::new();
     for (name, ret, params) in runtime_declares(ll) {
+        bad.extend(crate::helpers::row(name).err());
         match sigs.get(name) {
             None => bad.push(format!(
                 "{name}: declared, but not in tests_tcgeneric.rs runtime_sigs (add it there)"
@@ -746,10 +747,11 @@ fn declared_runtime_entries_have_the_runtimes_signatures() {
     let bad = declare_mismatches(
         "declare i32 @tcir_rcpss(i64)\ndeclare void @tcir_rdtsc()\ndeclare i32 @tcir_new(ptr)\ndeclare i32 @tcir_finish(ptr, i32, i64) cold\ndeclare double @tcir_x87(i32 noundef, i32, double, double)\n",
     );
-    assert_eq!(bad.len(), 3, "{bad:?}");
+    assert_eq!(bad.len(), 4, "{bad:?}");
     assert!(bad[0].starts_with("tcir_rcpss: declared i32 (i64), the runtime's is i32 (i32)"));
     assert!(bad[1].starts_with("tcir_rdtsc: declared void (), the runtime's is i64 ()"));
-    assert!(bad[2].starts_with("tcir_new: declared, but not in"));
+    assert!(bad[2].starts_with("tcir_new has no row in"));
+    assert!(bad[3].starts_with("tcir_new: declared, but not in"));
 }
 
 /// A function's entry is called through the runtime's `TFn`, and tc's Rust text defines its C

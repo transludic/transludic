@@ -61,8 +61,8 @@ pub mod interp_api {
     /// The block hook (JIT spike): only with the interpreter.
     #[cfg(feature = "interp")]
     pub use crate::interp::{
-        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, edges_to_spin, entry_hooked,
-        resume, resumed, set_block_hook, step_instr, translated_at,
+        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, dropped, dropped_entries,
+        edges_to_spin, entry_hooked, resume, resumed, set_block_hook, step_instr, translated_at,
     };
     pub use crate::interp::{
         EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,
@@ -288,7 +288,7 @@ impl Context {
         if interrupt::take_after_return() {
             interrupt::request();
         }
-        self.resume(ret)
+        self.indirect32(ret)
     }
 
     /// A translation gap in dispatcher-form code (tc's gen_block): run the instruction at `pc`
@@ -303,7 +303,7 @@ impl Context {
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = translation_gap(self, pc, what);
         self.depth = depth;
-        self.resume(ret)
+        self.indirect32(ret)
     }
 
     pub fn return_from_x86(&mut self) -> Cont {

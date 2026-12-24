@@ -130,6 +130,10 @@ struct Args {
     /// then needs the runtime's x64 feature, for the xmm registers
     #[argh(switch)]
     sse: bool,
+    /// what the output is compiled for: native (functions lowered to IR, TC_IR, aren't split at
+    /// any size) or wasm. Without it the output does for both
+    #[argh(option)]
+    target: Option<tc::Target>,
     /// with --layout and --builtins: write the program crate's builtin table to this file
     /// and exit (--exe is ignored)
     #[argh(option)]
@@ -386,6 +390,9 @@ fn run() -> anyhow::Result<()> {
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
     tc::REPORT_INDIRECT.store(args.report_indirect, std::sync::atomic::Ordering::Relaxed);
     tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = args.target {
+        tc::TARGET.set(t).unwrap();
+    }
     if args.trace && !matches!(state.module, Module::DOS(_)) {
         // The traces are DOSBox-format state dumps (Context::dump_dosbox).
         anyhow::bail!("--trace is only supported for DOS modules");

@@ -5,8 +5,9 @@
 //! compares the depth with `max_depth()` on entry (see Context::depth and tc's gen_wrapper);
 //! `request` sets the bound to 0 from outside the program's thread (natively a host thread, on
 //! the web the page through shared memory), so the program's next call unwinds to the
-//! trampoline, which restores the bound and runs the handler before continuing. Code that makes
-//! no calls isn't interrupted.
+//! trampoline, which restores the bound and runs the handler before continuing. A builtin called
+//! through a pointer (Context::run_builtin) runs the handler itself and unwinds nothing. Code
+//! that makes no calls isn't interrupted.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -96,7 +97,7 @@ pub(crate) fn take_after_return() -> bool {
 
 static AFTER_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// At the trampoline: serve a pending interrupt.
+/// At the trampoline, or before a builtin (Context::run_builtin): serve a pending interrupt.
 #[inline]
 pub fn serve(ctx: &mut Context) {
     if max_depth() != 0 {
