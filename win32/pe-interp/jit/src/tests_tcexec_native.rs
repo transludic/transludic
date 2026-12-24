@@ -772,6 +772,8 @@ fn tc_native_packed() {
         Cvtpi2ps_xmm_mmm64,
         Pmovmskb_r32_mm,
         Pmovmskb_r32_xmm,
+        Movmskps_r32_xmm,
+        Movmskpd_r32_xmm,
     ] {
         v.push((c, &[]));
     }
@@ -1404,7 +1406,7 @@ impl Whole {
 
 /// Functions of [esi + 0..0xff] into [edi + 0..0xff] as `Whole` runs them: the window after the
 /// compiled run and the interpreter's against the host's. `fill` makes run k's input.
-fn whole(
+pub(crate) fn whole(
     name: &str,
     cases: Vec<(String, Asm)>,
     fill: &dyn Fn(usize) -> [u8; 0x100],

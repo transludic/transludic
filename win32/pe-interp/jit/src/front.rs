@@ -3879,32 +3879,29 @@ impl Fe<'_> {
                 let r = self.bin(Bin::Or, k, v);
                 self.xset(d, w / 2, r);
             }
-            // Each byte's top bit, byte b as bit b (ops/mmx.rs pmovmskb). tc only.
-            Pmovmskb_r32_mm | Pmovmskb_r32_xmm => {
-                let mut r = None;
-                let lanes = if i.op1_register().is_mm() { 2 } else { 4 };
-                for l in 0..lanes {
-                    let x = get(self, 1, l);
-                    for b in 0..4u32 {
-                        let at = 8 * b + 7;
-                        let to = 4 * l + b;
-                        let t = if at >= to {
-                            self.binc(Bin::ShrU, x, at - to)
-                        } else {
-                            self.binc(Bin::Shl, x, to - at)
-                        };
-                        let t = self.binc(Bin::And, t, 1 << to);
-                        r = Some(match r {
-                            None => t,
-                            Some(p) => self.bin(Bin::Or, p, t),
-                        });
-                    }
-                }
-                let v = r.unwrap_or_else(|| self.c(0));
+            // tc: the mask as one operation on the register (ir::Packed MaskPs, MaskPd, MaskB),
+            // which a back end has an instruction for. pmovmskb is tc's only (`jit_supported`).
+            Pmovmskb_r32_mm | Pmovmskb_r32_xmm | Movmskps_r32_xmm | Movmskpd_r32_xmm
+                if self.f.tc =>
+            {
+                let n = if i.op1_register().is_mm() { 2 } else { 4 };
+                let x: Vec<V> = (0..n).map(|l| get(self, 1, l)).collect();
+                let lanes = [x[0], x[1], x[n as usize - 2], x[n as usize - 1]];
+                let op = match i.code() {
+                    Movmskps_r32_xmm => Packed::MaskPs,
+                    Movmskpd_r32_xmm => Packed::MaskPd,
+                    _ => Packed::MaskB,
+                };
+                let v = self.emit(Op::Packed {
+                    op,
+                    wide: n == 4,
+                    a: lanes,
+                    b: lanes,
+                });
                 self.set_reg(i.op0_register(), v);
             }
-            // The sign bits of the singles (lanes 0-3) or doubles (lanes 1, 3) as bits 0-3 / 0-1
-            // (runtime sse.rs movmskps, movmskpd).
+            // The JIT, whose back ends have no `Packed`: the sign bits of the singles (lanes 0-3) or
+            // doubles (lanes 1, 3) as bits 0-3 / 0-1 (runtime sse.rs movmskps, movmskpd).
             Movmskps_r32_xmm | Movmskpd_r32_xmm => {
                 let lanes: &[u32] = if i.code() == Movmskps_r32_xmm {
                     &[0, 1, 2, 3]

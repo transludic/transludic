@@ -165,6 +165,8 @@ mod tests_tcexec_loopplans;
 #[cfg(test)]
 mod tests_tcexec_mmxvalues;
 #[cfg(test)]
+mod tests_tcexec_movmsk;
+#[cfg(test)]
 mod tests_tcexec_native;
 #[cfg(test)]
 mod tests_tcexec_ops;
