@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 /// have the head. (A one-block loop that writes no register it addresses with has its hand-over
 /// from frame::is_spin_wait, not spin_heads.)
 fn found(blocks: &[&[u8]]) -> [bool; 4] {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
     let mut at = 0x1001;
     let mut code: Vec<(u32, &[u8])> = vec![(0x1000, &[0x90])];
     for b in blocks {

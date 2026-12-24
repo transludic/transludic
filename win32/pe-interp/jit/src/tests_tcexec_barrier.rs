@@ -12,8 +12,9 @@
 //!
 //! Each test has its control: the same check on the same function lowered without the
 //! barrier, which fails (`without` below, and `the_barrier_checks_fail_without_the_barriers`).
-//! The controls of the two tests with a second thread are checks of the optimised output, not
+//! The controls of the tests with a second thread are checks of the optimised output, not
 //! runs: a loop that never ends would stay in the test process.
+//! (`a_wait_with_an_inlined_leaf_ends` runs its controls in children, which end themselves.)
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,8 +26,8 @@ use runtime::{CPU, Context, Memory};
 use crate::tests_exec::Asm;
 use crate::tests_ir::tool;
 use crate::tests_tcexec_fns::{
-    BARRIERS_DROPPED, CODE, DATA, DONE, Fun, Hooks, POKED, assemble, b, blocks_of, check_target,
-    fun, init, load, stubs,
+    BARRIERS_DROPPED, CODE, DATA, DONE, Fun, Hooks, Loaded, POKED, SPAN, assemble, b, blocks_of,
+    check_target, fun, init, load, stubs,
 };
 use crate::tests_tcexec_opt::build::Config;
 use crate::{front, ir, llvm};
@@ -516,10 +517,20 @@ fn word(mem: usize, at: u32) -> &'static AtomicU32 {
     unsafe { &*((mem + at as usize) as *const AtomicU32) }
 }
 
+/// How generated Rust calls a compiled function: `runtime::tcir::enter` or `call_leaf`.
+type Enter = fn(&mut Context, u32, u32, runtime::tcir::TFn) -> u32;
+
 /// Run compiled function `t` on a thread of its own, the three words its loop uses at 0: (the
 /// guest memory's base, the thread, which returns where the function returned to and the guest
 /// word at DATA+8).
 fn start_thread(t: runtime::tcir::TFn) -> (usize, std::thread::JoinHandle<(u32, u32)>) {
+    start_thread_by(runtime::tcir::enter, t)
+}
+
+fn start_thread_by(
+    enter: Enter,
+    t: runtime::tcir::TFn,
+) -> (usize, std::thread::JoinHandle<(u32, u32)>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -528,7 +539,7 @@ fn start_thread(t: runtime::tcir::TFn) -> (usize, std::thread::JoinHandle<(u32, 
             ctx.memory.write::<u32>(at, 0);
         }
         tx.send(ctx.memory.base_ptr() as usize).unwrap();
-        let to = runtime::tcir::enter(&mut ctx, CODE, CODE, t);
+        let to = enter(&mut ctx, CODE, CODE, t);
         (to, ctx.memory.read::<u32>(DATA + 8))
     });
     (rx.recv().unwrap(), thread)
@@ -572,6 +583,335 @@ fn a_wait_ends_on_another_threads_write() {
         }
         let (to, _) = thread.join().unwrap();
         assert_eq!(to, DONE, "{name}");
+    }
+}
+
+/// What a loop has at its head: nothing, the turn mode's counted check (ir::Op::Spin(false)),
+/// its hand-over every round (ir::Op::Spin(true), for `pause`), or the parallel mode's barrier.
+#[derive(Clone, Copy, PartialEq)]
+enum Head {
+    Bare,
+    Counted,
+    Every,
+    Barrier,
+}
+
+/// `body` at `pc`, lowered with `head` at each of its loop heads.
+fn lowered_with(body: &Asm, pc: u32, head: Head) -> ir::Region {
+    let blocks = blocks_of(&assemble(body, pc, "lowered_with"), pc, &[]);
+    let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let heads: HashSet<u32> = blocks
+        .iter()
+        .flat_map(|(_, v)| v)
+        .filter(|i| i.op0_kind() == iced_x86::OpKind::NearBranch32 && !i.is_call_near())
+        .filter(|i| i.near_branch32() <= i.ip32())
+        .map(|i| i.near_branch32())
+        .collect();
+    let formed = front::tcfn::form(pc, &refs).unwrap();
+    let formed = match head {
+        Head::Bare => formed,
+        Head::Barrier => formed.with_barriers(heads),
+        Head::Counted => formed.with_spins(heads.into_iter().map(|h| (h, false)).collect()),
+        Head::Every => formed.with_spins(heads.into_iter().map(|h| (h, true)).collect()),
+    };
+    front::tcfn::lower(&formed).0
+}
+
+/// The function a leaf wait's caller calls.
+const LEAF: u32 = CODE + SPAN;
+
+/// A wait for the word at DATA of which a part is in the leaf at LEAF: whether the loop that
+/// waits is the caller's or the leaf's, and what tc's judges (func.rs spin_heads and
+/// barrier_heads; tc's tests_spincall.rs has the same shapes) put at their loop heads.
+struct LeafWait {
+    what: &'static str,
+    caller: Asm,
+    leaf: Asm,
+    callers: bool,
+    heads: (Head, Head),
+}
+
+impl LeafWait {
+    /// The control: the loop that waits has nothing at its head.
+    fn without(&self) -> (Head, Head) {
+        match self.callers {
+            true => (Head::Bare, self.heads.1),
+            false => (self.heads.0, Head::Bare),
+        }
+    }
+
+    /// The caller's module, with the leaves tc lets it take in.
+    fn module(&self, (caller, leaf): (Head, Head)) -> String {
+        let leaf = lowered_with(&self.leaf, LEAF, leaf);
+        llvm::module_tc_linked(
+            &lowered_with(&self.caller, CODE, caller),
+            &HashMap::from([(LEAF, &leaf)]),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            &Default::default(),
+        )
+        .0
+    }
+}
+
+/// `waits` after six forks: more blocks than a leaf with an entry of its own may have
+/// (llvm_leaf.rs GUARDED_BLOCKS), so only the rule for integer leaves takes it in.
+fn waits_after_forks() -> Asm {
+    b(|a| {
+        for bit in 0..6 {
+            let mut next = a.create_label();
+            a.test(ecx, 1 << bit)?;
+            a.jz(next)?;
+            a.add(edx, bit + 1)?;
+            a.set_label(&mut next)?;
+        }
+        let mut again = a.create_label();
+        a.mov(dword_ptr(DATA + 4), 1)?;
+        a.set_label(&mut again)?;
+        a.cmp(dword_ptr(DATA), 0)?;
+        a.je(again)?;
+        a.ret()
+    })
+}
+
+fn leaf_waits() -> Vec<LeafWait> {
+    // call LEAF; ret
+    let calls = || {
+        b(|a| {
+            a.call(LEAF as u64)?;
+            a.ret()
+        })
+    };
+    // mov [DATA+4],1; again: call LEAF; test eax,eax; je again; ret
+    let polls = || {
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(dword_ptr(DATA + 4), 1)?;
+            a.set_label(&mut again)?;
+            a.call(LEAF as u64)?;
+            a.test(eax, eax)?;
+            a.je(again)?;
+            a.ret()
+        })
+    };
+    // mov eax,[DATA]; ret
+    let asks = || {
+        b(|a| {
+            a.mov(eax, dword_ptr(DATA))?;
+            a.ret()
+        })
+    };
+    // Asks at most three times: its count of rounds is from 0 again at each call.
+    let tries = || {
+        b(|a| {
+            let (mut again, mut out) = (a.create_label(), a.create_label());
+            a.mov(ecx, 3)?;
+            a.set_label(&mut again)?;
+            a.mov(eax, dword_ptr(DATA))?;
+            a.test(eax, eax)?;
+            a.jne(out)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.set_label(&mut out)?;
+            a.ret()
+        })
+    };
+    // The words at DATA and DATA+8 in a counted loop, which has no check and no barrier.
+    let sums = || {
+        b(|a| {
+            let mut again = a.create_label();
+            a.xor(eax, eax)?;
+            a.mov(edx, DATA)?;
+            a.set_label(&mut again)?;
+            a.or(eax, dword_ptr(edx))?;
+            a.add(edx, 8)?;
+            a.cmp(edx, DATA + 16)?;
+            a.jne(again)?;
+            a.ret()
+        })
+    };
+    use Head::*;
+    let wait = |what, caller, leaf, callers, heads| LeafWait {
+        what,
+        caller,
+        leaf,
+        callers,
+        heads,
+    };
+    vec![
+        wait("the leaf waits", calls(), waits(), false, (Bare, Counted)),
+        wait(
+            "an integer leaf waits",
+            calls(),
+            waits_after_forks(),
+            false,
+            (Bare, Counted),
+        ),
+        wait("turns, asks once", polls(), asks(), true, (Counted, Bare)),
+        wait(
+            "turns, asks thrice",
+            polls(),
+            tries(),
+            true,
+            (Counted, Counted),
+        ),
+        wait("turns, two words", polls(), sums(), true, (Counted, Bare)),
+        wait(
+            "parallel, asks once",
+            polls(),
+            asks(),
+            true,
+            (Barrier, Bare),
+        ),
+        wait(
+            "parallel, two words",
+            polls(),
+            sums(),
+            true,
+            (Barrier, Bare),
+        ),
+    ]
+}
+
+/// The thread of `m` runs to its loop; this one then writes the word that ends the loop: where
+/// threads take turns (`turns`; winapi gil.rs) only once the other has handed its turn over
+/// (`tcir_spin`), as nothing else lets a writer run. Whether the function has returned within
+/// `limit`.
+fn ends(m: &Loaded, enter: Enter, turns: bool, limit: std::time::Duration) -> bool {
+    let handed = unsafe { &*(m.spins as *const AtomicU32) };
+    handed.store(0, Ordering::SeqCst);
+    let (mem, thread) = start_thread_by(enter, m.fns[0]);
+    at_the_loop(mem, &thread);
+    let started = std::time::Instant::now();
+    let soon = || {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        started.elapsed() < limit
+    };
+    while turns && handed.load(Ordering::SeqCst) == 0 {
+        assert!(!thread.is_finished(), "ended before its word was written");
+        if !soon() {
+            return false;
+        }
+    }
+    word(mem, DATA).store(1, Ordering::SeqCst);
+    while !thread.is_finished() {
+        if !soon() {
+            return false;
+        }
+    }
+    assert_eq!(thread.join().unwrap().0, DONE);
+    true
+}
+
+/// A wait goes on handing its turn over, and reading its word again, when the leaf it is made
+/// with is copied into the caller (llvm_leaf.rs): the loop that waits is the leaf's own, or it
+/// is the caller's, and then the optimised text has no call left in it but the hand-over's.
+/// Each runs on a thread that another thread's write ends, the leaf that waits also by the
+/// short way in (`runtime::tcir::call_leaf`).
+///
+/// The controls: the same without what the waiting loop has at its head, each in a child of
+/// this binary that watches its thread for two seconds (they only bound how long it is
+/// watched: it can't end) and exits around it.
+#[test]
+fn a_wait_with_an_inlined_leaf_ends() {
+    const CONTROL: &str = "TCX_LEAF_WAIT_CONTROL";
+    let name = "a_wait_with_an_inlined_leaf_ends";
+    let _serial = crate::tests_exec::serial();
+    let stubs = stubs(&BTreeSet::from([LEAF]));
+    let turns = |w: &LeafWait| w.heads.0 != Head::Barrier;
+    let all = leaf_waits();
+    if let Some(n) = std::env::var_os(CONTROL) {
+        // Whatever happens, no child stays.
+        std::thread::spawn(|| {
+            std::thread::sleep(LIMIT);
+            std::process::exit(3);
+        });
+        let w = &all[n.to_str().unwrap().parse::<usize>().unwrap()];
+        let m = load(&w.module(w.without()), &stubs, name, &[CODE]).unwrap();
+        let watched = std::time::Duration::from_secs(2);
+        let ended = ends(&m, runtime::tcir::enter, turns(w), watched);
+        println!("{CONTROL} {}", if ended { "ended" } else { "waiting" });
+        std::process::exit(0);
+    }
+    for w in &all {
+        let ll = w.module(w.heads);
+        let Some(text) = optimised(&ll, "x86_64", name) else {
+            return;
+        };
+        let what = w.what;
+        let looped = in_loops(&text, &format!("t_{CODE:x}"));
+        let has = |s: &str| looped.iter().any(|l| l.contains(s));
+        assert!(!looped.is_empty(), "{what}: no loop in the caller:\n{text}");
+        assert!(
+            !has("@tcc_"),
+            "{what}: the leaf isn't in its caller:\n{text}"
+        );
+        assert!(has(" = load "), "{what}: nothing read in the loop:\n{text}");
+        let head = ["call void @tcir_spin()", FENCE.trim()][!turns(w) as usize];
+        assert!(has(head), "{what}: no {head} in the loop:\n{text}");
+        let Some(m) = load(&ll, &stubs, name, &[CODE]) else {
+            return;
+        };
+        let ended = ends(&m, runtime::tcir::enter, turns(w), LIMIT);
+        assert!(ended, "{what}: never ended:\n{text}");
+    }
+    let alone = lowered_with(&waits(), CODE, Head::Counted);
+    assert!(llvm::tc_return_leaf(&alone));
+    let Some(m) = load(
+        &llvm::module_tc(&[&alone], &|_| None),
+        &stubs,
+        name,
+        &[CODE],
+    ) else {
+        return;
+    };
+    assert!(ends(&m, runtime::tcir::call_leaf, true, LIMIT), "call_leaf");
+    for (n, w) in all.iter().enumerate() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--nocapture"])
+            .env(CONTROL, n.to_string())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains(&format!("{CONTROL} waiting")),
+            "{}: the control: {}\n{text}\n{}",
+            w.what,
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// A leaf whose loop hands over every round (`pause`), or has the parallel mode's barrier, stays
+/// a call, a small one and one that only the rule for integer leaves would take. (A call in the
+/// loop of a caller keeps nothing in registers over it.)
+#[test]
+fn a_leaf_with_a_pause_or_a_barrier_stays_a_call() {
+    let leaves: [(&'static str, fn() -> Asm); 2] =
+        [("small", waits), ("larger", waits_after_forks)];
+    for (what, leaf) in leaves {
+        for (head, taken) in [
+            (Head::Counted, true),
+            (Head::Every, false),
+            (Head::Barrier, false),
+        ] {
+            let w = LeafWait {
+                what,
+                caller: b(|a| {
+                    a.call(LEAF as u64)?;
+                    a.ret()
+                }),
+                leaf: leaf(),
+                callers: false,
+                heads: (Head::Bare, head),
+            };
+            let ll = w.module(w.heads);
+            assert_eq!(
+                !ll.contains(&format!("call i32 @tcc_{LEAF:x}(")),
+                taken,
+                "{what}:\n{ll}"
+            );
+        }
     }
 }
 
