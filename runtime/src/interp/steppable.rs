@@ -9,7 +9,8 @@
 //! for a row without a case.
 
 use iced_x86::{
-    Code, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+    Code, CpuidFeature, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
+    OpKind, Register,
 };
 
 /// The listed forms, by iced-x86 `Code` (one per opcode and operand form; a register and a
@@ -38,6 +39,8 @@ pub(super) static ROWS: &[Code] = {
         Rcr_rm8_1, Rcr_rm8_imm8, Rcr_rm8_CL, Rcr_rm16_1, Rcr_rm16_imm8, Rcr_rm16_CL,
         Rcr_rm32_1, Rcr_rm32_imm8, Rcr_rm32_CL,
         Popaw, Push_imm16, Pushw_imm8, Prefetchw_m8,
+        // A selector's test before it is loaded (Red Alert's saved context; issue 2958).
+        Verr_rm16, Verr_r32m16,
         // Ordinary forms, for code whose bytes are only known at run time (a rewritten site's
         // variant) and for the tests that force a step where tc would lower.
         Add_rm8_r8, Add_rm16_r16, Add_rm32_r32, Add_r32_rm32, Add_rm32_imm8, Add_rm32_imm32,
@@ -62,14 +65,33 @@ pub(super) static ROWS: &[Code] = {
 /// tc IR may leave `i` to an interpreter step: its form is listed, with no prefix the rows'
 /// tests don't cover (rep/repne, which the listed instructions ignore or take as a hint, and a
 /// 16-bit address size). A segment override is as good as none: the operand's address is
-/// worked out by the code every instruction shares.
+/// worked out by the code every instruction shares. And a form the processor shown hasn't
+/// (`absent`), whose step delivers an invalid opcode: no row, as the tests' processor has it.
 pub fn can_step(i: &Instruction) -> bool {
     let wide = |r: Register| r == Register::None || r.is_gpr32();
-    ROWS.contains(&i.code())
-        && !i.has_rep_prefix()
-        && !i.has_repne_prefix()
-        && ((0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory)
-            || (wide(i.memory_base()) && wide(i.memory_index()) && i.memory_displ_size() != 2))
+    absent(i)
+        || ROWS.contains(&i.code())
+            && !i.has_rep_prefix()
+            && !i.has_repne_prefix()
+            && ((0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory)
+                || (wide(i.memory_base()) && wide(i.memory_index()) && i.memory_displ_size() != 2))
+}
+
+/// Whether `i` is an instruction of an extension cpuid doesn't report (leaf 1's ECX: SSSE3,
+/// SSE4.1, SSE4.2, AVX, FMA, F16C, AES, PCLMULQDQ; AVX2 and SSE4a have leaves cpuid shows as
+/// absent), or xgetbv, which needs CR4.OSXSAVE (ECX bit 27 shows it: 0): an invalid opcode on
+/// such a processor (Intel SDM vol. 2A 2.4, table 2-18 on, "#UD: If the corresponding CPUID
+/// feature flag is 0"). tests_ud.rs holds this and cpuid together. A program that asks cpuid
+/// first never runs one.
+pub fn absent(i: &Instruction) -> bool {
+    use CpuidFeature::*;
+    i.code() == Code::Xgetbv
+        || i.cpuid_features().iter().any(|f| {
+            matches!(
+                f,
+                SSSE3 | SSE4_1 | SSE4_2 | SSE4A | AVX | AVX2 | FMA | F16C | AES | PCLMULQDQ
+            )
+        })
 }
 
 /// The words of the compiled code's state a step works on: bits 0 to 7 the general registers
@@ -91,14 +113,16 @@ const ALL_WORDS: u16 = 0x1ff;
 ///   counts as read too: the step hands back the whole word.
 /// - The flags word is read by every step: where the code goes on depends on DF (step.rs
 ///   `go_on`).
-/// - A call's callee and a divide error's handler see and may change every word.
+/// - A call's callee and a fault's handler (a divide error's, an `absent` form's invalid
+///   opcode's) see and may change every word.
 /// - No listed form touches the x87, MMX or XMM registers, the control words or the segment
 ///   selectors, and none writes FS's base; an operand with an fs override reads it.
 pub fn step_words(i: &Instruction) -> StepWords {
     let all = matches!(
         i.flow_control(),
         FlowControl::Call | FlowControl::IndirectCall
-    ) || matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv);
+    ) || matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
+        || absent(i);
     if all {
         return StepWords {
             reads: ALL_WORDS,

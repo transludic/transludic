@@ -15,14 +15,24 @@ mod calls;
 #[path = "../../win32/pe-interp/jit/src/front.rs"]
 #[allow(dead_code, clippy::all)]
 mod front;
+// The same for 64-bit code (codegen/tcir_long.rs; ticket 2853).
+#[path = "../../win32/pe-interp/jit/src/front_long.rs"]
+#[allow(dead_code, clippy::all)]
+mod front_long;
 mod gather;
 #[path = "../../win32/pe-interp/jit/src/ir.rs"]
 #[allow(dead_code, clippy::all)]
 mod ir;
+#[path = "../../win32/pe-interp/jit/src/ir_long.rs"]
+#[allow(dead_code, clippy::all)]
+mod ir_long;
 pub mod layout;
 #[path = "../../win32/pe-interp/jit/src/llvm.rs"]
 #[allow(dead_code, clippy::all)]
 mod llvm;
+#[path = "../../win32/pe-interp/jit/src/llvm_long.rs"]
+#[allow(dead_code, clippy::all)]
+mod llvm_long;
 mod memory;
 pub mod stubreport;
 /// llvm.rs is the JIT's file and calls its test crate's check of each written module
@@ -36,7 +46,12 @@ mod tests_tcgeneric {
     pub(crate) fn wasm_loads(_ll: &str, _wasm: &str) {}
 }
 pub use codegen::func::x87_test_plan;
-pub use codegen::{RUSTFMT, SSE32, TARGET, Target};
+// The forms the runtime steps for tc IR mode (codegen/tcir_steps.rs), included too: they are
+// behind the runtime's `interp` feature, which brings the whole interpreter.
+#[path = "../../runtime/src/interp/steppable.rs"]
+#[allow(dead_code)]
+mod steppable;
+pub use codegen::{RUSTFMT, SSE32, Steps, TARGET, Target};
 
 /// tc --report-indirect (State::report_indirect).
 pub static REPORT_INDIRECT: std::sync::atomic::AtomicBool =
@@ -61,6 +76,24 @@ pub struct WindowsModule {
     pub image_base: u32,
     pub entry_point: u32,
     pub code_memory: std::ops::Range<u32>,
+    /// The sections inside `code_memory` that have neither the CODE nor the EXECUTE flag.
+    /// `code_memory` runs from the first section that has one of them to the last, so data
+    /// sections that lie between two code sections are inside it (Module::is_code).
+    pub data_in_code: Vec<std::ops::Range<u32>>,
+    /// Tables of pointers inside the code: each run of three or more relocated dwords that
+    /// follow one another 4 bytes apart, in address order (pointer_runs). An instruction has
+    /// at most two 4-byte address fields (a displacement and an immediate, as in c7 05 disp32
+    /// imm32) and its successor starts with an opcode byte, so a third relocated dword in a
+    /// row is no instruction's operand: the run is data, an MSVC switch's jump table for
+    /// one. A run may begin with the displacement of the instruction just before the table.
+    pub pointer_tables: Vec<std::ops::Range<u32>>,
+    /// The base relocation directory's bytes (page addresses and offsets, no pointers);
+    /// empty when the image has none.
+    pub reloc_dir: std::ops::Range<u32>,
+    /// The image's headers as loaded: SizeOfHeaders bytes from the image base (the DOS stub,
+    /// the PE headers and the section table: sizes, RVAs, a time stamp and a checksum, no
+    /// pointers).
+    pub headers: std::ops::Range<u32>,
     pub resources: Option<std::ops::Range<u32>>,
     pub imports: Vec<Import>,
     pub vtables: Vec<(String, u32)>,
@@ -73,8 +106,9 @@ pub struct WindowsModule {
     pub reloc_pointers: Vec<u32>,
     /// The same, stored outside code (vtables, initializer tables): entry points.
     pub reloc_entries: Vec<u32>,
-    /// Every relocated word whose value is a code address: (address of the word, value),
-    /// sorted. `reloc_pointers` and `reloc_entries` are the values alone; the word's own
+    /// Every relocated word whose value is in `code_memory`, in a data section or a pointer
+    /// table there too: (address of the word, value), sorted. `reloc_pointers` and
+    /// `reloc_entries` are the values alone, of those that may be code; the word's own
     /// address tells a switch table's entry (a label inside one function, reached by that
     /// function's own jump) from a pointer that names code from outside it (gather's `taken`).
     pub reloc_code: Vec<(u32, u32)>,
@@ -193,6 +227,66 @@ impl Module {
             Module::Windows(m) => m.code_memory.clone(),
         }
     }
+
+    /// Whether `addr` is in a data section that lies inside the code range
+    /// (WindowsModule::data_in_code).
+    pub fn in_data_section(&self, addr: u32) -> bool {
+        match self {
+            Module::DOS(_) => false,
+            Module::Windows(m) => m.data_in_code.iter().any(|r| r.contains(&addr)),
+        }
+    }
+
+    /// Whether `addr` is inside a table of relocated pointers in the code
+    /// (WindowsModule::pointer_tables).
+    pub fn in_pointer_table(&self, addr: u32) -> bool {
+        match self {
+            Module::DOS(_) => false,
+            Module::Windows(m) => in_ranges(&m.pointer_tables, addr),
+        }
+    }
+
+    /// Whether an address that a scan found (an immediate, a word in memory, a relocated
+    /// pointer, a table's entry) may be code: it is in the code range, in no data section
+    /// there and in no table of relocated pointers. The strings and constants of a data
+    /// section between two code sections decode as instructions as readily as code does
+    /// (deusex-web issue 2997), and so do a pointer table's bytes. What a call, a jump, an
+    /// export or an entry point leads to is decoded wherever it is, since some old programs
+    /// run code from their data sections: discovery asks this of scan hits only.
+    pub fn is_code(&self, addr: u32) -> bool {
+        self.code_memory().contains(&addr)
+            && !self.in_data_section(addr)
+            && !self.in_pointer_table(addr)
+    }
+}
+
+/// Whether `addr` is in one of `ranges`, which are sorted and don't overlap.
+pub(crate) fn in_ranges(ranges: &[std::ops::Range<u32>], addr: u32) -> bool {
+    let k = ranges.partition_point(|r| r.end <= addr);
+    ranges.get(k).is_some_and(|r| r.start <= addr)
+}
+
+/// The runs of three or more addresses in `relocated` (sorted, no duplicates) that follow one
+/// another 4 bytes apart and lie in code: each as the range of its dwords
+/// (WindowsModule::pointer_tables).
+pub(crate) fn pointer_runs(
+    relocated: &[u32],
+    is_code: impl Fn(u32) -> bool,
+) -> Vec<std::ops::Range<u32>> {
+    let mut runs = Vec::new();
+    let mut k = 0;
+    while k < relocated.len() {
+        let mut n = 1;
+        while relocated.get(k + n) == Some(&relocated[k + n - 1].wrapping_add(4)) {
+            n += 1;
+        }
+        let (first, last) = (relocated[k], relocated[k + n - 1]);
+        if n >= 3 && is_code(first) && is_code(last.wrapping_add(3)) {
+            runs.push(first..last.wrapping_add(4));
+        }
+        k += n;
+    }
+    runs
 }
 
 #[derive(Default)]
@@ -214,6 +308,8 @@ pub struct State {
     /// Blocks that must start functions, though code also falls or jumps into them (discovery's
     /// promoted scan hits; see gather).
     pub entries: Vec<u32>,
+    /// tc IR mode: the instructions left to an interpreter step (codegen/tcir_steps.rs).
+    pub ir_steps: Option<codegen::Steps>,
     /// Indirect call/jump address -> the code address discovery found it reaches (constflow; 0:
     /// an import, through a register loaded from its IAT slot).
     pub resolved_indirect: HashMap<u32, u32>,
@@ -267,6 +363,7 @@ impl Default for State {
             jump_targets: Default::default(),
             layout: None,
             entries: Default::default(),
+            ir_steps: None,
             resolved_indirect: Default::default(),
             taken: Default::default(),
             smc_sites: Default::default(),
@@ -1049,6 +1146,12 @@ impl State {
         out_dir: &str,
     ) -> anyhow::Result<()> {
         self.module.check_mode(functions)?;
+        if self.module.segment_addressed() && codegen::ir_mode() {
+            anyhow::bail!(
+                "tc IR (TC_IR): this module is real-mode code, which IR mode doesn't lower, \
+                 and DOS code has no fallback"
+            );
+        }
         self.dump_blocks();
         self.detect_smc();
         if functions {

@@ -543,10 +543,14 @@ fn at_the_loop(mem: usize, thread: &std::thread::JoinHandle<(u32, u32)>) {
     }
 }
 
+/// How long a loop gets to see the write that ends it: only a loop that never does takes this
+/// long, however busy the host is.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Executed: a loop that only another thread's write ends. The thread is in the loop (its
 /// `mov [DATA+4], 1` has run) before the write, and no request is pending, so nothing but the
-/// loop's own load can see the write. No step waits on a clock: each waits for an event that
-/// has to come. Control: `the_barrier_keeps_each_access_in_its_loop`, "waits without a
+/// loop's own load can see the write. No step but LIMIT goes by a clock: each waits for an event
+/// that has to come. Control: `the_barrier_keeps_each_access_in_its_loop`, "waits without a
 /// barrier" (the load is made once, before the loop: this thread would never end).
 #[test]
 fn a_wait_ends_on_another_threads_write() {
@@ -561,6 +565,11 @@ fn a_wait_ends_on_another_threads_write() {
         let (mem, thread) = start_thread(m.fns[0]);
         at_the_loop(mem, &thread);
         word(mem, DATA).store(write, Ordering::SeqCst);
+        let written = std::time::Instant::now();
+        while !thread.is_finished() {
+            assert!(written.elapsed() < LIMIT, "{name}: the loop never ended");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let (to, _) = thread.join().unwrap();
         assert_eq!(to, DONE, "{name}");
     }
@@ -589,7 +598,7 @@ if (!isMainThread) {
   const poll = () => {
     if (Atomics.load(words, (mem + data + 4) >> 2) !== 1) return setTimeout(poll, 1);
     Atomics.store(words, (mem + data) >> 2, write);
-    if (wait) setTimeout(() => done('waiting'), wait);
+    setTimeout(() => done('waiting'), wait);
   };
   poll();
 }
@@ -680,7 +689,11 @@ fn a_wait_ends_on_another_threads_write_in_wasm() {
                 CODE,
                 DATA,
                 write,
-                if barriers { 0 } else { 2000 },
+                if barriers {
+                    LIMIT.as_millis() as u32
+                } else {
+                    2000
+                },
             ];
             let got = run(std::process::Command::new("node")
                 .arg(&js)
@@ -993,5 +1006,131 @@ fn the_barrier_checks_fail_without_the_barriers() {
             text.contains("loop barriers: 0 safepoints, the interpreter ran loop heads"),
             "{name}: {text}"
         );
+    }
+}
+
+/// The loop shapes the lowering has a plan for (deusex-web issue 3022), each by its own test in
+/// the corpus: the plan's name in llvm*.rs, then the tests whose cases have that shape.
+const IDIOMS: &[(&str, &[&str])] = &[
+    (
+        "lookup_loop",
+        &[
+            "tc_byte_lookup_loop_entry",
+            "descending_byte_lookup_bases",
+            "indexed_dword_loop_entries",
+            "unrolled_byte_lookup_displacements",
+        ],
+    ),
+    ("bounded_copy", &["bounded_copy_prefix"]),
+    (
+        "scan",
+        &[
+            "zero_byte_scan",
+            "zero_byte_copy",
+            "word_scan_prefix",
+            "paired_word_scan",
+            "signed_vector_copy_prefix",
+        ],
+    ),
+    // llvm_body.rs: the x87 stack in local doubles over the whole loop.
+    (
+        "the static x87 plan",
+        &[
+            "tc_x87_repeated_countdown",
+            "a_repeated_nested_countdown",
+            "spilled_matrix_rows",
+            "counted_dot_remainder_dispatch",
+            "tc_balanced_x87_integer_fill",
+            "tc_x87_independent_sums",
+        ],
+    ),
+];
+
+/// The `IDIOMS` tests run in a child of this test binary as a sweep (tests_tcexec_fns.rs
+/// check_target, TCX_BARRIER_SWEEP=`sweep`): every case with a barrier at each of its loop
+/// heads and a request pending. Per test: its modules' loop heads, and the cases whose
+/// safepoints weren't the interpreter's loop heads with the interpreter's memory at each.
+fn idiom_sweep(sweep: &str, dropped: bool) -> HashMap<&'static str, (usize, Vec<String>)> {
+    let names: Vec<&'static str> = IDIOMS.iter().flat_map(|(_, t)| t.iter().copied()).collect();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(&names)
+        .args(["--nocapture", "--test-threads", "4"])
+        .env("TCX_BARRIER_SWEEP", sweep)
+        .env_remove("TCX_BARRIER_SWEEP_DROP");
+    if dropped {
+        child.env("TCX_BARRIER_SWEEP_DROP", "1");
+    }
+    let out = child.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "sweep {sweep}, dropped {dropped}: the tests' own results:\n{text}"
+    );
+    let mut seen: HashMap<&'static str, (usize, Vec<String>)> = HashMap::new();
+    for line in text.lines() {
+        let (fail, rest) = match line.strip_prefix("BARRIER_SWEEP_FAIL ") {
+            Some(rest) => (true, rest),
+            None => match line.strip_prefix("BARRIER_SWEEP ") {
+                Some(rest) => (false, rest),
+                None => continue,
+            },
+        };
+        let Some((name, rest)) = rest.split_once(": ") else {
+            continue;
+        };
+        let Some(&name) = names.iter().find(|n| **n == name) else {
+            continue;
+        };
+        let e = seen.entry(name).or_default();
+        if fail {
+            e.1.push(rest.to_string());
+        } else {
+            // "heads <n> barriers <m> forks [..] text .."
+            let heads = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|n| n.parse::<usize>().ok());
+            e.0 += heads.unwrap_or_else(|| panic!("{line}"));
+        }
+    }
+    seen
+}
+
+/// A thread that stops at a loop head of any of the `IDIOMS` shapes has run the x86 code's
+/// rounds so far and no more: every time the interpreter reaches the head the compiled code
+/// reaches its safepoint, with the guest memory the interpreter has there (sweep 1), also
+/// when every byte of the cases' data changes at each safepoint, as another thread's writes
+/// would change it (sweep 2: a load carried over the barrier would show). The registers
+/// aren't compared: they are not in the CPU struct at a loop head, in Rust mode either (tc
+/// func.rs: locals, spilled around calls and exits), and nothing reads another thread's.
+///
+/// The control: the same sweep with the cases lowered without their barriers: every one of
+/// the tests then has a case that reaches no safepoint.
+#[test]
+fn a_stop_at_a_loop_idioms_head_is_at_the_x86_codes_round() {
+    if tool("opt").is_none() || tool("llc").is_none() {
+        eprintln!("no llvm-tools in the toolchain; skipped");
+        return;
+    }
+    // A sweep of the whole suite runs these tests itself.
+    if std::env::var_os("TCX_BARRIER_SWEEP").is_some() {
+        return;
+    }
+    for (sweep, dropped) in [("1", false), ("2", false), ("1", true)] {
+        let seen = idiom_sweep(sweep, dropped);
+        for (plan, tests) in IDIOMS {
+            for test in *tests {
+                let (heads, apart) = seen
+                    .get(test)
+                    .unwrap_or_else(|| panic!("{plan}: {test} didn't run (sweep {sweep})"));
+                assert!(*heads > 0, "{plan}: {test} has no loop head");
+                assert_eq!(
+                    apart.is_empty(),
+                    !dropped,
+                    "{plan}: {test}, sweep {sweep}, barriers dropped: {dropped}: {apart:?}"
+                );
+            }
+        }
     }
 }

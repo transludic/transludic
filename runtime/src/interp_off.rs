@@ -41,6 +41,7 @@ pub fn set_force(_: Vec<u32>, _: Vec<(u32, u32)>, _: Option<(u64, u32)>) {}
 pub fn set_force_suspended(_: bool) {}
 pub type ReportFn = fn(u32, &'static str);
 pub fn set_report(_: ReportFn) {}
+pub fn keep_image(_: &crate::Memory, _: &crate::Mappings) {}
 pub type EntryHookFn = fn(&mut Context, u32) -> Option<u32>;
 pub fn set_entry_hook(_: EntryHookFn) {}
 pub fn set_thread_exit_hook(_: fn()) {}

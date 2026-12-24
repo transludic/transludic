@@ -28,11 +28,11 @@ use runtime::{CPU, Context, FuncFn};
 
 use super::tcir_build::{Config, module_sources};
 use crate::gather::{EntryPoint, Gather, IP};
-use crate::{Module, State, WindowsModule};
+use crate::{Import, Module, State, WindowsModule};
 use tests_tcexec_refused_cases::{
-    Case, DATA, DATA_LEN, DONE, Env, RUNS, STACK, STACK_LO, cases, start,
+    Case, DATA, DATA_LEN, DONE, Env, RESULT, RUNS, STACK_END, STACK_LO, cases, start,
 };
-use tests_tcexec_refused_cpu::{Regs, SIZE, differences, run};
+use tests_tcexec_refused_cpu::{FAULT, Regs, SIZE, differences, run};
 
 const IMAGE: u32 = 0x1_0000;
 /// Jump tables, 16 bytes each, from here to `CODE`.
@@ -58,8 +58,7 @@ fn assemble(c: &Case, n: usize, env: &Env) -> (Vec<u8>, Vec<u32>) {
     (r.inner.code_buffer.clone(), at.collect())
 }
 
-fn program() -> Program {
-    let cases = cases();
+fn program(cases: Vec<Case>) -> Program {
     let mut image = vec![0u8; (CODE - IMAGE) as usize];
     let mut at = Vec::new();
     for (k, c) in cases.iter().enumerate() {
@@ -68,6 +67,7 @@ fn program() -> Program {
             at: vec![CODE + 0x8000; c.fns.len()],
             table: TABLES + 0x10 * k as u32,
             labels: Default::default(),
+            import: TABLES + 0x10 * k as u32 + 12,
         };
         assert!(env.table < CODE);
         let mut next = IMAGE + image.len() as u32;
@@ -85,6 +85,10 @@ fn program() -> Program {
                 image[o..o + 4].copy_from_slice(&l.to_le_bytes());
             }
         }
+        if c.import.is_some() {
+            let o = (env.import - IMAGE) as usize;
+            image[o..o + 4].copy_from_slice(&env.at.last().unwrap().to_le_bytes());
+        }
         image.resize((next - IMAGE) as usize, 0xcc);
         at.push(env.at);
     }
@@ -92,17 +96,28 @@ fn program() -> Program {
     Program { cases, at, image }
 }
 
-fn translate(p: &Program, out: &Path) {
+fn translate(p: &Program, out: &Path) -> anyhow::Result<()> {
     // As `tc --no-rustfmt --sse`, the options of the programs refusals.py reads.
     crate::RUSTFMT.store(false, std::sync::atomic::Ordering::Relaxed);
     crate::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
     let end = IMAGE + p.image.len() as u32;
+    let imports = p.cases.iter().enumerate().filter_map(|(k, c)| {
+        Some(Import {
+            dll: "msvcrt".into(),
+            func: c.import?.into(),
+            iat_addr: TABLES + 0x10 * k as u32 + 12,
+            addr: *p.at[k].last().unwrap(),
+            data: false,
+            module: false,
+        })
+    });
     let mut s = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
             image_base: IMAGE,
             entry_point: p.at[0][0],
             code_memory: CODE..end,
+            imports: imports.collect(),
             image_size: p.image.len() as u32,
             ..Default::default()
         }),
@@ -121,7 +136,6 @@ fn translate(p: &Program, out: &Path) {
         ..Default::default()
     });
     s.generate(false, true, false, out.to_str().unwrap())
-        .unwrap();
 }
 
 /// Refusals by case, function, analysis: (case, function, analysis, reason).
@@ -173,7 +187,10 @@ const HERE: [&str; 6] = [
     "leaf",
 ];
 
-fn check_refusals(got: &Refusals) {
+fn check_refusals(p: &Program, got: &Refusals) {
+    let there = |r: &(String, usize, String, String)| {
+        (p.cases.iter()).any(|c| c.name == r.0 && r.1 < c.fns.len())
+    };
     let (text, all) = expected();
     let (want, other): (Refusals, Refusals) =
         all.into_iter().partition(|r| HERE.contains(&r.2.as_str()));
@@ -183,12 +200,19 @@ fn check_refusals(got: &Refusals) {
             .filter(|l| l.starts_with('#'))
             .map(|l| format!("{l}\n"))
             .collect();
+        let other = other.into_iter().filter(there).collect();
         for (case, n, analysis, why) in got.union(&other) {
             s += &format!("{case}\t{n}\t{analysis}\t{why}\n");
         }
         std::fs::write(EXPECTED, s).unwrap();
         return;
     }
+    // A line of a case or function that is gone would count as a test of its reason.
+    let stale: Vec<_> = other.iter().filter(|r| !there(r)).collect();
+    assert!(
+        stale.is_empty(),
+        "cases.tsv has lines of no case: {stale:?}"
+    );
     let list = |a: &Refusals, b: &Refusals| -> String {
         a.difference(b)
             .map(|(c, n, a, w)| format!("  {c}/{n}: {a}: {w}\n"))
@@ -228,7 +252,6 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ),
         ("tcir_finish", t::tcir_finish as *const () as usize),
         ("tcir_x87", t::tcir_x87 as *const () as usize),
-        ("tcir_fcw_note", t::tcir_fcw_note as *const () as usize),
         ("tcir_xchg", t::tcir_xchg as *const () as usize),
         ("tcir_locked", t::tcir_locked as *const () as usize),
         ("tcir_rep_stos", t::tcir_rep_stos as *const () as usize),
@@ -239,6 +262,27 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ),
         ("tcir_trap", t::tcir_trap as *const () as usize),
         ("tcir_spin", t::tcir_spin as *const () as usize),
+        ("tcir_safepoint", t::tcir_safepoint as *const () as usize),
+        ("tcir_rdtsc", t::tcir_rdtsc as *const () as usize),
+        ("tcir_rcpss", t::tcir_rcpss as *const () as usize),
+        ("tcir_rsqrtss", t::tcir_rsqrtss as *const () as usize),
+        ("tcir_f2xm1", t::tcir_f2xm1 as *const () as usize),
+        ("tcir_fscale", t::tcir_fscale as *const () as usize),
+        ("tcir_fyl2x", t::tcir_fyl2x as *const () as usize),
+        ("tcir_fyl2xp1", t::tcir_fyl2xp1 as *const () as usize),
+        ("tcir_fpu_image", t::tcir_fpu_image as *const () as usize),
+        ("tcir_fist", t::tcir_fist as *const () as usize),
+        ("tcir_port_in", t::tcir_port_in as *const () as usize),
+        ("tcir_cmpxchg", t::tcir_cmpxchg as *const () as usize),
+        ("tcir_cmpxchg8b", t::tcir_cmpxchg8b as *const () as usize),
+        ("tcir_fprem", t::tcir_fprem as *const () as usize),
+        ("tcir_fprem_cc", t::tcir_fprem_cc as *const () as usize),
+        ("tcir_ldmxcsr", t::tcir_ldmxcsr as *const () as usize),
+        ("tcir_maskmov", t::tcir_maskmov as *const () as usize),
+        ("tcir_left", t::tcir_left as *const () as usize),
+        ("tcir_jump", t::tcir_jump as *const () as usize),
+        ("tcir_leave", t::tcir_leave as *const () as usize),
+        ("tcir_bcd", runtime::tcir_bcd as *const () as usize),
     ]
 }
 
@@ -260,6 +304,8 @@ enum How {
 struct Loaded {
     /// Block address -> its function's code; none if `lowering` refused it.
     owner: BTreeMap<u32, Option<Code>>,
+    /// `tcir_xmm_off`, 0 if no module reads it.
+    xmm_off: usize,
 }
 static LOADED: OnceLock<Loaded> = OnceLock::new();
 
@@ -341,7 +387,7 @@ fn compile(out: &Path, opt: &Path, llc: &Path) -> Vec<PathBuf> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let one = |ll: &PathBuf| {
         let text = std::fs::read(ll).unwrap();
-        let cfg = cfg.for_module(&text, false).unwrap_or(cfg.clone());
+        let cfg = cfg.for_module(&text).unwrap_or(cfg.clone());
         let (bc, obj) = (ll.with_extension("bc"), ll.with_extension("o"));
         command(
             Command::new(opt)
@@ -416,15 +462,14 @@ fn stubs(out: &Path) -> String {
     for n in names {
         let value = match n.as_str() {
             _ if n.starts_with("llvm.") => continue,
-            // Only programs with SSE translated read it.
+            // `run_all` sets it.
             "tcir_xmm_off" => Some(0),
             "tcir_fpu_cw_off" => Some(runtime::tcir::tcir_fpu_cw_off),
             "tcir_mmx_off" => Some(runtime::tcir::tcir_mmx_off),
             "tcir_mmx_stride" => Some(runtime::tcir::tcir_mmx_stride),
-            "tcir_depth_off" => Some(runtime::tcir::tcir_depth_off as u64),
             "tcir_x87_pc_force" => Some(runtime::x87_pc_force() as u64),
             "tcir_max_depth" => Some(runtime::max_depth() as u64),
-            "tcir_parallel" => Some(0),
+            "tcir_parallel" | "tcir_after_return" | "tcir_safepoint_requests" => Some(0),
             _ => None,
         };
         if let Some(v) = value {
@@ -450,11 +495,12 @@ fn stubs(out: &Path) -> String {
 }
 
 /// Compiles, links and loads the modules, and reads the functions' wrappers and block lists out
-/// of the generated Rust. None (said) without the tools.
-fn load(out: &Path) -> Option<&'static Loaded> {
+/// of the generated Rust.
+fn load(out: &Path) -> &'static Loaded {
     let (Some(opt), Some(llc)) = (tool("opt"), tool("llc")) else {
-        eprintln!("no llvm-tools in the toolchain: the cases don't run");
-        return None;
+        panic!(
+            "no opt and llc: the toolchain needs llvm-tools, or TCIR_LLVM_BIN a folder with them"
+        );
     };
     let objs = compile(out, &opt, &llc);
     let (asm, so) = (out.join("stubs.s"), out.join("cases.so"));
@@ -524,7 +570,8 @@ fn load(out: &Path) -> Option<&'static Loaded> {
             (hex(l), code.get(&hex(f)).copied())
         })
         .collect();
-    Some(LOADED.get_or_init(|| Loaded { owner }))
+    let xmm_off = symbol("tcir_xmm_off");
+    LOADED.get_or_init(|| Loaded { owner, xmm_off })
 }
 
 fn regs(ctx: &Context) -> Regs {
@@ -537,7 +584,20 @@ fn regs(ctx: &Context) -> Regs {
     }
 }
 
-/// Runs every case on the CPU and translated; what differs.
+/// A division by zero, as the CPU's harness handles it (FAULT).
+fn divide_error(ctx: &mut Context, _: u32, _: u32, _: bool) -> Option<u32> {
+    for (n, x) in regs(ctx).gpr.into_iter().enumerate() {
+        ctx.memory.write::<u32>(FAULT + 4 + 4 * n as u32, x);
+    }
+    Some(ctx.memory.read::<u32>(FAULT))
+}
+
+/// Where the compiled code keeps the xmm registers between functions: tc's tests build the
+/// runtime without SSE, so its CPU has none.
+#[repr(align(64))]
+struct Xmm([u8; 256]);
+
+/// Runs every case on the CPU and translated; what differs, except what `known_wrong` allows.
 fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
     let funcs: Vec<(u32, FuncFn)> = (l.owner.iter())
         .filter(|(_, c)| c.is_some())
@@ -545,17 +605,21 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
         .collect();
     let memory = runtime::Memory::leak_new(SIZE);
     let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], funcs.leak());
+    runtime::set_divide_error_hook(divide_error);
+    let xmm = Box::leak(Box::new(Xmm([0; 256])));
+    if l.xmm_off != 0 {
+        let off = (&raw mut xmm.0 as u64).wrapping_sub(&raw const ctx.cpu as u64);
+        unsafe { *(l.xmm_off as *mut u64) = off };
+    }
     let mut bad = Vec::new();
     for (c, at) in p.cases.iter().zip(&p.at) {
+        let mut wrong = false;
         for k in 0..RUNS {
             let mut mem = vec![0; SIZE];
             mem[IMAGE as usize..][..p.image.len()].copy_from_slice(&p.image);
             let s = start(&mut mem, k, 0);
             ctx.memory.bytes.copy_from_slice(&mem);
-            let Some(cpu) = run(&mut mem, at[0], DONE, &s) else {
-                eprintln!("no 32-bit segments on this host: nothing to compare with");
-                return Vec::new();
-            };
+            let cpu = run(&mut mem, at[0], DONE, &s).unwrap();
             ctx.cpu = CPU::default();
             let r = &mut ctx.cpu.regs;
             [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = s.gpr;
@@ -567,12 +631,28 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
                 pc = ctx.dispatch(pc);
             }
             assert_eq!(ctx.depth, 0, "{}, run {k}: call depth", c.name);
-            let windows = (DATA..DATA + DATA_LEN).chain(STACK_LO..STACK + 4);
-            let bytes = windows.map(|a| (a, ctx.memory.bytes[a as usize]));
-            let d = differences(&regs(&ctx), bytes, &cpu, &mem, STACK_LO..STACK, c.flags);
+            // fs:[0] is address 0.
+            let windows = (DATA..DATA + DATA_LEN)
+                .chain(0..4)
+                .chain(STACK_LO..STACK_END);
+            let differ = |ctx: &Context| {
+                let bytes = windows.clone().map(|a| (a, ctx.memory.bytes[a as usize]));
+                differences(&regs(ctx), bytes, &cpu, &mem, STACK_LO..STACK_END, c.flags)
+            };
+            let mut d = differ(&ctx);
+            if c.known_wrong.is_some() && !d.is_empty() {
+                wrong = true;
+                ctx.cpu.regs.eax = cpu.gpr[0];
+                let result = RESULT as usize..RESULT as usize + 4;
+                ctx.memory.bytes[result.clone()].copy_from_slice(&mem[result]);
+                d = differ(&ctx);
+            }
             if !d.is_empty() {
                 bad.push(format!("{}, run {k}: {}", c.name, d.join("; ")));
             }
+        }
+        if let Some(why) = c.known_wrong.filter(|_| !wrong) {
+            bad.push(format!("{} agrees now: drop its mark \"{why}\"", c.name));
         }
     }
     bad
@@ -673,14 +753,22 @@ fn write_pe(p: &Program, file: &str) {
 #[test]
 fn refused_functions_run_as_on_the_cpu() {
     let out = std::env::temp_dir().join(format!("tc-refused-{}", std::process::id()));
-    std::fs::create_dir_all(&out).unwrap();
+    // An earlier process of this number may have failed and kept its own.
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir(&out).unwrap();
     let module = module_path!().split_once("::").unwrap().1;
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args(["--exact", "--ignored", "--nocapture", "--test-threads=1"])
         .arg(format!("{module}::refused_functions_child"))
-        .env("TC_REFUSED_OUT", &out)
-        .env("TC_IR", "all")
-        .env("TC_DATAFLOW_STATS", "1");
+        .env("TC_REFUSED_OUT", &out);
+    // The caller's modes of tc would change what is translated, and how.
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        if name.starts_with("TC_") && !name.starts_with("TC_REFUSED_") {
+            c.env_remove(&k);
+        }
+    }
+    c.env("TC_IR", "all").env("TC_DATAFLOW_STATS", "1");
     let o = c.output().unwrap();
     let text = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
     assert!(
@@ -697,13 +785,45 @@ fn refused_functions_child() {
     let Some(out) = std::env::var_os("TC_REFUSED_OUT").map(PathBuf::from) else {
         return;
     };
-    let p = program();
+    let (undefined, defined): (Vec<_>, Vec<_>) =
+        (cases().into_iter()).partition(|c| c.undefined_flags.is_some());
+    let p = program(defined);
     if let Ok(file) = std::env::var("TC_REFUSED_PE") {
         write_pe(&p, &file);
     }
-    translate(&p, &out);
+    translate(&p, &out).unwrap();
     let got = refusals(&p, &out);
-    let bad = load(&out).map_or(Vec::new(), |l| run_all(&p, l));
-    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
-    check_refusals(&got);
+    // The modules are built for this host, and the CPU's results are its own.
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let l = load(&out);
+        // What runs in the interpreter is what the lowering refused, and no more.
+        for (c, at) in p.cases.iter().zip(&p.at) {
+            for (n, a) in at.iter().enumerate() {
+                let refused = got.iter().any(|(case, k, analysis, _)| {
+                    (*case == c.name && *k == n) && analysis == "lowering"
+                });
+                let compiled = l.owner.get(a).is_some_and(Option::is_some);
+                assert!(
+                    refused != compiled,
+                    "{}/{n}: refused {refused}, compiled {compiled}",
+                    c.name
+                );
+            }
+        }
+        let bad = run_all(&p, l);
+        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+    }
+    check_refusals(&p, &got);
+    for c in undefined {
+        let (name, n) = (c.name, c.undefined_flags.unwrap());
+        let p = program(vec![c]);
+        let dir = out.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let e = format!("{:#}", translate(&p, &dir).expect_err(name));
+        let at = format!("function {:#x}: the flags ", p.at[0][n]);
+        assert!(
+            e.contains(&at) && e.contains("where nothing defines them"),
+            "{name}: {e}"
+        );
+    }
 }

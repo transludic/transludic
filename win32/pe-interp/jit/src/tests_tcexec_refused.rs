@@ -9,7 +9,7 @@ use runtime::Context;
 
 use crate::tests_tcexec_fns::{CODE, Fun, Hooks, Labels, Out, SPAN, b, check_target, fun};
 use crate::tests_tcexec_refused_cases::{
-    Body, DATA, DATA_LEN, DONE, Env, RUNS, STACK, STACK_LO, cases, start,
+    Body, DATA, DATA_LEN, DONE, Env, RUNS, STACK_END, STACK_LO, cases, start,
 };
 use crate::tests_tcexec_refused_cpu::{Regs, differences, run};
 
@@ -19,6 +19,8 @@ fn alone(depth: usize) -> (Vec<Fun>, BTreeMap<String, (u32, bool)>) {
     let (mut funs, mut at) = (Vec::new(), BTreeMap::new());
     let mut free = CODE;
     for c in cases() {
+        let known = c.alone.iter().all(|&(_, d)| d < 2);
+        assert!(known, "{}: no test here for that x87 depth", c.name);
         for &(entry, _) in c.alone.iter().filter(|(_, d)| *d == depth) {
             // The harness's layout: the function, then the callees it is given.
             let order: Vec<usize> = std::iter::once(entry)
@@ -28,6 +30,7 @@ fn alone(depth: usize) -> (Vec<Fun>, BTreeMap<String, (u32, bool)>) {
                 at: vec![0; c.fns.len()],
                 table: DATA + 0x400 + 0x10 * funs.len() as u32,
                 labels: Labels::default(),
+                import: 0,
             };
             for &n in &order {
                 env.at[n] = free;
@@ -76,6 +79,7 @@ fn check(name: &str, depth: usize) {
         let (mem, regs) = &*first.borrow();
         let (entry, flags) = at[name];
         let mut mem = mem.clone();
+        // Elsewhere than on x86-64 Linux the interpreter alone is the oracle.
         let Some(cpu) = run(&mut mem, entry, DONE, regs) else {
             return Vec::new();
         };
@@ -87,9 +91,14 @@ fn check(name: &str, depth: usize) {
             cw,
             st: (top..8).map(|n| f64::from_bits(bits[n])).collect(),
         };
-        let windows = (DATA..DATA + DATA_LEN).chain(STACK_LO..STACK + 4);
+        let windows = (DATA..DATA + DATA_LEN).chain(STACK_LO..STACK_END);
+        assert_eq!(
+            windows.clone().count(),
+            c.mem.len(),
+            "the harness's windows"
+        );
         let bytes = windows.zip(c.mem.iter().copied());
-        let mut bad = differences(&got, bytes, &cpu, &mem, STACK_LO..STACK, flags);
+        let mut bad = differences(&got, bytes, &cpu, &mem, STACK_LO..STACK_END, flags);
         if c.ret != DONE {
             bad.push(format!("returned to {:#x}", c.ret));
         }
@@ -99,7 +108,7 @@ fn check(name: &str, depth: usize) {
         prep: &prep,
         oracle: &oracle,
     };
-    check_target(name, funs, RUNS, &hooks, false, false, |_| {});
+    check_target(name, funs, RUNS, &hooks, false, |_| {});
 }
 
 #[test]

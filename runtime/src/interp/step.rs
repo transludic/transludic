@@ -80,9 +80,11 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
     };
     let i = &d.instr;
     let next = i.next_ip32();
+    // #UD: to the program's handler, the state as the instruction was reached in.
+    if let Some(why) = isa::raises_ud(i) {
+        return Did::Left(TrapGo::Unwind(isa::illegal(ctx, i, why)));
+    }
     match i.mnemonic() {
-        // #UD: to the program's handler, the state as the instruction was reached in.
-        INVALID | Ud2 => return Did::Left(TrapGo::Unwind(isa::illegal(ctx, i, ""))),
         // The program's other traps, which nothing delivers yet (issues 2684, 2822): the
         // interpreter's report and panic, as before steps.
         Int | Int3 | Int1 | Hlt => isa::unimplemented(ctx, i, ""),

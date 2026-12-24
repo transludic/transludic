@@ -192,6 +192,7 @@ fn in_place(op: &Op) -> (Lanes, Lanes) {
         },
         // The JIT's: the host runs an instruction or a builtin on the state.
         Op::Fallback { .. } | Op::Ext { .. } => (EVERY, EVERY),
+        Op::Dos { state: Some(_), .. } => (EVERY, EVERY),
         _ => (0, 0),
     }
 }
@@ -267,7 +268,8 @@ fn sources(ops: &[Op], op: &Op, mut f: impl FnMut(V)) {
     }
     if let Op::Packed { op, wide, a, b } = op {
         // These read `b` alone.
-        let one = matches!(op, Packed::SqrtPs | Packed::CvtPs2Dq(_) | Packed::CvtDq2Ps);
+        let one =
+            op.is_mask() || matches!(op, Packed::SqrtPs | Packed::CvtPs2Dq(_) | Packed::CvtDq2Ps);
         let n = if *wide { 4 } else { 2 };
         b[..n].iter().for_each(|&v| f(v));
         if !one {
@@ -584,8 +586,8 @@ pub fn analyze(
                 _ => Way::Anything,
             };
             let out = |x: &Exit| match (x.kind, konst(x.pc)) {
-                // The jump to a sibling chunk (front.rs `Formed::with_siblings`).
-                (EXIT_RET, Some(t)) if r.split => code(t),
+                // The jump to a sibling chunk (front.rs `Formed::with_siblings`, `with_chunks`).
+                (EXIT_RET | EXIT_CHUNK, Some(t)) if r.split => code(t),
                 (EXIT_RET, _) => Way::Return,
                 (EXIT_JUMP | EXIT_NEXT, Some(t)) => match code(t) {
                     Way::Anything if outside(x.at).is_some() => Way::Nothing,

@@ -1,0 +1,237 @@
+//! TC_IR_SKIP: the list's format, which functions it holds back in Rust mode (logged and counted
+//! as "excluded"), and that an entry which holds nothing back is an error, not silence.
+
+use super::CodeGen;
+use super::func::{Func, Partition};
+use super::tcir::{EXCLUDED, Ir, Selection, parse_list};
+use crate::layout::{Layout, LayoutModule};
+use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+fn sel(all: bool, list: &[u32], skip: &[u32]) -> Selection {
+    Selection {
+        all,
+        list: list.iter().copied().collect(),
+        skip: skip.iter().copied().collect(),
+    }
+}
+
+/// Functions of one block each; `split`: chunk -> the function it is a part of.
+fn part(entries: &[u32], split: &[(u32, u32)]) -> Partition {
+    Partition {
+        jump_targets: HashMap::new(),
+        funcs: entries
+            .iter()
+            .map(|&entry| Func {
+                entry,
+                blocks: BTreeSet::from([entry, entry + 4]),
+            })
+            .collect(),
+        owner: entries
+            .iter()
+            .flat_map(|&e| [(e, e), (e + 4, e)])
+            .collect::<BTreeMap<_, _>>(),
+        emitted_blocks: 2 * entries.len(),
+        split: split.iter().copied().collect(),
+    }
+}
+
+#[test]
+fn skip_list_format() {
+    let l =
+        parse_list("# invalid IR, until tc is fixed\n13efb3e\n0x401000  # with 0x\n\n  00402000\n");
+    assert_eq!(l, Ok(HashSet::from([0x13efb3e, 0x40_1000, 0x40_2000])));
+    assert_eq!(parse_list(""), Ok(HashSet::new()));
+    assert_eq!(parse_list("# only a comment\n\n"), Ok(HashSet::new()));
+    // A line that isn't an address is an error that names it: a name such as the .ll file's
+    // isn't taken for one, nor is an address over 32 bits cut short.
+    let e = parse_list("401000\nt_402000\n").unwrap_err();
+    assert!(e.starts_with("t_402000: "), "{e}");
+    let e = parse_list("100000000").unwrap_err();
+    assert!(e.starts_with("100000000: "), "{e}");
+}
+
+#[test]
+fn skip_holds_back_only_what_tc_ir_picks() {
+    let p = part(&[0x1000, 0x2000, 0x3000, 0x4000], &[]);
+    let wants = |s: &Selection| {
+        let e = [0x1000, 0x2000, 0x3000, 0x4000];
+        e.map(|e| (s.wants(e, &p), s.excludes(e, &p)))
+    };
+    let (ir, held, rust) = ((true, false), (false, true), (false, false));
+    // TC_IR=all: every function is tried but the listed one, which is excluded.
+    assert_eq!(wants(&sel(true, &[], &[0x2000])), [ir, held, ir, ir]);
+    // TC_IR=<file>: a function outside the file was never to be tried, so the skip list
+    // doesn't exclude it (0x3000), and it isn't counted.
+    let s = sel(false, &[0x1000, 0x2000], &[0x2000, 0x3000]);
+    assert_eq!(wants(&s), [ir, held, rust, rust]);
+    // No skip list: nothing is excluded.
+    assert_eq!(wants(&sel(true, &[], &[])), [ir; 4]);
+    // The reason is one word: the summary's "stayed Rust" map and unlowered.txt's second
+    // column carry it as written.
+    assert!(!EXCLUDED.contains(char::is_whitespace));
+}
+
+/// The log line's two numbers: a split function is one matched entry and as many excluded
+/// functions as it has chunks; an entry of another module isn't matched here.
+#[test]
+fn report_counts_entries_and_functions() {
+    let p = part(
+        &[0x1000, 0x2000, 0x3000],
+        &[(0x1000, 0x1000), (0x2000, 0x1000)],
+    );
+    let s = sel(true, &[], &[0x1000, 0x9000]);
+    let ir = Ir {
+        unlowered: [0x1000, 0x2000, 0x3000]
+            .iter()
+            .filter(|&&e| s.excludes(e, &p))
+            .map(|&e| (e, EXCLUDED, None))
+            .collect(),
+        ..Default::default()
+    };
+    let line = "tc IR: TC_IR_SKIP: 1 of 2 entries matched here, 2 functions excluded";
+    assert_eq!(s.report(&p, &ir).as_deref(), Some(line));
+    assert_eq!(sel(true, &[], &[]).report(&p, &Ir::default()), None);
+}
+
+/// An entry that starts no function is reported with why; one in another module isn't this one's.
+#[test]
+fn unmatched_entries_are_reported() {
+    let p = part(&[0x1000, 0x2000], &[]);
+    let of = |skip: &[u32], l| sel(true, &[], skip).unmatched(&p, l);
+    assert!(of(&[], None).is_empty());
+    assert!(of(&[0x1000, 0x2000], None).is_empty());
+    let block = "2004 (a block of function 2000, not its entry)";
+    assert_eq!(
+        of(&[0x9000, 0x1000, 0x2004], None),
+        [block, "9000 (no function starts there)"]
+    );
+    let module = |stem: &str, base| LayoutModule {
+        file: String::new(),
+        win_path: String::new(),
+        stem: stem.into(),
+        base,
+        size: 0x2000,
+        exports: HashMap::new(),
+        ordinals: HashMap::new(),
+        imports: Vec::new(),
+        smc: false,
+    };
+    let layout = Layout {
+        modules: vec![module("a", 0x1000), module("b", 0x8000)],
+        bits: 32,
+        builtins: HashMap::new(),
+        layer: Default::default(),
+    };
+    // 0x9000 is module b's to check; 0x3000 and 0xa000 (just past a and b) are nobody's.
+    assert_eq!(
+        of(
+            &[0x1000, 0x2004, 0x2ffc, 0x3000, 0x9000, 0xa000],
+            Some(&(layout, 0))
+        ),
+        [
+            block,
+            "2ffc (no function starts there)",
+            "3000 (in no module of the layout)",
+            "a000 (in no module of the layout)"
+        ]
+    );
+}
+
+/// Translate `code` (each entry's bytes: straight blocks) with a selection, as tc does.
+fn translate(name: &str, code: &[(u32, &[u8])], sel: &Selection) -> (Result<(), String>, Files) {
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x1000, 0x4000);
+    for &(at, bytes) in code {
+        state.mem.write_bytes(at, bytes);
+        let instrs: Vec<Instr> =
+            iced_x86::Decoder::with_ip(32, bytes, at as u64, iced_x86::DecoderOptions::NONE)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: state.module.local_addr(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+        let ty = BlockType::Instrs(instrs);
+        state.blocks.insert(at, Block { name: None, ty });
+    }
+    let d = std::env::temp_dir().join(format!("tc-exclude-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    let mut cg = CodeGen::new(&state, false, true, false);
+    cg.ir_select = Some(sel);
+    let r = cg.gen_blocks(d.to_str().unwrap());
+    let read = |n: &str| std::fs::read_to_string(d.join("ir").join(n)).unwrap_or_default();
+    let mut ll: Vec<String> = std::fs::read_dir(d.join("ir"))
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains(".ll"))
+        .collect();
+    ll.sort();
+    let excluded = read("unlowered.txt")
+        .lines()
+        .filter_map(|l| Some(l.strip_suffix(" excluded - -")?.to_string()))
+        .collect();
+    let files = Files { ll, excluded };
+    std::fs::remove_dir_all(&d).unwrap();
+    (r.map(|_| ()).map_err(|e| e.to_string()), files)
+}
+
+#[derive(Debug, PartialEq, Default)]
+struct Files {
+    ll: Vec<String>,
+    /// unlowered.txt's rows with the reason "excluded".
+    excluded: Vec<String>,
+}
+
+fn files(ll: &[&str], excluded: &[&str]) -> Files {
+    let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+    Files {
+        ll: own(ll),
+        excluded: own(excluded),
+    }
+}
+
+/// Through the function loop: the listed function gets no .ll and a row that says so, the others
+/// are untouched, and an entry that matches nothing stops tc before it writes anything.
+#[test]
+fn a_listed_function_stays_rust() {
+    let ret: &[u8] = &[0xb8, 1, 0, 0, 0, 0xc3]; // mov eax, 1; ret
+    let code = [(0x1000, ret), (0x2000, ret), (0x3000, ret)];
+    let run = |n: &str, skip: &[u32]| translate(n, &code, &sel(true, &[], skip));
+    let all = files(&["t_1000.ll", "t_2000.ll", "t_3000.ll"], &[]);
+    assert_eq!(run("none", &[]), (Ok(()), all));
+    let one = files(&["t_1000.ll", "t_3000.ll"], &["2000"]);
+    assert_eq!(run("one", &[0x2000]), (Ok(()), one));
+    let e = "TC_IR_SKIP: 1 entries match no function: 2001 (no function starts there)";
+    assert_eq!(
+        run("bad", &[0x2001, 0x3000]),
+        (Err(e.into()), Files::default())
+    );
+}
+
+/// A function too big to compile as one is split into chunks (func.rs MAX_FUNC_BLOCKS), each a
+/// function to codegen: listing the function holds back all of them.
+#[test]
+fn a_listed_function_stays_rust_whole() {
+    let mut code: Vec<(u32, &[u8])> = (0..600)
+        .map(|k| (0x1000 + 3 * k, &[0x90u8, 0xeb, 0][..])) // nop; jmp to the next block
+        .collect();
+    code.push((0x1000 + 3 * 600, &[0xc3]));
+    code.push((0x3000, &[0xc3]));
+    let run = |n: &str, skip: &[u32]| translate(n, &code, &sel(true, &[], skip)).1;
+    let whole = run("split", &[]);
+    assert_eq!(whole.ll.len(), 3, "two chunks and 0x3000: {whole:?}");
+    assert!(whole.ll.contains(&"t_1000.ll".to_string()));
+    let held = run("split-skip", &[0x1000]);
+    assert_eq!(held.ll, ["t_3000.ll"]);
+    assert_eq!(held.excluded.len(), 2, "{held:?}");
+}

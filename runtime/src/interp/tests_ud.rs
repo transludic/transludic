@@ -123,6 +123,120 @@ fn invalid_bytes_and_ud2_go_to_the_handler() {
     }
 }
 
+/// xgetbv is an invalid opcode while CR4.OSXSAVE is 0 (Intel SDM vol. 2D XGETBV), which cpuid
+/// shows as leaf 1's ECX bit 27 (vol. 2A CPUID, table 3-10): both here, so turning that bit on
+/// fails until xgetbv answers.
+#[test]
+fn xgetbv_is_invalid_while_cpuid_shows_no_osxsave() {
+    let _serial = serial();
+    const OSXSAVE: u32 = 1 << 27;
+    for sse in [false, true] {
+        let [_, _, ecx, _] = crate::cpuid_leaf(sse, 1);
+        assert_eq!(ecx & OSXSAVE, 0, "sse {sse}");
+    }
+    #[cfg(feature = "x64")]
+    {
+        let mut ctx = context(&[0xc3]);
+        ctx.cpu64.regs.rax = 1;
+        ctx.cpuid64();
+        assert_eq!(ctx.cpu64.regs.rcx as u32 & OSXSAVE, 0, "64-bit code");
+    }
+    // inc eax; xgetbv
+    let mut ctx = context(&[0x40, 0x0f, 0x01, 0xd0]);
+    ctx.cpu.regs.eax = 6;
+    ctx.push32(DONE);
+    let (regs, flags) = (ctx.cpu.regs.esp, ctx.cpu.flags);
+    let h = Handler::invalid_opcode(HANDLER);
+    let r = super::run(&mut ctx, CODE);
+    assert_eq!(h.seen(), [(CODE + 1, 7, regs)]);
+    assert_eq!((r, ctx.cpu.regs.edx), (DONE, 9));
+    // And as tc IR's step: out to the handler, nothing changed.
+    (ctx.cpu.regs.eax, ctx.cpu.regs.ecx, ctx.cpu.regs.edx) = (5, 0, 7);
+    ctx.cpu.flags = flags;
+    let went = super::step::step_at(&mut ctx, CODE + 1);
+    assert!(matches!(went, crate::tcir::TrapGo::Unwind(HANDLER)));
+    let g = &ctx.cpu.regs;
+    assert_eq!((g.eax, g.ecx, g.edx), (5, 0, 7));
+    assert_eq!(ctx.cpu.flags, flags);
+}
+
+/// So are the instructions of the extensions leaf 1's ECX shows as absent (Intel SDM vol. 2A
+/// CPUID, table 3-10): a real processor without them refuses them the same way.
+#[test]
+fn an_extension_cpuid_does_not_report_is_an_invalid_opcode() {
+    let _serial = serial();
+    // PCLMULQDQ, SSSE3, FMA, SSE4.1, SSE4.2, AES, AVX, F16C.
+    const BITS: u32 = 1 << 1 | 1 << 9 | 1 << 12 | 1 << 19 | 1 << 20 | 1 << 25 | 1 << 28 | 1 << 29;
+    for sse in [false, true] {
+        assert_eq!(crate::cpuid_leaf(sse, 1)[2] & BITS, 0, "sse {sse}");
+    }
+    #[cfg(feature = "x64")]
+    {
+        let mut ctx = context(&[0xc3]);
+        ctx.cpu64.regs.rax = 1;
+        ctx.cpuid64();
+        assert_eq!(ctx.cpu64.regs.rcx as u32 & BITS, 0, "64-bit code");
+    }
+    // pshufb xmm0, xmm1 (SSSE3); palignr mm0, mm1, 8 (SSSE3); pminsd xmm0, xmm1 (SSE4.1);
+    // crc32 eax, ecx (SSE4.2); aesenc xmm0, xmm1; pclmulqdq xmm0, xmm1, 0.
+    for bytes in [
+        &[0x66, 0x0f, 0x38, 0x00, 0xc1][..],
+        &[0x0f, 0x3a, 0x0f, 0xc1, 0x08],
+        &[0x66, 0x0f, 0x38, 0x39, 0xc1],
+        &[0xf2, 0x0f, 0x38, 0xf1, 0xc1],
+        &[0x66, 0x0f, 0x38, 0xdc, 0xc1],
+        &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00],
+    ] {
+        let mut ctx = context(bytes);
+        ctx.cpu.regs.eax = 6;
+        ctx.push32(DONE);
+        let esp = ctx.cpu.regs.esp;
+        let h = Handler::invalid_opcode(HANDLER);
+        let r = super::run(&mut ctx, CODE);
+        assert_eq!(h.seen(), [(CODE, 6, esp)], "{bytes:02x?}");
+        assert_eq!((r, ctx.cpu.regs.edx), (DONE, 9), "{bytes:02x?}");
+        // And as tc IR's step.
+        let went = super::step::step_at(&mut ctx, CODE);
+        assert!(matches!(went, crate::tcir::TrapGo::Unwind(HANDLER)));
+        drop(h);
+        // Without a handler it stops, and says why.
+        let mut ctx = context(bytes);
+        ctx.push32(DONE);
+        let (msg, _) = stopped(|| {
+            super::run(&mut ctx, CODE);
+        });
+        assert!(msg.contains("cpuid doesn't report"), "{msg}");
+    }
+}
+
+/// A program that reaches such a site is told on once per address, with the instruction, though
+/// its handler takes the fault each time; ud2, which it means, is not.
+#[test]
+fn a_reached_instruction_cpuid_does_not_report_is_logged_once() {
+    let _serial = serial();
+    use super::isa::ABSENT_NOTED;
+    // An address no other test here runs one at. pshufb xmm0, xmm1; then ud2.
+    const AT: u32 = 0x340;
+    let mut code = vec![0x90; AT as usize];
+    code.extend([0x66, 0x0f, 0x38, 0x00, 0xc1, 0x0f, 0x0b]);
+    ABSENT_NOTED.with(|n| n.borrow_mut().clear());
+    let h = Handler::invalid_opcode(HANDLER);
+    for _ in 0..2 {
+        for at in [AT, AT + 5] {
+            let mut ctx = context(&code);
+            ctx.push32(DONE);
+            assert_eq!(super::run(&mut ctx, CODE + at), DONE);
+        }
+    }
+    assert_eq!(h.seen().len(), 4);
+    let noted = ABSENT_NOTED.with(|n| n.borrow().clone());
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert!(
+        noted[0].contains("0x10340: Pshufb (66 0f 38 00 c1)"),
+        "{noted:?}"
+    );
+}
+
 #[test]
 fn invalid_bytes_without_a_handler_stop_as_before() {
     let _serial = serial();

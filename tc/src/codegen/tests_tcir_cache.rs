@@ -737,6 +737,151 @@ fn method_initializer_hints() {
 }
 
 #[test]
+fn static_callback_table_from_factory() {
+    // The factory publishes one method itself and forwards another slot
+    // to a helper taking the table base in EAX. No profile or image data.
+    let installer = region(0x2000, &[0xc7, 0x40, 8, 0, 0x30, 0, 0, 0xc3]);
+    let factory = region(
+        0x4000,
+        &[
+            0xb8, 0, 0x80, 0, 0, // mov eax,8000
+            0xe8, 0xf6, 0xdf, 0xff, 0xff, // call 2000
+            0xc7, 0x05, 4, 0x80, 0, 0, 0, 0x10, 0, 0, // mov [8004],1000
+            0xb8, 0, 0x80, 0, 0, 0xc3, // return 8000
+        ],
+    );
+    let init = region(
+        0x5000,
+        &[
+            0xe8, 0xfb, 0xef, 0xff, 0xff, // call 4000
+            0xa3, 0, 0x90, 0, 0, 0xc3, // mov [9000],eax
+        ],
+    );
+    let user = |pc, slot| {
+        region(
+            pc,
+            &[
+                0x8b, 0x3d, 0, 0x90, 0, 0, // mov edi,[9000]
+                0x83, 0xc7, slot, // add edi,slot
+                0xff, 0x17, 0xc3, // call [edi] / ret
+            ],
+        )
+    };
+    let mut entries = [
+        a(),
+        c(),
+        installer,
+        factory,
+        init,
+        user(0x6000, 4),
+        user(0x7000, 8),
+        user(0xa000, 12),
+    ];
+    let expected = [(0x6009, vec![0x1000]), (0x7009, vec![0x3000])].into();
+    assert_eq!(crate::llvm::Callbacks::new(&entries).sites(), expected);
+    entries.reverse();
+    assert_eq!(crate::llvm::Callbacks::new(&entries).sites(), expected);
+    let mut plan = crate::llvm::Indirect::new(&entries, &[], |_| true);
+    plan.bind_profile(&entries, &expected, |_| true);
+    let ll = modules(&entries, &resolve, plan)
+        .find(|(name, _)| name == "t_7000.ll")
+        .unwrap()
+        .1;
+    assert!(ll.contains("load i32, ptr"));
+    assert!(ll.contains("call i32 @tcig_3000(ptr %st, i32 %"));
+}
+
+#[test]
+fn static_callback_supplied_on_stack() {
+    let init = region(
+        0x2000,
+        &[
+            0x68, 0, 0x10, 0, 0, // push 1000
+            0x6a, 0, // push 0
+            0xe8, 0xf4, 0x1f, 0, 0, 0xc3, // call 4000 / ret
+        ],
+    );
+    let setter = region(
+        0x4000,
+        &[
+            0x8b, 0x4c, 0x24, 8, // mov ecx,[esp+8]
+            0x89, 0x48, 4, 0xc3, // mov [eax+4],ecx / ret
+        ],
+    );
+    let caller = region(
+        0x5000,
+        &[
+            0xa1, 0, 0x90, 0, 0, // mov eax,[9000]
+            0xff, 0x50, 4, 0xc3, // call [eax+4] / ret
+        ],
+    );
+    let mut entries = vec![a(), c(), init, setter, caller];
+    assert_eq!(
+        crate::llvm::Callbacks::new(&entries).sites(),
+        [(0x5005, vec![0x1000])].into()
+    );
+    // An unrelated receiver can use the same field for another callback.
+    entries.push(region(
+        0x6000,
+        &[
+            0x68, 0, 0x30, 0, 0, 0x6a, 0, 0xe8, 0xf4, 0xdf, 0xff, 0xff, 0xc3,
+        ],
+    ));
+    assert!(crate::llvm::Callbacks::new(&entries).sites().is_empty());
+}
+
+/// A prediction from the code alone gets a shim that compares the actual
+/// target and otherwise dispatches, and none for a function left out as cold.
+#[test]
+fn static_callback_shim_compares_the_target() {
+    let init = [0x68, 0, 0x10, 0, 0, 0x6a, 0, 0xe8, 0xf4, 0x1f, 0, 0, 0xc3];
+    let setter = [0x8b, 0x4c, 0x24, 8, 0x89, 0x48, 4, 0xc3];
+    let caller = [0xa1, 0, 0x90, 0, 0, 0xff, 0x50, 4, 0xc3];
+    let part = super::func::Partition {
+        jump_targets: Default::default(),
+        funcs: Vec::new(),
+        owner: [0x1000, 0x2000, 0x4000, 0x5000]
+            .into_iter()
+            .map(|pc| (pc, pc))
+            .collect(),
+        emitted_blocks: 0,
+        split: Default::default(),
+    };
+    let d = std::env::temp_dir().join(format!("tc-ir-static-callback-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (state, _) = super::tests_tcdos::instrs32(&[]);
+    for cold in [false, true] {
+        let mut cg = super::CodeGen::new(&state, false, false, false);
+        cg.call_guards.clear();
+        if cold {
+            cg.cold.insert(0x1000);
+        }
+        let mut ir = super::tcir::Ir::default();
+        ir.regions = vec![
+            a(),
+            region(0x2000, &init),
+            region(0x4000, &setter),
+            region(0x5000, &caller),
+        ];
+        cg.finish_ir(d.to_str().unwrap(), &ir, &part, None).unwrap();
+        let text = std::fs::read_to_string(d.join("ir/t_5000.ll")).unwrap();
+        assert_eq!(text.contains("call i32 @tcig_1000(ptr %st, i32 %"), !cold);
+        assert_eq!(text.contains("call i32 @tcir_dispatch("), cold);
+        let shim = cg.buf.lines().find(|l| l.contains("fn tcig_1000("));
+        assert_eq!(shim.is_some(), !cold);
+        if !cold {
+            let at = cg.buf.find("fn tcig_1000(").unwrap();
+            let body = &cg.buf[at..];
+            let compare =
+                "if target == 0x1000 && runtime::tcir::cached_leaf(st, 0x1000, f_1000) != 0";
+            assert!(body.find(compare) < body.find("runtime::tcir::tcir_dispatch(st, target)"));
+            assert!(body.contains(compare));
+        }
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
 fn profiled_ir_dispatch() {
     let entries = [
         a(),
@@ -973,5 +1118,154 @@ fn foreign_profile_guards_filter_stale_and_mixed_predictions() {
             assert!(text.contains("tail call i32 @tcir_dispatch(ptr %st, i32 %pc)"));
         }
     }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A loader looks up a DLL's setter by name and hands it a callback. The two
+/// modules, translated apart, name the same checked entry by the setter.
+#[test]
+fn looked_up_setter_links_two_modules() {
+    let module = |stem: &str, base| crate::layout::LayoutModule {
+        file: format!("{stem}.dll"),
+        win_path: format!("C:\\{stem}.dll"),
+        stem: stem.into(),
+        base,
+        size: 0x1000,
+        exports: Default::default(),
+        ordinals: Default::default(),
+        imports: Vec::new(),
+        smc: false,
+    };
+    let mut layout = crate::layout::Layout {
+        modules: vec![
+            module("app", 0x1000),
+            module("one", 0x4000),
+            module("two", 0x6000),
+        ],
+        bits: 32,
+        builtins: Default::default(),
+        layer: Default::default(),
+    };
+    layout.modules[1].exports.insert("Register".into(), 0x4100);
+    layout.modules[2].exports.insert("Register".into(), 0x6100);
+    let (mut state, _) = super::tests_tcdos::instrs32(&[]);
+    state.layout = Some((layout, 0));
+    let crate::Module::Windows(m) = &mut state.module else {
+        unreachable!()
+    };
+    m.imports.push(crate::Import {
+        dll: "kernel32".into(),
+        func: "GetProcAddress".into(),
+        iat_addr: 0x1900,
+        addr: 0,
+        data: false,
+        module: false,
+    });
+    state.mem.bytes.resize(0x1900, 0);
+    state.mem.bytes[0x1800..0x1808].copy_from_slice(b"Register");
+    // The callback only calls on, as the C glue of a variadic system call does.
+    let callback = |pc| region(pc, &[0xff, 0xd0, 0x83, 0xc0, 1, 0xc3]);
+    // push callback / call loader / ret
+    let push = |pc: u32, callback: u16, loader: u32| {
+        let [lo, hi] = callback.to_le_bytes();
+        let [a, b, c, d] = loader.wrapping_sub(pc + 10).to_le_bytes();
+        region(pc, &[0x68, lo, hi, 0, 0, 0xe8, a, b, c, d, 0xc3])
+    };
+    let loader = |pc| {
+        region(
+            pc,
+            &[
+                0x8b, 0x1d, 0, 0x19, 0, 0, // mov ebx,[1900]
+                0x68, 0, 0x18, 0, 0, // push 1800
+                0x56, 0xff, 0xd3, // push esi / call ebx
+                0x8b, 0xf8, // mov edi,eax
+                0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+                0x50, 0xff, 0xd7, 0xc3, // push eax / call edi / ret
+            ],
+        )
+    };
+    let part = |pcs: &[u32]| super::func::Partition {
+        jump_targets: Default::default(),
+        funcs: pcs
+            .iter()
+            .map(|&entry| super::func::Func {
+                entry,
+                blocks: [entry].into(),
+            })
+            .collect(),
+        owner: pcs.iter().map(|&pc| (pc, pc)).collect(),
+        emitted_blocks: 0,
+        split: Default::default(),
+    };
+    let d = std::env::temp_dir().join(format!("tc-ir-setter-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let generated = |state: &crate::State, regions: Vec<ir::Region>, cold: &[u32]| {
+        let mut cg = super::CodeGen::new(state, false, false, false);
+        cg.call_guards.clear();
+        cg.cold.extend(cold);
+        let part = part(&regions.iter().map(|r| r.pc).collect::<Vec<_>>());
+        let mut ir = super::tcir::Ir::default();
+        ir.regions = regions;
+        cg.finish_ir(d.to_str().unwrap(), &ir, &part, None).unwrap();
+        cg.buf.to_string()
+    };
+    let app = || {
+        vec![
+            push(0x1000, 0x1200, 0x1100),
+            loader(0x1100),
+            callback(0x1200),
+        ]
+    };
+    let text = generated(&state, app(), &[]);
+    for setter in ["4100", "6100"] {
+        let at = text.find(&format!("fn tcipa_set_{setter}(")).unwrap();
+        let body = &text[at..];
+        assert!(body.contains(
+            "if target == 0x1200 && runtime::tcir::cached_leaf(st, 0x1200, f_1200) != 0"
+        ));
+        assert!(body.contains("runtime::tcir::tcir_dispatch(st, target)"));
+    }
+    assert!(!generated(&state, app(), &[0x1200]).contains("tcipa_"));
+    // Two callbacks for one setter, through one loader or through two: no
+    // prediction, and never two definitions of a symbol.
+    for second in [0x1100, 0x1500] {
+        let mut two = app();
+        two.extend([push(0x1300, 0x1400, second), callback(0x1400)]);
+        if second != 0x1100 {
+            two.push(loader(second));
+        }
+        assert!(!generated(&state, two, &[]).contains("tcipa_"));
+    }
+    // Code that is patched as it runs is never predicted.
+    state.layout.as_mut().unwrap().0.modules[2].smc = true;
+    let text = generated(&state, app(), &[]);
+    assert!(text.contains("tcipa_set_4100") && !text.contains("tcipa_set_6100"));
+    state.mem.bytes[0x1800] = b'_';
+    assert!(!generated(&state, app(), &[]).contains("tcipa_"));
+
+    // The DLL knows neither the loader nor the callback.
+    state.layout.as_mut().unwrap().1 = 1;
+    let crate::Module::Windows(m) = &mut state.module else {
+        unreachable!()
+    };
+    m.imports.clear();
+    let dll = || {
+        vec![
+            // mov eax,[esp+4] / mov [4300],eax / ret
+            region(0x4100, &[0x8b, 0x44, 0x24, 4, 0xa3, 0, 0x43, 0, 0, 0xc3]),
+            region(0x4200, &[0xff, 0x15, 0, 0x43, 0, 0, 0xc3]), // call [4300]
+            region(0x4210, &[0xff, 0x15, 4, 0x43, 0, 0, 0xc3]), // call [4304]
+        ]
+    };
+    let read = |pc: u32| std::fs::read_to_string(d.join(format!("ir/t_{pc:x}.ll"))).unwrap();
+    generated(&state, dll(), &[]);
+    let text = read(0x4200);
+    assert!(text.contains("call i32 @tcipa_set_4100(ptr %st, ptr %mem, i32 "));
+    assert!(text.contains("define weak i32 @tcipa_set_4100("));
+    assert!(text.contains("tail call i32 @tcir_dispatch(ptr %st, i32 %pc)"));
+    assert!(!read(0x4210).contains("tcipa_"));
+    state.layout.as_mut().unwrap().0.modules[1].smc = true;
+    generated(&state, dll(), &[]);
+    assert!(!read(0x4200).contains("tcipa_"));
     std::fs::remove_dir_all(&d).unwrap();
 }

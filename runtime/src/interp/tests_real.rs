@@ -70,6 +70,7 @@ fn real_mode_program() {
         int: hook_int,
         port_in: hook_in,
         port_out: hook_out,
+        descriptor: |_| None,
     });
     let mut ctx = context(&[(0x10000, PROG), (0x20000, HANDLER)]);
     // IVT[66h] -> 2000:0000.

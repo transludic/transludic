@@ -5,6 +5,29 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "llvm_callbacks.rs"]
+mod callbacks;
+pub use callbacks::Callbacks;
+
+/// How two separately translated modules name the checked entry for one
+/// predicted callee: the callee itself, from a profile, or the exported
+/// function that keeps the callback, where the caller doesn't know the
+/// callee. Both name a prediction, never a proven target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Foreign {
+    Profile(u32),
+    Setter(u32),
+}
+
+impl Foreign {
+    pub fn symbol(self) -> String {
+        match self {
+            Self::Profile(pc) => format!("tcipa_{pc:x}"),
+            Self::Setter(pc) => format!("tcipa_set_{pc:x}"),
+        }
+    }
+}
+
 pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 
 /// The selected inlinable bodies for each caller and call site.
@@ -417,6 +440,7 @@ impl<'a> Indirect<'a> {
     /// These non-leaf entries need the full depth and continuation protocol.
     pub fn dispatch_candidate(r: &Region) -> bool {
         !r.split
+            && !r.dos
             && r.blocks.iter().any(|b| {
                 matches!(b.ops.last(), Some(Op::Call(c))
                     if c.cont.is_some() && !matches!(b.ops[c.exit.pc as usize], Op::Const(_)))
@@ -463,19 +487,20 @@ impl<'a> Indirect<'a> {
     /// provider may specialize a small dispatch-only CALL/RET wrapper.
     /// Without a strong provider symbol, a weak caller stub dispatches
     /// normally. Keep local and inlined predictions in preference to it.
+    /// `imports`: call site -> prediction. `exports`: function here -> the
+    /// predictions of other modules it answers to.
     pub fn bind_foreign(
         &mut self,
         regions: &[Region],
-        hints: &HashMap<u32, Vec<u32>>,
-        imports: &BTreeSet<u32>,
-        exports: &BTreeSet<u32>,
+        imports: &BTreeMap<u32, Foreign>,
+        exports: &BTreeMap<u32, BTreeSet<Foreign>>,
     ) {
         self.foreign.clear();
         if imports.is_empty() && exports.is_empty() {
             return;
         }
         for r in regions.iter().filter(|r| !r.split) {
-            if exports.contains(&r.pc)
+            if exports.contains_key(&r.pc)
                 && self.dispatch_entry(r.pc)
                 && vec_mask(r) == 0
                 && !self.sites.contains_key(&r.pc)
@@ -493,18 +518,18 @@ impl<'a> Indirect<'a> {
                 let Some(Op::Call(c)) = b.ops.last() else {
                     continue;
                 };
-                if !imports.contains(&c.exit.at)
-                    || c.cont.is_none()
+                let Some(target) = imports.get(&c.exit.at) else {
+                    continue;
+                };
+                if c.cont.is_none()
                     || constant(b, c.exit.pc).is_some()
                     || self.sites.get(&r.pc).is_some_and(|s| s.contains_key(&bi))
                 {
                     continue;
                 }
-                if let Some([pc]) = hints.get(&c.exit.at).map(Vec::as_slice) {
-                    self.profiled
-                        .entry(c.exit.at)
-                        .or_insert_with(|| format!("tcipa_{pc:x}"));
-                }
+                self.profiled
+                    .entry(c.exit.at)
+                    .or_insert_with(|| target.symbol());
             }
         }
     }
@@ -513,8 +538,8 @@ impl<'a> Indirect<'a> {
         self.foreign.contains(&pc)
     }
 
-    /// Resolve profile hints only at ordinary, still-indirect call sites.
-    /// A profile can be stale or from a different program. The named shim
+    /// Resolve hints (`Callbacks::sites`, a profile) only at ordinary, still-indirect call sites.
+    /// They can be wrong, stale or from a different program. The named shim
     /// must validate the current binding and dispatch normally on a miss.
     pub fn bind_profile(
         &mut self,

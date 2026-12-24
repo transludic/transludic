@@ -3,7 +3,7 @@
 
 use super::func::{Func, Partition};
 use super::tcir::Ir;
-use super::{CodeGen, callflags};
+use super::{CodeGen, Steps, callflags};
 use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -17,11 +17,22 @@ fn marks(code: Code) -> Result<BTreeSet<u32>, String> {
 
 /// `split`: chunk -> the function it was split from. `rust`: functions IR mode left alone.
 fn marks_of(code: Code, split: &[(u32, u32)], rust: &[u32]) -> Result<BTreeSet<u32>, String> {
+    marks_with(code, split, rust, None).map(|m| m.returned)
+}
+
+/// `steps`: IR mode's interpreter steps, with the marks they add.
+fn marks_with(
+    code: Code,
+    split: &[(u32, u32)],
+    rust: &[u32],
+    steps: Option<Steps>,
+) -> Result<callflags::Marks, String> {
     let state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
             ..Default::default()
         }),
+        ir_steps: steps,
         ..Default::default()
     };
     let mut blocks = HashMap::new();
@@ -62,10 +73,18 @@ fn marks_of(code: Code, split: &[(u32, u32)], rust: &[u32]) -> Result<BTreeSet<u
         let r = cg.try_ir(f, &part, &blocks);
         ir.regions
             .push(r.unwrap_or_else(|e| panic!("{:x} not lowered: {e:?}", f.entry)));
+        ir.steps.extend(cg.step_sites(f, &part, &blocks));
     }
     let image: Vec<u8> = code.iter().flat_map(|f| f.0.to_le_bytes()).collect();
     let exports: Vec<u32> = code.iter().map(|f| f.0).collect();
-    callflags::marks(&ir, &part, &blocks, &image, &exports).map(|m| m.returned)
+    let mut marks = callflags::marks(&ir, &part, &blocks, &image, &exports, &HashMap::new())?;
+    if let super::flaglive::CallFlags::Readers { entry, ret } =
+        super::func::flag_modes(&part, &blocks, &Default::default())
+    {
+        callflags::with_steps(&mut marks, &ir, &entry, &ret, &part, &blocks);
+        callflags::check_returners(&marks, &entry, &ret, &part, &blocks)?;
+    }
+    Ok(marks)
 }
 
 const ADD: u32 = 0x1000;
@@ -368,4 +387,82 @@ fn a_read_behind_a_callee_that_passes_the_flags_on() {
     let e = marks(keeps).unwrap_err();
     assert!(e.contains("or into Windows at 0x1040,"), "{e}");
     marks(sets).unwrap();
+}
+
+/// An adc left to an interpreter step takes its carry from the CPU state: whoever sets it
+/// stores it there, as for one the IR lowers. In the callee of the function that calls ADD, in
+/// that function itself, and behind a function that only hands the flags on.
+#[test]
+fn a_step_reads_the_flags_a_call_returns() {
+    const ADC: u32 = 0x1060;
+    let call = |at: u32, to: u32| [&[0xe8][..], &to.wrapping_sub(at + 5).to_le_bytes()].concat();
+    let adc: &[(u32, &[u8])] = &[(ADC, &[0x83, 0xd0, 0x00]), (ADC + 3, &[0xc3])]; // adc eax, 0; ret
+    let step = |at: u32| {
+        Some(Steps {
+            forced: [at].into(),
+        })
+    };
+    // READER: call ADD; call `to`; ret. PASSER: call ADC; ret.
+    for to in [ADC, PASSER] {
+        let (first, second) = (call(READER, ADD), call(READER + 5, to));
+        let pass = call(PASSER, ADC);
+        let code: Code = &[
+            (ADD, ADD_CODE),
+            (
+                READER,
+                &[
+                    (READER, &first),
+                    (READER + 5, &second),
+                    (READER + 10, &[0xc3]),
+                ],
+            ),
+            (PASSER, &[(PASSER, &pass), (PASSER + 5, &[0xc3])]),
+            (ADC, adc),
+        ];
+        for steps in [None, step(ADC)] {
+            let m = marks_with(code, &[], &[], steps).unwrap();
+            assert!(m.returned.contains(&ADD), "{to:x}: {m:?}");
+            assert_eq!(m.read, [PASSER, ADC].into(), "{to:x}");
+        }
+    }
+    // PASSER: call ADD; adc eax, 0; ret.
+    let first = call(PASSER, ADD);
+    let code: Code = &[
+        (ADD, ADD_CODE),
+        (
+            PASSER,
+            &[
+                (PASSER, &first),
+                (PASSER + 5, &[0x83, 0xd0, 0x00]),
+                (PASSER + 8, &[0xc3]),
+            ],
+        ),
+    ];
+    for steps in [None, step(PASSER + 5)] {
+        let m = marks_with(code, &[], &[], steps).unwrap();
+        assert_eq!(m.returned, [ADD].into());
+        assert_eq!(m.read, [].into());
+    }
+}
+
+/// `call eax; jc` fails the build in a function with an instruction the runtime steps (verr),
+/// and is let go in one with an instruction it doesn't (sldt): data taken for code.
+#[test]
+fn a_function_that_stops_the_program_builds() {
+    let with = |first: &[u8]| {
+        let code: Code = &[(
+            PASSER,
+            &[
+                (PASSER, first),
+                (PASSER + 3, &[0xff, 0xd0]),
+                (PASSER + 5, &[0x72, 0x01]),
+                (PASSER + 7, &[0xc3]),
+                (PASSER + 8, &[0xc3]),
+            ],
+        )];
+        marks_with(code, &[], &[], Some(Steps::default())).map(|_| ())
+    };
+    let e = with(&[0x0f, 0x00, 0xe0]).unwrap_err();
+    assert!(e.contains("call through a pointer"), "{e}");
+    assert_eq!(with(&[0x0f, 0x00, 0xc0]), Ok(()));
 }

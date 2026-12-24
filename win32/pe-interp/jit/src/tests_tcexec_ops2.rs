@@ -1364,11 +1364,11 @@ fn cmpxchg_is_atomic() {
     }
 }
 
-// ---- rol and ror by cl (host CPU).
+// ---- The rotates by cl, rcl and rcr by an immediate (host CPU).
 
-/// The host's rol/ror (`rol`) by cl of the `bytes`-byte `x` from flags `f`: the result and the
+/// The host's rotate `op` by cl of the `bytes`-byte `x` from flags `f`: the result and the
 /// flags.
-fn native_rotate(rol: bool, bytes: u32, x: u32, n: u8, f: u32) -> (u32, u32) {
+fn native_rotate(op: &str, bytes: u32, x: u32, n: u8, f: u32) -> (u32, u32) {
     use std::arch::asm;
     let f = (f & SETTABLE) as u64;
     let mut v = x;
@@ -1382,13 +1382,19 @@ fn native_rotate(rol: bool, bytes: u32, x: u32, n: u8, f: u32) -> (u32, u32) {
             }
         };
     }
-    match (rol, bytes) {
-        (true, 1) => go!("rol {v:l}, cl"),
-        (true, 2) => go!("rol {v:x}, cl"),
-        (true, _) => go!("rol {v:e}, cl"),
-        (false, 1) => go!("ror {v:l}, cl"),
-        (false, 2) => go!("ror {v:x}, cl"),
-        _ => go!("ror {v:e}, cl"),
+    match (op, bytes) {
+        ("rol", 1) => go!("rol {v:l}, cl"),
+        ("rol", 2) => go!("rol {v:x}, cl"),
+        ("rol", _) => go!("rol {v:e}, cl"),
+        ("ror", 1) => go!("ror {v:l}, cl"),
+        ("ror", 2) => go!("ror {v:x}, cl"),
+        ("ror", _) => go!("ror {v:e}, cl"),
+        ("rcl", 1) => go!("rcl {v:l}, cl"),
+        ("rcl", 2) => go!("rcl {v:x}, cl"),
+        ("rcl", _) => go!("rcl {v:e}, cl"),
+        (_, 1) => go!("rcr {v:l}, cl"),
+        (_, 2) => go!("rcr {v:x}, cl"),
+        _ => go!("rcr {v:e}, cl"),
     }
     let mask = match bytes {
         1 => 0xff,
@@ -1398,38 +1404,42 @@ fn native_rotate(rol: bool, bytes: u32, x: u32, n: u8, f: u32) -> (u32, u32) {
     (v & mask, out as u32)
 }
 
-/// rol and ror by cl of a register and of memory at each size, cl random (counts 0, 1, the
-/// width and past it among them), after popfd of random flags. OF is compared at a masked count
-/// of 1 only (Intel SDM vol. 2B RCL/RCR/ROL/ROR: undefined at others; the model keeps the
-/// 1-bit rule there, which compiled and interpreter runs must share: the harness compares them).
-#[test]
-fn tc_ops2_rotate_cl() {
+/// `$op` on edx's or the data word's low `$bytes` by `$n`.
+macro_rules! rotate {
+    ($a:ident, $op:ident, $bytes:ident, $to_mem:ident, $n:expr) => {
+        match ($bytes, $to_mem) {
+            (1, false) => $a.$op(dl, $n),
+            (2, false) => $a.$op(dx, $n),
+            (_, false) => $a.$op(edx, $n),
+            (1, true) => $a.$op(byte_ptr(esi + 0x1f8), $n),
+            (2, true) => $a.$op(word_ptr(esi + 0x1f8), $n),
+            (_, true) => $a.$op(dword_ptr(esi + 0x1f8), $n),
+        }
+    };
+}
+
+/// Runs of rotates of a register and of memory at each size after popfd of random flags. Each
+/// case is (op, the immediate count or None for cl); cl is random (counts 0, 1, 8, 16, the
+/// widths + 1, 32 and past them among them). OF is compared at a masked count of 1 only (Intel
+/// SDM vol. 2B RCL/RCR/ROL/ROR: undefined at others; the model keeps the 1-bit rule there, which
+/// compiled and interpreter runs must share: the harness compares them).
+fn rotates(name: &str, forms: &[(&'static str, Option<u32>)]) {
     let mut cases = Vec::new();
-    for rol in [true, false] {
+    for &(op, imm) in forms {
         for bytes in [1u32, 2, 4] {
             for to_mem in [false, true] {
-                let m = if rol { "rol" } else { "ror" };
-                let name = format!(
-                    "{}:{bytes}:{m} {}, cl",
-                    rol as u8,
-                    if to_mem { "mem" } else { "edx" }
-                );
-                cases.push(case(name, move |a| {
+                let by = imm.map_or("cl".to_string(), |n| n.to_string());
+                let what = if to_mem { "mem" } else { "edx" };
+                cases.push(case(format!("{op}:{bytes}:{by}:{what}"), move |a| {
                     a.push(dword_ptr(esi + 0x1f0))?;
                     a.popfd()?;
-                    match (rol, bytes, to_mem) {
-                        (true, 1, false) => a.rol(dl, cl)?,
-                        (true, 2, false) => a.rol(dx, cl)?,
-                        (true, _, false) => a.rol(edx, cl)?,
-                        (false, 1, false) => a.ror(dl, cl)?,
-                        (false, 2, false) => a.ror(dx, cl)?,
-                        (false, _, false) => a.ror(edx, cl)?,
-                        (true, 1, true) => a.rol(byte_ptr(esi + 0x1f8), cl)?,
-                        (true, 2, true) => a.rol(word_ptr(esi + 0x1f8), cl)?,
-                        (true, _, true) => a.rol(dword_ptr(esi + 0x1f8), cl)?,
-                        (false, 1, true) => a.ror(byte_ptr(esi + 0x1f8), cl)?,
-                        (false, 2, true) => a.ror(word_ptr(esi + 0x1f8), cl)?,
-                        _ => a.ror(dword_ptr(esi + 0x1f8), cl)?,
+                    match (op, imm) {
+                        ("rol", None) => rotate!(a, rol, bytes, to_mem, cl)?,
+                        ("ror", None) => rotate!(a, ror, bytes, to_mem, cl)?,
+                        ("rcl", None) => rotate!(a, rcl, bytes, to_mem, cl)?,
+                        ("rcl", Some(n)) => rotate!(a, rcl, bytes, to_mem, n)?,
+                        ("rcr", Some(n)) => rotate!(a, rcr, bytes, to_mem, n)?,
+                        _ => rotate!(a, rcr, bytes, to_mem, cl)?,
                     }
                     a.ret()
                 }));
@@ -1437,16 +1447,18 @@ fn tc_ops2_rotate_cl() {
         }
     }
     run(
-        "tc_ops2_rotate_cl",
+        name,
         cases,
         |k, ctx| {
             let r = mix(k, 14);
-            let n = match k % 6 {
+            let n = match k % 8 {
                 0 => 0,
                 1 => 1,
                 2 => 8,
                 3 => 16,
                 4 => 32,
+                5 => 9,
+                6 => 17,
                 _ => (r >> 40) as u32 & 0xff,
             };
             ctx.cpu.regs.ecx = (r as u32 & 0xffff_ff00) | n;
@@ -1457,14 +1469,14 @@ fn tc_ops2_rotate_cl() {
         },
         |name, p, c| {
             let mut bad = Vec::new();
-            let mut it = name.split(':');
-            let (Some(Ok(rol)), Some(Ok(bytes))) = (
-                it.next().map(str::parse::<u8>),
-                it.next().map(str::parse::<u32>),
-            ) else {
+            let v: Vec<&str> = name.split(':').collect();
+            let &[op, bytes, by, what] = v.as_slice() else {
                 return vec![format!("case name {name}")];
             };
-            let to_mem = name.contains("mem");
+            let Ok(bytes) = bytes.parse::<u32>() else {
+                return vec![format!("case name {name}")];
+            };
+            let to_mem = what == "mem";
             let x = if to_mem {
                 word(&p.mem, DATA + 0x1f8).unwrap_or(0)
             } else {
@@ -1475,25 +1487,38 @@ fn tc_ops2_rotate_cl() {
                 2 => 0xffff,
                 _ => u32::MAX,
             };
-            let n = p.regs[1] as u8;
+            let n = by.parse::<u8>().unwrap_or(p.regs[1] as u8);
             let f0 = word(&p.mem, IN).unwrap_or(0);
-            let (r, hf) = native_rotate(rol == 1, bytes, x & mask, n, f0);
+            let (r, hf) = native_rotate(op, bytes, x & mask, n, f0);
             let got = if to_mem {
                 word(&c.mem, DATA + 0x1f8).unwrap_or(0)
             } else {
                 c.regs[2]
             };
             want(&mut bad, "result", got, (x & !mask) | r);
-            let defined = if n & 31 == 1 { CF | OF } else { CF };
-            let defined = if n & 31 == 0 {
-                CF | PF | ZF | SF | OF
-            } else {
-                defined
+            let defined = match n & 31 {
+                0 | 1 => CF | PF | ZF | SF | OF,
+                _ => CF | PF | ZF | SF,
             };
             want(&mut bad, "flags (defined)", c.flags & defined, hf & defined);
             bad
         },
     );
+}
+
+#[test]
+fn tc_ops2_rotate_cl() {
+    rotates("tc_ops2_rotate_cl", &[("rol", None), ("ror", None)]);
+}
+
+/// rcl and rcr by cl; rcl by an immediate, each side of every width's own wrap (the width, the
+/// width + 1 that changes nothing, the width + 2), and rcr by three.
+#[test]
+fn tc_ops2_rotate_carry() {
+    let mut forms = vec![("rcl", None), ("rcr", None)];
+    forms.extend([1, 2, 7, 8, 9, 10, 16, 17, 18, 31, 32, 33].map(|n| ("rcl", Some(n))));
+    forms.extend([1, 9, 31].map(|n| ("rcr", Some(n))));
+    rotates("tc_ops2_rotate_carry", &forms);
 }
 
 // ---- retf, aam 0, port I/O, cli and sti, and the traps.

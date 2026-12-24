@@ -1,6 +1,7 @@
-//! Builtins that need more from their caller than a return address, called where the call is
-//! refused: at the depth bound (`Context::depth`) and with an interrupt requested (bound 0). The
-//! trampoline then makes the call, and the program must go on as from any other call. Such a
+//! Builtins that need more from their caller than a return address, called where a translated
+//! function would be refused: at the depth bound (`Context::depth`) and with an interrupt
+//! requested (bound 0). The builtin runs in its place there (runtime machine.rs
+//! `run_builtin_at_bound`), and the program must go on as from any other call. Such a
 //! builtin transfers control itself (`ctx.redirect`: exceptions, longjmp), reads its caller's
 //! address (`eip_context`: _setjmp), or is raw, its Cont ignored (msvcrt's frame handlers, RTTI,
 //! _EH_prolog).
@@ -504,7 +505,7 @@ fn compare(a: Asm) -> Asm {
 }
 
 refused!(
-    /// A builtin that calls back, refused, sorts; the callback runs under the trampoline's call.
+    /// A builtin that calls back, called at the bound, sorts; its callback runs under it.
     // ISO C89 7.10.5.2: ascending order by the comparison function
     qsort_calls_back,
     |met| {
@@ -525,7 +526,7 @@ refused!(
 );
 
 refused!(
-    /// A call refused inside such a callback is the callback's trampoline's to make: here an
+    /// A builtin called at the bound inside such a callback runs in its place too: here an
     /// exception raised and continued in each comparison. qsort and its caller go on unharmed.
     // ISO C89 7.10.5.2; Wine: dlls/ntdll/signal_i386.c call_seh_handlers (ExceptionContinueExecution)
     exception_in_a_callback,

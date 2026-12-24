@@ -29,7 +29,7 @@ fn found(blocks: &[&[u8]]) -> [bool; 4] {
         .into_iter()
         .collect();
     assert!(barred.is_subset(&head), "{barred:x?}");
-    let spins = super::func::spin_heads(f, &part, &state.blocks);
+    let spins = super::func::spin_heads(&state.module, f, &part, &state.blocks);
     super::LOOP_BARRIER_TEST.set(Some(true));
     let mut cg = CodeGen::new(&state, false, true, false);
     cg.gen_function(f, &part, &state.blocks, &HashMap::new());
@@ -166,5 +166,441 @@ fn a_walk_or_a_count_is_no_wait() {
     is_no_wait(
         "a count in a slot",
         &[&[0x8b, 0x55, 0xe0, 0x03, 0x02, 0xff, 0x4d, 0xf8, 0x75, 0xf6]],
+    );
+}
+
+/// The ways round may read the same thing in two places, or leave their answer in which way was
+/// taken; what they count is no matter as long as nothing goes by it.
+#[test]
+fn a_wait_may_have_two_ways_round() {
+    // 1001h: inc ecx; test cl,0Fh; je 100bh
+    // 1007h: mov eax,[esi]; jmp 100eh
+    // 100bh: nop; mov eax,[esi]
+    // 100eh: test eax,eax; je 1001h
+    is_a_wait(
+        "a nop every sixteenth time",
+        &[
+            &[0x41, 0xf6, 0xc1, 0x0f, 0x74, 0x04],
+            &[0x8b, 0x06, 0xeb, 0x03],
+            &[0x90, 0x8b, 0x06],
+            &[0x85, 0xc0, 0x74, 0xef],
+        ],
+    );
+    // 1001h: xor eax,eax; cmp byte [esi],0; je 1009h
+    // 1008h: inc eax
+    // 1009h: test eax,eax; je 1001h
+    is_a_wait(
+        "with its answer in a register",
+        &[
+            &[0x33, 0xc0, 0x80, 0x3e, 0x00, 0x74, 0x01],
+            &[0x40],
+            &[0x85, 0xc0, 0x74, 0xf4],
+        ],
+    );
+}
+
+/// The next key, looked up by bisection until one has an entry (deusex-web issue 3053). The outer
+/// loop goes by the bounds, which come new from memory every round, but by way of comparisons
+/// with the key.
+#[test]
+fn a_binary_search_for_the_next_key_is_no_wait() {
+    is_no_wait(
+        "bounds in edi and a slot, key in edx",
+        &[
+            // 1001h: mov eax,[ebx]; inc edx; xor edi,edi; mov [ebp+8],eax
+            &[0x8b, 0x03, 0x42, 0x33, 0xff, 0x89, 0x45, 0x08],
+            // 1009h: mov ecx,[ebp+8]; cmp edi,ecx; jae out
+            &[0x8b, 0x4d, 0x08, 0x3b, 0xf9, 0x73, 0x20],
+            // 1010h: sub ecx,edi; shr ecx,1; add ecx,edi; mov eax,[esi+ecx*8]; cmp eax,edx;
+            // je 1029h
+            &[
+                0x2b, 0xcf, 0xd1, 0xe9, 0x03, 0xcf, 0x8b, 0x04, 0xce, 0x3b, 0xc2, 0x74, 0x0c,
+            ],
+            // 101dh: jae 1024h
+            &[0x73, 0x05],
+            // 101fh: lea edi,[ecx+1]; jmp 1009h
+            &[0x8d, 0x79, 0x01, 0xeb, 0xe5],
+            // 1024h: mov [ebp+8],ecx; jmp 1009h
+            &[0x89, 0x4d, 0x08, 0xeb, 0xe0],
+            // 1029h: cmp dword [esi+ecx*8+4],0; je 1001h
+            &[0x83, 0x7c, 0xce, 0x04, 0x00, 0x74, 0xd1],
+        ],
+    );
+}
+
+/// ebp in a function that doesn't keep its frame there (deusex-web issue 3053).
+#[test]
+fn ebp_may_be_a_register_like_any_other() {
+    // A search that steps ebp, unless it is at the end already.
+    is_no_wait(
+        "an index in ebp",
+        &[
+            // 1001h: cmp ebp,[ebx+4]; jae out
+            &[0x3b, 0x6b, 0x04, 0x73, 0x10],
+            // 1006h: mov eax,[ebx]; cmp dword [eax+ebp*4],0; je out
+            &[0x8b, 0x03, 0x83, 0x3c, 0xa8, 0x00, 0x74, 0x08],
+            // 100eh: cmp ebp,[ebx+4]; jae 1001h
+            &[0x3b, 0x6b, 0x04, 0x73, 0xee],
+            // 1013h: inc ebp; jmp 1001h
+            &[0x45, 0xeb, 0xeb],
+        ],
+    );
+    // A node put in front of a list: mov eax,[ecx]; mov [ebp],eax; cmp eax,[ecx]; jne 1001h.
+    // Both reads are of one round, which ends the loop if no other thread writes. Then
+    // mov ebp,esi.
+    is_no_wait(
+        "a store through ebp",
+        &[
+            &[0x8b, 0x01, 0x89, 0x45, 0x00, 0x3b, 0x01, 0x75, 0xf7],
+            &[0x8b, 0xee],
+        ],
+    );
+    // The read lock's wait with the lock's address in ebp: mov edx,[ebp]; mov dl,[edx+2];
+    // test dl,dl; jne 1001h; mov ebp,esi.
+    is_a_wait(
+        "a lock addressed by ebp",
+        &[
+            &[0x8b, 0x55, 0x00, 0x8a, 0x52, 0x02, 0x84, 0xd2, 0x75, 0xf6],
+            &[0x8b, 0xee],
+        ],
+    );
+}
+
+/// The shapes of deusex-web issue 3057: the value read goes through the x87 status word, through
+/// a register of which only a part is new, or through a slot read in another size.
+#[test]
+fn a_wait_may_look_at_what_it_read_in_any_way() {
+    is_a_wait(
+        "compared by the x87 unit",
+        &[
+            // h: mov edx,[ebp-0x20]; mov edx,[edx]; fld dword ptr [edx+2]; fcomp dword ptr [edi];
+            // fnstsw ax; test ah,0x44; jp h
+            &[
+                0x8b, 0x55, 0xe0, 0x8b, 0x12, 0xd9, 0x42, 0x02, 0xd8, 0x1f, 0xdf, 0xe0, 0xf6, 0xc4,
+                0x44, 0x7a, 0xef,
+            ],
+        ],
+    );
+    is_a_wait(
+        "a byte masked in its register",
+        &[
+            // h: mov edx,[ebp-0x20]; mov edx,[edx]; mov al,[edx+2]; and eax,0xff; test eax,eax;
+            // jne h
+            &[
+                0x8b, 0x55, 0xe0, 0x8b, 0x12, 0x8a, 0x42, 0x02, 0x25, 0xff, 0x00, 0x00, 0x00, 0x85,
+                0xc0, 0x75, 0xef,
+            ],
+        ],
+    );
+    is_a_wait(
+        "the carry of a comparison",
+        &[
+            // h: mov edx,[ebp-0x20]; cmp byte ptr [edx+2],1; sbb eax,eax; test eax,eax; jne h
+            &[
+                0x8b, 0x55, 0xe0, 0x80, 0x7a, 0x02, 0x01, 0x19, 0xc0, 0x85, 0xc0, 0x75, 0xf3,
+            ],
+        ],
+    );
+    is_a_wait(
+        "compared with a register set to -1",
+        &[
+            // h: mov edx,[ebp-0x20]; or eax,-1; cmp [edx+2],al; je h
+            &[
+                0x8b, 0x55, 0xe0, 0x83, 0xc8, 0xff, 0x38, 0x42, 0x02, 0x74, 0xf5,
+            ],
+        ],
+    );
+    is_a_wait(
+        "a byte stored, four read",
+        &[
+            // h: mov edx,[ebp-0x20]; mov dl,[edx+2]; mov [ebp-4],dl; mov eax,[ebp-4]; and eax,0xff;
+            // test eax,eax; jne h
+            &[
+                0x8b, 0x55, 0xe0, 0x8a, 0x52, 0x02, 0x88, 0x55, 0xfc, 0x8b, 0x45, 0xfc, 0x25, 0xff,
+                0x00, 0x00, 0x00, 0x85, 0xc0, 0x75, 0xeb,
+            ],
+        ],
+    );
+    is_a_wait(
+        "an integer made a float",
+        &[
+            // h: mov edx,[ebp-0x20]; mov edx,[edx+4]; cvtsi2ss xmm0,edx; ucomiss xmm0,xmm1; jne h
+            &[
+                0x8b, 0x55, 0xe0, 0x8b, 0x52, 0x04, 0xf3, 0x0f, 0x2a, 0xc2, 0x0f, 0x2e, 0xc1, 0x75,
+                0xf1,
+            ],
+        ],
+    );
+}
+
+/// The inner loop waits, the outer one counts, and both start at the same place.
+#[test]
+fn a_wait_may_share_its_head_with_a_count() {
+    is_a_wait(
+        "nothing stored",
+        &[
+            // h: mov edx,[ebp-0x20]; cmp byte ptr [edx+2],0; jne h
+            &[0x8b, 0x55, 0xe0, 0x80, 0x7a, 0x02, 0x00, 0x75, 0xf7],
+            // b: dec ecx; jne h
+            &[0x49, 0x75, 0xf4],
+        ],
+    );
+}
+
+/// Asking for a lock with a locked instruction, which writes what is there already for as long
+/// as another thread holds it.
+#[test]
+fn asking_for_a_lock_is_a_wait() {
+    is_a_wait(
+        "xchg",
+        &[
+            // h: mov eax,1; mov edx,[ebp-0x20]; xchg [edx],eax; test eax,eax; jne h
+            &[
+                0xb8, 0x01, 0x00, 0x00, 0x00, 0x8b, 0x55, 0xe0, 0x87, 0x02, 0x85, 0xc0, 0x75, 0xf2,
+            ],
+        ],
+    );
+    is_a_wait(
+        "cmpxchg",
+        &[
+            // h: xor eax,eax; mov edx,1; lock cmpxchg [esi],edx; jne h
+            &[
+                0x31, 0xc0, 0xba, 0x01, 0x00, 0x00, 0x00, 0xf0, 0x0f, 0xb1, 0x16, 0x75, 0xf3,
+            ],
+        ],
+    );
+    is_no_wait(
+        "xchg along an array",
+        &[
+            // h: mov eax,ebx; xchg [edx],eax; add edx,4; test eax,eax; jne h
+            &[
+                0x89, 0xd8, 0x87, 0x02, 0x83, 0xc2, 0x04, 0x85, 0xc0, 0x75, 0xf5,
+            ],
+        ],
+    );
+}
+
+/// What a loop hands on from place to place comes to rest after a few rounds.
+#[test]
+fn values_handed_on_come_to_rest() {
+    is_a_wait(
+        "the last lock but one, then always the same",
+        &[
+            // h: mov edx,[ebp-4]; mov [ebp-4],esi; mov al,[edx+2]; test al,al; jne h
+            &[
+                0x8b, 0x55, 0xfc, 0x89, 0x75, 0xfc, 0x8a, 0x42, 0x02, 0x84, 0xc0, 0x75, 0xf3,
+            ],
+        ],
+    );
+    is_no_wait(
+        "until the pointer handed on is the last one",
+        &[
+            // h: mov eax,[edi]; mov esi,edx; mov edx,[ebp-4]; mov [ebp-4],eax; cmp esi,eax; jne h
+            &[
+                0x8b, 0x07, 0x89, 0xd6, 0x8b, 0x55, 0xfc, 0x89, 0x45, 0xfc, 0x39, 0xc6, 0x75, 0xf2,
+            ],
+        ],
+    );
+}
+
+/// Which way round a count takes doesn't matter if each way waits; it does if one of them ends
+/// the loop.
+#[test]
+fn a_count_may_choose_the_way_round() {
+    is_a_wait(
+        "two flags read in turn",
+        &[
+            // h: inc ecx; test cl,1; je b
+            &[0x41, 0xf6, 0xc1, 0x01, 0x74, 0x04],
+            // a: mov eax,[esi]; jmp c
+            &[0x8b, 0x06, 0xeb, 0x03],
+            // b: mov eax,[esi+4]
+            &[0x8b, 0x46, 0x04],
+            // c: test eax,eax; je h
+            &[0x85, 0xc0, 0x74, 0xef],
+        ],
+    );
+    is_no_wait(
+        "a wait that gives up",
+        &[
+            // h: xor eax,eax; inc ecx; cmp ecx,100; jb b
+            &[0x31, 0xc0, 0x41, 0x83, 0xf9, 0x64, 0x72, 0x01],
+            // a: inc eax
+            &[0x40],
+            // b: cmp dword ptr [esi],0; jne out
+            &[0x83, 0x3e, 0x00, 0x75, 0x04],
+            // c: test eax,eax; je h
+            &[0x85, 0xc0, 0x74, 0xee],
+            // out: nop
+            &[0x90],
+        ],
+    );
+}
+
+/// A table searched for a free entry, again and again until there is one: the inner loop steps
+/// through it, the outer one starts over. Then the same with the search done by the ways round one
+/// head.
+#[test]
+fn a_search_that_starts_over_is_a_wait() {
+    is_a_wait(
+        "64 entries of 8 bytes",
+        &[
+            // h: xor eax,eax; mov edx,[ebp-0x20]; xor bl,bl
+            &[0x31, 0xc0, 0x8b, 0x55, 0xe0, 0x30, 0xdb],
+            // a: cmp dword ptr [edx],0; jne c
+            &[0x83, 0x3a, 0x00, 0x75, 0x04],
+            // b: mov bl,1; mov edi,edx
+            &[0xb3, 0x01, 0x89, 0xd7],
+            // c: add edx,8; inc eax; cmp eax,64; jl a
+            &[0x83, 0xc2, 0x08, 0x40, 0x83, 0xf8, 0x40, 0x7c, 0xee],
+            // d: test bl,bl; je h
+            &[0x84, 0xdb, 0x74, 0xe3],
+        ],
+    );
+    is_a_wait(
+        "tested first",
+        &[
+            // h: xor eax,eax; jmp c
+            &[0x31, 0xc0, 0xeb, 0x07],
+            // a: cmp dword ptr [esi+eax*4],0; je out
+            &[0x83, 0x3c, 0x86, 0x00, 0x74, 0x08],
+            // b: inc eax
+            &[0x40],
+            // c: cmp eax,8; jl a
+            &[0x83, 0xf8, 0x08, 0x7c, 0xf4],
+            // d: jmp h
+            &[0xeb, 0xee],
+            // out: nop
+            &[0x90],
+        ],
+    );
+}
+
+/// Text converted into a buffer, where a character that needs two places finds one left: the way
+/// round that writes nothing and moves on over nothing repeats itself until the text changes.
+#[test]
+fn a_conversion_out_of_room_is_a_wait() {
+    is_a_wait(
+        "one place left",
+        &[
+            // h: cmp esi,[esp+0x24]; je out
+            &[0x3b, 0x74, 0x24, 0x24, 0x74, 0x24],
+            // a: mov al,[ecx]; test al,al; js b
+            &[0x8a, 0x01, 0x84, 0xc0, 0x78, 0x07],
+            // mov [esi],al; inc esi; inc edi; inc ecx; jmp d
+            &[0x88, 0x06, 0x46, 0x47, 0x41, 0xeb, 0x11],
+            // b: cmp edi,[esp+0x24]; je d
+            &[0x3b, 0x7c, 0x24, 0x24, 0x74, 0x0b],
+            // c: mov [esi],al; add esi,2; add edi,2; add ecx,2
+            &[
+                0x88, 0x06, 0x83, 0xc6, 0x02, 0x83, 0xc7, 0x02, 0x83, 0xc1, 0x02,
+            ],
+            // d: cmp ecx,[esp+0x1c]; jne h
+            &[0x3b, 0x4c, 0x24, 0x1c, 0x75, 0xd6],
+            // out: nop
+            &[0x90],
+        ],
+    );
+}
+
+/// The next character that isn't a blank or in a comment, with the pointer kept in memory: every
+/// way round that stores nothing needs one character to be two at once.
+#[test]
+fn a_scan_by_a_pointer_in_memory_is_no_wait() {
+    is_no_wait(
+        "blanks and # comments",
+        &[
+            // h: mov edx,[ecx]; mov al,[edx]; cmp al,0x20; jne b
+            &[0x8b, 0x11, 0x8a, 0x02, 0x3c, 0x20, 0x75, 0x05],
+            // a: inc edx; mov [ecx],edx; jmp h
+            &[0x42, 0x89, 0x11, 0xeb, 0xf3],
+            // b: mov eax,[ecx]; cmp byte ptr [eax],0x23; jne out
+            &[0x8b, 0x01, 0x80, 0x38, 0x23, 0x75, 0x13],
+            // c: mov eax,[ecx]; mov dl,[eax]; cmp dl,0x0a; je h
+            &[0x8b, 0x01, 0x8a, 0x10, 0x80, 0xfa, 0x0a, 0x74, 0xe3],
+            // d: inc eax; mov [ecx],eax; cmp byte ptr [eax],0; jne c
+            &[0x40, 0x89, 0x01, 0x80, 0x38, 0x00, 0x75, 0xef],
+            // e: jmp h
+            &[0xeb, 0xd9],
+            // out: nop
+            &[0x90],
+        ],
+    );
+}
+
+/// One way round reads the same thing again if the data is wrong: the loop then waits, as the
+/// original does.
+#[test]
+fn a_way_round_that_changes_nothing_is_a_wait() {
+    is_a_wait(
+        "a table walk whose step may be nothing",
+        &[
+            // h: mov ecx,[esi]; cmp ecx,2; je b
+            &[0x8b, 0x0e, 0x83, 0xf9, 0x02, 0x74, 0x09],
+            // a: test ecx,ecx; jle h
+            &[0x85, 0xc9, 0x7e, 0xf5],
+            // c: add esi,ecx; dec edx; jne h
+            &[0x01, 0xce, 0x4a, 0x75, 0xf0],
+            // b: nop
+            &[0x90],
+        ],
+    );
+    is_no_wait(
+        "a count that every way steps, or ends by a flag",
+        &[
+            // h: xor al,al; cmp dword ptr [edi],0; je b
+            &[0x30, 0xc0, 0x83, 0x3f, 0x00, 0x74, 0x03],
+            // a: dec esi; jmp c
+            &[0x4e, 0xeb, 0x02],
+            // b: mov al,1
+            &[0xb0, 0x01],
+            // c: test al,al; jne out
+            &[0x84, 0xc0, 0x75, 0x04],
+            // d: test esi,esi; jg h
+            &[0x85, 0xf6, 0x7f, 0xec],
+            // out: nop
+            &[0x90],
+        ],
+    );
+}
+
+/// The same condition twice in one round comes out the same way. (The nops make the loops longer
+/// than func::spin_heads' own spin-wait shape, which doesn't look at that.)
+#[test]
+fn a_way_round_must_be_possible() {
+    is_no_wait(
+        "a byte, then the register it was widened to",
+        &[
+            // h: nop; nop; nop; nop; movzx eax,byte ptr [esi]; cmp al,5; ja b
+            &[
+                0x90, 0x90, 0x90, 0x90, 0x0f, 0xb6, 0x06, 0x3c, 0x05, 0x77, 0x05,
+            ],
+            // a: cmp eax,9; ja h
+            &[0x83, 0xf8, 0x09, 0x77, 0xf0],
+            // b: nop
+            &[0x90],
+        ],
+    );
+    is_no_wait(
+        "by the order of two registers, turned round",
+        &[
+            // h: nop; nop; nop; nop; mov eax,[esi]; cmp eax,ebx; jl b
+            &[0x90, 0x90, 0x90, 0x90, 0x8b, 0x06, 0x39, 0xd8, 0x7c, 0x04],
+            // a: cmp ebx,eax; jg h
+            &[0x39, 0xc3, 0x7f, 0xf2],
+            // b: nop
+            &[0x90],
+        ],
+    );
+    is_a_wait(
+        "signed and unsigned are two things",
+        &[
+            // h: mov eax,[esi]; cmp eax,ebx; jl b
+            &[0x8b, 0x06, 0x39, 0xd8, 0x7c, 0x04],
+            // a: cmp eax,ebx; jb h
+            &[0x39, 0xd8, 0x72, 0xf6],
+            // b: nop
+            &[0x90],
+        ],
     );
 }

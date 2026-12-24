@@ -27,9 +27,10 @@
 //! `guess` where FpuDepth goes by it.
 
 use super::*;
+use std::borrow::Cow;
 use std::fmt::Write;
 
-type Row = (u32, &'static str, &'static str, Option<u32>);
+type Row = (u32, &'static str, Cow<'static, str>, Option<u32>);
 
 /// FpuDepth, noting the block it is in when it gives up.
 struct At<'p> {
@@ -64,6 +65,7 @@ fn depth(cfg: &Cfg, part: &Partition, ret_depths: &HashMap<u32, usize>) -> Vec<R
     let entry = cfg.f.entry;
     let mut a = At {
         depth: FpuDepth {
+            extra: None,
             part,
             ret_depths,
             after_call: HashMap::new(),
@@ -74,7 +76,7 @@ fn depth(cfg: &Cfg, part: &Partition, ret_depths: &HashMap<u32, usize>) -> Vec<R
     };
     let depths = match dataflow::forward(cfg, &mut a, entry, 0) {
         Ok(d) => d,
-        Err(why) => return vec![(entry, "x87 depth", why, Some(last(cfg, a.block)))],
+        Err(why) => return vec![(entry, "x87 depth", why.into(), Some(last(cfg, a.block)))],
     };
     // The proof only counts: find an operand it has no value for.
     let mut info = iced_x86::InstructionInfoFactory::new();
@@ -102,7 +104,7 @@ fn depth(cfg: &Cfg, part: &Partition, ret_depths: &HashMap<u32, usize>) -> Vec<R
                 });
                 if below {
                     let at = Some(i.ip.to_addr());
-                    return vec![(entry, "x87 depth", "operand below the depth", at)];
+                    return vec![(entry, "x87 depth", "operand below the depth".into(), at)];
                 }
                 if pops(i) {
                     d -= 1;
@@ -149,7 +151,7 @@ fn guesses(cfg: &Cfg, part: &Partition, ret_depths: &HashMap<u32, usize>) -> Vec
                 ],
             };
             let why = kind[c.float as usize];
-            v.push((cfg.f.entry, "x87 return", why, Some(i.ip.to_addr())));
+            v.push((cfg.f.entry, "x87 return", why.into(), Some(i.ip.to_addr())));
         }
     }
     v
@@ -405,6 +407,11 @@ pub(in super::super) fn write(
     }
     let mut rows: Vec<Row> = Vec::new();
     for &(e, why, at) in &ir.unlowered {
+        // Which instruction: one kind having a test case says nothing of the others.
+        let why = match at {
+            Some((_, m)) if why.starts_with("unsupported") => format!("{why} {m:?}").into(),
+            _ => why.into(),
+        };
         rows.push((e, "lowering", why, at.map(|a| a.0)));
     }
     let calls = x87_calls(&whole, part, blocks, ret_depths);
@@ -419,16 +426,16 @@ pub(in super::super) fn write(
         rows.extend(guesses(&cfg, part, ret_depths));
     }
     super::super::x87cw::keeps_noting(part, blocks, flat_dos, &mut |e, at, why| {
-        rows.push((e, "control word", why, at));
+        rows.push((e, "control word", why.into(), at));
     });
     for r in &ir.regions {
         for (analysis, why) in crate::llvm::refusals(r) {
-            rows.push((r.pc, analysis, why, None));
+            rows.push((r.pc, analysis, why.into(), None));
         }
     }
     let mut seen = BTreeSet::new();
     for (e, analysis, why, at) in rows {
-        if seen.insert((e, analysis, why)) {
+        if seen.insert((e, analysis, why.clone())) {
             let at = at.map_or("-".to_string(), |a| format!("{a:x}"));
             let _ = writeln!(out, "why\t{e:x}\t{analysis}\t{why}\t{at}");
         }
