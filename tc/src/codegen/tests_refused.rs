@@ -228,7 +228,6 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ),
         ("tcir_finish", t::tcir_finish as *const () as usize),
         ("tcir_x87", t::tcir_x87 as *const () as usize),
-        ("tcir_fcw_note", t::tcir_fcw_note as *const () as usize),
         ("tcir_xchg", t::tcir_xchg as *const () as usize),
         ("tcir_locked", t::tcir_locked as *const () as usize),
         ("tcir_rep_stos", t::tcir_rep_stos as *const () as usize),
@@ -341,7 +340,7 @@ fn compile(out: &Path, opt: &Path, llc: &Path) -> Vec<PathBuf> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let one = |ll: &PathBuf| {
         let text = std::fs::read(ll).unwrap();
-        let cfg = cfg.for_module(&text, false).unwrap_or(cfg.clone());
+        let cfg = cfg.for_module(&text).unwrap_or(cfg.clone());
         let (bc, obj) = (ll.with_extension("bc"), ll.with_extension("o"));
         command(
             Command::new(opt)
@@ -421,7 +420,6 @@ fn stubs(out: &Path) -> String {
             "tcir_fpu_cw_off" => Some(runtime::tcir::tcir_fpu_cw_off),
             "tcir_mmx_off" => Some(runtime::tcir::tcir_mmx_off),
             "tcir_mmx_stride" => Some(runtime::tcir::tcir_mmx_stride),
-            "tcir_depth_off" => Some(runtime::tcir::tcir_depth_off as u64),
             "tcir_x87_pc_force" => Some(runtime::x87_pc_force() as u64),
             "tcir_max_depth" => Some(runtime::max_depth() as u64),
             "tcir_parallel" => Some(0),

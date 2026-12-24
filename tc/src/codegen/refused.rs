@@ -64,11 +64,13 @@ fn depth(cfg: &Cfg, part: &Partition, ret_depths: &HashMap<u32, usize>) -> Vec<R
     let entry = cfg.f.entry;
     let mut a = At {
         depth: FpuDepth {
+            extra: None,
             part,
             ret_depths,
             after_call: HashMap::new(),
             call_effect: HashMap::new(),
             ret: None,
+            proven: None,
         },
         block: entry,
     };

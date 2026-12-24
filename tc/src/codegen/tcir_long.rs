@@ -200,7 +200,7 @@ impl CodeGen<'_> {
         // The spin checks, where Rust mode has them (func.rs gen_func_block_code): a read-only
         // self-loop's every time round, else func::spin_heads'.
         let mut spins: HashMap<u32, bool> = if func::spin_checks() {
-            func::spin_heads(f, part, blocks)
+            func::spin_heads(self.module, f, part, blocks)
         } else {
             HashMap::new()
         };
@@ -269,7 +269,8 @@ impl CodeGen<'_> {
             },
         };
         let hinted = |ip: u32| hints.get(&ip).map(|h| builtin(h));
-        let siblings = tcir::chunk_siblings(f.entry, part).unwrap_or_default();
+        let siblings = tcir::chunk_siblings(f.entry, part)
+            .map_or_else(HashSet::new, |(blocks, _)| blocks.into_keys().collect());
         let iced: Vec<(u32, Vec<iced_x86::Instruction>)> = code
             .iter()
             .map(|(b, is)| (*b, is.iter().map(|i| i.iced).collect()))
