@@ -266,14 +266,7 @@ pub fn ea_any(ctx: &Context, i: &Instruction) -> u32 {
         let seg = reg_get(ctx, i.memory_segment()) as u16;
         return crate::segofs::segofs(seg, 0).wrapping_add(ea_offset_any(ctx, i));
     }
-    let mut a = i.memory_displacement32();
-    if i.memory_base() != Register::None {
-        a = a.wrapping_add(reg_get(ctx, i.memory_base()));
-    }
-    if i.memory_index() != Register::None {
-        a = a.wrapping_add(reg_get(ctx, i.memory_index()).wrapping_mul(i.memory_index_scale()));
-    }
-    a.wrapping_add(segment_base(ctx, i.memory_segment()))
+    ea_offset_any(ctx, i).wrapping_add(segment_base(ctx, i.memory_segment()))
 }
 
 /// The base a protected-mode address in segment `r` adds (see `ea_any`).
@@ -456,8 +449,6 @@ struct MemRecipe {
     index: Gpr,
     scale: u32,
     seg: Seg,
-    /// 16-bit addressing (`addr16`): lea's offset wraps at 64K.
-    addr16: bool,
 }
 
 /// How many operands are predecoded.
@@ -469,7 +460,8 @@ pub struct Pre {
     ops: [Opnd; PRE_OPS],
     /// Operand sizes in bytes (`size_of_any`), 0 past `op_count`.
     sizes: [u8; PRE_OPS],
-    /// None: the generic path (`ea_any`, `ea_offset_any`).
+    /// None: the generic path (`ea_any`, `ea_offset_any`). Also for 16-bit addressing, whose
+    /// offset wraps at 64K: the predecoded path has no test for it.
     mem: Option<MemRecipe>,
     mnemonic: Mnemonic,
     /// A lock prefix or xchg: `locked_step` may run it, with LOCKED set.
@@ -503,7 +495,7 @@ impl Pre {
             }
         };
         let mem = match (reg(i.memory_base()), reg(i.memory_index())) {
-            (Some(base), Some(index)) => Some(MemRecipe {
+            (Some(base), Some(index)) if !addr16(i) => Some(MemRecipe {
                 disp: i.memory_displacement32(),
                 base,
                 index,
@@ -515,7 +507,6 @@ impl Pre {
                     Register::DS => Seg::Ds,
                     _ => Seg::Flat,
                 },
-                addr16: addr16(i),
             }),
             _ => None,
         };
@@ -610,11 +601,9 @@ fn ea_offset(ctx: &Context, i: &Dec) -> u32 {
         return ea_offset_any(ctx, i.instr);
     };
     let g = &ctx.cpu.regs;
-    let a = m
-        .disp
+    m.disp
         .wrapping_add(m.base.get(g))
-        .wrapping_add(m.index.get(g).wrapping_mul(m.scale));
-    if m.addr16 { a & 0xffff } else { a }
+        .wrapping_add(m.index.get(g).wrapping_mul(m.scale))
 }
 
 /// Operand `n`'s size in bytes (`size_of_any`, predecoded).
@@ -1785,7 +1774,8 @@ fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
 }
 
 /// Whether the memory operand uses 16-bit addressing (real-mode code without an address-size
-/// prefix: [bx+si+disp16] and the like), whose offset wraps at 64K.
+/// prefix, 32-bit code with one: [bx+si+disp16] and the like), whose offset wraps at 64K before
+/// the segment's base is added (Intel SDM vol. 1 3.3.6, 3.7.5; tests_addr16.rs, the processor).
 fn addr16(i: &Instruction) -> bool {
     let wide = |r: Register| r != Register::None && r.size() == 4;
     !wide(i.memory_base()) && !wide(i.memory_index()) && i.memory_displ_size() <= 2

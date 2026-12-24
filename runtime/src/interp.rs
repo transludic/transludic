@@ -1308,6 +1308,13 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_os = "linux",
+    not(any(feature = "guest-fold", feature = "null_page_check"))
+))]
+mod tests_addr16;
 #[cfg(test)]
 mod tests_cache;
 #[cfg(test)]
