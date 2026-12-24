@@ -35,6 +35,8 @@ pub use indirect::Indirect;
 mod abi;
 #[path = "llvm_args.rs"]
 mod args;
+#[path = "llvm_check.rs"]
+pub(crate) mod check;
 #[path = "llvm_div.rs"]
 mod division;
 #[path = "llvm_leaf.rs"]
@@ -2875,7 +2877,8 @@ impl Lx<'_> {
                 }
                 None => None,
             };
-            let foreign = target.is_none() && direct.as_ref().is_some_and(|s| s.starts_with("tcipa_"));
+            let foreign =
+                target.is_none() && direct.as_ref().is_some_and(|s| s.starts_with("tcipa_"));
             let callee = match direct {
                 Some(sym) if foreign => {
                     // A separately translated DLL can lack this hint, or
@@ -3632,7 +3635,14 @@ pub fn module_tc_target(
     exact: bool,
     native_sse: bool,
 ) -> String {
-    module_tc_inner(regions, resolve, exact, native_sse, &[], Links::default())
+    check::module(module_tc_inner(
+        regions,
+        resolve,
+        exact,
+        native_sse,
+        &[],
+        Links::default(),
+    ))
 }
 
 /// The primary entry needs no exit dispatch or observable depth frame.
@@ -3654,7 +3664,7 @@ pub fn module_tc_linked(
     let shared = (!exact).then(|| plan.shared.wrapper(r, by_pc)).flatten();
     let (r, wrapper) = match shared {
         None => (r, None),
-        Some((stub, None)) => return (stub, None),
+        Some((stub, None)) => return (check::module(stub), None),
         Some((stub, Some(body))) => (body, Some((stub, r.entries.len()))),
     };
     let mut regions = leaf::select(r, by_pc, resolve, exact);
@@ -3714,7 +3724,7 @@ pub fn module_tc_linked(
         if let Some((stub, _)) = &wrapper {
             ll += stub;
         }
-        ll
+        check::module(ll)
     };
     let ll = emit(false);
     // An inlined body can introduce FIST even if the caller has none.
@@ -4929,8 +4939,8 @@ fn emit_with<'a>(
     };
     let guarded_regs = links.loop_primary == Some(r.pc)
         || leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
-    let borrowed_check = links.reusable.contains(&r.pc)
-        && (guarded_regs || callback_body && !leaf::eligible(r));
+    let borrowed_check =
+        links.reusable.contains(&r.pc) && (guarded_regs || callback_body && !leaf::eligible(r));
     let (params, regs) = if borrowed_check && !guarded_regs {
         ("ptr %st, ptr %checked", "%st")
     } else if borrowed_check {
@@ -5542,6 +5552,9 @@ windows:"#,
     let epilogue_end = r.blocks.len();
     let native_branch_sqrt =
         native_sse && matches!(mode, EntryMode::Fixed(..)) && x87win::branch_sqrt(r);
+    // The remainder was planned on the region before this copy. The two can't meet: a remainder
+    // needs a counted loop, and ranges::loops plans those only where it makes no copy.
+    assert!(ordinary.is_none() || remainder.is_none());
     let r = ordinary.as_ref().unwrap_or(r);
     let plain_stack = match mode {
         EntryMode::Fixed(plan, _)
@@ -5739,6 +5752,13 @@ windows:"#,
             scratch,
         };
         if x87_components.as_ref().is_some_and(|local| !local[bi]) {
+            // What reads `vmask == 0` takes the block for one of an integer function (a
+            // divide's masked flags, the flag suffix, llvm_indirect's late flags and callback
+            // latch). That is right for an x87 function's block only as x87_components has it.
+            debug_assert!(
+                matches!(mode, EntryMode::Windows | EntryMode::Exact)
+                    && !ops.iter().any(|op| matches!(op, Op::DivError { .. }))
+            );
             lx.vmask = 0;
         }
         if block_x87 {

@@ -12,6 +12,14 @@ BenchmarkGame__nsieve-bits	1	Other	yes
 BenchmarkGame__partialsums	1	Floating point and math	no
 BenchmarkGame__puzzle	1	Other	yes
 BenchmarkGame__recursive	1	Calls, recursion and dispatch	yes
+Cats__bullet	1	Floating point and math	yes
+Cats__health	1	Containers, strings and allocation	yes
+Cats__jpeg	1	Array and matrix loops	yes
+Cats__lencod	1	Array and matrix loops	yes
+Cats__nbench	1	Other	yes
+Cats__obsequi	1	Calls, recursion and dispatch	yes
+Cats__rijndael	1	Other	yes
+Cats__timberwolf	1	Floating point and math	yes
 CoyoteBench__almabench	1	Floating point and math	yes
 CoyoteBench__fftbench	1	Floating point and math	yes
 CoyoteBench__huffbench	1	Other	yes
@@ -131,6 +139,16 @@ Stanford__Quicksort	1	Calls, recursion and dispatch	yes
 Stanford__RealMM	1	Array and matrix loops	yes
 Stanford__Towers	1	Calls, recursion and dispatch	yes
 Stanford__Treesort	1	Calls, recursion and dispatch	yes
+Strings__agrep	3	Branch-heavy strings	yes
+Strings__anagram	3	Branch-heavy strings	yes
+Strings__bc	3	Branch-heavy strings	yes
+Strings__gawk	3	Branch-heavy strings	n/a
+Strings__lemon	3	Branch-heavy strings	yes
+Strings__p2c	3	Branch-heavy strings	yes
+Strings__spiff	3	Branch-heavy strings	yes
+Strings__sqlite3	3	Branch-heavy strings	yes
+Strings__treecc	3	Branch-heavy strings	yes
+Strings__trie	3	Branch-heavy strings	yes
 d3simd	10	Doom 3 SIMD	n/a
 q3	10	Quake III	n/a
 qbench	10	Quake C	n/a

@@ -595,7 +595,7 @@ const DVALS: [f64; 16] = [
 ];
 
 /// Words of interest for the data window: singles, the halves of doubles, integers.
-const WVALS: [u32; 16] = [
+pub(crate) const WVALS: [u32; 16] = [
     0x3f80_0000,
     0xbfc0_0000,
     0x0000_0000,
