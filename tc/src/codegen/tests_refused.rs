@@ -303,7 +303,6 @@ enum How {
     /// The caller's flags stay.
     Flags,
     Leaf,
-    Dispatch,
 }
 
 struct Loaded {
@@ -316,16 +315,12 @@ static LOADED: OnceLock<Loaded> = OnceLock::new();
 
 /// Every function's `f_X`: what its wrapper in generated.rs does.
 fn call(ctx: &mut Context, entry: u32) -> u32 {
-    use runtime::tcir::{TFn, call_leaf, enter, enter_dispatch, enter_with_flags};
+    use runtime::tcir::{TFn, call_leaf, enter, enter_with_flags};
     let code = LOADED.get().unwrap().owner[&entry];
     // Not in FUNCS either: dispatch gives it to the interpreter.
     let Some(c) = code else {
         return ctx.dispatch(entry);
     };
-    if c.how == How::Dispatch {
-        type G = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u32;
-        return unsafe { enter_dispatch(ctx, entry, std::mem::transmute::<usize, G>(c.at)) };
-    }
     let t = unsafe { std::mem::transmute::<usize, TFn>(c.at) };
     if c.how == How::Leaf {
         return call_leaf(ctx, entry, c.of, t);
@@ -548,8 +543,6 @@ fn load(out: &Path) -> &'static Loaded {
         };
         let how = if l.contains("tcir::call_leaf(") {
             How::Leaf
-        } else if l.contains("tcir::enter_dispatch(") {
-            How::Dispatch
         } else if l.contains("tcir::enter(") {
             How::Enter
         } else if l.contains("tcir::enter_with_flags(") {
@@ -558,12 +551,8 @@ fn load(out: &Path) -> &'static Loaded {
             continue;
         };
         let (entry, args) = (hex(at), l.split("(ctx, entry, ").nth(1).unwrap());
-        let (of, name) = if how == How::Dispatch {
-            (entry, args)
-        } else {
-            let (of, name) = args.split_once(", ").unwrap();
-            (hex(&of[2..]), name)
-        };
+        let (of, name) = args.split_once(", ").unwrap();
+        let of = hex(&of[2..]);
         let name = &name[..name.find(')').unwrap()];
         let at = symbol(name);
         assert!(at != 0, "no {name}");

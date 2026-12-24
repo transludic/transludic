@@ -285,7 +285,6 @@ fn wrappers_and_modules() {
     let mut ir = super::tcir::Ir::default();
     for f in &part.funcs {
         let r = cg.try_ir(f, &part, &blocks).unwrap();
-        assert!(!crate::llvm::Indirect::dispatch_candidate(&r));
         cg.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
         ir.regions.push(r);
     }
@@ -300,7 +299,7 @@ fn wrappers_and_modules() {
         );
         assert_eq!(cg.buf.matches(&want).count(), 1, "{want}: {}", cg.buf);
     }
-    for other in ["call_leaf", "enter_dispatch", "tcir::enter("] {
+    for other in ["call_leaf", "tcir::enter("] {
         assert!(!cg.buf.contains(other), "{other}: {}", cg.buf);
     }
     let check = format!(
