@@ -301,7 +301,7 @@ fn translated_exit_kinds() {
         for (kind, name) in exit_kind::ALL {
             let next = match kind {
                 EXIT_RET | EXIT_UNWIND | EXIT_KEPT => Some(PC),
-                EXIT_NEXT | EXIT_JUMP | EXIT_ENTRY => Some(PC + 4),
+                EXIT_NEXT | EXIT_JUMP => Some(PC + 4),
                 EXIT_GAP | EXIT_GUARD => continue,
                 _ => None,
             };
@@ -317,7 +317,9 @@ fn translated_exit_kinds() {
                     Ok(pc) => panic!("{name}: accepted, went on at {pc:#x}"),
                     Err(p) => *p.downcast::<String>().unwrap(),
                 };
-                assert!(msg.contains(&format!("exit kind {kind} ")), "{name}: {msg}");
+                let kind = format!("exit kind {kind}");
+                let names = msg.contains("0x1000") && msg.contains("0xfedcba98");
+                assert!(msg.contains(&kind) && names, "{name}: {msg}");
                 continue;
             };
             assert_eq!(enter(&mut ctx, entry, 0x1000, body), next, "{name}");
@@ -370,7 +372,13 @@ fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
         // return address is no block of it: on there, as Rust mode's `goto` does. (Calls are
         // made by the compiled code itself: never EXIT_CALL.)
         EXIT_JUMP | EXIT_NEXT => ctx.dispatch(pc),
-        EXIT_ENTRY => ctx.dispatch_cold(pc),
+        // Entered at a pc that is no entry of the function: whoever handed it over is wrong (the
+        // code map lists only entries, tc checks each constant pc). Dispatching the pc again
+        // could only come back here.
+        EXIT_ENTRY => {
+            crate::note_failure("function-entry", pc);
+            panic!("tcir: function {func:#x} has no entry at {pc:#x} (exit kind {kind})")
+        }
         // A trap (or a divide error) at the start of one of the function's blocks: the
         // interpreter runs it (the exception's delivery) and on, as Rust mode's translation gap
         // there would, until the function returns: where to go on, as for EXIT_RET.

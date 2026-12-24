@@ -425,7 +425,7 @@ impl Context {
         }
         match target {
             Some(Target::Func(f, entry)) => f(self, entry),
-            Some(Target::Builtin(b)) => self.run_builtin(pc, b),
+            Some(Target::Builtin(b)) => self.run_builtin(b),
             None => self.dispatch_slow(pc),
         }
     }
@@ -447,7 +447,7 @@ impl Context {
         }
         if let Some(b) = self.find_block(pc) {
             self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
-            return self.run_builtin(pc, b);
+            return self.run_builtin(b);
         }
         // Not cached under the copy's address: the copy is checked against the original once,
         // and could be replaced later.
@@ -471,14 +471,17 @@ impl Context {
         );
     }
 
-    /// A builtin (stdcall ContFn) reached by dispatch, at `pc`. It pops a return address and its
+    /// A builtin (stdcall ContFn) reached by dispatch. It pops a return address and its
     /// arguments; run it against a marker return address and hand back the real one.
-    /// Refused at the depth bound like a translated function (tc's gen_wrapper), so a program
-    /// polling through a function pointer, e.g. a COM method, is still interrupted.
+    /// At the depth bound it runs, unlike a translated function: it is a leaf of the guest's
+    /// calls (a callback inside it has a trampoline of its own, below the bound), and going
+    /// back to the trampoline would unwind the caller's compiled frames for it. A pending
+    /// interrupt is served right here, so a program polling through a function pointer, e.g. a
+    /// COM method, is still interrupted: this is a guest call, its state is in the Context.
     #[inline(never)]
-    fn run_builtin(&mut self, pc: u32, b: ContFn) -> u32 {
+    fn run_builtin(&mut self, b: ContFn) -> u32 {
         if self.depth >= crate::interrupt::max_depth() {
-            return pc;
+            crate::interrupt::serve(self);
         }
         #[cfg(feature = "x64")]
         if self.cpu.long_mode {

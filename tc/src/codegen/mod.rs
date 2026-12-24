@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Result, anyhow, bail};
+mod callflags;
 mod control_flow;
 mod coverage;
 mod dataflow;
@@ -9,6 +10,7 @@ mod fpu;
 mod frame;
 pub(crate) mod func;
 mod guards;
+mod kept;
 mod math;
 mod misc;
 mod mmx;
@@ -31,6 +33,8 @@ mod tests_addr16;
 #[cfg(test)]
 mod tests_atomics;
 #[cfg(test)]
+mod tests_callflags;
+#[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
 mod tests_dsbase;
@@ -38,6 +42,8 @@ mod tests_dsbase;
 mod tests_farcall;
 #[cfg(test)]
 mod tests_farptr;
+#[cfg(test)]
+mod tests_kept;
 #[cfg(test)]
 mod tests_long;
 #[cfg(test)]
@@ -815,6 +821,10 @@ pub struct CodeGen<'a> {
     jump_targets: &'a HashMap<u32, Vec<u32>>,
     /// Blocks that must start functions (State::entries).
     entries: &'a [u32],
+    /// Blocks whose address is taken (State::taken) and the indirect jumps discovery resolved:
+    /// for the kept-entry lists (kept.rs).
+    taken: &'a [u32],
+    resolved_indirect: &'a HashMap<u32, u32>,
     trace: bool,
     /// Translate whole functions instead of single blocks (see func.rs).
     functions: bool,
@@ -856,6 +866,10 @@ pub struct CodeGen<'a> {
     /// Function mode: the functions that return with the x87 control word they were called
     /// with (x87cw.rs): no `x87p` refresh after a call to one.
     cw_keeps: std::collections::HashSet<u32>,
+    /// Which blocks stay enterable by address (kept.rs): set before any function is generated.
+    kept: Option<kept::Kept>,
+    /// The IR functions that store the flags they return with (callflags.rs); None: all.
+    returns_flags: Option<std::collections::BTreeSet<u32>>,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -917,6 +931,8 @@ impl<'a> CodeGen<'a> {
             blocks: &state.blocks,
             jump_targets: &state.jump_targets,
             entries: &state.entries,
+            taken: &state.taken,
+            resolved_indirect: &state.resolved_indirect,
             trace,
             functions,
             fpu_depth: Default::default(),
@@ -951,6 +967,8 @@ impl<'a> CodeGen<'a> {
             ebp_frame: Default::default(),
             reg_writes: Default::default(),
             cw_keeps: Default::default(),
+            kept: None,
+            returns_flags: None,
             call_guards: if functions {
                 guards::load()
             } else {
@@ -1624,6 +1642,35 @@ regs.esp = {stack_pointer:#x};
         if let Err(e) = func::write_funcs_map(outdir, &part, blocks, &ret_depths) {
             log::warn!("funcs.map: {e}");
         }
+        // Which blocks stay enterable by address (kept.rs): the entry switches and code map rows
+        // of the functions IR mode lowers. Rust mode's functions stay enterable at each block.
+        // Every block stays one where the interpreter can't take a dropped pc: segmented code,
+        // and 64-bit code, which it doesn't run.
+        let kept = if self.module.segment_addressed() || self.module.bitness() == 64 {
+            kept::Kept::every(&part)
+        } else {
+            // On native targets too: a call that came back through the trampoline has unwound
+            // every frame above, and each of them is entered at a return address.
+            let all = kept::Returns::All;
+            let stops = |ins: &[crate::Instr], k: usize| {
+                ins.get(k)
+                    .is_some_and(|i| crate::front::tcfn::is_trap(&i.iced))
+                    || !matches!(self.smc_emit(ins, k), smc::SiteEmit::None)
+            };
+            kept::Kept::new(
+                &part,
+                blocks,
+                self.taken,
+                self.resolved_indirect,
+                all,
+                &stops,
+            )
+        };
+        kept.log();
+        if let Err(e) = kept.write(outdir, &part) {
+            log::warn!("kept.map: {e}");
+        }
+        self.kept = Some(kept);
         if self.module.is_flat_dos() {
             let taken: std::collections::HashSet<u32> = match &self.module {
                 Module::Windows(m) => m
@@ -1735,13 +1782,25 @@ regs.esp = {stack_pointer:#x};
         }
         self.cur_cold.set(false);
         if ir_sel.is_some() {
+            let exports: &[u32] = match self.module {
+                crate::Module::Windows(m) => &m.exports,
+                crate::Module::DOS(_) => &[],
+            };
+            if !self.module.is_dos() && !self.module.is_flat_dos() {
+                let start = std::time::Instant::now();
+                let marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports)
+                    .map_err(anyhow::Error::msg)?;
+                log::info!(
+                    "tc IR: {} of {} functions return flags ({} ms)",
+                    marks.len(),
+                    ir.regions.len(),
+                    start.elapsed().as_millis()
+                );
+                self.returns_flags = Some(marks);
+            }
             self.finish_ir(outdir, &ir, &part)?;
             boundaries.push(self.buf.len());
             if tcir_facts::on() {
-                let exports: &[u32] = match self.module {
-                    crate::Module::Windows(m) => &m.exports,
-                    crate::Module::DOS(_) => &[],
-                };
                 tcir_facts::dump(outdir, &ir, &part, blocks, &self.mem.bytes, exports)?;
             }
         } else {
@@ -1801,8 +1860,23 @@ regs.esp = {stack_pointer:#x};
             "const FUNCS: [(u32, FuncFn); {}] = [",
             part.owner.len()
         ));
+        // A block that isn't an entry keeps its row (a code address is still told from other
+        // numbers by it), with the interpreter as its function.
+        let lowered: std::collections::HashSet<u32> = ir.lowered.iter().map(|f| f.0).collect();
+        let mut dropped = 0;
         for (addr, owner) in &part.owner {
-            self.line(format!("({addr:#x}, {}),", Self::func_name(*owner)));
+            if lowered.contains(owner) && !self.is_entry(*addr) {
+                dropped += 1;
+                self.line(format!("({addr:#x}, runtime::interp_api::dropped),"));
+            } else {
+                self.line(format!("({addr:#x}, {}),", Self::func_name(*owner)));
+            }
+        }
+        if ir_sel.is_some() {
+            log::info!(
+                "tc IR: {dropped} of {} blocks have no entry",
+                part.owner.len()
+            );
         }
         self.line(
             "];
@@ -1859,6 +1933,11 @@ regs.esp = {stack_pointer:#x};
         Ok(())
     }
 
+    /// Whether the function dispatch has for block `pc` can be entered there.
+    fn is_entry(&self, pc: u32) -> bool {
+        self.kept.as_ref().is_none_or(|k| k.keeps(pc))
+    }
+
     /// tc --layout: `pub mod exports`, the entry points other modules' crates call directly
     /// (guards.rs): `x_<addr>` for every export, and for each target here of another module's
     /// guarded call site. One that isn't translated code here is dispatched.
@@ -1890,7 +1969,9 @@ use runtime::Context;",
         for a in addrs {
             let body = match func::resolve_call(blocks, a) {
                 func::CallTarget::Code(c)
-                    if part.owner.contains_key(&c) && !self.cold.contains(&part.owner[&c]) =>
+                    if part.owner.contains_key(&c)
+                        && !self.cold.contains(&part.owner[&c])
+                        && self.is_entry(c) =>
                 {
                     format!("{}(ctx, {c:#x})", Self::func_name(part.owner[&c]))
                 }

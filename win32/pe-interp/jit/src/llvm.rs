@@ -39,6 +39,9 @@ mod args;
 pub(crate) mod check;
 #[path = "llvm_div.rs"]
 mod division;
+#[path = "llvm_entries.rs"]
+mod entries;
+pub use entries::handed;
 #[path = "llvm_leaf.rs"]
 mod leaf;
 #[path = "llvm_predicate.rs"]
@@ -171,6 +174,8 @@ enum IntInput<'a> {
 struct Links<'a> {
     dispatch: Option<u32>,
     foreign_entry: bool,
+    /// The function whose entry switch lists its kept entries only.
+    narrow: Option<&'a entries::Narrow<'a>>,
     /// Entry count of the original owner before appending sibling entries.
     shared: Option<usize>,
     caller: Option<&'a Region>,
@@ -186,6 +191,8 @@ struct Links<'a> {
     summaries: Option<&'a HashMap<u32, abi::Summary>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
+    /// `Indirect::returns_flags`.
+    returns_flags: Option<&'a std::collections::BTreeSet<u32>>,
     /// Only a linked tc translation can call another LLVM definition.
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
 }
@@ -244,6 +251,8 @@ struct Lx<'a> {
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
     dead_returns: Option<&'a std::collections::BTreeSet<u32>>,
     carry_returns: &'a [u32],
+    /// Something may read the flags this function returns with.
+    returns_flags: bool,
     guarded_return: bool,
     scalar_saves: bool,
     checked_self: bool,
@@ -1364,7 +1373,9 @@ impl Lx<'_> {
         }
         let flags = x.state[P_FLAGS as usize];
         let merged = self.late.get(&self.bi).is_some_and(|p| p.returning);
-        if self.guarded_return
+        if x.kind == EXIT_RET && !self.returns_flags {
+            self.commit_masked(&x.state, !(1 << P_FLAGS));
+        } else if self.guarded_return
             && x.kind == EXIT_RET
             && (merged
                 || self.private_return
@@ -3727,7 +3738,10 @@ pub fn module_tc_linked(
     exact: bool,
     plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
-    let shared = (!exact).then(|| plan.shared.wrapper(r, by_pc)).flatten();
+    let own = plan.kept.as_ref().and_then(|k| k.get(&r.pc));
+    let shared = (!exact)
+        .then(|| plan.shared.wrapper(r, by_pc, own))
+        .flatten();
     let (r, wrapper) = match shared {
         None => (r, None),
         Some((stub, None)) => return (check::module(stub), None),
@@ -3772,6 +3786,7 @@ pub fn module_tc_linked(
     let links = Links {
         dispatch: plan.dispatch_entry(r.pc).then_some(r.pc),
         foreign_entry: plan.foreign_entry(r.pc),
+        narrow: None,
         shared: wrapper.as_ref().map(|(_, n)| *n),
         reusable: &reusable,
         caller: (!counted).then_some(r),
@@ -3784,9 +3799,27 @@ pub fn module_tc_linked(
         carry_returns: &carry_returns,
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
+        returns_flags: plan.returns_flags.as_ref(),
     };
     let emit = |native| {
-        let mut ll = module_tc_inner(&regions, resolve, exact, native, &regions[1..], links);
+        let mut enter = plan.entries_of(r, wrapper.is_some());
+        let mut ll = loop {
+            let narrow = enter.as_ref().map(|enter| entries::Narrow {
+                pc: r.pc,
+                enter,
+                cases: Default::default(),
+            });
+            let links = Links {
+                narrow: narrow.as_ref(),
+                ..links
+            };
+            let ll = module_tc_inner(&regions, resolve, exact, native, &regions[1..], links);
+            let more = narrow.map(|n| n.missing(r, &ll)).unwrap_or_default();
+            match &mut enter {
+                Some(enter) if !more.is_empty() => enter.extend(more),
+                _ => break ll,
+            }
+        };
         if let Some((stub, _)) = &wrapper {
             ll += stub;
         }
@@ -3897,13 +3930,14 @@ fn module_tc_inner(
             &[],
             Links {
                 dead_returns: links.dead_returns,
+                returns_flags: links.returns_flags,
                 ..Links::default()
             },
         );
     }
     let mut links = links;
     let mut local = None;
-    let dead_returns = links.dead_returns;
+    let (dead_returns, returns_flags) = (links.dead_returns, links.returns_flags);
     let emit_local = |out: &mut String, decls: &mut Vec<String>, r: &Region, plan: &_| {
         let expanded = leaf::split_returns(r);
         emit_with(
@@ -3917,6 +3951,7 @@ fn module_tc_inner(
             Links {
                 loop_primary: Some(r.pc),
                 dead_returns,
+                returns_flags,
                 ..Links::default()
             },
         );
@@ -5418,6 +5453,7 @@ windows:"#,
         // the actual switch. Leave the full search to trampoline resumes.
         // Mixed scalar and SIMD paths similarly bypass XMM/GPR shuffles.
         let mut entries = r.entries.as_slice();
+        let narrow = links.narrow.filter(|n| n.pc == r.pc);
         let dispatch = if split_xmm || big_switch || x87_components.is_some() {
             let _ = writeln!(
                 entry,
@@ -5436,9 +5472,18 @@ windows:"#,
         } else {
             "entry"
         };
+        // With their places in the whole list.
+        let entries: Vec<(usize, u32, B)> = match narrow {
+            Some(n) => n.select(r, entries, out),
+            None => {
+                let first = r.entries.len() - entries.len();
+                let all = entries.iter().enumerate();
+                all.map(|(i, &(pc, b))| (first + i, pc, b)).collect()
+            }
+        };
         let cases: Vec<String> = entries
             .iter()
-            .map(|&(pc, b)| format!("i32 {}, label %b{b}", pc as i32))
+            .map(|&(_, pc, b)| format!("i32 {}, label %b{b}", pc as i32))
             .collect();
         let _ = write!(
             entry,
@@ -5453,11 +5498,11 @@ windows:"#,
             && !r.split
             && matches!(mode, EntryMode::Windows | EntryMode::Exact)
             && entries.len() >= 4
-            && entries[0] == (r.pc, 0)
+            && entries[0] == (0, r.pc, 0)
             && !leaves.iter().any(|l| l.pc == r.pc)
         {
             entry.push_str(", !prof !{!\"branch_weights\", i32 1");
-            for i in 0..entries.len() {
+            for &(i, ..) in &entries {
                 let weight = match links.shared {
                     Some(n) if i == 0 || i >= n => 128,
                     None if i == 0 => 2000,
@@ -5468,7 +5513,7 @@ windows:"#,
             entry.push('}');
         }
         entry.push('\n');
-        for &(_, b) in entries {
+        for &(_, _, b) in &entries {
             incoming
                 .entry(b as usize)
                 .or_default()
@@ -5737,6 +5782,10 @@ windows:"#,
             fast_call: calls.get(bi).copied().flatten(),
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
+            // A private register frame and a returned value are the caller's to interpret.
+            returns_flags: guarded_regs
+                || values.is_some()
+                || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
             guarded_return,
             scalar_saves,
             checked_self: checked_entry.is_some(),

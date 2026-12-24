@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// The analysis, shared with the jit crate (its tests are there: tests_facts.rs).
 #[path = "../../../win32/pe-interp/jit/src/facts.rs"]
 #[allow(dead_code, clippy::all)]
-mod facts;
+pub(super) mod facts;
 use std::fmt::Write;
 
 pub(super) fn on() -> bool {
@@ -111,7 +111,7 @@ const VARIANTS: [(&str, Options, Pointers); 11] = {
 };
 
 /// The variant whose flags facts are the rule (`FlagFacts`).
-const RULE: (&str, Options, Pointers) = (
+pub(super) const RULE: (&str, Options, Pointers) = (
     "strict+ptr",
     Options {
         mode: Mode::Strict,
@@ -126,7 +126,7 @@ const RULE: (&str, Options, Pointers) = (
 );
 
 #[derive(Clone, Copy, PartialEq)]
-enum Pointers {
+pub(super) enum Pointers {
     /// A callee reached through a pointer may read every flag it gets.
     Unknown,
     /// It is a function whose address is somewhere, with its facts, or it reads the direction
@@ -236,7 +236,7 @@ fn root_cols(facts: &Facts, pc: u32, why: Option<Why>) -> (String, String) {
 }
 
 /// What the analysis is told of a module besides its regions.
-struct Told<'b> {
+pub(super) struct Told<'b> {
     /// Functions whose address is somewhere in the image's bytes, and the exported ones.
     taken: HashSet<u32>,
     exported: HashSet<u32>,
@@ -255,7 +255,7 @@ struct Told<'b> {
 }
 
 impl<'b> Told<'b> {
-    fn new(
+    pub(super) fn new(
         ir: &Ir,
         part: &Partition,
         blocks: &'b HashMap<u32, Block>,
@@ -338,7 +338,12 @@ impl<'b> Told<'b> {
     }
 
     /// The facts, what a callee through a pointer does with the flags, and the rounds.
-    fn analyze(&self, ir: &Ir, opt: Options, pointers: Pointers) -> (Facts, [u32; 3], u32) {
+    pub(super) fn analyze(
+        &self,
+        ir: &Ir,
+        opt: Options,
+        pointers: Pointers,
+    ) -> (Facts, [u32; 3], u32) {
         let regions: Vec<&crate::ir::Region> = ir.regions.iter().collect();
         let said_at = |at: u32| self.said_at(at);
         match pointers {

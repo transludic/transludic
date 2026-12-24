@@ -31,14 +31,18 @@
 //! struct is a slot (ir::STATE_SIZE) in the guest's top 64 KiB (0xFFFF0000-, never user memory on
 //! Windows), copied from and back to the Context around each region.
 
+pub mod calls;
 mod chain;
 pub mod facts;
 pub mod front;
+pub mod helpers;
 pub mod ir;
 pub mod llvm;
 pub mod wasm;
 
 mod diffwin;
+#[cfg(test)]
+mod tests_calls;
 #[cfg(test)]
 mod tests_chain;
 #[cfg(test)]
@@ -63,6 +67,8 @@ mod tests_ext;
 mod tests_facts;
 #[cfg(test)]
 mod tests_flags;
+#[cfg(test)]
+mod tests_helpers;
 #[cfg(test)]
 mod tests_hwrev;
 #[cfg(test)]
@@ -118,6 +124,8 @@ mod tests_tcexec_gate;
 #[cfg(test)]
 mod tests_tcexec_guardedregs;
 #[cfg(test)]
+mod tests_tcexec_kept;
+#[cfg(test)]
 mod tests_tcexec_kinds;
 #[cfg(test)]
 mod tests_tcexec_ldmxcsr;
@@ -155,6 +163,8 @@ mod tests_tcexec_rebind;
 mod tests_tcexec_rep;
 #[cfg(test)]
 mod tests_tcexec_repflags;
+#[cfg(test)]
+mod tests_tcexec_returnflags;
 #[cfg(test)]
 mod tests_tcexec_simd;
 #[cfg(test)]

@@ -2238,7 +2238,8 @@ impl<'a> CodeGen<'a> {
             return None;
         };
         let o = *part.owner.get(&c)?;
-        if self.cold_target(o) {
+        // A profile can name a block that isn't an entry (kept.rs): dispatch's then.
+        if self.cold_target(o) || !self.is_entry(c) {
             return None;
         }
         let w = if part.split.contains_key(&o) || c != o {

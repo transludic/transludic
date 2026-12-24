@@ -20,6 +20,12 @@ pub struct Indirect<'a> {
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
     pub(super) signatures: HashMap<u32, abi::Signature>,
+    /// Function -> the pcs it can be entered at from outside (tc codegen/kept.rs); without
+    /// this list, or without the function in it, at each of its blocks.
+    pub kept: Option<HashMap<u32, BTreeSet<u32>>>,
+    /// The functions that leave the flags word in the CPU state at an ordinary return (tc
+    /// codegen/callflags.rs); None: every one does.
+    pub(super) returns_flags: Option<BTreeSet<u32>>,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {
@@ -157,6 +163,35 @@ fn object_callback(r: &Region) -> Option<usize> {
 }
 
 impl<'a> Indirect<'a> {
+    /// The kept entries of `r`, or None when it keeps them all. A body siblings share is
+    /// entered at each one's.
+    pub(super) fn entries_of(&self, r: &Region, shared: bool) -> Option<BTreeSet<u32>> {
+        let kept = self.kept.as_ref()?;
+        let mut out = kept.get(&r.pc)?.clone();
+        if shared {
+            for pc in self.shared.sharing(r.pc) {
+                out.extend(kept.get(&pc)?);
+            }
+        }
+        Some(out)
+    }
+
+    /// Only `marks` store the flags they return with: nothing reads any other's.
+    pub fn return_flags(&mut self, mut marks: BTreeSet<u32>) {
+        // One body for several entries does what any of them has to.
+        let shared = |owner| self.shared.sharing(owner);
+        let owners: Vec<u32> = self
+            .shared
+            .owners()
+            .filter(|&o| shared(o).any(|pc| marks.contains(&pc)))
+            .collect();
+        for o in owners {
+            marks.extend(shared(o));
+            marks.insert(o);
+        }
+        self.returns_flags = Some(marks);
+    }
+
     pub fn new(regions: &'a [Region], image: &[u8], available: impl Fn(u32) -> bool) -> Self {
         let mut plan = Self::default();
         let leaves: HashMap<_, _> = regions

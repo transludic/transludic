@@ -281,6 +281,43 @@ pub fn entry(ctx: &Context, pc: u32) -> Option<FuncFn> {
     accepts(ctx, pc).then_some(run as FuncFn)
 }
 
+// ---- Blocks tc kept no entry for (tc codegen/kept.rs).
+
+/// The code map's row for a translated block that isn't an entry of its function: tc proved
+/// that ordinary control flow never dispatches its address. One that arrives anyway (a frame
+/// unwound to it, an address the proof missed) runs here, from the x86 bytes, until it reaches
+/// an entry the translation kept or returns. `accepts` isn't asked: the block is code, tc
+/// translated it, and there is nothing else to run it.
+///
+/// Generated code names this function, so a runtime without the interpreter doesn't compile
+/// with a translation that needs it. There is one of it, and `is_dropped` knows it by address.
+#[cold]
+#[inline(never)]
+pub fn dropped(ctx: &mut Context, pc: u32) -> u32 {
+    // Not only a call of `run`: a function with a body of its own keeps an address of its own.
+    DROPPED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    run(ctx, pc)
+}
+
+/// How often a block without an entry was dispatched (`dropped`), in this process.
+static DROPPED_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+pub fn dropped_entries() -> u64 {
+    DROPPED_ENTRIES.load(Ordering::Relaxed)
+}
+
+/// Whether `pc` is a translated block without an entry.
+fn is_dropped(ctx: &Context, pc: u32) -> bool {
+    ctx.find_func_raw(pc)
+        .is_some_and(|f| f as usize == dropped as FuncFn as usize)
+}
+
+/// Whether the interpreter goes on at a jump's target `t` itself. The rest is dispatch's: a
+/// builtin, copied code, junk that should fail as unknown-addr.
+fn stays(ctx: &Context, t: u32) -> bool {
+    ctx.find_block(t).is_none() && (accepts(ctx, t) || is_dropped(ctx, t))
+}
+
 // ---- Functions dropped from the code map (THESEUS_INTERP_FORCE), to run real code here.
 
 struct Force {
@@ -365,7 +402,7 @@ pub(crate) fn forced(funcs: &[(u32, FuncFn)], addr: u32, f: FuncFn) -> bool {
 
 /// Called once per address the interpreter is entered at: the address and its region
 /// ("image": a module's code tc missed; "heap": code made at run time; "forced": dropped by
-/// THESEUS_INTERP_FORCE). winapi reports it (THESEUS_INTERP lines, the page's telemetry).
+/// THESEUS_INTERP_FORCE; "dropped": a translated block without an entry). winapi reports it (THESEUS_INTERP lines, the page's telemetry).
 pub type ReportFn = fn(u32, &'static str);
 static REPORT: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -430,7 +467,9 @@ fn note_entry(ctx: &Context, pc: u32) {
     {
         return;
     }
-    let region = if let Some(f) = ctx.find_func_raw(pc) {
+    let region = if is_dropped(ctx, pc) {
+        "dropped"
+    } else if let Some(f) = ctx.find_func_raw(pc) {
         if crate::cold::active() && crate::cold::is_cold(ctx.funcs, f) {
             "cold"
         } else {
@@ -794,8 +833,7 @@ fn count_may_be_zero(i: &Instruction) -> bool {
 /// What the translation has at `pc` (`EXIT_*`).
 fn exit_at(ctx: &Context, pc: u32) -> u8 {
     // Not lookup_func: its cache also holds the interpreter's own entries (dispatch_slow).
-    let known = ctx.find_func(pc).is_some() || ctx.find_block(pc).is_some();
-    if !known {
+    if !translated_at(ctx, pc) {
         EXIT_NONE
     } else if exit_ok(ctx, pc) {
         EXIT_OK
@@ -989,8 +1027,11 @@ impl Predecoded {
 }
 
 /// Whether a translated block or function starts at `pc` (the interpreter hands over there).
+/// A block without an entry has a row in the code map, but no translation to enter.
 pub fn translated_at(ctx: &Context, pc: u32) -> bool {
-    ctx.find_func(pc).is_some() || ctx.find_block(pc).is_some()
+    ctx.find_func(pc)
+        .is_some_and(|f| f as usize != dropped as FuncFn as usize)
+        || ctx.find_block(pc).is_some()
 }
 
 // ---- Running.
@@ -1105,9 +1146,12 @@ thread_local! {
     static BACK_EDGES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// A backward jump: every SPIN_EVERY-th one, a spin wait.
+/// A backward jump: every SPIN_EVERY-th one, a spin wait. And each one a safepoint, as a
+/// translated loop's head is (interrupt::loop_barrier): a thread that stops the others while
+/// they run in parallel waits for each of them to pass one.
 #[inline]
 fn back_edge() {
+    crate::interrupt::loop_barrier();
     BACK_EDGES.with(|c| {
         let n = c.get().wrapping_add(1);
         c.set(n);
@@ -1131,6 +1175,7 @@ pub fn resume(ctx: &mut Context, x: BlockExit) -> u32 {
 /// `n` backward jumps a JIT region took without coming back to `body` (it polls every so
 /// often): counted as `back_edge` counts them, with a spin wait for each SPIN_EVERY crossed.
 pub fn back_edges(n: u32) {
+    crate::interrupt::loop_barrier();
     BACK_EDGES.with(|c| {
         let old = c.get();
         let new = old.wrapping_add(n);
@@ -1166,7 +1211,7 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
     match x.flow {
         Flow::Next => Ok(x.next),
         Flow::Jump(t) => {
-            if ctx.find_block(t).is_some() || !accepts(ctx, t) {
+            if !stays(ctx, t) {
                 return Err(ctx.dispatch(t));
             }
             if t <= x.at {
@@ -1269,7 +1314,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                     // code, or junk that should fail as unknown-addr): dispatch takes it from
                     // here.
                     if d.stay.get() != Some(t) {
-                        if ctx.find_block(t).is_some() || !accepts(ctx, t) {
+                        if !stays(ctx, t) {
                             return ctx.dispatch(t);
                         }
                         // Kept only once a code range is registered: before that, `plausible`
@@ -1326,6 +1371,8 @@ mod tests_divide;
 mod tests_divide_sizes;
 #[cfg(test)]
 mod tests_dos_vif;
+#[cfg(test)]
+mod tests_dropped;
 #[cfg(test)]
 mod tests_epoch;
 #[cfg(test)]

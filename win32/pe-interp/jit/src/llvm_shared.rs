@@ -142,6 +142,7 @@ impl<'a> Groups<'a> {
         &self,
         r: &Region,
         by_pc: &HashMap<u32, &Region>,
+        kept: Option<&BTreeSet<u32>>,
     ) -> Option<(String, Option<&Region>)> {
         let &(source, owner) = self.members.get(&r.pc)?;
         if !std::ptr::eq(source, r) || !std::ptr::eq(*by_pc.get(&owner)?, self.members[&owner].0) {
@@ -157,7 +158,8 @@ impl<'a> Groups<'a> {
             "define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n  switch i32 %pc_in, label %noentry [",
             r.pc
         );
-        for &(pc, _) in &r.entries {
+        let listed = |pc: &u32| kept.is_none_or(|k| k.contains(pc));
+        for pc in r.entries.iter().map(|e| e.0).filter(listed) {
             let _ = write!(s, " i32 {pc}, label %shared");
         }
         let _ = writeln!(
@@ -174,5 +176,21 @@ shared:
             u64::from(EXIT_ENTRY) << 32
         );
         Some((s, self.bodies.get(&r.pc)))
+    }
+
+    /// The owners of shared bodies.
+    pub(super) fn owners(&self) -> impl Iterator<Item = u32> + '_ {
+        let of = |&(_, owner): &(&Region, u32)| owner;
+        self.members
+            .values()
+            .map(of)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+    }
+
+    /// The functions that enter the body owned by `owner`.
+    pub(super) fn sharing(&self, owner: u32) -> impl Iterator<Item = u32> + '_ {
+        let of = move |(&pc, &(_, o)): (&u32, &(&Region, u32))| (o == owner).then_some(pc);
+        self.members.iter().filter_map(of)
     }
 }

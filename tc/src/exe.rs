@@ -312,11 +312,13 @@ fn load_pe(
     let is_relocated = |at: u32| relocated.binary_search(&at).is_ok();
     let mut reloc_pointers = Vec::new();
     let mut reloc_entries = Vec::new();
+    let mut reloc_code = Vec::new();
     for &at in &relocated {
         let v = mem.read::<u32>(at);
         if !code.contains(&v) {
             continue;
         }
+        reloc_code.push((at, v));
         if !code.contains(&at) {
             // Stored in data (vtables, initializer and callback tables): an exact code address.
             reloc_entries.push(v);
@@ -353,6 +355,8 @@ fn load_pe(
     reloc_pointers.dedup();
     reloc_entries.sort();
     reloc_entries.dedup();
+    reloc_code.sort();
+    reloc_code.dedup();
 
     Ok(WindowsModule {
         imports,
@@ -365,6 +369,7 @@ fn load_pe(
         exports,
         reloc_pointers,
         reloc_entries,
+        reloc_code,
         export_names,
         export_ordinals,
         image_size: f.opt_header.SizeOfImage,
@@ -530,10 +535,12 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
     // same exclusions as for PE relocations, see load_pe).
     let mut reloc_pointers = Vec::new();
     let mut reloc_entries = Vec::new();
+    let mut reloc_code = Vec::new();
     for (at, v, _) in le.pointer_fixups(&bases) {
         if !in_code(v) {
             continue;
         }
+        reloc_code.push((at, v));
         if !in_code(at) {
             reloc_entries.push(v);
             continue;
@@ -556,6 +563,8 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
     reloc_pointers.dedup();
     reloc_entries.sort();
     reloc_entries.dedup();
+    reloc_code.sort();
+    reloc_code.dedup();
 
     let image_base = bases.iter().copied().min().unwrap_or(0);
     let image_end = (0..le.objects.len())
@@ -576,6 +585,7 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
         code_memory: code,
         reloc_pointers,
         reloc_entries,
+        reloc_code,
         image_size: image_end - image_base,
         flat_dos: true,
         initial_esp: stack_base.wrapping_add(le.stack.1),
