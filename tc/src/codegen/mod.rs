@@ -70,9 +70,13 @@ mod tests_tcir_cache;
 #[cfg(test)]
 mod tests_tcir_femms;
 #[cfg(test)]
+mod tests_tcir_frame;
+#[cfg(test)]
 mod tests_tcir_overlap;
 #[cfg(test)]
 mod tests_tcir_tables;
+#[cfg(test)]
+mod tests_waits;
 #[cfg(test)]
 mod tests_wordframe;
 #[cfg(test)]
@@ -85,6 +89,7 @@ mod tests_x87p;
 mod tests_x87pc;
 #[cfg(test)]
 mod tests_xadd;
+mod waits;
 mod x87cw;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
@@ -1362,7 +1367,20 @@ impl<'a> CodeGen<'a> {
         // the location of such data at link time.  We could do it by postprocessing the wasm
         // file, maybe.
 
+        // The largest frame of the module's functions, where its build measured them (IR mode
+        // for the web: build.rs sets TCIR_FRAME, tcir_build.rs wasm_frame); 0 otherwise. The
+        // init notes it, and the page bounds nested calls by the largest of the program's
+        // modules (winapi program.rs web_depth_limit; issue 3001). The finished wasm module
+        // carries it too, for build-wasm.sh's check of that module (web/wasm_frames.py).
+        self.line(
+            "const TCIR_FRAME: u32 = runtime::interrupt::frame_of(option_env!(\"TCIR_FRAME\"));",
+        );
+        self.line("#[cfg(target_family = \"wasm\")]");
+        self.line("#[used]");
+        self.line("#[unsafe(link_section = \"tcir.frame\")]");
+        self.line("static TCIR_FRAME_NOTE: [u8; 4] = TCIR_FRAME.to_le_bytes();");
         self.line("fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut runtime::Mappings) {");
+        self.line("runtime::interrupt::note_frame(TCIR_FRAME);");
         // Without TC_ATOMICS its lock-prefixed instructions are plain read-modify-writes: the
         // module says so, and winapi keeps its threads taking turns (issue 2186). With it the
         // module says that instead: guest threads run in parallel by default only when every
