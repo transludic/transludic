@@ -167,3 +167,104 @@ fn copy_patched_at_its_start_is_unknown() {
     assert_eq!(ctx.copied_code(dst), None);
     assert!(super::accepts(&ctx, dst));
 }
+
+// Functions that jump or call out of themselves: a copy goes elsewhere (issue 3146).
+
+/// Translations that must not run: they leave 1 in ebx, which none of the bytes does.
+fn wrong(ctx: &mut Context, _: u32) -> u32 {
+    ctx.cpu.regs.ebx = 1;
+    ctx.pop32()
+}
+fn wrong_too(ctx: &mut Context, pc: u32) -> u32 {
+    wrong(ctx, pc.wrapping_add(1))
+}
+/// `mov edx, 9; ret`, translated.
+fn nine(ctx: &mut Context, _: u32) -> u32 {
+    ctx.cpu.regs.edx = 9;
+    ctx.pop32()
+}
+
+/// Calls `dst` in a program with `funcs`, after `write`: what is in edx then.
+fn run_copy(dst: u32, funcs: &'static [(u32, FuncFn)], write: impl FnOnce(&mut Context)) -> u32 {
+    let mut ctx = mix_context(dst);
+    ctx.funcs = crate::CodeMap::made(funcs);
+    write(&mut ctx);
+    ctx.cpu.regs.ebx = 0;
+    run_code(&mut ctx);
+    assert_eq!(ctx.cpu.regs.ebx, 0, "{dst:#x}: the wrong code ran");
+    ctx.cpu.regs.edx
+}
+
+/// `jmp $ + 5 + disp`.
+fn jump(disp: u32) -> [u8; 5] {
+    let [a, b, c, d] = disp.to_le_bytes();
+    [0xe9, a, b, c, d]
+}
+
+/// A jump the program wrote that differs from a thunk only in the fourth byte, and a copy of
+/// the thunk itself: each goes where its own bytes say.
+#[test]
+fn a_written_jump_is_no_thunk() {
+    let _serial = serial();
+    static THUNK: &[(u32, FuncFn)] = &[(MIX_AT, wrong)];
+    for (dst, disp) in [(0x43000u32, 0x1_2010), (0x44000, 0x2010)] {
+        let to = dst + 5 + disp;
+        // Executable memory, as VirtualAlloc gives it.
+        super::add_code_range(dst, dst + 5, false);
+        super::add_code_range(to, to + 6, false);
+        let edx = run_copy(dst, THUNK, |ctx| {
+            ctx.memory[MIX_AT..][..MIX.len()].fill(0xcc);
+            ctx.memory[MIX_AT..][..5].copy_from_slice(&jump(0x2010));
+            ctx.memory[dst..][..5].copy_from_slice(&jump(disp));
+            ctx.memory[to..][..6].copy_from_slice(&FIVE[..6]);
+        });
+        assert_eq!(edx, 5, "{dst:#x}");
+    }
+}
+
+/// Two functions copied together, the second patched: the first calls the patched one.
+#[test]
+fn a_copied_caller_calls_the_copied_callee() {
+    let _serial = serial();
+    // call the next function; ret. Then `mov edx, 9; ret`.
+    const PAIR: [u8; 12] = [0xe8, 1, 0, 0, 0, 0xc3, 0xba, 9, 0, 0, 0, 0xc3];
+    static FUNCS: &[(u32, FuncFn)] = &[
+        (MIX_AT, wrong_too),
+        (MIX_AT + 5, wrong_too),
+        (MIX_AT + 6, nine),
+    ];
+    for (dst, v) in [(0x45000u32, 5u8), (0x45100, 9)] {
+        let edx = run_copy(dst, FUNCS, |ctx| {
+            ctx.memory[MIX_AT..][..MIX.len()].fill(0xcc);
+            ctx.memory[MIX_AT..][..12].copy_from_slice(&PAIR);
+            ctx.memory[dst..][..12].copy_from_slice(&PAIR);
+            ctx.memory[dst + 7] = v;
+        });
+        assert_eq!(edx, u32::from(v), "{dst:#x}");
+    }
+}
+
+/// A hook's trampoline: the first instruction of the function it hooked, then a jump back
+/// behind it. It is no copy of a function that has only that instruction and runs on into its
+/// neighbour.
+#[test]
+fn a_hook_trampoline_goes_back_to_its_function() {
+    let _serial = serial();
+    const HOOKED: u32 = MIX_AT + 0x20;
+    static FUNCS: &[(u32, FuncFn)] = &[(MIX_AT, wrong), (MIX_AT + 5, wrong_too), (HOOKED, wrong)];
+    let dst = 0x46000;
+    super::add_code_range(dst, dst + 10, false);
+    super::add_code_range(HOOKED, HOOKED + 7, true);
+    let edx = run_copy(dst, FUNCS, |ctx| {
+        ctx.memory[MIX_AT..][..0x40].fill(0xcc);
+        // mov edx, 4 / ret
+        ctx.memory[MIX_AT..][..6].copy_from_slice(&[0xba, 4, 0, 0, 0, 0xc3]);
+        // mov edx, 4 (hooked: a jump is there now); inc edx; ret
+        ctx.memory[HOOKED..][..5].copy_from_slice(&jump(0x1000));
+        ctx.memory[HOOKED + 5..][..2].copy_from_slice(&[0x42, 0xc3]);
+        ctx.memory[dst..][..5].copy_from_slice(&[0xba, 4, 0, 0, 0]);
+        let back = jump((HOOKED + 5).wrapping_sub(dst + 10));
+        ctx.memory[dst + 5..][..5].copy_from_slice(&back);
+    });
+    assert_eq!(edx, 5);
+}

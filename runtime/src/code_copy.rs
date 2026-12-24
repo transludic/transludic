@@ -7,8 +7,13 @@
 //! own memcpy): the function table is searched for the one function whose bytes are at the
 //! target, the match is recorded, and dispatch runs that function in place of the copy.
 //!
-//! That is only right while the copy is byte-identical to its original: position-independent
-//! code with no patched-in constants. So every dispatch into a recorded copy compares the two
+//! That is only right for position-independent code: a function that jumps or calls out of itself
+//! by a relative address goes elsewhere from the copy than the original does (a jump thunk, or a
+//! function copied together with one it calls, which the program then patches). Such a function is
+//! no copy's original (`Context::own_len`), and the interpreter runs the bytes at the copy.
+//!
+//! It is also only right while the copy is byte-identical to its original, with no patched-in
+//! constants. So every dispatch into a recorded copy compares the two
 //! again. A copy the program changed (Galaxy's non-MMX mixer gets its tables' addresses written
 //! into about 70 places, the first 0x102 bytes in) is run by the interpreter instead: its range
 //! becomes interpretable code, and the interpreter decodes the bytes actually there.
@@ -84,15 +89,65 @@ fn runs_of(funcs: CodeMap<FuncFn>) -> Box<[(u32, u32)]> {
 
 /// The bytes of a function's range that are its code: without the padding after it (int3, nop
 /// or zero bytes up to the next function), which a program copying the function leaves behind.
-/// (This can drop a last instruction's final bytes, like the 0 that ends `ret 4`: those few
-/// are then not compared.)
+/// Up to four zero bytes stay: they can be the last instruction's (`ret 4`, or a jump of less
+/// than 64 KiB).
 fn code_of(range: &[u8]) -> &[u8] {
     let pad = |b: &u8| matches!(*b, 0xcc | 0x90 | 0);
-    let n = range
-        .iter()
-        .rposition(|b| !pad(b))
-        .map_or(0, |last| last + 1);
-    &range[..n]
+    let Some(last) = range.iter().rposition(|b| !pad(b)) else {
+        return &[];
+    };
+    let zeros = range[last + 1..].iter().take(4).take_while(|b| **b == 0);
+    &range[..last + 1 + zeros.count()]
+}
+
+/// How many bytes the function in `range` runs, if it does the same wherever they are: no
+/// relative jump or call leaves them, control doesn't run past their end, and nothing reads the
+/// address it runs at (a call of the next instruction, an operand relative to rip). `blocks`: the
+/// offsets its translated blocks start at, in order. The code is decoded from those, so that a
+/// jump table between them isn't taken for code. `bits`: the code's bitness.
+#[cfg(feature = "interp")]
+fn own_code(range: &[u8], blocks: &[u32], bits: u32) -> Option<u32> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    let (mut end, mut far) = (0, 0);
+    for (k, &block) in blocks.iter().enumerate() {
+        let stop = blocks.get(k + 1).map_or(u64::MAX, |b| u64::from(*b));
+        let mut at = u64::from(block);
+        while at < stop {
+            // (By offset: a jump to before the function wraps, to far past its end.)
+            let code = range.get(at as usize..)?;
+            let i = Decoder::with_ip(bits, code, at, DecoderOptions::NONE).decode();
+            if i.is_invalid() || i.is_ip_rel_memory_operand() {
+                return None;
+            }
+            let next = at + i.len() as u64;
+            end = end.max(next);
+            let near = i.near_branch_target();
+            match i.flow_control() {
+                FlowControl::Next | FlowControl::IndirectCall | FlowControl::Exception => {}
+                // int3 is the padding after a call that doesn't return.
+                FlowControl::Interrupt if i.code() != iced_x86::Code::Int3 => {}
+                FlowControl::Interrupt | FlowControl::Return | FlowControl::IndirectBranch => break,
+                // A jump to an address with its segment: the same from anywhere.
+                FlowControl::UnconditionalBranch if i.is_jmp_far() => break,
+                FlowControl::Call if i.is_call_far() => {}
+                FlowControl::UnconditionalBranch => {
+                    far = far.max(near);
+                    break;
+                }
+                FlowControl::ConditionalBranch => far = far.max(near),
+                FlowControl::Call if near != next => far = far.max(near),
+                FlowControl::Call | FlowControl::XbeginXabortXend => return None,
+            }
+            at = next;
+        }
+    }
+    (far < end).then_some(end as u32)
+}
+
+/// Without the interpreter there is no decoder, and nothing to run another function's copy.
+#[cfg(not(feature = "interp"))]
+fn own_code(_: &[u8], _: &[u32], _: u32) -> Option<u32> {
+    None
 }
 
 /// What the search makes of the bytes at an address.
@@ -104,7 +159,8 @@ enum Found {
         len: u32,
     },
     /// It begins like the function of `len` bytes at `src`, alone or among identical ones, but
-    /// isn't known to be its copy: a changed copy, or one of several functions.
+    /// can't be run as it: a changed copy, one of several functions, or a copy of one that does
+    /// something else where it was copied to (`own_code`).
     Like {
         src: u32,
         len: u32,
@@ -132,9 +188,27 @@ impl Context {
         self.funcs.on_page(addr)
     }
 
+    /// `own_code` of the function whose range is [start, end). Decoded each time a whole copy is
+    /// found: that is rare, and costs little beside the search.
+    fn own_len(&self, start: u32, end: u32) -> Option<u32> {
+        let rows = self.funcs.iter().map(|(a, _)| a);
+        let blocks: Vec<u32> = rows
+            .skip_while(|a| *a < start)
+            .take_while(|a| *a < end)
+            .map(|a| a - start)
+            .collect();
+        let bits = match (self.cpu.long_mode(), self.cpu.real_mode) {
+            (true, _) => 64,
+            (_, true) => 16,
+            _ => 32,
+        };
+        own_code(self.code_at(start, end - start), &blocks, bits)
+    }
+
     /// The function whose code is at `pc`: every run of the table is compared with the bytes
     /// there. A copy must match a function whole, and no other function may begin with as many
     /// of the bytes at `pc` (a longer function that begins like a shorter one, or two alike).
+    /// And it must do the same at `pc` as where it is (`own_code`).
     fn search(&self, pc: u32) -> Found {
         let cached = RUNS.get_or_init(|| Runs {
             table: self.funcs.id(),
@@ -151,9 +225,9 @@ impl Context {
         let Some(&first) = self.code_at(pc, 1).first() else {
             return Found::Nothing;
         };
-        // The longest common beginning: its length, the function, whether that is all of the
-        // function, and how many functions share it.
-        let mut best = (0usize, 0u32, 0u32, false);
+        // The longest common beginning: its length, the function, the end of its range, whether
+        // that is all of the function, and how many functions share it.
+        let mut best = (0usize, (0u32, 0u32), 0u32, false);
         let mut ties = 0;
         for &(start, end) in runs.iter() {
             let range = self.code_at(start, end - start);
@@ -167,19 +241,26 @@ impl Context {
             let here = self.code_at(pc, code.len() as u32);
             let same = code.iter().zip(here).take_while(|(a, b)| a == b).count();
             if same > best.0 {
-                best = (same, start, code.len() as u32, same == code.len());
+                best = (same, (start, end), code.len() as u32, same == code.len());
                 ties = 1;
             } else if same == best.0 {
                 ties += 1;
                 // Of two that match as far, the whole one is named.
                 if same == code.len() && !best.3 {
-                    best = (same, start, code.len() as u32, true);
+                    best = (same, (start, end), code.len() as u32, true);
                 }
             }
         }
-        let (same, src, len, whole) = best;
+        let (same, (src, end), len, whole) = best;
         match (whole, ties) {
-            (true, 1) => Found::Copy { src, len },
+            (true, 1) => match self.own_len(src, end) {
+                // (Its last instruction may end in bytes that `code_of` took for padding.)
+                Some(own) if self.code_at(src, own) == self.code_at(pc, own) => Found::Copy {
+                    src,
+                    len: len.max(own),
+                },
+                _ => Found::Like { src, len },
+            },
             (true, _) => Found::Like { src, len },
             (false, 1) if same >= PROBE => Found::Like { src, len },
             _ => Found::Nothing,
@@ -230,8 +311,8 @@ impl Context {
             }
             Found::Like { src, len } => {
                 log::warn!(
-                    "the code at {pc:#x} begins like {src:#x} ({len} bytes) but is not its \
-                     copy alone: interpreting it"
+                    "the code at {pc:#x} is like {src:#x} ({len} bytes) but can't be run as it: \
+                     interpreting it"
                 );
                 crate::interp::add_code_range(pc, pc.saturating_add(len), false);
                 len
@@ -268,7 +349,7 @@ mod tests {
     }
 
     /// LONG: 40 bytes in two blocks. SHORT: `mov eax, 7; ret`. TWIN1 and TWIN2: the same 20
-    /// bytes. STEM: 8 bytes that LONG also begins with.
+    /// bytes. STEM: 8 bytes that LONG also begins with. int3 after each.
     const LONG: u32 = 0x2000;
     const SHORT: u32 = 0x2040;
     const TWIN1: u32 = 0x2060;
@@ -284,8 +365,10 @@ mod tests {
     ];
 
     fn long() -> Vec<u8> {
-        // No 0, 0x90 or 0xcc at the end: none of it is padding.
-        (0..40).map(|i| 0x40 + i as u8).collect()
+        // inc, dec, push and pop of the registers, then ret.
+        let mut code: Vec<u8> = (0..40).map(|i| 0x40 + i % 32).collect();
+        code[39] = 0xc3;
+        code
     }
     const SHORT_CODE: [u8; 6] = [0xb8, 7, 0, 0, 0, 0xc3];
 
@@ -296,6 +379,7 @@ mod tests {
         memory[LONG + 40..][..24].fill(0xcc);
         memory[SHORT..][..6].copy_from_slice(&SHORT_CODE);
         memory[SHORT + 6..][..26].fill(0x90);
+        memory[TWIN1..][..0x80].fill(0xcc);
         for twin in [TWIN1, TWIN2] {
             for i in 0..20 {
                 memory[twin + i] = 0x20 + i as u8;
@@ -331,9 +415,99 @@ mod tests {
             [(0x1ff0, 0x2000), (0x5000, 0x6000), (u32::MAX - 3, u32::MAX)]
         );
         assert_eq!(code_of(&[0xb8, 0, 0, 0, 0, 0xc3, 0xcc, 0x90, 0]).len(), 6);
-        assert_eq!(code_of(&[0xc2, 4, 0, 0xcc]), [0xc2, 4]);
+        // Zero bytes can be the last instruction's: up to four stay.
+        assert_eq!(code_of(&[0xc2, 4, 0, 0xcc]), [0xc2, 4, 0]);
+        assert_eq!(code_of(&[0xe9, 0x10, 0x20, 0, 0, 0x90, 0]).len(), 5);
+        assert_eq!(code_of(&[0xc3, 0, 0, 0, 0, 0, 0]).len(), 5);
         assert!(code_of(&[0, 0x90, 0xcc]).is_empty());
         assert!(code_of(&[]).is_empty());
+    }
+
+    /// The functions that do the same wherever their bytes are, and the length of their code.
+    #[cfg(feature = "interp")]
+    #[test]
+    fn functions_that_stay_inside() {
+        let cases: &[(&[u8], &[u32], Option<u32>)] = &[
+            // mov eax, 7; ret. Then with padding, and `ret 4`.
+            (&SHORT_CODE, &[0], Some(6)),
+            (&[0xc3, 0xcc, 0, 0], &[0], Some(1)),
+            (&[0xc2, 4, 0, 0xcc], &[0], Some(3)),
+            // A loop: dec ecx; jnz to the dec; ret.
+            (&[0x49, 0x75, 0xfd, 0xc3], &[0, 3], Some(4)),
+            // The target is the first byte past the end, and the last byte.
+            (&[0x74, 1, 0xc3, 0xcc], &[0, 2], None),
+            (&[0x74, 1, 0x40, 0xc3], &[0, 2], Some(4)),
+            // jmp to before the function, and to past it: a thunk.
+            (&[0xeb, 0xf0, 0xcc], &[0], None),
+            (&[0xe9, 0x10, 0x20, 0, 0, 0xcc], &[0], None),
+            // A call out of it; one through a pointer; one of itself.
+            (&[0xe8, 1, 0, 0, 0, 0xc3], &[0, 5], None),
+            (&[0xff, 0x15, 0, 0x40, 0, 0, 0xc3], &[0, 6], Some(7)),
+            (
+                &[0x48, 0xe8, 0xfa, 0xff, 0xff, 0xff, 0xc3],
+                &[0, 6],
+                Some(7),
+            ),
+            // call the next instruction; pop eax: it reads its own address.
+            (&[0xe8, 0, 0, 0, 0, 0x58, 0xc3], &[0, 5], None),
+            // It runs on into the function after it.
+            (&[0xba, 9, 0, 0, 0], &[0], None),
+            // jmp [eax*4 + table], the table (a jump out, were it code), then a block.
+            (
+                &[0xff, 0x24, 0x85, 7, 0, 0x40, 0, 0xe9, 0xb, 0x40, 0, 0xc3],
+                &[0, 11],
+                Some(12),
+            ),
+        ];
+        for (range, blocks, want) in cases {
+            assert_eq!(own_code(range, blocks, 32), *want, "{range:02x?}");
+        }
+        // 64-bit code: mov eax, [rip]; ret.
+        assert_eq!(own_code(&[0x8b, 5, 0, 0, 0, 0, 0xc3], &[0], 64), None);
+        assert_eq!(own_code(&[0x48, 0x89, 0xc8, 0xc3], &[0], 64), Some(4));
+    }
+
+    /// Review R1 (issue 3146): a jump that begins like a thunk is not its copy, and a copy of
+    /// the thunk itself jumps elsewhere than the thunk. A last byte that looks like padding is
+    /// compared too.
+    #[cfg(feature = "interp")]
+    #[test]
+    fn a_jump_is_no_copy_of_a_thunk() {
+        const THUNK: u32 = 0x4000;
+        const BACK: u32 = 0x4010;
+        static JUMPS: &[(u32, FuncFn)] = &[(THUNK, f), (BACK, g), (BACK + 1, g)];
+        let mut ctx = context();
+        ctx.funcs = CodeMap::made(JUMPS);
+        ctx.memory[THUNK..][..0x1000].fill(0xcc);
+        ctx.memory[THUNK..][..5].copy_from_slice(&[0xe9, 0x10, 0x20, 0, 0]);
+        // ret, 109 nops, and a jump back to the ret, 0x90 (-112) from its end.
+        ctx.memory[BACK] = 0xc3;
+        ctx.memory[BACK + 1..][..109].fill(0x90);
+        ctx.memory[BACK + 110..][..2].copy_from_slice(&[0xeb, 0x90]);
+        let at = 0xb_0000u32;
+        ctx.memory[at..][..5].copy_from_slice(&[0xe9, 0x10, 0x20, 0x3b, 0]);
+        assert_eq!(ctx.search(at), Found::Nothing);
+        ctx.memory[at..][..5].copy_from_slice(&[0xe9, 0x10, 0x20, 0, 0]);
+        assert_eq!(ctx.search(at), Found::Like { src: THUNK, len: 5 });
+        assert_eq!(ctx.copied_code(at), None);
+
+        let back = ctx.memory[BACK..][..112].to_vec();
+        ctx.memory[at..][..112].copy_from_slice(&back);
+        assert_eq!(
+            ctx.search(at),
+            Found::Copy {
+                src: BACK,
+                len: 112
+            }
+        );
+        ctx.memory[at + 111] = 0x91;
+        assert_eq!(
+            ctx.search(at),
+            Found::Like {
+                src: BACK,
+                len: 111
+            }
+        );
     }
 
     /// LONG with its second block dropped (no entry): still one function of 40 bytes, and a
