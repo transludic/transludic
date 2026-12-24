@@ -282,6 +282,7 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ("tcir_ldmxcsr", t::tcir_ldmxcsr as *const () as usize),
         ("tcir_maskmov", t::tcir_maskmov as *const () as usize),
         ("tcir_left", t::tcir_left as *const () as usize),
+        ("tcir_call", t::tcir_call as *const () as usize),
         ("tcir_jump", t::tcir_jump as *const () as usize),
         ("tcir_leave", t::tcir_leave as *const () as usize),
         ("tcir_bcd", runtime::tcir_bcd as *const () as usize),
@@ -299,8 +300,9 @@ struct Code {
 #[derive(Clone, Copy, PartialEq)]
 enum How {
     Enter,
+    /// The caller's flags stay.
+    Flags,
     Leaf,
-    Dispatch,
 }
 
 struct Loaded {
@@ -313,16 +315,12 @@ static LOADED: OnceLock<Loaded> = OnceLock::new();
 
 /// Every function's `f_X`: what its wrapper in generated.rs does.
 fn call(ctx: &mut Context, entry: u32) -> u32 {
-    use runtime::tcir::{TFn, call_leaf, enter, enter_dispatch};
+    use runtime::tcir::{TFn, call_leaf, enter, enter_with_flags};
     let code = LOADED.get().unwrap().owner[&entry];
     // Not in FUNCS either: dispatch gives it to the interpreter.
     let Some(c) = code else {
         return ctx.dispatch(entry);
     };
-    if c.how == How::Dispatch {
-        type G = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u32;
-        return unsafe { enter_dispatch(ctx, entry, std::mem::transmute::<usize, G>(c.at)) };
-    }
     let t = unsafe { std::mem::transmute::<usize, TFn>(c.at) };
     if c.how == How::Leaf {
         return call_leaf(ctx, entry, c.of, t);
@@ -331,7 +329,10 @@ fn call(ctx: &mut Context, entry: u32) -> u32 {
         return entry;
     }
     ctx.depth += 1;
-    let r = enter(ctx, entry, c.of, t);
+    let r = match c.how {
+        How::Flags => enter_with_flags(ctx, entry, c.of, t),
+        _ => enter(ctx, entry, c.of, t),
+    };
     ctx.depth -= 1;
     r
 }
@@ -542,20 +543,16 @@ fn load(out: &Path) -> &'static Loaded {
         };
         let how = if l.contains("tcir::call_leaf(") {
             How::Leaf
-        } else if l.contains("tcir::enter_dispatch(") {
-            How::Dispatch
         } else if l.contains("tcir::enter(") {
             How::Enter
+        } else if l.contains("tcir::enter_with_flags(") {
+            How::Flags
         } else {
             continue;
         };
         let (entry, args) = (hex(at), l.split("(ctx, entry, ").nth(1).unwrap());
-        let (of, name) = if how == How::Dispatch {
-            (entry, args)
-        } else {
-            let (of, name) = args.split_once(", ").unwrap();
-            (hex(&of[2..]), name)
-        };
+        let (of, name) = args.split_once(", ").unwrap();
+        let of = hex(&of[2..]);
         let name = &name[..name.find(')').unwrap()];
         let at = symbol(name);
         assert!(at != 0, "no {name}");
@@ -617,7 +614,10 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
     let mut bad = Vec::new();
     for (c, at) in p.cases.iter().zip(&p.at) {
         let mut wrong = false;
-        for k in 0..RUNS {
+        // And at the bound of the call depth, where every call is refused and the trampoline
+        // makes it.
+        let depths = [0, runtime::max_depth() - 1];
+        for (k, depth) in (0..RUNS).flat_map(|k| depths.map(|d| (k, d))) {
             let mut mem = vec![0; SIZE];
             mem[IMAGE as usize..][..p.image.len()].copy_from_slice(&p.image);
             let s = start(&mut mem, k, 0);
@@ -629,11 +629,12 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
             ctx.cpu.fpu.control = s.cw;
             // The runtime's trampoline (Context::enter_func), up to the return to DONE.
             let mut pc = at[0];
+            ctx.depth = depth;
             while pc != DONE {
                 ctx.unwinding = false;
                 pc = ctx.dispatch(pc);
             }
-            assert_eq!(ctx.depth, 0, "{}, run {k}: call depth", c.name);
+            assert_eq!(ctx.depth, depth, "{}, run {k}: call depth", c.name);
             // fs:[0] is address 0.
             let windows = (DATA..DATA + DATA_LEN)
                 .chain(0..4)
@@ -643,7 +644,7 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
                 differences(&regs(ctx), bytes, &cpu, &mem, STACK_LO..STACK_END, c.flags)
             };
             let mut d = differ(&ctx);
-            if c.known_wrong.is_some() && !d.is_empty() {
+            if c.known_wrong.is_some() && depth == 0 && !d.is_empty() {
                 wrong = true;
                 ctx.cpu.regs.eax = cpu.gpr[0];
                 let result = RESULT as usize..RESULT as usize + 4;
@@ -651,7 +652,11 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
                 d = differ(&ctx);
             }
             if !d.is_empty() {
-                bad.push(format!("{}, run {k}: {}", c.name, d.join("; ")));
+                bad.push(format!(
+                    "{}, run {k} at depth {depth}: {}",
+                    c.name,
+                    d.join("; ")
+                ));
             }
         }
         if let Some(why) = c.known_wrong.filter(|_| !wrong) {

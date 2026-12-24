@@ -84,6 +84,7 @@ pub const ROWS: &[Row] = &[
     guest("jit_fallback"),
     guest("jit_poll"),
     pure("tcir_bcd"),
+    guest("tcir_call"),
     guest("tcir_call_nested"),
     guest("tcir_call_skipped"),
     pure("tcir_cmpxchg"),
@@ -91,6 +92,8 @@ pub const ROWS: &[Row] = &[
     guest("tcir_dispatch"),
     // The handler of a divide error is the guest's.
     guest("tcir_divide_error"),
+    // An INT and an interrupt served run the program's handlers.
+    guest("tcir_dos"),
     pure("tcir_f2xm1"),
     // It dispatches a jump out of the function, or interprets on.
     guest("tcir_finish"),

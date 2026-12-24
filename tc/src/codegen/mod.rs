@@ -234,11 +234,6 @@ impl std::str::FromStr for Target {
     }
 }
 
-/// tc --register-calls: on x86-64 and wasm a direct call between lowered functions passes the guest's
-/// registers in host registers (jit llvm_body.rs). Else every call has them in the CPU state.
-pub static REGISTER_CALLS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// The target tc was given (`target` reads it).
 pub static TARGET: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
 
@@ -1987,11 +1982,7 @@ regs.esp = {stack_pointer:#x};
                     let line = looplist::line(f, &part, blocks, &loops, &r);
                     ir.loops.push_str(&line);
                 }
-                // Only the full module tells us whether an indirect wrapper
-                // must also serve direct LLVM callers.
-                if !crate::llvm::Indirect::dispatch_candidate(&r) {
-                    self.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
-                }
+                self.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
                 ir.regions.push(r);
                 // Under their own key, not the last Rust function's (issue 2435).
                 *self.struct_stats.entry("ir").or_default() += 1;

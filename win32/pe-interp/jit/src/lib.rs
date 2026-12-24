@@ -189,6 +189,10 @@ mod tests_tcexec_patch_flags;
 #[cfg(test)]
 mod tests_tcexec_plainfp;
 #[cfg(test)]
+mod tests_tcexec_predicted;
+#[cfg(test)]
+mod tests_tcexec_handflags;
+#[cfg(test)]
 mod tests_tcexec_products;
 #[cfg(test)]
 mod tests_tcexec_ranges;

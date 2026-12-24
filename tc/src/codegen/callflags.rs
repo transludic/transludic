@@ -41,6 +41,8 @@ pub(super) struct Marks {
     pub returned: BTreeSet<u32>,
     /// They read the arithmetic flags they are entered with, or hand them on.
     pub read: BTreeSet<u32>,
+    /// They have an instruction that writes the direction flag.
+    pub direction: BTreeSet<u32>,
     pub bodies: crate::llvm::BodyFacts,
 }
 
@@ -115,8 +117,9 @@ pub(super) fn marks(
             facts.funcs.keys().copied().collect(),
         ),
     };
-    let direction = direction_writers(part, blocks);
-    returned.extend(direction.iter().filter(|pc| lowered(pc)));
+    let mut direction = direction_writers(part, blocks);
+    direction.retain(lowered);
+    returned.extend(&direction);
     // Reuse the module analysis. Only a known frame can take an exceptional
     // continuation locally. Everything else unwinds to the trampoline.
     let mut bodies = crate::llvm::BodyFacts::default();
@@ -157,6 +160,7 @@ pub(super) fn marks(
     Ok(Marks {
         returned,
         read,
+        direction,
         bodies,
     })
 }

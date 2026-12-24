@@ -85,11 +85,11 @@ const WRAPPERS: [FuncFn; SLOTS] = [
     wrapper::<7>,
 ];
 
-type Blocks = Vec<(u32, Vec<Instruction>)>;
+pub(crate) type Blocks = Vec<(u32, Vec<Instruction>)>;
 
 /// The function's blocks as tc's partition gives them: one starts at the entry, at each
 /// branch target inside it and after each branch, call and ret.
-fn blocks_of(code: &[u8], at: u32) -> Blocks {
+pub(crate) fn blocks_of(code: &[u8], at: u32) -> Blocks {
     let mut all = Vec::new();
     let mut d = Decoder::with_ip(32, code, at as u64, DecoderOptions::NONE);
     while d.can_decode() {
@@ -124,7 +124,7 @@ fn blocks_of(code: &[u8], at: u32) -> Blocks {
 /// The function at `at` lowered whole (no `cuts`), or as chunks of `cuts` blocks each and one
 /// of the rest, as tc lowers a split function's (tc codegen/tcir.rs chunk_siblings): each
 /// region with its blocks' addresses.
-fn lower(at: u32, blocks: &Blocks, cuts: &[usize]) -> Vec<(ir::Region, Vec<u32>)> {
+pub(crate) fn lower(at: u32, blocks: &Blocks, cuts: &[usize]) -> Vec<(ir::Region, Vec<u32>)> {
     let mut chunks = Vec::new();
     let mut rest = &blocks[..];
     for &n in cuts {
