@@ -153,7 +153,8 @@ FLAG_VARIANTS = (
         "the rule",
         "strict frame; a callee reached through a pointer is a function whose address is in the image (or "
         "exported), with its own facts, and any other reads the direction flag only (a Windows function, a "
-        "function that wasn't lowered, another image's)",
+        "function that wasn't lowered, another image's); a jump through a pointer with esp at the entry esp (a "
+        "virtual thunk's `jmp [eax+0x30]`) goes to such a callee as a call does",
     ),
     ("strict", "pointer callees unknown", "a callee reached through a pointer may read every flag it gets"),
     (
@@ -162,10 +163,9 @@ FLAG_VARIANTS = (
         "as the rule (private frame), and the flags a divide error's handler is shown don't count",
     ),
     (
-        "strict+ptr+tail",
-        "the rule, pointer tail jumps as calls",
-        "as the rule, and a jump through a pointer with esp at the entry esp (a virtual thunk's `jmp [eax+0x30]`) "
-        "goes to a callee as a call through a pointer does; in the rule it reads every flag",
+        "strict+ptr-tail",
+        "the rule, pointer jumps read all",
+        "as the rule, but every jump through a pointer reads every flag",
     ),
 )
 TWIN = {RULE: "private+ptr", "strict": "private"}

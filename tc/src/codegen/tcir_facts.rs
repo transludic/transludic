@@ -57,8 +57,9 @@ pub(super) fn on() -> bool {
 /// Strict and private frame; with a divide error's path taken as a side exit; with a jump
 /// table's arm for an address not in it taken as an indirect jump; with every callee taken to
 /// keep ebx, esi, edi and ebp (the function's own body); with a divide error's context not
-/// counted as a view of the flags; with a jump through a pointer at the entry esp taken as a
-/// tail call to a callee reached through a pointer.
+/// counted as a view of the flags; with a jump through a pointer at the entry esp taken to
+/// read every flag, not as the tail call to a callee reached through a pointer that the rule
+/// takes it for.
 const VARIANTS: [(&str, Options, Pointers); 11] = {
     const fn opt(mode: Mode, div_side: bool, table_side: bool, callee_keeps: bool) -> Options {
         Options {
@@ -89,12 +90,19 @@ const VARIANTS: [(&str, Options, Pointers); 11] = {
         ("strict+own", opt(S, false, true, true), Unknown),
         ("private+own", opt(P, false, true, true), Unknown),
         RULE,
-        ("private+ptr", opt(P, false, true, false), Closed),
-        ("private+ptr-fault", quiet(P), Closed),
+        ("private+ptr", Options { mode: P, ..RULE.1 }, Closed),
         (
-            "strict+ptr+tail",
+            "private+ptr-fault",
             Options {
                 pointer_tails: true,
+                ..quiet(P)
+            },
+            Closed,
+        ),
+        (
+            "strict+ptr-tail",
+            Options {
+                pointer_tails: false,
                 ..RULE.1
             },
             Closed,
@@ -112,7 +120,7 @@ const RULE: (&str, Options, Pointers) = (
         callee_keeps: false,
         pointer: facts::POINTER_UNKNOWN,
         fault_flags: true,
-        pointer_tails: false,
+        pointer_tails: true,
     },
     Pointers::Closed,
 );
@@ -370,6 +378,9 @@ impl<'b> Told<'b> {
 ///   or exported, with its own facts; any other (a Windows function, a function that wasn't
 ///   lowered, another image's, code found at run time) reads the direction flag only and
 ///   returns no arithmetic flag;
+/// - a jump through a pointer where esp is shown to be the entry esp is a tail call to such a
+///   callee (a virtual thunk's `jmp [eax+0x30]`); any other jump through a pointer reads
+///   everything (`longjmp`'s);
 /// - a Windows function reads and returns what `said` says;
 /// - a breakpoint's context (`int3`) is no reader of flags; a divide error's is, and so is
 ///   every other trap's, gap's and guard's;
@@ -381,6 +392,10 @@ impl<'b> Told<'b> {
 ///   activation); with the other not lowered it leaves everything, wherever the block leads;
 /// - a function with a `ret` that is known to pop another word than its return address
 ///   leaves everything.
+///
+/// The facts are about a function's own returns, and they take a `ret` reached with esp
+/// unknown for the activation's own. Where `returns_placed` is false the emitter must be safe
+/// without that: compare esp with the entry esp before the `ret`, or keep the flags.
 ///
 /// DOS programs are outside these rules: don't ask for them.
 pub(super) struct FlagFacts {

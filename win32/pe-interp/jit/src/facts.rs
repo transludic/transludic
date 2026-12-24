@@ -96,10 +96,10 @@
 //! bytes, or exported), with its own facts, or a Windows function. Any other target (a function
 //! of another image, code found only at run time, code the interpreter runs) is taken to read
 //! the direction flag only and to return none of the arithmetic flags, as a Windows function
-//! is. A jump through a pointer isn't covered: its target needn't be a function, and it still
-//! reads everything (`Options::pointer_tails` takes one with esp at the entry esp for a tail
-//! call to such a callee: a variant, not the rule). DOS programs are outside the rule (their
-//! services return errors in the carry flag).
+//! is. A jump through a pointer where esp is shown to be the entry esp is a tail call to such a
+//! callee (`Options::pointer_tails`, part of the rule); any other jump through a pointer still
+//! reads everything: its target needn't be a function (`longjmp`'s). DOS programs are outside
+//! the rule (their services return errors in the carry flag).
 
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
