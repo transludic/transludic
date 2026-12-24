@@ -283,8 +283,10 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 let addr = instr.ip_rel_memory_address();
                 self.state.consts.insert(full(dest), addr);
                 // An address of code taken RIP-relative: a callback, a thread procedure.
-                if self.traverse.module.is_code(addr as u32) {
+                if self.traverse.module.code_memory().contains(&(addr as u32)) {
                     self.traverse.taken.name(addr as u32);
+                }
+                if self.traverse.module.is_code(addr as u32) {
                     self.traverse.queue.add_candidate(addr as u32);
                 }
             }
@@ -590,8 +592,10 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     anyhow::bail!("jmp to invalid address");
                 }
                 let target = self.traverse.mem.read::<u32>(addr);
-                if self.traverse.module.is_code(target) {
+                if self.traverse.module.code_memory().contains(&target) {
                     self.traverse.taken.store(addr, target);
+                }
+                if self.traverse.module.is_code(target) {
                     self.traverse.queue.add_candidate(target);
                 }
                 log::warn!("{ip} {instr}  ; indirect via memory");
