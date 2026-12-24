@@ -69,7 +69,7 @@ impl Steps {
 }
 
 /// Whether tc's IR takes `i`: the front end does, and tc's own limits (tcir.rs try_ir) allow it.
-fn lowered(i: &Instruction, prev: Option<&Instruction>) -> bool {
+pub(super) fn lowered(i: &Instruction, prev: Option<&Instruction>) -> bool {
     front::tcfn::lowers(i, prev)
         && (!front::supported(i) || super::tcir::tc_supported(i.mnemonic()))
         && !super::tcir::vector_unsupported(i)

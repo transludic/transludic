@@ -590,6 +590,42 @@ fn rewritten_site_in_ir() {
     assert_eq!(guards(&s, 0x1800), Ok(vec![0x1802]));
 }
 
+/// A site the IR can't take whole doesn't send the function back to Rust mode: a rewritten
+/// instruction left to an interpreter step has no guard (the step runs the bytes that are
+/// there), and a version the IR can't take is interpreted, as unknown bytes are.
+#[test]
+fn a_step_or_an_unlowered_version_stays_in_ir() {
+    use crate::ir::{EXIT_TRAP, Op, Target};
+    let steps = |s: &mut State| s.ir_steps = Some(super::tcir_steps::Steps::default());
+    let traps = |r: &crate::ir::Region| {
+        let ops = r.blocks.iter().flat_map(|b| &b.ops);
+        ops.filter_map(|op| match op {
+            Op::Br(Target::Out(e)) if e.kind == EXIT_TRAP => Some(e.at),
+            _ => None,
+        })
+        .collect::<Vec<u32>>()
+    };
+    let guards = |r: &crate::ir::Region| super::tcir::guard_addrs(r).len();
+    // mov [1802h], al: the ModRM of `verr ax` (0f 00 e0), which is stepped.
+    let mut s = state(
+        &[0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3],
+        &[(0x1800, &[0x0f, 0x00, 0xe0]), (0x1803, &[0x41, 0xc3])],
+    );
+    steps(&mut s);
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    let r = lower_ir(&s, 0x1800).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((traps(&r), guards(&r)), (vec![0x1800], 0));
+    // mov word [1801h], 0e000h: `imul eax, ecx` (0f af c1) becomes `verr ax`.
+    let mut s = state(
+        &[0x66, 0xc7, 0x05, 0x01, 0x18, 0x00, 0x00, 0x00, 0xe0, 0xc3],
+        &[(0x1800, &[0x0f, 0xaf, 0xc1, 0xc3])],
+    );
+    steps(&mut s);
+    assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
+    let r = lower_ir(&s, 0x1800).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((traps(&r), guards(&r)), (vec![], 1));
+}
+
 /// The bytes smc_fixed_bytes frees must be bytes both generators read at run time (issue
 /// 2574): aam's and aad's base and the displacement of a 16-bit address form, of 2 bytes or of
 /// 1, are baked, so they are fixed bytes and a store into one makes a checked site.
