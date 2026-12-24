@@ -1827,6 +1827,19 @@ impl Fe<'_> {
                 // copy or fill, which needs the registers in the state and hands three back.
                 let (pc, next) = (i.ip32(), i.next_ip32());
                 let ecx = self.reg32(Register::ECX);
+                // A count the block set, up to REP_INLINE: its elements one after another,
+                // each at its own address (`VC`'s `mov ecx, 4 / rep stosd` that clears a
+                // local), with the element loop left unused.
+                if let Some(count) = self.const_of(ecx).filter(|&c| c <= REP_INLINE) {
+                    for _ in 0..count {
+                        self.string_step(i);
+                    }
+                    let zero = self.c(0);
+                    self.set_reg32(Register::ECX, zero);
+                    let done = self.target(next, frame, EXIT_NEXT, pc, n);
+                    self.emit(Op::Br(done));
+                    return;
+                }
                 let z = self.emit(Op::Eqz(ecx));
                 let done = self.target(next, frame, EXIT_NEXT, pc, n);
                 self.emit(Op::BrIf(z, done));
