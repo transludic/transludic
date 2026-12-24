@@ -1611,7 +1611,24 @@ fn flags_a_function_is_entered_with() {
         };
         let (all, ..) = analyze_closed(&refs, opt, &|_| None, &|pc| pc == V, [0; 3]);
         assert_eq!(entered(&all), BTreeMap::from([(F, f), (V, CF)]));
+        // Nobody can hand V its carry.
+        let need = return_flags(&all, &nobody);
+        assert_eq!(all.flags_unfed(&need, &|pc| pc == V), [(V, CF)]);
+        assert_eq!(
+            all.flags_unfed(&need, &|pc| pc == F).len(),
+            pointer_flags as usize
+        );
+        assert!(all.flags_unfed(&need, &|_| false).is_empty());
     }
+    // Once a direct call goes to V too, its caller can.
+    let calls = region(F, |a| {
+        a.call(V as u64)?;
+        a.ret()
+    });
+    let all = facts(&[calls, regions[1].clone()], STRICT);
+    let need = return_flags(&all, &nobody);
+    assert_eq!(all.flags_in(&need, V) & ARITH, CF);
+    assert!(all.flags_unfed(&need, &|pc| pc == V).is_empty());
 }
 
 #[test]
