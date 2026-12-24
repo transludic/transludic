@@ -51,6 +51,8 @@ mod tests_chain;
 #[cfg(test)]
 mod tests_chain_x87exit;
 #[cfg(test)]
+mod tests_child;
+#[cfg(test)]
 mod tests_codewrite;
 #[cfg(test)]
 mod tests_defaults;

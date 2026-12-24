@@ -1007,7 +1007,7 @@ pub(super) fn split_call_entries(
             }
             copy.blocks.push(b);
         }
-        return Some(copy);
+        return Some(crate::ir::verified(copy));
     }
     None
 }

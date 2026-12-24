@@ -29,6 +29,16 @@ const SINGLES: [u32; 12] = [
     0xc2f7_0000,
 ];
 
+/// Singles whose sum with any single has one sign, whichever comes first.
+const FINITE: [u32; 6] = [
+    0x0000_0000,
+    0x8000_0000,
+    0x3f80_0000,
+    0xbf80_0000,
+    0x0000_0001,
+    0xc2f7_0000,
+];
+
 const DOUBLES: [u64; 10] = [
     0x7ff8_0000_0000_0000,
     0xfff8_0000_0000_0000,
@@ -53,7 +63,9 @@ fn mix(x: &mut u64) -> u64 {
     z ^ z >> 31
 }
 
-/// Run k's input: sixteen bytes at [esi] and at [esi + 0x10], and a dword at [esi + 0x20].
+/// Run k's input: sixteen bytes at [esi] and at [esi + 0x10], a dword at [esi + 0x20] and a
+/// finite single at [esi + 0x24], for an addition whose result's sign is looked at: the sum of
+/// two NaNs has the sign of the one that the compiler put first.
 /// The first 128 runs walk one set bit through the first operand; the rest are singles,
 /// doubles, bytes or random bits, the second operand's lanes often equal to the first's.
 fn window(k: usize) -> [u8; 0x100] {
@@ -88,6 +100,7 @@ fn window(k: usize) -> [u8; 0x100] {
     w[..0x10].copy_from_slice(&a.to_le_bytes());
     w[0x10..0x20].copy_from_slice(&b.to_le_bytes());
     w[0x20..0x24].copy_from_slice(&(mix(&mut r) as u32).to_le_bytes());
+    w[0x24..0x28].copy_from_slice(&FINITE[(mix(&mut r) % 6) as usize].to_le_bytes());
     w
 }
 
@@ -193,7 +206,7 @@ const CASES: &[(&str, Body)] = &[
     // Near misses of a whole register: lanes that were written one at a time.
     ("a register with lanes written alone", |a| {
         a.movups(xmm0, xmmword_ptr(esi))?;
-        a.addss(xmm0, dword_ptr(esi + 0x10))?;
+        a.addss(xmm0, dword_ptr(esi + 0x24))?;
         a.movmskps(eax, xmm0)?;
         a.mov(dword_ptr(edi), eax)?;
         a.mov(edx, dword_ptr(esi + 0x20))?;
@@ -360,8 +373,11 @@ fn tc_sign_mask_is_one_instruction() {
                 };
                 let left: Vec<_> = code.iter().filter(by_lane).collect();
                 assert!(left.is_empty(), "{name}: {left:?}\n{code:?}\n{ll}");
-                // wasm has the operation too, for each width.
+                // wasm has the operation too, for each width. The eight bytes of an MMX
+                // register may be widened to eight words first (i16x8.extend_low_i8x16_s): a
+                // word's sign is then its byte's, and the mask's eight bits are the same.
                 let code = wasm(name, ll);
+                let mmx = name.starts_with("pmovmskb mm") || name.starts_with("the mm compares");
                 for (what, n) in *counts {
                     let what = match *what {
                         "movmskps" => "i32x4.bitmask",
@@ -369,7 +385,8 @@ fn tc_sign_mask_is_one_instruction() {
                         "pmovmskb" => "i8x16.bitmask",
                         _ => continue,
                     };
-                    let got = code.iter().filter(|m| *m == what).count();
+                    let words = |m: &str| mmx && what == "i8x16.bitmask" && m == "i16x8.bitmask";
+                    let got = code.iter().filter(|m| *m == what || words(m)).count();
                     assert_eq!(got, *n, "{name}: {what}\n{code:?}\n{ll}");
                 }
             },

@@ -8901,8 +8901,16 @@ fn tc_inline_repeated_child() {
     };
     let mut split = child.clone();
     split.split = true;
+    // The same child with a call of its own: no leaf.
+    let calls = b(|a| {
+        a.mov(dword_ptr(edi), esi)?;
+        a.add(edx, eax)?;
+        a.call((CHILD + SPAN) as u64)?;
+        a.ret()
+    });
+    let calls = lower_leaf_code(CHILD, &assemble(&calls, CHILD, "tc_inline_repeated_child"));
     // The helper alone is still cloned, as a wrapper called in a loop.
-    for ll in [emit(&split, true), emit(&child, false), emit(&caller, true)] {
+    for ll in [emit(&split, true), emit(&child, false), emit(&calls, true)] {
         assert!(ll.contains("define internal i64 @t_1200("));
         assert!(!ll.contains("define internal i64 @t_1400("));
     }

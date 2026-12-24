@@ -388,13 +388,11 @@ fn back_edges(f: &str) -> usize {
 /// compare's word and the count): no counted-loop plan of the LLVM side may take it for a
 /// plain countdown. In each function the only loop is the block itself, with no second copy
 /// and no vector load, and with nothing a plan would add: no range test before it
-/// (llvm_ranges.rs: `%range`), no counted guard (llvm_counted.rs: `b<n>_stream`), no rows
-/// check (llvm_rows.rs: `b<n>_rows`).
+/// (`%range`), no counted guard (`b<n>_stream`), no rows check (`b<n>_rows`).
 ///
-/// Those plans are made only for a function with a fixed x87 window (llvm.rs: `ranges::loops`
-/// under EntryMode::Fixed), which the four integer functions don't have: the planner never
-/// reads them. The fifth case is the one it does read, the instruction's block entered from
-/// one block before it, after x87 code, and it must find no plan there either.
+/// The planners that made those (removed in 44c43d87f) read only functions with x87 code, which
+/// the four integer functions don't have. The fifth case has it: the instruction's block entered
+/// from one block before it, after x87 code whose stack slot is a local double.
 #[test]
 fn tc_rep_compare_has_no_loop_plan() {
     // The case, then the ecx, esi, edi and flags it must leave.
@@ -521,12 +519,12 @@ fn plain_loops(ll: &str) {
     assert_eq!(loops, [1; 4], "loops in each function:\n{ll}");
 }
 
-/// The fifth case's module: its function has a fixed x87 window (the entry test `%fixed`), so
-/// the planner read it, and each copy of it has the block's own loop and no other.
+/// The fifth case's module: its function keeps the x87 stack in local doubles (`%f<n>`), and
+/// each copy of it has the block's own loop and no other.
 fn windowed_loop(ll: &str) {
     assert!(
-        ll.contains("br i1 %fixed, "),
-        "no fixed x87 window, so no planner:\n{ll}"
+        ll.contains("  %f0 = alloca double"),
+        "no x87 code in local doubles:\n{ll}"
     );
     no_plan(ll);
     let loops: Vec<usize> = ll.split("\ndefine ").skip(1).map(back_edges).collect();

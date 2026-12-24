@@ -14,6 +14,8 @@
 mod chunk;
 #[path = "tests_refused_steps.rs"]
 mod steps;
+#[path = "../../../win32/pe-interp/jit/src/tests_child.rs"]
+mod tests_child;
 #[allow(dead_code)] // what only theseus-jit's harness reads
 #[path = "../../../win32/pe-interp/jit/src/tests_tcexec_refused_cases.rs"]
 mod tests_tcexec_refused_cases;
@@ -25,6 +27,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use iced_x86::BlockEncoderOptions;
 use iced_x86::code_asm::CodeAssembler;
@@ -197,7 +200,8 @@ const HERE: [&str; 6] = [
     "leaf",
 ];
 
-fn check_refusals(p: &Program, got: &Refusals) {
+/// What differs from cases.tsv; nothing after TC_REFUSED_BLESS=1 rewrote it.
+fn check_refusals(p: &Program, got: &Refusals) -> Vec<String> {
     let there = |r: &(String, usize, String, String)| {
         (p.cases.iter()).any(|c| c.name == r.0 && r.1 < c.fns.len())
     };
@@ -215,26 +219,28 @@ fn check_refusals(p: &Program, got: &Refusals) {
             s += &format!("{case}\t{n}\t{analysis}\t{why}\n");
         }
         std::fs::write(EXPECTED, s).unwrap();
-        return;
+        return Vec::new();
     }
+    let mut bad = Vec::new();
     // A line of a case or function that is gone would count as a test of its reason.
     let stale: Vec<_> = other.iter().filter(|r| !there(r)).collect();
-    assert!(
-        stale.is_empty(),
-        "cases.tsv has lines of no case: {stale:?}"
-    );
+    if !stale.is_empty() {
+        bad.push(format!("cases.tsv has lines of no case: {stale:?}"));
+    }
     let list = |a: &Refusals, b: &Refusals| -> String {
         a.difference(b)
             .map(|(c, n, a, w)| format!("  {c}/{n}: {a}: {w}\n"))
             .collect()
     };
-    assert!(
-        *got == want,
-        "the analyses refuse other functions than doc/tcir-refusals/cases.tsv says \
-         (TC_REFUSED_BLESS=1 rewrites it).\nno longer refused:\n{}refused now:\n{}",
-        list(&want, got),
-        list(got, &want)
-    );
+    if *got != want {
+        bad.push(format!(
+            "the analyses refuse other functions than doc/tcir-refusals/cases.tsv says \
+             (TC_REFUSED_BLESS=1 rewrites it).\nno longer refused:\n{}refused now:\n{}",
+            list(&want, got),
+            list(got, &want)
+        ));
+    }
+    bad
 }
 
 unsafe extern "C" {
@@ -789,7 +795,8 @@ fn refused_functions_run_as_on_the_cpu() {
 }
 
 /// Runs the ignored test `name` of this module in a process of its own, in IR mode with `modes`,
-/// and TC_REFUSED_OUT an empty folder.
+/// and TC_REFUSED_OUT an empty folder. All the cases take seconds; a wrong translation may loop for
+/// ever, and is ended after 5 minutes.
 fn in_child(name: &str, modes: &[(&str, &str)]) {
     let folder = format!("tc-{}-{}", name.replace("::", "-"), std::process::id());
     let out = std::env::temp_dir().join(folder);
@@ -810,7 +817,7 @@ fn in_child(name: &str, modes: &[(&str, &str)]) {
     }
     c.env("TC_IR", "all").env("TC_DATAFLOW_STATS", "1");
     c.envs(modes.iter().copied());
-    let o = c.output().unwrap();
+    let o = tests_child::output(&mut c, name, Duration::from_secs(300));
     let text = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
     assert!(
         o.status.success() && text.contains("1 passed"),
@@ -834,37 +841,63 @@ fn refused_functions_child() {
     }
     translate(&p, &out).unwrap();
     let got = refusals(&p, &out);
+    // Everything that is wrong, so that one finding doesn't hide another. Each part is also
+    // printed as it ends: a wrong translation may crash the next one.
+    let mut bad = Vec::new();
+    let mut add = |more: Vec<String>| {
+        for b in &more {
+            eprintln!("WRONG {b}");
+        }
+        bad.extend(more);
+    };
     // The modules are built for this host, and the CPU's results are its own.
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         let l = load(&out);
-        // What runs in the interpreter is what the lowering refused, and no more.
+        let mut unowned = Vec::new();
+        // What runs in the interpreter is what the lowering refused, and no more. A function
+        // that stands for an import is the system's to tc (gather `discover`), which has
+        // neither code nor a refusal for it.
         for (c, at) in p.cases.iter().zip(&p.at) {
             for (n, a) in at.iter().enumerate() {
                 let refused = got.iter().any(|(case, k, analysis, _)| {
                     (*case == c.name && *k == n) && analysis == "lowering"
                 });
                 let compiled = l.owner.get(a).is_some_and(Option::is_some);
-                assert!(
-                    refused != compiled,
-                    "{}/{n}: refused {refused}, compiled {compiled}",
-                    c.name
-                );
+                let system = c.import.is_some() && n + 1 == at.len();
+                let right = if system {
+                    !refused && !l.owner.contains_key(a)
+                } else {
+                    refused != compiled
+                };
+                if !right {
+                    unowned.push(format!(
+                        "{}/{n}: system {system}, refused {refused}, compiled {compiled}",
+                        c.name
+                    ));
+                }
             }
         }
-        let bad = run_all(&p, l);
-        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+        add(unowned);
+        add(run_all(&p, l));
     }
-    check_refusals(&p, &got);
     for c in undefined {
         let (name, n) = (c.name, c.undefined_flags.unwrap());
         let p = program(vec![c]);
         let dir = out.join(name);
         std::fs::create_dir(&dir).unwrap();
-        let e = format!("{:#}", translate(&p, &dir).expect_err(name));
+        let e = match translate(&p, &dir) {
+            Ok(()) => "tc took it".into(),
+            Err(e) => format!("{e:#}"),
+        };
         let at = format!("function {:#x}: the flags ", p.at[0][n]);
-        assert!(
-            e.contains(&at) && e.contains("where nothing defines them"),
-            "{name}: {e}"
-        );
+        if !(e.contains(&at) && e.contains("where nothing defines them")) {
+            add(vec![format!("{name}: {e}")]);
+        }
     }
+    // The table last, and never blessed while something else is wrong.
+    let blessing = std::env::var_os("TC_REFUSED_BLESS").is_some();
+    if bad.is_empty() || !blessing {
+        bad.extend(check_refusals(&p, &got));
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
 }
