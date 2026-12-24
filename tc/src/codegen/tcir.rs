@@ -1196,6 +1196,52 @@ impl CodeGen<'_> {
         Ok(())
     }
 
+    /// The module's lists in `<crate>/ir/`: what was lowered and what stayed in Rust mode, the
+    /// interpreter steps, and in a 32-bit Windows program the flags read after calls. Written
+    /// before anything that can stop tc with a module's faults.
+    pub(super) fn write_lists(
+        &self,
+        outdir: &str,
+        ir: &Ir,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+    ) -> Result<()> {
+        let dir = format!("{outdir}/ir");
+        std::fs::create_dir_all(&dir)?;
+        let mut lowered = String::from("# entry blocks instrs (tc IR mode)\n");
+        for (e, b, n) in &ir.lowered {
+            let _ = writeln!(lowered, "{e:x} {b} {n}");
+        }
+        write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
+        let mut unl = String::from("# entry why at mnemonic (stayed Rust mode)\n");
+        for (e, w, at) in &ir.unlowered {
+            let _ = match at {
+                Some((a, m)) => write!(unl, "{e:x} {w} {a:x} {m:?}"),
+                None => write!(unl, "{e:x} {w} - -"),
+            };
+            if let Some(b) = ir.blockers.get(e) {
+                let _ = write!(unl, " all={}", b.join(","));
+            }
+            unl.push('\n');
+        }
+        write_if_changed(&format!("{dir}/unlowered.txt"), unl.as_bytes())?;
+        // With no steps, only its heading: a missing file is a module that wasn't IR mode's.
+        let steps = super::tcir_steps::list(&ir.steps);
+        write_if_changed(&format!("{dir}/steps.txt"), steps.as_bytes())?;
+        if let crate::Module::Windows(module) = self.module
+            && !module.flat_dos
+        {
+            let lowered: HashSet<u32> = ir.lowered.iter().map(|f| f.0).collect();
+            let stops = ir.steps.iter();
+            let stops = stops.filter(|s| s.kind == super::tcir_steps::Kind::Stops);
+            let stops = stops.map(|s| s.func).collect();
+            let ir_mode = |pc: &u32| lowered.contains(pc);
+            let list = super::callflags::list(module, part, blocks, &ir_mode, &stops);
+            write_if_changed(&format!("{dir}/flag-reads.txt"), list.as_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Every mnemonic the front end refuses in `f` (distinct, sorted; tc's coverage report).
     pub(super) fn ir_blockers(f: &Func, blocks: &HashMap<u32, Block>, dos: bool) -> Vec<String> {
         let code: Vec<(u32, Vec<iced_x86::Instruction>)> = f
@@ -1420,42 +1466,24 @@ impl CodeGen<'_> {
                  unsafe {{ runtime::tcir::shim(st, entry, {name}) }} }}"
             ));
         }
-        let mut lowered = String::from("# entry blocks instrs (tc IR mode)\n");
-        for (e, b, n) in &ir.lowered {
-            let _ = writeln!(lowered, "{e:x} {b} {n}");
-        }
-        write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
         let loops = format!("{dir}/loops.txt");
         if ir.loops.is_empty() {
             let _ = std::fs::remove_file(loops);
         } else {
             write_if_changed(&loops, ir.loops.as_bytes())?;
         }
-        let mut unl = String::from("# entry why at mnemonic (stayed Rust mode)\n");
         let mut mn: BTreeMap<String, usize> = BTreeMap::new();
         // Functions only one refused mnemonic keeps out (what lowering it would gain).
         let mut sole: BTreeMap<&str, usize> = BTreeMap::new();
         for (e, w, at) in &ir.unlowered {
-            let all = ir.blockers.get(e).map_or(String::new(), |b| {
-                if let [one] = &b[..] {
-                    *sole.entry(one).or_default() += 1;
-                }
-                format!(" all={}", b.join(","))
-            });
-            match at {
-                Some((a, m)) => {
-                    *mn.entry(format!("{w} {m:?}")).or_default() += 1;
-                    let _ = writeln!(unl, "{e:x} {w} {a:x} {m:?}{all}");
-                }
-                None => {
-                    let _ = writeln!(unl, "{e:x} {w} - -{all}");
-                }
+            if let Some([one]) = ir.blockers.get(e).map(|b| &b[..]) {
+                *sole.entry(one).or_default() += 1;
+            }
+            if let Some((_, m)) = at {
+                *mn.entry(format!("{w} {m:?}")).or_default() += 1;
             }
         }
-        write_if_changed(&format!("{dir}/unlowered.txt"), unl.as_bytes())?;
-        // With no steps, only its heading: a missing file is a module that wasn't IR mode's.
         let steps = format!("{dir}/steps.txt");
-        write_if_changed(&steps, super::tcir_steps::list(&ir.steps).as_bytes())?;
         if !ir.steps.is_empty() {
             let count =
                 |f: fn(&super::tcir_steps::Site) -> bool| ir.steps.iter().filter(|s| f(s)).count();

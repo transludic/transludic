@@ -1989,13 +1989,17 @@ regs.esp = {stack_pointer:#x};
             }
         }
         self.cur_cold.set(false);
+        // The lists first: a module that stops tc below has them too.
+        if ir_sel.is_some() {
+            tcir_steps::mark_reach(&mut ir.steps, self.module, &part, blocks);
+            self.write_lists(outdir, &ir, &part, blocks)?;
+        }
         self.stop_if_wrong()?;
         let sel = self.ir_select.filter(|_| long_sel.is_none());
         if let Some(line) = sel.and_then(|s| s.report(&part, &ir)) {
             log::info!("{line}");
         }
         if ir_sel.is_some() {
-            tcir_steps::mark_reach(&mut ir.steps, self.module, &part, blocks);
             let exports: &[u32] = match self.module {
                 crate::Module::Windows(m) => &m.exports,
                 crate::Module::DOS(_) => &[],
