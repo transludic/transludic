@@ -603,19 +603,15 @@ fn passes_that_do_not_settle_leave_code_as_it_was() {
     );
 }
 
-/// Only 32-bit Windows modules: a flat DOS program's discovery is one pass, as it was.
+/// A flat DOS module's tables end the code before them too.
 #[test]
-fn flat_dos_tables_do_not_end_code() {
-    let dos = || {
-        let mut state = switch_module(&TAIL, &INT3S);
-        if let Module::Windows(m) = &mut state.module {
-            m.flat_dos = true;
-        }
-        state
-    };
-    let (one, starts, stops) = first_pass(dos(), &[0x1000], &[0x1018]);
-    assert_eq!((starts, stops), (HashSet::new(), None));
-    let (_, got) = discover(dos(), &[0x1000], &[0x1018]);
-    assert_eq!(got, one);
-    assert_eq!(got[&0x101f].len(), 10);
+fn flat_dos_tables_end_code() {
+    let mut state = switch_module(&TAIL, &INT3S);
+    if let Module::Windows(m) = &mut state.module {
+        m.flat_dos = true;
+    }
+    let (_, got) = discover(state, &[0x1000], &[0x1018]);
+    let (_, windows) = discover(switch_module(&TAIL, &INT3S), &[0x1000], &[0x1018]);
+    assert_eq!(got, windows);
+    assert_eq!(got, switch_and_tail());
 }
