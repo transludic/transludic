@@ -1188,7 +1188,7 @@ pub(crate) fn check_target(
             WATCH.set(watch(&mut ctx));
             // As a game's compiled code reads the runtime's own (fpu_pc.rs PC_FORCE).
             unsafe { *m.pc_force = runtime::x87_pc_force() };
-            let wasm = crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first);
+            let mut wasm = crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first, &heads);
             STEPS.set(0);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 t(stp, mem, e)
@@ -1289,6 +1289,7 @@ pub(crate) fn check_target(
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
             if let Some(got) = safepoints {
                 let want = WATCH.take().map_or(Vec::new(), |w| w.seen);
+                wasm.safepoints(&want);
                 if let Some(apart) = watch_apart(&got, &want) {
                     // A sweep lists every case (its serial and its parallel run).
                     assert!(sweep, "{}, run {k}: loop barriers: {apart}", f.name);
