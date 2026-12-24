@@ -188,9 +188,85 @@ pub fn GetRawInputDeviceList(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u
     crate::unimplemented_call!("user32!GetRawInputDeviceList", 0xffffffffu32, a0, a1, a2)
 }
 
+static DEV_NOTIFY_HANDLES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+static NEXT_DEV_NOTIFY: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x4d00_0001);
+
+fn register_device_notification(ctx: &Context, recipient: u32, filter: u32, flags: u32) -> u32 {
+    const DEVICE_NOTIFY_SERVICE_HANDLE: u32 = 0x1;
+    const DEVICE_NOTIFY_ALL_INTERFACE_CLASSES: u32 = 0x4;
+    const DBT_DEVTYP_DEVICEINTERFACE: u32 = 5;
+    const DBT_DEVTYP_HANDLE: u32 = 6;
+    const ERROR_INVALID_DATA: u32 = 13;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    if flags & !(DEVICE_NOTIFY_SERVICE_HANDLE | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES) != 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if flags & DEVICE_NOTIFY_SERVICE_HANDLE == 0 && !super::wnd::is_window(recipient) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if filter == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+        return 0;
+    }
+    let Some(hdr) = crate::guest::user_bytes(&ctx.memory, filter, 8) else {
+        crate::guest::bad_pointer("RegisterDeviceNotification", filter);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let (Some(size_b), Some(type_b)) = (hdr.get(0..4), hdr.get(4..8)) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+        return 0;
+    };
+    let (Ok(size_arr), Ok(type_arr)) = (<[u8; 4]>::try_from(size_b), <[u8; 4]>::try_from(type_b))
+    else {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+        return 0;
+    };
+    let dbch_size = u32::from_le_bytes(size_arr);
+    let dbch_devicetype = u32::from_le_bytes(type_arr);
+    if dbch_size < 12
+        || (dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE && dbch_devicetype != DBT_DEVTYP_HANDLE)
+    {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+        return 0;
+    }
+    let handle = NEXT_DEV_NOTIFY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DEV_NOTIFY_HANDLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(handle);
+    crate::faked::faked!(
+        "user32",
+        "RegisterDeviceNotification: registration handle tracked, WM_DEVICECHANGE broadcasts aren't delivered"
+    );
+    handle
+}
+
+/// Wine: dlls/user32/input.c RegisterDeviceNotificationA (forwards to RegisterDeviceNotificationW).
 #[win32_derive::dllexport]
-pub fn RegisterDeviceNotificationW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!RegisterDeviceNotificationW", 0x0u32, a0, a1, a2)
+pub fn RegisterDeviceNotificationA(
+    ctx: &mut Context,
+    hRecipient: u32,
+    NotificationFilter: u32,
+    Flags: u32,
+) -> u32 {
+    register_device_notification(ctx, hRecipient, NotificationFilter, Flags)
+}
+
+/// Wine: dlls/user32/input.c RegisterDeviceNotificationW: validates flags, window recipient,
+/// and DEV_BROADCAST_HDR type, returning a tracked HDEVNOTIFY handle.
+#[win32_derive::dllexport]
+pub fn RegisterDeviceNotificationW(
+    ctx: &mut Context,
+    hRecipient: u32,
+    NotificationFilter: u32,
+    Flags: u32,
+) -> u32 {
+    register_device_notification(ctx, hRecipient, NotificationFilter, Flags)
 }
 
 #[win32_derive::dllexport]
@@ -224,15 +300,18 @@ pub fn TrackMouseEvent(_ctx: &mut Context, _a0: u32) -> u32 {
     0x1
 }
 
-/// Wine: dlls/user32/input.c UnregisterDeviceNotification (sechost's
-/// I_ScUnregisterDeviceNotification: FALSE for a handle it didn't register). No notification
-/// is ever registered here (RegisterDeviceNotificationW fails), so nothing is unregistered:
-/// TRUE (faked).
+/// Wine: dlls/user32/input.c UnregisterDeviceNotification (I_ScUnregisterDeviceNotification:
+/// removes a registered HDEVNOTIFY and returns TRUE; FALSE with ERROR_INVALID_HANDLE otherwise).
 #[win32_derive::dllexport]
-pub fn UnregisterDeviceNotification(_ctx: &mut Context, _a0: u32) -> u32 {
-    crate::faked::faked!(
-        "user32",
-        "UnregisterDeviceNotification: nothing is registered, so nothing is unregistered (TRUE)"
-    );
-    0x1
+pub fn UnregisterDeviceNotification(_ctx: &mut Context, Handle: u32) -> u32 {
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    let mut handles = DEV_NOTIFY_HANDLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = handles.iter().position(|&h| h == Handle) {
+        handles.swap_remove(pos);
+        return 1;
+    }
+    crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    0
 }

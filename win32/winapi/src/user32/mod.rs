@@ -144,6 +144,8 @@ mod tests_cursoricon;
 #[cfg(test)]
 mod tests_default_screen;
 #[cfg(test)]
+mod tests_device_notify;
+#[cfg(test)]
 mod tests_dialog_canvas;
 #[cfg(test)]
 mod tests_dialog_create;
