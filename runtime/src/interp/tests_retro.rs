@@ -66,3 +66,28 @@ fn fninit_clears_condition_codes() {
     assert_eq!(c.cpu.fpu.cc, 0);
     assert_eq!(c.cpu.fpu.control, 0x037f);
 }
+
+#[test]
+fn fcomi_clears_c1_preserving_other_cc() {
+    // E6.3: fcomi/fcomip/fucomi/fucomip clear FPU C1 while leaving C0/C2/C3 untouched.
+    for bytes in [
+        &[0xdb, 0xf1][..], // fcomi st(0), st(1)
+        &[0xdf, 0xf1][..], // fcomip st(0), st(1)
+        &[0xdb, 0xe9][..], // fucomi st(0), st(1)
+        &[0xdf, 0xe9][..], // fucomip st(0), st(1)
+    ] {
+        let mut c = ctx();
+        c.cpu.fpu.push(-1.0);
+        // fxam on -1.0 sets C2 | C1 (0x0600).
+        step(&mut c, &decode(&[0xd9, 0xe5]));
+        assert_eq!(c.cpu.fpu.cc, 0x0600);
+        c.cpu.fpu.push(1.0);
+        step(&mut c, &decode(bytes));
+        assert_eq!(c.cpu.fpu.cc & 0x0200, 0, "C1 not cleared for {bytes:02x?}");
+        assert_eq!(
+            c.cpu.fpu.cc & 0x4500,
+            0x0400,
+            "C0/C2/C3 modified for {bytes:02x?}"
+        );
+    }
+}

@@ -3173,9 +3173,13 @@ impl<'a> Fe<'a> {
                 return;
             }
             // irsimd: fcomi, fucomi (p: then a pop): ZF PF CF from st(0) against st(i), OF SF
-            // cleared, the rest kept (runtime sse.rs ucomi, as comisd here).
+            // cleared, the rest kept (runtime sse.rs ucomi, as comisd here); FPU C1 (0x0200)
+            // cleared (Intel SDM Vol. 2A FCOMI/FCOMIP/FUCOMI/FUCOMIP).
             Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
                 let v = self.emit(Op::X87(X87::Comi(sti(1))));
+                let cc = self.emit(Op::LoadState(S_FCC));
+                let cc = self.binc(Bin::And, cc, !0x0200);
+                self.emit(Op::StoreState(S_FCC, cc));
                 let f = self.cur_flags();
                 let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
                 self.flags = Some(self.bin(Bin::Or, kept, v));

@@ -2105,6 +2105,7 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         Fcomi | Fcomip | Fucomi | Fucomip => {
             let (a, b) = (fpu_get(ctx, i, 0), fpu_get(ctx, i, 1));
             crate::ucomi(a, b, &mut ctx.cpu.flags);
+            ctx.cpu.fpu.cc &= !crate::fpu::Status::C1.bits();
             if matches!(m, Fcomip | Fucomip) {
                 ctx.cpu.fpu.pop();
             }
