@@ -17,8 +17,12 @@
 // provenance: wine-port dlls/ntdll/unix/file.c hash_short_file_name, is_legal_8dot3_name,
 // append_entry (LGPL-2.1-or-later)
 
-/// Wine's INVALID_DOS_CHARS with '~' and '.' (dlls/ntdll/unix/file.c is_invalid_dos_char).
+/// Wine's INVALID_DOS_CHARS with '~', '.', and any char > 0x7f
+/// (dlls/ntdll/unix/file.c is_invalid_dos_char).
 fn is_invalid_dos_char(c: u16) -> bool {
+    if c > 0x7f {
+        return true;
+    }
     const INVALID: &[u16] = &[
         b'*' as u16,
         b'?' as u16,

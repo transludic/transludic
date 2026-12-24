@@ -1479,6 +1479,12 @@ fn create_file_mapping(
         set_last_error(ERROR_INVALID_HANDLE);
         return HANDLE::null();
     };
+    // Wine: server/mapping.c create_mapping checks file handle access before size/grow.
+    if !super::file::file_access_allows_mapping(hFile.to_raw(), flProtect) {
+        drop(k);
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return HANDLE::null();
+    }
     let max = (dwMaximumSizeHigh as u64) << 32 | dwMaximumSizeLow as u64;
     let pos = file.stream_position().unwrap_or(0);
     let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
@@ -1528,8 +1534,10 @@ fn create_file_mapping(
     if let Some(name) = name {
         k.names.insert(name, h);
     }
-    drop(k);
+    // Register the holder before releasing kernel32's lock so no concurrent SetEndOfFile/CloseHandle
+    // sees the mapping without its holder (same lock order as event.rs CloseHandle / file.rs SetEndOfFile).
     super::k32file3::mapping_made(h.to_raw(), hFile.to_raw());
+    drop(k);
     h
 }
 
@@ -1607,8 +1615,8 @@ pub fn MapViewOfFile(
         }
     }
     let _ = file.seek(SeekFrom::Start(pos));
-    drop(k);
     super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
+    drop(k);
     VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

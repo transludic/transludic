@@ -294,6 +294,8 @@ mod tests_k32e_refused;
 #[cfg(test)]
 mod tests_k32file3;
 #[cfg(test)]
+mod tests_k32file3_r1;
+#[cfg(test)]
 mod tests_k32ntquery;
 #[cfg(test)]
 mod tests_k32ntquery2;

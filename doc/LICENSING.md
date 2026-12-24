@@ -171,7 +171,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/kernel32/expand_env_wine.rs | `expand`: %VAR% expansion with its partial-buffer rules, RtlExpandEnvironmentStrings (port, whole file) | dlls/ntdll/env.c |
 | win32/winapi/src/kernel32/verify_version_wine.rs | `verify`, `update_condition`, `compare`: VerifyVersionInfoW and its helpers (port, whole file) | dlls/kernel32/version.c |
 | win32/winapi/src/kernel32/profile_wine.rs | (port; k32crys1-fixes) | dlls/kernel32/profile.c |
-| win32/winapi/src/kernel32/find_short_wine.rs (when present) | `hash_short_file_name`, `is_legal_8dot3_name`, `is_invalid_dos_char`, `matches_short` (port, whole file; comes with cov-k32file3-fixes) | dlls/ntdll/unix/file.c |
+| win32/winapi/src/kernel32/find_short_wine.rs (when present) | `hash_short_file_name`, `is_legal_8dot3_name`, `is_invalid_dos_char`, `lower`, `wine_short_name`, `matches_short` (port, whole file; comes with cov-k32file3-fixes) | dlls/ntdll/unix/file.c |
 | win32/winapi/src/dxdiagn/tree_wine.rs | `system_info`, `display_device` (port; crysdx-fixes) | dlls/dxdiagn/provider.c |
 | win32/winapi/src/winmm/errtext_wine.rs (when present) | (data and a port; comes with jksw3-fixes) | dlls/winmm/winmm.rc, waveform.c, winmm.c |
 | win32/winapi_misc/src/msacm32_adpcm_wine.rs (when present) | (port; comes with misccov-fixes) | dlls/msadp32.acm/msadp32.c |

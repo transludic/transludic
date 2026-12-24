@@ -13,10 +13,18 @@
 /// component (a stream name) is left to the open.
 // Wine: dlls/ntdll/unix/file.c lookup_unix_name (INVALID_NT_CHARS only; the ':' row is todo_wine)
 pub(super) fn name_refusal(name: &str) -> Option<u32> {
-    let bare = ["\\\\?\\", "\\\\.\\", "\\??\\"]
-        .iter()
-        .find_map(|p| name.strip_prefix(*p))
-        .unwrap_or(name);
+    let b = name.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    let bare = if b.len() >= 4
+        && b.first().copied().is_some_and(sep)
+        && b.get(3).copied().is_some_and(sep)
+        && ((b.get(1).copied().is_some_and(sep) && matches!(b.get(2), Some(b'?' | b'.')))
+            || (b.get(1) == Some(&b'?') && b.get(2) == Some(&b'?')))
+    {
+        name.get(4..).unwrap_or("")
+    } else {
+        name
+    };
     let rest = match bare.as_bytes() {
         [d, b':', ..] if d.is_ascii_alphabetic() => bare.get(2..).unwrap_or(""),
         _ => bare,

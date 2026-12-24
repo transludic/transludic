@@ -1107,6 +1107,36 @@ pub(super) fn access_grants(access: u32, write: bool) -> bool {
     access & (rights | GENERIC_ALL) != 0
 }
 
+/// Whether a file handle's access mask allows CreateFileMapping with `protect`.
+// Wine: dlls/ntdll/unix/sync.c NtCreateSection; kernel32 tests virtual.c test_mapping
+// (4183-4191): PAGE_READWRITE / PAGE_EXECUTE_READWRITE without SEC_IMAGE need write access;
+// execute protections need FILE_EXECUTE; all valid mapping protections need read access.
+pub(super) fn file_access_allows_mapping(handle: u32, protect: u32) -> bool {
+    let guard = FILE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(access) = guard.as_ref().and_then(|m| m.get(&handle)).copied() else {
+        return true;
+    };
+    drop(guard);
+    const SEC_IMAGE: u32 = 0x0100_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    const FILE_EXECUTE: u32 = 0x20;
+    let base = protect & 0xff;
+    let needs_read = matches!(base, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80);
+    let needs_write = matches!(base, 0x04 | 0x40) && protect & SEC_IMAGE == 0;
+    let needs_exec = matches!(base, 0x20 | 0x40 | 0x80);
+    if needs_read && !access_grants(access, false) {
+        return false;
+    }
+    if needs_write && !access_grants(access, true) {
+        return false;
+    }
+    if needs_exec && access & (GENERIC_EXECUTE | GENERIC_ALL | FILE_EXECUTE | MAXIMUM_ALLOWED) == 0
+    {
+        return false;
+    }
+    true
+}
+
 /// With other threads to run, wait for the download an open of `path` would wait for (the web
 /// reads a small file whole when it's opened) with the turn handed over, as ReadFile does (issue
 /// 1880). Before CreateFile's share check, so the check and the open stay one step with the turn
@@ -1708,9 +1738,6 @@ pub fn ReadFile(
         super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
-    if !seek_overlapped(file, offset, "ReadFile", hFile.to_raw()) {
-        return false;
-    }
     if !file_access_allows(hFile.to_raw(), false) {
         return false; // (its error set)
     }
@@ -1730,6 +1757,9 @@ pub fn ReadFile(
         crate::guest::bad_pointer("ReadFile", lpBuffer.addr);
         return false;
     };
+    if !seek_overlapped(file, offset, "ReadFile", hFile.to_raw()) {
+        return false;
+    }
     let mut total = 0;
     let mut file = file;
     // With other threads to run, a read that would wait for a download (the web: bytes the page

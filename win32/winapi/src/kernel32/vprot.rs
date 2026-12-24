@@ -222,8 +222,7 @@ pub fn query(addr: u32) -> Option<Info> {
 /// protection that allows it. Memory VirtualAlloc didn't hand out is read/write here (see the
 /// module comment); an empty range is allowed, a NULL buffer with bytes in it isn't.
 // Wine: dlls/ntdll/unix/virtual.c virtual_check_buffer_for_read/_write (each page touched; a
-// fault is FALSE; NULL is FALSE, size 0 TRUE); PAGE_EXECUTE pages are not readable (Microsoft's
-// memory protection constants documentation)
+// fault is FALSE; NULL is FALSE, size 0 TRUE); on x86 PAGE_EXECUTE (0x10) is readable.
 pub fn range_allows(addr: u32, len: u32, write: bool) -> bool {
     if len == 0 {
         return true;
@@ -233,12 +232,19 @@ pub fn range_allows(addr: u32, len: u32, write: bool) -> bool {
     }
     let end = u64::from(addr).saturating_add(u64::from(len));
     let allows = |p: u16| {
-        let p = p & 0xff;
-        if write {
-            matches!(p, 0x04 | 0x08 | 0x40 | 0x80)
+        let base = p & 0xff;
+        let ok = if write {
+            matches!(base, 0x04 | 0x08 | 0x40 | 0x80)
         } else {
-            matches!(p, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80)
+            matches!(base, 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x80)
+        };
+        if ok && p & 0x100 != 0 {
+            crate::faked::faked!(
+                "kernel32",
+                "ReadFile/WriteFile: PAGE_GUARD on a buffer is ignored (Windows faults or clears the guard page)"
+            );
         }
+        ok
     };
     let r = regions();
     let from = region_of(&r, addr).unwrap_or(addr);
