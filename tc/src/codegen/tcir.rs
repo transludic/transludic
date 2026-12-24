@@ -1232,12 +1232,15 @@ impl CodeGen<'_> {
         // With no steps, only its heading: a missing file is a module that wasn't IR mode's.
         let steps = super::tcir_steps::list(&ir.steps);
         write_if_changed(&format!("{dir}/steps.txt"), steps.as_bytes())?;
-        if !self.module.is_dos() && !self.module.is_flat_dos() {
+        if let crate::Module::Windows(module) = self.module
+            && !module.flat_dos
+        {
             let lowered: HashSet<u32> = ir.lowered.iter().map(|f| f.0).collect();
             let stops = ir.steps.iter();
             let stops = stops.filter(|s| s.kind == super::tcir_steps::Kind::Stops);
             let stops = stops.map(|s| s.func).collect();
-            let list = super::callflags::list(part, blocks, &|pc| lowered.contains(pc), &stops);
+            let ir_mode = |pc: &u32| lowered.contains(pc);
+            let list = super::callflags::list(module, part, blocks, &ir_mode, &stops);
             write_if_changed(&format!("{dir}/flag-reads.txt"), list.as_bytes())?;
         }
         Ok(())

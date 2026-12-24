@@ -371,11 +371,13 @@ impl<'a> Reads<'a> {
 /// call of a Windows program). An upper bound: some of it is data taken for code. `lowered`: the
 /// functions in IR mode; `stops`: those with an instruction that stops the program.
 pub(super) fn list(
+    module: &crate::WindowsModule,
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     lowered: &dyn Fn(&u32) -> bool,
     stops: &BTreeSet<u32>,
 ) -> String {
+    let reach = super::tcir_steps::reach(module, part, blocks);
     let reads = Reads::new(part, blocks, &|_| true);
     let mut rows = BTreeSet::new();
     for f in &part.funcs {
@@ -418,10 +420,11 @@ pub(super) fn list(
                     f.entry,
                     i.ip.to_addr(),
                     format!(
-                        "{kind} {} {} {} {reader} {mode} {stop} {}",
+                        "{kind} {} {} {} {reader} {mode} {stop} {} {}",
                         or(target),
                         joined(bits, "+"),
                         or(kept),
+                        reach(i.iced.ip32()).name(),
                         i.iced
                     ),
                 ));
@@ -429,10 +432,10 @@ pub(super) fn list(
         }
     }
     let mut t = String::from(
-        "# function address kind target flags kept reader mode stops instruction (calls after \
+        "# function address kind target flags kept reader mode stops reach instruction (calls after \
          which flags are read; `table`: through a pointer picked by an index register; `kept`: \
          those of the flags a direct callee may leave as they were before the call, the others it \
-         always writes; `caller`: only the function's own callers read them)\n",
+         always writes; `caller`: only the function's own callers read them; reach as in steps.txt)\n",
     );
     for (f, at, row) in rows {
         t.push_str(&format!("{f:x} {at:x} {row}\n"));

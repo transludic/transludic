@@ -150,11 +150,22 @@ fn translate_breaking(
     sel: &Selection,
     break_ir: &[u32],
 ) -> (Result<(), String>, Files) {
+    let module = WindowsModule {
+        bits: 32,
+        ..Default::default()
+    };
+    translate_module(name, code, sel, break_ir, module)
+}
+
+fn translate_module(
+    name: &str,
+    code: &[(u32, &[u8])],
+    sel: &Selection,
+    break_ir: &[u32],
+    module: WindowsModule,
+) -> (Result<(), String>, Files) {
     let mut state = State {
-        module: Module::Windows(WindowsModule {
-            bits: 32,
-            ..Default::default()
-        }),
+        module: Module::Windows(module),
         ..Default::default()
     };
     state.mem.reserve("code".into(), 0x1000, 0x4000);
@@ -199,7 +210,7 @@ fn translate_breaking(
         excluded,
         // Without the instruction.
         flag_reads: reads
-            .map(|l| l.split(' ').take(9).collect::<Vec<_>>().join(" "))
+            .map(|l| l.split(' ').take(10).collect::<Vec<_>>().join(" "))
             .collect(),
     };
     std::fs::remove_dir_all(&d).unwrap();
@@ -277,8 +288,9 @@ fn every_wrong_function_is_named() {
 }
 
 /// flag-reads.txt has every call after which flags are read, by how the call finds its callee; a
-/// flag a direct callee doesn't write is told apart; functions in Rust mode are in it too. The
-/// two through pointers stop tc (they are IR mode's), and the lists are there all the same.
+/// flag a direct callee doesn't write is told apart; functions in Rust mode are in it too; `direct` or
+/// `pointer` at the end where an export or a relocated address leads to the call. The two through
+/// pointers stop tc (they are IR mode's), and the lists are there all the same.
 #[test]
 fn a_module_that_stops_tc_has_its_lists() {
     let call = |at: u32, to: u32| [&[0xe8][..], &to.wrapping_sub(at + 5).to_le_bytes()].concat();
@@ -318,7 +330,13 @@ fn a_module_that_stops_tc_has_its_lists() {
         (0x10e0, &[0xff, 0xd0]), // no flags read: add eax, 1 writes them first
         (0x10e2, &[0x83, 0xc0, 0x01, 0xc3]),
     ];
-    let (r, got) = translate("lists", &code, &sel(true, &[], &[0x1080]));
+    let module = WindowsModule {
+        bits: 32,
+        exports: vec![0x1040, 0x10c0],
+        reloc_entries: vec![0x1060],
+        ..Default::default()
+    };
+    let (r, got) = translate_module("lists", &code, &sel(true, &[], &[0x1080]), &[], module);
     let e = r.unwrap_err();
     assert_eq!(e.lines().count(), 2, "{e}");
     for at in ["0x1040", "0x1060"] {
@@ -326,12 +344,12 @@ fn a_module_that_stops_tc_has_its_lists() {
         assert!(e.contains(&what), "{e}");
     }
     let rows = [
-        "1020 1020 direct 1000 CF - here ir -",
-        "1040 1040 pointer - ZF - here ir -",
-        "1060 1060 table - CF - here ir -",
-        "1080 1080 direct 1010 CF CF here rust -",
-        "10a0 10a0 direct 1000 CF - caller ir -",
-        "10c0 10c0 direct 10a0 CF - here ir -",
+        "1020 1020 direct 1000 CF - here ir - found",
+        "1040 1040 pointer - ZF - here ir - direct",
+        "1060 1060 table - CF - here ir - pointer",
+        "1080 1080 direct 1010 CF CF here rust - found",
+        "10a0 10a0 direct 1000 CF - caller ir - direct",
+        "10c0 10c0 direct 10a0 CF - here ir - direct",
     ];
     let want = Files {
         flag_reads: rows.map(String::from).to_vec(),
