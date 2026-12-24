@@ -365,6 +365,7 @@ fn an_indirect_jump_out_of_a_chunk() {
         let a = &with(&[r, sibling], &[], &|_| Some(F))[&F];
         assert_eq!(a.sites[0].store, store);
     }
+}
 
 /// A jump through a pointer out of a chunk may go to a sibling chunk (a table's arm in it), a
 /// `ret` can't.
