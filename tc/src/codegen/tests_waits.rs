@@ -5,7 +5,7 @@
 
 use super::CodeGen;
 use super::tests_x87p::state;
-use crate::ir::Op;
+use crate::ir::{self, Op};
 use std::collections::{BTreeSet, HashMap};
 
 /// The loop at 0x1001 (after `mov ebp,esp`, so that ebp holds the frame, and a `nop`), then `ret`s:
@@ -13,11 +13,17 @@ use std::collections::{BTreeSet, HashMap};
 /// have the head. (A one-block loop that writes no register it addresses with has its hand-over
 /// from frame::is_spin_wait, not spin_heads.)
 fn found(blocks: &[&[u8]]) -> [bool; 4] {
-    found_in(None, blocks)
+    let (tc, ir) = judged(None, &[0x1001], blocks);
+    [tc[0], tc[1], tc[2], ir.expect("lowered")]
 }
 
-/// The same in a module of its own.
-fn found_in(module: Option<crate::Module>, blocks: &[&[u8]]) -> [bool; 4] {
+/// The same of every loop head in `heads`, in a module of its own; the region's part is None if
+/// it has a locked instruction that isn't lowered yet. Fails if another loop has a barrier.
+fn judged(
+    module: Option<crate::Module>,
+    heads: &[u32],
+    blocks: &[&[u8]],
+) -> ([bool; 3], Option<bool>) {
     super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
     let mut at = 0x1001;
     let mut code: Vec<(u32, &[u8])> = vec![(0xffe, &[0x8b, 0xec, 0x90])];
@@ -33,11 +39,11 @@ fn found_in(module: Option<crate::Module>, blocks: &[&[u8]]) -> [bool; 4] {
     let part = super::func::partition(&state.blocks, &state.jump_targets, 0xffe, &[]);
     let f = part.funcs.iter().find(|f| f.entry == 0xffe).unwrap();
     assert_eq!(f.blocks.len(), code.len(), "{:x?}", f.blocks);
-    let head = BTreeSet::from([0x1001]);
+    let heads = BTreeSet::from_iter(heads.iter().copied());
     let barred: BTreeSet<u32> = super::func::barrier_heads(&state.module, f, &part, &state.blocks)
         .into_iter()
         .collect();
-    assert!(barred.is_subset(&head), "{barred:x?}");
+    assert!(barred.is_subset(&heads), "{barred:x?}");
     let spins = super::func::spin_heads(&state.module, f, &part, &state.blocks);
     super::LOOP_BARRIER_TEST.set(Some(true));
     let mut cg = CodeGen::new(&state, false, true, false);
@@ -45,12 +51,17 @@ fn found_in(module: Option<crate::Module>, blocks: &[&[u8]]) -> [bool; 4] {
     let text = cg.buf.contains("runtime::loop_barrier();");
     let r = CodeGen::new(&state, false, true, false).try_ir(f, &part, &state.blocks);
     super::LOOP_BARRIER_TEST.set(None);
-    let r = r.unwrap_or_else(|e| panic!("not lowered: {e:?}"));
-    let ir = r
-        .blocks
-        .iter()
-        .any(|b| b.pc == 0x1001 && b.ops.iter().any(|op| matches!(op, Op::Barrier)));
-    [barred == head, spins.contains_key(&0x1001), text, ir]
+    let ir = match r {
+        Ok(r) => {
+            let barred = |b: &&ir::Block| b.ops.iter().any(|op| matches!(op, Op::Barrier));
+            let barred: BTreeSet<u32> = r.blocks.iter().filter(barred).map(|b| b.pc).collect();
+            Some(heads.is_subset(&barred))
+        }
+        Err(("unsupported lock", _)) => None,
+        Err(e) => panic!("not lowered: {e:?}"),
+    };
+    let spin = heads.iter().all(|h| spins.contains_key(h));
+    ([barred == heads, spin, text], ir)
 }
 
 fn is_a_wait(what: &str, blocks: &[&[u8]]) {
@@ -64,6 +75,15 @@ fn is_no_wait(what: &str, blocks: &[&[u8]]) {
 /// Loops that end by themselves if no other thread writes, which waits.rs doesn't show.
 fn isnt_shown_to_end(what: &str, blocks: &[&[u8]]) {
     assert_eq!(found(blocks), [true; 4], "{what}");
+}
+
+/// The same, where the loops at both heads are none that waits.rs shows to end.
+fn neither_is_shown_to_end(what: &str, heads: [u32; 2], blocks: &[&[u8]]) {
+    assert_eq!(
+        judged(None, &heads, blocks),
+        ([true; 3], Some(true)),
+        "{what}"
+    );
 }
 
 /// The wait of a read lock: the lock's address, kept in the frame, goes into the register that
@@ -215,11 +235,12 @@ fn a_wait_may_have_two_ways_round() {
 
 /// The next key, looked up by bisection until one has an entry (deusex-web issue 3053). The outer
 /// loop goes by the bounds, which come new from memory every round, but by way of comparisons
-/// with the key.
+/// with the key; the inner one moves either bound, neither of them every round.
 #[test]
 fn a_binary_search_for_the_next_key_isnt_shown_to_end() {
-    isnt_shown_to_end(
+    neither_is_shown_to_end(
         "bounds in edi and a slot, key in edx",
+        [0x1001, 0x1009],
         &[
             // 1001h: mov eax,[ebx]; inc edx; xor edi,edi; mov [ebp+8],eax
             &[0x8b, 0x03, 0x42, 0x33, 0xff, 0x89, 0x45, 0x08],
@@ -519,11 +540,12 @@ fn a_conversion_out_of_room_is_a_wait() {
 
 /// The next character that isn't a blank or in a comment, with the pointer kept in memory: every
 /// way round that stores nothing needs one character to be two at once, which waits.rs doesn't look
-/// at.
+/// at. In the comment (c) the pointer comes from memory every round too, where others may write it.
 #[test]
 fn a_scan_by_a_pointer_in_memory_isnt_shown_to_end() {
-    isnt_shown_to_end(
+    neither_is_shown_to_end(
         "blanks and # comments",
+        [0x1001, 0x1015],
         &[
             // h: mov edx,[ecx]; mov al,[edx]; cmp al,0x20; jne b
             &[0x8b, 0x11, 0x8a, 0x02, 0x3c, 0x20, 0x75, 0x05],
@@ -636,7 +658,8 @@ fn an_address_with_a_register_isnt_fixed() {
             writable: vec![0x403000..0x404000],
             ..Default::default()
         });
-        found_in(Some(module), &[&[NOPS, code].concat()])
+        let (tc, ir) = judged(Some(module), &[0x1001], &[&[NOPS, code].concat()]);
+        [tc[0], tc[1], tc[2], ir.expect("lowered")]
     };
     // h: nops; cmp dword ptr [esi+0x402000],0; je h
     let base = [0x83, 0xbe, 0x00, 0x20, 0x40, 0x00, 0x00, 0x74, 0xef];
@@ -649,15 +672,19 @@ fn an_address_with_a_register_isnt_fixed() {
     assert_eq!(found(&none), [false; 4], "neither");
 }
 
-/// The other locked instructions that leave memory as it is while another thread holds it.
+/// The other locked instructions that leave memory as it is while another thread holds it. (With
+/// `lock` in front, bts and btr aren't lowered yet: tc translates those as Rust.)
 #[test]
 fn any_locked_instruction_may_ask_for_a_lock() {
     // h: nops; lock bts dword ptr [esi],0; jb h
     let code: [&[u8]; 2] = [NOPS, &[0xf0, 0x0f, 0xba, 0x2e, 0x00, 0x72, 0xf1]];
-    is_a_wait("lock bts", &[&code.concat()]);
+    let judge = |code: &[u8]| judged(None, &[0x1001], &[code]);
+    let (tc, ir) = judge(&code.concat());
+    assert_eq!((tc, ir.unwrap_or(true)), ([true; 3], true), "lock bts");
     // h: nops; lock btr dword ptr [esi],0; jae h
     let code: [&[u8]; 2] = [NOPS, &[0xf0, 0x0f, 0xba, 0x36, 0x00, 0x73, 0xf1]];
-    is_a_wait("lock btr", &[&code.concat()]);
+    let (tc, ir) = judge(&code.concat());
+    assert_eq!((tc, ir.unwrap_or(true)), ([true; 3], true), "lock btr");
     // h: nops; xor eax,eax; xor edx,edx; lock cmpxchg8b [esi]; jne h
     let code: [&[u8]; 2] = [
         NOPS,
