@@ -23,6 +23,7 @@ mod tcir;
 #[cfg(test)]
 #[path = "tcir_build.rs"]
 mod tcir_build;
+mod tcir_facts;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -1736,6 +1737,13 @@ regs.esp = {stack_pointer:#x};
         if ir_sel.is_some() {
             self.finish_ir(outdir, &ir, &part)?;
             boundaries.push(self.buf.len());
+            if tcir_facts::on() {
+                let exports: &[u32] = match self.module {
+                    crate::Module::Windows(m) => &m.exports,
+                    crate::Module::DOS(_) => &[],
+                };
+                tcir_facts::dump(outdir, &ir, &part, blocks, &self.mem.bytes, exports)?;
+            }
         } else {
             tcir::clear_ir(outdir);
         }
