@@ -146,6 +146,41 @@ fn int31_0009_000c_report_16_bit_code() {
     });
 }
 
+/// 000Ch with a descriptor across the top of the address space: ES's base is 5 bytes below 4 GB
+/// and EDI is 0, so the offsets 0 to 7 are in order and the address, base + offset, wraps as the
+/// processor's 32-bit linear addresses do. The base's low bytes are below 4 GB; the access byte
+/// (5), the byte with D (6) and the base's top byte (7) are at 0, 1 and 2. Plain additions there
+/// panicked in a checked build.
+#[test]
+fn int31_000c_descriptor_wraps_at_4_gb() {
+    use crate::flat::dpmi::code16_noted;
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_cx(4);
+        call(&mut c, 0x0000);
+        // Not the first two: 16-bit code is reported once per selector and process, and
+        // int31_0009_000c_report_16_bit_code looks at those.
+        let first = c.cpu.regs.get_ax();
+        let (sel, es) = (first + 16, first + 24);
+        assert!(!code16_noted(sel), "another test reported {sel:#x}");
+        const AT: u32 = 0xffff_fffb;
+        // Limit 0xffff, base 0x56012340, 16-bit code (access 0xfa, D clear).
+        let d = [0xff, 0xff, 0x40, 0x23, 0x01, 0xfa, 0x0f, 0x56];
+        for (k, b) in (0u32..).zip(d) {
+            c.memory.write::<u8>(AT.wrapping_add(k), b);
+        }
+        runtime::dos::set_seg_base(es, AT);
+        c.cpu.regs.es = es;
+        c.cpu.regs.edi = 0;
+        c.cpu.regs.set_bx(sel);
+        call(&mut c, 0x000c);
+        assert!(!cf(&c));
+        assert_eq!(base(sel), 0x5601_2340);
+        assert!(code16_noted(sel), "the access bytes");
+        runtime::dos::set_seg_base(es, 0);
+    });
+}
+
 /// 000Bh get descriptor (8 bytes at ES:EDI: limit 15-0, base 23-0, access, limit 19-16 and
 /// flags, base 31-24), 000Ch set one from ES:EDI (its base is what the runtime uses).
 #[test]

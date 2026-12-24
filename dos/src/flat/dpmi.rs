@@ -917,10 +917,11 @@ pub fn int31(ctx: &mut Context) {
         // Set descriptor from es:edi.
         0x000c => {
             let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
+            // The program's pointer: the descriptor may run past 4 GB, where addresses wrap.
             let m = &ctx.memory;
-            let base = m.read::<u16>(at + 2) as u32
-                | (m.read::<u8>(at + 4) as u32) << 16
-                | (m.read::<u8>(at + 7) as u32) << 24;
+            let base = m.read::<u16>(at.wrapping_add(2)) as u32
+                | (m.read::<u8>(at.wrapping_add(4)) as u32) << 16
+                | (m.read::<u8>(at.wrapping_add(7)) as u32) << 24;
             let access = m.read::<u8>(at.wrapping_add(5));
             let flags = m.read::<u8>(at.wrapping_add(6));
             let sel = ctx.cpu.regs.get_bx();
