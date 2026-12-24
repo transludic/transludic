@@ -14,8 +14,14 @@
 //! (tc tcir_build.rs FORMAT), bumped with it.
 
 /// The number of the convention between tc's compiled code and this runtime. 1 (never written
-/// down) was EXIT_NEXT = 0 and EXIT_RET = 4.
-pub const ABI: u32 = 2;
+/// down) was EXIT_NEXT = 0 and EXIT_RET = 4; 2 loaded the call depth's offset from a global
+/// (`tcir_depth_off`).
+pub const ABI: u32 = 3;
+
+/// Where the call depth (`Context::depth`, a u32) is from the state pointer compiled code is
+/// given (`Context::cpu`'s address): just below it on every target, so a call's depth check is
+/// a load at a constant offset. machine.rs lays `Context` out so and asserts it.
+pub const DEPTH_OFF: i64 = -4;
 
 /// The `ret` at `at` returned to `pc` (already popped).
 pub const EXIT_RET: u32 = 0;

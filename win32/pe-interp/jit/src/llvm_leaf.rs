@@ -1189,9 +1189,8 @@ impl Lx<'_> {
         } else {
             let _ = writeln!(
                 self.body,
-                "  {me}offset = load i64, ptr @tcir_depth_off
-  {me}dp = getelementptr i8, ptr %st, i64 {me}offset
-  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9"
+                "{}  {me}depth = load i32, ptr {me}dp, align 4, !tbaa !9",
+                depth_slot(&format!("{me}dp"))
             );
         }
         let _ = writeln!(

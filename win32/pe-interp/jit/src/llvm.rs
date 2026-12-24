@@ -3045,6 +3045,16 @@ pub fn emit(out: &mut String, r: &Region) {
     );
 }
 
+/// tc: `name` (with its `%`) = the address of the call depth (`Context::depth`), a u32 at a
+/// fixed offset from the state pointer (`runtime::exit_kind::DEPTH_OFF`), as one line of IR.
+/// Its loads and stores carry `!tbaa !9`.
+fn depth_slot(name: &str) -> String {
+    format!(
+        "  {name} = getelementptr i8, ptr %st, i64 {}\n",
+        runtime::exit_kind::DEPTH_OFF
+    )
+}
+
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
 /// xmm0-7, mm0-7 and the x87 stack, condition codes and control word, and the control word
 /// fldcw recorded for the notice (S_FCWNOTE, `fcw_note`).
@@ -4096,7 +4106,6 @@ fn module_tc_inner(
     }
     let limit = s.contains("@tcir_max_depth");
     if limit || links.dispatch.is_some() {
-        s += "@tcir_depth_off = external hidden constant i64\n";
         if limit {
             // The runtime and the generated objects are linked into the
             // same image. Bind the atomic without an indirect pointer.

@@ -106,16 +106,10 @@ unsafe fn ctx_of<'a>(st: *mut u8) -> &'a mut Context {
     unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) }
 }
 
-/// An inlined return-only call checks the same two words as
-/// tcir_recursion_room. The offset can be negative on a 32-bit-only build.
-/// The IR loads the bound directly from interrupt.rs's tcir_max_depth.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals)]
-pub static tcir_depth_off: i64 =
-    std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64;
-
 /// How many further translated calls can enter without a trampoline exit.
-/// A pending interrupt sets the bound to zero.
+/// A pending interrupt sets the bound to zero. An inlined return-only call checks the same
+/// two words itself: the depth at `exit_kind::DEPTH_OFF` from `st`, and the bound, which the
+/// IR loads directly from interrupt.rs's tcir_max_depth.
 ///
 /// # Safety
 /// As for `ctx_of`, the CPU belongs to the currently executing Context.

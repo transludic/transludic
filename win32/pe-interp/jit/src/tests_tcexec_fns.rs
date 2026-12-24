@@ -537,9 +537,8 @@ pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
         runtime::tcir::tcir_mmx_stride
     );
     s += &format!(
-        "@tcir_x87_pc_force = global i16 {}\n@tcir_depth_off = constant i64 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
-        runtime::x87_pc_force(),
-        runtime::tcir::tcir_depth_off
+        "@tcir_x87_pc_force = global i16 {}\n@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n",
+        runtime::x87_pc_force()
     );
     for (name, ret, params) in EXTERNS.iter().copied() {
         let decl: Vec<String> = params
@@ -10345,8 +10344,7 @@ fn tc_linked_primary() {
     assert!(emit(&callee).contains("call i32 @tcc_1200("));
     let mut support = stubs(&BTreeSet::new());
     support += r#"define i64 @t_1200(ptr %st, ptr %mem, i32 %pc) {
-  %off = load i64, ptr @tcir_depth_off
-  %dp = getelementptr i8, ptr %st, i64 %off
+  %dp = getelementptr i8, ptr %st, i64 -4
   %d = load i32, ptr %dp
   store i32 %d, ptr %st
   %fp = getelementptr i8, ptr %st, i64 52
@@ -11842,8 +11840,7 @@ fn tc_inline_callback_wrapper() {
         .replace("define i32 @tcir_dispatch(", "define i32 @cb_interpret(")
         + r#"
 define i32 @tcir_dispatch(ptr %st, i32 %e) {
-  %off = load i64, ptr @tcir_depth_off
-  %p = getelementptr i8, ptr %st, i64 %off
+  %p = getelementptr i8, ptr %st, i64 -4
   %depth = load i32, ptr %p
   store i32 %depth, ptr @tcx_spins
   %limit = load i32, ptr @tcx_limit
