@@ -23,6 +23,7 @@ mod tcir;
 #[cfg(test)]
 #[path = "tcir_build.rs"]
 mod tcir_build;
+mod tcir_long;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -1590,6 +1591,8 @@ regs.esp = {stack_pointer:#x};
                 fold_low: self.fold_low,
             })
         });
+        // The same for a 64-bit module (tcir_long.rs; TC_IR_LONG=1).
+        let mut long_sel = tcir_long::selection(self);
         let part = func::partition_selected(
             blocks,
             self.jump_targets,
@@ -1680,6 +1683,12 @@ regs.esp = {stack_pointer:#x};
         for f in &part.funcs {
             let start = self.buf.len();
             self.cur_cold.set(self.cold.contains(&f.entry));
+            if let Some(long) = &mut long_sel {
+                if self.try_ir_long(long, f, &part, blocks) {
+                    boundaries.push(self.buf.len());
+                    continue;
+                }
+            }
             let lowered = match ir_sel {
                 Some(sel) if sel.wants(f.entry) && !self.cur_cold.get() => {
                     match self.try_ir(f, &part, blocks) {
@@ -1729,6 +1738,9 @@ regs.esp = {stack_pointer:#x};
         self.cur_cold.set(false);
         if ir_sel.is_some() {
             self.finish_ir(outdir, &ir, &part)?;
+            boundaries.push(self.buf.len());
+        } else if let Some(long) = long_sel {
+            self.finish_ir_long(outdir, long)?;
             boundaries.push(self.buf.len());
         } else {
             tcir::clear_ir(outdir);
