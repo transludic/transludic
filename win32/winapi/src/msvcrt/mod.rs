@@ -102,6 +102,8 @@ mod strftime_ms;
 mod string;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_string_bounds;
 mod time;
 #[cfg(test)]
 mod time_tests;
