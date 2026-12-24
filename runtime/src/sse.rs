@@ -48,7 +48,7 @@ pub fn cvt_i64(v: f64, round: bool) -> u64 {
 }
 
 /// ucomiss/comiss/ucomisd/comisd: ZF PF CF = 111 unordered, 001 less, 100 equal, 000
-/// greater; OF and SF cleared.
+/// greater; OF, AF, and SF cleared.
 #[inline(always)]
 pub fn ucomi(a: f64, b: f64, flags: &mut impl FlagSet) {
     let (zf, pf, cf) = if a.is_nan() || b.is_nan() {
@@ -64,6 +64,7 @@ pub fn ucomi(a: f64, b: f64, flags: &mut impl FlagSet) {
     flags.set(Flags::PF, pf);
     flags.set(Flags::CF, cf);
     flags.set(Flags::OF, false);
+    flags.set(Flags::AF, false);
     flags.set(Flags::SF, false);
 }
 
@@ -673,9 +674,13 @@ mod tests {
             (f64::NEG_INFINITY, f64::MIN, cf),
             (f64::INFINITY, f64::MAX, Flags::empty()),
         ];
-        let written = zf | pf | cf | Flags::OF | Flags::SF;
+        let written = zf | pf | cf | Flags::OF | Flags::AF | Flags::SF;
         for (a, b, want) in cases {
-            for start in [Flags::empty(), written, Flags::DF | Flags::ID | Flags::OF] {
+            for start in [
+                Flags::empty(),
+                written,
+                Flags::DF | Flags::ID | Flags::OF | Flags::AF,
+            ] {
                 let keep = start & !written;
                 let mut packed = start;
                 ucomi(a, b, &mut packed);

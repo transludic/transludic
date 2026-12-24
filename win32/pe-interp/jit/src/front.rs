@@ -753,6 +753,11 @@ fn flag_use(f: &Formed, is: &[Instruction]) -> (u32, u32) {
             continue;
         }
         u |= i.rflags_read() & TRACKED & !d;
+        // aaa and aas read AF alone (not in TRACKED): keep a predecessor's pending flag
+        // computation live so its AF reaches them.
+        if matches!(i.mnemonic(), Mnemonic::Aaa | Mnemonic::Aas) {
+            u |= TRACKED & !d;
+        }
         // A divide error leaves at the div (Op::Div) with the flags it came in with (the
         // exception's context has them). aam 0 too (Op::DivError; Intel SDM vol. 2A AAM:
         // #DE with an immediate of 0; issue 2882). With `call_reads` (tc, a Windows image)
@@ -939,6 +944,7 @@ struct Aff {
 
 const CF: u32 = 1;
 const PF: u32 = 1 << 2;
+const AF: u32 = 1 << 4;
 const ZF: u32 = 1 << 6;
 const SF: u32 = 1 << 7;
 const OF: u32 = 1 << 11;
@@ -1147,8 +1153,8 @@ impl<'a> Fe<'a> {
         f
     }
 
-    /// The flags word with the pending computation done (CF PF ZF SF OF; the model has no
-    /// AF). The pending record stays, for fused conditions.
+    /// The flags word with the pending computation done (CF PF AF ZF SF OF).
+    /// The pending record stays, for fused conditions.
     fn cur_flags(&mut self) -> V {
         let Some(p) = self.pending else {
             return self.old_flags();
@@ -1239,6 +1245,15 @@ impl<'a> Fe<'a> {
             bits = self.bin(Bin::Or, bits, o);
         }
         let mut mask = PF | ZF | SF | OF;
+        if matches!(p.kind, Fk::Add | Fk::Adc | Fk::Sub | Fk::Sbb) {
+            let x = self.bin(Bin::Xor, p.a, p.b);
+            let x = self.bin(Bin::Xor, x, p.r);
+            let af = self.binc(Bin::And, x, AF);
+            bits = self.bin(Bin::Or, bits, af);
+            mask |= AF;
+        } else if p.kind == Fk::Logic {
+            mask |= AF;
+        }
         if !p.keep_cf {
             mask |= CF;
             if let Some(cf) = cf {
@@ -1499,7 +1514,7 @@ impl<'a> Fe<'a> {
                 .is_some_and(|b| self.live.get(b) == Some(&0))
         {
             let old = self.old_flags();
-            let mask = PF | ZF | SF | OF | if p.keep_cf { 0 } else { CF };
+            let mask = PF | ZF | SF | OF | AF | if p.keep_cf { 0 } else { CF };
             let kept = self.binc(Bin::And, old, !mask);
             self.flags = Some(self.binc(Bin::Or, kept, PF | ZF));
             self.pending = None;
@@ -2630,7 +2645,7 @@ impl<'a> Fe<'a> {
                 let v = self.emit(Op::Select(lt, lt, v));
                 let v = self.emit(Op::Select(un, c45, v));
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                let kept = self.binc(Bin::And, f, !(CF | PF | AF | ZF | SF | OF));
                 self.flags = Some(self.bin(Bin::Or, kept, v));
                 self.pending = None;
                 self.applied = false;
@@ -2991,7 +3006,7 @@ impl<'a> Fe<'a> {
                 self.xmm_used |= 1 << d;
                 let v = self.emit(Op::Sd(Sd::Cmp(d, s)));
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                let kept = self.binc(Bin::And, f, !(CF | PF | AF | ZF | SF | OF));
                 self.flags = Some(self.bin(Bin::Or, kept, v));
                 self.pending = None;
                 self.applied = false;
@@ -3177,7 +3192,7 @@ impl<'a> Fe<'a> {
             Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
                 let v = self.emit(Op::X87(X87::Comi(sti(1))));
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                let kept = self.binc(Bin::And, f, !(CF | PF | AF | ZF | SF | OF));
                 self.flags = Some(self.bin(Bin::Or, kept, v));
                 self.pending = None;
                 self.applied = false;
@@ -6107,26 +6122,25 @@ impl<'a> Fe<'a> {
                 };
                 self.flags = Some(f);
             }
-            // SF ZF PF CF from ah (bits 7, 6, 2, 0), the others kept (runtime interp_isa.rs
+            // SF ZF AF PF CF from ah (bits 7, 6, 4, 2, 0), the others kept (runtime interp_isa.rs
             // Sahf; fnstsw ax; sahf is the x87 compare idiom).
             Sahf => {
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(SF | ZF | PF | CF));
+                let kept = self.binc(Bin::And, f, !(SF | ZF | AF | PF | CF));
                 let eax = self.reg32(Register::EAX);
                 let ah = self.binc(Bin::ShrU, eax, 8);
-                let bits = self.binc(Bin::And, ah, SF | ZF | PF | CF);
+                let bits = self.binc(Bin::And, ah, SF | ZF | AF | PF | CF);
                 self.flags = Some(self.bin(Bin::Or, kept, bits));
                 self.pending = None;
                 self.applied = false;
             }
-            // ah = SF ZF 0 AF 0 PF 1 CF (Intel SDM vol. 2A LAHF), AF as 0: the flags model
-            // has no AF (runtime interp_isa.rs Lahf, Rust mode's misc.rs). The flags stay.
+            // ah = SF ZF 0 AF 0 PF 1 CF (Intel SDM vol. 2A LAHF). The flags stay.
             Lahf => {
                 let f = self.cur_flags();
                 self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
-                let bits = self.binc(Bin::And, f, SF | ZF | PF | CF);
+                let bits = self.binc(Bin::And, f, SF | ZF | AF | PF | CF);
                 let ah = self.binc(Bin::Or, bits, 2);
                 self.set_reg(Register::AH, ah);
             }
@@ -6252,7 +6266,6 @@ impl<'a> Fe<'a> {
             }
             Out | Cli | Sti => {}
             Aam | Aad => {
-                const AF: u32 = 1 << 4;
                 let d = i.immediate8() as u32;
                 let eax = self.reg32(Register::EAX);
                 let al = self.binc(Bin::And, eax, 0xff);

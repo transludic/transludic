@@ -2705,7 +2705,7 @@ fn tc_divide_packed_flags() {
                         let Some((v, rest)) = line.trim().split_once(" = and i32 ") else {
                             return false;
                         };
-                        rest.ends_with(", -2246") && ll.contains(&format!(" = phi i32 [ {v}, %"))
+                        rest.ends_with(", -2262") && ll.contains(&format!(" = phi i32 [ {v}, %"))
                     });
                     assert_eq!(kept, !read_carry);
                 },

@@ -5,6 +5,8 @@ bitflags::bitflags! {
         const CF = 1 << 0;
         /// parity
         const PF = 1 << 2;
+        /// auxiliary carry
+        const AF = 1 << 4;
         /// zero
         const ZF = 1 << 6;
         /// sign
@@ -58,6 +60,7 @@ impl FlagSet for Flags {
 
 const TRACKED: u32 = Flags::CF.bits()
     | Flags::PF.bits()
+    | Flags::AF.bits()
     | Flags::ZF.bits()
     | Flags::SF.bits()
     | Flags::DF.bits()
@@ -70,6 +73,7 @@ const TRACKED: u32 = Flags::CF.bits()
 pub struct LFlags {
     pub cf: bool,
     pub pf: bool,
+    pub af: bool,
     pub zf: bool,
     pub sf: bool,
     pub df: bool,
@@ -85,6 +89,7 @@ impl LFlags {
         LFlags {
             cf: b & Flags::CF.bits() != 0,
             pf: b & Flags::PF.bits() != 0,
+            af: b & Flags::AF.bits() != 0,
             zf: b & Flags::ZF.bits() != 0,
             sf: b & Flags::SF.bits() != 0,
             df: b & Flags::DF.bits() != 0,
@@ -101,6 +106,7 @@ impl LFlags {
         (self.rest & !TRACKED)
             | (self.cf as u32) * Flags::CF.bits()
             | (self.pf as u32) * Flags::PF.bits()
+            | (self.af as u32) * Flags::AF.bits()
             | (self.zf as u32) * Flags::ZF.bits()
             | (self.sf as u32) * Flags::SF.bits()
             | (self.df as u32) * Flags::DF.bits()
@@ -121,6 +127,9 @@ impl FlagSet for LFlags {
         }
         if b & Flags::PF.bits() != 0 {
             self.pf = v;
+        }
+        if b & Flags::AF.bits() != 0 {
+            self.af = v;
         }
         if b & Flags::ZF.bits() != 0 {
             self.zf = v;
@@ -148,6 +157,7 @@ impl FlagSet for LFlags {
         let b = f.bits();
         (b & Flags::CF.bits() == 0 || self.cf)
             && (b & Flags::PF.bits() == 0 || self.pf)
+            && (b & Flags::AF.bits() == 0 || self.af)
             && (b & Flags::ZF.bits() == 0 || self.zf)
             && (b & Flags::SF.bits() == 0 || self.sf)
             && (b & Flags::DF.bits() == 0 || self.df)

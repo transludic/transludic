@@ -65,7 +65,7 @@ fn body(case: Case) -> Asm {
     })
 }
 
-/// A line `X = and i32 ..., -2246` (all but CF, PF, ZF, SF and OF) whose X a phi takes from a
+/// A line `X = and i32 ..., -2262` (all but CF, PF, AF, ZF, SF and OF) whose X a phi takes from a
 /// block: the way past the divide without the flags of before it (tests_tcexec_fns.rs
 /// tc_divide_packed_flags).
 fn masked(ll: &str) -> bool {
@@ -73,7 +73,7 @@ fn masked(ll: &str) -> bool {
         let Some((v, rest)) = line.trim().split_once(" = and i32 ") else {
             return false;
         };
-        rest.ends_with(", -2246") && ll.contains(&format!(" = phi i32 [ {v}, %"))
+        rest.ends_with(", -2262") && ll.contains(&format!(" = phi i32 [ {v}, %"))
     })
 }
 
@@ -148,8 +148,7 @@ fn flags_across_a_divide() {
                             let (got, want) = match case {
                                 Case::Setp => (c.regs[3], (moved & !0xff) | pf),
                                 Case::Jp => (c.regs[5], DATA + 0x100 + (1 - pf)),
-                                // The runtime has no AF (runtime/src/flags.rs): bit 4 is left out.
-                                Case::Lahf => (c.regs[0] >> 8 & 0xef, flags & 0xef),
+                                Case::Lahf => (c.regs[0] >> 8 & 0xff, flags),
                                 Case::Xmm | Case::X87 => return Vec::new(),
                             };
                             if got == want {

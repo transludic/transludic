@@ -1702,6 +1702,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         Lahf => {
             let ah = (flag(ctx, Flags::SF) as u32) << 7
                 | (flag(ctx, Flags::ZF) as u32) << 6
+                | (flag(ctx, Flags::AF) as u32) << 4
                 | (flag(ctx, Flags::PF) as u32) << 2
                 | 2
                 | flag(ctx, Flags::CF) as u32;
@@ -1712,6 +1713,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             let f = &mut ctx.cpu.flags;
             f.set(Flags::SF, ah & 0x80 != 0);
             f.set(Flags::ZF, ah & 0x40 != 0);
+            f.set(Flags::AF, ah & 0x10 != 0);
             f.set(Flags::PF, ah & 0x04 != 0);
             f.set(Flags::CF, ah & 0x01 != 0);
         }
