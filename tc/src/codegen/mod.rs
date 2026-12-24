@@ -1991,8 +1991,11 @@ regs.esp = {stack_pointer:#x};
             };
             if !self.module.is_dos() && !self.module.is_flat_dos() {
                 let start = std::time::Instant::now();
-                let marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports)
+                let mut marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports)
                     .map_err(anyhow::Error::msg)?;
+                if let Some((entry, ret)) = &self.ir_call_flags {
+                    callflags::with_steps(&mut marks, &ir, entry, ret, &part, blocks);
+                }
                 // A function that returns flags its callers read had them handed at its calls
                 // (front::Formed::need): both analyses must say so.
                 if let Some((entry, ret)) = &self.ir_call_flags {

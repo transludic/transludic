@@ -1370,11 +1370,12 @@ impl CodeGen<'_> {
             let count =
                 |f: fn(&super::tcir_steps::Site) -> bool| ir.steps.iter().filter(|s| f(s)).count();
             log::info!(
-                "tc IR: {} instructions left to an interpreter step ({} in loops, {} that stop \
-                 the program if they run): {steps}",
+                "tc IR: {} instructions left to an interpreter step ({} in loops, {} SSE ones \
+                 without --sse, {} that stop the program if they run): {steps}",
                 ir.steps.len(),
                 count(|s| s.in_loop),
-                count(|s| !s.runs)
+                count(|s| s.kind == super::tcir_steps::Kind::NoSse),
+                count(|s| s.kind == super::tcir_steps::Kind::Stops)
             );
         }
         let mut top: Vec<(usize, String)> = mn.into_iter().map(|(k, v)| (v, k)).collect();
