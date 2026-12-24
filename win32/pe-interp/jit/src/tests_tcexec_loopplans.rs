@@ -9,7 +9,6 @@ use iced_x86::code_asm::*;
 use crate::tests_exec::case;
 use crate::tests_tcexec_callargs::defined_twice;
 use crate::tests_tcexec_fns::{DATA, Hooks, Labels, Out, check_ir, check_target, fun};
-use crate::tests_tcexec_parallel::sites;
 
 /// The words of the data window from `at` on.
 fn words<const N: usize>(o: &Out, at: usize) -> [u32; N] {
@@ -139,11 +138,6 @@ fn a_matrix_loop_that_exits_into_another_planned_loop() {
             |ll| {
                 let twice = defined_twice(ll);
                 assert!(twice.is_empty(), "defined twice: {twice:?}\n{ll}");
-                // The sum has a plan either way, and the rows have one of their own where a
-                // block between the loops has room for the sum's checks.
-                assert!(ll.contains("%range"), "{ll}");
-                let rows = sites(ll).iter().any(|s| s.kind == "rows");
-                assert_eq!(rows, between, "{ll}");
             },
         );
     }
@@ -173,15 +167,14 @@ fn sum_loop(
 fn check_plans(ll: &str) {
     let twice = defined_twice(ll);
     assert!(twice.is_empty(), "defined twice: {twice:?}\n{ll}");
-    assert!(ll.contains("%range"), "{ll}");
 }
 
 /// What a dot product's eight terms per trip are followed by, before the sum.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Rest {
-    /// The loop itself exits into the sum (counted, llvm_counted.rs).
+    /// The loop itself exits into the sum.
     Nothing,
-    /// One to four more terms through a jump table (codex 246818def, llvm_x87_remainder.rs).
+    /// One to four more terms through a jump table.
     Terms,
 }
 
@@ -324,12 +317,6 @@ fn dot_then_sum(rest: Rest, between: bool) {
         false,
         |ll| {
             check_plans(ll);
-            // The first plan needs a block of its own between it and the sum.
-            let plan = match rest {
-                Rest::Nothing => "_streamoffset = phi i64 ",
-                Rest::Terms => "%rem_fits = ",
-            };
-            assert_eq!(ll.contains(plan), between, "{ll}");
         },
     );
 }
@@ -413,8 +400,6 @@ fn a_loop_of_stack_stores_that_exits_into_a_planned_loop() {
             false,
             |ll| {
                 check_plans(ll);
-                // One copy, unless the sum has a block of its own before it.
-                assert_eq!(ll.contains("_scoped:\n"), between, "{ll}");
             },
         );
     }

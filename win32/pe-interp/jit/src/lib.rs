@@ -105,8 +105,6 @@ mod tests_tcexec_entries;
 #[cfg(test)]
 mod tests_tcexec_fastint;
 #[cfg(test)]
-mod tests_tcexec_fma;
-#[cfg(test)]
 mod tests_tcexec_fns;
 #[cfg(test)]
 mod tests_tcexec_fnsave_mmx;
@@ -138,8 +136,6 @@ mod tests_tcexec_ops2;
 mod tests_tcexec_ops2_forget;
 #[cfg(test)]
 mod tests_tcexec_opt;
-#[cfg(test)]
-mod tests_tcexec_outline;
 #[cfg(test)]
 mod tests_tcexec_parallel;
 #[cfg(test)]
@@ -179,13 +175,9 @@ mod tests_tcexec_x87directed;
 #[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]
-mod tests_tcexec_x87pcdefault;
-#[cfg(test)]
 mod tests_tcexec_x87pcfixed;
 #[cfg(test)]
 mod tests_tcexec_x87pcvec;
-#[cfg(test)]
-mod tests_tcexec_x87pcwin;
 #[cfg(test)]
 mod tests_tcexec_x87values;
 #[cfg(test)]

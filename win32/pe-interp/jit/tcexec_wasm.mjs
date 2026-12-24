@@ -229,7 +229,7 @@ function instantiate(load) {
     new DataView(r.memory.buffer).setBigInt64(at(name), r.X.tcx_layout(k), true);
   });
   const state = {};
-  for (const name of ['tcx_parallel', 'tcx_spins', 'tcir_count', 'tcir_x87_pc_force', 'tcx_limit', 'tcx_requests']) state[name] = at(name);
+  for (const name of ['tcx_parallel', 'tcx_spins', 'tcir_count', 'tcx_limit', 'tcx_requests']) state[name] = at(name);
   return { ...r, C, state, st: r.X.tcx_st() >>> 0, mem: r.X.tcx_mem() >>> 0, memLen: r.X.tcx_mem_len() >>> 0 };
 }
 
@@ -303,7 +303,6 @@ function startCase(m, c) {
   dv.setUint8(m.state.tcx_parallel, c.parallel);
   dv.setUint32(m.state.tcx_spins, 0, true);
   for (let k = 0; k < 4; k++) dv.setBigUint64(m.state.tcir_count + 8 * k, 0n, true);
-  dv.setUint16(m.state.tcir_x87_pc_force, c.pc_force, true);
   dv.setUint32(m.state.tcx_limit, c.limit, true);
   // The loop barriers' request word, and the loop heads the runner's interpreter has its
   // safepoints at (none: a run without loop barriers).

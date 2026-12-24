@@ -126,7 +126,13 @@ fn emit(body: &Asm, name: &str, barriers: bool) -> (String, String) {
 fn flags(target: &str, ll: &str) -> (Vec<String>, Vec<String>) {
     if target == "x86_64" {
         // The host's, as every executed test's module (tests_tcexec_opt.rs).
-        return crate::tests_tcexec_fma::tool_args(ll);
+        let llc = crate::tests_tcexec_opt::llc_args(ll);
+        let llc = llc.chain(["-filetype=obj", "-relocation-model=pic"]);
+        let opt = crate::tests_tcexec_opt::opt_args(ll);
+        return (
+            opt.map(str::to_owned).collect(),
+            llc.map(str::to_owned).collect(),
+        );
     }
     let cfg = Config::for_target(target, "", String::new());
     (cfg.opt_args, cfg.llc_args)
@@ -874,157 +880,4 @@ fn the_barrier_checks_fail_without_the_barriers() {
             "{name}: {text}"
         );
     }
-}
-
-/// Which mode tests of kind `kind` (tests_tcexec_parallel.rs `sites`) the module of `case`
-/// has: lowered without its barriers (the plan fires, and the run then reaches no safepoint),
-/// and with them.
-fn plan_sites(test: &str, kind: &str, runs: usize, hooks: &Hooks, case: &dyn Fn() -> Fun) {
-    use crate::tests_tcexec_parallel::sites;
-    for dropped in [true, false] {
-        let seen = std::cell::Cell::new(None);
-        BARRIERS_DROPPED.set(dropped);
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            check_target(test, [case()], runs, hooks, false, false, |ll| {
-                seen.set(Some(sites(ll).iter().filter(|s| s.kind == kind).count()));
-            })
-        }));
-        BARRIERS_DROPPED.set(false);
-        match run {
-            Err(p) if !dropped => std::panic::resume_unwind(p),
-            Ok(()) if dropped => panic!("{test}: passed without its barrier"),
-            _ => {}
-        }
-        assert_eq!(
-            seen.get(),
-            Some(usize::from(dropped)),
-            "{test}: \"{kind}\" mode tests, barriers dropped: {dropped}"
-        );
-    }
-}
-
-/// llvm_ranges.rs `loops` plans no versioned copy of a block a barrier heads: a counted loop
-/// over the stack and fixed addresses (tests_tcexec_ranges.rs
-/// counted_loop_stack_and_absolute's) has its "range" copy without the barrier and none
-/// with it; with it every round's accesses are the x86 code's.
-#[test]
-fn no_range_copy_of_a_loop_with_a_barrier() {
-    if tool("opt").is_none() || tool("llc").is_none() {
-        eprintln!("no llvm-tools in the toolchain; skipped");
-        return;
-    }
-    let offsets = [0, 16, 32, 40, 47, 48, 57, 80];
-    plan_sites(
-        "no_range_copy_of_a_loop_with_a_barrier",
-        "range",
-        2 * offsets.len(),
-        &Hooks {
-            prep: &|k, ctx| {
-                ctx.cpu.fpu.st_top = 8;
-                ctx.cpu.fpu.control = 0x027f;
-                ctx.cpu.regs.eax = DATA + offsets[k / 2];
-                for i in 0..16 {
-                    ctx.memory.write::<f64>(DATA + 8 * i, 0.5 + i as f64);
-                }
-            },
-            ..Hooks::none()
-        },
-        &|| {
-            barrier(
-                "global and stack accumulators",
-                b(|a| {
-                    let mut again = a.create_label();
-                    a.mov(ebp, esp)?;
-                    a.mov(esp, eax)?;
-                    a.mov(ecx, 16)?;
-                    a.set_label(&mut again)?;
-                    a.fld(qword_ptr(esp))?;
-                    a.fadd(qword_ptr(esp))?;
-                    a.fadd(qword_ptr(DATA + 32))?;
-                    a.fst(qword_ptr(DATA + 40))?;
-                    a.fadd(qword_ptr(esp + 8))?;
-                    a.fst(qword_ptr(esp + 16))?;
-                    a.fadd(qword_ptr(esp))?;
-                    a.fstp(qword_ptr(esp + 8))?;
-                    a.mov(edx, dword_ptr(DATA + 40))?;
-                    a.mov(dword_ptr(esp + 24), edx)?;
-                    a.dec(ecx)?;
-                    a.jnz(again)?;
-                    a.mov(esp, ebp)?;
-                    a.ret()
-                }),
-            )
-        },
-    );
-}
-
-/// llvm_predicate.rs `uninterrupted` (the plans that test for other running guests once, at
-/// the function's entry) is false of a function with a barrier: a chain of five x87 maximum
-/// steps in a loop (tests_tcexec_x87win.rs tc_x87_window_extrema's) has its "extrema" copy
-/// without the barrier and none with it.
-#[test]
-fn no_entry_test_for_a_loop_with_a_barrier() {
-    if tool("opt").is_none() || tool("llc").is_none() {
-        eprintln!("no llvm-tools in the toolchain; skipped");
-        return;
-    }
-    let values = [
-        0x7ff0_0000_0000_0123u64,
-        0xfff8_1111_2222_3333,
-        (-0.0f64).to_bits(),
-        1,
-        (-1.0f64).to_bits(),
-        f64::INFINITY.to_bits(),
-    ];
-    plan_sites(
-        "no_entry_test_for_a_loop_with_a_barrier",
-        "extrema",
-        2 * values.len().pow(2),
-        &Hooks {
-            prep: &|k, ctx| {
-                let pair = k / 2;
-                ctx.cpu.regs.esi = DATA.wrapping_sub(0x100000);
-                ctx.cpu.regs.edi = if pair % 3 == 0 { DATA + 16 } else { DATA + 192 };
-                ctx.cpu.regs.ecx = if pair % 2 == 0 { 2 } else { 1 };
-                ctx.cpu.fpu.st_top = 8;
-                ctx.cpu.fpu.control = 0x027f;
-                let x = values[pair / values.len()];
-                let y = values[pair % values.len()];
-                let nan = values[0];
-                for (i, v) in [x, nan, y, x, nan, y, nan, nan, y, x, nan]
-                    .into_iter()
-                    .enumerate()
-                {
-                    ctx.memory.write::<u64>(DATA + i as u32 * 8, v);
-                }
-            },
-            ..Hooks::none()
-        },
-        &|| {
-            barrier(
-                "x87 maximum of five, each round",
-                b(|a| {
-                    let mut again = a.create_label();
-                    a.fld(qword_ptr(esi + 0x100000))?;
-                    a.set_label(&mut again)?;
-                    for i in 1..=5 {
-                        let mut skip = a.create_label();
-                        let addr = esi + 0x100000 + i * 8;
-                        a.fcom(qword_ptr(addr))?;
-                        a.fnstsw(ax)?;
-                        a.test(ah, 5)?;
-                        a.jp(skip)?;
-                        a.fstp(st0)?;
-                        a.fld(qword_ptr(addr))?;
-                        a.set_label(&mut skip)?;
-                    }
-                    a.add(esi, 40)?;
-                    a.dec(ecx)?;
-                    a.jnz(again)?;
-                    a.fstp(qword_ptr(edi))?;
-                    a.ret()
-                }),
-            )
-        },
-    );
 }

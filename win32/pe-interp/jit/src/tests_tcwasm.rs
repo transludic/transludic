@@ -371,7 +371,9 @@ pub(crate) fn begin(
         .flat_map(|(c, _)| c.iter().map(|(at, _)| at.to_string()))
         .collect();
     let opt = |v: Option<String>| v.unwrap_or("null".to_string());
-    let (parallel, pc_force, limit) = unsafe { (*m.parallel, *m.pc_force, *m.limit) };
+    let (parallel, limit) = unsafe { (*m.parallel, *m.limit) };
+    // The interpreter's (runtime fpu_pc.rs PC_FORCE), which the runner's runtime is set to.
+    let pc_force = runtime::x87_pc_force();
     let requests = unsafe { *m.requests };
     let heads: Vec<String> = heads.iter().map(u32::to_string).collect();
     let (tsc_calls, tsc_last) = runtime::tsc_state();

@@ -802,7 +802,6 @@ fn tc_mixed_xmm_locals() {
                     !ll.lines()
                         .any(|s| s.contains("call ") && s.contains("ptr %vx"))
                 );
-                assert!(ll.contains("ptr %vst, ptr %xmmb"));
             },
         );
     }
@@ -868,9 +867,6 @@ fn tc_xmm_paths() {
                 |ll| {
                     assert_eq!(ll.contains("label %b0, label %resume, !prof !5"), !join);
                     assert_eq!(ll.contains("%vx = alloca"), join || looped);
-                    if !looped {
-                        assert!(ll.contains("ptr %vst, ptr %xmmb"));
-                    }
                     let branch = ll
                         .split_once("\nb1:\n")
                         .unwrap()

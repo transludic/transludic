@@ -10,7 +10,8 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 /// The selected inlinable bodies for each caller and call site.
 #[derive(Default)]
 pub struct Indirect<'a> {
-    pub(super) shared: shared::Groups<'a>,
+    /// tc's Rust-mode plans, indexed by function and then block PC.
+    pub depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
     pub(super) sites: HashMap<u32, Sites<'a>>,
     /// Guest call instruction -> checked dispatch shim. Unlike the static
     /// promotions these do not require the target body in the caller.
@@ -381,7 +382,6 @@ impl<'a> Indirect<'a> {
             }
         }
         plan.signatures = abi::signatures(regions, &plan.summaries, &available);
-        plan.shared = shared::Groups::new(regions, &plan);
         plan
     }
 
@@ -726,7 +726,7 @@ pub(super) fn callback_entry(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) 
     {
         return None;
     }
-    let forwarded = leaf::forwardable(r, leaves, false, false);
+    let forwarded = leaf::forwardable(r, leaves, false);
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1;
     callback_loops(r, sites, leaves, &forwarded)
         .chained
@@ -788,7 +788,7 @@ impl Lx<'_> {
 
     pub(super) fn restore_call_flags(&mut self, flags: V) {
         if let Some(first) = self.copy_flags {
-            self.ops(first as usize..flags as usize + 1, None);
+            self.ops(first as usize..flags as usize + 1);
         }
         // A loop backedge is emitted after this block. Record each
         // cold use so it can receive its own flag expression once that
@@ -844,7 +844,6 @@ impl Lx<'_> {
             || self.exchange.is_some_and(|p| p.preheader == latch)
             || self.r.split
             || self.div_merges.contains(&caller)
-            || self.spill_slow
             || self.index_alias.is_some()
             || self.vmask != 0
             || c.cont != Some(latch as B)
@@ -855,11 +854,8 @@ impl Lx<'_> {
             || self.fast_suffix.is_some()
             || self.copy_flags.is_some()
             || self.linear_bases != 0
-            || self.stack_scope.is_some()
-            || self.aligned.is_some()
             || self.self_loop.is_some()
             || self.tail.is_some()
-            || self.repeat.is_some()
         {
             return false;
         }
@@ -879,9 +875,6 @@ impl Lx<'_> {
             || (exit.to as usize) <= latch
             || back.poll.is_some()
             || exit.poll.is_some()
-            || [caller, latch, exit.to as usize]
-                .iter()
-                .any(|&i| self.loops.get(i).is_some_and(Option::is_some))
         {
             return false;
         }
@@ -931,7 +924,7 @@ impl Lx<'_> {
         self.bi = latch;
         self.fast = 0..ops.len();
         self.fast_suffix = Some(suffix);
-        self.ops(0..body.len(), None);
+        self.ops(0..body.len());
         let _ = writeln!(
             self.body,
             "  {name}again = icmp ne i32 {}, 0\n  br i1 {name}again, label %{again}, label %{leave}",

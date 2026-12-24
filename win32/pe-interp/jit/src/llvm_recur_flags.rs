@@ -137,7 +137,7 @@ fn delay(r: &Region, bi: usize, from: &[Branch]) -> Option<(Vec<Op>, Vec<V>)> {
     // Flags must not feed another result, even via a different Param.
     let mut uses = 0;
     for op in ops.iter().chain([&last]) {
-        x87win::inputs(op, |v| {
+        inputs(op, |v| {
             uses += usize::from(matches!(ops[v as usize], Op::Param(P_FLAGS)))
         });
     }
@@ -226,7 +226,7 @@ fn preserved(r: &Region, entry: B, cont: B) -> Option<Region> {
                 continue;
             }
             let mut uses = 0;
-            x87win::inputs(op, |v| uses += usize::from(raw(b, v)));
+            inputs(op, |v| uses += usize::from(raw(b, v)));
             if uses != usize::from(pass.is_some()) {
                 return None;
             }

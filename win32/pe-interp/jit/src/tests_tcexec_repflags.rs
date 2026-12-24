@@ -612,10 +612,9 @@ fn run_caller(ctx: &mut Context, m: &Loaded, prep: &dyn Fn(&mut Context), want: 
     }
 }
 
-/// A leaf with x87 code, the compare and a bare ret: llvm_leaf.rs split_returns gives the edge
-/// that carries the last compare's flags a ret block of its own (the block after the leaf's
-/// three: `b3`), and the edge from the head's test of ecx keeps the first one. The x87 stack
-/// is as it came in but for the register `fstp st(0)` popped.
+/// A leaf with x87 code, the compare and a bare ret: the flags come from the last compare, or,
+/// with nothing compared, from the head's compare of edx. The x87 stack is as it came in but
+/// for the register `fstp st(0)` popped.
 #[test]
 fn tc_rep_compare_in_an_x87_leaf() {
     let _serial = crate::tests_exec::serial();
@@ -627,10 +626,6 @@ fn tc_rep_compare_in_an_x87_leaf() {
         a.ret()
     }));
     assert_eq!(blocks, 3);
-    assert!(
-        called.contains("\nb3:\n") && !called.contains("\nb4:\n"),
-        "one more ret block:\n{called}"
-    );
     let support = stubs(&BTreeSet::from([LEAF]));
     let name = "tc_rep_compare_in_an_x87_leaf";
     let Some(m) = load_modules(&[&calling, &called, &support], name, &[CODE, LEAF]) else {

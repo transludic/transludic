@@ -30,6 +30,7 @@ pub mod stubreport;
 mod tests_tcgeneric {
     pub(crate) fn written(_native: bool, _ll: &str) {}
 }
+pub use codegen::func::x87_test_plan;
 pub use codegen::{RUSTFMT, SSE32};
 
 /// tc --report-indirect (State::report_indirect).

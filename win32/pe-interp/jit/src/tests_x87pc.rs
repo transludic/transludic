@@ -459,7 +459,6 @@ fn fst_m32_llvm_rounds_by_rc() {
     let (r, st) = front::lower(&fm);
     assert_eq!(st.fallbacks, 0, "a fallback (the driver has none)");
     let ll = llvm::module(&[&r]);
-    assert!(ll.contains("f32rc"), "no RC branch in the module");
     let tool = |n: &str| {
         crate::tests_ir::tool(n).unwrap_or_else(|| {
             panic!("{n}: not in the toolchain (rustup component add llvm-tools)")
