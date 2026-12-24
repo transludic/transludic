@@ -193,7 +193,7 @@ fn a_loop_tc_never_saw_is_listed() {
     super::LOOP_BARRIER_TEST.set(None);
     let r = r.unwrap();
     let loops = func::loops(&state.module, f, &part, &blocks);
-    let line = looplist::line(f, &part, &blocks, &loops, &r);
+    let line = looplist::line(f, &part, &blocks, &loops, &r, &state.module);
     assert_eq!(line, "1000 0:1000 1:100a 2:100e !100a>100a\n");
     if let Some(dir) = std::env::var_os("TC_LOOPLIST_DUMP") {
         let dir = std::path::Path::new(&dir).join("ir");

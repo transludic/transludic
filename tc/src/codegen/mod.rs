@@ -1984,7 +1984,7 @@ regs.esp = {stack_pointer:#x};
                 ir.lowered.push((f.entry, n, instrs));
                 if func::loop_barriers() && !self.module.is_flat_dos() {
                     let loops = func::loops(self.module, f, &part, blocks);
-                    let line = looplist::line(f, &part, blocks, &loops, &r);
+                    let line = looplist::line(f, &part, blocks, &loops, &r, self.module);
                     ir.loops.push_str(&line);
                 }
                 // Only the full module tells us whether an indirect wrapper

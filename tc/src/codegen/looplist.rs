@@ -5,8 +5,10 @@
 //!
 //! A line per function: its entry, then its IR blocks as `<index>:<pc>`; a loop head goes on
 //! `:<what>:<from>,<from>`, the blocks (their pcs) whose jump back tc counted. What:
-//! - `bar-<why>`: it has a barrier (func::Loop::why);
-//! - `left-<why>-<exit>[-mem]`: it has none; see `Exit`;
+//! - `bar-<why>`: it has a barrier (func::Loop::why; of the waits, waits.rs `Waits::why`);
+//! - `left-<why>-<exit>[-mem]`: it has none; see `Exit`; with `+access`, that it goes through
+//!   memory is what shows that it ends (waits.rs `Waits::by_access`);
+//! - with `+turn` on either: it hands over when threads take turns (func::spin_heads);
 //! - `rep`: a repeated string instruction, in a block of its own (front::tcfn, End::Rep).
 //!
 //! Then `!<from>><to>` for each jump back in the IR that tc did not count (`unseen`), or
@@ -477,17 +479,24 @@ pub(super) fn line(
     blocks: &HashMap<u32, Block>,
     loops: &BTreeMap<u32, Loop>,
     r: &ir::Region,
+    module: &crate::Module,
 ) -> String {
     let back = jumps_back(f, part, blocks);
     let reps = reps(f, blocks);
     let mut steps: Option<Steps> = None;
+    let mut waits = super::waits::Waits::new(module, f, part, blocks);
+    let turns = func::spin_heads(module, f, part, blocks);
     let mut s = format!("{:x}", f.entry);
     for (k, b) in r.blocks.iter().enumerate() {
         let _ = write!(s, " {k}:{:x}", b.pc);
         if let Some(l) = loops.get(&b.pc) {
             let from = &back[&b.pc];
             if l.barrier {
-                let _ = write!(s, ":bar-{}", l.why);
+                let why = match l.why {
+                    "wait" => waits.why(b.pc),
+                    why => why,
+                };
+                let _ = write!(s, ":bar-{why}");
             } else {
                 let tcs: Vec<u32> = from.iter().map(|&(b, _)| b).collect();
                 let (e, mem) = exit(
@@ -497,6 +506,12 @@ pub(super) fn line(
                 );
                 let e = format!("{e:?}").to_lowercase();
                 let _ = write!(s, ":left-{}-{e}{}", l.why, if mem { "-mem" } else { "" });
+                if waits.by_access(b.pc) {
+                    s.push_str("+access");
+                }
+            }
+            if turns.contains_key(&b.pc) {
+                s.push_str("+turn");
             }
             let from: BTreeSet<u32> = from.iter().map(|&(_, p)| p).collect();
             let from: Vec<String> = from.iter().map(|p| format!("{p:x}")).collect();
