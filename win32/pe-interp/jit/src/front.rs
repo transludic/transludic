@@ -3596,7 +3596,9 @@ impl<'a> Fe<'a> {
     /// them: CF = the bit, the other flags kept; then set, cleared or flipped. A register or
     /// immediate offset into a register or memory operand is taken modulo its width; a register
     /// offset into memory is bit-string addressing, signed (a 16-bit register's as an i16),
-    /// the dword at the operand's address + (offset >> 5) * 4 and its bit offset & 31.
+    /// touching a word of the operand's size (Intel SDM vol. 2A BT: 2 bytes at
+    /// addr + (offset >> 4) * 2 with bit offset & 15, or 4 bytes at addr + (offset >> 5) * 4
+    /// with bit offset & 31).
     fn bit_test(&mut self, i: &Instruction, addr: Option<V>) {
         let m = i.mnemonic();
         let size = op_size(i, 0);
@@ -3610,11 +3612,12 @@ impl<'a> Fe<'a> {
             } else {
                 off
             };
-            let dw = self.binc(Bin::ShrS, off, 5);
-            let dw = self.binc(Bin::Shl, dw, 2);
-            let at = self.bin(Bin::Add, addr.expect("memory operand"), dw);
-            let v = self.load(4, false, at);
-            (Some(at), v, self.binc(Bin::And, off, 31))
+            let (shift, scale, mask) = if size == 2 { (4, 1, 15) } else { (5, 2, 31) };
+            let word = self.binc(Bin::ShrS, off, shift);
+            let word = self.binc(Bin::Shl, word, scale);
+            let at = self.bin(Bin::Add, addr.expect("memory operand"), word);
+            let v = self.load(size, false, at);
+            (Some(at), v, self.binc(Bin::And, off, mask))
         } else {
             let v = self.read(i, 0, size, addr);
             let n = self.read(i, 1, size, addr);
@@ -3642,7 +3645,7 @@ impl<'a> Fe<'a> {
             _ => self.bin(Bin::Xor, v, b),
         };
         match at {
-            Some(at) => self.store(4, at, new),
+            Some(at) => self.store(size, at, new),
             None => self.write(i, 0, size, addr, new),
         }
     }

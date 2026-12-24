@@ -1304,6 +1304,8 @@ fn bit_offset(ctx: &Context, i: &Dec) -> i32 {
 /// The word of the bit string bt* addresses with a register index, and the bit in it: a word of
 /// the operand's size, the signed offset / the operand's bits away (Intel SDM vol. 2A BT: 2
 /// bytes at the effective address + 2 * (BitOffset DIV 16), or 4 at + 4 * (BitOffset DIV 32)).
+/// Under 16-bit addressing (`addr16`), the signed byte delta wraps within the 64 KB segment
+/// offset before adding the segment base (Intel SDM vol. 1 3.3.6, 3.7.5).
 fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
     let off = bit_offset(ctx, i);
     let (words, bit) = if size_of(i, 0) == 2 {
@@ -1311,7 +1313,19 @@ fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
     } else {
         ((off >> 5) * 4, off & 31)
     };
-    (ea(ctx, i).wrapping_add(words as u32), bit as u32)
+    let at = if addr16(i.instr) {
+        let ofs = ea_offset_any(ctx, i.instr).wrapping_add(words as u32) & 0xffff;
+        let base = if ctx.cpu.real_mode {
+            let seg = reg_get(ctx, i.memory_segment()) as u16;
+            crate::segofs::segofs(seg, 0)
+        } else {
+            segment_base(ctx, i.memory_segment())
+        };
+        base.wrapping_add(ofs)
+    } else {
+        ea(ctx, i).wrapping_add(words as u32)
+    };
+    (at, bit as u32)
 }
 
 /// A locked instruction (or xchg with memory, locked by definition) on its memory operand, done

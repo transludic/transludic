@@ -1245,3 +1245,71 @@ fn zero_count_shift_rotate_accesses_memory() {
         );
     }
 }
+
+/// 16-bit bt/bts/btr/btc m16, r16 in front.rs::bit_test uses 2-byte word loads and stores
+/// (stride 2, shift 4, mask 15) rather than 4-byte dword accesses (Intel SDM vol. 2A BT).
+#[test]
+fn bit_test_16_bit_uses_two_byte_word() {
+    let lower_sizes = |bytes: &[u8]| {
+        let mut code = bytes.to_vec();
+        code.push(0xc3);
+        let blocks = tc_blocks(&[(0x1000, &code)]);
+        let f = front::tcfn::form(0x1000, &[(0x1000, &blocks[0].1[..])]).expect("formed");
+        let (r, st) = front::tcfn::lower(&f);
+        assert_eq!(st.fallbacks, 0, "{bytes:02x?}");
+        verify(&r).unwrap();
+        let ops: Vec<_> = r
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().cloned())
+            .collect();
+        let loads = ops
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Load { size, .. } => Some(size),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let stores = ops
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Store { size, .. } => Some(size),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (loads, stores)
+    };
+
+    // 16-bit forms: bt/bts/btr/btc word ptr [ebx], cx
+    for &(bytes, writes) in &[
+        (&[0x66, 0x0f, 0xa3, 0x0b][..], false),
+        (&[0x66, 0x0f, 0xab, 0x0b], true),
+        (&[0x66, 0x0f, 0xb3, 0x0b], true),
+        (&[0x66, 0x0f, 0xbb, 0x0b], true),
+    ] {
+        let (loads, stores) = lower_sizes(bytes);
+        // The bit-string load is 2 bytes; ret's return-address load is 4 bytes.
+        assert_eq!(loads, vec![2, 4], "loads for {bytes:02x?}");
+        assert_eq!(
+            stores,
+            if writes { vec![2] } else { vec![] },
+            "stores for {bytes:02x?}"
+        );
+    }
+
+    // 32-bit forms keep 4-byte loads and stores: bt/bts/btr/btc dword ptr [ebx], ecx
+    for &(bytes, writes) in &[
+        (&[0x0f, 0xa3, 0x0b][..], false),
+        (&[0x0f, 0xab, 0x0b], true),
+        (&[0x0f, 0xb3, 0x0b], true),
+        (&[0x0f, 0xbb, 0x0b], true),
+    ] {
+        let (loads, stores) = lower_sizes(bytes);
+        assert_eq!(loads, vec![4, 4], "loads for {bytes:02x?}");
+        assert_eq!(
+            stores,
+            if writes { vec![4] } else { vec![] },
+            "stores for {bytes:02x?}"
+        );
+    }
+}
