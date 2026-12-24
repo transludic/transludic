@@ -1,0 +1,1672 @@
+//! facts.rs (deusex-web issue 2972): each fact on a small function, strict and private frame.
+//! The functions are x86 through tc's front end (`tcfn::form`, `lower`), as tc makes them.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use iced_x86::code_asm::*;
+use iced_x86::{Decoder, DecoderOptions, IcedError};
+
+use crate::facts::*;
+use crate::front::{self, Formed};
+use crate::ir::{self, Region};
+use crate::tests_tcexec_fns::{assemble, b, blocks_of};
+
+const F: u32 = 0x1000;
+const G: u32 = 0x2000;
+/// No function is there.
+const NOWHERE: u32 = 0x9000;
+
+const STRICT: Options = Options {
+    mode: Mode::Strict,
+    div_side: false,
+    table_side: true,
+    callee_keeps: false,
+    pointer: POINTER_UNKNOWN,
+    fault_flags: true,
+};
+const PRIVATE: Options = Options {
+    mode: Mode::Private,
+    ..STRICT
+};
+
+type Body = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+
+/// The function `body` assembles to at `pc`; `extra`: more block starts; `with`: the front
+/// end's settings.
+fn region_with(pc: u32, body: Body, extra: &[u32], with: impl FnOnce(Formed) -> Formed) -> Region {
+    let code = assemble(&b(body), pc, "facts");
+    let blocks = blocks_of(&code, pc, extra);
+    let refs = blocks.iter().map(|(p, v)| (*p, &v[..])).collect::<Vec<_>>();
+    let f = with(front::tcfn::form(pc, &refs).unwrap());
+    let r = front::tcfn::lower(&f).0;
+    ir::verify(&r).unwrap();
+    r
+}
+
+fn region(pc: u32, body: Body) -> Region {
+    region_with(pc, body, &[], |f| f)
+}
+
+/// The addresses of `body`'s instructions at `pc`.
+fn ips(pc: u32, body: Body) -> Vec<u32> {
+    let code = assemble(&b(body), pc, "facts");
+    let mut d = Decoder::with_ip(32, &code, pc as u64, DecoderOptions::NONE);
+    let mut v = Vec::new();
+    while d.can_decode() {
+        v.push(d.decode().ip32());
+    }
+    v
+}
+
+fn facts(regions: &[Region], opt: Options) -> Facts {
+    let facts = analyze(&regions.iter().collect::<Vec<_>>(), opt, &|_| None);
+    checked(&facts);
+    facts
+}
+
+/// What holds of any facts: the backward pass over a function's blocks agrees with the forward
+/// one, and a call site the front end found the flags dead at has no reader after it.
+fn checked(facts: &Facts) {
+    for (pc, f) in &facts.funcs {
+        let s = f.sum;
+        if f.flags_why != Some(Why::Recursion) && f.flags_why != Some(Why::NotTc) {
+            assert_eq!(
+                f.flags_live,
+                [s.flags_read, s.flags_side, s.flags_pass],
+                "{pc:x}"
+            );
+        }
+        for x in f.sites.iter().filter(|x| x.kind == SiteKind::Call) {
+            let all = (x.after[0] | x.after[1] | x.after[2]) & ARITH;
+            assert!(!x.flags_dead || all == 0, "{:x}: {all:x}", x.at);
+            assert!(!x.flags_carry_only || all & !1 == 0, "{:x}: {all:x}", x.at);
+        }
+    }
+}
+
+/// One function alone: its facts, strict and private.
+fn both(body: Body) -> (FuncFacts, FuncFacts) {
+    let r = [region(F, body)];
+    (
+        facts(&r, STRICT).funcs[&F].clone(),
+        facts(&r, PRIVATE).funcs[&F].clone(),
+    )
+}
+
+fn kept(f: &FuncFacts, k: usize) -> bool {
+    f.sum.kept & (1 << k) != 0
+}
+
+#[test]
+fn save_and_restore_is_private_only() {
+    // The pop is in another block than the push: within one block the front end hands the
+    // pushed value to the pop itself, and there is no load to trust or not.
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.push(ebx)?;
+        a.mov(ebx, 1u32)?;
+        a.jecxz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    assert_eq!(s.sum.cleanup, Cleanup::Known(0));
+    assert_eq!(p.sum.cleanup, Cleanup::Known(0));
+    // Strict doesn't trust the load that pops it.
+    assert!(!kept(&s, EBX));
+    assert_eq!(s.reg_why[EBX], Some(Why::Memory));
+    assert!(!s.sum.contract());
+    assert!(kept(&p, EBX));
+    assert!(p.sum.contract());
+    // Untouched registers are kept either way; eax too here.
+    assert_eq!(s.sum.kept, ALL & !(1 << EBX));
+    assert_eq!(p.sum.kept, ALL);
+    // The one a run-time check of the rule compares.
+    assert_eq!(p.sum.guarded, 1 << EBX);
+    assert_eq!(s.sum.guarded, 0);
+    // Saving it isn't reading it (private); strict sees a store of it. ecx is the branch's.
+    assert_eq!(p.sum.reads, 1 << 1);
+    assert_eq!(s.sum.reads, 1 << EBX | 1 << 1);
+    // In one block the front end forwards it, and strict keeps it too.
+    let (s, _) = both(|a| {
+        a.push(ebx)?;
+        a.mov(ebx, 1u32)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    assert!(kept(&s, EBX));
+    assert_eq!(s.sum.guarded, 0);
+}
+
+#[test]
+fn strict_keeps_by_arithmetic() {
+    let (s, p) = both(|a| {
+        a.add(ebx, 8i32)?;
+        a.mov(ecx, ebx)?;
+        a.sub(ebx, 8i32)?;
+        a.mov(eax, dword_ptr(ecx))?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert!(f.sum.contract());
+        assert_eq!(f.sum.kept, ALL & !0b11);
+        assert_eq!(f.sum.guarded, 0);
+        // ebx is used (the load's address); it is the same at every block boundary.
+        assert_eq!(f.sum.reads, 1 << EBX);
+        assert_eq!(f.sum.may_write, 0b11);
+    }
+}
+
+#[test]
+fn ret_n() {
+    let (s, p) = both(|a| a.ret_1(8u32));
+    assert_eq!(s.sum.cleanup, Cleanup::Known(8));
+    assert_eq!(p.sum.cleanup, Cleanup::Known(8));
+    assert!(s.sum.contract());
+}
+
+#[test]
+fn returns_that_disagree() {
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.ret_1(4u32)?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.lost(), Some(Why::ReturnsDisagree));
+        assert!(!f.sum.contract());
+        // The registers are still what they were at each return.
+        assert_eq!(f.sum.kept, ALL);
+    }
+}
+
+#[test]
+fn loop_that_moves_esp() {
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.set_label(&mut l)?;
+        a.push(eax)?;
+        a.dec(ecx)?;
+        a.jnz(l)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.lost(), Some(Why::Disagree));
+        // The loop's block is the entry: esp differs between the entry and the back edge.
+        assert_eq!(f.blocks[0].esp, None);
+        assert_eq!(f.esp_lost, Some((F, Why::Disagree)));
+    }
+}
+
+#[test]
+fn dynamic_esp() {
+    // Without a frame pointer nothing brings esp back.
+    let (s, _) = both(|a| {
+        a.sub(esp, eax)?;
+        a.ret()
+    });
+    assert_eq!(s.lost(), Some(Why::EspDynamic));
+    // With one, the cleanup is known though the blocks after the `sub` have no esp.
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, eax)?;
+        a.test(ecx, ecx)?;
+        a.jz(l)?;
+        a.mov(dword_ptr(ebp - 8), ecx)?;
+        a.set_label(&mut l)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.sum.cleanup, Cleanup::Known(0));
+        assert_eq!(f.blocks[0].esp, Some(0));
+        let after: Vec<_> = f.blocks[1..].iter().map(|b| (b.esp, b.ebp)).collect();
+        assert_eq!(after, [(None, Some(-4)), (None, Some(-4))]);
+        assert_eq!(f.esp_lost.map(|l| l.1), Some(Why::EspDynamic));
+        // The cleanup comes from ebp by arithmetic.
+        assert_eq!(f.sum.guarded & (1 << ESP), 0);
+    }
+    assert!(!kept(&s, EBP));
+    assert!(kept(&p, EBP));
+    assert_eq!(p.sum.guarded, 1 << EBP);
+    // A store through the moved esp may land anywhere in the frame: the saved ebp too.
+    let (_, p) = both(|a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, eax)?;
+        a.mov(dword_ptr(esp), ecx)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    assert_eq!(p.sum.cleanup, Cleanup::Known(0));
+    assert_eq!(p.reg_why[EBP], Some(Why::Memory));
+    assert_eq!(p.counts.stores.stack, 1);
+}
+
+#[test]
+fn and_esp() {
+    let (s, _) = both(|a| {
+        a.and(esp, -16i32)?;
+        a.ret()
+    });
+    assert_eq!(s.lost(), Some(Why::AndEsp));
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.and(esp, -16i32)?;
+        a.test(ecx, ecx)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    assert_eq!(s.sum.cleanup, Cleanup::Known(0));
+    assert_eq!(s.esp_lost.map(|l| l.1), Some(Why::AndEsp));
+    assert!(p.sum.contract());
+    assert!(!s.sum.contract());
+    // Aligning esp isn't exposing the frame.
+    assert_eq!(p.escape, None);
+}
+
+#[test]
+fn unknown_callees() {
+    let (s, p) = both(|a| {
+        a.call(NOWHERE as u64)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.lost(), Some(Why::CallNotLowered(NOWHERE)));
+        assert_eq!(f.sum.kept, 0);
+        assert_eq!(f.reg_why[EBX], Some(Why::CallNotLowered(NOWHERE)));
+        assert_eq!(f.counts.calls_direct, 1);
+        assert_eq!(f.sites.len(), 1);
+        assert_eq!(f.sites[0].target, Some(NOWHERE));
+        assert!(f.sites[0].esp_known);
+    }
+    let (s, _) = both(|a| {
+        a.call(eax)?;
+        a.ret()
+    });
+    assert_eq!(s.lost(), Some(Why::IndirectCall));
+    assert_eq!(s.counts.calls_indirect, 1);
+    assert_eq!(s.sites[0].target, None);
+    assert_eq!(s.sum.reads, ALL);
+}
+
+#[test]
+fn callee_summaries_carry() {
+    let regions = [
+        region(F, |a| {
+            a.push(5i32)?;
+            a.call(G as u64)?;
+            a.ret()
+        }),
+        region(G, |a| {
+            a.mov(ebx, dword_ptr(esp + 4))?;
+            a.ret_1(4u32)
+        }),
+    ];
+    for opt in [STRICT, PRIVATE] {
+        let facts = facts(&regions, opt);
+        let (f, g) = (&facts.funcs[&F], &facts.funcs[&G]);
+        assert_eq!(g.sum.cleanup, Cleanup::Known(4));
+        // The callee popped the argument.
+        assert_eq!(f.sum.cleanup, Cleanup::Known(0));
+        let cont = BlockFacts {
+            reached: true,
+            esp: Some(0),
+            ebp: None,
+            // It returns with the flags it was entered with.
+            flags: [0, 0, FLAGS_IN],
+            flags_sibling: 0,
+        };
+        assert_eq!(f.blocks[1], cont);
+        assert_eq!(f.reg_why[EBX], Some(Why::CalleeWrites(G, EBX as u8)));
+        assert_eq!(facts.root(Why::CalleeWrites(G, EBX as u8)), Why::Memory);
+        assert_eq!(facts.no_contract(F), Some(Why::Memory));
+        assert_eq!(f.sum.kept, ALL & !(1 << EBX));
+        assert_eq!(f.sum.may_write, 1 << EBX);
+    }
+}
+
+#[test]
+fn self_recursion() {
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.push(esi)?;
+        a.dec(eax)?;
+        a.jz(l)?;
+        a.call(F as u64)?;
+        a.set_label(&mut l)?;
+        a.pop(esi)?;
+        a.ret()
+    });
+    assert_eq!(s.sum.cleanup, Cleanup::Known(0));
+    assert!(p.sum.contract());
+    assert_eq!(p.sum.kept, ALL & !1);
+    assert!(!kept(&s, ESI));
+}
+
+#[test]
+fn two_function_cycle() {
+    let f: Body = |a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.push(eax)?;
+        a.call(G as u64)?;
+        a.set_label(&mut l)?;
+        a.ret()
+    };
+    let regions = [
+        region(F, f),
+        region(G, |a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.dec(eax)?;
+            a.call(F as u64)?;
+            a.ret_1(4u32)
+        }),
+    ];
+    let facts1 = facts(&regions, STRICT);
+    assert_eq!(facts1.funcs[&F].sum.cleanup, Cleanup::Known(0));
+    assert_eq!(facts1.funcs[&G].sum.cleanup, Cleanup::Known(4));
+    assert_eq!(facts1.funcs[&F].sum.kept, ALL & !1);
+    assert_eq!(facts1.funcs[&G].sum.kept, ALL & !1);
+
+    // The same caller with a callee that doesn't pop the argument: the two ways into its
+    // `ret` disagree, and the callee has that from its caller.
+    let regions = [
+        region(F, f),
+        region(G, |a| {
+            a.call(F as u64)?;
+            a.ret()
+        }),
+    ];
+    let facts2 = facts(&regions, STRICT);
+    assert_eq!(facts2.funcs[&F].lost(), Some(Why::Disagree));
+    assert_eq!(facts2.funcs[&G].lost(), Some(Why::CalleeCleanup(F)));
+    assert_eq!(facts2.no_contract(G), Some(Why::Disagree));
+
+    // A cycle with no way out never returns: nothing to disagree about.
+    let regions = [
+        region(F, |a| {
+            a.call(G as u64)?;
+            a.ret()
+        }),
+        region(G, |a| {
+            a.call(F as u64)?;
+            a.ret_1(4u32)
+        }),
+    ];
+    let facts3 = facts(&regions, STRICT);
+    assert_eq!(facts3.funcs[&F].sum.cleanup, Cleanup::NoReturn);
+    assert_eq!(facts3.funcs[&G].sum.cleanup, Cleanup::NoReturn);
+    assert_eq!(facts3.funcs[&F].counts.reached, 1);
+}
+
+#[test]
+fn split_region() {
+    let body: Body = |a| {
+        a.push(ebx)?;
+        a.pop(ebx)?;
+        a.ret()
+    };
+    let r = [region_with(F, body, &[], |f| {
+        f.with_siblings(HashSet::from([F + 0x100]))
+    })];
+    assert!(r[0].split);
+    for opt in [STRICT, PRIVATE] {
+        let f = &facts(&r, opt).funcs[&F];
+        assert_eq!(f.lost(), Some(Why::Split));
+        assert_eq!(f.sum.kept, 0);
+        assert!(f.split);
+    }
+}
+
+#[test]
+fn local_passed_by_address() {
+    let regions = [
+        region(F, |a| {
+            a.push(ebx)?;
+            a.push(0i32)?;
+            a.lea(eax, dword_ptr(esp))?;
+            a.push(eax)?;
+            a.call(G as u64)?;
+            a.add(esp, 8i32)?;
+            a.pop(ebx)?;
+            a.ret()
+        }),
+        region(G, |a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.mov(dword_ptr(eax), 7u32)?;
+            a.ret()
+        }),
+    ];
+    // Private frame takes the callee to stay off the caller's saved register (here it writes
+    // the local beside it); strict takes nothing.
+    let p = &facts(&regions, PRIVATE).funcs[&F];
+    assert!(kept(p, EBX));
+    assert!(!kept(&facts(&regions, STRICT).funcs[&F], EBX));
+    // The frame is exposed: the local's address was stored (pushed).
+    assert_eq!(p.escape, Some((F, Escape::Stored)));
+    assert_eq!(p.counts.escapes, 1);
+}
+
+#[test]
+fn frame_accesses_and_escapes() {
+    // An argument read, a local written, the return address popped: all at known offsets,
+    // and no stack address goes anywhere.
+    let (s, p) = both(|a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(dword_ptr(esp - 4), eax)?;
+        a.mov(ecx, dword_ptr(eax))?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        let loads = Accesses {
+            all: 3,
+            frame: 2,
+            args: 2,
+            stack: 0,
+        };
+        assert_eq!(f.counts.loads, loads);
+        assert_eq!((f.counts.ret_loads, f.counts.ret_loads_frame), (1, 1));
+        assert_eq!(f.counts.stores.frame, 1);
+        assert_eq!(f.counts.stores.args, 0);
+        assert_eq!(f.escape, None);
+    }
+    // An indexed local: a stack address at an unknown offset, used at once.
+    let (s, _) = both(|a| {
+        a.lea(eax, dword_ptr(esp + ecx * 4 - 64))?;
+        a.mov(eax, dword_ptr(eax))?;
+        a.ret()
+    });
+    assert_eq!(s.counts.loads.stack, 1);
+    assert_eq!(s.escape, None);
+    // Stored through another pointer.
+    let (s, _) = both(|a| {
+        a.lea(eax, dword_ptr(esp - 8))?;
+        a.mov(dword_ptr(ecx), eax)?;
+        a.ret()
+    });
+    assert_eq!(s.escape, Some((F, Escape::Stored)));
+    // In ecx at a call nothing is known of; in ebx it isn't an argument.
+    let (s, _) = both(|a| {
+        a.lea(ecx, dword_ptr(esp - 8))?;
+        a.call(NOWHERE as u64)?;
+        a.ret()
+    });
+    assert_eq!(s.escape, Some((F, Escape::Passed)));
+    let (s, _) = both(|a| {
+        a.lea(ebx, dword_ptr(esp - 8))?;
+        a.call(NOWHERE as u64)?;
+        a.ret()
+    });
+    assert_eq!(s.escape, None);
+    // A known callee that doesn't read ecx, and one that does.
+    let caller: Body = |a| {
+        a.lea(ecx, dword_ptr(esp - 8))?;
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let quiet = [region(F, caller), region(G, |a| a.ret())];
+    assert_eq!(facts(&quiet, PRIVATE).funcs[&F].escape, None);
+    let reader = [
+        region(F, caller),
+        region(G, |a| {
+            a.mov(dword_ptr(ecx), 1u32)?;
+            a.ret()
+        }),
+    ];
+    assert_eq!(
+        facts(&reader, PRIVATE).funcs[&F].escape,
+        Some((F, Escape::Passed))
+    );
+    // Arithmetic that isn't an offset: still an address for all the analysis knows, exposed
+    // once it is stored. A few bits of one are no address.
+    let (s, _) = both(|a| {
+        a.lea(eax, dword_ptr(esp - 8))?;
+        a.shr(eax, 4u32)?;
+        a.ret()
+    });
+    assert_eq!(s.escape, None);
+    let (s, _) = both(|a| {
+        a.lea(eax, dword_ptr(esp - 8))?;
+        a.shr(eax, 4u32)?;
+        a.mov(dword_ptr(ebx), eax)?;
+        a.ret()
+    });
+    assert_eq!(s.escape, Some((F, Escape::Stored)));
+    let (s, _) = both(|a| {
+        a.lea(eax, dword_ptr(esp - 8))?;
+        a.shr(eax, 28u32)?;
+        a.mov(dword_ptr(ebx), eax)?;
+        a.ret()
+    });
+    assert_eq!(s.escape, None);
+    // An op the analysis doesn't follow.
+    let (s, _) = both(|a| {
+        a.lea(ecx, dword_ptr(esp - 8))?;
+        a.xor(edx, edx)?;
+        a.div(ecx)?;
+        a.ret()
+    });
+    assert_eq!(s.escape, Some((F, Escape::Computed)));
+    // esp after a callee with no cleanup is still a stack address: pushing it exposes.
+    let (s, _) = both(|a| {
+        a.call(NOWHERE as u64)?;
+        a.lea(eax, dword_ptr(esp + 8))?;
+        a.mov(dword_ptr(ebx), eax)?;
+        a.ret()
+    });
+    assert_eq!(s.escape.map(|e| e.1), Some(Escape::Stored));
+    assert_eq!(s.counts.loads.stack, 1);
+}
+
+#[test]
+fn stores_between_save_and_restore() {
+    // Through a pointer the analysis doesn't know: strict rejects, private accepts.
+    let (s, p) = both(|a| {
+        a.push(ebx)?;
+        a.mov(dword_ptr(eax), ecx)?;
+        a.mov(ebx, ecx)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    assert!(!kept(&s, EBX));
+    assert!(kept(&p, EBX));
+    // At a known frame address over the slot: private rejects too (a byte of it is enough).
+    let (_, p) = both(|a| {
+        a.push(ebx)?;
+        a.mov(byte_ptr(esp + 3), 5u32)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    assert!(!kept(&p, EBX));
+    assert_eq!(p.reg_why[EBX], Some(Why::Memory));
+    let (_, p) = both(|a| {
+        a.push(ebx)?;
+        a.mov(dword_ptr(esp), 5u32)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    assert_eq!(p.reg_why[EBX], Some(Why::Written));
+    // Beside the slot: kept.
+    let (_, p) = both(|a| {
+        a.push(ebx)?;
+        a.mov(dword_ptr(esp + 8), 5u32)?;
+        a.mov(dword_ptr(esp - 4), 5u32)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    assert!(kept(&p, EBX));
+    // rep stos into the frame: any slot may be gone.
+    let (_, p) = both(|a| {
+        a.push(ebx)?;
+        a.push(edi)?;
+        a.lea(edi, dword_ptr(esp - 64))?;
+        a.rep().stosd()?;
+        a.pop(edi)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    assert!(!kept(&p, EBX));
+    assert_eq!(p.escape, None);
+    // rep stos somewhere else: taken to miss.
+    let (_, p) = both(|a| {
+        a.push(ebx)?;
+        a.push(edi)?;
+        a.mov(edi, eax)?;
+        a.rep().stosd()?;
+        a.pop(edi)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    assert!(kept(&p, EBX) && kept(&p, EDI));
+    assert_eq!(p.sum.cleanup, Cleanup::Known(0));
+}
+
+#[test]
+fn slots_below_a_call_are_the_callees() {
+    let regions = [
+        region(F, |a| {
+            a.mov(dword_ptr(esp - 8), ebx)?;
+            a.call(G as u64)?;
+            a.mov(ebx, dword_ptr(esp - 8))?;
+            a.ret()
+        }),
+        region(G, |a| a.ret()),
+    ];
+    let f = &facts(&regions, PRIVATE).funcs[&F];
+    assert_eq!(f.sum.cleanup, Cleanup::Known(0));
+    assert_eq!(f.reg_why[EBX], Some(Why::Memory));
+}
+
+#[test]
+fn blocks_entered_by_dispatch() {
+    // A call's continuation is resumed by dispatch after a call that came back elsewhere; the
+    // block after the `ret` has no way in but dispatch.
+    let body: Body = |a| {
+        a.push(ebx)?;
+        a.call(G as u64)?;
+        a.pop(ebx)?;
+        a.ret()?;
+        a.add(esp, 4i32)?;
+        a.ret()
+    };
+    let at = ips(F, body);
+    let regions = [region(F, body), region(G, |a| a.ret())];
+    let f = &facts(&regions, PRIVATE).funcs[&F];
+    assert_eq!(f.counts.blocks, 3);
+    assert_eq!(f.counts.cont_blocks, 1);
+    assert_eq!(f.counts.unreached, 1);
+    // Facts are the primary entry's: the dead block's `ret` doesn't make the returns disagree.
+    assert!(f.sum.contract());
+    assert_eq!(f.blocks.iter().filter(|b| !b.reached).count(), 1);
+    assert_eq!(f.blocks.iter().filter(|b| b.esp == Some(-4)).count(), 1);
+    assert_eq!(f.sites.len(), 1);
+    assert_eq!(f.sites[0].at, at[1]);
+    // Its loads are counted, with no offset: 2 pops of a return address, 1 of ebx.
+    assert_eq!(f.counts.loads.all, 3);
+    assert_eq!(f.counts.loads.frame, 2);
+    assert_eq!(f.counts.loads.stack, 1);
+}
+
+#[test]
+fn call_site_flags() {
+    let regions = [
+        region(F, |a| {
+            let mut l = a.create_label();
+            a.call(G as u64)?;
+            a.xor(eax, eax)?;
+            a.call(G as u64)?;
+            a.jz(l)?;
+            a.nop()?;
+            a.set_label(&mut l)?;
+            a.ret()
+        }),
+        region(G, |a| a.ret()),
+    ];
+    let f = &facts(&regions, STRICT).funcs[&F];
+    let dead: Vec<bool> = f.sites.iter().map(|s| s.flags_dead).collect();
+    assert_eq!(dead, [true, false]);
+}
+
+#[test]
+fn tail_jumps() {
+    // The store between keeps the front end from handing the push to the pop.
+    let jump: Body = |a| {
+        a.push(ebx)?;
+        a.mov(dword_ptr(eax), ecx)?;
+        a.pop(ebx)?;
+        a.jmp(G as u64)
+    };
+    let regions = [region(F, jump), region(G, |a| a.ret_1(4u32))];
+    let f = &facts(&regions, PRIVATE).funcs[&F];
+    assert_eq!(f.sum.cleanup, Cleanup::Known(4));
+    assert!(f.sum.contract());
+    assert_eq!(f.sum.guarded, 1 << EBX);
+    assert_eq!(f.counts.tails, 1);
+    // The target writes a register: so does the jumping function.
+    let regions = [
+        region(F, jump),
+        region(G, |a| {
+            a.mov(esi, 1u32)?;
+            a.ret()
+        }),
+    ];
+    let facts1 = facts(&regions, PRIVATE);
+    let f = &facts1.funcs[&F];
+    assert_eq!(f.sum.cleanup, Cleanup::Known(0));
+    assert_eq!(f.reg_why[ESI], Some(Why::CalleeWrites(G, ESI as u8)));
+    assert_eq!(facts1.no_contract(F), Some(Why::Written));
+    // With esp not back at the entry's, the target pops another return address's worth.
+    let regions = [
+        region(F, |a| {
+            a.push(eax)?;
+            a.jmp(G as u64)
+        }),
+        region(G, |a| a.ret_1(4u32)),
+    ];
+    assert_eq!(
+        facts(&regions, STRICT).funcs[&F].sum.cleanup,
+        Cleanup::Known(0)
+    );
+    // To no lowered function, and through a register.
+    let (s, _) = both(|a| a.jmp(NOWHERE as u64));
+    assert_eq!(s.lost(), Some(Why::TailNotLowered(NOWHERE)));
+    let (s, _) = both(|a| a.jmp(eax));
+    assert_eq!(s.lost(), Some(Why::IndirectJump));
+    assert_eq!(s.sum.reads, ALL);
+}
+
+#[test]
+fn jump_table() {
+    let body: Body = |a| {
+        a.jmp(dword_ptr(eax * 4 + 0x5000))?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.mov(eax, 2u32)?;
+        a.ret()
+    };
+    let at = ips(F, body);
+    let arms = [at[1], at[3]];
+    let r = [region_with(F, body, &arms, |f| {
+        f.with_jumps(HashMap::from([(at[0], arms.to_vec())]))
+    })];
+    let f = &facts(&r, STRICT).funcs[&F];
+    assert_eq!(f.sum.cleanup, Cleanup::Known(0));
+    assert_eq!(f.counts.side_table, 1);
+    assert_eq!(f.counts.reached, 3);
+    assert_eq!(f.sum.kept, ALL & !1);
+    // Counted as an indirect jump when the option says so.
+    let lost = Options {
+        table_side: false,
+        ..STRICT
+    };
+    assert_eq!(facts(&r, lost).funcs[&F].lost(), Some(Why::IndirectJump));
+}
+
+#[test]
+fn divide_error() {
+    let body: Body = |a| {
+        a.div(ecx)?;
+        a.ret()
+    };
+    let r = [region(F, body)];
+    let f = &facts(&r, STRICT).funcs[&F];
+    assert_eq!(f.lost(), Some(Why::DivideError));
+    assert_eq!(f.counts.div_errors, 1);
+    assert_eq!(f.reg_why[EBX], Some(Why::DivideError));
+    let side = Options {
+        div_side: true,
+        ..STRICT
+    };
+    let f = &facts(&r, side).funcs[&F];
+    assert_eq!(f.sum.cleanup, Cleanup::Known(0));
+    assert_eq!(f.sum.kept, ALL & !0b101);
+    assert_eq!(f.sum.reads, 0b111);
+}
+
+#[test]
+fn traps_are_side_exits() {
+    let (s, _) = both(|a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.int3()?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    assert_eq!(s.sum.cleanup, Cleanup::Known(0));
+    assert_eq!(s.counts.side_trap, 1);
+    assert!(s.sum.contract());
+}
+
+#[test]
+fn return_address_elsewhere() {
+    // `push addr; ret`: a jump, not this function's return.
+    let (s, _) = both(|a| {
+        a.push(NOWHERE as i32)?;
+        a.ret()
+    });
+    assert_eq!(s.lost(), Some(Why::RetElsewhere));
+}
+
+#[test]
+fn same_facts_in_any_order() {
+    let regions = [
+        region(G, |a| {
+            a.call(F as u64)?;
+            a.ret_1(4u32)
+        }),
+        region(F, |a| {
+            let mut l = a.create_label();
+            a.test(eax, eax)?;
+            a.jz(l)?;
+            a.push(eax)?;
+            a.call(G as u64)?;
+            a.set_label(&mut l)?;
+            a.ret()
+        }),
+    ];
+    let a = facts(&regions, PRIVATE);
+    let rev: Vec<&Region> = regions.iter().rev().collect();
+    let b = analyze(&rev, PRIVATE, &|_| None);
+    assert_eq!(a.funcs.len(), 2);
+    for (pc, f) in &a.funcs {
+        assert_eq!(f.sum, b.funcs[pc].sum);
+        assert_eq!(f.blocks, b.funcs[pc].blocks);
+        assert_eq!(f.counts, b.funcs[pc].counts);
+    }
+}
+
+/// The incoming flags one function alone reads, shows a side exit and returns with.
+fn flags_of(body: Body) -> (u32, u32, u32) {
+    let s = both(body).0.sum;
+    (s.flags_read, s.flags_side, s.flags_pass)
+}
+
+const CF: u32 = 1;
+const ZF: u32 = 1 << 6;
+
+#[test]
+fn incoming_flags() {
+    // Overwritten before the return: killed.
+    let (s, p) = both(|a| {
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(s.sum.kills_flags() && p.sum.kills_flags());
+    assert_eq!(s.sum.flags_used(), DF);
+    assert_eq!(s.flags_why, None);
+    // Nothing writes them: the return has them all.
+    let (s, _) = both(|a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    });
+    assert_eq!(s.sum.flags_pass, FLAGS_IN);
+    assert_eq!(s.sum.flags_read, 0);
+    assert!(!s.sum.kills_flags());
+    assert_eq!(s.flags_why, Some(Why::FlagReturned));
+    // Read by a branch, and by an add with carry.
+    let (s, _) = both(|a| {
+        let mut l = a.create_label();
+        a.jz(l)?;
+        a.xor(eax, eax)?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    assert_eq!(s.sum.flags_read, ZF);
+    assert_eq!(s.sum.flags_pass, FLAGS_IN);
+    assert_eq!(s.flags_why, Some(Why::FlagRead));
+    // The carry out is the carry in where the sum wraps: read, and still there at the return.
+    assert_eq!(
+        flags_of(|a| {
+            a.adc(eax, 0i32)?;
+            a.ret()
+        }),
+        (CF, 0, CF | DF)
+    );
+    // A shift by cl of zero leaves the flags as they were: not a read.
+    assert_eq!(
+        flags_of(|a| {
+            a.shr(edx, cl)?;
+            a.or(eax, edx)?;
+            a.ret()
+        }),
+        (0, 0, DF)
+    );
+    // inc leaves the carry.
+    assert_eq!(
+        flags_of(|a| {
+            a.inc(eax)?;
+            a.ret()
+        }),
+        (0, 0, CF | DF)
+    );
+    // Overwritten on one path only.
+    assert_eq!(
+        flags_of(|a| {
+            let mut l = a.create_label();
+            a.jecxz(l)?;
+            a.cmp(eax, ebx)?;
+            a.set_label(&mut l)?;
+            a.ret()
+        }),
+        (0, 0, FLAGS_IN)
+    );
+    // Stored.
+    assert_eq!(
+        flags_of(|a| {
+            a.pushfd()?;
+            a.pop(eax)?;
+            a.test(eax, eax)?;
+            a.ret()
+        })
+        .0 & ARITH,
+        ARITH
+    );
+    // The direction flag: read by a rep, set by cld.
+    let (read, _, pass) = flags_of(|a| {
+        a.rep().movsd()?;
+        a.ret()
+    });
+    assert_eq!((read, pass), (DF, FLAGS_IN));
+    let (read, _, pass) = flags_of(|a| {
+        a.cld()?;
+        a.rep().movsd()?;
+        a.test(eax, eax)?;
+        a.ret()
+    });
+    assert_eq!((read, pass), (0, 0));
+    // A trap's context shows them; after a compare they aren't the incoming ones.
+    assert_eq!(
+        flags_of(|a| {
+            let mut l = a.create_label();
+            a.jecxz(l)?;
+            a.int3()?;
+            a.set_label(&mut l)?;
+            a.xor(eax, eax)?;
+            a.ret()
+        }),
+        (0, FLAGS_IN, DF)
+    );
+    assert_eq!(
+        flags_of(|a| {
+            let mut l = a.create_label();
+            a.test(eax, eax)?;
+            a.jz(l)?;
+            a.int3()?;
+            a.set_label(&mut l)?;
+            a.ret()
+        }),
+        (0, DF, DF)
+    );
+    // A divide error's handler gets them.
+    let (read, side, pass) = flags_of(|a| {
+        a.div(ecx)?;
+        a.test(eax, eax)?;
+        a.ret()
+    });
+    assert_eq!((read, side & ARITH, pass), (0, ARITH, DF));
+}
+
+#[test]
+fn incoming_flags_through_calls() {
+    let calls: Body = |a| {
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let with = |g: Body, f: Body| {
+        let regions = [region(F, f), region(G, g)];
+        let facts = facts(&regions, STRICT);
+        let s = facts.funcs[&F].sum;
+        (
+            (s.flags_read, s.flags_side, s.flags_pass),
+            facts.funcs[&F].flags_why,
+            facts.funcs[&F].flags_why.map(|w| facts.root(w)),
+        )
+    };
+    // A callee that kills them.
+    let kills: Body = |a| {
+        a.xor(eax, eax)?;
+        a.ret()
+    };
+    assert_eq!(with(kills, calls), ((0, 0, DF), None, None));
+    // One that returns with them, and one that reads one.
+    let getter: Body = |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    };
+    assert_eq!(
+        with(getter, calls),
+        (
+            (0, 0, FLAGS_IN),
+            Some(Why::FlagReturned),
+            Some(Why::FlagReturned)
+        )
+    );
+    // The caller overwrites what the getter left.
+    assert_eq!(
+        with(getter, |a| {
+            a.call(G as u64)?;
+            a.test(eax, eax)?;
+            a.ret()
+        })
+        .0,
+        (0, 0, DF)
+    );
+    let reader: Body = |a| {
+        a.sbb(eax, eax)?;
+        a.ret()
+    };
+    assert_eq!(
+        with(reader, calls),
+        (
+            (CF, 0, CF | DF),
+            Some(Why::CalleeFlags(G)),
+            Some(Why::FlagRead)
+        )
+    );
+    // Dead by the time of the call.
+    assert_eq!(
+        with(reader, |a| {
+            a.cmp(eax, ebx)?;
+            a.call(G as u64)?;
+            a.ret()
+        })
+        .0,
+        (0, 0, DF)
+    );
+    // A tail jump takes the target's.
+    assert_eq!(with(reader, |a| a.jmp(G as u64)).0, (CF, 0, CF | DF));
+    assert_eq!(with(getter, |a| a.jmp(G as u64)).0, (0, 0, FLAGS_IN));
+    // Callees nothing is known of read whatever reaches them.
+    let (s, _) = both(|a| {
+        a.call(NOWHERE as u64)?;
+        a.ret()
+    });
+    assert_eq!(s.sum.flags_read, FLAGS_IN);
+    assert_eq!(s.sum.flags_pass, 0);
+    assert_eq!(s.flags_why, Some(Why::CallNotLowered(NOWHERE)));
+    let (s, _) = both(|a| {
+        a.test(eax, eax)?;
+        a.call(eax)?;
+        a.ret()
+    });
+    assert_eq!(s.sum.flags_read, DF);
+    assert!(s.sum.kills_flags());
+    // The flags fact doesn't need the cleanup.
+    assert_eq!(s.lost(), Some(Why::IndirectCall));
+    // Recursion: from "kills" down.
+    let (s, _) = both(|a| {
+        let mut l = a.create_label();
+        a.dec(eax)?;
+        a.jz(l)?;
+        a.call(F as u64)?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    assert_eq!((s.sum.flags_read, s.sum.flags_pass & ARITH), (0, CF));
+    let (s, _) = both(|a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.dec(eax)?;
+        a.call(F as u64)?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    assert!(s.sum.kills_flags());
+}
+
+#[test]
+fn callees_that_check_their_own_returns() {
+    // ebx is the caller's own across any call; esi is popped (a load); edi is set.
+    let body: Body = |a| {
+        a.push(esi)?;
+        a.mov(esi, 1u32)?;
+        a.call(NOWHERE as u64)?;
+        a.call(eax)?;
+        a.mov(edi, eax)?;
+        a.pop(esi)?;
+        a.ret()
+    };
+    let r = [region(F, body)];
+    let own = Options {
+        callee_keeps: true,
+        ..STRICT
+    };
+    let f = &facts(&r, own).funcs[&F];
+    assert_eq!(f.sum.kept & SAVED, 1 << EBX | 1 << EBP);
+    assert_eq!(f.reg_why[ESI], Some(Why::Memory));
+    assert!(f.reg_why[EDI].is_some());
+    // Nothing is known of esp after those callees, so the cleanup stays unknown.
+    assert_eq!(f.lost(), Some(Why::CallNotLowered(NOWHERE)));
+    // Without the option nothing is kept after them.
+    assert_eq!(facts(&r, STRICT).funcs[&F].sum.kept, 0);
+    // A known callee that changes ebx: with the option, the caller still counts its own.
+    let regions = [
+        region(F, |a| {
+            a.call(G as u64)?;
+            a.ret()
+        }),
+        region(G, |a| {
+            a.mov(ebx, 1u32)?;
+            a.ret()
+        }),
+    ];
+    let with = facts(&regions, own);
+    assert_eq!(with.funcs[&F].sum.kept & SAVED, SAVED);
+    assert_eq!(with.funcs[&G].sum.kept & SAVED, SAVED & !(1 << EBX));
+    assert_eq!(
+        facts(&regions, STRICT).funcs[&F].sum.kept & SAVED,
+        SAVED & !(1 << EBX)
+    );
+}
+
+#[test]
+fn flags_after_a_call() {
+    let g: Body = |a| a.ret();
+    let after = |f: Body| {
+        let regions = [region(F, f), region(G, g)];
+        let facts = facts(&regions, STRICT);
+        let x = facts.funcs[&F].sites[0];
+        (x.after, x.cont.is_some())
+    };
+    // Overwritten at once.
+    let (m, cont) = after(|a| {
+        a.call(G as u64)?;
+        a.test(eax, eax)?;
+        a.ret()
+    });
+    assert_eq!((m, cont), ([0, 0, DF], true));
+    // Read by a branch: the one bit, in whichever block the branch is.
+    let (m, _) = after(|a| {
+        let mut l = a.create_label();
+        a.call(G as u64)?;
+        a.jecxz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.jc(l)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert_eq!(m, [CF, 0, DF]);
+    // Handed to the function's own return.
+    let (m, _) = after(|a| {
+        a.call(G as u64)?;
+        a.ret()
+    });
+    assert_eq!(m, [0, 0, FLAGS_IN]);
+    // A trap shows them.
+    let (m, _) = after(|a| {
+        a.call(G as u64)?;
+        a.int3()?;
+        a.ret()
+    });
+    assert_eq!(m, [0, FLAGS_IN, 0]);
+    // A second call takes them to a callee that hands them back; the first site's answer
+    // goes through it.
+    let (m, _) = after(|a| {
+        a.call(G as u64)?;
+        a.call(G as u64)?;
+        a.setz(al)?;
+        a.cmp(eax, ebx)?;
+        a.ret()
+    });
+    assert_eq!(m, [ZF, 0, DF]);
+    // No continuation in the function: read, for all anyone knows.
+    let regions = [region(F, |a| a.call(G as u64)), region(G, g)];
+    let x = facts(&regions, STRICT).funcs[&F].sites[0];
+    assert_eq!((x.after, x.cont), ([FLAGS_IN, 0, 0], None));
+}
+
+#[test]
+fn windows_functions_are_annotated() {
+    let body: Body = |a| {
+        let mut l = a.create_label();
+        a.call(NOWHERE as u64)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.ret()
+    };
+    let r = [region(F, body)];
+    let regions: Vec<&Region> = r.iter().collect();
+    let at = ips(F, body)[0];
+    // Nothing said: the callee reads whatever reaches it.
+    let plain = analyze(&regions, STRICT, &|_| None);
+    assert_eq!(plain.funcs[&F].sum.flags_read, FLAGS_IN);
+    assert_eq!(plain.funcs[&F].sites[0].outside, None);
+    // Said to read the direction flag only: the caller's incoming flags end there.
+    let said = analyze(&regions, STRICT, &|a| (a == at).then_some(DF));
+    checked(&said);
+    let f = &said.funcs[&F];
+    assert_eq!(
+        (f.sum.flags_read, f.sum.flags_side, f.sum.flags_pass),
+        (DF, 0, 0)
+    );
+    assert!(f.sum.kills_flags());
+    // Registers and the cleanup stay unknown.
+    assert_eq!(f.lost(), Some(Why::CallNotLowered(NOWHERE)));
+    // The continuation reads a flag the Windows function isn't said to return.
+    let x = f.sites[0];
+    assert_eq!(x.outside, Some(DF));
+    assert_eq!(x.reads_after(), ZF);
+    // One that captures the context reads them all.
+    let all = analyze(&regions, STRICT, &|_| Some(FLAGS_IN));
+    assert_eq!(all.funcs[&F].sum.flags_read, FLAGS_IN);
+    // Through a pointer, and at the end of a jump.
+    let jumps: [Body; 2] = [|a| a.jmp(eax), |a| a.jmp(NOWHERE as u64)];
+    for body in jumps {
+        let r = [region(F, body)];
+        let regions: Vec<&Region> = r.iter().collect();
+        let f = &analyze(&regions, STRICT, &|_| Some(DF)).funcs[&F];
+        assert_eq!(f.sum.flags_read, DF);
+        assert!(f.sum.kills_flags());
+        assert_eq!(f.sites[0].outside, Some(DF));
+        assert_eq!(
+            analyze(&regions, STRICT, &|_| None).funcs[&F]
+                .sum
+                .flags_read,
+            FLAGS_IN
+        );
+    }
+    let (s, _) = both(|a| {
+        a.call(eax)?;
+        a.ret()
+    });
+    assert_eq!(s.sum.flags_read, FLAGS_IN);
+}
+
+#[test]
+fn flags_needed_at_returns() {
+    const H: u32 = 0x3000;
+    const K: u32 = 0x4000;
+    const T: u32 = 0x5000;
+    const K2: u32 = 0x6000;
+    const I: u32 = 0x7000;
+    const OPEN: u32 = 0x8000;
+    const SF: u32 = 1 << 7;
+    const OF: u32 = 1 << 11;
+    let leaf: Body = |a| a.ret();
+    // F reads the carry G left, then hands what H leaves to its own return.
+    let f: Body = |a| {
+        let mut l = a.create_label();
+        a.call(G as u64)?;
+        a.jc(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.call(H as u64)?;
+        a.ret()
+    };
+    // Reads the zero flag after `at`, then overwrites them all.
+    fn reader(a: &mut CodeAssembler, at: u32, jcc: u8) -> Result<(), IcedError> {
+        let mut l = a.create_label();
+        a.call(at as u64)?;
+        match jcc {
+            0 => a.jz(l)?,
+            1 => a.js(l)?,
+            _ => a.jo(l)?,
+        }
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    }
+    let mut regions = vec![region(F, f), region(G, leaf), region(H, leaf)];
+    let none = BTreeSet::new();
+    let nobody = Callers {
+        open: &|_| false,
+        direct: &none,
+        indirect: 0,
+    };
+    let sites = ips(F, f);
+    let need = |regions: &[Region], callers: &Callers| {
+        let facts = facts(regions, STRICT);
+        let r = return_flags(&facts, callers);
+        (
+            r.need
+                .iter()
+                .map(|(&pc, n)| (pc, *n))
+                .collect::<HashMap<_, _>>(),
+            r.indirect,
+            r.indirect_at,
+        )
+    };
+    let (n, indirect, _) = need(&regions, &nobody);
+    assert_eq!(n[&G], (CF, Some(Reader::Call(sites[0]))));
+    assert_eq!(n[&H], (0, None));
+    assert_eq!(n[&F], (0, None));
+    assert_eq!(indirect, 0);
+    // A caller of F that reads the zero flag: H has to leave it, and G, whose carry F hands
+    // on with the rest.
+    regions.push(region(K, |a| reader(a, F, 0)));
+    let (n, ..) = need(&regions, &nobody);
+    let k = ips(K, |a| reader(a, F, 0))[0];
+    assert_eq!(n[&F], (ZF, Some(Reader::Call(k))));
+    assert_eq!(n[&H], (ZF, Some(Reader::Passed(sites[3]))));
+    assert_eq!(n[&G], (CF | ZF, Some(Reader::Call(sites[0]))));
+    // A function that ends in a jump: its target returns for it.
+    regions.push(region(T, |a| a.jmp(H as u64)));
+    regions.push(region(K2, |a| reader(a, T, 1)));
+    let (n, ..) = need(&regions, &nobody);
+    assert_eq!(n[&T].0, SF);
+    assert_eq!(n[&H].0, ZF | SF);
+    // A call through a pointer whose continuation reads the overflow flag: every function
+    // whose address is somewhere may be its callee.
+    regions.push(region(I, |a| {
+        let mut l = a.create_label();
+        a.call(eax)?;
+        a.jo(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    }));
+    regions.push(region(OPEN, leaf));
+    let (n, indirect, at) = need(&regions, &nobody);
+    assert_eq!((indirect, at), (OF, Some(I)));
+    assert_eq!(n[&OPEN], (0, None));
+    let open = Callers {
+        open: &|pc| pc == OPEN || pc == G,
+        ..nobody
+    };
+    let (n, ..) = need(&regions, &open);
+    assert_eq!(n[&OPEN], (OF, Some(Reader::Indirect(I))));
+    assert_eq!(n[&G], (CF | ZF | OF, Some(Reader::Call(sites[0]))));
+    assert_eq!(n[&H].0, ZF | SF);
+    // Code outside the regions: a direct call there, and calls through pointers.
+    let direct = BTreeSet::from([H]);
+    let outside = Callers {
+        open: &|pc| pc == OPEN,
+        direct: &direct,
+        indirect: ARITH,
+    };
+    let (n, indirect, _) = need(&regions, &outside);
+    assert_eq!(n[&H], (FLAGS_IN, Some(Reader::Outside)));
+    assert_eq!(n[&OPEN].0, ARITH);
+    assert_eq!(indirect, ARITH);
+    assert_eq!(n[&K], (0, None));
+}
+
+#[test]
+fn flags_needed_through_a_jump_into_a_function() {
+    const M: u32 = 0x3000;
+    const K: u32 = 0x4000;
+    // G's second block is jumped to from M, whose caller reads a flag: G's `ret` is the one
+    // that runs.
+    let g: Body = |a| {
+        let mut l = a.create_label();
+        a.jecxz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.ret()
+    };
+    let inside = ips(G, g)[2];
+    assert_eq!(inside, G + 3);
+    let m = region(M, |a| a.jmp((G + 3) as u64));
+    let k: Body = |a| {
+        let mut l = a.create_label();
+        a.call(M as u64)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    };
+    let regions = [region(G, g), m, region(K, k)];
+    let all = facts(&regions, STRICT);
+    assert_eq!(all.func_of(inside), Some(G));
+    assert_eq!(all.func_of(G), Some(G));
+    assert_eq!(all.func_of(NOWHERE), None);
+    assert_eq!(all.funcs[&M].lost(), Some(Why::TailNotLowered(inside)));
+    let none = BTreeSet::new();
+    let r = return_flags(
+        &all,
+        &Callers {
+            open: &|_| false,
+            direct: &none,
+            indirect: 0,
+        },
+    );
+    assert_eq!(r.need[&M].0, ZF);
+    assert_eq!(r.need[&G], (ZF, Some(Reader::Jump(M))));
+    // A chunk of a split function leaves them all.
+    let split = [region_with(
+        F,
+        |a| a.ret(),
+        &[],
+        |f| f.with_siblings(HashSet::from([F + 0x100])),
+    )];
+    let r = return_flags(
+        &facts(&split, STRICT),
+        &Callers {
+            open: &|_| false,
+            direct: &none,
+            indirect: 0,
+        },
+    );
+    assert_eq!(r.need[&F], (FLAGS_IN, Some(Reader::Split)));
+    // What a chunk does with the word it is entered with, by block: a `ret` passes it on, a
+    // jump to a sibling chunk is kept apart, and for a caller counts as a read.
+    let body: Body = |a| {
+        let mut l = a.create_label();
+        a.jz(l)?;
+        a.xor(eax, eax)?;
+        a.jmp(F as u64 + 0x100)?;
+        a.set_label(&mut l)?;
+        a.ret()
+    };
+    let chunk = [region_with(F, body, &[], |f| {
+        f.with_siblings(HashSet::from([F + 0x100]))
+    })];
+    let f = &facts(&chunk, STRICT).funcs[&F];
+    let at = |pc: u32| {
+        let bi = chunk[0].blocks.iter().position(|b| b.pc == pc).unwrap();
+        (f.blocks[bi].flags, f.blocks[bi].flags_sibling)
+    };
+    let ip = ips(F, body);
+    assert_eq!(at(ip[0]), ([ZF, 0, FLAGS_IN], DF));
+    assert_eq!(at(ip[1]), ([0, 0, 0], DF));
+    assert_eq!(at(ip[3]), ([0, 0, FLAGS_IN], 0));
+    assert_eq!(f.siblings, BTreeSet::from([F + 0x100]));
+    assert_eq!(
+        (f.sum.flags_read, f.sum.flags_side, f.sum.flags_pass),
+        (ZF | DF, 0, FLAGS_IN)
+    );
+    assert!(!f.returns_placed());
+}
+
+#[test]
+fn recursion_comes_down() {
+    // After its call to itself F stores through edi, a frame address before the call. With a
+    // private frame that store can hit the saved registers only while the callee is known to
+    // keep edi: a round that takes the callee to keep it finds it doesn't, and the next one
+    // that it does. The callers in the cycle take what every round allowed, and it settles.
+    let f: Body = |a| {
+        let (mut again, mut done) = (a.create_label(), a.create_label());
+        a.push(ebx)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.sub(esp, 0x20i32)?;
+        a.mov(ebx, dword_ptr(esp + 0x30))?;
+        a.test(ebx, ebx)?;
+        a.jz(done)?;
+        a.mov(esi, 3i32)?;
+        a.lea(edi, dword_ptr(esp + 0x14))?;
+        a.set_label(&mut again)?;
+        a.push(dword_ptr(ebx))?;
+        a.call(F as u64)?;
+        a.add(esp, 4i32)?;
+        a.mov(dword_ptr(edi), eax)?;
+        a.sub(edi, 4i32)?;
+        a.dec(esi)?;
+        a.jg(again)?;
+        a.set_label(&mut done)?;
+        a.add(esp, 0x20i32)?;
+        a.pop(edi)?;
+        a.pop(esi)?;
+        a.pop(ebx)?;
+        a.ret()
+    };
+    let (s, p) = both(f);
+    for x in [&s, &p] {
+        assert_eq!(x.sum.cleanup, Cleanup::Known(0));
+        assert_ne!(x.lost(), Some(Why::Recursion));
+        assert_eq!(x.flags_why, None);
+    }
+    // Strict: the store may hit the saved registers.
+    assert!(!kept(&s, 3) && !kept(&s, 4) && !kept(&s, 5));
+}
+
+#[test]
+fn whose_return() {
+    // F's last block is also a function, L: an activation of F resumed there by dispatch
+    // returns from L's code, so L's return has to leave what F's caller reads.
+    const H: u32 = 0x3000;
+    const E: u32 = 0x4000;
+    const P: u32 = 0x5000;
+    let f: Body = |a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.inc(eax)?;
+        a.set_label(&mut l)?;
+        a.ret()
+    };
+    let l = ips(F, f)[3];
+    let h: Body = |a| {
+        let mut x = a.create_label();
+        a.call(F as u64)?;
+        a.jc(x)?;
+        a.ret()?;
+        a.set_label(&mut x)?;
+        a.ret()
+    };
+    // E's `ret` pops the word above its return address; P's esp isn't known at its `ret`.
+    let e: Body = |a| {
+        a.pop(eax)?;
+        a.ret()
+    };
+    let p: Body = |a| {
+        a.call(eax)?;
+        a.ret()
+    };
+    let regions = [
+        region(F, f),
+        region(l, |a| a.ret()),
+        region(H, h),
+        region(E, e),
+        region(P, p),
+    ];
+    let all = facts(&regions, STRICT);
+    assert_eq!(all.shared, BTreeSet::from([(l, F)]));
+    let none = BTreeSet::new();
+    let r = return_flags(
+        &all,
+        &Callers {
+            open: &|_| false,
+            direct: &none,
+            indirect: 0,
+        },
+    );
+    assert_eq!(r.need[&F], (CF, Some(Reader::Call(ips(H, h)[0]))));
+    assert_eq!(r.need[&l], (CF, Some(Reader::Shared(F))));
+    assert_eq!(r.need[&E], (FLAGS_IN, Some(Reader::Elsewhere)));
+    assert_eq!(r.need[&P].0, 0);
+    let placed = |pc: u32| all.funcs[&pc].returns_placed();
+    assert!(placed(F) && placed(l) && placed(H));
+    assert!(!placed(E) && !placed(P));
+    let c = all.funcs[&E].counts;
+    assert_eq!((c.rets, c.rets_own, c.rets_elsewhere), (1, 0, 1));
+    let c = all.funcs[&P].counts;
+    assert_eq!((c.rets, c.rets_own, c.rets_elsewhere), (1, 0, 0));
+}
+
+#[test]
+fn callees_through_pointers() {
+    // G's address is somewhere and it writes the flags first; H's isn't and it reads them.
+    const H: u32 = 0x3000;
+    let f: Body = |a| {
+        let mut l = a.create_label();
+        a.call(G as u64)?;
+        a.call(eax)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.xor(eax, eax)?;
+        a.ret()
+    };
+    let h: Body = |a| {
+        a.adc(eax, 0)?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g), region(H, h)];
+    let refs: Vec<&Region> = regions.iter().collect();
+    // Nothing known of the pointer's callee: it may read what G left.
+    let open = facts(&regions, PRIVATE);
+    assert_eq!(open.funcs[&F].sites[0].after[0] & ARITH, ARITH);
+    // Only G can be called through a pointer: nobody reads G's flags (the callee through the
+    // pointer overwrites them), and the continuation reads the flags of the call through it.
+    let (closed, masks, rounds) = analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G, [0; 3]);
+    assert_eq!(masks, [DF, 0, DF]);
+    assert_eq!(rounds, 2);
+    let sites = &closed.funcs[&F].sites;
+    assert_eq!(sites[0].after.map(|m| m & ARITH), [0, 0, 0]);
+    assert_eq!(sites[1].after[0] & ARITH, 1 << 6);
+    let nobody = BTreeSet::new();
+    let callers = Callers {
+        open: &|pc| pc == G,
+        direct: &nobody,
+        indirect: 0,
+    };
+    let need = return_flags(&closed, &callers);
+    assert_eq!(need.need[&G].0 & ARITH, 1 << 6);
+    assert_eq!(need.need[&H].0 & ARITH, 0);
+    // H too: it reads the carry, so a call through a pointer may.
+    let (closed, masks, rounds) =
+        analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G || pc == H, [0; 3]);
+    assert_eq!(masks, [DF | 1, 0, DF | 1]);
+    assert_eq!(rounds, 2);
+    assert_eq!(
+        closed.funcs[&F].sites[0].after.map(|m| m & ARITH),
+        [1, 0, 0]
+    );
+    // A function that hands the flags it got to its return passes them through the pointer.
+    let pass: Body = |a| {
+        a.mov(eax, 1)?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g), region(H, pass)];
+    let refs: Vec<&Region> = regions.iter().collect();
+    let (closed, masks, _) =
+        analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G || pc == H, [0; 3]);
+    assert_eq!(masks.map(|m| m & ARITH), [0, 0, ARITH]);
+    assert_eq!(closed.funcs[&F].sites[0].after[0] & ARITH, 1 << 6);
+}
+
+#[test]
+fn divide_error_contexts() {
+    // The continuation divides before it writes the flags: a divide error's handler would be
+    // shown what G left.
+    let f: Body = |a| {
+        a.call(G as u64)?;
+        a.cdq()?;
+        a.idiv(ecx)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.xor(eax, eax)?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g)];
+    let shown = facts(&regions, PRIVATE);
+    assert_eq!(shown.funcs[&F].sites[0].after[1] & ARITH, ARITH);
+    let not = Options {
+        fault_flags: false,
+        ..PRIVATE
+    };
+    let quiet = facts(&regions, not);
+    assert_eq!(quiet.funcs[&F].sites[0].after[1] & ARITH, 0);
+}
+
+#[test]
+fn breakpoint_contexts() {
+    // The `int3` after a call that doesn't come back: a breakpoint's handler would be shown
+    // what G left, unless it is said to see none of it.
+    let f: Body = |a| {
+        a.call(G as u64)?;
+        a.int3()?;
+        a.nop()?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.xor(eax, eax)?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g)];
+    let shown = facts(&regions, PRIVATE);
+    assert_eq!(shown.funcs[&F].sites[0].after[1] & ARITH, ARITH);
+    let refs: Vec<&Region> = regions.iter().collect();
+    let trap = F + 5;
+    let quiet = analyze(&refs, PRIVATE, &|at| (at == trap).then_some(0));
+    assert_eq!(quiet.funcs[&F].sites[0].after.map(|m| m & ARITH), [0; 3]);
+}

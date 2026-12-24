@@ -32,6 +32,7 @@
 //! Windows), copied from and back to the Context around each region.
 
 mod chain;
+pub mod facts;
 pub mod front;
 pub mod ir;
 pub mod llvm;
@@ -54,6 +55,8 @@ mod tests_dirflag;
 mod tests_exec;
 #[cfg(test)]
 mod tests_ext;
+#[cfg(test)]
+mod tests_facts;
 #[cfg(test)]
 mod tests_flags;
 #[cfg(test)]
