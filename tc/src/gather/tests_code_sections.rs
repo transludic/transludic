@@ -6,7 +6,7 @@
 
 use super::tests_tables::{Layout, layout_of};
 use super::{EntryPoint, Gather, IP, Traverse};
-use crate::{Module, State, WindowsModule};
+use crate::{AddrInfo, Module, State, WindowsModule};
 
 /// The data section, between .text (0x401000) and a second code section (0x403000).
 const DATA: std::ops::Range<u32> = 0x40_2000..0x40_3000;
@@ -164,6 +164,60 @@ fn a_prologue_in_the_data_section_is_data() {
     let expected: Layout = [(0x40_1000, vec![0x40_1000]), function(0x40_3100)].into();
     assert_eq!(layout, expected);
     assert!(warned.is_empty());
+}
+
+/// --scan-prologues ends though hits stay uncovered, here in a module that is all code: at
+/// 402200 the bytes don't look like code, at 402300 they do and fail to decode, and 402400 is
+/// provided from outside (AddrInfo::is_extern). The two functions are found.
+///   402200: 55 8b ec ff ff       push ebp; mov ebp, esp; (invalid)
+///   402300: 55 8b ec e6 20 c3    push ebp; mov ebp, esp; out 0x20, al; ret
+#[test]
+fn prologues_that_stay_undecoded_end_the_scan() {
+    let mut state = program(&[
+        (0x40_1000, &[0xc3]),
+        (0x40_2200, &[0x55, 0x8b, 0xec, 0xff, 0xff]),
+        (0x40_2300, &[0x55, 0x8b, 0xec, 0xe6, 0x20, 0xc3]),
+        (0x40_2400, &FUNCTION),
+    ]);
+    if let Module::Windows(m) = &mut state.module {
+        m.data_in_code.clear();
+    }
+    let info = AddrInfo {
+        name: "outside".into(),
+        is_extern: true,
+    };
+    state.addr_info.insert(0x40_2400, info);
+    let scans = Scans {
+        prologues: true,
+        ..Default::default()
+    };
+    let (layout, _, _) = discover(state, &[0x40_1000], scans);
+    let expected: Layout = [
+        (0x40_1000, vec![0x40_1000]),
+        function(0x40_2100),
+        function(0x40_3100),
+    ]
+    .into();
+    assert_eq!(layout, expected);
+}
+
+/// The scan refuses the prologue in the data section first; the function it finds after that
+/// calls it, and the call is followed.
+///   403200: 55 8b ec          push ebp; mov ebp, esp
+///   403203: e8 f8 ee ff ff    call 0x402100
+///   403208: 5d c3             pop ebp; ret
+#[test]
+fn a_call_to_a_refused_prologue_is_followed() {
+    let caller = [0x55, 0x8b, 0xec, 0xe8, 0xf8, 0xee, 0xff, 0xff, 0x5d, 0xc3];
+    let scans = Scans {
+        prologues: true,
+        ..Default::default()
+    };
+    let state = program(&[(0x40_1000, &[0xc3]), (0x40_3200, &caller)]);
+    let (layout, _, warned) = discover(state, &[0x40_1000], scans);
+    assert!(layout.contains_key(&0x40_3200));
+    assert_eq!(layout.get(&0x40_2100), Some(&function(0x40_2100).1));
+    assert_eq!(warned, [0x40_2100]);
 }
 
 /// A switch's table whose second entry is an address in the data section: the table ends

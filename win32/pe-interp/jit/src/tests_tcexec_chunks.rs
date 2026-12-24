@@ -85,11 +85,11 @@ const WRAPPERS: [FuncFn; SLOTS] = [
     wrapper::<7>,
 ];
 
-type Blocks = Vec<(u32, Vec<Instruction>)>;
+pub(crate) type Blocks = Vec<(u32, Vec<Instruction>)>;
 
 /// The function's blocks as tc's partition gives them: one starts at the entry, at each
 /// branch target inside it and after each branch, call and ret.
-fn blocks_of(code: &[u8], at: u32) -> Blocks {
+pub(crate) fn blocks_of(code: &[u8], at: u32) -> Blocks {
     let mut all = Vec::new();
     let mut d = Decoder::with_ip(32, code, at as u64, DecoderOptions::NONE);
     while d.can_decode() {
@@ -124,7 +124,7 @@ fn blocks_of(code: &[u8], at: u32) -> Blocks {
 /// The function at `at` lowered whole (no `cuts`), or as chunks of `cuts` blocks each and one
 /// of the rest, as tc lowers a split function's (tc codegen/tcir.rs chunk_siblings): each
 /// region with its blocks' addresses.
-fn lower(at: u32, blocks: &Blocks, cuts: &[usize]) -> Vec<(ir::Region, Vec<u32>)> {
+pub(crate) fn lower(at: u32, blocks: &Blocks, cuts: &[usize]) -> Vec<(ir::Region, Vec<u32>)> {
     let mut chunks = Vec::new();
     let mut rest = &blocks[..];
     for &n in cuts {
@@ -571,6 +571,29 @@ fn tc_chunk_loop_grows_no_stack() {
     }
 }
 
+/// The same loop as wasm: llc's code for each chunk's module, with the features the generated
+/// crate gives it (tc tcir_build.rs), calls no sibling chunk. A jump between chunks is a return
+/// to the trampoline there, and grows no stack either.
+#[test]
+fn tc_chunk_loop_returns_on_wasm() {
+    let _serial = crate::tests_exec::serial();
+    let mut ctx = context();
+    let Some(p) = build_loop(&mut ctx, "tc_chunk_wasm", false) else {
+        return;
+    };
+    for ll in &p.texts {
+        let Some(code) = crate::tests_tcgeneric::wasm_code(ll) else {
+            return;
+        };
+        assert!(code.iter().any(|l| l == "end_function"), "{code:?}");
+        let bad: Vec<_> = code
+            .iter()
+            .filter(|l| l.starts_with("return_call") || l.starts_with("call t_"))
+            .collect();
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+}
+
 /// An interrupt asked for while the chunks loop, and one deferred to the next return to the
 /// trampoline (runtime interrupt::request_after_return, which DOS frame pacing calls from a
 /// builtin): the next jump between chunks returns to the trampoline instead, which serves it,
@@ -601,6 +624,65 @@ fn tc_chunk_loop_is_interrupted_at_a_jump() {
         };
         assert_eq!(seen, want, "{name}");
         assert_eq!(CALLS.load(Relaxed), n, "{name}");
+    }
+}
+
+/// A copy up by a byte within itself, so backwards: `std` is in the first chunk, `rep movsb`
+/// in the second and `cld` in the third, which then makes a call: no function finds the flag
+/// set. ebx times.
+#[test]
+fn tc_chunk_jump_keeps_the_direction_flag() {
+    fn callee(ctx: &mut Context, _entry: u32) -> u32 {
+        assert!(!ctx.cpu.flags.contains(runtime::Flags::DF));
+        ctx.pop32()
+    }
+    let _serial = crate::tests_exec::serial();
+    let code = b(|a| {
+        let (mut top, mut copy, mut on) = (a.create_label(), a.create_label(), a.create_label());
+        a.set_label(&mut top)?;
+        a.lea(esi, dword_ptr(ebp + 15))?;
+        a.lea(edi, dword_ptr(ebp + 16))?;
+        a.mov(ecx, 16)?;
+        a.std()?;
+        a.jmp(copy)?;
+        a.set_label(&mut copy)?;
+        a.rep().movsb()?;
+        a.jmp(on)?;
+        a.set_label(&mut on)?;
+        a.cld()?;
+        a.call(BUILTIN as u64)?;
+        a.lea(esi, dword_ptr(ebp + 2))?;
+        a.lea(edi, dword_ptr(ebp + 40))?;
+        a.movsw()?;
+        a.movsb()?;
+        a.dec(ebx)?;
+        a.jnz(top)?;
+        a.ret()
+    });
+    let defs = [Def {
+        at: F,
+        code: &code,
+        cuts: &[1, 1],
+    }];
+    for &tail in forms() {
+        let mut ctx = context();
+        ctx.memory.write::<u8>(BUILTIN, 0xc3);
+        let calls: [(u32, FuncFn); 1] = [(BUILTIN, callee)];
+        let Some(p) = build(&mut ctx, "tc_chunk_direction", &defs, &calls, tail) else {
+            return;
+        };
+        assert_eq!(p.jumps, 3);
+        let prep = |c: &mut Context| {
+            (c.cpu.regs.ebp, c.cpu.regs.ebx) = (DATA, 3);
+            for k in 0..64 {
+                c.memory.write::<u8>(DATA + k, k as u8 + 1);
+            }
+        };
+        let seen = check(&p, &mut ctx, F, u32::MAX, &prep, "direction");
+        assert_eq!(seen.trips, if tail { 1 } else { 9 });
+        let bytes: Vec<u8> = (0..20).map(|k| ctx.memory.read(DATA + k)).collect();
+        assert_eq!(bytes[..4], [1, 1, 1, 1], "{bytes:?}");
+        assert_eq!(bytes[15..17], [13, 14], "{bytes:?}");
     }
 }
 

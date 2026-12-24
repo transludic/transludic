@@ -56,6 +56,13 @@ impl Steps {
         !front::tcfn::is_trap(i) && (self.forced.contains(&i.ip32()) || !lowered(i, prev))
     }
 
+    /// Whether `i` is stepped and the runtime runs it, so that the function is entered again
+    /// where it leads. Not one that stops the program or is delivered as an invalid opcode: such
+    /// sites are mostly data taken for code, whose function needs no more entries for them.
+    pub fn comes_back(&self, i: &Instruction, prev: Option<&Instruction>) -> bool {
+        self.wants(i, prev) && matches!(kind(i, prev), Kind::Step | Kind::Forced)
+    }
+
     /// The stepped instructions of a function's blocks.
     pub fn of(&self, code: &[(u32, &[Instr])]) -> HashSet<u32> {
         let mut v = HashSet::new();

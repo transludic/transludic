@@ -23,10 +23,7 @@ use iced_x86::{FlowControl, Mnemonic};
 use super::CodeGen;
 use super::func::{self, Func, Partition};
 use crate::layout::{Layout, LayoutModule};
-use crate::llvm::Foreign;
 use crate::{Block, IP, Module, front, ir, llvm, write_if_changed};
-
-type ForeignPredictions = (BTreeMap<u32, Foreign>, BTreeMap<u32, BTreeSet<Foreign>>);
 
 /// The functions TC_IR / TC_IR_SKIP pick.
 #[derive(Default)]
@@ -151,6 +148,24 @@ pub(super) struct IrBlockers {
 /// Whether a module may lower functions to IR.
 pub(super) fn ir_allowed(b: IrBlockers) -> bool {
     !(b.long || b.coverage || b.call_profile || b.trace || b.fold_low)
+}
+
+/// What to say where TC_IR is on and the module stays in Rust mode all the same (32-bit code; a
+/// 64-bit module's is an error, tcir_long.rs).
+pub(super) fn kept_out(b: IrBlockers) -> Option<String> {
+    let why = [
+        ("coverage", b.coverage),
+        ("a call profile", b.call_profile),
+        ("--trace", b.trace),
+        ("TC_FOLD_LOW", b.fold_low),
+    ];
+    let why: Vec<&str> = why.iter().filter(|w| w.1).map(|w| w.0).collect();
+    (!b.long && !why.is_empty()).then(|| {
+        format!(
+            "TC_IR is ignored: the whole module stays in Rust mode, for {}",
+            why.join(", ")
+        )
+    })
 }
 
 /// The warning for the self-checks that are only in Rust-mode functions, if one is asked for
@@ -1177,13 +1192,17 @@ impl CodeGen<'_> {
     /// f_X for an IR function: Rust mode's depth check (gen_wrapper), then the compiled code.
     /// A chunk of a split function passes the whole function's entry to `enter`: only there do
     /// the flags start empty (a sibling's jump into a chunk can leave them live, which Rust
-    /// mode's chunks take from the Context).
+    /// mode's chunks take from the Context). A function that reads its caller's flags is entered
+    /// with them (func::flag_modes' `entry`, which has all of callflags' `read`: that isn't
+    /// known yet).
     pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition, leaf: bool) {
         let name = Self::func_name(f.entry);
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
         let dos = self.module.is_flat_dos();
-        let enter = if dos { "enter_dos" } else { "enter" };
-        let body = if leaf && !dos && !part.split.contains_key(&f.entry) {
+        let reads = (self.ir_call_flags.as_ref()).is_some_and(|(entry, _)| entry.contains(&whole));
+        let flags = dos || reads;
+        let enter = if flags { "enter_with_flags" } else { "enter" };
+        let body = if leaf && !flags && !part.split.contains_key(&f.entry) {
             format!("runtime::tcir::call_leaf(ctx, entry, {whole:#x}, t_{whole:x})")
         } else {
             format!(
@@ -1197,82 +1216,6 @@ impl CodeGen<'_> {
              pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ {body} }}\n",
             e = f.entry
         ));
-    }
-
-    // A DLL may call back into the executable that imported it. LLVM
-    // links that callback without a circular Rust crate dependency. Only
-    // the owner can verify that the predicted PC is a primary entry.
-    // Without a profile the two modules agree on a setter's address in the
-    // layout: the DLL's exported function that keeps the callback, which the
-    // executable looks up by name. A profiled site keeps its profile.
-    // Call site -> prediction, and function here -> predictions it answers to.
-    fn foreign_predictions(
-        &self,
-        part: &Partition,
-        callbacks: &llvm::Callbacks<'_>,
-    ) -> ForeignPredictions {
-        let mut imports = BTreeMap::new();
-        let mut exports = BTreeMap::<u32, BTreeSet<Foreign>>::new();
-        let Some((layout, me)) = self.layout else {
-            return (imports, exports);
-        };
-        let primary = |pc: u32| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
-        if layout.modules[*me].smc {
-            // Its code changes as it runs.
-        } else if *me != 0 {
-            let own = layout.modules[*me].exports.values().copied().collect();
-            for (site, setter) in callbacks.setter_sites(&own) {
-                imports.insert(site, Foreign::Setter(setter));
-            }
-        } else if let Module::Windows(m) = self.module
-            && let Some(lookup) =
-                (m.imports.iter()).find(|i| i.func == "GetProcAddress" && !i.module)
-        {
-            let named = |at: u32| {
-                let text = self.mem.bytes.get(at as usize..).unwrap_or_default();
-                let len = text.iter().take(256).position(|&b| b == 0);
-                let Some(Ok(name)) = len.map(|n| std::str::from_utf8(&text[..n])) else {
-                    return Vec::new();
-                };
-                let others = layout.modules.iter().skip(1).filter(|m| !m.smc);
-                others
-                    .filter_map(|m| m.exports.get(name).copied())
-                    .collect()
-            };
-            for (setter, given) in callbacks.looked_up(lookup.iat_addr, named) {
-                // One strong definition per symbol in the whole program: only the
-                // executable has them, for a setter with one callback.
-                if let (Some(&callback), 1) = (given.first(), given.len())
-                    && primary(callback)
-                {
-                    exports
-                        .entry(callback)
-                        .or_default()
-                        .insert(Foreign::Setter(setter));
-                }
-            }
-        }
-        for (&site, targets) in &self.call_guards {
-            let [pc] = targets.as_slice() else { continue };
-            let (Some(from), Some(to)) = (
-                super::guards::module_at(layout, site),
-                super::guards::module_at(layout, *pc),
-            ) else {
-                continue;
-            };
-            if from == to || layout.modules[from].smc || layout.modules[to].smc {
-                continue;
-            }
-            if *me == from {
-                imports.insert(site, Foreign::Profile(*pc));
-            } else if *me == to && primary(*pc) {
-                exports
-                    .entry(*pc)
-                    .or_default()
-                    .insert(Foreign::Profile(*pc));
-            }
-        }
-        (imports, exports)
     }
 
     /// After the functions: the C entries IR code calls, `ir/*.ll`, the reports and build.rs.
@@ -1316,45 +1259,13 @@ impl CodeGen<'_> {
         let profiled = if dos {
             BTreeMap::new()
         } else {
-            plan.registers = (super::REGISTER_CALLS.load(std::sync::atomic::Ordering::Relaxed))
-                .then_some(&crate::calls::X86_64);
+            // Calls between lowered functions pass the guest's registers in host registers on
+            // x86-64 and in locals on wasm (jit llvm_body.rs, calls.rs). Other targets build the
+            // portable modules, which keep them in the CPU state, until they have a row.
+            plan.registers = Some(&crate::calls::X86_64);
             plan.bind_profile(&ir.regions, &hints, available)
         };
         let checked = plan.targets();
-        let pending = plan.bind_dispatch(&ir.regions);
-        let (imports, exports) = self.foreign_predictions(part, &callbacks);
-        plan.bind_foreign(&ir.regions, &imports, &exports);
-        for f in &part.funcs {
-            let pc = f.entry;
-            if !pending.contains(&pc) {
-                continue;
-            }
-            if plan.dispatch_entry(pc) {
-                let name = Self::func_name(pc);
-                self.line(format!(
-                    "unsafe extern \"C-unwind\" {{ fn tg_{pc:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u32; }}\n\
-                     pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ unsafe {{ runtime::tcir::enter_dispatch(ctx, entry, tg_{pc:x}) }} }}\n"
-                ));
-                if plan.foreign_entry(pc) {
-                    self.line(format!(
-                        "unsafe extern \"C-unwind\" {{ fn tgp_{pc:x}(st: *mut u8, mem: *mut u8, next: u64) -> u32; }}"
-                    ));
-                }
-                let answers = exports.get(&pc).filter(|_| plan.foreign_entry(pc));
-                for symbol in answers.into_iter().flatten().map(|f| f.symbol()) {
-                    self.line(format!(
-                        "#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, mem: *mut u8, target: u32, next: u64) -> u32 {{ unsafe {{\n\
-                            if target == {pc:#x} && runtime::tcir::cached_leaf(st, {pc:#x}, {name}) != 0 {{\n\
-                                return runtime::tcir::enter_profiled_dispatch(st, mem, target, next, tgp_{pc:x});\n\
-                            }}\n\
-                            runtime::tcir::tcir_dispatch(st, target)\n\
-                         }} }}"
-                    ));
-                }
-            } else {
-                self.gen_ir_wrapper(f, part, false);
-            }
-        }
         let kept = self.kept.as_ref();
         plan.kept = kept.map(|k| {
             let list = |f: &Func| (f.entry, k.list(f.entry).iter().copied().collect());
@@ -1363,6 +1274,8 @@ impl CodeGen<'_> {
         if let Some(marks) = self.returns_flags.take() {
             plan.return_flags(marks.returned);
             plan.reads_flags = Some(marks.read);
+            plan.words = Some(marks.words);
+            plan.direction = marks.direction;
             plan.bodies = marks.bodies;
             if let Some(kept) = kept {
                 for entries in plan.bodies.owners.values_mut() {
@@ -1508,11 +1421,10 @@ impl CodeGen<'_> {
             }
         }
         write_if_changed(&format!("{dir}/unlowered.txt"), unl.as_bytes())?;
+        // With no steps, only its heading: a missing file is a module that wasn't IR mode's.
         let steps = format!("{dir}/steps.txt");
-        if ir.steps.is_empty() {
-            let _ = std::fs::remove_file(&steps);
-        } else {
-            write_if_changed(&steps, super::tcir_steps::list(&ir.steps).as_bytes())?;
+        write_if_changed(&steps, super::tcir_steps::list(&ir.steps).as_bytes())?;
+        if !ir.steps.is_empty() {
             let count =
                 |f: fn(&super::tcir_steps::Site) -> bool| ir.steps.iter().filter(|s| f(s)).count();
             log::info!(
@@ -1736,6 +1648,7 @@ mod tests {
     fn ir_blockers() {
         use super::{IrBlockers, ir_allowed};
         assert!(ir_allowed(IrBlockers::default()));
+        assert_eq!(super::kept_out(IrBlockers::default()), None);
         let each: [fn(&mut IrBlockers); 5] = [
             |b| b.long = true,
             |b| b.coverage = true,
@@ -1747,6 +1660,7 @@ mod tests {
             let mut b = IrBlockers::default();
             set(&mut b);
             assert!(!ir_allowed(b), "blocker {k}");
+            assert_eq!(super::kept_out(b).is_some(), k > 0, "blocker {k}");
         }
     }
 

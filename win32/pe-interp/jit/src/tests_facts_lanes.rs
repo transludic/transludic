@@ -9,19 +9,20 @@ use crate::facts::lanes::{self, EVERY, Func, Kind, Lanes, Site};
 use crate::facts::{Callers, analyze};
 use crate::front::Formed;
 use crate::ir::Region;
-use crate::tests_facts::{Body, STRICT, region, region_with};
+use crate::tests_facts::{Body, STRICT, ips, region, region_with};
 use crate::tests_tcexec_fns::DATA;
 
 const F: u32 = 0x1000;
 const G: u32 = 0x2000;
 const H: u32 = 0x3000;
+const ZF: u32 = 1 << 6;
 
 /// xmm `r`'s words of `mask`.
-fn x(r: u32, mask: Lanes) -> Lanes {
+pub fn x(r: u32, mask: Lanes) -> Lanes {
     mask << (4 * r)
 }
 
-fn with(
+pub fn with(
     regions: &[Region],
     direct: &[u32],
     whole: &dyn Fn(u32) -> Option<u32>,
@@ -39,7 +40,7 @@ fn with(
 
 /// A chunk of a split function whose other chunk is at `sibling`, with the jumps between them
 /// as constant returns, or as chunk exits (`chunks`).
-fn chunk(pc: u32, sibling: u32, chunks: bool, body: Body) -> Region {
+pub fn chunk(pc: u32, sibling: u32, chunks: bool, body: Body) -> Region {
     region_with(pc, body, &[], |f: Formed| {
         if chunks {
             f.with_chunks(HashMap::from([(sibling, sibling)]), pc.min(sibling))
@@ -49,7 +50,7 @@ fn chunk(pc: u32, sibling: u32, chunks: bool, body: Body) -> Region {
     })
 }
 
-fn of(bodies: &[(u32, Body)]) -> BTreeMap<u32, Func> {
+pub fn of(bodies: &[(u32, Body)]) -> BTreeMap<u32, Func> {
     let r: Vec<Region> = bodies.iter().map(|&(pc, b)| region(pc, b)).collect();
     with(&r, &[], &|_| None)
 }
@@ -312,6 +313,109 @@ fn chunks_of_a_split_function() {
         assert_eq!((a.enter, a.sites[0].store), (0, x(0, 1)));
         assert_eq!(b.enter, x(0, 1) | x(1, 1));
     }
+}
+
+/// A jump table of a chunk with an arm in a sibling: what that arm reads is stored.
+#[test]
+fn a_table_arm_in_another_chunk() {
+    let body: Body = |a| {
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.movss(xmm2, dword_ptr(DATA))?;
+        a.jmp(dword_ptr(eax * 4 + 0x5000))?;
+        a.nop()?;
+        a.ret()
+    };
+    let arm: Body = |a| {
+        a.movss(dword_ptr(DATA), xmm0)?;
+        a.ret()
+    };
+    let at = ips(F, body);
+    for chunks in [false, true] {
+        let first = region_with(F, body, &[at[3]], |f: Formed| {
+            let f = f.with_jumps(HashMap::from([(at[2], vec![at[3], F + 0x100])]));
+            if chunks {
+                f.with_chunks(HashMap::from([(F + 0x100, F + 0x100)]), F)
+            } else {
+                f.with_siblings(HashSet::from([F + 0x100]))
+            }
+        });
+        let regions = [first, chunk(F + 0x100, F, chunks, arm)];
+        let a = &with(&regions, &[], &|_| Some(F))[&F];
+        let stores: Vec<Lanes> = a.sites.iter().map(|s| s.store).collect();
+        assert!(stores.contains(&x(0, 1)), "{stores:x?}");
+    }
+}
+
+/// A jump through a register out of a chunk may go to a sibling: everything it holds is stored,
+/// and its flags are read.
+#[test]
+fn an_indirect_jump_out_of_a_chunk() {
+    let jump = chunk(F, F + 0x100, true, |a| {
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.jmp(eax)
+    });
+    let sum = analyze(&[&jump], STRICT, &|_| None).funcs[&F].sum;
+    assert_eq!((sum.flags_read & ZF, sum.flags_pass & ZF), (ZF, 0));
+    let ret = chunk(F, F + 0x100, true, |a| {
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.ret()
+    });
+    for (r, store) in [(jump, x(0, 15)), (ret, 0)] {
+        let sibling = chunk(F + 0x100, F, true, |a| a.ret());
+        let a = &with(&[r, sibling], &[], &|_| Some(F))[&F];
+        assert_eq!(a.sites[0].store, store);
+    }
+}
+
+/// A jump through a pointer out of a chunk may go to a sibling chunk (a table's arm in it), a
+/// `ret` can't.
+#[test]
+fn a_jump_through_a_pointer_out_of_a_chunk() {
+    let bodies: [(Body, Kind, Lanes); 2] = [
+        (
+            |a| {
+                a.movss(xmm0, dword_ptr(DATA))?;
+                a.jmp(ecx)
+            },
+            Kind::Jump,
+            x(0, 15),
+        ),
+        (
+            |a| {
+                a.movss(xmm0, dword_ptr(DATA))?;
+                a.add(esp, 16)?;
+                a.ret_1(8)
+            },
+            Kind::Return,
+            0,
+        ),
+    ];
+    for (body, kind, store) in bodies {
+        let regions = [
+            chunk(F, F + 0x100, false, body),
+            chunk(F + 0x100, F, false, |a| {
+                a.movss(dword_ptr(DATA), xmm0)?;
+                a.ret()
+            }),
+        ];
+        let all = with(&regions, &[], &|_| Some(F));
+        let s = all[&F].sites[0];
+        assert_eq!((s.kind, s.store), (kind, store));
+    }
+}
+
+/// The same word read before and after something wrote it is two values.
+#[test]
+fn a_word_read_again_after_a_write() {
+    let f = &of(&[(F, |a| {
+        a.movd(eax, xmm0)?;
+        a.fxrstor(ptr(DATA))?;
+        a.movd(edx, xmm0)?;
+        a.xor(eax, edx)?;
+        a.mov(dword_ptr(DATA), eax)?;
+        a.ret()
+    })])[&F];
+    assert_eq!(f.reads, x(0, 1));
 }
 
 /// The mm registers, two words each.

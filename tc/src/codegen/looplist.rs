@@ -5,8 +5,10 @@
 //!
 //! A line per function: its entry, then its IR blocks as `<index>:<pc>`; a loop head goes on
 //! `:<what>:<from>,<from>`, the blocks (their pcs) whose jump back tc counted. What:
-//! - `bar-<why>`: it has a barrier (func::Loop::why);
-//! - `left-<why>-<exit>[-mem]`: it has none; see `Exit`;
+//! - `bar-<why>`: it has a barrier (func::Loop::why; of the waits, waits.rs `Waits::why`);
+//! - `left-<why>-<exit>[-mem]`: it has none; see `Exit`; with `+access`, that it goes through
+//!   memory is what shows that it ends (waits.rs `Waits::by_access`);
+//! - with `+turn` on either: it hands over when threads take turns (func::spin_heads);
 //! - `rep`: a repeated string instruction, in a block of its own (front::tcfn, End::Rep).
 //!
 //! Then `!<from>><to>` for each jump back in the IR that tc did not count (`unseen`), or
@@ -162,10 +164,7 @@ impl<'a> Steps<'a> {
         let mut info = InstructionInfoFactory::new();
         let (mut code, mut steps) = (HashMap::new(), HashMap::new());
         let mut preds: HashMap<u32, Vec<u32>> = HashMap::new();
-        for &b in &f.blocks {
-            let Some(is) = blocks.get(&b).and_then(func::instrs) else {
-                continue;
-            };
+        for (b, is) in func::pieces(f, blocks) {
             code.insert(b, is);
             steps.insert(b, is.iter().map(|i| step(&mut info, &i.iced)).collect());
             for t in func::edges(is, &part.jump_targets).0 {
@@ -386,56 +385,31 @@ pub(super) fn exit(f: &Steps, head: u32, from: &[u32]) -> (Exit, bool) {
     (best, mem)
 }
 
-/// The IR block the last instruction of tc's block `is` (at `b`) lies in: front::tcfn::form
-/// starts another after a call, a trap and a repeated string instruction.
-fn last_piece(b: u32, is: &[Instr]) -> u32 {
-    let mut at = b;
-    for i in &is[..is.len().saturating_sub(1)] {
-        let i = &i.iced;
-        if matches!(
-            i.flow_control(),
-            FlowControl::Call | FlowControl::IndirectCall
-        ) || tcfn::is_trap(i)
-            || is_rep(i)
-        {
-            at = i.next_ip32();
-        }
-    }
-    at
-}
-
 /// A repeated string instruction that front::tcfn gives a block of its own.
 fn is_rep(i: &iced_x86::Instruction) -> bool {
     tcfn::is_rep_string(i) && !tcfn::is_rep_bulk(i)
 }
 
-/// The jumps back that tc counted for each head (func::loops), by the IR block they are in.
+/// The blocks whose jumps back tc counted for each head (func::loops).
 pub(super) fn jumps_back(
-    f: &Func,
+    code: &BTreeMap<u32, &[Instr]>,
     part: &Partition,
-    blocks: &HashMap<u32, Block>,
-) -> BTreeMap<u32, Vec<(u32, u32)>> {
-    let mut v: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
-    for &b in &f.blocks {
-        if let Some(is) = blocks.get(&b).and_then(func::instrs) {
-            for t in func::edges(is, &part.jump_targets).0 {
-                if t <= b && f.blocks.contains(&t) {
-                    v.entry(t).or_default().push((b, last_piece(b, is)));
-                }
-            }
-        }
+) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut v: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (b, t) in func::back_edges(code, part) {
+        v.entry(t).or_default().insert(b);
     }
     v
 }
 
 /// The jumps back in the lowered region that tc's list of the function's loops lacks, as the pcs
-/// of their two blocks. The front end takes a function's blocks apart differently from tc
-/// (front::tcfn::form: overlapping blocks, a block's code after a call), so it can have a loop
-/// that func::loops never judged (issue 3037). A repeated string instruction's own is no loop of
+/// of their two blocks: func::pieces has the function's blocks as the front end does
+/// (front::tcfn::form), so there should be none; one is a loop that func::loops never judged
+/// (issue 3037). A repeated string instruction's own is no loop of
 /// the function's.
 pub(super) fn unseen(
     r: &ir::Region,
-    back: &BTreeMap<u32, Vec<(u32, u32)>>,
+    back: &BTreeMap<u32, BTreeSet<u32>>,
     reps: &HashSet<u32>,
 ) -> BTreeSet<(u32, u32)> {
     let mut v = BTreeSet::new();
@@ -448,9 +422,7 @@ pub(super) fn unseen(
             let to = r.blocks[e.to as usize].pc;
             if to <= b.pc
                 && !(to == b.pc && reps.contains(&to))
-                && !back
-                    .get(&to)
-                    .is_some_and(|from| from.iter().any(|&(_, p)| p == b.pc))
+                && !back.get(&to).is_some_and(|from| from.contains(&b.pc))
             {
                 v.insert((b.pc, to));
             }
@@ -477,19 +449,27 @@ pub(super) fn line(
     blocks: &HashMap<u32, Block>,
     loops: &BTreeMap<u32, Loop>,
     r: &ir::Region,
+    module: &crate::Module,
 ) -> String {
-    let back = jumps_back(f, part, blocks);
+    let code = func::pieces(f, blocks);
+    let back = jumps_back(&code, part);
     let reps = reps(f, blocks);
     let mut steps: Option<Steps> = None;
+    let mut waits = super::waits::Waits::new(module, f, part, blocks);
+    let turns = func::spin_heads(module, f, part, blocks);
     let mut s = format!("{:x}", f.entry);
     for (k, b) in r.blocks.iter().enumerate() {
         let _ = write!(s, " {k}:{:x}", b.pc);
         if let Some(l) = loops.get(&b.pc) {
             let from = &back[&b.pc];
             if l.barrier {
-                let _ = write!(s, ":bar-{}", l.why);
+                let why = match l.why {
+                    "wait" => waits.why(b.pc),
+                    why => why,
+                };
+                let _ = write!(s, ":bar-{why}");
             } else {
-                let tcs: Vec<u32> = from.iter().map(|&(b, _)| b).collect();
+                let tcs: Vec<u32> = from.iter().copied().collect();
                 let (e, mem) = exit(
                     steps.get_or_insert_with(|| Steps::new(f, part, blocks)),
                     b.pc,
@@ -497,8 +477,13 @@ pub(super) fn line(
                 );
                 let e = format!("{e:?}").to_lowercase();
                 let _ = write!(s, ":left-{}-{e}{}", l.why, if mem { "-mem" } else { "" });
+                if waits.by_access(b.pc) {
+                    s.push_str("+access");
+                }
             }
-            let from: BTreeSet<u32> = from.iter().map(|&(_, p)| p).collect();
+            if turns.contains_key(&b.pc) {
+                s.push_str("+turn");
+            }
             let from: Vec<String> = from.iter().map(|p| format!("{p:x}")).collect();
             let _ = write!(s, ":{}", from.join(","));
             if reps.contains(&b.pc) {
@@ -510,9 +495,7 @@ pub(super) fn line(
     }
     for (from, to) in unseen(r, &back, &reps) {
         let past = back.iter().find(|(h, jumps)| {
-            let is = blocks.get(h).and_then(func::instrs).unwrap_or(&[]);
-            jumps.iter().any(|&(_, p)| p == from)
-                && func::edges(is, &part.jump_targets).0.contains(&to)
+            jumps.contains(&from) && func::edges(code[h], &part.jump_targets).0.contains(&to)
         });
         let _ = match past {
             Some((h, _)) => write!(s, " ~{from:x}>{to:x}>{h:x}"),

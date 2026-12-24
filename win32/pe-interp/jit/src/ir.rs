@@ -867,8 +867,7 @@ pub struct Region {
     /// and the entry of the chunk it is in (the name of that chunk's function), for the
     /// `EXIT_CHUNK` exits. Empty otherwise.
     pub chunks: std::collections::HashMap<u32, u32>,
-    /// With `chunks`: the whole function's entry. A jump there starts with no flags, as a
-    /// call of the function does (runtime tcir::enter).
+    /// With `chunks`: the whole function's entry.
     pub whole: u32,
     pub blocks: Vec<Block>,
     /// Local slots used (`LoadSlot`/`StoreSlot` indices are below this).

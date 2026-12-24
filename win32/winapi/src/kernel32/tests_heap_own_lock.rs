@@ -295,3 +295,48 @@ fn threads_without_another_lock_share_a_heap() {
         },
     );
 }
+
+/// HeapDestroy while another thread allocates from and grows the same heap (review heap-2977
+/// M2): afterwards every call on the handle fails, and VirtualQuery finds none of the memory any
+/// of that thread's blocks were in, however the two interleaved (a segment grown between
+/// HeapDestroy's reading the segments and its drop stayed reported).
+#[test]
+fn a_heap_destroyed_while_another_thread_grows_it() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_heap_destroyed_while_another_thread_grows_it"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let heap = HeapCreate(ctx, 0, 0, 0);
+            // (Asked for once: the thread finds it by its handle.)
+            let p = HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), 8);
+            assert!(HeapFree(ctx, heap, 0, Ptr::new(p)));
+            let memory = ctx.memory.unsafe_clone();
+            let grower = std::thread::spawn(move || {
+                let mut ctx = crate::test_util::context();
+                ctx.memory = memory;
+                // Blocks below the big-block size, so that the heap grows by segments.
+                (0..400)
+                    .map(|_| HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x3000))
+                    .filter(|&p| p != 0)
+                    .collect::<Vec<u32>>()
+            });
+            assert!(HeapDestroy(ctx, heap));
+            let got = grower.join();
+            assert!(got.is_ok(), "the growing thread panicked");
+            for p in got.unwrap_or_default() {
+                assert!(
+                    vprot::query(p).is_none(),
+                    "{p:#x}: the destroyed heap's memory is still reported"
+                );
+            }
+            set_last_error(0);
+            assert_eq!(HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), 16), 0);
+            assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+            assert!(!HeapDestroy(ctx, heap));
+        },
+    );
+}

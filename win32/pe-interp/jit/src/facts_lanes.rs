@@ -21,8 +21,8 @@
 //! (`EXIT_GAP`).
 //!
 //! **Ways out that say nothing** (a trap, a guard, a divide error's handler, a call that returns
-//! elsewhere) aren't reads: the cold path has to store the words the function changed and
-//! hasn't stored.
+//! elsewhere) aren't reads. The code may go on where it was, though: the cold path has to store
+//! the words read from there on that the function changed and hasn't stored (`Func::words`).
 //!
 //! **The moves.** At every way out the runtime CPU has each word somebody still reads there. So
 //! a function
@@ -37,6 +37,7 @@
 //! The chunks of a split function are one function here: a jump to a sibling chunk goes on at its
 //! block, and each chunk's `Func` has the whole function's `reads`, `may`, `must` and `need`.
 
+use super::words::{Callee, Hand, Words};
 use super::{Callers, Facts, Outside, Walk, components, inputs};
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,7 +51,7 @@ pub const MM: Lanes = 0x3333_3333 << 32;
 pub const EVERY: Lanes = XMM | MM;
 
 /// The word at a state struct offset.
-fn lane(off: u32) -> Lanes {
+pub(crate) fn lane(off: u32) -> Lanes {
     match off {
         S_XMM..S_MM => 1 << ((off - S_XMM) / 4),
         o if (S_MM..S_MM + 64).contains(&o) => 1 << (32 + (o - S_MM) / 8 * 4 + (o - S_MM) % 8 / 4),
@@ -59,7 +60,7 @@ fn lane(off: u32) -> Lanes {
 }
 
 /// An xmm register's low or high double.
-fn double(r: u32, high: bool) -> Lanes {
+pub(crate) fn double(r: u32, high: bool) -> Lanes {
     3 << (4 * r + 2 * high as u32)
 }
 
@@ -109,6 +110,8 @@ pub struct Func {
     /// Per block of the region: the words read from there on before they are written.
     pub blocks: Vec<Lanes>,
     pub sites: Vec<Site>,
+    /// What each place hands over, the ways out that say nothing included.
+    pub words: Words,
 }
 
 /// Where control goes at an op, for the words.
@@ -205,6 +208,14 @@ fn writes(op: &Op) -> Lanes {
     }
 }
 
+/// The words an op reads, whether or not anything comes of it.
+fn reads_state(op: &Op) -> Lanes {
+    match op {
+        Op::LoadState(off) => lane(*off),
+        _ => in_place(op).0,
+    }
+}
+
 /// The words an op names.
 fn names(op: &Op) -> Lanes {
     let (r, w) = in_place(op);
@@ -212,6 +223,26 @@ fn names(op: &Op) -> Lanes {
         Op::LoadState(off) | Op::StoreState(off, _) => lane(*off),
         _ => r | w,
     }
+}
+
+/// The exit goes to a word that it takes off the stack, as a `ret` does and a jump through a
+/// pointer doesn't.
+fn pops(x: &Exit, ops: &[Op]) -> bool {
+    // A value without the constants added to it, and their sum.
+    let base = |mut v: V| {
+        let mut sum = 0u32;
+        while let Some(Op::Bin(Bin::Add, a, b)) = ops.get(v as usize)
+            && let Some(Op::Const(k)) = ops.get(*b as usize)
+        {
+            (v, sum) = (*a, sum.wrapping_add(*k));
+        }
+        (v, sum)
+    };
+    let Some(Op::Load { size: 4, addr, .. }) = ops.get(x.pc as usize) else {
+        return false;
+    };
+    let ((from, k), (esp, n)) = (base(*addr), base(x.state[P_ESP as usize]));
+    from == esp && (4..=4 + 0xffff).contains(&n.wrapping_sub(k))
 }
 
 /// An op that does nothing but make its value.
@@ -247,9 +278,11 @@ fn pure(op: &Op) -> bool {
 /// from nothing.
 fn sources(ops: &[Op], op: &Op, mut f: impl FnMut(V)) {
     let same = |x: V, y: V| {
+        let (from, to) = (x.min(y) as usize, x.max(y) as usize);
         x == y
-            || matches!((ops.get(x as usize), ops.get(y as usize)),
-                (Some(Op::LoadState(p)), Some(Op::LoadState(q))) if p == q)
+            || matches!((ops.get(from), ops.get(to)),
+                (Some(Op::LoadState(p)), Some(Op::LoadState(q)))
+                    if p == q && ops[from..to].iter().all(|o| writes(o) & lane(*p) == 0))
     };
     let nothing = match op {
         Op::Packed { op, wide, a, b } => {
@@ -292,7 +325,8 @@ impl Module<'_> {
         }
     }
 
-    /// The words read from the start of node `n` on; `seen` gets those read after each call.
+    /// The words read from the start of node `n` on; `seen` gets those read after each call, and
+    /// at a way out that says nothing those read if the code goes on with its instruction.
     fn back(
         &self,
         n: usize,
@@ -308,7 +342,16 @@ impl Module<'_> {
                 seen(g, after);
                 *now = self.before(g.way, after, live);
             }
-            None => *now |= self.before(g.way, ret, live),
+            None => {
+                if g.way == Way::Side {
+                    // The instruction's own reads can be ahead of the exit.
+                    let ops = &node.ops[..g.op];
+                    let read = ops.iter().fold(0, |m, op| m | reads_state(op));
+                    let ends = matches!(node.ops[g.op], Op::Br(_));
+                    seen(g, if ends { EVERY } else { *now | read });
+                }
+                *now |= self.before(g.way, ret, live);
+            }
         };
         if node.own == 0 {
             node.goes.iter().rev().for_each(|g| go(g, &mut now));
@@ -429,7 +472,7 @@ impl Module<'_> {
     }
 
     /// The sites of `f`, per node, `live` solved with `need`.
-    fn sites(&self, f: usize, live: &[Lanes], sites: &mut [Vec<Site>]) {
+    fn sites(&self, f: usize, live: &[Lanes], sites: &mut [Vec<Site>], words: &mut [Words]) {
         let Whole { nodes, need, .. } = &self.funcs[f];
         let mut after: HashMap<(usize, usize), Lanes> = HashMap::new();
         // The words changed since they were loaded or stored, per node. An entry starts with
@@ -463,7 +506,8 @@ impl Module<'_> {
                     Way::Anything => (EVERY, EVERY, 0),
                     _ => (0, 0, 0),
                 };
-                let (mut kind, mut store, mut load) = (Kind::Jump, 0, 0);
+                let (mut kind, mut load) = (Kind::Jump, 0);
+                let mut store;
                 let to = match g.cont {
                     Some(cont) => {
                         kind = Kind::Call;
@@ -474,18 +518,28 @@ impl Module<'_> {
                             None => store = now & (reads | a & !must),
                         }
                         now &= a & !store & !load;
+                        let callee = Callee { reads, may, must };
+                        let pointer = g.way == Way::Nothing;
+                        let hand = Hand::call(callee, a, near(cont).is_some(), pointer);
+                        words[node.first].add_call(g.at, hand);
                         near(cont)
                     }
                     None => {
-                        match g.way {
-                            Way::Side => continue,
-                            Way::Return => {
-                                kind = Kind::Return;
-                                store = now & a;
-                            }
-                            Way::Block(t) | Way::Enter(t) => store = now & live[t],
-                            _ => store = now & (reads | a & !must),
+                        let before = match g.way {
+                            Way::Side | Way::Return => a,
+                            Way::Block(t) | Way::Enter(t) => live[t],
+                            _ => reads | a & !must,
+                        };
+                        if near(g.way).is_none() {
+                            words[node.first].add_out(g.at, g.target, before);
                         }
+                        if g.way == Way::Side {
+                            continue;
+                        }
+                        if g.way == Way::Return {
+                            kind = Kind::Return;
+                        }
+                        store = now & before;
                         near(g.way)
                     }
                 };
@@ -535,8 +589,10 @@ pub fn analyze(
         true => (callers.whole)(r.pc).filter(|w| order.contains_key(w)),
         false => Some(r.pc),
     };
-    // Jumps through a pointer at the entry esp: tail calls.
-    let tails: BTreeSet<u32> = (facts.funcs.values().flat_map(|f| &f.sites))
+    // Jumps through a pointer at the entry esp: tail calls. A chunk's entry says nothing of the
+    // function's.
+    let tails: BTreeSet<u32> = (facts.funcs.values().filter(|f| !f.split))
+        .flat_map(|f| &f.sites)
         .filter(|s| s.kind == super::SiteKind::Jump && s.target.is_none() && s.esp == Some(0))
         .map(|s| s.at)
         .collect();
@@ -588,12 +644,13 @@ pub fn analyze(
             let out = |x: &Exit| match (x.kind, konst(x.pc)) {
                 // The jump to a sibling chunk (front.rs `Formed::with_siblings`, `with_chunks`).
                 (EXIT_RET | EXIT_CHUNK, Some(t)) if r.split => code(t),
-                (EXIT_RET, _) => Way::Return,
+                // An indirect jump out of a chunk leaves so too: only a `ret` returns.
+                (EXIT_RET, _) if !r.split || pops(x, &b.ops) => Way::Return,
                 (EXIT_JUMP | EXIT_NEXT, Some(t)) => match code(t) {
                     Way::Anything if outside(x.at).is_some() => Way::Nothing,
                     w => w,
                 },
-                (EXIT_JUMP | EXIT_NEXT, None) => {
+                (EXIT_RET | EXIT_JUMP | EXIT_NEXT, None) => {
                     if Walk::table_default(&b.ops, x.pc) {
                         Way::Side
                     } else if outside(x.at).is_some() || tails.contains(&x.at) {
@@ -628,6 +685,7 @@ pub fn analyze(
                         };
                         (way, Some(cont), c.exit.at, target)
                     }
+                    Op::DivError { at, .. } => (Way::Side, None, *at, None),
                     _ => continue,
                 };
                 goes.push(Go {
@@ -725,8 +783,10 @@ pub fn analyze(
         }
     }
     let mut sites: Vec<Vec<Site>> = vec![Vec::new(); m.nodes.len()];
+    // By a region's first node.
+    let mut words = vec![Words::default(); m.nodes.len()];
     for f in 0..m.funcs.len() {
-        m.sites(f, &live, &mut sites);
+        m.sites(f, &live, &mut sites, &mut words);
     }
     (order.iter())
         .map(|(&pc, r)| {
@@ -743,6 +803,7 @@ pub fn analyze(
                 enter: live[first] & own,
                 blocks: live[all.clone()].to_vec(),
                 sites: sites[all].iter().flatten().copied().collect(),
+                words: std::mem::take(&mut words[first]),
             };
             (pc, func)
         })

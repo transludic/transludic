@@ -73,6 +73,8 @@ mod tests_facts_lanes;
 #[cfg(test)]
 mod tests_facts_pops;
 #[cfg(test)]
+mod tests_facts_words;
+#[cfg(test)]
 mod tests_flags;
 #[cfg(test)]
 mod tests_helpers;
@@ -155,6 +157,8 @@ mod tests_tcexec_gate;
 #[cfg(test)]
 mod tests_tcexec_guardedregs;
 #[cfg(test)]
+mod tests_tcexec_handflags;
+#[cfg(test)]
 mod tests_tcexec_kept;
 #[cfg(test)]
 mod tests_tcexec_kinds;
@@ -189,6 +193,8 @@ mod tests_tcexec_patch_flags;
 #[cfg(test)]
 mod tests_tcexec_plainfp;
 #[cfg(test)]
+mod tests_tcexec_predicted;
+#[cfg(test)]
 mod tests_tcexec_products;
 #[cfg(test)]
 mod tests_tcexec_ranges;
@@ -216,6 +222,11 @@ mod tests_tcexec_site;
 mod tests_tcexec_spintrips;
 #[cfg(test)]
 mod tests_tcexec_stepkinds;
+// The runtime's own test harness (its tests_step_rows.rs runs with it too).
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+#[allow(dead_code)]
+#[path = "../../../../runtime/src/interp/tests_step_native32.rs"]
+mod tests_native32;
 #[cfg(test)]
 mod tests_tcexec_steps;
 #[cfg(test)]

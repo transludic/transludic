@@ -24,10 +24,13 @@
 //! - blocks whose address is taken (State::taken, gather/taken.rs);
 //! - every block, when the function has an indirect jump nothing resolved: its targets are
 //!   most likely labels of its own that no table gather recognised lists;
-//! - in a function with an instruction the interpreter runs (`stops`: a trap, code the program
-//!   rewrites), the heads of its loops: the interpreter goes on from there, and without an
-//!   entry in each cycle it would run the rest of a loop that long, however hot. The targets of
-//!   a depth-first walk's back edges are at least one block of every cycle.
+//! - where an instruction left to an interpreter step (tcir_steps.rs) leads: the runtime runs
+//!   that one alone and dispatches to the address after it, or to its jump's target;
+//! - in a function with an instruction the interpreter runs (`Leaves`: a trap, code the program
+//!   rewrites, a step), the heads of its loops: the interpreter goes on from there (after a
+//!   step while the direction flag is set), and without an entry in each cycle it would run the
+//!   rest of a loop that long, however hot. The targets of a depth-first walk's back edges are
+//!   at least one block of every cycle.
 //!
 //! Return addresses are most of the list, and an ordinary return never uses one: the caller
 //! is still running and goes on by itself. Only a frame that was unwound is entered there. So
@@ -53,14 +56,26 @@ pub const OUTSIDE: u8 = 4;
 pub const TAKEN: u8 = 8;
 pub const WHOLE: u8 = 16;
 pub const LOOP: u8 = 32;
-const REASONS: [(u8, char); 6] = [
+pub const STEP: u8 = 64;
+const REASONS: [(u8, char); 7] = [
     (START, 's'),
     (RETURN, 'r'),
     (OUTSIDE, 'o'),
     (TAKEN, 't'),
     (WHOLE, 'w'),
     (LOOP, 'l'),
+    (STEP, 'i'),
 ];
+
+/// Whether a function leaves its compiled code at an instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leaves {
+    No,
+    /// The interpreter runs it and goes on from there, to the next entry.
+    Interpreter,
+    /// The runtime runs it alone and dispatches to where it leads.
+    Step,
+}
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
@@ -75,6 +90,8 @@ pub struct Stats {
     pub taken: usize,
     /// Loop heads of functions the interpreter may be left in.
     pub loops: usize,
+    /// Where interpreter steps lead.
+    pub steps: usize,
     /// Functions with an unresolved indirect jump, and the blocks kept for that alone.
     pub whole_funcs: usize,
     pub whole_only: usize,
@@ -92,14 +109,15 @@ pub struct Kept {
 
 impl Kept {
     /// `taken`: State::taken. `resolved`: State::resolved_indirect. `returns`: return
-    /// addresses are entries. `stops`: whether the function may go over to the interpreter at instruction `k` of a block.
+    /// addresses are entries. `leaves`: whether the function leaves its compiled code at
+    /// instruction `k` of a block.
     pub fn new(
         part: &Partition,
         blocks: &HashMap<u32, Block>,
         taken: &[u32],
         resolved: &HashMap<u32, u32>,
         returns: bool,
-        stops: &dyn Fn(&[crate::Instr], usize) -> bool,
+        leaves: &dyn Fn(&[crate::Instr], usize) -> Leaves,
     ) -> Kept {
         let mut why: BTreeMap<u32, u8> = BTreeMap::new();
         let mut whole_funcs = 0;
@@ -120,8 +138,8 @@ impl Kept {
                 let Some(last) = ins.last() else { continue };
                 let (succ, calls) = func::edges(ins, &part.jump_targets);
                 let mut outside = |t: u32| *why.entry(t).or_default() |= OUTSIDE;
-                let leaves = succ.iter().filter(|t| !f.blocks.contains(t));
-                leaves.copied().for_each(&mut outside);
+                let away = succ.iter().filter(|t| !f.blocks.contains(t));
+                away.copied().for_each(&mut outside);
                 // A call names its target in the caller's own function too: it is entered anew.
                 for c in calls {
                     // It may be emitted to what its thunks lead to.
@@ -130,8 +148,14 @@ impl Kept {
                     }
                     outside(c);
                 }
-                if (0..ins.len()).any(|k| stops(ins, k)) {
+                if (0..ins.len()).any(|k| leaves(ins, k) != Leaves::No) {
                     stopping.insert(group(f.entry));
+                }
+                // Discovery ends a block at each step (gather/steps.rs).
+                if leaves(ins, ins.len() - 1) == Leaves::Step {
+                    for &t in &succ {
+                        *why.entry(t).or_default() |= STEP;
+                    }
                 }
                 graph.insert(b, succ);
                 let at = last.ip.to_addr();
@@ -202,6 +226,7 @@ impl Kept {
             outside: count(OUTSIDE),
             taken: count(TAKEN),
             loops: count(LOOP),
+            steps: count(STEP),
             whole_funcs,
             whole_only: why.values().filter(|&&w| w == WHOLE).count(),
             single: lists.values().filter(|l| l.len() == 1).count(),
@@ -263,7 +288,7 @@ impl Kept {
         log::info!(
             "kept entries: {} of {} blocks in {} functions ({} start, {} return addresses, {} \
              entered from another function, {} address taken, {} loop heads the interpreter \
-             leaves at; {} functions with an unresolved \
+             leaves at, {} after an interpreter step; {} functions with an unresolved \
              indirect jump keep {} more); {} functions are entered at their start only",
             s.kept,
             s.blocks,
@@ -273,6 +298,7 @@ impl Kept {
             s.outside,
             s.taken,
             s.loops,
+            s.steps,
             s.whole_funcs,
             s.whole_only,
             s.single
@@ -282,7 +308,7 @@ impl Kept {
     /// `<out>/kept.map`: `F <entry> <blocks owned> <kept>` per function, then `k <pc>
     /// <reasons>` per kept block (s start, r return address, o entered from another function,
     /// t address taken, w its function has an unresolved indirect jump, l loop head the
-    /// interpreter leaves at), for tools that work on the generated code.
+    /// interpreter leaves at, i where an interpreter step leads), for tools that work on the generated code.
     pub fn write(&self, outdir: &str, part: &Partition) -> anyhow::Result<()> {
         use std::fmt::Write;
         let mut owned: BTreeMap<u32, usize> = BTreeMap::new();

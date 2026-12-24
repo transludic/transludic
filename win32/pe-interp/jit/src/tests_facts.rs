@@ -61,7 +61,7 @@ pub fn region(pc: u32, body: Body) -> Region {
 }
 
 /// The addresses of `body`'s instructions at `pc`.
-fn ips(pc: u32, body: Body) -> Vec<u32> {
+pub fn ips(pc: u32, body: Body) -> Vec<u32> {
     let code = assemble(&b(body), pc, "facts");
     let mut d = Decoder::with_ip(32, &code, pc as u64, DecoderOptions::NONE);
     let mut v = Vec::new();
@@ -826,6 +826,45 @@ fn jump_table() {
         ..STRICT
     };
     assert_eq!(facts(&r, lost).funcs[&F].lost(), Some(Why::IndirectJump));
+}
+
+/// A table's target that is another function: the jump to it is a tail call of that function,
+/// not the way out the table never takes.
+#[test]
+fn jump_table_into_another_function() {
+    let body: Body = |a| {
+        a.jmp(dword_ptr(eax * 4 + 0x5000))?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.mov(eax, 2u32)?;
+        a.ret()
+    };
+    let at = ips(F, body);
+    let arms = [at[1], at[3]];
+    let to = vec![at[1], G, at[3]];
+    let same: Body = |a| {
+        a.mov(ebx, esi)?;
+        a.ret()
+    };
+    let pops_4: Body = |a| a.ret_1(4);
+    let of = |g: Body| {
+        let f = region_with(F, body, &arms, |f| {
+            f.with_jumps(HashMap::from([(at[0], to.clone())]))
+        });
+        let opt = Options {
+            pops: true,
+            ..STRICT
+        };
+        facts(&[f, region(G, g)], opt)
+    };
+    let f = &of(same).funcs[&F];
+    assert_eq!((f.counts.side_table, f.counts.tails), (1, 1));
+    assert_eq!(f.sum.cleanup, Cleanup::Known(0));
+    assert_eq!(f.returns, pops::Sum::Own(0));
+    assert_eq!(f.sum.kept, ALL & !(1 | 1 << EBX));
+    assert_ne!(f.sum.reads & 1 << ESI, 0);
+    // The arms clean up differently.
+    assert_eq!(of(pops_4).funcs[&F].returns, pops::Sum::Unknown);
 }
 
 #[test]
@@ -2935,14 +2974,15 @@ fn esp_after_a_cleanup_that_isnt_known() {
 #[test]
 fn a_chunk_exit_is_a_sibling_edge() {
     // The same chunk with its jumps to sibling chunks as constant returns (`with_siblings`) and
-    // as chunk exits (`with_chunks`): the same facts, and the sibling blocks are noted.
+    // as chunk exits (`with_chunks`): the same facts, and the sibling blocks are noted. CF goes
+    // on to them from the entry (dec leaves it).
     const B: u32 = F + 0x100;
     const C: u32 = F + 0x200;
     let body: Body = |a| {
         a.push(ebx)?;
         a.fld1()?;
         a.mov(dword_ptr(esp - 8), eax)?;
-        a.cmp(eax, 1)?;
+        a.dec(eax)?;
         a.jz(B as u64)?;
         a.jmp(C as u64)
     };

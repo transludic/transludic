@@ -410,17 +410,51 @@ pub fn loop_heads(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> std::collections::HashSet<u32> {
-    let mut set = std::collections::HashSet::new();
-    for &b in &f.blocks {
-        if let Some(is) = instrs(&blocks[&b]) {
-            for t in edges(is, &part.jump_targets).0 {
-                if t <= b && f.blocks.contains(&t) {
-                    set.insert(t);
-                }
-            }
+    let code = pieces(f, blocks);
+    back_edges(&code, part).map(|(_, t)| t).collect()
+}
+
+/// The code of `f` by the blocks it has in the IR. front::tcfn::form starts a block after each
+/// call, trap and repeated string instruction inside a block of tc's, and where two of them start
+/// at one address it keeps the first, from the lowest of tc's blocks (the entry's before all): a
+/// jump to that address goes to the kept one, which may run on past the end of tc's block there,
+/// and jump back to itself (deusex-web issue 3037). So what is said about a function's loops
+/// goes by these.
+pub(super) fn pieces<'a>(f: &Func, blocks: &'a HashMap<u32, Block>) -> BTreeMap<u32, &'a [Instr]> {
+    let ends = |i: &Instr| {
+        matches!(
+            i.iced.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) || crate::front::tcfn::is_trap(&i.iced)
+            || crate::front::tcfn::is_rep_string(&i.iced)
+    };
+    let mut order: Vec<u32> = f.blocks.iter().copied().collect();
+    order.sort_by_key(|&b| (b != f.entry, b));
+    let mut code = BTreeMap::new();
+    for b in order {
+        let mut at = b;
+        let mut rest = blocks.get(&b).and_then(instrs).unwrap_or(&[]);
+        while !rest.is_empty() {
+            let n = rest.iter().position(&ends).map_or(rest.len(), |k| k + 1);
+            let (piece, after) = rest.split_at(n);
+            code.entry(at).or_insert(piece);
+            at = piece[n - 1].next_ip().to_addr();
+            rest = after;
         }
     }
-    set
+    code
+}
+
+/// The jumps back in `code` (`pieces`), as the block each is in and the loop head it goes to.
+pub(super) fn back_edges(
+    code: &BTreeMap<u32, &[Instr]>,
+    part: &Partition,
+) -> impl Iterator<Item = (u32, u32)> {
+    code.iter().flat_map(move |(&b, is)| {
+        let mut to = edges(is, &part.jump_targets).0;
+        to.retain(|t| *t <= b && code.contains_key(t));
+        to.into_iter().map(move |t| (b, t))
+    })
 }
 
 impl CodeGen<'_> {
@@ -642,6 +676,13 @@ pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool, x87p: bool) -> S
             "regs.spill{w}(&mut ctx.{cpu}.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.{cpu}.regs); flags = LFlags::from_flags(ctx.cpu.flags);{x87p}\n"
         );
     }
+    // A string op leaves DF in the Context (above), and nothing stores the flags at a call: the
+    // instruction that clears it does so there too.
+    if text.contains("ctx.cpu.flags.set(Flags::DF, false);") {
+        out.push_str("CTX.cpu.flags.remove(Flags::DF);\n");
+    } else if text.contains("ctx.cpu.flags = Flags::from_bits_retain(") {
+        out.push_str("CTX.cpu.flags = flags.to_flags();\n");
+    }
     out.replace("ctx.memory.", "mem.")
         .replace("ctx.cpu64.regs", "regs")
         .replace("ctx.cpu.regs", "regs")
@@ -650,6 +691,7 @@ pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool, x87p: bool) -> S
             "flags = LFlags::from_bits_retain(",
         )
         .replace("ctx.cpu.flags", "flags")
+        .replace("CTX.", "ctx.")
 }
 
 /// TC_SPIN_CHECK=0 turns the spin checks (spin_heads) off.
@@ -680,26 +722,16 @@ pub(super) fn spin_heads(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> HashMap<u32, bool> {
-    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
-    for &b in &f.blocks {
-        if let Some(is) = blocks.get(&b).and_then(instrs) {
-            for t in edges(is, &part.jump_targets).0 {
-                if t <= b && f.blocks.contains(&t) {
-                    let e = ends.entry(t).or_insert(b);
-                    *e = (*e).max(b);
-                }
-            }
-        }
-    }
+    let code = pieces(f, blocks);
+    // By rising block: the last one stands.
+    let ends: BTreeMap<u32, u32> = back_edges(&code, part).map(|(b, t)| (t, b)).collect();
     let mut info = iced_x86::InstructionInfoFactory::new();
     let mut waits = super::waits::Waits::new(module, f, part, blocks);
     let mut heads = HashMap::new();
     for (&head, &last) in &ends {
-        let body: Vec<&iced_x86::Instruction> = f
-            .blocks
+        let body: Vec<&iced_x86::Instruction> = code
             .range(head..=last)
-            .filter_map(|b| blocks.get(b).and_then(instrs))
-            .flatten()
+            .flat_map(|(_, is)| is.iter())
             .map(|i| &i.iced)
             .collect();
         if body.iter().any(|i| i.mnemonic() == Mnemonic::Pause) {
@@ -939,26 +971,14 @@ pub(super) fn loops(
     blocks: &HashMap<u32, Block>,
 ) -> BTreeMap<u32, Loop> {
     // Each loop head and the furthest block that jumps back to it.
-    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
-    for &b in &f.blocks {
-        if let Some(is) = blocks.get(&b).and_then(instrs) {
-            for t in edges(is, &part.jump_targets).0 {
-                if t <= b && f.blocks.contains(&t) {
-                    let e = ends.entry(t).or_insert(b);
-                    *e = (*e).max(b);
-                }
-            }
-        }
-    }
+    let code = pieces(f, blocks);
+    // By rising block: the last one stands.
+    let ends: BTreeMap<u32, u32> = back_edges(&code, part).map(|(b, t)| (t, b)).collect();
     let mut set = BTreeMap::new();
     let mut info = iced_x86::InstructionInfoFactory::new();
     let mut waits = super::waits::Waits::new(module, f, part, blocks);
     for (&head, &last) in &ends {
-        let body: Vec<&[Instr]> = f
-            .blocks
-            .range(head..=last)
-            .filter_map(|b| blocks.get(b).and_then(instrs))
-            .collect();
+        let body: Vec<&[Instr]> = code.range(head..=last).map(|(_, &is)| is).collect();
         let end = body
             .last()
             .and_then(|is| is.last())
@@ -1773,6 +1793,19 @@ pub fn flag_modes(
         .filter_map(|t| part.owner.get(t))
         .map(|&o| part.split.get(&o).copied().unwrap_or(o))
         .collect();
+    // Direct calls into the middle of a function (not to an entry): the callee is the block
+    // there, whose flags in are what the call hands; its function returns for it.
+    let entries: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
+    let inner_calls: HashSet<u32> = part
+        .funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .filter_map(|b| blocks.get(b).and_then(instrs))
+        .flatten()
+        .filter(|i| i.iced.mnemonic() == iced_x86::Mnemonic::Call)
+        .filter_map(|i| near_target(&i.iced))
+        .filter(|t| !entries.contains(t))
+        .collect();
     let mut readers = HashSet::new();
     let mut returners: HashSet<u32> = HashSet::new();
     loop {
@@ -1788,7 +1821,16 @@ pub fn flag_modes(
             if live.get(&f.entry).copied().unwrap_or(1) != 0 {
                 next.insert(f.entry);
             }
-            consumed.extend(c);
+            for &t in f.blocks.iter().filter(|t| inner_calls.contains(t)) {
+                if live.get(&t).copied().unwrap_or(1) != 0 {
+                    next.insert(t);
+                }
+            }
+            // A call into the middle of a function returns through that function's ret.
+            consumed.extend(c.into_iter().map(|t| match entries.contains(&t) {
+                true => t,
+                false => part.owner.get(&t).copied().unwrap_or(t),
+            }));
             indirect |= ind;
         }
         // Close over chunks split from a returning function (they return for it), the
@@ -3178,17 +3220,21 @@ impl<'a> CodeGen<'a> {
     /// (see below), not just at return addresses.
     fn gen_prologue(&mut self, f: &Func, part: &Partition, mode: &FnMode, mid: bool) {
         // A chunk of a split function is entered mid-function from its siblings (goto stores
-        // the flags in ctx), where arithmetic flags may still be live; DF stays the ABI's 0.
+        // the flags in ctx), where arithmetic flags may still be live, and DF, which is clear
+        // at the function's own entry.
         // Likewise structured code entered mid-function (`mid`): its dispatcher form, entered
         // by a computed jump that left through dispatch, and the structured form itself,
         // entered from the dispatcher form (see gen_structured).
-        let ctx_flags = "{ let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }";
+        let whole = part.split.get(&f.entry).unwrap_or(&f.entry);
+        let ctx_flags = format!(
+            "{{ let mut f = LFlags::from_flags(ctx.cpu.flags); if entry == {whole:#x} {{ f.df = false; }} f }}"
+        );
         // Flat DOS: flags read before they are set at the entry come from the caller (see
         // spill_flags).
         let entry_reads =
             self.module.is_flat_dos() && mode.flags_in.get(&f.entry).copied().unwrap_or(1) != 0;
         let flags = if part.split.contains_key(&f.entry) || entry_reads {
-            ctx_flags.to_string()
+            ctx_flags
         } else if mid {
             format!(
                 "if entry == {:#x} {{ LFlags::default() }} else {ctx_flags}",

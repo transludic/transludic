@@ -9,25 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 mod callbacks;
 pub use callbacks::Callbacks;
 
-/// How two separately translated modules name the checked entry for one
-/// predicted callee: the callee itself, from a profile, or the exported
-/// function that keeps the callback, where the caller doesn't know the
-/// callee. Both name a prediction, never a proven target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Foreign {
-    Profile(u32),
-    Setter(u32),
-}
-
-impl Foreign {
-    pub fn symbol(self) -> String {
-        match self {
-            Self::Profile(pc) => format!("tcipa_{pc:x}"),
-            Self::Setter(pc) => format!("tcipa_set_{pc:x}"),
-        }
-    }
-}
-
 pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 
 /// The selected inlinable bodies for each caller and call site.
@@ -42,8 +23,9 @@ pub struct Indirect<'a> {
     /// Guest call instruction -> checked dispatch shim. Unlike the static
     /// promotions these do not require the target body in the caller.
     pub(super) profiled: HashMap<u32, String>,
-    dispatch: BTreeSet<u32>,
-    foreign: BTreeSet<u32>,
+    /// Guest call instruction -> the targets `bind_profile` took for it. A body calls each one
+    /// directly where the target is that (llvm_body.rs `call_registers`); no shim.
+    pub(super) predicted: HashMap<u32, Vec<u32>>,
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
     pub(super) signatures: HashMap<u32, abi::Signature>,
@@ -58,8 +40,15 @@ pub struct Indirect<'a> {
     pub(super) returns_flags: Option<BTreeSet<u32>>,
     /// The functions that read the flags they are entered with; None: every one may.
     pub reads_flags: Option<BTreeSet<u32>>,
-    /// tc --calls registers: the x86-64 modules are written in llvm_body.rs's form.
+    /// Which dwords of the vector registers each function hands over at its calls and ways out;
+    /// None, or a function not in it: all of them.
+    pub words: Option<std::collections::BTreeMap<u32, crate::facts::words::Words>>,
+    /// The functions with an instruction that writes the direction flag (tc callflags.rs): what
+    /// they do about it is llvm_body.rs `hand_flags`.
+    pub direction: BTreeSet<u32>,
     pub bodies: BodyFacts,
+    /// The row of the x86-64 modules (llvm_body.rs's form; tc always sets it, and writes the
+    /// wasm32 modules in that form too). None: the portable form, the registers in the state.
     pub registers: Option<&'static crate::calls::Row>,
 }
 
@@ -435,108 +424,6 @@ impl<'a> Indirect<'a> {
         plan
     }
 
-    /// Defer wrappers that themselves dispatch guest function pointers.
-    /// These non-leaf entries need the full depth and continuation protocol.
-    pub fn dispatch_candidate(r: &Region) -> bool {
-        !r.split
-            && !r.dos
-            && r.blocks.iter().any(|b| {
-                matches!(b.ops.last(), Some(Op::Call(c))
-                    if c.cont.is_some() && !matches!(b.ops[c.exit.pc as usize], Op::Const(_)))
-            })
-            && !r
-                .blocks
-                .iter()
-                .flat_map(|b| &b.ops)
-                .any(|op| matches!(op, Op::Count(_)))
-    }
-
-    /// Commit to a fused entry only if no other module needs the ordinary
-    /// t_X symbol. Direct calls (including those in private copies) use a
-    /// constant PC. Indirect promotions are recorded in the site plan.
-    pub fn bind_dispatch(&mut self, regions: &[Region]) -> BTreeSet<u32> {
-        let pending: BTreeSet<_> = regions
-            .iter()
-            .filter(|r| Self::dispatch_candidate(r))
-            .map(|r| r.pc)
-            .collect();
-        let mut direct = self.targets();
-        for b in regions.iter().flat_map(|r| &r.blocks) {
-            // A terminal call without a local continuation also needs
-            // t_X, even though it cannot use a typed return signature.
-            if let Some(Op::Call(c)) = b.ops.last()
-                && let Op::Const(pc) = b.ops[c.exit.pc as usize]
-            {
-                direct.insert(pc);
-            }
-        }
-        self.dispatch = pending
-            .difference(&direct)
-            .copied()
-            .filter(|pc| !self.signatures.contains_key(pc) && !self.dead_returns.contains(pc))
-            .collect();
-        pending
-    }
-
-    pub fn dispatch_entry(&self, pc: u32) -> bool {
-        self.registers.is_none() && self.dispatch.contains(&pc)
-    }
-
-    /// A cross-module hint is never proof of the current binding. The
-    /// provider may specialize a small dispatch-only CALL/RET wrapper.
-    /// Without a strong provider symbol, a weak caller stub dispatches
-    /// normally. Keep local and inlined predictions in preference to it.
-    /// `imports`: call site -> prediction. `exports`: function here -> the
-    /// predictions of other modules it answers to.
-    pub fn bind_foreign(
-        &mut self,
-        regions: &[Region],
-        imports: &BTreeMap<u32, Foreign>,
-        exports: &BTreeMap<u32, BTreeSet<Foreign>>,
-    ) {
-        self.foreign.clear();
-        if imports.is_empty() && exports.is_empty() {
-            return;
-        }
-        for r in regions.iter().filter(|r| !r.split) {
-            if exports.contains_key(&r.pc)
-                && self.dispatch_entry(r.pc)
-                && vec_mask(r) == 0
-                && !self.sites.contains_key(&r.pc)
-                && let [call, ret] = r.blocks.as_slice()
-                && call.ops.len() + ret.ops.len() <= 160
-                && matches!(call.ops.last(), Some(Op::Call(c)) if c.cont == Some(1))
-                && matches!(ret.ops.last(), Some(Op::Br(Target::Out(x))) if x.kind == EXIT_RET)
-            {
-                self.foreign.insert(r.pc);
-            }
-            if imports.is_empty() {
-                continue;
-            }
-            for (bi, b) in r.blocks.iter().enumerate() {
-                let Some(Op::Call(c)) = b.ops.last() else {
-                    continue;
-                };
-                let Some(target) = imports.get(&c.exit.at) else {
-                    continue;
-                };
-                if c.cont.is_none()
-                    || constant(b, c.exit.pc).is_some()
-                    || self.sites.get(&r.pc).is_some_and(|s| s.contains_key(&bi))
-                {
-                    continue;
-                }
-                self.profiled
-                    .entry(c.exit.at)
-                    .or_insert_with(|| target.symbol());
-            }
-        }
-    }
-
-    pub fn foreign_entry(&self, pc: u32) -> bool {
-        self.foreign.contains(&pc)
-    }
-
     /// Resolve hints (`Callbacks::sites`, a profile) only at ordinary, still-indirect call sites.
     /// They can be wrong, stale or from a different program. The named shim
     /// must validate the current binding and dispatch normally on a miss.
@@ -548,6 +435,7 @@ impl<'a> Indirect<'a> {
     ) -> BTreeMap<Vec<u32>, String> {
         let mut shims = BTreeMap::new();
         self.profiled.clear();
+        self.predicted.clear();
         if hints.is_empty() {
             return shims;
         }
@@ -574,6 +462,7 @@ impl<'a> Indirect<'a> {
                 if pcs.is_empty() {
                     continue;
                 }
+                self.predicted.insert(c.exit.at, pcs.clone());
                 let name = shims.entry(pcs).or_insert_with_key(|pcs| {
                     // Not `tcip`: with one target that is the name of a loop's own copy of
                     // the callee (`@tcip_X`, llvm.rs), which the same module can have, and
@@ -588,6 +477,30 @@ impl<'a> Indirect<'a> {
             }
         }
         shims
+    }
+
+    /// The targets predicted for each call through a pointer in `r`, by call instruction: the
+    /// bodies chosen for its sites (`sites`) and the hints `bind_profile` took, each once.
+    pub(super) fn predictions(&self, r: &Region) -> HashMap<u32, Vec<u32>> {
+        let mut out = HashMap::new();
+        let chosen = self.sites.get(&r.pc);
+        for (bi, b) in r.blocks.iter().enumerate() {
+            let Some(Op::Call(c)) = b.ops.last() else {
+                continue;
+            };
+            let bodies = chosen.and_then(|s| s.get(&bi)).into_iter().flatten();
+            let hints = self.predicted.get(&c.exit.at).into_iter().flatten();
+            let mut pcs: Vec<u32> = Vec::new();
+            for pc in bodies.map(|l| l.pc).chain(hints.copied()) {
+                if !pcs.contains(&pc) {
+                    pcs.push(pc);
+                }
+            }
+            if !pcs.is_empty() {
+                out.insert(c.exit.at, pcs);
+            }
+        }
+        out
     }
 
     pub fn targets(&self) -> BTreeSet<u32> {
@@ -1085,63 +998,4 @@ impl Lx<'_> {
         self.label(join);
         let _ = writeln!(self.body, "  {me}r = phi i32 {}", incoming.join(", "));
     }
-}
-
-/// Fuse the dispatch-only entry with the translated body. The primary
-/// starts with empty flags. A side entry clears DF only. Complete any
-/// redirects and faults before popping this frame, just like tcir::enter.
-pub(super) fn emit_dispatch_entry(out: &mut String, pc: u32, foreign: bool) {
-    let call = if foreign {
-        // The ordinary entry can resume at any instruction and always
-        // preserves the guest flag word. Only the primary copy can use
-        // the caller's checked dead-flag continuation.
-        let _ = writeln!(
-            out,
-            r#"define i32 @tg_{pc:x}(ptr %st, ptr %mem, i32 %pc) {{
-  %r = tail call i32 @tgd_{pc:x}(ptr %st, ptr %mem, i32 %pc, i64 -1)
-  ret i32 %r
-}}
-define hidden i32 @tgp_{pc:x}(ptr %st, ptr %mem, i64 %cont) {{
-  %r = tail call i32 @tgd_{pc:x}(ptr %st, ptr %mem, i32 {pc}, i64 %cont)
-  ret i32 %r
-}}
-define internal i32 @tgd_{pc:x}(ptr %st, ptr %mem, i32 %pc, i64 %cont) alwaysinline {{"#
-        );
-        format!("@t_{pc:x}_ret(ptr %st, ptr %mem, i32 %pc, i64 %cont)")
-    } else {
-        let _ = writeln!(out, "define i32 @tg_{pc:x}(ptr %st, ptr %mem, i32 %pc) {{");
-        format!("@t_{pc:x}(ptr %st, ptr %mem, i32 %pc)")
-    };
-    let _ = writeln!(
-        out,
-        r#"entry:
-  %fp = getelementptr inbounds i8, ptr %st, i64 {flags}
-  %primary = icmp eq i32 %pc, {pc}
-  br i1 %primary, label %entered, label %alternate, !prof !{{!"branch_weights", i32 1000, i32 1}}
-alternate:
-  %flags0 = load i32, ptr %fp, align 4, !tbaa !2
-  %side = and i32 %flags0, {keep}
-  br label %entered
-entered:
-  %flags = phi i32 [ 0, %entry ], [ %side, %alternate ]
-  store i32 %flags, ptr %fp, align 4, !tbaa !2
-  %result = call i64 {call}
-  %kind = lshr i64 %result, 32
-  %ok = icmp eq i64 %kind, {EXIT_RET}
-  %ret = trunc i64 %result to i32
-  br i1 %ok, label %done, label %slow, !prof !{{!"branch_weights", i32 128, i32 1}}
-slow:
-  %other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 %result)
-  br label %done
-done:
-  %next = phi i32 [ %ret, %entered ], [ %other, %slow ]
-{depth}  %depth = load i32, ptr %slot, align 4, !tbaa !9
-  %prev = sub i32 %depth, 1
-  store i32 %prev, ptr %slot, align 4, !tbaa !9
-  ret i32 %next
-}}"#,
-        flags = param_off(P_FLAGS),
-        keep = !(runtime::Flags::DF.bits() as i32),
-        depth = depth_slot("%slot")
-    );
 }

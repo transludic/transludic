@@ -419,7 +419,7 @@ fn tc_calls_a_routine_it_wrote() {
         let ret = interp_until(&mut ctx, CODE, 100, None).unwrap();
         let want = out(&ctx, ret);
         start(&mut ctx);
-        let ret = runtime::tcir::enter_dos(&mut ctx, CODE, CODE, m.fns[0]);
+        let ret = runtime::tcir::enter_with_flags(&mut ctx, CODE, CODE, m.fns[0]);
         let bad = diff(&out(&ctx, ret), &want, 0x8c5);
         assert!(bad.is_empty(), "run {k}: {}", bad.join("; "));
     }

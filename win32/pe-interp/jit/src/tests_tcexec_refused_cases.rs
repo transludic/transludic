@@ -56,19 +56,16 @@ pub struct Case {
     /// The last function stands for this function of msvcrt.dll, called through its import
     /// table slot. tc's run only.
     pub import: Option<&'static str>,
-    /// Translated as a whole program, the case gives a wrong result, for this reason: another
-    /// eax or word at `RESULT`, where it puts what it finds, and nothing else. tc's run passes
-    /// while it does, and fails once the results agree: take the mark away then.
+    /// Translated as a whole program, the case gives a wrong result where its calls are made
+    /// directly, for this reason: another eax or word at `RESULT`, where it puts what it finds,
+    /// and nothing else. tc's run passes while it does, and fails once the results agree: take
+    /// the mark away then. Where every call goes through the trampoline it must agree.
     pub known_wrong: Option<&'static str>,
     /// The case reads flags left behind a call or a jump through a pointer, which IR mode leaves
     /// undefined: tc refuses the program and names this function (tc/src/codegen/callflags.rs).
     /// Its test wants that, and has the case in no program it runs.
     pub undefined_flags: Option<usize>,
 }
-
-/// Issue 3081: `enter` (runtime/src/tcir.rs) clears the flags where a function is entered at its address;
-/// the CPU keeps the caller's.
-const FLAGS_AT_CALLS: Option<&str> = Some("issue 3081: flags cleared at a call");
 
 /// Where the data window, the stack and the address the first function returns to are, and the
 /// stack the runs may use. The windows are theseus-jit's harness's; the stack starts below the
@@ -1899,60 +1896,54 @@ fn stack() -> Vec<Case> {
 fn flags() -> Vec<Case> {
     vec![
         // The callee touches no flag: the caller's comparison is still there.
-        Case {
-            known_wrong: FLAGS_AT_CALLS,
-            ..case(
-                "flags_kept_by_the_callee",
-                &[(0, 0), (1, 0)],
-                &[
-                    |a, e| {
-                        a.cmp(ecx, 3)?;
-                        a.call(e.at[1] as u64)?;
-                        a.mov(eax, 0)?;
-                        a.setb(al)?;
-                        a.mov(dword_ptr(edi), eax)?;
-                        a.ret()
-                    },
-                    |a, _| {
-                        a.mov(edx, int(0))?;
-                        a.mov(dword_ptr(edi + 8), edx)?;
-                        a.ret()
-                    },
-                ],
-            )
-        },
+        case(
+            "flags_kept_by_the_callee",
+            &[(0, 0), (1, 0)],
+            &[
+                |a, e| {
+                    a.cmp(ecx, 3)?;
+                    a.call(e.at[1] as u64)?;
+                    a.mov(eax, 0)?;
+                    a.setb(al)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                |a, _| {
+                    a.mov(edx, int(0))?;
+                    a.mov(dword_ptr(edi + 8), edx)?;
+                    a.ret()
+                },
+            ],
+        ),
         // One callee leaves its comparison to the next, which starts with the jump (the C
         // library's acos and asin).
-        Case {
-            known_wrong: FLAGS_AT_CALLS,
-            ..case(
-                "flags_from_one_callee_to_the_next",
-                &[(0, 0), (1, 0), (2, 0)],
-                &[
-                    |a, e| {
-                        a.mov(eax, int(1))?;
-                        a.call(e.at[1] as u64)?;
-                        a.call(e.at[2] as u64)?;
-                        a.mov(dword_ptr(edi), eax)?;
-                        a.ret()
-                    },
-                    |a, _| {
-                        a.and(eax, 1)?;
-                        a.cmp(eax, 1)?;
-                        a.ret()
-                    },
-                    |a, _| {
-                        let mut odd = a.create_label();
-                        a.push(edx)?;
-                        a.je(odd)?;
-                        a.add(eax, 0x10)?;
-                        a.set_label(&mut odd)?;
-                        a.pop(edx)?;
-                        a.ret()
-                    },
-                ],
-            )
-        },
+        case(
+            "flags_from_one_callee_to_the_next",
+            &[(0, 0), (1, 0), (2, 0)],
+            &[
+                |a, e| {
+                    a.mov(eax, int(1))?;
+                    a.call(e.at[1] as u64)?;
+                    a.call(e.at[2] as u64)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                |a, _| {
+                    a.and(eax, 1)?;
+                    a.cmp(eax, 1)?;
+                    a.ret()
+                },
+                |a, _| {
+                    let mut odd = a.create_label();
+                    a.push(edx)?;
+                    a.je(odd)?;
+                    a.add(eax, 0x10)?;
+                    a.set_label(&mut odd)?;
+                    a.pop(edx)?;
+                    a.ret()
+                },
+            ],
+        ),
         // The callee's division leaves every flag undefined, and has the caller's until then: only
         // a fault's CONTEXT record would show them, which neither harness has.
         case(
@@ -1978,59 +1969,53 @@ fn flags() -> Vec<Case> {
             ],
         ),
         // The callee reads the caller's flags.
-        Case {
-            known_wrong: FLAGS_AT_CALLS,
-            ..case(
-                "flags_read_by_the_callee",
-                &[(0, 0), (1, 0)],
-                &[
-                    |a, e| {
-                        a.mov(eax, int(2))?;
-                        a.cmp(eax, int(3))?;
-                        a.call(e.at[1] as u64)?;
-                        a.mov(dword_ptr(edi), eax)?;
-                        a.ret()
-                    },
-                    |a, _| {
-                        let mut less = a.create_label();
-                        a.mov(eax, -1)?;
-                        a.jl(less)?;
-                        a.adc(eax, 7)?;
-                        a.set_label(&mut less)?;
-                        a.ret()
-                    },
-                ],
-            )
-        },
+        case(
+            "flags_read_by_the_callee",
+            &[(0, 0), (1, 0)],
+            &[
+                |a, e| {
+                    a.mov(eax, int(2))?;
+                    a.cmp(eax, int(3))?;
+                    a.call(e.at[1] as u64)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                |a, _| {
+                    let mut less = a.create_label();
+                    a.mov(eax, -1)?;
+                    a.jl(less)?;
+                    a.adc(eax, 7)?;
+                    a.set_label(&mut less)?;
+                    a.ret()
+                },
+            ],
+        ),
         // They pass through a function that calls another.
-        Case {
-            known_wrong: FLAGS_AT_CALLS,
-            ..case(
-                "flags_kept_through_two_calls",
-                &[(0, 0), (1, 0)],
-                &[
-                    |a, e| {
-                        let mut odd = a.create_label();
-                        a.test(ecx, 1)?;
-                        a.call(e.at[1] as u64)?;
-                        a.jnz(odd)?;
-                        a.mov(dword_ptr(edi), eax)?;
-                        a.set_label(&mut odd)?;
-                        a.ret()
-                    },
-                    |a, e| {
-                        a.push(int(5))?;
-                        a.call(e.at[2] as u64)?;
-                        a.pop(eax)?;
-                        a.ret()
-                    },
-                    |a, _| {
-                        a.not(dword_ptr(esp + 4))?;
-                        a.ret()
-                    },
-                ],
-            )
-        },
+        case(
+            "flags_kept_through_two_calls",
+            &[(0, 0), (1, 0)],
+            &[
+                |a, e| {
+                    let mut odd = a.create_label();
+                    a.test(ecx, 1)?;
+                    a.call(e.at[1] as u64)?;
+                    a.jnz(odd)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.set_label(&mut odd)?;
+                    a.ret()
+                },
+                |a, e| {
+                    a.push(int(5))?;
+                    a.call(e.at[2] as u64)?;
+                    a.pop(eax)?;
+                    a.ret()
+                },
+                |a, _| {
+                    a.not(dword_ptr(esp + 4))?;
+                    a.ret()
+                },
+            ],
+        ),
         // Left by a function called through a pointer, and handed on.
         Case {
             undefined_flags: Some(1),

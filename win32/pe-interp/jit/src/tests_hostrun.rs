@@ -8,11 +8,11 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
-use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 
+use crate::tests_native32::{Native, native};
 use crate::tests_tcexec_fns::{
     DATA, DATA_LEN, DONE, Hooks, Out, STACK, STACK_LO, b, check_both, fun, out,
 };
@@ -122,41 +122,20 @@ pub(crate) fn run(body: &[u8], start: Regs) -> Regs {
 
 /// The guest's data window and stack (tests_tcexec_fns: DATA.., ..STACK + 4) at their own
 /// addresses in this process, so that a form run here reads and writes the bytes the guest's
-/// run does, with the guest's stack pointer. One holder at a time; zeroed for each.
+/// run does, with the guest's stack pointer. One holder at a time; zeroed for each. The memory is
+/// tests_native32's, whose range they are in: a process can map them once.
 pub(crate) struct Window {
-    _held: MutexGuard<'static, ()>,
+    _held: Native,
 }
 
 const WINDOW: std::ops::Range<usize> = 0xc_0000..0x10_0000;
 
 impl Window {
     pub(crate) fn zeroed() -> Window {
-        static LOCK: Mutex<()> = Mutex::new(());
-        static MAPPED: OnceLock<()> = OnceLock::new();
-        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        MAPPED.get_or_init(|| {
-            // PROT_READ|WRITE; MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE: at this address
-            // or not at all.
-            let at = unsafe {
-                mmap(
-                    WINDOW.start as *mut c_void,
-                    WINDOW.len(),
-                    3,
-                    0x22 | 0x10_0000,
-                    -1,
-                    0,
-                )
-            };
-            assert_eq!(
-                at as usize,
-                WINDOW.start,
-                "the guest's addresses {WINDOW:x?} aren't free in this process: {}",
-                std::io::Error::last_os_error()
-            );
-        });
-        // SAFETY: mapped above, and the lock makes this the only user.
+        let held = native();
+        // SAFETY: `native` maps it (LO..HI), and its lock makes this the only user.
         unsafe { std::ptr::write_bytes(WINDOW.start as *mut u8, 0, WINDOW.len()) };
-        Window { _held: guard }
+        Window { _held: held }
     }
 
     pub(crate) fn bytes(&mut self, at: u32, len: usize) -> &mut [u8] {

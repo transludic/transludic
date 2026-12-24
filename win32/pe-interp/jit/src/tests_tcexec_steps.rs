@@ -24,11 +24,7 @@ use crate::tests_tcexec::{DivMode, with_div_mode};
 use crate::tests_tcexec_fns::{EXTERNS, Loaded, SPAN, assemble, b, blocks_of, load_modules, stubs};
 use crate::{front, ir, llvm};
 
-/// The processor's side.
-#[path = "../../../../runtime/src/interp/tests_step_native32.rs"]
-#[allow(dead_code)]
-mod native32;
-use native32::native;
+use crate::tests_native32::native;
 
 /// Addresses inside native32's range, clear of its own (0x9_0000 up).
 const CODE: u32 = 0x2_0000;
@@ -49,6 +45,26 @@ struct Case {
     /// Each instruction runs once and none with DF set: the steps are counted, and each must
     /// have gone on in compiled code.
     counted: bool,
+    /// The instructions of `body`, by number, that no run gets to: what stands before them jumps
+    /// over them, or faults.
+    skipped: &'static [usize],
+    /// A jb of `body` and the instruction it jumps over, by number. The processor says which runs
+    /// take it: its CF there.
+    below: Option<(usize, usize)>,
+    /// Compiled with tc's plan of the x87 stack too: the values in the function's own slots.
+    planned: bool,
+}
+
+fn case(name: &'static str, body: fn(u64) -> Asm) -> Case {
+    Case {
+        name,
+        body,
+        callee: None,
+        counted: true,
+        skipped: &[],
+        below: None,
+        planned: false,
+    }
 }
 
 /// One compiled form of a case: the addresses of its functions, and what is stepped.
@@ -56,8 +72,11 @@ struct Variant {
     name: String,
     at: u32,
     steps: BTreeSet<u32>,
-    /// Where the code goes on after each step.
-    next: Vec<u32>,
+    /// The steps a run gets to, and where the code goes on after each. (`below`: unless its jb,
+    /// the first of the two addresses, is taken.)
+    run: BTreeSet<u32>,
+    next: HashMap<u32, u32>,
+    below: Option<(u32, u32)>,
     counted: bool,
 }
 
@@ -119,6 +138,7 @@ fn build(name: &str, cases: &[Case]) -> Option<Built> {
     let mut at = CODE;
     let (mut variants, mut code) = (Vec::new(), Vec::new());
     let mut regions: Vec<ir::Region> = Vec::new();
+    let mut depths = HashMap::new();
     for case in cases {
         // Variant k: only what must be stepped, then one more each, then all.
         let mut k = 0;
@@ -163,28 +183,41 @@ fn build(name: &str, cases: &[Case]) -> Option<Built> {
                 steps.extend(&may);
                 "all stepped".to_string()
             };
-            let next: Vec<u32> = all
+            let next: HashMap<u32, u32> = all
                 .iter()
                 .flatten()
                 .filter(|i| steps.contains(&i.ip32()) && carries_on(i))
-                .map(|i| i.next_ip32())
+                .map(|i| (i.ip32(), i.next_ip32()))
                 .collect();
+            let ends: Vec<u32> = next.values().copied().collect();
+            let mut run = steps.clone();
+            for &n in case.skipped {
+                run.remove(&all[0][n].ip32());
+            }
             for (pc, bytes) in &text {
                 // As tc's discovery leaves them: a block ends at each step.
-                let blocks = blocks_of(bytes, *pc, &next);
+                let blocks = blocks_of(bytes, *pc, &ends);
                 let refs: Vec<_> = blocks.iter().map(|(b, v)| (*b, &v[..])).collect();
                 let stepped: HashSet<u32> = steps.iter().copied().collect();
                 let f = front::tcfn::form_steps(*pc, &refs, stepped)
                     .unwrap_or_else(|e| panic!("{}, {what}: {e:x?}", case.name));
                 let (r, st) = front::tcfn::lower(&f);
                 assert_eq!(st.fallbacks, 0, "{}, {what}", case.name);
+                if case.planned {
+                    let heads = r.blocks.iter().map(|b| b.pc);
+                    let plan = tc::x87_test_plan(*pc, &blocks, &Default::default(), heads);
+                    let plan = plan.unwrap_or_else(|| panic!("{}, {what}: no x87 plan", case.name));
+                    depths.insert(*pc, plan);
+                }
                 regions.push(r);
             }
             variants.push(Variant {
                 name: format!("{}, {what}", case.name),
                 at,
                 steps,
+                run,
                 next,
+                below: (case.below).map(|(jb, over)| (all[0][jb].ip32(), all[0][over].ip32())),
                 counted: case.counted,
             });
             code.extend(text);
@@ -197,7 +230,8 @@ fn build(name: &str, cases: &[Case]) -> Option<Built> {
         }
     }
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
-    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+    plan.depths = Some(&depths);
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
     let mut modules: Vec<String> = regions
         .iter()
@@ -335,8 +369,24 @@ fn check_cw(name: &str, cases: &[Case], control: u16) -> Option<Built> {
     let mut wrong = Vec::new();
     for v in &built.variants {
         for (k, (start, data)) in inputs().into_iter().enumerate() {
-            n.put(DATA, &data);
-            n.put(STACK, &DONE.to_le_bytes());
+            let start_here = || {
+                n.put(DATA, &data);
+                n.put(STACK, &DONE.to_le_bytes());
+            };
+            // The steps this run gets to.
+            let mut ran = v.run.clone();
+            if let Some((jb, over)) = v.below {
+                start_here();
+                n.pad(jb);
+                let at = n.run(v.at, start, 0);
+                assert_eq!(at.pc, jb, "{}, input {k}: on the processor", v.name);
+                if at.flags & 1 != 0 {
+                    ran.remove(&over);
+                }
+                let (_, bytes) = built.code.iter().find(|c| c.0 == v.at).unwrap();
+                n.put(v.at, bytes);
+            }
+            start_here();
             let want = n.run(v.at, start, 0);
             assert_eq!(want.pc, DONE, "{}, input {k}: on the processor", v.name);
             let want_data = n.get(DATA, DATA_LEN as usize);
@@ -378,14 +428,18 @@ fn check_cw(name: &str, cases: &[Case], control: u16) -> Option<Built> {
             }
             let traps = built.traps() - before;
             if v.counted {
-                if traps != v.steps.len() as u32 {
-                    bad.push(format!("{traps} steps, not {}", v.steps.len()));
+                if traps as usize != ran.len() {
+                    bad.push(format!("{traps} steps, not {}", ran.len()));
                 }
                 let entered = ENTERED.take();
-                if let Some(at) = v.next.iter().find(|n| !entered.contains(n)) {
+                if let Some(at) = ran
+                    .iter()
+                    .filter_map(|p| v.next.get(p))
+                    .find(|n| !entered.contains(n))
+                {
                     bad.push(format!("no compiled code ran at {at:#x}, after a step"));
                 }
-            } else if traps == 0 && !v.steps.is_empty() {
+            } else if traps == 0 && !ran.is_empty() {
                 bad.push("nothing was stepped".into());
             }
             if !bad.is_empty() {
@@ -465,16 +519,14 @@ fn tc_steps_registers_and_flags() {
             a.ret()
         })
     };
-    let case = |name: &'static str, body: fn(u64) -> Asm| Case {
-        name,
-        body,
-        callee: None,
-        counted: true,
+    let integers = Case {
+        below: Some((8, 9)),
+        ..case("integers", integers)
     };
     check(
         "tc_steps_registers_and_flags",
         &[
-            case("integers", integers),
+            integers,
             case("divide", divide),
             case("stack", stack),
             case("verr", verr),
@@ -510,19 +562,19 @@ fn tc_steps_x87_and_sse() {
     };
     check(
         "tc_steps_x87_and_sse",
-        &[Case {
-            name: "floats",
-            body: floats,
-            callee: None,
-            counted: true,
-        }],
+        &[
+            case("floats", floats),
+            Case {
+                planned: true,
+                ..case("floats, planned", floats)
+            },
+        ],
     );
 }
 
-/// A step on a side path of an x87 loop, with values on the stack. At a double-precision,
-/// round-to-nearest control word such a loop runs in a copy of its function that keeps the
-/// stack in fixed slots (llvm_x87.rs `fixed_stack`), entered only from the function's start:
-/// the step must find the values in the CPU's stack, and the code after it is in the other copy.
+/// A step on a side path of an x87 loop, with values on the stack: a function tc has planned the
+/// stack of (tc func.rs `ir_depths`) keeps them in slots of its own, puts them on the CPU's stack
+/// at the way out to the step (llvm.rs `exchange`) and takes them off it where it is entered again.
 #[test]
 fn tc_steps_in_an_x87_loop() {
     let sum = |_: u64| {
@@ -551,24 +603,25 @@ fn tc_steps_in_an_x87_loop() {
     };
     let Some(built) = check_cw(
         "tc_steps_in_an_x87_loop",
-        &[Case {
-            name: "sum",
-            body: sum,
-            callee: None,
+        &[false, true].map(|planned| Case {
+            planned,
             counted: false,
-        }],
+            ..case(if planned { "sum, planned" } else { "sum" }, sum)
+        }),
         0x027f,
     ) else {
         return;
     };
-    // Some variant has the fixed copy, with a step in it.
-    let fixed = built.texts.iter().any(|(pc, ll)| {
-        ll.split_once(&format!("define internal i64 @t_{pc:x}_windows"))
-            .is_some_and(|(fixed, _)| {
-                fixed.contains("%valid_top") && fixed.contains("call i64 @tcir_trap(")
-            })
+    let own_slots = built.texts.iter().any(|(_, ll)| {
+        [
+            "%f1 = alloca double",
+            "_stacknew = sub i32",
+            "call i64 @tcir_trap(",
+        ]
+        .iter()
+        .all(|x| ll.contains(x))
     });
-    assert!(fixed, "no step in a fixed-slot copy");
+    assert!(own_slots, "no step in a function with x87 slots of its own");
 }
 
 /// DF set at a step, by it and cleared by it: the string instruction after it runs downwards.
@@ -591,10 +644,8 @@ fn tc_steps_direction_flag() {
     check(
         "tc_steps_direction_flag",
         &[Case {
-            name: "down",
-            body: down,
-            callee: None,
             counted: false,
+            ..case("down", down)
         }],
     );
 }
@@ -639,16 +690,12 @@ fn tc_steps_in_a_callee() {
         "tc_steps_in_a_callee",
         &[
             Case {
-                name: "registers",
-                body: registers,
                 callee: Some(negate),
-                counted: true,
+                ..case("registers", registers)
             },
             Case {
-                name: "carry",
-                body: carry,
                 callee: Some(borrow),
-                counted: true,
+                ..case("carry", carry)
             },
         ],
     );
@@ -691,10 +738,9 @@ fn tc_steps_in_a_loop() {
         check(
             "tc_steps_in_a_loop",
             &[Case {
-                name: "loop",
-                body: caller,
                 callee: Some(looped),
                 counted: false,
+                ..case("loop", caller)
             }],
         );
     }
@@ -715,11 +761,10 @@ fn tc_steps_divide_error() {
         })
     };
     let _serial = crate::tests_exec::serial();
+    // The store and the ret, behind the fault.
     let case = Case {
-        name: "divide by zero",
-        body: divide,
-        callee: None,
-        counted: false,
+        skipped: &[3, 4],
+        ..case("divide by zero", divide)
     };
     let Some(built) = build("tc_steps_divide_error", &[case]) else {
         return;
@@ -743,29 +788,21 @@ fn tc_steps_divide_error() {
         let got = regs(&mut ctx).map(|r| *r);
         assert_eq!(got, [7, 0, 0, 4, STACK, 6, DATA, 8], "{}", v.name);
         assert_eq!(ctx.memory.read::<u32>(DATA), 0x55, "{}", v.name);
-        assert_eq!(built.traps() - before, v.steps.len() as u32, "{}", v.name);
-        stepped += v.steps.len();
+        assert_eq!(built.traps() - before, v.run.len() as u32, "{}", v.name);
+        stepped += v.run.len();
     }
     assert_ne!(stepped, 0);
 }
 
 /// The bodies compile without a step (their first variant has none), to the processor's values.
-fn check_forms(name: &str, cases: &[(&'static str, bool, fn(u64) -> Asm)]) {
-    for (case, _, body) in cases {
+fn check_forms(name: &str, cases: &[Case]) {
+    for c in cases {
         let at = CODE;
-        for (_, is) in blocks_of(&assemble(&body(0), at, case), at, &[]) {
-            assert!(only_stepped(&is).is_empty(), "{case}");
+        for (_, is) in blocks_of(&assemble(&(c.body)(0), at, c.name), at, &[]) {
+            assert!(only_stepped(&is).is_empty(), "{}", c.name);
         }
     }
-    let cases: Vec<Case> = (cases.iter())
-        .map(|&(name, counted, body)| Case {
-            name,
-            body,
-            callee: None,
-            counted,
-        })
-        .collect();
-    check(name, &cases);
+    check(name, cases);
 }
 
 /// rcl by 1, an immediate and cl, rcr by cl, at each size, on registers and memory; OF is read
@@ -827,10 +864,10 @@ fn tc_forms_rotate_through_carry() {
     check_forms(
         "tc_forms_rotate_through_carry",
         &[
-            ("rcl by 1", true, by_one),
-            ("rcl by an immediate", true, by_immediate),
-            ("rcl and rcr by cl", true, by_cl),
-            ("by 0", true, by_zero),
+            case("rcl by 1", by_one),
+            case("rcl by an immediate", by_immediate),
+            case("rcl and rcr by cl", by_cl),
+            case("by 0", by_zero),
         ],
     );
 }
@@ -859,7 +896,7 @@ fn tc_forms_shift_past_the_width() {
             a.ret()
         })
     };
-    check_forms("tc_forms_shift_past_the_width", &[("shifts", true, shifts)]);
+    check_forms("tc_forms_shift_past_the_width", &[case("shifts", shifts)]);
 }
 
 /// pushaw (66 60): the eight words, sp's as it was; popaw (66 61): each word but sp's, under the
@@ -888,7 +925,7 @@ fn tc_forms_pushaw_and_popaw() {
     };
     check_forms(
         "tc_forms_pushaw_and_popaw",
-        &[("pushaw", true, push), ("popaw", true, pop)],
+        &[case("pushaw", push), case("popaw", pop)],
     );
 }
 
@@ -903,7 +940,7 @@ fn tc_forms_prefetch() {
             a.ret()
         })
     };
-    check_forms("tc_forms_prefetch", &[("prefetch", true, hint)]);
+    check_forms("tc_forms_prefetch", &[case("prefetch", hint)]);
 }
 
 /// loop, loope, loopne and jcxz on cx (a 0x67 prefix): ecx's upper half stays, a cx of 0 wraps to
@@ -962,13 +999,21 @@ fn tc_forms_loops_on_cx() {
             a.ret()
         })
     };
+    fn looped(name: &'static str, body: fn(u64) -> Asm, skipped: &'static [usize]) -> Case {
+        Case {
+            counted: false,
+            skipped,
+            ..case(name, body)
+        }
+    }
+    // Two of them jump over their not each time: cx is 0 there.
     check_forms(
         "tc_forms_loops_on_cx",
         &[
-            ("loop", false, count),
-            ("loop at 0", false, wrap),
-            ("loopne and loope", false, by_flag),
-            ("jcxz", false, jcxz),
+            looped("loop", count, &[]),
+            looped("loop at 0", wrap, &[2]),
+            looped("loopne and loope", by_flag, &[]),
+            looped("jcxz", jcxz, &[2]),
         ],
     );
 }

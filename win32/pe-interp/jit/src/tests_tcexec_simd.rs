@@ -869,16 +869,17 @@ fn tc_xmm_paths() {
                 &Hooks::none(),
                 native,
                 |ll| {
-                    let branch = ll
-                        .split_once("\nb1:\n")
-                        .unwrap()
-                        .1
-                        .split_once("\nb2:\n")
-                        .unwrap()
-                        .0;
-                    assert!(branch.contains("call i32 @tcc_"), "{branch}");
-                    // Its path reads no register: only a join that stores them loads any.
-                    assert_eq!(branch.contains("ptr %xmmb"), join);
+                    let block = |k: usize| {
+                        let (_, s) = ll.split_once(&format!("\nb{k}:\n")).unwrap();
+                        s.split_once(&format!("\nb{}:\n", k + 1)).unwrap().0
+                    };
+                    // The call, and what follows its return.
+                    let (call, after) = (block(1), block(2));
+                    assert!(call.contains("call i32 @tcc_"), "{call}");
+                    // Neither reads a register: only the way to a join that stores them
+                    // loads any.
+                    assert!(!call.contains("ptr %xmmb"), "{call}");
+                    assert_eq!(after.contains("ptr %xmmb"), join, "{after}");
                 },
             );
         }
@@ -1649,6 +1650,14 @@ fn load64_cases() -> Vec<(String, Asm)> {
     ]
 }
 
+/// How many of the lines with `what` are the guest's: not a copy between the CPU's registers
+/// and the function's own (llvm_vec.rs `copy`, named `_vec`).
+fn guests(ll: &str, what: &str) -> usize {
+    ll.lines()
+        .filter(|l| l.contains(what) && !l.contains("_vec"))
+        .count()
+}
+
 #[test]
 fn tc_simd_load64() {
     for native in [false, cfg!(target_arch = "x86_64")] {
@@ -1658,7 +1667,7 @@ fn tc_simd_load64() {
             .collect();
         check_target("tc_simd_load64", v, 16, &Hooks::none(), native, |ll| {
             // Five half-register loads, two MOVQs and one after the 16-byte store.
-            assert_eq!(ll.matches("= load <2 x i32>, ptr").count(), 8);
+            assert_eq!(guests(ll, "= load <2 x i32>, ptr"), 8);
         });
     }
 }
@@ -1686,7 +1695,7 @@ fn tc_simd_store64() {
             16,
             &Hooks::none(),
             native,
-            |ll| assert_eq!(ll.matches("store <2 x i32> ").count(), 8),
+            |ll| assert_eq!(guests(ll, "store <2 x i32> "), 8),
         );
     }
 }

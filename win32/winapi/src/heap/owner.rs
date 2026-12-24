@@ -96,7 +96,12 @@ impl Shell {
             self.holder.load(Ordering::Relaxed) != thread_mark(),
             "a heap's lock taken again by the thread that holds it"
         );
-        let slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        // A panic under a Heap* call may leave the free list or a header half written: fail-stop,
+        // as kernel32's state lock does, rather than let other threads allocate from it.
+        let slot = self
+            .slot
+            .lock()
+            .expect("a heap whose lock a panic poisoned");
         #[cfg(debug_assertions)]
         self.holder.store(thread_mark(), Ordering::Relaxed);
         Guard {
@@ -159,8 +164,16 @@ impl Default for Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        // Out of the table first (only this heap's entry: a heap that replaced this one at
-        // the same address may be registered already), then emptied under its lock.
+        self.retire(false);
+    }
+}
+
+impl Heap {
+    /// Out of the table first (only this heap's entry: a heap that replaced this one at the
+    /// same address may be registered already), then emptied under its lock, and its shell
+    /// spare. `segments`: the segments it had when it was emptied, taken in the same hold of
+    /// the lock, so that no thread that found it grows it in between.
+    fn retire(&self, segments: bool) -> Vec<(std::ops::Range<u32>, u32)> {
         if let Some(e) = entry(self.addr) {
             let _ = e.compare_exchange(
                 std::ptr::from_ref(self.shell).cast_mut(),
@@ -169,20 +182,33 @@ impl Drop for Heap {
                 Ordering::Relaxed,
             );
         }
-        let core = {
+        let (had, core) = {
             let mut guard = self.shell.lock();
             guard.slot.registered = false;
-            std::mem::take(&mut guard.slot.core)
+            let had = if segments {
+                guard.segments()
+            } else {
+                Vec::new()
+            };
+            (had, std::mem::take(&mut guard.slot.core))
         };
         drop(core);
         SPARE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(self.shell);
+        had
     }
-}
 
-impl Heap {
+    /// HeapDestroy: the heap dropped, and the segments it had at the end (review heap-2977 M2:
+    /// read before the drop, in a hold of its own, they missed a segment another thread grew
+    /// in between, which VirtualQuery then went on reporting).
+    pub fn destroy(self) -> Vec<(std::ops::Range<u32>, u32)> {
+        let had = self.retire(true);
+        std::mem::forget(self);
+        had
+    }
+
     fn owning(core: Core) -> Self {
         let spare = SPARE.lock().unwrap_or_else(PoisonError::into_inner).pop();
         let shell: &'static Shell = spare.unwrap_or_else(|| Box::leak(Box::default()));

@@ -1,28 +1,37 @@
 //! Which loops tc takes for a wait on another thread (waits.rs), by what the x86 code does: a
-//! round that writes no memory and changes nothing the loop goes by repeats itself until another
-//! thread writes what it reads (Intel SDM vol. 3, 9.2: writes to memory become visible to other
-//! processors); a scan, a count or a walk down a list ends by itself.
+//! round that changes nothing the loop goes by repeats itself until another thread writes what it
+//! reads (Intel SDM vol. 3, 9.2: writes to memory become visible to other processors). A scan or
+//! a count ends by itself, and only those are shown to (`isnt_shown_to_end`).
 
 use super::CodeGen;
 use super::tests_x87p::state;
 use crate::ir::Op;
 use std::collections::{BTreeSet, HashMap};
 
-/// The loop at 0x1001 (after a `nop`, so that the function's entry isn't its head), then `ret`s:
+/// The loop at 0x1001 (after `mov ebp,esp`, so that ebp holds the frame, and a `nop`), then `ret`s:
 /// whether func::barrier_heads, func::spin_heads, Rust mode's text and the lowered region each
 /// have the head. (A one-block loop that writes no register it addresses with has its hand-over
 /// from frame::is_spin_wait, not spin_heads.)
 fn found(blocks: &[&[u8]]) -> [bool; 4] {
+    found_in(None, blocks)
+}
+
+/// The same in a module of its own.
+fn found_in(module: Option<crate::Module>, blocks: &[&[u8]]) -> [bool; 4] {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
     let mut at = 0x1001;
-    let mut code: Vec<(u32, &[u8])> = vec![(0x1000, &[0x90])];
+    let mut code: Vec<(u32, &[u8])> = vec![(0xffe, &[0x8b, 0xec, 0x90])];
     for b in blocks {
         code.push((at, b));
         at += b.len() as u32;
     }
     code.push((at, &[0xc3]));
-    let state = state(false, &code);
-    let part = super::func::partition(&state.blocks, &state.jump_targets, 0x1000, &[]);
-    let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
+    let mut state = state(false, &code);
+    if let Some(m) = module {
+        state.module = m;
+    }
+    let part = super::func::partition(&state.blocks, &state.jump_targets, 0xffe, &[]);
+    let f = part.funcs.iter().find(|f| f.entry == 0xffe).unwrap();
     assert_eq!(f.blocks.len(), code.len(), "{:x?}", f.blocks);
     let head = BTreeSet::from([0x1001]);
     let barred: BTreeSet<u32> = super::func::barrier_heads(&state.module, f, &part, &state.blocks)
@@ -50,6 +59,11 @@ fn is_a_wait(what: &str, blocks: &[&[u8]]) {
 
 fn is_no_wait(what: &str, blocks: &[&[u8]]) {
     assert_eq!(found(blocks), [false; 4], "{what}");
+}
+
+/// Loops that end by themselves if no other thread writes, which waits.rs doesn't show.
+fn isnt_shown_to_end(what: &str, blocks: &[&[u8]]) {
+    assert_eq!(found(blocks), [true; 4], "{what}");
 }
 
 /// The wait of a read lock: the lock's address, kept in the frame, goes into the register that
@@ -148,9 +162,9 @@ fn a_scan_is_no_wait() {
 }
 
 #[test]
-fn a_walk_or_a_count_is_no_wait() {
-    // mov eax,[eax+4]; cmp dword [eax],0; jne 1001h
-    is_no_wait(
+fn a_count_is_no_wait() {
+    // mov eax,[eax+4]; cmp dword [eax],0; jne 1001h: a ring of nodes has no end.
+    isnt_shown_to_end(
         "a list walked to its end",
         &[&[0x8b, 0x40, 0x04, 0x83, 0x38, 0x00, 0x75, 0xf8]],
     );
@@ -203,8 +217,8 @@ fn a_wait_may_have_two_ways_round() {
 /// loop goes by the bounds, which come new from memory every round, but by way of comparisons
 /// with the key.
 #[test]
-fn a_binary_search_for_the_next_key_is_no_wait() {
-    is_no_wait(
+fn a_binary_search_for_the_next_key_isnt_shown_to_end() {
+    isnt_shown_to_end(
         "bounds in edi and a slot, key in edx",
         &[
             // 1001h: mov eax,[ebx]; inc edx; xor edi,edi; mov [ebp+8],eax
@@ -232,7 +246,7 @@ fn a_binary_search_for_the_next_key_is_no_wait() {
 #[test]
 fn ebp_may_be_a_register_like_any_other() {
     // A search that steps ebp, unless it is at the end already.
-    is_no_wait(
+    isnt_shown_to_end(
         "an index in ebp",
         &[
             // 1001h: cmp ebp,[ebx+4]; jae out
@@ -248,7 +262,7 @@ fn ebp_may_be_a_register_like_any_other() {
     // A node put in front of a list: mov eax,[ecx]; mov [ebp],eax; cmp eax,[ecx]; jne 1001h.
     // Both reads are of one round, which ends the loop if no other thread writes. Then
     // mov ebp,esi.
-    is_no_wait(
+    isnt_shown_to_end(
         "a store through ebp",
         &[
             &[0x8b, 0x01, 0x89, 0x45, 0x00, 0x3b, 0x01, 0x75, 0xf7],
@@ -392,7 +406,7 @@ fn values_handed_on_come_to_rest() {
             ],
         ],
     );
-    is_no_wait(
+    isnt_shown_to_end(
         "until the pointer handed on is the last one",
         &[
             // h: mov eax,[edi]; mov esi,edx; mov edx,[ebp-4]; mov [ebp-4],eax; cmp esi,eax; jne h
@@ -403,8 +417,8 @@ fn values_handed_on_come_to_rest() {
     );
 }
 
-/// Which way round a count takes doesn't matter if each way waits; it does if one of them ends
-/// the loop.
+/// Which way round a count takes doesn't matter if each way waits. That one of them ends the loop
+/// isn't seen if it does so by what it leaves in a register.
 #[test]
 fn a_count_may_choose_the_way_round() {
     is_a_wait(
@@ -420,7 +434,7 @@ fn a_count_may_choose_the_way_round() {
             &[0x85, 0xc0, 0x74, 0xef],
         ],
     );
-    is_no_wait(
+    isnt_shown_to_end(
         "a wait that gives up",
         &[
             // h: xor eax,eax; inc ecx; cmp ecx,100; jb b
@@ -504,10 +518,11 @@ fn a_conversion_out_of_room_is_a_wait() {
 }
 
 /// The next character that isn't a blank or in a comment, with the pointer kept in memory: every
-/// way round that stores nothing needs one character to be two at once.
+/// way round that stores nothing needs one character to be two at once, which waits.rs doesn't look
+/// at.
 #[test]
-fn a_scan_by_a_pointer_in_memory_is_no_wait() {
-    is_no_wait(
+fn a_scan_by_a_pointer_in_memory_isnt_shown_to_end() {
+    isnt_shown_to_end(
         "blanks and # comments",
         &[
             // h: mov edx,[ecx]; mov al,[edx]; cmp al,0x20; jne b
@@ -545,7 +560,7 @@ fn a_way_round_that_changes_nothing_is_a_wait() {
             &[0x90],
         ],
     );
-    is_no_wait(
+    isnt_shown_to_end(
         "a count that every way steps, or ends by a flag",
         &[
             // h: xor al,al; cmp dword ptr [edi],0; je b
@@ -564,11 +579,12 @@ fn a_way_round_that_changes_nothing_is_a_wait() {
     );
 }
 
-/// The same condition twice in one round comes out the same way. (The nops make the loops longer
+/// The same condition twice in one round comes out the same way, which waits.rs doesn't look at:
+/// what it reads could be read twice, too. (The nops make the loops longer
 /// than func::spin_heads' own spin-wait shape, which doesn't look at that.)
 #[test]
-fn a_way_round_must_be_possible() {
-    is_no_wait(
+fn a_way_round_that_isnt_possible_counts() {
+    isnt_shown_to_end(
         "a byte, then the register it was widened to",
         &[
             // h: nop; nop; nop; nop; movzx eax,byte ptr [esi]; cmp al,5; ja b
@@ -581,7 +597,7 @@ fn a_way_round_must_be_possible() {
             &[0x90],
         ],
     );
-    is_no_wait(
+    isnt_shown_to_end(
         "by the order of two registers, turned round",
         &[
             // h: nop; nop; nop; nop; mov eax,[esi]; cmp eax,ebx; jl b
@@ -603,4 +619,219 @@ fn a_way_round_must_be_possible() {
             &[0x90],
         ],
     );
+}
+
+/// Eight of them, so that a loop is no longer func.rs's own spin-wait shape.
+const NOPS: &[u8] = &[0x90; 8];
+
+/// A displacement in the module's constants says nothing when a register is added to it.
+#[test]
+#[allow(clippy::single_range_in_vec_init)] // one writable section: a Vec of ranges, not of addresses
+fn an_address_with_a_register_isnt_fixed() {
+    let found = |code: &[u8]| {
+        let module = crate::Module::Windows(crate::WindowsModule {
+            bits: 32,
+            image_base: 0x400000,
+            image_size: 0x5000,
+            writable: vec![0x403000..0x404000],
+            ..Default::default()
+        });
+        found_in(Some(module), &[&[NOPS, code].concat()])
+    };
+    // h: nops; cmp dword ptr [esi+0x402000],0; je h
+    let base = [0x83, 0xbe, 0x00, 0x20, 0x40, 0x00, 0x00, 0x74, 0xef];
+    assert_eq!(found(&base), [true; 4], "a base");
+    // h: nops; cmp dword ptr [esi*4+0x402000],0; je h
+    let index = [0x83, 0x3c, 0xb5, 0x00, 0x20, 0x40, 0x00, 0x00, 0x74, 0xee];
+    assert_eq!(found(&index), [true; 4], "an index");
+    // h: nops; cmp dword ptr [0x402000],0; je h: no thread can end it.
+    let none = [0x83, 0x3d, 0x00, 0x20, 0x40, 0x00, 0x00, 0x74, 0xef];
+    assert_eq!(found(&none), [false; 4], "neither");
+}
+
+/// The other locked instructions that leave memory as it is while another thread holds it.
+#[test]
+fn any_locked_instruction_may_ask_for_a_lock() {
+    // h: nops; lock bts dword ptr [esi],0; jb h
+    let code: [&[u8]; 2] = [NOPS, &[0xf0, 0x0f, 0xba, 0x2e, 0x00, 0x72, 0xf1]];
+    is_a_wait("lock bts", &[&code.concat()]);
+    // h: nops; lock btr dword ptr [esi],0; jae h
+    let code: [&[u8]; 2] = [NOPS, &[0xf0, 0x0f, 0xba, 0x36, 0x00, 0x73, 0xf1]];
+    is_a_wait("lock btr", &[&code.concat()]);
+    // h: nops; xor eax,eax; xor edx,edx; lock cmpxchg8b [esi]; jne h
+    let code: [&[u8]; 2] = [
+        NOPS,
+        &[0x31, 0xc0, 0x31, 0xd2, 0xf0, 0x0f, 0xc7, 0x0e, 0x75, 0xee],
+    ];
+    is_a_wait("lock cmpxchg8b", &[&code.concat()]);
+    // h: nops; xor eax,eax; lock xadd [esi],eax; test eax,eax; jne h
+    let code: [&[u8]; 2] = [
+        NOPS,
+        &[0x31, 0xc0, 0xf0, 0x0f, 0xc1, 0x06, 0x85, 0xc0, 0x75, 0xee],
+    ];
+    is_a_wait("lock xadd of 0", &[&code.concat()]);
+    // h: nops; lock or dword ptr [esi],0; jne h
+    let code: [&[u8]; 2] = [NOPS, &[0xf0, 0x83, 0x0e, 0x00, 0x75, 0xf2]];
+    is_a_wait("lock or with 0", &[&code.concat()]);
+    // h: nops; lock and dword ptr [esi],-1; jne h
+    let code: [&[u8]; 2] = [NOPS, &[0xf0, 0x83, 0x26, 0xff, 0x75, 0xf2]];
+    is_a_wait("lock and with -1", &[&code.concat()]);
+}
+
+/// ebp takes the frame at the start of the function and another address later on: what it
+/// addresses is no slot of this thread's own.
+#[test]
+fn ebp_may_hold_the_frame_only_at_first() {
+    is_a_wait(
+        "a flag taken by a load and a store",
+        &[
+            // h: nops; mov eax,[ebp+8]; mov [ebp+8],edx; test eax,eax; jne h
+            &[
+                0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x8b, 0x45, 0x08, 0x89, 0x55, 0x08,
+                0x85, 0xc0, 0x75, 0xee,
+            ],
+            // mov ebp,esi
+            &[0x8b, 0xee],
+        ],
+    );
+}
+
+/// `while (p->busy) { p = l->head; if (l->quit) break; }`: p is the same from the second round
+/// on, but what the first round read of it isn't what the second one reads.
+#[test]
+fn a_value_that_comes_to_rest_is_read_again() {
+    is_a_wait(
+        "the head of a list",
+        &[
+            // h: nops; cmp dword ptr [esi+8],0; je out
+            &[
+                0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x83, 0x7e, 0x08, 0x00, 0x74, 0x08,
+            ],
+            // mov esi,[edi]; cmp dword ptr [edi+4],0; je h
+            &[0x8b, 0x37, 0x83, 0x7f, 0x04, 0x00, 0x74, 0xea],
+            // out: nop
+            &[0x90],
+        ],
+    );
+}
+
+/// Values that come round again: the same few places are read over and over.
+#[test]
+fn a_ring_is_a_wait() {
+    // h: nops; inc eax; and eax,3; cmp dword ptr [esi+eax*4],0; je h
+    let code: [&[u8]; 2] = [
+        NOPS,
+        &[0x40, 0x83, 0xe0, 0x03, 0x83, 0x3c, 0x86, 0x00, 0x74, 0xee],
+    ];
+    is_a_wait("four slots in turn", &[&code.concat()]);
+    // h: nops; xor ecx,1; cmp dword ptr [esi+ecx*4],0; je h
+    let code: [&[u8]; 2] = [
+        NOPS,
+        &[0x83, 0xf1, 0x01, 0x83, 0x3c, 0x8e, 0x00, 0x74, 0xef],
+    ];
+    is_a_wait("one of two", &[&code.concat()]);
+    // h: nops; inc eax; movzx ecx,al; cmp dword ptr [esi+ecx*4],0; je h
+    let code: [&[u8]; 2] = [
+        NOPS,
+        &[0x40, 0x0f, 0xb6, 0xc8, 0x83, 0x3c, 0x8e, 0x00, 0x74, 0xee],
+    ];
+    is_a_wait("256 slots", &[&code.concat()]);
+}
+
+/// What a loop stores is no way to end it.
+#[test]
+fn a_wait_may_store() {
+    is_a_wait(
+        "the rounds counted in memory",
+        // h: inc dword ptr [esi+4]; cmp dword ptr [esi],0; je h
+        &[&[0xff, 0x46, 0x04, 0x83, 0x3e, 0x00, 0x74, 0xf8]],
+    );
+    is_no_wait(
+        "a copy",
+        // h: mov al,[esi]; mov [edi],al; inc esi; inc edi; dec ecx; jne h
+        &[&[0x8a, 0x06, 0x88, 0x07, 0x46, 0x47, 0x49, 0x75, 0xf7]],
+    );
+    is_no_wait(
+        "a string copied",
+        // h: mov al,[esi]; mov [edi],al; inc esi; inc edi; test al,al; jne h
+        &[&[0x8a, 0x06, 0x88, 0x07, 0x46, 0x47, 0x84, 0xc0, 0x75, 0xf6]],
+    );
+    is_no_wait(
+        "rows and columns",
+        &[
+            // h: mov ecx,ebx
+            &[0x89, 0xd9],
+            // a: mov eax,[esi]; add [edi],eax; add esi,4; add edi,4; dec ecx; jne a
+            &[
+                0x8b, 0x06, 0x01, 0x07, 0x83, 0xc6, 0x04, 0x83, 0xc7, 0x04, 0x49, 0x75, 0xf3,
+            ],
+            // dec edx; jne h
+            &[0x4a, 0x75, 0xee],
+        ],
+    );
+}
+
+/// `for (; p != v->end; p += 4)`: whatever another thread writes there, p comes to it or to a page
+/// that isn't there, if every round reads through it. The same step through a ring, a read behind
+/// a condition, a step or a base from memory, or no bound but a flag: none of these ends so.
+#[test]
+fn a_moving_access_ends_at_any_bound() {
+    is_no_wait(
+        "a sum up to an end in memory",
+        // h: add eax,[esi]; add esi,4; cmp esi,[edi+4]; jne h
+        &[&[0x03, 0x06, 0x83, 0xc6, 0x04, 0x3b, 0x77, 0x04, 0x75, 0xf6]],
+    );
+    is_no_wait(
+        "stores up to an end in memory",
+        // h: mov [esi],eax; add esi,4; cmp esi,[edi+4]; jne h
+        &[&[0x89, 0x06, 0x83, 0xc6, 0x04, 0x3b, 0x77, 0x04, 0x75, 0xf6]],
+    );
+    // h: nops; add eax,[ebx+esi]; add esi,4; and esi,0Fh; cmp esi,[edi+4]; jne h
+    let code: [&[u8]; 2] = [
+        NOPS,
+        &[
+            0x03, 0x04, 0x33, 0x83, 0xc6, 0x04, 0x83, 0xe6, 0x0f, 0x3b, 0x77, 0x04, 0x75, 0xea,
+        ],
+    ];
+    is_a_wait("a ring", &[&code.concat()]);
+    is_a_wait(
+        "read behind a condition",
+        &[
+            // h: test ebx,ebx; je b
+            &[0x85, 0xdb, 0x74, 0x02],
+            // add eax,[esi]
+            &[0x03, 0x06],
+            // b: nops; add esi,4; cmp esi,[edi+4]; jne h
+            &[
+                0x90, 0x90, 0x90, 0x90, 0x83, 0xc6, 0x04, 0x3b, 0x77, 0x04, 0x75, 0xee,
+            ],
+        ],
+    );
+    is_a_wait(
+        "a step from memory",
+        // h: nops; add eax,[esi]; add esi,[edi+8]; cmp esi,[edi+4]; jne h
+        &[&[
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x03, 0x06, 0x03, 0x77, 0x08, 0x3b, 0x77, 0x04, 0x75,
+            0xf1,
+        ]],
+    );
+    is_a_wait(
+        "no bound but a flag",
+        // h: nops; add eax,[esi]; add esi,4; cmp dword ptr [edi+4],0; je h
+        &[&[
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x03, 0x06, 0x83, 0xc6, 0x04, 0x83, 0x7f, 0x04, 0x00,
+            0x74, 0xf0,
+        ]],
+    );
+}
+
+/// A number of 32 bits doubled 40 times is 0 at the end of every round, and then it is
+/// for another thread to write the 0 it is compared with. Each `add eax,eax` has two ways back to
+/// the same value: tc must not go all 2^40 of them (it would not come back from here).
+#[test]
+fn a_value_added_to_itself_is_followed_within_bounds() {
+    // h: add eax,eax (40 times); cmp eax,[edi]; jne h
+    let mut code = [0x03, 0xc0].repeat(40);
+    code.extend([0x3b, 0x07, 0x75, 0xac]);
+    is_a_wait("doubled 40 times", &[&code]);
 }

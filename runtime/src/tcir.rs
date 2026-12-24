@@ -192,50 +192,6 @@ pub fn call_leaf(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     pc
 }
 
-/// An indirect-only body folds the entry flags, exit protocol and depth
-/// decrement into its LLVM function. Check for interrupts here, before any
-/// state write. The normal path can then tail-call the compiled entry.
-///
-/// # Safety
-/// The entry must have been compiled for this ABI and Context layout.
-#[inline(always)]
-pub unsafe fn enter_dispatch(
-    ctx: &mut Context,
-    entry: u32,
-    t: unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u32,
-) -> u32 {
-    if ctx.depth >= crate::max_depth() {
-        return entry;
-    }
-    ctx.depth += 1;
-    let mem = ctx.memory.base_ptr();
-    unsafe { t(cpu_ptr(ctx), mem, entry) }
-}
-
-/// A checked primary call to a dispatch-only wrapper in another image.
-/// The callee is responsible for the same depth decrement as in
-/// `enter_dispatch`. A pending interrupt leaves all state untouched.
-///
-/// # Safety
-/// `st` and `mem` are the running Context and its guest memory as passed
-/// to compiled code. `t` must match the live binding at `entry`. `next` is
-/// u64::MAX or a continuation that overwrites all arithmetic flags.
-#[inline(always)]
-pub unsafe fn enter_profiled_dispatch(
-    st: *mut u8,
-    mem: *mut u8,
-    entry: u32,
-    next: u64,
-    t: unsafe extern "C-unwind" fn(*mut u8, *mut u8, u64) -> u32,
-) -> u32 {
-    let ctx = unsafe { ctx_of(st) };
-    if ctx.depth >= crate::max_depth() {
-        return entry;
-    }
-    ctx.depth += 1;
-    unsafe { t(cpu_ptr(ctx), mem, next) }
-}
-
 /// A side entry can have live flags, and leave in any way (`enter`).
 #[cold]
 #[inline(never)]
@@ -247,24 +203,27 @@ fn call_leaf_side(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 }
 
 /// Run compiled function `t` (the one at `func`) from `entry`, with a translated function's
-/// contract: returns the address its `ret` returned to. The flags at entry are Rust mode's:
-/// none at the function's own entry (calls end flag liveness), the Context's with DF clear at
-/// the others.
+/// contract: returns the address its `ret` returned to. The function reads no flags of its
+/// caller's (`enter_with_flags` is for one that does): at its own entry they are empty, so that
+/// no old direction flag is left in the state. At the others it goes on in the middle of the
+/// function (a jump from another part of a split one, or from an interpreter step), and the
+/// flags are the Context's, the direction flag too: `rep movs` can come after a `std` there.
 #[inline(always)]
 pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     if entry == func {
         ctx.cpu.flags = crate::Flags::empty();
-    } else {
-        ctx.cpu.flags.remove(crate::Flags::DF);
     }
     run(ctx, entry, func, t)
 }
 
-/// `enter` for a flat DOS program's function (tc's WindowsModule::flat_dos): its calls pass
-/// flags both ways, so a function's own entry keeps the caller's too, as in Rust mode.
+/// `enter` for a function whose own entry keeps the caller's flags too, as the CPU does: one that
+/// reads them or hands them on (tc callflags.rs), and every one of a flat DOS program (tc's
+/// WindowsModule::flat_dos), whose calls pass flags both ways. The direction flag is clear there.
 #[inline(always)]
-pub fn enter_dos(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
-    ctx.cpu.flags.remove(crate::Flags::DF);
+pub fn enter_with_flags(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+    if entry == func {
+        ctx.cpu.flags.remove(crate::Flags::DF);
+    }
     run(ctx, entry, func, t)
 }
 
@@ -311,7 +270,7 @@ fn translated_exit_kinds() {
     // refuses each of the others by number. (EXIT_GAP and EXIT_GUARD run the interpreter:
     // theseus-jit tests_tcexec.rs tc_ir_gap_returns.)
     let mut seen = 0;
-    for (entry, flags) in [(0x1000, Flags::empty()), (0x1010, Flags::CF)] {
+    for (entry, flags) in [(0x1000, Flags::empty()), (0x1010, Flags::DF | Flags::CF)] {
         for (kind, name) in exit_kind::ALL {
             let next = match kind {
                 EXIT_RET | EXIT_UNWIND | EXIT_KEPT => Some(PC),
@@ -720,6 +679,18 @@ fn left(ctx: &mut Context, pc: u32) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_left(st: *mut u8, pc: u32) -> u64 {
     left(unsafe { ctx_of(st) }, pc)
+}
+
+/// The call of `target`, its return address pushed: where a pointer goes, or a Windows
+/// function. Where the program went on after it, as a body says it.
+///
+/// # Safety
+/// As for `tcir_left`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    let pc = ctx.dispatch(target);
+    left(ctx, pc)
 }
 
 /// The jump to `target`, which has no body the compiled code knows.

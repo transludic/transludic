@@ -312,10 +312,10 @@ pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32)
 pub fn HeapDestroy(_ctx: &mut Context, hHeap: HANDLE) -> bool {
     let mut state = kernel32::lock();
     if let Some(heap) = state.heaps.remove(hHeap) {
-        let segments = heap.segments();
         // Dropped under kernel32's lock: from here on no thread finds the heap, by its handle
-        // or through its owner (one that has it locked now is waited for).
-        drop(heap);
+        // or through its owner (one that has it locked now is waited for). Its segments are
+        // the ones it had when it was emptied.
+        let segments = heap.destroy();
         drop(state);
         // VirtualQuery no longer reports HeapCreate's reservation, nor the segments it grew.
         super::vprot::released(hHeap);

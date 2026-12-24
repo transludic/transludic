@@ -51,7 +51,10 @@ static COPIES: Mutex<Copies> = Mutex::new(Copies {
 
 /// The translated functions as address ranges: each run of the table's blocks that belong to one
 /// function, from its first block to where the next run starts. The last block's own end isn't
-/// known here, so a run with no neighbour ends with the page its last block starts in.
+/// known here, so a run with no neighbour ends with the page its last block starts in. A block
+/// without an entry (interp.rs `dropped`) names no function: it is part of the run before it,
+/// and starts none. A run may so take in another function's block where two functions'
+/// blocks meet; never too few bytes, which would take a copy changed behind them for whole.
 struct Runs {
     /// The function table the runs describe (a program has one).
     table: usize,
@@ -64,8 +67,10 @@ fn runs_of(funcs: CodeMap<FuncFn>) -> Box<[(u32, u32)]> {
     // (first block, last block, function)
     let mut runs: Vec<(u32, u32, FuncFn)> = Vec::new();
     for (addr, f) in funcs.iter() {
+        let dropped = crate::interp::is_dropped_row(f);
         match runs.last_mut() {
-            Some((_, last, g)) if std::ptr::fn_addr_eq(*g, f) => *last = addr,
+            Some((_, last, g)) if dropped || std::ptr::fn_addr_eq(*g, f) => *last = addr,
+            _ if dropped => {}
             _ => runs.push((addr, addr, f)),
         }
     }
@@ -329,6 +334,32 @@ mod tests {
         assert_eq!(code_of(&[0xc2, 4, 0, 0xcc]), [0xc2, 4]);
         assert!(code_of(&[0, 0x90, 0xcc]).is_empty());
         assert!(code_of(&[]).is_empty());
+    }
+
+    /// LONG with its second block dropped (no entry): still one function of 40 bytes, and a
+    /// copy changed behind that block is no whole copy (review 2.1).
+    #[cfg(feature = "interp")]
+    #[test]
+    fn a_dropped_block_is_part_of_its_function() {
+        static DROPS: &[(u32, FuncFn)] = &[
+            (LONG - 0x10, crate::interp::dropped),
+            (LONG, f),
+            (LONG + 0x10, crate::interp::dropped),
+            (SHORT, g),
+            (SHORT + 4, crate::interp::dropped),
+        ];
+        let drops = CodeMap::made(DROPS);
+        let runs = runs_of(drops);
+        assert_eq!(&runs[..], [(LONG, SHORT), (SHORT, 0x3000)]);
+        let mut ctx = context();
+        ctx.funcs = drops;
+        let at = 0x8_0000u32;
+        let mut patched = long();
+        patched[0x20] ^= 1;
+        ctx.memory[at..][..40].copy_from_slice(&patched);
+        assert_eq!(ctx.search(at), Found::Like { src: LONG, len: 40 });
+        ctx.memory[at..][..40].copy_from_slice(&long());
+        assert_eq!(ctx.search(at), Found::Copy { src: LONG, len: 40 });
     }
 
     #[test]

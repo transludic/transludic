@@ -399,7 +399,7 @@ fn only_the_low_half_of_an_address_counts() {
         a.mov(rsi, 0x1_0000_0000u64 + l.data + 0x100)?;
         a.mov(rax, qword_ptr(rsi))?;
         a.mov(qword_ptr(rsi + 0x40), rcx)?;
-        a.mov(rdx, 0x7_0000_0000u64)?;
+        a.mov(rdx, 0x7_0000_0000u64)?; // exit-kind-lint: ok (an address)
         a.mov(r8, qword_ptr(rsi + rdx + 8))?;
         // lea is arithmetic: all 64 bits.
         a.lea(r9, qword_ptr(rsi + rdx + 8))?;
@@ -416,7 +416,8 @@ fn only_the_low_half_of_an_address_counts() {
         assert_eq!(out.gpr[0], u64_at(&mem, 0x100), "the load");
         assert_eq!(u64_at(&after, 0x140), state.gpr[1], "the store");
         assert_eq!(out.gpr[8], u64_at(&mem, 0x108), "base + index");
-        assert_eq!(out.gpr[9], 0x8_0000_0000 + l.data + 0x108, "lea");
+        let lea = 0x8_0000_0000 + l.data + 0x108; // exit-kind-lint: ok (an address)
+        assert_eq!(out.gpr[9], lea, "lea");
         let w = u16::from_le_bytes(mem.data[0x200..0x202].try_into().unwrap());
         assert_eq!(out.gpr[10], w as u64, "a carry out of the low half");
         // Nothing else was written.
@@ -467,7 +468,10 @@ fn what_the_front_end_refuses() {
         a.mov(rax, qword_ptr(0x30).fs())
     });
     // No program here has these.
-    r("no test", Mnemonic::Fbld, |a| a.fbld(tbyte_ptr(rsi)));
+    r("no test", Mnemonic::Fbld, |a| {
+        a.fbld(tbyte_ptr(rsi))?;
+        a.fstp(st0)
+    });
     r("no test", Mnemonic::Fcomi, |a| a.fcomi(st0, st1));
     r("no test", Mnemonic::Cvtpi2ps, |a| a.cvtpi2ps(xmm0, mm1));
     // An x87 stack whose depth isn't the function's own business.
@@ -1048,6 +1052,26 @@ fn cpuid_is_the_runtimes() {
 
 // ---- The mutation sample.
 
+/// Instructions computed in vectors of 256 bits with a constant in every lane: a build without
+/// overflow checks made such constants zeros (issue 3126).
+#[test]
+fn constants_in_vectors_over_128_bits() {
+    let cases = vec![
+        case("rounded averages", |a, _| {
+            a.pavgb(xmm0, xmm1)?;
+            a.pavgw(xmm2, xmm3)?;
+            a.ret()
+        }),
+        case("saturating packs", |a, _| {
+            a.packsswb(xmm4, xmm5)?;
+            a.packssdw(xmm6, xmm7)?;
+            a.packuswb(xmm8, xmm9)?;
+            a.ret()
+        }),
+    ];
+    check(cases, "edge-wide-constants");
+}
+
 /// Cases the mutants below each change the result of.
 fn sample() -> Vec<Case> {
     vec![
@@ -1120,6 +1144,7 @@ fn sample() -> Vec<Case> {
             a.pcmpeqd(xmm4, xmm5)?;
             a.pand(xmm6, xmm7)?;
             a.pxor(xmm8, xmm9)?;
+            a.pavgb(xmm10, xmm11)?;
             a.ret()
         }),
         case("packed integers on mm registers", |a, _| {
@@ -1243,6 +1268,13 @@ fn mutants() -> Vec<(&'static str, fn(&mut Op) -> bool)> {
     m("sign extension as zero extension", |op| match op {
         Op::Cast(c @ Cast::Sext, ..) => {
             *c = Cast::Zext;
+            true
+        }
+        _ => false,
+    });
+    m("a vector constant as zeros", |op| match op {
+        Op::Const(ir_long::Ty::V(..), v) if *v != 0 => {
+            *v = 0;
             true
         }
         _ => false,

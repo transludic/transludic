@@ -15,14 +15,14 @@ use runtime::{CPU, Context, Memory};
 use std::collections::{BTreeSet, HashMap};
 
 /// Where function `k` of a case is.
-const fn at(k: u32) -> u32 {
+pub(crate) const fn at(k: u32) -> u32 {
     CODE + k * SPAN
 }
 
-struct Linked {
-    ctx: Context,
-    m: Loaded,
-    text: Vec<String>,
+pub(crate) struct Linked {
+    pub(crate) ctx: Context,
+    pub(crate) m: Loaded,
+    pub(crate) text: Vec<String>,
 }
 
 /// Function k of `funs` at `at(k)`, all lowered and linked; `rust` more are callees that weren't
@@ -46,6 +46,19 @@ fn link_with(
     facts: llvm::BodyFacts,
     returns_flags: Option<&[u32]>,
 ) -> Option<Linked> {
+    link_predicted(name, funs, rust, depths, facts, returns_flags, &[])
+}
+
+/// `link_with`, a profile predicting `predict` at every call through a pointer.
+pub(crate) fn link_predicted(
+    name: &str,
+    funs: Vec<Asm>,
+    rust: Vec<Asm>,
+    depths: &HashMap<u32, HashMap<u32, usize>>,
+    facts: llvm::BodyFacts,
+    returns_flags: Option<&[u32]>,
+    predict: &[u32],
+) -> Option<Linked> {
     let mut ctx = Context::new(
         CPU::default(),
         0,
@@ -64,16 +77,49 @@ fn link_with(
         install_leaf(&mut ctx, at(k), f);
         callees.insert(at(k));
     }
+    link_regions(
+        name,
+        ctx,
+        &regions,
+        &callees,
+        |pc| pc,
+        |plan| {
+            plan.depths = Some(depths);
+            plan.bodies = facts;
+            if let Some(marks) = returns_flags {
+                plan.return_flags(marks.iter().copied().collect());
+                plan.reads_flags = Some(BTreeSet::new());
+            }
+            if !predict.is_empty() {
+                // bind_profile keeps the calls whose target isn't a constant.
+                let hints: HashMap<u32, Vec<u32>> = (regions.iter().flat_map(|r| &r.blocks))
+                    .filter_map(|b| match b.ops.last() {
+                        Some(crate::ir::Op::Call(c)) => Some((c.exit.at, predict.to_vec())),
+                        _ => None,
+                    })
+                    .collect();
+                plan.bind_profile(&regions, &hints, |_| true);
+            }
+        },
+    )
+}
+
+/// `regions`, whose code is in `ctx`, each a module in the form with registers in host
+/// registers, linked with stubs for `callees`. `owner` names the region a pc belongs to, and
+/// `set` completes the plan.
+pub(crate) fn link_regions<'a>(
+    name: &str,
+    ctx: Context,
+    regions: &'a [Region],
+    callees: &BTreeSet<u32>,
+    owner: impl Fn(u32) -> u32,
+    set: impl FnOnce(&mut llvm::Indirect<'a>),
+) -> Option<Linked> {
     let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
-    let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let mut plan = llvm::Indirect::new(regions, &[], |_| true);
     plan.registers = Some(&X86_64);
-    plan.depths = Some(depths);
-    plan.bodies = facts;
-    if let Some(marks) = returns_flags {
-        plan.return_flags(marks.iter().copied().collect());
-        plan.reads_flags = Some(BTreeSet::new());
-    }
-    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    set(&mut plan);
+    let resolve = |pc| Some(format!("tcc_{:x}", owner(pc)));
     let text: Vec<String> = regions
         .iter()
         .map(|r| {
@@ -81,7 +127,7 @@ fn link_with(
             native.expect("the form is on")
         })
         .collect();
-    let stubs = stubs(&callees);
+    let stubs = stubs(callees);
     let mut modules: Vec<&str> = text.iter().map(String::as_str).collect();
     modules.push(&stubs);
     let m = load_modules(&modules, name, &[CODE])?;
@@ -90,7 +136,7 @@ fn link_with(
 
 impl Linked {
     /// Run function 0 from many registers until it returns or arrives at `end`.
-    fn run(&mut self, end: u32, prep: impl Fn(&mut Context)) {
+    pub(crate) fn run(&mut self, end: u32, prep: impl Fn(&mut Context)) {
         for (i, v) in WVALS.into_iter().enumerate() {
             check_linked_call(&mut self.ctx, &self.m, CODE, end, |ctx| {
                 let r = &mut ctx.cpu.regs;
@@ -102,7 +148,7 @@ impl Linked {
     }
 }
 
-fn none(_: &mut Context) {}
+pub(crate) fn none(_: &mut Context) {}
 
 /// Every register goes in and comes back changed, through two calls; arguments on the stack that
 /// the callee pops; flags a caller reads after the return.
@@ -460,6 +506,120 @@ fn vector_parts_at_the_depth_bound() {
     }
 }
 
+/// `link`, with the facts of which vector words go over each call. `direct`: called by code
+/// outside, which reads every word it gets back.
+fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32]) -> Option<Linked> {
+    use crate::facts::{self, Callers};
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions: Vec<Region> = (0..)
+        .zip(funs)
+        .map(|(k, f)| install_leaf(&mut ctx, at(k), f))
+        .collect();
+    let refs: Vec<&Region> = regions.iter().collect();
+    let facts = facts::analyze(&refs, crate::tests_facts::STRICT, &|_| None);
+    let callers = Callers {
+        open: &|_| true,
+        direct: &direct.iter().copied().collect(),
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let lanes = facts::lanes::analyze(&refs, &facts, &|_| None, &callers);
+    let words = lanes.into_iter().map(|(pc, f)| (pc, f.words)).collect();
+    let set = |plan: &mut llvm::Indirect<'_>| plan.words = Some(words);
+    link_regions(name, ctx, &regions, &BTreeSet::new(), |pc| pc, set)
+}
+
+/// The same with the facts: only the words somebody reads go over a call. The interpreter
+/// finishes what a refused call leaves, so every word that is read later was there.
+#[test]
+fn vector_words_cross_calls() {
+    use crate::tests_tcexec_fns::check_linked_rest;
+    use crate::tests_tcexec_simd::{vec_flow_case, vec_next, vec_ops};
+    let _serial = crate::tests_exec::serial();
+    let prep = |ctx: &mut Context| {
+        for (k, x) in ctx.cpu64.xmm.iter_mut().enumerate() {
+            *x = 0x7654_3210_fedc_ba98_8796_a5b4_c3d2_e1f0 >> (k % 8) ^ (k as u128) << 64;
+        }
+    };
+    let flows = (0..48).map(|i| Vec::from(vec_flow_case(i, at(1))));
+    // A chain, each second with a tail jump in it.
+    let chains = (0..24u64).map(|i| {
+        let one = |k: u32| {
+            b(move |a| {
+                let mut s = 0x6c62_272e_07bb_0142 ^ (i << 32 | k as u64);
+                let n = vec_next(&mut s) % 4;
+                vec_ops(a, &mut s, n + 1)?;
+                match k {
+                    3 => {}
+                    2 if i % 2 == 0 => return a.jmp(at(3) as u64),
+                    _ => {
+                        a.call(at(k + 1) as u64)?;
+                        let n = vec_next(&mut s) % 4;
+                        vec_ops(a, &mut s, n)?;
+                    }
+                }
+                a.ret()
+            })
+        };
+        (0..4).map(one).collect::<Vec<Asm>>()
+    });
+    for funs in flows.chain(chains) {
+        let Some(mut l) = link_words("body_vector_words", funs, &[CODE]) else {
+            return;
+        };
+        for limit in [2, 3, 4, 9] {
+            unsafe { *l.m.limit = limit };
+            for (i, v) in WVALS.into_iter().enumerate() {
+                let left = check_linked_rest(&mut l.ctx, &l.m, CODE, |ctx| {
+                    let r = &mut ctx.cpu.regs;
+                    (r.eax, r.edx, r.ebx) = (v, WVALS[(i + 11) % 16], v.rotate_left(9));
+                    prep(ctx);
+                });
+                assert!(limit < 9 || left == DONE);
+            }
+        }
+    }
+}
+
+/// Functions that use the same registers, each for itself, copy none of them anywhere.
+#[test]
+fn vector_words_nobody_reads() {
+    let _serial = crate::tests_exec::serial();
+    let caller = b(|a| {
+        let mut again = a.create_label();
+        a.xorps(xmm1, xmm1)?;
+        a.mov(ecx, 3)?;
+        a.set_label(&mut again)?;
+        a.movups(xmm0, xmmword_ptr(esi))?;
+        a.addps(xmm0, xmm0)?;
+        a.movups(xmmword_ptr(edi), xmm0)?;
+        a.call(at(1) as u64)?;
+        a.movups(xmm0, xmmword_ptr(esi + 16))?;
+        a.movups(xmmword_ptr(edi + 32), xmm0)?;
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let callee = b(|a| {
+        a.movups(xmm0, xmmword_ptr(esi))?;
+        a.movups(xmmword_ptr(edi + 16), xmm0)?;
+        a.ret()
+    });
+    let Some(l) = link_words("body_vector_nobody", vec![caller, callee], &[]) else {
+        return;
+    };
+    for text in &l.text {
+        assert!(!text.contains("_vec") && !text.contains("%vin"), "{text}");
+    }
+}
+
 /// Entered at the return address of a call the trampoline made, with registers the function
 /// changed before it in the state, and read and changed in parts after it.
 #[test]
@@ -493,7 +653,7 @@ fn vector_parts_in_the_middle() {
             check_linked_call(&mut l.ctx, &l.m, next, DONE, |ctx| {
                 ctx.cpu.regs.eax = v;
                 for (k, x) in ctx.cpu64.xmm.iter_mut().enumerate() {
-                    *x = (v as u128) << (16 * k) ^ 0x3c3c_5a5a_0f0f_9696 << k;
+                    *x = (v as u128).rotate_left(16 * k as u32) ^ 0x3c3c_5a5a_0f0f_9696 << k;
                 }
             });
         }
@@ -670,6 +830,52 @@ fn x87_double_result() {
                 ctx.memory.write::<f64>(ctx.cpu.regs.esi, -3.25);
             });
         }
+    }
+}
+
+/// The plan of a leaf that reads its caller's ST(0) is given up while the caller's module is
+/// written: the other calls' declarations stay.
+#[test]
+fn x87_leaf_without_its_plan() {
+    let _serial = crate::tests_exec::serial();
+    let caller = b(|a| {
+        a.fld(qword_ptr(esi))?;
+        a.call(at(1) as u64)?;
+        a.call(at(2) as u64)?;
+        a.call(at(2) as u64)?;
+        a.fstp(qword_ptr(esi + 16))?;
+        a.ret()
+    });
+    let other = b(|a| {
+        a.inc(eax)?;
+        a.call(at(3) as u64)?;
+        a.ret()
+    });
+    let leaf = b(|a| {
+        a.fld(st0)?;
+        a.fmulp(st1, st0)?;
+        a.ret()
+    });
+    let last = b(|a| {
+        a.dec(edx)?;
+        a.ret()
+    });
+    let depths = HashMap::from([(at(2), [(at(2), 0)].into())]);
+    let funs = vec![caller, other, leaf, last];
+    if let Some(mut l) = link_with(
+        "body_leaf_plan",
+        funs,
+        vec![],
+        &depths,
+        llvm::BodyFacts::default(),
+        None,
+    ) {
+        assert!(
+            l.text[0].contains(&format!("@tl_{:x}(", at(2))),
+            "{}",
+            l.text[0]
+        );
+        l.run(DONE, |ctx| ctx.memory.write::<f64>(ctx.cpu.regs.esi, -1.5));
     }
 }
 

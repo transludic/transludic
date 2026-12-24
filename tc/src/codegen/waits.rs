@@ -1,36 +1,49 @@
-//! Which loops wait for another thread (deusex-web issues 3050, 3053, 3057). A round of a loop
-//! that writes no memory and changes nothing it goes by comes out as the round before it did,
-//! unless another thread changes the memory it reads. LLVM knows no other thread: it may read
-//! the memory once and leave a loop that nothing ends, so the loop needs a barrier (func.rs
-//! barrier_heads), and when threads take turns a hand-over (spin_heads).
+//! Which loops may wait for another thread (deusex-web issues 3037, 3050, 3053, 3057). LLVM knows
+//! no other thread: it may read memory once and stay in a loop that nothing of its own ends, so
+//! such a loop needs a barrier (func.rs barrier_heads), and when threads take turns a hand-over
+//! (spin_heads).
 //!
-//! So a loop waits if there is a way round it that can repeat itself for ever while memory stays
-//! as it is. That is tried out: each way round (Waits::ways) is run over and over with every
-//! value an id, made from the operation and the ids of its inputs (Way::run). What the loop
-//! steps, a scan's address, a count or a walk down a list, has a new id every round. What it
-//! only computes again has the same one, and so has, after a few rounds, what it hands on from
-//! place to place. The wait of a read lock,
+//! A loop goes without only on proof that this thread ends it, or that no memory can. It is
+//! proof enough if every way round passes a test that leaves the loop and goes by
+//! - a count: a value that moves by a constant (or by an amount that stays as it is), always in
+//!   the same direction, against one that stays as it is or comes the other way;
+//! - a scan: what is read through an address that moves so. Whatever is read there, the way
+//!   ends at a page that isn't there.
+//! A value stays as it is if it is made from what the loop doesn't change, or is read again from
+//! the same place: it changes only if another thread changes memory. Only additions of a constant
+//! move a value: one that is masked, or set back, or moves both ways, may come round to where it
+//! was (a ring that is polled), and proves nothing. Nor does a list walked from pointer to
+//! pointer: it may be a ring too.
 //!
-//! ```text
-//! again: mov edx,[ebp-20h]; mov dl,[edx+2]; test dl,dl; jne again
-//! ```
+//! And a count against anything at all, if every way round also reads or writes memory at an
+//! address that moves by the same constant each round (`p != v->end; p += 4`): whatever the bound
+//! does, the count gets there, or the access to a page that isn't there. Not so a loop that only
+//! a flag ends (`while (!quit) sum += *p++;`): that one counts on the flag being read.
 //!
-//! writes the register it addresses with, and loads it again from the same place every round.
-//! Then there are three cases:
-//! - the tests on the way can't all come out as the way needs (a value compared with itself, or
-//!   with two constants): the loop doesn't go round like that twice;
-//! - every test goes by the same ids as in the round before: this way repeats itself, and is a
-//!   wait if memory it reads can end it;
-//! - a test goes by something new each time: in the end it comes out differently. If that leaves
-//!   the loop, this way ends by itself. If it only changes to another way round, the ways are
-//!   judged together (Waits::together).
+//! Without such an access, what another thread may write counts as any value, and a new one every
+//! round if the loop itself stores anything that could hit it. So against a number in memory a
+//! count is proof only if it moves by one, is as wide as the number and leaves when the two are
+//! equal: then it ends whatever is there. An amount from memory may be 0, and is none.
+//!
+//! Taken for granted of values that are this thread's own: an amount isn't 0, and no step jumps
+//! over the only number that the loop ends at. If one did, the loop wouldn't end natively either,
+//! whatever other threads do.
+//!
+//! What the loop stores says nothing about how it ends (`while (p->state == BUSY) p->seen++;`),
+//! nor does it matter how many instructions it has. A block that calls something is left out like
+//! the code after the loop: the call has a barrier of its own (func::loops).
+//!
+//! Every value is an id, made from the operation and the ids of its inputs; where two ways meet
+//! with different values the place holds either (`meet`). A way that is shown to end is taken
+//! out, and what is left is judged again (`waits`).
 
-use super::func::{Func, Partition, edges, instrs};
+use super::func::{Func, Partition, edges, near_target, pieces};
 use crate::Block;
 use iced_x86::{
     ConditionCode, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
     Register,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -51,6 +64,27 @@ const fn known(byte: u8) -> Cell {
     Cell { id: 0, part: byte }
 }
 
+/// What an id is made from, as far as the proofs ask.
+#[derive(Clone)]
+enum Made {
+    /// The bytes that make up a value.
+    Whole(Vec<Cell>),
+    /// What holds either of the values that come to block `.0` in place `.1`.
+    Meet(u32, usize),
+    /// Memory at base + index * scale + a constant.
+    Load(Vec<Cell>, Vec<Cell>),
+    /// The two added, or the second taken from the first (true).
+    Sum(Vec<Cell>, Vec<Cell>, bool),
+    /// base + index * scale + displacement.
+    Lea(Vec<Cell>, Vec<Cell>, u32, i32),
+    /// What a comparison or an addition of the two says.
+    Compare(Id, Id),
+    /// The sign of this byte, in every bit.
+    Sign(Id),
+    /// Any other operation on these. A value from before the loop is one on nothing.
+    Op(Vec<Id>),
+}
+
 /// The places that hold a value: 8 bytes per general register, 4 lanes per xmm register, the mm
 /// registers, the x87 stack from its top and the x87 status word, then each byte of the frame
 /// that the loop writes.
@@ -59,14 +93,6 @@ const MM: usize = XMM + 16 * 4;
 const ST: usize = MM + 8;
 const STATUS: usize = ST + 8;
 const SLOTS: usize = STATUS + 1;
-
-/// The most rounds a way is run for its values to settle: longer than the places a compiler
-/// hands a value on through.
-const ROUNDS: usize = 12;
-/// The most blocks in all the ways round that are looked at one by one, and the most gone
-/// through to find them.
-const LENGTH: usize = 2048;
-const STEPS: usize = 8192;
 
 /// What the flags come from.
 #[derive(Clone, PartialEq)]
@@ -84,29 +110,11 @@ struct State {
     flags: Flags,
 }
 
-/// How two numbers can compare, unsigned and signed: equal, or below/above and less/greater.
-const EQUAL: u8 = 1;
-const BELOW_LESS: u8 = 2;
-const BELOW_GREATER: u8 = 4;
-const ABOVE_LESS: u8 = 8;
-const ABOVE_GREATER: u8 = 16;
-const BELOW: u8 = BELOW_LESS | BELOW_GREATER;
-const LESS: u8 = BELOW_LESS | ABOVE_LESS;
-const ANY: u8 = 31;
-
-/// What a branch goes by, and what has to hold for the way it takes.
-#[derive(Clone)]
-struct Test {
-    id: Id,
-    holds: Holds,
-}
-
-#[derive(Clone)]
-enum Holds {
-    /// The two compare in one of these ways.
-    Compare(Vec<Cell>, Vec<Cell>, u8),
-    /// The test with this id has this answer.
-    Answer(Id, u64),
+/// What a branch goes by: two numbers it compares (and whether it is taken when they are equal,
+/// if that is known), or an id.
+enum Test {
+    Compare(Vec<Cell>, Vec<Cell>, Option<bool>),
+    Answer(Id),
 }
 
 fn reads(a: OpAccess) -> bool {
@@ -130,16 +138,6 @@ fn x87(i: &Instruction) -> bool {
         .any(|f| matches!(f, FPU | FPU287 | FPU387))
 }
 
-/// A locked exchange or compare-and-exchange (`xchg` with memory locks by itself): how a loop
-/// asks for a lock, writing what is there already for as long as it doesn't get it.
-fn asks(i: &Instruction) -> bool {
-    match i.mnemonic() {
-        Mnemonic::Xchg => true,
-        Mnemonic::Cmpxchg => i.has_lock_prefix(),
-        _ => false,
-    }
-}
-
 /// The bytes of `State::at` a general register is.
 fn gpr(r: Register) -> Option<std::ops::Range<usize>> {
     if !r.is_gpr() {
@@ -160,38 +158,82 @@ fn cells(n: u64, size: usize) -> Vec<Cell> {
     (0..size).map(|k| known((n >> (8 * k)) as u8)).collect()
 }
 
-/// Makes the ids, and keeps what each is made from if `made` is there: the ids, and whether by
-/// an operation (true) or just handed on.
+/// Makes the ids, and keeps what each is made from.
 #[derive(Default)]
 struct Ids {
-    made: Option<HashMap<Id, Vec<(Id, bool)>>>,
+    made: HashMap<Id, Made>,
 }
 
 impl Ids {
-    fn new(&mut self, what: impl Hash, copies: &[Id], inputs: &[Id], load: bool) -> Id {
+    fn make(&mut self, what: impl Hash, inputs: &[Id], load: bool, made: Made) -> Id {
         let mut h = DefaultHasher::new();
-        (what, copies, inputs).hash(&mut h);
-        let load = load || copies.iter().chain(inputs).any(|i| i & LOAD != 0);
+        (what, inputs).hash(&mut h);
+        let load = load || inputs.iter().any(|i| i & LOAD != 0);
         let id = h.finish() << 2 | 2 | load as Id;
-        if let Some(made) = &mut self.made {
-            let from = copies.iter().map(|&i| (i, false));
-            let from = from.chain(inputs.iter().map(|&i| (i, true)));
-            made.insert(id, from.filter(|f| f.0 != 0).collect());
-        }
+        self.made.insert(id, made);
         id
+    }
+
+    fn new(&mut self, what: impl Hash, inputs: &[Id], load: bool) -> Id {
+        self.make(what, inputs, load, Made::Op(inputs.to_vec()))
     }
 
     /// The value that `v`'s bytes make up.
     fn whole(&mut self, v: &[Cell]) -> Id {
         let parts: Vec<u8> = v.iter().map(|c| c.part).collect();
         let ids: Vec<Id> = v.iter().map(|c| c.id).collect();
-        self.new(("whole", parts), &ids, &[], false)
+        self.make(("whole", parts), &ids, false, Made::Whole(v.to_vec()))
+    }
+
+    /// What comparing the two says, or adding them if `what` says so.
+    fn compare(&mut self, what: impl Hash, a: Id, b: Id) -> Id {
+        self.make(("compare", what), &[a, b], false, Made::Compare(a, b))
+    }
+
+    fn add(&mut self, a: &[Cell], n: u64) -> Vec<Cell> {
+        self.sum(Mnemonic::Add, a, &cells(n, a.len()))
+    }
+
+    fn sum(&mut self, m: Mnemonic, a: &[Cell], b: &[Cell]) -> Vec<Cell> {
+        let (x, y) = (constant(a), constant(b));
+        match (x, y) {
+            (_, Some(0)) => a.to_vec(),
+            (Some(x), Some(y)) => {
+                let n = if m == Mnemonic::Add {
+                    x.wrapping_add(y)
+                } else {
+                    x.wrapping_sub(y)
+                };
+                cells(n, a.len())
+            }
+            _ => {
+                let from = [self.whole(a), self.whole(b)];
+                let made = Made::Sum(a.to_vec(), b.to_vec(), m == Mnemonic::Sub);
+                whole_of(self.make(m, &from, false, made), a.len())
+            }
+        }
+    }
+
+    /// What holds either of the values that come to block `b` in place `p`.
+    fn meet(&mut self, b: u32, p: usize, load: bool) -> Cell {
+        let id = self.make(("meet", b, p), &[], load, Made::Meet(b, p));
+        Cell { id, part: 0 }
+    }
+
+    fn of_flags(&mut self, f: &Flags) -> Id {
+        match f {
+            Flags::Cmp(a, b) => {
+                let (a, b) = (self.whole(a), self.whole(b));
+                self.compare("cmp", a, b)
+            }
+            Flags::Result(_, id) | Flags::Other(id) => *id,
+        }
     }
 
     /// `size` bytes of a new value.
     fn value(&mut self, what: impl Hash, inputs: &[Id], size: usize) -> Vec<Cell> {
-        let id = self.new(what, &[], inputs, false);
-        (0..size as u8).map(|part| Cell { id, part }).collect()
+        let id = self.new(what, inputs, false);
+        whole_of(id, size)
     }
 
     /// Four bytes as a vector register's lane, and any number as an x87 register.
@@ -214,6 +256,34 @@ impl Ids {
     }
 }
 
+/// `mov` between general registers, memory and constants, not of a segment register.
+fn gpr_or_memory(i: &Instruction) -> Option<()> {
+    (i.op0_kind() == OpKind::Memory || i.op0_register().is_gpr()).then_some(())
+}
+
+fn imm(i: &Instruction) -> u64 {
+    (0..i.op_count())
+        .filter(|&n| {
+            matches!(
+                i.op_kind(n),
+                OpKind::Immediate8
+                    | OpKind::Immediate16
+                    | OpKind::Immediate32
+                    | OpKind::Immediate64
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32to64
+            )
+        })
+        .fold(0, |v, n| v << 8 ^ i.immediate(n))
+}
+
+/// The `size` bytes of value `id`.
+fn whole_of(id: Id, size: usize) -> Vec<Cell> {
+    (0..size as u8).map(|part| Cell { id, part }).collect()
+}
+
 /// The bytes of a lane or of an x87 register, as stored.
 fn unlane(c: Cell, size: usize) -> Vec<Cell> {
     (0..size as u8)
@@ -227,53 +297,66 @@ fn unlane(c: Cell, size: usize) -> Vec<Cell> {
         .collect()
 }
 
-/// Whether ebp holds the frame in a function: unless nothing takes it from esp and something
-/// other than a `pop` writes it. (Then [ebp+d] is memory like any other.)
+/// Whether ebp holds the frame in a function: it is taken from esp, and nothing but a `pop` or
+/// `leave` writes it otherwise. (Else [ebp+d] is memory like any other.)
 fn ebp_is_frame(info: &mut InstructionInfoFactory, code: &[&Instruction]) -> bool {
     use Mnemonic::{Enter, Lea, Leave, Mov, Pop, Popa, Popad};
     let esp = |r: Register| r.full_register32() == Register::ESP;
     let ebp = |r: Register| r.full_register32() == Register::EBP;
-    let mut other = false;
+    let mut taken = false;
     for i in code {
         let from_esp = match i.mnemonic() {
             Mov => i.op1_kind() == OpKind::Register && esp(i.op1_register()),
-            Lea => esp(i.memory_base()),
-            Enter => return true,
+            Lea => esp(i.memory_base()) && i.memory_index() == Register::None,
+            Enter => true,
+            Pop | Popa | Popad | Leave => continue,
             _ => false,
         };
-        if from_esp && i.op0_kind() == OpKind::Register && ebp(i.op0_register()) {
-            return true;
+        let used = info.info(i).used_registers();
+        if used.iter().any(|u| writes(u.access()) && ebp(u.register())) {
+            if !from_esp {
+                return false;
+            }
+            taken = true;
         }
-        other |= !matches!(i.mnemonic(), Pop | Popa | Popad | Leave)
-            && info
-                .info(i)
-                .used_registers()
-                .iter()
-                .any(|u| writes(u.access()) && ebp(u.register()));
     }
-    !other
+    taken
 }
 
 /// A byte of the frame: its base register and displacement.
 type Slot = (Register, u64);
 
+/// What a proof may take for granted besides, only to say what a loop lacks (`Waits::why`).
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub(super) enum Loose {
+    /// Less than `Nothing`: a moving access proves nothing.
+    Strict,
+    Nothing,
+    /// A number in memory holds still, whatever this loop stores, and no count misses it.
+    Bounds,
+    /// And every list ends.
+    Lists,
+}
+
 /// One function's loops, judged one at a time (`waits`).
 pub(super) struct Waits<'a> {
     module: &'a crate::Module,
-    f: &'a Func,
+    code: BTreeMap<u32, &'a [crate::Instr]>,
     part: &'a Partition,
-    blocks: &'a HashMap<u32, Block>,
     info: InstructionInfoFactory,
     /// Whether ebp holds the frame (ebp_is_frame), once asked for.
     frame: Option<bool>,
-    /// Whether a block's instructions write no memory but frame slots, and call nothing.
-    quiet: HashMap<u32, bool>,
     ids: Ids,
+    /// The frame registers the loop writes: what they address is no slot then.
+    moved: Vec<Register>,
     /// The frame bytes the loop writes, by their place in State::at after SLOTS.
     slots: HashMap<Slot, usize>,
 }
 
 type Edge = (u32, u32);
+
+/// The base, the index and its scale.
+type Address = (Vec<Cell>, Vec<Cell>, i64);
 
 /// The blocks of `edges` that lie on a way from `head` back to it.
 fn round(head: u32, edges: &BTreeSet<Edge>) -> BTreeSet<u32> {
@@ -295,28 +378,36 @@ fn round(head: u32, edges: &BTreeSet<Edge>) -> BTreeSet<u32> {
     &reach(false) & &reach(true)
 }
 
+/// The blocks that come before each.
+fn back(edges: &BTreeSet<Edge>) -> BTreeMap<u32, Vec<u32>> {
+    let mut from: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &(a, b) in edges {
+        from.entry(b).or_default().push(a);
+    }
+    from
+}
+
 impl<'a> Waits<'a> {
     pub(super) fn new(
         module: &'a crate::Module,
-        f: &'a Func,
+        f: &Func,
         part: &'a Partition,
         blocks: &'a HashMap<u32, Block>,
     ) -> Waits<'a> {
         Waits {
             module,
-            f,
+            code: pieces(f, blocks),
             part,
-            blocks,
             info: InstructionInfoFactory::new(),
             frame: None,
-            quiet: HashMap::new(),
             ids: Ids::default(),
+            moved: Vec::new(),
             slots: HashMap::new(),
         }
     }
 
     fn code(&self, b: u32) -> &'a [crate::Instr] {
-        self.blocks.get(&b).and_then(instrs).unwrap_or(&[])
+        self.code.get(&b).copied().unwrap_or(&[])
     }
 
     fn next(&self, b: u32) -> Vec<u32> {
@@ -326,299 +417,299 @@ impl<'a> Waits<'a> {
         to
     }
 
-    fn quiet(&mut self, b: u32) -> bool {
-        if let Some(&q) = self.quiet.get(&b) {
-            return q;
-        }
-        if self.frame.is_none() {
-            let blocks = self.f.blocks.iter();
-            let code: Vec<&Instruction> = blocks
-                .flat_map(|&b| self.code(b))
-                .map(|i| &i.iced)
-                .collect();
-            self.frame = Some(ebp_is_frame(&mut self.info, &code));
-        }
-        let code = self.code(b);
-        let mut q = !code.is_empty();
-        for i in code.iter().map(|i| &i.iced) {
-            let kept = self.slot(i).is_some() || asks(i);
-            let info = self.info.info(i);
-            let moved: Vec<Register> = info
-                .used_registers()
-                .iter()
-                .filter(|u| writes(u.access()))
-                .map(|u| u.register())
-                .collect();
-            let stores = info.used_memory().iter().any(|m| writes(m.access()));
-            let calls = matches!(
-                i.flow_control(),
+    /// Whether block `b` calls nothing.
+    fn quiet(&self, b: u32) -> bool {
+        let calls = |i: &crate::Instr| {
+            matches!(
+                i.iced.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall | FlowControl::Interrupt
-            );
-            // The slots move with their base registers.
-            q &= !calls && (kept || !stores) && !moved.iter().any(|&r| self.is_frame(r));
-        }
-        self.quiet.insert(b, q);
-        q
+            )
+        };
+        !self.code(b).is_empty() && !self.code(b).iter().any(calls)
     }
 
-    fn is_frame(&self, r: Register) -> bool {
-        match r.full_register32() {
+    fn is_frame(&mut self, r: Register) -> bool {
+        let r = r.full_register32();
+        let holds = match r {
             Register::ESP => true,
-            Register::EBP => self.frame != Some(false),
+            Register::EBP => {
+                if self.frame.is_none() {
+                    let code = self.code.values().flat_map(|is| is.iter());
+                    let code: Vec<&Instruction> = code.map(|i| &i.iced).collect();
+                    self.frame = Some(ebp_is_frame(&mut self.info, &code));
+                }
+                self.frame == Some(true)
+            }
             _ => false,
-        }
+        };
+        holds && !self.moved.contains(&r)
     }
 
     /// The frame slot that `i`'s memory operand is, if it is one: [esp+d], or [ebp+d] where ebp
     /// holds the frame.
-    fn slot(&self, i: &Instruction) -> Option<Slot> {
+    fn slot(&mut self, i: &Instruction) -> Option<Slot> {
         (self.is_frame(i.memory_base())
             && i.memory_index() == Register::None
             && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory))
         .then(|| (i.memory_base().full_register32(), i.memory_displacement64()))
     }
 
-    /// Whether `i`'s memory operand lies in a section no thread writes: a table of constants, or
-    /// the targets of a jump.
+    /// Whether `i`'s memory operand is a constant: at an address of its own, in a section no
+    /// thread writes.
     fn fixed(&self, i: &Instruction) -> bool {
         let crate::Module::Windows(m) = self.module else {
             return false;
         };
         let at = i.memory_displacement32();
-        at.wrapping_sub(m.image_base) < m.image_size && !m.writable.iter().any(|r| r.contains(&at))
+        i.memory_base() == Register::None
+            && i.memory_index() == Register::None
+            && !matches!(i.memory_segment(), Register::FS | Register::GS)
+            && at.wrapping_sub(m.image_base) < m.image_size
+            && !m.writable.iter().any(|r| r.contains(&at))
     }
 
-    /// Whether the loop at `head` waits for another thread.
+    /// Whether the loop at `head` may wait for another thread: nothing shows that this thread
+    /// ends it, or that no memory can.
     pub(super) fn waits(&mut self, head: u32) -> bool {
-        // The quiet ways round: the blocks from `head` on that lie between it and a jump back
-        // to it. A block that isn't quiet is outside, like the code after the loop.
-        let mut body = BTreeSet::new();
+        self.judge(head, Loose::Nothing)
+    }
+
+    /// Whether only an access that moves shows that the loop ends (`Proof::ends`).
+    pub(super) fn by_access(&mut self, head: u32) -> bool {
+        self.judge(head, Loose::Strict) && !self.judge(head, Loose::Nothing)
+    }
+
+    /// What a loop that may wait would need to be shown to end, for the list of loops: that what
+    /// its count goes to holds still (`bound`), that the list it walks ends (`list`), or more.
+    pub(super) fn why(&mut self, head: u32) -> &'static str {
+        if !self.judge(head, Loose::Bounds) {
+            "wait_bound"
+        } else if !self.judge(head, Loose::Lists) {
+            "wait_list"
+        } else {
+            "wait"
+        }
+    }
+
+    fn judge(&mut self, head: u32, loose: Loose) -> bool {
+        // The ways round: the blocks from `head` on that lie between it and a jump back to it.
+        let mut edges = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let mut todo = vec![head];
         while let Some(b) = todo.pop() {
-            if b < head || !seen.insert(b) || !self.f.blocks.contains(&b) || !self.quiet(b) {
+            if b < head || !seen.insert(b) || !self.code.contains_key(&b) || !self.quiet(b) {
                 continue;
             }
             for t in self.next(b) {
-                body.insert((b, t));
+                edges.insert((b, t));
                 todo.push(t);
             }
         }
-        let on = round(head, &body);
-        body.retain(|(a, b)| on.contains(a) && on.contains(b));
-        if body.is_empty() {
-            return false;
-        }
+        self.ids.made.clear();
         self.slots.clear();
-        for &b in &on {
-            for i in self.code(b).iter().map(|i| &i.iced) {
-                let Some((base, at)) = self.slot(i) else {
-                    continue;
-                };
-                for m in self.info.info(i).used_memory() {
-                    for k in 0..m.memory_size().size() as u64 {
-                        if writes(m.access()) {
-                            let n = self.slots.len();
-                            self.slots.entry((base, at.wrapping_add(k))).or_insert(n);
-                        }
+        self.moved.clear();
+        let code: Vec<&Instruction> = round(head, &edges)
+            .iter()
+            .flat_map(|&b| self.code(b))
+            .map(|i| &i.iced)
+            .collect();
+        for i in &code {
+            let used = self.info.info(i).used_registers();
+            for r in used.iter().filter(|u| writes(u.access())) {
+                let r = r.register().full_register32();
+                if matches!(r, Register::ESP | Register::EBP) && !self.moved.contains(&r) {
+                    self.moved.push(r);
+                }
+            }
+        }
+        // Whether it stores anything but frame slots.
+        let mut stores = false;
+        for i in code {
+            let Some((base, at)) = self.slot(i) else {
+                let memory = self.info.info(i).used_memory();
+                stores |= !i.is_stack_instruction() && memory.iter().any(|m| writes(m.access()));
+                continue;
+            };
+            for m in self.info.info(i).used_memory() {
+                for k in 0..m.memory_size().size() as u64 {
+                    if writes(m.access()) {
+                        let n = self.slots.len();
+                        self.slots.entry((base, at.wrapping_add(k))).or_insert(n);
                     }
                 }
             }
         }
-        // The loops inside this one: a way goes through one once, or twice, since a loop that
-        // tests first has done nothing after its first test.
-        let inner: BTreeSet<Edge> = body.iter().copied().filter(|e| e.0 != head).collect();
-        let Some(once) = ways(head, &body, &BTreeSet::new()) else {
-            return self.together(head, body);
-        };
-        let inner: BTreeSet<u32> = on
-            .iter()
-            .copied()
-            .filter(|&b| b != head && !round(b, &inner).is_empty())
-            .collect();
-        let twice = if inner.is_empty() {
-            Some(Vec::new())
-        } else {
-            ways(head, &body, &inner)
-        };
-        let all = twice.is_some();
-        let mut stay = BTreeSet::new();
-        for way in once.iter().chain(twice.iter().flatten()) {
-            match self.run(way, &inner, &body) {
-                Way::Waits => return true,
-                Way::Changes => {
-                    let to = way.iter().copied().skip(1).chain([head]);
-                    stay.extend(way.iter().copied().zip(to));
-                }
-                Way::Ends => {}
-            }
-        }
-        if !all {
-            return self.together(head, body);
-        }
-        self.together(head, stay)
-    }
-
-    /// Runs one way round until nothing more settles. `inner` are the blocks of loops inside.
-    fn run(&mut self, way: &[u32], inner: &BTreeSet<u32>, body: &BTreeSet<Edge>) -> Way {
-        self.ids.made = None;
-        let mut state = self.start();
-        let mut tests: Vec<Test> = Vec::new();
-        let mut before: Vec<Test> = Vec::new();
-        for _ in 0..ROUNDS {
-            let old = state.clone();
-            before = std::mem::take(&mut tests);
-            for (n, &b) in way.iter().enumerate() {
-                let to = way.get(n + 1).copied().unwrap_or(way[0]);
-                for i in self.code(b) {
-                    self.step(&i.iced, !inner.contains(&b), &mut state);
-                }
-                if self.next(b).len() != 1
-                    && let Some(last) = self.code(b).last()
-                {
-                    tests.push(self.test(&last.iced, to, &state));
-                }
-            }
-            if state == old && before.len() == tests.len() {
-                break;
-            }
-        }
-        if !possible(&mut self.ids, &tests) {
-            return Way::Ends;
-        }
-        // Where the ways part that a test decides about, by the block it ends.
-        let parts = way.iter().filter(|&&b| self.next(b).len() != 1);
-        let mut settled = true;
-        for ((test, before), &b) in tests.iter().zip(&before).zip(parts) {
-            if test.id != before.id {
-                settled = false;
-                if !self.next(b).iter().all(|&t| body.contains(&(b, t))) {
-                    return Way::Ends;
-                }
-            }
-        }
-        if !settled {
-            Way::Changes
-        } else if tests.iter().any(|t| t.id & LOAD != 0) {
-            Way::Waits
-        } else {
-            Way::Ends
-        }
-    }
-
-    /// Whether the loop that these jumps make waits, judged as one: where two ways meet with
-    /// different values, the place holds either (`meet`), and it is stepped if what it holds is
-    /// computed from what it held. A test that goes by a stepped place comes out differently in
-    /// the end, so if it leaves, the ways through it don't go on for ever and are left out.
-    fn together(&mut self, head: u32, mut edges: BTreeSet<Edge>) -> bool {
+        // The ways that are left after those shown to end. A loop that goes on for ever stays on
+        // them from some round on.
         loop {
             let on = round(head, &edges);
             edges.retain(|(a, b)| on.contains(a) && on.contains(b));
             if edges.is_empty() {
                 return false;
             }
-            self.ids.made = Some(HashMap::new());
-            let meet = |b: u32, p: usize| Cell {
-                id: {
-                    let mut h = DefaultHasher::new();
-                    ("meet", b, p).hash(&mut h);
-                    h.finish() << 2 | 2
-                },
-                part: 0,
-            };
-            let start = self.start();
-            let flags = start.at.len();
-            let mut first = start.clone();
-            for (p, c) in first.at.iter_mut().enumerate() {
-                *c = meet(head, p);
-            }
-            first.flags = Flags::Other(meet(head, flags).id);
-            let mut before = BTreeMap::from([(head, first)]);
-            let mut after: BTreeMap<u32, State> = BTreeMap::new();
-            let mut todo = BTreeSet::from([head]);
-            while let Some(b) = todo.pop_first() {
-                let mut state = before[&b].clone();
-                for i in self.code(b) {
-                    self.step(&i.iced, false, &mut state);
-                }
-                for &(_, t) in edges.range((b, 0)..=(b, u32::MAX)) {
-                    let Some(to) = before.get_mut(&t) else {
-                        before.insert(t, state.clone());
-                        todo.insert(t);
-                        continue;
-                    };
-                    let mut changed = false;
-                    for (p, (to, from)) in to.at.iter_mut().zip(&state.at).enumerate() {
-                        if to != from && *to != meet(t, p) {
-                            *to = meet(t, p);
-                            changed = true;
-                        }
-                    }
-                    let other = Flags::Other(meet(t, flags).id);
-                    if to.flags != state.flags && to.flags != other {
-                        to.flags = other;
-                        changed = true;
-                    }
-                    if changed {
-                        todo.insert(t);
-                    }
-                }
-                after.insert(b, state);
-            }
-            // What meets at each block. Whatever is made from itself is so by way of one of these.
-            let mut meets = BTreeSet::new();
-            for &(b, t) in &edges {
-                for (p, from) in after[&b].at.iter().enumerate() {
-                    let at = meet(t, p);
-                    if before[&t].at[p] == at && from.id != 0 {
-                        meets.insert(at.id);
-                        let made = self.ids.made.as_mut().unwrap();
-                        made.entry(at.id).or_default().push((from.id, false));
-                    }
-                }
-                let at = meet(t, flags).id;
-                if before[&t].flags == Flags::Other(at) {
-                    meets.insert(at);
-                    let from = self.flags(&after[&b].flags);
-                    let made = self.ids.made.as_mut().unwrap();
-                    made.entry(at).or_default().push((from, false));
-                }
-            }
-            let mut load = false;
-            let mut stepped = BTreeSet::new();
-            let mut known = HashMap::new();
+            let from = back(&edges);
+            let (before, after) = self.settle(head, &edges, &from);
+            // Whether every way round has an access that moves, once it is asked for.
+            let mut access = (loose == Loose::Strict).then_some(false);
+            let (mut load, mut exits) = (false, false);
+            let mut ends = BTreeSet::new();
+            let parts = (head, &from, &after, stores, loose);
             for &b in &on {
                 let to = self.next(b);
-                if to.len() == 1 || to.iter().all(|&t| edges.contains(&(b, t))) && !to.is_empty() {
-                    continue;
-                }
-                let Some(last) = self.code(b).last() else {
+                let Some(last) = self.code(b).last().filter(|_| to.len() != 1) else {
                     continue;
                 };
-                let id = self.test(&last.iced, to.first().copied().unwrap_or(0), &after[&b]);
-                let made = self.ids.made.as_ref().unwrap();
-                let from = comes_from(made, id.id);
-                load |= from.keys().any(|i| i & LOAD != 0);
-                if from
-                    .keys()
-                    .filter(|i| meets.contains(i))
-                    .any(|&i| *known.entry(i).or_insert_with(|| is_stepped(made, i)))
+                let test = self.test(&last.iced, &after[&b]);
+                load |= match &test {
+                    Test::Compare(x, y, _) => x.iter().chain(y).any(|c| c.id & LOAD != 0),
+                    Test::Answer(id) => id & LOAD != 0,
+                };
+                if to.iter().all(|&t| edges.contains(&(b, t))) && !to.is_empty() {
+                    continue;
+                }
+                exits = true;
+                // Whether it leaves when the two are equal.
+                let taken = near_target(&last.iced);
+                let equal = match &test {
+                    Test::Compare(_, _, Some(e)) if to.len() == 2 => to
+                        .iter()
+                        .any(|&t| (Some(t) == taken) == *e && !edges.contains(&(b, t))),
+                    _ => false,
+                };
+                let proof = Proof::new(parts, &self.ids.made);
+                let mut ends_here = proof.ends(&test, equal);
+                if !ends_here
+                    && let Test::Compare(x, y, _) = &test
+                    && [x, y]
+                        .iter()
+                        .any(|v| proof.moves(&proof.narrow(v)).is_some())
                 {
-                    stepped.insert(b);
+                    ends_here = access.unwrap_or_else(|| {
+                        let memory = self.accesses(&on, &before);
+                        let proof = Proof::new(parts, &self.ids.made);
+                        let still: BTreeSet<Edge> = edges
+                            .iter()
+                            .copied()
+                            .filter(|(b, _)| !memory[b].iter().any(|at| proof.runs(at)))
+                            .collect();
+                        round(head, &still).is_empty()
+                    });
+                    access = Some(ends_here);
+                }
+                if ends_here {
+                    ends.insert(b);
                 }
             }
-            if stepped.is_empty() {
-                return load;
+            if ends.is_empty() {
+                // Only memory, or what another thread does to this one, ends it.
+                return load || !exits;
             }
-            edges.retain(|(a, b)| !stepped.contains(a) && !stepped.contains(b));
+            edges.retain(|(a, b)| !ends.contains(a) && !ends.contains(b));
         }
+    }
+
+    /// The base, index and scale of each access to memory that each block always makes.
+    fn accesses(
+        &mut self,
+        on: &BTreeSet<u32>,
+        before: &BTreeMap<u32, State>,
+    ) -> BTreeMap<u32, Vec<Address>> {
+        let mut all = BTreeMap::new();
+        for &b in on {
+            let mut state = before[&b].clone();
+            let mut here = Vec::new();
+            for i in self.code(b) {
+                for m in self.info.info(&i.iced).used_memory() {
+                    if matches!(
+                        m.access(),
+                        OpAccess::Read
+                            | OpAccess::Write
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    ) {
+                        let [base, index] = [m.base(), m.index()].map(|r| match gpr(r) {
+                            Some(at) => state.at[at].to_vec(),
+                            None => Vec::new(),
+                        });
+                        here.push((base, index, m.scale() as i64));
+                    }
+                }
+                self.step(&i.iced, &mut state);
+            }
+            all.insert(b, here);
+        }
+        all
+    }
+
+    /// The state before and after each block of the loop that `edges` make, after any number of
+    /// rounds. LOAD goes with what meets.
+    fn settle(
+        &mut self,
+        head: u32,
+        edges: &BTreeSet<Edge>,
+        from: &BTreeMap<u32, Vec<u32>>,
+    ) -> (BTreeMap<u32, State>, BTreeMap<u32, State>) {
+        let start = self.start();
+        let flags = start.at.len();
+        let mut first = start;
+        for (p, c) in first.at.iter_mut().enumerate() {
+            *c = self.ids.meet(head, p, c.id & LOAD != 0);
+        }
+        first.flags = Flags::Other(self.ids.meet(head, flags, false).id);
+        let mut before = BTreeMap::from([(head, first)]);
+        let mut after: BTreeMap<u32, State> = BTreeMap::new();
+        let mut todo = BTreeSet::from([head]);
+        while let Some(b) = todo.pop_first() {
+            let mut state = before[&b].clone();
+            for i in self.code(b) {
+                self.step(&i.iced, &mut state);
+            }
+            for &(_, t) in edges.range((b, 0)..=(b, u32::MAX)) {
+                let Some(to) = before.get_mut(&t) else {
+                    before.insert(t, state.clone());
+                    todo.insert(t);
+                    continue;
+                };
+                if t != head && from[&t].len() == 1 {
+                    if *to != state {
+                        *to = state.clone();
+                        todo.insert(t);
+                    }
+                    continue;
+                }
+                let mut changed = false;
+                for (p, (to, from)) in to.at.iter_mut().zip(&state.at).enumerate() {
+                    if to != from {
+                        let load = (to.id | from.id) & LOAD != 0;
+                        let met = self.ids.meet(t, p, load);
+                        changed |= *to != met;
+                        *to = met;
+                    }
+                }
+                if to.flags != state.flags {
+                    let from = [
+                        self.ids.of_flags(&to.flags),
+                        self.ids.of_flags(&state.flags),
+                    ];
+                    let load = (from[0] | from[1]) & LOAD != 0;
+                    let met = Flags::Other(self.ids.meet(t, flags, load).id);
+                    changed |= to.flags != met;
+                    to.flags = met;
+                }
+                if changed {
+                    todo.insert(t);
+                }
+            }
+            after.insert(b, state);
+        }
+        (before, after)
     }
 
     fn start(&mut self) -> State {
         let ids = &mut self.ids;
         let mut at: Vec<Cell> = (0..SLOTS + self.slots.len())
             .map(|p| Cell {
-                id: ids.new(("start", p), &[], &[], false),
+                id: ids.new(("start", p), &[], false),
                 part: 0,
             })
             .collect();
@@ -626,49 +717,53 @@ impl<'a> Waits<'a> {
             let base = gpr(base).unwrap();
             let base = ids.whole(&at[base]);
             at[SLOTS + n] = Cell {
-                id: ids.new(("load", Register::None, d, 1u32), &[], &[base, 0], true),
+                id: ids.new(("load", Register::None, d, 1u32), &[base, 0], true),
                 part: 0,
             };
         }
         State {
             at,
-            flags: Flags::Other(ids.new("start flags", &[], &[], false)),
+            flags: Flags::Other(ids.new("start flags", &[], false)),
         }
     }
 
-    /// The address `i`'s memory operand has, less the displacement: base and index.
-    fn address(&mut self, i: &Instruction, s: &State) -> [Id; 2] {
+    /// The base and the index of `i`'s memory operand.
+    fn address(&self, i: &Instruction, s: &State) -> [Vec<Cell>; 2] {
         [i.memory_base(), i.memory_index()].map(|r| match gpr(r) {
-            Some(at) => self.ids.whole(&s.at[at]),
-            None => 0,
+            Some(at) => s.at[at].to_vec(),
+            None => Vec::new(),
         })
     }
 
     /// `size` bytes at `i`'s memory operand.
     fn memory(&mut self, i: &Instruction, size: usize, s: &State) -> Vec<Cell> {
         let slot = self.slot(i);
-        let address = self.address(i, s);
+        let [base, index] = self.address(i, s);
+        let address = [self.ids.whole(&base), self.ids.whole(&index)];
         let segment = match i.memory_segment() {
             r @ (Register::FS | Register::GS) => r,
             _ => Register::None,
         };
         let load = !self.fixed(i);
-        let base = match i.memory_displacement64() {
+        let at = match i.memory_displacement64() {
             d if i.is_ip_rel_memory_operand() => (d, 0),
             d => (d, i.memory_index_scale()),
         };
         (0..size as u64)
             .map(|k| {
-                let d = base.0.wrapping_add(k);
+                let d = at.0.wrapping_add(k);
                 if let Some((r, _)) = slot
                     && let Some(n) = self.slots.get(&(r, d))
                 {
                     return s.at[SLOTS + n];
                 }
                 Cell {
-                    id: self
-                        .ids
-                        .new(("load", segment, d, base.1), &[], &address, load),
+                    id: self.ids.make(
+                        ("load", segment, d, at.1),
+                        &address,
+                        load,
+                        Made::Load(base.clone(), index.clone()),
+                    ),
                     part: 0,
                 }
             })
@@ -698,7 +793,8 @@ impl<'a> Waits<'a> {
         })
     }
 
-    /// Writes operand `n`. Memory that isn't a slot of the loop's is not kept (`asks`).
+    /// Writes operand `n`. Memory that isn't a slot of the loop's is not kept: read again, it is
+    /// what another thread left there.
     fn put(&mut self, i: &Instruction, n: u32, v: &[Cell], s: &mut State) {
         match i.op_kind(n) {
             OpKind::Register => {
@@ -724,35 +820,70 @@ impl<'a> Waits<'a> {
         }
     }
 
-    fn flags(&mut self, f: &Flags) -> Id {
-        match f {
-            Flags::Cmp(a, b) => {
-                let from = [self.ids.whole(a), self.ids.whole(b)];
-                self.ids.new("cmp", &[], &from, false)
-            }
-            Flags::Result(_, id) | Flags::Other(id) => *id,
+    /// The state after `i`.
+    fn step(&mut self, i: &Instruction, s: &mut State) {
+        if matches!(
+            i.mnemonic(),
+            Mnemonic::Loop | Mnemonic::Loope | Mnemonic::Loopne
+        ) {
+            let count = gpr(Register::ECX).unwrap();
+            let v = self.sum(Mnemonic::Sub, &s.at[count.clone()], &cells(1, count.len()));
+            s.at[count].copy_from_slice(&v);
+            return;
         }
-    }
-
-    /// The state after `i`. Arithmetic on constants is carried out only if `fold`: not in a
-    /// loop inside the one judged, which has gone round any number of times.
-    fn step(&mut self, i: &Instruction, fold: bool, s: &mut State) {
-        if i.flow_control() != FlowControl::Next && !matches!(i.mnemonic(), Mnemonic::Loop) {
-            if matches!(i.mnemonic(), Mnemonic::Loope | Mnemonic::Loopne) {
-                self.other(i, s);
-            }
+        if i.flow_control() != FlowControl::Next {
             return;
         }
         if x87(i) {
             return self.float(i, s);
         }
-        if self.integer(i, fold, s).is_none() && self.vector(i, s).is_none() {
+        if self.string(i, s).is_none()
+            && self.integer(i, s).is_none()
+            && self.vector(i, s).is_none()
+        {
             self.other(i, s);
         }
     }
 
+    /// A string instruction that isn't repeated: esi and edi move by the size of what is there.
+    /// (Backwards if the direction flag is set, which no loop changes on its way.)
+    fn string(&mut self, i: &Instruction, s: &mut State) -> Option<()> {
+        use Mnemonic::*;
+        if !i.is_string_instruction() || i.has_rep_prefix() || i.has_repne_prefix() {
+            return None;
+        }
+        let size = i.memory_size().size();
+        let (si, di) = match i.mnemonic() {
+            Lodsb | Lodsw | Lodsd | Lodsq => (true, false),
+            Stosb | Stosw | Stosd | Stosq | Scasb | Scasw | Scasd | Scasq => (false, true),
+            Movsb | Movsw | Movsd | Movsq | Cmpsb | Cmpsw | Cmpsd | Cmpsq => (true, true),
+            _ => return None,
+        };
+        let mut read = |r: Register, ids: &mut Ids| -> Vec<Cell> {
+            let at = gpr(r).unwrap();
+            let base = s.at[at.clone()].to_vec();
+            let address = [ids.whole(&base)];
+            let made = Made::Load(base.clone(), Vec::new());
+            let v = ids.make(("string", size), &address, true, made);
+            let next = ids.add(&base, size as u64);
+            s.at[at].copy_from_slice(&next);
+            whole_of(v, size)
+        };
+        let a = si.then(|| read(Register::ESI, &mut self.ids));
+        let b = di.then(|| read(Register::EDI, &mut self.ids));
+        match (i.mnemonic(), a, b) {
+            (Lodsb | Lodsw | Lodsd | Lodsq, Some(a), _) => s.at[..size].copy_from_slice(&a),
+            (Scasb | Scasw | Scasd | Scasq, _, Some(b)) => {
+                s.flags = Flags::Cmp(s.at[..size].to_vec(), b);
+            }
+            (Cmpsb | Cmpsw | Cmpsd | Cmpsq, Some(a), Some(b)) => s.flags = Flags::Cmp(a, b),
+            _ => {}
+        }
+        Some(())
+    }
+
     /// The integer instructions whose result says more than that it is a new value.
-    fn integer(&mut self, i: &Instruction, fold: bool, s: &mut State) -> Option<()> {
+    fn integer(&mut self, i: &Instruction, s: &mut State) -> Option<()> {
         use Mnemonic::*;
         let m = i.mnemonic();
         let size = match i.op_count() {
@@ -774,7 +905,9 @@ impl<'a> Waits<'a> {
                     _ if m == Movzx => known(0),
                     0 => known(if top.part >= 0x80 { 0xff } else { 0 }),
                     id => Cell {
-                        id: self.ids.new(("sign", top.part), &[], &[id], false),
+                        id: self
+                            .ids
+                            .make(("sign", top.part), &[id], false, Made::Sign(id)),
                         part: 0,
                     },
                 };
@@ -789,9 +922,12 @@ impl<'a> Waits<'a> {
                 {
                     s.at[base?].to_vec()
                 } else {
-                    let from = self.address(i, s);
-                    let what = ("lea", i.memory_displacement64(), i.memory_index_scale());
-                    self.ids.value(what, &from, size)
+                    let [base, index] = self.address(i, s);
+                    let from = [self.ids.whole(&base), self.ids.whole(&index)];
+                    let (d, scale) = (i.memory_displacement64(), i.memory_index_scale());
+                    let made = Made::Lea(base, index, scale, d as i32);
+                    let id = self.ids.make(("lea", d, scale), &from, false, made);
+                    whole_of(id, size)
                 };
                 self.put(i, 0, &v, s);
             }
@@ -828,7 +964,7 @@ impl<'a> Waits<'a> {
                     let v = if a == b {
                         cells(0, size)
                     } else {
-                        self.sum(m, &a, &b, fold)
+                        self.sum(m, &a, &b)
                     };
                     self.put(i, 0, &v, s);
                 }
@@ -836,7 +972,7 @@ impl<'a> Waits<'a> {
             }
             Neg => {
                 let a = self.operand(i, 0, size, s)?;
-                let v = self.sum(Sub, &cells(0, size), &a, fold);
+                let v = self.sum(Sub, &cells(0, size), &a);
                 self.put(i, 0, &v, s);
                 s.flags = Flags::Cmp(cells(0, size), a);
             }
@@ -847,13 +983,34 @@ impl<'a> Waits<'a> {
                     Inc => (Add, cells(1, size)),
                     _ => (Sub, cells(1, size)),
                 };
-                let v = self.sum(how, &a, &b, fold);
+                let v = self.sum(how, &a, &b);
                 // `inc` and `dec` leave the carry as it was.
-                let from = [self.ids.whole(&a), self.ids.whole(&b), self.flags(&s.flags)];
-                let from = &from[..if m == Add { 2 } else { 3 }];
-                let id = self.ids.new(("flags", how), &[], from, false);
+                let (x, y) = (self.ids.whole(&a), self.ids.whole(&b));
+                let carry = match m {
+                    Add => 0,
+                    _ => self.ids.of_flags(&s.flags),
+                };
+                let id = self.ids.compare((how, carry), x, y);
                 self.put(i, 0, &v, s);
                 s.flags = Flags::Result(v, id);
+            }
+            Shl | Imul
+                if i.op0_kind() == OpKind::Register
+                    && i.op_count() > 1
+                    && constant(&self.operand(i, i.op_count() - 1, size, s)?).is_some() =>
+            {
+                let n = constant(&self.operand(i, i.op_count() - 1, size, s)?)? as i32;
+                let by = match m {
+                    Shl => 1i32.wrapping_shl(n as u32),
+                    _ => n,
+                };
+                let a = self.operand(i, i.op_count() - 2, size, s)?;
+                let from = self.ids.whole(&a);
+                let made = Made::Lea(Vec::new(), a, by.max(0) as u32, 0);
+                let id = self.ids.make((m, by), &[from], false, made);
+                let v = whole_of(id, size);
+                self.put(i, 0, &v, s);
+                s.flags = Flags::Result(v, self.ids.new("flags", &[id], false));
             }
             Sbb if i.op0_kind() == OpKind::Register
                 && i.op1_kind() == OpKind::Register
@@ -864,9 +1021,9 @@ impl<'a> Waits<'a> {
                     Flags::Cmp(a, b) if constant(b) == Some(0) || a == b => known(0),
                     f => {
                         let f = f.clone();
-                        let from = self.flags(&f);
+                        let from = self.ids.of_flags(&f);
                         Cell {
-                            id: self.ids.new("carry", &[], &[from], false),
+                            id: self.ids.new("carry", &[from], false),
                             part: 0,
                         }
                     }
@@ -877,14 +1034,14 @@ impl<'a> Waits<'a> {
                 s.flags = Flags::Result(v, id);
             }
             Sahf => {
-                let id = self.ids.new("sahf", &[], &[s.at[1].id], false);
-                let id = self.ids.new(("part", s.at[1].part), &[], &[id], false);
+                let id = self.ids.new("sahf", &[s.at[1].id], false);
+                let id = self.ids.new(("part", s.at[1].part), &[id], false);
                 s.flags = Flags::Other(id);
             }
             _ if i.condition_code() != ConditionCode::None && i.op_count() == 2 => {
                 // cmov
                 let (a, b) = (self.operand(i, 0, size, s)?, self.operand(i, 1, size, s)?);
-                let flags = self.flags(&s.flags);
+                let flags = self.ids.of_flags(&s.flags);
                 let cc = i.condition_code() as u32;
                 let v: Vec<Cell> = a
                     .iter()
@@ -892,7 +1049,7 @@ impl<'a> Waits<'a> {
                     .map(|(a, b)| {
                         let what = ("cmov", cc, a.part, b.part);
                         Cell {
-                            id: self.ids.new(what, &[a.id, b.id], &[flags], false),
+                            id: self.ids.new(what, &[a.id, b.id, flags], false),
                             part: 0,
                         }
                     })
@@ -924,28 +1081,13 @@ impl<'a> Waits<'a> {
 
     fn byte(&mut self, m: Mnemonic, a: Cell, b: Cell) -> Cell {
         Cell {
-            id: self.ids.new((m, a.part, b.part), &[], &[a.id, b.id], false),
+            id: self.ids.new((m, a.part, b.part), &[a.id, b.id], false),
             part: 0,
         }
     }
 
-    fn sum(&mut self, m: Mnemonic, a: &[Cell], b: &[Cell], fold: bool) -> Vec<Cell> {
-        let (x, y) = (constant(a), constant(b));
-        match (x, y) {
-            (_, Some(0)) => a.to_vec(),
-            (Some(x), Some(y)) if fold => {
-                let n = if m == Mnemonic::Add {
-                    x.wrapping_add(y)
-                } else {
-                    x.wrapping_sub(y)
-                };
-                cells(n, a.len())
-            }
-            _ => {
-                let from = [self.ids.whole(a), self.ids.whole(b)];
-                self.ids.value(m, &from, a.len())
-            }
-        }
+    fn sum(&mut self, m: Mnemonic, a: &[Cell], b: &[Cell]) -> Vec<Cell> {
+        self.ids.sum(m, a, b)
     }
 
     /// SSE moves and scalar arithmetic: what they leave of the old value, they leave.
@@ -983,7 +1125,7 @@ impl<'a> Waits<'a> {
         if matches!(m, Comiss | Ucomiss | Comisd | Ucomisd) {
             let n = if matches!(m, Comiss | Ucomiss) { 1 } else { 2 };
             let (a, b) = (self.lanes(i, 0, n, s)?, self.lanes(i, 1, n, s)?);
-            s.flags = Flags::Other(self.ids.new("comis", &[], &[a, b], false));
+            s.flags = Flags::Other(self.ids.compare("comis", a, b));
             return Some(());
         }
         let to = xmm(0)?;
@@ -1026,7 +1168,7 @@ impl<'a> Waits<'a> {
         let v = self.ids.value(what, &[before, from], n);
         for (k, c) in v.iter().enumerate() {
             s.at[to + k] = Cell {
-                id: self.ids.new(("lane", c.part), &[], &[c.id], false),
+                id: self.ids.new(("lane", c.part), &[c.id], false),
                 part: 0,
             };
         }
@@ -1104,9 +1246,7 @@ impl<'a> Waits<'a> {
                     Fxam => 2,
                     _ => 0,
                 };
-                let id = self
-                    .ids
-                    .new(("fcom", kind), &[], &[s.at[ST].id, other.id], false);
+                let id = self.ids.compare(("fcom", kind), s.at[ST].id, other.id);
                 if matches!(m, Fcomi | Fcomip | Fucomi | Fucomip) {
                     s.flags = Flags::Other(id);
                 } else {
@@ -1121,14 +1261,14 @@ impl<'a> Waits<'a> {
                     Fld => s.at[st(0).unwrap_or(ST)],
                     Fsincos | Fptan | Fxtract => {
                         let top = s.at[ST].id;
-                        s.at[ST].id = self.ids.new((i.code(), 1), &[], &[top], false);
+                        s.at[ST].id = self.ids.new((i.code(), 1), &[top], false);
                         Cell {
-                            id: self.ids.new((i.code(), 0), &[], &[top], false),
+                            id: self.ids.new((i.code(), 0), &[top], false),
                             part: 0,
                         }
                     }
                     _ => Cell {
-                        id: self.ids.new(i.code(), &[], &[from.id], false),
+                        id: self.ids.new(i.code(), &[from.id], false),
                         part: 0,
                     },
                 };
@@ -1147,12 +1287,12 @@ impl<'a> Waits<'a> {
                 };
                 let inputs = [s.at[to].id, other.id];
                 s.at[to] = Cell {
-                    id: self.ids.new(i.code(), &[], &inputs, false),
+                    id: self.ids.new(i.code(), &inputs, false),
                     part: 0,
                 };
                 if matches!(m, Fprem | Fprem1) {
                     s.at[STATUS] = Cell {
-                        id: self.ids.new(("status", i.code()), &[], &inputs, false),
+                        id: self.ids.new(("status", i.code()), &inputs, false),
                         part: 0,
                     };
                 }
@@ -1197,7 +1337,7 @@ impl<'a> Waits<'a> {
             }
         }
         if i.rflags_read() != 0 {
-            from.push(self.flags(&s.flags));
+            from.push(self.ids.of_flags(&s.flags));
         }
         let mut load = false;
         for (size, a) in &memory {
@@ -1211,7 +1351,7 @@ impl<'a> Waits<'a> {
                 }
             }
         }
-        let id = self.ids.new((i.code(), imm(i)), &[], &from, load);
+        let id = self.ids.new((i.code(), imm(i)), &from, load);
         for (r, a) in &used {
             let Some(at) = place(*r).filter(|_| writes(*a)) else {
                 continue;
@@ -1220,9 +1360,9 @@ impl<'a> Waits<'a> {
             for (k, p) in at.clone().enumerate() {
                 let old = s.at[p];
                 let what = ("part", *r as u32, k, maybe, old.part);
-                let kept = [if maybe { old.id } else { 0 }];
+                let kept = if maybe { old.id } else { 0 };
                 s.at[p] = Cell {
-                    id: self.ids.new(what, &kept, &[id], false),
+                    id: self.ids.new(what, &[kept, id], false),
                     part: 0,
                 };
             }
@@ -1231,7 +1371,7 @@ impl<'a> Waits<'a> {
             }
         }
         if i.rflags_modified() != 0 {
-            s.flags = Flags::Other(self.ids.new("flags", &[], &[id], false));
+            s.flags = Flags::Other(self.ids.new("flags", &[id], false));
         }
         for (size, a) in &memory {
             if writes(*a) && self.slot(i).is_some() {
@@ -1241,10 +1381,15 @@ impl<'a> Waits<'a> {
         }
     }
 
-    /// What block end `i` goes by, and what has to hold for it to go to `to`.
-    fn test(&mut self, i: &Instruction, to: u32, s: &State) -> Test {
+    /// What block end `i` goes by.
+    fn test(&mut self, i: &Instruction, s: &State) -> Test {
         if i.flow_control() == FlowControl::IndirectBranch {
-            let from = match i.op0_kind() {
+            return Test::Answer(match i.op0_kind() {
+                // A jump table, whose entries tc has taken for constants (func::edges).
+                OpKind::Memory if self.part.jump_targets.contains_key(&i.ip32()) => {
+                    let [base, index] = self.address(i, s);
+                    self.ids.whole(&[base, index].concat())
+                }
                 OpKind::Memory => {
                     let v = self.memory(i, i.memory_size().size(), s);
                     self.ids.whole(&v)
@@ -1253,273 +1398,601 @@ impl<'a> Waits<'a> {
                     Some(at) => self.ids.whole(&s.at[at]),
                     None => 0,
                 },
-            };
-            return Test {
-                id: from,
-                holds: Holds::Answer(from, to as u64),
-            };
+            });
         }
-        let taken = i.near_branch64() as u32 == to;
-        let compare = |ids: &mut Ids, a: &[Cell], b: &[Cell], ways: u8| {
-            let from = [ids.whole(a), ids.whole(b)];
-            Test {
-                id: ids.new("cmp", &[], &from, false),
-                holds: Holds::Compare(
-                    a.to_vec(),
-                    b.to_vec(),
-                    if taken { ways } else { ANY & !ways },
-                ),
-            }
-        };
-        if matches!(
-            i.mnemonic(),
-            Mnemonic::Jcxz | Mnemonic::Jecxz | Mnemonic::Jrcxz
-        ) {
-            let size = match i.mnemonic() {
-                Mnemonic::Jcxz => 2,
-                Mnemonic::Jecxz => 4,
-                _ => 8,
-            };
-            let count = gpr(Register::ECX).unwrap().start;
-            return compare(
-                &mut self.ids,
-                &s.at[count..count + size],
-                &cells(0, size),
-                EQUAL,
-            );
-        }
-        use ConditionCode as C;
-        let zero = |v: &[Cell]| constant(v) == Some(0);
-        let cc = i.condition_code();
-        // (the condition, and whether it is its opposite that the branch goes by)
-        let (cc, not) = match cc {
-            C::no => (C::o, true),
-            C::ae => (C::b, true),
-            C::ne => (C::e, true),
-            C::a => (C::be, true),
-            C::ns => (C::s, true),
-            C::np => (C::p, true),
-            C::ge => (C::l, true),
-            C::g => (C::le, true),
-            _ => (cc, false),
-        };
-        let ways = match (&s.flags, cc) {
-            (Flags::Cmp(..) | Flags::Result(..), C::e) => Some(EQUAL),
-            (Flags::Cmp(..), C::b) => Some(BELOW),
-            (Flags::Cmp(..), C::be) => Some(BELOW | EQUAL),
-            (Flags::Cmp(..), C::l) => Some(LESS),
-            (Flags::Cmp(..), C::le) => Some(LESS | EQUAL),
-            (Flags::Cmp(_, b), C::s) if zero(b) => Some(LESS),
-            (Flags::Result(..), C::s) => Some(LESS),
+        // The counting ones leave at 0, whatever else they go by.
+        let count = match i.mnemonic() {
+            Mnemonic::Jcxz => Some(2),
+            Mnemonic::Jecxz | Mnemonic::Loop | Mnemonic::Loope | Mnemonic::Loopne => Some(4),
+            Mnemonic::Jrcxz => Some(8),
             _ => None,
         };
-        if let Some(ways) = ways {
-            let ways = if not { ANY & !ways } else { ways };
-            return match &s.flags {
-                Flags::Cmp(a, b) => compare(&mut self.ids, a, b, ways),
-                Flags::Result(a, _) => compare(&mut self.ids, a, &cells(0, a.len()), ways),
-                Flags::Other(_) => unreachable!(),
-            };
+        if let Some(size) = count {
+            let at = gpr(Register::ECX).unwrap().start;
+            // `jecxz` jumps if they are equal, `loop` if they aren't.
+            let equal = i.mnemonic() != Mnemonic::Loop;
+            return Test::Compare(s.at[at..at + size].to_vec(), cells(0, size), Some(equal));
         }
-        let count = match i.mnemonic() {
-            Mnemonic::Loop | Mnemonic::Loope | Mnemonic::Loopne => {
-                let count = gpr(Register::ECX).unwrap();
-                self.ids.whole(&s.at[count])
-            }
-            _ => 0,
+        use ConditionCode as C;
+        let equal = match i.condition_code() {
+            C::e | C::ae | C::be | C::ge | C::le | C::ns | C::no | C::p => Some(true),
+            C::ne | C::b | C::a | C::l | C::g | C::s | C::o | C::np => Some(false),
+            _ => None,
         };
-        let from = [self.flags(&s.flags), count];
-        let id = self.ids.new(("flag", cc as u32), &[], &from, false);
-        Test {
-            id,
-            holds: Holds::Answer(id, (taken != not) as u64),
+        match &s.flags {
+            Flags::Cmp(a, b) => Test::Compare(a.clone(), b.clone(), equal),
+            Flags::Result(a, _) if matches!(i.condition_code(), C::e | C::ne | C::s | C::ns) => {
+                Test::Compare(a.clone(), cells(0, a.len()), equal)
+            }
+            f => {
+                let f = f.clone();
+                Test::Answer(self.ids.of_flags(&f))
+            }
         }
     }
 }
 
-/// What running a way round comes to.
-enum Way {
-    /// It can repeat itself, and memory it reads can end it.
-    Waits,
-    /// It goes over to another way round in the end.
-    Changes,
-    /// It leaves the loop in the end, or can't be gone twice, or no memory can end it.
-    Ends,
+/// What one round says about the next.
+struct Proof<'a> {
+    head: u32,
+    from: &'a BTreeMap<u32, Vec<u32>>,
+    /// Whether the loop stores anything but frame slots.
+    stores: bool,
+    loose: Loose,
+    after: &'a BTreeMap<u32, State>,
+    made: &'a HashMap<Id, Made>,
+    /// What was shown before, and how much may still be looked at.
+    going: RefCell<BTreeSet<Id>>,
+    staying: RefCell<BTreeSet<Id>>,
+    left: std::cell::Cell<u32>,
+    /// By what a value moves (PLUS, MINUS).
+    amounts: RefCell<Vec<Vec<Cell>>>,
 }
 
-/// `mov` between general registers, memory and constants, not of a segment register.
-fn gpr_or_memory(i: &Instruction) -> Option<()> {
-    (i.op0_kind() == OpKind::Memory || i.op0_register().is_gpr()).then_some(())
-}
+/// The most steps for one test. What takes more isn't shown.
+const STEPS: u32 = 1 << 16;
 
-fn imm(i: &Instruction) -> u64 {
-    (0..i.op_count())
-        .filter(|&n| {
-            matches!(
-                i.op_kind(n),
-                OpKind::Immediate8
-                    | OpKind::Immediate16
-                    | OpKind::Immediate32
-                    | OpKind::Immediate64
-                    | OpKind::Immediate8to16
-                    | OpKind::Immediate8to32
-                    | OpKind::Immediate8to64
-                    | OpKind::Immediate32to64
-            )
+/// Where a value can lie against another: the same, above or below it.
+const SAME: u8 = 1;
+const UP: u8 = 2;
+const DOWN: u8 = 4;
+/// The same amount further each time, added or taken off, whichever way that is.
+const PLUS: u8 = 8;
+const MINUS: u8 = 16;
+/// Anywhere.
+const LOST: u8 = 32;
+
+/// The places `.1` on, `.2` of them, before block `.0`.
+type Place = (u32, usize, usize);
+
+/// What judge() hands on: the head, the ways round, the states, `stores` and `loose`.
+type Parts<'a> = (
+    u32,
+    &'a BTreeMap<u32, Vec<u32>>,
+    &'a BTreeMap<u32, State>,
+    bool,
+    Loose,
+);
+
+impl<'a> Proof<'a> {
+    fn new((head, from, after, stores, loose): Parts<'a>, made: &'a HashMap<Id, Made>) -> Self {
+        Proof {
+            head,
+            from,
+            stores,
+            loose,
+            after,
+            made,
+            going: RefCell::default(),
+            staying: RefCell::default(),
+            amounts: RefCell::default(),
+            left: std::cell::Cell::new(STEPS),
+        }
+    }
+
+    /// Whether a test shows that this thread leaves the loop by it in the end, if every round
+    /// comes to it.
+    fn ends(&self, test: &Test, equal: bool) -> bool {
+        match test {
+            Test::Compare(a, b, _) => {
+                let (a, b) = (self.narrow(a), self.narrow(b));
+                self.compares(&a, &b, equal) || self.scans(&a) || self.scans(&b)
+            }
+            Test::Answer(id) => self.decides(*id),
+        }
+    }
+
+    /// A count against what stays, or against one that comes the other way. `equal`: the loop is
+    /// left when they are equal.
+    fn compares(&self, a: &[Cell], b: &[Cell], equal: bool) -> bool {
+        match (self.moves(a), self.moves(b)) {
+            (Some(x), Some(y)) => matches!((x, y), (UP, DOWN) | (DOWN, UP)),
+            (Some(_), None) => self.reaches(a, b, equal),
+            (None, Some(_)) => self.reaches(b, a, equal),
+            (None, None) => false,
+        }
+    }
+
+    /// Whether count `a` gets to `b`: another thread may write any number there.
+    fn reaches(&self, a: &[Cell], b: &[Cell], equal: bool) -> bool {
+        self.stays(b) && (!self.shared(b) || equal && a.len() >= b.len() && self.by_one(a))
+    }
+
+    /// Whether another thread may write what `v` is made from.
+    fn shared(&self, v: &[Cell]) -> bool {
+        self.loose <= Loose::Nothing && v.iter().any(|c| c.id & LOAD != 0)
+    }
+
+    /// Whether `v` moves by one every round.
+    fn by_one(&self, v: &[Cell]) -> bool {
+        matches!(self.step(v), Some(1 | -1))
+    }
+
+    /// By how much `v` moves every round, if that is always the same.
+    fn step(&self, v: &[Cell]) -> Option<i64> {
+        let mut found = Vec::new();
+        self.roots(v, &mut BTreeSet::new(), &mut found);
+        found.into_iter().find_map(|root| {
+            let mut by: Vec<Option<i64>> = Vec::new();
+            for a in &self.from[&self.head] {
+                let to = &self.after[a].at[root.1..root.1 + root.2];
+                by.push(self.apart(to, root, &mut BTreeSet::new()));
+            }
+            by.dedup();
+            self.apart(v, root, &mut BTreeSet::new())?;
+            match by[..] {
+                [by] => by,
+                _ => None,
+            }
         })
-        .fold(0, |v, n| v << 8 ^ i.immediate(n))
-}
+    }
 
-/// The ways round from `head` along `edges`, each block at most once, and those of `inner` at
-/// most twice (then only the ways where one is). None if there are too many to look at.
-fn ways(head: u32, edges: &BTreeSet<Edge>, inner: &BTreeSet<u32>) -> Option<Vec<Vec<u32>>> {
-    let next = |b: u32| edges.range((b, 0)..=(b, u32::MAX)).map(|e| e.1);
-    let mut found: Vec<Vec<u32>> = Vec::new();
-    let mut length = 0;
-    let mut way = vec![head];
-    let mut todo: Vec<Vec<u32>> = vec![next(head).collect()];
-    let mut steps = 0;
-    while let Some(top) = todo.last_mut() {
-        let Some(b) = top.pop() else {
-            todo.pop();
-            way.pop();
-            continue;
-        };
-        steps += 1;
-        if steps > STEPS {
+    /// How far `v` is from what `root` held when the round began, if that is always the same.
+    fn apart(&self, v: &[Cell], root: Place, seen: &mut BTreeSet<Place>) -> Option<i64> {
+        if !self.on() {
             return None;
         }
-        if b == head {
-            let twice = way.iter().enumerate().any(|(n, b)| way[..n].contains(b));
-            if twice == !inner.is_empty() {
-                length += way.len();
-                if length > LENGTH {
-                    return None;
-                }
-                found.push(way.clone());
+        if let Some(at) = self.place(v) {
+            if at == root {
+                return Some(0);
             }
-            continue;
-        }
-        let been = way.iter().filter(|&&w| w == b).count();
-        if been < 1 + inner.contains(&b) as usize {
-            way.push(b);
-            todo.push(next(b).collect());
-        }
-    }
-    Some(found)
-}
-
-/// Everything `id` is made from, itself included, and whether an operation lies between.
-fn comes_from(made: &HashMap<Id, Vec<(Id, bool)>>, id: Id) -> HashMap<Id, bool> {
-    let mut seen = HashMap::new();
-    let mut todo = vec![(id, false)];
-    while let Some((id, by)) = todo.pop() {
-        match seen.get(&id) {
-            Some(&old) if old || !by => continue,
-            _ => {
-                seen.insert(id, by);
+            if at.0 == self.head || !seen.insert(at) {
+                return None;
             }
+            let mut by = self
+                .come(at)
+                .into_iter()
+                .map(|v| self.apart(&v, root, seen));
+            let first = by.next()??;
+            let same = by.all(|b| b == Some(first));
+            seen.remove(&at);
+            return same.then_some(first);
         }
-        for &(from, op) in made.get(&id).into_iter().flatten() {
-            todo.push((from, by || op));
+        let n = v.len();
+        let signed = |n: u64, size: usize| (n << (64 - 8 * size)) as i64 >> (64 - 8 * size);
+        match self.value(v)? {
+            Made::Sum(a, b, less) => {
+                let b = signed(constant(&b[..n.min(b.len())])?, n);
+                let a = self.apart(&a[..n.min(a.len())], root, seen)?;
+                Some(if *less { a - b } else { a + b })
+            }
+            Made::Lea(a, b, 1, d) if a.is_empty() != b.is_empty() => {
+                let a = if a.is_empty() { b } else { a };
+                Some(self.apart(&a[..n.min(a.len())], root, seen)? + *d as i64)
+            }
+            _ => None,
         }
     }
-    seen
-}
 
-/// Whether `id` is computed from itself, a round earlier.
-fn is_stepped(made: &HashMap<Id, Vec<(Id, bool)>>, id: Id) -> bool {
-    made.get(&id)
-        .into_iter()
-        .flatten()
-        .any(|&(from, op)| comes_from(made, from).get(&id).is_some_and(|&by| by || op))
-}
+    /// Whether `id` is made from a comparison that ends the loop, or from what a scan reads.
+    fn decides(&self, id: Id) -> bool {
+        self.goes(id, &mut BTreeSet::new())
+    }
 
-/// Whether tests that go by the same round's values can all hold.
-fn possible(ids: &mut Ids, tests: &[Test]) -> bool {
-    let mut answers: HashMap<Id, u64> = HashMap::new();
-    let mut pairs: HashMap<(Id, Id), u8> = HashMap::new();
-    // What each value is compared with: the constant, the size, and the ways that go.
-    let mut values: HashMap<(Id, usize), Vec<(u64, usize, u8)>> = HashMap::new();
-    for t in tests {
-        let (a, b, ways) = match &t.holds {
-            Holds::Answer(id, is) => {
-                if *answers.entry(*id).or_insert(*is) != *is {
-                    return false;
-                }
-                continue;
+    fn scans(&self, v: &[Cell]) -> bool {
+        self.any_goes(v, &mut BTreeSet::new())
+    }
+
+    fn any_goes(&self, v: &[Cell], seen: &mut BTreeSet<Id>) -> bool {
+        // Every byte that isn't read by the scan stays.
+        let mut any = false;
+        for c in v {
+            if self.goes(c.id, seen) {
+                any = true;
+            } else if !self.stays(&[*c]) {
+                return false;
             }
-            Holds::Compare(a, b, ways) => (a, b, *ways),
-        };
-        let turned = swap(ways);
-        let (a, b, ways) = match (constant(a), constant(b)) {
-            (Some(_), None) => (b, a, turned),
-            _ => (a, b, ways),
-        };
-        let size = a.len();
-        match (constant(a), constant(b)) {
-            (Some(a), Some(b)) => {
-                if order(a, b, size) & ways == 0 {
-                    return false;
-                }
+        }
+        any
+    }
+
+    fn goes(&self, id: Id, seen: &mut BTreeSet<Id>) -> bool {
+        if self.going.borrow().contains(&id) {
+            return true;
+        }
+        if id == 0 || !self.on() || !seen.insert(id) {
+            return false;
+        }
+        let goes = match self.made.get(&id) {
+            None => false,
+            Some(Made::Whole(v)) => self.any_goes(v, seen),
+            Some(Made::Load(base, index)) => {
+                self.travels(base, index)
+                    || self.any_goes(base, seen)
+                    || self.any_goes(index, seen)
+                    || self.loose == Loose::Lists && self.walks(base)
             }
-            (None, Some(k)) => {
-                // Bytes known to be zero at the top are left out, so that a byte and the same
-                // byte in a register's whole width are one value.
-                let low = size - a.iter().rev().take_while(|c| **c == known(0)).count();
-                let id = ids.whole(&a[..low]);
-                values.entry((id, low)).or_default().push((k, size, ways));
-            }
-            _ => {
-                let (x, y) = (ids.whole(a), ids.whole(b));
-                let (pair, ways) = if x <= y {
-                    ((x, y), ways)
-                } else {
-                    ((y, x), swap(ways))
+            Some(Made::Compare(a, b)) => {
+                let v = |id: Id| match self.made.get(&id) {
+                    Some(Made::Whole(v)) => self.narrow(v),
+                    _ => vec![Cell { id, part: 0 }],
                 };
-                let left = pairs
-                    .entry(pair)
-                    .or_insert(if x == y { EQUAL } else { ANY });
-                *left &= ways;
-                if *left == 0 {
-                    return false;
+                self.compares(&v(*a), &v(*b), false) || self.goes(*a, seen) || self.goes(*b, seen)
+            }
+            Some(Made::Sum(a, b, _)) => self.any_goes(a, seen) || self.any_goes(b, seen),
+            Some(Made::Lea(a, b, ..)) => self.any_goes(a, seen) || self.any_goes(b, seen),
+            Some(&Made::Sign(a)) => self.goes(a, seen),
+            // The others stay, or it could be the same for ever.
+            Some(Made::Op(from)) => {
+                let mut any = false;
+                for &f in from {
+                    if self.goes(f, seen) {
+                        any = true;
+                    } else if !self.still(f, &mut BTreeSet::new()) {
+                        any = false;
+                        break;
+                    }
                 }
+                any
+            }
+            Some(&Made::Meet(b, p)) => {
+                let from: Vec<Id> = self.comes(b, p);
+                !from.is_empty() && from.iter().all(|&f| self.goes(f, seen))
+            }
+        };
+        seen.remove(&id);
+        if goes {
+            self.going.borrow_mut().insert(id);
+        }
+        goes
+    }
+
+    /// Whether an address goes through memory in one direction. (Not by a count of one byte or
+    /// two, which comes round.)
+    fn travels(&self, base: &[Cell], index: &[Cell]) -> bool {
+        let (base, index) = (self.narrow(base), self.narrow(index));
+        let by = |v: &[Cell]| (v.len() >= 4).then(|| self.moves(v)).flatten();
+        match (by(&base), by(&index)) {
+            (Some(a), Some(b)) => a == b && matches!(a, UP | DOWN),
+            (Some(_), None) => self.stays(&index),
+            (None, Some(_)) => self.stays(&base),
+            (None, None) => false,
+        }
+    }
+
+    /// Whether address `v` goes on through what is read at it: a list.
+    fn walks(&self, v: &[Cell]) -> bool {
+        // The place before the head that `v` is read through, and by how many loads.
+        let behind = |v: &[Cell]| -> Option<(Place, bool)> {
+            let mut loads = false;
+            let mut v = v.to_vec();
+            for _ in 0..16 {
+                if let Some(at) = self.place(&v) {
+                    if at.0 == self.head {
+                        return Some((at, loads));
+                    }
+                    v = self.come(at).into_iter().next()?;
+                    continue;
+                }
+                match self.made.get(&v.first()?.id)? {
+                    Made::Load(base, _) => {
+                        loads = true;
+                        v = base.clone();
+                    }
+                    Made::Sum(a, b, _) if constant(b).is_some() => v = a.clone(),
+                    Made::Lea(a, _, ..) => v = a.clone(),
+                    _ => return None,
+                }
+            }
+            None
+        };
+        let Some((root, _)) = behind(v) else {
+            return false;
+        };
+        self.from[&self.head]
+            .iter()
+            .all(|a| behind(&self.after[a].at[root.1..root.1 + root.2]) == Some((root, true)))
+    }
+
+    /// Whether an access at this address moves by the same constant every round, one that can't
+    /// step over what is never there (the first 64 KB).
+    fn runs(&self, (base, index, scale): &Address) -> bool {
+        let by = |v: &[Cell]| {
+            let v = self.narrow(v);
+            if self.stays(&v) && !self.shared(&v) {
+                return Some(0);
+            }
+            (v.len() >= 4).then(|| self.step(&v)).flatten()
+        };
+        let sum = by(base).zip(by(index)).map(|(a, b)| a + b * scale);
+        sum.is_some_and(|n| n != 0 && n.unsigned_abs() < 1 << 16)
+    }
+
+    /// What place `p` before block `b` holds on the ways that come to it.
+    fn comes(&self, b: u32, p: usize) -> Vec<Id> {
+        let from = self.from.get(&b).into_iter().flatten();
+        from.filter_map(|a| self.after.get(a))
+            .map(|s| match s.at.get(p) {
+                Some(c) => c.id,
+                None => match &s.flags {
+                    Flags::Result(_, id) | Flags::Other(id) => *id,
+                    // Not worth a proof.
+                    Flags::Cmp(..) => LOAD,
+                },
+            })
+            .collect()
+    }
+
+    /// `v` without what widens a smaller value: zeros or its sign.
+    fn narrow(&self, v: &[Cell]) -> Vec<Cell> {
+        if constant(v).is_some() {
+            return v.to_vec();
+        }
+        let wide =
+            |c: &&Cell| **c == known(0) || matches!(self.made.get(&c.id), Some(Made::Sign(_)));
+        let top = v.iter().rev().take_while(wide).count();
+        v[..v.len() - top].to_vec()
+    }
+
+    /// Whether there is enough left to look further; without, nothing is shown.
+    fn on(&self) -> bool {
+        self.left.set(self.left.get().saturating_sub(1));
+        self.left.get() > 0
+    }
+
+    /// The place `v` was handed on from, if all of it was.
+    fn place(&self, v: &[Cell]) -> Option<Place> {
+        let mut at = None;
+        for (k, c) in v.iter().enumerate() {
+            let Some(&Made::Meet(b, p)) = self.made.get(&c.id) else {
+                return None;
+            };
+            let (b0, p0) = *at.get_or_insert((b, p));
+            if (b, p) != (b0, p0 + k) {
+                return None;
+            }
+        }
+        at.map(|(b, p)| (b, p, v.len()))
+    }
+
+    /// The direction `v` moves in every round, if there is one.
+    fn moves(&self, v: &[Cell]) -> Option<u8> {
+        let mut found = Vec::new();
+        self.roots(v, &mut BTreeSet::new(), &mut found);
+        found.into_iter().find_map(|root| {
+            self.amounts.borrow_mut().clear();
+            let mut by = 0;
+            for a in &self.from[&self.head] {
+                let to = &self.after.get(a)?.at[root.1..root.1 + root.2];
+                by |= match self.against(to, root, true).0 {
+                    0 => LOST,
+                    by => by,
+                };
+            }
+            if by & (PLUS | MINUS) != 0 && self.amounts.borrow().len() != 1 {
+                return None;
+            }
+            // What an inner loop does to `v` before it is looked at must not undo it.
+            let (at, inner) = self.against(v, root, false);
+            let shown = at & LOST == 0 && inner & !(SAME | by) == 0;
+            (shown && matches!(by, UP | DOWN | PLUS | MINUS)).then_some(by)
+        })
+    }
+
+    /// The places before the head that `v` is counted on from.
+    fn roots(&self, v: &[Cell], seen: &mut BTreeSet<Place>, found: &mut Vec<Place>) {
+        // Both halves of a sum may be the same value: `add eax,eax` n times has 2^n ways back.
+        if !self.on() {
+            return;
+        }
+        if let Some(at) = self.place(v) {
+            if at.0 == self.head {
+                found.push(at);
+            } else if seen.insert(at) {
+                for from in self.come(at) {
+                    self.roots(&from, seen, found);
+                }
+            }
+            return;
+        }
+        match self.value(v) {
+            Some(Made::Sum(a, b, _)) | Some(Made::Lea(a, b, ..)) => {
+                self.roots(&self.narrow(&a[..a.len().min(v.len())]), seen, found);
+                self.roots(&self.narrow(&b[..b.len().min(v.len())]), seen, found);
+            }
+            _ => {}
+        }
+    }
+
+    /// What `at` holds on the ways that come to it.
+    fn come(&self, at: Place) -> Vec<Vec<Cell>> {
+        let from = self.from.get(&at.0).into_iter().flatten();
+        from.filter_map(|a| self.after.get(a))
+            .map(|s| s.at[at.1..at.1 + at.2].to_vec())
+            .collect()
+    }
+
+    /// What `v` is made from, if it is the low bytes of one value.
+    fn value(&self, v: &[Cell]) -> Option<&Made> {
+        let id = v.first()?.id;
+        let whole = v.iter().enumerate();
+        let whole = whole.map(|(k, c)| c.id == id && c.part == k as u8);
+        whole
+            .fold(id != 0, |a, b| a && b)
+            .then(|| self.made.get(&id))?
+    }
+
+    /// Where `v` lies against what `root` held when the round began. A multiple of it is only an
+    /// address or a number to compare with (not `whole`): doubled every round, it moves nowhere.
+    /// Then where inner loops move it.
+    fn against(&self, v: &[Cell], root: Place, whole: bool) -> (u8, u8) {
+        // What an inner loop does is found out by going round it: the places on its way start
+        // from nothing.
+        let mut known: BTreeMap<Place, u8> = BTreeMap::new();
+        loop {
+            let was = known.clone();
+            let by = self.lies(v, (root, whole), &mut known, &mut BTreeSet::new());
+            if known == was {
+                return (by, known.values().fold(0, |a, b| a | b));
             }
         }
     }
-    // The ways are ranges with their ends at the constants: if any value goes, one of these does.
-    values.iter().all(|(&(_, low), with)| {
-        let max = u64::MAX >> (64 - 8 * low);
-        let mut tries = vec![0, max];
-        for &(k, size, _) in with {
-            let half = 1u64 << (8 * size - 1);
-            tries.extend([k, k.wrapping_add(1), k.wrapping_sub(1), half, half - 1]);
-        }
-        tries
-            .iter()
-            .any(|&v| v <= max && with.iter().all(|&(k, size, w)| order(v, k, size) & w != 0))
-    })
-}
 
-/// How two numbers of `size` bytes compare.
-fn order(a: u64, b: u64, size: usize) -> u8 {
-    let up = 64 - 8 * size as u32;
-    let (sa, sb) = ((a << up) as i64, (b << up) as i64);
-    match (a.cmp(&b), sa < sb) {
-        (std::cmp::Ordering::Equal, _) => EQUAL,
-        (std::cmp::Ordering::Less, true) => BELOW_LESS,
-        (std::cmp::Ordering::Less, false) => BELOW_GREATER,
-        (_, true) => ABOVE_LESS,
-        (_, false) => ABOVE_GREATER,
+    fn lies(
+        &self,
+        v: &[Cell],
+        (root, whole): (Place, bool),
+        known: &mut BTreeMap<Place, u8>,
+        seen: &mut BTreeSet<Place>,
+    ) -> u8 {
+        if !self.on() {
+            return LOST;
+        }
+        if let Some(at) = self.place(v) {
+            if at == root {
+                return SAME;
+            }
+            if at.0 == self.head {
+                return LOST;
+            }
+            if seen.insert(at) {
+                let mut by = 0;
+                for from in self.come(at) {
+                    by |= self.lies(&from, (root, whole), known, seen);
+                }
+                *known.entry(at).or_default() |= by;
+            }
+            return known.get(&at).copied().unwrap_or(0);
+        }
+        let low = |v: &[Cell], n: usize| v[..v.len().min(n)].to_vec();
+        let (from, by) = match self.value(v) {
+            Some(Made::Sum(a, b, less)) => {
+                let (a, b) = (low(a, v.len()), low(b, v.len()));
+                let by_what = |b: &Vec<Cell>| {
+                    let mut all = self.amounts.borrow_mut();
+                    if !all.contains(b) {
+                        all.push(b.clone());
+                    }
+                    PLUS
+                };
+                let turn = |by: u8| match by {
+                    UP if *less => DOWN,
+                    DOWN if *less => UP,
+                    PLUS if *less => MINUS,
+                    by => by,
+                };
+                match (constant(&a), constant(&b)) {
+                    (_, Some(n)) => (a, turn(sign(n, b.len()))),
+                    (Some(n), _) if !less => (b, sign(n, a.len())),
+                    _ if self.stays(&b) && !self.shared(&b) => {
+                        let by = turn(by_what(&b));
+                        (a, by)
+                    }
+                    _ if !less && self.stays(&a) && !self.shared(&a) => {
+                        let by = by_what(&a);
+                        (b, by)
+                    }
+                    _ => return LOST,
+                }
+            }
+            Some(&Made::Lea(ref a, ref b, scale @ 1.., d)) => {
+                let (a, b) = (low(a, v.len()), low(b, v.len()));
+                let (one, two) = match () {
+                    _ if !a.is_empty() && self.stays(&b) => (a, b),
+                    _ if whole && scale > 1 => return LOST,
+                    _ if a.is_empty() || self.stays(&a) => (b, a),
+                    _ => return LOST,
+                };
+                let by = match (two.is_empty(), d) {
+                    (true, 0) => SAME,
+                    (true, d) if d < 0 => DOWN,
+                    (true, _) => UP,
+                    _ if whole || self.shared(&two) => return LOST,
+                    _ => PLUS,
+                };
+                (one, by)
+            }
+            _ => return LOST,
+        };
+        let from = self.lies(&from, (root, whole), known, seen);
+        match (from & !SAME, by) {
+            _ if from == 0 => 0,
+            _ if from & LOST != 0 => LOST,
+            (_, SAME) => from,
+            (past, by) if past & !by != 0 => match whole {
+                true => LOST,
+                false => past | by,
+            },
+            (_, by) => by,
+        }
+    }
+
+    /// Whether `v` stays as it is while memory does.
+    fn stays(&self, v: &[Cell]) -> bool {
+        v.iter().all(|c| self.still(c.id, &mut BTreeSet::new()))
+    }
+
+    fn still(&self, id: Id, seen: &mut BTreeSet<Id>) -> bool {
+        if id == 0 || self.staying.borrow().contains(&id) {
+            return true;
+        }
+        if !self.on() || !seen.insert(id) {
+            return false;
+        }
+        let still = match self.made.get(&id) {
+            None => false,
+            Some(Made::Meet(..)) => {
+                // Only handed on, or something else that stays.
+                let (mut been, mut todo) = (BTreeSet::from([id]), vec![id]);
+                let mut all = true;
+                while let Some(m) = todo.pop() {
+                    match self.made.get(&m) {
+                        Some(&Made::Meet(b, p)) => {
+                            let from = self.comes(b, p).into_iter();
+                            todo.extend(from.filter(|&f| been.insert(f)));
+                        }
+                        _ => all &= self.still(m, seen),
+                    }
+                }
+                all
+            }
+            Some(Made::Whole(v)) => v.iter().all(|c| self.still(c.id, seen)),
+            // The loop may store there.
+            Some(Made::Load(..))
+                if self.stores && id & LOAD != 0 && self.loose <= Loose::Nothing =>
+            {
+                false
+            }
+            Some(Made::Load(a, b)) | Some(Made::Sum(a, b, _)) | Some(Made::Lea(a, b, ..)) => {
+                a.iter().chain(b).all(|c| self.still(c.id, seen))
+            }
+            Some(&Made::Compare(a, b)) => self.still(a, seen) && self.still(b, seen),
+            Some(&Made::Sign(a)) => self.still(a, seen),
+            Some(Made::Op(from)) => from.iter().all(|&f| self.still(f, seen)),
+        };
+        seen.remove(&id);
+        if still {
+            self.staying.borrow_mut().insert(id);
+        }
+        still
     }
 }
 
-/// The same ways with the two numbers swapped.
-fn swap(ways: u8) -> u8 {
-    let has = |w: u8, to: u8| if ways & w != 0 { to } else { 0 };
-    ways & EQUAL
-        | has(BELOW_LESS, ABOVE_GREATER)
-        | has(ABOVE_GREATER, BELOW_LESS)
-        | has(BELOW_GREATER, ABOVE_LESS)
-        | has(ABOVE_LESS, BELOW_GREATER)
+/// The direction of a constant of `size` bytes.
+fn sign(n: u64, size: usize) -> u8 {
+    if n >> (8 * size - 1) & 1 != 0 {
+        DOWN
+    } else {
+        UP
+    }
 }

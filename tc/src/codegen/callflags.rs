@@ -1,11 +1,14 @@
 //! Flags across calls (deusex-web ticket 3023). A compiled function's flags are values of its
 //! own: nothing passes them to its caller, as nothing would natively pay for it. Two things
-//! are checked here, on the facts of the whole module (jit facts.rs):
+//! are found here:
 //!
-//! - **Marks.** A function whose direct caller reads the arithmetic flags after the call leaves
-//!   them in the CPU state at its `ret`, and so does a function whose flags such a one passes
-//!   on. So does a function that writes the direction flag, whoever reads it. No other function
-//!   stores flags when it returns.
+//! - **Marks**, by func::flag_modes, the analysis the lowering goes by (one answer, so a call
+//!   hands flags exactly to who reads them). A function whose direct caller reads the
+//!   arithmetic flags after the call leaves them in the CPU state at its `ret`, and so does a
+//!   function whose flags such a one passes on, and a chunk of a split function. So does a
+//!   function that writes the direction flag, whoever reads it. No other function stores flags
+//!   when it returns. A function reads the flags it is entered with where flag_modes finds them
+//!   live at its entry.
 //! - **The scan.** After a call through a pointer or into Windows the flags are undefined: no
 //!   compiler's code reads them there. A program that does fails its build with the address,
 //!   and doesn't run on a flag nobody set. So does one that reads the flags of a function that
@@ -13,15 +16,12 @@
 //!   Reads in a function that stayed in Rust mode aren't looked at: Rust mode drops the flags
 //!   at every call, as it always did.
 //!
-//! The facts take what they can't follow (a jump to an unknown address, another chunk of a
-//! split function) as a read. That is right for a mark, which costs a store, and wrong for
-//! refusing a program, so the scan goes by the instructions that read flags (`Reads`). An
+//! The scan goes by the instructions that read flags (`Reads`), on the whole module. An
 //! instruction that writes flags counts as writing them whatever its count is: a read behind
 //! `shl edx, cl` or `repe cmpsb` isn't found, where a count of 0 leaves the flags alone.
 //!
 //! An instruction left to an interpreter step (tcir_steps.rs) reads and writes the flags word in
-//! the CPU state, and the facts take its way out for a trap whose context nobody looks at:
-//! `with_steps` adds the marks it needs.
+//! the CPU state as the instruction does natively, which is what flag_modes goes by.
 //!
 //! Not for DOS programs, whose code is often written by hand: they keep every flag.
 
@@ -41,8 +41,19 @@ pub(super) struct Marks {
     pub returned: BTreeSet<u32>,
     /// They read the arithmetic flags they are entered with, or hand them on.
     pub read: BTreeSet<u32>,
+    /// They have an instruction that writes the direction flag.
+    pub direction: BTreeSet<u32>,
     pub bodies: crate::llvm::BodyFacts,
+    /// What each hands over of the vector registers at its calls and ways out.
+    pub words: BTreeMap<u32, facts::words::Words>,
 }
+
+/// func::flag_modes' sets: the functions a direct call hands the flags (`entry`), and those whose
+/// callers read the flags after the call (`ret`).
+pub(super) type CallReads = (
+    std::collections::HashSet<u32>,
+    std::collections::HashSet<u32>,
+);
 
 /// The marks of a module, or what the scan found.
 pub(super) fn marks(
@@ -52,6 +63,7 @@ pub(super) fn marks(
     image: &[u8],
     exports: &[u32],
     slots: &HashMap<u32, u32>,
+    flags: Option<&CallReads>,
 ) -> Result<Marks, String> {
     let told = Told::new(ir, part, blocks, image, exports, slots);
     // The context a divide error's handler gets is no reader: natively it holds the callee's
@@ -80,13 +92,36 @@ pub(super) fn marks(
         let lines: Vec<String> = undefined.into_iter().map(|(_, what)| what).collect();
         return Err(lines.join("\n"));
     }
-    let need = needed(&facts, part);
-    let marked = need.need.iter().filter(|(_, n)| n.0 & facts::ARITH != 0);
-    let mut returned: BTreeSet<u32> = marked.map(|(&pc, _)| pc).collect();
-    let direction = direction_writers(part, blocks);
-    returned.extend(direction.iter().filter(|pc| lowered(pc)));
-    let read = |pc: &u32| facts.flags_in(&need, *pc) & facts::ARITH != 0;
-    let read = facts.funcs.keys().copied().filter(read).collect();
+    // Who reads the flags at entry and who returns them is func::flag_modes' answer, the one
+    // the lowering went by (front::Formed::with_call_reads): its callers handed the flags to
+    // a reader, and read them after the call of a returner. A chunk of a split function
+    // stores them at its returns too: one leaves for a sibling through a jump with no known
+    // target as a return (front.rs), and the sibling may read them. A chunk counts as reading
+    // the flags it is entered with, as llvm.rs has it. None: every function reads and returns
+    // them.
+    let (read, mut returned): (BTreeSet<u32>, BTreeSet<u32>) = match flags {
+        Some((entry, ret)) => {
+            let chunk = |pc: &u32| part.split.contains_key(pc);
+            let read = facts
+                .funcs
+                .keys()
+                .copied()
+                .filter(|pc| entry.contains(pc) || chunk(pc));
+            let returned = facts
+                .funcs
+                .keys()
+                .copied()
+                .filter(|pc| ret.contains(pc) || chunk(pc));
+            (read.collect(), returned.collect())
+        }
+        None => (
+            facts.funcs.keys().copied().collect(),
+            facts.funcs.keys().copied().collect(),
+        ),
+    };
+    let mut direction = direction_writers(part, blocks);
+    direction.retain(lowered);
+    returned.extend(&direction);
     // Reuse the module analysis. Only a known frame can take an exceptional
     // continuation locally. Everything else unwinds to the trampoline.
     let mut bodies = crate::llvm::BodyFacts::default();
@@ -127,21 +162,12 @@ pub(super) fn marks(
     Ok(Marks {
         returned,
         read,
+        direction,
         bodies,
+        words: (told.lanes(ir, &facts).into_iter())
+            .map(|(pc, f)| (pc, f.words))
+            .collect(),
     })
-}
-
-/// Which arithmetic flags of a function a direct caller reads, or may.
-fn needed(facts: &Facts, part: &Partition) -> facts::ReturnFlags {
-    // Code outside the regions reads nothing: Rust mode's functions drop the flags at every
-    // call, and other images' code comes in through a pointer.
-    let callers = facts::Callers {
-        open: &|_| false,
-        direct: &BTreeSet::new(),
-        indirect: 0,
-        whole: &|pc| part.split.get(&pc).copied(),
-    };
-    facts::return_flags(facts, &callers)
 }
 
 /// The arithmetic flags, as iced names them (tc has no AF).
@@ -372,108 +398,6 @@ fn names(bits: u32) -> String {
 }
 
 /// The functions with an instruction that writes the direction flag.
-/// Every function `marks` stores the arithmetic flags at the returns of (less those that only
-/// write the direction flag) is one whose callers func::flag_modes found reading them after the
-/// call (`ret`), and every function marked as reading the flags it is entered with is one
-/// flag_modes found reading them at its entry (`entry`): the calls to it handed it the flags
-/// (front::Formed::need).
-pub(super) fn check_returners(
-    marks: &Marks,
-    entry: &std::collections::HashSet<u32>,
-    ret: &std::collections::HashSet<u32>,
-    part: &Partition,
-    blocks: &HashMap<u32, Block>,
-) -> Result<(), String> {
-    let direction = direction_writers(part, blocks);
-    let owner = |pc: u32| part.split.get(&pc).copied().unwrap_or(pc);
-    let has =
-        |set: &std::collections::HashSet<u32>, m: u32| set.contains(&m) || set.contains(&owner(m));
-    let returned = marks
-        .returned
-        .iter()
-        .filter(|&&m| !has(ret, m) && !direction.contains(&m));
-    let returned = returned.map(|m| {
-        format!("tc IR: {m:#x} returns flags its callers read, but its calls don't hand them")
-    });
-    let read = marks.read.iter().filter(|&&m| !has(entry, m));
-    let read = read.map(|m| {
-        format!("tc IR: {m:#x} reads the flags it is entered with, but its calls don't hand them")
-    });
-    let missed: Vec<String> = returned.chain(read).collect();
-    if missed.is_empty() {
-        Ok(())
-    } else {
-        Err(missed.join("\n"))
-    }
-}
-
-/// The marks the interpreter steps of `ir` need besides those of the facts: a step reads the
-/// flags as the CPU state has them. A stepped function whose flags at its entry are read
-/// (func::flag_modes' `entry`) is handed them, and through its callers, where they hand on
-/// their own; a function whose flags are read after its call (`ret`) stores them if a stepped
-/// function calls it, or one that calls such a reader, and so does one whose flags that one
-/// returns.
-pub(super) fn with_steps(
-    marks: &mut Marks,
-    ir: &Ir,
-    entry: &std::collections::HashSet<u32>,
-    ret: &std::collections::HashSet<u32>,
-    part: &Partition,
-    blocks: &HashMap<u32, Block>,
-) {
-    let stepped: BTreeSet<u32> = ir.steps.iter().map(|s| s.func).collect();
-    if stepped.is_empty() {
-        return;
-    }
-    let lowered: BTreeSet<u32> = ir.regions.iter().map(|r| r.pc).collect();
-    let has = |set: &std::collections::HashSet<u32>, f: u32| {
-        set.contains(&f) || part.split.get(&f).is_some_and(|w| set.contains(w))
-    };
-    // The direct calls and jumps between functions.
-    let mut goes: Vec<(u32, u32)> = Vec::new();
-    for f in &part.funcs {
-        for code in (f.blocks.iter()).filter_map(|b| blocks.get(b).and_then(func::instrs)) {
-            if code.is_empty() {
-                continue;
-            }
-            let calls = code.iter().filter_map(|i| {
-                match func::resolve_call(blocks, func::near_target(&i.iced)?) {
-                    CallTarget::Code(t) => Some(t),
-                    CallTarget::Builtin(_) => None,
-                }
-            });
-            let jumps = func::edges(code, &part.jump_targets).0.into_iter();
-            let out = calls.chain(jumps.filter(|t| !f.blocks.contains(t)));
-            goes.extend(out.filter_map(|t| Some((f.entry, *part.owner.get(&t)?))));
-        }
-    }
-    let grow = |from: BTreeSet<u32>, next: &dyn Fn(u32) -> Vec<u32>| {
-        let mut all = from.clone();
-        let mut work: Vec<u32> = from.into_iter().collect();
-        while let Some(f) = work.pop() {
-            work.extend(next(f).into_iter().filter(|&g| all.insert(g)));
-        }
-        all
-    };
-    let callers = |t: u32| -> Vec<u32> {
-        let to = goes.iter().filter(|g| g.1 == t && has(entry, g.0));
-        to.map(|g| g.0).collect()
-    };
-    let callees = |f: u32| -> Vec<u32> {
-        let from = goes.iter().filter(|g| g.0 == f && has(ret, g.1));
-        from.map(|g| g.1).collect()
-    };
-    let readers = stepped.iter().copied().filter(|&f| has(entry, f)).collect();
-    let readers = grow(readers, &callers);
-    let before = goes.iter().filter(|g| readers.contains(&g.1)).map(|g| g.0);
-    let first = stepped.iter().copied().chain(before);
-    let first = first.flat_map(callees).collect();
-    marks.read.extend(readers.intersection(&lowered));
-    marks
-        .returned
-        .extend(grow(first, &callees).intersection(&lowered));
-}
-
 fn direction_writers(part: &Partition, blocks: &HashMap<u32, Block>) -> BTreeSet<u32> {
     let writes = |b: &u32| {
         let code = blocks.get(b).and_then(func::instrs).unwrap_or(&[]);

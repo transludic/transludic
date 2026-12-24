@@ -25,7 +25,7 @@ use crate::ir::*;
 #[path = "llvm_indirect.rs"]
 mod indirect;
 pub use body::BodyFacts;
-pub use indirect::{Callbacks, Foreign, Indirect};
+pub use indirect::{Callbacks, Indirect};
 
 #[path = "llvm_abi.rs"]
 mod abi;
@@ -276,13 +276,14 @@ pub enum Addresses {
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
-    dispatch: Option<u32>,
-    foreign_entry: bool,
     /// The function whose entry switch lists its kept entries only.
     narrow: Option<&'a entries::Narrow<'a>>,
     caller: Option<&'a Region>,
     sites: Option<&'a indirect::Sites<'a>>,
     profiled: Option<&'a HashMap<u32, String>>,
+    /// In the body form: the targets predicted at each call through a pointer
+    /// (`Indirect::predictions`), by call instruction.
+    predicted: Option<&'a HashMap<u32, Vec<u32>>>,
     /// Shared between the caller and promoted bodies so signatures agree.
     reusable: &'a [u32],
     signatures: Option<&'a HashMap<u32, abi::Signature>>,
@@ -298,6 +299,10 @@ struct Links<'a> {
     row: Option<&'static crate::calls::Row>,
     /// The functions that read the flags they are entered with; None: every one may.
     reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    /// `Indirect::words`.
+    words: Option<&'a std::collections::BTreeMap<u32, crate::facts::words::Words>>,
+    /// The module's function has an instruction that writes the direction flag.
+    writes_direction: bool,
     /// The body for the middle takes the function's start too.
     mid_start: bool,
     facts: Option<&'a BodyFacts>,
@@ -400,6 +405,8 @@ struct Lx<'a> {
     /// Possible targets for a checked indirect call at this block's end.
     indirect: &'a [&'a Region],
     profiled: Option<&'a HashMap<u32, String>>,
+    /// `Links::predicted`.
+    predicted: Option<&'a HashMap<u32, Vec<u32>>>,
     /// Nested calls from promoted callbacks use their ordinary shims.
     callback_body: bool,
     values: Option<abi::Signature>,
@@ -415,6 +422,7 @@ struct Lx<'a> {
     /// As in `Links`.
     row: Option<&'static crate::calls::Row>,
     reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    writes_direction: bool,
     flag_returns: Option<&'a std::collections::BTreeSet<u32>>,
     /// This is the body for the middle: %esp isn't what it was at the function's start.
     mid: bool,
@@ -1466,7 +1474,7 @@ impl Lx<'_> {
             let pc = self.val(x.pc);
             let tag = self.fresh("vo");
             self.spill_fpu(&tag);
-            self.vec_out();
+            self.vec_leave();
             if x.kind == EXIT_TRAP {
                 // The interpreter's step in place (runtime tcir_trap): its report and panic,
                 // or the exit to take after the instruction it ran.
@@ -2478,7 +2486,7 @@ impl Lx<'_> {
                     // A notice an fldcw before it owes goes first, as before a call.
                     let tag = &me[1..];
                     self.spill_fpu(&format!("{tag}do"));
-                    self.vec_out();
+                    self.vec_leave();
                     // Mark only the exceptional call site cold. This keeps
                     // the common declaration and its cache keys unchanged.
                     let (at, next) = (*at as i32, *next as i32);
@@ -2562,7 +2570,9 @@ impl Lx<'_> {
                     // host's string instruction copies element by element as the guest's
                     // does, overlap included). Only esi, edi and ecx change, and they are
                     // what comes back from the state after it (Fe::rep_bulk).
-                    let join = self.native_sse && (!*movs || *seg == 3);
+                    // Not in a DOS program: its es and ds have a selector's base, and a copy
+                    // into the frame buffer is counted (the runtime's dos::copied).
+                    let join = self.native_sse && !self.r.dos && (!*movs || *seg == 3);
                     let (host, call, done) =
                         (self.fresh("reph"), self.fresh("repc"), self.fresh("repd"));
                     if join {
@@ -2855,9 +2865,7 @@ impl Lx<'_> {
             self.store_state(param_off(6), &format!("{me}sp"));
         }
         self.spill_fpu(&me[1..]);
-        if !kept {
-            self.vec_out();
-        }
+        self.vec_out();
         let t = self.val(c.exit.pc);
         let mut direct_values = None;
         if let Some(sig) = fast {
@@ -2897,19 +2905,7 @@ impl Lx<'_> {
                 }
                 None => None,
             };
-            let foreign =
-                target.is_none() && direct.as_ref().is_some_and(|s| s.starts_with("tcipa_"));
             let callee = match direct {
-                Some(sym) if foreign => {
-                    // A separately translated DLL can lack this hint, or
-                    // the predicted address may be cold or not code. Its
-                    // checked Rust entry overrides this weak fallback.
-                    // The two definitions intentionally differ (no ODR).
-                    self.declare(format!(
-                        "define weak i32 @{sym}(ptr %st, ptr %mem, i32 %pc, i64 %next) {{\n  %r = tail call i32 @tcir_dispatch(ptr %st, i32 %pc)\n  ret i32 %r\n}}"
-                    ));
-                    sym
-                }
                 Some(sym) => {
                     self.declare(format!("declare i32 @{sym}(ptr, i32)"));
                     sym
@@ -2931,16 +2927,6 @@ impl Lx<'_> {
                 let _ = writeln!(
                     self.body,
                     "  {me}r = call i32 @tcir_call_skipped(ptr %st, i32 {t}, i32 %skip, ptr @{callee})"
-                );
-            } else if foreign {
-                let expected = if c.flags_dead {
-                    i64::from(c.exit.next)
-                } else {
-                    -1
-                };
-                let _ = writeln!(
-                    self.body,
-                    "  {me}r = call i32 @{callee}(ptr %st, ptr %mem, i32 {t}, i64 {expected})"
                 );
             } else {
                 let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
@@ -2969,9 +2955,7 @@ impl Lx<'_> {
         if let Some(args) = &forwarded {
             self.flush_call(c, fast, inline, args);
         }
-        if kept {
-            self.vec_out();
-        }
+        self.vec_leave();
         if let Some(plan) = self.self_loop {
             plan.leaf_redirect(self, me);
         }
@@ -3634,8 +3618,6 @@ pub fn module_tc_linked(
         .map(|s| indirect::reusable(r, s, &regions[1..]))
         .unwrap_or_default();
     let links = Links {
-        dispatch: plan.dispatch_entry(r.pc).then_some(r.pc),
-        foreign_entry: plan.foreign_entry(r.pc),
         narrow: None,
         depths: plan.depths,
         reusable: &reusable,
@@ -3696,6 +3678,7 @@ pub fn module_tc_linked(
     // rep movs and rep stos: the host's own (Op::RepStr's lowering).
     let reps = regions
         .iter()
+        .filter(|r| !r.dos)
         .flat_map(|r| &r.blocks)
         .flat_map(|b| &b.ops)
         .any(|op| matches!(op, Op::RepStr { .. }));
@@ -3786,13 +3769,17 @@ pub fn module_tc_body(
     let mut inlined = leaf::select(r, by_pc, resolve);
     inlined.retain(|l| leaf::inline_return(l));
     inlined.insert(0, r);
+    let predicted = plan.predictions(r);
     let links = Links {
         row: Some(row),
+        predicted: Some(&predicted),
         depths: plan.depths,
         caller: Some(r),
         by_pc: Some(by_pc),
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
+        words: plan.words.as_ref(),
+        writes_direction: plan.direction.contains(&r.pc),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
         wasm: plan.wasm,
@@ -3889,13 +3876,6 @@ fn module_tc_inner(
             leaves,
             links,
         );
-    }
-    if let Some(pc) = links.dispatch {
-        indirect::emit_dispatch_entry(&mut s, pc, links.foreign_entry);
-        let finish = "declare i32 @tcir_finish(ptr, i32, i64) cold".to_string();
-        if !decls.contains(&finish) {
-            decls.push(finish);
-        }
     }
     for d in decls {
         let _ = writeln!(s, "{d}");
@@ -4038,7 +4018,7 @@ fn module_tc_inner(
         s += "@tcir_seg_bases = external hidden global [8192 x i32]\n";
     }
     let limit = s.contains("@tcir_max_depth");
-    if limit || links.dispatch.is_some() || (links.row.is_some() && s.contains("!tbaa !9")) {
+    if limit || (links.row.is_some() && s.contains("!tbaa !9")) {
         if limit {
             // The runtime and the generated objects are linked into the
             // same image. Bind the atomic without an indirect pointer.
@@ -4629,8 +4609,7 @@ fn emit_with<'a>(
     let guarded_return = (links
         .dead_returns
         .is_some_and(|targets| targets.contains(&r.pc))
-        || links.carry_returns.contains(&r.pc)
-        || (links.foreign_entry && links.dispatch == Some(r.pc)))
+        || links.carry_returns.contains(&r.pc))
         && !matches!(mode, EntryMode::OtherEntry);
     let callback_body = sites.is_some_and(|m| m.values().flatten().any(|b| b.pc == r.pc));
     // Keep large callback copies out of the cold resume dispatcher.
@@ -4720,7 +4699,6 @@ fn emit_with<'a>(
         && values.is_none()
         && matches!(mode, EntryMode::Normal | EntryMode::Primary(_))
         && !guarded_return
-        && links.dispatch != Some(r.pc)
         && !leaves.iter().any(|l| l.pc == r.pc);
     let borrowed_check =
         links.reusable.contains(&r.pc) && (guarded_regs || callback_body && !leaf::eligible(r));
@@ -5131,7 +5109,8 @@ fn emit_with<'a>(
                     }
                 }
         };
-        vec_state::Flow::new(r, r.blocks.iter().enumerate().map(kept).collect())
+        let words = links.words.and_then(|w| w.get(&r.pc));
+        vec_state::Flow::new(r, r.blocks.iter().enumerate().map(kept).collect(), words)
     });
     if let Some(flow) = &flow {
         for (i, &(at, to)) in entered.iter().enumerate().rev() {
@@ -5217,6 +5196,7 @@ fn emit_with<'a>(
                 || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
             row: links.row,
             reads_flags: links.reads_flags,
+            writes_direction: links.writes_direction,
             flag_returns: links.returns_flags,
             mid: matches!(mode, EntryMode::OtherEntry),
             facts: links.facts,
@@ -5229,6 +5209,7 @@ fn emit_with<'a>(
             callback_body,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             profiled: links.profiled,
+            predicted: links.predicted,
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
             exchange,
@@ -5320,6 +5301,8 @@ fn emit_with<'a>(
                 incoming.remove(&r.blocks.len()).unwrap_or_default(),
             );
         }
+        // Those of the module's other functions too: a plan given up below must not lose them.
+        *decls = lx.decls;
         // Like Rust mode's fpu_stack_underflow marker, an unmapped
         // operand invalidates the plan for the entire function.
         // Every internal branch must agree with the shared plan, including
@@ -5347,7 +5330,6 @@ fn emit_with<'a>(
                 },
             );
         }
-        *decls = lx.decls;
         late = lx.late;
         for (k, v) in lx.incoming {
             incoming.entry(k).or_default().extend(v);
@@ -5375,18 +5357,17 @@ fn emit_with<'a>(
             r.pc
         ),
         (true, _) if guarded_return => {
-            let (link, attr) =
-                if links.dispatch == Some(r.pc) || leaves.iter().any(|l| l.pc == r.pc) {
-                    ("internal ", " alwaysinline")
-                } else {
-                    ("", "")
-                };
+            let (link, attr) = if leaves.iter().any(|l| l.pc == r.pc) {
+                ("internal ", " alwaysinline")
+            } else {
+                ("", "")
+            };
             format!(
                 "define {link}i64 @t_{0:x}({params}, ptr %mem, i32 %pc_in){attr} {{\n  %r = tail call i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine {link}i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 %dead_return){attr} {{",
                 r.pc
             )
         }
-        (true, _) if links.dispatch == Some(r.pc) || leaves.iter().any(|l| l.pc == r.pc) => {
+        (true, _) if leaves.iter().any(|l| l.pc == r.pc) => {
             format!(
                 "define internal i64 @t_{:x}({params}, ptr %mem, i32 %pc_in) alwaysinline {{",
                 r.pc

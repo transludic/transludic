@@ -2,6 +2,7 @@
 //! lowered with them, where they leave the compiled code, and what tc reports.
 
 use super::CodeGen;
+use super::kept::{LOOP, OUTSIDE, RETURN, START, STEP};
 use super::tcir_steps::{Kind, Reach, Site, Steps, list, mark_reach, stops_warning};
 use crate::gather::{EntryPoint, Gather, IP};
 use crate::{Module, State, WindowsModule, ir};
@@ -89,12 +90,14 @@ fn on(forced: &[u32]) -> Option<Steps> {
     })
 }
 
-/// A DOS program's code gets no step: its functions are refused, for the instruction.
+/// A DOS program's code gets no step: a function is refused, for the instruction, or lowered
+/// without one (sldt: the DOS host's report, front_dos.rs).
 #[test]
 fn ir_steps_none_in_dos_code() {
     let s = module(on(&[]), true);
     assert_eq!(lower(&s, 0x1000).err(), Some(("unsupported", 0x1002)));
-    assert_eq!(lower(&s, 0x1020).err(), Some(("unsupported", 0x1020)));
+    let (r, sites) = lower(&s, 0x1020).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!((traps(&r), sites), (BTreeSet::new(), Vec::new()));
 }
 
 /// Both are lowered: out of the compiled code at each such instruction, and in again after it.
@@ -159,6 +162,42 @@ fn ir_steps_lower_the_function() {
             "1020 1020 0f00c0 stops - found sldt eax"
         ]
     );
+}
+
+/// The function is entered again after each step and, since the interpreter goes on after one
+/// while the direction flag is set, at its loop's head; at no other block but the call's return.
+/// One whose instruction stops the program gets no entry for it.
+#[test]
+fn ir_steps_keep_the_way_back() {
+    let kept = |steps| {
+        let s = state(steps);
+        let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+        let cg = CodeGen::new(&s, false, true, false);
+        let k = cg.kept_entries(&part, &s.blocks);
+        [0x1000, 0x1020, 0x1030].map(|f| {
+            let list = k.list(f).iter();
+            list.map(|&a| (a, k.why(a))).collect::<Vec<_>>()
+        })
+    };
+    let called = START | OUTSIDE;
+    let want = [
+        vec![
+            (0x1000, START),
+            (0x1002, LOOP),
+            (0x1005, STEP),
+            (0x100e, STEP),
+            (0x1013, RETURN),
+        ],
+        vec![(0x1020, called)],
+        vec![(0x1030, START)],
+    ];
+    assert_eq!(kept(on(&[])), want);
+    let plain = [
+        vec![(0x1000, START), (0x1013, RETURN)],
+        vec![(0x1020, called)],
+        vec![(0x1030, START)],
+    ];
+    assert_eq!(kept(None), plain);
 }
 
 /// A function without such an instruction is lowered to the same IR as without steps, though

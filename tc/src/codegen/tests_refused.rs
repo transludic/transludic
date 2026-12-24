@@ -10,6 +10,10 @@
 //! What stays in Rust mode (`lowering` refuses it) runs in the interpreter: the Rust text isn't
 //! compiled here.
 
+#[path = "tests_refused_chunk.rs"]
+mod chunk;
+#[path = "tests_refused_steps.rs"]
+mod steps;
 #[allow(dead_code)] // what only theseus-jit's harness reads
 #[path = "../../../win32/pe-interp/jit/src/tests_tcexec_refused_cases.rs"]
 mod tests_tcexec_refused_cases;
@@ -97,6 +101,11 @@ fn program(cases: Vec<Case>) -> Program {
 }
 
 fn translate(p: &Program, out: &Path) -> anyhow::Result<()> {
+    translate_with(p, out, None)
+}
+
+/// `steps`: the instructions left to an interpreter step (State::ir_steps).
+fn translate_with(p: &Program, out: &Path, steps: Option<super::Steps>) -> anyhow::Result<()> {
     // As `tc --no-rustfmt --sse`, the options of the programs refusals.py reads.
     crate::RUSTFMT.store(false, std::sync::atomic::Ordering::Relaxed);
     crate::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -121,6 +130,7 @@ fn translate(p: &Program, out: &Path) -> anyhow::Result<()> {
             image_size: p.image.len() as u32,
             ..Default::default()
         }),
+        ir_steps: steps,
         ..Default::default()
     };
     s.mem.reserve(
@@ -280,6 +290,7 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ("tcir_ldmxcsr", t::tcir_ldmxcsr as *const () as usize),
         ("tcir_maskmov", t::tcir_maskmov as *const () as usize),
         ("tcir_left", t::tcir_left as *const () as usize),
+        ("tcir_call", t::tcir_call as *const () as usize),
         ("tcir_jump", t::tcir_jump as *const () as usize),
         ("tcir_leave", t::tcir_leave as *const () as usize),
         ("tcir_bcd", runtime::tcir_bcd as *const () as usize),
@@ -297,13 +308,16 @@ struct Code {
 #[derive(Clone, Copy, PartialEq)]
 enum How {
     Enter,
+    /// The caller's flags stay.
+    Flags,
     Leaf,
-    Dispatch,
 }
 
 struct Loaded {
     /// Block address -> its function's code; none if `lowering` refused it.
     owner: BTreeMap<u32, Option<Code>>,
+    /// The blocks tc gave no entry: the interpreter's in the code map.
+    dropped: BTreeSet<u32>,
     /// `tcir_xmm_off`, 0 if no module reads it.
     xmm_off: usize,
 }
@@ -311,16 +325,12 @@ static LOADED: OnceLock<Loaded> = OnceLock::new();
 
 /// Every function's `f_X`: what its wrapper in generated.rs does.
 fn call(ctx: &mut Context, entry: u32) -> u32 {
-    use runtime::tcir::{TFn, call_leaf, enter, enter_dispatch};
+    use runtime::tcir::{TFn, call_leaf, enter, enter_with_flags};
     let code = LOADED.get().unwrap().owner[&entry];
     // Not in FUNCS either: dispatch gives it to the interpreter.
     let Some(c) = code else {
         return ctx.dispatch(entry);
     };
-    if c.how == How::Dispatch {
-        type G = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u32;
-        return unsafe { enter_dispatch(ctx, entry, std::mem::transmute::<usize, G>(c.at)) };
-    }
     let t = unsafe { std::mem::transmute::<usize, TFn>(c.at) };
     if c.how == How::Leaf {
         return call_leaf(ctx, entry, c.of, t);
@@ -329,7 +339,10 @@ fn call(ctx: &mut Context, entry: u32) -> u32 {
         return entry;
     }
     ctx.depth += 1;
-    let r = enter(ctx, entry, c.of, t);
+    let r = match c.how {
+        How::Flags => enter_with_flags(ctx, entry, c.of, t),
+        _ => enter(ctx, entry, c.of, t),
+    };
     ctx.depth -= 1;
     r
 }
@@ -540,35 +553,40 @@ fn load(out: &Path) -> &'static Loaded {
         };
         let how = if l.contains("tcir::call_leaf(") {
             How::Leaf
-        } else if l.contains("tcir::enter_dispatch(") {
-            How::Dispatch
         } else if l.contains("tcir::enter(") {
             How::Enter
+        } else if l.contains("tcir::enter_with_flags(") {
+            How::Flags
         } else {
             continue;
         };
         let (entry, args) = (hex(at), l.split("(ctx, entry, ").nth(1).unwrap());
-        let (of, name) = if how == How::Dispatch {
-            (entry, args)
-        } else {
-            let (of, name) = args.split_once(", ").unwrap();
-            (hex(&of[2..]), name)
-        };
+        let (of, name) = args.split_once(", ").unwrap();
+        let of = hex(&of[2..]);
         let name = &name[..name.find(')').unwrap()];
         let at = symbol(name);
         assert!(at != 0, "no {name}");
         code.insert(entry, Code { at, of, how });
     }
     assert!(!code.is_empty(), "no wrapper found in the generated code");
-    let owner = crate::tables::read_code_map(&text, "FUNCS")
-        .into_iter()
+    let rows = crate::tables::read_code_map(&text, "FUNCS");
+    // A block tc dropped (runtime::interp_api::dropped) has no function.
+    let dropped = (rows.iter())
+        .filter(|(_, f)| f.ends_with("interp_api::dropped"))
+        .map(|(addr, _)| *addr)
+        .collect();
+    let owner = (rows.iter())
         .map(|(addr, f)| {
-            let f = f.strip_prefix("f_").expect("a function of the module");
-            (addr, code.get(&hex(f)).copied())
+            let f = f.strip_prefix("f_");
+            (*addr, f.and_then(|f| code.get(&hex(f)).copied()))
         })
         .collect();
     let xmm_off = symbol("tcir_xmm_off");
-    LOADED.get_or_init(|| Loaded { owner, xmm_off })
+    LOADED.get_or_init(|| Loaded {
+        owner,
+        dropped,
+        xmm_off,
+    })
 }
 
 fn regs(ctx: &Context) -> Regs {
@@ -597,8 +615,11 @@ struct Xmm([u8; 256]);
 /// Runs every case on the CPU and translated; what differs, except what `known_wrong` allows.
 fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
     let funcs: Vec<(u32, FuncFn)> = (l.owner.iter())
-        .filter(|(_, c)| c.is_some())
-        .map(|(&a, _)| (a, call as FuncFn))
+        .filter_map(|(&a, c)| match c {
+            Some(_) => Some((a, call as FuncFn)),
+            None if l.dropped.contains(&a) => Some((a, runtime::interp_api::dropped as FuncFn)),
+            None => None,
+        })
         .collect();
     let memory = runtime::Memory::leak_new(SIZE);
     let mut ctx = Context::new(
@@ -618,7 +639,10 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
     let mut bad = Vec::new();
     for (c, at) in p.cases.iter().zip(&p.at) {
         let mut wrong = false;
-        for k in 0..RUNS {
+        // And at the bound of the call depth, where every call is refused and the trampoline
+        // makes it.
+        let depths = [0, runtime::max_depth() - 1];
+        for (k, depth) in (0..RUNS).flat_map(|k| depths.map(|d| (k, d))) {
             let mut mem = vec![0; SIZE];
             mem[IMAGE as usize..][..p.image.len()].copy_from_slice(&p.image);
             let s = start(&mut mem, k, 0);
@@ -630,11 +654,12 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
             ctx.cpu.fpu.control = s.cw;
             // The runtime's trampoline (Context::enter_func), up to the return to DONE.
             let mut pc = at[0];
+            ctx.depth = depth;
             while pc != DONE {
                 ctx.unwinding = false;
                 pc = ctx.dispatch(pc);
             }
-            assert_eq!(ctx.depth, 0, "{}, run {k}: call depth", c.name);
+            assert_eq!(ctx.depth, depth, "{}, run {k}: call depth", c.name);
             // fs:[0] is address 0.
             let windows = (DATA..DATA + DATA_LEN)
                 .chain(0..4)
@@ -644,7 +669,7 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
                 differences(&regs(ctx), bytes, &cpu, &mem, STACK_LO..STACK_END, c.flags)
             };
             let mut d = differ(&ctx);
-            if c.known_wrong.is_some() && !d.is_empty() {
+            if c.known_wrong.is_some() && depth == 0 && !d.is_empty() {
                 wrong = true;
                 ctx.cpu.regs.eax = cpu.gpr[0];
                 let result = RESULT as usize..RESULT as usize + 4;
@@ -652,7 +677,11 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
                 d = differ(&ctx);
             }
             if !d.is_empty() {
-                bad.push(format!("{}, run {k}: {}", c.name, d.join("; ")));
+                bad.push(format!(
+                    "{}, run {k} at depth {depth}: {}",
+                    c.name,
+                    d.join("; ")
+                ));
             }
         }
         if let Some(why) = c.known_wrong.filter(|_| !wrong) {
@@ -756,14 +785,21 @@ fn write_pe(p: &Program, file: &str) {
 /// of its own (`refused_functions_child`).
 #[test]
 fn refused_functions_run_as_on_the_cpu() {
-    let out = std::env::temp_dir().join(format!("tc-refused-{}", std::process::id()));
+    in_child("refused_functions_child", &[]);
+}
+
+/// Runs the ignored test `name` of this module in a process of its own, in IR mode with `modes`,
+/// and TC_REFUSED_OUT an empty folder.
+fn in_child(name: &str, modes: &[(&str, &str)]) {
+    let folder = format!("tc-{}-{}", name.replace("::", "-"), std::process::id());
+    let out = std::env::temp_dir().join(folder);
     // An earlier process of this number may have failed and kept its own.
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir(&out).unwrap();
     let module = module_path!().split_once("::").unwrap().1;
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args(["--exact", "--ignored", "--nocapture", "--test-threads=1"])
-        .arg(format!("{module}::refused_functions_child"))
+        .arg(format!("{module}::{name}"))
         .env("TC_REFUSED_OUT", &out);
     // The caller's modes of tc would change what is translated, and how.
     for (k, _) in std::env::vars_os() {
@@ -773,6 +809,7 @@ fn refused_functions_run_as_on_the_cpu() {
         }
     }
     c.env("TC_IR", "all").env("TC_DATAFLOW_STATS", "1");
+    c.envs(modes.iter().copied());
     let o = c.output().unwrap();
     let text = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
     assert!(
