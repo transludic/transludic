@@ -109,3 +109,34 @@ fn two_bytes_child() {
         }
     }
 }
+
+#[test]
+fn bswap_r16_zeroes_low_word_as_on_processor() {
+    let _serial = super::tests::serial();
+    let n = native();
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    // 66 0F C8+rw for AX, CX, DX, BX, BP, SI, DI (skip SP so the native harness stack stays intact).
+    for rd in [0u8, 1, 2, 3, 5, 6, 7] {
+        let bytes = [0x66, 0x0f, 0xc8 + rd];
+        let i = iced_x86::Decoder::with_ip(32, &bytes, INS as u64, iced_x86::DecoderOptions::NONE)
+            .decode();
+        for init in [0x1234_5678u32, 0xaabb_ccdd, 0xffff_0001, 0x0000_ffff] {
+            let mut regs = [init; 8];
+            regs[4] = STACK;
+            n.put(INS, &bytes);
+            n.pad(INS + bytes.len() as u32);
+            let want = n.run(INS, regs, Flags::CF.bits() | Flags::OF.bits());
+            assert_eq!(want.pc, INS + bytes.len() as u32);
+
+            let r = &mut ctx.cpu.regs;
+            [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = regs;
+            ctx.cpu.flags = Flags::CF | Flags::OF;
+            step(&mut ctx, &i);
+            let r = &ctx.cpu.regs;
+            let got = [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi];
+            assert_eq!(got, want.regs, "bswap r16 rd={rd} init={init:#x}");
+            assert_eq!(got[rd as usize], init & 0xffff_0000);
+            assert_eq!(ctx.cpu.flags, Flags::CF | Flags::OF);
+        }
+    }
+}

@@ -1747,8 +1747,10 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.regs.set_edx_eax(v);
         }
         Bswap => {
+            // Intel SDM vol. 2A BSWAP: 16-bit register operand is undefined; real Intel/AMD
+            // processors zero the low 16 bits while preserving the upper 16 bits.
             let v = match size_of(i, 0) {
-                2 => (get(ctx, i, 0) as u16).swap_bytes() as u32,
+                2 => 0,
                 _ => get(ctx, i, 0).swap_bytes(),
             };
             set(ctx, i, 0, v);
