@@ -408,6 +408,20 @@ pub enum Op {
         seg: u8,
         state: [V; NP],
     },
+    /// Flat DOS programs (front_dos.rs): the value of runtime's `tcir_dos(st, id, a, b)`
+    /// (runtime tcir_dos.rs names the operations). With `state`, that goes to the state struct
+    /// first, and the front end reads it back after. tc only.
+    Dos {
+        id: u32,
+        a: V,
+        b: V,
+        state: Option<Box<[V; NP]>>,
+    },
+    /// Flat DOS programs: 1 while an interrupt is requested (runtime::interrupt::max_depth()
+    /// is 0). tc only.
+    DosDue,
+    /// Flat DOS programs: the base of this selector (runtime::dos::seg_base_of). tc only.
+    SegBase(V),
     /// A promoted local slot (tc: a guest stack slot).
     LoadSlot(u32),
     StoreSlot(u32, V),
@@ -869,6 +883,9 @@ pub struct Region {
     pub entries: Vec<(u32, B)>,
     /// The control words its x87 ops are emitted for (front.rs lower_cfg).
     pub x87: X87Mode,
+    /// A flat DOS program's function (front_dos.rs): calls pass the flags both ways, and the
+    /// back end leaves out the Windows-only call shapes.
+    pub dos: bool,
 }
 
 /// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,
@@ -936,6 +953,7 @@ impl Op {
                 | Op::CmpXchg8 { locked: true, .. }
                 | Op::RepStr { .. }
                 | Op::PortIn(_)
+                | Op::Dos { .. }
                 | Op::X87(X87::Rt(_) | X87::Prem(_))
                 | Op::MaskMov { .. }
                 | Op::Ldmxcsr(_)
@@ -1106,7 +1124,9 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
-                Op::Spin(_) | Op::Barrier | Op::Rdtsc | Op::Fence | Op::Count(_) => true,
+                Op::Spin(_) | Op::Barrier | Op::Rdtsc | Op::Fence | Op::Count(_) | Op::DosDue => {
+                    true
+                }
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
                 }
@@ -1152,6 +1172,12 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::RepStr {
                     size, seg, state, ..
                 } => matches!(size, 1 | 2 | 4) && *seg < 6 && state.iter().all(|&a| ok_v(a, i)),
+                Op::Dos { a, b, state, .. } => {
+                    ok_v(*a, i)
+                        && ok_v(*b, i)
+                        && state.iter().flat_map(|s| s.iter()).all(|&a| ok_v(a, i))
+                }
+                Op::SegBase(x) => ok_v(*x, i),
                 Op::FCmp64(b, v) => {
                     matches!(b, Bin::FEq | Bin::FLt | Bin::FLe | Bin::FUno)
                         && v.iter().all(|x| ok_v(*x, i))

@@ -26,6 +26,7 @@ mod tcir;
 #[cfg(test)]
 #[path = "tcir_build.rs"]
 mod tcir_build;
+mod tcir_dos;
 mod tcir_facts;
 mod tcir_long;
 mod tcir_steps;
@@ -85,6 +86,10 @@ mod tests_tcir_bswap;
 mod tests_tcir_cache;
 #[cfg(test)]
 mod tests_tcir_chunk;
+#[cfg(test)]
+mod tests_tcir_dos;
+#[cfg(test)]
+mod tests_tcir_dos_error;
 #[cfg(test)]
 mod tests_tcir_exclude;
 #[cfg(test)]
@@ -190,6 +195,11 @@ fn install_quiet_hook() {
 /// Per thread, like FLAT_DOS below (parallel unit tests).
 thread_local! {
     static LONG_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether TC_IR asks for IR mode.
+pub fn ir_mode() -> bool {
+    tcir::selection().is_some()
 }
 
 pub fn long_mode() -> bool {
@@ -1758,12 +1768,11 @@ regs.esp = {stack_pointer:#x};
             bail!("--extern blocks are not supported with --functions");
         }
         let blocks = self.blocks;
-        // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit or flat DOS code,
+        // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit code,
         // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
         let ir_sel = self.ir_select.filter(|_| {
             tcir::ir_allowed(tcir::IrBlockers {
                 long: long_mode(),
-                flat_dos: self.module.is_flat_dos(),
                 coverage: coverage::on(),
                 call_profile: func::call_profile_on(),
                 trace: self.trace,
@@ -1913,6 +1922,8 @@ regs.esp = {stack_pointer:#x};
         let mut cold_boundaries = vec![0usize];
         let mut static_fpu = 0;
         let mut ir = tcir::Ir::default();
+        // What a flat DOS module in IR mode has that isn't lowered: an error (tcir_dos.rs).
+        let mut refused = tcir_dos::Refused::default();
         // Codegen gaps are caught per instruction (gen_instr_caught), which keeps their panics'
         // messages out of the log.
         for f in &part.funcs {
@@ -1932,7 +1943,13 @@ regs.esp = {stack_pointer:#x};
                                 why,
                                 "unsupported" | "unsupported lock" | "control flow" | "mmx/sse"
                             ) {
-                                ir.blockers.insert(f.entry, Self::ir_blockers(f, blocks));
+                                ir.blockers.insert(
+                                    f.entry,
+                                    Self::ir_blockers(f, blocks, self.module.is_flat_dos()),
+                                );
+                            }
+                            if self.module.is_flat_dos() {
+                                refused.add(f, blocks, (why, at));
                             }
                             ir.unlowered.push((f.entry, why, at));
                             None
@@ -2023,6 +2040,10 @@ regs.esp = {stack_pointer:#x};
                 self.returns_flags = Some(marks);
             }
             self.finish_ir(outdir, &ir, &part, target())?;
+            // After the reports (ir/unlowered.txt).
+            if let Some(e) = refused.error() {
+                bail!("{e}");
+            }
             boundaries.push(self.buf.len());
             if tcir_facts::on() {
                 tcir_facts::dump(outdir, &ir, &part, blocks, &self.mem.bytes, exports)?;

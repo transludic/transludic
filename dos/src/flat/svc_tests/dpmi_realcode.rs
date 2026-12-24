@@ -40,6 +40,7 @@ fn setup_with(blocks: &'static [(u32, ContFn)]) -> Context {
         int: crate::flat::interrupt,
         port_in: crate::flat::hw::port_in,
         port_out: crate::flat::hw::port_out,
+        descriptor: crate::flat::dpmi::descriptor,
     });
     crate::flat::setup_bios(&mut c.memory);
     c.memory.bytes[LIN as usize..LIN as usize + CODE.len()].copy_from_slice(CODE);
@@ -246,6 +247,7 @@ fn irq_during_real_mode_code_pm_handler() {
             int: crate::flat::interrupt,
             port_in: crate::flat::hw::port_in,
             port_out: crate::flat::hw::port_out,
+            descriptor: crate::flat::dpmi::descriptor,
         });
         crate::flat::setup_bios(&mut c.memory);
         c.memory.bytes[LIN as usize..LIN as usize + CODE.len()].copy_from_slice(CODE);

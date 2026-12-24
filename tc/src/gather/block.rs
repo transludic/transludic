@@ -490,7 +490,10 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                         // (unless the builtin can return again later, like setjmp)
                         continue;
                     }
-                    if instr.mnemonic() != Jmp {
+                    // A callee that takes its return address never comes back (flat_dos.rs).
+                    let gone = instr.code() == iced_x86::Code::Call_rel32_32
+                        && self.traverse.takes_return_address(instr.near_branch32());
+                    if instr.mnemonic() != Jmp && !gone {
                         // enqueue next instruction as a new block
                         let ip = self.block_ip.with_local(instr.next_ip32());
                         self.pass_state(ip.to_addr());

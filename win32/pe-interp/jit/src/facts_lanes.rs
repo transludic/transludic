@@ -192,6 +192,7 @@ fn in_place(op: &Op) -> (Lanes, Lanes) {
         },
         // The JIT's: the host runs an instruction or a builtin on the state.
         Op::Fallback { .. } | Op::Ext { .. } => (EVERY, EVERY),
+        Op::Dos { state: Some(_), .. } => (EVERY, EVERY),
         _ => (0, 0),
     }
 }

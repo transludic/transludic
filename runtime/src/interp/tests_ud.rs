@@ -209,6 +209,34 @@ fn an_extension_cpuid_does_not_report_is_an_invalid_opcode() {
     }
 }
 
+/// A program that reaches such a site is told on once per address, with the instruction, though
+/// its handler takes the fault each time; ud2, which it means, is not.
+#[test]
+fn a_reached_instruction_cpuid_does_not_report_is_logged_once() {
+    let _serial = serial();
+    use super::isa::ABSENT_NOTED;
+    // An address no other test here runs one at. pshufb xmm0, xmm1; then ud2.
+    const AT: u32 = 0x340;
+    let mut code = vec![0x90; AT as usize];
+    code.extend([0x66, 0x0f, 0x38, 0x00, 0xc1, 0x0f, 0x0b]);
+    ABSENT_NOTED.with(|n| n.borrow_mut().clear());
+    let h = Handler::invalid_opcode(HANDLER);
+    for _ in 0..2 {
+        for at in [AT, AT + 5] {
+            let mut ctx = context(&code);
+            ctx.push32(DONE);
+            assert_eq!(super::run(&mut ctx, CODE + at), DONE);
+        }
+    }
+    assert_eq!(h.seen().len(), 4);
+    let noted = ABSENT_NOTED.with(|n| n.borrow().clone());
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert!(
+        noted[0].contains("0x10340: Pshufb (66 0f 38 00 c1)"),
+        "{noted:?}"
+    );
+}
+
 #[test]
 fn invalid_bytes_without_a_handler_stop_as_before() {
     let _serial = serial();

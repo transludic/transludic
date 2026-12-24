@@ -95,6 +95,9 @@ pub fn unimplemented(ctx: &Context, i: &Instruction, why: &str) -> ! {
 #[inline(never)]
 pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
     let ip = i.ip32();
+    if !why.is_empty() {
+        note_absent(ctx, i, why);
+    }
     if let Some(to) = ctx.illegal_instruction(ip) {
         return to;
     }
@@ -105,6 +108,36 @@ pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
         panic!("interp: invalid instruction at {ip:#x} ({bytes:02x?})");
     }
     unimplemented(ctx, i, why)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `note_absent`'s reports on this thread, for tests_ud.rs.
+    pub(crate) static ABSENT_NOTED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The program ran an instruction that is an invalid opcode only because our cpuid doesn't
+/// report its extension. It asked cpuid and got a wrong answer, or never asked: a warning, once
+/// per address, whatever its handler then does (deusex-web issue 2958).
+fn note_absent(ctx: &Context, i: &Instruction, why: &str) {
+    static NOTED: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let ip = i.ip32();
+    if !NOTED.lock().unwrap().insert(ip) {
+        return;
+    }
+    let bytes: Vec<String> = (0..i.len() as u32)
+        .map(|k| format!("{:02x}", ctx.memory.read::<u8>(ip.wrapping_add(k))))
+        .collect();
+    let what = format!(
+        "invalid opcode at {ip:#x}: {:?} ({}): {why}",
+        i.mnemonic(),
+        bytes.join(" ")
+    );
+    log::warn!("{what}");
+    #[cfg(test)]
+    ABSENT_NOTED.with(|n| n.borrow_mut().push(what));
 }
 
 /// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2, and

@@ -150,15 +150,30 @@ fn interp(ctx: &mut Context, pc: u32, limit: usize) -> Result<u32, String> {
 /// `interp`, stopping before `stop` (returns it) if it gets there first.
 pub(crate) fn interp_until(
     ctx: &mut Context,
+    pc: u32,
+    limit: usize,
+    stop: Option<u32>,
+) -> Result<u32, String> {
+    interp_served(ctx, pc, limit, stop, &BTreeSet::new())
+}
+
+/// `interp_until`; `heads`: where a flat DOS function serves a requested interrupt (its loop
+/// heads).
+fn interp_served(
+    ctx: &mut Context,
     mut pc: u32,
     limit: usize,
     stop: Option<u32>,
+    heads: &BTreeSet<u32>,
 ) -> Result<u32, String> {
     let mut depth = 0u32;
     for _ in 0..limit {
         watch_note(ctx, Some(pc));
         if Some(pc) == stop {
             return Ok(pc);
+        }
+        if heads.contains(&pc) && runtime::interrupt::max_depth() == 0 {
+            runtime::interrupt::serve(ctx);
         }
         STEPS.set(STEPS.get() + 1);
         let bytes = ctx.memory.read::<[u8; 15]>(pc);
@@ -282,6 +297,8 @@ pub(crate) struct Fun {
     /// compare before each of these addresses, and how many of the runs must leave there
     /// (EXIT_GUARD), in the state the interpreter reaches it in; the other runs return.
     pub site: Option<(Vec<(u32, Vec<front::ByteCheck>)>, usize)>,
+    /// Of those sites, the ones with other versions compiled in (front::Formed::with_versions).
+    pub versions: Vec<(u32, front::Versions)>,
     /// Enter at this block start (its index among the function's blocks) instead of the
     /// function's own address, the compiled function and the interpreter alike: tc's dispatch
     /// enters a function at any block (front::tcfn::lower's entries).
@@ -295,6 +312,16 @@ pub(crate) struct Fun {
     /// block starts before the next branch target. A run that gets there leaves for the
     /// interpreter (`leaves`).
     pub cut: Vec<u32>,
+    /// A flat DOS module's function (front::tcfn::form_dos; tests_tcexec_dos.rs).
+    pub dos: Option<Dos>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Dos {
+    /// The interpreter runs the case too, serving interrupts at the same loop heads as the
+    /// compiled code. False: it doesn't have one of the instructions, and the compiled run has
+    /// the hooks' oracle alone (which gets that run's end twice).
+    pub interp: bool,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -315,7 +342,9 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         count: None,
         writable: false,
         site: None,
+        versions: Vec::new(),
         enter: 0,
+        dos: None,
         overlap: Vec::new(),
         cut: Vec::new(),
     }
@@ -549,6 +578,7 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_bcd", "i64", &["i32", "i32", "i32", "i32"]),
     ("tcir_locked", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
     ("tcir_port_in", "i32", &["i32"]),
+    ("tcir_dos", "i32", &["ptr", "i32", "i32", "i32"]),
     ("tcir_rep_movs", "void", &["ptr", "i32", "i32"]),
     ("tcir_rep_stos", "void", &["ptr", "i32"]),
     ("tcir_cmpxchg", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
@@ -592,6 +622,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         runtime::tcir_bcd as *const () as usize,
         t::tcir_locked as *const () as usize,
         t::tcir_port_in as *const () as usize,
+        runtime::tcir_dos::tcir_dos as *const () as usize,
         t::tcir_rep_movs as *const () as usize,
         t::tcir_rep_stos as *const () as usize,
         t::tcir_cmpxchg as *const () as usize,
@@ -1083,6 +1114,8 @@ pub(crate) fn check_addressed(
     // Each case's block starts: its dispatch entries in the runtime (tc's FUNCS), where an
     // exit to the interpreter (EXIT_NEXT) would come straight back into the function.
     let mut starts = Vec::new();
+    // A flat DOS case's loop heads.
+    let mut dues: Vec<BTreeSet<u32>> = Vec::new();
     // TCX_BARRIER_SWEEP=1, 2 or 3: every case as with Fun::barrier, the caller's text checks
     // only reported; 2 and 3: the safepoints' flips (`Watch`). TCX_BARRIER_SWEEP_DROP: the
     // sweep's control, every case lowered without its barriers (as BARRIERS_DROPPED).
@@ -1193,7 +1226,29 @@ pub(crate) fn check_addressed(
             }
         }
         let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
-        let formed = front::tcfn::form(at, &refs)
+        let due: BTreeSet<u32> = blocks
+            .iter()
+            .flat_map(|(_, v)| v)
+            .filter(|i| {
+                f.dos.is_some()
+                    && matches!(
+                        i.flow_control(),
+                        FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+                    )
+                    && i.op0_kind() == OpKind::NearBranch32
+                    && i.near_branch32() <= i.ip32()
+            })
+            .map(|i| i.near_branch32())
+            .collect();
+        dues.push(due.clone());
+        let formed = if f.dos.is_some() {
+            let ds_moves = refs.iter().flat_map(|(_, v)| *v).any(front::loads_ds);
+            front::tcfn::form_dos(at, &refs, ds_moves)
+                .map(|f| f.with_due(due.into_iter().collect()))
+        } else {
+            front::tcfn::form(at, &refs)
+        };
+        let formed = formed
             .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name))
             .with_jumps(jumps.clone())
             .with_spins(spins)
@@ -1207,6 +1262,7 @@ pub(crate) fn check_addressed(
             .with_atomics(f.atomics)
             .with_patched(patched)
             .with_checks(f.site.iter().flat_map(|(c, _)| c.iter().cloned()).collect())
+            .with_versions(f.versions.iter().cloned().collect())
             .with_count(f.count.is_some());
         let (r, st) = front::tcfn::lower(&formed);
         assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);
@@ -1265,6 +1321,24 @@ pub(crate) fn check_addressed(
     } else if !registers {
         inspect(&mut ll);
     }
+    if cases.iter().any(|f| f.dos.is_some()) {
+        // The runtime's own variables, which its int and interrupt services change.
+        for (var, at) in [
+            (
+                "@tcir_max_depth",
+                &raw const runtime::interrupt::MAX_DEPTH as usize,
+            ),
+            (
+                "@tcir_seg_bases",
+                &raw const runtime::dos::SEG_BASES as usize,
+            ),
+        ] {
+            ll = ll.replace(
+                &format!("ptr {var}"),
+                &format!("ptr inttoptr (i64 {at} to ptr)"),
+            );
+        }
+    }
     crate::tests_tcgeneric::expect_native(native_sse || registers);
     let Some(m) = load(&ll, &stubs(&callees), name, &entries) else {
         return false;
@@ -1283,7 +1357,8 @@ pub(crate) fn check_addressed(
     let stp =
         unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
     let watched = cases.iter().zip(&starts).zip(regions.iter().zip(&m.fns));
-    for ((((f, starts), (r, t)), heads), &plain_fp) in watched.zip(heads).zip(&plain) {
+    let extra = heads.iter().zip(&plain).zip(&dues);
+    for (((f, starts), (r, t)), ((heads, &plain_fp), due)) in watched.zip(extra) {
         let at = r.pc;
         let e = *starts
             .iter()
@@ -1442,13 +1517,18 @@ pub(crate) fn check_addressed(
                 plain_fp,
                 ..out(&ctx, pc)
             };
+            if f.dos.is_some_and(|d| !d.interp) {
+                let bad = (hooks.oracle)(&f.name, k, &c, &c);
+                assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
+                continue;
+            }
             // The callees ran in the interpreter (`callee`): the runtime counts those as steps.
             let (counted, called) = (unsafe { *m.count }, STEPS.get());
             let safepoints =
                 WATCH.with_borrow_mut(|w| w.as_mut().map(|w| std::mem::take(&mut w.seen)));
             start(&mut ctx, (&f.name, k), &image, hooks, Some(&first));
             STEPS.set(0);
-            let ret = interp_until(&mut ctx, e, 100_000, gap)
+            let ret = interp_served(&mut ctx, e, 100_000, gap, due)
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
             if let Some(got) = safepoints {
                 let want = WATCH.take().map_or(Vec::new(), |w| w.seen);
@@ -6524,6 +6604,108 @@ fn tc_inline_leaf_pending_stores() {
 }
 
 #[test]
+fn tc_inline_nested_integer_loop() {
+    let _serial = crate::tests_exec::serial();
+    for sites in 1..=3 {
+        check_nested_integer_loop(sites);
+    }
+}
+
+fn check_nested_integer_loop(sites: usize) {
+    const SCAN: u32 = CODE + SPAN;
+    const NEXT: u32 = SCAN + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let caller = install_leaf(
+        &mut ctx,
+        CODE,
+        b(move |a| {
+            let mut again = a.create_label();
+            a.set_label(&mut again)?;
+            for _ in 0..sites {
+                a.mov(ecx, 3)?;
+                a.stc()?;
+                a.call(SCAN as u64)?;
+            }
+            for _ in 0..sites {
+                a.call(NEXT as u64)?;
+            }
+            a.dec(edx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+    );
+    let body = |checks: i32| {
+        b(move |a| {
+            let mut again = a.create_label();
+            let mut skip = a.create_label();
+            let mut done = a.create_label();
+            a.set_label(&mut again)?;
+            for i in 0..checks {
+                a.cmp(eax, i)?;
+                a.je(skip)?;
+            }
+            a.add(eax, ecx)?;
+            a.set_label(&mut skip)?;
+            a.dec(ecx)?;
+            a.jnz(again)?;
+            a.test(ebx, ebx)?;
+            a.jz(done)?;
+            a.mov(dword_ptr(esp), ebx)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        })
+    };
+    let scan = install_leaf(&mut ctx, SCAN, body(7));
+    let next = install_leaf(
+        &mut ctx,
+        NEXT,
+        b(move |a| {
+            // At two sites this cheaper multi-block leaf is selected
+            // first. Both copies of the scan must still fit beside it.
+            if sites == 2 {
+                let mut skip = a.create_label();
+                for i in 0..3 {
+                    a.cmp(eax, i)?;
+                    a.je(skip)?;
+                }
+                a.add(eax, 1)?;
+                a.set_label(&mut skip)?;
+            }
+            a.add(eax, 2)?;
+            a.ret()
+        }),
+    );
+    assert_eq!(scan.blocks.len(), 12);
+    let ll = llvm::module_tc_linked(
+        &caller,
+        &[(SCAN, &scan), (NEXT, &next)].into(),
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &Default::default(),
+    )
+    .0;
+    assert!(ll.contains("define internal i64 @t_1200("));
+    assert!(ll.contains("define internal i64 @t_1400("));
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_inline_nested_integer_loop",
+        &[CODE],
+    ) else {
+        return;
+    };
+    for (limit, other, target) in [(3, 0, DONE), (3, DONE - 4, DONE - 4), (2, 0, SCAN)] {
+        unsafe { *m.limit = limit };
+        for start in 0..9 {
+            assert!(!check_linked_call(&mut ctx, &m, CODE, target, |ctx| {
+                ctx.cpu.regs.eax = start;
+                ctx.cpu.regs.edx = 2;
+                ctx.cpu.regs.ebx = other;
+            }));
+        }
+    }
+}
+
+#[test]
 fn tc_inline_mixed_control() {
     let _serial = crate::tests_exec::serial();
     check_mixed_control(true);
@@ -10184,6 +10366,15 @@ fn tc_linked_private_unwind() {
 
 #[test]
 fn tc_linked_registers() {
+    check_linked_registers(false);
+}
+
+#[test]
+fn tc_linked_counted_spin() {
+    check_linked_registers(true);
+}
+
+fn check_linked_registers(counter: bool) {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -10213,7 +10404,7 @@ fn tc_linked_registers() {
     // A split caller cannot absorb an extra decision tree. Exercise
     // the cross-module entry even when the callee fits the clone budget.
     caller.split = true;
-    let callee = install_leaf(
+    let mut callee = install_leaf(
         &mut ctx,
         TARGET,
         b(|a| {
@@ -10231,6 +10422,43 @@ fn tc_linked_registers() {
             a.ret()
         }),
     );
+    if counter {
+        // The counted check at a loop head hands nothing of the CPU to its
+        // hook, wherever it is and however many there are. One that waits
+        // every time round keeps the full call boundary.
+        let returns = callee
+            .blocks
+            .iter()
+            .position(|b| {
+                matches!(b.ops.last(), Some(ir::Op::Br(ir::Target::Out(x))) if x.kind == ir::EXIT_RET)
+            })
+            .unwrap();
+        let spin = |r: &mut ir::Region, i: usize, every: bool| {
+            let ops = &mut r.blocks[i].ops;
+            ops.insert(ops.len() - 1, ir::Op::Spin(every));
+            ir::verify(r).unwrap();
+        };
+        let fast = |callee: &ir::Region| {
+            let regions = [caller.clone(), callee.clone()];
+            let plan = llvm::Indirect::new(&regions, &[], |_| true);
+            let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+            llvm::module_tc_linked(
+                &regions[0],
+                &by_pc,
+                &|pc| Some(format!("tcc_{pc:x}")),
+                &plan,
+            )
+            .0
+            .contains("call { i32, i32 } @t_1200_fast(")
+        };
+        let mut waits = callee.clone();
+        spin(&mut waits, returns, true);
+        assert!(!fast(&waits));
+        for block in [0, returns] {
+            spin(&mut callee, block, false);
+            assert!(fast(&callee));
+        }
+    }
     let regions = [caller, callee];
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let plan = llvm::Indirect::new(&regions, &[], |_| true);
@@ -10604,23 +10832,40 @@ fn tc_linked_return_flags() {
     assert!(!dead(2));
     // A checked return can suppress the whole flag computation.
     // No separate stack-range branch should precede that check.
-    let mut stack = regions.clone();
-    stack[1] = lower(
-        TARGET,
-        b(|a| {
-            a.add(esp, 12)?;
-            a.ret()
-        }),
-    );
-    let stack_plan = llvm::Indirect::new(&stack, &[], |_| true);
-    let (stack_ll, _) = llvm::module_tc_linked(
-        &stack[1],
-        &stack.iter().map(|r| (r.pc, r)).collect(),
-        &|pc| Some(format!("tcc_{pc:x}")),
-        &stack_plan,
-    );
-    assert!(stack_ll.contains("%dead_return"));
-    assert!(!stack_ll.contains("lowsp"));
+    for (updated, delta) in [(false, 12), (true, 12), (true, -4)] {
+        let mut stack = regions.clone();
+        stack[1] = lower(
+            TARGET,
+            b(move |a| {
+                if updated {
+                    a.std()?;
+                }
+                a.add(esp, delta)?;
+                a.ret()
+            }),
+        );
+        let stack_plan = llvm::Indirect::new(&stack, &[], |_| true);
+        let (stack_ll, _) = llvm::module_tc_linked(
+            &stack[1],
+            &stack.iter().map(|r| (r.pc, r)).collect(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            &stack_plan,
+        );
+        assert!(stack_ll.contains("%dead_return"));
+        assert!(!stack_ll.contains("lowsp"));
+        // A successful return may use only the preserved input. Rebuilding
+        // ADD ESP's arithmetic flags belongs to the redirected edge.
+        let kept = stack_ll
+            .lines()
+            .find_map(|l| l.split_once("base = and i32 "))
+            .unwrap()
+            .1
+            .split_once(',')
+            .unwrap()
+            .0;
+        // On a single update the original final OR already sinks.
+        assert_eq!(stack_ll.contains(&format!("{kept} = and i32 ")), updated);
+    }
     let mut ll = emit(1);
     assert!(ll.contains("icmp eq i64"));
     ll += r#"define i64 @t_1000(ptr %st, ptr %mem, i32 %pc) {
@@ -13901,4 +14146,76 @@ fn tc_x87_saved_rounding_word() {
             assert!(ll.contains("fadd double"));
         },
     );
+}
+
+#[test]
+fn tc_call_fallthrough_flags() {
+    let _serial = crate::tests_exec::serial();
+    const LEAF: u32 = CODE + SPAN;
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let leaf = install_leaf(
+        &mut ctx,
+        LEAF,
+        b(|a| {
+            a.add(eax, 1)?;
+            a.ret()
+        }),
+    );
+    for case in 0..4 {
+        let caller = install_leaf(
+            &mut ctx,
+            CODE,
+            b(move |a| {
+                let mut other = a.create_label();
+                a.std()?;
+                a.stc()?;
+                match case {
+                    0 => a.cmp(eax, edx)?,
+                    1 => a.test(ax, dx)?,
+                    2 => a.dec(al)?,
+                    _ => a.sbb(eax, edx)?,
+                }
+                a.jne(other)?;
+                a.pushfd()?;
+                a.pop(edi)?;
+                a.call(LEAF as u64)?;
+                a.ret()?;
+                a.set_label(&mut other)?;
+                a.pushfd()?;
+                a.pop(ebx)?;
+                a.call(LEAF as u64)?;
+                a.ret()
+            }),
+        );
+        let ll = llvm::module_tc_linked(
+            &caller,
+            &[(LEAF, &leaf)].into(),
+            &|pc| Some(format!("tcc_{pc:x}")),
+            &Default::default(),
+        )
+        .0;
+        let folded = ll
+            .lines()
+            .any(|l| l.contains(" = or i32 ") && l.ends_with(", 68"));
+        assert_eq!(folded, case != 3);
+        let Some(m) = load(
+            &ll,
+            &stubs(&BTreeSet::new()),
+            "tc_call_fallthrough_flags",
+            &[CODE],
+        ) else {
+            return;
+        };
+        // PUSHFD also observes DF and DEC's input carry. A zero SBB
+        // result can still borrow when the subtrahend is all ones.
+        for (limit, stop) in [(2, LEAF), (3, DONE)] {
+            unsafe { *m.limit = limit };
+            for (a, b) in [(1, 1), (0, u32::MAX), (0x8000_0000, 1), (0x81, 0x80)] {
+                assert!(!check_linked_call(&mut ctx, &m, CODE, stop, |ctx| {
+                    ctx.cpu.regs.eax = a;
+                    ctx.cpu.regs.edx = b;
+                }));
+            }
+        }
+    }
 }

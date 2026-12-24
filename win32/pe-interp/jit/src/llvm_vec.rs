@@ -125,6 +125,8 @@ fn events(ops: &[Op], kept: bool) -> Vec<Event> {
             // image_reg) and frstor writes all eight (load_stack) (issue 2881).
             Op::FpuImage(FpuImage::FxSave | FpuImage::FxRstor, _) => e.sync = ALL,
             Op::FpuImage(FpuImage::Save(_) | FpuImage::Rstor(_), _) => e.sync = MM,
+            // A handler may read and change the whole CPU.
+            Op::Dos { state: Some(_), .. } => e.sync = ALL,
             Op::DivError { .. } => (e.out, e.back) = (true, true),
             Op::BrIf(_, t) => (e.to, e.out) = to(t),
             Op::Br(t) => {
