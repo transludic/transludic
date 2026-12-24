@@ -191,6 +191,10 @@ mod tests_tcexec_x87win3;
 #[cfg(test)]
 mod tests_tcexec_x87wrap;
 #[cfg(test)]
+mod tests_tcgeneric;
+#[cfg(test)]
+mod tests_tcwasm;
+#[cfg(test)]
 mod tests_tso_fence;
 #[cfg(test)]
 mod tests_x87;

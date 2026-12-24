@@ -1,0 +1,22 @@
+# The runner of tc IR mode's executed tests on wasm (deusex-web issue 2957): the runtime with its
+# interpreter and what the tests' loader gives a compiled module natively (src/lib.rs), as one
+# wasm module. theseus-jit's tests write the cases (TCEXEC_DUMP, ../src/tests_tcwasm.rs) and
+# ../tcexec_wasm.mjs links each case's modules beside this one and runs them under node.
+# A workspace of its own: only ../tcexec_wasm.sh builds it, for wasm32-unknown-unknown.
+[package]
+name = "tcexec-wasm"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# As theseus-jit's (the tests' interpreter), with the smallest guest: the tests use 1 MiB.
+runtime = { path = "../../../../runtime", features = ["interp", "x64", "guest-64m"] }
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "no_evex", "no_vex", "no_xop", "no_d3now"] }
+
+[profile.release]
+panic = "abort"
+
+[workspace]
