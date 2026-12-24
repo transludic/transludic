@@ -1177,13 +1177,17 @@ impl CodeGen<'_> {
     /// f_X for an IR function: Rust mode's depth check (gen_wrapper), then the compiled code.
     /// A chunk of a split function passes the whole function's entry to `enter`: only there do
     /// the flags start empty (a sibling's jump into a chunk can leave them live, which Rust
-    /// mode's chunks take from the Context).
+    /// mode's chunks take from the Context). A function that reads its caller's flags is entered
+    /// with them (func::flag_modes' `entry`, which has all of callflags' `read`: that isn't
+    /// known yet).
     pub(super) fn gen_ir_wrapper(&mut self, f: &Func, part: &Partition, leaf: bool) {
         let name = Self::func_name(f.entry);
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
         let dos = self.module.is_flat_dos();
-        let enter = if dos { "enter_dos" } else { "enter" };
-        let body = if leaf && !dos && !part.split.contains_key(&f.entry) {
+        let reads = (self.ir_call_flags.as_ref()).is_some_and(|(entry, _)| entry.contains(&whole));
+        let flags = dos || reads;
+        let enter = if flags { "enter_with_flags" } else { "enter" };
+        let body = if leaf && !flags && !part.split.contains_key(&f.entry) {
             format!("runtime::tcir::call_leaf(ctx, entry, {whole:#x}, t_{whole:x})")
         } else {
             format!(

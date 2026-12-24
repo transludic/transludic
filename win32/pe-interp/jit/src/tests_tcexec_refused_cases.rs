@@ -56,9 +56,10 @@ pub struct Case {
     /// The last function stands for this function of msvcrt.dll, called through its import
     /// table slot. tc's run only.
     pub import: Option<&'static str>,
-    /// Translated as a whole program, the case gives a wrong result, for this reason: another
-    /// eax or word at `RESULT`, where it puts what it finds, and nothing else. tc's run passes
-    /// while it does, and fails once the results agree: take the mark away then.
+    /// Translated as a whole program, the case gives a wrong result where its calls are made
+    /// directly, for this reason: another eax or word at `RESULT`, where it puts what it finds,
+    /// and nothing else. tc's run passes while it does, and fails once the results agree: take
+    /// the mark away then. Where every call goes through the trampoline it must agree.
     pub known_wrong: Option<&'static str>,
     /// The case reads flags left behind a call or a jump through a pointer, which IR mode leaves
     /// undefined: tc refuses the program and names this function (tc/src/codegen/callflags.rs).
@@ -66,8 +67,8 @@ pub struct Case {
     pub undefined_flags: Option<usize>,
 }
 
-/// Issue 3081: `enter` (runtime/src/tcir.rs) clears the flags where a function is entered at its address;
-/// the CPU keeps the caller's.
+/// Issue 3081: a direct call that keeps the registers in the state (theseus-jit llvm_leaf.rs
+/// `call_primary`) clears the flags; the CPU keeps the caller's.
 const FLAGS_AT_CALLS: Option<&str> = Some("issue 3081: flags cleared at a call");
 
 /// Where the data window, the stack and the address the first function returns to are, and the
