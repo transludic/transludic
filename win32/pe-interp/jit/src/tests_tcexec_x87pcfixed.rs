@@ -26,6 +26,7 @@ fn tc_x87_pc_fixed_dependent_products() {
     ];
     for shape in 0..4 {
         let (name, body) = case("fixed entry with dependent x87 products", move |a| {
+            a.fldcw(word_ptr(DATA + 0x1f0))?;
             let mut join = a.create_label();
             a.fld(dword_ptr(esi))?;
             a.fsub(dword_ptr(esi + 4))?;
@@ -70,7 +71,8 @@ fn tc_x87_pc_fixed_dependent_products() {
                 prep: &|k, ctx| {
                     let (a, b, c, d) = cases[k / 2 % cases.len()];
                     ctx.cpu.fpu.st_top = 8;
-                    ctx.cpu.fpu.control = modes[k / 2 / cases.len()];
+                    ctx.memory
+                        .write::<u16>(DATA + 0x1f0, modes[k / 2 / cases.len()]);
                     ctx.cpu.regs.ebx = k as u32 & 1;
                     for (i, v) in [a, b, c, d].into_iter().enumerate() {
                         ctx.memory.write::<f32>(DATA + i as u32 * 4, v);
@@ -78,7 +80,6 @@ fn tc_x87_pc_fixed_dependent_products() {
                 },
                 ..Hooks::none()
             },
-            true,
             |_| {},
         );
     }

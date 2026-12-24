@@ -193,7 +193,6 @@ fn tc_rep_movs_tail() {
             prep: &prep,
             oracle: &oracle,
         },
-        false,
         |ll| {
             let between = ll.split("call void @tcir_rep_movs(").nth(1).unwrap();
             // ECX, ESI, EDI and the flags produced by AND.
@@ -251,7 +250,6 @@ fn tc_rep_movsd_short() {
                 prep: &prep,
                 oracle: &oracle,
             },
-            false,
             |ll| {
                 assert_eq!(ll.contains("call void @tcir_rep_movs("), count > 16);
                 assert_eq!(
@@ -294,7 +292,6 @@ fn tc_rep_movsd_count_hint() {
                 },
                 ..Hooks::none()
             },
-            false,
             |ll| {
                 let pattern = format!("call void @tcir_movsd_{count}(");
                 assert_eq!(ll.matches(&pattern).count(), 2);
@@ -1257,7 +1254,6 @@ fn tc_rep_compare_shape() {
         vec![fun(&name, body, vec![])],
         4,
         &Hooks::none(),
-        false,
         |ll| {
             // A block's text is cut into parts at its branches (`b1`, `b1_t1`, `b1_f2`, ..).
             // The parts of the block that loops on itself, each with its text and the labels

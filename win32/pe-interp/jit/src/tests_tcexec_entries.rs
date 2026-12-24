@@ -46,22 +46,15 @@ fn tc_entry_not_primary() {
             )
         })
         .collect();
-    check_ir(
-        "tc_entry_not_primary",
-        cases,
-        16,
-        &Hooks::none(),
-        false,
-        |ll| {
-            // Each case's function: the primary guard, and the general copy it tail-calls.
-            assert_eq!(
-                ll.matches("%primary = icmp eq i32 %pc_in").count(),
-                3,
-                "{ll}"
-            );
-            assert_eq!(ll.matches("tail call i64 @t_").count(), 3, "{ll}");
-        },
-    );
+    check_ir("tc_entry_not_primary", cases, 16, &Hooks::none(), |ll| {
+        // Each case's function: the primary guard, and the general copy it tail-calls.
+        assert_eq!(
+            ll.matches("%primary = icmp eq i32 %pc_in").count(),
+            3,
+            "{ll}"
+        );
+        assert_eq!(ll.matches("tail call i64 @t_").count(), 3, "{ll}");
+    });
 }
 
 /// The ordinary entry clears EBX, but an external jump into the loop
@@ -95,7 +88,7 @@ fn tc_entry_byte_index() {
         prep: &|_, ctx| ctx.cpu.regs.ebx = 0x1_abcd,
         ..Hooks::none()
     };
-    check_ir("tc_entry_byte_index", cases, 16, &hooks, false, |ll| {
+    check_ir("tc_entry_byte_index", cases, 16, &hooks, |ll| {
         assert_eq!(ll.matches("%primary = icmp eq i32 %pc_in").count(), 3);
         assert_eq!(ll.matches("tail call i64 @t_").count(), 3);
     });
@@ -142,7 +135,7 @@ fn mixed_paths(control: bool, callee: u32) -> Asm {
 #[test]
 fn tc_entry_xmm_paths() {
     use crate::tests_tcexec_fns::{CODE, SPAN};
-    for (control, exact) in [(false, false), (true, false), (false, true)] {
+    for control in [false, true] {
         let cases = [0, 2, 5, 8]
             .into_iter()
             .enumerate()
@@ -159,13 +152,6 @@ fn tc_entry_xmm_paths() {
                 )
             })
             .collect();
-        check_ir(
-            "tc_entry_xmm_paths",
-            cases,
-            32,
-            &Hooks::none(),
-            exact,
-            |_| {},
-        );
+        check_ir("tc_entry_xmm_paths", cases, 32, &Hooks::none(), |_| {});
     }
 }

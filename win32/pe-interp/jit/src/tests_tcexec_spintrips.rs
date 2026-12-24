@@ -45,7 +45,6 @@ fn unrolled_spin_trip_counts() {
             prep: &|k, ctx| ctx.cpu.regs.eax = [0, 1, 2, u32::MAX][k % 4],
             ..Hooks::none()
         },
-        false,
         |ll| assert_eq!(ll.matches("!llvm.loop !6").count(), n),
     );
 }
@@ -108,7 +107,6 @@ fn spin_wide_sum() {
             },
             ..Hooks::none()
         },
-        false,
         |ll| {
             assert_eq!(ll.matches("_widedelta = phi i64").count(), n);
             assert_eq!(ll.matches("_wideskip = select i1").count(), n);
@@ -157,7 +155,6 @@ fn spin_wide_shared_counter() {
             },
             ..Hooks::none()
         },
-        false,
         |ll| {
             assert_eq!(ll.matches("_widedelta = phi i64").count(), 2);
             assert_eq!(ll.matches("_wideskip = select i1").count(), 1);
@@ -188,7 +185,7 @@ fn spin_wide_sum_of_a_zero_count() {
         .unwrap()
         .with_spins([(refs[1].0, false)].into());
     let r = front::tcfn::lower(&formed).0;
-    let ll = llvm::module_tc_x87(&[&r], &|_| None, false);
+    let ll = llvm::module_tc(&[&r], &|_| None);
     // Without it the loop would run every trip.
     assert_eq!(ll.matches("_wideskip = select i1").count(), 1, "{ll}");
     let Some(m) = load(&ll, &stubs(&BTreeSet::new()), NAME, &[CODE]) else {

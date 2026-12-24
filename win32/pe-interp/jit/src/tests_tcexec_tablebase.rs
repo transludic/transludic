@@ -148,7 +148,6 @@ fn a_table_arm_that_moves_the_frame() {
                 )]
             },
         },
-        false,
         |_| {},
     );
 }

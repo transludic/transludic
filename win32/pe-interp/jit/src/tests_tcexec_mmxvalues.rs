@@ -157,7 +157,6 @@ fn rows(name: &str, rows: &[Row]) {
                 prep: &prep,
                 oracle: &oracle,
             },
-            false,
             native_sse,
             |_| {},
         );
@@ -718,7 +717,6 @@ fn tc_mmx_values_loop() {
                 prep: &prep,
                 oracle: &oracle,
             },
-            false,
             native_sse,
             |ll| loop_shape(ll, native_sse),
         );

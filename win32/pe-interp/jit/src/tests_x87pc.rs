@@ -430,12 +430,34 @@ fn fldcw_notice_fires_under_the_jit() {
     assert_eq!(n, 6);
 }
 
-/// The LLVM back end's fst m32 (llvm.rs X87::St0F32, its RC branch; deusex-web issues 2550,
-/// 2552), run and not only compiled: the region lowered into an llvm::module, built with
-/// rustup's opt and llc and linked by cc to a small C driver (state struct, 1 MiB of guest
-/// memory, the helpers aborting), run from each source under each RC. The singles stored must
-/// be the host x87's (`hw`). The tools are required, as in tests_x87nan: a missing one fails
-/// this test instead of skipping it.
+/// fst m32 of the double `src` under rounding control `rc` (Intel SDM vol. 1 4.8.4, table 4-8):
+/// 0 nearest (even on a tie), 1 down (toward -inf), 2 up (toward +inf), 3 toward zero. A result
+/// past the largest single is infinity only where the rounding goes that way; otherwise it is
+/// the largest single of that sign (SDM vol. 1 4.9.1.4). No NaN is among `SRCS`.
+#[cfg(target_arch = "x86_64")]
+fn sdm_m32(rc: u16, src: u64) -> u32 {
+    let x = f64::from_bits(src);
+    let near = x as f32;
+    let up = |f: f32| if f64::from(f) < x { f.next_up() } else { f };
+    let down = |f: f32| if f64::from(f) > x { f.next_down() } else { f };
+    let r = match rc {
+        0 => near,
+        1 => down(near),
+        2 => up(near),
+        _ if x < 0.0 => up(near),
+        _ => down(near),
+    };
+    r.to_bits()
+}
+
+/// The LLVM back end's fst m32 (llvm.rs X87::St0F32), run and not only compiled: each region
+/// lowered into an llvm::module, built with rustup's opt and llc and linked by cc to a small C
+/// driver (state struct, 1 MiB of guest memory, the helpers aborting), run from each source
+/// under each RC. The rounding is decided at translation time: a mode the function itself
+/// loads (fldcw before the store) is followed; a mode set before entry (by the caller) is not,
+/// and the store rounds to nearest. Expected singles from the SDM's rules (`sdm_m32`), which
+/// the host's x87 (`hw`) is checked to agree with. The tools are required, as in
+/// tests_x87nan: a missing one fails this test instead of skipping it.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn fst_m32_llvm_rounds_by_rc() {
@@ -445,31 +467,52 @@ fn fst_m32_llvm_rounds_by_rc() {
     use crate::llvm;
     use std::process::Command;
     let _serial = crate::tests_exec::serial();
-    let name = "fld m64; fstp m32";
-    let f = case(name, |a| {
-        a.fld(qword_ptr(esi))?;
-        a.fstp(dword_ptr(esi + 8))?;
-        a.ret()
-    });
-    let mut ctx = test_ctx(1);
-    put(&mut ctx, CODE, &f.0, &f.1);
-    let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
-    let plain = |a: u32| (CODE..CODE + crate::tests_exec::SPAN).contains(&a);
-    let fm = front::form(CODE, &read, &plain).expect("region");
-    let (r, st) = front::lower(&fm);
-    assert_eq!(st.fallbacks, 0, "a fallback (the driver has none)");
-    let ll = llvm::module(&[&r]);
+    for rc in 0..4u16 {
+        let cw = 0x027f | rc << 10;
+        for &src in &SRCS {
+            assert_eq!(
+                sdm_m32(rc, src),
+                hw(cw, src),
+                "rule vs host: cw {cw:#06x} {src:#018x}"
+            );
+        }
+    }
     let tool = |n: &str| {
         crate::tests_ir::tool(n).unwrap_or_else(|| {
             panic!("{n}: not in the toolchain (rustup component add llvm-tools)")
         })
     };
-    let dir = std::env::temp_dir().join(format!("theseus-jit-x87pc-ll-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let p = |n: &str| dir.join(n);
-    std::fs::write(p("r.ll"), &ll).unwrap();
-    let driver = format!(
-        r#"#include <stdint.h>
+    // (what, the function loads its control word from DATA + 16 first)
+    for (what, own) in [
+        ("mode set by the caller", false),
+        ("fldcw in the function", true),
+    ] {
+        let f = case(what, move |a| {
+            if own {
+                a.fldcw(word_ptr(esi + 16))?;
+            }
+            a.fld(qword_ptr(esi))?;
+            a.fstp(dword_ptr(esi + 8))?;
+            a.ret()
+        });
+        let mut ctx = test_ctx(1);
+        put(&mut ctx, CODE, &f.0, &f.1);
+        let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
+        let plain = |a: u32| (CODE..CODE + crate::tests_exec::SPAN).contains(&a);
+        let fm = front::form(CODE, &read, &plain).expect("region");
+        let (r, st) = front::lower(&fm);
+        assert_eq!(st.fallbacks, 0, "{what}: a fallback (the driver has none)");
+        let ll = llvm::module(&[&r]);
+        let dir = std::env::temp_dir().join(format!(
+            "theseus-jit-x87pc-ll-{}-{}",
+            std::process::id(),
+            u8::from(own)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n);
+        std::fs::write(p("r.ll"), &ll).unwrap();
+        let driver = format!(
+            r#"#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -478,7 +521,8 @@ int32_t jit_fallback(void *s, int32_t k) {{ fprintf(stderr, "jit_fallback %d\n",
 int32_t jit_ext(void *s, int32_t t) {{ fprintf(stderr, "jit_ext %d\n", t); exit(3); }}
 int32_t jit_poll(void *s) {{ return 0; }}
 void jit_call(void *s, void *m, int32_t t, int32_t r) {{ fprintf(stderr, "jit_call\n"); exit(3); }}
-/* Records in: the state struct, the u64 at DATA; out: the u32 at DATA + 8, the next pc. */
+/* Records in: the state struct, the 18 bytes at DATA (the double, 8 cleared, the control word
+   at DATA + 16); out: the u32 at DATA + 8, the next pc. */
 int main(int argc, char **argv) {{
     FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
     uint8_t *mem = calloc(1, 0x100000);
@@ -486,7 +530,7 @@ int main(int argc, char **argv) {{
     uint32_t done = {done};
     if (!in || !out || !mem) return 2;
     while (fread(st, {state}, 1, in) == 1) {{
-        if (fread(mem + {data}, 8, 1, in) != 1) return 2;
+        if (fread(mem + {data}, 18, 1, in) != 1) return 2;
         memcpy(mem + {stack}, &done, 4);
         int32_t next = r_{code:x}(st, mem);
         fwrite(mem + {data} + 8, 4, 1, out);
@@ -495,82 +539,89 @@ int main(int argc, char **argv) {{
     return fclose(out) != 0;
 }}
 "#,
-        code = CODE,
-        state = STATE_SIZE,
-        done = DONE,
-        data = DATA,
-        stack = STACK,
-    );
-    std::fs::write(p("driver.c"), driver).unwrap();
-    let run = |c: &mut Command, what: &str| {
-        let o = c.output().unwrap_or_else(|e| panic!("{what}: {e}"));
-        assert!(
-            o.status.success(),
-            "{what}: {}",
-            String::from_utf8_lossy(&o.stderr)
+            code = CODE,
+            state = STATE_SIZE,
+            done = DONE,
+            data = DATA,
+            stack = STACK,
         );
-    };
-    run(
-        Command::new(tool("opt"))
-            .args(["-O2", "-o"])
-            .arg(p("r.bc"))
-            .arg(p("r.ll")),
-        "opt",
-    );
-    run(
-        Command::new(tool("llc"))
-            .args(["-O2", "-filetype=obj", "-relocation-model=pic", "-o"])
-            .arg(p("r.o"))
-            .arg(p("r.bc")),
-        "llc",
-    );
-    run(
-        Command::new("cc")
-            .args(["-O1", "-o"])
-            .arg(p("drv"))
-            .arg(p("driver.c"))
-            .arg(p("r.o")),
-        "cc",
-    );
-    let (mut input, mut want) = (Vec::new(), Vec::new());
-    for rc in 0..4u16 {
-        let cw = 0x027f | rc << 10;
-        for &src in &SRCS {
-            want.push((cw, src, hw(cw, src)));
-            let mut st = vec![0u8; STATE_SIZE as usize];
-            let w32 =
-                |st: &mut [u8], o: usize, v: u32| st[o..o + 4].copy_from_slice(&v.to_le_bytes());
-            w32(&mut st, std::mem::offset_of!(runtime::Regs, esi), DATA);
-            w32(&mut st, std::mem::offset_of!(runtime::Regs, esp), STACK);
-            w32(&mut st, S_FTOP as usize, 8);
-            w32(&mut st, S_FCW as usize, cw as u32);
-            input.extend(st);
-            input.extend(src.to_le_bytes());
+        std::fs::write(p("driver.c"), driver).unwrap();
+        let run = |c: &mut Command, step: &str| {
+            let o = c.output().unwrap_or_else(|e| panic!("{what}, {step}: {e}"));
+            assert!(
+                o.status.success(),
+                "{what}, {step}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        run(
+            Command::new(tool("opt"))
+                .args(["-O2", "-o"])
+                .arg(p("r.bc"))
+                .arg(p("r.ll")),
+            "opt",
+        );
+        run(
+            Command::new(tool("llc"))
+                .args(["-O2", "-filetype=obj", "-relocation-model=pic", "-o"])
+                .arg(p("r.o"))
+                .arg(p("r.bc")),
+            "llc",
+        );
+        run(
+            Command::new("cc")
+                .args(["-O1", "-o"])
+                .arg(p("drv"))
+                .arg(p("driver.c"))
+                .arg(p("r.o")),
+            "cc",
+        );
+        let (mut input, mut want) = (Vec::new(), Vec::new());
+        for rc in 0..4u16 {
+            let cw = 0x027f | rc << 10;
+            // The caller's mode is the one at entry, the function's the one it loads; entry is
+            // nearest when the function loads its own.
+            let (entry, loaded) = if own { (0x027f, cw) } else { (cw, 0x027f) };
+            for &src in &SRCS {
+                want.push((cw, src, sdm_m32(if own { rc } else { 0 }, src)));
+                let mut st = vec![0u8; STATE_SIZE as usize];
+                let w32 = |st: &mut [u8], o: usize, v: u32| {
+                    st[o..o + 4].copy_from_slice(&v.to_le_bytes())
+                };
+                w32(&mut st, std::mem::offset_of!(runtime::Regs, esi), DATA);
+                w32(&mut st, std::mem::offset_of!(runtime::Regs, esp), STACK);
+                w32(&mut st, S_FTOP as usize, 8);
+                w32(&mut st, S_FCW as usize, entry as u32);
+                input.extend(st);
+                input.extend(src.to_le_bytes());
+                input.extend([0; 8]);
+                input.extend(loaded.to_le_bytes());
+            }
         }
-    }
-    std::fs::write(p("in.bin"), input).unwrap();
-    run(
-        Command::new(p("drv")).arg(p("in.bin")).arg(p("out.bin")),
-        "driver",
-    );
-    let out = std::fs::read(p("out.bin")).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(out.len(), want.len() * 8, "driver output");
-    let mut bad = Vec::new();
-    for (&(cw, src, want), rec) in want.iter().zip(out.chunks(8)) {
-        let got = u32::from_le_bytes(rec[..4].try_into().unwrap());
-        let next = u32::from_le_bytes(rec[4..].try_into().unwrap());
-        if got != want || next != DONE {
-            bad.push(format!(
-                "cw {cw:#06x} {src:#018x}: {got:#010x} (next {next:#x}), hw {want:#010x}"
-            ));
+        std::fs::write(p("in.bin"), input).unwrap();
+        run(
+            Command::new(p("drv")).arg(p("in.bin")).arg(p("out.bin")),
+            "driver",
+        );
+        let out = std::fs::read(p("out.bin")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.len(), want.len() * 8, "{what}: driver output");
+        let mut bad = Vec::new();
+        for (&(cw, src, want), rec) in want.iter().zip(out.chunks(8)) {
+            let got = u32::from_le_bytes(rec[..4].try_into().unwrap());
+            let next = u32::from_le_bytes(rec[4..].try_into().unwrap());
+            if got != want || next != DONE {
+                bad.push(format!(
+                    "cw {cw:#06x} {src:#018x}: {got:#010x} (next {next:#x}), SDM {want:#010x}"
+                ));
+            }
         }
+        assert!(want.len() >= 56, "{what}: {} compared", want.len());
+        assert!(
+            bad.is_empty(),
+            "LLVM, {what}, {} wrong:\n{}",
+            bad.len(),
+            bad.join("\n")
+        );
     }
-    assert!(want.len() >= 56, "{} compared", want.len());
-    assert!(
-        bad.is_empty(),
-        "LLVM, {} wrong:\n{}",
-        bad.len(),
-        bad.join("\n")
-    );
 }

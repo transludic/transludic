@@ -125,7 +125,7 @@ fn emit_planned(
     ir::verify(&r).unwrap_or_else(|e| panic!("{name}: {e}"));
     llvm::tc_check(&r).unwrap_or_else(|e| panic!("{name}: tc_check: {e}"));
     let by_pc = HashMap::from([(r.pc, &r)]);
-    let (generic, native) = llvm::module_tc_linked(&r, &by_pc, &|_| None, false, plan);
+    let (generic, native) = llvm::module_tc_linked(&r, &by_pc, &|_| None, plan);
     let native = native.unwrap_or_else(|| generic.clone());
     (generic, native)
 }
@@ -953,7 +953,6 @@ fn each_round_reaches_the_barrier_with_its_stores_made() {
                 prep: &|k, ctx| ctx.cpu.regs.ebx = [0, 7, 3][k % 3],
                 ..Hooks::none()
             },
-            false,
             native_sse,
             |ll| {
                 // One barrier per head.
@@ -981,7 +980,6 @@ fn the_barrier_checks_fail_without_the_barriers() {
                 [case],
                 1,
                 &Hooks::none(),
-                false,
                 false,
                 |_| {},
             )
