@@ -64,6 +64,19 @@ class Prog:
             r["windows"] = None if r["windows"] == "-" else r["windows"]
             r["callee"] = None if r["callee"] == "-" else int(r["callee"], 16)
             self.sites[r["variant"]].append(r)
+        self.live = collections.defaultdict(dict)  # variant -> pc -> row
+        if os.path.exists(os.path.join(facts, "live.tsv")):
+            for r in rows(os.path.join(facts, "live.tsv")):
+                self.live[r["variant"]][int(r["pc"], 16)] = r
+        self.x87 = {}
+        if os.path.exists(os.path.join(facts, "x87.tsv")):
+            self.x87 = {int(r["pc"], 16): r for r in rows(os.path.join(facts, "x87.tsv"))}
+        self.x87plan = {}
+        if os.path.exists(os.path.join(facts, "x87plan.tsv")):
+            self.x87plan = {int(r["pc"], 16): r for r in rows(os.path.join(facts, "x87plan.tsv"))}
+        self.unset = None
+        if os.path.exists(os.path.join(facts, "unset.tsv")):
+            self.unset = list(rows(os.path.join(facts, "unset.tsv")))
         self.module = {r["variant"]: r for r in rows(os.path.join(facts, "module.tsv"))}
         self.rule = {int(r["pc"], 16): r for r in rows(os.path.join(facts, "flags.tsv"))}
         self.part = {int(r["entry"], 16): r for r in rows(os.path.join(facts, "partfuncs.tsv"))}
@@ -515,6 +528,421 @@ def frame_loads(p):
     return out
 
 
+# ---- 5. Calling convention: registers and stack arguments used
+
+SCRATCH = 0b111  # eax ecx edx
+EAX, ECX, EDX = 1, 2, 4
+CONV_P, CONV_S = "private+ptr", "strict+ptr"
+CONV_THRU = "private+ptr-thru"
+
+
+def h(r, c):
+    return int(r[c], 16)
+
+
+def bits(m):
+    return bin(m).count("1")
+
+
+def label(l, f):
+    """The convention a function looks like, for the report only: by the registers its own instructions and
+    the functions it calls directly use of those it is entered with (private frame), and its cleanup."""
+    known = h(l, "known")
+    if known & (EAX | SAVED) or known & SCRATCH == EDX:
+        return "custom register arguments"
+    if known & SCRATCH == ECX | EDX:
+        return "fastcall"
+    if known & SCRATCH == ECX:
+        return "thiscall"
+    if f["cleanup"] == "0":
+        return "cdecl"
+    if f["cleanup"] in ("?", "noreturn"):
+        return "unknown"
+    return "stdcall"
+
+
+def nargs(m):
+    """Argument words used: None when the number isn't known."""
+    if m >> 31:
+        return None
+    return m.bit_length()
+
+
+AFTER_SET = "computed by the callee"
+AFTER_LOADED = "loaded from memory by the callee on some path"
+AFTER_SAME = "may be as the callee was entered with it"
+
+
+def convention(p, details):
+    out = {}
+    LP, LS, LT = p.live[CONV_P], p.live[CONV_S], p.live[CONV_THRU]
+    FP = p.funcs[CONV_P]
+    if not LP:
+        return out
+    # The checks: a private frame finds no more used than a strict one; what is known used is used; a
+    # register kept isn't one that is always written.
+    bad = []
+    for pc, l in LP.items():
+        s = LS.get(pc)
+        if s is not None:
+            if h(l, "live") & ~h(s, "live"):
+                bad.append(f"{pc:x}: live private {regs(h(l, 'live'))} strict {regs(h(s, 'live'))}")
+            if h(l, "args") & ~h(s, "args") and not h(s, "args") >> 31:
+                bad.append(f"{pc:x}: args private {h(l, 'args'):x} strict {h(s, 'args'):x}")
+        if h(l, "known") & ~h(l, "live"):
+            bad.append(f"{pc:x}: known and not live")
+        f = FP.get(pc)
+        if f is not None and f["why"] == "-" and f["cleanup"] != "noreturn" and h(f, "kept") & h(l, "must_write"):
+            bad.append(f"{pc:x}: kept and always written")
+        t = LT.get(pc)
+        if t is not None and h(l, "live") & ~h(t, "live"):
+            bad.append(f"{pc:x}: live with results the callee's own, not without")
+    out["checks failed"] = bad
+
+    calls = {"direct": collections.Counter(), "indirect": collections.Counter()}  # target -> executed calls
+    for k, s, t, n in p.calls:
+        if k != 1 and t in LP:
+            calls["direct" if k == 2 else "indirect"][t] += n
+    every = calls["direct"] + calls["indirect"]
+    for kind, c in list(calls.items()) + [("all", every)]:
+        total = sum(c.values())
+        out[f"{kind}: executed calls to lowered functions"] = total
+        dead = {v: collections.Counter() for v in ("private", "strict", "thru", "not exposed")}
+        per = collections.Counter()
+        save_only = partial = 0
+        for t, n in c.items():
+            l, s = LP[t], LS.get(t, LP[t])
+            live = h(l, "live") & SCRATCH
+            dead["private"][3 - bits(live)] += n
+            dead["strict"][3 - bits(h(s, "live") & SCRATCH)] += n
+            dead["thru"][3 - bits(h(LT.get(t, l), "live") & SCRATCH)] += n
+            # Without the registers that are only in bytes a callee or a pointer may read.
+            dead["not exposed"][3 - bits(h(l, "used") & SCRATCH)] += n
+            for k, name in enumerate(("eax", "ecx", "edx")):
+                per[name] += n * (live >> k & 1)
+            save_only += n * bool(h(s, "live") & SCRATCH & ~live)
+            partial += n * bool(live and int(l.get("partial_stores") or 0))
+        for v, d in dead.items():
+            for k in range(4):
+                out[f"{kind}: {v}: {k} dead"] = pct(d[k], total)
+        for name in ("eax", "ecx", "edx"):
+            out[f"{kind}: {name} live at entry"] = pct(per[name], total)
+        out[f"{kind}: fewer live with a private frame"] = pct(save_only, total)
+        out[f"{kind}: a live register, and a value with some of a register's bits stored to the frame"] = pct(partial, total)
+
+        # Stack arguments.
+        count = collections.Counter()
+        fwd = collections.Counter()
+        block = collections.Counter()
+        labels = collections.Counter()
+        for t, n in c.items():
+            l = LP[t]
+            a = nargs(h(l, "args"))
+            count["?" if a is None else min(a, 4)] += n
+            labels[label(l, FP[t])] += n
+            if a is None:
+                if h(l, "escaped") & 2:
+                    block["an argument's address goes somewhere"] += n
+                elif l["args_indexed"] == "1":
+                    # Why the offset isn't known: an index, esp after a callee whose cleanup isn't known
+                    # (callee-cleanup), a register a callee handed a stack address back in (callee-writes).
+                    why = l.get("args_why") or "-"
+                    block["an access at an unknown offset" + (f" ({why})" if why != "-" else "")] += n
+                else:
+                    block["more than 31 words"] += n
+                continue
+            if a == 0:
+                continue
+            for k in (1, 2, 3):
+                first = (1 << min(a, k)) - 1
+                if h(l, "args_dirty") & first:
+                    if k == 1:
+                        block["read after a store that may alias it"] += n
+                elif h(l, "args_stored") & first:
+                    if k == 1:
+                        block["the callee stores to it"] += n
+                else:
+                    fwd[k] += n
+        for a in (0, 1, 2, 3, 4, "?"):
+            out[f"{kind}: argument words {a if a != 4 else '4 or more'}"] = pct(count[a], total)
+        for k in (1, 2, 3):
+            out[f"{kind}: first {k} forwardable"] = pct(fwd[k], total)
+        out[f"{kind}: uses no stack argument"] = pct(count[0], total)
+        out[f"{kind}: first argument not forwardable: why"] = block
+        for name in ("cdecl", "stdcall", "thiscall", "fastcall", "custom register arguments", "unknown"):
+            out[f"{kind}: {name}"] = pct(labels[name], total)
+
+    # Live after a return, per executed call from a site the IR has: what the continuation uses of eax, ecx
+    # and edx, and whether the callee always sets it.
+    sites = {r["at"]: r for r in p.sites[CONV_P] if r["kind"] == "call" and r["cont"] != "-"}
+    after = collections.Counter()
+    total = 0
+    odd = collections.Counter()
+    for k, s, t, n in p.calls:
+        r = sites.get(s)
+        if k == 1 or r is None or t not in LP:
+            continue
+        total += n
+        used = h(r, "regs_used") | h(r, "regs_side")
+        # Three cases per register: the callee always computes it; it may come back with a value the
+        # callee loaded from memory, which the analysis doesn't follow (a result, or a saved copy of
+        # what the callee was entered with); it may come back as the callee was entered with it.
+        sets, wild = h(LP[t], "must_write"), h(LP[t], "ret_wild")
+        # By bits where the tables have them: the bits of the register the continuation uses against
+        # those the callee may return with as they were (a bool in al leaves the rest of eax).
+        uses = [int(x, 16) for x in r["bits_after"].split(",")] if r.get("bits_after") else [0xFFFFFFFF] * 3
+        thru = [int(x, 16) for x in LP[t]["pass_bits"].split(",")] if LP[t].get("pass_bits") else [0 if sets >> i & 1 else 0xFFFFFFFF for i in range(3)]
+        after["eax"] += n * bool(used & EAX)
+        after[f"eax, {AFTER_SAME}"] += n * bool(used & EAX and uses[0] & thru[0] and not wild & EAX)
+        for j, bit, name in ((1, ECX, "ecx"), (2, EDX, "edx")):
+            if used & bit:
+                which = AFTER_SET if not uses[j] & thru[j] else AFTER_LOADED if wild & bit else AFTER_SAME
+                after[f"{name}, {which}"] += n
+                if name == "ecx" or which != AFTER_SET:
+                    odd[f"{s:x} -> {t:x} reads {name}, {which}"] += n
+        after["none of the three"] += n * (not used & SCRATCH)
+    out["after: executed calls with a continuation"] = total
+    for c in ["eax", f"eax, {AFTER_SAME}"] + [f"{r}, {w}" for r in ("edx", "ecx") for w in (AFTER_SET, AFTER_LOADED, AFTER_SAME)] + ["none of the three"]:
+        out[f"after: continuation uses {c}"] = pct(after[c], total)
+    out["after: exceptions"] = odd
+    # By function: what something after one of its returns may use (`need_regs`).
+    need = collections.Counter()
+    for t, n in every.items():
+        m = h(LP[t], "need_regs") & SCRATCH
+        need["none" if not m else "eax" if m == EAX else "eax+edx" if m == EAX | EDX else "ecx too"] += n
+    for c in ("none", "eax", "eax+edx", "ecx too"):
+        out[f"by function: callers use {c}"] = pct(need[c], sum(every.values()))
+
+    custom = collections.Counter()
+    for t, n in every.items():
+        if label(LP[t], FP[t]) == "custom register arguments":
+            custom[f"{t:x} ({regs(h(LP[t], 'known'))})"] += n
+    out["custom"] = custom
+    out["custom functions"] = sum(label(l, FP[pc]) == "custom register arguments" for pc, l in LP.items() if pc in FP)
+    out["functions"] = len(LP)
+    for name in ("cdecl", "stdcall", "thiscall", "fastcall", "custom register arguments", "unknown"):
+        out[f"functions: {name}"] = sum(label(l, FP[pc]) == name for pc, l in LP.items() if pc in FP)
+    if details:
+        with open(os.path.join(details, f"{p.name}-convention.txt"), "w") as f:
+            f.write("# pc label known live exposed must_write args executed_calls\n")
+            for t, n in every.most_common():
+                l = LP[t]
+                f.write(
+                    f"{t:x}\t{label(l, FP[t])}\t{regs(h(l, 'known'))}\t{regs(h(l, 'live'))}\t"
+                    f"{regs(h(l, 'exposed'))}\t{regs(h(l, 'must_write'))}\t{h(l, 'args'):x}\t{n}\n"
+                )
+            f.write("# continuations that use ecx, or edx the callee doesn't always set\n")
+            for k, n in odd.most_common():
+                f.write(f"{k}\t{n}\n")
+    return out
+
+
+# ---- 7. Stores that pass argument words
+
+def low_run(m):
+    """The words stored from the first up without a gap."""
+    k = 0
+    while m >> k & 1:
+        k += 1
+    return k
+
+
+ARG_CONDS = ("a: an address of the argument area (caller)", "a: an address of the arguments, or their number unknown (callee)", "b: an exception handler registered or setjmp", "c: the caller reads the slots again", "d: more words than dead registers")
+
+
+def argstores(p, details):
+    """Per executed call from a site the IR has: the whole-word stores the call's own block makes to the
+    words the callee takes as arguments (`pushed`; a callee with facts: the words it uses; any other: the
+    words stored from the first up without a gap, an estimate). Stores made in an earlier block aren't
+    counted."""
+    out = {}
+    LP, FP = p.live[CONV_P], p.funcs[CONV_P]
+    if not LP:
+        return out
+    sites = {r["at"]: r for r in p.sites[CONV_P] if r["kind"] == "call"}
+    setjmp = {r["caller"] for r in p.sites[CONV_P] if r["windows"] and "setjmp" in r["windows"]}
+    total = collections.Counter()
+    fail = collections.Counter()
+    worst = collections.Counter()
+    no_site = calls = used = used_here = 0
+    for k, s, t, n in p.calls:
+        if k == 1:
+            continue
+        calls += n
+        r = sites.get(s)
+        if r is None:
+            no_site += n
+            continue
+        pushed = h(r, "pushed")
+        l = LP.get(t)
+        known = l is not None and not h(l, "args") >> 31
+        if known:
+            used += n * bits(h(l, "args"))
+            used_here += n * bits(h(l, "args") & pushed)
+        words = pushed & h(l, "args") if known else (1 << low_run(pushed)) - 1
+        stores = bits(words)
+        if not stores:
+            continue
+        kind = "indirect" if k == 0 else "direct, callee has facts" if l is not None else "direct, Windows or not lowered"
+        total[kind] += n * stores
+        if kind != "direct, callee has facts":
+            continue
+        c = LP.get(r["caller"])
+        d = None if r["esp"] == "-" else int(r["esp"])
+        span = h(l, "args").bit_length() * 4
+        at = [] if c is None or c["escaped_at"] == "-" else [int(x) for x in c["escaped_at"].split(",")]
+        bad = []
+        if c is None or d is None or c["escaped_wild"] == "1" or any(d <= o < d + span for o in at):
+            bad.append(ARG_CONDS[0])
+        if not known or h(l, "escaped") & 2 or l["args_indexed"] == "1":
+            bad.append(ARG_CONDS[1])
+        if int(l["fs_stores"]) or (c is not None and int(c["fs_stores"])) or r["caller"] in setjmp or t in setjmp:
+            bad.append(ARG_CONDS[2])
+        if h(r, "reread") & words:
+            bad.append(ARG_CONDS[3])
+        dead = 3 - bits(h(l, "live") & SCRATCH)
+        if bits(h(l, "args")) > dead or not known:
+            bad.append(ARG_CONDS[4])
+        for b in bad:
+            fail[b] += n * stores
+        if not bad:
+            total["all four hold"] += n * stores
+        else:
+            worst[f"{s:x} -> {t:x}: {'; '.join(x[:1] for x in bad)}"] += n * stores
+        # Without (d): the first words up to the number of dead registers.
+        if not [b for b in bad if b != ARG_CONDS[4]]:
+            first = 0
+            for i in range(32):
+                if h(l, "args") >> i & 1 and bits(h(l, "args") & ((1 << (i + 1)) - 1)) <= dead:
+                    first |= 1 << i
+            total["a, b, c hold and the word fits"] += n * bits(words & first)
+    every = sum(total[k] for k in ("indirect", "direct, callee has facts", "direct, Windows or not lowered"))
+    out["executed argument stores"] = every
+    out["per executed call"] = every / calls if calls else None
+    out["argument words used by callees with facts, per executed call"] = used / calls if calls else None
+    out["of them stored in the call's own block"] = pct(used_here, used)
+    out["executed calls from sites the IR doesn't have"] = pct(no_site, calls)
+    for k in ("direct, callee has facts", "indirect", "direct, Windows or not lowered", "all four hold", "a, b, c hold and the word fits"):
+        out[k] = pct(total[k], every)
+    for c in ARG_CONDS:
+        out[f"fails {c}"] = pct(fail[c], every)
+    out["worst"] = worst
+    # Static: the same stores over all call sites, against the guest instructions lowered.
+    static = 0
+    for r in sites.values():
+        l = LP.get(r["target"]) if r["target"] is not None else None
+        known = l is not None and not h(l, "args") >> 31
+        static += bits(h(r, "pushed") & h(l, "args") if known else (1 << low_run(h(r, "pushed"))) - 1)
+    instrs = sum(int(r["instrs"]) for r in FP.values())
+    out["static: argument stores"] = static
+    out["static: guest instructions lowered"] = instrs
+    out["static: share of the instructions"] = pct(static, instrs)
+    if details:
+        with open(os.path.join(details, f"{p.name}-argstores.txt"), "w") as f:
+            f.write("# site -> callee: conditions that fail (first letters)\texecuted stores\n")
+            for k, n in worst.most_common(200):
+                f.write(f"{k}\t{n}\n")
+    return out
+
+
+# ---- 6. x87 control word and stack depth
+
+X87_WHY = ((1, "own instruction"), (32, "paths disagree"), (8, "pointer callee"), (16, "code not held"), (64, "way out that says nothing"), (4, "Windows callee"), (2, "divide"))
+
+
+X87_IFS = (("Windows functions keep both", 4), ("divides left out", 2), ("ways out that say nothing left out", 64), ("all three", 70))
+
+
+def x87_why(mask):
+    return "+".join(name for bit, name in X87_WHY if mask & bit) or "-"
+
+
+def x87(p):
+    out = {}
+    X = p.x87
+    if not X:
+        return out
+    returns = collections.Counter()
+    for k, s, t, n in p.calls:
+        if k != 1 and t in X:
+            returns[t] += n
+    total = sum(returns.values())
+    c = collections.Counter()
+    why_cw, why_st = collections.Counter(), collections.Counter()
+    for t, n in returns.items():
+        r = X[t]
+        cw, st, net = h(r, "cw"), h(r, "st"), int(r["net"])
+        if st == 0x80:  # no return
+            c["no return"] += n
+            continue
+        c["cw kept"] += n * (cw == 0)
+        c["depth known"] += n * (st == 0)
+        c["both"] += n * (cw == 0 and st == 0)
+        if cw == 0 and st == 0:
+            c["both, net 0" if net == 0 else "both, net +1" if net == 1 else "both, other net"] += n
+        for name, drop in X87_IFS:
+            c[f"both, {name}"] += n * (cw & ~drop == 0 and st & ~drop == 0)
+        c["rust keeps"] += n * (r["rust_keeps"] == "1")
+        for mask, into in ((cw, why_cw), (st, why_st)):
+            if mask:
+                into[next(name for bit, name in X87_WHY if mask & bit)] += n
+    out["executed returns"] = total
+    for k in ["cw kept", "depth known", "both", "both, net 0", "both, net +1", "both, other net"] + [f"both, {name}" for name, _ in X87_IFS] + ["rust keeps", "no return"]:
+        out[k] = pct(c[k], total)
+    out["why cw"], out["why st"] = why_cw, why_st
+    out["functions"] = len(X)
+    out["functions: cw kept"] = sum(h(r, "cw") == 0 for r in X.values())
+    out["functions: rust keeps"] = sum(r["rust_keeps"] == "1" for r in X.values())
+    out["functions: rust keeps, facts don't"] = [f"{pc:x} ({x87_why(h(r, 'cw'))})" for pc, r in X.items() if r["rust_keeps"] == "1" and h(r, "cw")]
+    lost = collections.Counter()
+    for pc, r in X.items():
+        if r["rust_keeps"] == "1" and h(r, "cw"):
+            lost[x87_why(h(r, "cw"))] += 1
+    out["functions: rust keeps, facts don't: why"] = lost
+    out["functions: facts keep, rust doesn't"] = sum(r["rust_keeps"] != "1" and h(r, "cw") == 0 for r in X.values())
+    out["functions: depth known"] = sum(h(r, "st") == 0 for r in X.values())
+    # Rust mode's static x87 plan: the depth it has the function return with (entered empty).
+    both = [(pc, int(r["net"]), int(r["rust_ret"])) for pc, r in X.items() if h(r, "st") == 0 and r["rust_ret"] != "-"]
+    out["functions: depth known, and a rust plan"] = len(both)
+    out["functions: depth differs from rust's plan"] = [f"{pc:x}: {a} rust {b}" for pc, a, b in both if a != b]
+    out["functions: rust plan"] = sum(r["rust_ret"] != "-" for r in X.values())
+    # Rust mode's static plans for the functions with x87 code, and what the proven depths would add.
+    P = p.x87plan
+    entered = collections.Counter()
+    for k, s, t, n in p.calls:
+        if k != 1:
+            entered[t] += n
+    groups = {
+        "plan": [pc for pc, r in P.items() if r["refused"] == "-"],
+        "refused": [pc for pc, r in P.items() if r["refused"] != "-"],
+        "gains a plan": [pc for pc, r in P.items() if r["refused"] != "-" and r["refused_given"] == "-"],
+        "loses its plan": [pc for pc, r in P.items() if r["refused"] == "-" and r["refused_given"] != "-"],
+    }
+    for g, pcs in groups.items():
+        out[f"x87 functions: {g}"] = len(pcs)
+        out[f"x87 instructions: {g}"] = sum(int(P[pc]["instrs"]) for pc in pcs)
+        out[f"executed calls: {g}"] = sum(entered[pc] for pc in pcs)
+        out[f"sample share: {g}"] = round(sum(p.weight.get(w, 0.0) for w in {p.whole(pc) for pc in pcs}), 2) if p.weight else None
+    out["x87 functions"] = len(P)
+    out["loses"] = [f"{pc:x}: {P[pc]['refused_given']}" for pc in groups["loses its plan"]]
+    return out
+
+
+# ---- 8. Unset locals (a diagnostic)
+
+def unset(p):
+    out = {}
+    if p.unset is None:
+        return out
+    by = collections.Counter(r["class"] for r in p.unset)
+    for c in ("certain", "maybe", "pointer"):
+        out[c] = by[c]
+        out[f"functions: {c}"] = len({r["func"] for r in p.unset if r["class"] == c})
+    out["lowered functions"] = len(p.funcs["private"])
+    out["list"] = [f"{r['func']}:{r['block']} at {r['at']} size {r['size']}" for r in p.unset if r["class"] == "certain"]
+    return out
+
+
 # ---- regflow
 
 def regflow(p, details):
@@ -651,6 +1079,10 @@ def main():
     D = {p.name: frame_loads(p) for p in progs}
     R = {p.name: regflow(p, a.details) for p in progs}
     S = {p.name: static_counts(p) for p in progs}
+    V = {p.name: convention(p, a.details) for p in progs}
+    X = {p.name: x87(p) for p in progs}
+    A = {p.name: argstores(p, a.details) for p in progs}
+    U = {p.name: unset(p) for p in progs}
 
     def cols_of(d):
         return lambda n, c: d[n].get(c)
@@ -796,6 +1228,119 @@ def main():
             [f"{variant}: {c}" for c in ("loads", "known offset", "known offset, frame doesn't escape", "hot, weighted: known offset", "hot, weighted: known offset, frame doesn't escape", "functions whose frame escapes")],
             cols_of(D),
         )
+
+    if any(V.values()):
+        print("\n## 5. Calling convention: registers and stack arguments used")
+        print("\nFacts of the rule's variants (`private+ptr`, `strict+ptr`). Weights: executed calls to lowered functions, from the Rust-mode call profile.")
+        failed = {n: V[n]["checks failed"][:5] for n in names if V[n].get("checks failed")}
+        print(f"\nChecks (private finds no more used than strict; known used is used; kept isn't always written; results the callee's own find no more used than without): {failed or 'all hold'}")
+        for kind in ("direct", "indirect"):
+            table(
+                f"Of eax, ecx, edx: how many are dead at the callee's entry ({kind} calls; percent of executed calls to lowered functions)",
+                names,
+                [f"{kind}: private: {k} dead" for k in range(4)]
+                + [f"{kind}: strict: {k} dead" for k in range(4)]
+                + [f"{kind}: not exposed: 3 dead", f"{kind}: thru: 3 dead", f"{kind}: fewer live with a private frame", f"{kind}: a live register, and a value with some of a register's bits stored to the frame", f"{kind}: executed calls to lowered functions"],
+                cols_of(V),
+            )
+            table(
+                f"Which are live at the callee's entry ({kind} calls; private frame)",
+                names,
+                [f"{kind}: {r} live at entry" for r in ("eax", "ecx", "edx")],
+                cols_of(V),
+            )
+            table(
+                f"Stack argument words the callee uses, and whether the first ones could be passed in registers ({kind} calls; private frame)",
+                names,
+                [f"{kind}: argument words {a}" for a in (0, 1, 2, 3, "4 or more", "?")]
+                + [f"{kind}: first {k} forwardable" for k in (1, 2, 3)],
+                cols_of(V),
+            )
+            print(f"\n### Why the first argument can't be forwarded ({kind} calls; share of those calls)\n")
+            for n in names:
+                print(f"- {n}: {top(V[n][f'{kind}: first argument not forwardable: why'])}")
+            table(
+                f"What the callee looks like ({kind} calls; a label for the report, by its known register uses and its cleanup)",
+                names,
+                [f"{kind}: {c}" for c in ("cdecl", "stdcall", "thiscall", "fastcall", "custom register arguments", "unknown")],
+                cols_of(V),
+            )
+        table(
+            "After the return: what the call's continuation uses of eax, ecx, edx (percent of executed calls to lowered functions from sites with a continuation)",
+            names,
+            [f"after: continuation uses {c}" for c in ["eax", f"eax, {AFTER_SAME}"] + [f"{r}, {w}" for r in ("edx", "ecx") for w in (AFTER_SET, AFTER_LOADED, AFTER_SAME)] + ["none of the three"]]
+            + ["after: executed calls with a continuation"],
+            cols_of(V),
+        )
+        table(
+            "By function: what any caller's continuation may use after its returns (percent of executed calls)",
+            names,
+            [f"by function: callers use {c}" for c in ("none", "eax", "eax+edx", "ecx too")],
+            cols_of(V),
+        )
+        print("\n### Continuations that use ecx, or edx the callee doesn't always compute (site -> callee: executed calls)\n")
+        for n in names:
+            print(f"- {n}: {top(V[n]['after: exceptions'], 5)}")
+        print("\n### Custom register arguments (function (registers): share of executed calls to such functions)\n")
+        for n in names:
+            print(f"- {n}: {V[n]['custom functions']} of {V[n]['functions']} functions; {top(V[n]['custom'], 5)}")
+        table("The labels per function (counts)", names, [f"functions: {c}" for c in ("cdecl", "stdcall", "thiscall", "fastcall", "custom register arguments", "unknown")], cols_of(V))
+
+    if any(X.values()):
+        print("\n## 6. x87 control word and stack depth at returns")
+        table(
+            "Executed returns of lowered functions whose callee (with its callees) is shown to keep the x87 control word, and to return with a known x87 stack depth (percent)",
+            names,
+            ["cw kept", "depth known", "both", "both, net 0", "both, net +1", "both, other net"] + [f"both, {name}" for name, _ in X87_IFS] + ["rust keeps", "no return", "executed returns"],
+            cols_of(X),
+        )
+        print("\n### Why the control word may change (share of executed returns where it may)\n")
+        for n in names:
+            print(f"- {n}: {top(X[n]['why cw'])}")
+        print("\n### Why the depth isn't known\n")
+        for n in names:
+            print(f"- {n}: {top(X[n]['why st'])}")
+        table("Functions (counts)", names, ["functions", "functions: cw kept", "functions: rust keeps", "functions: facts keep, rust doesn't", "functions: depth known"], cols_of(X))
+        lost = {n: X[n]["functions: rust keeps, facts don't"][:8] for n in names if X[n].get("functions: rust keeps, facts don't")}
+        print(f"\nFunctions Rust mode has keep the control word and the facts don't: {lost or 'none'}")
+        print("\nThe same by the facts' reason (functions):\n")
+        for n in names:
+            why = X[n].get("functions: rust keeps, facts don't: why")
+            if why:
+                print(f"- {n}: {dict(why)}")
+        differ = {n: X[n]["functions: depth differs from rust's plan"][:8] for n in names if X[n].get("functions: depth differs from rust's plan")}
+        print(f"\nFunctions whose known depth differs from Rust mode's x87 plan: {differ or 'none'}")
+        table("Depth against Rust mode's plan (counts)", names, ["functions: depth known", "functions: rust plan", "functions: depth known, and a rust plan"], cols_of(X))
+        if any(X[n].get("x87 functions") for n in names):
+            print("\n### Rust mode's static x87 plan, and what the proven return depths would add")
+            print("\nPer function with x87 code: whether the static plan (x87 values as local doubles) takes it as built, and whether it would with each callee's return depth taken from the facts where they prove one (the callee returns with that many more values and touches none of its caller's), so that a call to such a callee may have values on the stack. x87 instructions are static counts; executed calls are entries of the function (call profile); the sample share is the function's share of the IR build's samples. Executed x87 operations weren't counted: the profile has calls, not blocks.")
+            cols = ["x87 functions", "x87 functions: refused", "x87 functions: gains a plan", "x87 instructions: refused", "x87 instructions: gains a plan", "executed calls: refused", "executed calls: gains a plan", "sample share: refused", "sample share: gains a plan", "x87 functions: loses its plan"]
+            table("Functions the plan refuses, and those it would take with the proven depths", names, cols, cols_of(X))
+            lost = {n: X[n]["loses"] for n in names if X[n].get("loses")}
+            if lost:
+                print(f"\nFunctions that lose their plan with the proven depths: {lost}")
+
+    if any(A.values()):
+        print("\n## 7. Stores that pass argument words")
+        print("\nPer executed call from a call site the IR has: the whole-word stores its own block makes to the words the callee takes as arguments (a callee with facts: the words it uses; any other: the words stored from the first up without a gap, an estimate). Stores in an earlier block aren't counted. Conditions, for direct calls to functions with facts: (a) no address of the argument area is formed, in the caller (an address that leaves it at an offset in the area, or at an unknown offset) or the callee (an argument's address taken, an access at an unknown offset, more than 31 words); (b) neither stores through fs (an exception handler's registration) nor calls an imported setjmp; (c) the caller's continuation doesn't read the words before it stores to them; (d) the callee uses no more argument words than eax, ecx, edx are dead at its entry.")
+        table(
+            "Executed argument stores: where they are, and the share at direct calls to functions with facts where all four hold (percent of executed argument stores)",
+            names,
+            ["direct, callee has facts", "indirect", "direct, Windows or not lowered", "all four hold", "a, b, c hold and the word fits"]
+            + [f"fails {c}" for c in ARG_CONDS]
+            + ["executed argument stores", "per executed call", "argument words used by callees with facts, per executed call", "of them stored in the call's own block", "executed calls from sites the IR doesn't have"],
+            cols_of(A),
+        )
+        table("Static: argument stores at call sites against the guest instructions lowered", names, ["static: argument stores", "static: guest instructions lowered", "static: share of the instructions"], cols_of(A))
+
+    if any(U.values()):
+        print("\n## 8. Unset locals (a diagnostic; static counts, private frame)")
+        print("\nLoads of bytes of a function's own frame (below its entry esp) that it may use before it stored them. certain: no path from the entry stores to them and no address at or below them is passed out; maybe: some path stores to them (or may, at an offset that isn't known) and one doesn't; pointer: no path of the function stores to them, but an address at or below them goes to a callee or into memory, so what gets it may have set them. A load whose value goes nowhere isn't counted.")
+        table("Loads, and the functions that have one (counts)", names, ["certain", "maybe", "pointer", "functions: certain", "functions: maybe", "functions: pointer", "lowered functions"], cols_of(U))
+        print("\n### The certain ones (function:block at offset-from-entry-esp)\n")
+        for n in names:
+            if U[n].get("list"):
+                print(f"- {n}: {', '.join(U[n]['list'][:12])}{' ...' if len(U[n]['list']) > 12 else ''}")
 
     print("\n## Against regflow (private frame; lowered functions)\n")
     total = collections.Counter()

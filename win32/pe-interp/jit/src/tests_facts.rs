@@ -24,6 +24,9 @@ const STRICT: Options = Options {
     pointer: POINTER_UNKNOWN,
     fault_flags: true,
     pointer_tails: false,
+    pointer_regs: POINTER_REGS_UNKNOWN,
+    abi_results: true,
+    unset: false,
 };
 const PRIVATE: Options = Options {
     mode: Mode::Private,
@@ -77,6 +80,16 @@ fn checked(facts: &Facts) {
                 "{pc:x}"
             );
         }
+        // The backward pass over registers agrees with the forward facts: a register kept is
+        // one that may come back, and a use the forward rule finds is a use.
+        if s.cleanup != Cleanup::NoReturn && f.lost().is_none() {
+            assert_eq!(s.kept & s.must_write, 0, "{pc:x}: kept and written");
+            assert_eq!(s.reads & !s.live, 0, "{pc:x}: read and not live");
+        }
+        assert_eq!(s.live, f.live.regs | f.live.exposed, "{pc:x}");
+        assert_eq!(s.live_exposed, f.live.exposed & !f.live.regs, "{pc:x}");
+        assert_eq!(s.live_known & !s.live, 0, "{pc:x}");
+        assert_eq!(s.ret_wild & s.must_write, 0, "{pc:x}");
         for x in f.sites.iter().filter(|x| x.kind == SiteKind::Call) {
             let all = (x.after[0] | x.after[1] | x.after[2]) & ARITH;
             assert!(!x.flags_dead || all == 0, "{:x}: {all:x}", x.at);
@@ -129,6 +142,11 @@ fn save_and_restore_is_private_only() {
     // Saving it isn't reading it (private); strict sees a store of it. ecx is the branch's.
     assert_eq!(p.sum.reads, 1 << 1);
     assert_eq!(s.sum.reads, 1 << EBX | 1 << 1);
+    assert_eq!(p.sum.live, 1 << 1);
+    assert_eq!(s.sum.live, 1 << EBX | 1 << 1);
+    // It comes back (private: shown; strict: out of memory, so it may), the rest untouched.
+    assert_eq!(p.sum.must_write, 0);
+    assert_eq!(s.sum.must_write, 0);
     // In one block the front end forwards it, and strict keeps it too.
     let (s, _) = both(|a| {
         a.push(ebx)?;
@@ -1739,4 +1757,1032 @@ fn breakpoint_contexts() {
     let trap = F + 5;
     let quiet = analyze(&refs, PRIVATE, &|at| (at == trap).then_some(0));
     assert_eq!(quiet.funcs[&F].sites[0].after.map(|m| m & ARITH), [0; 3]);
+}
+
+// Registers and arguments used (C2 of the plan): live at entry, live after a return, the
+// argument words.
+
+const EAX: u8 = 1 << 0;
+const ECX: u8 = 1 << 1;
+const EDX: u8 = 1 << 2;
+
+#[test]
+fn zeroing_is_no_read() {
+    let (s, p) = both(|a| {
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.sum.live, 0);
+        assert_eq!(f.sum.reads, 0);
+        assert_eq!(f.sum.must_write, EAX);
+        assert_eq!(f.live.survive, ALL & !EAX);
+        assert_eq!(f.sum.args, 0);
+    }
+    let (s, p) = both(|a| {
+        a.or(eax, -1)?;
+        a.sub(ecx, ecx)?;
+        a.and(edx, 0)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.sum.live, 0);
+        assert_eq!(f.sum.must_write, EAX | ECX | EDX);
+    }
+}
+
+#[test]
+fn live_at_entry() {
+    // ecx and edx are read before they are written; eax is written first.
+    let (s, p) = both(|a| {
+        a.mov(eax, ecx)?;
+        a.add(eax, edx)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.sum.live, ECX | EDX);
+        assert_eq!(f.sum.must_write, EAX);
+    }
+    // A value that only comes back in another register is used; in its own it isn't.
+    let (s, p) = both(|a| {
+        a.mov(eax, ecx)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.sum.live, ECX);
+        assert_eq!(f.live.survive, ALL & !EAX);
+    }
+    // Written on one path only: it may come back, and the other path's read counts.
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.mov(ecx, 1u32)?;
+        a.set_label(&mut l)?;
+        a.add(eax, ecx)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.sum.live, EAX | ECX);
+        assert_eq!(f.sum.must_write, EAX);
+    }
+    // A way out that says nothing shows every register; that is no use.
+    let (s, p) = both(|a| {
+        a.mov(eax, 1u32)?;
+        a.ud2()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.sum.live, 0);
+        assert_eq!(f.sum.live_side, ALL & !EAX);
+    }
+}
+
+#[test]
+fn room_for_a_local_is_no_read() {
+    // `push ecx` makes room: the slot is written before it is read. The store of ecx is a
+    // use with a strict frame only. (Two blocks: within one the front end forwards.)
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.push(ecx)?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.mov(dword_ptr(esp), 5u32)?;
+        a.mov(edx, dword_ptr(esp))?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    assert_eq!(p.sum.live, EAX);
+    assert_eq!(p.live.exposed, 0);
+    assert_eq!(s.sum.live, EAX | ECX);
+    assert_eq!(p.sum.must_write, ECX | EDX);
+    assert!(p.live.frame.ranges().is_empty());
+    // Read back before anything is stored there: a use, and ecx comes back as it was.
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.push(ecx)?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.mov(edx, dword_ptr(esp))?;
+        a.add(edx, 1)?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    assert_eq!(p.sum.live, EAX | ECX);
+    assert_eq!(s.sum.live, EAX | ECX);
+    assert_eq!(p.sum.must_write, EDX);
+    assert_eq!(p.live.survive & ECX, ECX);
+    // A local read on a path that didn't store it: bytes of the frame used before set.
+    let (_, p) = both(|a| {
+        let mut l = a.create_label();
+        a.sub(esp, 8)?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.mov(dword_ptr(esp), 5u32)?;
+        a.set_label(&mut l)?;
+        a.mov(edx, dword_ptr(esp))?;
+        a.add(edx, dword_ptr(esp + 4))?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert_eq!(p.live.frame.ranges(), &[(-8, 0)]);
+}
+
+#[test]
+fn room_whose_address_goes_out_is_exposed() {
+    // An out-parameter in a slot `push ecx` made: G gets its address and may read it.
+    let f: Body = |a| {
+        a.push(ecx)?;
+        a.mov(eax, esp)?;
+        a.push(eax)?;
+        a.call(G as u64)?;
+        a.add(esp, 4)?;
+        a.pop(ecx)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(eax, dword_ptr(eax))?;
+        a.ret()
+    };
+    let got = facts(&[region(F, f), region(G, g)], PRIVATE);
+    let (ff, gf) = (&got.funcs[&F], &got.funcs[&G]);
+    assert_eq!(gf.sum.args, 1);
+    assert_eq!(gf.sum.live, 0);
+    assert_eq!(ff.live.escaped, 1);
+    assert_eq!(ff.live.regs, 0);
+    assert_eq!(ff.live.exposed, ECX);
+    assert_eq!(ff.sum.live, ECX);
+    // Without the address going anywhere the slot is nobody's but F's.
+    let f: Body = |a| {
+        a.push(ecx)?;
+        a.push(1)?;
+        a.call(G as u64)?;
+        a.add(esp, 4)?;
+        a.pop(ecx)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    };
+    let got = facts(&[region(F, f), region(G, g)], PRIVATE);
+    assert_eq!(got.funcs[&F].sum.live, 0);
+    assert_eq!(got.funcs[&F].live.escaped, 0);
+    // A callee nothing is known of may take any number of arguments: it may read the slot.
+    let f: Body = |a| {
+        a.push(ecx)?;
+        a.push(1)?;
+        a.call(eax)?;
+        a.pop(ecx)?;
+        a.pop(ecx)?;
+        a.ret()
+    };
+    let got = facts(&[region(F, f)], PRIVATE);
+    assert_eq!(got.funcs[&F].live.exposed, ECX);
+    assert_eq!(got.funcs[&F].live.regs, ALL);
+}
+
+#[test]
+fn arguments_used() {
+    let (s, p) = both(|a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(eax, dword_ptr(esp + 12))?;
+        a.mov(dword_ptr(esp + 8), eax)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.sum.args, 0b101);
+        assert_eq!(f.live.args_loaded, 0b101);
+        assert_eq!(f.live.args_stored, 0b010);
+        assert_eq!(f.live.args_dirty, 0);
+        assert!(!f.live.args_indexed);
+        assert_eq!(f.live.escaped, 0);
+    }
+    // An argument only handed back is used too; one loaded and dropped isn't (private).
+    let (s, p) = both(|a| {
+        a.mov(ecx, dword_ptr(esp + 8))?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.xor(ecx, ecx)?;
+        a.ret_1(8)
+    });
+    assert_eq!(p.sum.args, 0b01);
+    assert_eq!(s.sum.args, 0b11);
+    assert_eq!(p.live.args_loaded, 0b11);
+    // A word stored to before it is read isn't the caller's; a load after a store through a
+    // pointer may not see what the caller put there.
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.mov(dword_ptr(ecx), 1u32)?;
+        a.mov(dword_ptr(esp + 8), edx)?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.add(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    });
+    assert_eq!(p.sum.args, 0b01);
+    assert_eq!(p.sum.live, EAX | ECX | EDX);
+    for f in [&s, &p] {
+        assert_eq!(f.live.args_dirty, 0b11);
+        assert_eq!(f.live.args_stored, 0b10);
+    }
+    // An argument's address that goes somewhere, and an index into the arguments.
+    let (_, p) = both(|a| {
+        a.lea(eax, dword_ptr(esp + 4))?;
+        a.mov(dword_ptr(ecx), eax)?;
+        a.ret()
+    });
+    assert_eq!(p.live.escaped, 2);
+    assert_eq!(p.sum.args, 1 << 31);
+    let (_, p) = both(|a| {
+        a.mov(eax, dword_ptr(esp + ecx * 4 + 4))?;
+        a.ret()
+    });
+    assert!(p.live.args_indexed);
+    assert_eq!(p.sum.args, !0);
+    assert_eq!(p.live.escaped, 0);
+}
+
+#[test]
+fn callee_arguments_and_registers() {
+    // G uses ecx and its second argument word. F hands it edx in ecx and its own first
+    // argument as the second; the first word it pushes is never read.
+    let f: Body = |a| {
+        a.mov(ecx, edx)?;
+        a.push(dword_ptr(esp + 4))?;
+        a.push(ebx)?;
+        a.call(G as u64)?;
+        a.add(esp, 8)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.add(eax, ecx)?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g)];
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&regions, opt);
+        let (ff, gf) = (&got.funcs[&F], &got.funcs[&G]);
+        assert_eq!(gf.sum.live, ECX);
+        assert_eq!(gf.sum.args, 0b10);
+        assert_eq!(gf.sum.must_write, EAX);
+        assert_eq!(ff.sum.args, 0b01);
+        assert_eq!(ff.sites[0].esp, Some(-8));
+        if opt.mode == Mode::Private {
+            // ebx only goes to a word nobody reads; strict sees its store.
+            assert_eq!(ff.sum.live, EDX);
+            assert_eq!(ff.sum.must_write, EAX | ECX);
+            // The continuation reads neither argument word again.
+            assert_eq!(ff.sites[0].reread & 0b11, 0);
+        } else {
+            assert_eq!(ff.sum.live, EDX | 1 << EBX);
+        }
+    }
+}
+
+#[test]
+fn live_after_a_return() {
+    // F uses eax and edx after G; G sets eax only, so F's own edx is what it adds.
+    let f: Body = |a| {
+        a.call(G as u64)?;
+        a.add(eax, edx)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.mov(eax, 1u32)?;
+        a.ret()
+    };
+    let h: Body = |a| {
+        a.call(G as u64)?;
+        a.ret()
+    };
+    const H: u32 = 0x3000;
+    let regions = [region(F, f), region(G, g), region(H, h)];
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&regions, opt);
+        let site = &got.funcs[&F].sites[0];
+        assert_eq!(site.regs_after[0], EAX | EDX);
+        assert_eq!(got.funcs[&G].sum.must_write, EAX);
+        assert_eq!(got.funcs[&F].sum.live, EDX);
+        // H returns with what G left: its callers' business.
+        assert_eq!(got.funcs[&H].sites[0].regs_after, [0, 0, ALL]);
+        assert_eq!(got.funcs[&H].sum.must_write, EAX);
+        let none = BTreeSet::new();
+        let nobody = Callers {
+            open: &|_| false,
+            direct: &none,
+            indirect: 0,
+        };
+        let (need, indirect) = return_regs(&got, &nobody, 0);
+        assert_eq!(need[&G], EAX | EDX);
+        assert_eq!(need[&F], 0);
+        assert_eq!(indirect, 0);
+        // H's address is somewhere: a caller outside may use eax after it, and so after G.
+        let open = Callers {
+            open: &|pc| pc == H,
+            ..nobody
+        };
+        let (need, _) = return_regs(&got, &open, EAX);
+        assert_eq!(need[&H], EAX);
+        assert_eq!(need[&F], 0);
+    }
+}
+
+#[test]
+fn callees_through_pointers_and_registers() {
+    // Nothing known of them: every register is used at the call. With the callees closed
+    // over the functions whose address is somewhere, what those use.
+    let f: Body = |a| {
+        a.mov(ecx, esi)?;
+        a.call(eax)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.mov(eax, ecx)?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g)];
+    let got = facts(&regions, PRIVATE);
+    assert_eq!(got.funcs[&F].sum.live, ALL & !ECX);
+    let refs = regions.iter().collect::<Vec<_>>();
+    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G, [0; 3]);
+    checked(&closed);
+    // eax is the target; esi goes in ecx; edx is what a callee outside may use.
+    assert_eq!(closed.funcs[&F].sum.live, EAX | EDX | 1 << ESI);
+    assert_eq!(closed.funcs[&F].sum.live_known, EAX);
+    // G and a callee outside return with eax their own; G hands ecx and edx back.
+    assert_eq!(closed.funcs[&F].sum.must_write, EAX | ECX);
+}
+
+#[test]
+fn results_of_callees_outside() {
+    // eax after a Windows function, and after a callee through a pointer that is no function
+    // here, is the callee's: no read of what the caller had in it.
+    const W: u32 = F + 2;
+    let f: Body = |a| {
+        a.push(1)?;
+        a.call(NOWHERE as u64)?;
+        a.test(eax, eax)?;
+        a.mov(eax, ecx)?;
+        a.ret()
+    };
+    let at = ips(F, f)[1];
+    assert_eq!(at, W);
+    let r = [region(F, f)];
+    let refs = r.iter().collect::<Vec<_>>();
+    let windows = |x: u32| (x == W).then_some(DF);
+    let said = analyze(&refs, PRIVATE, &windows);
+    checked(&said);
+    // ecx after it is the callee's too: its read asks nothing of F's caller.
+    assert_eq!(said.funcs[&F].sum.live, 0);
+    assert_eq!(said.funcs[&F].sum.must_write, EAX | ECX | EDX);
+    assert_eq!(said.funcs[&F].sites[0].regs_after[0], EAX | ECX);
+    // With nothing said of what it leaves, both are reads of what F was entered with.
+    let thru = Options {
+        abi_results: false,
+        ..PRIVATE
+    };
+    let not = analyze(&refs, thru, &windows);
+    assert_eq!(not.funcs[&F].sum.live, EAX | ECX);
+    // Through a pointer, no function's address anywhere: a callee outside.
+    let g: Body = |a| {
+        a.call(esi)?;
+        a.test(eax, eax)?;
+        a.ret()
+    };
+    let r = [region(F, g)];
+    let refs = r.iter().collect::<Vec<_>>();
+    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|_| false, [0; 3]);
+    // It may take register arguments in eax, ecx and edx.
+    assert_eq!(closed.funcs[&F].sum.live, EAX | ECX | EDX | 1 << ESI);
+    assert_eq!(closed.funcs[&F].sum.live_known, 1 << ESI);
+    assert_eq!(closed.funcs[&F].sum.must_write, EAX | ECX | EDX);
+    let (open, ..) = analyze_closed(&refs, thru, &|_| None, &|_| false, [0; 3]);
+    assert_eq!(open.funcs[&F].sum.must_write, 0);
+}
+
+#[test]
+fn exposed_stays_apart_through_callers() {
+    // G leaves ecx in a slot a callee nothing is known of may read; F only calls G.
+    let g: Body = |a| {
+        a.push(ecx)?;
+        a.push(1)?;
+        a.call(esi)?;
+        a.pop(ecx)?;
+        a.pop(ecx)?;
+        a.ret()
+    };
+    let f: Body = |a| {
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let r = [region(F, f), region(G, g)];
+    let refs = r.iter().collect::<Vec<_>>();
+    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|_| false, [0; 3]);
+    checked(&closed);
+    for pc in [F, G] {
+        let s = closed.funcs[&pc].sum;
+        assert_eq!(
+            s.live_exposed, 0,
+            "{pc:x}: ecx is a register argument's too"
+        );
+        assert_eq!(s.live & ECX, ECX);
+    }
+    // With ecx set before the call, only the slot shows it.
+    let g: Body = |a| {
+        a.push(ecx)?;
+        a.push(1)?;
+        a.xor(ecx, ecx)?;
+        a.xor(eax, eax)?;
+        a.xor(edx, edx)?;
+        a.call(esi)?;
+        a.pop(ecx)?;
+        a.pop(ecx)?;
+        a.ret()
+    };
+    let r = [region(F, f), region(G, g)];
+    let refs = r.iter().collect::<Vec<_>>();
+    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|_| false, [0; 3]);
+    checked(&closed);
+    for pc in [F, G] {
+        let s = closed.funcs[&pc].sum;
+        assert_eq!(s.live_exposed, ECX, "{pc:x}");
+        assert_eq!(s.live & !s.live_exposed, 1 << ESI, "{pc:x}");
+    }
+}
+
+#[test]
+fn back_by_arithmetic_is_kept() {
+    let (s, p) = both(|a| {
+        let mut l = a.create_label();
+        a.inc(ecx)?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.dec(ecx)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert!(kept(f, 1));
+        assert_eq!(f.sum.must_write, 0);
+        assert_eq!(f.sum.live, EAX | ECX);
+    }
+}
+
+#[test]
+fn recursion_and_registers() {
+    // F calls itself: what it uses holds through the cycle.
+    let f: Body = |a| {
+        let mut l = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(l)?;
+        a.dec(ecx)?;
+        a.call(F as u64)?;
+        a.set_label(&mut l)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    };
+    // With a private frame eax comes back as the argument word; without one a load may bring
+    // back anything, the eax the function was entered with too.
+    for (opt, written) in [(STRICT, 0), (PRIVATE, EAX)] {
+        let got = facts(&[region(F, f)], opt);
+        let s = got.funcs[&F].sum;
+        assert_eq!(s.live, ECX);
+        assert_eq!(s.args, 0b1);
+        assert_eq!(s.must_write, written);
+        assert_eq!(s.ret_wild, EAX & !written);
+        // Either way eax never comes back as it was by the function's own doing.
+        assert_eq!(got.funcs[&F].live.survive & EAX, 0);
+    }
+}
+
+#[test]
+fn x87_control_word_and_depth() {
+    let x87 = |body: Body| {
+        let (s, p) = both(body);
+        let of = |f: &FuncFacts| (f.sum.x87_cw, f.sum.x87_st, f.sum.x87_net);
+        assert_eq!(of(&s), of(&p));
+        of(&s)
+    };
+    // A load and a store with a pop: as it was.
+    let kept = x87(|a| {
+        a.fld(qword_ptr(esp + 4))?;
+        a.fadd_2(st0, st0)?;
+        a.fstp(qword_ptr(esp + 4))?;
+        a.ret()
+    });
+    assert_eq!(kept, (0, 0, 0));
+    // A result.
+    let result = x87(|a| {
+        a.fld(qword_ptr(esp + 4))?;
+        a.ret()
+    });
+    assert_eq!(result, (0, 0, 1));
+    // An argument taken off the stack.
+    let pops = x87(|a| {
+        a.fistp(dword_ptr(esp + 4))?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    });
+    assert_eq!(pops, (0, 0, -1));
+    // fldcw, and with the old word put back from memory: not shown to be the same.
+    let sets = x87(|a| {
+        a.fnstcw(word_ptr(esp + 4))?;
+        a.fldcw(word_ptr(esp + 8))?;
+        a.fldcw(word_ptr(esp + 4))?;
+        a.ret()
+    });
+    assert_eq!(sets, (X87_OWN, 0, 0));
+    // fnstcw alone reads it.
+    let reads = x87(|a| {
+        a.fnstcw(word_ptr(esp + 4))?;
+        a.ret()
+    });
+    assert_eq!(reads, (0, 0, 0));
+    // fninit: the word and the top.
+    let init = x87(|a| {
+        a.fninit()?;
+        a.ret()
+    });
+    assert_eq!(init, (X87_OWN, X87_OWN, 0));
+    // fisttp sets the rounding and puts the word back before anything can see it.
+    let truncates = x87(|a| {
+        a.fisttp(dword_ptr(esp + 4))?;
+        a.ret()
+    });
+    assert_eq!(truncates, (0, 0, -1));
+    // One path pushes, one doesn't.
+    let apart = x87(|a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.fld1()?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    assert_eq!(apart, (0, X87_PATHS, 0));
+    // A loop that pushes each time round.
+    let grows = x87(|a| {
+        let mut l = a.create_label();
+        a.set_label(&mut l)?;
+        a.fld1()?;
+        a.dec(eax)?;
+        a.jnz(l)?;
+        a.ret()
+    });
+    assert_eq!(grows, (0, X87_PATHS, 0));
+    // A divide: its error's handler.
+    let divides = x87(|a| {
+        a.fld1()?;
+        a.xor(edx, edx)?;
+        a.div(ecx)?;
+        a.ret()
+    });
+    assert_eq!(divides, (X87_DIV, X87_DIV, 1));
+    // Through a pointer, and a callee the regions don't hold.
+    let pointer = x87(|a| {
+        a.call(esi)?;
+        a.ret()
+    });
+    assert_eq!(pointer, (X87_POINTER, X87_POINTER, 0));
+    let nowhere = x87(|a| {
+        a.call(NOWHERE as u64)?;
+        a.ret()
+    });
+    assert_eq!(nowhere, (X87_UNKNOWN, X87_UNKNOWN, 0));
+    let jumps = x87(|a| a.jmp(esi));
+    assert_eq!(jumps, (X87_POINTER, X87_POINTER, 0));
+}
+
+#[test]
+fn x87_through_callees() {
+    // G returns a double; F drops it. H calls itself and G.
+    const H: u32 = 0x3000;
+    let g: Body = |a| {
+        a.fld(qword_ptr(esp + 4))?;
+        a.fsqrt()?;
+        a.ret()
+    };
+    let f: Body = |a| {
+        a.call(G as u64)?;
+        a.fstp(st0)?;
+        a.ret()
+    };
+    let h: Body = |a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.dec(eax)?;
+        a.call(H as u64)?;
+        a.fstp(st0)?;
+        a.set_label(&mut l)?;
+        a.jmp(G as u64)
+    };
+    let r = [region(F, f), region(G, g), region(H, h)];
+    let said = facts(&r, PRIVATE);
+    let of = |pc: u32| {
+        let s = said.funcs[&pc].sum;
+        (s.x87_cw, s.x87_st, s.x87_net)
+    };
+    assert_eq!(of(G), (0, 0, 1));
+    assert_eq!(of(F), (0, 0, 0));
+    assert_eq!(of(H), (0, 0, 1));
+    // With G setting the control word, both callers may return with another.
+    let g: Body = |a| {
+        a.fldcw(word_ptr(esp + 4))?;
+        a.fld1()?;
+        a.ret()
+    };
+    let r = [region(F, f), region(G, g), region(H, h)];
+    let said = facts(&r, PRIVATE);
+    for pc in [F, G, H] {
+        assert_eq!(said.funcs[&pc].sum.x87_cw, X87_OWN, "{pc:x}");
+        assert_eq!(said.funcs[&pc].sum.x87_st, 0, "{pc:x}");
+    }
+}
+
+#[test]
+fn x87_of_windows_functions() {
+    // What is said of a Windows function: it keeps the control word and returns a double, or
+    // nothing.
+    const W: u32 = F;
+    let f: Body = |a| {
+        a.call(NOWHERE as u64)?;
+        a.fstp(st0)?;
+        a.ret()
+    };
+    let r = [region(F, f)];
+    let refs = r.iter().collect::<Vec<_>>();
+    let of = |said: Facts| {
+        let s = said.funcs[&F].sum;
+        (s.x87_cw, s.x87_st, s.x87_net)
+    };
+    let math = analyze(&refs, PRIVATE, &|x| {
+        (x == W).then_some(DF | OUT_X87_KEEPS | OUT_ST_PUSH)
+    });
+    checked(&math);
+    assert_eq!(of(math), (0, 0, 0));
+    // Nothing said of the x87: taken to leave the depth as it was, and that marked.
+    let other = analyze(&refs, PRIVATE, &|x| (x == W).then_some(DF));
+    assert_eq!(of(other), (X87_WINDOWS, X87_WINDOWS, -1));
+    // The flags it is said to read are the same with the x87 bits there.
+    let plain = analyze(&refs, PRIVATE, &|x| {
+        (x == W).then_some(DF | OUT_X87_KEEPS | OUT_ST_SAME)
+    });
+    let s = plain.funcs[&F].sum;
+    let o = analyze(&refs, PRIVATE, &|x| (x == W).then_some(DF)).funcs[&F].sum;
+    assert_eq!(
+        (s.flags_read, s.flags_side, s.flags_pass, s.live, s.kept),
+        (o.flags_read, o.flags_side, o.flags_pass, o.live, o.kept)
+    );
+    assert_eq!(plain.funcs[&F].sites[0].outside, Some(DF));
+}
+
+#[test]
+fn x87_return_depth_in_rust_modes_terms() {
+    let depth = |body: Body| {
+        let (s, p) = both(body);
+        assert_eq!(s.sum.x87_ret_depth(), p.sum.x87_ret_depth());
+        s.sum.x87_ret_depth()
+    };
+    assert_eq!(depth(|a| a.ret()), Some(0));
+    let result: Body = |a| {
+        a.fld(qword_ptr(esp + 4))?;
+        a.ret()
+    };
+    assert_eq!(depth(result), Some(1));
+    // Less than at the entry, and not the same at every return: no depth.
+    let pops: Body = |a| {
+        a.fstp(qword_ptr(esp + 4))?;
+        a.ret()
+    };
+    assert_eq!(depth(pops), None);
+    let either: Body = |a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.fld1()?;
+        a.set_label(&mut l)?;
+        a.ret()
+    };
+    assert_eq!(depth(either), None);
+    // Unknown callee: none.
+    let calls: Body = |a| {
+        a.call(eax)?;
+        a.ret()
+    };
+    assert_eq!(depth(calls), None);
+    // The same depth as at the entry, but it reads what its caller left on the stack: none.
+    let peeks: Body = |a| {
+        a.fld(st0)?;
+        a.fstp(qword_ptr(esp + 4))?;
+        a.ret()
+    };
+    let (s, _) = both(peeks);
+    assert_eq!((s.sum.x87_st, s.sum.x87_net, s.sum.x87_low), (0, 0, -1));
+    assert_eq!(depth(peeks), None);
+    let adds: Body = |a| {
+        a.fld1()?;
+        a.faddp(st1, st0)?;
+        a.ret()
+    };
+    assert_eq!(both(adds).0.sum.x87_low, -1);
+    assert_eq!(depth(adds), None);
+    // Its own values are its own: two pushed, added, one left.
+    let own: Body = |a| {
+        a.fld1()?;
+        a.fld(qword_ptr(esp + 4))?;
+        a.faddp(st1, st0)?;
+        a.ret()
+    };
+    assert_eq!(both(own).0.sum.x87_low, 0);
+    assert_eq!(depth(own), Some(1));
+    // A callee that pops its caller's value (`_ftol`'s shape) has no depth; a caller that
+    // pushed that value has one, and one that hands on its own caller's has none.
+    const H: u32 = 0x3000;
+    let g: Body = |a| {
+        a.fistp(dword_ptr(esp + 4))?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    };
+    let f: Body = |a| {
+        a.fld(qword_ptr(esp + 4))?;
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let h: Body = |a| {
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let got = facts(&[region(F, f), region(G, g), region(H, h)], PRIVATE);
+    let of = |pc: u32| {
+        let s = got.funcs[&pc].sum;
+        (s.x87_net, s.x87_low, s.x87_ret_depth())
+    };
+    assert_eq!(of(G), (-1, -1, None));
+    assert_eq!(of(F), (0, 0, Some(0)));
+    assert_eq!(of(H), (-1, -1, None));
+    // The same with a Windows function said to take one operand off the x87 stack.
+    let r = [region(F, f), region(H, h)];
+    let refs = r.iter().collect::<Vec<_>>();
+    let said = analyze(&refs, PRIVATE, &|x| {
+        (x == ips(F, f)[1] || x == H).then_some(DF | OUT_X87_KEEPS | OUT_ST_POP | OUT_ST_TAKES_1)
+    });
+    let of = |pc: u32| {
+        let s = said.funcs[&pc].sum;
+        (s.x87_net, s.x87_low, s.x87_ret_depth())
+    };
+    assert_eq!(of(F), (0, 0, Some(0)));
+    assert_eq!(of(H), (-1, -1, None));
+}
+
+#[test]
+fn a_stored_return_address_is_not_placed() {
+    // The `ret` pops the word at the entry esp, but the function put another address there.
+    // The front end forwards the store to the `ret`'s load: the address popped is the
+    // constant, no load at all.
+    let (s, p) = both(|a| {
+        a.mov(dword_ptr(esp), 0x1234)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!((f.counts.rets, f.counts.rets_own), (1, 0));
+        assert_eq!(f.counts.rets_elsewhere, 1);
+        assert_eq!(f.counts.ret_slot_stores, 1);
+        assert!(!f.returns_placed());
+    }
+    // One byte of it is enough; so is the address popped and pushed back.
+    let (s, p) = both(|a| {
+        a.mov(byte_ptr(esp + 3), 1)?;
+        a.ret()
+    });
+    assert!(!s.returns_placed() && !p.returns_placed());
+    let (s, p) = both(|a| {
+        a.pop(eax)?;
+        a.push(eax)?;
+        a.ret()
+    });
+    assert!(!s.returns_placed() && !p.returns_placed());
+    // A call made with the return address popped pushes its own over it.
+    let f: Body = |a| {
+        a.pop(edx)?;
+        a.call(G as u64)?;
+        a.jmp(edx)
+    };
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&[region(F, f), region(G, |a| a.ret())], opt);
+        assert_eq!(got.funcs[&F].counts.ret_slot_stores, 1);
+        assert!(!got.funcs[&F].returns_placed());
+        assert!(got.funcs[&G].returns_placed());
+    }
+    // The first argument word isn't the slot, and a store through a pointer is taken to miss
+    // it.
+    let (s, p) = both(|a| {
+        a.mov(dword_ptr(esp + 4), 1)?;
+        a.mov(dword_ptr(ecx), 1)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.counts.ret_slot_stores, 0);
+        assert!(f.returns_placed());
+    }
+    // So is an indexed store, into the arguments or a local array: only a store shown to hit
+    // the word clears the fact.
+    let (s, p) = both(|a| {
+        a.mov(dword_ptr(esp + ecx * 4 + 8), 1)?;
+        a.sub(esp, 0x40)?;
+        a.mov(dword_ptr(esp + ecx * 4), 1)?;
+        a.add(esp, 0x40)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert_eq!(f.counts.ret_slot_stores, 0);
+        assert!(f.returns_placed());
+    }
+}
+
+#[test]
+fn x87_ways_out_that_say_nothing() {
+    // A trap that is no breakpoint on one path: the interpreter goes on from there for the
+    // function, and where that returns the caller carries on. The depth is the lowered
+    // returns', marked.
+    let f: Body = |a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.ud2()?;
+        a.set_label(&mut l)?;
+        a.fld1()?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.call(F as u64)?;
+        a.fstp(st0)?;
+        a.ret()
+    };
+    let said = facts(&[region(F, f), region(G, g)], PRIVATE);
+    let of = |pc: u32| {
+        let s = said.funcs[&pc].sum;
+        (s.x87_cw, s.x87_st, s.x87_net)
+    };
+    assert_eq!(of(F), (X87_SIDE, X87_SIDE, 1));
+    assert_eq!(of(G), (X87_SIDE, X87_SIDE, 0));
+    // Nothing but the trap: no lowered return.
+    let only: Body = |a| a.ud2();
+    let s = facts(&[region(F, only)], PRIVATE).funcs[&F].sum;
+    assert_eq!((s.x87_cw, s.x87_st, s.x87_net), (X87_SIDE, X87_SIDE, 0));
+}
+
+#[test]
+fn unset_locals() {
+    const UNSET: Options = Options {
+        unset: true,
+        ..PRIVATE
+    };
+    // G sets the second word of what its argument points to.
+    let g: Body = |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(dword_ptr(eax + 4), 1)?;
+        a.ret()
+    };
+    let of = |body: Body| {
+        let got = facts(&[region(F, body), region(G, g)], UNSET);
+        // Off, nothing is listed and the facts are the same.
+        let plain = facts(&[region(F, body), region(G, g)], PRIVATE);
+        assert!(plain.funcs[&F].unset.is_empty());
+        assert_eq!(plain.funcs[&F].sum, got.funcs[&F].sum);
+        assert_eq!(plain.funcs[&F].live, got.funcs[&F].live);
+        got.funcs[&F]
+            .unset
+            .iter()
+            .map(|u| (u.at, u.size, u.class))
+            .collect::<Vec<_>>()
+    };
+    // Room made and read before anything is stored there.
+    let certain = of(|a| {
+        a.sub(esp, 8)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert_eq!(certain, [(-4, 4, Unset::Certain)]);
+    // Stored first: nothing.
+    let stored = of(|a| {
+        a.sub(esp, 8)?;
+        a.mov(dword_ptr(esp + 4), ecx)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert_eq!(stored, []);
+    // `push ecx` for room is a store.
+    let room = of(|a| {
+        a.push(ecx)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    assert_eq!(room, []);
+    // Stored on one path only.
+    let maybe = of(|a| {
+        let mut l = a.create_label();
+        a.sub(esp, 8)?;
+        a.test(ecx, ecx)?;
+        a.jz(l)?;
+        a.mov(dword_ptr(esp + 4), ecx)?;
+        a.set_label(&mut l)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert_eq!(maybe, [(-4, 4, Unset::Maybe)]);
+    // Stored on both paths.
+    let both_paths = of(|a| {
+        let mut l = a.create_label();
+        let mut m = a.create_label();
+        a.sub(esp, 8)?;
+        a.test(ecx, ecx)?;
+        a.jz(l)?;
+        a.mov(dword_ptr(esp + 4), ecx)?;
+        a.jmp(m)?;
+        a.set_label(&mut l)?;
+        a.mov(dword_ptr(esp + 4), edx)?;
+        a.set_label(&mut m)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert_eq!(both_paths, []);
+    // A load whose value goes nowhere (a `pop ecx` that only moves esp).
+    let dropped = of(|a| {
+        a.sub(esp, 4)?;
+        a.pop(ecx)?;
+        a.xor(ecx, ecx)?;
+        a.ret()
+    });
+    assert_eq!(dropped, []);
+    // The local's address goes to a callee, which may have set it: apart.
+    let pointer = of(|a| {
+        a.sub(esp, 8)?;
+        a.lea(eax, dword_ptr(esp))?;
+        a.push(eax)?;
+        a.call(G as u64)?;
+        a.add(esp, 4)?;
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(esp, 8)?;
+        a.ret()
+    });
+    assert_eq!(pointer, [(-4, 4, Unset::Pointer)]);
+    // A double, and a string op that fills from the local up.
+    let wide = of(|a| {
+        a.sub(esp, 16)?;
+        a.fld(qword_ptr(esp + 8))?;
+        a.fstp(st0)?;
+        a.add(esp, 16)?;
+        a.ret()
+    });
+    assert!(wide.iter().all(|u| u.2 == Unset::Certain), "{wide:?}");
+    assert_eq!(wide.iter().map(|u| u.1 as i32).sum::<i32>(), 8, "{wide:?}");
+    assert_eq!(wide.iter().map(|u| u.0).min(), Some(-8));
+    let filled = of(|a| {
+        a.sub(esp, 16)?;
+        a.push(edi)?;
+        a.lea(edi, dword_ptr(esp + 4))?;
+        a.mov(ecx, 4)?;
+        a.xor(eax, eax)?;
+        a.rep().stosd()?;
+        a.pop(edi)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.add(esp, 16)?;
+        a.ret()
+    });
+    assert_eq!(filled, []);
+}
+
+#[test]
+fn x87_after_a_resumed_block() {
+    // A block only entered from outside (a handler's continuation) that returns: like every
+    // fact, the depth and the control word are those of an activation that came in at the
+    // entry and stayed in the region. The block is counted as not reached.
+    let f: Body = |a| {
+        a.fld1()?;
+        a.fstp(st0)?;
+        a.ret()?;
+        a.fld1()?;
+        a.ret()
+    };
+    let at = ips(F, f)[3];
+    let r = [region_with(F, f, &[at], |f| f)];
+    let got = facts(&r, PRIVATE);
+    let s = got.funcs[&F].sum;
+    assert_eq!((s.x87_cw, s.x87_st, s.x87_net), (0, 0, 0));
+    assert_eq!(got.funcs[&F].counts.unreached, 1);
 }

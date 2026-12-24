@@ -1371,6 +1371,17 @@ fn analyze_fpu_why(
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
 ) -> Result<FpuPlan, &'static str> {
+    analyze_fpu_given(f, part, blocks, ret_depths, None)
+}
+
+/// analyze_fpu_why; `proven` is the facts census's (`fpu_census`), None in every build.
+fn analyze_fpu_given(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+    proven: Option<&HashMap<u32, usize>>,
+) -> Result<FpuPlan, &'static str> {
     let cfg = Cfg::new(f, blocks, &part.jump_targets);
     let mut a = FpuDepth {
         part,
@@ -1378,6 +1389,7 @@ fn analyze_fpu_why(
         after_call: HashMap::new(),
         call_effect: HashMap::new(),
         ret: None,
+        proven,
     };
     let depth_in = dataflow::forward(&cfg, &mut a, f.entry, 0)?;
     Ok(FpuPlan {
@@ -1406,6 +1418,8 @@ struct FpuDepth<'p> {
     after_call: HashMap<u32, usize>,
     call_effect: HashMap<u32, i32>,
     ret: Option<usize>,
+    /// Function entries whose return depth is shown some other way, for `fpu_census`.
+    proven: Option<&'p HashMap<u32, usize>>,
 }
 
 impl Analysis for FpuDepth<'_> {
@@ -1438,10 +1452,6 @@ impl Analysis for FpuDepth<'_> {
                         d += builtin_fpu_effect(hint)
                             .unwrap_or_else(|| returns_float(blocks, &block[k + 1..]) as i32);
                     } else {
-                        if d != 0 {
-                            // ABI: empty at calls
-                            return Err(reject(cfg, instr, d, "values on the stack at a call"));
-                        }
                         let next = instr.next_ip().to_addr();
                         let following = blocks.get(&next).and_then(instrs).unwrap_or(&[]);
                         let target =
@@ -1449,11 +1459,22 @@ impl Analysis for FpuDepth<'_> {
                                 CallTarget::Code(c) => c,
                                 CallTarget::Builtin(_) => t,
                             });
+                        // The facts census only (`fpu_census`; None in every build): a callee
+                        // shown to return with this many more values and to leave its
+                        // caller's alone.
+                        let proven = target.and_then(|t| self.proven?.get(&t));
+                        if d != 0 && proven.is_none() {
+                            // ABI: empty at calls
+                            return Err(reject(cfg, instr, d, "values on the stack at a call"));
+                        }
                         // A callee without a known return depth (its own x87 use doesn't
                         // analyze, or it is a thunk into another module): guess, as for
                         // indirect calls.
-                        d = match target.and_then(|t| part.owner.get(&t)) {
-                            Some(o) if self.ret_depths.contains_key(o) => self.ret_depths[o] as i32,
+                        d = match (proven, target.and_then(|t| part.owner.get(&t))) {
+                            (Some(&n), _) => before + n as i32,
+                            (None, Some(o)) if self.ret_depths.contains_key(o) => {
+                                self.ret_depths[o] as i32
+                            }
                             _ => returns_float(blocks, following) as i32,
                         };
                     }
@@ -1550,6 +1571,15 @@ fn whole_function(f: &Func, part: &Partition) -> Option<Func> {
 /// Return depth (0, or 1 for a float result) of every function whose x87 use analyzes
 /// cleanly, iterated to a fixed point since a function may return its callee's result.
 fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, usize> {
+    fpu_ret_depths_given(part, blocks, None)
+}
+
+/// fpu_ret_depths; `proven` is the facts census's (`fpu_census`), None in every build.
+fn fpu_ret_depths_given(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    proven: Option<&HashMap<u32, usize>>,
+) -> HashMap<u32, usize> {
     let mut ret_depths = HashMap::new();
     for _ in 0..8 {
         let mut changed = false;
@@ -1564,7 +1594,8 @@ fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
                 None => None,
             };
             let f = whole.as_ref().unwrap_or(f);
-            if let Some(r) = analyze_fpu(f, part, blocks, &ret_depths).and_then(|p| p.ret) {
+            let plan = analyze_fpu_given(f, part, blocks, &ret_depths, proven).ok();
+            if let Some(r) = plan.and_then(|p| p.ret) {
                 if ret_depths.insert(f.entry, r) != Some(r) {
                     changed = true;
                 }
@@ -3438,6 +3469,58 @@ impl<'a> CodeGen<'a> {
 
 pub fn ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, usize> {
     fpu_ret_depths(part, blocks)
+}
+
+/// One function with x87 code, for the facts census.
+pub(super) struct FpuCensusFn {
+    pub entry: u32,
+    /// Its x87 instructions.
+    pub instrs: usize,
+    /// Why it has no static plan as built (None: it has one), and with `proven`.
+    pub refused: Option<&'static str>,
+    pub refused_given: Option<&'static str>,
+}
+
+/// For the facts census (tcir_facts.rs); nothing in a build uses it. The static x87 plans as
+/// the code generator makes them, and as they would be with the return depth of the callees
+/// in `proven` (function entry -> depth, for functions shown to return with that many more
+/// values than they were entered with and to leave their caller's values alone) taken from
+/// there: a call to one of them may then have values on the stack.
+pub(super) fn fpu_census(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    proven: &HashMap<u32, usize>,
+) -> Vec<FpuCensusFn> {
+    let now = fpu_ret_depths(part, blocks);
+    let given = fpu_ret_depths_given(part, blocks, Some(proven));
+    let mut out = Vec::new();
+    for f in part.funcs.iter().filter(|f| function_has_fpu(f, blocks)) {
+        // As gen_function: a chunk of a split function uses the whole function's plan.
+        let whole = whole_function(f, part);
+        let plan_of = match &whole {
+            Some(w) => Some(w),
+            None if part.split.contains_key(&f.entry) => None,
+            None => Some(f),
+        };
+        let code = || {
+            f.blocks
+                .iter()
+                .filter_map(|b| blocks.get(b).and_then(instrs))
+        };
+        let mut c = FpuCensusFn {
+            entry: f.entry,
+            instrs: code().flatten().filter(|i| is_fpu(&i.iced)).count(),
+            refused: Some("chunk of a split function"),
+            refused_given: Some("chunk of a split function"),
+        };
+        if let Some(pf) = plan_of {
+            c.refused = analyze_fpu_given(pf, part, blocks, &now, None).err();
+            c.refused_given = analyze_fpu_given(pf, part, blocks, &given, Some(proven)).err();
+        }
+        out.push(c);
+    }
+    out.sort_by_key(|c| c.entry);
+    out
 }
 
 #[cfg(test)]
