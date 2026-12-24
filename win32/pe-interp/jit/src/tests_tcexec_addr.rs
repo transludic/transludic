@@ -1,0 +1,717 @@
+//! The form of a guest address with a small constant (llvm::Addresses,
+//! ranges::guest_ptr): which accesses take the flat form, which keep the
+//! wrapping one, and that both run as the interpreter does.
+
+use crate::llvm::{self, Addresses};
+use crate::tests_exec::case;
+use crate::tests_tcexec_fns::{CODE, DATA, Hooks, SPAN, check_addressed, fun, lower_leaf};
+use iced_x86::code_asm::*;
+
+/// The constant ranges::FLAT_MAX: the runtime's reserve on either side of
+/// the guest's 4 GiB, less the widest access.
+const MAX: i32 = (64 << 10) - 64;
+const BOTH: (bool, bool) = (false, false);
+
+/// `%mem + zext(base) + d`, as flat_ptr writes it: how many with this `d`.
+/// Neither step may be `inbounds` or `nuw`: a 32-bit target has to wrap
+/// where the guest's sum does.
+fn flat(ll: &str, d: i32) -> usize {
+    guest_steps_may_wrap(ll);
+    let steps = |l: &&str| l.contains("flat = ") || l.contains("flat, i64 ");
+    for l in ll.lines().filter(steps) {
+        assert!(l.contains("= getelementptr i8, ptr %"), "{l}");
+    }
+    ll.matches(&format!("flat, i64 {d}\n")).count()
+}
+
+/// No step of a guest address (a gep on %mem or on a pointer made from
+/// it) may say it can't wrap. With `inbounds` or `nuw` llc for wasm32
+/// folds a constant step into the access's offset operand, which wasm
+/// adds without wrapping: the access would trap where the guest's 32-bit
+/// sum wraps. flat() checks it of every text it counts in.
+fn guest_steps_may_wrap(ll: &str) {
+    for body in ll.split("\ndefine ").skip(1) {
+        let mut guest = std::collections::HashSet::from(["%mem"]);
+        for l in body.lines() {
+            let Some((name, step)) = l.trim().split_once(" = getelementptr ") else {
+                continue;
+            };
+            let ptr = step
+                .split(", ptr ")
+                .nth(1)
+                .and_then(|p| p.split(',').next());
+            if ptr.is_some_and(|p| guest.contains(p)) {
+                let flagged = ["inbounds ", "nuw ", "nusw "]
+                    .iter()
+                    .any(|f| step.contains(f));
+                assert!(!flagged, "a guest address step that may not wrap: {l}");
+                guest.insert(name);
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "a guest address step that may not wrap")]
+fn a_flagged_guest_step_is_refused() {
+    guest_steps_may_wrap(
+        "
+define i32 @f(ptr %st, ptr %mem, i32 %r) {
+  %z = zext i32 %r to i64
+  %pflat = getelementptr i8, ptr %mem, i64 %z
+  %p = getelementptr nuw i8, ptr %pflat, i64 8
+  %v = load i32, ptr %p, align 1
+  ret i32 %v
+}
+",
+    );
+}
+
+#[test]
+fn register_struct_steps_are_not_guest_steps() {
+    guest_steps_may_wrap(
+        "
+define i32 @f(ptr %st, ptr %mem, i32 %r) {
+  %e_p3 = getelementptr inbounds i8, ptr %st, i64 12
+  %z = zext i32 %r to i64
+  %p = getelementptr i8, ptr %mem, i64 %z
+  ret i32 0
+}
+",
+    );
+}
+
+/// Loads, a store and a byte load at `esi + c`, on the data window.
+fn field(c: i32) -> crate::tests_tcexec_fns::Fun {
+    let (name, code) = case(format!("field at {c}"), move |a| {
+        a.mov(eax, dword_ptr(esi + c))?;
+        a.add(eax, ebx)?;
+        a.mov(dword_ptr(esi + c), eax)?;
+        a.movzx(ecx, byte_ptr(esi + c))?;
+        a.ret()
+    });
+    fun(&name, code, vec![])
+}
+
+fn field_hooks(c: i32) -> impl Fn(usize, &mut runtime::Context) {
+    move |k, ctx| {
+        ctx.cpu.regs.esi = (DATA + 64 + (k as u32 & 3)).wrapping_sub(c as u32);
+        ctx.cpu.regs.ebx = 0x0101_0101u32.wrapping_mul(k as u32 + 1);
+        ctx.memory.write::<u32>(DATA + 64, 0x8070_6050);
+        ctx.memory.write::<u32>(DATA + 68, 0x4030_2010);
+    }
+}
+
+/// A constant of either sign up to FLAT_MAX leaves the 32-bit sum. Zero
+/// and a larger one don't.
+#[test]
+fn small_constants_are_flat() {
+    for (c, expect) in [
+        (1, true),
+        (8, true),
+        (0x7fc, true),
+        (MAX, true),
+        (0, false),
+        (MAX + 1, false),
+        (1 << 16, false),
+        (0x7fff_fff0, false),
+        (-1, true),
+        (-8, true),
+        (-MAX, true),
+        (-MAX - 1, false),
+        (-(1 << 16), false),
+        (i32::MIN, false),
+    ] {
+        for form in [Addresses::Flat, Addresses::Checked] {
+            check_addressed(
+                "small_constants_are_flat",
+                [field(c)],
+                8,
+                &Hooks {
+                    prep: &field_hooks(c),
+                    ..Hooks::none()
+                },
+                BOTH,
+                form,
+                |ll| {
+                    assert_eq!(flat(ll, c), if expect { 3 } else { 0 }, "{c} {form:?}");
+                    assert_eq!(ll.contains("flat = getelementptr"), expect, "{c}");
+                    let checked = expect && form == Addresses::Checked;
+                    let traps = ll.matches("call void @tcir_addr_same(i64 ").count();
+                    assert_eq!(traps, if checked { 3 } else { 0 }, "{c}");
+                    assert_eq!(ll.contains("call void @llvm.trap()"), checked, "{c}");
+                },
+            );
+        }
+    }
+}
+
+/// Every entry but tc's own choice keeps the wrapping form: the default
+/// tc module, a linked module without the plan's option, and the JIT.
+#[test]
+fn other_entries_keep_the_wrapping_form() {
+    let r = lower_leaf(CODE, field(8).body);
+    let wrapped = |ll: &str| {
+        assert!(!ll.contains("flat"), "{ll}");
+        assert!(ll.contains("= add i32 %b0_p4, 8"), "{ll}");
+    };
+    wrapped(&llvm::module_tc(&[&r], &|_| None));
+    wrapped(&llvm::module_tc_target(&[&r], &|_| None, false, true));
+    wrapped(&llvm::module(&[&r]));
+    let by_pc = [(CODE, &r)].into();
+    let plan = llvm::Indirect::default();
+    assert_eq!(plan.addresses, Addresses::Wrapping);
+    wrapped(&llvm::module_tc_linked(&r, &by_pc, &|_| None, false, &plan).0);
+    // tc's option reaches the function through the plan.
+    let mut plan = llvm::Indirect::default();
+    plan.addresses = Addresses::Flat;
+    let ll = llvm::module_tc_linked(&r, &by_pc, &|_| None, false, &plan).0;
+    assert_eq!(flat(&ll, 8), 3, "{ll}");
+    check_addressed(
+        "other_entries_keep_the_wrapping_form",
+        [field(8)],
+        4,
+        &Hooks {
+            prep: &field_hooks(8),
+            ..Hooks::none()
+        },
+        BOTH,
+        Addresses::Wrapping,
+        |ll| wrapped(ll),
+    );
+}
+
+/// An absolute address has no register to widen first, and an index
+/// alone has no constant.
+#[test]
+fn constant_and_indexed_addresses() {
+    let (name, code) = case("absolute and scaled", |a| {
+        a.mov(eax, dword_ptr(DATA + 64))?;
+        a.add(eax, dword_ptr(esi + edi * 4))?;
+        a.add(eax, dword_ptr(esi + edi * 4 + 12))?;
+        a.mov(dword_ptr(edi * 8 + DATA + 96), eax)?;
+        a.ret()
+    });
+    check_addressed(
+        "constant_and_indexed_addresses",
+        [fun(&name, code, vec![])],
+        8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.esi = DATA + 16;
+                ctx.cpu.regs.edi = k as u32;
+                for i in 0..16 {
+                    ctx.memory.write::<u32>(DATA + 16 + 4 * i, 0x1111 * (i + 1));
+                }
+                ctx.memory.write::<u32>(DATA + 64, 7);
+            },
+            ..Hooks::none()
+        },
+        BOTH,
+        Addresses::Flat,
+        |ll| {
+            // Nor does the constant leave a sum with an index.
+            let main = ll.split("\n}\n").next().unwrap();
+            assert!(!main.contains("flat"), "{main}");
+        },
+    );
+}
+
+/// Pushes, arguments and locals under EBP are each one constant from the
+/// register, below it or above.
+#[test]
+fn stack_slots_and_locals() {
+    let (name, code) = case("pushes and locals", |a| {
+        a.push(ebx)?;
+        a.push(esi)?;
+        a.mov(eax, dword_ptr(esp + 12))?;
+        a.add(eax, dword_ptr(ebp - 4))?;
+        a.add(eax, dword_ptr(ebp - 12))?;
+        a.mov(dword_ptr(ebp - 8), eax)?;
+        a.pop(esi)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    check_addressed(
+        "stack_slots_and_locals",
+        [fun(&name, code, vec![])],
+        8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.ebp = DATA + 64;
+                ctx.cpu.regs.ebx = k as u32 * 3;
+                for i in 0..4 {
+                    ctx.memory
+                        .write::<u32>(DATA + 48 + 4 * i, 0x101 * (k as u32 + i));
+                }
+                let top = ctx.cpu.regs.esp;
+                ctx.memory.write::<u32>(top + 4, 0x5000 + k as u32);
+            },
+            ..Hooks::none()
+        },
+        BOTH,
+        Addresses::Flat,
+        |ll| {
+            let main = ll.split("\n}\n").next().unwrap();
+            // The push and the pop at ESP - 4, and EBP - 4.
+            assert_eq!(flat(main, -4), 3, "{main}");
+            // The same at -8.
+            assert_eq!(flat(main, -8), 3, "{main}");
+            assert_eq!(flat(main, -12), 1, "{main}");
+            // ESP + 12 after the pushes.
+            assert_eq!(flat(main, 4), 1, "{main}");
+        },
+    );
+}
+
+/// A local is one expression in every block of the function, so LLVM sees
+/// that a store in one block is what a load in a later one reads. The
+/// blocks reach different lowest locals: an address taken from the lowest
+/// one of its own block would hide that.
+#[test]
+fn a_local_is_one_address_in_every_block() {
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        let (name, code) = case("a local across a branch", |a| {
+            let mut skip = a.create_label();
+            a.mov(dword_ptr(ebp - 4), ebx)?;
+            a.mov(dword_ptr(ebp - 32), ecx)?;
+            a.test(ecx, ecx)?;
+            a.jz(skip)?;
+            a.mov(eax, dword_ptr(ebp - 4))?;
+            a.add(eax, dword_ptr(ebp - 8))?;
+            a.set_label(&mut skip)?;
+            a.ret()
+        });
+        check_addressed(
+            "a_local_is_one_address_in_every_block",
+            [fun(&name, code, vec![])],
+            4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.ebp = DATA + 64;
+                    ctx.cpu.regs.ebx = 0x0b0b_0000 + k as u32;
+                    ctx.cpu.regs.ecx = k as u32 & 1;
+                    ctx.memory.write::<u32>(DATA + 56, 0x1000 * (k as u32 + 1));
+                },
+                ..Hooks::none()
+            },
+            BOTH,
+            form,
+            |ll| {
+                let main = ll.split("\n}\n").next().unwrap();
+                let on = (form != Addresses::Wrapping) as usize;
+                for (d, n) in [(-4, 2), (-32, 1), (-8, 1)] {
+                    assert_eq!(flat(main, d), n * on, "{form:?} {d}: {main}");
+                }
+                let Some(text) = optimized(ll) else { return };
+                // Coming from the first block, [ebp - 4] is ebx, not a load.
+                // (Entered at the second block, the function does load it.)
+                if form != Addresses::Checked {
+                    assert!(text.contains("[ %e3, %b0 ]"), "{form:?}: {text}");
+                }
+            },
+        );
+    }
+}
+
+/// The 8- and 16-byte integer accesses take the same form as the 4-byte
+/// ones, so that one of them and a 4-byte access of the same place are the
+/// same address.
+#[test]
+fn wide_accesses_are_flat() {
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        let (name, code) = case("movq and movdqu through fields", |a| {
+            a.movq(mm0, qword_ptr(esi + 8))?;
+            a.movq(qword_ptr(esi - 24), mm0)?;
+            a.mov(eax, dword_ptr(esi - 24))?;
+            a.movdqu(xmm1, xmmword_ptr(esi + 16))?;
+            a.movdqu(xmmword_ptr(esi - 48), xmm1)?;
+            a.movdqu(xmm2, xmmword_ptr(esi))?;
+            a.movdqu(xmmword_ptr(esi + 64), xmm2)?;
+            a.ret()
+        });
+        check_addressed(
+            "wide_accesses_are_flat",
+            [fun(&name, code, vec![])],
+            4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = DATA + 64;
+                    for i in 0..8 {
+                        let word = 0x0302_0100 + 0x0404_0404 * i + ((k as u32) << 28);
+                        ctx.memory.write::<u32>(DATA + 64 + 4 * i, word);
+                    }
+                },
+                ..Hooks::none()
+            },
+            BOTH,
+            form,
+            |ll| {
+                let main = ll.split("\n}\n").next().unwrap();
+                let on = (form != Addresses::Wrapping) as usize;
+                for (d, n) in [(8, 1), (-24, 2), (16, 1), (-48, 1), (64, 1)] {
+                    assert_eq!(flat(main, d), n * on, "{form:?} {d}: {main}");
+                }
+            },
+        );
+    }
+}
+
+/// A call's return address goes below its arguments, one more constant from
+/// the same register.
+#[test]
+fn return_address_is_one_more_push() {
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        let (name, code) = case("push two and call", |a| {
+            a.push(ebx)?;
+            a.push(dword_ptr(esi + 4))?;
+            a.call((CODE + SPAN) as u64)?;
+            a.add(esp, 8)?;
+            a.ret()
+        });
+        let callee = case("sum the arguments", |a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.add(eax, dword_ptr(esp + 8))?;
+            a.ret()
+        })
+        .1;
+        check_addressed(
+            "return_address_is_one_more_push",
+            [fun(&name, code, vec![callee])],
+            4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = DATA + 32;
+                    ctx.cpu.regs.ebx = 100 + k as u32;
+                    ctx.memory.write::<u32>(DATA + 36, 7 * k as u32);
+                },
+                ..Hooks::none()
+            },
+            BOTH,
+            form,
+            |ll| {
+                let on = (form != Addresses::Wrapping) as usize;
+                let main = ll.split("\n}\n").next().unwrap();
+                assert_eq!(flat(main, -4), on, "{main}");
+                assert_eq!(flat(main, -8), on, "{main}");
+                assert_eq!(flat(main, -12), on, "{main}");
+                assert_eq!(main.contains("sppflat, i64 -12\n"), on == 1, "{main}");
+                // The push's operand at esi + 4, and after the call the
+                // return address above the two arguments.
+                assert_eq!(flat(main, 4), on, "{main}");
+                assert_eq!(flat(main, 8), on, "{main}");
+            },
+        );
+    }
+}
+
+/// An outlined x87 helper receives the operand addresses, not the
+/// registers under them: its accesses keep the wrapping form.
+#[test]
+fn outlined_x87_operands() {
+    let (name, code) = case("x87 through fields", |a| {
+        a.fld(qword_ptr(esi + 8))?;
+        a.fadd(qword_ptr(esi + 16))?;
+        a.fmul(dword_ptr(esi + 32))?;
+        a.fstp(qword_ptr(esi + 24))?;
+        a.mov(eax, dword_ptr(esi + 28))?;
+        a.ret()
+    });
+    check_addressed(
+        "outlined_x87_operands",
+        [fun(&name, code, vec![])],
+        8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.esi = DATA + 8;
+                ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 1 };
+                ctx.memory.write::<f64>(DATA + 16, 1.5 + k as f64);
+                ctx.memory.write::<f64>(DATA + 24, 0.25);
+                ctx.memory.write::<f32>(DATA + 40, 3.0);
+            },
+            ..Hooks::none()
+        },
+        BOTH,
+        Addresses::Flat,
+        |ll| {
+            let (hot, cold) = ll.split_once("define internal void @x87_slow_").expect(ll);
+            assert_eq!(flat(hot, 28), 1, "{ll}");
+            assert!(
+                !cold.split("\n}\n").next().unwrap().contains("flat"),
+                "{ll}"
+            );
+        },
+    );
+}
+
+/// What the form rests on outside x86-64: with 32-bit host pointers the
+/// two forms are one address, so LLVM folds their comparison, and the
+/// shared text needs no second variant for wasm32. With 64-bit pointers
+/// they differ where the sum wraps, and it must not.
+#[test]
+fn forms_are_one_address_on_a_32_bit_target() {
+    let Some(opt) = crate::tests_ir::tool("opt") else {
+        eprintln!("no llvm-tools in the toolchain; skipped");
+        return;
+    };
+    for c in [8, -8] {
+        let ll = format!(
+            "define i1 @same(ptr %mem, i32 %r) {{
+  %sum = add i32 %r, {c}
+  %a = zext i32 %sum to i64
+  %p = getelementptr i8, ptr %mem, i64 %a
+  %z = zext i32 %r to i64
+  %pflat = getelementptr i8, ptr %mem, i64 %z
+  %q = getelementptr i8, ptr %pflat, i64 {c}
+  %same = icmp eq ptr %p, %q
+  ret i1 %same
+}}
+"
+        );
+        for (triple, same) in [
+            ("wasm32-unknown-unknown", true),
+            ("x86_64-unknown-linux-gnu", false),
+            ("aarch64-unknown-linux-gnu", false),
+        ] {
+            let args = ["-passes=default<O2>", &format!("-mtriple={triple}")];
+            let text = run_opt(&opt, &args, &ll);
+            assert_eq!(text.contains("ret i1 true"), same, "{triple} {c}: {text}");
+        }
+    }
+}
+
+/// `opt -S args` of `ll`.
+fn run_opt(opt: &std::path::Path, args: &[&str], ll: &str) -> String {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tcir-addr-opt-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("m.ll");
+    std::fs::write(&src, ll).unwrap();
+    let out = std::process::Command::new(opt)
+        .args(args)
+        .arg("-S")
+        .arg(&src)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// wasm adds an access's offset operand to its address without wrapping,
+/// so the flat constant must not become one: a 32-bit target has to wrap
+/// where the guest's sum does. llc folds a constant into the operand only
+/// from a step that says it can't wrap, which flat_ptr's steps never say
+/// (the near miss: the same text with `nuw` is folded).
+#[test]
+fn wasm32_adds_the_constant_before_the_access() {
+    const C: i32 = 0x1234;
+    let (Some(opt), Some(llc)) = (crate::tests_ir::tool("opt"), crate::tests_ir::tool("llc"))
+    else {
+        eprintln!("no llvm-tools in the toolchain; skipped");
+        return;
+    };
+    let offsets = |ll: &str, tag: &str| {
+        let dir = std::env::temp_dir().join(format!("tcir-addr-wasm-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, mid) = (dir.join("m.ll"), dir.join("o.ll"));
+        std::fs::write(&src, ll).unwrap();
+        let triple = "-mtriple=wasm32-unknown-unknown";
+        let run = |tool: &std::path::Path, args: &[&str], file: &std::path::Path| {
+            let out = std::process::Command::new(tool)
+                .args(args)
+                .arg(file)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        std::fs::write(&mid, run(&opt, &["-O2", "-S", triple], &src)).unwrap();
+        let asm = run(&llc, &["-O2", "-filetype=asm", "-o", "-", triple], &mid);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(asm.contains("i32.load"), "{asm}");
+        // `i32.load 4660:p2align=0`: the operand after the mnemonic.
+        asm.lines()
+            .filter(|l| {
+                let mut w = l.split_whitespace();
+                w.next()
+                    .is_some_and(|m| m.contains(".load") || m.contains(".store"))
+                    && w.next()
+                        .is_some_and(|o| o.split(':').next() == Some("4660"))
+            })
+            .count()
+    };
+    check_addressed(
+        "wasm32_adds_the_constant_before_the_access",
+        [field(C)],
+        8,
+        &Hooks {
+            prep: &field_hooks(C),
+            ..Hooks::none()
+        },
+        BOTH,
+        Addresses::Flat,
+        |ll| {
+            assert_eq!(flat(ll, C), 3);
+            assert_eq!(offsets(ll, "plain"), 0, "{ll}");
+            let step = format!("flat, i64 {C}\n");
+            let nuw: String = ll
+                .split_inclusive('\n')
+                .map(|l| match l.ends_with(&step) {
+                    true => l.replace("= getelementptr i8, ", "= getelementptr nuw i8, "),
+                    false => l.to_string(),
+                })
+                .collect();
+            assert_ne!(nuw, *ll);
+            assert_ne!(offsets(&nuw, "nuw"), 0, "{nuw}");
+        },
+    );
+}
+
+/// Where the guest's sum leaves the 32-bit range the two forms are
+/// different host addresses, neither of them memory a Windows program has:
+/// the wrapping form (and the interpreter here) reads the other end of the
+/// guest, the flat one the runtime's reserve beyond the end that was
+/// crossed (runtime memory.rs NATIVE_GUARD). Both read zeros here and
+/// neither faults; in a program winapi's guard ends either one below zero
+/// (crash.rs guard_guest). Loads only: a store would land apart.
+#[test]
+fn a_sum_out_of_range_reads_the_reserve() {
+    for (reg, c) in [
+        (0u32, -4),
+        (0, -1),
+        (0, -MAX),
+        (4, -8),
+        (MAX as u32 - 1, -MAX),
+        (0xffff_fffe, 4),
+        (0xffff_fffc, 8),
+        (0xffff_ffff, 1),
+        (0xffff_ffff, MAX),
+        (0xffff_0040, MAX),
+    ] {
+        let (name, code) = case(format!("{reg:#x} + {c}"), move |a| {
+            a.mov(eax, dword_ptr(esi + c))?;
+            a.movzx(ecx, byte_ptr(esi + c))?;
+            a.movdqu(xmm1, xmmword_ptr(esi + c))?;
+            a.ret()
+        });
+        check_addressed(
+            "a_sum_out_of_range_reads_the_reserve",
+            [fun(&name, code, vec![])],
+            2,
+            &Hooks {
+                prep: &|_, ctx| {
+                    ctx.cpu.regs.esi = reg;
+                    // Far from every access: a wasm guest has no top, so
+                    // the runs recorded for wasm leave this one out
+                    // (tests_tcwasm.rs beyond).
+                    ctx.memory.write::<u8>(0xfffe_0000, 1);
+                },
+                ..Hooks::none()
+            },
+            BOTH,
+            Addresses::Flat,
+            |ll| assert_eq!(flat(ll, c), 3, "{reg:#x} + {c}: {ll}"),
+        );
+    }
+}
+
+/// A null or small pointer under a positive constant. Windows faults on
+/// the access. Here nothing does, and the two forms are one address in
+/// the reserved first 64 KiB (the sum doesn't cross 4 GiB): what a store
+/// leaves there, an access by the absolute address reads back.
+#[test]
+fn null_pointer_fields_are_the_same_bytes() {
+    for (base, c) in [(0u32, 8), (0, MAX), (4, 12), (0x1000, 0x7fc)] {
+        for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+            let (name, code) = case(format!("field {c} of {base:#x}"), move |a| {
+                a.mov(dword_ptr(esi + c), ebx)?;
+                a.mov(eax, dword_ptr(base + c as u32))?;
+                a.add(eax, dword_ptr(esi + c))?;
+                a.ret()
+            });
+            check_addressed(
+                "null_pointer_fields_are_the_same_bytes",
+                [fun(&name, code, vec![])],
+                4,
+                &Hooks {
+                    prep: &|k, ctx| {
+                        ctx.cpu.regs.esi = base;
+                        ctx.cpu.regs.ebx = 0x1020_3040 + k as u32;
+                    },
+                    ..Hooks::none()
+                },
+                BOTH,
+                form,
+                |ll| {
+                    // The store; the second read of the field is the
+                    // value stored.
+                    let on = (form != Addresses::Wrapping) as usize;
+                    assert_eq!(flat(ll, c), on, "{base:#x} + {c} {form:?}: {ll}");
+                },
+            );
+        }
+    }
+}
+
+/// A value computed among x87 operations lives in their window's own
+/// function. An address formed from it later is passed out as a whole,
+/// so the access can name only that, not the value under it.
+#[test]
+fn value_from_an_x87_window() {
+    let (name, code) = case("pointer loaded between x87 operations", |a| {
+        a.fld(qword_ptr(esi + 8))?;
+        a.mov(eax, dword_ptr(esi + 24))?;
+        a.lea(eax, dword_ptr(eax + 4))?;
+        a.fadd(qword_ptr(esi + 16))?;
+        a.fstp(qword_ptr(esi + 16))?;
+        a.mov(edx, dword_ptr(eax + 40))?;
+        a.ret()
+    });
+    check_addressed(
+        "value_from_an_x87_window",
+        [fun(&name, code, vec![])],
+        8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.esi = DATA;
+                ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 1 };
+                ctx.memory.write::<f64>(DATA + 8, 1.5 + k as f64);
+                ctx.memory.write::<f64>(DATA + 16, 0.25);
+                ctx.memory.write::<u32>(DATA + 24, DATA + 64);
+                ctx.memory.write::<u32>(DATA + 108, 0x1234_5678 + k as u32);
+            },
+            ..Hooks::none()
+        },
+        BOTH,
+        Addresses::Flat,
+        |ll| {
+            let (hot, cold) = ll.split_once("define internal void @x87_slow_").expect(ll);
+            // The pointer and the lea are the helper's; the load after it
+            // has only their sum.
+            assert!(cold.contains("load i32"), "{ll}");
+            assert!(hot.contains(", 40\n"), "{ll}");
+            assert_eq!(flat(hot, 44), 0, "{ll}");
+            assert_eq!(flat(hot, 40), 0, "{ll}");
+        },
+    );
+}
+
+/// `ll` after the passes the generated crate runs (tests_tcexec_opt), for
+/// the same target: without its triple the vectorizers know no vector
+/// registers and do nothing. None without llvm-tools.
+fn optimized(ll: &str) -> Option<String> {
+    let opt = crate::tests_ir::tool("opt")?;
+    let mut args = vec!["-mtriple=x86_64-unknown-linux-gnu"];
+    args.extend(crate::tests_tcexec_opt::opt_args(ll));
+    Some(run_opt(&opt, &args, ll))
+}

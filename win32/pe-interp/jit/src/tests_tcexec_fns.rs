@@ -950,7 +950,8 @@ pub(crate) fn check_hooked(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hoo
 /// the harness skipped them, so a test that counts what its oracle saw can tell that apart
 /// from runs that never reached it.
 pub(crate) fn check_hooked_ran(name: &str, cases: Vec<Fun>, runs: usize, hooks: &Hooks) -> bool {
-    check_target_ran(name, cases, runs, hooks, false, false, |_| {})
+    let form = llvm::Addresses::Wrapping;
+    check_addressed(name, cases, runs, hooks, (false, false), form, |_| {})
 }
 
 /// Inspect the same LLVM module that runs against the oracle. Select exact x87 locally so
@@ -976,17 +977,20 @@ pub(crate) fn check_target(
     native_sse: bool,
     inspect: impl FnOnce(&mut String),
 ) {
-    check_target_ran(name, cases, runs, hooks, exact, native_sse, inspect);
+    let form = llvm::Addresses::Wrapping;
+    check_addressed(name, cases, runs, hooks, (exact, native_sse), form, inspect);
 }
 
-/// `check_target`, and whether the module was loaded and every run made (`check_hooked_ran`).
-fn check_target_ran(
+/// `check_target` with `(exact, native_sse)`, in the guest address form tc chooses for a Windows
+/// image (tc tcir.rs flat_addresses), and whether the module was loaded and every run made
+/// (`check_hooked_ran`).
+pub(crate) fn check_addressed(
     name: &str,
     cases: impl AsRef<[Fun]>,
     runs: usize,
     hooks: &Hooks,
-    exact: bool,
-    native_sse: bool,
+    (exact, native_sse): (bool, bool),
+    addresses: llvm::Addresses,
     inspect: impl FnOnce(&mut String),
 ) -> bool {
     let cases = cases.as_ref();
@@ -1139,10 +1143,10 @@ fn check_target_ran(
     let known = callees.clone();
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
-    let mut ll = llvm::module_tc_target(&refs, &resolve, exact, native_sse);
+    let mut ll = llvm::module_tc_addressed(&refs, &resolve, exact, native_sse, addresses);
     // What wasm32 and aarch64 compile for these functions: the generic module.
     if native_sse {
-        let generic = llvm::module_tc_target(&refs, &resolve, exact, false);
+        let generic = llvm::module_tc_addressed(&refs, &resolve, exact, false, addresses);
         crate::tests_tcgeneric::check_generic(name, &generic);
         crate::tests_tcwasm::instead(generic);
     }

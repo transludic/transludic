@@ -167,6 +167,21 @@ enum IntInput<'a> {
     Directed(&'a str, x87win::Precision),
 }
 
+/// How a guest address `r + c`, c a small constant, reaches the host
+/// (ranges::guest_ptr). The guest computes it modulo 2^32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Addresses {
+    /// `%mem + zext(r + c mod 2^32)`: exact for every r and c.
+    #[default]
+    Wrapping,
+    /// `%mem + zext(r) + c`. The same address unless `r + c` leaves the
+    /// 32-bit range, where this one reaches the runtime's reserve before
+    /// or after the guest's 4 GiB.
+    Flat,
+    /// Flat, after comparing it with Wrapping: a difference traps.
+    Checked,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     dispatch: Option<u32>,
@@ -188,6 +203,7 @@ struct Links<'a> {
     carry_returns: &'a [u32],
     /// Only a linked tc translation can call another LLVM definition.
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
+    addresses: Addresses,
 }
 
 struct Lx<'a> {
@@ -214,6 +230,10 @@ struct Lx<'a> {
     can_forward: bool,
     forward_callbacks: bool,
     forward_arithmetic: bool,
+    /// The form of a guest address with a small constant, and the block's
+    /// addresses that can't take it.
+    addresses: Addresses,
+    kept: ranges::Kept,
     native_sse: bool,
     native_stores: bool,
     fraction: bool,
@@ -2185,42 +2205,38 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "{w}");
                 }
                 Op::Load128(addr) | Op::Store128(addr, _) => {
-                    let a = self.val(*addr);
+                    let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
-                    );
                     if let Op::Store128(_, lanes) = op {
                         let values = lanes.map(|v| self.val(v));
                         let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
                         let _ = writeln!(
                             self.body,
-                            "  store {vol}<4 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
+                            "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4"
                         );
                     } else {
                         let _ = writeln!(
                             self.body,
-                            "  {me}v = load {vol}<4 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                            "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4\n  {me} = extractelement <4 x i32> {me}v, i32 0"
                         );
                     }
                 }
                 Op::Store64(addr, lanes) => {
-                    let a = self.val(*addr);
+                    let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
                     let values = lanes.map(|v| self.val(v));
                     let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
                     let _ = writeln!(
                         self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  store {vol}<2 x i32> {vec}, ptr {me}p, align 1, !tbaa !4"
+                        "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4"
                     );
                 }
                 Op::Load64(addr) => {
-                    let a = self.val(*addr);
+                    let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
                     let _ = writeln!(
                         self.body,
-                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}v = load {vol}<2 x i32>, ptr {me}p, align 1, !tbaa !4\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                        "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4\n  {me} = extractelement <2 x i32> {me}v, i32 0"
                     );
                 }
                 Op::Load { size, signed, addr } => {
@@ -2843,9 +2859,11 @@ impl Lx<'_> {
         }
         let next = c.exit.next as i32;
         let esp = self.val(c.exit.state[6]);
+        let _ = writeln!(self.body, "  {me}sp = sub i32 {esp}, 4");
+        let slot = self.return_slot(c.exit.state[6], &me);
         let _ = writeln!(
             self.body,
-            "  {me}sp = sub i32 {esp}, 4\n  {me}spz = zext i32 {me}sp to i64\n  {me}spp = getelementptr i8, ptr %mem, i64 {me}spz\n  store i32 {next}, ptr {me}spp, align 1, !tbaa !4"
+            "  store i32 {next}, ptr {slot}, align 1, !tbaa !4"
         );
         if fast.is_none() {
             self.store_state(param_off(6), &format!("{me}sp"));
@@ -3732,6 +3750,23 @@ pub fn module_tc_target(
     ))
 }
 
+/// As module_tc_target, with the guest address form tc chooses for the
+/// image (tc tcir.rs flat_addresses). Every other entry here keeps
+/// Addresses::Wrapping, as the JIT's `emit` does.
+pub fn module_tc_addressed(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    exact: bool,
+    native_sse: bool,
+    addresses: Addresses,
+) -> String {
+    let links = Links {
+        addresses,
+        ..Links::default()
+    };
+    module_tc_inner(regions, resolve, exact, native_sse, &[], links)
+}
+
 /// The primary entry needs no exit dispatch or observable depth frame.
 /// The same proof is used by the inliner and the public Rust wrapper.
 pub fn tc_return_leaf(r: &Region) -> bool {
@@ -3805,6 +3840,7 @@ pub fn module_tc_linked(
         carry_returns: &carry_returns,
         by_pc: (!counted).then_some(by_pc),
         dead_returns: (!counted).then_some(&plan.dead_returns),
+        addresses: plan.addresses,
     };
     let emit = |native| {
         let mut ll = module_tc_inner(&regions, resolve, exact, native, &regions[1..], links);
@@ -3918,6 +3954,7 @@ fn module_tc_inner(
             &[],
             Links {
                 dead_returns: links.dead_returns,
+                addresses: links.addresses,
                 ..Links::default()
             },
         );
@@ -3925,6 +3962,7 @@ fn module_tc_inner(
     let mut links = links;
     let mut local = None;
     let dead_returns = links.dead_returns;
+    let addresses = links.addresses;
     let emit_local = |out: &mut String, decls: &mut Vec<String>, r: &Region, plan: &_| {
         let expanded = leaf::split_returns(r);
         emit_with(
@@ -3938,6 +3976,7 @@ fn module_tc_inner(
             Links {
                 loop_primary: Some(r.pc),
                 dead_returns,
+                addresses,
                 ..Links::default()
             },
         );
@@ -5812,6 +5851,8 @@ windows:"#,
             aligned,
             ordered_leaf,
             stack_scope: loops.get(bi).and_then(Option::as_ref).and_then(|l| l.scope),
+            addresses: links.addresses,
+            kept: ranges::Kept::default(),
             native_sse,
             native_sums: native_sse && x87win::parallel_sums(ops, bi),
             fraction: matches!(mode, EntryMode::Fraction(..)),

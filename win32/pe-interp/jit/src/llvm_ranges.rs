@@ -34,6 +34,32 @@ pub(super) fn displacement(ops: &[Op], v: V) -> Option<(u32, i32)> {
     Some((k, offset))
 }
 
+/// The largest constant, of either sign, that Addresses::Flat adds outside
+/// the 32-bit sum. The runtime reserves NATIVE_GUARD bytes on both sides of
+/// the guest's 4 GiB; 64 of them are for the widest access.
+pub(super) const FLAT_MAX: i32 = (64 << 10) - 64;
+const _: () = assert!(FLAT_MAX as usize + 64 <= runtime::NATIVE_GUARD);
+
+/// Addresses::Checked: the wrapping and the flat index of one access.
+const ADDR_SAME: &str =
+    "define internal void @tcir_addr_same(i64 %wrapping, i64 %flat) alwaysinline {
+  %same = icmp eq i64 %wrapping, %flat
+  br i1 %same, label %ok, label %differ
+differ:
+  call void @llvm.trap()
+  unreachable
+ok:
+  ret void
+}";
+
+/// Which of a block's addresses can't be flat.
+#[derive(Default)]
+pub(super) struct Kept {
+    /// The x87 windows windowed_block emits as functions of their own: a
+    /// value defined in one exists outside it only as one of its outputs.
+    pub(super) windows: Vec<std::ops::Range<usize>>,
+}
+
 /// A loop follows a link and retains the successor in a field or
 /// a register. Predict that value to shorten the next dependent load
 /// chain. Arbitrary dispatch entries and aliasing stores require both
@@ -2748,8 +2774,131 @@ impl Lx<'_> {
         }
     }
 
+    /// The guest address `addr + below` as a root and the constant that
+    /// Addresses::Flat adds outside the 32-bit sum, if it takes that form.
+    /// (`kept` is of the block being emitted. A callback's latch emitted in
+    /// its caller's block names every op.)
+    fn flat(&self, addr: V, below: i32) -> Option<(V, i32)> {
+        if self.addresses == Addresses::Wrapping {
+            return None;
+        }
+        let ops = &self.r.blocks[self.bi].ops;
+        let (root, c) = base_offset(ops, addr);
+        // The address itself exists here; what it was computed from need
+        // not, past the end of an x87 window's own function.
+        let i = root as usize;
+        let named = matches!(ops[i], Op::Param(_))
+            || self.fast.contains(&i)
+            || !self.kept.windows.iter().any(|w| w.contains(&i));
+        let c = c.wrapping_add(below);
+        let flat = !matches!(ops[i], Op::Const(_))
+            && named
+            && c != 0
+            && (-FLAT_MAX..=FLAT_MAX).contains(&c);
+        flat.then_some((root, c))
+    }
+
+    /// The host pointer `{me}{ptr}` of the guest address `addr + below`,
+    /// in the form guest_ptr documents, and nothing but that form: no
+    /// check made for other accesses applies. `exact` is the guest's own
+    /// 32-bit sum.
+    fn plain_ptr(&mut self, addr: V, below: i32, exact: &str, names: [&str; 3]) -> String {
+        let [me, index, ptr] = names;
+        if let Some((root, c)) = self.flat(addr, below) {
+            let base = self.val(root);
+            self.flat_ptr(&base, c, exact, names);
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}{index} = zext i32 {exact} to i64\n  {me}{ptr} = getelementptr i8, ptr %mem, i64 {me}{index}"
+            );
+        }
+        format!("{me}{ptr}")
+    }
+
+    /// Where a call's return address goes: `{me}sp`, four below the
+    /// outgoing ESP `sp`. The same form as guest_ptr's, so that another
+    /// access to the slot is visibly the same address.
+    pub(super) fn return_slot(&mut self, sp: V, me: &str) -> String {
+        self.plain_ptr(sp, -4, &format!("{me}sp"), [me, "spz", "spp"])
+    }
+
+    /// The operand of an 8- or 16-byte integer access, which the
+    /// displacement checks behind guest_ptr's other forms leave out.
+    pub(super) fn wide_ptr(&mut self, addr: V, me: &str) -> String {
+        let exact = self.val(addr);
+        self.plain_ptr(addr, 0, &exact, [me, "a", "p"])
+    }
+
+    /// `%mem + zext(base) + d` as `{me}{ptr}`. `exact` is the guest's own
+    /// 32-bit sum, compared first under Addresses::Checked. No `inbounds`
+    /// or `nuw` on either step: where the sum wraps, a 32-bit target must
+    /// wrap with it (wasm folds only a non-wrapping constant into the
+    /// access's offset, which does not wrap).
+    fn flat_ptr(&mut self, base: &str, d: i32, exact: &str, [me, index, ptr]: [&str; 3]) {
+        let _ = writeln!(
+            self.body,
+            "  {me}{index} = zext i32 {base} to i64\n  {me}{ptr}flat = getelementptr i8, ptr %mem, i64 {me}{index}"
+        );
+        if self.addresses == Addresses::Checked {
+            // A call, not a branch: callers name their own blocks in PHIs.
+            self.declare("declare void @llvm.trap()".into());
+            self.declare(ADDR_SAME.into());
+            let _ = writeln!(
+                self.body,
+                "  {me}{index}w = zext i32 {exact} to i64\n  {me}{index}f = add i64 {me}{index}, {d}\n  call void @tcir_addr_same(i64 {me}{index}w, i64 {me}{index}f)"
+            );
+        }
+        let _ = writeln!(
+            self.body,
+            "  {me}{ptr} = getelementptr i8, ptr {me}{ptr}flat, i64 {d}"
+        );
+    }
+
     /// Share the base only for address operands covered by check_displacements.
     /// Keep the short scalar operand names stable in unchanged modules.
+    ///
+    /// Otherwise, under Addresses::Flat, an address `r + c` with a constant
+    /// 0 < |c| <= FLAT_MAX is `%mem + zext(r) + c`, which a host addressing
+    /// mode holds: the wrapping form costs an instruction to form r + c
+    /// first. A field or stack slot is then one expression in every block
+    /// that has the same r. (An address with an index register is one 32-bit
+    /// sum, its constant included.)
+    ///
+    /// The two forms differ only where r + c leaves the 32-bit range: the
+    /// wrapping form then touches the other end of the guest (its first
+    /// 64 KiB going up, its last going down), this one the bytes the
+    /// runtime reserves beyond the end that was crossed. tc asks for it
+    /// only where neither end is memory the program has (tc tcir.rs
+    /// flat_addresses):
+    ///  - a 32-bit Windows image. Windows maps nothing in the first 64 KiB
+    ///    (the null page and the rest of its allocation unit) or the last
+    ///    (the kernel's), nor does the runtime (mapping.rs LOWEST_AUTO, the
+    ///    image's own mappings checked by tc), so a program that runs on
+    ///    Windows forms such an address only for an access that faults.
+    ///    The runtime raises no exception for one in either form, and the
+    ///    reserve in front has the protection of the guest's top
+    ///    (runtime memory.rs NATIVE_GUARD, winapi crash.rs guard_guest). A
+    ///    null pointer's own field, [0 + c] with c > 0, crosses nothing:
+    ///    one address in both forms;
+    ///  - not a DOS program: its first 64 KiB hold the BIOS data area and
+    ///    the interrupt vectors, and a real mode or flat pointer may wrap
+    ///    into them on purpose;
+    ///  - no runtime feature that gives meaning to an access there:
+    ///    null_page_check reports accesses in the null page, guest-fold
+    ///    maps high addresses onto low ones. IR mode refuses to build
+    ///    with either (runtime ir_mode_check!), and this depends on it.
+    ///
+    /// On a 32-bit target (wasm32) the host pointer itself wraps, both
+    /// forms are the same address and nothing is reserved (flat_ptr keeps
+    /// it so). No step of a guest address carries `inbounds` or `nuw`, here
+    /// or anywhere else in the shared text: with either flag llc for wasm32
+    /// folds the constant into the access's offset operand, which is added
+    /// without wrapping, and the access traps where the guest's sum wraps
+    /// (tests_tcexec_addr.rs guest_steps_may_wrap and
+    /// wasm32_adds_the_constant_before_the_access).
+    ///
+    /// The JIT keeps Addresses::Wrapping.
     pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
         let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
         if let Some(plan) = self.byte_bases
@@ -2807,11 +2956,8 @@ impl Lx<'_> {
                 "  {me}{index} = zext i32 {a} to i64\n  {me}lo = getelementptr i8, ptr %mem, i64 {me}{index}\n  {me}{ptr} = getelementptr i8, ptr {me}lo, i64 4"
             );
         } else {
-            let a = self.val(addr);
-            let _ = writeln!(
-                self.body,
-                "  {me}{index} = zext i32 {a} to i64\n  {me}{ptr} = getelementptr i8, ptr %mem, i64 {me}{index}"
-            );
+            let exact = self.val(addr);
+            return self.plain_ptr(addr, 0, &exact, [me, index, ptr]);
         }
         format!("{me}{ptr}")
     }

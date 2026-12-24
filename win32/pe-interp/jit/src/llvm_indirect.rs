@@ -20,6 +20,9 @@ pub struct Indirect<'a> {
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
     pub(super) signatures: HashMap<u32, abi::Signature>,
+    /// The form of every module's guest addresses. tc picks Flat only
+    /// for a module that meets its conditions (ranges::guest_ptr).
+    pub addresses: Addresses,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {

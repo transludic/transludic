@@ -2659,7 +2659,9 @@ impl Lx<'_> {
         }
         let ops = &self.r.blocks[self.bi].ops;
         let mut start = 0;
-        for w in windows(ops) {
+        let list = windows(ops);
+        self.kept.windows = list.iter().map(|w| w.range.clone()).collect();
+        for w in list {
             self.ops(start..w.range.start, None);
             start = w.range.end;
             self.window(w, false);
@@ -3414,6 +3416,9 @@ entry:
         let body = std::mem::take(&mut self.body);
         let from = std::mem::replace(&mut self.cur, "entry".into());
         let outer = std::mem::replace(&mut self.outlined, true);
+        // Only the window's inputs exist in the helper, and the register
+        // under an address need not be one: keep the operand's own sum.
+        let addresses = std::mem::replace(&mut self.addresses, Addresses::Wrapping);
         let mut exact = w.range.clone();
         if !prefix && !direct {
             let parts = prefixes(&self.r.blocks[self.bi].ops, exact.clone());
@@ -3466,6 +3471,7 @@ entry:
         );
         self.body = body;
         self.cur = from;
+        self.addresses = addresses;
         for (i, &v) in w.outputs.iter().enumerate() {
             let val = self.val(v);
             let _ = writeln!(

@@ -5,6 +5,9 @@ use crate::tests_tcexec_fns::{DATA, Fun, Hooks, check_ir, check_target, fun};
 use crate::tests_tcexec_parallel::{copies, sites};
 use iced_x86::code_asm::*;
 
+#[path = "tests_tcexec_addr.rs"]
+mod addr;
+
 /// A result no consumer takes (a kind compiled code never returns), where a test plants "this
 /// path must not run". Not -1: that is EXIT_KEPT for pc 0, a return.
 const REFUSED: u64 = runtime::exit_kind::pack(runtime::exit_kind::EXIT_CHUNK, 0);

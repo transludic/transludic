@@ -9,6 +9,8 @@
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
 //! `TC_X87_EXACT=1` at translation keeps the per-operation x86 NaN rules for conformance
 //! runs. The default uses plain f64 in guarded x87 windows (llvm_x87.rs).
+//! TC_IR_ADDR=wrap keeps every guest address a 32-bit wrapping sum; =check emits that and
+//! the flat form and traps where they differ (flat_addresses).
 //! TC_IR_PE_FLAGS=abi opts into Rust mode's PE calling convention. Only use
 //! it for programs that do not pass flags across normal calls and returns.
 
@@ -136,6 +138,46 @@ pub(super) fn pe_call_flags(r: &mut ir::Region) {
                 }) as V;
         }
         b.ops.push(last);
+    }
+}
+
+/// The form of the module's guest addresses with a small constant (theseus-jit
+/// llvm_ranges.rs guest_ptr has the rule). Flat needs a Windows image with nothing in the
+/// first or the last 64 KiB of the address space: the runtime places nothing there, so the
+/// only way in is the image itself (Windows would refuse or move one based below 64 KiB;
+/// tc loads it where it asks). `var` is TC_IR_ADDR: `wrap` asks for the wrapping form,
+/// `check` emits both and traps where they differ.
+pub(super) fn flat_addresses(
+    module: &crate::Module,
+    mappings: &[runtime::Mapping],
+    var: Option<&str>,
+) -> llvm::Addresses {
+    const EDGE: u64 = 64 << 10;
+    let form = match var {
+        None => llvm::Addresses::Flat,
+        Some("wrap") => return llvm::Addresses::Wrapping,
+        Some("check") => llvm::Addresses::Checked,
+        Some(v) => panic!("TC_IR_ADDR={v}: expected wrap or check"),
+    };
+    // A DOS program's first 64 KiB are memory it uses (the interrupt vectors, the BIOS data
+    // area at 0x400), so a sum that wraps into them has to reach them. 64-bit addresses don't
+    // wrap at 4 GiB at all.
+    if !module.is_windows() || module.is_flat_dos() || module.bitness() != 32 {
+        return llvm::Addresses::Wrapping;
+    }
+    let clear = mappings.iter().all(|m| {
+        let end = u64::from(m.addr) + u64::from(m.size);
+        // load_pe's own reservation of the null page.
+        (m.addr == 0 && end <= EDGE && !m.section)
+            || (u64::from(m.addr) >= EDGE && end <= (1 << 32) - EDGE)
+    });
+    if clear {
+        form
+    } else {
+        log::warn!(
+            "tc IR: a mapping in the first or last 64 KiB: guest addresses keep the wrapping form"
+        );
+        llvm::Addresses::Wrapping
     }
 }
 
@@ -984,6 +1026,11 @@ impl CodeGen<'_> {
         std::fs::create_dir_all(&dir)?;
         let available = |pc| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
         let mut plan = llvm::Indirect::new(&ir.regions, &self.mem.bytes, available);
+        plan.addresses = flat_addresses(
+            self.module,
+            self.mem.mappings.vec(),
+            std::env::var("TC_IR_ADDR").ok().as_deref(),
+        );
         let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
@@ -1229,6 +1276,90 @@ mod tests {
         }
         let w = with(&[("TC_CMP", "check"), ("TC_ABI", "check")]).unwrap();
         assert!(w.contains("TC_ABI=check, TC_CMP=check: "), "{w}");
+    }
+
+    /// The flat address form is for images that leave both edges of the address space
+    /// unmapped, load_pe's null page aside. Anything else (an image based low, as a DOS
+    /// program's memory is; a mapping reaching the last 64 KiB) keeps the wrapping form,
+    /// whatever TC_IR_ADDR asks for.
+    #[test]
+    fn flat_addresses_need_clear_edges() {
+        use super::flat_addresses;
+        use crate::llvm::Addresses::{Checked, Flat, Wrapping};
+        let module = |bits, flat_dos| {
+            crate::Module::Windows(crate::WindowsModule {
+                bits,
+                flat_dos,
+                ..Default::default()
+            })
+        };
+        let windows = module(32, false);
+        let m = |addr: u32, size: u32, section: bool| runtime::Mapping {
+            desc: String::new(),
+            addr,
+            size,
+            section,
+        };
+        let image = vec![
+            m(0, 0x1000, false),
+            m(0x1_0000, 0x10_0000, false),
+            m(0x40_0000, 0x8_0000, true),
+        ];
+        assert_eq!(flat_addresses(&windows, &image, None), Flat);
+        assert_eq!(flat_addresses(&windows, &image, Some("check")), Checked);
+        assert_eq!(flat_addresses(&windows, &image, Some("wrap")), Wrapping);
+        assert_eq!(flat_addresses(&windows, &[], None), Flat);
+        // A DOS, flat DOS or 64-bit module keeps the wrapping form wherever it is mapped.
+        for var in [None, Some("check"), Some("wrap")] {
+            for other in [
+                module(32, true),
+                module(64, false),
+                crate::Module::DOS(Default::default()),
+            ] {
+                assert_eq!(flat_addresses(&other, &image, var), Wrapping);
+                assert_eq!(flat_addresses(&other, &[], var), Wrapping);
+            }
+        }
+        let with = |extra: runtime::Mapping| {
+            let mut v = image.clone();
+            v.push(extra);
+            let form = flat_addresses(&windows, &v, None);
+            // =check never asks for more than the default does.
+            let checked = flat_addresses(&windows, &v, Some("check"));
+            assert_eq!(checked == Checked, form == Flat);
+            assert_eq!(flat_addresses(&windows, &v, Some("wrap")), Wrapping);
+            form
+        };
+        // Up to the last 64 KiB, and no further.
+        assert_eq!(with(m(0xfffe_0000, 0x1_0000, false)), Flat);
+        assert_eq!(with(m(0xfffe_0000, 0x1_0001, false)), Wrapping);
+        assert_eq!(with(m(0xffff_0000, 0x1000, true)), Wrapping);
+        assert_eq!(with(m(0xffff_f000, 0x1000, false)), Wrapping);
+        // From 64 KiB, and no lower: only the null page's own reservation.
+        assert_eq!(with(m(0x1_0000, 0x1000, true)), Flat);
+        assert_eq!(with(m(0xffff, 0x1000, false)), Wrapping);
+        assert_eq!(with(m(0x1000, 0x1000, false)), Wrapping);
+        assert_eq!(with(m(0x1000, 0x9_f000, true)), Wrapping);
+        assert_eq!(
+            flat_addresses(&windows, &[m(0, 0x1_0000, false)], None),
+            Flat
+        );
+        assert_eq!(
+            flat_addresses(&windows, &[m(0, 0x1_0001, false)], None),
+            Wrapping
+        );
+        // An image's own section at zero is memory the program uses.
+        assert_eq!(
+            flat_addresses(&windows, &[m(0, 0x1000, true)], None),
+            Wrapping
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "TC_IR_ADDR=flat: expected wrap or check")]
+    fn flat_addresses_reject_other_settings() {
+        let module = crate::Module::Windows(Default::default());
+        super::flat_addresses(&module, &[], Some("flat"));
     }
 
     /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425).
