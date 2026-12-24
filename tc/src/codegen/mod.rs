@@ -50,6 +50,8 @@ mod tests_plain_locks;
 #[cfg(test)]
 mod tests_realmode;
 #[cfg(test)]
+mod tests_refused;
+#[cfg(test)]
 mod tests_retfw;
 #[cfg(test)]
 mod tests_smc;
@@ -1750,6 +1752,8 @@ regs.esp = {stack_pointer:#x};
         }
         if std::env::var_os("TC_DATAFLOW_STATS").is_some() {
             regflow::stats(&part, blocks);
+            let dos = self.module.is_flat_dos();
+            func::refused::write(outdir, &part, blocks, &ret_depths, &ir, dos)?;
         }
         let text = std::mem::replace(&mut self.buf, module_buf);
         let mut parts = self.write_parts(outdir, text, &boundaries, "part", false)?;
