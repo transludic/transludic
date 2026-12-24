@@ -323,13 +323,14 @@ impl Front {
         Some((tex, view, s))
     }
 
-    /// The fixed-function fragment key and its textures (per unit: slot, dimension, view,
-    /// sampler, texture).
-    fn ffp_fragment(&mut self) -> (ffp::PsKey, Vec<(u8, u8, H, H, H)>) {
+    /// The fixed-function fragment key, per-unit texenv configs (for the uniform block),
+    /// and its textures (per unit: slot, dimension, view, sampler, texture).
+    fn ffp_fragment(&mut self) -> (ffp::PsKey, [ffp::UnitCfg; UNITS], Vec<(u8, u8, H, H, H)>) {
         let mut k = ffp::PsKey {
             alpha_func: alpha_code(&self.st),
             ..Default::default()
         };
+        let mut cfgs = [ffp::UnitCfg::default(); UNITS];
         let mut texs = Vec::new();
         for u in 0..UNITS {
             let en = self.st.units[u].enabled;
@@ -384,8 +385,8 @@ impl Front {
                     0
                 }
             };
-            k.units[u] = ffp::Unit {
-                target: [1, 2, 3][slot],
+            k.targets[u] = [1, 2, 3][slot];
+            cfgs[u] = ffp::UnitCfg {
                 mode,
                 has_rgb: base.has_rgb(),
                 has_alpha: base.has_alpha(),
@@ -403,7 +404,7 @@ impl Front {
             };
             texs.push((u as u8, slot as u8, view, samp, tex));
         }
-        (k, texs)
+        (k, cfgs, texs)
     }
 
     fn module(&mut self, key: ModKey) -> Option<&Module> {
@@ -649,7 +650,7 @@ impl Front {
             // An enabled program that didn't translate: GL would raise INVALID_OPERATION.
             return;
         }
-        let (fs_key, ftex) = match fp {
+        let (fs_key, ffp_cfgs, ftex) = match fp {
             Some(p) => {
                 let prog = self.programs[&p].parsed.as_ref().unwrap();
                 let ver = self.programs[&p].version;
@@ -671,11 +672,15 @@ impl Front {
                     };
                     ftex.push((u, slot as u8, view, samp, tex));
                 }
-                (ModKey::ArbFs(p, ver, alpha_code(&self.st)), ftex)
+                (
+                    ModKey::ArbFs(p, ver, alpha_code(&self.st)),
+                    [ffp::UnitCfg::default(); UNITS],
+                    ftex,
+                )
             }
             None => {
-                let (k, t) = self.ffp_fragment();
-                (ModKey::FfpFs(k), t)
+                let (k, cfgs, t) = self.ffp_fragment();
+                (ModKey::FfpFs(k), cfgs, t)
             }
         };
         // Inputs: (location, source).
@@ -722,7 +727,7 @@ impl Front {
                 match &fs_key {
                     ModKey::FfpFs(f) => {
                         for u in 0..UNITS {
-                            if f.units[u].target != 0 {
+                            if f.targets[u] != 0 {
                                 units |= 1 << u;
                             }
                         }
@@ -1161,6 +1166,9 @@ impl Front {
                 for u in 0..UNITS {
                     if let Some(r) = pb.get_mut((ffp::PB_ENV as usize) + u) {
                         *r = bits4(self.st.units[u].env.color);
+                    }
+                    if let Some(r) = pb.get_mut((ffp::PB_UNIT_CFG as usize) + u) {
+                        *r = bits4(ffp::pack_unit_cfg(&ffp_cfgs[u]));
                     }
                 }
             }
