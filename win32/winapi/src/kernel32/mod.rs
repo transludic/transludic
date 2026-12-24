@@ -328,6 +328,8 @@ mod tests_rmdir;
 #[cfg(test)]
 mod tests_rsrc_bounds;
 #[cfg(test)]
+mod tests_self_suspend;
+#[cfg(test)]
 mod tests_session;
 #[cfg(test)]
 mod tests_share;

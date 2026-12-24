@@ -276,9 +276,10 @@ pub fn plain_lock_modules() -> Vec<&'static str> {
 }
 
 /// Requests for threads running guest code to stop at their next safepoint (a loop head of
-/// code translated with tc's TC_LOOP_BARRIER, or a winapi call): kernel32 counts its suspended
-/// threads here. 0, the common case, costs each loop head one load. tc's IR loads it directly
-/// (`tcir_safepoint_requests`, jit ir::Op::Barrier), as it does `tcir_max_depth`.
+/// code translated with tc's TC_LOOP_BARRIER, or a winapi call): kernel32 counts here the
+/// threads another one suspended, which may be running (not one asleep in its own SuspendThread:
+/// Thread::suspend_more). 0, the common case, costs each loop head one load. tc's IR loads it
+/// directly (`tcir_safepoint_requests`, jit ir::Op::Barrier), as it does `tcir_max_depth`.
 #[unsafe(export_name = "tcir_safepoint_requests")]
 pub static SAFEPOINT_REQUESTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
