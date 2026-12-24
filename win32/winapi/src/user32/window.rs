@@ -1170,6 +1170,37 @@ fn text_message(ctx: &mut Context, hwnd: HWND, msg: u32, w: u32, l: u32, ansi: b
     }
 }
 
+/// Wine: dlls/win32u/defwnd.c handle_control_color: sets text and background colors on `hdc`
+/// for the control type (`CTLCOLOR_*`) and returns the corresponding system color brush.
+fn handle_control_color(ctx: &mut Context, hdc_raw: u32, ctl_type: u32) -> u32 {
+    const CTLCOLOR_EDIT: u32 = 1;
+    const CTLCOLOR_LISTBOX: u32 = 2;
+    const CTLCOLOR_SCROLLBAR: u32 = 5;
+    const COLOR_SCROLLBAR: i32 = 0;
+    const COLOR_WINDOW: i32 = 5;
+    const COLOR_WINDOWTEXT: i32 = 8;
+    const COLOR_3DFACE: i32 = 15;
+    const COLOR_3DHILIGHT: i32 = 20;
+    let hdc = crate::gdi32::HDC::from_raw(hdc_raw);
+    if ctl_type == CTLCOLOR_SCROLLBAR {
+        let fg = super::GetSysColor(ctx, COLOR_3DFACE);
+        let bk = super::GetSysColor(ctx, COLOR_3DHILIGHT);
+        crate::gdi32::SetTextColor(ctx, hdc, fg);
+        crate::gdi32::SetBkColor(ctx, hdc, bk);
+        return super::GetSysColorBrush(ctx, COLOR_SCROLLBAR);
+    }
+    let fg = super::GetSysColor(ctx, COLOR_WINDOWTEXT);
+    crate::gdi32::SetTextColor(ctx, hdc, fg);
+    let bg_index = if ctl_type == CTLCOLOR_EDIT || ctl_type == CTLCOLOR_LISTBOX {
+        COLOR_WINDOW
+    } else {
+        COLOR_3DFACE
+    };
+    let bk = super::GetSysColor(ctx, bg_index);
+    crate::gdi32::SetBkColor(ctx, hdc, bk);
+    super::GetSysColorBrush(ctx, bg_index)
+}
+
 #[win32_derive::dllexport]
 pub fn DefWindowProcW(
     _ctx: &mut Context,
@@ -1202,6 +1233,10 @@ pub fn DefWindowProcW(
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
         // the class background brush, TRUE if there is one.
         Err(0x14) => return erase_background(_ctx, _hWnd) as u32,
+        // WM_CTLCOLOR (0x19) and WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC (0x132..=0x138):
+        // Wine: dlls/win32u/defwnd.c handle_control_color.
+        Err(0x19) => return handle_control_color(_ctx, _wParam, _lParam >> 16),
+        Err(m @ 0x132..=0x138) => return handle_control_color(_ctx, _wParam, m - 0x132),
         // WM_WINDOWPOSCHANGING: the new size held to the track sizes (Wine:
         // dlls/win32u/defwnd.c handle_window_pos_changing; issue 1664); 0.
         Err(0x46) => {
