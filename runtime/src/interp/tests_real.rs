@@ -66,6 +66,11 @@ fn context(code: &[(u32, &[u8])]) -> Context {
 
 #[test]
 fn real_mode_program() {
+    // In a process of its own: the hooks stay, and the tests of a Windows program need none.
+    let name = concat!(module_path!(), "::real_mode_program");
+    if !super::tests_epoch::in_child("THESEUS_REAL_TEST_CHILD", name) {
+        return;
+    }
     crate::dos::set_hooks(crate::dos::Hooks {
         int: hook_int,
         port_in: hook_in,

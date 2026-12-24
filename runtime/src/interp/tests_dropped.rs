@@ -113,6 +113,11 @@ fn a_jump_to_one_is_no_thunk() {
 /// and a JIT region's share of them once each time it reports.
 #[test]
 fn back_edges_are_safepoints() {
+    // In a process of its own: the hook stays, and tests_safepoint.rs sets another.
+    let name = concat!(module_path!(), "::back_edges_are_safepoints");
+    if !super::tests_epoch::in_child("THESEUS_BACK_EDGES_TEST_CHILD", name) {
+        return;
+    }
     use crate::interrupt::SAFEPOINT_REQUESTS;
     static STOPS: AtomicU64 = AtomicU64::new(0);
     fn stop() {
