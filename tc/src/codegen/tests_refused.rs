@@ -624,6 +624,11 @@ fn divide_error(ctx: &mut Context, _: u32, _: u32, _: bool) -> Option<u32> {
 struct Xmm([u8; 256]);
 
 /// Runs every case on the CPU and translated; what differs, except what `known_wrong` allows.
+///
+/// A case's first function is entered from outside, where nothing reads the flags it ends with:
+/// tc stores them at a `ret` only for a caller in the program that reads them (callflags.rs). So
+/// a case with `flags` compares them after a function marked for that, and no other. Its marked
+/// callees are entered from outside as well: what they leave there is what their caller reads.
 fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
     let funcs: Vec<(u32, FuncFn)> = (l.owner.iter())
         .filter_map(|(&a, c)| match c {
@@ -640,24 +645,35 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
         let off = (&raw mut xmm.0 as u64).wrapping_sub(&raw const ctx.cpu as u64);
         unsafe { *(l.xmm_off as *mut u64) = off };
     }
+    let returned = super::callflags::RETURNED.with_borrow(BTreeSet::clone);
     let mut bad = Vec::new();
     for (c, at) in p.cases.iter().zip(&p.at) {
         let mut wrong = false;
+        let marked = |n: &usize| c.flags && returned.contains(&at[*n]);
+        let callees = (1..at.len()).filter(marked);
+        let starts: Vec<usize> = [0].into_iter().chain(callees).collect();
+        if c.flags && !starts.iter().any(marked) {
+            bad.push(format!("{}: no function returns flags", c.name));
+        }
         // And at the bound of the call depth, where every call is refused and the trampoline
         // makes it.
         let depths = [0, runtime::max_depth() - 1];
-        for (k, depth) in (0..RUNS).flat_map(|k| depths.map(|d| (k, d))) {
+        let runs = (0..RUNS).flat_map(|k| depths.map(|d| (k, d)));
+        for (n, (k, depth)) in starts
+            .iter()
+            .flat_map(|&n| runs.clone().map(move |r| (n, r)))
+        {
             let mut mem = vec![0; SIZE];
             mem[IMAGE as usize..][..p.image.len()].copy_from_slice(&p.image);
             let s = start(&mut mem, k, 0);
             ctx.memory.bytes.copy_from_slice(&mem);
-            let cpu = run(&mut mem, at[0], DONE, &s).unwrap();
+            let cpu = run(&mut mem, at[n], DONE, &s).unwrap();
             ctx.cpu = CPU::default();
             let r = &mut ctx.cpu.regs;
             [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = s.gpr;
             ctx.cpu.fpu.control = s.cw;
             // The runtime's trampoline (Context::enter_func), up to the return to DONE.
-            let mut pc = at[0];
+            let mut pc = at[n];
             ctx.depth = depth;
             while pc != DONE {
                 ctx.unwinding = false;
@@ -670,7 +686,14 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
                 .chain(STACK_LO..STACK_END);
             let differ = |ctx: &Context| {
                 let bytes = windows.clone().map(|a| (a, ctx.memory.bytes[a as usize]));
-                differences(&regs(ctx), bytes, &cpu, &mem, STACK_LO..STACK_END, c.flags)
+                differences(
+                    &regs(ctx),
+                    bytes,
+                    &cpu,
+                    &mem,
+                    STACK_LO..STACK_END,
+                    marked(&n),
+                )
             };
             let mut d = differ(&ctx);
             if c.known_wrong.is_some() && depth == 0 && !d.is_empty() {
@@ -682,7 +705,7 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
             }
             if !d.is_empty() {
                 bad.push(format!(
-                    "{}, run {k} at depth {depth}: {}",
+                    "{}/{n}, run {k} at depth {depth}: {}",
                     c.name,
                     d.join("; ")
                 ));

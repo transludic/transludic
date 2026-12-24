@@ -48,6 +48,12 @@ pub(super) struct Marks {
     pub words: BTreeMap<u32, facts::words::Words>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `Marks::returned` of the last module this thread translated, for the tests that run it.
+    pub(super) static RETURNED: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+}
+
 /// func::flag_modes' sets: the functions a direct call hands the flags (`entry`), and those whose
 /// callers read the flags after the call (`ret`).
 pub(super) type CallReads = (
@@ -122,6 +128,8 @@ pub(super) fn marks(
     let mut direction = direction_writers(part, blocks);
     direction.retain(lowered);
     returned.extend(&direction);
+    #[cfg(test)]
+    RETURNED.set(returned.clone());
     // Reuse the module analysis. Only a known frame can take an exceptional
     // continuation locally. Everything else unwinds to the trampoline.
     let mut bodies = crate::llvm::BodyFacts::default();
