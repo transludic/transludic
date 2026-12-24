@@ -808,10 +808,10 @@ pub fn install() {
     }
 }
 
-/// A loop head of guest code while some thread is suspended (runtime::loop_barrier): a thread
-/// running guest code without the lock takes it and lets it go, and `acquire` holds it there
-/// while it is suspended, as at a winapi call. (In turn mode the other threads are waiting for
-/// the turn already, where the same check stops them.)
+/// A loop head of guest code while some thread is suspended by another (runtime::loop_barrier):
+/// a thread running guest code without the lock takes it and lets it go, and `acquire` holds it
+/// there while it is suspended, as at a winapi call. (In turn mode the other threads are waiting
+/// for the turn already, where the same check stops them.)
 fn safepoint() {
     // Only a suspended thread stops: the others check their own count, with no lock, and run
     // on (issue 2199: every loop head of every thread took the lock while CRI's ADX thread in
