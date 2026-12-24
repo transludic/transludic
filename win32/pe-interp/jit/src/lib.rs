@@ -145,6 +145,8 @@ mod tests_tcexec_rebind;
 #[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]
+mod tests_tcexec_repflags;
+#[cfg(test)]
 mod tests_tcexec_simd;
 #[cfg(test)]
 mod tests_tcexec_sincos;

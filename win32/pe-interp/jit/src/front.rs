@@ -1628,20 +1628,46 @@ impl Fe<'_> {
                 self.string_step(i);
                 let c = self.binc(Bin::Sub, ecx, 1);
                 self.set_reg32(Register::ECX, c);
-                if is_cmps_scas(i.mnemonic()) {
-                    let f = self.cur_flags();
-                    let zf = self.binc(Bin::And, f, ZF);
+                if is_cmps_scas(i.mnemonic()) && !self.f.count {
+                    // Only the instruction's end shows the compare's flags: an iteration that
+                    // goes on is followed by another compare, which writes all of them. So the
+                    // back edge is taken only when another compare follows (ZF says go on and
+                    // ecx isn't 0 yet), with the flags the block came in with, and the flags
+                    // of the last compare are made once, on the way out. (The block's head
+                    // still tests ecx for the entries from outside.) Kept apart from the
+                    // counted build, whose edges count the head's test.
+                    let p = self.pending.take().expect("cmps and scas set flags");
+                    let zero = self.c(0);
+                    let same = self.bin(Bin::Eq, p.r, zero);
                     // repe goes on while ZF = 1, repne while ZF = 0.
-                    let stop = if i.has_repe_prefix() {
-                        self.emit(Op::Eqz(zf))
+                    let on = if i.has_repe_prefix() {
+                        same
                     } else {
-                        zf
+                        self.emit(Op::Eqz(same))
                     };
+                    let more = self.bin(Bin::Ne, c, zero);
+                    let go = self.bin(Bin::And, on, more);
+                    let again = self.target(pc, frame, EXIT_JUMP, pc, n);
+                    self.emit(Op::BrIf(go, again));
+                    self.set_pending(p);
                     let done = self.target(next, frame, EXIT_NEXT, pc, n);
-                    self.emit(Op::BrIf(stop, done));
+                    self.emit(Op::Br(done));
+                } else {
+                    if is_cmps_scas(i.mnemonic()) {
+                        let f = self.cur_flags();
+                        let zf = self.binc(Bin::And, f, ZF);
+                        // repe goes on while ZF = 1, repne while ZF = 0.
+                        let stop = if i.has_repe_prefix() {
+                            self.emit(Op::Eqz(zf))
+                        } else {
+                            zf
+                        };
+                        let done = self.target(next, frame, EXIT_NEXT, pc, n);
+                        self.emit(Op::BrIf(stop, done));
+                    }
+                    let again = self.target(pc, frame, EXIT_JUMP, pc, n);
+                    self.emit(Op::Br(again));
                 }
-                let again = self.target(pc, frame, EXIT_JUMP, pc, n);
-                self.emit(Op::Br(again));
             }
             End::Stop(_) | End::Gap(_) => {}
         }
