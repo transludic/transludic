@@ -954,10 +954,7 @@ pub struct CodeGen<'a> {
     /// IR in a Windows image: the functions a direct call hands flags (func::flag_modes'
     /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
     /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
-    ir_call_flags: Option<(
-        std::collections::HashSet<u32>,
-        std::collections::HashSet<u32>,
-    )>,
+    ir_call_flags: Option<callflags::CallReads>,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -1771,15 +1768,17 @@ regs.esp = {stack_pointer:#x};
         let blocks = self.blocks;
         // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit code,
         // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
-        let ir_sel = self.ir_select.filter(|_| {
-            tcir::ir_allowed(tcir::IrBlockers {
-                long: long_mode(),
-                coverage: coverage::on(),
-                call_profile: func::call_profile_on(),
-                trace: self.trace,
-                fold_low: self.fold_low,
-            })
-        });
+        let blockers = tcir::IrBlockers {
+            long: long_mode(),
+            coverage: coverage::on(),
+            call_profile: func::call_profile_on(),
+            trace: self.trace,
+            fold_low: self.fold_low,
+        };
+        let ir_sel = self.ir_select.filter(|_| tcir::ir_allowed(blockers));
+        if let (Some(_), Some(why)) = (self.ir_select, tcir::kept_out(blockers)) {
+            log::warn!("{why}");
+        }
         // A 64-bit module in IR mode (tcir_long.rs).
         let mut long_sel = tcir_long::selection(self)?;
         let part = self.partition(
@@ -2021,18 +2020,16 @@ regs.esp = {stack_pointer:#x};
             if !self.module.is_dos() && !self.module.is_flat_dos() {
                 let start = std::time::Instant::now();
                 let slots = pops::slots(self.module, self.layout.map(|(l, _)| l));
-                let mut marks =
-                    callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports, &slots)
-                        .map_err(anyhow::Error::msg)?;
-                if let Some((entry, ret)) = &self.ir_call_flags {
-                    callflags::with_steps(&mut marks, &ir, entry, ret, &part, blocks);
-                }
-                // A function that returns flags its callers read had them handed at its calls
-                // (front::Formed::need): both analyses must say so.
-                if let Some((entry, ret)) = &self.ir_call_flags {
-                    callflags::check_returners(&marks, entry, ret, &part, blocks)
-                        .map_err(anyhow::Error::msg)?;
-                }
+                let marks = callflags::marks(
+                    &ir,
+                    &part,
+                    blocks,
+                    &self.mem.bytes,
+                    exports,
+                    &slots,
+                    self.ir_call_flags.as_ref(),
+                )
+                .map_err(anyhow::Error::msg)?;
                 log::info!(
                     "tc IR: {} of {} functions return flags, {} read them at entry ({} ms)",
                     marks.returned.len(),

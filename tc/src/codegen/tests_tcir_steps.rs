@@ -89,12 +89,14 @@ fn on(forced: &[u32]) -> Option<Steps> {
     })
 }
 
-/// A DOS program's code gets no step: its functions are refused, for the instruction.
+/// A DOS program's code gets no step: a function is refused, for the instruction, or lowered
+/// without one (sldt: the DOS host's report, front_dos.rs).
 #[test]
 fn ir_steps_none_in_dos_code() {
     let s = module(on(&[]), true);
     assert_eq!(lower(&s, 0x1000).err(), Some(("unsupported", 0x1002)));
-    assert_eq!(lower(&s, 0x1020).err(), Some(("unsupported", 0x1020)));
+    let (r, sites) = lower(&s, 0x1020).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!((traps(&r), sites), (BTreeSet::new(), Vec::new()));
 }
 
 /// Both are lowered: out of the compiled code at each such instruction, and in again after it.

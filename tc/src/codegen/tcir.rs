@@ -153,6 +153,24 @@ pub(super) fn ir_allowed(b: IrBlockers) -> bool {
     !(b.long || b.coverage || b.call_profile || b.trace || b.fold_low)
 }
 
+/// What to say where TC_IR is on and the module stays in Rust mode all the same (32-bit code; a
+/// 64-bit module's is an error, tcir_long.rs).
+pub(super) fn kept_out(b: IrBlockers) -> Option<String> {
+    let why = [
+        ("coverage", b.coverage),
+        ("a call profile", b.call_profile),
+        ("--trace", b.trace),
+        ("TC_FOLD_LOW", b.fold_low),
+    ];
+    let why: Vec<&str> = why.iter().filter(|w| w.1).map(|w| w.0).collect();
+    (!b.long && !why.is_empty()).then(|| {
+        format!(
+            "TC_IR is ignored: the whole module stays in Rust mode, for {}",
+            why.join(", ")
+        )
+    })
+}
+
 /// The warning for the self-checks that are only in Rust-mode functions, if one is asked for
 /// (`var`: the environment).
 fn unchecked(var: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -1508,11 +1526,10 @@ impl CodeGen<'_> {
             }
         }
         write_if_changed(&format!("{dir}/unlowered.txt"), unl.as_bytes())?;
+        // With no steps, only its heading: a missing file is a module that wasn't IR mode's.
         let steps = format!("{dir}/steps.txt");
-        if ir.steps.is_empty() {
-            let _ = std::fs::remove_file(&steps);
-        } else {
-            write_if_changed(&steps, super::tcir_steps::list(&ir.steps).as_bytes())?;
+        write_if_changed(&steps, super::tcir_steps::list(&ir.steps).as_bytes())?;
+        if !ir.steps.is_empty() {
             let count =
                 |f: fn(&super::tcir_steps::Site) -> bool| ir.steps.iter().filter(|s| f(s)).count();
             log::info!(
@@ -1736,6 +1753,7 @@ mod tests {
     fn ir_blockers() {
         use super::{IrBlockers, ir_allowed};
         assert!(ir_allowed(IrBlockers::default()));
+        assert_eq!(super::kept_out(IrBlockers::default()), None);
         let each: [fn(&mut IrBlockers); 5] = [
             |b| b.long = true,
             |b| b.coverage = true,
@@ -1747,6 +1765,7 @@ mod tests {
             let mut b = IrBlockers::default();
             set(&mut b);
             assert!(!ir_allowed(b), "blocker {k}");
+            assert_eq!(super::kept_out(b).is_some(), k > 0, "blocker {k}");
         }
     }
 

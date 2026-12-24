@@ -10,6 +10,8 @@
 //! What stays in Rust mode (`lowering` refuses it) runs in the interpreter: the Rust text isn't
 //! compiled here.
 
+#[path = "tests_refused_chunk.rs"]
+mod chunk;
 #[allow(dead_code)] // what only theseus-jit's harness reads
 #[path = "../../../win32/pe-interp/jit/src/tests_tcexec_refused_cases.rs"]
 mod tests_tcexec_refused_cases;
@@ -566,8 +568,9 @@ fn load(out: &Path) -> &'static Loaded {
         .lines()
         .filter_map(|l| l.trim_start().strip_prefix("(0x"))
         .map(|l| {
-            let f = l.split_once("f_").unwrap().1;
-            (hex(l), code.get(&hex(f)).copied())
+            // A block tc dropped (runtime::interp_api::dropped) has no function.
+            let f = l.split_once("f_").map(|(_, f)| f);
+            (hex(l), f.and_then(|f| code.get(&hex(f)).copied()))
         })
         .collect();
     let xmm_off = symbol("tcir_xmm_off");
@@ -752,14 +755,21 @@ fn write_pe(p: &Program, file: &str) {
 /// of its own (`refused_functions_child`).
 #[test]
 fn refused_functions_run_as_on_the_cpu() {
-    let out = std::env::temp_dir().join(format!("tc-refused-{}", std::process::id()));
+    in_child("refused_functions_child", &[]);
+}
+
+/// Runs the ignored test `name` of this module in a process of its own, in IR mode with `modes`,
+/// and TC_REFUSED_OUT an empty folder.
+fn in_child(name: &str, modes: &[(&str, &str)]) {
+    let folder = format!("tc-{}-{}", name.replace("::", "-"), std::process::id());
+    let out = std::env::temp_dir().join(folder);
     // An earlier process of this number may have failed and kept its own.
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir(&out).unwrap();
     let module = module_path!().split_once("::").unwrap().1;
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args(["--exact", "--ignored", "--nocapture", "--test-threads=1"])
-        .arg(format!("{module}::refused_functions_child"))
+        .arg(format!("{module}::{name}"))
         .env("TC_REFUSED_OUT", &out);
     // The caller's modes of tc would change what is translated, and how.
     for (k, _) in std::env::vars_os() {
@@ -769,6 +779,7 @@ fn refused_functions_run_as_on_the_cpu() {
         }
     }
     c.env("TC_IR", "all").env("TC_DATAFLOW_STATS", "1");
+    c.envs(modes.iter().copied());
     let o = c.output().unwrap();
     let text = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
     assert!(
