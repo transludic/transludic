@@ -84,6 +84,9 @@ pub(super) fn summary_why(r: &Region) -> Result<Summary, &'static str> {
                     t
                 }
                 Op::Param(_) | Op::Const(_) => continue,
+                // A counted hand-over reads no CPU state (llvm_leaf.rs
+                // return_body), so the registers can stay values.
+                Op::Spin(false) => continue,
                 // Clearing a register with XOR or SUB does not consume
                 // its old value. Any other flag uses are explicit SSA.
                 Op::Bin(Bin::Xor | Bin::Sub, a, b) if a == b => continue,

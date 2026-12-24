@@ -10286,6 +10286,15 @@ fn tc_linked_private_unwind() {
 
 #[test]
 fn tc_linked_registers() {
+    check_linked_registers(false);
+}
+
+#[test]
+fn tc_linked_counted_spin() {
+    check_linked_registers(true);
+}
+
+fn check_linked_registers(counter: bool) {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
@@ -10315,7 +10324,7 @@ fn tc_linked_registers() {
     // A split caller cannot absorb an extra decision tree. Exercise
     // the cross-module entry even when the callee fits the clone budget.
     caller.split = true;
-    let callee = install_leaf(
+    let mut callee = install_leaf(
         &mut ctx,
         TARGET,
         b(|a| {
@@ -10333,6 +10342,43 @@ fn tc_linked_registers() {
             a.ret()
         }),
     );
+    if counter {
+        // The counted check at a loop head hands nothing of the CPU to its
+        // hook, wherever it is and however many there are. One that waits
+        // every time round keeps the full call boundary.
+        let returns = callee
+            .blocks
+            .iter()
+            .position(|b| {
+                matches!(b.ops.last(), Some(ir::Op::Br(ir::Target::Out(x))) if x.kind == ir::EXIT_RET)
+            })
+            .unwrap();
+        let spin = |r: &mut ir::Region, i: usize, every: bool| {
+            let ops = &mut r.blocks[i].ops;
+            ops.insert(ops.len() - 1, ir::Op::Spin(every));
+            ir::verify(r).unwrap();
+        };
+        let fast = |callee: &ir::Region| {
+            let regions = [caller.clone(), callee.clone()];
+            let plan = llvm::Indirect::new(&regions, &[], |_| true);
+            let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+            llvm::module_tc_linked(
+                &regions[0],
+                &by_pc,
+                &|pc| Some(format!("tcc_{pc:x}")),
+                &plan,
+            )
+            .0
+            .contains("call { i32, i32 } @t_1200_fast(")
+        };
+        let mut waits = callee.clone();
+        spin(&mut waits, returns, true);
+        assert!(!fast(&waits));
+        for block in [0, returns] {
+            spin(&mut callee, block, false);
+            assert!(fast(&callee));
+        }
+    }
     let regions = [caller, callee];
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let plan = llvm::Indirect::new(&regions, &[], |_| true);
