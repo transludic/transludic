@@ -95,7 +95,14 @@ fn argument_sites(ll: &str) -> usize {
 /// two pushed values (the last pushed first).
 fn check(name: &str, patch: bool, callee: Asm, words: usize, want: impl Fn(u32, u32) -> u32) {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let regions = [
         install_leaf(&mut ctx, CODE, caller(patch)),
         install_leaf(&mut ctx, TARGET, callee),

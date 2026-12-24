@@ -1609,6 +1609,7 @@ out.copy_from_slice(bytes);",
                 // In a program, the program crate registers dynamic exports (see
                 // layout::emit_builtins).
                 let in_program = self.layout.is_some();
+                let mut exports = crate::tables::Exports::default();
                 for (dll, func) in module.dynamic_exports.iter().filter(|_| !in_program) {
                     // One winapi lacks is registered too, as its stub (see stub_imports).
                     let stub: String = format!("{dll}__{func}")
@@ -1624,9 +1625,11 @@ out.copy_from_slice(bytes);",
                         })
                         .expect("dynamic export without a reserved address")
                         .addr;
-                    self.line(format!(
-                        "winapi::kernel32::register_export({dll:?}, {func:?}, {addr:#x});"
-                    ));
+                    exports.module(dll).insert(func.to_string(), addr);
+                }
+                if !in_program {
+                    self.line(exports.text());
+                    self.line("winapi::kernel32::add_exports(EXPORTS);");
                 }
             }
             Module::DOS(module) => {
@@ -1703,7 +1706,7 @@ regs.esp = {stack_pointer:#x};
         }
         let blocks_text = std::mem::replace(&mut self.buf, module_buf);
         let parts = self.write_parts(outdir, blocks_text, &boundaries, "part", false)?;
-        self.gen_blocks_table(&addrs);
+        self.gen_blocks_table(&addrs)?;
         Ok(parts)
     }
 
@@ -2075,56 +2078,57 @@ regs.esp = {stack_pointer:#x};
             write_if_changed(&format!("{outdir}/cold.funcs"), list.as_bytes())?;
         }
 
-        // Builtins stay ContFns in BLOCKS; translated code is reached through FUNCS.
-        let mut builtins: Vec<(u32, String)> = blocks
-            .iter()
-            .filter(|(_, b)| matches!(b.ty, BlockType::Stdcall(_)) && self.layout.is_none())
-            .map(|(&a, b)| (a, b.name()))
-            .collect();
-        builtins.sort();
-        self.line(format!(
-            "const BLOCKS: [(u32, ContFn); {}] = [",
-            builtins.len() + 1
-        ));
-        for (addr, name) in &builtins {
-            self.line(format!("({addr:#x}, {name}),"));
+        // Builtins stay ContFns in BLOCKS (in a program, in the program crate's table: layout.rs);
+        // translated code is reached through FUNCS.
+        if self.layout.is_none() {
+            let mut builtins: Vec<(u32, String)> = blocks
+                .iter()
+                .filter(|(_, b)| matches!(b.ty, BlockType::Stdcall(_)))
+                .map(|(&a, b)| (a, b.name()))
+                .collect();
+            builtins.sort();
+            self.code_map("BLOCKS", "ContFn", &builtins)?;
         }
-        self.line("(runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),");
-        self.line(
-            "];
-",
-        );
-        self.line(format!(
-            "const FUNCS: [(u32, FuncFn); {}] = [",
-            part.owner.len()
-        ));
         // A block that isn't an entry keeps its row (a code address is still told from other
         // numbers by it), with the interpreter as its function.
         let lowered: std::collections::HashSet<u32> = ir.lowered.iter().map(|f| f.0).collect();
         let mut dropped = 0;
+        let mut rows = Vec::with_capacity(part.owner.len());
         for (addr, owner) in &part.owner {
-            if lowered.contains(owner) && !self.is_entry(*addr) {
+            let f = if lowered.contains(owner) && !self.is_entry(*addr) {
                 dropped += 1;
-                self.line(format!("({addr:#x}, runtime::interp_api::dropped),"));
+                "runtime::interp_api::dropped".to_string()
             } else {
-                self.line(format!("({addr:#x}, {}),", Self::func_name(*owner)));
-            }
+                Self::func_name(*owner)
+            };
+            rows.push((*addr, f));
         }
+        self.code_map("FUNCS", "FuncFn", &rows)?;
         if ir_sel.is_some() {
             log::info!(
                 "tc IR: {dropped} of {} blocks have no entry",
                 part.owner.len()
             );
         }
-        self.line(
-            "];
-",
-        );
         self.gen_exports(&part, blocks);
         if let Some(cov) = self.coverage.take() {
             self.gen_coverage(outdir, &part, cov)?;
         }
         Ok(parts)
+    }
+
+    /// `const <name>: CodeMap<ty>` with `rows` (tables.rs).
+    fn code_map(&mut self, name: &str, ty: &str, rows: &[(u32, String)]) -> Result<()> {
+        // (A program's lookups go by module: each one's code is in its image.)
+        let image = match self.module {
+            Module::Windows(m) if self.layout.is_some() => {
+                u64::from(m.image_base)..u64::from(m.image_base) + u64::from(m.image_size)
+            }
+            _ => 0..1 << 32,
+        };
+        let map = crate::tables::code_map(rows, ty, image).map_err(|e| anyhow!("{name}: {e}"))?;
+        self.line(format!("const {name}: runtime::CodeMap<{ty}> = {map};\n"));
+        Ok(())
     }
 
     /// TC_COVERAGE=1: the module's coverage array and its registration, and coverage.map.
@@ -2319,26 +2323,12 @@ use runtime::Context;",
         Ok(parts)
     }
 
-    fn gen_blocks_table(&mut self, addrs: &[u32]) {
-        self.line(format!(
-            "const BLOCKS: [(u32, ContFn); {}] = [\n",
-            addrs.len() + 1,
-        ));
-
-        for &addr in addrs {
-            let block = self.blocks.get(&addr).unwrap();
-            self.line(format!("({addr:#x}, {name}),", name = block.name()));
-        }
-        match self.module {
-            Module::Windows(_) => {
-                self.line("(runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),");
-            }
-            Module::DOS(_) => {
-                self.line("(runtime::RETURN_FROM_X86_ADDR16.abs(), Context::return_from_x86),");
-            }
-        }
-        self.line("];");
-        self.line("");
+    fn gen_blocks_table(&mut self, addrs: &[u32]) -> Result<()> {
+        let rows: Vec<(u32, String)> = addrs
+            .iter()
+            .map(|a| (*a, self.blocks.get(a).unwrap().name()))
+            .collect();
+        self.code_map("BLOCKS", "ContFn", &rows)
     }
 
     /// With --stub-imports, a module of import functions that panic when called.
@@ -2446,8 +2436,7 @@ use runtime::Context;",
                 ordinals: &[{ordinals}],
                 imports: &{deps:?},
                 resources: {rs:#x}..{re:#x},
-                blocks: &BLOCKS,
-                funcs: &FUNCS,
+                funcs: FUNCS,
                 init,
             }};\n",
                 path = me.win_path,
@@ -2466,16 +2455,19 @@ use runtime::Context;",
             let (entry_cont, funcs) = if self.functions {
                 (
                     format!("Cont(Context::enter_func, {entry_addr:#x})"),
-                    "&FUNCS",
+                    "FUNCS",
                 )
             } else {
-                (format!("Cont({}, 0)", entry_point.name()), "&[]")
+                (
+                    format!("Cont({}, 0)", entry_point.name()),
+                    "runtime::CodeMap::EMPTY",
+                )
             };
             self.line(format!(
                 "pub const EXEDATA: EXEData = EXEData {{
             image_base: {image_base:#x},
             resources: {res_start:#x}..{res_end:#x},
-            blocks: &BLOCKS,
+            blocks: BLOCKS,
             init,
             entry_point: {entry_cont},
             funcs: {funcs},

@@ -43,7 +43,14 @@ fn sparse() -> Context {
     memory[KEPT..][..TAIL.len()].copy_from_slice(TAIL);
     memory[JUMP] = 0xe9;
     memory.write::<u32>(JUMP + 1, HEAD.wrapping_sub(JUMP + 5));
-    let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], ROWS);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::made(ROWS),
+    );
     ctx.cpu.regs.esp = 0x80000;
     ctx.push32(DONE);
     ctx

@@ -59,7 +59,14 @@ pub(crate) fn link_predicted(
     returns_flags: Option<&[u32]>,
     predict: &[u32],
 ) -> Option<Linked> {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let n = funs.len() as u32;
     let regions: Vec<Region> = (0..)
         .zip(funs)
@@ -503,7 +510,14 @@ fn vector_parts_at_the_depth_bound() {
 /// outside, which reads every word it gets back.
 fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32]) -> Option<Linked> {
     use crate::facts::{self, Callers};
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let regions: Vec<Region> = (0..)
         .zip(funs)
         .map(|(k, f)| install_leaf(&mut ctx, at(k), f))

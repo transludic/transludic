@@ -969,7 +969,14 @@ mod tests {
 
     /// A context with a megabyte of guest memory and no code (services run on registers).
     fn ctx() -> Context {
-        Context::new(CPU::default(), 0, 1, Memory::leak_new(1 << 20), &[], &[])
+        Context::new(
+            CPU::default(),
+            0,
+            1,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        )
     }
 
     /// int21:30 (get DOS version): 6.20 whatever ebx holds. ebx = 'PHAR' (Watcom's startup) asks

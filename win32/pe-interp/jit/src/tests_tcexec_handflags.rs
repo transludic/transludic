@@ -23,7 +23,14 @@ const POINTER: u32 = DATA + 0x40;
 /// flag are known, and no function reads the flags it is entered with. The parts' texts are
 /// where the function would be, in order.
 fn link(name: &str, funs: Vec<(Asm, Option<usize>)>, rust: Vec<Asm>) -> Option<Linked> {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let n = funs.len() as u32;
     let (mut regions, mut owner) = (Vec::new(), HashMap::new());
     let (mut parts, mut direction) = (BTreeSet::new(), BTreeSet::new());

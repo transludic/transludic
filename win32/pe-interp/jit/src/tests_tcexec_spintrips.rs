@@ -191,7 +191,14 @@ fn spin_wide_sum_of_a_zero_count() {
     let Some(m) = load(&ll, &stubs(&BTreeSet::new()), NAME, &[CODE]) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     init(&mut ctx, 0);
     (ctx.cpu.regs.eax, ctx.cpu.regs.edx) = (7, 11);
     let to = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);

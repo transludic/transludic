@@ -1,12 +1,13 @@
-use crate::{Cont, Context, FuncFn, Memory, Regs, mapping::Mappings};
+use crate::{CodeMap, Cont, ContFn, FuncFn, Memory, Regs, mapping::Mappings};
 
 pub struct EXEData {
     pub image_base: u32,
     pub resources: std::ops::Range<u32>,
-    pub blocks: &'static [(u32, fn(&mut Context) -> Cont)],
-    /// Function mode: every translated block address and the function that contains it,
-    /// sorted by address. Empty for block-mode output.
-    pub funcs: &'static [(u32, FuncFn)],
+    /// The builtins it imports and, in block mode, its blocks.
+    pub blocks: CodeMap<ContFn>,
+    /// Function mode: every translated block address and the function that contains it. Empty
+    /// for block-mode output.
+    pub funcs: CodeMap<FuncFn>,
     pub init: fn(&mut Regs, &mut Memory, &mut Mappings),
     pub entry_point: Cont,
 }
@@ -33,9 +34,9 @@ pub struct ModuleData {
     /// before this module's).
     pub imports: &'static [&'static str],
     pub resources: std::ops::Range<u32>,
-    /// Builtins (system imports) this module calls, at their program-wide addresses.
-    pub blocks: &'static [(u32, fn(&mut Context) -> Cont)],
-    pub funcs: &'static [(u32, FuncFn)],
+    /// Every translated block address and the function that contains it, all inside the image.
+    /// (The builtins the modules import are the program's: winapi program.rs `run`.)
+    pub funcs: CodeMap<FuncFn>,
     /// Writes the image into guest memory and reserves its mappings.
     pub init: fn(&mut Regs, &mut Memory, &mut Mappings),
 }

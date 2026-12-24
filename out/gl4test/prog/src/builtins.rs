@@ -230,7 +230,7 @@ pub fn opengl32__wglCopyContext(_ctx: &mut Context) -> Cont { panic!("import ope
 pub fn opengl32__wglCreateLayerContext(_ctx: &mut Context) -> Cont { panic!("import opengl32!wglCreateLayerContext is not implemented") }
 }
 
-pub static BUILTINS: &[(u32, ContFn)] = &[
+const ROWS: [(u32, ContFn); 593] = [
 (0xfafb0000, winapi::gdi32::ChoosePixelFormat_stdcall as ContFn),
 (0xfafb0001, winapi::gdi32::DescribePixelFormat_stdcall as ContFn),
 (0xfafb0002, winapi::gdi32::GetPixelFormat_stdcall as ContFn),
@@ -825,582 +825,594 @@ pub static BUILTINS: &[(u32, ContFn)] = &[
 (0xfafb024f, winapi::user32::RegisterClassA_stdcall as ContFn),
 (0xfafb0250, winapi::user32::TranslateMessage_stdcall as ContFn),
 ];
+pub static BUILTINS: runtime::CodeMap<ContFn> = runtime::CodeMap(&[runtime::code_table!(ContFn, ROWS)]);
+
+const EXPORTS_0: winapi::kernel32::ModuleExports = winapi::module_exports!("user32", [
+("GetActiveWindow", 0xfafb0249),
+("GetLastActivePopup", 0xfafb024b),
+("MessageBoxA", 0xfafb024c),
+]);
+const EXPORTS_1: winapi::kernel32::ModuleExports = winapi::module_exports!("opengl32", [
+("glAccum", 0xfafb000d),
+("glActiveTextureARB", 0xfafb000e),
+("glAlphaFunc", 0xfafb000f),
+("glAreTexturesResident", 0xfafb0010),
+("glArrayElement", 0xfafb0011),
+("glBegin", 0xfafb0012),
+("glBindTexture", 0xfafb0013),
+("glBitmap", 0xfafb0014),
+("glBlendFunc", 0xfafb0015),
+("glCallList", 0xfafb0016),
+("glCallLists", 0xfafb0017),
+("glClear", 0xfafb0018),
+("glClearAccum", 0xfafb0019),
+("glClearColor", 0xfafb001a),
+("glClearDepth", 0xfafb001b),
+("glClearIndex", 0xfafb001c),
+("glClearStencil", 0xfafb001d),
+("glClientActiveTextureARB", 0xfafb001e),
+("glClipPlane", 0xfafb001f),
+("glColor3b", 0xfafb0020),
+("glColor3bv", 0xfafb0021),
+("glColor3d", 0xfafb0022),
+("glColor3dv", 0xfafb0023),
+("glColor3f", 0xfafb0024),
+("glColor3fv", 0xfafb0025),
+("glColor3i", 0xfafb0026),
+("glColor3iv", 0xfafb0027),
+("glColor3s", 0xfafb0028),
+("glColor3sv", 0xfafb0029),
+("glColor3ub", 0xfafb002a),
+("glColor3ubv", 0xfafb002b),
+("glColor3ui", 0xfafb002c),
+("glColor3uiv", 0xfafb002d),
+("glColor3us", 0xfafb002e),
+("glColor3usv", 0xfafb002f),
+("glColor4b", 0xfafb0030),
+("glColor4bv", 0xfafb0031),
+("glColor4d", 0xfafb0032),
+("glColor4dv", 0xfafb0033),
+("glColor4f", 0xfafb0034),
+("glColor4fv", 0xfafb0035),
+("glColor4i", 0xfafb0036),
+("glColor4iv", 0xfafb0037),
+("glColor4s", 0xfafb0038),
+("glColor4sv", 0xfafb0039),
+("glColor4ub", 0xfafb003a),
+("glColor4ubv", 0xfafb003b),
+("glColor4ui", 0xfafb003c),
+("glColor4uiv", 0xfafb003d),
+("glColor4us", 0xfafb003e),
+("glColor4usv", 0xfafb003f),
+("glColorMask", 0xfafb0040),
+("glColorMaterial", 0xfafb0041),
+("glColorPointer", 0xfafb0042),
+("glColorSubTableEXT", 0xfafb0043),
+("glColorTableEXT", 0xfafb0044),
+("glCompressedTexImage2DARB", 0xfafb0045),
+("glCompressedTexSubImage2DARB", 0xfafb0046),
+("glCopyPixels", 0xfafb0047),
+("glCopyTexImage1D", 0xfafb0048),
+("glCopyTexImage2D", 0xfafb0049),
+("glCopyTexSubImage1D", 0xfafb004a),
+("glCopyTexSubImage2D", 0xfafb004b),
+("glCullFace", 0xfafb004c),
+("glDeleteLists", 0xfafb004d),
+("glDeleteTextures", 0xfafb004e),
+("glDepthFunc", 0xfafb004f),
+("glDepthMask", 0xfafb0050),
+("glDepthRange", 0xfafb0051),
+("glDisable", 0xfafb0052),
+("glDisableClientState", 0xfafb0053),
+("glDrawArrays", 0xfafb0054),
+("glDrawBuffer", 0xfafb0055),
+("glDrawElements", 0xfafb0056),
+("glDrawPixels", 0xfafb0057),
+("glEdgeFlag", 0xfafb0058),
+("glEdgeFlagPointer", 0xfafb0059),
+("glEdgeFlagv", 0xfafb005a),
+("glEnable", 0xfafb005b),
+("glEnableClientState", 0xfafb005c),
+("glEnd", 0xfafb005d),
+("glEndList", 0xfafb005e),
+("glEvalCoord1d", 0xfafb005f),
+("glEvalCoord1dv", 0xfafb0060),
+("glEvalCoord1f", 0xfafb0061),
+("glEvalCoord1fv", 0xfafb0062),
+("glEvalCoord2d", 0xfafb0063),
+("glEvalCoord2dv", 0xfafb0064),
+("glEvalCoord2f", 0xfafb0065),
+("glEvalCoord2fv", 0xfafb0066),
+("glEvalMesh1", 0xfafb0067),
+("glEvalMesh2", 0xfafb0068),
+("glEvalPoint1", 0xfafb0069),
+("glEvalPoint2", 0xfafb006a),
+("glFeedbackBuffer", 0xfafb006b),
+("glFinish", 0xfafb006c),
+("glFlush", 0xfafb006d),
+("glFogCoordPointerEXT", 0xfafb006e),
+("glFogf", 0xfafb006f),
+("glFogfv", 0xfafb0070),
+("glFogi", 0xfafb0071),
+("glFogiv", 0xfafb0072),
+("glFrontFace", 0xfafb0073),
+("glFrustum", 0xfafb0074),
+("glGenLists", 0xfafb0075),
+("glGenTextures", 0xfafb0076),
+("glGetBooleanv", 0xfafb0077),
+("glGetClipPlane", 0xfafb0078),
+("glGetColorTableEXT", 0xfafb0079),
+("glGetColorTableParameterfvEXT", 0xfafb007a),
+("glGetColorTableParameterivEXT", 0xfafb007b),
+("glGetDoublev", 0xfafb007c),
+("glGetError", 0xfafb007d),
+("glGetFloatv", 0xfafb007e),
+("glGetIntegerv", 0xfafb007f),
+("glGetLightfv", 0xfafb0080),
+("glGetLightiv", 0xfafb0081),
+("glGetMapdv", 0xfafb0082),
+("glGetMapfv", 0xfafb0083),
+("glGetMapiv", 0xfafb0084),
+("glGetMaterialfv", 0xfafb0085),
+("glGetMaterialiv", 0xfafb0086),
+("glGetPixelMapfv", 0xfafb0087),
+("glGetPixelMapuiv", 0xfafb0088),
+("glGetPixelMapusv", 0xfafb0089),
+("glGetPointerv", 0xfafb008a),
+("glGetPolygonStipple", 0xfafb008b),
+("glGetString", 0xfafb008c),
+("glGetTexEnvfv", 0xfafb008d),
+("glGetTexEnviv", 0xfafb008e),
+("glGetTexGendv", 0xfafb008f),
+("glGetTexGenfv", 0xfafb0090),
+("glGetTexGeniv", 0xfafb0091),
+("glGetTexImage", 0xfafb0092),
+("glGetTexLevelParameterfv", 0xfafb0093),
+("glGetTexLevelParameteriv", 0xfafb0094),
+("glGetTexParameterfv", 0xfafb0095),
+("glGetTexParameteriv", 0xfafb0096),
+("glHint", 0xfafb0097),
+("glIndexMask", 0xfafb0098),
+("glIndexPointer", 0xfafb0099),
+("glIndexd", 0xfafb009a),
+("glIndexdv", 0xfafb009b),
+("glIndexf", 0xfafb009c),
+("glIndexfv", 0xfafb009d),
+("glIndexi", 0xfafb009e),
+("glIndexiv", 0xfafb009f),
+("glIndexs", 0xfafb00a0),
+("glIndexsv", 0xfafb00a1),
+("glIndexub", 0xfafb00a2),
+("glIndexubv", 0xfafb00a3),
+("glInitNames", 0xfafb00a4),
+("glInterleavedArrays", 0xfafb00a5),
+("glIsEnabled", 0xfafb00a6),
+("glIsList", 0xfafb00a7),
+("glIsTexture", 0xfafb00a8),
+("glLightModelf", 0xfafb00a9),
+("glLightModelfv", 0xfafb00aa),
+("glLightModeli", 0xfafb00ab),
+("glLightModeliv", 0xfafb00ac),
+("glLightf", 0xfafb00ad),
+("glLightfv", 0xfafb00ae),
+("glLighti", 0xfafb00af),
+("glLightiv", 0xfafb00b0),
+("glLineStipple", 0xfafb00b1),
+("glLineWidth", 0xfafb00b2),
+("glListBase", 0xfafb00b3),
+("glLoadIdentity", 0xfafb00b4),
+("glLoadMatrixd", 0xfafb00b5),
+("glLoadMatrixf", 0xfafb00b6),
+("glLoadName", 0xfafb00b7),
+("glLockArraysEXT", 0xfafb00b8),
+("glLogicOp", 0xfafb00b9),
+("glMap1d", 0xfafb00ba),
+("glMap1f", 0xfafb00bb),
+("glMap2d", 0xfafb00bc),
+("glMap2f", 0xfafb00bd),
+("glMapGrid1d", 0xfafb00be),
+("glMapGrid1f", 0xfafb00bf),
+("glMapGrid2d", 0xfafb00c0),
+("glMapGrid2f", 0xfafb00c1),
+("glMaterialf", 0xfafb00c2),
+("glMaterialfv", 0xfafb00c3),
+("glMateriali", 0xfafb00c4),
+("glMaterialiv", 0xfafb00c5),
+("glMatrixMode", 0xfafb00c6),
+("glMultMatrixd", 0xfafb00c7),
+("glMultMatrixf", 0xfafb00c8),
+("glMultiTexCoord1fARB", 0xfafb00c9),
+("glMultiTexCoord1fvARB", 0xfafb00ca),
+("glMultiTexCoord2fARB", 0xfafb00cb),
+("glMultiTexCoord2fvARB", 0xfafb00cc),
+("glMultiTexCoord3fARB", 0xfafb00cd),
+("glMultiTexCoord3fvARB", 0xfafb00ce),
+("glMultiTexCoord4fARB", 0xfafb00cf),
+("glMultiTexCoord4fvARB", 0xfafb00d0),
+("glNewList", 0xfafb00d1),
+("glNormal3b", 0xfafb00d2),
+("glNormal3bv", 0xfafb00d3),
+("glNormal3d", 0xfafb00d4),
+("glNormal3dv", 0xfafb00d5),
+("glNormal3f", 0xfafb00d6),
+("glNormal3fv", 0xfafb00d7),
+("glNormal3i", 0xfafb00d8),
+("glNormal3iv", 0xfafb00d9),
+("glNormal3s", 0xfafb00da),
+("glNormal3sv", 0xfafb00db),
+("glNormalPointer", 0xfafb00dc),
+("glOrtho", 0xfafb00dd),
+("glPassThrough", 0xfafb00de),
+("glPixelMapfv", 0xfafb00df),
+("glPixelMapuiv", 0xfafb00e0),
+("glPixelMapusv", 0xfafb00e1),
+("glPixelStoref", 0xfafb00e2),
+("glPixelStorei", 0xfafb00e3),
+("glPixelTransferf", 0xfafb00e4),
+("glPixelTransferi", 0xfafb00e5),
+("glPixelZoom", 0xfafb00e6),
+("glPointSize", 0xfafb00e7),
+("glPolygonMode", 0xfafb00e8),
+("glPolygonOffset", 0xfafb00e9),
+("glPolygonStipple", 0xfafb00ea),
+("glPopAttrib", 0xfafb00eb),
+("glPopClientAttrib", 0xfafb00ec),
+("glPopMatrix", 0xfafb00ed),
+("glPopName", 0xfafb00ee),
+("glPrioritizeTextures", 0xfafb00ef),
+("glPushAttrib", 0xfafb00f0),
+("glPushClientAttrib", 0xfafb00f1),
+("glPushMatrix", 0xfafb00f2),
+("glPushName", 0xfafb00f3),
+("glRasterPos2d", 0xfafb00f4),
+("glRasterPos2dv", 0xfafb00f5),
+("glRasterPos2f", 0xfafb00f6),
+("glRasterPos2fv", 0xfafb00f7),
+("glRasterPos2i", 0xfafb00f8),
+("glRasterPos2iv", 0xfafb00f9),
+("glRasterPos2s", 0xfafb00fa),
+("glRasterPos2sv", 0xfafb00fb),
+("glRasterPos3d", 0xfafb00fc),
+("glRasterPos3dv", 0xfafb00fd),
+("glRasterPos3f", 0xfafb00fe),
+("glRasterPos3fv", 0xfafb00ff),
+("glRasterPos3i", 0xfafb0100),
+("glRasterPos3iv", 0xfafb0101),
+("glRasterPos3s", 0xfafb0102),
+("glRasterPos3sv", 0xfafb0103),
+("glRasterPos4d", 0xfafb0104),
+("glRasterPos4dv", 0xfafb0105),
+("glRasterPos4f", 0xfafb0106),
+("glRasterPos4fv", 0xfafb0107),
+("glRasterPos4i", 0xfafb0108),
+("glRasterPos4iv", 0xfafb0109),
+("glRasterPos4s", 0xfafb010a),
+("glRasterPos4sv", 0xfafb010b),
+("glReadBuffer", 0xfafb010c),
+("glReadPixels", 0xfafb010d),
+("glRectd", 0xfafb010e),
+("glRectdv", 0xfafb010f),
+("glRectf", 0xfafb0110),
+("glRectfv", 0xfafb0111),
+("glRecti", 0xfafb0112),
+("glRectiv", 0xfafb0113),
+("glRects", 0xfafb0114),
+("glRectsv", 0xfafb0115),
+("glRenderMode", 0xfafb0116),
+("glRotated", 0xfafb0117),
+("glRotatef", 0xfafb0118),
+("glScaled", 0xfafb0119),
+("glScalef", 0xfafb011a),
+("glScissor", 0xfafb011b),
+("glSecondaryColorPointerEXT", 0xfafb011c),
+("glSelectBuffer", 0xfafb011d),
+("glShadeModel", 0xfafb011e),
+("glStencilFunc", 0xfafb011f),
+("glStencilMask", 0xfafb0120),
+("glStencilOp", 0xfafb0121),
+("glTexCoord1d", 0xfafb0122),
+("glTexCoord1dv", 0xfafb0123),
+("glTexCoord1f", 0xfafb0124),
+("glTexCoord1fv", 0xfafb0125),
+("glTexCoord1i", 0xfafb0126),
+("glTexCoord1iv", 0xfafb0127),
+("glTexCoord1s", 0xfafb0128),
+("glTexCoord1sv", 0xfafb0129),
+("glTexCoord2d", 0xfafb012a),
+("glTexCoord2dv", 0xfafb012b),
+("glTexCoord2f", 0xfafb012c),
+("glTexCoord2fv", 0xfafb012d),
+("glTexCoord2i", 0xfafb012e),
+("glTexCoord2iv", 0xfafb012f),
+("glTexCoord2s", 0xfafb0130),
+("glTexCoord2sv", 0xfafb0131),
+("glTexCoord3d", 0xfafb0132),
+("glTexCoord3dv", 0xfafb0133),
+("glTexCoord3f", 0xfafb0134),
+("glTexCoord3fv", 0xfafb0135),
+("glTexCoord3i", 0xfafb0136),
+("glTexCoord3iv", 0xfafb0137),
+("glTexCoord3s", 0xfafb0138),
+("glTexCoord3sv", 0xfafb0139),
+("glTexCoord4d", 0xfafb013a),
+("glTexCoord4dv", 0xfafb013b),
+("glTexCoord4f", 0xfafb013c),
+("glTexCoord4fv", 0xfafb013d),
+("glTexCoord4i", 0xfafb013e),
+("glTexCoord4iv", 0xfafb013f),
+("glTexCoord4s", 0xfafb0140),
+("glTexCoord4sv", 0xfafb0141),
+("glTexCoordPointer", 0xfafb0142),
+("glTexEnvf", 0xfafb0143),
+("glTexEnvfv", 0xfafb0144),
+("glTexEnvi", 0xfafb0145),
+("glTexEnviv", 0xfafb0146),
+("glTexGend", 0xfafb0147),
+("glTexGendv", 0xfafb0148),
+("glTexGenf", 0xfafb0149),
+("glTexGenfv", 0xfafb014a),
+("glTexGeni", 0xfafb014b),
+("glTexGeniv", 0xfafb014c),
+("glTexImage1D", 0xfafb014d),
+("glTexImage2D", 0xfafb014e),
+("glTexParameterf", 0xfafb014f),
+("glTexParameterfv", 0xfafb0150),
+("glTexParameteri", 0xfafb0151),
+("glTexParameteriv", 0xfafb0152),
+("glTexSubImage1D", 0xfafb0153),
+("glTexSubImage2D", 0xfafb0154),
+("glTranslated", 0xfafb0155),
+("glTranslatef", 0xfafb0156),
+("glUnlockArraysEXT", 0xfafb0157),
+("glVertex2d", 0xfafb0158),
+("glVertex2dv", 0xfafb0159),
+("glVertex2f", 0xfafb015a),
+("glVertex2fv", 0xfafb015b),
+("glVertex2i", 0xfafb015c),
+("glVertex2iv", 0xfafb015d),
+("glVertex2s", 0xfafb015e),
+("glVertex2sv", 0xfafb015f),
+("glVertex3d", 0xfafb0160),
+("glVertex3dv", 0xfafb0161),
+("glVertex3f", 0xfafb0162),
+("glVertex3fv", 0xfafb0163),
+("glVertex3i", 0xfafb0164),
+("glVertex3iv", 0xfafb0165),
+("glVertex3s", 0xfafb0166),
+("glVertex3sv", 0xfafb0167),
+("glVertex4d", 0xfafb0168),
+("glVertex4dv", 0xfafb0169),
+("glVertex4f", 0xfafb016a),
+("glVertex4fv", 0xfafb016b),
+("glVertex4i", 0xfafb016c),
+("glVertex4iv", 0xfafb016d),
+("glVertex4s", 0xfafb016e),
+("glVertex4sv", 0xfafb016f),
+("glVertexPointer", 0xfafb0170),
+("glViewport", 0xfafb0171),
+("wglCopyContext", 0xfafb0172),
+("wglCreateContext", 0xfafb0173),
+("wglCreateLayerContext", 0xfafb0174),
+("wglDeleteContext", 0xfafb0175),
+("wglGetCurrentContext", 0xfafb0176),
+("wglGetCurrentDC", 0xfafb0177),
+("wglGetProcAddress", 0xfafb0178),
+("wglMakeCurrent", 0xfafb0179),
+("wglShareLists", 0xfafb017a),
+]);
+const EXPORTS_2: winapi::kernel32::ModuleExports = winapi::module_exports!("opengl32_core", [
+("glActiveTexture", 0xfafb017b),
+("glAttachShader", 0xfafb017c),
+("glBindAttribLocation", 0xfafb017d),
+("glBindBuffer", 0xfafb017e),
+("glBindBufferBase", 0xfafb017f),
+("glBindBufferRange", 0xfafb0180),
+("glBindFragDataLocation", 0xfafb0181),
+("glBindFramebuffer", 0xfafb0182),
+("glBindRenderbuffer", 0xfafb0183),
+("glBindSampler", 0xfafb0184),
+("glBindTextureUnit", 0xfafb0185),
+("glBindVertexArray", 0xfafb0186),
+("glBindVertexBuffer", 0xfafb0187),
+("glBlendColor", 0xfafb0188),
+("glBlendEquation", 0xfafb0189),
+("glBlendEquationSeparate", 0xfafb018a),
+("glBlendFuncSeparate", 0xfafb018b),
+("glBlitFramebuffer", 0xfafb018c),
+("glBlitNamedFramebuffer", 0xfafb018d),
+("glBufferData", 0xfafb018e),
+("glBufferStorage", 0xfafb018f),
+("glBufferSubData", 0xfafb0190),
+("glCheckFramebufferStatus", 0xfafb0191),
+("glCheckNamedFramebufferStatus", 0xfafb0192),
+("glClearBufferfi", 0xfafb0193),
+("glClearBufferfv", 0xfafb0194),
+("glClearBufferiv", 0xfafb0195),
+("glClearBufferuiv", 0xfafb0196),
+("glClearDepthf", 0xfafb0197),
+("glClearNamedFramebufferfi", 0xfafb0198),
+("glClearNamedFramebufferfv", 0xfafb0199),
+("glClearNamedFramebufferiv", 0xfafb019a),
+("glClearNamedFramebufferuiv", 0xfafb019b),
+("glCompileShader", 0xfafb019c),
+("glCopyBufferSubData", 0xfafb019d),
+("glCopyNamedBufferSubData", 0xfafb019e),
+("glCreateBuffers", 0xfafb019f),
+("glCreateFramebuffers", 0xfafb01a0),
+("glCreateProgram", 0xfafb01a1),
+("glCreateRenderbuffers", 0xfafb01a2),
+("glCreateSamplers", 0xfafb01a3),
+("glCreateShader", 0xfafb01a4),
+("glCreateTextures", 0xfafb01a5),
+("glCreateVertexArrays", 0xfafb01a6),
+("glDebugMessageCallback", 0xfafb01a7),
+("glDebugMessageControl", 0xfafb01a8),
+("glDebugMessageInsert", 0xfafb01a9),
+("glDeleteBuffers", 0xfafb01aa),
+("glDeleteFramebuffers", 0xfafb01ab),
+("glDeleteProgram", 0xfafb01ac),
+("glDeleteRenderbuffers", 0xfafb01ad),
+("glDeleteSamplers", 0xfafb01ae),
+("glDeleteShader", 0xfafb01af),
+("glDeleteVertexArrays", 0xfafb01b0),
+("glDetachShader", 0xfafb01b1),
+("glDisableVertexArrayAttrib", 0xfafb01b2),
+("glDisableVertexAttribArray", 0xfafb01b3),
+("glDrawArraysInstanced", 0xfafb01b4),
+("glDrawBuffers", 0xfafb01b5),
+("glDrawElementsInstanced", 0xfafb01b6),
+("glDrawRangeElements", 0xfafb01b7),
+("glEnableVertexArrayAttrib", 0xfafb01b8),
+("glEnableVertexAttribArray", 0xfafb01b9),
+("glFlushMappedBufferRange", 0xfafb01ba),
+("glFlushMappedNamedBufferRange", 0xfafb01bb),
+("glFramebufferRenderbuffer", 0xfafb01bc),
+("glFramebufferTexture2D", 0xfafb01bd),
+("glGenBuffers", 0xfafb01be),
+("glGenFramebuffers", 0xfafb01bf),
+("glGenRenderbuffers", 0xfafb01c0),
+("glGenSamplers", 0xfafb01c1),
+("glGenVertexArrays", 0xfafb01c2),
+("glGenerateMipmap", 0xfafb01c3),
+("glGenerateTextureMipmap", 0xfafb01c4),
+("glGetActiveUniformBlockiv", 0xfafb01c5),
+("glGetAttribLocation", 0xfafb01c6),
+("glGetDebugMessageLog", 0xfafb01c7),
+("glGetProgramInfoLog", 0xfafb01c8),
+("glGetProgramiv", 0xfafb01c9),
+("glGetShaderInfoLog", 0xfafb01ca),
+("glGetShaderiv", 0xfafb01cb),
+("glGetStringi", 0xfafb01cc),
+("glGetUniformBlockIndex", 0xfafb01cd),
+("glGetUniformLocation", 0xfafb01ce),
+("glIsBuffer", 0xfafb01cf),
+("glIsProgram", 0xfafb01d0),
+("glIsShader", 0xfafb01d1),
+("glIsVertexArray", 0xfafb01d2),
+("glLinkProgram", 0xfafb01d3),
+("glMapBuffer", 0xfafb01d4),
+("glMapBufferRange", 0xfafb01d5),
+("glMapNamedBuffer", 0xfafb01d6),
+("glMapNamedBufferRange", 0xfafb01d7),
+("glNamedBufferData", 0xfafb01d8),
+("glNamedBufferStorage", 0xfafb01d9),
+("glNamedBufferSubData", 0xfafb01da),
+("glNamedFramebufferDrawBuffers", 0xfafb01db),
+("glNamedFramebufferRenderbuffer", 0xfafb01dc),
+("glNamedFramebufferTexture", 0xfafb01dd),
+("glNamedRenderbufferStorage", 0xfafb01de),
+("glNamedRenderbufferStorageMultisample", 0xfafb01df),
+("glObjectLabel", 0xfafb01e0),
+("glObjectPtrLabel", 0xfafb01e1),
+("glPopDebugGroup", 0xfafb01e2),
+("glProgramUniform1f", 0xfafb01e3),
+("glProgramUniform1fv", 0xfafb01e4),
+("glProgramUniform1i", 0xfafb01e5),
+("glProgramUniform1iv", 0xfafb01e6),
+("glProgramUniform1ui", 0xfafb01e7),
+("glProgramUniform1uiv", 0xfafb01e8),
+("glProgramUniform2f", 0xfafb01e9),
+("glProgramUniform2fv", 0xfafb01ea),
+("glProgramUniform2i", 0xfafb01eb),
+("glProgramUniform2iv", 0xfafb01ec),
+("glProgramUniform2ui", 0xfafb01ed),
+("glProgramUniform2uiv", 0xfafb01ee),
+("glProgramUniform3f", 0xfafb01ef),
+("glProgramUniform3fv", 0xfafb01f0),
+("glProgramUniform3i", 0xfafb01f1),
+("glProgramUniform3iv", 0xfafb01f2),
+("glProgramUniform3ui", 0xfafb01f3),
+("glProgramUniform3uiv", 0xfafb01f4),
+("glProgramUniform4f", 0xfafb01f5),
+("glProgramUniform4fv", 0xfafb01f6),
+("glProgramUniform4i", 0xfafb01f7),
+("glProgramUniform4iv", 0xfafb01f8),
+("glProgramUniform4ui", 0xfafb01f9),
+("glProgramUniform4uiv", 0xfafb01fa),
+("glProgramUniformMatrix2fv", 0xfafb01fb),
+("glProgramUniformMatrix3fv", 0xfafb01fc),
+("glProgramUniformMatrix4fv", 0xfafb01fd),
+("glPushDebugGroup", 0xfafb01fe),
+("glReadBuffer", 0xfafb01ff),
+("glRenderbufferStorage", 0xfafb0200),
+("glRenderbufferStorageMultisample", 0xfafb0201),
+("glSamplerParameterf", 0xfafb0202),
+("glSamplerParameteri", 0xfafb0203),
+("glShaderSource", 0xfafb0204),
+("glStencilFuncSeparate", 0xfafb0205),
+("glStencilMaskSeparate", 0xfafb0206),
+("glStencilOpSeparate", 0xfafb0207),
+("glTexStorage2D", 0xfafb0208),
+("glTexStorage3D", 0xfafb0209),
+("glTexSubImage3D", 0xfafb020a),
+("glTextureParameterf", 0xfafb020b),
+("glTextureParameteri", 0xfafb020c),
+("glTextureStorage2D", 0xfafb020d),
+("glTextureStorage3D", 0xfafb020e),
+("glTextureSubImage2D", 0xfafb020f),
+("glTextureSubImage3D", 0xfafb0210),
+("glUniform1f", 0xfafb0211),
+("glUniform1fv", 0xfafb0212),
+("glUniform1i", 0xfafb0213),
+("glUniform1iv", 0xfafb0214),
+("glUniform1ui", 0xfafb0215),
+("glUniform1uiv", 0xfafb0216),
+("glUniform2f", 0xfafb0217),
+("glUniform2fv", 0xfafb0218),
+("glUniform2i", 0xfafb0219),
+("glUniform2iv", 0xfafb021a),
+("glUniform2ui", 0xfafb021b),
+("glUniform2uiv", 0xfafb021c),
+("glUniform3f", 0xfafb021d),
+("glUniform3fv", 0xfafb021e),
+("glUniform3i", 0xfafb021f),
+("glUniform3iv", 0xfafb0220),
+("glUniform3ui", 0xfafb0221),
+("glUniform3uiv", 0xfafb0222),
+("glUniform4f", 0xfafb0223),
+("glUniform4fv", 0xfafb0224),
+("glUniform4i", 0xfafb0225),
+("glUniform4iv", 0xfafb0226),
+("glUniform4ui", 0xfafb0227),
+("glUniform4uiv", 0xfafb0228),
+("glUniformBlockBinding", 0xfafb0229),
+("glUniformMatrix2fv", 0xfafb022a),
+("glUniformMatrix3fv", 0xfafb022b),
+("glUniformMatrix4fv", 0xfafb022c),
+("glUnmapBuffer", 0xfafb022d),
+("glUnmapNamedBuffer", 0xfafb022e),
+("glUseProgram", 0xfafb022f),
+("glValidateProgram", 0xfafb0230),
+("glVertexArrayAttribBinding", 0xfafb0231),
+("glVertexArrayAttribFormat", 0xfafb0232),
+("glVertexArrayAttribIFormat", 0xfafb0233),
+("glVertexArrayBindingDivisor", 0xfafb0234),
+("glVertexArrayElementBuffer", 0xfafb0235),
+("glVertexArrayVertexBuffer", 0xfafb0236),
+("glVertexAttribBinding", 0xfafb0237),
+("glVertexAttribDivisor", 0xfafb0238),
+("glVertexAttribFormat", 0xfafb0239),
+("glVertexAttribIFormat", 0xfafb023a),
+("glVertexAttribIPointer", 0xfafb023b),
+("glVertexAttribPointer", 0xfafb023c),
+("glVertexBindingDivisor", 0xfafb023d),
+("wglChoosePixelFormatARB", 0xfafb023e),
+("wglCreateContextAttribsARB", 0xfafb023f),
+("wglGetExtensionsStringARB", 0xfafb0240),
+("wglGetExtensionsStringEXT", 0xfafb0241),
+("wglGetPixelFormatAttribivARB", 0xfafb0242),
+("wglGetSwapIntervalEXT", 0xfafb0243),
+("wglSwapIntervalEXT", 0xfafb0244),
+]);
+const EXPORTS_3: winapi::kernel32::ModuleExports = winapi::module_exports!("gdi32", [
+("ChoosePixelFormat", 0xfafb0000),
+("DescribePixelFormat", 0xfafb0001),
+("GetPixelFormat", 0xfafb0002),
+("SetPixelFormat", 0xfafb0003),
+("SwapBuffers", 0xfafb0004),
+]);
+pub static EXPORTS: &[winapi::kernel32::ModuleExports] = &[EXPORTS_0, EXPORTS_1, EXPORTS_2, EXPORTS_3];
 
 pub fn register() {
-winapi::kernel32::register_export("user32", "MessageBoxA", 0xfafb024c);
-winapi::kernel32::register_export("user32", "GetActiveWindow", 0xfafb0249);
-winapi::kernel32::register_export("user32", "GetLastActivePopup", 0xfafb024b);
-winapi::kernel32::register_export("opengl32", "glAccum", 0xfafb000d);
-winapi::kernel32::register_export("opengl32", "glActiveTextureARB", 0xfafb000e);
-winapi::kernel32::register_export("opengl32", "glAlphaFunc", 0xfafb000f);
-winapi::kernel32::register_export("opengl32", "glAreTexturesResident", 0xfafb0010);
-winapi::kernel32::register_export("opengl32", "glArrayElement", 0xfafb0011);
-winapi::kernel32::register_export("opengl32", "glBegin", 0xfafb0012);
-winapi::kernel32::register_export("opengl32", "glBindTexture", 0xfafb0013);
-winapi::kernel32::register_export("opengl32", "glBitmap", 0xfafb0014);
-winapi::kernel32::register_export("opengl32", "glBlendFunc", 0xfafb0015);
-winapi::kernel32::register_export("opengl32", "glCallList", 0xfafb0016);
-winapi::kernel32::register_export("opengl32", "glCallLists", 0xfafb0017);
-winapi::kernel32::register_export("opengl32", "glClear", 0xfafb0018);
-winapi::kernel32::register_export("opengl32", "glClearAccum", 0xfafb0019);
-winapi::kernel32::register_export("opengl32", "glClearColor", 0xfafb001a);
-winapi::kernel32::register_export("opengl32", "glClearDepth", 0xfafb001b);
-winapi::kernel32::register_export("opengl32", "glClearIndex", 0xfafb001c);
-winapi::kernel32::register_export("opengl32", "glClearStencil", 0xfafb001d);
-winapi::kernel32::register_export("opengl32", "glClientActiveTextureARB", 0xfafb001e);
-winapi::kernel32::register_export("opengl32", "glClipPlane", 0xfafb001f);
-winapi::kernel32::register_export("opengl32", "glColor3b", 0xfafb0020);
-winapi::kernel32::register_export("opengl32", "glColor3bv", 0xfafb0021);
-winapi::kernel32::register_export("opengl32", "glColor3d", 0xfafb0022);
-winapi::kernel32::register_export("opengl32", "glColor3dv", 0xfafb0023);
-winapi::kernel32::register_export("opengl32", "glColor3f", 0xfafb0024);
-winapi::kernel32::register_export("opengl32", "glColor3fv", 0xfafb0025);
-winapi::kernel32::register_export("opengl32", "glColor3i", 0xfafb0026);
-winapi::kernel32::register_export("opengl32", "glColor3iv", 0xfafb0027);
-winapi::kernel32::register_export("opengl32", "glColor3s", 0xfafb0028);
-winapi::kernel32::register_export("opengl32", "glColor3sv", 0xfafb0029);
-winapi::kernel32::register_export("opengl32", "glColor3ub", 0xfafb002a);
-winapi::kernel32::register_export("opengl32", "glColor3ubv", 0xfafb002b);
-winapi::kernel32::register_export("opengl32", "glColor3ui", 0xfafb002c);
-winapi::kernel32::register_export("opengl32", "glColor3uiv", 0xfafb002d);
-winapi::kernel32::register_export("opengl32", "glColor3us", 0xfafb002e);
-winapi::kernel32::register_export("opengl32", "glColor3usv", 0xfafb002f);
-winapi::kernel32::register_export("opengl32", "glColor4b", 0xfafb0030);
-winapi::kernel32::register_export("opengl32", "glColor4bv", 0xfafb0031);
-winapi::kernel32::register_export("opengl32", "glColor4d", 0xfafb0032);
-winapi::kernel32::register_export("opengl32", "glColor4dv", 0xfafb0033);
-winapi::kernel32::register_export("opengl32", "glColor4f", 0xfafb0034);
-winapi::kernel32::register_export("opengl32", "glColor4fv", 0xfafb0035);
-winapi::kernel32::register_export("opengl32", "glColor4i", 0xfafb0036);
-winapi::kernel32::register_export("opengl32", "glColor4iv", 0xfafb0037);
-winapi::kernel32::register_export("opengl32", "glColor4s", 0xfafb0038);
-winapi::kernel32::register_export("opengl32", "glColor4sv", 0xfafb0039);
-winapi::kernel32::register_export("opengl32", "glColor4ub", 0xfafb003a);
-winapi::kernel32::register_export("opengl32", "glColor4ubv", 0xfafb003b);
-winapi::kernel32::register_export("opengl32", "glColor4ui", 0xfafb003c);
-winapi::kernel32::register_export("opengl32", "glColor4uiv", 0xfafb003d);
-winapi::kernel32::register_export("opengl32", "glColor4us", 0xfafb003e);
-winapi::kernel32::register_export("opengl32", "glColor4usv", 0xfafb003f);
-winapi::kernel32::register_export("opengl32", "glColorMask", 0xfafb0040);
-winapi::kernel32::register_export("opengl32", "glColorMaterial", 0xfafb0041);
-winapi::kernel32::register_export("opengl32", "glColorPointer", 0xfafb0042);
-winapi::kernel32::register_export("opengl32", "glColorSubTableEXT", 0xfafb0043);
-winapi::kernel32::register_export("opengl32", "glColorTableEXT", 0xfafb0044);
-winapi::kernel32::register_export("opengl32", "glCompressedTexImage2DARB", 0xfafb0045);
-winapi::kernel32::register_export("opengl32", "glCompressedTexSubImage2DARB", 0xfafb0046);
-winapi::kernel32::register_export("opengl32", "glCopyPixels", 0xfafb0047);
-winapi::kernel32::register_export("opengl32", "glCopyTexImage1D", 0xfafb0048);
-winapi::kernel32::register_export("opengl32", "glCopyTexImage2D", 0xfafb0049);
-winapi::kernel32::register_export("opengl32", "glCopyTexSubImage1D", 0xfafb004a);
-winapi::kernel32::register_export("opengl32", "glCopyTexSubImage2D", 0xfafb004b);
-winapi::kernel32::register_export("opengl32", "glCullFace", 0xfafb004c);
-winapi::kernel32::register_export("opengl32", "glDeleteLists", 0xfafb004d);
-winapi::kernel32::register_export("opengl32", "glDeleteTextures", 0xfafb004e);
-winapi::kernel32::register_export("opengl32", "glDepthFunc", 0xfafb004f);
-winapi::kernel32::register_export("opengl32", "glDepthMask", 0xfafb0050);
-winapi::kernel32::register_export("opengl32", "glDepthRange", 0xfafb0051);
-winapi::kernel32::register_export("opengl32", "glDisable", 0xfafb0052);
-winapi::kernel32::register_export("opengl32", "glDisableClientState", 0xfafb0053);
-winapi::kernel32::register_export("opengl32", "glDrawArrays", 0xfafb0054);
-winapi::kernel32::register_export("opengl32", "glDrawBuffer", 0xfafb0055);
-winapi::kernel32::register_export("opengl32", "glDrawElements", 0xfafb0056);
-winapi::kernel32::register_export("opengl32", "glDrawPixels", 0xfafb0057);
-winapi::kernel32::register_export("opengl32", "glEdgeFlag", 0xfafb0058);
-winapi::kernel32::register_export("opengl32", "glEdgeFlagPointer", 0xfafb0059);
-winapi::kernel32::register_export("opengl32", "glEdgeFlagv", 0xfafb005a);
-winapi::kernel32::register_export("opengl32", "glEnable", 0xfafb005b);
-winapi::kernel32::register_export("opengl32", "glEnableClientState", 0xfafb005c);
-winapi::kernel32::register_export("opengl32", "glEnd", 0xfafb005d);
-winapi::kernel32::register_export("opengl32", "glEndList", 0xfafb005e);
-winapi::kernel32::register_export("opengl32", "glEvalCoord1d", 0xfafb005f);
-winapi::kernel32::register_export("opengl32", "glEvalCoord1dv", 0xfafb0060);
-winapi::kernel32::register_export("opengl32", "glEvalCoord1f", 0xfafb0061);
-winapi::kernel32::register_export("opengl32", "glEvalCoord1fv", 0xfafb0062);
-winapi::kernel32::register_export("opengl32", "glEvalCoord2d", 0xfafb0063);
-winapi::kernel32::register_export("opengl32", "glEvalCoord2dv", 0xfafb0064);
-winapi::kernel32::register_export("opengl32", "glEvalCoord2f", 0xfafb0065);
-winapi::kernel32::register_export("opengl32", "glEvalCoord2fv", 0xfafb0066);
-winapi::kernel32::register_export("opengl32", "glEvalMesh1", 0xfafb0067);
-winapi::kernel32::register_export("opengl32", "glEvalMesh2", 0xfafb0068);
-winapi::kernel32::register_export("opengl32", "glEvalPoint1", 0xfafb0069);
-winapi::kernel32::register_export("opengl32", "glEvalPoint2", 0xfafb006a);
-winapi::kernel32::register_export("opengl32", "glFeedbackBuffer", 0xfafb006b);
-winapi::kernel32::register_export("opengl32", "glFinish", 0xfafb006c);
-winapi::kernel32::register_export("opengl32", "glFlush", 0xfafb006d);
-winapi::kernel32::register_export("opengl32", "glFogCoordPointerEXT", 0xfafb006e);
-winapi::kernel32::register_export("opengl32", "glFogf", 0xfafb006f);
-winapi::kernel32::register_export("opengl32", "glFogfv", 0xfafb0070);
-winapi::kernel32::register_export("opengl32", "glFogi", 0xfafb0071);
-winapi::kernel32::register_export("opengl32", "glFogiv", 0xfafb0072);
-winapi::kernel32::register_export("opengl32", "glFrontFace", 0xfafb0073);
-winapi::kernel32::register_export("opengl32", "glFrustum", 0xfafb0074);
-winapi::kernel32::register_export("opengl32", "glGenLists", 0xfafb0075);
-winapi::kernel32::register_export("opengl32", "glGenTextures", 0xfafb0076);
-winapi::kernel32::register_export("opengl32", "glGetBooleanv", 0xfafb0077);
-winapi::kernel32::register_export("opengl32", "glGetClipPlane", 0xfafb0078);
-winapi::kernel32::register_export("opengl32", "glGetColorTableEXT", 0xfafb0079);
-winapi::kernel32::register_export("opengl32", "glGetColorTableParameterfvEXT", 0xfafb007a);
-winapi::kernel32::register_export("opengl32", "glGetColorTableParameterivEXT", 0xfafb007b);
-winapi::kernel32::register_export("opengl32", "glGetDoublev", 0xfafb007c);
-winapi::kernel32::register_export("opengl32", "glGetError", 0xfafb007d);
-winapi::kernel32::register_export("opengl32", "glGetFloatv", 0xfafb007e);
-winapi::kernel32::register_export("opengl32", "glGetIntegerv", 0xfafb007f);
-winapi::kernel32::register_export("opengl32", "glGetLightfv", 0xfafb0080);
-winapi::kernel32::register_export("opengl32", "glGetLightiv", 0xfafb0081);
-winapi::kernel32::register_export("opengl32", "glGetMapdv", 0xfafb0082);
-winapi::kernel32::register_export("opengl32", "glGetMapfv", 0xfafb0083);
-winapi::kernel32::register_export("opengl32", "glGetMapiv", 0xfafb0084);
-winapi::kernel32::register_export("opengl32", "glGetMaterialfv", 0xfafb0085);
-winapi::kernel32::register_export("opengl32", "glGetMaterialiv", 0xfafb0086);
-winapi::kernel32::register_export("opengl32", "glGetPixelMapfv", 0xfafb0087);
-winapi::kernel32::register_export("opengl32", "glGetPixelMapuiv", 0xfafb0088);
-winapi::kernel32::register_export("opengl32", "glGetPixelMapusv", 0xfafb0089);
-winapi::kernel32::register_export("opengl32", "glGetPointerv", 0xfafb008a);
-winapi::kernel32::register_export("opengl32", "glGetPolygonStipple", 0xfafb008b);
-winapi::kernel32::register_export("opengl32", "glGetString", 0xfafb008c);
-winapi::kernel32::register_export("opengl32", "glGetTexEnvfv", 0xfafb008d);
-winapi::kernel32::register_export("opengl32", "glGetTexEnviv", 0xfafb008e);
-winapi::kernel32::register_export("opengl32", "glGetTexGendv", 0xfafb008f);
-winapi::kernel32::register_export("opengl32", "glGetTexGenfv", 0xfafb0090);
-winapi::kernel32::register_export("opengl32", "glGetTexGeniv", 0xfafb0091);
-winapi::kernel32::register_export("opengl32", "glGetTexImage", 0xfafb0092);
-winapi::kernel32::register_export("opengl32", "glGetTexLevelParameterfv", 0xfafb0093);
-winapi::kernel32::register_export("opengl32", "glGetTexLevelParameteriv", 0xfafb0094);
-winapi::kernel32::register_export("opengl32", "glGetTexParameterfv", 0xfafb0095);
-winapi::kernel32::register_export("opengl32", "glGetTexParameteriv", 0xfafb0096);
-winapi::kernel32::register_export("opengl32", "glHint", 0xfafb0097);
-winapi::kernel32::register_export("opengl32", "glIndexMask", 0xfafb0098);
-winapi::kernel32::register_export("opengl32", "glIndexPointer", 0xfafb0099);
-winapi::kernel32::register_export("opengl32", "glIndexd", 0xfafb009a);
-winapi::kernel32::register_export("opengl32", "glIndexdv", 0xfafb009b);
-winapi::kernel32::register_export("opengl32", "glIndexf", 0xfafb009c);
-winapi::kernel32::register_export("opengl32", "glIndexfv", 0xfafb009d);
-winapi::kernel32::register_export("opengl32", "glIndexi", 0xfafb009e);
-winapi::kernel32::register_export("opengl32", "glIndexiv", 0xfafb009f);
-winapi::kernel32::register_export("opengl32", "glIndexs", 0xfafb00a0);
-winapi::kernel32::register_export("opengl32", "glIndexsv", 0xfafb00a1);
-winapi::kernel32::register_export("opengl32", "glIndexub", 0xfafb00a2);
-winapi::kernel32::register_export("opengl32", "glIndexubv", 0xfafb00a3);
-winapi::kernel32::register_export("opengl32", "glInitNames", 0xfafb00a4);
-winapi::kernel32::register_export("opengl32", "glInterleavedArrays", 0xfafb00a5);
-winapi::kernel32::register_export("opengl32", "glIsEnabled", 0xfafb00a6);
-winapi::kernel32::register_export("opengl32", "glIsList", 0xfafb00a7);
-winapi::kernel32::register_export("opengl32", "glIsTexture", 0xfafb00a8);
-winapi::kernel32::register_export("opengl32", "glLightModelf", 0xfafb00a9);
-winapi::kernel32::register_export("opengl32", "glLightModelfv", 0xfafb00aa);
-winapi::kernel32::register_export("opengl32", "glLightModeli", 0xfafb00ab);
-winapi::kernel32::register_export("opengl32", "glLightModeliv", 0xfafb00ac);
-winapi::kernel32::register_export("opengl32", "glLightf", 0xfafb00ad);
-winapi::kernel32::register_export("opengl32", "glLightfv", 0xfafb00ae);
-winapi::kernel32::register_export("opengl32", "glLighti", 0xfafb00af);
-winapi::kernel32::register_export("opengl32", "glLightiv", 0xfafb00b0);
-winapi::kernel32::register_export("opengl32", "glLineStipple", 0xfafb00b1);
-winapi::kernel32::register_export("opengl32", "glLineWidth", 0xfafb00b2);
-winapi::kernel32::register_export("opengl32", "glListBase", 0xfafb00b3);
-winapi::kernel32::register_export("opengl32", "glLoadIdentity", 0xfafb00b4);
-winapi::kernel32::register_export("opengl32", "glLoadMatrixd", 0xfafb00b5);
-winapi::kernel32::register_export("opengl32", "glLoadMatrixf", 0xfafb00b6);
-winapi::kernel32::register_export("opengl32", "glLoadName", 0xfafb00b7);
-winapi::kernel32::register_export("opengl32", "glLockArraysEXT", 0xfafb00b8);
-winapi::kernel32::register_export("opengl32", "glLogicOp", 0xfafb00b9);
-winapi::kernel32::register_export("opengl32", "glMap1d", 0xfafb00ba);
-winapi::kernel32::register_export("opengl32", "glMap1f", 0xfafb00bb);
-winapi::kernel32::register_export("opengl32", "glMap2d", 0xfafb00bc);
-winapi::kernel32::register_export("opengl32", "glMap2f", 0xfafb00bd);
-winapi::kernel32::register_export("opengl32", "glMapGrid1d", 0xfafb00be);
-winapi::kernel32::register_export("opengl32", "glMapGrid1f", 0xfafb00bf);
-winapi::kernel32::register_export("opengl32", "glMapGrid2d", 0xfafb00c0);
-winapi::kernel32::register_export("opengl32", "glMapGrid2f", 0xfafb00c1);
-winapi::kernel32::register_export("opengl32", "glMaterialf", 0xfafb00c2);
-winapi::kernel32::register_export("opengl32", "glMaterialfv", 0xfafb00c3);
-winapi::kernel32::register_export("opengl32", "glMateriali", 0xfafb00c4);
-winapi::kernel32::register_export("opengl32", "glMaterialiv", 0xfafb00c5);
-winapi::kernel32::register_export("opengl32", "glMatrixMode", 0xfafb00c6);
-winapi::kernel32::register_export("opengl32", "glMultMatrixd", 0xfafb00c7);
-winapi::kernel32::register_export("opengl32", "glMultMatrixf", 0xfafb00c8);
-winapi::kernel32::register_export("opengl32", "glMultiTexCoord1fARB", 0xfafb00c9);
-winapi::kernel32::register_export("opengl32", "glMultiTexCoord1fvARB", 0xfafb00ca);
-winapi::kernel32::register_export("opengl32", "glMultiTexCoord2fARB", 0xfafb00cb);
-winapi::kernel32::register_export("opengl32", "glMultiTexCoord2fvARB", 0xfafb00cc);
-winapi::kernel32::register_export("opengl32", "glMultiTexCoord3fARB", 0xfafb00cd);
-winapi::kernel32::register_export("opengl32", "glMultiTexCoord3fvARB", 0xfafb00ce);
-winapi::kernel32::register_export("opengl32", "glMultiTexCoord4fARB", 0xfafb00cf);
-winapi::kernel32::register_export("opengl32", "glMultiTexCoord4fvARB", 0xfafb00d0);
-winapi::kernel32::register_export("opengl32", "glNewList", 0xfafb00d1);
-winapi::kernel32::register_export("opengl32", "glNormal3b", 0xfafb00d2);
-winapi::kernel32::register_export("opengl32", "glNormal3bv", 0xfafb00d3);
-winapi::kernel32::register_export("opengl32", "glNormal3d", 0xfafb00d4);
-winapi::kernel32::register_export("opengl32", "glNormal3dv", 0xfafb00d5);
-winapi::kernel32::register_export("opengl32", "glNormal3f", 0xfafb00d6);
-winapi::kernel32::register_export("opengl32", "glNormal3fv", 0xfafb00d7);
-winapi::kernel32::register_export("opengl32", "glNormal3i", 0xfafb00d8);
-winapi::kernel32::register_export("opengl32", "glNormal3iv", 0xfafb00d9);
-winapi::kernel32::register_export("opengl32", "glNormal3s", 0xfafb00da);
-winapi::kernel32::register_export("opengl32", "glNormal3sv", 0xfafb00db);
-winapi::kernel32::register_export("opengl32", "glNormalPointer", 0xfafb00dc);
-winapi::kernel32::register_export("opengl32", "glOrtho", 0xfafb00dd);
-winapi::kernel32::register_export("opengl32", "glPassThrough", 0xfafb00de);
-winapi::kernel32::register_export("opengl32", "glPixelMapfv", 0xfafb00df);
-winapi::kernel32::register_export("opengl32", "glPixelMapuiv", 0xfafb00e0);
-winapi::kernel32::register_export("opengl32", "glPixelMapusv", 0xfafb00e1);
-winapi::kernel32::register_export("opengl32", "glPixelStoref", 0xfafb00e2);
-winapi::kernel32::register_export("opengl32", "glPixelStorei", 0xfafb00e3);
-winapi::kernel32::register_export("opengl32", "glPixelTransferf", 0xfafb00e4);
-winapi::kernel32::register_export("opengl32", "glPixelTransferi", 0xfafb00e5);
-winapi::kernel32::register_export("opengl32", "glPixelZoom", 0xfafb00e6);
-winapi::kernel32::register_export("opengl32", "glPointSize", 0xfafb00e7);
-winapi::kernel32::register_export("opengl32", "glPolygonMode", 0xfafb00e8);
-winapi::kernel32::register_export("opengl32", "glPolygonOffset", 0xfafb00e9);
-winapi::kernel32::register_export("opengl32", "glPolygonStipple", 0xfafb00ea);
-winapi::kernel32::register_export("opengl32", "glPopAttrib", 0xfafb00eb);
-winapi::kernel32::register_export("opengl32", "glPopClientAttrib", 0xfafb00ec);
-winapi::kernel32::register_export("opengl32", "glPopMatrix", 0xfafb00ed);
-winapi::kernel32::register_export("opengl32", "glPopName", 0xfafb00ee);
-winapi::kernel32::register_export("opengl32", "glPrioritizeTextures", 0xfafb00ef);
-winapi::kernel32::register_export("opengl32", "glPushAttrib", 0xfafb00f0);
-winapi::kernel32::register_export("opengl32", "glPushClientAttrib", 0xfafb00f1);
-winapi::kernel32::register_export("opengl32", "glPushMatrix", 0xfafb00f2);
-winapi::kernel32::register_export("opengl32", "glPushName", 0xfafb00f3);
-winapi::kernel32::register_export("opengl32", "glRasterPos2d", 0xfafb00f4);
-winapi::kernel32::register_export("opengl32", "glRasterPos2dv", 0xfafb00f5);
-winapi::kernel32::register_export("opengl32", "glRasterPos2f", 0xfafb00f6);
-winapi::kernel32::register_export("opengl32", "glRasterPos2fv", 0xfafb00f7);
-winapi::kernel32::register_export("opengl32", "glRasterPos2i", 0xfafb00f8);
-winapi::kernel32::register_export("opengl32", "glRasterPos2iv", 0xfafb00f9);
-winapi::kernel32::register_export("opengl32", "glRasterPos2s", 0xfafb00fa);
-winapi::kernel32::register_export("opengl32", "glRasterPos2sv", 0xfafb00fb);
-winapi::kernel32::register_export("opengl32", "glRasterPos3d", 0xfafb00fc);
-winapi::kernel32::register_export("opengl32", "glRasterPos3dv", 0xfafb00fd);
-winapi::kernel32::register_export("opengl32", "glRasterPos3f", 0xfafb00fe);
-winapi::kernel32::register_export("opengl32", "glRasterPos3fv", 0xfafb00ff);
-winapi::kernel32::register_export("opengl32", "glRasterPos3i", 0xfafb0100);
-winapi::kernel32::register_export("opengl32", "glRasterPos3iv", 0xfafb0101);
-winapi::kernel32::register_export("opengl32", "glRasterPos3s", 0xfafb0102);
-winapi::kernel32::register_export("opengl32", "glRasterPos3sv", 0xfafb0103);
-winapi::kernel32::register_export("opengl32", "glRasterPos4d", 0xfafb0104);
-winapi::kernel32::register_export("opengl32", "glRasterPos4dv", 0xfafb0105);
-winapi::kernel32::register_export("opengl32", "glRasterPos4f", 0xfafb0106);
-winapi::kernel32::register_export("opengl32", "glRasterPos4fv", 0xfafb0107);
-winapi::kernel32::register_export("opengl32", "glRasterPos4i", 0xfafb0108);
-winapi::kernel32::register_export("opengl32", "glRasterPos4iv", 0xfafb0109);
-winapi::kernel32::register_export("opengl32", "glRasterPos4s", 0xfafb010a);
-winapi::kernel32::register_export("opengl32", "glRasterPos4sv", 0xfafb010b);
-winapi::kernel32::register_export("opengl32", "glReadBuffer", 0xfafb010c);
-winapi::kernel32::register_export("opengl32", "glReadPixels", 0xfafb010d);
-winapi::kernel32::register_export("opengl32", "glRectd", 0xfafb010e);
-winapi::kernel32::register_export("opengl32", "glRectdv", 0xfafb010f);
-winapi::kernel32::register_export("opengl32", "glRectf", 0xfafb0110);
-winapi::kernel32::register_export("opengl32", "glRectfv", 0xfafb0111);
-winapi::kernel32::register_export("opengl32", "glRecti", 0xfafb0112);
-winapi::kernel32::register_export("opengl32", "glRectiv", 0xfafb0113);
-winapi::kernel32::register_export("opengl32", "glRects", 0xfafb0114);
-winapi::kernel32::register_export("opengl32", "glRectsv", 0xfafb0115);
-winapi::kernel32::register_export("opengl32", "glRenderMode", 0xfafb0116);
-winapi::kernel32::register_export("opengl32", "glRotated", 0xfafb0117);
-winapi::kernel32::register_export("opengl32", "glRotatef", 0xfafb0118);
-winapi::kernel32::register_export("opengl32", "glScaled", 0xfafb0119);
-winapi::kernel32::register_export("opengl32", "glScalef", 0xfafb011a);
-winapi::kernel32::register_export("opengl32", "glScissor", 0xfafb011b);
-winapi::kernel32::register_export("opengl32", "glSecondaryColorPointerEXT", 0xfafb011c);
-winapi::kernel32::register_export("opengl32", "glSelectBuffer", 0xfafb011d);
-winapi::kernel32::register_export("opengl32", "glShadeModel", 0xfafb011e);
-winapi::kernel32::register_export("opengl32", "glStencilFunc", 0xfafb011f);
-winapi::kernel32::register_export("opengl32", "glStencilMask", 0xfafb0120);
-winapi::kernel32::register_export("opengl32", "glStencilOp", 0xfafb0121);
-winapi::kernel32::register_export("opengl32", "glTexCoord1d", 0xfafb0122);
-winapi::kernel32::register_export("opengl32", "glTexCoord1dv", 0xfafb0123);
-winapi::kernel32::register_export("opengl32", "glTexCoord1f", 0xfafb0124);
-winapi::kernel32::register_export("opengl32", "glTexCoord1fv", 0xfafb0125);
-winapi::kernel32::register_export("opengl32", "glTexCoord1i", 0xfafb0126);
-winapi::kernel32::register_export("opengl32", "glTexCoord1iv", 0xfafb0127);
-winapi::kernel32::register_export("opengl32", "glTexCoord1s", 0xfafb0128);
-winapi::kernel32::register_export("opengl32", "glTexCoord1sv", 0xfafb0129);
-winapi::kernel32::register_export("opengl32", "glTexCoord2d", 0xfafb012a);
-winapi::kernel32::register_export("opengl32", "glTexCoord2dv", 0xfafb012b);
-winapi::kernel32::register_export("opengl32", "glTexCoord2f", 0xfafb012c);
-winapi::kernel32::register_export("opengl32", "glTexCoord2fv", 0xfafb012d);
-winapi::kernel32::register_export("opengl32", "glTexCoord2i", 0xfafb012e);
-winapi::kernel32::register_export("opengl32", "glTexCoord2iv", 0xfafb012f);
-winapi::kernel32::register_export("opengl32", "glTexCoord2s", 0xfafb0130);
-winapi::kernel32::register_export("opengl32", "glTexCoord2sv", 0xfafb0131);
-winapi::kernel32::register_export("opengl32", "glTexCoord3d", 0xfafb0132);
-winapi::kernel32::register_export("opengl32", "glTexCoord3dv", 0xfafb0133);
-winapi::kernel32::register_export("opengl32", "glTexCoord3f", 0xfafb0134);
-winapi::kernel32::register_export("opengl32", "glTexCoord3fv", 0xfafb0135);
-winapi::kernel32::register_export("opengl32", "glTexCoord3i", 0xfafb0136);
-winapi::kernel32::register_export("opengl32", "glTexCoord3iv", 0xfafb0137);
-winapi::kernel32::register_export("opengl32", "glTexCoord3s", 0xfafb0138);
-winapi::kernel32::register_export("opengl32", "glTexCoord3sv", 0xfafb0139);
-winapi::kernel32::register_export("opengl32", "glTexCoord4d", 0xfafb013a);
-winapi::kernel32::register_export("opengl32", "glTexCoord4dv", 0xfafb013b);
-winapi::kernel32::register_export("opengl32", "glTexCoord4f", 0xfafb013c);
-winapi::kernel32::register_export("opengl32", "glTexCoord4fv", 0xfafb013d);
-winapi::kernel32::register_export("opengl32", "glTexCoord4i", 0xfafb013e);
-winapi::kernel32::register_export("opengl32", "glTexCoord4iv", 0xfafb013f);
-winapi::kernel32::register_export("opengl32", "glTexCoord4s", 0xfafb0140);
-winapi::kernel32::register_export("opengl32", "glTexCoord4sv", 0xfafb0141);
-winapi::kernel32::register_export("opengl32", "glTexCoordPointer", 0xfafb0142);
-winapi::kernel32::register_export("opengl32", "glTexEnvf", 0xfafb0143);
-winapi::kernel32::register_export("opengl32", "glTexEnvfv", 0xfafb0144);
-winapi::kernel32::register_export("opengl32", "glTexEnvi", 0xfafb0145);
-winapi::kernel32::register_export("opengl32", "glTexEnviv", 0xfafb0146);
-winapi::kernel32::register_export("opengl32", "glTexGend", 0xfafb0147);
-winapi::kernel32::register_export("opengl32", "glTexGendv", 0xfafb0148);
-winapi::kernel32::register_export("opengl32", "glTexGenf", 0xfafb0149);
-winapi::kernel32::register_export("opengl32", "glTexGenfv", 0xfafb014a);
-winapi::kernel32::register_export("opengl32", "glTexGeni", 0xfafb014b);
-winapi::kernel32::register_export("opengl32", "glTexGeniv", 0xfafb014c);
-winapi::kernel32::register_export("opengl32", "glTexImage1D", 0xfafb014d);
-winapi::kernel32::register_export("opengl32", "glTexImage2D", 0xfafb014e);
-winapi::kernel32::register_export("opengl32", "glTexParameterf", 0xfafb014f);
-winapi::kernel32::register_export("opengl32", "glTexParameterfv", 0xfafb0150);
-winapi::kernel32::register_export("opengl32", "glTexParameteri", 0xfafb0151);
-winapi::kernel32::register_export("opengl32", "glTexParameteriv", 0xfafb0152);
-winapi::kernel32::register_export("opengl32", "glTexSubImage1D", 0xfafb0153);
-winapi::kernel32::register_export("opengl32", "glTexSubImage2D", 0xfafb0154);
-winapi::kernel32::register_export("opengl32", "glTranslated", 0xfafb0155);
-winapi::kernel32::register_export("opengl32", "glTranslatef", 0xfafb0156);
-winapi::kernel32::register_export("opengl32", "glUnlockArraysEXT", 0xfafb0157);
-winapi::kernel32::register_export("opengl32", "glVertex2d", 0xfafb0158);
-winapi::kernel32::register_export("opengl32", "glVertex2dv", 0xfafb0159);
-winapi::kernel32::register_export("opengl32", "glVertex2f", 0xfafb015a);
-winapi::kernel32::register_export("opengl32", "glVertex2fv", 0xfafb015b);
-winapi::kernel32::register_export("opengl32", "glVertex2i", 0xfafb015c);
-winapi::kernel32::register_export("opengl32", "glVertex2iv", 0xfafb015d);
-winapi::kernel32::register_export("opengl32", "glVertex2s", 0xfafb015e);
-winapi::kernel32::register_export("opengl32", "glVertex2sv", 0xfafb015f);
-winapi::kernel32::register_export("opengl32", "glVertex3d", 0xfafb0160);
-winapi::kernel32::register_export("opengl32", "glVertex3dv", 0xfafb0161);
-winapi::kernel32::register_export("opengl32", "glVertex3f", 0xfafb0162);
-winapi::kernel32::register_export("opengl32", "glVertex3fv", 0xfafb0163);
-winapi::kernel32::register_export("opengl32", "glVertex3i", 0xfafb0164);
-winapi::kernel32::register_export("opengl32", "glVertex3iv", 0xfafb0165);
-winapi::kernel32::register_export("opengl32", "glVertex3s", 0xfafb0166);
-winapi::kernel32::register_export("opengl32", "glVertex3sv", 0xfafb0167);
-winapi::kernel32::register_export("opengl32", "glVertex4d", 0xfafb0168);
-winapi::kernel32::register_export("opengl32", "glVertex4dv", 0xfafb0169);
-winapi::kernel32::register_export("opengl32", "glVertex4f", 0xfafb016a);
-winapi::kernel32::register_export("opengl32", "glVertex4fv", 0xfafb016b);
-winapi::kernel32::register_export("opengl32", "glVertex4i", 0xfafb016c);
-winapi::kernel32::register_export("opengl32", "glVertex4iv", 0xfafb016d);
-winapi::kernel32::register_export("opengl32", "glVertex4s", 0xfafb016e);
-winapi::kernel32::register_export("opengl32", "glVertex4sv", 0xfafb016f);
-winapi::kernel32::register_export("opengl32", "glVertexPointer", 0xfafb0170);
-winapi::kernel32::register_export("opengl32", "glViewport", 0xfafb0171);
-winapi::kernel32::register_export("opengl32", "wglCopyContext", 0xfafb0172);
-winapi::kernel32::register_export("opengl32", "wglCreateContext", 0xfafb0173);
-winapi::kernel32::register_export("opengl32", "wglCreateLayerContext", 0xfafb0174);
-winapi::kernel32::register_export("opengl32", "wglDeleteContext", 0xfafb0175);
-winapi::kernel32::register_export("opengl32", "wglGetCurrentContext", 0xfafb0176);
-winapi::kernel32::register_export("opengl32", "wglGetCurrentDC", 0xfafb0177);
-winapi::kernel32::register_export("opengl32", "wglGetProcAddress", 0xfafb0178);
-winapi::kernel32::register_export("opengl32", "wglMakeCurrent", 0xfafb0179);
-winapi::kernel32::register_export("opengl32", "wglShareLists", 0xfafb017a);
-winapi::kernel32::register_export("opengl32_core", "wglChoosePixelFormatARB", 0xfafb023e);
-winapi::kernel32::register_export("opengl32_core", "wglCreateContextAttribsARB", 0xfafb023f);
-winapi::kernel32::register_export("opengl32_core", "wglGetExtensionsStringARB", 0xfafb0240);
-winapi::kernel32::register_export("opengl32_core", "wglGetExtensionsStringEXT", 0xfafb0241);
-winapi::kernel32::register_export("opengl32_core", "wglGetPixelFormatAttribivARB", 0xfafb0242);
-winapi::kernel32::register_export("opengl32_core", "wglGetSwapIntervalEXT", 0xfafb0243);
-winapi::kernel32::register_export("opengl32_core", "wglSwapIntervalEXT", 0xfafb0244);
-winapi::kernel32::register_export("opengl32_core", "glActiveTexture", 0xfafb017b);
-winapi::kernel32::register_export("opengl32_core", "glAttachShader", 0xfafb017c);
-winapi::kernel32::register_export("opengl32_core", "glBindAttribLocation", 0xfafb017d);
-winapi::kernel32::register_export("opengl32_core", "glBindBuffer", 0xfafb017e);
-winapi::kernel32::register_export("opengl32_core", "glBindBufferBase", 0xfafb017f);
-winapi::kernel32::register_export("opengl32_core", "glBindBufferRange", 0xfafb0180);
-winapi::kernel32::register_export("opengl32_core", "glBindFragDataLocation", 0xfafb0181);
-winapi::kernel32::register_export("opengl32_core", "glBindFramebuffer", 0xfafb0182);
-winapi::kernel32::register_export("opengl32_core", "glBindRenderbuffer", 0xfafb0183);
-winapi::kernel32::register_export("opengl32_core", "glBindSampler", 0xfafb0184);
-winapi::kernel32::register_export("opengl32_core", "glBindTextureUnit", 0xfafb0185);
-winapi::kernel32::register_export("opengl32_core", "glBindVertexArray", 0xfafb0186);
-winapi::kernel32::register_export("opengl32_core", "glBindVertexBuffer", 0xfafb0187);
-winapi::kernel32::register_export("opengl32_core", "glBlendColor", 0xfafb0188);
-winapi::kernel32::register_export("opengl32_core", "glBlendEquation", 0xfafb0189);
-winapi::kernel32::register_export("opengl32_core", "glBlendEquationSeparate", 0xfafb018a);
-winapi::kernel32::register_export("opengl32_core", "glBlendFuncSeparate", 0xfafb018b);
-winapi::kernel32::register_export("opengl32_core", "glBlitFramebuffer", 0xfafb018c);
-winapi::kernel32::register_export("opengl32_core", "glBlitNamedFramebuffer", 0xfafb018d);
-winapi::kernel32::register_export("opengl32_core", "glBufferData", 0xfafb018e);
-winapi::kernel32::register_export("opengl32_core", "glBufferStorage", 0xfafb018f);
-winapi::kernel32::register_export("opengl32_core", "glBufferSubData", 0xfafb0190);
-winapi::kernel32::register_export("opengl32_core", "glCheckFramebufferStatus", 0xfafb0191);
-winapi::kernel32::register_export("opengl32_core", "glCheckNamedFramebufferStatus", 0xfafb0192);
-winapi::kernel32::register_export("opengl32_core", "glClearBufferfi", 0xfafb0193);
-winapi::kernel32::register_export("opengl32_core", "glClearBufferfv", 0xfafb0194);
-winapi::kernel32::register_export("opengl32_core", "glClearBufferiv", 0xfafb0195);
-winapi::kernel32::register_export("opengl32_core", "glClearBufferuiv", 0xfafb0196);
-winapi::kernel32::register_export("opengl32_core", "glClearDepthf", 0xfafb0197);
-winapi::kernel32::register_export("opengl32_core", "glClearNamedFramebufferfi", 0xfafb0198);
-winapi::kernel32::register_export("opengl32_core", "glClearNamedFramebufferfv", 0xfafb0199);
-winapi::kernel32::register_export("opengl32_core", "glClearNamedFramebufferiv", 0xfafb019a);
-winapi::kernel32::register_export("opengl32_core", "glClearNamedFramebufferuiv", 0xfafb019b);
-winapi::kernel32::register_export("opengl32_core", "glCompileShader", 0xfafb019c);
-winapi::kernel32::register_export("opengl32_core", "glCopyBufferSubData", 0xfafb019d);
-winapi::kernel32::register_export("opengl32_core", "glCopyNamedBufferSubData", 0xfafb019e);
-winapi::kernel32::register_export("opengl32_core", "glCreateBuffers", 0xfafb019f);
-winapi::kernel32::register_export("opengl32_core", "glCreateFramebuffers", 0xfafb01a0);
-winapi::kernel32::register_export("opengl32_core", "glCreateProgram", 0xfafb01a1);
-winapi::kernel32::register_export("opengl32_core", "glCreateRenderbuffers", 0xfafb01a2);
-winapi::kernel32::register_export("opengl32_core", "glCreateSamplers", 0xfafb01a3);
-winapi::kernel32::register_export("opengl32_core", "glCreateShader", 0xfafb01a4);
-winapi::kernel32::register_export("opengl32_core", "glCreateTextures", 0xfafb01a5);
-winapi::kernel32::register_export("opengl32_core", "glCreateVertexArrays", 0xfafb01a6);
-winapi::kernel32::register_export("opengl32_core", "glDebugMessageCallback", 0xfafb01a7);
-winapi::kernel32::register_export("opengl32_core", "glDebugMessageControl", 0xfafb01a8);
-winapi::kernel32::register_export("opengl32_core", "glDebugMessageInsert", 0xfafb01a9);
-winapi::kernel32::register_export("opengl32_core", "glDeleteBuffers", 0xfafb01aa);
-winapi::kernel32::register_export("opengl32_core", "glDeleteFramebuffers", 0xfafb01ab);
-winapi::kernel32::register_export("opengl32_core", "glDeleteProgram", 0xfafb01ac);
-winapi::kernel32::register_export("opengl32_core", "glDeleteRenderbuffers", 0xfafb01ad);
-winapi::kernel32::register_export("opengl32_core", "glDeleteSamplers", 0xfafb01ae);
-winapi::kernel32::register_export("opengl32_core", "glDeleteShader", 0xfafb01af);
-winapi::kernel32::register_export("opengl32_core", "glDeleteVertexArrays", 0xfafb01b0);
-winapi::kernel32::register_export("opengl32_core", "glDetachShader", 0xfafb01b1);
-winapi::kernel32::register_export("opengl32_core", "glDisableVertexArrayAttrib", 0xfafb01b2);
-winapi::kernel32::register_export("opengl32_core", "glDisableVertexAttribArray", 0xfafb01b3);
-winapi::kernel32::register_export("opengl32_core", "glDrawArraysInstanced", 0xfafb01b4);
-winapi::kernel32::register_export("opengl32_core", "glDrawBuffers", 0xfafb01b5);
-winapi::kernel32::register_export("opengl32_core", "glDrawElementsInstanced", 0xfafb01b6);
-winapi::kernel32::register_export("opengl32_core", "glDrawRangeElements", 0xfafb01b7);
-winapi::kernel32::register_export("opengl32_core", "glEnableVertexArrayAttrib", 0xfafb01b8);
-winapi::kernel32::register_export("opengl32_core", "glEnableVertexAttribArray", 0xfafb01b9);
-winapi::kernel32::register_export("opengl32_core", "glFlushMappedBufferRange", 0xfafb01ba);
-winapi::kernel32::register_export("opengl32_core", "glFlushMappedNamedBufferRange", 0xfafb01bb);
-winapi::kernel32::register_export("opengl32_core", "glFramebufferRenderbuffer", 0xfafb01bc);
-winapi::kernel32::register_export("opengl32_core", "glFramebufferTexture2D", 0xfafb01bd);
-winapi::kernel32::register_export("opengl32_core", "glGenBuffers", 0xfafb01be);
-winapi::kernel32::register_export("opengl32_core", "glGenFramebuffers", 0xfafb01bf);
-winapi::kernel32::register_export("opengl32_core", "glGenRenderbuffers", 0xfafb01c0);
-winapi::kernel32::register_export("opengl32_core", "glGenSamplers", 0xfafb01c1);
-winapi::kernel32::register_export("opengl32_core", "glGenVertexArrays", 0xfafb01c2);
-winapi::kernel32::register_export("opengl32_core", "glGenerateMipmap", 0xfafb01c3);
-winapi::kernel32::register_export("opengl32_core", "glGenerateTextureMipmap", 0xfafb01c4);
-winapi::kernel32::register_export("opengl32_core", "glGetActiveUniformBlockiv", 0xfafb01c5);
-winapi::kernel32::register_export("opengl32_core", "glGetAttribLocation", 0xfafb01c6);
-winapi::kernel32::register_export("opengl32_core", "glGetDebugMessageLog", 0xfafb01c7);
-winapi::kernel32::register_export("opengl32_core", "glGetProgramInfoLog", 0xfafb01c8);
-winapi::kernel32::register_export("opengl32_core", "glGetProgramiv", 0xfafb01c9);
-winapi::kernel32::register_export("opengl32_core", "glGetShaderInfoLog", 0xfafb01ca);
-winapi::kernel32::register_export("opengl32_core", "glGetShaderiv", 0xfafb01cb);
-winapi::kernel32::register_export("opengl32_core", "glGetStringi", 0xfafb01cc);
-winapi::kernel32::register_export("opengl32_core", "glGetUniformBlockIndex", 0xfafb01cd);
-winapi::kernel32::register_export("opengl32_core", "glGetUniformLocation", 0xfafb01ce);
-winapi::kernel32::register_export("opengl32_core", "glIsBuffer", 0xfafb01cf);
-winapi::kernel32::register_export("opengl32_core", "glIsProgram", 0xfafb01d0);
-winapi::kernel32::register_export("opengl32_core", "glIsShader", 0xfafb01d1);
-winapi::kernel32::register_export("opengl32_core", "glIsVertexArray", 0xfafb01d2);
-winapi::kernel32::register_export("opengl32_core", "glLinkProgram", 0xfafb01d3);
-winapi::kernel32::register_export("opengl32_core", "glMapBuffer", 0xfafb01d4);
-winapi::kernel32::register_export("opengl32_core", "glMapBufferRange", 0xfafb01d5);
-winapi::kernel32::register_export("opengl32_core", "glMapNamedBuffer", 0xfafb01d6);
-winapi::kernel32::register_export("opengl32_core", "glMapNamedBufferRange", 0xfafb01d7);
-winapi::kernel32::register_export("opengl32_core", "glNamedBufferData", 0xfafb01d8);
-winapi::kernel32::register_export("opengl32_core", "glNamedBufferStorage", 0xfafb01d9);
-winapi::kernel32::register_export("opengl32_core", "glNamedBufferSubData", 0xfafb01da);
-winapi::kernel32::register_export("opengl32_core", "glNamedFramebufferDrawBuffers", 0xfafb01db);
-winapi::kernel32::register_export("opengl32_core", "glNamedFramebufferRenderbuffer", 0xfafb01dc);
-winapi::kernel32::register_export("opengl32_core", "glNamedFramebufferTexture", 0xfafb01dd);
-winapi::kernel32::register_export("opengl32_core", "glNamedRenderbufferStorage", 0xfafb01de);
-winapi::kernel32::register_export("opengl32_core", "glNamedRenderbufferStorageMultisample", 0xfafb01df);
-winapi::kernel32::register_export("opengl32_core", "glObjectLabel", 0xfafb01e0);
-winapi::kernel32::register_export("opengl32_core", "glObjectPtrLabel", 0xfafb01e1);
-winapi::kernel32::register_export("opengl32_core", "glPopDebugGroup", 0xfafb01e2);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform1f", 0xfafb01e3);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform1fv", 0xfafb01e4);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform1i", 0xfafb01e5);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform1iv", 0xfafb01e6);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform1ui", 0xfafb01e7);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform1uiv", 0xfafb01e8);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform2f", 0xfafb01e9);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform2fv", 0xfafb01ea);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform2i", 0xfafb01eb);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform2iv", 0xfafb01ec);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform2ui", 0xfafb01ed);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform2uiv", 0xfafb01ee);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform3f", 0xfafb01ef);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform3fv", 0xfafb01f0);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform3i", 0xfafb01f1);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform3iv", 0xfafb01f2);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform3ui", 0xfafb01f3);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform3uiv", 0xfafb01f4);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform4f", 0xfafb01f5);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform4fv", 0xfafb01f6);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform4i", 0xfafb01f7);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform4iv", 0xfafb01f8);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform4ui", 0xfafb01f9);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniform4uiv", 0xfafb01fa);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniformMatrix2fv", 0xfafb01fb);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniformMatrix3fv", 0xfafb01fc);
-winapi::kernel32::register_export("opengl32_core", "glProgramUniformMatrix4fv", 0xfafb01fd);
-winapi::kernel32::register_export("opengl32_core", "glPushDebugGroup", 0xfafb01fe);
-winapi::kernel32::register_export("opengl32_core", "glReadBuffer", 0xfafb01ff);
-winapi::kernel32::register_export("opengl32_core", "glRenderbufferStorage", 0xfafb0200);
-winapi::kernel32::register_export("opengl32_core", "glRenderbufferStorageMultisample", 0xfafb0201);
-winapi::kernel32::register_export("opengl32_core", "glSamplerParameterf", 0xfafb0202);
-winapi::kernel32::register_export("opengl32_core", "glSamplerParameteri", 0xfafb0203);
-winapi::kernel32::register_export("opengl32_core", "glShaderSource", 0xfafb0204);
-winapi::kernel32::register_export("opengl32_core", "glStencilFuncSeparate", 0xfafb0205);
-winapi::kernel32::register_export("opengl32_core", "glStencilMaskSeparate", 0xfafb0206);
-winapi::kernel32::register_export("opengl32_core", "glStencilOpSeparate", 0xfafb0207);
-winapi::kernel32::register_export("opengl32_core", "glTexStorage2D", 0xfafb0208);
-winapi::kernel32::register_export("opengl32_core", "glTexStorage3D", 0xfafb0209);
-winapi::kernel32::register_export("opengl32_core", "glTexSubImage3D", 0xfafb020a);
-winapi::kernel32::register_export("opengl32_core", "glTextureParameterf", 0xfafb020b);
-winapi::kernel32::register_export("opengl32_core", "glTextureParameteri", 0xfafb020c);
-winapi::kernel32::register_export("opengl32_core", "glTextureStorage2D", 0xfafb020d);
-winapi::kernel32::register_export("opengl32_core", "glTextureStorage3D", 0xfafb020e);
-winapi::kernel32::register_export("opengl32_core", "glTextureSubImage2D", 0xfafb020f);
-winapi::kernel32::register_export("opengl32_core", "glTextureSubImage3D", 0xfafb0210);
-winapi::kernel32::register_export("opengl32_core", "glUniform1f", 0xfafb0211);
-winapi::kernel32::register_export("opengl32_core", "glUniform1fv", 0xfafb0212);
-winapi::kernel32::register_export("opengl32_core", "glUniform1i", 0xfafb0213);
-winapi::kernel32::register_export("opengl32_core", "glUniform1iv", 0xfafb0214);
-winapi::kernel32::register_export("opengl32_core", "glUniform1ui", 0xfafb0215);
-winapi::kernel32::register_export("opengl32_core", "glUniform1uiv", 0xfafb0216);
-winapi::kernel32::register_export("opengl32_core", "glUniform2f", 0xfafb0217);
-winapi::kernel32::register_export("opengl32_core", "glUniform2fv", 0xfafb0218);
-winapi::kernel32::register_export("opengl32_core", "glUniform2i", 0xfafb0219);
-winapi::kernel32::register_export("opengl32_core", "glUniform2iv", 0xfafb021a);
-winapi::kernel32::register_export("opengl32_core", "glUniform2ui", 0xfafb021b);
-winapi::kernel32::register_export("opengl32_core", "glUniform2uiv", 0xfafb021c);
-winapi::kernel32::register_export("opengl32_core", "glUniform3f", 0xfafb021d);
-winapi::kernel32::register_export("opengl32_core", "glUniform3fv", 0xfafb021e);
-winapi::kernel32::register_export("opengl32_core", "glUniform3i", 0xfafb021f);
-winapi::kernel32::register_export("opengl32_core", "glUniform3iv", 0xfafb0220);
-winapi::kernel32::register_export("opengl32_core", "glUniform3ui", 0xfafb0221);
-winapi::kernel32::register_export("opengl32_core", "glUniform3uiv", 0xfafb0222);
-winapi::kernel32::register_export("opengl32_core", "glUniform4f", 0xfafb0223);
-winapi::kernel32::register_export("opengl32_core", "glUniform4fv", 0xfafb0224);
-winapi::kernel32::register_export("opengl32_core", "glUniform4i", 0xfafb0225);
-winapi::kernel32::register_export("opengl32_core", "glUniform4iv", 0xfafb0226);
-winapi::kernel32::register_export("opengl32_core", "glUniform4ui", 0xfafb0227);
-winapi::kernel32::register_export("opengl32_core", "glUniform4uiv", 0xfafb0228);
-winapi::kernel32::register_export("opengl32_core", "glUniformBlockBinding", 0xfafb0229);
-winapi::kernel32::register_export("opengl32_core", "glUniformMatrix2fv", 0xfafb022a);
-winapi::kernel32::register_export("opengl32_core", "glUniformMatrix3fv", 0xfafb022b);
-winapi::kernel32::register_export("opengl32_core", "glUniformMatrix4fv", 0xfafb022c);
-winapi::kernel32::register_export("opengl32_core", "glUnmapBuffer", 0xfafb022d);
-winapi::kernel32::register_export("opengl32_core", "glUnmapNamedBuffer", 0xfafb022e);
-winapi::kernel32::register_export("opengl32_core", "glUseProgram", 0xfafb022f);
-winapi::kernel32::register_export("opengl32_core", "glValidateProgram", 0xfafb0230);
-winapi::kernel32::register_export("opengl32_core", "glVertexArrayAttribBinding", 0xfafb0231);
-winapi::kernel32::register_export("opengl32_core", "glVertexArrayAttribFormat", 0xfafb0232);
-winapi::kernel32::register_export("opengl32_core", "glVertexArrayAttribIFormat", 0xfafb0233);
-winapi::kernel32::register_export("opengl32_core", "glVertexArrayBindingDivisor", 0xfafb0234);
-winapi::kernel32::register_export("opengl32_core", "glVertexArrayElementBuffer", 0xfafb0235);
-winapi::kernel32::register_export("opengl32_core", "glVertexArrayVertexBuffer", 0xfafb0236);
-winapi::kernel32::register_export("opengl32_core", "glVertexAttribBinding", 0xfafb0237);
-winapi::kernel32::register_export("opengl32_core", "glVertexAttribDivisor", 0xfafb0238);
-winapi::kernel32::register_export("opengl32_core", "glVertexAttribFormat", 0xfafb0239);
-winapi::kernel32::register_export("opengl32_core", "glVertexAttribIFormat", 0xfafb023a);
-winapi::kernel32::register_export("opengl32_core", "glVertexAttribIPointer", 0xfafb023b);
-winapi::kernel32::register_export("opengl32_core", "glVertexAttribPointer", 0xfafb023c);
-winapi::kernel32::register_export("opengl32_core", "glVertexBindingDivisor", 0xfafb023d);
-winapi::kernel32::register_export("gdi32", "ChoosePixelFormat", 0xfafb0000);
-winapi::kernel32::register_export("gdi32", "DescribePixelFormat", 0xfafb0001);
-winapi::kernel32::register_export("gdi32", "GetPixelFormat", 0xfafb0002);
-winapi::kernel32::register_export("gdi32", "SetPixelFormat", 0xfafb0003);
-winapi::kernel32::register_export("gdi32", "SwapBuffers", 0xfafb0004);
+winapi::kernel32::add_exports(EXPORTS);
 }

@@ -10,7 +10,14 @@ fn decode(bytes: &[u8]) -> iced_x86::Instruction {
 }
 
 fn ctx() -> Context {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x1_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     ctx.cpu.regs.ss = 0x0123;
     ctx.cpu.regs.ds = 0x0456;
     ctx.cpu.regs.esp = 0xa000;

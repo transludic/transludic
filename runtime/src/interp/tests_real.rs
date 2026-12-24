@@ -61,7 +61,14 @@ fn context(code: &[(u32, &[u8])]) -> Context {
     for &(at, bytes) in code {
         memory[at..][..bytes.len()].copy_from_slice(bytes);
     }
-    Context::new(CPU::default(), 0, 0, memory, &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    )
 }
 
 #[test]

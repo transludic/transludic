@@ -74,8 +74,8 @@ fn run(depth: u32) {
         (HANDLER, handler as ContFn),
         (RAISE, super::RaiseException_stdcall),
     ]);
-    ctx.blocks = Box::leak(blocks.into_boxed_slice());
-    ctx.funcs = &FUNCS;
+    ctx.blocks = blocks;
+    ctx.funcs = runtime::CodeMap::made(&FUNCS);
     ctx.cpu.regs.fs_base = FS;
     ctx.memory.write::<u32>(FRAME, 0xffff_ffff);
     ctx.memory.write::<u32>(FRAME + 4, HANDLER);

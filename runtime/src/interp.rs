@@ -279,7 +279,7 @@ fn plausible(ctx: &Context, pc: u32) -> bool {
     let page = pc >> 12;
     [page.wrapping_sub(1), page, page.wrapping_add(1)]
         .iter()
-        .any(|&p| crate::code_copy::page_has_code(ctx, p << 12))
+        .any(|&p| ctx.funcs.on_page(p << 12))
 }
 
 /// Whether the interpreter takes `pc`: on, 32-bit code, and plausibly code. Never in a program
@@ -399,7 +399,7 @@ pub(crate) fn force_active() -> bool {
 
 /// Whether block `addr`, of translated function `f`, is dropped (`set_force`).
 #[cold]
-pub(crate) fn forced(funcs: &[(u32, FuncFn)], addr: u32, f: FuncFn) -> bool {
+pub(crate) fn forced(funcs: crate::CodeMap<FuncFn>, addr: u32, f: FuncFn) -> bool {
     let Some(force) = FORCE.get() else {
         return false;
     };
@@ -414,10 +414,7 @@ pub(crate) fn forced(funcs: &[(u32, FuncFn)], addr: u32, f: FuncFn) -> bool {
         force
             .entries
             .iter()
-            .filter_map(|e| {
-                let i = funcs.binary_search_by_key(e, |(a, _)| *a).ok()?;
-                Some(funcs[i].1 as usize)
-            })
+            .filter_map(|&e| Some(funcs.find(e)? as usize))
             .collect()
     });
     if fns.contains(&(f as usize)) {

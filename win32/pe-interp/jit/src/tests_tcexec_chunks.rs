@@ -244,7 +244,7 @@ fn build(
         funcs.extend(blocks.iter().map(|&pc| (pc, WRAPPERS[k])));
     }
     funcs.sort_by_key(|f| f.0);
-    ctx.funcs = Vec::leak(funcs);
+    ctx.funcs = runtime::CodeMap::made(&funcs);
     LIMIT.store(m.limit, Relaxed);
     OWED.store(m.owed, Relaxed);
     Some(Prog {
@@ -292,7 +292,14 @@ impl Prog {
 }
 
 fn context() -> Context {
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    )
 }
 
 /// Both forms on a host that can run the x86-64 texts, else the one for every target.

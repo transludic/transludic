@@ -533,7 +533,14 @@ fn start_thread_by(
 ) -> (usize, std::thread::JoinHandle<(u32, u32)>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         init(&mut ctx, 0);
         for at in [DATA, DATA + 4, DATA + 8] {
             ctx.memory.write::<u32>(at, 0);

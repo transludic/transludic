@@ -294,7 +294,14 @@ mod page {
         let memory = || unsafe { std::slice::from_raw_parts(base.cast::<u8>(), readable) };
         let before = memory().to_vec();
         // Only its registers are used.
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         for parallel in [0, 1] {
             unsafe { *m.parallel = parallel };
             ctx.cpu = CPU::default();

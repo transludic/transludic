@@ -590,21 +590,16 @@ fn load(out: &Path) -> &'static Loaded {
         code.insert(entry, Code { at, of, how });
     }
     assert!(!code.is_empty(), "no wrapper found in the generated code");
-    let list = text.split_once("const FUNCS: ").unwrap().1;
-    let list = &list[..list.find("];").unwrap()];
-    let rows = || {
-        list.lines()
-            .filter_map(|l| l.trim_start().strip_prefix("(0x"))
-    };
-    let dropped = rows()
-        .filter(|l| l.contains("interp_api::dropped"))
-        .map(hex)
+    let rows = crate::tables::read_code_map(&text, "FUNCS");
+    // A block tc dropped (runtime::interp_api::dropped) has no function.
+    let dropped = (rows.iter())
+        .filter(|(_, f)| f.ends_with("interp_api::dropped"))
+        .map(|(addr, _)| *addr)
         .collect();
-    let owner = rows()
-        .map(|l| {
-            // A block tc dropped (runtime::interp_api::dropped) has no function.
-            let f = l.split_once("f_").map(|(_, f)| f);
-            (hex(l), f.and_then(|f| code.get(&hex(f)).copied()))
+    let owner = (rows.iter())
+        .map(|(addr, f)| {
+            let f = f.strip_prefix("f_");
+            (*addr, f.and_then(|f| code.get(&hex(f)).copied()))
         })
         .collect();
     let xmm_off = symbol("tcir_xmm_off");
@@ -653,7 +648,14 @@ fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
         })
         .collect();
     let memory = runtime::Memory::leak_new(SIZE);
-    let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], funcs.leak());
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&funcs),
+    );
     runtime::set_divide_error_hook(divide_error);
     let xmm = Box::leak(Box::new(Xmm([0; 256])));
     if l.xmm_off != 0 {

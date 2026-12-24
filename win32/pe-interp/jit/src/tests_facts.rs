@@ -3247,7 +3247,14 @@ fn a_partial_value_pushed_counts_as_used() {
 fn unused_bits_do_nothing(regions: &[(u32, Body)]) {
     assert_eq!(regions[0].0, CODE);
     let lowered: Vec<Region> = regions.iter().map(|&(pc, f)| region(pc, f)).collect();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for &(pc, f) in regions {
         for (k, byte) in assemble(&b(f), pc, "facts").into_iter().enumerate() {
             ctx.memory.write::<u8>(pc + k as u32, byte);

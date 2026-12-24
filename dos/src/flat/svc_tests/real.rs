@@ -27,7 +27,14 @@ pub(super) fn real_with(
     let mut mem = Memory::leak_new(crate::REAL_MEMORY);
     mem.null_page = false;
     crate::flat::setup_bios(&mut mem);
-    let mut c = Context::new(CPU::default(), 0, 1, mem, crate::with_bios(blocks), &[]);
+    let mut c = Context::new(
+        CPU::default(),
+        0,
+        1,
+        mem,
+        runtime::CodeMap::join([runtime::CodeMap::made(blocks), crate::BIOS]),
+        runtime::CodeMap::EMPTY,
+    );
     c.cpu.real_mode = true;
     runtime::dos::set_if(true); // a program starts with interrupts on
 
@@ -1036,8 +1043,8 @@ fn real_arena_t1_1_to_t1_3_load_environment_block() {
         let exe = EXEData {
             image_base: (APSP as u32) << 4,
             resources: 0..0,
-            blocks: &[],
-            funcs: &[],
+            blocks: runtime::CodeMap::EMPTY,
+            funcs: runtime::CodeMap::EMPTY,
             init: |_, _, _| {},
             entry_point: Cont(dummy_entry, 0),
         };

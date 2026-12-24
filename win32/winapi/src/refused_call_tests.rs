@@ -167,7 +167,7 @@ fn run(
         (F, builtins[0]),
         (G, builtins[1]),
     ]);
-    ctx.blocks = Box::leak(blocks.into_boxed_slice());
+    ctx.blocks = blocks;
     ctx.cpu.regs.fs_base = FS;
     ctx.memory.write::<u32>(FS, FRAME);
     ctx.memory.write::<u32>(FRAME, 0xffff_ffff);

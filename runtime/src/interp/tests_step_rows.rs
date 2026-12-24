@@ -628,7 +628,14 @@ fn on_processor(n: &Native, bytes: &[u8], start: &Start, defined: u32) -> Left {
 }
 
 fn guest() -> Context {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], FUNCS);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::made(FUNCS),
+    );
     super::add_code_range(CODE, IMAGE_END, true);
     // The pad after the instruction is never run by a step; any bytes that decode will do.
     ctx.memory[INS..][..64].fill(0x90);

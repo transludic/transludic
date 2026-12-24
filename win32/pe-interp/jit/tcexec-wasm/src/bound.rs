@@ -156,7 +156,14 @@ static BLOCKS: [(u32, ContFn); 4] = [
 pub fn cases(memory: Memory<'static>) -> u32 {
     interrupt::set_handler(handler);
     interrupt::set_max_depth(BOUND);
-    let mut ctx = Context::new(CPU::default(), 0, 0, memory, &BLOCKS, &FUNCS);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        runtime::CodeMap::made(&BLOCKS),
+        runtime::CodeMap::made(&FUNCS),
+    );
     let mut n = 0;
     for builtin in [PLAIN, REDIRECTS, CALLS_BACK] {
         for (depth, pending) in [(0, 0), (BOUND, 0), (0, 1), (BOUND, 1)] {

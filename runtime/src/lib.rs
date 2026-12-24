@@ -1,7 +1,7 @@
 mod callprof;
 pub use interrupt::{loop_barrier, spin_wait};
 mod code_copy;
-mod codemap;
+pub mod codemap;
 mod cold;
 mod coverage;
 mod exe;
@@ -81,6 +81,7 @@ pub mod interp_api {
     #[cfg(feature = "interp")]
     pub use crate::interp::{FLAGS_WORD, StepWords, can_step, step_words};
 }
+pub use codemap::{CodeMap, CodeTable};
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
 pub mod code_epoch;
@@ -170,6 +171,11 @@ pub struct Cont(pub ContFn, pub u32);
 /// that is associated with a real function so that the final 'ret' from the
 /// called function succeeds, but we never invoke it.
 pub const RETURN_FROM_X86_ADDR32: u32 = 0xffff_fffe;
+/// The row of `RETURN_FROM_X86_ADDR32` in a program's block tables.
+pub const RETURN_FROM_X86_ROW: CodeTable<ContFn> = code_table!(
+    ContFn,
+    [(RETURN_FROM_X86_ADDR32, Context::return_from_x86 as ContFn)]
+);
 pub const RETURN_FROM_X86_ADDR16: SegOfs = SegOfs::new(0xffff, 0xfffe);
 
 /// Record a code address the static analysis missed, so it can be fed back
@@ -516,7 +522,14 @@ mod tests_safepoint;
 /// A context with 64 KB of guest memory, for tests of the Context methods.
 #[cfg(test)]
 pub(crate) fn test_context() -> Context {
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x1_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    )
 }
 
 #[cfg(test)]

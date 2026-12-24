@@ -399,7 +399,14 @@ fn tc_calls_a_routine_it_wrote() {
     runtime::interp_api::set_enabled(true);
     runtime::interp_api::add_code_range(CODE, CODE + 0x100, true);
     let memory = runtime::Memory::leak_new(1 << 20);
-    let mut ctx = runtime::Context::new(runtime::CPU::default(), 0, 0, memory, &[], FUNCS);
+    let mut ctx = runtime::Context::new(
+        runtime::CPU::default(),
+        0,
+        0,
+        memory,
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(FUNCS),
+    );
     ctx.memory.bytes[CODE as usize..][..code.len()].copy_from_slice(&code);
     for k in 0..16 {
         let start = |ctx: &mut runtime::Context| {

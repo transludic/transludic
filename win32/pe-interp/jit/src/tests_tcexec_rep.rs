@@ -767,7 +767,7 @@ fn tc_rep_movs_code_copy() {
             }
             // Dispatch goes by the program's functions; each run copies to its own place, as
             // the records and what dispatch remembers of an address outlast it.
-            ctx.funcs = &FUNCS;
+            ctx.funcs = runtime::CodeMap::made(&FUNCS);
             ctx.cpu.regs.ebp = 0xD_8000 + 0x1000 * n as u32 + 0x40 * k as u32;
         };
         let oracle = |_: &str, _: usize, c: &crate::tests_tcexec_fns::Out, _: &_| {

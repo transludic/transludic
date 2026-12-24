@@ -594,7 +594,14 @@ fn the_compare_as_a_called_leaf() {
     let digits = 0b01_10_11_01_11_11;
     for carry_first in [true, false] {
         let name = format!("compare_as_a_called_leaf_{carry_first}");
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         let regions = [
             install_leaf(&mut ctx, CODE, caller(carry_first)),
             install_leaf(&mut ctx, LEAF, byte_pair_compare(0).body),

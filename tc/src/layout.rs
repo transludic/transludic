@@ -103,7 +103,7 @@ pub struct Layout {
 /// or replace single functions of one it has (the others stay winapi's). `dynamic` entries are
 /// to the DLL what `winapi::DYNAMIC_EXPORTS` is to winapi's: when a module imports the DLL, or
 /// the layout says `dynamic <dll>`, each gets a builtin address although nothing imports it,
-/// registered with `winapi::kernel32::register_export` by the generated `register()` (so
+/// listed in the generated `EXPORTS` (so
 /// GetProcAddress, or `winapi::com::new_object`, finds it).
 ///
 /// Every tc run of a program must read the same list, as it must read the same layout: the
@@ -646,40 +646,15 @@ impl Layout {
         if self.bits == 64 {
             register.push_str("winapi::program::set_x64();\n");
         }
-        for (dll, funcs) in winapi::DYNAMIC_EXPORTS {
-            for f in funcs.iter() {
-                if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string())) {
-                    register.push_str(&format!(
-                        "winapi::kernel32::register_export({dll:?}, {f:?}, {addr:#x});\n"
-                    ));
-                }
-            }
-        }
-        // Then the extern modules', except names DYNAMIC_EXPORTS registered already (same
-        // address: one builtin per name).
-        for (dll, funcs) in winapi::EXTERN_EXPORTS {
-            for f in funcs.iter() {
-                let registered = winapi::DYNAMIC_EXPORTS
-                    .iter()
-                    .any(|(d, fs)| d == dll && fs.contains(f));
-                if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string()))
-                    && !registered
-                {
-                    register.push_str(&format!(
-                        "winapi::kernel32::register_export({dll:?}, {f:?}, {addr:#x});\n"
-                    ));
-                }
-            }
-        }
-        // Then a layer's, with the same exception.
-        for (dll, f) in self.layer.dynamic_exports() {
-            let registered = winapi::dynamic_exports().any(|(d, fs)| d == dll && fs.contains(&f));
-            if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string()))
-                && !registered
-            {
-                register.push_str(&format!(
-                    "winapi::kernel32::register_export({dll:?}, {f:?}, {addr:#x});\n"
-                ));
+        // What GetProcAddress finds: the dynamic exports of winapi and the extern modules, then
+        // the layers' (one builtin per name, so the same address if two list one).
+        let mut exports = crate::tables::Exports::default();
+        let dynamic = winapi::dynamic_exports()
+            .flat_map(|(dll, funcs)| funcs.iter().map(move |&f| (dll, f)))
+            .chain(self.layer.dynamic_exports());
+        for (dll, f) in dynamic {
+            if let Some(addr) = self.builtins.get(&(dll.to_string(), f.to_string())) {
+                exports.module(dll).insert(f.to_string(), *addr);
             }
         }
         // Then every other builtin: a system DLL the program imports from is loaded, as on
@@ -689,26 +664,14 @@ impl Layout {
         // for it, as a program probing for an optional function expects (the CRT looks up
         // kernel32's fiber-local storage functions and falls back to TLS without them), rather
         // than its panicking stub.
-        let mut modules = std::collections::BTreeSet::new();
         for ((dll, func), addr) in &v {
-            modules.insert(dll.as_str());
-            let registered = winapi::dynamic_exports()
-                .any(|(d, fs)| d == dll && fs.contains(&func.as_str()))
-                || self
-                    .layer
-                    .dynamic_exports()
-                    .any(|(d, f)| d == dll && f == func);
             let implemented = self.layer.provides(dll, func)
                 || winapi::is_extern_export(dll, func)
                 || available.contains(&format!("{dll}::{}", rust_name(func)));
-            if !registered && implemented {
-                register.push_str(&format!(
-                    "winapi::kernel32::register_export({dll:?}, {func:?}, {addr:#x});\n"
-                ));
+            let module = exports.module(dll);
+            if implemented {
+                module.insert(func.clone(), **addr);
             }
-        }
-        for dll in modules {
-            register.push_str(&format!("winapi::kernel32::register_module({dll:?});\n"));
         }
         // The versioned C runtimes msvcrt serves (`crt <dll>`): their _MSVCR_VER, their name
         // loaded, and the msvcrt builtins the program imports as their exports (GetProcAddress
@@ -717,21 +680,23 @@ impl Layout {
             let Some(ver) = crt_version(&crt) else {
                 continue;
             };
-            register.push_str(&format!(
-                "winapi::msvcrt::version::set_msvcr_ver({ver});\n\
-                 winapi::kernel32::register_module({crt:?});\n"
-            ));
+            register.push_str(&format!("winapi::msvcrt::version::set_msvcr_ver({ver});\n"));
+            let module = exports.module(&crt);
             for ((dll, func), addr) in &v {
                 let implemented = self.layer.provides(dll, func)
                     || available.contains(&format!("{dll}::{}", rust_name(func)));
                 if dll == "msvcrt" && implemented {
-                    register.push_str(&format!(
-                        "winapi::kernel32::register_export({crt:?}, {func:?}, {addr:#x});\n"
-                    ));
+                    module.insert(func.clone(), **addr);
                 }
             }
         }
         log::info!("builtins: {} total, {missing} stubbed", v.len());
+        // (The rows stay in the text: tools read which function an address has.)
+        let builtins = if v.is_empty() {
+            "runtime::CodeMap::EMPTY"
+        } else {
+            "runtime::CodeMap(&[runtime::code_table!(ContFn, ROWS)])"
+        };
         format!(
             "//! generated by tc --emit-builtins: the program's system imports
 #![allow(non_snake_case)]
@@ -741,12 +706,17 @@ pub mod stubs {{
 use runtime::{{Cont, Context}};
 {stubs}}}
 
-pub static BUILTINS: &[(u32, ContFn)] = &[
+const ROWS: [(u32, ContFn); {}] = [
 {table}];
+pub static BUILTINS: runtime::CodeMap<ContFn> = {builtins};
 
+{}
 pub fn register() {{
-{register}}}
-"
+{register}winapi::kernel32::add_exports(EXPORTS);
+}}
+",
+            v.len(),
+            exports.text(),
         )
     }
 }
@@ -889,14 +859,12 @@ mod tests {
         };
         let available = ["kernel32::GetModuleHandleA".to_string()].into();
         let out = layout.emit_builtins(&available);
-        let register = &out[out.find("pub fn register()").unwrap()..];
-        assert!(register.contains(&format!(
-            "register_export(\"kernel32\", \"GetModuleHandleA\", {BUILTIN_BASE:#x})"
-        )));
-        assert!(!register.contains("TheseusNoSuchFunction"));
-        assert!(!register.contains("\"Missing\""));
-        assert!(register.contains("register_module(\"kernel32\")"));
-        assert!(register.contains("register_module(\"theseusnodll\")"));
+        let exports = exports_of(&out);
+        assert_eq!(
+            exports["kernel32"],
+            format!("(\"GetModuleHandleA\", {BUILTIN_BASE:#x}),")
+        );
+        assert_eq!(exports["theseusnodll"], "");
         // The unimplemented ones still have their (panicking) stubs in the table.
         assert!(out.contains("stubs::kernel32__TheseusNoSuchFunction"));
     }
@@ -929,9 +897,10 @@ mod tests {
         assert!(out.contains(&format!(
             "({BUILTIN_BASE:#x}, winapi::x3daudio1_1::_X3DAudioCalculate_20_stdcall as ContFn),"
         )));
-        assert!(out.contains(&format!(
-            "register_export(\"x3daudio1_1\", \"_X3DAudioCalculate@20\", {BUILTIN_BASE:#x})"
-        )));
+        assert_eq!(
+            exports_of(&out)["x3daudio1_1"],
+            format!("(\"_X3DAudioCalculate@20\", {BUILTIN_BASE:#x}),")
+        );
         // Not in winapi: a stub whose name is an identifier.
         assert!(out.contains("stubs::x3daudio1_1___Other_4"));
     }
@@ -958,12 +927,12 @@ mod tests {
         set_crt_runtimes(Vec::new());
         let register = &out[out.find("pub fn register()").unwrap()..];
         assert!(register.contains("winapi::msvcrt::version::set_msvcr_ver(71);"));
-        assert!(register.contains("register_module(\"msvcr71\")"));
-        assert!(register.contains(&format!(
-            "register_export(\"msvcr71\", \"malloc\", {:#x})",
-            BUILTIN_BASE + 1 // numbered by sorted name: _TheseusNone first
-        )));
-        assert!(!register.contains("register_export(\"msvcr71\", \"_TheseusNone\""));
+        // (Numbered by sorted name: _TheseusNone first.)
+        assert_eq!(
+            exports_of(&out)["msvcrt"],
+            format!("(\"malloc\", {:#x}),", BUILTIN_BASE + 1)
+        );
+        assert!(out.contains("{ dll: \"msvcr71\", ..EXPORTS_0 }"), "{out}");
         assert_eq!(winapi_dll("msvcr71"), "msvcr71");
     }
 
@@ -992,6 +961,18 @@ static user32 PeekMessageA
                 .collect(),
             layer,
         }
+    }
+
+    /// Each DLL's list in the generated EXPORTS.
+    fn exports_of(out: &str) -> std::collections::BTreeMap<&str, String> {
+        out.split("module_exports!(\"")
+            .skip(1)
+            .map(|m| {
+                let (dll, rest) = m.split_once("\", [").unwrap();
+                let list = &rest[..rest.find("])").unwrap()];
+                (dll, list.replace('\n', ""))
+            })
+            .collect()
     }
 
     #[test]
@@ -1056,17 +1037,20 @@ static user32 PeekMessageA
             "(0xfafb0004, my_layer::pump::PeekMessageA_stdcall as ContFn),",
             // The DLL's other functions stay winapi's.
             "(0xfafb0005, winapi::user32::PeekMessageW_stdcall as ContFn),",
-            "winapi::kernel32::register_export(\"foosdk\", \"IFoo::Bar\", 0xfafb0000);",
-            "winapi::kernel32::register_export(\"foosdk\", \"IFoo::Baz\", 0xfafb0001);",
         ] {
             assert!(out.contains(line), "missing {line} in:\n{out}");
         }
         // Every implemented builtin is a GetProcAddress export once (the layer's static ones
         // too), the unimplemented one is not.
-        assert!(out.contains("register_export(\"foosdk\", \"ordinal1\", 0xfafb0002);"));
-        assert!(out.contains("register_export(\"user32\", \"PeekMessageA\", 0xfafb0004);"));
-        assert!(!out.contains("register_export(\"foosdk\", \"ordinal2\""));
-        assert_eq!(out.matches("register_export").count(), 5, "{out}");
+        let exports = exports_of(&out);
+        assert_eq!(
+            exports["foosdk"],
+            "(\"IFoo::Bar\", 0xfafb0000),(\"IFoo::Baz\", 0xfafb0001),(\"ordinal1\", 0xfafb0002),"
+        );
+        assert_eq!(
+            exports["user32"],
+            "(\"PeekMessageA\", 0xfafb0004),(\"PeekMessageW\", 0xfafb0005),"
+        );
     }
 
     #[test]
@@ -1076,6 +1060,9 @@ static user32 PeekMessageA
         let out = l.emit_builtins(&have);
         assert!(out.contains("(0xfafb0000, winapi::user32::PeekMessageA_stdcall as ContFn),"));
         assert!(!out.contains("my_layer"));
-        assert_eq!(out.matches("register_export").count(), 1, "{out}");
+        assert_eq!(
+            exports_of(&out)["user32"],
+            "(\"PeekMessageA\", 0xfafb0000),"
+        );
     }
 }

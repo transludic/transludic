@@ -71,9 +71,13 @@ fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut r
     let bytes = include_bytes!("../data/00406000.raw").as_slice();
     let out = &mut memory.bytes[0x406000..][..bytes.len()];
     out.copy_from_slice(bytes);
-    winapi::kernel32::register_export("user32", "MessageBoxA", 0xfafbfc0a);
-    winapi::kernel32::register_export("user32", "GetActiveWindow", 0xfafbfc0b);
-    winapi::kernel32::register_export("user32", "GetLastActivePopup", 0xfafbfc0c);
+const EXPORTS_0: winapi::kernel32::ModuleExports = winapi::module_exports!("user32", [
+("GetActiveWindow", 0xfafbfc0b),
+("GetLastActivePopup", 0xfafbfc0c),
+("MessageBoxA", 0xfafbfc0a),
+]);
+static EXPORTS: &[winapi::kernel32::ModuleExports] = &[EXPORTS_0];
+winapi::kernel32::add_exports(EXPORTS);
 }
 
 pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
@@ -3408,149 +3412,25 @@ pub fn f_401880(ctx: &mut Context, entry: u32) -> u32 {
     }
 }
 
-const BLOCKS: [(u32, ContFn); 14] = [
-    (0xfafbfc00, kernel32::CreateEventA_stdcall),
-    (0xfafbfc01, kernel32::CreateThread_stdcall),
-    (0xfafbfc02, kernel32::ExitProcess_stdcall),
-    (0xfafbfc03, kernel32::GetStdHandle_stdcall),
-    (0xfafbfc04, kernel32::QueryPerformanceCounter_stdcall),
-    (0xfafbfc05, kernel32::QueryPerformanceFrequency_stdcall),
-    (0xfafbfc06, kernel32::SetEvent_stdcall),
-    (0xfafbfc07, kernel32::WaitForSingleObject_stdcall),
-    (0xfafbfc08, kernel32::WriteFile_stdcall),
-    (0xfafbfc09, user32::wsprintfA_stdcall),
-    (0xfafbfc0a, user32::MessageBoxA_stdcall),
-    (0xfafbfc0b, user32::GetActiveWindow_stdcall),
-    (0xfafbfc0c, user32::GetLastActivePopup_stdcall),
-    (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
-];
+const BLOCKS: runtime::CodeMap<ContFn> = {
+static FNS: [ContFn; 13] = [kernel32::CreateEventA_stdcall, kernel32::CreateThread_stdcall, kernel32::ExitProcess_stdcall, kernel32::GetStdHandle_stdcall, kernel32::QueryPerformanceCounter_stdcall, kernel32::QueryPerformanceFrequency_stdcall, kernel32::SetEvent_stdcall, kernel32::WaitForSingleObject_stdcall, kernel32::WriteFile_stdcall, user32::wsprintfA_stdcall, user32::MessageBoxA_stdcall, user32::GetActiveWindow_stdcall, user32::GetLastActivePopup_stdcall];
+runtime::CodeMap(&[
+runtime::CodeTable { first: 0xfafbfc, starts: &[0,13], rows: &[0x0,0x101,0x202,0x303,0x404,0x505,0x606,0x707,0x808,0x909,0xa0a,0xb0b,0xc0c,], fns: &FNS },
+])
+};
 
-const FUNCS: [(u32, FuncFn); 118] = [
-    (0x401000, f_401000),
-    (0x401011, f_401000),
-    (0x401020, f_401000),
-    (0x40102b, f_401000),
-    (0x401035, f_401000),
-    (0x40103c, f_401000),
-    (0x40104a, f_401000),
-    (0x401052, f_401000),
-    (0x401067, f_401000),
-    (0x40106f, f_401000),
-    (0x401077, f_401000),
-    (0x401085, f_401000),
-    (0x401093, f_401000),
-    (0x4010a0, f_401000),
-    (0x4010b7, f_401000),
-    (0x4010c2, f_401000),
-    (0x4010e6, f_401000),
-    (0x4010eb, f_401000),
-    (0x4010f0, f_4010f0),
-    (0x4010ff, f_4010f0),
-    (0x401110, f_4010f0),
-    (0x40111d, f_4010f0),
-    (0x401121, f_4010f0),
-    (0x401130, f_401130),
-    (0x401190, f_401190),
-    (0x4011bc, f_401190),
-    (0x4011c0, f_401190),
-    (0x4011cd, f_401190),
-    (0x4011d7, f_401190),
-    (0x4011e3, f_401190),
-    (0x4011e8, f_401190),
-    (0x4011f0, f_4011f0),
-    (0x401210, f_401210),
-    (0x401230, f_401230),
-    (0x40123f, f_401230),
-    (0x401250, f_401230),
-    (0x401257, f_401230),
-    (0x401270, f_401230),
-    (0x40128e, f_401230),
-    (0x401296, f_401230),
-    (0x4012b4, f_401230),
-    (0x4012b6, f_401230),
-    (0x4012c0, f_4012c0),
-    (0x4012d0, f_4012c0),
-    (0x4012e1, f_4012c0),
-    (0x4012e5, f_4012c0),
-    (0x4012f0, f_4012c0),
-    (0x401327, f_4012c0),
-    (0x401330, f_4012c0),
-    (0x40133e, f_4012c0),
-    (0x401350, f_401350),
-    (0x40135b, f_401350),
-    (0x401362, f_401362),
-    (0x401369, f_401350),
-    (0x401370, f_401370),
-    (0x401380, f_401380),
-    (0x401390, f_401390),
-    (0x4013a0, f_4013a0),
-    (0x4013c0, f_4013a0),
-    (0x4013d5, f_4013a0),
-    (0x4013df, f_4013a0),
-    (0x401400, f_4013a0),
-    (0x40140a, f_4013a0),
-    (0x401414, f_4013a0),
-    (0x401424, f_4013a0),
-    (0x401430, f_4013a0),
-    (0x401450, f_4013a0),
-    (0x40145a, f_4013a0),
-    (0x401464, f_4013a0),
-    (0x401474, f_4013a0),
-    (0x401480, f_4013a0),
-    (0x4014a0, f_4013a0),
-    (0x4014aa, f_4013a0),
-    (0x4014b4, f_4013a0),
-    (0x4014c4, f_4013a0),
-    (0x4014d1, f_4013a0),
-    (0x4014dc, f_4013a0),
-    (0x40150f, f_4013a0),
-    (0x401518, f_4013a0),
-    (0x401523, f_4013a0),
-    (0x4015b0, f_4013a0),
-    (0x4015ba, f_4013a0),
-    (0x4015c4, f_4013a0),
-    (0x4015d4, f_4013a0),
-    (0x4015e1, f_4013a0),
-    (0x4015ec, f_4013a0),
-    (0x40160d, f_4013a0),
-    (0x40161f, f_4013a0),
-    (0x40162a, f_4013a0),
-    (0x4016b0, f_4013a0),
-    (0x4016ba, f_4013a0),
-    (0x4016c4, f_4013a0),
-    (0x4016d4, f_4013a0),
-    (0x4016de, f_4013a0),
-    (0x401700, f_4013a0),
-    (0x40170a, f_4013a0),
-    (0x401714, f_4013a0),
-    (0x401724, f_4013a0),
-    (0x401780, f_4013a0),
-    (0x40178a, f_4013a0),
-    (0x401794, f_4013a0),
-    (0x4017a4, f_4013a0),
-    (0x4017a9, f_4013a0),
-    (0x4017d0, f_4013a0),
-    (0x4017da, f_4013a0),
-    (0x4017e4, f_4013a0),
-    (0x4017f4, f_4013a0),
-    (0x401800, f_4013a0),
-    (0x401806, f_4013a0),
-    (0x401814, f_4013a0),
-    (0x401830, f_4013a0),
-    (0x40183a, f_4013a0),
-    (0x401844, f_4013a0),
-    (0x40185d, f_4013a0),
-    (0x40186e, f_4013a0),
-    (0x401880, f_401880),
-    (0x4018a0, f_401880),
-    (0x4018af, f_401880),
-];
+const FUNCS: runtime::CodeMap<FuncFn> = {
+static FNS: [FuncFn; 15] = [f_401000, f_4010f0, f_401130, f_401190, f_4011f0, f_401210, f_401230, f_4012c0, f_401350, f_401362, f_401370, f_401380, f_401390, f_4013a0, f_401880];
+runtime::CodeMap(&[
+runtime::CodeTable { first: 0x4010, starts: &[0,20,32,47,61,77,86,94,107,118], rows: &[0x0,0x11,0x20,0x2b,0x35,0x3c,0x4a,0x52,0x67,0x6f,0x77,0x85,0x93,0xa0,0xb7,0xc2,0xe6,0xeb,0x1f0,0x1ff,0x110,0x11d,0x121,0x230,0x390,0x3bc,0x3c0,0x3cd,0x3d7,0x3e3,0x3e8,0x4f0,0x510,0x630,0x63f,0x650,0x657,0x670,0x68e,0x696,0x6b4,0x6b6,0x7c0,0x7d0,0x7e1,0x7e5,0x7f0,0x727,0x730,0x73e,0x850,0x85b,0x962,0x869,0xa70,0xb80,0xc90,0xda0,0xdc0,0xdd5,0xddf,0xd00,0xd0a,0xd14,0xd24,0xd30,0xd50,0xd5a,0xd64,0xd74,0xd80,0xda0,0xdaa,0xdb4,0xdc4,0xdd1,0xddc,0xd0f,0xd18,0xd23,0xdb0,0xdba,0xdc4,0xdd4,0xde1,0xdec,0xd0d,0xd1f,0xd2a,0xdb0,0xdba,0xdc4,0xdd4,0xdde,0xd00,0xd0a,0xd14,0xd24,0xd80,0xd8a,0xd94,0xda4,0xda9,0xdd0,0xdda,0xde4,0xdf4,0xd00,0xd06,0xd14,0xd30,0xd3a,0xd44,0xd5d,0xd6e,0xe80,0xea0,0xeaf,], fns: &FNS },
+])
+};
 
 pub const EXEDATA: EXEData = EXEData {
     image_base: 0x400000,
     resources: 0x0..0x0,
-    blocks: &BLOCKS,
+    blocks: BLOCKS,
     init,
     entry_point: Cont(Context::enter_func, 0x4013a0),
-    funcs: &FUNCS,
+    funcs: FUNCS,
 };

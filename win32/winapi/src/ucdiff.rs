@@ -501,7 +501,7 @@ fn prepare(ctx: &mut Context) {
     let table: Vec<(u32, ContFn)> = ctx
         .blocks
         .iter()
-        .map(|&(a, f)| {
+        .map(|(a, f)| {
             let stub = e.builtins.iter().position(|&b| b == a).and_then(|n| {
                 STUBS
                     .get(n >> 8)
@@ -511,7 +511,7 @@ fn prepare(ctx: &mut Context) {
             (a, stub.copied().unwrap_or(f))
         })
         .collect();
-    ctx.blocks = Box::leak(table.into_boxed_slice());
+    ctx.blocks = runtime::CodeMap::made(&table);
     ctx.func_cache = Context::new_func_cache();
     *ctx.cache.borrow_mut() = Default::default();
     // The function under test runs at depth 1 of a bound of 2: it enters, and what it calls
@@ -810,7 +810,7 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
     let builtins: Vec<u32> = ctx
         .blocks
         .iter()
-        .map(|&(a, _)| a)
+        .map(|(a, _)| a)
         .filter(|&a| a != runtime::RETURN_FROM_X86_ADDR32)
         .collect();
     assert!(builtins.len() <= 4096, "ucdiff: more than 4096 builtins");
@@ -869,7 +869,7 @@ pub fn run(ctx: &mut Context) -> ! {
             let _ = bin.write_all(bytes);
             off = off.wrapping_add(s as u64);
         }
-        for &(a, _) in ctx.blocks.iter() {
+        for (a, _) in ctx.blocks.iter() {
             let _ = writeln!(txt, "builtin {a:x}");
         }
     }

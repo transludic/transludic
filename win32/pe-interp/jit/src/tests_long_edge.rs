@@ -705,7 +705,7 @@ fn builtin_calls_and_redirects() {
         "edge-builtin",
         &[("tcb_edge", tcb_edge as *const () as usize)],
     );
-    xl.ctx.blocks = Vec::leak(vec![(BUILTIN_AT, builtin as runtime::ContFn)]);
+    xl.ctx.blocks = runtime::CodeMap::made(&[(BUILTIN_AT, builtin as runtime::ContFn)]);
     let (state, mem) = inputs(&l).swap_remove(0);
     let top = l.top;
 

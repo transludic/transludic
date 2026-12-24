@@ -50,7 +50,14 @@ fn tc_native_ldmxcsr_reported() {
         .iter()
         .position(|(n, ..)| *n == "tcir_ldmxcsr")
         .expect("tcir_ldmxcsr stub");
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for ((name, body), want) in cases {
         let b = assemble(&body, CODE, &name);
         for (o, x) in b.iter().enumerate() {

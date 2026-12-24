@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "x64")]
 use crate::Regs64;
-use crate::codemap::Lookup;
+use crate::codemap::CodeMap;
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
 /// `repr(C)`: tc IR mode's compiled functions take it as their state struct (tcir.rs), the GPRs
@@ -106,7 +106,7 @@ impl Default for BlockCache {
 fn dispatch_cache_key_and_target() {
     const PC: u32 = 0x1110;
     let mut ctx = crate::test_context();
-    ctx.funcs = &[(PC, |_, pc| pc + 1)];
+    ctx.funcs = CodeMap::made(&[(PC, |_, pc| pc + 1)]);
     let slot = func_slot(PC);
     // A matching key is insufficient when the slot has no entry yet.
     ctx.func_cache[slot] = (PC, None);
@@ -136,8 +136,8 @@ fn indirect_cache_keeps_block_and_function_continuations_distinct() {
     const BLOCK: u32 = 0x1210;
     assert_eq!(BlockCache::slot(FUNC), BlockCache::slot(BLOCK));
     let mut ctx = crate::test_context();
-    ctx.funcs = &[(FUNC, |_, _| BLOCK)];
-    ctx.blocks = &[(BLOCK, Context::return_from_x86)];
+    ctx.funcs = CodeMap::made(&[(FUNC, |_, _| BLOCK)]);
+    ctx.blocks = CodeMap::made(&[(BLOCK, Context::return_from_x86)]);
     for _ in 0..2 {
         let entry = ctx.indirect32(FUNC);
         assert!(std::ptr::fn_addr_eq(entry.0, Context::enter_func as ContFn));
@@ -191,9 +191,9 @@ pub struct Context {
     pub depth: u32,
     pub cpu: CPU,
     pub recent: [ContFn; 4],
-    pub blocks: &'static [(u32, ContFn)],
+    pub blocks: CodeMap<ContFn>,
     /// Function mode: block address -> containing translated function (see EXEData::funcs).
-    pub funcs: &'static [(u32, FuncFn)],
+    pub funcs: CodeMap<FuncFn>,
     pub thread_handle: u32,
     pub thread_id: u32,
     pub cache: RefCell<BlockCache>,
@@ -252,10 +252,6 @@ static CODE_HOOK: OnceLock<(u32, u32, fn(u32))> = OnceLock::new();
 pub fn set_code_hook(lo: u32, hi: u32, hook: fn(u32)) {
     let _ = CODE_HOOK.set((lo, hi, hook));
 }
-
-/// Shared indexes for the sorted code tables.
-static FUNCS_INDEX: Lookup = Lookup::new();
-static BLOCKS_INDEX: Lookup = Lookup::new();
 
 /// Cache slot of an address. Function entries are mostly 16-byte aligned, but builtins are
 /// numbered consecutively and return addresses fall anywhere: mix all the bits (Fibonacci
@@ -342,11 +338,7 @@ impl Context {
 
     /// The block-mode block or builtin at `addr` (codemap.rs).
     pub fn find_block(&self, addr: u32) -> Option<ContFn> {
-        let i = match BLOCKS_INDEX.index_of(self.blocks) {
-            Some(index) => index.find(addr, |i| self.blocks[i].0)?,
-            None => self.blocks.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
-        };
-        Some(self.blocks[i].1)
+        self.blocks.find(addr)
     }
 
     /// Function mode: the translated function containing block `addr` (codemap.rs), unless it
@@ -366,11 +358,7 @@ impl Context {
 
     /// `find_func`, dropped functions included.
     pub fn find_func_raw(&self, addr: u32) -> Option<FuncFn> {
-        let i = match FUNCS_INDEX.index_of(self.funcs) {
-            Some(index) => index.find(addr, |i| self.funcs[i].0)?,
-            None => self.funcs.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
-        };
-        Some(self.funcs[i].1)
+        self.funcs.find(addr)
     }
 
     /// Where control really goes from `pc`, function `f`: past `jmp rel32` instructions into
@@ -540,8 +528,8 @@ impl Context {
         thread_handle: u32,
         thread_id: u32,
         memory: Memory<'static>,
-        blocks: &'static [(u32, ContFn)],
-        funcs: &'static [(u32, FuncFn)],
+        blocks: CodeMap<ContFn>,
+        funcs: CodeMap<FuncFn>,
     ) -> Context {
         Context {
             cpu,
@@ -573,7 +561,7 @@ impl Context {
     pub fn try_proc_addr(&self, func: ContFn) -> Option<u32> {
         self.blocks
             .iter()
-            .find(|&(_, f)| std::ptr::fn_addr_eq(*f, func))
+            .find(|&(_, f)| std::ptr::fn_addr_eq(f, func))
             .map(|e| e.0)
     }
 }

@@ -75,9 +75,8 @@ impl Context {
     /// `call_builtin_at` for 64-bit code.
     #[cfg(feature = "x64")]
     pub fn call_builtin_at64(&mut self, from: u32, addr: u32) {
-        let func = match self.blocks.binary_search_by_key(&addr, |(a, _)| *a) {
-            Ok(i) => self.blocks[i].1,
-            Err(_) => panic!("no builtin at {addr:#x} (called from {from:#x})"),
+        let Some(func) = self.blocks.find(addr) else {
+            panic!("no builtin at {addr:#x} (called from {from:#x})");
         };
         self.call_builtin64(from, func);
     }

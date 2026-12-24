@@ -159,6 +159,8 @@ mod tests_tcexec_gate;
 #[cfg(test)]
 mod tests_tcexec_guardedregs;
 #[cfg(test)]
+mod tests_tcexec_handflags;
+#[cfg(test)]
 mod tests_tcexec_kept;
 #[cfg(test)]
 mod tests_tcexec_leafcopy;
@@ -196,8 +198,6 @@ mod tests_tcexec_patch_flags;
 mod tests_tcexec_plainfp;
 #[cfg(test)]
 mod tests_tcexec_predicted;
-#[cfg(test)]
-mod tests_tcexec_handflags;
 #[cfg(test)]
 mod tests_tcexec_products;
 #[cfg(test)]

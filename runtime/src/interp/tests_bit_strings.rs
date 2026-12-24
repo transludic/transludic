@@ -62,7 +62,14 @@ fn a_16_bit_bit_string_touches_two_bytes() {
 #[ignore = "a_16_bit_bit_string_touches_two_bytes runs it"]
 fn two_bytes_child() {
     let n = native();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     // One page of the guest's memory with none on either side.
     let host = &mut ctx.memory[0x5_0000..][0] as *mut u8 as usize;
     let page = 0x5_0000 + (host.wrapping_neg() as u32 & (PAGE - 1)) + PAGE;

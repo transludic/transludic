@@ -230,8 +230,8 @@ fn load_seeds_the_inherited_console() {
             let exe = runtime::EXEData {
                 image_base: 0x40_0000,
                 resources: 0..0,
-                blocks: &[],
-                funcs: &[],
+                blocks: runtime::CodeMap::EMPTY,
+                funcs: runtime::CodeMap::EMPTY,
                 init: image,
                 entry_point: runtime::Cont(entry, 0),
             };
