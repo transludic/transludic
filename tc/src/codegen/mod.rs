@@ -9,6 +9,7 @@ mod fpu;
 mod frame;
 pub(crate) mod func;
 mod guards;
+mod looplist;
 mod math;
 mod misc;
 mod mmx;
@@ -39,6 +40,8 @@ mod tests_farcall;
 mod tests_farptr;
 #[cfg(test)]
 mod tests_long;
+#[cfg(test)]
+mod tests_looplist;
 #[cfg(test)]
 mod tests_lss;
 #[cfg(test)]
@@ -1715,6 +1718,11 @@ regs.esp = {stack_pointer:#x};
                     .map(|i| i.len())
                     .sum();
                 ir.lowered.push((f.entry, n, instrs));
+                if func::loop_barriers() && !self.module.is_flat_dos() {
+                    let loops = func::loops(self.module, f, &part, blocks);
+                    let line = looplist::line(f, &part, blocks, &loops, &r);
+                    ir.loops.push_str(&line);
+                }
                 // Only the full module tells us whether an indirect wrapper
                 // must also serve direct LLVM callers.
                 if !crate::llvm::Indirect::dispatch_candidate(&r) {

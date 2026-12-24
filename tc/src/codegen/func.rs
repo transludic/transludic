@@ -897,6 +897,29 @@ pub(super) fn barrier_heads(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> std::collections::HashSet<u32> {
+    loops(module, f, part, blocks)
+        .into_iter()
+        .filter(|(_, l)| l.barrier)
+        .map(|(head, _)| head)
+        .collect()
+}
+
+/// One loop of a function, as CodeGen::needs_barrier judges it.
+pub(super) struct Loop {
+    /// The furthest block that jumps back to the head.
+    pub last: u32,
+    pub barrier: bool,
+    /// What gives it a barrier, or what kind of loop goes without (needs_barrier's list).
+    pub why: &'static str,
+}
+
+/// Every loop of `f` that needs_barrier judges, by its head: the heads are `loop_heads`.
+pub(super) fn loops(
+    module: &crate::Module,
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> BTreeMap<u32, Loop> {
     // Each loop head and the furthest block that jumps back to it.
     let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
     for &b in &f.blocks {
@@ -909,7 +932,7 @@ pub(super) fn barrier_heads(
             }
         }
     }
-    let mut set = std::collections::HashSet::new();
+    let mut set = BTreeMap::new();
     let mut info = iced_x86::InstructionInfoFactory::new();
     for (&head, &last) in &ends {
         let body: Vec<&[Instr]> = f
@@ -923,7 +946,7 @@ pub(super) fn barrier_heads(
             .map_or(last, |i| i.next_ip().to_addr());
         let inside = |t: u32| t >= head && t < end;
         let mut exits = false;
-        let mut needs = false;
+        let mut needs: Option<&'static str> = None;
         for is in &body {
             let lastf = is.last().map(|i| i.iced.flow_control());
             if matches!(
@@ -941,10 +964,12 @@ pub(super) fn barrier_heads(
                 if matches!(
                     fc,
                     FlowControl::Call | FlowControl::IndirectCall | FlowControl::Interrupt
-                ) || shared_access(module, &i.iced)
-                    || i.iced.mnemonic() == Mnemonic::Pause
-                {
-                    needs = true;
+                ) {
+                    needs = needs.or(Some("call"));
+                } else if shared_access(module, &i.iced) {
+                    needs = needs.or(Some("global"));
+                } else if i.iced.mnemonic() == Mnemonic::Pause {
+                    needs = needs.or(Some("pause"));
                 }
             }
         }
@@ -956,11 +981,19 @@ pub(super) fn barrier_heads(
             .map(|i| &i.iced)
             .collect();
         if spin_shape(&mut info, &flat) {
-            needs = true;
+            needs = needs.or(Some("spin"));
         }
-        if needs || !exits {
-            set.insert(head);
-        }
+        let why = needs.unwrap_or(if !exits {
+            "noexit"
+        } else if flat.iter().any(|i| stores_memory(&mut info, i)) {
+            "stores"
+        } else if flat.len() > SPIN_MAX {
+            "long"
+        } else {
+            "scan"
+        });
+        let barrier = needs.is_some() || !exits;
+        set.insert(head, Loop { last, barrier, why });
     }
     set
 }

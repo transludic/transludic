@@ -7248,7 +7248,7 @@ pub mod tcfn {
     }
 
     /// rep/repe/repne with a string instruction `string_step` lowers.
-    fn is_rep_string(i: &Instruction) -> bool {
+    pub fn is_rep_string(i: &Instruction) -> bool {
         (i.has_rep_prefix() || i.has_repne_prefix()) && !i.has_lock_prefix() && is_string(i)
     }
 
