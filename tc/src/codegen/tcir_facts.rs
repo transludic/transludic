@@ -63,10 +63,7 @@ use facts::{Callers, Cleanup, Facts, Mode, Options, SiteKind, Why};
 use iced_x86::FlowControl;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// The analysis, shared with the jit crate (its tests are there: tests_facts.rs).
-#[path = "../../../win32/pe-interp/jit/src/facts.rs"]
-#[allow(dead_code, clippy::all)]
-pub(super) mod facts;
+pub(super) use crate::facts;
 use std::fmt::Write;
 
 pub(super) fn on() -> bool {

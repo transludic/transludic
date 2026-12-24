@@ -506,7 +506,8 @@ impl Module<'_> {
                     Way::Anything => (EVERY, EVERY, 0),
                     _ => (0, 0, 0),
                 };
-                let (mut kind, mut store, mut load) = (Kind::Jump, 0, 0);
+                let (mut kind, mut load) = (Kind::Jump, 0);
+                let mut store;
                 let to = match g.cont {
                     Some(cont) => {
                         kind = Kind::Call;
