@@ -334,10 +334,8 @@ fn wasm_reads_the_shared_words_plainly_in_the_loop() {
         let mut w = l.split_ascii_whitespace();
         w.next() == Some(op) && w.next().is_some_and(|a| a.starts_with(word))
     };
-    let plan = llvm::Indirect {
-        wasm: true,
-        ..Default::default()
-    };
+    let mut plan = llvm::Indirect::default();
+    plan.wasm = true;
     for (name, body, _) in loops() {
         let ll = emit_planned(&body, name, true, &plan).0;
         assert!(!ll.contains("load atomic"), "{name}: {ll}");
