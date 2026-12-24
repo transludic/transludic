@@ -845,8 +845,12 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     if any_xmm || sse_without_xmm(i) {
         // No XMM registers: the processor this build shows has no SSE (cpuid), where these
         // are invalid opcodes (Intel SDM vol. 2A 2.5, table 2-21: #UD if CPUID.SSE is 0).
+        // Of an extension cpuid reports in no build, say that, as a step does.
         #[cfg(not(feature = "x64"))]
-        return (Flow::Jump(illegal(ctx, i, NO_SSE)), UNKNOWN);
+        return (
+            Flow::Jump(illegal(ctx, i, raises_ud(i).unwrap_or(NO_SSE))),
+            UNKNOWN,
+        );
         #[cfg(feature = "x64")]
         if sse(ctx, i) {
             return (Flow::Next, SSE);
