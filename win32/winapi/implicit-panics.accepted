@@ -1375,16 +1375,7 @@ heap.rs::FreeList::free::arith::addr-4 1
 heap.rs::FreeList::new::arith::(size-(start-addr)) 1
 heap.rs::FreeList::new::arith::addr+(4u32.wrapping_sub(addr)&SLACK) 1
 heap.rs::FreeList::release::arith::addr+size 1
-heap.rs::FreeList::release::arith::insert_index-1 3
-heap.rs::FreeList::release::arith::next.addr-=size 1
-heap.rs::FreeList::release::arith::next.size+=size 1
 heap.rs::FreeList::release::arith::prev.addr+prev.size 1
-heap.rs::FreeList::release::arith::prev.size+=next_size 1
-heap.rs::FreeList::release::arith::prev.size+=size 1
-heap.rs::FreeList::release::index::self.nodes[insert_index-1] 2
-heap.rs::FreeList::release::index::self.nodes[insert_index] 1
-heap.rs::FreeList::release::index::self.nodes[prev_i] 1
-heap.rs::FreeNode::range::arith::self.addr+self.size 1
 heap.rs::Heap::alloc::explicit::panic!("heap{:#x}({})outofmemoryfor{size:#x}bytes",self.addr,self.desc) 1
 heap.rs::Heap::alloc_big::arith::(block-4-requested) 1
 heap.rs::Heap::alloc_big::arith::header+4 2
