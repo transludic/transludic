@@ -372,6 +372,12 @@ fn run() -> anyhow::Result<()> {
         );
     }
 
+    // Before discovery, which splits blocks after the instructions IR mode steps: without --sse
+    // the SSE ones are among them.
+    tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
+    if args.functions {
+        state.ir_steps = tc::Steps::from_env();
+    }
     state.gather(tc::Gather {
         scan_immediates: args.scan_immediates,
         scan_memory: args.scan_memory,
@@ -385,7 +391,6 @@ fn run() -> anyhow::Result<()> {
     }
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
     tc::REPORT_INDIRECT.store(args.report_indirect, std::sync::atomic::Ordering::Relaxed);
-    tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
     if args.trace && !matches!(state.module, Module::DOS(_)) {
         // The traces are DOSBox-format state dumps (Context::dump_dosbox).
         anyhow::bail!("--trace is only supported for DOS modules");

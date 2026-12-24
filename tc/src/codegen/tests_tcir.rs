@@ -224,7 +224,11 @@ fn ir_interp_exit() {
     };
     // 0x1003 is a rewritten site (Rust mode checks its bytes and interprets others).
     let sites = std::collections::HashSet::from([0x1003]);
-    let check = |kind: u32, pc: u32| super::tcir::interp_exit(&region(kind, pc), &code, &sites);
+    let step = |kind: u32, pc: u32, stepped: &[u32]| {
+        let stepped = stepped.iter().copied().collect();
+        super::tcir::interp_exit(&region(kind, pc), &code, &sites, &stepped)
+    };
+    let check = |kind: u32, pc: u32| step(kind, pc, &[]);
     assert_eq!(check(ir::EXIT_NEXT, 0x1003), Some((0x1003, Mnemonic::Add)));
     assert_eq!(check(ir::EXIT_JUMP, 0x1006), Some((0x1006, Mnemonic::Ret)));
     assert_eq!(check(ir::EXIT_GAP, 0x1003), Some((0x1003, Mnemonic::Add)));
@@ -236,6 +240,16 @@ fn ir_interp_exit() {
     assert_eq!(check(ir::EXIT_NEXT, 0x2000), None);
     assert_eq!(check(ir::EXIT_TRAP, 0x1010), None);
     assert_eq!(check(ir::EXIT_RET, 0x1003), None);
+    // 0x1003 left to an interpreter step: only the exit made for it is allowed there.
+    assert_eq!(step(ir::EXIT_TRAP, 0x1003, &[0x1003]), None);
+    assert_eq!(
+        step(ir::EXIT_TRAP, 0x1000, &[0x1003]),
+        Some((0x1000, Mnemonic::Add))
+    );
+    assert_eq!(
+        step(ir::EXIT_NEXT, 0x1003, &[0x1003]),
+        Some((0x1003, Mnemonic::Add))
+    );
 }
 
 #[test]

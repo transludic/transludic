@@ -35,7 +35,7 @@ impl Selection {
     }
 }
 
-fn read_list(path: &str) -> HashSet<u32> {
+pub(super) fn read_list(path: &str) -> HashSet<u32> {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("TC_IR list {path}: {e}"));
     text.lines()
         .map(|l| l.split('#').next().unwrap_or("").trim())
@@ -149,6 +149,8 @@ pub struct Ir {
     pub unlowered: Vec<(u32, &'static str, Option<(u32, Mnemonic)>)>,
     /// For the unlowered ones the front end refused: every refused mnemonic (distinct, sorted).
     pub blockers: HashMap<u32, Vec<String>>,
+    /// The instructions left to an interpreter step (tcir_steps.rs).
+    pub steps: Vec<super::tcir_steps::Site>,
 }
 
 /// The instructions tc lowers to the IR (with front::supported(), the front end's gate, which the
@@ -641,14 +643,16 @@ pub(super) fn guard_addrs(r: &ir::Region) -> std::collections::BTreeSet<u32> {
 /// instruction inside one of its blocks (`code`: the function's blocks), where dispatch finds
 /// no function and interprets, any EXIT_GAP (the interpreter running on; traps leave with
 /// EXIT_TRAP, the interpreter's step in place), an EXIT_GUARD anywhere but at a site Rust mode
-/// checks too (`checked`), or an EXIT_TRAP anywhere but a trap or retf. The exit's instruction and its mnemonic.
+/// checks too (`checked`), or an EXIT_TRAP anywhere but a trap, retf or an instruction left to an
+/// interpreter step (`stepped`). The exit's instruction and its mnemonic.
 pub(super) fn interp_exit(
     r: &ir::Region,
     code: &[(u32, Vec<iced_x86::Instruction>)],
     checked: &HashSet<u32>,
+    stepped: &HashSet<u32>,
 ) -> Option<(u32, Mnemonic)> {
     let mut mid = HashSet::new();
-    let mut traps = HashSet::new();
+    let mut traps = stepped.clone();
     let mut mnem = HashMap::new();
     for (b, is) in code {
         for i in is {
@@ -704,7 +708,7 @@ pub(super) fn chunk_siblings(entry: u32, part: &Partition) -> Option<HashSet<u32
 /// Whether `i` uses vector state IR mode doesn't take: SSE when Rust mode leaves it
 /// untranslated (no tc --sse in 32-bit code). x87, MMX (Rust mode's codegen/mmx.rs, always)
 /// and translated SSE are lowered (llvm.rs vec_copy: a tc function's locals).
-fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
+pub(super) fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
     (0..i.op_count()).any(|k| {
         i.op_kind(k) == iced_x86::OpKind::Register && i.op_register(k).is_xmm() && !super::sse()
     })
@@ -731,6 +735,18 @@ impl CodeGen<'_> {
                 return Err(("segmented code", None));
             }
             code.push((b, is));
+        }
+        // Left to an interpreter step (tcir_steps.rs): discovery ended a block at each, or the
+        // step would come back to an address without compiled code.
+        let stepped = self.stepped(&code);
+        for (_, is) in &code {
+            let inside = &is[..is.len().saturating_sub(1)];
+            if let Some(i) = inside.iter().find(|i| stepped.contains(&i.iced.ip32())) {
+                return Err((
+                    "step inside a block",
+                    Some((i.ip.to_addr(), i.iced.mnemonic())),
+                ));
+            }
         }
         // Jump tables: the front end branches to their known targets (front::Formed::jumps).
         let mut jumps: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -760,12 +776,13 @@ impl CodeGen<'_> {
                     checks.insert(i.iced.ip32(), c);
                 }
             }
-            if let Some(i) = is.iter().find(|i| vector_unsupported(&i.iced)) {
+            let left = &stepped;
+            let kept = || is.iter().filter(move |i| !left.contains(&i.iced.ip32()));
+            if let Some(i) = kept().find(|i| vector_unsupported(&i.iced)) {
                 return Err(("mmx/sse", Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
-            if let Some(i) = is
-                .iter()
-                .find(|i| front::supported(&i.iced) && !tc_supported(i.iced.mnemonic()))
+            if let Some(i) =
+                kept().find(|i| front::supported(&i.iced) && !tc_supported(i.iced.mnemonic()))
             {
                 let m = i.iced.mnemonic();
                 let why = if JIT_ONLY.contains(&m) {
@@ -828,7 +845,7 @@ impl CodeGen<'_> {
             .collect();
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             iced.iter().map(|(b, v)| (*b, &v[..])).collect();
-        let formed = front::tcfn::form(f.entry, &refs)
+        let formed = front::tcfn::form_steps(f.entry, &refs, stepped)
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
             .with_spins(spins)
@@ -888,7 +905,7 @@ impl CodeGen<'_> {
             }
         }
         let checked: HashSet<u32> = checks.keys().copied().collect();
-        if let Some((at, m)) = interp_exit(&r, &iced, &checked) {
+        if let Some((at, m)) = interp_exit(&r, &iced, &checked, &formed.stepped) {
             return Err(("interpreter exit", Some((at, m))));
         }
         Ok(r)
@@ -1111,6 +1128,21 @@ impl CodeGen<'_> {
             }
         }
         write_if_changed(&format!("{dir}/unlowered.txt"), unl.as_bytes())?;
+        let steps = format!("{dir}/steps.txt");
+        if ir.steps.is_empty() {
+            let _ = std::fs::remove_file(&steps);
+        } else {
+            write_if_changed(&steps, super::tcir_steps::list(&ir.steps).as_bytes())?;
+            let count =
+                |f: fn(&super::tcir_steps::Site) -> bool| ir.steps.iter().filter(|s| f(s)).count();
+            log::info!(
+                "tc IR: {} instructions left to an interpreter step ({} in loops, {} that stop \
+                 the program if they run): {steps}",
+                ir.steps.len(),
+                count(|s| s.in_loop),
+                count(|s| !s.runs)
+            );
+        }
         let mut top: Vec<(usize, String)> = mn.into_iter().map(|(k, v)| (v, k)).collect();
         top.sort_unstable_by(|a, b| b.cmp(a));
         log::info!(
