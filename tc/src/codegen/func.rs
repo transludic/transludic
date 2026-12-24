@@ -1773,6 +1773,19 @@ pub fn flag_modes(
         .filter_map(|t| part.owner.get(t))
         .map(|&o| part.split.get(&o).copied().unwrap_or(o))
         .collect();
+    // Direct calls into the middle of a function (not to an entry): the callee is the block
+    // there, whose flags in are what the call hands; its function returns for it.
+    let entries: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
+    let inner_calls: HashSet<u32> = part
+        .funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .filter_map(|b| blocks.get(b).and_then(instrs))
+        .flatten()
+        .filter(|i| i.iced.mnemonic() == iced_x86::Mnemonic::Call)
+        .filter_map(|i| near_target(&i.iced))
+        .filter(|t| !entries.contains(t))
+        .collect();
     let mut readers = HashSet::new();
     let mut returners: HashSet<u32> = HashSet::new();
     loop {
@@ -1788,7 +1801,16 @@ pub fn flag_modes(
             if live.get(&f.entry).copied().unwrap_or(1) != 0 {
                 next.insert(f.entry);
             }
-            consumed.extend(c);
+            for &t in f.blocks.iter().filter(|t| inner_calls.contains(t)) {
+                if live.get(&t).copied().unwrap_or(1) != 0 {
+                    next.insert(t);
+                }
+            }
+            // A call into the middle of a function returns through that function's ret.
+            consumed.extend(c.into_iter().map(|t| match entries.contains(&t) {
+                true => t,
+                false => part.owner.get(&t).copied().unwrap_or(t),
+            }));
             indirect |= ind;
         }
         // Close over chunks split from a returning function (they return for it), the

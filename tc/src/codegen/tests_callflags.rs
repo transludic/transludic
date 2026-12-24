@@ -20,26 +20,8 @@ fn marks_of(code: Code, split: &[(u32, u32)], rust: &[u32]) -> Result<BTreeSet<u
     marks_with(code, split, rust, None).map(|m| m.returned)
 }
 
-/// `steps`: IR mode's interpreter steps, with the marks they add.
-fn marks_with(
-    code: Code,
-    split: &[(u32, u32)],
-    rust: &[u32],
-    steps: Option<Steps>,
-) -> Result<callflags::Marks, String> {
-    let mut state = State {
-        module: Module::Windows(WindowsModule {
-            bits: 32,
-            ..Default::default()
-        }),
-        ir_steps: steps,
-        ..Default::default()
-    };
-    // The steps' list has their code bytes.
-    state.mem.reserve("code".into(), 0x1000, 0x1000);
-    for &(pc, bytes) in code.iter().flat_map(|f| f.1) {
-        state.mem.write_bytes(pc, bytes);
-    }
+/// The blocks and partition of functions given as their entry and blocks.
+fn module(code: Code, split: &[(u32, u32)], module: &Module) -> (HashMap<u32, Block>, Partition) {
     let mut blocks = HashMap::new();
     let mut funcs = Vec::new();
     let mut owner = BTreeMap::new();
@@ -48,7 +30,7 @@ fn marks_with(
             let instrs = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0)
                 .into_iter()
                 .map(|iced| Instr {
-                    ip: state.module.local_addr(iced.ip32()),
+                    ip: module.local_addr(iced.ip32()),
                     iced,
                     hint: None,
                 })
@@ -72,6 +54,43 @@ fn marks_with(
         owner,
         split: split.iter().copied().collect(),
     };
+    (blocks, part)
+}
+
+/// func::flag_modes' (entry, ret) of `code`.
+fn modes(code: Code) -> callflags::CallReads {
+    let m = Module::Windows(WindowsModule {
+        bits: 32,
+        ..Default::default()
+    });
+    let (blocks, part) = module(code, &[], &m);
+    match super::func::flag_modes(&part, &blocks, &Default::default()) {
+        super::flaglive::CallFlags::Readers { entry, ret } => (entry, ret),
+        _ => unreachable!(),
+    }
+}
+
+/// `steps`: IR mode's interpreter steps, with the marks they add.
+fn marks_with(
+    code: Code,
+    split: &[(u32, u32)],
+    rust: &[u32],
+    steps: Option<Steps>,
+) -> Result<callflags::Marks, String> {
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ir_steps: steps,
+        ..Default::default()
+    };
+    // The steps' list has their code bytes.
+    state.mem.reserve("code".into(), 0x1000, 0x1000);
+    for &(pc, bytes) in code.iter().flat_map(|f| f.1) {
+        state.mem.write_bytes(pc, bytes);
+    }
+    let (blocks, part) = module(code, split, &state.module);
     let mut cg = CodeGen::new(&state, false, false, false);
     // Lowered as tc does: by flag_modes' sets (front::Formed::with_call_reads).
     if let super::flaglive::CallFlags::Readers { entry, ret } =
@@ -517,4 +536,49 @@ fn a_function_that_sets_the_flags_first_reads_none_at_entry() {
         assert_eq!(m.read, [].into(), "{rust:x?}");
         assert_eq!(m.returned, [].into(), "{rust:x?}");
     }
+}
+
+/// A direct call into the middle of a function (review 3.2, case 5): its function returns the
+/// flags the caller reads, and the block there takes those the call hands it.
+#[test]
+fn a_call_into_the_middle_of_a_function() {
+    const G: u32 = 0x1060;
+    const MID: u32 = G + 5;
+    // G: mov eax, 1, then MID: add eax, 1; ret. READER calls MID and reads CF.
+    let g: &[(u32, &[u8])] = &[(G, &[0xb8, 1, 0, 0, 0]), (MID, &[0x83, 0xc0, 0x01, 0xc3])];
+    let call = reader(MID);
+    let reads: &[(u32, &[u8])] = &[
+        (READER, &call),
+        (READER + 5, &[0x72, 0x01]),
+        (READER + 7, &[0xc3]),
+        (READER + 8, &[0xc3]),
+    ];
+    let code: Code = &[(G, g), (READER, reads)];
+    assert!(marks(code).unwrap().contains(&G));
+    assert!(modes(code).1.contains(&G));
+    // MID: adc eax, 0; ret, and PASSER: cmp eax, 1; call MID; ret: the call hands CF.
+    let g: &[(u32, &[u8])] = &[(G, &[0xb8, 1, 0, 0, 0]), (MID, &[0x83, 0xd0, 0x00, 0xc3])];
+    let call = [
+        &[0x83, 0xf8, 0x01, 0xe8][..],
+        &MID.wrapping_sub(PASSER + 8).to_le_bytes(),
+    ]
+    .concat();
+    let passer: &[(u32, &[u8])] = &[(PASSER, &call), (PASSER + 8, &[0xc3])];
+    let (entry, _) = modes(&[(G, g), (PASSER, passer)]);
+    assert!(entry.contains(&MID), "{entry:x?}");
+}
+
+/// A trap after a call that reads flags (review 3.2, case 4): the handler's context isn't a
+/// reader (callflags.rs: natively it holds the callee's flags too, and nothing looks); an
+/// instruction the program rewrites is (smc.rs), and a step reads what its instruction does
+/// (a_step_reads_the_flags_a_call_returns).
+#[test]
+fn a_trap_after_a_call_reads_no_flags() {
+    let call = reader(ADD);
+    // call ADD; ud2.
+    let traps: &[(u32, &[u8])] = &[(READER, &call), (READER + 5, &[0x0f, 0x0b])];
+    assert_eq!(
+        marks(&[(ADD, ADD_CODE), (READER, traps)]).unwrap(),
+        [].into()
+    );
 }
