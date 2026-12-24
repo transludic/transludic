@@ -592,7 +592,8 @@ pub(super) fn dump(
         "variant\tpc\tlive\tused\texposed\tside\tmust_write\tsurvive\targs\targs_used\t\
          args_loaded\targs_dirty\targs_stored\targs_indexed\tescaped\tescaped_at\t\
          escaped_wild\tfs_stores\tframe_unset\tknown\tret_wild\tneed_regs\tneed_regs_ir\tpointer_live\t\
-         pointer_side\tpointer_through\tpointer_after\tpointer_after_ir\n",
+         pointer_side\tpointer_through\tpointer_after\tpointer_after_ir\targs_why\t\
+         args_why_target\n",
     );
     let mut module = String::from(
         "variant\tindirect\tindirect_at\tindirect_ir\tindirect_ir_at\trust_indirect\t\
@@ -815,6 +816,7 @@ pub(super) fn dump(
                 c.ret_slot_stores,
             );
             let l = &f.live;
+            let args_why = why_cols(l.args_why);
             let list = |v: &mut dyn Iterator<Item = String>| match v.collect::<Vec<_>>() {
                 v if v.is_empty() => "-".to_string(),
                 v => v.join(","),
@@ -822,7 +824,8 @@ pub(super) fn dump(
             let _ = writeln!(
                 live,
                 "{name}\t{pc:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t\
-                 {:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}",
+                 {:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t\
+                 {}\t{}",
                 s.live,
                 l.regs,
                 l.exposed,
@@ -849,6 +852,8 @@ pub(super) fn dump(
                 pointer_regs[2],
                 ptr_all,
                 ptr_ours,
+                args_why.0,
+                args_why.1,
             );
             for x in &f.sites {
                 let _ = writeln!(

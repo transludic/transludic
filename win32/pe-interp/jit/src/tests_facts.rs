@@ -2786,3 +2786,133 @@ fn x87_after_a_resumed_block() {
     assert_eq!((s.x87_cw, s.x87_st, s.x87_net), (0, 0, 0));
     assert_eq!(got.funcs[&F].counts.unreached, 1);
 }
+
+#[test]
+fn a_frame_pointer_the_callee_isnt_shown_to_keep() {
+    // G writes ebp. F goes on as if it hadn't: its load is of its first argument if G kept
+    // ebp, which the facts can't rule out.
+    let f: Body = |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.call(G as u64)?;
+        a.mov(eax, dword_ptr(ebp + 8))?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let writes: Body = |a| {
+        a.xor(ebp, ebp)?;
+        a.ret()
+    };
+    // Saved and put back through the stack: kept with a private frame, not shown with a
+    // strict one.
+    let saves: Body = |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let keeps: Body = |a| a.ret();
+    for g in [writes, saves, keeps] {
+        let regions = [region(F, f), region(G, g)];
+        for opt in [STRICT, PRIVATE] {
+            let got = facts(&regions, opt);
+            let ff = &got.funcs[&F];
+            assert_eq!(ff.sum.args, 0b1, "{:?}", opt.mode);
+            assert!(!ff.live.args_indexed);
+        }
+    }
+    // What it stored before the call and loads after it is used: ecx, which the push only
+    // made room with otherwise.
+    let f: Body = |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.push(ecx)?;
+        a.call(G as u64)?;
+        a.mov(eax, dword_ptr(ebp - 4))?;
+        a.pop(ecx)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let got = facts(&[region(F, f), region(G, writes)], PRIVATE);
+    let ff = &got.funcs[&F];
+    assert_eq!(ff.sum.live & ECX, ECX);
+    assert_eq!(ff.sum.cleanup, Cleanup::Known(0));
+    // A store through it is one to the slot it would address, and to no other: esi comes
+    // back from where it was saved, and the argument word is written.
+    let f: Body = |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.push(esi)?;
+        a.call(G as u64)?;
+        a.mov(esi, eax)?;
+        a.mov(dword_ptr(ebp + 8), esi)?;
+        a.pop(esi)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let got = facts(&[region(F, f), region(G, writes)], PRIVATE);
+    let ff = &got.funcs[&F];
+    assert!(kept(ff, 4), "esi");
+    assert_eq!(ff.live.args_stored, 0b1);
+    assert_eq!(ff.sum.args >> 31, 0);
+}
+
+#[test]
+fn a_callee_that_hands_back_a_frame_pointer() {
+    // As `__SEH_prolog` does: ebp comes back pointing into the caller's frame, and what the
+    // caller loads through it may be an argument.
+    let f: Body = |a| {
+        a.call(G as u64)?;
+        a.mov(eax, dword_ptr(ebp + 4))?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.lea(ebp, dword_ptr(esp + 8))?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g)];
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&regions, opt);
+        assert_eq!(got.funcs[&G].sum.ret_stack, 1 << 7);
+        let ff = &got.funcs[&F];
+        assert!(ff.live.args_indexed, "{:?}", opt.mode);
+        assert_eq!(ff.sum.args >> 31, 1, "{:?}", opt.mode);
+        assert_eq!(ff.live.args_why, Some(Why::CalleeWrites(G, 7)));
+    }
+}
+
+#[test]
+fn esp_after_a_cleanup_that_isnt_known() {
+    // A load at an offset from it may be of an argument.
+    let (s, p) = both(|a| {
+        a.push(ecx)?;
+        a.call(eax)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    for f in [&s, &p] {
+        assert!(f.live.args_indexed);
+        assert_eq!(f.sum.args >> 31, 1);
+    }
+    // A push through it stays in the function's own frame: the argument read through ebp is
+    // the only one.
+    let f: Body = |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.call(eax)?;
+        a.push(1)?;
+        a.mov(eax, dword_ptr(ebp + 8))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let opt = Options {
+        callee_keeps: true,
+        ..PRIVATE
+    };
+    let got = facts(&[region(F, f)], opt);
+    let ff = &got.funcs[&F];
+    assert!(!ff.live.args_indexed);
+    assert_eq!(ff.sum.args, 0b1);
+}

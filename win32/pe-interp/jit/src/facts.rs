@@ -48,7 +48,10 @@
 //! registration), in eax, ecx or edx at a call to a callee that isn't known not to read it, or
 //! into an op the analysis doesn't follow (`Escape`). Arithmetic on a stack address that isn't
 //! an offset gives a value that may still be one (`Av::Stack`), unless it keeps at most eight
-//! bits of it (a comparison, a small mask: the flags of `add esp, 8`).
+//! bits of it (a comparison, a small mask: the flags of `add esp, 8`). After a callee that isn't
+//! shown to keep ebx, esi, edi or ebp, a frame address in one of them is taken both ways
+//! (`Av::Was`): an access through it is one of the slot it would address, and one through an
+//! unrelated pointer.
 //!
 //! **Incoming flags.** Per bit of the flags word a function was entered with (the five the IR
 //! models, `ARITH`, and the direction flag apart): whether the function may read it
@@ -317,6 +320,11 @@ pub enum Av {
     /// Not known, and maybe a stack address (esp after a callee with no cleanup, a frame
     /// address plus an index, one of two frame addresses).
     Stack(Why),
+    /// ebx, esi, edi or ebp after a callee that isn't shown to keep it, when it was the entry
+    /// esp plus this before the call: the same still if the callee kept it, as the code after
+    /// the call takes it to, and anything else if it didn't. An access through it is one of
+    /// that slot or one through some other pointer.
+    Was(i32, Why),
 }
 
 impl PartialEq for Av {
@@ -326,6 +334,7 @@ impl PartialEq for Av {
             (Av::Entry(a, x), Av::Entry(b, y)) => a == b && x == y,
             (Av::Const(a), Av::Const(b)) => a == b,
             (Av::Unknown(_), Av::Unknown(_)) | (Av::Stack(_), Av::Stack(_)) => true,
+            (Av::Was(x, _), Av::Was(y, _)) => x == y,
             _ => false,
         }
     }
@@ -340,14 +349,22 @@ impl Av {
         }
     }
 
+    /// The offset of what is a frame address if a callee kept its register (`Av::Was`).
+    fn was(self) -> Option<i32> {
+        match self {
+            Av::Was(d, _) => Some(d),
+            _ => None,
+        }
+    }
+
     /// A stack address, or maybe one.
     fn stacky(self) -> bool {
-        self.frame().is_some() || matches!(self, Av::Stack(_))
+        self.frame().is_some() || matches!(self, Av::Stack(_) | Av::Was(..))
     }
 
     fn why(self) -> Option<Why> {
         match self {
-            Av::Unknown(w) | Av::Stack(w) => Some(w),
+            Av::Unknown(w) | Av::Stack(w) | Av::Was(_, w) => Some(w),
             _ => None,
         }
     }
@@ -365,6 +382,13 @@ impl Av {
     fn join(self, o: Av) -> Av {
         if self == o {
             return self;
+        }
+        // The frame address on one path, and it if a callee kept it on the other.
+        match (self, o) {
+            (Av::Was(d, w), e) | (e, Av::Was(d, w)) if e.frame() == Some(d) => {
+                return Av::Was(d, w);
+            }
+            _ => {}
         }
         let why = self.why().or(o.why()).unwrap_or(Why::Disagree);
         if self.stacky() || o.stacky() {
@@ -407,6 +431,11 @@ pub struct Summary {
     /// rest are kept by copies and constant arithmetic, here and in the callees they pass
     /// through. A consumer that checks the private-frame rule at run time compares these.
     pub guarded: u8,
+    /// Registers (not esp) a normal return may leave a stack address in, or what may be one
+    /// (`__SEH_prolog` sets up its caller's ebp): the caller's accesses through it are of its
+    /// frame, where isn't known. A callee nothing is known of is taken to hand none back in a
+    /// register but one it was given.
+    pub ret_stack: u8,
     /// Registers that hold another value than their entry value at some block boundary, call
     /// or exit of the function (or of a callee), kept or not. The IR has no register writes
     /// inside a block, so a register changed and put back within one block isn't in here.
@@ -609,6 +638,7 @@ impl Summary {
         cleanup: Cleanup::NoReturn,
         kept: ALL,
         guarded: 0,
+        ret_stack: 0,
         may_write: 0,
         reads: 0,
         flags_read: 0,
@@ -632,6 +662,7 @@ impl Summary {
             cleanup: Cleanup::Unknown(why),
             kept: 0,
             guarded: 0,
+            ret_stack: 0,
             may_write: ALL,
             reads: ALL,
             flags_read: FLAGS_IN,
@@ -674,6 +705,7 @@ impl Summary {
             cleanup,
             kept,
             guarded: (self.guarded | o.guarded) & (kept | 1 << ESP),
+            ret_stack: self.ret_stack | o.ret_stack,
             may_write: self.may_write | o.may_write,
             reads: self.reads | o.reads,
             flags_read: self.flags_read | o.flags_read,
@@ -970,8 +1002,11 @@ pub struct LiveFacts {
     pub args_loaded: u32,
     pub args_dirty: u32,
     pub args_stored: u32,
-    /// An access to the arguments at an unknown offset (a variable index into them).
+    /// An access to the arguments at an unknown offset (a variable index into them; a load
+    /// at an offset from esp after a callee whose cleanup isn't known, or through a register a
+    /// callee handed a stack address back in), and why the first one's offset isn't known.
     pub args_indexed: bool,
+    pub args_why: Option<Why>,
     /// The parts of the stack an address of which goes somewhere it can be taken from
     /// (stored, passed to a callee, computed with): 1 the function's own frame, 2 the
     /// arguments (and the return address).
@@ -1401,6 +1436,14 @@ impl FlowEdge {
 /// address and the arguments): the two parts an address of unknown offset is taken to stay in.
 const LOCALS: u8 = 1;
 const ARGS: u8 = 2;
+/// With one of the two, of esp after a callee whose cleanup isn't known: esp is in that part
+/// still, and so is what is stored through it (a push, an outgoing argument), but a load at an
+/// offset from it may be of an argument.
+const LOST: u8 = 4;
+/// With one of the two, of what was a stack address in ebx, esi, edi or ebp before a callee that
+/// isn't shown to keep it: a stack address in that part if the callee kept it, and some other
+/// pointer if not.
+const OTHER: u8 = 8;
 
 fn zone_bytes(zone: u8) -> (i32, i32) {
     match zone {
@@ -1428,8 +1471,12 @@ impl Laid {
                 self.must.add(d, hi);
             }
             (Some(d), None) => self.may.add(d, i32::MAX),
+            (None, Some(n)) if addr.was().is_some() => {
+                let d = addr.was().unwrap_or(0);
+                self.may.add(d, d.saturating_add(n));
+            }
             (None, _) if addr.stacky() => {
-                let (lo, hi) = zone_bytes(zone);
+                let (lo, hi) = zone_bytes(zone & (LOCALS | ARGS));
                 self.may.add(lo, hi);
             }
             // Any other pointer: `LiveFacts::escaped` says whether it can be the frame's.
@@ -1504,7 +1551,7 @@ fn mem_write(mode: Mode, mem: &mut Mem, addr: Av, size: Option<i32>) {
     if mode != Mode::Private {
         return;
     }
-    match (addr.frame(), size) {
+    match (addr.frame().or(addr.was()), size) {
         (Some(d), Some(n)) => kill(mem, d, n),
         // A stack address at an unknown offset, or an unbounded write into the frame.
         _ if addr.stacky() => mem.clear(),
@@ -1766,6 +1813,7 @@ struct Found {
     args_dirty: u32,
     args_stored: u32,
     args_indexed: bool,
+    args_why: Option<Why>,
 }
 
 /// What happens to incoming flag bits.
@@ -1806,7 +1854,10 @@ impl Found {
     fn escapes(&mut self, how: Escape, zone: u8, at: Option<i32>) {
         self.counts.escapes += 1;
         self.escape.get_or_insert(how);
-        self.escaped |= if zone == 0 { LOCALS | ARGS } else { zone };
+        self.escaped |= match zone & (LOCALS | ARGS) {
+            0 => LOCALS | ARGS,
+            z => z,
+        };
         match at {
             Some(d) => self.escaped_at.push(d),
             None => self.escaped_wild = true,
@@ -1996,7 +2047,7 @@ impl Vals {
     fn zones(&self, args: &[V; NP]) -> [u8; 8] {
         std::array::from_fn(|k| match self.at(args[k]) {
             Av::Stack(_) => match self.zone(args[k]) {
-                z if z == LOCALS | ARGS => 0,
+                z if z & (LOCALS | ARGS) == LOCALS | ARGS => 0,
                 z => z,
             },
             Av::Entry(r, d) if r as usize == ESP => {
@@ -2006,6 +2057,7 @@ impl Vals {
                     ARGS
                 }
             }
+            Av::Was(d, _) => OTHER | if d < 0 { LOCALS } else { ARGS },
             _ => 0,
         })
     }
@@ -2046,12 +2098,23 @@ fn written(regs: &[Av; 8]) -> u8 {
 }
 
 /// The registers after a callee that keeps `kept` returned normally (esp is the caller's).
-fn after_call(regs: &[Av; 8], kept: u8, why: impl Fn(u8) -> Why) -> [Av; 8] {
+/// `stack`: the ones it hands a stack address back in (`Summary::ret_stack`). ebx, esi, edi
+/// or ebp that isn't shown to be kept may still be what it was: a frame address stays one for
+/// the code that goes on using it (`Av::Was`).
+fn after_call(regs: &[Av; 8], kept: u8, stack: u8, why: impl Fn(u8) -> Why) -> [Av; 8] {
     std::array::from_fn(|k| {
+        let w = why(k as u8);
         if kept & (1 << k) != 0 {
             regs[k]
+        } else if stack & (1 << k) != 0 {
+            Av::Stack(w)
+        } else if SAVED & (1 << k) == 0 {
+            Av::Unknown(w)
         } else {
-            Av::Unknown(why(k as u8))
+            match regs[k].frame().or(regs[k].was()) {
+                Some(d) => Av::Was(d, w),
+                None => regs[k].lose(w),
+            }
         }
     })
 }
@@ -2274,6 +2337,17 @@ impl Walk<'_> {
                         (Av::Const(c), Av::Entry(k, d)) if add => {
                             Av::Entry(k, d.wrapping_add(c as i32))
                         }
+                        (Av::Was(d, w), Av::Const(c)) => Av::Was(
+                            if add {
+                                d.wrapping_add(c as i32)
+                            } else {
+                                d.wrapping_sub(c as i32)
+                            },
+                            w,
+                        ),
+                        (Av::Const(c), Av::Was(d, w)) if add => {
+                            Av::Was(d.wrapping_add(c as i32), w)
+                        }
                         (Av::Const(p), Av::Const(q)) => Av::Const(if add {
                             p.wrapping_add(q)
                         } else {
@@ -2366,7 +2440,7 @@ impl Walk<'_> {
                 Op::Store { size, addr, val } => {
                     let (to, v) = (a(*addr), a(*val));
                     if v.stacky() {
-                        out.escapes(Escape::Stored, vals.zone(*val), v.frame());
+                        out.escapes(Escape::Stored, vals.zone(*val), v.frame().or(v.was()));
                     }
                     mem_write(mode, &mut mem, to, Some(*size as i32));
                     if let (Some(d), 4, Mode::Private) = (to.frame(), *size, mode) {
@@ -2793,6 +2867,7 @@ impl Walk<'_> {
                         ARGS
                     }
                 }
+                Av::Was(d, _) => OTHER | if d < 0 { LOCALS } else { ARGS },
                 Av::Stack(_) => match op {
                     Op::Param(k) => match input.zone.get(*k as usize) {
                         Some(&z) if z != 0 => z,
@@ -2832,14 +2907,27 @@ impl Walk<'_> {
         dirty: bool,
         out: &mut Found,
     ) {
-        out.loads_args(addr, size, dirty);
-        match (addr.frame(), size) {
+        // Through a register a callee isn't shown to keep: the slot, if it kept it.
+        let kept = match addr {
+            Av::Was(d, _) => Av::Entry(ESP as u8, d),
+            a => a,
+        };
+        out.loads_args(kept, size, dirty);
+        if addr.was().is_some() || zone & OTHER != 0 {
+            // And if it didn't, a load through some other pointer.
+            for (i, z) in [LOCALS, ARGS].into_iter().enumerate() {
+                let (lo, hi) = zone_bytes(z);
+                stored.read(lo, hi, &mut out.uses_escaped[i]);
+            }
+        }
+        match (kept.frame(), size) {
             (Some(d), Some(n)) => stored.read(d, d.saturating_add(n), &mut out.uses[READ]),
             _ if addr.stacky() => {
                 let zone = match addr.frame() {
                     Some(d) if d < 0 => LOCALS,
                     Some(_) => ARGS,
-                    None => zone,
+                    None if zone & LOST != 0 => 0,
+                    None => zone & (LOCALS | ARGS),
                 };
                 // Which bytes isn't shown.
                 for z in [LOCALS, ARGS] {
@@ -2848,7 +2936,10 @@ impl Walk<'_> {
                         stored.read(lo, hi, &mut out.uses[SEEN]);
                     }
                 }
-                out.args_indexed |= zone & ARGS != 0 || zone == 0;
+                if zone & ARGS != 0 || zone == 0 {
+                    out.args_indexed = true;
+                    out.args_why = out.args_why.or(addr.why());
+                }
             }
             _ => {
                 for (i, z) in [LOCALS, ARGS].into_iter().enumerate() {
@@ -2870,6 +2961,19 @@ impl Walk<'_> {
         out: &mut Found,
     ) {
         let Place { addr, zone, size } = to;
+        if let (Some(d), Some(n)) = (addr.was(), size) {
+            // Through a register a callee isn't shown to keep. Kept, it is a store to the
+            // slot; not kept, one through some other pointer, which leaves the slot as it
+            // was: what the slot held may be read still, and what it holds now isn't known.
+            let hi = d.saturating_add(n);
+            out.args_stored |= arg_words(d, hi);
+            if self.opt.mode == Mode::Private {
+                stored.read(d, hi, &mut out.uses[SEEN]);
+                stored.store(d, hi, None);
+            }
+            *dirty = true;
+            return;
+        }
         match (addr.frame(), size) {
             (Some(d), Some(n)) => {
                 let hi = d.saturating_add(n);
@@ -2885,9 +2989,12 @@ impl Walk<'_> {
                 let zone = match addr.frame() {
                     Some(d) if d < 0 => LOCALS,
                     Some(_) => ARGS,
-                    None => zone,
+                    None => zone & (LOCALS | ARGS),
                 };
-                out.args_indexed |= zone & ARGS != 0 || zone == 0;
+                if zone & ARGS != 0 || zone == 0 {
+                    out.args_indexed = true;
+                    out.args_why = out.args_why.or(addr.why());
+                }
             }
             _ => *dirty = true,
         }
@@ -2988,7 +3095,7 @@ impl Walk<'_> {
         };
         match vals.at(*addr) {
             Av::Entry(k, 0) => k as usize == ESP,
-            Av::Unknown(_) | Av::Stack(_) => vals.at(x.state[ESP]).why().is_some(),
+            Av::Unknown(_) | Av::Stack(_) | Av::Was(..) => vals.at(x.state[ESP]).why().is_some(),
             _ => false,
         }
     }
@@ -3268,7 +3375,8 @@ impl Walk<'_> {
                 }
                 match from {
                     Some(Av::Entry(k, 0)) if k as usize == ESP => out.counts.rets_own += 1,
-                    Some(Av::Unknown(_) | Av::Stack(_)) if regs[ESP].why().is_some() => {}
+                    Some(Av::Unknown(_) | Av::Stack(_) | Av::Was(..))
+                        if regs[ESP].why().is_some() => {}
                     _ => {
                         out.counts.rets_elsewhere += 1;
                         out.lost.push((i, Why::RetElsewhere));
@@ -3303,7 +3411,7 @@ impl Walk<'_> {
                 // The jump pushes nothing: the target returns for this function.
                 let esp = match (regs[ESP], s.cleanup) {
                     (_, Cleanup::NoReturn) => return,
-                    (Av::Unknown(w) | Av::Stack(w), _) => Av::Stack(w),
+                    (Av::Unknown(w) | Av::Stack(w) | Av::Was(_, w), _) => Av::Stack(w),
                     (_, Cleanup::Unknown(_)) => Av::Stack(Why::CalleeCleanup(t)),
                     (Av::Entry(k, d), Cleanup::Known(n)) => {
                         Av::Entry(k, d.wrapping_add(4).wrapping_add(n))
@@ -3313,7 +3421,7 @@ impl Walk<'_> {
                     }
                 };
                 let kept = s.kept | if self.opt.callee_keeps { SAVED } else { 0 };
-                let mut after = after_call(&regs, kept, |k| Why::CalleeWrites(t, k));
+                let mut after = after_call(&regs, kept, s.ret_stack, |k| Why::CalleeWrites(t, k));
                 after[ESP] = esp;
                 out.reads |= returned(&after);
                 out.rets.push((after, via));
@@ -3406,7 +3514,8 @@ impl Walk<'_> {
             None => s.reads | s.live,
         };
         for k in (0..8).filter(|&k| k != ESP && reads & (1 << k) != 0 && regs[k].stacky()) {
-            out.escapes(Escape::Passed, vals.zone(c.exit.state[k]), regs[k].frame());
+            let at = regs[k].frame().or(regs[k].was());
+            out.escapes(Escape::Passed, vals.zone(c.exit.state[k]), at);
         }
         // The registers and the stack the callee uses: its arguments start above the return
         // address the host pushes, and with an unknown number of them they end in this
@@ -3463,13 +3572,16 @@ impl Walk<'_> {
             return;
         };
         let kept = s.kept | if self.opt.callee_keeps { SAVED } else { 0 };
-        let mut after = after_call(&regs, kept, |k| unknown.unwrap_or(Why::CalleeWrites(t, k)));
+        let mut after = after_call(&regs, kept, s.ret_stack, |k| {
+            unknown.unwrap_or(Why::CalleeWrites(t, k))
+        });
         // The host pushes the return address; the callee pops it and its cleanup.
         after[ESP] = match (regs[ESP], s.cleanup) {
             (Av::Unknown(w), _) => Av::Unknown(w),
             (Av::Stack(w), _) => Av::Stack(w),
             (p, Cleanup::Unknown(_)) => p.lose(unknown.unwrap_or(Why::CalleeCleanup(t))),
             (Av::Entry(k, d), Cleanup::Known(n)) => Av::Entry(k, d.wrapping_add(n)),
+            (Av::Was(d, w), Cleanup::Known(n)) => Av::Was(d.wrapping_add(n), w),
             (Av::Const(c), Cleanup::Known(n)) => Av::Const(c.wrapping_add(n as u32)),
             (p, Cleanup::NoReturn) => p,
         };
@@ -3489,6 +3601,22 @@ impl Walk<'_> {
             wild: takes.wild,
             below: regs[ESP].frame().filter(|_| self.opt.mode == Mode::Private),
         });
+        // A register the callee hands a stack address back in may point anywhere in the
+        // frame; one it isn't shown to keep that pointed into the frame may point there still,
+        // or be some other pointer (`OTHER`). esp after a cleanup that isn't known is taken
+        // to be in the same part still (a callee pops its own arguments, which the caller put
+        // in its own frame), and a load at an offset from it to be anywhere (`LOST`).
+        let mut zone = vals.zones(&c.exit.state);
+        for k in (0..8).filter(|&k| k != ESP && kept & (1 << k) == 0) {
+            if s.ret_stack & (1 << k) != 0 {
+                zone[k] = 0;
+            } else if zone[k] != 0 {
+                zone[k] |= OTHER;
+            }
+        }
+        if matches!(s.cleanup, Cleanup::Unknown(_)) && zone[ESP] != 0 {
+            zone[ESP] |= LOST;
+        }
         out.edges.push((
             cont as usize,
             State {
@@ -3497,9 +3625,7 @@ impl Walk<'_> {
                 flags: word & s.flags_pass,
                 mem: m,
                 dirty: true,
-                // esp after a cleanup that isn't known is taken to be in the same part still:
-                // a callee pops its own arguments, which the caller put in its own frame.
-                zone: vals.zones(&c.exit.state),
+                zone,
                 x87: x87_st,
                 laid: at.laid.clone(),
             },
@@ -3609,6 +3735,7 @@ fn function(
             lv.args_dirty |= f.args_dirty;
             lv.args_stored |= f.args_stored;
             lv.args_indexed |= f.args_indexed;
+            lv.args_why = lv.args_why.or(f.args_why);
         }
         counts.loads.add(&f.counts.loads);
         counts.stores.add(&f.counts.stores);
@@ -3873,7 +4000,7 @@ fn function(
         let cleanup = match rets.split_first() {
             None => Cleanup::NoReturn,
             Some((first, rest)) => match esp(first) {
-                Av::Unknown(w) | Av::Stack(w) => Cleanup::Unknown(w),
+                Av::Unknown(w) | Av::Stack(w) | Av::Was(_, w) => Cleanup::Unknown(w),
                 Av::Entry(k, d) if k as usize == ESP => {
                     match rest.iter().find(|r| esp(r) != esp(first)) {
                         None => Cleanup::Known(d.wrapping_sub(4)),
@@ -3885,9 +4012,13 @@ fn function(
             },
         };
         let known = matches!(cleanup, Cleanup::Known(_)) as u8;
+        let ret_stack = (0..8)
+            .filter(|&k| k != ESP && rets.iter().any(|r| r.0[k].stacky()))
+            .fold(0, |m, k| m | 1 << k);
         Summary {
             cleanup,
             kept,
+            ret_stack,
             guarded: via & (kept | known << ESP),
             may_write,
             reads,
