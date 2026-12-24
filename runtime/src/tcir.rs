@@ -235,7 +235,7 @@ pub unsafe fn enter_profiled_dispatch(
     unsafe { t(cpu_ptr(ctx), mem, next) }
 }
 
-/// A side entry can have live flags or require dispatch (EXIT_ENTRY).
+/// A side entry can have live flags, and leave in any way (`enter`).
 #[cold]
 #[inline(never)]
 fn call_leaf_side(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {

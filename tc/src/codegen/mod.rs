@@ -1649,9 +1649,9 @@ regs.esp = {stack_pointer:#x};
         let kept = if self.module.segment_addressed() || self.module.bitness() == 64 {
             kept::Kept::every(&part)
         } else {
-            // On native targets too: a call that came back through the trampoline has unwound
-            // every frame above, and each of them is entered at a return address.
-            let all = kept::Returns::All;
+            // Return addresses on native targets too: a call that came back through the
+            // trampoline has unwound every frame above, and each is entered at one.
+            let returns = true;
             let stops = |ins: &[crate::Instr], k: usize| {
                 ins.get(k)
                     .is_some_and(|i| crate::front::tcfn::is_trap(&i.iced))
@@ -1662,7 +1662,7 @@ regs.esp = {stack_pointer:#x};
                 blocks,
                 self.taken,
                 self.resolved_indirect,
-                all,
+                returns,
                 &stops,
             )
         };

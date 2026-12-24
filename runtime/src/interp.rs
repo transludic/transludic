@@ -16,8 +16,9 @@
 //!   builtin's redirect, a call refused at the depth bound) is handed upward unchanged, as
 //!   translated code does, and the trampoline resumes it;
 //! - a jump or fall-through onto a block the translation knows is a tail call: `dispatch`
-//!   enters the translated function containing that block, mid-function if need be (every
-//!   block is in `Context::funcs`), and its eventual `ret` is ours. Only where the flags are dead
+//!   enters the translated function containing that block, mid-function if need be (wherever
+//!   tc kept an entry: `dropped` has the others), and its eventual `ret` is ours. Only where the
+//!   flags are dead
 //!   (`exit_ok`): a translated mid-function entry may start from zeroed flags;
 //! - the depth bound and interrupt requests are honoured like a translated function's.
 //!
@@ -36,7 +37,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, RflagsBits,
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, OpKind,
+    RflagsBits,
 };
 
 use crate::{Context, FuncFn};
@@ -308,8 +310,12 @@ pub fn dropped_entries() -> u64 {
 
 /// Whether `pc` is a translated block without an entry.
 fn is_dropped(ctx: &Context, pc: u32) -> bool {
-    ctx.find_func_raw(pc)
-        .is_some_and(|f| f as usize == dropped as FuncFn as usize)
+    ctx.find_func_raw(pc).is_some_and(is_dropped_row)
+}
+
+/// The same of a code map row's function.
+pub(crate) fn is_dropped_row(f: FuncFn) -> bool {
+    f as usize == dropped as FuncFn as usize
 }
 
 /// Whether the interpreter goes on at a jump's target `t` itself. The rest is dispatch's: a
@@ -758,12 +764,15 @@ const FLAGS: u32 =
 
 /// Whether the translated code at `pc` can be entered without flags: a mid-function entry into
 /// a function in dispatcher form starts from zeroed flags (tc gen_prologue), so the interpreter
-/// only hands over where nothing reads a flag before writing it. Scans straight-line code; a
-/// call or ret ends it (flags are dead across both by the ABI), a jump with flags unwritten
-/// counts as reading them.
+/// only hands over where nothing reads a flag before writing it. A call or ret ends a path
+/// (flags are dead across both by the ABI), a direct jump goes on at its targets, any other
+/// counts as reading them. Following jumps matters at the head of a short loop, whose
+/// `dec`/`inc` leaves CF to be seen at the branch, and which may be the loop's one entry.
 fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
+    // Jump targets to go on at, with the flags written on the way, and those done.
+    let (mut paths, mut done): (Vec<(u32, u32)>, Vec<(u32, u32)>) = Default::default();
     let mut written = 0;
-    for _ in 0..32 {
+    for _ in 0..64 {
         let (i, _) = decode_at(ctx, pc);
         if i.is_invalid() || i.rflags_read() & FLAGS & !written != 0 {
             return false;
@@ -771,13 +780,37 @@ fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
         if !count_may_be_zero(&i) {
             written |= i.rflags_modified();
         }
-        if written & FLAGS == FLAGS {
-            return true;
+        if written & FLAGS != FLAGS {
+            match i.flow_control() {
+                FlowControl::Next => {
+                    pc = i.next_ip32();
+                    continue;
+                }
+                FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return => {}
+                FlowControl::ConditionalBranch if i.op0_kind() == OpKind::NearBranch32 => {
+                    paths.push((i.near_branch32(), written));
+                    paths.push((i.next_ip32(), written));
+                }
+                FlowControl::UnconditionalBranch if i.op0_kind() == OpKind::NearBranch32 => {
+                    paths.push((i.near_branch32(), written));
+                }
+                _ => return false,
+            }
         }
-        match i.flow_control() {
-            FlowControl::Next => pc = i.next_ip32(),
-            FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return => return true,
-            _ => return false,
+        // A target is done with if it was seen with no more flags written than now.
+        let more = |done: &[(u32, u32)], (pc, w): (u32, u32)| {
+            !done.iter().any(|&(p, had)| p == pc && had & !w == 0)
+        };
+        loop {
+            match paths.pop() {
+                None => return true,
+                Some(t) if more(&done, t) => {
+                    done.push(t);
+                    (pc, written) = t;
+                    break;
+                }
+                Some(_) => {}
+            }
         }
     }
     false
@@ -789,7 +822,7 @@ fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
 /// (issue 1744). (rcl/rcr by a nonzero count under 9 or 17 bits rotate through CF; their
 /// iced rflags_modified stands.)
 fn count_may_be_zero(i: &Instruction) -> bool {
-    use iced_x86::{Mnemonic, OpKind, Register};
+    use iced_x86::{Mnemonic, Register};
     // A rep cmps/scas with ECX = 0 compares nothing and leaves the flags (Intel SDM vol. 2B
     // REP/REPE/REPNE; issue 1790).
     if (i.has_repe_prefix() || i.has_repne_prefix())
@@ -1029,9 +1062,7 @@ impl Predecoded {
 /// Whether a translated block or function starts at `pc` (the interpreter hands over there).
 /// A block without an entry has a row in the code map, but no translation to enter.
 pub fn translated_at(ctx: &Context, pc: u32) -> bool {
-    ctx.find_func(pc)
-        .is_some_and(|f| f as usize != dropped as FuncFn as usize)
-        || ctx.find_block(pc).is_some()
+    ctx.find_func(pc).is_some_and(|f| !is_dropped_row(f)) || ctx.find_block(pc).is_some()
 }
 
 // ---- Running.

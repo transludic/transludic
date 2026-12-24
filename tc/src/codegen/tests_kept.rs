@@ -30,7 +30,7 @@
 use std::collections::BTreeSet;
 
 use super::func;
-use super::kept::{self, Kept, Returns};
+use super::kept::{self, Kept};
 use crate::gather::{EntryPoint, Gather};
 use crate::{IP, Module, State, WindowsModule};
 
@@ -43,31 +43,8 @@ fn program(relocs: bool) -> State {
     program_with(relocs, &[])
 }
 
-/// D 401300: call B / inc eax / ret. Nothing loops, so a resume at 401305 can finish in the
-/// interpreter.
+/// D 401300: call B / inc eax / ret.
 const D: (u32, &[u8]) = (0x401300, &[0xe8, 0xfb, 0xfd, 0xff, 0xff, 0x40, 0xc3]);
-
-/// E: a loop around a call, whose return address has the loop's branch back two blocks on.
-///
-/// ```text
-/// E 401400  mov ecx, 3
-///   401405  call B
-///   40140a  inc eax / test eax, eax / jz 401413   ; return address
-///   40140f  dec ecx / jnz 401405
-///   401412  nop
-///   401413  ret
-/// ```
-const E: (u32, &[u8]) = (
-    0x401400,
-    &[
-        0xb9, 3, 0, 0, 0, // mov ecx, 3
-        0xe8, 0xf6, 0xfc, 0xff, 0xff, // call 401100
-        0x40, 0x85, 0xc0, 0x74, 0x04, // inc eax; test eax, eax; jz 401413
-        0x49, 0x75, 0xf3, // dec ecx; jnz 401405
-        0x90, // nop
-        0xc3, // ret
-    ],
-);
 
 /// The program with more functions (start, bytes), each exported.
 fn program_with(relocs: bool, more: &[(u32, &[u8])]) -> State {
@@ -143,10 +120,10 @@ fn program_with(relocs: bool, more: &[(u32, &[u8])]) -> State {
 }
 
 fn kept_of(state: &State, limit: Option<usize>) -> (func::Partition, Kept) {
-    kept_with(state, limit, Returns::All)
+    kept_with(state, limit, true)
 }
 
-fn kept_with(state: &State, limit: Option<usize>, returns: Returns) -> (func::Partition, Kept) {
+fn kept_with(state: &State, limit: Option<usize>, returns: bool) -> (func::Partition, Kept) {
     let part = func::partition_selected(
         &state.blocks,
         &state.jump_targets,
@@ -352,55 +329,26 @@ fn map_file() {
     k.write(dir.to_str().unwrap(), &part).unwrap();
     let text = std::fs::read_to_string(dir.join("kept.map")).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    // An `e`: no cycle of the function can be reached from the block.
     let want = "# theseus kept entries 1\n\
-                F 0x401000 9 4\nk 0x401000 st\nk 0x40100a r\nk 0x40102b te\nk 0x401030 te\n\
-                F 0x401100 1 1\nk 0x401100 soe\n\
-                F 0x401200 3 3\nk 0x401200 stwe\nk 0x401204 we\nk 0x401206 we\n";
+                F 0x401000 9 4\nk 0x401000 st\nk 0x40100a r\nk 0x40102b t\nk 0x401030 t\n\
+                F 0x401100 1 1\nk 0x401100 so\n\
+                F 0x401200 3 3\nk 0x401200 stw\nk 0x401204 w\nk 0x401206 w\n";
     assert_eq!(text, want);
     assert_eq!(kept::START | kept::TAKEN, 9);
 }
 
-/// Return addresses are entries by policy. A's one is inside its loop, so it stays wherever
-/// a loop counts; one in straight-line code is dropped then (D below).
+/// Without return addresses, a function keeps what has another reason: A the two blocks a
+/// value names, D its start.
 #[test]
-fn return_addresses_by_policy() {
+fn without_return_addresses() {
     let state = program_with(true, &[D]);
-    let lists = |r: Returns| {
-        let (_, k) = kept_with(&state, None, r);
-        (k.list(A).to_vec(), k.list(0x401300).to_vec(), k.stats)
-    };
-    let (a, d, s) = lists(Returns::All);
-    assert_eq!(a, [A, 0x40100a, 0x40102b, 0x401030]);
-    assert_eq!(d, [D.0, 0x401305]);
-    // A has a loop; C's blocks only lead to its unresolved jump; B and D are straight-line.
-    assert_eq!(s.loop_funcs, 1);
-    // (kept blocks, functions entered anywhere but their start). All: A, C and D are. With
-    // loops counting, D is entered at its start only. With none, A still is entered at the
-    // two blocks a value names.
-    assert_eq!(s.by_returns, [(10, 3), (9, 2), (9, 2), (8, 2)]);
-    // D's return address has `inc eax; ret` after it.
-    assert_eq!((s.tail_max, s.tail_total), (2, 2));
-    for r in [Returns::LoopFuncs, Returns::BeforeLoops] {
-        let (a, d, s2) = lists(r);
-        assert_eq!(a, [A, 0x40100a, 0x40102b, 0x401030], "{r:?}");
-        assert_eq!(d, [0x401300], "{r:?}");
-        assert_eq!(s2.by_returns, s.by_returns);
-    }
-    let (a, d, _) = lists(Returns::None);
-    assert_eq!(a, [A, 0x40102b, 0x401030]);
-    assert_eq!(d, [0x401300]);
-    // The dropped ones are named in the map, so a tool can tell them from blocks nothing
-    // enters.
-    let (part, k) = kept_with(&state, None, Returns::BeforeLoops);
+    let (_, k) = kept_with(&state, None, true);
+    assert_eq!(k.list(A), [A, 0x40100a, 0x40102b, 0x401030]);
+    assert_eq!(k.list(D.0), [D.0, 0x401305]);
+    let (part, k) = kept_with(&state, None, false);
+    assert_eq!(k.list(A), [A, 0x40102b, 0x401030]);
+    assert_eq!(k.list(D.0), [D.0]);
     assert!(!k.keeps(0x401305) && k.need(&part, 0x401305).is_err());
-    let dir = std::env::temp_dir().join(format!("tc-kept-map-d-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    k.write(dir.to_str().unwrap(), &part).unwrap();
-    let text = std::fs::read_to_string(dir.join("kept.map")).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    let want = "F 0x401300 2 1\nk 0x401300 ste\nd 0x401305 re\n";
-    assert!(text.contains(want), "{text}");
 }
 
 /// Reasons are found over all functions and then given to the function dispatch has for the
@@ -434,31 +382,6 @@ fn reasons_cross_chunks() {
         whole.why(0x401005) | whole.why(0x401020) | whole.why(0x401012),
         0
     );
-}
-
-/// "A cycle can be reached from it" looks at the whole function. Split in two, E has its call
-/// and the return address in the first chunk and the loop's branch back in the second: no
-/// chunk has a cycle of its own, and the return address still stays an entry.
-#[test]
-fn cycles_through_sibling_chunks() {
-    let state = program_with(true, &[E]);
-    let (part, k) = kept_with(&state, Some(3), Returns::BeforeLoops);
-    assert_eq!(part.split.get(&0x40140f), Some(&E.0), "E is split in two");
-    assert_eq!(part.owner[&0x40140a], E.0);
-    // Its start, the call (the second chunk branches back to it), the return address.
-    assert_eq!(k.list(E.0), [E.0, 0x401405, 0x40140a]);
-    assert_eq!(k.why(0x40140a), kept::RETURN);
-    // The second chunk: its start (the first falls into it) and the `ret` the first jumps to.
-    assert_eq!(k.list(0x40140f), [0x40140f, 0x401413]);
-    assert_eq!(
-        k.stats.loop_funcs, 2,
-        "A and E; a split function counts once"
-    );
-    // Whole, the same holds; with no return address kept it goes.
-    let (_, whole) = kept_with(&state, None, Returns::BeforeLoops);
-    assert_eq!(whole.list(E.0), [E.0, 0x40140a]);
-    let (_, none) = kept_with(&state, Some(3), Returns::None);
-    assert_eq!(none.list(E.0), [E.0, 0x401405]);
 }
 
 /// Code that names a block the lists leave out: the build stops with the address.

@@ -31,15 +31,9 @@
 //!
 //! Return addresses are most of the list, and an ordinary return never uses one: the caller
 //! is still running and goes on by itself. Only a frame that was unwound is entered there. So
-//! which of them are kept is a policy (`Returns`), and the target decides it:
-//! - the browser keeps all of them (`Returns::All`): unwinding is routine there (the bound on
-//!   nested calls, the page's ticker) and the interpreter is the slowest code it has;
-//! - x86-64 and ARM keep those a cycle of the function can be reached from
-//!   (`Returns::BeforeLoops`). After the others comes straight-line code to the function's
-//!   end, which the interpreter runs once per resumed frame. The function is taken whole
-//!   for this: a path may lead through its other chunks when it was split.
-//!
-//! The other reasons always hold. `LoopFuncs` and `None` are there to be counted.
+//! whether they are kept is up to the target (`returns`; the emitter's target table, jit
+//! calls.rs `resumes_at_returns`): yes while a call can be refused (the bound on nested calls,
+//! which an interrupt lowers), since every live frame is then unwound and resumed.
 //!
 //! The backend may add blocks of its own to a function's switch (where a guard of its own
 //! bails out and resumes). It may not leave one of these out, and it may not hand a function
@@ -68,24 +62,6 @@ const REASONS: [(u8, char); 6] = [
     (LOOP, 'l'),
 ];
 
-/// Which return addresses stay entries (see the module comment).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Returns {
-    All,
-    /// Those of functions whose blocks form a cycle.
-    LoopFuncs,
-    /// Those from which a cycle of the function can be reached.
-    BeforeLoops,
-    None,
-}
-
-const POLICIES: [Returns; 4] = [
-    Returns::All,
-    Returns::LoopFuncs,
-    Returns::BeforeLoops,
-    Returns::None,
-];
-
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
     pub funcs: usize,
@@ -104,47 +80,33 @@ pub struct Stats {
     pub whole_only: usize,
     /// Functions only their start enters.
     pub single: usize,
-    /// Functions whose blocks form a cycle (a split function counts once).
-    pub loop_funcs: usize,
-    /// Per `Returns` policy, in POLICIES' order: (kept blocks, functions entered anywhere
-    /// but their start).
-    pub by_returns: [(usize, usize); 4],
-    /// Return addresses no cycle can be reached from: how many instructions the longest path
-    /// from one to its function's end has, at most and in total. That is what the interpreter
-    /// runs of this function when such a frame is resumed and the address is no entry.
-    pub tail_max: usize,
-    pub tail_total: usize,
 }
 
 pub struct Kept {
     /// Kept block -> reasons.
     why: BTreeMap<u32, u8>,
-    /// Blocks with a reason that the policy drops: return addresses only.
-    dropped: BTreeMap<u32, u8>,
-    /// Blocks with a reason from which no cycle of their function can be reached.
-    ends: BTreeSet<u32>,
     /// Function entry -> its kept blocks, sorted; the start is always among them.
     lists: BTreeMap<u32, Vec<u32>>,
     pub stats: Stats,
 }
 
 impl Kept {
-    /// `taken`: State::taken. `resolved`: State::resolved_indirect. `stops`: whether the
-    /// function may go over to the interpreter at instruction `k` of a block.
+    /// `taken`: State::taken. `resolved`: State::resolved_indirect. `returns`: return
+    /// addresses are entries. `stops`: whether the function may go over to the interpreter at instruction `k` of a block.
     pub fn new(
         part: &Partition,
         blocks: &HashMap<u32, Block>,
         taken: &[u32],
         resolved: &HashMap<u32, u32>,
-        returns: Returns,
+        returns: bool,
         stops: &dyn Fn(&[crate::Instr], usize) -> bool,
     ) -> Kept {
         let mut why: BTreeMap<u32, u8> = BTreeMap::new();
         let mut whole_funcs = 0;
         // A function, whole: the chunks it was split into count as one.
         let group = |entry: u32| part.split.get(&entry).copied().unwrap_or(entry);
-        // Function -> its blocks -> (successors, instructions).
-        let mut graphs: BTreeMap<u32, BTreeMap<u32, (Vec<u32>, usize)>> = BTreeMap::new();
+        // Function -> its blocks -> successors.
+        let mut graphs: BTreeMap<u32, BTreeMap<u32, Vec<u32>>> = BTreeMap::new();
         // Functions, whole, with an instruction the interpreter runs.
         let mut stopping: BTreeSet<u32> = BTreeSet::new();
         for f in &part.funcs {
@@ -171,10 +133,10 @@ impl Kept {
                 if (0..ins.len()).any(|k| stops(ins, k)) {
                     stopping.insert(group(f.entry));
                 }
-                graph.insert(b, (succ, ins.len()));
+                graph.insert(b, succ);
                 let at = last.ip.to_addr();
                 match last.iced.flow_control() {
-                    FlowControl::Call | FlowControl::IndirectCall => {
+                    FlowControl::Call | FlowControl::IndirectCall if returns => {
                         *why.entry(last.next_ip().to_addr()).or_default() |= RETURN;
                     }
                     FlowControl::Interrupt if last.iced.mnemonic() == Mnemonic::Int => {
@@ -196,43 +158,6 @@ impl Kept {
                 }
             }
         }
-        // Blocks a cycle of their function can be reached from; functions that have one.
-        let mut before_loop: BTreeSet<u32> = BTreeSet::new();
-        let mut loop_funcs: BTreeSet<u32> = BTreeSet::new();
-        // For the other blocks: instructions on the longest path to the function's end.
-        let mut tails: BTreeMap<u32, usize> = BTreeMap::new();
-        for (&whole, graph) in &graphs {
-            // What is left when blocks without a successor left are taken away, again and
-            // again: the blocks a path from which never ends, that is, reaches a cycle. A branch
-            // into another chunk of the function is followed; one that leaves the function
-            // (a jump to another function, a return) ends the path.
-            let mut left: BTreeSet<u32> = graph.keys().copied().collect();
-            let mut tail: BTreeMap<u32, usize> = BTreeMap::new();
-            loop {
-                let dead: Vec<u32> = left
-                    .iter()
-                    .copied()
-                    .filter(|b| !graph[b].0.iter().any(|t| left.contains(t)))
-                    .collect();
-                if dead.is_empty() {
-                    break;
-                }
-                for b in dead {
-                    left.remove(&b);
-                    // Its successors went in earlier rounds.
-                    let (succ, n) = &graph[&b];
-                    let after = succ.iter().filter_map(|t| tail.get(t)).max();
-                    tail.insert(b, n + after.copied().unwrap_or(0));
-                }
-            }
-            if !left.is_empty() {
-                loop_funcs.insert(whole);
-            }
-            // In the function dispatch has for the block: that is the one a resume enters.
-            let own = |b: &u32| part.owner.get(b).is_some_and(|&o| group(o) == whole);
-            before_loop.extend(left.into_iter().filter(own));
-            tails.extend(tail.into_iter().filter(|(b, _)| own(b)));
-        }
         for &a in taken {
             *why.entry(a).or_default() |= TAKEN;
         }
@@ -244,41 +169,7 @@ impl Kept {
         }
         // Only blocks dispatch has a function for can be entered.
         why.retain(|a, _| part.owner.contains_key(a));
-        let under = |policy: Returns, a: u32, w: u8| {
-            w != RETURN
-                || match policy {
-                    Returns::All => true,
-                    Returns::LoopFuncs => loop_funcs.contains(&group(part.owner[&a])),
-                    Returns::BeforeLoops => before_loop.contains(&a),
-                    Returns::None => false,
-                }
-        };
-        let by_returns = POLICIES.map(|p| {
-            let kept = why.iter().filter(|&(&a, &w)| under(p, a, w));
-            let entered: BTreeSet<u32> = kept
-                .clone()
-                .filter(|&(_, &w)| w & START == 0)
-                .map(|(a, _)| part.owner[a])
-                .collect();
-            (kept.count(), entered.len())
-        });
-        let (why, dropped) = why.into_iter().partition(|&(a, w)| under(returns, a, w));
-        let mut k = Self::finish(part, why, whole_funcs);
-        k.dropped = dropped;
-        k.stats.loop_funcs = loop_funcs.len();
-        k.stats.by_returns = by_returns;
-        let reasoned = k.why.iter().chain(&k.dropped);
-        let ends = reasoned.filter(|&(a, _)| !before_loop.contains(a));
-        let ends: Vec<(u32, u8)> = ends.map(|(&a, &w)| (a, w)).collect();
-        for (a, w) in ends {
-            k.ends.insert(a);
-            if w == RETURN {
-                let n = tails.get(&a).copied().unwrap_or(0);
-                k.stats.tail_max = k.stats.tail_max.max(n);
-                k.stats.tail_total += n;
-            }
-        }
-        k
+        Self::finish(part, why, whole_funcs)
     }
 
     /// Every block stays enterable: for modules whose code addresses can't be told from
@@ -286,10 +177,7 @@ impl Kept {
     /// dropped pc in.
     pub fn every(part: &Partition) -> Kept {
         let why = part.owner.keys().map(|&a| (a, WHOLE)).collect();
-        let mut k = Self::finish(part, why, part.funcs.len());
-        let entered = k.lists.values().filter(|l| l.len() > 1).count();
-        k.stats.by_returns = [(k.stats.kept, entered); 4];
-        k
+        Self::finish(part, why, part.funcs.len())
     }
 
     fn finish(part: &Partition, mut why: BTreeMap<u32, u8>, whole_funcs: usize) -> Kept {
@@ -317,15 +205,8 @@ impl Kept {
             whole_funcs,
             whole_only: why.values().filter(|&&w| w == WHOLE).count(),
             single: lists.values().filter(|l| l.len() == 1).count(),
-            ..Default::default()
         };
-        Kept {
-            why,
-            dropped: BTreeMap::new(),
-            ends: BTreeSet::new(),
-            lists,
-            stats,
-        }
+        Kept { why, lists, stats }
     }
 
     /// The kept blocks of the function that starts at `entry`, sorted.
@@ -396,36 +277,12 @@ impl Kept {
             s.whole_only,
             s.single
         );
-        let [all, funcs, before, none] = s.by_returns;
-        log::info!(
-            "kept entries by which return addresses stay (blocks kept, functions entered \
-             anywhere but their start): all {} {}; those of the {} functions with a cycle {} {}; \
-             those a cycle can be reached from {} {}; none {} {}",
-            all.0,
-            all.1,
-            s.loop_funcs,
-            funcs.0,
-            funcs.1,
-            before.0,
-            before.1,
-            none.0,
-            none.1
-        );
-        log::info!(
-            "kept entries: the {} return addresses no cycle can be reached from have at most {} \
-             instructions to their function's end, {} in all",
-            all.0 - before.0,
-            s.tail_max,
-            s.tail_total
-        );
     }
 
     /// `<out>/kept.map`: `F <entry> <blocks owned> <kept>` per function, then `k <pc>
     /// <reasons>` per kept block (s start, r return address, o entered from another function,
     /// t address taken, w its function has an unresolved indirect jump, l loop head the
-    /// interpreter leaves at), for tools that work on the generated code; and `d <pc> r` per return address the policy dropped. An `e`
-    /// after the reasons: no cycle of the function can be reached from the block (what
-    /// `Returns::BeforeLoops` drops when `r` is the only reason), whatever the policy was.
+    /// interpreter leaves at), for tools that work on the generated code.
     pub fn write(&self, outdir: &str, part: &Partition) -> anyhow::Result<()> {
         use std::fmt::Write;
         let mut owned: BTreeMap<u32, usize> = BTreeMap::new();
@@ -444,13 +301,7 @@ impl Kept {
                     .filter(|(bit, _)| w & bit != 0)
                     .map(|&(_, c)| c)
                     .collect();
-                let e = if self.ends.contains(a) { "e" } else { "" };
-                let _ = writeln!(out, "k {a:#x} {r}{e}");
-            }
-            let own = self.dropped.keys().filter(|a| part.owner.get(a) == Some(f));
-            for a in own {
-                let e = if self.ends.contains(a) { "e" } else { "" };
-                let _ = writeln!(out, "d {a:#x} r{e}");
+                let _ = writeln!(out, "k {a:#x} {r}");
             }
         }
         crate::write_if_changed(&format!("{outdir}/kept.map"), out.as_bytes())?;
@@ -460,7 +311,7 @@ impl Kept {
 
 /// The targets of the back edges of a depth-first walk from `entry`, then from each block the
 /// walk hasn't reached: every cycle has one.
-fn loop_heads(entry: u32, graph: &BTreeMap<u32, (Vec<u32>, usize)>) -> Vec<u32> {
+fn loop_heads(entry: u32, graph: &BTreeMap<u32, Vec<u32>>) -> Vec<u32> {
     let mut heads = BTreeSet::new();
     // On the walk's path (true), or done with (false).
     let mut seen: HashMap<u32, bool> = HashMap::new();
@@ -471,7 +322,7 @@ fn loop_heads(entry: u32, graph: &BTreeMap<u32, (Vec<u32>, usize)>) -> Vec<u32> 
         seen.insert(root, true);
         let mut path = vec![(root, 0)];
         while let Some((b, k)) = path.last_mut() {
-            let Some(&t) = graph.get(b).and_then(|(succ, _)| succ.get(*k)) else {
+            let Some(&t) = graph.get(b).and_then(|succ| succ.get(*k)) else {
                 seen.insert(*b, false);
                 path.pop();
                 continue;

@@ -7,7 +7,7 @@
 //! each has a `Row`: the convention, the order of the arguments, and how the kind and pc travel.
 //! Everything else that emits calls asks the row for text and never tests the target.
 //!
-//! - x86-64: `x86_regcallcc` has fifteen integer registers each way. With
+//! - x86-64: `x86_regcallcc` has eleven integer registers each way, all of them used here. With
 //!   "no_callee_saved_registers" the callee owes its caller nothing, so the state pointer and the
 //!   memory base are handed back as results in the registers they came in.
 //! - ARM64: `preserve_nonecc` likewise saves nothing, but returns eight integers at most: a ninth
@@ -49,7 +49,8 @@ pub struct Row {
     pub features: &'static str,
     pub abi: Option<&'static str>,
     /// A frame can be unwound to a return address and entered there later, so every return
-    /// address is an entry (tc codegen/kept.rs). Goes with the depth check, except on wasm.
+    /// address is an entry (tc codegen/kept.rs `returns`, which is on for every target until
+    /// step 2 writes a module per target). Goes with the depth check, except on wasm.
     pub resumes_at_returns: bool,
 }
 

@@ -8,16 +8,21 @@
 //!   stores flags when it returns.
 //! - **The scan.** After a call through a pointer or into Windows the flags are undefined: no
 //!   compiler's code reads them there. A program that does fails its build with the address,
-//!   and doesn't run on a flag nobody set.
+//!   and doesn't run on a flag nobody set. So does one that reads the flags of a function that
+//!   stayed in Rust mode, which returns none.
+//!
+//! The facts take what they can't follow (a jump to an unknown address, another chunk of a
+//! split function) as a read. That is right for a mark, which costs a store, and wrong for
+//! refusing a program, so the scan goes by the instructions that read flags (`Reads`).
 //!
 //! Not for DOS programs, whose code is often written by hand: they keep every flag.
 
-use super::func::{self, Partition};
+use super::func::{self, CallTarget, Partition};
 use super::tcir::Ir;
-use super::tcir_facts::facts::{self, Facts, SiteKind};
+use super::tcir_facts::facts::{self, Facts};
 use super::tcir_facts::{RULE, Told};
-use crate::Block;
-use iced_x86::Mnemonic;
+use crate::{Block, Instr};
+use iced_x86::{FlowControl, Mnemonic, RflagsBits};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The lowered functions that store the flags word at their returns, or what the scan found.
@@ -36,18 +41,24 @@ pub(super) fn marks(
         ..RULE.1
     };
     let facts = told.analyze(ir, options, RULE.2).0;
-    let (mut marks, read) = returned(&facts);
-    if !read.is_empty() {
-        return Err(read.join("\n"));
+    let lowered = |pc: &u32| facts.funcs.contains_key(pc);
+    let reads = Reads::new(part, blocks);
+    let undefined = reads.undefined(&lowered);
+    if !undefined.is_empty() {
+        return Err(undefined.join("\n"));
     }
+    let mut marks = returned(&facts);
+    // What the facts' needs don't follow: a chunk of a split function that ends in a jump to
+    // another function.
+    let read = part.funcs.iter().map(|f| f.entry);
+    marks.extend(read.filter(|&pc| reads.after(pc) != 0 && lowered(&pc)));
     let direction = direction_writers(part, blocks);
-    marks.extend(direction.iter().filter(|pc| facts.funcs.contains_key(pc)));
+    marks.extend(direction.iter().filter(|pc| lowered(pc)));
     Ok(marks)
 }
 
-/// The functions whose arithmetic flags a direct caller reads, and the flags read where
-/// nothing defines them.
-fn returned(facts: &Facts) -> (BTreeSet<u32>, Vec<String>) {
+/// The functions whose arithmetic flags a direct caller reads, or may.
+fn returned(facts: &Facts) -> BTreeSet<u32> {
     // Code outside the regions reads nothing: Rust mode's functions drop the flags at every
     // call, and other images' code comes in through a pointer.
     let callers = facts::Callers {
@@ -56,71 +67,219 @@ fn returned(facts: &Facts) -> (BTreeSet<u32>, Vec<String>) {
         indirect: 0,
     };
     let need = facts::return_flags(facts, &callers).need;
-    let reads = read_by_callers(facts);
-    let needs = |pc: &u32| reads.get(pc).copied().unwrap_or(0);
-    let mut undefined = Vec::new();
-    for (pc, f) in &facts.funcs {
-        for s in &f.sites {
-            let open = s.target.is_none() || s.outside.is_some();
-            if !open {
-                continue;
-            }
-            // A way out that says nothing (`after[1]`) isn't a read. A call with no
-            // continuation never comes back.
-            let (bits, what) = match s.kind {
-                SiteKind::Call if s.cont.is_some() => {
-                    let bits = s.after[0] | s.after[2] & needs(pc);
-                    (bits & facts::ARITH, "call")
-                }
-                SiteKind::Call => (0, ""),
-                SiteKind::Jump => (needs(pc), "jump"),
-            };
-            if bits != 0 {
-                undefined.push(format!(
-                    "function {pc:#x}: the flags {bits:#x} are read after the {what} through a \
-                     pointer or into Windows at {:#x}, where they are undefined",
-                    s.at
-                ));
-            }
-        }
-    }
     let marked = need.iter().filter(|(_, n)| n.0 & facts::ARITH != 0);
-    (marked.map(|(&pc, _)| pc).collect(), undefined)
+    marked.map(|(&pc, _)| pc).collect()
 }
 
-/// Function -> the arithmetic flags some direct caller's code reads after it. The marks also
-/// take what isn't followed (a chunk of a split function, a `ret` that goes elsewhere) as
-/// read; that is no reason to refuse a program.
-fn read_by_callers(facts: &Facts) -> BTreeMap<u32, u32> {
-    let mut reads = BTreeMap::new();
-    loop {
-        let mut changed = false;
-        let mut add = |t: u32, bits: u32| {
-            let r: &mut u32 = reads.entry(t).or_default();
-            changed |= bits & !*r != 0;
-            *r |= bits;
-            *r
+/// The arithmetic flags, as iced names them (tc has no AF).
+const ARITH: u32 =
+    RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+
+/// What the code from some point on does with the flags it finds there.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Fate {
+    /// Read by an instruction, in the function or in what it calls.
+    read: u32,
+    /// Still there at a return of the function.
+    pass: u32,
+}
+
+/// Where a call goes.
+enum Callee {
+    Code(u32),
+    /// Through a pointer, or into Windows.
+    Open,
+}
+
+/// Who reads which flags: from the x86 instructions, over the whole module.
+struct Reads<'a> {
+    part: &'a Partition,
+    blocks: &'a HashMap<u32, Block>,
+    /// What a block does with the flags it is entered with.
+    entry: HashMap<u32, Fate>,
+    /// Function (a split one whole) -> the flags its direct callers read when it returns.
+    after: BTreeMap<u32, u32>,
+}
+
+impl<'a> Reads<'a> {
+    fn new(part: &'a Partition, blocks: &'a HashMap<u32, Block>) -> Reads<'a> {
+        let mut r = Reads {
+            part,
+            blocks,
+            entry: HashMap::new(),
+            after: BTreeMap::new(),
         };
-        for (&pc, f) in &facts.funcs {
-            let own = add(pc, 0);
-            for s in f.sites.iter().filter(|s| s.outside.is_none()) {
-                let bits = match s.kind {
-                    SiteKind::Call => s.after[0] | s.after[2] & own,
-                    SiteKind::Jump => own,
+        // Both only grow.
+        loop {
+            let mut changed = false;
+            for (&b, block) in blocks {
+                let Some(code) = func::instrs(block) else {
+                    continue;
                 };
-                if let Some(t) = s.target.and_then(|t| facts.func_of(t)) {
-                    add(t, bits & facts::ARITH);
+                let fate = r.walk(code, &mut |_, _, _| {});
+                changed |= r.entry.insert(b, fate).unwrap_or_default() != fate;
+            }
+            if !changed {
+                break;
+            }
+        }
+        loop {
+            let mut more: Vec<(u32, u32)> = Vec::new();
+            for f in &part.funcs {
+                let own = r.after(f.entry);
+                for code in f.blocks.iter().filter_map(|b| r.code(*b)) {
+                    r.walk(code, &mut |_, callee, then| {
+                        if let Callee::Code(t) = callee {
+                            more.push((t, then.read | then.pass & own));
+                        }
+                    });
+                    // A jump into another function: that one returns for this.
+                    more.extend(r.successors(code).into_iter().map(|t| (t, own)));
+                }
+            }
+            let mut changed = false;
+            for (t, bits) in more {
+                if let Some(f) = r.function(t) {
+                    let have = r.after.entry(f).or_default();
+                    changed |= bits & !*have != 0;
+                    *have |= bits;
+                }
+            }
+            if !changed {
+                return r;
+            }
+        }
+    }
+
+    fn code(&self, b: u32) -> Option<&'a [Instr]> {
+        self.blocks.get(&b).and_then(func::instrs)
+    }
+
+    /// The function block `pc` belongs to for dispatch; a split one's chunks count as one.
+    fn function(&self, pc: u32) -> Option<u32> {
+        let owner = *self.part.owner.get(&pc)?;
+        Some(self.part.split.get(&owner).copied().unwrap_or(owner))
+    }
+
+    /// The flags direct callers read when the function (or its chunk) at `entry` returns.
+    fn after(&self, entry: u32) -> u32 {
+        let f = self.part.split.get(&entry).copied().unwrap_or(entry);
+        self.after.get(&f).copied().unwrap_or(0)
+    }
+
+    fn successors(&self, code: &[Instr]) -> Vec<u32> {
+        match code.is_empty() {
+            true => Vec::new(),
+            false => func::edges(code, &self.part.jump_targets).0,
+        }
+    }
+
+    fn callee(&self, call: &Instr) -> Callee {
+        if call.hint.is_some() {
+            return Callee::Open;
+        }
+        match func::near_target(&call.iced).map(|t| func::resolve_call(self.blocks, t)) {
+            Some(CallTarget::Code(t)) => Callee::Code(t),
+            Some(CallTarget::Builtin(_)) | None => Callee::Open,
+        }
+    }
+
+    /// A block backward: what it does with the flags it is entered with. `call` gets each call
+    /// in it, with what follows that.
+    fn walk(&self, code: &[Instr], call: &mut dyn FnMut(&Instr, Callee, Fate)) -> Fate {
+        let of = |b: u32| self.entry.get(&b).copied().unwrap_or_default();
+        let mut now = Fate::default();
+        for t in self.successors(code) {
+            now.read |= of(t).read;
+            now.pass |= of(t).pass;
+        }
+        for i in code.iter().rev() {
+            match i.iced.flow_control() {
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    let callee = self.callee(i);
+                    let first = match callee {
+                        Callee::Code(t) => of(t),
+                        Callee::Open => Fate::default(),
+                    };
+                    call(i, callee, now);
+                    now = Fate {
+                        read: first.read | first.pass & now.read,
+                        pass: first.pass & now.pass,
+                    };
+                    continue;
+                }
+                FlowControl::Return => now.pass = ARITH,
+                FlowControl::Interrupt => now = Fate::default(),
+                _ => {}
+            }
+            // `pushfd` stores the word for whoever reads it: a test for `cpuid` wants none of
+            // these bits, and one that saves and restores the flags doesn't either.
+            let read = match i.iced.mnemonic() {
+                Mnemonic::Pushf | Mnemonic::Pushfd => 0,
+                _ => i.iced.rflags_read() & ARITH,
+            };
+            let written = i.iced.rflags_modified();
+            now.read = read | now.read & !written;
+            now.pass &= !written;
+        }
+        now
+    }
+
+    /// The flags read where nothing defines them, in the functions `lowered` holds.
+    fn undefined(&self, lowered: &dyn Fn(&u32) -> bool) -> Vec<String> {
+        let mut found = BTreeSet::new();
+        for f in self.part.funcs.iter().filter(|f| lowered(&f.entry)) {
+            let own = self.after(f.entry);
+            let mut report = |i: &Instr, bits: u32, what: &str| {
+                if bits != 0 {
+                    found.insert(format!(
+                        "function {:#x}: {} read after the {what} at {:#x}, where nothing \
+                         defines them",
+                        f.entry,
+                        names(bits),
+                        i.ip.to_addr()
+                    ));
+                }
+            };
+            for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
+                self.walk(code, &mut |i, callee, then| {
+                    let bits = then.read | then.pass & own;
+                    match callee {
+                        Callee::Open => report(i, bits, "call through a pointer or into Windows"),
+                        Callee::Code(t) => {
+                            // Without an owner it is no code tc has: garbage, or a call that
+                            // the interpreter takes.
+                            let owner = self.part.owner.get(&t);
+                            if owner.is_some_and(|o| !lowered(o)) {
+                                let what = format!("call of {t:#x}, which IR mode didn't lower,");
+                                report(i, bits, &what);
+                            }
+                        }
+                    }
+                });
+                if let Some(i) = code.last()
+                    && i.iced.flow_control() == FlowControl::IndirectBranch
+                    && self.successors(code).is_empty()
+                {
+                    report(i, own, "jump through a pointer or into Windows");
                 }
             }
         }
-        for &(a, b) in &facts.shared {
-            let bits = add(b, 0);
-            add(a, bits);
-        }
-        if !changed {
-            return reads;
-        }
+        found.into_iter().collect()
     }
+}
+
+/// "the flags CF ZF are".
+fn names(bits: u32) -> String {
+    let all = [
+        (RflagsBits::CF, "CF"),
+        (RflagsBits::PF, "PF"),
+        (RflagsBits::ZF, "ZF"),
+        (RflagsBits::SF, "SF"),
+        (RflagsBits::OF, "OF"),
+    ];
+    let set = all.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n);
+    format!("the flags {} are", set.collect::<Vec<_>>().join(" "))
 }
 
 /// The functions with an instruction that writes the direction flag.

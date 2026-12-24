@@ -54,3 +54,26 @@ fn a_single_cmps_writes_them() {
     // cmpsb; jz +0
     assert!(exit_ok(&at(&[0xa6, 0x74, 0x00]), PC));
 }
+
+/// Direct jumps are followed: at the head of `dec ecx; jnz head; ...` CF is live only if what
+/// comes after the loop reads it.
+#[test]
+fn a_short_loops_head_is_judged_by_what_follows() {
+    // dec ecx; jnz head; ret
+    assert!(exit_ok(&at(&[0x49, 0x75, 0xfd, 0xc3]), PC));
+    // dec ecx; jnz head; jc +0; ret
+    assert!(!exit_ok(&at(&[0x49, 0x75, 0xfd, 0x72, 0x00, 0xc3]), PC));
+    // The taken side reads it: dec ecx; jnz +1; ret; adc eax, 0; ret
+    assert!(!exit_ok(
+        &at(&[0x49, 0x75, 0x01, 0xc3, 0x83, 0xd0, 0x00, 0xc3]),
+        PC
+    ));
+    // One block reached with CF written and without. dec ecx; jz a; clc; a: jc +0; ret
+    assert!(!exit_ok(
+        &at(&[0x49, 0x74, 0x01, 0xf8, 0x72, 0x00, 0xc3]),
+        PC
+    ));
+    // A loop without an end reads nothing; a jump to an unknown address may.
+    assert!(exit_ok(&at(&[0xeb, 0xfe]), PC));
+    assert!(!exit_ok(&at(&[0x49, 0xff, 0xe0]), PC));
+}

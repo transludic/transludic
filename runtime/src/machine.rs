@@ -386,8 +386,9 @@ impl Context {
                 .wrapping_add(5)
                 .wrapping_add(self.memory.read::<u32>(pc.wrapping_add(1)));
             match self.find_func(to) {
-                Some(g) => (f, pc) = (g, to),
-                None => break,
+                // A jump to a block without an entry stays in its function's translation.
+                Some(g) if !crate::interp::is_dropped_row(g) => (f, pc) = (g, to),
+                _ => break,
             }
         }
         (f, pc)
@@ -481,8 +482,27 @@ impl Context {
     #[inline(never)]
     fn run_builtin(&mut self, b: ContFn) -> u32 {
         if self.depth >= crate::interrupt::max_depth() {
-            crate::interrupt::serve(self);
+            return self.run_builtin_at_bound(b);
         }
+        self.run_builtin_now(b)
+    }
+
+    /// `run_builtin` where a translated function would go back to the trampoline.
+    #[cold]
+    #[inline(never)]
+    fn run_builtin_at_bound(&mut self, b: ContFn) -> u32 {
+        crate::interrupt::serve(self);
+        let ret = self.run_builtin_now(b);
+        // The handler may want the next one when the call it came before is over
+        // (interrupt::request_after_return), as Context::enter_func does it.
+        if crate::interrupt::take_after_return() {
+            crate::interrupt::request();
+        }
+        ret
+    }
+
+    #[inline(always)]
+    fn run_builtin_now(&mut self, b: ContFn) -> u32 {
         #[cfg(feature = "x64")]
         if self.cpu.long_mode {
             let ret = self.pop64() as u32;

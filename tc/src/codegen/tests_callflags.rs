@@ -7,9 +7,16 @@ use super::{CodeGen, callflags};
 use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+type Code<'a> = &'a [(u32, &'a [(u32, &'a [u8])])];
+
 /// `marks` of functions given as their entry and blocks; every function's address is in the
 /// image, so each may be called through a pointer.
-fn marks(code: &[(u32, &[(u32, &[u8])])]) -> Result<BTreeSet<u32>, String> {
+fn marks(code: Code) -> Result<BTreeSet<u32>, String> {
+    marks_of(code, &[], &[])
+}
+
+/// `split`: chunk -> the function it was split from. `rust`: functions IR mode left alone.
+fn marks_of(code: Code, split: &[(u32, u32)], rust: &[u32]) -> Result<BTreeSet<u32>, String> {
     let state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
@@ -47,11 +54,11 @@ fn marks(code: &[(u32, &[(u32, &[u8])])]) -> Result<BTreeSet<u32>, String> {
         emitted_blocks: blocks.len(),
         funcs,
         owner,
-        split: HashMap::new(),
+        split: split.iter().copied().collect(),
     };
     let cg = CodeGen::new(&state, false, false, false);
     let mut ir = Ir::default();
-    for f in &part.funcs {
+    for f in part.funcs.iter().filter(|f| !rust.contains(&f.entry)) {
         let r = cg.try_ir(f, &part, &blocks);
         ir.regions
             .push(r.unwrap_or_else(|e| panic!("{:x} not lowered: {e:?}", f.entry)));
@@ -149,4 +156,107 @@ fn flags_after_a_call_through_a_pointer_fail_the_build() {
         (PASSER + 8, &[0xc3]),
     ];
     assert_eq!(with_reader(ADD, sets).unwrap(), [ADD].into());
+}
+
+/// A jump to who knows where isn't a read of the flags: a virtual call and then a virtual
+/// call in tail position, whose stack depth the first one leaves unknown.
+#[test]
+fn a_jump_through_a_pointer_reads_nothing() {
+    // push esi; call eax; pop esi; jmp edx.
+    let calls: &[(u32, &[u8])] = &[
+        (PASSER, &[0x56, 0xff, 0xd0]),
+        (PASSER + 3, &[0x5e, 0xff, 0xe2]),
+    ];
+    assert_eq!(with_reader(ADD, calls).unwrap(), [ADD].into());
+    // call PASSER; pop esi; jmp edx, and PASSER: call eax; ret.
+    const OUTER: u32 = 0x1080;
+    let direct: &[(u32, &[u8])] = &[
+        (OUTER, &[0x56, 0xe8, 0xba, 0xff, 0xff, 0xff]),
+        (OUTER + 6, &[0x5e, 0xff, 0xe2]),
+    ];
+    let open: &[(u32, &[u8])] = &[(PASSER, &[0xff, 0xd0]), (PASSER + 2, &[0xc3])];
+    marks(&[(OUTER, direct), (PASSER, open)]).unwrap();
+    // push eax; ret after the call: a return to elsewhere, which marks and doesn't refuse.
+    let pushed: &[(u32, &[u8])] = &[(PASSER, &[0xff, 0xd0]), (PASSER + 2, &[0x50, 0xc3])];
+    assert_eq!(with_reader(ADD, pushed).unwrap(), [ADD, PASSER].into());
+    // call eax; pushfd; pop eax; ret: the start of a test for `cpuid`.
+    let word: &[(u32, &[u8])] = &[(PASSER, &[0xff, 0xd0]), (PASSER + 2, &[0x9c, 0x58, 0xc3])];
+    assert_eq!(with_reader(ADD, word).unwrap(), [ADD].into());
+}
+
+/// Chunks of a split function are one function: what the next chunk reads counts, and nothing
+/// else about the jump there does.
+#[test]
+fn the_scan_follows_chunks() {
+    const NEXT: u32 = PASSER + 0x10;
+    // jmp NEXT after `call eax`; or the call's return address is where the next chunk starts.
+    let jumps: &[(u32, &[u8])] = &[(PASSER, &[0xff, 0xd0]), (PASSER + 2, &[0xeb, 0x0c])];
+    let falls: &[(u32, &[u8])] = &[(NEXT - 2, &[0xff, 0xd0])];
+    for (first, chunk) in [(PASSER, jumps), (NEXT - 2, falls)] {
+        let with = |next: &[(u32, &[u8])]| {
+            marks_of(&[(first, chunk), (NEXT, next)], &[(NEXT, first)], &[])
+        };
+        // cmp eax, 1; jc; ret; ret, then the same without the cmp.
+        let ret = (NEXT + 0x20, &[0xc3u8][..]);
+        with(&[
+            (NEXT, &[0x83, 0xf8, 0x01, 0x72, 0x1b]),
+            (NEXT + 5, &[0xc3]),
+            ret,
+        ])
+        .unwrap();
+        let e = with(&[(NEXT, &[0x72, 0x1e]), (NEXT + 2, &[0xc3]), ret]).unwrap_err();
+        let at = chunk[0].0;
+        assert!(
+            e.contains(&format!(
+                "CF are read after the call through a pointer or into Windows at {at:#x},"
+            )),
+            "{e}"
+        );
+    }
+}
+
+/// READER reads what a split function returns with, whose second chunk jumps to ADD.
+#[test]
+fn a_need_goes_through_a_split_function() {
+    const NEXT: u32 = PASSER + 0x10;
+    let call = reader(PASSER);
+    let m = marks_of(
+        &[
+            (ADD, ADD_CODE),
+            (
+                READER,
+                &[
+                    (READER, &call),
+                    (READER + 5, &[0x72, 0x01]),
+                    (READER + 7, &[0xc3]),
+                    (READER + 8, &[0xc3]),
+                ],
+            ),
+            (PASSER, &[(PASSER, &[0xeb, 0x0e])]),
+            (NEXT, &[(NEXT, &[0xe9, 0xab, 0xff, 0xff, 0xff])]),
+        ],
+        &[(NEXT, PASSER)],
+        &[],
+    );
+    assert_eq!(m.unwrap(), [ADD, PASSER, NEXT].into());
+}
+
+/// A function in Rust mode returns no flags: a lowered caller that reads them fails the build.
+#[test]
+fn flags_of_a_function_that_was_not_lowered() {
+    let call = reader(ADD);
+    // jc; ret; ret, and mov eax, ecx; ret.
+    let reads: &[(u32, &[u8])] = &[
+        (READER, &call),
+        (READER + 5, &[0x72, 0x01]),
+        (READER + 7, &[0xc3]),
+        (READER + 8, &[0xc3]),
+    ];
+    let ignores: &[(u32, &[u8])] = &[(READER, &call), (READER + 5, &[0x89, 0xc8, 0xc3])];
+    let e = marks_of(&[(ADD, ADD_CODE), (READER, reads)], &[], &[ADD]).unwrap_err();
+    assert!(
+        e.contains("call of 0x1000, which IR mode didn't lower, at 0x1020,"),
+        "{e}"
+    );
+    marks_of(&[(ADD, ADD_CODE), (READER, ignores)], &[], &[ADD]).unwrap();
 }

@@ -58,7 +58,8 @@ const fn uses(name: &'static str, reads: Words, writes: Words) -> Row {
     }
 }
 
-/// It works on its arguments, or on memory alone.
+/// It works on its arguments, or on memory alone: no word of the state, but it may well do
+/// something (a report, a wait, a store), so its call stays.
 const fn pure(name: &'static str) -> Row {
     uses(name, 0, 0)
 }
