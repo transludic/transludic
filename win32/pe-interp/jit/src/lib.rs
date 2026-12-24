@@ -183,6 +183,8 @@ mod tests_tcexec_x87wrap;
 #[cfg(test)]
 mod tests_tcfn_farjmp;
 #[cfg(test)]
+mod tests_tcfn_femms;
+#[cfg(test)]
 mod tests_tcfn_iretd;
 #[cfg(test)]
 mod tests_tcfn_overlap;

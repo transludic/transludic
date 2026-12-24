@@ -5527,8 +5527,10 @@ impl Fe<'_> {
             // (the spin check, ir::Op::Spin, is the loop head's).
             Nop | Pause | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
             // tc: no-ops in the model (runtime interp_isa.rs; MMX state is kept apart from the
-            // x87's, so emms has nothing to do); mfence a fence where Rust mode emits one.
-            Sfence | Lfence | Emms => {}
+            // x87's, so emms has nothing to do, nor has 3DNow!'s femms, which is emms but for
+            // leaving the registers' contents undefined); mfence a fence where Rust mode emits
+            // one.
+            Sfence | Lfence | Emms | Femms => {}
             Mfence => {
                 if self.f.atomics {
                     // A load after the fence reads memory, not a store from before it: another
@@ -6188,7 +6190,7 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 /// backend has no libm. rdtsc, f2xm1 .. fyl2xp1, rcp/rsqrt: runtime externs (`tcir_*`).
 /// pushfd/popfd and the single min/max: lowered for tc first, the JIT's regions unchanged.
 /// fnstenv .. frstor: tc's helper call (`tcir_fpu_image`). The segment register moves: tc's
-/// state words (`TC_SREGS`). The fences, emms, bt .. btc, bsf/bsr/tzcnt, haddps/hsubps,
+/// state words (`TC_SREGS`). The fences, emms, femms, bt .. btc, bsf/bsr/tzcnt, haddps/hsubps,
 /// movntq, the XMM packssdw and the rounding conversions (`Op::F32ToI32Near`): tc only.
 pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
@@ -6281,6 +6283,7 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Lfence
                 | Mnemonic::Mfence
                 | Mnemonic::Emms
+                | Mnemonic::Femms
                 | Mnemonic::Bt
                 | Mnemonic::Bts
                 | Mnemonic::Btr
@@ -6490,6 +6493,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Lfence
             | Mfence
             | Emms
+            | Femms
             | Bt
             | Bts
             | Btr

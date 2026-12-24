@@ -2294,7 +2294,8 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
             let v = mget(ctx, i, 1);
             mset(ctx, i, 0, v);
         }
-        Emms => {}
+        // femms (0f 0e, AMD 3DNow!): emms, but for leaving the registers' contents undefined.
+        Emms | Femms => {}
         Pshufw => {
             let v = pshufw(mget(ctx, i, 1), i.immediate8());
             mset(ctx, i, 0, v);

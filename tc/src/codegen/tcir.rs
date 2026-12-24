@@ -273,6 +273,7 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Fdivp
             | Fdivr
             | Fdivrp
+            | Femms
             | Ffree
             | Fiadd
             | Ficom

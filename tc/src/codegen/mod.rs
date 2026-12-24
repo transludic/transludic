@@ -66,6 +66,8 @@ mod tests_tcir;
 #[cfg(test)]
 mod tests_tcir_cache;
 #[cfg(test)]
+mod tests_tcir_femms;
+#[cfg(test)]
 mod tests_tcir_overlap;
 #[cfg(test)]
 mod tests_tcir_tables;
