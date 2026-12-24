@@ -38,7 +38,7 @@ const V128: u8 = 0x7b;
 /// are (parameter types, groups of (count, type) locals), each with a type of its own after
 /// the type of the one imported function; "linking" stands for the custom sections llc adds.
 fn object(funcs: &[(&[u8], &[(u32, u8)])]) -> Vec<u8> {
-    let mut types = vec![cat(&[&[0x60], &vec(&[vec![I32]; 5]), &vec(&[])])];
+    let mut types = vec![cat(&[&[0x60], &vec(&vec![vec![I32]; 5]), &vec(&[])])];
     let mut bodies = Vec::new();
     for (params, locals) in funcs {
         let params: Vec<Vec<u8>> = params.iter().map(|&t| vec![t]).collect();
