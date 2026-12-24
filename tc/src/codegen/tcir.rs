@@ -631,6 +631,8 @@ pub(super) fn tc_supported(m: Mnemonic) -> bool {
             | Cvtpi2pd
             | Cvtpd2pi
             | Cvttpd2pi
+            // jit tests_tcfn_bswap.
+            | Bswap
     )
 }
 

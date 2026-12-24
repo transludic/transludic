@@ -5028,6 +5028,22 @@ impl Fe<'_> {
                 let r = self.binc(Bin::Xor, a, mask_of(size));
                 self.write(i, 0, size, addr, r);
             }
+            // bswap r32 (0f c8+rd; Intel SDM vol. 2A BSWAP): the register's four bytes in the
+            // reverse order, no flag changed. Shifts and masks, which the compiler makes one
+            // byte swap of (tests_tcfn_bswap). tc only (jit_supported).
+            Bswap => {
+                let x = self.reg32(i.op0_register());
+                let top = self.binc(Bin::Shl, x, 24);
+                let up = self.binc(Bin::Shl, x, 8);
+                let up = self.binc(Bin::And, up, 0x00ff_0000);
+                let down = self.binc(Bin::ShrU, x, 8);
+                let down = self.binc(Bin::And, down, 0x0000_ff00);
+                let low = self.binc(Bin::ShrU, x, 24);
+                let r = self.bin(Bin::Or, top, up);
+                let r = self.bin(Bin::Or, r, down);
+                let r = self.bin(Bin::Or, r, low);
+                self.set_reg32(i.op0_register(), r);
+            }
             Neg => {
                 // 0 - a, with sub's flags (runtime ops/math.rs neg: CF is r != 0, OF a & r).
                 let b = self.read(i, 0, size, addr);
@@ -6535,7 +6551,7 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 /// pushfd/popfd and the single min/max: lowered for tc first, the JIT's regions unchanged.
 /// fnstenv .. frstor: tc's helper call (`tcir_fpu_image`). The segment register moves: tc's
 /// state words (`TC_SREGS`). The fences, emms, femms, bt .. btc, bsf/bsr/tzcnt, haddps/hsubps,
-/// movntq, the XMM packssdw and the rounding conversions (`Op::F32ToI32Near`): tc only.
+/// movntq, the XMM packssdw, the rounding conversions (`Op::F32ToI32Near`) and bswap: tc only.
 pub fn jit_supported(i: &Instruction) -> bool {
     supported(i)
         // irops: tc only (Op::Locked; rol/ror by cl, which no JIT test runs yet).
@@ -6703,6 +6719,8 @@ pub fn jit_supported(i: &Instruction) -> bool {
                 | Mnemonic::Cvtpi2pd
                 | Mnemonic::Cvtpd2pi
                 | Mnemonic::Cvttpd2pi
+                // Lowered for tc only (tests_tcfn_*); the JIT's regions are unchanged.
+                | Mnemonic::Bswap
         )
         && i.code() != Code::Fstp_sti_DFD0
         && i.code() != Code::Fstp_sti_DFD8
@@ -6847,6 +6865,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Tzcnt
             | Xadd
             | Cmpxchg
+            | Bswap
     ) && !is_setcc(m)
         && !is_cmov(m)
         && !sse
@@ -6926,6 +6945,9 @@ pub fn supported(i: &Instruction) -> bool {
         Bt | Bts | Btr | Btc => i.op_count() == 2 && matches!(op_size(i, 0), 2 | 4),
         // r16, r/m16 or r32, r/m32.
         Bsf | Bsr | Tzcnt => i.op_count() == 2 && matches!(op_size(i, 0), 2 | 4),
+        // A 32-bit register. With a 16-bit one (66 0f c8+rd) the result is undefined (Intel
+        // SDM vol. 2A BSWAP): not lowered.
+        Bswap => i.code() == Code::Bswap_r32,
         // Its forms are the codes themselves.
         _ if vec_code(i.code()) || sd_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.
