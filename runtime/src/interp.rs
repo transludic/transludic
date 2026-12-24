@@ -270,9 +270,12 @@ fn plausible(ctx: &Context, pc: u32) -> bool {
         .any(|&p| crate::code_copy::page_has_code(ctx, p << 12))
 }
 
-/// Whether the interpreter takes `pc`: on, 32-bit code, and plausibly code.
+/// Whether the interpreter takes `pc`: on, 32-bit code, and plausibly code. Never in a program
+/// running in real mode: `run` decodes 32-bit code at a linear address, and the 16-bit code there
+/// would run as other instructions (deusex-web issue 3073). Real-mode code under a flat DOS
+/// program has its own interpreter (interp/real.rs `run_real`), which doesn't ask here.
 pub fn accepts(ctx: &Context, pc: u32) -> bool {
-    interp_enabled() && !ctx.cpu.long_mode() && plausible(ctx, pc)
+    interp_enabled() && !ctx.cpu.long_mode() && !ctx.cpu.real_mode && plausible(ctx, pc)
 }
 
 /// The interpreter as a dispatch target for `pc` (dispatch caches it like a translated function),
@@ -492,10 +495,12 @@ pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
         return run(ctx, pc);
     }
     crate::note_failure("translation-gap", pc);
-    panic!(
-        "translation gap at {pc:#x}: {what} (tc couldn't translate it, and the interpreter \
-         fallback can't run it here)"
-    );
+    let why = if ctx.cpu.real_mode {
+        "the interpreter fallback runs 32-bit code only, and this is real-mode (16-bit) code"
+    } else {
+        "the interpreter fallback can't run it here"
+    };
+    panic!("translation gap at {pc:#x}: {what} (tc couldn't translate it, and {why})");
 }
 
 // ---- Decoding: predecoded basic blocks (deusex-web issue 2134).
@@ -1346,6 +1351,8 @@ mod tests_operands;
 mod tests_real;
 #[cfg(test)]
 mod tests_real_hlt;
+#[cfg(test)]
+mod tests_real_refuse;
 #[cfg(test)]
 mod tests_regs;
 #[cfg(test)]
