@@ -347,6 +347,10 @@ const CASES: &[(&str, &[u8])] = &[
     ("sal dx, 5 (/6)", &[0x66, 0xc1, 0xf2, 0x05]),
     ("sal dx, 16 (/6)", &[0x66, 0xc1, 0xf2, 0x10]),
     ("sal word ptr [esi], 17 (/6)", &[0x66, 0xc1, 0x36, 0x11]),
+    ("verr ecx", &[0x0f, 0x00, 0xe1]),
+    ("verr cx", &[0x66, 0x0f, 0x00, 0xe1]),
+    ("verr word ptr [esi]", &[0x0f, 0x00, 0x26]),
+    ("verr word ptr [esi] (66)", &[0x66, 0x0f, 0x00, 0x26]),
 ];
 
 /// The conditional and unconditional jumps and the call to TARGET, by displacement size: the
@@ -493,6 +497,21 @@ impl Start {
                 } else {
                     off as u32
                 };
+            }
+            // A selector that names no segment on either side (`verr_by_the_segments_role` has
+            // the others): null, or past the end of this processor's descriptor table.
+            Verr => {
+                let v = rng.next();
+                let sel = if v & 0x100 == 0 {
+                    v & 3
+                } else {
+                    v & 0xffff | 0x80
+                };
+                if mem0 {
+                    Start::put32(&mut self.data, 0, sel);
+                } else {
+                    self.regs[1] = self.regs[1] & 0xffff_0000 | sel;
+                }
             }
             Div | Idiv => {
                 let mut y = if mem0 {
@@ -779,6 +798,52 @@ fn rows_touch_the_words_they_say() {
             (reads | FLAGS_WORD, writes),
             "{bytes:02x?}"
         );
+    }
+}
+
+/// verr of the selectors a 32-bit Windows program holds, by what the segment is: the numbers
+/// differ from this Linux process's, the descriptors' kind and privilege level don't. The
+/// processor's answer for its own selector is the expected one for the program's.
+#[test]
+fn verr_by_the_segments_role() {
+    let _serial = super::tests::serial();
+    let n = native();
+    let thread = n.thread_segment(DATA & !0xffff) as u32;
+    let mut ctx = guest();
+    let mut rng = Rng(0x2958);
+    // (the segment, the program's selector, this process's: __USER32_CS, __USER_DS and the
+    // thread's descriptor, set_thread_area)
+    let roles = [
+        ("flat code", 0x1b, 0x23, true),
+        ("flat data", 0x23, 0x2b, true),
+        ("the thread's", 0x3b, thread, true),
+        ("flat code, RPL 0", 0x18, 0x20, true),
+        ("flat data, RPL 0", 0x20, 0x28, true),
+        ("the thread's, RPL 0", 0x38, thread & !3, true),
+        ("null", 0, 0, false),
+        ("null, RPL 3", 3, 3, false),
+        ("past the table", 0xfffb, 0xfffb, false),
+        ("no local table", 0x1f, 0x1f, false),
+    ];
+    for (what, windows, here, readable) in roles {
+        for bytes in [&[0x0f, 0x00, 0xe1][..], &[0x0f, 0x00, 0x26]] {
+            for zf in [0, ZF] {
+                let mut start = Start::new(&mut rng);
+                start.flags = start.flags & !ZF | zf;
+                let mut with = |sel: u32| {
+                    start.regs[1] = 0x5a5a_0000 | sel;
+                    Start::put32(&mut start.data, 0, 0xa5a5_0000 | sel);
+                    start.clone()
+                };
+                let (theirs, ours) = (with(here), with(windows));
+                let want = on_processor(&n, bytes, &theirs, ARITH | DF);
+                assert_eq!(want.flags & ZF != 0, readable, "{what}: the processor");
+                let got = by_step(&mut ctx, bytes, &ours, ARITH | DF);
+                assert_eq!(got.flags, want.flags, "{what} {bytes:02x?}: flags");
+                assert_eq!((got.regs, got.went), (ours.regs, want.went), "{what}");
+                assert_eq!((got.data, got.stack), (ours.data, ours.stack), "{what}");
+            }
+        }
     }
 }
 

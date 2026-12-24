@@ -107,6 +107,29 @@ pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
     unimplemented(ctx, i, why)
 }
 
+/// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2, and
+/// xgetbv, which raises #UD while CR4.OSXSAVE is 0 (Intel SDM vol. 2D XGETBV, "Protected Mode
+/// Exceptions"); cpuid shows a program that bit as leaf 1's ECX bit 27 (vol. 2A CPUID, table
+/// 3-10), and ours has it 0 (tests_ud.rs holds the two together). What `illegal` says of it
+/// where nothing delivers the fault.
+pub(super) fn raises_ud(i: &Instruction) -> Option<&'static str> {
+    match i.mnemonic() {
+        Mnemonic::INVALID | Mnemonic::Ud2 => Some(""),
+        Mnemonic::Xgetbv => Some("cpuid shows no OSXSAVE, so it is an invalid opcode"),
+        _ => None,
+    }
+}
+
+/// verr's answer for `sel` in a 32-bit Windows program: whether it names a segment the program
+/// may read (Intel SDM vol. 2C VERR/VERW: not null, within the descriptor table, a data or
+/// readable code segment its privilege level reaches). Windows gives such a program three: the
+/// flat code (18h) and data (20h) segments and the thread's (38h), which its programs hold
+/// with RPL 3, as the CONTEXT of a new thread has them (win32 child_context.rs); it has no
+/// local descriptor table (bit 2).
+fn readable_selector(sel: u16) -> bool {
+    matches!(sel & !3, 0x18 | 0x20 | 0x38)
+}
+
 /// Whether an operand of `i` is an XMM register.
 #[inline(always)]
 fn has_xmm(i: &Instruction) -> bool {
@@ -822,8 +845,8 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     if mmx(ctx, i) {
         return (Flow::Next, MMX);
     }
-    if matches!(i.mnemonic(), Mnemonic::INVALID | Mnemonic::Ud2) {
-        return (Flow::Jump(illegal(ctx, i, "")), UNKNOWN);
+    if let Some(why) = raises_ud(i) {
+        return (Flow::Jump(illegal(ctx, i, why)), UNKNOWN);
     }
     unimplemented(ctx, i, "")
 }
@@ -1540,6 +1563,12 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 ctx.cpu.regs.set_edx_eax(v);
             }
             ctx.cpu.flags.set(Flags::ZF, eq);
+        }
+        // ZF alone. The selectors are a 32-bit Windows program's; a DOS extender's or a 64-bit
+        // program's would need tables of their own, and nothing there has asked.
+        Verr if !ctx.cpu.long_mode() && !ctx.cpu.real_mode && !crate::dos::installed() => {
+            let sel = get(ctx, i, 0) as u16;
+            ctx.cpu.flags.set(Flags::ZF, readable_selector(sel));
         }
         // A spin-wait loop's pause: the turn to a thread waiting for it, as tc emits
         // runtime::spin_wait() for it.
