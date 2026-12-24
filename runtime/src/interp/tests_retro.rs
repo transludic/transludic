@@ -66,3 +66,151 @@ fn fninit_clears_condition_codes() {
     assert_eq!(c.cpu.fpu.cc, 0);
     assert_eq!(c.cpu.fpu.control, 0x037f);
 }
+
+#[test]
+fn fcomi_clears_c1_preserving_other_cc() {
+    // E6.3: fcomi/fcomip/fucomi/fucomip clear FPU C1 while leaving C0/C2/C3 untouched.
+    for bytes in [
+        &[0xdb, 0xf1][..], // fcomi st(0), st(1)
+        &[0xdf, 0xf1][..], // fcomip st(0), st(1)
+        &[0xdb, 0xe9][..], // fucomi st(0), st(1)
+        &[0xdf, 0xe9][..], // fucomip st(0), st(1)
+    ] {
+        let mut c = ctx();
+        c.cpu.fpu.push(-1.0);
+        // fxam on -1.0 sets C2 | C1 (0x0600).
+        step(&mut c, &decode(&[0xd9, 0xe5]));
+        assert_eq!(c.cpu.fpu.cc, 0x0600);
+        c.cpu.fpu.push(1.0);
+        step(&mut c, &decode(bytes));
+        assert_eq!(c.cpu.fpu.cc & 0x0200, 0, "C1 not cleared for {bytes:02x?}");
+        assert_eq!(
+            c.cpu.fpu.cc & 0x4500,
+            0x0400,
+            "C0/C2/C3 modified for {bytes:02x?}"
+        );
+    }
+}
+
+#[test]
+fn trig_c2_and_range_check() {
+    // E6.2: fsin/fcos/fsincos/fptan clear C2 when in range (or +/-inf/NaN) and set C2 without
+    // modifying ST(0) or pushing when finite |ST(0)| >= 2^63.
+    let ops: [(&str, &[u8], bool); 4] = [
+        ("fsin", &[0xd9, 0xfe], false),
+        ("fcos", &[0xd9, 0xff], false),
+        ("fsincos", &[0xd9, 0xfb], true),
+        ("fptan", &[0xd9, 0xf2], true),
+    ];
+    for (name, bytes, pushes) in ops {
+        // In-range clears stale C2 (e.g. from fxam on 1.0, which sets C2=1).
+        let mut c = ctx();
+        c.cpu.fpu.push(1.0);
+        step(&mut c, &decode(&[0xd9, 0xe5])); // fxam -> C2=1
+        assert_ne!(c.cpu.fpu.cc & 0x0400, 0);
+        step(&mut c, &decode(bytes));
+        assert_eq!(c.cpu.fpu.cc & 0x0400, 0, "{name} did not clear C2");
+        assert_eq!(c.cpu.fpu.st_top, if pushes { 6 } else { 7 }, "{name}");
+
+        // Out-of-range (|x| >= 2^63) sets C2, leaves ST(0) unchanged, does NOT push.
+        for x in [
+            9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_775_808.0,
+            1e20,
+        ] {
+            let mut c = ctx();
+            c.cpu.fpu.push(x);
+            c.cpu.fpu.cc = 0;
+            step(&mut c, &decode(bytes));
+            assert_eq!(c.cpu.fpu.cc & 0x0400, 0x0400, "{name}({x}) did not set C2");
+            assert_eq!(c.cpu.fpu.st_top, 7, "{name}({x}) must not push");
+            assert_eq!(
+                c.cpu.fpu.get(0).to_bits(),
+                x.to_bits(),
+                "{name}({x}) modified ST(0)"
+            );
+        }
+
+        // +/-infinity clears C2 and produces NaN (not treated as out-of-range).
+        let mut c = ctx();
+        c.cpu.fpu.push(f64::INFINITY);
+        c.cpu.fpu.cc = 0x0400;
+        step(&mut c, &decode(bytes));
+        assert_eq!(c.cpu.fpu.cc & 0x0400, 0, "{name}(inf) must clear C2");
+        assert_eq!(c.cpu.fpu.st_top, if pushes { 6 } else { 7 }, "{name}(inf)");
+        let res = if pushes {
+            c.cpu.fpu.get(1)
+        } else {
+            c.cpu.fpu.get(0)
+        };
+        assert!(res.is_nan(), "{name}(inf) must yield NaN");
+    }
+}
+
+#[test]
+fn x87_ring_and_tag_semantics() {
+    // E6.1: FPU::default() clears cc (like fninit).
+    assert_eq!(crate::FPU::default().cc, 0);
+
+    // 1. fninit; fld1; fldz; ffree st(0); fxam; fnstsw ax -> TOP=6, Empty (C3|C0) = 0x7100.
+    let mut c = ctx();
+    step(&mut c, &decode(&[0xdb, 0xe3])); // fninit
+    step(&mut c, &decode(&[0xd9, 0xe8])); // fld1
+    step(&mut c, &decode(&[0xd9, 0xee])); // fldz
+    step(&mut c, &decode(&[0xdd, 0xc0])); // ffree st(0)
+    step(&mut c, &decode(&[0xd9, 0xe5])); // fxam
+    step(&mut c, &decode(&[0xdf, 0xe0])); // fnstsw ax
+    assert_eq!(c.cpu.regs.eax & 0x7f00, 0x7100);
+    // Completing the idiom with fincstp collapses back to linear mode with ST(0) = 1.0.
+    step(&mut c, &decode(&[0xd9, 0xf7])); // fincstp
+    assert!(!c.cpu.fpu.ring);
+    assert_eq!(c.cpu.fpu.st_top, 7);
+    assert_eq!(c.cpu.fpu.get(0), 1.0);
+
+    // 2. Standalone fincstp (not preceded by ffree st(0)) increments TOP mod 8, clears C1,
+    //    keeps tags intact.
+    let mut c = ctx();
+    step(&mut c, &decode(&[0xdb, 0xe3])); // fninit
+    step(&mut c, &decode(&[0xd9, 0xe8])); // fld1 (R7)
+    step(&mut c, &decode(&[0xd9, 0xee])); // fldz (R6)
+    c.cpu.fpu.cc = 0x0200; // C1=1
+    step(&mut c, &decode(&[0xd9, 0xf7])); // fincstp: TOP 6 -> 7, C1 -> 0
+    assert_eq!(c.cpu.fpu.status() & 0x7f00, 0x3800); // TOP=7, C1=0
+    assert_eq!(c.cpu.fpu.get(0), 1.0);
+    // R6 is still valid (zero: tag 01) and R7 is valid (normal: tag 00).
+    assert_eq!(c.cpu.fpu.tag_word(), 0b00_01_11_11_11_11_11_11);
+
+    // 3. fdecstp wraps TOP 0 -> 7, clears C1, leaves R7 Empty so fxam reports C3|C0.
+    let mut c = ctx();
+    step(&mut c, &decode(&[0xdb, 0xe3])); // fninit
+    c.cpu.fpu.cc = 0x0200; // C1=1
+    step(&mut c, &decode(&[0xd9, 0xf6])); // fdecstp
+    assert_eq!(c.cpu.fpu.status() & 0x7f00, 0x3800); // TOP=7, C1=0
+    step(&mut c, &decode(&[0xd9, 0xe5])); // fxam
+    step(&mut c, &decode(&[0xdf, 0xe0])); // fnstsw ax
+    assert_eq!(c.cpu.regs.eax & 0x7f00, 0x7900); // TOP=7, C3|C0 (Empty)
+
+    // 4. ffreep st(1): marks ST(1) empty AND increments TOP mod 8.
+    let mut c = ctx();
+    step(&mut c, &decode(&[0xdb, 0xe3])); // fninit
+    step(&mut c, &decode(&[0xd9, 0xe8])); // fld1 (R7)
+    step(&mut c, &decode(&[0xd9, 0xee])); // fldz (R6, ST(0))
+    step(&mut c, &decode(&[0xdf, 0xc1])); // ffreep st(1) -> frees R7, TOP 6 -> 7
+    assert_eq!(c.cpu.fpu.status() & 0x3800, 0x3800); // TOP=7
+    // ST(0) = R7 is now empty -> fxam reports Empty, get(0) yields QNaN indefinite.
+    step(&mut c, &decode(&[0xd9, 0xe5])); // fxam
+    assert_eq!(c.cpu.fpu.cc & 0x4500, 0x4100);
+    assert_eq!(c.cpu.fpu.get(0).to_bits(), crate::FPU::QNAN_INDEF.to_bits());
+
+    // 5. Ring-mode stack overflow: pushing into an occupied slot writes QNaN indefinite and
+    //    sets C1=1.
+    let mut c = ctx();
+    step(&mut c, &decode(&[0xdb, 0xe3])); // fninit
+    step(&mut c, &decode(&[0xd9, 0xe8])); // fld1 (R7)
+    step(&mut c, &decode(&[0xd9, 0xee])); // fldz (R6)
+    step(&mut c, &decode(&[0xd9, 0xf7])); // fincstp: TOP=7, R6 still occupied
+    step(&mut c, &decode(&[0xd9, 0xe8])); // fld1: decrements TOP 7 -> 6, collides with R6!
+    assert_eq!(c.cpu.fpu.status() & 0x3800, 0x3000); // TOP=6
+    assert_eq!(c.cpu.fpu.cc & 0x0200, 0x0200); // C1=1
+    assert_eq!(c.cpu.fpu.get(0).to_bits(), crate::FPU::QNAN_INDEF.to_bits());
+}

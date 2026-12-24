@@ -3105,6 +3105,21 @@ impl<'a> Fe<'a> {
         self.fcw = Some(v);
     }
 
+    /// Update FPU C2 (`0x0400`) in `S_FCC` for `FSIN`/`FCOS`/`FSINCOS`/`FPTAN`: set C2 when
+    /// `st(0)` is finite with `|st(0)| >= 2^63` (double biased exponent in `0x43e..0x7ff`), and
+    /// clear C2 otherwise (including `±∞` and `NaN`, per Intel SDM Vol. 2A).
+    fn trig_update_c2(&mut self) {
+        let hi = self.emit(Op::X87(X87::St0Hi));
+        let abs_hi = self.binc(Bin::And, hi, 0x7fff_ffff);
+        let d = self.binc(Bin::Sub, abs_hi, 0x43e0_0000);
+        let oob = self.binc(Bin::LtU, d, 0x7ff0_0000 - 0x43e0_0000);
+        let cc = self.emit(Op::LoadState(S_FCC));
+        let clr = self.binc(Bin::And, cc, !0x0400);
+        let set = self.binc(Bin::Or, cc, 0x0400);
+        let next = self.emit(Op::Select(oob, set, clr));
+        self.emit(Op::StoreState(S_FCC, next));
+    }
+
     fn x87(&mut self, i: &Instruction, addr: Option<V>) {
         use Code::*;
         self.xmm_used |= X87_USED;
@@ -3173,9 +3188,13 @@ impl<'a> Fe<'a> {
                 return;
             }
             // irsimd: fcomi, fucomi (p: then a pop): ZF PF CF from st(0) against st(i), OF SF
-            // cleared, the rest kept (runtime sse.rs ucomi, as comisd here).
+            // cleared, the rest kept (runtime sse.rs ucomi, as comisd here); FPU C1 (0x0200)
+            // cleared (Intel SDM Vol. 2A FCOMI/FCOMIP/FUCOMI/FUCOMIP).
             Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
                 let v = self.emit(Op::X87(X87::Comi(sti(1))));
+                let cc = self.emit(Op::LoadState(S_FCC));
+                let cc = self.binc(Bin::And, cc, !0x0200);
+                self.emit(Op::StoreState(S_FCC, cc));
                 let f = self.cur_flags();
                 let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
                 self.flags = Some(self.bin(Bin::Or, kept, v));
@@ -3304,22 +3323,26 @@ impl<'a> Fe<'a> {
                 self.emit(Op::X87(X87::Un(FUn::Round)));
             }
             Fsin | Fcos => {
+                self.trig_update_c2();
                 self.emit(Op::X87(X87::Un(if c == Fsin {
                     FUn::Sin
                 } else {
                     FUn::Cos
                 })));
             }
-            // fptan: st(0) = tan st(0), then push 1.0 (runtime interp_isa.rs).
+            // fptan: if |st(0)| < 2^63 (or non-finite), clear C2, st(0) = tan st(0), push 1.0;
+            // otherwise set C2 and leave st(0) and stack unchanged (llvm.rs guards the push).
             Fptan => {
+                self.trig_update_c2();
                 self.emit(Op::X87(X87::Un(FUn::Tan)));
                 let lo = self.c(0);
                 let hi = self.c(0x3ff0_0000);
                 self.emit(Op::X87(X87::PushF64(lo, hi)));
             }
-            // fsincos: st(0) = sin x, then push cos x: as a copy of x pushed, sin taken one
-            // below it, cos on top.
+            // fsincos: if |st(0)| < 2^63 (or non-finite), clear C2, st(0) = sin x, push cos x;
+            // otherwise set C2 and leave st(0) and stack unchanged (llvm.rs guards the push).
             Fsincos => {
+                self.trig_update_c2();
                 self.emit(Op::X87(X87::PushSt(0)));
                 self.emit(Op::X87(X87::Un(FUn::Sin)));
                 self.emit(Op::X87(X87::Xch(1)));
@@ -3457,31 +3480,31 @@ impl<'a> Fe<'a> {
                 let e = self.c(8);
                 self.emit(Op::StoreState(S_FTOP, e));
             }
-            // irsimd: `ffree st(0)` is a pop and `ffree st(i)` (i > 0) nothing; a fincstp right
-            // after `ffree st(0)` is part of that pop (runtime interp_isa.rs FFREE_ST0_END, tc
-            // fpu.rs; the model has no tags). `lower_fn` admits no other fincstp.
-            Ffree_sti => {
-                if sti(0) == 0 {
-                    self.emit(Op::X87(X87::Pop));
-                }
+            // `ffree st(i)` marks slot i empty without modifying TOP. `lower_fn` admits `fincstp`
+            // only right after `ffree st(0)`, where the pair is a pop that also clears C1.
+            Ffree_sti => {}
+            Fincstp => {
+                self.emit(Op::X87(X87::Pop));
+                let cc = self.emit(Op::LoadState(S_FCC));
+                let cc = self.binc(Bin::And, cc, !0x0200);
+                self.emit(Op::StoreState(S_FCC, cc));
             }
-            Fincstp => {}
-            // ffreep st(i): st(i) freed, then a pop; the model has no tags, so the pop
-            // (runtime interp_isa.rs Ffreep).
+            // ffreep st(i): st(i) freed, then TOP incremented (pop in linear mode).
             Ffreep_sti => {
                 self.emit(Op::X87(X87::Pop));
             }
             // fneni, fndisi: the 8087's interrupt mask; a no-op from the 80287 on (the host
             // runs them as such: tc_native_x87_more).
             Fneni | Fndisi => {}
-            // fdecstp: TOP - 1 mod 8 (Intel SDM vol. 2A FDECSTP), on the model's top
-            // (runtime fpu.rs FPU::decstp: physical register j is st[j], an empty stack's 8 is
-            // TOP 0).
+            // fdecstp: TOP - 1 mod 8 and clear C1 (Intel SDM Vol. 2A FDECSTP).
             Fdecstp => {
                 let top = self.emit(Op::LoadState(S_FTOP));
                 let t = self.binc(Bin::Add, top, 7);
                 let t = self.binc(Bin::And, t, 7);
                 self.emit(Op::StoreState(S_FTOP, t));
+                let cc = self.emit(Op::LoadState(S_FCC));
+                let cc = self.binc(Bin::And, cc, !0x0200);
+                self.emit(Op::StoreState(S_FCC, cc));
             }
             // fxtract, fbld, fbstp: the runtime's, on the state written back (tcir_fpu_image;
             // runtime fpu.rs FPU::fxtract, Context::fbld, fbstp, which the interpreter runs).

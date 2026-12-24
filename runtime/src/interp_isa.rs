@@ -30,12 +30,6 @@ pub enum Flow {
     Ret(u32),
 }
 
-thread_local! {
-    /// The end of the last `ffree st(0)` interpreted: a `fincstp` right there is part of the
-    /// pop (tc fpu.rs FFREE_ST0_END).
-    static FFREE_ST0_END: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
 #[cfg(test)]
 thread_local! {
     /// The orderings of the host fences guest fence instructions have run on this thread, in
@@ -2043,16 +2037,43 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.fpu.pop();
         }
         Fptan => {
-            ctx.cpu.fpu.set(0, st0(ctx).tan());
-            ctx.cpu.fpu.push(1.0);
+            let x = st0(ctx);
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.tan());
+                ctx.cpu.fpu.push(1.0);
+            }
         }
         Fchs => ctx.cpu.fpu.set(0, -st0(ctx)),
-        Fsin => ctx.cpu.fpu.set(0, st0(ctx).sin()),
-        Fcos => ctx.cpu.fpu.set(0, st0(ctx).cos()),
+        Fsin => {
+            let x = st0(ctx);
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.sin());
+            }
+        }
+        Fcos => {
+            let x = st0(ctx);
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.cos());
+            }
+        }
         Fsincos => {
             let x = st0(ctx);
-            ctx.cpu.fpu.set(0, x.sin());
-            ctx.cpu.fpu.push(x.cos());
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.sin());
+                ctx.cpu.fpu.push(x.cos());
+            }
         }
         // PC and RC (fpu_pc.rs, issue 2463). A NaN result is x86's, not the host's or the build's:
         // quiet(x) for a NaN, else the default NaN (fsqrt of a negative); probed with the host's
@@ -2105,6 +2126,7 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         Fcomi | Fcomip | Fucomi | Fucomip => {
             let (a, b) = (fpu_get(ctx, i, 0), fpu_get(ctx, i, 1));
             crate::ucomi(a, b, &mut ctx.cpu.flags);
+            ctx.cpu.fpu.cc &= !crate::fpu::Status::C1.bits();
             if matches!(m, Fcomip | Fucomip) {
                 ctx.cpu.fpu.pop();
             }
@@ -2129,20 +2151,12 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             set(ctx, i, 0, v);
         }
         Fnclex | Fnop => {}
-        // `ffree st(0)` is a pop, and a `fincstp` right after it part of that pop (see tc
-        // fpu.rs); `ffree st(i)` for i > 0 does nothing.
-        Ffree if i.op0_register() == Register::ST0 => {
-            FFREE_ST0_END.with(|e| e.set(Some(i.next_ip32())));
-            ctx.cpu.fpu.pop();
-        }
-        Fincstp if FFREE_ST0_END.with(|e| e.get()) == Some(i.ip32()) => {}
-        Ffree => {}
-        // ffreep st(i): the register freed (no tags in the model), then a pop.
-        Ffreep => ctx.cpu.fpu.pop(),
+        Ffree => ctx.cpu.fpu.free(st_index(i.op0_register())),
+        Ffreep => ctx.cpu.fpu.freep(st_index(i.op0_register())),
+        Fincstp => ctx.cpu.fpu.incstp(),
         // fneni, fndisi: the 8087's interrupt mask; no-ops from the 80287 on.
         Fneni | Fndisi => {}
-        // fdecstp: TOP - 1 mod 8 (an empty stack's 8 is TOP 0, so 7).
-        Fdecstp => ctx.cpu.fpu.st_top = (ctx.cpu.fpu.st_top + 7) & 7,
+        Fdecstp => ctx.cpu.fpu.decstp(),
         Fxtract => ctx.cpu.fpu.fxtract(),
         Fbld => {
             let a = ea(ctx, i);
@@ -2153,11 +2167,7 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             ctx.fbstp(a);
         }
         // Intel SDM FNINIT: the status word is cleared, condition codes included (issue 908).
-        Fninit => {
-            ctx.cpu.fpu.set_control(0x037f);
-            ctx.cpu.fpu.cc = 0;
-            ctx.cpu.fpu.st_top = 8;
-        }
+        Fninit => ctx.cpu.fpu.init(),
         // The environment and state images, through the runtime's (as tc). The 16-bit operand
         // size forms store the 14/94-byte formats.
         Fnstenv | Fstenv | Fldenv | Fnsave | Fsave | Frstor => {
