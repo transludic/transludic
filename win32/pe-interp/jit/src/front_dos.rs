@@ -162,7 +162,6 @@ pub(super) fn refused(i: &Instruction) -> Option<&'static str> {
         Maskmovq | Maskmovdqu => return Some("maskmov through a segment"),
         _ if (0..i.op_count()).any(string) => return Some("16-bit string addressing"),
         Push | Pop if short_sreg(i) => return None,
-        Pusha | Popa => return None,
         Xlatb if !(i.has_rep_prefix() || i.has_repne_prefix()) => return None,
         _ => {}
     }
@@ -184,18 +183,6 @@ pub(super) fn flag_use(i: &Instruction) -> Option<(u32, u32)> {
         _ => None,
     }
 }
-
-/// pushaw's order, first pushed first.
-const PUSHAW: [Register; 8] = [
-    Register::AX,
-    Register::CX,
-    Register::DX,
-    Register::BX,
-    Register::SP,
-    Register::BP,
-    Register::SI,
-    Register::DI,
-];
 
 /// A push or pop of a segment register, 2 bytes (the 66h prefix). Of other operands they are a
 /// Windows module's too.
@@ -311,28 +298,6 @@ impl Fe<'_> {
             Pop if short_sreg(i) => {
                 let v = self.pop(2);
                 self.set_sreg(i.op0_register(), v);
-            }
-            // pushaw: ax, cx, dx, bx, the sp it started with, bp, si, di (Intel SDM vol. 2B
-            // PUSHA/PUSHAD), on esp.
-            Pusha => {
-                let sp = self.get_reg(Register::SP);
-                for r in PUSHAW {
-                    let v = if r == Register::SP {
-                        sp
-                    } else {
-                        self.get_reg(r)
-                    };
-                    self.push(2, v);
-                }
-            }
-            // The reverse; sp's word is skipped, the registers' upper halves stay.
-            Popa => {
-                for r in PUSHAW.into_iter().rev() {
-                    let v = self.pop(2);
-                    if r != Register::SP {
-                        self.set_reg(r, v);
-                    }
-                }
             }
             Lea if short_address(i) || i.op0_register().size() == 2 => {
                 let v = self.dos_offset(i);
@@ -489,14 +454,14 @@ impl Fe<'_> {
         self.applied = false;
     }
 
-    fn push(&mut self, size: u8, v: V) {
+    pub(super) fn push(&mut self, size: u8, v: V) {
         let esp = self.reg32(Register::ESP);
         let sp = self.binc(Bin::Sub, esp, size as u32);
         self.store(size, sp, v);
         self.set_reg32(Register::ESP, sp);
     }
 
-    fn pop(&mut self, size: u8) -> V {
+    pub(super) fn pop(&mut self, size: u8) -> V {
         let esp = self.reg32(Register::ESP);
         let v = self.load(size, false, esp);
         let sp = self.binc(Bin::Add, esp, size as u32);

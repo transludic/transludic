@@ -99,9 +99,8 @@ fn optimised(ll: &str) -> Option<String> {
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("m.ll");
     std::fs::write(&src, ll).unwrap();
-    let (args, _) = crate::tests_tcexec_fma::tool_args(ll);
     let out = std::process::Command::new(opt)
-        .args(args)
+        .args(crate::tests_tcexec_opt::opt_args(ll))
         .args(["-S", "-o", "-"])
         .arg(&src)
         .output()

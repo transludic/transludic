@@ -302,13 +302,11 @@ impl Lx<'_> {
     }
 
     /// The bound of the call depth, which the runtime sets to 0 to ask for attention. Volatile:
-    /// it is read at each of these places, whatever another read said.
+    /// it is read at each of these places, whatever another read said (llvm.rs `Shared`).
     fn limit(&mut self) -> String {
         let l = format!("%{}", self.fresh("limit"));
-        let _ = writeln!(
-            self.body,
-            "  {l} = load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4, !tbaa !9"
-        );
+        let load = self.shared_load(crate::llvm::Shared::MaxDepth);
+        let _ = writeln!(self.body, "  {l} = {load}, !tbaa !9");
         l
     }
 

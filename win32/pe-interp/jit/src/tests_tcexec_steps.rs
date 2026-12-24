@@ -742,3 +742,227 @@ fn tc_steps_divide_error() {
     }
     assert_ne!(stepped, 0);
 }
+
+/// The bodies compile without a step (their first variant has none), to the processor's values.
+fn check_forms(name: &str, cases: &[(&'static str, bool, fn(u64) -> Asm)]) {
+    for (case, _, body) in cases {
+        let at = CODE;
+        for (_, is) in blocks_of(&assemble(&body(0), at, case), at, &[]) {
+            assert_eq!(only_stepped(&is), [], "{case}");
+        }
+    }
+    let cases: Vec<Case> = (cases.iter())
+        .map(|&(name, counted, body)| Case {
+            name,
+            body,
+            callee: None,
+            counted,
+        })
+        .collect();
+    check(name, &cases);
+}
+
+/// rcl by 1, an immediate and cl, rcr by cl, at each size, on registers and memory; OF is read
+/// where it is defined (a count of 1: Intel SDM vol. 2B RCL), and a count of 0 leaves the flags.
+#[test]
+fn tc_forms_rotate_through_carry() {
+    let by_one = |_: u64| {
+        b(|a| {
+            a.add(ecx, ecx)?;
+            a.rcl(eax, 1)?;
+            a.seto(byte_ptr(esi + 0x70))?;
+            a.rcl(dx, 1)?;
+            a.seto(byte_ptr(esi + 0x71))?;
+            a.rcl(bl, 1)?;
+            a.seto(byte_ptr(esi + 0x72))?;
+            a.rcl(dword_ptr(esi), 1)?;
+            a.adc(edi, edx)?;
+            a.ret()
+        })
+    };
+    let by_immediate = |_: u64| {
+        b(|a| {
+            a.add(ecx, ecx)?;
+            a.rcl(eax, 5)?;
+            a.rcl(dx, 13)?;
+            a.rcl(bl, 7)?;
+            // The width + 1: nothing changes. Then more than it: 2, 14 and 15 places.
+            a.rcl(bl, 9)?;
+            a.rcl(cl, 11)?;
+            a.rcl(cx, 31)?;
+            a.rcl(eax, 31)?;
+            a.adc(edi, edx)?;
+            a.ret()
+        })
+    };
+    let by_cl = |_: u64| {
+        b(|a| {
+            a.and(ecx, 31)?;
+            a.add(ebx, ebx)?;
+            a.rcl(eax, cl)?;
+            a.rcl(dx, cl)?;
+            a.rcl(byte_ptr(esi + 4), cl)?;
+            a.rcr(ebx, cl)?;
+            a.rcr(word_ptr(esi), cl)?;
+            a.rcr(dl, cl)?;
+            a.adc(edi, edx)?;
+            a.ret()
+        })
+    };
+    let by_zero = |_: u64| {
+        b(|a| {
+            a.mov(cl, 0x20)?;
+            a.cmp(eax, edx)?;
+            a.rcl(eax, cl)?;
+            a.rcr(edx, cl)?;
+            a.ret()
+        })
+    };
+    check_forms(
+        "tc_forms_rotate_through_carry",
+        &[
+            ("rcl by 1", true, by_one),
+            ("rcl by an immediate", true, by_immediate),
+            ("rcl and rcr by cl", true, by_cl),
+            ("by 0", true, by_zero),
+        ],
+    );
+}
+
+/// 8 and 16-bit shifts by an immediate of at least the width (c0 e0 08: shl al, 8): the result,
+/// SF, ZF and PF, and sar's CF, which is the sign. (shl's and shr's CF is undefined there, and OF:
+/// Intel SDM vol. 2B SAL/SAR/SHL/SHR.)
+#[test]
+fn tc_forms_shift_past_the_width() {
+    let shifts = |_: u64| {
+        b(|a| {
+            a.db(&[0xc0, 0xe0, 0x08])?;
+            a.setz(byte_ptr(esi + 0x70))?;
+            a.sets(byte_ptr(esi + 0x71))?;
+            a.setp(byte_ptr(esi + 0x72))?;
+            a.shr(dx, 16)?;
+            a.setz(byte_ptr(esi + 0x73))?;
+            a.sar(bl, 9)?;
+            a.setc(byte_ptr(esi + 0x74))?;
+            a.sets(byte_ptr(esi + 0x75))?;
+            a.sar(word_ptr(esi), 31)?;
+            a.setc(byte_ptr(esi + 0x76))?;
+            a.setp(byte_ptr(esi + 0x77))?;
+            a.shl(cx, 31)?;
+            a.test(ebx, ebx)?;
+            a.ret()
+        })
+    };
+    check_forms("tc_forms_shift_past_the_width", &[("shifts", true, shifts)]);
+}
+
+/// pushaw (66 60): the eight words, sp's as it was; popaw (66 61): each word but sp's, under the
+/// register's own upper half.
+#[test]
+fn tc_forms_pushaw_and_popaw() {
+    let push = |_: u64| {
+        b(|a| {
+            a.cmp(eax, ecx)?;
+            a.db(&[0x66, 0x60])?;
+            for n in 0..4 {
+                a.pop(dword_ptr(esi + 0x70 + 4 * n))?;
+            }
+            a.ret()
+        })
+    };
+    let pop = |_: u64| {
+        b(|a| {
+            for v in [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888] {
+                a.push(v)?;
+            }
+            a.cmp(eax, ecx)?;
+            a.db(&[0x66, 0x61])?;
+            a.ret()
+        })
+    };
+    check_forms(
+        "tc_forms_pushaw_and_popaw",
+        &[("pushaw", true, push), ("popaw", true, pop)],
+    );
+}
+
+/// 3DNow!'s prefetch and prefetchw change nothing, at an address that needn't be mapped.
+#[test]
+fn tc_forms_prefetch() {
+    let hint = |_: u64| {
+        b(|a| {
+            a.add(eax, ecx)?;
+            a.db(&[0x0f, 0x0d, 0x00])?;
+            a.db(&[0x0f, 0x0d, 0x0e])?;
+            a.ret()
+        })
+    };
+    check_forms("tc_forms_prefetch", &[("prefetch", true, hint)]);
+}
+
+/// loop, loope, loopne and jcxz on cx (a 0x67 prefix): ecx's upper half stays, a cx of 0 wraps to
+/// 0xffff under it (and the branch is taken), and no flag changes.
+#[test]
+fn tc_forms_loops_on_cx() {
+    // mov ecx, 0x50003; add eax, edx; inc ebx; loop; the flags are inc's and add's.
+    let count = |_: u64| {
+        b(|a| {
+            let mut again = a.create_label();
+            a.mov(ecx, 0x5_0003)?;
+            a.set_label(&mut again)?;
+            a.add(eax, edx)?;
+            a.inc(ebx)?;
+            a.db(&[0x67, 0xe2, 0xfa])?;
+            a.ret()
+        })
+    };
+    // cx is 0: taken once, over the not.
+    let wrap = |_: u64| {
+        b(|a| {
+            a.mov(ecx, 0x5_0000)?;
+            a.db(&[0x67, 0xe2, 0x02])?;
+            a.not(eax)?;
+            a.add(edx, ecx)?;
+            a.ret()
+        })
+    };
+    // Out by the flag, or by the count (6 at most).
+    let by_flag = |_: u64| {
+        b(|a| {
+            let mut again = a.create_label();
+            let mut more = a.create_label();
+            a.mov(ecx, 0xffff_0006u32)?;
+            a.set_label(&mut again)?;
+            a.inc(ebx)?;
+            a.test(ebx, 3)?;
+            a.db(&[0x67, 0xe0, 0xf6])?;
+            a.mov(dword_ptr(esi + 0x70), ecx)?;
+            a.mov(cx, 6)?;
+            a.set_label(&mut more)?;
+            a.shr(edx, 1)?;
+            a.test(dl, 1)?;
+            a.db(&[0x67, 0xe1, 0xf8])?;
+            a.ret()
+        })
+    };
+    let jcxz = |_: u64| {
+        b(|a| {
+            a.shl(ecx, 16)?;
+            a.db(&[0x67, 0xe3, 0x02])?;
+            a.not(eax)?;
+            a.or(ecx, 1)?;
+            a.db(&[0x67, 0xe3, 0x02])?;
+            a.not(edx)?;
+            a.ret()
+        })
+    };
+    check_forms(
+        "tc_forms_loops_on_cx",
+        &[
+            ("loop", false, count),
+            ("loop at 0", false, wrap),
+            ("loopne and loope", false, by_flag),
+            ("jcxz", false, jcxz),
+        ],
+    );
+}

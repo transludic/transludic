@@ -709,6 +709,23 @@ mod guard_tests;
 
 #[cfg(test)]
 mod tests {
+    /// The page gets the files the program left open before it hears of the exit, on which it
+    /// ends the program's workers (issue 3072; what is stored: host's
+    /// an_exit_stores_the_files_left_open). By the source: only a wasm build stores anything.
+    #[test]
+    fn an_exit_stores_open_files_before_its_report() {
+        let body = include_str!("crash.rs")
+            .split("\npub fn report_exit(code: u32) {")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap();
+        let stores = body.find("\n    host::fs::store_open_files();");
+        assert!(
+            stores.is_some() && stores < body.find("report_failure("),
+            "{body}"
+        );
+    }
+
     /// A return address too low to follow a call (THESEUS_INTERP_DIFF's hook passes any [esp])
     /// isn't one, instead of underflowing `ret - k`.
     #[test]

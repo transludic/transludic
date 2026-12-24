@@ -610,7 +610,7 @@ fn tc_function() {
 }
 
 /// tc functions are all or nothing: an instruction the front end would fall back on, or
-/// control flow it has no block end for (loop on cx, a 16-bit address size), rejects the
+/// control flow it has no block end for (a loop to a 16-bit target, 66 e2), rejects the
 /// function.
 #[test]
 fn tc_function_rejects() {
@@ -622,7 +622,7 @@ fn tc_function_rejects() {
         (e.at, e.mnemonic, e.why),
         (0x1000, iced_x86::Mnemonic::Lzcnt, "unsupported")
     );
-    let lp = tc_blocks(&[(0x1000, &[0x67, 0xe2, 0xfd]), (0x1003, &[0xc3])]);
+    let lp = tc_blocks(&[(0x1000, &[0x66, 0xe2, 0xfd]), (0x1003, &[0xc3])]);
     let refs: Vec<(u32, &[iced_x86::Instruction])> = lp.iter().map(|(p, v)| (*p, &v[..])).collect();
     let e = front::tcfn::form(0x1000, &refs).err().expect("rejected");
     assert_eq!(

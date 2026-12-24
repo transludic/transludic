@@ -1,7 +1,7 @@
-//! RaiseException called where the call is refused: at the depth bound, and with an interrupt
-//! requested (bound 0). tc's IR mode calls imports through `dispatch` (runtime tcir.rs
-//! tcir_dispatch), which refuses a builtin like a translated function (machine.rs run_builtin)
-//! and leaves it to the trampoline. The program must see what it sees from any other call.
+//! RaiseException called where a translated function would be refused: at the depth bound, and
+//! with an interrupt requested (bound 0). tc's IR mode calls imports through `dispatch` (runtime
+//! tcir.rs tcir_dispatch), which runs a builtin in its place there (machine.rs
+//! run_builtin_at_bound). The program must see what it sees from any other call.
 //!
 //! Expected: Wine dlls/ntdll/signal_i386.c call_seh_handlers. The frame's handler is called
 //! once, and ExceptionContinueExecution resumes the CONTEXT, so RaiseException returns to its
