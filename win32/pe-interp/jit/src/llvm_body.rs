@@ -77,8 +77,9 @@ pub(super) type Regs = [String; 8];
 const ESP: usize = P_ESP as usize;
 const FLAGS: usize = P_FLAGS as usize;
 
-/// A body's symbol: entered at the function's start (`X.r`) or at another of its entries
-/// (`X.mid`); a copy of a leaf inside its caller's module has a name of its own.
+/// A body's symbol: entered at the function's start or, where that is a body of its own
+/// (`Row::mid_apart`), at another of its entries; a copy of a leaf inside its caller's module
+/// has a name of its own.
 pub(super) fn symbol(pc: u32) -> String {
     format!("tr_{pc:x}")
 }
@@ -87,6 +88,14 @@ pub(super) fn mid_symbol(pc: u32) -> String {
 }
 pub(super) fn leaf_symbol(pc: u32) -> String {
     format!("tl_{pc:x}")
+}
+/// The body that takes the entries of the function at `pc` other than its start.
+fn other_entries(row: &Row, pc: u32) -> String {
+    if row.mid_apart {
+        mid_symbol(pc)
+    } else {
+        symbol(pc)
+    }
 }
 /// Every cold edge jumps to it (`shared`).
 const COLD: &str = "tcir_cold";
@@ -198,12 +207,7 @@ impl Lx<'_> {
         if pc == owner {
             Some(symbol(owner))
         } else if r.entries.iter().any(|e| e.0 == pc) {
-            let mid = self.row().mid_apart;
-            Some(if mid {
-                mid_symbol(owner)
-            } else {
-                symbol(owner)
-            })
+            Some(other_entries(self.row(), owner))
         } else {
             None
         }
@@ -415,14 +419,14 @@ impl Lx<'_> {
         self.leave_with(&regs, &w);
     }
 
-    /// On in this function's other body at `pc`, where a plan of this one doesn't hold.
-    /// `args` are the parameters of the block at `pc`.
+    /// On at the block at `pc`, where a plan of this body doesn't hold, in the body that takes
+    /// the function's other entries. `args` are the block's parameters.
     pub(super) fn enter_mid(&mut self, args: &[String], pc: u32) {
         debug_assert_eq!(self.vmask, 0);
         let regs: Regs = std::array::from_fn(|k| args[k].clone());
         self.store_state(S_FLAGS, &args[FLAGS]);
         let tag = self.fresh("mid");
-        let name = mid_symbol(self.r.pc);
+        let name = other_entries(self.row(), self.r.pc);
         self.use_body(&name);
         let callee = format!("@{name}");
         let pc = (pc as i32).to_string();
@@ -537,11 +541,7 @@ impl Lx<'_> {
         self.carry_rest(carried, &tag);
         let pc = self.r.pc;
         if self.facts.is_some_and(|f| f.owner(pc)) {
-            let name = if row.mid_apart {
-                mid_symbol(pc)
-            } else {
-                symbol(pc)
-            };
+            let name = other_entries(row, pc);
             let _ = writeln!(
                 self.body,
                 "  %{tag}jump = icmp ne i32 {left}kind, {EXIT_UNWIND}
@@ -1021,6 +1021,24 @@ pub(super) fn emit_bodies(
         emit_with(out, r, tc, decls, mode, native_sse, leaves, links);
     }
     *out += &wrapper(row, r.pc, mid, false);
+}
+
+/// The entries of a leaf at which its copies in its callers' modules go on in the leaf's own
+/// (`enter_mid`). A module's text names those of its own bodies. One with a body per function
+/// has none that gives up a plan, so they are read off a copy.
+pub(super) fn copy_goes_on_at(
+    r: &Region,
+    resolve: &dyn Fn(u32) -> Option<String>,
+    native_sse: bool,
+    links: Links<'_>,
+) -> BTreeSet<u32> {
+    if links.row.is_none_or(|row| row.mid_apart) || !leaf::inline_return(r) {
+        return BTreeSet::new();
+    }
+    let mut copy = String::new();
+    let mut decls = Vec::new();
+    emit_bodies(&mut copy, r, resolve, &mut decls, native_sse, &[r], links);
+    entries::named(&copy, &r.entries.iter().map(|e| e.0).collect())
 }
 
 /// The declarations a module of bodies needs: not of what it has itself.

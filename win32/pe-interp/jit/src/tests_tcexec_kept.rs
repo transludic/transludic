@@ -27,7 +27,7 @@ fn emit(r: &ir::Region, kept: &[u32]) -> String {
 }
 
 /// What the entry switches of `ll` list, one line each.
-fn switches(ll: &str) -> Vec<BTreeSet<u32>> {
+pub(crate) fn switches(ll: &str) -> Vec<BTreeSet<u32>> {
     let lines = ll.lines().map(str::trim);
     let lists = lines.filter_map(|l| l.strip_prefix("switch i32 %pc_in, label %noentry ["));
     lists

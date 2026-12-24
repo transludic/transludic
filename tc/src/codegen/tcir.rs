@@ -1333,13 +1333,7 @@ impl CodeGen<'_> {
                 }
             }
         }
-        // tools/verify_ir.py (deusex-web) compares this total with the files it checked.
-        let native = names.iter().filter(|n| n.ends_with(".ll-x86_64")).count();
-        log::info!(
-            "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64)",
-            names.len(),
-            names.len() - native
-        );
+        log::info!("{}", wrote(&names));
         // A compile error with a runtime whose features IR functions would ignore, or whose IR
         // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
         self.line(format!(
@@ -1518,6 +1512,18 @@ pub(crate) fn modules<'a>(
             .chain(native)
             .chain(wasm)
     })
+}
+
+/// The log's line for the files in `ir/`, by the target a file is for (`.ll`: every other one).
+/// tools/verify_ir.py (deusex-web) compares the total with the files it checked.
+pub(super) fn wrote(names: &HashSet<String>) -> String {
+    let of = |kind| names.iter().filter(|n| n.ends_with(kind)).count();
+    let (native, wasm) = (of(".ll-x86_64"), of(".ll-wasm32"));
+    format!(
+        "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64, {wasm} .ll-wasm32)",
+        names.len(),
+        names.len() - native - wasm
+    )
 }
 
 /// The generated crate's build.rs in IR mode (tcir_build.rs, written verbatim).

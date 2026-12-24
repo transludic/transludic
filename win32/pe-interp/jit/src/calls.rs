@@ -48,17 +48,14 @@ pub struct Row {
     returns_state: bool,
     /// The kind and pc travel in the upper halves of ESP and EDI, not in a word of their own.
     packed: bool,
-    /// Entries other than the function's start have a body of their own (`X.mid`); else its one
-    /// body takes any. And the section that one goes in, away from the code that runs first.
+    /// Entries other than the function's start have a body of their own (`tm_X`); else its one
+    /// body (`tr_X`) takes any. And the section that one goes in, away from the code that runs
+    /// first.
     pub mid_apart: bool,
     pub mid_section: &'static str,
     /// What opt and llc need beside the generated crate's own arguments: features, and an ABI.
     pub features: &'static str,
     pub abi: Option<&'static str>,
-    /// A frame can be unwound to a return address and entered there later, so every return
-    /// address is an entry (tc codegen/kept.rs `returns`, which is on for every target until
-    /// step 2 writes a module per target). Goes with the depth check, except on wasm.
-    pub resumes_at_returns: bool,
 }
 
 pub const X86_64: Row = Row {
@@ -72,7 +69,6 @@ pub const X86_64: Row = Row {
     mid_section: " section \".text.unlikely.mid\"",
     features: "",
     abi: None,
-    resumes_at_returns: true,
 };
 
 pub const ARM64: Row = Row {
@@ -86,7 +82,6 @@ pub const ARM64: Row = Row {
     mid_section: "",
     features: "",
     abi: None,
-    resumes_at_returns: true,
 };
 
 pub const WASM32: Row = Row {
@@ -100,7 +95,6 @@ pub const WASM32: Row = Row {
     mid_section: "",
     features: "+multivalue,+tail-call",
     abi: Some("experimental-mv"),
-    resumes_at_returns: true,
 };
 
 pub const ROWS: [&Row; 3] = [&X86_64, &ARM64, &WASM32];
