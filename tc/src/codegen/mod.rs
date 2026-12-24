@@ -1896,7 +1896,8 @@ regs.esp = {stack_pointer:#x};
             );
         }
         // Listed functions the list isn't what keeps in Rust mode: they aren't counted as excluded.
-        if let Some(sel) = self.ir_select {
+        // (Not with TC_IR_LONG: there the list does keep a 64-bit function in Rust mode.)
+        if let Some(sel) = self.ir_select.filter(|_| long_sel.is_none()) {
             for f in part.funcs.iter().filter(|f| sel.skip.contains(&f.entry)) {
                 let e = f.entry;
                 if ir_sel.is_none() || self.cold.contains(&e) || !sel.excludes(e, &part) {
@@ -1998,8 +1999,11 @@ regs.esp = {stack_pointer:#x};
             };
             if !self.module.is_dos() && !self.module.is_flat_dos() {
                 let start = std::time::Instant::now();
-                let marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports)
+                let mut marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports)
                     .map_err(anyhow::Error::msg)?;
+                if let Some((entry, ret)) = &self.ir_call_flags {
+                    callflags::with_steps(&mut marks, &ir, entry, ret, &part, blocks);
+                }
                 // A function that returns flags its callers read had them handed at its calls
                 // (front::Formed::need): both analyses must say so.
                 if let Some((entry, ret)) = &self.ir_call_flags {
