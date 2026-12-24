@@ -34,9 +34,9 @@
 //!
 //! Return addresses are most of the list, and an ordinary return never uses one: the caller
 //! is still running and goes on by itself. Only a frame that was unwound is entered there. So
-//! whether they are kept is up to the target (`returns`; the emitter's target table, jit
-//! calls.rs `resumes_at_returns`): yes while a call can be refused (the bound on nested calls,
-//! which an interrupt lowers), since every live frame is then unwound and resumed.
+//! whether they are kept is a question of the target (`returns`): yes while a call can be
+//! refused (the bound on nested calls, which an interrupt lowers), since every live frame is
+//! then unwound and resumed.
 //!
 //! The backend may add blocks of its own to a function's switch (where a guard of its own
 //! bails out and resumes). It may not leave one of these out, and it may not hand a function

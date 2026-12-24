@@ -182,10 +182,17 @@ fn a_function_in_the_skip_list_is_an_error_that_says_so() {
 /// The total tools/verify_ir.py reads (`tc IR: wrote (\d+) IR files`).
 #[test]
 fn the_log_names_the_files_written() {
-    let names = ["t_1000.ll", "t_1000.ll-x86_64", "t_1010.ll"].map(String::from);
+    let names = [
+        "t_1000.ll",
+        "t_1000.ll-x86_64",
+        "t_1000.ll-wasm32",
+        "t_1010.ll",
+        "t_1010.ll-wasm32",
+        "t_1020.ll",
+    ];
     assert_eq!(
-        super::wrote(&HashSet::from(names)),
-        "tc IR: wrote 3 IR files (2 .ll, 1 .ll-x86_64)"
+        tcir::wrote(&HashSet::from(names.map(String::from))),
+        "tc IR: wrote 6 IR files (3 .ll, 1 .ll-x86_64, 2 .ll-wasm32)"
     );
 }
 

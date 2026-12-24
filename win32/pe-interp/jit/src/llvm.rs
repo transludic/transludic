@@ -3723,6 +3723,9 @@ fn emit_linked(
     links: Links<'_>,
 ) -> String {
     let mut enter = plan.entries_of(r);
+    if let Some(enter) = &mut enter {
+        enter.extend(body::copy_goes_on_at(r, resolve, native, links));
+    }
     let ll = loop {
         let narrow = enter.as_ref().map(|enter| entries::Narrow {
             pc: r.pc,

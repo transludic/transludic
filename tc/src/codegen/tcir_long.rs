@@ -402,7 +402,7 @@ impl CodeGen<'_> {
             }
         }
         // tools/verify_ir.py (deusex-web) compares this total with the files it checked.
-        log::info!("{}", wrote(&names));
+        log::info!("{}", tcir::wrote(&names));
         self.line(mode_check());
         for owner in called {
             self.line(c_entry(owner));
@@ -417,16 +417,6 @@ impl CodeGen<'_> {
         write_if_changed(&format!("{outdir}/build.rs"), BUILD_RS.as_bytes())?;
         Ok(())
     }
-}
-
-/// The log's line for the files written, as tcir.rs words it.
-fn wrote(names: &HashSet<String>) -> String {
-    let native = names.iter().filter(|n| n.ends_with(".ll-x86_64")).count();
-    format!(
-        "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64)",
-        names.len(),
-        names.len() - native
-    )
 }
 
 /// The generated crate's build.rs (tcir_build.rs, written verbatim, as tcir.rs does).

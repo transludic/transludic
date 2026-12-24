@@ -161,6 +161,8 @@ mod tests_tcexec_guardedregs;
 #[cfg(test)]
 mod tests_tcexec_kept;
 #[cfg(test)]
+mod tests_tcexec_leafcopy;
+#[cfg(test)]
 mod tests_tcexec_kinds;
 #[cfg(test)]
 mod tests_tcexec_ldmxcsr;
