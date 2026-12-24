@@ -2562,7 +2562,9 @@ impl Lx<'_> {
                     // host's string instruction copies element by element as the guest's
                     // does, overlap included). Only esi, edi and ecx change, and they are
                     // what comes back from the state after it (Fe::rep_bulk).
-                    let join = self.native_sse && (!*movs || *seg == 3);
+                    // Not in a DOS program: its es and ds have a selector's base, and a copy
+                    // into the frame buffer is counted (the runtime's dos::copied).
+                    let join = self.native_sse && !self.r.dos && (!*movs || *seg == 3);
                     let (host, call, done) =
                         (self.fresh("reph"), self.fresh("repc"), self.fresh("repd"));
                     if join {
@@ -3696,6 +3698,7 @@ pub fn module_tc_linked(
     // rep movs and rep stos: the host's own (Op::RepStr's lowering).
     let reps = regions
         .iter()
+        .filter(|r| !r.dos)
         .flat_map(|r| &r.blocks)
         .flat_map(|b| &b.ops)
         .any(|op| matches!(op, Op::RepStr { .. }));

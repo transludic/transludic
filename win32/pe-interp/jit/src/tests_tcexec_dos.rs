@@ -18,7 +18,7 @@ use runtime::{Context, Flags, dos, interrupt};
 
 use crate::tests_exec::{Asm, case, jcc};
 use crate::tests_tcexec_fns::{DATA, DATA_LEN, DONE, Dos, Hooks, Out, STACK, STACK_LO};
-use crate::tests_tcexec_fns::{check_hooked, fun};
+use crate::tests_tcexec_fns::{check_both, fun};
 
 const RUNS: usize = 64;
 /// Flat (base 0) and based selectors.
@@ -285,7 +285,7 @@ fn run(
         }
         bad
     };
-    let v = cases
+    let v: Vec<_> = cases
         .into_iter()
         .map(|(n, body, callees)| {
             let mut f = fun(&n, body, callees);
@@ -297,7 +297,8 @@ fn run(
         prep: &prep,
         oracle: &check,
     };
-    check_hooked(name, v, RUNS, &hooks);
+    // Both modules: x86-64's has the host's own rep movs and stos, which DOS mustn't get.
+    check_both(name, &v, RUNS, &hooks);
 }
 
 fn one((name, body): (String, Asm)) -> Vec<(String, Asm, Vec<Asm>)> {
@@ -1007,6 +1008,56 @@ fn tc_dos_strings() {
     );
 }
 
+/// A rep movs and a rep stos longer than the ones run in line (16 elements), through es with
+/// a base: at its base, on both modules (review B1: x86-64's took the host's own instruction,
+/// at the offset alone).
+#[test]
+fn tc_dos_long_strings() {
+    if !alone("tc_dos_long_strings") {
+        return;
+    }
+    run(
+        "tc_dos_long_strings",
+        true,
+        one(case("long rep movs and stos", |a| {
+            a.mov(eax, SEL_ES as i32)?;
+            a.mov(es, ax)?;
+            a.mov(esi, DATA as i32)?;
+            a.mov(edi, (DATA + 0x80) as i32)?;
+            a.mov(ecx, 0x14)?;
+            a.rep().movsd()?;
+            a.mov(eax, 0x5a5a_1234)?;
+            a.mov(ecx, 0x14)?;
+            a.rep().stosd()?;
+            a.ret()
+        })),
+        |k, ctx| {
+            for n in 0..0x50 {
+                ctx.memory
+                    .write::<u8>(DATA + n, (k as u32 * 13 + n * 5 + 1) as u8);
+            }
+        },
+        &|_, _, p, e| {
+            let mut bad = Vec::new();
+            let mut m = p.mem.clone();
+            let to = DATA + 0xc0; // 0x80 + es's base
+            for b in 0..0x50 {
+                let v = get(&m, DATA + b, 1);
+                put(&mut m, to + b, 1, v);
+            }
+            for d in 0..0x14 {
+                put(&mut m, to + 0x50 + 4 * d, 4, 0x5a5a_1234);
+            }
+            let n = DATA_LEN as usize;
+            want(&mut bad, "memory", &e.out.mem[..n], &m[..n]);
+            want(&mut bad, "esi", e.out.regs[ESI], DATA + 0x50);
+            want(&mut bad, "edi", e.out.regs[EDI], DATA + 0x120);
+            want(&mut bad, "ecx", e.out.regs[ECX], 0);
+            bad
+        },
+    );
+}
+
 /// `rep movs` onto the watched frame address counts a frame and requests an interrupt; a
 /// shorter copy, one elsewhere and `stos` don't (runtime dos.rs `watch_frame_copies`).
 #[test]
@@ -1018,7 +1069,8 @@ fn tc_dos_frame_copies() {
         "tc_dos_frame_copies",
         true,
         one(case("rep movs to the screen", |a| {
-            for (to, dwords) in [(0x100, 0x10), (0x100, 0xf), (0x104, 0x10), (0x100, 0x10)] {
+            // Longer than the copies run in line (16 elements), which no frame is.
+            for (to, dwords) in [(0x100, 0x20), (0x100, 0x1f), (0x104, 0x20), (0x100, 0x20)] {
                 a.lea(edi, dword_ptr(esi + to))?;
                 a.mov(ecx, dwords)?;
                 a.push(esi)?;
@@ -1033,7 +1085,7 @@ fn tc_dos_frame_copies() {
             a.pop(eax)?;
             a.ret()
         })),
-        |_, _| dos::watch_frame_copies(DATA + 0x100, 0x40),
+        |_, _| dos::watch_frame_copies(DATA + 0x100, 0x80),
         &|_, _, _, e| {
             let mut bad = Vec::new();
             let r = &e.out.regs;
