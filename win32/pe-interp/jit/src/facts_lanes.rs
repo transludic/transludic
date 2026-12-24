@@ -268,7 +268,8 @@ fn sources(ops: &[Op], op: &Op, mut f: impl FnMut(V)) {
     }
     if let Op::Packed { op, wide, a, b } = op {
         // These read `b` alone.
-        let one = matches!(op, Packed::SqrtPs | Packed::CvtPs2Dq(_) | Packed::CvtDq2Ps);
+        let one =
+            op.is_mask() || matches!(op, Packed::SqrtPs | Packed::CvtPs2Dq(_) | Packed::CvtDq2Ps);
         let n = if *wide { 4 } else { 2 };
         b[..n].iter().for_each(|&v| f(v));
         if !one {

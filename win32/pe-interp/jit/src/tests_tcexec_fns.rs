@@ -1117,13 +1117,16 @@ pub(crate) fn check_addressed(
     // A flat DOS case's loop heads.
     let mut dues: Vec<BTreeSet<u32>> = Vec::new();
     // TCX_BARRIER_SWEEP=1, 2 or 3: every case as with Fun::barrier, the caller's text checks
-    // only reported; 2 and 3: the safepoints' flips (`Watch`).
+    // only reported; 2 and 3: the safepoints' flips (`Watch`). TCX_BARRIER_SWEEP_DROP: the
+    // sweep's control, every case lowered without its barriers (as BARRIERS_DROPPED).
     let flips: u8 = std::env::var("TCX_BARRIER_SWEEP")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|v| (1..=3).contains(v))
         .unwrap_or(0);
     let (sweep, sweep_all) = (flips > 0, flips > 1);
+    let dropped =
+        BARRIERS_DROPPED.get() || sweep && std::env::var_os("TCX_BARRIER_SWEEP_DROP").is_some();
     // Each case's loop heads with a barrier (Fun::barrier).
     let mut heads = Vec::new();
     for f in cases {
@@ -1249,7 +1252,7 @@ pub(crate) fn check_addressed(
             .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name))
             .with_jumps(jumps.clone())
             .with_spins(spins)
-            .with_barriers(if BARRIERS_DROPPED.get() {
+            .with_barriers(if dropped {
                 Default::default()
             } else {
                 barriers

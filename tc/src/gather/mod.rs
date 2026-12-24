@@ -730,14 +730,16 @@ impl<'a> Traverse<'a> {
                 }
                 let value =
                     u32::from_le_bytes([data[ofs], data[ofs + 1], data[ofs + 2], data[ofs + 3]]);
-                if self.module.is_code(value) {
+                if code.contains(&value) {
                     found.push((mapping.addr + ofs as u32, value));
                 }
             }
         }
         for (at, value) in found {
             self.taken.store(at, value);
-            self.queue.add_candidate(value);
+            if self.module.is_code(value) {
+                self.queue.add_candidate(value);
+            }
         }
     }
 

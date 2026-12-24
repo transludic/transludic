@@ -11,6 +11,7 @@ mod frame;
 pub(crate) mod func;
 mod guards;
 mod kept;
+mod looplist;
 mod math;
 mod misc;
 mod mmx;
@@ -49,6 +50,8 @@ mod tests_farptr;
 mod tests_kept;
 #[cfg(test)]
 mod tests_long;
+#[cfg(test)]
+mod tests_looplist;
 #[cfg(test)]
 mod tests_lss;
 #[cfg(test)]
@@ -1774,8 +1777,8 @@ regs.esp = {stack_pointer:#x};
                 fold_low: self.fold_low,
             })
         });
-        // The same for a 64-bit module (tcir_long.rs; TC_IR_LONG=1).
-        let mut long_sel = tcir_long::selection(self);
+        // A 64-bit module in IR mode (tcir_long.rs).
+        let mut long_sel = tcir_long::selection(self)?;
         let part = self.partition(
             ir_sel,
             target(),
@@ -1902,7 +1905,7 @@ regs.esp = {stack_pointer:#x};
             );
         }
         // Listed functions the list isn't what keeps in Rust mode: they aren't counted as excluded.
-        // (Not with TC_IR_LONG: there the list does keep a 64-bit function in Rust mode.)
+        // (A 64-bit one is tc's error in IR mode: tcir_long.rs.)
         if let Some(sel) = self.ir_select.filter(|_| long_sel.is_none()) {
             for f in part.funcs.iter().filter(|f| sel.skip.contains(&f.entry)) {
                 let e = f.entry;
@@ -1925,10 +1928,9 @@ regs.esp = {stack_pointer:#x};
             let start = self.buf.len();
             self.cur_cold.set(self.cold.contains(&f.entry));
             if let Some(long) = &mut long_sel {
-                if self.try_ir_long(long, f, &part, blocks) {
-                    boundaries.push(self.buf.len());
-                    continue;
-                }
+                self.try_ir_long(long, f, &part, blocks);
+                boundaries.push(self.buf.len());
+                continue;
             }
             let lowered = match ir_sel {
                 Some(sel) if sel.wants(f.entry, &part) && !self.cur_cold.get() => {
@@ -1978,6 +1980,11 @@ regs.esp = {stack_pointer:#x};
                     .map(|i| i.len())
                     .sum();
                 ir.lowered.push((f.entry, n, instrs));
+                if func::loop_barriers() && !self.module.is_flat_dos() {
+                    let loops = func::loops(self.module, f, &part, blocks);
+                    let line = looplist::line(f, &part, blocks, &loops, &r);
+                    ir.loops.push_str(&line);
+                }
                 // Only the full module tells us whether an indirect wrapper
                 // must also serve direct LLVM callers.
                 if !crate::llvm::Indirect::dispatch_candidate(&r) {
@@ -1998,7 +2005,8 @@ regs.esp = {stack_pointer:#x};
             }
         }
         self.cur_cold.set(false);
-        if let Some(line) = self.ir_select.and_then(|s| s.report(&part, &ir)) {
+        let sel = self.ir_select.filter(|_| long_sel.is_none());
+        if let Some(line) = sel.and_then(|s| s.report(&part, &ir)) {
             log::info!("{line}");
         }
         if ir_sel.is_some() {
@@ -2008,8 +2016,11 @@ regs.esp = {stack_pointer:#x};
             };
             if !self.module.is_dos() && !self.module.is_flat_dos() {
                 let start = std::time::Instant::now();
-                let marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports)
+                let mut marks = callflags::marks(&ir, &part, blocks, &self.mem.bytes, exports)
                     .map_err(anyhow::Error::msg)?;
+                if let Some((entry, ret)) = &self.ir_call_flags {
+                    callflags::with_steps(&mut marks, &ir, entry, ret, &part, blocks);
+                }
                 // A function that returns flags its callers read had them handed at its calls
                 // (front::Formed::need): both analyses must say so.
                 if let Some((entry, ret)) = &self.ir_call_flags {

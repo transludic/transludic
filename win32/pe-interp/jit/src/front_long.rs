@@ -50,6 +50,8 @@ pub struct Env<'a> {
     pub siblings: &'a HashSet<u32>,
     /// The blocks that start with a spin check (`Op::Spin`), and whether every time round.
     pub spins: &'a HashMap<u32, bool>,
+    /// The loop heads that start with a loop barrier (`Op::Barrier`).
+    pub barriers: &'a HashSet<u32>,
 }
 
 /// Every mnemonic the front end lowers. One not listed refuses its function ("no test").
@@ -1214,6 +1216,9 @@ fn lower_or(
             depth: depths.get(&pc).copied().unwrap_or(0),
             ..B::default()
         };
+        if env.barriers.contains(&pc) {
+            b.op(Op::Barrier);
+        }
         if let Some(&each) = env.spins.get(&pc) {
             b.op(Op::Spin(each));
         }

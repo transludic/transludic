@@ -3,8 +3,8 @@
 //! are what the code's x86 encodings say, cut after the stepped instructions.
 
 use super::tests_tables::{Layout, gather, layout, layout_of, module};
+use crate::Module;
 use crate::codegen::Steps;
-use crate::{Module, State};
 
 /// A function with a loop, and one it calls:
 ///   401000: 33 c9            xor ecx, ecx
@@ -54,52 +54,48 @@ fn whole() -> Layout {
     ])
 }
 
-fn steps(interp: bool, forced: &[u32]) -> Option<Steps> {
+fn steps(forced: &[u32]) -> Option<Steps> {
     Some(Steps {
-        interp,
         forced: forced.iter().copied().collect(),
     })
 }
 
-/// Each verr ends its block; the code after it is a block, not a function's entry.
-#[test]
-fn a_block_ends_at_a_step() {
-    let mut want = whole();
-    want.extend(layout(&[
+/// `whole`, cut after each verr.
+fn cut() -> Layout {
+    let mut v = whole();
+    v.extend(layout(&[
         (0x401002, &[0x401002, 0x401004]),
         (0x401007, &[0x401007]),
         (0x401020, &[0x401020]),
         (0x401023, &[0x401023]),
         (0x401026, &[0x401026, 0x401027]),
     ]));
-    let (got, entries) = discover(steps(true, &[]), false);
-    assert_eq!(got, want);
+    v
+}
+
+/// Each verr ends its block; the code after it is a block, not a function's entry.
+#[test]
+fn a_block_ends_at_a_step() {
+    let (got, entries) = discover(steps(&[]), false);
+    assert_eq!(got, cut());
     assert_eq!(entries, [0u32; 0]);
 }
 
-/// No split without steps: neither in an ordinary build, nor where the functions that would
-/// need them stay in Rust mode, nor in a DOS program.
+/// No split without steps: neither in Rust mode nor in a DOS program.
 #[test]
 fn blocks_stay_whole_without_steps() {
     assert_eq!(discover(None, false).0, whole());
-    assert_eq!(discover(steps(false, &[]), false).0, whole());
-    assert_eq!(discover(steps(true, &[]), true).0, whole());
+    assert_eq!(discover(steps(&[]), true).0, whole());
 }
 
 /// TC_IR_STEP: an instruction the IR lowers, in the middle of a block (inc esi), and one that
 /// ends its block already (the call), which changes nothing.
 #[test]
 fn a_block_ends_at_a_forced_step() {
-    let mut want = whole();
+    let mut want = cut();
     want.extend(layout(&[
         (0x40100a, &[0x40100a]),
         (0x40100b, &[0x40100b, 0x40100c]),
     ]));
-    assert_eq!(discover(steps(false, &[0x40100a, 0x40100e]), false).0, want);
-}
-
-/// State::default() steps nothing.
-#[test]
-fn no_steps_by_default() {
-    assert!(State::default().ir_steps.is_none());
+    assert_eq!(discover(steps(&[0x40100a, 0x40100e]), false).0, want);
 }

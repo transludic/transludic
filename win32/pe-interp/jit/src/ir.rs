@@ -554,6 +554,21 @@ pub enum Packed {
     /// paddq, psubq: wrapping qwords.
     AddQ,
     SubQ,
+    /// movmskps, movmskpd, pmovmskb: the top bit of each of `b`'s singles, doubles or bytes,
+    /// lane i's as bit i of the result (Intel SDM vol. 2B MOVMSKPS, MOVMSKPD, PMOVMSKB; runtime
+    /// sse.rs movmskps, movmskpd, ops/mmx.rs pmovmskb). The result is that one integer (no
+    /// `PackedLane` reads it) and `a` is not read. The first two on xmm only.
+    MaskPs,
+    MaskPd,
+    MaskB,
+}
+
+impl Packed {
+    /// Whether the operation is a sign mask (`MaskPs`, `MaskPd`, `MaskB`): its result is one
+    /// integer, as a `Bin`'s, not a vector.
+    pub fn is_mask(self) -> bool {
+        matches!(self, Packed::MaskPs | Packed::MaskPd | Packed::MaskB)
+    }
 }
 
 /// The x87 stack as the interpreter keeps it (runtime fpu.rs): f64 st[8] at S_ST and the top
@@ -1185,6 +1200,8 @@ pub fn verify(r: &Region) -> Result<(), String> {
                                 | MaxPs
                                 | CvtDq2Ps
                                 | CvtPs2Dq(_)
+                                | MaskPs
+                                | MaskPd
                         ))
                         && !matches!(op, CmpPs(8..))
                         && a.iter().chain(b).all(|x| ok_v(*x, i))
@@ -1195,7 +1212,9 @@ pub fn verify(r: &Region) -> Result<(), String> {
                         && match b.ops.get(*of as usize) {
                             Some(Op::Load128(_)) => *lane < 4,
                             Some(Op::Load64(_)) => *lane < 2,
-                            Some(Op::Packed { wide, .. }) => *lane < if *wide { 4 } else { 2 },
+                            Some(Op::Packed { op, wide, .. }) => {
+                                !op.is_mask() && *lane < if *wide { 4 } else { 2 }
+                            }
                             _ => false,
                         }
                 }

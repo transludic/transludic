@@ -3093,14 +3093,16 @@ fn packed(
     let (m, e) = match op {
         AddPs | SubPs | MulPs | DivPs | SqrtPs | CmpPs(_) | MinPs | MaxPs | CvtDq2Ps
         | CvtPs2Dq(_) => (n, "float"),
-        And | Or | Xor | AndN | AddD | SubD | ShlD | ShrD | SarD | PackSD | EqD | GtD => (n, "i32"),
-        ShlQ | ShrQ | AddQ | SubQ => (n / 2, "i64"),
+        And | Or | Xor | AndN | AddD | SubD | ShlD | ShrD | SarD | PackSD | EqD | GtD | MaskPs => {
+            (n, "i32")
+        }
+        ShlQ | ShrQ | AddQ | SubQ | MaskPd => (n / 2, "i64"),
         AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW | UnpackW(_) | MulLW | MulHW
         | MulHUW | AddW | SubW | AddSW | SubSW | SubUW | MaxSW | MinSW | ShlW | ShrW | SarW => {
             (2 * n, "i16")
         }
         AddB | SubB | AddSB | SubSB | AddUB | SubUB | AvgB | MinUB | MaxUB | EqB | GtB
-        | UnpackB(_) | SadB => (4 * n, "i8"),
+        | UnpackB(_) | SadB | MaskB => (4 * n, "i8"),
     };
     let t = format!("<{m} x {e}>");
     for (name, x) in [("a", a), ("b", b)] {
@@ -3132,6 +3134,15 @@ fn packed(
             } else {
                 let _ = writeln!(s, "  {me}r = f{f} {t} {p}, {q}");
             }
+        }
+        // Each lane's sign as one bit: movmskps, movmskpd and pmovmskb to x86-64, the bitmask
+        // operations to wasm, and a compare's own bits when `b` is a compare's result.
+        MaskPs | MaskPd | MaskB => {
+            let _ = writeln!(
+                s,
+                "  {me}c = icmp slt {t} {q}, zeroinitializer\n  {me}k = bitcast <{m} x i1> {me}c to i{m}\n  {me} = zext i{m} {me}k to i32"
+            );
+            return;
         }
         CmpPs(pred) => {
             let c = ["oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord"][pred as usize & 7];
@@ -4377,7 +4388,7 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
                 Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
                     back |= e.to as usize <= i
                 }
-                Op::Packed { wide: true, .. } => packed = true,
+                Op::Packed { wide: true, op, .. } if !op.is_mask() => packed = true,
                 Op::Call(c) => {
                     if short && matches!(b.ops[c.exit.pc as usize], Op::Const(t) if t == r.pc) {
                         return Some(entry);
@@ -5125,7 +5136,7 @@ fn emit_with<'a>(
             && ops.len() <= 192
             && ops
                 .iter()
-                .any(|op| matches!(op, Op::Packed { wide: true, .. }))
+                .any(|op| matches!(op, Op::Packed { wide: true, op, .. } if !op.is_mask()))
             && !ops
                 .iter()
                 .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));

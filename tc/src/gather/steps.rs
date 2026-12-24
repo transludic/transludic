@@ -15,7 +15,7 @@ use crate::codegen::{Steps, carries_on};
 
 impl<'a> Traverse<'a> {
     /// At the very end of a discovery pass, as `split_at_continuations`: split the blocks after
-    /// each stepped instruction. Nothing is stepped in a build that isn't IR mode's.
+    /// each stepped instruction. Only in IR mode (`steps`).
     pub(super) fn split_after_steps(&mut self) {
         let Some(steps) = self.steps.filter(|_| Steps::apply_to(self.module)) else {
             return;

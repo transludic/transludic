@@ -409,7 +409,6 @@ fn run() -> anyhow::Result<()> {
     }
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
     tc::REPORT_INDIRECT.store(args.report_indirect, std::sync::atomic::Ordering::Relaxed);
-    tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
     tc::REGISTER_CALLS.store(args.register_calls, std::sync::atomic::Ordering::Relaxed);
     if let Some(t) = args.target {
         tc::TARGET.set(t).unwrap();

@@ -4,14 +4,12 @@
 //! both write `<crate>/ir/*.ll` for the same build.rs and that a lowered function's wrapper
 //! enters through the same `runtime::tcir::enter`.
 //!
-//! `TC_IR_LONG=1` turns it on, for the functions `TC_IR` / `TC_IR_SKIP` pick (tcir.rs). Without
-//! it tc's output for a 64-bit module is what it was. There is no 64-bit interpreter to run
-//! what isn't lowered, so with `TC_IR_LONG=1` everything must be: tc fails after the module's
-//! last function with every instruction (and function) it didn't lower, each with its address,
-//! its function and the reason (`not_lowered`). `TC_IR_LONG=mixed` is for development while
-//! Rust mode exists: such a function stays Rust mode. Either way `<crate>/ir/unlowered.txt`
-//! lists them, `ir/lowered.txt` the lowered functions, and `ir/gap_exits.txt` those of them
-//! that leave at a trap instruction (int3, ud2, ...) with a translation gap, as Rust mode does.
+//! In IR mode (`TC_IR`) a 64-bit module goes through here, always. Nothing else can run what
+//! isn't lowered (there is no 64-bit interpreter), so everything must be: tc fails after the
+//! module's last function with every instruction (and function) it didn't lower, each with its
+//! address, its function and the reason (`not_lowered`); `<crate>/ir/unlowered.txt` has the
+//! same list. `ir/lowered.txt` lists the lowered functions, and `ir/gap_exits.txt` those that
+//! leave at a trap instruction (int3, ud2, ...) with a translation gap, as Rust mode does.
 //!
 //! THE CONVENTION on tc's side, all of it in the four functions after `ABI`: `wrapper` (the
 //! depth check and `enter`), `c_entry` (the `tcc_` entries compiled code calls), `builtin_entry`
@@ -67,7 +65,10 @@ fn builtin_entry(symbol: &str, func: &str) -> String {
 /// A compile error with a runtime whose features compiled code would ignore, or whose long
 /// mode convention isn't this one.
 fn mode_check() -> String {
-    format!("runtime::ir_mode_check!();\nconst _: () = assert!(runtime::tcir_long::ABI == {ABI});")
+    format!(
+        "runtime::ir_mode_check!({});\nconst _: () = assert!(runtime::tcir_long::ABI == {ABI});",
+        runtime::exit_kind::ABI
+    )
 }
 
 /// The symbol of a builtin's C entry.
@@ -77,16 +78,6 @@ fn builtin_symbol(func: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     format!("tcb_{name}")
-}
-
-/// Whether the environment asks for the long pipeline, and how: Some(true) when everything
-/// must lower (`TC_IR_LONG=1`), Some(false) when the rest may stay Rust mode (`=mixed`).
-fn asked(var: impl Fn(&str) -> Option<String>) -> Option<bool> {
-    match var("TC_IR_LONG").as_deref() {
-        Some("1") => Some(true),
-        Some("mixed") => Some(false),
-        _ => None,
-    }
 }
 
 /// Something that kept a function from being lowered.
@@ -121,14 +112,13 @@ impl Refused {
     }
 }
 
-/// Whether TC_IR and TC_IR_SKIP pick the function (or chunk) at this entry of the partition.
-type Wants = Box<dyn Fn(u32, &Partition) -> bool>;
+/// Why the function (or chunk) at this entry of the partition isn't even tried, if it isn't.
+type LeftOut<'a> = Box<dyn Fn(u32, &Partition) -> Option<&'static str> + 'a>;
 
 /// A run of the long pipeline over a module's functions.
-pub(super) struct Long {
-    /// Everything must lower (`TC_IR_LONG=1`): what doesn't is tc's error at the end.
-    strict: bool,
-    wants: Wants,
+pub(super) struct Long<'a> {
+    /// What `TC_IR` and `TC_IR_SKIP` leave out. It counts as not lowered.
+    left_out: LeftOut<'a>,
     funcs: Vec<ir_long::Func>,
     /// entry, blocks, instructions
     lowered: Vec<(u32, usize, usize)>,
@@ -140,11 +130,10 @@ pub(super) struct Long {
     builtins: RefCell<BTreeMap<String, String>>,
 }
 
-impl Long {
-    fn new(strict: bool, wants: Wants) -> Long {
+impl<'a> Long<'a> {
+    fn new(left_out: LeftOut<'a>) -> Self {
         Long {
-            strict,
-            wants,
+            left_out,
             funcs: Vec::new(),
             lowered: Vec::new(),
             refused: Vec::new(),
@@ -152,16 +141,24 @@ impl Long {
             builtins: RefCell::default(),
         }
     }
+
+    fn picked_by(sel: &'a tcir::Selection) -> Self {
+        Long::new(Box::new(move |pc, part| {
+            if sel.excludes(pc, part) {
+                Some("excluded (TC_IR_SKIP)")
+            } else {
+                (!sel.wants(pc, part)).then_some("not selected (TC_IR)")
+            }
+        }))
+    }
 }
 
-/// The run for this module, if any: `TC_IR_LONG`, 64-bit code, TC_IR's selection, and none
-/// of the Rust-only instrumentation.
-pub(super) fn selection(cg: &CodeGen) -> Option<Long> {
-    let strict = asked(|k| std::env::var(k).ok())?;
-    if !super::long_mode() {
-        return None;
-    }
-    let sel = tcir::selection()?;
+/// The run for this module: 64-bit code in IR mode. An error with the instrumentation that
+/// only Rust mode has.
+pub(super) fn selection<'a>(cg: &CodeGen<'a>) -> Result<Option<Long<'a>>> {
+    let Some(sel) = cg.ir_select.filter(|_| super::long_mode()) else {
+        return Ok(None);
+    };
     let rust_only = [
         ("coverage", super::coverage::on()),
         ("a call profile", func::call_profile_on()),
@@ -169,10 +166,9 @@ pub(super) fn selection(cg: &CodeGen) -> Option<Long> {
         ("TC_FOLD_LOW", cg.fold_low),
     ];
     if let Some((what, _)) = rust_only.iter().find(|(_, on)| *on) {
-        log::warn!("TC_IR_LONG: {what} is Rust mode's: nothing is lowered");
-        return None;
+        anyhow::bail!("TC_IR with {what}: 64-bit code compiled through the IR doesn't have it");
     }
-    Some(Long::new(strict, Box::new(|pc, part| sel.wants(pc, part))))
+    Ok(Some(Long::picked_by(sel)))
 }
 
 impl CodeGen<'_> {
@@ -236,11 +232,12 @@ impl CodeGen<'_> {
                 spins.insert(b, true);
             }
         }
-        // TC_LOOP_BARRIER's calls at loop heads: until the 32-bit pipeline's (ticket 2734) are
-        // on main to follow.
-        if func::loop_barriers() && !func::barrier_heads(self.module, f, part, blocks).is_empty() {
-            bad.push(Refused::plain("loop barrier"));
-        }
+        // The loop barriers, where Rust mode has them (func.rs gen_block).
+        let barriers = if func::loop_barriers() {
+            func::barrier_heads(self.module, f, part, blocks)
+        } else {
+            HashSet::new()
+        };
         // A builtin: by its address under a layout (Rust mode's call_builtin_at64), else by
         // name through a C entry written in finish_ir_long (call_builtin64).
         let unusable = Cell::new(None);
@@ -284,6 +281,7 @@ impl CodeGen<'_> {
             hinted: &hinted,
             siblings: &siblings,
             spins: &spins,
+            barriers: &barriers,
         };
         let r = front_long::lower_or_all(f.entry, &refs, &env);
         if let Err(all) = &r {
@@ -311,7 +309,7 @@ impl CodeGen<'_> {
         }
     }
 
-    /// Lower `f` and write its wrapper, or leave it to Rust mode (false) with the reason noted.
+    /// Lower `f` and write its wrapper, or note why not (false): tc's error at the end.
     pub(super) fn try_ir_long(
         &mut self,
         long: &mut Long,
@@ -319,19 +317,11 @@ impl CodeGen<'_> {
         part: &Partition,
         blocks: &HashMap<u32, Block>,
     ) -> bool {
-        // Left to Rust mode by choice: tc's cold functions (as the 32-bit pipeline leaves
-        // them) and what TC_IR doesn't pick. Where everything must lower, that is said.
-        let left = if self.cur_cold.get() {
-            Some("cold function")
-        } else if !(long.wants)(f.entry, part) {
-            Some("not selected (TC_IR)")
-        } else {
-            None
-        };
-        if let Some(why) = left {
-            if long.strict {
-                long.refused.push((f.entry, Refused::plain(why)));
-            }
+        // What the 32-bit pipeline leaves to Rust mode: what TC_IR doesn't pick, what
+        // TC_IR_SKIP lists, and tc's cold functions (TC_KEEP_FUNCS).
+        let cold = self.cur_cold.get().then_some("cold function");
+        if let Some(why) = (long.left_out)(f.entry, part).or(cold) {
+            long.refused.push((f.entry, Refused::plain(why)));
             return false;
         }
         let r = match self.lower_long(long, f, part, blocks) {
@@ -367,7 +357,7 @@ impl CodeGen<'_> {
     pub(super) fn finish_ir_long(&mut self, outdir: &str, long: Long) -> Result<()> {
         let dir = format!("{outdir}/ir");
         log::info!("{}", summary(&long));
-        if long.strict && !long.refused.is_empty() {
+        if !long.refused.is_empty() {
             // Nothing can run what isn't lowered: the list, in the file and as tc's error.
             std::fs::create_dir_all(&dir)?;
             write_if_changed(&format!("{dir}/unlowered.txt"), reports(&long).1.as_bytes())?;
@@ -401,11 +391,15 @@ impl CodeGen<'_> {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64")) && !names.contains(&n) {
+                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64") || n.ends_with(".ll-wasm32"))
+                    && !names.contains(&n)
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
         }
+        // tools/verify_ir.py (deusex-web) compares this total with the files it checked.
+        log::info!("{}", wrote(&names));
         self.line(mode_check());
         for owner in called {
             self.line(c_entry(owner));
@@ -420,6 +414,16 @@ impl CodeGen<'_> {
         write_if_changed(&format!("{outdir}/build.rs"), BUILD_RS.as_bytes())?;
         Ok(())
     }
+}
+
+/// The log's line for the files written, as tcir.rs words it.
+fn wrote(names: &HashSet<String>) -> String {
+    let native = names.iter().filter(|n| n.ends_with(".ll-x86_64")).count();
+    format!(
+        "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64)",
+        names.len(),
+        names.len() - native
+    )
 }
 
 /// The generated crate's build.rs (tcir_build.rs, written verbatim, as tcir.rs does).
@@ -480,8 +484,7 @@ fn summary(long: &Long) -> String {
     )
 }
 
-/// tc's error where everything must lower (`TC_IR_LONG=1`): every instruction and function
-/// that wasn't, each with its function, its address and text, and the reason.
+/// tc's error when something isn't lowered: every such instruction and function, each with its function, its address and text, and the reason.
 fn not_lowered(long: &Long) -> String {
     let funcs: BTreeSet<u32> = long.refused.iter().map(|r| r.0).collect();
     let mut s = format!(

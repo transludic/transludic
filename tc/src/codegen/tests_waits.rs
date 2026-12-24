@@ -476,6 +476,33 @@ fn a_search_that_starts_over_is_a_wait() {
     );
 }
 
+/// Text converted into a buffer, where a character that needs two places finds one left: the way
+/// round that writes nothing and moves on over nothing repeats itself until the text changes.
+#[test]
+fn a_conversion_out_of_room_is_a_wait() {
+    is_a_wait(
+        "one place left",
+        &[
+            // h: cmp esi,[esp+0x24]; je out
+            &[0x3b, 0x74, 0x24, 0x24, 0x74, 0x24],
+            // a: mov al,[ecx]; test al,al; js b
+            &[0x8a, 0x01, 0x84, 0xc0, 0x78, 0x07],
+            // mov [esi],al; inc esi; inc edi; inc ecx; jmp d
+            &[0x88, 0x06, 0x46, 0x47, 0x41, 0xeb, 0x11],
+            // b: cmp edi,[esp+0x24]; je d
+            &[0x3b, 0x7c, 0x24, 0x24, 0x74, 0x0b],
+            // c: mov [esi],al; add esi,2; add edi,2; add ecx,2
+            &[
+                0x88, 0x06, 0x83, 0xc6, 0x02, 0x83, 0xc7, 0x02, 0x83, 0xc1, 0x02,
+            ],
+            // d: cmp ecx,[esp+0x1c]; jne h
+            &[0x3b, 0x4c, 0x24, 0x1c, 0x75, 0xd6],
+            // out: nop
+            &[0x90],
+        ],
+    );
+}
+
 /// The next character that isn't a blank or in a comment, with the pointer kept in memory: every
 /// way round that stores nothing needs one character to be two at once.
 #[test]

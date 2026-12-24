@@ -267,6 +267,53 @@ fn a_call_or_jump_into_the_data_section_is_followed() {
     }
 }
 
+/// A `jmp [mem]` whose word names the data section, and a word a memory scan reads: neither
+/// makes code of what it names, and where a call led to code there both make its block
+/// enterable by address (Traverse::taken).
+///   401000: e8 fb 10 00 00       call 0x402100
+///   401005: ff 25 00 40 40 00    jmp [0x404000]
+///   402100: xor eax, eax; 402102: inc eax; dec ecx; jnz 402102; 402108: ret
+///   404000: 0x402102 (the loop's head) or 0x402200 (nothing leads there)
+#[test]
+fn a_stored_word_names_code_that_a_call_reached_in_the_data_section() {
+    let code = [
+        0xe8, 0xfb, 0x10, 0x00, 0x00, 0xff, 0x25, 0x00, 0x40, 0x40, 0x00,
+    ];
+    let looped = [0x31, 0xc0, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xfa, 0xc3];
+    // The jump's own word, or one that only the scan reads.
+    for scan in [false, true] {
+        let code = if scan {
+            [&code[..5], &[0xc3]].concat()
+        } else {
+            code.to_vec()
+        };
+        for (word, named) in [(0x40_2102u32, &[0x40_2102][..]), (0x40_2200, &[])] {
+            let mut state = program(&[
+                (0x40_1000, &code),
+                (0x40_2100, &looped),
+                (0x40_2200, &FUNCTION),
+                (0x40_4000, &word.to_le_bytes()),
+            ]);
+            if let Module::Windows(m) = &mut state.module {
+                m.entry_point = 0x40_1000;
+            }
+            let g = Gather {
+                scan_memory: scan,
+                entry_points: vec![EntryPoint::Single(IP::Flat(0x40_1000))],
+                ..Default::default()
+            };
+            let mut t = Traverse::new(&state, &g);
+            t.discover();
+            let layout = layout_of(t.blocks.iter());
+            let blocks = [0x40_2100, 0x40_2102, 0x40_2108];
+            assert_eq!(in_data(&layout), blocks, "{word:x}, scan {scan}");
+            let mut taken = t.taken();
+            taken.retain(|a| DATA.contains(a));
+            assert_eq!(taken, named, "{word:x}, scan {scan}");
+        }
+    }
+}
+
 /// An entry point in the data section is decoded: the module's own, and one given to
 /// discovery (an export, an address of --entry-point or of --entry-points-file, forced or
 /// not: main.rs passes them all this way). Scans are on, to show they don't interfere.

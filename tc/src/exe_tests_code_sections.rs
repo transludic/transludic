@@ -206,6 +206,44 @@ fn an_export_in_a_data_section_stays_an_entry() {
     assert_eq!(m.exports, [BASE + 0x1010, BASE + 0x2020]);
 }
 
+/// A relocated pointer into a data section makes no code there, but code that something else
+/// leads to there is as enterable by address as any (State::taken): the image's call into
+/// .rdata, with a function that has a loop there, and the loop's head stored in .after.
+///   402100: 31 c0    xor eax, eax
+///   402102: ff c0    inc eax
+///   402104: ff c9    dec ecx
+///   402106: 75 fa    jnz 402102
+///   402108: c3       ret
+/// The other pointer in .after that the image has into .rdata, 0x402060, names no block.
+#[test]
+fn a_stored_pointer_to_code_a_call_reached_in_a_data_section_is_kept() {
+    let mut f = image();
+    f[0x700..0x709].copy_from_slice(&[0x31, 0xc0, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xfa, 0xc3]);
+    f[0xe00..0xe04].copy_from_slice(&(BASE + 0x2102).to_le_bytes()); // was 0x401010
+    let mut mem = Memory::default();
+    let Module::Windows(m) = load_exe_at(&mut mem, f, None, None).unwrap() else {
+        panic!("not a Windows module");
+    };
+    assert_eq!(m.reloc_entries, [BASE + 0x1020, BASE + 0x5000]);
+    let word = |at: u32, v: u32| m.reloc_code.contains(&(BASE + at, BASE + v));
+    assert!(word(0x6000, 0x2102) && word(0x6004, 0x2060));
+    let mut state = State {
+        module: Module::Windows(m),
+        mem,
+        ..Default::default()
+    };
+    state.gather(Gather {
+        entry_points: vec![EntryPoint::Single(IP::Flat(BASE + 0x1000))],
+        ..Default::default()
+    });
+    let in_rdata = |at: &u32| (BASE + 0x2000..BASE + 0x3000).contains(at);
+    let mut blocks: Vec<u32> = state.blocks.keys().copied().filter(in_rdata).collect();
+    blocks.sort_unstable();
+    assert_eq!(blocks, [BASE + 0x2100, BASE + 0x2102, BASE + 0x2108]);
+    let taken: Vec<u32> = state.taken.iter().copied().filter(in_rdata).collect();
+    assert_eq!(taken, [BASE + 0x2102]);
+}
+
 /// The loaded image through discovery with every scan on, given what main.rs gives it (the
 /// exports and the pointers stored in data as entry points, the operands as candidates). In
 /// .rdata the export and the call's target are decoded; the pushed address, the pointer
