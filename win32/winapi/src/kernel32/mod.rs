@@ -228,6 +228,8 @@ mod tests_datafile;
 #[cfg(test)]
 mod tests_debug_events;
 #[cfg(test)]
+mod tests_dirchanges_latch;
+#[cfg(test)]
 mod tests_dont_resolve;
 #[cfg(test)]
 mod tests_dosdev;
