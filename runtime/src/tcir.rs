@@ -247,9 +247,10 @@ fn call_leaf_side(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 }
 
 /// Run compiled function `t` (the one at `func`) from `entry`, with a translated function's
-/// contract: returns the address its `ret` returned to. The flags at entry are Rust mode's:
-/// none at the function's own entry (calls end flag liveness), the Context's with DF clear at
-/// the others.
+/// contract: returns the address its `ret` returned to. The function reads no flags of its
+/// caller's (`enter_with_flags` is for one that does): at its own entry they are empty, so that
+/// no old direction flag is left in the state. At the others they are the Context's with DF
+/// clear.
 #[inline(always)]
 pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     if entry == func {
@@ -260,10 +261,11 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     run(ctx, entry, func, t)
 }
 
-/// `enter` for a flat DOS program's function (tc's WindowsModule::flat_dos): its calls pass
-/// flags both ways, so a function's own entry keeps the caller's too, as in Rust mode.
+/// `enter` for a function whose own entry keeps the caller's flags too, as the CPU does: one that
+/// reads them or hands them on (tc callflags.rs), and every one of a flat DOS program (tc's
+/// WindowsModule::flat_dos), whose calls pass flags both ways.
 #[inline(always)]
-pub fn enter_dos(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+pub fn enter_with_flags(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     ctx.cpu.flags.remove(crate::Flags::DF);
     run(ctx, entry, func, t)
 }
@@ -720,6 +722,18 @@ fn left(ctx: &mut Context, pc: u32) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_left(st: *mut u8, pc: u32) -> u64 {
     left(unsafe { ctx_of(st) }, pc)
+}
+
+/// The call of `target`, its return address pushed: where a pointer goes, or a Windows
+/// function. Where the program went on after it, as a body says it.
+///
+/// # Safety
+/// As for `tcir_left`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    let pc = ctx.dispatch(target);
+    left(ctx, pc)
 }
 
 /// The jump to `target`, which has no body the compiled code knows.

@@ -283,6 +283,9 @@ struct Links<'a> {
     caller: Option<&'a Region>,
     sites: Option<&'a indirect::Sites<'a>>,
     profiled: Option<&'a HashMap<u32, String>>,
+    /// In the body form: the targets predicted at each call through a pointer
+    /// (`Indirect::predictions`), by call instruction.
+    predicted: Option<&'a HashMap<u32, Vec<u32>>>,
     /// Shared between the caller and promoted bodies so signatures agree.
     reusable: &'a [u32],
     signatures: Option<&'a HashMap<u32, abi::Signature>>,
@@ -298,6 +301,8 @@ struct Links<'a> {
     row: Option<&'static crate::calls::Row>,
     /// The functions that read the flags they are entered with; None: every one may.
     reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    /// The module's function has an instruction that writes the direction flag.
+    writes_direction: bool,
     /// The body for the middle takes the function's start too.
     mid_start: bool,
     facts: Option<&'a BodyFacts>,
@@ -400,6 +405,8 @@ struct Lx<'a> {
     /// Possible targets for a checked indirect call at this block's end.
     indirect: &'a [&'a Region],
     profiled: Option<&'a HashMap<u32, String>>,
+    /// `Links::predicted`.
+    predicted: Option<&'a HashMap<u32, Vec<u32>>>,
     /// Nested calls from promoted callbacks use their ordinary shims.
     callback_body: bool,
     values: Option<abi::Signature>,
@@ -415,6 +422,7 @@ struct Lx<'a> {
     /// As in `Links`.
     row: Option<&'static crate::calls::Row>,
     reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    writes_direction: bool,
     flag_returns: Option<&'a std::collections::BTreeSet<u32>>,
     /// This is the body for the middle: %esp isn't what it was at the function's start.
     mid: bool,
@@ -3786,13 +3794,16 @@ pub fn module_tc_body(
     let mut inlined = leaf::select(r, by_pc, resolve);
     inlined.retain(|l| leaf::inline_return(l));
     inlined.insert(0, r);
+    let predicted = plan.predictions(r);
     let links = Links {
         row: Some(row),
+        predicted: Some(&predicted),
         depths: plan.depths,
         caller: Some(r),
         by_pc: Some(by_pc),
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
+        writes_direction: plan.direction.contains(&r.pc),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
         wasm: plan.wasm,
@@ -5217,6 +5228,7 @@ fn emit_with<'a>(
                 || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
             row: links.row,
             reads_flags: links.reads_flags,
+            writes_direction: links.writes_direction,
             flag_returns: links.returns_flags,
             mid: matches!(mode, EntryMode::OtherEntry),
             facts: links.facts,
@@ -5229,6 +5241,7 @@ fn emit_with<'a>(
             callback_body,
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             profiled: links.profiled,
+            predicted: links.predicted,
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
             exchange,

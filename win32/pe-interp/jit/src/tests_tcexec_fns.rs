@@ -596,6 +596,7 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_maskmov", "void", &["ptr", "i32", "i32", "i32"]),
     // llvm_body.rs:
     ("tcir_left", "i64", &["ptr", "i32"]),
+    ("tcir_call", "i64", &["ptr", "i32"]),
     ("tcir_jump", "i64", &["ptr", "i32"]),
     ("tcir_leave", "i64", &["ptr", "i32", "i32"]),
 ];
@@ -636,6 +637,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_maskmov as *const () as usize,
         // llvm_body.rs:
         t::tcir_left as *const () as usize,
+        call_out as *const () as usize,
         t::tcir_jump as *const () as usize,
         t::tcir_leave as *const () as usize,
     ]
@@ -650,6 +652,11 @@ fn registers() -> bool {
 thread_local! {
     /// Where a body left to the runtime, and how: what `t_X` returns in the other form.
     static LEFT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `tcir_call` for these tests: what is called runs as a `tcc_X` does (`callee`).
+extern "C-unwind" fn call_out(st: *mut u8, target: u32) -> u64 {
+    unsafe { runtime::tcir::tcir_left(st, callee(st, target)) }
 }
 
 /// `tcir_jump` for `check`, which goes on in the interpreter itself.
