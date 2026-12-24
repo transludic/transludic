@@ -1,7 +1,6 @@
 //! Which function an indirect call likely reaches, from the code alone:
 //! callbacks and method tables that the program fills at startup, in one
-//! module (`sites`) or through a setter that another module exports
-//! (`setter_sites`, `looked_up`). Everything here is a prediction. The field
+//! module (`sites`). Everything here is a prediction. The field
 //! can be reassigned, the receiver can be unrelated, or a callee may clobber
 //! a nominally saved register. Never use it to remove a guest load or the
 //! comparison with the actual target.
@@ -16,8 +15,6 @@ enum Source {
     Argument(u32),
     /// What the function at this address returned.
     Returned(u32),
-    /// What the indirect call that ends this block returned.
-    Result(usize),
     /// The word at this address plus a constant.
     Global(u32, u32),
 }
@@ -80,11 +77,10 @@ impl<'a> Flow<'a> {
                             work.push((from, args[k as usize], off));
                         } else if k == 0 && off == 0 {
                             let prev = &self.r.blocks[from];
-                            if let Some(Op::Call(c)) = prev.ops.last() {
-                                result.insert(match constant(prev, c.exit.pc) {
-                                    Some(pc) => Source::Returned(pc),
-                                    None => Source::Result(from),
-                                });
+                            if let Some(Op::Call(c)) = prev.ops.last()
+                                && let Some(pc) = constant(prev, c.exit.pc)
+                            {
+                                result.insert(Source::Returned(pc));
                             }
                         }
                     }
@@ -156,15 +152,6 @@ impl<'a> Callbacks<'a> {
             functions,
             arguments,
         }
-    }
-
-    /// The functions passed to `pc`, in any of its arguments.
-    fn passed(&self, pc: u32) -> BTreeSet<u32> {
-        self.arguments
-            .range((pc, 0)..=(pc, u32::MAX))
-            .flat_map(|(_, list)| list)
-            .copied()
-            .collect()
     }
 
     /// Indirect call -> its likely targets, at most four, all in this module.
@@ -279,110 +266,6 @@ impl<'a> Callbacks<'a> {
                 }
                 if (1..=4).contains(&targets.len()) {
                     out.insert(c.exit.at, targets.into_iter().collect());
-                }
-            }
-        }
-        out
-    }
-
-    /// The exported functions that keep their first argument in a global
-    /// that this module calls through: call site -> that function. Two
-    /// modules agree on it from the program's layout alone, and the one that
-    /// passes the callback can predict what the other calls (`looked_up`).
-    pub fn setter_sites(&self, exports: &BTreeSet<u32>) -> BTreeMap<u32, u32> {
-        let mut slots = BTreeMap::<u32, u32>::new();
-        for r in self.regions.iter().filter(|r| exports.contains(&r.pc)) {
-            // Only in the function's first block is ESP the one it is entered with.
-            let Some(b) = r.blocks.iter().find(|b| b.pc == r.pc) else {
-                continue;
-            };
-            for op in &b.ops {
-                if let Op::Store {
-                    size: 4, addr, val, ..
-                } = *op
-                    && let Some(slot) = constant(b, addr)
-                    && let Op::Load {
-                        size: 4,
-                        addr: from,
-                        ..
-                    } = b.ops[val as usize]
-                    && ranges::displacement(&b.ops, from) == Some((ESP, 4))
-                {
-                    let setter = slots.entry(slot).or_insert(r.pc);
-                    *setter = r.pc.min(*setter);
-                }
-            }
-        }
-        let mut out = BTreeMap::new();
-        if slots.is_empty() {
-            return out;
-        }
-        for (_, b, c) in self.regions.iter().flat_map(calls) {
-            if let Op::Load { size: 4, addr, .. } = b.ops[c.exit.pc as usize]
-                && let Some(setter) = constant(b, addr).and_then(|slot| slots.get(&slot))
-            {
-                out.insert(c.exit.at, *setter);
-            }
-        }
-        out
-    }
-
-    /// The callbacks this module hands to functions it looks up by name: a
-    /// loader calls through the word at `lookup` (GetProcAddress's import
-    /// slot) and passes one of its own arguments on as the result's first.
-    /// `named` has the functions of other modules with the name at an
-    /// address. One of those functions -> the callbacks it is given. A loader
-    /// that is passed more than one function gives no prediction.
-    pub fn looked_up(
-        &self,
-        lookup: u32,
-        named: impl Fn(u32) -> Vec<u32>,
-    ) -> BTreeMap<u32, BTreeSet<u32>> {
-        let mut out = BTreeMap::<u32, BTreeSet<u32>>::new();
-        for r in self.regions {
-            let passed = self.passed(r.pc);
-            let (Some(&callback), 1) = (passed.first(), passed.len()) else {
-                continue;
-            };
-            let flow = Flow::new(r);
-            let mut lookups = BTreeMap::new();
-            for (i, b, c) in calls(r).filter(|(_, b, c)| constant(b, c.exit.pc).is_none()) {
-                // GetProcAddress(module, name)
-                if let Some(&(_, name)) = pushed(b, c).iter().rev().find(|(slot, _)| *slot == 8)
-                    && let Some(name) = constant(b, name)
-                    && flow
-                        .sources(i, c.exit.pc)
-                        .contains(&Source::Global(lookup, 0))
-                {
-                    lookups.insert(i, named(name));
-                }
-            }
-            if lookups.is_empty() {
-                continue;
-            }
-            for (i, b, c) in calls(r).filter(|(_, b, c)| constant(b, c.exit.pc).is_none()) {
-                let argument = |v: V| {
-                    matches!(b.ops[v as usize], Op::Load { size: 4, addr, .. }
-                        if stack_slot(b, addr))
-                        || flow
-                            .sources(i, v)
-                            .iter()
-                            .any(|s| matches!(s, Source::Argument(_)))
-                };
-                if !pushed(b, c)
-                    .iter()
-                    .any(|&(slot, v)| slot == 4 && argument(v))
-                {
-                    continue;
-                }
-                for src in flow.sources(i, c.exit.pc) {
-                    if let Source::Result(at) = src
-                        && let Some(setters) = lookups.get(&at)
-                    {
-                        for &setter in setters {
-                            out.entry(setter).or_default().insert(callback);
-                        }
-                    }
                 }
             }
         }

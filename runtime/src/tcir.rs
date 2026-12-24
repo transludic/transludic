@@ -192,50 +192,6 @@ pub fn call_leaf(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     pc
 }
 
-/// An indirect-only body folds the entry flags, exit protocol and depth
-/// decrement into its LLVM function. Check for interrupts here, before any
-/// state write. The normal path can then tail-call the compiled entry.
-///
-/// # Safety
-/// The entry must have been compiled for this ABI and Context layout.
-#[inline(always)]
-pub unsafe fn enter_dispatch(
-    ctx: &mut Context,
-    entry: u32,
-    t: unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u32,
-) -> u32 {
-    if ctx.depth >= crate::max_depth() {
-        return entry;
-    }
-    ctx.depth += 1;
-    let mem = ctx.memory.base_ptr();
-    unsafe { t(cpu_ptr(ctx), mem, entry) }
-}
-
-/// A checked primary call to a dispatch-only wrapper in another image.
-/// The callee is responsible for the same depth decrement as in
-/// `enter_dispatch`. A pending interrupt leaves all state untouched.
-///
-/// # Safety
-/// `st` and `mem` are the running Context and its guest memory as passed
-/// to compiled code. `t` must match the live binding at `entry`. `next` is
-/// u64::MAX or a continuation that overwrites all arithmetic flags.
-#[inline(always)]
-pub unsafe fn enter_profiled_dispatch(
-    st: *mut u8,
-    mem: *mut u8,
-    entry: u32,
-    next: u64,
-    t: unsafe extern "C-unwind" fn(*mut u8, *mut u8, u64) -> u32,
-) -> u32 {
-    let ctx = unsafe { ctx_of(st) };
-    if ctx.depth >= crate::max_depth() {
-        return entry;
-    }
-    ctx.depth += 1;
-    unsafe { t(cpu_ptr(ctx), mem, next) }
-}
-
 /// A side entry can have live flags, and leave in any way (`enter`).
 #[cold]
 #[inline(never)]

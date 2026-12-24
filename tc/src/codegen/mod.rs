@@ -1982,11 +1982,7 @@ regs.esp = {stack_pointer:#x};
                     let line = looplist::line(f, &part, blocks, &loops, &r);
                     ir.loops.push_str(&line);
                 }
-                // Only the full module tells us whether an indirect wrapper
-                // must also serve direct LLVM callers.
-                if !crate::llvm::Indirect::dispatch_candidate(&r) {
-                    self.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
-                }
+                self.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
                 ir.regions.push(r);
                 // Under their own key, not the last Rust function's (issue 2435).
                 *self.struct_stats.entry("ir").or_default() += 1;
