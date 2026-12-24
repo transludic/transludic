@@ -339,9 +339,17 @@ fn child(name: &str, mode: &str) -> (bool, String) {
 /// The translated function, and code that is none.
 const SRC: u32 = 0xD_0000;
 const OTHER: u32 = 0xD_0100;
-/// mov eax, imm32; ret, padded to two dwords.
-const fn returns(v: u8) -> [u8; 8] {
-    [0xb8, v, 0x11, 0, 0, 0xc3, 0xcc, 0xcc]
+/// The routines' size in dwords.
+const DWORDS: u32 = 6;
+/// Where their immediate byte is: past the 16 bytes a changed copy is known by (code_copy.rs).
+const IMM: i32 = 17;
+/// mov ecx, 0x01010101; mov ecx, 0x02020202; mov ecx, 0x03030303; nop; mov eax, imm32; ret,
+/// padded to six dwords.
+const fn returns(v: u8) -> [u8; 24] {
+    [
+        0xb9, 1, 1, 1, 1, 0xb9, 2, 2, 2, 2, 0xb9, 3, 3, 3, 3, 0x90, 0xb8, v, 0x11, 0, 0, 0xc3,
+        0xcc, 0xcc,
+    ]
 }
 
 /// Calls of `routine`.
@@ -351,6 +359,7 @@ static TRANSLATED: AtomicU32 = AtomicU32::new(0);
 fn routine(ctx: &mut Context, entry: u32) -> u32 {
     assert_eq!(entry, SRC, "entered at");
     TRANSLATED.fetch_add(1, Ordering::Relaxed);
+    ctx.cpu.regs.ecx = 0x0303_0303;
     ctx.cpu.regs.eax = 0x1111;
     ctx.pop32()
 }
@@ -359,7 +368,9 @@ static FUNCS: [(u32, FuncFn); 1] = [(SRC, routine)];
 
 /// A function copied with `rep movs` and called at the copy: its translation runs, once per
 /// call. Patched after the copy (issue 58), or with other code copied over it (issue 905), the
-/// bytes there run instead. A process of its own: the records are the program's.
+/// bytes there run instead. Nothing is noted when the copy is made: dispatch finds the function
+/// by the bytes at the copy and compares them at every call (runtime code_copy.rs). A process
+/// of its own: what dispatch knows of an address is the program's.
 #[test]
 fn tc_rep_movs_code_copy() {
     if std::env::var_os(CHILD).is_none() {
@@ -370,7 +381,7 @@ fn tc_rep_movs_code_copy() {
     let copy = |a: &mut CodeAssembler, from: u32| {
         a.mov(esi, from)?;
         a.mov(edi, ebp)?;
-        a.mov(ecx, 2)?;
+        a.mov(ecx, DWORDS)?;
         a.rep().movsd()
     };
     // (name, body, eax, edx (None: not looked at), the translation's runs)
@@ -389,7 +400,7 @@ fn tc_rep_movs_code_copy() {
             case("byte by byte, called twice", move |a| {
                 a.mov(esi, SRC)?;
                 a.mov(edi, ebp)?;
-                a.mov(ecx, 8)?;
+                a.mov(ecx, 4 * DWORDS)?;
                 a.rep().movsb()?;
                 a.call(ebp)?;
                 a.mov(edx, eax)?;
@@ -404,7 +415,7 @@ fn tc_rep_movs_code_copy() {
         (
             case("patched", move |a| {
                 copy(a, SRC)?;
-                a.mov(byte_ptr(ebp + 1), 0x22)?;
+                a.mov(byte_ptr(ebp + IMM), 0x22)?;
                 a.call(ebp)?;
                 a.ret()
             }),
@@ -413,17 +424,11 @@ fn tc_rep_movs_code_copy() {
             0,
         ),
         (
-            case("vector copy overwritten from a data page", move |a| {
-                a.mov(esi, SRC)?;
-                a.mov(edi, ebp)?;
-                a.mov(ecx, 4)?;
-                a.rep().movsd()?;
+            case("copy overwritten from a data page", move |a| {
+                copy(a, SRC)?;
                 a.call(ebp)?;
                 a.mov(edx, eax)?;
-                a.mov(esi, DATA)?;
-                a.mov(edi, ebp)?;
-                a.mov(ecx, 4)?;
-                a.rep().movsd()?;
+                copy(a, DATA)?;
                 a.call(ebp)?;
                 a.ret()
             }),
@@ -438,8 +443,8 @@ fn tc_rep_movs_code_copy() {
                     copy(a, SRC)?;
                     a.call(ebp)?;
                     a.mov(edx, eax)?;
-                    a.mov(esi, DATA + 1)?;
-                    a.lea(edi, dword_ptr(ebp + 1))?;
+                    a.mov(esi, DATA + IMM as u32)?;
+                    a.lea(edi, dword_ptr(ebp + IMM))?;
                     a.mov(ecx, 1)?;
                     a.rep().movsb()?;
                     a.call(ebp)?;
@@ -451,17 +456,20 @@ fn tc_rep_movs_code_copy() {
             1,
         ),
         (
-            case("first dword overwritten from a data page", move |a| {
-                copy(a, SRC)?;
-                a.call(ebp)?;
-                a.mov(edx, eax)?;
-                a.mov(esi, DATA)?;
-                a.mov(edi, ebp)?;
-                a.mov(ecx, 1)?;
-                a.rep().movsd()?;
-                a.call(ebp)?;
-                a.ret()
-            }),
+            case(
+                "the immediate's dword overwritten from a data page",
+                move |a| {
+                    copy(a, SRC)?;
+                    a.call(ebp)?;
+                    a.mov(edx, eax)?;
+                    a.mov(esi, DATA + 16)?;
+                    a.lea(edi, dword_ptr(ebp + 16))?;
+                    a.mov(ecx, 1)?;
+                    a.rep().movsd()?;
+                    a.call(ebp)?;
+                    a.ret()
+                },
+            ),
             0x1144,
             Some(0x1111),
             1,

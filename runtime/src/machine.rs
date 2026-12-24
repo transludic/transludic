@@ -449,8 +449,8 @@ impl Context {
             self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
             return self.run_builtin(pc, b);
         }
-        // Not cached under the copy's address: the copy is checked against the original once,
-        // and could be replaced later.
+        // Code the program copied from a translated function (code_copy.rs). Not cached under
+        // the copy's address: the copy is compared with the original at every dispatch.
         if let Some(src) = self.copied_code(pc) {
             if let Some((f, entry)) = self.lookup_func(src) {
                 return f(self, entry);

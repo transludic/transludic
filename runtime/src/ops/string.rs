@@ -106,8 +106,6 @@ impl Context {
         {
             let n = n as usize;
             self.memory.bytes.copy_within(s..s + n, d);
-            // After the bytes land: a dispatch in between would compare the old ones (issue 905).
-            self.note_copy(gd, n as u32, gs);
             if cfg!(feature = "seg-bases") {
                 crate::dos::copied(gd, n as u32);
             }
@@ -120,10 +118,6 @@ impl Context {
             1 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsb(segment)),
             2 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsw(segment)),
             _ => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsd(segment)),
-        }
-        // After the bytes land, as above (issue 2939). (Real mode: no 32-bit code is copied.)
-        if !self.cpu.real_mode {
-            crate::code_copy::recheck_loop(gd, n, size, self.cpu.flags.contains(Flags::DF));
         }
     }
 
@@ -420,15 +414,12 @@ impl Context {
         {
             let (s, d, n) = (s as usize, d as usize, n as usize);
             self.memory.bytes.copy_within(s..s + n, d);
-            self.note_copy(d as u32, n as u32, s as u32);
             self.cpu64.regs.rsi += n as u64;
             self.cpu64.regs.rdi += n as u64;
             self.cpu64.regs.rcx = 0;
             return;
         }
         self.rep64(Rep::REP, |ctx: &mut Context| ctx.movs64(size));
-        let down = self.cpu.flags.contains(Flags::DF);
-        crate::code_copy::recheck_loop(d as u32, n, size, down);
     }
 
     /// `rep stos` counterpart of `rep_movs64` (MSVC's inlined memset is `rep stosb`).

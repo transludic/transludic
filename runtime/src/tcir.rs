@@ -638,7 +638,7 @@ pub unsafe extern "C-unwind" fn tcir_maskmov(st: *mut u8, addr: u32, v: u32, mas
 
 /// `rep movs` of `size`-byte elements, its source through segment register `seg` (as get_sreg
 /// numbers them), the state written back (jit ir::Op::RepStr): the call Rust mode makes (tc
-/// string.rs), which also notes code copied to run elsewhere (code_copy.rs).
+/// string.rs).
 ///
 /// # Safety
 /// `st` is the `st` a compiled function was entered with.
@@ -666,11 +666,6 @@ pub unsafe extern "C-unwind" fn tcir_rep_movs(st: *mut u8, size: u32, seg: u32) 
                 7 => std::ptr::copy(s, d, 7),
                 _ => std::ptr::copy(s, d, 8),
             }
-        }
-        // Keep the short data-copy path free of calls. A copy that
-        // needs bookkeeping still has its original CPU state here.
-        if !ctx.untracked_copy(dst, len as u32, src) {
-            return finish_movs(ctx, len as u32);
         }
         ctx.cpu.regs.esi = src.wrapping_add(len as u32);
         ctx.cpu.regs.edi = dst.wrapping_add(len as u32);
@@ -720,8 +715,7 @@ fn flat_copy(ctx: &Context, bytes: u32) -> bool {
     valid(r.esi) && valid(r.edi) && (r.edi <= r.esi || r.edi - r.esi >= bytes)
 }
 
-/// Record a completed flat copy before advancing the CPU, just like
-/// rep_movs32. This also invalidates a stale copied-code check (issue 905).
+/// Advance the CPU past a completed flat copy, just like rep_movs32.
 ///
 /// # Safety
 /// As for `tcir_movsd_bulk`, after a successful check and a copy of
@@ -735,8 +729,6 @@ pub unsafe extern "C-unwind" fn tcir_movsd_done(st: *mut u8) {
 
 #[inline(never)]
 fn finish_movs(ctx: &mut Context, bytes: u32) {
-    let r = &ctx.cpu.regs;
-    ctx.note_copy(r.edi, bytes, r.esi);
     let r = &mut ctx.cpu.regs;
     r.esi = r.esi.wrapping_add(bytes);
     r.edi = r.edi.wrapping_add(bytes);
@@ -764,10 +756,6 @@ macro_rules! movsd_vectors {
             // A lower destination may overlap, so this is memmove.
             unsafe {
                 std::ptr::copy(p.add(src as usize), p.add(dst as usize), 4 * $count);
-            }
-            if !ctx.untracked_copy(dst, 4 * $count, src) {
-                // The original pre-copy registers are still committed.
-                return unsafe { tcir_movsd_done(st) };
             }
             ctx.cpu.regs.esi = src.wrapping_add(4 * $count);
             ctx.cpu.regs.edi = dst.wrapping_add(4 * $count);
