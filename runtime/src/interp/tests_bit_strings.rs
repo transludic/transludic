@@ -140,3 +140,85 @@ fn bswap_r16_zeroes_low_word_as_on_processor() {
         }
     }
 }
+
+/// CMOVcc with a memory source reads memory even when the condition is false (Intel SDM vol. 2A
+/// CMOVcc), so a faulting source address still faults; valid 16- and 32-bit loads preserve high
+/// halves and leave flags unchanged.
+#[test]
+fn cmovcc_reads_memory_when_condition_false() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // Valid memory cases (16-bit and 32-bit, condition true and false).
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let ptr = 0x2_0000u32;
+    ctx.memory.write::<u32>(ptr, 0xdead_2222);
+
+    let cmovne32 = iced_x86::Decoder::with_ip(
+        32,
+        &[0x0f, 0x45, 0x01],
+        INS as u64,
+        iced_x86::DecoderOptions::NONE,
+    )
+    .decode();
+    let cmovne16 = iced_x86::Decoder::with_ip(
+        32,
+        &[0x66, 0x0f, 0x45, 0x01],
+        INS as u64,
+        iced_x86::DecoderOptions::NONE,
+    )
+    .decode();
+
+    // Condition false (ZF=1): destination unchanged.
+    ctx.cpu.regs.eax = 0x1111_aaaa;
+    ctx.cpu.regs.ecx = ptr;
+    ctx.cpu.flags = Flags::ZF;
+    step(&mut ctx, &cmovne32);
+    assert_eq!(ctx.cpu.regs.eax, 0x1111_aaaa);
+    step(&mut ctx, &cmovne16);
+    assert_eq!(ctx.cpu.regs.eax, 0x1111_aaaa);
+
+    // Condition true (ZF=0): 16-bit form updates low 16 bits preserving upper 16; 32-bit updates all.
+    ctx.cpu.flags = Flags::empty();
+    step(&mut ctx, &cmovne16);
+    assert_eq!(ctx.cpu.regs.eax, 0x1111_2222);
+    step(&mut ctx, &cmovne32);
+    assert_eq!(ctx.cpu.regs.eax, 0xdead_2222);
+
+    // Faulting memory case (ZF=1, condition false): must still fault with SIGSEGV.
+    let name = concat!(module_path!(), "::cmovcc_false_fault_child");
+    let name = name.split_once("::").map_or(name, |(_, n)| n);
+    let exe = std::env::current_exe().expect("this test's path");
+    let o = std::process::Command::new(exe)
+        .args(["--exact", "--ignored", "--test-threads=1", name])
+        .output()
+        .expect("the child ran");
+    assert_eq!(
+        o.status.signal(),
+        Some(11),
+        "expected SIGSEGV on false cmovne [prot_none], got {:?}: {}",
+        o.status,
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+#[ignore = "cmovcc_reads_memory_when_condition_false runs it"]
+fn cmovcc_false_fault_child() {
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let host = &mut ctx.memory[0x5_0000..][0] as *mut u8 as usize;
+    let page = 0x5_0000 + (host.wrapping_neg() as u32 & (PAGE - 1)) + PAGE;
+    let at = &mut ctx.memory[page..][0] as *mut u8 as *mut c_void;
+    assert_eq!(unsafe { mprotect(at, PAGE as usize, 0) }, 0);
+
+    let i = iced_x86::Decoder::with_ip(
+        32,
+        &[0x0f, 0x45, 0x01],
+        INS as u64,
+        iced_x86::DecoderOptions::NONE,
+    )
+    .decode();
+    ctx.cpu.regs.eax = 0x1111;
+    ctx.cpu.regs.ecx = page;
+    ctx.cpu.flags = Flags::ZF;
+    step(&mut ctx, &i);
+}

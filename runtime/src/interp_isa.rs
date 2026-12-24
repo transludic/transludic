@@ -1532,11 +1532,14 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         }
         Cmove | Cmovne | Cmovb | Cmovae | Cmova | Cmovbe | Cmovs | Cmovns | Cmovl | Cmovge
         | Cmovg | Cmovle | Cmovo | Cmovno | Cmovp | Cmovnp => {
-            // The destination is written whether or not the condition holds.
+            // Intel SDM vol. 2A CMOVcc (Operation: temp := SRC; IF condition THEN DEST := temp):
+            // memory operands are always read regardless of the condition.
+            let src = get(ctx, i, 1);
+            let dst = get(ctx, i, 0);
             let v = if cond(ctx, i.condition_code()) {
-                get(ctx, i, 1)
+                src
             } else {
-                get(ctx, i, 0)
+                dst
             };
             set(ctx, i, 0, v);
         }
