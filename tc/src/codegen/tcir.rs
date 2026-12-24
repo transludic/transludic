@@ -1061,8 +1061,10 @@ impl CodeGen<'_> {
             std::env::var("TC_IR_ADDR").ok().as_deref(),
         );
         plan.depths = Some(&ir.depths);
-        plan.registers = (super::REGISTER_CALLS.load(std::sync::atomic::Ordering::Relaxed))
-            .then_some(&crate::calls::X86_64);
+        // Calls between lowered functions pass the guest's registers in host registers on
+        // x86-64 and in locals on wasm (jit llvm_body.rs, calls.rs). Other targets build the
+        // portable modules, which keep them in the CPU state, until they have a row.
+        plan.registers = Some(&crate::calls::X86_64);
         plan.wasm = target == Some(super::Target::Wasm);
         let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();

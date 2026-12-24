@@ -134,9 +134,6 @@ struct Args {
     /// any size) or wasm. Without it the output does for both
     #[argh(option)]
     target: Option<tc::Target>,
-    /// calls between functions lowered to IR pass the registers in host registers (x86-64) or wasm locals
-    #[argh(switch)]
-    register_calls: bool,
     /// with --layout and --builtins: write the program crate's builtin table to this file
     /// and exit (--exe is ignored)
     #[argh(option)]
@@ -393,7 +390,6 @@ fn run() -> anyhow::Result<()> {
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
     tc::REPORT_INDIRECT.store(args.report_indirect, std::sync::atomic::Ordering::Relaxed);
     tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
-    tc::REGISTER_CALLS.store(args.register_calls, std::sync::atomic::Ordering::Relaxed);
     if let Some(t) = args.target {
         tc::TARGET.set(t).unwrap();
     }

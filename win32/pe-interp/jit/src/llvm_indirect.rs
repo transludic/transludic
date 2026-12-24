@@ -35,7 +35,8 @@ pub struct Indirect<'a> {
     pub(super) returns_flags: Option<BTreeSet<u32>>,
     /// The functions that read the flags they are entered with; None: every one may.
     pub reads_flags: Option<BTreeSet<u32>>,
-    /// tc --calls registers: the x86-64 modules are written in llvm_body.rs's form.
+    /// The row of the x86-64 modules (llvm_body.rs's form; tc always sets it, and writes the
+    /// wasm32 modules in that form too). None: the portable form, the registers in the state.
     pub bodies: BodyFacts,
     pub registers: Option<&'static crate::calls::Row>,
 }

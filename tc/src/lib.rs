@@ -36,7 +36,7 @@ mod tests_tcgeneric {
     pub(crate) fn wasm_loads(_ll: &str, _wasm: &str) {}
 }
 pub use codegen::func::x87_test_plan;
-pub use codegen::{REGISTER_CALLS, RUSTFMT, SSE32, TARGET, Target};
+pub use codegen::{RUSTFMT, SSE32, TARGET, Target};
 
 /// tc --report-indirect (State::report_indirect).
 pub static REPORT_INDIRECT: std::sync::atomic::AtomicBool =
