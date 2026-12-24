@@ -12,6 +12,8 @@
 
 #[path = "tests_refused_chunk.rs"]
 mod chunk;
+#[path = "tests_refused_steps.rs"]
+mod steps;
 #[allow(dead_code)] // what only theseus-jit's harness reads
 #[path = "../../../win32/pe-interp/jit/src/tests_tcexec_refused_cases.rs"]
 mod tests_tcexec_refused_cases;
@@ -99,6 +101,11 @@ fn program(cases: Vec<Case>) -> Program {
 }
 
 fn translate(p: &Program, out: &Path) -> anyhow::Result<()> {
+    translate_with(p, out, None)
+}
+
+/// `steps`: the instructions left to an interpreter step (State::ir_steps).
+fn translate_with(p: &Program, out: &Path, steps: Option<super::Steps>) -> anyhow::Result<()> {
     // As `tc --no-rustfmt --sse`, the options of the programs refusals.py reads.
     crate::RUSTFMT.store(false, std::sync::atomic::Ordering::Relaxed);
     crate::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -123,6 +130,7 @@ fn translate(p: &Program, out: &Path) -> anyhow::Result<()> {
             image_size: p.image.len() as u32,
             ..Default::default()
         }),
+        ir_steps: steps,
         ..Default::default()
     };
     s.mem.reserve(
@@ -306,6 +314,8 @@ enum How {
 struct Loaded {
     /// Block address -> its function's code; none if `lowering` refused it.
     owner: BTreeMap<u32, Option<Code>>,
+    /// The blocks tc gave no entry: the interpreter's in the code map.
+    dropped: BTreeSet<u32>,
     /// `tcir_xmm_off`, 0 if no module reads it.
     xmm_off: usize,
 }
@@ -564,9 +574,15 @@ fn load(out: &Path) -> &'static Loaded {
     assert!(!code.is_empty(), "no wrapper found in the generated code");
     let list = text.split_once("const FUNCS: ").unwrap().1;
     let list = &list[..list.find("];").unwrap()];
-    let owner = list
-        .lines()
-        .filter_map(|l| l.trim_start().strip_prefix("(0x"))
+    let rows = || {
+        list.lines()
+            .filter_map(|l| l.trim_start().strip_prefix("(0x"))
+    };
+    let dropped = rows()
+        .filter(|l| l.contains("interp_api::dropped"))
+        .map(hex)
+        .collect();
+    let owner = rows()
         .map(|l| {
             // A block tc dropped (runtime::interp_api::dropped) has no function.
             let f = l.split_once("f_").map(|(_, f)| f);
@@ -574,7 +590,11 @@ fn load(out: &Path) -> &'static Loaded {
         })
         .collect();
     let xmm_off = symbol("tcir_xmm_off");
-    LOADED.get_or_init(|| Loaded { owner, xmm_off })
+    LOADED.get_or_init(|| Loaded {
+        owner,
+        dropped,
+        xmm_off,
+    })
 }
 
 fn regs(ctx: &Context) -> Regs {
@@ -603,8 +623,11 @@ struct Xmm([u8; 256]);
 /// Runs every case on the CPU and translated; what differs, except what `known_wrong` allows.
 fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
     let funcs: Vec<(u32, FuncFn)> = (l.owner.iter())
-        .filter(|(_, c)| c.is_some())
-        .map(|(&a, _)| (a, call as FuncFn))
+        .filter_map(|(&a, c)| match c {
+            Some(_) => Some((a, call as FuncFn)),
+            None if l.dropped.contains(&a) => Some((a, runtime::interp_api::dropped as FuncFn)),
+            None => None,
+        })
         .collect();
     let memory = runtime::Memory::leak_new(SIZE);
     let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], funcs.leak());
