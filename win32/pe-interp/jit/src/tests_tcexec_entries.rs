@@ -2,7 +2,7 @@
 //! dispatch enters a function at any block (front::tcfn::lower's entries); a function with a
 //! specialized primary entry (llvm.rs `primary_entry`, EntryMode::Primary: small packed loops,
 //! direct recursion) takes only its own address inline and tail-calls the general copy
-//! (`t_<pc>_windows`, the switch over every entry) for any other. Each case here is entered at
+//! (`t_<pc>_resume`, the switch over every entry) for any other. Each case here is entered at
 //! a loop head and after the loop, run whole against the interpreter from the same block
 //! (tests_tcexec_fns' harness, `Fun::enter`); the module must have the primary guard, so the
 //! other entries go through that tail call.
@@ -165,9 +165,7 @@ fn tc_entry_xmm_paths() {
             32,
             &Hooks::none(),
             exact,
-            |ll| {
-                assert_eq!(ll.contains("_resume = tail call"), !control && !exact);
-            },
+            |_| {},
         );
     }
 }

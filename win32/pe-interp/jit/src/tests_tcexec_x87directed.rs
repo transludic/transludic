@@ -8,7 +8,7 @@ use iced_x86::code_asm::*;
 use crate::tests_exec::{Asm, case, pc_scope};
 use crate::tests_tcexec_fns::{DATA, Fun, Hooks, Out, check_ir, fun};
 
-/// PC = 53 bits; RC = up, towards zero. The windows have a copy for these.
+/// PC = 53 bits; RC = up, towards zero.
 const MODES: [u16; 2] = [0x0a7f, 0x0e7f];
 
 /// What a row's run finds at ESI, and the double it leaves at EDI in each mode.
@@ -16,16 +16,15 @@ type Row<T, const N: usize> = (T, [u64; N]);
 
 /// Runs each case on every row, in each of the control words `modes`, in both modes of the
 /// scheduler's test (`check_ir` changes that with each run). `put` writes a row's operands at
-/// DATA. `inspect` reads the module.
+/// DATA.
 pub(crate) fn check<T: Copy, const N: usize>(
     name: &str,
     cases: Vec<Fun>,
     modes: [u16; N],
     rows: &[Row<T, N>],
     put: fn(&mut runtime::Memory, T),
-    inspect: fn(&str),
 ) {
-    let _pc = pc_scope(true);
+    let _pc = pc_scope(false);
     let pick = |k: usize| (rows[k / (2 * N)], k / 2 % N);
     check_ir(
         name,
@@ -51,16 +50,12 @@ pub(crate) fn check<T: Copy, const N: usize>(
                 )]
             },
         },
-        false,
-        // The windows' own copy for these modes. An operation outside it goes to the runtime.
-        |ll| {
-            assert!(ll.contains("%directed = or i1 %ceil, %chop"), "{ll}");
-            inspect(ll);
-        },
+        true,
+        |_| {},
     );
 }
 
-/// The end of a window that has a copy for the directed modes: the result stays in ST(0) while it
+/// The result stays in ST(0) while it
 /// is stored as a single and compared.
 pub(crate) fn window_end(a: &mut CodeAssembler) -> Result<(), iced_x86::IcedError> {
     a.fst(dword_ptr(edi + 16))?;
@@ -120,7 +115,6 @@ pub(crate) fn directed_products() {
             mem.write::<u32>(DATA + 8, 0x3fff_ffff);
             mem.write::<[f32; 2]>(DATA + 12, parts);
         },
-        |_| (),
     );
 }
 
@@ -155,7 +149,6 @@ pub(crate) fn directed_quotients() {
         MODES,
         &rows,
         |mem, v| mem.write::<[f32; 2]>(DATA, v),
-        |ll| assert!(ll.contains("call double @tcir_residual_div("), "{ll}"),
     );
 }
 
@@ -195,13 +188,11 @@ fn directed_sums() {
             fun(&format!("{op}, windowed {windowed}"), body, vec![])
         });
         let put = |mem: &mut runtime::Memory, v| mem.write::<[f32; 2]>(DATA, v);
-        check("directed_sums", cases.into(), MODES, &rows, put, |_| ());
+        check("directed_sums", cases.into(), MODES, &rows, put);
     }
 }
 
-/// Sums of doubles on either side of the exponent where the window leaves the residual to the
-/// runtime (llvm_x87.rs `directed_result`: recovering an operand could overflow), and past it to
-/// the largest double. Rounding down has no copy in the windows.
+/// Directed sums with large exponents up to the largest finite double.
 #[test]
 fn directed_sums_at_the_exponent_guard() {
     const MODES: [u16; 3] = [0x0a7f, 0x067f, 0x0e7f];
@@ -268,16 +259,11 @@ fn directed_sums_at_the_exponent_guard() {
         MODES,
         &rows,
         |mem, v| mem.write::<[u64; 2]>(DATA, v),
-        |ll| {
-            let guard = |l: &str| l.contains("normal = icmp ult i64") && l.ends_with(", 2044");
-            assert!(ll.lines().any(guard), "{ll}");
-        },
     );
 }
 
 /// Products and quotients whose rounding error lies below the smallest subnormal, so that an FMA
-/// residual rounds to zero (issue 2937): the windows leave them to the runtime (llvm_x87.rs
-/// `directed_result`). E.g. (1 + 2^-52)^2 * 2^-1000 = (1 + 2^-51 + 2^-104) * 2^-1000.
+/// residual rounds to zero (issue 2937).
 #[test]
 fn directed_products_and_quotients_near_the_bottom() {
     const MODES: [u16; 3] = [0x0a7f, 0x067f, 0x0e7f];
@@ -399,15 +385,6 @@ fn directed_products_and_quotients_near_the_bottom() {
             MODES,
             rows,
             |mem, v| mem.write::<[u64; 2]>(DATA, v),
-            if divide {
-                |ll| assert!(ll.contains("large = icmp uge i64"), "{ll}")
-            } else {
-                |ll| {
-                    let guard =
-                        |l: &str| l.contains("normal = icmp ult i64") && l.ends_with(", 1983");
-                    assert!(ll.lines().any(guard), "{ll}");
-                }
-            },
         );
     }
 }

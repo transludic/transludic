@@ -1014,10 +1014,7 @@ pub const S_ST: u32 = 328;
 /// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
 /// move it, fist/fistp round by its RC field.
 pub const S_FCW: u32 = 392;
-/// tc only: the last control word fldcw loaded in the function whose PC isn't 53 bits, |
-/// 0x10000 (0: none), for the notice at the exit (llvm.rs `fcw_note` -> runtime note_control,
-/// as the interpreter's FPU::set_control; deusex-web issue 2552). The JIT leaves at such a
-/// fldcw instead (front.rs EXIT_NOTE).
+/// Reserved word below the chain's return address stack.
 pub const S_FCWNOTE: u32 = 396;
 /// The return addresses of a chain's open calls (S_SP).
 pub const S_RETS: u32 = 400;

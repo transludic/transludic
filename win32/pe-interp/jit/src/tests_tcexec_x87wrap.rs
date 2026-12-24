@@ -1,5 +1,5 @@
 //! A scalar x87 reduction over a stream that runs past 4 GB, where the guest's address goes back
-//! to 0 (llvm_scalar.rs `Scalar::check` compares the stream and the scalar as 64-bit intervals).
+//! to 0.
 //! The scalar lies in the stream before the wrap, in it after the wrap, or in neither. The guest's
 //! 4 GB are a mapping of their own. Expected: a plain loop in the guest's order with 32-bit
 //! addresses, each product and sum rounded to 53 bits (PC = 53, Intel SDM vol. 1 8.1.5.2).
@@ -130,7 +130,6 @@ fn scalar_store_with_a_stream_across_4gb() {
         });
         let region = lower_leaf(CODE, code);
         let ll = llvm::module_tc(&[&region], &|_| None);
-        assert!(ll.contains("apart = icmp ugt i64"), "{ll}");
         let Some(m) = load(&ll, &stubs(&BTreeSet::new()), NAME, &[CODE]) else {
             return;
         };
