@@ -1124,15 +1124,24 @@ fn math(ctx: &mut Context, i: &Dec) -> bool {
             set(ctx, i, 0, v);
         }
         Shld | Shrd => {
-            if size_of(i, 0) != 4 {
-                unimplemented(ctx, i, "16-bit form (tc has none)");
-            }
             let (x, y, n) = (get(ctx, i, 0), get(ctx, i, 1), get(ctx, i, 2) as u8);
             let f = &mut ctx.cpu.flags;
-            let v = if m == Shld {
-                shld(x, y, n, f)
-            } else {
-                shrd(x, y, n, f)
+            let v = match size_of(i, 0) {
+                2 => {
+                    if m == Shld {
+                        shld16(x as u16, y as u16, n, f) as u32
+                    } else {
+                        shrd16(x as u16, y as u16, n, f) as u32
+                    }
+                }
+                4 => {
+                    if m == Shld {
+                        shld(x, y, n, f)
+                    } else {
+                        shrd(x, y, n, f)
+                    }
+                }
+                _ => unimplemented(ctx, i, "shld/shrd operand size"),
             };
             set(ctx, i, 0, v);
         }

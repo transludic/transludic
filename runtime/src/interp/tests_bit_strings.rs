@@ -222,3 +222,131 @@ fn cmovcc_false_fault_child() {
     ctx.cpu.flags = Flags::ZF;
     step(&mut ctx, &i);
 }
+
+/// 16-bit SHLD/SHRD (imm8 and CL, register and memory operands) against this processor for all
+/// counts 0..=32, plus 16-bit real mode.
+#[test]
+fn shld16_shrd16_match_processor() {
+    let _serial = super::tests::serial();
+    let n = native();
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let data = 0x3_0100u32;
+    let pairs = [
+        (0x1234u16, 0xabcdu16),
+        (0x4000, 0x8000),
+        (0x8001, 0x0001),
+        (0x0000, 0x0000),
+        (0xffff, 0x55aa),
+    ];
+
+    // Register forms via CL (66 0F A5 D8 = shld ax, bx, cl; 66 0F AD D8 = shrd ax, bx, cl)
+    // and memory forms via CL (66 0F A5 1E = shld [esi], bx, cl; 66 0F AD 1E = shrd [esi], bx, cl).
+    let forms: &[(&str, &[u8], bool)] = &[
+        ("shld ax, bx, cl", &[0x66, 0x0f, 0xa5, 0xd8], false),
+        ("shrd ax, bx, cl", &[0x66, 0x0f, 0xad, 0xd8], false),
+        ("shld [esi], bx, cl", &[0x66, 0x0f, 0xa5, 0x1e], true),
+        ("shrd [esi], bx, cl", &[0x66, 0x0f, 0xad, 0x1e], true),
+    ];
+    for &(name, bytes, is_mem) in forms {
+        let i = iced_x86::Decoder::with_ip(32, bytes, INS as u64, iced_x86::DecoderOptions::NONE)
+            .decode();
+        for &(dst, src) in &pairs {
+            for cnt in 0u8..=32 {
+                let init_flags = Flags::CF | Flags::PF | Flags::ZF | Flags::SF | Flags::OF;
+                let eax0 = 0xdead_0000 | dst as u32;
+                let ebx0 = 0xbeef_0000 | src as u32;
+                let regs = [eax0, cnt as u32, 0, ebx0, STACK, 0, data, 0];
+
+                n.put(INS, bytes);
+                n.pad(INS + bytes.len() as u32);
+                if is_mem {
+                    n.put(data, &(0x7777_0000u32 | dst as u32).to_le_bytes());
+                }
+                let want = n.run(INS, regs, init_flags.bits());
+                assert_eq!(want.pc, INS + bytes.len() as u32, "{name} cnt={cnt}");
+
+                let r = &mut ctx.cpu.regs;
+                [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = regs;
+                ctx.cpu.flags = init_flags;
+                if is_mem {
+                    ctx.memory.write::<u32>(data, 0x7777_0000 | dst as u32);
+                }
+                step(&mut ctx, &i);
+
+                let r = &ctx.cpu.regs;
+                let got = [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi];
+                assert_eq!(got, want.regs, "{name} dst={dst:#x} src={src:#x} cnt={cnt}");
+                if is_mem {
+                    assert_eq!(
+                        ctx.memory.read::<u32>(data).to_le_bytes().to_vec(),
+                        n.get(data, 4),
+                        "{name} mem dst={dst:#x} src={src:#x} cnt={cnt}"
+                    );
+                }
+                let masked = cnt & 31;
+                let flag_mask = if masked == 0 || masked == 1 {
+                    (Flags::CF | Flags::PF | Flags::ZF | Flags::SF | Flags::OF).bits()
+                } else {
+                    // OF is undefined for count > 1 (Intel SDM vol. 2B SHLD/SHRD).
+                    (Flags::CF | Flags::PF | Flags::ZF | Flags::SF).bits()
+                };
+                assert_eq!(
+                    ctx.cpu.flags.bits() & flag_mask,
+                    want.flags & flag_mask,
+                    "{name} flags dst={dst:#x} src={src:#x} cnt={cnt}"
+                );
+            }
+        }
+    }
+
+    // Immediate8 forms (66 0F A4 D8 ib / 66 0F AC D8 ib) and 16-bit real mode (0F A4 D8 04).
+    for &(op, cnt) in &[
+        (0xa4u8, 0u8),
+        (0xa4, 4),
+        (0xa4, 16),
+        (0xac, 0),
+        (0xac, 4),
+        (0xac, 16),
+    ] {
+        let bytes = [0x66, 0x0f, op, 0xd8, cnt];
+        let i = iced_x86::Decoder::with_ip(32, &bytes, INS as u64, iced_x86::DecoderOptions::NONE)
+            .decode();
+        let regs = [0x5555_1234, 0, 0, 0x6666_abcd, STACK, 0, 0, 0];
+        n.put(INS, &bytes);
+        n.pad(INS + bytes.len() as u32);
+        let want = n.run(INS, regs, Flags::OF.bits());
+        let r = &mut ctx.cpu.regs;
+        [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = regs;
+        ctx.cpu.flags = Flags::OF;
+        step(&mut ctx, &i);
+        assert_eq!(ctx.cpu.regs.eax, want.regs[0], "op={op:#x} cnt={cnt}");
+    }
+
+    // Real mode (16-bit default operand size): shld ax, bx, 4 (0F A4 D8 04) and shrd ax, bx, 4.
+    ctx.cpu.real_mode = true;
+    ctx.cpu.regs.eax = 0x1111_1234;
+    ctx.cpu.regs.ebx = 0x2222_abcd;
+    let rm_shld = iced_x86::Decoder::with_ip(
+        16,
+        &[0x0f, 0xa4, 0xd8, 0x04],
+        0x100,
+        iced_x86::DecoderOptions::NONE,
+    )
+    .decode();
+    step(&mut ctx, &rm_shld);
+    assert_eq!(ctx.cpu.regs.eax, 0x1111_234a);
+    assert!(ctx.cpu.flags.contains(Flags::CF));
+
+    ctx.cpu.regs.eax = 0x1111_1234;
+    let rm_shrd = iced_x86::Decoder::with_ip(
+        16,
+        &[0x0f, 0xac, 0xd8, 0x04],
+        0x100,
+        iced_x86::DecoderOptions::NONE,
+    )
+    .decode();
+    step(&mut ctx, &rm_shrd);
+    assert_eq!(ctx.cpu.regs.eax, 0x1111_d123);
+    assert!(!ctx.cpu.flags.contains(Flags::CF));
+    assert!(ctx.cpu.flags.contains(Flags::SF));
+}
