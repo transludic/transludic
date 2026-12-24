@@ -15,14 +15,24 @@ mod calls;
 #[path = "../../win32/pe-interp/jit/src/front.rs"]
 #[allow(dead_code, clippy::all)]
 mod front;
+// The same for 64-bit code (codegen/tcir_long.rs; ticket 2853).
+#[path = "../../win32/pe-interp/jit/src/front_long.rs"]
+#[allow(dead_code, clippy::all)]
+mod front_long;
 mod gather;
 #[path = "../../win32/pe-interp/jit/src/ir.rs"]
 #[allow(dead_code, clippy::all)]
 mod ir;
+#[path = "../../win32/pe-interp/jit/src/ir_long.rs"]
+#[allow(dead_code, clippy::all)]
+mod ir_long;
 pub mod layout;
 #[path = "../../win32/pe-interp/jit/src/llvm.rs"]
 #[allow(dead_code, clippy::all)]
 mod llvm;
+#[path = "../../win32/pe-interp/jit/src/llvm_long.rs"]
+#[allow(dead_code, clippy::all)]
+mod llvm_long;
 mod memory;
 pub mod stubreport;
 /// llvm.rs is the JIT's file and calls its test crate's check of each written module
