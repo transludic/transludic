@@ -1090,7 +1090,7 @@ fn overlapped(instrs: &[(u32, u32)], at: u32, size: u32) -> Vec<(u32, u32)> {
 /// Which bytes of the instructions in `bytes` (decoded from `ip`) decide what they do: every
 /// byte but the displacements and immediates that patched code reads from guest memory (codegen
 /// smc_offsets), so only these bytes need checking: prefixes, opcode, ModRM, SIB, and the
-/// operands a generator bakes (a 2-byte displacement; smc_imm_read's exceptions).
+/// operands a generator bakes (a 16-bit address form's displacement; smc_imm_read's exceptions).
 pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
     let mut fixed = vec![true; bytes.len()];
     let mut d = iced_x86::Decoder::with_ip(bits, bytes, ip as u64, iced_x86::DecoderOptions::NONE);
@@ -1104,9 +1104,12 @@ pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
             }
         };
         // Codegen reads a 4-byte displacement and a sign-extended 1-byte one (codegen/mod.rs's
-        // address; the IR's front.rs ea_offset): a 2-byte one (a 67h prefix in 32-bit code)
-        // is baked by both, so its bytes stay fixed (issue 2574).
-        if co.has_displacement() && matches!(co.displacement_size(), 1 | 4) {
+        // addr_offset; the IR's front.rs ea_offset), of a 32-bit address form. A 16-bit form (a
+        // 67h prefix in 32-bit code) is baked, so its bytes stay fixed (issue 2574): a 2-byte
+        // displacement by both, and a 1-byte one where it is used at all (a flat DOS program's
+        // addr16_offset takes the image's; the IR has no 16-bit base or index register).
+        let form16 = x.memory_base().size() == 2 || x.memory_index().size() == 2;
+        if co.has_displacement() && matches!(co.displacement_size(), 1 | 4) && !form16 {
             clear(co.displacement_offset(), co.displacement_size());
         }
         if co.has_immediate() && smc_imm_read(&x, false) {

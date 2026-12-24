@@ -581,8 +581,8 @@ fn rewritten_site_in_ir() {
 }
 
 /// The bytes smc_fixed_bytes frees must be bytes both generators read at run time (issue
-/// 2574): aam's and aad's base and a 2-byte displacement are baked, so they are fixed bytes and
-/// a store into one makes a checked site.
+/// 2574): aam's and aad's base and the displacement of a 16-bit address form, of 2 bytes or of
+/// 1, are baked, so they are fixed bytes and a store into one makes a checked site.
 #[test]
 fn baked_operand_bytes_are_fixed() {
     for b in [[0xd4u8, 0x0a], [0xd5, 0x0a]] {
@@ -595,6 +595,16 @@ fn baked_operand_bytes_are_fixed() {
     // mov eax, [si+0x1234] under a 67h prefix: a 2-byte displacement.
     let b = [0x67u8, 0x8b, 0x84, 0x34, 0x12];
     assert_eq!(crate::smc_fixed_bytes(&b, 0x1000, 32), [true; 5]);
+    // mov eax, [bx+0x10] and mov eax, [bx+si+0x10] under a 67h prefix: a 1-byte displacement of
+    // a 16-bit form, which a flat DOS program's addr16_offset bakes.
+    for b in [[0x67u8, 0x8b, 0x47, 0x10], [0x67, 0x8b, 0x40, 0x10]] {
+        assert_eq!(crate::smc_fixed_bytes(&b, 0x1000, 32), [true; 4], "{b:x?}");
+    }
+    // Control: the same ModRM without the prefix is mov eax, [edi+0x10], whose byte is read.
+    assert_eq!(
+        crate::smc_fixed_bytes(&[0x8b, 0x47, 0x10], 0x1000, 32),
+        [true, true, false]
+    );
     // Controls: operands the generators do read stay free.
     assert_eq!(
         crate::smc_fixed_bytes(&[0x04, 0x0a], 0x1000, 32), // add al, 0xa
@@ -680,5 +690,18 @@ fn a_store_into_a_baked_operand_is_a_site() {
             c(0x1800, 4, 0xffff_ffff, 0x3484_8b67),
             c(0x1804, 1, 0xff, 0x12)
         ]
+    );
+    // mov [1803h], al over `mov eax, [bx+10h]` under a 67h prefix, then `add eax, ecx; ret`:
+    // its four bytes are compared, the 1-byte displacement among them.
+    let s = state(
+        &[0xa2, 0x03, 0x18, 0x00, 0x00, 0xc3],
+        &[(0x1800, &[0x67, 0x8b, 0x47, 0x10, 0x01, 0xc8, 0xc3])],
+    );
+    let spans: Vec<(u32, u32)> = s.smc_sites.iter().map(|x| (x.start, x.end)).collect();
+    assert_eq!(spans, vec![(0x1800, 0x1804)]);
+    let cg = super::CodeGen::new(&s, false, false, false);
+    assert_eq!(
+        cg.smc_byte_checks(&s.smc_sites[0], 0x1800),
+        vec![c(0x1800, 4, 0xffff_ffff, 0x1047_8b67)]
     );
 }
