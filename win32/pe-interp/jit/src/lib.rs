@@ -31,13 +31,18 @@
 //! struct is a slot (ir::STATE_SIZE) in the guest's top 64 KiB (0xFFFF0000-, never user memory on
 //! Windows), copied from and back to the Context around each region.
 
+pub mod calls;
 mod chain;
+pub mod facts;
 pub mod front;
+pub mod helpers;
 pub mod ir;
 pub mod llvm;
 pub mod wasm;
 
 mod diffwin;
+#[cfg(test)]
+mod tests_calls;
 #[cfg(test)]
 mod tests_chain;
 #[cfg(test)]
@@ -59,7 +64,15 @@ mod tests_exit_kind_lint;
 #[cfg(test)]
 mod tests_ext;
 #[cfg(test)]
+mod tests_facts;
+#[cfg(test)]
+mod tests_facts_lanes;
+#[cfg(test)]
 mod tests_flags;
+#[cfg(test)]
+mod tests_helpers;
+#[cfg(test)]
+mod tests_hostrun;
 #[cfg(test)]
 mod tests_hwrev;
 #[cfg(test)]
@@ -85,7 +98,11 @@ mod tests_tcexec_aam;
 #[cfg(test)]
 mod tests_tcexec_accumulators;
 #[cfg(test)]
+mod tests_tcexec_asm;
+#[cfg(test)]
 mod tests_tcexec_barrier;
+#[cfg(test)]
+mod tests_tcexec_body;
 #[cfg(test)]
 mod tests_tcexec_bytepair;
 #[cfg(test)]
@@ -93,7 +110,11 @@ mod tests_tcexec_callargs;
 #[cfg(test)]
 mod tests_tcexec_chop;
 #[cfg(test)]
+mod tests_tcexec_chunks;
+#[cfg(test)]
 mod tests_tcexec_countdown;
+#[cfg(test)]
+mod tests_tcexec_decided;
 #[cfg(test)]
 mod tests_tcexec_dirty;
 #[cfg(test)]
@@ -103,9 +124,9 @@ mod tests_tcexec_divleaf;
 #[cfg(test)]
 mod tests_tcexec_entries;
 #[cfg(test)]
-mod tests_tcexec_fastint;
+mod tests_tcexec_exitflags;
 #[cfg(test)]
-mod tests_tcexec_fma;
+mod tests_tcexec_fastint;
 #[cfg(test)]
 mod tests_tcexec_fns;
 #[cfg(test)]
@@ -116,6 +137,8 @@ mod tests_tcexec_fscale;
 mod tests_tcexec_gate;
 #[cfg(test)]
 mod tests_tcexec_guardedregs;
+#[cfg(test)]
+mod tests_tcexec_kept;
 #[cfg(test)]
 mod tests_tcexec_kinds;
 #[cfg(test)]
@@ -139,13 +162,13 @@ mod tests_tcexec_ops2_forget;
 #[cfg(test)]
 mod tests_tcexec_opt;
 #[cfg(test)]
-mod tests_tcexec_outline;
-#[cfg(test)]
 mod tests_tcexec_parallel;
 #[cfg(test)]
 mod tests_tcexec_patch;
 #[cfg(test)]
 mod tests_tcexec_patch_flags;
+#[cfg(test)]
+mod tests_tcexec_plainfp;
 #[cfg(test)]
 mod tests_tcexec_products;
 #[cfg(test)]
@@ -153,9 +176,17 @@ mod tests_tcexec_ranges;
 #[cfg(test)]
 mod tests_tcexec_rebind;
 #[cfg(test)]
+mod tests_tcexec_refused;
+#[cfg(test)]
+mod tests_tcexec_refused_cases;
+#[cfg(test)]
+mod tests_tcexec_refused_cpu;
+#[cfg(test)]
 mod tests_tcexec_rep;
 #[cfg(test)]
 mod tests_tcexec_repflags;
+#[cfg(test)]
+mod tests_tcexec_returnflags;
 #[cfg(test)]
 mod tests_tcexec_simd;
 #[cfg(test)]
@@ -175,6 +206,8 @@ mod tests_tcexec_tablebase;
 #[cfg(test)]
 mod tests_tcexec_trapcount;
 #[cfg(test)]
+mod tests_tcexec_whole;
+#[cfg(test)]
 mod tests_tcexec_wrapper;
 #[cfg(test)]
 mod tests_tcexec_x87deferred;
@@ -183,13 +216,9 @@ mod tests_tcexec_x87directed;
 #[cfg(test)]
 mod tests_tcexec_x87pc;
 #[cfg(test)]
-mod tests_tcexec_x87pcdefault;
-#[cfg(test)]
 mod tests_tcexec_x87pcfixed;
 #[cfg(test)]
 mod tests_tcexec_x87pcvec;
-#[cfg(test)]
-mod tests_tcexec_x87pcwin;
 #[cfg(test)]
 mod tests_tcexec_x87values;
 #[cfg(test)]
@@ -199,6 +228,8 @@ mod tests_tcexec_x87win3;
 #[cfg(test)]
 mod tests_tcexec_x87wrap;
 #[cfg(test)]
+mod tests_tcfn_bswap;
+#[cfg(test)]
 mod tests_tcfn_farjmp;
 #[cfg(test)]
 mod tests_tcfn_femms;
@@ -206,6 +237,12 @@ mod tests_tcfn_femms;
 mod tests_tcfn_iretd;
 #[cfg(test)]
 mod tests_tcfn_overlap;
+#[cfg(test)]
+mod tests_tcfn_push16;
+#[cfg(test)]
+mod tests_tcfn_pushfw;
+#[cfg(test)]
+mod tests_tcfn_smsw;
 #[cfg(test)]
 mod tests_tcfn_tables;
 #[cfg(test)]
@@ -644,7 +681,7 @@ unsafe impl MemoryCreator for Creator {
         reserved: Option<usize>,
         guard: usize,
     ) -> Result<Box<dyn LinearMemory>, String> {
-        // The runtime's allocation: 4 GiB plus runtime::memory NATIVE_TAIL (64 KiB).
+        // The runtime's allocation: 4 GiB, then runtime::NATIVE_GUARD (64 KiB).
         if reserved.unwrap_or(1 << 32) > 1 << 32 || guard > 64 << 10 {
             return Err(format!(
                 "guest memory: reservation {reserved:?} guard {guard}"

@@ -10,7 +10,11 @@ pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 /// The selected inlinable bodies for each caller and call site.
 #[derive(Default)]
 pub struct Indirect<'a> {
-    pub(super) shared: shared::Groups<'a>,
+    /// The text is for wasm alone (tc --target wasm): shared words are read with plain loads
+    /// (`shared_load`). Off, it does for every target.
+    pub wasm: bool,
+    /// tc's Rust-mode plans, indexed by function and then block PC.
+    pub depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
     pub(super) sites: HashMap<u32, Sites<'a>>,
     /// Guest call instruction -> checked dispatch shim. Unlike the static
     /// promotions these do not require the target body in the caller.
@@ -20,6 +24,20 @@ pub struct Indirect<'a> {
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
     pub(super) signatures: HashMap<u32, abi::Signature>,
+    /// The form of every module's guest addresses. tc picks Flat only
+    /// for a module that meets its conditions (ranges::guest_ptr).
+    pub addresses: Addresses,
+    /// Function -> the pcs it can be entered at from outside (tc codegen/kept.rs); without
+    /// this list, or without the function in it, at each of its blocks.
+    pub kept: Option<HashMap<u32, BTreeSet<u32>>>,
+    /// The functions that leave the flags word in the CPU state at an ordinary return (tc
+    /// codegen/callflags.rs); None: every one does.
+    pub(super) returns_flags: Option<BTreeSet<u32>>,
+    /// The functions that read the flags they are entered with; None: every one may.
+    pub reads_flags: Option<BTreeSet<u32>>,
+    /// tc --calls registers: the x86-64 modules are written in llvm_body.rs's form.
+    pub bodies: BodyFacts,
+    pub registers: Option<&'static crate::calls::Row>,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {
@@ -157,6 +175,16 @@ fn object_callback(r: &Region) -> Option<usize> {
 }
 
 impl<'a> Indirect<'a> {
+    /// The kept entries of `r`, or None when it keeps them all.
+    pub(super) fn entries_of(&self, r: &Region) -> Option<BTreeSet<u32>> {
+        self.kept.as_ref()?.get(&r.pc).cloned()
+    }
+
+    /// Only `marks` store the flags they return with: nothing reads any other's.
+    pub fn return_flags(&mut self, marks: BTreeSet<u32>) {
+        self.returns_flags = Some(marks);
+    }
+
     pub fn new(regions: &'a [Region], image: &[u8], available: impl Fn(u32) -> bool) -> Self {
         let mut plan = Self::default();
         let leaves: HashMap<_, _> = regions
@@ -381,7 +409,6 @@ impl<'a> Indirect<'a> {
             }
         }
         plan.signatures = abi::signatures(regions, &plan.summaries, &available);
-        plan.shared = shared::Groups::new(regions, &plan);
         plan
     }
 
@@ -428,7 +455,7 @@ impl<'a> Indirect<'a> {
     }
 
     pub fn dispatch_entry(&self, pc: u32) -> bool {
-        self.dispatch.contains(&pc)
+        self.registers.is_none() && self.dispatch.contains(&pc)
     }
 
     /// A cross-module hint is never proof of the current binding. The
@@ -726,7 +753,7 @@ pub(super) fn callback_entry(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) 
     {
         return None;
     }
-    let forwarded = leaf::forwardable(r, leaves, false, false);
+    let forwarded = leaf::forwardable(r, leaves, false);
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1;
     callback_loops(r, sites, leaves, &forwarded)
         .chained
@@ -788,7 +815,7 @@ impl Lx<'_> {
 
     pub(super) fn restore_call_flags(&mut self, flags: V) {
         if let Some(first) = self.copy_flags {
-            self.ops(first as usize..flags as usize + 1, None);
+            self.ops(first as usize..flags as usize + 1);
         }
         // A loop backedge is emitted after this block. Record each
         // cold use so it can receive its own flag expression once that
@@ -821,14 +848,13 @@ impl Lx<'_> {
 
     // A dispatch miss can observe and change the complete Context. Move
     // all private guest state to the CPU before it and reload on return.
-    pub(super) fn dispatch_state(&mut self, into: bool, tag: &str) {
+    pub(super) fn dispatch_state(&mut self, into: bool) {
         self.private_regs = !into;
         let args: Vec<_> = (0..NP as u32)
             .map(|k| self.load_state(param_off(k)))
             .collect();
         self.private_regs = into;
         self.flush_regs(&args);
-        vec_copy(&mut self.body, self.vmask, into, tag);
     }
 
     // Give LLVM a direct path from a private callback's stores to the
@@ -844,7 +870,6 @@ impl Lx<'_> {
             || self.exchange.is_some_and(|p| p.preheader == latch)
             || self.r.split
             || self.div_merges.contains(&caller)
-            || self.spill_slow
             || self.index_alias.is_some()
             || self.vmask != 0
             || c.cont != Some(latch as B)
@@ -855,11 +880,8 @@ impl Lx<'_> {
             || self.fast_suffix.is_some()
             || self.copy_flags.is_some()
             || self.linear_bases != 0
-            || self.stack_scope.is_some()
-            || self.aligned.is_some()
             || self.self_loop.is_some()
             || self.tail.is_some()
-            || self.repeat.is_some()
         {
             return false;
         }
@@ -879,9 +901,6 @@ impl Lx<'_> {
             || (exit.to as usize) <= latch
             || back.poll.is_some()
             || exit.poll.is_some()
-            || [caller, latch, exit.to as usize]
-                .iter()
-                .any(|&i| self.loops.get(i).is_some_and(Option::is_some))
         {
             return false;
         }
@@ -931,7 +950,7 @@ impl Lx<'_> {
         self.bi = latch;
         self.fast = 0..ops.len();
         self.fast_suffix = Some(suffix);
-        self.ops(0..body.len(), None);
+        self.ops(0..body.len());
         let _ = writeln!(
             self.body,
             "  {name}again = icmp ne i32 {}, 0\n  br i1 {name}again, label %{again}, label %{leave}",
@@ -1028,14 +1047,14 @@ impl Lx<'_> {
         }
         let private = self.private_regs;
         if private {
-            self.dispatch_state(false, &format!("{}out", &me[1..]));
+            self.dispatch_state(false);
         }
         let _ = writeln!(
             self.body,
             "  {me}dispatch = call i32 @tcir_dispatch(ptr %st, i32 {target})"
         );
         if private {
-            self.dispatch_state(true, &format!("{}in", &me[1..]));
+            self.dispatch_state(true);
         }
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(join);

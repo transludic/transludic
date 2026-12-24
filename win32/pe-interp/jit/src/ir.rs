@@ -57,6 +57,10 @@ pub enum Bin {
     /// SSE's NaN rules (Intel SDM vol. 1, table 4-7): a NaN operand comes back quiet, the
     /// first one if both are NaNs; an invalid operation (inf - inf, 0 * inf) gives the default
     /// NaN 0xffc0_0000. Denormals in and out, as MXCSR's reset value has it.
+    /// llvm.rs lowers these (FDiv, Op::F32Sqrt, the packed and the double forms too) to LLVM's
+    /// own operation and nothing more: a NaN result is some NaN, not necessarily x86's
+    /// (deusex-web issue 15: NaN bits aren't kept). wasm.rs keeps x86's, for the JIT's
+    /// byte-for-byte check against the interpreter.
     FAdd,
     FSub,
     FMul,
@@ -131,6 +135,13 @@ pub const EXIT_TRAP: u32 = runtime::exit_kind::EXIT_TRAP;
 /// aren't the ones the compiled code was made from. The runtime runs it in the interpreter, as
 /// for EXIT_GAP, and counts it (runtime ircount::guard).
 pub const EXIT_GUARD: u32 = runtime::exit_kind::EXIT_GUARD;
+/// tc: a jump, a fall-through or a call's return to `pc`, a block of another chunk of the same
+/// split function (front::Formed::with_chunks, `Region::chunks`). No function returns it: the
+/// LLVM back end makes it a tail call of that chunk (llvm_chunk.rs), or a return of that
+/// address with `EXIT_RET` where it can't (the module for every target, a sibling that isn't
+/// lowered, an interrupt wanted): up to the trampoline, as Rust mode's `goto` there. The JIT's
+/// back ends never see it.
+pub const EXIT_CHUNK: u32 = runtime::exit_kind::EXIT_CHUNK;
 
 /// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead
@@ -178,7 +189,8 @@ pub struct Call {
     /// is CF (e.g. an INC or DEC before a branch back to another call).
     pub flags_carry_only: bool,
     /// tc: the exit kind back at the return address when `cont` is none: `EXIT_NEXT`, or
-    /// `EXIT_RET` when a sibling chunk's block starts there (front::Formed::with_siblings).
+    /// `EXIT_RET` when a sibling chunk's block starts there (front::Formed::with_siblings),
+    /// `EXIT_CHUNK` with front::Formed::with_chunks.
     pub after: u32,
 }
 
@@ -327,6 +339,7 @@ pub enum Op {
     /// The value: the single's square root (bits), round to nearest, by SSE's NaN rules as
     /// Bin::FAdd's: a NaN comes back quiet, a negative non-zero gives the default NaN
     /// 0xffc0_0000, -0 stays -0 (Intel SDM vol. 2B SQRTSS; runtime interp_isa.rs Sqrtss).
+    /// llvm.rs: any NaN (Bin::FAdd).
     F32Sqrt(V),
     /// ldmxcsr of the value: MXCSR isn't modelled, so the runtime only reports a mode it would
     /// ignore (runtime fpu.rs ldmxcsr, as Rust mode's codegen/sse.rs calls it). tc only
@@ -429,8 +442,8 @@ pub enum Op {
 /// are bytes, `W` words, `D` dwords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packed {
-    /// Four singles, with the same per-lane NaN bits as Bin::FAdd
-    /// and F32Sqrt. SqrtPs uses only the source (b).
+    /// Four singles, each lane as Bin::FAdd and F32Sqrt (llvm.rs: any NaN, as there). SqrtPs
+    /// uses only the source (b).
     AddPs,
     SubPs,
     MulPs,
@@ -581,15 +594,8 @@ pub enum X87 {
     St0I64Lo,
     St0I64Hi,
     /// st(d) = st(d) op the source, or the source op st(d) for the reversed ops (fsubr,
-    /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; the condition
-    /// codes untouched), rounded by the control word's precision and rounding control (S_FCW
-    /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs by the
-    /// region's X87Mode, the host's where its own could differ; tc calls the host's when the
-    /// control word, with the runtime's PC force, isn't plain). In exact mode a NaN
-    /// result takes the x87's bits (runtime sse.rs x87_nan64, probed on hardware; not SSE's
-    /// first-operand rule): of two NaNs a QNaN over an SNaN, else the larger significand,
-    /// quieted (equal significands: the positive one); one NaN quieted; none, the default NaN
-    /// 0xfff8_0000_0000_0000 (Intel SDM vol. 1 table 4-7, x87 column).
+    /// fdivr). Leaves condition codes untouched. tc uses FP64 and the browser
+    /// JIT uses the region's X87Mode.
     Arith(FOp, u32, FSrc),
     /// The value: the condition codes after comparing st(0) with the source (fcom, fucom and
     /// their popping forms), as runtime fpu.rs FPU::compared: C0 (0x100) if less, C3 (0x4000)
@@ -625,7 +631,10 @@ pub enum X87 {
 
 /// Scalar SSE2 double ops on the low 64 bits of XMM registers in the state struct (S_XMM; the
 /// front end reloads lanes it holds after one), as the interpreter's (runtime interp_isa.rs sse:
-/// f64 arithmetic, round to nearest, x86's NaN rules from issue 2278).
+/// f64 arithmetic, round to nearest, x86's NaN rules from issue 2278). llvm.rs gives a NaN
+/// result of Add/Sub/Mul/Div/Sqrt, ToF32 and an F32 source some NaN, not necessarily x86's
+/// (Bin::FAdd); what a NaN operand decides stays x86's: Min/Max's choice, Cmp's flags, ToI32's
+/// 0x8000_0000.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sd {
     /// xmm(d)'s low double = op(it, the source); its high 64 bits are untouched. Add/Sub/Mul/
@@ -825,6 +834,13 @@ pub struct Region {
     /// A chunk of a split tc function. A call to its own PC may enter
     /// with live flags from another chunk.
     pub split: bool,
+    /// tc, a chunk lowered with front::Formed::with_chunks: each block of its sibling chunks
+    /// and the entry of the chunk it is in (the name of that chunk's function), for the
+    /// `EXIT_CHUNK` exits. Empty otherwise.
+    pub chunks: std::collections::HashMap<u32, u32>,
+    /// With `chunks`: the whole function's entry. A jump there starts with no flags, as a
+    /// call of the function does (runtime tcir::enter).
+    pub whole: u32,
     pub blocks: Vec<Block>,
     /// Local slots used (`LoadSlot`/`StoreSlot` indices are below this).
     pub slots: u32,
@@ -1014,10 +1030,7 @@ pub const S_ST: u32 = 328;
 /// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
 /// move it, fist/fistp round by its RC field.
 pub const S_FCW: u32 = 392;
-/// tc only: the last control word fldcw loaded in the function whose PC isn't 53 bits, |
-/// 0x10000 (0: none), for the notice at the exit (llvm.rs `fcw_note` -> runtime note_control,
-/// as the interpreter's FPU::set_control; deusex-web issue 2552). The JIT leaves at such a
-/// fldcw instead (front.rs EXIT_NOTE).
+/// Reserved word below the chain's return address stack.
 pub const S_FCWNOTE: u32 = 396;
 /// The return addresses of a chain's open calls (S_SP).
 pub const S_RETS: u32 = 400;

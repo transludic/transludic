@@ -1,15 +1,3 @@
-//! tc IR mode's x87 helper (tcir.rs `tcir_x87`) reads PC with the runtime's force ORed in
-//! (fpu_pc.rs `x87_pc_force`, as round_cw does): its PC = 24 short cut for directed rounding
-//! (codex/tcir-native 426092654) is taken only once PC = 24 is on (THESEUS_X87_PC=1,
-//! `set_x87_pc(true)`); by default a PC = 24 control word gets 53-bit results.
-//!
-//! Expected values: 1/3 under IEEE 754 directed rounding at the precision PC selects (Intel SDM
-//! vol. 1 8.1.5.2, 4.8.4). 1/3 = 0x1.5555...p-2, its bits past any precision 0101...: chopped,
-//! 0x3fd5555555555555 at 53 bits and 0x3fd5555540000000 at 24; rounded up, one unit more,
-//! 0x3fd5555555555556 and 0x3fd5555560000000.
-//!
-//! An integration test, so its own process: the setting is global. tcir exists only where tc IR
-//! runs (lib.rs: not with guest-fold or null_page_check).
 #![cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 
 use runtime::tcir::tcir_x87;
@@ -18,7 +6,7 @@ use runtime::tcir::tcir_x87;
 const DIV: u32 = 3;
 
 #[test]
-fn helper_pc24_short_cut_only_when_pc_on() {
+fn helper_ignores_precision_control() {
     let third = |cw: u32| tcir_x87(DIV, cw, 1.0, 3.0).to_bits();
     assert_eq!(
         third(0x0c7f),
@@ -27,6 +15,22 @@ fn helper_pc24_short_cut_only_when_pc_on() {
     );
     assert_eq!(third(0x087f), 0x3fd5_5555_5555_5556, "default, PC = 24, up");
     let _pc = runtime::x87_pc_scope(true);
-    assert_eq!(third(0x0c7f), 0x3fd5_5555_4000_0000, "PC = 24 on, chop");
-    assert_eq!(third(0x087f), 0x3fd5_5555_6000_0000, "PC = 24 on, up");
+    assert_eq!(third(0x0c7f), 0x3fd5_5555_5555_5555, "PC = 24 on, chop");
+    assert_eq!(third(0x087f), 0x3fd5_5555_5555_5556, "PC = 24 on, up");
+}
+
+#[test]
+fn directed_underflow() {
+    let tiny = f64::from_bits(1);
+    for (op, b) in [(2, 0.5), (2, tiny), (DIV, 2.0), (DIV, f64::MAX)] {
+        for (mode, positive, negative) in
+            [(0, 0., -0.), (1, 0., -tiny), (2, tiny, -0.), (3, 0., -0.)]
+        {
+            let cw = 0x27f | (mode << 10);
+            assert_eq!(tcir_x87(op, cw, tiny, b).to_bits(), positive.to_bits());
+            assert_eq!(tcir_x87(op, cw, -tiny, b).to_bits(), negative.to_bits());
+        }
+    }
+    assert_eq!(tcir_x87(DIV, 0xa7f, tiny, f64::INFINITY), 0.);
+    assert_eq!(tcir_x87(2, 0xa7f, tiny, 0.), 0.);
 }

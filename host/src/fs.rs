@@ -313,6 +313,10 @@ mod tests_link;
 #[path = "fs_tests_same_file.rs"]
 mod tests_same_file;
 
+#[cfg(test)]
+#[path = "fs_tests_create_visible.rs"]
+mod tests_create_visible;
+
 #[cfg(not(target_family = "wasm"))]
 mod imp {
     use super::*;
@@ -749,7 +753,7 @@ mod mem {
     use std::{
         collections::{BTreeMap, HashMap},
         sync::{
-            Mutex, MutexGuard,
+            Arc, Mutex, MutexGuard, Weak,
             atomic::{AtomicU32, Ordering},
         },
     };
@@ -863,9 +867,12 @@ mod mem {
         }
     }
 
-    /// The contents of `path`, fetched from the page if remote. The fs lock isn't held
-    /// while the page is asked.
+    /// The contents of `path`: what its open handles have written (see Live), else what is
+    /// stored, fetched from the page if remote. The fs lock isn't held while the page is asked.
     fn contents(path: &str) -> Option<Result<Vec<u8>>> {
+        if let Some(live) = live_of(path) {
+            return Some(Ok(lock(&live).data.clone()));
+        }
         let len = match fs().as_ref().unwrap().files.get(path)? {
             Content::Data(d) => return Some(Ok(d.clone())),
             Content::Remote(n, _) => *n,
@@ -986,6 +993,40 @@ mod mem {
         /// Versions rewritten, renamed or deleted while readers had them open: their contents,
         /// until the last of those readers closes (see retire).
         retired: HashMap<u32, Vec<u8>>,
+        /// The files that handles which can change them have open, by path (see Live).
+        live: HashMap<String, Weak<Mutex<Live>>>,
+    }
+
+    /// A file's bytes while a handle that can change it is open: the one copy that such a
+    /// handle and every handle opened after it read and write, as handles to one file do on
+    /// Windows (issue 3002: a program that opens by name the file it is still writing).
+    /// Wine: dlls/kernel32/tests/file.c test_file_sharing, test_CopyFileA.
+    /// The page gets them when a handle closes or flushes (File::store).
+    ///
+    /// The open file goes with its name as a file does on the native hosts: renamed, its
+    /// handles write the new name's file; deleted, they keep reading and writing bytes that are
+    /// stored nowhere, and the name's next file is a new one. (kernel32 lets both through for
+    /// handles that don't share FILE_SHARE_DELETE, logged: share.rs.)
+    /// Wine: dlls/ntdll/tests/file.c test_file_rename_information, test_file_disposition_information.
+    ///
+    /// Locks: CHANGING, then the fs lock or a Live, never one inside the other. A handle
+    /// that only reads a file nobody has open for writing holds its own copy and takes no lock.
+    struct Live {
+        /// The file's name now (changed only under CHANGING); None once it is deleted or
+        /// another file took its name.
+        path: Option<String>,
+        data: Vec<u8>,
+        /// Written since the page last got it.
+        dirty: bool,
+    }
+
+    fn lock(live: &Mutex<Live>) -> MutexGuard<'_, Live> {
+        live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The open file at `path`, if handles that can change it are open.
+    fn live_of(path: &str) -> Option<Arc<Mutex<Live>>> {
+        fs().as_ref().unwrap().live.get(path)?.upgrade()
     }
 
     static FS: Mutex<Option<MemFs>> = Mutex::new(None);
@@ -1215,12 +1256,17 @@ mod mem {
         }
     }
 
+    /// A handle's bytes: its own copy of a file it only reads, or the open file it shares.
+    enum Bytes {
+        Own(Vec<u8>),
+        Live(Arc<Mutex<Live>>),
+    }
+
     pub struct File {
         path: String,
-        data: Vec<u8>,
+        data: Bytes,
         pos: u64,
         writable: bool,
-        dirty: bool,
         /// A remote file larger than a block, opened for reading: its length and id. Reads go
         /// through the block cache (or, if long, straight into the caller's buffer) instead of
         /// the file being held whole. Smaller files are read whole when opened: one trip to the
@@ -1232,35 +1278,53 @@ mod mem {
     impl File {
         pub fn set_len(&mut self, len: u64) -> Result<()> {
             // (A remote reader, never writable, holds none of the file: it would store a hole.)
+            // (A handle that can write always shares the open file: see open.)
+            let Bytes::Live(live) = &self.data else {
+                return Err(not_writable());
+            };
             if !self.writable {
                 return Err(not_writable());
             }
-            mem_set_len(&mut self.data, len)?;
-            self.dirty = true;
+            let mut live = lock(live);
+            mem_set_len(&mut live.data, len)?;
+            live.dirty = true;
             Ok(())
         }
 
+        /// How long the file is now.
+        fn len(&self) -> u64 {
+            match (&self.remote, &self.data) {
+                (Some((len, _)), _) => *len,
+                (None, Bytes::Own(data)) => data.len() as u64,
+                (None, Bytes::Live(live)) => lock(live).data.len() as u64,
+            }
+        }
+
+        /// Give the page the file as it is now, if it was written since the page last got it
+        /// (by this handle or another one sharing it). A handle with its own copy has nothing
+        /// to store: it can't write, and a remote reader holds none of the file.
         fn store(&mut self) {
-            // A remote reader holds none of the file: storing it would replace the file with
-            // nothing (open never marks one dirty).
-            if !self.dirty || self.remote.is_some() {
+            let Bytes::Live(live) = &self.data else {
+                return;
+            };
+            if !lock(live).dirty {
                 return;
             }
-            self.dirty = false;
             let _changing = changing();
-            retire(&self.path);
-            let content = persist(&self.path, &self.data);
-            let existed = fs()
-                .as_mut()
-                .unwrap()
-                .files
-                .insert(self.path.clone(), content)
-                .is_some();
-            // A file created by open exists from here on (a rewrite of one that existed is no
-            // change to which files exist).
-            if !existed {
-                super::changed();
-            }
+            // (A deleted file's bytes go nowhere.)
+            let Some(path) = lock(live).path.clone() else {
+                return;
+            };
+            retire(&path);
+            let content = {
+                let mut live = lock(live);
+                if !live.dirty {
+                    return;
+                }
+                live.dirty = false;
+                persist(&path, &live.data)
+            };
+            fs().as_mut().unwrap().files.insert(path, content);
         }
     }
 
@@ -1279,6 +1343,22 @@ mod mem {
     impl Drop for File {
         fn drop(&mut self) {
             self.store();
+            let path = match &self.data {
+                Bytes::Live(live) => lock(live).path.clone(),
+                Bytes::Own(_) => None,
+            };
+            if let (Bytes::Live(live), Some(path)) = (&self.data, path) {
+                // The last handle: the path's next open reads what is stored. (Handles are
+                // added under the fs lock, so none can appear here.)
+                let mut fs = fs();
+                let fs = fs.as_mut().unwrap();
+                if Arc::strong_count(live) == 1
+                    && let Some(known) = fs.live.get(&path)
+                    && std::ptr::eq(known.as_ptr(), Arc::as_ptr(live))
+                {
+                    fs.live.remove(&path);
+                }
+            }
             if let Some((_, id)) = self.remote {
                 let mut fs = fs();
                 let fs = fs.as_mut().unwrap();
@@ -1314,7 +1394,10 @@ mod mem {
                 self.pos += n;
                 return Ok(n as usize);
             }
-            let n = mem_read_at(&self.data, self.pos, buf);
+            let n = match &self.data {
+                Bytes::Own(data) => mem_read_at(data, self.pos, buf),
+                Bytes::Live(live) => mem_read_at(&lock(live).data, self.pos, buf),
+            };
             self.pos += n as u64;
             Ok(n)
         }
@@ -1322,12 +1405,18 @@ mod mem {
 
     impl Write for File {
         fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            let Bytes::Live(live) = &self.data else {
+                return Err(not_writable());
+            };
             if !self.writable {
                 return Err(not_writable());
             }
-            let n = mem_write_at(&mut self.data, self.pos, buf)?;
+            let n = {
+                let mut live = lock(live);
+                live.dirty = true;
+                mem_write_at(&mut live.data, self.pos, buf)?
+            };
             self.pos += n as u64;
-            self.dirty = true;
             Ok(n)
         }
 
@@ -1344,10 +1433,7 @@ mod mem {
             let base = match pos {
                 Start(n) => Some(n),
                 Current(n) => self.pos.checked_add_signed(n),
-                End(n) => self
-                    .remote
-                    .map_or(self.data.len() as u64, |r| r.0)
-                    .checked_add_signed(n),
+                End(n) => self.len().checked_add_signed(n),
             };
             let Some(base) = base else {
                 return Err(std::io::Error::new(
@@ -1364,12 +1450,37 @@ mod mem {
         let path = normalize(path);
         // (Not while the file is being rewritten: see CHANGING.)
         let _changing = changing();
-        let exists = fs().as_ref().unwrap().files.contains_key(&path);
+        let (exists, live) = {
+            let mut fs = fs();
+            let fs = fs.as_mut().unwrap();
+            let live = fs.live.get(&path).and_then(Weak::upgrade);
+            if live.is_none() {
+                // (Left by a handle that closed while a reader of the path held the file.)
+                fs.live.remove(&path);
+            }
+            (fs.files.contains_key(&path), live)
+        };
         if exists && options.create_new {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 "file exists",
             ));
+        }
+        // Open already, by a handle that can change it: this one shares its bytes, whatever
+        // is stored (an older version, or nothing yet for a file just created).
+        if let Some(live) = live {
+            if options.truncate {
+                let mut live = lock(&live);
+                live.data.clear();
+                live.dirty = true;
+            }
+            return Ok(File {
+                path,
+                data: Bytes::Live(live),
+                pos: 0,
+                writable: options.write,
+                remote: None,
+            });
         }
         // Read in parts: a large remote file the program only reads (OPEN_ALWAYS without write
         // access opens it with create, but leaves it as it is).
@@ -1394,18 +1505,35 @@ mod mem {
             false if options.create || options.create_new => Vec::new(),
             false => return Err(not_found()),
         };
+        // A handle that can change the file (it writes, truncates or creates it) holds the
+        // open file, which later opens of the path find; one that only reads holds its own copy.
+        let data = if options.write || options.truncate || !exists {
+            let live = Arc::new(Mutex::new(Live {
+                path: Some(path.clone()),
+                data,
+                // A newly created file is stored even if nothing is written to it, and a
+                // truncated one is empty; an existing file opened as it is changes only when
+                // written.
+                dirty: options.truncate || !exists,
+            }));
+            let mut fs = fs();
+            let fs = fs.as_mut().unwrap();
+            fs.live.insert(path.clone(), Arc::downgrade(&live));
+            if !exists {
+                // It exists from here on, empty until a handle stores it: the name is taken,
+                // directories list it, and a second open finds it.
+                fs.files.insert(path.clone(), Content::Data(Vec::new()));
+                super::changed();
+            }
+            Bytes::Live(live)
+        } else {
+            Bytes::Own(data)
+        };
         Ok(File {
             path,
             data,
             pos: 0,
             writable: options.write,
-            // A newly created file exists even if nothing is written to it, and a truncated one
-            // is empty; an existing file opened as it is changes only when written.
-            dirty: if exists {
-                options.truncate
-            } else {
-                options.create || options.create_new
-            },
             remote,
         })
     }
@@ -1447,17 +1575,22 @@ mod mem {
     pub fn read_dir(path: &Path) -> Result<Vec<DirEntry>> {
         let dir = normalize(path);
         let prefix = dir_prefix(&dir);
-        let fs = fs();
-        let fs = fs.as_ref().unwrap();
+        let fs_guard = fs();
+        let fs = fs_guard.as_ref().unwrap();
         if !fs.is_dir(&dir) || fs.files.contains_key(&dir) {
             return Err(not_found());
         }
         let mut entries: BTreeMap<String, DirEntry> = BTreeMap::new();
+        // The files here that are open for writing: as long as what was written (see Live).
+        let mut open = Vec::new();
         for (path, content) in fs.under(&prefix) {
             let rest = &path[prefix.len()..];
             match (rest.split_once('/'), content) {
                 // A file directly in this directory.
                 (None, Some(data)) => {
+                    if let Some(live) = fs.live.get(path).and_then(Weak::upgrade) {
+                        open.push((rest.to_string(), live));
+                    }
                     entries.insert(
                         rest.to_string(),
                         DirEntry {
@@ -1479,6 +1612,13 @@ mod mem {
                 }
             }
         }
+        // (Their lengths without the fs lock: see Live's lock order.)
+        drop(fs_guard);
+        for (name, live) in open {
+            if let Some(entry) = entries.get_mut(&name) {
+                entry.len = lock(&live).data.len() as u64;
+            }
+        }
         // (An empty directory lists nothing.)
         Ok(entries.into_values().collect())
     }
@@ -1487,15 +1627,19 @@ mod mem {
         let path = normalize(path);
         let _changing = changing();
         retire(&path);
-        let removed = {
+        let (removed, open) = {
             let mut fs = fs();
             let fs = fs.as_mut().unwrap();
             let removed = fs.files.remove(&path);
             if removed.is_some() {
                 fs.keep_parent(&path);
             }
-            removed
+            (removed, fs.live.remove(&path).and_then(|l| l.upgrade()))
         };
+        // Handles still open on it keep its bytes, which are stored no more (see Live).
+        if let Some(open) = open {
+            lock(&open).path = None;
+        }
         match removed {
             Some(_) => {
                 page::forget_file(&path);
@@ -1563,19 +1707,47 @@ mod mem {
     pub fn rename(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
         let _changing = changing();
-        let data = contents(&from).ok_or_else(not_found)??;
+        // An open file moves with its handles (see Live): what they wrote so far is stored
+        // under the new name, where they go on writing.
+        let open = live_of(&from);
+        let data = match open {
+            Some(_) => None,
+            None => Some(contents(&from).ok_or_else(not_found)??),
+        };
         retire(&from);
         retire(&to);
-        let content = persist(&to, &data);
+        let content = match (&open, &data) {
+            (Some(open), _) => {
+                let mut open = lock(open);
+                open.dirty = false;
+                open.path = Some(to.clone());
+                persist(&to, &open.data)
+            }
+            (None, data) => persist(&to, data.as_deref().unwrap_or_default()),
+        };
         if from != to {
             page::forget_file(&from);
         }
-        let mut fs = fs();
-        let fs = fs.as_mut().unwrap();
-        if fs.files.remove(&from).is_some() {
-            fs.keep_parent(&from);
+        let replaced = {
+            let mut fs = fs();
+            let fs = fs.as_mut().unwrap();
+            if fs.files.remove(&from).is_some() {
+                fs.keep_parent(&from);
+            }
+            fs.live.remove(&from);
+            let replaced = match &open {
+                Some(open) => fs.live.insert(to.clone(), Arc::downgrade(open)),
+                None => fs.live.remove(&to),
+            };
+            fs.files.insert(to, content);
+            replaced.and_then(|l| l.upgrade())
+        };
+        // A file open under the new name is gone with its name, as in remove_file.
+        if let Some(replaced) = replaced
+            && !open.as_ref().is_some_and(|o| Arc::ptr_eq(o, &replaced))
+        {
+            lock(&replaced).path = None;
         }
-        fs.files.insert(to, content);
         Ok(())
     }
 
@@ -1585,6 +1757,13 @@ mod mem {
         let data = contents(&from).ok_or_else(not_found)??;
         retire(&to);
         let content = persist(&to, &data);
+        // (Written into the target, as the native hosts' copy does: handles open on it read
+        // the copy.)
+        if let Some(open) = live_of(&to) {
+            let mut open = lock(&open);
+            open.data = data;
+            open.dirty = false;
+        }
         fs().as_mut().unwrap().files.insert(to, content);
         Ok(())
     }

@@ -10,6 +10,7 @@
 //! test recorded on the build host.
 #![cfg(target_arch = "wasm32")]
 
+mod bound;
 // `save` is the recorder's half (theseus-jit tests_tcwasm.rs).
 #[allow(dead_code)]
 mod state;
@@ -362,11 +363,9 @@ pub extern "C" fn tcx_extern() -> usize {
     let name = std::str::from_utf8(&runner().buf).unwrap_or_default();
     entries!(name: tcir_recursion_room tcir_call_skipped tcir_call_nested tcir_finish tcir_rdtsc
         tcir_rcpss tcir_rsqrtss tcir_f2xm1 tcir_fscale tcir_fyl2x tcir_fyl2xp1 tcir_fpu_image
-        tcir_xchg tcir_x87 tcir_fcw_note tcir_locked tcir_port_in tcir_rep_movs tcir_movsd_1
-        tcir_movsd_2 tcir_movsd_3 tcir_movsd_4 tcir_movsd_5 tcir_movsd_6 tcir_movsd_7
-        tcir_movsd_8 tcir_movsd_9 tcir_movsd_10 tcir_movsd_11 tcir_movsd_12 tcir_movsd_13
-        tcir_movsd_14 tcir_movsd_15 tcir_movsd_16 tcir_rep_stos tcir_cmpxchg tcir_cmpxchg8b
-        tcir_divide_error tcir_trap tcir_fprem tcir_fprem_cc tcir_ldmxcsr tcir_maskmov)
+        tcir_xchg tcir_x87 tcir_fist tcir_locked tcir_port_in tcir_rep_movs tcir_rep_stos
+        tcir_cmpxchg tcir_cmpxchg8b tcir_divide_error tcir_trap tcir_fprem tcir_fprem_cc tcir_ldmxcsr tcir_maskmov
+        tcir_left tcir_jump tcir_leave)
 }
 
 /// The runtime's layout values the stubs define for a module (tests_tcexec_fns.rs `stubs`
@@ -426,6 +425,13 @@ pub extern "C" fn tcx_pc_force(set: i32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_tsc(calls: u32, last: u64) {
     runtime::set_tsc_state((calls, last));
+}
+
+/// The runtime's own calls of builtins at the depth bound (bound.rs): how many cases passed; the
+/// first that doesn't traps.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcx_bound() -> u32 {
+    bound::cases()
 }
 
 /// The last panic's message into the buffer: its length.

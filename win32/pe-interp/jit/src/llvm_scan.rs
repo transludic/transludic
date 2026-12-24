@@ -321,13 +321,14 @@ impl Lx<'_> {
         // scalar tails normally miss this gate. Leave the final group
         // of a guest page scalar, including a possible guard boundary
         // when the guest allocation starts just inside a host page.
+        let load = self.shared_load(Shared::Parallel);
         let _ = writeln!(
             self.body,
             r#"  {t}align = and i32 {p}, 31
   {t}ready = icmp eq i32 {t}align, 0
   br i1 {t}ready, label {t}check, label {t}done
 {tag}check:
-  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   br i1 {t}serial, label {t}, label {t}done
 {tag}:
@@ -419,9 +420,10 @@ impl Lx<'_> {
         let p = &args[ptr as usize];
         let d = &args[delta as usize];
         let t = format!("%{tag}");
+        let load = self.shared_load(Shared::Parallel);
         let _ = writeln!(
             self.body,
-            r#"  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+            r#"  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   {t}far = icmp uge i32 {d}, 16
   {t}vector = and i1 {t}serial, {t}far
@@ -592,9 +594,10 @@ impl Lx<'_> {
         // for scalar execution, including any wrapping increment.
         // Sixteen lanes share one movemask on SSE2 with no redundant
         // high bytes to discard before iterating the set bits.
+        let load = self.shared_load(Shared::Parallel);
         let _ = writeln!(
             self.body,
-            r#"  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+            r#"  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   {t}forward = icmp {cmp} i32 {index}, {limit}
   {t}can = and i1 {t}serial, {t}forward

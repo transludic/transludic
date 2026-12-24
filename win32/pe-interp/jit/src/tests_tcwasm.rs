@@ -371,7 +371,9 @@ pub(crate) fn begin(
         .flat_map(|(c, _)| c.iter().map(|(at, _)| at.to_string()))
         .collect();
     let opt = |v: Option<String>| v.unwrap_or("null".to_string());
-    let (parallel, pc_force, limit) = unsafe { (*m.parallel, *m.pc_force, *m.limit) };
+    let (parallel, limit) = unsafe { (*m.parallel, *m.limit) };
+    // The interpreter's (runtime fpu_pc.rs PC_FORCE), which the runner's runtime is set to.
+    let pc_force = runtime::x87_pc_force();
     let requests = unsafe { *m.requests };
     let heads: Vec<String> = heads.iter().map(u32::to_string).collect();
     let (tsc_calls, tsc_last) = runtime::tsc_state();
@@ -398,17 +400,26 @@ impl Case {
     /// The compiled run returned `x` (runtime exit_kind.rs `pack`'s form); `c`: its end, after the interpreter
     /// carried on where the test has it do so, the interpreter having stepped `called`
     /// instructions for it (its callees); `i`: the interpreter's end from the same start, which
-    /// a wasm run must reach too, in the flags of `mask`; `steps`: the instructions the
-    /// interpreter stepped for `i`.
-    pub(crate) fn end(self, x: u64, called: u64, (c, i): (&Out, &Out), mask: u32, steps: u64) {
+    /// a wasm run must reach too, in the flags of `mask`, any NaN for a NaN where the test takes
+    /// one (`c.plain_fp`, in memory `stored`); `steps`: the instructions the interpreter
+    /// stepped for `i`.
+    pub(crate) fn end(
+        self,
+        x: u64,
+        called: u64,
+        (c, i): (&Out, &Out),
+        mask: u32,
+        (stored, steps): (u8, u64),
+    ) {
         let Some((dir, head, mem)) = self.0 else {
             return;
         };
         let (kind, pc) = runtime::exit_kind::unpack(x);
         let line = format!(
-            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"steps\": {steps}, \"beyond\": {}}}\n",
+            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {stored}], \"steps\": {steps}, \"beyond\": {}}}\n",
             hex(&bytes(c)),
             hex(&bytes(i)),
+            c.plain_fp,
             beyond(mem),
         );
         append(&dir.join("cases.jsonl"), &line);
@@ -431,10 +442,12 @@ impl Case {
             None => "null".to_string(),
         };
         let line = format!(
-            "{head}, \"trap\": {}, \"failure\": {failure}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"beyond\": {}}}\n",
+            "{head}, \"trap\": {}, \"failure\": {failure}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {}], \"beyond\": {}}}\n",
             quoted(text),
             hex(&bytes(c)),
             hex(&bytes(i)),
+            c.plain_fp,
+            c.plain_fp,
             beyond(mem),
         );
         append(&dir.join("cases.jsonl"), &line);

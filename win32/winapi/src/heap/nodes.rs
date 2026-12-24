@@ -503,10 +503,10 @@ mod tests {
     }
 
     /// A program that overwrites a block's header, or frees a pointer into the middle of a live
-    /// block, can put ranges into the list that overlap or are out of address order. Searches by address are then anyone's guess (as they were in
-    /// one sorted array), but the list itself stays whole: the same sequence an array holds
-    /// after the same inserts, changes and removals at the same places, every chunk in its
-    /// limits, and the first fit still exact.
+    /// block, can put ranges into the list that overlap or are out of address order. Searches by
+    /// address are then anyone's guess (as they were in one sorted array), but the list itself
+    /// stays whole: the same sequence an array holds after the same inserts, changes and removals
+    /// at the same places, every chunk in its limits, and the first fit still exact.
     #[test]
     fn out_of_order_nodes_stay_a_list() {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);

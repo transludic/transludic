@@ -152,7 +152,7 @@ dir=$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug
 mkdir -p "$dir" && cp "$LINKED" "$dir/\${p//-/_}.wasm"`,
   );
   tool("wasm-bindgen", "");
-  tool("python3", `case "$2" in web/wasm_check.py) exec ${python} "$@" ;; web/wasm_memory.py) echo 0 0 ;; esac`);
+  tool("python3", `case "$2" in web/wasm_check.py) exec ${python} "$@" ;; web/wasm_memory.py) echo 0 0 ;; web/wasm_requests.py) exit "\${REQUESTS:-0}" ;; esac`);
   const crate = (dir, name, ir) => {
     mkdirSync(join(tree, dir, ir ? "ir" : "."), { recursive: true });
     writeFileSync(join(tree, dir, "Cargo.toml"), `[package]\nname = "${name}"\n`);
@@ -181,9 +181,9 @@ mkdir -p "$dir" && cp "$LINKED" "$dir/\${p//-/_}.wasm"`,
     crate(`${dir}/dll`, `${prefix}_dll`, ir);
   }
 
-  function build(program, linked) {
+  function build(program, linked, more = {}) {
     rmSync(log, { force: true });
-    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, COMMANDS: log, LINKED: linked };
+    const env = { ...process.env, ...more, PATH: `${bin}:${process.env.PATH}`, COMMANDS: log, LINKED: linked };
     for (const k of ["CARGO_TARGET_DIR", "WASM_OUT", "WASM_OUT_DIR", "WASM_WORKSPACE", "WASM_SPLIT", "WASM_FEATURES", "WASM_PAGE"]) {
       delete env[k];
     }
@@ -219,6 +219,18 @@ mkdir -p "$dir" && cp "$LINKED" "$dir/\${p//-/_}.wasm"`,
       assert.equal(checked(f).length, 1);
       assert.deepEqual(f.commands.filter((c) => c.startsWith("wasm-bindgen")), [], `${program}: ${f.out}`);
     }
+  }
+  // web/wasm_requests.py (wasm_requests_test.mjs) runs on what the page gets, in both modes, and
+  // its finding fails the build.
+  for (const program of ["plain", "plaint", "gam_prog"]) {
+    const requests = `python3 -I web/wasm_requests.py web/exe/${program}/${program}_bg.wasm`;
+    const b = build(program, clean);
+    assert.equal(b.rc, 0, `${program}: ${b.out}`);
+    assert.deepEqual(b.commands.filter((c) => c.includes("wasm_requests")), [requests]);
+    assert.ok(at(b, "wasm-bindgen ") < at(b, requests), `${program}: ${b.commands}`);
+    const f = build(program, clean, { REQUESTS: "1" });
+    assert.notEqual(f.rc, 0, `${program}: ${f.out}`);
+    assert.equal(f.commands.at(-1), requests, program);
   }
   console.log("wasm_check_test: ok");
 } finally {

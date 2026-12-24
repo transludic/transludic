@@ -264,6 +264,8 @@ mod tests_heap_grow;
 #[cfg(test)]
 mod tests_heap_inplace;
 #[cfg(test)]
+mod tests_heap_own_lock;
+#[cfg(test)]
 mod tests_heap_ranges;
 #[cfg(test)]
 mod tests_heap_validate;
@@ -331,6 +333,8 @@ mod tests_retro2;
 mod tests_rmdir;
 #[cfg(test)]
 mod tests_rsrc_bounds;
+#[cfg(test)]
+mod tests_self_suspend;
 #[cfg(test)]
 mod tests_session;
 #[cfg(test)]
