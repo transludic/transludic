@@ -9,7 +9,7 @@ use crate::facts::lanes::{self, EVERY, Func, Kind, Lanes, Site};
 use crate::facts::{Callers, analyze};
 use crate::front::Formed;
 use crate::ir::Region;
-use crate::tests_facts::{Body, STRICT, region, region_with};
+use crate::tests_facts::{Body, STRICT, ips, region, region_with};
 use crate::tests_tcexec_fns::DATA;
 
 const F: u32 = 0x1000;
@@ -311,6 +311,37 @@ fn chunks_of_a_split_function() {
         // xmm1 stays in the runtime CPU on the way; nobody reads xmm2.
         assert_eq!((a.enter, a.sites[0].store), (0, x(0, 1)));
         assert_eq!(b.enter, x(0, 1) | x(1, 1));
+    }
+}
+
+/// A jump table of a chunk with an arm in a sibling: what that arm reads is stored.
+#[test]
+fn a_table_arm_in_another_chunk() {
+    let body: Body = |a| {
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.movss(xmm2, dword_ptr(DATA))?;
+        a.jmp(dword_ptr(eax * 4 + 0x5000))?;
+        a.nop()?;
+        a.ret()
+    };
+    let arm: Body = |a| {
+        a.movss(dword_ptr(DATA), xmm0)?;
+        a.ret()
+    };
+    let at = ips(F, body);
+    for chunks in [false, true] {
+        let first = region_with(F, body, &[at[3]], |f: Formed| {
+            let f = f.with_jumps(HashMap::from([(at[2], vec![at[3], F + 0x100])]));
+            if chunks {
+                f.with_chunks(HashMap::from([(F + 0x100, F + 0x100)]), F)
+            } else {
+                f.with_siblings(HashSet::from([F + 0x100]))
+            }
+        });
+        let regions = [first, chunk(F + 0x100, F, chunks, arm)];
+        let a = &with(&regions, &[], &|_| Some(F))[&F];
+        let stores: Vec<Lanes> = a.sites.iter().map(|s| s.store).collect();
+        assert!(stores.contains(&x(0, 1)), "{stores:x?}");
     }
 }
 
