@@ -5,26 +5,49 @@
 
 #![allow(non_snake_case, unused_variables)]
 
+use super::list;
 use crate::Context;
 
+/// Mesa: main/accum.c _mesa_Accum (GL 1.1 spec 4.2.4).
 #[win32_derive::dllexport]
 pub fn glAccum(_ctx: &mut Context, a0: u32, a1: f32) {
-    crate::unimplemented_call!("opengl32!glAccum", 0u32, a0 as u32, a1.to_bits() as u32);
+    if list::save(move |c| glAccum(c, a0, a1)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if !matches!(a0, 0x0100..=0x0104) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    // Neither front end creates an accumulation buffer (GL 1.1 spec 4.2.4: INVALID_OPERATION).
+    crate::faked::faked!(
+        "opengl32",
+        "glAccum: no accumulation buffer (GL_INVALID_OPERATION)"
+    );
+    list::error(list::GL_INVALID_OPERATION);
 }
 
+/// Mesa: main/drawpix.c _mesa_CopyPixels (GL 1.1 spec 4.3.3).
 #[win32_derive::dllexport]
 pub fn glCopyPixels(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glCopyPixels",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32,
-        a3 as u32,
-        a4 as u32
-    );
+    if list::save(move |c| glCopyPixels(c, a0, a1, a2, a3, a4)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if !matches!(a4, 0x1800..=0x1802) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    if (a2 as i32) < 0 || (a3 as i32) < 0 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    crate::faked::faked!("opengl32", "glCopyPixels: not rendered");
 }
 
+/// Mesa: main/teximage.c _mesa_CopyTexImage1D (GL 1.1 spec 3.8.2).
+#[allow(clippy::too_many_arguments)]
 #[win32_derive::dllexport]
 pub fn glCopyTexImage1D(
     _ctx: &mut Context,
@@ -36,20 +59,26 @@ pub fn glCopyTexImage1D(
     a5: u32,
     a6: u32,
 ) {
-    crate::unimplemented_call!(
-        "opengl32!glCopyTexImage1D",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32,
-        a3 as u32,
-        a4 as u32,
-        a5 as u32,
-        a6 as u32
+    if list::save(move |c| glCopyTexImage1D(c, a0, a1, a2, a3, a4, a5, a6)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if a0 != 0x0DE0 {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    if (a1 as i32) < 0 || (a5 as i32) < 0 || !(0..=1).contains(&(a6 as i32)) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    crate::faked::faked!(
+        "opengl32",
+        "glCopyTexImage1D: no 1D textures, nothing copied"
     );
 }
 
 /// Mesa: main/teximage.c _mesa_CopyTexImage2D: the compat front (gl/), or the GL 1.x front (front.rs).
+#[allow(clippy::too_many_arguments)]
 #[win32_derive::dllexport]
 pub fn glCopyTexImage2D(
     ctx: &mut Context,
@@ -62,6 +91,12 @@ pub fn glCopyTexImage2D(
     a6: u32,
     a7: u32,
 ) {
+    if list::save(move |c| glCopyTexImage2D(c, a0, a1, a2, a3, a4, a5, a6, a7)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     if crate::gl::active() {
         return crate::gl::exports::glCopyTexImage2D(ctx, a0, a1, a2, a3, a4, a5, a6, a7);
     }
@@ -77,6 +112,7 @@ pub fn glCopyTexImage2D(
     super::front::copy_tex_image_2d(a0, i(a1), i(a2), i(a3), i(a4), i(a5), i(a6), i(a7));
 }
 
+/// Mesa: main/teximage.c _mesa_CopyTexSubImage1D (GL 1.1 spec 3.8.2).
 #[win32_derive::dllexport]
 pub fn glCopyTexSubImage1D(
     _ctx: &mut Context,
@@ -87,19 +123,26 @@ pub fn glCopyTexSubImage1D(
     a4: u32,
     a5: u32,
 ) {
-    crate::unimplemented_call!(
-        "opengl32!glCopyTexSubImage1D",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32,
-        a3 as u32,
-        a4 as u32,
-        a5 as u32
+    if list::save(move |c| glCopyTexSubImage1D(c, a0, a1, a2, a3, a4, a5)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if a0 != 0x0DE0 {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    if (a1 as i32) < 0 || (a5 as i32) < 0 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    crate::faked::faked!(
+        "opengl32",
+        "glCopyTexSubImage1D: no 1D textures, nothing copied"
     );
 }
 
 /// Mesa: main/teximage.c _mesa_CopyTexSubImage2D: the compat front (gl/), or the GL 1.x front (front.rs).
+#[allow(clippy::too_many_arguments)]
 #[win32_derive::dllexport]
 pub fn glCopyTexSubImage2D(
     ctx: &mut Context,
@@ -112,6 +155,12 @@ pub fn glCopyTexSubImage2D(
     a6: u32,
     a7: u32,
 ) {
+    if list::save(move |c| glCopyTexSubImage2D(c, a0, a1, a2, a3, a4, a5, a6, a7)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     if crate::gl::active() {
         return crate::gl::exports::glCopyTexSubImage2D(ctx, a0, a1, a2, a3, a4, a5, a6, a7);
     }
@@ -127,34 +176,84 @@ pub fn glCopyTexSubImage2D(
     super::front::copy_tex_sub_image_2d(a0, i(a1), i(a2), i(a3), i(a4), i(a5), i(a6), i(a7));
 }
 
+/// Mesa: main/varray.c _mesa_EdgeFlagPointer (GL 1.1 spec 2.8, 5.4: client state, not compiled).
 #[win32_derive::dllexport]
 pub fn glEdgeFlagPointer(_ctx: &mut Context, a0: u32, a1: u32) {
-    crate::unimplemented_call!("opengl32!glEdgeFlagPointer", 0u32, a0 as u32, a1 as u32);
+    if !list::outside_begin_end() {
+        return;
+    }
+    if (a0 as i32) < 0 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    crate::faked::faked!("opengl32", "glEdgeFlagPointer: edge flag arrays ignored");
 }
 
+/// Mesa: main/get.c _mesa_GetPointerv (GL 1.1 spec 6.1.11, 5.4: not compiled into display lists).
 #[win32_derive::dllexport]
-pub fn glGetPointerv(_ctx: &mut Context, a0: u32, a1: u32) {
-    crate::unimplemented_call!("opengl32!glGetPointerv", 0u32, a0 as u32, a1 as u32);
+pub fn glGetPointerv(ctx: &mut Context, a0: u32, a1: u32) {
+    if !list::outside_begin_end() {
+        return;
+    }
+    if !matches!(a0, 0x808E..=0x8093 | 0x0DF0 | 0x0DF3) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    let ptr: u32 = if crate::gl::active() {
+        crate::gl::with(|f| match a0 {
+            0x808E => f.st.vertex.ptr,
+            0x808F => f.st.normal_array.ptr,
+            0x8090 => f.st.color_array.ptr,
+            0x8092 => f.st.texcoord.get(f.st.client_active).map_or(0, |a| a.ptr),
+            _ => 0,
+        })
+        .unwrap_or(0)
+    } else {
+        crate::faked::faked!(
+            "opengl32",
+            "glGetPointerv on GL 1.x front: returns NULL pointer"
+        );
+        0
+    };
+    if a1 != 0 {
+        let _ = crate::guest::write_user(&mut ctx.memory, a1, &ptr.to_le_bytes());
+    }
 }
 
+/// Mesa: main/texgetimage.c _mesa_GetTexImage (GL 1.1 spec 6.1.4, 5.4: not compiled).
 #[win32_derive::dllexport]
 pub fn glGetTexImage(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) {
-    crate::gl::exports::glGetTexImage(ctx, a0, a1, a2, a3, a4)
+    if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glGetTexImage(ctx, a0, a1, a2, a3, a4);
+        return;
+    }
+    crate::faked::faked!("opengl32", "glGetTexImage on GL 1.x front: nothing written");
 }
 
+/// Mesa: main/texparam.c _mesa_GetTexParameterfv (GL 1.1 spec 6.1.3, 5.4: not compiled).
 #[win32_derive::dllexport]
 pub fn glGetTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    crate::unimplemented_call!(
-        "opengl32!glGetTexParameterfv",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32
+    if !list::outside_begin_end() {
+        return;
+    }
+    if !matches!(a0, 0x0DE0 | 0x0DE1 | 0x806F | 0x8513) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    if !matches!(
+        a1,
+        0x1004 | 0x2800..=0x2803 | 0x8066 | 0x8067 | 0x8072 | 0x813D | 0x84FE
+    ) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    crate::faked::faked!(
+        "opengl32",
+        "glGetTexParameterfv: nothing written, the caller reads its own buffer"
     );
 }
 
-// Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
-// reference to implement it from is Mesa: mesa/main/teximage.c _mesa_TexSubImage1D
+/// Mesa: main/teximage.c _mesa_TexSubImage1D (GL 1.1 spec 3.8.2).
+#[allow(clippy::too_many_arguments)]
 #[win32_derive::dllexport]
 pub fn glTexSubImage1D(
     _ctx: &mut Context,
@@ -166,15 +265,24 @@ pub fn glTexSubImage1D(
     a5: u32,
     a6: u32,
 ) {
-    crate::unimplemented_call!(
-        "opengl32!glTexSubImage1D",
-        0u32,
-        a0 as u32,
-        a1 as u32,
-        a2 as u32,
-        a3 as u32,
-        a4 as u32,
-        a5 as u32,
-        a6 as u32
+    if list::save(move |c| glTexSubImage1D(c, a0, a1, a2, a3, a4, a5, a6)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if a0 != 0x0DE0 {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    if (a1 as i32) < 0 || (a3 as i32) < 0 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    crate::faked::faked!(
+        "opengl32",
+        "glTexSubImage1D: no 1D textures, nothing uploaded"
     );
 }
+
+#[cfg(test)]
+#[path = "tests_compat_coverage.rs"]
+mod tests_compat_coverage;
