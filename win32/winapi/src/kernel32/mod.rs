@@ -306,6 +306,8 @@ mod tests_load_file;
 #[cfg(test)]
 mod tests_load_imports;
 #[cfg(test)]
+mod tests_locale_enum;
+#[cfg(test)]
 mod tests_mailslot;
 #[cfg(test)]
 mod tests_mapping_protect;

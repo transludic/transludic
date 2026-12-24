@@ -386,6 +386,129 @@ pub fn EnumSystemLocalesW(ctx: &mut Context, lpLocaleEnumProc: u32, dwFlags: u32
     enum_system_locales(ctx, lpLocaleEnumProc, dwFlags, true)
 }
 
+const LOCALE_USE_CP_ACP: u32 = 0x4000_0000;
+const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000;
+const DATE_SHORTDATE: u32 = 0x1;
+const DATE_LONGDATE: u32 = 0x2;
+const DATE_YEARMONTH: u32 = 0x8;
+const TIME_NOSECONDS: u32 = 0x2;
+
+/// EnumDateFormatsA: enumerates the locale's short/long/year-month date format string.
+// provenance: wine-informed dlls/kernel32/locale.c EnumDateFormatsA
+// Wine: dlls/kernel32/locale.c EnumDateFormatsA -> Internal_EnumDateFormats
+#[win32_derive::dllexport]
+pub fn EnumDateFormatsA(
+    ctx: &mut Context,
+    lpDateFmtEnumProc: u32,
+    Locale: u32,
+    dwFlags: u32,
+) -> bool {
+    let mode = dwFlags & !(LOCALE_USE_CP_ACP | LOCALE_NOUSEROVERRIDE);
+    let lctype = match mode {
+        0 | DATE_SHORTDATE => 0x1f, // LOCALE_SSHORTDATE
+        DATE_LONGDATE => 0x20,      // LOCALE_SLONGDATE
+        DATE_YEARMONTH => 0x1006,   // LOCALE_SYEARMONTH
+        _ => {
+            set_last_error(ERROR_INVALID_FLAGS);
+            return false;
+        }
+    };
+    if lpDateFmtEnumProc == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(loc) = by_lcid(Locale) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let bytes = match info_a(loc, lctype) {
+        Ok(b) => b,
+        Err(e) => {
+            set_last_error(e);
+            return false;
+        }
+    };
+    let mut text = bytes.to_vec();
+    text.push(0);
+    let _ = call_enum(ctx, lpDateFmtEnumProc, &text, &[]);
+    true
+}
+
+/// EnumTimeFormatsA: enumerates the locale's time format string.
+// provenance: wine-informed dlls/kernel32/locale.c EnumTimeFormatsA
+// Wine: dlls/kernel32/locale.c EnumTimeFormatsA: rejects any flag other than LOCALE_USE_CP_ACP
+// with ERROR_INVALID_FLAGS (before checking proc: kernel32 tests locale.c 5015).
+#[win32_derive::dllexport]
+pub fn EnumTimeFormatsA(
+    ctx: &mut Context,
+    lpTimeFmtEnumProc: u32,
+    Locale: u32,
+    dwFlags: u32,
+) -> bool {
+    if dwFlags & !LOCALE_USE_CP_ACP != 0 {
+        set_last_error(ERROR_INVALID_FLAGS);
+        return false;
+    }
+    if lpTimeFmtEnumProc == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(loc) = by_lcid(Locale) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let bytes = match info_a(loc, 0x1003 /* LOCALE_STIMEFORMAT */) {
+        Ok(b) => b,
+        Err(e) => {
+            set_last_error(e);
+            return false;
+        }
+    };
+    let mut text = bytes.to_vec();
+    text.push(0);
+    let _ = call_enum(ctx, lpTimeFmtEnumProc, &text, &[]);
+    true
+}
+
+/// EnumTimeFormatsW: enumerates the locale's time format string (or short time with TIME_NOSECONDS).
+// provenance: wine-informed dlls/kernelbase/locale.c EnumTimeFormatsW
+// Wine: dlls/kernelbase/locale.c EnumTimeFormatsW -> Internal_EnumTimeFormats
+#[win32_derive::dllexport]
+pub fn EnumTimeFormatsW(
+    ctx: &mut Context,
+    lpTimeFmtEnumProc: u32,
+    Locale: u32,
+    dwFlags: u32,
+) -> bool {
+    if dwFlags & !(LOCALE_USE_CP_ACP | LOCALE_NOUSEROVERRIDE | TIME_NOSECONDS) != 0 {
+        set_last_error(ERROR_INVALID_FLAGS);
+        return false;
+    }
+    if lpTimeFmtEnumProc == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(loc) = by_lcid(Locale) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let lctype = if dwFlags & TIME_NOSECONDS != 0 {
+        LOCALE_SSHORTTIME
+    } else {
+        0x1003 // LOCALE_STIMEFORMAT
+    };
+    let s = match info_w(loc, lctype) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(e);
+            return false;
+        }
+    };
+    let text = wide_bytes(s);
+    let _ = call_enum(ctx, lpTimeFmtEnumProc, &text, &[]);
+    true
+}
+
 /// EnumSystemLocalesEx: each carried locale's name with LOCALE_WINDOWS | LOCALE_SPECIFICDATA.
 // provenance: wine-informed dlls/kernelbase/locale.c EnumSystemLocalesEx
 // Wine: dlls/kernelbase/locale.c EnumSystemLocalesEx: a reserved pointer is
