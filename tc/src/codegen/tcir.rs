@@ -7,8 +7,6 @@
 //! all or nothing per function: one that doesn't lower whole stays Rust mode, and tc lists why
 //! in `<crate>/ir/unlowered.txt` (`<crate>/ir/lowered.txt` the others). The crate's `build.rs`
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
-//! `TC_X87_EXACT=1` at translation keeps the per-operation x86 NaN rules for conformance
-//! runs. The default uses plain f64 in guarded x87 windows (llvm_x87.rs).
 //! TC_IR_ADDR=wrap keeps every guest address a 32-bit wrapping sum; =check emits that and
 //! the flat form and traps where they differ (flat_addresses).
 //! TC_IR_PE_FLAGS=abi opts into Rust mode's PE calling convention. Only use
@@ -184,6 +182,7 @@ pub(super) fn flat_addresses(
 /// One module's IR functions and the report.
 #[derive(Default)]
 pub struct Ir {
+    pub depths: HashMap<u32, HashMap<u32, usize>>,
     pub regions: Vec<ir::Region>,
     /// entry, blocks, instructions
     pub lowered: Vec<(u32, usize, usize)>,
@@ -1031,6 +1030,7 @@ impl CodeGen<'_> {
             self.mem.mappings.vec(),
             std::env::var("TC_IR_ADDR").ok().as_deref(),
         );
+        plan.depths = Some(&ir.depths);
         let profiled = plan.bind_profile(&ir.regions, &self.call_guards, available);
         let checked = plan.targets();
         let pending = plan.bind_dispatch(&ir.regions);
@@ -1230,12 +1230,9 @@ pub(crate) fn modules<'a>(
     resolve: &'a dyn Fn(u32) -> Option<String>,
     plan: llvm::Indirect<'a>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
-    // Conformance/oracle runs can ask for x86 NaN propagation instead of the default
-    // f64 arithmetic. This is a translation setting, independent of the guest's FCW.
-    let exact = std::env::var("TC_X87_EXACT").as_deref() == Ok("1");
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     regions.iter().flat_map(move |r| {
-        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, exact, &plan);
+        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, &plan);
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
         std::iter::once((format!("t_{:x}.ll", r.pc), ll)).chain(native)
     })

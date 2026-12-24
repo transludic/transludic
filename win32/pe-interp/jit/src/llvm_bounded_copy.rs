@@ -196,12 +196,6 @@ pub(super) fn prefix(lx: &mut Lx<'_>, to: B, args: &[String]) {
     let Some(p) = recognize(lx.r, lx.bi as B, to) else {
         return;
     };
-    if [lx.bi, to as usize, p.head as usize]
-        .iter()
-        .any(|&k| lx.loops.get(k).is_some_and(Option::is_some))
-    {
-        return;
-    }
     let tag = lx.fresh("bounded");
     let t = format!("%{tag}");
     let base = &args[p.base as usize];

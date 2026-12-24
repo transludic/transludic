@@ -371,7 +371,9 @@ pub(crate) fn begin(
         .flat_map(|(c, _)| c.iter().map(|(at, _)| at.to_string()))
         .collect();
     let opt = |v: Option<String>| v.unwrap_or("null".to_string());
-    let (parallel, pc_force, limit) = unsafe { (*m.parallel, *m.pc_force, *m.limit) };
+    let (parallel, limit) = unsafe { (*m.parallel, *m.limit) };
+    // The interpreter's (runtime fpu_pc.rs PC_FORCE), which the runner's runtime is set to.
+    let pc_force = runtime::x87_pc_force();
     let requests = unsafe { *m.requests };
     let heads: Vec<String> = heads.iter().map(u32::to_string).collect();
     let (tsc_calls, tsc_last) = runtime::tsc_state();
@@ -515,6 +517,9 @@ fn a_safepoint_is_its_data_window_and_the_stack_from_esp_up() {
     let windows = state::windows(&ctx);
     assert_eq!(state::at_safepoint(&windows, top), plain);
     assert_ne!(state::at_safepoint(&windows, top - 1), plain);
+    // A byte between STACK_LO and top-1, which only the lower esp takes in.
+    ctx.memory.write::<u8>(top - 2, 7);
+    let windows = state::windows(&ctx);
     assert_ne!(
         state::at_safepoint(&windows, top - 1),
         state::at_safepoint(&windows, STACK_LO)

@@ -1314,7 +1314,13 @@ fn returns_float(blocks: &HashMap<u32, Block>, following: &[Instr]) -> usize {
         // fnsave, which reinitializes the FPU once saved, replaces the stack: the call's result
         // doesn't matter. fnstenv and fxsave only store the state, leaving the stack as it is:
         // look on past them.
-        if replaces_fpu_stack(instr.iced.mnemonic()) {
+        // FXAM can ask whether an empty stack is empty.
+        if replaces_fpu_stack(instr.iced.mnemonic())
+            || matches!(
+                instr.iced.mnemonic(),
+                Mnemonic::Fxam | Mnemonic::Fninit | Mnemonic::Finit
+            )
+        {
             return 0;
         }
         if is_fpu_state_image(instr.iced.mnemonic()) {
@@ -1363,6 +1369,79 @@ fn function_has_mmx(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
     })
 }
 
+fn function_fpu(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+    extra: Option<&mut HashMap<u32, usize>>,
+) -> Result<Option<FpuPlan>, &'static str> {
+    // A chunk of a split function uses the whole function's plan: a sibling chunk jumping
+    // in leaves the stack in ctx (goto), and the prologue takes it from there at the depth
+    // the plan has for the block it enters at.
+    let whole = whole_function(f, part);
+    let plan_of = match &whole {
+        Some(w) => Some(w),
+        None if part.split.contains_key(&f.entry) => None,
+        None => Some(f),
+    };
+    plan_of
+        .filter(|_| function_has_fpu(f, blocks))
+        .map(|pf| analyze_fpu_why(pf, part, blocks, ret_depths, extra))
+        .transpose()
+}
+
+/// Project Rust mode's plan onto the IR block entries, including splits within a block.
+pub(super) fn ir_depths(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+    pcs: impl Iterator<Item = u32>,
+) -> Option<HashMap<u32, usize>> {
+    let mut depths = pcs.map(|pc| (pc, 0)).collect();
+    let plan = function_fpu(f, part, blocks, ret_depths, Some(&mut depths)).ok()??;
+    for (pc, d) in &mut depths {
+        if let Some(&entry) = plan.depth_in.get(pc) {
+            *d = entry;
+        }
+    }
+    Some(depths)
+}
+
+/// Feed the JIT execution tests' decoded blocks through tc's production planner.
+#[doc(hidden)]
+pub fn x87_test_plan(
+    entry: u32,
+    code: &[(u32, Vec<iced_x86::Instruction>)],
+    jumps: &HashMap<u32, Vec<u32>>,
+    pcs: impl Iterator<Item = u32>,
+) -> Option<HashMap<u32, usize>> {
+    let blocks = code
+        .iter()
+        .map(|(pc, body)| {
+            (
+                *pc,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(
+                        body.iter()
+                            .map(|&iced| Instr {
+                                ip: crate::IP::Flat(iced.ip32()),
+                                iced,
+                                hint: None,
+                            })
+                            .collect(),
+                    ),
+                },
+            )
+        })
+        .collect();
+    let part = partition_selected(&blocks, jumps, entry, &[], |_| true, None);
+    let f = part.funcs.iter().find(|f| f.entry == entry)?;
+    ir_depths(f, &part, &blocks, &ret_depths(&part, &blocks), pcs)
+}
+
 /// Compute the static x87 plan for `f`, or None if its stack depth isn't consistent.
 fn analyze_fpu(
     f: &Func,
@@ -1370,7 +1449,7 @@ fn analyze_fpu(
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
 ) -> Option<FpuPlan> {
-    analyze_fpu_why(f, part, blocks, ret_depths).ok()
+    analyze_fpu_why(f, part, blocks, ret_depths, None).ok()
 }
 
 /// analyze_fpu, with the reason a plan was rejected.
@@ -1379,9 +1458,11 @@ fn analyze_fpu_why(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
+    extra: Option<&mut HashMap<u32, usize>>,
 ) -> Result<FpuPlan, &'static str> {
     let cfg = Cfg::new(f, blocks, &part.jump_targets);
     let mut a = FpuDepth {
+        extra,
         part,
         ret_depths,
         after_call: HashMap::new(),
@@ -1410,6 +1491,7 @@ fn reject(cfg: &Cfg, instr: &Instr, d: i32, why: &'static str) -> &'static str {
 
 /// The x87 stack depth at block entry: one consistent value, or the plan is rejected.
 struct FpuDepth<'p> {
+    extra: Option<&'p mut HashMap<u32, usize>>,
     part: &'p Partition,
     ret_depths: &'p HashMap<u32, usize>,
     after_call: HashMap<u32, usize>,
@@ -1426,7 +1508,23 @@ impl Analysis for FpuDepth<'_> {
         let block = cfg.code(b);
         let mut d = *depth as i32;
         for (k, instr) in block.iter().enumerate() {
+            // tcfn also splits at builtin calls, REP and traps.
+            if k != 0
+                && let Some(slot) = self
+                    .extra
+                    .as_deref_mut()
+                    .and_then(|m| m.get_mut(&instr.ip.to_addr()))
+            {
+                *slot = d as usize;
+            }
             let m = instr.iced.mnemonic();
+            if matches!(m, Mnemonic::Fninit | Mnemonic::Finit) {
+                d = 0;
+                continue;
+            }
+            if m == Mnemonic::Fxam && d == 0 {
+                return Err(reject(cfg, instr, d, "fxam examines the incoming stack"));
+            }
             if is_fpu_state_image(m) {
                 // fnsave empties the stack; the restores are assumed to bring back the depth
                 // they are at (fpu.rs checks it).
@@ -2946,28 +3044,15 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
-        // A chunk of a split function uses the whole function's plan: a sibling chunk jumping
-        // in leaves the stack in ctx (goto), and the prologue takes it from there at the depth
-        // the plan has for the block it enters at.
-        let whole = whole_function(f, part);
-        let plan_of = match &whole {
-            Some(w) => Some(w),
-            None if part.split.contains_key(&f.entry) => None,
-            None => Some(f),
-        };
-        let fpu = if let Some(pf) = plan_of.filter(|_| function_has_fpu(f, blocks)) {
-            match analyze_fpu_why(pf, part, blocks, ret_depths) {
-                Ok(p) => Some(p),
-                Err(why) => {
-                    if std::env::var_os("TC_FPU_DEBUG").is_some() {
-                        eprintln!("fpu {:x}: dynamic ({why})", f.entry);
-                    }
-                    *self.fpu_fallbacks.entry(why).or_default() += 1;
-                    None
+        let fpu = match function_fpu(f, part, blocks, ret_depths, None) {
+            Ok(p) => p,
+            Err(why) => {
+                if std::env::var_os("TC_FPU_DEBUG").is_some() {
+                    eprintln!("fpu {:x}: dynamic ({why})", f.entry);
                 }
+                *self.fpu_fallbacks.entry(why).or_default() += 1;
+                None
             }
-        } else {
-            None
         };
         let mmx = function_has_mmx(f, blocks);
         let x87p = function_has_fpu(f, blocks);

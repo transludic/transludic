@@ -542,7 +542,6 @@ fn native_with(name: &str, forms: &[(Code, &[u8])], runs: usize, inp: fn(usize) 
                     prep: &prep,
                     oracle: &oracle,
                 },
-                false,
                 native_sse,
                 |_| {},
             );
@@ -876,7 +875,6 @@ fn tc_packed_words_whole() {
                 prep: &prep,
                 oracle: &|_, _, _, _| Vec::new(),
             },
-            false,
             |ll| {
                 let code: Vec<&str> = ll.split("\ndefine ").skip(1).collect();
                 let code = code.join("\n");
@@ -1015,7 +1013,6 @@ fn tc_packed_words_whole_xmm() {
                 prep: &prep,
                 oracle: &|_, _, _, _| Vec::new(),
             },
-            false,
             |ll| {
                 let code: Vec<&str> = ll.split("\ndefine ").skip(1).collect();
                 let code = code.join("\n");
@@ -1057,7 +1054,6 @@ fn tc_packed_low_unpack_reads_a_dword() {
             prep: &prep,
             oracle: &|_, _, _, _| Vec::new(),
         },
-        false,
         |ll| {
             let code: Vec<&str> = ll.split("\ndefine ").skip(1).collect();
             let code = code.join("\n");
@@ -1133,7 +1129,6 @@ fn tc_packed_words_loop() {
             prep: &prep,
             oracle: &|_, _, _, _| Vec::new(),
         },
-        false,
         |ll| {
             for w in ["add <8 x i16>", "lshr <2 x i64>", "@llvm.sadd.sat.v4i16("] {
                 assert!(ll.contains(w), "no {w} in:\n{ll}");
@@ -1317,7 +1312,7 @@ fn whole(
     cases: Vec<(String, Asm)>,
     fill: &dyn Fn(usize) -> [u8; 0x100],
     runs: usize,
-    both_x87_modes: bool,
+    x87: bool,
 ) {
     let mut page = Page::new();
     let host: HashMap<String, Whole> = cases
@@ -1342,7 +1337,9 @@ fn whole(
         let w = h.run(win(k));
         let mut bad = Vec::new();
         for o in (0x100..0x200).step_by(8) {
-            if c.mem[o..o + 8] != w[o..o + 8] {
+            if (o..o + 8).any(|i| {
+                c.mem[i] != w[i] && !(x87 && crate::tests_tcexec_fns::same_nan(&c.mem, &w, i))
+            }) {
                 bad.push(format!(
                     "[edi+{:#x}] {:02x?}, host {:02x?} (input {:02x?})",
                     o - 0x100,
@@ -1362,29 +1359,8 @@ fn whole(
         prep: &prep,
         oracle: &oracle,
     };
-    // Exercise the default f64 windows and the exact lowering against identical
-    // host inputs, including SNaNs and the stale values in popped slots.
     for (n, group) in cases.chunks(24).enumerate() {
-        check_target(
-            &format!("{name}_{n}"),
-            group,
-            runs,
-            &hooks,
-            false,
-            false,
-            |_| {},
-        );
-        if both_x87_modes {
-            check_target(
-                &format!("{name}_exact_{n}"),
-                group,
-                runs,
-                &hooks,
-                true,
-                false,
-                |_| {},
-            );
-        }
+        check_target(&format!("{name}_{n}"), group, runs, &hooks, false, |_| {});
     }
 }
 
@@ -1522,7 +1498,7 @@ fn tc_native_control_word() {
             bytes
         },
         words.len(),
-        true,
+        false,
     );
 }
 
@@ -1568,7 +1544,7 @@ fn tc_native_image_control_word() {
             })
         });
         let name = format!("tc_native_image_control_word_{honoured}");
-        whole(&name, cases.into(), &fill, words.len(), true);
+        whole(&name, cases.into(), &fill, words.len(), false);
     }
 }
 

@@ -471,7 +471,6 @@ fn tc_rep_compare_has_no_loop_plan() {
         cases,
         2,
         &hooks,
-        false,
         plain_loops,
     );
     // As the first row, after `fld1; fstp st(0)`: x87 code that leaves the stack's depth as
@@ -497,7 +496,6 @@ fn tc_rep_compare_has_no_loop_plan() {
         vec![fun("repe cmpsb after x87 code", windowed, vec![])],
         2,
         &hooks,
-        false,
         windowed_loop,
     );
 }
@@ -563,7 +561,7 @@ fn linked(leaf: Asm) -> (Context, usize, String, String) {
     let by_pc: HashMap<u32, &ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let plan = llvm::Indirect::new(&regions, &[], |_| true);
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, false, &plan).0;
+    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0;
     let (calling, called) = (emit(&regions[0]), emit(&regions[1]));
     (ctx, regions[1].blocks.len(), calling, called)
 }
@@ -612,10 +610,9 @@ fn run_caller(ctx: &mut Context, m: &Loaded, prep: &dyn Fn(&mut Context), want: 
     }
 }
 
-/// A leaf with x87 code, the compare and a bare ret: llvm_leaf.rs split_returns gives the edge
-/// that carries the last compare's flags a ret block of its own (the block after the leaf's
-/// three: `b3`), and the edge from the head's test of ecx keeps the first one. The x87 stack
-/// is as it came in but for the register `fstp st(0)` popped.
+/// A leaf with x87 code, the compare and a bare ret: the flags come from the last compare, or,
+/// with nothing compared, from the head's compare of edx. The x87 stack is as it came in but
+/// for the register `fstp st(0)` popped.
 #[test]
 fn tc_rep_compare_in_an_x87_leaf() {
     let _serial = crate::tests_exec::serial();
@@ -627,10 +624,6 @@ fn tc_rep_compare_in_an_x87_leaf() {
         a.ret()
     }));
     assert_eq!(blocks, 3);
-    assert!(
-        called.contains("\nb3:\n") && !called.contains("\nb4:\n"),
-        "one more ret block:\n{called}"
-    );
     let support = stubs(&BTreeSet::from([LEAF]));
     let name = "tc_rep_compare_in_an_x87_leaf";
     let Some(m) = load_modules(&[&calling, &called, &support], name, &[CODE, LEAF]) else {

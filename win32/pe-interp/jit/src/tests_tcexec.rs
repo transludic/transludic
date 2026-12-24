@@ -223,20 +223,14 @@ fn stubs(decls: &[String], tcc: usize) -> String {
         tcir::tcir_mmx_off,
         tcir::tcir_mmx_stride
     );
-    // The runtime's precision control force (fpu_pc.rs PC_FORCE), which llvm.rs x87_pc reads.
-    s += &format!(
-        "@tcir_x87_pc_force = global i16 {}\n",
-        runtime::x87_pc_force()
-    );
     s += &fwd("tcir_dispatch", tcir::tcir_dispatch as *const () as usize);
-    // The x87 helpers a function's arithmetic and fldcw call (llvm.rs x87_pc, fcw_note).
+    s += &format!(
+        "define i64 @tcir_fist(i32 %w, i32 %c, double %a) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call i64 %f(i32 %w, i32 %c, double %a)\n  ret i64 %r\n}}\n",
+        tcir::tcir_fist as *const () as usize
+    );
     s += &format!(
         "define double @tcir_x87(i32 %o, i32 %c, double %a, double %b) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call double %f(i32 %o, i32 %c, double %a, double %b)\n  ret double %r\n}}\n",
         tcir::tcir_x87 as *const () as usize
-    );
-    s += &format!(
-        "define void @tcir_fcw_note(i32 %c) {{\n  %f = inttoptr i64 {} to ptr\n  call void %f(i32 %c)\n  ret void\n}}\n",
-        tcir::tcir_fcw_note as *const () as usize
     );
     s += &format!(
         "define i32 @tcir_divide_error(ptr %st, i32 %a, i32 %n, i32 %y, i32 %o) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call i32 %f(ptr %st, i32 %a, i32 %n, i32 %y, i32 %o)\n  ret i32 %r\n}}\n",

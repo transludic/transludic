@@ -10,7 +10,6 @@ use iced_x86::code_asm::*;
 /// The constant ranges::FLAT_MAX: the runtime's reserve on either side of
 /// the guest's 4 GiB, less the widest access.
 const MAX: i32 = (64 << 10) - 64;
-const BOTH: (bool, bool) = (false, false);
 
 /// `%mem + zext(base) + d`, as flat_ptr writes it: how many with this `d`.
 /// Neither step may be `inbounds` or `nuw`: a 32-bit target has to wrap
@@ -140,7 +139,7 @@ fn small_constants_are_flat() {
                     prep: &field_hooks(c),
                     ..Hooks::none()
                 },
-                BOTH,
+                false,
                 form,
                 |ll| {
                     assert_eq!(flat(ll, c), if expect { 3 } else { 0 }, "{c} {form:?}");
@@ -184,7 +183,7 @@ fn other_entries_keep_the_wrapping_form() {
             prep: &field_hooks(8),
             ..Hooks::none()
         },
-        BOTH,
+        false,
         Addresses::Wrapping,
         |ll| wrapped(ll),
     );
@@ -216,7 +215,7 @@ fn constant_and_indexed_addresses() {
             },
             ..Hooks::none()
         },
-        BOTH,
+        false,
         Addresses::Flat,
         |ll| {
             // Only esi + edi*4 + 12, on the 32-bit sum of base and index.
@@ -261,7 +260,7 @@ fn stack_slots_and_locals() {
             },
             ..Hooks::none()
         },
-        BOTH,
+        false,
         Addresses::Flat,
         |ll| {
             let main = ll.split("\n}\n").next().unwrap();
@@ -309,7 +308,7 @@ fn a_local_is_one_address_in_every_block() {
                 },
                 ..Hooks::none()
             },
-            BOTH,
+            false,
             form,
             |ll| {
                 let main = ll.split("\n}\n").next().unwrap();
@@ -359,7 +358,7 @@ fn wide_accesses_are_flat() {
                 },
                 ..Hooks::none()
             },
-            BOTH,
+            false,
             form,
             |ll| {
                 let main = ll.split("\n}\n").next().unwrap();
@@ -402,7 +401,7 @@ fn return_address_is_one_more_push() {
                 },
                 ..Hooks::none()
             },
-            BOTH,
+            false,
             form,
             |ll| {
                 let on = (form != Addresses::Wrapping) as usize;
@@ -420,42 +419,35 @@ fn return_address_is_one_more_push() {
     }
 }
 
-/// An outlined x87 helper receives the operand addresses, not the
-/// registers under them: its accesses keep the wrapping form.
+/// An x87 instruction's 4- and 8-byte operands are flat like any other
+/// access, so an integer access to one is seen to be the same place.
 #[test]
-fn outlined_x87_operands() {
+fn x87_operands_are_flat() {
     let (name, code) = case("x87 through fields", |a| {
         a.fld(qword_ptr(esi + 8))?;
         a.fadd(qword_ptr(esi + 16))?;
         a.fmul(dword_ptr(esi + 32))?;
-        a.fstp(qword_ptr(esi + 24))?;
-        a.mov(eax, dword_ptr(esi + 28))?;
+        a.fstp(qword_ptr(esi - 24))?;
+        a.mov(eax, dword_ptr(esi - 24))?;
         a.ret()
     });
     check_addressed(
-        "outlined_x87_operands",
+        "x87_operands_are_flat",
         [fun(&name, code, vec![])],
         8,
         &Hooks {
             prep: &|k, ctx| {
-                ctx.cpu.regs.esi = DATA + 8;
+                ctx.cpu.regs.esi = DATA + 32;
                 ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 1 };
-                ctx.memory.write::<f64>(DATA + 16, 1.5 + k as f64);
-                ctx.memory.write::<f64>(DATA + 24, 0.25);
-                ctx.memory.write::<f32>(DATA + 40, 3.0);
+                ctx.memory.write::<f64>(DATA + 40, 1.5 + k as f64);
+                ctx.memory.write::<f64>(DATA + 48, 0.25);
+                ctx.memory.write::<f32>(DATA + 64, 3.0);
             },
             ..Hooks::none()
         },
-        BOTH,
+        false,
         Addresses::Flat,
-        |ll| {
-            let (hot, cold) = ll.split_once("define internal void @x87_slow_").expect(ll);
-            assert_eq!(flat(hot, 28), 1, "{ll}");
-            assert!(
-                !cold.split("\n}\n").next().unwrap().contains("flat"),
-                "{ll}"
-            );
-        },
+        |ll| flat_are(ll, &[(8, 1), (16, 1), (32, 1), (-24, 2)], "x87"),
     );
 }
 
@@ -573,7 +565,7 @@ fn wasm32_adds_the_constant_before_the_access() {
             prep: &field_hooks(C),
             ..Hooks::none()
         },
-        BOTH,
+        false,
         Addresses::Flat,
         |ll| {
             assert_eq!(flat(ll, C), 3);
@@ -623,7 +615,7 @@ fn indexed_fields_share_the_sum() {
                 },
                 ..Hooks::none()
             },
-            BOTH,
+            false,
             Addresses::Flat,
             |ll| {
                 let main = ll.split("\n}\n").next().unwrap();
@@ -679,7 +671,7 @@ fn a_sum_out_of_range_reads_the_reserve() {
                 },
                 ..Hooks::none()
             },
-            BOTH,
+            false,
             Addresses::Flat,
             |ll| assert_eq!(flat(ll, c), 3, "{reg:#x} + {c}: {ll}"),
         );
@@ -711,7 +703,7 @@ fn null_pointer_fields_are_the_same_bytes() {
                     },
                     ..Hooks::none()
                 },
-                BOTH,
+                false,
                 form,
                 |ll| {
                     // The store; the second read of the field is the
@@ -722,49 +714,6 @@ fn null_pointer_fields_are_the_same_bytes() {
             );
         }
     }
-}
-
-/// A value computed among x87 operations lives in their window's own
-/// function. An address formed from it later is passed out as a whole,
-/// so the access can name only that, not the value under it.
-#[test]
-fn value_from_an_x87_window() {
-    let (name, code) = case("pointer loaded between x87 operations", |a| {
-        a.fld(qword_ptr(esi + 8))?;
-        a.mov(eax, dword_ptr(esi + 24))?;
-        a.lea(eax, dword_ptr(eax + 4))?;
-        a.fadd(qword_ptr(esi + 16))?;
-        a.fstp(qword_ptr(esi + 16))?;
-        a.mov(edx, dword_ptr(eax + 40))?;
-        a.ret()
-    });
-    check_addressed(
-        "value_from_an_x87_window",
-        [fun(&name, code, vec![])],
-        8,
-        &Hooks {
-            prep: &|k, ctx| {
-                ctx.cpu.regs.esi = DATA;
-                ctx.cpu.fpu.st_top = if k < 4 { 8 } else { 1 };
-                ctx.memory.write::<f64>(DATA + 8, 1.5 + k as f64);
-                ctx.memory.write::<f64>(DATA + 16, 0.25);
-                ctx.memory.write::<u32>(DATA + 24, DATA + 64);
-                ctx.memory.write::<u32>(DATA + 108, 0x1234_5678 + k as u32);
-            },
-            ..Hooks::none()
-        },
-        BOTH,
-        Addresses::Flat,
-        |ll| {
-            let (hot, cold) = ll.split_once("define internal void @x87_slow_").expect(ll);
-            // The pointer and the lea are the helper's; the load after it
-            // has only their sum.
-            assert!(cold.contains("load i32"), "{ll}");
-            assert!(hot.contains(", 40\n"), "{ll}");
-            assert_eq!(flat(hot, 44), 0, "{ll}");
-            assert_eq!(flat(hot, 40), 0, "{ll}");
-        },
-    );
 }
 
 /// `ll` after the passes the generated crate runs (tests_tcexec_opt), for
@@ -860,7 +809,7 @@ fn popped_neighbours_are_not_one_load() {
                     },
                     ..Hooks::none()
                 },
-                BOTH,
+                false,
                 form,
                 |ll| {
                     let on = (form != Addresses::Wrapping) as usize;
@@ -975,7 +924,7 @@ fn reloaded_neighbours_before_a_call() {
                     },
                     ..Hooks::none()
                 },
-                BOTH,
+                false,
                 form,
                 |ll| {
                     let on = (form != Addresses::Wrapping) as usize;
@@ -1104,7 +1053,7 @@ fn pushed_neighbours_are_not_one_store() {
                     },
                     ..Hooks::none()
                 },
-                BOTH,
+                false,
                 form,
                 |ll| {
                     let on = (form != Addresses::Wrapping) as usize;

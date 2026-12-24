@@ -13,7 +13,7 @@
 //! word) and the mode rule (lib.rs: a region of x87 code compiled under PC 53 bits and RC
 //! nearest is entered only under such a control word; RC up is not).
 //!
-//! Also the state word below S_RETS (S_FCWNOTE, tc's fldcw notice, which the JIT never writes)
+//! Also the state word below S_RETS (S_FCWNOTE, reserved)
 //! holding a region's address: a `ret` with no call of the chain open is still the host's.
 
 use iced_x86::code_asm::*;

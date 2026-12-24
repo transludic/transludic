@@ -280,6 +280,11 @@ impl Context {
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = self.dispatch(pc);
         self.depth = depth;
+        // A nested CRT call can temporarily change RC for another callee.
+        // Observe it only after the outer guest dispatch has returned.
+        if depth == 0 && !self.unwinding {
+            fpu_pc::note_x87_rc(self.cpu.fpu.control);
+        }
         if interrupt::take_after_return() {
             interrupt::request();
         }
