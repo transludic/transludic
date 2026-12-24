@@ -119,6 +119,9 @@ pub mod lanes;
 /// The calls' stack cleanups.
 #[path = "facts_pops.rs"]
 pub mod pops;
+/// Those the runtime CPU must have, per call and way out.
+#[path = "facts_words.rs"]
+pub mod words;
 use pops::Popped;
 
 pub const EBX: usize = 3;

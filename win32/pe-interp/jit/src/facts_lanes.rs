@@ -21,8 +21,8 @@
 //! (`EXIT_GAP`).
 //!
 //! **Ways out that say nothing** (a trap, a guard, a divide error's handler, a call that returns
-//! elsewhere) aren't reads: the cold path has to store the words the function changed and
-//! hasn't stored.
+//! elsewhere) aren't reads. The code may go on where it was, though: the cold path has to store
+//! the words read from there on that the function changed and hasn't stored (`Func::words`).
 //!
 //! **The moves.** At every way out the runtime CPU has each word somebody still reads there. So
 //! a function
@@ -37,6 +37,7 @@
 //! The chunks of a split function are one function here: a jump to a sibling chunk goes on at its
 //! block, and each chunk's `Func` has the whole function's `reads`, `may`, `must` and `need`.
 
+use super::words::{Callee, Hand, Words};
 use super::{Callers, Facts, Outside, Walk, components, inputs};
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -109,6 +110,8 @@ pub struct Func {
     /// Per block of the region: the words read from there on before they are written.
     pub blocks: Vec<Lanes>,
     pub sites: Vec<Site>,
+    /// What each place hands over, the ways out that say nothing included.
+    pub words: Words,
 }
 
 /// Where control goes at an op, for the words.
@@ -202,6 +205,14 @@ fn writes(op: &Op) -> Lanes {
     match op {
         Op::StoreState(off, _) => lane(*off),
         _ => in_place(op).1,
+    }
+}
+
+/// The words an op reads, whether or not anything comes of it.
+fn reads_state(op: &Op) -> Lanes {
+    match op {
+        Op::LoadState(off) => lane(*off),
+        _ => in_place(op).0,
     }
 }
 
@@ -314,7 +325,8 @@ impl Module<'_> {
         }
     }
 
-    /// The words read from the start of node `n` on; `seen` gets those read after each call.
+    /// The words read from the start of node `n` on; `seen` gets those read after each call, and
+    /// at a way out that says nothing those read if the code goes on with its instruction.
     fn back(
         &self,
         n: usize,
@@ -330,7 +342,16 @@ impl Module<'_> {
                 seen(g, after);
                 *now = self.before(g.way, after, live);
             }
-            None => *now |= self.before(g.way, ret, live),
+            None => {
+                if g.way == Way::Side {
+                    // The instruction's own reads can be ahead of the exit.
+                    let ops = &node.ops[..g.op];
+                    let read = ops.iter().fold(0, |m, op| m | reads_state(op));
+                    let ends = matches!(node.ops[g.op], Op::Br(_));
+                    seen(g, if ends { EVERY } else { *now | read });
+                }
+                *now |= self.before(g.way, ret, live);
+            }
         };
         if node.own == 0 {
             node.goes.iter().rev().for_each(|g| go(g, &mut now));
@@ -451,7 +472,7 @@ impl Module<'_> {
     }
 
     /// The sites of `f`, per node, `live` solved with `need`.
-    fn sites(&self, f: usize, live: &[Lanes], sites: &mut [Vec<Site>]) {
+    fn sites(&self, f: usize, live: &[Lanes], sites: &mut [Vec<Site>], words: &mut [Words]) {
         let Whole { nodes, need, .. } = &self.funcs[f];
         let mut after: HashMap<(usize, usize), Lanes> = HashMap::new();
         // The words changed since they were loaded or stored, per node. An entry starts with
@@ -496,18 +517,28 @@ impl Module<'_> {
                             None => store = now & (reads | a & !must),
                         }
                         now &= a & !store & !load;
+                        let callee = Callee { reads, may, must };
+                        let pointer = g.way == Way::Nothing;
+                        let hand = Hand::call(callee, a, near(cont).is_some(), pointer);
+                        words[node.first].add_call(g.at, hand);
                         near(cont)
                     }
                     None => {
-                        match g.way {
-                            Way::Side => continue,
-                            Way::Return => {
-                                kind = Kind::Return;
-                                store = now & a;
-                            }
-                            Way::Block(t) | Way::Enter(t) => store = now & live[t],
-                            _ => store = now & (reads | a & !must),
+                        let before = match g.way {
+                            Way::Side | Way::Return => a,
+                            Way::Block(t) | Way::Enter(t) => live[t],
+                            _ => reads | a & !must,
+                        };
+                        if near(g.way).is_none() {
+                            words[node.first].add_out(g.at, g.target, before);
                         }
+                        if g.way == Way::Side {
+                            continue;
+                        }
+                        if g.way == Way::Return {
+                            kind = Kind::Return;
+                        }
+                        store = now & before;
                         near(g.way)
                     }
                 };
@@ -653,6 +684,7 @@ pub fn analyze(
                         };
                         (way, Some(cont), c.exit.at, target)
                     }
+                    Op::DivError { at, .. } => (Way::Side, None, *at, None),
                     _ => continue,
                 };
                 goes.push(Go {
@@ -750,8 +782,10 @@ pub fn analyze(
         }
     }
     let mut sites: Vec<Vec<Site>> = vec![Vec::new(); m.nodes.len()];
+    // By a region's first node.
+    let mut words = vec![Words::default(); m.nodes.len()];
     for f in 0..m.funcs.len() {
-        m.sites(f, &live, &mut sites);
+        m.sites(f, &live, &mut sites, &mut words);
     }
     (order.iter())
         .map(|(&pc, r)| {
@@ -768,6 +802,7 @@ pub fn analyze(
                 enter: live[first] & own,
                 blocks: live[all.clone()].to_vec(),
                 sites: sites[all].iter().flatten().copied().collect(),
+                words: std::mem::take(&mut words[first]),
             };
             (pc, func)
         })

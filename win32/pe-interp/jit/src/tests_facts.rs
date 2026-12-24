@@ -61,7 +61,7 @@ pub fn region(pc: u32, body: Body) -> Region {
 }
 
 /// The addresses of `body`'s instructions at `pc`.
-fn ips(pc: u32, body: Body) -> Vec<u32> {
+pub fn ips(pc: u32, body: Body) -> Vec<u32> {
     let code = assemble(&b(body), pc, "facts");
     let mut d = Decoder::with_ip(32, &code, pc as u64, DecoderOptions::NONE);
     let mut v = Vec::new();

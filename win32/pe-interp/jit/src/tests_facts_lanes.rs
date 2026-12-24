@@ -17,11 +17,11 @@ const G: u32 = 0x2000;
 const H: u32 = 0x3000;
 
 /// xmm `r`'s words of `mask`.
-fn x(r: u32, mask: Lanes) -> Lanes {
+pub fn x(r: u32, mask: Lanes) -> Lanes {
     mask << (4 * r)
 }
 
-fn with(
+pub fn with(
     regions: &[Region],
     direct: &[u32],
     whole: &dyn Fn(u32) -> Option<u32>,
@@ -39,7 +39,7 @@ fn with(
 
 /// A chunk of a split function whose other chunk is at `sibling`, with the jumps between them
 /// as constant returns, or as chunk exits (`chunks`).
-fn chunk(pc: u32, sibling: u32, chunks: bool, body: Body) -> Region {
+pub fn chunk(pc: u32, sibling: u32, chunks: bool, body: Body) -> Region {
     region_with(pc, body, &[], |f: Formed| {
         if chunks {
             f.with_chunks(HashMap::from([(sibling, sibling)]), pc.min(sibling))
@@ -49,7 +49,7 @@ fn chunk(pc: u32, sibling: u32, chunks: bool, body: Body) -> Region {
     })
 }
 
-fn of(bodies: &[(u32, Body)]) -> BTreeMap<u32, Func> {
+pub fn of(bodies: &[(u32, Body)]) -> BTreeMap<u32, Func> {
     let r: Vec<Region> = bodies.iter().map(|&(pc, b)| region(pc, b)).collect();
     with(&r, &[], &|_| None)
 }
