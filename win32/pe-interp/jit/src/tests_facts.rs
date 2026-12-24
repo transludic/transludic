@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use iced_x86::IcedError;
 use iced_x86::code_asm::*;
-use iced_x86::{Decoder, DecoderOptions, IcedError};
 use runtime::{CPU, Context, Memory};
 
 use crate::facts::*;
@@ -60,15 +60,11 @@ pub fn region(pc: u32, body: Body) -> Region {
     region_with(pc, body, &[], |f| f)
 }
 
-/// The addresses of `body`'s instructions at `pc`.
+/// The addresses of `body`'s instructions at `pc`, without the int3 that pad the end.
 pub fn ips(pc: u32, body: Body) -> Vec<u32> {
     let code = assemble(&b(body), pc, "facts");
-    let mut d = Decoder::with_ip(32, &code, pc as u64, DecoderOptions::NONE);
-    let mut v = Vec::new();
-    while d.can_decode() {
-        v.push(d.decode().ip32());
-    }
-    v
+    let blocks = blocks_of(&code, pc, &[]);
+    blocks.iter().flat_map(|b| &b.1).map(|i| i.ip32()).collect()
 }
 
 fn facts(regions: &[Region], opt: Options) -> Facts {

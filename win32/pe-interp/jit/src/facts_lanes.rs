@@ -11,14 +11,13 @@
 //! **A read** is one something comes of: a word copied into a value or a register nobody reads
 //! isn't read.
 //!
-//! **Through pointers nothing goes in or out**, as with the flags: a callee reached through a
-//! pointer, and a Windows function, is taken to read no word and to change none; what the caller
-//! holds it keeps. Where a program would need more is named: a function whose address is
-//! somewhere, called by nobody directly, that reads a word it is entered with (`unfed`), and a
-//! call through a pointer whose continuation reads a word (`Site::lost`).
-//! Code that wasn't lowered reads and writes every word, whether it calls or is called; so does
-//! what follows a jump whose target isn't known, and an instruction left to the interpreter
-//! (`EXIT_GAP`).
+//! **Nothing is assumed of a callee that isn't known**: a call or jump through a pointer (an
+//! import's slot is one: the program may have put a function of its own there) reads and writes
+//! every word, and so does code that wasn't lowered, whether it calls or is called, and an
+//! instruction left to the interpreter (`EXIT_GAP`). A function whose address is somewhere
+//! (`Callers::open`) has callers that aren't known: they read every word it may have changed.
+//! An `__m128` or `__m64` argument or result, and the C runtime's `__libm_sse2_*` functions, go
+//! through pointers so.
 //!
 //! **Ways out that say nothing** (a trap, a guard, a divide error's handler, a call that returns
 //! elsewhere) aren't reads. The code may go on where it was, though: the cold path has to store
@@ -38,7 +37,7 @@
 //! block, and each chunk's `Func` has the whole function's `reads`, `may`, `must` and `need`.
 
 use super::words::{Callee, Hand, Words};
-use super::{Callers, Facts, Outside, Walk, components, inputs};
+use super::{Callers, Facts, Walk, components, inputs};
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -86,10 +85,6 @@ pub struct Site {
     /// The words to store before it, and to load after a call.
     pub store: Lanes,
     pub load: Lanes,
-    /// A call through a pointer or of a Windows function: `after`. The callee isn't taken to
-    /// have returned anything in them, and native code can't have kept a value there either,
-    /// unless the program has a convention of its own with that callee.
-    pub lost: Lanes,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,9 +120,7 @@ enum Way {
     Return,
     /// A call of, or a jump to, a function (its number).
     Func(usize),
-    /// Through a pointer, or to a Windows function: it reads and changes nothing.
-    Nothing,
-    /// To code nothing is known of.
+    /// Through a pointer, or to code nothing is known of.
     Anything,
     /// A way out that says nothing.
     Side,
@@ -318,7 +311,7 @@ impl Module<'_> {
     fn before(&self, way: Way, ret: Lanes, live: &[Lanes]) -> Lanes {
         match way {
             Way::Block(n) | Way::Enter(n) => live[n],
-            Way::Return | Way::Nothing => ret,
+            Way::Return => ret,
             Way::Func(f) => self.funcs[f].reads | ret & !self.funcs[f].must,
             Way::Anything => EVERY,
             Way::Side => 0,
@@ -519,8 +512,7 @@ impl Module<'_> {
                         }
                         now &= a & !store & !load;
                         let callee = Callee { reads, may, must };
-                        let pointer = g.way == Way::Nothing;
-                        let hand = Hand::call(callee, a, near(cont).is_some(), pointer);
+                        let hand = Hand::call(callee, a, near(cont).is_some());
                         words[node.first].add_call(g.at, hand);
                         near(cont)
                     }
@@ -554,7 +546,6 @@ impl Module<'_> {
                         continue;
                     }
                 }
-                let pointer = g.cont.is_some() && g.way == Way::Nothing;
                 found.push(Site {
                     at: g.at,
                     block: (n - node.first) as B,
@@ -563,7 +554,6 @@ impl Module<'_> {
                     after: a,
                     store,
                     load,
-                    lost: if pointer { a } else { 0 },
                 });
             }
             sites[n] = found;
@@ -571,15 +561,8 @@ impl Module<'_> {
     }
 }
 
-/// The words of a module's regions, per region. `facts`: theirs, made with the same `outside`;
-/// `callers`: as for `return_flags` (what continuations outside the regions read after a call
-/// through a pointer isn't used: nothing comes back through one).
-pub fn analyze(
-    regions: &[&Region],
-    facts: &Facts,
-    outside: Outside,
-    callers: &Callers,
-) -> BTreeMap<u32, Func> {
+/// The words of a module's regions, per region (`facts`: theirs).
+pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMap<u32, Func> {
     let mut order: BTreeMap<u32, &Region> = BTreeMap::new();
     for r in regions {
         order.entry(r.pc).or_insert(r);
@@ -589,13 +572,6 @@ pub fn analyze(
         true => (callers.whole)(r.pc).filter(|w| order.contains_key(w)),
         false => Some(r.pc),
     };
-    // Jumps through a pointer at the entry esp: tail calls. A chunk's entry says nothing of the
-    // function's.
-    let tails: BTreeSet<u32> = (facts.funcs.values().filter(|f| !f.split))
-        .flat_map(|f| &f.sites)
-        .filter(|s| s.kind == super::SiteKind::Jump && s.target.is_none() && s.esp == Some(0))
-        .map(|s| s.at)
-        .collect();
     let mut number: HashMap<u32, usize> = HashMap::new();
     let mut funcs: Vec<Whole> = Vec::new();
     // Per region: its function and its first node. Per function: its blocks' nodes.
@@ -646,18 +622,9 @@ pub fn analyze(
                 (EXIT_RET | EXIT_CHUNK, Some(t)) if r.split => code(t),
                 // An indirect jump out of a chunk leaves so too: only a `ret` returns.
                 (EXIT_RET, _) if !r.split || pops(x, &b.ops) => Way::Return,
-                (EXIT_JUMP | EXIT_NEXT, Some(t)) => match code(t) {
-                    Way::Anything if outside(x.at).is_some() => Way::Nothing,
-                    w => w,
-                },
-                (EXIT_RET | EXIT_JUMP | EXIT_NEXT, None) => {
-                    if Walk::table_default(&b.ops, x.pc) {
-                        Way::Side
-                    } else if outside(x.at).is_some() || tails.contains(&x.at) {
-                        Way::Nothing
-                    } else {
-                        Way::Anything
-                    }
+                (EXIT_JUMP | EXIT_NEXT, Some(t)) => code(t),
+                (EXIT_RET | EXIT_JUMP | EXIT_NEXT, None) if Walk::table_default(&b.ops, x.pc) => {
+                    Way::Side
                 }
                 (EXIT_TRAP | EXIT_GUARD | EXIT_UNWIND | EXIT_ENTRY, _) => Way::Side,
                 _ => Way::Anything,
@@ -673,11 +640,7 @@ pub fn analyze(
                     }
                     Op::Call(c) => {
                         let target = konst(c.exit.pc);
-                        let way = match target.map(entry_of) {
-                            Some(Some(f)) => Way::Func(f),
-                            Some(None) if outside(c.exit.at).is_none() => Way::Anything,
-                            _ => Way::Nothing,
-                        };
+                        let way = target.and_then(entry_of).map_or(Way::Anything, Way::Func);
                         let cont = match (c.cont, within.get(&(f, c.exit.next))) {
                             (Some(b), _) => Way::Block(first + b as usize),
                             (None, Some(&n)) => Way::Enter(n),
@@ -741,7 +704,8 @@ pub fn analyze(
         let new = w.need | bits & w.may;
         std::mem::replace(&mut w.need, new) != new
     };
-    for f in callers.direct.iter().filter_map(|&t| of(t)) {
+    let open = order.keys().filter(|&&pc| (callers.open)(pc));
+    for f in callers.direct.iter().chain(open).filter_map(|&t| of(t)) {
         ask(&mut m, f, EVERY);
     }
     // `facts.shared`: a return in a's code may end an activation of b.
@@ -807,22 +771,5 @@ pub fn analyze(
             };
             (pc, func)
         })
-        .collect()
-}
-
-/// The functions `open` names (their address is somewhere) that no direct call or jump in the
-/// regions goes to, and that read words they are entered with: their entries and those words.
-/// With nothing handed through a pointer these get none.
-pub fn unfed(
-    lanes: &BTreeMap<u32, Func>,
-    facts: &Facts,
-    open: &dyn Fn(u32) -> bool,
-) -> Vec<(u32, Lanes)> {
-    let direct: BTreeSet<u32> = (facts.funcs.values().flat_map(|f| &f.sites))
-        .filter_map(|s| facts.func_of(s.target?))
-        .collect();
-    (lanes.iter())
-        .filter(|&(&pc, f)| f.reads != 0 && open(pc) && !direct.contains(&pc))
-        .map(|(&pc, f)| (pc, f.reads))
         .collect()
 }

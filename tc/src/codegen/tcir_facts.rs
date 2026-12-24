@@ -452,7 +452,7 @@ impl<'b> Told<'b> {
             indirect: 0,
             whole: &|pc| self.split.get(&pc).copied(),
         };
-        facts::lanes::analyze(&regions, facts, &|at| self.said_at(at), &callers)
+        facts::lanes::analyze(&regions, facts, &callers)
     }
 
     /// The flags each function's returns must leave, with the code that wasn't seen taken to
@@ -571,18 +571,12 @@ impl FlagFacts {
     }
 }
 
-/// `xmm.tsv`, and the log of what goes missing through pointers.
+/// `xmm.tsv`.
 fn dump_lanes(dir: &str, told: &Told, ir: &Ir, facts: &Facts) -> std::io::Result<()> {
     use facts::lanes::{Kind, MM, XMM};
     let all = told.lanes(ir, facts);
-    for (pc, words) in facts::lanes::unfed(&all, facts, &|pc| told.open(pc)) {
-        log::warn!(
-            "{pc:x} reads words of xmm/mm registers it is entered with ({words:x}) and is only \
-             reached through a pointer, which hands it none"
-        );
-    }
     let mut out = String::from(
-        "pc\treads\tmay\tmust\tneed\town\tenter\tcalls\tlost\tloads_whole\tstores_whole\t\
+        "pc\treads\tmay\tmust\tneed\town\tenter\tcalls\tloads_whole\tstores_whole\t\
          loads\tstores\tmm_loads\tmm_stores\n",
     );
     for (pc, f) in &all {
@@ -590,7 +584,7 @@ fn dump_lanes(dir: &str, told: &Told, ir: &Ir, facts: &Facts) -> std::io::Result
         // Every word of each register the function names: at its entry and after each call, and
         // before each call, jump out and return.
         let whole = 4 * (0..8).filter(|r| f.own >> (4 * r) & 15 != 0).count();
-        let (mut loads, mut stores, mut lost) = ([0; 2], [0; 2], 0);
+        let (mut loads, mut stores) = ([0; 2], [0; 2]);
         for (k, m) in [XMM, MM].into_iter().enumerate() {
             loads[k] = (f.enter & m).count_ones();
             for s in &f.sites {
@@ -598,17 +592,9 @@ fn dump_lanes(dir: &str, told: &Told, ir: &Ir, facts: &Facts) -> std::io::Result
                 stores[k] += (s.store & m).count_ones();
             }
         }
-        for s in f.sites.iter().filter(|s| s.lost != 0) {
-            lost += 1;
-            log::info!(
-                "{:x}: xmm/mm words {:x} read after a call through a pointer",
-                s.at,
-                s.lost
-            );
-        }
         let _ = writeln!(
             out,
-            "{pc:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{calls}\t{lost}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{pc:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{:x}\t{calls}\t{}\t{}\t{}\t{}\t{}\t{}",
             f.reads,
             f.may,
             f.must,

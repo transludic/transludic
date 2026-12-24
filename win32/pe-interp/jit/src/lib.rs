@@ -286,6 +286,8 @@ mod tests_tso_fence;
 #[cfg(test)]
 mod tests_x87;
 #[cfg(test)]
+mod tests_vecpointer;
+#[cfg(test)]
 mod tests_x87blockend;
 #[cfg(test)]
 mod tests_x87default;
