@@ -509,6 +509,42 @@ fn step(
             None
         }
 
+        // ---- Divide errors (#DE -> IVT[0], fault semantics: push faulting IP, regs unchanged).
+        Div | Idiv => {
+            let signed = i.mnemonic() == Idiv;
+            let y = isa::get_any(ctx, i, 0);
+            let r = &ctx.cpu.regs;
+            let (ax, dx_ax, edx_eax) = (r.get_ax(), r.get_dx_ax(), r.get_edx_eax());
+            let size = isa::size_of_any(i, 0);
+            let res = match (size, signed) {
+                (1, false) => crate::ops::div8(ax, y as u8).map(|(q, m)| (q as u32, m as u32)),
+                (2, false) => crate::ops::div16(dx_ax, y as u16).map(|(q, m)| (q as u32, m as u32)),
+                (_, false) => crate::ops::div32(edx_eax, y),
+                (1, true) => crate::ops::idiv8(ax as i16, y as i8)
+                    .map(|(q, m)| (q as u8 as u32, m as u8 as u32)),
+                (2, true) => crate::ops::idiv16(dx_ax as i32, y as i16)
+                    .map(|(q, m)| (q as u16 as u32, m as u16 as u32)),
+                (_, true) => {
+                    crate::ops::idiv32(edx_eax as i64, y as i32).map(|(q, m)| (q as u32, m as u32))
+                }
+            };
+            match res {
+                Some((q, m)) => {
+                    crate::fault::set_quotient(&mut ctx.cpu.regs, size, q, m);
+                    None
+                }
+                None => Some(interrupt(ctx, 0, i.ip() as u16)),
+            }
+        }
+        Aam => match crate::aam(ctx.cpu.regs.eax, i.immediate8(), ctx.cpu.flags.bits()) {
+            Some((eax, flags)) => {
+                ctx.cpu.regs.eax = eax;
+                ctx.cpu.flags = Flags::from_bits_retain(flags);
+                None
+            }
+            None => Some(interrupt(ctx, 0, i.ip() as u16)),
+        },
+
         // ---- Strings: CX counts and SI/DI wrap at 64K (16-bit address size); interp_isa's
         // single-step forms address through ctx.addr (segment * 16 in real mode).
         Movsb | Movsw | Movsd | Stosb | Stosw | Stosd | Lodsb | Lodsw | Lodsd | Cmpsb | Cmpsw

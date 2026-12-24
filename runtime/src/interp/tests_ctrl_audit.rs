@@ -271,3 +271,71 @@ fn e55_far_jmp_and_call_same_cs() {
     assert_eq!(ctx.cpu.regs.esp, 0x7ffc);
     assert_eq!(ctx.memory.read::<u32>(0x7ffc), 0x1b);
 }
+
+// ---- E1.4 / E3.3: Real-mode #DE on DIV/IDIV (zero and overflow) and AAM 0.
+
+#[test]
+fn e14_e33_real_mode_divide_error_and_aam_zero_deliver_ivt0() {
+    let cases: &[(&str, &[u8], u32, u32)] = &[
+        // div bl (f6 f3) by 0: AX=0x0042, BL=0
+        ("div8 by zero", &[0xf6, 0xf3], 0x0042, 0),
+        // div bl (f6 f3) overflow: AX=0x0100, BL=1 (256 > 255)
+        ("div8 overflow", &[0xf6, 0xf3], 0x0100, 1),
+        // idiv bl (f6 fb) overflow: AX=0xff80 (-128), BL=0xff (-1) -> +128 > 127
+        ("idiv8 overflow", &[0xf6, 0xfb], 0xff80, 0xff),
+        // aam 0 (d4 00)
+        ("aam 0", &[0xd4, 0x00], 0x0055, 0),
+    ];
+    for &(name, instr, ax_init, bx_init) in cases {
+        let mut ctx = fresh_ctx();
+        // IVT[0] -> 2000:0000
+        ctx.memory.write::<u16>(0, 0x0000);
+        ctx.memory.write::<u16>(2, 0x2000);
+        // Place a NOP at 1000:0000 so the faulting instruction is at 1000:0001.
+        let mut code = vec![0x90];
+        code.extend_from_slice(instr);
+        ctx.memory[0x10000..0x10000 + code.len() as u32].copy_from_slice(&code);
+        ctx.cpu.regs.ss = 0x3000;
+        ctx.cpu.regs.esp = 0x0100;
+        ctx.cpu.regs.eax = 0xdead_0000 | ax_init;
+        ctx.cpu.regs.ebx = bx_init;
+        ctx.cpu.flags = Flags::from_bits_retain(0x0203); // IF | bit1 | CF
+        // Run until IVT[0] handler entry 2000:0000.
+        run_real(&mut ctx, 0x1000, 0, (0x2000, 0x0000), &mut NoHost, 100)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(ctx.cpu.regs.cs, 0x2000, "{name}: jumped to IVT[0] CS");
+        // Stack frame: [SP] = faulting IP (0x0001), [SP+2] = CS (0x1000), [SP+4] = flags.
+        assert_eq!(ctx.cpu.regs.get_sp(), 0x00fa, "{name}: pushed 6 bytes");
+        assert_eq!(
+            ctx.memory.read::<u16>(0x30000 + 0x00fa),
+            0x0001,
+            "{name}: pushed faulting IP, not next IP"
+        );
+        assert_eq!(
+            ctx.memory.read::<u16>(0x30000 + 0x00fc),
+            0x1000,
+            "{name}: CS"
+        );
+        assert_eq!(
+            ctx.memory.read::<u16>(0x30000 + 0x00fe),
+            0x0203,
+            "{name}: pushed flags"
+        );
+        // IF and TF cleared on interrupt delivery; registers left untouched.
+        assert_eq!(ctx.cpu.flags.bits() & 0x0300, 0, "{name}: IF/TF cleared");
+        assert_eq!(
+            ctx.cpu.regs.eax,
+            0xdead_0000 | ax_init,
+            "{name}: EAX unchanged on #DE fault"
+        );
+    }
+
+    // In-range real-mode div and aam 10 succeed normally.
+    let mut ctx = fresh_ctx();
+    // 1000:0000: div bl (f6 f3); aam 10 (d4 0a)
+    ctx.memory[0x10000..0x10004].copy_from_slice(&[0xf6, 0xf3, 0xd4, 0x0a]);
+    ctx.cpu.regs.eax = 25;
+    ctx.cpu.regs.ebx = 4; // 25 / 4 = 6 rem 1 -> AL=6, AH=1; then aam 10 -> AH=0, AL=6
+    run_real(&mut ctx, 0x1000, 0, (0x1000, 4), &mut NoHost, 100).unwrap();
+    assert_eq!(ctx.cpu.regs.get_ax(), 0x0006);
+}
