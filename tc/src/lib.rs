@@ -75,6 +75,10 @@ pub struct WindowsModule {
     /// The base relocation directory's bytes (page addresses and offsets, no pointers);
     /// empty when the image has none.
     pub reloc_dir: std::ops::Range<u32>,
+    /// The image's headers as loaded: SizeOfHeaders bytes from the image base (the DOS stub,
+    /// the PE headers and the section table: sizes, RVAs, a time stamp and a checksum, no
+    /// pointers).
+    pub headers: std::ops::Range<u32>,
     pub resources: Option<std::ops::Range<u32>>,
     pub imports: Vec<Import>,
     pub vtables: Vec<(String, u32)>,

@@ -394,6 +394,8 @@ fn load_pe(
         data_in_code: data_sections,
         pointer_tables,
         reloc_dir,
+        // The loader maps one page for them ("exe header" above).
+        headers: image_base..image_base + f.opt_header.SizeOfHeaders.min(0x1000),
         resources,
         vtables: Default::default(),
         dynamic_exports: Default::default(),
@@ -644,3 +646,7 @@ mod tests_load;
 #[cfg(test)]
 #[path = "exe_tests_pe.rs"]
 mod tests_pe;
+
+#[cfg(test)]
+#[path = "exe_tests_scan_headers.rs"]
+mod tests_scan_headers;

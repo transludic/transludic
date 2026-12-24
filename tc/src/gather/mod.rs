@@ -18,6 +18,8 @@ mod tests_jump_table;
 #[cfg(test)]
 mod tests_pointer_tables;
 #[cfg(test)]
+mod tests_scan_headers;
+#[cfg(test)]
 mod tests_tables;
 mod unrolled;
 
@@ -693,9 +695,10 @@ impl<'a> Traverse<'a> {
             return;
         }
         let code = self.module.code_memory();
+        // The image's headers and its relocation directory hold no pointers.
         let not_pointers = match self.module {
-            Module::Windows(m) => m.reloc_dir.clone(),
-            Module::DOS(_) => 0..0,
+            Module::Windows(m) => [m.headers.clone(), m.reloc_dir.clone()],
+            Module::DOS(_) => [0..0, 0..0],
         };
         let mut found = Vec::new();
         for mapping in self.mem.mappings.vec() {
@@ -705,9 +708,12 @@ impl<'a> Traverse<'a> {
             log::info!("scanning mapping {:?}", mapping);
             let data = self.mem.slice(mapping.addr, mapping.size);
             for ofs in 0..data.len().saturating_sub(4) {
-                // A dword with a byte of the relocation directory is no stored pointer.
+                // A dword with a byte of one of them is no stored pointer.
                 let at = mapping.addr + ofs as u32;
-                if at < not_pointers.end && at.saturating_add(4) > not_pointers.start {
+                if not_pointers
+                    .iter()
+                    .any(|r| at < r.end && at.saturating_add(4) > r.start)
+                {
                     continue;
                 }
                 let value =

@@ -10,7 +10,7 @@ use crate::{
     memory::Memory,
 };
 
-const BASE: u32 = 0x40_0000;
+pub(super) const BASE: u32 = 0x40_0000;
 
 /// push ebp; mov ebp, esp; xor eax, eax; pop ebp; ret: a function, wherever it lies.
 const FUNCTION: [u8; 7] = [0x55, 0x8b, 0xec, 0x33, 0xc0, 0x5d, 0xc3];
@@ -45,7 +45,7 @@ const SECTIONS: [(&[u8], u32); 7] = [
 ///   406000: 0x401010, 0x402060, 0x405000            relocated: pointers in .after
 ///   406100: the export directory: three functions, at 0x401010, 0x402020 and 0x406000
 ///   407000: the relocations
-fn image() -> Vec<u8> {
+pub(super) fn image() -> Vec<u8> {
     let n = SECTIONS.len() as u32;
     let mut f = vec![0u8; 0x400 + 0x200 * n as usize];
     fn put(f: &mut [u8], at: usize, bytes: &[u8]) {
