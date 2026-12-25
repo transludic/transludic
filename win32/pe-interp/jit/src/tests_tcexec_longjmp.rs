@@ -509,7 +509,9 @@ fn return_word_zero_near_misses() {
 }
 
 /// Ordinary functions (leaves, frame-pointer callers, recursion) ARE proved normal_ret: no
-/// `%entry_ret` load in their primary body, and callers test `word == 0`.
+/// `%entry_ret` load in their primary body. Calls to closed callees omit both the post-call
+/// `word == 0` compare (Step 4) and the unread return-address store (Step 6), while calls to
+/// non-closed `normal_ret` callees (like recursive functions with attention polls) keep both.
 #[test]
 fn proved_normal_returns_omit_entry_ret() {
     let _serial = crate::tests_exec::serial();
@@ -518,6 +520,7 @@ fn proved_normal_returns_omit_entry_ret() {
         a.mov(ebp, esp)?;
         a.push(eax)?;
         a.call(at(1) as u64)?;
+        a.call(at(2) as u64)?;
         a.pop(ecx)?;
         a.add(eax, ecx)?;
         a.pop(ebp)?;
@@ -528,20 +531,296 @@ fn proved_normal_returns_omit_entry_ret() {
         a.add(eax, 3)?;
         a.ret()
     });
+    let rec = b(|a| {
+        let mut done = a.create_label();
+        a.and(ecx, 3)?;
+        a.test(ecx, ecx)?;
+        a.jz(done)?;
+        a.dec(ecx)?;
+        a.call(at(2) as u64)?;
+        a.inc(eax)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
     let Some(mut l) = link(
         "proved_normal_ret",
-        vec![caller, leaf],
+        vec![caller, leaf, rec],
         BodyFacts::default(),
     ) else {
         return;
     };
     assert!(!l.text[0].contains("%entry_ret"), "{}", l.text[0]);
     assert!(!l.text[1].contains("%entry_ret"), "{}", l.text[1]);
-    assert!(
-        l.text[0].contains("here = icmp eq i64 %") && l.text[0].contains("word, 0"),
-        "{}",
-        l.text[0]
+    assert!(!l.text[2].contains("%entry_ret"), "{}", l.text[2]);
+    // Only the call to recursive (polled, non-closed) `at(2)` keeps a post-call compare in
+    // `@tr_1000` (and in `@tm_1000`); the call to closed `at(1)` omits it in both.
+    let primary = &l.text[0][..l.text[0].find("@tm_1000(").unwrap_or(l.text[0].len())];
+    assert_eq!(
+        primary.matches("here = icmp eq i64 %").count(),
+        1,
+        "{primary}"
     );
     assert!(!l.text[0].contains("tcir_cold"), "{}", l.text[0]);
     l.run(DONE, none);
+}
+
+/// Code-Size Step 4 (drop post-call compares on closed callees) & Step 6 (elide unread
+/// return-address stores): positive cases (leaf, acyclic closed chain, stdcall `ret 8`) and
+/// every near-miss from design2-03-code-size §6 case 8.
+#[test]
+fn closed_callees_and_unread_return_address_stores() {
+    let _serial = crate::tests_exec::serial();
+
+    // 1. Positive: acyclic closed chain (caller -> mid -> leaf) + stdcall `ret 8`:
+    //    ZERO post-call compares and ZERO return-address stores!
+    {
+        let caller = b(|a| {
+            a.push(eax)?;
+            a.push(ecx)?;
+            a.call(at(1) as u64)?;
+            a.add(eax, 5)?;
+            a.ret()
+        });
+        let mid = b(|a| {
+            a.mov(edx, dword_ptr(esp + 4))?;
+            a.push(edx)?;
+            a.call(at(2) as u64)?;
+            a.pop(edx)?;
+            a.add(eax, dword_ptr(esp + 8))?;
+            a.ret_1(8)
+        });
+        let leaf = b(|a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.imul_3(eax, eax, 3)?;
+            a.ret()
+        });
+        let Some(mut l) = link(
+            "step4_step6_closed_chain",
+            vec![caller, mid, leaf],
+            BodyFacts::default(),
+        ) else {
+            return;
+        };
+        let next0 = after_call(&l.ctx, at(1));
+        assert!(
+            !l.text[0].contains("here = icmp eq i64"),
+            "closed callee should drop post-call compare:\n{}",
+            l.text[0]
+        );
+        assert!(
+            !l.text[1].contains("here = icmp eq i64"),
+            "closed leaf should drop post-call compare:\n{}",
+            l.text[1]
+        );
+        assert!(
+            !l.text[0].contains(&format!("store i32 {},", next0 as i32)),
+            "unread return-address store should be elided:\n{}",
+            l.text[0]
+        );
+        l.run(DONE, none);
+    }
+
+    // 2. Near-miss: callee reads `[esp]` directly (`mov eax, [esp]; ret`) — closed for Step 4,
+    //    MUST keep `push_return` store for Step 6!
+    {
+        let caller = b(|a| {
+            a.call(at(1) as u64)?;
+            a.add(eax, 1)?;
+            a.ret()
+        });
+        let reader = b(|a| {
+            a.mov(eax, dword_ptr(esp))?;
+            a.ret()
+        });
+        let Some(mut l) = link(
+            "step6_near_miss_read_ret",
+            vec![caller, reader],
+            BodyFacts::default(),
+        ) else {
+            return;
+        };
+        let next0 = after_call(&l.ctx, at(1));
+        assert!(
+            !l.text[0].contains("here = icmp eq i64"),
+            "closed reader still drops post-call compare:\n{}",
+            l.text[0]
+        );
+        assert!(
+            l.text[0].contains(&format!("store i32 {},", next0 as i32)),
+            "callee reading [esp] MUST keep return-address store:\n{}",
+            l.text[0]
+        );
+        l.run(DONE, none);
+    }
+
+    // 3. Near-miss: `call $+5; pop eax` (PIC get-PC thunk reading its own return address).
+    {
+        let caller = b(|a| {
+            a.call(at(1) as u64)?;
+            a.xor(eax, 0x1234)?;
+            a.ret()
+        });
+        let getpc = b(|a| {
+            a.pop(eax)?;
+            a.jmp(eax)
+        });
+        let Some(mut l) = link(
+            "step6_near_miss_getpc",
+            vec![caller, getpc],
+            BodyFacts::default(),
+        ) else {
+            return;
+        };
+        let next0 = after_call(&l.ctx, at(1));
+        assert!(
+            l.text[0].contains(&format!("store i32 {},", next0 as i32)),
+            "get-PC thunk MUST keep return-address store:\n{}",
+            l.text[0]
+        );
+        l.run(DONE, none);
+    }
+
+    // 4. Near-miss: linked-in setjmp-like callee storing `[esp]` through a pointer arg.
+    {
+        let caller = b(|a| {
+            a.mov(edx, BUF)?;
+            a.call(at(1) as u64)?;
+            a.mov(eax, dword_ptr(BUF + 20))?;
+            a.ret()
+        });
+        let setjmp_like = b(save);
+        let Some(mut l) = link(
+            "step6_near_miss_setjmp_store",
+            vec![caller, setjmp_like],
+            BodyFacts::default(),
+        ) else {
+            return;
+        };
+        let next0 = after_call(&l.ctx, at(1));
+        assert!(
+            l.text[0].contains(&format!("store i32 {},", next0 as i32)),
+            "setjmp-like callee MUST keep return-address store:\n{}",
+            l.text[0]
+        );
+        l.run(DONE, none);
+    }
+
+    // 5. Near-miss: callee reads `[esp + ecx]` (indexed stack load that may hit `[entry_esp]`).
+    {
+        let caller = b(|a| {
+            a.xor(ecx, ecx)?;
+            a.call(at(1) as u64)?;
+            a.ret()
+        });
+        let idx_read = b(|a| {
+            a.mov(eax, dword_ptr(esp + ecx))?;
+            a.ret()
+        });
+        let Some(mut l) = link(
+            "step6_near_miss_idx_read",
+            vec![caller, idx_read],
+            BodyFacts::default(),
+        ) else {
+            return;
+        };
+        let next0 = after_call(&l.ctx, at(1));
+        assert!(
+            l.text[0].contains(&format!("store i32 {},", next0 as i32)),
+            "indexed stack read MUST keep return-address store:\n{}",
+            l.text[0]
+        );
+        l.run(DONE, none);
+    }
+
+    // 6. Near-miss: callee `mid` calls `inner` with `d == 0`, and `inner` reads `[esp + 4]`
+    //    which IS `mid`'s return address! `caller -> mid` MUST keep its return-address store!
+    {
+        let caller = b(|a| {
+            a.call(at(1) as u64)?;
+            a.ret()
+        });
+        let mid = b(|a| {
+            a.call(at(2) as u64)?;
+            a.ret()
+        });
+        let inner = b(|a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.ret()
+        });
+        let Some(mut l) = link(
+            "step6_near_miss_nested_arg_reads_caller_ret",
+            vec![caller, mid, inner],
+            BodyFacts::default(),
+        ) else {
+            return;
+        };
+        let next0 = after_call(&l.ctx, at(1));
+        assert!(
+            l.text[0].contains(&format!("store i32 {},", next0 as i32)),
+            "nested call reading outer return slot as arg0 MUST keep outer return store:\n{}",
+            l.text[0]
+        );
+        l.run(DONE, none);
+    }
+
+    // 7. Near-miss: callee tail-jumps to a reader of `[esp]` — caller MUST keep store!
+    {
+        let caller = b(|a| {
+            a.call(at(1) as u64)?;
+            a.ret()
+        });
+        let forwarder = b(|a| a.jmp(at(2) as u64));
+        let reader = b(|a| {
+            a.mov(eax, dword_ptr(esp))?;
+            a.ret()
+        });
+        let Some(mut l) = link(
+            "step6_near_miss_tail_reader",
+            vec![caller, forwarder, reader],
+            BodyFacts::default(),
+        ) else {
+            return;
+        };
+        let next0 = after_call(&l.ctx, at(1));
+        assert!(
+            l.text[0].contains(&format!("store i32 {},", next0 as i32)),
+            "tail-jump to [esp] reader MUST keep return-address store:\n{}",
+            l.text[0]
+        );
+        l.run(DONE, none);
+    }
+
+    // 8. Near-miss: callee with `DivError` (can fault/unwind) is NOT closed — MUST keep both
+    //    post-call compare and return-address store!
+    {
+        let caller = b(|a| {
+            a.mov(ecx, 3)?;
+            a.call(at(1) as u64)?;
+            a.ret()
+        });
+        let divider = b(|a| {
+            a.xor(edx, edx)?;
+            a.div(ecx)?;
+            a.ret()
+        });
+        let Some(mut l) = link(
+            "step4_near_miss_div",
+            vec![caller, divider],
+            BodyFacts::default(),
+        ) else {
+            return;
+        };
+        let next0 = after_call(&l.ctx, at(1));
+        assert!(
+            l.text[0].contains("here = icmp eq i64"),
+            "DivError callee MUST keep post-call compare:\n{}",
+            l.text[0]
+        );
+        assert!(
+            l.text[0].contains(&format!("store i32 {},", next0 as i32)),
+            "DivError callee MUST keep return-address store:\n{}",
+            l.text[0]
+        );
+        l.run(DONE, none);
+    }
 }

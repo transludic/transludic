@@ -1534,10 +1534,24 @@ impl CodeGen<'_> {
             }
         }
         if plan.registers.is_some() {
-            plan.bodies.poll_entries = Some(llvm::compute_cycle_cuts(
-                &ir.regions,
+            let cuts = llvm::compute_cycle_cuts(&ir.regions, (!hints.is_empty()).then_some(&hints));
+            let normal_ret = plan
+                .bodies
+                .normal_ret
+                .clone()
+                .unwrap_or_else(|| llvm::prove_normal_returns(ir.regions.iter()));
+            let closed = llvm::prove_closed_callees(
+                ir.regions.iter(),
+                &normal_ret,
+                &cuts,
                 (!hints.is_empty()).then_some(&hints),
-            ));
+                &crate::calls::X86_64,
+                &available,
+            );
+            let no_ret_addr = llvm::prove_unread_ret_addr(ir.regions.iter(), &closed);
+            plan.bodies.poll_entries = Some(cuts);
+            plan.bodies.closed = Some(closed);
+            plan.bodies.no_ret_addr = Some(no_ret_addr);
         }
         // A constant pc handed out that is no entry: a gap in kept.rs's rules, found here and
         // not when a player gets there.

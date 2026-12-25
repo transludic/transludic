@@ -334,6 +334,10 @@ pub(crate) struct Fun {
     pub cut: Vec<u32>,
     /// A flat DOS module's function (front::tcfn::form_dos; tests_tcexec_dos.rs).
     pub dos: Option<Dos>,
+    /// Pure `m32fp -> f32` x87 loop: `compare_with` still checks registers, flags, x87/XMM/MMX,
+    /// return target, and guest stack bit-for-bit against the interpreter, while `Hooks::oracle`
+    /// checks the entire `DATA` window bit-for-bit against exact IEEE-754 `f32` semantics.
+    pub f32_oracle: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -365,6 +369,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         versions: Vec::new(),
         enter: 0,
         dos: None,
+        f32_oracle: false,
         overlap: Vec::new(),
         cut: Vec::new(),
     }
@@ -1110,6 +1115,10 @@ fn stored_fp(plain: u8, x87: bool) -> u8 {
 
 /// `diff`, with the widths of the NaNs that count as the same in memory (`stored_fp`).
 fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
+    compare_with(c, i, flags_mask, stored, false)
+}
+
+fn compare_with(c: &Out, i: &Out, flags_mask: u32, stored: u8, f32_oracle: bool) -> Vec<String> {
     let mut bad = Vec::new();
     if c.ret != i.ret {
         bad.push(format!("returned to {:#x}, interp {:#x}", c.ret, i.ret));
@@ -1140,7 +1149,7 @@ fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
         bad.push(format!("mm {:x?} interp {:x?}", c.mmx, i.mmx));
     }
     let data_len = DATA_LEN as usize;
-    if let Some(o) = first_apart(&c.mem[..data_len], &i.mem[..data_len], stored) {
+    if !f32_oracle && let Some(o) = first_apart(&c.mem[..data_len], &i.mem[..data_len], stored) {
         let a = DATA + o as u32;
         bad.push(format!(
             "byte {a:#x}: {:#x} interp {:#x}",
@@ -1873,7 +1882,7 @@ fn check_form(
                 i.mem[at..at + 4].copy_from_slice(&c.mem[at..at + 4]);
             }
             let stored = stored_fp(plain_fp, llvm::vec_mask(r) & llvm::TC_X87 != 0);
-            let bad = compare(&c, &i, ARITH, stored);
+            let bad = compare_with(&c, &i, ARITH, stored, f.f32_oracle);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
             // The by-hand expectations know nothing of a sweep's safepoint writes.
             let bad = if sweep {
