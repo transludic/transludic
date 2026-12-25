@@ -49,6 +49,8 @@ mod dos;
 mod entries;
 #[path = "llvm_frame.rs"]
 mod frame;
+#[path = "llvm_real.rs"]
+mod real;
 pub use entries::handed;
 #[path = "llvm_leaf.rs"]
 mod leaf;
@@ -2740,7 +2742,13 @@ impl Lx<'_> {
                             "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
                         );
                     }
-                    Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => self.dos_op(&me, op),
+                    Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => {
+                        if self.r.real {
+                            self.real_dos_op(&me, op);
+                        } else {
+                            self.dos_op(&me, op);
+                        }
+                    }
                     Op::PortIn(p) => {
                         let p = self.val(*p);
                         let _ = writeln!(self.body, "  {me} = call i32 @tcir_port_in(i32 {p})");
@@ -3092,6 +3100,10 @@ impl Lx<'_> {
                         }
                     }
                     Op::Load { size, signed, addr } => {
+                        if self.r.real {
+                            self.real_load(&me, *size, *signed, *addr);
+                            break 'op;
+                        }
                         if let Some(sig) = self.values
                             && self.bi == sig.entry
                             && let Some(arg) = sig.words.iter().position(|&op| op == Some(v))
@@ -3154,6 +3166,10 @@ impl Lx<'_> {
                         }
                     }
                     Op::Store { size, addr, val } => {
+                        if self.r.real {
+                            self.real_store(&me, *size, *addr, *val);
+                            break 'op;
+                        }
                         let t = ["", "i8", "i16", "", "i32"][*size as usize];
                         let x = self.val(*val);
                         if let Some(slot) = self.frame.promoted(v) {
@@ -3373,6 +3389,11 @@ impl Lx<'_> {
                         next,
                         state,
                     } => {
+                        if self.r.real {
+                            merged_until =
+                                self.real_div_error(&me, v, end, *bad, *y, *op, *at, *next, state);
+                            break 'op;
+                        }
                         // Rust mode's divide-error path (tc func.rs func_divide_error): the state
                         // and the vector locals to the runtime CPU, Context::divide_error
                         // (`tcir_divide_error`), then on at `next` with the runtime CPU's vector
@@ -3499,7 +3520,7 @@ impl Lx<'_> {
                         // Not under Addresses::Folded: string ops must fold and check 512 MiB
                         // fold-boundary contiguity via runtime's tcir_rep_movs/tcir_rep_stos.
                         let join = self.native_sse
-                            && !self.r.dos
+                            && !(self.r.dos || self.r.real)
                             && !self.addresses.is_folded()
                             && (!*movs || *seg == 3);
                         let (host, call, done) =
@@ -5227,7 +5248,7 @@ fn module_tc_linked_opt(
 ) -> (String, Option<String>) {
     // A flat DOS callee reads and returns the flags and is entered by its address: no private
     // leaves, and no narrower protocol.
-    let by_pc = Some(by_pc).filter(|_| !r.dos);
+    let by_pc = Some(by_pc).filter(|_| !(r.dos || r.real));
     let mut regions = by_pc.map_or_else(Vec::new, |by_pc| leaf::select(r, by_pc, resolve));
     let sites = plan.sites.get(&r.pc);
     if let Some(sites) = sites {
@@ -5349,7 +5370,7 @@ fn module_tc_linked_opt(
     // rep movs and rep stos: the host's own (Op::RepStr's lowering).
     let reps = regions
         .iter()
-        .filter(|r| !r.dos)
+        .filter(|r| !(r.dos || r.real))
         .flat_map(|r| &r.blocks)
         .flat_map(|b| &b.ops)
         .any(|op| matches!(op, Op::RepStr { .. }));
@@ -5622,7 +5643,7 @@ fn module_tc_inner(
     }
     for r in regions.iter().filter(|_| links.row.is_none()) {
         // A flat DOS function has its one general entry.
-        let primary = (vec_mask(r) & TC_X87 == 0 && !r.dos)
+        let primary = (vec_mask(r) & TC_X87 == 0 && !(r.dos || r.real))
             .then(|| {
                 primary_entry(r, leaves, links.addresses).or_else(|| {
                     let sites = sites.filter(|_| r.pc == regions[0].pc)?;
@@ -6564,7 +6585,7 @@ fn emit_with<'a>(
     }
     let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
     let vectors = vmask & (TC_MM | 0xff) != 0;
-    let integer_leaf = tc.is_some() && vmask == 0 && !r.dos && leaf::eligible(r);
+    let integer_leaf = tc.is_some() && vmask == 0 && !(r.dos || r.real) && leaf::eligible(r);
     let big_switch = tc.is_some()
         && !r.split
         && !matches!(mode, EntryMode::OtherEntry)
@@ -6579,7 +6600,7 @@ fn emit_with<'a>(
         });
     let local_fcc = tc.is_some()
         && !bodies_form
-        && !r.dos
+        && !(r.dos || r.real)
         && vmask & TC_X87 != 0
         && r.blocks
             .iter()
@@ -7300,16 +7321,17 @@ fn emit_with<'a>(
         if polled.contains(&bi) {
             lx.emit_attention_poll(bi);
         }
-        if byte_latch == Some(bi)
-            || (matches!(mode, EntryMode::Primary(i) if i == bi)
-                && r.blocks.len() == 2
-                && lx.vmask == 0
-                && lx.tail.is_none()
-                && recurrence.is_none()
-                // A wrap can resume the multi-entry copy only at native
-                // depth. It cannot abandon pending local continuations.
-                && self_loop.is_none()
-                && ranges::stack_frame(&r.blocks[bi]))
+        if !r.real
+            && (byte_latch == Some(bi)
+                || (matches!(mode, EntryMode::Primary(i) if i == bi)
+                    && r.blocks.len() == 2
+                    && lx.vmask == 0
+                    && lx.tail.is_none()
+                    && recurrence.is_none()
+                    // A wrap can resume the multi-entry copy only at native
+                    // depth. It cannot abandon pending local continuations.
+                    && self_loop.is_none()
+                    && ranges::stack_frame(&r.blocks[bi])))
         {
             lx.check_displacements();
         }
@@ -7324,14 +7346,16 @@ fn emit_with<'a>(
                 lx.ops(ops.len() - 1..ops.len());
             }
             EntryMode::Normal
-                if lx.vmask == 0 && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
-            _ if lx.target_table().is_some() => {}
+                if !r.real
+                    && lx.vmask == 0
+                    && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
+            _ if !r.real && lx.target_table().is_some() => {}
             _ => {
                 if tc.is_some() && lx.vmask & 0xff != 0 && lx.body.is_empty() {
                     lx.copy_vector_prefix(ops);
                 }
                 if lx.vmask == 0
-                    && !r.dos
+                    && !(r.dos || r.real)
                     && let Some((first, c)) = lx.flag_suffix(ops)
                 {
                     lx.ops(0..first);

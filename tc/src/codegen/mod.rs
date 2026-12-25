@@ -30,6 +30,7 @@ mod tcir_build;
 mod tcir_dos;
 mod tcir_facts;
 mod tcir_long;
+mod tcir_real;
 mod tcir_steps;
 #[cfg(test)]
 mod tests;
@@ -113,6 +114,8 @@ mod tests_tcir_overlap;
 mod tests_tcir_push16;
 #[cfg(test)]
 mod tests_tcir_pushfw;
+#[cfg(test)]
+mod tests_tcir_real;
 #[cfg(test)]
 mod tests_tcir_smsw;
 #[cfg(test)]
@@ -1012,6 +1015,10 @@ pub struct CodeGen<'a> {
     /// generated (gen_instr) with its offset, whose immediates smc_offsets16 checks against it.
     smc_writable16: &'a [std::ops::Range<u32>],
     smc_cur16: std::cell::Cell<Option<(u32, u32)>>,
+    /// State::smc_real_sites: real-mode instructions guarded in IR mode.
+    smc_real_sites: &'a [crate::SmcSite],
+    /// True when `gen_blocks` lowered a real-mode DOS module through `tcir_real`.
+    real_ir: bool,
     /// TC_LOOP_BARRIER: the function whose loop heads that need `runtime::loop_barrier` this
     /// holds, and those blocks (func::barrier_heads).
     barrier_heads: std::cell::RefCell<Option<(u32, std::collections::HashSet<u32>)>>,
@@ -1122,6 +1129,8 @@ impl<'a> CodeGen<'a> {
             smc_overlay: Default::default(),
             smc_writable16: &state.smc_writable16,
             smc_cur16: Default::default(),
+            smc_real_sites: &state.smc_real_sites,
+            real_ir: false,
             barrier_heads: Default::default(),
             ir_select: tcir::selection(),
             ir_lowered: Default::default(),
@@ -1540,7 +1549,10 @@ impl<'a> CodeGen<'a> {
         }
         // Code the program rewrites (smc.rs) runs in the interpreter when its bytes match no
         // translation: the module's code is code it may run, there as anywhere else.
-        if !self.smc_sites.is_empty() {
+        if !self.smc_sites.is_empty()
+            || !self.smc_real_sites.is_empty()
+            || (self.module.segment_addressed() && self.ir_select.is_some())
+        {
             let code = self.module.code_memory();
             self.line(format!(
                 "runtime::interp_api::add_code_range({:#x}, {:#x}, true);",
@@ -1713,6 +1725,9 @@ regs.esp = {stack_pointer:#x};
     fn gen_blocks(&mut self, outdir: &str) -> Result<Vec<String>> {
         if self.functions {
             return self.gen_funcs(outdir);
+        }
+        if self.module.segment_addressed() && self.ir_select.is_some() {
+            return self.gen_real_ir(outdir);
         }
         let mut addrs = self.blocks.keys().copied().collect::<Vec<_>>();
         addrs.sort();
@@ -2601,7 +2616,12 @@ use runtime::Context;",
                 .blocks
                 .get(&entry_addr)
                 .ok_or_else(|| anyhow!("entry point {entry_addr:x} not found in parsed blocks"))?;
-            let (entry_cont, funcs) = if self.functions {
+            let (entry_cont, funcs) = if self.real_ir {
+                (
+                    format!("Cont(Context::enter_real, {entry_addr:#x})"),
+                    "FUNCS",
+                )
+            } else if self.functions {
                 (
                     format!("Cont(Context::enter_func, {entry_addr:#x})"),
                     "FUNCS",

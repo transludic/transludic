@@ -38,6 +38,7 @@ pub mod tcir_dos;
 /// The same for 64-bit code (ticket 2853; 64-bit does not fold).
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 pub mod tcir_long;
+pub mod tcir_real;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests_fpu_native;
 #[cfg(test)]
@@ -69,8 +70,9 @@ pub mod interp_api {
     };
     pub use crate::interp::{
         EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, keep_image,
-        remove_code_range, run_real, set_enabled, set_entry_hook, set_force, set_force_suspended,
-        set_heap_code, set_log, set_report, set_thread_exit_hook, thread_exiting,
+        remove_code_range, run_real, run_real_miss, set_enabled, set_entry_hook, set_force,
+        set_force_suspended, set_heap_code, set_log, set_report, set_thread_exit_hook,
+        thread_exiting,
     };
     /// The forms tc IR may leave to a one-instruction interpreter step, and the state words
     /// each reads and writes (interp/steppable.rs).
@@ -580,6 +582,24 @@ impl Context {
             interrupt::request();
         }
         self.indirect32(ret)
+    }
+
+    /// The ContFn for real-mode IR functions (`Module::DOS` under `TC_IR`): serve any pending
+    /// timer/host interrupt request (restoring `MAX_DEPTH` so real-mode IR wrappers and IRQ
+    /// handlers never deadlock on `MAX_DEPTH == 0`), run the translated real-mode function
+    /// containing `cont_pc` until it exits to another function, BIOS stub, or
+    /// `RETURN_FROM_X86_ADDR16`, preserving all guest flags including `DF`.
+    pub fn enter_real(&mut self) -> Cont {
+        let pc = self.cont_pc;
+        interrupt::serve(self);
+        let depth = self.depth;
+        self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
+        let next = self.dispatch_real(pc);
+        self.depth = depth;
+        if interrupt::take_after_return() {
+            interrupt::request();
+        }
+        self.indirect_real(next)
     }
 
     /// A translation gap in dispatcher-form code (tc's gen_block): run the instruction at `pc`

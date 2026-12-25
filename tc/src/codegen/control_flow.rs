@@ -151,7 +151,7 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("ctx.{func}({next}, {cont})"));
             }
 
-            Loop | Loopne => {
+            Loop | Loope | Loopne => {
                 let next = self.resolve_jmp(instr.next_ip());
                 let (None, None, cont) = self.jmp_target(instr) else {
                     panic!()

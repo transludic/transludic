@@ -284,18 +284,19 @@ pub fn preempt() {
 #[cold]
 #[inline(never)]
 pub fn serve_attention(ctx: &mut Context, pc: u32) -> u64 {
-    serve_attention_with(
+    serve_attention_inner(
         ctx,
         pc,
         HANDLER.get().copied(),
         PREEMPT_HOOK.get().copied(),
         SAFEPOINT_HOOK.get().copied(),
         TERMINATE_HOOK.get().copied(),
+        true,
     )
 }
 
-/// Core implementation of `serve_attention` parameterized by hooks (used directly by
-/// `serve_attention` with the process-wide `OnceLock` hooks, and by isolated tests).
+/// Core implementation of `serve_attention` parameterized by hooks (used by isolated tests
+/// without mutating process-wide `MAX_DEPTH`).
 #[cold]
 #[inline(never)]
 pub fn serve_attention_with(
@@ -305,6 +306,28 @@ pub fn serve_attention_with(
     on_preempt: Option<fn(&mut Context)>,
     on_suspend: Option<fn()>,
     on_terminate: Option<fn(&mut Context) -> bool>,
+) -> u64 {
+    serve_attention_inner(
+        ctx,
+        pc,
+        on_timer,
+        on_preempt,
+        on_suspend,
+        on_terminate,
+        false,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn serve_attention_inner(
+    ctx: &mut Context,
+    pc: u32,
+    on_timer: Option<fn(&mut Context)>,
+    on_preempt: Option<fn(&mut Context)>,
+    on_suspend: Option<fn()>,
+    on_terminate: Option<fn(&mut Context) -> bool>,
+    restore_max_depth: bool,
 ) -> u64 {
     let bits = ctx.attention.swap(0, Ordering::AcqRel);
     if bits == 0 {
@@ -331,8 +354,10 @@ pub fn serve_attention_with(
     let need_preempt = (bits & ATTN_PREEMPT != 0) || PREEMPT.load(Ordering::Relaxed);
     let need_timer = bits & ATTN_TIMER != 0;
     if need_preempt || need_timer {
-        let lim = LIMIT.load(Ordering::Relaxed);
-        let _ = MAX_DEPTH.compare_exchange(0, lim, Ordering::Relaxed, Ordering::Relaxed);
+        if restore_max_depth {
+            let lim = LIMIT.load(Ordering::Relaxed);
+            let _ = MAX_DEPTH.compare_exchange(0, lim, Ordering::Relaxed, Ordering::Relaxed);
+        }
         let saved_cpu = ctx.cpu.clone();
         #[cfg(feature = "x64")]
         let saved_cpu64 = ctx.cpu64.clone();

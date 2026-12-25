@@ -29,6 +29,7 @@ pub const HOOKED: bool = cfg!(feature = "vga_planar");
 pub const WINDOW: u32 = 0xa0000;
 pub const PLANE_SIZE: usize = 0x10000;
 
+/// Non-zero while VGA planar mode is active (exported for IR-compiled DOS loads/stores).
 #[unsafe(export_name = "tcir_vga_planar_active")]
 pub static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Byte reads and writes the planes took since `take_counts` (THESEUS_DOS_STATS: the cost).

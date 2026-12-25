@@ -41,6 +41,10 @@ macro_rules! ir_mode_check {
         $crate::ir_mode_check!($abi);
         $crate::ir_mode_check_dos!();
     };
+    // A real-mode DOS module's (includes inline VGA planar guards, so vga_planar is supported).
+    (real $abi:literal) => {
+        $crate::ir_mode_check!($abi);
+    };
     ($abi:literal) => {
         const _: () = assert!(
             $abi == $crate::exit_kind::ABI,
@@ -100,7 +104,7 @@ macro_rules! ir_mode_check {
              (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
         );
     };
-    ($(dos $(planar)?)? $($abi:literal)?) => {
+    ($(dos $(planar)?)? $(real)? $($abi:literal)?) => {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR) without TC_TSO, which \
              don't do what the runtime feature tso-atomic adds to memory accesses; translate with \
@@ -129,7 +133,7 @@ macro_rules! ir_mode_check {
              (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
         );
     };
-    ($(tso)? $(dos $(planar)?)? $($abi:literal)?) => {
+    ($(tso)? $(dos $(planar)?)? $(real)? $($abi:literal)?) => {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR) without TC_FOLD_LOW=1, \
              which don't fold guest addresses for the runtime feature guest-fold; translate with \
@@ -159,7 +163,7 @@ macro_rules! ir_mode_check {
              TC_TSO=on or translate without TC_IR."
         );
     };
-    ($(tso)? $(dos $(planar)?)? $($abi:literal)?) => {
+    ($(tso)? $(dos $(planar)?)? $(real)? $($abi:literal)?) => {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR) without TC_FOLD_LOW=1, \
              which don't fold guest addresses for the runtime feature guest-fold; translate with \
@@ -171,7 +175,7 @@ macro_rules! ir_mode_check {
 #[cfg(feature = "null_page_check")]
 #[macro_export]
 macro_rules! ir_mode_check {
-    ($(fold)? $(tso)? $(dos $(planar)?)? $($abi:literal)?) => {
+    ($(fold)? $(tso)? $(dos $(planar)?)? $(real)? $($abi:literal)?) => {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR), which don't do what the \
              runtime feature null_page_check adds to memory accesses; \

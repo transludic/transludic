@@ -258,6 +258,25 @@ impl Context {
         if self.cpu.regs.ecx != 0 { x } else { from }
     }
 
+    pub fn loope16(&mut self, from: Cont, x: Cont) -> Cont {
+        let cx = self.cpu.regs.get_cx().wrapping_sub(1);
+        self.cpu.regs.set_cx(cx);
+        if cx != 0 && self.cpu.flags.contains(Flags::ZF) {
+            x
+        } else {
+            from
+        }
+    }
+
+    pub fn loope32(&mut self, from: Cont, x: Cont) -> Cont {
+        self.cpu.regs.ecx = self.cpu.regs.ecx.wrapping_sub(1);
+        if self.cpu.regs.ecx != 0 && self.cpu.flags.contains(Flags::ZF) {
+            x
+        } else {
+            from
+        }
+    }
+
     pub fn loopne16(&mut self, from: Cont, x: Cont) -> Cont {
         let cx = self.cpu.regs.get_cx().wrapping_sub(1);
         self.cpu.regs.set_cx(cx);

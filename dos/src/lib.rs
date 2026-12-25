@@ -278,9 +278,161 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
         ctx.blocks,
     );
     guard::set_regs(&ctx.cpu.regs);
+    install_real_hooks();
+    if !exe.funcs.is_empty() {
+        runtime::interrupt::set_handler(flat::deliver_pending);
+        flat::hw::start_ticker();
+    }
     let exited = state().exited.clone();
     run_loop(ctx, exe.entry_point, true, |_ctx| {
         !exited.load(std::sync::atomic::Ordering::Relaxed)
+    });
+}
+
+/// Real-mode `RealHost` for `run_real_miss` (`#3095`) when a real-mode IR function takes an SMC
+/// guard miss or jumps into uncompiled 16-bit code.
+struct RealDosHost;
+
+impl runtime::interp_api::RealHost for RealDosHost {
+    fn poll(&mut self, ctx: &mut Context, _ip: u16) {
+        let if_on = ctx.cpu.flags.bits() & 0x200 != 0;
+        runtime::dos::set_if(if_on);
+        flat::deliver_pending(ctx);
+        let f = (ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit();
+        ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
+    }
+
+    fn halt(&mut self, ctx: &mut Context, _ip: u16) -> bool {
+        let if_on = ctx.cpu.flags.bits() & 0x200 != 0;
+        runtime::dos::set_if(if_on);
+        flat::idle::halt(ctx);
+        let f = (ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit();
+        ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
+        true
+    }
+
+    fn int(&mut self, ctx: &mut Context, n: u8) -> bool {
+        let v = ivt(&mut ctx.memory)[n as usize];
+        if !is_bios(v, n) && (v.seg, v.ofs) != (0, 0) {
+            return false;
+        }
+        let saved_if = runtime::dos::interrupts_enabled();
+        runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
+        let _ = service(ctx, n);
+        runtime::dos::set_if(saved_if);
+        true
+    }
+
+    fn host_code(
+        &mut self,
+        ctx: &mut Context,
+        cs: u16,
+        ip: u16,
+    ) -> Option<Result<(u16, u16), String>> {
+        if cs != 0xf000 {
+            return None;
+        }
+        let n = (0..=255u8).find(|&n| flat::bios_vector(n) == (cs, ip))?;
+        let saved_if = runtime::dos::interrupts_enabled();
+        runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
+        let _ = service(ctx, n);
+        runtime::dos::set_if(saved_if);
+        let ret_ip = ctx.pop16();
+        let ret_cs = ctx.pop16();
+        let popped = u32::from(ctx.pop16());
+        let f = if matches!(n, 0x08..=0x0f | 0x70..=0x77) {
+            (ctx.cpu.flags.bits() & !0xffff) | popped
+        } else {
+            (ctx.cpu.flags.bits() & !0x300) | (popped & 0x300)
+        };
+        ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
+        Some(Ok((ret_cs, ret_ip)))
+    }
+}
+
+/// Run the 16-bit real-mode interpreter from `cs:ip` on an SMC guard miss or uncompiled target
+/// until a compiled block or function head (or BIOS stub) is reached (`#3095`).
+pub fn run_real_smc_miss(ctx: &mut Context, cs: u16, ip: u16) -> u32 {
+    let f = (ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit();
+    ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
+    let mut host = RealDosHost;
+    let (new_cs, new_ip) = runtime::interp_api::run_real_miss(
+        ctx,
+        cs,
+        ip,
+        &|c, c_cs, c_ip| {
+            let a = segofs(c_cs, c_ip);
+            c.find_func(a).is_some() || c.find_block(a).is_some()
+        },
+        &mut host,
+        50_000_000,
+    )
+    .unwrap_or_else(|e| panic!("real-mode SMC miss failed at {cs:04x}:{ip:04x}: {e}"));
+    runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
+    ctx.cpu.regs.set_cs(new_cs);
+    segofs(new_cs, new_ip)
+}
+
+/// Real-mode IR `int n` hook: runs hooked IVT handlers directly via `push_ivt_frame`, or runs
+/// the BIOS/DOS `service` in place and returns `segofs(CS, next_ip)` (or
+/// `RETURN_FROM_X86_ADDR16` on exit/TSR).
+pub fn real_int(ctx: &mut Context, n: u8, next_ip: u16) -> u32 {
+    let v = ivt(&mut ctx.memory)[n as usize];
+    if !is_bios(v, n) {
+        return runtime::tcir_real::push_ivt_frame(ctx, v.seg, v.ofs, next_ip);
+    }
+    if service(ctx, n).is_some() {
+        return runtime::RETURN_FROM_X86_ADDR16.abs();
+    }
+    segofs(ctx.cpu.regs.cs, next_ip)
+}
+
+/// Real-mode IR `#DE` (`INT 0`) hook (`#3157`): if IVT[0] is hooked by the program (neither
+/// `0000:0000` nor BIOS `F000:FE00`), deliver `INT 0` with `faulting_ip` on the stack and
+/// unchanged registers; otherwise delegate to `runtime::default_divide_error`.
+pub fn real_divide_error(
+    ctx: &mut Context,
+    faulting_ip: u16,
+    next_ip: u16,
+    zero: bool,
+) -> Option<u32> {
+    let v = ivt(&mut ctx.memory)[0];
+    if !is_bios(v, 0) && (v.seg, v.ofs) != (0, 0) {
+        return Some(runtime::tcir_real::push_ivt_frame(
+            ctx,
+            v.seg,
+            v.ofs,
+            faulting_ip,
+        ));
+    }
+    let cs = ctx.cpu.regs.cs;
+    runtime::default_divide_error(ctx, segofs(cs, faulting_ip), segofs(cs, next_ip), zero)
+}
+
+/// Real-mode IR `hlt` hook: wait for the next hardware interrupt when IF is enabled.
+pub fn real_hlt(ctx: &mut Context, _next_ip: u16) -> bool {
+    flat::idle::halt(ctx);
+    true
+}
+
+/// Install the `dos` crate's hooks for real-mode IR (`tcir_real`) and real-mode interpreter
+/// port I/O (`runtime::dos`).
+pub fn install_real_hooks() {
+    runtime::dos::set_hooks(runtime::dos::Hooks {
+        int: |ctx, n, _| {
+            let _ = service(ctx, n);
+        },
+        port_in: flat::hw::port_in,
+        port_out: flat::hw::port_out,
+        descriptor: |_| None,
+    });
+    runtime::tcir_real::set_hooks(runtime::tcir_real::RealHooks {
+        int: real_int,
+        port_in: flat::hw::port_in,
+        port_out: flat::hw::port_out,
+        divide_error: real_divide_error,
+        smc_miss: run_real_smc_miss,
+        hlt: real_hlt,
     });
 }
 
@@ -300,6 +452,7 @@ pub fn run_loop(
             // the host's input, frames and audio.
             flat::deliver_pending(ctx);
         }
+        ctx.cont_pc = f.1;
         f = f.0(ctx);
         i += 1;
     }
@@ -658,5 +811,93 @@ mod panic_report_tests {
             "{\"kind\":\"panic\",\"msg\":\"mouse \\\"x\\\"\\n\\\\3\\u0001\",\"at\":\"dos/src/flat/hw.rs:12:5\"}"
         );
         assert_eq!(json_str("abcdef", 3), "\"abc\"");
+    }
+}
+
+#[cfg(test)]
+mod real_ir_tests {
+    use super::*;
+
+    fn test_real_ctx(funcs: CodeMap<runtime::FuncFn>) -> Context {
+        let mut memory = Memory::leak_new(REAL_MEMORY);
+        memory.null_page = false;
+        flat::setup_bios(&mut memory);
+        let mut ctx = Context::new(CPU::default(), 0, 1, memory, BIOS, funcs);
+        ctx.cpu.real_mode = true;
+        ctx.cpu.regs.ss = 0x5000;
+        ctx.cpu.regs.esp = 0x0200;
+        ctx.cpu.regs.cs = 0x1000;
+        ctx
+    }
+
+    #[test]
+    fn run_real_smc_miss_hands_back_to_compiled_func() {
+        flat::svc_tests::run(|| {
+            fn dummy(_: &mut Context, pc: u32) -> u32 {
+                pc
+            }
+            let funcs = CodeMap::made(&[(0x10000, dummy as runtime::FuncFn), (0x10006, dummy)]);
+            let mut ctx = test_real_ctx(funcs);
+            // 1000:0000: mov ax, 0x4321; add ax, 0x0007; (1000:0006) mov bx, 0x7777
+            let code = [0xb8, 0x21, 0x43, 0x05, 0x07, 0x00, 0xbb, 0x77, 0x77];
+            ctx.memory[0x10000..][..code.len()].copy_from_slice(&code);
+            ctx.cpu.regs.ebx = 0x2222;
+            runtime::dos::set_if(true);
+            let next = run_real_smc_miss(&mut ctx, 0x1000, 0x0000);
+            assert_eq!(next, segofs(0x1000, 0x0006));
+            assert_eq!(ctx.cpu.regs.get_ax(), 0x4328);
+            assert_eq!(ctx.cpu.regs.get_bx(), 0x2222);
+            assert!(runtime::dos::interrupts_enabled());
+        });
+    }
+
+    #[test]
+    fn real_divide_error_delivers_hooked_int0_and_truncates_unhooked() {
+        flat::svc_tests::run(|| {
+            let mut ctx = test_real_ctx(CodeMap::EMPTY);
+            // Unhooked BIOS IVT[0] (F000:FE00): overflow returns None (truncates).
+            assert_eq!(real_divide_error(&mut ctx, 0x0010, 0x0012, false), None);
+
+            // Hook IVT[0] -> 2000:0050.
+            ivt(&mut ctx.memory)[0] = SegOfs::new(0x2000, 0x0050);
+            ctx.cpu.regs.cs = 0x1234;
+            ctx.cpu.flags = runtime::Flags::DF | runtime::Flags::ZF;
+            runtime::dos::set_if(true);
+            let sp_before = ctx.cpu.regs.get_sp();
+            let target = real_divide_error(&mut ctx, 0x0040, 0x0042, true);
+            assert_eq!(target, Some(segofs(0x2000, 0x0050)));
+            assert_eq!(ctx.cpu.regs.cs, 0x2000);
+            assert!(!runtime::dos::interrupts_enabled(), "INT 0 clears IF");
+            assert_eq!(ctx.cpu.regs.get_sp(), sp_before.wrapping_sub(6));
+            assert_eq!(ctx.pop16(), 0x0040, "faulting IP pushed");
+            assert_eq!(ctx.pop16(), 0x1234, "caller CS pushed");
+            let saved_flags = ctx.pop16();
+            assert_ne!(saved_flags & 0x0400, 0, "DF saved");
+            assert_ne!(saved_flags & 0x0200, 0, "IF saved");
+            assert_ne!(saved_flags & 0x0040, 0, "ZF saved");
+        });
+    }
+
+    #[test]
+    fn real_int_dispatches_hooked_and_bios() {
+        flat::svc_tests::run(|| {
+            let mut ctx = test_real_ctx(CodeMap::EMPTY);
+            // Unhooked INT 12h: BIOS conventional memory size (640 KB).
+            ctx.cpu.regs.cs = 0x1000;
+            let next = real_int(&mut ctx, 0x12, 0x0020);
+            assert_eq!(next, segofs(0x1000, 0x0020));
+            assert_eq!(ctx.cpu.regs.get_ax(), 640);
+
+            // Hooked INT 66h -> 3000:0080.
+            ivt(&mut ctx.memory)[0x66] = SegOfs::new(0x3000, 0x0080);
+            runtime::dos::set_if(true);
+            let next = real_int(&mut ctx, 0x66, 0x0022);
+            assert_eq!(next, segofs(0x3000, 0x0080));
+            assert_eq!(ctx.cpu.regs.cs, 0x3000);
+            assert!(!runtime::dos::interrupts_enabled());
+            assert_eq!(ctx.pop16(), 0x0022);
+            assert_eq!(ctx.pop16(), 0x1000);
+            let _ = ctx.pop16();
+        });
     }
 }

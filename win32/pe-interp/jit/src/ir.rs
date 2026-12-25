@@ -894,6 +894,10 @@ pub struct Region {
     /// `popfd`, `iret`, `iretd`). Used by flat-DOS lowering (H72) so only functions that change
     /// `DF` force `writes_direction` on calls and exits.
     pub writes_df: bool,
+    /// A real-mode 16-bit DOS function (front_real.rs): 16-bit segmented addressing, 16-bit
+    /// `SS:SP` stack, full flag + DF preservation, VGA planar memory guards, and real-mode
+    /// interrupts/divide errors.
+    pub real: bool,
 }
 
 /// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,

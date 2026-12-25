@@ -73,22 +73,46 @@ pub fn run_real(
     let was_real = ctx.cpu.real_mode;
     ctx.cpu.real_mode = true;
     ctx.cpu.regs.cs = cs;
-    let r = run(ctx, ip, stop, host, budget);
+    let r = run_until(ctx, ip, false, &|_, c, i| (c, i) == stop, host, budget).map(|(n, _)| n);
     ctx.cpu.real_mode = was_real;
     r
 }
 
-fn run(
+/// Run rewritten or uncached real-mode code from `cs:ip` in the 16-bit interpreter until `head`
+/// reports that `(CS, IP)` is a compiled block head where compiled code may resume (after
+/// executing at least one instruction at `cs:ip`), at most `budget` instructions. Returns the
+/// resumed `(CS, IP)` with `ctx.cpu.regs.cs` set to it.
+pub fn run_real_miss(
     ctx: &mut Context,
-    mut ip: u16,
-    stop: (u16, u16),
+    cs: u16,
+    ip: u16,
+    head: &dyn Fn(&Context, u16, u16) -> bool,
     host: &mut dyn RealHost,
     budget: u64,
-) -> Result<u64, String> {
+) -> Result<(u16, u16), String> {
+    let was_real = ctx.cpu.real_mode;
+    ctx.cpu.real_mode = true;
+    ctx.cpu.regs.cs = cs;
+    let r = run_until(ctx, ip, true, head, host, budget).map(|(_, at)| at);
+    ctx.cpu.real_mode = was_real;
+    r
+}
+
+fn run_until(
+    ctx: &mut Context,
+    mut ip: u16,
+    step_first: bool,
+    stop: &dyn Fn(&Context, u16, u16) -> bool,
+    host: &mut dyn RealHost,
+    budget: u64,
+) -> Result<(u64, (u16, u16)), String> {
     let mut n = 0u64;
     // Consecutive `add [bx+si],al` (00 00): zeroed memory run as code, never a real loop.
     let mut zeros = 0u32;
-    while (ctx.cpu.regs.cs, ip) != stop {
+    loop {
+        if (!step_first || n > 0) && stop(ctx, ctx.cpu.regs.cs, ip) {
+            return Ok((n, (ctx.cpu.regs.cs, ip)));
+        }
         if n >= budget {
             return Err(format!(
                 "real mode: no return after {n} instructions (at {:04x}:{ip:04x})",
@@ -130,7 +154,6 @@ fn run(
             None => next,
         };
     }
-    Ok(n)
 }
 
 fn err(ctx: &Context, i: &Instruction, why: &str) -> String {
@@ -488,6 +511,86 @@ fn step(
             ctx.cpu.flags = Flags::from_bits_retain(f);
             None
         }
+
+        // ---- Divide errors (#DE -> INT 0 in real mode; Intel SDM vol. 3A 6.15: fault with
+        // saved CS:IP pointing to the faulting instruction and registers unchanged).
+        Div | Idiv => {
+            let signed = i.mnemonic() == Idiv;
+            let size = opsize(i);
+            let y = isa::get_any(ctx, i, 0);
+            let r = &ctx.cpu.regs;
+            let res = match (size, signed) {
+                (1, false) => {
+                    crate::ops::div8(r.get_ax(), y as u8).map(|(q, m)| (q as u32, m as u32))
+                }
+                (2, false) => {
+                    crate::ops::div16(r.get_dx_ax(), y as u16).map(|(q, m)| (q as u32, m as u32))
+                }
+                (_, false) => crate::ops::div32(r.get_edx_eax(), y),
+                (1, true) => crate::ops::idiv8(r.get_ax() as i16, y as i8)
+                    .map(|(q, m)| (q as u8 as u32, m as u8 as u32)),
+                (2, true) => crate::ops::idiv16(r.get_dx_ax() as i32, y as i16)
+                    .map(|(q, m)| (q as u16 as u32, m as u16 as u32)),
+                (_, true) => crate::ops::idiv32(r.get_edx_eax() as i64, y as i32)
+                    .map(|(q, m)| (q as u32, m as u32)),
+            };
+            match res {
+                Some((q, m)) => {
+                    crate::fault::set_quotient(&mut ctx.cpu.regs, size, q, m);
+                    None
+                }
+                None => {
+                    let v_ofs = ctx.memory.read::<u16>(0);
+                    let v_seg = ctx.memory.read::<u16>(2);
+                    let hooked = (v_seg, v_ofs) != (0, 0) && (v_seg, v_ofs) != (0xf000, 0xfe00);
+                    if hooked {
+                        if host.int(ctx, 0) {
+                            None
+                        } else {
+                            Some(interrupt(ctx, 0, i.ip() as u16))
+                        }
+                    } else {
+                        let cs = ctx.cpu.regs.cs;
+                        let at = segofs(cs, i.ip() as u16);
+                        let nxt = segofs(cs, next);
+                        let _ = crate::fault::default_divide_error(ctx, at, nxt, y == 0);
+                        let r = &ctx.cpu.regs;
+                        let x = (r.get_ax(), r.get_dx_ax(), r.get_edx_eax());
+                        let (q, m) = crate::fault::divide_truncated(size, signed, x, y);
+                        crate::fault::set_quotient(&mut ctx.cpu.regs, size, q, m);
+                        None
+                    }
+                }
+            }
+        }
+        Aam => match crate::aam(ctx.cpu.regs.eax, i.immediate8(), ctx.cpu.flags.bits()) {
+            Some((eax, flags)) => {
+                ctx.cpu.regs.eax = eax;
+                ctx.cpu.flags = Flags::from_bits_retain(flags);
+                None
+            }
+            None => {
+                let v_ofs = ctx.memory.read::<u16>(0);
+                let v_seg = ctx.memory.read::<u16>(2);
+                let hooked = (v_seg, v_ofs) != (0, 0) && (v_seg, v_ofs) != (0xf000, 0xfe00);
+                if hooked {
+                    if host.int(ctx, 0) {
+                        None
+                    } else {
+                        Some(interrupt(ctx, 0, i.ip() as u16))
+                    }
+                } else {
+                    let cs = ctx.cpu.regs.cs;
+                    let _ = crate::fault::default_divide_error(
+                        ctx,
+                        segofs(cs, i.ip() as u16),
+                        segofs(cs, next),
+                        true,
+                    );
+                    None
+                }
+            }
+        },
 
         // ---- Strings: CX counts and SI/DI wrap at 64K (16-bit address size); interp_isa's
         // single-step forms address through ctx.addr (segment * 16 in real mode).
