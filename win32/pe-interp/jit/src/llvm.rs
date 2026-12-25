@@ -1994,6 +1994,7 @@ impl Lx<'_> {
                     for k in 0..8usize {
                         if hi_only & (1 << k) != 0
                             && let Some(prev) = lo16_overwrite(ops, e.args[k])
+                            && !self.fold.skip.contains(&(prev as usize))
                         {
                             args[k] = self.val(prev);
                         }
