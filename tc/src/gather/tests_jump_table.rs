@@ -938,3 +938,208 @@ fn h103_jump_table_target_clears_edge_bound() {
         "64-bit jump table target must clear normal branch's bound so all 4 cases are found"
     );
 }
+
+/// H119: when an intermediate block sits between a later unbounded path and the dispatch
+/// block (`1010: and ecx, 3; jmp 1020`, `1020: test edx, edx; je 1030` -> fallthrough
+/// `1024: jmp [ecx*4+T]`, later `1018: mov ecx, [mem]; jmp 1020`), `1020` does not set a bound
+/// itself so `1024` must NOT be cut to 4 entries or marked complete.
+#[test]
+fn h119_indirect_pred_cannot_verify_cross_block_bound() {
+    let cases8: [u32; 8] = [
+        0x1040, 0x1048, 0x1050, 0x1058, 0x1060, 0x1068, 0x1070, 0x1078,
+    ];
+    let mut table8 = Vec::new();
+    for t in cases8 {
+        table8.extend(t.to_le_bytes());
+    }
+    let case_body: &[u8] = &[0x40, 0xc3]; // inc eax; ret
+
+    // 1000: test eax, eax; jz 0x1010; jmp 0x1018   (85 c0 74 0c eb 12)
+    // 1010: and ecx, 3; jmp 0x1020                 (83 e1 03 eb 0b)  [decoded first -> 1020 -> 1024]
+    // 1018: mov ecx, [0x5000]; jmp 0x1020          (8b 0d 00 50 00 00 eb 00) [decoded later!]
+    // 1020: test edx, edx; je 0x1030               (85 d2 74 0c)     [falls through to 1024]
+    // 1024: jmp [ecx*4 + 0x1100]                   (ff 24 8d 00 11 00 00)
+    // 1030: ret                                    (c3)
+    let mut chunks: Vec<(u32, &[u8])> = vec![
+        (0x1000, &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x12]),
+        (0x1010, &[0x83, 0xe1, 0x03, 0xeb, 0x0b]),
+        (0x1018, &[0x8b, 0x0d, 0x00, 0x50, 0, 0, 0xeb, 0x00]),
+        (
+            0x1020,
+            &[0x85, 0xd2, 0x74, 0x0c, 0xff, 0x24, 0x8d, 0x00, 0x11, 0, 0],
+        ),
+        (0x1030, &[0xc3]),
+        (0x1100, &table8),
+    ];
+    for c in cases8 {
+        chunks.push((c, case_body));
+    }
+    let (state, _) = discover(module(0x1000..0x3000, &chunks), &[0x1000], &[]);
+    for c in cases8 {
+        assert!(
+            state.blocks.contains_key(&c),
+            "H119: case {c:#x} must be discovered"
+        );
+        assert!(
+            state.taken.contains(&c),
+            "H119: incomplete table case {c:#x} must remain taken"
+        );
+    }
+    assert!(
+        !state.jump_targets.contains_key(&0x1024),
+        "H119: dispatch behind intermediate block 0x1020 must not be cut to 4 or marked complete: {:?}",
+        state.jump_targets.get(&0x1024)
+    );
+}
+
+/// H120: a later jump into the middle of a block (`A: inc eax; X: inc ebx; jmp [ecx*4+T]`,
+/// where `A` was initially decoded with cross-block bound 4 and later code jumps to `X`
+/// unbounded) splits `A` at `X`, replaces `A`'s stale cross-block record, and does not cut the
+/// table to 4 entries. Also covers splitting a same-block-bounded block (`A: and ecx, 3; X: jmp`).
+#[test]
+fn h120_split_block_clears_stale_cross_block_bound() {
+    let cases8: [u32; 8] = [
+        0x1040, 0x1048, 0x1050, 0x1058, 0x1060, 0x1068, 0x1070, 0x1078,
+    ];
+    let mut table8 = Vec::new();
+    for t in cases8 {
+        table8.extend(t.to_le_bytes());
+    }
+    let case_body: &[u8] = &[0x40, 0xc3];
+
+    // 1. Cross-block bound on A=0x1020 (`inc eax; X=0x1021: inc ebx; 0x1022: jmp [ecx*4+0x1100]`),
+    //    later jump from 0x1018 enters X=0x1021 unbounded.
+    //    1000: test eax, eax; jz 0x1010; jmp 0x1018
+    //    1010: and ecx, 3; jmp 0x1020
+    //    1018: mov ecx, [0x5000]; jmp 0x1021   (8b 0d 00 50 00 00 eb 01)
+    let mut chunks: Vec<(u32, &[u8])> = vec![
+        (0x1000, &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x12]),
+        (0x1010, &[0x83, 0xe1, 0x03, 0xeb, 0x0b]),
+        (0x1018, &[0x8b, 0x0d, 0x00, 0x50, 0, 0, 0xeb, 0x01]),
+        (0x1020, &[0x40, 0x43, 0xff, 0x24, 0x8d, 0x00, 0x11, 0, 0]),
+        (0x1100, &table8),
+    ];
+    for c in cases8 {
+        chunks.push((c, case_body));
+    }
+    let (state, _) = discover(module(0x1000..0x3000, &chunks), &[0x1000], &[]);
+    for c in cases8 {
+        assert!(
+            state.blocks.contains_key(&c),
+            "H120 (cross-block split): case {c:#x} must be discovered"
+        );
+    }
+    assert_eq!(
+        state.jump_targets.get(&0x1022).map(Vec::as_slice),
+        Some(&cases8[..]),
+        "H120: split block X must not retain stale 4-entry bound from A"
+    );
+
+    // 2. Same-block bound on A=0x1020 (`and ecx, 3; X=0x1023: jmp [ecx*4+0x1100]`), later jump
+    //    from 0x1018 enters X=0x1023 unbounded. X must re-scan unbounded and discover all 8 cases.
+    //    1010: jmp 0x1020                       (eb 0e)
+    //    1018: mov ecx, [0x5000]; jmp 0x1023    (8b 0d 00 50 00 00 eb 03)
+    //    1020: and ecx, 3; jmp [ecx*4+0x1100]   (83 e1 03 ff 24 8d 00 11 00 00)
+    let mut chunks2: Vec<(u32, &[u8])> = vec![
+        (0x1000, &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x12]),
+        (0x1010, &[0xeb, 0x0e]),
+        (0x1018, &[0x8b, 0x0d, 0x00, 0x50, 0, 0, 0xeb, 0x03]),
+        (
+            0x1020,
+            &[0x83, 0xe1, 0x03, 0xff, 0x24, 0x8d, 0x00, 0x11, 0, 0],
+        ),
+        (0x1100, &table8),
+    ];
+    for c in cases8 {
+        chunks2.push((c, case_body));
+    }
+    let (state2, _) = discover(module(0x1000..0x3000, &chunks2), &[0x1000], &[]);
+    assert_eq!(
+        state2.jump_targets.get(&0x1023).map(Vec::as_slice),
+        Some(&cases8[..]),
+        "H120: split same-block dispatch X must re-scan unbounded and discover all 8 cases"
+    );
+}
+
+/// H123: an unbounded scan that stops early at a non-code hole (e.g. unused slot 0) must
+/// remember only the slots actually read, so a later switch on the same table with a known
+/// length (`and eax, 7`) rescans and discovers the cases behind the hole (32-bit and 64-bit).
+#[test]
+fn h123_unbounded_stop_at_hole_does_not_block_later_known_len_scan() {
+    let cases7: [u32; 7] = [0x1048, 0x1050, 0x1058, 0x1060, 0x1068, 0x1070, 0x1078];
+    let mut table8 = Vec::new();
+    table8.extend(0u32.to_le_bytes()); // slot 0 unused (non-code)
+    for t in cases7 {
+        table8.extend(t.to_le_bytes());
+    }
+    let case_body: &[u8] = &[0x40, 0xc3];
+
+    // 32-bit: 0x1010 scans unbounded first (stops at slot 0, slots_read = 0); 0x1020 has
+    // same-block `and eax, 7` (known_len = 8 > 0) and must rescan slots 0..8.
+    let mut chunks: Vec<(u32, &[u8])> = vec![
+        (0x1000, &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x1a]), // test eax,eax; jz 1010; jmp 1020
+        (0x1010, &[0xff, 0x24, 0x8d, 0x00, 0x11, 0, 0]), // jmp [ecx*4 + 0x1100] (unbounded)
+        (
+            0x1020,
+            &[0x83, 0xe0, 0x07, 0xff, 0x24, 0x85, 0x00, 0x11, 0, 0],
+        ), // and eax, 7; jmp [eax*4 + 0x1100]
+        (0x1100, &table8),
+    ];
+    for c in cases7 {
+        chunks.push((c, case_body));
+    }
+    let (state, _) = discover(module(0x1000..0x3000, &chunks), &[0x1000], &[]);
+    assert_eq!(
+        state.jump_targets.get(&0x1023).map(Vec::as_slice),
+        Some(&cases7[..]),
+        "H123 (32-bit): known_len scan must rescan past slot-0 hole after unbounded scan stopped at 0"
+    );
+
+    // 64-bit: same scenario with `scan_rel_jump_table`: slot 0 is 0 (points to table 0x1100,
+    // which fails `is_case` because it starts with 00 00 00 00), slots 1..3 are valid cases.
+    let cases3: [u32; 3] = [0x1060, 0x1068, 0x1070];
+    let mut table4_64 = Vec::new();
+    table4_64.extend(0u32.to_le_bytes()); // slot 0 -> 0x1100 (zeros, non-code)
+    for t in cases3 {
+        table4_64.extend(t.wrapping_sub(0x1100).to_le_bytes());
+    }
+    let mut chunks64: Vec<(u32, &[u8])> = vec![
+        (0x1000, &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x1a]), // jz 0x1010; jmp 0x1020
+        // 0x1010: unbounded x64 switch on 0x1100
+        (
+            0x1010,
+            &[
+                0x48, 0x8d, 0x05, 0xe9, 0x00, 0x00, 0x00, // lea rax, [0x1100]
+                0x48, 0x63, 0x14, 0x88, // movsxd rdx, [rax + rcx*4]
+                0x48, 0x01, 0xc2, // add rdx, rax
+                0xff, 0xe2, // jmp rdx (0x101e)
+            ],
+        ),
+        // 0x1020: bounded x64 switch (`and ecx, 3`) on 0x1100
+        (
+            0x1020,
+            &[
+                0x83, 0xe1, 0x03, // and ecx, 3
+                0x48, 0x8d, 0x05, 0xd6, 0x00, 0x00, 0x00, // lea rax, [0x1100] (0x102a + 0xd6)
+                0x48, 0x63, 0x14, 0x88, // movsxd rdx, [rax + rcx*4]
+                0x48, 0x01, 0xc2, // add rdx, rax
+                0xff, 0xe2, // jmp rdx (0x1031)
+            ],
+        ),
+        (0x1100, &table4_64),
+    ];
+    for c in cases3 {
+        chunks64.push((c, &[0xff, 0xc0, 0xc3]));
+    }
+    let mut state64 = module(0x1000..0x3000, &chunks64);
+    let crate::Module::Windows(m) = &mut state64.module else {
+        unreachable!()
+    };
+    m.bits = 64;
+    let (state64, _) = discover(state64, &[0x1000], &[]);
+    assert_eq!(
+        state64.jump_targets.get(&0x1031).map(Vec::as_slice),
+        Some(&cases3[..]),
+        "H123 (64-bit): known_len rel-table scan must rescan past slot-0 hole"
+    );
+}
