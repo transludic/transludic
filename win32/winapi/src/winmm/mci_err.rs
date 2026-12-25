@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! mciGetErrorStringA and mciGetErrorStringW: the MCIERR texts of winmm's string table
-//! (errtext_wine.rs), copied as LoadString copies a resource string.
+//! (mci_texts.rs), copied as LoadString copies a resource string.
 // provenance-default: wine-informed dlls/winmm/mci.c mciGetErrorStringA, mciGetErrorStringW
 
 use runtime::Context;
@@ -20,7 +20,7 @@ pub fn mciGetErrorStringA(ctx: &mut Context, dwError: u32, lpstrBuffer: u32, uLe
     if lpstrBuffer == 0 || uLength == 0 {
         return false;
     }
-    let Some(text) = super::errtext_wine::mci_text(dwError) else {
+    let Some(text) = super::mci_texts::text(dwError) else {
         return false;
     };
     let mut bytes: Vec<u8> = text.bytes().take(kept(uLength)).collect();
@@ -40,7 +40,7 @@ pub fn mciGetErrorStringW(ctx: &mut Context, wError: u32, lpstrBuffer: u32, uLen
     if lpstrBuffer == 0 || uLength == 0 {
         return false;
     }
-    let Some(text) = super::errtext_wine::mci_text(wError) else {
+    let Some(text) = super::mci_texts::text(wError) else {
         return false;
     };
     let units: Vec<u16> = text.encode_utf16().take(kept(uLength)).collect();

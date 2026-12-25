@@ -203,7 +203,7 @@ as Wine carries them in dlls/glu32/project.c and dlls/glu32/quad.c: SGI Free Sof
 License B, version 2.0 (LICENSES/SGI-B-2.0.txt; http://oss.sgi.com/projects/FreeB/).
   win32/winapi_d3dx9/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (inverse),
   win32/winapi/src/glu32.rs (perspective_matrix, normalize3, cross3, look_at_rotation,
-  gluPerspective, gluLookAt, gluSphere)
+  gluPerspective, gluLookAt, gluUnProject, gluSphere, gluErrorString: libutil/error.c)
     Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
 
 OpenGL prototypes and enum values in win32/winapi/src/opengl32/compat.rs and

@@ -34,6 +34,10 @@ pub fn ImageList_Destroy(_ctx: &mut Context, himl: u32) -> bool {
 mod tests_imagelist_propsheet;
 
 #[cfg(test)]
+#[path = "comctl32/tests_imagelist_extra.rs"]
+mod tests_imagelist_extra;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

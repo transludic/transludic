@@ -39,6 +39,7 @@ mod mmio_wine;
 pub use mmio_wine::*;
 mod mci_err;
 pub use mci_err::*;
+mod mci_texts;
 mod nodev;
 pub use nodev::*;
 
@@ -53,6 +54,10 @@ mod tests_playsound_async;
 #[cfg(test)]
 #[path = "tests_mcistring.rs"]
 mod tests_mcistring;
+
+#[cfg(test)]
+#[path = "tests_mci_texts.rs"]
+mod tests_mci_texts;
 
 #[cfg(test)]
 #[path = "tests_mci_sysinfo.rs"]
