@@ -211,11 +211,14 @@ fn three_relocated_dwords_in_a_row_are_a_table() {
     const NONE: [std::ops::Range<u32>; 0] = [];
     assert_eq!(runs(&[]), NONE);
     assert_eq!(runs(&[0x1100, 0x1104]), NONE);
-    assert_eq!(runs(&[0x1100, 0x1104, 0x1108]), [0x1100..0x110c]);
+    assert_eq!(
+        runs(&[0x1100, 0x1104, 0x1108]),
+        std::slice::from_ref(&(0x1100..0x110c))
+    );
     assert_eq!(runs(&[0x1100, 0x1104, 0x1109, 0x110d]), NONE);
     assert_eq!(
         runs(&[0x1100, 0x1105, 0x1109, 0x110d]),
-        [0x1105..0x1111],
+        std::slice::from_ref(&(0x1105..0x1111)),
         "the first is an operand of its own"
     );
     assert_eq!(
@@ -228,7 +231,10 @@ fn three_relocated_dwords_in_a_row_are_a_table() {
     assert_eq!(runs(&[0x2000, 0x2004, 0x2008]), NONE);
     assert_eq!(runs(&[0x0ffc, 0x1000, 0x1004]), NONE);
     assert_eq!(runs(&[0x1ff6, 0x1ffa, 0x1ffe]), NONE);
-    assert_eq!(runs(&[0x1ff4, 0x1ff8, 0x1ffc]), [0x1ff4..0x2000]);
+    assert_eq!(
+        runs(&[0x1ff4, 0x1ff8, 0x1ffc]),
+        std::slice::from_ref(&(0x1ff4..0x2000))
+    );
 }
 
 /// The loaded image's tables: the switch's three entries, and the jmp's displacement with the

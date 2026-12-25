@@ -12,14 +12,23 @@ static VTABLE_INIT: Mutex<()> = Mutex::new(());
 
 /// Read a COM `static mut VTABLE: u32` atomically without forming a reference across threads.
 #[inline]
-pub fn load_vtable(vtable: *const u32) -> u32 {
+pub(crate) fn load_vtable(vtable: *const u32) -> u32 {
     // SAFETY: `vtable` points to a 4-byte-aligned static `u32` written at startup or under
     // `VTABLE_INIT` via `AtomicU32::from_ptr`.
     unsafe { AtomicU32::from_ptr(vtable.cast_mut()).load(Ordering::Acquire) }
 }
 
 /// Initialize a COM `static mut VTABLE: u32` once (under `VTABLE_INIT`, rank 38) and return it.
-pub fn ensure_vtable_ptr(ctx: &mut Context, dll: &str, vtable: *mut u32, methods: &[&str]) -> u32 {
+///
+/// # Safety
+/// `vtable` must point to a valid, 4-byte-aligned static `u32` (only written at startup or via
+/// `AtomicU32::from_ptr` under `VTABLE_INIT`).
+pub(crate) unsafe fn ensure_vtable_ptr(
+    ctx: &mut Context,
+    dll: &str,
+    vtable: *mut u32,
+    methods: &[&str],
+) -> u32 {
     let vt = load_vtable(vtable);
     if vt != 0 {
         return vt;
@@ -46,7 +55,11 @@ pub fn ensure_vtable_ptr(ctx: &mut Context, dll: &str, vtable: *mut u32, methods
 }
 
 /// Like `ensure_vtable_ptr`, writing `0` for any missing export (matching `dsdmo::vtable`).
-pub fn ensure_vtable_ptr_optional(
+///
+/// # Safety
+/// `vtable` must point to a valid, 4-byte-aligned static `u32` (only written at startup or via
+/// `AtomicU32::from_ptr` under `VTABLE_INIT`).
+pub(crate) unsafe fn ensure_vtable_ptr_optional(
     ctx: &mut Context,
     dll: &str,
     vtable: *mut u32,
@@ -76,15 +89,21 @@ pub fn ensure_vtable_ptr_optional(
 }
 
 /// Thread-safe `new_object` for `#[dllexport(nolock)]` COM subsystems: never forms `&mut VTABLE`.
-pub fn new_object_ptr(ctx: &mut Context, dll: &str, vtable: *mut u32, methods: &[&str]) -> u32 {
-    let vt = ensure_vtable_ptr(ctx, dll, vtable, methods);
+pub(crate) fn new_object_ptr(
+    ctx: &mut Context,
+    dll: &str,
+    vtable: *mut u32,
+    methods: &[&str],
+) -> u32 {
+    // SAFETY: callers pass `&raw mut VTABLE` for a static `u32` COM vtable slot.
+    let vt = unsafe { ensure_vtable_ptr(ctx, dll, vtable, methods) };
     let addr = crate::hooks::process_heap_alloc(&mut ctx.memory, 4);
     ctx.memory.write(addr, vt);
     addr
 }
 
 /// Thread-safe `try_new_object` for `#[dllexport(nolock)]` COM subsystems.
-pub fn try_new_object_ptr(
+pub(crate) fn try_new_object_ptr(
     ctx: &mut Context,
     dll: &str,
     vtable: *mut u32,

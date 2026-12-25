@@ -275,8 +275,11 @@ fn run(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 /// Shared Rust entry for register-form IR bodies (`IrBodies`): checks call depth, clears flags
 /// per the entry's rule (`IR_FLAGS_*`), invokes the shared LLVM adapter `tcir_enter(st, mem,
 /// entry, body)`, and handles non-RET exits. Replaces per-function `f_X` wrappers on x86-64.
+///
+/// # Safety
+/// `body` and `enter` must be a matching pair from a `CodeMap` built by `tc`.
 #[inline(never)]
-pub fn enter_body(
+pub(crate) unsafe fn enter_body(
     ctx: &mut Context,
     entry: u32,
     body: *const u8,
@@ -441,7 +444,7 @@ fn translated_exit_kinds() {
         ctx.cpu.flags = Flags::DF | Flags::CF;
         ctx.cpu.regs.eax = EXIT_RET;
         assert_eq!(
-            enter_body(&mut ctx, 0x1000, sentinel, mode, shared_body),
+            unsafe { enter_body(&mut ctx, 0x1000, sentinel, mode, shared_body) },
             PC
         );
         assert_eq!(ctx.cpu.flags, want_flags);
@@ -453,13 +456,15 @@ fn translated_exit_kinds() {
     ctx.cpu.flags = Flags::DF | Flags::CF;
     ctx.cpu.regs.ebx = 0;
     assert_eq!(
-        enter_body(
-            &mut ctx,
-            0x2000,
-            sentinel,
-            crate::codemap::IR_FLAGS_CLEAR,
-            shared_body
-        ),
+        unsafe {
+            enter_body(
+                &mut ctx,
+                0x2000,
+                sentinel,
+                crate::codemap::IR_FLAGS_CLEAR,
+                shared_body,
+            )
+        },
         0x2000
     );
     assert_eq!(ctx.cpu.flags, Flags::DF | Flags::CF);

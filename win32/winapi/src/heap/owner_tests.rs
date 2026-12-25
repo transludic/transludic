@@ -404,7 +404,6 @@ fn threads_cross_free_medium_bins_and_reject_strays() {
                 assert!(res.is_ok(), "{res:?}");
             }
             let remaining = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut mem = mem;
             for (p, size, byte) in remaining {
                 assert!(filled(&mem, p, size.min(64), byte));
                 assert!(heap.free_live(&mut mem, p));

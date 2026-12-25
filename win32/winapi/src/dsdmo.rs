@@ -436,11 +436,14 @@ fn new_obj(ctx: &mut Context, class: usize, from: Option<&Obj>) -> Result<[u32; 
         );
         return Err(crate::com::REGDB_E_CLASSNOTREG);
     }
-    let tables = [
-        crate::com::ensure_vtable_ptr_optional(ctx, DLL, vm, IMediaObject::EXPORTS),
-        crate::com::ensure_vtable_ptr_optional(ctx, DLL, vp, IMediaObjectInPlace::EXPORTS),
-        crate::com::ensure_vtable_ptr_optional(ctx, DLL, vf, fx_methods),
-    ];
+    // SAFETY: `vm`, `vp`, and `vf` are `&raw mut` pointers to static `u32` vtable slots.
+    let tables = unsafe {
+        [
+            crate::com::ensure_vtable_ptr_optional(ctx, DLL, vm, IMediaObject::EXPORTS),
+            crate::com::ensure_vtable_ptr_optional(ctx, DLL, vp, IMediaObjectInPlace::EXPORTS),
+            crate::com::ensure_vtable_ptr_optional(ctx, DLL, vf, fx_methods),
+        ]
+    };
     let Some(base) = crate::kernel32::lock()
         .process_heap
         .try_alloc(&mut ctx.memory, 12)
