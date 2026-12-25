@@ -208,3 +208,70 @@ fn concurrent_gl_state_stress() {
         },
     );
 }
+
+#[test]
+fn gl_gen_lists_share_group_no_overlap() {
+    in_own_process_with_env(
+        concat!(module_path!(), "::gl_gen_lists_share_group_no_overlap"),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let rc1 = super::contexts::create();
+            let rc2 = super::contexts::create();
+            assert_ne!(rc1, 0);
+            assert_ne!(rc2, 0);
+            assert!(super::contexts::share(rc1, rc2));
+
+            let barrier = Arc::new(Barrier::new(2));
+            let b2 = barrier.clone();
+            let mem2 = mem.unsafe_clone();
+            let t2 = std::thread::spawn(move || {
+                let mut ctx = context();
+                ctx.memory = mem2;
+                ctx.thread_id = 3;
+                ctx.cpu.regs.fs_base = 0x3000;
+                let sp = 0x38000u32;
+                assert!(super::contexts::make_current(rc2));
+                b2.wait();
+                let mut got = Vec::new();
+                for _ in 0..20 {
+                    let first = call_stdcall(&mut ctx, sp, super::glGenLists_stdcall, &[4]);
+                    assert_ne!(first, 0);
+                    got.extend(first..first + 4);
+                }
+                assert!(super::contexts::release());
+                got
+            });
+
+            let mut ctx1 = context();
+            ctx1.memory = mem.unsafe_clone();
+            ctx1.thread_id = 2;
+            ctx1.cpu.regs.fs_base = 0x2000;
+            let sp1 = 0x28000u32;
+            assert!(super::contexts::make_current(rc1));
+            barrier.wait();
+            let mut got1 = Vec::new();
+            for _ in 0..20 {
+                let first = call_stdcall(&mut ctx1, sp1, super::glGenLists_stdcall, &[4]);
+                assert_ne!(first, 0);
+                got1.extend(first..first + 4);
+            }
+            assert!(super::contexts::release());
+            let got2 = t2.join().unwrap();
+            assert!(super::contexts::delete(rc1));
+            assert!(super::contexts::delete(rc2));
+
+            let mut all = std::collections::HashSet::new();
+            for id in got1.into_iter().chain(got2) {
+                assert!(
+                    all.insert(id),
+                    "glGenLists in a share group handed out duplicate list id {id}"
+                );
+            }
+            assert_eq!(all.len(), 160);
+        },
+    );
+}

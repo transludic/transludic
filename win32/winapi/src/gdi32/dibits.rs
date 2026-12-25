@@ -422,17 +422,19 @@ pub fn GetDIBits(
     if lpvBits != 0 && matches!(h.compression, BI_JPEG | BI_PNG) {
         return 0;
     }
-    let bmp: Arc<Bitmap> = {
-        let state = super::lock();
+    let (bmp, pin): (Arc<Bitmap>, super::PixelPin) = {
+        let mut state = super::lock();
         if state.dcs.get(hdc).is_none() {
             drop(state);
             crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        match state.objects.get(hbm) {
+        let bmp = match state.objects.get(hbm) {
             Some(Object::Bitmap(b)) => b.clone(),
             _ => return 0,
-        }
+        };
+        let pin = state.pin_pixels(&[bmp.pixels]);
+        (bmp, pin)
     };
     let image_h = h.height.unsigned_abs();
     let bits = if cLines == 0 || start >= image_h {
@@ -611,6 +613,7 @@ pub fn GetDIBits(
         lpbmi.saturating_add(20),
         stride.saturating_mul(image_h),
     );
+    pin.release(ctx);
     ret
 }
 
