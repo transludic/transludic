@@ -96,7 +96,7 @@ impl WaitNotify {
                 UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
             };
             unsafe {
-                let _ = __ulock_wake(op, self.seq.as_ptr().cast::<c_void>(), 0);
+                while __ulock_wake(op, self.seq.as_ptr().cast::<c_void>(), 0) == -libc::EINTR {}
             }
         }
         #[cfg(target_family = "wasm")]
@@ -156,7 +156,7 @@ impl WaitNotify {
         }
         #[cfg(target_family = "wasm")]
         {
-            let ns = timeout_ms.map_or(10_000_000, |ms| u64::from(ms).saturating_mul(1_000_000));
+            let ns = timeout_ms.map_or(10_000_000i64, |ms| i64::from(ms).saturating_mul(1_000_000));
             host::word_wait(&self.seq, expected, ns);
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
