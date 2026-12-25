@@ -1373,6 +1373,17 @@ pub fn links_eh_frame(hint: &str) -> bool {
     )
 }
 
+/// Known `ebp - call_esp` offset established by an external EH prologue helper when its body is
+/// not present in the module (H45). Only `_EH_prolog` / `__EH_prolog` set `ebp = call_esp - 4`;
+/// `_EH_prolog3*` and `__SEH_prolog*` take stack arguments / allocate locals with different
+/// layouts and must not assume `-4`.
+pub fn eh_prolog_ebp_offset(hint: &str) -> Option<i32> {
+    match builtin_base_name(hint) {
+        "_EH_prolog" | "__EH_prolog" => Some(-4),
+        _ => None,
+    }
+}
+
 /// Known x87 stack effect of a builtin (msvcrt helper) call.
 fn builtin_fpu_effect(hint: &str) -> Option<i32> {
     let name = builtin_base_name(hint);
