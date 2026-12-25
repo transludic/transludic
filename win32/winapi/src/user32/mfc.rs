@@ -86,10 +86,16 @@ pub fn GrayStringA(
 /// A scroll bar's state: (hwnd, bar) -> (min, max, page, pos). Wine: dlls/win32u/scroll.c
 /// (SCROLLBAR_INFO), the defaults 0..100, page 0, pos 0.
 static SCROLL: std::sync::Mutex<Vec<((u32, i32), [i32; 4])>> = std::sync::Mutex::new(Vec::new());
+/// Per-bar EnableScrollBar arrow flags (`ESB_*`, 0..=3).
+static SCROLL_FLAGS: std::sync::Mutex<Vec<((u32, i32), u32)>> = std::sync::Mutex::new(Vec::new());
 
 /// A destroyed window's scroll bars go with it.
 pub(crate) fn forget_scroll_bars(hwnd: u32) {
     SCROLL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|((h, _), _)| *h != hwnd);
+    SCROLL_FLAGS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|((h, _), _)| *h != hwnd);
@@ -199,6 +205,113 @@ pub fn SetScrollRange(
         set_scroll(s, SIF_RANGE, nMinPos, nMaxPos, 0, 0)
     });
     true
+}
+
+/// Wine: dlls/user32/scroll.c GetScrollRange: reads [min, max] for `nBar` (0..0 if the window
+/// has no scroll info for that bar; FALSE + ERROR_INVALID_WINDOW_HANDLE for an invalid window).
+#[win32_derive::dllexport]
+pub fn GetScrollRange(
+    ctx: &mut Context,
+    hWnd: HWND,
+    nBar: i32,
+    lpMinPos: Ptr<i32>,
+    lpMaxPos: Ptr<i32>,
+) -> bool {
+    let h = hWnd.to_raw();
+    if !super::wnd::is_window(h) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return false;
+    }
+    let (min, max) = match nBar {
+        0 | 1 => {
+            if has_window_scroll_info(h) {
+                scroll_bar(hWnd, nBar, |s| (s[0], s[1])).unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            }
+        }
+        SB_CTL => {
+            if is_scroll_bar_control(h) {
+                scroll_bar(hWnd, SB_CTL, |s| (s[0], s[1])).unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            }
+        }
+        _ => (0, 0),
+    };
+    if lpMinPos.addr != 0 && lpMinPos.write(&mut ctx.memory, min).is_none() {
+        crate::guest::bad_pointer("GetScrollRange", lpMinPos.addr);
+        return false;
+    }
+    if lpMaxPos.addr != 0 && lpMaxPos.write(&mut ctx.memory, max).is_none() {
+        crate::guest::bad_pointer("GetScrollRange", lpMaxPos.addr);
+        return false;
+    }
+    true
+}
+
+/// Wine: dlls/win32u/scroll.c NtUserEnableScrollBar: updates `ESB_*` arrow disable flags for
+/// SB_HORZ/SB_VERT/SB_CTL/SB_BOTH; for SB_CTL requires a ScrollBar control and toggles window
+/// enabled state on ESB_ENABLE_BOTH / ESB_DISABLE_BOTH.
+#[win32_derive::dllexport]
+pub fn EnableScrollBar(ctx: &mut Context, hWnd: HWND, wSBflags: u32, wArrows: u32) -> bool {
+    const SB_HORZ: i32 = 0;
+    const SB_VERT: i32 = 1;
+    const SB_BOTH: u32 = 3;
+    const ESB_ENABLE_BOTH: u32 = 0;
+    const ESB_DISABLE_BOTH: u32 = 3;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+
+    let h = hWnd.to_raw();
+    if !super::wnd::is_window(h) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    if wSBflags > SB_BOTH {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let flags = wArrows & ESB_DISABLE_BOTH;
+    let set_one = |bar: i32| -> bool {
+        let mut all = SCROLL_FLAGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (h, bar);
+        if let Some((_, old)) = all.iter_mut().find(|(k, _)| *k == key) {
+            let changed = *old != flags;
+            *old = flags;
+            changed
+        } else {
+            let changed = flags != 0;
+            all.push((key, flags));
+            changed
+        }
+    };
+    if wSBflags == SB_BOTH {
+        let _ = scroll_bar(hWnd, SB_VERT, |_| ());
+        let _ = scroll_bar(hWnd, SB_HORZ, |_| ());
+        let c1 = set_one(SB_VERT);
+        let c2 = set_one(SB_HORZ);
+        return c1 || c2;
+    }
+    let bar = wSBflags as i32;
+    if bar == SB_CTL {
+        if !is_scroll_bar_control(h) {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        let _ = scroll_bar(hWnd, SB_CTL, |_| ());
+        let _ = set_one(SB_CTL);
+        if flags == ESB_DISABLE_BOTH {
+            super::EnableWindow(ctx, hWnd, false);
+        } else if flags == ESB_ENABLE_BOTH {
+            super::EnableWindow(ctx, hWnd, true);
+        }
+        return true;
+    }
+    let _ = scroll_bar(hWnd, bar, |_| ());
+    set_one(bar)
 }
 
 /// Wine: dlls/win32u/scroll.c NtUserSetScrollInfo (set_scroll_info): 0 for a SCROLLINFO whose

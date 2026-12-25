@@ -6,6 +6,13 @@ use crate::{
     user32::{HINSTANCE, HWND},
 };
 
+/// Wine: dlls/user32/dialog.c GetDialogBaseUnits (NtUserGetDialogBaseUnits: system font's
+/// 8x16 dialog base units packed as MAKELONG(cx, cy)).
+#[win32_derive::dllexport]
+pub fn GetDialogBaseUnits(_ctx: &mut Context) -> u32 {
+    (16u32 << 16) | 8u32
+}
+
 /// IDOK: what Enter ends a dialog without a default button with.
 const IDOK: u32 = 1;
 /// RT_DIALOG.

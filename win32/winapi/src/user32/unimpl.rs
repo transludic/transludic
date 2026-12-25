@@ -114,11 +114,47 @@ pub fn GetClipboardSequenceNumber(_ctx: &mut Context) -> u32 {
     0x0
 }
 
+static DOUBLE_CLICK_TIME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(500);
+static MOUSE_BUTTONS_SWAPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn double_click_time_get() -> u32 {
+    DOUBLE_CLICK_TIME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn double_click_time_set(ms: u32) {
+    let val = if ms == 0 { 500 } else { ms.min(5000) };
+    DOUBLE_CLICK_TIME.store(val, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn mouse_buttons_swapped_get() -> bool {
+    MOUSE_BUTTONS_SWAPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn mouse_buttons_swapped_set(swap: bool) -> bool {
+    MOUSE_BUTTONS_SWAPPED.swap(swap, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Wine: dlls/win32u/sysparams.c NtUserGetDoubleClickTime: SPI_GETDOUBLECLICKTIME, whose
-/// default (DoubleClickSpeed, no registry value) is 500 ms. Nothing here changes it.
+/// default (DoubleClickSpeed, no registry value) is 500 ms.
 #[win32_derive::dllexport]
 pub fn GetDoubleClickTime(_ctx: &mut Context) -> u32 {
-    0x1f4
+    double_click_time_get()
+}
+
+/// Wine: dlls/win32u/sysparams.c NtUserSetDoubleClickTime: sets the double-click time (0 resets
+/// to 500 ms, values above 5000 ms clamp to 5000).
+#[win32_derive::dllexport]
+pub fn SetDoubleClickTime(_ctx: &mut Context, uInterval: u32) -> bool {
+    double_click_time_set(uInterval);
+    true
+}
+
+/// Wine: dlls/win32u/sysparams.c NtUserSwapMouseButton: swaps or restores left/right mouse
+/// buttons and returns the previous state.
+#[win32_derive::dllexport]
+pub fn SwapMouseButton(_ctx: &mut Context, fSwap: bool) -> bool {
+    mouse_buttons_swapped_set(fSwap)
 }
 
 /// Wine: dlls/win32u/input.c NtUserGetKeyboardLayout: the thread's layout, US English
