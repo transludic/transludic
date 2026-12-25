@@ -480,9 +480,12 @@ fn pixel_format_attrib(info: &crate::opengl32::pixelformat::FormatInfo, attr: u3
         0x2024 => 0,          // WGL_AUX_BUFFERS_ARB
         0x202d => 0,          // WGL_DRAW_TO_PBUFFER_ARB (no pbuffers)
         0x202e..=0x2030 => 0, // WGL_MAX_PBUFFER_PIXELS/WIDTH/HEIGHT_ARB
+        0x2037..=0x203b => 0, // WGL_TRANSPARENT_RED/GREEN/BLUE/ALPHA/INDEX_VALUE_ARB
         0x2041 | 0x2042 => 0, // WGL_SAMPLE_BUFFERS_ARB, WGL_SAMPLES_ARB
         0x2070 | 0x2071 => 0, // WGL_BIND_TO_TEXTURE_RGB/RGBA_ARB
+        0x20a0 | 0x20a1 => 0, // WGL_BIND_TO_TEXTURE_RECTANGLE_RGB/RGBA_NV
         0x20a9 => 0,          // WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB
+        0x20b0 => 0,          // WGL_FLOAT_COMPONENTS_NV
         _ => return None,
     })
 }
@@ -509,7 +512,10 @@ fn pixel_format_matches(
             | 0x202d
             | 0x2070
             | 0x2071
-            | 0x20a9 => (v != 0) == (actual != 0),
+            | 0x20a0
+            | 0x20a1
+            | 0x20a9
+            | 0x20b0 => (v != 0) == (actual != 0),
             // Swap method: EXCHANGE also satisfies UNDEFINED; COPY (0x2029) does not match.
             0x2007 => v == WGL_SWAP_EXCHANGE_ARB || v == WGL_SWAP_UNDEFINED_ARB,
             // Exact enum attributes (acceleration, pixel type).
@@ -575,15 +581,13 @@ pub fn wglChoosePixelFormatARB(
             reqs.push((k as u32, v as i32));
         }
     }
-    // Wine: dlls/opengl32/wgl.c wglChoosePixelFormatARB: unknown attributes fail with FALSE
-    // and ERROR_INVALID_DATA (0xC007000D) (K27).
-    const ERROR_INVALID_DATA: u32 = 0xC007_000D;
+    // Wine: dlls/opengl32/wgl.c:2106-2112: unknown attributes return FALSE and leave the
+    // last error unchanged (0xC007000D belongs to wglGetPixelFormatAttribivARB; Y11).
     if let Some(sample) = crate::opengl32::pixelformat::format_info(1)
         && reqs
             .iter()
             .any(|&(k, _)| pixel_format_attrib(&sample, k).is_none())
     {
-        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
         return false;
     }
     let total = crate::opengl32::pixelformat::format_count();

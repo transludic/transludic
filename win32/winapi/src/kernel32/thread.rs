@@ -181,6 +181,8 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(tid);
     crate::user32::thread_exited(tid);
+    crate::opengl32::contexts::release_owner(tid);
+    crate::gl::thread_exited(tid);
     super::apc::drop_thread_apcs(tid);
     super::event::thread_terminated(tid);
     kernel32::thread_ended(handle, tid, code);
@@ -227,6 +229,8 @@ fn stop_terminated() {
     TERMINATIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     log::info!("thread {tid}: stopped (TerminateThread from another thread)");
     crate::winmm::thread_exiting(tid);
+    crate::opengl32::contexts::thread_exiting(tid);
+    crate::gl::thread_exited(tid);
     crate::gil::thread_gone();
     runtime::interp_api::thread_exiting();
     host::exit_thread()
@@ -722,6 +726,8 @@ fn end_thread(ctx: &mut Context, code: u32) {
     let tid = ctx.thread_id;
     crate::user32::thread_ended(ctx, tid);
     crate::user32::thread_exited(tid);
+    crate::opengl32::contexts::thread_exiting(tid);
+    crate::gl::thread_exited(tid);
     let teb_addr = ctx.cpu.regs.fs_base;
     {
         kernel32::lock().tebs.retain(|&t| t != teb_addr);

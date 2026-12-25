@@ -154,6 +154,49 @@ impl Storage {
     }
 }
 
+/// Saveable per-texture-object sampler and level parameters (Y4: `glPushAttrib(GL_TEXTURE_BIT)`,
+/// Mesa `main/attrib.c` `copy_texture_attribs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TexParams {
+    pub(crate) min: u32,
+    pub(crate) mag: u32,
+    pub(crate) wrap: [u32; 3],
+    pub(crate) aniso: f32,
+    pub(crate) base_level: u32,
+    pub(crate) max_level: u32,
+    pub(crate) min_lod: f32,
+    pub(crate) max_lod: f32,
+    pub(crate) lod_bias: f32,
+    pub(crate) generate_mipmap: bool,
+    pub(crate) depth_texture_mode: u32,
+    pub(crate) compare_mode: u32,
+    pub(crate) compare_func: u32,
+    pub(crate) priority: f32,
+    pub(crate) border_color: [f32; 4],
+}
+
+impl Default for TexParams {
+    fn default() -> Self {
+        Self {
+            min: 0x2702, // NEAREST_MIPMAP_LINEAR
+            mag: 0x2601, // LINEAR
+            wrap: [0x2901; 3],
+            aniso: 1.0,
+            base_level: 0,
+            max_level: 1000,
+            min_lod: -1000.0,
+            max_lod: 1000.0,
+            lod_bias: 0.0,
+            generate_mipmap: false,
+            depth_texture_mode: 0x1909, // GL_LUMINANCE (GL 1.5 table 6.14)
+            compare_mode: 0,            // GL_NONE
+            compare_func: 0x0203,       // GL_LEQUAL
+            priority: 1.0,
+            border_color: [0.0; 4],
+        }
+    }
+}
+
 pub struct Texture {
     /// 0 until first bound; then e::TEXTURE_2D / CUBE_MAP / 3D.
     target: u32,
@@ -218,6 +261,44 @@ impl Texture {
         let mut t = Texture::new();
         t.target = target;
         t
+    }
+
+    pub(crate) fn params(&self) -> TexParams {
+        TexParams {
+            min: self.min,
+            mag: self.mag,
+            wrap: self.wrap,
+            aniso: self.aniso,
+            base_level: self.base_level,
+            max_level: self.max_level,
+            min_lod: self.min_lod,
+            max_lod: self.max_lod,
+            lod_bias: self.lod_bias,
+            generate_mipmap: self.generate_mipmap,
+            depth_texture_mode: self.depth_texture_mode,
+            compare_mode: self.compare_mode,
+            compare_func: self.compare_func,
+            priority: self.priority,
+            border_color: self.border_color,
+        }
+    }
+
+    pub(crate) fn set_params(&mut self, p: TexParams) {
+        self.min = p.min;
+        self.mag = p.mag;
+        self.wrap = p.wrap;
+        self.aniso = p.aniso;
+        self.base_level = p.base_level;
+        self.max_level = p.max_level;
+        self.min_lod = p.min_lod;
+        self.max_lod = p.max_lod;
+        self.lod_bias = p.lod_bias;
+        self.generate_mipmap = p.generate_mipmap;
+        self.depth_texture_mode = p.depth_texture_mode;
+        self.compare_mode = p.compare_mode;
+        self.compare_func = p.compare_func;
+        self.priority = p.priority;
+        self.border_color = p.border_color;
     }
 
     /// Levels sampled: the defined ones from 0 (all faces for a cube map).
@@ -339,17 +420,12 @@ pub struct Front {
 }
 
 static FRONT: Mutex<Option<Front>> = Mutex::new(None);
-/// Thread ID that currently holds the compat context (0 when none; K28 / Wine ERROR_BUSY).
-static OWNER_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Guest thread IDs that currently have the compat context bound (Y2: compat contexts share one
+/// front end; when two threads have it current at once we allow the call and log `faked!`).
+static CURRENT_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 thread_local! {
     static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// True when the compat context is currently bound on a different thread (Wine: ERROR_BUSY).
-pub fn owner_conflict(tid: u32) -> bool {
-    let owner = OWNER_TID.load(std::sync::atomic::Ordering::Acquire);
-    owner != 0 && owner != tid
 }
 
 /// Whether the compatibility front end is the GL context (the program's layout opted in with
@@ -404,10 +480,13 @@ pub fn delete_context() -> bool {
         _ => (false, false),
     };
     if last {
-        OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
-        // K12: clear display lists when the last compat context is deleted so the next
-        // context never inherits stale list definitions.
-        crate::opengl32::list::reset();
+        CURRENT_TIDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // K12/Y9: clear process-wide compat display lists when the last compat context is
+        // deleted so the next context never inherits stale list definitions.
+        crate::opengl32::list::reset_compat();
     }
     deleted
 }
@@ -417,7 +496,10 @@ pub fn delete_context() -> bool {
 #[cfg(test)]
 pub(crate) fn drop_front() {
     *FRONT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
+    CURRENT_TIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// Whether a compat context is live (created and not yet deleted).
@@ -434,19 +516,38 @@ pub fn make_current(current: bool) {
     make_current_on(current, 0);
 }
 
-/// wglMakeCurrent with owning thread ID tracking (Wine: ERROR_BUSY if another thread holds it).
+/// wglMakeCurrent on guest thread `tid`: allows multiple threads to bind compat contexts
+/// (matching main) and logs `faked!` when two threads have it current simultaneously (Y2).
 pub fn make_current_on(current: bool, tid: u32) {
-    let was = ACTIVE.with(|a| a.get());
     let current = current && FRONT.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     ACTIVE.with(|a| a.set(current));
+    let mut tids = CURRENT_TIDS.lock().unwrap_or_else(|e| e.into_inner());
     if current {
-        OWNER_TID.store(tid, std::sync::atomic::Ordering::Release);
-    } else if was {
-        let cur = OWNER_TID.load(std::sync::atomic::Ordering::Acquire);
-        if cur == tid || tid == 0 {
-            OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
+        if tid != 0 && !tids.contains(&tid) {
+            if !tids.is_empty() {
+                crate::faked::faked!(
+                    "gl",
+                    "compat context current on multiple threads at once: threads share one front end"
+                );
+            }
+            tids.push(tid);
         }
+    } else if tid != 0 {
+        tids.retain(|&t| t != tid);
+    } else {
+        tids.clear();
     }
+}
+
+/// Remove a dying thread from `CURRENT_TIDS` (kernel32/thread.rs).
+pub fn thread_exited(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    CURRENT_TIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&t| t != tid);
 }
 
 pub fn with<R>(f: impl FnOnce(&mut Front) -> R) -> Option<R> {
@@ -856,9 +957,10 @@ impl Front {
         self.core.count_write(data.len());
     }
 
-    /// Guest pixels of an upload (rows aligned per GL_UNPACK_*) to raw RGBA8, before
-    /// applying the texture's base internal format swizzle.
-    pub fn unpack_rgba_raw(
+    /// Guest pixels of an upload (rows aligned per GL_UNPACK_*) to RGBA8, applying `base`'s
+    /// internal-format swizzle in the same pass (Y1: single allocation, single pass).
+    #[allow(clippy::too_many_arguments)]
+    fn unpack_rgba(
         &mut self,
         mem: &runtime::Memory,
         ptr: u32,
@@ -866,6 +968,7 @@ impl Front {
         h: u32,
         format: u32,
         ty: u32,
+        base: Base,
     ) -> Option<Vec<u8>> {
         let comps = match format {
             e::RGBA | e::BGRA => 4u32,
@@ -891,14 +994,22 @@ impl Front {
         let swap = self.st.unpack_swap_bytes;
         let align = align.max(1) as u32;
         let row_px = if row_len > 0 { row_len as u32 } else { w };
-        let row_raw = row_px.checked_mul(px_bytes)?;
-        let stride = row_raw.div_ceil(align).checked_mul(align)?;
-        let skip_r_bytes = (skip_rows.max(0) as u32).checked_mul(stride)?;
-        let skip_p_bytes = (skip_px.max(0) as u32).checked_mul(px_bytes)?;
-        let start = ptr.checked_add(skip_r_bytes)?.checked_add(skip_p_bytes)?;
-        let total_px = w.checked_mul(h)?;
-        let total_bytes = (total_px as usize).checked_mul(4)?;
-        let row_read = (w.checked_mul(px_bytes)?) as usize;
+        let Some((stride, start, total_bytes, row_read)) = (|| {
+            let row_raw = row_px.checked_mul(px_bytes)?;
+            let stride = row_raw.div_ceil(align).checked_mul(align)?;
+            let skip_r_bytes = (skip_rows.max(0) as u32).checked_mul(stride)?;
+            let skip_p_bytes = (skip_px.max(0) as u32).checked_mul(px_bytes)?;
+            let start = ptr.checked_add(skip_r_bytes)?.checked_add(skip_p_bytes)?;
+            let total_px = w.checked_mul(h)?;
+            let total_bytes = (total_px as usize).checked_mul(4)?;
+            let row_read = (w.checked_mul(px_bytes)?) as usize;
+            Some((stride, start, total_bytes, row_read))
+        })() else {
+            self.warn(format!(
+                "glTexImage: pixel unpack size overflow ({w}x{h}, row_len={row_len}, skip={skip_px},{skip_rows})"
+            ));
+            return None;
+        };
         let mut out = vec![0u8; total_bytes];
         for y in 0..h {
             // Mesa (Wine's opengl32 forwards to it) reads the client's pixels with memcpy, which
@@ -938,17 +1049,20 @@ impl Front {
                         p.get(k).copied().unwrap_or(0)
                     }
                 };
-                let rgba = match format {
-                    e::RGBA => [ch(0), ch(1), ch(2), ch(3)],
-                    e::BGRA => [ch(2), ch(1), ch(0), ch(3)],
-                    e::RGB => [ch(0), ch(1), ch(2), 255],
-                    e::BGR => [ch(2), ch(1), ch(0), 255],
-                    e::LUMINANCE => [ch(0), ch(0), ch(0), 255],
-                    e::LUMINANCE_ALPHA => [ch(0), ch(0), ch(0), ch(1)],
-                    e::ALPHA => [0, 0, 0, ch(0)],
-                    e::INTENSITY => [ch(0), ch(0), ch(0), ch(0)],
-                    _ => [ch(0), 0, 0, 255], // RED
-                };
+                let rgba = Self::swizzle_pixel(
+                    base,
+                    match format {
+                        e::RGBA => [ch(0), ch(1), ch(2), ch(3)],
+                        e::BGRA => [ch(2), ch(1), ch(0), ch(3)],
+                        e::RGB => [ch(0), ch(1), ch(2), 255],
+                        e::BGR => [ch(2), ch(1), ch(0), 255],
+                        e::LUMINANCE => [ch(0), ch(0), ch(0), 255],
+                        e::LUMINANCE_ALPHA => [ch(0), ch(0), ch(0), ch(1)],
+                        e::ALPHA => [0, 0, 0, ch(0)],
+                        e::INTENSITY => [ch(0), ch(0), ch(0), ch(0)],
+                        _ => [ch(0), 0, 0, 255], // RED
+                    },
+                );
                 let dst_off =
                     ((y as usize).saturating_mul(w as usize).saturating_add(x)).saturating_mul(4);
                 if let Some(dst) = out.get_mut(dst_off..dst_off.saturating_add(4)) {
@@ -961,26 +1075,43 @@ impl Front {
         Some(out)
     }
 
-    fn apply_base_swizzle(base: Base, raw: &[u8]) -> Vec<u8> {
+    pub(crate) fn unpack_rgba_raw(
+        &mut self,
+        mem: &runtime::Memory,
+        ptr: u32,
+        w: u32,
+        h: u32,
+        format: u32,
+        ty: u32,
+    ) -> Option<Vec<u8>> {
+        self.unpack_rgba(mem, ptr, w, h, format, ty, Base::Rgba)
+    }
+
+    #[inline]
+    fn swizzle_pixel(base: Base, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
+        match base {
+            Base::Rgba => [r, g, b, a],
+            Base::Rgb => [r, g, b, 255],
+            Base::Luminance => [r, r, r, 255],
+            Base::LuminanceAlpha => [r, r, r, a],
+            Base::Alpha => [0, 0, 0, a],
+            Base::Intensity => [r, r, r, r],
+        }
+    }
+
+    fn apply_base_swizzle_in_place(base: Base, buf: &mut [u8]) {
         if base == Base::Rgba {
-            return raw.to_vec();
+            return;
         }
-        let mut out = Vec::with_capacity(raw.len());
-        for px in raw.chunks_exact(4) {
-            let &[r, g, b, a] = px else {
-                continue;
-            };
-            let o = match base {
-                Base::Rgba => [r, g, b, a],
-                Base::Rgb => [r, g, b, 255],
-                Base::Luminance => [r, r, r, 255],
-                Base::LuminanceAlpha => [r, r, r, a],
-                Base::Alpha => [0, 0, 0, a],
-                Base::Intensity => [r, r, r, r],
-            };
-            out.extend_from_slice(&o);
+        for px in buf.chunks_exact_mut(4) {
+            if let [r, g, b, a] = px {
+                let [nr, ng, nb, na] = Self::swizzle_pixel(base, [*r, *g, *b, *a]);
+                *r = nr;
+                *g = ng;
+                *b = nb;
+                *a = na;
+            }
         }
-        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -992,7 +1123,7 @@ impl Front {
         w: u32,
         h: u32,
         d: u32,
-        raw_rgba: Option<&[u8]>,
+        mut raw_rgba: Option<Vec<u8>>,
     ) {
         if self.bad_level(target, level) {
             return;
@@ -1000,7 +1131,9 @@ impl Front {
         if w == 0 || h == 0 || d == 0 {
             return;
         }
-        let swizzled = raw_rgba.map(|r| Self::apply_base_swizzle(Base::of(internal), r));
+        if let Some(buf) = raw_rgba.as_mut() {
+            Self::apply_base_swizzle_in_place(Base::of(internal), buf);
+        }
         self.define_level(
             target,
             level,
@@ -1009,7 +1142,7 @@ impl Front {
             w,
             h,
             d,
-            swizzled.as_deref(),
+            raw_rgba.as_deref(),
         );
     }
 
@@ -1033,17 +1166,26 @@ impl Front {
         if w == 0 || h == 0 || d == 0 {
             return;
         }
+        let base = Base::of(internal);
         let data = if pixels != 0 && self.st.array_buffer_unpack() == 0 {
             h.checked_mul(d)
-                .and_then(|rows| self.unpack_rgba_raw(mem, pixels, w, rows, format, ty))
+                .and_then(|rows| self.unpack_rgba(mem, pixels, w, rows, format, ty, base))
         } else {
             None
         };
-        self.tex_image_rgba(target, level, internal, w, h, d, data.as_deref());
+        self.define_level(
+            target,
+            level,
+            internal,
+            Storage::Rgba8,
+            w,
+            h,
+            d,
+            data.as_deref(),
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn tex_sub_image_rgba(
+    fn validate_sub_image_2d(
         &mut self,
         target: u32,
         level: u32,
@@ -1051,18 +1193,15 @@ impl Front {
         y: u32,
         w: u32,
         h: u32,
-        raw_rgba: Option<&[u8]>,
-    ) {
+    ) -> Option<(H, Base, u32)> {
         if self.bad_level(target, level) {
-            return;
+            return None;
         }
         let (slot, name, face) = self.bound_target(target);
-        let Some(t) = self.texture(slot, name) else {
-            return;
-        };
+        let t = self.texture(slot, name)?;
         let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
             self.warn("glTexSubImage2D of a compressed or undefined texture".into());
-            return;
+            return None;
         };
         let base = t.base;
         let layer = if t.target == e::TEXTURE_CUBE_MAP {
@@ -1077,15 +1216,32 @@ impl Front {
             || (y as u64).saturating_add(h as u64) > lh as u64
         {
             self.set_error(0x0501); // INVALID_VALUE
-            return;
+            return None;
         }
+        Some((tex, base, layer))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_rgba(
+        &mut self,
+        target: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        raw_rgba: Option<Vec<u8>>,
+    ) {
+        let Some((tex, base, layer)) = self.validate_sub_image_2d(target, level, x, y, w, h) else {
+            return;
+        };
         if w == 0 || h == 0 {
             return;
         }
-        let Some(raw) = raw_rgba else {
+        let Some(mut data) = raw_rgba else {
             return;
         };
-        let data = Self::apply_base_swizzle(base, raw);
+        Self::apply_base_swizzle_in_place(base, &mut data);
         if self.core.used_tex.contains(&tex) {
             self.core.submit();
         }
@@ -1111,17 +1267,28 @@ impl Front {
         ty: u32,
         pixels: u32,
     ) {
-        let raw = if pixels != 0 && w > 0 && h > 0 {
-            self.unpack_rgba_raw(mem, pixels, w, h, format, ty)
-        } else {
-            None
+        let Some((tex, base, layer)) = self.validate_sub_image_2d(target, level, x, y, w, h) else {
+            return;
         };
-        self.tex_sub_image_rgba(target, level, x, y, w, h, raw.as_deref());
+        if pixels == 0 || w == 0 || h == 0 {
+            return;
+        }
+        let Some(data) = self.unpack_rgba(mem, pixels, w, h, format, ty, base) else {
+            return;
+        };
+        if self.core.used_tex.contains(&tex) {
+            self.core.submit();
+        }
+        self.core.emit_bytes(
+            Op::WriteTexture,
+            &[tex, level, layer, x, y, w, h, 1, w.saturating_mul(4), h],
+            &data,
+        );
+        self.core.count_write(data.len());
     }
 
-    /// OpenGL 1.2 spec 3.8.2 / Mesa: main/teximage.c _mesa_TexSubImage3D.
     #[allow(clippy::too_many_arguments)]
-    pub fn tex_sub_image_3d_rgba(
+    fn validate_sub_image_3d(
         &mut self,
         target: u32,
         level: u32,
@@ -1131,18 +1298,15 @@ impl Front {
         w: u32,
         h: u32,
         d: u32,
-        raw_rgba: Option<&[u8]>,
-    ) {
+    ) -> Option<(H, Base, u32)> {
         if self.bad_level(target, level) {
-            return;
+            return None;
         }
         let (slot, name, face) = self.bound_target(target);
-        let Some(t) = self.texture(slot, name) else {
-            return;
-        };
+        let t = self.texture(slot, name)?;
         let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
             self.warn("glTexSubImage3D of a compressed or undefined texture".into());
-            return;
+            return None;
         };
         let base = t.base;
         let layer = if t.target == e::TEXTURE_3D {
@@ -1161,15 +1325,36 @@ impl Front {
             || (z as u64).saturating_add(d as u64) > ld as u64
         {
             self.set_error(0x0501); // INVALID_VALUE
-            return;
+            return None;
         }
+        Some((tex, base, layer))
+    }
+
+    /// OpenGL 1.2 spec 3.8.2 / Mesa: main/teximage.c _mesa_TexSubImage3D.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_3d_rgba(
+        &mut self,
+        target: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        w: u32,
+        h: u32,
+        d: u32,
+        raw_rgba: Option<Vec<u8>>,
+    ) {
+        let Some((tex, base, layer)) = self.validate_sub_image_3d(target, level, x, y, z, w, h, d)
+        else {
+            return;
+        };
         if w == 0 || h == 0 || d == 0 {
             return;
         }
-        let Some(raw) = raw_rgba else {
+        let Some(mut data) = raw_rgba else {
             return;
         };
-        let data = Self::apply_base_swizzle(base, raw);
+        Self::apply_base_swizzle_in_place(base, &mut data);
         if self.core.used_tex.contains(&tex) {
             self.core.submit();
         }
@@ -1198,18 +1383,29 @@ impl Front {
         ty: u32,
         pixels: u32,
     ) {
-        let raw = if pixels != 0 && w > 0 && h > 0 && d > 0 {
-            match h.checked_mul(d) {
-                Some(rows_total) => self.unpack_rgba_raw(mem, pixels, w, rows_total, format, ty),
-                None => {
-                    self.set_error(0x0501);
-                    return;
-                }
-            }
-        } else {
-            None
+        let Some((tex, base, layer)) = self.validate_sub_image_3d(target, level, x, y, z, w, h, d)
+        else {
+            return;
         };
-        self.tex_sub_image_3d_rgba(target, level, x, y, z, w, h, d, raw.as_deref());
+        if pixels == 0 || w == 0 || h == 0 || d == 0 {
+            return;
+        }
+        let Some(rows_total) = h.checked_mul(d) else {
+            self.set_error(0x0501);
+            return;
+        };
+        let Some(data) = self.unpack_rgba(mem, pixels, w, rows_total, format, ty, base) else {
+            return;
+        };
+        if self.core.used_tex.contains(&tex) {
+            self.core.submit();
+        }
+        self.core.emit_bytes(
+            Op::WriteTexture,
+            &[tex, level, layer, x, y, w, h, d, w.saturating_mul(4), h],
+            &data,
+        );
+        self.core.count_write(data.len());
     }
 
     /// glCompressedTexImage2DARB from already-copied compressed bytes (for display-list replay).
@@ -1375,6 +1571,19 @@ impl Front {
     }
 
     pub fn tex_border_color(&mut self, target: u32, color: [f32; 4]) {
+        if !matches!(
+            target,
+            0x0DE0 | e::TEXTURE_2D | e::TEXTURE_3D | e::TEXTURE_CUBE_MAP
+        ) {
+            self.set_error(0x0500); // GL_INVALID_ENUM
+            return;
+        }
+        if color != [0.0; 4] {
+            crate::faked::faked!(
+                "gl",
+                "glTexParameter GL_TEXTURE_BORDER_COLOR: stored for glGetTexParameter, not applied in sampling"
+            );
+        }
         let (slot, name, _) = self.bound_target(target);
         if let Some(t) = self.texture_mut(slot, name) {
             t.border_color = color;
@@ -1382,6 +1591,13 @@ impl Front {
     }
 
     pub fn tex_parameter(&mut self, target: u32, pname: u32, v: f32) {
+        if !matches!(
+            target,
+            0x0DE0 | e::TEXTURE_2D | e::TEXTURE_3D | e::TEXTURE_CUBE_MAP
+        ) {
+            self.set_error(0x0500); // GL_INVALID_ENUM
+            return;
+        }
         let (slot, name, _) = self.bound_target(target);
         let Some(t) = self.texture_mut(slot, name) else {
             return;
@@ -1393,18 +1609,135 @@ impl Front {
             0x2803 => t.wrap[1] = v as u32,
             0x8072 => t.wrap[2] = v as u32,
             0x84FE => t.aniso = v, // TEXTURE_MAX_ANISOTROPY_EXT
-            0x813A => t.min_lod = v,
-            0x813B => t.max_lod = v,
-            0x813C => t.base_level = v.max(0.0) as u32,
-            0x813D => t.max_level = v.max(0.0) as u32,
-            0x8191 => t.generate_mipmap = v != 0.0,
-            0x8501 => t.lod_bias = v,
-            0x884B => t.depth_texture_mode = v as u32,
-            0x884C => t.compare_mode = v as u32,
-            0x884D => t.compare_func = v as u32,
+            0x813A => {
+                if v != -1000.0 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_MIN_LOD: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.min_lod = v;
+            }
+            0x813B => {
+                if v != 1000.0 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_MAX_LOD: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.max_lod = v;
+            }
+            0x813C => {
+                let lv = v.max(0.0) as u32;
+                if lv != 0 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_BASE_LEVEL: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.base_level = lv;
+            }
+            0x813D => {
+                let lv = v.max(0.0) as u32;
+                if lv != 1000 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_MAX_LEVEL: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.max_level = lv;
+            }
+            0x8191 => {
+                let on = v != 0.0;
+                if on {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_GENERATE_MIPMAP: stored for glGetTexParameter, mipmaps not generated"
+                    );
+                }
+                t.generate_mipmap = on;
+            }
+            0x8501 => {
+                if v != 0.0 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_LOD_BIAS: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.lod_bias = v;
+            }
+            0x884B => {
+                let m = v as u32;
+                if m != 0x1909 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_DEPTH_TEXTURE_MODE: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.depth_texture_mode = m;
+            }
+            0x884C => {
+                let m = v as u32;
+                if m != 0 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_COMPARE_MODE: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.compare_mode = m;
+            }
+            0x884D => {
+                let f = v as u32;
+                if f != 0x0203 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_COMPARE_FUNC: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.compare_func = f;
+            }
             0x8066 => t.priority = v.clamp(0.0, 1.0),
-            _ => {}
+            _ => self.set_error(0x0500), // GL_INVALID_ENUM (Y8)
         }
+    }
+
+    /// Push server attribute groups onto the compat stack (GL 1.5 spec 6.1.15; Mesa `main/attrib.c`).
+    pub fn push_attrib(&mut self, mask: u32, list_base: u32) {
+        if self.st.attrib_stack.len() >= attrib::MAX_ATTRIB_STACK_DEPTH {
+            self.set_error(0x0503); // GL_STACK_OVERFLOW
+            return;
+        }
+        let textures = &self.textures;
+        let defaults = &self.default_textures;
+        let saved = attrib::SavedAttrib::capture(&self.st, mask, list_base, |slot, name| {
+            let t = if name == 0 {
+                defaults.get(slot)
+            } else {
+                textures.get(&name)
+            };
+            t.map_or_else(TexParams::default, Texture::params)
+        });
+        self.st.attrib_stack.push(saved);
+    }
+
+    /// Pop server attribute groups from the compat stack (GL 1.5 spec 6.1.15; Mesa `main/attrib.c`).
+    pub fn pop_attrib(&mut self) -> Option<u32> {
+        let Some(saved) = self.st.attrib_stack.pop() else {
+            self.set_error(0x0504); // GL_STACK_UNDERFLOW
+            return None;
+        };
+        let textures = &mut self.textures;
+        let defaults = &mut self.default_textures;
+        saved.restore(&mut self.st, |slot, name, p| {
+            let t = if name == 0 {
+                defaults.get_mut(slot)
+            } else {
+                textures.get_mut(&name)
+            };
+            if let Some(t) = t {
+                t.set_params(p);
+            }
+        })
     }
 
     /// OpenGL 1.5 `glGetTexParameterfv`/`iv` (GL 1.5 spec 6.1.3, table 6.14;
@@ -1994,8 +2327,8 @@ impl Front {
         self.error = 0;
         self.prog_error = (-1, String::new());
         self.imm = None;
-        // K12: reset display lists when a fresh compat context replaces the old one.
-        crate::opengl32::list::reset();
+        // K12/Y9: reset process-wide compat display lists when a fresh compat context replaces the old one.
+        crate::opengl32::list::reset_compat();
         log::info!("OpenGL (compat on WebGPU): a new context at {w}x{h}");
     }
 

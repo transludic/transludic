@@ -13,7 +13,7 @@
 use crate::Context;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 pub const GL_NO_ERROR: u32 = 0;
 pub const GL_INVALID_ENUM: u32 = 0x0500;
@@ -27,7 +27,7 @@ const GL_COMPILE_AND_EXECUTE: u32 = 0x1301;
 /// GL_MAX_LIST_NESTING: at least 64 (GL 1.1 spec table 6.27); Mesa's MAX_LIST_NESTING.
 pub const MAX_LIST_NESTING: u32 = 64;
 
-type Command = Rc<dyn Fn(&mut Context)>;
+type Command = Arc<dyn Fn(&mut Context) + Send + Sync>;
 
 #[derive(Default)]
 struct State {
@@ -36,7 +36,7 @@ struct State {
     /// Between an executed glBegin and its glEnd.
     inside: bool,
     /// Every list name in use (glGenLists reserves names with empty lists), with its commands.
-    lists: HashMap<u32, Rc<Vec<Command>>>,
+    lists: HashMap<u32, Arc<Vec<Command>>>,
     /// glNewList's name and mode, and the commands so far.
     compiling: Option<(u32, u32, Vec<Command>)>,
     /// glListBase.
@@ -49,17 +49,33 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
+/// Process-wide display-list state for the compat front (`gl/`): matches the process-wide compat
+/// front so lists created on a loading thread are visible on the drawing thread and cleared when
+/// the last compat context is deleted from any thread (Y9).
+static COMPAT_STATE: Mutex<Option<State>> = Mutex::new(None);
+
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    if crate::gl::active() {
+        let mut g = COMPAT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        return f(g.get_or_insert_with(State::default));
+    }
     STATE.with_borrow_mut(f)
+}
+
+/// Clear the process-wide compat display-list table (called when the compat front resets or its
+/// last context is deleted, regardless of which thread calls `wglDeleteContext`; Y9/K12).
+pub fn reset_compat() {
+    *COMPAT_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// A new context: no error, no lists.
 pub fn reset() {
-    with(|s| *s = State::default());
+    STATE.with_borrow_mut(|s| *s = State::default());
+    reset_compat();
 }
 
 /// A share group's display lists (wglShareLists shares them; contexts.rs).
-pub type Lists = HashMap<u32, Rc<Vec<Command>>>;
+pub type Lists = HashMap<u32, Arc<Vec<Command>>>;
 
 /// A context's own list state (contexts.rs keeps it while another context is current): the
 /// error flag, glBegin/glEnd, an open glNewList, glListBase and glCallList's depth.
@@ -158,14 +174,14 @@ pub fn compiling() -> bool {
 /// Compile `f` into the list being made, if any. Returns true when the command must not run
 /// now (GL_COMPILE); false to run it (no list, GL_COMPILE_AND_EXECUTE, or the command is run by
 /// glCallList).
-pub fn save(f: impl Fn(&mut Context) + 'static) -> bool {
+pub fn save(f: impl Fn(&mut Context) + Send + Sync + 'static) -> bool {
     with(|s| {
         if s.depth > 0 {
             return false;
         }
         match &mut s.compiling {
             Some((_, mode, cmds)) => {
-                cmds.push(Rc::new(f));
+                cmds.push(Arc::new(f));
                 *mode == GL_COMPILE
             }
             None => false,
@@ -205,7 +221,7 @@ pub fn end_list() {
     }
     let done = with(|s| {
         let (name, _, cmds) = s.compiling.take()?;
-        s.lists.insert(name, Rc::new(cmds));
+        s.lists.insert(name, Arc::new(cmds));
         Some(())
     });
     if done.is_some() {
@@ -257,7 +273,7 @@ pub fn gen_lists(range: i32) -> u32 {
     if range == 0 {
         return 0;
     }
-    with(|s| {
+    let first = with(|s| {
         let mut first = 1u32;
         loop {
             let Some(end) = first.checked_add(range as u32) else {
@@ -267,14 +283,17 @@ pub fn gen_lists(range: i32) -> u32 {
                 Some(used) => first = used.saturating_add(1),
                 None => {
                     for n in first..end {
-                        s.lists.insert(n, Rc::new(Vec::new()));
+                        s.lists.insert(n, Arc::new(Vec::new()));
                     }
-                    super::contexts::touch();
                     return first;
                 }
             }
         }
-    })
+    });
+    if first != 0 {
+        super::contexts::touch();
+    }
+    first
 }
 
 /// glDeleteLists (5.4): names `list` to `list + range - 1`; unused ones are ignored; a negative

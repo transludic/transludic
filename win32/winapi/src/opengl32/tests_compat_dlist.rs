@@ -490,3 +490,49 @@ fn k11_k12_k25_ext_dlist_table_reset_and_single_copytex_save() {
     assert!(crate::gl::delete_context());
     assert_eq!(glIsList(ctx, dl), 0);
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn y9_compat_display_lists_shared_across_threads_and_cleared_on_last_delete() {
+    let _serial = crate::gl::exports::TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ctx = crate::test_util::context_with(0x10_0000);
+    let ctx = &mut ctx;
+    crate::gl::exports::fresh();
+    crate::gl::make_current(true);
+    list::reset();
+    let _guard = CompatGuard;
+
+    // Create and compile a display list on a separate loading thread (Y9).
+    let list_id = std::thread::spawn(|| {
+        let mut wctx = crate::test_util::context();
+        crate::gl::make_current(true);
+        let id = glGenLists(&mut wctx, 1);
+        assert_ne!(id, 0);
+        glNewList(&mut wctx, id, 0x1300); // GL_COMPILE
+        glColor4f(&mut wctx, 0.125, 0.25, 0.5, 1.0);
+        glEndList(&mut wctx);
+        crate::gl::make_current(false);
+        id
+    })
+    .join()
+    .expect("loading thread");
+
+    // Drawing thread sees and executes the list created by the loading thread.
+    assert_eq!(glIsList(ctx, list_id), 1);
+    glColor4f(ctx, 1.0, 0.0, 0.0, 1.0);
+    glCallList(ctx, list_id);
+    assert_eq!(glGetError(ctx), 0);
+    crate::gl::with(|f| {
+        assert_eq!(f.st.color, [0.125, 0.25, 0.5, 1.0]);
+    });
+
+    // Deleting the last compat context from ANOTHER thread (where gl::active() is false)
+    // still clears the process-wide compat display lists.
+    let deleted = std::thread::spawn(crate::gl::delete_context)
+        .join()
+        .expect("delete thread");
+    assert!(deleted);
+    assert_eq!(glIsList(ctx, list_id), 0);
+}

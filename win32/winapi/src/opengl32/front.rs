@@ -1566,7 +1566,7 @@ fn array_vertex(ctx: &Context, g: &Gl, i: u32) -> Vertex {
 /// they give now (GL 1.1 spec 5.4: arrays are dereferenced when the command is compiled).
 fn draw_arrays(ctx: &Context, mode: u32, indices: impl Iterator<Item = u32>) {
     if list::compiling() {
-        let vs: std::rc::Rc<[Vertex]> = with(|g| {
+        let vs: std::sync::Arc<[Vertex]> = with(|g| {
             if !g.vertex_array.enabled {
                 return Vec::new();
             }
@@ -1606,7 +1606,7 @@ fn draw_vertices(mode: u32, vs: &[Vertex]) {
 pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
     if crate::gl::active() {
         if list::compiling() {
-            let snap = std::rc::Rc::new(crate::gl::exports::snapshot_list_arrays(
+            let snap = std::sync::Arc::new(crate::gl::exports::snapshot_list_arrays(
                 ctx,
                 mode,
                 first as u32,
@@ -1648,7 +1648,7 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
 pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices: u32) {
     if crate::gl::active() {
         if list::compiling() {
-            let snap = std::rc::Rc::new(crate::gl::exports::snapshot_list_elements(
+            let snap = std::sync::Arc::new(crate::gl::exports::snapshot_list_elements(
                 ctx,
                 mode,
                 count as u32,
@@ -2863,7 +2863,7 @@ fn upload(
     };
     if list::compiling() {
         // Compiled with a copy of the pixels (GL 1.1 spec 5.4).
-        let data: Option<std::rc::Rc<[u8]>> = data.map(|b| b.into());
+        let data: Option<std::sync::Arc<[u8]>> = data.map(|b| b.into());
         let saved = data.clone();
         if !list::save(move |_| upload_bytes(level, offset, w, h, format, align, saved.as_deref()))
         {
@@ -2919,7 +2919,7 @@ fn upload_index(
             let Some(v) = unpack::indexes(b, uw, uh, ty, align, &store) else {
                 return list::error(list::GL_INVALID_VALUE);
             };
-            Some(std::rc::Rc::<[u32]>::from(v))
+            Some(std::sync::Arc::<[u32]>::from(v))
         }
     };
     let run = move || {
@@ -2982,7 +2982,7 @@ fn upload_converted(
         return list::error(list::GL_INVALID_VALUE);
     };
     let (align, store) = unpack_store();
-    let data: Option<std::rc::Rc<[u8]>> = match pixels {
+    let data: Option<std::sync::Arc<[u8]>> = match pixels {
         0 => None,
         p => {
             let Some((_, _, total)) = unpack::layout(uw, uh, format, ty, align, &store) else {
@@ -3051,7 +3051,7 @@ pub fn glTexImage2D(
         // real texture uploads copy their pixel data (respecting unpack state) at compile time.
         let is_proxy = target == GL_PROXY_TEXTURE_2D || target == 0x851B; // PROXY_TEXTURE_CUBE_MAP
         if !is_proxy && list::compiling() {
-            let data: Option<std::rc::Rc<[u8]>> = if w > 0 && h > 0 {
+            let data: Option<std::sync::Arc<[u8]>> = if w > 0 && h > 0 {
                 crate::gl::exports::snapshot_tex_rgba(
                     ctx, w as u32, h as u32, 1, format, ty, pixels,
                 )
@@ -3361,7 +3361,7 @@ pub fn glTexSubImage2D(
     if crate::gl::active() {
         // GL 1.5 spec 5.4: copy pixel bytes respecting current unpack state at list compile time.
         if list::compiling() {
-            let data: Option<std::rc::Rc<[u8]>> = if w > 0 && h > 0 {
+            let data: Option<std::sync::Arc<[u8]>> = if w > 0 && h > 0 {
                 crate::gl::exports::snapshot_tex_rgba(
                     ctx, w as u32, h as u32, 1, format, ty, pixels,
                 )

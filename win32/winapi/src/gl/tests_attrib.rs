@@ -380,3 +380,114 @@ fn push_pop_attrib_restores_rendered_pixel() {
         "PopAttrib must restore color/mask/fog"
     );
 }
+
+#[test]
+fn push_pop_texture_bit_restores_bound_texture_parameters_and_y8_validates() {
+    let (_g, _compat, mut c) = setup();
+
+    const GL_TEXTURE_BORDER_COLOR: u32 = 0x1004;
+    const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+    const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+    const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+    const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+    const GL_TEXTURE_WRAP_R: u32 = 0x8072;
+    const GL_TEXTURE_PRIORITY: u32 = 0x8066;
+    const GL_TEXTURE_MIN_LOD: u32 = 0x813A;
+    const GL_TEXTURE_MAX_LOD: u32 = 0x813B;
+    const GL_TEXTURE_BASE_LEVEL: u32 = 0x813C;
+    const GL_TEXTURE_MAX_LEVEL: u32 = 0x813D;
+    const GL_GENERATE_MIPMAP: u32 = 0x8191;
+    const GL_TEXTURE_LOD_BIAS: u32 = 0x8501;
+    const GL_DEPTH_TEXTURE_MODE: u32 = 0x884B;
+    const GL_TEXTURE_COMPARE_MODE: u32 = 0x884C;
+    const GL_TEXTURE_COMPARE_FUNC: u32 = 0x884D;
+    const GL_NEAREST: u32 = 0x2600;
+    const GL_LINEAR: u32 = 0x2601;
+    const GL_CLAMP_TO_EDGE: u32 = 0x812F;
+    const GL_REPEAT: u32 = 0x2901;
+
+    // Set distinctive parameters on named 2D texture 7 (unit 0) and default 3D texture 0 (unit 1).
+    glActiveTextureARB(&mut c, 0x84C0);
+    glBindTexture(&mut c, e::TEXTURE_2D, 7);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameterf(&mut c, e::TEXTURE_2D, GL_TEXTURE_PRIORITY, 0.75);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 1);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 5);
+    glTexParameterf(&mut c, e::TEXTURE_2D, GL_TEXTURE_MIN_LOD, -2.0);
+    glTexParameterf(&mut c, e::TEXTURE_2D, GL_TEXTURE_MAX_LOD, 4.0);
+    glTexParameterf(&mut c, e::TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.5);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_GENERATE_MIPMAP, 1);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_DEPTH_TEXTURE_MODE, 0x8049); // INTENSITY
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, 0x884E);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, 0x0201); // LESS
+    for (i, v) in [0.2f32, 0.4, 0.6, 0.8].iter().enumerate() {
+        c.memory.write::<f32>(0x400 + 4 * i as u32, *v);
+    }
+    glTexParameterfv(&mut c, e::TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, 0x400);
+
+    glActiveTextureARB(&mut c, 0x84C1);
+    glBindTexture(&mut c, e::TEXTURE_3D, 0);
+    glTexParameteri(&mut c, e::TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    assert_eq!(glGetError(&mut c), 0);
+
+    // Y8: non-default unrendered params logged faked!, and unknown pname gives GL_INVALID_ENUM.
+    assert!(crate::faked::snapshot().iter().any(|(_, area, what, n)| {
+        *area == "gl" && what.contains("GL_GENERATE_MIPMAP") && *n > 0
+    }));
+    glTexParameteri(&mut c, e::TEXTURE_2D, 0x9999, 1);
+    assert_eq!(glGetError(&mut c), 0x0500); // GL_INVALID_ENUM
+
+    // Push GL_TEXTURE_BIT, mutate bound textures' parameters (HUD-style), then pop (Y4).
+    crate::opengl32::glPushAttrib(&mut c, GL_TEXTURE_BIT);
+    glActiveTextureARB(&mut c, 0x84C0);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameterf(&mut c, e::TEXTURE_2D, GL_TEXTURE_PRIORITY, 0.1);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 9);
+    glTexParameterf(&mut c, e::TEXTURE_2D, GL_TEXTURE_MIN_LOD, 0.0);
+    glTexParameterf(&mut c, e::TEXTURE_2D, GL_TEXTURE_MAX_LOD, 1.0);
+    glTexParameterf(&mut c, e::TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 2.0);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_GENERATE_MIPMAP, 0);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_DEPTH_TEXTURE_MODE, 0x1909);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, 0);
+    glTexParameteri(&mut c, e::TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, 0x0203);
+    for (i, v) in [1.0f32, 0.0, 0.0, 1.0].iter().enumerate() {
+        c.memory.write::<f32>(0x400 + 4 * i as u32, *v);
+    }
+    glTexParameterfv(&mut c, e::TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, 0x400);
+    glActiveTextureARB(&mut c, 0x84C1);
+    glTexParameteri(&mut c, e::TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_REPEAT);
+
+    crate::opengl32::glPopAttrib(&mut c);
+
+    // Every saved parameter on both textures must be restored.
+    with(|f| {
+        let t2 = f.texture(0, 7).expect("texture 7");
+        let p2 = t2.params();
+        assert_eq!(p2.min, GL_LINEAR);
+        assert_eq!(p2.mag, GL_LINEAR);
+        assert_eq!(p2.wrap[0], GL_REPEAT);
+        assert_eq!(p2.wrap[1], GL_REPEAT);
+        assert_eq!(p2.priority, 0.75);
+        assert_eq!(p2.base_level, 1);
+        assert_eq!(p2.max_level, 5);
+        assert_eq!(p2.min_lod, -2.0);
+        assert_eq!(p2.max_lod, 4.0);
+        assert_eq!(p2.lod_bias, 0.5);
+        assert!(p2.generate_mipmap);
+        assert_eq!(p2.depth_texture_mode, 0x8049);
+        assert_eq!(p2.compare_mode, 0x884E);
+        assert_eq!(p2.compare_func, 0x0201);
+        assert_eq!(p2.border_color, [0.2, 0.4, 0.6, 0.8]);
+
+        let t3 = f.texture(2, 0).expect("default 3D texture");
+        assert_eq!(t3.params().wrap[2], GL_CLAMP_TO_EDGE);
+    });
+    assert_eq!(glGetError(&mut c), 0);
+}

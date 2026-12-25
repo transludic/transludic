@@ -308,26 +308,12 @@ pub fn glDisable(_ctx: &mut Context, cap: u32) {
 /// Mesa: main/attrib.c _mesa_PushAttrib (GL 1.5 spec 6.1.15).
 pub fn glPushAttrib(_ctx: &mut Context, mask: u32) {
     let list_base = crate::opengl32::list::base();
-    w(|f| {
-        if f.st.attrib_stack.len() >= super::attrib::MAX_ATTRIB_STACK_DEPTH {
-            f.set_error(0x0503); // GL_STACK_OVERFLOW
-            return;
-        }
-        let saved = super::attrib::SavedAttrib::capture(&f.st, mask, list_base);
-        f.st.attrib_stack.push(saved);
-    });
+    w(|f| f.push_attrib(mask, list_base));
 }
 
 /// Mesa: main/attrib.c _mesa_PopAttrib (GL 1.5 spec 6.1.15).
 pub fn glPopAttrib(_ctx: &mut Context) {
-    let restored_list_base = with(|f| match f.st.attrib_stack.pop() {
-        Some(saved) => saved.restore(&mut f.st),
-        None => {
-            f.set_error(0x0504); // GL_STACK_UNDERFLOW
-            None
-        }
-    })
-    .flatten();
+    let restored_list_base = with(|f| f.pop_attrib()).flatten();
     if let Some(base) = restored_list_base {
         crate::opengl32::list::set_base(base);
     }
@@ -1572,7 +1558,49 @@ pub fn glAreTexturesResident(ctx: &mut Context, n: u32, _textures: u32, residenc
     }
     1
 }
-pub fn glPrioritizeTextures(_ctx: &mut Context, _n: u32, _textures: u32, _priorities: u32) {}
+/// Mesa: main/texobj.c _mesa_PrioritizeTextures.
+pub fn glPrioritizeTextures(ctx: &mut Context, n: u32, textures: u32, priorities: u32) {
+    if (n as i32) < 0 {
+        return w(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
+    }
+    if n == 0 {
+        return;
+    }
+    let count = (n as usize).min(1024);
+    let mut updates = Vec::with_capacity(count);
+    for i in 0..count as u32 {
+        let off = i.wrapping_mul(4);
+        let Some(tb) = crate::guest::user_bytes(&ctx.memory, textures.wrapping_add(off), 4) else {
+            break;
+        };
+        let Some(pb) = crate::guest::user_bytes(&ctx.memory, priorities.wrapping_add(off), 4)
+        else {
+            break;
+        };
+        let Ok(tb): Result<[u8; 4], _> = tb.try_into() else {
+            break;
+        };
+        let Ok(pb): Result<[u8; 4], _> = pb.try_into() else {
+            break;
+        };
+        let name = u32::from_le_bytes(tb);
+        let prio = f32::from_le_bytes(pb).clamp(0.0, 1.0);
+        if name != 0 {
+            updates.push((name, prio));
+        }
+    }
+    crate::faked::faked!(
+        "gl",
+        "glPrioritizeTextures: priorities stored for glGetTexParameter, residency hint ignored"
+    );
+    w(|f| {
+        for (name, prio) in updates {
+            if let Some(t) = f.textures.get_mut(&name) {
+                t.priority = prio;
+            }
+        }
+    });
+}
 pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
     w(|f| f.bind_texture(target, texture))
 }
@@ -1638,7 +1666,17 @@ pub fn tex_image_rgba(
     depth: u32,
     raw_rgba: Option<&[u8]>,
 ) {
-    w(|f| f.tex_image_rgba(target, level, internal, width, height, depth, raw_rgba));
+    w(|f| {
+        f.tex_image_rgba(
+            target,
+            level,
+            internal,
+            width,
+            height,
+            depth,
+            raw_rgba.map(<[u8]>::to_vec),
+        )
+    });
 }
 
 /// Mesa: main/dlist.c save_TexSubImage2D replay.
@@ -1652,7 +1690,17 @@ pub fn tex_sub_image_rgba(
     height: u32,
     raw_rgba: Option<&[u8]>,
 ) {
-    w(|f| f.tex_sub_image_rgba(target, level, x, y, width, height, raw_rgba));
+    w(|f| {
+        f.tex_sub_image_rgba(
+            target,
+            level,
+            x,
+            y,
+            width,
+            height,
+            raw_rgba.map(<[u8]>::to_vec),
+        )
+    });
 }
 
 /// Mesa: main/dlist.c save_TexSubImage3D replay.
@@ -1668,7 +1716,19 @@ pub fn tex_sub_image_3d_rgba(
     depth: u32,
     raw_rgba: Option<&[u8]>,
 ) {
-    w(|f| f.tex_sub_image_3d_rgba(target, level, x, y, z, width, height, depth, raw_rgba));
+    w(|f| {
+        f.tex_sub_image_3d_rgba(
+            target,
+            level,
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            raw_rgba.map(<[u8]>::to_vec),
+        )
+    });
 }
 
 /// Mesa: main/dlist.c save_CompressedTexImage2DARB replay.

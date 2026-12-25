@@ -346,3 +346,114 @@ fn smooth_over_4mib_odd_triangle_strip_draws_final_triangle() {
     );
     assert_eq!(glGetError(&mut ctx), 0);
 }
+
+#[test]
+fn flat_shading_without_color_array_shares_smooth_shader_and_y10_canonicalizes_key() {
+    let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = crate::test_util::context_with(0x10_0000);
+    fresh();
+
+    const GL_FLAT: u32 = 0x1D00;
+    const GL_VERTEX_ARRAY: u32 = 0x8074;
+    const GL_COLOR_ARRAY: u32 = 0x8076;
+    const GL_TEXTURE_ENV: u32 = 0x2300;
+    const GL_TEXTURE_ENV_MODE: u32 = 0x2200;
+    const GL_MODULATE: u32 = 0x2100;
+    const GL_COMBINE: u32 = 0x8570;
+    const GL_COMBINE_RGB: u32 = 0x8571;
+    const GL_REPLACE: u32 = 0x1E01;
+    const GL_SRC0_RGB: u32 = 0x8580;
+    const GL_SRC2_RGB: u32 = 0x8582;
+    const GL_RGB_SCALE: u32 = 0x8573;
+    const GL_CONSTANT: u32 = 0x8576;
+    const GL_PRIMARY_COLOR: u32 = 0x8577;
+    const GL_TEXTURE: u32 = 0x1702;
+
+    // Y6: GL_FLAT with vertex array only (no GL_COLOR_ARRAY) must NOT compile flat shaders
+    // because every vertex shares uniform current color.
+    let vptr = 0x5000u32;
+    for (i, &f) in [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0].iter().enumerate() {
+        ctx.memory.write::<f32>(vptr + 4 * i as u32, f);
+    }
+    glShadeModel(&mut ctx, GL_FLAT);
+    glEnableClientState(&mut ctx, GL_VERTEX_ARRAY);
+    glDisableClientState(&mut ctx, GL_COLOR_ARRAY);
+    glVertexPointer(&mut ctx, 2, e::FLOAT, 0, vptr);
+    glColor4f(&mut ctx, 0.0, 1.0, 0.0, 1.0);
+    glClearColor(&mut ctx, 0.0, 0.0, 0.0, 1.0);
+    glClear(&mut ctx, 0x4000);
+    glDrawArrays(&mut ctx, e::TRIANGLES, 0, 3);
+    assert_eq!(glGetError(&mut ctx), 0);
+    with(|f| {
+        assert!(
+            f.modules.keys().all(|k| match k {
+                super::super::ModKey::FfpVs(v) => !v.flat,
+                super::super::ModKey::FfpFs(p) => !p.flat,
+                _ => true,
+            }),
+            "GL_FLAT without a color array must share smooth shaders (Y6)"
+        );
+    });
+
+    #[cfg(not(target_family = "wasm"))]
+    if crate::webgpu::native::available() {
+        glReadPixels(&mut ctx, 32, 32, 1, 1, 0x1908, 0x1401, 0x4000);
+        let px = [
+            ctx.memory.read::<u8>(0x4000),
+            ctx.memory.read::<u8>(0x4001),
+            ctx.memory.read::<u8>(0x4002),
+            ctx.memory.read::<u8>(0x4003),
+        ];
+        assert_eq!(px, [0, 255, 0, 255]);
+    }
+
+    // Y10: stale GL_COMBINE fields must not cause duplicate fragment shaders under GL_MODULATE,
+    // and unused arg2 must not cause duplicate shaders under GL_COMBINE + GL_REPLACE.
+    let px_addr = 0x6000u32;
+    for i in 0..4u32 {
+        ctx.memory.write::<u8>(px_addr + i, 255);
+    }
+    glEnable(&mut ctx, e::TEXTURE_2D);
+    glBindTexture(&mut ctx, e::TEXTURE_2D, 1);
+    glTexImage2D(
+        &mut ctx,
+        e::TEXTURE_2D,
+        0,
+        e::RGBA,
+        1,
+        1,
+        0,
+        e::RGBA,
+        e::UNSIGNED_BYTE,
+        px_addr,
+    );
+    glTexEnvi(&mut ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glTexEnvi(&mut ctx, GL_TEXTURE_ENV, GL_SRC0_RGB, GL_TEXTURE);
+    glTexEnvf(&mut ctx, GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0);
+    glDrawArrays(&mut ctx, e::TRIANGLES, 0, 3);
+    let mods_after_first = with(|f| f.modules.len()).unwrap_or(0);
+
+    // Mutate combine-only settings while still in GL_MODULATE -> must reuse exact same shader!
+    glTexEnvi(&mut ctx, GL_TEXTURE_ENV, GL_SRC0_RGB, GL_CONSTANT);
+    glTexEnvf(&mut ctx, GL_TEXTURE_ENV, GL_RGB_SCALE, 4.0);
+    glDrawArrays(&mut ctx, e::TRIANGLES, 0, 3);
+    assert_eq!(
+        with(|f| f.modules.len()).unwrap_or(0),
+        mods_after_first,
+        "unused combine fields under GL_MODULATE must not compile a second shader (Y10)"
+    );
+
+    // Under GL_COMBINE + GL_REPLACE, changing unused SRC2_RGB must reuse exact same shader!
+    glTexEnvi(&mut ctx, GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+    glTexEnvi(&mut ctx, GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_REPLACE);
+    glTexEnvi(&mut ctx, GL_TEXTURE_ENV, GL_SRC2_RGB, GL_CONSTANT);
+    glDrawArrays(&mut ctx, e::TRIANGLES, 0, 3);
+    let mods_replace = with(|f| f.modules.len()).unwrap_or(0);
+    glTexEnvi(&mut ctx, GL_TEXTURE_ENV, GL_SRC2_RGB, GL_PRIMARY_COLOR);
+    glDrawArrays(&mut ctx, e::TRIANGLES, 0, 3);
+    assert_eq!(
+        with(|f| f.modules.len()).unwrap_or(0),
+        mods_replace,
+        "unused SRC2_RGB under GL_REPLACE must not compile a second shader (Y10)"
+    );
+}

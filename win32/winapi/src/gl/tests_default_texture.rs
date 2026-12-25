@@ -1,6 +1,7 @@
 use super::exports::{
     TEST_SERIAL, fresh, glBindTexture, glCopyTexImage2D, glDeleteTextures, glGetError,
     glGetTexLevelParameteriv, glIsTexture, glTexImage2D, glTexImage3DEXT, glTexParameteri,
+    glTexSubImage2D, glTexSubImage3D,
 };
 use super::{e, with};
 
@@ -87,4 +88,76 @@ fn default_texture_zero_is_per_target_and_cannot_be_deleted() {
     assert_eq!(ctx.memory.read::<i32>(out), 8);
     glGetTexLevelParameteriv(ctx, e::TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, out);
     assert_eq!(ctx.memory.read::<i32>(out), 6);
+}
+
+#[test]
+fn tex_sub_image_validates_bounds_before_unpacking_pixels() {
+    let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = crate::test_util::context();
+    let ctx = &mut ctx;
+    fresh();
+
+    let px = 0x3000u32;
+    glBindTexture(ctx, e::TEXTURE_2D, 1);
+    glTexImage2D(
+        ctx,
+        e::TEXTURE_2D,
+        0,
+        e::RGBA,
+        4,
+        4,
+        0,
+        e::RGBA,
+        e::UNSIGNED_BYTE,
+        px,
+    );
+    assert_eq!(glGetError(ctx), 0);
+
+    // Y5: huge 20000x20000 sub-image with an invalid pointer MUST fail with GL_INVALID_VALUE
+    // before attempting to allocate 1.6 GiB or read guest memory.
+    glTexSubImage2D(
+        ctx,
+        e::TEXTURE_2D,
+        0,
+        0,
+        0,
+        20_000,
+        20_000,
+        e::RGBA,
+        e::UNSIGNED_BYTE,
+        0xDEAD_0000,
+    );
+    assert_eq!(glGetError(ctx), 0x0501);
+
+    // Same for 3D texture sub-image.
+    glBindTexture(ctx, e::TEXTURE_3D, 2);
+    glTexImage3DEXT(
+        ctx,
+        e::TEXTURE_3D,
+        0,
+        e::RGBA,
+        2,
+        2,
+        2,
+        0,
+        e::RGBA,
+        e::UNSIGNED_BYTE,
+        px,
+    );
+    assert_eq!(glGetError(ctx), 0);
+    glTexSubImage3D(
+        ctx,
+        e::TEXTURE_3D,
+        0,
+        0,
+        0,
+        0,
+        20_000,
+        20_000,
+        2,
+        e::RGBA,
+        e::UNSIGNED_BYTE,
+        0xDEAD_0000,
+    );
+    assert_eq!(glGetError(ctx), 0x0501);
 }
