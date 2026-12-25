@@ -115,6 +115,7 @@ pub fn take_error() -> u32 {
 /// False, with GL_INVALID_OPERATION, between glBegin and glEnd: for every command 2.6.3 doesn't
 /// allow there.
 pub fn outside_begin_end() -> bool {
+    super::contexts::check_current();
     let inside = with(|s| s.inside);
     if inside {
         error(GL_INVALID_OPERATION);

@@ -189,6 +189,21 @@ pub fn touch() {
     });
 }
 
+/// Whether a context is current; GL calls without one are reported (module comment).
+// provenance: wine-informed dlls/opengl32/wgl.c
+pub fn check_current() {
+    if !crate::opengl32_core::active()
+        && !crate::gl::active()
+        && any()
+        && with(|r| r.current.is_none())
+    {
+        crate::faked::faked!(
+            "opengl32",
+            "GL call with no context current: applied to the last current one (Windows ignores it)"
+        );
+    }
+}
+
 /// Load context `h` and its share group into the front, putting back the ones loaded.
 fn load(h: u32) {
     let Some((mut state, group)) = with(|r| {
