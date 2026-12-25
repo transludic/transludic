@@ -7,8 +7,32 @@
 
 use runtime::Context;
 
+mod date;
+pub use date::*;
+mod errorinfo;
+pub use errorinfo::*;
 mod safearray;
 pub use safearray::*;
+mod variant;
+pub use variant::*;
+mod variant_ops;
+pub use variant_ops::*;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_date.rs"]
+mod tests_date;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_variant_ops.rs"]
+mod tests_variant_ops;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_errorinfo.rs"]
+mod tests_errorinfo;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_variant_change.rs"]
+mod tests_variant_change;
 
 #[cfg(test)]
 #[path = "oleaut32/tests_safearray.rs"]
@@ -17,6 +41,18 @@ mod tests_safearray;
 #[cfg(test)]
 #[path = "oleaut32/tests_safearray_copy.rs"]
 mod tests_safearray_copy;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_named_exports.rs"]
+mod tests_named_exports;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_var_i8.rs"]
+mod tests_var_i8;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_safearray_record.rs"]
+mod tests_safearray_record;
 
 /// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
 /// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
@@ -119,23 +155,6 @@ pub fn ordinal150(ctx: &mut Context, psz: u32, len: u32) -> u32 {
     alloc_bstr(ctx, len, psz)
 }
 
-/// GetErrorInfo (ordinal 200, ole32's): a reserved value other than 0 or a NULL out pointer is
-/// E_INVALIDARG; otherwise the thread's error object, which nothing sets here (SetErrorInfo
-/// isn't exported), so *ppErrInfo = NULL and S_FALSE.
-// provenance: wine-informed dlls/combase/errorinfo.c GetErrorInfo
-// Wine: dlls/combase/errorinfo.c GetErrorInfo (no error info: NULL, S_FALSE)
-#[win32_derive::dllexport]
-pub fn ordinal200(ctx: &mut Context, dwReserved: u32, pperrinfo: u32) -> u32 {
-    const E_INVALIDARG: u32 = 0x8007_0057;
-    if dwReserved != 0 || pperrinfo == 0 {
-        return E_INVALIDARG;
-    }
-    if !crate::guest::write_bytes(&mut ctx.memory, pperrinfo, &0u32.to_le_bytes()) {
-        return E_INVALIDARG;
-    }
-    1 // S_FALSE
-}
-
 /// VariantInit (ordinal 8): VT_EMPTY.
 #[win32_derive::dllexport]
 pub fn ordinal8(ctx: &mut Context, pvarg: u32) -> u32 {
@@ -206,24 +225,13 @@ pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
     alloc_bstr(ctx, bytes, strIn)
 }
 
-/// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH), refused through
-/// faked! (Wine's dlls/oleaut32/variant.c VariantChangeTypeEx converts between the VARIANT
-/// types). id Tech 4's WMI query for the video memory fails before needing one.
+/// VariantChangeType (ordinal 12): delegates to VariantChangeTypeEx with LOCALE_USER_DEFAULT.
+// provenance: wine-informed dlls/oleaut32/variant.c VariantChangeType
 // Wine: dlls/oleaut32/variant.c VariantChangeType
 #[win32_derive::dllexport]
-pub fn ordinal12(
-    _ctx: &mut Context,
-    _pvargDest: u32,
-    _pvarSrc: u32,
-    _wFlags: u16,
-    _vt: u16,
-) -> u32 {
-    crate::faked::faked!(
-        kind: "refused",
-        "oleaut32",
-        "VariantChangeType: no conversions (DISP_E_TYPEMISMATCH)"
-    );
-    0x8002_0005
+pub fn ordinal12(ctx: &mut Context, pvargDest: u32, pvarSrc: u32, wFlags: u16, vt: u16) -> u32 {
+    const LOCALE_USER_DEFAULT: u32 = 0x0400;
+    VariantChangeTypeEx(ctx, pvargDest, pvarSrc, LOCALE_USER_DEFAULT, wFlags, vt)
 }
 
 /// SysReAllocStringLen (ordinal 5): *pbstr becomes a BSTR of `len` characters from `psz`, or
@@ -292,6 +300,123 @@ pub fn ordinal5(ctx: &mut Context, pbstr: u32, psz: u32, len: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn ordinal7(ctx: &mut Context, bstr: u32) -> u32 {
     ordinal149(ctx, bstr) >> 1
+}
+
+/// SysReAllocString (ordinal 3): replaces `*pbstr` with a new BSTR copied from `psz` (NULL
+/// frees `*pbstr` and sets it to NULL). Returns 1 on success, 0 if `pbstr` is NULL/unreadable
+/// or allocating a non-NULL `psz` fails. Allocates the new string before freeing the old so
+/// aliasing `psz` into `*pbstr` is safe.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysReAllocString
+// Wine: dlls/oleaut32/oleaut.c SysReAllocString (NULL pbstr -> 0; frees *pbstr, *pbstr = SysAllocString(str), returns 1)
+#[win32_derive::dllexport]
+pub fn ordinal3(ctx: &mut Context, pbstr: u32, psz: u32) -> u32 {
+    if pbstr == 0 {
+        return 0;
+    }
+    let Some(old) = crate::guest::user_bytes(&ctx.memory, pbstr, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    else {
+        crate::guest::bad_pointer("SysReAllocString", pbstr);
+        return 0;
+    };
+    let new = ordinal2(ctx, psz);
+    if psz != 0 && new == 0 {
+        return 0;
+    }
+    ordinal6(ctx, old);
+    if !crate::guest::write_user(&mut ctx.memory, pbstr, &new.to_le_bytes()) {
+        ordinal6(ctx, new);
+        return 0;
+    }
+    1
+}
+
+/// SysAllocString by name (ordinal 2).
+// Wine: dlls/oleaut32/oleaut32.spec 2 SysAllocString
+#[win32_derive::dllexport]
+pub fn SysAllocString(ctx: &mut Context, psz: u32) -> u32 {
+    ordinal2(ctx, psz)
+}
+
+/// SysReAllocString by name (ordinal 3).
+// Wine: dlls/oleaut32/oleaut32.spec 3 SysReAllocString
+#[win32_derive::dllexport]
+pub fn SysReAllocString(ctx: &mut Context, pbstr: u32, psz: u32) -> u32 {
+    ordinal3(ctx, pbstr, psz)
+}
+
+/// SysReAllocStringLen by name (ordinal 5).
+// Wine: dlls/oleaut32/oleaut32.spec 5 SysReAllocStringLen
+#[win32_derive::dllexport]
+pub fn SysReAllocStringLen(ctx: &mut Context, pbstr: u32, psz: u32, len: u32) -> u32 {
+    ordinal5(ctx, pbstr, psz, len)
+}
+
+/// SysFreeString by name (ordinal 6).
+// Wine: dlls/oleaut32/oleaut32.spec 6 SysFreeString
+#[win32_derive::dllexport]
+pub fn SysFreeString(ctx: &mut Context, bstrString: u32) {
+    ordinal6(ctx, bstrString);
+}
+
+/// SysStringLen by name (ordinal 7).
+// Wine: dlls/oleaut32/oleaut32.spec 7 SysStringLen
+#[win32_derive::dllexport]
+pub fn SysStringLen(ctx: &mut Context, bstr: u32) -> u32 {
+    ordinal7(ctx, bstr)
+}
+
+/// VariantChangeType by name (ordinal 12).
+// Wine: dlls/oleaut32/oleaut32.spec 12 VariantChangeType
+#[win32_derive::dllexport]
+pub fn VariantChangeType(
+    ctx: &mut Context,
+    pvargDest: u32,
+    pvarSrc: u32,
+    wFlags: u16,
+    vt: u16,
+) -> u32 {
+    ordinal12(ctx, pvargDest, pvarSrc, wFlags, vt)
+}
+
+/// SysStringByteLen by name (ordinal 149).
+// Wine: dlls/oleaut32/oleaut32.spec 149 SysStringByteLen
+#[win32_derive::dllexport]
+pub fn SysStringByteLen(ctx: &mut Context, bstr: u32) -> u32 {
+    ordinal149(ctx, bstr)
+}
+
+/// SysAllocStringByteLen by name (ordinal 150).
+// Wine: dlls/oleaut32/oleaut32.spec 150 SysAllocStringByteLen
+#[win32_derive::dllexport]
+pub fn SysAllocStringByteLen(ctx: &mut Context, psz: u32, len: u32) -> u32 {
+    ordinal150(ctx, psz, len)
+}
+
+/// VarI8FromI1 (ordinal 342): sign-extends an 8-bit signed integer (`VT_I1`) into a 64-bit
+/// signed integer (`VT_I8`). Also enables Wine's `has_i8` feature probe in safearray/vartest.
+// provenance: wine-informed dlls/oleaut32/vartype.c VarI8FromI1
+// Wine: dlls/oleaut32/vartype.c VarI8FromI1, oleaut32.spec 342 VarI8FromI1
+#[win32_derive::dllexport]
+pub fn VarI8FromI1(ctx: &mut Context, cIn: u32, pi64Out: u32) -> u32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    if pi64Out == 0 {
+        return E_INVALIDARG;
+    }
+    let val = i64::from(cIn as i8);
+    if !crate::guest::write_user(&mut ctx.memory, pi64Out, &val.to_le_bytes()) {
+        crate::guest::bad_pointer("VarI8FromI1", pi64Out);
+        return E_INVALIDARG;
+    }
+    0 // S_OK
+}
+
+/// VarI8FromI1 by ordinal (342).
+// Wine: dlls/oleaut32/oleaut32.spec 342 VarI8FromI1
+#[win32_derive::dllexport]
+pub fn ordinal342(ctx: &mut Context, cIn: u32, pi64Out: u32) -> u32 {
+    VarI8FromI1(ctx, cIn, pi64Out)
 }
 
 /// Whether VariantClear and VariantCopy take a VARTYPE: no VT_VECTOR or VT_RESERVED, no
@@ -417,10 +542,12 @@ mod retro_tests;
 
 #[cfg(test)]
 mod change_type_tests {
-    /// VariantChangeType is refused (DISP_E_TYPEMISMATCH) and the refusal is a faked site.
+    /// VariantChangeType refuses unimplemented conversions (e.g. VT_DATE -> VT_BSTR) through faked!.
     #[test]
-    fn variant_change_type_refused_as_faked() {
+    fn variant_change_type_unsupported_is_faked() {
         let mut ctx = crate::test_util::context();
+        ctx.memory.write::<[u32; 4]>(0x2010, [7, 0, 0, 0]); // VT_DATE
+        ctx.memory.write::<[u32; 4]>(0x2000, [0; 4]);
         assert_eq!(
             super::ordinal12(&mut ctx, 0x2000, 0x2010, 0, 8),
             0x8002_0005
@@ -429,7 +556,7 @@ mod change_type_tests {
             crate::faked::snapshot()
                 .iter()
                 .any(|(_, area, what, _)| *area == "oleaut32"
-                    && what.starts_with("VariantChangeType: no conversions"))
+                    && what.starts_with("VariantChangeTypeEx:"))
         );
     }
 }

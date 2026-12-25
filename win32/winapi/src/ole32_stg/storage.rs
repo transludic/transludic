@@ -822,6 +822,119 @@ pub fn stg_create_docfile(
     open_root(ctx, backing, Compound::new(), mode, true, ppstgOpen)
 }
 
+/// StgCreateStorageEx: creates a compound-file storage (`STGFMT_STORAGE` or `STGFMT_DOCFILE`),
+/// validating `stgfmt`, `grfAttrs`, `pStgOptions->ulSectorSize` (512 or 4096), `reserved`, and
+/// `riid` (`IID_IStorage` or `IID_IUnknown`), then delegating to `stg_create_docfile`.
+// provenance: wine-informed dlls/ole32/storage32.c StgCreateStorageEx, create_storagefile
+// Wine: dlls/ole32/storage32.c StgCreateStorageEx
+#[allow(clippy::too_many_arguments)]
+pub fn stg_create_storage_ex(
+    ctx: &mut Context,
+    pwcsName: u32,
+    grfMode: u32,
+    stgfmt: u32,
+    grfAttrs: u32,
+    pStgOptions: u32,
+    reserved: u32,
+    riid: u32,
+    ppObjectOpen: u32,
+) -> u32 {
+    const STGFMT_STORAGE: u32 = 0;
+    const STGFMT_DOCFILE: u32 = 5;
+
+    if (stgfmt != STGFMT_STORAGE && stgfmt != STGFMT_DOCFILE) || grfAttrs != 0 {
+        return STG_E_INVALIDPARAMETER;
+    }
+    if ppObjectOpen == 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    if reserved != 0 {
+        return STG_E_INVALIDPARAMETER;
+    }
+    if pStgOptions != 0 {
+        let sector_size = pStgOptions
+            .checked_add(4)
+            .and_then(|addr| crate::guest::user_bytes(&ctx.memory, addr, 4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes);
+        match sector_size {
+            Some(512) => {}
+            Some(4096) => {
+                crate::faked::faked!(
+                    "ole32",
+                    "StgCreateStorageEx: ulSectorSize=4096 accepted but v3 512-byte sectors are used"
+                );
+            }
+            _ => return STG_E_INVALIDPARAMETER,
+        }
+    }
+    if riid == 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    let Some(iid) = iid_at(ctx, riid) else {
+        return STG_E_INVALIDPOINTER;
+    };
+    if iid != IID_ISTORAGE && iid != IID_IUNKNOWN {
+        put32(ctx, ppObjectOpen, 0);
+        return E_NOINTERFACE;
+    }
+    stg_create_docfile(ctx, pwcsName, grfMode, 0, ppObjectOpen)
+}
+
+/// StgOpenStorageEx: opens an existing compound-file storage (`STGFMT_STORAGE`, `STGFMT_DOCFILE`,
+/// or `STGFMT_ANY`), validating `stgfmt`, `grfAttrs`, `reserved`, and `riid`, then delegating to
+/// `stg_open_storage`.
+// provenance: wine-informed dlls/ole32/storage32.c StgOpenStorageEx
+// Wine: dlls/ole32/storage32.c StgOpenStorageEx
+#[allow(clippy::too_many_arguments)]
+pub fn stg_open_storage_ex(
+    ctx: &mut Context,
+    pwcsName: u32,
+    grfMode: u32,
+    stgfmt: u32,
+    grfAttrs: u32,
+    _pStgOptions: u32,
+    reserved: u32,
+    riid: u32,
+    ppObjectOpen: u32,
+) -> u32 {
+    const STGFMT_STORAGE: u32 = 0;
+    const STGFMT_FILE: u32 = 3;
+    const STGFMT_ANY: u32 = 4;
+    const STGFMT_DOCFILE: u32 = 5;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+
+    if stgfmt != STGFMT_DOCFILE && grfAttrs != 0 {
+        return STG_E_INVALIDPARAMETER;
+    }
+    match stgfmt {
+        STGFMT_STORAGE | STGFMT_ANY => {}
+        STGFMT_DOCFILE => {
+            if grfAttrs != 0 && grfAttrs != FILE_FLAG_NO_BUFFERING {
+                return STG_E_INVALIDPARAMETER;
+            }
+        }
+        STGFMT_FILE | _ => return STG_E_INVALIDPARAMETER,
+    }
+    if ppObjectOpen == 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    if reserved != 0 {
+        return STG_E_INVALIDPARAMETER;
+    }
+    if riid == 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    let Some(iid) = iid_at(ctx, riid) else {
+        return STG_E_INVALIDPOINTER;
+    };
+    if iid != IID_ISTORAGE && iid != IID_IUNKNOWN {
+        put32(ctx, ppObjectOpen, 0);
+        return E_NOINTERFACE;
+    }
+    stg_open_storage(ctx, pwcsName, 0, grfMode, 0, 0, ppObjectOpen)
+}
+
 // Wine: dlls/ole32/storage32.c StgOpenStorage (pstgPriority: its file name; NULL name
 // STG_E_INVALIDNAME, NULL out STG_E_INVALIDPOINTER, reserved STG_E_INVALIDPARAMETER; PRIORITY
 // with TRANSACTED/SIMPLE/NOSCRATCH/NOSNAPSHOT or non-READ STG_E_INVALIDFLAG, with
@@ -2786,3 +2899,7 @@ pub mod IEnumSTATSTG {
 #[cfg(test)]
 #[path = "storage_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests_storage_ex.rs"]
+mod tests_storage_ex;

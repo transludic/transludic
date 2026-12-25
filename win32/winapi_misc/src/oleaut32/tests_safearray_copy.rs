@@ -444,8 +444,8 @@ fn vartype_and_iid_as_wine() {
     });
 }
 
-/// Wine: test_SafeArrayCreateEx's record part. The IRecordInfo pointer is stored, AddRef'd and
-/// Released as Wine does; creating a record array with one is refused through faked!.
+/// Wine: test_SafeArrayCreateEx's record part. A NULL IRecordInfo fails; setting, getting,
+/// AddRef'ing and Releasing an IRecordInfo on a descriptor works as Wine does.
 #[test]
 fn record_info_and_refused_record_create() {
     in_own_process("record_info_and_refused_record_create", || {
@@ -454,12 +454,6 @@ fn record_info_and_refused_record_create() {
         set_bounds(&mut ctx, &[(2, 0)]);
         assert_eq!(SafeArrayCreateEx(&mut ctx, VT_RECORD, 1, SAB, 0), 0);
         assert_eq!(SafeArrayCreateVectorEx(&mut ctx, VT_RECORD, 0, 2, 0), 0);
-        assert!(!faked("SafeArrayCreateEx/CreateVectorEx"));
-        assert_eq!(SafeArrayCreateEx(&mut ctx, VT_RECORD, 1, SAB, rec), 0);
-        assert_eq!(SafeArrayCreateVectorEx(&mut ctx, VT_RECORD, 0, 2, rec), 0);
-        assert!(faked(
-            "SafeArrayCreateEx/CreateVectorEx: a VT_RECORD array with an IRecordInfo"
-        ));
         assert!(
             calls.borrow().is_empty(),
             "nothing called on the IRecordInfo"
@@ -726,14 +720,13 @@ fn review_round2() {
     });
 }
 
-/// VariantChangeTypeEx converts nothing here (DISP_E_TYPEMISMATCH, its own faked!); by name
-/// and as ordinal 147.
+/// VariantChangeTypeEx converts VT_I4 to VT_BSTR by name and ordinal 147, and refuses
+/// unimplemented types (e.g. VT_DECIMAL) through faked!.
 #[test]
 fn change_type_ex_refused_as_faked() {
     in_own_process("change_type_ex_refused_as_faked", || {
         let mut ctx = setup();
-        ctx.memory
-            .write::<[u32; 4]>(VAL, [u32::from(VT_I4), 0, 5, 0]);
+        ctx.memory.write::<[u32; 4]>(VAL, [14, 0, 0, 0]); // VT_DECIMAL
         ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
         assert_eq!(
             VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BSTR),
@@ -743,7 +736,7 @@ fn change_type_ex_refused_as_faked() {
             ordinal147(&mut ctx, OUT, VAL, 0, 0, VT_BSTR),
             DISP_E_TYPEMISMATCH
         );
-        assert!(faked("VariantChangeTypeEx: no conversions"));
+        assert!(faked("VariantChangeTypeEx:"));
     });
 }
 

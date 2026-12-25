@@ -1,10 +1,24 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
+mod dragdrop;
+pub use dragdrop::*;
+mod malloc;
+pub use malloc::*;
+mod propvariant;
+pub use propvariant::*;
 mod security;
 pub use security::*;
 #[cfg(test)]
+mod tests_com_misc;
+#[cfg(test)]
+mod tests_malloc;
+#[cfg(test)]
 mod tests_mmdevapi;
+#[cfg(test)]
+mod tests_ole32_dragdrop;
+#[cfg(test)]
+mod tests_propvariant;
 
 const S_OK: u32 = 0;
 const S_FALSE: u32 = 1;
@@ -191,6 +205,10 @@ fn revoke_ended(ctx: &mut Context) {
         if let Some(filter) = apartments(|a| a.filters.remove(&apartment)) {
             crate::ole32_inproc::call_method(ctx, filter, 2, &[]);
         }
+        let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = g.as_mut() {
+            map.remove(&apartment);
+        }
     }
 }
 
@@ -305,6 +323,11 @@ pub fn OleUninitialize(ctx: &mut Context) {
 /// Whether this thread has called OleInitialize (Wine: COM_CurrentInfo()->ole_inits != 0).
 pub(crate) fn ole_initialized(ctx: &Context) -> bool {
     apartments(|a| a.ole_inits.get(&ctx.thread_id).is_some_and(|&n| n > 0))
+}
+
+/// Whether COM is initialized anywhere in the process (Wine: InternalIsProcessInitialized).
+pub(crate) fn com_process_initialized() -> bool {
+    apartments(|a| !a.threads.is_empty() || a.mta_usage > 0)
 }
 
 /// OleSetClipboard: puts `pDataObj`'s formats on the clipboard (NULL empties it). See
@@ -1102,96 +1125,176 @@ pub fn CoTaskMemFree(ctx: &mut Context, pv: u32) {
     crate::kernel32::HeapFree(ctx, heap, 0, crate::Ptr::new(pv));
 }
 
-/// PropVariantClear: the payload freed where it is memory (strings, CLSIDs and blobs from task
-/// memory, the process heap here; a BSTR as SysFreeString), then the 16 bytes zeroed (VT_EMPTY).
-/// Interfaces aren't released and vectors and arrays aren't freed (registered through faked!);
-/// an unknown type is STG_E_INVALIDPARAMETER. Issue 1108: it was a no-op.
-// provenance: wine-informed dlls/combase/combase.c PropVariantClear
-// Wine: dlls/combase/combase.c PropVariantClear
+/// CLSIDFromProgID: looks up `lpszProgID` in the registry (`HKCU\Software\Classes`, `HKCR`,
+/// `HKLM\Software\Classes`) via `clsid_from_progid`. NULL arguments return `E_INVALIDARG`;
+/// an unregistered ProgID zeroes `*lpclsid` and returns `CO_E_CLASSSTRING`.
+// provenance: wine-informed dlls/combase/combase.c CLSIDFromProgID
+// Wine: dlls/combase/combase.c CLSIDFromProgID
 #[win32_derive::dllexport]
-pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
-    const VT_LPSTR: u16 = 30;
-    const VT_LPWSTR: u16 = 31;
-    const VT_CLSID: u16 = 72;
-    const VT_BLOB: u16 = 65;
-    const VT_BLOB_OBJECT: u16 = 70;
-    const VT_BSTR: u16 = 8;
-    const STG_E_INVALIDPARAMETER: u32 = 0x8003_0057;
-    if pvar == 0 {
-        return 0;
+pub fn CLSIDFromProgID(ctx: &mut Context, lpszProgID: u32, lpclsid: u32) -> u32 {
+    const MAX_PROGID: usize = 256;
+    if lpszProgID == 0 || lpclsid == 0 {
+        return E_INVALIDARG;
     }
-    // Wine faults on a PROVARIANT outside memory; refused here.
-    if pvar < crate::guest::NULL_PAGE_END || crate::guest::bytes(&ctx.memory, pvar, 16).is_none() {
-        crate::guest::bad_pointer("PropVariantClear", pvar);
-        return STG_E_INVALIDPARAMETER;
+    if crate::guest::bytes(&ctx.memory, lpclsid, 16).is_none() {
+        return E_INVALIDARG;
     }
-    let vt = ctx.memory.read::<u16>(pvar);
-    let free = |ctx: &mut Context, p: u32| {
-        if p != 0 {
-            crate::kernel32::lock()
-                .process_heap
-                .free(&mut ctx.memory, p);
+    let mut text = Vec::new();
+    let mut readable = true;
+    for i in 0..=MAX_PROGID {
+        let ch = u32::try_from(i)
+            .ok()
+            .and_then(|n| n.checked_mul(2))
+            .and_then(|off| lpszProgID.checked_add(off))
+            .and_then(|addr| crate::guest::bytes(&ctx.memory, addr, 2))
+            .and_then(|b| <[u8; 2]>::try_from(b).ok())
+            .map(u16::from_le_bytes);
+        match ch {
+            None => {
+                readable = false;
+                break;
+            }
+            Some(0) => break,
+            Some(c) => text.push(c),
         }
+    }
+    if !readable {
+        crate::guest::bad_pointer("CLSIDFromProgID", lpszProgID);
+        crate::guest::write_bytes(&mut ctx.memory, lpclsid, &[0; 16]);
+        return CO_E_CLASSSTRING;
+    }
+    if !text.is_empty()
+        && text.len() < MAX_PROGID
+        && let Some(found) = clsid_from_progid(&text)
+    {
+        crate::guest::write_bytes(&mut ctx.memory, lpclsid, &found);
+        return S_OK;
+    }
+    crate::guest::write_bytes(&mut ctx.memory, lpclsid, &[0; 16]);
+    if !text.is_empty() {
+        crate::faked::faked!(
+            "ole32",
+            "CLSIDFromProgID: ProgID not in the registry here: CO_E_CLASSSTRING"
+        );
+    }
+    CO_E_CLASSSTRING
+}
+
+/// CLSIDFromProgIDEx: delegates to `CLSIDFromProgID`.
+// provenance: wine-informed dlls/combase/combase.c CLSIDFromProgIDEx
+// Wine: dlls/combase/combase.c CLSIDFromProgIDEx
+#[win32_derive::dllexport]
+pub fn CLSIDFromProgIDEx(ctx: &mut Context, lpszProgID: u32, lpclsid: u32) -> u32 {
+    CLSIDFromProgID(ctx, lpszProgID, lpclsid)
+}
+
+/// StringFromCLSID: allocates a 39-character UTF-16 braced GUID string via `CoTaskMemAlloc`
+/// and writes its address to `*lplpsz`.
+// provenance: wine-informed dlls/combase/combase.c StringFromCLSID
+// Wine: dlls/combase/combase.c StringFromCLSID (CoTaskMemAlloc(39 * sizeof(WCHAR)) + StringFromGUID2)
+#[win32_derive::dllexport]
+pub fn StringFromCLSID(ctx: &mut Context, rclsid: u32, lplpsz: u32) -> u32 {
+    const CHARS_IN_GUID: u32 = 39;
+    const E_OUTOFMEMORY: u32 = 0x8007_000e;
+    if rclsid == 0 || lplpsz == 0 {
+        return E_INVALIDARG;
+    }
+    if crate::guest::user_bytes(&ctx.memory, rclsid, 16).is_none() {
+        crate::guest::bad_pointer("StringFromCLSID", rclsid);
+        return E_INVALIDARG;
+    }
+    let buf = CoTaskMemAlloc(ctx, CHARS_IN_GUID.wrapping_mul(2));
+    if buf == 0 {
+        crate::guest::write_user(&mut ctx.memory, lplpsz, &0u32.to_le_bytes());
+        return E_OUTOFMEMORY;
+    }
+    StringFromGUID2(ctx, rclsid, buf, CHARS_IN_GUID as i32);
+    if !crate::guest::write_user(&mut ctx.memory, lplpsz, &buf.to_le_bytes()) {
+        CoTaskMemFree(ctx, buf);
+        crate::guest::bad_pointer("StringFromCLSID", lplpsz);
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+
+/// Per-apartment external strong lock counts: apartment_id -> (pUnk -> count).
+static EXTERNAL_LOCKS: std::sync::Mutex<
+    Option<crate::fxhash::FxHashMap<u64, crate::fxhash::FxHashMap<u32, u32>>>,
+> = std::sync::Mutex::new(None);
+
+/// CoLockObjectExternal: adds or removes an external strong reference on `pUnk` for the
+/// current COM apartment. Outside any apartment returns `CO_E_NOTINITIALIZED`.
+/// Note: `fLastUnlockReleases` controls stub-manager teardown on Windows when the final external
+/// lock is removed; winapi has no cross-apartment stub manager, so each unlock releases one
+/// strong reference held by this apartment.
+// provenance: wine-informed dlls/combase/combase.c CoLockObjectExternal
+// Wine: dlls/combase/combase.c CoLockObjectExternal (CO_E_NOTINITIALIZED outside apartment;
+// AddRef on lock, Release on unlock when locked)
+#[win32_derive::dllexport]
+pub fn CoLockObjectExternal(
+    ctx: &mut Context,
+    pUnk: u32,
+    fLock: u32,
+    _fLastUnlockReleases: u32,
+) -> u32 {
+    if pUnk == 0 {
+        return E_INVALIDARG;
+    }
+    let Some(apt) = apartment_id(ctx.thread_id) else {
+        return CO_E_NOTINITIALIZED;
     };
-    let mut hr = 0;
-    match vt {
-        // Scalars: VT_EMPTY..VT_UINT and VT_FILETIME hold no memory.
-        0..=7 | 10 | 11 | 14 | 16..=23 | 64 => {}
-        VT_LPSTR | VT_LPWSTR | VT_CLSID => {
-            let p = ctx.memory.read::<u32>(pvar.wrapping_add(8));
-            free(ctx, p);
-        }
-        VT_BLOB | VT_BLOB_OBJECT => {
-            let p = ctx.memory.read::<u32>(pvar.wrapping_add(12));
-            free(ctx, p);
-        }
-        VT_BSTR => {
-            let p = ctx.memory.read::<u32>(pvar.wrapping_add(8));
-            if p != 0 {
-                free(ctx, p.wrapping_sub(4));
-            }
-        }
-        // VT_CF: the CLIPDATA's data, then the CLIPDATA.
-        71 => {
-            let clip = ctx.memory.read::<u32>(pvar.wrapping_add(8));
-            if clip != 0 {
-                // CLIPDATA { cbSize, ulClipFmt, pClipData }: its data pointer at +8, if it's there.
-                let data = crate::guest::bytes(&ctx.memory, clip.wrapping_add(8), 4)
-                    .and_then(|b| b.try_into().ok())
-                    .map(u32::from_le_bytes);
-                if let Some(data) = data {
-                    free(ctx, data);
-                } else {
-                    crate::guest::bad_pointer("PropVariantClear(VT_CF)", clip);
+    if fLock != 0 {
+        guest_method(ctx, pUnk, 1, &[]);
+        let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = g.get_or_insert_with(Default::default);
+        let entry = map.entry(apt).or_default().entry(pUnk).or_insert(0);
+        *entry = entry.saturating_add(1);
+    } else {
+        let should_release = {
+            let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            let map = g.get_or_insert_with(Default::default);
+            if let Some(apt_locks) = map.get_mut(&apt) {
+                match apt_locks.get_mut(&pUnk) {
+                    Some(n) if *n > 0 => {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            apt_locks.remove(&pUnk);
+                        }
+                        if apt_locks.is_empty() {
+                            map.remove(&apt);
+                        }
+                        true
+                    }
+                    _ => false,
                 }
-                free(ctx, clip);
+            } else {
+                false
             }
-        }
-        // VT_DISPATCH, VT_UNKNOWN, VT_STREAM, VT_STORAGE...: Release isn't called.
-        9 | 13 | 66..=69 => {
-            crate::faked::faked!(
-                "ole32",
-                "PropVariantClear: an interface in the PROPVARIANT isn't released"
-            );
-        }
-        // A vector or array of a base type Wine's propvar_validatetype takes; others fall
-        // through to STG_E_INVALIDPARAMETER.
-        _ if (vt & 0xf000 == 0x1000
-            && matches!(vt & 0xfff, 2..=8 | 10..=12 | 16..=21 | 30 | 31 | 64 | 71 | 72))
-            || (vt & 0xf000 == 0x2000 && matches!(vt & 0xfff, 2..=14 | 16..=19 | 22 | 23)) =>
-        {
-            crate::faked::faked!(
-                "ole32",
-                "PropVariantClear: a vector or array's elements aren't freed"
-            );
-        }
-        _ => {
-            log::warn!("PropVariantClear: type {vt} isn't one");
-            hr = STG_E_INVALIDPARAMETER;
+        };
+        if should_release {
+            guest_method(ctx, pUnk, 2, &[]);
         }
     }
-    crate::guest::write_user(&mut ctx.memory, pvar, &[0; 16]);
-    hr
+    S_OK
+}
+
+/// CoFreeUnusedLibraries: unloads idle in-process COM servers (none unloaded here).
+// provenance: wine-informed dlls/combase/combase.c CoFreeUnusedLibraries
+// Wine: dlls/combase/combase.c CoFreeUnusedLibraries -> CoFreeUnusedLibrariesEx(INFINITE, 0)
+#[win32_derive::dllexport]
+pub fn CoFreeUnusedLibraries(ctx: &mut Context) {
+    CoFreeUnusedLibrariesEx(ctx, u32::MAX, 0);
+}
+
+/// CoFreeUnusedLibrariesEx: unloads idle in-process COM servers past `dwUnloadDelay`.
+// provenance: wine-informed dlls/combase/combase.c CoFreeUnusedLibrariesEx
+// Wine: dlls/combase/combase.c CoFreeUnusedLibrariesEx
+#[win32_derive::dllexport]
+pub fn CoFreeUnusedLibrariesEx(_ctx: &mut Context, _dwUnloadDelay: u32, _dwReserved: u32) {
+    crate::faked::faked!(
+        "ole32",
+        "CoFreeUnusedLibrariesEx: in-process COM server DLLs are not unloaded"
+    );
 }
 
 /// StringFromGUID2: "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" as UTF-16; its length with the NUL
@@ -1334,6 +1437,76 @@ pub fn StgCreateDocfile(
             kind: "refused",
             "ole32",
             "StgCreateDocfile: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
+}
+
+// Wine: dlls/ole32/storage32.c StgCreateStorageEx (ole32_stg/storage.rs)
+#[allow(clippy::too_many_arguments)]
+#[win32_derive::dllexport]
+pub fn StgCreateStorageEx(
+    ctx: &mut Context,
+    pwcsName: u32,
+    grfMode: u32,
+    stgfmt: u32,
+    grfAttrs: u32,
+    pStgOptions: u32,
+    reserved: u32,
+    riid: u32,
+    ppObjectOpen: u32,
+) -> u32 {
+    let hr = crate::ole32_stg::storage::stg_create_storage_ex(
+        ctx,
+        pwcsName,
+        grfMode,
+        stgfmt,
+        grfAttrs,
+        pStgOptions,
+        reserved,
+        riid,
+        ppObjectOpen,
+    );
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "StgCreateStorageEx: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
+}
+
+// Wine: dlls/ole32/storage32.c StgOpenStorageEx (ole32_stg/storage.rs)
+#[allow(clippy::too_many_arguments)]
+#[win32_derive::dllexport]
+pub fn StgOpenStorageEx(
+    ctx: &mut Context,
+    pwcsName: u32,
+    grfMode: u32,
+    stgfmt: u32,
+    grfAttrs: u32,
+    pStgOptions: u32,
+    reserved: u32,
+    riid: u32,
+    ppObjectOpen: u32,
+) -> u32 {
+    let hr = crate::ole32_stg::storage::stg_open_storage_ex(
+        ctx,
+        pwcsName,
+        grfMode,
+        stgfmt,
+        grfAttrs,
+        pStgOptions,
+        reserved,
+        riid,
+        ppObjectOpen,
+    );
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "StgOpenStorageEx: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
         );
     }
     hr
@@ -1552,6 +1725,7 @@ pub fn CoSetProxyBlanket(
 #[cfg(test)]
 #[path = "ole32_msgfilter_tests.rs"]
 mod msgfilter_tests;
+#[cfg(test)]
 #[path = "ole32_refusal_tests.rs"]
 mod refusal_tests;
 #[cfg(test)]

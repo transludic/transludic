@@ -245,6 +245,12 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // File-backed COM IStream for shlwapi's SHCreateStreamOnFile* (shlwapi_stream.rs), under its
     // own pseudo-DLL "shlwapi_stream" so existing shlwapi importers keep their builtin numbering.
     ("shlwapi_stream", shlwapi_stream::FileStream::EXPORTS),
+    // CoGetMalloc's singleton IMalloc COM interface (ole32/malloc.rs).
+    ("ole32", ole32::IMalloc::EXPORTS),
+    // CreateErrorInfo's COM interfaces (oleaut32/errorinfo.rs).
+    ("oleaut32", oleaut32::IErrorInfo::EXPORTS),
+    ("oleaut32", oleaut32::ICreateErrorInfo::EXPORTS),
+    ("oleaut32", oleaut32::ISupportErrorInfo::EXPORTS),
 ];
 
 /// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may
