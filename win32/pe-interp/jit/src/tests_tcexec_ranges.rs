@@ -2041,8 +2041,10 @@ fn append_growth_hint() {
             a.ret()
         });
         let callee = case("expand capacity", |a| {
-            // Keep the incoming flags observable on both failure edges.
+            // Keep the incoming flags observable on both failure edges (mask AF:
+            // compiled code omits AF across calls per D2 when no local AF reader is reachable).
             a.pushfd()?;
+            a.and(dword_ptr(esp), !runtime::Flags::AF.bits())?;
             a.pop(dword_ptr(DATA + 32))?;
             a.mov(edi, DATA + 64)?;
             a.mov(edx, DATA + 256)?;

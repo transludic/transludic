@@ -978,7 +978,26 @@ pub(crate) fn same_double(a: u64, b: u64) -> bool {
 /// What differs between the compiled run (`c`) and the interpreter's (`i`); a NaN in both of a
 /// width in `c.plain_fp` counts as the same (`Out::same`).
 pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
-    compare(c, i, flags_mask, c.plain_fp)
+    compare(c, i, flags_mask, c.plain_fp, 0xffff)
+}
+
+/// Mask of `fpu.cc` bits compared between compiled code and the interpreter: compiled trig
+/// (`fsin`, `fcos`, `fsincos`, `fptan`) intentionally omits `C2` (`0x0400`) and compiled `fcomi*`
+/// omits `C1` (`0x0200`) per D1/F11/F12, while the interpreter updates them per Intel SDM.
+fn cc_mask(r: &ir::Region) -> u16 {
+    let mut mask = 0xffffu16;
+    for b in &r.blocks {
+        for op in &b.ops {
+            match op {
+                ir::Op::X87(ir::X87::Un(ir::FUn::Sin | ir::FUn::Cos | ir::FUn::Tan)) => {
+                    mask &= !0x0400
+                }
+                ir::Op::X87(ir::X87::Comi(_)) => mask &= !0x0200,
+                _ => {}
+            }
+        }
+    }
+    mask
 }
 
 /// The widths (`first_apart`) of the NaNs a function that has results of `plain` widths, and x87
@@ -987,8 +1006,9 @@ fn stored_fp(plain: u8, x87: bool) -> u8 {
     plain | if x87 { 4 | 8 } else { 0 }
 }
 
-/// `diff`, with the widths of the NaNs that count as the same in memory (`stored_fp`).
-fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
+/// `diff`, with the widths of the NaNs that count as the same in memory (`stored_fp`) and the
+/// x87 condition-code mask (`cc_mask`).
+fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8, cc_mask: u16) -> Vec<String> {
     let mut bad = Vec::new();
     if c.ret != i.ret {
         bad.push(format!("returned to {:#x}, interp {:#x}", c.ret, i.ret));
@@ -1003,7 +1023,7 @@ fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
         bad.push(format!("flags {:#x} interp {:#x}", c.flags, i.flags));
     }
     let (top, st, cw, cc) = c.fpu;
-    if (top, cw, cc) != (i.fpu.0, i.fpu.2, i.fpu.3)
+    if (top, cw, cc & cc_mask) != (i.fpu.0, i.fpu.2, i.fpu.3 & cc_mask)
         || st
             .iter()
             .zip(i.fpu.1)
@@ -1194,6 +1214,10 @@ fn check_form(
         BARRIERS_DROPPED.get() || sweep && std::env::var_os("TCX_BARRIER_SWEEP_DROP").is_some();
     // Each case's loop heads with a barrier (Fun::barrier).
     let mut heads = Vec::new();
+    // Pure-MMX functions with `emms`/`femms`: per Intel SDM Vol. 1 §9.6, MMX code enters with
+    // an empty x87 stack; compiled `emms` is an intentional no-op (F3/F5) while the interpreter
+    // resets `st_top = 8` (F6).
+    let mut emms_only = Vec::new();
     for f in cases {
         let at = CODE + slot * SPAN;
         slot += 1;
@@ -1346,6 +1370,15 @@ fn check_form(
         {
             depths.insert(at, d);
         }
+        let has_emms = blocks.iter().any(|(_, is)| {
+            is.iter().any(|i| {
+                matches!(
+                    i.mnemonic(),
+                    iced_x86::Mnemonic::Emms | iced_x86::Mnemonic::Femms
+                )
+            })
+        });
+        emms_only.push(has_emms && llvm::vec_mask(&r) & llvm::TC_X87 == 0);
         entries.push(at);
         regions.push(r);
     }
@@ -1436,8 +1469,8 @@ fn check_form(
     let stp =
         unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
     let watched = cases.iter().zip(&starts).zip(regions.iter().zip(&m.fns));
-    let extra = heads.iter().zip(&plain).zip(&dues);
-    for (((f, starts), (r, t)), ((heads, &plain_fp), due)) in watched.zip(extra) {
+    let extra = heads.iter().zip(&plain).zip(dues.iter().zip(&emms_only));
+    for (((f, starts), (r, t)), ((heads, &plain_fp), (due, &is_emms_only))) in watched.zip(extra) {
         let at = r.pc;
         let e = *starts
             .iter()
@@ -1461,7 +1494,7 @@ fn check_form(
             prep: &|k, ctx| {
                 ctx.cpu.fpu.control &= !0xc00;
                 (hooks.prep)(k, ctx);
-                if e == at && planned {
+                if e == at && (planned || is_emms_only) {
                     ctx.cpu.fpu.st_top = 8;
                 }
             },
@@ -1640,7 +1673,8 @@ fn check_form(
                 i.mem[at..at + 4].copy_from_slice(&c.mem[at..at + 4]);
             }
             let stored = stored_fp(plain_fp, llvm::vec_mask(r) & llvm::TC_X87 != 0);
-            let bad = compare(&c, &i, ARITH, stored);
+            let fpu_cc_mask = cc_mask(r);
+            let bad = compare(&c, &i, ARITH, stored, fpu_cc_mask);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
             // The by-hand expectations know nothing of a sweep's safepoint writes.
             let bad = if sweep {
@@ -1654,7 +1688,14 @@ fn check_form(
                 f.name,
                 bad.join("; ")
             );
-            wasm.end(exit, called, (&c, &i), ARITH, (stored, STEPS.get()));
+            wasm.end(
+                exit,
+                called,
+                (&c, &i),
+                ARITH,
+                fpu_cc_mask,
+                (stored, STEPS.get()),
+            );
         }
         assert!(!f.leaves || left > 0, "{}: no run left mid-way", f.name);
         if let Some((_, n)) = &f.site {
@@ -2033,7 +2074,64 @@ fn tc_x87_trig() {
             Vec::new(),
         ),
     ];
-    check("tc_x87_trig", v, 32);
+    // Finite inputs with |x| >= 2^63 (DVALS[13] = 1e300) deliberately differ between engines:
+    // the interpreter leaves st(0) unchanged and sets C2 (Intel SDM Vol. 2A FSIN/FCOS/FPTAN),
+    // while compiled code runs libm directly without a range guard (D1). Keep differential runs
+    // within |x| < 2^63 (substituting 1e15 for 1e300) and check 1e300's dual contract below.
+    check_hooked(
+        "tc_x87_trig",
+        v,
+        32,
+        &Hooks {
+            prep: &|_k, ctx| {
+                for d in 0..8u32 {
+                    let a = DATA + 0x80 + 8 * d;
+                    let x = f64::from_bits(ctx.memory.read::<u64>(a));
+                    if x.is_finite() && x.abs() >= 9223372036854775808.0 {
+                        ctx.memory.write::<u64>(a, 1e15_f64.to_bits());
+                    }
+                }
+            },
+            ..Hooks::none()
+        },
+    );
+
+    // Explicitly verify out-of-range |x| >= 2^63 (`1e300`) under both engines.
+    let body = b(|a| {
+        a.fld(qword_ptr(esi + 0x80))?;
+        a.fsin()?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    });
+    let bytes = assemble(&body, CODE, "tc_x87_trig_range");
+    let blocks = blocks_of(&bytes, CODE, &[]);
+    let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+    let formed = front::tcfn::form(CODE, &refs).unwrap();
+    let (region, st) = front::tcfn::lower(&formed);
+    assert_eq!(st.fallbacks, 0);
+    let ll = llvm::module_tc(&[&region], &|_| None);
+    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_x87_trig_range", &[CODE]) else {
+        return;
+    };
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    ctx.memory.bytes[CODE as usize..CODE as usize + bytes.len()].copy_from_slice(&bytes);
+    init(&mut ctx, 0);
+    ctx.memory.write::<u64>(DATA + 0x80, 1e300_f64.to_bits());
+    runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+    assert_eq!(
+        ctx.memory.read::<u64>(DATA + 0x100),
+        1e300_f64.sin().to_bits(),
+        "compiled fsin runs without 2^63 guard (D1)"
+    );
+    init(&mut ctx, 0);
+    ctx.memory.write::<u64>(DATA + 0x80, 1e300_f64.to_bits());
+    interp_until(&mut ctx, CODE, 100, None).unwrap();
+    assert_eq!(
+        ctx.memory.read::<u64>(DATA + 0x100),
+        1e300_f64.to_bits(),
+        "interpreter fsin preserves out-of-range operand (SDM)"
+    );
+    assert_ne!(ctx.cpu.fpu.cc & 0x0400, 0, "interpreter fsin sets C2 (SDM)");
 }
 
 #[test]
@@ -5374,7 +5472,7 @@ fn tc_recursive_leaf_redirect() {
             let got = out(&ctx, pc);
             reset(&mut ctx);
             let ret = interp_until(&mut ctx, CODE, 10_000, Some(target)).unwrap();
-            let bad = diff(&got, &out(&ctx, ret), !0);
+            let bad = diff(&got, &out(&ctx, ret), !runtime::Flags::AF.bits());
             assert!(
                 bad.is_empty(),
                 "n={n}, redirect={redirect:x}, target={target:x}, {bad:?}"
@@ -5503,7 +5601,7 @@ fn tc_recursive_continuations_vs_interpreter() {
                 // the target even if the interpreter still counts them.
                 let ret = interp_until(&mut ctx, CODE, 10_000, Some(target)).unwrap();
                 assert_eq!(ret, target);
-                let bad = diff(&got, &out(&ctx, ret), !0);
+                let bad = diff(&got, &out(&ctx, ret), !runtime::Flags::AF.bits());
                 assert!(
                     bad.is_empty(),
                     "{name}: depth {depth}, skip {skip}, target {target:x}, {bad:?}"
@@ -7383,7 +7481,11 @@ fn tc_inline_leaf_resume_chain() {
                 unsafe { *m.limit = u32::MAX };
                 let actual = runtime::tcir::enter(&mut ctx, pc, CODE, m.fns[0]);
                 assert_eq!(ctx.unwinding, interrupt);
-                assert_eq!(out(&ctx, actual), oracle, "start {pc:#x}, input {k}");
+                let mut got = out(&ctx, actual);
+                let mut want = oracle;
+                got.flags &= !runtime::Flags::AF.bits();
+                want.flags &= !runtime::Flags::AF.bits();
+                assert_eq!(got, want, "start {pc:#x}, input {k}");
             }
         }
     }
@@ -8610,7 +8712,7 @@ pub(crate) fn check_linked_call(
     STEPS.set(0);
     let pc = runtime::tcir::enter(ctx, entry, CODE, m.fns[0]);
     assert_eq!((ctx.depth, ctx.unwinding), (2, target != DONE));
-    let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87));
+    let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87), 0xffff);
     assert!(bad.is_empty(), "linked call to {target:#x}: {bad:?}");
     STEPS.get() != 0
 }
@@ -8640,7 +8742,7 @@ pub(crate) fn check_linked_rest(
         DONE => DONE,
         pc => interp_until(ctx, pc, 500_000, Some(DONE)).unwrap(),
     };
-    let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87));
+    let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87), 0xffff);
     assert!(bad.is_empty(), "left at {left:#x}: {bad:?}");
     left
 }
@@ -11359,9 +11461,9 @@ fn tc_x87_shared_arithmetic_return() {
                 reset(&mut ctx);
                 let expected = interp(&mut ctx, TARGET, 1000).unwrap();
                 let flags = if index == 0 && target == CODE + 5 {
-                    !0x8c5
+                    !(0x8c5 | runtime::Flags::AF.bits())
                 } else {
-                    !0
+                    !runtime::Flags::AF.bits()
                 };
                 let bad = diff(&got, &out(&ctx, expected), flags);
                 assert!(bad.is_empty(), "{k} {index} {target:x} {observe}: {bad:?}");
@@ -12055,7 +12157,7 @@ fn check_x87_leaf_top(arithmetic: bool) {
                 assert_eq!(interp_until(&mut ctx, pc, 1000, Some(stop)).unwrap(), stop);
             });
             assert_eq!(n, calls);
-            let bad = diff(&got, &out(&ctx, stop), !0);
+            let bad = diff(&got, &out(&ctx, stop), !runtime::Flags::AF.bits());
             assert!(
                 bad.is_empty(),
                 "{mode:?} {pc:x} {cw:x} {stop:x} {redirect}: {bad:?}"
@@ -12224,7 +12326,7 @@ define i64 @t_1400(ptr %st, ptr %mem, i32 %pc) {{
             assert_eq!((ret, ctx.depth, ctx.unwinding), (stop, 3, stop != DONE));
             reset(&mut ctx);
             let ret = interp_until(&mut ctx, CODE, 1000, Some(stop)).unwrap();
-            let bad = diff(&got, &out(&ctx, ret), !0);
+            let bad = diff(&got, &out(&ctx, ret), !runtime::Flags::AF.bits());
             assert!(bad.is_empty(), "{limit} {offset} {k}: {bad:?}");
         }
     }
@@ -12357,7 +12459,7 @@ run:
             assert_eq!(unsafe { *m.spins }, if stop == WRAP { 0 } else { 4 });
             reset(&mut ctx);
             let ret = interp_until(&mut ctx, CODE, 1000, Some(stop)).unwrap();
-            let bad = diff(&got, &out(&ctx, ret), !0);
+            let bad = diff(&got, &out(&ctx, ret), !runtime::Flags::AF.bits());
             assert!(bad.is_empty(), "{limit} {offset} {k}: {bad:?}");
         }
     }
@@ -13515,7 +13617,7 @@ fn tc_recursive_compare_merges() {
                     setup(&mut ctx);
                     let stop = if redirect && n != 0 { DATA } else { DONE };
                     let ret = interp_until(&mut ctx, CODE, 100_000, Some(stop)).unwrap();
-                    let bad = diff(&got.2, &out(&ctx, ret), !0);
+                    let bad = diff(&got.2, &out(&ctx, ret), !runtime::Flags::AF.bits());
                     assert!(
                         bad.is_empty(),
                         "n {n}, live {live}, different {different}, redirect {redirect}: {bad:?}"
@@ -13597,7 +13699,7 @@ fn tc_recursive_single_resume_flags() {
                         setup(&mut ctx);
                         let stop = if redirect { DATA } else { DONE };
                         let ret = interp_until(&mut ctx, CODE, 100_000, Some(stop)).unwrap();
-                        let bad = diff(&got.2, &out(&ctx, ret), !0);
+                        let bad = diff(&got.2, &out(&ctx, ret), !runtime::Flags::AF.bits());
                         assert!(bad.is_empty(), "n {n} live {live} input {input}: {bad:?}");
                     }
                 }

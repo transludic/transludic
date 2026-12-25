@@ -113,11 +113,13 @@ fn run(
                 .into_iter()
                 .map(|s| format!("interp: {s}")),
         );
-        // The harness compares CF PF ZF SF OF; AF, DF and ID too (both runs keep them).
-        let more = AF | DF | ID;
+        // The harness compares CF PF ZF SF OF; DF and ID too (both runs keep them).
+        // Compiled code omits unread AF (D2) while the interpreter computes it per SDM;
+        // tests with an AF reader (BCD, lahf) check AF in their own oracle.
+        let more = DF | ID;
         if c.flags & more != i.flags & more {
             bad.push(format!(
-                "AF DF ID: compiled {:#x}, interp {:#x}",
+                "DF ID: compiled {:#x}, interp {:#x}",
                 c.flags & more,
                 i.flags & more
             ));

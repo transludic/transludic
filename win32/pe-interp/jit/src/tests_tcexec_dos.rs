@@ -1309,7 +1309,12 @@ fn tc_dos_far_returns() {
             want(&mut bad, "esp", e.out.regs[ESP], STACK - 0x40 + pops);
             want(&mut bad, "eax", e.out.regs[EAX], 0x1357);
             // iretd restores EFLAGS from the stack image (0x202 -> CF=0); retf preserves CF=1.
-            want(&mut bad, "CF", e.out.flags & 1, if name == "iretd" { 0 } else { 1 });
+            want(
+                &mut bad,
+                "CF",
+                e.out.flags & 1,
+                if name == "iretd" { 0 } else { 1 },
+            );
             bad
         },
     );

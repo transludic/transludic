@@ -411,6 +411,7 @@ impl Case {
         called: u64,
         (c, i): (&Out, &Out),
         mask: u32,
+        cc_mask: u16,
         (stored, steps): (u8, u64),
     ) {
         let Some((dir, head, mem)) = self.0 else {
@@ -418,7 +419,7 @@ impl Case {
         };
         let (kind, pc) = runtime::exit_kind::unpack(x);
         let line = format!(
-            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {stored}], \"steps\": {steps}, \"beyond\": {}}}\n",
+            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"cc_mask\": {cc_mask}, \"nan\": [{}, {stored}], \"steps\": {steps}, \"beyond\": {}}}\n",
             hex(&bytes(c)),
             hex(&bytes(i)),
             c.plain_fp,
