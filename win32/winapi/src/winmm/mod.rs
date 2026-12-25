@@ -55,3 +55,7 @@ mod tests_mcistring;
 #[cfg(test)]
 #[path = "tests_mci_sysinfo.rs"]
 mod tests_mci_sysinfo;
+
+#[cfg(test)]
+#[path = "tests_sndplaysound.rs"]
+mod tests_sndplaysound;
