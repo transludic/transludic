@@ -255,8 +255,8 @@ impl DC {
     }
 }
 
-// Wine: dlls/win32u/dc.c NtGdiCreateCompatibleDC (a 1x1 monochrome default bitmap; a non-NULL
-// hdc must be a live non-WMF DC, else NULL)
+// Wine: dlls/win32u/dc.c NtGdiCreateCompatibleDC (selects the stock 1x1 monochrome default
+// bitmap; a non-NULL hdc must be a live non-WMF DC, else NULL)
 #[win32_derive::dllexport]
 pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
     if !hdc.is_null() {
@@ -266,22 +266,13 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
             return HDC::null();
         }
     }
-    // 1x1 monochrome bitmap
-    let bitmap = Bitmap {
-        width: 1,
-        height: 1,
-        is_bottom_up: false,
-        bit_count: 1,
-        palette: Box::new([COLORREF::default()]),
-        pixels: 0,
-        bgrx: false,
-        masks: crate::bitmap_format::MASKS_555,
-        bitfields: false,
-        dib: false,
-        foreign_bits: false,
-        pitch: None,
+    let mut gdi = gdi32::lock();
+    let hbm = gdi.default_bitmap;
+    let Some(gdi32::Object::Bitmap(bitmap)) = gdi.objects.get(hbm) else {
+        return HDC::null();
     };
-    gdi32::lock().new_memory_dc(bitmap)
+    let dc = DC::new(hbm, bitmap.clone());
+    gdi.dcs.add(dc)
 }
 
 /// Wine: dlls/gdi32/dc.c DeleteDC (get_dc_attr: an unknown DC is FALSE with

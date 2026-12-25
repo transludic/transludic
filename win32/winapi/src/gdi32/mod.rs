@@ -43,17 +43,24 @@ pub struct State {
     /// (WindowFromDC, SwapBuffers, wglMakeCurrent) until the window goes. Bounded, as Wine's
     /// DCE cache is.
     pub released: std::collections::VecDeque<(u32, u32)>,
+    /// Stock 1x1 monochrome default bitmap (Wine: STOCK_LAST + 1, DEFAULT_BITMAP).
+    pub(crate) default_bitmap: HBITMAP,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 pub type Lock = LockedState<State>;
 pub fn lock() -> Lock {
-    LockedState::from_or_init(&STATE, || State {
+    LockedState::from_or_init(&STATE, || {
         // avoid low-numbered object handles to avoid conflicting with COLOR_* constants for HBRUSH
-        objects: Handles::new(0x1000),
-        dcs: Default::default(),
-        released: Default::default(),
+        let mut objects = Handles::new(0x1000);
+        let default_bitmap = object::init_default_bitmap(&mut objects);
+        State {
+            objects,
+            dcs: Default::default(),
+            released: Default::default(),
+            default_bitmap,
+        }
     })
 }
 
@@ -139,6 +146,8 @@ pub use ddb_bits::*;
 pub(crate) mod draw_clip;
 mod refusals;
 mod shape_refusals;
+#[cfg(test)]
+mod tests_bitmap_indirect;
 #[cfg(test)]
 mod tests_blt_rop;
 #[cfg(test)]

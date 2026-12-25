@@ -288,30 +288,32 @@ fn take_heap_pixels(h: HGDIOBJ) -> Option<u32> {
     found
 }
 
+/// Creates the stock 1x1 monochrome default bitmap (Wine's STOCK_LAST + 1, DEFAULT_BITMAP)
+/// during gdi32 State initialization so every memory DC and 0-size bitmap call shares it.
+pub(crate) fn init_default_bitmap(objects: &mut crate::handle::Handles<Object>) -> HBITMAP {
+    let bitmap = Bitmap {
+        width: 1,
+        height: 1,
+        is_bottom_up: false,
+        bit_count: 1,
+        palette: Box::new([COLORREF::default()]),
+        pixels: 0,
+        bgrx: false,
+        masks: crate::bitmap_format::MASKS_555,
+        bitfields: false,
+        dib: false,
+        foreign_bits: false,
+        pitch: None,
+    };
+    let h = objects.add(Object::Bitmap(Arc::new(bitmap)));
+    stock().insert(h.to_raw());
+    h
+}
+
 /// The default bitmap (Wine's stock object STOCK_LAST + 1, DEFAULT_BITMAP: 1x1 monochrome),
 /// one handle, a stock object.
 pub(crate) fn default_bitmap() -> HGDIOBJ {
-    static DEFAULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let raw = *DEFAULT.get_or_init(|| {
-        let bitmap = Bitmap {
-            width: 1,
-            height: 1,
-            is_bottom_up: false,
-            bit_count: 1,
-            palette: Box::new([COLORREF::default()]),
-            pixels: 0,
-            bgrx: false,
-            masks: crate::bitmap_format::MASKS_555,
-            bitfields: false,
-            dib: false,
-            foreign_bits: false,
-            pitch: None,
-        };
-        let h = gdi32::lock().new_bitmap_handle(bitmap).0;
-        stock().insert(h.to_raw());
-        h.to_raw()
-    });
-    HGDIOBJ::from_raw(raw)
+    gdi32::lock().default_bitmap
 }
 
 /// Wine: dlls/win32u/gdiobj.c NtGdiDeleteObjectApp: an unknown handle is FALSE (no last error);

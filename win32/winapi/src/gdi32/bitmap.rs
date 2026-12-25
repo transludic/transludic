@@ -419,6 +419,13 @@ pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) ->
     gdi32::new_bitmap(ctx, cx.unsigned_abs(), cy.unsigned_abs())
 }
 
+/// CreateDiscardableBitmap: Win16 compatibility wrapper around CreateCompatibleBitmap.
+// Wine: dlls/gdi32/objects.c CreateDiscardableBitmap
+#[win32_derive::dllexport]
+pub fn CreateDiscardableBitmap(ctx: &mut Context, hdc: HDC, cx: i32, cy: i32) -> HBITMAP {
+    CreateCompatibleBitmap(ctx, hdc, cx, cy)
+}
+
 // provenance: wine-port dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal, nulldrv_SetDIBitsToDevice (LGPL-2.1-or-later)
 /// Wine: dlls/gdi32/dc.c SetDIBitsToDevice (an unknown DC first: 0, ERROR_INVALID_HANDLE) ->
 /// dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal (NULL bits: 0; a BITMAPINFO

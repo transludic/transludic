@@ -139,6 +139,52 @@ pub fn CreateBitmap(
     hbm
 }
 
+/// CreateBitmapIndirect: creates a bitmap from a BITMAP struct; NULL pointer or non-zero bmType
+/// fails with ERROR_INVALID_PARAMETER, and bmWidthBytes is ignored.
+// Wine: dlls/gdi32/objects.c CreateBitmapIndirect
+#[win32_derive::dllexport]
+pub fn CreateBitmapIndirect(ctx: &mut Context, pbm: u32) -> HBITMAP {
+    if pbm == 0 {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
+    let Some(bytes) = crate::guest::bytes(&ctx.memory, pbm, 24) else {
+        crate::guest::bad_pointer("CreateBitmapIndirect", pbm);
+        kernel32::set_last_error(87);
+        return HBITMAP::null();
+    };
+    let read_i32 = |off: usize| -> i32 {
+        bytes
+            .get(off..off.saturating_add(4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, i32::from_le_bytes)
+    };
+    let read_u16 = |off: usize| -> u16 {
+        bytes
+            .get(off..off.saturating_add(2))
+            .and_then(|b| <[u8; 2]>::try_from(b).ok())
+            .map_or(0, u16::from_le_bytes)
+    };
+    let read_u32 = |off: usize| -> u32 {
+        bytes
+            .get(off..off.saturating_add(4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    let bm_type = read_i32(0);
+    if bm_type != 0 {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
+    let width = read_i32(4);
+    let height = read_i32(8);
+    // bmWidthBytes at offset 12 is ignored by Windows and Wine.
+    let planes = u32::from(read_u16(16));
+    let bits_pixel = u32::from(read_u16(18));
+    let bits = read_u32(20);
+    CreateBitmap(ctx, width, height, planes, bits_pixel, bits)
+}
+
 #[win32_derive::dllexport]
 pub fn CreateDIBitmap(
     ctx: &mut Context,
