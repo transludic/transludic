@@ -907,14 +907,100 @@ struct Weighing {
     special: Vec<SpecialWeight>,
 }
 
-/// The sort key of `source` in `lcid`'s sort under `flags` (NORM_*, SORT_STRINGSORT and
-/// LINGUISTIC_* bits; others are ignored).
+/// Decode an ASCII or fullwidth decimal digit (`0..=9`).
+fn decimal_digit(c: u16) -> Option<u8> {
+    if (0x0030..=0x0039).contains(&c) {
+        Some((c - 0x0030) as u8)
+    } else if (0xff10..=0xff19).contains(&c) {
+        Some((c - 0xff10) as u8)
+    } else {
+        None
+    }
+}
+
+/// The sort key of `source` in `lcid`'s sort under `flags` (NORM_*, SORT_STRINGSORT,
+/// SORT_DIGITSASNUMBERS and LINGUISTIC_* bits; others are ignored).
 pub fn get_windows_sort_key(source: &[u16], lcid: u32, flags: u32) -> Vec<u8> {
     let sorter = Sorter::new(lcid, flags);
     let flags = sorter.flags;
+    let digits_as_numbers = flags & SORT_DIGITSASNUMBERS != 0;
     let mut key = Weighing::default();
     let mut i = 0usize;
     while let Some(&c) = source.get(i) {
+        if digits_as_numbers && decimal_digit(c).is_some() {
+            // Group up to 19 consecutive decimal digits into one numeric chunk (matching
+            // Windows/Wine SORT_DIGITSASNUMBERS / StrCmpLogicalW): compare by significant
+            // digit count, then significant digits, then more leading zeros before fewer,
+            // while keeping each digit's diacritic/case/width weights for width tie-breaking
+            // (e.g. "123" < "１２３").
+            const DIGIT_SM: u8 = 12;
+            let mut end = i;
+            let mut digits: [u8; 19] = [0; 19];
+            let mut count = 0usize;
+            while count < 19 {
+                let Some(&u) = source.get(end) else {
+                    break;
+                };
+                let Some(d) = decimal_digit(u) else {
+                    break;
+                };
+                if let Some(slot) = digits.get_mut(count) {
+                    *slot = d;
+                }
+                let dw_cw = sorter.get_character_weights(u);
+                key.diacritic.push(dw_cw.dw);
+                key.case.push(sorter.get_case_weight(dw_cw));
+                count = count.saturating_add(1);
+                end = end.saturating_add(1);
+            }
+            let chunk = digits.get(..count).unwrap_or(&[]);
+            let lz = chunk.iter().take_while(|&&d| d == 0).count();
+            let sig = chunk.get(lz..).unwrap_or(&[]);
+            key.unicode.push(sorter.make_unicode_weight(
+                DIGIT_SM,
+                10u8.saturating_add(sig.len() as u8),
+                sorter.is_korean_locale,
+            ));
+            for &d in sig {
+                key.unicode.push(sorter.make_unicode_weight(
+                    DIGIT_SM,
+                    10u8.saturating_add(d),
+                    sorter.is_korean_locale,
+                ));
+            }
+            key.unicode.push(sorter.make_unicode_weight(
+                DIGIT_SM,
+                30u8.saturating_sub(lz as u8),
+                sorter.is_korean_locale,
+            ));
+            i = end;
+            continue;
+        }
+        if digits_as_numbers
+            && (0xd800..=0xdbff).contains(&c)
+            && let Some(&lo) = source.get(i.saturating_add(1))
+            && (0xdc00..=0xdfff).contains(&lo)
+        {
+            // Supplementary plane scalar (not in NT4 BMP table): sort after BMP scripts.
+            let cp = 0x1_0000u32
+                .saturating_add((u32::from(c - 0xd800)) << 10)
+                .saturating_add(u32::from(lo - 0xdc00));
+            const SUPP_SM: u8 = 250;
+            key.unicode.push(UnicodeWeight {
+                script_member: SUPP_SM,
+                primary_weight: ((cp >> 16) as u8).saturating_add(2),
+            });
+            key.unicode.push(UnicodeWeight {
+                script_member: SUPP_SM,
+                primary_weight: ((cp >> 8) as u8).max(2),
+            });
+            key.unicode.push(UnicodeWeight {
+                script_member: SUPP_SM,
+                primary_weight: (cp as u8).max(2),
+            });
+            i = i.saturating_add(2);
+            continue;
+        }
         let w = sorter.get_character_weights(c);
         // Open 4: NORM_IGNORESYMBOLS drops punctuation and symbols.
         if flags & NORM_IGNORESYMBOLS != 0 && (PUNCTUATION..=MAX_SPECIAL_CASE).contains(&w.sm) {

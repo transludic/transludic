@@ -14,24 +14,63 @@ const CSTR_EQUAL: i32 = 2;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const E_POINTER: u32 = 0x8000_4003;
 
-fn read_a_max(ctx: &Context, p: u32, max: usize) -> Option<Vec<u8>> {
+fn read_a_opt(ctx: &Context, call: &str, p: u32, max: usize) -> Result<Option<Vec<u8>>, ()> {
     if p == 0 {
-        return None;
+        return Ok(None);
     }
     let mut out = Vec::new();
     let mut at = p;
     while out.len() < max {
-        let b = crate::guest::bytes(&ctx.memory, at, 1)?.first().copied()?;
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 1).and_then(|s| s.first().copied())
+        else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
         if b == 0 {
-            return Some(out);
+            return Ok(Some(out));
         }
         out.push(b);
         let Some(next) = at.checked_add(1) else {
-            return Some(out);
+            return Ok(Some(out));
         };
         at = next;
     }
-    Some(out)
+    Ok(Some(out))
+}
+
+fn read_w_opt(ctx: &Context, call: &str, p: u32, max: usize) -> Result<Option<Vec<u16>>, ()> {
+    if p == 0 {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    let mut at = p;
+    while out.len() < max {
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 2) else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
+        let Some(u) = b
+            .first()
+            .zip(b.get(1))
+            .map(|(&lo, &hi)| u16::from_le_bytes([lo, hi]))
+        else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
+        if u == 0 {
+            return Ok(Some(out));
+        }
+        out.push(u);
+        let Some(next) = at.checked_add(2) else {
+            return Ok(Some(out));
+        };
+        at = next;
+    }
+    Ok(Some(out))
+}
+
+fn read_a_max(ctx: &Context, p: u32, max: usize) -> Option<Vec<u8>> {
+    read_a_opt(ctx, "shlwapi", p, max).ok().flatten()
 }
 
 fn read_a(ctx: &Context, p: u32) -> Option<Vec<u8>> {
@@ -39,24 +78,7 @@ fn read_a(ctx: &Context, p: u32) -> Option<Vec<u8>> {
 }
 
 fn read_w_max(ctx: &Context, p: u32, max: usize) -> Option<Vec<u16>> {
-    if p == 0 {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut at = p;
-    while out.len() < max {
-        let b = crate::guest::bytes(&ctx.memory, at, 2)?;
-        let u = u16::from_le_bytes([*b.first()?, *b.get(1)?]);
-        if u == 0 {
-            return Some(out);
-        }
-        out.push(u);
-        let Some(next) = at.checked_add(2) else {
-            return Some(out);
-        };
-        at = next;
-    }
-    Some(out)
+    read_w_opt(ctx, "shlwapi", p, max).ok().flatten()
 }
 
 fn read_w(ctx: &Context, p: u32) -> Option<Vec<u16>> {
@@ -239,26 +261,38 @@ fn bounded_cch_w(ctx: &Context, p: u32, n: usize) -> i32 {
 
 // ---- ChrCmpI ----
 
-/// ChrCmpIA: case-insensitive ANSI character comparison (0 if equal, <0 or >0 otherwise).
+/// ChrCmpIA: case-insensitive ANSI character comparison through kernel32 CompareString sort order.
 // Wine: dlls/kernelbase/string.c ChrCmpIA
 #[win32_derive::dllexport]
-pub fn ChrCmpIA(_ctx: &mut Context, w1: u32, w2: u32) -> i32 {
-    let a = fold_a((w1 & 0xff) as u8);
-    let b = fold_a((w2 & 0xff) as u8);
-    match a.cmp(&b) {
+pub fn ChrCmpIA(ctx: &mut Context, w1: u32, w2: u32) -> i32 {
+    let b1 = (w1 & 0xff) as u8;
+    let b2 = (w2 & 0xff) as u8;
+    let a: &[u16] = if b1 == 0 {
+        &[]
+    } else {
+        &[kernel32::cp1252_to_unicode(b1)]
+    };
+    let b: &[u16] = if b2 == 0 {
+        &[]
+    } else {
+        &[kernel32::cp1252_to_unicode(b2)]
+    };
+    let lcid = kernel32::GetThreadLocale(ctx);
+    match kernel32::ms_sort::compare_lcid(lcid, NORM_IGNORECASE, a, b) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
     }
 }
 
-/// ChrCmpIW: case-insensitive UTF-16 character comparison (0 if equal, <0 or >0 otherwise).
+/// ChrCmpIW: case-insensitive UTF-16 character comparison through kernel32 CompareString sort order.
 // Wine: dlls/kernelbase/string.c ChrCmpIW
 #[win32_derive::dllexport]
-pub fn ChrCmpIW(_ctx: &mut Context, w1: u32, w2: u32) -> i32 {
-    let a = fold_w((w1 & 0xffff) as u16);
-    let b = fold_w((w2 & 0xffff) as u16);
-    match a.cmp(&b) {
+pub fn ChrCmpIW(ctx: &mut Context, w1: u32, w2: u32) -> i32 {
+    let a = [(w1 & 0xffff) as u16];
+    let b = [(w2 & 0xffff) as u16];
+    let lcid = kernel32::GetThreadLocale(ctx);
+    match kernel32::ms_sort::compare_lcid(lcid, NORM_IGNORECASE, &a, &b) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -796,36 +830,52 @@ pub fn StrCmpNIW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
 // Wine: dlls/kernelbase/string.c StrCmpCA
 #[win32_derive::dllexport]
 pub fn StrCmpCA(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
-    let a = read_a(ctx, psz1).unwrap_or_default();
-    let b = read_a(ctx, psz2).unwrap_or_default();
-    cmp_a_slice(&a, &b, None, false)
+    let Ok(a) = read_a_opt(ctx, "StrCmpCA", psz1, usize::MAX) else {
+        return -2;
+    };
+    let Ok(b) = read_a_opt(ctx, "StrCmpCA", psz2, usize::MAX) else {
+        return -2;
+    };
+    cmp_a_slice(&a.unwrap_or_default(), &b.unwrap_or_default(), None, false)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpCW
 #[win32_derive::dllexport]
 pub fn StrCmpCW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
-    let a = read_w(ctx, psz1).unwrap_or_default();
-    let b = read_w(ctx, psz2).unwrap_or_default();
-    cmp_w_slice(&a, &b, None, false)
+    let Ok(a) = read_w_opt(ctx, "StrCmpCW", psz1, usize::MAX) else {
+        return -2;
+    };
+    let Ok(b) = read_w_opt(ctx, "StrCmpCW", psz2, usize::MAX) else {
+        return -2;
+    };
+    cmp_w_slice(&a.unwrap_or_default(), &b.unwrap_or_default(), None, false)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpICA
 #[win32_derive::dllexport]
 pub fn StrCmpICA(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
-    let a = read_a(ctx, psz1).unwrap_or_default();
-    let b = read_a(ctx, psz2).unwrap_or_default();
-    cmp_a_slice(&a, &b, None, true)
+    let Ok(a) = read_a_opt(ctx, "StrCmpICA", psz1, usize::MAX) else {
+        return -2;
+    };
+    let Ok(b) = read_a_opt(ctx, "StrCmpICA", psz2, usize::MAX) else {
+        return -2;
+    };
+    cmp_a_slice(&a.unwrap_or_default(), &b.unwrap_or_default(), None, true)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpICW
 #[win32_derive::dllexport]
 pub fn StrCmpICW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
-    let a = read_w(ctx, psz1).unwrap_or_default();
-    let b = read_w(ctx, psz2).unwrap_or_default();
-    cmp_w_slice(&a, &b, None, true)
+    let Ok(a) = read_w_opt(ctx, "StrCmpICW", psz1, usize::MAX) else {
+        return -2;
+    };
+    let Ok(b) = read_w_opt(ctx, "StrCmpICW", psz2, usize::MAX) else {
+        return -2;
+    };
+    cmp_w_slice(&a.unwrap_or_default(), &b.unwrap_or_default(), None, true)
 }
 
-fn cmp_nc_a(ctx: &Context, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i32 {
+fn cmp_nc_a(ctx: &Context, call: &str, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i32 {
     if psz1 == 0 || psz2 == 0 {
         if !icase {
             return 0;
@@ -837,18 +887,17 @@ fn cmp_nc_a(ctx: &Context, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i3
         return 0;
     }
     let max = (n_char > 0).then_some(n_char as usize);
-    let a = match max {
-        Some(n) => read_a_max(ctx, psz1, n).unwrap_or_default(),
-        None => read_a(ctx, psz1).unwrap_or_default(),
+    let cap = max.unwrap_or(usize::MAX);
+    let Ok(Some(a)) = read_a_opt(ctx, call, psz1, cap) else {
+        return -2;
     };
-    let b = match max {
-        Some(n) => read_a_max(ctx, psz2, n).unwrap_or_default(),
-        None => read_a(ctx, psz2).unwrap_or_default(),
+    let Ok(Some(b)) = read_a_opt(ctx, call, psz2, cap) else {
+        return -2;
     };
     cmp_a_slice(&a, &b, max, icase)
 }
 
-fn cmp_nc_w(ctx: &Context, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i32 {
+fn cmp_nc_w(ctx: &Context, call: &str, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i32 {
     if psz1 == 0 || psz2 == 0 {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return -2;
@@ -857,13 +906,12 @@ fn cmp_nc_w(ctx: &Context, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i3
         return 0;
     }
     let max = (n_char > 0).then_some(n_char as usize);
-    let a = match max {
-        Some(n) => read_w_max(ctx, psz1, n).unwrap_or_default(),
-        None => read_w(ctx, psz1).unwrap_or_default(),
+    let cap = max.unwrap_or(usize::MAX);
+    let Ok(Some(a)) = read_w_opt(ctx, call, psz1, cap) else {
+        return -2;
     };
-    let b = match max {
-        Some(n) => read_w_max(ctx, psz2, n).unwrap_or_default(),
-        None => read_w(ctx, psz2).unwrap_or_default(),
+    let Ok(Some(b)) = read_w_opt(ctx, call, psz2, cap) else {
+        return -2;
     };
     cmp_w_slice(&a, &b, max, icase)
 }
@@ -871,28 +919,29 @@ fn cmp_nc_w(ctx: &Context, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i3
 // Wine: dlls/kernelbase/string.c StrCmpNCA
 #[win32_derive::dllexport]
 pub fn StrCmpNCA(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
-    cmp_nc_a(ctx, psz1, psz2, nChar, false)
+    cmp_nc_a(ctx, "StrCmpNCA", psz1, psz2, nChar, false)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpNCW
 #[win32_derive::dllexport]
 pub fn StrCmpNCW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
-    cmp_nc_w(ctx, psz1, psz2, nChar, false)
+    cmp_nc_w(ctx, "StrCmpNCW", psz1, psz2, nChar, false)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpNICA
 #[win32_derive::dllexport]
 pub fn StrCmpNICA(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
-    cmp_nc_a(ctx, psz1, psz2, nChar, true)
+    cmp_nc_a(ctx, "StrCmpNICA", psz1, psz2, nChar, true)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpNICW
 #[win32_derive::dllexport]
 pub fn StrCmpNICW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
-    cmp_nc_w(ctx, psz1, psz2, nChar, true)
+    cmp_nc_w(ctx, "StrCmpNICW", psz1, psz2, nChar, true)
 }
 
-/// StrCmpLogicalW: compares strings numerically on embedded digit runs, case-insensitively otherwise.
+/// StrCmpLogicalW: compares strings numerically on embedded digit runs through kernel32
+/// CompareString collation (`SORT_DIGITSASNUMBERS | NORM_IGNORECASE`).
 // Wine: dlls/kernelbase/string.c StrCmpLogicalW
 #[win32_derive::dllexport]
 pub fn StrCmpLogicalW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
@@ -900,60 +949,18 @@ pub fn StrCmpLogicalW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return -2;
     }
-    let a = read_w(ctx, psz1).unwrap_or_default();
-    let b = read_w(ctx, psz2).unwrap_or_default();
-    let is_digit = |u: u16| (b'0' as u16..=b'9' as u16).contains(&u);
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        let ca = a.get(i).copied().unwrap_or(0);
-        let cb = b.get(j).copied().unwrap_or(0);
-        if is_digit(ca) && is_digit(cb) {
-            let (si, sj) = (i, j);
-            while a.get(i).is_some_and(|&c| is_digit(c)) {
-                i = i.saturating_add(1);
-            }
-            while b.get(j).is_some_and(|&c| is_digit(c)) {
-                j = j.saturating_add(1);
-            }
-            let run_a = a.get(si..i).unwrap_or(&[]);
-            let run_b = b.get(sj..j).unwrap_or(&[]);
-            let sig_a = run_a
-                .iter()
-                .position(|&c| c != b'0' as u16)
-                .and_then(|p| run_a.get(p..))
-                .unwrap_or(&[]);
-            let sig_b = run_b
-                .iter()
-                .position(|&c| c != b'0' as u16)
-                .and_then(|p| run_b.get(p..))
-                .unwrap_or(&[]);
-            match sig_a.len().cmp(&sig_b.len()).then_with(|| sig_a.cmp(sig_b)) {
-                std::cmp::Ordering::Less => return -1,
-                std::cmp::Ordering::Greater => return 1,
-                std::cmp::Ordering::Equal => {}
-            }
-            // Equal numeric value: more digits (leading zeros) sorts before fewer.
-            let li = run_a.len();
-            let lj = run_b.len();
-            if li != lj {
-                return if li > lj { -1 } else { 1 };
-            }
-        } else {
-            let va = fold_w(ca);
-            let vb = fold_w(cb);
-            if va != vb {
-                return if va < vb { -1 } else { 1 };
-            }
-            i = i.saturating_add(1);
-            j = j.saturating_add(1);
-        }
-    }
-    if i < a.len() {
-        1
-    } else if j < b.len() {
-        -1
-    } else {
-        0
+    let Ok(Some(a)) = read_w_opt(ctx, "StrCmpLogicalW", psz1, usize::MAX) else {
+        return -2;
+    };
+    let Ok(Some(b)) = read_w_opt(ctx, "StrCmpLogicalW", psz2, usize::MAX) else {
+        return -2;
+    };
+    let lcid = kernel32::GetThreadLocale(ctx);
+    let flags = NORM_IGNORECASE | kernel32::ms_sort::SORT_DIGITSASNUMBERS;
+    match kernel32::ms_sort::compare_lcid(lcid, flags, &a, &b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
     }
 }
 
@@ -1077,7 +1084,9 @@ pub fn StrCpyW(ctx: &mut Context, psz1: u32, psz2: u32) -> u32 {
     if psz1 == 0 || psz2 == 0 {
         return psz1;
     }
-    let mut s = read_w(ctx, psz2).unwrap_or_default();
+    let Ok(Some(mut s)) = read_w_opt(ctx, "StrCpyW", psz2, usize::MAX) else {
+        return 0;
+    };
     s.push(0);
     if !write_w_units(ctx, psz1, &s) {
         crate::guest::bad_pointer("StrCpyW", psz1);
@@ -1094,7 +1103,10 @@ pub fn StrCpyNW(ctx: &mut Context, pszDst: u32, pszSrc: u32, cchMax: i32) -> u32
     }
     let cap = (cchMax as usize).saturating_sub(1);
     let mut s = if pszSrc != 0 && cap > 0 {
-        read_w_max(ctx, pszSrc, cap).unwrap_or_default()
+        let Ok(Some(v)) = read_w_opt(ctx, "StrCpyNW", pszSrc, cap) else {
+            return 0;
+        };
+        v
     } else {
         Vec::new()
     };
@@ -1113,10 +1125,14 @@ pub fn StrCatBuffA(ctx: &mut Context, pszDest: u32, pszSrc: u32, cchDestBuffSize
         return pszDest;
     }
     let cap = (cchDestBuffSize as usize).saturating_sub(1);
-    let mut dst = read_a_max(ctx, pszDest, cap).unwrap_or_default();
+    let Ok(Some(mut dst)) = read_a_opt(ctx, "StrCatBuffA", pszDest, cap) else {
+        return 0;
+    };
     if dst.len() < cap {
         let take = cap.saturating_sub(dst.len());
-        let src = read_a_max(ctx, pszSrc, take).unwrap_or_default();
+        let Ok(Some(src)) = read_a_opt(ctx, "StrCatBuffA", pszSrc, take) else {
+            return 0;
+        };
         dst.extend_from_slice(&src);
         dst.push(0);
         if !crate::guest::write_user(&mut ctx.memory, pszDest, &dst) {
@@ -1134,10 +1150,14 @@ pub fn StrCatBuffW(ctx: &mut Context, pszDest: u32, pszSrc: u32, cchDestBuffSize
         return pszDest;
     }
     let cap = (cchDestBuffSize as usize).saturating_sub(1);
-    let mut dst = read_w_max(ctx, pszDest, cap).unwrap_or_default();
+    let Ok(Some(mut dst)) = read_w_opt(ctx, "StrCatBuffW", pszDest, cap) else {
+        return 0;
+    };
     if dst.len() < cap {
         let take = cap.saturating_sub(dst.len());
-        let src = read_w_max(ctx, pszSrc, take).unwrap_or_default();
+        let Ok(Some(src)) = read_w_opt(ctx, "StrCatBuffW", pszSrc, take) else {
+            return 0;
+        };
         dst.extend_from_slice(&src);
         dst.push(0);
         if !write_w_units(ctx, pszDest, &dst) {

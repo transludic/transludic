@@ -52,7 +52,7 @@ mod lstrcatw_tests;
 pub(crate) mod mailslot;
 mod memstatus_wine;
 mod misc;
-pub(crate) mod ms_sort;
+pub mod ms_sort;
 pub(crate) mod ms_sort_table;
 mod mui;
 mod nls;

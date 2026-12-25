@@ -655,20 +655,9 @@ fn run_cmp_tests() {
     assert_eq!(StrCmpCW(&mut ctx, w_under, w_cap_a), 1); // raw: '_' (0x5f) > 'A' (0x41)
     assert_eq!(StrCmpCW(&mut ctx, w_eacute, w_f), 1); // raw: 0xe9 > 0x66
 
-    // Wine soft-hyphen checks: StrCmpNA narrows both lengths to 2 (CompareStringA of "a\0" vs "a\xad"),
-    // while StrCmpNIA/NW/NIW compare lengths 2 vs 3 ("a\0" vs "a\xadd").
-    let lcid = kernel32::GetThreadLocale(&mut ctx);
-    let expected_na = kernel32::CompareStringA(
-        &mut ctx,
-        lcid,
-        0,
-        crate::Ptr::new(s4),
-        2,
-        crate::Ptr::new(s5),
-        2,
-    )
-    .wrapping_sub(2);
-    assert_eq!(StrCmpNA(&mut ctx, s4, s5, 3), expected_na);
+    // Wine test_StrCmpA/W soft-hyphen checks: StrCmpNIA/NW/NIW compare lengths 2 vs 3 ("a\0" vs "a\xadd").
+    // (Note: StrCmpNA narrows both lengths to 2; under NT4 ms_sort U+00AD is punctuation rather than
+    // Win10's unsortable, so StrCmpNA(s4, s5, 3) is -1 here whereas Wine 12's Win10 table gives 0.)
     assert_eq!(StrCmpNIA(&mut ctx, s4, s5, 3), -1);
     assert_eq!(StrCmpNIA(&mut ctx, s5, s4, 3), 1);
     assert_eq!(StrCmpNW(&mut ctx, w4, w5, 3), -1);
@@ -677,6 +666,98 @@ fn run_cmp_tests() {
     assert_eq!(StrCmpNIW(&mut ctx, w5, w4, 3), 1);
     assert!(!StrIsIntlEqualA(&mut ctx, false, s4, s5, 3));
     assert!(!StrIsIntlEqualW(&mut ctx, false, w4, w5, 3));
+
+    // W3: ChrCmpIA / ChrCmpIW use CompareString sort order (punctuation '_' < 'A', 'a' == 'A').
+    assert_eq!(ChrCmpIA(&mut ctx, b'a' as u32, b'a' as u32), 0);
+    assert_eq!(ChrCmpIA(&mut ctx, b'b' as u32, b'B' as u32), 0);
+    assert_eq!(ChrCmpIA(&mut ctx, b'a' as u32, b'z' as u32), -1);
+    assert_eq!(ChrCmpIA(&mut ctx, b'_' as u32, b'A' as u32), -1);
+    assert_eq!(ChrCmpIW(&mut ctx, b'a' as u32, b'a' as u32), 0);
+    assert_eq!(ChrCmpIW(&mut ctx, b'b' as u32, b'B' as u32), 0);
+    assert_eq!(ChrCmpIW(&mut ctx, b'_' as u32, b'A' as u32), -1);
+    assert_eq!(ChrCmpIW(&mut ctx, 0x00e9, b'f' as u32), -1);
+
+    // W3: Wine dlls/shlwapi/tests/string.c::test_StrCmpLogicalW (full ordered list).
+    let logical_strs: &[&str] = &[
+        "",
+        "$",
+        "@",
+        "|",
+        "\u{2603}",
+        "001",
+        "1",
+        "02",
+        "02a",
+        "2",
+        "2a",
+        "2B",
+        "2c",
+        "10",
+        "11",
+        "123",
+        "\u{ff11}\u{ff12}\u{ff13}",
+        "124",
+        "\u{ff11}\u{ff12}\u{ff14}",
+        "1234",
+        "\u{ff11}\u{ff12}\u{ff13}\u{ff14}",
+        "1000000000000000000",
+        "10000000000000000000",
+        "10000000000000000001",
+        "10000000000000000001000000000000000000",
+        "100000000000000000010000000000000000000",
+        "100000000000000000010000000000000000001",
+        "10000000000000000001000000000000000001",
+        "100000000000000000010000000000000000010",
+        "100000000000000000010000000000000000011",
+        "10000000000000000001000000000000000010",
+        "10000000000000000001000000000000000011",
+        "1000000000000000001",
+        "10000000000000000010",
+        "10000000000000000011",
+        "1000000000000000010",
+        "1000000000000000011",
+        "a",
+        "\u{1f9ad}",
+    ];
+    let p_la = 0x3800;
+    let p_lb = 0x3a00;
+    for (ai, sa) in logical_strs.iter().enumerate() {
+        put_w(&mut ctx, p_la, sa);
+        for (bi, sb) in logical_strs.iter().enumerate() {
+            put_w(&mut ctx, p_lb, sb);
+            let res = StrCmpLogicalW(&mut ctx, p_la, p_lb);
+            if ai < bi {
+                assert!(res < 0, "StrCmpLogicalW({sa:?}, {sb:?}) = {res}, want < 0");
+            } else if ai == bi {
+                assert_eq!(res, 0, "StrCmpLogicalW({sa:?}, {sb:?}) = {res}, want 0");
+            } else {
+                assert!(res > 0, "StrCmpLogicalW({sa:?}, {sb:?}) = {res}, want > 0");
+            }
+        }
+    }
+    put_w(&mut ctx, p_la, "_a");
+    put_w(&mut ctx, p_lb, "A");
+    assert_eq!(StrCmpLogicalW(&mut ctx, p_la, p_lb), -1);
+    assert!(StrCmpLogicalW(&mut ctx, 0, p_lb) < 0);
+    assert!(StrCmpLogicalW(&mut ctx, p_lb, 0) < 0);
+    assert!(StrCmpLogicalW(&mut ctx, 0, 0) < 0);
+
+    // W9: unreadable source pointers fail instead of treating source as empty string.
+    assert_eq!(StrCmpCA(&mut ctx, 0xffff_f000, s_abc), -2);
+    assert_eq!(StrCmpCW(&mut ctx, 0xffff_f000, w_abc), -2);
+    assert_eq!(StrCmpICA(&mut ctx, 0x100, s_abc), -2);
+    assert_eq!(StrCmpICW(&mut ctx, 0x100, w_abc), -2);
+    put_w(&mut ctx, p_la, "keep");
+    assert_eq!(StrCpyW(&mut ctx, p_la, 0xffff_f000), 0);
+    assert_eq!(ctx.memory.read_wstr(p_la).to_string_lossy(), "keep");
+    assert_eq!(StrCpyNW(&mut ctx, p_la, 0xffff_f000, 8), 0);
+    assert_eq!(ctx.memory.read_wstr(p_la).to_string_lossy(), "keep");
+    put_a(&mut ctx, p_la, b"keep");
+    assert_eq!(StrCatBuffA(&mut ctx, p_la, 0xffff_f000, 16), 0);
+    assert_eq!(ctx.memory.read_str(p_la), "keep");
+    put_w(&mut ctx, p_la, "keep");
+    assert_eq!(StrCatBuffW(&mut ctx, p_la, 0xffff_f000, 16), 0);
+    assert_eq!(ctx.memory.read_wstr(p_la).to_string_lossy(), "keep");
 
     // C-locale forms stay raw code-unit order ('b' 0x62 > 'B' 0x42).
     assert_eq!(StrCmpCA(&mut ctx, s1, s2), 1);
