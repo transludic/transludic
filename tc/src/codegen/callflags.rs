@@ -60,6 +60,9 @@ pub(super) struct Marks {
     pub words: BTreeMap<u32, facts::words::Words>,
     /// The words of each one's frame that no pointer reaches.
     pub frames: BTreeMap<u32, facts::frame::Frame>,
+    /// Warnings for address-taken functions that read flags at entry when the module has an
+    /// unresolved pointer call (not a build error).
+    pub warnings: Vec<String>,
 }
 
 #[cfg(test)]
@@ -102,12 +105,15 @@ pub(super) fn marks(
     // for code, and would stop there. It says what it reads, and the program is built.
     let stops = ir.steps.iter().filter(|s| s.kind == Kind::Stops);
     let stops: BTreeSet<u32> = stops.map(|s| s.func).collect();
-    let (warned, undefined): (Vec<_>, Vec<_>) = reads
-        .undefined(&lowered, &|pc| told.open(pc))
+    let (undefined, warnings) = reads.undefined(&lowered, &|pc| told.open(pc));
+    let (warned, undefined): (Vec<_>, Vec<_>) = undefined
         .into_iter()
         .partition(|(f, _, _)| stops.contains(f));
     for (_, _, what) in warned {
         log::warn!("tc IR: {what} (it has an instruction that stops the program)");
+    }
+    for what in &warnings {
+        log::warn!("tc IR: {what}");
     }
     if !undefined.is_empty() {
         let lines: Vec<String> = undefined.into_iter().map(|(_, _, what)| what).collect();
@@ -267,6 +273,7 @@ pub(super) fn marks(
         words: (told.lanes(ir, &facts).into_iter())
             .map(|(pc, f)| (pc, f.words))
             .collect(),
+        warnings,
     })
 }
 
@@ -460,15 +467,17 @@ impl<'a> Reads<'a> {
         now
     }
 
-    /// The flags read where nothing defines them, by `(function, site_ip, message)`.
-    /// `lowered`: the functions in IR mode. `open`: functions whose address is taken or
-    /// exported (may be called via a pointer).
+    /// The flags read where nothing defines them, by `(function, site_ip, message)`, plus
+    /// warnings for address-taken functions reading flags at entry when the module has an
+    /// unresolved pointer call. `lowered`: the functions in IR mode. `open`: functions whose
+    /// address is taken or exported (may be called via a pointer).
     fn undefined(
         &self,
         lowered: &dyn Fn(&u32) -> bool,
         open: &dyn Fn(u32) -> bool,
-    ) -> Vec<(u32, Option<u32>, String)> {
+    ) -> (Vec<(u32, Option<u32>, String)>, Vec<String>) {
         let mut found = BTreeSet::new();
+        let mut warnings = BTreeSet::new();
         let mut direct_targets = BTreeSet::new();
         let mut table_targets = BTreeSet::new();
         let mut has_pointer_call = false;
@@ -527,15 +536,11 @@ impl<'a> Reads<'a> {
             {
                 let bits = self.entry.get(&f.entry).copied().unwrap_or_default().read;
                 if bits != 0 {
-                    found.insert((
+                    warnings.insert(format!(
+                        "function {:#x}: {} read at entry of a pointer-called function, \
+                         where nothing defines them",
                         f.entry,
-                        None,
-                        format!(
-                            "function {:#x}: {} read at entry of a pointer-called function, \
-                             where nothing defines them",
-                            f.entry,
-                            names(bits),
-                        ),
+                        names(bits),
                     ));
                 }
             }
@@ -602,7 +607,7 @@ impl<'a> Reads<'a> {
                 });
             }
         }
-        found.into_iter().collect()
+        (found.into_iter().collect(), warnings.into_iter().collect())
     }
 
     /// The accepted pointer/table calls whose returned flags are read, their return resume
@@ -845,12 +850,15 @@ pub(super) fn check_long_undefined(
 ) -> Result<(), String> {
     let reads = Reads::new(part, blocks, lowered);
     let cold_calls = noreturn_cold_calls(part, blocks);
-    let (warned, undefined): (Vec<_>, Vec<_>) = reads
-        .undefined(lowered, open)
+    let (undefined, warnings) = reads.undefined(lowered, open);
+    let (warned, undefined): (Vec<_>, Vec<_>) = undefined
         .into_iter()
         .partition(|(f, at, _)| gaps.contains(f) || at.is_some_and(|ip| cold_calls.contains(&ip)));
     for (_, _, what) in warned {
         log::warn!("tc IR (64-bit): {what} (gap exit or branch target after likely noreturn call)");
+    }
+    for what in &warnings {
+        log::warn!("tc IR (64-bit): {what}");
     }
     if !undefined.is_empty() {
         let lines: Vec<String> = undefined.into_iter().map(|(_, _, what)| what).collect();
