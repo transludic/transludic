@@ -877,3 +877,61 @@ fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
     assert_eq!(ctx.cpu.regs.eax, 200 * 3);
     assert_eq!(ctx.cpu.regs.ecx, 0);
 }
+
+/// H10: A loop whose only call is a verified IAT import (`call [iat_slot]` -> `@tr_via_iat` ->
+/// `@tcir_builtin`, which already polls `ctx.attention`) does not emit a redundant attention poll.
+#[test]
+fn iat_call_loop_elides_redundant_attention_poll() {
+    let iat_loop = b(|a| {
+        let mut lp = a.create_label();
+        a.set_label(&mut lp)?;
+        a.call(dword_ptr(DATA))?;
+        a.dec(ecx)?;
+        a.jnz(lp)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let r = install_leaf(&mut ctx, at(0), iat_loop);
+    let call_at = r
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Call(c)) => Some(c.exit.at),
+            _ => None,
+        })
+        .expect("loop contains indirect call");
+    let by_pc = HashMap::from([(r.pc, &r)]);
+    let resolve = |pc: u32| Some(format!("tcc_{pc:x}"));
+    for row in [&X86_64, &crate::calls::ARM64] {
+        let mut plan_plain = llvm::Indirect::new(std::slice::from_ref(&r), &[], |_| true);
+        plan_plain.registers = Some(row);
+        let ll_plain = llvm::module_tc_body(&r, &by_pc, &resolve, &plan_plain, row);
+        assert!(
+            ll_plain.contains("@tcir_attention("),
+            "{}: unverified indirect call loop must poll attention\n{ll_plain}",
+            row.arch
+        );
+
+        let mut plan_iat = llvm::Indirect::new(std::slice::from_ref(&r), &[], |_| true);
+        plan_iat.registers = Some(row);
+        plan_iat.iat_calls.insert(call_at, (0x7000_0048, 0));
+        let ll_iat = llvm::module_tc_body(&r, &by_pc, &resolve, &plan_iat, row);
+        assert!(
+            ll_iat.contains("@tr_via_iat("),
+            "{}: expected verified IAT call\n{ll_iat}",
+            row.arch
+        );
+        assert!(
+            !ll_iat.contains("@tcir_attention("),
+            "{}: verified IAT call loop must not emit redundant attention poll\n{ll_iat}",
+            row.arch
+        );
+    }
+}

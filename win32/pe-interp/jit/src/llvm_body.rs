@@ -3171,6 +3171,7 @@ pub(super) fn poll_blocks(
     by_pc: Option<&HashMap<u32, &Region>>,
     facts: Option<&BodyFacts>,
     predicted: Option<&HashMap<u32, Vec<u32>>>,
+    iat_calls: Option<&HashMap<u32, (u32, u32)>>,
     row: &Row,
     mid: bool,
 ) -> BTreeSet<usize> {
@@ -3219,13 +3220,16 @@ pub(super) fn poll_blocks(
                             !lowered || cuts.contains(t)
                         }
                         _ => {
-                            // Indirect call: on x86_64 unpredicted sites route through `@tr_via`,
-                            // which can invoke cached non-cut primary IR bodies directly without
-                            // entering `tcir_call`. Only treat predicted sites whose targets are
-                            // all in `cuts` (or non-x86_64 unpredicted sites) as covered.
+                            // Indirect call: on x86_64/arm64 unpredicted sites route through
+                            // `@tr_via`, which can invoke cached non-cut primary IR bodies
+                            // directly without entering `tcir_call`. Verified IAT sites route
+                            // through `@tr_via_iat` -> `@tcir_builtin`, which polls attention.
                             match predicted.and_then(|m| m.get(&c.exit.at)) {
                                 Some(ts) => ts.iter().all(|t| cuts.contains(t)),
-                                None => !row.native_shared_entry(),
+                                None => {
+                                    !row.native_shared_entry()
+                                        || iat_calls.is_some_and(|m| m.contains_key(&c.exit.at))
+                                }
                             }
                         }
                     };

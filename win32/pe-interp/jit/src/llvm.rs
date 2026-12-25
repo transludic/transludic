@@ -6562,6 +6562,7 @@ fn emit_with<'a>(
             links.by_pc,
             links.facts,
             links.predicted,
+            links.iat_calls,
             row,
             matches!(mode, EntryMode::OtherEntry),
         )
