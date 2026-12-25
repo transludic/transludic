@@ -1444,10 +1444,12 @@ pub mod IDirectInputDevice {
         }
     }
 
-    // Wine: dlls/dinput/device.c dinput_device_SetDataFormat
+    // Wine: dlls/dinput/device.c dinput_device_SetDataFormat / dinput_device_init_user_format
     #[win32_derive::dllexport]
     pub fn SetDataFormat(ctx: &mut Context, this: u32, lpdf: u32) -> u32 {
         const DIERR_ACQUIRED: u32 = 0x8007_00aa;
+        const DIDF_ABSAXIS: u32 = 0x0000_0001;
+        const DIDFT_OPTIONAL: u32 = 0x8000_0000;
         if lpdf == 0 {
             return E_POINTER;
         }
@@ -1461,22 +1463,24 @@ pub mod IDirectInputDevice {
         };
         let dw_size = u32_at(raw, 0);
         let dw_obj_size = u32_at(raw, 4);
+        let dw_flags = u32_at(raw, 8);
         let dw_data_size = u32_at(raw, 12);
         let dw_num_objs = u32_at(raw, 16);
         let rgodf = u32_at(raw, 20);
-        if dw_size == 0 {
-            // Keep backward compatibility with synthetic zeroed SetDataFormat calls in tests.
-            if let Some(d) = lock().devices.get_mut(&this) {
-                d.data_format = None;
-            }
-            return DI_OK;
-        }
-        if dw_size != 24 || dw_obj_size != 16 || dw_data_size == 0 || dw_data_size > 65536 {
+        if dw_size != 24
+            || dw_obj_size != 16
+            || dw_data_size > 65536
+            || (dw_data_size == 0 && dw_num_objs != 0)
+        {
             return DIERR_INVALIDPARAM;
         }
-        if lock().devices.get(&this).is_some_and(|d| d.acquired) {
+        let (kind, acquired) = device(this);
+        if acquired {
             return DIERR_ACQUIRED;
         }
+        let dev_objs = objects(kind);
+        let mut matched = vec![false; dev_objs.len()];
+        let legacy = is_legacy(this);
         let mut objs = Vec::new();
         let count = dw_num_objs.min(1024);
         if count > 0 {
@@ -1499,12 +1503,38 @@ pub mod IDirectInputDevice {
                 } else {
                     None
                 };
+                // Wine: dlls/dinput/device.c match_device_object — match each entry to a distinct
+                // device object; reject required objects that the device lacks.
+                let mut inst = (dw_type >> 8) & 0xffff;
+                if legacy && inst == 0xff {
+                    inst = 0xffff;
+                }
+                let req_type = dw_type & 0xff;
+                let found = dev_objs.iter().enumerate().position(|(idx, dev_obj)| {
+                    !matched.get(idx).copied().unwrap_or(true)
+                        && guid.is_none_or(|g| g == guid_bytes(&dev_obj.guid))
+                        && (inst == 0xffff || inst == ((dev_obj.ty >> 8) & 0xffff))
+                        && (req_type & (dev_obj.ty & 0xff)) != 0
+                });
+                if let Some(idx) = found {
+                    if let Some(m) = matched.get_mut(idx) {
+                        *m = true;
+                    }
+                } else if dw_type & DIDFT_OPTIONAL == 0 {
+                    return DIERR_INVALIDPARAM;
+                }
                 objs.push(DataFormatObj {
                     guid,
                     ofs: dw_ofs,
                     ty: dw_type,
                 });
             }
+        }
+        if kind == DeviceKind::Mouse && dw_flags & DIDF_ABSAXIS != 0 {
+            crate::faked::faked!(
+                "dinput",
+                "IDirectInputDevice::SetDataFormat: DIDF_ABSAXIS on mouse ignored (relative deltas reported)"
+            );
         }
         if let Some(d) = lock().devices.get_mut(&this) {
             d.data_format = Some(DataFormat {
@@ -2005,3 +2035,7 @@ mod mouse_inst_tests;
 #[cfg(test)]
 #[path = "dinput_buffered_format_tests.rs"]
 mod buffered_format_tests;
+
+#[cfg(test)]
+#[path = "dinput_set_data_format_tests.rs"]
+mod set_data_format_tests;
