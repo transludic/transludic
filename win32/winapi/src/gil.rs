@@ -102,7 +102,6 @@ pub enum Mode {
 static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
 
 /// Set by either loader once every module's init ran (`note_translated_modules`).
-/// Set by either loader once every module's init ran (`note_translated_modules`).
 static ALL_ATOMIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TRANSLATED_MODULES_NOTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -211,14 +210,18 @@ pub fn mode() -> Mode {
         // An empty THESEUS_BOT is no bot, as bot.rs reads it; THESEUS_DETERMINISTIC=1 is the
         // bots' turns without a bot (bot.rs deterministic_init).
         if m != Mode::Turn && host::env_var("THESEUS_BOT").is_some_and(|p| !p.is_empty()) {
-            log::warn!("THESEUS_THREADS={m:?} ignored: the test bots take turns");
+            if !default {
+                log::warn!("THESEUS_THREADS={m:?} ignored: the test bots take turns");
+            }
             return Mode::Turn;
         }
         if m != Mode::Turn
             && cfg!(all(target_os = "linux", target_arch = "x86_64"))
             && deterministic_asked()
         {
-            log::warn!("THESEUS_THREADS={m:?} ignored: THESEUS_DETERMINISTIC=1 takes turns");
+            if !default {
+                log::warn!("THESEUS_THREADS={m:?} ignored: THESEUS_DETERMINISTIC=1 takes turns");
+            }
             return Mode::Turn;
         }
         if m == Mode::Parallel

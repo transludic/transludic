@@ -1,7 +1,8 @@
 //! Locks that live in the program's memory: critical sections, slim reader/writer locks and
-//! condition variables, plus the interlocked operations. Threads take turns (crate::gil), so
-//! their state is plain reads and writes of guest memory; a thread that can't take a lock
-//! hands the turn over until another lets one go (gil::wait_until).
+//! condition variables, plus the interlocked operations. In parallel mode (the default on
+//! x86-64), guest memory fields are updated with atomic operations and contended waits park
+//! on per-address queues without holding `WINAPI_GIL`; in Turn mode, threads take turns
+//! (`crate::gil`) and contended waits yield via `gil::wait_until`.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::atomic::{AtomicU32, Ordering};

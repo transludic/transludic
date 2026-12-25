@@ -1,7 +1,7 @@
 //! Kernel objects that can be waited for (threads, events, mutexes, semaphores) and the waits.
-//! Threads take turns (crate::gil): an object's state only changes on the thread holding the
-//! turn, and a wait that can't be satisfied hands the turn over until something is signalled
-//! (gil::wait_until).
+//! In parallel mode (the default on x86-64), waits synchronize via `kernel32::lock()` and
+//! per-object / per-wait `WaitNotify` queues without holding `WINAPI_GIL`; in Turn mode,
+//! threads take turns (`crate::gil`) and unsatisfied waits yield via `gil::wait_until`.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::Arc;
@@ -828,13 +828,13 @@ const WAIT_ABANDONED_0: u32 = 0x80;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
-/// Whether `obj` is signalled for thread `tid`, and if `claim`, take it (reset an auto-reset
-/// event, own a mutex, take a semaphore count). None: not waitable.
 /// Take the signal `e` handed thread `tid`.
 fn try_claim_granted(e: &mut Event, tid: u32) {
     e.take_grant(tid);
 }
 
+/// Whether `obj` is signalled for thread `tid`, and if `claim`, take it (reset an auto-reset
+/// event, own a mutex, take a semaphore count). None: not waitable.
 fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
     Some(match obj {
         Object::Thread(t) => t.exit_code.is_some(),
@@ -904,10 +904,6 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
     wait_handles_ex(ctx, handles, all, ms, false)
 }
 
-/// wait_handles, and if `alertable`, also until an APC is queued for this thread (by itself
-/// before, or by another thread during the wait): its APCs then run and the wait returns
-/// WAIT_IO_COMPLETION (SleepEx, WaitFor*ObjectsEx, MsgWaitForMultipleObjectsEx).
-// provenance: wine-informed server/thread.c wait_on
 /// Check if `handles` can immediately satisfy a wait for `tid` (under an already-held
 /// `kernel32::State` lock), claiming on success. Returns `Some(Ok(code))`, `Some(Err(bad_handle))`,
 /// or `None` when the wait is not yet satisfied.
@@ -1324,6 +1320,10 @@ fn wait_handles_parallel(
     }
 }
 
+/// wait_handles, and if `alertable`, also until an APC is queued for this thread (by itself
+/// before, or by another thread during the wait): its APCs then run and the wait returns
+/// WAIT_IO_COMPLETION (SleepEx, WaitFor*ObjectsEx, MsgWaitForMultipleObjectsEx).
+// provenance: wine-informed server/thread.c wait_on
 pub fn wait_handles_ex(
     ctx: &mut Context,
     handles: &[HANDLE],
