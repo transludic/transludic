@@ -1100,6 +1100,87 @@ pub fn GetTextExtentPointA(ctx: &mut Context, hdc: HDC, lpString: u32, c: i32, p
     GetTextExtentPoint32A(ctx, hdc, lpString, c, psizl)
 }
 
+/// Wine: dlls/gdi32/text.c GdiGetCharDimensions: fills optional TEXTMETRICW and height,
+/// measures the 52-letter Latin alphabet, and returns `(sz.cx / 26 + 1) / 2` (0 on bad DC).
+#[win32_derive::dllexport]
+pub fn GdiGetCharDimensions(ctx: &mut Context, hdc: HDC, lptm: u32, height: u32) -> i32 {
+    if lptm != 0 && !GetTextMetricsW(ctx, hdc, lptm) {
+        return 0;
+    }
+    let Some(f) = realize(&mut gdi32::lock(), hdc) else {
+        return 0;
+    };
+    const ALPHABET: [u32; 52] = [
+        b'a' as u32,
+        b'b' as u32,
+        b'c' as u32,
+        b'd' as u32,
+        b'e' as u32,
+        b'f' as u32,
+        b'g' as u32,
+        b'h' as u32,
+        b'i' as u32,
+        b'j' as u32,
+        b'k' as u32,
+        b'l' as u32,
+        b'm' as u32,
+        b'n' as u32,
+        b'o' as u32,
+        b'p' as u32,
+        b'q' as u32,
+        b'r' as u32,
+        b's' as u32,
+        b't' as u32,
+        b'u' as u32,
+        b'v' as u32,
+        b'w' as u32,
+        b'x' as u32,
+        b'y' as u32,
+        b'z' as u32,
+        b'A' as u32,
+        b'B' as u32,
+        b'C' as u32,
+        b'D' as u32,
+        b'E' as u32,
+        b'F' as u32,
+        b'G' as u32,
+        b'H' as u32,
+        b'I' as u32,
+        b'J' as u32,
+        b'K' as u32,
+        b'L' as u32,
+        b'M' as u32,
+        b'N' as u32,
+        b'O' as u32,
+        b'P' as u32,
+        b'Q' as u32,
+        b'R' as u32,
+        b'S' as u32,
+        b'T' as u32,
+        b'U' as u32,
+        b'V' as u32,
+        b'W' as u32,
+        b'X' as u32,
+        b'Y' as u32,
+        b'Z' as u32,
+    ];
+    let extra = gdi32::lock().dcs.get(hdc).map_or(0, |dc| dc.char_extra);
+    let mut cx = 0i32;
+    for a in f.advances(&ALPHABET) {
+        cx = cx.saturating_add(a.saturating_add(extra));
+    }
+    let cy = f.tm().height;
+    if height != 0 && !guest::write_bytes(&mut ctx.memory, height, &cy.to_le_bytes()) {
+        guest::bad_pointer("GdiGetCharDimensions", height);
+        return 0;
+    }
+    cx.checked_div(26)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .checked_div(2)
+        .unwrap_or(0)
+}
+
 /// Wine: dlls/win32u/font.c NtGdiGetCharWidthW (last < first: FALSE).
 fn char_widths(ctx: &mut Context, hdc: HDC, chars: &[u32], out: u32) -> bool {
     let Some(f) = realize(&mut gdi32::lock(), hdc) else {

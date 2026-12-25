@@ -166,6 +166,8 @@ pub use pen::*;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
+mod tests_char_dimensions;
+#[cfg(test)]
 mod tests_current_object;
 #[cfg(test)]
 mod tests_ddb32;
