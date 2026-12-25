@@ -1725,8 +1725,107 @@ fn swapchain_fits(pp: &[u32; 14]) -> bool {
 /// D3DCOLOR `color` packed in `format`: (bytes per pixel, the pixel's little-endian value), for
 /// the normalised colour formats (each channel rounded to its bits, as Wine's
 /// wined3d_format_convert_from_float: c / 255 * max + 0.5); None for the others.
-pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, u64)> {
+/// Convert an IEEE 754 f32 to IEEE 754 binary16 (round-to-nearest-even).
+pub(crate) fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        // Inf or NaN.
+        return sign
+            | 0x7c00
+            | if frac != 0 {
+                0x0200 | ((frac >> 13) as u16)
+            } else {
+                0
+            };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        // Subnormal f16.
+        let mant = frac | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let half = 1u32.checked_shl(shift.saturating_sub(1)).unwrap_or(0);
+        let mask = 1u32.checked_shl(shift).unwrap_or(0).wrapping_sub(1);
+        let rem = mant & mask;
+        let mut out = mant.checked_shr(shift).unwrap_or(0);
+        if rem > half || (rem == half && (out & 1) != 0) {
+            out = out.wrapping_add(1);
+        }
+        return sign | (out as u16);
+    }
+    let h_exp = (unbiased + 15) as u32;
+    let mut h_frac = frac >> 13;
+    let rem = frac & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (h_frac & 1) != 0) {
+        h_frac = h_frac.wrapping_add(1);
+        if h_frac == 0x0400 {
+            let next_exp = h_exp.wrapping_add(1);
+            if next_exp >= 31 {
+                return sign | 0x7c00;
+            }
+            return sign | ((next_exp as u16) << 10);
+        }
+    }
+    sign | ((h_exp as u16) << 10) | (h_frac as u16)
+}
+
+// Wine: dlls/d3d9/tests/visual.c test_color_fill (integer and float format packing)
+pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, [u8; 16])> {
     use format::fmt;
+    // D3DCOLOR: A8R8G8B8.
+    let c = [
+        (color >> 16) & 0xff,
+        (color >> 8) & 0xff,
+        color & 0xff,
+        color >> 24,
+    ];
+    let mut out = [0u8; 16];
+    let cf = c.map(|v| v as f32 / 255.0);
+    match format {
+        fmt::R16F => {
+            out[0..2].copy_from_slice(&f32_to_f16(cf[0]).to_le_bytes());
+            return Some((2, out));
+        }
+        fmt::G16R16F => {
+            out[0..2].copy_from_slice(&f32_to_f16(cf[0]).to_le_bytes());
+            out[2..4].copy_from_slice(&f32_to_f16(cf[1]).to_le_bytes());
+            return Some((4, out));
+        }
+        fmt::A16B16G16R16F => {
+            for (i, &v) in cf.iter().enumerate() {
+                if let Some(dst) = out.get_mut(i * 2..i * 2 + 2) {
+                    dst.copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                }
+            }
+            return Some((8, out));
+        }
+        fmt::R32F => {
+            out[0..4].copy_from_slice(&cf[0].to_le_bytes());
+            return Some((4, out));
+        }
+        fmt::G32R32F => {
+            out[0..4].copy_from_slice(&cf[0].to_le_bytes());
+            out[4..8].copy_from_slice(&cf[1].to_le_bytes());
+            return Some((8, out));
+        }
+        fmt::A32B32G32R32F => {
+            for (i, &v) in cf.iter().enumerate() {
+                if let Some(dst) = out.get_mut(i * 4..i * 4 + 4) {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            return Some((16, out));
+        }
+        _ => {}
+    }
     // (bytes, [(offset, bits) of red, green, blue, alpha]); bits 0: no such channel.
     let (bytes, ch): (u32, [(u32, u32); 4]) = match format {
         fmt::R8G8B8 => (3, [(16, 8), (8, 8), (0, 8), (0, 0)]),
@@ -1753,13 +1852,6 @@ pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, u64)> {
         fmt::L16 => (2, [(0, 16), (0, 0), (0, 0), (0, 0)]),
         _ => return None,
     };
-    // D3DCOLOR: A8R8G8B8.
-    let c = [
-        (color >> 16) & 0xff,
-        (color >> 8) & 0xff,
-        color & 0xff,
-        color >> 24,
-    ];
     let mut v = 0u64;
     for (&c, &(offset, bits)) in c.iter().zip(&ch) {
         if bits != 0 {
@@ -1768,7 +1860,8 @@ pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, u64)> {
             v |= q.checked_shl(offset).unwrap_or(0);
         }
     }
-    Some((bytes, v))
+    out[0..8].copy_from_slice(&v.to_le_bytes());
+    Some((bytes, out))
 }
 
 /// The number of levels of a full mip chain down to 1x1.
@@ -6164,9 +6257,8 @@ pub mod IDirect3DDevice9 {
                 d
             } {
                 match fill_value(o.format, color) {
-                    Some((bytes, v)) => {
+                    Some((bytes, le)) => {
                         let (pitch, _) = image_size(o.format, o.width, o.height);
-                        let le = v.to_le_bytes();
                         let px = le.get(..bytes as usize).unwrap_or(&le);
                         let [l, t, rr, b] = r.unwrap_or([0, 0, o.width as i32, o.height as i32]);
                         let (x0, x1) = (l.max(0) as u32, (rr.max(0) as u32).min(o.width));
@@ -6183,7 +6275,7 @@ pub mod IDirect3DDevice9 {
                     }
                     None => crate::faked::faked!(
                         "d3d9",
-                        "ColorFill: an offscreen surface of this format (block, float or depth) left unfilled"
+                        "ColorFill: an offscreen surface of this format (block or depth) left unfilled"
                     ),
                 }
                 if let Some(o) = st.objects.get_mut(&surface) {
@@ -10744,6 +10836,8 @@ mod tests_d3d9_replica;
 mod tests_dirty_lod_stretch;
 #[cfg(test)]
 mod tests_dx_review;
+#[cfg(test)]
+mod tests_float_color_fill;
 #[cfg(test)]
 mod tests_fog_caps;
 #[cfg(test)]
