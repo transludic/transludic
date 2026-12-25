@@ -172,6 +172,8 @@ mod tests_char_dimensions;
 #[cfg(test)]
 mod tests_color_space;
 #[cfg(test)]
+mod tests_compat_dc;
+#[cfg(test)]
 mod tests_current_object;
 #[cfg(test)]
 mod tests_ddb32;
