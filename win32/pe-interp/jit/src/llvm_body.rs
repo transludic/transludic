@@ -2153,6 +2153,19 @@ pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> Stri
     s
 }
 
+/// `module` without its declarations of what `more`, the text to append to it, defines: LLVM
+/// refuses a module that has both.
+pub(super) fn undeclared(module: &str, more: &str) -> String {
+    let defined: std::collections::HashSet<&str> = (more.lines())
+        .filter_map(check::introduced)
+        .filter_map(|(name, defines)| defines.then_some(name))
+        .collect();
+    let stays = |line: &&str| {
+        check::introduced(line).is_none_or(|(name, defines)| defines || !defined.contains(name))
+    };
+    module.split_inclusive('\n').filter(stays).collect()
+}
+
 /// The declarations a module of bodies needs: not of what it has itself.
 pub(super) fn declarations(text: &str, decls: &mut Vec<String>) {
     let name = |line: &str| Some(line.split_once('@')?.1.split_once('(')?.0.to_string());

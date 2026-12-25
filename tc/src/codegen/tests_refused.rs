@@ -395,7 +395,7 @@ fn generated(out: &Path) -> String {
         .collect()
 }
 
-fn tool(name: &str) -> Option<PathBuf> {
+pub(super) fn tool(name: &str) -> Option<PathBuf> {
     let dir = std::env::var_os("TCIR_LLVM_BIN")
         .map(PathBuf::from)
         .or_else(|| {

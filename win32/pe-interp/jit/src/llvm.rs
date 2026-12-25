@@ -5152,26 +5152,22 @@ fn emit_linked(
     check::module(ll)
 }
 
-/// Shared LLVM entry adapter `@tcir_enter` plus the compact 4-byte PC-relative offset table
-/// `@{table_sym}` for all `bodies` (`tr_X` / `tm_X`) of a register-form module, to append to one
-/// `.ll-x86_64` module. Declares only bodies not already defined or declared in `existing`.
+/// `module`, one `.ll-x86_64` module of a register-form program, finished with what the program
+/// has once: the shared LLVM entry adapter `@tcir_enter`, the compact 4-byte PC-relative offset
+/// table `@{table_sym}` for all `bodies` (`tr_X` / `tm_X`), and the stubs `@tr_via` and
+/// `@tr_via_iat`. Declares only bodies that `module` neither defines nor declares, and drops
+/// `module`'s own declarations of what is defined here: its functions may call the stubs.
 pub fn tcir_enter_table(
     row: &crate::calls::Row,
     table_sym: &str,
     bodies: &[String],
     iat_table_sym: Option<&str>,
-    existing: &str,
+    module: &str,
 ) -> String {
-    let mut known = std::collections::HashSet::new();
-    for line in existing.lines() {
-        if line.starts_with("define ") || line.starts_with("declare ") {
-            if let Some((_, rest)) = line.split_once('@')
-                && let Some((name, _)) = rest.split_once('(')
-            {
-                known.insert(name);
-            }
-        }
-    }
+    let mut known: std::collections::HashSet<&str> = (module.lines())
+        .filter_map(check::introduced)
+        .map(|(name, _)| name)
+        .collect();
     let mut out = String::new();
     for sym in bodies {
         if known.insert(sym.as_str()) {
@@ -5192,12 +5188,12 @@ pub fn tcir_enter_table(
     }
     out += "], align 4\n";
     out += &body::shared_enter(row);
-    out += &body::shared_via(row, existing);
+    out += &body::shared_via(row, module);
     if let Some(iat_sym) = iat_table_sym {
-        let combined = format!("{existing}\n{out}");
+        let combined = format!("{module}\n{out}");
         out += &body::shared_via_iat(row, iat_sym, &combined);
     }
-    out
+    check::module(body::undeclared(module, &out) + &out)
 }
 
 /// Standalone `@tcir_enter` definition (for JIT execution tests that invoke register-form bodies).

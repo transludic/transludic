@@ -1672,7 +1672,7 @@ impl CodeGen<'_> {
                 (!iat_fns.is_empty()).then(|| format!("tcir_iat_{first_pc:x}"))
             };
             if !bodies.is_empty() {
-                first_ll += &llvm::tcir_enter_table(
+                first_ll = llvm::tcir_enter_table(
                     &crate::calls::X86_64,
                     &table_sym,
                     &bodies,
