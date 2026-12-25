@@ -37,6 +37,7 @@ fn setup() -> Context {
 
 const INVALIDCALL: u32 = 0x8876_086c;
 const E_OUTOFMEMORY: u32 = 0x8007_000e;
+const E_INVALIDARG: u32 = 0x8007_0057;
 const SYSTEMMEM: u32 = 0x110; // D3DXMESH_SYSTEMMEM
 const BIT32: u32 = D3DXMESH_32BIT;
 
@@ -63,10 +64,10 @@ fn create_mesh_limits() {
             // 0x3fffffff 32-bit faces want an index buffer of 4 GB less 12 bytes, which the
             // device refuses (E_OUTOFMEMORY, as Microsoft).
             (0x3fff_ffff, 3, BIT32 | SYSTEMMEM, E_OUTOFMEMORY),
-            // Past that Microsoft's index buffer size wraps: 0x40000000 faces to size 0
-            // (E_INVALIDARG), 0x40000001 and 0x55555556 to 12 and 8 bytes (S_OK, a mesh that
-            // claims faces its buffer lacks). Ours refuses all three, E_OUTOFMEMORY.
-            (0x4000_0000, 3, BIT32 | SYSTEMMEM, E_OUTOFMEMORY),
+            // 0x40000000 faces wrap the index buffer's size to 0: E_INVALIDARG.
+            (0x4000_0000, 3, BIT32 | SYSTEMMEM, E_INVALIDARG),
+            // Microsoft answers S_OK for these two, because the size wraps to 12 and 8 bytes
+            // (a mesh that claims faces its buffer lacks); ours refuses them.
             (0x4000_0001, 3, BIT32 | SYSTEMMEM, E_OUTOFMEMORY),
             (0x5555_5556, 3, BIT32 | SYSTEMMEM, E_OUTOFMEMORY),
         ] {

@@ -28,6 +28,7 @@ use crate::guest;
 use d3d9::IDirect3DDevice9 as D;
 
 const E_OUTOFMEMORY: u32 = 0x8007_000e;
+const E_INVALIDARG: u32 = 0x8007_0057;
 
 pub const D3DXMESH_32BIT: u32 = 0x001;
 const D3DXMESH_DONOTCLIP: u32 = 0x002;
@@ -574,6 +575,12 @@ fn create_mesh(
     if limit_hit {
         return Err(D3DERR_INVALIDCALL);
     }
+    // A 32-bit mesh of 0x40000000 faces: the index buffer's byte size (faces * 12) wraps to 0,
+    // which the device refuses as E_INVALIDARG (the same recording). Past that Microsoft's
+    // sizes wrap to small buffers that it accepts; see the attribute table below.
+    if options & D3DXMESH_32BIT != 0 && numfaces.wrapping_mul(12) == 0 {
+        return Err(E_INVALIDARG);
+    }
     let mut num_elem = 0usize;
     while num_elem < MAX_FVF_DECL_SIZE - 1 && stream(&at(decl, num_elem)) != 0xff {
         if stream(&at(decl, num_elem)) != 0 {
@@ -686,13 +693,14 @@ fn create_mesh(
     // E_OUTOFMEMORY for an attribute table that doesn't fit.
     let bytes = numfaces.wrapping_mul(4);
     let attrib = if numfaces > 0x3fff_ffff {
-        // Only a 32-bit mesh gets here with more than 0xfffe faces. Microsoft's d3dx9_27
-        // answers S_OK for 0x40000001 and 0x55555556 of them because the index buffer's byte
-        // size wraps to 12 or 8 bytes (0x40000000 wraps to 0: E_INVALIDARG); the mesh would
-        // claim faces its buffers don't hold. Refused instead.
+        // Only a 32-bit mesh gets here with more than 0x3fffffff faces, and the index buffer's
+        // byte size wrapped to something that a device accepted (faces of 0x40000000 and its
+        // multiples wrapped to 0 and were refused above). Microsoft's d3dx9_27 answers S_OK for
+        // 0x40000001 and 0x55555556 of them (12 and 8 byte buffers): a mesh claiming faces its
+        // buffers don't hold. Refused instead.
         crate::faked::faked!(
             "d3dx9",
-            "D3DXCreateMesh: a 32-bit mesh of more than 0x3fffffff faces is refused (E_OUTOFMEMORY); Microsoft's wraps the index buffer size and returns S_OK"
+            "D3DXCreateMesh: a 32-bit mesh whose index buffer size wraps (more than 0x3fffffff faces) is refused with E_OUTOFMEMORY; Microsoft's returns S_OK for 0x40000001 and 0x55555556"
         );
         None
     } else {
