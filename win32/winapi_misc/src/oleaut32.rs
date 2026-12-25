@@ -15,10 +15,16 @@ mod safearray;
 pub use safearray::*;
 mod variant;
 pub use variant::*;
+mod variant_ops;
+pub use variant_ops::*;
 
 #[cfg(test)]
 #[path = "oleaut32/tests_date.rs"]
 mod tests_date;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_variant_ops.rs"]
+mod tests_variant_ops;
 
 #[cfg(test)]
 #[path = "oleaut32/tests_errorinfo.rs"]
