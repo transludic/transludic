@@ -590,7 +590,7 @@ fn alloca_frame_x87_handover() {
         reset(&mut l.ctx);
         let pc = runtime::tcir::enter(&mut l.ctx, at(0), at(0), l.m.fns[0]);
         assert_eq!(pc, DONE);
-        let bad = crate::tests_tcexec_fns::diff(
+        let bad = crate::tests_tcexec_fns::diff_frames(
             &crate::tests_tcexec_fns::out(&l.ctx, pc),
             &expected,
             crate::facts::ARITH,

@@ -1376,6 +1376,13 @@ pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
     compare(c, i, flags_mask, c.plain_fp, 0xffff, false)
 }
 
+/// Like `diff`, for callers using frame-promoted register forms (`plan.frames = Some(...)` /
+/// `%fslot_`), where dead writes to promoted local slots below the returned ESP are legitimately
+/// omitted (P38).
+pub(crate) fn diff_frames(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
+    compare(c, i, flags_mask, c.plain_fp, 0xffff, true)
+}
+
 /// Mask of `fpu.cc` bits compared between compiled code and the interpreter: compiled trig
 /// (`fsin`, `fcos`, `fsincos`, `fptan`) intentionally omits `C2` (`0x0400`) and compiled `fcomi*`
 /// omits `C1` (`0x0200`) per D1/F11/F12, while the interpreter updates them per Intel SDM.

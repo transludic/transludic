@@ -149,6 +149,8 @@ fn wide_stores_overlapping_return_address_disable_normal_ret_and_redirect() {
             a.sub(esp, 32)?;
             a.movq(mm0, qword_ptr(esi))?;
             a.movq(qword_ptr(esp + 24), mm0)?; // [entry_esp - 8, entry_esp)
+            // Clear x87 MMX tags before switching to x87 instructions (Intel SDM Vol. 1 §9.6).
+            a.emms()?;
             a.movups(xmm0, xmmword_ptr(esi))?;
             a.movups(xmmword_ptr(esp + 16), xmm0)?; // [entry_esp - 16, entry_esp)
             a.fld(qword_ptr(esi))?;
