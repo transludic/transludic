@@ -6,7 +6,7 @@ use runtime::*;
 use super::types::*;
 use crate::{
     RECT,
-    ddraw::{GUID, Palette, State, ddraw7, lock, with_user32},
+    ddraw::{GUID, Palette, State, ddraw7, lock},
     gdi32, kernel32,
     user32::{self, HWND},
 };
@@ -475,7 +475,7 @@ fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
             gdi32::lock().release_dc(dc);
         }
         if clear_primary {
-            with_user32(user32::clear_ddraw_primary);
+            user32::clear_ddraw_primary();
         }
         // Games recreate surfaces when changing screens, so returning the
         // pixels keeps the heap from growing without bound.
@@ -1186,10 +1186,10 @@ pub fn surface_with_dc(hdc: u32) -> Option<u32> {
 fn make_surface_target(params: &SurfaceParams, window: Option<HWND>) -> Target {
     match window {
         Some(hwnd) if params.is_primary => {
-            with_user32(user32::set_ddraw_primary);
+            user32::set_ddraw_primary();
             Target::Window(hwnd)
         }
-        Some(_) => with_user32(|| user32::host_window_create_surface(params.width, params.height))
+        Some(_) => user32::host_window_create_surface(params.width, params.height)
             .map_or(Target::None, Target::Texture),
         // No window (DDSCL_NORMAL with none, before the program made its own): the pixels
         // live in guest memory with nothing to show them on.
@@ -1731,37 +1731,35 @@ fn show_surface(mem: &mut Memory, addr: u32) {
     };
     // A windowed (DDSCL_NORMAL) primary: the canvas shows the host client area's part of
     // the screen, from its screen origin (user32 canvas_origin).
-    with_user32(|| {
-        let origin = crate::user32::host_window_canvas_origin().unwrap_or((0, 0));
-        let frame = match super::present_origin::shift(origin) {
-            Some((ox, oy)) => {
-                let (w, h) = (width as usize, height as usize);
-                match frame {
-                    Frame::Indexed(p, c) => Frame::Indexed(
-                        super::present_origin::from_origin(&p, w, h, 1, ox, oy).into(),
-                        c,
-                    ),
-                    // The converted frame shifted in its own buffer, which Frame::recycle
-                    // then hands back for the next frame (a copy would cost a frame's
-                    // allocation and drop the recycled buffer).
-                    Frame::Rgba(std::borrow::Cow::Owned(mut buf)) => {
-                        let row = w.saturating_mul(4);
-                        super::present_origin::shift_in_place(&mut buf, row, h, 4, ox, oy);
-                        Frame::Rgba(buf.into())
-                    }
-                    Frame::Rgba(p) => Frame::Rgba(
-                        super::present_origin::from_origin(&p, w.saturating_mul(4), h, 4, ox, oy)
-                            .into(),
-                    ),
+    let origin = crate::user32::host_window_canvas_origin().unwrap_or((0, 0));
+    let frame = match super::present_origin::shift(origin) {
+        Some((ox, oy)) => {
+            let (w, h) = (width as usize, height as usize);
+            match frame {
+                Frame::Indexed(p, c) => Frame::Indexed(
+                    super::present_origin::from_origin(&p, w, h, 1, ox, oy).into(),
+                    c,
+                ),
+                // The converted frame shifted in its own buffer, which Frame::recycle
+                // then hands back for the next frame (a copy would cost a frame's
+                // allocation and drop the recycled buffer).
+                Frame::Rgba(std::borrow::Cow::Owned(mut buf)) => {
+                    let row = w.saturating_mul(4);
+                    super::present_origin::shift_in_place(&mut buf, row, h, 4, ox, oy);
+                    Frame::Rgba(buf.into())
                 }
+                Frame::Rgba(p) => Frame::Rgba(
+                    super::present_origin::from_origin(&p, w.saturating_mul(4), h, 4, ox, oy)
+                        .into(),
+                ),
             }
-            None => frame,
-        };
-        crate::user32::host_window_present_surface(width, height, &mut screen, |surf| {
-            frame.send(surf, width);
-        });
-        frame.recycle();
+        }
+        None => frame,
+    };
+    crate::user32::host_window_present_surface(width, height, &mut screen, |surf| {
+        frame.send(surf, width);
     });
+    frame.recycle();
     if let Some(screen) = screen {
         if let Some(s) = lock().surface_mut(addr) {
             s.screen = Some(screen);
@@ -2420,7 +2418,7 @@ pub fn ddraw_release(this: u32) -> u32 {
 /// focus window, and RestoreDisplayMode puts the registry mode back when the object changed it).
 fn destroy_teardown(exclusive: Option<u32>, restore: bool) {
     if let Some(window) = exclusive {
-        with_user32(|| user32::update_ex_style(window, 0, 0x8)); // WS_EX_TOPMOST
+        user32::update_ex_style(window, 0, 0x8); // WS_EX_TOPMOST
         // Wine: ddraw_destroy -> SetCooperativeLevel(NULL, DDSCL_NORMAL) ->
         // wined3d_device_release_focus_window: the program's window procedure goes back.
         super::focus_window::release(window);
@@ -2428,7 +2426,7 @@ fn destroy_teardown(exclusive: Option<u32>, restore: bool) {
     // Wine: ddraw_destroy's RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is
     // exclusive (exclusive_ddraw): that object's mode stays (ddraw1.c
     // test_coop_level_mode_set_multi; issue 1567). This object is already out of the state.
-    if restore && !another_exclusive(0) && with_user32(|| user32::set_mode(None)) {
+    if restore && !another_exclusive(0) && user32::set_mode(None) {
         DISPLAY_CHANGE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -2473,7 +2471,7 @@ pub fn release_notify(ctx: &mut Context, this: u32) -> u32 {
 /// palette Releases whose holder reference was the object's last.
 pub fn send_pending_display_change(ctx: &mut Context) {
     if DISPLAY_CHANGE_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        with_user32(|| user32::broadcast_display_change(ctx));
+        user32::broadcast_display_change(ctx);
     }
 }
 

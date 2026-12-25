@@ -8,7 +8,7 @@ use runtime::Context;
 use super::HWND;
 use crate::{Ptr, RECT};
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CopyRect(ctx: &mut Context, lprcDst: Ptr<RECT>, lprcSrc: Ptr<RECT>) -> bool {
     let Some(r) = lprcSrc.read(&ctx.memory) else {
         return false;
@@ -20,7 +20,7 @@ pub fn CopyRect(ctx: &mut Context, lprcDst: Ptr<RECT>, lprcSrc: Ptr<RECT>) -> bo
 /// Wine: dlls/user32/uitools.c UnionRect: no destination: FALSE; both rects empty (IsRectEmpty:
 /// a NULL one is empty): the destination emptied, FALSE; one empty: the other; else the
 /// bounding box. TRUE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn UnionRect(
     ctx: &mut Context,
     lprcDst: Ptr<RECT>,
@@ -52,14 +52,14 @@ pub fn UnionRect(
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn IsRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
     lprc.read(&ctx.memory)
         .is_none_or(|r| r.right <= r.left || r.bottom <= r.top)
 }
 
 // Wine: dlls/user32/uitools.c InflateRect (FALSE for a NULL rect; 32-bit arithmetic)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn InflateRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool {
     let Some(mut r) = lprc.read(&ctx.memory) else {
         return false;
@@ -72,7 +72,7 @@ pub fn InflateRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool
     lprc.write(&mut ctx.memory, r).is_some()
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EqualRect(ctx: &mut Context, lprc1: Ptr<RECT>, lprc2: Ptr<RECT>) -> bool {
     match (lprc1.read(&ctx.memory), lprc2.read(&ctx.memory)) {
         (Some(a), Some(b)) => {
@@ -125,13 +125,13 @@ fn char_case_a(ctx: &mut Context, lpsz: u32, lower: bool, call: &str) -> u32 {
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
 // Wine: dlls/kernelbase/string.c CharUpperA, CharUpperBuffA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
     char_case_a(ctx, lpsz, false, "CharUpperA")
 }
 
 // Wine: dlls/kernelbase/string.c CharLowerA, CharLowerBuffA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharLowerA(ctx: &mut Context, lpsz: u32) -> u32 {
     char_case_a(ctx, lpsz, true, "CharLowerA")
 }
@@ -187,25 +187,25 @@ fn char_case_buff_w(ctx: &mut Context, lpsz: u32, len: u32, lower: bool, call: &
 }
 
 // Wine: dlls/kernelbase/string.c CharLowerBuffA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharLowerBuffA(ctx: &mut Context, lpsz: u32, cchLength: u32) -> u32 {
     char_case_buff_a(ctx, lpsz, cchLength, true, "CharLowerBuffA")
 }
 
 // Wine: dlls/kernelbase/string.c CharUpperBuffA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharUpperBuffA(ctx: &mut Context, lpsz: u32, cchLength: u32) -> u32 {
     char_case_buff_a(ctx, lpsz, cchLength, false, "CharUpperBuffA")
 }
 
 // Wine: dlls/kernelbase/string.c CharLowerBuffW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharLowerBuffW(ctx: &mut Context, lpsz: u32, cchLength: u32) -> u32 {
     char_case_buff_w(ctx, lpsz, cchLength, true, "CharLowerBuffW")
 }
 
 // Wine: dlls/kernelbase/string.c CharUpperBuffW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharUpperBuffW(ctx: &mut Context, lpsz: u32, cchLength: u32) -> u32 {
     char_case_buff_w(ctx, lpsz, cchLength, false, "CharUpperBuffW")
 }
@@ -216,7 +216,7 @@ pub fn CharUpperBuffW(ctx: &mut Context, lpsz: u32, cchLength: u32) -> u32 {
 /// to be a double-byte character's trail byte): itself at or before `lpStart`; two bytes back
 /// when the byte two back leads a double-byte character in `CodePage`; else one byte back.
 // Wine: dlls/kernelbase/string.c CharPrevExA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharPrevExA(
     ctx: &mut Context,
     CodePage: u32,
@@ -242,7 +242,7 @@ pub fn CharPrevExA(
 }
 
 // Wine: dlls/kernelbase/string.c CharPrevA (CharPrevExA in CP_ACP)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharPrevA(ctx: &mut Context, lpStart: u32, lpCurrentChar: u32) -> u32 {
     CharPrevExA(ctx, 0, lpStart, lpCurrentChar, 0)
 }
@@ -250,7 +250,7 @@ pub fn CharPrevA(ctx: &mut Context, lpStart: u32, lpCurrentChar: u32) -> u32 {
 /// CharNextA: the next character; the ANSI code page (GetACP: 1252) has no lead bytes, so one
 /// byte on, and not past the terminator.
 // Wine: dlls/kernelbase/string.c CharNextA, CharNextExA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharNextA(ctx: &mut Context, lpsz: u32) -> u32 {
     if ctx.memory.read::<u8>(lpsz) == 0 {
         lpsz
@@ -264,7 +264,7 @@ pub fn CharNextA(ctx: &mut Context, lpsz: u32) -> u32 {
 /// An invalid window is 0 with ERROR_INVALID_WINDOW_HANDLE, a type other than ICON_BIG,
 /// ICON_SMALL and ICON_SMALL2 0 with ERROR_INVALID_PARAMETER. The copy isn't made here (icons
 /// can't be copied): refused, 0.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn InternalGetWindowIcon(_ctx: &mut Context, hwnd: HWND, iconType: u32) -> u32 {
     const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
     const ICON_SMALL: u32 = 0;
@@ -375,7 +375,7 @@ fn set_windows_hook(
 }
 
 // Wine: dlls/user32/hook.c SetWindowsHookExA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetWindowsHookExA(
     ctx: &mut Context,
     idHook: i32,
@@ -395,7 +395,7 @@ pub fn SetWindowsHookExA(
 }
 
 // Wine: dlls/user32/hook.c SetWindowsHookExW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetWindowsHookExW(
     ctx: &mut Context,
     idHook: i32,
@@ -416,7 +416,7 @@ pub fn SetWindowsHookExW(
 
 /// Wine: dlls/win32u/hook.c NtUserUnhookWindowsHookEx: an unknown hook is FALSE with
 /// ERROR_INVALID_HOOK_HANDLE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn UnhookWindowsHookEx(_ctx: &mut Context, hhk: u32) -> bool {
     if super::hooks::remove(hhk) {
         return true;
@@ -427,13 +427,13 @@ pub fn UnhookWindowsHookEx(_ctx: &mut Context, hhk: u32) -> bool {
 
 /// Wine: dlls/user32/hook.c CallNextHookEx (win32u NtUserCallNextHookEx): the next hook's
 /// result, 0 when there is none (hooks.rs call_next; the handle passed is ignored, as Wine's).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CallNextHookEx(ctx: &mut Context, _hhk: u32, nCode: i32, wParam: u32, lParam: u32) -> u32 {
     super::hooks::call_next(ctx, nCode, wParam, lParam)
 }
 
 /// Wine: dlls/win32u/dce.c NtUserRedrawWindow (paint.rs redraw).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RedrawWindow(
     ctx: &mut Context,
     hWnd: HWND,
@@ -452,7 +452,7 @@ pub fn RedrawWindow(
 // provenance: wine-informed dlls/user32/win.c BringWindowToTop (LGPL-2.1-or-later)
 /// Wine: dlls/user32/win.c BringWindowToTop: SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
 /// SWP_NOMOVE | SWP_NOSIZE).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn BringWindowToTop(ctx: &mut Context, hWnd: HWND) -> bool {
     const SWP_NOSIZE: u32 = 0x1;
     const SWP_NOMOVE: u32 = 0x2;
@@ -463,7 +463,7 @@ pub fn BringWindowToTop(ctx: &mut Context, hWnd: HWND) -> bool {
 /// while no window is locked. (Wine's is a partial stub too: a locked window still paints.)
 /// A handle that isn't a window takes the lock as Wine's does (no Microsoft record says
 /// otherwise).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LockWindowUpdate(_ctx: &mut Context, hWndLock: HWND) -> bool {
     use std::sync::atomic::{AtomicU32, Ordering};
     static LOCKED: AtomicU32 = AtomicU32::new(0);
@@ -478,7 +478,7 @@ pub fn LockWindowUpdate(_ctx: &mut Context, hWndLock: HWND) -> bool {
         .is_ok()
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn WindowFromPoint(_ctx: &mut Context, _x: i32, _y: i32) -> u32 {
     // (Issue 1031: unlogged.)
     crate::faked::faked!("user32", "WindowFromPoint: no window found (NULL)");
@@ -492,7 +492,7 @@ pub fn WindowFromPoint(_ctx: &mut Context, _x: i32, _y: i32) -> u32 {
 /// a brush of its own the first time it is asked for (Wine's set_rgb_entry deletes the old
 /// one; here it is kept, a handle per change). COLOR_55AA_BRUSH (0x100), Wine's pattern brush,
 /// is NULL here, faked.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetSysColorBrush(ctx: &mut Context, nIndex: i32) -> u32 {
     const COLORS: usize = 31; // COLOR_MENUBAR + 1
     const COLOR_55AA_BRUSH: i32 = 0x100;
@@ -529,7 +529,7 @@ pub fn GetSysColorBrush(ctx: &mut Context, nIndex: i32) -> u32 {
 /// atom of the user atom table, as RegisterWindowMessage's (not the global atom table's: user32
 /// tests clipboard.c test_RegisterClipboardFormatA). Wine: dlls/user32/clipboard.c
 /// RegisterClipboardFormatA -> RegisterClipboardFormatW (NtAddAtom).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RegisterClipboardFormatA(ctx: &mut Context, lpszFormat: u32) -> u32 {
     // (NULL converts to an empty string: ERROR_INVALID_NAME, as "".)
     let name = if lpszFormat == 0 {

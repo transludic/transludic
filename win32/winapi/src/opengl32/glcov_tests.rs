@@ -2252,7 +2252,7 @@ fn released_window_dc_and_pixel_format_checks() {
             let err = || crate::kernel32::last_error();
             crate::user32::create_host_window("dc", 64, 64);
             let hwnd = 0x2_0020;
-            crate::user32::state().windows.borrow_mut().windows.insert(
+            crate::user32::lock().windows.windows.insert(
                 hwnd,
                 crate::user32::WndInfo {
                     class: 0xc000,
@@ -2306,11 +2306,7 @@ fn released_window_dc_and_pixel_format_checks() {
 
             // The window gone (DestroyWindow's removal; its WM_DESTROY needs a guest window
             // procedure), the DC is invalid.
-            crate::user32::state()
-                .windows
-                .borrow_mut()
-                .windows
-                .remove(&hwnd);
+            crate::user32::lock().windows.windows.remove(&hwnd);
             crate::kernel32::set_last_error(0xdeadbeef);
             assert!(!wglSwapBuffers(ctx, dc));
             assert_eq!(err(), 6);

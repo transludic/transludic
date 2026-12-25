@@ -373,14 +373,14 @@ pub fn set(hdc: u32, index: i32) -> bool {
 
 // Wine: dlls/opengl32/wgl.c wglChoosePixelFormat
 // provenance: wine-informed dlls/opengl32/wgl.c wglChoosePixelFormat
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglChoosePixelFormat(ctx: &mut Context, hdc: u32, ppfd: u32) -> i32 {
     choose(ctx, hdc, ppfd)
 }
 
 // Wine: dlls/opengl32/wgl.c wglDescribePixelFormat
 // provenance: wine-informed dlls/opengl32/wgl.c wglDescribePixelFormat
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglDescribePixelFormat(
     ctx: &mut Context,
     hdc: u32,
@@ -393,21 +393,21 @@ pub fn wglDescribePixelFormat(
 
 // Wine: dlls/opengl32/wgl.c wglGetPixelFormat
 // provenance: wine-informed dlls/opengl32/wgl.c wglGetPixelFormat
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglGetPixelFormat(_ctx: &mut Context, hdc: u32) -> i32 {
     get(hdc)
 }
 
 // Wine: dlls/opengl32/thunks.c wglSetPixelFormat (win32u_wglSetPixelFormat)
 // provenance: wine-informed dlls/opengl32/wgl.c wglSetPixelFormat
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglSetPixelFormat(_ctx: &mut Context, hdc: u32, index: i32, _ppfd: u32) -> bool {
     set(hdc, index)
 }
 
 // Wine: dlls/opengl32/wgl.c wglSwapBuffers: an invalid DC fails with ERROR_INVALID_HANDLE.
 // provenance: wine-informed dlls/opengl32/wgl.c wglSwapBuffers
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglSwapBuffers(ctx: &mut Context, hdc: u32) -> bool {
     let Some(hwnd) = dc_window(hdc) else {
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);

@@ -127,11 +127,7 @@ fn drag_accept_files_as_wine() {
                 style_hidden: false,
                 tid: 0,
             };
-            crate::user32::state()
-                .windows
-                .borrow_mut()
-                .windows
-                .insert(hwnd, info);
+            crate::user32::lock().windows.windows.insert(hwnd, info);
             let w = HWND::from_raw(hwnd);
             let ex = |ctx: &mut Context| crate::user32::GetWindowLongA(ctx, w, GWL_EXSTYLE) & 0x10;
             assert_eq!(ex(ctx), 0);

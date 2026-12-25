@@ -806,9 +806,8 @@ pub mod IDirectInputDevice {
             return DIERR_INVALIDPARAM;
         }
         let (kind, _) = device(this);
-        let size = user32::state()
+        let size = user32::lock()
             .input
-            .borrow()
             .buffer_size(kind == DeviceKind::Keyboard);
         ctx.memory
             .write::<u32>(pdiph + DIPROPDWORD_DWDATA, size as u32);
@@ -876,9 +875,8 @@ pub mod IDirectInputDevice {
         }
         let (kind, _) = device(this);
         let size = ctx.memory.read::<u32>(pdiph + DIPROPDWORD_DWDATA);
-        user32::state()
+        user32::lock()
             .input
-            .borrow_mut()
             .set_buffer_size(kind == DeviceKind::Keyboard, size as usize);
         DI_OK
     }
@@ -892,11 +890,11 @@ pub mod IDirectInputDevice {
     // Wine's (device.c:483-484).
     pub fn Acquire(_ctx: &mut Context, this: u32) -> u32 {
         let hr = match lock().devices.get_mut(&this) {
-            Some(device) => device.acquire(&user32::state().input.borrow()),
+            Some(device) => device.acquire(&user32::lock().input),
             None => DI_OK,
         };
         if device(this).0 == DeviceKind::Mouse {
-            user32::state().input.borrow_mut().mouse.dinput = true;
+            user32::lock().input.mouse.dinput = true;
         }
         hr
     }
@@ -911,7 +909,7 @@ pub mod IDirectInputDevice {
         }
         set_acquired(this, false);
         if device(this).0 == DeviceKind::Mouse {
-            user32::state().input.borrow_mut().mouse.dinput = false;
+            user32::lock().input.mouse.dinput = false;
         }
         DI_OK
     }
@@ -1014,19 +1012,21 @@ pub mod IDirectInputDevice {
             log::info!("dinput: the program reads the {kind:?} with GetDeviceState");
         }
         let mut buf = vec![0u8; len];
-        let mut input = user32::state().input.borrow_mut();
         match kind {
             DeviceKind::Keyboard => {
-                let state = match lock().devices.get_mut(&this) {
-                    Some(device) => device.latch.read(&input, host::host().time()),
-                    None => *input.dik_state(),
+                // Acquire dinput::STATE (rank 34) before user32::STATE (rank 35).
+                let mut di = lock();
+                let u32_st = user32::lock();
+                let state = match di.devices.get_mut(&this) {
+                    Some(device) => device.latch.read(&u32_st.input, host::host().time()),
+                    None => *u32_st.input.dik_state(),
                 };
                 for (byte, key) in buf.iter_mut().zip(state.iter()) {
                     *byte = *key;
                 }
             }
             DeviceKind::Mouse => {
-                let ((dx, dy), buttons) = input.mouse.take_state();
+                let ((dx, dy), buttons) = user32::lock().input.mouse.take_state();
                 // DIMOUSESTATE: lX, lY, lZ, then rgbButtons.
                 for (ofs, value) in [(0, dx), (4, dy), (8, 0)] {
                     if ofs + 4 <= len {
@@ -1040,7 +1040,6 @@ pub mod IDirectInputDevice {
                 }
             }
         }
-        drop(input);
         // Wine copies the state into the buffer, which faults on one outside the memory
         // (guest::bad_pointer, E_POINTER).
         if !crate::guest::write_user(&mut ctx.memory, lpvData, &buf) {
@@ -1085,7 +1084,7 @@ pub mod IDirectInputDevice {
         // Wine: dlls/dinput/device.c dinput_device_GetDeviceData returns every queued event that
         // fits; a read into an array here ends before a tap's release (user32 tap_split), which
         // the next read returns. A flush (null array) takes them all.
-        let (events, overflowed) = user32::state().input.borrow_mut().take_events(
+        let (events, overflowed) = user32::lock().input.take_events(
             kind == DeviceKind::Keyboard,
             capacity,
             peek,

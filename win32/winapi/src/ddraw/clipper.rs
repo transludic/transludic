@@ -5,7 +5,7 @@ use runtime::Context;
 use crate::{
     RECT,
     com::{self, com_methods},
-    ddraw::{DD, lock, with_user32},
+    ddraw::{DD, lock},
     region::{Region, RgnOp},
     user32::HWND,
 };
@@ -88,25 +88,23 @@ pub fn clipper_release(addr: u32) -> u32 {
 /// MapWindowPoints'd client rect), nothing covering it. A window not in user32's table (the
 /// legacy host window): the host window's rect, as before.
 fn window_region(ctx: &mut Context, window: u32) -> Option<Region> {
-    with_user32(|| {
-        if !crate::user32::IsWindow(ctx, HWND::from_raw(window)) {
-            return None;
-        }
-        if let (Some((x, y)), Some((w, h))) = (
-            crate::user32::client_offset(window),
-            crate::user32::client_size(window),
-        ) && crate::user32::with_window(HWND::from_raw(window), |_| ()).is_some()
-        {
-            return Some(Region::from_rect(RECT {
-                left: x,
-                top: y,
-                right: x.wrapping_add(w),
-                bottom: y.wrapping_add(h),
-            }));
-        }
-        let rect = crate::user32::host_window_rect().unwrap_or(RECT::from_size(640, 480));
-        Some(Region::from_rect(rect))
-    })
+    if !crate::user32::IsWindow(ctx, HWND::from_raw(window)) {
+        return None;
+    }
+    if let (Some((x, y)), Some((w, h))) = (
+        crate::user32::client_offset(window),
+        crate::user32::client_size(window),
+    ) && crate::user32::with_window(HWND::from_raw(window), |_| ()).is_some()
+    {
+        return Some(Region::from_rect(RECT {
+            left: x,
+            top: y,
+            right: x.wrapping_add(w),
+            bottom: y.wrapping_add(h),
+        }));
+    }
+    let rect = crate::user32::host_window_rect().unwrap_or(RECT::from_size(640, 480));
+    Some(Region::from_rect(rect))
 }
 
 /// The clipper's clip list (its window's region, or its own), or the error GetClipList

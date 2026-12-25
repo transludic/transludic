@@ -144,7 +144,7 @@ pub fn waveInGetDevCapsW(ctx: &mut Context, uDeviceID: u32, pwic: u32, cbwic: u3
 /// waveInOpen: no handle pointer (unless querying) MMSYSERR_INVALPARAM, a bad callback as
 /// WINMM_CheckCallback; then no device to open: MMSYSERR_BADDEVICEID, the handle left as it was.
 // Wine: dlls/winmm/waveform.c waveInOpen (WIDM_OPEN on the devices thread finds no device)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveInOpen(
     ctx: &mut Context,
     phwi: u32,
@@ -396,7 +396,7 @@ pub fn mixerGetDevCapsW(_ctx: &mut Context, _uMxId: u32, pmxcaps: u32, cbmxcaps:
 /// mixerOpen: no handle pointer MMSYSERR_INVALPARAM, a bad callback as WINMM_CheckCallback (a
 /// mixer's); no mixer: MMSYSERR_BADDEVICEID, the handle left as it was.
 // Wine: dlls/winmm/waveform.c mixerOpen (uDeviceID >= the mixer count: MMSYSERR_BADDEVICEID)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mixerOpen(
     ctx: &mut Context,
     phmx: u32,
@@ -551,7 +551,7 @@ pub fn midiOutGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pmoc: u32, _cbmoc
 // Wine: dlls/winmm/winmm.c midiOutOpen (*lphMidiOut = 0; MMDRV_Open: a device id past the
 // count MMSYSERR_BADDEVICEID); dlls/winmm/tests/midi.c test_midi_outfns (no MIDI out device:
 // "todo_wine_if (rc == MIDIERR_INVALIDSETUP)", ok(rc == MMSYSERR_BADDEVICEID))
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn midiOutOpen(
     ctx: &mut Context,
     phmo: u32,
@@ -652,7 +652,7 @@ pub fn midiOutGetErrorTextA(ctx: &mut Context, mmrError: u32, pszText: u32, cchT
 // provenance: wine-informed dlls/winmm/winmm.c midiInGetNumDevs
 /// midiInGetNumDevs: no MIDI input device.
 // Wine: dlls/winmm/winmm.c midiInGetNumDevs
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn midiInGetNumDevs(_ctx: &mut Context) -> u32 {
     0
 }
@@ -661,7 +661,7 @@ pub fn midiInGetNumDevs(_ctx: &mut Context) -> u32 {
 /// midiInOpen: the handle zeroed first; a bad callback as WINMM_CheckCallback; no device:
 /// MMSYSERR_BADDEVICEID.
 // Wine: dlls/winmm/winmm.c midiInOpen
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn midiInOpen(
     ctx: &mut Context,
     phmi: u32,

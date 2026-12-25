@@ -331,12 +331,3 @@ pub fn lock() -> LockedState<State> {
         State::default,
     )
 }
-
-/// Temporarily acquire `WINAPI_GIL` around `user32::state()` calls from `nolock` ddraw
-/// functions (must be called at rank 0 — never while holding `ddraw::STATE`). Removed once
-/// `user32::State` moves to `LockedState`.
-#[inline]
-pub(crate) fn with_user32<R>(f: impl FnOnce() -> R) -> R {
-    let _g = crate::gil::enter("ddraw user32");
-    f()
-}

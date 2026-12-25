@@ -81,10 +81,10 @@ pub fn set_mode(mode: Option<(u32, u32, u32)>) -> bool {
     let before = display_mode();
     // The mode restored: the host canvas follows the window's client area again at its next
     // sizing (Window::mode_canvas).
-    if mode.is_none() {
-        if let Some(w) = crate::user32::state().window.borrow().as_ref() {
-            w.borrow_mut().mode_canvas = false;
-        }
+    if mode.is_none()
+        && let Some(w) = crate::user32::lock().window.as_mut()
+    {
+        w.mode_canvas = false;
     }
     *MODE
         .lock()
@@ -309,13 +309,13 @@ fn enum_display_settings(
 }
 
 /// Wine: dlls/user32/sysparams.c EnumDisplaySettingsA (EnumDisplaySettingsExA, flags 0).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumDisplaySettingsA(ctx: &mut Context, device: u32, mode: u32, devmode: u32) -> bool {
     enum_display_settings(ctx, device, mode, devmode, 32)
 }
 
 /// Wine: dlls/user32/sysparams.c EnumDisplaySettingsW (EnumDisplaySettingsExW, flags 0).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumDisplaySettingsW(ctx: &mut Context, device: u32, mode: u32, devmode: u32) -> bool {
     enum_display_settings(ctx, device, mode, devmode, 64)
 }
@@ -324,7 +324,7 @@ pub fn EnumDisplaySettingsW(ctx: &mut Context, device: u32, mode: u32, devmode: 
 /// EDS_ROTATEDMODE) pick among modes Wine's driver may hide; every mode here is listed either
 /// way. (Windows keeps a dmSize under dmFields + 1 and writes no field past it: Wine's tests
 /// mark that todo_wine, and Wine writes them as here.)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumDisplaySettingsExA(
     ctx: &mut Context,
     device: u32,
@@ -337,7 +337,7 @@ pub fn EnumDisplaySettingsExA(
 
 /// Wine: dlls/user32/sysparams.c EnumDisplaySettingsExW (NtUserEnumDisplaySettings); as
 /// EnumDisplaySettingsExA.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumDisplaySettingsExW(
     ctx: &mut Context,
     device: u32,
@@ -348,14 +348,14 @@ pub fn EnumDisplaySettingsExW(
     enum_display_settings(ctx, device, mode, devmode, 64)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 // Wine: dlls/user32/sysparams.c ChangeDisplaySettingsA (ChangeDisplaySettingsExA)
 pub fn ChangeDisplaySettingsA(ctx: &mut Context, devmode: u32, flags: u32) -> i32 {
     reset_driver_extra(ctx, devmode, 32);
     change_display_settings(ctx, devmode, 32, flags)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 // Wine: dlls/user32/sysparams.c ChangeDisplaySettingsW (ChangeDisplaySettingsExW)
 pub fn ChangeDisplaySettingsW(ctx: &mut Context, devmode: u32, flags: u32) -> i32 {
     reset_driver_extra(ctx, devmode, 64);
@@ -436,7 +436,7 @@ fn window_screen_rect(hwnd: u32) -> Option<(i32, i32, i32, i32)> {
 /// Wine: dlls/win32u/sysparams.c monitor_from_window: the monitor of the window's rect; for no
 /// such window NULL, or with MONITOR_DEFAULTTOPRIMARY/NEAREST the primary. (Wine takes a
 /// minimized window's normal position; windows here keep their rect when minimized.)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MonitorFromWindow(_ctx: &mut Context, hwnd: u32, dwFlags: u32) -> u32 {
     match window_screen_rect(hwnd) {
         Some(r) => monitor_from_rect(r, dwFlags),
@@ -446,14 +446,14 @@ pub fn MonitorFromWindow(_ctx: &mut Context, hwnd: u32, dwFlags: u32) -> u32 {
 }
 
 /// Wine: dlls/win32u/sysparams.c monitor_from_point: the 1x1 rect at the point.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MonitorFromPoint(_ctx: &mut Context, x: i32, y: i32, dwFlags: u32) -> u32 {
     monitor_from_rect((x, y, x.saturating_add(1), y.saturating_add(1)), dwFlags)
 }
 
 /// Wine: dlls/win32u/sysparams.c monitor_from_rect (get_monitor_from_rect). A RECT that can't
 /// be read: NULL (Wine faults).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MonitorFromRect(ctx: &mut Context, lprc: u32, dwFlags: u32) -> u32 {
     let Some(r) = crate::Ptr::<crate::rect::RECT>::new(lprc).read(&ctx.memory) else {
         crate::guest::bad_pointer("MonitorFromRect", lprc);
@@ -511,7 +511,7 @@ fn cb_size(ctx: &Context, call: &str, lpmi: u32) -> Option<u32> {
 
 /// Wine: dlls/win32u/sysparams.c get_monitor_info: cbSize is MONITORINFO's (40) or
 /// MONITORINFOEXW's (104, with szDevice), else FALSE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMonitorInfoW(ctx: &mut Context, hMonitor: u32, lpmi: u32) -> bool {
     match cb_size(ctx, "GetMonitorInfoW", lpmi) {
         Some(size @ (40 | 104)) => monitor_info(ctx, "GetMonitorInfoW", hMonitor, lpmi, size),
@@ -521,7 +521,7 @@ pub fn GetMonitorInfoW(ctx: &mut Context, hMonitor: u32, lpmi: u32) -> bool {
 
 /// Wine: dlls/user32/sysparams.c GetMonitorInfoA: a MONITORINFO (40) as GetMonitorInfoW; a
 /// MONITORINFOEXA (72) with szDevice in ANSI; any other cbSize FALSE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMonitorInfoA(ctx: &mut Context, hMonitor: u32, lpmi: u32) -> bool {
     match cb_size(ctx, "GetMonitorInfoA", lpmi) {
         Some(size @ (40 | 72)) => monitor_info(ctx, "GetMonitorInfoA", hMonitor, lpmi, size),
@@ -530,7 +530,7 @@ pub fn GetMonitorInfoA(ctx: &mut Context, hMonitor: u32, lpmi: u32) -> bool {
 }
 
 /// Calls the MONITORENUMPROC once, for the one monitor.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumDisplayMonitors(
     ctx: &mut Context,
     hdc: u32,
@@ -556,7 +556,7 @@ pub fn EnumDisplayMonitors(
 
 /// DISPLAY_DEVICEW (840 bytes): adapter 0 is \\.\DISPLAY1, its monitor 0 is
 /// \\.\DISPLAY1\Monitor0; nothing else.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumDisplayDevicesW(
     ctx: &mut Context,
     lpDevice: u32,
@@ -657,7 +657,7 @@ fn display_device(device: Option<&str>, index: u32) -> Option<(&'static str, &'s
 /// Wine: dlls/user32/sysparams.c EnumDisplayDevicesA (EnumDisplayDevicesW, then the names in
 /// the ANSI code page): DeviceName, DeviceString and StateFlags always, DeviceID and DeviceKey
 /// when cb has room for them (left empty here: no device registry, faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumDisplayDevicesA(
     ctx: &mut Context,
     lpDevice: u32,
@@ -719,7 +719,7 @@ pub fn EnumDisplayDevicesA(
 
 /// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExA (to ...ExW): the mode is recorded
 /// (change_display_settings); the screen isn't resized yet (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ChangeDisplaySettingsExA(
     ctx: &mut Context,
     _lpszDeviceName: u32,
@@ -734,7 +734,7 @@ pub fn ChangeDisplaySettingsExA(
 /// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExW (win32u
 /// NtUserChangeDisplaySettings): the mode is recorded (change_display_settings); the screen
 /// isn't resized yet (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ChangeDisplaySettingsExW(
     ctx: &mut Context,
     _lpszDeviceName: u32,

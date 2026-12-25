@@ -35,7 +35,13 @@ const POSITIONS: [(i32, i32); 6] = [
 ];
 
 fn window(w: u32, h: u32) {
-    crate::user32::state().create_host_window(HWND::from_raw(1), "edge", 0, 0, w, h);
+    crate::user32::lock().create_host_window(HWND::from_raw(1), "edge", 0, 0, w, h);
+}
+
+fn mouse_at(x: i32, y: i32) -> host::MouseMessage {
+    let st = crate::user32::lock();
+    let size = crate::user32::window::host_window_size_in(&st).unwrap_or((640, 480));
+    st.input.mouse.at_in(x, y, size)
 }
 
 /// The cursor's position in any window size is inside the window as host_window_size reports
@@ -50,7 +56,7 @@ fn mouse_at_in_degenerate_windows() {
                 let (sw, sh) = crate::user32::host_window_size().unwrap();
                 assert!(sw >= 1 && sh >= 1, "{w}x{h}: host_window_size {sw}x{sh}");
                 for (x, y) in POSITIONS {
-                    let m = crate::user32::state().input.borrow().mouse.at(x, y);
+                    let m = mouse_at(x, y);
                     let (mx, my) = ((sw as i32).max(1) as u32, (sh as i32).max(1) as u32);
                     assert!(
                         m.x < mx && m.y < my,
@@ -74,16 +80,19 @@ fn mouse_messages_in_degenerate_windows() {
             let _ctx = context(); // (the trace configuration, which message handling reads)
             for (w, h) in SIZES {
                 window(w, h);
-                let mut queue = crate::user32::state().message_queue.borrow_mut();
                 for (x, y) in POSITIONS {
                     for home in [false, true] {
-                        queue.enqueue_message(host::Message::MouseTo { x, y, home });
+                        crate::user32::message::enqueue_host_message(host::Message::MouseTo {
+                            x,
+                            y,
+                            home,
+                        });
                     }
-                    let mouse = crate::user32::state().input.borrow().mouse.at(x, y);
-                    queue.enqueue_message(host::Message::MouseMove(mouse));
-                    queue.enqueue_message(host::Message::MouseMotion(x, y));
+                    let mouse = mouse_at(x, y);
+                    crate::user32::message::enqueue_host_message(host::Message::MouseMove(mouse));
+                    crate::user32::message::enqueue_host_message(host::Message::MouseMotion(x, y));
                 }
-                queue.messages.clear();
+                crate::user32::lock().message_queue.messages.clear();
             }
         },
     );
@@ -97,25 +106,24 @@ fn rebase_is_no_motion() {
     in_own_process(concat!(module_path!(), "::rebase_is_no_motion"), || {
         let _ctx = context();
         window(640, 480);
-        let mut queue = crate::user32::state().message_queue.borrow_mut();
         let to = |x, y| host::Message::MouseTo { x, y, home: false };
-        queue.enqueue_message(to(100, 100));
-        queue.enqueue_message(to(110, 100));
-        let input = || {
-            crate::user32::state()
-                .input
-                .borrow_mut()
-                .mouse
-                .take_motion()
-        };
+        crate::user32::message::enqueue_host_message(to(100, 100));
+        crate::user32::message::enqueue_host_message(to(110, 100));
+        let input = || crate::user32::lock().input.mouse.take_motion();
         assert_eq!(input(), (10, 0), "a move of 10 is motion of 10");
         // The pointer left and came back elsewhere: a rebase there, then a move of 5.
-        queue.enqueue_message(host::Message::MouseRebase { x: 400, y: 300 });
-        queue.enqueue_message(to(405, 300));
+        crate::user32::message::enqueue_host_message(host::Message::MouseRebase { x: 400, y: 300 });
+        crate::user32::message::enqueue_host_message(to(405, 300));
         assert_eq!(input(), (5, 0), "only the move after the rebase is motion");
-        let mouse = &crate::user32::state().input.borrow().mouse;
-        assert_eq!((mouse.x, mouse.y), (405, 300), "user32's cursor follows");
-        queue.messages.clear();
+        {
+            let st = crate::user32::lock();
+            assert_eq!(
+                (st.input.mouse.x, st.input.mouse.y),
+                (405, 300),
+                "user32's cursor follows"
+            );
+        }
+        crate::user32::lock().message_queue.messages.clear();
     });
 }
 
@@ -131,40 +139,35 @@ fn dinput_reads_unlocked_moves() {
         || {
             let _ctx = context();
             window(640, 480);
-            crate::user32::state().input.borrow_mut().mouse.dinput = true;
-            let mut queue = crate::user32::state().message_queue.borrow_mut();
-            let read = || {
-                crate::user32::state()
-                    .input
-                    .borrow_mut()
-                    .mouse
-                    .take_state()
-                    .0
-            };
-            queue.enqueue_message(host::Message::MouseRebase { x: 320, y: 240 });
+            crate::user32::lock().input.mouse.dinput = true;
+            let read = || crate::user32::lock().input.mouse.take_state().0;
+            crate::user32::message::enqueue_host_message(host::Message::MouseRebase {
+                x: 320,
+                y: 240,
+            });
             assert_eq!(read(), (0, 0), "a rebase is no motion");
             for n in [1, 4, 8, 40] {
-                queue.enqueue_message(host::Message::MouseTo {
+                crate::user32::message::enqueue_host_message(host::Message::MouseTo {
                     x: 320 + n,
                     y: 240,
                     home: false,
                 });
                 assert_eq!(read(), (n, 0), "a move of {n} px right: lX {n}, lY 0");
-                queue.enqueue_message(host::Message::MouseTo {
+                crate::user32::message::enqueue_host_message(host::Message::MouseTo {
                     x: 320,
                     y: 240,
                     home: false,
                 });
                 assert_eq!(read(), (-n, 0), "and back");
             }
-            queue.enqueue_message(host::Message::MouseTo {
+            crate::user32::message::enqueue_host_message(host::Message::MouseTo {
                 x: 320,
                 y: 247,
                 home: false,
             });
             assert_eq!(read(), (0, 7), "a move of 7 px down: lX 0, lY 7");
             // Homing: the first read is the far move up and left.
-            queue.enqueue_message(host::Message::MouseTo {
+            crate::user32::message::enqueue_host_message(host::Message::MouseTo {
                 x: 328,
                 y: 247,
                 home: true,
@@ -174,7 +177,7 @@ fn dinput_reads_unlocked_moves() {
                 hx < -1000 && hy < -1000,
                 "a homing MouseTo reads as a large motion: {hx}, {hy}"
             );
-            queue.messages.clear();
+            crate::user32::lock().message_queue.messages.clear();
         },
     );
 }
@@ -192,34 +195,35 @@ fn dinput_accelerated_moves_are_exact() {
             unsafe { envvar::set_var("THESEUS_DINPUT_ACCEL", "0.05") };
             let _ctx = context();
             window(640, 480);
-            crate::user32::state().input.borrow_mut().mouse.dinput = true;
-            let mut queue = crate::user32::state().message_queue.borrow_mut();
+            crate::user32::lock().input.mouse.dinput = true;
             let gain = |v: i32| (v as f64 * (1.0 + 0.05 * v.abs() as f64)) as i32;
             // What the program's cursor moves by over every read the move queued.
             let drawn = || {
                 let mut sum = (0, 0);
                 for _ in 0..16 {
-                    let ((dx, dy), _) =
-                        crate::user32::state().input.borrow_mut().mouse.take_state();
+                    let ((dx, dy), _) = crate::user32::lock().input.mouse.take_state();
                     sum = (sum.0 + gain(dx), sum.1 + gain(dy));
                 }
                 sum
             };
-            queue.enqueue_message(host::Message::MouseRebase { x: 300, y: 200 });
+            crate::user32::message::enqueue_host_message(host::Message::MouseRebase {
+                x: 300,
+                y: 200,
+            });
             assert_eq!(drawn(), (0, 0));
             for (dx, dy) in [(8, 0), (-8, 0), (40, 0), (-37, 12), (0, -100), (200, 150)] {
                 let (x0, y0) = {
-                    let m = &crate::user32::state().input.borrow().mouse;
-                    (m.x, m.y)
+                    let st = crate::user32::lock();
+                    (st.input.mouse.x, st.input.mouse.y)
                 };
-                queue.enqueue_message(host::Message::MouseTo {
+                crate::user32::message::enqueue_host_message(host::Message::MouseTo {
                     x: x0 + dx,
                     y: y0 + dy,
                     home: false,
                 });
                 assert_eq!(drawn(), (dx, dy), "a move of ({dx}, {dy})");
             }
-            queue.messages.clear();
+            crate::user32::lock().message_queue.messages.clear();
         },
     );
 }
@@ -254,13 +258,11 @@ fn move_window_degenerate_sizes() {
                     client,
                     "client after MoveWindow to {w}x{h}"
                 );
-                let win = crate::user32::state()
-                    .window
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .clone();
-                let got = (win.borrow().width, win.borrow().height);
+                let got = {
+                    let st = crate::user32::lock();
+                    let w = st.window.as_ref().unwrap();
+                    (w.width, w.height)
+                };
                 assert_eq!(got, want, "MoveWindow to {w}x{h}");
             }
         },
@@ -362,11 +364,10 @@ fn extreme_mouse_motion() {
     in_own_process(concat!(module_path!(), "::extreme_mouse_motion"), || {
         let _ctx = context();
         window(640, 480);
-        let mut queue = crate::user32::state().message_queue.borrow_mut();
         for (dx, dy) in [(i32::MAX, i32::MIN), (i32::MIN, i32::MAX), (1, -1)] {
-            queue.enqueue_message(host::Message::MouseMotion(dx, dy));
+            crate::user32::message::enqueue_host_message(host::Message::MouseMotion(dx, dy));
         }
-        queue.messages.clear();
+        crate::user32::lock().message_queue.messages.clear();
     });
 }
 
@@ -406,7 +407,7 @@ fn char_next_a() {
 #[test]
 fn is_window_unicode() {
     in_own_process(concat!(module_path!(), "::is_window_unicode"), || {
-        use crate::user32::{IsWindowUnicode, SetWindowLongA, SetWindowLongW, WndInfo, state};
+        use crate::user32::{IsWindowUnicode, SetWindowLongA, SetWindowLongW, WndInfo, lock};
         let mut ctx = context();
         let info = |unicode| WndInfo {
             class: 0xc000,
@@ -426,9 +427,9 @@ fn is_window_unicode() {
             tid: 0,
         };
         {
-            let mut ws = state().windows.borrow_mut();
-            ws.windows.insert(0x10010, info(true));
-            ws.windows.insert(0x10014, info(false));
+            let mut st = lock();
+            st.windows.windows.insert(0x10010, info(true));
+            st.windows.windows.insert(0x10014, info(false));
         }
         let (w, a) = (HWND::from_raw(0x10010), HWND::from_raw(0x10014));
         assert!(IsWindowUnicode(&mut ctx, w));

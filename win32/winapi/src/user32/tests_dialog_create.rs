@@ -144,11 +144,7 @@ fn switch_off() {
 
 /// The window the host canvas shows, if there is one.
 fn host() -> Option<u32> {
-    state()
-        .window
-        .borrow()
-        .as_ref()
-        .map(|w| w.borrow().hwnd.to_raw())
+    lock().window.as_ref().map(|w| w.hwnd.to_raw())
 }
 
 /// Where the resource directory goes: RT_DIALOG (5), id 1, language 0x409, its data `tpl`.

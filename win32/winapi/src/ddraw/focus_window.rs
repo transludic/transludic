@@ -63,18 +63,16 @@ fn find(window: u32) -> Option<Entry> {
 pub fn acquire(ctx: &mut Context, window: u32, dll: &'static str) {
     subclass(window, dll);
     use crate::user32::fullscreen::{SWP_NOMOVE, SWP_NOSIZE};
-    super::with_user32(|| {
-        crate::user32::SetWindowPos(
-            ctx,
-            crate::user32::HWND::from_raw(window),
-            0, // HWND_TOP
-            0,
-            0,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOMOVE,
-        );
-    });
+    crate::user32::SetWindowPos(
+        ctx,
+        crate::user32::HWND::from_raw(window),
+        0, // HWND_TOP
+        0,
+        0,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOMOVE,
+    );
 }
 
 /// acquire's wined3d_register_window part.
@@ -82,12 +80,10 @@ fn subclass(window: u32, dll: &'static str) {
     // Entries whose window is gone (Wine keeps them; handles aren't reused there, ours could be).
     let existing: Vec<u32> = table().iter().map(|e| e.window).collect();
     if !existing.is_empty() {
-        let gone: Vec<u32> = super::with_user32(|| {
-            existing
-                .into_iter()
-                .filter(|&w| crate::user32::window_proc(w).is_none())
-                .collect()
-        });
+        let gone: Vec<u32> = existing
+            .into_iter()
+            .filter(|&w| crate::user32::window_proc(w).is_none())
+            .collect();
         if !gone.is_empty() {
             table().retain(|e| !gone.contains(&e.window));
         }
@@ -103,7 +99,7 @@ fn subclass(window: u32, dll: &'static str) {
         );
         return;
     };
-    let Some(old) = super::with_user32(|| crate::user32::replace_window_proc(window, hook)) else {
+    let Some(old) = crate::user32::replace_window_proc(window, hook) else {
         crate::faked::faked!(
             kind: "differs",
             "ddraw",
@@ -130,13 +126,10 @@ fn subclass(window: u32, dll: &'static str) {
 /// inactive, and the window keeps the procedure the program gave it.
 pub fn release(window: u32) {
     let Some(e) = find(window) else { return };
-    let restored = super::with_user32(|| {
-        let restored = crate::user32::window_proc(window) == Some(e.hook);
-        if restored {
-            crate::user32::replace_window_proc(window, e.proc_);
-        }
-        restored
-    });
+    let restored = crate::user32::window_proc(window) == Some(e.hook);
+    if restored {
+        crate::user32::replace_window_proc(window, e.proc_);
+    }
     let mut t = table();
     if restored {
         t.retain(|x| x.window != window);
@@ -174,9 +167,7 @@ fn host_focus_change(hwnd: u32, wparam: u32, lparam: u32) -> bool {
 pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: u32) -> u32 {
     let Some(e) = find(hwnd) else {
         log::warn!("DDrawWindowProc({hwnd:#x}, {msg:#x}): window not subclassed by ddraw");
-        return super::with_user32(|| {
-            crate::user32::call_wndproc(ctx, 0, hwnd, msg, wparam, lparam)
-        });
+        return crate::user32::call_wndproc(ctx, 0, hwnd, msg, wparam, lparam);
     };
     if e.active {
         match msg {
@@ -193,7 +184,7 @@ pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: 
                 );
             }
             WM_ACTIVATEAPP => match e.dll {
-                "d3d6" => super::with_user32(|| crate::d3d6::activate_app(ctx, hwnd, wparam != 0)),
+                "d3d6" => crate::d3d6::activate_app(ctx, hwnd, wparam != 0),
                 _ => super::methods::activate_app(ctx, hwnd, wparam != 0),
             },
             // Wine: device_process_message's WM_DISPLAYCHANGE -> device_parent_mode_changed
@@ -204,7 +195,5 @@ pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: 
         }
     }
     // (Recorded for the exit report once, by the call that reached this procedure.)
-    super::with_user32(|| {
-        crate::user32::call_subclassed_wndproc(ctx, e.proc_, hwnd, msg, wparam, lparam)
-    })
+    crate::user32::call_subclassed_wndproc(ctx, e.proc_, hwnd, msg, wparam, lparam)
 }

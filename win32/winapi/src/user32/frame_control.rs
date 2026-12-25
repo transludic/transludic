@@ -12,7 +12,7 @@ const DFC_BUTTON: u32 = 4;
 /// DFC_SCROLL are drawn (UITOOLS95_DrawFrame*: TRUE); any other type (DFC_POPUPMENU included)
 /// is FALSE. Here the known types draw nothing and are TRUE (faked). (CryScriptSystem.dll
 /// imports it.)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DrawFrameControl(_ctx: &mut Context, hdc: u32, rc: u32, uType: u32, uState: u32) -> bool {
     match uType {
         DFC_BUTTON | DFC_CAPTION | DFC_MENU | DFC_SCROLL => {

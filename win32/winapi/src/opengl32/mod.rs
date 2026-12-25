@@ -729,7 +729,7 @@ const HGLRC: u32 = 0x6c_0001;
 
 // Wine: dlls/opengl32/wgl.c wglCreateContext (win32u/opengl.c create_context)
 // provenance: wine-informed dlls/opengl32/wgl.c wglCreateContext
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglCreateContext(ctx: &mut Context, hdc: u32) -> u32 {
     create_context(ctx, Some(hdc))
 }
@@ -813,7 +813,7 @@ fn create_renderer() -> Result<Renderer, String> {
 }
 
 // provenance: wine-informed dlls/opengl32/wgl.c wglDeleteContext
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
     // Wine: wgl.c wglDeleteContext: ERROR_INVALID_HANDLE for a handle that isn't a context;
     // the current context is released first.
@@ -857,7 +857,7 @@ pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
 }
 
 // provenance: wine-informed dlls/opengl32/wgl.c wglMakeCurrent
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
     // Wine: wgl.c wglMakeCurrent / wglMakeContextCurrentARB: NULL, NULL with none current and
     // a handle that isn't a context are ERROR_INVALID_HANDLE, a DC without a pixel format
@@ -958,7 +958,7 @@ fn is_context(h: u32) -> bool {
 /// contexts.rs). Wine: dlls/opengl32/wgl.c wglShareLists (FALSE, ERROR_INVALID_HANDLE for a
 /// handle that isn't a context, FALSE for a destination whose objects were modified).
 // provenance: wine-informed dlls/opengl32/wgl.c wglShareLists
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglShareLists(_ctx: &mut Context, a: u32, b: u32) -> bool {
     if !is_context(a) || !is_context(b) {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
@@ -980,7 +980,7 @@ pub fn wglShareLists(_ctx: &mut Context, a: u32, b: u32) -> bool {
 /// nothing to copy. Wine: dlls/opengl32/wgl.c wglCopyContext (FALSE, ERROR_INVALID_HANDLE for
 /// a handle that isn't a context; otherwise the mask's attribute groups are copied).
 // provenance: wine-informed dlls/opengl32/wgl.c wglCopyContext
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglCopyContext(_ctx: &mut Context, src: u32, dst: u32, mask: u32) -> bool {
     // Wine: wgl.c wglCopyContext: the current context as the destination is
     // ERROR_INVALID_HANDLE; a handle that isn't a context fails.
@@ -1011,7 +1011,7 @@ pub fn wglCopyContext(_ctx: &mut Context, src: u32, dst: u32, mask: u32) -> bool
 /// Layer planes (overlay/underlay) as Wine has them: layer 0 is the main plane, so its context
 /// is wglCreateContext's; any other layer has no handler (NULL, logged as Wine's FIXME is).
 /// Wine: dlls/opengl32/wgl.c wglCreateLayerContext.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglCreateLayerContext(ctx: &mut Context, hdc: u32, layer: i32) -> u32 {
     if layer == 0 {
         return wglCreateContext(ctx, hdc);
@@ -1021,7 +1021,7 @@ pub fn wglCreateLayerContext(ctx: &mut Context, hdc: u32, layer: i32) -> u32 {
 }
 
 /// No layer planes: FALSE, as Wine. Wine: dlls/opengl32/wgl.c wglDescribeLayerPlane.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglDescribeLayerPlane(
     _ctx: &mut Context,
     hdc: u32,
@@ -1037,7 +1037,7 @@ pub fn wglDescribeLayerPlane(
 }
 
 /// No layer palettes: 0 entries, as Wine. Wine: dlls/opengl32/wgl.c wglGetLayerPaletteEntries.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglGetLayerPaletteEntries(
     _ctx: &mut Context,
     hdc: u32,
@@ -1053,7 +1053,7 @@ pub fn wglGetLayerPaletteEntries(
 }
 
 /// No layer palettes: FALSE, as Wine. Wine: dlls/opengl32/wgl.c wglRealizeLayerPalette.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglRealizeLayerPalette(_ctx: &mut Context, hdc: u32, layer: i32, realize: bool) -> bool {
     log::warn!(
         "wglRealizeLayerPalette({hdc:#x}, {layer}, {realize}): no layer palettes (FALSE, as Wine)"
@@ -1062,7 +1062,7 @@ pub fn wglRealizeLayerPalette(_ctx: &mut Context, hdc: u32, layer: i32, realize:
 }
 
 /// No layer palettes: 0 entries set, as Wine. Wine: dlls/opengl32/wgl.c wglSetLayerPaletteEntries.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglSetLayerPaletteEntries(
     _ctx: &mut Context,
     hdc: u32,
@@ -1082,7 +1082,7 @@ const WGL_SWAP_MAIN_PLANE: u32 = 1;
 /// The main plane swaps as SwapBuffers does; other planes don't exist and are ignored (TRUE),
 /// as Wine. Wine: dlls/opengl32/wgl.c wglSwapLayerBuffers (wglSwapBuffers for the main plane,
 /// a WARN for the rest).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglSwapLayerBuffers(ctx: &mut Context, hdc: u32, planes: u32) -> bool {
     if planes & WGL_SWAP_MAIN_PLANE != 0 && !crate::gdi32::SwapBuffers(ctx, hdc) {
         return false;
@@ -1098,7 +1098,7 @@ pub fn wglSwapLayerBuffers(ctx: &mut Context, hdc: u32, planes: u32) -> bool {
 /// through GLU tessellation); winapi has neither display lists (glNewList) nor drawn bitmaps, so
 /// it refuses: FALSE, the failure Wine returns, and a faked-registry entry because it does less.
 /// Wine: dlls/opengl32/wgl.c wglUseFontBitmaps_common, wglUseFontOutlines_common.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglUseFontBitmapsA(
     _ctx: &mut Context,
     hdc: u32,
@@ -1115,7 +1115,7 @@ pub fn wglUseFontBitmapsA(
 }
 
 /// See wglUseFontBitmapsA. Wine: dlls/opengl32/wgl.c wglUseFontOutlinesA.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglUseFontOutlinesA(
     _ctx: &mut Context,
     hdc: u32,
@@ -1146,7 +1146,7 @@ pub fn glDebugEntry(_ctx: &mut Context, _unknown1: i32, _unknown2: i32) -> i32 {
 /// Extension entry points: the core profile's (opengl32_core, when the program's layout has
 /// them); OpenGlDrv's GL 1.x path advertises no extensions.
 // provenance: wine-informed dlls/opengl32/wgl.c wglGetProcAddress
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wglGetProcAddress(ctx: &mut Context, name: u32) -> u32 {
     if name < 0x1000 {
         return 0;

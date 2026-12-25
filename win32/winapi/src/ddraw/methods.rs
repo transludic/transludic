@@ -14,7 +14,6 @@ use crate::ddraw::{
     ddraw::{DdIface, SurfIface, ddraw_iface_of, surface_addref, surface_iface},
     lock,
     types::*,
-    with_user32,
 };
 
 /// DDSCL_ flags (Wine include/ddraw.h).
@@ -1126,7 +1125,7 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
     if flags & DDSCL_CREATEDEVICEWINDOW != 0 && flags & DDSCL_EXCLUSIVE == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let host_hwnd = with_user32(crate::user32::host_window_hwnd);
+    let host_hwnd = crate::user32::host_window_hwnd();
     let (window, old_window, was_exclusive, leaving_exclusive, restore) = {
         let mut st = lock();
         let Some(dd) = st.get_ddraw_mut(this) else {
@@ -1232,18 +1231,16 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
         // DDSCL_NOWINDOWCHANGES: SetWindowPos(HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE |
         // SWP_NOACTIVATE).
         use crate::user32::fullscreen::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
-        with_user32(|| {
-            crate::user32::SetWindowPos(
-                ctx,
-                crate::user32::HWND::from_raw(old_window),
-                0xffff_fffe, // HWND_NOTOPMOST
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        });
+        crate::user32::SetWindowPos(
+            ctx,
+            crate::user32::HWND::from_raw(old_window),
+            0xffff_fffe, // HWND_NOTOPMOST
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
     if restore {
         // Wine: dlls/ddraw/ddraw.c ddraw_set_cooperative_level: ddraw_create_swapchain makes this
@@ -1345,35 +1342,31 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
     );
     if activate {
         let hwnd = crate::user32::HWND::from_raw(window);
-        if with_user32(|| crate::user32::IsIconic(ctx, hwnd)) {
+        if crate::user32::IsIconic(ctx, hwnd) {
             crate::faked::faked!(
                 kind: "differs",
                 "ddraw",
                 "exclusive window's WM_ACTIVATEAPP(TRUE) restores it from minimized (Windows: the user's taskbar click; the web host has no taskbar)"
             );
-            with_user32(|| crate::user32::ShowWindow(ctx, hwnd, 9)); // SW_RESTORE
+            crate::user32::ShowWindow(ctx, hwnd, 9); // SW_RESTORE
         }
         let (w, h, _) = swapchain_mode.unwrap_or_else(crate::user32::display_mode);
         let (w, h) = (
             i32::try_from(w).unwrap_or(i32::MAX),
             i32::try_from(h).unwrap_or(i32::MAX),
         );
-        with_user32(|| {
-            set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
-        });
+        set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
         if let Some(mode) = swapchain_mode
-            && with_user32(|| crate::user32::set_mode(Some(mode)))
+            && crate::user32::set_mode(Some(mode))
         {
             with_exclusive_owner(window, |dd| dd.mode_changed = true);
             // Wine: device_parent_mode_changed on the WM_DISPLAYCHANGE (SetWindowPos(HWND_TOP,
             // the desktop rect, SWP_SHOWWINDOW | SWP_NOACTIVATE)), before the program hears.
-            with_user32(|| {
-                set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
-            });
+            set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
             broadcast_own_display_change(ctx);
         }
     } else {
-        if with_user32(|| crate::user32::set_mode(None)) {
+        if crate::user32::set_mode(None) {
             fit_window_to_registry_mode(ctx, window);
             // Wine: the restore's WM_DISPLAYCHANGE reaches device_process_message first
             // (wined3d/device.c:5691-5694), whose device_parent_mode_changed resizes the window
@@ -1394,8 +1387,8 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
         });
         EXCLUSIVE_WINDOW.store(0, Relaxed);
         let hwnd = crate::user32::HWND::from_raw(window);
-        if with_user32(|| crate::user32::IsWindowVisible(ctx, hwnd)) {
-            with_user32(|| crate::user32::ShowWindow(ctx, hwnd, 6)); // SW_MINIMIZE
+        if crate::user32::IsWindowVisible(ctx, hwnd) {
+            crate::user32::ShowWindow(ctx, hwnd, 6); // SW_MINIMIZE
         }
     }
 }
@@ -1427,18 +1420,16 @@ fn with_exclusive_owner<R>(
 /// fullscreen_style (WS_POPUP, no caption) isn't followed (Microsoft first).
 fn setup_fullscreen_window(ctx: &mut Context, window: u32, no_window_changes: bool) {
     use crate::user32::fullscreen::{SWP_NOACTIVATE, SWP_NOZORDER, set_window_pos_notified};
-    with_user32(|| {
-        let (w, h, _) = crate::user32::display_mode();
-        let foreground = crate::user32::GetForegroundWindow(ctx).to_raw() == window;
-        let changes = !no_window_changes && foreground;
-        let (after, swp) = if changes {
-            crate::user32::set_visible(crate::user32::HWND::from_raw(window), 8); // SW_SHOWNA
-            (0xffff_ffff, SWP_NOACTIVATE) // HWND_TOPMOST
-        } else {
-            (0, SWP_NOZORDER | SWP_NOACTIVATE)
-        };
-        set_window_pos_notified(ctx, window, after, 0, 0, w as i32, h as i32, swp);
-    });
+    let (w, h, _) = crate::user32::display_mode();
+    let foreground = crate::user32::GetForegroundWindow(ctx).to_raw() == window;
+    let changes = !no_window_changes && foreground;
+    let (after, swp) = if changes {
+        crate::user32::set_visible(crate::user32::HWND::from_raw(window), 8); // SW_SHOWNA
+        (0xffff_ffff, SWP_NOACTIVATE) // HWND_TOPMOST
+    } else {
+        (0, SWP_NOZORDER | SWP_NOACTIVATE)
+    };
+    set_window_pos_notified(ctx, window, after, 0, 0, w as i32, h as i32, swp);
 }
 
 /// IDirectDraw*::GetDisplayMode. Wine: dlls/ddraw/ddraw.c ddraw7_GetDisplayMode (ddraw1's
@@ -1550,7 +1541,7 @@ pub fn set_display_mode(
                 (p.bytes_per_pixel != bpp >> 3).then(|| crate::ddraw::pixel_format(bpp));
         }
     }
-    let changed = with_user32(|| crate::user32::set_mode(Some(mode)));
+    let changed = crate::user32::set_mode(Some(mode));
     match exclusive {
         // The current mode again: no mode change, so no WM_DISPLAYCHANGE and no window move
         // (Wine: dlls/wined3d/directx.c wined3d_output_set_display_mode, "Skipping redundant
@@ -1568,18 +1559,16 @@ pub fn set_display_mode(
                     "SetDisplayMode: an exclusive window that isn't the host window is resized, the canvas keeps its size"
                 );
             }
-            with_user32(|| {
-                set_window_pos_notified(
-                    ctx,
-                    window,
-                    0,
-                    0,
-                    0,
-                    width as i32,
-                    height as i32,
-                    SWP_NOACTIVATE,
-                );
-            });
+            set_window_pos_notified(
+                ctx,
+                window,
+                0,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                SWP_NOACTIVATE,
+            );
         }
         // Not exclusive: Wine leaves the window be. Here the host window (the canvas the
         // display shows on) still takes the mode's size, as it did before the mode was its own
@@ -1591,7 +1580,7 @@ pub fn set_display_mode(
                     "ddraw",
                     "SetDisplayMode without exclusive mode resizes the program's window to the mode (Wine leaves it)"
                 );
-                with_user32(|| crate::user32::resize_host_window(ctx, width, height));
+                crate::user32::resize_host_window(ctx, width, height);
             }
         }
     }
@@ -1645,7 +1634,7 @@ fn restore_display_mode_fitting(ctx: &mut Context, this: u32, fit: Option<u32>) 
         dd.bytes_per_pixel = 4;
         dd.mode_changed = true;
     }
-    if with_user32(|| crate::user32::set_mode(None)) {
+    if crate::user32::set_mode(None) {
         if let Some(window) = fit {
             fit_window_to_registry_mode(ctx, window);
         }
@@ -1666,7 +1655,7 @@ thread_local! {
 /// exclusive window was refitted and the surfaces lost before it, so display_changed skips it.
 fn broadcast_own_display_change(ctx: &mut Context) {
     let outer = OWN_DISPLAY_CHANGE.with(|f| f.replace(true));
-    with_user32(|| crate::user32::broadcast_display_change(ctx));
+    crate::user32::broadcast_display_change(ctx);
     OWN_DISPLAY_CHANGE.with(|f| f.set(outer));
 }
 
@@ -1690,9 +1679,7 @@ pub fn display_changed(ctx: &mut Context, window: u32) {
         i32::try_from(w).unwrap_or(i32::MAX),
         i32::try_from(h).unwrap_or(i32::MAX),
     );
-    with_user32(|| {
-        set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
-    });
+    set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
     with_exclusive_owner(window, |dd| dd.mode_changed = true);
 }
 
@@ -1707,7 +1694,5 @@ pub fn fit_window_to_registry_mode(ctx: &mut Context, window: u32) {
         i32::try_from(h).unwrap_or(i32::MAX),
     );
     // SWP_SHOWWINDOW (0x40), as Wine's: the window is shown too.
-    with_user32(|| {
-        set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
-    });
+    set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
 }

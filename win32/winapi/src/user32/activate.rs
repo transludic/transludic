@@ -14,7 +14,7 @@
 use runtime::Context;
 
 use super::{
-    DESKTOP_HWND, HWND, state,
+    DESKTOP_HWND, HWND, lock,
     wnd::{focus_window, is_window, send_to_window, set_focus_window_ex},
 };
 
@@ -34,9 +34,8 @@ const WA_CLICKACTIVE: u32 = 2;
 
 /// A table window's style and visibility (None: not a table window).
 pub(crate) fn style_vis(hwnd: u32) -> Option<(u32, bool)> {
-    state()
+    lock()
         .windows
-        .borrow()
         .windows
         .get(&hwnd)
         .map(|w| (w.style, w.visible))
@@ -44,15 +43,14 @@ pub(crate) fn style_vis(hwnd: u32) -> Option<(u32, bool)> {
 
 /// One of the program's table windows (not the legacy host window, which has no thread state).
 fn is_table_window(hwnd: u32) -> bool {
-    state().windows.borrow().windows.contains_key(&hwnd)
+    lock().windows.windows.contains_key(&hwnd)
 }
 
 /// The thread that made the window (Wine: get_window_thread); the main thread's for one made
 /// before threads were recorded, and for the legacy host window.
 pub(crate) fn window_thread(hwnd: u32) -> u32 {
-    state()
+    lock()
         .windows
-        .borrow()
         .threads
         .get(&hwnd)
         .copied()
@@ -61,15 +59,11 @@ pub(crate) fn window_thread(hwnd: u32) -> u32 {
 
 /// The thread's active window as recorded: None before anything was activated on it.
 fn recorded_active(thread: u32) -> Option<u32> {
-    state().windows.borrow().active.get(&thread).copied()
+    lock().windows.active.get(&thread).copied()
 }
 
 fn host_window() -> u32 {
-    state()
-        .window
-        .borrow()
-        .as_ref()
-        .map_or(0, |w| w.borrow().hwnd.to_raw())
+    lock().window.as_ref().map_or(0, |w| w.hwnd.to_raw())
 }
 
 /// GetActiveWindow for `thread`: its active window; before any activation, the host window.
@@ -93,11 +87,16 @@ pub(crate) fn caption_active(thread: u32, hwnd: u32) -> bool {
 /// GetForegroundWindow: the active window of the foreground thread; 0 when the desktop (no
 /// thread) has the foreground; before any activation, the main thread's active window.
 pub(crate) fn foreground_window() -> u32 {
-    let foreground = state().windows.borrow().foreground;
-    match foreground {
-        None => active_window(super::message::MAIN_THREAD_ID),
+    let st = lock();
+    match st.windows.foreground {
+        None => st
+            .windows
+            .active
+            .get(&super::message::MAIN_THREAD_ID)
+            .copied()
+            .unwrap_or_else(|| st.window.as_ref().map_or(0, |w| w.hwnd.to_raw())),
         Some(0) => 0,
-        Some(t) => recorded_active(t).unwrap_or(0),
+        Some(t) => st.windows.active.get(&t).copied().unwrap_or(0),
     }
 }
 
@@ -116,9 +115,10 @@ fn can_activate_window(hwnd: u32) -> bool {
 
 /// GA_ROOT: the window's top-level ancestor (itself for a top-level window).
 fn root_of(hwnd: u32) -> u32 {
+    let st = lock();
+    let ws = &st.windows;
     let mut h = hwnd;
     for _ in 0..64 {
-        let ws = state().windows.borrow();
         match ws.windows.get(&h) {
             // (A tree child's parent; a top-level window has none: its owner is `owner`.)
             Some(w) if w.parent != 0 && w.parent != DESKTOP_HWND => h = w.parent,
@@ -131,9 +131,8 @@ fn root_of(hwnd: u32) -> u32 {
 /// The top-level table windows, newest first (z-order isn't kept: a window made or shown later
 /// is taken to be above an older one).
 fn top_level_windows() -> Vec<u32> {
-    state()
+    lock()
         .windows
-        .borrow()
         .windows
         .iter()
         .rev()
@@ -145,7 +144,8 @@ fn top_level_windows() -> Vec<u32> {
 /// The window was activated: it is its own and each of its owners' last active popup
 /// (server/window.c make_window_active; GetLastActivePopup).
 fn note_activated(hwnd: u32) {
-    let mut ws = state().windows.borrow_mut();
+    let mut st = lock();
+    let ws = &mut st.windows;
     let mut owner = hwnd;
     for _ in 0..64 {
         ws.last_active.insert(owner, hwnd);
@@ -164,7 +164,7 @@ fn set_other_thread_active(thread: u32, hwnd: u32) {
         "user32",
         "activation: another thread's active window changes without its WM_ACTIVATE/WM_ACTIVATEAPP messages"
     );
-    state().windows.borrow_mut().active.insert(thread, hwnd);
+    lock().windows.active.insert(thread, hwnd);
     if hwnd != 0 {
         note_activated(hwnd);
     }
@@ -231,12 +231,7 @@ pub(crate) fn set_active_window(
         crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
         return None;
     }
-    let previous = state()
-        .windows
-        .borrow_mut()
-        .active
-        .insert(thread, hwnd)
-        .unwrap_or(0);
+    let previous = lock().windows.active.insert(thread, hwnd).unwrap_or(0);
     if hwnd != 0 {
         note_activated(hwnd);
     }
@@ -295,10 +290,18 @@ pub(crate) fn set_active_window(
     }
     // Now the focus, if the window is still the active one.
     if focus && recorded_active(thread) == Some(hwnd) {
-        if state().windows.borrow().focus.is_none() {
+        let had_focus = {
+            let mut st = lock();
+            if st.windows.focus.is_none() {
+                st.windows.focus = Some(hwnd);
+                false
+            } else {
+                true
+            }
+        };
+        if !had_focus {
             // Nothing has had the focus yet (GetFocus reports the host window meanwhile, but
             // it was never told): no WM_KILLFOCUS.
-            state().windows.borrow_mut().focus = Some(hwnd);
             if !quiet && hwnd != 0 && is_window(hwnd) {
                 send_to_window(ctx, hwnd, super::wnd::WM_SETFOCUS, 0, 0);
             }
@@ -353,9 +356,8 @@ pub(crate) fn set_foreground_window(
     }
     let thread = ctx.thread_id;
     let new_thread = if desktop { 0 } else { window_thread(hwnd) };
-    let fg_thread = state()
+    let fg_thread = lock()
         .windows
-        .borrow()
         .foreground
         .unwrap_or(super::message::MAIN_THREAD_ID);
     let previous = if fg_thread == 0 {
@@ -364,7 +366,7 @@ pub(crate) fn set_foreground_window(
         recorded_active(fg_thread).unwrap_or(0)
     };
     let send_msg_old = previous != 0 && fg_thread != thread;
-    state().windows.borrow_mut().foreground = Some(new_thread);
+    lock().windows.foreground = Some(new_thread);
     let send_msg_new = new_thread != thread;
     let mut ret = true;
     if previous != hwnd {
@@ -389,12 +391,7 @@ pub(crate) fn set_foreground_window(
 pub(crate) fn activate_other_window(ctx: &mut Context, hwnd: u32) {
     let mut to = 0;
     if let Some((style, _)) = style_vis(hwnd) {
-        let owner = state()
-            .windows
-            .borrow()
-            .windows
-            .get(&hwnd)
-            .map_or(0, |w| w.owner);
+        let owner = lock().windows.windows.get(&hwnd).map_or(0, |w| w.owner);
         if style & WS_POPUP != 0 && owner != 0 && owner != DESKTOP_HWND {
             let root = root_of(owner);
             if can_activate_window(root) {
@@ -473,7 +470,8 @@ pub(crate) fn leaving(ctx: &mut Context, hwnd: u32) {
 
 /// A destroyed window's activation state: no thread's active window any more.
 pub(crate) fn forget(hwnd: u32) {
-    let mut ws = state().windows.borrow_mut();
+    let mut st = lock();
+    let ws = &mut st.windows;
     ws.threads.remove(&hwnd);
     for a in ws.active.values_mut() {
         if *a == hwnd {
@@ -492,7 +490,7 @@ pub(crate) fn get_active(ctx: &Context) -> HWND {
 pub(crate) const OTHER_APP_THREAD: u32 = 0x7fff_0626;
 
 fn foreground_thread() -> Option<u32> {
-    state().windows.borrow().foreground
+    lock().windows.foreground
 }
 
 /// The internal message a host focus change waits as in the main thread's queue (a value no
@@ -580,13 +578,13 @@ fn lose_foreground(ctx: &mut Context, was: u32, generation: u64) {
         "host focus loss: GetForegroundWindow is NULL while another application has the foreground (Windows: that application's window)"
     );
     let thread = ctx.thread_id;
-    state().windows.borrow_mut().foreground = Some(OTHER_APP_THREAD);
+    lock().windows.foreground = Some(OTHER_APP_THREAD);
     if recorded_active(thread).is_some_and(|w| w != 0) {
         set_active_window(ctx, 0, false, true, OTHER_APP_THREAD, false);
         return;
     }
     // Nothing recorded active: the legacy host window (active and focused since it was shown).
-    state().windows.borrow_mut().active.insert(thread, 0);
+    lock().windows.active.insert(thread, 0);
     if was != 0 && is_window(was) {
         let sends = [
             (WM_NCACTIVATE, 0, 0),
@@ -619,7 +617,7 @@ fn regain_foreground(ctx: &mut Context, was: u32, generation: u64) {
         host_window()
     };
     if to == 0 || !is_window(to) {
-        state().windows.borrow_mut().foreground = None;
+        lock().windows.foreground = None;
         return;
     }
     if is_table_window(to) {
@@ -629,9 +627,9 @@ fn regain_foreground(ctx: &mut Context, was: u32, generation: u64) {
         // foreground window then).
         let thread = ctx.thread_id;
         {
-            let mut ws = state().windows.borrow_mut();
-            ws.active.remove(&thread);
-            ws.foreground = None;
+            let mut st = lock();
+            st.windows.active.remove(&thread);
+            st.windows.foreground = None;
         }
         let sends = [
             (WM_QUERYNEWPALETTE, 0, 0),

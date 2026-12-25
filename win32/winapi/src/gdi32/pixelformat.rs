@@ -11,28 +11,28 @@ use crate::Context;
 
 // Wine: dlls/gdi32/opengl.c ChoosePixelFormat (wglChoosePixelFormat)
 // provenance: wine-informed dlls/gdi32/opengl.c ChoosePixelFormat
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ChoosePixelFormat(ctx: &mut Context, hdc: u32, ppfd: u32) -> i32 {
     crate::opengl32::pixelformat::choose(ctx, hdc, ppfd)
 }
 
 // Wine: dlls/gdi32/opengl.c SetPixelFormat (wglSetPixelFormat)
 // provenance: wine-informed dlls/gdi32/opengl.c SetPixelFormat
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetPixelFormat(_ctx: &mut Context, hdc: u32, format: i32, ppfd: u32) -> bool {
     crate::opengl32::pixelformat::set(hdc, format)
 }
 
 // Wine: dlls/gdi32/opengl.c GetPixelFormat (wglGetPixelFormat)
 // provenance: wine-informed dlls/gdi32/opengl.c GetPixelFormat
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetPixelFormat(_ctx: &mut Context, hdc: u32) -> i32 {
     crate::opengl32::pixelformat::get(hdc)
 }
 
 // Wine: dlls/gdi32/opengl.c DescribePixelFormat (wglDescribePixelFormat)
 // provenance: wine-informed dlls/gdi32/opengl.c DescribePixelFormat
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DescribePixelFormat(ctx: &mut Context, hdc: u32, format: i32, size: u32, ppfd: u32) -> i32 {
     crate::opengl32::pixelformat::describe(ctx, hdc, format, size, ppfd)
 }
@@ -40,14 +40,14 @@ pub fn DescribePixelFormat(ctx: &mut Context, hdc: u32, format: i32, size: u32, 
 // Wine: dlls/gdi32/opengl.c SwapBuffers (it forwards to opengl32's wglSwapBuffers); the
 // cold-code report is ours, once per frame.
 // provenance: wine-informed dlls/gdi32/opengl.c SwapBuffers
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SwapBuffers(ctx: &mut Context, hdc: u32) -> bool {
     crate::interp::cold_report();
     crate::opengl32::wglSwapBuffers(ctx, hdc)
 }
 
 /// Gamma ramps (3 x 256 u16): report identity, ignore changes.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetDeviceGammaRamp(ctx: &mut Context, hdc: u32, ramp: u32) -> bool {
     for c in 0..3u32 {
         for i in 0..256u32 {
@@ -58,7 +58,7 @@ pub fn GetDeviceGammaRamp(ctx: &mut Context, hdc: u32, ramp: u32) -> bool {
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetDeviceGammaRamp(_ctx: &mut Context, hdc: u32, ramp: u32) -> bool {
     true
 }

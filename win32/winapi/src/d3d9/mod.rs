@@ -1411,10 +1411,7 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
         if o.owner != 0 {
             release(ctx, o.owner);
         }
-        {
-            let _gil = crate::gil::enter("d3d9 set_device_window");
-            crate::user32::set_device_window(this, None);
-        }
+        crate::user32::set_device_window(this, None);
         let mut st = lock();
         if st.device == this {
             if holds_resources(&st) {
@@ -3989,8 +3986,7 @@ pub mod IDirect3D9 {
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; HWND hFocusWindow; DWORD BehaviorFlags; D3DPRESENT_PARAMETERS* pPresentationParameters; struct IDirect3DDevice9** ppReturnedDeviceInterface)
     // Wine: dlls/d3d9/directx.c d3d9_CreateDevice
-    // Stays on WINAPI_GIL: reads host_window_size and updates user32::set_device_window.
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateDevice(
         ctx: &mut Context,
         _this: u32,
@@ -4604,7 +4600,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (D3DPRESENT_PARAMETERS* pPresentationParameters)
     // Stays on WINAPI_GIL: reads host_window_size, recreates backend, updates user32::set_device_window.
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Reset(ctx: &mut Context, this: u32, pPresentationParameters: u32) -> u32 {
         note("IDirect3DDevice9::Reset");
         if super::tracing() {
@@ -4747,8 +4743,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (const RECT *src_rect; const RECT *dst_rect; HWND dst_window_override; const RGNDATA *dirty_region)
-    // Stays on WINAPI_GIL: calls backend::present (present_rgba_bottom_up/present_unread) and pump_host_input.
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Present(
         ctx: &mut Context,
         _this: u32,
@@ -7787,8 +7782,7 @@ pub mod IDirect3DSwapChain9 {
     }
 
     /// HRESULT (const RECT *src_rect; const RECT *dst_rect; HWND dst_window_override; const RGNDATA *dirty_region; DWORD flags)
-    // Stays on WINAPI_GIL: calls backend::present (present_rgba_bottom_up/present_unread) and pump_host_input.
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Present(
         ctx: &mut Context,
         this: u32,

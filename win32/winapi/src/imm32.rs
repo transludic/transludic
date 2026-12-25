@@ -507,11 +507,7 @@ mod wine_tests {
             style_hidden: false,
             tid: 0,
         };
-        crate::user32::state()
-            .windows
-            .borrow_mut()
-            .windows
-            .insert(hwnd, info);
+        crate::user32::lock().windows.windows.insert(hwnd, info);
     }
 
     #[test]
@@ -561,11 +557,7 @@ mod wine_tests {
             assert_eq!((assoc(&mut ctx, w1, 0x1234), err(&mut ctx)), (0, 6));
             assert_eq!(get(&mut ctx, w1), def);
             // "ImmGetContext(destroyed): 0 err 1400".
-            crate::user32::state()
-                .windows
-                .borrow_mut()
-                .windows
-                .remove(&w1);
+            crate::user32::lock().windows.windows.remove(&w1);
             set_last_error(0xdeadbeef);
             assert_eq!((get(&mut ctx, w1), err(&mut ctx)), (0, 1400));
         });

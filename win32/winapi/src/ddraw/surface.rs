@@ -18,7 +18,6 @@ use crate::{
         lock as dd_lock,
         methods::{get_u32, put_u32, read_desc_any},
         types::*,
-        with_user32,
     },
     region::Region,
 };
@@ -121,7 +120,7 @@ pub fn update_lost_surfaces(generation: u64) {
     // deactivation whose focus window (else the window SetCooperativeLevel was given) is the
     // foreground one again is NOT_RESTORED: its surfaces are lost and can be restored.
     if let Some(window) = check_window {
-        let foreground = with_user32(crate::user32::foreground_window);
+        let foreground = crate::user32::foreground_window();
         if foreground != window {
             return;
         }

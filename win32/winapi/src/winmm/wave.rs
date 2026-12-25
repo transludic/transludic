@@ -203,8 +203,6 @@ impl Notify {
                 ctx.call_guest(f, &[hwo, msg, instance, hdr, 0]);
             }
             Notify::Window(hwnd) => {
-                // Escalate at rank 0 (no subsystem lock held) before touching GIL-protected user32.
-                let _g = crate::gil::enter("winmm notify window");
                 crate::user32::PostMessageA(
                     ctx,
                     crate::user32::HWND::from_raw(hwnd),
@@ -214,8 +212,6 @@ impl Notify {
                 );
             }
             Notify::Thread(tid) => {
-                // Escalate at rank 0 (no subsystem lock held) before touching GIL-protected user32.
-                let _g = crate::gil::enter("winmm notify thread");
                 crate::user32::PostThreadMessageA(ctx, tid, msg, hwo, hdr);
             }
             Notify::Event(h) => {
@@ -538,7 +534,7 @@ impl Blocks {
 /// Every callback kind gets WOM_OPEN, then WOM_DONE per buffer.
 // Wine: dlls/winmm/waveform.c waveOutOpen, WOD_Open, WINMM_OpenDevice;
 // dlls/winmm/winmm.c WINMM_CheckCallback
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutOpen(
     ctx: &mut Context,
     phwo: u32,
