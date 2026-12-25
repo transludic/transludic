@@ -1688,3 +1688,49 @@ fn readonly_section_loads_are_invariant_and_hoisted() {
         assert!(opt_ll.contains("!invariant.load"), "{entry_part}\n{opt_ll}");
     }
 }
+
+/// K18 single-use load folding must not drop loads whose SSA value is still
+/// referenced by `root_offset` base/index decomposition (`[loaded_ptr + idx*4 + 8]`)
+/// or by `LateFlags::delay_flags` on a guarded-return comparison.
+#[test]
+fn fold_plan_preserves_address_roots_and_delayed_flag_loads() {
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        let (name, code) = case("loaded base with scaled index and cmp", |a| {
+            let mut done = a.create_label();
+            // Single-use load into eax, only used by `add eax, ecx*4` via `[eax + ecx*4 + 8]`.
+            a.mov(eax, dword_ptr(esi))?;
+            a.mov(edx, dword_ptr(eax + ecx * 4 + 8))?;
+            // Single-use load into ebx fed to cmp + branch to shared ret epilogue.
+            a.mov(ebx, dword_ptr(esi + 4))?;
+            a.cmp(edx, ebx)?;
+            a.jne(done)?;
+            a.add(edx, 1)?;
+            a.set_label(&mut done)?;
+            a.mov(eax, edx)?;
+            a.ret()
+        });
+        check_addressed(
+            "fold_plan_preserves_address_roots",
+            [fun(&name, code, vec![])],
+            6,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = DATA + 16;
+                    ctx.cpu.regs.ecx = k as u32;
+                    ctx.memory.write::<u32>(DATA + 16, DATA + 64);
+                    ctx.memory.write::<u32>(DATA + 20, 100 + (k as u32 & 1));
+                    for i in 0..8 {
+                        ctx.memory
+                            .write::<u32>(DATA + 64 + 8 + 4 * i, 100 + (i & 1));
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            form,
+            |ll| {
+                guest_steps_may_wrap(ll);
+            },
+        );
+    }
+}

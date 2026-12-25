@@ -7,6 +7,8 @@
 //! pseudo-code (vol. 2A AAA, AAS, DAA, DAS, AAM, AAD, ENTER; vol. 2B PUSH, POP), transcribed
 //! here: those instructions are #UD in 64-bit mode, or behave differently there.
 
+#![cfg(target_arch = "x86_64")]
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 

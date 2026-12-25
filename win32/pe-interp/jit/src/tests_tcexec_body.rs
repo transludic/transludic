@@ -141,7 +141,8 @@ pub(crate) fn link_regions<'a>(
 ) -> Option<Linked> {
     let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let mut plan = llvm::Indirect::new(regions, &[], |_| true);
-    plan.registers = Some(&X86_64);
+    let host_row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&X86_64);
+    plan.registers = Some(host_row);
     set(&mut plan);
     let resolve = |pc| Some(format!("tcc_{:x}", owner(pc)));
     let text: Vec<String> = regions
@@ -213,7 +214,12 @@ fn registers_cross_calls() {
     let Some(mut l) = link("body_registers", vec![caller, middle, leaf], vec![]) else {
         return;
     };
-    assert!(l.text[0].contains("call x86_regcallcc"), "{}", l.text[0]);
+    let cc = if cfg!(target_arch = "aarch64") {
+        "call preserve_nonecc"
+    } else {
+        "call x86_regcallcc"
+    };
+    assert!(l.text[0].contains(cc), "{}", l.text[0]);
     l.run(DONE, none);
 }
 
@@ -1012,7 +1018,12 @@ fn x87_double_result() {
             facts,
             None,
         ) {
-            assert!(l.text[1].contains("fp, 11"));
+            let fp_idx = if cfg!(target_arch = "aarch64") {
+                "fp, 8"
+            } else {
+                "fp, 11"
+            };
+            assert!(l.text[1].contains(fp_idx));
             l.run(DONE, |ctx| {
                 ctx.cpu.fpu.st_top = 8;
                 ctx.memory.write::<f64>(ctx.cpu.regs.esi, -3.25);

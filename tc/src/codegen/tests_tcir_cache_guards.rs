@@ -49,7 +49,7 @@ fn only_valid_predictions_are_called_by_their_bodies() {
     ir.regions = regions;
     cg.finish_ir(d.to_str().unwrap(), &ir, &part, None).unwrap();
     for (site, _, want) in sites {
-        for arch in ["x86_64", "wasm32"] {
+        for arch in ["x86_64", "aarch64", "wasm32"] {
             let path = d.join(format!("ir/t_{site:x}.ll-{arch}"));
             let text = std::fs::read_to_string(path).unwrap();
             // What the module calls by a body, itself apart (its own entry calls that).
@@ -70,9 +70,9 @@ fn only_valid_predictions_are_called_by_their_bodies() {
                 continue;
             }
             assert_eq!(called, want, "{site:x} {arch}: {text}");
-            // Any other target goes through the runtime (shared `@tr_via` on x86-64, `@tcir_call`
-            // on wasm32), once.
-            let runtime_sym = if arch == "x86_64" {
+            // Any other target goes through the runtime (shared `@tr_via` on x86-64/ARM64,
+            // `@tcir_call` on wasm32), once.
+            let runtime_sym = if arch == "x86_64" || arch == "aarch64" {
                 "@tr_via("
             } else {
                 "@tcir_call("

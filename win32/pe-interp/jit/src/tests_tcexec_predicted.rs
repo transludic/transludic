@@ -190,9 +190,10 @@ fn unpredicted_indirect_uses_tr_via_fast_cache_and_fallbacks() {
         install_leaf(&mut ctx, at(1), callee1),
         install_leaf(&mut ctx, at(2), callee2),
     ];
+    let row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&X86_64);
     let by_pc: HashMap<u32, &crate::ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
-    plan.registers = Some(&X86_64);
+    plan.registers = Some(row);
     plan.return_flags([CODE].into());
     plan.read_flags(BTreeSet::new());
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
@@ -201,7 +202,7 @@ fn unpredicted_indirect_uses_tr_via_fast_cache_and_fallbacks() {
         .map(|r| {
             llvm::module_tc_linked(r, &by_pc, &resolve, &plan)
                 .1
-                .expect("x86_64 body")
+                .expect("native body")
         })
         .collect();
     assert!(texts[0].contains("@tr_via("), "{}", texts[0]);
@@ -209,8 +210,8 @@ fn unpredicted_indirect_uses_tr_via_fast_cache_and_fallbacks() {
 
     let export_bodies = format!(
         "{}{}@tcx_tr1 = dso_local constant ptr @tr_{:x}\n@tcx_tr2 = dso_local constant ptr @tr_{:x}\n",
-        X86_64.declare(&format!("tr_{:x}", at(1))),
-        X86_64.declare(&format!("tr_{:x}", at(2))),
+        row.declare(&format!("tr_{:x}", at(1))),
+        row.declare(&format!("tr_{:x}", at(2))),
         at(1),
         at(2)
     );
@@ -361,9 +362,10 @@ fn iat_call_verifies_slot_and_falls_back_when_patched() {
         })
         .expect("caller has a call");
 
+    let row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&X86_64);
     let by_pc: HashMap<u32, &crate::ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
-    plan.registers = Some(&X86_64);
+    plan.registers = Some(row);
     plan.return_flags([CODE].into());
     plan.read_flags(BTreeSet::new());
     plan.iat_calls.insert(call_site.0, (EXPECTED_THUNK, 0));
@@ -373,7 +375,7 @@ fn iat_call_verifies_slot_and_falls_back_when_patched() {
         .map(|r| {
             llvm::module_tc_linked(r, &by_pc, &resolve, &plan)
                 .1
-                .expect("x86_64 body")
+                .expect("native body")
         })
         .collect();
     assert!(texts[0].contains("@tr_via_iat("), "{}", texts[0]);
@@ -383,10 +385,10 @@ fn iat_call_verifies_slot_and_falls_back_when_patched() {
         "@tcx_iat_tbl = dso_local constant [1 x ptr] [ptr inttoptr (i64 {} to ptr)]\n\
          {}@tcx_hook_tr = dso_local constant ptr @tr_{:x}\n",
         mock_stdcall_builtin as *const () as usize,
-        X86_64.declare(&format!("tr_{:x}", at(1))),
+        row.declare(&format!("tr_{:x}", at(1))),
         at(1)
     );
-    let via_iat = llvm::tcir_via_iat_only(&X86_64, "tcx_iat_tbl", &iat_table);
+    let via_iat = llvm::tcir_via_iat_only(row, "tcx_iat_tbl", &iat_table);
     let extra = format!("{iat_table}{via_iat}");
     let st = stubs(&BTreeSet::new());
     let mods: Vec<&str> = texts

@@ -1012,8 +1012,9 @@ pub struct CodeGen<'a> {
     /// 32-bit Windows functions lowered to IR in this module: on x86-64 they use the shared
     /// `tcir_enter` table instead of per-function `f_X` / `tcc_X` wrappers.
     ir_lowered: std::collections::HashSet<u32>,
-    /// Generated `#[cfg(target_arch = "x86_64")]` `FUNCS` expression built by `finish_ir`.
-    ir_funcs_x64: Option<String>,
+    /// Generated `#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]` `FUNCS`
+    /// expression built by `finish_ir`.
+    ir_funcs_native: Option<String>,
     /// 32-bit Windows PE IAT slots: `iat_addr -> (expected_thunk_pc, target)`.
     iat_builtins: HashMap<u32, (u32, IatBuiltin)>,
     /// The functions whose lowering broke an invariant of the IR (tcir.rs stop_if_wrong).
@@ -1114,7 +1115,7 @@ impl<'a> CodeGen<'a> {
             barrier_heads: Default::default(),
             ir_select: tcir::selection(),
             ir_lowered: Default::default(),
-            ir_funcs_x64: None,
+            ir_funcs_native: None,
             iat_builtins: Default::default(),
             wrong: Default::default(),
             #[cfg(test)]
@@ -2182,13 +2183,13 @@ regs.esp = {stack_pointer:#x};
             };
             rows.push((*addr, f));
         }
-        if let Some(ir_funcs) = self.ir_funcs_x64.take() {
+        if let Some(ir_funcs) = self.ir_funcs_native.take() {
             let image = self.code_map_range();
             let portable = crate::tables::code_map(&rows, "FuncFn", image)
                 .map_err(|e| anyhow!("FUNCS: {e}"))?;
             self.line(format!(
-                "#[cfg(not(target_arch = \"x86_64\"))]\nconst FUNCS: runtime::CodeMap<FuncFn> = {portable};\n\
-                 #[cfg(target_arch = \"x86_64\")]\nconst FUNCS: runtime::CodeMap<FuncFn> = {ir_funcs};\n"
+                "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\nconst FUNCS: runtime::CodeMap<FuncFn> = {portable};\n\
+                 #[cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\"))]\nconst FUNCS: runtime::CodeMap<FuncFn> = {ir_funcs};\n"
             ));
         } else {
             self.code_map("FUNCS", "FuncFn", &rows)?;

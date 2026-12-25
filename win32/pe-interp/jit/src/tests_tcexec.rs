@@ -597,7 +597,10 @@ thread_local! {
 fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
     DIV_CALLS.set(DIV_CALLS.get() + 1);
     match DIV_MODE.get() {
+        #[cfg(target_arch = "x86_64")]
         DivMode::Default => crate::tests_x87p::handler(ctx, ip, next, zero),
+        #[cfg(not(target_arch = "x86_64"))]
+        DivMode::Default => None,
         DivMode::Resume => {
             let r = &mut ctx.cpu.regs;
             r.eax = 0x600d_0000 | (ip & 0xffff);

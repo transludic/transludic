@@ -1325,7 +1325,11 @@ impl Lx<'_> {
         let (sp, bound, parity) = stack_add(&self.r.blocks[self.bi].ops, x, y)?;
         // An outlined window receives only its direct inputs. The
         // expanded expression also needs the original SP and parity.
-        if (sp as usize) < start || (parity as usize) < start {
+        if (sp as usize) < start
+            || (parity as usize) < start
+            || self.fold.skip.contains(&(sp as usize))
+            || self.fold.skip.contains(&(parity as usize))
+        {
             return None;
         }
         let (sp, parity, x, y) = (self.val(sp), self.val(parity), self.val(x), self.val(y));
@@ -1542,7 +1546,8 @@ impl Lx<'_> {
             masked_exit || forward,
             "",
             false,
-        ) {
+        ) && !input.is_some_and(|v| self.fold.skip.contains(&(v as usize)))
+        {
             // Mask before the PHI so InstCombine can remove bits set by
             // the comparison. A handler can change every bit on resume.
             let masked = masked_exit.then(|| {

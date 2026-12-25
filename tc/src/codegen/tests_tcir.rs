@@ -620,8 +620,9 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
     cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None)
         .unwrap();
 
-    // x86-64 `.ll-x86_64`: no per-function `t_X` wrappers; first module carries `@tcir_enter`
-    // and `@tcir_bodies_1000`; bodies use `hidden` visibility for PIC PC-relative offsets.
+    // x86-64 `.ll-x86_64` and ARM64 `.ll-aarch64`: no per-function `t_X` wrappers; first module
+    // carries `@tcir_enter` and `@tcir_bodies_1000`; bodies use `hidden` visibility for PIC
+    // PC-relative offsets. ARM64 omits COMDATs for Mach-O compatibility.
     let x64_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-x86_64")).unwrap();
     let x64_1 = std::fs::read_to_string(dir.join("ir/t_1010.ll-x86_64")).unwrap();
     assert!(!x64_0.contains("@t_1000("), "{x64_0}");
@@ -637,27 +638,50 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
     );
     assert!(!x64_1.contains("@tcir_enter"), "{x64_1}");
 
-    // Portable `.ll` (ARM64) and `.ll-wasm32` keep `t_X` wrappers intact.
+    let arm_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-aarch64")).unwrap();
+    let arm_1 = std::fs::read_to_string(dir.join("ir/t_1010.ll-aarch64")).unwrap();
+    assert!(!arm_0.contains("@t_1000("), "{arm_0}");
+    assert!(!arm_1.contains("@t_1010("), "{arm_1}");
+    assert!(arm_0.contains("define hidden preserve_nonecc"), "{arm_0}");
+    assert!(
+        arm_0.contains("define weak_odr i64 @tcir_enter("),
+        "{arm_0}"
+    );
+    assert!(
+        arm_0.contains("@tcir_bodies_1000 = dso_local constant [2 x i32]"),
+        "{arm_0}"
+    );
+    assert!(
+        !arm_0.contains("comdat"),
+        "Mach-O rejects COMDATs:\n{arm_0}"
+    );
+    assert!(!arm_1.contains("@tcir_enter"), "{arm_1}");
+
+    // Portable `.ll` and `.ll-wasm32` keep `t_X` wrappers intact.
     let port_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
     let wasm_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-wasm32")).unwrap();
     assert!(port_0.contains("define dso_local i64 @t_1000("), "{port_0}");
     assert!(wasm_0.contains("define dso_local i64 @t_1000("), "{wasm_0}");
 
-    // Generated Rust: lowered `f_1000`/`f_1010` and `tcc_1010` are gated out on x86-64,
+    // Generated Rust: lowered `f_1000`/`f_1010` and `tcc_1010` are gated out on x86-64/ARM64,
     // while mixed Rust-mode callee `tcc_1020` stays unconditional.
+    let non_native = "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n";
     assert!(
-        cg.buf
-            .contains("#[cfg(not(target_arch = \"x86_64\"))]\npub fn f_1000("),
+        cg.buf.contains(&format!("{non_native}pub fn f_1000(")),
         "{}",
         cg.buf
     );
     assert!(
-        cg.buf.contains("#[cfg(not(target_arch = \"x86_64\"))]\n#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1010("),
+        cg.buf.contains(&format!(
+            "{non_native}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1010("
+        )),
         "{}",
         cg.buf
     );
     assert!(
-        !cg.buf.contains("#[cfg(not(target_arch = \"x86_64\"))]\n#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1020("),
+        !cg.buf.contains(&format!(
+            "{non_native}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1020("
+        )),
         "{}",
         cg.buf
     );
@@ -667,7 +691,7 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
         "{}",
         cg.buf
     );
-    let ir_funcs = cg.ir_funcs_x64.expect("x86_64 FUNCS generated");
+    let ir_funcs = cg.ir_funcs_native.expect("native FUNCS generated");
     assert!(
         ir_funcs.contains("static tcir_bodies_1000: [i32; 2]"),
         "{ir_funcs}"

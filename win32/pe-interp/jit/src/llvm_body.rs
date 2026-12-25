@@ -1319,13 +1319,19 @@ impl Lx<'_> {
         }
         self.body += "  ]\n";
         let row = self.row();
-        let mut incoming: Vec<(Regs, String, String)> = Vec::new();
+        let packed_join = row.packed() && row.native_shared_entry();
+        let mut incoming: Vec<(Regs, String, Option<String>, String)> = Vec::new();
         let mut state = false;
         for ((pc, name), hit) in bodies.iter().zip(hits) {
             self.label(hit);
             self.use_body(name);
-            // Only a body counts on depth-checked rows: the runtime counts what it enters itself.
-            if checked {
+            let is_return_leaf = self
+                .by_pc
+                .and_then(|m| m.get(pc))
+                .is_some_and(|r| leaf::inline_return(r));
+            // Only a non-leaf body counts on depth-checked rows: the runtime counts what it
+            // enters itself, and a return-only leaf cannot inspect depth, call out, or trap.
+            if checked && !is_return_leaf {
                 self.count_call(1);
             }
             let call = self.fresh("call");
@@ -1349,15 +1355,24 @@ impl Lx<'_> {
                 );
                 state = true;
             }
-            if checked {
+            if checked && !is_return_leaf {
                 self.count_on(&res.st, -1);
             }
-            self.body += &row.word(&call);
-            incoming.push((res.regs, format!("%{call}w64"), self.cur.clone()));
+            if packed_join {
+                incoming.push((
+                    res.regs,
+                    format!("%{call}word"),
+                    Some(format!("%{call}x_edi")),
+                    self.cur.clone(),
+                ));
+            } else {
+                self.body += &row.word(&call);
+                incoming.push((res.regs, format!("%{call}w64"), None, self.cur.clone()));
+            }
             let _ = writeln!(self.body, "  br label %{join}");
         }
         self.label(miss);
-        if row.arch == "x86_64" {
+        if row.native_shared_entry() {
             self.use_body("tr_via");
             let call = self.fresh("via");
             let text = row.call(&call, How::Call, "@tr_via", &call_args(regs, t));
@@ -1372,8 +1387,17 @@ impl Lx<'_> {
                 );
                 state = true;
             }
-            self.body += &row.word(&call);
-            incoming.push((res.regs, format!("%{call}w64"), self.cur.clone()));
+            if packed_join {
+                incoming.push((
+                    res.regs,
+                    format!("%{call}word"),
+                    Some(format!("%{call}x_edi")),
+                    self.cur.clone(),
+                ));
+            } else {
+                self.body += &row.word(&call);
+                incoming.push((res.regs, format!("%{call}w64"), None, self.cur.clone()));
+            }
             let _ = writeln!(self.body, "  br label %{join}");
         } else {
             let (back, word) = self.call_runtime(regs, None, t);
@@ -1384,20 +1408,38 @@ impl Lx<'_> {
                 "  %{mtag}h = icmp eq i64 {word}, {next}\n  %{mtag}u = or i64 {word}, {}\n  %{mtag} = select i1 %{mtag}h, i64 0, i64 %{mtag}u",
                 u64::from(EXIT_JUMP) << 32
             );
-            incoming.push((back, format!("%{mtag}"), self.cur.clone()));
+            incoming.push((back, format!("%{mtag}"), None, self.cur.clone()));
             let _ = writeln!(self.body, "  br label %{join}");
         }
         self.label(join.clone());
         let regs: Regs = std::array::from_fn(|k| {
             let arms: Vec<String> = (incoming.iter())
-                .map(|(r, _, from)| format!("[ {}, %{from} ]", r[k]))
+                .map(|(r, _, _, from)| format!("[ {}, %{from} ]", r[k]))
                 .collect();
             let v = format!("%{join}r{k}");
             let _ = writeln!(self.body, "  {v} = phi i32 {}", arms.join(", "));
             v
         });
+        if packed_join {
+            let w_arms: Vec<String> = (incoming.iter())
+                .map(|(_, w, _, from)| format!("[ {w}, %{from} ]"))
+                .collect();
+            let e_arms: Vec<String> = (incoming.iter())
+                .map(|(_, _, e, from)| format!("[ {}, %{from} ]", e.as_deref().unwrap()))
+                .collect();
+            let _ = writeln!(
+                self.body,
+                "  %{join}word = phi i64 {}\n  %{join}x_edi = phi i64 {}",
+                w_arms.join(", "),
+                e_arms.join(", ")
+            );
+            if state {
+                self.body += STATE_MARK;
+            }
+            return (regs, Back::Body(join));
+        }
         let arms: Vec<String> = (incoming.iter())
-            .map(|(_, w, from)| format!("[ {w}, %{from} ]"))
+            .map(|(_, w, _, from)| format!("[ {w}, %{from} ]"))
             .collect();
         let word = format!("%{join}w");
         let _ = writeln!(self.body, "  {word} = phi i64 {}", arms.join(", "));
@@ -1447,7 +1489,8 @@ impl Lx<'_> {
             "  %{hit}ok = icmp eq i32 {t}, {}\n  br i1 %{hit}ok, label %{hit}, label %{miss}, !prof !5",
             expected_pc as i32
         );
-        let mut incoming: Vec<(Regs, String, String)> = Vec::new();
+        let packed_join = row.packed();
+        let mut incoming: Vec<(Regs, String, Option<String>, String)> = Vec::new();
         let mut state = false;
 
         self.label(hit);
@@ -1464,8 +1507,17 @@ impl Lx<'_> {
             );
             state = true;
         }
-        self.body += &row.word(&htag);
-        incoming.push((hres.regs, format!("%{htag}w64"), self.cur.clone()));
+        if packed_join {
+            incoming.push((
+                hres.regs,
+                format!("%{htag}word"),
+                Some(format!("%{htag}x_edi")),
+                self.cur.clone(),
+            ));
+        } else {
+            self.body += &row.word(&htag);
+            incoming.push((hres.regs, format!("%{htag}w64"), None, self.cur.clone()));
+        }
         let _ = writeln!(self.body, "  br label %{join}");
 
         self.label(miss);
@@ -1481,21 +1533,48 @@ impl Lx<'_> {
             );
             state = true;
         }
-        self.body += &row.word(&mtag);
-        incoming.push((mres.regs, format!("%{mtag}w64"), self.cur.clone()));
+        if packed_join {
+            incoming.push((
+                mres.regs,
+                format!("%{mtag}word"),
+                Some(format!("%{mtag}x_edi")),
+                self.cur.clone(),
+            ));
+        } else {
+            self.body += &row.word(&mtag);
+            incoming.push((mres.regs, format!("%{mtag}w64"), None, self.cur.clone()));
+        }
         let _ = writeln!(self.body, "  br label %{join}");
 
         self.label(join.clone());
         let regs: Regs = std::array::from_fn(|k| {
             let arms: Vec<String> = (incoming.iter())
-                .map(|(r, _, from)| format!("[ {}, %{from} ]", r[k]))
+                .map(|(r, _, _, from)| format!("[ {}, %{from} ]", r[k]))
                 .collect();
             let v = format!("%{join}r{k}");
             let _ = writeln!(self.body, "  {v} = phi i32 {}", arms.join(", "));
             v
         });
+        if packed_join {
+            let w_arms: Vec<String> = (incoming.iter())
+                .map(|(_, w, _, from)| format!("[ {w}, %{from} ]"))
+                .collect();
+            let e_arms: Vec<String> = (incoming.iter())
+                .map(|(_, _, e, from)| format!("[ {}, %{from} ]", e.as_deref().unwrap()))
+                .collect();
+            let _ = writeln!(
+                self.body,
+                "  %{join}word = phi i64 {}\n  %{join}x_edi = phi i64 {}",
+                w_arms.join(", "),
+                e_arms.join(", ")
+            );
+            if state {
+                self.body += STATE_MARK;
+            }
+            return (regs, Back::Body(join));
+        }
         let arms: Vec<String> = (incoming.iter())
-            .map(|(_, w, from)| format!("[ {w}, %{from} ]"))
+            .map(|(_, w, _, from)| format!("[ {w}, %{from} ]"))
             .collect();
         let word = format!("%{join}w");
         let _ = writeln!(self.body, "  {word} = phi i64 {}", arms.join(", "));
@@ -1575,13 +1654,13 @@ impl Lx<'_> {
         } else if !predicted.is_empty() {
             let t = self.val(c.exit.pc);
             self.call_predicted(me, &regs, &t, next, &predicted, carried)
-        } else if self.row().arch == "x86_64"
+        } else if self.row().native_shared_entry()
             && target.is_none()
             && let Some(&(expected_pc, iat_idx)) = self.iat_calls.and_then(|m| m.get(&c.exit.at))
         {
             let t = self.val(c.exit.pc);
             self.call_iat(&regs, &t, expected_pc, iat_idx)
-        } else if self.row().arch == "x86_64" && target.and_then(|t| self.tc?(t)).is_none() {
+        } else if self.row().native_shared_entry() && target.and_then(|t| self.tc?(t)).is_none() {
             let t = self.val(c.exit.pc);
             self.call_via(&regs, &t)
         } else {
@@ -2059,20 +2138,28 @@ pub(super) fn emit_bodies(
         let mode = EntryMode::OtherEntry;
         emit_with(out, r, tc, decls, mode, native_sse, &[], links);
     }
-    if row.arch != "x86_64" {
+    if !row.native_shared_entry() {
         *out += &wrapper(row, r.pc, mid, false, r.split);
     }
 }
 
 /// One shared C-to-body entry adapter `@tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body)`,
-/// replacing per-function `t_X` wrappers on x86-64. `weak_odr` + `comdat any` keeps one copy per
-/// linked binary while surviving opt DCE when called only from Rust.
+/// replacing per-function `t_X` wrappers on native register-form targets (x86-64 and ARM64).
+/// `weak_odr` keeps one copy per linked binary while surviving opt DCE when called only from
+/// Rust; COMDAT is emitted on x86-64 ELF/COFF and omitted on ARM64 because Mach-O rejects COMDATs.
 pub(super) fn shared_enter(row: &Row) -> String {
-    let mut s = String::from(
-        "$tcir_enter = comdat any\n\
-         define weak_odr i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body) comdat {\n\
-         entry:\n",
-    );
+    let mut s = if row.arch == "x86_64" {
+        String::from(
+            "$tcir_enter = comdat any\n\
+             define weak_odr i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body) comdat {\n\
+             entry:\n",
+        )
+    } else {
+        String::from(
+            "define weak_odr i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body) {\n\
+             entry:\n",
+        )
+    };
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
         let _ = writeln!(
@@ -2132,8 +2219,12 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
     let ty = row.result();
     let regs: Regs = REGS.map(|r| format!("%{r}"));
     let shift = 32 - runtime::FUNC_CACHE.trailing_zeros();
-    s += "$tr_via = comdat any\n";
-    s += &row.define_as("tr_via", "weak_odr hidden ", " noinline comdat");
+    if row.arch == "x86_64" {
+        s += "$tr_via = comdat any\n";
+        s += &row.define_as("tr_via", "weak_odr hidden ", " noinline comdat");
+    } else {
+        s += &row.define_as("tr_via", "weak_odr hidden ", " noinline");
+    }
     let fast_ir_tag: u64 = 1u64 << 32; // exit-kind-lint: ok
     let fast_builtin_tag: u64 = 2u64 << 32; // exit-kind-lint: ok
     let hit_label = if row.depth_checked {
@@ -2186,10 +2277,13 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
                %body = load ptr, ptr %bp, align 8"
         );
         s += &row.call("f", How::Call, "%body", &call_args(&regs, "poison"));
+        if row.returns_state() {
+            let _ = writeln!(s, "  %fst = extractvalue {ty} %f, 8");
+        }
+        let fst = if row.returns_state() { "%fst" } else { "%st" };
         let _ = writeln!(
             s,
-            "  %fst = extractvalue {ty} %f, 8\n\
-               %dp2 = getelementptr i8, ptr %fst, i64 {DEPTH_OFF}\n\
+            "  %dp2 = getelementptr i8, ptr {fst}, i64 {DEPTH_OFF}\n\
                %d2 = load i32, ptr %dp2, align 4\n\
                %d3 = add i32 %d2, -1\n\
                store i32 %d3, ptr %dp2, align 4\n\
@@ -2271,8 +2365,12 @@ pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> Stri
     {
         s += "declare i64 @tcir_builtin(ptr, ptr)\n";
     }
-    s += "$tr_via_iat = comdat any\n";
-    s += &row.define_as("tr_via_iat", "weak_odr hidden ", " noinline comdat");
+    if row.arch == "x86_64" {
+        s += "$tr_via_iat = comdat any\n";
+        s += &row.define_as("tr_via_iat", "weak_odr hidden ", " noinline comdat");
+    } else {
+        s += &row.define_as("tr_via_iat", "weak_odr hidden ", " noinline");
+    }
     let _ = writeln!(
         s,
         "entry:\n\
@@ -3080,7 +3178,7 @@ pub(super) fn poll_blocks(
                             // all in `cuts` (or non-x86_64 unpredicted sites) as covered.
                             match predicted.and_then(|m| m.get(&c.exit.at)) {
                                 Some(ts) => ts.iter().all(|t| cuts.contains(t)),
-                                None => row.arch != "x86_64",
+                                None => !row.native_shared_entry(),
                             }
                         }
                     };

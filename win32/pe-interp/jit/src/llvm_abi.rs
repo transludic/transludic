@@ -522,7 +522,10 @@ impl Lx<'_> {
             "  br i1 %serial_args, label %{join}, label %{shared}, !prof !5"
         );
         self.label(shared.clone());
+        let prev_cache = self.cache_write;
+        self.cache_write = false;
         let p = self.guest_ptr(addr, me, false);
+        self.cache_write = prev_cache;
         let ty = if size == 4 { "i32" } else { "i8" };
         let _ = writeln!(
             self.body,

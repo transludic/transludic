@@ -140,7 +140,7 @@ fn shapes() -> Vec<Case> {
 
 #[test]
 fn a_direct_callee_gets_the_flags_it_reads() {
-    for target in [HOST, "aarch64-unknown-linux-gnu"] {
+    for target in [HOST, "riscv64gc-unknown-linux-gnu"] {
         in_child("flags::child", &[("TC_REFUSED_TARGET", target)]);
     }
 }
