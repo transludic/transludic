@@ -454,3 +454,162 @@ fn close_handle_invalidates_children_and_http_errors_match_wine() {
     assert_eq!(GetLastError(&mut ctx), 6);
     assert!(InternetCloseHandle(&mut ctx, s2));
 }
+
+#[test]
+fn cookies_match_wine_domain_path_and_attributes() {
+    let mut ctx = crate::test_util::context();
+    let url = 0x6000;
+    let data = 0x6200;
+    let buf = 0x6400;
+    let len = 0x6800;
+
+    // Wine dlls/wininet/tests/internet.c test_complicated_cookie (distinct domain so tests do not collide).
+    let set = |ctx: &mut Context, u: &str, d: &str| -> bool {
+        write_w(ctx, url, u);
+        write_w(ctx, data, d);
+        InternetSetCookieW(ctx, url, 0, data)
+    };
+    let get = |ctx: &mut Context, u: &str| -> Option<String> {
+        write_w(ctx, url, u);
+        ctx.memory.write::<u32>(len, 256);
+        if InternetGetCookieW(ctx, url, 0, buf, len) {
+            Some(read_w(ctx, buf, None))
+        } else {
+            None
+        }
+    };
+
+    assert!(set(
+        &mut ctx,
+        "http://www.n6-cookie.example/bar",
+        "A=B; domain=.n6-cookie.example"
+    ));
+    assert!(set(
+        &mut ctx,
+        "http://www.n6-cookie.example/bar",
+        "C=D; domain=.n6-cookie.example; path=/"
+    ));
+    assert!(set(
+        &mut ctx,
+        "http://www.n6-cookie.example",
+        "E=F; domain=n6-cookie.example"
+    ));
+    assert!(set(
+        &mut ctx,
+        "http://www.n6-cookie.example",
+        "G=H; domain=.n6-cookie.example; invalid=attr; path=/foo"
+    ));
+    assert!(set(
+        &mut ctx,
+        "http://www.n6-cookie.example/bar.html",
+        "I=J; domain=.n6-cookie.example"
+    ));
+    assert!(set(
+        &mut ctx,
+        "http://www.n6-cookie.example/bar/",
+        "K=L; domain=.n6-cookie.example"
+    ));
+    assert!(set(
+        &mut ctx,
+        "http://www.n6-cookie.example/bar/",
+        "M=N; domain=.n6-cookie.example; path=/foo/"
+    ));
+    assert!(set(
+        &mut ctx,
+        "http://www.n6-cookie.example/bar/",
+        "O=P; secure; path=/bar"
+    ));
+
+    // http://testing.n6-cookie.example -> A=B, C=D, E=F, I=J (length 18, 19 WCHARs / 38 bytes).
+    write_w(&mut ctx, url, "http://testing.n6-cookie.example");
+    ctx.memory.write::<u32>(len, 1024);
+    assert!(InternetGetCookieW(&mut ctx, url, 0, 0, len));
+    assert_eq!(ctx.memory.read::<u32>(len), 38);
+    let root = get(&mut ctx, "http://testing.n6-cookie.example").unwrap_or_default();
+    assert_eq!(root.len(), 18);
+    for want in ["A=B", "C=D", "E=F", "I=J"] {
+        assert!(root.contains(want), "missing {want} in {root}");
+    }
+    for unwant in ["G=H", "K=L", "M=N", "O=P"] {
+        assert!(!root.contains(unwant), "unexpected {unwant} in {root}");
+    }
+
+    // /foobar -> path "/" (no G=H); /foobar/ -> path "/foobar/" (has G=H, no M=N);
+    // /foo/bar -> path "/foo/" (has G=H and M=N); /bar/foo -> path "/bar/" (has K=L).
+    let foobar = get(&mut ctx, "http://testing.n6-cookie.example/foobar").unwrap_or_default();
+    assert!(!foobar.contains("G=H"));
+    let foobar_dir = get(&mut ctx, "http://testing.n6-cookie.example/foobar/").unwrap_or_default();
+    assert!(foobar_dir.contains("G=H"));
+    assert!(!foobar_dir.contains("M=N"));
+    let foo_bar = get(&mut ctx, "http://testing.n6-cookie.example/foo/bar").unwrap_or_default();
+    assert!(foo_bar.contains("G=H"));
+    assert!(foo_bar.contains("M=N"));
+    let bar_foo = get(&mut ctx, "http://testing.n6-cookie.example/bar/foo").unwrap_or_default();
+    assert!(bar_foo.contains("K=L"));
+    assert!(!bar_foo.contains("O=P"));
+
+    // Secure cookie O=P returned only on https://www.n6-cookie.example/bar/.
+    let https_bar = get(&mut ctx, "https://www.n6-cookie.example/bar/").unwrap_or_default();
+    assert!(https_bar.contains("O=P"));
+
+    // Expires attribute: future date accepted + faked!; past date removes cookie; empty expires keeps session cookie.
+    assert!(set(
+        &mut ctx,
+        "http://testing.n6-cookie.example",
+        "Q=R; expires="
+    ));
+    assert!(
+        get(&mut ctx, "http://testing.n6-cookie.example/")
+            .unwrap_or_default()
+            .contains("Q=R")
+    );
+    assert!(set(
+        &mut ctx,
+        "http://testing.n6-cookie.example",
+        "A=B; expires=Fri, 01-Jan-2038 00:00:00 GMT"
+    ));
+    assert!(
+        crate::faked::snapshot()
+            .iter()
+            .any(|(_, area, what, _)| *area == "wininet" && what.contains("expires"))
+    );
+    assert!(set(
+        &mut ctx,
+        "http://testing.n6-cookie.example",
+        "Q=R; expires=Thu, 01-Jan-1970 00:00:00 GMT"
+    ));
+    assert!(
+        !get(&mut ctx, "http://testing.n6-cookie.example/")
+            .unwrap_or_default()
+            .contains("Q=R")
+    );
+
+    // Illegal domain -> ERROR_INVALID_PARAMETER (87); httponly -> ERROR_INVALID_OPERATION (4317).
+    assert!(!set(
+        &mut ctx,
+        "http://www.aaa.n6-cookie.example/bar",
+        "E=F; domain=different.com"
+    ));
+    assert_eq!(GetLastError(&mut ctx), 87);
+    assert!(!set(
+        &mut ctx,
+        "http://www.aaa.n6-cookie.example/bar",
+        "H=1; httponly"
+    ));
+    assert_eq!(GetLastError(&mut ctx), 4317);
+
+    // Invalid URLs (Wine test_cookie_url & test_null).
+    write_w(&mut ctx, url, "about:blank");
+    ctx.memory.write::<u32>(len, 64);
+    assert!(!InternetGetCookieW(&mut ctx, url, 0, buf, len));
+    assert_eq!(GetLastError(&mut ctx), 87);
+    assert!(!set(&mut ctx, "server", "server"));
+    assert_eq!(GetLastError(&mut ctx), 12006);
+    assert!(!set(&mut ctx, "http://", "server"));
+    // No matching cookies sets ERROR_NO_MORE_ITEMS (259) without overwriting *lpdwSize (Wine cookie.c:773).
+    write_w(&mut ctx, url, "http://no-cookies-here.example/");
+    ctx.memory.write::<u32>(len, 1024);
+    assert!(!InternetGetCookieW(&mut ctx, url, 0, 0, len));
+    assert_eq!(GetLastError(&mut ctx), 259);
+    assert_eq!(ctx.memory.read::<u32>(len), 1024);
+}

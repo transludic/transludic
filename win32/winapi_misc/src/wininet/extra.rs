@@ -24,6 +24,8 @@ const ERROR_SUCCESS: u32 = 0;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 const ERROR_CANCELLED: u32 = 1223;
+const ERROR_INVALID_OPERATION: u32 = 4317;
+const ERROR_INTERNET_UNRECOGNIZED_SCHEME: u32 = 12006;
 const ERROR_INTERNET_INCORRECT_PASSWORD: u32 = 12014;
 const ERROR_INTERNET_SEC_CERT_DATE_INVALID: u32 = 12037;
 const ERROR_INTERNET_SEC_CERT_CN_INVALID: u32 = 12038;
@@ -58,12 +60,130 @@ const HTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
 const HTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
 const INVALID_SET_FILE_POINTER: u32 = u32::MAX;
 
-static COOKIES: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+struct CookieEntry {
+    domain: String,
+    path: String,
+    name: String,
+    value: String,
+    secure: bool,
+}
 
-fn cookies() -> std::sync::MutexGuard<'static, Vec<(String, String, String)>> {
+static COOKIES: Mutex<Vec<CookieEntry>> = Mutex::new(Vec::new());
+
+fn cookies() -> std::sync::MutexGuard<'static, Vec<CookieEntry>> {
     COOKIES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Extract `(lowercase_host, dir_path, is_https)` for WinINet cookie matching.
+/// Matches Wine `dlls/wininet/cookie.c` `cookie_parse_url`: requires a valid scheme and non-empty
+/// host, and discards the webpage suffix after the final `'/'` in the path.
+fn parse_cookie_url(url: &str) -> Result<(String, String, bool), u32> {
+    let bytes = url.as_bytes();
+    let mut colon = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-') {
+            continue;
+        }
+        if b == b':' && idx > 0 {
+            colon = Some(idx);
+        }
+        break;
+    }
+    let Some(colon) = colon else {
+        return Err(ERROR_INTERNET_UNRECOGNIZED_SCHEME);
+    };
+    let scheme = url.get(0..colon).unwrap_or("");
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    let rest = url.get(colon.saturating_add(1)..).unwrap_or("");
+    let Some(after_slashes) = rest.strip_prefix("//") else {
+        return Err(ERROR_INVALID_PARAMETER);
+    };
+    let auth_end = after_slashes
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slashes.len());
+    let auth = after_slashes.get(0..auth_end).unwrap_or("");
+    let host_port = auth
+        .rfind('@')
+        .and_then(|at| auth.get(at.saturating_add(1)..))
+        .unwrap_or(auth);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .and_then(|end| host_port.get(0..end.saturating_add(1)))
+            .unwrap_or(host_port)
+    } else {
+        host_port
+            .rfind(':')
+            .and_then(|c| host_port.get(0..c))
+            .unwrap_or(host_port)
+    };
+    if host.is_empty() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let after_auth = after_slashes.get(auth_end..).unwrap_or("");
+    let path_end = after_auth.find(['?', '#']).unwrap_or(after_auth.len());
+    let raw_path = after_auth.get(0..path_end).unwrap_or("");
+    let dir_path = match raw_path.rfind('/') {
+        Some(slash) => raw_path
+            .get(0..slash.saturating_add(1))
+            .unwrap_or("/")
+            .to_string(),
+        None => "/".to_string(),
+    };
+    Ok((host.to_ascii_lowercase(), dir_path, is_https))
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    if host.eq_ignore_ascii_case(domain) {
+        return true;
+    }
+    if host.len() <= domain.len() {
+        return false;
+    }
+    let prefix_len = host.len().saturating_sub(domain.len());
+    let dot_pos = prefix_len.saturating_sub(1);
+    host.as_bytes().get(dot_pos) == Some(&b'.')
+        && host
+            .get(prefix_len..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(domain))
+}
+
+fn is_domain_legal_for_cookie(host: &str, domain: &str) -> bool {
+    if domain.is_empty()
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || !domain.contains('.')
+    {
+        return false;
+    }
+    host_matches_domain(host, domain)
+}
+
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    req_path
+        .as_bytes()
+        .get(..cookie_path.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(cookie_path.as_bytes()))
+}
+
+/// Best-effort expiry check for `expires=<HTTP-date>`: returns `Some(true)` if the date is clearly
+/// in the past (year < 2000, e.g. 1970 deletion cookies), `Some(false)` for a future/valid date,
+/// or `None` if empty/unparseable (treated as a session cookie per Wine `tests/internet.c`).
+fn parse_cookie_expires(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for tok in trimmed.split(|c: char| c.is_ascii_whitespace() || c == '-' || c == '/') {
+        if tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(year) = tok.parse::<u32>() {
+                return Some(year < 2000);
+            }
+        }
+    }
+    None
 }
 
 fn read_user_u32(ctx: &Context, addr: u32) -> Option<u32> {
@@ -473,9 +593,12 @@ pub fn InternetFindNextFileW(_ctx: &mut Context, hFind: u32, lpvFindData: u32) -
     false
 }
 
-/// InternetSetCookieW: stores an in-memory session cookie for the URL.
+/// InternetSetCookieW: parses cookie name/value and attributes (`domain`, `path`, `expires`,
+/// `secure`, `httponly`) and stores the cookie in the in-memory jar.
 // provenance: wine-informed dlls/wininet/cookie.c InternetSetCookieW
-// Wine: dlls/wininet/cookie.c InternetSetCookieW (!lpszUrl || !lpszCookieData -> INVALID_PARAMETER)
+// Wine: dlls/wininet/cookie.c:1058-1155 set_cookie (!lpszUrl || !lpszCookieData ->
+// INVALID_PARAMETER; bad scheme -> UNRECOGNIZED_SCHEME; illegal domain -> INVALID_PARAMETER;
+// httponly without INTERNET_COOKIE_HTTPONLY -> ERROR_INVALID_OPERATION)
 #[win32_derive::dllexport]
 pub fn InternetSetCookieW(
     ctx: &mut Context,
@@ -487,33 +610,123 @@ pub fn InternetSetCookieW(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let Some(url) = read_wstr_lossy(ctx, lpszUrl, 4096) else {
+    let Some(url) = read_wstr_lossy(ctx, lpszUrl, 8192) else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    let Some(data) = read_wstr_lossy(ctx, lpszCookieData, 4096) else {
+    let Some(raw_data) = read_wstr_lossy(ctx, lpszCookieData, 8192) else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    let name = if lpszCookieName != 0 {
-        read_wstr_lossy(ctx, lpszCookieName, 1024).unwrap_or_default()
+    let (host, mut path, _is_https) = match parse_cookie_url(&url) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            crate::kernel32::set_last_error(err);
+            return false;
+        }
+    };
+
+    let mut parts = raw_data.split(';');
+    let main_part = parts.next().unwrap_or("");
+    let (name, value) = if lpszCookieName != 0 {
+        let Some(n) = read_wstr_lossy(ctx, lpszCookieName, 1024) else {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        };
+        (n, main_part.trim().to_string())
+    } else if let Some(eq) = main_part.find('=') {
+        let n = main_part.get(0..eq).unwrap_or("").trim().to_string();
+        let v = main_part
+            .get(eq.saturating_add(1)..)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        (n, v)
     } else {
-        String::new()
+        (main_part.trim().to_string(), String::new())
     };
-    let url_key = url.to_ascii_lowercase();
+
+    let mut domain = host.clone();
+    let mut secure = false;
+    let mut expired = false;
+
+    for attr in parts {
+        let attr = attr.trim();
+        if attr.is_empty() {
+            continue;
+        }
+        let (k, v) = match attr.find('=') {
+            Some(eq) => (
+                attr.get(0..eq).unwrap_or("").trim(),
+                attr.get(eq.saturating_add(1)..).unwrap_or("").trim(),
+            ),
+            None => (attr, ""),
+        };
+        if k.eq_ignore_ascii_case("domain") {
+            let candidate = v.strip_prefix('.').unwrap_or(v).to_ascii_lowercase();
+            if !is_domain_legal_for_cookie(&host, &candidate) {
+                crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+                return false;
+            }
+            domain = candidate;
+        } else if k.eq_ignore_ascii_case("path") {
+            if !v.is_empty() {
+                path = v.to_string();
+            }
+        } else if k.eq_ignore_ascii_case("expires") {
+            match parse_cookie_expires(v) {
+                Some(true) => expired = true,
+                Some(false) => {
+                    crate::faked::faked!(
+                        "wininet",
+                        "InternetSetCookieW: persistent expires attribute stored in memory only (not persisted to disk)"
+                    );
+                }
+                None => {}
+            }
+        } else if k.eq_ignore_ascii_case("httponly") {
+            crate::kernel32::set_last_error(ERROR_INVALID_OPERATION);
+            return false;
+        } else if k.eq_ignore_ascii_case("secure") {
+            secure = true;
+        }
+    }
+
     let mut jar = cookies();
-    if let Some(entry) = jar.iter_mut().find(|(u, n, _)| *u == url_key && *n == name) {
-        entry.2 = data;
+    if expired {
+        jar.retain(|c| {
+            !(c.domain.eq_ignore_ascii_case(&domain)
+                && c.path.eq_ignore_ascii_case(&path)
+                && c.name == name)
+        });
+        return true;
+    }
+    if let Some(entry) = jar.iter_mut().find(|c| {
+        c.domain.eq_ignore_ascii_case(&domain)
+            && c.path.eq_ignore_ascii_case(&path)
+            && c.name == name
+    }) {
+        entry.value = value;
+        entry.secure = secure;
     } else {
-        jar.push((url_key, name, data));
+        jar.push(CookieEntry {
+            domain,
+            path,
+            name,
+            value,
+            secure,
+        });
     }
     true
 }
 
-/// InternetGetCookieW: retrieves cookies stored via `InternetSetCookieW`, or `ERROR_NO_MORE_ITEMS`.
+/// InternetGetCookieW: retrieves cookies matching the URL's host, path, and scheme, or
+/// `ERROR_NO_MORE_ITEMS`.
 // provenance: wine-informed dlls/wininet/cookie.c InternetGetCookieW
-// Wine: dlls/wininet/cookie.c InternetGetCookieW (!lpszUrl || !lpdwSize -> INVALID_PARAMETER;
-// no matching cookie -> ERROR_NO_MORE_ITEMS; too-small buffer -> ERROR_INSUFFICIENT_BUFFER)
+// Wine: dlls/wininet/cookie.c:723-775 InternetGetCookieW (!lpszUrl || !lpdwSize ->
+// INVALID_PARAMETER; invalid URL -> INVALID_PARAMETER / UNRECOGNIZED_SCHEME;
+// no matching cookie -> *lpdwSize=0, ERROR_NO_MORE_ITEMS; too-small buffer ->
+// ERROR_INSUFFICIENT_BUFFER)
 #[win32_derive::dllexport]
 pub fn InternetGetCookieW(
     ctx: &mut Context,
@@ -527,26 +740,40 @@ pub fn InternetGetCookieW(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let Some(url) = read_wstr_lossy(ctx, lpszUrl, 4096) else {
+    let Some(url) = read_wstr_lossy(ctx, lpszUrl, 8192) else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    let url_key = url.to_ascii_lowercase();
+    let (host, req_path, is_https) = match parse_cookie_url(&url) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            crate::kernel32::set_last_error(err);
+            return false;
+        }
+    };
     let joined: String = {
         let jar = cookies();
         let mut parts = Vec::new();
-        for (u, n, d) in jar.iter() {
-            if *u == url_key {
-                if n.is_empty() {
-                    parts.push(d.clone());
+        for c in jar.iter() {
+            if (!c.secure || is_https)
+                && host_matches_domain(&host, &c.domain)
+                && cookie_path_matches(&req_path, &c.path)
+            {
+                if c.value.is_empty() {
+                    parts.push(c.name.clone());
                 } else {
-                    parts.push(format!("{n}={d}"));
+                    parts.push(format!("{}={}", c.name, c.value));
                 }
             }
         }
         parts.join("; ")
     };
     if joined.is_empty() {
+        if read_user_u32(ctx, lpdwSize).is_none() {
+            crate::guest::bad_pointer("InternetGetCookieW", lpdwSize);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
         crate::kernel32::set_last_error(ERROR_NO_MORE_ITEMS);
         return false;
     }
