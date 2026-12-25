@@ -860,15 +860,17 @@ fn prove_setjmp_dataflow_and_near_misses() {
             a.jmp(eax)
         }),
     );
-    // at(4): `_chkstk`-like helper: adjusts esp and returns to [entry_esp] (does not store ret
-    //        address through a non-stack pointer). Must NOT be flagged as setjmp.
+    // at(4): `_chkstk`-like helper: dynamically adjusts esp and re-pushes the return address on
+    //        the new stack before returning (does not store ret address through a non-stack
+    //        pointer). Must NOT be flagged as setjmp.
     let r4 = install_leaf(
         &mut ctx,
         at(4),
         b(|a| {
             a.pop(ecx)?;
             a.sub(esp, eax)?;
-            a.jmp(ecx)
+            a.push(ecx)?;
+            a.ret()
         }),
     );
     // at(5): ordinary leaf function.
@@ -1055,27 +1057,10 @@ fn case6_setjmp_through_wrapper_and_modified_local_zero_interp() {
 /// 3. `leave_at` (`Op::DivError`) caught by the SAME function -> 1 entry, 0 interp.
 #[test]
 fn case6b_div_error_continue_and_owner_resume() {
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     let _serial = crate::tests_exec::serial();
-
-    static ACTIVE_DIV: AtomicUsize = AtomicUsize::new(0);
-    fn dispatch_div(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
-        let p = ACTIVE_DIV.load(Ordering::SeqCst);
-        if p == 0 {
-            return runtime::default_divide_error(ctx, ip, next, zero);
-        }
-        let f: runtime::DivideErrorHook = unsafe { std::mem::transmute(p) };
-        f(ctx, ip, next, zero)
-    }
-    struct ResetDiv;
-    impl Drop for ResetDiv {
-        fn drop(&mut self) {
-            ACTIVE_DIV.store(0, Ordering::SeqCst);
-        }
-    }
-    runtime::set_divide_error_hook(dispatch_div);
-    let _reset = ResetDiv;
 
     // 1. ContinueExecution every iteration of a loop (no unwind!).
     {
@@ -1103,12 +1088,11 @@ fn case6b_div_error_continue_and_owner_resume() {
         };
         init(&mut l.ctx, 2);
         (l.ctx.depth, l.ctx.unwinding) = (2, false);
-        ACTIVE_DIV.store(
-            fix_div as runtime::DivideErrorHook as usize,
-            Ordering::SeqCst,
-        );
         HITS.store(0, Ordering::Relaxed);
-        let pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+        let mut pc = 0;
+        with_div_mode(DivMode::Custom(fix_div), || {
+            pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+        });
         assert_eq!(pc, DONE);
         assert_eq!(l.ctx.depth, 2);
         assert_eq!(HITS.load(Ordering::Relaxed), 4);
@@ -1207,11 +1191,10 @@ fn case6b_div_error_continue_and_owner_resume() {
         // Entry ESP is STACK; `push ebp; mov ebp, esp` sets owner EBP = STACK - 4.
         OWNER_EBP.store(l.ctx.cpu.regs.esp.wrapping_sub(4), Ordering::Relaxed);
         l.ctx.memory.write::<u32>(RESULT, 0);
-        ACTIVE_DIV.store(
-            catch_outer as runtime::DivideErrorHook as usize,
-            Ordering::SeqCst,
-        );
-        let pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+        let mut pc = 0;
+        with_div_mode(DivMode::Custom(catch_outer), || {
+            pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+        });
         assert_eq!(pc, DONE, "outer loop must stay live in 1 entry");
         assert_eq!(l.ctx.depth, 2);
         assert_eq!(l.ctx.cpu.regs.eax, 3 * 0x77);
@@ -1277,11 +1260,10 @@ fn case6b_div_error_continue_and_owner_resume() {
         two_rounds_down(&mut l.ctx);
         SELF_EBP.store(l.ctx.cpu.regs.esp.wrapping_sub(4), Ordering::Relaxed);
         l.ctx.memory.write::<u32>(RESULT, 0);
-        ACTIVE_DIV.store(
-            catch_same_fn as runtime::DivideErrorHook as usize,
-            Ordering::SeqCst,
-        );
-        let pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+        let mut pc = 0;
+        with_div_mode(DivMode::Custom(catch_same_fn), || {
+            pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+        });
         assert_eq!(
             pc, DONE,
             "same-fn DivError must resume own tm_ without unwind"
@@ -1624,4 +1606,109 @@ fn case4b5_stepped_instruction_resumes_own_mid_without_unwind() {
     // Must finish in 1 entry (0 unwinds to trampoline across all 4 stepped iterations)!
     assert_eq!(run(&mut l, none), 1);
     assert_eq!(l.ctx.cpu.regs.eax, 28);
+}
+
+/// Code-Size Step 7B:
+/// 1. When native `plan.kept` holds only a function's start (`resumes_at_returns == false`),
+///    `@tm_X` is completely omitted for ordinary callers!
+/// 2. `prove_stack_switch` detects hand-written stack switchers (`mov esp, [WAITS]; ret`) while
+///    NOT flagging normal functions or EBP-frame dynamic-alloca functions.
+#[test]
+fn step7b_native_omits_tm_and_detects_stack_switch() {
+    use crate::tests_tcexec_fns::install_leaf;
+    use runtime::{CPU, Memory};
+    use std::collections::BTreeSet;
+
+    let _serial = crate::tests_exec::serial();
+    assert!(!crate::calls::X86_64.resumes_at_returns);
+    assert!(!crate::calls::ARM64.resumes_at_returns);
+    assert!(crate::calls::X86_64_CHECKED.resumes_at_returns);
+
+    let caller = b(|a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.call(at(1) as u64)?;
+        a.add(eax, 1)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    let callee = b(|a| {
+        a.add(eax, 2)?;
+        a.ret()
+    });
+    // EBP-frame dynamic alloca: restores ESP from EBP before ret -> NOT a stack switch.
+    let alloca_fn = b(|a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, ecx)?;
+        a.mov(eax, 5)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    // Coroutine stack switcher: loads ESP from memory -> IS a stack switch.
+    let switcher = b(|a| {
+        a.mov(ecx, esp)?;
+        a.mov(esp, dword_ptr(DATA + 0x40))?;
+        a.mov(dword_ptr(DATA + 0x40), ecx)?;
+        a.ret()
+    });
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), callee),
+        install_leaf(&mut ctx, at(2), alloca_fn),
+        install_leaf(&mut ctx, at(3), switcher),
+    ];
+
+    let sw = crate::llvm::prove_stack_switch(&regions);
+    assert!(
+        sw.contains(&at(3)),
+        "stack switcher must be detected: {sw:x?}"
+    );
+    assert!(
+        !sw.contains(&at(0)),
+        "normal caller must not be flagged: {sw:x?}"
+    );
+    assert!(!sw.contains(&at(1)), "leaf must not be flagged: {sw:x?}");
+    assert!(
+        !sw.contains(&at(2)),
+        "EBP-frame dynamic alloca must not be flagged: {sw:x?}"
+    );
+
+    // Emit native x86-64 with kept = start-only (as native `resumes_at_returns == false` gives).
+    let Some(mut l) = crate::tests_tcexec_body::link_regions(
+        "step7b_no_tm",
+        ctx,
+        &regions[..2],
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.kept = Some(HashMap::from([
+                (at(0), BTreeSet::from([at(0)])),
+                (at(1), BTreeSet::from([at(1)])),
+            ]));
+        },
+    ) else {
+        return;
+    };
+    assert!(
+        !l.text[0].contains("@tm_1000("),
+        "native start-only caller must omit @tm_1000 completely:\n{}",
+        l.text[0]
+    );
+    assert!(
+        !l.text[1].contains("@tm_1200("),
+        "native start-only leaf must omit @tm_1200 completely:\n{}",
+        l.text[1]
+    );
+    l.run(DONE, none);
 }

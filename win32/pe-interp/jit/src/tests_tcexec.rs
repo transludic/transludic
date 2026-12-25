@@ -576,6 +576,8 @@ pub(crate) enum DivMode {
     /// The handler makes `with_rebind`'s functions the program's, then goes on after the
     /// instruction, the registers as they were.
     Rebind,
+    /// A test-supplied divide-error hook for this thread.
+    Custom(runtime::DivideErrorHook),
 }
 
 /// The functions of a program (Context::funcs).
@@ -626,6 +628,7 @@ fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
             ctx.funcs = REBIND.get();
             Some(next)
         }
+        DivMode::Custom(f) => f(ctx, ip, next, zero),
     }
 }
 

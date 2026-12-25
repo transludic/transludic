@@ -44,6 +44,9 @@ pub struct Indirect<'a> {
     /// Function -> the pcs it can be entered at from outside (tc codegen/kept.rs); without
     /// this list, or without the function in it, at each of its blocks.
     pub kept: Option<HashMap<u32, BTreeSet<u32>>>,
+    /// Optional separate kept-entry map for depth-checked targets (wasm32 and portable `.ll`:
+    /// outermost loop headers + recursive-function returns). Falls back to `kept` when `None`.
+    pub kept_wasm: Option<HashMap<u32, BTreeSet<u32>>>,
     /// The functions that leave the flags word in the CPU state at an ordinary return (tc
     /// codegen/callflags.rs); None: every one does.
     pub(super) returns_flags: Option<BTreeSet<u32>>,
@@ -202,6 +205,16 @@ impl<'a> Indirect<'a> {
     /// The kept entries of `r`, or None when it keeps them all.
     pub(super) fn entries_of(&self, r: &Region) -> Option<BTreeSet<u32>> {
         self.kept.as_ref()?.get(&r.pc).cloned()
+    }
+
+    /// The kept entries of `r` for depth-checked targets (wasm32 / portable `.ll`), falling back
+    /// to `kept` when `kept_wasm` is unset.
+    pub(super) fn entries_of_wasm(&self, r: &Region) -> Option<BTreeSet<u32>> {
+        self.kept_wasm
+            .as_ref()
+            .or(self.kept.as_ref())?
+            .get(&r.pc)
+            .cloned()
     }
 
     /// Only `marks` store the flags they return with: nothing reads any other's.

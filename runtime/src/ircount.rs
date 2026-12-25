@@ -143,7 +143,11 @@ mod tests {
             classes,
             ["inline", "helper", "step", "rust", "heap", "guard"]
         );
-        assert!(sites.iter().all(|n| ["site", "entry"].contains(n)));
+        assert!(
+            sites
+                .iter()
+                .all(|n| ["site", "entry", "dropped"].contains(n))
+        );
         assert!(r.lines().take(6).all(|l| {
             l.split(' ')
                 .nth(1)

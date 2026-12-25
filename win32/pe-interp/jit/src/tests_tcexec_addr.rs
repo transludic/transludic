@@ -1286,9 +1286,11 @@ fn body_push_return_shares_flat_esp_base() {
         a.ret()
     })
     .1;
-    let callee = case("sum two args", |a| {
+    let callee = case("sum two args and ret addr", |a| {
         a.mov(eax, dword_ptr(esp + 4))?;
         a.add(eax, dword_ptr(esp + 8))?;
+        // Read `[esp]` so Step 6 keeps the caller's `push_return` store at `[esp - 12]`.
+        a.add(eax, dword_ptr(esp))?;
         a.ret()
     })
     .1;

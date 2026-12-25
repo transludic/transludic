@@ -32,6 +32,8 @@ pub(crate) enum Why {
     Rewritten,
     /// A jump or call to code the translation doesn't have.
     Untranslated,
+    /// A translated block whose compiled entry was dropped (kept.rs) was unexpectedly dispatched.
+    Dropped,
 }
 
 /// How often a site left for the interpreter, and the instructions interpreted then.
@@ -106,6 +108,7 @@ pub(crate) fn report() -> String {
             let name = match why {
                 Why::Rewritten => "site",
                 Why::Untranslated => "entry",
+                Why::Dropped => "dropped",
             };
             let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
             format!("{name} {pc:#x} {} {}\n", n(&s.exits), n(&s.steps))

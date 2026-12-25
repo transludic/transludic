@@ -955,6 +955,9 @@ pub struct CodeGen<'a> {
     cw_keeps: std::collections::HashSet<u32>,
     /// Which blocks stay enterable by address (kept.rs): set before any function is generated.
     kept: Option<kept::Kept>,
+    /// Depth-checked / Wasm32 kept entries (outermost loop headers + recursive returns), used for
+    /// `.ll-wasm32`, portable `.ll`, and `#[cfg(not(target_arch = "x86_64"))] const FUNCS`.
+    wasm_kept: Option<kept::Kept>,
     /// The IR functions that store the flags they return with (callflags.rs); None: all.
     returns_flags: Option<callflags::Marks>,
     /// IR in a Windows image: the functions a direct call hands flags (func::flag_modes'
@@ -1075,6 +1078,7 @@ impl<'a> CodeGen<'a> {
             reg_writes: Default::default(),
             cw_keeps: Default::default(),
             kept: None,
+            wasm_kept: None,
             returns_flags: None,
             ir_call_flags: None,
             call_guards: if functions {
@@ -2067,6 +2071,28 @@ regs.esp = {stack_pointer:#x};
                     marks.read.len(),
                     start.elapsed().as_millis()
                 );
+                if let Some(kept) = &mut self.kept {
+                    let switch = crate::llvm::prove_stack_switch(ir.regions.iter());
+                    let added_sj =
+                        kept.add_return_sites(&part, blocks, &marks.setjmp, kept::SETJMP);
+                    let added_sw = kept.add_return_sites(&part, blocks, &switch, kept::RETURN);
+                    if added_sj + added_sw > 0 {
+                        log::info!(
+                            "kept entries: +{added_sj} setjmp return sites, +{added_sw} stack-switch return sites"
+                        );
+                        kept.log();
+                        if let Err(e) = kept.write(outdir, &part) {
+                            log::warn!("kept.map: {e}");
+                        }
+                    }
+                    self.wasm_kept = Some(
+                        if !self.module.segment_addressed() && self.module.bitness() != 64 {
+                            kept.for_wasm(&part, blocks)
+                        } else {
+                            kept.clone()
+                        },
+                    );
+                }
                 self.returns_flags = Some(marks);
             }
             if let Module::Windows(m) = self.module
@@ -2174,7 +2200,7 @@ regs.esp = {stack_pointer:#x};
         let mut dropped = 0;
         let mut rows = Vec::with_capacity(part.owner.len());
         for (addr, owner) in &part.owner {
-            let f = if lowered.contains(owner) && !self.is_entry(*addr) {
+            let f = if lowered.contains(owner) && !self.is_portable_entry(*addr) {
                 dropped += 1;
                 "runtime::interp_api::dropped".to_string()
             } else {
@@ -2276,9 +2302,11 @@ regs.esp = {stack_pointer:#x};
         if self.module.segment_addressed() || self.module.bitness() == 64 {
             return kept::Kept::every(part);
         }
-        // Return addresses on native targets too: a call that came back through the
-        // trampoline has unwound every frame above, and each is entered at one.
-        let returns = true;
+        // Native unchecked rows keep live outer frames across all 5 unwind paths (Step 7A), so
+        // ordinary return addresses are dropped from K (`X86_64.resumes_at_returns == false`);
+        // setjmp, stack-switch, taken/SEH/C++, whole, step, and Wasm outermost loop-header /
+        // recursive entries are kept explicitly.
+        let returns = crate::calls::X86_64.resumes_at_returns;
         let steps = self.ir_steps.filter(|_| Steps::apply_to(self.module));
         let leaves = |ins: &[crate::Instr], k: usize| {
             let prev = k.checked_sub(1).map(|p| &ins[p].iced);
@@ -2302,9 +2330,18 @@ regs.esp = {stack_pointer:#x};
         )
     }
 
-    /// Whether the function dispatch has for block `pc` can be entered there.
+    /// Whether the function dispatch has for block `pc` can be entered there on native x86-64.
     fn is_entry(&self, pc: u32) -> bool {
         self.kept.as_ref().is_none_or(|k| k.keeps(pc))
+    }
+
+    /// Whether block `pc` can be entered on portable / Wasm32 targets (outermost loop headers and
+    /// recursive-function return entries in addition to native entries).
+    fn is_portable_entry(&self, pc: u32) -> bool {
+        self.wasm_kept
+            .as_ref()
+            .or(self.kept.as_ref())
+            .is_none_or(|k| k.keeps(pc))
     }
 
     /// tc --layout: `pub mod exports`, the entry points other modules' crates call directly

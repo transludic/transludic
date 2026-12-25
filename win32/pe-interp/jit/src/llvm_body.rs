@@ -1353,27 +1353,22 @@ impl Lx<'_> {
             );
         }
         self.label(cold);
-        let mut word = match back {
+        let word = match back {
             Back::Body(tag) => {
                 self.body += &row.word(tag);
                 format!("%{tag}w64")
             }
             Back::Zero(w) | Back::Runtime(w) => w.clone(),
         };
-        if call_plan.check_esp.is_some() && !matches!(back, Back::Runtime(_)) {
-            let et = self.fresh("cespw");
-            let _ = writeln!(
-                self.body,
-                "  %{et}z = icmp eq i64 {word}, 0\n  %{et} = select i1 %{et}z, i64 {}, i64 {word}",
-                (u64::from(EXIT_JUMP) << 32) | u64::from(next)
-            );
-            word = format!("%{et}");
-        }
         let tag = self.fresh("po");
         self.carry_rest(carried, &tag);
         let pc = self.r.pc;
         let is_owner = self.facts.is_some_and(|f| f.owner(pc));
-        if self.vmask == 0 && !is_owner && (call_plan.cold_spill.0 | call_plan.cold_spill.1) != 0 {
+        if self.vmask == 0
+            && !is_owner
+            && call_plan.check_esp.is_none()
+            && (call_plan.cold_spill.0 | call_plan.cold_spill.1) != 0
+        {
             const { assert!(EXIT_RET | EXIT_JUMP == EXIT_JUMP && EXIT_UNWIND & EXIT_JUMP != 0) };
             let _ = writeln!(
                 self.body,
@@ -1385,6 +1380,25 @@ impl Lx<'_> {
             return;
         }
         self.materialize_slots(call_plan.cold_spill, &format!("{tag}fs"));
+        // If the callee returned normally to `next` (`here` is true) and only the promoted-frame
+        // ESP check failed, hand off directly to this function's own unpromoted middle body at
+        // `next` instead of unwinding to the trampoline (keeps outer frames live and avoids
+        // requiring `next` in the dispatch map K).
+        if call_plan.check_esp.is_some() {
+            let (mid_go, mid_pass) = (self.fresh("cesp_mid"), self.fresh("cesp_pass"));
+            let _ = writeln!(
+                self.body,
+                "  br i1 {here}, label %{mid_go}, label %{mid_pass}, !prof !19"
+            );
+            self.label(mid_go);
+            let name = if self.frame.has_promoted() || self.internal_mid {
+                mid_symbol(pc)
+            } else {
+                other_entries(row, pc)
+            };
+            self.resume_in_self(regs, &(next as i32).to_string(), &name);
+            self.label(mid_pass);
+        }
         if is_owner {
             self.check_owner_resume(regs, &word);
         }
@@ -3736,7 +3750,8 @@ pub fn prove_setjmp<'a>(
             }
         }
         fn stacky(self) -> bool {
-            matches!(self, Av::Entry(r, _) if r as usize == ESP) || matches!(self, Av::Stack)
+            matches!(self, Av::Entry(r, _) if r as usize == ESP || r as usize == 7)
+                || matches!(self, Av::Stack)
         }
     }
     #[derive(Clone, PartialEq, Eq)]
@@ -3812,7 +3827,7 @@ pub fn prove_setjmp<'a>(
                                 Av::Entry(reg, d.wrapping_add(c as i32))
                             }
                             (Av::Const(x), Av::Const(y)) => Av::Const(x.wrapping_add(y)),
-                            (Av::Stack, Av::Const(_)) | (Av::Const(_), Av::Stack) => Av::Stack,
+                            (x, y) if x.stacky() || y.stacky() => Av::Stack,
                             _ => Av::Other,
                         };
                         let t = (ta && matches!(vb, Av::Const(0)))
@@ -3827,7 +3842,7 @@ pub fn prove_setjmp<'a>(
                                 Av::Entry(reg, d.wrapping_sub(c as i32))
                             }
                             (Av::Const(x), Av::Const(y)) => Av::Const(x.wrapping_sub(y)),
-                            (Av::Stack, Av::Const(_)) => Av::Stack,
+                            (x, _) if x.stacky() => Av::Stack,
                             _ => Av::Other,
                         };
                         (v, ta && matches!(vb, Av::Const(0)))
@@ -3843,13 +3858,7 @@ pub fn prove_setjmp<'a>(
                         let (va, vb) = (vals[*a as usize], vals[*b as usize]);
                         let (ta, tb) = (tv[*a as usize], tv[*b as usize]);
                         let v = match (va, vb) {
-                            (Av::Entry(reg, _), Av::Const(_))
-                            | (Av::Const(_), Av::Entry(reg, _))
-                                if reg as usize == ESP =>
-                            {
-                                Av::Stack
-                            }
-                            (Av::Stack, Av::Const(_)) | (Av::Const(_), Av::Stack) => Av::Stack,
+                            (x, y) if x.stacky() || y.stacky() => Av::Stack,
                             _ => Av::Other,
                         };
                         let t = (ta && matches!(vb, Av::Const(u32::MAX)))
@@ -3948,6 +3957,105 @@ pub fn prove_setjmp<'a>(
         }
     }
     found
+}
+
+/// Detect lowered functions that may switch guest stacks before returning (e.g. hand-written
+/// coroutines/fibers executing `mov esp, [waits]; ret` or `xchg esp, reg; ret`).
+///
+/// A function is flagged when it has an `EXIT_RET` whose final `ESP` is neither derived from
+/// `entry_esp` nor from `entry_ebp` (ignoring normal dynamic `alloca` frames that restore `ESP`
+/// from `EBP` before `ret`). Return addresses of calls to these functions stay enterable in `K`.
+pub fn prove_stack_switch<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+) -> std::collections::BTreeSet<u32> {
+    let mut switched = BTreeSet::new();
+    for r in regions {
+        if r.split || r.blocks.is_empty() {
+            continue;
+        }
+        let n = r.blocks.len();
+        // Abstract value: true = derived from entry ESP or entry EBP (stacky), false = foreign.
+        let mut states: Vec<Option<[bool; 8]>> = vec![None; n];
+        let mut entry = [false; 8];
+        entry[ESP] = true;
+        entry[7] = true; // EBP
+        states[0] = Some(entry);
+        let mut todo = vec![0usize];
+        let mut is_switch = false;
+        while let Some(bi) = todo.pop() {
+            let Some(st) = states[bi] else { continue };
+            let ops = &r.blocks[bi].ops;
+            let mut stacky = vec![false; ops.len()];
+            for (vi, op) in ops.iter().enumerate() {
+                let s = match op {
+                    Op::Param(k) if (*k as usize) < 8 => st[*k as usize],
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::And, a, b) => {
+                        stacky[*a as usize] || stacky[*b as usize]
+                    }
+                    Op::Select(_, a, b) => stacky[*a as usize] && stacky[*b as usize],
+                    Op::Call(c) => {
+                        if let Some(to) = c.cont {
+                            let mut next = [false; 8];
+                            next[ESP] = stacky[c.exit.state[ESP] as usize];
+                            next[7] = stacky[c.exit.state[7] as usize];
+                            let to = to as usize;
+                            match &mut states[to] {
+                                None => {
+                                    states[to] = Some(next);
+                                    todo.push(to);
+                                }
+                                Some(old) => {
+                                    let joined = std::array::from_fn(|k| old[k] && next[k]);
+                                    if joined != *old {
+                                        *old = joined;
+                                        todo.push(to);
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    }
+                    Op::Br(t) | Op::BrIf(_, t) => {
+                        match t {
+                            Target::Block(e) => {
+                                let next = std::array::from_fn(|k| stacky[e.args[k] as usize]);
+                                let to = e.to as usize;
+                                match &mut states[to] {
+                                    None => {
+                                        states[to] = Some(next);
+                                        todo.push(to);
+                                    }
+                                    Some(old) => {
+                                        let joined = std::array::from_fn(|k| old[k] && next[k]);
+                                        if joined != *old {
+                                            *old = joined;
+                                            todo.push(to);
+                                        }
+                                    }
+                                }
+                            }
+                            Target::Out(x) if x.kind == EXIT_RET => {
+                                if !stacky[x.state[ESP] as usize] {
+                                    is_switch = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        false
+                    }
+                    _ => false,
+                };
+                stacky[vi] = s;
+            }
+            if is_switch {
+                break;
+            }
+        }
+        if is_switch {
+            switched.insert(r.pc);
+        }
+    }
+    switched
 }
 
 /// Compute the inter-procedural call / tail-jump / predicted-call cycle cut set over `regions`:

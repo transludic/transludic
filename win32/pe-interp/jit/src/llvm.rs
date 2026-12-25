@@ -26,7 +26,7 @@ use crate::ir::*;
 mod indirect;
 pub use body::{
     BodyFacts, compute_cycle_cuts, prove_closed_callees, prove_normal_returns, prove_setjmp,
-    prove_unread_ret_addr,
+    prove_stack_switch, prove_unread_ret_addr,
 };
 pub use indirect::{Callbacks, Indirect};
 
@@ -5000,7 +5000,12 @@ fn emit_linked(
     regions: &[&Region],
     links: Links<'_>,
 ) -> String {
-    let mut enter = plan.entries_of(r);
+    let use_wasm_kept = links.row.map_or(true, |row| row.depth_checked);
+    let mut enter = if use_wasm_kept {
+        plan.entries_of_wasm(r)
+    } else {
+        plan.entries_of(r)
+    };
     let ll = loop {
         let narrow = enter.as_ref().map(|enter| entries::Narrow {
             pc: r.pc,
