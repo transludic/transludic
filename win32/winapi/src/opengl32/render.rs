@@ -42,17 +42,27 @@ pub struct Draw {
     /// density), column 2 the fog colour; column 3 is the texture environment color
     /// (GL_TEXTURE_ENV_COLOR). A mat4, so the page (remote.rs) needs no new call.
     pub fog: [f32; 16],
+    /// Modelview matrix for eye-space user clip planes (GL 1.1 spec 2.11).
+    pub mv: [f32; 16],
+    /// Enabled user clip plane bitmask (bits 0..5 for GL_CLIP_PLANE0..5).
+    pub clip_mask: i32,
+    /// User clip planes 0..3 (columns 0..3) and 4..5 (columns 0..1) in eye coordinates, packed
+    /// as mat4s so the WebGL2 remote bridge needs no new uniform call.
+    pub clip0: [f32; 16],
+    pub clip1: [f32; 16],
 }
 
 const VERTEX: &str = "#version 300 es
 uniform mat4 u_mvp;
 uniform mat4 u_fog;
+uniform mat4 u_mv;
 in vec4 a_pos;
 in vec2 a_uv;
 in vec4 a_color;
 out vec2 v_uv;
 out vec4 v_color;
 out float v_fogc;
+out vec4 v_eye;
 void main() {
     gl_Position = u_mvp * a_pos;
     v_uv = a_uv;
@@ -61,6 +71,7 @@ void main() {
     // (Mesa: ffvertex_prog.c build_fog, EYE_PLANE_ABSOLUTE): abs per vertex over-fogs a
     // primitive that straddles the eye plane (piglit gl-1.0-fog-linear-floor, Mesa #15407).
     v_fogc = dot(u_fog[0], a_pos);
+    v_eye = u_mv * a_pos;
 }";
 
 const FRAGMENT: &str = "#version 300 es
@@ -71,11 +82,23 @@ uniform int u_textured;
 uniform int u_alpha_func;
 uniform float u_alpha_ref;
 uniform mat4 u_fog;
+uniform int u_clip_mask;
+uniform mat4 u_clip0;
+uniform mat4 u_clip1;
 in vec2 v_uv;
 in vec4 v_color;
 in float v_fogc;
+in vec4 v_eye;
 out vec4 o_color;
 void main() {
+    if (u_clip_mask != 0) {
+        if ((u_clip_mask & 1) != 0 && dot(v_eye, u_clip0[0]) < 0.0) discard;
+        if ((u_clip_mask & 2) != 0 && dot(v_eye, u_clip0[1]) < 0.0) discard;
+        if ((u_clip_mask & 4) != 0 && dot(v_eye, u_clip0[2]) < 0.0) discard;
+        if ((u_clip_mask & 8) != 0 && dot(v_eye, u_clip0[3]) < 0.0) discard;
+        if ((u_clip_mask & 16) != 0 && dot(v_eye, u_clip1[0]) < 0.0) discard;
+        if ((u_clip_mask & 32) != 0 && dot(v_eye, u_clip1[1]) < 0.0) discard;
+    }
     vec4 c = v_color;
     if (u_textured != 0) {
         // GL 1.1 spec 3.8.5, table 3.11 (GL_ADD: GL 1.3 table 3.23). GLES samples the
@@ -131,6 +154,10 @@ pub struct Renderer {
     u_alpha_func: Option<UniformLocation>,
     u_alpha_ref: Option<UniformLocation>,
     u_fog: Option<UniformLocation>,
+    u_mv: Option<UniformLocation>,
+    u_clip_mask: Option<UniformLocation>,
+    u_clip0: Option<UniformLocation>,
+    u_clip1: Option<UniformLocation>,
     /// Guest texture name -> GL texture, and the highest mip level uploaded.
     textures: Textures,
     /// The program's size: its window's, which its viewports and scissor boxes are in.
@@ -340,6 +367,10 @@ impl Renderer {
                 u_alpha_func: gl.get_uniform_location(program, "u_alpha_func"),
                 u_alpha_ref: gl.get_uniform_location(program, "u_alpha_ref"),
                 u_fog: gl.get_uniform_location(program, "u_fog"),
+                u_mv: gl.get_uniform_location(program, "u_mv"),
+                u_clip_mask: gl.get_uniform_location(program, "u_clip_mask"),
+                u_clip0: gl.get_uniform_location(program, "u_clip0"),
+                u_clip1: gl.get_uniform_location(program, "u_clip1"),
                 gl,
                 textures: HashMap::new(),
                 width,
@@ -399,6 +430,20 @@ impl Renderer {
             if last.is_none_or(|l| l.fog != d.fog) {
                 gl.uniform_matrix_4_f32_slice(self.u_fog.as_ref(), false, &d.fog);
             }
+            if last.is_none_or(|l| l.clip_mask != d.clip_mask) {
+                gl.uniform_1_i32(self.u_clip_mask.as_ref(), d.clip_mask);
+            }
+            if d.clip_mask != 0 {
+                if last.is_none_or(|l| l.mv != d.mv || l.clip_mask == 0) {
+                    gl.uniform_matrix_4_f32_slice(self.u_mv.as_ref(), false, &d.mv);
+                }
+                if last.is_none_or(|l| l.clip0 != d.clip0 || l.clip_mask == 0) {
+                    gl.uniform_matrix_4_f32_slice(self.u_clip0.as_ref(), false, &d.clip0);
+                }
+                if last.is_none_or(|l| l.clip1 != d.clip1 || l.clip_mask == 0) {
+                    gl.uniform_matrix_4_f32_slice(self.u_clip1.as_ref(), false, &d.clip1);
+                }
+            }
             self.last = Some(Draw {
                 mvp: d.mvp,
                 texture: d.texture,
@@ -406,6 +451,10 @@ impl Renderer {
                 alpha_func: d.alpha_func,
                 alpha_ref: d.alpha_ref,
                 fog: d.fog,
+                mv: d.mv,
+                clip_mask: d.clip_mask,
+                clip0: d.clip0,
+                clip1: d.clip1,
             });
             let bytes = std::slice::from_raw_parts(
                 vertices.as_ptr() as *const u8,
@@ -512,6 +561,10 @@ impl Renderer {
             alpha_func: alpha.0,
             alpha_ref: alpha.1,
             fog: [0.; 16],
+            mv: mvp,
+            clip_mask: 0,
+            clip0: [0.; 16],
+            clip1: [0.; 16],
         };
         self.draw_with(&d, Some(tex), &quad);
         self.last = None;

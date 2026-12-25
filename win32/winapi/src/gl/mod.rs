@@ -23,6 +23,7 @@ pub mod arb;
 pub mod exports;
 pub mod ffp;
 pub mod state;
+mod zs;
 
 use crate::d3d9::format::{self, Convert};
 use crate::d3d9::shader::Stage;
@@ -192,6 +193,12 @@ impl Texture {
         }
     }
 
+    fn new_target(target: u32) -> Texture {
+        let mut t = Texture::new();
+        t.target = target;
+        t
+    }
+
     /// Levels sampled: the defined ones from 0 (all faces for a cube map).
     fn complete_levels(&self) -> u32 {
         let faces = if self.target == e::TEXTURE_CUBE_MAP {
@@ -277,6 +284,8 @@ pub struct Front {
     depth: (H, H),
     present: (H, H),
     textures: HashMap<u32, Texture>,
+    /// Default texture object 0 per target slot (0: 2D, 1: cube map, 2: 3D; GL 1.1 spec 3.8.12).
+    default_textures: [Texture; 3],
     buffers: HashMap<u32, Buffer>,
     programs: HashMap<u32, Prog>,
     next_name: u32,
@@ -293,6 +302,13 @@ pub struct Front {
     pipelines: HashMap<PipeKey, H>,
     samplers: HashMap<[u32; 8], H>,
     dummies: [(H, H); DUMMY_DIMS],
+    /// Scratch 2D texture for glDrawPixels: (w, h, texture, view).
+    pixels_tex: Option<(u32, u32, H, H)>,
+    /// Depth/stencil readback and masked clear resources (zs.rs).
+    zs: Option<zs::ZsResources>,
+    /// Pre-pass recursion guards for flat shading and eye-space clip-plane expansion.
+    skip_flat: bool,
+    skip_clip: bool,
     bc: bool,
     /// The last blend constant and its number (draw.rs's blend key).
     blend_sent: ([u32; 4], u32),
@@ -414,7 +430,11 @@ impl Front {
         };
         [
             target("rgba8unorm", rt, "gl back buffer"),
-            target("depth24plus-stencil8", TEX_USAGE_RENDER, "gl depth stencil"),
+            target(
+                "depth24plus-stencil8",
+                TEX_USAGE_RENDER | TEX_USAGE_BINDING,
+                "gl depth stencil",
+            ),
             target("rgba8unorm", rt, "gl present"),
         ]
     }
@@ -469,6 +489,7 @@ impl Front {
             depth,
             present,
             textures: HashMap::new(),
+            default_textures: Self::make_default_textures(),
             buffers: HashMap::new(),
             programs: HashMap::new(),
             next_name: 1,
@@ -479,6 +500,10 @@ impl Front {
             pipelines: HashMap::new(),
             samplers: HashMap::new(),
             dummies,
+            pixels_tex: None,
+            zs: None,
+            skip_flat: false,
+            skip_clip: false,
             bc,
             blend_sent: ([0; 4], 0),
             error: 0,
@@ -538,19 +563,50 @@ impl Front {
         }
     }
 
+    fn make_default_textures() -> [Texture; 3] {
+        [
+            Texture::new_target(e::TEXTURE_2D),
+            Texture::new_target(e::TEXTURE_CUBE_MAP),
+            Texture::new_target(e::TEXTURE_3D),
+        ]
+    }
+
     // ---- Textures.
 
-    /// The texture bound to the active unit for `target` (a cube face counts as the cube map).
-    fn bound_name(&self, target: u32) -> (u32, usize) {
+    /// The target slot, bound texture name, and cube face on the active unit.
+    fn bound_target(&self, target: u32) -> (usize, u32, usize) {
         let (slot, face) = match target {
             e::TEXTURE_CUBE_MAP => (1, 0),
             t if (e::CUBE_POSITIVE_X..e::CUBE_POSITIVE_X + 6).contains(&t) => {
-                (1, (t - e::CUBE_POSITIVE_X) as usize)
+                (1, t.saturating_sub(e::CUBE_POSITIVE_X) as usize)
             }
             e::TEXTURE_3D => (2, 0),
             _ => (0, 0),
         };
-        (self.st.units[self.st.active].bound[slot], face)
+        let name = self
+            .st
+            .units
+            .get(self.st.active)
+            .and_then(|u| u.bound.get(slot))
+            .copied()
+            .unwrap_or(0);
+        (slot, name, face)
+    }
+
+    pub(crate) fn texture(&self, slot: usize, name: u32) -> Option<&Texture> {
+        if name == 0 {
+            self.default_textures.get(slot)
+        } else {
+            self.textures.get(&name)
+        }
+    }
+
+    pub(crate) fn texture_mut(&mut self, slot: usize, name: u32) -> Option<&mut Texture> {
+        if name == 0 {
+            self.default_textures.get_mut(slot)
+        } else {
+            self.textures.get_mut(&name)
+        }
     }
 
     pub fn bind_texture(&mut self, target: u32, name: u32) {
@@ -574,6 +630,10 @@ impl Front {
     }
 
     pub fn delete_texture(&mut self, name: u32) {
+        // GL 1.1 spec 3.8.12: glDeleteTextures silently ignores 0.
+        if name == 0 {
+            return;
+        }
         if let Some(t) = self.textures.remove(&name)
             && let Some((tex, view)) = t.gpu
         {
@@ -600,23 +660,28 @@ impl Front {
         }
     }
 
-    /// Make (or remake) the GPU texture for `name` at its current size, format and levels.
-    fn realize(&mut self, name: u32) {
-        let Some(t) = self.textures.get(&name) else {
+    /// Make (or remake) the GPU texture for `(slot, name)` at its current size, format and levels.
+    fn realize(&mut self, slot: usize, name: u32) {
+        let Some(old_gpu) = self.texture(slot, name).map(|t| t.gpu) else {
             return;
         };
-        if let Some((tex, view)) = t.gpu {
+        if let Some((tex, view)) = old_gpu {
             self.forget_view(view);
             self.core.emit(Op::Destroy, &[view]);
             self.core.emit(Op::Destroy, &[tex]);
         }
-        let t = self.textures.get_mut(&name).unwrap();
-        let cube = t.target == e::TEXTURE_CUBE_MAP;
-        let is3d = t.target == e::TEXTURE_3D;
+        let Some((target, w, h, d, levels, storage_name)) = self
+            .texture(slot, name)
+            .map(|t| (t.target, t.w, t.h, t.d, t.levels, t.storage.name()))
+        else {
+            return;
+        };
+        let cube = target == e::TEXTURE_CUBE_MAP;
+        let is3d = target == e::TEXTURE_3D;
         let (layers, dim, vdim) = if cube {
             (6, "2d", "cube")
         } else if is3d {
-            (t.d, "3d", "3d")
+            (d, "3d", "3d")
         } else {
             (1, "2d", "2d")
         };
@@ -624,23 +689,20 @@ impl Front {
         let tex = self.core.rec.create(
             K::Texture,
             &format!(
-                r#"{{"w":{},"h":{},"d":{layers},"levels":{},"format":"{}","dim":"{dim}","usage":{usage},"label":"gl tex {name}"}}"#,
-                t.w,
-                t.h,
-                t.levels,
-                t.storage.name()
+                r#"{{"w":{w},"h":{h},"d":{layers},"levels":{levels},"format":"{storage_name}","dim":"{dim}","usage":{usage},"label":"gl tex {name}"}}"#
             ),
         );
         let view = self.core.rec.create(
             K::View,
             &format!(
-                r#"{{"tex":{tex},"dim":"{vdim}","mip":0,"mips":{},"layer":0,"layers":{}}}"#,
-                t.levels,
+                r#"{{"tex":{tex},"dim":"{vdim}","mip":0,"mips":{levels},"layer":0,"layers":{}}}"#,
                 if is3d { 1 } else { layers }
             ),
         );
-        t.gpu = Some((tex, view));
-        t.defined = [0; 6];
+        if let Some(t) = self.texture_mut(slot, name) {
+            t.gpu = Some((tex, view));
+            t.defined = [0; 6];
+        }
     }
 
     /// glTexImage2D/3D and glCompressedTexImage2D: define level `level` (of a cube face) with
@@ -657,11 +719,15 @@ impl Front {
         d: u32,
         data: Option<&[u8]>,
     ) {
-        let (name, face) = self.bound_name(target);
-        if name == 0 {
-            return;
-        }
-        let t = self.textures.entry(name).or_insert_with(Texture::new);
+        let (slot, name, face) = self.bound_target(target);
+        let t = if name == 0 {
+            let Some(t) = self.default_textures.get_mut(slot) else {
+                return;
+            };
+            t
+        } else {
+            self.textures.entry(name).or_insert_with(Texture::new)
+        };
         if t.target == 0 {
             t.target = match target {
                 e::TEXTURE_3D => e::TEXTURE_3D,
@@ -699,18 +765,29 @@ impl Front {
             } else {
                 full
             };
-            self.realize(name);
+            self.realize(slot, name);
         }
-        let t = self.textures.get_mut(&name).unwrap();
+        let Some(t) = self.texture_mut(slot, name) else {
+            return;
+        };
         t.base = base;
         if level >= t.levels {
             return;
         }
-        t.defined[face] |= 1 << level;
+        if let Some(def) = t.defined.get_mut(face) {
+            *def |= 1 << level;
+        }
         let Some(data) = data else {
             return;
         };
-        let (tex, _) = t.gpu.unwrap();
+        let Some((tex, _)) = t.gpu else {
+            return;
+        };
+        let layer = if t.target == e::TEXTURE_CUBE_MAP {
+            face as u32
+        } else {
+            0
+        };
         let (bpr, rows) = match storage {
             Storage::Rgba8 => (w * 4, h),
             Storage::Bc(k) => (w.div_ceil(4) * if k == 1 { 8 } else { 16 }, h.div_ceil(4)),
@@ -718,11 +795,6 @@ impl Front {
         if self.core.used_tex.contains(&tex) {
             self.core.submit();
         }
-        let layer = if t.target == e::TEXTURE_CUBE_MAP {
-            face as u32
-        } else {
-            0
-        };
         self.core.emit_bytes(
             Op::WriteTexture,
             &[tex, level, layer, 0, 0, w, h, d, bpr, rows],
@@ -865,8 +937,8 @@ impl Front {
         if self.bad_level(target, level) {
             return;
         }
-        let (name, face) = self.bound_name(target);
-        let Some(t) = self.textures.get(&name) else {
+        let (slot, name, face) = self.bound_target(target);
+        let Some(t) = self.texture(slot, name) else {
             return;
         };
         let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
@@ -904,6 +976,82 @@ impl Front {
         self.core.emit_bytes(
             Op::WriteTexture,
             &[tex, level, layer, x, y, w, h, 1, w * 4, h],
+            &data,
+        );
+        self.core.count_write(data.len());
+    }
+
+    /// OpenGL 1.2 spec 3.8.2 / Mesa: main/teximage.c _mesa_TexSubImage3D.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_3d(
+        &mut self,
+        mem: &runtime::Memory,
+        target: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        w: u32,
+        h: u32,
+        d: u32,
+        format: u32,
+        ty: u32,
+        pixels: u32,
+    ) {
+        if self.bad_level(target, level) {
+            return;
+        }
+        let (slot, name, face) = self.bound_target(target);
+        let Some(t) = self.texture(slot, name) else {
+            return;
+        };
+        let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
+            self.warn("glTexSubImage3D of a compressed or undefined texture".into());
+            return;
+        };
+        let base_internal = match t.base {
+            Base::Rgba => e::RGBA,
+            Base::Rgb => e::RGB,
+            Base::Alpha => e::ALPHA,
+            Base::Luminance => e::LUMINANCE,
+            Base::LuminanceAlpha => e::LUMINANCE_ALPHA,
+            Base::Intensity => e::INTENSITY,
+        };
+        let layer = if t.target == e::TEXTURE_3D {
+            z
+        } else if t.target == e::TEXTURE_CUBE_MAP {
+            face as u32
+        } else {
+            0
+        };
+        let lw = t.w.checked_shr(level).unwrap_or(0).max(1);
+        let lh = t.h.checked_shr(level).unwrap_or(0).max(1);
+        let ld = t.d.checked_shr(level).unwrap_or(0).max(1);
+        if level >= t.levels
+            || (x as u64).saturating_add(w as u64) > lw as u64
+            || (y as u64).saturating_add(h as u64) > lh as u64
+            || (z as u64).saturating_add(d as u64) > ld as u64
+        {
+            self.set_error(0x0501); // INVALID_VALUE
+            return;
+        }
+        if w == 0 || h == 0 || d == 0 || pixels == 0 {
+            return;
+        }
+        let Some(rows_total) = h.checked_mul(d) else {
+            self.set_error(0x0501);
+            return;
+        };
+        let Some(data) = self.unpack_rgba(mem, pixels, w, rows_total, format, ty, base_internal)
+        else {
+            return;
+        };
+        if self.core.used_tex.contains(&tex) {
+            self.core.submit();
+        }
+        self.core.emit_bytes(
+            Op::WriteTexture,
+            &[tex, level, layer, x, y, w, h, d, w.saturating_mul(4), h],
             &data,
         );
         self.core.count_write(data.len());
@@ -997,15 +1145,22 @@ impl Front {
             return;
         }
         if let Some(internal) = internal {
+            // GL 1.1 spec 3.8.2: glCopyTexImage2D forbids legacy 1..=4 component counts.
+            if (1..=4).contains(&internal) {
+                self.set_error(0x0500); // GL_INVALID_ENUM
+                return;
+            }
             self.define_level(target, level, internal, Storage::Rgba8, w, h, 1, None);
             // The whole level is copied.
-            let (name, face) = self.bound_name(target);
-            if let Some(t) = self.textures.get_mut(&name) {
-                t.defined[face] |= 1 << level;
+            let (slot, name, face) = self.bound_target(target);
+            if let Some(t) = self.texture_mut(slot, name)
+                && let Some(def) = t.defined.get_mut(face)
+            {
+                *def |= 1 << level;
             }
         }
-        let (name, face) = self.bound_name(target);
-        let Some(t) = self.textures.get(&name) else {
+        let (slot, name, face) = self.bound_target(target);
+        let Some(t) = self.texture(slot, name) else {
             return;
         };
         let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
@@ -1040,8 +1195,8 @@ impl Front {
     }
 
     pub fn tex_parameter(&mut self, target: u32, pname: u32, v: f32) {
-        let (name, _) = self.bound_name(target);
-        let Some(t) = self.textures.get_mut(&name) else {
+        let (slot, name, _) = self.bound_target(target);
+        let Some(t) = self.texture_mut(slot, name) else {
             return;
         };
         match pname {
@@ -1057,6 +1212,25 @@ impl Front {
     }
 
     // ---- Buffers.
+
+    /// OpenGL 1.5 spec 2.9 / Mesa: main/bufferobj.c _mesa_BindBuffer.
+    pub fn bind_buffer(&mut self, target: u32, buffer: u32) {
+        self.note_bound(buffer);
+        if buffer != 0 {
+            self.buffers.entry(buffer).or_insert_with(|| Buffer {
+                data: Vec::new(),
+                gpu: None,
+                gpu_size: 0,
+                dirty: None,
+                mapped: None,
+            });
+        }
+        if target == 0x8893 {
+            self.st.element_buffer = buffer;
+        } else {
+            self.st.array_buffer = buffer;
+        }
+    }
 
     pub fn buffer_data(&mut self, mem: &runtime::Memory, target: u32, size: u32, data: u32) {
         let name = self.st.buffer_binding(target);
@@ -1370,44 +1544,60 @@ impl Front {
 
     /// Clear (glClear) the back buffer's planes, in the scissor box if the test is on.
     pub fn clear(&mut self, mask: u32) {
-        let mut flags = 0;
-        if mask & 0x4000 != 0 && self.st.color_mask.iter().any(|&m| m) {
-            if !self.st.color_mask.iter().all(|&m| m) {
-                self.warn("glClear with a partial color mask: all channels cleared".into());
-            }
-            flags |= 1;
-        }
-        if mask & 0x100 != 0 && self.st.depth_mask {
-            flags |= 2;
-        }
-        // The front face's write mask applies (a partial one can't be kept by a clear).
+        let color_bits = self
+            .st
+            .color_mask
+            .iter()
+            .enumerate()
+            .fold(0u8, |m, (i, &b)| m | (b as u8) << i);
+        let clear_color = mask & 0x4000 != 0 && color_bits != 0;
+        let clear_depth = mask & 0x100 != 0 && self.st.depth_mask;
         let smask = self.st.stencil[0].write_mask & 0xff;
-        if mask & 0x400 != 0 && smask != 0 {
-            if smask != 0xff {
-                self.warn("glClear with a partial stencil mask: all bits cleared".into());
-            }
-            flags |= 4;
-        }
-        if flags == 0 {
+        let clear_stencil = mask & 0x400 != 0 && smask != 0;
+        if !clear_color && !clear_depth && !clear_stencil {
             return;
         }
-        self.bind_targets();
-        let rect = if self.st.scissor_test {
+        let sc = if self.st.scissor_test {
             let [x, y, w, h] = self.st.scissor;
             let x0 = x.clamp(0, self.w as i32) as u32;
             let y0 = y.clamp(0, self.h as i32) as u32;
-            let x1 = (x + w).clamp(x0 as i32, self.w as i32) as u32;
-            let y1 = (y + h).clamp(y0 as i32, self.h as i32) as u32;
+            let x1 = x.saturating_add(w).clamp(x0 as i32, self.w as i32) as u32;
+            let y1 = y.saturating_add(h).clamp(y0 as i32, self.h as i32) as u32;
             if x1 == x0 || y1 == y0 {
                 return;
             }
-            if x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h {
-                [0, 0, 0, 0]
-            } else {
-                [x0, y0, x1 - x0, y1 - y0]
-            }
+            [x0, y0, x1 - x0, y1 - y0]
         } else {
+            [0, 0, self.w, self.h]
+        };
+        let partial_color = clear_color && color_bits != 0xf;
+        let partial_stencil = clear_stencil && smask != 0xff;
+        if partial_color || partial_stencil {
+            self.masked_clear(
+                clear_color,
+                clear_depth,
+                clear_stencil,
+                color_bits,
+                smask,
+                sc,
+            );
+            return;
+        }
+        let mut flags = 0;
+        if clear_color {
+            flags |= 1;
+        }
+        if clear_depth {
+            flags |= 2;
+        }
+        if clear_stencil {
+            flags |= 4;
+        }
+        self.bind_targets();
+        let rect = if sc == [0, 0, self.w, self.h] {
             [0, 0, 0, 0]
+        } else {
+            sc
         };
         let c = self.st.clear_color;
         self.core.emit(
@@ -1474,15 +1664,16 @@ impl Front {
         self.frames += 1;
     }
 
-    /// glReadPixels of the back buffer as RGBA bytes, rows from the bottom (GL's order).
-    pub fn read_back(&mut self) -> Vec<u8> {
-        let mut px = vec![0u8; (self.w * self.h * 4) as usize];
+    /// glReadPixels of the back buffer `(0, 0, read_w, read_h)` as RGBA bytes, rows from the
+    /// bottom (GL's order). Reading only up to `(c.x + c.w, c.y + c.h)` avoids copying the full
+    /// framebuffer on 1x1 probes.
+    pub fn read_back_rect(&mut self, read_w: u32, read_h: u32) -> Vec<u8> {
+        let (rw, rh) = (read_w.min(self.w).max(1), read_h.min(self.h).max(1));
+        let mut px = vec![0u8; (rw as usize).saturating_mul(rh as usize).saturating_mul(4)];
         self.core.submit();
         let ptr = self.core.rec.read_ptr(px.as_mut_ptr());
-        self.core.emit(
-            Op::ReadTexture,
-            &[self.back.0, 0, 0, self.w, self.h, 4, ptr],
-        );
+        self.core
+            .emit(Op::ReadTexture, &[self.back.0, 0, 0, rw, rh, 4, ptr]);
         self.core.flush_run();
         self.core.rec.sync();
         px
@@ -1492,10 +1683,24 @@ impl Front {
         (self.w, self.h)
     }
 
+    #[cfg(test)]
+    pub(crate) fn bind_group_count(&self) -> usize {
+        self.core.bind_groups.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cur_viewport(&self) -> Option<[u32; 6]> {
+        self.core.cur.viewport
+    }
+
     /// A second live context at another size: what's drawn into follows the new size; the
     /// objects and state carry on (they're the live context's too).
     fn resize_targets(&mut self, w: u32, h: u32) {
         self.core.flush_run();
+        if let Some(mut z) = self.zs.take() {
+            z.drop_targets(&mut self.core);
+            self.zs = Some(z);
+        }
         for (t, v) in [self.back, self.depth, self.present] {
             self.core.emit(Op::Destroy, &[v]);
             self.core.emit(Op::Destroy, &[t]);
@@ -1515,7 +1720,7 @@ impl Front {
     fn reset(&mut self, w: u32, h: u32) {
         self.core.flush_run();
         let mut gone: Vec<H> = Vec::new();
-        for t in self.textures.values() {
+        for t in self.textures.values().chain(self.default_textures.iter()) {
             if let Some((tex, view)) = t.gpu {
                 gone.extend([view, tex]);
             }
@@ -1524,6 +1729,12 @@ impl Front {
         gone.extend(self.core.bind_groups.drain().map(|(_, b)| b));
         gone.extend(self.pipelines.drain().map(|(_, p)| p));
         gone.extend(self.modules.drain().map(|(_, m)| m.h));
+        if let Some((_, _, tex, view)) = self.pixels_tex.take() {
+            gone.extend([view, tex]);
+        }
+        if let Some(z) = self.zs.take() {
+            z.destroy(&mut self.core);
+        }
         for (t, v) in [self.back, self.depth, self.present] {
             gone.extend([v, t]);
         }
@@ -1531,6 +1742,7 @@ impl Front {
             self.core.emit(Op::Destroy, &[h]);
         }
         self.textures.clear();
+        self.default_textures = Self::make_default_textures();
         self.buffers.clear();
         self.programs.clear();
         self.core.cur = Default::default();
@@ -1548,16 +1760,24 @@ impl Front {
         log::info!("OpenGL (compat on WebGPU): a new context at {w}x{h}");
     }
 
-    /// glGetTexLevelParameteriv.
+    /// glGetTexLevelParameteriv / glGetTexLevelParameterfv.
     pub fn level_parameter(&self, target: u32, level: u32, pname: u32) -> i32 {
-        let (name, _) = self.bound_name(target);
-        let Some(t) = self.textures.get(&name) else {
+        let (slot, name, _) = self.bound_target(target);
+        let Some(t) = self.texture(slot, name) else {
             return 0;
         };
-        let (w, h) = ((t.w >> level).max(1), (t.h >> level).max(1));
+        if t.w == 0 || t.h == 0 || t.gpu.is_none() {
+            return 0;
+        }
+        let (w, h, d) = (
+            t.w.checked_shr(level).unwrap_or(0).max(1),
+            t.h.checked_shr(level).unwrap_or(0).max(1),
+            t.d.checked_shr(level).unwrap_or(0).max(1),
+        );
         match pname {
             0x1000 => w as i32,
             0x1001 => h as i32,
+            0x8071 => d as i32, // GL_TEXTURE_DEPTH
             0x1003 => match t.storage {
                 Storage::Rgba8 => 0x8058, // RGBA8
                 Storage::Bc(1) => e::DXT1_RGBA as i32,
@@ -1591,3 +1811,7 @@ impl GlState {
 }
 
 mod draw;
+#[cfg(test)]
+mod tests_blend_canon;
+#[cfg(test)]
+mod tests_default_texture;

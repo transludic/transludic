@@ -18,6 +18,11 @@ pub const IDENTITY: M4 = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
+/// Maximum matrix stack depths (GL 1.1 spec table 6.24).
+pub const MAX_MODELVIEW_STACK_DEPTH: usize = 32;
+pub const MAX_PROJECTION_STACK_DEPTH: usize = 16;
+pub const MAX_TEXTURE_STACK_DEPTH: usize = 16;
+
 /// a * b (column-major).
 pub fn mul(a: &M4, b: &M4) -> M4 {
     let mut r = [0.0; 16];
@@ -274,6 +279,7 @@ pub struct GlState {
     pub depth_test: bool,
     pub cull: bool,
     pub alpha_test: bool,
+    pub fog: bool,
     pub scissor_test: bool,
     pub stencil_test: bool,
     pub stencil_two_side: bool,
@@ -296,6 +302,14 @@ pub struct GlState {
     pub front_face: u32,
     pub alpha_func: u32,
     pub alpha_ref: f32,
+    pub fog_mode: u32,
+    pub fog_density: f32,
+    pub fog_start: f32,
+    pub fog_end: f32,
+    pub fog_color: [f32; 4],
+    /// Eye-space user clip planes (GL_CLIP_PLANE0..5) and enable bitmask (GL 1.1 spec 2.11).
+    pub clip_planes: [[f64; 4]; 6],
+    pub clip_mask: u8,
     pub offset: [f32; 2],
     /// Front, back.
     pub stencil: [StencilFace; 2],
@@ -307,6 +321,8 @@ pub struct GlState {
     pub clear_depth: f32,
     pub clear_stencil: i32,
     pub polygon_mode: u32,
+    /// GL_SMOOTH (0x1D01) or GL_FLAT (0x1D00) (GL 1.1 spec 2.13.7).
+    pub shade_model: u32,
     // Current values.
     pub color: [f32; 4],
     pub normal: [f32; 3],
@@ -326,7 +342,15 @@ pub struct GlState {
     pub fp_env: Vec<[f32; 4]>,
     // Pixel store: unpack alignment, row length, skip pixels, skip rows; pack alignment.
     pub unpack: [i32; 4],
+    pub unpack_swap_bytes: bool,
     pub pack_alignment: i32,
+    // Raster position and pixel zoom (GL 1.1 spec 2.12, 3.6.4).
+    pub raster_pos: [f32; 4],
+    pub raster_valid: bool,
+    pub raster_color: [f32; 4],
+    pub raster_texcoord: [f32; 4],
+    pub raster_distance: f32,
+    pub pixel_zoom: [f32; 2],
 }
 
 impl GlState {
@@ -342,6 +366,7 @@ impl GlState {
             depth_test: false,
             cull: false,
             alpha_test: false,
+            fog: false,
             scissor_test: false,
             stencil_test: false,
             stencil_two_side: false,
@@ -361,6 +386,13 @@ impl GlState {
             front_face: 0x0901, // CCW
             alpha_func: 0x0207,
             alpha_ref: 0.0,
+            fog_mode: 0x0800, // GL_EXP
+            fog_density: 1.0,
+            fog_start: 0.0,
+            fog_end: 1.0,
+            fog_color: [0.0; 4],
+            clip_planes: [[0.0; 4]; 6],
+            clip_mask: 0,
             offset: [0.0, 0.0],
             stencil: [StencilFace::default(); 2],
             stencil_face: 0,
@@ -371,6 +403,7 @@ impl GlState {
             clear_depth: 1.0,
             clear_stencil: 0,
             polygon_mode: 0x1B02,
+            shade_model: 0x1D01, // GL_SMOOTH
             color: [1.0; 4],
             normal: [0.0, 0.0, 1.0],
             attribs: [[0.0, 0.0, 0.0, 1.0]; 16],
@@ -386,7 +419,23 @@ impl GlState {
             vp_env: vec![[0.0; 4]; 256],
             fp_env: vec![[0.0; 4]; 256],
             unpack: [4, 0, 0, 0],
+            unpack_swap_bytes: false,
             pack_alignment: 4,
+            raster_pos: [0.0, 0.0, 0.0, 1.0],
+            raster_valid: true,
+            raster_color: [1.0; 4],
+            raster_texcoord: [0.0, 0.0, 0.0, 1.0],
+            raster_distance: 0.0,
+            pixel_zoom: [1.0, 1.0],
+        }
+    }
+
+    /// Maximum depth of the matrix stack glMatrixMode selects (GL 1.1 spec table 6.24).
+    pub fn max_stack_depth(&self) -> usize {
+        match self.matrix_mode {
+            0x1701 => MAX_PROJECTION_STACK_DEPTH,
+            0x1702 => MAX_TEXTURE_STACK_DEPTH,
+            _ => MAX_MODELVIEW_STACK_DEPTH,
         }
     }
 

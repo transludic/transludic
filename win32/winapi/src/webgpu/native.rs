@@ -330,6 +330,7 @@ struct Buf {
 }
 
 struct Module {
+    handle: usize,
     module: naga::Module,
     info: naga::valid::ModuleInfo,
     label: String,
@@ -372,7 +373,7 @@ struct Target {
 }
 
 struct Pipe {
-    prog: Option<glow::Program>,
+    prog: Option<Rc<glow::Program>>,
     /// Texture units: per unit, the texture's (group, binding) and its sampler's.
     units: Vec<TexBinding>,
     /// Storage buffers: (GL binding, group, binding).
@@ -465,6 +466,9 @@ pub struct Player {
     read_fbo: glow::Framebuffer,
     /// GLSL per (module, stage, units): compiled shaders.
     shaders: HashMap<(usize, bool, Vec<TexBinding>), Option<glow::Shader>>,
+    /// Linked GL programs per (vertex shader, fragment shader), shared across pipelines that
+    /// differ only in fixed-function raster/blend/depth state.
+    programs: HashMap<(glow::Shader, glow::Shader), Option<Rc<glow::Program>>>,
     /// The last frame presented: RGBA, bottom row first (as present_rgba_bottom_up wants).
     frame: Option<(Vec<u8>, u32, u32)>,
     warned: HashSet<String>,
@@ -651,6 +655,7 @@ impl Player {
                 fbos: HashMap::new(),
                 read_fbo,
                 shaders: HashMap::new(),
+                programs: HashMap::new(),
                 frame: None,
                 warned: HashSet::new(),
                 features,
@@ -953,6 +958,7 @@ impl Player {
                         .validate(&module);
                         match v {
                             Ok(info) => Obj::Shader(Rc::new(Module {
+                                handle: h as usize,
                                 module,
                                 info,
                                 label,
@@ -1246,28 +1252,34 @@ impl Player {
             }
         }
         let prog = match progs {
-            [Some(v), Some(f)] => unsafe {
-                let p = self.gl.create_program().ok();
-                if let Some(p) = p {
-                    self.gl.attach_shader(p, v);
-                    self.gl.attach_shader(p, f);
-                    self.gl.link_program(p);
-                    if !self.gl.get_program_link_status(p) {
-                        let log = self.gl.get_program_info_log(p);
-                        self.warn(format!(
-                            "pipeline {}/{} doesn't link: {log}",
-                            vs.label, fs.label
-                        ));
-                        None
-                    } else {
-                        self.gl.detach_shader(p, v);
-                        self.gl.detach_shader(p, f);
-                        Some(p)
-                    }
+            [Some(v), Some(f)] => {
+                if let Some(cached) = self.programs.get(&(v, f)) {
+                    cached.clone()
                 } else {
-                    None
+                    let linked = unsafe {
+                        self.gl.create_program().ok().and_then(|p| {
+                            self.gl.attach_shader(p, v);
+                            self.gl.attach_shader(p, f);
+                            self.gl.link_program(p);
+                            if !self.gl.get_program_link_status(p) {
+                                let log = self.gl.get_program_info_log(p);
+                                self.warn(format!(
+                                    "pipeline {}/{} doesn't link: {log}",
+                                    vs.label, fs.label
+                                ));
+                                self.gl.delete_program(p);
+                                None
+                            } else {
+                                self.gl.detach_shader(p, v);
+                                self.gl.detach_shader(p, f);
+                                Some(Rc::new(p))
+                            }
+                        })
+                    };
+                    self.programs.insert((v, f), linked.clone());
+                    linked
                 }
-            },
+            }
             _ => None,
         };
         let buffers = d
@@ -1424,6 +1436,7 @@ impl Player {
             if !self.gl.get_shader_compile_status(s) {
                 let log = self.gl.get_shader_info_log(s);
                 self.warn(format!("{}: GLSL doesn't compile: {log}\n{out}", m.label));
+                self.gl.delete_shader(s);
                 return None;
             }
             Some(s)
@@ -1638,9 +1651,56 @@ impl Player {
                         self.gl.delete_sampler(*s);
                     }
                 }
+                Obj::Shader(m) => {
+                    if Rc::strong_count(&m) == 1 {
+                        let dead_keys: Vec<_> = self
+                            .shaders
+                            .keys()
+                            .filter(|k| k.0 == m.handle)
+                            .cloned()
+                            .collect();
+                        let mut dead_shaders = Vec::new();
+                        for k in dead_keys {
+                            if let Some(Some(s)) = self.shaders.remove(&k) {
+                                dead_shaders.push(s);
+                            }
+                        }
+                        if !dead_shaders.is_empty() {
+                            let dead_progs: Vec<_> = self
+                                .programs
+                                .keys()
+                                .filter(|(v, f)| {
+                                    dead_shaders.contains(v) || dead_shaders.contains(f)
+                                })
+                                .cloned()
+                                .collect();
+                            for pk in dead_progs {
+                                if let Some(Some(pr)) = self.programs.remove(&pk)
+                                    && Rc::strong_count(&pr) == 1
+                                {
+                                    self.gl.delete_program(*pr);
+                                }
+                            }
+                            for s in dead_shaders {
+                                self.gl.delete_shader(s);
+                            }
+                        }
+                    }
+                }
                 Obj::Pipeline(p) => {
-                    if let (Some(pr), 1) = (p.prog, Rc::strong_count(&p)) {
-                        self.gl.delete_program(pr);
+                    if self
+                        .s
+                        .pipeline
+                        .as_ref()
+                        .is_some_and(|sp| Rc::ptr_eq(sp, &p))
+                    {
+                        self.s.pipeline = None;
+                    }
+                    if Rc::strong_count(&p) == 1
+                        && let Some(pr) = p.prog.as_ref()
+                        && Rc::strong_count(pr) == 1
+                    {
+                        self.gl.delete_program(**pr);
                     }
                 }
                 _ => {}
@@ -1820,7 +1880,7 @@ impl Player {
         let Some(p) = self.s.pipeline.clone() else {
             return false;
         };
-        let Some(prog) = p.prog else {
+        let Some(prog) = p.prog.as_deref().copied() else {
             return false;
         };
         let pp = Rc::as_ptr(&p);
@@ -2210,5 +2270,72 @@ mod tests {
             Some((false, false)),
             "cull front: nothing drawn"
         );
+    }
+
+    /// Pipelines sharing the same compiled (vs, fs) reuse one linked GL program, and destroying
+    /// a shader evicts its program cache entries so reused GL shader names never alias.
+    #[test]
+    fn program_cache_reuses_and_evicts_on_shader_destroy() {
+        let Some(progs_before) = super::with(|p| p.programs.len()) else {
+            return;
+        };
+        let rec = Rec::new();
+        let vs = rec.create(
+            K::Shader,
+            &format!(r#"{{"label":"vs_cache","code":{}}}"#, json_str(VS)),
+        );
+        let fs = rec.create(
+            K::Shader,
+            &format!(r#"{{"label":"fs_cache","code":{}}}"#, json_str(FS)),
+        );
+        let pl = rec.create(K::PipelineLayout, r#"{"groups":[]}"#);
+        let p1 = rec.create(
+            K::Pipeline,
+            &format!(
+                r#"{{"layout":{pl},"vs":{vs},"fs":{fs},"buffers":[],"topology":"triangle-list","cull":"back","depth":null,"targets":[{{"format":"rgba8unorm","blend":null,"mask":15}}]}}"#
+            ),
+        );
+        let p2 = rec.create(
+            K::Pipeline,
+            &format!(
+                r#"{{"layout":{pl},"vs":{vs},"fs":{fs},"buffers":[],"topology":"triangle-list","cull":"front","depth":null,"targets":[{{"format":"rgba8unorm","blend":["add","one","zero","add","one","zero"],"mask":15}}]}}"#
+            ),
+        );
+        rec.sync();
+
+        let (progs_after, same_prog) = super::with(|p| {
+            let g1 = match p.obj(p1) {
+                super::Obj::Pipeline(pi) => pi.prog.as_deref().copied(),
+                _ => None,
+            };
+            let g2 = match p.obj(p2) {
+                super::Obj::Pipeline(pi) => pi.prog.as_deref().copied(),
+                _ => None,
+            };
+            (p.programs.len(), g1.is_some() && g1 == g2)
+        })
+        .unwrap_or((0, false));
+        assert!(same_prog, "p1 and p2 must share one linked GL program");
+        assert_eq!(
+            progs_after,
+            progs_before + 1,
+            "only one program entry cached"
+        );
+
+        // Destroying the vertex shader evicts the cached program entry and compiled shader
+        // once the command buffer is submitted (draining the graveyard).
+        rec.call(Op::Destroy, &[vs]);
+        rec.call(Op::Submit, &[]);
+        rec.sync();
+        let progs_evicted = super::with(|p| p.programs.len()).unwrap_or(usize::MAX);
+        assert_eq!(progs_evicted, progs_before);
+
+        // Clean up remaining handles.
+        rec.call(Op::Destroy, &[p1]);
+        rec.call(Op::Destroy, &[p2]);
+        rec.call(Op::Destroy, &[fs]);
+        rec.call(Op::Destroy, &[pl]);
+        rec.call(Op::Submit, &[]);
+        rec.sync();
     }
 }
