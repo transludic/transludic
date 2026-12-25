@@ -141,8 +141,9 @@ fn set_meta_rgn_empty_dc_and_clip_ops_return_effective_clip_and_meta_type() {
     let hdc = CreateCompatibleDC(ctx, HDC::null());
     assert!(!hdc.is_null());
 
-    // Valid DC with neither clip nor meta set: SetMetaRgn returns SIMPLEREGION (not RGN_ERROR).
-    assert_eq!(SetMetaRgn(ctx, hdc), SIMPLEREGION);
+    // Valid DC with neither clip nor meta set: Wine NtGdiSetMetaRgn returns RGN_ERROR
+    // (NtGdiGetRgnBox(dc->hMetaRgn, &dummy) with hMetaRgn == 0).
+    assert_eq!(SetMetaRgn(ctx, hdc), RGN_ERROR);
 
     // Establish meta region (0,0)-(10,10) and clear clip region.
     assert_eq!(IntersectClipRect(ctx, hdc, 0, 0, 10, 10), SIMPLEREGION);

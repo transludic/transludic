@@ -174,8 +174,9 @@ pub fn GetRgnBox(ctx: &mut Context, hrgn: HRGN, lprc: Ptr<RECT>) -> i32 {
     region_type(&r)
 }
 
-/// Wine: dlls/win32u/region.c NtGdiOffsetRgn: ERROR (0) for a non-region handle or coordinate
-/// overflow; otherwise shifts every rectangle in the region by (x, y) and returns its type.
+/// Wine: dlls/win32u/region.c NtGdiOffsetRgn / REGION_OffsetRegion: ERROR (0) for a non-region
+/// handle; otherwise shifts every rectangle in the region by (x, y) (wrapping 32-bit addition,
+/// matching Wine's C `INT` arithmetic) and returns its type.
 #[win32_derive::dllexport]
 pub fn OffsetRgn(_ctx: &mut Context, hrgn: HRGN, x: i32, y: i32) -> i32 {
     let mut gdi = gdi32::lock();
@@ -185,24 +186,12 @@ pub fn OffsetRgn(_ctx: &mut Context, hrgn: HRGN, x: i32, y: i32) -> i32 {
     if r.rects.is_empty() {
         return NULLREGION;
     }
-    let mut shifted = Vec::with_capacity(r.rects.len());
-    for rc in &r.rects {
-        let (Some(left), Some(top), Some(right), Some(bottom)) = (
-            rc.left.checked_add(x),
-            rc.top.checked_add(y),
-            rc.right.checked_add(x),
-            rc.bottom.checked_add(y),
-        ) else {
-            return RGN_ERROR;
-        };
-        shifted.push(RECT {
-            left,
-            top,
-            right,
-            bottom,
-        });
+    for rc in &mut r.rects {
+        rc.left = rc.left.wrapping_add(x);
+        rc.top = rc.top.wrapping_add(y);
+        rc.right = rc.right.wrapping_add(x);
+        rc.bottom = rc.bottom.wrapping_add(y);
     }
-    r.rects = shifted;
     region_type(r)
 }
 

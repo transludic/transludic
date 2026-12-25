@@ -73,42 +73,61 @@ fn gdi_gradient_fill_rect_and_triangle() {
             let verts = 0x5000u32;
             let mesh = 0x5100u32;
 
-            // Validation failures.
-            kernel32::set_last_error(0);
+            // Validation failures (Wine: dlls/gdi32/tests/bitmap.c test_GdiGradientFill).
+            kernel32::set_last_error(0xdead_beef);
             assert!(!GdiGradientFill(&mut ctx, dst, 0, 2, mesh, 1, 0));
             assert_eq!(kernel32::last_error(), 87);
+            kernel32::set_last_error(0xdead_beef);
             assert!(!GdiGradientFill(&mut ctx, dst, verts, 2, mesh, 1, 99));
             assert_eq!(kernel32::last_error(), 87);
+            // Unknown DC sets ERROR_INVALID_PARAMETER (87).
+            kernel32::set_last_error(0xdead_beef);
+            assert!(!GdiGradientFill(
+                &mut ctx,
+                HDC::from_raw(0xdead),
+                verts,
+                2,
+                mesh,
+                1,
+                0
+            ));
+            assert_eq!(kernel32::last_error(), 87);
 
-            // Horizontal gradient from black (0,0,0) to white (255,255,255) across x = 0..4.
-            write_trivertex(&mut ctx, verts, 0, 0, 0, 0, 0, 0);
-            write_trivertex(&mut ctx, verts + 16, 4, 4, 0xff00, 0xff00, 0xff00, 0);
+            // Horizontal gradient from (0,0,0,a=0x4000) to (0xff00,0xff00,0xff00,a=0xc000)
+            // across x = 0..4; 32-bit DIB receives interpolated Alpha in byte 3 (Wine:
+            // primitives.c gradient_rgb_8888).
+            write_trivertex(&mut ctx, verts, 0, 0, 0, 0, 0, 0x4000);
+            write_trivertex(&mut ctx, verts + 16, 4, 4, 0xff00, 0xff00, 0xff00, 0xc000);
             crate::guest::write_bytes(&mut ctx.memory, mesh, &[0, 0, 0, 0, 1, 0, 0, 0]);
             assert!(GdiGradientFill(&mut ctx, dst, verts, 2, mesh, 1, 0));
             let p0 = ctx.memory.read::<u32>(0x4000);
             let p2 = ctx.memory.read::<u32>(0x4008);
             let p3 = ctx.memory.read::<u32>(0x400c);
-            assert_eq!(p0, 0x0000_0000);
+            assert_eq!(p0, 0x4000_0000);
             assert!((p2 & 0xff) > 100 && (p2 & 0xff) < 160, "mid={p2:#x}");
+            assert_eq!(p2 >> 24, 0x80, "mid alpha={p2:#x}");
             assert!((p3 & 0xff) > 170, "right={p3:#x}");
+            assert_eq!(p3 >> 24, 0xa0, "right alpha={p3:#x}");
 
-            // Out-of-range mesh index fails cleanly and sets ERROR_INVALID_PARAMETER (87).
-            kernel32::set_last_error(0);
+            // Out-of-range mesh index fails and leaves LastError untouched (Wine:
+            // test_GdiGradientFill).
+            kernel32::set_last_error(0xdead_beef);
             crate::guest::write_bytes(&mut ctx.memory, mesh, &[0, 0, 0, 0, 5, 0, 0, 0]);
             assert!(!GdiGradientFill(&mut ctx, dst, verts, 2, mesh, 1, 0));
-            assert_eq!(kernel32::last_error(), 87);
+            assert_eq!(kernel32::last_error(), 0xdead_beef);
 
-            // Triangle gradient: red at (0,0), green at (4,0), blue at (0,4).
+            // Triangle gradient: red (a=0x8000) at (0,0), green (a=0x8000) at (4,0),
+            // blue (a=0xff00) at (0,4).
             let tri_dst = dib_dc(&mut ctx, 0x6000, 4, 4, 0);
-            write_trivertex(&mut ctx, verts, 0, 0, 0xff00, 0, 0, 0);
-            write_trivertex(&mut ctx, verts + 16, 4, 0, 0, 0xff00, 0, 0);
-            write_trivertex(&mut ctx, verts + 32, 0, 4, 0, 0, 0xff00, 0);
+            write_trivertex(&mut ctx, verts, 0, 0, 0xff00, 0, 0, 0x8000);
+            write_trivertex(&mut ctx, verts + 16, 4, 0, 0, 0xff00, 0, 0x8000);
+            write_trivertex(&mut ctx, verts + 32, 0, 4, 0, 0, 0xff00, 0xff00);
             let tri_mesh: [u32; 3] = [0, 1, 2];
             let tri_bytes: Vec<u8> = tri_mesh.iter().flat_map(|v| v.to_le_bytes()).collect();
             crate::guest::write_bytes(&mut ctx.memory, mesh, &tri_bytes);
             assert!(GdiGradientFill(&mut ctx, tri_dst, verts, 3, mesh, 1, 2));
-            // Pixel (0, 0) is on top & left edges -> drawn pure red (BGRX: 0x00ff0000).
-            assert_eq!(ctx.memory.read::<u32>(0x6000), 0x00ff_0000);
+            // Pixel (0, 0) is on top & left edges -> pure red with alpha 0x80 (0x80ff0000).
+            assert_eq!(ctx.memory.read::<u32>(0x6000), 0x80ff_0000);
             // Pixel (2, 2) lies on the right-side diagonal edge -> excluded by top-left rule.
             assert_eq!(ctx.memory.read::<u32>(0x6000 + (2 * 4 + 2) * 4), 0);
             // Pixel (3, 3) is outside the triangle, stays 0.
