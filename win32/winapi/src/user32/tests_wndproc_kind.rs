@@ -26,10 +26,10 @@ fn ctx() -> Context {
     let mut ctx = context_of(0x20_0000);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
-    let mut t = ctx.blocks.to_vec();
+    let mut t = ctx.blocks.iter().collect::<Vec<_>>();
     t.push((IMPORTED_W, DefWindowProcW_stdcall as ContFn));
     t.push((IMPORTED_A, DefWindowProcA_stdcall as ContFn));
-    ctx.blocks = Box::leak(crate::reserved::with_reserved(t).into_boxed_slice());
+    ctx.blocks = crate::reserved::with_reserved(t);
     ctx
 }
 

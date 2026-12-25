@@ -99,6 +99,8 @@ pub struct Exit {
     pub pc: V,
     pub frame: u32,
     pub next: u32,
+    /// Tracked arithmetic flags (iced `RflagsBits`) this exit may observe; 0 when none.
+    pub flags: u32,
     pub state: [V; NP],
 }
 
@@ -554,6 +556,9 @@ pub enum Packed {
     /// paddq, psubq: wrapping qwords.
     AddQ,
     SubQ,
+    /// pshufw (wide=false), pshuflw (wide=true, hi=false), pshufhw (wide=true, hi=true):
+    /// shuffle the four 16-bit words of the low (or high) 64-bit half of `b` by `imm8`.
+    ShufW(bool, u8),
     /// movmskps, movmskpd, pmovmskb: the top bit of each of `b`'s singles, doubles or bytes,
     /// lane i's as bit i of the result (Intel SDM vol. 2B MOVMSKPS, MOVMSKPD, PMOVMSKB; runtime
     /// sse.rs movmskps, movmskpd, ops/mmx.rs pmovmskb). The result is that one integer (no

@@ -44,14 +44,14 @@ fn a_chunk_jump_variant_gets_the_generic_configuration() {
     let d = std::env::temp_dir().join(format!("tc-tcir-chunk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    // The chunks, and a function whose x86-64 text has the native SSE lowering (addps; ret).
-    let addps = {
-        let code = decode(0x4000, &[0x0f, 0x58, 0xc1, 0xc3]);
+    // The chunks, and a function whose x86-64 text has a native SSE lowering (cvttss2si; ret).
+    let cvt = {
+        let code = decode(0x4000, &[0xf3, 0x0f, 0x2c, 0xc0, 0xc3]);
         let blocks = [(0x4000, &code[..])];
         front::tcfn::lower(&front::tcfn::form(0x4000, &blocks).expect("formed")).0
     };
     let [a, b] = chunks();
-    let regions = [a, b, addps];
+    let regions = [a, b, cvt];
     let resolve = |pc: u32| (pc != 0x4000).then(|| format!("tcc_{pc:x}"));
     let m: std::collections::BTreeMap<String, String> =
         modules(&regions, &resolve, Default::default()).collect();

@@ -420,3 +420,333 @@ fn any_nan_for_a_nan_only() {
     assert_eq!(first_apart(&around(qnan, 9), &around(neg, 8), 4), Some(7));
     assert_eq!(first_apart(&around(qnan, 9), &around(x, 9), 4), Some(5));
 }
+
+/// Pure `m32fp`-fed x87 chains with default rounding narrow to IEEE-754 `float` (`mulss`/`addss`)
+/// without `cvtss2sd`/`cvtsd2ss`, including loop-carried accumulators seeded with `fldz`.
+#[test]
+fn tc_x87_m32fp_narrowing() {
+    use crate::tests_tcexec_fns::{DATA, Out};
+    use std::collections::HashMap;
+
+    // Loop-carried f32 dot product: sum = 0.0f; for i in 0..4 { sum += a[i] * b[i]; }
+    let loop_dot = || b(|a| {
+        let mut lp = a.create_label();
+        a.xor(ecx, ecx)?;
+        a.fldz()?;
+        a.set_label(&mut lp)?;
+        a.fld(dword_ptr(esi + ecx * 4))?;
+        a.fmul(dword_ptr(esi + ecx * 4 + 16))?;
+        a.faddp(st1, st0)?;
+        a.inc(ecx)?;
+        a.cmp(ecx, 4)?;
+        a.jne(lp)?;
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    // Straight-line m32fp unary + arith chain: sqrt(|-(a * b - c)|)
+    let unary_chain = || b(|a| {
+        a.fld(dword_ptr(esi))?;
+        a.fmul(dword_ptr(esi + 4))?;
+        a.fsub(dword_ptr(esi + 8))?;
+        a.fchs()?;
+        a.fabs()?;
+        a.fsqrt()?;
+        a.fstp(dword_ptr(edi + 4))?;
+        a.ret()
+    });
+
+    // Verify IR and x86-64 asm contain f32 ops and zero fpext/fptrunc / cvtss2sd/cvtsd2ss.
+    for (name, body) in [("loop_dot", loop_dot()), ("unary_chain", unary_chain())] {
+        let mut region = lower_leaf(CODE, body);
+        region.entries.retain(|&(pc, _)| pc == region.pc);
+        let mut dmap = HashMap::new();
+        for (bi, blk) in region.blocks.iter().enumerate() {
+            dmap.insert(blk.pc, if name == "loop_dot" && bi > 0 { 1 } else { 0 });
+        }
+        let depths = HashMap::from([(region.pc, dmap)]);
+        let ll = llvm::module_tc_addressed(
+            &[&region],
+            &|_| None,
+            true,
+            Some(&depths),
+            Default::default(),
+        );
+        assert!(ll.contains("fmul float"), "{name}: missing fmul float in\n{ll}");
+        assert!(!ll.contains("fpext float"), "{name}: unexpected fpext in\n{ll}");
+        assert!(!ll.contains("fptrunc double"), "{name}: unexpected fptrunc in\n{ll}");
+        if tools("tc_x87_m32fp_narrowing") {
+            let got = host(name, &ll);
+            assert!(count(&got, "mulss") >= 1, "{name}: missing mulss in {got:?}");
+            assert_eq!(count(&got, "cvtss2sd"), 0, "{name}: cvtss2sd in {got:?}");
+            assert_eq!(count(&got, "cvtsd2ss"), 0, "{name}: cvtsd2ss in {got:?}");
+        }
+    }
+
+    // Verify runtime execution matches IEEE-754 f32 semantics (Clang-equivalent float).
+    let inputs: [([f32; 4], [f32; 4]); 3] = [
+        ([1.5, -2.25, 0.75, 4.0], [2.0, 0.5, -4.0, 1.25]),
+        ([1e-3, 3.0, -7.5, 0.125], [0.5, 1.5, 2.0, -8.0]),
+        ([0.0, -0.0, 100.0, 0.25], [1.0, 2.0, 0.01, 4.0]),
+    ];
+    check_ir(
+        "tc_x87_m32fp_narrowing_exec",
+        vec![fun("loop_dot", loop_dot(), vec![])],
+        inputs.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                let (xs, ys) = inputs[k];
+                for i in 0..4 {
+                    ctx.memory.write::<f32>(DATA + i as u32 * 4, xs[i]);
+                    ctx.memory.write::<f32>(DATA + 16 + i as u32 * 4, ys[i]);
+                }
+            },
+            oracle: &|_, k, c: &Out, _| {
+                let (xs, ys) = inputs[k];
+                let want = (0..4).fold(0.0f32, |acc, i| acc + xs[i] * ys[i]);
+                let got = f32::from_bits(u32::from_le_bytes(c.mem[0x100..0x104].try_into().unwrap()));
+                if got.to_bits() == want.to_bits() {
+                    Vec::new()
+                } else {
+                    vec![format!("row {k}: got {got} ({:#x}), want {want} ({:#x})", got.to_bits(), want.to_bits())]
+                }
+            },
+        },
+        |_| {},
+    );
+}
+
+/// Near-misses that must NOT narrow to `float`: `fild i32` (loses precision past 2^24),
+/// `m64fp` loads/stores, `fistp`, and directed rounding (`fldcw`). A mixed function narrows
+/// only its independent `m32fp` chain while leaving its `fild i32` chain in `double`.
+#[test]
+fn tc_x87_m32fp_nearmisses_stay_double() {
+    use crate::tests_tcexec_fns::{DATA, Out};
+    use std::collections::HashMap;
+
+    // fild i32 + fld m32fp: 16777217 + (-16777216.0f32) == 1.0 in double, 0.0 if narrowed early!
+    let fild_add = || b(|a| {
+        a.fild(dword_ptr(esi))?;
+        a.fadd(dword_ptr(esi + 4))?;
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    // m64fp source mixed with m32fp store
+    let m64_load = b(|a| {
+        a.fld(qword_ptr(esi + 8))?;
+        a.fadd(dword_ptr(esi + 4))?;
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    // m32fp inputs stored to m64fp
+    let m64_store = b(|a| {
+        a.fld(dword_ptr(esi))?;
+        a.fmul(dword_ptr(esi + 4))?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()
+    });
+    // Mixed independent chains: fild chain stays double, independent m32fp chain narrows!
+    let mixed = b(|a| {
+        a.fild(dword_ptr(esi))?;
+        a.fadd(dword_ptr(esi + 4))?;
+        a.fstp(dword_ptr(edi))?;
+        a.fld(dword_ptr(esi + 16))?;
+        a.fmul(dword_ptr(esi + 20))?;
+        a.fstp(dword_ptr(edi + 4))?;
+        a.ret()
+    });
+
+    for (name, body) in [("fild_add", fild_add()), ("m64_load", m64_load), ("m64_store", m64_store)] {
+        let region = lower_leaf(CODE, body);
+        let depths = HashMap::from([(region.pc, HashMap::from([(region.pc, 0usize)]))]);
+        let ll = llvm::module_tc_addressed(
+            &[&region],
+            &|_| None,
+            true,
+            Some(&depths),
+            Default::default(),
+        );
+        assert!(!ll.contains("fadd float") && !ll.contains("fmul float"), "{name}: narrowed unexpectedly in\n{ll}");
+    }
+
+    // Mixed: must have BOTH fadd double (from fild) AND fmul float (from independent m32fp)!
+    {
+        let region = lower_leaf(CODE, mixed);
+        let depths = HashMap::from([(region.pc, HashMap::from([(region.pc, 0usize)]))]);
+        let ll = llvm::module_tc_addressed(
+            &[&region],
+            &|_| None,
+            true,
+            Some(&depths),
+            Default::default(),
+        );
+        assert!(ll.contains("fadd double"), "mixed: fild chain did not stay double in\n{ll}");
+        assert!(ll.contains("fmul float"), "mixed: independent m32fp chain did not narrow in\n{ll}");
+    }
+
+    // Execute fild_add with 16777217 + (-16777216.0f32): must produce 1.0f32 exactly!
+    check_ir(
+        "tc_x87_fild_precision_preserved",
+        vec![fun("fild_add", fild_add(), vec![])],
+        1,
+        &Hooks {
+            prep: &|_, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.memory.write::<i32>(DATA, 16_777_217);
+                ctx.memory.write::<f32>(DATA + 4, -16_777_216.0);
+            },
+            oracle: &|_, _, c: &Out, _| {
+                let got = f32::from_bits(u32::from_le_bytes(c.mem[0x100..0x104].try_into().unwrap()));
+                if got == 1.0 {
+                    Vec::new()
+                } else {
+                    vec![format!("fild precision lost: got {got}, want 1.0")]
+                }
+            },
+        },
+        |_| {},
+    );
+}
+
+/// `fcom`/`fcomp` + `fnstsw ax` + `sahf`/`test ah` + `jcc` fusion (K21/R4):
+/// - ordered (<, ==, >) and NaN unordered match the interpreter bit-for-bit
+/// - live-`AX` near-miss still materializes exact status-word bits (`C3|C2|C0` and `TOP`)
+/// - dead-status compare lowers to a single LLVM `fcmp` (`ucomisd`/`ucomiss`)
+#[test]
+fn tc_x87_fcom_predicate_fusion() {
+    use crate::tests_tcexec_fns::DATA;
+
+    // 1. fcomp + fnstsw ax + sahf + jb/je/jp (ordered + NaN unordered)
+    let sahf_jcc = || b(|a| {
+        let mut is_lt = a.create_label();
+        let mut is_eq = a.create_label();
+        let mut is_un = a.create_label();
+        let mut done = a.create_label();
+        a.fld(qword_ptr(esi))?;
+        a.fcomp(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.sahf()?;
+        a.jp(is_un)?;
+        a.jb(is_lt)?;
+        a.je(is_eq)?;
+        a.mov(dword_ptr(edi), 3)?; // greater
+        a.jmp(done)?;
+        a.set_label(&mut is_lt)?;
+        a.mov(dword_ptr(edi), 1)?; // less
+        a.jmp(done)?;
+        a.set_label(&mut is_eq)?;
+        a.mov(dword_ptr(edi), 2)?; // equal
+        a.jmp(done)?;
+        a.set_label(&mut is_un)?;
+        a.mov(dword_ptr(edi), 4)?; // unordered
+        a.set_label(&mut done)?;
+        a.xor(eax, eax)?; // kill AX
+        a.ret()
+    });
+
+    // 2. MSVC idiom: two back-to-back fcomp + fnstsw ax + test ah, 0x05 + jp;
+    //    first compare's AX and FCC are dead, second kills AX before ret.
+    let msvc_test_ah = || b(|a| {
+        let mut skip1 = a.create_label();
+        let mut skip2 = a.create_label();
+        a.xor(ecx, ecx)?;
+        a.fld(qword_ptr(esi))?;
+        a.fcomp(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.test(ah, 0x05)?;
+        a.jp(skip1)?;
+        a.or(ecx, 1)?;
+        a.set_label(&mut skip1)?;
+        a.fld(dword_ptr(esi + 16))?;
+        a.fcomp(dword_ptr(esi + 20))?;
+        a.fnstsw(ax)?;
+        a.test(ah, 0x41)?;
+        a.jne(skip2)?;
+        a.or(ecx, 2)?;
+        a.set_label(&mut skip2)?;
+        a.mov(dword_ptr(edi), ecx)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+
+    // 3. Near-miss: AX is actually read as an integer after fnstsw ax!
+    let live_ax = || b(|a| {
+        let mut skip = a.create_label();
+        a.mov(eax, 0x1234_0000)?;
+        a.fld(qword_ptr(esi))?;
+        a.fcomp(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.mov(dword_ptr(edi + 4), eax)?; // live integer read of AX + high half
+        a.test(ah, 0x05)?;
+        a.jp(skip)?;
+        a.mov(dword_ptr(edi), 1)?;
+        a.set_label(&mut skip)?;
+        a.ret()
+    });
+
+    // 4. fcomip + jcc and ucomisd + jcc
+    let comi_ucomisd = || b(|a| {
+        let mut l1 = a.create_label();
+        let mut l2 = a.create_label();
+        a.xor(ecx, ecx)?;
+        a.fld(qword_ptr(esi + 8))?;
+        a.fld(qword_ptr(esi))?;
+        a.fucomip(st0, st1)?;
+        a.fstp(st0)?;
+        a.jae(l1)?;
+        a.or(ecx, 1)?;
+        a.set_label(&mut l1)?;
+        a.movsd_2(xmm0, qword_ptr(esi))?;
+        a.ucomisd(xmm0, qword_ptr(esi + 8))?;
+        a.jbe(l2)?;
+        a.or(ecx, 2)?;
+        a.set_label(&mut l2)?;
+        a.mov(dword_ptr(edi), ecx)?;
+        a.ret()
+    });
+
+    // Verify IR fuses the branch directly to `fcmp` (not `icmp ne` on status bits).
+    let check_fused = |name: &str, body: Asm, expect: &str| {
+        let mut region = lower_leaf(CODE, body);
+        region.entries.retain(|&(pc, _)| pc == region.pc);
+        let ll = llvm::module_tc_addressed(&[&region], &|_| None, true, None, Default::default());
+        assert!(ll.contains(expect), "{name}: expected `{expect}` in\n{ll}");
+    };
+    check_fused("sahf_jcc", sahf_jcc(), "fcmp uno double");
+    check_fused("msvc_test_ah", msvc_test_ah(), "fcmp uge double");
+    check_fused("comi_ucomisd", comi_ucomisd(), "fcmp oge double");
+
+    // Verify all 4 cases execute identically to the interpreter across <, ==, >, -0/+0, NaN.
+    let pairs: [(f64, f64, f32, f32); 6] = [
+        (1.0, 2.0, 1.0, 2.0),
+        (2.0, 2.0, 2.0, 2.0),
+        (3.0, 2.0, 3.0, 2.0),
+        (-0.0, 0.0, -0.0, 0.0),
+        (f64::NAN, 1.0, f32::NAN, 1.0),
+        (1.0, f64::NAN, 1.0, f32::NAN),
+    ];
+    check_ir(
+        "tc_x87_fcom_predicate_fusion",
+        vec![
+            fun("sahf_jcc", sahf_jcc(), vec![]),
+            fun("msvc_test_ah", msvc_test_ah(), vec![]),
+            fun("live_ax", live_ax(), vec![]),
+            fun("comi_ucomisd", comi_ucomisd(), vec![]),
+        ],
+        pairs.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                let (a, b, fa, fb) = pairs[k];
+                ctx.memory.write::<u64>(DATA, a.to_bits());
+                ctx.memory.write::<u64>(DATA + 8, b.to_bits());
+                ctx.memory.write::<u32>(DATA + 16, fa.to_bits());
+                ctx.memory.write::<u32>(DATA + 20, fb.to_bits());
+                ctx.memory.write::<u32>(DATA + 0x100, 0);
+                ctx.memory.write::<u32>(DATA + 0x104, 0);
+            },
+            ..Hooks::none()
+        },
+        |_| {},
+    );
+}

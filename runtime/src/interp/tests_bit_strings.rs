@@ -62,7 +62,14 @@ fn a_16_bit_bit_string_touches_two_bytes() {
 #[ignore = "a_16_bit_bit_string_touches_two_bytes runs it"]
 fn two_bytes_child() {
     let n = native();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     // One page of the guest's memory with none on either side.
     let host = &mut ctx.memory[0x5_0000..][0] as *mut u8 as usize;
     let page = 0x5_0000 + (host.wrapping_neg() as u32 & (PAGE - 1)) + PAGE;
@@ -114,7 +121,14 @@ fn two_bytes_child() {
 fn bswap_r16_zeroes_low_word_as_on_processor() {
     let _serial = super::tests::serial();
     let n = native();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     // 66 0F C8+rw for AX, CX, DX, BX, BP, SI, DI (skip SP so the native harness stack stays intact).
     for rd in [0u8, 1, 2, 3, 5, 6, 7] {
         let bytes = [0x66, 0x0f, 0xc8 + rd];
@@ -149,7 +163,14 @@ fn cmovcc_reads_memory_when_condition_false() {
     use std::os::unix::process::ExitStatusExt;
 
     // Valid memory cases (16-bit and 32-bit, condition true and false).
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     let ptr = 0x2_0000u32;
     ctx.memory.write::<u32>(ptr, 0xdead_2222);
 
@@ -204,7 +225,14 @@ fn cmovcc_reads_memory_when_condition_false() {
 #[test]
 #[ignore = "cmovcc_reads_memory_when_condition_false runs it"]
 fn cmovcc_false_fault_child() {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     let host = &mut ctx.memory[0x5_0000..][0] as *mut u8 as usize;
     let page = 0x5_0000 + (host.wrapping_neg() as u32 & (PAGE - 1)) + PAGE;
     let at = &mut ctx.memory[page..][0] as *mut u8 as *mut c_void;
@@ -229,7 +257,14 @@ fn cmovcc_false_fault_child() {
 fn shld16_shrd16_match_processor() {
     let _serial = super::tests::serial();
     let n = native();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     let data = 0x3_0100u32;
     let pairs = [
         (0x1234u16, 0xabcdu16),

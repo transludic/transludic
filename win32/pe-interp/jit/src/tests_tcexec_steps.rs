@@ -131,7 +131,7 @@ struct Built {
     loaded: Loaded,
     /// Each function's module, by its address.
     texts: Vec<(u32, String)>,
-    funcs: &'static [(u32, FuncFn)],
+    funcs: runtime::CodeMap<FuncFn>,
 }
 
 fn build(name: &str, cases: &[Case]) -> Option<Built> {
@@ -258,21 +258,27 @@ fn build(name: &str, cases: &[Case]) -> Option<Built> {
             }
         }
     });
-    funcs.sort_by_key(|f| f.0);
     modules.pop();
     Some(Built {
         variants,
         code,
         loaded,
         texts: entries.into_iter().zip(modules).collect(),
-        funcs: Box::leak(funcs.into_boxed_slice()),
+        funcs: runtime::CodeMap::made(&funcs),
     })
 }
 
 impl Built {
     fn context(&self) -> Context {
         let memory = Memory::leak_new(1 << 20);
-        let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], self.funcs);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            memory,
+            runtime::CodeMap::EMPTY,
+            self.funcs,
+        );
         for (at, bytes) in &self.code {
             ctx.memory.bytes[*at as usize..][..bytes.len()].copy_from_slice(bytes);
         }

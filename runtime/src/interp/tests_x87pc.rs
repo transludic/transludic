@@ -44,7 +44,14 @@ fn decode(b: &[u8]) -> iced_x86::Instruction {
 
 /// The interpreter's result: st0's bits, or the single fst m32 stored.
 fn interp(op: &str, cw: u16, a: u64, b: u64) -> u64 {
-    let mut c = Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[]);
+    let mut c = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x1_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     c.cpu.fpu.control = cw;
     match op {
         "fld_m64" => c.memory.write::<u64>(M, a),

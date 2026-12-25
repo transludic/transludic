@@ -231,6 +231,7 @@ fn ir_interp_exit() {
                     pc: 0,
                     frame: 0,
                     next: 0,
+                    flags: u32::MAX,
                     state: [0; ir::NP],
                 })),
             ],
@@ -533,4 +534,147 @@ int main(void) {
     assert!(cmd.arg("-lm").status().unwrap().success());
     assert!(Command::new(dir.join("run")).status().unwrap().success());
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// On x86-64 register-form modules, per-function `t_X`, `f_X`, and `tcc_X` wrappers are omitted
+/// for lowered functions in favor of one `@tcir_enter` + `@tcir_bodies_<first>` table, while
+/// mixed Rust-mode callees, portable `.ll` (ARM64), `.ll-wasm32`, and flat DOS keep their
+/// wrappers intact.
+#[test]
+fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
+    use crate::{Block, BlockType, IP, Instr};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    let make_block = |pc: u32, bytes: &[u8]| {
+        let insns = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: IP::Flat(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        Block {
+            name: None,
+            ty: BlockType::Instrs(insns),
+        }
+    };
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            entry_point: 0x1000,
+            code_memory: 0x1000..0x3000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x1000, 0x2000);
+    // 0x1000 (lowered): calls 0x1010 (lowered) and 0x1020 (left in Rust mode), then ret.
+    // 0x1010 (lowered): inc eax; ret.
+    // 0x1020 (Rust mode): dec eax; ret.
+    let c1000: &[u8] = &[
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // call 0x1010
+        0xe8, 0x16, 0x00, 0x00, 0x00, // call 0x1020
+        0xc3, // ret
+    ];
+    let c1010: &[u8] = &[0x40, 0xc3];
+    let c1020: &[u8] = &[0x48, 0xc3];
+    for (pc, bytes) in [(0x1000, c1000), (0x1010, c1010), (0x1020, c1020)] {
+        state.mem.write_bytes(pc, bytes);
+        state.blocks.insert(pc, make_block(pc, bytes));
+    }
+    let funcs = vec![
+        super::func::Func {
+            entry: 0x1000,
+            blocks: BTreeSet::from([0x1000]),
+        },
+        super::func::Func {
+            entry: 0x1010,
+            blocks: BTreeSet::from([0x1010]),
+        },
+        super::func::Func {
+            entry: 0x1020,
+            blocks: BTreeSet::from([0x1020]),
+        },
+    ];
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        owner: BTreeMap::from([(0x1000, 0x1000), (0x1010, 0x1010), (0x1020, 0x1020)]),
+        funcs,
+        emitted_blocks: 3,
+        split: HashMap::new(),
+    };
+    let dir = std::env::temp_dir().join(format!("tc-shared-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cg = CodeGen::new(&state, false, true, false);
+    let mut ir = super::tcir::Ir::default();
+    for f in &part.funcs[..2] {
+        let r = cg.try_ir(f, &part, &state.blocks).unwrap();
+        cg.ir_lowered.insert(f.entry);
+        cg.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
+        ir.lowered.push((f.entry, r.blocks.len(), 1));
+        ir.regions.push(r);
+    }
+    cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None)
+        .unwrap();
+
+    // x86-64 `.ll-x86_64`: no per-function `t_X` wrappers; first module carries `@tcir_enter`
+    // and `@tcir_bodies_1000`; bodies use `hidden` visibility for PIC PC-relative offsets.
+    let x64_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-x86_64")).unwrap();
+    let x64_1 = std::fs::read_to_string(dir.join("ir/t_1010.ll-x86_64")).unwrap();
+    assert!(!x64_0.contains("@t_1000("), "{x64_0}");
+    assert!(!x64_1.contains("@t_1010("), "{x64_1}");
+    assert!(x64_0.contains("define hidden x86_regcallcc"), "{x64_0}");
+    assert!(
+        x64_0.contains("define weak_odr i64 @tcir_enter("),
+        "{x64_0}"
+    );
+    assert!(
+        x64_0.contains("@tcir_bodies_1000 = dso_local constant [2 x i32]"),
+        "{x64_0}"
+    );
+    assert!(!x64_1.contains("@tcir_enter"), "{x64_1}");
+
+    // Portable `.ll` (ARM64) and `.ll-wasm32` keep `t_X` wrappers intact.
+    let port_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
+    let wasm_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-wasm32")).unwrap();
+    assert!(port_0.contains("define dso_local i64 @t_1000("), "{port_0}");
+    assert!(wasm_0.contains("define dso_local i64 @t_1000("), "{wasm_0}");
+
+    // Generated Rust: lowered `f_1000`/`f_1010` and `tcc_1010` are gated out on x86-64,
+    // while mixed Rust-mode callee `tcc_1020` stays unconditional.
+    assert!(
+        cg.buf
+            .contains("#[cfg(not(target_arch = \"x86_64\"))]\npub fn f_1000("),
+        "{}",
+        cg.buf
+    );
+    assert!(
+        cg.buf.contains("#[cfg(not(target_arch = \"x86_64\"))]\n#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1010("),
+        "{}",
+        cg.buf
+    );
+    assert!(
+        !cg.buf.contains("#[cfg(not(target_arch = \"x86_64\"))]\n#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1020("),
+        "{}",
+        cg.buf
+    );
+    assert!(
+        cg.buf
+            .contains("#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1020("),
+        "{}",
+        cg.buf
+    );
+    let ir_funcs = cg.ir_funcs_x64.expect("x86_64 FUNCS generated");
+    assert!(
+        ir_funcs.contains("static tcir_bodies_1000: [i32; 2]"),
+        "{ir_funcs}"
+    );
+    assert!(
+        ir_funcs.contains("static FNS: [FuncFn; 1] = [f_1020]"),
+        "{ir_funcs}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,6 +1,9 @@
 //! tc IR mode's per-function object cache: module texts (the key's input) depend only on their
 //! own function and inlined dependencies, and the key (tcir_build.rs, the generated build.rs) covers every input.
 
+#[path = "tests_tcir_cache_guards.rs"]
+mod guards;
+
 use std::time::{Duration, SystemTime};
 
 use super::tcir::modules;
@@ -85,10 +88,13 @@ fn modules_one_per_function_by_entry() {
     for (n, t) in &m {
         let public = t
             .lines()
-            .filter(|l| l.starts_with("define i64 @"))
+            .filter(|l| l.starts_with("define dso_local i64 @"))
             .collect::<Vec<_>>();
         assert_eq!(public.len(), 1, "{n}: one public function per module");
-        assert!(public[0].starts_with(&format!("define i64 @{}(", n.trim_end_matches(".ll"))));
+        assert!(public[0].starts_with(&format!(
+            "define dso_local i64 @{}(",
+            n.trim_end_matches(".ll")
+        )));
     }
     let separate = texts(&[b()]);
     assert!(separate["t_2000.ll"].contains("declare i32 @tcc_1000(ptr, i32)"));
@@ -347,19 +353,31 @@ int main(void) {
         .env("TCIR_CACHE", "1")
         .env("TCIR_CACHE_DIR", d.join("cache"))
         .env("TCIR_LLC_JOBS", "1");
+    // Default (unset) enables ThinLTO on Linux ELF and wasm32; TCIR_THINLTO=0 opts out.
     // Change only the callee last. Cached caller bitcode must import the new body.
-    for (mode, hits, value) in [(0, 0, 1), (1, 0, 1), (0, 2, 1), (1, 2, 1), (1, 1, 2)] {
+    for (mode, hits, value) in [
+        (Some("0"), 0, 1),
+        (None, 0, 1),
+        (Some("0"), 2, 1),
+        (Some("1"), 2, 1),
+        (None, 1, 2),
+    ] {
+        let thin = mode != Some("0");
         let callee = region(0x1000, &[0xb8, value, 0, 0, 0, 0xc3]);
         fs::write(ir.join("t_1000.ll"), &texts(&[callee])["t_1000.ll"]).unwrap();
-        let output = run(cmd.env("TCIR_THINLTO", mode.to_string()));
+        cmd.env_remove("TCIR_THINLTO");
+        if let Some(m) = mode {
+            cmd.env("TCIR_THINLTO", m);
+        }
+        let output = run(&mut cmd);
         assert!(
             String::from_utf8_lossy(&output).contains("cargo:rerun-if-env-changed=TCIR_THINLTO")
         );
         let report = fs::read_to_string(out.join("tcir-cache.txt")).unwrap();
         assert!(report.contains(&format!("{hits} cache hits")), "{report}");
-        assert_eq!(out.join("tcir-thin.o").exists(), mode == 1);
-        assert_eq!(out.join("t_1000.bc").exists(), mode == 1);
-        assert_eq!(out.join("t_1000.o").exists(), mode == 0);
+        assert_eq!(out.join("tcir-thin.o").exists(), thin);
+        assert_eq!(out.join("t_1000.bc").exists(), thin);
+        assert_eq!(out.join("t_1000.o").exists(), !thin);
         run(Command::new("cc")
             .current_dir(&d)
             .arg(format!("-DEXPECT={value}"))
@@ -374,12 +392,28 @@ int main(void) {
             ]));
         run(&mut Command::new(d.join("run")));
     }
+    // Unsupported targets fall back when unset and reject explicit TCIR_THINLTO=1.
     let bad = cmd
-        .env("TARGET", "aarch64-unknown-linux-gnu")
+        .env("TCIR_THINLTO", "1")
+        .env("TARGET", "aarch64-apple-darwin")
         .output()
         .unwrap();
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("TCIR_THINLTO=1 requires"));
+    // Linux AArch64 also supports default ThinLTO without x86-only backend flags.
+    let valid_ll = fs::read_to_string(ir.join("t_2000.ll-x86_64")).unwrap();
+    fs::write(ir.join("t_2000.ll"), valid_ll).unwrap();
+    let aarch64 = cmd
+        .env_remove("TCIR_THINLTO")
+        .env("TARGET", "aarch64-unknown-linux-gnu")
+        .output()
+        .unwrap();
+    assert!(
+        aarch64.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aarch64.stderr)
+    );
+    assert!(out.join("tcir-thin.o").exists());
     fs::remove_dir_all(&d).unwrap();
 }
 
@@ -566,7 +600,7 @@ fn inline_leaf_cache_dependencies() {
     let linked = &rendered["t_2000.ll"];
     assert_eq!(linked.matches("call i64 @t_1000(").count(), 2);
     assert!(linked.contains("define internal i64 @t_1000("));
-    assert!(rendered["t_1000.ll"].contains("define i64 @t_1000("));
+    assert!(rendered["t_1000.ll"].contains("define dso_local i64 @t_1000("));
     assert_eq!(rendered, texts(&[c(), a(), caller()]));
     let changed = texts(&[caller(), region(0x1000, &[0xb8, 2, 0, 0, 0, 0xc3]), c()]);
     assert_ne!(linked, &changed["t_2000.ll"]);
@@ -607,7 +641,7 @@ fn inline_leaf_cache_dependencies() {
             assert!(caller.contains("call i32 @tcc_1000("), "case {case}");
         } else {
             // A nested call or guard requires full exit processing.
-            assert!(caller.contains("declare i64 @t_1000("));
+            assert!(caller.contains("declare dso_local i64 @t_1000("));
             assert!(caller.contains("call i32 @tcir_finish("));
         }
     }
@@ -637,7 +671,7 @@ fn inline_tiny_siblings() {
     let other = region(0x3000, &[0x0f, 0x31, 0xc3]); // rdtsc; ret
     let mixed = linked(&[caller, a(), other]);
     assert!(mixed.contains("define internal i64 @t_1000("));
-    assert!(mixed.contains("declare i64 @t_3000("));
+    assert!(mixed.contains("declare dso_local i64 @t_3000("));
     assert!(mixed.contains("call i32 @tcir_finish("));
 }
 

@@ -85,6 +85,14 @@ const _: () = {
     assert!(offset_of!(MMX, mm7) == 7 * size_of::<crate::M64>());
 };
 
+/// Signed byte offset of `Context::func_cache` from `Context::cpu` (which compiled code
+/// receives as `%st`): lets the shared x86-64 `@tr_via` stub probe `func_cache` directly in
+/// register ABI without spilling guest registers to `%st`.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static tcir_func_cache_off: i64 = (std::mem::offset_of!(Context, func_cache) as i64)
+    - (std::mem::offset_of!(Context, cpu) as i64);
+
 /// A compiled function: (st, mem, entry) -> (exit kind << 32) | pc.
 ///
 /// `C-unwind`, as are the C entries (`tcc_X`, `tcir_dispatch`): a panic below compiled code
@@ -240,11 +248,54 @@ fn run(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     finish(ctx, func, r)
 }
 
+/// Shared Rust entry for register-form IR bodies (`IrBodies`): checks call depth, clears flags
+/// per the entry's rule (`IR_FLAGS_*`), invokes the shared LLVM adapter `tcir_enter(st, mem,
+/// entry, body)`, and handles non-RET exits. Replaces per-function `f_X` wrappers on x86-64.
+#[inline(never)]
+pub fn enter_body(
+    ctx: &mut Context,
+    entry: u32,
+    body: *const u8,
+    flags: u8,
+    enter: crate::codemap::EnterFn,
+) -> u32 {
+    if ctx.depth >= crate::interrupt::max_depth() {
+        return entry;
+    }
+    match flags {
+        crate::codemap::IR_FLAGS_CLEAR => ctx.cpu.flags = crate::Flags::empty(),
+        crate::codemap::IR_FLAGS_CLEAR_DF => ctx.cpu.flags.remove(crate::Flags::DF),
+        _ => {}
+    }
+    let expect_zero = flags != crate::codemap::IR_FLAGS_KEEP;
+    let entry_ret = if expect_zero {
+        ctx.memory.read::<u32>(ctx.cpu.regs.esp)
+    } else {
+        0
+    };
+    ctx.depth += 1;
+    let mem = ctx.memory.base_ptr();
+    let st = cpu_ptr(ctx);
+    let r = unsafe { enter(st, mem, entry, body) };
+    let r = if expect_zero && r == 0 {
+        u64::from(entry_ret)
+    } else {
+        r
+    };
+    let ret = if (r >> 32) as u32 == EXIT_RET {
+        r as u32
+    } else {
+        finish(ctx, entry, r)
+    };
+    ctx.depth -= 1;
+    ret
+}
+
 #[test]
 fn translated_exit_kinds() {
     use crate::Flags;
     use crate::exit_kind::{self, pack};
-    use crate::machine::{Target, func_slot};
+    use crate::machine::{FuncCacheSlot, Target, func_slot};
 
     // `call_leaf` reads the process-wide bound on nested calls (interrupt::max_depth), which
     // an interpreter test holds at 0 from its interrupt request until it is served: a leaf
@@ -265,7 +316,7 @@ fn translated_exit_kinds() {
     assert_eq!(exit_kind::unpack(PC as u64), (EXIT_RET, PC));
     let mut ctx = crate::test_context();
     ctx.depth = 7;
-    ctx.func_cache[func_slot(PC)] = (PC, Some(Target::Func(tail, PC)));
+    ctx.func_cache[func_slot(PC)] = FuncCacheSlot::from_pair(PC, Some(Target::Func(tail, PC)));
     // Every kind there is: what `enter` does with the ones tc code may return, and that it
     // refuses each of the others by number. (EXIT_GAP and EXIT_GUARD run the interpreter:
     // theseus-jit tests_tcexec.rs tc_ir_gap_returns.)
@@ -314,6 +365,51 @@ fn translated_exit_kinds() {
             _ => assert!(r.is_err(), "{name}: a leaf's wrapper accepted it"),
         }
     }
+    // Shared `enter_body` honors depth refusal, flag modes, and all exit kinds.
+    unsafe extern "C-unwind" fn shared_body(
+        st: *mut u8,
+        _: *mut u8,
+        entry: u32,
+        body: *const u8,
+    ) -> u64 {
+        let ctx = unsafe { ctx_of(st) };
+        ctx.cpu.regs.ebx = body as usize as u32 ^ entry;
+        pack(ctx.cpu.regs.eax, PC)
+    }
+    let sentinel = 0x1234usize as *const u8;
+    for (mode, want_flags) in [
+        (crate::codemap::IR_FLAGS_CLEAR, Flags::empty()),
+        (crate::codemap::IR_FLAGS_CLEAR_DF, Flags::CF),
+        (crate::codemap::IR_FLAGS_KEEP, Flags::DF | Flags::CF),
+    ] {
+        ctx.depth = 7;
+        ctx.unwinding = false;
+        ctx.cpu.flags = Flags::DF | Flags::CF;
+        ctx.cpu.regs.eax = EXIT_RET;
+        assert_eq!(
+            enter_body(&mut ctx, 0x1000, sentinel, mode, shared_body),
+            PC
+        );
+        assert_eq!(ctx.cpu.flags, want_flags);
+        assert_eq!(ctx.cpu.regs.ebx, 0x1234 ^ 0x1000);
+        assert_eq!(ctx.depth, 7);
+    }
+    // Refused at depth bound: returns entry without touching flags or invoking body.
+    ctx.depth = crate::interrupt::max_depth();
+    ctx.cpu.flags = Flags::DF | Flags::CF;
+    ctx.cpu.regs.ebx = 0;
+    assert_eq!(
+        enter_body(
+            &mut ctx,
+            0x2000,
+            sentinel,
+            crate::codemap::IR_FLAGS_CLEAR,
+            shared_body
+        ),
+        0x2000
+    );
+    assert_eq!(ctx.cpu.flags, Flags::DF | Flags::CF);
+    assert_eq!(ctx.cpu.regs.ebx, 0);
 }
 
 /// Complete an unexpected result from a directly called IR primary entry.
@@ -666,8 +762,9 @@ pub unsafe extern "C-unwind" fn tcir_rep_stos(st: *mut u8, size: u32) {
 pub unsafe fn cached_leaf(st: *mut u8, pc: u32, f: FuncFn) -> u32 {
     use crate::machine::{Target, func_slot};
     let ctx = unsafe { ctx_of(st) };
-    matches!(ctx.func_cache[func_slot(pc)], (a, Some(Target::Func(g, entry)))
-        if a == pc && entry == pc && std::ptr::fn_addr_eq(f,g)) as u32
+    let slot = ctx.func_cache[func_slot(pc)];
+    matches!(slot.target(), Some(Target::Func(g, entry))
+        if slot.pc == pc && entry == pc && std::ptr::fn_addr_eq(f, g)) as u32
 }
 
 /// A call from compiled code to an address it has no C entry for (an indirect call, a builtin,
@@ -708,6 +805,20 @@ pub unsafe extern "C-unwind" fn tcir_left(st: *mut u8, pc: u32) -> u64 {
 pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
     let ctx = unsafe { ctx_of(st) };
     let pc = ctx.dispatch(target);
+    left(ctx, pc)
+}
+
+/// Direct Win32 import invocation from a verified IAT call site, bypassing `Context::dispatch`
+/// hash lookup and `func_cache` probing while preserving depth/interrupt serving,
+/// `BUILTIN_HOOK`, `code_epoch`, `eip_context`, redirects, and `unwinding`.
+///
+/// # Safety
+/// As for `tcir_left`, and `func` must be a valid `ContFn` pointer from the program's IAT table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    let func = unsafe { std::mem::transmute::<*const u8, crate::ContFn>(func) };
+    let pc = ctx.run_builtin(func);
     left(ctx, pc)
 }
 

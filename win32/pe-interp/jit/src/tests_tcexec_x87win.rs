@@ -4128,7 +4128,14 @@ fn tc_x87_window_trig() {
     ) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     ctx.memory.bytes[CODE as usize..CODE as usize + bytes.len()].copy_from_slice(&bytes);
     init(&mut ctx, 0);
     ctx.cpu.fpu.control = 0x027f;

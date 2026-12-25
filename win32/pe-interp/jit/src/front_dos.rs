@@ -374,7 +374,7 @@ impl Fe<'_> {
     /// A runtime operation that may read and change the whole CPU: the state goes there and is
     /// read back.
     fn call_dos(&mut self, id: u32, a: V, b: V) -> V {
-        let state = Some(Box::new(self.state(TRACKED)));
+        let state = Some(Box::new(self.state(TRACKED, true)));
         let v = self.emit(Op::Dos { id, a, b, state });
         self.reload();
         v

@@ -124,7 +124,14 @@ fn context(p: &Prog) -> Context {
     set_enabled(true);
     add_code_range(CODE, CODE + 0x800, true);
     add_code_range(LONG, LONG + 0x1000, true);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), BLOCKS, &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::made(BLOCKS),
+        runtime::CodeMap::EMPTY,
+    );
     for (k, f) in &p.code {
         put(&mut ctx, at(*k), *f);
     }

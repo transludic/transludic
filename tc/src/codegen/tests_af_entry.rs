@@ -1,0 +1,299 @@
+//! Point 3B merge audit test: functions whose entry reads AF (`aaa`, `aas`, `daa`, `das`,
+//! `lahf`, `pushf`, `pushfd`) are marked as entry flag readers by `func::flag_modes` and
+//! `callflags::marks`, so `IrBodies` uses `IR_FLAGS_CLEAR_DF` instead of `IR_FLAGS_CLEAR`
+//! (which would otherwise wipe AF on entry via `enter_body`).
+
+use super::func::{Func, Partition};
+use super::tcir::Ir;
+use super::{CodeGen, callflags};
+use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[test]
+fn af_reading_entry_functions_get_read_mark() {
+    // 32-bit x86 encodings for every AF reader + an ordinary non-reading function.
+    let funcs_code: &[(u32, &str, &[u8])] = &[
+        (0x1000, "add_only", &[0x83, 0xc0, 0x01, 0xc3]), // add eax, 1; ret
+        (0x1010, "aaa", &[0x37, 0xc3]),                  // aaa; ret
+        (0x1020, "aas", &[0x3f, 0xc3]),                  // aas; ret
+        (0x1030, "daa", &[0x27, 0xc3]),                  // daa; ret
+        (0x1040, "das", &[0x2f, 0xc3]),                  // das; ret
+        (0x1050, "lahf", &[0x9f, 0xc3]),                 // lahf; ret
+        (0x1060, "pushfd", &[0x9c, 0x58, 0xc3]),         // pushfd; pop eax; ret
+        (0x1070, "pushf", &[0x66, 0x9c, 0x66, 0x58, 0xc3]), // pushfw; pop ax; ret
+        (0x1080, "clc_daa", &[0xf8, 0x27, 0xc3]),        // clc; daa; ret
+        (0x1090, "stc_das", &[0xf9, 0x2f, 0xc3]),        // stc; das; ret
+        (0x10a0, "bt_aaa", &[0x0f, 0xba, 0xe0, 0x00, 0x37, 0xc3]), // bt eax, 0; aaa; ret
+        (0x10b0, "inc_aaa", &[0x40, 0x37, 0xc3]),        // inc eax; aaa; ret (inc kills AF)
+        (0x10c0, "inc_daa", &[0x40, 0x27, 0xc3]),        // inc eax; daa; ret (reads CF, not AF)
+    ];
+
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x1000, 0x1000);
+    let mut blocks = HashMap::new();
+    let mut funcs = Vec::new();
+    let mut owner = BTreeMap::new();
+    for &(pc, _, bytes) in funcs_code {
+        state.mem.write_bytes(pc, bytes);
+        let instrs = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: state.module.local_addr(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        blocks.insert(
+            pc,
+            Block {
+                name: None,
+                ty: BlockType::Instrs(instrs),
+            },
+        );
+        owner.insert(pc, pc);
+        funcs.push(Func {
+            entry: pc,
+            blocks: BTreeSet::from([pc]),
+        });
+    }
+    let part = Partition {
+        jump_targets: HashMap::new(),
+        emitted_blocks: blocks.len(),
+        funcs,
+        owner,
+        split: HashMap::new(),
+    };
+
+    let super::flaglive::CallFlags::Readers { entry, ret } =
+        super::func::flag_modes(&part, &blocks, &Default::default())
+    else {
+        unreachable!("expected CallFlags::Readers");
+    };
+    let (af_entry, _af_ret) = super::func::af_modes(&part, &blocks, &Default::default());
+
+    assert!(
+        !entry.contains(&0x1000),
+        "ordinary `add eax, 1; ret` must NOT be marked as reading entry flags"
+    );
+    assert!(!af_entry.contains(&0x1000));
+    // `inc eax; aaa; ret`: `inc` defines AF (leaves CF alone) and `aaa` reads AF only -> neither
+    // AF nor CF is live at entry.
+    assert!(
+        !entry.contains(&0x10b0) && !af_entry.contains(&0x10b0),
+        "`inc eax; aaa; ret` kills AF before reading it and must NOT be in entry or af_entry"
+    );
+    // `inc eax; daa; ret`: `inc` kills AF, `daa` still reads CF -> in `entry`, NOT in `af_entry`.
+    assert!(
+        entry.contains(&0x10c0),
+        "`inc eax; daa; ret` reads CF at entry"
+    );
+    assert!(
+        !af_entry.contains(&0x10c0),
+        "`inc eax; daa; ret` kills AF before `daa` and must NOT be in af_entry"
+    );
+    for &(pc, name, _) in &funcs_code[1..10] {
+        assert!(
+            entry.contains(&pc),
+            "{name} ({pc:#x}) must be in flag_modes `entry` so enter_body preserves AF"
+        );
+        assert!(
+            af_entry.contains(&pc),
+            "{name} ({pc:#x}) must be in af_modes `af_entry`"
+        );
+    }
+
+    // Also verify `callflags::marks` propagates `entry` into `marks.read`.
+    let mut cg = CodeGen::new(&state, false, false, false);
+    cg.ir_call_flags = Some((entry, ret));
+    let mut ir = Ir::default();
+    for f in &part.funcs {
+        ir.regions
+            .push(cg.try_ir(f, &part, &blocks).expect("lowered"));
+    }
+    let image: Vec<u8> = funcs_code.iter().flat_map(|f| f.0.to_le_bytes()).collect();
+    let exports: Vec<u32> = funcs_code.iter().map(|f| f.0).collect();
+    let marks = callflags::marks(
+        &ir,
+        &part,
+        &blocks,
+        &image,
+        &exports,
+        None,
+        &HashMap::new(),
+        cg.ir_call_flags.as_ref(),
+    )
+    .expect("callflags::marks");
+    assert!(!marks.read.contains(&0x1000));
+    assert!(!marks.read.contains(&0x10b0));
+    assert!(marks.read.contains(&0x10c0));
+    for &(pc, name, _) in &funcs_code[1..10] {
+        assert!(
+            marks.read.contains(&pc),
+            "{name} ({pc:#x}) must be in marks.read (IR_FLAGS_CLEAR_DF)"
+        );
+    }
+}
+
+/// Cross-function and split-chunk AF propagation in `func::af_modes` and `func::flag_modes`.
+#[test]
+fn af_modes_cross_function_and_split_chunks() {
+    // 0x2000: caller -> call 0x2020 (aaa_callee); ret
+    // 0x2010: tail_caller -> add al, 9; jmp 0x2020 (aaa_callee)
+    // 0x2020: aaa_callee -> aaa; ret
+    // 0x2030: ret_caller -> call 0x2040 (ret_callee); clc; daa; ret
+    // 0x2040: ret_callee -> add al, 9; ret
+    // 0x2050: split chunk 1 (whole=0x2050) -> add al, 9; jmp 0x2060
+    // 0x2060: split chunk 2 (whole=0x2050) -> clc; daa; ret
+    // 0x2070: ordinary -> add eax, ecx; ret
+    let funcs_code: &[(u32, &[u8])] = &[
+        (0x2000, &[0x04, 0x09, 0xe8, 0x19, 0x00, 0x00, 0x00, 0xc3]), // add al, 9; call 0x2020; ret
+        (0x2010, &[0x04, 0x09, 0xe9, 0x09, 0x00, 0x00, 0x00]),       // add al, 9; jmp 0x2020
+        (0x2020, &[0x37, 0xc3]),                                     // aaa; ret
+        (0x2030, &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xf8, 0x27, 0xc3]), // call 0x2040; clc; daa; ret
+        (0x2040, &[0x04, 0x09, 0xc3]),                               // add al, 9; ret
+        (0x2050, &[0x04, 0x09, 0xe9, 0x09, 0x00, 0x00, 0x00]),       // add al, 9; jmp 0x2060
+        (0x2060, &[0xf8, 0x27, 0xc3]),                               // clc; daa; ret
+        (0x2070, &[0x01, 0xc8, 0xc3]),                               // add eax, ecx; ret
+    ];
+
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x2000, 0x1000);
+    let mut blocks = HashMap::new();
+    let mut funcs = Vec::new();
+    let mut owner = BTreeMap::new();
+    for &(pc, bytes) in funcs_code {
+        state.mem.write_bytes(pc, bytes);
+        let instrs = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: state.module.local_addr(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        blocks.insert(
+            pc,
+            Block {
+                name: None,
+                ty: BlockType::Instrs(instrs),
+            },
+        );
+        owner.insert(pc, pc);
+        funcs.push(Func {
+            entry: pc,
+            blocks: BTreeSet::from([pc]),
+        });
+    }
+    let part = Partition {
+        jump_targets: HashMap::new(),
+        emitted_blocks: blocks.len(),
+        funcs,
+        owner,
+        split: HashMap::from([(0x2050, 0x2050), (0x2060, 0x2050)]),
+    };
+
+    let (af_entry, af_ret) = super::func::af_modes(&part, &blocks, &Default::default());
+    assert!(af_entry.contains(&0x2020), "aaa_callee reads AF at entry");
+    assert!(
+        !af_entry.contains(&0x2000),
+        "caller kills AF via `add al, 9` before call"
+    );
+    assert!(
+        !af_entry.contains(&0x2010),
+        "tail_caller kills AF via `add al, 9` before jmp"
+    );
+    assert!(
+        af_ret.contains(&0x2040),
+        "ret_callee must return AF to `call; clc; daa` caller"
+    );
+    assert!(
+        !af_entry.contains(&0x2040),
+        "ret_callee does not read AF at entry"
+    );
+    assert!(
+        af_entry.contains(&0x2060),
+        "split chunk 2 reads AF at entry"
+    );
+    assert!(
+        !af_entry.contains(&0x2070) && !af_ret.contains(&0x2070),
+        "ordinary fn has no AF"
+    );
+
+    // Also verify `flag_modes` marks `ret_callee` as returning flags because `clc; daa` reads AF.
+    let super::flaglive::CallFlags::Readers { entry, ret } =
+        super::func::flag_modes(&part, &blocks, &Default::default())
+    else {
+        unreachable!("expected CallFlags::Readers");
+    };
+    assert!(entry.contains(&0x2020));
+    assert!(entry.contains(&0x2060));
+    assert!(ret.contains(&0x2040));
+    assert!(!entry.contains(&0x2070) && !ret.contains(&0x2070));
+}
+
+/// `callflags::marks` rejects undefined AF reads after an indirect call (`call eax; aaa` and
+/// `call eax; clc; daa`) just as it rejects undefined CF/ZF reads.
+#[test]
+fn callflags_rejects_undefined_af_after_indirect_call() {
+    for (name, bytes) in [
+        ("call_eax_aaa", &[0xffu8, 0xd0, 0x37, 0xc3][..]),
+        ("call_eax_clc_daa", &[0xffu8, 0xd0, 0xf8, 0x27, 0xc3][..]),
+    ] {
+        let mut state = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.mem.reserve("code".into(), 0x3000, 0x1000);
+        state.mem.write_bytes(0x3000, bytes);
+        let instrs = iced_x86::Decoder::with_ip(32, bytes, 0x3000, 0)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: state.module.local_addr(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        let blocks = HashMap::from([(
+            0x3000,
+            Block {
+                name: None,
+                ty: BlockType::Instrs(instrs),
+            },
+        )]);
+        let part = Partition {
+            jump_targets: HashMap::new(),
+            emitted_blocks: 1,
+            funcs: vec![Func {
+                entry: 0x3000,
+                blocks: BTreeSet::from([0x3000]),
+            }],
+            owner: BTreeMap::from([(0x3000, 0x3000)]),
+            split: HashMap::new(),
+        };
+        let cg = CodeGen::new(&state, false, false, false);
+        let mut ir = Ir::default();
+        ir.regions
+            .push(cg.try_ir(&part.funcs[0], &part, &blocks).expect("lowered"));
+        let err = callflags::marks(&ir, &part, &blocks, &[], &[], None, &HashMap::new(), None)
+            .expect_err(&format!("{name}: expected undefined AF read error"));
+        assert!(
+            err.contains("AF") && err.contains("0x3000"),
+            "{name}: error should mention AF and call at 0x3000, got: {err}"
+        );
+    }
+}

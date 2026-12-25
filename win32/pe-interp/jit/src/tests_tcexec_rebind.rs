@@ -38,7 +38,14 @@ unsafe extern "C" fn cached(st: *mut u8) -> u32 {
 /// call of the inlined function and 10 for each of its replacement.
 fn rebind(leaf: Asm, shape: &str) {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -80,15 +87,15 @@ fn rebind(leaf: Asm, shape: &str) {
         return;
     };
     for fault in [TRIPS, 0, 1, TRIPS - 1] {
-        ctx.funcs = &[(LEAF, old)];
-        ctx.func_cache.fill((0, None));
+        ctx.funcs = runtime::CodeMap::made(&[(LEAF, old)]);
+        ctx.clear_func_cache();
         init(&mut ctx, 0);
         ctx.unwinding = false;
         let r = &mut ctx.cpu.regs;
         (r.eax, r.ecx, r.edx, r.ebx) = (0, 0, 0, TRIPS);
         (r.esi, r.ebp) = (fault, 0);
         let mut pc = 0;
-        let faults = with_rebind(&[(LEAF, new)], || {
+        let faults = with_rebind(runtime::CodeMap::made(&[(LEAF, new)]), || {
             with_div_mode(DivMode::Rebind, || {
                 pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
             })

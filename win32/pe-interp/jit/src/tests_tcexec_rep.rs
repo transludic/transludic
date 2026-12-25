@@ -487,20 +487,14 @@ pub(crate) fn optimized(ll: &str, name: &str) -> Option<String> {
     let opt = crate::tests_ir::tool("opt")?;
     let n = FILES.fetch_add(1, Ordering::Relaxed);
     let src = std::env::temp_dir().join(format!("theseus-{name}-{}-{n}.ll", std::process::id()));
+    let to = src.with_extension("opt.ll");
     std::fs::write(&src, ll).unwrap();
-    let out = std::process::Command::new(opt)
-        .args(crate::tests_tcexec_opt::opt_args(ll))
-        .args(["-S", "-o", "-"])
-        .arg(&src)
-        .output()
-        .expect("opt");
-    let _ = std::fs::remove_file(&src);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Some(String::from_utf8(out.stdout).unwrap())
+    crate::tests_tcexec_opt::optimize(opt.as_ref(), ll, &src, &to, &["-S"]);
+    let text = std::fs::read_to_string(&to).unwrap();
+    for f in [&src, &to] {
+        let _ = std::fs::remove_file(f);
+    }
+    Some(text)
 }
 
 /// A count the block sets itself: no elements, one, the most that run in line and one more.
@@ -767,7 +761,7 @@ fn tc_rep_movs_code_copy() {
             }
             // Dispatch goes by the program's functions; each run copies to its own place, as
             // the records and what dispatch remembers of an address outlast it.
-            ctx.funcs = &FUNCS;
+            ctx.funcs = runtime::CodeMap::made(&FUNCS);
             ctx.cpu.regs.ebp = 0xD_8000 + 0x1000 * n as u32 + 0x40 * k as u32;
         };
         let oracle = |_: &str, _: usize, c: &crate::tests_tcexec_fns::Out, _: &_| {

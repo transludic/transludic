@@ -26,12 +26,12 @@ unsafe extern "C" {
 }
 
 /// The guest's memory, and a page behind it that no access may reach.
-struct Guest(*mut c_void);
+pub(crate) struct Guest(pub(crate) *mut c_void);
 
 impl Guest {
     const LEN: usize = (1 << 32) + 4096;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         const READ_WRITE: c_int = 1 | 2;
         const PRIVATE_ANONYMOUS_NORESERVE: c_int = 2 | 0x20 | 0x4000;
         let flags = PRIVATE_ANONYMOUS_NORESERVE;
@@ -45,7 +45,7 @@ impl Guest {
         Self(base)
     }
 
-    fn at<T>(&self, addr: u32) -> *mut T {
+    pub(crate) fn at<T>(&self, addr: u32) -> *mut T {
         unsafe { self.0.byte_add(addr as usize).cast() }
     }
 
@@ -96,7 +96,14 @@ fn scalar_store_with_a_stream_across_4gb() {
     let _serial = crate::tests_exec::serial();
     let guest = Guest::new();
     // Only its registers are used.
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for single in [true, false] {
         let size = if single { 4 } else { 8 };
         let code = b(move |a| {

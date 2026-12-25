@@ -43,7 +43,7 @@ fn send() {
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
     let blocks = crate::reserved::with_reserved(vec![(WNDPROC, wndproc as ContFn)]);
-    ctx.blocks = Box::leak(blocks.into_boxed_slice());
+    ctx.blocks = blocks;
     crate::guest::write_bytes(&mut ctx.memory, NAME, b"sent\0");
     for i in 0..10 {
         ctx.memory.write::<u32>(CLASS + 4 * i, 0);

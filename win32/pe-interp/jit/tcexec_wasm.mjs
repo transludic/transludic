@@ -287,7 +287,14 @@ function diff(got, want, mask, nan, ccMask = 0xffff) {
         const live = 8 * Math.min(8, want.readUInt32LE(X87_TOP));
         o = firstApart(g.subarray(live), w.subarray(live), 8);
         if (o >= 0) o += live;
-      } else if (nan && ['eax..ebp', 'xmm0-7', 'data window', 'stack window'].includes(name)) {
+      } else if (name === 'stack window') {
+        const esp = want.readUInt32LE(4 + 6 * 4);
+        const STACK = 0xf0000;
+        const STACK_LO = STACK - 0x200;
+        const skip = esp >= STACK_LO && esp <= STACK + 4 ? Math.min(esp, STACK) - STACK_LO : 0;
+        o = firstApart(g.subarray(skip), w.subarray(skip), nan ? nan[1] : 0);
+        if (o >= 0) o += skip;
+      } else if (nan && ['eax..ebp', 'xmm0-7', 'data window'].includes(name)) {
         o = firstApart(g, w, nan[name.endsWith('window') ? 1 : 0]);
       } else {
         o = firstApart(g, w, 0);

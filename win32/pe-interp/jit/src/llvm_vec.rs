@@ -341,12 +341,38 @@ pub(super) fn copy(out: &mut String, lanes: Lanes, into: bool, tag: &str) {
             }
         }
     }
-    // mm r: the low 8 bytes of its M64 (`%mmb<r>`, the prologue's).
+    // mm r: the low 8 bytes of its M64, computed on demand so MMX base pointers
+    // don't stay live across loops when MMX registers are only copied at boundaries.
+    if lanes & MM != 0 {
+        let _ = writeln!(out, "  %{tag}_mmo = load i64, ptr @tcir_mmx_off, align 8");
+        if (lanes >> 36) != 0 {
+            let _ = writeln!(
+                out,
+                "  %{tag}_mms = load i64, ptr @tcir_mmx_stride, align 8"
+            );
+        }
+    }
     for r in 0..8 {
+        let set = lanes >> (32 + 4 * r) & 3;
+        if set == 0 {
+            continue;
+        }
+        let base = format!("%{tag}_mmb{r}");
+        if r == 0 {
+            let _ = writeln!(
+                out,
+                "  {base} = getelementptr inbounds i8, ptr %st, i64 %{tag}_mmo"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  %{tag}_mmk{r} = mul i64 %{tag}_mms, {r}\n  %{tag}_mmq{r} = add i64 %{tag}_mmo, %{tag}_mmk{r}\n  {base} = getelementptr inbounds i8, ptr %st, i64 %{tag}_mmq{r}"
+            );
+        }
         let mut piece = |l: u32, ty| {
-            parts.push((format!("%mmb{r}"), 4 * l, "%vs", S_MM + 8 * r + 4 * l, ty));
+            parts.push((base.clone(), 4 * l, "%vs", 8 * r + 4 * l, ty));
         };
-        match lanes >> (32 + 4 * r) & 3 {
+        match set {
             3 => piece(0, "<2 x i32>"),
             1 => piece(0, "i32"),
             2 => piece(1, "i32"),

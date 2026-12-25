@@ -3,7 +3,7 @@
 //! arguments popped and its `redirect` followed; one that code returned to is only gone to,
 //! although both are in the same table (issue 3048).
 
-use crate::{Cont, Context, FuncFn, RETURN_FROM_X86_ADDR32};
+use crate::{CodeMap, Cont, Context, FuncFn, RETURN_FROM_X86_ADDR32};
 
 /// A function, which calls the builtin and goes on at AFTER.
 const FUNC: u32 = 0x1000;
@@ -91,14 +91,14 @@ static FUNCS: [(u32, FuncFn); 4] = [
 /// Call `f` from the host with `edx`, its calls at the bound (u32::MAX here) or not.
 fn run(f: u32, edx: u32, at_bound: bool) -> Context {
     let mut ctx = crate::test_context();
-    ctx.funcs = &FUNCS;
-    ctx.blocks = &[
+    ctx.funcs = CodeMap::made(&FUNCS);
+    ctx.blocks = CodeMap::made(&[
         (BUILTIN, builtin),
         (CALLS_BACK, calls_back),
         (REDIRECTS, redirects),
         (CONTINUATION, continuation),
         (RETURN_FROM_X86_ADDR32, marker),
-    ];
+    ]);
     ctx.cpu.regs.esp = STACK;
     ctx.cpu.regs.edx = edx;
     ctx.depth = if at_bound { u32::MAX } else { 0 };
@@ -151,7 +151,7 @@ fn a_continuation_is_not_called() {
 #[test]
 fn a_builtin_at_the_bound_is_not_handed_back() {
     let mut ctx = crate::test_context();
-    ctx.blocks = &[(BUILTIN, builtin), (RETURN_FROM_X86_ADDR32, marker)];
+    ctx.blocks = CodeMap::made(&[(BUILTIN, builtin), (RETURN_FROM_X86_ADDR32, marker)]);
     ctx.cpu.regs.esp = STACK;
     ctx.depth = u32::MAX;
     ctx.push32(5);

@@ -412,8 +412,8 @@ mod link {
             0,
             0,
             ctx.memory.unsafe_clone(),
-            &[],
-            &[],
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
         )));
         let handler: Handler = Box::new(move |kind, words| {
             let mut ctx = vm.lock().unwrap_or_else(|e| e.into_inner());

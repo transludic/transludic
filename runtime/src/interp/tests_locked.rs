@@ -31,7 +31,14 @@ fn turn_mode_locked_op_on_page_0_is_reported() {
         "turn mode is the default"
     );
     for bytes in LOCKED_ON_PAGE_0 {
-        let mut c = Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[]);
+        let mut c = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(0x1_0000),
+            crate::CodeMap::EMPTY,
+            crate::CodeMap::EMPTY,
+        );
         c.memory.null_page = true;
         let n = crate::memory::null_page_accesses();
         step(&mut c, &decode(bytes));
@@ -47,7 +54,14 @@ fn turn_mode_locked_op_on_page_0_is_reported() {
 fn atomic_path_on_page_0_is_reported() {
     let _serial = super::tests::serial();
     for bytes in LOCKED_ON_PAGE_0 {
-        let mut c = Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[]);
+        let mut c = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(0x1_0000),
+            crate::CodeMap::EMPTY,
+            crate::CodeMap::EMPTY,
+        );
         c.memory.null_page = true;
         c.cpu.regs.eax = 5;
         let n = crate::memory::null_page_accesses();
@@ -67,7 +81,14 @@ fn xchg_in_vga_window_reaches_the_planes() {
     let _serial = super::tests::serial();
     let xchg = decode(&[0x87, 0x05, 0x00, 0x00, 0x0a, 0x00]);
     for atomic in [false, true] {
-        let mut c = Context::new(CPU::default(), 0, 0, Memory::leak_new(0x20_0000), &[], &[]);
+        let mut c = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(0x20_0000),
+            crate::CodeMap::EMPTY,
+            crate::CodeMap::EMPTY,
+        );
         c.memory.null_page = false;
         let mut window = vec![0u8; 0x1_0000];
         crate::vga_planar::set_active(true, &mut window);
@@ -92,7 +113,14 @@ fn xchg_in_vga_window_reaches_the_planes() {
 #[test]
 fn atomic_path_matches_ordinary_results() {
     let _serial = super::tests::serial();
-    let mut c = Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[]);
+    let mut c = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x1_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     c.memory.null_page = false;
     c.memory.write::<u32>(0x2000, 7);
     c.cpu.regs.eax = 3;

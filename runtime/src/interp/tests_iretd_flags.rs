@@ -15,7 +15,14 @@ impl RealHost for NoHost {
 fn real_mode_iretd_and_iret_mask_reserved_rf_vm_and_force_bit1() {
     let mut mem = Memory::leak_new(1 << 20);
     mem.null_page = false;
-    let mut ctx = Context::new(CPU::default(), 0, 0, mem, &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        mem,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
 
     // 1. Real-mode iretd (66 cf) with 0xffff_ffff on stack: reserved bits, RF (bit 16), VM
     //    (bit 17), VIF (19), VIP (20) must be cleared; bit 1 must be 1; IF and IOPL writable.

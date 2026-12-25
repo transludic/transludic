@@ -124,6 +124,16 @@ pub enum Reach {
     Found,
 }
 
+impl Reach {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Reach::Direct => "direct",
+            Reach::Pointer => "pointer",
+            Reach::Found => "found",
+        }
+    }
+}
+
 /// A stepped instruction, for `ir/steps.txt`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Site {
@@ -249,6 +259,27 @@ fn reached(
     at
 }
 
+/// How the translator came to each instruction of a Windows module.
+pub(super) fn reach(
+    m: &crate::WindowsModule,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> impl Fn(u32) -> Reach {
+    let roots = m.exports.iter().copied().chain([m.entry_point]);
+    let direct = reached(roots, part, blocks);
+    let named = m.reloc_entries.iter().chain(&m.reloc_pointers).copied();
+    let pointer = reached(named, part, blocks);
+    move |at| {
+        if direct.contains(&at) {
+            Reach::Direct
+        } else if pointer.contains(&at) {
+            Reach::Pointer
+        } else {
+            Reach::Found
+        }
+    }
+}
+
 /// Fill in each site's `reach`.
 pub(super) fn mark_reach(
     sites: &mut [Site],
@@ -260,18 +291,9 @@ pub(super) fn mark_reach(
     if sites.is_empty() {
         return;
     }
-    let roots = m.exports.iter().copied().chain([m.entry_point]);
-    let direct = reached(roots, part, blocks);
-    let named = m.reloc_entries.iter().chain(&m.reloc_pointers).copied();
-    let pointer = reached(named, part, blocks);
+    let reach = reach(m, part, blocks);
     for s in sites {
-        s.reach = if direct.contains(&s.at) {
-            Reach::Direct
-        } else if pointer.contains(&s.at) {
-            Reach::Pointer
-        } else {
-            Reach::Found
-        };
+        s.reach = reach(s.at);
     }
 }
 
@@ -320,11 +342,7 @@ pub(super) fn list(sites: &[Site]) -> String {
             Kind::Stops => "stops",
         };
         let place = if s.in_loop { "loop" } else { "-" };
-        let reach = match s.reach {
-            Reach::Direct => "direct",
-            Reach::Pointer => "pointer",
-            Reach::Found => "found",
-        };
+        let reach = s.reach.name();
         let _ = writeln!(
             t,
             "{:x} {:x} {bytes} {what} {place} {reach} {}",

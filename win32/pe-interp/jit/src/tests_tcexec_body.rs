@@ -59,7 +59,14 @@ pub(crate) fn link_predicted(
     returns_flags: Option<&[u32]>,
     predict: &[u32],
 ) -> Option<Linked> {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let n = funs.len() as u32;
     let regions: Vec<Region> = (0..)
         .zip(funs)
@@ -305,39 +312,165 @@ fn a_wild_return_leaves() {
 #[test]
 fn a_jump_back_to_an_outer_call() {
     let _serial = crate::tests_exec::serial();
-    let funs = vec![
-        b(|a| {
-            a.push(ebp)?;
-            a.mov(ebp, esp)?;
-            a.and(ecx, 3)?;
-            a.lea(edx, dword_ptr(esp - 4))?;
-            a.call(at(1) as u64)?;
-            a.xor(eax, 0x55)?;
-            a.mov(esp, ebp)?;
-            a.pop(ebp)?;
-            a.ret()
-        }),
-        // Calls itself ECX times, then goes back to the return of the outermost call.
-        b(|a| {
-            let mut out = a.create_label();
-            a.add(eax, ecx)?;
-            a.jecxz(out)?;
-            a.dec(ecx)?;
-            a.call(at(1) as u64)?;
-            a.add(eax, 0x1000)?;
-            a.ret()?;
-            a.set_label(&mut out)?;
-            a.mov(ecx, dword_ptr(edx))?;
-            a.lea(esp, dword_ptr(edx + 4))?;
-            a.jmp(ecx)
-        }),
-        // Not reached; keeps the module count at three.
-        b(|a| a.ret()),
-    ];
-    let Some(mut l) = link("body_longjmp", funs, vec![]) else {
+    let funs = || {
+        vec![
+            b(|a| {
+                a.push(ebp)?;
+                a.mov(ebp, esp)?;
+                a.and(ecx, 3)?;
+                a.lea(edx, dword_ptr(esp - 4))?;
+                a.call(at(1) as u64)?;
+                a.xor(eax, 0x55)?;
+                a.mov(esp, ebp)?;
+                a.pop(ebp)?;
+                a.ret()
+            }),
+            // Calls itself ECX times, then goes back to the return of the outermost call.
+            b(|a| {
+                let mut out = a.create_label();
+                a.add(eax, ecx)?;
+                a.jecxz(out)?;
+                a.dec(ecx)?;
+                a.call(at(1) as u64)?;
+                a.add(eax, 0x1000)?;
+                a.ret()?;
+                a.set_label(&mut out)?;
+                a.mov(ecx, dword_ptr(edx))?;
+                a.lea(esp, dword_ptr(edx + 4))?;
+                a.jmp(ecx)
+            }),
+            // Not reached; keeps the module count at three.
+            b(|a| a.ret()),
+        ]
+    };
+    let bytes = crate::tests_tcexec_fns::assemble(&funs()[0], CODE, "body_longjmp");
+    let next_pc = iced_x86::Decoder::with_ip(32, &bytes, CODE as u64, 0)
+        .into_iter()
+        .find(|i| i.flow_control() == iced_x86::FlowControl::Call)
+        .expect("call instruction")
+        .next_ip32();
+    let mut facts = llvm::BodyFacts::default();
+    facts.owners.insert(CODE, [(next_pc, (true, -4))].into());
+    let Some(mut l) = link_with(
+        "body_longjmp_owner",
+        funs(),
+        vec![],
+        &HashMap::new(),
+        facts,
+        None,
+    ) else {
         return;
     };
     l.run(DONE, none);
+}
+
+/// Review 4.1: `llvm_body.rs::come_back` must not hijack an `EXIT_JUMP` to `next` in an inner
+/// recursive activation when `ESP` belongs to an outer activation (longjmp out of recursion).
+/// Without owner facts it goes through the trampoline (2 entries); with owner facts the outer
+/// activation resumes locally (1 entry). In both cases `ctx.depth` returns to 2.
+#[test]
+fn review_4_1_come_back_recursive_longjmp_checks_activation() {
+    let _serial = crate::tests_exec::serial();
+    // DATA+0x20: saved outer ESP; DATA+0x24: saved return address (`next` in F).
+    // F(ecx = depth):
+    //   if ecx == 2 { save esp + next; call F(1); ... }
+    //   if ecx == 1 { call F(0); ... }
+    //   if ecx == 0 { restore saved esp; mov eax, 0x42; jmp [DATA+0x24] }
+    let make_f = || {
+        b(|a| {
+            let mut not2 = a.create_label();
+            let mut leaf = a.create_label();
+            let mut after_call = a.create_label();
+            a.cmp(ecx, 0)?;
+            a.je(leaf)?;
+            a.cmp(ecx, 2)?;
+            a.jne(not2)?;
+            a.mov(dword_ptr(DATA + 0x20), esp)?;
+            a.set_label(&mut not2)?;
+            a.dec(ecx)?;
+            a.call(at(0) as u64)?;
+            a.set_label(&mut after_call)?;
+            a.add(eax, 1)?;
+            a.ret()?;
+            a.set_label(&mut leaf)?;
+            a.mov(esp, dword_ptr(DATA + 0x20))?;
+            a.mov(eax, 0x42)?;
+            a.jmp(dword_ptr(DATA + 0x24))
+        })
+    };
+    let bytes = crate::tests_tcexec_fns::assemble(&make_f(), at(0), "review_4_1");
+    let next_pc = iced_x86::Decoder::with_ip(32, &bytes, at(0) as u64, 0)
+        .into_iter()
+        .find(|i| i.flow_control() == iced_x86::FlowControl::Call)
+        .expect("call instruction")
+        .next_ip32();
+    let prep = |ctx: &mut Context| {
+        ctx.cpu.regs.ecx = 2;
+        ctx.memory.write::<u32>(DATA + 0x24, next_pc);
+    };
+    let Some(mut l) = link("review_4_1_recursive_longjmp", vec![make_f()], vec![]) else {
+        return;
+    };
+    // Direct jump from F(0) to its own return address `next_pc` resumes in F(1) and unwinds
+    // F(2) cleanly on `DONE` in 1 entry, with depth back at 2.
+    assert_eq!(crate::tests_tcexec_longjmp::run(&mut l, prep), 1);
+    assert_eq!(l.ctx.depth, 2);
+
+    // Through a helper `longjmp` (at(1)), whose entry return address is inside F(0) rather than
+    // `next_pc`: F(1) must NOT hijack the `EXIT_JUMP` to `next_pc`. Without owner facts it
+    // returns to the trampoline (2 entries); with owner facts F(2) resumes locally (1 entry).
+    let make_via = || {
+        let f = b(|a| {
+            let mut not2 = a.create_label();
+            let mut leaf = a.create_label();
+            a.cmp(ecx, 0)?;
+            a.je(leaf)?;
+            a.cmp(ecx, 2)?;
+            a.jne(not2)?;
+            a.mov(dword_ptr(DATA + 0x20), esp)?;
+            a.set_label(&mut not2)?;
+            a.dec(ecx)?;
+            a.call(at(0) as u64)?;
+            a.add(eax, 1)?;
+            a.ret()?;
+            a.set_label(&mut leaf)?;
+            a.call(at(1) as u64)?;
+            a.ret()
+        });
+        let lj = b(|a| {
+            a.mov(esp, dword_ptr(DATA + 0x20))?;
+            a.mov(eax, 0x42)?;
+            a.jmp(dword_ptr(DATA + 0x24))
+        });
+        vec![f, lj]
+    };
+    let bytes = crate::tests_tcexec_fns::assemble(&make_via()[0], at(0), "review_4_1_via");
+    let next_pc = iced_x86::Decoder::with_ip(32, &bytes, at(0) as u64, 0)
+        .into_iter()
+        .find(|i| i.flow_control() == iced_x86::FlowControl::Call)
+        .expect("call instruction")
+        .next_ip32();
+    let prep = |ctx: &mut Context| {
+        ctx.cpu.regs.ecx = 2;
+        ctx.memory.write::<u32>(DATA + 0x24, next_pc);
+    };
+    let mut l = link("review_4_1_via_up", make_via(), vec![]).unwrap();
+    assert_eq!(crate::tests_tcexec_longjmp::run(&mut l, prep), 2);
+    assert_eq!(l.ctx.depth, 2);
+
+    let mut facts = llvm::BodyFacts::default();
+    facts.owners.insert(CODE, [(next_pc, (false, 0))].into());
+    let mut l = link_with(
+        "review_4_1_via_owner",
+        make_via(),
+        vec![],
+        &HashMap::new(),
+        facts,
+        None,
+    )
+    .unwrap();
+    assert_eq!(crate::tests_tcexec_longjmp::run(&mut l, prep), 1);
+    assert_eq!(l.ctx.depth, 2);
 }
 
 /// A return with `pop; jmp`, a call through a pointer and into Rust, and a tail jump.
@@ -503,7 +636,14 @@ fn vector_parts_at_the_depth_bound() {
 /// outside, which reads every word it gets back.
 fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32]) -> Option<Linked> {
     use crate::facts::{self, Callers};
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let regions: Vec<Region> = (0..)
         .zip(funs)
         .map(|(k, f)| install_leaf(&mut ctx, at(k), f))
@@ -511,12 +651,12 @@ fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32]) -> Option<Linked> {
     let refs: Vec<&Region> = regions.iter().collect();
     let facts = facts::analyze(&refs, crate::tests_facts::STRICT, &|_| None);
     let callers = Callers {
-        open: &|_| true,
+        open: &|_| false,
         direct: &direct.iter().copied().collect(),
         indirect: 0,
         whole: &|_| None,
     };
-    let lanes = facts::lanes::analyze(&refs, &facts, &|_| None, &callers);
+    let lanes = facts::lanes::analyze(&refs, &facts, &callers);
     let words = lanes.into_iter().map(|(pc, f)| (pc, f.words)).collect();
     let set = |plan: &mut llvm::Indirect<'_>| plan.words = Some(words);
     link_regions(name, ctx, &regions, &BTreeSet::new(), |pc| pc, set)
@@ -857,10 +997,11 @@ fn x87_leaf_without_its_plan() {
         None,
     ) {
         assert!(
-            l.text[0].contains(&format!("@tl_{:x}(", at(2))),
+            l.text[0].contains(&format!("@tr_{:x}(", at(2))),
             "{}",
             l.text[0]
         );
+        assert!(!l.text[0].contains("@tl_"), "{}", l.text[0]);
         l.run(DONE, |ctx| ctx.memory.write::<f64>(ctx.cpu.regs.esi, -1.5));
     }
 }
@@ -912,4 +1053,262 @@ fn wasm_chunk_tail_call() {
             "{code:?}"
         );
     }
+}
+
+/// Build strict `BodyFacts` (with `fill_regs`) for a set of regions whose entry point is `at(0)`.
+fn facts_with_regs(regions: &[Region]) -> llvm::BodyFacts {
+    use crate::facts;
+    let refs: Vec<&Region> = regions.iter().collect();
+    let opt = facts::Options {
+        mode: facts::Mode::Strict,
+        div_side: false,
+        table_side: true,
+        callee_keeps: false,
+        pointer: facts::POINTER_UNKNOWN,
+        pointer_flags: false,
+        fault_flags: false,
+        pointer_tails: true,
+        pointer_regs: facts::POINTER_REGS_UNKNOWN,
+        pointer_pass: facts::POINTER_PASS_UNKNOWN,
+        pops: true,
+    };
+    let analyzed = facts::analyze_closed(&refs, opt, &|_| None, &|_| false, [0; 3]).0;
+    let direct: BTreeSet<u32> = [at(0)].into_iter().collect();
+    let callers = facts::Callers {
+        open: &|_| false,
+        direct: &direct,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let mut bodies = llvm::BodyFacts::default();
+    bodies.normal_ret = Some(llvm::prove_normal_returns(regions.iter()));
+    bodies.fill_regs(&analyzed, &callers, facts::SAVED | 0b101);
+    bodies
+}
+
+/// Dead scratch inputs/outputs across direct calls are replaced with `undef` so LLVM deletes
+/// dead scratch recomputation (like `tick/50` in `Walker::think` or dead `EDX` in `glob`/`Queens`),
+/// while preserving exact results against the interpreter.
+#[test]
+fn body_dead_regs_eliminated_and_verified() {
+    let _serial = crate::tests_exec::serial();
+    // at(0): compute dead EDX before calling at(1), call at(1), kill EDX & ECX after call, return EAX.
+    let caller = b(|a| {
+        a.imul_3(edx, ecx, 17)?;
+        a.add(edx, 3)?;
+        a.call(at(1) as u64)?;
+        a.mov(dword_ptr(edi), eax)?;
+        a.xor(edx, edx)?;
+        a.mov(ecx, 7)?;
+        a.ret()
+    });
+    // at(1): reads ECX -> EAX, computes dead EDX (magic multiply) & dead ECX before returning.
+    let callee = b(|a| {
+        a.lea(eax, ecx + 5)?;
+        a.imul_3(edx, eax, 0x51eb_851f_u32 as i32)?;
+        a.mov(ecx, eax)?;
+        a.xor(ecx, 0x1234)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), callee),
+    ];
+    let bodies = facts_with_regs(&regions);
+    // at(1)'s EDX (bit 2) and ECX (bit 1) are dead on return; at(0)'s EDX is dead entering at(1).
+    assert_eq!(
+        bodies.ret_regs.get(&at(1)).copied().unwrap_or(0xff) & 0b110,
+        0
+    );
+    let call_at = regions[0]
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Call(c)) => Some(c.exit.at),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        bodies
+            .call_regs
+            .get(&(at(0), call_at))
+            .copied()
+            .unwrap_or(0xff)
+            & (1 << 2),
+        0
+    );
+    let Some(mut l) = link_regions(
+        "body_dead_regs",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.bodies = bodies;
+            plan.return_flags([at(0)].into_iter().collect());
+            plan.read_flags(BTreeSet::new());
+        },
+    ) else {
+        return;
+    };
+    if let Some(opt_callee) = crate::tests_tcexec_rep::optimized(&l.text[1], "body_dead_callee") {
+        assert!(
+            !opt_callee.contains("1374389535") && !opt_callee.contains("4660"),
+            "dead scratch recomputation survived in callee:\n{opt_callee}"
+        );
+    }
+    if let Some(opt_caller) = crate::tests_tcexec_rep::optimized(&l.text[0], "body_dead_caller") {
+        assert!(
+            !opt_caller.contains("mul i32") && !opt_caller.contains(", 17"),
+            "dead pre-call EDX computation survived in caller:\n{opt_caller}"
+        );
+    }
+    l.run(DONE, |_| {});
+}
+
+/// Near-miss soundness tests for register liveness:
+/// 1. Partial-register preservation (`al`/`ah`/`ax`): when a callee only writes `al` (`pass_bits`
+///    keeps bits 8..31) and the caller reads full `eax`, `eax` MUST stay live entering the callee.
+///    When the caller reads only `al`, `eax` may be `undef` entering the callee and `al` is exact.
+/// 2. Partial-register reader (`ah`): callee reading `ah` keeps `eax` live.
+/// 3. Self-zeroing (`xor edx, edx`) with an `undef` input produces defined 0 even after inlining.
+/// 4. Side-exit (`div`) keeps registers in `live_side` live entering the callee.
+#[test]
+fn body_partial_reg_and_side_exit_near_misses() {
+    let _serial = crate::tests_exec::serial();
+    // at(0): orchestrates all near-miss calls and writes observable results to [edi+...].
+    let caller = b(|a| {
+        // Case 1a: upper 24 bits of EAX must survive `mov al, cl; ret` when caller reads full EAX.
+        a.mov(eax, 0x1234_5600)?;
+        a.call(at(1) as u64)?;
+        a.mov(dword_ptr(edi), eax)?;
+        // Case 1b: caller reads only AL after `mov al, 0x5a; ret` -> upper bits of EAX are dead.
+        a.mov(eax, 0xdead_be00_u32)?;
+        a.call(at(2) as u64)?;
+        a.movzx(eax, al)?;
+        a.mov(dword_ptr(edi + 4), eax)?;
+        // Case 2: callee reads AH -> EAX must stay live entering at(3).
+        a.mov(eax, 0x0000_ab00)?;
+        a.call(at(3) as u64)?;
+        a.mov(dword_ptr(edi + 8), eax)?;
+        // Case 3: callee does `xor edx, edx; mov eax, edx; ret` -> EDX dead in, EAX must be 0.
+        a.mov(edx, 0x7777_7777)?;
+        a.call(at(4) as u64)?;
+        a.mov(dword_ptr(edi + 12), eax)?;
+        // Case 4: callee executes `div esi` (side exit observes EBX/ECX) before writing EDX.
+        a.mov(eax, 42)?;
+        a.xor(edx, edx)?;
+        a.mov(esi, 7)?;
+        a.call(at(5) as u64)?;
+        a.mov(dword_ptr(edi + 16), eax)?;
+        a.test(eax, eax)?;
+        a.ret()
+    });
+    let write_al_only = b(|a| {
+        a.mov(al, cl)?;
+        a.ret()
+    });
+    let write_al_const = b(|a| {
+        a.mov(al, 0x5a)?;
+        a.ret()
+    });
+    let read_ah = b(|a| {
+        a.movzx(eax, ah)?;
+        a.ret()
+    });
+    let self_zero = b(|a| {
+        a.xor(edx, edx)?;
+        a.mov(eax, edx)?;
+        a.ret()
+    });
+    let with_div_side = b(|a| {
+        a.div(esi)?;
+        a.mov(edx, 99)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), write_al_only),
+        install_leaf(&mut ctx, at(2), write_al_const),
+        install_leaf(&mut ctx, at(3), read_ah),
+        install_leaf(&mut ctx, at(4), self_zero),
+        install_leaf(&mut ctx, at(5), with_div_side),
+    ];
+    let bodies = facts_with_regs(&regions);
+    let call_sites: Vec<(u32, u32)> = regions[0]
+        .blocks
+        .iter()
+        .filter_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Call(c)) => match b.ops[c.exit.pc as usize] {
+                crate::ir::Op::Const(t) => Some((t, c.exit.at)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let mask_of = |target: u32| {
+        let site_at = call_sites.iter().find(|&&(t, _)| t == target).unwrap().1;
+        bodies
+            .call_regs
+            .get(&(at(0), site_at))
+            .copied()
+            .unwrap_or(crate::facts::ALL)
+    };
+    // Case 1a: EAX MUST stay live (upper 24 bits pass through write_al_only into full EAX read).
+    assert_ne!(
+        mask_of(at(1)) & 1,
+        0,
+        "partial-reg pass_bits must keep EAX live"
+    );
+    // Case 1b: EAX IS dead entering write_al_const because caller only reads AL.
+    assert_eq!(
+        mask_of(at(2)) & 1,
+        0,
+        "AL-only consumer allows EAX dead entering write_al_const"
+    );
+    // Case 2: EAX MUST stay live because callee reads AH.
+    assert_ne!(mask_of(at(3)) & 1, 0, "AH reader must keep EAX live");
+    // Case 3: EDX IS dead entering self_zero.
+    assert_eq!(
+        mask_of(at(4)) & (1 << 2),
+        0,
+        "xor edx,edx callee has EDX dead in"
+    );
+    // Case 4: div side exit keeps EBX/ECX/EDI/EBP live entering at(5).
+    assert_eq!(
+        mask_of(at(5)) & crate::facts::ALL,
+        crate::facts::ALL,
+        "div side exit must keep all live_side registers live"
+    );
+    let Some(mut l) = link_regions(
+        "body_partial_and_side",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.bodies = bodies;
+            plan.return_flags([at(0)].into_iter().collect());
+            plan.read_flags(BTreeSet::new());
+        },
+    ) else {
+        return;
+    };
+    l.run(DONE, |_| {});
 }

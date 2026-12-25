@@ -109,6 +109,12 @@ mod tests_lowered2;
 #[cfg(test)]
 mod tests_lowered3;
 #[cfg(test)]
+mod tests_merge_af_flags;
+#[cfg(test)]
+mod tests_merge_new_forms;
+#[cfg(test)]
+mod tests_merge_x87_handover;
+#[cfg(test)]
 mod tests_mxcsr_compiled;
 #[cfg(test)]
 mod tests_pc_scope;
@@ -128,6 +134,8 @@ mod tests_tcexec;
 mod tests_tcexec_aam;
 #[cfg(test)]
 mod tests_tcexec_accumulators;
+#[cfg(test)]
+mod tests_tcexec_alloca;
 #[cfg(test)]
 mod tests_tcexec_asm;
 #[cfg(test)]
@@ -165,6 +173,8 @@ mod tests_tcexec_fns;
 #[cfg(test)]
 mod tests_tcexec_fnsave_mmx;
 #[cfg(test)]
+mod tests_tcexec_frame;
+#[cfg(test)]
 mod tests_tcexec_fscale;
 #[cfg(test)]
 mod tests_tcexec_gate;
@@ -180,6 +190,8 @@ mod tests_tcexec_kinds;
 mod tests_tcexec_ldmxcsr;
 #[cfg(test)]
 mod tests_tcexec_linkargs;
+#[cfg(test)]
+mod tests_tcexec_longjmp;
 #[cfg(test)]
 mod tests_tcexec_loopcall;
 #[cfg(test)]
@@ -208,6 +220,8 @@ mod tests_tcexec_patch_flags;
 mod tests_tcexec_plainfp;
 #[cfg(test)]
 mod tests_tcexec_predicted;
+#[cfg(test)]
+mod tests_tcexec_predicted_exits;
 #[cfg(test)]
 mod tests_tcexec_products;
 #[cfg(test)]
@@ -249,6 +263,8 @@ mod tests_tcexec_storefault;
 mod tests_tcexec_tablebase;
 #[cfg(test)]
 mod tests_tcexec_trapcount;
+#[cfg(test)]
+mod tests_tcexec_versions;
 #[cfg(test)]
 mod tests_tcexec_whole;
 #[cfg(test)]
@@ -295,6 +311,8 @@ mod tests_tcgeneric;
 mod tests_tcwasm;
 #[cfg(test)]
 mod tests_tso_fence;
+#[cfg(test)]
+mod tests_vecpointer;
 #[cfg(test)]
 mod tests_x87;
 #[cfg(test)]

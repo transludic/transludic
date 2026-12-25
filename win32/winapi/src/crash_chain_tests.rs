@@ -10,7 +10,7 @@ fn chain_context() -> runtime::Context {
         pc
     }
     let mut ctx = context();
-    ctx.funcs = &[(0x1005, code), (0x1006, code)];
+    ctx.funcs = runtime::CodeMap::made(&[(0x1005, code), (0x1006, code)]);
     // `call` (e8 rel32) before 0x1005 and 0x2005; 0x1006 is code, but follows no call.
     for at in [0x1000, 0x2000] {
         ctx.memory.write(at, [0xe8u8, 0, 0, 0, 0]);
@@ -44,6 +44,30 @@ fn chain_ends_at_the_stack_base() {
         let mut chain = String::new();
         write_chain(&ctx, &mut chain).unwrap();
         assert_eq!(chain, want, "StackBase {base:#x}");
+    }
+}
+
+/// Registers a broken program left pointing nowhere don't end the report: an fs_base outside the
+/// guest memory is no TEB (not even one whose fs:4 wraps to a dword that looks like a stack base),
+/// and an esp outside it is no stack.
+#[test]
+fn chain_ignores_an_fs_base_or_esp_outside_the_memory() {
+    let mut ctx = chain_context();
+    let limit = ctx.memory.bytes.len() as u32;
+    // fs:4 of an fs_base of -4: a stack base that would end the scan before 0x1005.
+    ctx.memory.write::<u32>(0, 0x8004);
+    let mut chain_of = |fs_base: u32, esp: u32| {
+        ctx.cpu.regs.fs_base = fs_base;
+        ctx.cpu.regs.esp = esp;
+        let mut chain = String::new();
+        write_chain(&ctx, &mut chain).unwrap();
+        chain
+    };
+    for fs_base in [limit - 4, limit, 0x8000_0000, 0xffff_fffc, 0xffff_ffff] {
+        assert_eq!(chain_of(fs_base, 0x8000), "[\"0x1005\"]", "fs {fs_base:#x}");
+    }
+    for esp in [limit - 4, limit, 0xffff_fffc, 0xffff_ffff] {
+        assert_eq!(chain_of(0, esp), "[]", "esp {esp:#x}");
     }
 }
 
@@ -96,7 +120,7 @@ mod counting {
 
 /// The crash report is written in a signal handler, which may have interrupted the allocator: the
 /// chain takes nothing from the heap (deusex-web issue 2936). In a process of its own, because the
-/// lookup that did allocate (runtime codemap.rs `Lookup`) does so once per process.
+/// lookup that did allocate (an index of the code map, gone since) did so once per process.
 #[cfg(not(any(feature = "host-heap-stats", target_family = "wasm")))]
 #[test]
 fn writing_the_chain_allocates_nothing() {

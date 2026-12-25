@@ -36,9 +36,13 @@ mod tests;
 #[cfg(test)]
 mod tests_addr16;
 #[cfg(test)]
+mod tests_af_entry;
+#[cfg(test)]
 mod tests_atomics;
 #[cfg(test)]
 mod tests_callflags;
+#[cfg(test)]
+mod tests_chunk_direction;
 #[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
@@ -892,6 +896,13 @@ impl<'a> CodeGen<'a> {
     }
 }
 
+pub(super) enum IatBuiltin {
+    /// Standalone module: resolved to a local `tcir_iat_<first_pc>` table entry.
+    Local(String),
+    /// Multi-module `--layout` program: index into `builtins.rs`'s `tcir_iat_layout`.
+    Layout(u32),
+}
+
 pub struct CodeGen<'a> {
     module: &'a Module,
     mem: &'a Memory,
@@ -952,6 +963,9 @@ pub struct CodeGen<'a> {
     /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
     /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
     ir_call_flags: Option<callflags::CallReads>,
+    /// Companion AF-only `(af_entry, af_ret)` sets from `func::af_modes` (`with_af_reads`),
+    /// keeping AF propagation exact without adding AF overhead to CF/ZF-only cross-call traffic.
+    ir_af_flags: Option<callflags::CallReads>,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -1000,6 +1014,13 @@ pub struct CodeGen<'a> {
     barrier_heads: std::cell::RefCell<Option<(u32, std::collections::HashSet<u32>)>>,
     /// Function mode: the functions TC_IR and TC_IR_SKIP pick for the IR (tcir.rs).
     ir_select: Option<&'a tcir::Selection>,
+    /// 32-bit Windows functions lowered to IR in this module: on x86-64 they use the shared
+    /// `tcir_enter` table instead of per-function `f_X` / `tcc_X` wrappers.
+    ir_lowered: std::collections::HashSet<u32>,
+    /// Generated `#[cfg(target_arch = "x86_64")]` `FUNCS` expression built by `finish_ir`.
+    ir_funcs_x64: Option<String>,
+    /// 32-bit Windows PE IAT slots: `iat_addr -> (expected_thunk_pc, target)`.
+    iat_builtins: HashMap<u32, (u32, IatBuiltin)>,
     /// The functions whose lowering broke an invariant of the IR (tcir.rs stop_if_wrong).
     wrong: std::cell::RefCell<std::collections::BTreeSet<u32>>,
     /// The functions try_ir breaks, for the tests of `wrong`.
@@ -1061,6 +1082,7 @@ impl<'a> CodeGen<'a> {
             kept: None,
             returns_flags: None,
             ir_call_flags: None,
+            ir_af_flags: None,
             call_guards: if functions {
                 guards::load()
             } else {
@@ -1097,6 +1119,9 @@ impl<'a> CodeGen<'a> {
             smc_cur16: Default::default(),
             barrier_heads: Default::default(),
             ir_select: tcir::selection(),
+            ir_lowered: Default::default(),
+            ir_funcs_x64: None,
+            iat_builtins: Default::default(),
             wrong: Default::default(),
             #[cfg(test)]
             break_ir: Default::default(),
@@ -1609,6 +1634,7 @@ out.copy_from_slice(bytes);",
                 // In a program, the program crate registers dynamic exports (see
                 // layout::emit_builtins).
                 let in_program = self.layout.is_some();
+                let mut exports = crate::tables::Exports::default();
                 for (dll, func) in module.dynamic_exports.iter().filter(|_| !in_program) {
                     // One winapi lacks is registered too, as its stub (see stub_imports).
                     let stub: String = format!("{dll}__{func}")
@@ -1624,9 +1650,11 @@ out.copy_from_slice(bytes);",
                         })
                         .expect("dynamic export without a reserved address")
                         .addr;
-                    self.line(format!(
-                        "winapi::kernel32::register_export({dll:?}, {func:?}, {addr:#x});"
-                    ));
+                    exports.module(dll).insert(func.to_string(), addr);
+                }
+                if !in_program {
+                    self.line(exports.text());
+                    self.line("winapi::kernel32::add_exports(EXPORTS);");
                 }
             }
             Module::DOS(module) => {
@@ -1703,7 +1731,7 @@ regs.esp = {stack_pointer:#x};
         }
         let blocks_text = std::mem::replace(&mut self.buf, module_buf);
         let parts = self.write_parts(outdir, blocks_text, &boundaries, "part", false)?;
-        self.gen_blocks_table(&addrs);
+        self.gen_blocks_table(&addrs)?;
         Ok(parts)
     }
 
@@ -1851,6 +1879,7 @@ regs.esp = {stack_pointer:#x};
             {
                 self.ir_call_flags = Some((entry, ret));
             }
+            self.ir_af_flags = Some(func::af_modes(&part, blocks, &Default::default()));
         }
         // Register masks (regmask.rs); TC_REGMASK=0 for full spills. Not combined with frame
         // lifting or --abi-trust, which have their own spill rules.
@@ -1912,6 +1941,79 @@ regs.esp = {stack_pointer:#x};
         let mut refused = tcir_dos::Refused::default();
         // Codegen gaps are caught per instruction (gen_instr_caught), which keeps their panics'
         // messages out of the log.
+        // Lower IR functions before generating Rust-mode bodies so Rust-mode callers know which
+        // targets are lowered (their `f_X` wrappers are omitted on x86-64).
+        let mut ir_leaves: HashMap<u32, bool> = HashMap::new();
+        let register_form = ir_sel.is_some() && !self.module.is_flat_dos() && long_sel.is_none();
+        if ir_sel.is_some() && long_sel.is_none() {
+            for f in &part.funcs {
+                self.cur_cold.set(self.cold.contains(&f.entry));
+                let lowered = match ir_sel {
+                    Some(sel) if sel.wants(f.entry, &part) && !self.cur_cold.get() => {
+                        match self.try_ir(f, &part, blocks) {
+                            Ok(r) => Some(r),
+                            Err((why, at)) => {
+                                if matches!(
+                                    why,
+                                    "unsupported" | "unsupported lock" | "control flow" | "mmx/sse"
+                                ) {
+                                    ir.blockers.insert(
+                                        f.entry,
+                                        Self::ir_blockers(f, blocks, self.module.is_flat_dos()),
+                                    );
+                                }
+                                if self.module.is_flat_dos() {
+                                    refused.add(f, blocks, (why, at));
+                                }
+                                ir.unlowered.push((f.entry, why, at));
+                                None
+                            }
+                        }
+                    }
+                    // Held back by TC_IR_SKIP: said and counted, as a refusal is.
+                    Some(sel) if sel.excludes(f.entry, &part) && !self.cur_cold.get() => {
+                        log::info!(
+                            "tc IR: {:x} stays Rust mode: excluded (TC_IR_SKIP)",
+                            f.entry
+                        );
+                        ir.unlowered.push((f.entry, tcir::EXCLUDED, None));
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(r) = lowered {
+                    if let Some(depths) = func::ir_depths(
+                        f,
+                        &part,
+                        blocks,
+                        &ret_depths,
+                        r.blocks.iter().map(|b| b.pc),
+                    ) {
+                        ir.depths.insert(f.entry, depths);
+                    }
+                    ir.steps.extend(self.step_sites(f, &part, blocks));
+                    let n = r.blocks.len();
+                    let instrs = f
+                        .blocks
+                        .iter()
+                        .filter_map(|b| blocks.get(b).and_then(func::instrs))
+                        .map(|i| i.len())
+                        .sum();
+                    ir.lowered.push((f.entry, n, instrs));
+                    if func::loop_barriers() && !self.module.is_flat_dos() {
+                        let loops = func::loops(self.module, f, &part, blocks);
+                        let line = looplist::line(f, &part, blocks, &loops, &r, self.module);
+                        ir.loops.push_str(&line);
+                    }
+                    ir_leaves.insert(f.entry, crate::llvm::tc_return_leaf(&r));
+                    if register_form {
+                        self.ir_lowered.insert(f.entry);
+                    }
+                    ir.regions.push(r);
+                }
+            }
+            self.cur_cold.set(false);
+        }
         for f in &part.funcs {
             let start = self.buf.len();
             self.cur_cold.set(self.cold.contains(&f.entry));
@@ -1920,61 +2022,8 @@ regs.esp = {stack_pointer:#x};
                 boundaries.push(self.buf.len());
                 continue;
             }
-            let lowered = match ir_sel {
-                Some(sel) if sel.wants(f.entry, &part) && !self.cur_cold.get() => {
-                    match self.try_ir(f, &part, blocks) {
-                        Ok(r) => Some(r),
-                        Err((why, at)) => {
-                            if matches!(
-                                why,
-                                "unsupported" | "unsupported lock" | "control flow" | "mmx/sse"
-                            ) {
-                                ir.blockers.insert(
-                                    f.entry,
-                                    Self::ir_blockers(f, blocks, self.module.is_flat_dos()),
-                                );
-                            }
-                            if self.module.is_flat_dos() {
-                                refused.add(f, blocks, (why, at));
-                            }
-                            ir.unlowered.push((f.entry, why, at));
-                            None
-                        }
-                    }
-                }
-                // Held back by TC_IR_SKIP: said and counted, as a refusal is.
-                Some(sel) if sel.excludes(f.entry, &part) && !self.cur_cold.get() => {
-                    log::info!(
-                        "tc IR: {:x} stays Rust mode: excluded (TC_IR_SKIP)",
-                        f.entry
-                    );
-                    ir.unlowered.push((f.entry, tcir::EXCLUDED, None));
-                    None
-                }
-                _ => None,
-            };
-            if let Some(r) = lowered {
-                if let Some(depths) =
-                    func::ir_depths(f, &part, blocks, &ret_depths, r.blocks.iter().map(|b| b.pc))
-                {
-                    ir.depths.insert(f.entry, depths);
-                }
-                ir.steps.extend(self.step_sites(f, &part, blocks));
-                let n = r.blocks.len();
-                let instrs = f
-                    .blocks
-                    .iter()
-                    .filter_map(|b| blocks.get(b).and_then(func::instrs))
-                    .map(|i| i.len())
-                    .sum();
-                ir.lowered.push((f.entry, n, instrs));
-                if func::loop_barriers() && !self.module.is_flat_dos() {
-                    let loops = func::loops(self.module, f, &part, blocks);
-                    let line = looplist::line(f, &part, blocks, &loops, &r, self.module);
-                    ir.loops.push_str(&line);
-                }
-                self.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
-                ir.regions.push(r);
+            if let Some(&leaf) = ir_leaves.get(&f.entry) {
+                self.gen_ir_wrapper(f, &part, leaf);
                 // Under their own key, not the last Rust function's (issue 2435).
                 *self.struct_stats.entry("ir").or_default() += 1;
             } else {
@@ -1989,13 +2038,17 @@ regs.esp = {stack_pointer:#x};
             }
         }
         self.cur_cold.set(false);
+        // The lists first: a module that stops tc below has them too.
+        if ir_sel.is_some() {
+            tcir_steps::mark_reach(&mut ir.steps, self.module, &part, blocks);
+            self.write_lists(outdir, &ir, &part, blocks)?;
+        }
         self.stop_if_wrong()?;
         let sel = self.ir_select.filter(|_| long_sel.is_none());
         if let Some(line) = sel.and_then(|s| s.report(&part, &ir)) {
             log::info!("{line}");
         }
         if ir_sel.is_some() {
-            tcir_steps::mark_reach(&mut ir.steps, self.module, &part, blocks);
             let exports: &[u32] = match self.module {
                 crate::Module::Windows(m) => &m.exports,
                 crate::Module::DOS(_) => &[],
@@ -2009,6 +2062,7 @@ regs.esp = {stack_pointer:#x};
                     blocks,
                     &self.mem.bytes,
                     exports,
+                    Some(self.module.entry_point().to_addr()),
                     &slots,
                     self.ir_call_flags.as_ref(),
                 )
@@ -2021,6 +2075,45 @@ regs.esp = {stack_pointer:#x};
                     start.elapsed().as_millis()
                 );
                 self.returns_flags = Some(marks);
+            }
+            if let Module::Windows(m) = self.module
+                && !m.flat_dos
+                && m.bits == 32
+            {
+                let code = self.module.code_memory();
+                if let Some((layout, _)) = self.layout {
+                    let n = layout.builtins.len() as u32;
+                    self.iat_builtins = m
+                        .imports
+                        .iter()
+                        .filter(|i| {
+                            !i.module
+                                && !i.data
+                                && !part.owner.contains_key(&i.addr)
+                                && !code.contains(&i.addr)
+                        })
+                        .filter_map(|i| {
+                            let idx = i.addr.checked_sub(crate::layout::BUILTIN_BASE)?;
+                            (idx < n).then(|| (i.iat_addr, (i.addr, IatBuiltin::Layout(idx))))
+                        })
+                        .collect();
+                } else {
+                    self.iat_builtins = m
+                        .imports
+                        .iter()
+                        .filter(|i| {
+                            !i.module
+                                && !i.data
+                                && !part.owner.contains_key(&i.addr)
+                                && !code.contains(&i.addr)
+                        })
+                        .filter_map(|i| {
+                            let b = blocks.get(&i.addr)?;
+                            matches!(b.ty, BlockType::Stdcall(_))
+                                .then(|| (i.iat_addr, (i.addr, IatBuiltin::Local(b.name()))))
+                        })
+                        .collect();
+                }
             }
             self.finish_ir(outdir, &ir, &part, target())?;
             // After the reports (ir/unlowered.txt).
@@ -2071,40 +2164,41 @@ regs.esp = {stack_pointer:#x};
             write_if_changed(&format!("{outdir}/cold.funcs"), list.as_bytes())?;
         }
 
-        // Builtins stay ContFns in BLOCKS; translated code is reached through FUNCS.
-        let mut builtins: Vec<(u32, String)> = blocks
-            .iter()
-            .filter(|(_, b)| matches!(b.ty, BlockType::Stdcall(_)) && self.layout.is_none())
-            .map(|(&a, b)| (a, b.name()))
-            .collect();
-        builtins.sort();
-        self.line(format!(
-            "const BLOCKS: [(u32, ContFn); {}] = [",
-            builtins.len() + 1
-        ));
-        for (addr, name) in &builtins {
-            self.line(format!("({addr:#x}, {name}),"));
+        // Builtins stay ContFns in BLOCKS (in a program, in the program crate's table: layout.rs);
+        // translated code is reached through FUNCS.
+        if self.layout.is_none() {
+            let mut builtins: Vec<(u32, String)> = blocks
+                .iter()
+                .filter(|(_, b)| matches!(b.ty, BlockType::Stdcall(_)))
+                .map(|(&a, b)| (a, b.name()))
+                .collect();
+            builtins.sort();
+            self.code_map("BLOCKS", "ContFn", &builtins)?;
         }
-        self.line("(runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),");
-        self.line(
-            "];
-",
-        );
-        self.line(format!(
-            "const FUNCS: [(u32, FuncFn); {}] = [",
-            part.owner.len()
-        ));
         // A block that isn't an entry keeps its row (a code address is still told from other
         // numbers by it), with the interpreter as its function.
         let lowered: std::collections::HashSet<u32> = ir.lowered.iter().map(|f| f.0).collect();
         let mut dropped = 0;
+        let mut rows = Vec::with_capacity(part.owner.len());
         for (addr, owner) in &part.owner {
-            if lowered.contains(owner) && !self.is_entry(*addr) {
+            let f = if lowered.contains(owner) && !self.is_entry(*addr) {
                 dropped += 1;
-                self.line(format!("({addr:#x}, runtime::interp_api::dropped),"));
+                "runtime::interp_api::dropped".to_string()
             } else {
-                self.line(format!("({addr:#x}, {}),", Self::func_name(*owner)));
-            }
+                Self::func_name(*owner)
+            };
+            rows.push((*addr, f));
+        }
+        if let Some(ir_funcs) = self.ir_funcs_x64.take() {
+            let image = self.code_map_range();
+            let portable = crate::tables::code_map(&rows, "FuncFn", image)
+                .map_err(|e| anyhow!("FUNCS: {e}"))?;
+            self.line(format!(
+                "#[cfg(not(target_arch = \"x86_64\"))]\nconst FUNCS: runtime::CodeMap<FuncFn> = {portable};\n\
+                 #[cfg(target_arch = \"x86_64\")]\nconst FUNCS: runtime::CodeMap<FuncFn> = {ir_funcs};\n"
+            ));
+        } else {
+            self.code_map("FUNCS", "FuncFn", &rows)?;
         }
         if ir_sel.is_some() {
             log::info!(
@@ -2112,15 +2206,29 @@ regs.esp = {stack_pointer:#x};
                 part.owner.len()
             );
         }
-        self.line(
-            "];
-",
-        );
         self.gen_exports(&part, blocks);
         if let Some(cov) = self.coverage.take() {
             self.gen_coverage(outdir, &part, cov)?;
         }
         Ok(parts)
+    }
+
+    pub(super) fn code_map_range(&self) -> std::ops::Range<u64> {
+        match self.module {
+            Module::Windows(m) if self.layout.is_some() => {
+                u64::from(m.image_base)..u64::from(m.image_base) + u64::from(m.image_size)
+            }
+            _ => 0..1 << 32,
+        }
+    }
+
+    /// `const <name>: CodeMap<ty>` with `rows` (tables.rs).
+    fn code_map(&mut self, name: &str, ty: &str, rows: &[(u32, String)]) -> Result<()> {
+        // (A program's lookups go by module: each one's code is in its image.)
+        let image = self.code_map_range();
+        let map = crate::tables::code_map(rows, ty, image).map_err(|e| anyhow!("{name}: {e}"))?;
+        self.line(format!("const {name}: runtime::CodeMap<{ty}> = {map};\n"));
+        Ok(())
     }
 
     /// TC_COVERAGE=1: the module's coverage array and its registration, and coverage.map.
@@ -2239,6 +2347,7 @@ use runtime::Context;",
                 func::CallTarget::Code(c)
                     if part.owner.contains_key(&c)
                         && !self.cold.contains(&part.owner[&c])
+                        && !self.ir_lowered.contains(&part.owner[&c])
                         && self.is_entry(c) =>
                 {
                     format!("{}(ctx, {c:#x})", Self::func_name(part.owner[&c]))
@@ -2315,26 +2424,12 @@ use runtime::Context;",
         Ok(parts)
     }
 
-    fn gen_blocks_table(&mut self, addrs: &[u32]) {
-        self.line(format!(
-            "const BLOCKS: [(u32, ContFn); {}] = [\n",
-            addrs.len() + 1,
-        ));
-
-        for &addr in addrs {
-            let block = self.blocks.get(&addr).unwrap();
-            self.line(format!("({addr:#x}, {name}),", name = block.name()));
-        }
-        match self.module {
-            Module::Windows(_) => {
-                self.line("(runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),");
-            }
-            Module::DOS(_) => {
-                self.line("(runtime::RETURN_FROM_X86_ADDR16.abs(), Context::return_from_x86),");
-            }
-        }
-        self.line("];");
-        self.line("");
+    fn gen_blocks_table(&mut self, addrs: &[u32]) -> Result<()> {
+        let rows: Vec<(u32, String)> = addrs
+            .iter()
+            .map(|a| (*a, self.blocks.get(a).unwrap().name()))
+            .collect();
+        self.code_map("BLOCKS", "ContFn", &rows)
     }
 
     /// With --stub-imports, a module of import functions that panic when called.
@@ -2442,8 +2537,7 @@ use runtime::Context;",
                 ordinals: &[{ordinals}],
                 imports: &{deps:?},
                 resources: {rs:#x}..{re:#x},
-                blocks: &BLOCKS,
-                funcs: &FUNCS,
+                funcs: FUNCS,
                 init,
             }};\n",
                 path = me.win_path,
@@ -2462,16 +2556,19 @@ use runtime::Context;",
             let (entry_cont, funcs) = if self.functions {
                 (
                     format!("Cont(Context::enter_func, {entry_addr:#x})"),
-                    "&FUNCS",
+                    "FUNCS",
                 )
             } else {
-                (format!("Cont({}, 0)", entry_point.name()), "&[]")
+                (
+                    format!("Cont({}, 0)", entry_point.name()),
+                    "runtime::CodeMap::EMPTY",
+                )
             };
             self.line(format!(
                 "pub const EXEDATA: EXEData = EXEData {{
             image_base: {image_base:#x},
             resources: {res_start:#x}..{res_end:#x},
-            blocks: &BLOCKS,
+            blocks: BLOCKS,
             init,
             entry_point: {entry_cont},
             funcs: {funcs},

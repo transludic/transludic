@@ -152,7 +152,7 @@ fn build_script_passes_extra_llc_options_and_keeps_the_default_build() {
 
     // ThinLTO runs no llc: the option is refused aloud, and only then.
     let (stdout, _, _) = build(Some("-align-all-functions=6"), true);
-    assert!(stdout.contains("cargo:warning=TCIR_EXTRA_LLC is ignored with TCIR_THINLTO=1"));
+    assert!(stdout.contains("cargo:warning=TCIR_EXTRA_LLC is ignored with ThinLTO"));
     let (stdout, _, _) = build(None, true);
     assert!(!stdout.contains("cargo:warning=TCIR_EXTRA_LLC"));
     fs::remove_dir_all(&d).unwrap();

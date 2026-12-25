@@ -52,7 +52,14 @@ fn tc_exit_kinds_raw() {
         )
     );
     assert_eq!(ir::EXIT_RET, 0);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     const FAR: u32 = 0x8_0000;
     let rel = (FAR - (CODE + 5)).to_le_bytes();
     let cases: [(&str, Vec<u8>, u32, u64); 5] = [
@@ -110,7 +117,14 @@ fn tc_call_depth_is_just_below_the_state() {
         DEPTH_OFF
     );
     const LEAF: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let rel = (LEAF - (CODE + 5)).to_le_bytes();
     // call LEAF; ret
     let caller = region(

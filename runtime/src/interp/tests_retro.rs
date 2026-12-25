@@ -10,7 +10,14 @@ fn decode(bytes: &[u8]) -> iced_x86::Instruction {
 }
 
 fn ctx() -> Context {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x1_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     ctx.cpu.regs.ss = 0x0123;
     ctx.cpu.regs.ds = 0x0456;
     ctx.cpu.regs.esp = 0xa000;
@@ -47,14 +54,11 @@ fn word_push_pop_flat() {
     assert_eq!(c.cpu.regs.ebx & 0xffff, 0xabcd);
     step(&mut c, &decode(&[0x66, 0x9c])); // pushfw
     assert_eq!(c.cpu.regs.esp, 0x9ffe);
-    // IF (bit 9) is runtime::dos's once a test installed its hooks, else the context's (issue
-    // 1743); bit 1 is forced to 1 and reserved bits are cleared (Intel SDM PUSHF).
-    let mut bits = c.cpu.flags.bits();
-    if crate::dos::installed() {
-        bits = (bits & !0x200) | crate::dos::if_bit();
-    }
-    let expected = crate::Flags::pushed_image(bits) as u16;
-    assert_eq!(c.memory.read::<u16>(0x9ffe), expected);
+    // Bit 1 is forced to 1 and reserved bits are cleared (Intel SDM PUSHF).
+    assert_eq!(
+        c.memory.read::<u16>(0x9ffe),
+        crate::Flags::pushed_image(c.cpu.flags.bits()) as u16
+    );
 }
 
 #[test]

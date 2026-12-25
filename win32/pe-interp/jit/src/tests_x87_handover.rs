@@ -71,7 +71,14 @@ fn call_compiled(ctx: &mut Context, m: &crate::tests_tcexec_fns::Loaded, idx: us
 #[test]
 fn alternating_interp_and_compiled_x87_handover_both_directions() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     add_code_range(CODE, CODE + 0x1000, true);
 
     let defs: &[(u32, &str, fn(&mut CodeAssembler) -> Result<(), IcedError>)] = &[

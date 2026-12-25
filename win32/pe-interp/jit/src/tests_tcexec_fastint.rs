@@ -27,7 +27,14 @@ const CHOP: u16 = 0x0f7f;
 /// `top`: ST(0)'s slot at FAST, 8 for an empty stack.
 fn check(name: &str, pushes: bool, loads: bool, top: usize, first: fn() -> Asm) {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = b(move |a| {
         if pushes {
             a.fld(qword_ptr(esi))?;

@@ -285,6 +285,97 @@ pub(super) fn flat_addresses(
     }
 }
 
+/// Whether the PE module imports an API that can change memory page protections or resolve
+/// one dynamically. Without any of these (in a standalone non-SMC 32-bit EXE), read-only PE
+/// sections cannot become writable at run time.
+fn may_virtual_protect(m: &crate::WindowsModule) -> bool {
+    m.imports.iter().any(|imp| {
+        let f = imp.func.as_str();
+        [
+            "VirtualProtect",
+            "VirtualProtectEx",
+            "NtProtectVirtualMemory",
+            "ZwProtectVirtualMemory",
+            "GetProcAddress",
+            "LoadLibraryA",
+            "LoadLibraryW",
+            "LoadLibraryExA",
+            "LoadLibraryExW",
+            "LdrGetProcedureAddress",
+            "LdrLoadDll",
+        ]
+        .iter()
+        .any(|api| f.eq_ignore_ascii_case(api))
+    })
+}
+
+/// Provably immutable guest address ranges of a 32-bit Windows EXE (non-writable mapped PE
+/// sections minus headers, relocations, writable/SMC ranges, and IAT slots). Empty for DOS,
+/// 64-bit, DLL, SMC, or images that import protection-changing / dynamic-lookup APIs.
+pub(super) fn readonly_ranges(
+    module: &crate::Module,
+    mappings: &[runtime::Mapping],
+    smc: bool,
+) -> Vec<std::ops::Range<u32>> {
+    let crate::Module::Windows(m) = module else {
+        return Vec::new();
+    };
+    if m.flat_dos || m.bits != 32 || m.is_dll || smc || may_virtual_protect(m) {
+        return Vec::new();
+    }
+    let img_end = m.image_base.saturating_add(m.image_size);
+    let mut ranges: Vec<std::ops::Range<u32>> = mappings
+        .iter()
+        .filter(|map| map.section && map.size > 0)
+        .filter_map(|map| {
+            let start = map.addr.max(m.image_base);
+            let end = map.addr.saturating_add(map.size).min(img_end);
+            (start < end).then_some(start..end)
+        })
+        .collect();
+    let mut excluded: Vec<std::ops::Range<u32>> = m.writable.clone();
+    if !m.headers.is_empty() {
+        excluded.push(m.headers.clone());
+    }
+    if !m.reloc_dir.is_empty() {
+        excluded.push(m.reloc_dir.clone());
+    }
+    for imp in &m.imports {
+        let end = imp.iat_addr.saturating_add(4);
+        if imp.iat_addr < end {
+            excluded.push(imp.iat_addr..end);
+        }
+    }
+    for ex in excluded {
+        let mut next = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            if ex.end <= r.start || ex.start >= r.end {
+                next.push(r);
+            } else {
+                if r.start < ex.start {
+                    next.push(r.start..ex.start);
+                }
+                if ex.end < r.end {
+                    next.push(ex.end..r.end);
+                }
+            }
+        }
+        ranges = next;
+    }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<std::ops::Range<u32>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
+}
+
 /// One module's IR functions and the report.
 #[derive(Default)]
 pub struct Ir {
@@ -969,6 +1060,11 @@ impl CodeGen<'_> {
         }
         // Jump tables: the front end branches to their known targets (front::Formed::jumps).
         let mut jumps: HashMap<u32, Vec<u32>> = HashMap::new();
+        // Indirect jumps known to target non-context Windows imports (`jmp [iat]`).
+        let mut import_jumps: HashSet<u32> = HashSet::new();
+        // Direct branch targets leaving this function that aren't analyzed blocks or safe
+        // Windows imports: keep all flags live for them.
+        let mut unknown_jumps: HashSet<u32> = HashSet::new();
         // The spin checks, where Rust mode has them (gen_func_block_code): none in a flat DOS
         // module; a read-only self-loop's every time round, then func::spin_heads'.
         let dos = self.module.is_flat_dos();
@@ -1049,6 +1145,30 @@ impl CodeGen<'_> {
             let Some(last) = is.last() else { continue };
             if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
                 jumps.insert(last.ip.to_addr(), ts.clone());
+            } else if !dos
+                && last.iced.flow_control() == FlowControl::IndirectBranch
+                && let Some(name) = last.hint.as_deref()
+                && super::regmask::builtin_writes(name) != super::regmask::ALL
+                && !func::returns_twice(name)
+            {
+                import_jumps.insert(last.ip.to_addr());
+            }
+            if !dos {
+                let (succs, _) = func::edges(is, &part.jump_targets);
+                for t in succs {
+                    if !f.blocks.contains(&t) && !part.owner.contains_key(&t) {
+                        let safe_builtin = match func::resolve_call(blocks, t) {
+                            func::CallTarget::Builtin(name) => {
+                                super::regmask::builtin_writes(name) != super::regmask::ALL
+                                    && !func::returns_twice(name)
+                            }
+                            func::CallTarget::Code(_) => false,
+                        };
+                        if !safe_builtin {
+                            unknown_jumps.insert(t);
+                        }
+                    }
+                }
             }
             // Rust mode's spin_wait() self-loop (gen_func_block_code).
             if !dos
@@ -1111,7 +1231,27 @@ impl CodeGen<'_> {
             Some((entry, ret)) => {
                 let owner = part.split.get(&f.entry).copied().unwrap_or(f.entry);
                 let returns = ret.contains(&f.entry) || ret.contains(&owner);
-                formed.with_call_reads(entry.iter().copied().collect(), returns)
+                let mut reads: HashSet<u32> = entry.iter().copied().collect();
+                reads.extend(&unknown_jumps);
+                formed
+                    .with_call_reads(reads, returns)
+                    .with_tail_jumps(import_jumps)
+            }
+            None => formed,
+        };
+        let formed = match &self.ir_af_flags {
+            Some((af_entry, af_ret)) => {
+                let owner = part.split.get(&f.entry).copied().unwrap_or(f.entry);
+                let returns_af = af_ret.contains(&f.entry) || af_ret.contains(&owner);
+                let mut af_reads: HashSet<u32> = af_entry.iter().copied().collect();
+                // For a split chunk with an unresolved indirect jump, keep AF live across it if
+                // any sibling chunk reads AF at entry.
+                if let Some((sib_blocks, _)) = &siblings
+                    && sib_blocks.keys().any(|pc| af_entry.contains(pc))
+                {
+                    af_reads.extend(&unknown_jumps);
+                }
+                formed.with_af_reads(af_reads, returns_af)
             }
             None => formed,
         };
@@ -1196,6 +1336,52 @@ impl CodeGen<'_> {
         Ok(())
     }
 
+    /// The module's lists in `<crate>/ir/`: what was lowered and what stayed in Rust mode, the
+    /// interpreter steps, and in a 32-bit Windows program the flags read after calls. Written
+    /// before anything that can stop tc with a module's faults.
+    pub(super) fn write_lists(
+        &self,
+        outdir: &str,
+        ir: &Ir,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+    ) -> Result<()> {
+        let dir = format!("{outdir}/ir");
+        std::fs::create_dir_all(&dir)?;
+        let mut lowered = String::from("# entry blocks instrs (tc IR mode)\n");
+        for (e, b, n) in &ir.lowered {
+            let _ = writeln!(lowered, "{e:x} {b} {n}");
+        }
+        write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
+        let mut unl = String::from("# entry why at mnemonic (stayed Rust mode)\n");
+        for (e, w, at) in &ir.unlowered {
+            let _ = match at {
+                Some((a, m)) => write!(unl, "{e:x} {w} {a:x} {m:?}"),
+                None => write!(unl, "{e:x} {w} - -"),
+            };
+            if let Some(b) = ir.blockers.get(e) {
+                let _ = write!(unl, " all={}", b.join(","));
+            }
+            unl.push('\n');
+        }
+        write_if_changed(&format!("{dir}/unlowered.txt"), unl.as_bytes())?;
+        // With no steps, only its heading: a missing file is a module that wasn't IR mode's.
+        let steps = super::tcir_steps::list(&ir.steps);
+        write_if_changed(&format!("{dir}/steps.txt"), steps.as_bytes())?;
+        if let crate::Module::Windows(module) = self.module
+            && !module.flat_dos
+        {
+            let lowered: HashSet<u32> = ir.lowered.iter().map(|f| f.0).collect();
+            let stops = ir.steps.iter();
+            let stops = stops.filter(|s| s.kind == super::tcir_steps::Kind::Stops);
+            let stops = stops.map(|s| s.func).collect();
+            let ir_mode = |pc: &u32| lowered.contains(pc);
+            let list = super::callflags::list(module, part, blocks, &ir_mode, &stops);
+            write_if_changed(&format!("{dir}/flag-reads.txt"), list.as_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Every mnemonic the front end refuses in `f` (distinct, sorted; tc's coverage report).
     pub(super) fn ir_blockers(f: &Func, blocks: &HashMap<u32, Block>, dos: bool) -> Vec<String> {
         let code: Vec<(u32, Vec<iced_x86::Instruction>)> = f
@@ -1249,9 +1435,14 @@ impl CodeGen<'_> {
                 f.entry
             )
         };
+        let cfg = if dos {
+            ""
+        } else {
+            "#[cfg(not(target_arch = \"x86_64\"))]\n"
+        };
         self.line(format!(
-            "unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
-             pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ {body} }}\n",
+            "{cfg}unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
+             {cfg}pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ {body} }}\n",
             e = f.entry
         ));
     }
@@ -1287,6 +1478,8 @@ impl CodeGen<'_> {
             self.mem.mappings.vec(),
             std::env::var("TC_IR_ADDR").ok().as_deref(),
         );
+        let smc = self.layout.as_ref().is_some_and(|(l, i)| l.modules[*i].smc);
+        plan.ro_ranges = readonly_ranges(self.module, self.mem.mappings.vec(), smc);
         plan.depths = Some(&ir.depths);
         plan.wasm = target == Some(super::Target::Wasm);
         // What the code itself says of an indirect call's target, and over it a profile of
@@ -1303,6 +1496,40 @@ impl CodeGen<'_> {
             plan.registers = Some(&crate::calls::X86_64);
             plan.bind_profile(&ir.regions, &hints, available)
         };
+        // Collect statically resolved IAT import calls (`call [iat_addr]`) for verified direct
+        // dispatch via `@tr_via_iat` on x86-64 (bypassing `Context::dispatch` hash lookup while
+        // still comparing the runtime-loaded IAT word against its expected thunk PC).
+        let mut iat_fns: Vec<String> = Vec::new();
+        let mut iat_index: HashMap<String, u32> = HashMap::new();
+        let mut use_layout_iat = false;
+        if !dos && !self.iat_builtins.is_empty() {
+            for r in &ir.regions {
+                for b in &r.blocks {
+                    let Some(ir::Op::Call(c)) = b.ops.last() else {
+                        continue;
+                    };
+                    if let ir::Op::Load { size: 4, addr, .. } = b.ops[c.exit.pc as usize]
+                        && let ir::Op::Const(iat_addr) = b.ops[addr as usize]
+                        && let Some(&(expected_pc, ref target)) = self.iat_builtins.get(&iat_addr)
+                    {
+                        let idx = match target {
+                            super::IatBuiltin::Layout(idx) => {
+                                use_layout_iat = true;
+                                *idx
+                            }
+                            super::IatBuiltin::Local(fn_name) => {
+                                *iat_index.entry(fn_name.clone()).or_insert_with(|| {
+                                    let n = iat_fns.len() as u32;
+                                    iat_fns.push(fn_name.clone());
+                                    n
+                                })
+                            }
+                        };
+                        plan.iat_calls.insert(c.exit.at, (expected_pc, idx));
+                    }
+                }
+            }
+        }
         let checked = plan.targets();
         let kept = self.kept.as_ref();
         plan.kept = kept.map(|k| {
@@ -1313,6 +1540,7 @@ impl CodeGen<'_> {
             plan.return_flags(marks.returned);
             plan.read_flags(marks.read);
             plan.words = Some(marks.words);
+            plan.frames = Some(marks.frames);
             plan.direction = marks.direction;
             plan.bodies = marks.bodies;
             if let Some(kept) = kept {
@@ -1350,12 +1578,99 @@ impl CodeGen<'_> {
         };
         // One module per function, named by its entry: build.rs caches each object under a hash
         // of its module, so a translator change that touches a few functions recompiles only those.
+        // On x86-64 register-form modules, hold the first `.ll-x86_64` to append the shared
+        // `@tcir_enter` adapter and compact 4-byte offset table `@{table_sym}`.
         let mut names = HashSet::new();
+        let mut has_mid: HashSet<u32> = HashSet::new();
+        let mut first_x64: Option<(u32, String, String)> = None;
         for (name, ll) in modules(&ir.regions, &resolve, plan) {
             llvm::handed(&ll).into_iter().for_each(need);
+            if let Some(stem) = name.strip_suffix(".ll-x86_64")
+                && let Some(hex) = stem.strip_prefix("t_")
+                && let Ok(pc) = u32::from_str_radix(hex, 16)
+            {
+                let mid_pat = format!("@tm_{pc:x}(");
+                if ll
+                    .lines()
+                    .any(|l| l.starts_with("define ") && l.contains(&mid_pat))
+                {
+                    has_mid.insert(pc);
+                }
+                if !dos && first_x64.is_none() {
+                    names.insert(name.clone());
+                    first_x64 = Some((pc, name, ll));
+                    continue;
+                }
+            }
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);
         }
+        let mut ir_funcs_x64 = None;
+        if let Some((first_pc, first_name, mut first_ll)) = first_x64 {
+            use crate::tables::CodeRow;
+            use runtime::codemap::{IR_FLAGS_CLEAR, IR_FLAGS_CLEAR_DF, IR_FLAGS_KEEP};
+            let table_sym = format!("tcir_bodies_{first_pc:x}");
+            let mut ir_rows = Vec::with_capacity(part.owner.len());
+            for (&addr, &owner) in &part.owner {
+                let row = if self.ir_lowered.contains(&owner) {
+                    if !self.is_entry(addr) {
+                        CodeRow::Rust("runtime::interp_api::dropped".to_string())
+                    } else if addr == owner {
+                        let whole = part.split.get(&owner).copied().unwrap_or(owner);
+                        let reads = (self.ir_call_flags.as_ref())
+                            .is_some_and(|(entry, _)| entry.contains(&whole));
+                        let split = part.split.contains_key(&owner);
+                        let flags = if owner != whole {
+                            IR_FLAGS_KEEP
+                        } else if reads || split {
+                            IR_FLAGS_CLEAR_DF
+                        } else {
+                            IR_FLAGS_CLEAR
+                        };
+                        CodeRow::Ir {
+                            body: format!("tr_{owner:x}"),
+                            flags,
+                        }
+                    } else if has_mid.contains(&owner) {
+                        CodeRow::Ir {
+                            body: format!("tm_{owner:x}"),
+                            flags: IR_FLAGS_KEEP,
+                        }
+                    } else {
+                        CodeRow::Rust("runtime::interp_api::dropped".to_string())
+                    }
+                } else {
+                    CodeRow::Rust(Self::func_name(owner))
+                };
+                ir_rows.push((addr, row));
+            }
+            let (expr, bodies) =
+                crate::tables::code_map_ir(&ir_rows, &table_sym, self.code_map_range())?;
+            let iat_table_sym = if use_layout_iat {
+                Some("tcir_iat_layout".to_string())
+            } else {
+                (!iat_fns.is_empty()).then(|| format!("tcir_iat_{first_pc:x}"))
+            };
+            if !bodies.is_empty() {
+                first_ll += &llvm::tcir_enter_table(
+                    &crate::calls::X86_64,
+                    &table_sym,
+                    &bodies,
+                    iat_table_sym.as_deref(),
+                    &first_ll,
+                );
+                ir_funcs_x64 = Some(expr);
+                if !use_layout_iat && let Some(sym) = &iat_table_sym {
+                    self.line(format!(
+                        "#[cfg(target_arch = \"x86_64\")]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static {sym}: [ContFn; {}] = [{}];",
+                        iat_fns.len(),
+                        iat_fns.join(", ")
+                    ));
+                }
+            }
+            write_if_changed(&format!("{dir}/{first_name}"), first_ll.as_bytes())?;
+        }
+        self.ir_funcs_x64 = ir_funcs_x64;
         let gaps = gaps.into_inner();
         if !gaps.is_empty() {
             let list: Vec<String> = gaps.into_iter().collect();
@@ -1372,13 +1687,7 @@ impl CodeGen<'_> {
                 }
             }
         }
-        // tools/verify_ir.py (deusex-web) compares this total with the files it checked.
-        let native = names.iter().filter(|n| n.ends_with(".ll-x86_64")).count();
-        log::info!(
-            "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64)",
-            names.len(),
-            names.len() - native
-        );
+        log::info!("{}", wrote(&names));
         // A compile error with a runtime whose features IR functions would ignore, or whose IR
         // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
         self.line(format!(
@@ -1394,10 +1703,15 @@ impl CodeGen<'_> {
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
         }
+        let non_x64 = if dos {
+            ""
+        } else {
+            "#[cfg(not(target_arch = \"x86_64\"))]\n"
+        };
         for pc in checked {
             let name = Self::func_name(pc);
             self.line(format!(
-                "#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
+                "{non_x64}#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
                  unsafe {{ runtime::tcir::cached_leaf(st, {pc:#x}, {name}) }} }}"
             ));
         }
@@ -1415,53 +1729,40 @@ impl CodeGen<'_> {
                 );
             }
             self.line(format!(
-                "#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, target: u32) -> u32 {{ \
+                "{non_x64}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, target: u32) -> u32 {{ \
                  unsafe {{ {body} runtime::tcir::tcir_dispatch(st, target) }} }}"
             ));
         }
         for o in called.into_inner() {
             let name = Self::func_name(o);
+            let cfg = if !dos && self.ir_lowered.contains(&o) {
+                "#[cfg(not(target_arch = \"x86_64\"))]\n"
+            } else {
+                ""
+            };
             self.line(format!(
-                "#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_{o:x}(st: *mut u8, entry: u32) -> u32 {{ \
+                "{cfg}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_{o:x}(st: *mut u8, entry: u32) -> u32 {{ \
                  unsafe {{ runtime::tcir::shim(st, entry, {name}) }} }}"
             ));
         }
-        let mut lowered = String::from("# entry blocks instrs (tc IR mode)\n");
-        for (e, b, n) in &ir.lowered {
-            let _ = writeln!(lowered, "{e:x} {b} {n}");
-        }
-        write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
         let loops = format!("{dir}/loops.txt");
         if ir.loops.is_empty() {
             let _ = std::fs::remove_file(loops);
         } else {
             write_if_changed(&loops, ir.loops.as_bytes())?;
         }
-        let mut unl = String::from("# entry why at mnemonic (stayed Rust mode)\n");
         let mut mn: BTreeMap<String, usize> = BTreeMap::new();
         // Functions only one refused mnemonic keeps out (what lowering it would gain).
         let mut sole: BTreeMap<&str, usize> = BTreeMap::new();
         for (e, w, at) in &ir.unlowered {
-            let all = ir.blockers.get(e).map_or(String::new(), |b| {
-                if let [one] = &b[..] {
-                    *sole.entry(one).or_default() += 1;
-                }
-                format!(" all={}", b.join(","))
-            });
-            match at {
-                Some((a, m)) => {
-                    *mn.entry(format!("{w} {m:?}")).or_default() += 1;
-                    let _ = writeln!(unl, "{e:x} {w} {a:x} {m:?}{all}");
-                }
-                None => {
-                    let _ = writeln!(unl, "{e:x} {w} - -{all}");
-                }
+            if let Some([one]) = ir.blockers.get(e).map(|b| &b[..]) {
+                *sole.entry(one).or_default() += 1;
+            }
+            if let Some((_, m)) = at {
+                *mn.entry(format!("{w} {m:?}")).or_default() += 1;
             }
         }
-        write_if_changed(&format!("{dir}/unlowered.txt"), unl.as_bytes())?;
-        // With no steps, only its heading: a missing file is a module that wasn't IR mode's.
         let steps = format!("{dir}/steps.txt");
-        write_if_changed(&steps, super::tcir_steps::list(&ir.steps).as_bytes())?;
         if !ir.steps.is_empty() {
             let count =
                 |f: fn(&super::tcir_steps::Site) -> bool| ir.steps.iter().filter(|s| f(s)).count();
@@ -1558,6 +1859,18 @@ pub(crate) fn modules<'a>(
             .chain(native)
             .chain(wasm)
     })
+}
+
+/// The log's line for the files in `ir/`, by the target a file is for (`.ll`: every other one).
+/// tools/verify_ir.py (deusex-web) compares the total with the files it checked.
+pub(super) fn wrote(names: &HashSet<String>) -> String {
+    let of = |kind| names.iter().filter(|n| n.ends_with(kind)).count();
+    let (native, wasm) = (of(".ll-x86_64"), of(".ll-wasm32"));
+    format!(
+        "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64, {wasm} .ll-wasm32)",
+        names.len(),
+        names.len() - native - wasm
+    )
 }
 
 /// The generated crate's build.rs in IR mode (tcir_build.rs, written verbatim).
@@ -1721,5 +2034,63 @@ mod tests {
         assert!(d.join("build.rs").exists(), "not tc's: kept");
         assert!(super::BUILD_RS.starts_with(super::BUILD_RS_MARK));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn readonly_ranges_excludes_writable_iat_smc_dll_and_virtual_protect() {
+        use super::readonly_ranges;
+        let map = |addr: u32, size: u32, section: bool| runtime::Mapping {
+            desc: String::new(),
+            addr,
+            size,
+            section,
+        };
+        let imp = |func: &str, iat_addr: u32| crate::Import {
+            dll: "kernel32.dll".into(),
+            func: func.into(),
+            iat_addr,
+            addr: 0,
+            data: false,
+            module: false,
+        };
+        let mappings = vec![
+            map(0, 0x1000, false),
+            map(0x40_0000, 0x1000, false), // headers
+            map(0x40_1000, 0x2000, true),  // .text (RO)
+            map(0x40_3000, 0x1000, true),  // .rdata (RO, contains IAT at 0x403100)
+            map(0x40_4000, 0x1000, true),  // .data (writable)
+        ];
+        let base_mod = || crate::WindowsModule {
+            image_base: 0x40_0000,
+            image_size: 0x5000,
+            headers: 0x40_0000..0x40_1000,
+            writable: vec![0x40_4000..0x40_5000],
+            imports: vec![imp("ExitProcess", 0x40_3100)],
+            bits: 32,
+            ..Default::default()
+        };
+        // Clean 32-bit EXE: .text + .rdata minus the 4-byte IAT slot at 0x403100.
+        let ro = readonly_ranges(&crate::Module::Windows(base_mod()), &mappings, false);
+        assert_eq!(ro, vec![0x40_1000..0x40_3100, 0x40_3104..0x40_4000]);
+
+        // SMC, DLL, flat DOS, 64-bit, or VirtualProtect/GetProcAddress imports all disable it.
+        assert!(readonly_ranges(&crate::Module::Windows(base_mod()), &mappings, true).is_empty());
+        let mut dll = base_mod();
+        dll.is_dll = true;
+        assert!(readonly_ranges(&crate::Module::Windows(dll), &mappings, false).is_empty());
+        let mut fdos = base_mod();
+        fdos.flat_dos = true;
+        assert!(readonly_ranges(&crate::Module::Windows(fdos), &mappings, false).is_empty());
+        let mut m64 = base_mod();
+        m64.bits = 64;
+        assert!(readonly_ranges(&crate::Module::Windows(m64), &mappings, false).is_empty());
+        for api in ["VirtualProtect", "GetProcAddress", "LoadLibraryA"] {
+            let mut m = base_mod();
+            m.imports.push(imp(api, 0x40_3104));
+            assert!(
+                readonly_ranges(&crate::Module::Windows(m), &mappings, false).is_empty(),
+                "{api} must disable readonly_ranges"
+            );
+        }
     }
 }

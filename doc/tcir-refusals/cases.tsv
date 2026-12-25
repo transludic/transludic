@@ -91,6 +91,8 @@ jump_out_of_the_module	1	calling convention	tail jump to code that isn't lowered
 jump_out_of_the_module	1	control word	code outside the module
 jump_out_of_the_module	1	direct call	jump out of the function
 jump_out_of_the_module	1	leaf	jump out of the function
+not_lowered_byte_shifts	0	direct call	call
+not_lowered_byte_shifts	2	direct call	no register result
 not_lowered_control_flow	0	calling convention	callee isn't lowered
 not_lowered_control_flow	0	direct call	call
 not_lowered_control_flow	0	return flags	callee isn't lowered
@@ -104,8 +106,8 @@ not_lowered_control_flow	2	return flags	tail jump to code that isn't lowered
 not_lowered_instructions	0	calling convention	callee isn't lowered
 not_lowered_instructions	0	direct call	call
 not_lowered_instructions	0	return flags	callee isn't lowered
-not_lowered_instructions	1	lowering	unsupported
-not_lowered_instructions	2	lowering	unsupported lock
+not_lowered_instructions	1	lowering	unsupported Lzcnt
+not_lowered_instructions	2	lowering	unsupported lock Not
 regs_aligned_frame	0	direct call	call
 regs_callee_calls	0	direct call	call
 regs_callee_calls	1	direct call	call
@@ -116,8 +118,7 @@ regs_callee_divides	1	control word	division
 regs_callee_divides	1	direct call	division
 regs_callee_divides	1	leaf	division
 regs_callee_fills	0	direct call	call
-regs_callee_fills	1	direct call	rep movs or stos
-regs_callee_fills	1	leaf	rep movs or stos
+regs_callee_fills	1	direct call	block the entry doesn't reach
 regs_callee_locks	0	direct call	call
 regs_callee_locks	1	direct call	runtime helper
 regs_callee_locks	1	leaf	runtime helper
@@ -126,16 +127,14 @@ regs_callee_uses_mmx	0	direct call	call
 regs_callee_uses_mmx	1	direct call	x87 or vector state
 regs_callee_uses_mmx	1	leaf	state read or written
 regs_callee_uses_mmx	1	return flags	leaves the caller's
-regs_callee_uses_sse	0	direct call	vector or other op
+regs_callee_uses_sse	0	direct call	vector op
 regs_callee_uses_sse	0	return flags	leaves the caller's
-regs_callee_uses_sse	1	direct call	vector or other op
-regs_callee_uses_sse	1	leaf	vector or other op
+regs_callee_uses_sse	1	direct call	vector op
+regs_callee_uses_sse	1	leaf	vector op
 regs_callee_uses_sse	1	return flags	leaves the caller's
 regs_callee_uses_x87	0	direct call	call
-regs_callee_uses_x87	1	direct call	x87
+regs_callee_uses_x87	1	direct call	x87 or vector state
 regs_callee_walks_a_list	0	direct call	call
-regs_callee_walks_a_list	1	direct call	loop that may wait
-regs_callee_walks_a_list	1	leaf	loop that may wait
 regs_frame_kept_by_a_recursive_callee	0	calling convention	saved register or ESP read back from memory that may have changed
 regs_frame_kept_by_a_recursive_callee	0	direct call	call
 regs_frame_kept_by_a_recursive_callee	1	calling convention	saved register or ESP read back from memory that may have changed
@@ -196,7 +195,7 @@ round_after_a_jump_through_a_register	1	control word	computed jump
 round_after_a_jump_through_a_register	1	direct call	jump out of the function
 round_after_a_jump_through_a_register	1	leaf	jump out of the function
 round_after_a_jump_through_a_register	1	return flags	a callee does
-round_after_a_jump_through_a_register	2	direct call	x87
+round_after_a_jump_through_a_register	2	direct call	no register result
 round_after_a_jump_through_a_register	2	return flags	leaves the caller's
 round_around_a_division	0	control word	calls a function that may change it
 round_around_a_division	0	direct call	x87
@@ -224,7 +223,7 @@ round_ftol	1	leaf	state read or written
 round_ftol	1	x87 depth	depth below zero
 round_kept_over_a_call	0	control word	loads the control word
 round_kept_over_a_call	0	direct call	x87 or vector state
-round_kept_over_a_call	1	direct call	x87
+round_kept_over_a_call	1	direct call	x87 or vector state
 round_set_by_a_callee	0	control word	loads the control word
 round_set_by_a_callee	0	direct call	x87 or vector state
 round_set_by_a_callee	0	return flags	leaves the caller's
@@ -272,23 +271,24 @@ split_leaf	1	leaf	split function
 x87_argument_in_st0	0	direct call	x87
 x87_argument_in_st0	0	return flags	leaves the caller's
 x87_argument_in_st0	0	x87 depth	values on the stack at a call
-x87_argument_in_st0	1	direct call	x87
+x87_argument_in_st0	1	direct call	no register result
 x87_argument_in_st0	1	return flags	leaves the caller's
 x87_argument_in_st0	1	x87 depth	operand below the depth
 x87_callee_examines_st0	0	direct call	x87
 x87_callee_examines_st0	0	x87 depth	values on the stack at a call
-x87_callee_examines_st0	1	direct call	x87
+x87_callee_examines_st0	0	x87 return	unanalyzed callee, taken as a float
+x87_callee_examines_st0	1	direct call	x87 or vector state
 x87_callee_examines_st0	1	return flags	leaves the caller's
-x87_callee_examines_st0	1	x87 depth	operand below the depth
+x87_callee_examines_st0	1	x87 depth	fxam examines the incoming stack
 x87_callee_pops	0	direct call	x87
 x87_callee_pops	0	return flags	leaves the caller's
 x87_callee_pops	0	x87 depth	values on the stack at a call
 x87_callee_pops	0	x87 return	unanalyzed callee, taken as none
-x87_callee_pops	1	direct call	x87
+x87_callee_pops	1	direct call	no register result
 x87_callee_pops	1	return flags	leaves the caller's
 x87_callee_pops	1	x87 depth	depth below zero
 x87_compare_through_a_call	0	direct call	call
-x87_compare_through_a_call	1	direct call	x87
+x87_compare_through_a_call	1	direct call	no register result
 x87_compare_through_a_call	1	return flags	leaves the caller's
 x87_fninit_drops_a_value	0	control word	loads the control word
 x87_fninit_drops_a_value	0	direct call	x87
@@ -308,16 +308,16 @@ x87_kept_over_a_computed_jump	0	control word	computed jump
 x87_kept_over_a_computed_jump	0	direct call	x87
 x87_kept_over_a_computed_jump	0	leaf	jump out of the function
 x87_kept_over_a_computed_jump	0	x87 depth	computed jump with values on the stack
-x87_kept_over_a_computed_jump	1	direct call	x87
+x87_kept_over_a_computed_jump	1	direct call	no register result
 x87_kept_over_a_computed_jump	1	return flags	leaves the caller's
 x87_kept_over_a_computed_jump	1	x87 depth	depth below zero
-x87_kept_over_a_computed_jump	2	direct call	x87
+x87_kept_over_a_computed_jump	2	direct call	no register result
 x87_kept_over_a_computed_jump	2	return flags	leaves the caller's
 x87_kept_over_a_computed_jump	2	x87 depth	depth below zero
 x87_kept_over_a_jump_table	0	control word	computed jump
 x87_kept_over_a_jump_table	0	direct call	x87
 x87_kept_over_a_jump_table	0	leaf	jump out of the function
-x87_nine_values_on_a_dead_path	0	direct call	x87
+x87_nine_values_on_a_dead_path	0	direct call	no register result
 x87_nine_values_on_a_dead_path	0	x87 depth	depth above eight
 x87_own_value_after_a_pointer_call	0	control word	call through a pointer
 x87_own_value_after_a_pointer_call	0	direct call	x87
@@ -331,13 +331,13 @@ x87_own_value_after_an_import	0	direct call	x87
 x87_own_value_after_an_import	0	return flags	call through a pointer
 x87_own_value_after_an_import	0	x87 return	system call, taken as a float
 x87_own_value_after_an_import	1	return flags	leaves the caller's
-x87_paths_meet_uneven	0	direct call	x87
+x87_paths_meet_uneven	0	direct call	no register result
 x87_paths_meet_uneven	0	x87 depth	paths merge with different depths
 x87_pointer_call_with_a_result	0	control word	call through a pointer
 x87_pointer_call_with_a_result	0	direct call	call
 x87_pointer_call_with_a_result	0	return flags	leaves the caller's
 x87_pointer_call_with_a_result	0	x87 return	call through a pointer, taken as a float
-x87_pointer_call_with_a_result	1	direct call	x87
+x87_pointer_call_with_a_result	1	direct call	no register result
 x87_pointer_call_with_a_result	1	return flags	leaves the caller's
 x87_pointer_call_without_a_result	0	control word	call through a pointer
 x87_pointer_call_without_a_result	0	direct call	call
@@ -349,7 +349,7 @@ x87_pointer_result_dropped_after_a_test	0	control word	call through a pointer
 x87_pointer_result_dropped_after_a_test	0	direct call	call
 x87_pointer_result_dropped_after_a_test	0	x87 depth	depth below zero
 x87_pointer_result_dropped_after_a_test	0	x87 return	call through a pointer, taken as none
-x87_pointer_result_dropped_after_a_test	1	direct call	x87
+x87_pointer_result_dropped_after_a_test	1	direct call	x87 or vector state
 x87_pointer_result_dropped_after_a_test	1	return flags	leaves the caller's
 x87_pointer_result_passed_to_the_next_call	0	calling convention	call through a pointer
 x87_pointer_result_passed_to_the_next_call	0	control word	call through a pointer
@@ -359,21 +359,20 @@ x87_pointer_result_passed_to_the_next_call	0	x87 return	call through a pointer, 
 x87_pointer_result_passed_to_the_next_call	1	direct call	x87
 x87_pointer_result_passed_to_the_next_call	1	return flags	leaves the caller's
 x87_pointer_result_passed_to_the_next_call	1	x87 depth	values on the stack at a call
-x87_pointer_result_passed_to_the_next_call	2	direct call	x87
+x87_pointer_result_passed_to_the_next_call	2	direct call	x87 or vector state
 x87_pointer_result_passed_to_the_next_call	2	return flags	leaves the caller's
 x87_pointer_result_passed_to_the_next_call	2	x87 depth	depth below zero
 x87_pointer_result_passed_to_the_next_call	3	return flags	leaves the caller's
-x87_push_in_range_only	0	direct call	x87
+x87_push_in_range_only	0	direct call	no register result
 x87_push_in_range_only	0	return flags	leaves the caller's
 x87_push_in_range_only	0	x87 depth	conditional stack effect
-x87_pushes_in_a_loop	0	direct call	x87
-x87_pushes_in_a_loop	0	leaf	loop that may wait
+x87_pushes_in_a_loop	0	direct call	x87 or vector state
 x87_pushes_in_a_loop	0	return flags	leaves the caller's
 x87_pushes_in_a_loop	0	x87 depth	paths merge with different depths
 x87_reads_the_callers_value	0	direct call	x87
 x87_reads_the_callers_value	0	return flags	leaves the caller's
 x87_reads_the_callers_value	0	x87 depth	values on the stack at a call
-x87_reads_the_callers_value	1	direct call	x87
+x87_reads_the_callers_value	1	direct call	no register result
 x87_reads_the_callers_value	1	return flags	leaves the caller's
 x87_reads_the_callers_value	1	x87 depth	operand below the depth
 x87_recursion	0	direct call	call
@@ -390,7 +389,7 @@ x87_result_passed_to_a_tail_call	0	x87 return	unanalyzed callee, taken as none
 x87_result_passed_to_a_tail_call	1	direct call	x87
 x87_result_passed_to_a_tail_call	1	return flags	leaves the caller's
 x87_result_passed_to_a_tail_call	1	x87 depth	values on the stack at a call
-x87_result_passed_to_a_tail_call	2	direct call	x87
+x87_result_passed_to_a_tail_call	2	direct call	x87 or vector state
 x87_result_passed_to_a_tail_call	2	return flags	leaves the caller's
 x87_result_passed_to_a_tail_call	2	x87 depth	depth below zero
 x87_result_passed_to_a_tail_call	3	return flags	leaves the caller's
@@ -403,7 +402,7 @@ x87_result_passed_to_the_next_call	0	x87 return	unanalyzed callee, taken as none
 x87_result_passed_to_the_next_call	1	direct call	x87
 x87_result_passed_to_the_next_call	1	return flags	leaves the caller's
 x87_result_passed_to_the_next_call	1	x87 depth	values on the stack at a call
-x87_result_passed_to_the_next_call	2	direct call	x87
+x87_result_passed_to_the_next_call	2	direct call	x87 or vector state
 x87_result_passed_to_the_next_call	2	return flags	leaves the caller's
 x87_result_passed_to_the_next_call	2	x87 depth	depth below zero
 x87_result_passed_to_the_next_call	3	return flags	leaves the caller's
@@ -412,12 +411,12 @@ x87_result_used_later	0	direct call	call
 x87_result_used_later	0	return flags	leaves the caller's
 x87_result_used_later	0	x87 depth	depth below zero
 x87_result_used_later	0	x87 return	call through a pointer, taken as none
-x87_result_used_later	1	direct call	x87
+x87_result_used_later	1	direct call	no register result
 x87_result_used_later	1	return flags	leaves the caller's
 x87_returns_at_two_depths	0	direct call	call
 x87_returns_at_two_depths	0	x87 depth	depth below zero
 x87_returns_at_two_depths	0	x87 return	unanalyzed callee, taken as none
-x87_returns_at_two_depths	1	direct call	x87
+x87_returns_at_two_depths	1	direct call	x87 or vector state
 x87_returns_at_two_depths	1	x87 depth	returns with different depths
 x87_tail_jump_with_a_value	0	direct call	call
 x87_tail_jump_with_a_value	0	return flags	leaves the caller's
@@ -427,7 +426,7 @@ x87_tail_jump_with_a_value	1	direct call	x87
 x87_tail_jump_with_a_value	1	leaf	jump out of the function
 x87_tail_jump_with_a_value	1	return flags	a callee does
 x87_tail_jump_with_a_value	1	x87 depth	tail jump with values on the stack
-x87_tail_jump_with_a_value	2	direct call	x87
+x87_tail_jump_with_a_value	2	direct call	no register result
 x87_tail_jump_with_a_value	2	return flags	leaves the caller's
 x87_tail_jump_with_a_value	2	x87 depth	operand below the depth
 x87_two_pointer_results	0	control word	call through a pointer
@@ -436,20 +435,20 @@ x87_two_pointer_results	0	return flags	leaves the caller's
 x87_two_pointer_results	0	x87 depth	depth below zero
 x87_two_pointer_results	0	x87 return	call through a pointer, taken as a float
 x87_two_pointer_results	0	x87 return	call through a pointer, taken as none
-x87_two_pointer_results	1	direct call	x87
+x87_two_pointer_results	1	direct call	no register result
 x87_two_pointer_results	1	return flags	leaves the caller's
-x87_two_pointer_results	2	direct call	x87
+x87_two_pointer_results	2	direct call	no register result
 x87_two_pointer_results	2	return flags	leaves the caller's
 x87_two_results	0	direct call	call
 x87_two_results	0	return flags	leaves the caller's
-x87_two_results	1	direct call	x87
+x87_two_results	1	direct call	no register result
 x87_two_results	1	return flags	leaves the caller's
 x87_two_results_through_a_pointer	0	control word	call through a pointer
 x87_two_results_through_a_pointer	0	direct call	call
 x87_two_results_through_a_pointer	0	return flags	leaves the caller's
 x87_two_results_through_a_pointer	0	x87 depth	depth below zero
 x87_two_results_through_a_pointer	0	x87 return	call through a pointer, taken as a float
-x87_two_results_through_a_pointer	1	direct call	x87
+x87_two_results_through_a_pointer	1	direct call	no register result
 x87_two_results_through_a_pointer	1	return flags	leaves the caller's
 x87_unknown_callees_result_used_later	0	direct call	call
 x87_unknown_callees_result_used_later	0	return flags	leaves the caller's

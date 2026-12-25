@@ -187,7 +187,14 @@ unsafe extern "C" fn cached<const PC: u32>(st: *mut u8) -> u32 {
 fn a_wrapper_calls_the_loops_guarded_callback() {
     let _serial = crate::tests_exec::serial();
     for direct in [false, true] {
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         let caller = install_leaf(
             &mut ctx,
             CODE,
@@ -294,15 +301,15 @@ fn a_wrapper_calls_the_loops_guarded_callback() {
         let Some(m) = load(&ll, &support, "callback_wrapper", &[CODE]) else {
             return;
         };
-        ctx.funcs = &[
+        ctx.funcs = runtime::CodeMap::made(&[
             (WRAPPER, method),
             (GUARDED, method),
             (PLAIN, method),
             (NESTED, method),
             (OTHER, method),
-        ];
+        ]);
         for nested in [0, 1] {
-            ctx.func_cache.fill((0, None));
+            ctx.clear_func_cache();
             DISPATCHED.set(0);
             check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
                 let r = &mut ctx.cpu.regs;

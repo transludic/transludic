@@ -43,7 +43,14 @@ fn sparse() -> Context {
     memory[KEPT..][..TAIL.len()].copy_from_slice(TAIL);
     memory[JUMP] = 0xe9;
     memory.write::<u32>(JUMP + 1, HEAD.wrapping_sub(JUMP + 5));
-    let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], ROWS);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::made(ROWS),
+    );
     ctx.cpu.regs.esp = 0x80000;
     ctx.push32(DONE);
     ctx
@@ -113,6 +120,11 @@ fn a_jump_to_one_is_no_thunk() {
 /// and a JIT region's share of them once each time it reports.
 #[test]
 fn back_edges_are_safepoints() {
+    // In a process of its own: the hook stays, and tests_safepoint.rs sets another.
+    let name = concat!(module_path!(), "::back_edges_are_safepoints");
+    if !super::tests_epoch::in_child("THESEUS_BACK_EDGES_TEST_CHILD", name) {
+        return;
+    }
     use crate::interrupt::SAFEPOINT_REQUESTS;
     static STOPS: AtomicU64 = AtomicU64::new(0);
     fn stop() {

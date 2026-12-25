@@ -15,7 +15,14 @@ fn decode32(ip: u32, bytes: &[u8]) -> Instruction {
 fn windows_far_jmp_call_and_iret_ignore_selector_when_cs_is_zero() {
     let mut mem = Memory::leak_new(1 << 20);
     mem.null_page = false;
-    let mut ctx = Context::new(CPU::default(), 0, 0, mem, &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        mem,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     assert_eq!(ctx.cpu.regs.cs, 0);
 
     for sel in [0x001bu16, 0x0023, 0x0033] {

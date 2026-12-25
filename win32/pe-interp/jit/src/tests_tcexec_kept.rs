@@ -27,7 +27,7 @@ fn emit(r: &ir::Region, kept: &[u32]) -> String {
 }
 
 /// What the entry switches of `ll` list, one line each.
-fn switches(ll: &str) -> Vec<BTreeSet<u32>> {
+pub(crate) fn switches(ll: &str) -> Vec<BTreeSet<u32>> {
     let lines = ll.lines().map(str::trim);
     let lists = lines.filter_map(|l| l.strip_prefix("switch i32 %pc_in, label %noentry ["));
     lists
@@ -219,7 +219,14 @@ fn unwound_to_a_block_without_an_entry() {
         ) else {
             return;
         };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], rows);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::made(rows),
+        );
         ctx.memory.bytes[CODE as usize..][..code.len()].copy_from_slice(&code);
         ctx.memory.bytes[CALLEE as usize..][..2].copy_from_slice(&[0x40, 0xc3]);
         // From each block, with no call refused and with each one refused in turn.

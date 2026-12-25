@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use iced_x86::IcedError;
 use iced_x86::code_asm::*;
-use iced_x86::{Decoder, DecoderOptions, IcedError};
 use runtime::{CPU, Context, Memory};
 
 use crate::facts::*;
@@ -60,15 +60,11 @@ pub fn region(pc: u32, body: Body) -> Region {
     region_with(pc, body, &[], |f| f)
 }
 
-/// The addresses of `body`'s instructions at `pc`.
+/// The addresses of `body`'s instructions at `pc`, without the int3 that pad the end.
 pub fn ips(pc: u32, body: Body) -> Vec<u32> {
     let code = assemble(&b(body), pc, "facts");
-    let mut d = Decoder::with_ip(32, &code, pc as u64, DecoderOptions::NONE);
-    let mut v = Vec::new();
-    while d.can_decode() {
-        v.push(d.decode().ip32());
-    }
-    v
+    let blocks = blocks_of(&code, pc, &[]);
+    blocks.iter().flat_map(|b| &b.1).map(|i| i.ip32()).collect()
 }
 
 fn facts(regions: &[Region], opt: Options) -> Facts {
@@ -3251,7 +3247,14 @@ fn a_partial_value_pushed_counts_as_used() {
 fn unused_bits_do_nothing(regions: &[(u32, Body)]) {
     assert_eq!(regions[0].0, CODE);
     let lowered: Vec<Region> = regions.iter().map(|&(pc, f)| region(pc, f)).collect();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for &(pc, f) in regions {
         for (k, byte) in assemble(&b(f), pc, "facts").into_iter().enumerate() {
             ctx.memory.write::<u8>(pc + k as u32, byte);

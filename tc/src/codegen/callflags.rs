@@ -31,11 +31,11 @@ use super::tcir_facts::facts::{self, Facts};
 use super::tcir_facts::{RULE, Told};
 use super::tcir_steps::Kind;
 use crate::{Block, Instr};
-use iced_x86::{FlowControl, Mnemonic, RflagsBits};
+use iced_x86::{FlowControl, Mnemonic, Register, RflagsBits};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The lowered functions with flags that cross a call.
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, Debug)]
 pub(super) struct Marks {
     /// They store the flags word at their returns.
     pub returned: BTreeSet<u32>,
@@ -46,6 +46,14 @@ pub(super) struct Marks {
     pub bodies: crate::llvm::BodyFacts,
     /// What each hands over of the vector registers at its calls and ways out.
     pub words: BTreeMap<u32, facts::words::Words>,
+    /// The words of each one's frame that no pointer reaches.
+    pub frames: BTreeMap<u32, facts::frame::Frame>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Marks::returned` of the last module this thread translated, for the tests that run it.
+    pub(super) static RETURNED: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
 }
 
 /// func::flag_modes' sets: the functions a direct call hands the flags (`entry`), and those whose
@@ -62,6 +70,7 @@ pub(super) fn marks(
     blocks: &HashMap<u32, Block>,
     image: &[u8],
     exports: &[u32],
+    entry_point: Option<u32>,
     slots: &HashMap<u32, u32>,
     flags: Option<&CallReads>,
 ) -> Result<Marks, String> {
@@ -82,7 +91,7 @@ pub(super) fn marks(
     let stops = ir.steps.iter().filter(|s| s.kind == Kind::Stops);
     let stops: BTreeSet<u32> = stops.map(|s| s.func).collect();
     let (warned, undefined): (Vec<_>, Vec<_>) = reads
-        .undefined(&lowered)
+        .undefined(&lowered, &|pc| told.open(pc))
         .into_iter()
         .partition(|(f, _)| stops.contains(f));
     for (_, what) in warned {
@@ -122,9 +131,27 @@ pub(super) fn marks(
     let mut direction = direction_writers(part, blocks);
     direction.retain(lowered);
     returned.extend(&direction);
+    #[cfg(test)]
+    RETURNED.set(returned.clone());
     // Reuse the module analysis. Only a known frame can take an exceptional
     // continuation locally. Everything else unwinds to the trampoline.
     let mut bodies = crate::llvm::BodyFacts::default();
+    let skip_normal: BTreeSet<u32> = facts
+        .shared
+        .iter()
+        .map(|p| p.0)
+        .chain(
+            facts
+                .funcs
+                .iter()
+                .filter(|(_, f)| f.live.fs_stores != 0)
+                .map(|(&pc, _)| pc),
+        )
+        .collect();
+    let mut normal_ret = crate::llvm::prove_normal_returns(ir.regions.iter());
+    normal_ret.retain(|pc| !skip_normal.contains(pc));
+    bodies.normal_ret = Some(normal_ret);
+    told.fill_body_regs(&facts, &mut bodies, entry_point);
     for r in &ir.regions {
         let Some(f) = facts.funcs.get(&r.pc).filter(|f| !f.split) else {
             continue;
@@ -164,15 +191,20 @@ pub(super) fn marks(
         read,
         direction,
         bodies,
+        frames: told.frames(&facts, options),
         words: (told.lanes(ir, &facts).into_iter())
             .map(|(pc, f)| (pc, f.words))
             .collect(),
     })
 }
 
-/// The arithmetic flags, as iced names them (tc has no AF).
-const ARITH: u32 =
-    RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+/// The arithmetic flags, as iced names them.
+const ARITH: u32 = RflagsBits::CF
+    | RflagsBits::PF
+    | RflagsBits::AF
+    | RflagsBits::ZF
+    | RflagsBits::SF
+    | RflagsBits::OF;
 
 /// What the code from some point on does with the flags it finds there.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -325,7 +357,14 @@ impl<'a> Reads<'a> {
                 Mnemonic::Pushf | Mnemonic::Pushfd => 0,
                 _ => i.iced.rflags_read() & ARITH,
             };
-            let written = i.iced.rflags_modified();
+            let written = if matches!(
+                i.iced.mnemonic(),
+                Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+            ) {
+                i.iced.rflags_modified() & !RflagsBits::AF
+            } else {
+                i.iced.rflags_modified()
+            };
             now.read = read | now.read & !written;
             now.pass &= !written;
         }
@@ -333,11 +372,58 @@ impl<'a> Reads<'a> {
     }
 
     /// The flags read where nothing defines them, by function. `lowered`: the functions in IR
-    /// mode.
-    fn undefined(&self, lowered: &dyn Fn(&u32) -> bool) -> Vec<(u32, String)> {
+    /// mode. `open`: functions whose address is taken or exported (may be called via a pointer).
+    fn undefined(
+        &self,
+        lowered: &dyn Fn(&u32) -> bool,
+        open: &dyn Fn(u32) -> bool,
+    ) -> Vec<(u32, String)> {
         let mut found = BTreeSet::new();
+        let mut direct_targets = BTreeSet::new();
+        let mut has_pointer_call = false;
+        for f in &self.part.funcs {
+            for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
+                self.walk(code, &mut |i, callee, _| match callee {
+                    Callee::Code(t) => {
+                        direct_targets.insert(t);
+                    }
+                    Callee::Open
+                        if lowered(&f.entry)
+                            && i.iced.flow_control() == FlowControl::IndirectCall
+                            && i.hint.is_none() =>
+                    {
+                        has_pointer_call = true;
+                    }
+                    Callee::Open => {}
+                });
+                for t in self.successors(code) {
+                    if !f.blocks.contains(&t) {
+                        direct_targets.insert(t);
+                    }
+                }
+            }
+        }
         for f in &self.part.funcs {
             let own = self.after(f.entry);
+            if has_pointer_call
+                && lowered(&f.entry)
+                && !self.part.split.contains_key(&f.entry)
+                && open(f.entry)
+                && !direct_targets.contains(&f.entry)
+            {
+                let bits = self.entry.get(&f.entry).copied().unwrap_or_default().read;
+                if bits != 0 {
+                    found.insert((
+                        f.entry,
+                        format!(
+                            "function {:#x}: {} read at entry of a pointer-called function, \
+                             where nothing defines them",
+                            f.entry,
+                            names(bits),
+                        ),
+                    ));
+                }
+            }
             let mut report = |i: &Instr, bits: u32, what: &str| {
                 if bits != 0 {
                     let what = format!(
@@ -384,17 +470,99 @@ impl<'a> Reads<'a> {
     }
 }
 
+/// `ir/flag-reads.txt`: every call after which some code reads the flags the call returns, also
+/// after direct calls and in functions that stay in Rust mode (which drops the flags at every
+/// call of a Windows program). An upper bound: some of it is data taken for code. `lowered`: the
+/// functions in IR mode; `stops`: those with an instruction that stops the program.
+pub(super) fn list(
+    module: &crate::WindowsModule,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    lowered: &dyn Fn(&u32) -> bool,
+    stops: &BTreeSet<u32>,
+) -> String {
+    let reach = super::tcir_steps::reach(module, part, blocks);
+    let reads = Reads::new(part, blocks, &|_| true);
+    let mut rows = BTreeSet::new();
+    for f in &part.funcs {
+        let own = reads.after(f.entry);
+        let mode = if lowered(&f.entry) { "ir" } else { "rust" };
+        let stop = if stops.contains(&f.entry) {
+            "stops"
+        } else {
+            "-"
+        };
+        for code in f.blocks.iter().filter_map(|b| reads.code(*b)) {
+            reads.walk(code, &mut |i, callee, then| {
+                let bits = then.read | then.pass & own;
+                if bits == 0 {
+                    return;
+                }
+                let (kind, target, kept) = match callee {
+                    Callee::Code(t) => {
+                        let pass = reads.entry.get(&t).copied().unwrap_or_default().pass;
+                        ("direct", format!("{t:x}"), joined(bits & pass, "+"))
+                    }
+                    Callee::Open => {
+                        let builtin =
+                            || match func::resolve_call(blocks, func::near_target(&i.iced)?) {
+                                CallTarget::Builtin(name) => Some(name),
+                                CallTarget::Code(_) => None,
+                            };
+                        match i.hint.as_deref().or_else(builtin) {
+                            Some(name) => ("windows", name.replace(' ', "_"), String::new()),
+                            None if i.iced.memory_index() != Register::None => {
+                                ("table", String::new(), String::new())
+                            }
+                            None => ("pointer", String::new(), String::new()),
+                        }
+                    }
+                };
+                let or = |s: String| if s.is_empty() { "-".to_string() } else { s };
+                let reader = if then.read != 0 { "here" } else { "caller" };
+                rows.insert((
+                    f.entry,
+                    i.ip.to_addr(),
+                    format!(
+                        "{kind} {} {} {} {reader} {mode} {stop} {} {}",
+                        or(target),
+                        joined(bits, "+"),
+                        or(kept),
+                        reach(i.iced.ip32()).name(),
+                        i.iced
+                    ),
+                ));
+            });
+        }
+    }
+    let mut t = String::from(
+        "# function address kind target flags kept reader mode stops reach instruction (calls after \
+         which flags are read; `table`: through a pointer picked by an index register; `kept`: \
+         those of the flags a direct callee may leave as they were before the call, the others it \
+         always writes; `caller`: only the function's own callers read them; reach as in steps.txt)\n",
+    );
+    for (f, at, row) in rows {
+        t.push_str(&format!("{f:x} {at:x} {row}\n"));
+    }
+    t
+}
+
 /// "the flags CF ZF are".
 fn names(bits: u32) -> String {
+    format!("the flags {} are", joined(bits, " "))
+}
+
+fn joined(bits: u32, sep: &str) -> String {
     let all = [
         (RflagsBits::CF, "CF"),
         (RflagsBits::PF, "PF"),
+        (RflagsBits::AF, "AF"),
         (RflagsBits::ZF, "ZF"),
         (RflagsBits::SF, "SF"),
         (RflagsBits::OF, "OF"),
     ];
     let set = all.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n);
-    format!("the flags {} are", set.collect::<Vec<_>>().join(" "))
+    set.collect::<Vec<_>>().join(sep)
 }
 
 /// The functions with an instruction that writes the direction flag.

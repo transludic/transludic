@@ -48,17 +48,14 @@ pub struct Row {
     returns_state: bool,
     /// The kind and pc travel in the upper halves of ESP and EDI, not in a word of their own.
     packed: bool,
-    /// Entries other than the function's start have a body of their own (`X.mid`); else its one
-    /// body takes any. And the section that one goes in, away from the code that runs first.
+    /// Entries other than the function's start have a body of their own (`tm_X`); else its one
+    /// body (`tr_X`) takes any. And the section that one goes in, away from the code that runs
+    /// first.
     pub mid_apart: bool,
     pub mid_section: &'static str,
     /// What opt and llc need beside the generated crate's own arguments: features, and an ABI.
     pub features: &'static str,
     pub abi: Option<&'static str>,
-    /// A frame can be unwound to a return address and entered there later, so every return
-    /// address is an entry (tc codegen/kept.rs `returns`, which is on for every target until
-    /// step 2 writes a module per target). Goes with the depth check, except on wasm.
-    pub resumes_at_returns: bool,
 }
 
 pub const X86_64: Row = Row {
@@ -72,7 +69,6 @@ pub const X86_64: Row = Row {
     mid_section: " section \".text.unlikely.mid\"",
     features: "",
     abi: None,
-    resumes_at_returns: true,
 };
 
 pub const ARM64: Row = Row {
@@ -86,7 +82,6 @@ pub const ARM64: Row = Row {
     mid_section: "",
     features: "",
     abi: None,
-    resumes_at_returns: true,
 };
 
 pub const WASM32: Row = Row {
@@ -100,7 +95,6 @@ pub const WASM32: Row = Row {
     mid_section: "",
     features: "+multivalue,+tail-call",
     abi: Some("experimental-mv"),
-    resumes_at_returns: true,
 };
 
 pub const ROWS: [&Row; 3] = [&X86_64, &ARM64, &WASM32];
@@ -209,8 +203,13 @@ impl Row {
 
     /// `declare` of the body `name`.
     pub fn declare(&self, name: &str) -> String {
+        let vis = if self.arch == "x86_64" {
+            "hidden"
+        } else {
+            "dso_local"
+        };
         format!(
-            "declare dso_local {}{} @{name}({}){}\n",
+            "declare {vis} {}{} @{name}({}){}\n",
             space(self.convention),
             self.result(),
             self.list([""; 8], ["ptr".into(), "ptr".into(), "i32".into()], ""),
@@ -228,6 +227,11 @@ impl Row {
     /// `define` with a linkage (a trailing space included) and further attributes (a leading
     /// one).
     pub fn define_as(&self, name: &str, linkage: &str, more: &str) -> String {
+        let linkage = if (linkage.is_empty() || linkage == "dso_local ") && self.arch == "x86_64" {
+            "hidden "
+        } else {
+            linkage
+        };
         let regs = REGS.map(|r| format!(" %{r}"));
         format!(
             "define {linkage}{}{} @{name}({}){}{more} {{\n",
@@ -304,15 +308,14 @@ impl Row {
         (s, Results { regs, st, mem, fp })
     }
 
-    /// After `results`: `%{tag}here` is whether the callee returned to `next`. One compare
-    /// with a constant.
-    pub fn returned(&self, tag: &str, next: u32) -> String {
-        // RET is 0 in the word's upper half; packed, every other kind has PACKED's bit.
-        format!("  %{tag}here = icmp eq i64 %{tag}word, {next}\n")
+    /// After `results`: `%{tag}here` is whether the callee returned normally (`word == 0`).
+    pub fn returned(&self, tag: &str) -> String {
+        // Normal return is 0 in the word (and 0 in ESP's upper half when packed).
+        format!("  %{tag}here = icmp eq i64 %{tag}word, 0\n")
     }
 
     /// After `results`: the kind and pc the callee left with, i32 `%{tag}kind` and `%{tag}pc`.
-    pub fn left(&self, tag: &str) -> String {
+    fn left(&self, tag: &str) -> String {
         if !self.packed {
             return format!(
                 "  %{tag}k = lshr i64 %{tag}word, 32\n  %{tag}kind = trunc i64 %{tag}k to i32\n  %{tag}pc = trunc i64 %{tag}word to i32\n"
@@ -341,6 +344,15 @@ impl Row {
             )
     }
 
+    /// Leave a body on a normal return: word 0 (no popped address in the word).
+    pub fn ret_normal(&self, tag: &str, a: &Args, fp: &str) -> String {
+        if self.packed {
+            return self.pack(tag, a, None, None, fp);
+        }
+        let regs = a.regs.map(str::to_string);
+        self.build(tag, a, &regs, Some("0"), fp)
+    }
+
     /// Leave a body: the eight, the state pointer and memory base it holds, an f64 operand.
     pub fn ret(&self, tag: &str, a: &Args, to: &Leave, fp: &str) -> String {
         assert_ne!(to.kind, EXIT_KEPT, "a body has no such exit");
@@ -349,10 +361,10 @@ impl Row {
             s += &format!("  %{tag}hpc = shl i64 %{tag}zpc, 32\n");
             let pc = format!("%{tag}hpc");
             return if to.kind == EXIT_RET {
-                s + &self.pack(tag, a, &pc, None, fp)
+                s + &self.pack(tag, a, Some(&pc), None, fp)
             } else {
                 let kind = u64::from(PACKED | to.kind) << 32;
-                s + &self.pack(tag, a, &(kind as i64).to_string(), Some(&pc), fp)
+                s + &self.pack(tag, a, Some(&(kind as i64).to_string()), Some(&pc), fp)
             };
         }
         let word = if to.kind == EXIT_RET {
@@ -382,15 +394,15 @@ impl Row {
         );
         // The pc in EDI's half too: nobody looks at it after a RET.
         let (up, pc) = (format!("%{tag}up"), format!("%{tag}hpc"));
-        s + &self.pack(tag, a, &up, Some(&pc), fp)
+        s + &self.pack(tag, a, Some(&up), Some(&pc), fp)
     }
 
     /// The return of a packed word: `esp` and `edi` are the upper halves of those registers,
     /// each an i64 with nothing in its lower half.
-    fn pack(&self, tag: &str, a: &Args, esp: &str, edi: Option<&str>, fp: &str) -> String {
+    fn pack(&self, tag: &str, a: &Args, esp: Option<&str>, edi: Option<&str>, fp: &str) -> String {
         let mut s = String::new();
         let mut regs = a.regs.map(str::to_string);
-        for (r, high) in [(ESP, Some(esp)), (EDI, edi)] {
+        for (r, high) in [(ESP, esp), (EDI, edi)] {
             let name = REGS[r];
             s += &format!("  %{tag}z{name} = zext i32 {} to i64\n", regs[r]);
             regs[r] = format!("%{tag}z{name}");

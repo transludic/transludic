@@ -6,14 +6,15 @@
 // For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
 // also enable SSE4 rounding, and integer bit operations.
 //
-// TCIR_THINLTO=1 on x86_64-unknown-linux-gnu caches per-module bitcode and runs
-// a native ThinLTO partial link over this PE before archiving. Rust's own LTO
-// setting is independent. Only opt produces cached files in this mode.
+// Parallel ThinLTO is the default on Linux ELF and wasm32 targets: opt caches per-module bitcode
+// with a ThinLTO summary, and lld runs a parallel ThinLTO partial link (`-r --lto-O2`) over this
+// PE before archiving. Set TCIR_THINLTO=0 to compile per-module objects with `opt | llc` instead.
+// Rust's own LTO setting is independent.
 //
 // TCIR_EXTRA_LLC=<options> is for measurements only and unset in ordinary builds: the options are
 // added to every llc run (for example -align-all-functions=6, to see whether a cycle difference
 // between two builds is code placement). They are llc arguments, so part of the object cache key.
-// With TCIR_THINLTO=1 there is no llc run and they are ignored, with a warning.
+// With ThinLTO there is no llc run and they are ignored, with a warning (set TCIR_THINLTO=0).
 //
 // Object cache: every object is kept in
 // TCIR_CACHE_DIR (default ~/.cache/tcir-obj; TCIR_CACHE=0 turns it off) under a 128-bit key over
@@ -30,7 +31,7 @@
 // generated init notes it, and the page bounds nested calls by it (issue 3001).
 #![allow(dead_code, deprecated)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hasher, SipHasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,10 +42,22 @@ use std::time::{Duration, Instant, SystemTime};
 /// Bumped whenever what goes into an object changes outside the key's inputs, and with the
 /// IR calling convention (runtime exit_kind.rs ABI; 2: EXIT_RET is 0; 3: the call depth at a
 /// fixed offset; 4: the x87 lowering of Rust mode's static plan, rounding decided at translation
-/// time).
-const FORMAT: &[u8] = b"tcir-obj 4";
+/// time; 5: return word 0 and short cold edge; 6: shared `@tr_via` register-form indirect dispatch).
+const FORMAT: &[u8] = b"tcir-obj 6";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
+
+fn is_x86(target: &str) -> bool {
+    matches!(
+        target.split('-').next().unwrap_or_default(),
+        "x86_64" | "x86_64h" | "i386" | "i486" | "i586" | "i686"
+    )
+}
+
+/// Targets that support parallel ThinLTO partial linking (`lld -r` with ELF or wasm).
+pub fn thinlto_supported(target: &str) -> bool {
+    target.starts_with("wasm32-") || target.contains("-linux-")
+}
 
 /// A 128-bit hash: two SipHash-2-4 (a fixed, specified function) under distinct fixed keys, over
 /// the length-prefixed parts. Hex, 32 characters.
@@ -102,6 +115,321 @@ pub fn module_pipeline(ir: &str) -> Option<&'static str> {
     None
 }
 
+/// What a module that `separate_loops` rewrote goes through instead of O2, which it is past: the
+/// loops it chose get a copy under run-time alias checks, whose loads and stores of a fixed
+/// address leave the loop, and whose element accesses can then be paired.
+pub const VERSION_PASSES: &str = "function(loop(loop-versioning-licm),loop-mssa(licm),instcombine,simplifycfg,slp-vectorizer,instcombine)";
+
+const O2_STAGE: &str = "-passes=default<O2>";
+
+fn is_x86_64(pipeline: &str) -> bool {
+    pipeline.starts_with(X86_64_PASSES.trim_end_matches(')'))
+}
+
+/// An x86-64 pipeline that also prints the module `ir` as O2 leaves it, on stderr. Only for one
+/// with a block that stores and that itself or a bare jump after it branches back to: printing
+/// costs a tenth of a run.
+pub fn printing(ir: &str, pipeline: &str) -> Option<String> {
+    let late = pipeline.strip_prefix(O2_STAGE)?;
+    let (mut label, mut block, mut stores) = ("", "", false);
+    let loops = ir.lines().any(|line| {
+        if line.starts_with("  br ") {
+            let mut targets = line.split("label %").skip(1);
+            return stores && targets.any(|t| name(t) == block);
+        }
+        if !line.starts_with(' ') {
+            label = line.split(':').next().unwrap_or("");
+        } else if !label.is_empty() {
+            (block, stores, label) = (label, false, "");
+        }
+        stores |= line.trim_start().starts_with("store ");
+        false
+    });
+    (loops && is_x86_64(pipeline)).then(|| format!("{O2_STAGE},print{late}"))
+}
+
+/// The name at the start of `s`.
+fn name(s: &str) -> &str {
+    let end = s.find([',', ')', ' ']);
+    &s[..end.unwrap_or(s.len())]
+}
+
+/// The module a `printing` run wrote to stderr, rewritten by `separate_loops`, and the pipeline
+/// for it: `pipeline` with `VERSION_PASSES` in the place of O2.
+pub fn second_run(stderr: &str, pipeline: &str) -> Option<(String, String)> {
+    let text = separate_loops(&stderr[stderr.find("; ModuleID = ")?..])?;
+    let late = pipeline.strip_prefix(O2_STAGE)?;
+    Some((text, format!("-passes={VERSION_PASSES}{late}")))
+}
+
+/// The largest loop, in IR instructions, that may be copied (`separate_loops`).
+const VERSIONED_LOOP: usize = 128;
+
+/// Minimum accesses to a hoistable read-only fixed address in one loop trip (`separate_loops`):
+/// skips single-load cleanup tails and non-unit fallback loops while keeping unrolled repeated
+/// loads and all hoistable fixed-address stores.
+const VERSIONED_MIN_HITS: usize = 2;
+
+/// Maximum loops versioned per function (`separate_loops`), ranked by hoistable fixed-address
+/// accesses, so functions with unrolled loops and cleanup tails bound code growth.
+const VERSIONED_PER_FN: usize = 2;
+
+/// Every guest address is an offset from `%mem`, one object to LLVM, so its loop access
+/// analysis never compares two of them at run time: a loop that sums into `*result` stores it
+/// on every trip in case it lies in the arrays read. In `ir`, optimized text, find the inner
+/// loops where such a check would take a load or store out of the loop, give each address root
+/// in them a base of its own (`llvm.ptr.annotation`, which says nothing about aliasing) and
+/// return the text for `VERSION_PASSES`. LLVM takes a loop only while its one exit is on the back
+/// edge, so this is the text before break-crit-edges and sink. A chosen loop
+/// - is one block of at most `VERSIONED_LOOP` instructions, not left over by the vectorizer or
+///   an earlier loop-versioning pass,
+/// - has at least one loop-varying load (excluding write-only initialization and zero-stream
+///   scalar loops),
+/// - has a fixed address (stored to, or accessed at least `VERSIONED_MIN_HITS` times) whose
+///   every other possible alias in the loop has another root, and
+/// - calls nothing and has no volatile or atomic access, which LLVM would refuse anyway.
+///
+/// At most `VERSIONED_PER_FN` loops are chosen per function; the other loops are marked, so that
+/// sharing a root with a chosen one doesn't copy them.
+pub fn separate_loops(ir: &str) -> Option<String> {
+    let lines: Vec<&str> = ir.lines().collect();
+    let mut edits: HashMap<usize, String> = HashMap::new();
+    let mut marks = Vec::new();
+    let mut at = 0;
+    while let Some(start) = (at..lines.len()).find(|&i| lines[i].starts_with("define ")) {
+        let end = (start..lines.len()).find(|&i| lines[i] == "}")?;
+        separate_function(ir, &lines, start..end, &mut edits, &mut marks);
+        at = end;
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let id = |l: &&str| l.strip_prefix('!')?.split_once(' ')?.0.parse::<u32>().ok();
+    let mut id = lines.iter().filter_map(id).max().map_or(0, |n| n + 1);
+    let no = id;
+    let mut tail = format!("!{no} = !{{!\"llvm.loop.licm_versioning.disable\"}}\n");
+    for line in marks {
+        id += 1;
+        if let Some((before, rest)) = lines[line].split_once("!llvm.loop !") {
+            let old = name(rest);
+            let after = &rest[old.len()..];
+            let pat = format!("\n!{old} = ");
+            let extra = ir
+                .split_once(&pat)
+                .and_then(|(_, t)| t.lines().next())
+                .and_then(|t| t.split_once('{'))
+                .and_then(|(_, t)| t.strip_suffix('}'))
+                .and_then(|t| t.split_once(','))
+                .map_or("", |(_, rest)| rest);
+            edits.insert(line, format!("{before}!llvm.loop !{id}{after}"));
+            let comma = if extra.is_empty() { "" } else { "," };
+            tail += &format!("!{id} = distinct !{{!{id}{comma}{extra}, !{no}}}\n");
+        } else {
+            edits.insert(line, format!("{}, !llvm.loop !{id}", lines[line]));
+            tail += &format!("!{id} = distinct !{{!{id}, !{no}}}\n");
+        }
+    }
+    let mut out = String::with_capacity(ir.len() + 4096);
+    for (i, line) in lines.iter().enumerate() {
+        out += edits.get(&i).map_or(*line, String::as_str);
+        out.push('\n');
+    }
+    if !ir.contains("declare ptr @llvm.ptr.annotation.p0.p0(") {
+        out += "declare ptr @llvm.ptr.annotation.p0.p0(ptr, ptr, ptr, i32, ptr)\n";
+    }
+    Some(out + &tail)
+}
+
+/// `separate_loops` for the function at `lines[body]`: its rewritten lines go to `edits`, the
+/// branches of the loops to leave alone to `marks`.
+fn separate_function<'a>(
+    ir: &'a str,
+    lines: &[&'a str],
+    body: std::ops::Range<usize>,
+    edits: &mut HashMap<usize, String>,
+    marks: &mut Vec<usize>,
+) {
+    // Definitions and blocks, in the order of the text.
+    let mut defs: HashMap<&'a str, usize> = HashMap::new();
+    let mut blocks: Vec<(&str, usize)> = Vec::new();
+    for i in body.start + 1..body.end {
+        if let Some(l) = lines[i].strip_prefix("  ") {
+            if let Some((d, _)) = l.split_once(" = ").filter(|_| l.starts_with('%')) {
+                defs.insert(d, i);
+            }
+        } else if let Some((label, _)) = lines[i].split_once(':') {
+            blocks.push((label, i));
+        }
+    }
+    let text = |i: usize| -> &'a str { lines[i].split_once(" = ").map_or("", |(_, t)| t) };
+    let targets = |i: usize| {
+        let labels = lines[i].split("label %").skip(1).map(name);
+        labels.filter(move |_| lines[i].starts_with("  br "))
+    };
+    let order: HashMap<&str, usize> = blocks.iter().enumerate().map(|(k, b)| (b.0, k)).collect();
+    let index = |label: &str| order.get(label).copied();
+    let last = |k: usize| {
+        let end = blocks.get(k + 1).map_or(body.end, |b| b.1);
+        (blocks[k].1 + 1..end).rev().find(|&i| !lines[i].is_empty())
+    };
+    // The gep a pointer starts from: `%mem` plus an index.
+    let root = |mut p: &'a str| loop {
+        let &i = defs.get(p)?;
+        let (_, base) = text(i)
+            .strip_prefix("getelementptr ")?
+            .split_once(", ptr ")?;
+        if name(base) == "%mem" {
+            return Some(i);
+        }
+        p = name(base);
+    };
+    let mut candidates: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    let mut back = Vec::new();
+    let mut keys: HashMap<usize, String> = HashMap::new();
+    for (k, &(label, at)) in blocks.iter().enumerate() {
+        let Some(end) = last(k) else { continue };
+        if targets(end).any(|t| index(t).is_some_and(|t| t <= k)) {
+            back.push(end);
+        }
+        let own = targets(end).any(|t| t == label);
+        let looped = |i: usize| (at..=end).contains(&i);
+        let take = || {
+            let meta = lines[end].split_once("!llvm.loop !").map(|(_, n)| n);
+            let vectorized = meta.is_some_and(|n| {
+                let node = format!("\n!{} = distinct !{{", name(n));
+                let node = ir.split_once(&node).and_then(|(_, t)| t.lines().next());
+                let known =
+                    |r: &str| ir.contains(&format!("\n!{r} = !{{!\"llvm.loop.isvectorized\""));
+                node.is_none_or(|t| t.trim_end_matches('}').split(", !").skip(1).any(known))
+            });
+            if !own || label.ends_with(".lver.orig") || end - at > VERSIONED_LOOP || vectorized {
+                return None;
+            }
+            let mut accesses = Vec::new();
+            for i in at + 1..end {
+                let l = lines[i].trim_start();
+                let op = if l.starts_with('%') { text(i) } else { l };
+                let store = op.starts_with("store ");
+                if op.contains("call ") && !op.contains(" @llvm.") {
+                    return None;
+                }
+                if !store && !op.starts_with("load ") {
+                    continue;
+                }
+                if op.contains(" volatile ") || op.contains(" atomic ") {
+                    return None;
+                }
+                let p = name(op.rsplit_once(", ptr ")?.1);
+                accesses.push((p, store, root(p)?));
+            }
+            Some(accesses)
+        };
+        let Some(accesses) = take() else { continue };
+        let has_var_load = accesses
+            .iter()
+            .any(|a| !a.1 && defs.get(a.0).is_some_and(|&d| looped(d)));
+        if !has_var_load {
+            continue;
+        }
+        let mut key = |g: usize| {
+            let k = keys.entry(g).or_insert_with(|| {
+                let index = text(g).rsplit_once(", i64 ").map_or("", |(_, i)| name(i));
+                index_key(index, |v| defs.get(v).map(|&i| text(i)))
+            });
+            k.clone()
+        };
+        let mut score = 0usize;
+        for &(p, ..) in accesses
+            .iter()
+            .filter(|a| !defs.get(a.0).is_some_and(|&d| looped(d)))
+        {
+            let hits = accesses.iter().filter(|a| a.0 == p).count();
+            let p_store = accesses.iter().any(|b| b.0 == p && b.1);
+            if !p_store && hits < VERSIONED_MIN_HITS {
+                continue;
+            }
+            let own = key(root(p).unwrap());
+            let others = || accesses.iter().filter(|a| a.0 != p);
+            let apart = others().all(|a| key(a.2) != own || !(a.1 || p_store));
+            if apart && others().next().is_some() {
+                score = score.max(hits);
+            }
+        }
+        if score > 0 {
+            candidates.push((score, end, accesses.iter().map(|a| a.2).collect()));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    if candidates.len() > VERSIONED_PER_FN {
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.truncate(VERSIONED_PER_FN);
+    }
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut taken_ends: HashSet<usize> = HashSet::new();
+    for (_, end, roots) in candidates {
+        chosen.extend(roots);
+        taken_ends.insert(end);
+    }
+    let mut bases: Vec<&String> = Vec::new();
+    chosen.sort();
+    chosen.dedup();
+    for g in chosen {
+        let key = &keys[&g];
+        let k = bases.iter().position(|b| *b == key).unwrap_or_else(|| {
+            bases.push(key);
+            bases.len() - 1
+        });
+        edits.insert(
+            g,
+            lines[g].replacen("ptr %mem,", &format!("ptr %own_base{k},"), 1),
+        );
+    }
+    let entry = body.start + 1;
+    let mut first = edits
+        .remove(&entry)
+        .unwrap_or_else(|| lines[entry].to_string());
+    let mut calls = String::new();
+    for k in 0..bases.len() {
+        calls += &format!(
+            "  %own_base{k} = call ptr @llvm.ptr.annotation.p0.p0(ptr %mem, ptr null, ptr null, i32 0, ptr null)\n"
+        );
+    }
+    calls.pop();
+    first = if first.starts_with(' ') {
+        format!("{calls}\n{first}")
+    } else {
+        format!("{first}\n{calls}")
+    };
+    edits.insert(entry, first);
+    marks.extend(back.into_iter().filter(|i| !taken_ends.contains(i)));
+}
+
+/// What the index of an address adds a constant to, by name: elements of one array under one
+/// index share it, and so a base (`separate_loops`).
+fn index_key<'a>(mut v: &'a str, def: impl Fn(&str) -> Option<&'a str>) -> String {
+    while v.starts_with('%') {
+        let next = def(v).and_then(|t| {
+            if t.starts_with("zext ") {
+                return t.strip_suffix(" to i64")?.rsplit(' ').next();
+            }
+            let sum = t.starts_with("add ") || t.starts_with("or disjoint ");
+            let (left, right) = t.split_once(", ")?;
+            let constant = right
+                .trim_start_matches('-')
+                .bytes()
+                .all(|b| b.is_ascii_digit());
+            (sum && constant).then(|| left.rsplit(' ').next())?
+        });
+        let Some(next) = next else {
+            return v.to_string();
+        };
+        v = next;
+    }
+    String::new()
+}
+
 const LARGE_SLP_TREES: &str = "-slp-min-tree-size=8";
 
 /// The first line of an `.ll-x86_64` module that has the generic lowering: it differs from its
@@ -143,6 +471,7 @@ impl Config {
     /// still have scalar parameters and at most one scalar result.
     pub fn wasm_bodies(&mut self) {
         let features = "-mattr=+atomics,+bulk-memory,+simd128,+multivalue,+tail-call";
+        self.opt_args.retain(|a| !a.starts_with("-mattr="));
         self.opt_args.push(features.into());
         self.llc_args.retain(|a| !a.starts_with("-mattr="));
         self.llc_args
@@ -169,10 +498,7 @@ impl Config {
         // Keep the workaround in .cargo/config.toml in sync. Cargo's rustflags
         // do not reach this separate llc process. X86FixupBWInsts can widen
         // a load into AL to MOVZX EAX, losing AH (see .cargo/llvm-fixupbw.ll).
-        if matches!(
-            target.split('-').next().unwrap_or_default(),
-            "x86_64" | "x86_64h" | "i386" | "i486" | "i586" | "i686"
-        ) {
+        if is_x86(target) {
             llc_args.push(X86_FIXUP.into());
         }
         // A compare can feed both a branch and the packed flags of a
@@ -191,6 +517,9 @@ impl Config {
             "-O2"
         };
         let mut opt_args = vec![pipeline.to_string(), format!("-mtriple={triple}")];
+        if wasm {
+            opt_args.push("-mattr=+atomics,+bulk-memory,+simd128".into());
+        }
         if target.starts_with("x86_64-") {
             // Use the deployment target exposed by Cargo, even for local builds.
             // Keep a stable order for the cache. Only pass known LLVM spellings
@@ -288,12 +617,25 @@ impl Config {
     pub fn key(&self) -> String {
         let opt = self.opt_args.join("\0");
         let llc = self.llc_args.join("\0");
-        hash128(&[
+        let mut parts = vec![
             FORMAT,
             opt.as_bytes(),
             llc.as_bytes(),
             self.version.as_bytes(),
-        ])
+        ];
+        let limit = VERSIONED_LOOP.to_le_bytes();
+        let min_hits = VERSIONED_MIN_HITS.to_le_bytes();
+        let per_fn = VERSIONED_PER_FN.to_le_bytes();
+        if is_x86_64(&self.opt_args[0]) {
+            parts.extend([
+                VERSION_PASSES.as_bytes(),
+                &limit,
+                &min_hits,
+                &per_fn,
+                b"lv3",
+            ]);
+        }
+        hash128(&parts)
     }
 }
 
@@ -424,24 +766,54 @@ impl Cache {
     }
 }
 
-/// LLD -r otherwise defaults to static relocations, even with opt's
+/// LLD -r on ELF otherwise defaults to static relocations, even with opt's
 /// -relocation-model=pic. Give the piped IR a stable, distinct module name.
-/// tc emits no source_filename or module flags and uses metadata IDs 0..14.
-fn thin_module(ll: &Path, mut text: Vec<u8>) -> Vec<u8> {
+/// tc emits no source_filename or module flags and uses metadata IDs 0..28.
+fn thin_module(ll: &Path, mut text: Vec<u8>, wasm: bool) -> Vec<u8> {
     let name = ll.file_name().unwrap().to_str().unwrap();
     text.splice(..0, format!("source_filename = \"{name}\"\n").bytes());
-    text.extend_from_slice(
-        b"\n!llvm.module.flags = !{!100}\n!100 = !{i32 8, !\"PIC Level\", i32 2}\n",
-    );
+    if !wasm {
+        text.extend_from_slice(
+            b"\n!llvm.module.flags = !{!100}\n!100 = !{i32 8, !\"PIC Level\", i32 2}\n",
+        );
+    }
     text
 }
 
-/// Compile to a native object, or keep opt's bitcode for ThinLTO. Piped input
-/// is exactly the text hashed for the cache, including any target specialization.
-fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: bool, input: Option<&[u8]>) {
+/// Compile to a native object, or keep opt's bitcode for ThinLTO. The text `ir`, if it was read,
+/// is exactly what is hashed for the cache, including any target specialization; it is piped
+/// where it isn't the file's. A module with loops for `separate_loops` is compiled again from
+/// that text.
+fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: bool, ir: Option<&[u8]>) {
+    let input = ir.filter(|_| thin);
+    let text = ir.and_then(|t| std::str::from_utf8(t).ok());
+    let Some(first) = text.and_then(|t| printing(t, &cfg.opt_args[0])) else {
+        run(bin, cfg, ll, obj, thin, input);
+        return;
+    };
+    let with = |pipeline: String| {
+        let mut cfg = cfg.clone();
+        cfg.opt_args[0] = pipeline;
+        cfg
+    };
+    let printed = run(bin, &with(first), ll, obj, thin, input);
+    if let Some((text, passes)) = second_run(&printed, &cfg.opt_args[0]) {
+        run(bin, &with(passes), ll, obj, thin, Some(text.as_bytes()));
+    }
+}
+
+/// One run of opt, and of llc without `thin`. What opt printed.
+fn run(
+    bin: &Path,
+    cfg: &Config,
+    ll: &Path,
+    obj: &Path,
+    thin: bool,
+    input: Option<&[u8]>,
+) -> String {
     let _ = std::fs::remove_file(obj);
     let mut opt = Command::new(bin.join("opt"));
-    opt.args(&cfg.opt_args).arg("-o");
+    opt.args(&cfg.opt_args).arg("-o").stderr(Stdio::piped());
     if thin {
         opt.arg(obj);
     } else {
@@ -464,11 +836,16 @@ fn compile(bin: &Path, cfg: &Config, ll: &Path, obj: &Path, thin: bool, input: O
             .spawn()
             .expect("llc")
     });
+    // opt reads the whole module before it prints.
     let sent = input.is_none_or(|text| opt.stdin.take().unwrap().write_all(text).is_ok());
-    let ost = opt.wait().expect("opt");
+    let out = opt.wait_with_output().expect("opt");
     let linked = llc.is_none_or(|mut llc| llc.wait().expect("llc").success());
-    assert!(ost.success() && sent, "opt {}", ll.display());
+    let printed = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() || !sent {
+        panic!("opt {}\n{printed}", ll.display());
+    }
     assert!(linked, "llc {}", ll.display());
+    printed
 }
 
 /// The largest frame of a wasm object's functions: a function's parameters plus the locals it
@@ -549,28 +926,42 @@ pub fn wasm_frame(obj: &[u8]) -> Option<u32> {
     Some(max)
 }
 
-fn partial_link(bin: &Path, out: &Path, threads: usize) {
-    // llvm-tools ships a GNU-flavor wrapper in gcc-ld. Standalone LLVM
-    // normally puts ld.lld alongside opt.
-    let mut lld = if let Some(path) = [bin.join("ld.lld"), bin.join("gcc-ld/ld.lld")]
+fn partial_link(bin: &Path, out: &Path, threads: usize, target: &str, wasm_bodies: bool) {
+    let wasm = target.starts_with("wasm32");
+    let mut lld = if wasm {
+        if let Some(path) = [bin.join("wasm-ld")].into_iter().find(|p| p.is_file()) {
+            Command::new(path)
+        } else {
+            let mut cmd = Command::new(bin.join("rust-lld"));
+            cmd.args(["-flavor", "wasm"]);
+            cmd
+        }
+    } else if let Some(path) = [bin.join("ld.lld"), bin.join("gcc-ld/ld.lld")]
         .into_iter()
         .find(|p| p.is_file())
     {
+        // llvm-tools ships a GNU-flavor wrapper in gcc-ld. Standalone LLVM
+        // normally puts ld.lld alongside opt.
         Command::new(path)
     } else {
         let mut cmd = Command::new(bin.join("rust-lld"));
         cmd.args(["-flavor", "gnu"]);
         cmd
     };
-    let st = lld
-        .current_dir(out)
+    lld.current_dir(out)
         .args(["-r", "--lto-O2", "--lto-CGO2"])
         .arg(format!("--threads={threads}"))
-        .arg(format!("--thinlto-jobs={threads}"))
-        .arg(format!("--mllvm={X86_FIXUP}"))
+        .arg(format!("--thinlto-jobs={threads}"));
+    if is_x86(target) {
+        lld.arg(format!("--mllvm={X86_FIXUP}"));
+    }
+    if wasm && wasm_bodies {
+        lld.arg("--mllvm=-target-abi=experimental-mv");
+    }
+    let st = lld
         .args(["@tcir-objs.rsp", "-o", "tcir-thin.o"])
         .status()
-        .expect("TCIR_THINLTO requires ld.lld or rust-lld in the LLVM toolchain");
+        .expect("ThinLTO requires ld.lld, wasm-ld or rust-lld in the LLVM toolchain");
     assert!(st.success(), "TCIR ThinLTO partial link failed");
 }
 
@@ -636,11 +1027,18 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={v}");
     }
-    let thin = std::env::var("TCIR_THINLTO").is_ok_and(|v| v == "1");
-    assert!(
-        !thin || target == "x86_64-unknown-linux-gnu",
-        "TCIR_THINLTO=1 requires x86_64-unknown-linux-gnu, got {target}"
-    );
+    let thin = match std::env::var("TCIR_THINLTO").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => {
+            assert!(
+                thinlto_supported(&target),
+                "TCIR_THINLTO=1 requires a Linux ELF or wasm32 target, got {target}"
+            );
+            true
+        }
+        None => thinlto_supported(&target),
+        Some(v) => panic!("TCIR_THINLTO={v}: expected 0 or 1"),
+    };
     let bin = match std::env::var("TCIR_LLVM_BIN") {
         Ok(b) => std::env::current_dir().expect("build directory").join(b),
         Err(_) => {
@@ -660,21 +1058,23 @@ fn main() {
     let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let x86_64 = target.starts_with("x86_64-");
     let mut cfg = Config::for_target(&target, &features, version(&bin.join("opt")));
+    let wasm_bodies = lls
+        .iter()
+        .any(|p| p.extension().is_some_and(|s| s == "ll-wasm32"));
+    if wasm_bodies {
+        cfg.wasm_bodies();
+    }
     let extra = std::env::var("TCIR_EXTRA_LLC").unwrap_or_default();
     cfg.extra_llc(&extra);
     if thin {
         if !extra.trim().is_empty() {
-            println!("cargo:warning=TCIR_EXTRA_LLC is ignored with TCIR_THINLTO=1 (no llc run)");
+            println!(
+                "cargo:warning=TCIR_EXTRA_LLC is ignored with ThinLTO (set TCIR_THINLTO=0 to run llc)"
+            );
         }
         cfg.enable_thinlto();
     } else {
         cfg.version += &version(&bin.join("llc"));
-    }
-    if lls
-        .iter()
-        .any(|p| p.extension().is_some_and(|s| s == "ll-wasm32"))
-    {
-        cfg.wasm_bodies();
     }
     let ckey = cfg.key();
     let sse = cfg.native_sse();
@@ -725,7 +1125,13 @@ fn main() {
                     } else {
                         (&cfg, &ckey)
                     };
-                    let input = text.map(|text| if thin { thin_module(ll, text) } else { text });
+                    let input = text.map(|text| {
+                        if thin {
+                            thin_module(ll, text, wasm)
+                        } else {
+                            text
+                        }
+                    });
                     let tuned = input.as_deref().and_then(|ir| cfg.for_module(ir));
                     let tuned_key;
                     let (cfg, ckey) = if let Some(ref tuned) = tuned {
@@ -741,19 +1147,16 @@ fn main() {
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.get(key, &objs[k]) {
                             hits.fetch_add(1, Ordering::Relaxed);
-                            measure(&objs[k]);
+                            if !thin {
+                                measure(&objs[k]);
+                            }
                             continue;
                         }
                     }
-                    compile(
-                        &bin,
-                        cfg,
-                        ll,
-                        &objs[k],
-                        thin,
-                        input.as_deref().filter(|_| thin),
-                    );
-                    measure(&objs[k]);
+                    compile(&bin, cfg, ll, &objs[k], thin, input.as_deref());
+                    if !thin {
+                        measure(&objs[k]);
+                    }
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.put(key, &objs[k]) {
                             stored.fetch_add(1, Ordering::Relaxed);
@@ -784,7 +1187,8 @@ fn main() {
         .collect();
     std::fs::write(&rsp, list).expect("tcir-objs.rsp");
     let members = if thin && !objs.is_empty() {
-        partial_link(&bin, &out, threads);
+        partial_link(&bin, &out, threads, &target, wasm_bodies);
+        measure(&out.join("tcir-thin.o"));
         "tcir-thin.o"
     } else {
         "@tcir-objs.rsp"

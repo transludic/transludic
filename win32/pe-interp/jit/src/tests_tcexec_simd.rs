@@ -429,7 +429,14 @@ fn interp_one(code: &[u8], x: u128, y: u128) -> u128 {
     use iced_x86::{Decoder, DecoderOptions};
     use runtime::interp_api::step_instr;
     use runtime::{CPU, Context, Memory};
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 16), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 16),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     ctx.cpu64.xmm[0] = x;
     ctx.cpu64.xmm[1] = y;
     let ins = Decoder::with_ip(32, code, 0x1000, DecoderOptions::NONE).decode();
@@ -656,7 +663,14 @@ fn tc_simd_x87_misc() {
     ) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     ctx.memory.bytes[CODE as usize..CODE as usize + bytes.len()].copy_from_slice(&bytes);
     for k in 0..16 {
         // Compiled path (F2): `ffree st(0)` pops once.
@@ -1749,6 +1763,122 @@ fn tc_simd_store64() {
             &Hooks::none(),
             native,
             |ll| assert_eq!(guests(ll, "store <2 x i32> "), 8),
+        );
+    }
+}
+
+fn mmx_native_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("mmx pmaddwd reg and m64 with min*min wrap", |a| {
+            // Put 0x8000 in all 4 words at edi+0x40 to test wrapping overflow pair.
+            a.mov(dword_ptr(edi + 0x40), 0x8000_8000u32)?;
+            a.mov(dword_ptr(edi + 0x44), 0x8000_8000u32)?;
+            a.movq(mm0, qword_ptr(edi + 0x40))?;
+            a.pmaddwd(mm0, qword_ptr(edi + 0x40))?;
+            a.movq(qword_ptr(edi), mm0)?;
+            // General signed word products from harness data.
+            a.movq(mm1, qword_ptr(esi))?;
+            a.pmaddwd(mm1, qword_ptr(esi + 8))?;
+            a.movq(mm2, qword_ptr(esi + 16))?;
+            a.pmaddwd(mm2, mm1)?;
+            a.movq(qword_ptr(edi + 8), mm1)?;
+            a.movq(qword_ptr(edi + 16), mm2)?;
+            a.emms()?;
+            a.ret()
+        }),
+        case("pshufw pshuflw pshufhw vector shuffles", |a| {
+            a.pshufw(mm0, qword_ptr(esi), 0x1b)?;
+            a.pshufw(mm1, mm0, 0xe4)?;
+            a.pshufw(mm2, mm0, 0xff)?;
+            a.movq(qword_ptr(edi + 0x20), mm0)?;
+            a.movq(qword_ptr(edi + 0x28), mm1)?;
+            a.movq(qword_ptr(edi + 0x30), mm2)?;
+            a.pshuflw(xmm0, xmmword_ptr(esi), 0x1b)?;
+            a.pshufhw(xmm1, xmm0, 0xb1)?;
+            a.movups(xmmword_ptr(edi + 0x40), xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x50), xmm1)?;
+            a.emms()?;
+            a.ret()
+        }),
+        case("mmx sprite blend loop", |a| {
+            let mut lp = a.create_label();
+            a.pxor(mm1, mm1)?;
+            a.mov(eax, 0x0080_0080u32)?;
+            a.movd(mm3, eax)?;
+            a.punpckldq(mm3, mm3)?;
+            a.mov(eax, 0x00ff_00ffu32)?;
+            a.movd(mm4, eax)?;
+            a.punpckldq(mm4, mm4)?;
+            a.mov(eax, 0x00c0_0080u32)?;
+            a.movd(mm5, eax)?;
+            a.punpckldq(mm5, mm5)?;
+            a.xor(ecx, ecx)?;
+            a.set_label(&mut lp)?;
+            a.mov(eax, dword_ptr(esi + ecx * 4))?;
+            a.mov(edx, dword_ptr(esi + ecx * 4 + 16))?;
+            a.movd(mm0, eax)?;
+            a.punpcklbw(mm0, mm1)?;
+            a.movq(mm2, mm0)?;
+            a.punpckhwd(mm2, mm0)?;
+            a.movq(mm6, mm2)?;
+            a.punpckhdq(mm6, mm2)?;
+            a.movq(mm2, mm6)?;
+            a.pmullw(mm0, mm5)?;
+            a.paddw(mm0, mm3)?;
+            a.psrlw(mm0, 8)?;
+            a.pmullw(mm0, mm2)?;
+            a.movq(mm6, mm4)?;
+            a.psubw(mm6, mm2)?;
+            a.movd(mm2, edx)?;
+            a.punpcklbw(mm2, mm1)?;
+            a.pmullw(mm2, mm6)?;
+            a.paddw(mm2, mm0)?;
+            a.paddw(mm2, mm3)?;
+            a.psrlw(mm2, 8)?;
+            a.packuswb(mm2, mm1)?;
+            a.movd(eax, mm2)?;
+            a.mov(dword_ptr(edi + ecx * 4 + 0x60), eax)?;
+            a.inc(ecx)?;
+            a.cmp(ecx, 4)?;
+            a.jne(lp)?;
+            a.emms()?;
+            a.ret()
+        }),
+    ]
+}
+
+/// MMX native SSA vector lowering (R9): `pmaddwd` (including -32768*-32768 + -32768*-32768
+/// wrapping to 0x80000000 and m64 memory loads), `pshufw`/`pshuflw`/`pshufhw` as vector
+/// shuffles, and a packed pixel-blend loop keeping MMX values as `<2 x i32>` vectors.
+#[test]
+fn tc_simd_mmx_native_vectors() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = mmx_native_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_mmx_native_vectors",
+            v,
+            16,
+            &Hooks::none(),
+            native,
+            |ll| {
+                assert!(
+                    ll.contains("shufflevector <4 x i16>"),
+                    "missing <4 x i16> pshufw shuffle in\n{ll}"
+                );
+                assert!(
+                    ll.contains("shufflevector <8 x i16>"),
+                    "missing <8 x i16> pshuflw/pshufhw shuffle in\n{ll}"
+                );
+                if native {
+                    assert!(
+                        ll.contains("@llvm.x86.sse2.pmadd.wd("),
+                        "missing native pmaddwd intrinsic in\n{ll}"
+                    );
+                }
+            },
         );
     }
 }

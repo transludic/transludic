@@ -244,7 +244,7 @@ fn build(
         funcs.extend(blocks.iter().map(|&pc| (pc, WRAPPERS[k])));
     }
     funcs.sort_by_key(|f| f.0);
-    ctx.funcs = Vec::leak(funcs);
+    ctx.funcs = runtime::CodeMap::made(&funcs);
     LIMIT.store(m.limit, Relaxed);
     OWED.store(m.owed, Relaxed);
     Some(Prog {
@@ -292,7 +292,14 @@ impl Prog {
 }
 
 fn context() -> Context {
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    )
 }
 
 /// Both forms on a host that can run the x86-64 texts, else the one for every target.
@@ -574,16 +581,20 @@ fn tc_chunk_loop_returns_on_wasm() {
     let Some(p) = build_loop(&mut ctx, "tc_chunk_wasm", false) else {
         return;
     };
-    for ll in &p.texts {
-        let Some(code) = crate::tests_tcgeneric::wasm_code(ll) else {
-            return;
-        };
+    let siblings = |ll: &str| {
+        let code = crate::tests_tcgeneric::wasm_code(ll)?;
         assert!(code.iter().any(|l| l == "end_function"), "{code:?}");
-        let bad: Vec<_> = code
-            .iter()
-            .filter(|l| l.starts_with("return_call") || l.starts_with("call t_"))
-            .collect();
-        assert!(bad.is_empty(), "{bad:?}");
+        let calls = |l: &&String| l.starts_with("return_call") || l.starts_with("call t_");
+        Some(code.iter().filter(calls).cloned().collect::<Vec<_>>())
+    };
+    // The look at the code itself: it finds a call of another chunk.
+    let calls = "declare i64 @t_1010(ptr, ptr, i32)\ndefine i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {\n  %r = call i64 @t_1010(ptr %st, ptr %mem, i32 0)\n  ret i64 %r\n}\n";
+    let Some(found) = siblings(calls) else {
+        return;
+    };
+    assert_eq!(found, ["call t_1010"]);
+    for ll in &p.texts {
+        assert_eq!(siblings(ll).unwrap(), [] as [String; 0]);
     }
 }
 
@@ -937,7 +948,7 @@ fn tc_chunk_jump_needs_a_named_lowered_sibling() {
         2,
         "{x}"
     );
-    assert!(x.contains(&format!("declare i64 @t_{:x}(ptr, ptr, i32)", rb.pc)));
+    assert!(x.contains(&format!("declare dso_local i64 @t_{:x}(ptr, ptr, i32)", rb.pc)));
     assert!(x.contains("@tcir_after_return = external hidden global i8"));
     assert!(!ll.contains(TAIL) && !ll.contains("tcir_after_return"));
     // Chunk B jumps nowhere: one text.

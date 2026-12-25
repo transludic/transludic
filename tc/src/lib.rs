@@ -40,6 +40,7 @@ mod llvm;
 mod llvm_long;
 mod memory;
 pub mod stubreport;
+mod tables;
 /// llvm.rs is the JIT's file and calls its test crate's check of each written module
 /// (jit/src/tests_tcgeneric.rs `written`: no x86-only text in the generic variant; `wasm_loads`:
 /// the text for wasm differs only in its shared words' loads) under

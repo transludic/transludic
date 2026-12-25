@@ -279,7 +279,7 @@ fn plausible(ctx: &Context, pc: u32) -> bool {
     let page = pc >> 12;
     [page.wrapping_sub(1), page, page.wrapping_add(1)]
         .iter()
-        .any(|&p| crate::code_copy::page_has_code(ctx, p << 12))
+        .any(|&p| ctx.funcs.on_page(p << 12))
 }
 
 /// Whether the interpreter takes `pc`: on, 32-bit code, and plausibly code. Never in a program
@@ -343,8 +343,8 @@ fn is_dropped(ctx: &Context, pc: u32) -> bool {
 }
 
 /// The same of a code map row's function.
-pub(crate) fn is_dropped_row(f: FuncFn) -> bool {
-    f as usize == dropped as FuncFn as usize
+pub(crate) fn is_dropped_row(f: crate::codemap::FuncEntry) -> bool {
+    matches!(f, crate::codemap::FuncEntry::Rust(g) if g as usize == dropped as FuncFn as usize)
 }
 
 /// Whether the interpreter goes on at a jump's target `t` itself. The rest is dispatch's: a
@@ -399,7 +399,11 @@ pub(crate) fn force_active() -> bool {
 
 /// Whether block `addr`, of translated function `f`, is dropped (`set_force`).
 #[cold]
-pub(crate) fn forced(funcs: &[(u32, FuncFn)], addr: u32, f: FuncFn) -> bool {
+pub(crate) fn forced(
+    funcs: crate::CodeMap<FuncFn>,
+    addr: u32,
+    f: crate::codemap::FuncEntry,
+) -> bool {
     let Some(force) = FORCE.get() else {
         return false;
     };
@@ -414,18 +418,15 @@ pub(crate) fn forced(funcs: &[(u32, FuncFn)], addr: u32, f: FuncFn) -> bool {
         force
             .entries
             .iter()
-            .filter_map(|e| {
-                let i = funcs.binary_search_by_key(e, |(a, _)| *a).ok()?;
-                Some(funcs[i].1 as usize)
-            })
+            .filter_map(|&e| Some(funcs.find_entry(e)?.id()))
             .collect()
     });
-    if fns.contains(&(f as usize)) {
+    if fns.contains(&f.id()) {
         return true;
     }
     if let Some((seed, per_mille)) = force.auto {
         // The function's offset in the binary: the same pick in every run of one build.
-        let off = (f as usize).wrapping_sub(run as FuncFn as usize) as u64;
+        let off = f.id().wrapping_sub(run as FuncFn as usize) as u64;
         let mut h = (off ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
         return (h % 1000) < per_mille as u64;
@@ -1516,6 +1517,9 @@ mod tests_addr16;
 mod tests_bit_strings;
 #[cfg(test)]
 mod tests_cache;
+#[cfg(test)]
+#[path = "../../win32/pe-interp/jit/src/tests_child.rs"]
+mod tests_child;
 #[cfg(test)]
 mod tests_code_copy;
 #[cfg(test)]

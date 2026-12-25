@@ -166,6 +166,29 @@ impl Nodes {
         nodes.get(at).copied().filter(|n| n.range().contains(&addr))
     }
 
+    /// Fast path: carve `size` bytes from the front of the lowest-address free node when it
+    /// fits. Exact equivalent of `first_fit(size, |_| true)` when no alignment pad is needed:
+    /// shrinking node 0 never raises chunk 0's size bound.
+    #[inline(always)]
+    pub fn carve_front(&mut self, size: u32) -> Option<u32> {
+        let chunk = self.chunks.first_mut()?;
+        let node = chunk.first_mut()?;
+        if node.size < size {
+            return None;
+        }
+        let addr = node.addr;
+        if node.size > size {
+            node.addr = addr.wrapping_add(size);
+            node.size = node.size.wrapping_sub(size);
+            if let Some(first) = self.firsts.first_mut() {
+                *first = node.addr;
+            }
+            return Some(addr);
+        }
+        self.remove(Pos { chunk: 0, at: 0 });
+        Some(addr)
+    }
+
     /// The lowest node `fits` accepts, of those `size` bytes or larger.
     #[inline]
     pub fn first_fit(

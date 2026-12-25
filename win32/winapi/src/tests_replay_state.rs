@@ -6,7 +6,14 @@ use super::*;
 use runtime::{CPU, Context, Memory};
 
 fn ctx() -> Context {
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(0x10000), &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x10000),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    )
 }
 
 #[test]

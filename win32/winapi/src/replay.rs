@@ -539,7 +539,7 @@ fn set_state(ctx: &mut Context, s: &State) {
 /// Builtin implementations to their program-wide addresses (ctx.blocks).
 fn builtin_addrs(ctx: &Context) -> &'static HashMap<usize, u32> {
     static MAP: std::sync::OnceLock<HashMap<usize, u32>> = std::sync::OnceLock::new();
-    MAP.get_or_init(|| ctx.blocks.iter().map(|&(a, f)| (f as usize, a)).collect())
+    MAP.get_or_init(|| ctx.blocks.iter().map(|(a, f)| (f as usize, a)).collect())
 }
 
 // ------------------------------------------------------------------------------- page tracking

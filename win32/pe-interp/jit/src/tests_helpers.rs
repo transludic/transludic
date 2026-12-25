@@ -194,7 +194,14 @@ impl Value for u64 {
 #[test]
 fn rows_say_what_the_functions_do() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     // k 3 has values on the x87 stack.
     let mut run = |f: &Call, other: Option<Words>| {
         init(&mut ctx, 3);

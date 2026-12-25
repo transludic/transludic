@@ -157,7 +157,14 @@ pub(super) fn context(code: &[u8]) -> Context {
     memory[0x20100..][..TAIL2.len()].copy_from_slice(TAIL2);
     memory[0x20200..][..TAIL1.len()].copy_from_slice(TAIL1);
     memory[0x20400..][..COPY1.len()].copy_from_slice(COPY1);
-    let mut ctx = Context::new(CPU::default(), 0, 0, memory, BLOCKS, FUNCS);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::made(BLOCKS),
+        crate::CodeMap::made(FUNCS),
+    );
     ctx.cpu.regs.esp = STACK;
     add_code_range(CODE, DATA, true);
     ctx
@@ -450,8 +457,8 @@ fn scan_translated() {
         0,
         0,
         Memory::leak_new(0xc000_0000),
-        BLOCKS,
-        FUNCS,
+        crate::CodeMap::made(BLOCKS),
+        crate::CodeMap::made(FUNCS),
     );
     let mut blocks = Vec::new();
     for dir in dirs.split(',') {

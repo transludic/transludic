@@ -15,7 +15,14 @@ fn decode32(bytes: &[u8]) -> Instruction {
 fn fresh_ctx() -> Context {
     let mut mem = Memory::leak_new(1 << 20);
     mem.null_page = false;
-    Context::new(CPU::default(), 0, 0, mem, &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        mem,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    )
 }
 
 struct NoHost;

@@ -75,8 +75,8 @@ fn a_call_between_users_of_the_same_registers() {
     assert_eq!(w.call(ips(F, body)[2]), hand(0, 0, x(0, 15)));
 }
 
-/// Behind a pointer nothing is read or changed, unless a float is read after the call. Then the
-/// callee returns it in a register, and everything goes both ways.
+/// Behind a pointer everything goes both ways, whatever is read after the call: an argument in
+/// a register shows nowhere else.
 #[test]
 fn a_call_through_a_pointer() {
     let body: Body = |a| {
@@ -85,12 +85,13 @@ fn a_call_through_a_pointer() {
         a.movsd_2(xmm0, qword_ptr(DATA))?;
         a.call(dword_ptr(DATA + 16))?;
         a.movsd_2(qword_ptr(DATA), xmm0)?;
-        a.ret()
+        a.jmp(dword_ptr(DATA + 16))
     };
     let w = &of(&[(F, body)])[&F].words;
     let at = ips(F, body);
-    assert_eq!(w.call(at[1]), hand(0, 0, 0));
+    assert_eq!(w.call(at[1]), ALL);
     assert_eq!(w.call(at[3]), ALL);
+    assert_eq!(w.out(at[5], None), ALL.before);
 }
 
 /// A jump to a function hands over what that reads, and what the callers read after the return

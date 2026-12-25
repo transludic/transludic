@@ -166,7 +166,14 @@ fn module(regions: &[ir::Region; 3]) -> String {
 /// more) and from after the first call of HELPER.
 fn run(helper: Helper) {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let regions = install(&mut ctx, helper);
     let ll = module(&regions);
     let stubs = stubs(&BTreeSet::from([SUM, HELPER, NEXT, GET]));

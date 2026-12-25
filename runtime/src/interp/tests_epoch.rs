@@ -10,25 +10,11 @@ use crate::interrupt::set_atomic_locked;
 
 #[test]
 fn parallel_mode_changes_move_the_code_epoch() {
-    const CHILD: &str = "THESEUS_EPOCH_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let name = concat!(
-            module_path!(),
-            "::parallel_mode_changes_move_the_code_epoch"
-        );
-        let test = name.strip_prefix("runtime::").unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "{test} ({}): {stdout}{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
+    let name = concat!(
+        module_path!(),
+        "::parallel_mode_changes_move_the_code_epoch"
+    );
+    if !in_child("THESEUS_EPOCH_TEST_CHILD", name) {
         return;
     }
 
@@ -50,17 +36,18 @@ fn parallel_mode_changes_move_the_code_epoch() {
     assert!(get() > off, "a bump with turns didn't move the epoch");
 }
 
-/// Run `name` (a test of this module) alone in a fresh process; true in that process.
-fn in_child(var: &str, name: &str) -> bool {
+/// Run `name` (a test of this crate, as `module_path!()` names it) alone in a fresh process;
+/// true in that process. For what a test can't undo: a hook that is set once, a mode. These tests
+/// take well under a second; a child that isn't done after 5 minutes is ended and fails its test.
+pub(super) fn in_child(var: &str, name: &str) -> bool {
     if std::env::var_os(var).is_some() {
         return true;
     }
     let test = name.strip_prefix("runtime::").unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test])
-        .env(var, "1")
-        .output()
-        .unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", test]).env(var, "1");
+    let limit = std::time::Duration::from_secs(300);
+    let out = super::tests_child::output(&mut child, test, limit);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && stdout.contains("1 passed"),

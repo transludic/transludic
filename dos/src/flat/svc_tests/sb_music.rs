@@ -79,7 +79,14 @@ fn ctx_with_silence() -> Context {
     let mem = Memory::leak_new(crate::REAL_MEMORY);
     // The DMA buffer holds 8-bit unsigned silence (80h).
     mem.bytes[0x10000..0x10100].fill(0x80);
-    Context::new(CPU::default(), 0, 1, mem, &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        1,
+        mem,
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    )
 }
 
 /// No digital transfer: the music alone (the path that always worked).

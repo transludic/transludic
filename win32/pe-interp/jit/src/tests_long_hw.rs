@@ -563,14 +563,8 @@ pub(crate) fn compile(ll: &str, name: &str, extra: &[(&str, usize)]) -> Lib {
         std::fs::write(&src, &text).unwrap();
         let bc = dir.join(format!("{stem}.bc"));
         let o = dir.join(format!("{stem}.o"));
-        run_tool(
-            std::process::Command::new(tool("opt"))
-                .args(crate::tests_tcexec_opt::opt_args(&text))
-                .arg("-o")
-                .arg(&bc)
-                .arg(&src),
-            &format!("opt {}", src.display()),
-        );
+        let opt = tool("opt");
+        crate::tests_tcexec_opt::optimize(opt.as_ref(), &text, &src, &bc, &[]);
         run_tool(
             std::process::Command::new(tool("llc"))
                 .args(crate::tests_tcexec_opt::llc_args(&text))
@@ -744,7 +738,6 @@ impl Xl {
                 }
             }
         });
-        table.sort_by_key(|e| e.0);
         let cpu = CPU {
             long_mode: true,
             ..CPU::default()
@@ -754,8 +747,8 @@ impl Xl {
             0,
             0,
             Memory::leak_new((lay.base as usize) + REGION),
-            &[],
-            Vec::leak(table),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::made(&table),
         );
         // The code is in guest memory too, as a program's is (dispatch reads it, looking
         // for jump thunks).

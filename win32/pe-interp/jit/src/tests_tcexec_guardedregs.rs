@@ -136,7 +136,14 @@ fn check(
 #[test]
 fn inlined_helper_registers_in_an_integer_part() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let callees = callees(&mut ctx);
     for (end, ordinary) in [("a RET", false), ("a call", true)] {
         let code: Asm = b(move |a| {
@@ -163,7 +170,14 @@ fn inlined_helper_registers_in_an_integer_part() {
 #[test]
 fn inlined_helper_registers_in_a_big_switch() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let callees = callees(&mut ctx);
     for (end, ordinary) in [("a RET", false), ("a call", true)] {
         // jmp [ecx*4+TABLE], arms that only return, the two calls, the x87 arm.

@@ -32,7 +32,14 @@ fn compiled_lone_ffree_st0_pops_nine_times_without_overflow() {
     })
     .1;
 
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let slope_bytes = assemble(&slope_body, CODE, "slope");
     let load_pc = CODE + 0x100;
     let load_bytes = assemble(&load_body, load_pc, "load");

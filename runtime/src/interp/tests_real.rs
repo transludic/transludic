@@ -61,11 +61,23 @@ fn context(code: &[(u32, &[u8])]) -> Context {
     for &(at, bytes) in code {
         memory[at..][..bytes.len()].copy_from_slice(bytes);
     }
-    Context::new(CPU::default(), 0, 0, memory, &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    )
 }
 
 #[test]
 fn real_mode_program() {
+    // In a process of its own: the hooks stay, and the tests of a Windows program need none.
+    let name = concat!(module_path!(), "::real_mode_program");
+    if !super::tests_epoch::in_child("THESEUS_REAL_TEST_CHILD", name) {
+        return;
+    }
     crate::dos::set_hooks(crate::dos::Hooks {
         int: hook_int,
         port_in: hook_in,

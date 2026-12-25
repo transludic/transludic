@@ -82,8 +82,8 @@ pub extern "C" fn tcx_init() {
         0,
         0,
         Memory::leak_new(GUEST as usize),
-        &[],
-        &[],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
     );
     let r = Box::new(Runner {
         ctx,
@@ -210,7 +210,10 @@ fn interp_until(
 /// the interpreter, as tests_tcexec_fns.rs `callee`.
 unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
     let ctx = unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) };
-    interp_until(ctx, target, 100_000, None).unwrap_or_else(|e| panic!("callee {target:#x}: {e}"))
+    let r = interp_until(ctx, target, 100_000, None)
+        .unwrap_or_else(|e| panic!("callee {target:#x}: {e}"));
+    ctx.cpu.fpu.to_plain();
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_callee() -> usize {

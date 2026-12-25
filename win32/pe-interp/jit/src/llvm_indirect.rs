@@ -26,12 +26,21 @@ pub struct Indirect<'a> {
     /// Guest call instruction -> the targets `bind_profile` took for it. A body calls each one
     /// directly where the target is that (llvm_body.rs `call_registers`); no shim.
     pub(super) predicted: HashMap<u32, Vec<u32>>,
+    /// Statically resolved IAT call sites (`call [iat_slot]`): call instruction PC ->
+    /// `(expected_thunk_pc, iat_table_index)`. Verified against the loaded IAT value before
+    /// invoking `@tr_via_iat`; overwritten/hooked slots fall back to `@tr_via`.
+    pub iat_calls: HashMap<u32, (u32, u32)>,
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
     pub(super) signatures: HashMap<u32, abi::Signature>,
     /// The form of every module's guest addresses. tc picks Flat only
     /// for a module that meets its conditions (ranges::guest_ptr).
     pub addresses: Addresses,
+    /// Provably immutable guest address ranges (non-writable mapped PE sections
+    /// excluding headers, relocs, IAT, and writable/SMC ranges, only when the image
+    /// cannot call VirtualProtect). Non-volatile loads proved inside one range get
+    /// `!invariant.load !{}`.
+    pub ro_ranges: Vec<std::ops::Range<u32>>,
     /// Function -> the pcs it can be entered at from outside (tc codegen/kept.rs); without
     /// this list, or without the function in it, at each of its blocks.
     pub kept: Option<HashMap<u32, BTreeSet<u32>>>,
@@ -43,6 +52,9 @@ pub struct Indirect<'a> {
     /// Which dwords of the vector registers each function hands over at its calls and ways out;
     /// None, or a function not in it: all of them.
     pub words: Option<std::collections::BTreeMap<u32, crate::facts::words::Words>>,
+    /// The words of each function's frame that no pointer reaches (llvm_frame.rs); None, or a
+    /// function not in it: every access may be to any of them.
+    pub frames: Option<BTreeMap<u32, crate::facts::frame::Frame>>,
     /// The functions with an instruction that writes the direction flag (tc callflags.rs): what
     /// they do about it is llvm_body.rs `hand_flags`.
     pub direction: BTreeSet<u32>,

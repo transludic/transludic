@@ -217,11 +217,12 @@ fn stubs(decls: &[String], tcc: usize) -> String {
         )
     };
     let mut s = format!(
-        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n",
+        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n@tcir_func_cache_off = global i64 {}\n",
         tcir::tcir_xmm_off,
         tcir::tcir_fpu_cw_off,
         tcir::tcir_mmx_off,
-        tcir::tcir_mmx_stride
+        tcir::tcir_mmx_stride,
+        tcir::tcir_func_cache_off
     );
     s += &fwd("tcir_dispatch", tcir::tcir_dispatch as *const () as usize);
     s += &format!(
@@ -270,14 +271,8 @@ pub(crate) fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
         std::fs::write(&src, &text).unwrap();
         let bc = dir.join(format!("{stem}.bc"));
         let o = dir.join(format!("{stem}.o"));
-        run(
-            std::process::Command::new(tool("opt"))
-                .args(crate::tests_tcexec_opt::opt_args(&text))
-                .arg("-o")
-                .arg(&bc)
-                .arg(&src),
-            &format!("opt {stem}.ll"),
-        );
+        let opt = tool("opt");
+        crate::tests_tcexec_opt::optimize(opt.as_ref(), &text, &src, &bc, &[]);
         run(
             std::process::Command::new(tool("llc"))
                 .args(crate::tests_tcexec_opt::llc_args(&text))
@@ -588,12 +583,12 @@ pub(crate) enum DivMode {
 }
 
 /// The functions of a program (Context::funcs).
-type Funcs = &'static [(u32, runtime::FuncFn)];
+type Funcs = runtime::CodeMap<runtime::FuncFn>;
 
 thread_local! {
     static DIV_MODE: std::cell::Cell<DivMode> = const { std::cell::Cell::new(DivMode::Default) };
     static DIV_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static REBIND: std::cell::Cell<Funcs> = const { std::cell::Cell::new(&[]) };
+    static REBIND: std::cell::Cell<Funcs> = const { std::cell::Cell::new(runtime::CodeMap::EMPTY) };
 }
 
 /// The tests' divide-error hook. The process has one (runtime::set_divide_error_hook, first
@@ -631,7 +626,7 @@ fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
         }
         DivMode::Unwind(to) => Some(to),
         DivMode::Rebind => {
-            ctx.func_cache.fill((0, None));
+            ctx.clear_func_cache();
             ctx.funcs = REBIND.get();
             Some(next)
         }

@@ -23,7 +23,14 @@ fn emit(r: &ir::Region, others: &[&ir::Region], marks: &[u32]) -> String {
 #[test]
 fn only_a_marked_function_stores_flags() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     // Two returns with different flags.
     let r = install_leaf(
         &mut ctx,
@@ -67,7 +74,14 @@ fn only_a_marked_function_stores_flags() {
 #[test]
 fn a_callees_direction_flag_reaches_its_caller() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,

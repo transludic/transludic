@@ -154,17 +154,20 @@ pub(crate) fn interp_until(
     limit: usize,
     stop: Option<u32>,
 ) -> Result<u32, String> {
-    interp_served(ctx, pc, limit, stop, &BTreeSet::new())
+    interp_served(ctx, pc, limit, stop, &BTreeSet::new(), None)
 }
 
 /// `interp_until`; `heads`: where a flat DOS function serves a requested interrupt (its loop
-/// heads).
+/// heads). `unwind_esp`: when set (called from `callee`), a jump whose `esp` has already moved
+/// past the caller-pushed return address slot (a `longjmp` out of the callee) marks
+/// `ctx.unwinding` and returns the jump target.
 fn interp_served(
     ctx: &mut Context,
     mut pc: u32,
     limit: usize,
     stop: Option<u32>,
     heads: &BTreeSet<u32>,
+    unwind_esp: Option<u32>,
 ) -> Result<u32, String> {
     let mut depth = 0u32;
     for _ in 0..limit {
@@ -184,7 +187,16 @@ fn interp_served(
         let next = ins.next_ip32();
         match step_instr(ctx, &ins) {
             Flow::Next => pc = next,
-            Flow::Jump(t) | Flow::Fault(t) => pc = t,
+            Flow::Jump(t) => {
+                if let Some(entry_esp) = unwind_esp
+                    && ctx.cpu.regs.esp.wrapping_sub(entry_esp).wrapping_sub(1) < 0x8000_0000
+                {
+                    ctx.unwinding = true;
+                    return Ok(t);
+                }
+                pc = t;
+            }
+            Flow::Fault(t) => pc = t,
             Flow::Call(t) => {
                 ctx.push32(next);
                 depth += 1;
@@ -214,7 +226,19 @@ unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
     if !ctx.funcs.is_empty() {
         return ctx.dispatch(target);
     }
-    interp(ctx, target, 100_000).unwrap_or_else(|e| panic!("callee {target:#x}: {e}"))
+    let entry_esp = ctx.cpu.regs.esp;
+    let ret = interp_served(
+        ctx,
+        target,
+        100_000,
+        None,
+        &BTreeSet::new(),
+        Some(entry_esp),
+    )
+    .unwrap_or_else(|e| panic!("callee {target:#x}: {e}"));
+    // Match `runtime::interp::run`: every hand-over back to compiled code leaves x87 plain.
+    ctx.cpu.fpu.to_plain();
+    ret
 }
 
 /// The function's blocks as tc's partition gives them: starts at the entry, each branch target
@@ -411,6 +435,30 @@ pub(crate) struct Loaded {
     pub(crate) ptrs: Vec<*mut usize>,
 }
 
+impl Loaded {
+    pub(crate) fn extern_calls(&self, name: &str) -> u32 {
+        let i = EXTERNS
+            .iter()
+            .position(|(n, ..)| *n == name)
+            .expect("unknown extern");
+        unsafe { *self.calls[i] }
+    }
+
+    pub(crate) fn reset_extern_calls(&self, name: &str) {
+        let i = EXTERNS
+            .iter()
+            .position(|(n, ..)| *n == name)
+            .expect("unknown extern");
+        let p = self.calls[i];
+        unsafe { *p = 0 };
+    }
+
+    pub(crate) fn dlsym_ptr(&self, name: &str) -> *const u8 {
+        let c = CString::new(name).unwrap();
+        unsafe { dlsym(self.handle, c.as_ptr()) as *const u8 }
+    }
+}
+
 fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
     let o = c.output().map_err(|e| format!("{what}: {e}"))?;
     if o.status.success() {
@@ -450,31 +498,102 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     let dir =
         std::env::temp_dir().join(format!("theseus-tcexec-{}-{n}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // Register-form x86-64 modules no longer emit per-function `t_X` wrappers; synthesize a tiny
+    // test entry shim delegating to the production `@tcir_enter` adapter when entries need `t_X`.
+    let has_def = |sym: &str| {
+        let pat = format!("@{sym}(");
+        modules.iter().any(|m| {
+            m.lines()
+                .any(|l| l.starts_with("define ") && l.contains(&pat))
+        })
+    };
+    let mut shim = String::new();
+    let mut need_leave = false;
+    for &e in entries {
+        if !has_def(&format!("t_{e:x}")) && has_def(&format!("tr_{e:x}")) {
+            if shim.is_empty() {
+                shim += &llvm::tcir_enter_only(&crate::calls::X86_64);
+            }
+            let tr = format!("tr_{e:x}");
+            shim += &crate::calls::X86_64.declare(&tr);
+            let tm = format!("tm_{e:x}");
+            if has_def(&tm) {
+                shim += &crate::calls::X86_64.declare(&tm);
+                shim += &format!(
+                    "define i64 @t_{e:x}(ptr %st, ptr %mem, i32 %pc_in) {{\n\
+                       %start = icmp eq i32 %pc_in, {}\n\
+                       br i1 %start, label %first, label %middle\n\
+                     first:\n\
+                       %esp_p = getelementptr inbounds i8, ptr %st, i64 24\n\
+                       %esp = load i32, ptr %esp_p, align 4\n\
+                       %ez = zext i32 %esp to i64\n\
+                       %ep = getelementptr i8, ptr %mem, i64 %ez\n\
+                       %er = load i32, ptr %ep, align 1\n\
+                       %er64 = zext i32 %er to i64\n\
+                       %r = call i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr @{tr})\n\
+                       %norm = icmp eq i64 %r, 0\n\
+                       %ret = select i1 %norm, i64 %er64, i64 %r\n\
+                       ret i64 %ret\n\
+                     middle:\n\
+                       %rm = tail call i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr @{tm})\n\
+                       ret i64 %rm\n\
+                     }}\n",
+                    e as i32
+                );
+            } else {
+                need_leave = true;
+                shim += &format!(
+                    "define i64 @t_{e:x}(ptr %st, ptr %mem, i32 %pc_in) {{\n\
+                       %start = icmp eq i32 %pc_in, {}\n\
+                       br i1 %start, label %first, label %miss\n\
+                     first:\n\
+                       %esp_p = getelementptr inbounds i8, ptr %st, i64 24\n\
+                       %esp = load i32, ptr %esp_p, align 4\n\
+                       %ez = zext i32 %esp to i64\n\
+                       %ep = getelementptr i8, ptr %mem, i64 %ez\n\
+                       %er = load i32, ptr %ep, align 1\n\
+                       %er64 = zext i32 %er to i64\n\
+                       %r = call i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr @{tr})\n\
+                       %norm = icmp eq i64 %r, 0\n\
+                       %ret = select i1 %norm, i64 %er64, i64 %r\n\
+                       ret i64 %ret\n\
+                     miss:\n\
+                       %bad = call i64 @tcir_leave(ptr %st, i32 %pc_in, i32 {})\n\
+                       ret i64 %bad\n\
+                     }}\n",
+                    e as i32,
+                    runtime::exit_kind::EXIT_ENTRY
+                );
+            }
+        }
+    }
+    if need_leave {
+        shim += "declare i64 @tcir_leave(ptr, i32, i32)\n";
+    }
+    if modules.iter().any(|m| m.contains("@tr_via(")) && !has_def("tr_via") {
+        let existing = shim.clone();
+        shim += &llvm::tcir_via_only(&crate::calls::X86_64, &existing);
+    }
+    let mut all_modules: Vec<&str> = modules.to_vec();
+    if !shim.is_empty() {
+        all_modules.push(&shim);
+    }
     let mut objs = Vec::new();
-    for (k, text) in modules.iter().enumerate() {
+    for (k, text) in all_modules.iter().enumerate() {
         let src = dir.join(format!("m{k}.ll"));
         std::fs::write(&src, text).unwrap();
         let bc = dir.join(format!("m{k}.bc"));
         let obj = dir.join(format!("m{k}.o"));
+        crate::tests_tcexec_opt::optimize(opt.as_ref(), text, &src, &bc, &[]);
         let r = run_cmd(
-            std::process::Command::new(&opt)
-                .args(crate::tests_tcexec_opt::opt_args(text))
+            std::process::Command::new(&llc)
+                .args(crate::tests_tcexec_opt::llc_args(text))
+                .args(["-filetype=obj", "-relocation-model=pic"])
                 .arg("-o")
-                .arg(&bc)
-                .arg(&src),
-            "opt",
-        )
-        .and_then(|_| {
-            run_cmd(
-                std::process::Command::new(&llc)
-                    .args(crate::tests_tcexec_opt::llc_args(text))
-                    .args(["-filetype=obj", "-relocation-model=pic"])
-                    .arg("-o")
-                    .arg(&obj)
-                    .arg(&bc),
-                "llc",
-            )
-        });
+                .arg(&obj)
+                .arg(&bc),
+            "llc",
+        );
         if let Err(e) = r {
             panic!("{name}: {e}\n{text}");
         }
@@ -602,6 +721,7 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_maskmov", "void", &["ptr", "i32", "i32", "i32"]),
     // llvm_body.rs:
     ("tcir_left", "i64", &["ptr", "i32"]),
+    ("tcir_builtin", "i64", &["ptr", "ptr"]),
     ("tcir_call", "i64", &["ptr", "i32"]),
     ("tcir_jump", "i64", &["ptr", "i32"]),
     ("tcir_leave", "i64", &["ptr", "i32", "i32"]),
@@ -644,6 +764,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_maskmov as *const () as usize,
         // llvm_body.rs:
         t::tcir_left as *const () as usize,
+        t::tcir_builtin as *const () as usize,
         call_out as *const () as usize,
         t::tcir_jump as *const () as usize,
         t::tcir_leave as *const () as usize,
@@ -695,11 +816,12 @@ pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
     // ir::Op::Barrier's request word and safepoint entry (`Loaded::requests`, `safepoint`).
     s += "@tcir_safepoint_requests = alias i32, ptr @tcx_requests\n@tcx_requests = global i32 0\n@tcx_safepoint = global ptr null\ndefine void @tcir_safepoint() {\n  %p = load ptr, ptr @tcx_safepoint\n  call void %p()\n  ret void\n}\n";
     s += &format!(
-        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n",
+        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n@tcir_func_cache_off = global i64 {}\n",
         runtime::tcir::tcir_xmm_off,
         runtime::tcir::tcir_fpu_cw_off,
         runtime::tcir::tcir_mmx_off,
-        runtime::tcir::tcir_mmx_stride
+        runtime::tcir::tcir_mmx_stride,
+        runtime::tcir::tcir_func_cache_off
     );
     s += "@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n";
     for (name, ret, params) in EXTERNS.iter().copied() {
@@ -1038,16 +1160,31 @@ fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8, cc_mask: u16) -> Vec<S
     if c.mmx != i.mmx {
         bad.push(format!("mm {:x?} interp {:x?}", c.mmx, i.mmx));
     }
-    if let Some(o) = first_apart(&c.mem, &i.mem, stored) {
-        let a = if (o as u32) < DATA_LEN {
-            DATA + o as u32
-        } else {
-            STACK_LO + (o as u32 - DATA_LEN)
-        };
+    let data_len = DATA_LEN as usize;
+    if let Some(o) = first_apart(&c.mem[..data_len], &i.mem[..data_len], stored) {
+        let a = DATA + o as u32;
         bad.push(format!(
             "byte {a:#x}: {:#x} interp {:#x}",
             c.mem[o], i.mem[o]
         ));
+    } else {
+        // Every byte of the stack from the interpreter's ESP up counts; freed slots strictly
+        // below ESP are unobservable leftover values (as `watch_apart`).
+        let stack_top = i.regs[6];
+        let skip = if (STACK_LO..=STACK + 4).contains(&stack_top) {
+            stack_top.min(STACK).saturating_sub(STACK_LO) as usize
+        } else {
+            0
+        };
+        let from = data_len + skip;
+        if let Some(o) = first_apart(&c.mem[from..], &i.mem[from..], stored) {
+            let a = STACK_LO + (skip + o) as u32;
+            bad.push(format!(
+                "byte {a:#x}: {:#x} interp {:#x}",
+                c.mem[from + o],
+                i.mem[from + o]
+            ));
+        }
     }
     bad
 }
@@ -1143,6 +1280,8 @@ pub(crate) fn check_addressed(
         addresses,
         registers: registers(),
         reads_flags: None,
+        predict: &[],
+        frames: false,
     };
     check_form(name, cases.as_ref(), runs, hooks, form, inspect)
 }
@@ -1164,6 +1303,44 @@ pub(crate) fn check_bodies(
         addresses: llvm::Addresses::Wrapping,
         registers: true,
         reads_flags: Some(&reads.iter().copied().collect()),
+        predict: &[],
+        frames: false,
+    };
+    check_form(name, cases, runs, hooks, form, |_| {})
+}
+
+/// `check_bodies`, with frame alias/promotion facts (`facts_frame.rs` + `llvm_frame.rs`) and
+/// `Addresses::Flat`, compiled for both x86-64 and wasm32.
+pub(crate) fn check_frames(name: &str, cases: &[Fun], runs: usize, hooks: &Hooks) -> bool {
+    assert!(cases.iter().all(|f| f.callees.is_empty()), "{name}");
+    let form = Form {
+        native_sse: true,
+        addresses: llvm::Addresses::Flat,
+        registers: true,
+        reads_flags: None,
+        predict: &[],
+        frames: true,
+    };
+    check_form(name, cases, runs, hooks, form, |_| {})
+}
+
+/// `check_bodies`, a profile predicting the targets given for a function at every call through
+/// a pointer in it. Any function may read the flags it is entered with.
+pub(crate) fn check_predicted(
+    name: &str,
+    cases: &[Fun],
+    predict: &[(u32, Vec<u32>)],
+    runs: usize,
+    hooks: &Hooks,
+) -> bool {
+    assert!(cases.iter().all(|f| f.callees.is_empty()), "{name}");
+    let form = Form {
+        native_sse: true,
+        addresses: llvm::Addresses::Wrapping,
+        registers: true,
+        reads_flags: None,
+        predict,
+        frames: false,
     };
     check_form(name, cases, runs, hooks, form, |_| {})
 }
@@ -1179,6 +1356,11 @@ struct Form<'a> {
     registers: bool,
     /// With `registers`: the cases that read the flags they are entered with; None: each may.
     reads_flags: Option<&'a BTreeSet<u32>>,
+    /// With `registers`: a function, and the targets predicted at its calls through pointers.
+    predict: &'a [(u32, Vec<u32>)],
+    /// With `registers`: compute frame facts (`facts::analyze` + `Facts::frames`) for slot
+    /// promotion and alias scopes.
+    frames: bool,
 }
 
 fn check_form(
@@ -1190,7 +1372,14 @@ fn check_form(
     inspect: impl FnOnce(&mut String),
 ) -> bool {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let mut slot = 0u32;
     let mut entries = Vec::new();
     let mut depths = std::collections::HashMap::new();
@@ -1378,7 +1567,11 @@ fn check_form(
                 )
             })
         });
-        emms_only.push(has_emms && llvm::vec_mask(&r) & llvm::TC_X87 == 0);
+        let uses_mmx = llvm::vec_mask(&r) & 0xff00 != 0;
+        emms_only.push(
+            (has_emms || (uses_mmx && !f.callees.is_empty()))
+                && llvm::vec_mask(&r) & llvm::TC_X87 == 0,
+        );
         entries.push(at);
         regions.push(r);
     }
@@ -1387,6 +1580,8 @@ fn check_form(
         addresses,
         registers,
         reads_flags,
+        predict,
+        frames,
     } = form;
     // A call or jump from one case to another goes to its body.
     if registers {
@@ -1397,7 +1592,44 @@ fn check_form(
     let refs: Vec<&ir::Region> = regions.iter().collect();
     let plain: Vec<u8> = refs.iter().map(|r| plain_fp(r)).collect();
     let module = |sse| llvm::module_tc_addressed(&refs, &resolve, sse, Some(&depths), addresses);
-    let bodies = |row| llvm::module_tc_registers(&refs, &resolve, row, Some(&depths), reads_flags);
+    // The call sites, by the address of the call.
+    let mut predicted = std::collections::HashMap::new();
+    for (at, targets) in predict {
+        let r = regions.iter().find(|r| r.pc == *at).unwrap();
+        for op in r.blocks.iter().filter_map(|b| b.ops.last()) {
+            if let ir::Op::Call(c) = op {
+                predicted.insert(c.exit.at, targets.clone());
+            }
+        }
+        assert!(!predicted.is_empty(), "{name}: no call in {at:#x}");
+    }
+    let frame_map = frames.then(|| {
+        let opt = crate::facts::Options {
+            pops: true,
+            ..crate::tests_facts::STRICT
+        };
+        let facts = crate::facts::analyze(&refs, opt, &|_| None);
+        facts.frames(
+            opt,
+            &crate::facts::frame::Around {
+                open: &|_| false,
+                unseen: &|_| false,
+                skip: &|_| false,
+            },
+        )
+    });
+    let bodies = |row| {
+        llvm::module_tc_registers_frames(
+            &refs,
+            &resolve,
+            row,
+            Some(&depths),
+            reads_flags,
+            Some(&predicted),
+            frame_map.as_ref(),
+            addresses,
+        )
+    };
     let mut ll = if registers {
         bodies(&crate::calls::X86_64)
     } else {
@@ -1405,7 +1637,13 @@ fn check_form(
     };
     // What wasm32 compiles for these functions, and without `registers` aarch64 too.
     let generic = if registers {
-        Some(bodies(&crate::calls::WASM32))
+        let ll = bodies(&crate::calls::WASM32);
+        for t in predict.iter().flat_map(|(_, targets)| targets) {
+            let direct = format!("@tr_{t:x}(");
+            let mut calls = ll.lines().filter(|l| l.contains(&direct));
+            assert!(calls.any(|l| l.contains(" call ")), "{name}: {t:#x}");
+        }
+        Some(ll)
     } else {
         native_sse.then(|| module(false))
     };
@@ -1641,7 +1879,7 @@ fn check_form(
                 WATCH.with_borrow_mut(|w| w.as_mut().map(|w| std::mem::take(&mut w.seen)));
             start(&mut ctx, (&f.name, k), &image, hooks, Some(&first));
             STEPS.set(0);
-            let ret = interp_served(&mut ctx, e, 100_000, gap, due)
+            let ret = interp_served(&mut ctx, e, 100_000, gap, due, None)
                 .unwrap_or_else(|er| panic!("{}: {er}", f.name));
             if let Some(got) = safepoints {
                 let want = WATCH.take().map_or(Vec::new(), |w| w.seen);
@@ -2113,7 +2351,14 @@ fn tc_x87_trig() {
     let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_x87_trig_range", &[CODE]) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     ctx.memory.bytes[CODE as usize..CODE as usize + bytes.len()].copy_from_slice(&bytes);
     init(&mut ctx, 0);
     ctx.memory.write::<u64>(DATA + 0x80, 1e300_f64.to_bits());
@@ -2454,7 +2699,14 @@ fn check_inline_divide_pair(looped: bool) {
     ) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (pc, code) in [(CODE, caller_code), (TARGET, helper_code)] {
         for (k, byte) in code.into_iter().enumerate() {
             ctx.memory.write::<u8>(pc + k as u32, byte);
@@ -2507,7 +2759,14 @@ fn tc_divide_chain_x87() {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     let _serial = crate::tests_exec::serial();
     const DIV: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for join in [false, true] {
         let mut lower = |pc, body| {
             let bytes = assemble(&body, pc, "tc_divide_chain_x87");
@@ -4057,7 +4316,14 @@ fn tc_jump_table() {
 fn tc_call_split_x87() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let callee = install_leaf(
         &mut ctx,
         LEAF,
@@ -4142,7 +4408,14 @@ fn tc_call_split_x87() {
 fn tc_jump_table_block_x87() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + 0x1000;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let callee = install_leaf(
         &mut ctx,
         LEAF,
@@ -4246,7 +4519,14 @@ fn tc_jump_table_large_inline() {
 fn check_large_dispatcher(calls: u32) {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + 0x1000;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     // stc; jmp [ecx*4+TABLE]. The final arms call the same leaf,
     // all other arms do adc eax,imm8; ret.
     let mut code = vec![0xf9, 0xff, 0x24, 0x8d];
@@ -5162,7 +5442,14 @@ fn tc_recursive_decision_tree() {
     ) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for n in [0u32, 3, 7, 8, 31] {
         ctx.cpu.regs.ecx = n;
         ctx.cpu.regs.eax = 0;
@@ -5183,7 +5470,14 @@ fn tc_recursive_decision_tree() {
 #[test]
 fn tc_shared_tail_entries() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let starts = [CODE, CODE + 8, CODE + 16];
     let first = CODE + 32;
     let mut suffix = [0xeb, 0].repeat(18); // jumps to successive common blocks
@@ -5278,7 +5572,14 @@ fn tc_recursive_stack_guard() {
     ) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     unsafe { *m.limit = 2 };
     ctx.cpu.regs.esp = STACK;
     let pc = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
@@ -5329,7 +5630,14 @@ fn tc_single_site_recursion() {
     ) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let next = r
         .blocks
         .iter()
@@ -5410,7 +5718,14 @@ fn tc_recursive_leaf_redirect() {
         a.stc()?;
         a.ret()
     });
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (pc, body) in [(CODE, &caller), (HELPER, &helper)] {
         for (k, byte) in assemble(body, pc, "tc_recursive_leaf_redirect")
             .into_iter()
@@ -5572,7 +5887,14 @@ fn tc_recursive_continuations_vs_interpreter() {
         let Some(m) = load(&ll, &stubs(&BTreeSet::new()), &name, &[CODE]) else {
             return;
         };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         for (k, &byte) in code.iter().enumerate() {
             ctx.memory.write::<u8>(CODE + k as u32, byte);
         }
@@ -5709,7 +6031,14 @@ fn check_recursive_returns(dead: bool, repeated: bool) {
     let Some(b) = load(&normal, &glue, "tc_real_frames", &[CODE]) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     // A redirected RET can target a continuation still pending in an
     // older frame, including one in the preceding native chunk.
     for n in [0, 1, 2, 3, 63, 64, 65, 66, 127] {
@@ -5976,6 +6305,7 @@ fn tc_simd_cvt_saturating_use() {
             pc: t + 7,
             frame: 0,
             next: 0,
+            flags: u32::MAX,
             state,
         })));
         let r = ir::Region {
@@ -5997,7 +6327,14 @@ fn tc_simd_cvt_saturating_use() {
         ) else {
             return;
         };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         for v in [
             f32::NAN,
             f32::INFINITY,
@@ -6066,7 +6403,14 @@ fn check_recursive_loop_helper(checks: i32) {
         a.add(eax, 3)?;
         a.ret()
     });
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (pc, body) in [(CODE, &caller), (HELPER, &helper)] {
         for (k, byte) in assemble(body, pc, "tc_recursive_loop_helper")
             .into_iter()
@@ -6152,7 +6496,14 @@ fn tc_inline_byte_transfer() {
         })
     };
     for width in [8, 16] {
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         for (pc, body) in [(CODE, &caller()), (LEAF, &leaf(width))] {
             for (k, byte) in assemble(body, pc, "tc_inline_byte_transfer")
                 .into_iter()
@@ -6306,7 +6657,14 @@ fn tc_inline_leaf() {
     };
     for (cw, limit) in [(0x0e7f, 1), (0x037f, 1), (0x037f, 0)] {
         unsafe { *m.limit = limit };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         ctx.cpu.regs.esp = STACK;
         ctx.cpu.fpu.control = 0x027f;
         ctx.cpu.fpu.st_top = 8;
@@ -6358,8 +6716,14 @@ fn tc_inline_leaf() {
                 (0x027f, 8, 0),
             ] {
                 unsafe { *m.limit = limit };
-                let mut ctx =
-                    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+                let mut ctx = Context::new(
+                    CPU::default(),
+                    0,
+                    0,
+                    Memory::leak_new(1 << 20),
+                    runtime::CodeMap::EMPTY,
+                    runtime::CodeMap::EMPTY,
+                );
                 ctx.cpu.regs.esp = STACK;
                 ctx.cpu.fpu.st_top = top;
                 ctx.cpu.fpu.st.fill(9.0);
@@ -6399,7 +6763,14 @@ fn tc_inline_leaf() {
         native.is_some(),
         "FIST in the leaf also needs the x86 variant"
     );
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for text in std::iter::once(ll).chain(native.filter(|_| cfg!(target_arch = "x86_64"))) {
         let Some(m) = load(&text, &stubs(&BTreeSet::new()), "tc_inline_leaf", &[CODE]) else {
             return;
@@ -6469,7 +6840,14 @@ fn branchy_body(checks: i32) -> Asm {
 fn tc_inline_branchy_integer() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -6565,7 +6943,14 @@ fn tc_inline_branchy_limits() {
 fn tc_inline_byte_product() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -6653,7 +7038,14 @@ fn tc_inline_byte_product() {
 fn tc_inline_leaf_feeds_loop() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -6715,7 +7107,14 @@ fn tc_inline_leaf_feeds_loop() {
 fn tc_inline_leaf_pending_stores() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -6800,7 +7199,14 @@ fn tc_inline_nested_integer_loop() {
 fn check_nested_integer_loop(sites: usize, counted: bool) {
     const SCAN: u32 = CODE + SPAN;
     const NEXT: u32 = SCAN + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -6975,7 +7381,14 @@ fn check_mixed_control(load_first: bool) {
         (0x037f, 0, 0),
     ] {
         unsafe { *m.limit = limit };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         ctx.cpu.regs.esp = STACK;
         ctx.cpu.fpu.control = 0x027f;
         ctx.cpu.fpu.st_top = top;
@@ -7034,7 +7447,14 @@ fn tc_inline_round_leaf() {
     .into();
     let mut plan = llvm::Indirect::default();
     plan.depths = Some(&depths);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     // The setter loads raw x87 words. 0x133f is nearest, 0x173f is down.
     for cw in [0x133fi32, 0x173f, 0x1b3f, 0x1f3f] {
         let caller = lower_leaf(
@@ -7149,7 +7569,14 @@ fn tc_inline_loop_accumulator() {
 fn check_loop_accumulator(stack: bool, single: bool, windowed: bool) {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -7308,7 +7735,14 @@ fn tc_inline_x87_numeric_leaf() {
     let _serial = crate::tests_exec::serial();
     const LOG: u32 = CODE + SPAN;
     const EXP: u32 = LOG + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -7442,7 +7876,14 @@ fn tc_inline_leaf_resume_chain() {
     );
     // Three ordinary calls, plus cold copies of the two resume blocks.
     assert_eq!(ll.matches("ptr @tcir_max_depth monotonic").count(), 5);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (pc, bytes) in [(CODE, body), (FIRST, first), (LAST, last)] {
         ctx.memory.bytes[pc as usize..][..bytes.len()].copy_from_slice(&bytes);
     }
@@ -7495,7 +7936,14 @@ fn tc_inline_leaf_resume_chain() {
 fn tc_inline_leaf_join_flags() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let leaf = install_leaf(
         &mut ctx,
         LEAF,
@@ -7632,7 +8080,14 @@ fn tc_inline_leaf_late_flags() {
             (0, 0, F::ZF | F::PF),
         ] {
             unsafe { *m.limit = u32::MAX };
-            let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+            let mut ctx = Context::new(
+                CPU::default(),
+                0,
+                0,
+                Memory::leak_new(1 << 20),
+                runtime::CodeMap::EMPTY,
+                runtime::CodeMap::EMPTY,
+            );
             ctx.cpu.regs.esp = STACK;
             ctx.cpu.regs.ecx = a;
             ctx.cpu.regs.ebx = b;
@@ -7706,7 +8161,14 @@ fn tc_inline_wrapper_chain() {
     ) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let next = HELPER + 6;
     for (limit, redirect, target, result, expected_sp) in [
         (5, next, DONE, 111, STACK + 4),
@@ -7783,7 +8245,14 @@ fn tc_inline_wrapper_budget() {
         ) else {
             return;
         };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         for room in 0..=calls {
             unsafe { *m.limit = 3 + room };
             ctx.depth = 3;
@@ -7871,7 +8340,14 @@ fn tc_inline_leaf_vectors() {
     };
     for cw in [0x027f, 0x0c7f] {
         for (limit, redirect, target) in [(0, 0, LEAF), (4, DATA, DATA), (4, 0, DONE)] {
-            let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+            let mut ctx = Context::new(
+                CPU::default(),
+                0,
+                0,
+                Memory::leak_new(1 << 20),
+                runtime::CodeMap::EMPTY,
+                runtime::CodeMap::EMPTY,
+            );
             unsafe { *m.limit = limit };
             ctx.cpu.regs.esp = STACK;
             ctx.cpu.regs.eax = 1234;
@@ -7925,8 +8401,8 @@ fn tc_inline_loop_wrappers() {
         0,
         0,
         Memory::leak_new(1 << 20),
-        &[],
-        &[(CHILD, execute)],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&[(CHILD, execute)]),
     );
     let caller = install_leaf(
         &mut ctx,
@@ -8056,7 +8532,14 @@ fn check_guarded_entry(vector: bool) {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
     const CHILD: u32 = HELPER + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -8209,8 +8692,8 @@ fn tc_inline_guarded_tail() {
         0,
         0,
         Memory::leak_new(1 << 20),
-        &[],
-        &[(CHILD, child)],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&[(CHILD, child)]),
     );
     // Three normal returns, three tail jumps or three nested calls.
     // Both ways of reaching the child must see the helper's real depth.
@@ -8314,7 +8797,7 @@ fn tc_inline_guarded_call() {
             &resolve,
             &Default::default(),
         );
-        assert!(ordinary.contains("declare i64 @t_1200("));
+        assert!(ordinary.contains("declare dso_local i64 @t_1200("));
         assert!(ordinary.contains("call i32 @tcir_finish("));
         assert!(!ordinary.contains("@tcir_call_nested"));
     }
@@ -8357,7 +8840,14 @@ run:
     let Some(m) = load(&ll, &probe, "tc_inline_guarded_call", &[CODE]) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let max = runtime::max_depth();
     unsafe { *m.limit = max };
     // Redirecting to the *outer* continuation resumes its code, but the
@@ -8393,7 +8883,14 @@ fn tc_leaf_wrapper_rejects_non_return() {
     unsafe extern "C-unwind" fn wrong_kind(_: *mut u8, _: *mut u8, _: u32) -> u64 {
         ((ir::EXIT_JUMP as u64) << 32) | u64::from(DONE)
     }
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     runtime::tcir::call_leaf(&mut ctx, CODE, CODE, wrong_kind);
 }
 
@@ -8441,7 +8938,14 @@ fn tc_leaf_wrapper() {
     let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "tc_leaf_wrapper", &[CODE]) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     ctx.memory.write::<u32>(STACK, DONE);
     for entry in [CODE, CODE + 1] {
         for depth in [3, u32::MAX] {
@@ -8518,7 +9022,14 @@ fn tc_stack_add_window_inputs() {
     ) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for top in [8, 0] {
         ctx.cpu.regs.esp = STACK - 12;
         ctx.cpu.fpu.st_top = top;
@@ -8738,10 +9249,17 @@ pub(crate) fn check_linked_rest(
     let left = runtime::tcir::enter(ctx, entry, CODE, m.fns[0]);
     assert_eq!((ctx.depth, ctx.unwinding), (2, left != DONE));
     ctx.unwinding = false;
-    let pc = match left {
-        DONE => DONE,
-        pc => interp_until(ctx, pc, 500_000, Some(DONE)).unwrap(),
-    };
+    let mut pc = left;
+    let mut budget = 500_000usize;
+    while pc != DONE {
+        assert!(
+            budget > 0,
+            "left at {left:#x}: interpreter: no return to DONE"
+        );
+        let before = STEPS.get();
+        pc = interp_until(ctx, pc, budget, Some(DONE)).unwrap();
+        budget = budget.saturating_sub((STEPS.get() - before) as usize);
+    }
     let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87), 0xffff);
     assert!(bad.is_empty(), "left at {left:#x}: {bad:?}");
     left
@@ -8752,7 +9270,14 @@ fn tc_inline_repeated_child() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
     const CHILD: u32 = HELPER + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -8850,7 +9375,14 @@ fn tc_inline_retry_child() {
     const CHILD: u32 = WRAP + SPAN;
     const FIRST: u32 = CHILD + SPAN;
     const SECOND: u32 = FIRST + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -8965,7 +9497,14 @@ fn check_inline_thread_base(calls: bool) {
     const HELPER: u32 = CODE + SPAN;
     const FIRST: u32 = HELPER + SPAN;
     const SECOND: u32 = FIRST + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -9101,8 +9640,8 @@ fn tc_promoted_method() {
             0,
             0,
             Memory::leak_new(1 << 20),
-            &[],
-            &[(METHOD, method), (OTHER, method), (CHILD, method)],
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::made(&[(METHOD, method), (OTHER, method), (CHILD, method)]),
         );
         let caller = install_leaf(
             &mut ctx,
@@ -9247,8 +9786,8 @@ fn tc_callback_loop_entries() {
         0,
         0,
         Memory::leak_new(1 << 20),
-        &[],
-        &[(LEAF, method), (OTHER, method)],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&[(LEAF, method), (OTHER, method)]),
     );
     let caller = install_leaf(
         &mut ctx,
@@ -9378,8 +9917,8 @@ fn tc_callback_byte_flags() {
         0,
         0,
         Memory::leak_new(1 << 20),
-        &[],
-        &[(LEAF, method)],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&[(LEAF, method)]),
     );
     let caller = install_leaf(
         &mut ctx,
@@ -9473,8 +10012,8 @@ fn tc_static_callback_prediction() {
         0,
         0,
         Memory::leak_new(1 << 20),
-        &[],
-        &[(CALLBACK, method), (OTHER, method)],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&[(CALLBACK, method), (OTHER, method)]),
     );
     let regions = [
         install_leaf(
@@ -9574,8 +10113,8 @@ fn tc_private_callback_latch() {
         0,
         0,
         Memory::leak_new(1 << 20),
-        &[],
-        &[(FIRST, method), (SECOND, method), (OTHER, method)],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&[(FIRST, method), (SECOND, method), (OTHER, method)]),
     );
     let caller = |write| {
         b(move |a| {
@@ -9782,8 +10321,8 @@ fn check_installed_callback(conditional: bool) {
                 pc
             }
             2 => {
-                ctx.func_cache.fill((0, None));
-                ctx.funcs = &[(TARGET, rebound), (CHILD, child)];
+                ctx.clear_func_cache();
+                ctx.funcs = runtime::CodeMap::made(&[(TARGET, rebound), (CHILD, child)]);
                 pc
             }
             _ => pc,
@@ -9832,8 +10371,8 @@ fn check_installed_callback(conditional: bool) {
         0,
         0,
         Memory::leak_new(1 << 20),
-        &[],
-        &[(TARGET, slow), (CHILD, child), (COLLIDE, rebound)],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&[(TARGET, slow), (CHILD, child), (COLLIDE, rebound)]),
     );
     let mut regions = [
         install_leaf(&mut ctx, CODE, caller),
@@ -9905,7 +10444,7 @@ fn check_installed_callback(conditional: bool) {
     ] {
         init(&mut ctx, 0);
         ctx.funcs = funcs;
-        ctx.func_cache.fill((0, None));
+        ctx.clear_func_cache();
         if warm {
             ctx.lookup_func(TARGET).unwrap();
         }
@@ -9963,8 +10502,8 @@ fn tc_cached_leaf() {
         ctx.pop32()
     }
     fn rebind(ctx: &mut Context, _: u32) -> u32 {
-        ctx.func_cache.fill((0, None));
-        ctx.funcs = &[(LEAF, other)];
+        ctx.clear_func_cache();
+        ctx.funcs = runtime::CodeMap::made(&[(LEAF, other)]);
         ctx.pop32()
     }
     fn redirect(ctx: &mut Context, _: u32) -> u32 {
@@ -10076,14 +10615,14 @@ fn tc_cached_leaf() {
         0,
         0,
         Memory::leak_new(1 << 20),
-        &[],
-        &[
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&[
             (LEAF, leaf),
             (OTHER, other),
             (REBIND, rebind),
             (REDIRECT, redirect),
             (COLLIDE, other),
-        ],
+        ]),
     );
     ctx.memory.write::<u32>(STACK, DONE);
     WRAPPER.store(0, Relaxed);
@@ -10167,7 +10706,7 @@ fn tc_cached_leaf() {
     assert_eq!(ctx.cpu.regs.ecx, 11);
     assert!(present(&mut ctx, LEAF, other));
     ctx.funcs = original;
-    ctx.func_cache.fill((0, None));
+    ctx.clear_func_cache();
     ctx.lookup_func(LEAF).unwrap();
     assert!(present(&mut ctx, LEAF, leaf));
     assert_eq!(run(&mut ctx, &[LEAF, REBIND, LEAF]), DONE);
@@ -10180,8 +10719,8 @@ fn tc_cached_leaf() {
         0,
         0,
         Memory::leak_new(1 << 20),
-        &[],
-        &[(LEAF, other)],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&[(LEAF, other)]),
     );
     rebound.memory.write::<u32>(STACK, DONE);
     for _ in 0..2 {
@@ -10253,7 +10792,7 @@ fn tc_cached_leaf() {
             return;
         };
         ctx.funcs = original;
-        ctx.func_cache.fill((0, None));
+        ctx.clear_func_cache();
         for (slot, target) in [LEAF, OTHER, LEAF].into_iter().enumerate() {
             ctx.memory.write::<u32>(TABLE + 4 * slot as u32, target);
             ctx.lookup_func(target).unwrap();
@@ -10352,7 +10891,7 @@ fn tc_cached_leaf() {
             0,
             0,
             Memory::leak_new(1 << 20),
-            &[],
+            runtime::CodeMap::EMPTY,
             original,
         );
         ctx.memory.write::<u32>(STACK, DONE);
@@ -10490,7 +11029,7 @@ fn tc_cached_leaf() {
         return;
     };
     ctx.funcs = original;
-    ctx.func_cache.fill((0, None));
+    ctx.clear_func_cache();
     ctx.lookup_func(LEAF).unwrap();
     for (target, limit, ret, count) in [
         (LEAF, 32, DONE, 5),
@@ -10531,7 +11070,14 @@ fn tc_cached_leaf() {
 fn tc_linked_private_unwind() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -10598,7 +11144,14 @@ fn tc_linked_counted_spin() {
 fn check_linked_registers(counter: bool) {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let mut caller = install_leaf(
         &mut ctx,
         CODE,
@@ -10725,7 +11278,14 @@ fn check_linked_registers(counter: bool) {
 fn tc_linked_stack_arguments() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -10792,7 +11352,14 @@ fn tc_loop_fixed_primary() {
     let _serial = crate::tests_exec::serial();
     const TARGET: u32 = CODE + SPAN;
     const NEXT: u32 = TARGET + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -10895,7 +11462,14 @@ fn tc_loop_fixed_primary() {
 fn tc_numeric_register_call() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for uses_eax in [true, false] {
         let caller = install_leaf(
             &mut ctx,
@@ -11044,7 +11618,14 @@ fn tc_linked_primary() {
         (3, ir::EXIT_RET, 0x8000_abcd),
         (3, ir::EXIT_UNWIND, 0x8000_abcd),
     ] {
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         ctx.cpu.regs.esp = STACK;
         ctx.cpu.regs.edx = kind;
         ctx.cpu.regs.ebx = redirect;
@@ -11177,7 +11758,14 @@ fn tc_linked_return_flags() {
         return;
     };
     for (idx, pc) in [(0, CODE + 5), (0, DONE), (1, CODE + 5), (1, u32::MAX)] {
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         ctx.cpu.regs.esp = STACK;
         ctx.memory.write::<u32>(STACK, pc);
         let entry = regions[idx].pc;
@@ -11196,7 +11784,14 @@ fn tc_inline_dominant_leaf() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
     const CALLS: usize = 32;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -11363,7 +11958,14 @@ fn tc_inline_dispatcher_leaf() {
     ) else {
         return;
     };
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for limit in [0, 5] {
         unsafe { *m.limit = limit };
         ctx.depth = 2;
@@ -11442,7 +12044,14 @@ fn tc_x87_shared_arithmetic_return() {
         ) else {
             return;
         };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         for (j, byte) in bytes.into_iter().enumerate() {
             ctx.memory.write::<u8>(TARGET + j as u32, byte);
         }
@@ -11477,7 +12086,14 @@ fn tc_guarded_conditional_return_flags() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
     const CHILD: u32 = HELPER + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -11616,8 +12232,14 @@ fn tc_merged_return_flags() {
         };
         for side in [0u32, 1] {
             for (idx, pc) in [(0, CODE + 5), (0, DONE), (1, CODE + 5), (1, u32::MAX)] {
-                let mut ctx =
-                    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+                let mut ctx = Context::new(
+                    CPU::default(),
+                    0,
+                    0,
+                    Memory::leak_new(1 << 20),
+                    runtime::CodeMap::EMPTY,
+                    runtime::CodeMap::EMPTY,
+                );
                 ctx.cpu.regs.esp = STACK;
                 ctx.cpu.regs.ebx = side;
                 ctx.cpu.regs.eax = 0;
@@ -11762,7 +12384,14 @@ fn tc_inline_x87_loop_call() {
 fn check_x87_conversion_loop(setup: bool) {
     const HELPER: u32 = CODE + SPAN;
     const REDIRECT: u32 = DATA + 96;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -11831,7 +12460,14 @@ fn check_x87_conversion_loop(setup: bool) {
 fn tc_inline_loop_result_copy() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let helper = |dwords: u32| {
         b(move |a| {
             let mut done = a.create_label();
@@ -11928,7 +12564,14 @@ fn check_returned_x87(spin: bool) {
     const HELPER: u32 = CODE + SPAN;
     const PRODUCER: u32 = HELPER + SPAN;
     const REDIRECT: u32 = DATA + 96;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let body = b(move |a| {
         a.fld1()?;
         a.fstp(qword_ptr(DATA + 48))?;
@@ -12092,7 +12735,14 @@ fn check_x87_leaf_top(arithmetic: bool) {
         a.fstp(qword_ptr(DATA + 24))?;
         a.ret()
     });
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (pc, body) in [(CODE, &caller), (HELPER, &helper)] {
         for (k, byte) in assemble(body, pc, "tc_x87_leaf_top")
             .into_iter()
@@ -12243,7 +12893,14 @@ fn check_inline_stack_arguments(retry: bool, check_result: bool) {
         a.set_label(&mut done)?;
         a.ret()
     });
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (pc, body) in [(CODE, &caller), (WRAP, &wrapper), (INNER, &inner)] {
         for (i, byte) in assemble(body, pc, "tc_inline_stack_arguments")
             .into_iter()
@@ -12378,7 +13035,14 @@ fn tc_inline_callback_wrapper() {
         a.mov(dword_ptr(DATA + 8), eax)?;
         a.ret()
     });
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (pc, body) in [
         (CODE, &caller),
         (WRAP, &wrapper),
@@ -12483,7 +13147,14 @@ fn tc_x87_memory_divisor() {
 fn check_x87_divisor(memory: bool, setup: bool) {
     use crate::tests_tcexec::{DivMode, with_div_mode};
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let body = b(move |a| {
         let mut again = a.create_label();
         a.std()?;
@@ -12607,7 +13278,14 @@ fn check_x87_divisor(memory: bool, setup: bool) {
 fn tc_x87_chop_products() {
     let _serial = crate::tests_exec::serial();
     const CALLEE: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     install_leaf(
         &mut ctx,
         CALLEE,
@@ -12744,7 +13422,14 @@ fn tc_x87_chop_products() {
 #[test]
 fn tc_x87_chop_quotient() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let r = install_leaf(
         &mut ctx,
         CODE,
@@ -12850,7 +13535,14 @@ fn tc_x87_chop_aligned_call() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
     const CONTROL: u32 = HELPER + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -12952,7 +13644,14 @@ fn tc_x87_chop_aligned_call() {
 fn tc_x87_chop_transform() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = |use_result| {
         b(move |a| {
             let mut next = a.create_label();
@@ -13036,7 +13735,14 @@ fn tc_x87_chop_transform() {
 #[test]
 fn tc_x87_fraction_leaf() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let r = install_leaf(
         &mut ctx,
         CODE,
@@ -13182,7 +13888,14 @@ fn nearest_integer_helper(residual: i32, integer: i32) -> Asm {
 fn tc_nearest_integer_helper() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -13344,7 +14057,14 @@ fn tc_x87_aligned_leaf_frame() {
         a.pop(ebp)?;
         a.ret()
     });
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (pc, body) in [(CODE, &caller), (HELPER, &helper)] {
         for (k, byte) in assemble(body, pc, "tc_x87_aligned_leaf_frame")
             .into_iter()
@@ -13420,7 +14140,14 @@ fn tc_recursive_shared_exit() {
 
 fn check_recursive_exit(live: bool) {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let body = b(move |a| {
         let mut entry = a.create_label();
         let mut head = a.create_label();
@@ -13593,7 +14320,14 @@ fn tc_recursive_compare_merges() {
         let Some(ordinary) = load(&emit(&r), &glue, "tc_real_compare_frames", &[CODE]) else {
             return;
         };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         ctx.memory.bytes[CODE as usize..CODE as usize + code.len()].copy_from_slice(&code);
         for n in 0..=5 {
             let setup = |ctx: &mut Context| {
@@ -13674,7 +14408,14 @@ fn tc_recursive_single_resume_flags() {
         let Some(ordinary) = load(&emit(&r), &glue, "tc_single_real_frames", &[CODE]) else {
             return;
         };
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         ctx.memory.bytes[CODE as usize..CODE as usize + code.len()].copy_from_slice(&code);
         for n in [0, 1, 4] {
             for input in [0, 0x7fff_ffff, u32::MAX] {
@@ -13805,8 +14546,8 @@ fn tc_recursive_guarded_helpers() {
             0,
             0,
             Memory::leak_new(1 << 20),
-            &[],
-            &[(CHILD, child)],
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::made(&[(CHILD, child)]),
         );
         for (mode, target) in [
             (0, 0),
@@ -13928,8 +14669,8 @@ fn tc_direct_jump_stub() {
         0,
         0,
         Memory::leak_new(1 << 20),
-        &[],
-        &[(DEST, target)],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(&[(DEST, target)]),
     );
     for (limit, redirect, result, expected_sp) in [
         (2, 0, STUB, STACK - 4),
@@ -13961,7 +14702,14 @@ fn tc_saved_register_loads() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
     const CHILD: u32 = HELPER + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = install_leaf(
         &mut ctx,
         CODE,
@@ -14043,7 +14791,14 @@ fn tc_saved_register_loads() {
 fn tc_x87_chop_balanced_self() {
     let _serial = crate::tests_exec::serial();
     const HELPER: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     install_leaf(
         &mut ctx,
         HELPER,
@@ -14137,7 +14892,14 @@ fn tc_x87_chop_balanced_self() {
 #[test]
 fn tc_x87_balanced_self_calls() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let emit = |r: &ir::Region| {
         let links = llvm::Indirect::new(std::slice::from_ref(r), &[], |_| true);
         llvm::module_tc_linked(
@@ -14535,7 +15297,14 @@ fn tc_x87_saved_rounding_word() {
 fn tc_call_fallthrough_flags() {
     let _serial = crate::tests_exec::serial();
     const LEAF: u32 = CODE + SPAN;
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let leaf = install_leaf(
         &mut ctx,
         LEAF,

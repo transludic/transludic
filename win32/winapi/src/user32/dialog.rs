@@ -727,7 +727,7 @@ pub(crate) fn def_dlg_proc_addr(ctx: &Context, wide: bool) -> u32 {
     };
     // (One scan of the block table per kind and table: ucdiff swaps ctx.blocks.)
     static CACHE: std::sync::Mutex<[(usize, u32); 2]> = std::sync::Mutex::new([(0, 0); 2]);
-    let table = ctx.blocks.as_ptr() as usize;
+    let table = ctx.blocks.id();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let [a, w] = &mut *cache;
     let slot = if wide { w } else { a };
@@ -735,8 +735,8 @@ pub(crate) fn def_dlg_proc_addr(ctx: &Context, wide: bool) -> u32 {
         let addr = ctx
             .blocks
             .iter()
-            .find(|&&(a, g)| !crate::reserved::is_reserved(a) && std::ptr::fn_addr_eq(g, f))
-            .map_or(reserved, |&(a, _)| a);
+            .find(|&(a, g)| !crate::reserved::is_reserved(a) && std::ptr::fn_addr_eq(g, f))
+            .map_or(reserved, |(a, _)| a);
         *slot = (table, addr);
     }
     slot.1

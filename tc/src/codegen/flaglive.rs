@@ -25,6 +25,10 @@ pub const FLAGS: [(u32, &str); 5] = [
     (RflagsBits::OF, "of"),
 ];
 const ALL: u32 = RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+/// Arithmetic flags including AF: tracked in `FlagLive` so entry/exit liveness covers
+/// AF-reading instructions (`aaa`, `aas`, `daa`, `das`, `lahf`, `pushf`, `pushfd`) even when
+/// CF is killed by an intervening `clc`/`stc`/`bt`. `kill_dead` still emits only `FLAGS`.
+const ALL_AF: u32 = ALL | RflagsBits::AF;
 
 struct FlagLive<'m> {
     mode: &'m CallFlags,
@@ -87,7 +91,7 @@ impl Analysis for FlagLive<'_> {
             || ends_unknown(cfg, b)
             || (ends_return(cfg, b) && self.ret_reads(cfg.f.entry))
         {
-            *s = ALL;
+            *s = ALL_AF;
         }
         for i in cfg.code(b).iter().rev() {
             let x = &i.iced;
@@ -101,21 +105,28 @@ impl Analysis for FlagLive<'_> {
                         None => self.consumed_indirect = true,
                     }
                 }
-                *s = if self.call_reads(x) { ALL } else { 0 };
+                *s = if self.call_reads(x) { ALL_AF } else { 0 };
                 continue;
             }
             // A DOS software interrupt (flat DOS programs) may read or keep any flag; so may an
             // instruction the program rewrites (smc.rs): a variant or the interpreter runs there.
             if x.mnemonic() == Mnemonic::Int || super::smc::in_site(x.ip32()) {
-                *s = ALL;
+                *s = ALL_AF;
                 continue;
             }
             let kills = if may_keep_flags(x) {
                 0
+            } else if matches!(
+                x.mnemonic(),
+                Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+            ) {
+                // Runtime and JIT bit-test instructions preserve AF.
+                x.rflags_modified() & !RflagsBits::AF
             } else {
                 x.rflags_modified()
             };
-            *s = (*s & !kills) | (x.rflags_read() & ALL);
+            let reads = x.rflags_read() & ALL_AF;
+            *s = (*s & !kills) | reads;
         }
         Ok(())
     }
@@ -204,4 +215,132 @@ pub fn kill_dead(live_in: &HashMap<u32, u32>, t: u32) -> String {
         .filter(|(bit, _)| live & bit == 0)
         .map(|(_, name)| format!("flags.{name} = false; "))
         .collect()
+}
+
+/// Whether `x` reads AF (`aaa`, `aas`, `daa`, `das`, `lahf`, `pushf`, `pushfd`; D2).
+pub(super) fn reads_af(x: &iced_x86::Instruction) -> bool {
+    matches!(
+        x.mnemonic(),
+        Mnemonic::Aaa
+            | Mnemonic::Aas
+            | Mnemonic::Daa
+            | Mnemonic::Das
+            | Mnemonic::Lahf
+            | Mnemonic::Pushf
+            | Mnemonic::Pushfd
+    )
+}
+
+/// Whether `x` unconditionally overwrites AF (matching `front.rs::kills_af`).
+pub(super) fn kills_af(x: &iced_x86::Instruction) -> bool {
+    use Mnemonic::*;
+    if x.has_rep_prefix() || x.has_repne_prefix() || may_keep_flags(x) {
+        return false;
+    }
+    matches!(
+        x.mnemonic(),
+        Add | Adc
+            | Sub
+            | Sbb
+            | Inc
+            | Dec
+            | Neg
+            | Cmp
+            | And
+            | Or
+            | Xor
+            | Test
+            | Sahf
+            | Popf
+            | Popfd
+            | Iretd
+            | Ucomiss
+            | Ucomisd
+            | Comiss
+            | Comisd
+            | Fcomi
+            | Fcomip
+            | Fucomi
+            | Fucomip
+            | Aaa
+            | Aas
+            | Daa
+            | Das
+            | Aam
+            | Aad
+    )
+}
+
+struct AfLive<'m> {
+    entry: &'m std::collections::HashSet<u32>,
+    ret: &'m std::collections::HashSet<u32>,
+    unknown_reads: bool,
+    consumed: std::collections::HashSet<u32>,
+    consumed_indirect: bool,
+}
+
+impl Analysis for AfLive<'_> {
+    type State = bool;
+    type Err = ();
+    fn transfer(&mut self, cfg: &Cfg, b: u32, s: &mut bool) -> Result<(), ()> {
+        if cfg
+            .succs(b)
+            .iter()
+            .any(|t| !cfg.f.blocks.contains(t) && self.entry.contains(t))
+            || (ends_unknown(cfg, b) && (self.unknown_reads || self.ret.contains(&cfg.f.entry)))
+            || (ends_return(cfg, b) && self.ret.contains(&cfg.f.entry))
+        {
+            *s = true;
+        }
+        for i in cfg.code(b).iter().rev() {
+            let x = &i.iced;
+            if x.mnemonic() == Mnemonic::Call {
+                if *s {
+                    match super::func::near_target(x) {
+                        Some(t) => {
+                            self.consumed.insert(t);
+                        }
+                        None => self.consumed_indirect = true,
+                    }
+                }
+                *s = super::func::near_target(x).is_some_and(|t| self.entry.contains(&t));
+                continue;
+            }
+            if x.mnemonic() == Mnemonic::Int || super::smc::in_site(x.ip32()) {
+                *s = true;
+                continue;
+            }
+            if reads_af(x) {
+                *s = true;
+            } else if kills_af(x) {
+                *s = false;
+            }
+        }
+        Ok(())
+    }
+    fn join(&mut self, into: &mut bool, s: &bool) -> Result<bool, ()> {
+        let old = *into;
+        *into |= *s;
+        Ok(*into != old)
+    }
+}
+
+/// 1-bit AF-only backward liveness over `cfg`, returning per-block entry AF liveness, direct
+/// call targets whose callers read AF after the call, and whether AF is live after an indirect
+/// call. Keeps D2's zero-overhead invariant by isolating AF from CF/ZF-only cross-call traffic.
+pub fn af_live_in_calls(
+    cfg: &Cfg,
+    entry: &std::collections::HashSet<u32>,
+    ret: &std::collections::HashSet<u32>,
+    unknown_reads: bool,
+) -> (HashMap<u32, bool>, std::collections::HashSet<u32>, bool) {
+    let mut a = AfLive {
+        entry,
+        ret,
+        unknown_reads,
+        consumed: Default::default(),
+        consumed_indirect: false,
+    };
+    let live = backward(cfg, &mut a).unwrap_or_default();
+    (live, a.consumed, a.consumed_indirect)
 }

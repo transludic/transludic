@@ -49,8 +49,8 @@ fn context() -> Context {
         0,
         0,
         Memory::leak_new(0x1_0000),
-        &BLOCKS,
-        &FUNCS,
+        runtime::CodeMap::made(&BLOCKS),
+        runtime::CodeMap::made(&FUNCS),
     )
 }
 
@@ -66,8 +66,8 @@ fn quiet_context() -> Context {
         0,
         0,
         Memory::leak_new(0x1_0000),
-        &BLOCKS,
-        &NONE,
+        runtime::CodeMap::made(&BLOCKS),
+        runtime::CodeMap::made(&NONE),
     );
     ctx.cont_pc = INNER;
     ctx

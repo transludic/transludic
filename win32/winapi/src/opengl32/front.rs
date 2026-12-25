@@ -846,10 +846,14 @@ pub fn swap_buffers(ctx: &mut Context) {
     crate::idle::progress(crate::idle::Progress::Frame);
     stats(None);
     fps_log();
-    with(|g| {
+    let has_gl = with(|g| {
         g.flush();
         g.r.swap();
+        true
     });
+    if has_gl || crate::opengl32_core::active() {
+        crate::pace::before_present(ctx);
+    }
     crate::opengl32_core::before_present(ctx);
     present(ctx);
     crate::opengl32_core::after_present();

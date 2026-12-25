@@ -1338,10 +1338,11 @@ fn tc_dos_far_call() {
     };
     let caller = |chain: bool| {
         move |a: &mut CodeAssembler| {
+            let ptr = if chain { 0x188 } else { 0x180 };
             if chain {
                 a.pushfd()?;
             }
-            a.call(fword_ptr(esi + 0x180))?;
+            a.call(fword_ptr(esi + ptr))?;
             a.mov(ebx, esp)?;
             a.ret()
         }
@@ -1352,20 +1353,19 @@ fn tc_dos_far_call() {
         let c = callee(if chain { |a| a.iretd() } else { |a| a.retf() });
         cases.push((n, body, vec![c]));
     }
-    // The callee is the span after the case's own (check_hooked's layout).
-    let at = std::cell::Cell::new(0u32);
+    // Each callee is the span after its case's own (check_form's layout). Write both far
+    // pointers every run so check_both's second pass doesn't depend on a stateful counter.
     run(
         "tc_dos_far_call",
         false,
         cases,
-        |k, ctx| {
-            if k == 0 {
-                at.set(at.get() + 1);
+        |_, ctx| {
+            for (k, off) in [(0u32, 0x180u32), (1, 0x188)] {
+                let to =
+                    crate::tests_tcexec_fns::CODE + crate::tests_tcexec_fns::SPAN * (2 * k + 1);
+                ctx.memory.write::<u32>(DATA + off, to);
+                ctx.memory.write::<u16>(DATA + off + 4, 0x1b);
             }
-            let to = crate::tests_tcexec_fns::CODE
-                + crate::tests_tcexec_fns::SPAN * (2 * (at.get() - 1) + 1);
-            ctx.memory.write::<u32>(DATA + 0x180, to);
-            ctx.memory.write::<u16>(DATA + 0x184, 0x1b);
         },
         &|_, _, _, e| {
             let mut bad = Vec::new();

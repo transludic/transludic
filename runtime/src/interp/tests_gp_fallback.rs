@@ -12,7 +12,14 @@ fn decode(ip: u32, bytes: &[u8]) -> Instruction {
 }
 
 fn ctx() -> Context {
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(0x10000), &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x10000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    )
 }
 
 #[test]

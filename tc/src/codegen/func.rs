@@ -1793,10 +1793,11 @@ pub fn flag_modes(
         .filter_map(|t| part.owner.get(t))
         .map(|&o| part.split.get(&o).copied().unwrap_or(o))
         .collect();
-    // Direct calls into the middle of a function (not to an entry): the callee is the block
-    // there, whose flags in are what the call hands; its function returns for it.
+    // Direct calls and out-of-function jumps into the middle of a function (not to an entry):
+    // the callee/target is the block there, whose flags in are what the edge hands; its function
+    // returns for it.
     let entries: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
-    let inner_calls: HashSet<u32> = part
+    let mut inner_calls: HashSet<u32> = part
         .funcs
         .iter()
         .flat_map(|f| f.blocks.iter())
@@ -1806,6 +1807,13 @@ pub fn flag_modes(
         .filter_map(|i| near_target(&i.iced))
         .filter(|t| !entries.contains(t))
         .collect();
+    for (targets, _) in exits.values() {
+        for &t in targets {
+            if !entries.contains(&t) && part.owner.contains_key(&t) {
+                inner_calls.insert(t);
+            }
+        }
+    }
     let mut readers = HashSet::new();
     let mut returners: HashSet<u32> = HashSet::new();
     loop {
@@ -1869,6 +1877,119 @@ pub fn flag_modes(
                 returners.len()
             );
             return mode;
+        }
+        readers = next;
+        returners = consumed;
+    }
+}
+
+/// Inter-procedural AF-only fixpoint (companion to `flag_modes`): returns `(af_entry, af_ret)`,
+/// where `af_entry` are functions/chunks/blocks that can reach an AF reader before AF is killed
+/// and `af_ret` are functions/chunks whose callers can read AF after calling them.
+pub fn af_modes(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    taken: &std::collections::HashSet<u32>,
+) -> (
+    std::collections::HashSet<u32>,
+    std::collections::HashSet<u32>,
+) {
+    use std::collections::HashSet;
+    let exits: HashMap<u32, (Vec<u32>, bool)> = part
+        .funcs
+        .iter()
+        .map(|f| {
+            let cfg = Cfg::new(f, blocks, &part.jump_targets);
+            (f.entry, super::flaglive::exits(&cfg))
+        })
+        .collect();
+    let taken_funcs: HashSet<u32> = taken
+        .iter()
+        .filter_map(|t| part.owner.get(t))
+        .map(|&o| part.split.get(&o).copied().unwrap_or(o))
+        .collect();
+    let entries: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
+    let mut inner_calls: HashSet<u32> = part
+        .funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .filter_map(|b| blocks.get(b).and_then(instrs))
+        .flatten()
+        .filter(|i| i.iced.mnemonic() == iced_x86::Mnemonic::Call)
+        .filter_map(|i| near_target(&i.iced))
+        .filter(|t| !entries.contains(t))
+        .collect();
+    for (targets, _) in exits.values() {
+        for &t in targets {
+            if !entries.contains(&t) && part.owner.contains_key(&t) {
+                inner_calls.insert(t);
+            }
+        }
+    }
+    let mut readers = HashSet::new();
+    let mut returners: HashSet<u32> = HashSet::new();
+    loop {
+        let mut next = HashSet::new();
+        let mut consumed = HashSet::new();
+        let mut indirect = false;
+        // For split chunks with an unresolved indirect jump, conservatively seed AF if any
+        // sibling chunk in the same whole function already has AF live at entry.
+        let mut split_af: HashSet<u32> = HashSet::new();
+        for (&chunk, &whole) in &part.split {
+            if readers.contains(&chunk) {
+                split_af.insert(whole);
+            }
+        }
+        for f in &part.funcs {
+            let cfg = Cfg::new(f, blocks, &part.jump_targets);
+            let unknown_reads = part
+                .split
+                .get(&f.entry)
+                .is_some_and(|w| split_af.contains(w));
+            let (live, c, ind) =
+                super::flaglive::af_live_in_calls(&cfg, &readers, &returners, unknown_reads);
+            if live.get(&f.entry).copied().unwrap_or(false) {
+                next.insert(f.entry);
+            }
+            for &t in f.blocks.iter().filter(|t| inner_calls.contains(t)) {
+                if live.get(&t).copied().unwrap_or(false) {
+                    next.insert(t);
+                }
+            }
+            consumed.extend(c.into_iter().map(|t| match entries.contains(&t) {
+                true => t,
+                false => part.owner.get(&t).copied().unwrap_or(t),
+            }));
+            indirect |= ind;
+        }
+        let mut work: Vec<u32> = consumed.iter().copied().collect();
+        let mut taken_added = false;
+        loop {
+            if indirect && !taken_added {
+                taken_added = true;
+                work.extend(taken_funcs.iter().copied().filter(|&f| consumed.insert(f)));
+            }
+            let Some(f) = work.pop() else {
+                break;
+            };
+            let chunks = part
+                .split
+                .iter()
+                .filter(|&(_, &parent)| parent == f)
+                .map(|(&c, _)| c);
+            let (targets, unknown) = exits.get(&f).cloned().unwrap_or_default();
+            indirect |= unknown;
+            let owners = targets
+                .into_iter()
+                .map(|t| part.owner.get(&t).copied().unwrap_or(t));
+            for g in chunks.chain(owners).collect::<Vec<_>>() {
+                if consumed.insert(g) {
+                    work.push(g);
+                }
+            }
+        }
+        if next == readers && consumed == returners {
+            return (readers, returners);
         }
         readers = next;
         returners = consumed;
@@ -2230,8 +2351,9 @@ impl<'a> CodeGen<'a> {
             Some(&o) if group(f.entry).is_some() && group(f.entry) == group(o) => {
                 format!("{spill} ctx.cpu.flags = flags.to_flags(); return {t:#x};")
             }
-            // Hot code never names cold code (TC_KEEP_FUNCS): dispatch takes it.
-            Some(&o) if self.cold_target(o) => {
+            // Hot code never names cold code (TC_KEEP_FUNCS), nor x86-64 IR functions (which
+            // have no per-function `f_X` wrapper): dispatch takes them.
+            Some(&o) if self.cold_target(o) || self.ir_lowered.contains(&o) => {
                 format!("{spill} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({t:#x});")
             }
             Some(&o) => format!(
@@ -2433,8 +2555,9 @@ impl<'a> CodeGen<'a> {
             return None;
         };
         let o = *part.owner.get(&c)?;
-        // A profile can name a block that isn't an entry (kept.rs): dispatch's then.
-        if self.cold_target(o) || !self.is_entry(c) {
+        // A profile can name a block that isn't an entry (kept.rs), or an x86-64 IR function
+        // without a per-function `f_X` wrapper: dispatch's then.
+        if self.cold_target(o) || !self.is_entry(c) || self.ir_lowered.contains(&o) {
             return None;
         }
         let w = if part.split.contains_key(&o) || c != o {
@@ -2827,7 +2950,7 @@ impl<'a> CodeGen<'a> {
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
-                        Some(&o) if self.cold_target(o) => {
+                        Some(&o) if self.cold_target(o) || self.ir_lowered.contains(&o) => {
                             (format!("ctx.dispatch({t:#x})"), 0xff, false)
                         }
                         Some(&o) => {

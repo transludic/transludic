@@ -42,7 +42,14 @@ struct Prog<'a> {
 fn context(p: &Prog) -> Context {
     set_enabled(true);
     add_code_range(CODE, CODE + 0x800, true);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (k, f) in &p.code {
         put(&mut ctx, at(*k), *f);
     }

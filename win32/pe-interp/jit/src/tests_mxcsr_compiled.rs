@@ -31,7 +31,14 @@ fn run_interp(ctx: &mut Context, pc: u32) {
 #[test]
 fn compiled_ldmxcsr_and_stmxcsr_share_cpu_mxcsr_with_interpreter() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     add_code_range(CODE, CODE + 0x1000, true);
 
     let defs: &[(u32, &str, fn(&mut CodeAssembler) -> Result<(), IcedError>)] = &[

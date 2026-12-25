@@ -528,8 +528,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
         lock.objects.add(kernel32::first_thread_object(1)).to_raw(),
         1,
         memory,
-        // The single exe's blocks with the reserved builtins (reserved.rs), as program::run's.
-        Box::leak(reserved::with_reserved(exe.blocks.to_vec()).into_boxed_slice()),
+        // With the reserved builtins (reserved.rs), as program::run's.
+        runtime::CodeMap::join([exe.blocks, reserved::BLOCKS]),
         exe.funcs,
     );
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());
@@ -730,7 +730,14 @@ pub mod test_util {
         crate::trace::init("");
         let mut mem = Memory::leak_new(size);
         mem.null_page = false;
-        let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            1,
+            mem,
+            runtime::CodeMap::made(&BLOCKS),
+            runtime::CodeMap::EMPTY,
+        );
         ctx.cpu.regs.esp = STACK;
         ctx
     }

@@ -23,7 +23,14 @@ fn read_low_and_write_low_skip_fold_and_esp_wraps() {
     assert_eq!(mem.read_low::<u32>(0x2000_1000), 0x5566_7788);
 
     // Wrapping ESP across 0 / 0xffff_fffc still works cleanly.
-    let mut ctx = Context::new(CPU::default(), 0, 0, mem, &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        mem,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     ctx.cpu.regs.esp = 0;
     ctx.push32(0xdead_beef);
     assert_eq!(ctx.cpu.regs.esp, 0xffff_fffc);

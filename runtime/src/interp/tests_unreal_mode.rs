@@ -16,7 +16,14 @@ impl RealHost for NoHost {
 fn unreal_mode_32bit_offsets_above_64kb_are_not_truncated() {
     let mut mem = Memory::leak_new(2 << 20);
     mem.null_page = false;
-    let mut ctx = Context::new(CPU::default(), 0, 0, mem, &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        mem,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
 
     // 1 MB linear address with DS = 0; put distinct sentinels at offset 0 so any 16-bit
     // truncation is caught immediately.
