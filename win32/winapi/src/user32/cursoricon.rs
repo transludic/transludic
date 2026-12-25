@@ -14,7 +14,7 @@ use runtime::Context;
 use crate::HANDLE;
 use crate::gdi32::{
     self, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    HBITMAP, HDC, SelectObject, StretchBlt,
+    HDC, SelectObject, StretchBlt,
 };
 
 const SRCCOPY: u32 = 0x00cc_0020;
@@ -86,19 +86,92 @@ fn bitmap_size(h: u32) -> Option<(u32, u32, u8)> {
     }
 }
 
+/// Decodes bitmap `src` into a new 32-bpp display-compatible DDB when SelectObject refuses
+/// `src` (non-1bpp/non-32bpp DDB or already selected), matching Wine's GetDIBits fallback in
+/// stretch_blt_icon without requiring temporary guest buffers.
+fn decode_bitmap_to_32bpp(ctx: &mut Context, src: u32) -> HANDLE {
+    let bmp = match gdi32::lock().objects.get(HANDLE::from_raw(src)) {
+        Some(gdi32::Object::Bitmap(b)) => b.clone(),
+        _ => return HANDLE::null(),
+    };
+    let (w, h) = (bmp.width, bmp.height);
+    if w == 0 || h == 0 {
+        return HANDLE::null();
+    }
+    let tmp = gdi32::new_bitmap(ctx, w, h);
+    if tmp.is_null() {
+        return HANDLE::null();
+    }
+    if bmp.pixels == 0 {
+        return tmp;
+    }
+    let (dst_pixels, dst_stride) = match gdi32::lock().objects.get(tmp) {
+        Some(gdi32::Object::Bitmap(b)) => (b.pixels, b.stride()),
+        _ => {
+            DeleteObject(ctx, tmp);
+            return HANDLE::null();
+        }
+    };
+    let Some(src_bytes) =
+        crate::guest::bytes(&ctx.memory, bmp.pixels, bmp.pixels_len()).map(<[u8]>::to_vec)
+    else {
+        DeleteObject(ctx, tmp);
+        return HANDLE::null();
+    };
+    let Ok(w_usize) = usize::try_from(w) else {
+        DeleteObject(ctx, tmp);
+        return HANDLE::null();
+    };
+    let Some(row_bytes) = w_usize.checked_mul(4) else {
+        DeleteObject(ctx, tmp);
+        return HANDLE::null();
+    };
+    let mut rgba = vec![0u8; row_bytes];
+    let mut bgrx = vec![0u8; row_bytes];
+    for y in 0..h {
+        let stored_y = if bmp.is_bottom_up {
+            h.saturating_sub(1).saturating_sub(y)
+        } else {
+            y
+        };
+        bmp.read_pixels(&src_bytes, stored_y, 0, w, &mut rgba);
+        for (s, d) in rgba.chunks_exact(4).zip(bgrx.chunks_exact_mut(4)) {
+            if let ([r, g, b, _], [db, dg, dr, dx]) = (s, d) {
+                *db = *b;
+                *dg = *g;
+                *dr = *r;
+                *dx = 0;
+            }
+        }
+        let dst_at = u64::from(dst_pixels)
+            .saturating_add(u64::from(y).saturating_mul(u64::from(dst_stride)));
+        if let Ok(at) = u32::try_from(dst_at) {
+            crate::guest::write_bytes(&mut ctx.memory, at, &bgrx);
+        }
+    }
+    tmp
+}
+
 /// Bitmap `src` (width x height) stretched into `hdc_dst`'s (0, 0, w, h).
 // Wine: dlls/user32/cursoricon.c stretch_blt_icon
 fn stretch_blt_icon(ctx: &mut Context, hdc_dst: HDC, w: i32, h: i32, src: u32, sw: i32, sh: i32) {
     let hdc = CreateCompatibleDC(ctx, HDC::null());
-    if SelectObject(ctx, hdc, HANDLE::from_raw(src)).is_null() {
-        // Wine copies such a bitmap (one selected into another DC) through GetDIBits and
-        // StretchDIBits instead.
-        crate::faked::faked!(
-            "user32",
-            "CreateIconIndirect: a bitmap that can't be selected isn't copied into the icon (Wine: GetDIBits + StretchDIBits)"
-        );
-    } else {
+    let prev = SelectObject(ctx, hdc, HANDLE::from_raw(src));
+    if !prev.is_null() {
         StretchBlt(ctx, hdc_dst, 0, 0, w, h, hdc, 0, 0, sw, sh, SRCCOPY);
+        SelectObject(ctx, hdc, prev);
+    } else {
+        // Wine: dlls/user32/cursoricon.c stretch_blt_icon falls back to GetDIBits + StretchDIBits
+        // when SelectObject refuses the source (non-display-depth DDB or already selected).
+        let tmp = decode_bitmap_to_32bpp(ctx, src);
+        if !tmp.is_null() {
+            let prev = SelectObject(ctx, hdc, tmp);
+            if !prev.is_null() {
+                StretchBlt(ctx, hdc_dst, 0, 0, w, h, hdc, 0, 0, sw, sh, SRCCOPY);
+                SelectObject(ctx, hdc, prev);
+            }
+            DeleteObject(ctx, tmp);
+        }
     }
     DeleteDC(ctx, hdc);
 }
@@ -191,16 +264,30 @@ fn copy_bitmap(ctx: &mut Context, bitmap: u32) -> u32 {
     let (w, h) = (w as i32, h as i32);
     let src = CreateCompatibleDC(ctx, HDC::null());
     let dst = CreateCompatibleDC(ctx, HDC::null());
-    SelectObject(ctx, src, HANDLE::from_raw(bitmap));
+    let prev_src = SelectObject(ctx, src, HANDLE::from_raw(bitmap));
+    if prev_src.is_null() {
+        DeleteDC(ctx, dst);
+        DeleteDC(ctx, src);
+        return decode_bitmap_to_32bpp(ctx, bitmap).to_raw();
+    }
     let copy = if bpp == 1 {
         CreateBitmap(ctx, w, h, 1, 1, 0)
     } else {
         CreateCompatibleBitmap(ctx, src, w, h)
     };
     if !copy.is_null() {
-        SelectObject(ctx, dst, copy);
+        let prev_dst = SelectObject(ctx, dst, copy);
+        if prev_dst.is_null() {
+            DeleteObject(ctx, copy);
+            SelectObject(ctx, src, prev_src);
+            DeleteDC(ctx, dst);
+            DeleteDC(ctx, src);
+            return 0;
+        }
         BitBlt(ctx, dst, 0, 0, w, h, src, 0, 0, SRCCOPY);
+        SelectObject(ctx, dst, prev_dst);
     }
+    SelectObject(ctx, src, prev_src);
     DeleteDC(ctx, dst);
     DeleteDC(ctx, src);
     copy.to_raw()
