@@ -1032,6 +1032,35 @@ pub(crate) fn get_window_icon(ctx: &mut Context, hwnd: u32, icon_type: u32) -> u
     }
 }
 
+/// Wine: dlls/user32/cursoricon.c CopyIcon: duplicates an icon or cursor handle with its
+/// original dimensions and type. Handles both CreateIconIndirect icons and LoadIcon/LoadCursor
+/// stand-in handles.
+#[win32_derive::dllexport]
+pub fn CopyIcon(ctx: &mut Context, hIcon: u32) -> u32 {
+    const IMAGE_ICON: u32 = 1;
+    const IMAGE_CURSOR: u32 = 2;
+    if hIcon == 0 || is_freed(hIcon) {
+        crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
+        return 0;
+    }
+    let is_icon = if let Some(icon) = icons().get(&hIcon) {
+        icon.is_icon
+    } else if let Some(standin) = standins().by_handle.get(&hIcon) {
+        standin.is_icon
+    } else {
+        crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
+        return 0;
+    };
+    CopyImage(
+        ctx,
+        hIcon,
+        if is_icon { IMAGE_ICON } else { IMAGE_CURSOR },
+        0,
+        0,
+        0,
+    )
+}
+
 /// Wine: dlls/user32/cursoricon.c CopyImage.
 #[win32_derive::dllexport]
 pub fn CopyImage(
