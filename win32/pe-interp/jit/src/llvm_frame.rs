@@ -126,6 +126,9 @@ pub(super) struct Words<'a> {
 #[derive(Default)]
 pub(super) struct Tags {
     marks: BTreeMap<usize, String>,
+    /// Ops proved to access a non-escaping hidden frame slot (`Frame::hides`), safe for plain
+    /// loads/stores even under ARM64 software TSO (`#2847` Layer 2).
+    hidden: BTreeSet<usize>,
     /// The base and the distance from it.
     slots: BTreeMap<usize, (V, i32)>,
     base: String,
@@ -870,6 +873,9 @@ impl<'a> Words<'a> {
             if let (Touch::Slot(d, _), Some(e)) = (touch, below) {
                 t.slots.insert(v, (addr, d.wrapping_sub(e)));
             }
+            if self.of.hides(touch) {
+                t.hidden.insert(v);
+            }
             let mark = match touch {
                 _ if !self.of.any() || self.pc < FIRST => continue,
                 _ if self.of.hides(touch) => "alias.scope",
@@ -896,6 +902,11 @@ impl Tags {
     /// What the access at op `v` says besides its type.
     pub(super) fn of(&self, v: usize) -> String {
         self.marks.get(&v).cloned().unwrap_or_default()
+    }
+
+    /// Whether op `v` accesses a non-escaping hidden frame slot (`Frame::hides`).
+    pub(super) fn is_hidden(&self, v: usize) -> bool {
+        self.hidden.contains(&v)
     }
 
     /// Where the address `addr` of the access at op `v` is, if that is a word of the frame.

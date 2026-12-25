@@ -90,6 +90,9 @@ pub fn bytes_mut<'m>(mem: &'m mut Memory, addr: u32, len: usize) -> Option<&'m m
 pub fn write_bytes(mem: &mut Memory, addr: u32, src: &[u8]) -> bool {
     match bytes_mut(mem, addr, src.len()) {
         Some(dst) => {
+            if !src.is_empty() {
+                runtime::tso_bulk_release();
+            }
             // (The same length, by bytes_mut.)
             for (d, s) in dst.iter_mut().zip(src) {
                 *d = *s;
@@ -119,6 +122,7 @@ pub fn write_cstr(mem: &mut Memory, addr: u32, src: &[u8]) -> bool {
     else {
         return false;
     };
+    runtime::tso_bulk_release();
     // (dst is one byte longer than src: the text, then the nul the chain's end leaves.)
     for (d, s) in dst.iter_mut().zip(src.iter().chain(std::iter::once(&0))) {
         *d = *s;
@@ -151,6 +155,9 @@ pub const NULL_PAGE_END: u32 = 0x1000;
 pub fn fill(mem: &mut Memory, addr: u32, len: usize, byte: u8) -> bool {
     match user_bytes_mut(mem, addr, len) {
         Some(dst) => {
+            if len != 0 {
+                runtime::tso_bulk_release();
+            }
             dst.fill(byte);
             true
         }
@@ -176,7 +183,13 @@ pub fn copy(mem: &mut Memory, dst: u32, src: u32, len: usize) -> bool {
     let Some(end) = s.checked_add(len) else {
         return false;
     };
+    if len != 0 {
+        runtime::tso_bulk_release();
+    }
     mem.bytes.copy_within(s..end, d);
+    if len != 0 {
+        runtime::tso_bulk_acquire();
+    }
     true
 }
 

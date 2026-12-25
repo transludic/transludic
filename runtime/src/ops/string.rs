@@ -113,7 +113,9 @@ impl Context {
             && !crate::vga_planar::overlaps(ld, n)
         {
             let n = n as usize;
+            crate::memory::tso_bulk_release();
             self.memory.bytes.copy_within(s..s + n, d);
+            crate::memory::tso_bulk_acquire();
             if cfg!(feature = "seg-bases") {
                 crate::dos::copied(ld, n as u32);
             }
@@ -127,10 +129,17 @@ impl Context {
             self.cpu.regs.ecx = 0;
             return;
         }
+        let non_empty = self.cpu.regs.ecx != 0;
+        if !cfg!(feature = "tso-atomic") && non_empty {
+            crate::memory::tso_bulk_release();
+        }
         match size {
             1 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsb(segment)),
             2 => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsw(segment)),
             _ => self.rep32(Rep::REP, |ctx: &mut Context| ctx.movsd(segment)),
+        }
+        if !cfg!(feature = "tso-atomic") && non_empty {
+            crate::memory::tso_bulk_acquire();
         }
     }
 
@@ -162,6 +171,7 @@ impl Context {
             && !crate::vga_planar::overlaps(ld, n)
         {
             let n = n as usize;
+            crate::memory::tso_bulk_release();
             let v = self.cpu.regs.eax.to_le_bytes();
             let dst = &mut self.memory.bytes[d..d + n];
             match size {
@@ -179,6 +189,9 @@ impl Context {
             self.cpu.regs.edi = gd.wrapping_add(by).wrapping_sub(db);
             self.cpu.regs.ecx = 0;
             return;
+        }
+        if !cfg!(feature = "tso-atomic") && self.cpu.regs.ecx != 0 {
+            crate::memory::tso_bulk_release();
         }
         match size {
             1 => self.rep32(Rep::REP, Context::stosb),
@@ -203,6 +216,9 @@ impl Context {
     /// `mask` has its top bit set, stored at the linear address `at`; the other bytes of memory
     /// aren't touched.
     pub fn maskmov(&mut self, at: u32, v: u128, mask: u128, n: u32) {
+        if !cfg!(feature = "tso-atomic") && n != 0 {
+            crate::memory::tso_bulk_release();
+        }
         for k in 0..n {
             if mask >> (8 * k + 7) & 1 != 0 {
                 self.memory
@@ -444,13 +460,22 @@ impl Context {
             && (d <= s || d >= s + n)
         {
             let (s, d, n) = (s as usize, d as usize, n as usize);
+            crate::memory::tso_bulk_release();
             self.memory.bytes.copy_within(s..s + n, d);
+            crate::memory::tso_bulk_acquire();
             self.cpu64.regs.rsi += n as u64;
             self.cpu64.regs.rdi += n as u64;
             self.cpu64.regs.rcx = 0;
             return;
         }
+        let non_empty = self.cpu64.regs.rcx != 0;
+        if !cfg!(feature = "tso-atomic") && non_empty {
+            crate::memory::tso_bulk_release();
+        }
         self.rep64(Rep::REP, |ctx: &mut Context| ctx.movs64(size));
+        if !cfg!(feature = "tso-atomic") && non_empty {
+            crate::memory::tso_bulk_acquire();
+        }
     }
 
     /// `rep stos` counterpart of `rep_movs64` (MSVC's inlined memset is `rep stosb`).
@@ -461,6 +486,7 @@ impl Context {
             && d >= 0x1000
             && d.saturating_add(n) <= self.memory.bytes.len() as u64
         {
+            crate::memory::tso_bulk_release();
             let v = self.cpu64.regs.rax.to_le_bytes();
             let dst = &mut self.memory.bytes[d as usize..(d + n) as usize];
             let size = size as usize;
@@ -469,6 +495,9 @@ impl Context {
             self.cpu64.regs.rdi += n;
             self.cpu64.regs.rcx = 0;
             return;
+        }
+        if !cfg!(feature = "tso-atomic") && self.cpu64.regs.rcx != 0 {
+            crate::memory::tso_bulk_release();
         }
         self.rep64(Rep::REP, |ctx: &mut Context| ctx.stos64(size));
     }

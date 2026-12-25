@@ -1925,10 +1925,18 @@ pub fn ReadFile(
         crate::guest::bad_pointer("ReadFile", lpBuffer.addr);
         return false;
     };
+    if nNumberOfBytesToRead != 0 {
+        runtime::tso_bulk_release();
+    }
     let (total, err) = read_host(file, kernel32, hFile, buf, true);
     if let Some(err) = err {
         log::warn!("ReadFile({hFile:?}): {err}");
         return false;
+    }
+    if total != 0 {
+        // Order the bulk guest-buffer writes before completion stores (*lpNumberOfBytesRead,
+        // overlapped event, or subsequent guest flags).
+        runtime::tso_bulk_release();
     }
     crate::idle::progress(crate::idle::Progress::Read);
     if lpOverlapped.addr != 0 {
@@ -1999,6 +2007,9 @@ pub fn WriteFile(
             // With a console, its screen buffer gets the bytes too (Wine: WriteFile on a
             // console handle is WriteConsoleA, kernelbase/file.c WriteFile -> console.c).
             let buf = buf.to_vec();
+            if nNumberOfBytesToWrite != 0 {
+                runtime::tso_bulk_acquire();
+            }
             super::console::write_file(hFile, &buf);
         }
         return written(ctx);
@@ -2008,6 +2019,9 @@ pub fn WriteFile(
             crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
         {
             let buf = buf.to_vec();
+            if nNumberOfBytesToWrite != 0 {
+                runtime::tso_bulk_acquire();
+            }
             super::console::write_file(hFile, &buf);
         }
         return written(ctx);
@@ -2068,6 +2082,9 @@ pub fn WriteFile(
     finish_nolock_io();
     match res {
         Ok(()) => {
+            if nNumberOfBytesToWrite != 0 {
+                runtime::tso_bulk_acquire();
+            }
             if nNumberOfBytesToWrite != 0 {
                 use super::change::*;
                 notify_handle(

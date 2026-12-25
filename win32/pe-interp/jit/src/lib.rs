@@ -294,7 +294,11 @@ mod tests_tcgeneric;
 #[cfg(test)]
 mod tests_tcwasm;
 #[cfg(test)]
+mod tests_tso;
+#[cfg(test)]
 mod tests_tso_fence;
+#[cfg(test)]
+mod tests_tso_litmus;
 #[cfg(test)]
 mod tests_vecpointer;
 #[cfg(test)]

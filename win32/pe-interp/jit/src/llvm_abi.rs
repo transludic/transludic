@@ -528,10 +528,14 @@ impl Lx<'_> {
         let p = self.guest_ptr(addr, me, false);
         self.cache_write = prev_cache;
         let ty = if size == 4 { "i32" } else { "i8" };
-        let _ = writeln!(
-            self.body,
-            "  {me}read = load volatile {ty}, ptr {p}, align 1, !tbaa !4"
-        );
+        if matches!(self.tso_mode, tso::TsoMode::Always | tso::TsoMode::Dynamic) {
+            self.emit_ordered_load(addr, &p, ty, size, "volatile ", "", &format!("{me}read"));
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}read = load volatile {ty}, ptr {p}, align 1, !tbaa !4"
+            );
+        }
         let shared_value = if size == 4 {
             format!("{me}read")
         } else {
@@ -539,12 +543,13 @@ impl Lx<'_> {
             let _ = writeln!(self.body, "  {me}wide = zext i8 {me}read to i32");
             format!("{me}wide")
         };
+        let shared_end = self.cur.clone();
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(join);
         let mask = if size == 4 { -1 } else { 255 };
         let _ = writeln!(
             self.body,
-            "  {me}arg = phi i32 [ %word{arg}, %{current} ], [ {shared_value}, %{shared} ]\n  {me} = and i32 {me}arg, {mask}"
+            "  {me}arg = phi i32 [ %word{arg}, %{current} ], [ {shared_value}, %{shared_end} ]\n  {me} = and i32 {me}arg, {mask}"
         );
     }
 

@@ -3497,8 +3497,10 @@ pub mod IDirectSoundBuffer {
             }
         }
         // Lock exposed the buffer's real memory, so the app's writes are
-        // already visible to the mixer. What's noted is how much they wrote, for the mixer
-        // thread (see `Buffer::fresh_frames`).
+        // already visible to the mixer. On non-TSO hosts, emit a Release fence before updating
+        // mixer-visible metadata so guest PCM stores are ordered even while @tcir_parallel == 0.
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let mut state = lock();
         let mut hr = DS_OK;
         // Windows (tests/dsound.c:1945-1983, partly todo_wine) takes each non-null pointer in
@@ -3545,6 +3547,10 @@ pub mod IDirectSoundBuffer {
         dwFlags: u32,
     ) -> u32 {
         const DSBPLAY_LOOPING: u32 = 0x0001;
+        // Order prior guest PCM writes before starting playback for the background mixer thread
+        // on non-TSO hosts even while @tcir_parallel == 0.
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let mut state = lock();
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;

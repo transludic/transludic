@@ -471,12 +471,13 @@ impl Drop for GuestRun {
     }
 }
 
-/// Guest threads run in parallel (winapi gil.rs install, THESEUS_THREADS=parallel): the
-/// interpreter runs lock-prefixed instructions and xchg with memory as atomic operations
-/// (interp_isa locked_step). Off, the default (threads take turns), they take the ordinary memory
-/// path, as before parallel threads.
+/// Guest threads run in parallel (winapi gil.rs, THESEUS_THREADS=parallel): the interpreter runs
+/// lock-prefixed instructions and xchg with memory as atomic operations (interp_isa locked_step),
+/// and non-TSO IR code takes the ordered memory path. Off while threads take turns, and on
+/// non-TSO hosts (ARM64/Wasm32) in parallel mode stays 0 until the first guest thread is spawned
+/// (`gil::thread_created` flips `0 -> 1` with `SeqCst` before `host::spawn_thread`, so
+/// single-threaded runs pay zero software-TSO overhead).
 /// The same mode gates tc's loop-invariant guest-memory optimizations.
-/// gil::install sets it before guest entry, and it stays fixed thereafter.
 #[unsafe(export_name = "tcir_parallel")]
 static ATOMIC_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -486,7 +487,7 @@ pub fn set_atomic_locked(on: bool) {
     if ATOMIC_LOCKED.load(std::sync::atomic::Ordering::Relaxed) != on {
         crate::code_epoch::moved();
     }
-    ATOMIC_LOCKED.store(on, std::sync::atomic::Ordering::Release);
+    ATOMIC_LOCKED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[inline(always)]

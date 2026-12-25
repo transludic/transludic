@@ -321,12 +321,12 @@ impl Lx<'_> {
     }
 
     /// True when this body handles middle entries separately from the primary body (`tm_X`).
-    fn is_separate_mid(&self) -> bool {
+    pub(super) fn is_separate_mid(&self) -> bool {
         self.mid && (self.row().mid_apart || self.internal_mid)
     }
 
     /// True when this body handles both primary and middle entries via `%at_start` (unpromoted wasm).
-    fn is_shared_mid(&self) -> bool {
+    pub(super) fn is_shared_mid(&self) -> bool {
         self.mid && !self.row().mid_apart && !self.internal_mid
     }
 
@@ -458,7 +458,13 @@ impl Lx<'_> {
         let owner = self.owner(pc)?;
         let r = self.by_pc?.get(&owner)?;
         if pc == owner {
-            Some(symbol(owner))
+            if pc == self.r.pc
+                && let Some(sfx) = self.tso_suffix
+            {
+                Some(format!("{}_{sfx}", symbol(owner)))
+            } else {
+                Some(symbol(owner))
+            }
         } else if r.entries.iter().any(|e| e.0 == pc) {
             Some(other_entries(self.row(), owner))
         } else {
@@ -503,7 +509,7 @@ impl Lx<'_> {
 
     /// Whether this function is proved to pop its entry return address at every `EXIT_RET` and
     /// keep `[entry_esp, entry_esp+4)` intact (and have every tail jump at `entry_esp`).
-    fn returns_normal(&self) -> bool {
+    pub(super) fn returns_normal(&self) -> bool {
         if self.r.split || self.r.dos {
             return false;
         }
@@ -1213,10 +1219,21 @@ impl Lx<'_> {
     /// On at the block at `pc`, where a plan of this body doesn't hold, in the body that takes
     /// the function's other entries. `args` are the block's parameters.
     pub(super) fn enter_mid(&mut self, args: &[String], pc: u32) {
+        self.enter_mid_with_spill(args, pc, self.frame.enter_mid_spill());
+    }
+
+    /// Like `enter_mid`, with an explicit promoted-frame spill mask (e.g. `call_plan.cold_spill`
+    /// after a call whose `pre_spill` already wrote caller-visible slots to guest memory).
+    pub(super) fn enter_mid_with_spill(
+        &mut self,
+        args: &[String],
+        pc: u32,
+        spill: frame::SpillMasks,
+    ) {
         debug_assert_eq!(self.vmask, 0);
         let regs: Regs = std::array::from_fn(|k| args[k].clone());
         let em_tag = self.fresh("em");
-        self.materialize_slots(self.frame.enter_mid_spill(), &em_tag);
+        self.materialize_slots(spill, &em_tag);
         self.store_state(S_FLAGS, &args[FLAGS]);
         let name = if self.frame.has_promoted() || self.internal_mid {
             mid_symbol(self.r.pc)
@@ -1851,6 +1868,7 @@ impl Lx<'_> {
         };
         if !closed_callee {
             self.come_back(&regs, &back, next, carried, call_plan);
+            self.emit_tso_reload();
         }
         // The flags of a return a caller reads: the callee stored them.
         let returned = match self.flag_returns {
@@ -1865,6 +1883,22 @@ impl Lx<'_> {
         };
         match c.cont {
             Some(to) => {
+                if self.tso_mode == tso::TsoMode::SerialOsr && return_leaf.is_none() {
+                    let osr_ok = self.fresh("tso_ok");
+                    let osr_mt = self.fresh("tso_osr");
+                    let osr_p = format!("%{}", self.fresh("tso_p"));
+                    let load = self.shared_load(Shared::Parallel);
+                    let _ = writeln!(
+                        self.body,
+                        "  {osr_p} = {load}\n  {osr_p}z = icmp eq i8 {osr_p}, 0\n  br i1 {osr_p}z, label %{osr_ok}, label %{osr_mt}, !prof !5"
+                    );
+                    self.label(osr_mt);
+                    self.carry_rest(carried, &format!("{tag}to"));
+                    let mut osr_args: Vec<String> = regs.iter().cloned().collect();
+                    osr_args.push(flags.clone());
+                    self.enter_mid_with_spill(&osr_args, next, call_plan.cold_spill);
+                    self.label(osr_ok);
+                }
                 self.carry_back(carried, &format!("{tag}vi"), to);
                 self.reload_slots(call_plan.post_reload, &format!("{tag}fr"));
                 // A return-only leaf cannot take a redirect that supplied no
@@ -1995,7 +2029,24 @@ impl Lx<'_> {
         }
         self.leave_with_state(&out_regs, &res.st, &res.mem, &ares);
         self.label(cont.clone());
+        self.emit_tso_reload();
         let out_flags = self.load_state(S_FLAGS);
+        if self.tso_mode == tso::TsoMode::SerialOsr && self.r.entries.iter().any(|&(e, _)| e == pc)
+        {
+            let osr_ok = self.fresh("tso_aok");
+            let osr_mt = self.fresh("tso_aosr");
+            let osr_p = format!("%{}", self.fresh("tso_ap"));
+            let load = self.shared_load(Shared::Parallel);
+            let _ = writeln!(
+                self.body,
+                "  {osr_p} = {load}\n  {osr_p}z = icmp eq i8 {osr_p}, 0\n  br i1 {osr_p}z, label %{osr_ok}, label %{osr_mt}, !prof !5"
+            );
+            self.label(osr_mt);
+            let mut osr_args: Vec<String> = out_regs.iter().cloned().collect();
+            osr_args.push(out_flags.clone());
+            self.enter_mid_with_spill(&osr_args, pc, (0, 0));
+            self.label(osr_ok);
+        }
         self.reload_slots(poll_plan.reload, &format!("{tag}mr"));
         if let Some(d) = self.depth {
             exchange(&mut self.body, d, true, &format!("{tag}fi"));
@@ -2243,7 +2294,16 @@ pub(super) fn emit_bodies(
     if let Some(f) = links.facts.filter(|f| f.owner(r.pc)) {
         f.frame(out, r.pc);
     }
+    let dyn_tso = if links.tso && !r.dos && tso::has_guest_mem(r) {
+        tso::TsoMode::Dynamic
+    } else {
+        tso::TsoMode::Off
+    };
     if !row.mid_apart {
+        let links = Links {
+            tso_mode: dyn_tso,
+            ..links
+        };
         let live_all = vec![true; r.blocks.len()];
         let promote = frame::will_promote(
             links.frames.and_then(|f| f.get(&r.pc)),
@@ -2305,17 +2365,115 @@ pub(super) fn emit_bodies(
     let plan = (vec_mask(r) & TC_X87 == 0)
         .then(|| primary_entry(r, &[], links.addresses))
         .flatten();
-    let mode = plan.map_or(EntryMode::Normal, EntryMode::Primary);
-    let mut first = String::new();
+    let mode = || plan.map_or(EntryMode::Normal, EntryMode::Primary);
     let tc = Some(resolve);
-    emit_with(&mut first, r, tc, decls, mode, native_sse, &[], links);
-    let resumes = first.contains(&format!("@{}(", mid_symbol(r.pc)));
-    *out += &first;
+    let leaf_split = links.tso
+        && !r.dos
+        && !tso::can_spawn_thread(r)
+        && tso::has_guest_mem(r)
+        && r.blocks.len() <= 256;
+    let osr_split = !leaf_split && tso::can_split_serial_osr(r, &links);
+    let can_split = leaf_split || osr_split;
+    let mid_pat = format!("@{}(", mid_symbol(r.pc));
+    let resumes = if can_split {
+        let mut tso_body = String::new();
+        let tso_links = Links {
+            tso_mode: tso::TsoMode::Always,
+            tso_suffix: Some("tso"),
+            ..links
+        };
+        emit_with(
+            &mut tso_body,
+            r,
+            tc,
+            decls,
+            mode(),
+            native_sse,
+            &[],
+            tso_links,
+        );
+        if tso::contains_ordered_op(&tso_body) {
+            let mut st_body = String::new();
+            let st_links = Links {
+                tso_mode: if osr_split {
+                    tso::TsoMode::SerialOsr
+                } else {
+                    tso::TsoMode::Off
+                },
+                tso_suffix: Some("st"),
+                ..links
+            };
+            emit_with(
+                &mut st_body,
+                r,
+                tc,
+                decls,
+                mode(),
+                native_sse,
+                &[],
+                st_links,
+            );
+            let sym = symbol(r.pc);
+            let load = shared_load(Shared::Parallel, links.wasm);
+            let regs: Regs = REGS.map(|r| format!("%{r}"));
+            let args = call_args(&regs, "%pc_in");
+            *out += &row.define_as(&sym, "dso_local ", "");
+            let _ = writeln!(
+                out,
+                "entry:\n  %tso_p = {load}\n  %tso_st = icmp eq i8 %tso_p, 0\n  br i1 %tso_st, label %tso_serial, label %tso_parallel, !prof !5\ntso_serial:"
+            );
+            *out += &row.call("tso_sr", How::Jump, &format!("@{sym}_st"), &args);
+            *out += "tso_parallel:\n";
+            *out += &row.call("tso_pr", How::Jump, &format!("@{sym}_tso"), &args);
+            *out += "}\n\n";
+            *out += &st_body;
+            *out += &tso_body;
+            st_body.contains(&mid_pat) || tso_body.contains(&mid_pat)
+        } else {
+            let mut first = String::new();
+            let plain_links = Links {
+                tso_mode: tso::TsoMode::Off,
+                tso_suffix: None,
+                ..links
+            };
+            emit_with(
+                &mut first,
+                r,
+                tc,
+                decls,
+                mode(),
+                native_sse,
+                &[],
+                plain_links,
+            );
+            *out += &first;
+            first.contains(&mid_pat)
+        }
+    } else {
+        let mut first = String::new();
+        let prim_links = Links {
+            tso_mode: dyn_tso,
+            ..links
+        };
+        emit_with(
+            &mut first,
+            r,
+            tc,
+            decls,
+            mode(),
+            native_sse,
+            &[],
+            prim_links,
+        );
+        *out += &first;
+        first.contains(&mid_pat)
+    };
     let kept = |pc: &u32| (links.narrow).is_none_or(|n| n.pc != r.pc || n.enter.contains(pc));
     let mid = resumes || r.entries.iter().any(|e| e.0 != r.pc && kept(&e.0));
     if mid {
         let links = Links {
             mid_start: resumes,
+            tso_mode: dyn_tso,
             ..links
         };
         let mode = EntryMode::OtherEntry;

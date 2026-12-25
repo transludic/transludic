@@ -17,6 +17,9 @@ pub struct Indirect<'a> {
     /// The text is for wasm alone (tc --target wasm): shared words are read with plain loads
     /// (`shared_load`). Off, it does for every target.
     pub wasm: bool,
+    /// Emit software TSO memory ordering on escaped guest accesses for weakly-ordered targets
+    /// (ARM64, Wasm32; `#2847`). Off for x86-64 (hardware TSO).
+    pub tso: bool,
     /// tc's Rust-mode plans, indexed by function and then block PC.
     pub depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
     pub(super) sites: HashMap<u32, Sites<'a>>,
