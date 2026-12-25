@@ -42,10 +42,7 @@ static ON: AtomicBool = AtomicBool::new(false);
 static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Whether the interpreter counts its steps.
-#[cfg_attr(
-    any(feature = "guest-fold", feature = "null_page_check"),
-    allow(dead_code)
-)]
+#[cfg_attr(feature = "null_page_check", allow(dead_code))]
 pub(crate) fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }

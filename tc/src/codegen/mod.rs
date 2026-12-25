@@ -1807,13 +1807,13 @@ regs.esp = {stack_pointer:#x};
         }
         let blocks = self.blocks;
         // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit code,
-        // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
+        // nor TC_FOLD_LOW on flat DOS (32-bit Windows supports TC_FOLD_LOW via Addresses::Folded).
         let blockers = tcir::IrBlockers {
             long: long_mode(),
             coverage: coverage::on(),
             call_profile: func::call_profile_on(),
             trace: self.trace,
-            fold_low: self.fold_low,
+            fold_low: self.fold_low && self.module.is_flat_dos(),
         };
         let ir_sel = self.ir_select.filter(|_| tcir::ir_allowed(blockers));
         if let (Some(_), Some(why)) = (self.ir_select, tcir::kept_out(blockers)) {

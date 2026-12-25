@@ -1736,3 +1736,673 @@ fn fold_plan_preserves_address_roots_and_delayed_flag_loads() {
         );
     }
 }
+
+/// Compile a single leaf function under `Addresses::Folded` and load its native shared object.
+fn load_folded_leaf(
+    name: &str,
+    build: impl Fn(&mut CodeAssembler) -> Result<(), iced_x86::IcedError> + 'static,
+    registers: bool,
+) -> Option<(crate::tests_tcexec_fns::Loaded, String, runtime::Context)> {
+    use crate::tests_tcexec_fns::{install_leaf, load_modules_folded, stubs};
+    use runtime::{CPU, Context, Memory};
+    use std::collections::{BTreeSet, HashMap};
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x2000_0040),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    ctx.memory.null_page = false;
+    let regions = [install_leaf(&mut ctx, CODE, Box::new(build))];
+    let by_pc: HashMap<u32, &crate::ir::Region> =
+        [(regions[0].pc, &regions[0])].into_iter().collect();
+    let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+    plan.addresses = Addresses::Folded;
+    if registers {
+        let host_row =
+            crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&crate::calls::X86_64);
+        plan.registers = Some(host_row);
+    }
+    let resolve = |pc: u32| Some(format!("tcc_{pc:x}"));
+    let (generic, native) = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, &plan);
+    let ll = native.unwrap_or(generic);
+    guest_steps_may_wrap(&ll);
+    let st = stubs(&BTreeSet::new());
+    let loaded = load_modules_folded(&[&ll, &st], name, &[CODE], true)?;
+    Some((loaded, ll, ctx))
+}
+
+/// Call function 0 in a loaded folded module with `ctx` and return its unpacked `(kind, pc)`.
+fn run_folded_call(
+    loaded: &crate::tests_tcexec_fns::Loaded,
+    ctx: &mut runtime::Context,
+) -> (u32, u32) {
+    let st = (&raw mut ctx.cpu) as *mut u8;
+    let mem = ctx.memory.base_ptr();
+    let word = unsafe { (loaded.fns[0])(st, mem, CODE) };
+    ((word >> 32) as u32, word as u32)
+}
+
+/// `Addresses::Folded` (`guest-fold`, 512 MiB mask `0x1fff_ffff`): loads/stores across widths
+/// (1, 2, 4, 8, 16 bytes, unaligned, constant base, `cmpxchg`, `cmpxchg8b`) at high guest
+/// addresses (`0x2000_0000+`, `0x4000_0000+`, `0x6000_0000+`, `0xE000_0000+`) alias `[0, 512 MiB)`
+/// identically to `Memory` under `guest-fold`, leaving unfolded shadow addresses untouched.
+#[test]
+fn folded_high_addresses_alias_low_512m() {
+    // Test 1: low addresses compared directly against the interpreter under `Addresses::Folded`.
+    let (name, code) = case("folded low interpreter oracle", |a| {
+        a.mov(eax, dword_ptr(esi))?;
+        a.movzx(ecx, word_ptr(esi + 5))?;
+        a.movzx(edx, byte_ptr(esi + 7))?;
+        a.add(eax, ecx)?;
+        a.xor(eax, edx)?;
+        a.mov(dword_ptr(edi + 4), eax)?;
+        a.movq(xmm0, qword_ptr(esi + 8))?;
+        a.movq(qword_ptr(edi + 16), xmm0)?;
+        a.movdqu(xmm1, xmmword_ptr(esi + 16))?;
+        a.movdqu(xmmword_ptr(edi + 32), xmm1)?;
+        a.ret()
+    });
+    check_addressed(
+        "folded_low_oracle",
+        [fun(&name, code, vec![])],
+        8,
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.regs.esi = DATA + 16;
+                ctx.cpu.regs.edi = DATA + 96;
+                for i in 0..16u32 {
+                    ctx.memory.write::<u32>(
+                        DATA + 16 + i * 4,
+                        0x1357_2468u32.wrapping_add(i * 17 + k as u32),
+                    );
+                }
+            },
+            ..Hooks::none()
+        },
+        true,
+        Addresses::Folded,
+        |ll| {
+            guest_steps_may_wrap(ll);
+            assert!(ll.contains("and i32 "), "{ll}");
+        },
+    );
+
+    // Test 2: high guest addresses (`0x2000_0000`, `0x4000_0000`, `0x6000_0000`, `0xE000_0000`),
+    // constant high address (`0x4BAD_1000` -> `0x0BAD_1000`), `cmpxchg`, `cmpxchg8b`.
+    let _serial = crate::tests_exec::serial();
+    const HIGH_CONST: u32 = 0x4BAD_1000;
+    const FOLD_CONST: u32 = HIGH_CONST & 0x1fff_ffff;
+    for registers in [false, true] {
+        let Some((loaded, ll, mut ctx)) = load_folded_leaf(
+            "folded_high_alias",
+            |a| {
+                // Read dword at [esi] (high alias), word at [esi+5], byte at [esi+7],
+                // plus constant Halo-like high address [0x4BAD_1000].
+                a.mov(eax, dword_ptr(esi))?;
+                a.movzx(ecx, word_ptr(esi + 5))?;
+                a.movzx(edx, byte_ptr(esi + 7))?;
+                a.add(eax, ecx)?;
+                a.add(eax, edx)?;
+                a.add(eax, dword_ptr(HIGH_CONST as u64))?;
+                // Write 4, 8, and 16 bytes through high alias edi.
+                a.mov(dword_ptr(edi), eax)?;
+                a.movq(xmm0, qword_ptr(esi + 8))?;
+                a.movq(qword_ptr(edi + 8), xmm0)?;
+                a.movdqu(xmm1, xmmword_ptr(esi + 16))?;
+                a.movdqu(xmmword_ptr(edi + 16), xmm1)?;
+                // Non-locked cmpxchg at [edi + 40] (match -> swap to ebx).
+                a.push(eax)?;
+                a.mov(eax, 0x1122_3344u32)?;
+                a.cmpxchg(dword_ptr(edi + 40), ebx)?;
+                // Non-locked cmpxchg8b at [edi + 48] (match -> swap to ecx:ebx).
+                a.mov(eax, 0xaaaa_1111u32)?;
+                a.mov(edx, 0xbbbb_2222u32)?;
+                a.mov(ecx, 0xdddd_4444u32)?;
+                a.cmpxchg8b(qword_ptr(edi + 48))?;
+                a.pop(eax)?;
+                a.ret()
+            },
+            registers,
+        ) else {
+            return;
+        };
+        // Constant 0x4BAD_1000 must fold at compile time to 0x0BAD_1000 = 195891200!
+        assert!(
+            ll.contains(&format!("{}", FOLD_CONST)),
+            "expected compile-time folded constant {FOLD_CONST}:\n{ll}"
+        );
+
+        let low_src = DATA + 0x100;
+        let low_dst = DATA + 0x200;
+        let low_sp = crate::tests_tcexec_fns::STACK;
+        let sentinels = [0x2000_0000u32, 0x4000_0000, 0x6000_0000, 0xE000_0000];
+        for (k, &hi_base) in sentinels.iter().enumerate() {
+            let src_hi = hi_base | low_src;
+            let dst_hi = hi_base | low_dst;
+            let sp_hi = hi_base | low_sp;
+            // Seed low 512 MiB backing memory.
+            ctx.memory.write::<u32>(low_src, 0x1000_0000 + k as u32);
+            ctx.memory.write::<u16>(low_src + 5, 0x0023);
+            ctx.memory.write::<u8>(low_src + 7, 0x05);
+            ctx.memory.write::<u64>(low_src + 8, 0x0123_4567_89ab_cdef);
+            ctx.memory
+                .write::<u128>(low_src + 16, 0xfeed_face_cafe_babe_1234_5678_9abc_def0);
+            ctx.memory.write::<u32>(FOLD_CONST, 0x0000_0100);
+            ctx.memory.write::<u32>(low_dst + 40, 0x1122_3344);
+            ctx.memory.write::<u32>(low_dst + 48, 0xaaaa_1111);
+            ctx.memory.write::<u32>(low_dst + 52, 0xbbbb_2222);
+            ctx.memory
+                .write::<u32>(low_sp, crate::tests_tcexec_fns::DONE);
+            // Plant sentinel bytes at the UNFOLDED addresses to prove they are never touched!
+            unsafe {
+                let base = ctx.memory.base_ptr();
+                (base.add(dst_hi as usize) as *mut u32).write_unaligned(0xA5A5_A5A5);
+                (base.add(HIGH_CONST as usize) as *mut u32).write_unaligned(0xDEAD_BEEF);
+            }
+            ctx.cpu.regs.esi = src_hi;
+            ctx.cpu.regs.edi = dst_hi;
+            ctx.cpu.regs.ebx = 0x5566_7788;
+            ctx.cpu.regs.esp = sp_hi;
+
+            let (kind, pc) = run_folded_call(&loaded, &mut ctx);
+            assert_eq!((kind, pc), (0, crate::tests_tcexec_fns::DONE));
+            let want = (0x1000_0000 + k as u32) + 0x23 + 0x05 + 0x100;
+            assert_eq!(ctx.cpu.regs.eax, want, "hi={hi_base:#x} reg={registers}");
+            assert_eq!(ctx.memory.read::<u32>(low_dst), want);
+            assert_eq!(ctx.memory.read::<u64>(low_dst + 8), 0x0123_4567_89ab_cdef);
+            assert_eq!(
+                ctx.memory.read::<u128>(low_dst + 16),
+                0xfeed_face_cafe_babe_1234_5678_9abc_def0
+            );
+            assert_eq!(ctx.memory.read::<u32>(low_dst + 40), 0x5566_7788);
+            assert_eq!(ctx.memory.read::<u32>(low_dst + 48), 0x5566_7788);
+            assert_eq!(ctx.memory.read::<u32>(low_dst + 52), 0xdddd_4444);
+            assert_eq!(ctx.cpu.regs.esp, sp_hi.wrapping_add(4));
+            // Unfolded shadow addresses must stay untouched!
+            unsafe {
+                let base = ctx.memory.base_ptr();
+                assert_eq!(
+                    (base.add(dst_hi as usize) as *const u32).read_unaligned(),
+                    0xA5A5_A5A5,
+                    "unfolded shadow at {dst_hi:#x} was overwritten!"
+                );
+            }
+        }
+    }
+}
+
+/// Cross-boundary unaligned accesses (`0x1fff_fffe`, `0x1fff_ffff`, `0x3fff_fffe`, `0x3fff_ffff`)
+/// fold their starting address into `[0, 512 MiB)` and access `SLACK` identically to `Memory`
+/// under `guest-fold`. Also verifies `FoldPlan` Case 2 does NOT merge adjacent 4-byte loads
+/// `[esi]` and `[esi + 4]` under `Addresses::Folded` when `esi = 0x1fff_fffe` (where `esi + 4 =
+/// 0x2000_0002` folds to `0x0000_0002`, NOT adjacent to `0x1fff_fffe` in `%mem`!).
+#[test]
+fn folded_cross_boundary_unaligned_and_no_adjacent_merge() {
+    let _serial = crate::tests_exec::serial();
+    // 1. Unaligned stores and loads at 0x1fff_fffe / 0x1fff_ffff / 0x3fff_fffe / 0x3fff_ffff.
+    let Some((loaded, _ll, mut ctx)) = load_folded_leaf(
+        "folded_boundary_unaligned",
+        |a| {
+            a.mov(dword_ptr(esi), eax)?;
+            a.mov(eax, dword_ptr(edi))?;
+            a.ret()
+        },
+        true,
+    ) else {
+        return;
+    };
+    let stack_sp = crate::tests_tcexec_fns::STACK;
+    for &(write_at, read_at, val) in &[
+        (0x1fff_fffeu32, 0x3fff_fffeu32, 0x1234_5678u32),
+        (0x3fff_ffffu32, 0x1fff_ffffu32, 0x9abc_def0u32),
+        (0x5fff_fffeu32, 0x7fff_fffeu32, 0xdead_beefu32),
+    ] {
+        ctx.memory
+            .write::<u32>(stack_sp, crate::tests_tcexec_fns::DONE);
+        ctx.cpu.regs.esi = write_at;
+        ctx.cpu.regs.edi = read_at;
+        ctx.cpu.regs.eax = val;
+        ctx.cpu.regs.esp = stack_sp;
+        let (kind, pc) = run_folded_call(&loaded, &mut ctx);
+        assert_eq!((kind, pc), (0, crate::tests_tcexec_fns::DONE));
+        assert_eq!(
+            ctx.cpu.regs.eax, val,
+            "write {write_at:#x} -> read {read_at:#x}"
+        );
+        let folded_off = write_at & 0x1fff_ffff;
+        let got = unsafe {
+            (ctx.memory.base_ptr().add(folded_off as usize) as *const u32).read_unaligned()
+        };
+        assert_eq!(got, val);
+    }
+
+    // 2. FoldPlan Case 2 near miss: two adjacent 4-byte loads fed into an f64 consumer
+    //    must stay two separate folded 32-bit loads when `esi = 0x1fff_fffe` (`esi+4 = 0x2000_0002`
+    //    folds to `0x0000_0002`, distinct from `SLACK` byte `0x2000_0002`).
+    let Some((loaded, _ll, mut ctx)) = load_folded_leaf(
+        "folded_no_pair_merge",
+        |a| {
+            // Load [esi] and [esi+4] as two 32-bit words, combine via stack into x87 double
+            // or xmm (exercises FoldPlan::analyze Case 2 on adjacent 4-byte Op::Loads).
+            a.mov(eax, dword_ptr(esi))?;
+            a.mov(edx, dword_ptr(esi + 4))?;
+            a.mov(dword_ptr(edi), eax)?;
+            a.mov(dword_ptr(edi + 4), edx)?;
+            a.fld(qword_ptr(edi))?;
+            a.fadd_2(st0, st0)?;
+            a.fstp(qword_ptr(edi + 8))?;
+            a.ret()
+        },
+        false,
+    ) else {
+        return;
+    };
+    let bits = 3.5f64.to_bits();
+    let lo_w = bits as u32;
+    let hi_w = (bits >> 32) as u32;
+    unsafe {
+        let base = ctx.memory.base_ptr();
+        // [0x1fff_fffe] = lo_w (in SLACK), while [0x2000_0002] in SLACK holds garbage,
+        // and folded [0x0000_0002] holds hi_w!
+        (base.add(0x1fff_fffe) as *mut u32).write_unaligned(lo_w);
+        (base.add(0x2000_0002) as *mut u32).write_unaligned(0x7ff0_0000); // +Inf poison!
+        (base.add(0x0000_0002) as *mut u32).write_unaligned(hi_w);
+    }
+    ctx.memory
+        .write::<u32>(stack_sp, crate::tests_tcexec_fns::DONE);
+    ctx.cpu.regs.esi = 0x1fff_fffe;
+    ctx.cpu.regs.edi = DATA;
+    ctx.cpu.regs.esp = stack_sp;
+    let (kind, pc) = run_folded_call(&loaded, &mut ctx);
+    assert_eq!((kind, pc), (0, crate::tests_tcexec_fns::DONE));
+    assert_eq!(ctx.cpu.regs.eax, lo_w);
+    assert_eq!(ctx.cpu.regs.edx, hi_w);
+    assert_eq!(f64::from_bits(ctx.memory.read::<u64>(DATA + 8)), 7.0);
+}
+
+/// `LoopBases` (Tier 1 constant base + Tier 2 guarded invariant base) and `check_displacements`
+/// under `Addresses::Folded`: fast path fires for high Halo-style bases (`0x4BAD_1000`) with zero
+/// inner-loop mask, while near-miss bases that cross the 512 MiB fold boundary (`0x1fff_fff0`,
+/// `0x3fff_fff0`, `0x2000_0000`) fail the guard and take the exact folded fallback!
+#[test]
+fn folded_loop_bases_and_displacements_near_misses() {
+    let _serial = crate::tests_exec::serial();
+    let stack_sp = crate::tests_tcexec_fns::STACK;
+
+    // 1. Tier 2 LoopBases: sum 8 dwords at `[esi + ecx*4]` for `ecx = 0..8`.
+    let Some((loaded, ll, mut ctx)) = load_folded_leaf(
+        "folded_loop_bases_t2",
+        |a| {
+            let mut head = a.create_label();
+            a.xor(eax, eax)?;
+            a.mov(ecx, 0)?;
+            a.set_label(&mut head)?;
+            a.add(eax, dword_ptr(esi + ecx * 4))?;
+            a.inc(ecx)?;
+            a.cmp(ecx, 8)?;
+            a.jne(head)?;
+            a.ret()
+        },
+        true,
+    ) else {
+        return;
+    };
+    // Verify Tier 2 preheader guard emitted `%loopbase_` with `and i32 ..., 536870911`.
+    assert!(
+        ll.contains("%loopbase_"),
+        "expected LoopBases Tier 2:\n{ll}"
+    );
+    assert!(
+        ll.contains("536870911"),
+        "expected fold mask in guard:\n{ll}"
+    );
+
+    // Case A: Halo-like high base `0x4BAD_1000` (folds cleanly to `0x0BAD_1000`, passes guard).
+    const HALO_BASE: u32 = 0x4BAD_1000;
+    const HALO_FOLD: u32 = HALO_BASE & 0x1fff_ffff;
+    let mut want_halo = 0u32;
+    for i in 0..8u32 {
+        let v = 100 + i * 7;
+        ctx.memory.write::<u32>(HALO_FOLD + i * 4, v);
+        want_halo = want_halo.wrapping_add(v);
+    }
+    ctx.memory
+        .write::<u32>(stack_sp, crate::tests_tcexec_fns::DONE);
+    ctx.cpu.regs.esi = HALO_BASE;
+    ctx.cpu.regs.esp = stack_sp;
+    let (kind, pc) = run_folded_call(&loaded, &mut ctx);
+    assert_eq!((kind, pc), (0, crate::tests_tcexec_fns::DONE));
+    assert_eq!(ctx.cpu.regs.eax, want_halo);
+
+    // Case B: Near-miss bases crossing the 512 MiB fold boundary (`0x1fff_fff0` and `0x3fff_fff0`):
+    // iterations 0..4 read `0x1fff_fff0..0x1fff_fffc`, iterations 4..8 wrap to `0x0000_0000..0x0000_000c`!
+    for base_addr in [0x1fff_fff0u32, 0x3fff_fff0u32] {
+        let mut want = 0u32;
+        for i in 0..8u32 {
+            let ea = base_addr.wrapping_add(i * 4);
+            let folded = ea & 0x1fff_ffff;
+            let v = 0x1000 + i * 13;
+            unsafe {
+                (ctx.memory.base_ptr().add(folded as usize) as *mut u32).write_unaligned(v);
+            }
+            want = want.wrapping_add(v);
+        }
+        // Poison SLACK at `0x2000_0000..0x2000_0010` so a missed guard would read wrong values!
+        for i in 0..4usize {
+            unsafe {
+                (ctx.memory.base_ptr().add(0x2000_0000 + i * 4) as *mut u32)
+                    .write_unaligned(0xBAD0_0000);
+            }
+        }
+        ctx.memory
+            .write::<u32>(stack_sp, crate::tests_tcexec_fns::DONE);
+        ctx.cpu.regs.esi = base_addr;
+        ctx.cpu.regs.esp = stack_sp;
+        let (kind, pc) = run_folded_call(&loaded, &mut ctx);
+        assert_eq!((kind, pc), (0, crate::tests_tcexec_fns::DONE));
+        assert_eq!(
+            ctx.cpu.regs.eax, want,
+            "LoopBases near-miss {base_addr:#x} must take folded fallback!"
+        );
+    }
+
+    // 2. `check_displacements` (`stack_frame`: >= 7 accesses off `esp` before a call,
+    //    `r.blocks.len() == 2`): fast path fires for `0x4BAD_1000` and `0x2000_0008`, while
+    //    `0x2000_0004` (`esp - 8` crosses downward on call push / `[esp-4]`) and `0x1fff_fff0`
+    //    (`esp + 16..24` crosses upward) fail the guard and take the exact folded fallback!
+    {
+        use crate::tests_tcexec_body::{at, link_regions};
+        use crate::tests_tcexec_fns::{DONE, install_leaf};
+        use runtime::{CPU, Context, Memory};
+        use std::collections::BTreeSet;
+
+        let mut dctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(0x2000_0040),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        dctx.memory.null_page = false;
+        let caller = install_leaf(
+            &mut dctx,
+            at(0),
+            Box::new(|a| {
+                a.mov(eax, dword_ptr(esp - 4))?;
+                a.add(eax, dword_ptr(esp + 4))?;
+                a.add(eax, dword_ptr(esp + 8))?;
+                a.add(eax, dword_ptr(esp + 12))?;
+                a.add(eax, dword_ptr(esp + 16))?;
+                a.add(eax, dword_ptr(esp + 20))?;
+                a.add(eax, dword_ptr(esp + 24))?;
+                a.call(at(1) as u64)?;
+                a.ret()
+            }),
+        );
+        let callee = install_leaf(
+            &mut dctx,
+            at(1),
+            Box::new(|a| {
+                a.add(eax, 1)?;
+                a.ret()
+            }),
+        );
+        let regions = [caller, callee];
+        let Some(mut linked) = link_regions(
+            "folded_check_displacements",
+            dctx,
+            &regions,
+            &BTreeSet::new(),
+            |pc| pc,
+            |p| {
+                p.addresses = Addresses::Folded;
+            },
+        ) else {
+            return;
+        };
+        assert!(
+            linked.text[0].contains("_base6m = and i32"),
+            "expected folded check_displacements:\n{}",
+            linked.text[0]
+        );
+        for base_addr in [
+            0x4BAD_1000u32, // fast path: middle of 512 MiB
+            0x2000_0008,    // fast path edge: -4 -> 4, +24 -> 0x20
+            0x2000_0000,    // near miss: -4 wraps down across fold boundary to 0x1fff_fffc!
+            0x1fff_fff0,    // near miss: +16..24 wraps up across fold boundary to 0x0000_0000+!
+        ] {
+            let mut want = 1u32;
+            unsafe {
+                let base = linked.ctx.memory.base_ptr();
+                (base.add((base_addr & 0x1fff_ffff) as usize) as *mut u32).write_unaligned(DONE);
+                for (idx, off) in [-4i32, 4, 8, 12, 16, 20, 24].into_iter().enumerate() {
+                    let ea = base_addr.wrapping_add(off as u32);
+                    let folded = ea & 0x1fff_ffff;
+                    let v = 0x200 + (idx as u32) * 19;
+                    (base.add(folded as usize) as *mut u32).write_unaligned(v);
+                    want = want.wrapping_add(v);
+                }
+                // Poison both SLACK (`0x2000_0000`) and negative guard (`-4` below base) so any
+                // unguarded linear GEP would read poison!
+                (base.add(0x2000_0000) as *mut u32).write_unaligned(0xBAD0_0001);
+                (base.sub(4) as *mut u32).write_unaligned(0xBAD0_0002);
+            }
+            linked.ctx.cpu.regs.esp = base_addr;
+            let (kind, pc) = run_folded_call(&linked.m, &mut linked.ctx);
+            assert_eq!((kind, pc), (0, DONE));
+            assert_eq!(
+                linked.ctx.cpu.regs.eax, want,
+                "check_displacements base={base_addr:#x}"
+            );
+        }
+    }
+
+    // 3. Tier 1 LoopBases positive (Halo-style const `0x4BAD_1000` folds at compile time to
+    //    `0x0BAD_1000` with zero runtime mask in the loop!) and near miss (`0x1fff_fff0` + IV
+    //    `0..8` crossing `0x2000_0000` must NOT widen and must fold each iteration!).
+    let Some((loaded, ll, mut ctx)) = load_folded_leaf(
+        "folded_loop_bases_t1_pos",
+        |a| {
+            let mut head = a.create_label();
+            a.xor(eax, eax)?;
+            a.mov(ecx, 0)?;
+            a.set_label(&mut head)?;
+            a.add(eax, dword_ptr(ecx * 4 + HALO_BASE as i32))?;
+            a.inc(ecx)?;
+            a.cmp(ecx, 8)?;
+            a.jne(head)?;
+            a.ret()
+        },
+        true,
+    ) else {
+        return;
+    };
+    let b1_ir = ll
+        .split("\nb1:")
+        .nth(1)
+        .unwrap()
+        .split("\nb2:")
+        .next()
+        .unwrap();
+    assert!(
+        b1_ir.contains(&format!("{HALO_FOLD}")) && !b1_ir.contains("536870911"),
+        "Tier 1 Halo const loop should fold at compile time without inner-loop mask:\n{b1_ir}"
+    );
+    let mut want_t1 = 0u32;
+    for i in 0..8u32 {
+        let v = 0x500 + i * 31;
+        ctx.memory.write::<u32>(HALO_FOLD + i * 4, v);
+        want_t1 = want_t1.wrapping_add(v);
+    }
+    ctx.memory
+        .write::<u32>(stack_sp, crate::tests_tcexec_fns::DONE);
+    ctx.cpu.regs.esp = stack_sp;
+    let (kind, pc) = run_folded_call(&loaded, &mut ctx);
+    assert_eq!((kind, pc), (0, crate::tests_tcexec_fns::DONE));
+    assert_eq!(ctx.cpu.regs.eax, want_t1);
+
+    let Some((loaded, ll, mut ctx)) = load_folded_leaf(
+        "folded_loop_bases_t1_near_miss",
+        |a| {
+            let mut head = a.create_label();
+            a.xor(eax, eax)?;
+            a.mov(ecx, 0)?;
+            a.set_label(&mut head)?;
+            a.add(eax, dword_ptr(ecx * 4 + 0x1fff_fff0u32 as i32))?;
+            a.inc(ecx)?;
+            a.cmp(ecx, 8)?;
+            a.jne(head)?;
+            a.ret()
+        },
+        true,
+    ) else {
+        return;
+    };
+    let b1_ir = ll
+        .split("\nb1:")
+        .nth(1)
+        .unwrap()
+        .split("\nb2:")
+        .next()
+        .unwrap();
+    assert!(
+        b1_ir.contains("536870911"),
+        "Tier 1 near-miss crossing 0x2000_0000 must keep per-iteration fold mask:\n{b1_ir}"
+    );
+    let mut want = 0u32;
+    for i in 0..8u32 {
+        let folded = 0x1fff_fff0u32.wrapping_add(i * 4) & 0x1fff_ffff;
+        let v = 0x300 + i * 29;
+        unsafe {
+            (ctx.memory.base_ptr().add(folded as usize) as *mut u32).write_unaligned(v);
+        }
+        want = want.wrapping_add(v);
+    }
+    for i in 0..4usize {
+        unsafe {
+            (ctx.memory.base_ptr().add(0x2000_0000 + i * 4) as *mut u32)
+                .write_unaligned(0xBAD0_0003);
+        }
+    }
+    ctx.memory
+        .write::<u32>(stack_sp, crate::tests_tcexec_fns::DONE);
+    ctx.cpu.regs.esp = stack_sp;
+    let (kind, pc) = run_folded_call(&loaded, &mut ctx);
+    assert_eq!((kind, pc), (0, crate::tests_tcexec_fns::DONE));
+    assert_eq!(ctx.cpu.regs.eax, want);
+}
+
+/// Register-form calls (`tr_X`, `t_X` wrapper, return-address store/load, tail jump) with a
+/// high folded `ESP` (`0x2000_0000 | STACK`), verifying `llvm_body.rs` folds every `%esp` access
+/// and leaves the unfolded shadow stack untouched.
+#[test]
+fn folded_register_form_calls_with_high_esp() {
+    use crate::tests_tcexec_body::{at, link_regions};
+    use crate::tests_tcexec_fns::{DONE, STACK, install_leaf};
+    use runtime::{CPU, Context, Memory};
+    use std::collections::BTreeSet;
+
+    let _serial = crate::tests_exec::serial();
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x2000_0040),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    ctx.memory.null_page = false;
+    let caller = install_leaf(
+        &mut ctx,
+        at(0),
+        Box::new(|a| {
+            a.push(ebx)?;
+            a.push(eax)?;
+            a.call(at(1) as u64)?;
+            a.add(esp, 4)?;
+            a.add(eax, ebx)?;
+            a.pop(ebx)?;
+            a.ret()
+        }),
+    );
+    let callee = install_leaf(
+        &mut ctx,
+        at(1),
+        Box::new(|a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.imul_3(eax, eax, 3)?;
+            a.add(eax, 11)?;
+            a.ret()
+        }),
+    );
+    let regions = [caller, callee];
+    let Some(mut linked) = link_regions(
+        "folded_reg_calls",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |p| {
+            p.addresses = Addresses::Folded;
+        },
+    ) else {
+        return;
+    };
+    let hi_sp = 0x4000_0000u32 | STACK;
+    linked.ctx.memory.write::<u32>(STACK, DONE);
+    // Poison unfolded shadow stack so any unmasked %esp load/store fails immediately.
+    unsafe {
+        let base = linked.ctx.memory.base_ptr();
+        for off in [-16i32, -12, -8, -4, 0] {
+            (base.add(hi_sp.wrapping_add(off as u32) as usize) as *mut u32)
+                .write_unaligned(0xA5A5_A5A5);
+        }
+    }
+    linked.ctx.cpu.regs.eax = 17;
+    linked.ctx.cpu.regs.ebx = 25;
+    linked.ctx.cpu.regs.esp = hi_sp;
+    let (kind, pc) = run_folded_call(&linked.m, &mut linked.ctx);
+    assert_eq!((kind, pc), (0, DONE));
+    assert_eq!(linked.ctx.cpu.regs.eax, 17 * 3 + 11 + 25);
+    assert_eq!(linked.ctx.cpu.regs.ebx, 25);
+    assert_eq!(linked.ctx.cpu.regs.esp, hi_sp.wrapping_add(4));
+    unsafe {
+        let base = linked.ctx.memory.base_ptr();
+        for off in [-16i32, -12, -8, -4, 0] {
+            assert_eq!(
+                (base.add(hi_sp.wrapping_add(off as u32) as usize) as *const u32).read_unaligned(),
+                0xA5A5_A5A5,
+                "unfolded shadow stack at {off} overwritten!"
+            );
+        }
+    }
+}
+
+/// Inline x86-64 `rep movs` / `rep stos` must stay disabled under `Addresses::Folded` so string
+/// ops call `@tcir_rep_movs` / `@tcir_rep_stos` (which fold and split across 512 MiB boundaries).
+#[test]
+fn folded_rep_str_uses_runtime_helper() {
+    let _serial = crate::tests_exec::serial();
+    let Some((_loaded, ll, _ctx)) = load_folded_leaf(
+        "folded_rep_helper",
+        |a| {
+            a.rep().movsd()?;
+            a.rep().stosd()?;
+            a.ret()
+        },
+        false,
+    ) else {
+        return;
+    };
+    assert!(
+        !ll.contains("asm sideeffect \"rep "),
+        "inline rep must be disabled under Addresses::Folded:\n{ll}"
+    );
+    assert!(ll.contains("@tcir_rep_movs("), "{ll}");
+    assert!(ll.contains("@tcir_rep_stos("), "{ll}");
+}

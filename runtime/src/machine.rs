@@ -575,15 +575,15 @@ impl Context {
 
     #[inline(never)]
     fn call_ir(&mut self, body: *const u8, entry: u32, flags: u8) -> u32 {
-        #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+        #[cfg(not(feature = "null_page_check"))]
         {
             let enter = self.ir_enter.expect("Target::Ir without ir_enter");
             crate::tcir::enter_body(self, entry, body, flags, enter)
         }
-        #[cfg(any(feature = "guest-fold", feature = "null_page_check"))]
+        #[cfg(feature = "null_page_check")]
         {
             let _ = (body, entry, flags);
-            unreachable!("tcir disabled with guest-fold or null_page_check")
+            unreachable!("tcir disabled with null_page_check")
         }
     }
 

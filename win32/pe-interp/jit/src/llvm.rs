@@ -278,6 +278,25 @@ pub enum Addresses {
     Flat,
     /// Flat, after comparing it with Wrapping: a difference traps.
     Checked,
+    /// `guest-fold` (`TC_FOLD_LOW=1`, runtime `FOLD_MASK = 0x1fff_ffff`):
+    /// every guest effective address is masked modulo 512 MiB (`& 0x1fff_ffff`)
+    /// before indexing `%mem`. Constant bases and proven fold-safe loop/bounded
+    /// ranges fold at compile time or at a preheader guard without crossing a
+    /// 512 MiB boundary.
+    Folded,
+}
+
+impl Addresses {
+    /// True for `Flat` and `Checked`, where a small constant displacement `c`
+    /// may be added outside the 32-bit guest sum without folding.
+    pub fn is_flat(self) -> bool {
+        matches!(self, Self::Flat | Self::Checked)
+    }
+
+    /// True for `Folded` (`guest-fold`, 512 MiB mask `0x1fff_ffff`).
+    pub fn is_folded(self) -> bool {
+        matches!(self, Self::Folded)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2753,6 +2772,7 @@ impl Lx<'_> {
                                     format!("  {me} = zext {t} {me}l to i32"),
                                 )
                             };
+                            let a = self.fold_i32(&a, &format!("{me}af"));
                             let _ = writeln!(
                                 self.body,
                                 "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
@@ -2799,6 +2819,7 @@ impl Lx<'_> {
                             let _ = writeln!(self.body, "  {me}c = icmp eq i64 {me}t, {me}e");
                             self.vga_store_on(*addr, 8, &me, &format!("{me}n"));
                         } else {
+                            let a = self.fold_i32(&a, &format!("{me}af"));
                             let _ = writeln!(
                                 self.body,
                                 "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
@@ -3451,7 +3472,12 @@ impl Lx<'_> {
                         // what comes back from the state after it (Fe::rep_bulk).
                         // Not in a DOS program: its es and ds have a selector's base, and a copy
                         // into the frame buffer is counted (the runtime's dos::copied).
-                        let join = self.native_sse && !self.r.dos && (!*movs || *seg == 3);
+                        // Not under Addresses::Folded: string ops must fold and check 512 MiB
+                        // fold-boundary contiguity via runtime's tcir_rep_movs/tcir_rep_stos.
+                        let join = self.native_sse
+                            && !self.r.dos
+                            && !self.addresses.is_folded()
+                            && (!*movs || *seg == 3);
                         let (host, call, done) =
                             (self.fresh("reph"), self.fresh("repc"), self.fresh("repd"));
                         if join {
@@ -5337,6 +5363,7 @@ pub fn tcir_enter_table(
     bodies: &[String],
     iat_table_sym: Option<&str>,
     existing: &str,
+    folded: bool,
 ) -> String {
     let mut known = std::collections::HashSet::new();
     for line in existing.lines() {
@@ -5368,10 +5395,10 @@ pub fn tcir_enter_table(
     }
     out += "], align 4\n";
     out += &body::shared_enter(row);
-    out += &body::shared_via(row, existing);
+    out += &body::shared_via(row, existing, folded);
     if let Some(iat_sym) = iat_table_sym {
         let combined = format!("{existing}\n{out}");
-        out += &body::shared_via_iat(row, iat_sym, &combined);
+        out += &body::shared_via_iat(row, iat_sym, &combined, folded);
     }
     out
 }
@@ -5383,12 +5410,17 @@ pub fn tcir_enter_only(row: &crate::calls::Row) -> String {
 
 /// Standalone `@tr_via` definition (for JIT execution tests that invoke register-form bodies).
 pub fn tcir_via_only(row: &crate::calls::Row, existing: &str) -> String {
-    body::shared_via(row, existing)
+    body::shared_via(row, existing, false)
+}
+
+/// Standalone `@tr_via` definition with explicit `folded` flag (`Addresses::Folded`).
+pub fn tcir_via_folded(row: &crate::calls::Row, existing: &str, folded: bool) -> String {
+    body::shared_via(row, existing, folded)
 }
 
 /// Standalone `@tr_via_iat` definition (for JIT execution tests verifying direct IAT dispatch).
 pub fn tcir_via_iat_only(row: &crate::calls::Row, iat_table_sym: &str, existing: &str) -> String {
-    body::shared_via_iat(row, iat_table_sym, existing)
+    body::shared_via_iat(row, iat_table_sym, existing, false)
 }
 
 /// Register form for one target, sharing the portable module's resolution and kept entries.
@@ -6003,6 +6035,7 @@ fn primary_entry(r: &Region, leaves: &[&Region], addresses: Addresses) -> Option
     if !r.split
         && mask == 0
         && ops <= recursion_limit
+        && !addresses.is_folded()
         && recurrence::self_loop(r, entry, leaves).is_some()
     {
         return Some(entry);
@@ -6677,6 +6710,7 @@ fn emit_with<'a>(
     let folds = !vga_planar
         && !r.split
         && !bodies_form
+        && !links.addresses.is_folded()
         && links.reads_flags.is_none_or(|m| !m.contains(&r.pc));
     let (recurrence, tail) = match mode {
         EntryMode::Primary(entry) if folds => {
@@ -6773,7 +6807,7 @@ fn emit_with<'a>(
         _ => None,
     };
     let byte_bases = lookup_loop
-        .filter(|_| !guarded_regs && !borrowed_check && !vga_planar)
+        .filter(|_| !guarded_regs && !borrowed_check && !vga_planar && !links.addresses.is_folded())
         .and_then(|edge| ranges::ByteBases::find(r, edge));
     let move_loop = match mode {
         EntryMode::Primary(_) if vmask == 0 && !vga_planar => conditional_move_loop(r),
@@ -6939,7 +6973,7 @@ fn emit_with<'a>(
             links.addresses,
             enable_zext_phis,
             incoming.keys().copied(),
-            need_entry_esp,
+            need_entry_esp && !links.addresses.is_folded(),
             &loop_bases.zext_indices,
             &polled,
         )
@@ -7014,7 +7048,7 @@ fn emit_with<'a>(
                 pending: u32::MAX,
                 resumed: 0,
             });
-        let apart = if links.addresses == Addresses::Wrapping || links.row.is_some() {
+        let apart = if !links.addresses.is_flat() || links.row.is_some() {
             ranges::Apart::default()
         } else {
             ranges::neighbours_apart(&r.blocks[bi])
@@ -7026,7 +7060,9 @@ fn emit_with<'a>(
             links.addresses,
             &apart,
             zext_plan.phis[bi],
-            need_entry_esp && zext_plan.entry_mask & (1 << P_ESP) != 0,
+            need_entry_esp
+                && !links.addresses.is_folded()
+                && zext_plan.entry_mask & (1 << P_ESP) != 0,
         );
         let mut lx = Lx {
             wasm: links.wasm,
@@ -7294,12 +7330,9 @@ fn emit_with<'a>(
         "a chunk that jumps to its siblings isn't the plain function: {head}"
     );
     let mut extra_blocks = match (links.row, frame.as_ref().and_then(|f| f.promote.as_ref())) {
-        (Some(row), Some(p)) if !leave_spills.is_empty() => body::emit_spill_blocks(
-            row,
-            &p.slots,
-            links.addresses == Addresses::Flat,
-            &leave_spills,
-        ),
+        (Some(row), Some(p)) if !leave_spills.is_empty() => {
+            body::emit_spill_blocks(row, &p.slots, links.addresses, &leave_spills)
+        }
         _ => Vec::new(),
     };
     let mut texts: Vec<&mut String> = bodies
@@ -7307,7 +7340,7 @@ fn emit_with<'a>(
         .map(|(body, _)| body)
         .chain(extra_blocks.iter_mut())
         .collect();
-    body::prepend_entry_ret(links.row, r.pc, &mut entry, &texts);
+    body::prepend_entry_ret(links.row, r.pc, links.addresses, &mut entry, &texts);
     body::thread_state(links.row, &mut entry, &mut texts);
     let _ = writeln!(out, "{head}\nentry:");
     if let Some(p) = frame.as_ref().and_then(|f| f.promote.as_ref()) {

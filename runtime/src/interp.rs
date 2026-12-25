@@ -53,10 +53,10 @@ pub use origin::keep_image;
 pub use real::{RealHost, run_real};
 use steppable::absent;
 pub use steppable::{FLAGS_WORD, StepWords, can_step, step_words};
-// tc IR's step helper: only in builds tc IR runs in (lib.rs: `tcir` isn't built under these).
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+// tc IR's step helper: only in builds tc IR runs in (lib.rs: `tcir` isn't built under null_page_check).
+#[cfg(not(feature = "null_page_check"))]
 mod step;
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#[cfg(not(feature = "null_page_check"))]
 pub(crate) use step::step_at;
 
 // ---- Configuration (winapi sets it from the environment, which on the web the page provides).
@@ -1507,7 +1507,7 @@ pub(crate) mod tests;
     test,
     target_arch = "x86_64",
     target_os = "linux",
-    not(any(feature = "guest-fold", feature = "null_page_check"))
+    not(feature = "null_page_check")
 ))]
 mod tests_addr16;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
@@ -1561,7 +1561,7 @@ mod tests_retfw_tc;
 mod tests_retro;
 #[cfg(test)]
 mod tests_smc;
-#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+#[cfg(all(test, not(feature = "null_page_check")))]
 mod tests_step;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod tests_step_native32;
@@ -1569,7 +1569,7 @@ mod tests_step_native32;
     test,
     target_arch = "x86_64",
     target_os = "linux",
-    not(any(feature = "guest-fold", feature = "null_page_check"))
+    not(feature = "null_page_check")
 ))]
 mod tests_step_rows;
 #[cfg(test)]

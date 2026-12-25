@@ -1,12 +1,15 @@
-//! What tc IR mode (tcir.rs) can't be built with. IR-compiled functions add guest addresses to the
-//! memory's base and load and store there themselves, so what these features put into
-//! `Memory::read` and `write` would silently not happen in them: `guest-fold`'s folded addresses,
-//! `null_page_check`'s reports and `tso-atomic`'s acquire loads and release stores.
+//! What tc IR mode (tcir.rs) can and can't be built with. IR-compiled functions add guest
+//! addresses to the memory's base and load and store there themselves, so runtime features that
+//! change guest memory semantics must match how the IR was compiled:
+//! - `null_page_check`: never allowed with IR mode (raw loads/stores skip null-page reports).
+//! - `guest-fold`: allowed ONLY when the IR crate was compiled with `TC_FOLD_LOW=1` (`fold`),
+//!   and a `fold` IR crate is refused when linked against a runtime without `guest-fold`.
+//! - `tso-atomic`: allowed ONLY when the IR crate was compiled with `TC_TSO` (`tso`).
 
 /// In every generated module that has IR-compiled functions, with the number of the IR calling
 /// convention its tc had (exit_kind.rs `ABI`): a compile error if the runtime's is another (the
 /// compiled code and the runtime would read each other's exit kinds and Context layout wrongly,
-/// silently), or if the runtime was built with a feature they'd ignore. (The features are the
+/// silently), or if the runtime was built with a feature mismatch. (The features are the
 /// runtime's, so its build picks the macro; `cfg!` in one macro's body would ask about the
 /// generated crate's.) Without a number: a crate translated before the convention had one.
 #[cfg(not(any(
@@ -16,6 +19,14 @@
 )))]
 #[macro_export]
 macro_rules! ir_mode_check {
+    // A folded IR module requires runtime feature `guest-fold`.
+    (fold $($rest:tt)*) => {
+        compile_error!(
+            "this module was compiled through tc's IR with TC_FOLD_LOW=1 (guest-fold, folding \
+             guest addresses into 512 MiB), but the runtime was built without feature guest-fold; \
+             enable runtime/guest-fold or translate without TC_FOLD_LOW."
+        );
+    };
     // A Windows module whose non-x86 IR was compiled with software TSO ordering (TC_TSO).
     (tso $abi:literal) => {
         $crate::ir_mode_check!($abi);
@@ -75,6 +86,13 @@ macro_rules! ir_mode_check_dos {
 ))]
 #[macro_export]
 macro_rules! ir_mode_check {
+    (fold $($rest:tt)*) => {
+        compile_error!(
+            "this module was compiled through tc's IR with TC_FOLD_LOW=1 (guest-fold, folding \
+             guest addresses into 512 MiB), but the runtime was built without feature guest-fold; \
+             enable runtime/guest-fold or translate without TC_FOLD_LOW."
+        );
+    };
     (tso $abi:literal) => {
         const _: () = assert!(
             $abi == $crate::exit_kind::ABI,
@@ -91,23 +109,83 @@ macro_rules! ir_mode_check {
     };
 }
 
-#[cfg(any(feature = "guest-fold", feature = "null_page_check"))]
+#[cfg(all(
+    feature = "guest-fold",
+    not(any(feature = "null_page_check", feature = "tso-atomic"))
+))]
 #[macro_export]
 macro_rules! ir_mode_check {
+    (fold tso $abi:literal) => {
+        const _: () = assert!(
+            $abi == $crate::exit_kind::ABI,
+            "this module was translated by a tc whose IR calling convention isn't this runtime's \
+             (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
+        );
+    };
+    (fold $abi:literal) => {
+        const _: () = assert!(
+            $abi == $crate::exit_kind::ABI,
+            "this module was translated by a tc whose IR calling convention isn't this runtime's \
+             (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
+        );
+    };
     ($(tso)? $(dos $(planar)?)? $($abi:literal)?) => {
         compile_error!(
+            "this module has functions compiled through tc's IR (TC_IR) without TC_FOLD_LOW=1, \
+             which don't fold guest addresses for the runtime feature guest-fold; translate with \
+             TC_FOLD_LOW=1 or translate without TC_IR."
+        );
+    };
+}
+
+#[cfg(all(
+    feature = "guest-fold",
+    feature = "tso-atomic",
+    not(feature = "null_page_check")
+))]
+#[macro_export]
+macro_rules! ir_mode_check {
+    (fold tso $abi:literal) => {
+        const _: () = assert!(
+            $abi == $crate::exit_kind::ABI,
+            "this module was translated by a tc whose IR calling convention isn't this runtime's \
+             (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
+        );
+    };
+    (fold $($abi:literal)?) => {
+        compile_error!(
+            "this module has functions compiled through tc's IR (TC_IR) without TC_TSO, which \
+             don't do what the runtime feature tso-atomic adds to memory accesses; translate with \
+             TC_TSO=auto/on or translate without TC_IR."
+        );
+    };
+    ($(tso)? $(dos $(planar)?)? $($abi:literal)?) => {
+        compile_error!(
+            "this module has functions compiled through tc's IR (TC_IR) without TC_FOLD_LOW=1, \
+             which don't fold guest addresses for the runtime feature guest-fold; translate with \
+             TC_FOLD_LOW=1 or translate without TC_IR."
+        );
+    };
+}
+
+#[cfg(feature = "null_page_check")]
+#[macro_export]
+macro_rules! ir_mode_check {
+    ($(fold)? $(tso)? $(dos $(planar)?)? $($abi:literal)?) => {
+        compile_error!(
             "this module has functions compiled through tc's IR (TC_IR), which don't do what the \
-             runtime features guest-fold and null_page_check add to memory accesses; \
-             the runtime is built with one of them. Turn it off, or translate without TC_IR."
+             runtime feature null_page_check adds to memory accesses; \
+             the runtime is built with it. Turn it off, or translate without TC_IR."
         );
     };
 }
 
 #[cfg(test)]
 mod tests {
-    /// A module with the check compiles with none of the features and is refused with each; one
-    /// without it (tc writes it only where there are IR functions) compiles with each. rustc
-    /// on this file with the feature set as cargo sets it.
+    /// A module with the check compiles only when its flags match the runtime's features
+    /// (`guest-fold`, `tso-atomic`, `vga_planar`, `null_page_check`); one without it (tc writes
+    /// it only where there are IR functions) compiles with each. rustc on this file with the
+    /// feature set as cargo sets it.
     #[test]
     fn refused_with_each_feature() {
         let dir = std::env::temp_dir().join(format!("ir-mode-check-{}", std::process::id()));
@@ -116,7 +194,7 @@ mod tests {
         let this = concat!(env!("CARGO_MANIFEST_DIR"), "/src/ir_mode.rs");
         // The features the runtime has (a renamed one would leave the check asking about nothing).
         let toml = include_str!("../Cargo.toml");
-        let build = |feature: Option<&str>, check: &str| {
+        let build = |features: &[&str], check: &str| {
             let kinds = concat!(env!("CARGO_MANIFEST_DIR"), "/src/exit_kind.rs");
             let text = format!(
                 "#[path = {kinds:?}]\npub mod exit_kind;\n#[path = {this:?}]\n#[macro_use]\nmod ir_mode;\n{check}\n"
@@ -134,7 +212,7 @@ mod tests {
             .arg("--out-dir")
             .arg(&dir)
             .arg(&src);
-            if let Some(f) = feature {
+            for &f in features {
                 assert!(toml.contains(&format!("\n{f} = [")), "no feature {f}");
                 c.arg("--cfg").arg(format!("feature={f:?}"));
             }
@@ -142,18 +220,24 @@ mod tests {
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
             (out.status.success(), err)
         };
-        let check = &format!("ir_mode_check!({});", crate::exit_kind::ABI);
-        let (ok, err) = build(None, check);
+        let abi = crate::exit_kind::ABI;
+        let check = &format!("ir_mode_check!({abi});");
+        let dos = &format!("ir_mode_check!(dos {abi});");
+        let tso_check = &format!("ir_mode_check!(tso {abi});");
+        let fold_check = &format!("ir_mode_check!(fold {abi});");
+        let fold_tso_check = &format!("ir_mode_check!(fold tso {abi});");
+
+        let (ok, err) = build(&[], check);
         assert!(ok, "{err}");
         // A crate from a tc with another calling convention, or from before it had a number
         // (its compiled code would return EXIT_RET as 4): refused, saying what to do.
         for old in [
-            format!("ir_mode_check!(dos {});", crate::exit_kind::ABI - 1),
+            format!("ir_mode_check!(dos {});", abi - 1),
             "ir_mode_check!();".to_string(),
-            format!("ir_mode_check!({});", crate::exit_kind::ABI - 1),
-            format!("ir_mode_check!({});", crate::exit_kind::ABI + 1),
+            format!("ir_mode_check!({});", abi - 1),
+            format!("ir_mode_check!({});", abi + 1),
         ] {
-            let (ok, err) = build(None, &old);
+            let (ok, err) = build(&[], &old);
             assert!(
                 !ok && err.contains("translate the program again"),
                 "{old}: {err}"
@@ -161,55 +245,98 @@ mod tests {
         }
         // A Windows program has no VGA planes to reach; a DOS one does unless compiled with
         // `--vga-planar` (`dos planar`).
-        let dos = &format!("ir_mode_check!(dos {});", crate::exit_kind::ABI);
-        let dos_planar = &format!("ir_mode_check!(dos planar {});", crate::exit_kind::ABI);
-        let (ok, err) = build(Some("vga_planar"), check);
+        let dos_planar = &format!("ir_mode_check!(dos planar {abi});");
+        let (ok, err) = build(&["vga_planar"], check);
         assert!(ok, "{err}");
-        let (ok, err) = build(None, dos);
+        let (ok, err) = build(&[], dos);
         assert!(ok, "{err}");
-        let (ok, err) = build(None, dos_planar);
+        let (ok, err) = build(&[], dos_planar);
         assert!(ok, "{err}");
-        let (ok, err) = build(Some("vga_planar"), dos_planar);
+        let (ok, err) = build(&["vga_planar"], dos_planar);
         assert!(ok, "dos planar with vga_planar: {err}");
-        let bad_planar = format!("ir_mode_check!(dos planar {});", crate::exit_kind::ABI - 1);
-        let (ok, err) = build(Some("vga_planar"), &bad_planar);
+        let bad_planar = format!("ir_mode_check!(dos planar {});", abi - 1);
+        let (ok, err) = build(&["vga_planar"], &bad_planar);
         assert!(
             !ok && err.contains("translate the program again"),
             "mismatched ABI for dos planar: {err}"
         );
         for f in ["vga_planar", "guest-fold", "null_page_check", "tso-atomic"] {
-            let (ok, err) = build(Some(f), dos);
+            let (ok, err) = build(&[f], dos);
             assert!(!ok && err.contains("without TC_IR"), "{f}: {err}");
             // Each refusal names its own reason.
             let planes = err.contains("VGA planes of the runtime feature vga_planar");
             assert_eq!(planes, f == "vga_planar", "{f}: {err}");
         }
         for f in ["guest-fold", "null_page_check", "tso-atomic"] {
-            let (ok, err) = build(Some(f), dos_planar);
+            let (ok, err) = build(&[f], dos_planar);
             assert!(
                 !ok && err.contains("without TC_IR"),
                 "dos planar with {f}: {err}"
             );
-            let (ok, err) = build(Some(f), check);
-            assert!(!ok && err.contains("without TC_IR"), "{f}: {err}");
-            let (ok, err) = build(Some(f), "");
+            let (ok, err) = build(&[f], check);
+            assert!(!ok && err.contains("translate without TC_IR"), "{f}: {err}");
+            let (ok, err) = build(&[f], "");
             assert!(ok, "{f}, no IR functions: {err}");
         }
         // A Windows IR module compiled with TC_TSO is allowed under tso-atomic (still refused
         // under guest-fold, null_page_check, and mismatched ABI).
-        let tso_check = &format!("ir_mode_check!(tso {});", crate::exit_kind::ABI);
-        let (ok, err) = build(None, tso_check);
+        let (ok, err) = build(&[], tso_check);
         assert!(ok, "{err}");
-        let (ok, err) = build(Some("tso-atomic"), tso_check);
+        let (ok, err) = build(&["tso-atomic"], tso_check);
         assert!(ok, "tso IR must compile under tso-atomic: {err}");
         let (ok, err) = build(
-            Some("tso-atomic"),
-            &format!("ir_mode_check!(tso {});", crate::exit_kind::ABI - 1),
+            &["tso-atomic"],
+            &format!("ir_mode_check!(tso {});", abi - 1),
         );
         assert!(!ok && err.contains("translate the program again"), "{err}");
         for f in ["guest-fold", "null_page_check"] {
-            let (ok, err) = build(Some(f), tso_check);
+            let (ok, err) = build(&[f], tso_check);
             assert!(!ok && err.contains("translate without TC_IR"), "{f}: {err}");
+        }
+        // Folded IR (`fold`) compiles ONLY under `guest-fold` (and is refused without it,
+        // under `tso-atomic` alone, under `guest-fold + tso-atomic`, or under `null_page_check`).
+        let (ok, err) = build(&["guest-fold"], fold_check);
+        assert!(ok, "fold IR must compile under guest-fold: {err}");
+        let (ok, err) = build(
+            &["guest-fold"],
+            &format!("ir_mode_check!(fold {});", abi - 1),
+        );
+        assert!(!ok && err.contains("translate the program again"), "{err}");
+        for fs in [
+            &[][..],
+            &["tso-atomic"][..],
+            &["guest-fold", "tso-atomic"][..],
+            &["null_page_check"][..],
+            &["guest-fold", "null_page_check"][..],
+        ] {
+            let (ok, err) = build(fs, fold_check);
+            assert!(!ok, "fold IR must be refused under {fs:?}: {err}");
+        }
+        // Folded + TSO IR (`fold tso`) compiles under `guest-fold` and `guest-fold + tso-atomic`,
+        // and is refused without `guest-fold` or under `null_page_check`.
+        for fs in [&["guest-fold"][..], &["guest-fold", "tso-atomic"][..]] {
+            let (ok, err) = build(fs, fold_tso_check);
+            assert!(ok, "fold tso IR must compile under {fs:?}: {err}");
+            let (ok, err) = build(fs, &format!("ir_mode_check!(fold tso {});", abi - 1));
+            assert!(!ok && err.contains("translate the program again"), "{err}");
+        }
+        for fs in [
+            &[][..],
+            &["tso-atomic"][..],
+            &["null_page_check"][..],
+            &["guest-fold", "null_page_check"][..],
+            &["guest-fold", "tso-atomic", "null_page_check"][..],
+        ] {
+            let (ok, err) = build(fs, fold_tso_check);
+            assert!(!ok, "fold tso IR must be refused under {fs:?}: {err}");
+        }
+        // Unfolded IR is refused under `guest-fold + tso-atomic`.
+        for c in [check, tso_check, dos] {
+            let (ok, err) = build(&["guest-fold", "tso-atomic"], c);
+            assert!(
+                !ok && err.contains("guest-fold"),
+                "{c} under guest-fold+tso-atomic: {err}"
+            );
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

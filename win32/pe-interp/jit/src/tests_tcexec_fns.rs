@@ -472,6 +472,15 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
 }
 
 pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
+    load_modules_folded(modules, name, entries, false)
+}
+
+pub(crate) fn load_modules_folded(
+    modules: &[&str],
+    name: &str,
+    entries: &[u32],
+    folded: bool,
+) -> Option<Loaded> {
     crate::tests_tcexec_callargs::check(name, modules);
     crate::tests_tcgeneric::check_loaded(name, modules);
     crate::tests_tcwasm::loaded(name, modules, entries);
@@ -516,6 +525,11 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
             let tr = format!("tr_{e:x}");
             shim += &host_row.declare(&tr);
             let tm = format!("tm_{e:x}");
+            let fold_esp = if folded {
+                "  %ef = and i32 %esp, 536870911\n  %ez = zext i32 %ef to i64\n"
+            } else {
+                "  %ez = zext i32 %esp to i64\n"
+            };
             if has_def(&tm) {
                 shim += &host_row.declare(&tm);
                 shim += &format!(
@@ -525,7 +539,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
                      first:\n\
                        %esp_p = getelementptr inbounds i8, ptr %st, i64 24\n\
                        %esp = load i32, ptr %esp_p, align 4\n\
-                       %ez = zext i32 %esp to i64\n\
+                     {fold_esp}\
                        %ep = getelementptr i8, ptr %mem, i64 %ez\n\
                        %er = load i32, ptr %ep, align 1\n\
                        %er64 = zext i32 %er to i64\n\
@@ -548,7 +562,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
                      first:\n\
                        %esp_p = getelementptr inbounds i8, ptr %st, i64 24\n\
                        %esp = load i32, ptr %esp_p, align 4\n\
-                       %ez = zext i32 %esp to i64\n\
+                     {fold_esp}\
                        %ep = getelementptr i8, ptr %mem, i64 %ez\n\
                        %er = load i32, ptr %ep, align 1\n\
                        %er64 = zext i32 %er to i64\n\
@@ -571,7 +585,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     }
     if modules.iter().any(|m| m.contains("@tr_via(")) && !has_def("tr_via") {
         let existing = shim.clone();
-        shim += &llvm::tcir_via_only(host_row, &existing);
+        shim += &llvm::tcir_via_folded(host_row, &existing, folded);
     }
     let mut all_modules: Vec<&str> = modules.to_vec();
     if !shim.is_empty() {
