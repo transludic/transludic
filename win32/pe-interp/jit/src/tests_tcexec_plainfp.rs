@@ -420,3 +420,190 @@ fn any_nan_for_a_nan_only() {
     assert_eq!(first_apart(&around(qnan, 9), &around(neg, 8), 4), Some(7));
     assert_eq!(first_apart(&around(qnan, 9), &around(x, 9), 4), Some(5));
 }
+
+/// Pure `m32fp`-fed x87 chains with default rounding narrow to IEEE-754 `float` (`mulss`/`addss`)
+/// without `cvtss2sd`/`cvtsd2ss`, including loop-carried accumulators seeded with `fldz`.
+#[test]
+fn tc_x87_m32fp_narrowing() {
+    use crate::tests_tcexec_fns::{DATA, Out};
+    use std::collections::HashMap;
+
+    // Loop-carried f32 dot product: sum = 0.0f; for i in 0..4 { sum += a[i] * b[i]; }
+    let loop_dot = || b(|a| {
+        let mut lp = a.create_label();
+        a.xor(ecx, ecx)?;
+        a.fldz()?;
+        a.set_label(&mut lp)?;
+        a.fld(dword_ptr(esi + ecx * 4))?;
+        a.fmul(dword_ptr(esi + ecx * 4 + 16))?;
+        a.faddp(st1, st0)?;
+        a.inc(ecx)?;
+        a.cmp(ecx, 4)?;
+        a.jne(lp)?;
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    // Straight-line m32fp unary + arith chain: sqrt(|-(a * b - c)|)
+    let unary_chain = || b(|a| {
+        a.fld(dword_ptr(esi))?;
+        a.fmul(dword_ptr(esi + 4))?;
+        a.fsub(dword_ptr(esi + 8))?;
+        a.fchs()?;
+        a.fabs()?;
+        a.fsqrt()?;
+        a.fstp(dword_ptr(edi + 4))?;
+        a.ret()
+    });
+
+    // Verify IR and x86-64 asm contain f32 ops and zero fpext/fptrunc / cvtss2sd/cvtsd2ss.
+    for (name, body) in [("loop_dot", loop_dot()), ("unary_chain", unary_chain())] {
+        let mut region = lower_leaf(CODE, body);
+        region.entries.retain(|&(pc, _)| pc == region.pc);
+        let mut dmap = HashMap::new();
+        for (bi, blk) in region.blocks.iter().enumerate() {
+            dmap.insert(blk.pc, if name == "loop_dot" && bi > 0 { 1 } else { 0 });
+        }
+        let depths = HashMap::from([(region.pc, dmap)]);
+        let ll = llvm::module_tc_addressed(
+            &[&region],
+            &|_| None,
+            true,
+            Some(&depths),
+            Default::default(),
+        );
+        assert!(ll.contains("fmul float"), "{name}: missing fmul float in\n{ll}");
+        assert!(!ll.contains("fpext float"), "{name}: unexpected fpext in\n{ll}");
+        assert!(!ll.contains("fptrunc double"), "{name}: unexpected fptrunc in\n{ll}");
+        if tools("tc_x87_m32fp_narrowing") {
+            let got = host(name, &ll);
+            assert!(count(&got, "mulss") >= 1, "{name}: missing mulss in {got:?}");
+            assert_eq!(count(&got, "cvtss2sd"), 0, "{name}: cvtss2sd in {got:?}");
+            assert_eq!(count(&got, "cvtsd2ss"), 0, "{name}: cvtsd2ss in {got:?}");
+        }
+    }
+
+    // Verify runtime execution matches IEEE-754 f32 semantics (Clang-equivalent float).
+    let inputs: [([f32; 4], [f32; 4]); 3] = [
+        ([1.5, -2.25, 0.75, 4.0], [2.0, 0.5, -4.0, 1.25]),
+        ([1e-3, 3.0, -7.5, 0.125], [0.5, 1.5, 2.0, -8.0]),
+        ([0.0, -0.0, 100.0, 0.25], [1.0, 2.0, 0.01, 4.0]),
+    ];
+    check_ir(
+        "tc_x87_m32fp_narrowing_exec",
+        vec![fun("loop_dot", loop_dot(), vec![])],
+        inputs.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                let (xs, ys) = inputs[k];
+                for i in 0..4 {
+                    ctx.memory.write::<f32>(DATA + i as u32 * 4, xs[i]);
+                    ctx.memory.write::<f32>(DATA + 16 + i as u32 * 4, ys[i]);
+                }
+            },
+            oracle: &|_, k, c: &Out, _| {
+                let (xs, ys) = inputs[k];
+                let want = (0..4).fold(0.0f32, |acc, i| acc + xs[i] * ys[i]);
+                let got = f32::from_bits(u32::from_le_bytes(c.mem[0x100..0x104].try_into().unwrap()));
+                if got.to_bits() == want.to_bits() {
+                    Vec::new()
+                } else {
+                    vec![format!("row {k}: got {got} ({:#x}), want {want} ({:#x})", got.to_bits(), want.to_bits())]
+                }
+            },
+        },
+        |_| {},
+    );
+}
+
+/// Near-misses that must NOT narrow to `float`: `fild i32` (loses precision past 2^24),
+/// `m64fp` loads/stores, `fistp`, and directed rounding (`fldcw`). A mixed function narrows
+/// only its independent `m32fp` chain while leaving its `fild i32` chain in `double`.
+#[test]
+fn tc_x87_m32fp_nearmisses_stay_double() {
+    use crate::tests_tcexec_fns::{DATA, Out};
+    use std::collections::HashMap;
+
+    // fild i32 + fld m32fp: 16777217 + (-16777216.0f32) == 1.0 in double, 0.0 if narrowed early!
+    let fild_add = || b(|a| {
+        a.fild(dword_ptr(esi))?;
+        a.fadd(dword_ptr(esi + 4))?;
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    // m64fp source mixed with m32fp store
+    let m64_load = b(|a| {
+        a.fld(qword_ptr(esi + 8))?;
+        a.fadd(dword_ptr(esi + 4))?;
+        a.fstp(dword_ptr(edi))?;
+        a.ret()
+    });
+    // m32fp inputs stored to m64fp
+    let m64_store = b(|a| {
+        a.fld(dword_ptr(esi))?;
+        a.fmul(dword_ptr(esi + 4))?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.ret()
+    });
+    // Mixed independent chains: fild chain stays double, independent m32fp chain narrows!
+    let mixed = b(|a| {
+        a.fild(dword_ptr(esi))?;
+        a.fadd(dword_ptr(esi + 4))?;
+        a.fstp(dword_ptr(edi))?;
+        a.fld(dword_ptr(esi + 16))?;
+        a.fmul(dword_ptr(esi + 20))?;
+        a.fstp(dword_ptr(edi + 4))?;
+        a.ret()
+    });
+
+    for (name, body) in [("fild_add", fild_add()), ("m64_load", m64_load), ("m64_store", m64_store)] {
+        let region = lower_leaf(CODE, body);
+        let depths = HashMap::from([(region.pc, HashMap::from([(region.pc, 0usize)]))]);
+        let ll = llvm::module_tc_addressed(
+            &[&region],
+            &|_| None,
+            true,
+            Some(&depths),
+            Default::default(),
+        );
+        assert!(!ll.contains("fadd float") && !ll.contains("fmul float"), "{name}: narrowed unexpectedly in\n{ll}");
+    }
+
+    // Mixed: must have BOTH fadd double (from fild) AND fmul float (from independent m32fp)!
+    {
+        let region = lower_leaf(CODE, mixed);
+        let depths = HashMap::from([(region.pc, HashMap::from([(region.pc, 0usize)]))]);
+        let ll = llvm::module_tc_addressed(
+            &[&region],
+            &|_| None,
+            true,
+            Some(&depths),
+            Default::default(),
+        );
+        assert!(ll.contains("fadd double"), "mixed: fild chain did not stay double in\n{ll}");
+        assert!(ll.contains("fmul float"), "mixed: independent m32fp chain did not narrow in\n{ll}");
+    }
+
+    // Execute fild_add with 16777217 + (-16777216.0f32): must produce 1.0f32 exactly!
+    check_ir(
+        "tc_x87_fild_precision_preserved",
+        vec![fun("fild_add", fild_add(), vec![])],
+        1,
+        &Hooks {
+            prep: &|_, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                ctx.memory.write::<i32>(DATA, 16_777_217);
+                ctx.memory.write::<f32>(DATA + 4, -16_777_216.0);
+            },
+            oracle: &|_, _, c: &Out, _| {
+                let got = f32::from_bits(u32::from_le_bytes(c.mem[0x100..0x104].try_into().unwrap()));
+                if got == 1.0 {
+                    Vec::new()
+                } else {
+                    vec![format!("fild precision lost: got {got}, want 1.0")]
+                }
+            },
+        },
+        |_| {},
+    );
+}

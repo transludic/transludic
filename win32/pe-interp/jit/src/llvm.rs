@@ -369,6 +369,7 @@ struct Lx<'a> {
     depths: Option<&'a HashMap<u32, usize>>,
     depth: Option<usize>,
     bad_depth: bool,
+    f32_plan: Option<&'a X87F32Plan>,
     modes: &'a HashMap<(usize, usize), Option<u32>>,
     rc: Option<u32>,
     r: &'a Region,
@@ -1015,6 +1016,34 @@ impl Lx<'_> {
         }
     }
 
+    fn x87_is_f32(&self) -> bool {
+        self.f32_plan
+            .is_some_and(|p| p.is_f32(self.bi, self.at))
+    }
+
+    fn x87_src_f32(&mut self, src: FSrc, me: &str) -> String {
+        match src {
+            FSrc::St(k) => {
+                let d = self.depth.unwrap();
+                self.bad_depth |= k as usize >= d;
+                let s = d.saturating_sub(1 + k as usize);
+                let _ = writeln!(self.body, "  {me}y = load float, ptr %fs{s}, align 4");
+                format!("{me}y")
+            }
+            FSrc::F32(v) => {
+                let v = self.val(v);
+                let _ = writeln!(self.body, "  {me}cf = bitcast i32 {v} to float");
+                format!("{me}cf")
+            }
+            FSrc::F64(lo, hi) => {
+                let bits = exact_f32_const(&self.r.blocks[self.bi].ops, lo, hi)
+                    .expect("f32 plan constant");
+                format!("0x{bits:016X}")
+            }
+            FSrc::Mem64(_) | FSrc::I32(_) => unreachable!("non-f32 source in f32 plan"),
+        }
+    }
+
     fn x87(&mut self, x: &X87, me: &str) {
         match *x {
             X87::LoadF64(addr) | X87::StoreF64(addr) => {
@@ -1046,21 +1075,63 @@ impl Lx<'_> {
                 }
             }
             X87::PushF32(v) => {
+                if self.x87_is_f32() {
+                    let d = self.depth.unwrap();
+                    self.bad_depth |= d >= 8;
+                    let v = self.val(v);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}f = bitcast i32 {v} to float\n  store float {me}f, ptr %fs{d}, align 4"
+                    );
+                    self.depth = Some(d + 1);
+                    return;
+                }
                 let v = self.val(v);
                 self.extend32(&v, me);
                 self.x87_push(&format!("{me}e"), &format!("{me}_"));
             }
             X87::PushF64(lo, hi) => {
+                if self.x87_is_f32() {
+                    let d = self.depth.unwrap();
+                    self.bad_depth |= d >= 8;
+                    let bits = exact_f32_const(&self.r.blocks[self.bi].ops, lo, hi)
+                        .expect("f32 plan constant");
+                    let _ = writeln!(self.body, "  store float 0x{bits:016X}, ptr %fs{d}, align 4");
+                    self.depth = Some(d + 1);
+                    return;
+                }
                 self.join64(lo, hi, me);
                 let _ = writeln!(self.body, "  {me}w = bitcast i64 {me}yw to double");
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
             X87::PushSt(k) => {
+                if self.x87_is_f32() {
+                    let d = self.depth.unwrap();
+                    self.bad_depth |= d >= 8 || k as usize >= d;
+                    let s = d.saturating_sub(1 + k as usize);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}w = load float, ptr %fs{s}, align 4\n  store float {me}w, ptr %fs{d}, align 4"
+                    );
+                    self.depth = Some(d + 1);
+                    return;
+                }
                 self.st_ptr(k, &format!("{me}p"));
                 let _ = writeln!(self.body, "  {me}w = load double, ptr {me}p, align 8");
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
             X87::SetSt(k) => {
+                if self.x87_is_f32() {
+                    let d = self.depth.unwrap();
+                    self.bad_depth |= d == 0 || k as usize >= d;
+                    let s = d.saturating_sub(1);
+                    let dst = d.saturating_sub(1 + k as usize);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}w = load float, ptr %fs{s}, align 4\n  store float {me}w, ptr %fs{dst}, align 4"
+                    );
+                    return;
+                }
                 self.st_ptr(0, &format!("{me}s"));
                 self.st_ptr(k, &format!("{me}d"));
                 let _ = writeln!(
@@ -1120,6 +1191,16 @@ impl Lx<'_> {
             }
             // irsimd: fcomi, fucomi (ir::X87::Comi): st(0) against st(i), as Sd::Cmp's bits.
             X87::Comi(k) => {
+                if self.x87_is_f32() {
+                    let d = self.depth.unwrap();
+                    self.bad_depth |= d == 0 || k as usize >= d;
+                    let (s0, sk) = (d.saturating_sub(1), d.saturating_sub(1 + k as usize));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}x = load float, ptr %fs{s0}, align 4\n  {me}y = load float, ptr %fs{sk}, align 4\n  {me}un = fcmp uno float {me}x, {me}y\n  {me}lt = fcmp olt float {me}x, {me}y\n  {me}eq = fcmp oeq float {me}x, {me}y\n  {me}c0 = select i1 {me}eq, i32 64, i32 0\n  {me}c1 = select i1 {me}lt, i32 1, i32 {me}c0\n  {me} = select i1 {me}un, i32 69, i32 {me}c1"
+                    );
+                    return;
+                }
                 let (p0, pk) = (format!("{me}p0"), format!("{me}pk"));
                 self.st_ptr(0, &p0);
                 self.st_ptr(k, &pk);
@@ -1130,6 +1211,17 @@ impl Lx<'_> {
             }
             // irsimd: fcmovcc (ir::X87::Cmov): st(0) = st(i) when the condition holds.
             X87::Cmov(c, k) => {
+                if self.x87_is_f32() {
+                    let d = self.depth.unwrap();
+                    self.bad_depth |= d == 0 || k as usize >= d;
+                    let (s0, sk) = (d.saturating_sub(1), d.saturating_sub(1 + k as usize));
+                    let c = self.val(c);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}x = load float, ptr %fs{s0}, align 4\n  {me}y = load float, ptr %fs{sk}, align 4\n  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, float {me}y, float {me}x\n  store float {me}r, ptr %fs{s0}, align 4"
+                    );
+                    return;
+                }
                 let c = self.val(c);
                 let (p0, pk) = (format!("{me}p0"), format!("{me}pk"));
                 self.st_ptr(0, &p0);
@@ -1167,6 +1259,16 @@ impl Lx<'_> {
                 self.store_state(S_FTOP, &t);
             }
             X87::St0F32 => {
+                if self.x87_is_f32() {
+                    let d = self.depth.unwrap();
+                    self.bad_depth |= d == 0;
+                    let s = d.saturating_sub(1);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}f = load float, ptr %fs{s}, align 4\n  {me} = bitcast float {me}f to i32"
+                    );
+                    return;
+                }
                 self.st_ptr(0, &format!("{me}p"));
                 let _ = writeln!(self.body, "  {me}d = load double, ptr {me}p, align 8");
                 let src = if self.rc == Some(0) {
@@ -1255,6 +1357,20 @@ impl Lx<'_> {
                 self.x87_push(&format!("{me}d"), &format!("{me}_"));
             }
             X87::Xch(k) => {
+                if let Some((f0, fk)) = self.f32_plan.and_then(|p| p.xch_f32(self.bi, self.at))
+                    && (f0 || fk)
+                {
+                    let d = self.depth.unwrap();
+                    self.bad_depth |= d == 0 || k as usize >= d;
+                    let (s0, sk) = (d.saturating_sub(1), d.saturating_sub(1 + k as usize));
+                    let (t0, p0, a0) = if f0 { ("float", "fs", 4) } else { ("double", "f", 8) };
+                    let (tk, pk, ak) = if fk { ("float", "fs", 4) } else { ("double", "f", 8) };
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}x = load {t0}, ptr %{p0}{s0}, align {a0}\n  {me}y = load {tk}, ptr %{pk}{sk}, align {ak}\n  store {t0} {me}x, ptr %{p0}{sk}, align {a0}\n  store {tk} {me}y, ptr %{pk}{s0}, align {ak}"
+                    );
+                    return;
+                }
                 self.st_ptr(0, &format!("{me}a"));
                 self.st_ptr(k, &format!("{me}b"));
                 let _ = writeln!(
@@ -1266,6 +1382,30 @@ impl Lx<'_> {
                 self.x87_int(*x, me);
             }
             X87::Arith(op, d, src) => {
+                if self.x87_is_f32() {
+                    let depth = self.depth.unwrap();
+                    self.bad_depth |= d as usize >= depth;
+                    let dst = depth.saturating_sub(1 + d as usize);
+                    let _ = writeln!(self.body, "  {me}x = load float, ptr %fs{dst}, align 4");
+                    let y = self.x87_src_f32(src, me);
+                    let x = format!("{me}x");
+                    let (a, b) = if matches!(op, FOp::SubR | FOp::DivR) {
+                        (y, x)
+                    } else {
+                        (x, y)
+                    };
+                    let ins = match op {
+                        FOp::Add => "fadd",
+                        FOp::Sub | FOp::SubR => "fsub",
+                        FOp::Mul => "fmul",
+                        FOp::Div | FOp::DivR => "fdiv",
+                    };
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}rf = {ins} float {a}, {b}\n  store float {me}rf, ptr %fs{dst}, align 4"
+                    );
+                    return;
+                }
                 // x = st(d), y = the source, (a, b) the interpreter's operands (reversed for
                 // fsubr/fdivr), r = a op b.
                 let p = format!("{me}p");
@@ -1298,6 +1438,32 @@ impl Lx<'_> {
                 let _ = writeln!(self.body, "  store double {me}rf, ptr {p}, align 8");
             }
             X87::Un(op) => {
+                if self.x87_is_f32() {
+                    let depth = self.depth.unwrap();
+                    self.bad_depth |= depth == 0;
+                    let s = depth.saturating_sub(1);
+                    let _ = writeln!(self.body, "  {me}xf = load float, ptr %fs{s}, align 4");
+                    match op {
+                        FUn::Chs => {
+                            let _ = writeln!(self.body, "  {me}rf = fneg float {me}xf");
+                        }
+                        FUn::Abs => {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}rf = call float @llvm.fabs.f32(float {me}xf)"
+                            );
+                        }
+                        FUn::Sqrt => {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}rf = call float @llvm.sqrt.f32(float {me}xf)"
+                            );
+                        }
+                        _ => unreachable!("non-f32 unary op in f32 plan"),
+                    }
+                    let _ = writeln!(self.body, "  store float {me}rf, ptr %fs{s}, align 4");
+                    return;
+                }
                 let p = format!("{me}p");
                 self.st_ptr(0, &p);
                 let _ = writeln!(self.body, "  {me}xf = load double, ptr {p}, align 8");
@@ -1334,6 +1500,18 @@ impl Lx<'_> {
                 let _ = writeln!(self.body, "  store double {me}rf, ptr {p}, align 8");
             }
             X87::Com(src) => {
+                if self.x87_is_f32() {
+                    let depth = self.depth.unwrap();
+                    self.bad_depth |= depth == 0;
+                    let s = depth.saturating_sub(1);
+                    let _ = writeln!(self.body, "  {me}af = load float, ptr %fs{s}, align 4");
+                    let b = self.x87_src_f32(src, me);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}lt = fcmp olt float {me}af, {b}\n  {me}eq = fcmp oeq float {me}af, {b}\n  {me}gt = fcmp ogt float {me}af, {b}\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
+                    );
+                    return;
+                }
                 // x = st(0), y = the source; st(0) < y ? C0 : == ? C3 : > ? 0 : C3|C2|C0
                 // (unordered; runtime fpu.rs FPU::compared).
                 let p = format!("{me}p");
@@ -3420,6 +3598,409 @@ fn tc_base(off: u32) -> (&'static str, u32) {
     }
 }
 
+/// Whether `(lo, hi)` are constant words forming a finite double that is
+/// exactly representable in IEEE-754 `f32` (e.g. `fldz`, `fld1`, exact powers/halves).
+fn exact_f32_const(ops: &[Op], lo: V, hi: V) -> Option<u64> {
+    let (&Op::Const(cl), &Op::Const(ch)) = (&ops[lo as usize], &ops[hi as usize]) else {
+        return None;
+    };
+    let bits = (u64::from(ch) << 32) | u64::from(cl);
+    let d = f64::from_bits(bits);
+    let f = d as f32;
+    (d.is_finite() && (f as f64).to_bits() == bits).then_some(bits)
+}
+
+/// Def-use narrowing plan for static-depth x87 stack values (`%fs0..%fs7`).
+/// Each x87 value node (op def or block-entry slot phi) belongs to a union-find
+/// equivalence class. A class narrows to IEEE-754 `float` iff every definition
+/// in it is `m32fp` (`PushF32`), an exact finite `f32` constant, or an `f32`
+/// arithmetic/copy/compare op under default round-to-nearest (`rc == 0`), and
+/// every consumer in it is `St0F32` (under `rc == 0`), `Com`/`Comi`, or another
+/// `f32` op — never `m64fp`, `fild`, `fistp`, directed rounding, trig, or a CPU
+/// stack boundary (`exchange`).
+struct X87F32Plan {
+    f32_ops: HashMap<(usize, usize), bool>,
+    xch_ops: HashMap<(usize, usize), (bool, bool)>,
+    any: bool,
+}
+
+impl X87F32Plan {
+    fn is_f32(&self, bi: usize, at: usize) -> bool {
+        self.f32_ops.get(&(bi, at)).copied().unwrap_or(false)
+    }
+
+    fn xch_f32(&self, bi: usize, at: usize) -> Option<(bool, bool)> {
+        self.xch_ops.get(&(bi, at)).copied()
+    }
+
+    fn any_narrow(&self) -> bool {
+        self.any
+    }
+
+    fn analyze(
+        r: &Region,
+        depths: &HashMap<u32, usize>,
+        modes: &HashMap<(usize, usize), Option<u32>>,
+    ) -> Option<Self> {
+        struct Uf {
+            parent: Vec<usize>,
+            wide: Vec<bool>,
+        }
+        impl Uf {
+            fn new_node(&mut self, wide: bool) -> usize {
+                let id = self.parent.len();
+                self.parent.push(id);
+                self.wide.push(wide);
+                id
+            }
+            fn find(&mut self, mut x: usize) -> usize {
+                while self.parent[x] != x {
+                    self.parent[x] = self.parent[self.parent[x]];
+                    x = self.parent[x];
+                }
+                x
+            }
+            fn taint(&mut self, x: usize) {
+                let rx = self.find(x);
+                self.wide[rx] = true;
+            }
+            fn union(&mut self, a: usize, b: usize) {
+                let (ra, rb) = (self.find(a), self.find(b));
+                if ra != rb {
+                    self.parent[rb] = ra;
+                    self.wide[ra] |= self.wide[rb];
+                }
+            }
+            fn is_f32(&mut self, x: usize) -> bool {
+                let r = self.find(x);
+                !self.wide[r]
+            }
+        }
+
+        let nb = r.blocks.len();
+        let mut entry_d = Vec::with_capacity(nb);
+        let mut uf = Uf {
+            parent: Vec::new(),
+            wide: Vec::new(),
+        };
+        let mut phis: Vec<[usize; 8]> = Vec::with_capacity(nb);
+        for b in &r.blocks {
+            let d = *depths.get(&b.pc)?;
+            if d > 8 {
+                return None;
+            }
+            entry_d.push(d);
+            let mut row = [0usize; 8];
+            for slot in row.iter_mut().take(d) {
+                *slot = uf.new_node(false);
+            }
+            phis.push(row);
+        }
+        // Any slot live at an external entry comes from the runtime CPU stack (`double`).
+        for s in 0..entry_d[0] {
+            uf.taint(phis[0][s]);
+        }
+        for &(_, b) in &r.entries {
+            let bi = b as usize;
+            if bi < nb {
+                for s in 0..entry_d[bi] {
+                    uf.taint(phis[bi][s]);
+                }
+            }
+        }
+
+        let mut op_nodes: Vec<((usize, usize), usize)> = Vec::new();
+        let mut xch_nodes: Vec<((usize, usize), (usize, usize))> = Vec::new();
+
+        for (bi, b) in r.blocks.iter().enumerate() {
+            let mut d = entry_d[bi];
+            let mut cur = phis[bi];
+            for (v, op) in b.ops.iter().enumerate() {
+                let rc = modes
+                    .get(&(bi, v))
+                    .copied()
+                    .unwrap_or_else(|| (!predicate::conversion(op)).then_some(0));
+                let nearest = rc == Some(0);
+                match op {
+                    Op::StoreState(S_FTOP, x) => {
+                        if !matches!(b.ops[*x as usize], Op::Const(8)) {
+                            return None;
+                        }
+                        d = 0;
+                    }
+                    Op::X87(x) => match *x {
+                        X87::PushF32(_) => {
+                            if d >= 8 {
+                                return None;
+                            }
+                            let n = uf.new_node(false);
+                            cur[d] = n;
+                            d += 1;
+                            op_nodes.push(((bi, v), n));
+                        }
+                        X87::PushF64(lo, hi) => {
+                            if d >= 8 {
+                                return None;
+                            }
+                            let wide = exact_f32_const(&b.ops, lo, hi).is_none();
+                            let n = uf.new_node(wide);
+                            cur[d] = n;
+                            d += 1;
+                            op_nodes.push(((bi, v), n));
+                        }
+                        X87::LoadF64(_)
+                        | X87::PushI32(_)
+                        | X87::PushI64(_, _)
+                        | X87::PushF80(_, _, _) => {
+                            if d >= 8 {
+                                return None;
+                            }
+                            let n = uf.new_node(true);
+                            cur[d] = n;
+                            d += 1;
+                        }
+                        X87::PushSt(k) => {
+                            if d >= 8 || k as usize >= d {
+                                return None;
+                            }
+                            let src = cur[d - 1 - k as usize];
+                            let n = uf.new_node(false);
+                            uf.union(n, src);
+                            cur[d] = n;
+                            d += 1;
+                            op_nodes.push(((bi, v), n));
+                        }
+                        X87::SetSt(k) => {
+                            if d == 0 || k as usize >= d {
+                                return None;
+                            }
+                            let src = cur[d - 1];
+                            let n = uf.new_node(false);
+                            uf.union(n, src);
+                            cur[d - 1 - k as usize] = n;
+                            op_nodes.push(((bi, v), n));
+                        }
+                        X87::Pop => {
+                            if d == 0 {
+                                return None;
+                            }
+                            d -= 1;
+                        }
+                        X87::Xch(k) => {
+                            if d == 0 || k as usize >= d {
+                                return None;
+                            }
+                            let (s0, sk) = (d - 1, d - 1 - k as usize);
+                            xch_nodes.push(((bi, v), (cur[s0], cur[sk])));
+                            cur.swap(s0, sk);
+                        }
+                        X87::St0F32 => {
+                            if d == 0 {
+                                return None;
+                            }
+                            let a = cur[d - 1];
+                            if !nearest {
+                                uf.taint(a);
+                            }
+                            op_nodes.push(((bi, v), a));
+                        }
+                        X87::StoreF64(_)
+                        | X87::St0Lo
+                        | X87::St0Hi
+                        | X87::St0I16
+                        | X87::St0I32
+                        | X87::St0I64Lo
+                        | X87::St0I64Hi => {
+                            if d == 0 {
+                                return None;
+                            }
+                            uf.taint(cur[d - 1]);
+                        }
+                        X87::Arith(_, k, src) => {
+                            if k as usize >= d {
+                                return None;
+                            }
+                            let dst = d - 1 - k as usize;
+                            let old = cur[dst];
+                            let n = uf.new_node(!nearest);
+                            uf.union(n, old);
+                            match src {
+                                FSrc::St(s) => {
+                                    if s as usize >= d {
+                                        return None;
+                                    }
+                                    uf.union(n, cur[d - 1 - s as usize]);
+                                }
+                                FSrc::F32(_) => {}
+                                FSrc::F64(lo, hi) => {
+                                    if exact_f32_const(&b.ops, lo, hi).is_none() {
+                                        uf.taint(n);
+                                    }
+                                }
+                                FSrc::Mem64(_) | FSrc::I32(_) => uf.taint(n),
+                            }
+                            cur[dst] = n;
+                            op_nodes.push(((bi, v), n));
+                        }
+                        X87::Un(uop) => {
+                            if d == 0 {
+                                return None;
+                            }
+                            let ok = match uop {
+                                FUn::Chs | FUn::Abs => true,
+                                FUn::Sqrt => nearest,
+                                FUn::Round | FUn::Sin | FUn::Cos | FUn::Tan => false,
+                            };
+                            let old = cur[d - 1];
+                            let n = uf.new_node(!ok);
+                            uf.union(n, old);
+                            cur[d - 1] = n;
+                            op_nodes.push(((bi, v), n));
+                        }
+                        X87::Com(src) => {
+                            if d == 0 {
+                                return None;
+                            }
+                            let a = cur[d - 1];
+                            match src {
+                                FSrc::St(s) => {
+                                    if s as usize >= d {
+                                        return None;
+                                    }
+                                    uf.union(a, cur[d - 1 - s as usize]);
+                                }
+                                FSrc::F32(_) => {}
+                                FSrc::F64(lo, hi) => {
+                                    if exact_f32_const(&b.ops, lo, hi).is_none() {
+                                        uf.taint(a);
+                                    }
+                                }
+                                FSrc::Mem64(_) | FSrc::I32(_) => uf.taint(a),
+                            }
+                            op_nodes.push(((bi, v), a));
+                        }
+                        X87::Comi(k) => {
+                            if d == 0 || k as usize >= d {
+                                return None;
+                            }
+                            let a = cur[d - 1];
+                            let b_node = cur[d - 1 - k as usize];
+                            uf.union(a, b_node);
+                            op_nodes.push(((bi, v), a));
+                        }
+                        X87::Cmov(_, k) => {
+                            if d == 0 || k as usize >= d {
+                                return None;
+                            }
+                            let old = cur[d - 1];
+                            let src = cur[d - 1 - k as usize];
+                            let n = uf.new_node(false);
+                            uf.union(n, old);
+                            uf.union(n, src);
+                            cur[d - 1] = n;
+                            op_nodes.push(((bi, v), n));
+                        }
+                        X87::Patan | X87::Prem(_) => {
+                            if d < 2 {
+                                return None;
+                            }
+                            uf.taint(cur[d - 1]);
+                            uf.taint(cur[d - 2]);
+                        }
+                        X87::Rt(f) => {
+                            if d == 0 || (f != X87Rt::F2xm1 && d < 2) {
+                                return None;
+                            }
+                            uf.taint(cur[d - 1]);
+                            if f != X87Rt::F2xm1 {
+                                uf.taint(cur[d - 2]);
+                            }
+                        }
+                        X87::Xam => {
+                            if d > 0 {
+                                uf.taint(cur[d - 1]);
+                            }
+                        }
+                    },
+                    Op::FpuImage(k, _) => {
+                        for &node in cur.iter().take(d) {
+                            uf.taint(node);
+                        }
+                        let after = match k {
+                            FpuImage::Save(_) => 0,
+                            FpuImage::Bld | FpuImage::Xtract => d + 1,
+                            FpuImage::Bstp => d.checked_sub(1)?,
+                            _ => d,
+                        };
+                        if after > 8 {
+                            return None;
+                        }
+                        d = after;
+                        for slot in cur.iter_mut().take(d) {
+                            *slot = uf.new_node(true);
+                        }
+                    }
+                    Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. } => {
+                        for &node in cur.iter().take(d) {
+                            uf.taint(node);
+                        }
+                    }
+                    Op::Br(t) | Op::BrIf(_, t) => match t {
+                        Target::Out(_) => {
+                            for &node in cur.iter().take(d) {
+                                uf.taint(node);
+                            }
+                        }
+                        Target::Block(e) => {
+                            let to = e.to as usize;
+                            if entry_d[to] != d {
+                                return None;
+                            }
+                            for s in 0..d {
+                                uf.union(cur[s], phis[to][s]);
+                            }
+                        }
+                    },
+                    Op::Call(c) => {
+                        for &node in cur.iter().take(d) {
+                            uf.taint(node);
+                        }
+                        if let Some(cont) = c.cont {
+                            let to = cont as usize;
+                            for s in 0..entry_d[to] {
+                                uf.taint(phis[to][s]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut f32_ops = HashMap::new();
+        let mut any = false;
+        for (key, node) in op_nodes {
+            if uf.is_f32(node) {
+                f32_ops.insert(key, true);
+                any = true;
+            }
+        }
+        let mut xch_ops = HashMap::new();
+        for (key, (n0, nk)) in xch_nodes {
+            let (f0, fk) = (uf.is_f32(n0), uf.is_f32(nk));
+            if f0 || fk {
+                xch_ops.insert(key, (f0, fk));
+                any = true;
+            }
+        }
+        Some(Self {
+            f32_ops,
+            xch_ops,
+            any,
+        })
+    }
+}
+
 // CPU TOP is the base below the mapped values. At CPU boundaries
 // take the live slots off the CPU stack or push them back in Rust order.
 fn exchange(out: &mut String, d: usize, take: bool, tag: &str) {
@@ -3974,6 +4555,9 @@ fn module_tc_inner(
                 s += &format!("declare {t} {name}{t}, {t})\n");
             }
         }
+    }
+    if s.contains("@llvm.fabs.f32(") {
+        s += "declare float @llvm.fabs.f32(float)\n";
     }
     if s.contains("@llvm.sqrt.v4f32(") {
         s += "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\n";
@@ -5033,6 +5617,9 @@ fn emit_with<'a>(
     };
     let r = divided.as_ref().map_or(r, |(_, copy)| copy);
     let modes = predicate::rounding(r);
+    let f32_plan = depths
+        .filter(|_| tc.is_some())
+        .and_then(|d| X87F32Plan::analyze(r, d, &modes));
     let calls: Vec<_> = if let Some(abis) = links.signatures
         && !abis.is_empty()
         && self_loop.is_none()
@@ -5196,6 +5783,7 @@ fn emit_with<'a>(
             depths,
             depth: depth_at(r.blocks[bi].pc),
             bad_depth: false,
+            f32_plan: f32_plan.as_ref(),
             modes: &modes,
             rc: Some(0),
             index_alias: None,
@@ -5419,6 +6007,11 @@ fn emit_with<'a>(
     let mut texts: Vec<&mut String> = bodies.iter_mut().map(|(body, _)| body).collect();
     body::thread_state(links.row, &mut entry, &mut texts);
     let _ = writeln!(out, "{head}\nentry:");
+    if f32_plan.as_ref().is_some_and(X87F32Plan::any_narrow) {
+        for k in 0..8 {
+            let _ = writeln!(out, "  %fs{k} = alloca float, align 4");
+        }
+    }
     for bi in link_slots {
         let _ = writeln!(
             out,
