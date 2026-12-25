@@ -864,16 +864,7 @@ pub fn ordinal318(ctx: &mut Context, left: u32, right: u32, out: u32) -> u32 {
 
 fn parse_bstr_f64(ctx: &Context, bstr: u32) -> Result<f64, u32> {
     let s = read_bstr_string(ctx, bstr).ok_or(DISP_E_TYPEMISMATCH)?;
-    let t = s.trim();
-    if t.is_empty() {
-        return Err(DISP_E_TYPEMISMATCH);
-    }
-    let v = t.parse::<f64>().map_err(|_| DISP_E_TYPEMISMATCH)?;
-    if v.is_finite() {
-        Ok(v)
-    } else {
-        Err(DISP_E_OVERFLOW)
-    }
+    super::variant::parse_ole_number_f64(&s)
 }
 
 fn var_as_f64(ctx: &Context, raw: &[u8; 16]) -> Result<f64, u32> {

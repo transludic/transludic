@@ -19,6 +19,8 @@ const VT_EMPTY: u16 = 0;
 const VT_NULL: u16 = 1;
 const VT_I2: u16 = 2;
 const VT_I4: u16 = 3;
+const VT_R4: u16 = 4;
+const VT_R8: u16 = 5;
 const VT_BSTR: u16 = 8;
 const VT_DISPATCH: u16 = 9;
 const VT_ERROR: u16 = 10;
@@ -34,7 +36,9 @@ const VT_UI8: u16 = 21;
 const VT_INT: u16 = 22;
 const VT_UINT: u16 = 23;
 const VT_BYREF: u16 = 0x4000;
+const VT_RESERVED: u16 = 0x8000;
 const VARIANT_NOVALUEPROP: u16 = 0x0001;
+const VARCMP_EQ: u32 = 1;
 
 fn make_bstr(ctx: &mut Context, s: &str) -> u32 {
     let units: Vec<u16> = s.encode_utf16().collect();
@@ -274,6 +278,215 @@ fn m11_interfaces_and_variant_to_vt_empty() {
                     VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_EMPTY),
                     DISP_E_TYPEMISMATCH
                 );
+            }
+        },
+    );
+}
+
+#[test]
+fn m2_real_to_bstr_formatting() {
+    in_own_process(
+        concat!(module_path!(), "::m2_real_to_bstr_formatting"),
+        || {
+            let mut ctx = setup();
+            ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
+
+            // Expected values from Wine dlls/oleaut32/tests/vartype.c test_VarBstrFromR4.
+            let r4_cases: &[(f32, &str)] = &[
+                (-0.0_f32, "0"),
+                (654322.23456_f32, "654322.3"),
+                (0.5_f32, "0.5"),
+                (0.000005_f32, "0.000005"),
+                (1.0e8_f32, "1E+08"),
+                (1.0e12_f32, "1E+12"),
+                (1200000000000000.0_f32, "1.2E+15"),
+                (std::f32::consts::PI, "3.141593"),
+                (12.34567890_f32, "12.34568"),
+                (1234.56789012_f32, "1234.568"),
+            ];
+            for &(v, expect) in r4_cases {
+                ctx.memory
+                    .write::<[u32; 4]>(VAL, [u32::from(VT_R4), 0, v.to_bits(), 0]);
+                assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BSTR), S_OK);
+                let bstr = ctx.memory.read::<u32>(OUT.wrapping_add(8));
+                assert_eq!(read_bstr(&mut ctx, bstr), expect, "VT_R4({v})");
+                assert_eq!(VariantClear(&mut ctx, OUT), S_OK);
+            }
+
+            // Expected values from Wine dlls/oleaut32/tests/vartype.c test_VarBstrFromR8.
+            let r8_cases: &[(f64, &str)] = &[
+                (-0.0_f64, "0"),
+                (0.1_f64 + 0.2_f64, "0.3"),
+                (1.0e20_f64, "1E+20"),
+                (0.56789_f64, "0.56789"),
+                (5.6789e-11_f64, "0.000000000056789"),
+                (5.6789e-12_f64, "5.6789E-12"),
+                (999999999999999.0_f64, "999999999999999"),
+                (1000000000000000.0_f64, "1E+15"),
+                (1200000000000000.0_f64, "1.2E+15"),
+                (3.141592653590000_f64, "3.14159265359"),
+                (3.141592653589793_f64, "3.14159265358979"),
+                (std::f64::consts::PI, "3.14159265358979"),
+                (12.345678901234567_f64, "12.3456789012346"),
+                (1234.567890123456789_f64, "1234.56789012346"),
+            ];
+            for &(v, expect) in r8_cases {
+                ctx.memory.write::<[u32; 4]>(VAL, [0; 4]);
+                ctx.memory.write::<u16>(VAL, VT_R8);
+                ctx.memory.write::<f64>(VAL.wrapping_add(8), v);
+                assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BSTR), S_OK);
+                let bstr = ctx.memory.read::<u32>(OUT.wrapping_add(8));
+                assert_eq!(read_bstr(&mut ctx, bstr), expect, "VT_R8({v})");
+                assert_eq!(VariantClear(&mut ctx, OUT), S_OK);
+            }
+
+            // VarCat shares the same real-to-BSTR formatter.
+            let right_addr = VAL.wrapping_add(32);
+            let s_x = make_bstr(&mut ctx, "x");
+            ctx.memory
+                .write::<[u32; 4]>(right_addr, [u32::from(VT_BSTR), 0, s_x, 0]);
+            ctx.memory.write::<[u32; 4]>(VAL, [0; 4]);
+            ctx.memory.write::<u16>(VAL, VT_R8);
+            ctx.memory.write::<f64>(VAL.wrapping_add(8), 0.1 + 0.2);
+            assert_eq!(VarCat(&mut ctx, VAL, right_addr, OUT), S_OK);
+            let cat_bstr = ctx.memory.read::<u32>(OUT.wrapping_add(8));
+            assert_eq!(read_bstr(&mut ctx, cat_bstr), "0.3x");
+            assert_eq!(VariantClear(&mut ctx, OUT), S_OK);
+            assert_eq!(VariantClear(&mut ctx, right_addr), S_OK);
+        },
+    );
+}
+
+#[test]
+fn m7_shared_ole_number_parser_changetype_and_varcmp() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::m7_shared_ole_number_parser_changetype_and_varcmp"
+        ),
+        || {
+            let mut ctx = setup();
+            ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
+
+            // VariantChangeTypeEx with OLE number formats (Wine VarParseNumFromStr NUMPRS_STD).
+            let i4_cases: &[(&str, i32)] = &[
+                ("1,000", 1000),
+                ("(5)", -5),
+                (" ( 5 ) ", -5),
+                ("&H10", 16),
+                ("&h1a", 26),
+                ("&O10", 8),
+                ("5-", -5),
+                ("$1,000", 1000),
+            ];
+            for &(text, expect) in i4_cases {
+                let b = make_bstr(&mut ctx, text);
+                ctx.memory
+                    .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, b, 0]);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I4),
+                    S_OK,
+                    "input={text}"
+                );
+                assert_eq!(
+                    ctx.memory.read::<i32>(OUT.wrapping_add(8)),
+                    expect,
+                    "input={text}"
+                );
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+
+            // Currency with decimal & parens -> VT_R8.
+            for &(text, expect) in &[("$12.50", 12.5_f64), ("($1,234.50)", -1234.5_f64)] {
+                let b = make_bstr(&mut ctx, text);
+                ctx.memory
+                    .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, b, 0]);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R8),
+                    S_OK,
+                    "input={text}"
+                );
+                assert_eq!(
+                    ctx.memory.read::<f64>(OUT.wrapping_add(8)),
+                    expect,
+                    "input={text}"
+                );
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+
+            // Overflow vs type mismatch: "1e400" must return DISP_E_OVERFLOW (not TYPEMISMATCH).
+            let b_ovf = make_bstr(&mut ctx, "1e400");
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, b_ovf, 0]);
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R8),
+                DISP_E_OVERFLOW
+            );
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I4),
+                DISP_E_OVERFLOW
+            );
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            // Leading thousands separator or unclosed paren -> DISP_E_TYPEMISMATCH.
+            for bad in [",100", "(5", "5)", "1e", "."] {
+                let b = make_bstr(&mut ctx, bad);
+                ctx.memory
+                    .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, b, 0]);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R8),
+                    DISP_E_TYPEMISMATCH,
+                    "bad={bad}"
+                );
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+
+            // Dutch rounding from string to VT_UI1 (Wine dlls/oleaut32/tests/vartype.c test_VarUI1FromStr).
+            for &(text, expect) in &[
+                ("-0.5", Ok(0u8)),
+                ("0.5", Ok(0u8)),
+                ("1.5", Ok(2u8)),
+                ("255.49", Ok(255u8)),
+                ("255.5", Err(DISP_E_OVERFLOW)),
+            ] {
+                let b = make_bstr(&mut ctx, text);
+                ctx.memory
+                    .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, b, 0]);
+                let hr = VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_UI1);
+                match expect {
+                    Ok(v) => {
+                        assert_eq!(hr, S_OK, "input={text}");
+                        assert_eq!(
+                            ctx.memory.read::<u8>(OUT.wrapping_add(8)),
+                            v,
+                            "input={text}"
+                        );
+                    }
+                    Err(e) => assert_eq!(hr, e, "input={text}"),
+                }
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+
+            // VarCmp uses the same shared parser when comparing VT_BSTR against VT_RESERVED numeric.
+            let right_addr = VAL.wrapping_add(32);
+            for &(text, num) in &[
+                ("1,000", 1000.0_f64),
+                ("(5)", -5.0_f64),
+                ("&H10", 16.0_f64),
+                ("$12.50", 12.5_f64),
+            ] {
+                let b = make_bstr(&mut ctx, text);
+                ctx.memory
+                    .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, b, 0]);
+                ctx.memory.write::<[u32; 4]>(right_addr, [0; 4]);
+                ctx.memory.write::<u16>(right_addr, VT_R8 | VT_RESERVED);
+                ctx.memory.write::<f64>(right_addr.wrapping_add(8), num);
+                assert_eq!(
+                    VarCmp(&mut ctx, VAL, right_addr, 0x0409, 0),
+                    VARCMP_EQ,
+                    "VarCmp({text}, {num})"
+                );
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
             }
         },
     );
