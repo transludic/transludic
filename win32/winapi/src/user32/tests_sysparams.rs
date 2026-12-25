@@ -32,13 +32,27 @@ fn sysparams_metrics_roundtrip_and_sync() {
             assert!(SystemParametersInfoA(ctx, 41, 340, ncm, 0));
             assert_eq!(ctx.memory.read::<i32>(ncm + 4), 1); // iBorderWidth
             assert_eq!(ctx.memory.read::<i32>(ncm + 8), 16); // iScrollWidth
+            ctx.memory.write::<i32>(ncm + 4, 2); // iBorderWidth = 2 -> SM_CXFRAME = 5
             ctx.memory.write::<i32>(ncm + 8, 22);
             ctx.memory.write::<i32>(ncm + 20, 20); // iCaptionHeight = 20 -> SM_CYCAPTION = 21
             assert!(SystemParametersInfoA(ctx, 42, 340, ncm, 0));
             assert_eq!(GetSystemMetrics(ctx, 2), 22); // SM_CXVSCROLL
             assert_eq!(GetSystemMetrics(ctx, 4), 21); // SM_CYCAPTION
-            assert_eq!(GetSystemMetrics(ctx, 29), 29); // SM_CYMIN = 21 + 2 * 4
+            assert_eq!(GetSystemMetrics(ctx, 32), 5); // SM_CXFRAME
+            assert_eq!(GetSystemMetrics(ctx, 29), 31); // SM_CYMIN = 21 + 2 * 5
             assert_eq!(GetSystemMetrics(ctx, 58), 26); // SM_CYMINIMIZED = 21 + 5
+            assert_eq!(
+                GetSystemMetrics(ctx, 61) - 2 * GetSystemMetrics(ctx, 32),
+                GetSystemMetrics(ctx, 16)
+            ); // SM_CXFULLSCREEN == SM_CXMAXIMIZED - 2 * SM_CXFRAME
+            assert_eq!(
+                GetSystemMetrics(ctx, 59),
+                GetSystemMetrics(ctx, 0) + 4 + 2 * GetSystemMetrics(ctx, 32)
+            ); // SM_CXMAXTRACK
+            assert_eq!(
+                GetSystemMetrics(ctx, 60),
+                GetSystemMetrics(ctx, 1) + 4 + 2 * GetSystemMetrics(ctx, 33)
+            ); // SM_CYMAXTRACK
 
             // MINIMIZEDMETRICS round-trip & sync.
             let mm = 0x1_0400;

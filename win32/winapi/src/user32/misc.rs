@@ -47,10 +47,19 @@ pub(crate) fn system_metric(nIndex: u32) -> i32 {
     match nIndex {
         0 | 16 => w as i32, // SM_CXSCREEN, SM_CXFULLSCREEN
         1 | 17 => h as i32, // SM_CYSCREEN, SM_CYFULLSCREEN
-        // SM_CXMAXTRACK, SM_CXMAXIMIZED, SM_CXVIRTUALSCREEN
-        59 | 61 | 78 => table(nIndex).wrapping_add(dx),
-        // SM_CYMAXTRACK, SM_CYMAXIMIZED, SM_CYVIRTUALSCREEN
-        60 | 62 | 79 => table(nIndex).wrapping_add(dy),
+        // Wine: dlls/win32u/sysparams.c get_system_metrics: SM_CX/CYMAXTRACK and SM_CXMAXIMIZED
+        // track SM_CXFRAME/SM_CYFRAME (border_width + 3).
+        59 => (w as i32)
+            .wrapping_add(4)
+            .wrapping_add(system_metric(32).wrapping_mul(2)), // SM_CXMAXTRACK
+        60 => (h as i32)
+            .wrapping_add(4)
+            .wrapping_add(system_metric(33).wrapping_mul(2)), // SM_CYMAXTRACK
+        61 => (w as i32).wrapping_add(system_metric(32).wrapping_mul(2)), // SM_CXMAXIMIZED
+        // SM_CXVIRTUALSCREEN
+        78 => table(nIndex).wrapping_add(dx),
+        // SM_CYMAXIMIZED, SM_CYVIRTUALSCREEN
+        62 | 79 => table(nIndex).wrapping_add(dy),
         // An index past the table (SM_CMONITORS 80 is in it; SM_REMOTESESSION 0x1000 and
         // SM_SHUTTINGDOWN 0x2000 aren't) is one Windows 2000 doesn't know: 0, as there.
         _ => table(nIndex),
