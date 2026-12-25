@@ -1746,6 +1746,14 @@ regs.esp = {stack_pointer:#x};
         if self.module.segment_addressed() && self.ir_select.is_some() {
             return self.gen_real_ir(outdir);
         }
+        if self.strict_ir {
+            let mut list: Vec<String> = self.blocks.keys().map(|a| format!("{a:x}")).collect();
+            list.sort();
+            bail!(
+                "tc IR: strict IR mode requires IR mode (block mode has no IR)\n  non-IR blocks: {}",
+                list.join(" ")
+            );
+        }
         let mut addrs = self.blocks.keys().copied().collect::<Vec<_>>();
         addrs.sort();
 
@@ -1850,7 +1858,8 @@ regs.esp = {stack_pointer:#x};
             fold_low: self.fold_low && self.module.is_flat_dos(),
         };
         let ir_sel = self.ir_select.filter(|_| tcir::ir_allowed(blockers));
-        if let (Some(_), Some(why)) = (self.ir_select, tcir::kept_out(blockers)) {
+        let kept_out_why = tcir::kept_out(blockers);
+        if let (Some(_), Some(why)) = (self.ir_select, kept_out_why.as_deref()) {
             log::warn!("{why}");
         }
         // A 64-bit module in IR mode (tcir_long.rs).
@@ -1863,6 +1872,26 @@ regs.esp = {stack_pointer:#x};
                 .ok()
                 .and_then(|v| v.parse().ok()),
         );
+        // H191: in strict IR mode (--strict-ir / TC_IR_STRICT=1), reject whole-module blockers
+        // (and running without IR selection) and name every non-IR function in the error.
+        if self.strict_ir && ir_sel.is_none() && long_sel.is_none() {
+            let mut list: Vec<String> = part
+                .funcs
+                .iter()
+                .map(|f| format!("{:x}", f.entry))
+                .collect();
+            list.sort();
+            if let Some(why) = kept_out_why {
+                bail!(
+                    "tc IR: strict IR mode rejected whole-module blocker ({why})\n  non-IR functions: {}",
+                    list.join(" ")
+                );
+            }
+            bail!(
+                "tc IR: strict IR mode requires IR mode (TC_IR)\n  non-IR functions: {}",
+                list.join(" ")
+            );
+        }
         log::info!(
             "functions: {} functions, {} blocks ({} emitted incl. shared)",
             part.funcs.len(),
@@ -1999,7 +2028,19 @@ regs.esp = {stack_pointer:#x};
                                         Self::ir_blockers(f, blocks, self.module.is_flat_dos()),
                                     );
                                 }
-                                refused.add(f, blocks, (why, at), self.module.is_flat_dos());
+                                let code: Vec<(u32, &[Instr])> = f
+                                    .blocks
+                                    .iter()
+                                    .filter_map(|b| Some((*b, func::instrs(blocks.get(b)?)?)))
+                                    .collect();
+                                let stepped = self.stepped(&code);
+                                refused.add(
+                                    f,
+                                    blocks,
+                                    (why, at),
+                                    self.module.is_flat_dos(),
+                                    &stepped,
+                                );
                                 match at {
                                     Some((a, m)) => log::warn!(
                                         "tc IR: function {:x} refused ({why} at {a:x} {m:?}): running in interpreter",
@@ -2021,16 +2062,27 @@ regs.esp = {stack_pointer:#x};
                             }
                         }
                     }
-                    // Held back by TC_IR_SKIP: said and counted, as a refusal is.
+                    // Held back by TC_IR_SKIP: said and counted, as a refusal is (H191: rejected
+                    // in strict IR mode).
                     Some(sel) if sel.excludes(f.entry, &part) && !self.cur_cold.get() => {
                         log::info!(
                             "tc IR: {:x} stays Rust mode: excluded (TC_IR_SKIP)",
                             f.entry
                         );
+                        refused.add_whole(f.entry, "excluded (TC_IR_SKIP)");
                         ir.unlowered.push((f.entry, tcir::EXCLUDED, None));
                         None
                     }
-                    _ => None,
+                    // H191: cold functions pruned by TC_KEEP_FUNCS or omitted from a TC_IR list
+                    // stay non-IR and must be named and rejected under `--strict-ir`.
+                    _ if self.cur_cold.get() => {
+                        refused.add_whole(f.entry, "cold (TC_KEEP_FUNCS)");
+                        None
+                    }
+                    _ => {
+                        refused.add_whole(f.entry, "not selected (TC_IR)");
+                        None
+                    }
                 };
                 if let Some(r) = lowered {
                     if let Some(cov) = &mut self.coverage {
@@ -2102,6 +2154,15 @@ regs.esp = {stack_pointer:#x};
         if ir_sel.is_some() {
             tcir_steps::mark_reach(&mut ir.steps, self.module, &part, blocks);
             self.write_lists(outdir, &ir, &part, blocks)?;
+            // After the reports (ir/unlowered.txt). With --strict-ir / TC_IR_STRICT=1, any
+            // non-IR body (refused, TC_HOOK, TC_IR_SKIP, cold TC_KEEP_FUNCS, or omitted from
+            // a TC_IR list) is a build error naming every such function (H191); without it,
+            // refused functions run in the interpreter (F1 / R4 / R14).
+            if self.strict_ir
+                && let Some(e) = refused.error()
+            {
+                bail!("{e}");
+            }
         }
         self.stop_if_wrong()?;
         let sel = self.ir_select.filter(|_| long_sel.is_none());
@@ -2206,14 +2267,6 @@ regs.esp = {stack_pointer:#x};
                 }
             }
             self.finish_ir(outdir, &ir, &part, target())?;
-            // After the reports (ir/unlowered.txt). With --strict-ir / TC_IR_STRICT=1, any
-            // refused function is a build error; without it, refused functions run in the
-            // interpreter (F1 / R4 / R14).
-            if self.strict_ir
-                && let Some(e) = refused.error()
-            {
-                bail!("{e}");
-            }
             boundaries.push(self.buf.len());
             if tcir_facts::on() {
                 let slots = pops::slots(self.module, self.layout.map(|(l, _)| l));

@@ -3,7 +3,7 @@
 //! `TC_IR_STRICT=1`, any refusal turns into a translation error; without it, refused 32-bit
 //! Windows and flat-DOS functions run in the interpreter instead of emitting a Rust body.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced_x86::Mnemonic;
 
@@ -20,13 +20,21 @@ pub struct Refused {
 }
 
 impl Refused {
-    /// `f`, which `try_ir` refused for `why`: every instruction of it that would be.
+    /// Record a whole-function reason keeping `entry` out of IR (e.g. `TC_HOOK`, `TC_IR_SKIP`,
+    /// cold `TC_KEEP_FUNCS`, or not selected by a `TC_IR` list).
+    pub fn add_whole(&mut self, entry: u32, why: &'static str) {
+        self.whole.entry(why).or_default().insert(entry);
+    }
+
+    /// `f`, which `try_ir` refused for `why`: every instruction of it that would be, excluding
+    /// addresses already handled as interpreter steps (`stepped`).
     pub fn add(
         &mut self,
         f: &Func,
         blocks: &HashMap<u32, Block>,
         (why, at): (&'static str, Option<(u32, Mnemonic)>),
         dos: bool,
+        stepped: &HashSet<u32>,
     ) {
         let Some((at, mnemonic)) = at else {
             self.whole.entry(why).or_default().insert(f.entry);
@@ -45,6 +53,7 @@ impl Refused {
         let mut all: BTreeMap<u32, &'static str> = if dos {
             front::tcfn::blockers_dos(&refs)
                 .into_iter()
+                .filter(|r| !stepped.contains(&r.at))
                 .map(|r| (r.at, r.why))
                 .collect()
         } else {
@@ -53,7 +62,7 @@ impl Refused {
         let mut text: HashMap<u32, (Mnemonic, String)> = HashMap::new();
         for i in code.iter().flat_map(|(_, is)| is) {
             text.insert(i.ip32(), (i.mnemonic(), i.to_string()));
-            if dos {
+            if dos && !stepped.contains(&i.ip32()) {
                 let why = if super::tcir::vector_unsupported(i) {
                     Some("mmx/sse")
                 } else {
@@ -65,7 +74,7 @@ impl Refused {
             }
         }
         // A reason that is none of its instructions' own (another version of a rewritten one,
-        // two blocks that differ at an address...).
+        // two blocks that differ at an address, or `step inside a block` at `at`).
         all.entry(at).or_insert(why);
         for (a, why) in all {
             let what = match text.get(&a) {
