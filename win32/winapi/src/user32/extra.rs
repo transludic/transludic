@@ -256,6 +256,137 @@ pub fn DrawIcon(_ctx: &mut Context, _hDC: u32, _X: i32, _Y: i32, _hIcon: u32) ->
     true
 }
 
+/// DrawIconEx: draws an icon or cursor into `hdc`, optionally filling a background brush and
+/// scaling to `(cxWidth, cyWidth)`. Real icons from CreateIconIndirect are blitted via GDI
+/// StretchBlt; stand-in resource handles fill the background brush if given and return TRUE.
+// Wine: dlls/win32u/cursoricon.c NtUserDrawIconEx
+#[win32_derive::dllexport]
+pub fn DrawIconEx(
+    ctx: &mut Context,
+    hdc: HDC,
+    xLeft: i32,
+    yTop: i32,
+    hIcon: u32,
+    cxWidth: i32,
+    cyWidth: i32,
+    _istepIfAniCur: u32,
+    hbrFlickerFreeDraw: u32,
+    diFlags: u32,
+) -> bool {
+    const DI_MASK: u32 = 0x0001;
+    const DI_IMAGE: u32 = 0x0002;
+    const DI_DEFAULTSIZE: u32 = 0x0008;
+    const SRCCOPY: u32 = 0x00cc_0020;
+    const SRCAND: u32 = 0x0088_00c6;
+    const SRCINVERT: u32 = 0x0066_0046;
+    const PATCOPY: u32 = 0x00f0_0021;
+    const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
+
+    let real = super::cursoricon::icon_bitmaps(hIcon);
+    let standin = real.is_none() && super::cursoricon::is_standin_icon(hIcon);
+    if real.is_none() && !standin {
+        crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
+        return false;
+    }
+
+    let mem_dc = gdi32::CreateCompatibleDC(ctx, hdc);
+    if mem_dc.is_null() {
+        return false;
+    }
+
+    let (src_w, src_h) = match real {
+        Some((_, _, bw, bh)) => (bw, bh),
+        None => (
+            super::misc::system_metric(11),
+            super::misc::system_metric(12),
+        ),
+    };
+    let width = if cxWidth != 0 {
+        cxWidth
+    } else if diFlags & DI_DEFAULTSIZE != 0 {
+        super::misc::system_metric(11)
+    } else {
+        src_w
+    };
+    let height = if cyWidth != 0 {
+        cyWidth
+    } else if diFlags & DI_DEFAULTSIZE != 0 {
+        super::misc::system_metric(12)
+    } else {
+        src_h
+    };
+
+    if hbrFlickerFreeDraw != 0 {
+        let is_brush = matches!(
+            gdi32::lock()
+                .objects
+                .get(gdi32::HGDIOBJ::from_raw(hbrFlickerFreeDraw)),
+            Some(gdi32::Object::Brush(_))
+        );
+        if is_brush {
+            let prev = gdi32::SelectObject(ctx, hdc, gdi32::HGDIOBJ::from_raw(hbrFlickerFreeDraw));
+            gdi32::PatBlt(ctx, hdc, xLeft, yTop, width, height, PATCOPY);
+            if !prev.is_null() {
+                gdi32::SelectObject(ctx, hdc, prev);
+            }
+        }
+    }
+
+    if let Some((mask, color, bw, bh)) = real {
+        if diFlags & DI_MASK != 0 && mask != 0 {
+            let rop = if diFlags & DI_IMAGE != 0 {
+                SRCAND
+            } else {
+                SRCCOPY
+            };
+            let prev = gdi32::SelectObject(ctx, mem_dc, gdi32::HGDIOBJ::from_raw(mask));
+            gdi32::StretchBlt(
+                ctx, hdc, xLeft, yTop, width, height, mem_dc, 0, 0, bw, bh, rop,
+            );
+            if !prev.is_null() {
+                gdi32::SelectObject(ctx, mem_dc, prev);
+            }
+        }
+        if diFlags & DI_IMAGE != 0 {
+            let rop = if diFlags & DI_MASK != 0 {
+                SRCINVERT
+            } else {
+                SRCCOPY
+            };
+            let (bmp, sy) = if color != 0 { (color, 0) } else { (mask, bh) };
+            if bmp != 0 {
+                let prev = gdi32::SelectObject(ctx, mem_dc, gdi32::HGDIOBJ::from_raw(bmp));
+                gdi32::StretchBlt(
+                    ctx, hdc, xLeft, yTop, width, height, mem_dc, 0, sy, bw, bh, rop,
+                );
+                if !prev.is_null() {
+                    gdi32::SelectObject(ctx, mem_dc, prev);
+                }
+            }
+        }
+    } else {
+        crate::faked::faked!(
+            "user32",
+            "DrawIconEx: stand-in resource icon has no bitmap pixels to draw (TRUE)"
+        );
+    }
+
+    gdi32::DeleteDC(ctx, mem_dc);
+    true
+}
+
+/// PlaySoundEvent: legacy Windows 9x/NT internal user32 sound-event trigger; no host system
+/// event audio is played.
+// Wine: dlls/user32/user32.spec PlaySoundEvent (stub)
+#[win32_derive::dllexport]
+pub fn PlaySoundEvent(_ctx: &mut Context, _idEvent: u32) -> bool {
+    crate::faked::faked!(
+        "user32",
+        "PlaySoundEvent: no system event audio playback (TRUE)"
+    );
+    true
+}
+
 // ---- clipboard and hotkeys
 
 /// The clipboard, within the program (the host's isn't reached): who has it open, who owns it,

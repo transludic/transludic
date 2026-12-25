@@ -1616,6 +1616,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     drop(ws);
     super::activate::forget(hwnd);
     super::paint::forget(hwnd);
+    super::window_rgn::forget(hwnd);
     super::dce::forget_window(hwnd);
     super::cursoricon::forget_window_icons(ctx, hwnd);
     super::extra::forget_clipboard_window(ctx, hwnd);

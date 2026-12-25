@@ -432,4 +432,6 @@ mod tests_window_icon_c14;
 #[cfg(test)]
 mod tests_window_icons;
 #[cfg(test)]
+mod tests_window_rgn;
+#[cfg(test)]
 mod tests_wininfo;
