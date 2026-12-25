@@ -298,3 +298,100 @@ fn callflags_allows_undefined_af_after_indirect_call() {
         );
     }
 }
+
+/// G3, G11, G12: `kill_dead` clears `flags.af` when AF is dead (preserving it when live or
+/// unknown), `AfLive` ignores `int` without an AF reader, and `kills_af` covers `xadd`,
+/// `cmpxchg`, non-rep `cmps`/`scas`, nonzero-const shifts, `mul`/`div` while leaving out `rep`,
+/// variable/zero counts, and `bt`/`bts`/`btr`/`btc`.
+#[test]
+fn g3_g11_g12_af_kill_dead_and_kills_af() {
+    use super::flaglive::{af_live_in_calls, kill_dead, kills_af};
+    use iced_x86::RflagsBits;
+
+    // G3: kill_dead clears flags.af when AF is dead, preserves it when live or unknown.
+    let live = HashMap::from([(0x1000u32, RflagsBits::CF), (0x1010u32, RflagsBits::AF)]);
+    assert!(
+        kill_dead(&live, 0x1000).contains("flags.af = false;"),
+        "dead AF must be cleared: {}",
+        kill_dead(&live, 0x1000)
+    );
+    assert!(
+        !kill_dead(&live, 0x1010).contains("flags.af"),
+        "live AF must be kept: {}",
+        kill_dead(&live, 0x1010)
+    );
+    assert!(
+        !kill_dead(&live, 0x9999).contains("flags.af"),
+        "unknown block defaults to ALL (AF live): {}",
+        kill_dead(&live, 0x9999)
+    );
+
+    // G12: kills_af accepts xadd, cmpxchg, non-rep cmps/scas, nonzero-const shifts, mul/div,
+    // and rejects rep forms, variable/zero shift counts, and bt/bts/btr/btc.
+    let decode1 = |bytes: &[u8]| -> iced_x86::Instruction {
+        iced_x86::Decoder::with_ip(32, bytes, 0x4000, 0).decode()
+    };
+    for (name, bytes) in [
+        ("xadd eax, ebx", &[0x0fu8, 0xc1, 0xd8][..]),
+        ("cmpxchg eax, ebx", &[0x0f, 0xb1, 0xd8]),
+        ("cmpsb", &[0xa6]),
+        ("scasd", &[0xaf]),
+        ("shl eax, 1", &[0xd1, 0xe0]),
+        ("shr eax, 3", &[0xc1, 0xe8, 0x03]),
+        ("shld eax, ebx, 4", &[0x0f, 0xa4, 0xd8, 0x04]),
+        ("mul ebx", &[0xf7, 0xe3]),
+        ("imul eax, ebx", &[0x0f, 0xaf, 0xc3]),
+        ("div ebx", &[0xf7, 0xf3]),
+        ("idiv ebx", &[0xf7, 0xfb]),
+    ] {
+        assert!(kills_af(&decode1(bytes)), "{name} must kill AF");
+    }
+    for (name, bytes) in [
+        ("repe cmpsb", &[0xf3u8, 0xa6][..]),
+        ("repne scasb", &[0xf2, 0xae]),
+        ("shl eax, cl", &[0xd3, 0xe0]),
+        ("shl eax, 0", &[0xc1, 0xe0, 0x00]),
+        ("shl eax, 32", &[0xc1, 0xe0, 0x20]),
+        ("shld eax, ebx, cl", &[0x0f, 0xa5, 0xd8]),
+        ("bt eax, 1", &[0x0f, 0xba, 0xe0, 0x01]),
+        ("bts eax, ebx", &[0x0f, 0xab, 0xd8]),
+        ("btr eax, ebx", &[0x0f, 0xb3, 0xd8]),
+        ("btc eax, ebx", &[0x0f, 0xbb, 0xd8]),
+    ] {
+        assert!(!kills_af(&decode1(bytes)), "{name} must NOT kill AF");
+    }
+
+    // G11: `int 21h; ret` does NOT mark AF live at entry when no `reads_af` follows.
+    let m = Module::Windows(WindowsModule {
+        bits: 32,
+        ..Default::default()
+    });
+    let bytes = &[0xcd, 0x21, 0xc3]; // int 21h; ret
+    let instrs = iced_x86::Decoder::with_ip(32, bytes, 0x5000, 0)
+        .into_iter()
+        .map(|iced| Instr {
+            ip: m.local_addr(iced.ip32()),
+            iced,
+            hint: None,
+        })
+        .collect();
+    let blocks = HashMap::from([(
+        0x5000u32,
+        Block {
+            name: None,
+            ty: BlockType::Instrs(instrs),
+        },
+    )]);
+    let f = Func {
+        entry: 0x5000,
+        blocks: BTreeSet::from([0x5000]),
+    };
+    let jt = HashMap::new();
+    let cfg = super::dataflow::Cfg::new(&f, &blocks, &jt);
+    let (af_live, _, _) = af_live_in_calls(&cfg, &Default::default(), &Default::default(), false);
+    assert_eq!(
+        af_live.get(&0x5000).copied(),
+        Some(false),
+        "int 21h without an AF reader must not mark AF live"
+    );
+}

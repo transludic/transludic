@@ -435,7 +435,7 @@ impl Formed {
             let is = self.instrs.get(b.from..b.to).unwrap_or(&[]);
             (used[bi], def[bi]) = flag_use(self, is);
             let last = is.last();
-            let mut add =
+            let add =
                 |pc: u32, succ: &mut Vec<usize>, need: &mut u32| match self.block_of(pc, b.frame) {
                     Some(s) => succ.push(s),
                     None if self.tc => *need |= self.need_jump(pc, b.frame),
@@ -1240,44 +1240,25 @@ fn reads_af(i: &Instruction) -> bool {
     )
 }
 
-/// Whether `i` unconditionally overwrites AF.
-fn kills_af(i: &Instruction) -> bool {
+/// Whether `i` unconditionally overwrites AF (matching `tc::codegen::flaglive::kills_af`).
+fn kills_af(i: &Instruction, imm_patched: bool) -> bool {
     use Mnemonic::*;
     if i.has_rep_prefix() || i.has_repne_prefix() {
         return false;
     }
-    matches!(
-        i.mnemonic(),
-        Add | Adc
-            | Sub
-            | Sbb
-            | Inc
-            | Dec
-            | Neg
-            | Cmp
-            | And
-            | Or
-            | Xor
-            | Test
-            | Sahf
-            | Popf
-            | Popfd
-            | Iretd
-            | Ucomiss
-            | Ucomisd
-            | Comiss
-            | Comisd
-            | Fcomi
-            | Fcomip
-            | Fucomi
-            | Fucomip
-            | Aaa
-            | Aas
-            | Daa
-            | Das
-            | Aam
-            | Aad
-    )
+    match i.mnemonic() {
+        Shl | Sal | Shr | Sar | Shld | Shrd => {
+            !imm_patched
+                && i.op_count() >= 2
+                && i.op_kind(i.op_count() - 1) == OpKind::Immediate8
+                && (i.immediate8() & 31) != 0
+        }
+        Add | Adc | Sub | Sbb | Inc | Dec | Neg | Cmp | Xadd | Cmpxchg | Cmpsb | Cmpsw | Cmpsd
+        | Scasb | Scasw | Scasd | And | Or | Xor | Test | Mul | Imul | Div | Idiv | Sahf | Popf
+        | Popfd | Iretd | Ucomiss | Ucomisd | Comiss | Comisd | Fcomi | Fcomip | Fucomi
+        | Fucomip | Aaa | Aas | Daa | Das | Aam | Aad => true,
+        _ => false,
+    }
 }
 
 /// Per block: whether an AF reader (`reads_af`) is reachable from block entry before AF is
@@ -1294,7 +1275,7 @@ fn af_liveness(f: &Formed, tail_jumps: &HashSet<u32>) -> Vec<bool> {
                 reads[bi] = true;
                 break;
             }
-            if kills_af(i) {
+            if kills_af(i, f.imm_patched(i)) {
                 kills[bi] = true;
                 break;
             }
@@ -1348,7 +1329,7 @@ fn af_live_after(
         if reads_af(i) {
             return true;
         }
-        if kills_af(i) {
+        if kills_af(i, f.imm_patched(i)) {
             return false;
         }
     }

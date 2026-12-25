@@ -1,4 +1,4 @@
-//! Liveness of the arithmetic flags (CF PF ZF SF OF) over a function.
+//! Liveness of the arithmetic flags (CF PF AF ZF SF OF) over a function.
 //!
 //! Every flag is a local that flows around the function's `loop { match pc }`, so LLVM keeps
 //! each one computed after every arithmetic instruction: it can't see that the next block
@@ -17,19 +17,21 @@ use iced_x86::{Mnemonic, RflagsBits};
 use std::collections::HashMap;
 
 /// The flags tracked, as iced RflagsBits, with their LFlags field names.
-pub const FLAGS: [(u32, &str); 5] = [
+pub const FLAGS: [(u32, &str); 6] = [
     (RflagsBits::CF, "cf"),
     (RflagsBits::PF, "pf"),
+    (RflagsBits::AF, "af"),
     (RflagsBits::ZF, "zf"),
     (RflagsBits::SF, "sf"),
     (RflagsBits::OF, "of"),
 ];
-pub(super) const ALL: u32 =
-    RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
-/// Arithmetic flags including AF: tracked in `FlagLive` so entry/exit liveness covers
-/// AF-reading instructions (`aaa`, `aas`, `daa`, `das`, `lahf`, `pushf`, `pushfd`) even when
-/// CF is killed by an intervening `clc`/`stc`/`bt`. `kill_dead` still emits only `FLAGS`.
-const ALL_AF: u32 = ALL | RflagsBits::AF;
+/// Arithmetic flags including AF: tracked in `FlagLive` and cleared by `kill_dead` when dead.
+pub(super) const ALL: u32 = RflagsBits::CF
+    | RflagsBits::PF
+    | RflagsBits::AF
+    | RflagsBits::ZF
+    | RflagsBits::SF
+    | RflagsBits::OF;
 
 struct FlagLive<'m> {
     mode: &'m CallFlags,
@@ -92,7 +94,7 @@ impl Analysis for FlagLive<'_> {
             || ends_unknown(cfg, b)
             || (ends_return(cfg, b) && self.ret_reads(cfg.f.entry))
         {
-            *s = ALL_AF;
+            *s = ALL;
         }
         for i in cfg.code(b).iter().rev() {
             let x = &i.iced;
@@ -106,13 +108,13 @@ impl Analysis for FlagLive<'_> {
                         None => self.consumed_indirect = true,
                     }
                 }
-                *s = if self.call_reads(x) { ALL_AF } else { 0 };
+                *s = if self.call_reads(x) { ALL } else { 0 };
                 continue;
             }
             // A DOS software interrupt (flat DOS programs) may read or keep any flag; so may an
             // instruction the program rewrites (smc.rs): a variant or the interpreter runs there.
             if x.mnemonic() == Mnemonic::Int || super::smc::in_site(x.ip32()) {
-                *s = ALL_AF;
+                *s = ALL;
                 continue;
             }
             let kills = if may_keep_flags(x) {
@@ -126,7 +128,7 @@ impl Analysis for FlagLive<'_> {
             } else {
                 x.rflags_modified()
             };
-            let reads = x.rflags_read() & ALL_AF;
+            let reads = x.rflags_read() & ALL;
             *s = (*s & !kills) | reads;
         }
         Ok(())
@@ -247,10 +249,28 @@ pub(super) fn kills_af(x: &iced_x86::Instruction) -> bool {
             | Dec
             | Neg
             | Cmp
+            | Xadd
+            | Cmpxchg
+            | Cmpsb
+            | Cmpsw
+            | Cmpsd
+            | Scasb
+            | Scasw
+            | Scasd
             | And
             | Or
             | Xor
             | Test
+            | Shl
+            | Sal
+            | Shr
+            | Sar
+            | Shld
+            | Shrd
+            | Mul
+            | Imul
+            | Div
+            | Idiv
             | Sahf
             | Popf
             | Popfd
@@ -307,8 +327,9 @@ impl Analysis for AfLive<'_> {
                 *s = super::func::near_target(x).is_some_and(|t| self.entry.contains(&t));
                 continue;
             }
-            if x.mnemonic() == Mnemonic::Int || super::smc::in_site(x.ip32()) {
-                *s = true;
+            // G11: only `reads_af` marks AF live (not `int` or `smc::in_site`), while an SMC
+            // site does not kill an already-live AF since a patched variant may preserve it.
+            if super::smc::in_site(x.ip32()) {
                 continue;
             }
             if reads_af(x) {
