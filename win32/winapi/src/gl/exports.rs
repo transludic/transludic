@@ -1398,6 +1398,9 @@ pub fn swap_buffers(ctx: &mut Context) {
     // and that thread can't run while this one holds the turn.
     crate::gil::yield_now();
     let presented = with(|f| f.swap()).is_some();
+    if presented {
+        crate::pace::before_present(ctx);
+    }
     if crate::user32::shown_by_page() {
         // In the browser the page shows the frame: it counts as presented (user32
         // present_shown), as Direct3D 9's and opengl32's do (issue 2556). With no front end
