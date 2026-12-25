@@ -77,9 +77,9 @@ fn write_wstr(ctx: &mut Context, ptr: u32, units: &[u16]) -> bool {
 
 fn hex_val(u: u16) -> Option<u8> {
     match u {
-        0x30..=0x39 => Some((u - 0x30) as u8),
-        0x41..=0x46 => Some((u - 0x41 + 10) as u8),
-        0x61..=0x66 => Some((u - 0x61 + 10) as u8),
+        0x30..=0x39 => Some(u.saturating_sub(0x30) as u8),
+        0x41..=0x46 => Some(u.saturating_sub(0x41).saturating_add(10) as u8),
+        0x61..=0x66 => Some(u.saturating_sub(0x61).saturating_add(10) as u8),
         _ => None,
     }
 }
@@ -257,7 +257,7 @@ fn parse_port(units: &[u16]) -> u16 {
         if (b'0' as u16..=b'9' as u16).contains(&u) {
             acc = acc
                 .saturating_mul(10)
-                .saturating_add(u32::from(u - b'0' as u16));
+                .saturating_add(u32::from(u.saturating_sub(b'0' as u16)));
         } else {
             break;
         }
