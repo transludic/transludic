@@ -315,6 +315,8 @@ impl kernel32::State {
                 // Terminated before it ever ran (TerminateThread of a new or suspended thread).
                 stop_if_terminated();
                 proc(ctx);
+                // Terminated while running proc: stop without running COM teardown (Release).
+                stop_if_terminated();
                 let code = return_value(ctx);
                 crate::ole32::thread_exiting(ctx);
                 end_thread(ctx, code);

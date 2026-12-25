@@ -255,3 +255,99 @@ fn x8_thread_return_cleans_up_com_and_errorinfo_order() {
         },
     );
 }
+
+#[test]
+fn cc1_terminated_thread_return_skips_com_teardown() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::cc1_terminated_thread_return_skips_com_teardown"
+        ),
+        || {
+            use std::sync::{Arc, Mutex, mpsc};
+
+            let mut ctx = crate::test_util::context_of(0x200_0000);
+            crate::kernel32::init_state(0x40_0000, 0..0);
+            crate::crash::set_context(&ctx);
+            let first = crate::kernel32::first_thread_object(ctx.thread_id);
+            crate::kernel32::lock().objects.add(first);
+            crate::gil::install();
+
+            let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let events_err = Arc::clone(&events);
+            let events_cb = Arc::clone(&events);
+
+            static TERM_LOG: std::sync::OnceLock<Arc<Mutex<Vec<&'static str>>>> =
+                std::sync::OnceLock::new();
+            let _ = TERM_LOG.set(events_err);
+            crate::ole32::register_errorinfo_thread_exit(|_ctx| {
+                if let Some(log) = TERM_LOG.get() {
+                    log.lock().unwrap().push("errorinfo");
+                }
+            });
+
+            let obj = 0x50_0000u32;
+            let vtbl = 0x50_0100u32;
+            ctx.memory.write::<u32>(obj, vtbl);
+            ctx.memory.write::<u32>(vtbl.wrapping_add(4), CALLBACK_1);
+            ctx.memory.write::<u32>(vtbl.wrapping_add(8), CALLBACK_4);
+
+            let (ready_tx, ready_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+
+            let (handle, _) = crate::kernel32::lock().create_thread(
+                &mut ctx,
+                "com-terminated-worker".into(),
+                false,
+                move |ctx| {
+                    let ev = Arc::clone(&events_cb);
+                    ON_CALLBACK.with(|c| {
+                        *c.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                            if addr == CALLBACK_1 {
+                                ev.lock().unwrap().push("addref");
+                                ctx.cpu.regs.eax = 2;
+                            } else if addr == CALLBACK_4 {
+                                ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(12);
+                                ev.lock().unwrap().push("release");
+                                ctx.cpu.regs.eax = 1;
+                            }
+                        }));
+                    });
+                    assert_eq!(CoInitialize(ctx, 0), S_OK);
+                    assert_eq!(CoLockObjectExternal(ctx, obj, 1, 1), S_OK);
+                    ready_tx.send(()).unwrap();
+                    // Wait without calling a Win32 builtin wrapper so TerminateThread marks us
+                    // terminated while still inside proc(ctx), then return directly from proc.
+                    crate::gil::blocking(|| {
+                        let _ = go_rx.recv();
+                    });
+                },
+            );
+
+            // Wait for worker to register its COM lock, then terminate it before proc returns.
+            crate::gil::blocking(|| {
+                ready_rx.recv().unwrap();
+            });
+            assert!(crate::kernel32::TerminateThread(&mut ctx, handle, 99));
+            go_tx.send(()).unwrap();
+
+            // Wait for the worker thread to finish unwinding through stop_if_terminated().
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while crate::gil::thread_count() > 1 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "terminated worker did not exit"
+                );
+                crate::gil::sleep(1);
+            }
+            crate::kernel32::CloseHandle(&mut ctx, handle);
+
+            let log = events.lock().unwrap().clone();
+            assert_eq!(
+                log,
+                vec!["addref"],
+                "terminated thread returning from proc must NOT run COM Release or errorinfo teardown"
+            );
+        },
+    );
+}
