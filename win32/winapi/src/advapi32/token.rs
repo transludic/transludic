@@ -184,6 +184,10 @@ pub fn GetNamedSecurityInfoA(
 
 /// The self-relative SECURITY_DESCRIPTOR GetNamedSecurityInfoA returns for `info`, and the
 /// offsets of its owner, group and DACL (0: not present).
+pub(super) fn security_descriptor_bytes(info: u32) -> (Vec<u8>, [u32; 3]) {
+    security_descriptor(info)
+}
+
 fn security_descriptor(info: u32) -> (Vec<u8>, [u32; 3]) {
     // S-1-5-32-544 (Administrators), S-1-1-0 (Everyone).
     const ADMINS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
