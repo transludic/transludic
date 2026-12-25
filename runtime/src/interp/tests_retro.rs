@@ -371,48 +371,55 @@ fn mxcsr_persistence_rounding_and_reserved_bits() {
         assert_eq!((m3 as u32, (m3 >> 32) as u32), (-1i32 as u32, 1));
     }
 
-    // Reserved MXCSR bits 31..16 raise #GP(0) without modifying cpu.mxcsr.
-    c.cpu.mxcsr = 0x3f80;
-    c.memory.write::<u32>(0x2000, 0xffff_1f80);
-    c.cpu.regs.eax = 0x2000;
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        step(&mut c, &decode(&[0x0f, 0xae, 0x10]));
-    }));
-    assert!(res.is_err(), "ldmxcsr with reserved bits must #GP(0)");
-    assert_eq!(c.cpu.mxcsr, 0x3f80);
+    // Reserved MXCSR bits 31..16 raise #GP(0) when a handler is installed, without modifying
+    // cpu.mxcsr.
+    const HANDLER: u32 = 0x5000;
+    {
+        let h = super::tests_ud::Handler::general_protection(HANDLER);
+        c.cpu.mxcsr = 0x3f80;
+        c.memory.write::<u32>(0x2000, 0xffff_1f80);
+        c.cpu.regs.eax = 0x2000;
+        assert!(matches!(
+            step(&mut c, &decode(&[0x0f, 0xae, 0x10])),
+            super::isa::Flow::Fault(HANDLER)
+        ));
+        assert_eq!(c.cpu.mxcsr, 0x3f80);
+        assert_eq!(h.seen().len(), 1);
+    }
 }
 
 #[test]
 fn sse_and_fxsave_alignment_gp0() {
     let _serial = super::tests::serial();
+    const HANDLER: u32 = 0x5000;
     // FXSAVE [eax] (0f ae 00) and FXRSTOR [eax] (0f ae 08) require 16-byte alignment even
     // without the x64 feature.
     for bytes in [&[0x0f, 0xae, 0x00][..], &[0x0f, 0xae, 0x08]] {
+        let h = super::tests_ud::Handler::general_protection(HANDLER);
         let mut c = ctx();
         c.cpu.regs.eax = 0x2000;
         if bytes[2] == 0x08 {
             c.fxsave(0x2000);
         }
-        step(&mut c, &decode(bytes)); // aligned succeeds
+        assert!(matches!(
+            step(&mut c, &decode(bytes)),
+            super::isa::Flow::Next
+        )); // aligned succeeds
         c.cpu.regs.eax = 0x2004;
-        let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            step(&mut c, &decode(bytes));
-        }))
-        .expect_err("unaligned fxsave/fxrstor must #GP(0)");
-        let msg = p
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .unwrap_or_default();
         assert!(
-            msg.contains("#GP(0): unaligned 16-byte memory access at 0x2004"),
-            "{bytes:02x?}: {msg}"
+            matches!(
+                step(&mut c, &decode(bytes)),
+                super::isa::Flow::Fault(HANDLER)
+            ),
+            "unaligned fxsave/fxrstor must #GP(0) when handler is installed: {bytes:02x?}"
         );
+        assert_eq!(h.seen().len(), 1);
     }
 
     #[cfg(feature = "x64")]
     {
-        // Aligned 128-bit SSE/SSE2/SSE3 memory ops must #GP(0) at unaligned 0x2004 and leave
-        // state untouched.
+        // Aligned 128-bit SSE/SSE2/SSE3 memory ops must #GP(0) at unaligned 0x2004 when a
+        // handler is installed, and leave state untouched.
         let aligned_ops: &[(&str, &[u8])] = &[
             ("movaps load", &[0x0f, 0x28, 0x00]),
             ("movaps store", &[0x0f, 0x29, 0x00]),
@@ -429,27 +436,26 @@ fn sse_and_fxsave_alignment_gp0() {
             ("cvtpd2pi", &[0x66, 0x0f, 0x2d, 0x00]),
         ];
         for &(name, bytes) in aligned_ops {
+            let h = super::tests_ud::Handler::general_protection(HANDLER);
             let mut c = ctx();
             c.cpu.regs.eax = 0x2000;
             c.cpu64.xmm[0] = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00;
-            step(&mut c, &decode(bytes)); // aligned succeeds
+            assert!(matches!(
+                step(&mut c, &decode(bytes)),
+                super::isa::Flow::Next
+            )); // aligned succeeds
 
             let mut c = ctx();
             c.cpu.regs.eax = 0x2004;
             c.cpu64.xmm[0] = 0xdead_beef_cafe_babe_0123_4567_89ab_cdef;
-            let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                step(&mut c, &decode(bytes));
-            }))
-            .err()
-            .unwrap_or_else(|| panic!("{name} did not fault on unaligned 0x2004"));
-            let msg = p
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .unwrap_or_default();
             assert!(
-                msg.contains("#GP(0): unaligned 16-byte memory access at 0x2004"),
-                "{name}: {msg}"
+                matches!(
+                    step(&mut c, &decode(bytes)),
+                    super::isa::Flow::Fault(HANDLER)
+                ),
+                "{name} did not fault on unaligned 0x2004"
             );
+            assert_eq!(h.seen().len(), 1, "{name}");
             assert_eq!(
                 c.cpu64.xmm[0], 0xdead_beef_cafe_babe_0123_4567_89ab_cdef,
                 "{name} modified xmm0 before faulting"

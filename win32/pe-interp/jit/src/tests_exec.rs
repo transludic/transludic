@@ -2389,7 +2389,7 @@ fn sse() {
 fn sse_unpcklps() {
     let v = vec![case("unpcklps", |a| {
         a.unpcklps(xmm0, xmm1)?;
-        a.unpcklps(xmm2, xmmword_ptr(esi + 16))?;
+        a.unpcklps(xmm2, xmmword_ptr(esi + 4))?;
         a.unpcklps(xmm3, xmm3)?;
         a.movaps(xmmword_ptr(edi), xmm0)?;
         a.unpcklps(xmm4, xmm0)?;

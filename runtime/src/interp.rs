@@ -1535,6 +1535,8 @@ mod tests_epoch;
 #[cfg(test)]
 mod tests_exit_flags;
 #[cfg(test)]
+mod tests_gp_fallback;
+#[cfg(test)]
 mod tests_hook_heads;
 #[cfg(test)]
 mod tests_ircount;

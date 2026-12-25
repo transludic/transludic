@@ -115,23 +115,35 @@ pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
 
 /// A general protection fault `#GP(code)` at `i` (e.g. unaligned 16-byte SSE/FXSAVE access or
 /// reserved MXCSR bits). Delivers via `Context::general_protection` when a hook is installed;
-/// otherwise reports failure and panics.
+/// otherwise logs a warning once per address (like `default_divide_error` for overflow) and
+/// returns `None` so execution continues as at 64f95f635.
 #[cold]
 #[inline(never)]
-pub(super) fn gp_fault(ctx: &mut Context, i: &Instruction, code: u32, why: &str) -> u32 {
+pub(super) fn gp_fault(ctx: &mut Context, i: &Instruction, code: u32, why: &str) -> Option<u32> {
     let ip = i.ip32();
     if let Some(to) = ctx.general_protection(ip, code) {
-        return to;
+        return Some(to);
     }
-    ctx.dump();
-    crate::note_failure("interp-gp", ip);
-    panic!("#GP({code}): {why} ({:?} at {ip:#x})", i.mnemonic());
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
+        std::sync::Mutex::new(None);
+    let first = SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(ip);
+    if first {
+        log::warn!(
+            "#GP({code}) at {ip:#x} ({:?}): {why} with no handler; continuing",
+            i.mnemonic()
+        );
+    }
+    None
 }
 
 /// `#GP(0)` for a misaligned 16-byte SSE/SSE2/SSE3 or `FXSAVE`/`FXRSTOR` memory access.
 #[cold]
 #[inline(never)]
-fn gp_unaligned(ctx: &mut Context, i: &Instruction, addr: u32) -> u32 {
+fn gp_unaligned(ctx: &mut Context, i: &Instruction, addr: u32) -> Option<u32> {
     gp_fault(
         ctx,
         i,
@@ -984,8 +996,10 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
         #[cfg(feature = "x64")]
         if i.pre.align16 {
             let a = ea(ctx, i);
-            if a & 15 != 0 {
-                return (Flow::Fault(gp_unaligned(ctx, i, a)), UNKNOWN);
+            if a & 15 != 0
+                && let Some(to) = gp_unaligned(ctx, i, a)
+            {
+                return (Flow::Fault(to), UNKNOWN);
             }
         }
         #[cfg(feature = "x64")]
@@ -1007,8 +1021,10 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
             return (Flow::Jump(illegal(ctx, i, why)), UNKNOWN);
         }
         let a = ea(ctx, i);
-        if a & 15 != 0 {
-            return (Flow::Fault(gp_unaligned(ctx, i, a)), UNKNOWN);
+        if a & 15 != 0
+            && let Some(to) = gp_unaligned(ctx, i, a)
+        {
+            return (Flow::Fault(to), UNKNOWN);
         }
     }
     if let Some(flow) = fpu(ctx, i) {
@@ -1039,8 +1055,10 @@ pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Fl
     if h != UNKNOWN && !(i.pre.lockish && crate::interrupt::atomic_locked()) {
         if i.pre.align16 {
             let a = ea(ctx, i);
-            if a & 15 != 0 {
-                return Flow::Fault(gp_unaligned(ctx, i, a));
+            if a & 15 != 0
+                && let Some(to) = gp_unaligned(ctx, i, a)
+            {
+                return Flow::Fault(to);
             }
         }
         let done = match h {
@@ -2727,13 +2745,10 @@ fn fpu(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         Fxrstor | Fxrstor64 => {
             let a = ea(ctx, i);
             let mxcsr = ctx.memory.read::<u32>(a.wrapping_add(24));
-            if mxcsr & 0xffff_0000 != 0 {
-                return Some(Flow::Fault(gp_fault(
-                    ctx,
-                    i,
-                    0,
-                    &format!("reserved MXCSR bits {mxcsr:#x}"),
-                )));
+            if mxcsr & 0xffff_0000 != 0
+                && let Some(to) = gp_fault(ctx, i, 0, &format!("reserved MXCSR bits {mxcsr:#x}"))
+            {
+                return Some(Flow::Fault(to));
             }
             ctx.fxrstor(a);
         }
@@ -3535,16 +3550,14 @@ fn sse(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         }
         Ldmxcsr => {
             let v = get(ctx, i, 0);
-            if v & 0xffff_0000 != 0 {
-                return Some(Flow::Fault(gp_fault(
-                    ctx,
-                    i,
-                    0,
-                    &format!("reserved MXCSR bits {v:#x}"),
-                )));
+            if v & 0xffff_0000 != 0
+                && let Some(to) = gp_fault(ctx, i, 0, &format!("reserved MXCSR bits {v:#x}"))
+            {
+                return Some(Flow::Fault(to));
             }
-            ctx.cpu.mxcsr = v;
-            ldmxcsr(v);
+            let clean = v & 0xffff;
+            ctx.cpu.mxcsr = clean;
+            ldmxcsr(clean);
         }
         _ => return None,
     }
