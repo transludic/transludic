@@ -725,7 +725,7 @@ pub fn InternetSetCookieW(
 // provenance: wine-informed dlls/wininet/cookie.c InternetGetCookieW
 // Wine: dlls/wininet/cookie.c:723-775 InternetGetCookieW (!lpszUrl || !lpdwSize ->
 // INVALID_PARAMETER; invalid URL -> INVALID_PARAMETER / UNRECOGNIZED_SCHEME;
-// no matching cookie -> *lpdwSize=0, ERROR_NO_MORE_ITEMS; too-small buffer ->
+// no matching cookie -> ERROR_NO_MORE_ITEMS (leaves *lpdwSize untouched); too-small buffer ->
 // ERROR_INSUFFICIENT_BUFFER)
 #[win32_derive::dllexport]
 pub fn InternetGetCookieW(
