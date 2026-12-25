@@ -508,11 +508,19 @@ impl Lx<'_> {
     /// at the function's entry the activation is over: a return by another way than `ret`
     /// (`pop ecx; jmp ecx`), or a longjmp, which goes up to the callers. Else it goes on in the
     /// target's body or through `tcir_jump`.
-    fn jump(&mut self, regs: &Regs, flags: &str, kind: u32, pc: &str, to: Option<u32>) {
+    fn jump(
+        &mut self,
+        regs: &Regs,
+        flags: &str,
+        kind: u32,
+        pc: &str,
+        to: Option<u32>,
+        flags_need: bool,
+    ) {
         let row = self.row();
         // Split chunk or separate middle body: %esp isn't the function's entry ESP.
         if kind == EXIT_CHUNK || self.r.split || (self.mid && row.mid_apart) {
-            self.hand_flags(flags, self.flags_in(to));
+            self.hand_flags(flags, flags_need && self.flags_in(to));
             if kind != EXIT_CHUNK
                 && let Some((_, name)) = self.primary_target(to)
             {
@@ -532,7 +540,7 @@ impl Lx<'_> {
                 let (js, jm) = (self.fresh("js"), self.fresh("jm"));
                 let _ = writeln!(self.body, "  br i1 %at_start, label %{js}, label %{jm}");
                 self.label(jm);
-                self.hand_flags(flags, self.flags_in(to));
+                self.hand_flags(flags, flags_need && self.flags_in(to));
                 self.call_tail_as_ret(regs, &name, pc);
                 self.label(js);
             }
@@ -548,7 +556,7 @@ impl Lx<'_> {
                 self.leave(regs, EXIT_JUMP, pc);
                 self.label(on);
             }
-            self.hand_flags(flags, self.flags_in(to));
+            self.hand_flags(flags, flags_need && self.flags_in(to));
             return self.tail_body(regs, &name, pc);
         }
         // Indirect jump, middle entry, split chunk, or unlowered target.
@@ -586,7 +594,7 @@ impl Lx<'_> {
         }
         self.leave(regs, EXIT_JUMP, pc);
         self.label(on);
-        self.hand_flags(flags, self.flags_in(to));
+        self.hand_flags(flags, flags_need && self.flags_in(to));
         let Some(name) = to.and_then(|to| self.body_of(to)) else {
             // The runtime's wrappers have the depth check, so such jumps nest only so far.
             let (regs, w) = self.runtime(regs, "i64", "tcir_jump", &[pc]);
@@ -617,10 +625,10 @@ impl Lx<'_> {
             // The portable IR represents a transfer to a sibling as a
             // constant RET. A real RET gets its pc from the guest stack.
             EXIT_RET if self.r.split && to.is_some() => {
-                self.jump(&regs, &flags, EXIT_CHUNK, &pc, to)
+                self.jump(&regs, &flags, EXIT_CHUNK, &pc, to, x.flags != 0)
             }
             EXIT_RET => {
-                if self.returns_flags {
+                if self.returns_flags && (x.flags != 0 || self.writes_direction) {
                     self.store_state(S_FLAGS, &flags);
                 }
                 if self.r.split || (self.mid && self.row().mid_apart) {
@@ -650,7 +658,9 @@ impl Lx<'_> {
                     self.leave_checked_ret(&regs, &pc);
                 }
             }
-            EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK => self.jump(&regs, &flags, x.kind, &pc, to),
+            EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK => {
+                self.jump(&regs, &flags, x.kind, &pc, to, x.flags != 0)
+            }
             kind => {
                 self.store_state(S_FLAGS, &flags);
                 // The interpreter's step in place, or its report and panic; a gap's run.
@@ -994,10 +1004,11 @@ impl Lx<'_> {
         self.carry_out(carried, &format!("{tag}vo"));
         // Through a pointer, into Windows or into Rust mode the flags are undefined; without
         // the facts, anything may read them.
-        let flags_go = match (target, &body) {
-            (Some(t), Some(_)) => self.flags_in(Some(t)),
-            _ => self.reads_flags.is_none(),
-        };
+        let flags_go = c.exit.flags != 0
+            && match (target, &body) {
+                (Some(t), Some(_)) => self.flags_in(Some(t)),
+                _ => self.reads_flags.is_none(),
+            };
         let flags = self.val(c.exit.state[FLAGS]);
         self.hand_flags(&flags, flags_go);
         let predicted = match target {
@@ -1076,7 +1087,7 @@ impl Lx<'_> {
             None => {
                 self.carry_rest(carried, &format!("{tag}no"));
                 let pc = (next as i32).to_string();
-                self.jump(&regs, &flags, c.after, &pc, Some(next));
+                self.jump(&regs, &flags, c.after, &pc, Some(next), true);
             }
         }
     }

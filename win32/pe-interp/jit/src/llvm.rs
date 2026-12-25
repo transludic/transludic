@@ -1416,7 +1416,7 @@ impl Lx<'_> {
         }
         let flags = x.state[P_FLAGS as usize];
         let merged = self.late.get(&self.bi).is_some_and(|p| p.returning);
-        if x.kind == EXIT_RET && !self.returns_flags {
+        if (x.flags == 0 && !self.writes_direction) || (x.kind == EXIT_RET && !self.returns_flags) {
             self.commit_masked(&x.state, !(1 << P_FLAGS));
         } else if self.guarded_return
             && x.kind == EXIT_RET
@@ -2863,6 +2863,8 @@ impl Lx<'_> {
             // `call_primary` sets the flags a primary entry gets. Only a
             // rejected call or dispatch fallback needs the guest flags at CALL.
             self.commit_masked(&c.exit.state, !(1 << P_FLAGS | overwritten));
+        } else if c.exit.flags == 0 && !self.writes_direction {
+            self.commit_masked(&c.exit.state, !(1 << P_FLAGS));
         } else {
             self.commit_state(&c.exit.state);
         }

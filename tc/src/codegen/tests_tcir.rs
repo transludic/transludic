@@ -231,6 +231,7 @@ fn ir_interp_exit() {
                     pc: 0,
                     frame: 0,
                     next: 0,
+                    flags: u32::MAX,
                     state: [0; ir::NP],
                 })),
             ],

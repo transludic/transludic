@@ -386,7 +386,7 @@ impl<'b> Told<'b> {
     }
 
     /// A call or jump through a pointer can take this function's address from somewhere.
-    fn open(&self, pc: u32) -> bool {
+    pub(super) fn open(&self, pc: u32) -> bool {
         self.taken.contains(&pc) || self.exported.contains(&pc)
     }
 
