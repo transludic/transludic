@@ -1395,15 +1395,51 @@ pub fn yield_now() -> bool {
 /// waiters (the classic futex mutex). Not fair: a thread that lets go and comes straight back
 /// keeps going, where the turn's FIFO tickets handed the lock to a sleeping waiter on every
 /// release (a convoy: ~4 µs a builtin when two threads call builtins in a loop). A waiter spins
-/// briefly, then sleeps on the word: natively a futex (Linux) or a short sleep, on the web
-/// `memory.atomic.wait32` (workers only: the page never takes it).
+/// briefly, then sleeps on the word: natively a futex (Linux), Darwin `__ulock_wait` (macOS), a
+/// Mutex/Condvar waiter slow path (iOS and other native targets), or `memory.atomic.wait32` on the
+/// web (workers only: the page never takes it).
+///
+/// Starvation guard (PARALLEL.md stage 2, parking_lot's eventual fairness): barging lets a
+/// thread that calls builtins in a loop take the lock back before a woken waiter runs, every
+/// time. A waiter that has slept `STARVED_NS` asks for the lock (`HANDOFF`), and the next
+/// unlock hands it over: the word stays held, as `HANDED | waiter`, and only that waiter takes
+/// it. The waiter in the word makes each hand-over's value its own, so a thread that read an
+/// earlier hand-over's value and sleeps on it can't miss the wake-up of one to itself.
 mod plock {
     use super::{CONTENDED, WAITING};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     static WORD: AtomicU32 = AtomicU32::new(0);
     /// Spins before sleeping: winapi calls are mostly short.
     const SPINS: u32 = 100;
+    /// WORD `HANDED | me`: handed over by unlock to waiter `me`, which takes it as held (2).
+    const HANDED: u32 = 1 << 31;
+    /// A starving waiter's `me`, asking the next unlock to hand it the lock; 0: none asked.
+    static HANDOFF: AtomicU32 = AtomicU32::new(0);
+    /// How long a waiter sleeps before it asks (2 ms; tests lower it).
+    pub static STARVED_NS: AtomicU64 = AtomicU64::new(2_000_000);
+    /// Hand-overs so far.
+    pub static HANDOFFS: AtomicU64 = AtomicU64::new(0);
+
+    /// This thread's id for HANDOFF and the handed-over word (31 bits, never 0).
+    fn me() -> u32 {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        thread_local! {
+            static ME: u32 = (NEXT.fetch_add(1, Ordering::Relaxed) & !HANDED).max(1);
+        }
+        ME.with(|m| *m)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn clock_ns() -> u64 {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn clock_ns() -> u64 {
+        host::host().real_time_ns()
+    }
 
     #[inline]
     pub fn lock() {
@@ -1439,8 +1475,40 @@ mod plock {
         // Counted as waiting, not as the thread's work (the web's per-frame worker time, host
         // frameclock.rs; issue 2641). Only past the spins: the fast path pays nothing.
         host::waiting_in_guest(|| {
-            while WORD.swap(2, Ordering::Acquire) != 0 {
-                wait(2);
+            let me = me();
+            let since = clock_ns();
+            let mut asked = false;
+            loop {
+                let w = WORD.load(Ordering::Acquire);
+                if w == HANDED | me {
+                    // Held, with waiters maybe still asleep: the next unlock wakes one.
+                    WORD.store(2, Ordering::Relaxed);
+                    break;
+                } else if w & HANDED == 0 && w != 2 {
+                    // Free: take it, marked as having waiters (others may sleep). Held: mark it.
+                    if WORD
+                        .compare_exchange(w, 2, Ordering::Acquire, Ordering::Relaxed)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if w == 0 {
+                        break;
+                    }
+                }
+                // Handed to another: sleep on that value (it takes the lock as 2, so its unlock
+                // wakes one).
+                wait(if w & HANDED != 0 { w } else { 2 });
+                if !asked && clock_ns().saturating_sub(since) >= STARVED_NS.load(Ordering::Relaxed)
+                {
+                    asked = HANDOFF
+                        .compare_exchange(0, me, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok();
+                }
+            }
+            // Taken without the hand-over: nobody else unlocked since, so nobody took the request.
+            if asked {
+                let _ = HANDOFF.compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed);
             }
         });
         WAITING.fetch_sub(1, Ordering::Relaxed);
@@ -1450,9 +1518,28 @@ mod plock {
 
     #[inline]
     pub fn unlock() {
-        if WORD.swap(0, Ordering::Release) == 2 {
+        if HANDOFF.load(Ordering::Relaxed) != 0 {
+            hand_off();
+        } else if WORD.swap(0, Ordering::Release) == 2 {
             wake_one();
         }
+    }
+
+    /// A starving waiter asked: it gets the lock without it ever being free.
+    #[cold]
+    fn hand_off() {
+        let to = HANDOFF.swap(0, Ordering::Relaxed);
+        if to == 0 {
+            if WORD.swap(0, Ordering::Release) == 2 {
+                wake_one();
+            }
+            return;
+        }
+        HANDOFFS.fetch_add(1, Ordering::Relaxed);
+        // Release: what this holder wrote is the new holder's to read (it loads WORD Acquire).
+        WORD.store(HANDED | to, Ordering::Release);
+        // Every sleeper: the futex can't wake a chosen one. Rare (a waiter starved 2 ms).
+        wake_all();
     }
 
     #[cfg(target_os = "linux")]
@@ -1477,6 +1564,68 @@ mod plock {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn wake_all() {
+        unsafe {
+            // FUTEX_WAKE | FUTEX_PRIVATE_FLAG
+            libc::syscall(libc::SYS_futex, WORD.as_ptr(), 129, i32::MAX);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos_ulock {
+        use std::ffi::c_void;
+
+        // Darwin <sys/ulock.h> constants (32-bit compare-and-wait, no errno mutation).
+        pub const UL_COMPARE_AND_WAIT: u32 = 1;
+        pub const ULF_WAKE_ALL: u32 = 0x0000_0100;
+        pub const ULF_NO_ERRNO: u32 = 0x0100_0000;
+
+        unsafe extern "C" {
+            pub fn __ulock_wait(operation: u32, addr: *mut c_void, value: u64, timeout: u32)
+            -> i32;
+            pub fn __ulock_wake(operation: u32, addr: *mut c_void, wake_value: u64) -> i32;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait(val: u32) {
+        // SAFETY: WORD is a static 4-byte-aligned AtomicU32; UL_COMPARE_AND_WAIT compares
+        // *(u32 *)addr == (u32)value atomically in the kernel.
+        unsafe {
+            let _ = macos_ulock::__ulock_wait(
+                macos_ulock::UL_COMPARE_AND_WAIT | macos_ulock::ULF_NO_ERRNO,
+                WORD.as_ptr().cast::<std::ffi::c_void>(),
+                u64::from(val),
+                0,
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wake_one() {
+        unsafe {
+            let _ = macos_ulock::__ulock_wake(
+                macos_ulock::UL_COMPARE_AND_WAIT | macos_ulock::ULF_NO_ERRNO,
+                WORD.as_ptr().cast::<std::ffi::c_void>(),
+                0,
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wake_all() {
+        unsafe {
+            let _ = macos_ulock::__ulock_wake(
+                macos_ulock::UL_COMPARE_AND_WAIT
+                    | macos_ulock::ULF_WAKE_ALL
+                    | macos_ulock::ULF_NO_ERRNO,
+                WORD.as_ptr().cast::<std::ffi::c_void>(),
+                0,
+            );
+        }
+    }
+
     #[cfg(target_family = "wasm")]
     fn wait(val: u32) {
         // Woken by unlock's notify, or after 10 ms to look again.
@@ -1488,13 +1637,71 @@ mod plock {
         host::word_wake(&WORD, 1);
     }
 
-    #[cfg(not(any(target_os = "linux", target_family = "wasm")))]
-    fn wait(_val: u32) {
-        std::thread::sleep(std::time::Duration::from_micros(50));
+    #[cfg(target_family = "wasm")]
+    fn wake_all() {
+        host::word_wake(&WORD, u32::MAX);
     }
 
-    #[cfg(not(any(target_os = "linux", target_family = "wasm")))]
-    fn wake_one() {}
+    /// Mutex/Condvar futex-compatible slow path for iOS/iPadOS (App Store compliant, no private
+    /// `__ulock_wait` syscall) and any other non-Linux/non-macOS/non-Wasm target. Also compiled
+    /// under `#[cfg(test)]` so Linux/macOS test runs verify zero lost wakeups.
+    #[cfg(any(
+        test,
+        not(any(target_os = "linux", target_os = "macos", target_family = "wasm"))
+    ))]
+    pub(super) mod condvar_wait {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Condvar, Mutex, PoisonError};
+
+        pub struct Park {
+            mu: Mutex<()>,
+            cv: Condvar,
+        }
+
+        impl Park {
+            pub const fn new() -> Self {
+                Self {
+                    mu: Mutex::new(()),
+                    cv: Condvar::new(),
+                }
+            }
+
+            pub fn wait(&self, word: &AtomicU32, val: u32) {
+                let guard = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+                if word.load(Ordering::Acquire) == val {
+                    drop(self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner));
+                }
+            }
+
+            pub fn wake_one(&self) {
+                let _guard = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+                self.cv.notify_one();
+            }
+
+            pub fn wake_all(&self) {
+                let _guard = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
+    static PARK: condvar_wait::Park = condvar_wait::Park::new();
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
+    fn wait(val: u32) {
+        PARK.wait(&WORD, val);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
+    fn wake_one() {
+        PARK.wake_one();
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
+    fn wake_all() {
+        PARK.wake_all();
+    }
 }
 
 /// Deterministic turns: hand-overs in a row by threads with nothing to do (a wait that isn't
@@ -2045,7 +2252,10 @@ mod tests {
         // unscheduled for seconds. Below in_own_process's 300 s limit.
         watchdog(60);
         if parked {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             crate::tfork::enable();
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            unreachable!("parked turns are only supported on linux x86_64");
         }
         super::first_thread();
         // Parallel mode: this thread is in winapi, holding the lock.
@@ -2177,3 +2387,7 @@ mod gil_owns_turn_tests;
 #[cfg(test)]
 #[path = "gil_lock_audit_tests.rs"]
 mod gil_lock_audit_tests;
+
+#[cfg(test)]
+#[path = "gil_starve_tests.rs"]
+mod gil_starve_tests;
