@@ -91,7 +91,9 @@ fn build_version_node(
     }
     let w_len = u16::try_from(out.len()).unwrap_or(u16::MAX);
     if let Some(hdr) = out.get_mut(0..2) {
-        hdr.copy_from_slice(&w_len.to_le_bytes());
+        for (d, b) in hdr.iter_mut().zip(w_len.to_le_bytes()) {
+            *d = b;
+        }
     }
     out
 }

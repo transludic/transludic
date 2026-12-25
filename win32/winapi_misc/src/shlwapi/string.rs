@@ -512,7 +512,7 @@ pub fn StrCmpNIW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
     cmp_w_slice(&a, &b, Some(nChar as usize), true)
 }
 
-// Wine: dlls/kernelbase/string.c StrCmpCA/CW/ICA/ICW/NCA/NCW/NICA/NICW
+// Wine: dlls/kernelbase/string.c StrCmpCA
 #[win32_derive::dllexport]
 pub fn StrCmpCA(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
     let a = read_a(ctx, psz1).unwrap_or_default();
@@ -520,11 +520,13 @@ pub fn StrCmpCA(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
     cmp_a_slice(&a, &b, None, false)
 }
 
+// Wine: dlls/kernelbase/string.c StrCmpCW
 #[win32_derive::dllexport]
 pub fn StrCmpCW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
     StrCmpW(ctx, psz1, psz2)
 }
 
+// Wine: dlls/kernelbase/string.c StrCmpICA
 #[win32_derive::dllexport]
 pub fn StrCmpICA(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
     let a = read_a(ctx, psz1).unwrap_or_default();
@@ -532,26 +534,31 @@ pub fn StrCmpICA(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
     cmp_a_slice(&a, &b, None, true)
 }
 
+// Wine: dlls/kernelbase/string.c StrCmpICW
 #[win32_derive::dllexport]
 pub fn StrCmpICW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
     StrCmpIW(ctx, psz1, psz2)
 }
 
+// Wine: dlls/kernelbase/string.c StrCmpNCA
 #[win32_derive::dllexport]
 pub fn StrCmpNCA(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
     StrCmpNA(ctx, psz1, psz2, nChar)
 }
 
+// Wine: dlls/kernelbase/string.c StrCmpNCW
 #[win32_derive::dllexport]
 pub fn StrCmpNCW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
     StrCmpNW(ctx, psz1, psz2, nChar)
 }
 
+// Wine: dlls/kernelbase/string.c StrCmpNICA
 #[win32_derive::dllexport]
 pub fn StrCmpNICA(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
     StrCmpNIA(ctx, psz1, psz2, nChar)
 }
 
+// Wine: dlls/kernelbase/string.c StrCmpNICW
 #[win32_derive::dllexport]
 pub fn StrCmpNICW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
     StrCmpNIW(ctx, psz1, psz2, nChar)
@@ -575,13 +582,13 @@ pub fn StrCmpLogicalW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
             while let Some(&d) = a.get(i).filter(|&&c| is_digit(c)) {
                 ni = ni
                     .saturating_mul(10)
-                    .saturating_add(u64::from(d - b'0' as u16));
+                    .saturating_add(u64::from(d.saturating_sub(b'0' as u16)));
                 i = i.saturating_add(1);
             }
             while let Some(&d) = b.get(j).filter(|&&c| is_digit(c)) {
                 nj = nj
                     .saturating_mul(10)
-                    .saturating_add(u64::from(d - b'0' as u16));
+                    .saturating_add(u64::from(d.saturating_sub(b'0' as u16)));
                 j = j.saturating_add(1);
             }
             if ni != nj {
@@ -612,7 +619,7 @@ pub fn StrCmpLogicalW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
     }
 }
 
-// Wine: dlls/kernelbase/string.c StrIsIntlEqualA/W, IntlStrEqWorkerA/W
+// Wine: dlls/kernelbase/string.c StrIsIntlEqualA (shlwapi forwards IntlStrEqWorkerA)
 #[win32_derive::dllexport]
 pub fn IntlStrEqWorkerA(
     ctx: &mut Context,
@@ -629,6 +636,7 @@ pub fn IntlStrEqWorkerA(
     cmp_a_slice(&a, &b, Some(nChar as usize), !fCaseSens) == 0
 }
 
+// Wine: dlls/kernelbase/string.c StrIsIntlEqualW (shlwapi forwards IntlStrEqWorkerW)
 #[win32_derive::dllexport]
 pub fn IntlStrEqWorkerW(
     ctx: &mut Context,
@@ -645,6 +653,7 @@ pub fn IntlStrEqWorkerW(
     cmp_w_slice(&a, &b, Some(nChar as usize), !fCaseSens) == 0
 }
 
+// Wine: dlls/kernelbase/string.c StrIsIntlEqualA
 #[win32_derive::dllexport]
 pub fn StrIsIntlEqualA(
     ctx: &mut Context,
@@ -656,6 +665,7 @@ pub fn StrIsIntlEqualA(
     IntlStrEqWorkerA(ctx, fCaseSens, pszString1, pszString2, nChar)
 }
 
+// Wine: dlls/kernelbase/string.c StrIsIntlEqualW
 #[win32_derive::dllexport]
 pub fn StrIsIntlEqualW(
     ctx: &mut Context,
@@ -832,11 +842,11 @@ fn parse_i64_ex(chars: &[u16], flags: u32) -> Option<i64> {
         let mut any = false;
         while let Some(&c) = chars.get(i) {
             let d = if (b'0' as u16..=b'9' as u16).contains(&c) {
-                (c - b'0' as u16) as u64
+                u64::from(c.saturating_sub(b'0' as u16))
             } else if (b'a' as u16..=b'f' as u16).contains(&c) {
-                (c - b'a' as u16 + 10) as u64
+                u64::from(c.saturating_sub(b'a' as u16).saturating_add(10))
             } else if (b'A' as u16..=b'F' as u16).contains(&c) {
-                (c - b'A' as u16 + 10) as u64
+                u64::from(c.saturating_sub(b'A' as u16).saturating_add(10))
             } else {
                 break;
             };
@@ -860,7 +870,7 @@ fn parse_i64_ex(chars: &[u16], flags: u32) -> Option<i64> {
         }
         acc = acc
             .wrapping_mul(10)
-            .wrapping_add(u64::from(c - b'0' as u16));
+            .wrapping_add(u64::from(c.saturating_sub(b'0' as u16)));
         any = true;
         i = i.saturating_add(1);
     }
@@ -878,7 +888,7 @@ fn read_a_as_units(ctx: &Context, p: u32) -> Option<Vec<u16>> {
     Some(read_a(ctx, p)?.into_iter().map(u16::from).collect())
 }
 
-// Wine: dlls/kernelbase/string.c StrToIntA/W, StrToIntExA/W, StrToInt64ExA/W
+// Wine: dlls/kernelbase/string.c StrToIntA
 #[win32_derive::dllexport]
 pub fn StrToIntA(ctx: &mut Context, pszSrc: u32) -> i32 {
     read_a_as_units(ctx, pszSrc)
@@ -886,6 +896,7 @@ pub fn StrToIntA(ctx: &mut Context, pszSrc: u32) -> i32 {
         .unwrap_or(0) as i32
 }
 
+// Wine: dlls/kernelbase/string.c StrToIntW
 #[win32_derive::dllexport]
 pub fn StrToIntW(ctx: &mut Context, pszSrc: u32) -> i32 {
     read_w(ctx, pszSrc)
@@ -893,6 +904,7 @@ pub fn StrToIntW(ctx: &mut Context, pszSrc: u32) -> i32 {
         .unwrap_or(0) as i32
 }
 
+// Wine: dlls/kernelbase/string.c StrToIntExA
 #[win32_derive::dllexport]
 pub fn StrToIntExA(ctx: &mut Context, pszString: u32, dwFlags: u32, piRet: u32) -> bool {
     let Some(u) = read_a_as_units(ctx, pszString) else {
@@ -907,6 +919,7 @@ pub fn StrToIntExA(ctx: &mut Context, pszString: u32, dwFlags: u32, piRet: u32) 
     true
 }
 
+// Wine: dlls/kernelbase/string.c StrToIntExW
 #[win32_derive::dllexport]
 pub fn StrToIntExW(ctx: &mut Context, pszString: u32, dwFlags: u32, piRet: u32) -> bool {
     let Some(u) = read_w(ctx, pszString) else {
@@ -921,6 +934,7 @@ pub fn StrToIntExW(ctx: &mut Context, pszString: u32, dwFlags: u32, piRet: u32) 
     true
 }
 
+// Wine: dlls/kernelbase/string.c StrToInt64ExA
 #[win32_derive::dllexport]
 pub fn StrToInt64ExA(ctx: &mut Context, pszString: u32, dwFlags: u32, pllRet: u32) -> bool {
     let Some(u) = read_a_as_units(ctx, pszString) else {
@@ -935,6 +949,7 @@ pub fn StrToInt64ExA(ctx: &mut Context, pszString: u32, dwFlags: u32, pllRet: u3
     true
 }
 
+// Wine: dlls/kernelbase/string.c StrToInt64ExW
 #[win32_derive::dllexport]
 pub fn StrToInt64ExW(ctx: &mut Context, pszString: u32, dwFlags: u32, pllRet: u32) -> bool {
     let Some(u) = read_w(ctx, pszString) else {
@@ -1000,7 +1015,7 @@ fn format_to_string(ctx: &Context, fmt: &[u16], mut argp: u32, wide_fmt: bool) -
         {
             width = width
                 .saturating_mul(10)
-                .saturating_add((c - b'0' as u16) as usize);
+                .saturating_add(usize::from(c.saturating_sub(b'0' as u16)));
             i = i.saturating_add(1);
         }
         // Precision.
@@ -1014,7 +1029,7 @@ fn format_to_string(ctx: &Context, fmt: &[u16], mut argp: u32, wide_fmt: bool) -
             {
                 p = p
                     .saturating_mul(10)
-                    .saturating_add((c - b'0' as u16) as usize);
+                    .saturating_add(usize::from(c.saturating_sub(b'0' as u16)));
                 i = i.saturating_add(1);
             }
             prec = Some(p);

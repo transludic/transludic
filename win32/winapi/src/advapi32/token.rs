@@ -289,7 +289,7 @@ pub fn GetTokenInformation(
 
     let payload: Vec<u8> = match TokenInformationClass {
         TOKEN_USER => {
-            let mut buf = Vec::with_capacity(8 + USER_ADMIN_SID.len());
+            let mut buf = Vec::with_capacity(8usize.saturating_add(USER_ADMIN_SID.len()));
             buf.extend_from_slice(&TokenInformation.wrapping_add(8).to_le_bytes());
             buf.extend_from_slice(&0u32.to_le_bytes());
             buf.extend_from_slice(&USER_ADMIN_SID);
@@ -299,7 +299,11 @@ pub fn GetTokenInformation(
             // TOKEN_GROUPS: GroupCount (4) + 2 * SID_AND_ATTRIBUTES (16) + ADMINS_SID (16) + EVERYONE_SID (12)
             let admins_ptr = TokenInformation.wrapping_add(20);
             let everyone_ptr = admins_ptr.wrapping_add(ADMINS_SID.len() as u32);
-            let mut buf = Vec::with_capacity(20 + ADMINS_SID.len() + EVERYONE_SID.len());
+            let mut buf = Vec::with_capacity(
+                20usize
+                    .saturating_add(ADMINS_SID.len())
+                    .saturating_add(EVERYONE_SID.len()),
+            );
             buf.extend_from_slice(&2u32.to_le_bytes());
             buf.extend_from_slice(&admins_ptr.to_le_bytes());
             buf.extend_from_slice(&0x0000_000fu32.to_le_bytes()); // SE_GROUP_MANDATORY|ENABLED_BY_DEFAULT|ENABLED|OWNER
@@ -311,7 +315,7 @@ pub fn GetTokenInformation(
         }
         TOKEN_PRIVILEGES => 0u32.to_le_bytes().to_vec(),
         TOKEN_OWNER | TOKEN_PRIMARY_GROUP => {
-            let mut buf = Vec::with_capacity(4 + ADMINS_SID.len());
+            let mut buf = Vec::with_capacity(4usize.saturating_add(ADMINS_SID.len()));
             buf.extend_from_slice(&TokenInformation.wrapping_add(4).to_le_bytes());
             buf.extend_from_slice(&ADMINS_SID);
             buf
@@ -319,7 +323,7 @@ pub fn GetTokenInformation(
         TOKEN_DEFAULT_DACL => {
             let (sd_block, [_, _, dacl_off]) = security_descriptor(4);
             let acl = sd_block.get(dacl_off as usize..).unwrap_or(&[]);
-            let mut buf = Vec::with_capacity(4 + acl.len());
+            let mut buf = Vec::with_capacity(4usize.saturating_add(acl.len()));
             buf.extend_from_slice(&TokenInformation.wrapping_add(4).to_le_bytes());
             buf.extend_from_slice(acl);
             buf
@@ -344,7 +348,7 @@ pub fn GetTokenInformation(
         TOKEN_ELEVATION => 1u32.to_le_bytes().to_vec(),      // TokenIsElevated = 1
         TOKEN_VIRTUALIZATION_ENABLED => 0u32.to_le_bytes().to_vec(),
         TOKEN_INTEGRITY_LEVEL => {
-            let mut buf = Vec::with_capacity(8 + HIGH_INTEGRITY_SID.len());
+            let mut buf = Vec::with_capacity(8usize.saturating_add(HIGH_INTEGRITY_SID.len()));
             buf.extend_from_slice(&TokenInformation.wrapping_add(8).to_le_bytes());
             buf.extend_from_slice(&0x0000_0060u32.to_le_bytes()); // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
             buf.extend_from_slice(&HIGH_INTEGRITY_SID);

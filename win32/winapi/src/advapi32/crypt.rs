@@ -852,12 +852,13 @@ fn md5_digest(input: &[u8]) -> [u8; 16] {
             let tmp = d;
             d = c;
             c = b;
-            b = b.wrapping_add(
-                a.wrapping_add(f)
-                    .wrapping_add(k)
-                    .wrapping_add(mg)
-                    .rotate_left(s),
-            );
+            let sum = a.wrapping_add(f).wrapping_add(k).wrapping_add(mg);
+            let rot = if s & 31 == 0 {
+                sum
+            } else {
+                sum.wrapping_shl(s) | sum.wrapping_shr(32u32.wrapping_sub(s))
+            };
+            b = b.wrapping_add(rot);
             a = tmp;
         }
         a0 = a0.wrapping_add(a);
@@ -868,7 +869,9 @@ fn md5_digest(input: &[u8]) -> [u8; 16] {
 
     let mut out = [0u8; 16];
     for (dst, word) in out.chunks_exact_mut(4).zip([a0, b0, c0, d0]) {
-        dst.copy_from_slice(&word.to_le_bytes());
+        for (d, b) in dst.iter_mut().zip(word.to_le_bytes()) {
+            *d = b;
+        }
     }
     out
 }
@@ -936,7 +939,9 @@ fn sha1_digest(input: &[u8]) -> [u8; 20] {
 
     let mut out = [0u8; 20];
     for (dst, word) in out.chunks_exact_mut(4).zip([h0, h1, h2, h3, h4]) {
-        dst.copy_from_slice(&word.to_be_bytes());
+        for (d, b) in dst.iter_mut().zip(word.to_be_bytes()) {
+            *d = b;
+        }
     }
     out
 }
@@ -1082,7 +1087,9 @@ fn sha256_digest(input: &[u8]) -> [u8; 32] {
 
     let mut out = [0u8; 32];
     for (dst, word) in out.chunks_exact_mut(4).zip(h) {
-        dst.copy_from_slice(&word.to_be_bytes());
+        for (d, b) in dst.iter_mut().zip(word.to_be_bytes()) {
+            *d = b;
+        }
     }
     out
 }

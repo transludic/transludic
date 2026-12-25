@@ -95,6 +95,7 @@ pub mod FileStream {
         ]
     );
 
+    // Wine: dlls/shcore/main.c shstream_QueryInterface
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
         if ppv == 0 {
@@ -115,6 +116,7 @@ pub mod FileStream {
         }
     }
 
+    // Wine: dlls/shcore/main.c shstream_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         with_streams(|m| {
@@ -127,6 +129,7 @@ pub mod FileStream {
         })
     }
 
+    // Wine: dlls/shcore/main.c filestream_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         let drop_obj = with_streams(|m| {
@@ -143,6 +146,7 @@ pub mod FileStream {
         }
     }
 
+    // Wine: dlls/shcore/main.c filestream_Read
     #[win32_derive::dllexport]
     pub fn Read(ctx: &mut Context, this: u32, pv: u32, cb: u32, pcbRead: u32) -> u32 {
         if pv == 0 && cb != 0 {
@@ -183,6 +187,7 @@ pub mod FileStream {
         if read < cb { S_FALSE } else { S_OK }
     }
 
+    // Wine: dlls/shcore/main.c filestream_Write
     #[win32_derive::dllexport]
     pub fn Write(ctx: &mut Context, this: u32, pv: u32, cb: u32, pcbWritten: u32) -> u32 {
         if pv == 0 && cb != 0 {
@@ -228,6 +233,7 @@ pub mod FileStream {
         }
     }
 
+    // Wine: dlls/shcore/main.c filestream_Seek
     #[win32_derive::dllexport]
     pub fn Seek(
         ctx: &mut Context,
@@ -273,6 +279,7 @@ pub mod FileStream {
         S_OK
     }
 
+    // Wine: dlls/shcore/main.c filestream_SetSize
     #[win32_derive::dllexport]
     pub fn SetSize(ctx: &mut Context, this: u32, libNewSize: u64) -> u32 {
         let Some(handle) = with_streams(|m| m.get(&this).map(|s| s.handle)) else {
@@ -307,6 +314,7 @@ pub mod FileStream {
         }
     }
 
+    // Wine: dlls/shcore/main.c filestream_CopyTo
     #[win32_derive::dllexport]
     pub fn CopyTo(
         _ctx: &mut Context,
@@ -319,16 +327,19 @@ pub mod FileStream {
         E_NOTIMPL
     }
 
+    // Wine: dlls/shcore/main.c filestream_Commit
     #[win32_derive::dllexport]
     pub fn Commit(_ctx: &mut Context, _this: u32, _grfCommitFlags: u32) -> u32 {
         S_OK
     }
 
+    // Wine: dlls/shcore/main.c shstream_Revert
     #[win32_derive::dllexport]
     pub fn Revert(_ctx: &mut Context, _this: u32) -> u32 {
         E_NOTIMPL
     }
 
+    // Wine: dlls/shcore/main.c shstream_LockRegion
     #[win32_derive::dllexport]
     pub fn LockRegion(
         _ctx: &mut Context,
@@ -340,6 +351,7 @@ pub mod FileStream {
         E_NOTIMPL
     }
 
+    // Wine: dlls/shcore/main.c shstream_UnlockRegion
     #[win32_derive::dllexport]
     pub fn UnlockRegion(
         _ctx: &mut Context,
@@ -351,6 +363,7 @@ pub mod FileStream {
         E_NOTIMPL
     }
 
+    // Wine: dlls/shcore/main.c filestream_Stat
     #[win32_derive::dllexport]
     pub fn Stat(ctx: &mut Context, this: u32, pstatstg: u32, grfStatFlag: u32) -> u32 {
         if pstatstg == 0 {
@@ -398,6 +411,7 @@ pub mod FileStream {
         S_OK
     }
 
+    // Wine: dlls/shcore/main.c shstream_Clone
     #[win32_derive::dllexport]
     pub fn Clone(_ctx: &mut Context, _this: u32, ppstm: u32) -> u32 {
         if ppstm != 0 {
