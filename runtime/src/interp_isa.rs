@@ -773,15 +773,14 @@ fn get_int(ctx: &Context, i: &Dec, n: u32) -> i64 {
 
 // ---- Conditions.
 
-/// The flags pushf(d) pushes: with a flat DOS program's IF (runtime::dos) as bit 9 (Intel SDM
-/// vol. 2B PUSHF: IF is eflags bit 9; issue 1743).
+/// The flags pushf(d) pushes: bit 1 always 1, reserved bits and VM/RF cleared (Intel SDM
+/// vol. 2B PUSHF/PUSHFD), with a flat DOS program's IF (runtime::dos) as bit 9 (issue 1743).
 fn pushed_flags(ctx: &Context) -> u32 {
-    let bits = ctx.cpu.flags.bits();
+    let mut bits = ctx.cpu.flags.bits();
     if crate::dos::installed() {
-        (bits & !0x200) | crate::dos::if_bit()
-    } else {
-        bits
+        bits = (bits & !Flags::IF_BIT) | crate::dos::if_bit();
     }
+    Flags::pushed_image(bits)
 }
 
 /// popf(d) of `v` in a flat DOS program: its bit 9 sets runtime::dos's IF.
@@ -2072,6 +2071,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         Lahf => {
             let ah = (flag(ctx, Flags::SF) as u32) << 7
                 | (flag(ctx, Flags::ZF) as u32) << 6
+                | (flag(ctx, Flags::AF) as u32) << 4
                 | (flag(ctx, Flags::PF) as u32) << 2
                 | 2
                 | flag(ctx, Flags::CF) as u32;
@@ -2082,6 +2082,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             let f = &mut ctx.cpu.flags;
             f.set(Flags::SF, ah & 0x80 != 0);
             f.set(Flags::ZF, ah & 0x40 != 0);
+            f.set(Flags::AF, ah & 0x10 != 0);
             f.set(Flags::PF, ah & 0x04 != 0);
             f.set(Flags::CF, ah & 0x01 != 0);
         }
@@ -2095,13 +2096,20 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         Popf => {
             let v = ctx.pop16_flat();
             popped_if(v as u32, i);
-            ctx.cpu.flags =
-                Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xffff_0000) | v as u32);
+            ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_16(
+                ctx.cpu.flags.bits(),
+                v,
+                crate::dos::installed(),
+            ));
         }
         Popfd => {
             let v = ctx.pop32();
             popped_if(v, i);
-            ctx.cpu.flags = Flags::from_bits_retain(v);
+            ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_32(
+                ctx.cpu.flags.bits(),
+                v,
+                crate::dos::installed(),
+            ));
         }
         Cbw => {
             let v = ctx.cpu.regs.get_al() as i8 as i16 as u16;

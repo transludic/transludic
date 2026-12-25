@@ -300,6 +300,100 @@ fn tc_ops2_flags_image() {
     );
 }
 
+/// pushfd/popfd and pushfw/popfw architectural bit masking (Intel SDM vol. 2B):
+/// bit 1 is forced to 1, reserved bits (3, 5, 15, 22..31) and VM/RF are cleared on push,
+/// and privileged bits (IF, IOPL, VM, VIF, VIP) are preserved on popfd/popfw.
+#[test]
+fn tc_ops2_eflags_masking() {
+    run(
+        "tc_ops2_eflags_masking",
+        vec![
+            case("popfd 0 and -1, pushfd", |a| {
+                a.push(0)?;
+                a.popfd()?;
+                a.pushfd()?;
+                a.pop(eax)?;
+                a.push(-1)?;
+                a.popfd()?;
+                a.pushfd()?;
+                a.pop(ebx)?;
+                a.cld()?;
+                a.ret()
+            }),
+            case("popfw 0 and 0xffff, pushfw", |a| {
+                a.push(0x0020_0000)?; // ID=1
+                a.popfd()?;
+                a.db(&[0x66, 0x6a, 0x00, 0x66, 0x9d, 0x66, 0x9c, 0x66, 0x58])?; // pushw 0; popfw; pushfw; pop ax
+                a.db(&[0x66, 0x6a, 0xff, 0x66, 0x9d, 0x66, 0x9c, 0x66, 0x5b])?; // pushw -1; popfw; pushfw; pop bx
+                a.pushfd()?;
+                a.pop(ecx)?;
+                a.cld()?;
+                a.ret()
+            }),
+        ],
+        |k, ctx| {
+            // Seed privileged bits (IF / IOPL) on alternating runs to verify preservation.
+            let priv_bits = if k & 1 != 0 {
+                runtime::Flags::IF_BIT | (3 << 12)
+            } else {
+                0
+            };
+            ctx.cpu.flags = runtime::Flags::from_bits_retain(priv_bits);
+        },
+        |name, _p, c| {
+            let mut bad = Vec::new();
+            match name {
+                "popfd 0 and -1, pushfd" => {
+                    want(&mut bad, "popfd 0 bit1", c.regs[0] & 2, 2);
+                    want(
+                        &mut bad,
+                        "popfd 0 clear",
+                        c.regs[0] & runtime::Flags::PUSH_CLEAR,
+                        0,
+                    );
+                    want(
+                        &mut bad,
+                        "popfd -1 clear",
+                        c.regs[3] & runtime::Flags::PUSH_CLEAR,
+                        0,
+                    );
+                    want(
+                        &mut bad,
+                        "popfd -1 user+bit1",
+                        c.regs[3] & (runtime::Flags::POPFD_USER | runtime::Flags::FIXED_1),
+                        runtime::Flags::POPFD_USER | runtime::Flags::FIXED_1,
+                    );
+                    // IF and IOPL unchanged between popfd 0 and popfd -1.
+                    want(
+                        &mut bad,
+                        "IF+IOPL preserved",
+                        c.regs[0] & 0x3200,
+                        c.regs[3] & 0x3200,
+                    );
+                }
+                "popfw 0 and 0xffff, pushfw" => {
+                    want(&mut bad, "popfw 0 bit1", c.regs[0] & 2, 2);
+                    want(
+                        &mut bad,
+                        "popfw 0 clear",
+                        c.regs[0] & (runtime::Flags::PUSH_CLEAR & 0xffff),
+                        0,
+                    );
+                    want(
+                        &mut bad,
+                        "popfw -1 user+bit1",
+                        c.regs[3] & (runtime::Flags::POPF_USER | runtime::Flags::FIXED_1),
+                        runtime::Flags::POPF_USER | runtime::Flags::FIXED_1,
+                    );
+                    want(&mut bad, "popfw keeps ID", c.regs[1] & ID, ID);
+                }
+                _ => {}
+            }
+            bad
+        },
+    );
+}
+
 // ---- push and pop of the segment registers (SDM).
 
 /// push cs, ss, ds, es, fs, gs, each over a dword of ones, then pop es, ds, fs, gs, ss from
@@ -670,7 +764,7 @@ fn tc_ops2_bcd() {
     );
 }
 
-/// Each aaa .. das execution is noted (runtime ops/bcd.rs: AF isn't modelled), and the shared
+/// Each aaa .. das execution is noted (runtime ops/bcd.rs), and the shared
 /// helper (`tcir_bcd`) packs `bcd`'s eax and flags.
 #[test]
 fn bcd_notes_each_execution() {
@@ -679,6 +773,146 @@ fn bcd_notes_each_execution() {
     assert!(runtime::af_notes() > before);
     let (want_eax, flags, _) = sdm_bcd("aaa", 0x0000_000a, 0);
     assert_eq!(x, (flags as u64) << 32 | want_eax as u64);
+}
+
+/// Multi-instruction AF + BCD sequences, compiled and interpreted: add/aaa, sub/aas, add/daa,
+/// sub/das, the hex-digit idiom `cmp al, 10; sbb al, 0x69; das`, cross-block `add; jmp; aaa`,
+/// `lahf`/`sahf` with AF, and `ucomiss`/`ucomisd` clearing AF.
+#[test]
+fn tc_ops2_af_and_bcd_sequences() {
+    let cases = vec![
+        case("add_aaa", |a| {
+            a.add(al, bl)?;
+            a.aaa()?;
+            a.ret()
+        }),
+        case("sub_aas", |a| {
+            a.sub(al, bl)?;
+            a.aas()?;
+            a.ret()
+        }),
+        case("add_daa", |a| {
+            a.add(al, bl)?;
+            a.daa()?;
+            a.ret()
+        }),
+        case("sub_das", |a| {
+            a.sub(al, bl)?;
+            a.das()?;
+            a.ret()
+        }),
+        case("hex_das", |a| {
+            a.and(eax, 0x0f)?;
+            a.cmp(al, 10)?;
+            a.sbb(al, 0x69)?;
+            a.das()?;
+            a.ret()
+        }),
+        case("cross_block_aaa", |a| {
+            let mut l = a.create_label();
+            a.add(al, bl)?;
+            a.jmp(l)?;
+            a.nop()?;
+            a.set_label(&mut l)?;
+            a.aaa()?;
+            a.ret()
+        }),
+        case("af_lahf_sahf_ucomi", |a| {
+            a.add(al, bl)?;
+            a.lahf()?;
+            a.mov(ecx, eax)?;
+            a.neg(bl)?;
+            a.lahf()?;
+            a.mov(edx, eax)?;
+            a.mov(eax, ecx)?;
+            a.sahf()?;
+            a.ucomiss(xmm0, xmm1)?;
+            a.lahf()?;
+            a.ret()
+        }),
+    ];
+    run(
+        "tc_ops2_af_and_bcd_sequences",
+        cases,
+        |k, ctx| {
+            let r = mix(k, 17);
+            ctx.cpu.regs.eax = (r as u32) & 0xffff;
+            ctx.cpu.regs.ebx = ((r >> 16) as u32) & 0xff;
+            ctx.cpu.flags = runtime::Flags::from_bits_retain(((r >> 24) as u32) & BCD_IN);
+        },
+        |name, p, c| {
+            let mut bad = Vec::new();
+            let a = p.regs[0] as u8;
+            let b = p.regs[3] as u8;
+            match name {
+                "add_aaa" | "cross_block_aaa" => {
+                    let sum = a.wrapping_add(b);
+                    let af = if ((a ^ b ^ sum) & 0x10) != 0 { AF } else { 0 };
+                    let acc = (p.regs[0] & !0xff) | sum as u32;
+                    let (want_eax, f, defined) = sdm_bcd("aaa", acc, af);
+                    want(&mut bad, "eax", c.regs[0], want_eax);
+                    want(&mut bad, "flags", c.flags & defined, f & defined);
+                }
+                "sub_aas" => {
+                    let diff = a.wrapping_sub(b);
+                    let af = if ((a ^ b ^ diff) & 0x10) != 0 { AF } else { 0 };
+                    let acc = (p.regs[0] & !0xff) | diff as u32;
+                    let (want_eax, f, defined) = sdm_bcd("aas", acc, af);
+                    want(&mut bad, "eax", c.regs[0], want_eax);
+                    want(&mut bad, "flags", c.flags & defined, f & defined);
+                }
+                "add_daa" => {
+                    let (sum, cf) = a.overflowing_add(b);
+                    let fl =
+                        if cf { CF } else { 0 } | if ((a ^ b ^ sum) & 0x10) != 0 { AF } else { 0 };
+                    let acc = (p.regs[0] & !0xff) | sum as u32;
+                    let (want_eax, f, defined) = sdm_bcd("daa", acc, fl);
+                    want(&mut bad, "eax", c.regs[0], want_eax);
+                    want(&mut bad, "flags", c.flags & defined, f & defined);
+                }
+                "sub_das" => {
+                    let (diff, cf) = a.overflowing_sub(b);
+                    let fl =
+                        if cf { CF } else { 0 } | if ((a ^ b ^ diff) & 0x10) != 0 { AF } else { 0 };
+                    let acc = (p.regs[0] & !0xff) | diff as u32;
+                    let (want_eax, f, defined) = sdm_bcd("das", acc, fl);
+                    want(&mut bad, "eax", c.regs[0], want_eax);
+                    want(&mut bad, "flags", c.flags & defined, f & defined);
+                }
+                "hex_das" => {
+                    const HEX: &[u8] = b"0123456789ABCDEF";
+                    want(&mut bad, "al", c.regs[0] as u8, HEX[(a & 0x0f) as usize]);
+                }
+                "af_lahf_sahf_ucomi" => {
+                    let sum = a.wrapping_add(b);
+                    let want_af1 = ((a ^ b ^ sum) & 0x10) != 0;
+                    want(
+                        &mut bad,
+                        "lahf add AF",
+                        ((c.regs[1] >> 8) & 0x10) != 0,
+                        want_af1,
+                    );
+                    want(
+                        &mut bad,
+                        "lahf add bit1",
+                        ((c.regs[1] >> 8) & 0x02) != 0,
+                        true,
+                    );
+                    let want_af2 = (b & 0x0f) != 0;
+                    want(
+                        &mut bad,
+                        "lahf neg AF",
+                        ((c.regs[2] >> 8) & 0x10) != 0,
+                        want_af2,
+                    );
+                    want(&mut bad, "ucomiss clears AF", c.flags & AF, 0);
+                    want(&mut bad, "lahf ucomiss AF", (c.regs[0] >> 8) & 0x10, 0);
+                }
+                _ => {}
+            }
+            bad
+        },
+    );
 }
 
 // ---- lock-prefixed read-modify-writes (host CPU).

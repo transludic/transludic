@@ -28,6 +28,7 @@ enum Value {
 use Value::*;
 
 const FLAGS: u32 = 0x8c5; // OF, SF, ZF, PF, CF
+const PACKED_FLAGS: u32 = FLAGS | 0x10; // plus AF
 type State = [Value; NP];
 
 impl Value {
@@ -134,7 +135,7 @@ impl Frame {
         (x.kind == EXIT_RET
             && v[x.pc as usize] == Ret
             && state == restored
-            && state[8].bits() & !FLAGS == 0
+            && state[8].bits() & !PACKED_FLAGS == 0
             && self.pushes.len() == len)
             .then_some(state[0])
     }

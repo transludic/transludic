@@ -437,18 +437,24 @@ fn step(
         }
         Pushf | Pushfd => {
             let size = if i.mnemonic() == Pushf { 2 } else { 4 };
-            push(ctx, size, ctx.cpu.flags.bits() | 2);
+            push(ctx, size, Flags::pushed_image(ctx.cpu.flags.bits()));
             None
         }
         Popf | Popfd => {
             let size = if i.mnemonic() == Popf { 2 } else { 4 };
             let v = pop(ctx, size);
-            let keep = if size == 2 {
-                ctx.cpu.flags.bits() & !0xffff
+            let old = ctx.cpu.flags.bits();
+            let real_priv = Flags::IF_BIT | Flags::IOPL_MASK;
+            let next = if size == 2 {
+                (old & (Flags::POPF_KEEP & !real_priv))
+                    | (v & (Flags::POPF_USER | real_priv))
+                    | Flags::FIXED_1
             } else {
-                0
+                (old & (Flags::POPFD_KEEP & !real_priv))
+                    | (v & (Flags::POPFD_USER | real_priv))
+                    | Flags::FIXED_1
             };
-            ctx.cpu.flags = Flags::from_bits_retain(keep | v);
+            ctx.cpu.flags = Flags::from_bits_retain(next);
             None
         }
         Enter => {

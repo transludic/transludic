@@ -1279,10 +1279,10 @@ pub(super) fn byte_flags(ops: &[Op], zs: V, parity: V) -> Option<V> {
     (imm(low, Bin::And, 255)? == result).then_some(result)
 }
 
-/// The ADD ESP flags after a call normally depend only on parity. Check
-/// the complete expression for CF, OF, ZF and SF. Pass through the other
-/// term as-is, so even a noncanonical parity computation is preserved.
-fn stack_add(ops: &[Op], packed: V, carry: V) -> Option<(V, u32, V)> {
+/// The ADD ESP flags after a call normally depend only on parity and AF. Check
+/// the complete expression for CF, OF, ZF and SF. Pass through the parity and
+/// AF terms as-is, so even a noncanonical parity computation is preserved.
+fn stack_add(ops: &[Op], packed: V, carry: V) -> Option<(V, u32, V, V)> {
     let bin = |v: V, kind| match ops[v as usize] {
         Op::Bin(k, a, b) if k == kind => Some((a, b)),
         _ => None,
@@ -1301,7 +1301,12 @@ fn stack_add(ops: &[Op], packed: V, carry: V) -> Option<(V, u32, V)> {
     let Op::Const(delta @ 1..=0x7fff_ffff) = ops[imm as usize] else {
         return None;
     };
-    let (rest, of) = bin(packed, Bin::Or)?;
+    let (with_of, af) = bin(packed, Bin::Or)?;
+    let (_, af_mask) = bin(af, Bin::And)?;
+    if !matches!(ops[af_mask as usize], Op::Const(0x10)) {
+        return None;
+    }
+    let (rest, of) = bin(with_of, Bin::Or)?;
     let (input, zero) = bin(shift(of, 11)?, Bin::Ne)?;
     if overflow(ops, input, zero)? != ("sadd", sp, imm) {
         return None;
@@ -1317,18 +1322,24 @@ fn stack_add(ops: &[Op], packed: V, carry: V) -> Option<(V, u32, V)> {
     {
         return None;
     }
-    Some((sp, 0x8000_0000 - delta, parity))
+    Some((sp, 0x8000_0000 - delta, parity, af))
 }
 
 impl Lx<'_> {
     pub(super) fn stack_add_flags(&mut self, me: &str, x: V, y: V, start: usize) -> Option<()> {
-        let (sp, bound, parity) = stack_add(&self.r.blocks[self.bi].ops, x, y)?;
+        let (sp, bound, parity, af) = stack_add(&self.r.blocks[self.bi].ops, x, y)?;
         // An outlined window receives only its direct inputs. The
-        // expanded expression also needs the original SP and parity.
-        if (sp as usize) < start || (parity as usize) < start {
+        // expanded expression also needs the original SP, parity and AF.
+        if (sp as usize) < start || (parity as usize) < start || (af as usize) < start {
             return None;
         }
-        let (sp, parity, x, y) = (self.val(sp), self.val(parity), self.val(x), self.val(y));
+        let (sp, parity, af, x, y) = (
+            self.val(sp),
+            self.val(parity),
+            self.val(af),
+            self.val(x),
+            self.val(y),
+        );
         // A positive immediate and a nonnegative SP below the bound make
         // the sum positive and non-overflowing. Let LLVM sink the rest of
         // the original flag expressions to the rare high/wrapping case.
@@ -1340,6 +1351,7 @@ impl Lx<'_> {
         let _ = writeln!(self.body,
             "  {me}small = icmp ult i32 {sp}, {bound}\n  br i1 {me}small, label %{low}, label %{high}, !prof !5
 {low}:
+  {me}low = or i32 {parity}, {af}
   br label %{join}
 {high}:
   {me}full = or i32 {x}, {y}
@@ -1347,7 +1359,7 @@ impl Lx<'_> {
         self.label(join);
         let _ = writeln!(
             self.body,
-            "  {me} = phi i32 [ {parity}, %{low} ], [ {me}full, %{high} ]"
+            "  {me} = phi i32 [ {me}low, %{low} ], [ {me}full, %{high} ]"
         );
         Some(())
     }
@@ -1589,7 +1601,7 @@ fn replay(
     // slice at a looped call can span two instructions: a DEC after
     // stack cleanup preserves ADD's carry. The other ADD flags fall out
     // once LLVM sees the mask.
-    let max_ops = if allow_load { 32 } else { 48 };
+    let max_ops = if allow_load { 40 } else { 56 };
     let mut input = None;
     let flags = e.args[P_FLAGS as usize];
     let Op::Bin(Bin::Or, preserved, _) = ops[flags as usize] else {
