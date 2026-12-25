@@ -103,17 +103,6 @@ pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
     u32::from(active)
 }
 
-/// Wine: dlls/user32/clipboard.c GetClipboardSequenceNumber (the server's clipboard seqno,
-/// counted on every change). Changes aren't counted here: 0 (faked; issue 1411).
-#[win32_derive::dllexport]
-pub fn GetClipboardSequenceNumber(_ctx: &mut Context) -> u32 {
-    crate::faked::faked!(
-        "user32",
-        "GetClipboardSequenceNumber: clipboard changes aren't counted (0)"
-    );
-    0x0
-}
-
 static DOUBLE_CLICK_TIME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(500);
 static MOUSE_BUTTONS_SWAPPED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

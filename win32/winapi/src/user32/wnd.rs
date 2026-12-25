@@ -2540,6 +2540,19 @@ pub fn user_atom(name: &str) -> Option<u16> {
     Some(0xc000 | i as u16) // (i < 0x3fff)
 }
 
+/// Look up the name of a user atom in `0xc000..=0xffff` (Wine: server/atom.c get_atom_information).
+pub(crate) fn user_atom_name(atom: u32) -> Option<String> {
+    if !(0xc000..=0xffff).contains(&atom) {
+        return None;
+    }
+    let idx = (atom - 0xc000) as usize;
+    let ws = state().windows.borrow();
+    if ws.atoms.is_empty() {
+        return BUILTIN_CLASS_ATOMS.get(idx).map(|s| (*s).to_string());
+    }
+    ws.atoms.get(idx).cloned()
+}
+
 /// A property name argument: an atom (below 0x10000) or a string, which names the property by
 /// its global atom (Wine: server/window.c set_property/get_property: a string name is added to,
 /// or looked up in, the global atom table; win32u tests win32u.c test_window_props: a
