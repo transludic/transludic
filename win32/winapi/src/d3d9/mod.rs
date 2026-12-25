@@ -296,11 +296,6 @@ pub struct Object {
     /// storage (orphaning) rather than write into storage queued draws may still read, which
     /// would wait for the GPU.
     pub discarded: bool,
-    /// A D3DPOOL_DEFAULT buffer was locked since the last backend upload: writes outside the
-    /// requested `[offset, offset + size)` range still take effect on DEFAULT buffers
-    /// (Wine: dlls/d3d9/tests/visual.c test_map_partial_range). Kept separate from `locked` so
-    /// the command stream (`replica.rs`) still copies only the locked range.
-    pub locked_default: bool,
     /// Surfaces: LockRect calls not yet matched by UnlockRect (the program may be writing).
     pub locks: u32,
     /// Lock calls so far (wrapping): a new value is a new lock. The command stream sends a
@@ -323,6 +318,10 @@ pub struct Object {
     /// D3DPOOL_DEFAULT offscreen-plain surface whose latest contents were written in GL by
     /// StretchRect (Wine: dlls/d3d9/tests/visual.c stretchrect_test).
     pub gl_written: bool,
+    /// Lockable depth surface (`D16_LOCKABLE`, `D32F_LOCKABLE`, `D32_LOCKABLE`) whose GPU
+    /// contents are newer than its guest copy (set by Clear/Draw/StretchRect, cleared on
+    /// read-back or CPU write so a second Lock without GPU writes preserves CPU edits).
+    pub depth_gpu_dirty: bool,
 }
 
 const D3DTEXF_NONE: u32 = 0;
@@ -423,6 +422,9 @@ pub struct State {
     /// setting the device's state (Wine: device->recording, device->update_state).
     pub recording: Option<Box<StateBlock>>,
     pub palettes: replica::Synced<HashMap<u32, [[u8; 4]; 256]>>,
+    /// Per-palette monotonic write version (incremented on SetPaletteEntries) so backends
+    /// re-upload a palettised texture only when drawn with a changed palette index or version.
+    pub palette_versions: replica::Synced<HashMap<u32, u64>>,
     /// ddraw's screen palette (opaque) and the objects converted through it, as handed to the
     /// backend (backend::set_screen_palette; issue 503).
     pub screen_palette: replica::Synced<Option<([[u8; 4]; 256], Vec<u32>)>>,
@@ -619,6 +621,11 @@ fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     // The new backend starts without ddraw's screen palette (issue 503): hand it again.
     if let Some((entries, objs)) = (*st.screen_palette).clone() {
         backend::set_screen_palette(&entries, &objs);
+    }
+    // Hand the current texture palette back too: SetCurrentTexturePalette early-returns
+    // when the palette index is unchanged, so P8 textures would otherwise upload white.
+    if let Some(entries) = st.palettes.get(&st.current_palette) {
+        backend::set_palette(entries);
     }
     // Levels whose guest copy was freed (THESEUS_D3D9_COPIES=drop) have nothing to come back from.
     st.uploaded.clear();
@@ -1756,10 +1763,6 @@ fn swapchain_fits(pp: &[u32; 14]) -> bool {
     fits
 }
 
-// provenance: wine-informed dlls/wined3d/utils.c wined3d_format_convert_from_float
-/// D3DCOLOR `color` packed in `format`: (bytes per pixel, the pixel's little-endian value), for
-/// the normalised colour formats (each channel rounded to its bits, as Wine's
-/// wined3d_format_convert_from_float: c / 255 * max + 0.5); None for the others.
 /// Convert an IEEE 754 f32 to IEEE 754 binary16 (round-to-nearest-even).
 pub(crate) fn f32_to_f16(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -1815,6 +1818,10 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
     sign | ((h_exp as u16) << 10) | (h_frac as u16)
 }
 
+// provenance: wine-informed dlls/wined3d/utils.c wined3d_format_convert_from_float
+/// D3DCOLOR `color` packed in `format`: (bytes per pixel, the pixel's little-endian bytes), for
+/// normalised integer and float colour formats (integer channels rounded to their bits as Wine's
+/// wined3d_format_convert_from_float: c / 255 * max + 0.5); None for unsupported formats.
 // Wine: dlls/d3d9/tests/visual.c test_color_fill (integer and float format packing)
 pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, [u8; 16])> {
     use format::fmt;
@@ -2294,18 +2301,24 @@ pub fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
                     return None;
                 }
             };
-            let mut to_restore = Vec::new();
+            // Only restore the locked level now; dropped siblings keep `data = 0, dropped = true`
+            // and are fetched lazily into `slab_base + slab_offset` if/when locked later.
+            let mut restore_this = None;
             for child in children {
                 if let Some(c) = st.objects.get_mut(&child) {
                     let cdata = base.wrapping_add(c.slab_offset);
-                    c.data = cdata;
-                    if c.dropped {
-                        to_restore.push((child, c.clone(), cdata));
+                    if child == this {
+                        c.data = cdata;
+                        if c.dropped {
+                            restore_this = Some((c.clone(), cdata));
+                        }
+                    } else if !c.dropped {
+                        c.data = cdata;
                     }
                 }
             }
-            for (child, co, cdata) in to_restore {
-                restore_copy(ctx, &mut st, child, &co, cdata);
+            if let Some((co, cdata)) = restore_this {
+                restore_copy(ctx, &mut st, this, &co, cdata);
             }
             let so = st.objects.get(&this)?;
             return Some((so.data, so.clone()));
@@ -2633,8 +2646,6 @@ fn unlock_buffer(this: u32) {
 /// Blood Money draws everything so, ~340 locks a frame): D3DLOCK_NOOVERWRITE appends, and
 /// D3DLOCK_DISCARD starts over, which declares the old contents dead.
 fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
-    const D3DLOCK_READONLY: u32 = 0x0010;
-    const D3DLOCK_NOOVERWRITE: u32 = 0x1000;
     const D3DLOCK_DISCARD: u32 = 0x2000;
     const D3DUSAGE_DYNAMIC: u32 = 0x200;
     if let Some(o) = lock().objects.get_mut(&this) {
@@ -2647,16 +2658,10 @@ fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
             o.discarded = true;
             o.locked.clear();
         }
-        // D3DPOOL_DEFAULT buffers locked without READONLY/DISCARD/NOOVERWRITE expose the full
-        // backing buffer so writes outside the locked range still take effect (Wine:
-        // dlls/d3d9/tests/visual.c test_map_partial_range). Dynamic ring-buffer locks using
-        // D3DLOCK_DISCARD or D3DLOCK_NOOVERWRITE must keep sub-range uploads so hot paths
-        // never re-upload entire vertex buffers.
-        if o.pool == D3DPOOL_DEFAULT
-            && flags & (D3DLOCK_READONLY | D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE) == 0
-        {
-            o.locked_default = true;
-        }
+        // Only the locked [offset, offset + size) range is uploaded on draw (matching main's
+        // upload budget; uploading whole buffers on partial locks causes extra GPU writes and
+        // WebGPU hazard submits). Writes outside the locked range (Wine:
+        // dlls/d3d9/tests/visual.c test_map_partial_range) are tracked as a separate ticket.
         let size = if size == 0 {
             o.size.saturating_sub(offset)
         } else {
@@ -2857,6 +2862,9 @@ pub(crate) fn stretch_rect_raw(
     backend::stretch_rect(ctx, &mut st, src, sr, dst, dr, filter);
     if let Some(o) = st.objects.get_mut(&dst) {
         o.gl_written = true;
+        if o.usage & D3DUSAGE_DEPTHSTENCIL != 0 {
+            o.depth_gpu_dirty = true;
+        }
         o.dirty = false;
     }
     flag_autogen(&mut st, dst);
@@ -2922,13 +2930,25 @@ fn lock_bits_inner(
     {
         let mut st = lock();
         if gl_backed(&st, surface) {
-            // GL holds a render target's or depth surface's contents.
-            if o.usage & D3DUSAGE_DEPTHSTENCIL != 0 {
-                read_back_depth_surface(ctx, &mut st, surface);
+            // GL holds a render target's, depth surface's, or StretchRect-written plain
+            // surface's contents.
+            let is_ds = o.usage & D3DUSAGE_DEPTHSTENCIL != 0;
+            let is_rt = o.usage & D3DUSAGE_RENDERTARGET != 0;
+            if is_ds {
+                if o.depth_gpu_dirty {
+                    read_back_depth_surface(ctx, &mut st, surface);
+                }
             } else {
                 backend::read_back(ctx, &mut st, surface, surface);
             }
             if let Some(o) = st.objects.get_mut(&surface) {
+                if is_ds {
+                    o.depth_gpu_dirty = false;
+                } else if !is_rt {
+                    // Plain surface written by StretchRect: guest copy is now current, so a
+                    // subsequent Lock without another StretchRect does not read back again.
+                    o.gl_written = false;
+                }
                 o.locks = o.locks.saturating_add(1);
                 o.lock_gen = o.lock_gen.wrapping_add(1);
                 // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map:
@@ -3190,6 +3210,39 @@ fn flag_autogen_rts(st: &mut State) {
     }
 }
 
+/// Rotate a multi-backbuffer swapchain's backing surfaces on Present (bb[0] <- bb[1] <- ...
+/// <- bb[n-1] <- bb[0]) while keeping all COM surface handles intact
+/// (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_gl_rotate; dlls/d3d9/tests/visual.c test_flip).
+fn rotate_swapchain(ctx: &Context, st: &mut State, chain: u32) {
+    let Some(bbs) = st.objects.get(&chain).map(|o| o.children.clone()) else {
+        return;
+    };
+    if bbs.len() > 1 {
+        backend::rotate_surfaces(ctx, st, &bbs);
+    }
+}
+
+/// Whether a palettised texture (P8/A8P8, not a screen-palette surface) needs re-conversion
+/// because the active `(current_palette, palette_ver)` differs from its last upload, updating
+/// `uploaded` when it does (Wine: dlls/d3d8/tests/visual.c p8_texture_test).
+pub(crate) fn palette_needs_upload(
+    uploaded: &mut Option<(u32, u64)>,
+    format: u32,
+    is_screen: bool,
+    current_palette: u32,
+    palette_ver: u64,
+) -> bool {
+    if !matches!(format, fmt::P8 | fmt::A8P8) || is_screen {
+        return false;
+    }
+    let cur = (current_palette, palette_ver);
+    if *uploaded == Some(cur) {
+        return false;
+    }
+    *uploaded = Some(cur);
+    true
+}
+
 /// Bump the CPU-write generation for a surface/volume (never landing on 0, which backends use
 /// as "not yet uploaded").
 pub(crate) fn bump_data_gen(o: &mut Object) {
@@ -3214,34 +3267,6 @@ pub(crate) fn sysmem_needs_upload(uploaded: &mut Vec<u32>, idx: usize, data_gen:
         *slot = cur;
     }
     true
-}
-
-/// Rotate a multi-backbuffer swapchain's backing surfaces on Present (bb[0] <- bb[1] <- ...
-/// <- bb[n-1] <- bb[0]) while keeping all COM surface handles intact
-/// (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_rotate; dlls/d3d9/tests/visual.c test_flip).
-fn rotate_swapchain(ctx: &Context, st: &mut State, chain: u32) {
-    let Some(bbs) = st.objects.get(&chain).map(|o| o.children.clone()) else {
-        return;
-    };
-    if bbs.len() > 1 {
-        backend::rotate_surfaces(ctx, st, &bbs);
-    }
-}
-
-/// Mark all guest-backed P8/A8P8 surfaces dirty so they re-upload with the new texture palette
-/// (Wine: dlls/d3d8/tests/visual.c test_p8_primary / palette_test).
-fn mark_paletted_dirty(st: &mut State) {
-    let keys: Vec<u32> = st
-        .objects
-        .iter()
-        .filter_map(|(&k, o)| (matches!(o.format, fmt::P8 | fmt::A8P8) && o.data != 0).then_some(k))
-        .collect();
-    for k in keys {
-        if let Some(o) = st.objects.get_mut(&k) {
-            mark_dirty(o);
-            o.dirty_rows = None;
-        }
-    }
 }
 
 /// Mark a surface written in guest memory, all of it (LockRect marks only its rectangle).
@@ -4234,10 +4259,11 @@ fn format_caps(format: u32, webgpu: bool) -> Option<FormatCaps> {
         render_target,
         depth_stencil: glf.depth,
         filter: !glf.depth && !float32,
-        // OpenGL natively supports blending on 32-bit float render targets; WebGPU requires the
-        // optional `float32-blendable` feature (Wine: dlls/d3d9/tests/visual.c
+        // Native OpenGL supports blending on 32-bit float render targets; WebGL2 requires
+        // `EXT_float_blend` (not yet queried from the page) and WebGPU requires the optional
+        // `float32-blendable` feature (Wine: dlls/d3d9/tests/visual.c
         // test_post_pixelshader_blending).
-        blend: render_target && (!float32 || !webgpu),
+        blend: render_target && (!float32 || (!webgpu && !cfg!(target_family = "wasm"))),
         vertex_texture: webgpu && !glf.depth,
         bump: matches!(format, V8U8 | L6V5U5 | X8L8V8U8 | Q8W8V8U8 | V16U16),
     })
@@ -4392,9 +4418,10 @@ fn check_format(
     S_OK
 }
 
-/// IDirect3D9::CheckDeviceFormatConversion: same-format conversion always succeeds; cross-format
-/// conversion requires a non-depth source (RGB, YUV, or compressed) and a simple integer RGB
-/// destination (not luminance, alpha-only, YUV, compressed, depth, or float-to-different-float).
+/// IDirect3D9::CheckDeviceFormatConversion: same-format conversion succeeds; cross-format
+/// conversion follows Wine's rule (refuse depth sources, sources without blit support, and
+/// destinations without a red channel), plus the `R32F -> R16F` exception checked by Wine's
+/// `dlls/d3d9/tests/visual.c test_format_conversion`.
 // Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormatConversion,
 // dlls/wined3d/directx.c wined3d_check_device_format_conversion,
 // dlls/d3d9/tests/visual.c test_format_conversion
@@ -4406,25 +4433,16 @@ fn check_format_conversion(adapter: u32, src_format: u32, dst_format: u32) -> u3
     if src_format == dst_format {
         return S_OK;
     }
+    // Wine: dlls/d3d9/tests/visual.c test_format_conversion expects R32F -> R16F refused.
+    if src_format == R32F && dst_format == R16F {
+        return D3DERR_NOTAVAILABLE;
+    }
     const YUY2: u32 = fourcc(b"YUY2");
     const UYVY: u32 = fourcc(b"UYVY");
     const R8G8_B8G8: u32 = fourcc(b"RGBG");
     const G8R8_G8B8: u32 = fourcc(b"GRGB");
     let src_ok = matches!(src_format, YUY2 | UYVY | R8G8_B8G8 | G8R8_G8B8)
-        || format::gl_format(src_format).is_some_and(|f| !f.depth)
-            && !matches!(
-                src_format,
-                L8 | A8
-                    | A8L8
-                    | A4L4
-                    | L16
-                    | R16F
-                    | G16R16F
-                    | A16B16G16R16F
-                    | R32F
-                    | G32R32F
-                    | A32B32G32R32F
-            );
+        || format::gl_format(src_format).is_some_and(|f| !f.depth);
     let dst_ok = matches!(
         dst_format,
         R8G8B8
@@ -4434,11 +4452,21 @@ fn check_format_conversion(adapter: u32, src_format: u32, dst_format: u32) -> u3
             | X1R5G5B5
             | A1R5G5B5
             | A4R4G4B4
+            | R3G3B2
+            | A8R3G3B2
             | X4R4G4B4
+            | A2B10G10R10
             | A8B8G8R8
             | X8B8G8R8
-            | A2B10G10R10
+            | G16R16
             | A2R10G10B10
+            | A16B16G16R16
+            | R16F
+            | G16R16F
+            | A16B16G16R16F
+            | R32F
+            | G32R32F
+            | A32B32G32R32F
     );
     if src_ok && dst_ok {
         S_OK
@@ -6613,6 +6641,17 @@ pub mod IDirect3DDevice9 {
         ) else {
             return D3DERR_INVALIDCALL;
         };
+        // If a prior StretchRect wrote to `dst_surface` on the GPU and this is a partial
+        // update, read back first so untouched pixels keep the StretchRect contents.
+        let full_overwrite =
+            rect.is_none() && point.is_none() && so.width == dobj.width && so.height == dobj.height;
+        if dobj.gl_written && !full_overwrite {
+            let mut st = lock();
+            backend::read_back(ctx, &mut st, dst_surface, dst_surface);
+            if let Some(o) = st.objects.get_mut(&dst_surface) {
+                o.gl_written = false;
+            }
+        }
         // (Rows within the surfaces' own heap blocks: a range outside the guest memory is a bug
         // of ours, failed as Wine fails a copy it can't make.)
         for (src_off, dst_off, len) in copy {
@@ -6951,6 +6990,9 @@ pub mod IDirect3DDevice9 {
         backend::stretch_rect(ctx, &mut st, src_surface, sr, dst_surface, dr, filter);
         if let Some(o) = st.objects.get_mut(&dst_surface) {
             o.gl_written = true;
+            if o.usage & D3DUSAGE_DEPTHSTENCIL != 0 {
+                o.depth_gpu_dirty = true;
+            }
             o.dirty = false;
         }
         flag_autogen(&mut st, dst_surface);
@@ -7290,6 +7332,14 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
+        if flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) != 0 {
+            let ds = st.depth_stencil;
+            if st.objects.get(&ds).is_some_and(|o| !o.depth_gpu_dirty)
+                && let Some(o) = st.objects.get_mut(&ds)
+            {
+                o.depth_gpu_dirty = true;
+            }
+        }
         flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "clear");
@@ -7945,9 +7995,16 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         st.palettes.insert(palette_idx, e);
+        let next_ver = st
+            .palette_versions
+            .get(&palette_idx)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1)
+            .max(1);
+        st.palette_versions.insert(palette_idx, next_ver);
         if st.current_palette == palette_idx {
             backend::set_palette(&e);
-            mark_paletted_dirty(&mut st);
         }
         S_OK
     }
@@ -7988,7 +8045,6 @@ pub mod IDirect3DDevice9 {
         st.current_palette = PaletteNumber;
         if let Some(e) = st.palettes.get(&PaletteNumber) {
             backend::set_palette(e);
-            mark_paletted_dirty(&mut st);
         }
         S_OK
     }
@@ -8112,8 +8168,6 @@ pub mod IDirect3DDevice9 {
         }
     }
 
-    /// Unbind stream 0's vertex buffer and offset while preserving its stride (as Windows does
-    /// on DrawPrimitiveUP/DrawIndexedPrimitiveUP; Wine: d3d9/tests/device.c:3176-3178).
     /// Clear stream 0's vertex buffer and offset. On a succeeded UP draw, Direct3D also zeroes
     /// stream 0's stride; on a failed UP draw (missing vdecl), stride is preserved
     /// (Wine: dlls/d3d9/tests/device.c test_null_stream_source).
@@ -8133,6 +8187,15 @@ pub mod IDirect3DDevice9 {
 
     fn record_draw(st: &mut State) {
         st.draws = st.draws.saturating_add(1);
+        let ds = st.depth_stencil;
+        if ds != 0
+            && st.objects.get(&ds).is_some_and(|o| !o.depth_gpu_dirty)
+            && let Some(o) = st.objects.get_mut(&ds)
+        {
+            o.depth_gpu_dirty = true;
+        }
+        // Synthetic occlusion sample estimate (real GPU occlusion queries are tracked as a
+        // separate ticket).
         let (w, h) = if st.viewport[2] != 0 && st.viewport[3] != 0 {
             (st.viewport[2], st.viewport[3])
         } else if let Some(rt) = st.objects.get(&st.render_targets[0]) {
@@ -11510,6 +11573,8 @@ pub mod IDirect3DQuery9 {
             let value = if !occlusion {
                 1
             } else if samples > q.1 {
+                // Hardware occlusion queries (GL ARB_occlusion_query / WebGPU occlusionQuerySet)
+                // are tracked as a separate ticket.
                 crate::faked::faked!(
                     "d3d9",
                     "occlusion query: viewport area per draw instead of hardware sample count"
@@ -11631,6 +11696,7 @@ fn decl_elem_bytes(ty: u8) -> u32 {
     }
 }
 
+// provenance: wine-informed dlls/wined3d/device.c process_vertices_strided
 /// Software fixed-function vertex processing into a destination vertex buffer.
 // Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices, dlls/wined3d/device.c
 // wined3d_device_process_vertices / process_vertices_strided
@@ -11768,6 +11834,28 @@ fn process_vertices(
         .is_none_or(|end| end > dst_size)
     {
         return D3DERR_INVALIDCALL;
+    }
+
+    // Never write past a declared output element's byte size: refuse compact/non-standard output
+    // element types cleanly before writing any vertex bytes.
+    let copy_data_pre = flags & 1 == 0;
+    for de in &dst_elems {
+        let supported = match (de.usage, de.index) {
+            (usage::POSITIONT, 0) => de.ty == 3, // D3DDECLTYPE_FLOAT4 (16 bytes)
+            (usage::POSITION, 0) => matches!(de.ty, 2 | 3), // FLOAT3 (12) or FLOAT4 (16)
+            (usage::PSIZE, 0) if copy_data_pre => de.ty == 0, // FLOAT1 (4 bytes)
+            (usage::NORMAL, 0) if copy_data_pre => de.ty == 2, // FLOAT3 (12 bytes)
+            (usage::COLOR, 0 | 1) if copy_data_pre => de.ty == 4, // D3DCOLOR (4 bytes)
+            (usage::TEXCOORD, _) if copy_data_pre => decl_elem_bytes(de.ty) > 0,
+            _ => true,
+        };
+        if !supported {
+            crate::faked::faked!(
+                "d3d9",
+                "ProcessVertices: unsupported compact destination vertex element type refused"
+            );
+            return D3DERR_INVALIDCALL;
+        }
     }
 
     if vs_bound {
@@ -11959,25 +12047,31 @@ fn process_vertices(
                 x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3, w0, w1, w2, w3,
             ];
             let out12 = [x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3];
+            let elem_max = decl_elem_bytes(de.ty) as usize;
+            let write_bounded = |mem: &mut runtime::Memory, addr: u32, bytes: &[u8]| {
+                if let Some(slice) = bytes.get(..bytes.len().min(elem_max)) {
+                    let _ = crate::guest::write_bytes(mem, addr, slice);
+                }
+            };
             match (de.usage, de.index) {
                 (usage::POSITIONT, 0) => {
-                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &out16);
+                    write_bounded(&mut ctx.memory, addr, &out16);
                 }
                 (usage::POSITION, 0) => {
                     let bytes: &[u8] = if de.ty == 3 { &out16 } else { &out12 };
-                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, bytes);
+                    write_bounded(&mut ctx.memory, addr, bytes);
                 }
                 (usage::PSIZE, 0) if copy_data => {
                     let bytes = find_src(usage::PSIZE, 0)
                         .and_then(|se| read_elem(ctx, se, src_v, 4))
                         .unwrap_or_else(|| point_size_bits.to_le_bytes().to_vec());
-                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &bytes);
+                    write_bounded(&mut ctx.memory, addr, &bytes);
                 }
                 (usage::NORMAL, 0) if copy_data => {
                     if let Some(se) = find_src(usage::NORMAL, 0)
                         && let Some(bytes) = read_elem(ctx, se, src_v, 12)
                     {
-                        let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &bytes);
+                        write_bounded(&mut ctx.memory, addr, &bytes);
                     }
                 }
                 (usage::COLOR, idx @ (0 | 1)) if copy_data => {
@@ -11985,7 +12079,7 @@ fn process_vertices(
                     let bytes = find_src(usage::COLOR, idx)
                         .and_then(|se| read_elem(ctx, se, src_v, 4))
                         .unwrap_or_else(|| default.to_le_bytes().to_vec());
-                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &bytes);
+                    write_bounded(&mut ctx.memory, addr, &bytes);
                 }
                 (usage::TEXCOORD, idx) if copy_data => {
                     let want = decl_elem_bytes(de.ty);

@@ -340,6 +340,7 @@ macro_rules! synced {
                 autogen_dirty,
                 lights,
                 palettes,
+                palette_versions,
                 screen_palette,
                 textures,
                 streams,
@@ -461,7 +462,7 @@ impl Mirror {
                         d.bytes.push((k, o.data, o.size, off, b));
                     }
                 };
-                if new || o.locked_default || (o.dirty && o.locked.is_empty()) {
+                if new || (o.dirty && o.locked.is_empty()) {
                     put(0, o.size);
                 } else {
                     for &(off, len) in &o.locked {
@@ -484,7 +485,6 @@ impl Mirror {
             }
             o.locked.clear();
             o.discarded = false;
-            o.locked_default = false;
         }
         d
     }
@@ -530,7 +530,6 @@ impl Replica {
                 };
                 o.dirty |= old.dirty;
                 o.discarded |= old.discarded;
-                o.locked_default |= old.locked_default;
                 let mut locked = old.locked.clone();
                 locked.extend_from_slice(&o.locked);
                 if locked.len() > 16 {
@@ -580,7 +579,7 @@ impl Replica {
             }
             o.locked.clear();
             o.discarded = false;
-            o.locked_default = false;
+            o.depth_gpu_dirty = false;
             format!("{o:?}")
         };
         for (k, o) in game.objects.iter() {

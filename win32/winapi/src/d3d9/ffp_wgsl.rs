@@ -250,7 +250,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         s.push_str("    let d3d_ez = ec_pos.z;\n    ec_pos = ec_pos / ec_pos.w;\n");
     }
     s.push_str("    var normal = vec3f(0.0);\n");
-    if k.normal && !k.rhw {
+    if k.uses_normal() {
         if k.vertex_blends > 0 {
             let n = k.vertex_blends.min(3) as usize;
             let mat3_of = |at: u32| {
@@ -421,38 +421,61 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         let tg = k.texgen[i];
         // provenance-end
         let set = (tg & 15) as usize;
+        let has_mat = !k.rhw && (k.texmat_mask & (1 << i) != 0);
+        let dim = k.tex_dims.get(set).copied().unwrap_or(0);
         let coord = match tg >> 4 {
-            1 => "vec4f(normal, 1.0)".to_string(),
-            2 => "ec_pos".to_string(),
-            3 => "vec4f(reflect(ffp_normalize(ec_pos.xyz), normal), 1.0)".to_string(),
-            4 => {
-                let expr = if k.rhw {
-                    "sm".to_string()
+            1 => {
+                if has_mat || k.rhw {
+                    "vec4f(normal, 1.0)".to_string()
                 } else {
-                    format!(
-                        "{} * sm",
-                        mat4(vs::TEXMAT.wrapping_add((i as u32).wrapping_mul(4)))
-                    )
-                };
+                    "vec4f(normal, 0.0)".to_string()
+                }
+            }
+            2 => {
+                if has_mat || k.rhw {
+                    "ec_pos".to_string()
+                } else {
+                    "vec4f(ec_pos.xyz, 0.0)".to_string()
+                }
+            }
+            3 => {
+                let w = if has_mat || k.rhw { "1.0" } else { "0.0" };
+                format!("vec4f(reflect(ffp_normalize(ec_pos.xyz), normal), {w})")
+            }
+            4 => {
                 // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
                 // (WINED3DTSS_TCI_SPHEREMAP uses r.z - 1.0 in D3D's left-handed eye space).
+                let expr = if has_mat {
+                    format!(
+                        "{} * vec4f(r.xy / m + 0.5, 0.0, 1.0)",
+                        mat4(vs::TEXMAT.wrapping_add((i as u32).wrapping_mul(4)))
+                    )
+                } else if k.rhw {
+                    "vec4f(r.xy / m + 0.5, 0.0, 1.0)".to_string()
+                } else {
+                    "vec4f(r.xy / m + 0.5, 0.0, 0.0)".to_string()
+                };
                 let _ = writeln!(
                     s,
-                    "    {{ let r = reflect(ffp_normalize(ec_pos.xyz), normal); let m = 2.0 * length(vec3f(r.xy, r.z - 1.0)); let sm = vec4f(r.xy / m + 0.5, 0.0, 1.0); o.t{i} = {expr}; }}"
+                    "    {{ let r = reflect(ffp_normalize(ec_pos.xyz), normal); let m = 2.0 * length(vec3f(r.xy, r.z - 1.0)); o.t{i} = {expr}; }}"
                 );
                 continue;
             }
-            _ if set < k.tex_sets as usize && k.tex_dims.get(set).copied().unwrap_or(0) > 0 => {
-                format!("a_tex{set}")
+            _ if set < k.tex_sets as usize && dim > 0 => {
+                if has_mat || k.rhw || dim >= 4 {
+                    format!("a_tex{set}")
+                } else {
+                    format!("vec4f(a_tex{set}.xyz, 0.0)")
+                }
             }
             _ if k.rhw => "vec4f(0.0, 0.0, 0.0, 1.0)".to_string(),
             _ => "vec4f(0.0)".to_string(),
         };
-        if !k.rhw {
+        if has_mat {
             let _ = writeln!(
                 s,
                 "    o.t{i} = {} * {coord};",
-                mat4(vs::TEXMAT + 4 * i as u32)
+                mat4(vs::TEXMAT.wrapping_add((i as u32).wrapping_mul(4)))
             );
         } else {
             let _ = writeln!(s, "    o.t{i} = {coord};");

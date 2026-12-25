@@ -247,3 +247,108 @@ fn process_vertices_transforms_offsets_blending_and_copy_flags() {
         },
     );
 }
+
+#[test]
+fn process_vertices_refuses_compact_output_elements_without_overwriting_destination() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::process_vertices_refuses_compact_output_elements_without_overwriting_destination"
+        ),
+        || {
+            let (mut ctx, dev) = setup();
+            let vb = create_vb(&mut ctx, dev, 16, 0);
+            let ptr_out = 0x2010u32;
+            assert_eq!(
+                IDirect3DVertexBuffer9::Lock(&mut ctx, vb, 0, 16, ptr_out, 0),
+                S_OK
+            );
+            let p = ctx.memory.read::<u32>(ptr_out);
+            ctx.memory.write::<[f32; 3]>(p, [0.25, -0.25, 0.5]);
+            ctx.memory.write::<u32>(p + 12, 0x1122_3344);
+            assert_eq!(IDirect3DVertexBuffer9::Unlock(&mut ctx, vb), S_OK);
+            assert_eq!(
+                IDirect3DDevice9::SetRenderState(&mut ctx, dev, 137, 0),
+                S_OK
+            );
+            assert_eq!(
+                IDirect3DDevice9::SetFVF(&mut ctx, dev, D3DFVF_XYZ | D3DFVF_DIFFUSE),
+                S_OK
+            );
+            assert_eq!(
+                IDirect3DDevice9::SetStreamSource(&mut ctx, dev, 0, vb, 0, 16),
+                S_OK
+            );
+
+            // Compact destination declarations that would overflow if written as fixed 12/16/4 bytes:
+            // D3DDECLTYPE_FLOAT16_2 (15, 4 bytes) for POSITIONT, SHORT2 (6, 4 bytes) for POSITION,
+            // SHORT4N (10, 8 bytes) for NORMAL.
+            let cases: &[(u8, u8, u16)] = &[
+                (15, 9, 4), // POSITIONT + FLOAT16_2 (4 bytes instead of 16)
+                (6, 0, 4),  // POSITION + SHORT2 (4 bytes instead of 12/16)
+                (10, 3, 8), // NORMAL + SHORT4N (8 bytes instead of 12)
+            ];
+            let decl_addr = 0x2100u32;
+            for &(ty, elem_usage, elem_bytes) in cases {
+                // Element 0: compact element at offset 0.
+                // Element 1: D3DDECL_END() { stream: 0xff, offset: 0, type: 17 (UNUSED), method: 0, usage: 0, idx: 0 }
+                ctx.memory.write::<u16>(decl_addr, 0);
+                ctx.memory.write::<u16>(decl_addr + 2, 0);
+                ctx.memory.write::<u8>(decl_addr + 4, ty);
+                ctx.memory.write::<u8>(decl_addr + 5, 0);
+                ctx.memory.write::<u8>(decl_addr + 6, elem_usage);
+                ctx.memory.write::<u8>(decl_addr + 7, 0);
+                ctx.memory.write::<u16>(decl_addr + 8, 0xff);
+                ctx.memory.write::<u16>(decl_addr + 10, 0);
+                ctx.memory.write::<u8>(decl_addr + 12, 17);
+                ctx.memory.write::<u8>(decl_addr + 13, 0);
+                ctx.memory.write::<u8>(decl_addr + 14, 0);
+                ctx.memory.write::<u8>(decl_addr + 15, 0);
+
+                let decl_out = 0x2080u32;
+                assert_eq!(
+                    IDirect3DDevice9::CreateVertexDeclaration(&mut ctx, dev, decl_addr, decl_out),
+                    S_OK
+                );
+                let vdecl = ctx.memory.read::<u32>(decl_out);
+
+                // Allocate destination VB with canary bytes immediately after the compact element.
+                let dst = create_vb(&mut ctx, dev, 32, 0);
+                assert_eq!(
+                    IDirect3DVertexBuffer9::Lock(&mut ctx, dst, 0, 32, ptr_out, 0),
+                    S_OK
+                );
+                let dp = ctx.memory.read::<u32>(ptr_out);
+                for off in 0..32u32 {
+                    ctx.memory.write::<u8>(dp + off, 0xa5);
+                }
+                assert_eq!(IDirect3DVertexBuffer9::Unlock(&mut ctx, dst), S_OK);
+
+                assert_eq!(
+                    IDirect3DDevice9::ProcessVertices(&mut ctx, dev, 0, 0, 1, dst, vdecl, 0),
+                    D3DERR_INVALIDCALL,
+                    "compact output type {ty} usage {elem_usage} must be refused"
+                );
+                // Every destination byte (especially past `elem_bytes`) must remain untouched.
+                assert_eq!(
+                    IDirect3DVertexBuffer9::Lock(&mut ctx, dst, 0, 32, ptr_out, 0),
+                    S_OK
+                );
+                let dp2 = ctx.memory.read::<u32>(ptr_out);
+                for off in 0..32u32 {
+                    assert_eq!(
+                        ctx.memory.read::<u8>(dp2 + off),
+                        0xa5,
+                        "byte {off} (elem_bytes={elem_bytes}) overwritten for ty={ty} usage={elem_usage}"
+                    );
+                }
+                assert_eq!(IDirect3DVertexBuffer9::Unlock(&mut ctx, dst), S_OK);
+                release(&mut ctx, dst);
+                release(&mut ctx, vdecl);
+            }
+
+            release(&mut ctx, vb);
+            release(&mut ctx, dev);
+        },
+    );
+}

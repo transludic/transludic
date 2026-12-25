@@ -5,8 +5,17 @@
 use super::{ffp, glsl, shader};
 
 #[test]
-fn ffp_vs_applies_point_scale_and_clamps_both_constant_and_per_vertex_size() {
-    let k_const = ffp::VsKey::default();
+fn ffp_vs_applies_point_scale_only_when_drawing_points() {
+    let k_tri = ffp::VsKey::default();
+    let g_tri = ffp::vertex(&k_tri);
+    assert!(!g_tri.contains("u_pointscale"), "{g_tri}");
+    assert!(!g_tri.contains("u_pointsize"), "{g_tri}");
+    assert!(!g_tri.contains("gl_PointSize"), "{g_tri}");
+
+    let k_const = ffp::VsKey {
+        draws_points: true,
+        ..Default::default()
+    };
     let g_const = ffp::vertex(&k_const);
     assert!(g_const.contains("uniform vec4 u_pointscale;"), "{g_const}");
     assert!(
@@ -14,13 +23,11 @@ fn ffp_vs_applies_point_scale_and_clamps_both_constant_and_per_vertex_size() {
         "{g_const}"
     );
     assert!(g_const.contains("u_pointsize.x"), "{g_const}");
-    assert!(
-        g_const.contains("if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0)"),
-        "{g_const}"
-    );
+    assert!(g_const.contains("if (gl_PointSize <= 0.0)"), "{g_const}");
 
     let k_psize = ffp::VsKey {
         point_size: true,
+        draws_points: true,
         ..Default::default()
     };
     let g_psize = ffp::vertex(&k_psize);
@@ -32,6 +39,7 @@ fn ffp_vs_applies_point_scale_and_clamps_both_constant_and_per_vertex_size() {
 
     let k_rhw = ffp::VsKey {
         rhw: true,
+        draws_points: true,
         ..Default::default()
     };
     let g_rhw = ffp::vertex(&k_rhw);
@@ -42,8 +50,12 @@ fn ffp_vs_applies_point_scale_and_clamps_both_constant_and_per_vertex_size() {
 }
 
 #[test]
-fn shader_vs_clamps_opts_sm3_psize_and_default_pointsize() {
-    // vs_1_1 without oPts write: uses u_pointsize.x clamped to [y, z].
+fn shader_vs_clamps_opts_sm3_psize_and_default_pointsize_only_for_points() {
+    let pt_key = glsl::VsKey {
+        draws_points: true,
+        ..Default::default()
+    };
+    // vs_1_1 without oPts write: triangles emit no point-size math; points clamp u_pointsize.x.
     let vs1_no_pts = [
         0xfffe_0101u32,
         0x0000_001f,
@@ -54,7 +66,12 @@ fn shader_vs_clamps_opts_sm3_psize_and_default_pointsize() {
         0x90e4_0000,
         0x0000_ffff,
     ];
-    let g1 = glsl::vertex(&shader::parse(&vs1_no_pts).unwrap(), glsl::VsKey::default())
+    let g1_tri = glsl::vertex(&shader::parse(&vs1_no_pts).unwrap(), glsl::VsKey::default())
+        .unwrap()
+        .glsl;
+    assert!(!g1_tri.contains("u_pointsize"), "{g1_tri}");
+    assert!(!g1_tri.contains("gl_PointSize"), "{g1_tri}");
+    let g1 = glsl::vertex(&shader::parse(&vs1_no_pts).unwrap(), pt_key)
         .unwrap()
         .glsl;
     assert!(
@@ -62,7 +79,7 @@ fn shader_vs_clamps_opts_sm3_psize_and_default_pointsize() {
         "{g1}"
     );
 
-    // vs_1_1 with `mov oPts, v1.x`: clamps oPts.x to [y, z].
+    // vs_1_1 with `mov oPts, v1.x`: clamps oPts.x to [y, z] when drawing points.
     let vs1_pts = [
         0xfffe_0101u32,
         0x0000_001f,
@@ -79,7 +96,7 @@ fn shader_vs_clamps_opts_sm3_psize_and_default_pointsize() {
         0x9000_0001,
         0x0000_ffff,
     ];
-    let g1p = glsl::vertex(&shader::parse(&vs1_pts).unwrap(), glsl::VsKey::default())
+    let g1p = glsl::vertex(&shader::parse(&vs1_pts).unwrap(), pt_key)
         .unwrap()
         .glsl;
     assert!(
@@ -87,7 +104,7 @@ fn shader_vs_clamps_opts_sm3_psize_and_default_pointsize() {
         "{g1p}"
     );
 
-    // vs_3_0 with `dcl_psize o1; mov o1, v1.x`: clamps oT1.x to [y, z].
+    // vs_3_0 with `dcl_psize o1; mov o1, v1.x`: clamps oT1.x to [y, z] when drawing points.
     let vs3_pts = [
         0xfffe_0300u32,
         0x0200_001f,
@@ -110,7 +127,7 @@ fn shader_vs_clamps_opts_sm3_psize_and_default_pointsize() {
         0x9000_0001,
         0x0000_ffff,
     ];
-    let g3p = glsl::vertex(&shader::parse(&vs3_pts).unwrap(), glsl::VsKey::default())
+    let g3p = glsl::vertex(&shader::parse(&vs3_pts).unwrap(), pt_key)
         .unwrap()
         .glsl;
     assert!(

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
-// ffp_ps_key follows Wine (found by the provenance review, issue 628 follow-up); the rest is this
+// ffp_ps_key and probe_depth_bias_scale follow Wine; the rest is this
 // project's. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/wined3d/utils.c:
 //   Copyright 2002-2004 Jason Edmeades
@@ -237,6 +237,8 @@ struct Tex {
     bytes: u64,
     /// Per-subresource `Object::data_gen` last uploaded for D3DPOOL_SYSTEMMEM textures.
     uploaded_gen: Vec<u32>,
+    /// `(current_palette, palette_version)` last used to convert a P8/A8P8 texture.
+    uploaded_palette: Option<(u32, u64)>,
 }
 
 enum Trash {
@@ -295,13 +297,15 @@ struct Prog {
     ps_consts: usize,
     vs_defs: Vec<(u16, [u32; 4])>,
     ps_defs: Vec<(u16, [u32; 4])>,
+    /// True for ps_1_1..ps_1_4: clamp uploaded `ps_const_f` values once to [-1.0, 1.0].
+    ps_clamp_consts: bool,
     /// Samplers the pixel half reads (bit per stage).
     samplers: u16,
 }
 
 pub struct Backend {
     /// Cached `glPolygonOffset` constant-bias scale factor per GL depth internal format
-    /// (Wine: dlls/wined3d/utils.c detect_depth_bias_scale).
+    /// (Wine: dlls/wined3d/utils.c wined3d_adapter_find_polyoffset_scale).
     depth_bias_scales: HashMap<u32, f32>,
     /// The renderer (holds the GL context).
     r: Renderer,
@@ -1027,7 +1031,8 @@ pub(super) fn normal_matrix(m: &[f32; 16], legacy_lighting: bool) -> [f32; 9] {
             a(2, 2),
         ]
     };
-    if !legacy_lighting {
+    let affine = a(0, 3) == 0.0 && a(1, 3) == 0.0 && a(2, 3) == 0.0 && a(3, 3) == 1.0;
+    if !legacy_lighting && !affine {
         return match invert(m) {
             Some(inv) => [
                 inv[0], inv[4], inv[8], inv[1], inv[5], inv[9], inv[2], inv[6], inv[10],
@@ -1385,6 +1390,7 @@ impl Backend {
                     base_level: 0,
                     bytes,
                     uploaded_gen: Vec::new(),
+                    uploaded_palette: None,
                 },
             );
             self.tex_live.0 += 1;
@@ -1419,6 +1425,20 @@ impl Backend {
         // Upload the levels written since. SYSTEMMEM textures keep their dirty state for
         // UpdateTexture; direct sampling tracks uploads per level via data_gen/uploaded_gen.
         let sysmem = o.pool == super::D3DPOOL_SYSTEMMEM;
+        let pal_ver = st
+            .palette_versions
+            .get(&st.current_palette)
+            .copied()
+            .unwrap_or(0);
+        let pal_changed = self.textures.get_mut(&owner).is_some_and(|t| {
+            super::palette_needs_upload(
+                &mut t.uploaded_palette,
+                o.format,
+                self.screen.contains(&owner),
+                st.current_palette,
+                pal_ver,
+            )
+        });
         let parts: Vec<u32> = if o.children.is_empty() {
             vec![owner]
         } else {
@@ -1435,16 +1455,23 @@ impl Backend {
                 let Some(t) = self.textures.get_mut(&owner) else {
                     continue;
                 };
-                if !super::sysmem_needs_upload(&mut t.uploaded_gen, i, po.data_gen) {
+                if !super::sysmem_needs_upload(&mut t.uploaded_gen, i, po.data_gen) && !pal_changed
+                {
                     continue;
                 }
                 (None, None)
             } else {
-                if !po.dirty {
+                if !po.dirty && !pal_changed {
                     continue;
                 }
                 po.dirty = false;
-                (po.dirty_rows.take(), po.dirty_rect.take())
+                let rows = po.dirty_rows.take();
+                let rect = po.dirty_rect.take();
+                if pal_changed {
+                    (None, None)
+                } else {
+                    (rows, rect)
+                }
             };
             let po = po.clone();
             let t = &self.textures[&owner];
@@ -1857,8 +1884,6 @@ impl Backend {
         self.cache.view = Some(k);
     }
 
-    /// The pipeline state of `k`, where it differs from what GL has (all of it after the cache
-    /// was forgotten).
     /// Fallback `glPolygonOffset` constant-bias scale factor for a GL depth internal format.
     pub(super) fn depth_bias_scale_fallback(internal: u32) -> f32 {
         match internal {
@@ -1870,8 +1895,11 @@ impl Backend {
 
     /// Measure (and cache) the driver's `glPolygonOffset` constant-bias scale factor for `internal`
     /// (`GL_DEPTH_COMPONENT16`, `GL_DEPTH24_STENCIL8`, or `GL_DEPTH_COMPONENT32F`), matching
-    /// Wine's `wined3d/utils.c` `detect_depth_bias_scale`.
-    // Wine: dlls/wined3d/utils.c detect_depth_bias_scale
+    /// Wine's `wined3d/utils.c` `wined3d_adapter_find_polyoffset_scale`.
+    /// Note: WebGPU defines `depthBias` directly in depth-format r-steps (16777215 for 24-bit,
+    /// 65535 for 16-bit), whereas GL drivers vary in how they interpret `glPolygonOffset`'s
+    /// `units` parameter (often 2^23 on 24-bit depth buffers), so GL probes the driver here.
+    // Wine: dlls/wined3d/utils.c wined3d_adapter_find_polyoffset_scale
     fn depth_bias_scale(&mut self, internal: u32) -> f32 {
         if let Some(&s) = self.depth_bias_scales.get(&internal) {
             return s;
@@ -1881,6 +1909,30 @@ impl Backend {
         scale
     }
 
+    /// Binary-search driver `glPolygonOffset` constant-bias scale factor (pure decision core of
+    /// `probe_depth_bias_scale`), calling `probe(units)` and reading the two blue-channel sample
+    /// pixels at x=125 and x=131.
+    // provenance: wine-port dlls/wined3d/utils.c wined3d_adapter_find_polyoffset_scale (LGPL-2.1-or-later)
+    pub(super) fn solve_depth_bias_scale<F>(fallback: f32, mut probe: F) -> f32
+    where
+        F: FnMut(f32) -> (u8, u8),
+    {
+        let (mut low, mut high) = (0u32, 32u32);
+        while high.saturating_sub(low) > 1 {
+            let cur = low.wrapping_add(high) >> 1;
+            let (b125, b131) = probe(((1u64 << cur) as f32) * 0.25);
+            if b125 < 0xa0 {
+                high = cur;
+            } else if b131 > 0xa0 {
+                low = cur;
+            } else {
+                return (1u64 << cur) as f32;
+            }
+        }
+        fallback
+    }
+
+    // provenance: wine-port dlls/wined3d/utils.c wined3d_adapter_find_polyoffset_scale (LGPL-2.1-or-later)
     fn probe_depth_bias_scale(&mut self, internal: u32) -> f32 {
         let fallback = Self::depth_bias_scale_fallback(internal);
         let vs = "#version 300 es
@@ -1954,14 +2006,9 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                     gl.pixel_store_i32(PACK_ALIGNMENT, 1);
 
                     let mut px = vec![0u8; 256 * 4];
-                    let (mut low, mut high) = (0u32, 32u32);
-                    loop {
-                        if high.saturating_sub(low) <= 1 {
-                            break;
-                        }
-                        let cur = low.wrapping_add(high) >> 1;
+                    scale = Self::solve_depth_bias_scale(fallback, |units| {
                         gl.clear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
-                        gl.polygon_offset(0.0, ((1u64 << cur) as f32) * 0.25);
+                        gl.polygon_offset(0.0, units);
                         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                         gl.read_pixels(
                             0,
@@ -1972,17 +2019,11 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                             UNSIGNED_BYTE,
                             glow::PixelPackData::Slice(Some(&mut px)),
                         );
-                        let b125 = px.get(125 * 4 + 2).copied().unwrap_or(0);
-                        let b131 = px.get(131 * 4 + 2).copied().unwrap_or(0);
-                        if b125 < 0xa0 {
-                            high = cur;
-                        } else if b131 > 0xa0 {
-                            low = cur;
-                        } else {
-                            scale = (1u64 << cur) as f32;
-                            break;
-                        }
-                    }
+                        (
+                            px.get(125 * 4 + 2).copied().unwrap_or(0),
+                            px.get(131 * 4 + 2).copied().unwrap_or(0),
+                        )
+                    });
                     gl.disable(POLYGON_OFFSET_FILL);
                     gl.bind_vertex_array(Some(main_vao));
                 }
@@ -2011,6 +2052,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
         scale
     }
 
+    /// Apply the pipeline state of `k` where it differs from what GL currently has.
     fn apply_pipeline(&mut self, k: PipelineKey, depth_scale: f32) {
         let old = self.cache.pipeline;
         if pipeline_cache_hit(old, k, self.cache.depth_bias_scale, depth_scale) {
@@ -2193,23 +2235,24 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 (t.glsl, attribs, t.inputs, t.consts, t.defs)
             }
         };
-        let (fs_src, ps_consts, ps_defs, samplers) = match ps {
+        let (fs_src, ps_consts, ps_defs, ps_clamp_consts, samplers) = match ps {
             PsHalf::Ffp(k) => {
                 let mut samplers = 0;
                 for i in 0..k.count as usize {
                     samplers |= 1 << i;
                 }
-                (ffp::fragment(&k), 0, Vec::new(), samplers)
+                (ffp::fragment(&k), 0, Vec::new(), false, samplers)
             }
             PsHalf::Shader(obj, k) => {
                 let blob = &st.objects.get(&obj)?.blob;
                 let sh = shader::parse(&shader::tokens(blob))
                     .map_err(|e| log::error!("d3d9: pixel shader {obj:#x}: {e}"))
                     .ok()?;
+                let clamp = sh.version.num() < 0x0200;
                 let t = glsl::pixel(&sh, k)
                     .map_err(|e| log::error!("d3d9: pixel shader {obj:#x}: {e}"))
                     .ok()?;
-                (t.glsl, t.consts, t.defs, t.samplers)
+                (t.glsl, t.consts, t.defs, clamp, t.samplers)
             }
         };
         let (vs_src, fs_src) = if Self::flat(ps) {
@@ -2240,6 +2283,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 ps_consts,
                 vs_defs,
                 ps_defs,
+                ps_clamp_consts,
                 samplers,
             },
         );
@@ -2540,6 +2584,20 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 1 => 1,
                 2 => 2,
                 3 => 3,
+                255 => {
+                    crate::faked::faked!(
+                        "d3d9",
+                        "D3DRS_VERTEXBLEND=D3DVBF_TWEENING (255) is not implemented; drawing without tweening"
+                    );
+                    0
+                }
+                256 => {
+                    crate::faked::faked!(
+                        "d3d9",
+                        "D3DRS_VERTEXBLEND=D3DVBF_0WEIGHTS (256) is not implemented; drawing with world matrix 0"
+                    );
+                    0
+                }
                 _ => 0,
             }
         } else {
@@ -2582,6 +2640,13 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 _ => 0,
             };
             k.texgen[i] = (mode << 4) | (tci & 7) as u8;
+            if !k.rhw {
+                let flags = t[tss::TEXTURETRANSFORMFLAGS];
+                let count = flags & !0x100;
+                if (2..=4).contains(&count) || (flags & 0x100 != 0) {
+                    k.texmat_mask |= 1 << i;
+                }
+            }
         }
         if r[rs::FOGENABLE] != 0 {
             k.fog_coord =
@@ -2776,14 +2841,11 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 if std::mem::take(&mut o.discarded) {
                     unsafe { gl.buffer_data_size(target, o.size as i32, DYNAMIC_DRAW) };
                 }
-                if std::mem::take(&mut o.locked_default) {
-                    o.locked = vec![(0, o.size)];
-                }
                 // Only what this draw reads (`need`, offset and length) of the ranges locked
                 // since: a ring buffer is locked "to the end" (size 0) and filled a draw's
                 // worth at a time. While the buffer is still mapped (`o.locks > 0`), keep
                 // `o.locked` intact so subsequent draws under the same Lock upload newly written
-                // vertices (Wine: dlls/d3d9/tests/visual.c test_dynamic_vb).
+                // vertices (Wine: dlls/d3d9/tests/visual.c test_draw_mapped_buffer).
                 let (lo, hi) = (
                     need.0.min(o.size),
                     need.0.saturating_add(need.1).min(o.size),
@@ -2854,9 +2916,6 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 }
                 if o.locks == 0 {
                     o.locked.clear();
-                    o.locked_default = false;
-                } else if std::mem::take(&mut o.locked_default) {
-                    o.locked = vec![(0, o.size)];
                 }
                 o.discarded = false;
                 uploaded = bytes.len();
@@ -3123,6 +3182,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             0
         };
         let clip_v4 = glsl::clip_vec4s(clip_mask);
+        let is_points = d.prim == 1;
         let (vs, vs_links) = match vs_obj {
             Some(obj) => {
                 // Inputs fed from D3DCOLOR elements are swizzled; which register reads which
@@ -3138,6 +3198,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 });
                 let mut key = glsl::VsKey {
                     clip: clip_mask,
+                    draws_points: is_points,
                     ..Default::default()
                 };
                 let r = &st.render_states;
@@ -3160,12 +3221,12 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             None => {
                 let mut k = Self::ffp_vs_key(st, &elems);
                 k.clip = clip_mask;
+                k.draws_points = is_points;
                 (VsHalf::Ffp(k), [0; 3])
             }
         };
         let vertex_fog = matches!(vs, VsHalf::Shader(..))
             || matches!(vs, VsHalf::Ffp(k) if k.fog != 0 && k.fog != 5);
-        let is_points = d.prim == 1;
         let point_sprite = is_points
             && st
                 .render_states
@@ -3475,16 +3536,13 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             3,
             &fw(&[1.0 / vw.max(1) as f32, 1.0 / vh.max(1) as f32, 0.0, 0.0]),
         );
-        // Wine: dlls/wined3d/stateblock.c (point size & clamp constants; MaxPointSize = 64.0).
-        let ps_size = f32::from_bits(r[rs::POINTSIZE]);
-        let ps_min = f32::from_bits(r[rs::POINTSIZE_MIN]).max(0.0);
-        let ps_max = f32::from_bits(r[rs::POINTSIZE_MAX]).clamp(0.0, 64.0);
-        self.set(
-            key,
-            "u_pointsize",
-            3,
-            &fw(&[ps_size, ps_min, ps_max, if is_points { 1.0 } else { 0.0 }]),
-        );
+        if is_points {
+            // Wine: dlls/wined3d/stateblock.c (point size & clamp constants; MaxPointSize = 64.0).
+            let ps_size = f32::from_bits(r[rs::POINTSIZE]);
+            let ps_min = f32::from_bits(r[rs::POINTSIZE_MIN]).max(0.0);
+            let ps_max = f32::from_bits(r[rs::POINTSIZE_MAX]).max(0.0).min(64.0);
+            self.set(key, "u_pointsize", 3, &fw(&[ps_size, ps_min, ps_max, 1.0]));
+        }
         self.set(key, "u_alpharef", 0, &fw(&[(r[rs::ALPHAREF] & 255) as f32]));
         let (fs, fe, fd) = (
             f32::from_bits(r[rs::FOGSTART]),
@@ -3536,17 +3594,31 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                     }
                     self.set(key, "u_clip_planes", 3, &cp);
                 }
-                self.set(
-                    key,
-                    "u_normalmat",
-                    13,
-                    &fw(&normal_matrix(&wv, k.legacy_lighting)),
-                );
-                let mut tm = Vec::new();
-                for i in 0..8 {
-                    tm.extend(fw(&Self::stage_texture_matrix(st, &k, i)));
+                if k.uses_normal() && k.vertex_blends == 0 {
+                    self.set(
+                        key,
+                        "u_normalmat",
+                        13,
+                        &fw(&normal_matrix(&wv, k.legacy_lighting)),
+                    );
                 }
-                self.set(key, "u_texmat", 14, &tm);
+                if !k.rhw && k.texmat_mask != 0 {
+                    const TEXMAT_NAMES: [&str; 8] = [
+                        "u_texmat0",
+                        "u_texmat1",
+                        "u_texmat2",
+                        "u_texmat3",
+                        "u_texmat4",
+                        "u_texmat5",
+                        "u_texmat6",
+                        "u_texmat7",
+                    ];
+                    for (i, &name) in TEXMAT_NAMES.iter().enumerate() {
+                        if k.texmat_mask & (1 << i) != 0 {
+                            self.set(key, name, 14, &fw(&Self::stage_texture_matrix(st, &k, i)));
+                        }
+                    }
+                }
                 self.set(
                     key,
                     "u_screen",
@@ -3558,20 +3630,22 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                         -2.0 / vh.max(1) as f32,
                     ]),
                 );
-                // Wine: dlls/wined3d/stateblock.c (point scale attenuation divided by vh^2).
-                let point_scale = if r.get(rs::POINTSCALEENABLE).copied().unwrap_or(0) != 0 {
-                    let h = vh.max(1) as f32;
-                    let sf = h * h;
-                    [
-                        f32::from_bits(r.get(rs::POINTSCALE_A).copied().unwrap_or(0)) / sf,
-                        f32::from_bits(r.get(rs::POINTSCALE_B).copied().unwrap_or(0)) / sf,
-                        f32::from_bits(r.get(rs::POINTSCALE_C).copied().unwrap_or(0)) / sf,
-                        0.0,
-                    ]
-                } else {
-                    [1.0, 0.0, 0.0, 0.0]
-                };
-                self.set(key, "u_pointscale", 3, &fw(&point_scale));
+                if is_points {
+                    // Wine: dlls/wined3d/stateblock.c (point scale attenuation divided by vh^2).
+                    let point_scale = if r.get(rs::POINTSCALEENABLE).copied().unwrap_or(0) != 0 {
+                        let h = vh.max(1) as f32;
+                        let sf = h * h;
+                        [
+                            f32::from_bits(r.get(rs::POINTSCALE_A).copied().unwrap_or(0)) / sf,
+                            f32::from_bits(r.get(rs::POINTSCALE_B).copied().unwrap_or(0)) / sf,
+                            f32::from_bits(r.get(rs::POINTSCALE_C).copied().unwrap_or(0)) / sf,
+                            0.0,
+                        ]
+                    } else {
+                        [1.0, 0.0, 0.0, 0.0]
+                    };
+                    self.set(key, "u_pointscale", 3, &fw(&point_scale));
+                }
                 if k.lighting {
                     // D3DMATERIAL9: Diffuse, Ambient, Specular, Emissive (RGBA floats), Power.
                     let m = &st.material;
@@ -3674,10 +3748,14 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 self.set(key, "u_tssconst", 3, &fw(&tc));
             }
             PsHalf::Shader(..) => {
+                let clamp = self.programs.get(&key).is_some_and(|p| p.ps_clamp_consts);
                 let mut c: Vec<u32> = st.ps_const_f[..ps_consts.min(st.ps_const_f.len())]
                     .iter()
                     .flatten()
-                    .map(|v| v.to_bits())
+                    .map(|v| {
+                        let v = if clamp { v.max(-1.0).min(1.0) } else { *v };
+                        v.to_bits()
+                    })
                     .collect();
                 if let Some(p) = self.programs.get(&key) {
                     for &(idx, bits) in &p.ps_defs {
@@ -4224,6 +4302,40 @@ pub fn rotate_surfaces(ctx: &Context, st: &mut State, surfaces: &[u32]) {
     );
 }
 
+/// Remap cached FBO keys in lockstep with a swapchain surface rotation so existing GL
+/// framebuffers keep matching their rotated texture attachments without rebuilding every frame.
+pub(super) fn remap_fbo_keys<V>(
+    fbos: &mut HashMap<([Option<(u32, u32)>; 4], Option<(u32, u32)>), V>,
+    surfaces: &[u32],
+) {
+    let n = surfaces.len();
+    if n < 2 {
+        return;
+    }
+    let map_handle = |h: u32| -> u32 {
+        surfaces
+            .iter()
+            .position(|&s| s == h)
+            .and_then(|pos| {
+                let prev = pos.checked_sub(1).unwrap_or_else(|| n.saturating_sub(1));
+                surfaces.get(prev).copied()
+            })
+            .unwrap_or(h)
+    };
+    let old = std::mem::take(fbos);
+    for (mut k, v) in old {
+        for slot in &mut k.0 {
+            if let Some((o, _)) = slot {
+                *o = map_handle(*o);
+            }
+        }
+        if let Some((o, _)) = &mut k.1 {
+            *o = map_handle(*o);
+        }
+        fbos.insert(k, v);
+    }
+}
+
 fn rotate_surfaces_gx(gx: &Gx<'_>, st: &mut State, surfaces: &[u32]) {
     if surfaces.len() < 2 {
         return;
@@ -4235,7 +4347,7 @@ fn rotate_surfaces_gx(gx: &Gx<'_>, st: &mut State, surfaces: &[u32]) {
         if !surfaces.iter().all(|s| b.textures.contains_key(s)) {
             return;
         }
-        // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_rotate
+        // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_gl_rotate
         let Some(&first_id) = surfaces.first() else {
             return;
         };
@@ -4252,15 +4364,7 @@ fn rotate_surfaces_gx(gx: &Gx<'_>, st: &mut State, surfaces: &[u32]) {
         if let Some(&last) = surfaces.last() {
             b.textures.insert(last, first);
         }
-        let gl = &b.r.gl;
-        b.fbos.retain(|k, &mut f| {
-            let hit = k.0.iter().flatten().any(|(o, _)| surfaces.contains(o))
-                || k.1.is_some_and(|(o, _)| surfaces.contains(&o));
-            if hit {
-                unsafe { gl.delete_framebuffer(f) };
-            }
-            !hit
-        });
+        remap_fbo_keys(&mut b.fbos, surfaces);
         b.cache.fbo = None;
     });
 }
@@ -4289,27 +4393,6 @@ fn draw_gx(gx: &Gx<'_>, st: &mut State, d: &Draw) {
     });
 }
 
-/// Convert a linear 8-bit channel to sRGB (IEC 61966-2-1) for `D3DRS_SRGBWRITEENABLE` on Clear
-/// (Wine: dlls/d3d9/tests/visual.c test_srgb_clear).
-pub(super) fn linear_to_srgb_u8(v: u8) -> u8 {
-    let f = f32::from(v) / 255.0;
-    let s = if f <= 0.003_130_8 {
-        f * 12.92
-    } else {
-        1.055 * f.powf(1.0 / 2.4) - 0.055
-    };
-    (s.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-/// Convert the RGB channels of a D3DCOLOR from linear to sRGB (alpha unchanged).
-pub(super) fn srgb_d3dcolor(c: u32) -> u32 {
-    let a = c & 0xff00_0000;
-    let r = u32::from(linear_to_srgb_u8(((c >> 16) & 0xff) as u8));
-    let g = u32::from(linear_to_srgb_u8(((c >> 8) & 0xff) as u8));
-    let b = u32::from(linear_to_srgb_u8((c & 0xff) as u8));
-    a | (r << 16) | (g << 8) | b
-}
-
 /// Whether `apply_pipeline` can skip GL state updates for `(k, depth_scale)`.
 /// When polygon offset bias is active, a change in `depth_scale` (e.g. switching between D16 and
 /// D24S8 depth buffers with the same `PipelineKey`) must still re-issue `glPolygonOffset`.
@@ -4320,31 +4403,6 @@ pub(super) fn pipeline_cache_hit(
     depth_scale: f32,
 ) -> bool {
     old == Some(k) && (k.bias.is_none() || cached_depth_scale == depth_scale.to_bits())
-}
-
-/// Apply sRGB encoding to a `Clear` color only when `D3DRS_SRGBWRITEENABLE` is enabled and the
-/// render target is an integer/UNORM color format (not floating-point HDR formats like R16F/R32F).
-// Wine: dlls/d3d9/tests/visual.c test_srgb_clear
-pub(super) fn clear_color_for_rt(st: &State, rt: u32, c: u32) -> u32 {
-    if !st
-        .render_states
-        .get(rs::SRGBWRITEENABLE)
-        .is_some_and(|&v| v != 0)
-    {
-        return c;
-    }
-    let is_float = st.objects.get(&rt).is_some_and(|o| {
-        matches!(
-            o.format,
-            format::fmt::R16F
-                | format::fmt::G16R16F
-                | format::fmt::A16B16G16R16F
-                | format::fmt::R32F
-                | format::fmt::G32R32F
-                | format::fmt::A32B32G32R32F
-        )
-    });
-    if is_float { c } else { srgb_d3dcolor(c) }
 }
 
 /// IDirect3DDevice9::Clear: rects in render target pixels (empty: the whole viewport).
@@ -4371,11 +4429,11 @@ fn clear_gx(gx: &Gx<'_>, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32,
         } else {
             flags
         };
-        // Check whether all targets being cleared share one size and sRGB clear color; if not
-        // (e.g. a 1x1 RT paired with a 4x4 depth buffer in Wine's
-        // test_clear_different_size_surfaces, or MRT mixing UNORM and float HDR under sRGB),
-        // clear color and depth surfaces separately so GL's FBO intersection doesn't clip the
-        // larger target.
+        if flags == 0 {
+            return;
+        }
+        // D3DRS_SRGBWRITEENABLE is intentionally not applied to Clear until draws encode sRGB
+        // writes as well (clear and draws must encode identically; tracked as a ticket).
         let mut rt_sizes = st
             .render_targets
             .iter()
@@ -4383,35 +4441,22 @@ fn clear_gx(gx: &Gx<'_>, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32,
             .filter_map(|r| st.objects.get(r).map(|o| (o.width, o.height)));
         let first_rt = rt_sizes.next();
         let same_rts = first_rt.is_some_and(|s0| rt_sizes.all(|s| s == s0));
-        let first_rt_handle = st
-            .render_targets
-            .iter()
-            .copied()
-            .find(|&r| r != 0)
-            .unwrap_or(0);
-        let first_rt_color = clear_color_for_rt(st, first_rt_handle, c);
-        let rt_colors_differ = flags & 1 != 0
-            && st
-                .render_targets
-                .iter()
-                .copied()
-                .filter(|&r| r != 0)
-                .any(|r| clear_color_for_rt(st, r, c) != first_rt_color);
         let ds_size = st
             .objects
             .get(&st.depth_stencil)
             .map(|o| (o.width, o.height));
-        let split = (flags & 1 != 0 && (!same_rts || rt_colors_differ))
-            || (flags & 1 != 0 && flags & 6 != 0 && first_rt != ds_size);
-        if split {
-            if flags & 1 != 0 {
-                for rt in st.render_targets {
-                    if rt != 0 && b.framebuffer(gx, st, [rt, 0, 0, 0], 0).is_some() {
-                        let rc = clear_color_for_rt(st, rt, c);
-                        b.clear_rects(rects, area, 1, rc, z, s);
-                    }
-                }
+
+        // When all bound targets share one size, bind the draws' framebuffer directly so we avoid
+        // unnecessary FBO switches.
+        if first_rt.is_some() && same_rts && (st.depth_stencil == 0 || first_rt == ds_size) {
+            if b.framebuffer(gx, st, st.render_targets, st.depth_stencil)
+                .is_some()
+            {
+                b.clear_rects(rects, area, flags, c, z, s);
             }
+            return;
+        }
+        if first_rt.is_none() {
             if flags & 6 != 0
                 && st.depth_stencil != 0
                 && b.framebuffer(gx, st, [0; 4], st.depth_stencil).is_some()
@@ -4420,19 +4465,41 @@ fn clear_gx(gx: &Gx<'_>, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32,
             }
             return;
         }
-        // Attach only the targets being cleared so a smaller depth buffer never clips a
-        // color-only clear of a larger render target (Wine: dlls/d3d9/tests/visual.c
-        // autogenmipmap_test).
-        let colors = if flags & 1 != 0 {
-            st.render_targets
-        } else {
-            [0; 4]
-        };
-        let depth = if flags & 6 != 0 { st.depth_stencil } else { 0 };
-        if b.framebuffer(gx, st, colors, depth).is_none() {
+        // Mismatched sizes (e.g. a 1x1 RT paired with a 4x4 depth buffer in Wine's
+        // test_clear_different_size_surfaces, or a larger RT with a smaller DS in
+        // test_mipmap_autogen):
+        // - Clear the real depth buffer alone so GL's FBO intersection doesn't clip it.
+        // - On WebGL (`wasm`), draws with mismatched sizes use `fitted_depth` for the RT's size,
+        //   so also clear through `(st.render_targets, st.depth_stencil)` to clear that stand-in!
+        if flags & 6 != 0
+            && st.depth_stencil != 0
+            && b.framebuffer(gx, st, [0; 4], st.depth_stencil).is_some()
+        {
+            b.clear_rects(rects, area, flags & 6, c, z, s);
+        }
+        if cfg!(target_family = "wasm") && same_rts {
+            if b.framebuffer(gx, st, st.render_targets, st.depth_stencil)
+                .is_some()
+            {
+                b.clear_rects(rects, area, flags, c, z, s);
+            }
             return;
         }
-        b.clear_rects(rects, area, flags, first_rt_color, z, s);
+        if flags & 1 != 0 {
+            for rt in st.render_targets {
+                if rt != 0 && b.framebuffer(gx, st, [rt, 0, 0, 0], 0).is_some() {
+                    b.clear_rects(rects, area, 1, c, z, s);
+                }
+            }
+        }
+        if cfg!(target_family = "wasm")
+            && flags & 6 != 0
+            && st.depth_stencil != 0
+            && b.framebuffer(gx, st, st.render_targets, st.depth_stencil)
+                .is_some()
+        {
+            b.clear_rects(rects, area, flags & 6, c, z, s);
+        }
     });
 }
 

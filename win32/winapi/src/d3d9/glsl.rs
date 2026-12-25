@@ -261,6 +261,9 @@ pub struct VsKey {
     pub fog_src: u8,
     /// User clip planes enabled (bit per plane 0..6, `D3DRS_CLIPPLANEENABLE`).
     pub clip: u8,
+    /// GL backend: draw primitive is `D3DPT_POINTLIST` (gate point-size calculation and
+    /// `u_pointsize` uniform so triangle draws pay no point-size overhead).
+    pub draws_points: bool,
 }
 
 /// Table fog's coordinate source for a projection matrix (row-major _11.._44): 1, the clip z,
@@ -404,7 +407,7 @@ impl Gen<'_> {
         } else {
             "pc"
         };
-        let raw = match r.rel {
+        match r.rel {
             Some(rel) => {
                 self.rel_consts = true;
                 let addr = if rel.ty == reg::LOOP {
@@ -423,13 +426,6 @@ impl Gen<'_> {
                     format!("{arr}[{}]", r.num)
                 }
             }
-        };
-        // Direct3D 9 ps_1_1..ps_1_4 clamp constant registers to [-1.0, 1.0].
-        // Wine: dlls/d3d9/tests/visual.c texdepth_test, ps_const_clamping_test
-        if self.ps1() {
-            format!("clamp({raw}, -1.0, 1.0)")
-        } else {
-            raw
         }
     }
 
@@ -1111,7 +1107,19 @@ fn new_gen(sh: &Shader, vs_key: VsKey, ps_key: PsKey) -> Gen<'_> {
     for i in &sh.ins {
         let Some(d) = i.dst else { continue };
         match i.op {
-            op::DEF => g.defs.push((d.reg.num, i.values)),
+            op::DEF => {
+                // Direct3D 9 ps_1_1..ps_1_4 clamp inline `def` constants once at shader build
+                // time; uniform constants are clamped once on upload (Wine:
+                // dlls/wined3d/glsl_shader.c shader_glsl_load_constantsF,
+                // dlls/d3d9/tests/visual.c constant_clamp_ps_test).
+                let vals = if g.ps1() {
+                    i.values
+                        .map(|b| f32::from_bits(b).max(-1.0).min(1.0).to_bits())
+                } else {
+                    i.values
+                };
+                g.defs.push((d.reg.num, vals));
+            }
             op::DEFI => g.defis.push((d.reg.num, i.values)),
             op::DEFB => g.defbs.push((d.reg.num, i.values[0])),
             _ => {}
@@ -1227,7 +1235,9 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
     s.push_str(HELPERS);
     s.push_str(POSITION_FIXUP);
-    s.push_str("uniform vec4 u_pointsize;\n");
+    if key.draws_points {
+        s.push_str("uniform vec4 u_pointsize;\n");
+    }
     if key.clip != 0 {
         s.push_str("uniform vec4 u_clip_planes[6];\n");
     }
@@ -1319,23 +1329,25 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
             s.push_str(&clip_distances(key.clip, "oPos"));
         }
         s.push_str("    gl_Position = d3d_fixup(oPos);\n");
-        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (point size).
-        match psize_reg {
-            Some(r) => {
-                let _ = writeln!(
-                    s,
-                    "    gl_PointSize = min(max(oT{r}.x, u_pointsize.y), u_pointsize.z);"
-                );
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (point size only for
+        // D3DPT_POINTLIST).
+        if key.draws_points {
+            match psize_reg {
+                Some(r) => {
+                    let _ = writeln!(
+                        s,
+                        "    gl_PointSize = min(max(oT{r}.x, u_pointsize.y), u_pointsize.z);"
+                    );
+                }
+                None => {
+                    s.push_str(
+                        "    gl_PointSize = min(max(u_pointsize.x, u_pointsize.y), u_pointsize.z);\n",
+                    );
+                }
             }
-            None => {
-                s.push_str(
-                    "    gl_PointSize = min(max(u_pointsize.x, u_pointsize.y), u_pointsize.z);\n",
-                );
-            }
+            s.push_str("    if (gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n");
         }
-        s.push_str(
-            "    if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n}\n",
-        );
+        s.push_str("}\n");
     } else {
         if key.clip != 0 {
             s.push_str(&clip_distances(key.clip, "oPos"));
@@ -1366,16 +1378,17 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
         } else {
             s.push_str("    d3d_fog = d3d_c1.w;\n");
         }
-        if writes_psize {
-            s.push_str("    gl_PointSize = min(max(oPts.x, u_pointsize.y), u_pointsize.z);\n");
-        } else {
-            s.push_str(
-                "    gl_PointSize = min(max(u_pointsize.x, u_pointsize.y), u_pointsize.z);\n",
-            );
+        if key.draws_points {
+            if writes_psize {
+                s.push_str("    gl_PointSize = min(max(oPts.x, u_pointsize.y), u_pointsize.z);\n");
+            } else {
+                s.push_str(
+                    "    gl_PointSize = min(max(u_pointsize.x, u_pointsize.y), u_pointsize.z);\n",
+                );
+            }
+            s.push_str("    if (gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n");
         }
-        s.push_str(
-            "    if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n}\n",
-        );
+        s.push_str("}\n");
     }
     for w in &g.warnings {
         log::warn!("d3d9 vs translation: {w}");
@@ -1719,16 +1732,13 @@ pub(super) mod tests {
         );
         assert!(g.contains("r0.xyz = ((ci0) * 2.0).xyz;"), "{g}");
         assert!(g.contains("r0.w = (clamp(ci1, 0.0, 1.0)).w;"), "{g}");
-        assert!(
-            g.contains("r1 = (mix(clamp(pc[2], -1.0, 1.0), r0, clamp(pc_d7, -1.0, 1.0)));"),
-            "{g}"
-        );
+        assert!(g.contains("r1 = (mix(pc[2], r0, pc_d7));"), "{g}");
         assert!(
             g.contains("pc_d7 = uintBitsToFloat(uvec4(0x3f000000u"),
             "{g}"
         );
         assert!(
-            g.contains("((r0.wwww).w > 0.5 ? r1 : (clamp(pc[1], -1.0, 1.0) - 0.5))"),
+            g.contains("((r0.wwww).w > 0.5 ? r1 : (pc[1] - 0.5))"),
             "{g}"
         );
         assert!(g.contains("if (!(a > u_alpharef)) discard;"), "{g}");

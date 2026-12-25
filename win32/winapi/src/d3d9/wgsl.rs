@@ -413,7 +413,7 @@ impl Gen<'_> {
         } else {
             "pc"
         };
-        let raw = match r.rel {
+        match r.rel {
             Some(rel) => {
                 self.rel_consts = true;
                 let addr = if rel.ty == reg::LOOP {
@@ -436,13 +436,6 @@ impl Gen<'_> {
                     format!("D[cb + {}u]", r.num)
                 }
             }
-        };
-        // Direct3D 9 ps_1_1..ps_1_4 clamp constant registers to [-1.0, 1.0].
-        // Wine: dlls/d3d9/tests/visual.c texdepth_test, ps_const_clamping_test
-        if self.ps1() {
-            format!("clamp({raw}, vec4f(-1.0), vec4f(1.0))")
-        } else {
-            raw
         }
     }
 
@@ -1249,7 +1242,19 @@ fn new_gen(sh: &Shader, ps_key: PsKey, gl: bool) -> Gen<'_> {
     for i in &sh.ins {
         let Some(d) = i.dst else { continue };
         match i.op {
-            op::DEF => g.defs.push((d.reg.num, i.values)),
+            op::DEF => {
+                // Direct3D 9 ps_1_1..ps_1_4 clamp inline `def` constants once at shader build
+                // time; uniform constants are clamped once on upload (Wine:
+                // dlls/wined3d/glsl_shader.c shader_glsl_load_constantsF,
+                // dlls/d3d9/tests/visual.c constant_clamp_ps_test).
+                let vals = if g.ps1() {
+                    i.values
+                        .map(|b| f32::from_bits(b).max(-1.0).min(1.0).to_bits())
+                } else {
+                    i.values
+                };
+                g.defs.push((d.reg.num, vals));
+            }
             op::DEFI => g.defis.push((d.reg.num, i.values)),
             _ => {}
         }

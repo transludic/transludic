@@ -41,6 +41,42 @@ fn normal_matrix_singular_falls_back() {
     assert!((nm[0] - 1.0).abs() < 1e-6 && (nm[2] - 1.0).abs() < 1e-6 && (nm[8] - 1.0).abs() < 1e-6);
 }
 
+/// Z8: Normal matrix and texture matrices are omitted from FFP shaders when unused.
+#[test]
+fn ffp_skips_unused_normal_and_texture_matrices() {
+    let mut k = VsKey {
+        normal: true,
+        tex_sets: 2,
+        tex_dims: [2, 4, 0, 0, 0, 0, 0, 0],
+        ..Default::default()
+    };
+    // Lighting off and no normal-based texgen: normal matrix not needed; texmat_mask == 0.
+    assert!(!k.uses_normal());
+    let gl = super::ffp::vertex(&k);
+    assert!(!gl.contains("u_normalmat"), "{gl}");
+    assert!(!gl.contains("u_texmat"), "{gl}");
+    assert!(gl.contains("d3d_t0 = vec4(a_tex0.xyz, 0.0);"), "{gl}");
+    let (wg, _) = ffp_wgsl::vertex(&k, &Inputs::default());
+    wgsl::tests::validate(&wg);
+    assert!(!wg.contains("mat3x3f("), "{wg}");
+    assert!(wg.contains("o.t0 = vec4f(a_tex0.xyz, 0.0);"), "{wg}");
+
+    // Enable lighting and stage-0 transform only: only u_normalmat and u_texmat0 appear.
+    k.lighting = true;
+    k.texmat_mask = 1 << 0;
+    k.texgen[1] = 1;
+    assert!(k.uses_normal());
+    let gl2 = super::ffp::vertex(&k);
+    assert!(gl2.contains("uniform mat3 u_normalmat;"), "{gl2}");
+    assert!(gl2.contains("uniform mat4 u_texmat0;"), "{gl2}");
+    assert!(!gl2.contains("u_texmat1"), "{gl2}");
+    assert!(gl2.contains("d3d_t0 = u_texmat0 * a_tex0;"), "{gl2}");
+    assert!(gl2.contains("d3d_t1 = a_tex1;"), "{gl2}");
+    let (wg2, _) = ffp_wgsl::vertex(&k, &Inputs::default());
+    wgsl::tests::validate(&wg2);
+    assert!(wg2.contains("o.t1 = a_tex1;"), "{wg2}");
+}
+
 // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (WINED3DTSS_TCI_SPHEREMAP)
 #[test]
 fn ffp_spheremap_uses_left_handed_z() {

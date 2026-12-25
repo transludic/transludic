@@ -8,6 +8,7 @@ fn ffp_vertex_blend_glsl_and_wgsl_generate_weighted_world_view_sums() {
     let mut k = ffp::VsKey {
         vertex_blends: 3,
         normal: true,
+        texgen: [1 << 4, 0, 0, 0, 0, 0, 0, 0],
         ..Default::default()
     };
     let g = ffp::vertex(&k);

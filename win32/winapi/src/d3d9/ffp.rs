@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
-// The vertex lighting and texgen GLSL, after wined3d's fixed-function generator.
+// The vertex lighting, texgen GLSL, and compute_texture_matrix follow wined3d.
 // See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/wined3d/glsl_shader.c:
 //   Copyright 2006 Jason Green
 //   Copyright 2006-2007 Henri Verbeet
 //   Copyright 2007-2009, 2013 Stefan Dösinger for CodeWeavers
 //   Copyright 2009-2011 Henri Verbeet for CodeWeavers
+// Wine 12.0-rc1 dlls/wined3d/utils.c:
+//   Copyright 2002-2004 Jason Edmeades
+//   Copyright 2003-2004 Raphael Junqueira
+//   Copyright 2004 Christian Costa
+//   Copyright 2005 Oliver Stieber
+//   Copyright 2006-2008 Henri Verbeet
+//   Copyright 2007-2008 Stefan Dösinger for CodeWeavers
+//   Copyright 2009-2010 Henri Verbeet for CodeWeavers
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -117,6 +125,10 @@ pub struct VsKey {
     /// Per stage: D3DTSS_TEXCOORDINDEX (generation mode << 16 folded to bits 4-7, set index in
     /// bits 0-3).
     pub texgen: [u8; 8],
+    /// Stages needing a 4x4 texture matrix multiply (bit `i` set when `!rhw` and stage `i` has
+    /// `D3DTSS_TEXTURETRANSFORMFLAGS` count 2..=4 or `D3DTTFF_PROJECTED`). Stages without their
+    /// bit set copy/pad coordinates directly without matrix work.
+    pub texmat_mask: u8,
     /// Vertex fog: 0 none, 1 linear, 2 exp, 3 exp2 (on eye depth), 4 the specular alpha (fog
     /// factor of pretransformed vertices, or FOGVERTEXMODE none), 5 the eye depth itself (for
     /// table fog, which the pixel side computes).
@@ -125,11 +137,23 @@ pub struct VsKey {
     pub fog_coord: u8,
     pub range_fog: bool,
     pub point_size: bool,
+    /// GL backend: draw primitive is `D3DPT_POINTLIST` (gate point-size math and uniforms so
+    /// triangle draws pay zero point-size overhead).
+    pub draws_points: bool,
     /// D3DRS_VERTEXBLEND weight count (0 = disabled/0weights, 1..=3 = 1..=3 weights across
     /// WORLDMATRIX(0..=vertex_blends)).
     pub vertex_blends: u8,
     /// User clip planes enabled (bit per plane 0..6, `D3DRS_CLIPPLANEENABLE`).
     pub clip: u8,
+}
+
+impl VsKey {
+    /// Whether this FFP vertex shader actually reads the transformed eye-space normal.
+    pub fn uses_normal(&self) -> bool {
+        self.normal
+            && !self.rhw
+            && (self.lighting || self.texgen.iter().any(|&t| matches!(t >> 4, 1 | 3 | 4)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -167,7 +191,8 @@ pub struct PsKey {
     pub point_sprite: bool,
 }
 
-// Wine: dlls/wined3d/utils.c compute_texture_matrix
+// provenance: wine-port dlls/wined3d/utils.c get_texture_matrix (LGPL-2.1-or-later)
+// Wine: dlls/wined3d/utils.c get_texture_matrix
 /// Effective 4x4 row-major texture matrix for FFP stage `flags` (`D3DTSS_TEXTURETRANSFORMFLAGS`)
 /// and input attribute component count `attrib_count` (0..=4; 3 for generated coordinates).
 pub fn compute_texture_matrix(raw: &[f32; 16], flags: u32, attrib_count: u8) -> [f32; 16] {
@@ -260,16 +285,32 @@ pub fn vertex(k: &VsKey) -> String {
         s.push_str("uniform vec4 u_clip_planes[6];\n");
     }
     // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (lines 9268-9271) (LGPL-2.1-or-later)
+    s.push_str("uniform mat4 u_wv;\nuniform mat4 u_wv_blend[3];\nuniform mat4 u_proj;\n");
+    if k.uses_normal() && k.vertex_blends == 0 {
+        s.push_str("uniform mat3 u_normalmat;\n");
+    }
+    if !k.rhw && k.texmat_mask != 0 {
+        for i in 0..8u8 {
+            if k.texmat_mask & (1 << i) != 0 {
+                let _ = writeln!(s, "uniform mat4 u_texmat{i};");
+            }
+        }
+    }
     s.push_str(
-        "uniform mat4 u_wv;\nuniform mat4 u_wv_blend[3];\nuniform mat4 u_proj;\nuniform mat3 u_normalmat;\nuniform mat4 u_texmat[8];
-uniform vec4 u_screen;
+        "uniform vec4 u_screen;
 uniform vec4 u_mat_diffuse;\nuniform vec4 u_mat_ambient;\nuniform vec4 u_mat_specular;\nuniform vec4 u_mat_emissive;
 uniform float u_mat_power;\nuniform vec4 u_ambient;
 uniform vec4 u_light_diffuse[8];\nuniform vec4 u_light_specular[8];\nuniform vec4 u_light_ambient[8];
 uniform vec4 u_light_pos[8];\nuniform vec4 u_light_dir[8];
 uniform vec4 u_light_att[8];\nuniform vec4 u_light_spot[8];
-uniform vec4 u_fogparam;\nuniform vec4 u_pointsize;\nuniform vec4 u_pointscale;
-vec3 ffp_normalize(vec3 n) { float l = dot(n, n); return l == 0.0 ? n : n * inversesqrt(l); }
+uniform vec4 u_fogparam;
+",
+    );
+    if k.draws_points {
+        s.push_str("uniform vec4 u_pointsize;\nuniform vec4 u_pointscale;\n");
+    }
+    s.push_str(
+        "vec3 ffp_normalize(vec3 n) { float l = dot(n, n); return l == 0.0 ? n : n * inversesqrt(l); }
 void main() {
 ",
     );
@@ -337,7 +378,7 @@ void main() {
         s.push_str("    float d3d_ez = ec_pos.z;\n    ec_pos /= ec_pos.w;\n");
     }
     s.push_str("    vec3 normal = vec3(0.0);\n");
-    if k.normal && !k.rhw {
+    if k.uses_normal() {
         if k.vertex_blends > 0 {
             let n = k.vertex_blends.min(3) as usize;
             s.push_str("    normal = bw[0] * (mat3(u_wv) * a_normal);\n");
@@ -477,32 +518,55 @@ void main() {
         let tg = k.texgen[i];
         // provenance-end
         let set = (tg & 15) as usize;
+        let has_mat = !k.rhw && (k.texmat_mask & (1 << i) != 0);
+        let dim = k.tex_dims.get(set).copied().unwrap_or(0);
         let coord = match tg >> 4 {
-            1 => "vec4(normal, 1.0)".to_string(),
-            2 => "ec_pos".to_string(),
-            3 => "vec4(reflect(ffp_normalize(ec_pos.xyz), normal), 1.0)".to_string(),
-            4 => {
-                let expr = if k.rhw {
-                    "sm".to_string()
+            1 => {
+                if has_mat || k.rhw {
+                    "vec4(normal, 1.0)".to_string()
                 } else {
-                    format!("u_texmat[{i}] * sm")
-                };
+                    "vec4(normal, 0.0)".to_string()
+                }
+            }
+            2 => {
+                if has_mat || k.rhw {
+                    "ec_pos".to_string()
+                } else {
+                    "vec4(ec_pos.xyz, 0.0)".to_string()
+                }
+            }
+            3 => {
+                let w = if has_mat || k.rhw { "1.0" } else { "0.0" };
+                format!("vec4(reflect(ffp_normalize(ec_pos.xyz), normal), {w})")
+            }
+            4 => {
                 // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
                 // (WINED3DTSS_TCI_SPHEREMAP uses r.z - 1.0 in D3D's left-handed eye space).
+                let expr = if has_mat {
+                    format!("u_texmat{i} * vec4(r.xy / m + 0.5, 0.0, 1.0)")
+                } else if k.rhw {
+                    "vec4(r.xy / m + 0.5, 0.0, 1.0)".to_string()
+                } else {
+                    "vec4(r.xy / m + 0.5, 0.0, 0.0)".to_string()
+                };
                 let _ = writeln!(
                     s,
-                    "    {{ vec3 r = reflect(ffp_normalize(ec_pos.xyz), normal); float m = 2.0 * length(vec3(r.xy, r.z - 1.0)); vec4 sm = vec4(r.xy / m + 0.5, 0.0, 1.0); d3d_t{i} = {expr}; }}"
+                    "    {{ vec3 r = reflect(ffp_normalize(ec_pos.xyz), normal); float m = 2.0 * length(vec3(r.xy, r.z - 1.0)); d3d_t{i} = {expr}; }}"
                 );
                 continue;
             }
-            _ if set < k.tex_sets as usize && k.tex_dims.get(set).copied().unwrap_or(0) > 0 => {
-                format!("a_tex{set}")
+            _ if set < k.tex_sets as usize && dim > 0 => {
+                if has_mat || k.rhw || dim >= 4 {
+                    format!("a_tex{set}")
+                } else {
+                    format!("vec4(a_tex{set}.xyz, 0.0)")
+                }
             }
             _ if k.rhw => "vec4(0.0, 0.0, 0.0, 1.0)".to_string(),
             _ => "vec4(0.0)".to_string(),
         };
-        if !k.rhw {
-            let _ = writeln!(s, "    d3d_t{i} = u_texmat[{i}] * {coord};");
+        if has_mat {
+            let _ = writeln!(s, "    d3d_t{i} = u_texmat{i} * {coord};");
         } else {
             let _ = writeln!(s, "    d3d_t{i} = {coord};");
         }
@@ -545,26 +609,27 @@ void main() {
     }
     // provenance-end
     // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (point size
-    // attenuation and [POINTSIZE_MIN, POINTSIZE_MAX] clamp).
-    let ps_in = if k.point_size {
-        "a_psize"
-    } else {
-        "u_pointsize.x"
-    };
-    if k.rhw {
-        let _ = writeln!(
-            s,
-            "    gl_PointSize = min(max({ps_in}, u_pointsize.y), u_pointsize.z);"
-        );
-    } else {
-        let _ = writeln!(
-            s,
-            "    {{ float d3d_pa = u_pointscale.x + u_pointscale.y * length(ec_pos.xyz) + u_pointscale.z * dot(ec_pos.xyz, ec_pos.xyz); float d3d_ps = d3d_pa > 0.0 ? ({ps_in}) / sqrt(d3d_pa) : ({ps_in}); gl_PointSize = min(max(d3d_ps, u_pointsize.y), u_pointsize.z); }}"
-        );
+    // attenuation and [POINTSIZE_MIN, POINTSIZE_MAX] clamp, only for D3DPT_POINTLIST).
+    if k.draws_points {
+        let ps_in = if k.point_size {
+            "a_psize"
+        } else {
+            "u_pointsize.x"
+        };
+        if k.rhw {
+            let _ = writeln!(
+                s,
+                "    gl_PointSize = min(max({ps_in}, u_pointsize.y), u_pointsize.z);"
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "    {{ float d3d_pa = u_pointscale.x + u_pointscale.y * length(ec_pos.xyz) + u_pointscale.z * dot(ec_pos.xyz, ec_pos.xyz); float d3d_ps = d3d_pa > 0.0 ? ({ps_in}) / sqrt(d3d_pa) : ({ps_in}); gl_PointSize = min(max(d3d_ps, u_pointsize.y), u_pointsize.z); }}"
+            );
+        }
+        s.push_str("    if (gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n");
     }
-    s.push_str(
-        "    if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n}\n",
-    );
+    s.push_str("}\n");
     s
 }
 

@@ -126,10 +126,17 @@ fn ffp_1d_and_rhw_texcoord_does_not_inject_y_one() {
         "WGSL FFP RHW 1D texcoord must pass through unchanged:\n{w}"
     );
 
-    // Non-RHW always multiplies by u_texmat[0]; compute_texture_matrix handles COUNT1 vs COUNT2.
+    // Non-RHW without texture transform zeros W directly without matrix work; with transform
+    // enabled (`texmat_mask`), multiplies by u_texmat0 / compute_texture_matrix.
     k.rhw = false;
     let g2 = ffp::vertex(&k);
-    assert!(g2.contains("d3d_t0 = u_texmat[0] * a_tex0;"), "{g2}");
+    assert!(g2.contains("d3d_t0 = vec4(a_tex0.xyz, 0.0);"), "{g2}");
     let (w2, _) = ffp_wgsl::vertex(&k, &inp);
-    assert!(w2.contains(") * a_tex0;"), "{w2}");
+    assert!(w2.contains("o.t0 = vec4f(a_tex0.xyz, 0.0);"), "{w2}");
+
+    k.texmat_mask = 1;
+    let g3 = ffp::vertex(&k);
+    assert!(g3.contains("d3d_t0 = u_texmat0 * a_tex0;"), "{g3}");
+    let (w3, _) = ffp_wgsl::vertex(&k, &inp);
+    assert!(w3.contains(") * a_tex0;"), "{w3}");
 }
