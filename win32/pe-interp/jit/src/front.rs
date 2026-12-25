@@ -325,6 +325,7 @@ impl Formed {
         let mut has_pred = vec![false; n];
         let mut min_pc = u32::MAX;
         let mut max_end = 0u32;
+        let mut has_untabled_jmp_reg = false;
         for (bi, b) in self.blocks.iter().enumerate() {
             if b.frame == 0 && b.to > b.from {
                 min_pc = min_pc.min(b.pc);
@@ -374,6 +375,8 @@ impl Formed {
                         for &t in ts {
                             mark(t, &mut has_pred);
                         }
+                    } else if l.op0_kind() == OpKind::Register {
+                        has_untabled_jmp_reg = true;
                     }
                 }
                 _ => {}
@@ -384,6 +387,7 @@ impl Formed {
         let mut mark_indexed = |addr: u32| {
             min_indexed = Some(min_indexed.map_or(addr, |m| m.min(addr)));
         };
+        let mut label_for_arith_or_reg = false;
         if min_pc < max_end {
             for i in &self.instrs {
                 for op in 0..i.op_count() {
@@ -393,6 +397,11 @@ impl Formed {
                             taken_pcs.insert(imm);
                             if matches!(i.mnemonic(), Mnemonic::Add) {
                                 mark_indexed(imm);
+                                label_for_arith_or_reg = true;
+                            } else if matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Sub)
+                                && i.op0_kind() == OpKind::Register
+                            {
+                                label_for_arith_or_reg = true;
                             }
                         }
                     }
@@ -403,20 +412,27 @@ impl Formed {
                     let disp = i.memory_displacement32();
                     if disp >= min_pc && disp < max_end {
                         taken_pcs.insert(disp);
-                        if i.memory_base() != Register::None || i.memory_index() != Register::None {
+                        let indexed =
+                            i.memory_base() != Register::None || i.memory_index() != Register::None;
+                        if indexed {
                             mark_indexed(disp);
+                            label_for_arith_or_reg = true;
+                        } else if i.mnemonic() == Mnemonic::Lea {
+                            label_for_arith_or_reg = true;
                         }
                     }
                 }
             }
         }
+        let all_blocks_taken = has_untabled_jmp_reg && label_for_arith_or_reg;
         let mut taken = vec![false; n];
         let mut any_taken = false;
         for (bi, b) in self.blocks.iter().enumerate() {
             if b.frame == 0
                 && b.end != End::RepLoop
                 && !self.inner.contains(&b.pc)
-                && ((bi > 0 && !has_pred[bi])
+                && (all_blocks_taken
+                    || (bi > 0 && !has_pred[bi])
                     || taken_pcs.contains(&b.pc)
                     || min_indexed.is_some_and(|m| b.pc >= m))
             {
