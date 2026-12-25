@@ -56,7 +56,7 @@ impl Lx<'_> {
             .blocks
             .iter()
             .flat_map(|b| &b.ops)
-            .any(|op| matches!(op, Op::Count(_)));
+            .any(|op| matches!(op, Op::Count(_) | Op::Cov { .. }));
         (chunk != self.r.pc
             && to.split
             && to.entries.iter().any(|&(p, _)| p == pc)

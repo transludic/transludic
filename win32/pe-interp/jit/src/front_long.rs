@@ -52,6 +52,8 @@ pub struct Env<'a> {
     pub spins: &'a HashMap<u32, bool>,
     /// The loop heads that start with a loop barrier (`Op::Barrier`).
     pub barriers: &'a HashSet<u32>,
+    /// Optional coverage marks (`TC_COVERAGE=1` / `TC_COVERAGE=counts`): block pc -> (index, tick).
+    pub coverage: Option<&'a HashMap<u32, (u32, u32)>>,
 }
 
 /// Every mnemonic the front end lowers. One not listed refuses its function ("no test").
@@ -1231,6 +1233,9 @@ fn lower_or(
             depth: depths.get(&pc).copied().unwrap_or(0),
             ..B::default()
         };
+        if let Some(&(idx, tick)) = env.coverage.and_then(|m| m.get(&pc)) {
+            b.op(Op::Cov { idx, tick });
+        }
         if env.barriers.contains(&pc) {
             b.op(Op::Barrier);
         }

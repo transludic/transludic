@@ -80,11 +80,35 @@ pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n
 /// A whole module: HEADER, the regions, FOOTER.
 pub fn module(regions: &[&Region]) -> String {
     let mut s = String::from(HEADER);
+    cov_decls(&mut s, regions, None);
     for r in regions {
         emit(&mut s, r);
     }
     s += FOOTER;
     s
+}
+
+/// Emit coverage global / tick declarations only when at least one region contains `Op::Cov`.
+fn cov_decls(s: &mut String, regions: &[&Region], cov_sym: Option<&str>) {
+    let mut has_cov = false;
+    let mut has_tick = false;
+    for r in regions {
+        for op in r.blocks.iter().flat_map(|b| &b.ops) {
+            if let Op::Cov { tick, .. } = op {
+                has_cov = true;
+                if *tick > 0 {
+                    has_tick = true;
+                }
+            }
+        }
+    }
+    if has_cov {
+        let sym = cov_sym.unwrap_or("tcir_cov");
+        let _ = writeln!(s, "@{sym} = external global [0 x i8]");
+        if has_tick {
+            *s += "declare void @tcir_cov_tick(i64)\n";
+        }
+    }
 }
 
 /// FYL2X and FYL2XP1 have a separate Pop in the IR.
@@ -120,6 +144,7 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::Barrier
         | Op::Fence
         | Op::Count(_)
+        | Op::Cov { .. }
         | Op::DosDue
         | Op::Rdtsc => {}
         Op::StoreState(_, v)
@@ -366,6 +391,8 @@ struct Links<'a> {
     /// A chunk of a split function enters its siblings by tail calls (llvm_chunk.rs): only in
     /// the text for a target that has them.
     chunk_tail: bool,
+    /// Module coverage byte array symbol name (`tcir_cov_<hash>`) when `TC_COVERAGE` is active.
+    cov_sym: Option<&'a str>,
 }
 
 /// A word of the runtime that compiled code reads and another thread may write. Nothing else is
@@ -427,6 +454,8 @@ struct Lx<'a> {
     /// Flat-DOS Mode X (`--vga-planar`, issue #2852): guard guest memory accesses overlapping
     /// `0xA0000..0xB0000`. Always false for Win32 and non-planar DOS modules.
     vga_planar: bool,
+    /// Module coverage array symbol name (`tcir_cov_<hash>` or default `tcir_cov`).
+    cov_sym: &'a str,
     depths: Option<&'a HashMap<u32, usize>>,
     depth: Option<usize>,
     bad_depth: bool,
@@ -2729,6 +2758,20 @@ impl Lx<'_> {
                             let _ = writeln!(
                                 self.body,
                                 "  {me}c{j} = atomicrmw add ptr getelementptr inbounds ([5 x i64], ptr @tcir_count, i64 0, i64 {j}), i64 {k} monotonic"
+                            );
+                        }
+                    }
+                    Op::Cov { idx, tick } => {
+                        let sym = self.cov_sym;
+                        if *tick == 0 {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}p = getelementptr i8, ptr @{sym}, i64 {idx}\n  store i8 1, ptr {me}p, align 1"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}p = getelementptr i8, ptr @{sym}, i64 {idx}\n  {me}v = load i8, ptr {me}p, align 1\n  {me}i = add i8 {me}v, 1\n  {me}s = icmp eq i8 {me}v, -1\n  {me}n = select i1 {me}s, i8 -1, i8 {me}i\n  store i8 {me}n, ptr {me}p, align 1\n  call void @tcir_cov_tick(i64 {tick})"
                             );
                         }
                     }
@@ -5263,7 +5306,7 @@ fn module_tc_linked_opt(
         .blocks
         .iter()
         .flat_map(|b| &b.ops)
-        .any(|op| matches!(op, Op::Count(_)));
+        .any(|op| matches!(op, Op::Count(_) | Op::Cov { .. }));
     // These are private copies in this module only. Keep the public
     // entry and all calls through the dispatch cache on the full ABI.
     let mut carry_returns = Vec::new();
@@ -5308,6 +5351,7 @@ fn module_tc_linked_opt(
             tso::TsoMode::Off
         },
         vga_planar: plan.vga_planar,
+        cov_sym: plan.cov_sym.as_deref(),
         writes_direction: plan.direction.contains(&r.pc) || (r.dos && r.writes_df),
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
@@ -5577,6 +5621,7 @@ pub fn module_tc_body(
         wasm: plan.wasm,
         tso: plan.tso,
         vga_planar: plan.vga_planar,
+        cov_sym: plan.cov_sym.as_deref(),
         ..Links::default()
     };
     emit_linked(r, resolve, plan, row.arch == "x86_64", &[r], links)
@@ -5591,6 +5636,7 @@ fn module_tc_inner(
 ) -> String {
     let sites = links.sites;
     let mut s = String::from(HEADER);
+    cov_decls(&mut s, regions, links.cov_sym);
     let mut decls = Vec::new();
     if regions.iter().any(|r| vec_mask(r) & 0xff != 0) {
         s += "@tcir_xmm_off = external global i64\n";
@@ -5628,6 +5674,7 @@ fn module_tc_inner(
                 tso_mode: links.tso_mode,
                 vga_planar: links.vga_planar,
                 returns_flags: links.returns_flags,
+                cov_sym: links.cov_sym,
                 ..Links::default()
             },
         );
@@ -6369,7 +6416,7 @@ fn direct_entry<'a>(
                 .blocks
                 .iter()
                 .flat_map(|b| &b.ops)
-                .any(|op| matches!(op, Op::Count(_)))
+                .any(|op| matches!(op, Op::Count(_) | Op::Cov { .. }))
     })
 }
 
@@ -6853,7 +6900,13 @@ fn emit_with<'a>(
     let vga_planar = links.vga_planar && r.dos;
     // A recursive call folded into a loop enters the function without flags: never one that
     // reads its caller's.
+    let has_cov = r
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .any(|op| matches!(op, Op::Cov { .. }));
     let folds = !vga_planar
+        && !has_cov
         && !r.split
         && !bodies_form
         && !links.addresses.is_folded()
@@ -6960,7 +7013,9 @@ fn emit_with<'a>(
         _ => None,
     };
     let exchange = match mode {
-        EntryMode::Primary(entry) if vmask == 0 && self_loop.is_none() && !vga_planar => {
+        EntryMode::Primary(entry)
+            if vmask == 0 && self_loop.is_none() && !vga_planar && !has_cov =>
+        {
             reduce::Exchange::find(r, entry)
         }
         _ => None,
@@ -7031,6 +7086,7 @@ fn emit_with<'a>(
     let preserve_blocks: Vec<bool> = (0..r.blocks.len())
         .map(|bi| {
             !vga_planar
+                && !has_cov
                 && tc.is_some()
                 && (reduce::fill(&r.blocks[bi], bi as B).is_some()
                     || reduce::descending(&r.blocks[bi], bi as B).is_some())
@@ -7178,13 +7234,13 @@ fn emit_with<'a>(
             && ops
                 .iter()
                 .any(|op| matches!(op, Op::Packed { wide: true, op, .. } if !op.is_mask()))
-            && !ops
-                .iter()
-                .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
+            && !ops.iter().any(|op| {
+                op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_) | Op::Cov { .. })
+            });
         // A periodic handoff looks costly to LLVM, even in an otherwise
         // register-only loop. Pair iterations to expose short recurrences.
         // Each original handoff test still runs at its original position.
-        let unroll_spin = tc.is_some() && reduce::register_spin(ops);
+        let unroll_spin = tc.is_some() && !has_cov && reduce::register_spin(ops);
         // Extra return blocks have a synthetic predecessor. Commit
         // every register there and let LLVM remove redundant stores.
         let write = writes
@@ -7214,6 +7270,7 @@ fn emit_with<'a>(
         let mut lx = Lx {
             wasm: links.wasm,
             vga_planar,
+            cov_sym: links.cov_sym.unwrap_or("tcir_cov"),
             depths,
             depth: depth_at(r.blocks[bi].pc),
             bad_depth: false,
@@ -7529,7 +7586,7 @@ fn emit_with<'a>(
         let _ = writeln!(out, "b{bi}:");
         let is_polled = polled.contains(&bi);
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
-        let wide = (!is_polled && !vga_planar)
+        let wide = (!is_polled && !vga_planar && !has_cov)
             .then(|| tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc)))
             .flatten();
         let mut truncs = Vec::new();

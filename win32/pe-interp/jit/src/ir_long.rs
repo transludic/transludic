@@ -322,6 +322,13 @@ pub enum Op {
     /// spin check (ir.rs `Op::Barrier`; `runtime::loop_barrier()`): a compiler barrier, then a
     /// safepoint while a thread is asked to stop. It reads and writes no guest state.
     Barrier,
+    /// tc coverage (`TC_COVERAGE=1` / `TC_COVERAGE=counts`): marks guest block `idx` in the
+    /// module's coverage array (set 1 when `tick == 0`; saturating increment + `tcir_cov_tick`
+    /// when `tick > 0`). Reads and writes no guest state.
+    Cov {
+        idx: u32,
+        tick: u32,
+    },
     /// A runtime function. `sync`: it reads or writes the registers and flags in the Context,
     /// so the locals are written back before it and read again after. `st` is passed first
     /// when `st` is set.
@@ -445,7 +452,8 @@ impl Op {
             | Op::Store(..)
             | Op::Guard(..)
             | Op::Spin(_)
-            | Op::Barrier => {
+            | Op::Barrier
+            | Op::Cov { .. } => {
                 return None;
             }
         })
@@ -563,7 +571,7 @@ pub fn verify(f: &Func) -> Result<(), String> {
                         }
                 }),
                 Op::Guard(c, _) => is(*c, Ty::I1),
-                Op::Spin(_) | Op::Barrier => true,
+                Op::Spin(_) | Op::Barrier | Op::Cov { .. } => true,
                 Op::Call { args, ret, .. } => {
                     let plain = |t: Ty| t != Ty::I1 && t != Ty::I128 && t.lanes() == 1;
                     args.iter().all(|a| get(*a).is_some_and(plain)) && ret.is_none_or(plain)

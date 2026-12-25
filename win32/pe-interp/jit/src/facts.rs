@@ -1599,6 +1599,7 @@ pub fn inputs(op: &Op, mut f: impl FnMut(V, bool)) {
         | Op::LoadState(_)
         | Op::Fence
         | Op::Count(_)
+        | Op::Cov { .. }
         | Op::Spin(_)
         | Op::Barrier
         | Op::Rdtsc
@@ -2513,6 +2514,7 @@ impl Walk<'_> {
                 | Op::F32ToI32Near(_)
                 | Op::Fence
                 | Op::Count(_)
+                | Op::Cov { .. }
                 | Op::PortIn(_)
                 | Op::DosDue
                 | Op::SegBase(_)

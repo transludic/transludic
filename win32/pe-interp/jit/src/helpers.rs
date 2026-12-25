@@ -91,6 +91,8 @@ pub const ROWS: &[Row] = &[
     guest("tcir_call_skipped"),
     pure("tcir_cmpxchg"),
     pure("tcir_cmpxchg8b"),
+    // Coverage instruction-budget tick (TC_COVERAGE=counts); reads no guest CPU state.
+    pure("tcir_cov_tick"),
     guest("tcir_dispatch"),
     // The handler of a divide error is the guest's.
     guest("tcir_divide_error"),

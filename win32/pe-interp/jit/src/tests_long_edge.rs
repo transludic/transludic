@@ -587,6 +587,7 @@ fn cross_call_flags_work_with_enter_with_flags() {
             siblings: &HashSet::new(),
             spins: &HashMap::new(),
             barriers: &HashSet::new(),
+            coverage: None,
         };
         let f_caller = crate::front_long::lower(b.start, &caller_blocks, &env).unwrap();
         let f_callee = crate::front_long::lower(callee_pc, &callee_blocks, &env).unwrap();
@@ -834,6 +835,7 @@ fn lower_with_builtins(b: &Built) -> Func {
         siblings: &HashSet::new(),
         spins: &HashMap::new(),
         barriers: &HashSet::new(),
+        coverage: None,
     };
     lower_env(b, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", b.name))
 }
@@ -1077,6 +1079,7 @@ fn a_split_function_runs_as_the_whole_one() {
             siblings: &theirs,
             spins: &HashMap::new(),
             barriers: &HashSet::new(),
+            coverage: None,
         };
         lower_env(me, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", me.name))
     };
@@ -1150,6 +1153,7 @@ fn lower_with_spins(b: &Built, every: bool) -> Func {
         siblings: &HashSet::new(),
         spins: &spins,
         barriers: &HashSet::new(),
+        coverage: None,
     };
     lower_env(b, &env).unwrap_or_else(|r| panic!("{}: refused: {r:?}", b.name))
 }
@@ -1215,6 +1219,7 @@ fn a_barrier_calls_the_safepoint_each_time_round() {
         siblings: &HashSet::new(),
         spins: &HashMap::new(),
         barriers: &HashSet::from([head]),
+        coverage: None,
     };
     let func = lower_env(b, &env).unwrap();
     let (mut xl, _lib) = load(

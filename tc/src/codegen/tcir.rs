@@ -132,14 +132,14 @@ pub(super) fn read_list(path: &str) -> HashSet<u32> {
 }
 
 /// What keeps a module in Rust mode whatever TC_IR picks: 64-bit code, the Rust-only
-/// instrumentation (coverage, call profiles, --trace), and TC_FOLD_LOW on flat DOS
-/// (32-bit Windows supports TC_FOLD_LOW in IR mode via `llvm::Addresses::Folded`, #2855).
+/// instrumentation (call profiles, --trace), and TC_FOLD_LOW on flat DOS
+/// (32-bit Windows supports TC_FOLD_LOW in IR mode via `llvm::Addresses::Folded`, #2855;
+/// coverage works in IR mode directly via `ir::Op::Cov`, #2854).
 /// Not a plain flat DOS module (issue 2852): its functions are lowered as front_dos.rs has
 /// them, each refused for itself (`try_ir`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct IrBlockers {
     pub long: bool,
-    pub coverage: bool,
     pub call_profile: bool,
     pub trace: bool,
     pub fold_low: bool,
@@ -147,14 +147,13 @@ pub(super) struct IrBlockers {
 
 /// Whether a module may lower functions to IR.
 pub(super) fn ir_allowed(b: IrBlockers) -> bool {
-    !(b.long || b.coverage || b.call_profile || b.trace || b.fold_low)
+    !(b.long || b.call_profile || b.trace || b.fold_low)
 }
 
 /// What to say where TC_IR is on and the module stays in Rust mode all the same (32-bit code; a
 /// 64-bit module's is an error, tcir_long.rs).
 pub(super) fn kept_out(b: IrBlockers) -> Option<String> {
     let why = [
-        ("coverage", b.coverage),
         ("a call profile", b.call_profile),
         ("--trace", b.trace),
         ("TC_FOLD_LOW", b.fold_low),
@@ -928,6 +927,23 @@ pub(super) fn guard_addrs(r: &ir::Region) -> std::collections::BTreeSet<u32> {
     .collect()
 }
 
+/// Instruction addresses in `r` whose exits correspond to Rust mode's `translation_gap`
+/// (`EXIT_TRAP`, `EXIT_GUARD`, `EXIT_GAP`), for `coverage.map` `gap` tags.
+pub(super) fn region_gap_addrs(r: &ir::Region) -> Vec<u32> {
+    r.blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter_map(|op| match op {
+            ir::Op::Br(ir::Target::Out(e)) | ir::Op::BrIf(_, ir::Target::Out(e))
+                if matches!(e.kind, ir::EXIT_TRAP | ir::EXIT_GUARD | ir::EXIT_GAP) =>
+            {
+                Some(e.at)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The first exit of `r` that would have the interpreter run this function's own code where
 /// Rust mode runs it compiled (none, if the IR is at parity): an EXIT_NEXT or EXIT_JUMP to an
 /// instruction inside one of its blocks (`code`: the function's blocks), where dispatch finds
@@ -1241,6 +1257,10 @@ impl CodeGen<'_> {
             .with_checks(checks.clone())
             .with_versions(versions)
             .with_count(super::func::count_on());
+        let formed = match &self.coverage {
+            Some(cov) => formed.with_coverage(cov.ir_map(&f.blocks)),
+            None => formed,
+        };
         let formed = match &self.ir_call_flags {
             Some((entry, ret)) => {
                 let owner = part.split.get(&f.entry).copied().unwrap_or(f.entry);
@@ -1479,6 +1499,10 @@ impl CodeGen<'_> {
             llvm::Indirect::new(&ir.regions, &self.mem.bytes, available)
         };
         plan.vga_planar = vga_planar;
+        if self.coverage.is_some() {
+            let (_, _, _, hash) = self.coverage_meta(part);
+            plan.cov_sym = Some(super::coverage::symbol(hash));
+        }
         let folded = !dos && self.fold_low;
         plan.addresses = if folded {
             llvm::Addresses::Folded
@@ -2179,9 +2203,8 @@ mod tests {
         use super::{IrBlockers, ir_allowed};
         assert!(ir_allowed(IrBlockers::default()));
         assert_eq!(super::kept_out(IrBlockers::default()), None);
-        let each: [fn(&mut IrBlockers); 5] = [
+        let each: [fn(&mut IrBlockers); 4] = [
             |b| b.long = true,
-            |b| b.coverage = true,
             |b| b.call_profile = true,
             |b| b.trace = true,
             |b| b.fold_low = true,

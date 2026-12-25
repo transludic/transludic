@@ -273,6 +273,7 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
         ("tcir_locked", e!(ucu t::tcir_locked, _, _, _, _, _)),
         ("tcir_cmpxchg", e!(ucu t::tcir_cmpxchg, _, _, _, _, _)),
         ("tcir_cmpxchg8b", e!(ucu t::tcir_cmpxchg8b, _, _, _, _)),
+        ("tcir_cov_tick", e!(c runtime::tcir_cov_tick, _)),
         ("tcir_port_in", e!(c t::tcir_port_in, _)),
         ("tcir_bcd", e!(c runtime::tcir_bcd, _, _, _, _)),
         ("tcir_dos", e!(ucu runtime::tcir_dos::tcir_dos, _, _, _, _)),

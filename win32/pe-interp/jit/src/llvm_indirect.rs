@@ -81,6 +81,8 @@ pub struct Indirect<'a> {
     /// The row of the x86-64 modules (llvm_body.rs's form; tc always sets it, and writes the
     /// wasm32 modules in that form too). None: the portable form, the registers in the state.
     pub registers: Option<&'static crate::calls::Row>,
+    /// Module coverage byte array symbol name (`tcir_cov_<hash>`) when `TC_COVERAGE` is active.
+    pub cov_sym: Option<String>,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {
@@ -364,7 +366,7 @@ impl<'a> Indirect<'a> {
                 || r.blocks
                     .iter()
                     .flat_map(|b| &b.ops)
-                    .any(|o| matches!(o, Op::Count(_)))
+                    .any(|o| matches!(o, Op::Count(_) | Op::Cov { .. }))
             {
                 continue;
             }

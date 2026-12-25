@@ -175,7 +175,6 @@ pub(super) fn selection<'a>(cg: &CodeGen<'a>) -> Result<Option<Long<'a>>> {
         return Ok(None);
     };
     let rust_only = [
-        ("coverage", super::coverage::on()),
         ("a call profile", func::call_profile_on()),
         ("--trace", cg.trace),
         ("TC_FOLD_LOW", cg.fold_low),
@@ -292,12 +291,14 @@ impl CodeGen<'_> {
             .collect();
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             iced.iter().map(|(b, v)| (*b, &v[..])).collect();
+        let cov_map = self.coverage.as_ref().map(|c| c.ir_map(&f.blocks));
         let env = Env {
             direct: &direct,
             hinted: &hinted,
             siblings: &siblings,
             spins: &spins,
             barriers: &barriers,
+            coverage: cov_map.as_ref(),
         };
         let r = front_long::lower_or_all(f.entry, &refs, &env);
         if let Err(all) = &r {
@@ -360,6 +361,9 @@ impl CodeGen<'_> {
                 .map_or(Mnemonic::INVALID, |i| i.iced.mnemonic());
             long.gaps.push((f.entry, g, m));
         }
+        if let Some(cov) = &mut self.coverage {
+            cov.mark_gaps(&f.blocks, blocks, r.gaps.iter().copied());
+        }
         long.lowered
             .push((f.entry, r.blocks.len(), instrs().count()));
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
@@ -416,14 +420,18 @@ impl CodeGen<'_> {
         // caches each object under a hash of its module.
         let mut names = HashSet::new();
         let mut called = BTreeSet::new();
+        let cov_sym = self
+            .coverage
+            .as_ref()
+            .map(|_| super::coverage::symbol(self.coverage_meta(part).3));
         for f in &long.funcs {
             // For any target, and where it differs the x86-64 one (tcir_build.rs
             // module_sources picks), as tcir.rs writes them.
             let _at = tcir::At("writing", f.entry);
             let one = std::slice::from_ref(f);
-            let (ll, owners) = llvm_long::module(one, false);
+            let (ll, owners) = llvm_long::module_with_cov(one, false, cov_sym.as_deref());
             called.extend(owners);
-            let (native, _) = llvm_long::module(one, true);
+            let (native, _) = llvm_long::module_with_cov(one, true, cov_sym.as_deref());
             let name = format!("t_{:x}.ll", f.entry);
             if native != ll {
                 let name = format!("{name}-x86_64");

@@ -483,7 +483,7 @@ pub(super) fn select<'a>(
     for (i, b) in caller.blocks.iter().enumerate() {
         for op in &b.ops {
             match op {
-                Op::Count(_) => return Vec::new(),
+                Op::Count(_) | Op::Cov { .. } => return Vec::new(),
                 Op::Call(c) => {
                     calls += 1;
                     if let Op::Const(pc) = b.ops[c.exit.pc as usize] {

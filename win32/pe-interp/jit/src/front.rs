@@ -173,6 +173,10 @@ pub struct Formed {
     /// tc: TC_IR_COUNT, the counted build: each straight run of code adds its guest
     /// instructions to the runtime's executed-instruction counters (`ir::Op::Count`).
     count: bool,
+    /// tc: TC_COVERAGE=1 / TC_COVERAGE=counts: guest block entry pc -> (coverage byte index,
+    /// tick). `tick == 0` stores 1 (`TC_COVERAGE=1`); `tick > 0` saturating-increments the byte
+    /// up to 255 and charges `tick` guest instructions to `tcir_cov_tick` (`TC_COVERAGE=counts`).
+    coverage: HashMap<u32, (u32, u32)>,
     /// tc: the instructions whose operands the program may patch, by address (Rust mode's
     /// smc_offsets: a writable section's, and detect_smc's): their displacement and first
     /// immediate are read from the code bytes at run time, as Rust mode reads them (get_op,
@@ -688,6 +692,13 @@ impl Formed {
         self
     }
 
+    /// tc: mark each listed guest block at its entry (`ir::Op::Cov`), storing 1 (`tick == 0`) or
+    /// saturating-incrementing and charging `tick` instructions to `tcir_cov_tick` (`tick > 0`).
+    pub fn with_coverage(mut self, coverage: HashMap<u32, (u32, u32)>) -> Self {
+        self.coverage = coverage;
+        self
+    }
+
     /// The loop heads that get a spin check (tc's func::spin_heads), true for every time round.
     pub fn with_spins(mut self, spins: HashMap<u32, bool>) -> Self {
         self.spins = spins;
@@ -865,6 +876,7 @@ pub fn form(
         siblings: None,
         chunk_jumps: None,
         count: false,
+        coverage: HashMap::new(),
         patched: HashMap::new(),
         checks: HashMap::new(),
         versions: HashMap::new(),
@@ -1378,6 +1390,9 @@ struct Fe<'a> {
     /// True when the immediately preceding instruction in the block was `ffree st(0)`,
     /// making a following `fincstp` part of that single pop rather than an extra TOP increment.
     prev_ffree_st0: bool,
+    /// When `End::Rep` is split into an inner block so `Op::Cov` runs once on block entry rather
+    /// than on every string element, this is the inner block's index for the per-element back-edge.
+    rep_self: Option<usize>,
 }
 
 impl<'a> Fe<'a> {
@@ -1416,6 +1431,7 @@ impl<'a> Fe<'a> {
             frame: f.blocks[bi].frame,
             n: 0,
             prev_ffree_st0: false,
+            rep_self: None,
         }
     }
 
@@ -2402,7 +2418,10 @@ impl<'a> Fe<'a> {
                     };
                     let more = self.bin(Bin::Ne, c, zero);
                     let go = self.bin(Bin::And, on, more);
-                    let again = self.target(pc, frame, EXIT_JUMP, pc, n);
+                    let again = match self.rep_self {
+                        Some(to) => self.within(to, self.live[self.bi], n),
+                        None => self.target(pc, frame, EXIT_JUMP, pc, n),
+                    };
                     self.emit(Op::BrIf(go, again));
                     self.set_pending(p);
                     let done = self.target(next, frame, EXIT_NEXT, pc, n);
@@ -2420,7 +2439,10 @@ impl<'a> Fe<'a> {
                         let done = self.target(next, frame, EXIT_NEXT, pc, n);
                         self.emit(Op::BrIf(stop, done));
                     }
-                    let again = self.target(pc, frame, EXIT_JUMP, pc, n);
+                    let again = match self.rep_self {
+                        Some(to) => self.within(to, self.live[self.bi], n),
+                        None => self.target(pc, frame, EXIT_JUMP, pc, n),
+                    };
                     self.emit(Op::Br(again));
                 }
             }
@@ -7128,6 +7150,15 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     let mut inner: Vec<Block> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         let mut fe = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
+        let cov = if b.end != End::RepLoop && !f.inner.contains(&b.pc) {
+            f.coverage.get(&b.pc).copied()
+        } else {
+            None
+        };
+        // TC_COVERAGE: mark the guest block at its entry, before any barrier or spin check.
+        if let Some((idx, tick)) = cov {
+            fe.emit(Op::Cov { idx, tick });
+        }
         // A loop barrier is the head block's first op, as Rust mode's `runtime::loop_barrier()`
         // comes before its spin check and its code. `fe.mem` is empty here (a block's own).
         if f.barriers.contains(&b.pc) {
@@ -7150,6 +7181,26 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         let mut run: Run = None;
         // The IR block being filled: `inner`'s, or the guest block's own.
         let mut slot: Option<usize> = None;
+        // When a guest block begins with `End::Rep` (`rep scas`/`rep cmps`/`rep lods`), split
+        // the element loop into an inner block so the per-element back-edge does not re-execute
+        // `Op::Cov` on every character/element.
+        if b.end == End::Rep && cov.is_some() {
+            let inner_idx = inner.len();
+            let rep_bi = f.blocks.len() + inner_idx;
+            inner.push(Block {
+                pc: b.pc,
+                ops: Vec::new(),
+            });
+            let t = fe.within(rep_bi, live[bi], 0);
+            fe.emit(Op::Br(t));
+            r.blocks.push(Block {
+                pc: b.pc,
+                ops: fe.ops,
+            });
+            fe = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
+            fe.rep_self = Some(rep_bi);
+            slot = Some(inner_idx);
+        }
         let mut k = 0;
         while let Some(i) = body.get(k) {
             // Before the instruction's own count: what the guard hands to the interpreter,
@@ -8792,6 +8843,7 @@ pub mod tcfn {
             siblings: None,
             chunk_jumps: None,
             count: false,
+            coverage: HashMap::new(),
             patched: HashMap::new(),
             checks: HashMap::new(),
             versions: HashMap::new(),

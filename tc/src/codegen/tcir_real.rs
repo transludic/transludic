@@ -390,6 +390,10 @@ impl CodeGen<'_> {
             .with_checks(checks.clone())
             .with_count(super::func::count_on())
             .with_cpuid(super::sse());
+        let formed = match &self.coverage {
+            Some(cov) => formed.with_coverage(cov.ir_map(&f.blocks)),
+            None => formed,
+        };
         let (r, st) = front::tcfn::lower(&formed);
         if st.fallbacks != 0 {
             let at = r
@@ -438,7 +442,6 @@ impl CodeGen<'_> {
         }
         let blockers = tcir::IrBlockers {
             long: false,
-            coverage: super::coverage::on(),
             call_profile: func::call_profile_on(),
             trace: self.trace,
             fold_low: self.fold_low,
@@ -469,6 +472,13 @@ impl CodeGen<'_> {
                 );
             }
         }
+        if self.coverage_mode.is_on() {
+            self.coverage = Some(super::coverage::Coverage::with_counts(
+                part.owner.keys().copied(),
+                self.blocks,
+                self.coverage_mode.is_counts(),
+            ));
+        }
 
         let mut ir = Ir::default();
         let mut refused = Refused::default();
@@ -476,6 +486,9 @@ impl CodeGen<'_> {
             let seg = func_segs[&f.entry];
             match self.try_ir_real(f, seg, &part, self.blocks) {
                 Ok(r) => {
+                    if let Some(cov) = &mut self.coverage {
+                        cov.mark_gaps(&f.blocks, self.blocks, tcir::region_gap_addrs(&r));
+                    }
                     let instrs: usize = f
                         .blocks
                         .iter()
@@ -525,6 +538,10 @@ impl CodeGen<'_> {
         let mut plan = llvm::Indirect::default();
         plan.addresses = llvm::Addresses::Wrapping;
         plan.wasm = target == Some(super::Target::Wasm);
+        if self.coverage.is_some() {
+            let (_, _, _, hash) = self.coverage_meta(&part);
+            plan.cov_sym = Some(super::coverage::symbol(hash));
+        }
         let resolve = |_t: u32| -> Option<String> { None };
         let mut names = HashSet::new();
         for (name, ll) in tcir::modules_for(&ir.regions, &resolve, plan, target) {
@@ -571,6 +588,9 @@ impl CodeGen<'_> {
         }
         let rows: Vec<(u32, String)> = func_rows.into_iter().collect();
         self.code_map("FUNCS", "FuncFn", &rows)?;
+        if let Some(cov) = self.coverage.take() {
+            self.gen_coverage(outdir, &part, cov)?;
+        }
         self.real_ir = true;
         Ok(parts)
     }

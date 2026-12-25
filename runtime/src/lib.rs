@@ -52,8 +52,8 @@ pub mod vga_planar;
 mod x87_fns;
 pub use callprof::{CallKind, call_profile};
 pub use coverage::{
-    CoverageModule, cov_tick, coverage_modules, coverage_register, note_failure, set_cov_quantum,
-    take_failure,
+    COV_BUDGET, CoverageModule, cov_tick, coverage_modules, coverage_register, note_failure,
+    set_cov_quantum, take_failure, tcir_cov_tick,
 };
 pub use hooks::{
     EntryHook, Lifted, entry_hook, lifted, register_lifted, run_lifted, run_translated,

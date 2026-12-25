@@ -137,6 +137,8 @@ mod tests_tcexec_chunks;
 #[cfg(test)]
 mod tests_tcexec_countdown;
 #[cfg(test)]
+mod tests_tcexec_coverage;
+#[cfg(test)]
 mod tests_tcexec_decided;
 #[cfg(test)]
 mod tests_tcexec_dirty;

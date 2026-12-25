@@ -231,6 +231,14 @@ pub enum Op {
     /// that one included, by how they run: [inline, through a runtime helper]. Added to the
     /// runtime's executed-instruction counters (`tcir_count`, runtime ircount.rs). No value.
     Count([u32; 2]),
+    /// tc coverage (`TC_COVERAGE=1` / `TC_COVERAGE=counts`): marks guest block `idx` in the
+    /// module's coverage array. When `tick == 0`, stores 1 (`TC_COVERAGE=1`); when `tick > 0`,
+    /// saturating-increments the byte up to 255 and charges `tick` guest instructions to
+    /// `tcir_cov_tick` (`TC_COVERAGE=counts`). No value.
+    Cov {
+        idx: u32,
+        tick: u32,
+    },
     /// The value: guest memory's `size` bytes at `addr` before an atomic swap with `val`
     /// (xchg with memory where Rust mode makes it atomic, TC_ATOMICS: runtime
     /// Memory::atomic_swap through `tcir_xchg`). tc only.
@@ -1136,9 +1144,13 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
-                Op::Spin(_) | Op::Barrier | Op::Rdtsc | Op::Fence | Op::Count(_) | Op::DosDue => {
-                    true
-                }
+                Op::Spin(_)
+                | Op::Barrier
+                | Op::Rdtsc
+                | Op::Fence
+                | Op::Count(_)
+                | Op::Cov { .. }
+                | Op::DosDue => true,
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
                 }

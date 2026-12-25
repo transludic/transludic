@@ -380,6 +380,7 @@ pub(crate) fn lower(b: &Built) -> Result<ir_long::Func, Refusal> {
             siblings: &HashSet::new(),
             spins: &HashMap::new(),
             barriers: &HashSet::new(),
+            coverage: None,
         },
     )
 }

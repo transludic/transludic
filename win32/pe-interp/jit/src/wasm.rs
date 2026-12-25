@@ -1667,6 +1667,7 @@ impl Fx<'_> {
             | Op::Ldmxcsr(_)
             | Op::Fence
             | Op::Count(_)
+            | Op::Cov { .. }
             | Op::Swap { .. }
             | Op::Locked { .. }
             | Op::CmpXchg { .. }

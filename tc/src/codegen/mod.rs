@@ -95,6 +95,8 @@ mod tests_tcir_cache;
 #[cfg(test)]
 mod tests_tcir_chunk;
 #[cfg(test)]
+mod tests_tcir_coverage;
+#[cfg(test)]
 mod tests_tcir_dos;
 #[cfg(test)]
 mod tests_tcir_dos_error;
@@ -987,7 +989,8 @@ pub struct CodeGen<'a> {
     /// kept the dispatcher; see func::gen_structured), and counts for the log.
     struct_last: &'static str,
     struct_stats: BTreeMap<&'static str, usize>,
-    /// Function mode, TC_COVERAGE=1: each block's coverage byte (coverage.rs).
+    /// Function mode, TC_COVERAGE=1 / TC_COVERAGE=counts: mode and per-block plan (coverage.rs).
+    coverage_mode: coverage::Mode,
     coverage: Option<coverage::Coverage>,
     /// Output buffer.
     buf: String,
@@ -1122,6 +1125,7 @@ impl<'a> CodeGen<'a> {
             deps_used: Default::default(),
             struct_last: "",
             struct_stats: Default::default(),
+            coverage_mode: coverage::mode(),
             coverage: None,
             buf: Default::default(),
             loop_heads: Default::default(),
@@ -1551,7 +1555,9 @@ impl<'a> CodeGen<'a> {
         } else if !self.atomics_on() {
             self.line("runtime::interrupt::note_plain_locks(env!(\"CARGO_PKG_NAME\"));");
         }
-        if self.functions && coverage::on() {
+        if (self.functions || (self.module.segment_addressed() && self.ir_select.is_some()))
+            && self.coverage_mode.is_on()
+        {
             self.line("cov_register();");
         }
         // Code the program rewrites (smc.rs) runs in the interpreter when its bytes match no
@@ -1834,7 +1840,6 @@ regs.esp = {stack_pointer:#x};
         // nor TC_FOLD_LOW on flat DOS (32-bit Windows supports TC_FOLD_LOW via Addresses::Folded).
         let blockers = tcir::IrBlockers {
             long: long_mode(),
-            coverage: coverage::on(),
             call_profile: func::call_profile_on(),
             trace: self.trace,
             fold_low: self.fold_low && self.module.is_flat_dos(),
@@ -1926,10 +1931,11 @@ regs.esp = {stack_pointer:#x};
                 self.reg_writes.len()
             );
         }
-        if coverage::on() {
-            self.coverage = Some(coverage::Coverage::new(
+        if self.coverage_mode.is_on() {
+            self.coverage = Some(coverage::Coverage::with_counts(
                 part.owner.keys().copied(),
                 self.blocks,
+                self.coverage_mode.is_counts(),
             ));
         }
         // Prune to profile (TC_KEEP_FUNCS): the functions outside the profile's closure.
@@ -2001,6 +2007,11 @@ regs.esp = {stack_pointer:#x};
                                         ),
                                     }
                                     self.ir_refused.insert(f.entry);
+                                    if let Some(cov) = &mut self.coverage
+                                        && let Some((addr, _)) = at
+                                    {
+                                        cov.mark_gaps(&f.blocks, blocks, [addr]);
+                                    }
                                 }
                                 ir.unlowered.push((f.entry, why, at));
                                 None
@@ -2019,6 +2030,9 @@ regs.esp = {stack_pointer:#x};
                     _ => None,
                 };
                 if let Some(r) = lowered {
+                    if let Some(cov) = &mut self.coverage {
+                        cov.mark_gaps(&f.blocks, blocks, tcir::region_gap_addrs(&r));
+                    }
                     if let Some(depths) = func::ir_depths(
                         f,
                         &part,
@@ -2310,13 +2324,13 @@ regs.esp = {stack_pointer:#x};
         Ok(())
     }
 
-    /// TC_COVERAGE=1: the module's coverage array and its registration, and coverage.map.
-    fn gen_coverage(
-        &mut self,
-        outdir: &str,
-        part: &func::Partition,
-        cov: coverage::Coverage,
-    ) -> Result<()> {
+    #[cfg(test)]
+    pub(super) fn set_coverage_mode(&mut self, mode: coverage::Mode) {
+        self.coverage_mode = mode;
+    }
+
+    /// Module metadata for coverage registration and symbol naming.
+    pub(super) fn coverage_meta(&self, part: &func::Partition) -> (String, u32, u32, u64) {
         let (name, base, size) = match (self.layout, self.module) {
             (Some((l, me)), Module::Windows(m)) => (
                 std::path::Path::new(&l.modules[*me].file)
@@ -2332,8 +2346,25 @@ regs.esp = {stack_pointer:#x};
         };
         let addrs: Vec<u32> = part.owner.keys().copied().collect();
         let hash = coverage::hash(&name, &addrs);
-        self.buf
-            .push_str(&coverage::statics(&name, base, hash, addrs.len()));
+        (name, base, size, hash)
+    }
+
+    /// TC_COVERAGE=1: the module's coverage array and its registration, and coverage.map.
+    pub(super) fn gen_coverage(
+        &mut self,
+        outdir: &str,
+        part: &func::Partition,
+        cov: coverage::Coverage,
+    ) -> Result<()> {
+        let (name, base, size, hash) = self.coverage_meta(part);
+        let n = part.owner.len();
+        self.buf.push_str(&coverage::statics_for(
+            &name,
+            base,
+            hash,
+            n,
+            cov.is_counts(),
+        ));
         coverage::write_map(
             outdir,
             &name,
@@ -2347,10 +2378,7 @@ regs.esp = {stack_pointer:#x};
             &self.builtin_addrs,
             &cov.gaps,
         )?;
-        log::info!(
-            "coverage: {} blocks, map in {outdir}/coverage.map",
-            addrs.len()
-        );
+        log::info!("coverage: {} blocks, map in {outdir}/coverage.map", n);
         Ok(())
     }
 
