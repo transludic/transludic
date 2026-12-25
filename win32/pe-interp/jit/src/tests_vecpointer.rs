@@ -24,7 +24,14 @@ const OUT: u32 = DATA + 0x100;
 /// `funs` at `at(k)`, with the facts of the whole module. Function 0 is called by code
 /// outside; a pointer can hold the address of those in `open`.
 fn linked(name: &str, funs: Vec<Asm>, open: &[u32], predicted: bool) -> Option<Linked> {
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let regions: Vec<Region> = (0..)
         .zip(funs)
         .map(|(k, f)| install_leaf(&mut ctx, at(k), f))
