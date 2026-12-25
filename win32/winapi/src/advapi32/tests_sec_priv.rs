@@ -53,10 +53,31 @@ fn access_check_special_masks_and_privileges_and_scm() {
     ctx.memory
         .write::<[u32; 4]>(map, [0x1, 0x2, 0x4, 0x001f_0001]);
 
+    // Build an absolute SD with a DACL (0x2100) and an SD with no DACL (0x2140).
+    let sd_with_dacl = 0x2100;
+    let sd_no_dacl = 0x2140;
+    let acl = 0x2180;
+    assert!(crate::advapi32::InitializeSecurityDescriptor(
+        &mut ctx,
+        sd_with_dacl,
+        1
+    ));
+    assert!(crate::advapi32::InitializeAcl(&mut ctx, acl, 64, 2));
+    assert!(crate::advapi32::SetSecurityDescriptorDacl(
+        &mut ctx,
+        sd_with_dacl,
+        true,
+        acl,
+        false
+    ));
+    assert!(crate::advapi32::InitializeSecurityDescriptor(
+        &mut ctx, sd_no_dacl, 1
+    ));
+
     // Generic bits -> ERROR_GENERIC_NOT_MAPPED (1360).
     assert!(!crate::advapi32::AccessCheck(
         &mut ctx,
-        0x2100,
+        sd_with_dacl,
         tok,
         0x8000_0000,
         map,
@@ -67,12 +88,12 @@ fn access_check_special_masks_and_privileges_and_scm() {
     ));
     assert_eq!(crate::kernel32::last_error(), 1360);
 
-    // MAXIMUM_ALLOWED -> GenericAll from GenericMapping.
+    // MAXIMUM_ALLOWED (even combined with other bits) -> GenericAll only from GenericMapping.
     assert!(crate::advapi32::AccessCheck(
         &mut ctx,
-        0x2100,
+        sd_with_dacl,
         tok,
-        0x0200_0000,
+        0x0200_0008,
         map,
         0x2200,
         0x2300,
@@ -82,17 +103,28 @@ fn access_check_special_masks_and_privileges_and_scm() {
     assert_eq!(ctx.memory.read::<u32>(status), 1);
     assert_eq!(ctx.memory.read::<u32>(granted), 0x001f_0001);
 
-    // DesiredAccess == 0 -> status 0, granted 0.
+    // With DACL: DesiredAccess == 0 -> status 0, granted 0, ERROR_ACCESS_DENIED (5).
+    crate::kernel32::set_last_error(0);
     assert!(crate::advapi32::AccessCheck(
-        &mut ctx, 0x2100, tok, 0, map, 0x2200, 0x2300, granted, status
+        &mut ctx,
+        sd_with_dacl,
+        tok,
+        0,
+        map,
+        0x2200,
+        0x2300,
+        granted,
+        status
     ));
     assert_eq!(ctx.memory.read::<u32>(status), 0);
     assert_eq!(ctx.memory.read::<u32>(granted), 0);
+    assert_eq!(crate::kernel32::last_error(), 5);
 
-    // ACCESS_SYSTEM_SECURITY -> status 0, granted 0, ERROR_PRIVILEGE_NOT_HELD (1314).
+    // With DACL: ACCESS_SYSTEM_SECURITY -> status 0, granted 0, ERROR_PRIVILEGE_NOT_HELD (1314).
+    crate::kernel32::set_last_error(0);
     assert!(crate::advapi32::AccessCheck(
         &mut ctx,
-        0x2100,
+        sd_with_dacl,
         tok,
         0x0100_0000,
         map,
@@ -104,6 +136,26 @@ fn access_check_special_masks_and_privileges_and_scm() {
     assert_eq!(ctx.memory.read::<u32>(status), 0);
     assert_eq!(ctx.memory.read::<u32>(granted), 0);
     assert_eq!(crate::kernel32::last_error(), 1314);
+
+    // Without DACL (Wine server/token.c): both DesiredAccess == 0 and ACCESS_SYSTEM_SECURITY are granted.
+    assert!(crate::advapi32::AccessCheck(
+        &mut ctx, sd_no_dacl, tok, 0, map, 0x2200, 0x2300, granted, status
+    ));
+    assert_eq!(ctx.memory.read::<u32>(status), 1);
+    assert_eq!(ctx.memory.read::<u32>(granted), 0);
+    assert!(crate::advapi32::AccessCheck(
+        &mut ctx,
+        sd_no_dacl,
+        tok,
+        0x0100_0000,
+        map,
+        0x2200,
+        0x2300,
+        granted,
+        status
+    ));
+    assert_eq!(ctx.memory.read::<u32>(status), 1);
+    assert_eq!(ctx.memory.read::<u32>(granted), 0x0100_0000);
 
     // LookupPrivilegeValueA / W + AdjustTokenPrivileges.
     crate::guest::write_bytes(&mut ctx.memory, 0x2400, b"SeDebugPrivilege\0");

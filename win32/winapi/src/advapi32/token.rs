@@ -181,7 +181,10 @@ pub fn GetNamedSecurityInfoA(
     if sd == 0 {
         return crate::kernel32::GetLastError(ctx);
     }
-    let _ = crate::guest::write_user(&mut ctx.memory, sd, &block);
+    if !crate::guest::write_user(&mut ctx.memory, sd, &block) {
+        crate::guest::bad_pointer("GetNamedSecurityInfoA", sd);
+        return ERROR_NOACCESS;
+    }
     let at = |offset: u32| {
         if offset == 0 {
             0
@@ -256,6 +259,23 @@ fn security_descriptor(info: u32) -> (Vec<u8>, [u32; 3]) {
 
 /// Whether `handle` is our process/impersonation token or one of the NT pseudo-token handles
 /// (GetCurrentProcessToken = -4, GetCurrentThreadToken = -5, GetCurrentThreadEffectiveToken = -6).
+/// Returns `Ok(None)` for primary tokens, `Ok(Some(level))` for impersonation tokens, or
+/// `Err(ERROR_INVALID_HANDLE / ERROR_NO_TOKEN)`.
+pub(super) fn resolve_token(ctx: &Context, handle: u32) -> Result<Option<u32>, u32> {
+    match handle {
+        // OpenProcessToken and GetCurrentProcessToken() (-4) are always primary tokens, even when
+        // the calling thread is impersonating.
+        h if h == crate::advapi32::TOKEN_HANDLE || h == 0xffff_fffc => Ok(None),
+        // OpenThreadToken and DuplicateToken handles are always impersonation tokens.
+        h if h == crate::advapi32::THREAD_TOKEN_HANDLE => Ok(Some(impersonation_handle_level(ctx))),
+        // GetCurrentThreadToken() (-5): fails with ERROR_NO_TOKEN unless impersonating.
+        0xffff_fffb => thread_token_level(ctx).map(Some).ok_or(ERROR_NO_TOKEN),
+        // GetCurrentThreadEffectiveToken() (-6): thread token if impersonating, else process token.
+        0xffff_fffa => Ok(thread_token_level(ctx)),
+        _ => Err(ERROR_INVALID_HANDLE),
+    }
+}
+
 pub(super) fn is_valid_token(handle: u32) -> bool {
     handle == crate::advapi32::TOKEN_HANDLE
         || handle == crate::advapi32::THREAD_TOKEN_HANDLE
@@ -308,29 +328,11 @@ pub fn GetTokenInformation(
     const TOKEN_INTEGRITY_LEVEL: u32 = 25;
     const TOKEN_IS_APP_CONTAINER: u32 = 29;
 
-    let (is_impersonation, imp_level) = match TokenHandle {
-        // OpenProcessToken and GetCurrentProcessToken() (-4) are always primary tokens, even when
-        // the calling thread is impersonating.
-        h if h == crate::advapi32::TOKEN_HANDLE || h == 0xffff_fffc => (false, None),
-        // OpenThreadToken and DuplicateToken handles are always impersonation tokens.
-        h if h == crate::advapi32::THREAD_TOKEN_HANDLE => {
-            (true, Some(impersonation_handle_level(ctx)))
-        }
-        // GetCurrentThreadToken() (-5): fails with ERROR_NO_TOKEN unless impersonating.
-        0xffff_fffb => match thread_token_level(ctx) {
-            Some(level) => (true, Some(level)),
-            None => {
-                crate::kernel32::set_last_error(ERROR_NO_TOKEN);
-                return false;
-            }
-        },
-        // GetCurrentThreadEffectiveToken() (-6): thread token if impersonating, else process token.
-        0xffff_fffa => match thread_token_level(ctx) {
-            Some(level) => (true, Some(level)),
-            None => (false, None),
-        },
-        _ => {
-            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    let (is_impersonation, imp_level) = match resolve_token(ctx, TokenHandle) {
+        Ok(Some(level)) => (true, Some(level)),
+        Ok(None) => (false, None),
+        Err(e) => {
+            crate::kernel32::set_last_error(e);
             return false;
         }
     };
@@ -361,7 +363,13 @@ pub fn GetTokenInformation(
             buf.extend_from_slice(&EVERYONE_SID);
             buf
         }
-        TOKEN_PRIVILEGES => 0u32.to_le_bytes().to_vec(),
+        TOKEN_PRIVILEGES => {
+            crate::faked::faked!(
+                "advapi32",
+                "GetTokenInformation(TokenPrivileges): returns 0 privileges (single administrator token model)"
+            );
+            0u32.to_le_bytes().to_vec()
+        }
         TOKEN_OWNER | TOKEN_PRIMARY_GROUP => {
             let mut buf = Vec::with_capacity(4usize.saturating_add(ADMINS_SID.len()));
             buf.extend_from_slice(&TokenInformation.wrapping_add(4).to_le_bytes());
@@ -555,16 +563,28 @@ pub fn AdjustTokenPrivileges(
         "AdjustTokenPrivileges: succeeds without validating or applying privilege changes (single administrator token model)"
     );
     if PreviousState != 0 {
-        if ReturnLength != 0 {
-            let _ = crate::guest::write_user(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes());
+        if ReturnLength != 0
+            && !crate::guest::write_user(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes())
+        {
+            crate::guest::bad_pointer("AdjustTokenPrivileges", ReturnLength);
+            crate::kernel32::set_last_error(ERROR_NOACCESS);
+            return false;
         }
         if BufferLength < 4 {
             crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return false;
         }
-        let _ = crate::guest::write_user(&mut ctx.memory, PreviousState, &0u32.to_le_bytes());
-    } else if ReturnLength != 0 {
-        let _ = crate::guest::write_user(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes());
+        if !crate::guest::write_user(&mut ctx.memory, PreviousState, &0u32.to_le_bytes()) {
+            crate::guest::bad_pointer("AdjustTokenPrivileges", PreviousState);
+            crate::kernel32::set_last_error(ERROR_NOACCESS);
+            return false;
+        }
+    } else if ReturnLength != 0
+        && !crate::guest::write_user(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes())
+    {
+        crate::guest::bad_pointer("AdjustTokenPrivileges", ReturnLength);
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
     }
     crate::kernel32::set_last_error(0);
     true

@@ -139,4 +139,59 @@ fn run_sid_sd_tests() {
     assert_eq!(ctx.memory.read_str(gs), "S-1-5-18");
     crate::kernel32::LocalFree(&mut ctx, gs);
     crate::kernel32::LocalFree(&mut ctx, sd);
+
+    // L37: GetSecurityDescriptorDacl clears *pDacl = 0 and *lpbDaclDefaulted = 0 when no DACL is present.
+    let no_dacl_sd = 0x2600;
+    assert!(crate::advapi32::InitializeSecurityDescriptor(
+        &mut ctx, no_dacl_sd, 1
+    ));
+    ctx.memory.write::<u32>(present, 0xdead_beef);
+    ctx.memory.write::<u32>(ptr_out, 0xdead_beef);
+    ctx.memory.write::<u32>(def_out, 0xdead_beef);
+    assert!(GetSecurityDescriptorDacl(
+        &mut ctx, no_dacl_sd, present, ptr_out, def_out
+    ));
+    assert_eq!(ctx.memory.read::<u32>(present), 0);
+    assert_eq!(ctx.memory.read::<u32>(ptr_out), 0);
+    assert_eq!(ctx.memory.read::<u32>(def_out), 0);
+
+    // L36: remaining Wine WellKnownSids and WellKnownRids entries.
+    for (ty, expected) in [
+        (5u32, "S-1-3-2"),
+        (6, "S-1-3-3"),
+        (20, "S-1-5-14"),
+        (21, "S-1-5-5-0-0"),
+        (25, "S-1-5-32"),
+        (35, "S-1-5-32-554"),
+        (36, "S-1-5-32-555"),
+        (37, "S-1-5-32-556"),
+        (51, "S-1-5-64-10"),
+        (52, "S-1-5-64-21"),
+        (53, "S-1-5-64-14"),
+        (54, "S-1-5-15"),
+        (55, "S-1-5-1000"),
+        (56, "S-1-5-32-557"),
+        (61, "S-1-5-32-562"),
+        (71, "S-1-3-4"),
+        (84, "S-1-15-2-1"),
+    ] {
+        ctx.memory.write::<u32>(cb, 64);
+        assert!(CreateWellKnownSid(&mut ctx, ty, 0, buf, cb), "type {ty}");
+        assert!(ConvertSidToStringSidA(&mut ctx, buf, str_out));
+        let sp = ctx.memory.read::<u32>(str_out);
+        assert_eq!(ctx.memory.read_str(sp), expected, "type {ty}");
+        crate::kernel32::LocalFree(&mut ctx, sp);
+    }
+    for (ty, rid) in [(40u32, 502), (44, 515), (45, 516), (48, 519), (50, 553)] {
+        ctx.memory.write::<u32>(cb, 64);
+        assert!(CreateWellKnownSid(&mut ctx, ty, dom, buf, cb), "type {ty}");
+        assert!(ConvertSidToStringSidA(&mut ctx, buf, str_out));
+        let sp = ctx.memory.read::<u32>(str_out);
+        assert_eq!(
+            ctx.memory.read_str(sp),
+            format!("S-1-265-21-100-200-300-{rid}"),
+            "type {ty}"
+        );
+        crate::kernel32::LocalFree(&mut ctx, sp);
+    }
 }
