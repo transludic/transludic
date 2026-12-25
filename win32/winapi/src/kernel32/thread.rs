@@ -372,12 +372,13 @@ impl kernel32::State {
 
     // shared between the process initial thread and create_thread
     pub fn init_thread(&mut self, ctx: &mut Context, peb_addr: u32) {
-        let teb_addr = kernel32::mappings().alloc(
-            format!("thread {} TEB", ctx.thread_id),
-            std::mem::size_of::<TEB>() as u32,
-        );
+        const TEB_PAGE_SIZE: u32 = 0x1000;
+        let teb_addr =
+            kernel32::mappings().alloc(format!("thread {} TEB", ctx.thread_id), TEB_PAGE_SIZE);
+        // Zero the full 4 KiB TEB page (including GuaranteedStackBytes at 0xf78 and
+        // ReservedForOle at 0xf80) so a reused page never leaks an ended thread's state.
+        let _ = crate::guest::fill(&mut ctx.memory, teb_addr, TEB_PAGE_SIZE as usize, 0);
         let teb = Ptr::<TEB>::new(teb_addr).aligned_mut(&mut ctx.memory);
-        // The mapping may be one an ended thread had.
         *teb = zerocopy::FromZeros::new_zeroed();
         teb.Peb = peb_addr;
         teb.Tib._Self = teb_addr;
@@ -924,6 +925,48 @@ pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: u32) -> bool 
     }
     teb_mut(ctx).TlsSlots[dwTlsIndex as usize] = lpTlsValue;
     true
+}
+
+// Wine: dlls/kernelbase/thread.c OpenThread -> NtOpenThread
+#[win32_derive::dllexport]
+pub fn OpenThread(
+    ctx: &mut Context,
+    dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    dwThreadId: u32,
+) -> HANDLE {
+    if dwThreadId == 0 {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return HANDLE::null();
+    }
+    if dwDesiredAccess == 0 {
+        kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+        return HANDLE::null();
+    }
+    let mut k = kernel32::lock();
+    let found = if dwThreadId == ctx.thread_id && ctx.thread_handle != 0 {
+        Some(HANDLE::from_raw(ctx.thread_handle))
+    } else {
+        k.objects.iter().find_map(|(h, o)| match o {
+            Object::Thread(t) if t.id == dwThreadId => Some(h),
+            Object::Process(p)
+                if p.thread
+                    && p.state.lock().unwrap_or_else(|e| e.into_inner()).tid == dwThreadId =>
+            {
+                Some(h)
+            }
+            _ => None,
+        })
+    };
+    let Some(h) = found else {
+        drop(k);
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return HANDLE::null();
+    };
+    if let Some(refs) = k.objects.get_mut(h).and_then(Object::refs) {
+        *refs = refs.saturating_add(1);
+    }
+    h
 }
 
 // Wine: dlls/kernelbase/thread.c SetThreadPriority
