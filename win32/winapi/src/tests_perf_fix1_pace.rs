@@ -154,3 +154,39 @@ fn d3d9_immediate_keeps_cap_and_logs_faked_once() {
         },
     );
 }
+
+/// T9: WGL swap interval starts at 1, stores what `wglSwapIntervalEXT` sets (including negative
+/// intervals, as Wine's `dlls/win32u/opengl.c` `win32u_wglSwapIntervalEXT` does), and returns it
+/// from `wglGetSwapIntervalEXT` in both `gl::exports` and `opengl32_core`.
+#[test]
+fn wgl_swap_interval_defaults_to_one_and_round_trips_negative() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::wgl_swap_interval_defaults_to_one_and_round_trips_negative"
+        ),
+        || {
+            let mut ctx = context();
+            assert_eq!(crate::gl::exports::wglGetSwapIntervalEXT(&mut ctx), 1);
+            assert_eq!(crate::opengl32_core::wglGetSwapIntervalEXT(&mut ctx), 1);
+
+            assert_eq!(crate::gl::exports::wglSwapIntervalEXT(&mut ctx, 0), 1);
+            assert_eq!(crate::gl::exports::wglGetSwapIntervalEXT(&mut ctx), 0);
+            assert_eq!(crate::opengl32_core::wglGetSwapIntervalEXT(&mut ctx), 0);
+
+            assert!(crate::opengl32_core::wglSwapIntervalEXT(&mut ctx, 2));
+            assert_eq!(crate::gl::exports::wglGetSwapIntervalEXT(&mut ctx), 2);
+            assert_eq!(crate::opengl32_core::wglGetSwapIntervalEXT(&mut ctx), 2);
+
+            assert_eq!(
+                crate::gl::exports::wglSwapIntervalEXT(&mut ctx, (-1i32) as u32),
+                1
+            );
+            assert_eq!(
+                crate::gl::exports::wglGetSwapIntervalEXT(&mut ctx) as i32,
+                -1
+            );
+            assert_eq!(crate::opengl32_core::wglGetSwapIntervalEXT(&mut ctx), -1);
+        },
+    );
+}

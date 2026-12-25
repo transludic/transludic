@@ -230,7 +230,6 @@ pub const EXPORTS: &[&str] = &[
 thread_local! {
     static CORE: RefCell<Option<Core>> = const { RefCell::new(None) };
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static SWAP_INTERVAL: Cell<i32> = const { Cell::new(1) };
 }
 
 /// Whether a core-profile context is current: opengl32's shared GL 1.1 entry points hand over.
@@ -494,19 +493,19 @@ pub fn wglGetPixelFormatAttribivARB(
     true
 }
 
-// Wine: dlls/wined3d/swapchain.c swapchain_gl_set_swap_interval
+// Wine: dlls/win32u/opengl.c win32u_wglSwapIntervalEXT / win32u_wglGetSwapIntervalEXT;
+// dlls/win32u/window.c (win->swap_interval starts at 1; negative intervals are stored as-is).
 #[win32_derive::dllexport]
 pub fn wglSwapIntervalEXT(_ctx: &mut Context, interval: i32) -> bool {
     // On the web frames are paced by the page; natively SwapBuffers paces to the display's
     // refresh rate (when known) or THESEUS_MAX_FPS via pace::before_present: kept for the query.
-    SWAP_INTERVAL.set(interval);
-    crate::pace::note_wgl_swap_interval(interval);
+    crate::pace::set_wgl_swap_interval(interval);
     true
 }
 
 #[win32_derive::dllexport]
 pub fn wglGetSwapIntervalEXT(_ctx: &mut Context) -> i32 {
-    SWAP_INTERVAL.get()
+    crate::pace::wgl_swap_interval()
 }
 
 /// wglGetProcAddress (opengl32): this module's entry points, which `dynamic opengl32_core`

@@ -174,6 +174,23 @@ fn note_swap_interval_zero_if_capped() {
     }
 }
 
+/// Current WGL swap interval (Wine: `dlls/win32u/window.c` initializes `win->swap_interval = 1`;
+/// `dlls/win32u/opengl.c` `win32u_wglSwapIntervalEXT` stores any `int`, including negative
+/// intervals, and `win32u_wglGetSwapIntervalEXT` returns it).
+static WGL_SWAP_INTERVAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+/// Store and record a WGL swap interval request (starting at 1; negative intervals stored as
+/// Wine's `win32u_wglSwapIntervalEXT` does).
+pub(crate) fn set_wgl_swap_interval(interval: i32) {
+    WGL_SWAP_INTERVAL.store(interval, std::sync::atomic::Ordering::Relaxed);
+    note_wgl_swap_interval(interval);
+}
+
+/// Return the stored WGL swap interval (defaults to 1).
+pub(crate) fn wgl_swap_interval() -> i32 {
+    WGL_SWAP_INTERVAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Record a WGL swap interval request. If the program asks for no wait (0) while native frame
 /// pacing is active, keep the cap and log the difference once via `faked!`.
 pub(crate) fn note_wgl_swap_interval(interval: i32) {
