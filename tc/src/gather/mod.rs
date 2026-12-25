@@ -206,6 +206,9 @@ struct Traverse<'a> {
     queue: IPQueue,
     /// Jump table addresses already scanned -> unbounded flag and forward slots read (H123).
     seen_tables: HashMap<u32, jump_table::SeenTable>,
+    /// Jump table address -> scanned forward/backward `(slot_addr, target)` entries (used to
+    /// trim adjacent back-to-back tables once all tables in the module are discovered).
+    scanned_tables: HashMap<u32, jump_table::ScannedTable>,
     /// Ends of unrolled loops already scanned (unrolled.rs): their own set, since a loop's end
     /// may also be where a jump table starts.
     seen_unrolled: HashSet<u32>,
@@ -266,6 +269,7 @@ impl<'a> Traverse<'a> {
             iat_refs: Default::default(),
             queue: IPQueue::default(),
             seen_tables: HashMap::new(),
+            scanned_tables: HashMap::new(),
             seen_unrolled: HashSet::new(),
             data_ranges: Vec::new(),
             blocks: Default::default(),
@@ -380,6 +384,7 @@ impl<'a> Traverse<'a> {
         if self.gather.scan_immediates && !self.module.segment_addressed() {
             self.promote_immediates();
         }
+        self.trim_adjacent_tables();
         self.resolve_cross_block_bounds();
         self.split_at_continuations();
         self.split_after_steps();
@@ -560,9 +565,9 @@ impl<'a> Traverse<'a> {
             let mut new_targets = Vec::new();
             for cb in self.cross_block_bounds.values() {
                 if is_verified(self, &unbounded, &preds, cb) {
-                    for t in self.bounded_forward_targets(cb.table, cb.bound) {
+                    for (slot, t) in self.bounded_forward_slots(cb.table, cb.bound) {
                         if !self.blocks.contains_key(&t) && !self.queue.invalid.contains(&t) {
-                            new_targets.push((cb.table, t));
+                            new_targets.push((cb.table, slot, t));
                         }
                     }
                 }
@@ -570,12 +575,21 @@ impl<'a> Traverse<'a> {
             if new_targets.is_empty() {
                 break (unbounded, preds);
             }
-            for (table, t) in new_targets {
+            let prev_tables = self.scanned_tables.len();
+            for (table, slot, t) in new_targets {
                 self.table_targets.entry(table).or_default().push(t);
+                if let Some(st) = self.scanned_tables.get_mut(&table) {
+                    st.forward.push((slot, t));
+                    st.forward.sort_unstable_by_key(|&(s, _)| s);
+                    st.forward.dedup_by_key(|(s, _)| *s);
+                }
                 self.mark_entry_edge(t);
                 self.queue.enqueue(self.module.local_addr(t));
             }
             self.drain();
+            if self.scanned_tables.len() > prev_tables {
+                self.trim_adjacent_tables();
+            }
         };
 
         let mut verified = 0usize;

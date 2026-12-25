@@ -1454,3 +1454,117 @@ fn target_native_portable_ll_validates_against_wasm_kept() {
         "portable t_401000.ll should hand out recursive return address via leaf_redirect"
     );
 }
+
+/// R9 (`qbench_asm.exe`): when function F2's unbounded switch table sits immediately behind
+/// function F1's switch table, F2's backward scan must not bleed into F1's internal (unkept)
+/// case labels — otherwise IR codegen for F2 hands an unkept PC to F1 and fails with
+/// `"kept entries: 0x... is handed to function 0x..., which is not entered there"`.
+#[test]
+fn r9_adjacent_switch_tables_across_functions_pass_kept_entries_check() {
+    const F1: u32 = 0x401000;
+    const F1_DEF: u32 = 0x401018;
+    const F1_C0: u32 = 0x401020;
+    const F1_C1: u32 = 0x401028;
+    const F2: u32 = 0x401050;
+    const F2_C0: u32 = 0x401060;
+    const F2_C1: u32 = 0x401068;
+    const T1: u32 = 0x401100;
+    const T2: u32 = 0x401108;
+
+    let mut tables = Vec::new();
+    for target in [F1_C0, F1_C1, F2_C0, F2_C1] {
+        tables.extend(target.to_le_bytes());
+    }
+
+    // F1 (0x401000): cmp eax, 1 (3B); ja 0x401018 (2B, next=0x401005, rel=0x13);
+    //                jmp [eax*4 + 0x401100] (7B)
+    let f1_code: &[u8] = &[
+        0x83, 0xf8, 0x01, 0x77, 0x13, 0xff, 0x24, 0x85, 0x00, 0x11, 0x40, 0x00,
+    ];
+    // F2 (0x401050): unbounded switch `jmp [ecx*4 + 0x401108]` immediately behind T1
+    let f2_code: &[u8] = &[0xff, 0x24, 0x8d, 0x08, 0x11, 0x40, 0x00];
+    let case_body: &[u8] = &[0x40, 0xc3]; // inc eax; ret
+
+    for entries in [[F1, F2], [F2, F1]] {
+        let mut state = State::default();
+        state.module = Module::Windows(WindowsModule {
+            bits: 32,
+            image_base: 0x400000,
+            entry_point: entries[0],
+            code_memory: 0x401000..0x402000,
+            reloc_code: vec![(T1, F1_C0), (T1 + 4, F1_C1), (T2, F2_C0), (T2 + 4, F2_C1)],
+            ..Default::default()
+        });
+        state.mem.reserve("code".into(), 0x401000, 0x1000);
+        state.mem.write_bytes(F1, f1_code);
+        state.mem.write_bytes(F1_DEF, &[0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+        state.mem.write_bytes(F1_C0, case_body);
+        state.mem.write_bytes(F1_C1, case_body);
+        state.mem.write_bytes(F2, f2_code);
+        state.mem.write_bytes(F2_C0, case_body);
+        state.mem.write_bytes(F2_C1, case_body);
+        state.mem.write_bytes(T1, &tables);
+
+        state.gather(Gather {
+            entry_points: entries
+                .into_iter()
+                .map(|a| EntryPoint::Single(IP::Flat(a)))
+                .collect(),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            state.jump_targets.get(&F2).map(Vec::as_slice),
+            Some(&[F2_C0, F2_C1][..]),
+            "order {entries:x?}: F2's adjacent table T2 must not bleed backward into F1's cases"
+        );
+
+        let part = func::partition(&state.blocks, &state.jump_targets, entries[0], &[]);
+        let native = Kept::new(
+            &part,
+            &state.blocks,
+            &state.taken,
+            &state.resolved_indirect,
+            false,
+            &|_, _| kept::Leaves::No,
+        );
+        let wasm = native.for_wasm(&part, &state.blocks);
+        assert!(
+            !native.keeps(F1_C0) && !native.keeps(F1_C1),
+            "order {entries:x?}: F1's internal switch cases must stay unkept"
+        );
+
+        let cg = super::CodeGen::new(&state, false, false, false);
+        let regions: Vec<_> = part
+            .funcs
+            .iter()
+            .map(|f| cg.try_ir(f, &part, &state.blocks).unwrap())
+            .collect();
+        let resolve = |t: u32| part.owner.get(&t).map(|o| format!("tcc_{o:x}"));
+        let mut plan = crate::llvm::Indirect::default();
+        plan.registers = Some(&crate::calls::X86_64);
+        plan.kept = Some(
+            part.funcs
+                .iter()
+                .map(|f| (f.entry, native.list(f.entry).iter().copied().collect()))
+                .collect(),
+        );
+        plan.kept_wasm = Some(
+            part.funcs
+                .iter()
+                .map(|f| (f.entry, wasm.list(f.entry).iter().copied().collect()))
+                .collect(),
+        );
+        for (name, ll) in super::tcir::modules_for(&regions, &resolve, plan, None) {
+            let target_kept =
+                super::tcir::target_kept_for(&name, Some(&native), Some(&wasm)).unwrap();
+            for pc in crate::llvm::handed(&ll) {
+                assert_eq!(
+                    target_kept.need(&part, pc),
+                    Ok(()),
+                    "order {entries:x?}: {name} handed unkept pc {pc:#x}"
+                );
+            }
+        }
+    }
+}
