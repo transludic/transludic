@@ -832,15 +832,35 @@ fn entry_types_are_checked() {
 }
 
 /// llvm.rs `module_tc_linked`: a module's text for wasm alone (`Indirect::wasm`) is the one for
-/// every target with the shared words' loads made plain, at every place that reads one, and
-/// nothing else.
+/// every target with:
+/// - the shared words' loads made plain, at every place that reads one, and
+/// - RMW helper calls (`@tcir_xchg`, `@tcir_locked`, `@tcir_cmpxchg`, `@tcir_cmpxchg8b`)
+///   bracketed with `fence seq_cst` (issue #2848),
+/// and nothing else.
 pub(crate) fn wasm_loads(ll: &str, wasm: &str) {
     use crate::llvm::{Shared, shared_load};
     let mut want = ll.to_owned();
     for word in [Shared::MaxDepth, Shared::Requests, Shared::Parallel] {
         want = want.replace(shared_load(word, false), shared_load(word, true));
     }
-    if let Some((a, b)) = want.lines().zip(wasm.lines()).find(|(a, b)| a != b) {
+    let is_rmw_call = |l: &str| {
+        l.contains(" = call ")
+            && (l.contains("@tcir_xchg(")
+                || l.contains("@tcir_locked(")
+                || l.contains("@tcir_cmpxchg(")
+                || l.contains("@tcir_cmpxchg8b("))
+    };
+    let mut expected = String::with_capacity(want.len() + 64);
+    for l in want.split_inclusive('\n') {
+        if is_rmw_call(l) {
+            expected.push_str("  fence seq_cst\n");
+            expected.push_str(l);
+            expected.push_str("  fence seq_cst\n");
+        } else {
+            expected.push_str(l);
+        }
+    }
+    if let Some((a, b)) = expected.lines().zip(wasm.lines()).find(|(a, b)| a != b) {
         fail(
             "module_tc_linked",
             format!("the text for wasm has\n{b}\nfor\n{a}"),
@@ -849,7 +869,7 @@ pub(crate) fn wasm_loads(ll: &str, wasm: &str) {
     let left = wasm
         .lines()
         .find(|l| l.contains(" = load atomic ") && l.contains("ptr @tcir_"));
-    if want.len() != wasm.len() || left.is_some() {
+    if expected.len() != wasm.len() || left.is_some() {
         fail(
             "module_tc_linked",
             format!("the text for wasm differs, or loads a runtime word atomically: {left:?}"),

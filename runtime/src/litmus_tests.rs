@@ -152,7 +152,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         "win32/pe-interp/jit/src/llvm.rs",
-        "Op::Fence => {\n                    let _ = writeln!(self.body, \"  fence seq_cst\");",
+        "Op::Fence => {\n                        let _ = writeln!(self.body, \"  fence seq_cst\");",
         "tc IR mfence: dmb ish",
     ),
     (
@@ -199,6 +199,11 @@ const ROWS: &[(&str, &str, &str)] = &[
         "runtime/src/tcir.rs",
         "let mut old = m.atomic_load::<T>(addr);",
         "tc IR other locked ops: atomic_load",
+    ),
+    (
+        "runtime/src/memory.rs",
+        "fn wasm_rmw_fence() {\n    #[cfg(target_arch = \"wasm32\")]\n    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);\n}",
+        "wasm32 LL/SC RMW fence: atomic.fence (dmb ish) around atomic RMWs (#2848)",
     ),
     (
         "runtime/src/tcir.rs",
