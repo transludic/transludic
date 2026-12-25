@@ -1995,6 +1995,7 @@ impl Lx<'_> {
         let mut merged_until = 0;
         let mut converted = None;
         let mut lane_stored: Vec<usize> = Vec::new();
+        let mut lane_loaded: Option<(usize, String)> = None;
         let mut products = None;
         let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
         for v in range {
@@ -2022,22 +2023,47 @@ impl Lx<'_> {
                     self.store_state(S_FTOP, "8");
                 }
                 Op::LoadState(off) => {
-                    let l = self.load_state(*off);
-                    let _ = writeln!(self.body, "  {me} = add i32 {l}, 0");
-                }
-                Op::StoreState(..) if lane_stored.contains(&v) => {}
-                Op::StoreState(off, x) => {
-                    // A whole packed result into its register: one store of the vector, so
-                    // that LLVM keeps the register a vector across blocks (four dword stores
-                    // become four scalars, which it then joins two by two).
-                    if let Some(rest) = packed_store(&b.ops[..end], v, *off, *x) {
-                        lane_stored.extend(rest);
+                    if let Some((at_v, vec_name)) = lane_loaded.take()
+                        && at_v == v
+                    {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me} = extractelement <2 x i32> {vec_name}, i32 1"
+                        );
+                        continue;
+                    }
+                    if self.tc.is_some()
+                        && (S_MM..S_MM + 64).contains(off)
+                        && (*off - S_MM) % 8 == 0
+                        && v + 1 < end
+                        && matches!(b.ops[v + 1], Op::LoadState(o2) if o2 == *off + 4)
+                    {
                         self.n += 1;
                         let p = format!("%b{}_s{}", self.bi, self.n);
                         let (base, o) = self.sbase(*off);
                         let _ = writeln!(
                             self.body,
-                            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {o}\n  store <4 x i32> %b{}_v{x}v, ptr {p}, align 4, !tbaa !2",
+                            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {o}\n  {me}v = load <2 x i32>, ptr {p}, align 4, !tbaa !2\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                        );
+                        lane_loaded = Some((v + 1, format!("{me}v")));
+                        continue;
+                    }
+                    let l = self.load_state(*off);
+                    let _ = writeln!(self.body, "  {me} = add i32 {l}, 0");
+                }
+                Op::StoreState(..) if lane_stored.contains(&v) => {}
+                Op::StoreState(off, x) => {
+                    // A whole packed result into its XMM or MMX register: one store of the
+                    // vector, so LLVM keeps the register a vector across blocks instead of
+                    // splitting into scalar dword stores.
+                    if let Some((nlanes, rest)) = packed_store(&b.ops[..end], v, *off, *x) {
+                        lane_stored.extend_from_slice(&rest[..nlanes - 1]);
+                        self.n += 1;
+                        let p = format!("%b{}_s{}", self.bi, self.n);
+                        let (base, o) = self.sbase(*off);
+                        let _ = writeln!(
+                            self.body,
+                            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {o}\n  store <{nlanes} x i32> %b{}_v{x}v, ptr {p}, align 4, !tbaa !2",
                             self.bi
                         );
                         continue;
@@ -3341,20 +3367,32 @@ fn pack_lanes(s: &mut String, name: &str, lanes: &[String]) -> String {
     prev
 }
 
-/// Whether the store at `at` of `x` to state offset `off` begins a whole packed result's (or
-/// 16-byte load's) four dwords into one XMM register: `x` is the result's dword 0, `off` the
-/// register's first dword, and the other three dwords' stores follow with nothing between
-/// them but the result's `PackedLane`s. Their indices, to skip.
-fn packed_store(ops: &[Op], at: usize, off: u32, x: V) -> Option<[usize; 3]> {
-    if !(S_XMM..S_MM).contains(&off) || (off - S_XMM) % 16 != 0 {
+/// Whether the store at `at` of `x` to state offset `off` begins a whole packed result's
+/// (or wide load's) dwords into one XMM (4 dwords) or MMX (2 dwords) register: `x` is the
+/// result's dword 0, `off` the register's first dword, and the remaining dwords' stores
+/// follow with nothing between them but the result's `PackedLane`s. Returns `(nlanes, rest)`.
+fn packed_store(ops: &[Op], at: usize, off: u32, x: V) -> Option<(usize, [usize; 3])> {
+    let nlanes = if (S_XMM..S_MM).contains(&off) && (off - S_XMM) % 16 == 0 {
+        if !matches!(
+            ops.get(x as usize),
+            Some(Op::Packed { wide: true, op, .. }) if !op.is_mask()
+        ) && !matches!(ops.get(x as usize), Some(Op::Load128(_)))
+        {
+            return None;
+        }
+        4usize
+    } else if (S_MM..S_MM + 64).contains(&off) && (off - S_MM) % 8 == 0 {
+        if !matches!(
+            ops.get(x as usize),
+            Some(Op::Packed { wide: false, op, .. }) if !op.is_mask()
+        ) && !matches!(ops.get(x as usize), Some(Op::Load64(_)))
+        {
+            return None;
+        }
+        2usize
+    } else {
         return None;
-    }
-    if !matches!(
-        ops.get(x as usize),
-        Some(Op::Packed { wide: true, .. } | Op::Load128(_))
-    ) {
-        return None;
-    }
+    };
     let mut rest = [0usize; 3];
     let mut lane = 1u32;
     for (i, op) in ops.iter().enumerate().skip(at + 1) {
@@ -3366,8 +3404,8 @@ fn packed_store(ops: &[Op], at: usize, off: u32, x: V) -> Option<[usize; 3]> {
             {
                 rest[lane as usize - 1] = i;
                 lane += 1;
-                if lane == 4 {
-                    return Some(rest);
+                if lane as usize == nlanes {
+                    return Some((nlanes, rest));
                 }
             }
             _ => return None,
@@ -3399,10 +3437,9 @@ fn packed(
             (n, "i32")
         }
         ShlQ | ShrQ | AddQ | SubQ | MaskPd => (n / 2, "i64"),
-        AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW | UnpackW(_) | MulLW | MulHW
-        | MulHUW | AddW | SubW | AddSW | SubSW | SubUW | MaxSW | MinSW | ShlW | ShrW | SarW => {
-            (2 * n, "i16")
-        }
+        AddUW | AvgW | EqW | GtW | PackSS | PackUS | MaddW | UnpackW(_) | ShufW(..) | MulLW
+        | MulHW | MulHUW | AddW | SubW | AddSW | SubSW | SubUW | MaxSW | MinSW | ShlW | ShrW
+        | SarW => (2 * n, "i16"),
         AddB | SubB | AddSB | SubSB | AddUB | SubUB | AvgB | MinUB | MaxUB | EqB | GtB
         | UnpackB(_) | SadB | MaskB => (4 * n, "i8"),
     };
@@ -3505,6 +3542,17 @@ fn packed(
             let base = if hi { m / 2 } else { 0 };
             let sel = mask(m, &|i| base + i / 2 + (i % 2) * m);
             let _ = writeln!(s, "  {me}r = shufflevector {t} {p}, {t} {q}, {sel}");
+        }
+        ShufW(hi, imm) => {
+            let sel = mask(m, &|i| {
+                let half = if hi { 4 } else { 0 };
+                if i >= half && i < half + 4 {
+                    half + ((imm as usize >> (2 * (i - half))) & 3)
+                } else {
+                    i
+                }
+            });
+            let _ = writeln!(s, "  {me}r = shufflevector {t} {q}, {t} poison, {sel}");
         }
         ShlQ | ShrQ => {
             // PSLLQ and PSRLQ use one full 64-bit count for both lanes.
@@ -3633,6 +3681,14 @@ fn packed(
                 "  {me}w = shufflevector {t} {p}, {t} {q}, {all}\n  {me}x = call {w} @llvm.smin.v{k}{e}({w} {me}w, {w} {hi})\n  {me}y = call {w} @llvm.smax.v{k}{e}({w} {me}x, {w} {lo})\n  {me}r = trunc {w} {me}y to {rt}"
             );
         }
+        MaddW if native_sse && !wide => {
+            // SSE2 pmaddwd on padded 128-bit operands; upper lanes don't interact with lanes 0..2.
+            rt = dv.clone();
+            let _ = writeln!(
+                s,
+                "  {me}pa = shufflevector {t} {p}, {t} poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 poison, i32 poison, i32 poison, i32 poison>\n  {me}pb = shufflevector {t} {q}, {t} poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 poison, i32 poison, i32 poison, i32 poison>\n  {me}pm = call <4 x i32> @llvm.x86.sse2.pmadd.wd(<8 x i16> {me}pa, <8 x i16> {me}pb)\n  {me}r = shufflevector <4 x i32> {me}pm, <4 x i32> poison, <2 x i32> <i32 0, i32 1>"
+            );
+        }
         MaddW => {
             let w = format!("<{m} x i32>");
             let (ev, od) = (mask(n, &|i| 2 * i), mask(n, &|i| 2 * i + 1));
@@ -3686,6 +3742,8 @@ fn tc_base(off: u32) -> (&'static str, u32) {
         ("%vst", off - S_ST)
     } else if (S_XMM..S_MM).contains(&off) {
         ("%vx", off - S_XMM)
+    } else if (S_MM..S_MM + 64).contains(&off) {
+        ("%vs", off - S_MM)
     } else if off >= S_XMM {
         ("%vs", off)
     } else {
@@ -4510,6 +4568,11 @@ pub fn module_tc_linked(
                         op: Packed::CvtPs2Dq(_),
                         ..
                     }
+                    | Op::Packed {
+                        op: Packed::MaddW,
+                        wide: false,
+                        ..
+                    }
             )
         });
     let masks = regions
@@ -4805,6 +4868,9 @@ fn module_tc_inner(
     }
     if s.contains("@llvm.roundeven.f32(") {
         s += "declare float @llvm.roundeven.f32(float)\n";
+    }
+    if s.contains("@llvm.x86.sse2.pmadd.wd(") {
+        s += "declare <4 x i32> @llvm.x86.sse2.pmadd.wd(<8 x i16>, <8 x i16>)\n";
     }
     if s.contains("@llvm.x86.sse2.cvttsd2si(") {
         s += "declare i32 @llvm.x86.sse2.cvttsd2si(<2 x double>)\n";
@@ -5638,7 +5704,7 @@ fn emit_with<'a>(
             .any(|op| matches!(op, Op::LoadState(S_FCC) | Op::StoreState(S_FCC, _)));
     if vmask != 0 {
         if vmask & TC_MM != 0 {
-            let _ = writeln!(entry, "  %vs = alloca [{STATE_SIZE} x i8], align 16");
+            let _ = writeln!(entry, "  %vs = alloca [64 x i8], align 16");
         }
         if vmask & TC_X87 != 0 {
             let _ = writeln!(
@@ -5652,18 +5718,6 @@ fn emit_with<'a>(
                 entry,
                 "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
             );
-        }
-        if vmask & TC_MM != 0 {
-            let _ = writeln!(
-                entry,
-                "  %mmo = load i64, ptr @tcir_mmx_off, align 8\n  %mms = load i64, ptr @tcir_mmx_stride, align 8"
-            );
-            for r in (0..8).filter(|r| vmask & 1 << (8 + r) != 0) {
-                let _ = writeln!(
-                    entry,
-                    "  %mmk{r} = mul i64 %mms, {r}\n  %mmq{r} = add i64 %mmo, %mmk{r}\n  %mmb{r} = getelementptr inbounds i8, ptr %st, i64 %mmq{r}"
-                );
-            }
         }
         if vmask & TC_X87 != 0
             && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
