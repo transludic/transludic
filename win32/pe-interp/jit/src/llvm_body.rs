@@ -913,10 +913,12 @@ impl Lx<'_> {
     }
 
     /// The return address goes where the guest looks for it. Gives the ESP after it.
-    fn push_return(&mut self, me: &str, esp: &str, next: u32) -> String {
+    fn push_return(&mut self, me: &str, sp: V, esp: &str, next: u32) -> String {
+        let _ = writeln!(self.body, "  {me}sp = sub i32 {esp}, 4");
+        let slot = self.return_slot(sp, me);
         let _ = writeln!(
             self.body,
-            "  {me}sp = sub i32 {esp}, 4\n  {me}spz = zext i32 {me}sp to i64\n  {me}spp = getelementptr i8, ptr %mem, i64 {me}spz\n  store i32 {}, ptr {me}spp, align 1, !tbaa !4",
+            "  store i32 {}, ptr {slot}, align 1, !tbaa !4",
             next as i32
         );
         format!("{me}sp")
@@ -1304,7 +1306,7 @@ impl Lx<'_> {
         let target = self.constant(c.exit.pc);
         let next = c.exit.next;
         let mut regs = self.regs(&c.exit.state);
-        regs[ESP] = self.push_return(me, &regs[ESP], next);
+        regs[ESP] = self.push_return(me, c.exit.state[ESP], &regs[ESP], next);
         if c.cont.is_some() && self.primary_target(target).is_some() {
             let live = self.call_live(c.exit.at);
             if live != crate::facts::ALL {

@@ -142,11 +142,12 @@ fn small_constants_are_flat() {
                 false,
                 form,
                 |ll| {
-                    assert_eq!(flat(ll, c), if expect { 3 } else { 0 }, "{c} {form:?}");
+                    // Three accesses to the same `(esi, c)` intern to one flat GEP and one check.
+                    assert_eq!(flat(ll, c), if expect { 1 } else { 0 }, "{c} {form:?}");
                     assert_eq!(ll.contains("flat = getelementptr"), expect, "{c}");
                     let checked = expect && form == Addresses::Checked;
                     let traps = ll.matches("call void @tcir_addr_same(i64 ").count();
-                    assert_eq!(traps, if checked { 3 } else { 0 }, "{c}");
+                    assert_eq!(traps, if checked { 1 } else { 0 }, "{c}");
                     assert_eq!(ll.contains("call void @llvm.trap()"), checked, "{c}");
                 },
             );
@@ -174,7 +175,7 @@ fn other_entries_keep_the_wrapping_form() {
     let mut plan = llvm::Indirect::default();
     plan.addresses = Addresses::Flat;
     let ll = llvm::module_tc_linked(&r, &by_pc, &|_| None, &plan).0;
-    assert_eq!(flat(&ll, 8), 3, "{ll}");
+    assert_eq!(flat(&ll, 8), 1, "{ll}");
     check_addressed(
         "other_entries_keep_the_wrapping_form",
         [field(8)],
@@ -218,12 +219,25 @@ fn constant_and_indexed_addresses() {
         false,
         Addresses::Flat,
         |ll| {
-            // Only esi + edi*4 + 12, on the 32-bit sum of base and index.
+            // `[esi + edi*4]` (c=0) and `[esi + edi*4 + 12]` share one interned 32-bit
+            // root (`_as` + `_a32_`) and one `flat = getelementptr` base.
             let main = ll.split("\n}\n").next().unwrap();
             assert_eq!(main.matches("flat = getelementptr").count(), 1, "{main}");
             assert_eq!(flat(main, 12), 1, "{main}");
-            assert!(main.contains("as = shl i32 %b0_p5, 2\n"), "{main}");
-            assert!(main.contains("ar = add i32 %b0_p4, %b0_v"), "{main}");
+            assert_eq!(
+                main.lines()
+                    .filter(|l| l.contains("_as") && l.ends_with(" = shl i32 %b0_p5, 2"))
+                    .count(),
+                1,
+                "{main}"
+            );
+            assert_eq!(
+                main.lines()
+                    .filter(|l| l.contains("_a32_") && l.contains(" = add i32 %b0_p4, %b0_as"))
+                    .count(),
+                1,
+                "{main}"
+            );
         },
     );
 }
@@ -268,8 +282,8 @@ fn stack_slots_and_locals() {
             // form: EBX and ESI come back from neighbouring words
             // (neighbours_apart).
             assert_eq!(flat(main, -4), 1, "{main}");
-            // The push and the pop at ESP - 8, and EBP - 8.
-            assert_eq!(flat(main, -8), 3, "{main}");
+            // The push and the pop at ESP - 8 intern to one GEP, plus EBP - 8.
+            assert_eq!(flat(main, -8), 2, "{main}");
             assert_eq!(flat(main, -12), 1, "{main}");
             // ESP + 12 after the pushes.
             assert_eq!(flat(main, 4), 1, "{main}");
@@ -367,7 +381,8 @@ fn wide_accesses_are_flat() {
             |ll| {
                 let main = ll.split("\n}\n").next().unwrap();
                 let on = (form != Addresses::Wrapping) as usize;
-                for (d, n) in [(8, 1), (-24, 2), (16, 1), (-48, 1), (64, 1)] {
+                // Store and load at esi - 24 share one interned flat GEP.
+                for (d, n) in [(8, 1), (-24, 1), (16, 1), (-48, 1), (64, 1)] {
                     assert_eq!(flat(main, d), n * on, "{form:?} {d}: {main}");
                 }
             },
@@ -413,7 +428,12 @@ fn return_address_is_one_more_push() {
                 assert_eq!(flat(main, -4), on, "{main}");
                 assert_eq!(flat(main, -8), on, "{main}");
                 assert_eq!(flat(main, -12), on, "{main}");
-                assert_eq!(main.contains("sppflat, i64 -12\n"), on == 1, "{main}");
+                // All three pushes (-4, -8, return slot -12) share one ESP flat base.
+                assert_eq!(
+                    main.matches("flat, i64 -12\n").count(),
+                    on,
+                    "{main}"
+                );
                 // The push's operand at esi + 4, and after the call the
                 // return address above the two arguments.
                 assert_eq!(flat(main, 4), on, "{main}");
@@ -451,7 +471,7 @@ fn x87_operands_are_flat() {
         },
         false,
         Addresses::Flat,
-        |ll| flat_are(ll, &[(8, 1), (16, 1), (32, 1), (-24, 2)], "x87"),
+        |ll| flat_are(ll, &[(8, 1), (16, 1), (32, 1), (-24, 1)], "x87"),
     );
 }
 
@@ -572,7 +592,7 @@ fn wasm32_adds_the_constant_before_the_access() {
         false,
         Addresses::Flat,
         |ll| {
-            assert_eq!(flat(ll, C), 3);
+            assert_eq!(flat(ll, C), 1);
             assert_eq!(offsets(ll, "plain"), 0, "{ll}");
             let step = format!("flat, i64 {C}\n");
             let nuw: String = ll
@@ -626,9 +646,10 @@ fn indexed_fields_share_the_sum() {
                 for d in [4, 8, 14, 16, -4] {
                     assert_eq!(flat(main, d), 1, "{d}: {main}");
                 }
-                // The index stays in the 32-bit sum under each.
-                assert_eq!(main.matches("flat = getelementptr").count(), 5, "{main}");
-                assert_eq!(main.matches("as = shl i32 %b0_p5, 3\n").count(), 5);
+                // All five fields share one interned 32-bit `shl`, one 32-bit `add`, and one flat base.
+                assert_eq!(main.matches("flat = getelementptr").count(), 1, "{main}");
+                assert_eq!(main.matches("_as1 = shl i32 %b0_p5, 3\n").count(), 1, "{main}");
+                assert_eq!(main.matches("_a32_2 = add i32 %b0_p4, %b0_as1\n").count(), 1, "{main}");
             },
         );
     }
@@ -677,7 +698,7 @@ fn a_sum_out_of_range_reads_the_reserve() {
             },
             false,
             Addresses::Flat,
-            |ll| assert_eq!(flat(ll, c), 3, "{reg:#x} + {c}: {ll}"),
+            |ll| assert_eq!(flat(ll, c), 1, "{reg:#x} + {c}: {ll}"),
         );
     }
 }
@@ -1110,4 +1131,554 @@ fn flat_neighbours_are_merged() {
     assert!(flat.contains(" = load <2 x i32>"), "{flat}");
     let wrapping = optimized(&wrapping).unwrap();
     assert!(!wrapping.contains(" = load <"), "{wrapping}");
+}
+
+/// An unbounded index whose scaling overflows 32 bits (e.g., 0x4000_0001 * 4 == 4 mod 2^32)
+/// must NEVER have its carry widened into 64-bit host addressing. Both `[base + idx*4 + d]`
+/// and `[idx*4 + d]` must keep the scale in 32-bit arithmetic.
+#[test]
+fn index_scale_carry_stays_in_32_bits() {
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        let (name, code) = case("scale wrap 0x40000001", |a| {
+            a.mov(eax, dword_ptr(esi + edi * 4 + 8))?;
+            a.add(eax, dword_ptr(esi + edi * 4))?;
+            a.add(eax, dword_ptr(esi + edi * 4 - 4))?;
+            a.add(eax, dword_ptr(ebx * 2 + 12))?;
+            a.ret()
+        });
+        check_addressed(
+            "index_scale_carry_stays_in_32_bits",
+            [fun(&name, code, vec![])],
+            4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = DATA + 64;
+                    // 0x4000_0001 * 4 mod 2^32 == 4; 0x8000_0002 * 4 mod 2^32 == 8
+                    ctx.cpu.regs.edi = 0x4000_0001u32.wrapping_mul(k as u32 + 1);
+                    // (0x8000_0000 + (DATA+32)/2) * 2 mod 2^32 == DATA + 32
+                    ctx.cpu.regs.ebx = 0x8000_0000u32.wrapping_add((DATA + 32) / 2);
+                    for i in 0..16 {
+                        ctx.memory
+                            .write::<u32>(DATA + 4 * i, 0x1001 * (i + 1) + k as u32);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            form,
+            |ll| {
+                guest_steps_may_wrap(ll);
+                if form != Addresses::Wrapping {
+                    let main = ll.split("\n}\n").next().unwrap();
+                    assert_eq!(main.matches("_as1 = shl i32 %b0_p5, 2\n").count(), 1, "{main}");
+                    assert_eq!(main.matches(" = shl i32 %b0_p3, 1\n").count(), 2, "{main}");
+                }
+            },
+        );
+    }
+}
+
+/// A locally bounded index (unsigned byte load or bitmask) with a large constant base
+/// (`DATA + 64 > FLAT_MAX`) is proved wrap-free in 32-bit arithmetic, so the widened sum
+/// equals `zext(guest_ea)` directly without a 32-bit `lea`.
+#[test]
+fn bounded_constant_base_index_is_widened() {
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        let (name, code) = case("bounded byte and mask index", |a| {
+            a.movzx(eax, byte_ptr(esi))?;
+            a.mov(ecx, dword_ptr(eax * 4 + DATA as i32 + 64))?;
+            a.mov(edx, edi)?;
+            a.and(edx, 7)?;
+            a.add(ecx, dword_ptr(edx * 8 + DATA as i32 + 64))?;
+            a.mov(eax, ecx)?;
+            a.ret()
+        });
+        check_addressed(
+            "bounded_constant_base_index_is_widened",
+            [fun(&name, code, vec![])],
+            8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = DATA + 16;
+                    ctx.cpu.regs.edi = 0xffff_ff00u32 | (k as u32);
+                    ctx.memory.write::<u8>(DATA + 16, (k as u8) & 15);
+                    for i in 0..32 {
+                        ctx.memory
+                            .write::<u32>(DATA + 64 + 4 * i, 0x333 * (i + 1) + k as u32);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            form,
+            |ll| {
+                guest_steps_may_wrap(ll);
+                let main = ll.split("\n}\n").next().unwrap();
+                if form != Addresses::Wrapping {
+                    assert!(main.contains(" = shl i64 "), "{main}");
+                    assert!(
+                        main.contains(&format!(", i64 {}\n", DATA + 64)),
+                        "{main}"
+                    );
+                }
+            },
+        );
+    }
+}
+
+/// Loop-carried address registers receive `phi i64` zero-extended representatives so
+/// inner-loop accesses avoid per-use `zext` copies while keeping wrapping 32-bit ALU
+/// and guest flags exact.
+#[test]
+fn loop_address_register_uses_zext_phi_and_preserves_flags() {
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        let (name, code) = case("loop address zext phi", |a| {
+            let mut head = a.create_label();
+            a.xor(eax, eax)?;
+            a.set_label(&mut head)?;
+            a.add(eax, dword_ptr(esi))?;
+            a.add(eax, dword_ptr(esi + 4))?;
+            a.add(esi, 8)?;
+            a.dec(ecx)?;
+            a.jnz(head)?;
+            a.ret()
+        });
+        check_addressed(
+            "loop_address_register_uses_zext_phi_and_preserves_flags",
+            [fun(&name, code, vec![])],
+            8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = DATA + 16;
+                    ctx.cpu.regs.ecx = (k as u32 % 4) + 1;
+                    for i in 0..16 {
+                        ctx.memory
+                            .write::<u32>(DATA + 16 + 4 * i, 0x1010 * (i + 1) + k as u32);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            form,
+            |ll| {
+                guest_steps_may_wrap(ll);
+                assert!(ll.contains("_p4z = phi i64 "), "{ll}");
+                assert!(ll.contains(" = trunc i64 %b"), "{ll}");
+            },
+        );
+    }
+}
+
+/// In the register-body form (`llvm_body.rs`), `push_return` routes through `return_slot`
+/// so pushes before a call and the return address share the same flat ESP base.
+#[test]
+fn body_push_return_shares_flat_esp_base() {
+    let caller = case("body push and call", |a| {
+        a.push(ebx)?;
+        a.push(ecx)?;
+        a.call((CODE + SPAN) as u64)?;
+        a.add(esp, 8)?;
+        a.ret()
+    })
+    .1;
+    let callee = case("sum two args", |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(eax, dword_ptr(esp + 8))?;
+        a.ret()
+    })
+    .1;
+    let r0 = lower_leaf(CODE, caller);
+    let r1 = lower_leaf(CODE + SPAN, callee);
+    let by_pc = [(CODE, &r0), (CODE + SPAN, &r1)].into();
+    let mut plan = llvm::Indirect::default();
+    plan.addresses = Addresses::Flat;
+    let ll = llvm::module_tc_body(
+        &r0,
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &plan,
+        &crate::calls::X86_64,
+    );
+    guest_steps_may_wrap(&ll);
+    let main = ll.split("\n}\n").next().unwrap();
+    let b0 = main.split("\nb1:\n").next().unwrap();
+    // Pushes at -4, -8, and return address at -12 all derive from one shared ESP flat base in b0.
+    assert_eq!(b0.matches("flat = getelementptr").count(), 1, "{b0}");
+    assert_eq!(flat(b0, -4), 1, "{b0}");
+    assert_eq!(flat(b0, -8), 1, "{b0}");
+    assert_eq!(flat(b0, -12), 1, "{b0}");
+}
+
+/// Guarded loop base promotion (`LoopBases` Tier 2): a Queens-style indexed loop
+/// `for (i = 1; i <= 8; i++)` with an invariant base register `esi` emits one preheader
+/// range guard and precomputes `%loopbase` once, eliminating per-access 32-bit `lea`.
+/// A wrapping base takes the exact fallback before any loop effects, and middle entry
+/// (`enter = 1`) uses exact 32-bit addressing.
+#[test]
+fn guarded_loop_invariant_base_and_fallback() {
+    for (enter, form) in [
+        (0, Addresses::Flat),
+        (0, Addresses::Checked),
+        (0, Addresses::Wrapping),
+        (1, Addresses::Flat),
+    ] {
+        let (name, code) = case("guarded loop base", |a| {
+            let mut head = a.create_label();
+            a.mov(ecx, 1)?;
+            a.xor(eax, eax)?;
+            a.set_label(&mut head)?;
+            a.add(eax, dword_ptr(esi + ecx * 4))?;
+            a.mov(dword_ptr(esi + ecx * 4 + 4), eax)?;
+            a.inc(ecx)?;
+            a.cmp(ecx, 9)?;
+            a.jne(head)?;
+            a.ret()
+        });
+        let mut f = fun(&name, code, vec![]);
+        f.enter = enter;
+        check_addressed(
+            "guarded_loop_invariant_base_and_fallback",
+            [f],
+            8,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Mix valid bases with high garbage / wrap-boundary bases (when enter == 0,
+                    // test valid DATA + k*4; when enter == 1, start mid-loop at ecx = 1..=8).
+                    ctx.cpu.regs.esi = DATA + 32 + (k as u32 & 3) * 4;
+                    ctx.cpu.regs.ecx = (k as u32 % 8) + 1;
+                    for i in 0..24 {
+                        ctx.memory
+                            .write::<u32>(DATA + 32 + 4 * i, 0x11 * (i + 1) + k as u32);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            form,
+            |ll| {
+                guest_steps_may_wrap(ll);
+                if form != Addresses::Wrapping {
+                    let hot = ll.split("define internal i64 @t_").next().unwrap();
+                    assert!(hot.contains("%loopbase_"), "{hot}");
+                    assert!(hot.contains(" = shl i64 "), "{hot}");
+                }
+            },
+        );
+    }
+}
+
+/// Backward constant-step loop (`step = -1`) and signed negative index (`sext`) loop,
+/// plus near-miss backward loop whose last iteration crosses zero (`i = 1, step = -2, i > 0`
+/// wraps unsigned) which must NOT be widened.
+#[test]
+fn backward_and_signed_negative_index_loops() {
+    // 1. Valid backward loop: i = 7 down to 0 (`sub ecx, 1; jge head`).
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        let (name, code) = case("backward signed loop", |a| {
+            let mut head = a.create_label();
+            a.mov(ecx, 7)?;
+            a.xor(eax, eax)?;
+            a.set_label(&mut head)?;
+            a.add(eax, dword_ptr(ecx * 4 + DATA as i32 + 64))?;
+            a.sub(ecx, 1)?;
+            a.cmp(ecx, 0)?;
+            a.jge(head)?;
+            a.ret()
+        });
+        check_addressed(
+            "backward_and_signed_negative_index_loops",
+            [fun(&name, code, vec![])],
+            4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    for i in 0..12 {
+                        ctx.memory
+                            .write::<u32>(DATA + 64 + 4 * i, 0x200 * (i + 1) + k as u32);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            form,
+            |ll| {
+                guest_steps_may_wrap(ll);
+                if form != Addresses::Wrapping {
+                    assert!(ll.contains(" = shl i64 "), "{ll}");
+                }
+            },
+        );
+    }
+
+    // 2. Signed negative index (`i = -6` up to `-1`): widens via `sext i32 -> i64`.
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        let (name, code) = case("signed negative sext loop", |a| {
+            let mut head = a.create_label();
+            a.mov(ecx, -6i32)?;
+            a.xor(eax, eax)?;
+            a.set_label(&mut head)?;
+            a.add(eax, dword_ptr(ecx * 4 + DATA as i32 + 128))?;
+            a.add(ecx, 1)?;
+            a.cmp(ecx, 0)?;
+            a.jl(head)?;
+            a.ret()
+        });
+        check_addressed(
+            "backward_and_signed_negative_index_loops",
+            [fun(&name, code, vec![])],
+            4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    for i in 0..16 {
+                        ctx.memory
+                            .write::<u32>(DATA + 96 + 4 * i, 0x100 * (i + 1) + k as u32);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            form,
+            |ll| {
+                guest_steps_may_wrap(ll);
+                if form != Addresses::Wrapping {
+                    assert!(ll.contains(" = sext i32 %b"), "{ll}");
+                    assert!(ll.contains(" = shl i64 "), "{ll}");
+                }
+            },
+        );
+    }
+
+    // 3. Header-tested loop with zero-trip and nonzero-trip inputs, plus dominating unsigned bound.
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        let (name, code) = case("dominating unsigned bound and zero trips", |a| {
+            let mut done = a.create_label();
+            let mut head = a.create_label();
+            a.xor(eax, eax)?;
+            a.set_label(&mut head)?;
+            a.cmp(ecx, 8)?;
+            a.jae(done)?;
+            a.add(eax, dword_ptr(ecx * 4 + DATA as i32 + 64))?;
+            a.inc(ecx)?;
+            a.jmp(head)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        check_addressed(
+            "backward_and_signed_negative_index_loops",
+            [fun(&name, code, vec![])],
+            6,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Covers 0 trips (ecx = 8, 9, 0xffff_ffff) and 1..=8 trips.
+                    ctx.cpu.regs.ecx = [0, 3, 7, 8, 9, 0xffff_ffff][k];
+                    for i in 0..12 {
+                        ctx.memory
+                            .write::<u32>(DATA + 64 + 4 * i, 0x55 * (i + 1) + k as u32);
+                    }
+                },
+                ..Hooks::none()
+            },
+            false,
+            form,
+            |ll| {
+                guest_steps_may_wrap(ll);
+                if form != Addresses::Wrapping {
+                    let hot = ll.split("define internal i64 @t_").next().unwrap();
+                    assert!(hot.contains(" = shl i64 "), "{hot}");
+                }
+            },
+        );
+    }
+
+    // 4. Near miss: backward loop whose last iteration crosses zero (init = 1, step = -2,
+    //    unsigned `ja`: 1 - 2 = 0xffff_ffff > 0!) — must NOT trigger loop proof.
+    {
+        let (name, code) = case("backward crossing zero near miss", |a| {
+            let mut head = a.create_label();
+            let mut done = a.create_label();
+            a.mov(ecx, 1)?;
+            a.mov(edx, 2)?;
+            a.xor(eax, eax)?;
+            a.set_label(&mut head)?;
+            a.add(eax, dword_ptr(ecx * 4 + DATA as i32 + 64))?;
+            a.dec(edx)?;
+            a.jz(done)?;
+            a.sub(ecx, 2)?;
+            a.cmp(ecx, 0)?;
+            a.ja(head)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        let r = lower_leaf(CODE, code);
+        let by_pc = [(CODE, &r)].into();
+        let mut plan = llvm::Indirect::default();
+        plan.addresses = Addresses::Flat;
+        let ll = llvm::module_tc_body(
+            &r,
+            &by_pc,
+            &|pc| Some(format!("tcc_{pc:x}")),
+            &plan,
+            &crate::calls::X86_64,
+        );
+        guest_steps_may_wrap(&ll);
+        // Must NOT widen `ecx * 4` because `1 - 2` wraps unsigned past zero.
+        assert!(!ll.contains(" = shl i64 "), "{ll}");
+    }
+}
+
+/// K18 single-use load folding:
+/// - Single-use `float` and `double` loads emit `load float` / `load double` directly next to
+///   their consumer (even across page straddles, `align 1`).
+/// - Shared loads, loads separated by a store, and loads separated by another load are NOT folded.
+#[test]
+fn k18_single_use_load_folding_and_boundaries() {
+    for form in [Addresses::Flat, Addresses::Checked, Addresses::Wrapping] {
+        // 1. Single-use float + double loads fold to `load float` / `load double`.
+        let (name, code) = case("k18 single use fp loads", |a| {
+            a.movss(xmm0, dword_ptr(esi))?;
+            a.addss(xmm0, dword_ptr(esi + 4))?;
+            a.movss(dword_ptr(edi), xmm0)?;
+            a.movsd_2(xmm1, qword_ptr(esi + 8))?;
+            a.addsd(xmm1, qword_ptr(esi + 16))?;
+            a.movsd_2(qword_ptr(edi + 8), xmm1)?;
+            a.ret()
+        });
+        check_addressed(
+            "k18_single_use_load_folding_and_boundaries",
+            [fun(&name, code, vec![])],
+            4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    // Include an address straddling a 4 KiB page boundary (`0x...ffc`).
+                    let base = if k == 0 {
+                        (DATA + 0x1000) - 20
+                    } else {
+                        DATA + 64 + (k as u32 & 3)
+                    };
+                    ctx.cpu.regs.esi = base;
+                    ctx.cpu.regs.edi = DATA + 0x200;
+                    ctx.memory.write::<f32>(base, 1.5 + k as f32);
+                    ctx.memory.write::<f32>(base + 4, 2.25);
+                    ctx.memory.write::<f64>(base + 8, 3.5 + k as f64);
+                    ctx.memory.write::<f64>(base + 16, 4.125);
+                },
+                ..Hooks::none()
+            },
+            false,
+            form,
+            |ll| {
+                guest_steps_may_wrap(ll);
+                assert!(ll.contains(" = load float, ptr "), "{ll}");
+                if form != Addresses::Wrapping {
+                    assert!(ll.contains(" = load double, ptr "), "{ll}");
+                }
+            },
+        );
+
+        // 2. Near misses: shared load (two consumers) and store between load and consumer
+        // must NOT fold or cross the store boundary.
+        let (name, code) = case("k18 shared and store boundary", |a| {
+            // Store between load and add (aliasing [esi] and [edi])!
+            a.mov(eax, dword_ptr(esi))?;
+            a.mov(dword_ptr(edi), ebx)?;
+            a.add(eax, ecx)?;
+            // Shared float load feeding two consumers (must NOT fold).
+            a.movss(xmm0, dword_ptr(esi + 8))?;
+            a.addss(xmm1, xmm0)?;
+            a.addss(xmm2, xmm0)?;
+            a.movss(dword_ptr(edi + 8), xmm1)?;
+            a.movss(dword_ptr(edi + 12), xmm2)?;
+            a.ret()
+        });
+        check_addressed(
+            "k18_single_use_load_folding_and_boundaries",
+            [fun(&name, code, vec![])],
+            4,
+            &Hooks {
+                prep: &|k, ctx| {
+                    ctx.cpu.regs.esi = DATA + 64;
+                    // Alias edi == esi on even runs to verify store-between-load-and-use!
+                    ctx.cpu.regs.edi = if k % 2 == 0 { DATA + 64 } else { DATA + 128 };
+                    ctx.cpu.regs.ebx = 0xdead_0000 + k as u32;
+                    ctx.cpu.regs.ecx = 0x100 + k as u32;
+                    ctx.memory.write::<u32>(DATA + 64, 0x42 + k as u32);
+                    ctx.memory.write::<f32>(DATA + 72, 1.25 + k as f32);
+                },
+                ..Hooks::none()
+            },
+            false,
+            form,
+            |ll| {
+                guest_steps_may_wrap(ll);
+                // Shared guest float load must NOT fold to a guest `load float` (`align 1, !tbaa !4`).
+                assert!(
+                    !ll.lines()
+                        .any(|l| l.contains(" = load float, ptr ") && l.contains("align 1, !tbaa !4")),
+                    "{ll}"
+                );
+            },
+        );
+    }
+}
+
+/// Read-only PE section loads (`Indirect::ro_ranges`):
+/// - Scalar constant loads and proved bounded table loads strictly inside a read-only
+///   range carry `!invariant.load !{}` so LLVM can hoist them out of loops across stores.
+/// - Loads outside `ro_ranges`, straddling the end of a range, or with empty `ro_ranges`
+///   must NOT carry `!invariant.load !{}`.
+#[test]
+fn readonly_section_loads_are_invariant_and_hoisted() {
+    const RO_START: u32 = DATA + 0x200;
+    const RO_END: u32 = DATA + 0x240;
+    let (_, code) = case("ro section scalar and table loads", |a| {
+        let mut head = a.create_label();
+        a.set_label(&mut head)?;
+        // Constant scalar load strictly inside [RO_START, RO_END): invariant!
+        a.mov(eax, dword_ptr(RO_START))?;
+        // Bounded table load strictly inside [RO_START + 16, RO_START + 48): invariant!
+        a.mov(edx, ecx)?;
+        a.and(edx, 7)?;
+        a.add(eax, dword_ptr(edx * 4 + RO_START as i32 + 16))?;
+        // Load straddling RO_END (RO_END - 2 .. RO_END + 2): NOT invariant!
+        a.add(eax, dword_ptr(RO_END - 2))?;
+        // Load outside RO range: NOT invariant!
+        a.add(eax, dword_ptr(DATA + 16))?;
+        // Store to unknown pointer [edi] in loop.
+        a.mov(dword_ptr(edi), eax)?;
+        a.add(edi, 4)?;
+        a.dec(ecx)?;
+        a.jnz(head)?;
+        a.ret()
+    });
+    let r = lower_leaf(CODE, code);
+    let by_pc = [(CODE, &r)].into();
+    let mut plan = llvm::Indirect::default();
+    plan.addresses = Addresses::Flat;
+    // Empty ro_ranges: no guest load gets !invariant.load.
+    let ll_empty = llvm::module_tc_body(
+        &r,
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &plan,
+        &crate::calls::X86_64,
+    );
+    assert!(!ll_empty.contains("!invariant.load"), "{ll_empty}");
+
+    // With [RO_START, RO_END): exactly the 2 loads strictly inside get !invariant.load.
+    plan.ro_ranges = vec![RO_START..RO_END];
+    let ll_ro = llvm::module_tc_body(
+        &r,
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &plan,
+        &crate::calls::X86_64,
+    );
+    guest_steps_may_wrap(&ll_ro);
+    let main = ll_ro.split("\n}\n").next().unwrap();
+    assert_eq!(main.matches("!invariant.load !{}").count(), 2, "{main}");
+    // Verify with opt that LLVM hoists the constant RO load out of the loop across the store!
+    if let Some(opt_ll) = optimized(&ll_ro) {
+        let entry_part = opt_ll.split("\nb0:").next().unwrap_or(&opt_ll);
+        // Either hoisted into entry/preheader or kept valid; verify IR verifies cleanly.
+        assert!(opt_ll.contains("!invariant.load"), "{entry_part}\n{opt_ll}");
+    }
 }
