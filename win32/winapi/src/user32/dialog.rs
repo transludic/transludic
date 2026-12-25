@@ -506,6 +506,396 @@ pub fn GetNextDlgGroupItem(ctx: &mut Context, hDlg: HWND, hCtl: HWND, bPrevious:
     ret
 }
 
+/// Wine: dlls/user32/dialog.c DIALOG_DlgDirListW / DIALOG_DlgDirListA.
+#[allow(clippy::too_many_arguments)]
+fn dlg_dir_list(
+    ctx: &mut Context,
+    hdlg: HWND,
+    spec_ptr: u32,
+    id_lbox: i32,
+    id_static: i32,
+    mut attrib: u32,
+    wide: bool,
+    combo: bool,
+) -> i32 {
+    const DDL_DIRECTORY: u32 = 0x0010;
+    const DDL_DRIVES: u32 = 0x4000;
+    const DDL_EXCLUSIVE: u32 = 0x8000;
+    const DDL_POSTMSGS: u32 = 0x2000;
+    const ERROR_NO_WILDCARD_CHARACTERS: u32 = 1417;
+    const LB_RESETCONTENT: u32 = 0x0184;
+    const LB_DIR: u32 = 0x018d;
+    const CB_RESETCONTENT: u32 = 0x014b;
+    const CB_DIR: u32 = 0x0145;
+
+    let set_cwd = |ctx: &mut Context, s: &str| -> bool {
+        let mut bytes: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        bytes.extend_from_slice(&[0, 0]);
+        super::controls::with_guest_bytes(ctx, &bytes, |ctx, at| {
+            crate::kernel32::SetCurrentDirectoryW(ctx, Ptr::new(at))
+        })
+    };
+
+    let orig = if spec_ptr == 0 {
+        None
+    } else if wide {
+        super::guestmem::str_w(&ctx.memory, spec_ptr)
+    } else {
+        super::guestmem::str_a(&ctx.memory, spec_ptr)
+    };
+
+    let mask: String = match orig.as_deref() {
+        None | Some("") => "*".to_string(),
+        Some(spec) => {
+            if set_cwd(ctx, spec) {
+                "*".to_string()
+            } else {
+                if !spec.contains('*') && !spec.contains('?') {
+                    crate::kernel32::set_last_error(ERROR_NO_WILDCARD_CHARACTERS);
+                    return 0;
+                }
+                let sep_pos = spec.rfind(['\\', '/']).or_else(|| spec.find(':'));
+                if let Some(pos) = sep_pos {
+                    let next = pos.saturating_add(1);
+                    let (dir, rest) = if spec.as_bytes().get(pos) == Some(&b':') {
+                        (
+                            spec.get(..next).unwrap_or(""),
+                            spec.get(next..).unwrap_or(""),
+                        )
+                    } else if pos == 0 {
+                        (spec.get(..1).unwrap_or(""), spec.get(1..).unwrap_or(""))
+                    } else {
+                        (
+                            spec.get(..pos).unwrap_or(""),
+                            spec.get(next..).unwrap_or(""),
+                        )
+                    };
+                    if !set_cwd(ctx, dir) {
+                        return 0;
+                    }
+                    rest.to_string()
+                } else {
+                    spec.to_string()
+                }
+            }
+        }
+    };
+
+    let post = attrib & DDL_POSTMSGS != 0;
+    let send_or_post = |ctx: &mut Context, hwnd: HWND, msg: u32, w: u32, l: u32| {
+        if post {
+            super::PostMessageW(ctx, hwnd, msg, w, l);
+        } else {
+            super::SendMessageW(ctx, hwnd, msg, w, l);
+        }
+    };
+
+    if id_lbox != 0 {
+        let lb = super::GetDlgItem(ctx, hdlg, id_lbox);
+        if !lb.is_null() {
+            if attrib == DDL_DRIVES {
+                attrib |= DDL_EXCLUSIVE;
+            }
+            let reset_msg = if combo {
+                CB_RESETCONTENT
+            } else {
+                LB_RESETCONTENT
+            };
+            let dir_msg = if combo { CB_DIR } else { LB_DIR };
+            send_or_post(ctx, lb, reset_msg, 0, 0);
+
+            let send_dir = |ctx: &mut Context, flags: u32, pat: &str| {
+                let mut bytes: Vec<u8> = pat.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                bytes.extend_from_slice(&[0, 0]);
+                super::controls::with_guest_bytes(ctx, &bytes, |ctx, at| {
+                    send_or_post(ctx, lb, dir_msg, flags, at);
+                });
+            };
+            if attrib & DDL_DIRECTORY != 0 {
+                if attrib & DDL_EXCLUSIVE == 0 {
+                    send_dir(ctx, attrib & !(DDL_DIRECTORY | DDL_DRIVES), &mask);
+                }
+                send_dir(
+                    ctx,
+                    (attrib & (DDL_DIRECTORY | DDL_DRIVES)) | DDL_EXCLUSIVE,
+                    "*.*",
+                );
+            } else {
+                send_dir(ctx, attrib, &mask);
+            }
+        }
+    }
+
+    let upper_mask = mask.to_uppercase();
+    if id_static != 0 {
+        let st = super::GetDlgItem(ctx, hdlg, id_static);
+        if !st.is_null() {
+            super::controls::with_guest_bytes(ctx, &[0u8; 520], |ctx, at| {
+                let n = crate::kernel32::GetCurrentDirectoryW(ctx, 260, Ptr::new(at));
+                if n > 0 && n < 260 {
+                    let s = super::guestmem::str_w(&ctx.memory, at).unwrap_or_default();
+                    let lower: Vec<u8> = s
+                        .to_lowercase()
+                        .encode_utf16()
+                        .flat_map(|u| u.to_le_bytes())
+                        .chain([0, 0])
+                        .collect();
+                    crate::guest::write_user(&mut ctx.memory, at, &lower);
+                    SetDlgItemTextW(ctx, hdlg, id_static, Ptr::new(at));
+                }
+            });
+        }
+    }
+
+    if spec_ptr != 0 {
+        if wide {
+            let out: Vec<u8> = upper_mask
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .chain([0, 0])
+                .collect();
+            crate::guest::write_user(&mut ctx.memory, spec_ptr, &out);
+        } else {
+            let mut out = upper_mask.into_bytes();
+            out.push(0);
+            crate::guest::write_user(&mut ctx.memory, spec_ptr, &out);
+        }
+    }
+    1
+}
+
+/// Wine: dlls/user32/dialog.c DIALOG_DlgDirSelect.
+fn dlg_dir_select(
+    ctx: &mut Context,
+    hdlg: HWND,
+    out_ptr: u32,
+    len: i32,
+    id: i32,
+    wide: bool,
+    combo: bool,
+) -> bool {
+    const LB_GETCURSEL: u32 = 0x0188;
+    const LB_GETTEXT: u32 = 0x0189;
+    const LB_GETTEXTLEN: u32 = 0x018a;
+    const CB_GETCURSEL: u32 = 0x0147;
+    const CB_GETLBTEXT: u32 = 0x0148;
+    const CB_GETLBTEXTLEN: u32 = 0x0149;
+
+    let lb = super::GetDlgItem(ctx, hdlg, id);
+    if lb.is_null() {
+        return false;
+    }
+    let item = super::SendMessageW(
+        ctx,
+        lb,
+        if combo { CB_GETCURSEL } else { LB_GETCURSEL },
+        0,
+        0,
+    ) as i32;
+    if item < 0 {
+        return false;
+    }
+    let size = super::SendMessageW(
+        ctx,
+        lb,
+        if combo {
+            CB_GETLBTEXTLEN
+        } else {
+            LB_GETTEXTLEN
+        },
+        item as u32,
+        0,
+    ) as i32;
+    if size < 0 {
+        return false;
+    }
+    let buf_bytes = (size as usize)
+        .min(1024)
+        .saturating_add(2)
+        .saturating_mul(2);
+    let raw = super::controls::with_guest_bytes(ctx, &vec![0u8; buf_bytes], |ctx, at| {
+        super::SendMessageW(
+            ctx,
+            lb,
+            if combo { CB_GETLBTEXT } else { LB_GETTEXT },
+            item as u32,
+            at,
+        );
+        super::guestmem::str_w(&ctx.memory, at).unwrap_or_default()
+    });
+
+    let (is_dir_or_drive, result) = if let Some(inner) = raw.strip_prefix('[') {
+        if let Some(drv) = inner.strip_prefix('-') {
+            let ch = drv.chars().next().unwrap_or('c');
+            (true, format!("{ch}:"))
+        } else {
+            let dir = inner.strip_suffix(']').unwrap_or(inner);
+            (true, format!("{dir}\\"))
+        }
+    } else if !raw.contains('.') {
+        (false, format!("{raw}."))
+    } else {
+        (false, raw)
+    };
+
+    if out_ptr != 0 && len > 0 {
+        if wide {
+            let units: Vec<u16> = result.encode_utf16().collect();
+            let n = units.len().min((len as usize).saturating_sub(1));
+            let mut out = Vec::with_capacity(n.saturating_add(1).saturating_mul(2));
+            for u in units.get(..n).unwrap_or(&[]) {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out.extend_from_slice(&[0, 0]);
+            crate::guest::write_user(&mut ctx.memory, out_ptr, &out);
+        } else {
+            let bytes = result.as_bytes();
+            let n = bytes.len().min((len as usize).saturating_sub(1));
+            let mut out = Vec::with_capacity(n.saturating_add(1));
+            out.extend_from_slice(bytes.get(..n).unwrap_or(&[]));
+            out.push(0);
+            crate::guest::write_user(&mut ctx.memory, out_ptr, &out);
+        }
+    }
+    is_dir_or_drive
+}
+
+/// Wine: dlls/user32/dialog.c DlgDirListA.
+#[win32_derive::dllexport]
+pub fn DlgDirListA(
+    ctx: &mut Context,
+    hDlg: HWND,
+    lpPathSpec: u32,
+    nIDListBox: i32,
+    nIDStaticPath: i32,
+    uFileType: u32,
+) -> i32 {
+    dlg_dir_list(
+        ctx,
+        hDlg,
+        lpPathSpec,
+        nIDListBox,
+        nIDStaticPath,
+        uFileType,
+        false,
+        false,
+    )
+}
+
+/// Wine: dlls/user32/dialog.c DlgDirListW.
+#[win32_derive::dllexport]
+pub fn DlgDirListW(
+    ctx: &mut Context,
+    hDlg: HWND,
+    lpPathSpec: u32,
+    nIDListBox: i32,
+    nIDStaticPath: i32,
+    uFileType: u32,
+) -> i32 {
+    dlg_dir_list(
+        ctx,
+        hDlg,
+        lpPathSpec,
+        nIDListBox,
+        nIDStaticPath,
+        uFileType,
+        true,
+        false,
+    )
+}
+
+/// Wine: dlls/user32/dialog.c DlgDirListComboBoxA.
+#[win32_derive::dllexport]
+pub fn DlgDirListComboBoxA(
+    ctx: &mut Context,
+    hDlg: HWND,
+    lpPathSpec: u32,
+    nIDComboBox: i32,
+    nIDStaticPath: i32,
+    uFileType: u32,
+) -> i32 {
+    dlg_dir_list(
+        ctx,
+        hDlg,
+        lpPathSpec,
+        nIDComboBox,
+        nIDStaticPath,
+        uFileType,
+        false,
+        true,
+    )
+}
+
+/// Wine: dlls/user32/dialog.c DlgDirListComboBoxW.
+#[win32_derive::dllexport]
+pub fn DlgDirListComboBoxW(
+    ctx: &mut Context,
+    hDlg: HWND,
+    lpPathSpec: u32,
+    nIDComboBox: i32,
+    nIDStaticPath: i32,
+    uFileType: u32,
+) -> i32 {
+    dlg_dir_list(
+        ctx,
+        hDlg,
+        lpPathSpec,
+        nIDComboBox,
+        nIDStaticPath,
+        uFileType,
+        true,
+        true,
+    )
+}
+
+/// Wine: dlls/user32/dialog.c DlgDirSelectExA.
+#[win32_derive::dllexport]
+pub fn DlgDirSelectExA(
+    ctx: &mut Context,
+    hwndDlg: HWND,
+    lpString: u32,
+    chCount: i32,
+    idListBox: i32,
+) -> bool {
+    dlg_dir_select(ctx, hwndDlg, lpString, chCount, idListBox, false, false)
+}
+
+/// Wine: dlls/user32/dialog.c DlgDirSelectExW.
+#[win32_derive::dllexport]
+pub fn DlgDirSelectExW(
+    ctx: &mut Context,
+    hwndDlg: HWND,
+    lpString: u32,
+    chCount: i32,
+    idListBox: i32,
+) -> bool {
+    dlg_dir_select(ctx, hwndDlg, lpString, chCount, idListBox, true, false)
+}
+
+/// Wine: dlls/user32/dialog.c DlgDirSelectComboBoxExA.
+#[win32_derive::dllexport]
+pub fn DlgDirSelectComboBoxExA(
+    ctx: &mut Context,
+    hwndDlg: HWND,
+    lpString: u32,
+    cchOut: i32,
+    idComboBox: i32,
+) -> bool {
+    dlg_dir_select(ctx, hwndDlg, lpString, cchOut, idComboBox, false, true)
+}
+
+/// Wine: dlls/user32/dialog.c DlgDirSelectComboBoxExW.
+#[win32_derive::dllexport]
+pub fn DlgDirSelectComboBoxExW(
+    ctx: &mut Context,
+    hwndDlg: HWND,
+    lpString: u32,
+    cchOut: i32,
+    idComboBox: i32,
+) -> bool {
+    dlg_dir_select(ctx, hwndDlg, lpString, cchOut, idComboBox, true, true)
+}
+
 /// The guest address of dialog resource `p` (a name or MAKEINTRESOURCE) in `module`.
 fn named_template_at(ctx: &Context, module: u32, p: u32, wide: bool) -> Option<u32> {
     let name: Vec<u16>;
