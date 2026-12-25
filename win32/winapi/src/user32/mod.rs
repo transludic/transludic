@@ -414,6 +414,8 @@ mod tests_user32_review;
 #[cfg(test)]
 mod tests_win_quickwins;
 #[cfg(test)]
+mod tests_window_icon_c14;
+#[cfg(test)]
 mod tests_window_icons;
 #[cfg(test)]
 mod tests_wininfo;

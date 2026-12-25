@@ -453,7 +453,12 @@ pub(crate) fn set_window_icon(ctx: &mut Context, hwnd: u32, icon_type: u32, h_ic
         let mut map = win_icons();
         let slots = map.entry(hwnd).or_insert([0; 3]);
         match icon_type {
-            0 => std::mem::replace(&mut slots[0], h_icon),
+            0 => {
+                if h_icon != 0 {
+                    to_destroy = std::mem::replace(&mut slots[2], 0);
+                }
+                std::mem::replace(&mut slots[0], h_icon)
+            }
             1 => {
                 to_destroy = std::mem::replace(&mut slots[2], 0);
                 std::mem::replace(&mut slots[1], h_icon)
@@ -478,26 +483,21 @@ pub(crate) fn get_window_icon(ctx: &mut Context, hwnd: u32, icon_type: u32) -> u
         0 => slots[0],
         1 => slots[1],
         2 => {
+            // Wine: dlls/win32u/defwnd.c:366-368: ICON_SMALL2 returns hIconSmall if set,
+            // otherwise the synthesized small copy of the window's own ICON_BIG (slots[1]),
+            // or 0 when neither is set (never falling back to class icons).
             if slots[0] != 0 {
                 return slots[0];
             }
             if slots[2] != 0 {
                 return slots[2];
             }
-            let h = super::HWND::from_raw(hwnd);
-            let src = if slots[1] != 0 {
-                slots[1]
-            } else {
-                let csm = super::GetClassLongA(ctx, h, -34); // GCL_HICONSM
-                if csm != 0 {
-                    csm
-                } else {
-                    super::GetClassLongA(ctx, h, -14) // GCL_HICON
-                }
-            };
+            if slots[1] == 0 {
+                return 0;
+            }
             let sm_w = super::GetSystemMetrics(ctx, 49).max(1); // SM_CXSMICON
             let sm_h = super::GetSystemMetrics(ctx, 50).max(1); // SM_CYSMICON
-            let small2 = copy_icon_sized(ctx, src, Some((sm_w, sm_h)));
+            let small2 = copy_icon_sized(ctx, slots[1], Some((sm_w, sm_h)));
             win_icons().entry(hwnd).or_insert([0; 3])[2] = small2;
             small2
         }
