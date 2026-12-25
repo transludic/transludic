@@ -756,3 +756,184 @@ fn alloca_frames_as_wasm() {
     ];
     check_frames("alloca_wasm", &cases, 16, &Hooks::none());
 }
+
+/// W2-A (`llvm_frame.rs` `alloca` promotion) under `Addresses::Folded` (`#2855`):
+/// non-escaping stack locals promote to LLVM `alloca`s -> Wasm locals with ZERO fold masks and
+/// ZERO `%mem` loads on promoted slots, while escaped accesses and cold-exit materializations
+/// (`emit_transfer`) fold `%esp + offset` with `0x1fff_ffff` (`536870911`) so high folded `ESP`
+/// aliases `[0, 512 MiB)` identically.
+#[test]
+fn folded_alloca_promotes_locals_and_folds_spills() {
+    let _serial = crate::tests_exec::serial();
+    let caller: Body = |a| {
+        let mut head = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.push(ebx)?;
+        a.push(esi)?;
+        a.sub(esp, 8)?;
+        a.mov(dword_ptr(ebp - 12), eax)?; // promoted local
+        a.mov(dword_ptr(ebp - 16), edx)?; // promoted local
+        a.mov(ebx, 4)?;
+        a.xor(esi, esi)?;
+        a.set_label(&mut head)?;
+        a.mov(eax, dword_ptr(ebp - 12))?;
+        a.add(eax, ebx)?;
+        a.push(eax)?; // outgoing arg in guest %mem (folded!)
+        a.call(at(1) as u64)?;
+        a.add(esp, 4)?;
+        a.add(esi, eax)?;
+        a.add(dword_ptr(ebp - 12), 5)?;
+        a.xor(eax, dword_ptr(ebp - 16))?;
+        a.mov(dword_ptr(ebp - 16), eax)?;
+        a.dec(ebx)?;
+        a.jnz(head)?;
+        a.mov(eax, esi)?;
+        a.add(eax, dword_ptr(ebp - 16))?;
+        a.add(esp, 8)?;
+        a.pop(esi)?;
+        a.pop(ebx)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let callee: Body = |a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.imul_3(eax, eax, 3)?;
+        a.add(eax, 9)?;
+        a.ret()
+    };
+    let funs = [caller, callee];
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x2000_0040),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    ctx.memory.null_page = false;
+    let regions: Vec<Region> = (0..)
+        .zip(&funs)
+        .map(|(k, f)| {
+            let f: Asm = Box::new(*f);
+            install_leaf(&mut ctx, at(k), f)
+        })
+        .collect();
+    let set = analyze_frames(&regions, &|_| false);
+    let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
+    let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+    plan.frames = Some(set.clone());
+    plan.addresses = Addresses::Folded;
+    plan.wasm = true;
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let wasm_ll = llvm::module_tc_body(&regions[0], &by_pc, &resolve, &plan, &WASM32);
+    // Wasm32 promotes all 5 slots (ebp, ebx, esi, local1, local2) to `%fslot_0..4` -> zero
+    // `i32.load` in compiled Wasm `tr_1000`!
+    assert!(wasm_ll.contains("%fslot_4 = alloca i32"), "{wasm_ll}");
+    if let Some(lines) = wasm_func_lines(&wasm_ll, "tr_1000") {
+        let loads: Vec<_> = lines.iter().filter(|l| l.contains("i32.load")).collect();
+        assert!(
+            loads.is_empty(),
+            "unexpected wasm i32.load in folded promoted body: {loads:?}\n{lines:#?}"
+        );
+    }
+    let Some(mut l) = link_regions(
+        "folded_alloca",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |p| {
+            p.registers = Some(&X86_64_CHECKED);
+            p.frames = Some(set);
+            p.addresses = Addresses::Folded;
+        },
+    ) else {
+        return;
+    };
+    // Cold spill materialization (`emit_transfer`) must fold `%esp + offset` with 536870911.
+    assert!(l.text[0].contains("%fslot_1 = alloca i32"), "{}", l.text[0]);
+    assert!(l.text[0].contains("and i32 "), "{}", l.text[0]);
+    // 1. Low ESP: matches interpreter oracle across WVALS.
+    l.run(DONE, none);
+    // 2. High folded ESP (`0x4000_0000 | STACK`): executes identically and leaves unfolded shadow
+    //    stack untouched!
+    let sp_lo = crate::tests_tcexec_fns::STACK;
+    let sp_hi = 0x4000_0000u32 | sp_lo;
+    l.ctx.memory.write::<u32>(sp_lo, DONE);
+    unsafe {
+        let base = l.ctx.memory.base_ptr();
+        for off in (-32i32..=0).step_by(4) {
+            (base.add(sp_hi.wrapping_add(off as u32) as usize) as *mut u32)
+                .write_unaligned(0xA5A5_A5A5);
+        }
+    }
+    l.ctx.cpu.regs.eax = 10;
+    l.ctx.cpu.regs.edx = 7;
+    l.ctx.cpu.regs.ebx = 0x1234;
+    l.ctx.cpu.regs.esi = 0x5678;
+    l.ctx.cpu.regs.ebp = 0x9abc;
+    l.ctx.cpu.regs.esp = sp_hi;
+    let st = (&raw mut l.ctx.cpu) as *mut u8;
+    let mem = l.ctx.memory.base_ptr();
+    let word = unsafe { (l.m.fns[0])(st, mem, CODE) };
+    assert_eq!(((word >> 32) as u32, word as u32), (0, DONE));
+    // Compute expected result in Rust:
+    let (mut loc1, mut loc2, mut acc) = (10u32, 7u32, 0u32);
+    for b in (1..=4u32).rev() {
+        let res = loc1.wrapping_add(b).wrapping_mul(3).wrapping_add(9);
+        acc = acc.wrapping_add(res);
+        loc1 = loc1.wrapping_add(5);
+        loc2 = res ^ loc2;
+    }
+    assert_eq!(l.ctx.cpu.regs.eax, acc.wrapping_add(loc2));
+    assert_eq!(l.ctx.cpu.regs.ebx, 0x1234);
+    assert_eq!(l.ctx.cpu.regs.esi, 0x5678);
+    assert_eq!(l.ctx.cpu.regs.ebp, 0x9abc);
+    assert_eq!(l.ctx.cpu.regs.esp, sp_hi.wrapping_add(4));
+    // Unfolded shadow stack must remain untouched!
+    unsafe {
+        let base = l.ctx.memory.base_ptr();
+        for off in (-32i32..=0).step_by(4) {
+            assert_eq!(
+                (base.add(sp_hi.wrapping_add(off as u32) as usize) as *const u32).read_unaligned(),
+                0xA5A5_A5A5,
+                "unfolded shadow stack at {off} overwritten!"
+            );
+        }
+    }
+    // 3. Depth-bound refusal (`limit = 0`) with high folded ESP: executes the folded cold
+    //    materialization (`emit_transfer`) and writes promoted locals to `[sp_lo - offset]`,
+    //    never touching `[sp_hi - offset]`.
+    unsafe { *l.m.limit = 0 };
+    l.ctx.memory.write::<u32>(sp_lo, DONE);
+    l.ctx.memory.write::<u32>(sp_lo - 16, 0);
+    l.ctx.memory.write::<u32>(sp_lo - 20, 0);
+    l.ctx.cpu.regs.eax = 0x1111_2222;
+    l.ctx.cpu.regs.edx = 0x3333_4444;
+    l.ctx.cpu.regs.ebx = 0x1234;
+    l.ctx.cpu.regs.esi = 0x5678;
+    l.ctx.cpu.regs.ebp = 0x9abc;
+    l.ctx.cpu.regs.esp = sp_hi;
+    let word = unsafe { (l.m.fns[0])(st, mem, CODE) };
+    unsafe { *l.m.limit = 500 };
+    assert_eq!(
+        ((word >> 32) as u32, word as u32),
+        (runtime::exit_kind::EXIT_UNWIND, at(1)),
+        "expected EXIT_UNWIND to callee on depth-bound refusal"
+    );
+    // Materialized locals `[ebp - 12]` (`sp_lo - 16`) and `[ebp - 16]` (`sp_lo - 20`) must be
+    // written to folded low guest memory while unfolded shadow stays `0xA5A5_A5A5`.
+    assert_eq!(l.ctx.memory.read::<u32>(sp_lo - 16), 0x1111_2222);
+    assert_eq!(l.ctx.memory.read::<u32>(sp_lo - 20), 0x3333_4444);
+    unsafe {
+        let base = l.ctx.memory.base_ptr();
+        for off in (-32i32..=0).step_by(4) {
+            assert_eq!(
+                (base.add(sp_hi.wrapping_add(off as u32) as usize) as *const u32).read_unaligned(),
+                0xA5A5_A5A5,
+                "cold spill overwrote unfolded shadow stack at {off}!"
+            );
+        }
+    }
+}

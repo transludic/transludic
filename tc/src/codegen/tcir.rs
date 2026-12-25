@@ -132,10 +132,10 @@ pub(super) fn read_list(path: &str) -> HashSet<u32> {
 }
 
 /// What keeps a module in Rust mode whatever TC_IR picks: 64-bit code, the Rust-only
-/// instrumentation (coverage, call profiles, --trace), and TC_FOLD_LOW (runtime's guest-fold:
-/// IR code adds guest addresses to `mem` unfolded; issue 2425). Not a flat DOS module (issue
-/// 2852): its functions are lowered as front_dos.rs has them, each refused for itself
-/// (`try_ir`).
+/// instrumentation (coverage, call profiles, --trace), and TC_FOLD_LOW on flat DOS
+/// (32-bit Windows supports TC_FOLD_LOW in IR mode via `llvm::Addresses::Folded`, #2855).
+/// Not a plain flat DOS module (issue 2852): its functions are lowered as front_dos.rs has
+/// them, each refused for itself (`try_ir`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct IrBlockers {
     pub long: bool,
@@ -166,6 +166,22 @@ pub(super) fn kept_out(b: IrBlockers) -> Option<String> {
             why.join(", ")
         )
     })
+}
+
+/// The `runtime::ir_mode_check!(...)` line emitted into generated IR modules so the runtime
+/// build refuses any ABI, `guest-fold`, `tso-atomic`, `vga_planar`, or `null_page_check` mismatch.
+fn ir_mode_check_line(dos: bool, folded: bool, ir_has_tso: bool) -> String {
+    let prefix = match (dos, folded, ir_has_tso) {
+        (true, _, _) => "dos ",
+        (false, true, true) => "fold tso ",
+        (false, true, false) => "fold ",
+        (false, false, true) => "tso ",
+        (false, false, false) => "",
+    };
+    format!(
+        "runtime::ir_mode_check!({prefix}{});",
+        runtime::exit_kind::ABI
+    )
 }
 
 /// The warning for the self-checks that are only in Rust-mode functions, if one is asked for
@@ -1457,11 +1473,16 @@ impl CodeGen<'_> {
         } else {
             llvm::Indirect::new(&ir.regions, &self.mem.bytes, available)
         };
-        plan.addresses = flat_addresses(
-            self.module,
-            self.mem.mappings.vec(),
-            std::env::var("TC_IR_ADDR").ok().as_deref(),
-        );
+        let folded = !dos && self.fold_low;
+        plan.addresses = if folded {
+            llvm::Addresses::Folded
+        } else {
+            flat_addresses(
+                self.module,
+                self.mem.mappings.vec(),
+                std::env::var("TC_IR_ADDR").ok().as_deref(),
+            )
+        };
         let smc = self.layout.as_ref().is_some_and(|(l, i)| l.modules[*i].smc);
         plan.ro_ranges = readonly_ranges(self.module, self.mem.mappings.vec(), smc);
         plan.depths = Some(&ir.depths);
@@ -1702,6 +1723,7 @@ impl CodeGen<'_> {
                     &bodies,
                     iat_table_sym.as_deref(),
                     &first_ll,
+                    folded,
                 );
                 if let Some((_, ref arm_name, mut arm_ll)) = first_arm64.take() {
                     arm_ll += &llvm::tcir_enter_table(
@@ -1710,6 +1732,7 @@ impl CodeGen<'_> {
                         &bodies,
                         iat_table_sym.as_deref(),
                         &arm_ll,
+                        folded,
                     );
                     write_if_changed(&format!("{dir}/{arm_name}"), arm_ll.as_bytes())?;
                 }
@@ -1750,17 +1773,7 @@ impl CodeGen<'_> {
         log::info!("{}", wrote(&names));
         // A compile error with a runtime whose features IR functions would ignore, or whose IR
         // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
-        self.line(format!(
-            "runtime::ir_mode_check!({}{});",
-            if dos {
-                "dos "
-            } else if ir_has_tso {
-                "tso "
-            } else {
-                ""
-            },
-            runtime::exit_kind::ABI
-        ));
+        self.line(ir_mode_check_line(dos, folded, ir_has_tso));
         // Another target's text runs in a browser too, only slower, so nothing else would tell.
         // Text for wasm in a native build is slower at most as well: that builds.
         if target != Some(super::Target::Wasm) {
@@ -2121,6 +2134,31 @@ mod tests {
             assert!(!ir_allowed(b), "blocker {k}");
             assert_eq!(super::kept_out(b).is_some(), k > 0, "blocker {k}");
         }
+    }
+
+    #[test]
+    fn ir_mode_check_encodes_fold_and_tso() {
+        let abi = runtime::exit_kind::ABI;
+        assert_eq!(
+            super::ir_mode_check_line(false, false, false),
+            format!("runtime::ir_mode_check!({abi});")
+        );
+        assert_eq!(
+            super::ir_mode_check_line(false, false, true),
+            format!("runtime::ir_mode_check!(tso {abi});")
+        );
+        assert_eq!(
+            super::ir_mode_check_line(false, true, false),
+            format!("runtime::ir_mode_check!(fold {abi});")
+        );
+        assert_eq!(
+            super::ir_mode_check_line(false, true, true),
+            format!("runtime::ir_mode_check!(fold tso {abi});")
+        );
+        assert_eq!(
+            super::ir_mode_check_line(true, false, false),
+            format!("runtime::ir_mode_check!(dos {abi});")
+        );
     }
 
     /// F3: a Rust-mode run (or one with nothing lowered) removes an earlier IR run's `ir/` and

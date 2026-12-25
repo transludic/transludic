@@ -960,13 +960,14 @@ impl Tags {
 /// selected slots in `masks`. Updates `cur` when conditional init-flag branches are emitted.
 /// Under `Addresses::Flat`, computes `base = %mem + zext(%esp)` once and addresses each slot by
 /// a constant offset off `base` (folding disp8 directly into host load/store instructions).
+/// Under `Addresses::Folded`, masks each slot's effective address with `FOLD_MASK` (`0x1fff_ffff`).
 pub(super) fn emit_transfer(
     body: &mut String,
     cur: &mut String,
     slots: &[LocalSlot],
     masks: SpillMasks,
     reload: bool,
-    flat: bool,
+    addresses: super::Addresses,
     tag: &str,
 ) {
     let (def_m, may_m) = masks;
@@ -974,6 +975,8 @@ pub(super) fn emit_transfer(
     if both == 0 {
         return;
     }
+    let flat = addresses == super::Addresses::Flat;
+    let folded = addresses.is_folded();
     if flat {
         let _ = writeln!(
             body,
@@ -1000,6 +1003,13 @@ pub(super) fn emit_transfer(
             let _ = writeln!(
                 body,
                 "  %{t}p = getelementptr i8, ptr %{tag}_eb, i64 {}",
+                slot.offset
+            );
+        } else if folded {
+            let mask = super::ranges::FOLD_MASK;
+            let _ = writeln!(
+                body,
+                "  %{t}a = add i32 %esp, {}\n  %{t}f = and i32 %{t}a, {mask}\n  %{t}z = zext i32 %{t}f to i64\n  %{t}p = getelementptr i8, ptr %mem, i64 %{t}z",
                 slot.offset
             );
         } else {

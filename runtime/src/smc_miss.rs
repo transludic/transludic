@@ -19,11 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Why the interpreter runs from an address.
 #[cfg_attr(
-    any(
-        not(feature = "interp"),
-        feature = "guest-fold",
-        feature = "null_page_check"
-    ),
+    any(not(feature = "interp"), feature = "null_page_check"),
     allow(dead_code)
 )]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,7 +59,7 @@ impl Drop for Outer {
 
 /// A function's run left at `pc`, where the bytes aren't the ones compiled: on from there in
 /// the interpreter. Returns where the function returned to, as `tcir::enter` does.
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#[cfg(not(feature = "null_page_check"))]
 #[cold]
 #[inline(never)]
 pub(crate) fn run(ctx: &mut crate::Context, pc: u32) -> u32 {
@@ -76,10 +72,7 @@ pub(crate) fn run(ctx: &mut crate::Context, pc: u32) -> u32 {
     )
 }
 
-#[cfg_attr(
-    any(feature = "guest-fold", feature = "null_page_check"),
-    allow(dead_code)
-)]
+#[cfg_attr(feature = "null_page_check", allow(dead_code))]
 pub(crate) fn enter(pc: u32, why: Why) -> Outer {
     let mut sites = SITES.lock().unwrap();
     let site: &'static Site = sites

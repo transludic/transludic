@@ -70,7 +70,7 @@ pub const STR_ADDR16: u32 = 8;
 pub const STR_DWORD: u32 = 16;
 pub const STR_SEG: u32 = 8;
 
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#[cfg(not(feature = "null_page_check"))]
 mod entry {
     use super::*;
     use crate::{Context, Flags, Rep, dos, interrupt};
@@ -171,5 +171,5 @@ mod entry {
         }
     }
 }
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#[cfg(not(feature = "null_page_check"))]
 pub use entry::tcir_dos;

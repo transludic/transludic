@@ -266,11 +266,28 @@ enum Back {
 /// ONE materialization block per unique mask set!
 pub(super) type SpillGroups = Vec<(frame::SpillMasks, Vec<(String, Regs, String)>)>;
 
+/// Emit `%mem + zext(folded_or_raw(addr))` into `out`, returning the resulting pointer SSA name.
+fn emit_mem_ptr(out: &mut String, addr: &str, prefix: &str, folded: bool) -> String {
+    if folded {
+        let mask = super::ranges::FOLD_MASK;
+        let _ = writeln!(
+            out,
+            "  {prefix}f = and i32 {addr}, {mask}\n  {prefix}z = zext i32 {prefix}f to i64\n  {prefix}p = getelementptr i8, ptr %mem, i64 {prefix}z"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  {prefix}z = zext i32 {addr} to i64\n  {prefix}p = getelementptr i8, ptr %mem, i64 {prefix}z"
+        );
+    }
+    format!("{prefix}p")
+}
+
 /// Emit shared `%fspill_leave_N` blocks after the region's blocks.
 pub(super) fn emit_spill_blocks(
     row: &Row,
     slots: &[frame::LocalSlot],
-    flat: bool,
+    addresses: Addresses,
     leaves: &SpillGroups,
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(leaves.len());
@@ -301,7 +318,7 @@ pub(super) fn emit_spill_blocks(
             slots,
             *masks,
             false,
-            flat,
+            addresses,
             &format!("fsl{idx}"),
         );
         s += &row.ret_word(
@@ -335,14 +352,13 @@ impl Lx<'_> {
         if (masks.0 | masks.1) == 0 {
             return;
         }
-        let flat = self.addresses == Addresses::Flat;
         frame::emit_transfer(
             &mut self.body,
             &mut self.cur,
             self.frame.promoted_slots(),
             masks,
             false,
-            flat,
+            self.addresses,
             tag,
         );
     }
@@ -352,14 +368,13 @@ impl Lx<'_> {
         if (masks.0 | masks.1) == 0 {
             return;
         }
-        let flat = self.addresses == Addresses::Flat;
         frame::emit_transfer(
             &mut self.body,
             &mut self.cur,
             self.frame.promoted_slots(),
             masks,
             true,
-            flat,
+            self.addresses,
             tag,
         );
     }
@@ -906,10 +921,15 @@ impl Lx<'_> {
             self.label(on);
         }
         let tag = self.fresh("tret");
+        let p = emit_mem_ptr(
+            &mut self.body,
+            &regs[ESP],
+            &format!("%{tag}"),
+            self.addresses.is_folded(),
+        );
         let _ = writeln!(
             self.body,
-            "  %{tag}z = zext i32 {} to i64\n  %{tag}p = getelementptr i8, ptr %mem, i64 %{tag}z\n  %{tag}r = load i32, ptr %{tag}p, align 1, !tbaa !4\n  %{tag}r64 = zext i32 %{tag}r to i64",
-            regs[ESP]
+            "  %{tag}r = load i32, ptr {p}, align 1, !tbaa !4\n  %{tag}r64 = zext i32 %{tag}r to i64"
         );
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(name, regs, pc);
         let _ = writeln!(
@@ -963,10 +983,10 @@ impl Lx<'_> {
             if !self.returns_normal() {
                 let (on, away) = (self.fresh("tail"), self.fresh("away"));
                 let t = format!("%{on}");
+                let p = emit_mem_ptr(&mut self.body, &regs[ESP], &t, self.addresses.is_folded());
                 let _ = writeln!(
                     self.body,
-                    "  {t}z = zext i32 {} to i64\n  {t}p = getelementptr i8, ptr %mem, i64 {t}z\n  {t}w = load i32, ptr {t}p, align 1, !tbaa !4\n  {t}ok = icmp eq i32 {t}w, %entry_ret\n  br i1 {t}ok, label %{on}, label %{away}, !prof !5",
-                    regs[ESP]
+                    "  {t}w = load i32, ptr {p}, align 1, !tbaa !4\n  {t}ok = icmp eq i32 {t}w, %entry_ret\n  br i1 {t}ok, label %{on}, label %{away}, !prof !5"
                 );
                 self.label(away);
                 self.leave(regs, EXIT_JUMP, pc);
@@ -1145,9 +1165,15 @@ impl Lx<'_> {
         } else {
             let expected = if self.returns_normal() {
                 let mtag = self.fresh("res_er");
+                let p = emit_mem_ptr(
+                    &mut self.body,
+                    "%esp",
+                    &format!("%{mtag}"),
+                    self.addresses.is_folded(),
+                );
                 let _ = writeln!(
                     self.body,
-                    "  %{mtag}z = zext i32 %esp to i64\n  %{mtag}p = getelementptr i8, ptr %mem, i64 %{mtag}z\n  %{mtag} = load i32, ptr %{mtag}p, align 1, !tbaa !4"
+                    "  %{mtag} = load i32, ptr {p}, align 1, !tbaa !4"
                 );
                 format!("%{mtag}")
             } else {
@@ -1253,9 +1279,15 @@ impl Lx<'_> {
         // address: load it here on the cold bailout path rather than on the hot entry path.
         let expected = if self.returns_normal() {
             let mtag = self.fresh("mer");
+            let p = emit_mem_ptr(
+                &mut self.body,
+                "%esp",
+                &format!("%{mtag}"),
+                self.addresses.is_folded(),
+            );
             let _ = writeln!(
                 self.body,
-                "  %{mtag}z = zext i32 %esp to i64\n  %{mtag}p = getelementptr i8, ptr %mem, i64 %{mtag}z\n  %{mtag} = load i32, ptr %{mtag}p, align 1, !tbaa !4"
+                "  %{mtag} = load i32, ptr {p}, align 1, !tbaa !4"
             );
             format!("%{mtag}")
         } else {
@@ -1820,10 +1852,16 @@ impl Lx<'_> {
                 // Refused: the trampoline makes the call, with the return address on the stack.
                 self.label(full);
                 if elide_ret_store {
+                    let p = emit_mem_ptr(
+                        &mut self.body,
+                        &regs[ESP],
+                        &format!("{me}r"),
+                        self.addresses.is_folded(),
+                    );
                     let _ = writeln!(
                         self.body,
-                        "  {me}rz = zext i32 {} to i64\n  {me}rp = getelementptr i8, ptr %mem, i64 {me}rz\n  store i32 {}, ptr {me}rp, align 1, !tbaa !4",
-                        regs[ESP], next as i32
+                        "  store i32 {}, ptr {p}, align 1, !tbaa !4",
+                        next as i32
                     );
                 }
                 self.carry_rest(carried, &format!("{tag}fo"));
@@ -2075,6 +2113,7 @@ impl Lx<'_> {
 pub(super) fn prepend_entry_ret(
     row: Option<&Row>,
     pc: u32,
+    addresses: Addresses,
     entry: &mut String,
     blocks: &[&mut String],
 ) {
@@ -2086,7 +2125,8 @@ pub(super) fn prepend_entry_ret(
         let _ = writeln!(head, "  %at_start = icmp eq i32 %pc_in, {}", pc as i32);
     }
     if blocks.iter().any(|b| b.contains("%entry_ret")) {
-        head += "  %er_z = zext i32 %esp to i64\n  %er_p = getelementptr i8, ptr %mem, i64 %er_z\n  %entry_ret = load i32, ptr %er_p, align 1, !tbaa !4\n";
+        let p = emit_mem_ptr(&mut head, "%esp", "%er_", addresses.is_folded());
+        let _ = writeln!(head, "  %entry_ret = load i32, ptr {p}, align 1, !tbaa !4");
     }
     if !head.is_empty() {
         entry.insert_str(0, &head);
@@ -2196,7 +2236,14 @@ fn rename(text: &str, mut new: impl FnMut(&str) -> Option<String>) -> String {
 /// runtime's callbacks and the interpreter enter by it. Whether a body for the middle exists
 /// (`mid`), whether the first takes any entry (`any`), and whether this is a split chunk
 /// (`split`, which never returns word 0).
-pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool, split: bool) -> String {
+pub(super) fn wrapper(
+    row: &Row,
+    pc: u32,
+    mid: bool,
+    any: bool,
+    split: bool,
+    folded: bool,
+) -> String {
     let mut s =
         format!("define dso_local i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n");
     for (k, r) in REGS.iter().enumerate() {
@@ -2210,9 +2257,10 @@ pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool, split: bool) -> 
     let run = |tag: &str, name: String, expect_zero: bool| {
         let mut s = String::new();
         if expect_zero {
+            let p = emit_mem_ptr(&mut s, "%esp", &format!("%{tag}e"), folded);
             let _ = writeln!(
                 s,
-                "  %{tag}ez = zext i32 %esp to i64\n  %{tag}ep = getelementptr i8, ptr %mem, i64 %{tag}ez\n  %{tag}er = load i32, ptr %{tag}ep, align 1, !tbaa !4\n  %{tag}er64 = zext i32 %{tag}er to i64"
+                "  %{tag}er = load i32, ptr {p}, align 1, !tbaa !4\n  %{tag}er64 = zext i32 %{tag}er to i64"
             );
         }
         s += &row.call(
@@ -2342,7 +2390,7 @@ pub(super) fn emit_bodies(
                     mid_links,
                 );
             }
-            *out += &wrapper(row, r.pc, false, true, r.split);
+            *out += &wrapper(row, r.pc, false, true, r.split, links.addresses.is_folded());
             return;
         }
         let links = Links {
@@ -2359,7 +2407,7 @@ pub(super) fn emit_bodies(
             &[],
             links,
         );
-        *out += &wrapper(row, r.pc, false, true, r.split);
+        *out += &wrapper(row, r.pc, false, true, r.split, links.addresses.is_folded());
         return;
     }
     let plan = (vec_mask(r) & TC_X87 == 0)
@@ -2480,7 +2528,7 @@ pub(super) fn emit_bodies(
         emit_with(out, r, tc, decls, mode, native_sse, &[], links);
     }
     if !row.native_shared_entry() {
-        *out += &wrapper(row, r.pc, mid, false, r.split);
+        *out += &wrapper(row, r.pc, mid, false, r.split, links.addresses.is_folded());
     }
 }
 
@@ -2540,7 +2588,7 @@ pub(super) fn shared_enter(row: &Row) -> String {
 /// crossing into Rust. Misses (uncached, builtins/imports, Rust funcs, middle/split bodies,
 /// hooks) spill once inside the shared stub, call `@tcir_call`, reload, and normalize against
 /// `[%mem + %esp]` so both hit and miss return word 0 on normal return.
-pub(super) fn shared_via(row: &Row, existing: &str) -> String {
+pub(super) fn shared_via(row: &Row, existing: &str, folded: bool) -> String {
     let mut s = String::new();
     if !existing.contains("@tcir_func_cache_off") {
         s += "@tcir_func_cache_off = external global i64\n";
@@ -2639,13 +2687,9 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
         );
         s += &row.call("f", How::Jump, "%body", &call_args(&regs, "poison"));
     }
-    let _ = writeln!(
-        s,
-        "miss:\n\
-           %ez = zext i32 %esp to i64\n\
-           %ep = getelementptr i8, ptr %mem, i64 %ez\n\
-           %expected = load i32, ptr %ep, align 1"
-    );
+    s += "miss:\n";
+    let ep = emit_mem_ptr(&mut s, "%esp", "%e", folded);
+    let _ = writeln!(s, "  %expected = load i32, ptr {ep}, align 1");
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
         let _ = writeln!(
@@ -2695,7 +2739,7 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
 /// verifies the loaded IAT slot still matches its expected thunk PC. `%pc_in` carries the index
 /// into `@{table_sym}` (`[ContFn; K]`), calling `@tcir_builtin(st, func)` directly without
 /// `Context::dispatch` hash lookup or `func_cache` probing. Returns word 0 on normal return.
-pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> String {
+pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str, folded: bool) -> String {
     let mut s = String::new();
     let global_pat = format!("@{table_sym}");
     if !existing.contains(&global_pat) {
@@ -2712,13 +2756,9 @@ pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> Stri
     } else {
         s += &row.define_as("tr_via_iat", "weak_odr hidden ", " noinline");
     }
-    let _ = writeln!(
-        s,
-        "entry:\n\
-           %ez = zext i32 %esp to i64\n\
-           %ep = getelementptr i8, ptr %mem, i64 %ez\n\
-           %expected = load i32, ptr %ep, align 1"
-    );
+    s += "entry:\n";
+    let ep = emit_mem_ptr(&mut s, "%esp", "%e", folded);
+    let _ = writeln!(s, "  %expected = load i32, ptr {ep}, align 1");
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
         let _ = writeln!(

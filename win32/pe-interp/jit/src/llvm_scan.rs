@@ -262,6 +262,9 @@ fn vector_copy(ops: &[Op], bi: usize) -> Option<(u32, u32, u32)> {
 
 impl Lx<'_> {
     pub(super) fn copy_vector_prefix(&mut self, ops: &[Op]) {
+        if self.addresses.is_folded() {
+            return;
+        }
         let Some((index, src, dst)) = vector_copy(ops, self.bi) else {
             return;
         };
@@ -354,7 +357,7 @@ impl Lx<'_> {
     }
 
     pub(super) fn scan_prefix(&mut self, to: B, args: &mut [String]) {
-        if self.tc.is_none() {
+        if self.tc.is_none() || self.addresses.is_folded() {
             return;
         }
         if to as usize == self.bi {

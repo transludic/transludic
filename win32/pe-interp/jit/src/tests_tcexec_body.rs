@@ -8,7 +8,8 @@ use crate::ir::Region;
 use crate::llvm;
 use crate::tests_exec::Asm;
 use crate::tests_tcexec_fns::{
-    CODE, DATA, DONE, Loaded, SPAN, WVALS, b, check_linked_call, install_leaf, load_modules, stubs,
+    CODE, DATA, DONE, Loaded, SPAN, WVALS, b, check_linked_call, install_leaf, load_modules_folded,
+    stubs,
 };
 use iced_x86::code_asm::*;
 use runtime::{CPU, Context, Memory};
@@ -155,7 +156,7 @@ pub(crate) fn link_regions<'a>(
     let stubs = stubs(callees);
     let mut modules: Vec<&str> = text.iter().map(String::as_str).collect();
     modules.push(&stubs);
-    let m = load_modules(&modules, name, &[CODE])?;
+    let m = load_modules_folded(&modules, name, &[CODE], plan.addresses.is_folded())?;
     Some(Linked { ctx, m, text })
 }
 

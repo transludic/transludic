@@ -30,13 +30,12 @@ mod registers;
 mod segofs;
 mod smc_miss;
 mod sse;
-/// tc IR mode's glue. Its compiled functions add guest addresses to `mem` unfolded, so it isn't
-/// built with `guest-fold` (an IR-mode crate then fails to compile instead of running unfolded),
-/// nor with `null_page_check`, whose null-page reports their raw accesses would skip (issue 2435).
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+/// tc IR mode's glue. Built unless `null_page_check` is on (whose null-page reports raw IR
+/// accesses would skip, issue 2435); `ir_mode_check!` verifies `guest-fold` / `tso-atomic` match.
+#[cfg(not(feature = "null_page_check"))]
 pub mod tcir;
 pub mod tcir_dos;
-/// The same for 64-bit code (ticket 2853).
+/// The same for 64-bit code (ticket 2853; 64-bit does not fold).
 #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 pub mod tcir_long;
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -46,10 +45,7 @@ mod tests_seg_bases;
 pub mod vga_planar;
 // Used by the interpreter and tcir; unused only in a build with neither.
 #[cfg_attr(
-    all(
-        not(feature = "interp"),
-        any(feature = "guest-fold", feature = "null_page_check")
-    ),
+    all(not(feature = "interp"), feature = "null_page_check"),
     allow(dead_code)
 )]
 mod x87_fns;
@@ -640,9 +636,9 @@ fn abi_violation(ip: u32, before: [u32; 4], after: [u32; 4]) {
 #[cfg(test)]
 mod litmus_tests;
 // Calls `tcir::tcir_safepoint`: built where `tcir` is (the DOS gate's tests turn null_page_check on).
-#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+#[cfg(all(test, not(feature = "null_page_check")))]
 mod tests_safepoint;
-#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+#[cfg(all(test, not(feature = "null_page_check")))]
 mod tests_tcir_entry_flags;
 
 /// A context with 64 KB of guest memory, for tests of the Context methods.
