@@ -437,6 +437,80 @@ pub fn GetColorSpace(_ctx: &mut Context, _hdc: HDC) -> u32 {
     0
 }
 
+/// Wine: dlls/gdi32/dc.c SetMapperFlags: sets the font mapper aspect-ratio flags on `hdc` and
+/// returns the previous value, or GDI_ERROR (0xffffffff) for an invalid DC.
+#[win32_derive::dllexport]
+pub fn SetMapperFlags(_ctx: &mut Context, hdc: HDC, flags: u32) -> u32 {
+    const GDI_ERROR: u32 = 0xffff_ffff;
+    const META_SETMAPPERFLAGS: u16 = 0x0231;
+    const EMR_SETMAPPERFLAGS: u32 = 16;
+    if let Some(r) = super::metafile::record_setter(
+        hdc,
+        (META_SETMAPPERFLAGS, &[flags as u16, (flags >> 16) as u16]),
+        (EMR_SETMAPPERFLAGS, &[flags]),
+    ) {
+        return r;
+    }
+    let mut gdi = super::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        return GDI_ERROR;
+    };
+    std::mem::replace(&mut dc.mapper_flags, flags)
+}
+
+/// SetColorAdjustment: a COLORADJUSTMENT whose caSize is 24 is stored on the DC for
+/// GetColorAdjustment (Windows behaviour; Wine: dlls/win32u/gdiobj.c NtGdiSetColorAdjustment is a
+/// FALSE stub). The field ranges aren't checked.
+#[win32_derive::dllexport]
+pub fn SetColorAdjustment(ctx: &mut Context, hdc: HDC, lpca: u32) -> bool {
+    if lpca == 0 {
+        return false;
+    }
+    let Some(bytes) = crate::guest::user_bytes(&ctx.memory, lpca, 24) else {
+        crate::guest::bad_pointer("SetColorAdjustment", lpca);
+        return false;
+    };
+    let Ok(arr) = <[u8; 24]>::try_from(bytes) else {
+        return false;
+    };
+    let size = u16::from_le_bytes([arr[0], arr[1]]);
+    if size != 24 {
+        return false;
+    }
+    let mut gdi = super::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        return false;
+    };
+    dc.color_adjustment = arr;
+    drop(gdi);
+    crate::faked::faked!(
+        "gdi32",
+        "SetColorAdjustment: stored on DC for GetColorAdjustment, not applied to HALFTONE StretchBlt"
+    );
+    true
+}
+
+/// GetColorAdjustment: copies the DC's COLORADJUSTMENT (the identity default if never set) into
+/// `lpca` (Windows behaviour; Wine: dlls/win32u/gdiobj.c NtGdiGetColorAdjustment is a FALSE stub).
+#[win32_derive::dllexport]
+pub fn GetColorAdjustment(ctx: &mut Context, hdc: HDC, lpca: u32) -> bool {
+    if lpca == 0 {
+        return false;
+    }
+    let ca = {
+        let gdi = super::lock();
+        let Some(dc) = gdi.dcs.get(hdc) else {
+            return false;
+        };
+        dc.color_adjustment
+    };
+    if !crate::guest::write_user(&mut ctx.memory, lpca, &ca) {
+        crate::guest::bad_pointer("GetColorAdjustment", lpca);
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 #[path = "pixel_tests.rs"]
 mod pixel_tests;

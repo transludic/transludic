@@ -109,6 +109,10 @@ pub struct DC {
     /// SetStretchBltMode's mode, which StretchBlt shrinks by (Wine: dlls/win32u/dc.c
     /// set_initial_dc_state, BLACKONWHITE).
     pub stretch_mode: i32,
+    /// SetMapperFlags' font mapper flags (Wine: dlls/win32u/dc.c set_initial_dc_state, 0).
+    pub(crate) mapper_flags: u32,
+    /// SetColorAdjustment / GetColorAdjustment (24-byte COLORADJUSTMENT, default identity).
+    pub(crate) color_adjustment: [u8; 24],
     /// The selected brush; null is the stock WHITE_BRUSH, a new DC's (Wine: dlls/win32u/dc.c
     /// set_initial_dc_state, GetStockObject(WHITE_BRUSH)). PatBlt fills with it (fill.rs).
     pub(crate) brush: HGDIOBJ,
@@ -145,6 +149,8 @@ pub(crate) struct SavedState {
     break_rem: i32,
     mapping: super::Mapping,
     stretch_mode: i32,
+    mapper_flags: u32,
+    color_adjustment: [u8; 24],
     brush: HGDIOBJ,
 }
 
@@ -170,6 +176,8 @@ impl DC {
             break_rem: self.break_rem,
             mapping: self.mapping,
             stretch_mode: self.stretch_mode,
+            mapper_flags: self.mapper_flags,
+            color_adjustment: self.color_adjustment,
             brush: self.brush,
         };
         self.saved.push(s);
@@ -205,12 +213,26 @@ impl DC {
             self.break_rem = s.break_rem;
             self.mapping = s.mapping;
             self.stretch_mode = s.stretch_mode;
+            self.mapper_flags = s.mapper_flags;
+            self.color_adjustment = s.color_adjustment;
             if live(s.brush) {
                 self.brush = s.brush;
             }
         }
         self.saved.truncate(level);
     }
+}
+
+/// Default identity COLORADJUSTMENT (caSize = 24, gammas = 10000, caReferenceWhite = 10000).
+pub(crate) fn default_color_adjustment() -> [u8; 24] {
+    let words: [u16; 12] = [24, 0, 0, 10000, 10000, 10000, 0, 10000, 0, 0, 0, 0];
+    let mut out = [0u8; 24];
+    for (i, w) in words.into_iter().enumerate() {
+        let [lo, hi] = w.to_le_bytes();
+        out[i * 2] = lo;
+        out[i * 2 + 1] = hi;
+    }
+    out
 }
 
 impl DC {
@@ -238,6 +260,8 @@ impl DC {
             display: false,
             miter_limit: 10.0,
             stretch_mode: super::BLACKONWHITE,
+            mapper_flags: 0,
+            color_adjustment: default_color_adjustment(),
             brush: HGDIOBJ::null(),
             bounds: super::bounds::RESET_BOUNDS,
             bounds_enabled: false,
