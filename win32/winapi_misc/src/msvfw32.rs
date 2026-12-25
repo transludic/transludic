@@ -4,10 +4,341 @@
 //! MCIWndCreate makes no window (reported).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use runtime::Context;
 
 /// ICERR_BADHANDLE (-8).
 const ICERR_BADHANDLE: u32 = (-8i32) as u32;
+
+const BI_RGB: u32 = 0;
+const SRCCOPY: u32 = 0x00cc_0020;
+
+const DDF_UPDATE: u32 = 0x0002;
+const DDF_SAME_HDC: u32 = 0x0004;
+const DDF_SAME_DRAW: u32 = 0x0008;
+const DDF_DONTDRAW: u32 = 0x0010;
+const DDF_BUFFER: u32 = 0x0004;
+const DDF_NOTKEYFRAME: u32 = 0x0080;
+const DDF_BACKGROUNDPAL: u32 = 0x0200;
+
+struct DrawDibEntry {
+    begun: bool,
+    hdc: u32,
+    dx_dst: i32,
+    dy_dst: i32,
+    dx_src: i32,
+    dy_src: i32,
+    lpbi_addr: u32,
+    last_bits: u32,
+    bi_header: [u8; 40],
+}
+
+impl DrawDibEntry {
+    fn new() -> Self {
+        Self {
+            begun: false,
+            hdc: 0,
+            dx_dst: 0,
+            dy_dst: 0,
+            dx_src: 0,
+            dy_src: 0,
+            lpbi_addr: 0,
+            last_bits: 0,
+            bi_header: [0u8; 40],
+        }
+    }
+}
+
+struct DrawDibTable {
+    next_handle: u32,
+    entries: HashMap<u32, DrawDibEntry>,
+}
+
+static DRAWDIB: LazyLock<Mutex<DrawDibTable>> = LazyLock::new(|| {
+    Mutex::new(DrawDibTable {
+        next_handle: 1,
+        entries: HashMap::new(),
+    })
+});
+
+fn drawdib_lock() -> std::sync::MutexGuard<'static, DrawDibTable> {
+    DRAWDIB
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Clone, Copy)]
+struct DibInfo {
+    bi_size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    clr_used: u32,
+    raw: [u8; 40],
+}
+
+fn read_dib_info(mem: &runtime::Memory, lpbi: u32) -> Option<DibInfo> {
+    if lpbi == 0 {
+        return None;
+    }
+    let bytes = crate::guest::bytes(mem, lpbi, 40)?;
+    let raw: [u8; 40] = bytes.try_into().ok()?;
+    let u32_at = |o: usize| -> Option<u32> {
+        let s = raw.get(o..o.checked_add(4)?)?;
+        Some(u32::from_le_bytes(s.try_into().ok()?))
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        let s = raw.get(o..o.checked_add(2)?)?;
+        Some(u16::from_le_bytes(s.try_into().ok()?))
+    };
+    Some(DibInfo {
+        bi_size: u32_at(0)?,
+        width: u32_at(4)? as i32,
+        height: u32_at(8)? as i32,
+        planes: u16_at(12)?,
+        bit_count: u16_at(14)?,
+        compression: u32_at(16)?,
+        clr_used: u32_at(32)?,
+        raw,
+    })
+}
+
+fn num_colours(info: &DibInfo) -> u32 {
+    if info.clr_used != 0 {
+        info.clr_used
+    } else if info.bit_count <= 8 {
+        1u32.checked_shl(u32::from(info.bit_count)).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn validate_dib_info(info: &DibInfo) -> bool {
+    if info.bi_size < 40 {
+        return false;
+    }
+    if info.compression != BI_RGB {
+        crate::faked::faked!(
+            "msvfw32",
+            "DrawDib: compressed DIBs have no Video for Windows codec installed, returning FALSE"
+        );
+        return false;
+    }
+    // Wine: dlls/msvfw32/drawdib.c DrawDibBegin: rejects biHeight <= 0 ("we don't draw inverted
+    // DIBs") and invalid dimensions/depths (CreateDIBSection fails).
+    if info.width <= 0 || info.height <= 0 || info.planes != 1 {
+        return false;
+    }
+    matches!(info.bit_count, 1 | 4 | 8 | 16 | 24 | 32)
+}
+
+/// DrawDibOpen: allocate a new DrawDib context handle.
+// Wine: dlls/msvfw32/drawdib.c DrawDibOpen
+#[win32_derive::dllexport]
+pub fn DrawDibOpen(_ctx: &mut Context) -> u32 {
+    let mut table = drawdib_lock();
+    while table.next_handle == 0 || table.entries.contains_key(&table.next_handle) {
+        table.next_handle = table.next_handle.wrapping_add(1);
+    }
+    let h = table.next_handle;
+    table.next_handle = table.next_handle.wrapping_add(1);
+    table.entries.insert(h, DrawDibEntry::new());
+    h
+}
+
+/// DrawDibClose: close and release a DrawDib context handle.
+// Wine: dlls/msvfw32/drawdib.c DrawDibClose
+#[win32_derive::dllexport]
+pub fn DrawDibClose(_ctx: &mut Context, hdd: u32) -> bool {
+    drawdib_lock().entries.remove(&hdd).is_some()
+}
+
+/// DrawDibEnd: clear the active drawing state of a DrawDib context.
+// Wine: dlls/msvfw32/drawdib.c DrawDibEnd
+#[win32_derive::dllexport]
+pub fn DrawDibEnd(_ctx: &mut Context, hdd: u32) -> bool {
+    let mut table = drawdib_lock();
+    let Some(entry) = table.entries.get_mut(&hdd) else {
+        return false;
+    };
+    entry.begun = false;
+    entry.hdc = 0;
+    entry.lpbi_addr = 0;
+    entry.last_bits = 0;
+    entry.bi_header = [0u8; 40];
+    true
+}
+
+/// DrawDibBegin: prepare a DrawDib context for drawing a DIB format onto `hdc`.
+// Wine: dlls/msvfw32/drawdib.c DrawDibBegin
+#[win32_derive::dllexport]
+pub fn DrawDibBegin(
+    ctx: &mut Context,
+    hdd: u32,
+    hdc: u32,
+    dxDst: i32,
+    dyDst: i32,
+    lpbi: u32,
+    dxSrc: i32,
+    dySrc: i32,
+    wFlags: u32,
+) -> bool {
+    if wFlags & !DDF_BUFFER != 0 {
+        crate::faked::faked!(
+            "msvfw32",
+            "DrawDibBegin: flags other than DDF_BUFFER are ignored"
+        );
+    }
+    let Some(info) = read_dib_info(&ctx.memory, lpbi) else {
+        return false;
+    };
+    if !validate_dib_info(&info) {
+        return false;
+    }
+    let mut table = drawdib_lock();
+    let Some(entry) = table.entries.get_mut(&hdd) else {
+        return false;
+    };
+    entry.begun = true;
+    entry.hdc = hdc;
+    entry.dx_dst = dxDst;
+    entry.dy_dst = dyDst;
+    entry.dx_src = dxSrc;
+    entry.dy_src = dySrc;
+    entry.lpbi_addr = lpbi;
+    entry.bi_header = info.raw;
+    true
+}
+
+/// DrawDibDraw: draw an uncompressed DIB onto `hdc` via StretchDIBits.
+// Wine: dlls/msvfw32/drawdib.c DrawDibDraw
+#[win32_derive::dllexport]
+#[allow(clippy::too_many_arguments)]
+pub fn DrawDibDraw(
+    ctx: &mut Context,
+    hdd: u32,
+    hdc: u32,
+    xDst: i32,
+    yDst: i32,
+    dxDst: i32,
+    dyDst: i32,
+    lpbi: u32,
+    lpBits: u32,
+    xSrc: i32,
+    ySrc: i32,
+    dxSrc: i32,
+    dySrc: i32,
+    wFlags: u32,
+) -> bool {
+    let known = DDF_SAME_HDC
+        | DDF_SAME_DRAW
+        | DDF_NOTKEYFRAME
+        | DDF_UPDATE
+        | DDF_DONTDRAW
+        | DDF_BACKGROUNDPAL;
+    if wFlags & !known != 0 {
+        crate::faked::faked!(
+            "msvfw32",
+            "DrawDibDraw: unsupported DDF_* flags are ignored"
+        );
+    }
+    let (saved_lpbi, saved_bits, saved_hdc, saved_header, need_begin) = {
+        let table = drawdib_lock();
+        let Some(entry) = table.entries.get(&hdd) else {
+            return false;
+        };
+        let eff_lpbi = if lpbi != 0 { lpbi } else { entry.lpbi_addr };
+        let eff_hdc = if wFlags & DDF_SAME_HDC != 0 && entry.begun {
+            entry.hdc
+        } else {
+            hdc
+        };
+        let mut reopen = !entry.begun;
+        if !reopen && (wFlags & DDF_SAME_HDC == 0) && entry.hdc != eff_hdc {
+            reopen = true;
+        }
+        if !reopen && (wFlags & DDF_SAME_DRAW == 0) {
+            if entry.dx_src != dxSrc
+                || entry.dy_src != dySrc
+                || entry.dx_dst != dxDst
+                || entry.dy_dst != dyDst
+            {
+                reopen = true;
+            }
+        }
+        (eff_lpbi, entry.last_bits, eff_hdc, entry.bi_header, reopen)
+    };
+    let Some(info) = read_dib_info(&ctx.memory, saved_lpbi) else {
+        return false;
+    };
+    if !validate_dib_info(&info) {
+        return false;
+    }
+    let need_begin = need_begin || ((wFlags & DDF_SAME_DRAW == 0) && saved_header != info.raw);
+    if need_begin
+        && !DrawDibBegin(
+            ctx, hdd, saved_hdc, dxDst, dyDst, saved_lpbi, dxSrc, dySrc, 0,
+        )
+    {
+        return false;
+    }
+    let bits = if lpBits != 0 {
+        lpBits
+    } else if wFlags & DDF_UPDATE != 0 && saved_bits != 0 {
+        saved_bits
+    } else {
+        let Some(off) = info
+            .bi_size
+            .checked_add(num_colours(&info).saturating_mul(4))
+        else {
+            return false;
+        };
+        let Some(addr) = saved_lpbi.checked_add(off) else {
+            return false;
+        };
+        addr
+    };
+    if let Some(entry) = drawdib_lock().entries.get_mut(&hdd) {
+        entry.last_bits = bits;
+    }
+    if wFlags & DDF_DONTDRAW != 0 {
+        return true;
+    }
+    let (dx_src, dy_src) = if dxSrc == -1 && dySrc == -1 {
+        (info.width, info.height)
+    } else {
+        (dxSrc, dySrc)
+    };
+    let (dx_dst, dy_dst) = if dxDst == -1 && dyDst == -1 {
+        (dx_src, dy_src)
+    } else {
+        (dxDst, dyDst)
+    };
+    // DrawDibDraw's ySrc is top-down (as StretchBlt on a DIBSection in Wine's drawdib.c),
+    // whereas StretchDIBits measures ySrc from the bottom for bottom-up DIBs (biHeight > 0).
+    let dib_y_src = info.height.saturating_sub(ySrc.saturating_add(dy_src));
+    let ret = crate::gdi32::StretchDIBits(
+        ctx,
+        crate::HANDLE::from_raw(saved_hdc),
+        xDst,
+        yDst,
+        dx_dst,
+        dy_dst,
+        xSrc,
+        dib_y_src,
+        dx_src,
+        dy_src,
+        bits,
+        saved_lpbi,
+        0, // DIB_RGB_COLORS
+        SRCCOPY,
+    );
+    ret != 0
+}
 
 /// ICOpen: no compressor of any type is installed: NULL.
 // Wine: dlls/msvfw32/msvideo_main.c ICOpen (fccHandler 0: the first ICInfo entry that opens;
@@ -127,6 +458,10 @@ pub fn MCIWndCreateW(
     log::warn!("MCIWndCreateW({file:?}): no MCI video window, NULL");
     0
 }
+
+#[cfg(test)]
+#[path = "msvfw32_tests_drawdib.rs"]
+mod tests_drawdib;
 
 #[cfg(test)]
 #[path = "msvfw32_tests_mciwnd.rs"]
