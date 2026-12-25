@@ -9,12 +9,73 @@ use crate::webgpu::rec::H;
 /// One glBegin/glEnd vertex: position, color, normal, 8 texture coordinates (vec4s).
 pub type ImmVertex = [f32; 4 + 4 + 4 + 4 * UNITS];
 
+/// Vertices snapshotted from ONLY the currently enabled client arrays when
+/// `glDrawArrays` / `glDrawElements` is compiled into a display list (GL 1.5 spec 5.4;
+/// Mesa `main/dlist.c`). Disabled attributes are left absent and read from current GL
+/// state at `glCallList` time.
+#[derive(Default)]
+pub struct SavedListDraw {
+    pub has_vertex: bool,
+    pub has_color: bool,
+    pub has_normal: bool,
+    pub texcoord_mask: u8,
+    pub generic_mask: u16,
+    pub positions: Vec<[f32; 4]>,
+    pub colors: Vec<[f32; 4]>,
+    pub normals: Vec<[f32; 4]>,
+    pub texcoords: [Vec<[f32; 4]>; UNITS],
+    pub generics: [Vec<[f32; 4]>; 16],
+}
+
+impl SavedListDraw {
+    pub fn vertex_count(&self) -> usize {
+        if self.has_vertex {
+            self.positions.len()
+        } else if self.generic_mask & 1 != 0 {
+            self.generics[0].len()
+        } else {
+            0
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vertex_count() == 0
+    }
+
+    fn arb_attr(&self, n: u32) -> Option<&[[f32; 4]]> {
+        let i = (n as usize) & 15;
+        if self.generic_mask & (1u16 << i) != 0 {
+            return Some(&self.generics[i]);
+        }
+        match n {
+            0 if self.has_vertex => Some(&self.positions),
+            2 if self.has_normal => Some(&self.normals),
+            3 if self.has_color => Some(&self.colors),
+            8..=15 => {
+                let u = n as usize - 8;
+                (self.texcoord_mask & (1u8 << u) != 0).then_some(&self.texcoords[u])
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Source of vertex attributes for `Front::draw`.
+#[derive(Clone, Copy)]
+enum DrawSource<'a> {
+    Arrays,
+    Imm(&'a [ImmVertex]),
+    SavedList(&'a SavedListDraw),
+}
+
 /// Where a location's values come from.
 #[derive(Clone, Copy)]
-enum Src {
+enum Src<'a> {
     Array(Array),
     /// Immediate mode: the vec4 at this float offset of each vertex.
     Imm(usize),
+    /// Display-list draw snapshot of an array that was enabled at compile time.
+    Saved(&'a [[f32; 4]]),
 }
 
 /// A WebGPU vertex format for a GL array as it is (no conversion), and its byte size.
@@ -330,10 +391,12 @@ pub(crate) fn topology(mode: u32, n: usize, flat: bool) -> (u8, Option<Vec<u32>>
 
 impl Front {
     pub fn draw_arrays(&mut self, mem: &runtime::Memory, mode: u32, first: u32, count: u32) {
-        // Mesa: main/draw_validate.c _mesa_validate_DrawArrays: first or count < 0 is
-        // GL_INVALID_VALUE.
+        // Mesa: main/draw_validate.c _mesa_validate_DrawArrays.
+        if mode > e::POLYGON {
+            return self.set_error(0x0500); // GL_INVALID_ENUM
+        }
         if (count as i32) < 0 || (first as i32) < 0 {
-            return self.set_error(0x0501);
+            return self.set_error(0x0501); // GL_INVALID_VALUE
         }
         if count == 0 {
             return;
@@ -342,7 +405,7 @@ impl Front {
             self.warn(format!("draw of {count} vertices skipped"));
             return;
         }
-        self.draw(mem, mode, None, first, count, None);
+        self.draw(mem, mode, None, first, count, DrawSource::Arrays);
     }
 
     pub fn draw_elements(
@@ -353,9 +416,14 @@ impl Front {
         ty: u32,
         ptr: u32,
     ) {
-        // Mesa: _mesa_validate_DrawElements: count < 0 is GL_INVALID_VALUE.
+        // Mesa: _mesa_validate_DrawElements.
+        if mode > e::POLYGON
+            || !matches!(ty, e::UNSIGNED_BYTE | e::UNSIGNED_SHORT | e::UNSIGNED_INT)
+        {
+            return self.set_error(0x0500); // GL_INVALID_ENUM
+        }
         if (count as i32) < 0 {
-            return self.set_error(0x0501);
+            return self.set_error(0x0501); // GL_INVALID_VALUE
         }
         if count == 0 {
             return;
@@ -403,7 +471,7 @@ impl Front {
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect(),
         };
-        self.draw(mem, mode, Some(idx), 0, count, None);
+        self.draw(mem, mode, Some(idx), 0, count, DrawSource::Arrays);
     }
 
     /// glEnd: the vertices since glBegin.
@@ -415,16 +483,17 @@ impl Front {
             return;
         }
         let n = verts.len() as u32;
-        self.draw(mem, mode, None, 0, n, Some(&verts));
+        self.draw(mem, mode, None, 0, n, DrawSource::Imm(&verts));
     }
 
-    /// Replay vertices snapshotted when glDrawArrays/glDrawElements was compiled into a display
-    /// list (GL 1.1 spec 5.4).
-    pub fn draw_saved_imm(&mut self, mem: &runtime::Memory, mode: u32, verts: &[ImmVertex]) {
-        if verts.is_empty() {
+    /// Replay vertices snapshotted from enabled arrays when glDrawArrays/glDrawElements
+    /// was compiled into a display list (GL 1.5 spec 5.4; Mesa main/dlist.c).
+    pub fn draw_saved_list(&mut self, mem: &runtime::Memory, mode: u32, saved: &SavedListDraw) {
+        let n = saved.vertex_count();
+        if n == 0 {
             return;
         }
-        self.draw(mem, mode, None, 0, verts.len() as u32, Some(verts));
+        self.draw(mem, mode, None, 0, n as u32, DrawSource::SavedList(saved));
     }
 
     /// glDrawPixels (GL 1.1 spec 3.6.4): upload `rgba` (bottom row first) to an internal 2D
@@ -717,15 +786,15 @@ impl Front {
         self.core.draw_now(false, 6, 0, 0, did);
     }
 
-    /// Snapshot enabled client arrays for `indices` at display-list compile time (GL 1.1 spec 5.4).
-    pub fn snapshot_vertices(&self, mem: &runtime::Memory, indices: &[u32]) -> Vec<ImmVertex> {
-        if !self.st.vertex.enabled || indices.is_empty() {
-            return Vec::new();
+    /// Snapshot ONLY the currently enabled client arrays for `indices` at display-list
+    /// compile time (GL 1.5 spec 5.4; Mesa `main/dlist.c`). Disabled arrays are omitted so
+    /// current state is read at `glCallList` time.
+    pub fn snapshot_list_vertices(&self, mem: &runtime::Memory, indices: &[u32]) -> SavedListDraw {
+        let mut saved = SavedListDraw::default();
+        if (!self.st.vertex.enabled && !self.st.generic[0].enabled) || indices.is_empty() {
+            return saved;
         }
         let read_attr = |a: &Array, idx: u32, mut out: [f32; 4]| -> [f32; 4] {
-            if !a.enabled {
-                return out;
-            }
             let bpc = match a.ty {
                 e::BYTE | e::UNSIGNED_BYTE => 1u32,
                 e::SHORT | e::UNSIGNED_SHORT => 2,
@@ -737,15 +806,19 @@ impl Front {
             } else {
                 a.stride
             };
-            let off = a.ptr.wrapping_add(idx.wrapping_mul(stride));
+            let off =
+                u64::from(a.ptr).saturating_add(u64::from(idx).saturating_mul(u64::from(stride)));
             let need = (a.size.min(4).saturating_mul(bpc)) as usize;
             let bytes: Option<&[u8]> = if a.buffer != 0 {
                 self.buffers.get(&a.buffer).and_then(|b| {
-                    let s = off as usize;
-                    s.checked_add(need).and_then(|e| b.data.get(s..e))
+                    usize::try_from(off)
+                        .ok()
+                        .and_then(|s| s.checked_add(need).and_then(|e| b.data.get(s..e)))
                 })
             } else {
-                crate::guest::user_bytes(mem, off, need)
+                u32::try_from(off)
+                    .ok()
+                    .and_then(|o| crate::guest::user_bytes(mem, o, need))
             };
             if let Some(b) = bytes {
                 for k in 0..(a.size as usize).min(4) {
@@ -756,39 +829,41 @@ impl Front {
             }
             out
         };
-        let put4 = |dst: &mut ImmVertex, off: usize, src: &[f32; 4]| {
-            if let Some(s) = dst.get_mut(off..off.saturating_add(4)) {
-                for (d, &v) in s.iter_mut().zip(src) {
-                    *d = v;
-                }
-            }
+        let collect_array = |a: &Array, default: [f32; 4]| -> Vec<[f32; 4]> {
+            indices
+                .iter()
+                .map(|&idx| read_attr(a, idx, default))
+                .collect()
         };
-        let mut verts = Vec::with_capacity(indices.len());
-        for &idx in indices {
-            let mut x: ImmVertex = [0.0; 4 + 4 + 4 + 4 * UNITS];
-            let pos = read_attr(&self.st.vertex, idx, [0.0, 0.0, 0.0, 1.0]);
-            let col = read_attr(&self.st.color_array, idx, self.st.color);
-            let nrm = read_attr(
-                &self.st.normal_array,
-                idx,
-                [self.st.normal[0], self.st.normal[1], self.st.normal[2], 1.0],
-            );
-            put4(&mut x, 0, &pos);
-            put4(&mut x, 4, &col);
-            put4(&mut x, 8, &nrm);
-            for u in 0..UNITS {
-                if let (Some(ta), Some(unit)) = (self.st.texcoord.get(u), self.st.units.get(u)) {
-                    let tc = read_attr(ta, idx, unit.texcoord);
-                    put4(
-                        &mut x,
-                        12usize.saturating_add(4usize.saturating_mul(u)),
-                        &tc,
-                    );
-                }
-            }
-            verts.push(x);
+        if self.st.vertex.enabled {
+            saved.has_vertex = true;
+            saved.positions = collect_array(&self.st.vertex, [0.0, 0.0, 0.0, 1.0]);
         }
-        verts
+        if self.st.color_array.enabled {
+            saved.has_color = true;
+            saved.colors = collect_array(&self.st.color_array, [0.0, 0.0, 0.0, 1.0]);
+        }
+        if self.st.normal_array.enabled {
+            saved.has_normal = true;
+            saved.normals = collect_array(&self.st.normal_array, [0.0, 0.0, 1.0, 1.0]);
+        }
+        for u in 0..UNITS {
+            if let Some(ta) = self.st.texcoord.get(u)
+                && ta.enabled
+            {
+                saved.texcoord_mask |= 1u8 << u;
+                saved.texcoords[u] = collect_array(ta, [0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+        for i in 0..16 {
+            if let Some(ga) = self.st.generic.get(i)
+                && ga.enabled
+            {
+                saved.generic_mask |= 1u16 << i;
+                saved.generics[i] = collect_array(ga, [0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+        saved
     }
 
     /// The texture of unit `u` for `target` slot (0 2D, 1 cube, 2 3D) if it can be sampled:
@@ -1153,7 +1228,7 @@ impl Front {
         indices: Option<Vec<u32>>,
         first: u32,
         count: u32,
-        imm: Option<&[ImmVertex]>,
+        source: DrawSource<'_>,
     ) {
         if self.st.cull && self.st.cull_face == 0x0408 && mode >= e::TRIANGLES {
             return; // FRONT_AND_BACK culls every polygon
@@ -1271,7 +1346,7 @@ impl Front {
             }
         };
         // Inputs: (location, source).
-        let mut inputs: Vec<(u32, Src)> = Vec::new();
+        let mut inputs: Vec<(u32, Src<'_>)> = Vec::new();
         let mut missing: Vec<u32> = Vec::new();
         let vs_key = match vp {
             Some(p) => {
@@ -1283,15 +1358,16 @@ impl Front {
                     if want & (1 << n) == 0 {
                         continue;
                     }
-                    let src = match imm {
-                        Some(_) => match n {
+                    let src = match source {
+                        DrawSource::Imm(_) => match n {
                             0 => Some(Src::Imm(0)),
                             3 => Some(Src::Imm(4)),
                             2 => Some(Src::Imm(8)),
                             8..=15 => Some(Src::Imm(12 + 4 * (n as usize - 8))),
                             _ => None,
                         },
-                        None => self.arb_array(n).map(Src::Array),
+                        DrawSource::SavedList(s) => s.arb_attr(n).map(Src::Saved),
+                        DrawSource::Arrays => self.arb_array(n).map(Src::Array),
                     };
                     match src {
                         Some(s) => {
@@ -1357,8 +1433,8 @@ impl Front {
                     }
                 }
                 k.arrays = 1;
-                match imm {
-                    Some(_) => {
+                match source {
+                    DrawSource::Imm(_) => {
                         inputs.push((0, Src::Imm(0)));
                         k.arrays |= 2;
                         inputs.push((3, Src::Imm(4)));
@@ -1373,7 +1449,27 @@ impl Front {
                             }
                         }
                     }
-                    None => {
+                    DrawSource::SavedList(s) => {
+                        if !s.has_vertex {
+                            return;
+                        }
+                        inputs.push((0, Src::Saved(&s.positions)));
+                        if s.has_color {
+                            k.arrays |= 2;
+                            inputs.push((3, Src::Saved(&s.colors)));
+                        }
+                        if normal_needed && s.has_normal {
+                            k.arrays |= 4;
+                            inputs.push((2, Src::Saved(&s.normals)));
+                        }
+                        for u in 0..UNITS {
+                            if units & (1 << u) != 0 && s.texcoord_mask & (1u8 << u) != 0 {
+                                k.arrays |= 1 << (8 + u);
+                                inputs.push((8 + u as u32, Src::Saved(&s.texcoords[u])));
+                            }
+                        }
+                    }
+                    DrawSource::Arrays => {
                         if !self.st.vertex.enabled {
                             return;
                         }
@@ -1400,7 +1496,7 @@ impl Front {
         };
 
         // ---- Vertex buffers: GPU copies of buffer objects as they are, else copies.
-        let direct = imm.is_none()
+        let direct = matches!(source, DrawSource::Arrays)
             && inputs.iter().all(|(_, s)| match s {
                 Src::Array(a) => {
                     a.buffer != 0
@@ -1416,7 +1512,7 @@ impl Front {
                                 <= b.data.len() as u64
                         })
                 }
-                Src::Imm(_) => false,
+                Src::Imm(_) | Src::Saved(_) => false,
             });
         let mut feeds: Vec<(u32, Feed)> = Vec::new();
         if direct {
@@ -1433,10 +1529,29 @@ impl Front {
                 let mut out = Vec::new();
                 let fmt = match s {
                     Src::Imm(off) => {
-                        let verts = imm.unwrap();
+                        let DrawSource::Imm(verts) = source else {
+                            unreachable!()
+                        };
                         out.reserve(nverts as usize * 16);
                         for v in vmin..=vmax {
-                            for x in &verts[v as usize][off..off + 4] {
+                            if let Some(vert) = verts.get(v as usize)
+                                && let Some(slice) = vert.get(off..off.saturating_add(4))
+                            {
+                                for x in slice {
+                                    out.extend_from_slice(&x.to_le_bytes());
+                                }
+                            }
+                        }
+                        "float32x4"
+                    }
+                    Src::Saved(slice) => {
+                        out.reserve(nverts as usize * 16);
+                        for v in vmin..=vmax {
+                            let val = slice
+                                .get(v as usize)
+                                .copied()
+                                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                            for x in val {
                                 out.extend_from_slice(&x.to_le_bytes());
                             }
                         }

@@ -6,7 +6,7 @@
 
 #![allow(non_snake_case)]
 
-use super::draw::ImmVertex;
+use super::draw::{ImmVertex, SavedListDraw};
 use super::state::*;
 use super::{Front, e, with};
 use runtime::Context;
@@ -1119,26 +1119,54 @@ pub fn glDisableVertexAttribArrayARB(_ctx: &mut Context, index: u32) {
 pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: u32, count: u32) {
     w(|f| f.draw_arrays(&ctx.memory, mode, first, count))
 }
-/// Snapshot glDrawArrays vertices for display-list compilation (Mesa: main/dlist.c).
-pub fn snapshot_draw_arrays(ctx: &Context, first: u32, count: u32) -> Vec<ImmVertex> {
-    if (count as i32) <= 0 || (first as i32) < 0 {
-        return Vec::new();
+
+/// Snapshot enabled client arrays for `glDrawArrays` during display-list compilation
+/// (GL 1.5 spec 5.4; Mesa `main/dlist.c` `save_DrawArrays`). Validation errors are returned
+/// as `Err(gl_error)` to be raised when the list executes.
+pub fn snapshot_list_arrays(
+    ctx: &Context,
+    mode: u32,
+    first: u32,
+    count: u32,
+) -> Result<SavedListDraw, u32> {
+    if mode > e::POLYGON {
+        return Err(0x0500); // GL_INVALID_ENUM
+    }
+    if (count as i32) < 0 || (first as i32) < 0 {
+        return Err(0x0501); // GL_INVALID_VALUE
+    }
+    if count == 0 {
+        return Ok(SavedListDraw::default());
     }
     if count > super::draw::MAX_DRAW_VERTICES {
         with(|f| f.warn(format!("display-list draw of {count} vertices skipped")));
-        return Vec::new();
+        return Ok(SavedListDraw::default());
     }
     let idxs: Vec<u32> = (0..count).map(|i| first.wrapping_add(i)).collect();
-    with(|f| f.snapshot_vertices(&ctx.memory, &idxs)).unwrap_or_default()
+    Ok(with(|f| f.snapshot_list_vertices(&ctx.memory, &idxs)).unwrap_or_default())
 }
-/// Snapshot glDrawElements vertices for display-list compilation (Mesa: main/dlist.c).
-pub fn snapshot_draw_elements(ctx: &Context, count: u32, ty: u32, ptr: u32) -> Vec<ImmVertex> {
-    if (count as i32) <= 0 {
-        return Vec::new();
+
+/// Snapshot enabled client arrays for `glDrawElements` during display-list compilation
+/// (GL 1.5 spec 5.4; Mesa `main/dlist.c` `save_DrawElements`).
+pub fn snapshot_list_elements(
+    ctx: &Context,
+    mode: u32,
+    count: u32,
+    ty: u32,
+    ptr: u32,
+) -> Result<SavedListDraw, u32> {
+    if mode > e::POLYGON || !matches!(ty, e::UNSIGNED_BYTE | e::UNSIGNED_SHORT | e::UNSIGNED_INT) {
+        return Err(0x0500); // GL_INVALID_ENUM
+    }
+    if (count as i32) < 0 {
+        return Err(0x0501); // GL_INVALID_VALUE
+    }
+    if count == 0 {
+        return Ok(SavedListDraw::default());
     }
     if count > super::draw::MAX_DRAW_VERTICES {
         with(|f| f.warn(format!("display-list draw of {count} vertices skipped")));
-        return Vec::new();
+        return Ok(SavedListDraw::default());
     }
     let size = match ty {
         e::UNSIGNED_BYTE => 1u32,
@@ -1146,9 +1174,9 @@ pub fn snapshot_draw_elements(ctx: &Context, count: u32, ty: u32, ptr: u32) -> V
         _ => 4,
     };
     let Some(n) = count.checked_mul(size).map(|x| x as usize) else {
-        return Vec::new();
+        return Ok(SavedListDraw::default());
     };
-    with(|f| {
+    Ok(with(|f| {
         let bytes: Vec<u8> = if f.st.element_buffer != 0 {
             match f.buffers.get(&f.st.element_buffer) {
                 Some(b) => match (ptr as usize)
@@ -1156,14 +1184,14 @@ pub fn snapshot_draw_elements(ctx: &Context, count: u32, ty: u32, ptr: u32) -> V
                     .and_then(|end| b.data.get(ptr as usize..end))
                 {
                     Some(s) => s.to_vec(),
-                    None => return Vec::new(),
+                    None => return SavedListDraw::default(),
                 },
-                None => return Vec::new(),
+                None => return SavedListDraw::default(),
             }
         } else {
             match crate::guest::user_bytes(&ctx.memory, ptr, n) {
                 Some(b) => b.to_vec(),
-                None => return Vec::new(),
+                None => return SavedListDraw::default(),
             }
         };
         let idxs: Vec<u32> = match size {
@@ -1183,26 +1211,165 @@ pub fn snapshot_draw_elements(ctx: &Context, count: u32, ty: u32, ptr: u32) -> V
                 })
                 .collect(),
         };
-        f.snapshot_vertices(&ctx.memory, &idxs)
+        f.snapshot_list_vertices(&ctx.memory, &idxs)
     })
-    .unwrap_or_default()
+    .unwrap_or_default())
 }
-/// Replay snapshotted vertices from a display list (Mesa: main/dlist.c).
-pub fn draw_saved_imm(ctx: &mut Context, mode: u32, verts: &[ImmVertex]) {
-    w(|f| f.draw_saved_imm(&ctx.memory, mode, verts))
+
+/// Snapshot enabled client arrays for `glDrawRangeElements` during display-list compilation.
+pub fn snapshot_list_range_elements(
+    ctx: &Context,
+    mode: u32,
+    start: u32,
+    end: u32,
+    count: u32,
+    ty: u32,
+    ptr: u32,
+) -> Result<SavedListDraw, u32> {
+    if end < start {
+        return Err(0x0501); // GL_INVALID_VALUE
+    }
+    snapshot_list_elements(ctx, mode, count, ty, ptr)
 }
+
+/// Snapshot `glMultiDrawArrays` for display-list compilation (GL 1.5 spec 5.4).
+pub fn snapshot_list_multi_arrays(
+    ctx: &Context,
+    mode: u32,
+    first: u32,
+    count: u32,
+    drawcount: u32,
+) -> Result<Vec<SavedListDraw>, u32> {
+    if mode > e::POLYGON {
+        return Err(0x0500);
+    }
+    if (drawcount as i32) < 0 {
+        return Err(0x0501);
+    }
+    if drawcount == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(bytes) = drawcount.checked_mul(4).map(|n| n as usize) else {
+        return Ok(Vec::new());
+    };
+    let Some(firsts) = crate::guest::user_bytes(&ctx.memory, first, bytes).map(|b| b.to_vec())
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(counts) = crate::guest::user_bytes(&ctx.memory, count, bytes).map(|b| b.to_vec())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut pairs = Vec::with_capacity(drawcount as usize);
+    for (f_b, c_b) in firsts.chunks_exact(4).zip(counts.chunks_exact(4)) {
+        let (&[f0, f1, f2, f3], &[c0, c1, c2, c3]) = (f_b, c_b) else {
+            continue;
+        };
+        let f = u32::from_le_bytes([f0, f1, f2, f3]);
+        let c = u32::from_le_bytes([c0, c1, c2, c3]);
+        if (f as i32) < 0 || (c as i32) < 0 {
+            return Err(0x0501);
+        }
+        pairs.push((f, c));
+    }
+    let mut draws = Vec::with_capacity(pairs.len());
+    for (f, c) in pairs {
+        if c > 0 {
+            draws.push(snapshot_list_arrays(ctx, mode, f, c)?);
+        }
+    }
+    Ok(draws)
+}
+
+/// Snapshot `glMultiDrawElements` for display-list compilation (GL 1.5 spec 5.4).
+pub fn snapshot_list_multi_elements(
+    ctx: &Context,
+    mode: u32,
+    count: u32,
+    ty: u32,
+    indices: u32,
+    drawcount: u32,
+) -> Result<Vec<SavedListDraw>, u32> {
+    if mode > e::POLYGON || !matches!(ty, e::UNSIGNED_BYTE | e::UNSIGNED_SHORT | e::UNSIGNED_INT) {
+        return Err(0x0500);
+    }
+    if (drawcount as i32) < 0 {
+        return Err(0x0501);
+    }
+    if drawcount == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(bytes) = drawcount.checked_mul(4).map(|n| n as usize) else {
+        return Ok(Vec::new());
+    };
+    let Some(counts) = crate::guest::user_bytes(&ctx.memory, count, bytes).map(|b| b.to_vec())
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(ptrs) = crate::guest::user_bytes(&ctx.memory, indices, bytes).map(|b| b.to_vec())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut pairs = Vec::with_capacity(drawcount as usize);
+    for (c_b, p_b) in counts.chunks_exact(4).zip(ptrs.chunks_exact(4)) {
+        let (&[c0, c1, c2, c3], &[p0, p1, p2, p3]) = (c_b, p_b) else {
+            continue;
+        };
+        let c = u32::from_le_bytes([c0, c1, c2, c3]);
+        let p = u32::from_le_bytes([p0, p1, p2, p3]);
+        if (c as i32) < 0 {
+            return Err(0x0501);
+        }
+        pairs.push((c, p));
+    }
+    let mut draws = Vec::with_capacity(pairs.len());
+    for (c, p) in pairs {
+        if c > 0 {
+            draws.push(snapshot_list_elements(ctx, mode, c, ty, p)?);
+        }
+    }
+    Ok(draws)
+}
+
+/// Replay a snapshotted enabled-array draw (or deferred validation error) from a display list.
+pub fn draw_saved_list(ctx: &mut Context, mode: u32, saved: &Result<SavedListDraw, u32>) {
+    match saved {
+        Ok(s) => w(|f| f.draw_saved_list(&ctx.memory, mode, s)),
+        Err(err) => w(|f| f.set_error(*err)),
+    }
+}
+
+/// Replay a snapshotted multi-draw from a display list.
+pub fn draw_saved_multi_list(
+    ctx: &mut Context,
+    mode: u32,
+    saved: &Result<Vec<SavedListDraw>, u32>,
+) {
+    match saved {
+        Ok(list) => w(|f| {
+            for s in list {
+                f.draw_saved_list(&ctx.memory, mode, s);
+            }
+        }),
+        Err(err) => w(|f| f.set_error(*err)),
+    }
+}
+
 pub fn glDrawElements(ctx: &mut Context, mode: u32, count: u32, ty: u32, indices: u32) {
     w(|f| f.draw_elements(&ctx.memory, mode, count, ty, indices))
 }
 pub fn glDrawRangeElementsEXT(
     ctx: &mut Context,
     mode: u32,
-    _start: u32,
-    _end: u32,
+    start: u32,
+    end: u32,
     count: u32,
     ty: u32,
     indices: u32,
 ) {
+    if end < start {
+        return w(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
+    }
     glDrawElements(ctx, mode, count, ty, indices)
 }
 fn set_multi_draw_error(code: u32) {
@@ -1368,12 +1535,98 @@ pub fn glTexParameteri(_ctx: &mut Context, target: u32, pname: u32, param: u32) 
     w(|f| f.tex_parameter(target, pname, param as i32 as f32))
 }
 pub fn glTexParameterfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    if pname == 0x1004 {
+        let c = f4(ctx, params);
+        return w(|f| f.tex_border_color(target, c));
+    }
     let v = ctx.memory.read::<f32>(params);
     w(|f| f.tex_parameter(target, pname, v))
 }
 pub fn glTexParameteriv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    if pname == 0x1004 {
+        let c: [f32; 4] = std::array::from_fn(|i| {
+            ctx.memory
+                .read::<i32>(params.wrapping_add((i as u32).wrapping_mul(4))) as f32
+                / i32::MAX as f32
+        });
+        return w(|f| f.tex_border_color(target, c));
+    }
     let v = ctx.memory.read::<i32>(params);
     w(|f| f.tex_parameter(target, pname, v as f32))
+}
+pub fn tex_parameter_border(target: u32, color: [f32; 4]) {
+    w(|f| f.tex_border_color(target, color));
+}
+
+/// Snapshot raw unpacked RGBA8 pixel bytes at display-list compile time respecting current
+/// `GL_UNPACK_*` state (GL 1.5 spec 5.4; Mesa `main/dlist.c`).
+pub fn snapshot_tex_rgba(
+    ctx: &Context,
+    w: u32,
+    h: u32,
+    d: u32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) -> Option<Vec<u8>> {
+    if pixels == 0 || w == 0 || h == 0 || d == 0 {
+        return None;
+    }
+    let rows = h.checked_mul(d)?;
+    with(|f| f.unpack_rgba_raw(&ctx.memory, pixels, w, rows, format, ty)).flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tex_image_rgba(
+    target: u32,
+    level: u32,
+    internal: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    raw_rgba: Option<&[u8]>,
+) {
+    w(|f| f.tex_image_rgba(target, level, internal, width, height, depth, raw_rgba));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tex_sub_image_rgba(
+    target: u32,
+    level: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    raw_rgba: Option<&[u8]>,
+) {
+    w(|f| f.tex_sub_image_rgba(target, level, x, y, width, height, raw_rgba));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tex_sub_image_3d_rgba(
+    target: u32,
+    level: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    raw_rgba: Option<&[u8]>,
+) {
+    w(|f| f.tex_sub_image_3d_rgba(target, level, x, y, z, width, height, depth, raw_rgba));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compressed_tex_image_bytes(
+    target: u32,
+    level: u32,
+    internal: u32,
+    width: u32,
+    height: u32,
+    data: Option<&[u8]>,
+) {
+    w(|f| f.compressed_tex_image_bytes(target, level, internal, width, height, data));
 }
 #[allow(clippy::too_many_arguments)]
 pub fn glTexImage2D(
@@ -1947,6 +2200,9 @@ pub fn glBindProgramARB(_ctx: &mut Context, target: u32, program: u32) {
             f.st.fp = program;
         }
     })
+}
+pub fn program_string_str(target: u32, text: &str) {
+    w(|f| f.program_string(target, text));
 }
 // Mesa: src/mesa/main/arbprogram.c _mesa_ProgramStringARB (opengl32's glProgramStringARB goes
 // to the driver)

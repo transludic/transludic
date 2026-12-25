@@ -1601,18 +1601,22 @@ fn draw_vertices(mode: u32, vs: &[Vertex]) {
 pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
     if crate::gl::active() {
         if list::compiling() {
-            let verts: std::rc::Rc<[_]> =
-                crate::gl::exports::snapshot_draw_arrays(ctx, first as u32, count as u32).into();
-            let saved = verts.clone();
+            let snap = std::rc::Rc::new(crate::gl::exports::snapshot_list_arrays(
+                ctx,
+                mode,
+                first as u32,
+                count as u32,
+            ));
+            let saved = snap.clone();
             if list::save(move |c| {
                 if list::outside_begin_end() {
-                    crate::gl::exports::draw_saved_imm(c, mode, &saved);
+                    crate::gl::exports::draw_saved_list(c, mode, &saved);
                 }
             }) {
                 return;
             }
             if list::outside_begin_end() {
-                crate::gl::exports::draw_saved_imm(ctx, mode, &verts);
+                crate::gl::exports::draw_saved_list(ctx, mode, &snap);
             }
             return;
         }
@@ -1639,18 +1643,23 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
 pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices: u32) {
     if crate::gl::active() {
         if list::compiling() {
-            let verts: std::rc::Rc<[_]> =
-                crate::gl::exports::snapshot_draw_elements(ctx, count as u32, ty, indices).into();
-            let saved = verts.clone();
+            let snap = std::rc::Rc::new(crate::gl::exports::snapshot_list_elements(
+                ctx,
+                mode,
+                count as u32,
+                ty,
+                indices,
+            ));
+            let saved = snap.clone();
             if list::save(move |c| {
                 if list::outside_begin_end() {
-                    crate::gl::exports::draw_saved_imm(c, mode, &saved);
+                    crate::gl::exports::draw_saved_list(c, mode, &saved);
                 }
             }) {
                 return;
             }
             if list::outside_begin_end() {
-                crate::gl::exports::draw_saved_imm(ctx, mode, &verts);
+                crate::gl::exports::draw_saved_list(ctx, mode, &snap);
             }
             return;
         }
@@ -3033,9 +3042,45 @@ pub fn glTexImage2D(
     pixels: u32,
 ) {
     if crate::gl::active() {
-        if list::save(move |c| {
-            glTexImage2D(c, target, level, internal, w, h, border, format, ty, pixels)
-        }) {
+        // GL 1.5 spec 5.4: proxy texture targets are executed immediately, never compiled;
+        // real texture uploads copy their pixel data (respecting unpack state) at compile time.
+        let is_proxy = target == GL_PROXY_TEXTURE_2D || target == 0x851B; // PROXY_TEXTURE_CUBE_MAP
+        if !is_proxy && list::compiling() {
+            let data: Option<std::rc::Rc<[u8]>> = if w > 0 && h > 0 {
+                crate::gl::exports::snapshot_tex_rgba(
+                    ctx, w as u32, h as u32, 1, format, ty, pixels,
+                )
+                .map(Into::into)
+            } else {
+                None
+            };
+            let saved = data.clone();
+            if list::save(move |_| {
+                if list::outside_begin_end() {
+                    crate::gl::exports::tex_image_rgba(
+                        target,
+                        level as u32,
+                        internal as u32,
+                        w as u32,
+                        h as u32,
+                        1,
+                        saved.as_deref(),
+                    );
+                }
+            }) {
+                return;
+            }
+            if list::outside_begin_end() {
+                crate::gl::exports::tex_image_rgba(
+                    target,
+                    level as u32,
+                    internal as u32,
+                    w as u32,
+                    h as u32,
+                    1,
+                    data.as_deref(),
+                );
+            }
             return;
         }
         if !list::outside_begin_end() {
@@ -3309,7 +3354,43 @@ pub fn glTexSubImage2D(
     pixels: u32,
 ) {
     if crate::gl::active() {
-        if list::save(move |c| glTexSubImage2D(c, target, level, x, y, w, h, format, ty, pixels)) {
+        // GL 1.5 spec 5.4: copy pixel bytes respecting current unpack state at list compile time.
+        if list::compiling() {
+            let data: Option<std::rc::Rc<[u8]>> = if w > 0 && h > 0 {
+                crate::gl::exports::snapshot_tex_rgba(
+                    ctx, w as u32, h as u32, 1, format, ty, pixels,
+                )
+                .map(Into::into)
+            } else {
+                None
+            };
+            let saved = data.clone();
+            if list::save(move |_| {
+                if list::outside_begin_end() {
+                    crate::gl::exports::tex_sub_image_rgba(
+                        target,
+                        level as u32,
+                        x as u32,
+                        y as u32,
+                        w as u32,
+                        h as u32,
+                        saved.as_deref(),
+                    );
+                }
+            }) {
+                return;
+            }
+            if list::outside_begin_end() {
+                crate::gl::exports::tex_sub_image_rgba(
+                    target,
+                    level as u32,
+                    x as u32,
+                    y as u32,
+                    w as u32,
+                    h as u32,
+                    data.as_deref(),
+                );
+            }
             return;
         }
         if !list::outside_begin_end() {
@@ -3360,12 +3441,7 @@ pub(super) fn copy_tex_image_2d(
     h: i32,
     border: i32,
 ) {
-    if list::save(move |_| copy_tex_image_2d(target, level, internal, x, y, w, h, border)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
+    // compat.rs::glCopyTexImage2D already handled list::save and outside_begin_end (K25).
     if target != GL_TEXTURE_2D {
         return list::error(list::GL_INVALID_ENUM);
     }
@@ -3388,16 +3464,19 @@ pub(super) fn copy_tex_image_2d(
         return list::error(list::GL_INVALID_OPERATION);
     }
     let rgba = read_framebuffer(x, y, w, h);
-    define_level(
-        level,
-        Level {
-            w,
-            h,
-            border,
-            internal,
-            base,
-        },
-    );
+    with(|g| {
+        let name = g.bound;
+        g.levels.insert(
+            (name, level),
+            Level {
+                w,
+                h,
+                border,
+                internal,
+                base,
+            },
+        );
+    });
     upload_bytes(level, None, w, h, GL_RGBA, 1, Some(&rgba));
 }
 
@@ -3416,12 +3495,7 @@ pub(super) fn copy_tex_sub_image_2d(
     w: i32,
     h: i32,
 ) {
-    if list::save(move |_| copy_tex_sub_image_2d(target, level, xoff, yoff, x, y, w, h)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
+    // compat.rs::glCopyTexSubImage2D already handled list::save and outside_begin_end (K25).
     if target != GL_TEXTURE_2D {
         return list::error(list::GL_INVALID_ENUM);
     }

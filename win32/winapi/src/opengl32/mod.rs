@@ -1234,57 +1234,53 @@ pub fn glTexImage1D(
     crate::faked::faked!("opengl32", "glTexImage1D: no 1D textures, nothing uploaded");
 }
 
-// Mesa: main/texparam.c _mesa_TexParameteriv
-#[win32_derive::dllexport]
-pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    // GL_TEXTURE_BORDER_COLOR has four values: the GL 1.x front has no borders (registered);
-    // every other parameter has one, set as glTexParameteri sets it (which compiles it with
-    // its value, 5.4). Mesa: main/texparam.c _mesa_TexParameteriv.
-    if a1 == 0x1004 {
-        if list::save(move |c| glTexParameteriv(c, a0, a1, 0)) || !list::outside_begin_end() {
-            return;
-        }
-        if crate::gl::active() {
-            crate::gl::exports::glTexParameteriv(_ctx, a0 as _, a1 as _, a2 as _);
-            return;
-        }
-        crate::faked::faked!(
-            "opengl32",
-            "glTexParameteriv/fv GL_TEXTURE_BORDER_COLOR ignored on the GL 1.x front"
-        );
+/// GL_TEXTURE_BORDER_COLOR copied by value at call/compile time (GL 1.1 spec 5.4).
+fn tex_border_cmd(target: u32, color: [f32; 4]) {
+    if list::save(move |_| tex_border_cmd(target, color)) || !list::outside_begin_end() {
         return;
     }
-    let v = _ctx.memory.read::<i32>(a2);
-    glTexParameteri(_ctx, a0, a1, v);
+    if crate::gl::active() {
+        crate::gl::exports::tex_parameter_border(target, color);
+        return;
+    }
+    crate::faked::faked!(
+        "opengl32",
+        "glTexParameteriv/fv GL_TEXTURE_BORDER_COLOR ignored on the GL 1.x front"
+    );
+}
+
+// Mesa: main/texparam.c _mesa_TexParameteriv
+#[win32_derive::dllexport]
+pub fn glTexParameteriv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    // GL_TEXTURE_BORDER_COLOR has four values; copy them at compile/call time (GL 1.1 spec 5.4).
+    // Signed ints map [-2^31, 2^31 - 1] to [-1, 1] (GL 1.1 table 2.6).
+    if a1 == 0x1004 {
+        let color: [f32; 4] = std::array::from_fn(|i| {
+            ctx.memory
+                .read::<i32>(a2.wrapping_add((i as u32).wrapping_mul(4))) as f32
+                / i32::MAX as f32
+        });
+        tex_border_cmd(a0, color);
+        return;
+    }
+    let v = ctx.memory.read::<i32>(a2);
+    glTexParameteri(ctx, a0, a1, v);
 }
 
 // Mesa: main/texparam.c _mesa_TexParameterfv
 #[win32_derive::dllexport]
-pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    if crate::gl::active() {
-        let v = _ctx.memory.read::<f32>(a2);
-        if a1 != 0x1004 {
-            glTexParameterf(_ctx, a0, a1, v);
-            return;
-        }
-        if list::save(move |c| glTexParameterfv(c, a0, a1, a2)) || !list::outside_begin_end() {
-            return;
-        }
-        crate::gl::exports::glTexParameterfv(_ctx, a0 as _, a1 as _, a2 as _);
+pub fn glTexParameterfv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    // Copy parameter values at compile/call time (GL 1.1 spec 5.4; Mesa main/dlist.c).
+    if a1 == 0x1004 {
+        let color: [f32; 4] = std::array::from_fn(|i| {
+            ctx.memory
+                .read::<f32>(a2.wrapping_add((i as u32).wrapping_mul(4)))
+        });
+        tex_border_cmd(a0, color);
         return;
     }
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glTexParameterfv(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glTexParameteriv/fv ignored on the GL 1.x front"
-    );
+    let v = ctx.memory.read::<f32>(a2);
+    glTexParameterf(ctx, a0, a1, v);
 }
 
 // Mesa: main/stencil.c _mesa_ClearStencil

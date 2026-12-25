@@ -166,18 +166,30 @@ fn snapshot_draw_caps_huge_guest_counts() {
     glEnableClientState(&mut ctx, 0x8074); // GL_VERTEX_ARRAY
     glVertexPointer(&mut ctx, 2, 0x1406, 0, 0x4000);
 
-    assert!(crate::gl::exports::snapshot_draw_arrays(&ctx, 0, HUGE).is_empty());
-    assert!(crate::gl::exports::snapshot_draw_arrays(&ctx, 0, i32::MAX as u32).is_empty());
     assert!(
-        crate::gl::exports::snapshot_draw_elements(&ctx, HUGE, GL_UNSIGNED_BYTE, 0x4000).is_empty()
+        crate::gl::exports::snapshot_list_arrays(&ctx, 4, 0, HUGE)
+            .unwrap()
+            .is_empty()
     );
     assert!(
-        crate::gl::exports::snapshot_draw_elements(
+        crate::gl::exports::snapshot_list_arrays(&ctx, 4, 0, i32::MAX as u32)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        crate::gl::exports::snapshot_list_elements(&ctx, 4, HUGE, GL_UNSIGNED_BYTE, 0x4000)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        crate::gl::exports::snapshot_list_elements(
             &ctx,
+            4,
             i32::MAX as u32,
             GL_UNSIGNED_SHORT,
             0x4000
         )
+        .unwrap()
         .is_empty()
     );
 }
