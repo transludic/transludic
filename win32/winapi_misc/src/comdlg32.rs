@@ -4,9 +4,27 @@ use runtime::Context;
 
 /// CDERR_STRUCTSIZE.
 const CDERR_STRUCTSIZE: u32 = 1;
-/// OPENFILENAME_SIZE_VERSION_400A and sizeof(OPENFILENAMEA): the sizes the dialogs take.
+/// CDERR_INITIALIZATION.
+const CDERR_INITIALIZATION: u32 = 2;
+/// PDERR_RETDEFFAILURE / PDERR_NODEFAULTPRN.
+const PDERR_RETDEFFAILURE: u32 = 0x1003;
+const PDERR_NODEFAULTPRN: u32 = 0x1008;
+const PD_RETURNDEFAULT: u32 = 0x400;
+const PD_NOPAGENUMS: u32 = 0x8;
+/// OPENFILENAME_SIZE_VERSION_400A/W and sizeof(OPENFILENAMEA/W): the sizes the dialogs take.
 const OFN_SIZE_400: u32 = 76;
 const OFN_SIZE: u32 = 88;
+const SIZEOF_CHOOSECOLOR: u32 = 36;
+const SIZEOF_CHOOSEFONT: u32 = 60;
+const SIZEOF_FINDREPLACE: u32 = 40;
+const SIZEOF_PAGESETUPDLG: u32 = 84;
+const SIZEOF_PRINTDLG: u32 = 66;
+const SIZEOF_PRINTDLGEX: u32 = 84;
+const E_POINTER: u32 = 0x8000_4003;
+const E_FAIL: u32 = 0x8000_4005;
+const E_HANDLE: u32 = 0x8007_0006;
+const E_INVALIDARG: u32 = 0x8007_0057;
+const CLASS_E_CLASSNOTAVAILABLE: u32 = 0x8004_0111;
 
 /// Each thread's CommDlgExtendedError (Wine keeps it in a TLS slot).
 static EXTENDED_ERROR: std::sync::Mutex<Option<crate::fxhash::FxHashMap<u32, u32>>> =
@@ -64,11 +82,102 @@ pub fn GetOpenFileNameA(ctx: &mut Context, lpofn: u32) -> bool {
     file_dialog(ctx, lpofn, "GetOpenFileNameA")
 }
 
+// provenance: wine-informed dlls/comdlg32/filedlg.c GetOpenFileNameW
+// Wine: dlls/comdlg32/filedlg.c GetOpenFileNameW (valid_struct_size; FALSE as if cancelled)
+#[win32_derive::dllexport]
+pub fn GetOpenFileNameW(ctx: &mut Context, lpofn: u32) -> bool {
+    file_dialog(ctx, lpofn, "GetOpenFileNameW")
+}
+
 // provenance: wine-informed dlls/comdlg32/filedlg.c GetSaveFileNameA
 // Wine: dlls/comdlg32/filedlg.c GetSaveFileNameA (expected values: deusex-web tools/wineprobe/tlj_misc1.wine.txt)
 #[win32_derive::dllexport]
 pub fn GetSaveFileNameA(ctx: &mut Context, lpofn: u32) -> bool {
     file_dialog(ctx, lpofn, "GetSaveFileNameA")
+}
+
+// provenance: wine-informed dlls/comdlg32/filedlg.c GetSaveFileNameW
+// Wine: dlls/comdlg32/filedlg.c GetSaveFileNameW (valid_struct_size; FALSE as if cancelled)
+#[win32_derive::dllexport]
+pub fn GetSaveFileNameW(ctx: &mut Context, lpofn: u32) -> bool {
+    file_dialog(ctx, lpofn, "GetSaveFileNameW")
+}
+
+fn read_u32(ctx: &Context, addr: u32) -> Option<u32> {
+    crate::guest::bytes(&ctx.memory, addr, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+}
+
+fn read_a_str(ctx: &Context, ptr: u32) -> Option<Vec<u8>> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = ptr;
+    loop {
+        let b = *crate::guest::bytes(&ctx.memory, at, 1)?.first()?;
+        if b == 0 {
+            return Some(out);
+        }
+        out.push(b);
+        at = at.checked_add(1)?;
+    }
+}
+
+fn read_w_str(ctx: &Context, ptr: u32) -> Option<Vec<u16>> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = ptr;
+    loop {
+        let b = crate::guest::bytes(&ctx.memory, at, 2)?;
+        let u = u16::from_le_bytes([*b.first()?, *b.get(1)?]);
+        if u == 0 {
+            return Some(out);
+        }
+        out.push(u);
+        at = at.checked_add(2)?;
+    }
+}
+
+/// Shared struct-size validation + cancelled dialog return for modal common dialogs.
+fn modal_dialog_cancel(ctx: &mut Context, ptr: u32, expected_size: u32, what: &str) -> bool {
+    if ptr == 0 {
+        set_extended_error(ctx, CDERR_INITIALIZATION);
+        return false;
+    }
+    if read_u32(ctx, ptr).unwrap_or(0) != expected_size {
+        set_extended_error(ctx, CDERR_STRUCTSIZE);
+        return false;
+    }
+    crate::faked::hit_dyn(
+        "faked",
+        "comdlg32",
+        &format!("{what}: no dialog is shown; FALSE as if the user cancelled"),
+    );
+    set_extended_error(ctx, 0);
+    false
+}
+
+/// Shared struct-size validation + NULL HWND return for modeless find/replace dialogs.
+fn modeless_dialog_none(ctx: &mut Context, ptr: u32, expected_size: u32, what: &str) -> u32 {
+    if ptr == 0 {
+        set_extended_error(ctx, CDERR_INITIALIZATION);
+        return 0;
+    }
+    if read_u32(ctx, ptr).unwrap_or(0) != expected_size {
+        set_extended_error(ctx, CDERR_STRUCTSIZE);
+        return 0;
+    }
+    crate::faked::hit_dyn(
+        "faked",
+        "comdlg32",
+        &format!("{what}: no dialog is shown; NULL HWND returned"),
+    );
+    set_extended_error(ctx, 0);
+    0
 }
 
 /// ChooseColorA: no dialog is shown: FALSE as if the user cancelled (CommDlgExtendedError 0),
@@ -85,40 +194,191 @@ pub fn ChooseColorA(ctx: &mut Context, _lpcc: u32) -> bool {
     false
 }
 
-// provenance-begin: wine-data/fact dlls/comdlg32/comdlg32.spec (export names, argument counts)
-// --- unimplemented (generated: Warcraft II Remastered's imports) ---
-// Each reports the call and returns its failure value, or succeeds silently where doing
-// nothing is right.
-
-// Wine: dlls/comdlg32/filedlg.c GetFileTitleA (not implemented here: unimplemented_call reports it)
+/// ChooseColorW: wide color picker dialog; validates struct size, else FALSE as if cancelled.
+// provenance: wine-informed dlls/comdlg32/colordlg.c ChooseColorW
+// Wine: dlls/comdlg32/colordlg.c ChooseColorW (shows the dialog; FALSE when cancelled)
 #[win32_derive::dllexport]
-pub fn GetFileTitleA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("comdlg32!GetFileTitleA", 0xffffffffu32, a0, a1, a2)
+pub fn ChooseColorW(ctx: &mut Context, lpcc: u32) -> bool {
+    modal_dialog_cancel(ctx, lpcc, SIZEOF_CHOOSECOLOR, "ChooseColorW")
 }
 
-// Wine: dlls/comdlg32/printdlg.c PrintDlgA (print_dlg_a below)
+/// ChooseFontA: validates `CHOOSEFONTA.lStructSize`, else FALSE as if cancelled.
+// provenance: wine-informed dlls/comdlg32/fontdlg.c ChooseFontA
+// Wine: dlls/comdlg32/fontdlg.c ChooseFontA (lStructSize != sizeof(CHOOSEFONTA) -> CDERR_STRUCTSIZE)
+#[win32_derive::dllexport]
+pub fn ChooseFontA(ctx: &mut Context, lpcf: u32) -> bool {
+    modal_dialog_cancel(ctx, lpcf, SIZEOF_CHOOSEFONT, "ChooseFontA")
+}
+
+/// ChooseFontW: validates `CHOOSEFONTW.lStructSize`, else FALSE as if cancelled.
+// provenance: wine-informed dlls/comdlg32/fontdlg.c ChooseFontW
+// Wine: dlls/comdlg32/fontdlg.c ChooseFontW (lStructSize != sizeof(CHOOSEFONTW) -> CDERR_STRUCTSIZE)
+#[win32_derive::dllexport]
+pub fn ChooseFontW(ctx: &mut Context, lpcf: u32) -> bool {
+    modal_dialog_cancel(ctx, lpcf, SIZEOF_CHOOSEFONT, "ChooseFontW")
+}
+
+/// FindTextA: validates `FINDREPLACEA.lStructSize`, else returns NULL HWND.
+// provenance: wine-informed dlls/comdlg32/finddlg.c FindTextA
+// Wine: dlls/comdlg32/finddlg.c FindTextA (lStructSize != sizeof(FINDREPLACEA) -> CDERR_STRUCTSIZE)
+#[win32_derive::dllexport]
+pub fn FindTextA(ctx: &mut Context, lpfr: u32) -> u32 {
+    modeless_dialog_none(ctx, lpfr, SIZEOF_FINDREPLACE, "FindTextA")
+}
+
+/// FindTextW: validates `FINDREPLACEW.lStructSize`, else returns NULL HWND.
+// provenance: wine-informed dlls/comdlg32/finddlg.c FindTextW
+// Wine: dlls/comdlg32/finddlg.c FindTextW (lStructSize != sizeof(FINDREPLACEW) -> CDERR_STRUCTSIZE)
+#[win32_derive::dllexport]
+pub fn FindTextW(ctx: &mut Context, lpfr: u32) -> u32 {
+    modeless_dialog_none(ctx, lpfr, SIZEOF_FINDREPLACE, "FindTextW")
+}
+
+/// ReplaceTextA: validates `FINDREPLACEA.lStructSize`, else returns NULL HWND.
+// provenance: wine-informed dlls/comdlg32/finddlg.c ReplaceTextA
+// Wine: dlls/comdlg32/finddlg.c ReplaceTextA (lStructSize != sizeof(FINDREPLACEA) -> CDERR_STRUCTSIZE)
+#[win32_derive::dllexport]
+pub fn ReplaceTextA(ctx: &mut Context, lpfr: u32) -> u32 {
+    modeless_dialog_none(ctx, lpfr, SIZEOF_FINDREPLACE, "ReplaceTextA")
+}
+
+/// ReplaceTextW: validates `FINDREPLACEW.lStructSize`, else returns NULL HWND.
+// provenance: wine-informed dlls/comdlg32/finddlg.c ReplaceTextW
+// Wine: dlls/comdlg32/finddlg.c ReplaceTextW (lStructSize != sizeof(FINDREPLACEW) -> CDERR_STRUCTSIZE)
+#[win32_derive::dllexport]
+pub fn ReplaceTextW(ctx: &mut Context, lpfr: u32) -> u32 {
+    modeless_dialog_none(ctx, lpfr, SIZEOF_FINDREPLACE, "ReplaceTextW")
+}
+
+/// PageSetupDlgA: validates `PAGESETUPDLGA.lStructSize`, else FALSE as if cancelled.
+// provenance: wine-informed dlls/comdlg32/printdlg.c PageSetupDlgA
+// Wine: dlls/comdlg32/printdlg.c PageSetupDlgA (lStructSize != sizeof(PAGESETUPDLGA) -> CDERR_STRUCTSIZE)
+#[win32_derive::dllexport]
+pub fn PageSetupDlgA(ctx: &mut Context, lppsd: u32) -> bool {
+    modal_dialog_cancel(ctx, lppsd, SIZEOF_PAGESETUPDLG, "PageSetupDlgA")
+}
+
+/// PageSetupDlgW: validates `PAGESETUPDLGW.lStructSize`, else FALSE as if cancelled.
+// provenance: wine-informed dlls/comdlg32/printdlg.c PageSetupDlgW
+// Wine: dlls/comdlg32/printdlg.c PageSetupDlgW (lStructSize != sizeof(PAGESETUPDLGW) -> CDERR_STRUCTSIZE)
+#[win32_derive::dllexport]
+pub fn PageSetupDlgW(ctx: &mut Context, lppsd: u32) -> bool {
+    modal_dialog_cancel(ctx, lppsd, SIZEOF_PAGESETUPDLG, "PageSetupDlgW")
+}
+
+/// Extract the file title from a UTF-16 path according to `GetFileTitleW` rules.
+fn extract_file_title(units: &[u16]) -> Option<&[u16]> {
+    if units.is_empty() {
+        return None;
+    }
+    if units
+        .iter()
+        .any(|&c| c == b'*' as u16 || c == b'[' as u16 || c == b']' as u16)
+    {
+        return None;
+    }
+    let last = *units.last()?;
+    if last == b'/' as u16 || last == b'\\' as u16 || last == b':' as u16 {
+        return None;
+    }
+    let start = units
+        .iter()
+        .rposition(|&c| c == b'/' as u16 || c == b'\\' as u16 || c == b':' as u16)
+        .map_or(0, |p| p.saturating_add(1));
+    units.get(start..)
+}
+
+/// GetFileTitleW: extracts the display filename from `lpszFile` into `Buf`. Returns 0 on success,
+/// the required buffer length in WCHARs (including NUL) if `cchSize` is too small, or -1 on error.
+// provenance: wine-informed dlls/comdlg32/filedlg.c GetFileTitleW
+// Wine: dlls/comdlg32/filedlg.c GetFileTitleW
+#[win32_derive::dllexport]
+pub fn GetFileTitleW(ctx: &mut Context, lpszFile: u32, Buf: u32, cchSize: u32) -> i16 {
+    let cap = (cchSize & 0xffff) as usize;
+    if lpszFile == 0 || Buf == 0 {
+        return -1;
+    }
+    let Some(units) = read_w_str(ctx, lpszFile) else {
+        return -1;
+    };
+    let Some(title) = extract_file_title(&units) else {
+        return -1;
+    };
+    let needed = title.len().saturating_add(1);
+    if cap < needed {
+        return i16::try_from(needed).unwrap_or(i16::MAX);
+    }
+    let out: Vec<u8> = title
+        .iter()
+        .chain(std::iter::once(&0u16))
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    if !crate::guest::write_user(&mut ctx.memory, Buf, &out) {
+        return -1;
+    }
+    0
+}
+
+/// GetFileTitleA: ANSI counterpart of `GetFileTitleW`.
+// provenance: wine-informed dlls/comdlg32/filedlg.c GetFileTitleA
+// Wine: dlls/comdlg32/filedlg.c GetFileTitleA
+#[win32_derive::dllexport]
+pub fn GetFileTitleA(ctx: &mut Context, lpszFile: u32, Buf: u32, cchSize: u32) -> i16 {
+    let cap = (cchSize & 0xffff) as usize;
+    if lpszFile == 0 || Buf == 0 {
+        return -1;
+    }
+    let Some(bytes) = read_a_str(ctx, lpszFile) else {
+        return -1;
+    };
+    let units: Vec<u16> = bytes
+        .iter()
+        .map(|&b| crate::kernel32::cp1252_to_unicode(b))
+        .collect();
+    let Some(title) = extract_file_title(&units) else {
+        return -1;
+    };
+    let needed = title.len().saturating_add(1);
+    if cap < needed {
+        return i16::try_from(needed).unwrap_or(i16::MAX);
+    }
+    let mut out: Vec<u8> = title
+        .iter()
+        .map(|&u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .collect();
+    out.push(0);
+    if !crate::guest::write_user(&mut ctx.memory, Buf, &out) {
+        return -1;
+    }
+    0
+}
+
+/// PrintDlgA: validates `PRINTDLGA` and fails with `PDERR_NODEFAULTPRN` (no printers installed).
+// provenance: wine-informed dlls/comdlg32/printdlg.c PrintDlgA
+// Wine: dlls/comdlg32/printdlg.c PrintDlgA
 #[win32_derive::dllexport]
 pub fn PrintDlgA(ctx: &mut Context, lppd: u32) -> bool {
-    print_dlg_a(ctx, lppd)
+    print_dlg_common(ctx, lppd, "PrintDlgA")
 }
-// provenance-end
 
-/// PrintDlgA with no printer installed:
-/// - NULL: CDERR_INITIALIZATION; a size other than sizeof(PRINTDLGA) (66, packed):
+/// PrintDlgW: wide counterpart of `PrintDlgA` (`PRINTDLGW` has the same 66-byte 32-bit layout).
+// provenance: wine-informed dlls/comdlg32/printdlg.c PrintDlgW
+// Wine: dlls/comdlg32/printdlg.c PrintDlgW
+#[win32_derive::dllexport]
+pub fn PrintDlgW(ctx: &mut Context, lppd: u32) -> bool {
+    print_dlg_common(ctx, lppd, "PrintDlgW")
+}
+
+/// PrintDlgA/W with no printer installed:
+/// - NULL: CDERR_INITIALIZATION; a size other than sizeof(PRINTDLGA/W) (66, packed):
 ///   CDERR_STRUCTSIZE.
 /// - PD_RETURNDEFAULT: with hDevMode or hDevNames set, PDERR_RETDEFFAILURE; otherwise there is
 ///   no default printer, PDERR_NODEFAULTPRN.
 /// - Otherwise the dialog, which Wine opens with an empty printer list. No dialog is shown
-///   here (faked): FALSE with PDERR_NODEFAULTPRN, as PD_RETURNDEFAULT fails with no printer
-///   (our choice, not an observed Windows or Wine result).
+///   here (faked): FALSE with PDERR_NODEFAULTPRN.
 // provenance: wine-informed dlls/comdlg32/printdlg.c PrintDlgA
 // Wine: dlls/comdlg32/printdlg.c PrintDlgA
-fn print_dlg_a(ctx: &mut Context, lppd: u32) -> bool {
-    const CDERR_INITIALIZATION: u32 = 0x2;
-    const PDERR_RETDEFFAILURE: u32 = 0x1003;
-    const PDERR_NODEFAULTPRN: u32 = 0x1008;
-    const PD_RETURNDEFAULT: u32 = 0x400;
-    const SIZEOF_PRINTDLGA: u32 = 66;
+fn print_dlg_common(ctx: &mut Context, lppd: u32, what: &str) -> bool {
     if lppd == 0 {
         set_extended_error(ctx, CDERR_INITIALIZATION);
         return false;
@@ -134,7 +394,7 @@ fn print_dlg_a(ctx: &mut Context, lppd: u32) -> bool {
             .map_or(0, u32::from_le_bytes)
     };
     let (size, dev_mode, dev_names, flags) = (field(0), field(2), field(3), field(5));
-    if size != SIZEOF_PRINTDLGA {
+    if size != SIZEOF_PRINTDLG {
         set_extended_error(ctx, CDERR_STRUCTSIZE);
         return false;
     }
@@ -149,13 +409,93 @@ fn print_dlg_a(ctx: &mut Context, lppd: u32) -> bool {
         );
         return false;
     }
-    crate::faked::faked!(
-        kind: "refused",
+    crate::faked::hit_dyn(
+        "refused",
         "comdlg32",
-        "PrintDlgA: no print dialog (no printer installed): PDERR_NODEFAULTPRN"
+        &format!("{what}: no print dialog (no printer installed): PDERR_NODEFAULTPRN"),
     );
     set_extended_error(ctx, PDERR_NODEFAULTPRN);
     false
+}
+
+/// PrintDlgExA/W shared validation and no-printer failure.
+fn print_dlg_ex_common(ctx: &mut Context, lppd: u32, what: &str) -> u32 {
+    if lppd == 0 {
+        return E_INVALIDARG;
+    }
+    let Some(bytes) = crate::guest::bytes(&ctx.memory, lppd, SIZEOF_PRINTDLGEX as usize) else {
+        return E_INVALIDARG;
+    };
+    let field = |i: usize| {
+        bytes
+            .get(i.saturating_mul(4)..i.saturating_mul(4).saturating_add(4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    let size = field(0);
+    let hwnd = field(1);
+    let dev_mode = field(2);
+    let dev_names = field(3);
+    let flags = field(5);
+    let max_ranges = field(9);
+    let page_ranges = field(10);
+    if size != SIZEOF_PRINTDLGEX {
+        return E_INVALIDARG;
+    }
+    if hwnd == 0 {
+        return E_HANDLE;
+    }
+    if (flags & PD_NOPAGENUMS) == 0 && (max_ranges == 0 || page_ranges == 0) {
+        return E_INVALIDARG;
+    }
+    if (flags & PD_RETURNDEFAULT) != 0 {
+        if dev_mode != 0 || dev_names != 0 {
+            set_extended_error(ctx, PDERR_RETDEFFAILURE);
+            return E_INVALIDARG;
+        }
+        set_extended_error(ctx, PDERR_NODEFAULTPRN);
+        return E_FAIL;
+    }
+    crate::faked::hit_dyn(
+        "refused",
+        "comdlg32",
+        &format!("{what}: no print dialog (no printer installed): E_FAIL"),
+    );
+    set_extended_error(ctx, PDERR_NODEFAULTPRN);
+    E_FAIL
+}
+
+/// PrintDlgExA: validates `PRINTDLGEXA`, then fails with `E_FAIL` (`PDERR_NODEFAULTPRN`).
+// provenance: wine-informed dlls/comdlg32/printdlg.c PrintDlgExA
+// Wine: dlls/comdlg32/printdlg.c PrintDlgExA
+#[win32_derive::dllexport]
+pub fn PrintDlgExA(ctx: &mut Context, lppd: u32) -> u32 {
+    print_dlg_ex_common(ctx, lppd, "PrintDlgExA")
+}
+
+/// PrintDlgExW: validates `PRINTDLGEXW`, then fails with `E_FAIL` (`PDERR_NODEFAULTPRN`).
+// provenance: wine-informed dlls/comdlg32/printdlg.c PrintDlgExW
+// Wine: dlls/comdlg32/printdlg.c PrintDlgExW
+#[win32_derive::dllexport]
+pub fn PrintDlgExW(ctx: &mut Context, lppd: u32) -> u32 {
+    print_dlg_ex_common(ctx, lppd, "PrintDlgExW")
+}
+
+/// DllGetClassObject: comdlg32 exposes no COM class factories here.
+// provenance: wine-informed dlls/comdlg32/cdlg32.c DllGetClassObject
+// Wine: dlls/comdlg32/cdlg32.c DllGetClassObject
+#[win32_derive::dllexport]
+pub fn DllGetClassObject(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> u32 {
+    let _ = (rclsid, riid);
+    if ppv == 0 {
+        return E_POINTER;
+    }
+    let _ = crate::guest::write_user(&mut ctx.memory, ppv, &0u32.to_le_bytes());
+    crate::faked::faked!(
+        "comdlg32",
+        "DllGetClassObject: CLASS_E_CLASSNOTAVAILABLE (no common-dialog class objects)"
+    );
+    CLASS_E_CLASSNOTAVAILABLE
 }
 
 #[cfg(test)]
@@ -194,5 +534,109 @@ mod tests {
         ctx.memory.write::<u32>(ofn, OFN_SIZE);
         assert!(!GetOpenFileNameA(&mut ctx, ofn));
         assert_eq!(CommDlgExtendedError(&mut ctx), 0);
+    }
+
+    #[test]
+    fn wide_and_extra_common_dialogs() {
+        let mut ctx = crate::test_util::context();
+        ctx.thread_id = 0x778;
+        let buf = 0x2000;
+
+        // GetOpenFileNameW / GetSaveFileNameW
+        ctx.memory.write::<u32>(buf, 12);
+        assert!(!GetOpenFileNameW(&mut ctx, buf));
+        assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_STRUCTSIZE);
+        ctx.memory.write::<u32>(buf, OFN_SIZE);
+        assert!(!GetSaveFileNameW(&mut ctx, buf));
+        assert_eq!(CommDlgExtendedError(&mut ctx), 0);
+
+        // ChooseColorW, ChooseFontA/W, PageSetupDlgA/W
+        let cases: [(u32, fn(&mut Context, u32) -> bool); 5] = [
+            (SIZEOF_CHOOSECOLOR, ChooseColorW),
+            (SIZEOF_CHOOSEFONT, ChooseFontA),
+            (SIZEOF_CHOOSEFONT, ChooseFontW),
+            (SIZEOF_PAGESETUPDLG, PageSetupDlgA),
+            (SIZEOF_PAGESETUPDLG, PageSetupDlgW),
+        ];
+        for (size, call) in cases {
+            assert!(!call(&mut ctx, 0));
+            assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_INITIALIZATION);
+            ctx.memory.write::<u32>(buf, size - 4);
+            assert!(!call(&mut ctx, buf));
+            assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_STRUCTSIZE);
+            ctx.memory.write::<u32>(buf, size);
+            assert!(!call(&mut ctx, buf));
+            assert_eq!(CommDlgExtendedError(&mut ctx), 0);
+        }
+
+        // FindTextA/W, ReplaceTextA/W
+        for call in [FindTextA, FindTextW, ReplaceTextA, ReplaceTextW] {
+            assert_eq!(call(&mut ctx, 0), 0);
+            assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_INITIALIZATION);
+            ctx.memory.write::<u32>(buf, 16);
+            assert_eq!(call(&mut ctx, buf), 0);
+            assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_STRUCTSIZE);
+            ctx.memory.write::<u32>(buf, SIZEOF_FINDREPLACE);
+            assert_eq!(call(&mut ctx, buf), 0);
+            assert_eq!(CommDlgExtendedError(&mut ctx), 0);
+        }
+
+        // PrintDlgW
+        ctx.memory.write::<u32>(buf, SIZEOF_PRINTDLG);
+        ctx.memory.write::<u32>(buf + 20, 0);
+        assert!(!PrintDlgW(&mut ctx, buf));
+        assert_eq!(CommDlgExtendedError(&mut ctx), PDERR_NODEFAULTPRN);
+
+        // PrintDlgExA/W
+        assert_eq!(PrintDlgExA(&mut ctx, 0), E_INVALIDARG);
+        ctx.memory.write::<u32>(buf, SIZEOF_PRINTDLGEX);
+        ctx.memory.write::<u32>(buf + 4, 0);
+        assert_eq!(PrintDlgExA(&mut ctx, buf), E_HANDLE);
+        ctx.memory.write::<u32>(buf + 4, 0x100);
+        ctx.memory.write::<u32>(buf + 20, PD_NOPAGENUMS);
+        assert_eq!(PrintDlgExA(&mut ctx, buf), E_FAIL);
+        assert_eq!(PrintDlgExW(&mut ctx, buf), E_FAIL);
+
+        // DllGetClassObject
+        assert_eq!(DllGetClassObject(&mut ctx, 0x2200, 0x2300, 0), E_POINTER);
+        ctx.memory.write::<u32>(0x2400, 0xdead_beef);
+        assert_eq!(
+            DllGetClassObject(&mut ctx, 0x2200, 0x2300, 0x2400),
+            CLASS_E_CLASSNOTAVAILABLE
+        );
+        assert_eq!(ctx.memory.read::<u32>(0x2400), 0);
+    }
+
+    #[test]
+    fn get_file_title_a_and_w() {
+        let mut ctx = crate::test_util::context();
+        let src = 0x3000;
+        let dst = 0x3100;
+
+        // ANSI
+        assert_eq!(GetFileTitleA(&mut ctx, 0, dst, 32), -1);
+        assert_eq!(GetFileTitleA(&mut ctx, src, 0, 32), -1);
+        crate::guest::write_bytes(&mut ctx.memory, src, b"C:\\dir\\game.exe\0");
+        assert_eq!(GetFileTitleA(&mut ctx, src, dst, 4), 9); // "game.exe\0" = 9
+        assert_eq!(GetFileTitleA(&mut ctx, src, dst, 9), 0);
+        assert_eq!(ctx.memory.read_str(dst), "game.exe");
+        crate::guest::write_bytes(&mut ctx.memory, src, b"C:\\dir\\*.exe\0");
+        assert_eq!(GetFileTitleA(&mut ctx, src, dst, 32), -1);
+        crate::guest::write_bytes(&mut ctx.memory, src, b"C:\\dir\\\0");
+        assert_eq!(GetFileTitleA(&mut ctx, src, dst, 32), -1);
+
+        // Wide
+        let put_w = |ctx: &mut Context, at: u32, s: &str| {
+            let bytes: Vec<u8> = s
+                .encode_utf16()
+                .chain(std::iter::once(0u16))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
+        };
+        put_w(&mut ctx, src, "C:\\dir/save.dat");
+        assert_eq!(GetFileTitleW(&mut ctx, src, dst, 4), 9);
+        assert_eq!(GetFileTitleW(&mut ctx, src, dst, 16), 0);
+        assert_eq!(ctx.memory.read_wstr(dst).to_string_lossy(), "save.dat");
     }
 }
