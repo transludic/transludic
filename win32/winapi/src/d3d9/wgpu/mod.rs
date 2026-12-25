@@ -75,6 +75,8 @@ struct Tex {
     /// (THESEUS_D3D9_TEXARRAY=1): `h` and `view` are the array's, `base` the layer.
     arrayed: bool,
     base: u32,
+    /// Per-subresource `Object::data_gen` last uploaded for D3DPOOL_SYSTEMMEM textures.
+    uploaded_gen: Vec<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -741,20 +743,24 @@ impl Gpu {
     /// on first use, with the levels written since uploaded.
     fn texture(&mut self, ctx: &Context, st: &mut State, owner: u32) -> Option<&Tex> {
         let o = st.objects.get(&owner)?.clone();
+        let sysmem = o.pool == super::D3DPOOL_SYSTEMMEM;
         if !self.textures.contains_key(&owner) {
             let t = self.make_texture(st, owner, &o)?;
             self.textures.insert(owner, t);
-            // Contents written before the texture existed.
-            let parts = if o.children.is_empty() {
-                vec![owner]
-            } else {
-                o.children.clone()
-            };
-            for c in parts {
-                if let Some(co) = st.objects.get_mut(&c)
-                    && co.data != 0
-                {
-                    super::mark_dirty(co);
+            // Contents written before the texture existed. SYSTEMMEM tracks upload freshness via
+            // data_gen/uploaded_gen so Object::dirty stays intact for UpdateTexture.
+            if !sysmem {
+                let parts = if o.children.is_empty() {
+                    vec![owner]
+                } else {
+                    o.children.clone()
+                };
+                for c in parts {
+                    if let Some(co) = st.objects.get_mut(&c)
+                        && co.data != 0
+                    {
+                        super::mark_dirty(co);
+                    }
                 }
             }
         }
@@ -769,17 +775,25 @@ impl Gpu {
         } else {
             parts.len() as u32
         };
-        let sysmem = o.pool == super::D3DPOOL_SYSTEMMEM;
         for (i, part) in parts.iter().enumerate() {
             let Some(po) = st.objects.get_mut(part) else {
                 continue;
             };
-            if po.data == 0 || (!sysmem && !po.dirty) {
+            if po.data == 0 {
                 continue;
             }
             let rect = if sysmem {
+                let Some(t) = self.textures.get_mut(&owner) else {
+                    continue;
+                };
+                if !super::sysmem_needs_upload(&mut t.uploaded_gen, i, po.data_gen) {
+                    continue;
+                }
                 None
             } else {
+                if !po.dirty {
+                    continue;
+                }
                 po.dirty = false;
                 po.dirty_rect.take()
             };
@@ -883,6 +897,7 @@ impl Gpu {
                 fixup,
                 arrayed: true,
                 base,
+                uploaded_gen: Vec::new(),
             });
         }
         let (dim, layers) = match ty {
@@ -930,6 +945,7 @@ impl Gpu {
             fixup,
             arrayed: false,
             base: 0,
+            uploaded_gen: Vec::new(),
         })
     }
 

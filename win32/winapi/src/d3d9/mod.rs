@@ -262,6 +262,10 @@ pub struct Object {
     pub owner: u32,
     /// Surfaces and volumes: written in guest memory since the GL backend last uploaded them.
     pub dirty: bool,
+    /// Monotonic counter bumped on every non-read-only CPU write to this surface/volume so
+    /// D3DPOOL_SYSTEMMEM textures can skip redundant GPU re-uploads without clearing `dirty`
+    /// (which UpdateTexture depends on).
+    pub data_gen: u32,
     /// With `dirty`: only these rows (first, last) were written (d3d6's Unlock compares a render
     /// target's rows with what Lock handed out), so only they are uploaded. None: all of it.
     pub dirty_rows: Option<(u32, u32)>,
@@ -1787,6 +1791,7 @@ pub fn surface(width: u32, height: u32, format: u32, usage: u32, pool: u32, pare
         size,
         parent,
         dirty: pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_MANAGED,
+        data_gen: 1,
         ..Default::default()
     }
 }
@@ -2476,6 +2481,7 @@ fn lock_bits_inner(
                 // CPU writes to a lockable render target (or d3dx9 staging write) must be uploaded
                 // before StretchRect/use.
                 if !read_only {
+                    bump_data_gen(o);
                     let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
                     let was = o.dirty;
                     o.dirty = true;
@@ -2491,6 +2497,9 @@ fn lock_bits_inner(
             // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map:
             // D3DLOCK_NO_DIRTY_UPDATE suppresses dirty marking for MANAGED and SYSTEMMEM
             // textures, but is ignored for D3DPOOL_DEFAULT (DYNAMIC) textures.
+            if !read_only {
+                bump_data_gen(o);
+            }
             let no_dirty =
                 read_only || (o.pool != D3DPOOL_DEFAULT && flags & D3DLOCK_NO_DIRTY_UPDATE != 0);
             if !no_dirty {
@@ -2718,10 +2727,37 @@ fn flag_autogen_rts(st: &mut State) {
     }
 }
 
+/// Bump the CPU-write generation for a surface/volume (never landing on 0, which backends use
+/// as "not yet uploaded").
+pub(crate) fn bump_data_gen(o: &mut Object) {
+    o.data_gen = o.data_gen.wrapping_add(1);
+    if o.data_gen == 0 {
+        o.data_gen = 1;
+    }
+}
+
+/// Whether a D3DPOOL_SYSTEMMEM subresource at `idx` needs GPU re-upload for `data_gen`,
+/// recording `data_gen` when it does. Keeping this separate from `Object::dirty` preserves
+/// `UpdateTexture`'s dirty tracking while avoiding full re-uploads on every draw.
+pub(crate) fn sysmem_needs_upload(uploaded: &mut Vec<u32>, idx: usize, data_gen: u32) -> bool {
+    let cur = if data_gen == 0 { 1 } else { data_gen };
+    if uploaded.get(idx).copied().unwrap_or(0) == cur {
+        return false;
+    }
+    if idx >= uploaded.len() {
+        uploaded.resize(idx.saturating_add(1), 0);
+    }
+    if let Some(slot) = uploaded.get_mut(idx) {
+        *slot = cur;
+    }
+    true
+}
+
 /// Mark a surface written in guest memory, all of it (LockRect marks only its rectangle).
 pub(crate) fn mark_dirty(o: &mut Object) {
     o.dirty = true;
     o.dirty_rect = None;
+    bump_data_gen(o);
 }
 
 /// A locked rectangle (left, top, right, bottom) inside a `width` x `height` surface of
@@ -2996,6 +3032,9 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32, flags: u32) ->
         }
     }
     if let Some(o) = lock().objects.get_mut(&volume) {
+        if flags & D3DLOCK_READONLY == 0 {
+            bump_data_gen(o);
+        }
         let no_dirty = flags & D3DLOCK_READONLY != 0
             || (o.pool != D3DPOOL_DEFAULT && flags & D3DLOCK_NO_DIRTY_UPDATE != 0);
         if !no_dirty {
@@ -3199,6 +3238,7 @@ fn add_dirty_rect(ctx: &Context, this: u32, face: u32, dirty_rect: u32) -> u32 {
                 let was = co.dirty;
                 co.dirty = true;
                 co.dirty_rect = union_rect(if was { co.dirty_rect } else { Some([0; 4]) }, Some(u));
+                bump_data_gen(co);
             }
         }
     }
@@ -6044,6 +6084,7 @@ pub mod IDirect3DDevice9 {
                     o.dirty = true;
                     o.dirty_rect =
                         union_rect(if was { o.dirty_rect } else { Some([0; 4]) }, Some(r));
+                    bump_data_gen(o);
                 }
             } else {
                 let n = so.size.min(dobj.size) as usize;
@@ -10855,6 +10896,8 @@ mod tests_resource_validation;
 mod tests_shader_decl_validation;
 #[cfg(test)]
 mod tests_shader_fixes;
+#[cfg(test)]
+mod tests_sysmem_upload_gen;
 #[cfg(test)]
 mod tests_trace_frames;
 
