@@ -372,17 +372,20 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => Some(b.pixels),
         _ => None,
     };
+    let heap_bits = take_heap_pixels(ho);
+    let mut to_free = state.take_unpinned_retired();
+    if let Some(bits) = dib_bits
+        && state.retire_pixels(bits, gdi32::RetiredPixels::VirtualAlloc)
+    {
+        to_free.push((bits, gdi32::RetiredPixels::VirtualAlloc));
+    }
+    if let Some(block) = heap_bits
+        && state.retire_pixels(block, gdi32::RetiredPixels::ProcessHeap)
+    {
+        to_free.push((block, gdi32::RetiredPixels::ProcessHeap));
+    }
     drop(state);
-    if let Some(bits) = dib_bits {
-        const MEM_RELEASE: u32 = 0x8000;
-        crate::kernel32::VirtualFree(ctx, crate::Ptr::new(bits), 0, MEM_RELEASE);
-    }
-    // A device bitmap's pixels (Wine: dlls/win32u/bitmap.c BITMAP_DeleteObject frees bmBits).
-    if let Some(block) = take_heap_pixels(ho) {
-        crate::kernel32::lock()
-            .process_heap
-            .free(&mut ctx.memory, block);
-    }
+    gdi32::free_retired_pixels(ctx, to_free);
     true
 }
 

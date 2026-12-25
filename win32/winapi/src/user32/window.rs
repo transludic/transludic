@@ -47,15 +47,34 @@ impl Window {
     }
 
     /// The canvas takes the window's size (its client area, or under a mode the window's).
+    /// When `self.pixels` already exists, allocates the resized pixel buffer, atomically repoints
+    /// every GDI DC referencing the old pixels under `user32::STATE` (35) -> `gdi32::STATE` (36),
+    /// and retires the old pixel buffer so it is freed only once no in-flight GDI blit pins it
+    /// (H55).
     pub fn fit(&mut self, ctx: &mut Context, width: u32, height: u32) {
         self.guest_size = None;
         self.width = width;
         self.height = height;
         self.host.resize(width, height);
-        if let Some(pixels) = self.pixels {
-            kernel32::lock().process_heap.free(&mut ctx.memory, pixels);
-            self.pixels = None;
+        if let Some(old_pixels) = self.pixels {
+            let new_pixels = width
+                .checked_mul(height)
+                .and_then(|n| n.checked_mul(4))
+                .filter(|&bytes| bytes != 0)
+                .map(|bytes| kernel32::lock().process_heap.alloc(&mut ctx.memory, bytes));
+            self.pixels = new_pixels;
             self.surface = None;
+            let to_free = {
+                let mut gdi = gdi32::lock();
+                gdi.repoint_window_dcs(old_pixels, new_pixels.map(|px| (width, height, px)));
+                let free_now = gdi.retire_pixels(old_pixels, gdi32::RetiredPixels::ProcessHeap);
+                let mut ready = gdi.take_unpinned_retired();
+                if free_now {
+                    ready.push((old_pixels, gdi32::RetiredPixels::ProcessHeap));
+                }
+                ready
+            };
+            gdi32::free_retired_pixels(ctx, to_free);
         }
     }
 
@@ -1603,42 +1622,41 @@ fn display_dc(ctx: &mut Context) -> HDC {
 }
 
 /// A new DC for a DCE of `hwnd` (dce.rs): one drawing into the window's surface, which
-/// ReleaseDC (or a message wait, flush_window_surfaces) shows.
+/// ReleaseDC (or a message wait, flush_window_surfaces) shows. Holds `user32::STATE` (35) while
+/// taking `gdi32::STATE` (36) so a concurrent `Window::fit` cannot free `pixels` before the DC
+/// is registered in `gdi.dcs` (H55).
 pub(crate) fn new_window_dc(ctx: &mut Context, hwnd: u32) -> HDC {
     if hwnd == 0 || hwnd == DESKTOP_HWND {
         // The screen: only used as a reference DC (device caps, CreateDIBSection), so a
         // memory DC will do; a display DC all the same (GetObjectType: OBJ_DC, as Wine's).
         return display_dc(ctx);
     }
-    let host_buf = {
-        let mut st = lock();
-        st.window.as_mut().map(|window| {
-            let pixels = window.ensure_pixels(ctx);
-            (window.width, window.height, pixels)
-        })
-    };
-    let Some((width, height, pixels)) = host_buf else {
-        // No host window yet: a reference DC (nothing is shown).
-        crate::faked::faked!(
-            "user32",
-            "GetDC of a window before the host window: a DC with no pixels (its visible area is the window's client area)"
-        );
-        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
-        if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
-            dc.hwnd = hwnd;
-        }
-        return hdc;
-    };
-    let bitmap = gdi32::Bitmap::new_simple(width, height, pixels);
-    let mut gdi = gdi32::lock();
-    let (hbitmap, bitmap) = gdi.new_bitmap_handle(bitmap);
-    let mut dc = DC::new(hbitmap, bitmap);
-    dc.hwnd = hwnd;
-    gdi.dcs.add(dc)
+    let mut st = lock();
+    if let Some(window) = st.window.as_mut() {
+        let pixels = window.ensure_pixels(ctx);
+        let bitmap = gdi32::Bitmap::new_simple(window.width, window.height, pixels);
+        let mut gdi = gdi32::lock();
+        let (hbitmap, bitmap) = gdi.new_bitmap_handle(bitmap);
+        let mut dc = DC::new(hbitmap, bitmap);
+        dc.hwnd = hwnd;
+        return gdi.dcs.add(dc);
+    }
+    drop(st);
+    // No host window yet: a reference DC (nothing is shown).
+    crate::faked::faked!(
+        "user32",
+        "GetDC of a window before the host window: a DC with no pixels (its visible area is the window's client area)"
+    );
+    let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+    if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+        dc.hwnd = hwnd;
+    }
+    hdc
 }
 
 /// A kept DC (an own, class or reused cache DC) follows its window's pixels: a resized host
-/// window has new ones.
+/// window has new ones. Holds `user32::STATE` (35) while taking `gdi32::STATE` (36) so a
+/// concurrent `Window::fit` cannot free `pixels` between reading it and installing it on the DC.
 pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
     if hwnd == 0 || hwnd == DESKTOP_HWND {
         return;
@@ -1648,38 +1666,27 @@ pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
     // right-to-left layout mirrors across this window's client width, whether the window or
     // the host moved, and whatever the pixels do.
     let client = client_rect_of(HWND::from_raw(hwnd));
-    let current = {
-        let mut gdi = gdi32::lock();
-        if let Some(dc) = gdi.dcs.get_mut(hdc) {
-            dc.mapping.vis_width = client.right.wrapping_sub(client.left);
-            Some((
-                dc.display,
-                dc.bitmap.1.width,
-                dc.bitmap.1.height,
-                dc.bitmap.1.pixels,
-            ))
-        } else {
-            None
-        }
-    };
-    let Some((display, w, h, px)) = current else {
+    let mut st = lock();
+    let host_buf = st.window.as_mut().map(|window| {
+        let pixels = window.ensure_pixels(ctx);
+        (window.width, window.height, pixels)
+    });
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
         return;
     };
-    let host_buf = {
-        let mut st = lock();
-        st.window.as_mut().map(|window| {
-            let pixels = window.ensure_pixels(ctx);
-            (window.width, window.height, pixels)
-        })
-    };
+    dc.mapping.vis_width = client.right.wrapping_sub(client.left);
     let Some((ww, wh, pixels)) = host_buf else {
         return;
     };
-    if !display && w == ww && h == wh && px == pixels {
+    if !dc.display
+        && dc.bitmap.1.width == ww
+        && dc.bitmap.1.height == wh
+        && dc.bitmap.1.pixels == pixels
+    {
         return;
     }
     let bitmap = gdi32::Bitmap::new_simple(ww, wh, pixels);
-    let mut gdi = gdi32::lock();
     let (hbitmap, bitmap) = gdi.new_bitmap_handle(bitmap);
     if let Some(dc) = gdi.dcs.get_mut(hdc) {
         dc.bitmap = (hbitmap, bitmap);

@@ -2447,11 +2447,16 @@ pub mod IDirectSound {
                 return DSERR_INVALIDPARAM;
             }
         }
-        // A device has one primary buffer: asked for again, the same one, AddRef'd.
+        // A device has one primary buffer: asked for again, the same one, AddRef'd atomically
+        // under dsound::STATE (rank 33) -> dsound::DEVICES (rank 37).
         if desc.dwFlags.contains(DSBCAPS_FLAGS::PRIMARYBUFFER) {
+            let mut state = lock();
             let have = device::primary(this);
-            if have != 0 && lock().buffers.contains_key(&have) {
-                IDirectSoundBuffer::AddRef(ctx, have);
+            if have != 0
+                && let Some(buf) = state.buffers.get_mut(&have)
+            {
+                buf.refs = buf.refs.saturating_add(1);
+                drop(state);
                 ctx.memory.write::<u32>(lplpDirectSoundBuffer, have);
                 return DS_OK;
             }
@@ -2541,6 +2546,20 @@ pub mod IDirectSound {
         );
         report_faked_caps(desc.dwFlags);
         let mut state = lock();
+        if primary
+            && let Some(existing) =
+                device::set_primary_if_absent(this, addr, |p| state.buffers.contains_key(&p))
+        {
+            if let Some(buf) = state.buffers.get_mut(&existing) {
+                buf.refs = buf.refs.saturating_add(1);
+            }
+            drop(state);
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, addr);
+            ctx.memory.write(lplpDirectSoundBuffer, existing);
+            return DS_OK;
+        }
         // The primary buffer describes the output mix rather than holding
         // samples, so it gets no memory of its own.
         let (data, size) = if primary {
@@ -2597,11 +2616,10 @@ pub mod IDirectSound {
         if desc.dwFlags.contains(DSBCAPS_FLAGS::CTRL3D) {
             state.update_3d(addr);
         }
-        drop(state);
-        if primary {
-            device::set_primary(this, addr);
+        if !primary {
+            device::adopt(this, addr);
         }
-        device::adopt(this, addr);
+        drop(state);
 
         ctx.memory.write(lplpDirectSoundBuffer, addr);
         DS_OK
@@ -3496,11 +3514,8 @@ pub mod IDirectSoundBuffer {
                     .saturating_add(dwAudioBytes2 as u64);
             }
         }
-        // Lock exposed the buffer's real memory, so the app's writes are
-        // already visible to the mixer. On non-TSO hosts, emit a Release fence before updating
-        // mixer-visible metadata so guest PCM stores are ordered even while @tcir_parallel == 0.
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        // Lock exposed the buffer's real memory, so the app's writes are already visible to the
+        // mixer once `lock()` acquires/releases `STATE`.
         let mut state = lock();
         let mut hr = DS_OK;
         // Windows (tests/dsound.c:1945-1983, partly todo_wine) takes each non-null pointer in
@@ -3547,10 +3562,6 @@ pub mod IDirectSoundBuffer {
         dwFlags: u32,
     ) -> u32 {
         const DSBPLAY_LOOPING: u32 = 0x0001;
-        // Order prior guest PCM writes before starting playback for the background mixer thread
-        // on non-TSO hosts even while @tcir_parallel == 0.
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let mut state = lock();
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;

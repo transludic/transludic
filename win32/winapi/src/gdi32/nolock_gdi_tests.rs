@@ -350,3 +350,337 @@ fn concurrent_gdi32_stress() {
         },
     );
 }
+
+fn setup_host_window(hwnd: u32, width: u32, height: u32) {
+    let mut st = crate::user32::lock();
+    st.window = Some(crate::user32::Window {
+        hwnd: crate::user32::HWND::from_raw(hwnd),
+        x: 0,
+        y: 0,
+        width,
+        height,
+        host: host::host().create_window("h55-test", width, height),
+        pixels: None,
+        surface: None,
+        ddraw_primary: false,
+        guest_size: None,
+        mode_canvas: false,
+    });
+}
+
+#[test]
+fn h55_kept_dc_repoints_across_window_fit_single_thread() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h55_kept_dc_repoints_across_window_fit_single_thread"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mem = setup_guest_memory();
+            let mut ctx = context();
+            ctx.memory = mem;
+            ctx.thread_id = 1;
+            ctx.cpu.regs.fs_base = 0x1000;
+            let sp = 0x20000u32;
+
+            let hwnd = 0x101u32;
+            setup_host_window(hwnd, 16, 16);
+
+            let hdc = crate::user32::new_window_dc(&mut ctx, hwnd);
+            assert!(!hdc.is_null());
+            let old_pixels = crate::user32::lock()
+                .window
+                .as_ref()
+                .unwrap()
+                .pixels
+                .expect("window pixels allocated");
+            assert_eq!(
+                super::lock().dcs.get(hdc).unwrap().bitmap.1.pixels,
+                old_pixels
+            );
+            // SaveDC keeps a SavedState referencing the window bitmap too.
+            let saved = call_stdcall(&mut ctx, sp, super::SaveDC_stdcall, &[hdc.to_raw()]);
+            assert!(saved > 0);
+
+            // Resize the window via fit() while the DC is still kept.
+            {
+                let mut u = crate::user32::lock();
+                u.window.as_mut().unwrap().fit(&mut ctx, 32, 32);
+            }
+            let new_pixels = crate::user32::lock()
+                .window
+                .as_ref()
+                .unwrap()
+                .pixels
+                .expect("resized window pixels allocated");
+            assert_ne!(new_pixels, 0);
+            assert_ne!(new_pixels, old_pixels);
+
+            // The kept DC must already point at the resized (32x32, new_pixels) surface.
+            {
+                let gdi = super::lock();
+                let bmp = &gdi.dcs.get(hdc).unwrap().bitmap.1;
+                assert_eq!((bmp.width, bmp.height, bmp.pixels), (32, 32, new_pixels));
+                assert!(gdi.pinned_pixels.is_empty());
+                assert!(gdi.retired_pixels.is_empty());
+            }
+
+            // Writing a pixel beyond the old 16x16 bounds via the kept DC lands in new_pixels.
+            let color = 0x0022_4466u32;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    sp,
+                    super::SetPixel_stdcall,
+                    &[hdc.to_raw(), 24, 24, color]
+                ),
+                color
+            );
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    sp,
+                    super::GetPixel_stdcall,
+                    &[hdc.to_raw(), 24, 24]
+                ),
+                color
+            );
+
+            // RestoreDC must restore a SavedState that ALSO points at new_pixels (never old_pixels).
+            assert_ne!(
+                call_stdcall(
+                    &mut ctx,
+                    sp,
+                    super::RestoreDC_stdcall,
+                    &[hdc.to_raw(), saved]
+                ),
+                0
+            );
+            {
+                let gdi = super::lock();
+                let bmp = &gdi.dcs.get(hdc).unwrap().bitmap.1;
+                assert_eq!((bmp.width, bmp.height, bmp.pixels), (32, 32, new_pixels));
+            }
+        },
+    );
+}
+
+#[test]
+fn h55_blit_vs_window_fit_defers_free_forced_order() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h55_blit_vs_window_fit_defers_free_forced_order"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let hwnd = 0x102u32;
+            setup_host_window(hwnd, 16, 16);
+
+            let (win_dc, src_dc, dib_bmi, dib_bits) = {
+                let mut ctx = context();
+                ctx.memory = mem.unsafe_clone();
+                ctx.thread_id = 1;
+                ctx.cpu.regs.fs_base = 0x1000;
+                let sp = 0x20000u32;
+                let win_dc = crate::user32::new_window_dc(&mut ctx, hwnd);
+                let src_dc = call_stdcall(&mut ctx, sp, super::CreateCompatibleDC_stdcall, &[0]);
+                let bmi = 0x30000u32;
+                let ppv = 0x30100u32;
+                write_bmi32(&mut ctx.memory, bmi, 16, -16);
+                let bmp = call_stdcall(
+                    &mut ctx,
+                    sp,
+                    super::CreateDIBSection_stdcall,
+                    &[src_dc, bmi, 0, ppv, 0, 0],
+                );
+                assert_ne!(bmp, 0);
+                call_stdcall(&mut ctx, sp, super::SelectObject_stdcall, &[src_dc, bmp]);
+                let src_bits = ctx.memory.read::<u32>(ppv);
+                for i in 0..(16 * 16) {
+                    ctx.memory.write::<u32>(src_bits + i * 4, 0x0011_2233);
+                }
+                (win_dc, src_dc, bmi, src_bits)
+            };
+
+            // Run forced-order blit-vs-fit for all three blit entry points: BitBlt, StretchBlt,
+            // and SetDIBitsToDevice.
+            for kind in 0..3u32 {
+                let (w_before, h_before, w_after, h_after) = if kind % 2 == 0 {
+                    (16, 16, 32, 32)
+                } else {
+                    (32, 32, 16, 16)
+                };
+                {
+                    let mut ctx = context();
+                    ctx.memory = mem.unsafe_clone();
+                    ctx.thread_id = 1;
+                    ctx.cpu.regs.fs_base = 0x1000;
+                    let mut u = crate::user32::lock();
+                    u.window.as_mut().unwrap().fit(&mut ctx, w_before, h_before);
+                }
+                let old_pixels = crate::user32::lock()
+                    .window
+                    .as_ref()
+                    .unwrap()
+                    .pixels
+                    .unwrap();
+
+                // Deterministic two-thread Condvar gate (zero sleep):
+                // Thread A enters draw_plan with old_pixels pinned, signals Thread B, and waits
+                // until Thread B completes Window::fit() and verifies old_pixels is still live
+                // and deferred in retired_pixels before allowing Thread A to finish writing.
+                let gate = Arc::new((
+                    std::sync::Mutex::new((false, false)),
+                    std::sync::Condvar::new(),
+                ));
+                let gate_hook = gate.clone();
+                *super::TEST_IN_DRAW_PLAN.lock().unwrap() = Some(Box::new(move || {
+                    let (mu, cv) = &*gate_hook;
+                    let mut g = mu.lock().unwrap();
+                    g.0 = true;
+                    cv.notify_all();
+                    while !g.1 {
+                        g = cv.wait(g).unwrap();
+                    }
+                }));
+
+                let gate_b = gate.clone();
+                let mem_b = mem.unsafe_clone();
+                let thread_b = std::thread::spawn(move || {
+                    let mut ctx = context();
+                    ctx.memory = mem_b;
+                    ctx.thread_id = 3;
+                    ctx.cpu.regs.fs_base = 0x3000;
+                    {
+                        let (mu, cv) = &*gate_b;
+                        let mut g = mu.lock().unwrap();
+                        while !g.0 {
+                            g = cv.wait(g).unwrap();
+                        }
+                    }
+                    {
+                        let mut u = crate::user32::lock();
+                        u.window.as_mut().unwrap().fit(&mut ctx, w_after, h_after);
+                    }
+                    let new_pixels = crate::user32::lock()
+                        .window
+                        .as_ref()
+                        .unwrap()
+                        .pixels
+                        .unwrap();
+                    assert_ne!(new_pixels, old_pixels);
+                    // While Thread A is paused inside draw_plan:
+                    // 1) win_dc already points at new_pixels
+                    // 2) old_pixels is pinned AND deferred in retired_pixels (NOT freed yet!)
+                    {
+                        let gdi = super::lock();
+                        assert_eq!(gdi.dcs.get(win_dc).unwrap().bitmap.1.pixels, new_pixels);
+                        assert!(gdi.is_pixels_pinned(old_pixels));
+                        assert!(
+                            gdi.retired_pixels.iter().any(|&(a, _)| a == old_pixels),
+                            "kind {kind}: old_pixels must be deferred in retired_pixels while blit is active"
+                        );
+                    }
+                    // Probe the process heap: a same-size alloc must NOT reuse old_pixels yet.
+                    let probe = crate::kernel32::lock()
+                        .process_heap
+                        .alloc(&mut ctx.memory, w_before * h_before * 4);
+                    assert_ne!(
+                        probe, old_pixels,
+                        "kind {kind}: heap must not reuse old_pixels while blit is active"
+                    );
+                    crate::kernel32::lock()
+                        .process_heap
+                        .free(&mut ctx.memory, probe);
+                    {
+                        let (mu, cv) = &*gate_b;
+                        let mut g = mu.lock().unwrap();
+                        g.1 = true;
+                        cv.notify_all();
+                    }
+                    new_pixels
+                });
+
+                let mut ctx_a = context();
+                ctx_a.memory = mem.unsafe_clone();
+                ctx_a.thread_id = 2;
+                ctx_a.cpu.regs.fs_base = 0x2000;
+                let sp_a = 0x28000u32;
+                match kind {
+                    0 => {
+                        let ok = call_stdcall(
+                            &mut ctx_a,
+                            sp_a,
+                            super::BitBlt_stdcall,
+                            &[win_dc.to_raw(), 0, 0, 16, 16, src_dc, 0, 0, 0x00CC_0020],
+                        );
+                        assert_ne!(ok, 0);
+                    }
+                    1 => {
+                        let ok = call_stdcall(
+                            &mut ctx_a,
+                            sp_a,
+                            super::StretchBlt_stdcall,
+                            &[
+                                win_dc.to_raw(),
+                                0,
+                                0,
+                                16,
+                                16,
+                                src_dc,
+                                0,
+                                0,
+                                16,
+                                16,
+                                0x00CC_0020,
+                            ],
+                        );
+                        assert_ne!(ok, 0);
+                    }
+                    _ => {
+                        let lines = call_stdcall(
+                            &mut ctx_a,
+                            sp_a,
+                            super::SetDIBitsToDevice_stdcall,
+                            &[
+                                win_dc.to_raw(),
+                                0,
+                                0,
+                                16,
+                                16,
+                                0,
+                                0,
+                                0,
+                                16,
+                                dib_bits,
+                                dib_bmi,
+                                0,
+                            ],
+                        );
+                        assert_eq!(lines, 16);
+                    }
+                }
+                *super::TEST_IN_DRAW_PLAN.lock().unwrap() = None;
+                let new_pixels = thread_b.join().unwrap();
+
+                // After Thread A finishes and releases its PixelPin, old_pixels must be freed
+                // and both pinned_pixels and retired_pixels must be empty.
+                {
+                    let gdi = super::lock();
+                    assert!(gdi.pinned_pixels.is_empty());
+                    assert!(gdi.retired_pixels.is_empty());
+                    assert_eq!(gdi.dcs.get(win_dc).unwrap().bitmap.1.pixels, new_pixels);
+                }
+            }
+        },
+    );
+}

@@ -128,6 +128,10 @@ struct State {
     files: Vec<Mmio>,
     counter: u16,
     heap: Option<crate::heap::Heap>,
+    /// Per-thread 8-byte guest scratch block (first 4 bytes for `dos_proc` transferred byte count,
+    /// second 4 bytes for `mmioAscend` chunk-size fixup), keyed by `(memory base, ThreadId)` so
+    /// hot reads/writes never allocate/free a guest heap block per call.
+    scratch: Vec<((usize, std::thread::ThreadId), u32)>,
 }
 
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
@@ -255,6 +259,23 @@ fn put_cstr(ctx: &mut Context, bytes: &[u8], min: u32) -> u32 {
     buf
 }
 
+/// Per-thread 8-byte guest scratch block on mmio's heap, allocated lazily once per thread.
+/// Returns `None` if mmio's heap is exhausted.
+fn thread_scratch(ctx: &mut Context) -> Option<u32> {
+    let key = (ctx.memory.as_ptr() as usize, std::thread::current().id());
+    with_state(|s| {
+        if let Some(&(_, addr)) = s.scratch.iter().find(|&&(k, _)| k == key) {
+            return Some(addr);
+        }
+        let addr = s
+            .heap
+            .get_or_insert_with(|| crate::heap::Heap::create("winmm mmio", 1 << 20, 1 << 20))
+            .try_alloc(&mut ctx.memory, 8)?;
+        s.scratch.push((key, addr));
+        Some(addr)
+    })
+}
+
 fn free(ctx: &mut Context, addr: u32) {
     if addr != 0 {
         with_state(|s| {
@@ -376,9 +397,11 @@ fn dos_proc(ctx: &mut Context, mi: u32, msg: u32, p1: u32, p2: u32) -> u32 {
         }
         MMIOM_READ | MMIOM_WRITE | MMIOM_WRITEFLUSH => {
             let h = crate::HANDLE::from_raw(iget(mi, info::ADW_INFO));
-            // Per-call out-parameter dword so concurrent nolock mmioRead/mmioWrite threads
-            // cannot clobber each other's transferred byte count.
-            let done = alloc(ctx, 4);
+            // Per-thread out-parameter dword so concurrent nolock mmioRead/mmioWrite threads
+            // cannot clobber each other's transferred byte count without per-call heap churn.
+            let Some(done) = thread_scratch(ctx) else {
+                return u32::MAX; // -1
+            };
             wr(ctx, done, 0);
             let ok = if msg == MMIOM_READ {
                 kernel32::ReadFile(
@@ -400,7 +423,6 @@ fn dos_proc(ctx: &mut Context, mi: u32, msg: u32, p1: u32, p2: u32) -> u32 {
                 ) != 0
             };
             let n = if ok { rd(ctx, done) } else { 0 };
-            free(ctx, done);
             if !ok {
                 return u32::MAX; // -1
             }
@@ -1320,8 +1342,8 @@ pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32
         let new_size = old.wrapping_sub(data);
         if new_size != rd(ctx, lpck.wrapping_add(4)) {
             wr(ctx, lpck.wrapping_add(4), new_size);
-            let tmp = alloc(ctx, 4);
-            if tmp != 0 {
+            // Second 4 bytes of per-thread scratch (disjoint from dos_proc's first 4 bytes).
+            if let Some(tmp) = thread_scratch(ctx).map(|a| a.wrapping_add(4)) {
                 if new_size & 1 != 0 {
                     wr(ctx, tmp, 0);
                     mmioWrite(ctx, hmmio, tmp, 1);
@@ -1329,7 +1351,6 @@ pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32
                 mmioSeek(ctx, hmmio, data.wrapping_sub(4) as i32, SEEK_SET);
                 wr(ctx, tmp, new_size);
                 mmioWrite(ctx, hmmio, tmp, 4);
-                free(ctx, tmp);
             }
         }
         wr(ctx, lpck.wrapping_add(16), 0);
@@ -1431,3 +1452,54 @@ mod mmio_parse_tests;
 #[cfg(test)]
 #[path = "mmio_review_tests.rs"]
 mod mmio_review_tests;
+
+#[cfg(test)]
+mod h77_scratch_tests {
+    use super::*;
+    use crate::test_util::{context, in_own_process};
+
+    #[test]
+    fn h77_thread_scratch_reuses_per_thread_slot_and_isolates_threads() {
+        in_own_process(
+            concat!(
+                module_path!(),
+                "::h77_thread_scratch_reuses_per_thread_slot_and_isolates_threads"
+            ),
+            || {
+                let mut mem = runtime::Memory::leak_new(8 << 20);
+                crate::kernel32::init_state(0, 0..0);
+                {
+                    let mut m = crate::kernel32::mappings();
+                    m.set_limit(8 << 20);
+                    m.reserve(runtime::Mapping {
+                        desc: "test low".into(),
+                        addr: 0,
+                        size: 0x20_0000,
+                        section: false,
+                    });
+                }
+                let mut ctx = context();
+                ctx.memory = mem.unsafe_clone();
+                let a1 = thread_scratch(&mut ctx).expect("first scratch alloc");
+                let a2 = thread_scratch(&mut ctx).expect("cached scratch slot");
+                assert_eq!(a1, a2, "same thread must reuse its scratch slot");
+
+                let mem2 = mem.unsafe_clone();
+                let b1 = std::thread::spawn(move || {
+                    let mut ctx2 = context();
+                    ctx2.memory = mem2;
+                    let s1 = thread_scratch(&mut ctx2).expect("worker scratch alloc");
+                    let s2 = thread_scratch(&mut ctx2).expect("worker cached scratch slot");
+                    assert_eq!(s1, s2);
+                    s1
+                })
+                .join()
+                .unwrap();
+                assert_ne!(
+                    a1, b1,
+                    "distinct threads must receive non-overlapping scratch slots"
+                );
+            },
+        );
+    }
+}

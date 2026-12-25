@@ -234,16 +234,15 @@ pub(crate) fn fill_rect(
     (x0, y0, x1, y1): (i32, i32, i32, i32),
     rop2: u32,
 ) {
-    let Some((bmp, brush, bk, text, org)) = gdi32::lock().dcs.get(hdc).map(|dc| {
-        (
-            dc.bitmap.1.clone(),
-            dc.brush,
-            dc.bk_color,
-            dc.text_color,
-            dc.brush_org,
-        )
-    }) else {
-        return;
+    let (bmp, brush, bk, text, org, pin) = {
+        let mut state = gdi32::lock();
+        let Some(dc) = state.dcs.get(hdc) else {
+            return;
+        };
+        let bmp = dc.bitmap.1.clone();
+        let (brush, bk, text, org) = (dc.brush, dc.bk_color, dc.text_color, dc.brush_org);
+        let pin = state.pin_pixels(&[bmp.pixels]);
+        (bmp, brush, bk, text, org, pin)
     };
     if rop2 == R2_NOP {
         return;
@@ -284,6 +283,7 @@ pub(crate) fn fill_rect(
                     org,
                     (text, bk),
                 );
+                pin.release_mem(memory);
                 return;
             }
             Some(_) => {
@@ -305,6 +305,7 @@ pub(crate) fn fill_rect(
     for r in super::draw_clip::DrawClip::of(hdc).rects(ordered) {
         solid_rect(memory, &bmp, r, and, xor);
     }
+    pin.release_mem(memory);
 }
 
 /// Every pixel of the rectangle (normalised, clipped to the bitmap) becomes (pixel & and) ^ xor

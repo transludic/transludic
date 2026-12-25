@@ -2680,14 +2680,16 @@ pub(crate) fn read_text_w(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
 /// A line in the text color from x0 to x1 (inclusive) at y: DrawText's prefix underscore
 /// (Wine: user32/text.c TEXT_DrawUnderscore, a 1-pixel solid pen in the text color).
 pub(crate) fn draw_text_hline(ctx: &mut Context, hdc: HDC, x0: i32, x1: i32, y: i32) {
-    let state = gdi32::lock();
+    let mut state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return;
     };
     let (rgb, bmp, hwnd) = (colorref_rgb(dc.text_color), dc.bitmap().clone(), dc.hwnd);
+    let pin = state.pin_pixels(&[bmp.pixels]);
     drop(state);
     Canvas::of_dc(hdc, &bmp, &mut ctx.memory)
         .fill((x0, y, x1.saturating_add(1), y.saturating_add(1)), rgb);
+    pin.release(ctx);
     if hwnd != 0 {
         WINDOW_DRAWN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2791,6 +2793,7 @@ pub(crate) fn ext_text_out(
         dc.hwnd,
     );
     let bmp = dc.bitmap().clone();
+    let pin = state.pin_pixels(&[bmp.pixels]);
     drop(state);
 
     let mut canvas = Canvas::of_dc(hdc, &bmp, &mut ctx.memory);
@@ -2856,6 +2859,7 @@ pub(crate) fn ext_text_out(
             }
         }
     }
+    pin.release(ctx);
     if hwnd != 0 {
         WINDOW_DRAWN.store(true, std::sync::atomic::Ordering::Relaxed);
     }

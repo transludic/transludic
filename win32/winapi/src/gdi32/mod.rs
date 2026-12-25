@@ -31,6 +31,85 @@ pub type HGDIOBJ = HANDLE;
 pub type HBRUSH = HGDIOBJ;
 pub type HPEN = HGDIOBJ;
 
+/// How a retired guest pixel buffer must be freed once no in-flight GDI blit pins it (H55).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetiredPixels {
+    ProcessHeap,
+    VirtualAlloc,
+}
+
+/// RAII pin keeping up to two guest pixel buffer addresses (e.g. source and destination of a
+/// blit) alive across an unlocked GDI pixel pass so concurrent `Window::fit` or `DeleteObject`
+/// defers freeing them until the pass finishes (H55).
+/// Call [`Self::release`] at the end of the pass to immediately free any retired buffers; the
+/// [`Drop`] fallback still decrements pin counts on early returns or panics so pins never leak.
+pub(crate) struct PixelPin {
+    addrs: [u32; 2],
+    len: usize,
+    released: bool,
+}
+
+impl PixelPin {
+    pub(crate) fn release(mut self, ctx: &mut runtime::Context) {
+        self.released = true;
+        if self.len == 0 {
+            return;
+        }
+        let retired = {
+            let mut state = lock();
+            state.unpin_pixels(&self.addrs[..self.len]);
+            state.take_unpinned_retired()
+        };
+        free_retired_pixels(ctx, retired);
+    }
+
+    pub(crate) fn release_mem(mut self, memory: &mut runtime::Memory) {
+        self.released = true;
+        if self.len == 0 {
+            return;
+        }
+        let heap_retired = {
+            let mut state = lock();
+            state.unpin_pixels(&self.addrs[..self.len]);
+            state.take_unpinned_heap_retired()
+        };
+        if !heap_retired.is_empty() {
+            let k = crate::kernel32::lock();
+            for addr in heap_retired {
+                k.process_heap.free(memory, addr);
+            }
+        }
+    }
+}
+
+impl Drop for PixelPin {
+    fn drop(&mut self) {
+        if !self.released && self.len != 0 {
+            lock().unpin_pixels(&self.addrs[..self.len]);
+        }
+    }
+}
+
+/// Free retired pixel allocations after releasing `gdi32::STATE`.
+pub(crate) fn free_retired_pixels(ctx: &mut runtime::Context, retired: Vec<(u32, RetiredPixels)>) {
+    for (addr, kind) in retired {
+        if addr == 0 {
+            continue;
+        }
+        match kind {
+            RetiredPixels::ProcessHeap => {
+                crate::kernel32::lock()
+                    .process_heap
+                    .free(&mut ctx.memory, addr);
+            }
+            RetiredPixels::VirtualAlloc => {
+                const MEM_RELEASE: u32 = 0x8000;
+                crate::kernel32::VirtualFree(ctx, crate::Ptr::new(addr), 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
 pub struct State {
     pub dcs: Handles<DC>,
     pub objects: Handles<Object>,
@@ -39,6 +118,139 @@ pub struct State {
     /// (WindowFromDC, SwapBuffers, wglMakeCurrent) until the window goes. Bounded, as Wine's
     /// DCE cache is.
     pub released: std::collections::VecDeque<(u32, u32)>,
+    /// Guest pixel buffer addresses currently pinned by in-flight GDI drawing/blitting (H55).
+    pub(crate) pinned_pixels: Vec<(u32, usize)>,
+    /// Retired pixel buffers waiting for their pin count to reach zero before freeing (H55).
+    pub(crate) retired_pixels: Vec<(u32, RetiredPixels)>,
+}
+
+impl State {
+    /// Pin each non-zero unique guest pixel address in `addrs` while holding `gdi32::STATE`.
+    pub(crate) fn pin_pixels(&mut self, addrs: &[u32]) -> PixelPin {
+        let mut out = [0u32; 2];
+        let mut len = 0usize;
+        for &addr in addrs {
+            if addr == 0 || out[..len].contains(&addr) || len >= out.len() {
+                continue;
+            }
+            out[len] = addr;
+            len += 1;
+            if let Some((_, count)) = self.pinned_pixels.iter_mut().find(|(a, _)| *a == addr) {
+                *count = count.saturating_add(1);
+            } else {
+                self.pinned_pixels.push((addr, 1));
+            }
+        }
+        PixelPin {
+            addrs: out,
+            len,
+            released: false,
+        }
+    }
+
+    fn unpin_pixels(&mut self, addrs: &[u32]) {
+        for &addr in addrs {
+            if let Some(pos) = self.pinned_pixels.iter().position(|(a, _)| *a == addr) {
+                if self.pinned_pixels[pos].1 <= 1 {
+                    self.pinned_pixels.swap_remove(pos);
+                } else {
+                    self.pinned_pixels[pos].1 -= 1;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_pixels_pinned(&self, addr: u32) -> bool {
+        addr != 0
+            && self
+                .pinned_pixels
+                .iter()
+                .any(|&(a, count)| a == addr && count > 0)
+    }
+
+    /// Retire a pixel buffer for freeing. Returns `true` if unpinned and safe to free now (after
+    /// dropping `gdi32::STATE`); returns `false` if pinned and queued in `retired_pixels`.
+    pub(crate) fn retire_pixels(&mut self, addr: u32, kind: RetiredPixels) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        if self.is_pixels_pinned(addr) {
+            if !self
+                .retired_pixels
+                .iter()
+                .any(|&(a, k)| a == addr && k == kind)
+            {
+                self.retired_pixels.push((addr, kind));
+            }
+            false
+        } else {
+            true
+        }
+    }
+
+    pub(crate) fn take_unpinned_retired(&mut self) -> Vec<(u32, RetiredPixels)> {
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.retired_pixels.len() {
+            let (addr, kind) = self.retired_pixels[i];
+            if !self.is_pixels_pinned(addr) {
+                self.retired_pixels.swap_remove(i);
+                ready.push((addr, kind));
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    }
+
+    fn take_unpinned_heap_retired(&mut self) -> Vec<u32> {
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.retired_pixels.len() {
+            let (addr, kind) = self.retired_pixels[i];
+            if kind == RetiredPixels::ProcessHeap && !self.is_pixels_pinned(addr) {
+                self.retired_pixels.swap_remove(i);
+                ready.push(addr);
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    }
+
+    /// Update every DC (active and SaveDC stack) and backing bitmap object that points at
+    /// `old_pixels` to point at `new_surface` (`Some((w, h, pixels))`, or `None` for 0x0).
+    /// Called by `user32::Window::fit` under `user32::STATE` (35) -> `gdi32::STATE` (36) (H55).
+    pub(crate) fn repoint_window_dcs(
+        &mut self,
+        old_pixels: u32,
+        new_surface: Option<(u32, u32, u32)>,
+    ) {
+        if old_pixels == 0 {
+            return;
+        }
+        let replacement = std::sync::Arc::new(match new_surface {
+            Some((w, h, px)) => Bitmap::new_simple(w, h, px),
+            None => Bitmap::new_simple(0, 0, 0),
+        });
+        for (_, obj) in self.objects.iter_mut() {
+            if let Object::Bitmap(bmp) = obj
+                && bmp.pixels == old_pixels
+            {
+                *bmp = replacement.clone();
+            }
+        }
+        for (_, dc) in self.dcs.iter_mut() {
+            if dc.bitmap.1.pixels == old_pixels {
+                dc.bitmap.1 = replacement.clone();
+            }
+            for saved in &mut dc.saved {
+                if saved.bitmap.1.pixels == old_pixels {
+                    saved.bitmap.1 = replacement.clone();
+                }
+            }
+        }
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -54,6 +266,8 @@ pub fn lock() -> Lock {
             objects: Handles::new(0x1000),
             dcs: Default::default(),
             released: Default::default(),
+            pinned_pixels: Vec::new(),
+            retired_pixels: Vec::new(),
         },
     )
 }

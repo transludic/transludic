@@ -127,7 +127,7 @@ pub struct DC {
 /// aren't kept: SaveDC's faked! says so.)
 #[derive(Clone)]
 pub(crate) struct SavedState {
-    bitmap: (HBITMAP, Arc<Bitmap>),
+    pub(crate) bitmap: (HBITMAP, Arc<Bitmap>),
     pen: (HPEN, Pen),
     rop2: R2,
     poly_fill_mode: i32,
@@ -772,6 +772,7 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         // ROP2's masks (solid_pen_line, calc_and_xor_masks) one pixel at a time.
         let (from, color, bk, rop2) = (dc.pos, dc.pen.1.0.0, dc.bk_color, dc.rop2);
         dc.pos = POINT { x, y };
+        let pin = state.pin_pixels(&[bitmap.pixels]);
         drop(state);
         line_any_depth(
             ctx,
@@ -782,6 +783,7 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
             bk,
             rop2 as u32,
         );
+        pin.release(ctx);
         return true;
     }
 
@@ -805,6 +807,7 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         bitmap.height as i64,
         bitmap.stride() as i64,
     );
+    let pin = state.pin_pixels(&[bitmap.pixels]);
     drop(state);
     // Wine: dibdrv_LineTo draws only the parts of the line in the DC's region (solid_pen_line's
     // get_clipped_rects); the position moves either way.
@@ -833,6 +836,7 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
             };
         }
     });
+    pin.release(ctx);
     true
 }
 
@@ -925,7 +929,7 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
         super::metafile::emf_update_bounds(hdc, [x, y, x, y]);
         return COLORREF(0xffff_ffff); // CLR_INVALID
     }
-    let state = gdi32::lock();
+    let mut state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID
     };
@@ -934,6 +938,7 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
     let display = dc.display || (dc.hwnd != 0 && dc.bitmap().pixels == 0);
     let (bitmap, rop2, bk) = (dc.bitmap().clone(), dc.rop2, dc.bk_color);
     let p = dc.mapping.lp_to_dp(POINT { x, y });
+    let pin = state.pin_pixels(&[bitmap.pixels]);
     drop(state);
     let rect = crate::RECT {
         left: p.x,
@@ -989,6 +994,7 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
         let r = (rect.left, rect.top, rect.right, rect.bottom);
         super::fill::solid_rect(&mut ctx.memory, &bitmap, r, and, xor);
     }
+    pin.release(ctx);
     set
 }
 

@@ -737,21 +737,16 @@ pub mod IDirectSoundBuffer8 {
             crate::guest::bad_pointer("IDirectSoundBuffer8::GetObjectInPath", rguidObject);
             return E_INVALIDARG;
         };
-        let obj = {
-            let fx = super::FX
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            super::filters_of(&fx, this).and_then(|filters| {
-                filters
-                    .iter()
-                    .filter(|f| clsid == super::GUID_ALL_OBJECTS || f.clsid == clsid)
-                    .nth(dwIndex as usize)
-                    .map(|f| f.obj)
-            })
-        };
-        match obj {
-            Some(obj) => super::call_method(ctx, obj, 0, &[rguidInterface, ppObject])
-                .unwrap_or(super::E_UNEXPECTED),
+        let pinned = super::pin_fx_filter(this, clsid, dwIndex);
+        match pinned {
+            Some((id, obj)) => {
+                #[cfg(test)]
+                super::test_fx_get_object_hook(this, obj);
+                let hr = super::call_method(ctx, obj, 0, &[rguidInterface, ppObject])
+                    .unwrap_or(super::E_UNEXPECTED);
+                super::unpin_fx(ctx, id);
+                hr
+            }
             None => super::DSERR_OBJECTNOTFOUND,
         }
     }
@@ -802,14 +797,115 @@ struct Filter {
     obj: u32,
 }
 
-/// Each buffer's effects, in SetFX's order (Wine: the buffer's filters array).
-static FX: Mutex<Vec<(u32, Vec<Filter>)>> = Mutex::new(Vec::new());
+struct FxEntry {
+    id: u64,
+    buffer: u32,
+    filters: Vec<Filter>,
+    /// Active unlocked callers (`GetObjectInPath`, `fx_discontinuity`) holding a pin on this
+    /// filter set so `release_fx` / `SetFX` cannot Release the DMOs mid-call.
+    in_use: usize,
+    retired: bool,
+}
 
-/// `buffer`'s effects in FX's list.
-fn filters_of(fx: &[(u32, Vec<Filter>)], buffer: u32) -> Option<&[Filter]> {
-    fx.iter()
-        .find(|(b, _)| *b == buffer)
-        .map(|(_, f)| f.as_slice())
+#[derive(Default)]
+struct FxTable {
+    next_id: u64,
+    entries: Vec<FxEntry>,
+}
+
+/// Each buffer's effects, in SetFX's order (Wine: the buffer's filters array).
+static FX: Mutex<FxTable> = Mutex::new(FxTable {
+    next_id: 0,
+    entries: Vec::new(),
+});
+
+fn lock_fx() -> crate::gil::lock_audit::RankedMutexGuard<FxTable> {
+    let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::DSOUND_AUX, "dsound8::FX");
+    crate::gil::lock_audit::RankedMutexGuard::new(
+        FX.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        audit,
+    )
+}
+
+#[cfg(test)]
+pub(crate) static TEST_IN_GET_OBJECT_IN_PATH: Mutex<Option<Box<dyn Fn(u32, u32) + Send + Sync>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn test_fx_get_object_hook(buffer: u32, obj: u32) {
+    let hook = TEST_IN_GET_OBJECT_IN_PATH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(f) = hook.as_ref() {
+        f(buffer, obj);
+    }
+}
+
+fn pin_fx_filter(buffer: u32, clsid: [u8; 16], index: u32) -> Option<(u64, u32)> {
+    let mut fx = lock_fx();
+    let entry = fx
+        .entries
+        .iter_mut()
+        .find(|e| !e.retired && e.buffer == buffer)?;
+    let obj = entry
+        .filters
+        .iter()
+        .filter(|f| clsid == GUID_ALL_OBJECTS || f.clsid == clsid)
+        .nth(index as usize)?
+        .obj;
+    entry.in_use = entry.in_use.saturating_add(1);
+    Some((entry.id, obj))
+}
+
+fn pin_fx_all(buffer: u32) -> Option<(u64, Vec<u32>)> {
+    let mut fx = lock_fx();
+    let entry = fx
+        .entries
+        .iter_mut()
+        .find(|e| !e.retired && e.buffer == buffer)?;
+    if entry.filters.is_empty() {
+        return None;
+    }
+    let objs = entry.filters.iter().map(|f| f.obj).collect();
+    entry.in_use = entry.in_use.saturating_add(1);
+    Some((entry.id, objs))
+}
+
+fn unpin_fx(ctx: &mut Context, id: u64) {
+    let taken = {
+        let mut fx = lock_fx();
+        let mut taken = Vec::new();
+        fx.entries.retain_mut(|e| {
+            if e.id == id {
+                e.in_use = e.in_use.saturating_sub(1);
+                if e.retired && e.in_use == 0 {
+                    taken = std::mem::take(&mut e.filters);
+                    return false;
+                }
+            }
+            true
+        });
+        taken
+    };
+    for f in taken {
+        call_method(ctx, f.obj, 2, &[]);
+    }
+}
+
+/// Mark `buffer`'s active effects retired and return any whose `in_use` pin count is already 0.
+fn retire_fx_locked(fx: &mut FxTable, buffer: u32) -> Vec<Filter> {
+    let mut taken = Vec::new();
+    fx.entries.retain_mut(|e| {
+        if e.buffer == buffer && !e.retired {
+            e.retired = true;
+        }
+        if e.retired && e.in_use == 0 {
+            taken.append(&mut e.filters);
+            return false;
+        }
+        true
+    });
+    taken
 }
 
 /// The 16 bytes of a guest GUID; None when unreadable (or in the null page).
@@ -832,26 +928,17 @@ fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u
     Some(ctx.call_guest(f, &all))
 }
 
-/// Take `buffer`'s effects out of FX.
-fn take_fx(buffer: u32) -> Vec<Filter> {
-    let _audit = crate::gil::lock_audit::push(crate::gil::lock_audit::DSOUND_AUX, "dsound8::FX");
-    let mut fx = FX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut taken = Vec::new();
-    fx.retain_mut(|(b, filters)| {
-        if *b == buffer {
-            taken = std::mem::take(filters);
-        }
-        *b != buffer
-    });
-    taken
-}
-
 /// Release `buffer`'s effects (SetFX removing them, or the buffer going). Called without
-/// dsound's lock: Release is the program's code.
+/// dsound's lock: Release is the program's code. If an unlocked caller (`GetObjectInPath` or
+/// `fx_discontinuity`) currently pins the effects, release is deferred until the last pin drops.
 // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFX (dwEffectsCount 0) and
 // secondarybuffer_destroy: IMediaObject_Release of each filter.
 pub(crate) fn release_fx(ctx: &mut Context, buffer: u32) {
-    for f in take_fx(buffer) {
+    let taken = {
+        let mut fx = lock_fx();
+        retire_fx_locked(&mut fx, buffer)
+    };
+    for f in taken {
         call_method(ctx, f.obj, 2, &[]);
     }
 }
@@ -859,17 +946,13 @@ pub(crate) fn release_fx(ctx: &mut Context, buffer: u32) {
 /// Play: IMediaObject::Discontinuity(0) on each of `buffer`'s effects.
 // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play
 pub(crate) fn fx_discontinuity(ctx: &mut Context, buffer: u32) {
-    let objs: Vec<u32> = {
-        let _audit =
-            crate::gil::lock_audit::push(crate::gil::lock_audit::DSOUND_AUX, "dsound8::FX");
-        let fx = FX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        filters_of(&fx, buffer)
-            .map(|f| f.iter().map(|f| f.obj).collect())
-            .unwrap_or_default()
+    let Some((id, objs)) = pin_fx_all(buffer) else {
+        return;
     };
     for obj in objs {
         call_method(ctx, obj, SLOT_DISCONTINUITY, &[0]);
     }
+    unpin_fx(ctx, id);
 }
 
 /// SetFX's work once its arguments are checked (`count` > 0, `descs` non-NULL): see
@@ -972,8 +1055,8 @@ fn set_fx(ctx: &mut Context, this: u32, count: u32, descs: u32, codes: u32) -> u
         .free(&mut ctx.memory, scratch);
 
     // The old effects go either way: a failed SetFX leaves none (dsound8.c:1708, Windows).
-    release_fx(ctx, this);
     if hr != S_OK {
+        release_fx(ctx, this);
         for f in made {
             call_method(ctx, f.obj, 2, &[]);
         }
@@ -987,11 +1070,23 @@ fn set_fx(ctx: &mut Context, this: u32, count: u32, descs: u32, codes: u32) -> u
             "dsound",
             "IDirectSoundBuffer8::SetFX: effects accepted but the mixer doesn't run them"
         );
-        let _audit =
-            crate::gil::lock_audit::push(crate::gil::lock_audit::DSOUND_AUX, "dsound8::FX");
-        FX.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((this, made));
+        let old = {
+            let mut fx = lock_fx();
+            let old = retire_fx_locked(&mut fx, this);
+            fx.next_id = fx.next_id.wrapping_add(1);
+            let id = fx.next_id;
+            fx.entries.push(FxEntry {
+                id,
+                buffer: this,
+                filters: made,
+                in_use: 0,
+                retired: false,
+            });
+            old
+        };
+        for f in old {
+            call_method(ctx, f.obj, 2, &[]);
+        }
     }
     if codes != 0 {
         for (i, r) in results.iter().enumerate() {
@@ -1086,8 +1181,21 @@ pub mod IDirectSound3DBuffer {
             return obj;
         }
         let obj = new(ctx);
-        with_map(|m| m.insert(obj, (buffer, 1)));
-        obj
+        let (res, duplicate) = with_map(|m| {
+            if let Some((&o, (_, refs))) = m.iter_mut().find(|(_, (b, _))| *b == buffer) {
+                *refs = refs.saturating_add(1);
+                (o, true)
+            } else {
+                m.insert(obj, (buffer, 1));
+                (obj, false)
+            }
+        });
+        if duplicate {
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, obj);
+        }
+        res
     }
 
     /// Make `obj` stand for `buffer`, with one reference (tests: `of_buffer` makes a COM object).
@@ -1442,26 +1550,33 @@ pub mod IDirectSound3DListener {
     /// The listener of `primary`, with one more reference (Wine: dlls/dsound/primary.c:1134-1136).
     pub fn new(ctx: &mut Context, primary: u32) -> u32 {
         use std::sync::atomic::Ordering;
-        PRIMARY.store(primary, Ordering::Relaxed);
-        REFS.fetch_add(1, Ordering::Relaxed);
-        let have = LISTENER.load(Ordering::Relaxed);
+        PRIMARY.store(primary, Ordering::Release);
+        REFS.fetch_add(1, Ordering::AcqRel);
+        let have = LISTENER.load(Ordering::Acquire);
         if have != 0 {
             return have;
         }
         let obj = com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS);
-        LISTENER.store(obj, Ordering::Relaxed);
-        obj
+        match LISTENER.compare_exchange(0, obj, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => obj,
+            Err(existing) => {
+                crate::kernel32::lock()
+                    .process_heap
+                    .free(&mut ctx.memory, obj);
+                existing
+            }
+        }
     }
 
     /// Whether `this` is the listener object handed out.
     fn is_listener(this: u32) -> bool {
-        this != 0 && this == LISTENER.load(std::sync::atomic::Ordering::Relaxed)
+        this != 0 && this == LISTENER.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Make `obj` the listener (tests: `new` makes a COM object).
     #[cfg(test)]
     pub(crate) fn bind(obj: u32) {
-        LISTENER.store(obj, std::sync::atomic::Ordering::Relaxed);
+        LISTENER.store(obj, std::sync::atomic::Ordering::Release);
     }
 
     fn set(apply: u32, f: impl FnOnce(&mut dsound::Listener3d)) -> u32 {
@@ -1477,7 +1592,7 @@ pub mod IDirectSound3DListener {
     #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirectSound3DListener::QueryInterface");
-        let primary = PRIMARY.load(std::sync::atomic::Ordering::Relaxed);
+        let primary = PRIMARY.load(std::sync::atomic::Ordering::Acquire);
         dsound::IDirectSoundBuffer::QueryInterface(ctx, primary, riid, ppvObject)
     }
 
@@ -1486,7 +1601,7 @@ pub mod IDirectSound3DListener {
     #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirectSound3DListener::AddRef");
-        REFS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        REFS.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             .wrapping_add(1)
     }
 
@@ -1498,7 +1613,7 @@ pub mod IDirectSound3DListener {
         use std::sync::atomic::Ordering;
         note("IDirectSound3DListener::Release");
         let old = REFS
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |r| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| {
                 Some(r.saturating_sub(1))
             })
             .unwrap_or(0);
@@ -1805,8 +1920,21 @@ pub mod IDirectSoundNotify {
             return obj;
         }
         let obj = new(ctx);
-        with_map(|m| m.insert(obj, (buffer, 1)));
-        obj
+        let (res, duplicate) = with_map(|m| {
+            if let Some((&o, (_, refs))) = m.iter_mut().find(|(_, (b, _))| *b == buffer) {
+                *refs = refs.saturating_add(1);
+                (o, true)
+            } else {
+                m.insert(obj, (buffer, 1));
+                (obj, false)
+            }
+        });
+        if duplicate {
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, obj);
+        }
+        res
     }
 
     fn buffer(this: u32) -> u32 {
@@ -1975,13 +2103,29 @@ pub fn get_class_object(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> 
         have
     } else {
         let f = IClassFactory::new(ctx);
-        let _audit =
-            crate::gil::lock_audit::push(crate::gil::lock_audit::DSOUND_AUX, "dsound8::FACTORIES");
-        let mut made = FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = made.get_mut(slot) {
-            *s = f;
+        let (res, duplicate) = {
+            let _audit = crate::gil::lock_audit::push(
+                crate::gil::lock_audit::DSOUND_AUX,
+                "dsound8::FACTORIES",
+            );
+            let mut made = FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = made.get_mut(slot) {
+                if *s != 0 {
+                    (*s, true)
+                } else {
+                    *s = f;
+                    (f, false)
+                }
+            } else {
+                (f, false)
+            }
+        };
+        if duplicate {
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, f);
         }
-        f
+        res
     };
     ctx.memory.write::<u32>(ppv, obj);
     S_OK
@@ -2178,22 +2322,19 @@ struct Duplex {
 
 static DUPLEX: Mutex<Vec<Duplex>> = Mutex::new(Vec::new());
 
+fn lock_duplex() -> crate::gil::lock_audit::RankedMutexGuard<Vec<Duplex>> {
+    let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::DSOUND_AUX, "dsound8::DUPLEX");
+    crate::gil::lock_audit::RankedMutexGuard::new(
+        DUPLEX.lock().unwrap_or_else(|e| e.into_inner()),
+        audit,
+    )
+}
+
 fn with_duplex<R>(obj: u32, f: impl FnOnce(&mut Duplex) -> R) -> Option<R> {
-    let _audit =
-        crate::gil::lock_audit::push(crate::gil::lock_audit::DSOUND_AUX, "dsound8::DUPLEX");
-    let mut all = DUPLEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = lock_duplex();
     all.iter_mut()
         .find(|d| d.unk == obj || d.dsfd == obj)
         .map(f)
-}
-
-fn duplex_destroy(obj: u32) {
-    let _audit =
-        crate::gil::lock_audit::push(crate::gil::lock_audit::DSOUND_AUX, "dsound8::DUPLEX");
-    DUPLEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|d| d.unk != obj && d.dsfd != obj);
 }
 
 // provenance: wine-informed dlls/dsound/duplex.c IUnknownImpl_QueryInterface
@@ -2206,20 +2347,25 @@ fn duplex_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
         return E_INVALIDARG;
     }
     let iid = guid(ctx, riid);
-    let Some((unk, dsfd)) = with_duplex(this, |d| (d.unk, d.dsfd)) else {
-        ctx.memory.write::<u32>(ppv, 0);
-        return E_NOINTERFACE;
-    };
-    let obj = if iid == IID_IUNKNOWN {
-        FullDuplexUnknown::AddRef(ctx, unk);
-        unk
-    } else if iid == IID_IDIRECTSOUNDFULLDUPLEX {
-        IDirectSoundFullDuplex::AddRef(ctx, dsfd);
-        dsfd
-    } else {
-        let _ = (IID_IDIRECTSOUND, IID_IDIRECTSOUND8, IID_IDIRECTSOUNDCAPTURE);
-        0
-    };
+    let obj = with_duplex(this, |d| {
+        if iid == IID_IUNKNOWN {
+            d.ref_unk = d.ref_unk.saturating_add(1);
+            if d.ref_unk == 1 {
+                d.ifaces = d.ifaces.saturating_add(1);
+            }
+            d.unk
+        } else if iid == IID_IDIRECTSOUNDFULLDUPLEX {
+            d.ref_dsfd = d.ref_dsfd.saturating_add(1);
+            if d.ref_dsfd == 1 {
+                d.ifaces = d.ifaces.saturating_add(1);
+            }
+            d.dsfd
+        } else {
+            let _ = (IID_IDIRECTSOUND, IID_IDIRECTSOUND8, IID_IDIRECTSOUNDCAPTURE);
+            0
+        }
+    })
+    .unwrap_or(0);
     ctx.memory.write::<u32>(ppv, obj);
     if obj == 0 { E_NOINTERFACE } else { S_OK }
 }
@@ -2261,19 +2407,18 @@ pub mod FullDuplexUnknown {
     // Wine: dlls/dsound/duplex.c IUnknownImpl_Release (at 0, numIfaces - 1; at 0 too, destroyed)
     #[win32_derive::dllexport(nolock)]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
-        let Some((refs, gone)) = with_duplex(this, |d| {
-            d.ref_unk = d.ref_unk.saturating_sub(1);
-            let mut gone = false;
-            if d.ref_unk == 0 {
-                d.ifaces = d.ifaces.saturating_sub(1);
-                gone = d.ifaces == 0;
-            }
-            (d.ref_unk, gone)
-        }) else {
+        let mut all = lock_duplex();
+        let Some(pos) = all.iter().position(|d| d.unk == this || d.dsfd == this) else {
             return 0;
         };
-        if gone {
-            duplex_destroy(this);
+        let d = &mut all[pos];
+        d.ref_unk = d.ref_unk.saturating_sub(1);
+        let refs = d.ref_unk;
+        if refs == 0 {
+            d.ifaces = d.ifaces.saturating_sub(1);
+            if d.ifaces == 0 {
+                all.remove(pos);
+            }
         }
         refs
     }
@@ -2319,19 +2464,18 @@ pub mod IDirectSoundFullDuplex {
     // Wine: dlls/dsound/duplex.c IDirectSoundFullDuplexImpl_Release
     #[win32_derive::dllexport(nolock)]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
-        let Some((refs, gone)) = with_duplex(this, |d| {
-            d.ref_dsfd = d.ref_dsfd.saturating_sub(1);
-            let mut gone = false;
-            if d.ref_dsfd == 0 {
-                d.ifaces = d.ifaces.saturating_sub(1);
-                gone = d.ifaces == 0;
-            }
-            (d.ref_dsfd, gone)
-        }) else {
+        let mut all = lock_duplex();
+        let Some(pos) = all.iter().position(|d| d.unk == this || d.dsfd == this) else {
             return 0;
         };
-        if gone {
-            duplex_destroy(this);
+        let d = &mut all[pos];
+        d.ref_dsfd = d.ref_dsfd.saturating_sub(1);
+        let refs = d.ref_dsfd;
+        if refs == 0 {
+            d.ifaces = d.ifaces.saturating_sub(1);
+            if d.ifaces == 0 {
+                all.remove(pos);
+            }
         }
         refs
     }
@@ -2399,17 +2543,14 @@ pub mod IDirectSoundFullDuplex {
 pub(crate) fn full_duplex_create(ctx: &mut Context, riid: u32, ppv: u32) -> u32 {
     let unk = FullDuplexUnknown::new(ctx);
     let dsfd = IDirectSoundFullDuplex::new(ctx);
-    DUPLEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Duplex {
-            unk,
-            dsfd,
-            ref_unk: 1,
-            ref_dsfd: 0,
-            ifaces: 1,
-            ds8: 0,
-        });
+    lock_duplex().push(Duplex {
+        unk,
+        dsfd,
+        ref_unk: 1,
+        ref_dsfd: 0,
+        ifaces: 1,
+        ds8: 0,
+    });
     let hr = duplex_query(ctx, unk, riid, ppv);
     FullDuplexUnknown::Release(ctx, unk);
     hr
@@ -2423,17 +2564,14 @@ pub(crate) fn full_duplex_create(ctx: &mut Context, riid: u32, ppv: u32) -> u32 
 pub(crate) fn full_duplex_new(ctx: &mut Context) -> u32 {
     let unk = FullDuplexUnknown::new(ctx);
     let dsfd = IDirectSoundFullDuplex::new(ctx);
-    DUPLEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Duplex {
-            unk,
-            dsfd,
-            ref_unk: 0,
-            ref_dsfd: 1,
-            ifaces: 1,
-            ds8: 0,
-        });
+    lock_duplex().push(Duplex {
+        unk,
+        dsfd,
+        ref_unk: 0,
+        ref_dsfd: 1,
+        ifaces: 1,
+        ds8: 0,
+    });
     dsfd
 }
 

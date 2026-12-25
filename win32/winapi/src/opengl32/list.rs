@@ -236,6 +236,8 @@ pub fn set_base(b: u32) {
 
 /// glGenLists (5.4): `range` unused names in a row, reserved (glIsList is true for them), the
 /// first returned; 0 for a range of 0; GL_INVALID_VALUE for a negative one.
+/// Holds the shared display-list table lock across the scan and reservation so two threads in
+/// a `wglShareLists` share group never receive overlapping list ranges.
 pub fn gen_lists(range: i32) -> u32 {
     if !outside_begin_end() {
         return 0;
@@ -247,24 +249,28 @@ pub fn gen_lists(range: i32) -> u32 {
     if range == 0 {
         return 0;
     }
-    with(|s| {
+    let first = with(|s| {
+        let mut lists = s.lists.lock();
         let mut first = 1u32;
         loop {
             let Some(end) = first.checked_add(range as u32) else {
                 return 0;
             };
-            match (first..end).find(|n| s.lists.lock().contains_key(n)) {
+            match (first..end).find(|n| lists.contains_key(n)) {
                 Some(used) => first = used.saturating_add(1),
                 None => {
                     for n in first..end {
-                        s.lists.lock().insert(n, Arc::new(Vec::new()));
+                        lists.insert(n, Arc::new(Vec::new()));
                     }
-                    super::contexts::touch();
                     return first;
                 }
             }
         }
-    })
+    });
+    if first != 0 {
+        super::contexts::touch();
+    }
+    first
 }
 
 /// glDeleteLists (5.4): names `list` to `list + range - 1`; unused ones are ignored; a negative
@@ -277,8 +283,9 @@ pub fn delete_lists(list: u32, range: i32) {
         return error(GL_INVALID_VALUE);
     }
     with(|s| {
+        let mut lists = s.lists.lock();
         for i in 0..range as u32 {
-            s.lists.lock().remove(&list.wrapping_add(i));
+            lists.remove(&list.wrapping_add(i));
         }
     });
     super::contexts::touch();

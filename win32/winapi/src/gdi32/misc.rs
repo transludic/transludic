@@ -228,7 +228,7 @@ pub(crate) fn device_caps(index: GetDeviceCapsArg) -> i32 {
 #[win32_derive::dllexport(nolock)]
 pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
     const CLR_INVALID: u32 = 0xffff_ffff;
-    let state = super::lock();
+    let mut state = super::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return CLR_INVALID;
     };
@@ -251,6 +251,7 @@ pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
     }
     let p = dc.mapping.lp_to_dp(crate::POINT { x, y });
     let bmp = dc.bitmap.1.clone();
+    let pin = state.pin_pixels(&[bmp.pixels]);
     drop(state);
     let (Ok(px), Ok(py)) = (u32::try_from(p.x), u32::try_from(p.y)) else {
         return CLR_INVALID;
@@ -274,6 +275,7 @@ pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
     };
     let mut rgba = [0u8; 4];
     bmp.read_pixels(row, 0, px, px.saturating_add(1), &mut rgba);
+    pin.release(ctx);
     let [r, g, b, _] = rgba;
     u32::from_le_bytes([r, g, b, 0])
 }
