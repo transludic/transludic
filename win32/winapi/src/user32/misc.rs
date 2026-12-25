@@ -56,10 +56,13 @@ pub(crate) fn system_metric(nIndex: u32) -> i32 {
             .wrapping_add(4)
             .wrapping_add(system_metric(33).wrapping_mul(2)), // SM_CYMAXTRACK
         61 => (w as i32).wrapping_add(system_metric(32).wrapping_mul(2)), // SM_CXMAXIMIZED
-        // SM_CXVIRTUALSCREEN
+        62 => table(62)
+            .wrapping_add(dy)
+            .wrapping_sub(8)
+            .wrapping_add(system_metric(33).wrapping_mul(2)), // SM_CYMAXIMIZED
+        // SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
         78 => table(nIndex).wrapping_add(dx),
-        // SM_CYMAXIMIZED, SM_CYVIRTUALSCREEN
-        62 | 79 => table(nIndex).wrapping_add(dy),
+        79 => table(nIndex).wrapping_add(dy),
         // An index past the table (SM_CMONITORS 80 is in it; SM_REMOTESESSION 0x1000 and
         // SM_SHUTTINGDOWN 0x2000 aren't) is one Windows 2000 doesn't know: 0, as there.
         _ => table(nIndex),

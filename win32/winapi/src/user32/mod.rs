@@ -402,6 +402,8 @@ mod tests_load_accel_a;
 #[cfg(test)]
 mod tests_stdctrl;
 #[cfg(test)]
+mod tests_user32_review;
+#[cfg(test)]
 mod tests_win_quickwins;
 #[cfg(test)]
 mod tests_window_icons;

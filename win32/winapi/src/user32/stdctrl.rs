@@ -2,29 +2,19 @@
 //! dlls/user32/button.c ButtonWndProc_common).
 // provenance-file: wine-informed dlls/user32/static.c, dlls/user32/button.c
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-thread_local! {
-    /// Re-entrancy guard: set only while `stdctrl::def` is forwarding to `DefWindowProcA/W`
-    /// so nested `SendMessage(hwnd, ...)` calls (e.g. `BM_CLICK` -> `WM_LBUTTONDOWN`) still
-    /// dispatch through `static_proc` / `button_proc`.
-    static IN_STDCTRL_DEF: Cell<bool> = const { Cell::new(false) };
-}
-
-struct StdCtrlDefGuard(bool);
-
-impl Drop for StdCtrlDefGuard {
-    fn drop(&mut self) {
-        IN_STDCTRL_DEF.with(|c| c.set(self.0));
-    }
-}
-
+/// Call the underlying `DefWindowProcA/W` directly (bypassing `maybe_dispatch`) so nested
+/// messages dispatched while `DefWindowProc` runs (e.g. `WM_CLOSE` -> `DestroyWindow` ->
+/// `WM_NCDESTROY`) still route through `static_proc`/`button_proc` without leaking state.
 fn def(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide: bool) -> u32 {
-    let prev = IN_STDCTRL_DEF.with(|c| c.replace(true));
-    let _guard = StdCtrlDefGuard(prev);
-    controls::def(ctx, hwnd, msg, w, l, wide)
+    let h = HWND::from_raw(hwnd);
+    if wide {
+        super::window::def_window_proc_w_inner(ctx, h, msg.try_into(), w, l)
+    } else {
+        super::window::def_window_proc_a_inner(ctx, h, msg.try_into(), w, l)
+    }
 }
 
 /// Dispatch `DefWindowProcA/W` to `static_proc` or `button_proc` when `hwnd` is a builtin
@@ -38,9 +28,6 @@ pub(crate) fn maybe_dispatch(
     l: u32,
     wide: bool,
 ) -> Option<u32> {
-    if IN_STDCTRL_DEF.with(Cell::get) {
-        return None;
-    }
     let class = super::wnd::class_name_of(hwnd)?;
     if class.eq_ignore_ascii_case("static") {
         return Some(static_proc(ctx, hwnd, msg, w, l, wide));
@@ -413,6 +400,9 @@ pub(crate) fn static_proc(
             let (cw, ch) = controls::client(hwnd);
             if w != 0 {
                 let hdc = crate::gdi32::HDC::from_raw(w);
+                let old_rgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, 0, 0);
+                let had_clip =
+                    !old_rgn.is_null() && crate::gdi32::GetClipRgn(ctx, hdc, old_rgn) == 1;
                 let hrgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, cw, ch);
                 crate::gdi32::SelectClipRgn(ctx, hdc, hrgn);
                 let hbrush = send_ctlcolor_static(ctx, hwnd, w);
@@ -424,9 +414,20 @@ pub(crate) fn static_proc(
                 {
                     controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
                 }
-                crate::gdi32::SelectClipRgn(ctx, hdc, crate::HANDLE::null());
+                crate::gdi32::SelectClipRgn(
+                    ctx,
+                    hdc,
+                    if had_clip {
+                        old_rgn
+                    } else {
+                        crate::HANDLE::null()
+                    },
+                );
                 if !hrgn.is_null() {
                     crate::gdi32::DeleteObject(ctx, hrgn);
+                }
+                if !old_rgn.is_null() {
+                    crate::gdi32::DeleteObject(ctx, old_rgn);
                 }
             } else {
                 controls::with_guest_bytes(ctx, &[0u8; 64], |ctx, ps| {
@@ -504,8 +505,20 @@ pub(crate) fn static_proc(
                 );
             }
             if l != 0 {
-                let hinstance = ctx.memory.read::<u32>(l.wrapping_add(4));
-                let raw_name = ctx.memory.read::<u32>(l.wrapping_add(36));
+                let Some(hinst_b) = crate::guest::user_bytes(&ctx.memory, l.wrapping_add(4), 4)
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                else {
+                    crate::guest::bad_pointer("StaticWndProc WM_NCCREATE", l);
+                    return 0;
+                };
+                let Some(name_b) = crate::guest::user_bytes(&ctx.memory, l.wrapping_add(36), 4)
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                else {
+                    crate::guest::bad_pointer("StaticWndProc WM_NCCREATE", l);
+                    return 0;
+                };
+                let hinstance = u32::from_le_bytes(hinst_b);
+                let raw_name = u32::from_le_bytes(name_b);
                 match style {
                     SS_ICON => {
                         let (name, is_wide) = decode_static_res_name(ctx, raw_name, wide);
@@ -692,9 +705,6 @@ pub(crate) fn button_proc(
             _ => DLGC_BUTTON,
         },
         WM_CREATE => {
-            if btn_type >= 0x10 {
-                return u32::MAX;
-            }
             if btn_type == BS_USERBUTTON {
                 super::wnd::with_window(h, |win| {
                     win.style = (win.style & !BS_TYPEMASK) | BS_PUSHBUTTON;

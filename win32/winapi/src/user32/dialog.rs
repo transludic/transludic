@@ -538,10 +538,17 @@ fn dlg_dir_list(
 
     let orig = if spec_ptr == 0 {
         None
-    } else if wide {
-        super::guestmem::str_w(&ctx.memory, spec_ptr)
     } else {
-        super::guestmem::str_a(&ctx.memory, spec_ptr)
+        let s = if wide {
+            super::guestmem::str_w(&ctx.memory, spec_ptr)
+        } else {
+            super::guestmem::str_a(&ctx.memory, spec_ptr)
+        };
+        let Some(s) = s else {
+            crate::guest::bad_pointer("DlgDirList", spec_ptr);
+            return 0;
+        };
+        Some(s)
     };
 
     let mask: String = match orig.as_deref() {
@@ -581,15 +588,6 @@ fn dlg_dir_list(
         }
     };
 
-    let post = attrib & DDL_POSTMSGS != 0;
-    let send_or_post = |ctx: &mut Context, hwnd: HWND, msg: u32, w: u32, l: u32| {
-        if post {
-            super::PostMessageW(ctx, hwnd, msg, w, l);
-        } else {
-            super::SendMessageW(ctx, hwnd, msg, w, l);
-        }
-    };
-
     if id_lbox != 0 {
         let lb = super::GetDlgItem(ctx, hdlg, id_lbox);
         if !lb.is_null() {
@@ -602,13 +600,16 @@ fn dlg_dir_list(
                 LB_RESETCONTENT
             };
             let dir_msg = if combo { CB_DIR } else { LB_DIR };
-            send_or_post(ctx, lb, reset_msg, 0, 0);
+            // Always send synchronously rather than posting with a temporary stack string
+            // pointer (DDL_POSTMSGS with a guest stack scratch pointer would be use-after-return).
+            let _ = DDL_POSTMSGS;
+            super::SendMessageW(ctx, lb, reset_msg, 0, 0);
 
             let send_dir = |ctx: &mut Context, flags: u32, pat: &str| {
                 let mut bytes: Vec<u8> = pat.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
                 bytes.extend_from_slice(&[0, 0]);
                 super::controls::with_guest_bytes(ctx, &bytes, |ctx, at| {
-                    send_or_post(ctx, lb, dir_msg, flags, at);
+                    super::SendMessageW(ctx, lb, dir_msg, flags, at);
                 });
             };
             if attrib & DDL_DIRECTORY != 0 {
@@ -630,35 +631,52 @@ fn dlg_dir_list(
     if id_static != 0 {
         let st = super::GetDlgItem(ctx, hdlg, id_static);
         if !st.is_null() {
-            super::controls::with_guest_bytes(ctx, &[0u8; 520], |ctx, at| {
+            let cwd = super::controls::with_guest_bytes(ctx, &[0u8; 520], |ctx, at| {
                 let n = crate::kernel32::GetCurrentDirectoryW(ctx, 260, Ptr::new(at));
                 if n > 0 && n < 260 {
-                    let s = super::guestmem::str_w(&ctx.memory, at).unwrap_or_default();
-                    let lower: Vec<u8> = s
-                        .to_lowercase()
-                        .encode_utf16()
-                        .flat_map(|u| u.to_le_bytes())
-                        .chain([0, 0])
-                        .collect();
-                    crate::guest::write_user(&mut ctx.memory, at, &lower);
-                    SetDlgItemTextW(ctx, hdlg, id_static, Ptr::new(at));
+                    super::guestmem::str_w(&ctx.memory, at)
+                } else {
+                    None
                 }
             });
+            if let Some(s) = cwd {
+                let mut units: Vec<u16> = s.to_lowercase().encode_utf16().collect();
+                // Cap within with_guest_bytes's 0x1000-byte limit with trailing NUL.
+                units.truncate(0x7ff);
+                units.push(0);
+                let lower: Vec<u8> = units.into_iter().flat_map(u16::to_le_bytes).collect();
+                super::controls::with_guest_bytes(ctx, &lower, |ctx, at| {
+                    SetDlgItemTextW(ctx, hdlg, id_static, Ptr::new(at));
+                });
+            }
         }
     }
 
-    if spec_ptr != 0 {
+    if spec_ptr != 0
+        && let Some(ref orig_s) = orig
+        && !orig_s.is_empty()
+    {
         if wide {
-            let out: Vec<u8> = upper_mask
-                .encode_utf16()
-                .flat_map(|u| u.to_le_bytes())
-                .chain([0, 0])
-                .collect();
-            crate::guest::write_user(&mut ctx.memory, spec_ptr, &out);
+            let orig_units = orig_s.encode_utf16().count();
+            let units: Vec<u16> = upper_mask.encode_utf16().collect();
+            if units.len() <= orig_units {
+                let out: Vec<u8> = units
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .chain([0, 0])
+                    .collect();
+                crate::guest::write_user(&mut ctx.memory, spec_ptr, &out);
+            }
         } else {
-            let mut out = upper_mask.into_bytes();
-            out.push(0);
-            crate::guest::write_user(&mut ctx.memory, spec_ptr, &out);
+            let orig_bytes = orig_s.encode_utf16().count();
+            let mut out: Vec<u8> = upper_mask
+                .encode_utf16()
+                .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+                .collect();
+            if out.len() <= orig_bytes {
+                out.push(0);
+                crate::guest::write_user(&mut ctx.memory, spec_ptr, &out);
+            }
         }
     }
     1
@@ -709,20 +727,37 @@ fn dlg_dir_select(
     if size < 0 {
         return false;
     }
-    let buf_bytes = (size as usize)
-        .min(1024)
-        .saturating_add(2)
-        .saturating_mul(2);
-    let raw = super::controls::with_guest_bytes(ctx, &vec![0u8; buf_bytes], |ctx, at| {
-        super::SendMessageW(
-            ctx,
-            lb,
-            if combo { CB_GETLBTEXT } else { LB_GETTEXT },
-            item as u32,
-            at,
-        );
-        super::guestmem::str_w(&ctx.memory, at).unwrap_or_default()
-    });
+    let Some(need_bytes) = (size as usize)
+        .checked_add(2)
+        .and_then(|n| n.checked_mul(2))
+    else {
+        return false;
+    };
+    const MAX_SELECT_BYTES: usize = 1 << 20;
+    if need_bytes > MAX_SELECT_BYTES {
+        return false;
+    }
+    let get_msg = if combo { CB_GETLBTEXT } else { LB_GETTEXT };
+    let raw = if need_bytes <= 0x1000 {
+        super::controls::with_guest_bytes(ctx, &vec![0u8; need_bytes], |ctx, at| {
+            super::SendMessageW(ctx, lb, get_msg, item as u32, at);
+            super::guestmem::str_w(&ctx.memory, at).unwrap_or_default()
+        })
+    } else {
+        let ptr = crate::kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, need_bytes as u32)
+            .unwrap_or(0);
+        if ptr == 0 {
+            return false;
+        }
+        super::SendMessageW(ctx, lb, get_msg, item as u32, ptr);
+        let s = super::guestmem::str_w(&ctx.memory, ptr).unwrap_or_default();
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, ptr);
+        s
+    };
 
     let (is_dir_or_drive, result) = if let Some(inner) = raw.strip_prefix('[') {
         if let Some(drv) = inner.strip_prefix('-') {
@@ -749,7 +784,10 @@ fn dlg_dir_select(
             out.extend_from_slice(&[0, 0]);
             crate::guest::write_user(&mut ctx.memory, out_ptr, &out);
         } else {
-            let bytes = result.as_bytes();
+            let bytes: Vec<u8> = result
+                .encode_utf16()
+                .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+                .collect();
             let n = bytes.len().min((len as usize).saturating_sub(1));
             let mut out = Vec::with_capacity(n.saturating_add(1));
             out.extend_from_slice(bytes.get(..n).unwrap_or(&[]));

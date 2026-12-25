@@ -339,12 +339,25 @@ pub(crate) fn copy_icon_sized(
     h_icon: u32,
     target_size: Option<(i32, i32)>,
 ) -> u32 {
+    copy_icon_or_cursor_sized(ctx, h_icon, target_size, true)
+}
+
+fn copy_icon_or_cursor_sized(
+    ctx: &mut Context,
+    h_icon: u32,
+    target_size: Option<(i32, i32)>,
+    fallback_is_icon: bool,
+) -> u32 {
     let found = icons()
         .get(&h_icon)
         .map(|i| (i.is_icon, i.hotspot, i.mask, i.color));
     let Some((is_icon, hotspot, mask, color)) = found else {
         let (w, h) = target_size.unwrap_or((32, 32));
-        return create_icon(ctx, w, h, 1, 1, 0, 0);
+        return if fallback_is_icon {
+            create_icon(ctx, w, h, 1, 1, 0, 0)
+        } else {
+            create_cursor(ctx, w >> 1, h >> 1, w, h, 0, 0)
+        };
     };
     let Some((tw, th)) = target_size else {
         let new_mask = copy_bitmap(ctx, mask);
@@ -595,7 +608,7 @@ pub fn CopyImage(
             if fuFlags & LR_COPYRETURNORG != 0 && w == orig_w && h == orig_h {
                 return hImage;
             }
-            let out = copy_icon_sized(ctx, hImage, Some((w, h)));
+            let out = copy_icon_or_cursor_sized(ctx, hImage, Some((w, h)), uType == IMAGE_ICON);
             if out != 0 && fuFlags & LR_COPYDELETEORG != 0 {
                 super::DestroyIcon(ctx, hImage);
             }

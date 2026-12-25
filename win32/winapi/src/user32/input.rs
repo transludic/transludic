@@ -1203,7 +1203,12 @@ fn key_name_for_lparam(lparam: i32) -> Option<&'static str> {
     let ext = raw & (1 << 24) != 0;
     let dont_care = raw & (1 << 25) != 0;
     let sc = if dont_care && sc == 0x36 { 0x2a } else { sc };
-    if ext && !dont_care {
+    let ext = if dont_care && (sc == 0x1d || sc == 0x38) {
+        false
+    } else {
+        ext
+    };
+    if ext {
         return match sc {
             0x1c => Some("Num Enter"),
             0x1d => Some("Right Ctrl"),

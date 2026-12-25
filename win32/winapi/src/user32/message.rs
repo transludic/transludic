@@ -2357,15 +2357,7 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
         return post_thread_message(ctx, ctx.thread_id, msg, w, l);
     }
     if hwnd == HWND_BROADCAST {
-        let tops: Vec<u32> = state()
-            .windows
-            .borrow()
-            .windows
-            .iter()
-            .filter(|(_, wi)| wi.style & 0x4000_0000 == 0) // not WS_CHILD
-            .map(|(&h, _)| h)
-            .collect();
-        for h in tops {
+        for h in super::wnd::top_level_windows() {
             post_message(HWND::from_raw(h), msg, w, l);
         }
         return true;

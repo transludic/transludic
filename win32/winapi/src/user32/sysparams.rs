@@ -757,12 +757,12 @@ fn spi_impl(
         // SPI_SETDRAGWIDTH / SPI_SETDRAGHEIGHT
         76 => {
             is_setter = true;
-            with_params(|sp| sp.drag_width = (uiParam as i32).abs());
+            with_params(|sp| sp.drag_width = (uiParam as i32).saturating_abs());
             true
         }
         77 => {
             is_setter = true;
-            with_params(|sp| sp.drag_height = (uiParam as i32).abs());
+            with_params(|sp| sp.drag_height = (uiParam as i32).saturating_abs());
             true
         }
         // SPI_GETLOWPOWERACTIVE / SPI_SETLOWPOWERACTIVE
@@ -1114,7 +1114,11 @@ fn set_nonclient_metrics(ctx: &Context, pvParam: u32, wide: bool) -> bool {
     };
     off = off.wrapping_add(lf_size);
     let pad = if cb == size_pad {
-        read_u32(ctx, off).map(|v| (v as i32).max(0))
+        let Some(v) = read_u32(ctx, off) else {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        };
+        Some((v as i32).max(0))
     } else {
         None
     };

@@ -358,9 +358,13 @@ fn enum_display_settings(
             if limit >= tail_off.wrapping_add(22) {
                 masked |= fields & DM_DISPLAYFREQUENCY;
             }
-            ok &= crate::Ptr::<u32>::new(spec.wrapping_add(8))
-                .write(&mut ctx.memory, masked)
-                .is_some();
+            let fields_bytes = masked.to_le_bytes();
+            let fields_n = limit.saturating_sub(dm_fields_off).min(4) as usize;
+            ok &= crate::guest::write_user(
+                &mut ctx.memory,
+                spec.wrapping_add(8),
+                fields_bytes.get(..fields_n).unwrap_or(&[]),
+            );
             if limit >= dm_fields_off.wrapping_add(12) {
                 ok &= crate::Ptr::<[u32; 2]>::new(spec.wrapping_add(12))
                     .write(&mut ctx.memory, [0, 0])

@@ -998,6 +998,24 @@ fn raw_wm(msg: &Result<WM, u32>) -> u32 {
     }
 }
 
+/// Default ANSI window procedure without dispatching builtin Static/Button control procs.
+// Wine: dlls/user32/defwnd.c DefWindowProcA
+pub(super) fn def_window_proc_a_inner(
+    ctx: &mut Context,
+    hWnd: HWND,
+    msg: Result<WM, u32>,
+    wParam: u32,
+    lParam: u32,
+) -> u32 {
+    // (The text messages aren't WM variants: they come as Err.)
+    if let Err(raw) = msg {
+        if let Some(r) = default_text_message(ctx, hWnd.to_raw(), raw, wParam, lParam, true) {
+            return r;
+        }
+    }
+    def_window_proc_w_inner(ctx, hWnd, msg, wParam, lParam)
+}
+
 // Wine: dlls/user32/defwnd.c DefWindowProcA
 #[win32_derive::dllexport]
 pub fn DefWindowProcA(
@@ -1012,13 +1030,7 @@ pub fn DefWindowProcA(
     {
         return r;
     }
-    // (The text messages aren't WM variants: they come as Err.)
-    if let Err(raw) = msg {
-        if let Some(r) = default_text_message(ctx, hWnd.to_raw(), raw, wParam, lParam, true) {
-            return r;
-        }
-    }
-    DefWindowProcW(ctx, hWnd, msg, wParam, lParam)
+    def_window_proc_a_inner(ctx, hWnd, msg, wParam, lParam)
 }
 
 /// A string argument of a text message: ANSI (cp1252) or UTF-16, up to its NUL; None when
@@ -1247,6 +1259,19 @@ pub fn DefWindowProcW(
     {
         return r;
     }
+    def_window_proc_w_inner(_ctx, _hWnd, msg, _wParam, _lParam)
+}
+
+/// Default Unicode window procedure without dispatching builtin Static/Button control procs.
+// Wine: dlls/win32u/defwnd.c default_window_proc
+pub(super) fn def_window_proc_w_inner(
+    _ctx: &mut Context,
+    _hWnd: HWND,
+    msg: Result<WM, u32>,
+    _wParam: u32,
+    _lParam: u32,
+) -> u32 {
+    let raw = raw_wm(&msg);
     if let Err(raw) = msg {
         if let Some(r) = default_text_message(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam, false) {
             return r;

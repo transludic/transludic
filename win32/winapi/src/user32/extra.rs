@@ -607,18 +607,18 @@ pub fn GetClipboardFormatNameA(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    let bytes = name.as_bytes();
+    let bytes: Vec<u8> = name
+        .encode_utf16()
+        .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .collect();
     let cap = (cchMaxCount as usize).saturating_sub(1);
     let n = bytes.len().min(cap);
-    if !crate::guest::write_user(
-        &mut ctx.memory,
-        lpszFormatName,
-        bytes.get(..n).unwrap_or(&[]),
-    ) {
+    let mut out = Vec::with_capacity(n.saturating_add(1));
+    out.extend_from_slice(bytes.get(..n).unwrap_or(&[]));
+    out.push(0);
+    if !crate::guest::write_user(&mut ctx.memory, lpszFormatName, &out) {
         return 0;
     }
-    ctx.memory
-        .write::<u8>(lpszFormatName.wrapping_add(n as u32), 0);
     n as i32
 }
 
