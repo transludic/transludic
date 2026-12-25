@@ -1186,3 +1186,227 @@ fn h93_ranked_locks_enforce_dag_for_ddraw_d3dim_d3d6_dinput() {
         },
     );
 }
+
+/// Shared two-thread H101 regression test body:
+/// Thread 1 calls `IDirectDrawSurface::Flip`, which calls `dsound::pump` -> `run_audio_timers` ->
+/// guest `timeSetEvent` callback. The callback blocks until Thread 2 completes a `ddraw` call
+/// (`IDirectDraw::GetCaps`). Holding `ddraw::API_LOCK` across `dsound::pump` deadlocks both
+/// parallel mode (Thread 2 blocked on `API_LOCK`) and turn-taking mode (callback hands over the
+/// turn inside `WaitForSingleObject`, Thread 2 blocks on `API_LOCK` without handing the turn
+/// back), and panics `lock_audit::assert_none_held` on `guest_enter`.
+fn run_h101_flip_timer_ddraw_test(parallel: bool) {
+    use crate::test_util::{CALLBACK_5, ON_CALLBACK};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    // Hang guard in case a regression deadlocks either mode.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(15));
+        eprintln!("H101 test deadlocked (parallel={parallel})");
+        std::process::exit(3);
+    });
+
+    let mut mem = setup_guest_memory();
+    unsafe {
+        crate::dsound::IDirectSound::VTABLE = 0x8300;
+        crate::dsound::IDirectSoundBuffer::VTABLE = 0x8304;
+    }
+    crate::gil::install();
+    assert_eq!(crate::gil::parallel(), parallel);
+
+    let mut ctx = context();
+    ctx.memory = mem.unsafe_clone();
+    ctx.thread_id = 1;
+    ctx.cpu.regs.fs_base = 0x1000;
+
+    // 1. DirectDraw exclusive flip chain (primary + back buffer).
+    let hwnd = crate::user32::create_host_window("h101", 640, 480).to_raw();
+    let dd = setup_ddraw(&mut ctx);
+    assert_eq!(
+        call_stdcall(
+            &mut ctx,
+            0x18000,
+            IDirectDraw::SetCooperativeLevel_stdcall,
+            &[dd, hwnd, 0x10 | 0x1]
+        ),
+        DD::OK as u32
+    );
+    let desc = 0x30100u32;
+    let out = 0x30200u32;
+    write_flip_primary_desc(&mut ctx.memory, desc);
+    assert_eq!(
+        call_stdcall(
+            &mut ctx,
+            0x18000,
+            IDirectDraw::CreateSurface_stdcall,
+            &[dd, desc, out, 0]
+        ),
+        DD::OK as u32
+    );
+    let primary = ctx.memory.read::<u32>(out);
+    assert_ne!(primary, 0);
+
+    // 2. Live DirectSound secondary buffer so `dsound::pump` enters the mixing loop and calls
+    //    `winmm::run_audio_timers(ctx)`.
+    let ds_out = 0x30300u32;
+    assert_eq!(crate::dsound::DirectSoundCreate(&mut ctx, 0, ds_out, 0), 0);
+    let ds = ctx.memory.read::<u32>(ds_out);
+    assert_ne!(ds, 0);
+    let wf = 0x30400u32;
+    let fmt: [u16; 9] = [1, 1, 0x5622, 0, 0xac44, 0, 2, 16, 0];
+    for (i, v) in fmt.iter().enumerate() {
+        ctx.memory.write::<u16>(wf + 2 * i as u32, *v);
+    }
+    let dsdesc = 0x30440u32;
+    ctx.memory
+        .write::<[u32; 9]>(dsdesc, [36, 0, 4800, 0, wf, 0, 0, 0, 0]);
+    let buf_out = 0x30480u32;
+    assert_eq!(
+        crate::dsound::IDirectSound::CreateSoundBuffer(&mut ctx, ds, dsdesc, buf_out, 0),
+        0
+    );
+    let buf = ctx.memory.read::<u32>(buf_out);
+    assert_eq!(
+        crate::dsound::IDirectSoundBuffer::Play(&mut ctx, buf, 0, 0, 1),
+        0
+    );
+
+    // 3. Events synchronizing the timer callback (Thread 1 inside Flip) and Thread 2's ddraw call.
+    let ev_in_cb = crate::kernel32::CreateEventA(
+        &mut ctx,
+        crate::Ptr::new(0),
+        true,
+        false,
+        crate::Ptr::new(0),
+    );
+    let ev_ddraw_done = crate::kernel32::CreateEventA(
+        &mut ctx,
+        crate::Ptr::new(0),
+        true,
+        false,
+        crate::Ptr::new(0),
+    );
+    assert_ne!(ev_in_cb.to_raw(), 0);
+    assert_ne!(ev_ddraw_done.to_raw(), 0);
+
+    // 4. Register a periodic multimedia timer and run one tick so it marks itself as an audio
+    //    timer (just like a game mixer calling GetCurrentPosition/Lock on DirectSoundBuffer).
+    let timer_id = crate::winmm::timeSetEvent(&mut ctx, 1, 0, CALLBACK_5, 0, 1);
+    assert_ne!(timer_id, 0);
+
+    let tick_count = Arc::new(AtomicU32::new(0));
+    let flip_cb_ran = Arc::new(AtomicBool::new(false));
+    let tc = tick_count.clone();
+    let fcr = flip_cb_ran.clone();
+    ON_CALLBACK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |cb_ctx, _addr, _args| {
+            let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                // First tick: touch dsound so winmm tags this timer as `audio = true`.
+                crate::winmm::mark_audio_timer();
+            } else if n == 2 {
+                // Second tick (triggered inside Flip -> dsound::pump -> run_audio_timers):
+                // wake Thread 2 and block until Thread 2's ddraw call returns!
+                assert!(crate::kernel32::SetEvent(cb_ctx, ev_in_cb));
+                let w = crate::kernel32::WaitForSingleObject(cb_ctx, ev_ddraw_done, 5000);
+                assert_eq!(w, 0, "timer callback timed out waiting for Thread 2 ddraw");
+                fcr.store(true, Ordering::SeqCst);
+            }
+        }));
+    });
+
+    while tick_count.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(2));
+        crate::winmm::run_timers(&mut ctx);
+    }
+
+    // 5. Spawn Thread 2: wait for Thread 1 to enter Flip's timer callback, run a real ddraw call
+    //    (`IDirectDraw::GetCaps_stdcall`), then signal Thread 1 to finish the callback and Flip.
+    let ticket = crate::gil::thread_created();
+    let wmem = mem.unsafe_clone();
+    let worker_ok = Arc::new(AtomicBool::new(false));
+    let wok = worker_ok.clone();
+    let worker = std::thread::spawn(move || {
+        crate::gil::thread_body(ticket, || {
+            crate::gil::as_guest(|| {
+                let mut wctx = context();
+                wctx.memory = wmem;
+                wctx.thread_id = 2;
+                wctx.cpu.regs.fs_base = 0x2000;
+                let sp = 0x24000u32;
+                let caps = 0x38000u32;
+                wctx.memory[caps..][..380].fill(0);
+                wctx.memory.write::<u32>(caps, 380);
+
+                let w = crate::kernel32::WaitForSingleObject(&mut wctx, ev_in_cb, 5000);
+                assert_eq!(w, 0, "Thread 2 timed out waiting for Flip timer callback");
+
+                // Calling ddraw while Thread 1 is blocked inside Flip's dsound::pump timer callback:
+                let hr = call_stdcall(&mut wctx, sp, IDirectDraw::GetCaps_stdcall, &[dd, caps, 0]);
+                assert_eq!(hr, DD::OK as u32);
+                wok.store(true, Ordering::SeqCst);
+                assert!(crate::kernel32::SetEvent(&mut wctx, ev_ddraw_done));
+            });
+        });
+    });
+
+    // 6. Thread 1 runs Flip as guest code (releasing WINAPI_GIL in parallel mode; holding turn
+    //    in turn-taking mode).
+    crate::gil::as_guest(|| {
+        let hr = call_stdcall(
+            &mut ctx,
+            0x18000,
+            IDirectDrawSurface::Flip_stdcall,
+            &[primary, 0, 1],
+        );
+        assert_eq!(hr, DD::OK as u32);
+        assert!(
+            flip_cb_ran.load(Ordering::SeqCst),
+            "Flip must have pumped dsound and run the audio timer callback"
+        );
+
+        if parallel {
+            worker.join().unwrap();
+        } else {
+            // In turn mode, hand over the turn so Thread 2 can finish `thread_body` and exit.
+            crate::gil::blocking(|| worker.join().unwrap());
+        }
+    });
+    assert!(worker_ok.load(Ordering::SeqCst));
+
+    ON_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+    let _ = crate::winmm::timeKillEvent(&mut ctx, timer_id);
+    let _ = call_stdcall(
+        &mut ctx,
+        0x18000,
+        IDirectDrawSurface::Release_stdcall,
+        &[primary],
+    );
+    let _ = call_stdcall(&mut ctx, 0x18000, IDirectDraw::Release_stdcall, &[dd]);
+}
+
+#[test]
+fn h101_flip_dsound_pump_timer_callback_releases_api_lock_parallel() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h101_flip_dsound_pump_timer_callback_releases_api_lock_parallel"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || run_h101_flip_timer_ddraw_test(true),
+    );
+}
+
+#[test]
+fn h101_flip_dsound_pump_timer_callback_releases_api_lock_turns() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h101_flip_dsound_pump_timer_callback_releases_api_lock_turns"
+        ),
+        &[("THESEUS_THREADS", "turn"), ("THESEUS_STRICT_LOCKS", "1")],
+        || run_h101_flip_timer_ddraw_test(false),
+    );
+}
