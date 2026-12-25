@@ -79,17 +79,19 @@ fn load_v5_32bpp_bitfields_preserves_alpha() {
 
             // BITMAPV5HEADER (124 bytes), 2x1 top-down, 32bpp, BI_BITFIELDS (3),
             // masks 0x00ff0000 / 0x0000ff00 / 0x000000ff / alpha 0xff000000.
-            let mut v5 = vec![0u8; 124];
-            v5[0..4].copy_from_slice(&124u32.to_le_bytes());
-            v5[4..8].copy_from_slice(&2i32.to_le_bytes());
-            v5[8..12].copy_from_slice(&(-1i32).to_le_bytes());
-            v5[12..14].copy_from_slice(&1u16.to_le_bytes());
-            v5[14..16].copy_from_slice(&32u16.to_le_bytes());
-            v5[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
-            v5[40..44].copy_from_slice(&0x00ff_0000u32.to_le_bytes());
-            v5[44..48].copy_from_slice(&0x0000_ff00u32.to_le_bytes());
-            v5[48..52].copy_from_slice(&0x0000_00ffu32.to_le_bytes());
-            v5[52..56].copy_from_slice(&0xff00_0000u32.to_le_bytes());
+            let mut v5 = Vec::with_capacity(132);
+            v5.extend_from_slice(&124u32.to_le_bytes());
+            v5.extend_from_slice(&2i32.to_le_bytes());
+            v5.extend_from_slice(&(-1i32).to_le_bytes());
+            v5.extend_from_slice(&1u16.to_le_bytes());
+            v5.extend_from_slice(&32u16.to_le_bytes());
+            v5.extend_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+            v5.extend_from_slice(&[0u8; 20]); // biSizeImage..biClrImportant
+            v5.extend_from_slice(&0x00ff_0000u32.to_le_bytes());
+            v5.extend_from_slice(&0x0000_ff00u32.to_le_bytes());
+            v5.extend_from_slice(&0x0000_00ffu32.to_le_bytes());
+            v5.extend_from_slice(&0xff00_0000u32.to_le_bytes());
+            v5.extend_from_slice(&[0u8; 124 - 56]);
             // Premultiplied pixels:
             // px0: alpha=0x80, R=0x80, G=0, B=0 -> 0x80800000
             // px1: alpha=0xff, R=0, G=0xff, B=0 -> 0xff00ff00
@@ -103,12 +105,13 @@ fn load_v5_32bpp_bitfields_preserves_alpha() {
             // 1) Read back via GetDIBits: both alpha bytes must match exactly.
             let bmi_addr = 0x3_0400u32;
             let bits_out = 0x3_0500u32;
-            let mut bi = vec![0u8; 40];
-            bi[0..4].copy_from_slice(&40u32.to_le_bytes());
-            bi[4..8].copy_from_slice(&2i32.to_le_bytes());
-            bi[8..12].copy_from_slice(&(-1i32).to_le_bytes());
-            bi[12..14].copy_from_slice(&1u16.to_le_bytes());
-            bi[14..16].copy_from_slice(&32u16.to_le_bytes());
+            let mut bi = Vec::with_capacity(40);
+            bi.extend_from_slice(&40u32.to_le_bytes());
+            bi.extend_from_slice(&2i32.to_le_bytes());
+            bi.extend_from_slice(&(-1i32).to_le_bytes());
+            bi.extend_from_slice(&1u16.to_le_bytes());
+            bi.extend_from_slice(&32u16.to_le_bytes());
+            bi.extend_from_slice(&[0u8; 24]);
             assert!(crate::guest::write_bytes(&mut ctx.memory, bmi_addr, &bi));
             assert_eq!(
                 gdi32::GetDIBits(ctx, dst_dc, hbm, 0, 1, bits_out, bmi_addr, 0),

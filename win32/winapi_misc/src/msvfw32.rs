@@ -192,13 +192,9 @@ fn packed_bmi_slice<'a>(mem: &'a runtime::Memory, lpbi: u32, info: &DibInfo) -> 
     crate::guest::bytes(mem, lpbi, bmi_size)
 }
 
-/// Copies `src` into `dst`, reusing `dst`'s existing allocation when its length already matches
+/// Copies `src` into `dst`, reusing `dst`'s existing allocation when capacity already fits
 /// and allocating fallibly via `try_reserve_exact` otherwise so OOM returns `false` cleanly.
 fn copy_into_vec_fallible(dst: &mut Vec<u8>, src: &[u8]) -> bool {
-    if dst.len() == src.len() {
-        dst.copy_from_slice(src);
-        return true;
-    }
     dst.clear();
     if dst.capacity() < src.len() && dst.try_reserve_exact(src.len()).is_err() {
         return false;
