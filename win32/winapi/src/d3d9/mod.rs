@@ -285,10 +285,14 @@ pub struct Object {
     /// Lock calls so far (wrapping): a new value is a new lock. The command stream sends a
     /// locked level a draw samples once per lock (replica.rs Mirror::sent_held, issue 2387).
     pub lock_gen: u32,
-    /// True while a surface/volume lock was opened for writing (not D3DLOCK_READONLY and not
-    /// GL-backed): UnlockRect/UnlockBox re-marks `dirty` with `lock_dirty_rect` so writes made
-    /// after an interleaved draw are never lost (H63).
+    /// True while a surface/volume lock was opened for writing without `D3DLOCK_NO_DIRTY_UPDATE`:
+    /// UnlockRect/UnlockBox re-marks `dirty` with `lock_dirty_rect` so writes made after an
+    /// interleaved draw are never lost (H63).
     pub lock_write: bool,
+    /// True while a surface/volume lock was opened for writing (not `D3DLOCK_READONLY`, including
+    /// `D3DLOCK_NO_DIRTY_UPDATE`): UnlockRect/UnlockBox bumps `data_gen` so `D3DPOOL_SYSTEMMEM`
+    /// uploads do not skip writes made after an interleaved draw (H144).
+    pub lock_data_write: bool,
     /// Dirty rectangle of the active write lock (`None`: whole surface/volume).
     pub lock_dirty_rect: Option<[u32; 4]>,
     /// A managed texture's level whose guest copy was freed after its upload (`drop_copies`):
@@ -911,7 +915,7 @@ fn rebind_decl_locked(
     st: &mut State,
     old: u32,
     new: u32,
-    deferred: &mut Vec<u32>,
+    deferred: &mut Deferred,
 ) {
     let own = |o: u32| if fvf_of_decl(st, o).is_some() { 0 } else { o };
     let (old, new) = (own(old), own(new));
@@ -922,7 +926,7 @@ fn rebind_decl_locked(
 /// d3d8_device_SetVertexShader binds d3d8_device_get_fvf_declaration's for any FVF).
 pub(crate) fn set_fvf(ctx: &mut Context, fvf: u32) -> u32 {
     let decl = fvf_declaration(ctx, fvf);
-    let mut deferred = Vec::new();
+    let mut deferred = Deferred::default();
     {
         let mut st = lock();
         if let Some(b) = st.recording.as_mut() {
@@ -961,7 +965,7 @@ fn fvf_declaration(ctx: &mut Context, fvf: u32) -> u32 {
             ..Default::default()
         },
     );
-    let mut deferred = Vec::new();
+    let mut deferred = Deferred::default();
     let chosen = {
         let mut st = lock();
         if let Some(&existing) = st.fvf_decls.get(&fvf)
@@ -1309,10 +1313,26 @@ fn create_d3d9(ctx: &mut Context, kind: Kind) -> u32 {
     }
 }
 
-/// Run deferred guest `IUnknown::Release` callbacks collected from `private_data` during
-/// `free_locked`. Always called with `d3d9::STATE` unlocked (guest code cannot run under locks).
-fn drain_com_releases(ctx: &mut Context, deferred: Vec<u32>) {
-    for obj in deferred {
+/// Work deferred out of `free_locked` until `d3d9::STATE` (rank 33) is unlocked:
+/// - `freed_devices`: `Kind::Device` addresses needing `d3d8::on_device_freed` (which acquires
+///   `d3d8::HANDLES`, rank 31, and re-enters `d3d9::release`, rank 33) followed by `heap_free`
+///   so the device address cannot be reused before `d3d8` clears its handle table.
+/// - `com_releases`: guest `IUnknown::Release` callbacks collected from `private_data` (guest
+///   code cannot run under locks).
+#[derive(Default)]
+struct Deferred {
+    freed_devices: Vec<u32>,
+    com_releases: Vec<u32>,
+}
+
+/// Run deferred `d3d8::on_device_freed` cleanups and guest `IUnknown::Release` callbacks collected
+/// during `free_locked`. Always called with `d3d9::STATE` unlocked.
+fn drain_com_releases(ctx: &mut Context, deferred: Deferred) {
+    for dev in deferred.freed_devices {
+        crate::d3d8::on_device_freed(ctx, dev);
+        heap_free(ctx, dev);
+    }
+    for obj in deferred.com_releases {
         com_release(ctx, obj);
     }
 }
@@ -1363,7 +1383,7 @@ pub fn addref(this: u32) -> u32 {
 /// and releases `old`'s in the same locked section as the binding update (H54), matching Wine's
 /// single `wined3d_mutex_lock` (dlls/d3d9/device.c:2839-2852). Any guest `IUnknown::Release`
 /// callbacks from destroyed objects' private data are appended to `deferred` to run after unlock.
-fn rebind_locked(ctx: &mut Context, st: &mut State, old: u32, new: u32, deferred: &mut Vec<u32>) {
+fn rebind_locked(ctx: &mut Context, st: &mut State, old: u32, new: u32, deferred: &mut Deferred) {
     if old == new {
         return;
     }
@@ -1390,7 +1410,7 @@ pub(crate) fn bind_ref(this: u32) {
 
 /// The device lets go of a reference `bind_ref` took; the object goes once neither the
 /// program nor the device holds it.
-fn bind_unref_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mut Vec<u32>) {
+fn bind_unref_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mut Deferred) {
     let target = root_object(st, this);
     let Some(o) = st.objects.get_mut(&target) else {
         return;
@@ -1403,7 +1423,7 @@ fn bind_unref_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mu
 }
 
 pub(crate) fn bind_unref(ctx: &mut Context, this: u32) {
-    let mut deferred = Vec::new();
+    let mut deferred = Deferred::default();
     {
         let mut st = lock();
         bind_unref_locked(ctx, &mut st, this, &mut deferred);
@@ -1411,7 +1431,7 @@ pub(crate) fn bind_unref(ctx: &mut Context, this: u32) {
     drain_com_releases(ctx, deferred);
 }
 
-fn release_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mut Vec<u32>) -> u32 {
+fn release_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mut Deferred) -> u32 {
     let target = root_object(st, this);
     let Some(o) = st.objects.get_mut(&target) else {
         return 0;
@@ -1440,7 +1460,7 @@ fn release_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mut V
 }
 
 pub fn release(ctx: &mut Context, this: u32) -> u32 {
-    let mut deferred = Vec::new();
+    let mut deferred = Deferred::default();
     let refs = {
         let mut st = lock();
         release_locked(ctx, &mut st, this, &mut deferred)
@@ -1453,7 +1473,7 @@ pub fn release(ctx: &mut Context, this: u32) -> u32 {
 /// `IUnknown::Release` calls from `private_data` are appended to `deferred` so they run after
 /// `d3d9::STATE` is unlocked. Lock ranks strictly ascend: `d3d9::STATE` (33) -> `user32::STATE`
 /// (35) -> `gdi32::STATE` (36) -> `kernel32::STATE` (40) -> `HEAP_SHELL` (50).
-fn free_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mut Vec<u32>) {
+fn free_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mut Deferred) {
     // Wine: d3d9 resource cleanup (wined3d_private_store_cleanup): the private data goes, and
     // the references it held.
     let keys: Vec<_> = st
@@ -1464,7 +1484,7 @@ fn free_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mut Vec<
         .collect();
     for k in keys {
         if let Some((true, bytes)) = st.private_data.remove(&k) {
-            deferred.push(private_object(&bytes));
+            deferred.com_releases.push(private_object(&bytes));
         }
     }
     drop_surface_dcs_locked(st, this);
@@ -1494,7 +1514,9 @@ fn free_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mut Vec<
         if o.owner != 0 {
             release_locked(ctx, st, o.owner, deferred);
         }
-        crate::d3d8::on_device_freed(ctx, this);
+        // Defer `d3d8::on_device_freed` (rank 31 `d3d8::HANDLES` + re-entrant `d3d9::release`)
+        // and `heap_free(this)` until `d3d9::STATE` (rank 33) is unlocked.
+        deferred.freed_devices.push(this);
         crate::user32::set_device_window(this, None);
         if st.device == this {
             if holds_resources(st) {
@@ -1522,11 +1544,13 @@ fn free_locked(ctx: &mut Context, st: &mut State, this: u32, deferred: &mut Vec<
         }
         free_locked(ctx, st, child, deferred);
     }
-    heap_free(ctx, this);
+    if o.kind != Some(Kind::Device) {
+        heap_free(ctx, this);
+    }
 }
 
 pub(crate) fn free(ctx: &mut Context, this: u32) {
-    let mut deferred = Vec::new();
+    let mut deferred = Deferred::default();
     {
         let mut st = lock();
         free_locked(ctx, &mut st, this, &mut deferred);
@@ -2606,9 +2630,11 @@ fn lock_bits_inner_locked(
                 o.dirty = true;
                 o.dirty_rect = union_rect(if was { o.dirty_rect } else { Some([0; 4]) }, ext);
                 o.lock_write = true;
+                o.lock_data_write = true;
                 o.lock_dirty_rect = ext;
-            } else {
+            } else if o.locks == 1 {
                 o.lock_write = false;
+                o.lock_data_write = false;
                 o.lock_dirty_rect = None;
             }
         }
@@ -2621,6 +2647,9 @@ fn lock_bits_inner_locked(
         if !read_only {
             note_depth_upload_skipped(o.format);
             bump_data_gen(o);
+            o.lock_data_write = true;
+        } else if o.locks == 1 {
+            o.lock_data_write = false;
         }
         let no_dirty =
             read_only || (o.pool != D3DPOOL_DEFAULT && flags & D3DLOCK_NO_DIRTY_UPDATE != 0);
@@ -2637,7 +2666,7 @@ fn lock_bits_inner_locked(
             if o.parent != 0 && o.pool != D3DPOOL_DEFAULT {
                 propagate_mip_dirty = Some((o.parent, r));
             }
-        } else {
+        } else if o.locks == 1 {
             o.lock_write = false;
             o.lock_dirty_rect = None;
         }
@@ -2931,22 +2960,27 @@ fn unlock_rect_locked(st: &mut State, surface: u32) -> bool {
     if let Some(o) = st.objects.get_mut(&surface) {
         was = o.locks != 0;
         o.locks = o.locks.saturating_sub(1);
-        if was && o.locks == 0 && o.lock_write {
+        if was && o.locks == 0 {
+            let lock_write = std::mem::take(&mut o.lock_write);
+            let lock_data_write = std::mem::take(&mut o.lock_data_write);
             let rect = o.lock_dirty_rect.take();
-            o.lock_write = false;
-            let was_dirty = o.dirty;
-            o.dirty = true;
-            o.dirty_rect = union_rect(
-                if was_dirty {
-                    o.dirty_rect
-                } else {
-                    Some([0; 4])
-                },
-                rect,
-            );
-        } else if was && o.locks == 0 {
-            o.lock_write = false;
-            o.lock_dirty_rect = None;
+            if lock_data_write {
+                // H144: bump `data_gen` on unlock so SYSTEMMEM textures (including
+                // `D3DLOCK_NO_DIRTY_UPDATE`) upload writes made after an interleaved draw.
+                bump_data_gen(o);
+            }
+            if lock_write {
+                let was_dirty = o.dirty;
+                o.dirty = true;
+                o.dirty_rect = union_rect(
+                    if was_dirty {
+                        o.dirty_rect
+                    } else {
+                        Some([0; 4])
+                    },
+                    rect,
+                );
+            }
         }
     }
     // Wine: dlls/d3d9/surface.c d3d9_surface_UnlockRect: d3d9_texture_flag_auto_gen_mipmap
@@ -3187,8 +3221,13 @@ fn lock_box_locked(
     }
     let read_only = flags & D3DLOCK_READONLY != 0;
     if let Some(o) = st.objects.get_mut(&volume) {
+        o.locks = o.locks.saturating_add(1);
+        o.lock_gen = o.lock_gen.wrapping_add(1);
         if !read_only {
             bump_data_gen(o);
+            o.lock_data_write = true;
+        } else if o.locks == 1 {
+            o.lock_data_write = false;
         }
         let no_dirty =
             read_only || (o.pool != D3DPOOL_DEFAULT && flags & D3DLOCK_NO_DIRTY_UPDATE != 0);
@@ -3196,12 +3235,10 @@ fn lock_box_locked(
             mark_dirty(o);
             o.lock_write = true;
             o.lock_dirty_rect = None;
-        } else {
+        } else if o.locks == 1 {
             o.lock_write = false;
             o.lock_dirty_rect = None;
         }
-        o.locks = o.locks.saturating_add(1);
-        o.lock_gen = o.lock_gen.wrapping_add(1);
     }
     let (pitch, slice) = image_size(o.format, o.width, o.height);
     let mut bits = data;
@@ -3227,10 +3264,16 @@ fn unlock_box_locked(st: &mut State, volume: u32) -> u32 {
     match st.objects.get_mut(&volume) {
         Some(o) if o.locks != 0 => {
             o.locks = o.locks.saturating_sub(1);
-            if o.locks == 0 && o.lock_write {
-                o.lock_write = false;
+            if o.locks == 0 {
+                let lock_write = std::mem::take(&mut o.lock_write);
+                let lock_data_write = std::mem::take(&mut o.lock_data_write);
                 o.lock_dirty_rect = None;
-                mark_dirty(o);
+                if lock_write {
+                    mark_dirty(o);
+                } else if lock_data_write {
+                    // H144: bump `data_gen` for `D3DLOCK_NO_DIRTY_UPDATE` without re-marking dirty.
+                    bump_data_gen(o);
+                }
             }
             S_OK
         }
@@ -5490,7 +5533,7 @@ pub mod IDirect3DDevice9 {
             }
             backend::forget(surface);
         }
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         for data in old.into_iter().filter(|&d| d != 0) {
             heap_free(ctx, data);
         }
@@ -6636,7 +6679,7 @@ pub mod IDirect3DDevice9 {
         if RenderTargetIndex >= 4 || (RenderTargetIndex == 0 && pRenderTarget == 0) {
             return D3DERR_INVALIDCALL;
         }
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         {
             let mut st = lock();
             if pRenderTarget != 0 {
@@ -6708,7 +6751,7 @@ pub mod IDirect3DDevice9 {
                 pNewZStencil
             );
         }
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         {
             let mut st = lock();
             if pNewZStencil != 0 {
@@ -7123,7 +7166,7 @@ pub mod IDirect3DDevice9 {
         if !matches!(Type, D3DSBT_ALL | D3DSBT_PIXELSTATE | D3DSBT_VERTEXSTATE) {
             return D3DERR_INVALIDCALL;
         }
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         let b = {
             let mut st = lock();
             if st.recording.is_some() {
@@ -7246,7 +7289,7 @@ pub mod IDirect3DDevice9 {
             log::warn!("d3d9: SetTexture: stage {Stage} ignored");
             return S_OK;
         };
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         {
             let mut st = lock();
             let old = match st.recording.as_mut() {
@@ -7825,7 +7868,7 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         if missing_vdecl(&st) {
-            let mut deferred = Vec::new();
+            let mut deferred = Deferred::default();
             let old = clear_stream0_vb(&mut st);
             rebind_locked(ctx, &mut st, old, 0, &mut deferred);
             drop(st);
@@ -7847,7 +7890,7 @@ pub mod IDirect3DDevice9 {
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
         // As in Direct3D, the UP call unbinds stream 0's vertex buffer while preserving stride.
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         let old = clear_stream0_vb(&mut st);
         rebind_locked(ctx, &mut st, old, 0, &mut deferred);
         drop(st);
@@ -7877,7 +7920,7 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         if missing_vdecl(&st) {
-            let mut deferred = Vec::new();
+            let mut deferred = Deferred::default();
             let old = [clear_stream0_vb(&mut st), std::mem::take(&mut st.indices)];
             for o in old {
                 rebind_locked(ctx, &mut st, o, 0, &mut deferred);
@@ -7900,7 +7943,7 @@ pub mod IDirect3DDevice9 {
         flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         let old = [clear_stream0_vb(&mut st), std::mem::take(&mut st.indices)];
         for o in old {
             rebind_locked(ctx, &mut st, o, 0, &mut deferred);
@@ -7997,7 +8040,7 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport(nolock)]
     pub fn SetVertexDeclaration(ctx: &mut Context, _this: u32, pDecl: u32) -> u32 {
         note("IDirect3DDevice9::SetVertexDeclaration");
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         {
             let mut st = lock();
             let old = match st.recording.as_mut() {
@@ -8120,7 +8163,7 @@ pub mod IDirect3DDevice9 {
                 pShader
             );
         }
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         {
             let mut st = lock();
             let old = match st.recording.as_mut() {
@@ -8349,7 +8392,7 @@ pub mod IDirect3DDevice9 {
         if StreamNumber as usize >= super::stateblock::STREAMS {
             return D3DERR_INVALIDCALL;
         }
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         {
             let mut st = lock();
             // Wine: dlls/d3d9/device.c d3d9_device_SetStreamSource: unbinding (a NULL buffer) keeps
@@ -8478,7 +8521,7 @@ pub mod IDirect3DDevice9 {
                 pIndexData
             );
         }
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         {
             let mut st = lock();
             let old = match st.recording.as_mut() {
@@ -8559,7 +8602,7 @@ pub mod IDirect3DDevice9 {
                 pShader
             );
         }
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         {
             let mut st = lock();
             let old = match st.recording.as_mut() {
@@ -10830,7 +10873,7 @@ pub mod IDirect3DStateBlock9 {
         }
         // Wine: d3d9/stateblock.c d3d9_stateblock_Capture: D3DERR_INVALIDCALL while the device
         // records.
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         {
             let mut st = lock();
             if st.recording.is_some() {
@@ -10858,7 +10901,7 @@ pub mod IDirect3DStateBlock9 {
             log::info!("trace IDirect3DStateBlock9::Apply {this:#x}");
         }
         // Wine: d3d9_stateblock_Apply: D3DERR_INVALIDCALL while the device records.
-        let mut deferred = Vec::new();
+        let mut deferred = Deferred::default();
         let changed = {
             let mut st = lock();
             if st.recording.is_some() {

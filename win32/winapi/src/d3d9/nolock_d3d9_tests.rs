@@ -1082,6 +1082,14 @@ fn h63_draw_between_lock_and_unlock_preserves_dirty() {
             );
             let tex = ctx.memory.read::<u32>(pptex);
             let surf = super::level(tex, 0, 0).unwrap();
+            // Simulate the initial upload of the newly created MANAGED texture (which starts
+            // whole-surface dirty) so LockRect below starts from a clean state.
+            {
+                let mut st = super::lock();
+                let o = st.objects.get_mut(&surf).unwrap();
+                o.dirty = false;
+                o.dirty_rect = Some([0; 4]);
+            }
             let rect = 0x36010u32;
             ctx.memory.write::<[i32; 4]>(rect, [2, 2, 6, 6]);
             let locked = 0x36020u32;
@@ -1334,6 +1342,181 @@ fn h65_concurrent_double_lock_rect_and_get_dc_refusal() {
                 }
                 assert_eq!(super::lock().objects.get(&surf).unwrap().locks, 0);
                 assert!(super::lock().surface_dcs.is_empty());
+            }
+        },
+    );
+}
+
+#[test]
+fn h144_unlock_bumps_data_gen_for_sysmem_and_no_dirty_update() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h144_unlock_bumps_data_gen_for_sysmem_and_no_dirty_update"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let mut ctx = context();
+            ctx.memory = mem.unsafe_clone();
+            ctx.thread_id = 1;
+            ctx.cpu.regs.fs_base = 0x1000;
+            let (_d3d, dev) = create_test_device(&mut ctx, 0x20000);
+
+            // 1. D3DPOOL_SYSTEMMEM 2D texture: writable LockRect -> interleaved draw records
+            //    data_gen -> CPU writes -> UnlockRect must bump data_gen so the next draw uploads.
+            let pptex = 0x38000u32;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DDevice9::CreateTexture_stdcall,
+                    &[dev, 8, 8, 1, 0, 21, super::D3DPOOL_SYSTEMMEM, pptex, 0]
+                ),
+                0
+            );
+            let tex = ctx.memory.read::<u32>(pptex);
+            let surf = super::level(tex, 0, 0).unwrap();
+            let locked = 0x38010u32;
+            let mut uploaded = Vec::new();
+
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DTexture9::LockRect_stdcall,
+                    &[tex, 0, locked, 0, 0]
+                ),
+                0
+            );
+            let gen_at_lock = super::lock().objects.get(&surf).unwrap().data_gen;
+            // Interleaved draw uploads the locked level and caches `gen_at_lock`.
+            assert!(super::sysmem_needs_upload(&mut uploaded, 0, gen_at_lock));
+            assert!(!super::sysmem_needs_upload(&mut uploaded, 0, gen_at_lock));
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DTexture9::UnlockRect_stdcall,
+                    &[tex, 0]
+                ),
+                0
+            );
+            let gen_after_unlock = super::lock().objects.get(&surf).unwrap().data_gen;
+            assert_ne!(
+                gen_after_unlock, gen_at_lock,
+                "UnlockRect after writable lock must bump data_gen for SYSTEMMEM"
+            );
+            assert!(super::sysmem_needs_upload(
+                &mut uploaded,
+                0,
+                gen_after_unlock
+            ));
+
+            // 2. D3DLOCK_NO_DIRTY_UPDATE on SYSTEMMEM: LockRect + UnlockRect must bump data_gen
+            //    without re-marking `dirty`.
+            super::lock().objects.get_mut(&surf).unwrap().dirty = false;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DTexture9::LockRect_stdcall,
+                    &[tex, 0, locked, 0, 0x8000 /* D3DLOCK_NO_DIRTY_UPDATE */]
+                ),
+                0
+            );
+            let gen_ndu_lock = super::lock().objects.get(&surf).unwrap().data_gen;
+            assert!(super::sysmem_needs_upload(&mut uploaded, 0, gen_ndu_lock));
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DTexture9::UnlockRect_stdcall,
+                    &[tex, 0]
+                ),
+                0
+            );
+            {
+                let st = super::lock();
+                let o = st.objects.get(&surf).unwrap();
+                assert!(
+                    !o.dirty,
+                    "UnlockRect after D3DLOCK_NO_DIRTY_UPDATE must not mark dirty"
+                );
+                assert_ne!(o.data_gen, gen_ndu_lock);
+                assert!(super::sysmem_needs_upload(&mut uploaded, 0, o.data_gen));
+            }
+
+            // 3. D3DLOCK_READONLY must NOT bump data_gen or mark dirty on UnlockRect.
+            let gen_before_ro = super::lock().objects.get(&surf).unwrap().data_gen;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DTexture9::LockRect_stdcall,
+                    &[tex, 0, locked, 0, 0x10 /* D3DLOCK_READONLY */]
+                ),
+                0
+            );
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DTexture9::UnlockRect_stdcall,
+                    &[tex, 0]
+                ),
+                0
+            );
+            {
+                let st = super::lock();
+                let o = st.objects.get(&surf).unwrap();
+                assert!(!o.dirty);
+                assert_eq!(o.data_gen, gen_before_ro);
+            }
+
+            // 4. D3DPOOL_SYSTEMMEM VolumeTexture: UnlockBox bumps data_gen for both normal
+            //    and D3DLOCK_NO_DIRTY_UPDATE writable locks.
+            let ppvtex = 0x38030u32;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DDevice9::CreateVolumeTexture_stdcall,
+                    &[dev, 4, 4, 4, 1, 0, 21, super::D3DPOOL_SYSTEMMEM, ppvtex, 0]
+                ),
+                0
+            );
+            let vtex = ctx.memory.read::<u32>(ppvtex);
+            let vol = super::level(vtex, 0, 0).unwrap();
+            let lbox = 0x38040u32;
+            super::lock().objects.get_mut(&vol).unwrap().dirty = false;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DVolumeTexture9::LockBox_stdcall,
+                    &[vtex, 0, lbox, 0, 0x8000 /* D3DLOCK_NO_DIRTY_UPDATE */]
+                ),
+                0
+            );
+            let vol_gen_lock = super::lock().objects.get(&vol).unwrap().data_gen;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DVolumeTexture9::UnlockBox_stdcall,
+                    &[vtex, 0]
+                ),
+                0
+            );
+            {
+                let st = super::lock();
+                let o = st.objects.get(&vol).unwrap();
+                assert!(!o.dirty);
+                assert_ne!(o.data_gen, vol_gen_lock);
             }
         },
     );
