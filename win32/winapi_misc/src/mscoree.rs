@@ -4,12 +4,32 @@
 
 use runtime::Context;
 
+const E_POINTER: u32 = 0x8000_4003;
+const CLASS_E_CLASSNOTAVAILABLE: u32 = 0x8004_0111;
+
 /// CorExitProcess: with no runtime loaded, the process ends with `exitCode`.
 // Wine: dlls/mscoree/mscoree_main.c CorExitProcess -> corruntimehost.c CLRMetaHost_ExitProcess
 // (shuts down each loaded runtime, none here, then ExitProcess(exit_code))
 #[win32_derive::dllexport]
 pub fn CorExitProcess(ctx: &mut Context, exitCode: i32) {
     crate::kernel32::ExitProcess(ctx, exitCode as u32);
+}
+
+/// DllGetClassObject: no CLR COM class objects are available here.
+// provenance: wine-informed dlls/mscoree/mscoree_main.c DllGetClassObject
+// Wine: dlls/mscoree/mscoree_main.c DllGetClassObject (CLASS_E_CLASSNOTAVAILABLE for unknown CLSID)
+#[win32_derive::dllexport]
+pub fn DllGetClassObject(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> u32 {
+    let _ = (rclsid, riid);
+    if ppv == 0 {
+        return E_POINTER;
+    }
+    let _ = crate::guest::write_user(&mut ctx.memory, ppv, &0u32.to_le_bytes());
+    crate::faked::faked!(
+        "mscoree",
+        "DllGetClassObject: CLASS_E_CLASSNOTAVAILABLE (no CLR runtime loaded)"
+    );
+    CLASS_E_CLASSNOTAVAILABLE
 }
 
 #[cfg(test)]
@@ -43,5 +63,17 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn dll_get_class_object_unavailable() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(DllGetClassObject(&mut ctx, 0x2000, 0x2100, 0), E_POINTER);
+        ctx.memory.write::<u32>(0x2200, 0x1234_5678);
+        assert_eq!(
+            DllGetClassObject(&mut ctx, 0x2000, 0x2100, 0x2200),
+            CLASS_E_CLASSNOTAVAILABLE
+        );
+        assert_eq!(ctx.memory.read::<u32>(0x2200), 0);
     }
 }
