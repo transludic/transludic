@@ -326,11 +326,18 @@ fn step(
             let f = isa::read_real_seg(ctx, ss, sp.wrapping_add((size * 2) as u16), size);
             ctx.cpu.regs.set_sp(sp.wrapping_add((size * 3) as u16));
             ctx.cpu.regs.cs = cs;
-            ctx.cpu.flags = if size == 4 {
-                Flags::from_bits_retain(f)
+            let old = ctx.cpu.flags.bits();
+            let real_priv = Flags::IF_BIT | Flags::IOPL_MASK;
+            let next = if size == 4 {
+                (old & (Flags::POPFD_KEEP & !real_priv))
+                    | (f & (Flags::POPFD_USER | real_priv))
+                    | Flags::FIXED_1
             } else {
-                Flags::from_bits_retain(ctx.cpu.flags.bits() & !0xffff | f)
+                (old & (Flags::POPF_KEEP & !real_priv))
+                    | (f & (Flags::POPF_USER | real_priv))
+                    | Flags::FIXED_1
             };
+            ctx.cpu.flags = Flags::from_bits_retain(next);
             Some(ip)
         }
         Int | Int3 | Into => {

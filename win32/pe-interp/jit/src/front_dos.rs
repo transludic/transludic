@@ -583,9 +583,22 @@ impl Fe<'_> {
         };
         let sp = self.binc(Bin::Add, esp, pops);
         self.set_reg32(Register::ESP, sp);
-        if let Some(f) = f {
+        if let Some(v) = f {
             let ip = self.c(i.ip32());
-            self.ask_dos(SET_IF, f, ip);
+            self.ask_dos(SET_IF, v, ip);
+            let old = self.old_flags();
+            let kept = self.binc(
+                Bin::And,
+                old,
+                runtime::Flags::POPFD_KEEP & !runtime::Flags::IF_BIT,
+            );
+            let v = self.binc(
+                Bin::And,
+                v,
+                runtime::Flags::POPFD_USER | runtime::Flags::IF_BIT,
+            );
+            let f = self.bin(Bin::Or, kept, v);
+            let f = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
             self.flags = Some(f);
             self.pending = None;
             self.applied = false;

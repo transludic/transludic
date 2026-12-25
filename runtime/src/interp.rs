@@ -1541,6 +1541,8 @@ mod tests_hook_heads;
 #[cfg(test)]
 mod tests_ircount;
 #[cfg(test)]
+mod tests_iretd_flags;
+#[cfg(test)]
 mod tests_locked;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests_maskmov;

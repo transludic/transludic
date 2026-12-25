@@ -63,6 +63,8 @@ mod tests_diffwin;
 #[cfg(test)]
 mod tests_dirflag;
 #[cfg(test)]
+mod tests_dos_iretd_flags;
+#[cfg(test)]
 mod tests_epoch_unread;
 #[cfg(test)]
 mod tests_exec;
