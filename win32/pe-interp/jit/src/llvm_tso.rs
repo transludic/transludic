@@ -26,14 +26,22 @@ use super::*;
 /// Per-function TSO lowering mode.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(super) enum TsoMode {
-    /// Hardware TSO (x86-64) or serial clone `@tr_X_st`: emit plain loads/stores.
+    /// Hardware TSO (x86-64) or leaf/self-recursive serial clone `@tr_X_st`: emit plain
+    /// loads/stores with no `@tcir_parallel` checks.
     #[default]
     Off,
+    /// Serial clone `@tr_X_st` of a function that may call out to code capable of calling
+    /// `CreateThread`: every guest memory access is plain `load`/`store` (zero ST overhead),
+    /// and after each non-leaf call or attention poll it checks `@tcir_parallel`; if `0 -> 1`
+    /// happened during the call it immediately OSRs into `@tm_X` (TSO-ordered) before executing
+    /// any further guest memory access.
+    SerialOsr,
     /// Parallel clone `@tr_X_tso` (caller already checked `@tcir_parallel != 0`): emit ordered
     /// accesses directly for all non-exempt escaped ops with zero `@tcir_parallel` checks inside.
     Always,
     /// Dynamic `@tcir_parallel` guard via `%tso_flag` (initialized at entry and reloaded after
-    /// every call/side-effect that could spawn a guest thread).
+    /// every call/side-effect that could spawn a guest thread). Used for middle entries `@tm_X`
+    /// and functions ineligible for ST/TSO splitting.
     Dynamic,
 }
 
@@ -65,6 +73,48 @@ pub(super) fn can_spawn_thread(r: &Region) -> bool {
         }
     }
     false
+}
+
+/// Whether a calling region `r` can safely split into `@tr_X_st` (`TsoMode::SerialOsr`) and
+/// `@tr_X_tso` (`TsoMode::Always`), transitioning via `enter_mid` into `@tm_X` if `@tcir_parallel`
+/// flips `0 -> 1` during a call or attention poll.
+pub(super) fn can_split_serial_osr(r: &Region, links: &Links<'_>) -> bool {
+    if !links.tso
+        || r.dos
+        || r.split
+        || vec_mask(r) != 0
+        || !has_guest_mem(r)
+        || r.blocks.len() > 256
+    {
+        return false;
+    }
+    for (bi, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::DivError { .. } | Op::Fallback { .. } | Op::Ext { .. } | Op::Dos { .. } => {
+                    return false;
+                }
+                Op::Call(c) => {
+                    if let Some(to) = c.cont {
+                        let pc = r.blocks[to as usize].pc;
+                        if !r.entries.iter().any(|&(e, _)| e == pc) {
+                            return false;
+                        }
+                    }
+                }
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    if (e.to as usize) <= bi {
+                        let pc = r.blocks[e.to as usize].pc;
+                        if !r.entries.iter().any(|&(ent, _)| ent == pc) {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 /// Whether `r` contains any guest memory read or write operation that might need TSO ordering.
@@ -297,7 +347,7 @@ impl Lx<'_> {
     /// `size`) is thread-private or immutable and therefore stays a plain `load`/`store` even
     /// under `@tcir_parallel == 1`.
     pub(super) fn tso_exempt(&self, op_idx: usize, addr: V, size: u8, ro_tag: &str) -> bool {
-        self.tso_mode == TsoMode::Off
+        matches!(self.tso_mode, TsoMode::Off | TsoMode::SerialOsr)
             || !ro_tag.is_empty()
             || self.frame.is_hidden(op_idx)
             || is_private_teb_access(&self.r.blocks[self.bi].ops, addr, size)
@@ -341,7 +391,7 @@ impl Lx<'_> {
             return;
         }
         match self.tso_mode {
-            TsoMode::Off => unreachable!(),
+            TsoMode::Off | TsoMode::SerialOsr => unreachable!(),
             TsoMode::Always => {
                 self.emit_ordered_load(addr, p, ty, size, vol, tag, dst);
             }
@@ -354,7 +404,7 @@ impl Lx<'_> {
                 let mt_v = format!("{dst}_mt");
                 let _ = writeln!(
                     self.body,
-                    "  {flag} = load i1, ptr %tso_flag, align 1\n  br i1 {flag}, label %{mt_blk}, label %{st_blk}"
+                    "  {flag} = load i1, ptr %tso_flag, align 1\n  {flag}_st = xor i1 {flag}, true\n  br i1 {flag}_st, label %{st_blk}, label %{mt_blk}, !prof !5"
                 );
                 self.label(st_blk.clone());
                 let _ = writeln!(
@@ -467,7 +517,7 @@ impl Lx<'_> {
             return;
         }
         match self.tso_mode {
-            TsoMode::Off => unreachable!(),
+            TsoMode::Off | TsoMode::SerialOsr => unreachable!(),
             TsoMode::Always => {
                 self.emit_ordered_store(addr, p, ty, val, size, vol, tag);
             }
@@ -478,7 +528,7 @@ impl Lx<'_> {
                 let flag = format!("%{}", self.fresh("tsos_f"));
                 let _ = writeln!(
                     self.body,
-                    "  {flag} = load i1, ptr %tso_flag, align 1\n  br i1 {flag}, label %{mt_blk}, label %{st_blk}"
+                    "  {flag} = load i1, ptr %tso_flag, align 1\n  {flag}_st = xor i1 {flag}, true\n  br i1 {flag}_st, label %{st_blk}, label %{mt_blk}, !prof !5"
                 );
                 self.label(st_blk);
                 let _ = writeln!(

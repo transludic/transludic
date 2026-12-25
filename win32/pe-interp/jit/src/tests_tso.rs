@@ -401,8 +401,9 @@ fn layer1_split_self_recursion_and_call_reload() {
         "TSO self-call stays in _tso:\n{tso}"
     );
 
-    // 2) Function calling another function (which could reach CreateThread): uses TsoMode::Dynamic
-    //    and reloads @tcir_parallel into %tso_flag after the call!
+    // 2) Function calling an external/non-leaf function (which could reach CreateThread): splits
+    //    into @tr_1000_st (SerialOsr: plain loads/stores + post-call @tcir_parallel OSR into
+    //    @tm_1000) and @tr_1000_tso (Always: unconditional ordered ops with zero @tcir_parallel).
     let cb0 = assemble(PC, |a| {
         a.mov(eax, dword_ptr(0x4000))?;
         a.call(u64::from(PC2))?;
@@ -414,27 +415,32 @@ fn layer1_split_self_recursion_and_call_reload() {
         a.ret()?;
         Ok(())
     });
-    let c_callee = assemble(PC2, |a| {
-        a.inc(eax)?;
-        a.ret()?;
-        Ok(())
-    });
-    let regions = [
-        lower_blocks(PC, &[(PC, &cb0), (cb1_pc, &cb1)]),
-        lower_region(PC2, &c_callee),
-    ];
+    // PC2 is outside `regions` (external / import-like target, not a return-only leaf).
+    let regions = [lower_blocks(PC, &[(PC, &cb0), (cb1_pc, &cb1)])];
     let lls = emit_arm64_tso(&regions, |_| {});
-    let caller = func_slice(&lls[0], "tr_1000");
+    let caller_disp = func_slice(&lls[0], "tr_1000");
+    let caller_st = func_slice(&lls[0], "tr_1000_st");
+    let caller_tso = func_slice(&lls[0], "tr_1000_tso");
+    let caller_mid = func_slice(&lls[0], "tm_1000");
     assert!(
-        !lls[0].contains("@tr_1000_tso"),
-        "calling fn must use dynamic mode:\n{}",
-        lls[0]
+        caller_disp.contains("@tr_1000_st(") && caller_disp.contains("@tr_1000_tso("),
+        "calling fn dispatches to _st / _tso:\n{caller_disp}"
     );
-    assert!(caller.contains("%tso_flag = alloca i1"), "{caller}");
-    let reloads = caller.matches("load atomic i8, ptr @tcir_parallel").count();
     assert!(
-        reloads >= 2,
-        "expected entry load + post-call reload of @tcir_parallel (got {reloads}):\n{caller}"
+        !caller_st.contains("load atomic i32") && !caller_st.contains("store atomic i32"),
+        "_st body must keep plain loads/stores:\n{caller_st}"
+    );
+    assert!(
+        caller_st.contains("load atomic i8, ptr @tcir_parallel") && caller_st.contains("@tm_1000("),
+        "_st body must check @tcir_parallel after non-leaf call and OSR to @tm_1000:\n{caller_st}"
+    );
+    assert!(
+        !caller_tso.contains("@tcir_parallel") && caller_tso.contains("store atomic i32"),
+        "_tso body must emit unconditional ordered store without @tcir_parallel:\n{caller_tso}"
+    );
+    assert!(
+        caller_mid.contains("store atomic i32"),
+        "@tm_1000 OSR target must emit TSO-ordered store:\n{caller_mid}"
     );
 }
 

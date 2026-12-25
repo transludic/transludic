@@ -60,6 +60,7 @@ fn only_valid_predictions_are_called_by_their_bodies() {
                 .filter(|&pc| pc != site)
                 .collect();
             called.sort();
+            called.dedup();
             if site == 0x4800 {
                 // The direct call is made as if the profile said nothing.
                 assert!(!called.contains(&0x3000), "{site:x} {arch}: {called:x?}");
@@ -71,7 +72,8 @@ fn only_valid_predictions_are_called_by_their_bodies() {
             }
             assert_eq!(called, want, "{site:x} {arch}: {text}");
             // Any other target goes through the runtime (shared `@tr_via` on x86-64/ARM64,
-            // `@tcir_call` on wasm32), once.
+            // `@tcir_call` on wasm32), once per body variant (1 unsplit, or 3 when ARM64 TSO
+            // emits `_st` + `_tso` + `_mid` OSR clones).
             let runtime_sym = if arch == "x86_64" || arch == "aarch64" {
                 "@tr_via("
             } else {
@@ -79,7 +81,12 @@ fn only_valid_predictions_are_called_by_their_bodies() {
             };
             let other = text.lines().filter(|l| l.contains("= call"));
             let other = other.filter(|l| l.contains(runtime_sym)).count();
-            assert_eq!(other, 1, "{site:x} {arch}: {text}");
+            let variants = if text.contains(&format!("@tr_{site:x}_tso(")) {
+                2 + usize::from(text.contains(&format!("@tm_{site:x}(")))
+            } else {
+                1
+            };
+            assert_eq!(other, variants, "{site:x} {arch}: {text}");
         }
     }
     std::fs::remove_dir_all(&d).unwrap();

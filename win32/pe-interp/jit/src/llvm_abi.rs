@@ -527,7 +527,7 @@ impl Lx<'_> {
         let p = self.guest_ptr(addr, me, false);
         self.cache_write = prev_cache;
         let ty = if size == 4 { "i32" } else { "i8" };
-        if self.tso_mode != tso::TsoMode::Off {
+        if matches!(self.tso_mode, tso::TsoMode::Always | tso::TsoMode::Dynamic) {
             self.emit_ordered_load(addr, &p, ty, size, "volatile ", "", &format!("{me}read"));
         } else {
             let _ = writeln!(

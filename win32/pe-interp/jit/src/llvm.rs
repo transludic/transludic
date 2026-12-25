@@ -7072,7 +7072,11 @@ fn emit_with<'a>(
                 _ if links.tso_suffix.is_some() => (
                     format!("{}_{}", body::symbol(r.pc), links.tso_suffix.unwrap()),
                     "internal ",
-                    "",
+                    if links.tso_suffix == Some("tso") {
+                        " noinline"
+                    } else {
+                        ""
+                    },
                 ),
                 _ => (body::symbol(r.pc), "dso_local ", ""),
             };
