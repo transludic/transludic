@@ -388,6 +388,8 @@ mod tests_char_buff;
 #[cfg(test)]
 mod tests_clipboard_extra;
 #[cfg(test)]
+mod tests_copy_image;
+#[cfg(test)]
 mod tests_dialog_extra;
 #[cfg(test)]
 mod tests_dlgdir;

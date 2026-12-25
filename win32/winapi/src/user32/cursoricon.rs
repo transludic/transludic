@@ -486,6 +486,122 @@ pub(crate) fn get_window_icon(ctx: &mut Context, hwnd: u32, icon_type: u32) -> u
     }
 }
 
+/// Wine: dlls/user32/cursoricon.c CopyImage.
+#[win32_derive::dllexport]
+pub fn CopyImage(
+    ctx: &mut Context,
+    hImage: u32,
+    uType: u32,
+    cxDesired: i32,
+    cyDesired: i32,
+    fuFlags: u32,
+) -> u32 {
+    const IMAGE_BITMAP: u32 = 0;
+    const IMAGE_ICON: u32 = 1;
+    const IMAGE_CURSOR: u32 = 2;
+    const LR_MONOCHROME: u32 = 0x0001;
+    const LR_COPYRETURNORG: u32 = 0x0004;
+    const LR_COPYDELETEORG: u32 = 0x0008;
+    const LR_DEFAULTSIZE: u32 = 0x0040;
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    match uType {
+        IMAGE_BITMAP => {
+            let Some((sw, sh, bpp)) = bitmap_size(hImage) else {
+                crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            };
+            let w = if cxDesired > 0 { cxDesired } else { sw as i32 };
+            let h = if cyDesired > 0 { cyDesired } else { sh as i32 };
+            if w <= 0 || h <= 0 {
+                return 0;
+            }
+            if fuFlags & LR_COPYRETURNORG != 0 && w == sw as i32 && h == sh as i32 {
+                return hImage;
+            }
+            let src_dc = CreateCompatibleDC(ctx, HDC::null());
+            let dst_dc = CreateCompatibleDC(ctx, HDC::null());
+            if src_dc.is_null() || dst_dc.is_null() {
+                if !src_dc.is_null() {
+                    DeleteDC(ctx, src_dc);
+                }
+                if !dst_dc.is_null() {
+                    DeleteDC(ctx, dst_dc);
+                }
+                return 0;
+            }
+            let old_src = SelectObject(ctx, src_dc, HANDLE::from_raw(hImage));
+            let dst = if fuFlags & LR_MONOCHROME != 0 || bpp == 1 {
+                CreateBitmap(ctx, w, h, 1, 1, 0)
+            } else {
+                CreateCompatibleBitmap(ctx, src_dc, w, h)
+            };
+            if !dst.is_null() {
+                let old_dst = SelectObject(ctx, dst_dc, dst);
+                if w == sw as i32 && h == sh as i32 {
+                    BitBlt(ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
+                } else {
+                    StretchBlt(
+                        ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, sw as i32, sh as i32, SRCCOPY,
+                    );
+                }
+                SelectObject(ctx, dst_dc, old_dst);
+            }
+            SelectObject(ctx, src_dc, old_src);
+            DeleteDC(ctx, src_dc);
+            DeleteDC(ctx, dst_dc);
+            if !dst.is_null() && fuFlags & LR_COPYDELETEORG != 0 {
+                DeleteObject(ctx, HANDLE::from_raw(hImage));
+            }
+            dst.to_raw()
+        }
+        IMAGE_ICON | IMAGE_CURSOR => {
+            let Some((orig_w, orig_h)) = icon_size(hImage) else {
+                crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
+                return 0;
+            };
+            let (def_w, def_h) = if uType == IMAGE_CURSOR {
+                (
+                    super::GetSystemMetrics(ctx, 13).max(1), // SM_CXCURSOR
+                    super::GetSystemMetrics(ctx, 14).max(1), // SM_CYCURSOR
+                )
+            } else {
+                (
+                    super::GetSystemMetrics(ctx, 11).max(1), // SM_CXICON
+                    super::GetSystemMetrics(ctx, 12).max(1), // SM_CYICON
+                )
+            };
+            let w = if cxDesired > 0 {
+                cxDesired
+            } else if fuFlags & LR_DEFAULTSIZE != 0 {
+                def_w
+            } else {
+                orig_w
+            };
+            let h = if cyDesired > 0 {
+                cyDesired
+            } else if fuFlags & LR_DEFAULTSIZE != 0 {
+                def_h
+            } else {
+                orig_h
+            };
+            if fuFlags & LR_COPYRETURNORG != 0 && w == orig_w && h == orig_h {
+                return hImage;
+            }
+            let out = copy_icon_sized(ctx, hImage, Some((w, h)));
+            if out != 0 && fuFlags & LR_COPYDELETEORG != 0 {
+                super::DestroyIcon(ctx, hImage);
+            }
+            out
+        }
+        _ => {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+}
+
 /// Wine: dlls/win32u/window.c NtUserInternalGetWindowIcon.
 pub(crate) fn internal_get_window_icon(ctx: &mut Context, hwnd: u32, icon_type: u32) -> u32 {
     let slots = win_icons().get(&hwnd).copied().unwrap_or([0; 3]);
