@@ -733,6 +733,8 @@ mod tests {
             HITS.lock().unwrap().push(format!("{kind} {area} {what}"));
         }
         set_faked(record);
+        MXCSR_IGNORED.store(0, std::sync::atomic::Ordering::Relaxed);
+        HITS.lock().unwrap().clear();
         ldmxcsr(0x1f80);
         ldmxcsr(0x1fbf); // exception flags only
         assert!(HITS.lock().unwrap().is_empty());
@@ -1079,10 +1081,8 @@ impl crate::Context {
     }
 
     /// fxsave: the 512-byte image of the x87, MMX and SSE state. Bytes 0..288 (0..416 in 64-bit
-    /// code, with XMM8-15); the processor leaves the rest alone, and so do we. MXCSR isn't
-    /// modelled: it reads 0x1f80 (round to nearest, all exceptions masked), as stmxcsr does,
-    /// and MXCSR_MASK is 0xffbf, a CPU without denormals-are-zero (which isn't modelled either),
-    /// so a program testing for DAZ doesn't rely on it.
+    /// code, with XMM8-15); the processor leaves the rest alone, and so do we. Stores
+    /// `self.cpu.mxcsr` at offset 24, and `MXCSR_MASK` 0xffbf at offset 28 (no DAZ).
     pub fn fxsave(&mut self, addr: u32) {
         let fpu = &self.cpu.fpu;
         let mut b = [0u8; 416];
@@ -1090,7 +1090,7 @@ impl crate::Context {
         b[2..4].copy_from_slice(&fpu.status().to_le_bytes());
         b[4] = fpu.abridged_tags();
         // FOP, FIP, FCS, FDP, FDS: 0.
-        b[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        b[24..28].copy_from_slice(&self.cpu.mxcsr.to_le_bytes());
         b[28..32].copy_from_slice(&0xffbfu32.to_le_bytes());
         for k in 0..8 {
             b[32 + 16 * k..][..10].copy_from_slice(&fpu.image_reg(&self.cpu.mmx, k));
@@ -1103,8 +1103,8 @@ impl crate::Context {
         self.write_bytes(addr, &b[..160 + 16 * n]);
     }
 
-    /// fxrstor: load what fxsave stored (MXCSR aside: see fxsave; a value other than 0x1f80 is
-    /// reported, `ldmxcsr`).
+    /// fxrstor: load what fxsave stored, restoring `cpu.mxcsr` (masking reserved upper bits) and
+    /// reporting unmodelled fields via `ldmxcsr`.
     pub fn fxrstor(&mut self, addr: u32) {
         let b: [u8; 416] = self.read_bytes(addr);
         let regs: [[u8; 10]; 8] =
@@ -1116,7 +1116,9 @@ impl crate::Context {
         let top = (status >> 11 & 7) as usize;
         cpu.fpu
             .load_stack(top, |j| tags >> j & 1 != 0, Some((&regs, &mut cpu.mmx)));
-        ldmxcsr(u32::from_le_bytes([b[24], b[25], b[26], b[27]]));
+        let mxcsr = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+        cpu.mxcsr = mxcsr & 0xffff;
+        ldmxcsr(mxcsr);
         let n = self.fx_xmm_count();
         #[cfg(feature = "x64")]
         for i in 0..n {
@@ -1490,6 +1492,13 @@ mod image_tests {
         ctx.fxrstor(0x100);
         assert_eq!((ctx.cpu.fpu.control, ctx.cpu.fpu.st_top), (0x037f, 5));
         assert_eq!([0, 1, 2].map(|k| ctx.cpu.fpu.get(k)), [0.0, -2.25, 1.5]);
+        // E7.3: fxsave/fxrstor round-trip guest MXCSR state.
+        ctx.cpu.mxcsr = 0x7f80;
+        ctx.fxsave(0x300);
+        assert_eq!(ctx.memory.read::<u32>(0x300 + 24), 0x7f80);
+        ctx.cpu.mxcsr = 0x1f80;
+        ctx.fxrstor(0x300);
+        assert_eq!(ctx.cpu.mxcsr, 0x7f80);
     }
 
     #[cfg(feature = "x64")]

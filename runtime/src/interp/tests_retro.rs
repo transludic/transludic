@@ -215,3 +215,106 @@ fn x87_ring_and_tag_semantics() {
     assert_eq!(c.cpu.fpu.cc & 0x0200, 0x0200); // C1=1
     assert_eq!(c.cpu.fpu.get(0).to_bits(), crate::FPU::QNAN_INDEF.to_bits());
 }
+
+#[cfg(feature = "x64")]
+#[test]
+fn mxcsr_persistence_rounding_and_reserved_bits() {
+    let _serial = super::tests::serial();
+    let mut c = ctx();
+    c.cpu.regs.eax = 0x2000;
+    assert_eq!(c.cpu.mxcsr, 0x1f80);
+
+    // stmxcsr [eax] stores initial 0x1f80; ldmxcsr [eax] loads 0x7f80 (round toward zero).
+    step(&mut c, &decode(&[0x0f, 0xae, 0x18])); // stmxcsr [eax]
+    assert_eq!(c.memory.read::<u32>(0x2000), 0x1f80);
+    c.memory.write::<u32>(0x2000, 0x7f80);
+    step(&mut c, &decode(&[0x0f, 0xae, 0x10])); // ldmxcsr [eax]
+    assert_eq!(c.cpu.mxcsr, 0x7f80);
+    c.memory.write::<u32>(0x2004, 0);
+    c.cpu.regs.eax = 0x2004;
+    step(&mut c, &decode(&[0x0f, 0xae, 0x18])); // stmxcsr [eax]
+    assert_eq!(c.memory.read::<u32>(0x2004), 0x7f80);
+
+    // cvtss2si / cvtsd2si / cvtps2dq / cvtpd2dq / cvtps2pi / cvtpd2pi honor MXCSR RC,
+    // while cvtt* always truncate regardless of MXCSR RC.
+    let f32_pair = |a: f32, b: f32, c_: f32, d: f32| -> u128 {
+        (a.to_bits() as u128)
+            | ((b.to_bits() as u128) << 32)
+            | ((c_.to_bits() as u128) << 64)
+            | ((d.to_bits() as u128) << 96)
+    };
+    let f64_pair =
+        |a: f64, b: f64| -> u128 { (a.to_bits() as u128) | ((b.to_bits() as u128) << 64) };
+    // (mxcsr, want_cvtss2si(1.9), want_cvtss2si(-1.1), want_cvtsd2si(-1.1))
+    for (mxcsr, ss_pos, ss_neg, sd_neg) in [
+        (0x1f80u32, 2u32, -1i32 as u32, -1i32 as u32), // nearest-even
+        (0x3f80, 1, -2i32 as u32, -2i32 as u32),       // floor (-inf)
+        (0x5f80, 2, -1i32 as u32, -1i32 as u32),       // ceil (+inf)
+        (0x7f80, 1, -1i32 as u32, -1i32 as u32),       // trunc (toward zero)
+    ] {
+        c.memory.write::<u32>(0x2000, mxcsr);
+        c.cpu.regs.eax = 0x2000;
+        step(&mut c, &decode(&[0x0f, 0xae, 0x10])); // ldmxcsr [eax]
+        c.cpu64.xmm[0] = f32_pair(1.9, -1.1, 2.5, -2.5);
+        c.cpu64.xmm[1] = f64_pair(-1.1, 1.9);
+
+        // cvtss2si ebx, xmm0 (f3 0f 2d d8)
+        step(&mut c, &decode(&[0xf3, 0x0f, 0x2d, 0xd8]));
+        assert_eq!(c.cpu.regs.ebx, ss_pos, "cvtss2si(1.9) rc {mxcsr:#x}");
+        // cvttss2si ecx, xmm0 (f3 0f 2c c8) -> always truncates to 1
+        step(&mut c, &decode(&[0xf3, 0x0f, 0x2c, 0xc8]));
+        assert_eq!(c.cpu.regs.ecx, 1, "cvttss2si(1.9) rc {mxcsr:#x}");
+
+        // cvtsd2si ebx, xmm1 (f2 0f 2d d9)
+        step(&mut c, &decode(&[0xf2, 0x0f, 0x2d, 0xd9]));
+        assert_eq!(c.cpu.regs.ebx, sd_neg, "cvtsd2si(-1.1) rc {mxcsr:#x}");
+        // cvttsd2si ecx, xmm1 (f2 0f 2c c9) -> always truncates to -1
+        step(&mut c, &decode(&[0xf2, 0x0f, 0x2c, 0xc9]));
+        assert_eq!(
+            c.cpu.regs.ecx, -1i32 as u32,
+            "cvttsd2si(-1.1) rc {mxcsr:#x}"
+        );
+
+        // cvtps2dq xmm2, xmm0 (66 0f 5b d0) & cvttps2dq xmm3, xmm0 (f3 0f 5b d8)
+        step(&mut c, &decode(&[0x66, 0x0f, 0x5b, 0xd0]));
+        assert_eq!(c.cpu64.xmm[2] as u32, ss_pos);
+        assert_eq!((c.cpu64.xmm[2] >> 32) as u32, ss_neg);
+        step(&mut c, &decode(&[0xf3, 0x0f, 0x5b, 0xd8]));
+        assert_eq!(c.cpu64.xmm[3] as u32, 1);
+        assert_eq!((c.cpu64.xmm[3] >> 32) as u32, -1i32 as u32);
+
+        // cvtpd2dq xmm4, xmm1 (f2 0f e6 e1) & cvttpd2dq xmm5, xmm1 (66 0f e6 e9)
+        step(&mut c, &decode(&[0xf2, 0x0f, 0xe6, 0xe1]));
+        assert_eq!(c.cpu64.xmm[4] as u32, sd_neg);
+        assert_eq!((c.cpu64.xmm[4] >> 32) as u32, ss_pos);
+        step(&mut c, &decode(&[0x66, 0x0f, 0xe6, 0xe9]));
+        assert_eq!(c.cpu64.xmm[5] as u32, -1i32 as u32);
+        assert_eq!((c.cpu64.xmm[5] >> 32) as u32, 1);
+
+        // cvtps2pi mm0, xmm0 (0f 2d c0) & cvttps2pi mm1, xmm0 (0f 2c c8)
+        step(&mut c, &decode(&[0x0f, 0x2d, 0xc0]));
+        let m0 = crate::m64_to_u64(c.cpu.mmx.mm0);
+        assert_eq!((m0 as u32, (m0 >> 32) as u32), (ss_pos, ss_neg));
+        step(&mut c, &decode(&[0x0f, 0x2c, 0xc8]));
+        let m1 = crate::m64_to_u64(c.cpu.mmx.mm1);
+        assert_eq!((m1 as u32, (m1 >> 32) as u32), (1, -1i32 as u32));
+
+        // cvtpd2pi mm2, xmm1 (66 0f 2d d1) & cvttpd2pi mm3, xmm1 (66 0f 2c d9)
+        step(&mut c, &decode(&[0x66, 0x0f, 0x2d, 0xd1]));
+        let m2 = crate::m64_to_u64(c.cpu.mmx.mm2);
+        assert_eq!((m2 as u32, (m2 >> 32) as u32), (sd_neg, ss_pos));
+        step(&mut c, &decode(&[0x66, 0x0f, 0x2c, 0xd9]));
+        let m3 = crate::m64_to_u64(c.cpu.mmx.mm3);
+        assert_eq!((m3 as u32, (m3 >> 32) as u32), (-1i32 as u32, 1));
+    }
+
+    // Reserved MXCSR bits 31..16 raise #GP(0) without modifying cpu.mxcsr.
+    c.cpu.mxcsr = 0x3f80;
+    c.memory.write::<u32>(0x2000, 0xffff_1f80);
+    c.cpu.regs.eax = 0x2000;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        step(&mut c, &decode(&[0x0f, 0xae, 0x10]));
+    }));
+    assert!(res.is_err(), "ldmxcsr with reserved bits must #GP(0)");
+    assert_eq!(c.cpu.mxcsr, 0x3f80);
+}

@@ -1312,7 +1312,7 @@ fn came_back(ctx: &Context, r: u32, next: u32) -> bool {
 fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
     match x.flow {
         Flow::Next => Ok(x.next),
-        Flow::Jump(t) => {
+        Flow::Jump(t) | Flow::Fault(t) => {
             if !stays(ctx, t) {
                 return Err(ctx.dispatch(t));
             }
@@ -1419,7 +1419,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                         break;
                     }
                 }
-                Flow::Jump(t) => {
+                Flow::Jump(t) | Flow::Fault(t) => {
                     // A tail jump to a builtin (a COM method through its vtable, an import
                     // through a thunk), or out of the code the interpreter may run (copied
                     // code, or junk that should fail as unknown-addr): dispatch takes it from
