@@ -805,15 +805,17 @@ pub fn VarCat(ctx: &mut Context, left: u32, right: u32, out: u32) -> u32 {
         DISP_E_TYPEMISMATCH
     } else if is_varcat_supported_vt(lvt) && is_varcat_supported_vt(rvt) {
         S_OK
-    } else if rvt == VT_ERROR && lvt < VT_VOID {
-        DISP_E_TYPEMISMATCH
-    } else if lvt == VT_ERROR && matches!(rvt, VT_DATE | VT_ERROR | VT_DECIMAL) {
+    } else if (rvt == VT_ERROR && lvt < VT_VOID)
+        || (lvt == VT_ERROR && matches!(rvt, VT_DATE | VT_ERROR | VT_DECIMAL))
+    {
         DISP_E_TYPEMISMATCH
     } else if matches!(rvt, VT_DATE | VT_ERROR | VT_DECIMAL) {
         DISP_E_BADVARTYPE
-    } else if lvt == VT_ERROR || rvt == VT_ERROR || lvt == VT_VARIANT {
-        DISP_E_TYPEMISMATCH
-    } else if rvt == VT_VARIANT && is_varcat_supported_vt(lvt) && lvt != VT_DISPATCH {
+    } else if lvt == VT_ERROR
+        || rvt == VT_ERROR
+        || lvt == VT_VARIANT
+        || (rvt == VT_VARIANT && is_varcat_supported_vt(lvt) && lvt != VT_DISPATCH)
+    {
         DISP_E_TYPEMISMATCH
     } else {
         DISP_E_BADVARTYPE
