@@ -5208,7 +5208,7 @@ fn module_tc_inner(
         // A flat DOS function has its one general entry.
         let primary = (vec_mask(r) & TC_X87 == 0 && !r.dos)
             .then(|| {
-                primary_entry(r, leaves).or_else(|| {
+                primary_entry(r, leaves, links.addresses).or_else(|| {
                     let sites = sites.filter(|_| r.pc == regions[0].pc)?;
                     indirect::callback_entry(r, sites, leaves)
                 })
@@ -5688,7 +5688,7 @@ fn byte_index_loop(r: &Region) -> Option<usize> {
 /// header, hiding constant trip counts and pointer relationships. Keep a
 /// single-entry version for selected loops and direct recursion. Bound
 /// cloning to short functions, leaving large dispatchers alone.
-fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
+fn primary_entry(r: &Region, leaves: &[&Region], addresses: Addresses) -> Option<usize> {
     if r.entries.len() < 2 || r.blocks.len() > 32 {
         return None;
     }
@@ -5705,7 +5705,7 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
         && ops <= 1024
         && (conditional_move_loop(r).is_some()
             || ranges::lookup_loop(r, entry).is_some()
-            || ranges::LoopBases::has_loop_candidate(r, entry)
+            || ranges::LoopBases::has_loop_candidate(r, entry, addresses)
             || reduce::Exchange::find(r, entry).is_some()
             || byte_index_loop(r).is_some())
         && r.blocks

@@ -829,14 +829,14 @@ fn prove_header_iv(
 impl LoopBases {
     /// Quick check for `primary_entry`: does `r` (entered at `entry`) contain a small
     /// loop with proved constant-base or guarded invariant-base indexed accesses?
-    pub(super) fn has_loop_candidate(r: &Region, entry: usize) -> bool {
-        if r.split || r.blocks.len() > 16 {
+    pub(super) fn has_loop_candidate(r: &Region, entry: usize, addresses: Addresses) -> bool {
+        if addresses == Addresses::Wrapping || r.split || r.blocks.len() > 16 {
             return false;
         }
         let entries: HashSet<usize> = [entry].into_iter().collect();
         let plan = Self::analyze(
             r,
-            Addresses::Flat,
+            addresses,
             &entries,
             true,
             |pc| r.entries.iter().any(|&(p, _)| p == pc),

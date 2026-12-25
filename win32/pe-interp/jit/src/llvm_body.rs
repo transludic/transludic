@@ -2070,7 +2070,7 @@ pub(super) fn emit_bodies(
         );
         if promote {
             let plan = (vec_mask(r) & TC_X87 == 0)
-                .then(|| primary_entry(r, &[]))
+                .then(|| primary_entry(r, &[], links.addresses))
                 .flatten();
             let mode = plan.map_or(EntryMode::Normal, EntryMode::Primary);
             let mut first = String::new();
@@ -2120,7 +2120,7 @@ pub(super) fn emit_bodies(
         return;
     }
     let plan = (vec_mask(r) & TC_X87 == 0)
-        .then(|| primary_entry(r, &[]))
+        .then(|| primary_entry(r, &[], links.addresses))
         .flatten();
     let mode = plan.map_or(EntryMode::Normal, EntryMode::Primary);
     let mut first = String::new();
