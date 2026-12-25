@@ -573,9 +573,9 @@ pub fn signal(_ctx: &mut Context, sig: i32, handler: u32) -> u32 {
 /// The C runtime's exception filter (Wine: dlls/msvcrt/except.c msvcrt_exception_filter): an
 /// access violation, a floating-point exception or an illegal instruction goes to the
 /// program's SIGSEGV, SIGFPE or SIGILL handler, if it set one (reset to SIG_DFL first; SIGFPE's
-/// gets the _FPE_ code too), and execution continues (EXCEPTION_CONTINUE_EXECUTION, -1);
-/// SIG_IGN continues without a call; otherwise EXCEPTION_CONTINUE_SEARCH (0). (Wine also points
-/// _pxcptinfoptrs at the exception for the handler's duration; not here.)
+/// gets the _FPE_ code too), with *__pxcptinfoptrs() pointing at `ptrs` for the handler's
+/// duration (restored afterward), and execution continues (EXCEPTION_CONTINUE_EXECUTION, -1);
+/// SIG_IGN continues without a call; otherwise EXCEPTION_CONTINUE_SEARCH (0).
 // provenance: wine-port dlls/msvcrt/except.c msvcrt_exception_filter (LGPL-2.1-or-later)
 pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
     const CONTINUE_SEARCH: i32 = 0;
@@ -606,10 +606,14 @@ pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
         SIG_IGN => CONTINUE_EXECUTION,
         f => {
             state().signals.insert(sig, SIG_DFL);
+            let slot = super::tls(ctx).wrapping_add(super::Tls::XCPTINFO);
+            let prev = read_ptr(ctx, slot);
+            write_ptr(ctx, slot, ptrs);
             match fpe {
                 Some(fpe) => call_cdecl(ctx, f, &[sig as u32, fpe]),
                 None => call_cdecl(ctx, f, &[sig as u32]),
             };
+            write_ptr(ctx, slot, prev);
             CONTINUE_EXECUTION
         }
     }
