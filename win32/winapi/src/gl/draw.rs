@@ -165,7 +165,13 @@ pub(super) fn canonical_blend(b: [u32; 6]) -> [u32; 6] {
 pub(super) fn effective_blend_color(color: [f32; 4], src_rgb: u32, dst_rgb: u32) -> [f32; 4] {
     let uses_alpha = matches!(src_rgb, 0x8003 | 0x8004) || matches!(dst_rgb, 0x8003 | 0x8004);
     let uses_color = matches!(src_rgb, 0x8001 | 0x8002) || matches!(dst_rgb, 0x8001 | 0x8002);
-    if uses_alpha && !uses_color {
+    if uses_alpha && uses_color {
+        crate::faked::faked!(
+            "gl",
+            "glBlendFunc mixing GL_CONSTANT_COLOR and GL_CONSTANT_ALPHA in RGB factors: WebGPU has one blend constant"
+        );
+        color
+    } else if uses_alpha {
         [color[3]; 4]
     } else {
         color
@@ -436,6 +442,12 @@ impl Front {
         if x1 == x0 || y1 == y0 {
             return;
         }
+        if self.st.fog || self.st.units.iter().any(|u| u.enabled.iter().any(|&e| e)) {
+            crate::faked::faked!(
+                "gl",
+                "glDrawPixels with texturing or fog on: fragments drawn untextured and unfogged (GL 1.1 3.6.4)"
+            );
+        }
         let (tex, view) = match self.pixels_tex {
             Some((pw, ph, t, v)) if pw == uw && ph == uh => (t, v),
             old => {
@@ -525,7 +537,6 @@ impl Front {
                 b
             }
         };
-        self.core.used_tex.insert(tex);
 
         let st = &self.st;
         let swap_faces = st.front_face == 0x0900;
@@ -606,6 +617,9 @@ impl Front {
             }
         }
         self.room(vbytes.len().saturating_add(64));
+        // Mark the scratch texture used AFTER room(), because room() may submit and clear
+        // used_tex; ordinary draws mark used_tex after room() too (K5).
+        self.core.used_tex.insert(tex);
         let Some(voff) = self.core.scratch(&vbytes, 4) else {
             return;
         };
@@ -1393,7 +1407,14 @@ impl Front {
                         && direct_format(a).is_some()
                         && a.ptr % 4 == 0
                         && a.stride() % 4 == 0
-                        && self.buffers.contains_key(&a.buffer)
+                        && self.buffers.get(&a.buffer).is_some_and(|b| {
+                            u64::from(a.ptr)
+                                .saturating_add(
+                                    u64::from(vmax).saturating_mul(u64::from(a.stride())),
+                                )
+                                .saturating_add(u64::from(a.elem_size()))
+                                <= b.data.len() as u64
+                        })
                 }
                 Src::Imm(_) => false,
             });

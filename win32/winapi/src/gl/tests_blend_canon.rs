@@ -52,5 +52,20 @@ fn effective_blend_color_broadcasts_alpha_for_constant_alpha_rgb() {
         [0.75, 0.75, 0.75, 0.75]
     );
     assert_eq!(effective_blend_color(c, CONST_COLOR, 0), c);
-    assert_eq!(effective_blend_color(c, CONST_COLOR, CONST_ALPHA), c);
+
+    // Mixing GL_CONSTANT_COLOR and GL_CONSTANT_ALPHA in RGB factors cannot be represented by
+    // WebGPU's single blend constant: must register a faked! divergence (K17).
+    let before = crate::faked::snapshot()
+        .into_iter()
+        .find(|(_, area, what, _)| *area == "gl" && what.contains("GL_CONSTANT_COLOR"))
+        .map_or(0, |(_, _, _, n)| n);
+    let _ = effective_blend_color(c, CONST_COLOR, CONST_ALPHA);
+    let after = crate::faked::snapshot()
+        .into_iter()
+        .find(|(_, area, what, _)| *area == "gl" && what.contains("GL_CONSTANT_COLOR"))
+        .map_or(0, |(_, _, _, n)| n);
+    assert!(
+        after > before,
+        "mixing CONSTANT_COLOR and CONSTANT_ALPHA must register faked!"
+    );
 }
