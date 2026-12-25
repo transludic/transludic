@@ -1857,7 +1857,12 @@ impl<'a> Fe<'a> {
                 let t = self.load(4, false, esp);
                 if iretd {
                     let at_f = self.binc(Bin::Add, esp, 8);
-                    let f = self.load(4, false, at_f);
+                    let v = self.load(4, false, at_f);
+                    let old = self.old_flags();
+                    let kept = self.binc(Bin::And, old, runtime::Flags::POPFD_KEEP);
+                    let v = self.binc(Bin::And, v, runtime::Flags::POPFD_USER);
+                    let f = self.bin(Bin::Or, kept, v);
+                    let f = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
                     self.flags = Some(f);
                     self.pending = None;
                     self.applied = false;

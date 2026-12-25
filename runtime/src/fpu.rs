@@ -1061,9 +1061,16 @@ impl crate::Context {
 
     /// fnsave/fsave: store the environment and ST(0)..ST(7) (108 bytes, or 94 with a 16-bit
     /// operand size), then reinitialize the FPU as fninit does.
+    /// Writes the full image before mutating FPU state so a mid-save fault leaves state intact.
     pub fn fnsave(&mut self, addr: u32, wide: bool) {
         let env = if wide { 28 } else { 14 };
-        self.fnstenv(addr, wide);
+        if wide {
+            let b = self.cpu.fpu.env_image();
+            self.write_bytes(addr, &b);
+        } else {
+            let b = self.cpu.fpu.env_image16();
+            self.write_bytes(addr, &b);
+        }
         for k in 0..8 {
             let r = self.cpu.fpu.image_reg(&self.cpu.mmx, k);
             self.write_bytes(addr.wrapping_add((env + 10 * k) as u32), &r);

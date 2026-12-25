@@ -1113,7 +1113,11 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
             }
             ctx.cpu.regs.esp = esp.wrapping_add(12);
             popped_if(eflags, i);
-            ctx.cpu.flags = Flags::from_bits_retain(eflags);
+            ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_32(
+                ctx.cpu.flags.bits(),
+                eflags,
+                crate::dos::installed(),
+            ));
             Flow::Ret(t)
         }
         Iret => {
@@ -1126,7 +1130,11 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
             }
             ctx.cpu.regs.esp = esp.wrapping_add(6);
             popped_if(flags16, i);
-            ctx.cpu.flags = Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xffff_0000) | flags16);
+            ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_16(
+                ctx.cpu.flags.bits(),
+                flags16 as u16,
+                crate::dos::installed(),
+            ));
             Flow::Ret(t)
         }
         // irops: a far return (Intel SDM vol. 2B RET, same privilege level): eip, then the
