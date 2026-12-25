@@ -1420,9 +1420,9 @@ pub mod IDirectDrawSurface4 {
             if t.flip_next == a {
                 return DDERR_SURFACEALREADYATTACHED;
             }
-            let a_linked = x.flip_next != 0
-                || !x.attached.is_empty()
-                || lock().surfaces.values().any(|y| y.attached.contains(&a));
+            // Wine: dlls/ddraw/surface.c ddraw_surface_attach_surface: only reject if `a` is
+            // already linked in a flip chain, not for generic attachments like a Z-buffer.
+            let a_linked = x.flip_next != 0 || lock().surfaces.values().any(|y| y.flip_next == a);
             if a_linked || (x.width, x.height) != (t.width, t.height) || x.format != t.format {
                 return DDERR_CANNOTATTACHSURFACE;
             }

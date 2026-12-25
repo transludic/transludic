@@ -75,6 +75,8 @@ mod tests_legacy_lighting;
 #[cfg(test)]
 mod tests_manual_flip;
 #[cfg(test)]
+mod tests_manual_flip_zbuffer;
+#[cfg(test)]
 mod tests_mip_sublevel_caps;
 #[cfg(test)]
 mod tests_mipmap_clipper;
