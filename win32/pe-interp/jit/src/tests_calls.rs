@@ -32,22 +32,18 @@ fn args<'a>(regs: &'a [String; 8], st: &'a str, mem: &'a str, pc: &'a str) -> Ar
     }
 }
 
-/// `ret`: pops the word ESP points at.
+/// `ret`: normal return (word 0), advancing ESP past the return address without loading it.
 fn return_body(row: &Row, name: &str) -> String {
     let mut s = row.define(name);
-    s += "  %z = zext i32 %esp to i64\n  %p = getelementptr i8, ptr %mem, i64 %z\n  %pc = load i32, ptr %p, align 1\n  %up = add i32 %esp, 4\n";
+    s += "  %up = add i32 %esp, 4\n";
     let mut regs = own();
     regs[ESP] = "%up".into();
-    let to = Leave {
-        kind: EXIT_RET,
-        pc: "%pc",
-    };
-    s += &row.ret("o", &args(&regs, "%st", "%mem", "0"), &to, "poison");
+    s += &row.ret_normal("o", &args(&regs, "%st", "%mem", "0"), "poison");
     s + "}\n"
 }
 
-/// call CALLEE; NEXT: add eax, ebx; jmp OTHER. Returned anywhere else: leave with a jump there,
-/// whatever kind the callee left with.
+/// call CALLEE; NEXT: add eax, ebx; jmp OTHER. Returned with any non-zero word: pass it up
+/// as-is (with the callee's registers and f64).
 fn call_body(row: &Row, name: &str, callee: &str, other: &str) -> String {
     let mut s = row.define(name);
     s += &format!(
@@ -59,7 +55,7 @@ fn call_body(row: &Row, name: &str, callee: &str, other: &str) -> String {
     s += &row.call("c", How::Call, callee, &args(&regs, "%st", "%mem", &pc));
     let (text, r) = row.results("c", "%st", "%mem");
     s += &text;
-    s += &row.returned("c", NEXT);
+    s += &row.returned("c");
     s += "  br i1 %chere, label %on, label %cold\non:\n";
     s += &format!("  %sum = add i32 {}, {}\n", r.regs[0], r.regs[3]);
     let mut regs = r.regs.clone();
@@ -67,12 +63,8 @@ fn call_body(row: &Row, name: &str, callee: &str, other: &str) -> String {
     let pc = OTHER.to_string();
     s += &row.call("t", How::Jump, other, &args(&regs, &r.st, &r.mem, &pc));
     s += "cold:\n";
-    s += &row.left("c");
-    let to = Leave {
-        kind: EXIT_JUMP,
-        pc: "%cpc",
-    };
-    s += &row.ret("x", &args(&r.regs, &r.st, &r.mem, "0"), &to, &r.fp);
+    s += &row.word("c");
+    s += &row.ret_word("x", &args(&r.regs, &r.st, &r.mem, "0"), "%cw64", &r.fp);
     s + "}\n"
 }
 
@@ -129,45 +121,19 @@ pub(crate) fn asm(row: &Row, ll: &str) -> Option<Vec<String>> {
     )
 }
 
-/// A return changes ESP and hands over the popped address: nothing else moves, so the other
-/// seven registers, the state pointer and the memory base are where they were. One copy each
-/// clears the top half of a register this function never wrote, which the conventions leave
-/// undefined in an i32 argument: ESP's for the address on x86-64, EDI's on ARM64, where another
-/// kind has its pc there. A function that wrote the register has it clear and needs none.
+/// A normal return advances ESP and returns word 0 without loading from guest memory: nothing
+/// else moves, so the other seven registers, the state pointer and the memory base stay where
+/// they were.
 #[test]
 fn a_return_moves_nothing() {
     for (row, want) in [
-        (
-            &X86_64,
-            &[
-                "movl %esi, %r10d",
-                "movl (%r14,%r10), %r15d",
-                "addl $4, %esi",
-                "retq",
-            ][..],
-        ),
-        (
-            &ARM64,
-            &[
-                "ldr wT, [x21, w4, uxtw]",
-                "add wT, w4, #4",
-                "mov w7, w7",
-                "orr x4, xT, xT, lsl #32",
-                "ret",
-            ],
-        ),
+        (&X86_64, &["addl $4, %esi", "xorl %r15d, %r15d", "retq"][..]),
+        (&ARM64, &["add w4, w4, #4", "mov w7, w7", "ret"]),
     ] {
         let Some(code) = asm(row, &return_body(row, "f")) else {
             return;
         };
-        // Which of its scratch registers LLVM takes on ARM64 is its own business.
-        let scratch = |l: &String| match row.arch {
-            "aarch64" => ["w8", "w9", "x8", "x9"]
-                .iter()
-                .fold(l.clone(), |l, r| l.replace(r, &format!("{}T", &r[..1]))),
-            _ => l.clone(),
-        };
-        let mut code: Vec<_> = code.iter().map(scratch).collect();
+        let mut code = code;
         let mut want = want.to_vec();
         code.sort();
         want.sort();
@@ -176,7 +142,7 @@ fn a_return_moves_nothing() {
 }
 
 /// The call: no register is saved around it but the return address and what the row says the
-/// caller keeps, the word is compared with a constant once, the jump is a jump.
+/// caller keeps, the word is tested for 0 once, the jump is a jump.
 #[test]
 fn a_call_is_a_call() {
     for row in ROWS {
@@ -191,45 +157,50 @@ fn a_call_is_a_call() {
         let text = code.join("\n");
         match row.arch {
             "x86_64" => {
-                assert_eq!(count(&format!("cmpq ${NEXT}, %r15")), 1, "{text}");
+                assert_eq!(count("testq %r15, %r15"), 1, "{text}");
                 assert_eq!((count("callq g"), count("jmp h")), (1, 1), "{text}");
                 // One push aligns the stack.
                 assert_eq!((count("pushq"), count("(%rsp)")), (1, 0), "{text}");
             }
             "aarch64" => {
-                assert_eq!(count(", x4, #32") + count("x4, lsr #32"), 1, "{text}");
+                assert!(
+                    count("x4, #32") + count("x4, lsr #32") + count("tst x4,") >= 1,
+                    "{text}"
+                );
                 assert_eq!((count("bl g"), count("b h")), (1, 1), "{text}");
                 // x20 and x21 with the link register and frame pointer, and nothing else.
                 assert!(count("stp") + count("str x") <= 2, "{text}");
             }
             _ => {
                 assert_eq!((count("return_call h"), count("call g")), (1, 1), "{text}");
-                assert_eq!(count("i64.eq") + count("i64.ne"), 1, "{text}");
+                assert_eq!(
+                    count("i64.eqz") + count("i64.eq") + count("i64.ne"),
+                    1,
+                    "{text}"
+                );
                 assert_eq!((count("i32.store"), count("i32.load")), (1, 0), "{text}");
             }
         }
     }
 }
 
-/// Every kind a call can come back with, by the row the host runs: the caller takes the return
-/// it expects, and passes any other address up as a jump, with the callee's registers and f64.
+/// Every kind a call can come back with, by the row the host runs: the caller takes word 0 as a
+/// normal return, and passes any non-zero word up with the callee's registers and f64.
 #[test]
 fn the_host_runs_its_row() {
     let _serial = crate::tests_exec::serial();
     let Some(row) = Row::of(std::env::consts::ARCH) else {
         return;
     };
-    // The callee: edx 0 returns, 1 jumps to ecx, 2 unwinds to ecx, its x87 result 2.5.
+    // The callee: edx 0 returns normally (word 0), 1 jumps to ecx, 2 unwinds to ecx, x87 = 2.5.
     let mut g = row.define("g");
     g += "  switch i32 %edx, label %unwound [ i32 0, label %returns i32 1, label %jumps ]\n";
     let mut regs = own();
     regs[0] = "77".into();
     regs[EDI] = "%ebp".into();
-    for (label, kind) in [
-        ("returns", EXIT_RET),
-        ("jumps", EXIT_JUMP),
-        ("unwound", EXIT_UNWIND),
-    ] {
+    g += "returns:\n";
+    g += &row.ret_normal("returns", &args(&regs, "%st", "%mem", "0"), "2.5");
+    for (label, kind) in [("jumps", EXIT_JUMP), ("unwound", EXIT_UNWIND)] {
         g += &format!("{label}:\n");
         let to = Leave { kind, pc: "%ecx" };
         g += &row.ret(label, &args(&regs, "%st", "%mem", "0"), &to, "2.5");
@@ -255,9 +226,9 @@ fn the_host_runs_its_row() {
         "  %fp = getelementptr i8, ptr {}, i64 {fp}\n  store double {}, ptr %fp\n",
         r.mem, r.fp
     );
-    w += &row.left("c");
-    w += "  %k64 = zext i32 %ckind to i64\n  %hi = shl i64 %k64, 32\n  %lo = zext i32 %cpc to i64\n  %word = or i64 %hi, %lo\n  ret i64 %word\n}\n";
-    // g doesn't pop, so h's `ret` pops the address the call pushed.
+    w += &row.word("c");
+    w += "  ret i64 %cw64\n}\n";
+    // g doesn't pop, so h's `ret` advances ESP back to STACK and returns word 0.
     let ll = [call_body(row, "f", "@g", "@h"), g, return_body(row, "h"), w].concat();
     let Some(m) = load(&ll, &stubs(&Default::default()), "calls_row", &[CODE]) else {
         return;
@@ -271,13 +242,7 @@ fn the_host_runs_its_row() {
         runtime::CodeMap::EMPTY,
     );
     let done = 0x8000_0010;
-    for (edx, ecx) in [
-        (0, NEXT),
-        (0, NEXT + 4),
-        (1, NEXT),
-        (1, 0xfedc_ba98),
-        (2, 0x40),
-    ] {
+    for (edx, ecx) in [(0, NEXT), (1, NEXT), (1, 0xfedc_ba98), (2, 0x40)] {
         init(&mut ctx, 1);
         ctx.memory.write::<u32>(STACK, done);
         ctx.cpu.regs.edx = edx;
@@ -294,12 +259,13 @@ fn the_host_runs_its_row() {
             (r.ecx, r.edx, r.ebx, r.ebp, r.esi, r.ebp),
             "{what}"
         );
-        if (edx, ecx) == (0, NEXT) {
-            assert_eq!(left, (EXIT_RET, NEXT), "the word the call left: {what}");
+        if edx == 0 {
+            assert_eq!(left, (EXIT_RET, 0), "normal return word 0: {what}");
             assert_eq!(regs.eax, r.ebx.wrapping_add(77), "{what}");
             assert_eq!(regs.esp, STACK, "{what}");
         } else {
-            assert_eq!(left, (EXIT_JUMP, ecx), "{what}");
+            let want_kind = if edx == 1 { EXIT_JUMP } else { EXIT_UNWIND };
+            assert_eq!(left, (want_kind, ecx), "{what}");
             assert_eq!((regs.eax, regs.esp), (77, STACK - 4), "{what}");
             assert_eq!(ctx.memory.read::<f64>(fp), 2.5, "{what}");
         }

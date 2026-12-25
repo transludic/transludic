@@ -24,7 +24,7 @@ use crate::ir::*;
 
 #[path = "llvm_indirect.rs"]
 mod indirect;
-pub use body::BodyFacts;
+pub use body::{BodyFacts, prove_normal_returns};
 pub use indirect::{Callbacks, Indirect};
 
 #[path = "llvm_abi.rs"]
@@ -3858,11 +3858,11 @@ fn module_tc_inner(
             },
         );
     }
-    if let Some(row) = links.row {
+    if links.row.is_some() {
         for r in regions {
             body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, leaves, links);
         }
-        body::declarations(row, &mut s, &mut decls);
+        body::declarations(&s, &mut decls);
     }
     for r in regions.iter().filter(|_| links.row.is_none()) {
         // A flat DOS function has its one general entry.
@@ -5417,6 +5417,7 @@ fn emit_with<'a>(
         "a chunk that jumps to its siblings isn't the plain function: {head}"
     );
     let mut texts: Vec<&mut String> = bodies.iter_mut().map(|(body, _)| body).collect();
+    body::prepend_entry_ret(links.row, r.pc, &mut entry, &texts);
     body::thread_state(links.row, &mut entry, &mut texts);
     let _ = writeln!(out, "{head}\nentry:");
     for bi in link_slots {

@@ -135,6 +135,21 @@ pub(super) fn marks(
     // Reuse the module analysis. Only a known frame can take an exceptional
     // continuation locally. Everything else unwinds to the trampoline.
     let mut bodies = crate::llvm::BodyFacts::default();
+    let skip_normal: BTreeSet<u32> = facts
+        .shared
+        .iter()
+        .map(|p| p.0)
+        .chain(
+            facts
+                .funcs
+                .iter()
+                .filter(|(_, f)| f.live.fs_stores != 0)
+                .map(|(&pc, _)| pc),
+        )
+        .collect();
+    let mut normal_ret = crate::llvm::prove_normal_returns(ir.regions.iter());
+    normal_ret.retain(|pc| !skip_normal.contains(pc));
+    bodies.normal_ret = Some(normal_ret);
     for r in &ir.regions {
         let Some(f) = facts.funcs.get(&r.pc).filter(|f| !f.split) else {
             continue;

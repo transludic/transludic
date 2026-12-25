@@ -131,34 +131,55 @@ fn a_redirect_from_below_a_predicted_callee() {
             a.ret()
         })
     };
-    let returns = b(|a| {
-        a.mov(ecx, dword_ptr(AWAY))?;
-        a.mov(dword_ptr(esp + 4), ecx)?;
-        a.add(eax, edx)?;
-        a.ret()
-    });
-    let jumps = b(|a| {
-        a.mov(ecx, dword_ptr(AWAY))?;
-        a.add(eax, edx)?;
-        // The two return addresses go.
-        a.lea(esp, dword_ptr(esp + 8))?;
-        a.jmp(ecx)
-    });
-    for (inner, next) in [(returns, false), (jumps, true)] {
+    let returns = || {
+        b(|a| {
+            a.mov(ecx, dword_ptr(AWAY))?;
+            a.mov(dword_ptr(esp + 4), ecx)?;
+            a.add(eax, edx)?;
+            a.ret()
+        })
+    };
+    let jumps = || {
+        b(|a| {
+            a.mov(ecx, dword_ptr(AWAY))?;
+            a.add(eax, edx)?;
+            // The two return addresses go.
+            a.lea(esp, dword_ptr(esp + 8))?;
+            a.jmp(ecx)
+        })
+    };
+    for (mk_inner, next) in [(&returns as &dyn Fn() -> Asm, false), (&jumps, true)] {
         // Function 4 here is lowered too: function 5 comes behind the four.
-        let funs = vec![
-            caller(),
-            through(1),
-            through(2),
-            through(3),
-            through(4),
-            inner,
-        ];
-        let Some(mut l) = linked("predicted_below", funs, vec![]) else {
+        let mk_funs = || {
+            vec![
+                caller(),
+                through(1),
+                through(2),
+                through(3),
+                through(4),
+                mk_inner(),
+            ]
+        };
+        let Some(mut l) = linked("predicted_below", mk_funs(), vec![]) else {
             return;
         };
         run(&mut l, CODE, DATA, DATA, &|_| {});
         if next {
+            // Without owner facts, a longjmp from two calls down unwinds to `behind()`.
+            run(&mut l, CODE, behind(), behind(), &|_| {});
+            // With owner facts, `caller` resumes locally at `behind()` and finishes cleanly.
+            let mut facts = crate::llvm::BodyFacts::default();
+            facts.owners.insert(CODE, [(behind(), (true, -4))].into());
+            let mut l = link_predicted(
+                "predicted_below_owner",
+                mk_funs(),
+                vec![],
+                &HashMap::new(),
+                facts,
+                None,
+                &[at(1), at(2)],
+            )
+            .unwrap();
             run(&mut l, CODE, DONE, behind(), &|_| {});
         }
     }

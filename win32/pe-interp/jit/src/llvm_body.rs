@@ -3,17 +3,20 @@
 //! register is an SSA value; calls.rs has the form of a call on each target.
 //!
 //! Each of these has one place here:
-//! - the return protocol (`come_back`): what a callee hands back and what the caller compares;
+//! - the return protocol (`come_back`): what a callee hands back, what the caller compares, and
+//!   the way up when the callee went elsewhere;
 //! - the store of the guest's return address (`push_return`);
-//! - a cold edge (`cold`, and the body it jumps to, `shared`);
 //! - a runtime function that wants the registers in memory (`runtime`).
 //!
-//! A body leaves with one of three kinds. RET: to the address it popped. JUMP: its activation
-//! is over and the program goes on at the address, in some caller's activation or in none's
-//! (longjmp, an exception's handler). UNWIND: the call or jump to the address was refused (the
-//! depth bound, a request for attention); every compiled caller passes it up as it is, and the
-//! trampoline goes on there. Through a frame of Rust code it comes out as a JUMP, since
-//! `Context::unwinding` has no kind: right too, the registers and the address are all there is.
+//! A body leaves with word 0 on a normal return to the address its caller pushed at its entry
+//! ESP (when entered at a non-split function's start). Any other exit is `(kind << 32) | pc`.
+//! RET (0, non-zero pc): a middle body or split chunk returned to the address it popped.
+//! JUMP (1): this activation is over and the program goes on at the address, in some caller's
+//! activation or in none's (longjmp, an exception's handler, a wild return). UNWIND (13): the
+//! call or jump to the address was refused (the depth bound, a request for attention); every
+//! compiled caller passes it up as it is, and the trampoline goes on there. Through a frame of
+//! Rust code it comes out as a JUMP, since `Context::unwinding` has no kind: right too, the
+//! registers and the address are all there is.
 //!
 //! The x87 stack, MMX and XMM live in the state across calls (`carried`), and so do the flags
 //! where a callee reads them at its entry or a caller after a return (`hand_flags`).
@@ -24,7 +27,7 @@
 //! state holds the registers at every call.
 use super::*;
 use crate::calls::{Args, How, Leave, REGS, Row};
-use runtime::exit_kind::{DEPTH_OFF, EXIT_CHUNK, LEFT_OFF};
+use runtime::exit_kind::{DEPTH_OFF, EXIT_CHUNK};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Facts shared by all modules. A continuation identifies the activation
@@ -33,6 +36,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct BodyFacts {
     pub owners: BTreeMap<u32, BTreeMap<u32, (bool, i32)>>,
     pub fp: BTreeSet<u32>,
+    /// Functions proved to pop their own entry return address at every `EXIT_RET` without
+    /// writing or escaping `[entry_esp, entry_esp+4)` (`prove_normal_returns`). `None`: compute
+    /// on demand from `by_pc` / the region itself.
+    pub normal_ret: Option<BTreeSet<u32>>,
 }
 
 impl BodyFacts {
@@ -97,8 +104,6 @@ fn other_entries(row: &Row, pc: u32) -> String {
         symbol(pc)
     }
 }
-/// Every cold edge jumps to it (`shared`).
-const COLD: &str = "tcir_cold";
 
 /// Where the state pointer and the memory base are kept between calls, on a target whose
 /// callees hand them back (`Row::returns_state`). opt makes values of both.
@@ -125,9 +130,14 @@ struct Carried {
 
 /// How a call came back.
 enum Back {
-    /// From a body: the name of the call's result.
+    /// From a non-split primary body: word 0 is normal return; any non-zero word is already
+    /// EXIT_JUMP or EXIT_UNWIND.
     Body(String),
-    /// From the runtime: the packed exit word.
+    /// From a predicted-call join: i64 word where 0 is normal return and any non-zero word is
+    /// already EXIT_JUMP or EXIT_UNWIND.
+    Zero(String),
+    /// From the runtime (or a split/middle body): i64 word where `next` is normal return and
+    /// any other EXIT_RET must become EXIT_JUMP before going up.
     Runtime(String),
 }
 
@@ -239,14 +249,39 @@ impl Lx<'_> {
         self.declare(line.trim_end().to_string());
     }
 
-    /// Out of the function with `regs`, the rest of the state already where it belongs.
-    fn leave(&mut self, regs: &Regs, kind: u32, pc: &str) {
-        let tag = self.fresh("out");
-        let to = Leave { kind, pc };
-        let fp = if kind == EXIT_RET
-            && self.vmask & TC_X87 != 0
-            && self.facts.is_some_and(|f| f.fp.contains(&self.r.pc))
-        {
+    /// Whether this function is proved to pop its entry return address at every `EXIT_RET` and
+    /// keep `[entry_esp, entry_esp+4)` intact (and have every tail jump at `entry_esp`).
+    fn returns_normal(&self) -> bool {
+        if self.r.split || self.r.dos {
+            return false;
+        }
+        if let Some(set) = self.facts.and_then(|f| f.normal_ret.as_ref()) {
+            return set.contains(&self.r.pc);
+        }
+        if let Some(by_pc) = self.by_pc {
+            prove_normal_returns(by_pc.values().copied()).contains(&self.r.pc)
+        } else {
+            prove_normal_returns(std::iter::once(self.r)).contains(&self.r.pc)
+        }
+    }
+
+    /// Whether `to` names a lowered non-split function's primary entry (which returns word 0 on
+    /// normal return and never returns a non-zero `EXIT_RET`).
+    fn primary_target(&self, to: Option<u32>) -> Option<(u32, String)> {
+        let t = to?;
+        if self.owner(t) != Some(t) {
+            return None;
+        }
+        let r = self.by_pc?.get(&t)?;
+        if r.split {
+            return None;
+        }
+        Some((t, symbol(t)))
+    }
+
+    /// Load ST(0) as the body's f64 result when this function returns an x87 value.
+    fn load_ret_fp(&mut self, tag: &str) -> String {
+        if self.vmask & TC_X87 != 0 && self.facts.is_some_and(|f| f.fp.contains(&self.r.pc)) {
             if self.depth == Some(1) {
                 let _ = writeln!(self.body, "  %{tag}fp = load double, ptr %f0, align 8");
             } else {
@@ -263,24 +298,114 @@ impl Lx<'_> {
             format!("%{tag}fp")
         } else {
             "poison".into()
+        }
+    }
+
+    /// Out of the function on a normal return: word 0.
+    fn leave_normal(&mut self, regs: &Regs) {
+        let tag = self.fresh("out");
+        let fp = self.load_ret_fp(&tag);
+        let text = self.row().ret_normal(&tag, &call_args(regs, "0"), &fp);
+        self.body += &text;
+    }
+
+    /// Out of the function on a `ret` that was not proved to pop `[entry_esp]`: compare the
+    /// popped address with `%entry_ret`, returning 0 on match, `EXIT_JUMP | 0` if a wild return
+    /// popped 0, and `EXIT_RET | pc` on any other mismatch (which a compiled caller's `come_back`
+    /// promotes to `EXIT_JUMP | pc`, while `t_X` preserves `EXIT_RET` for standalone runs).
+    /// On wasm's shared body, a middle entry still returns `EXIT_RET | pc`.
+    fn leave_checked_ret(&mut self, regs: &Regs, pc: &str) {
+        let tag = self.fresh("out");
+        let fp = self.load_ret_fp(&tag);
+        let _ = writeln!(
+            self.body,
+            "  %{tag}z = zext i32 {pc} to i64
+  %{tag}ok = icmp eq i32 {pc}, %entry_ret
+  %{tag}z0 = icmp eq i32 {pc}, 0
+  %{tag}j = or i64 %{tag}z, {}
+  %{tag}nz = select i1 %{tag}z0, i64 %{tag}j, i64 %{tag}z
+  %{tag}w = select i1 %{tag}ok, i64 0, i64 %{tag}nz",
+            u64::from(EXIT_JUMP) << 32
+        );
+        let word = if self.mid && !self.row().mid_apart {
+            let _ = writeln!(
+                self.body,
+                "  %{tag}mw = select i1 %at_start, i64 %{tag}w, i64 %{tag}z"
+            );
+            format!("%{tag}mw")
+        } else {
+            format!("%{tag}w")
+        };
+        let text = self.row().ret_word(&tag, &call_args(regs, "0"), &word, &fp);
+        self.body += &text;
+    }
+
+    /// Out of the function with `regs`, the rest of the state already where it belongs.
+    fn leave(&mut self, regs: &Regs, kind: u32, pc: &str) {
+        let tag = self.fresh("out");
+        let to = Leave { kind, pc };
+        let fp = if kind == EXIT_RET {
+            self.load_ret_fp(&tag)
+        } else {
+            "poison".into()
         };
         let text = self.row().ret(&tag, &call_args(regs, "0"), &to, &fp);
         self.body += &text;
     }
 
-    /// Out of the function on a cold edge: a call came back somewhere else, with `kind` at `pc`
-    /// (i32 operands). The kind is stored, and the shared body makes the word: an edge that
-    /// only returned values would become selects on the hot path.
-    fn cold(&mut self, regs: &Regs, kind: &str, pc: &str) {
-        let p = format!("%{}", self.fresh("left"));
+    /// Out of a body with explicit `st`, `mem`, and packed exit word (used inside sub-branches
+    /// where emitting `STATE_MARK` would not dominate later blocks).
+    fn leave_with_state(&mut self, regs: &Regs, st: &str, mem: &str, word: &str) {
+        let tag = self.fresh("out");
+        let args = Args {
+            regs: regs.each_ref().map(String::as_str),
+            st,
+            mem,
+            pc: "0",
+        };
+        let text = self.row().ret_word(&tag, &args, word, "poison");
+        self.body += &text;
+    }
+
+    /// Out of a primary body with a packed word from the runtime or a middle/split body: an
+    /// `EXIT_RET` matching `expected` (an i32 operand, usually `%entry_ret`) becomes 0, and a
+    /// mismatching 0 becomes `EXIT_JUMP | 0`. On wasm's shared body, a middle entry leaves the
+    /// word as-is.
+    fn leave_normalized_state(
+        &mut self,
+        regs: &Regs,
+        st: &str,
+        mem: &str,
+        word: &str,
+        expected: &str,
+    ) {
+        if self.r.split || (self.mid && self.row().mid_apart) {
+            return self.leave_with_state(regs, st, mem, word);
+        }
+        let tag = self.fresh("norm");
         let _ = writeln!(
             self.body,
-            "  {p} = getelementptr i8, ptr %st, i64 {LEFT_OFF}\n  store i32 {kind}, ptr {p}, align 4, !tbaa !9"
+            "  %{tag}ez = zext i32 {expected} to i64
+  %{tag}ok = icmp eq i64 {word}, %{tag}ez
+  %{tag}z0 = icmp eq i64 {word}, 0
+  %{tag}nz = select i1 %{tag}z0, i64 {}, i64 {word}
+  %{tag}w = select i1 %{tag}ok, i64 0, i64 %{tag}nz",
+            u64::from(EXIT_JUMP) << 32
         );
-        self.use_body(COLD);
-        let tag = self.fresh("cold");
-        let text = (self.row()).call(&tag, How::Jump, &format!("@{COLD}"), &call_args(regs, pc));
-        self.body += &text;
+        let out = if self.mid && !self.row().mid_apart {
+            let _ = writeln!(
+                self.body,
+                "  %{tag}mw = select i1 %at_start, i64 %{tag}w, i64 {word}"
+            );
+            format!("%{tag}mw")
+        } else {
+            format!("%{tag}w")
+        };
+        self.leave_with_state(regs, st, mem, &out);
+    }
+
+    fn leave_normalized(&mut self, regs: &Regs, word: &str) {
+        self.leave_normalized_state(regs, "%st", "%mem", word, "%entry_ret");
     }
 
     /// A runtime function that works on the state of the whole CPU: the registers out, the call
@@ -318,45 +443,28 @@ impl Lx<'_> {
         l
     }
 
-    /// The program goes on at `pc`, outside this function. If ESP is above what it was at the
-    /// function's entry the activation is over (a longjmp): up to the callers. Else it goes on
-    /// in the target's body, which takes this one's place on the host stack. A loop of such
-    /// jumps has no other test for attention than the one here.
-    fn jump(&mut self, regs: &Regs, flags: &str, kind: u32, pc: &str, to: Option<u32>) {
-        self.hand_flags(flags, self.flags_in(to));
-        // Part of a function, or entered somewhere in its middle: %esp isn't the entry ESP.
-        let any = self.mid && !self.row().mid_apart;
-        if (!self.mid || any) && kind != EXIT_CHUNK && !self.r.split {
-            let (up, on) = (self.fresh("up"), self.fresh("stay"));
-            let t = format!("%{up}");
-            let _ = writeln!(
-                self.body,
-                "  {t}d = sub i32 {}, %esp\n  {t}a = icmp sgt i32 {t}d, 0",
-                regs[ESP]
-            );
-            let cond = if any {
-                let _ = writeln!(
-                    self.body,
-                    "  {t}start = icmp eq i32 %pc_in, {}\n  {t}both = and i1 {t}start, {t}a",
-                    self.r.pc
-                );
-                "both"
-            } else {
-                "a"
-            };
-            let _ = writeln!(
-                self.body,
-                "  br i1 {t}{cond}, label %{up}, label %{on}, !prof !19"
-            );
-            self.label(up);
-            self.leave(regs, EXIT_JUMP, pc);
-            self.label(on);
-        }
-        let Some(name) = to.and_then(|to| self.body_of(to)) else {
-            // The runtime's wrappers have the depth check, so such jumps nest only so far.
-            let (regs, w) = self.runtime(regs, "i64", "tcir_jump", &[pc]);
-            return self.leave_with(&regs, &w);
-        };
+    /// Call the body `name` with an arbitrary i32 pc operand, returning its registers, state
+    /// pointer, memory base, and packed i64 word. Does not emit `STATE_MARK`, so it is safe
+    /// inside terminal sub-branches.
+    fn call_body_dyn(
+        &mut self,
+        name: &str,
+        regs: &Regs,
+        pc: &str,
+    ) -> (Regs, String, String, String) {
+        self.use_body(name);
+        let tag = self.fresh("call");
+        let row = self.row();
+        let text = row.call(&tag, How::Call, &format!("@{name}"), &call_args(regs, pc));
+        self.body += &text;
+        let (text, res) = row.results(&tag, "%st", "%mem");
+        self.body += &text;
+        self.body += &row.word(&tag);
+        (res.regs, res.st, res.mem, format!("%{tag}w64"))
+    }
+
+    /// Tail-jump to `name`, stopping with `EXIT_UNWIND` if attention was requested.
+    fn tail_body(&mut self, regs: &Regs, name: &str, pc: &str) {
         let (stop, on) = (self.fresh("stop"), self.fresh("on"));
         let limit = self.limit();
         let _ = writeln!(
@@ -366,10 +474,140 @@ impl Lx<'_> {
         self.label(stop);
         self.leave(regs, EXIT_UNWIND, pc);
         self.label(on);
-        self.use_body(&name);
+        self.use_body(name);
         let tag = self.fresh("on");
         let text = (self.row()).call(&tag, How::Jump, &format!("@{name}"), &call_args(regs, pc));
         self.body += &text;
+    }
+
+    /// From a middle body or split chunk, jump to a non-split primary body `name`: translate
+    /// its normal return word `0` back into `EXIT_RET | [regs[ESP]]`.
+    fn call_tail_as_ret(&mut self, regs: &Regs, name: &str, pc: &str) {
+        let (stop, on) = (self.fresh("stop"), self.fresh("on"));
+        let limit = self.limit();
+        let _ = writeln!(
+            self.body,
+            "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+        );
+        self.label(stop);
+        self.leave(regs, EXIT_UNWIND, pc);
+        self.label(on);
+        let tag = self.fresh("tret");
+        let _ = writeln!(
+            self.body,
+            "  %{tag}z = zext i32 {} to i64\n  %{tag}p = getelementptr i8, ptr %mem, i64 %{tag}z\n  %{tag}r = load i32, ptr %{tag}p, align 1, !tbaa !4\n  %{tag}r64 = zext i32 %{tag}r to i64",
+            regs[ESP]
+        );
+        let (res_regs, res_st, res_mem, w) = self.call_body_dyn(name, regs, pc);
+        let _ = writeln!(
+            self.body,
+            "  %{tag}norm = icmp eq i64 {w}, 0\n  %{tag}w = select i1 %{tag}norm, i64 %{tag}r64, i64 {w}"
+        );
+        self.leave_with_state(&res_regs, &res_st, &res_mem, &format!("%{tag}w"));
+    }
+
+    /// The program goes on at `pc`, outside this function. A tail jump to a lowered primary
+    /// body runs in this host frame once its top-of-stack return address matches `%entry_ret`
+    /// (proved statically when `returns_normal` holds). Otherwise, if ESP is above what it was
+    /// at the function's entry the activation is over: a return by another way than `ret`
+    /// (`pop ecx; jmp ecx`), or a longjmp, which goes up to the callers. Else it goes on in the
+    /// target's body or through `tcir_jump`.
+    fn jump(&mut self, regs: &Regs, flags: &str, kind: u32, pc: &str, to: Option<u32>) {
+        let row = self.row();
+        // Split chunk or separate middle body: %esp isn't the function's entry ESP.
+        if kind == EXIT_CHUNK || self.r.split || (self.mid && row.mid_apart) {
+            self.hand_flags(flags, self.flags_in(to));
+            if kind != EXIT_CHUNK
+                && let Some((_, name)) = self.primary_target(to)
+            {
+                return self.call_tail_as_ret(regs, &name, pc);
+            }
+            let Some(name) = to.and_then(|to| self.body_of(to)) else {
+                let (regs, w) = self.runtime(regs, "i64", "tcir_jump", &[pc]);
+                return self.leave_with(&regs, &w);
+            };
+            return self.tail_body(regs, &name, pc);
+        }
+        let any = self.mid && !row.mid_apart;
+        let has_mid = any && self.r.entries.iter().any(|e| e.0 != self.r.pc);
+        // Tail jump to a non-split primary body.
+        if let Some((_, name)) = self.primary_target(to) {
+            if has_mid {
+                let (js, jm) = (self.fresh("js"), self.fresh("jm"));
+                let _ = writeln!(self.body, "  br i1 %at_start, label %{js}, label %{jm}");
+                self.label(jm);
+                self.hand_flags(flags, self.flags_in(to));
+                self.call_tail_as_ret(regs, &name, pc);
+                self.label(js);
+            }
+            if !self.returns_normal() {
+                let (on, away) = (self.fresh("tail"), self.fresh("away"));
+                let t = format!("%{on}");
+                let _ = writeln!(
+                    self.body,
+                    "  {t}z = zext i32 {} to i64\n  {t}p = getelementptr i8, ptr %mem, i64 {t}z\n  {t}w = load i32, ptr {t}p, align 1, !tbaa !4\n  {t}ok = icmp eq i32 {t}w, %entry_ret\n  br i1 {t}ok, label %{on}, label %{away}, !prof !5",
+                    regs[ESP]
+                );
+                self.label(away);
+                self.leave(regs, EXIT_JUMP, pc);
+                self.label(on);
+            }
+            self.hand_flags(flags, self.flags_in(to));
+            return self.tail_body(regs, &name, pc);
+        }
+        // Indirect jump, middle entry, split chunk, or unlowered target.
+        let (up, on) = (self.fresh("up"), self.fresh("stay"));
+        let t = format!("%{up}");
+        let _ = writeln!(
+            self.body,
+            "  {t}d = sub i32 {}, %esp\n  {t}a = icmp sgt i32 {t}d, 0",
+            regs[ESP]
+        );
+        let cond = if has_mid {
+            let _ = writeln!(self.body, "  {t}both = and i1 %at_start, {t}a");
+            "both"
+        } else {
+            "a"
+        };
+        let _ = writeln!(
+            self.body,
+            "  br i1 {t}{cond}, label %{up}, label %{on}, !prof !19"
+        );
+        self.label(up);
+        if to.is_none() {
+            if self.returns_flags {
+                self.store_state(S_FLAGS, flags);
+            }
+            // A return by `pop reg; jmp reg` matches the return address from entry.
+            let (back, away) = (self.fresh("back"), self.fresh("away"));
+            let _ = writeln!(
+                self.body,
+                "  {t}r = icmp eq i32 {pc}, %entry_ret\n  br i1 {t}r, label %{back}, label %{away}"
+            );
+            self.label(back);
+            self.leave_normal(regs);
+            self.label(away);
+        }
+        self.leave(regs, EXIT_JUMP, pc);
+        self.label(on);
+        self.hand_flags(flags, self.flags_in(to));
+        let Some(name) = to.and_then(|to| self.body_of(to)) else {
+            // The runtime's wrappers have the depth check, so such jumps nest only so far.
+            let (regs, w) = self.runtime(regs, "i64", "tcir_jump", &[pc]);
+            return self.leave_normalized(&regs, &w);
+        };
+        // Middle entry or split chunk with ESP <= entry ESP.
+        let (stop, go) = (self.fresh("stop"), self.fresh("on"));
+        let limit = self.limit();
+        let _ = writeln!(
+            self.body,
+            "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{go}, !prof !19"
+        );
+        self.label(stop);
+        self.leave(regs, EXIT_UNWIND, pc);
+        self.label(go);
+        let (res_regs, res_st, res_mem, w) = self.call_body_dyn(&name, regs, pc);
+        self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, "%entry_ret");
     }
 
     /// Op::Br or Op::BrIf out of the function.
@@ -389,7 +627,32 @@ impl Lx<'_> {
                 if self.returns_flags {
                     self.store_state(S_FLAGS, &flags);
                 }
-                self.leave(&regs, EXIT_RET, &pc);
+                if self.r.split || (self.mid && self.row().mid_apart) {
+                    self.leave(&regs, EXIT_RET, &pc);
+                } else if self.returns_normal() {
+                    let has_mid = self.mid
+                        && !self.row().mid_apart
+                        && self.r.entries.iter().any(|e| e.0 != self.r.pc);
+                    if has_mid {
+                        let tag = self.fresh("out");
+                        let fp = self.load_ret_fp(&tag);
+                        let _ = writeln!(
+                            self.body,
+                            "  %{tag}z = zext i32 {pc} to i64\n  %{tag}w = select i1 %at_start, i64 0, i64 %{tag}z"
+                        );
+                        let text = self.row().ret_word(
+                            &tag,
+                            &call_args(&regs, "0"),
+                            &format!("%{tag}w"),
+                            &fp,
+                        );
+                        self.body += &text;
+                    } else {
+                        self.leave_normal(&regs);
+                    }
+                } else {
+                    self.leave_checked_ret(&regs, &pc);
+                }
             }
             EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK => self.jump(&regs, &flags, x.kind, &pc, to),
             kind => {
@@ -397,7 +660,7 @@ impl Lx<'_> {
                 // The interpreter's step in place, or its report and panic; a gap's run.
                 let kind = kind.to_string();
                 let (regs, w) = self.runtime(&regs, "i64", "tcir_leave", &[&pc, &kind]);
-                self.leave_with(&regs, &w);
+                self.leave_normalized(&regs, &w);
             }
         }
     }
@@ -407,7 +670,7 @@ impl Lx<'_> {
     pub(super) fn leave_at(&mut self, pc: &str) {
         let regs = self.load_regs();
         let w = self.ask("i64", "tcir_left", &[pc]);
-        self.leave_with(&regs, &w);
+        self.leave_normalized(&regs, &w);
     }
 
     /// On at the block at `pc`, where a plan of this body doesn't hold, in the body that takes
@@ -416,13 +679,30 @@ impl Lx<'_> {
         debug_assert_eq!(self.vmask, 0);
         let regs: Regs = std::array::from_fn(|k| args[k].clone());
         self.store_state(S_FLAGS, &args[FLAGS]);
-        let tag = self.fresh("mid");
         let name = other_entries(self.row(), self.r.pc);
-        self.use_body(&name);
-        let callee = format!("@{name}");
         let pc = (pc as i32).to_string();
-        let text = (self.row()).call(&tag, How::Jump, &callee, &call_args(&regs, &pc));
-        self.body += &text;
+        if self.r.split || (self.mid && self.row().mid_apart) {
+            self.use_body(&name);
+            let tag = self.fresh("mid");
+            let text =
+                (self.row()).call(&tag, How::Jump, &format!("@{name}"), &call_args(&regs, &pc));
+            self.body += &text;
+            return;
+        }
+        // When the function is proved normal_ret, `[%esp]` is still the untouched entry return
+        // address: load it here on the cold bailout path rather than on the hot entry path.
+        let expected = if self.returns_normal() {
+            let mtag = self.fresh("mer");
+            let _ = writeln!(
+                self.body,
+                "  %{mtag}z = zext i32 %esp to i64\n  %{mtag}p = getelementptr i8, ptr %mem, i64 %{mtag}z\n  %{mtag} = load i32, ptr %{mtag}p, align 1, !tbaa !4"
+            );
+            format!("%{mtag}")
+        } else {
+            "%entry_ret".into()
+        };
+        let (res_regs, res_st, res_mem, w) = self.call_body_dyn(&name, &regs, &pc);
+        self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, &expected);
     }
 
     fn constant(&self, v: V) -> Option<u32> {
@@ -482,17 +762,25 @@ impl Lx<'_> {
         (res.regs, Back::Body(tag))
     }
 
-    /// The return protocol. A callee hands back the address it popped, and at `next` the caller
-    /// goes on, under the label this leaves current. Any other word leaves on the cold edge,
-    /// but for a JUMP to `next`: a return that didn't use `ret` (`pop ecx; jmp ecx`), or a
-    /// longjmp to an outer activation of this same call.
+    /// The return protocol. A non-split primary body hands back word 0 on a normal return, and
+    /// at `next` the caller goes on, under the label this leaves current. With any other word
+    /// this activation is over as well and hands it up as it came, with the callee's registers,
+    /// until the trampoline takes it; but a longjmp back to this activation, or its exception
+    /// handler (`BodyFacts::owners`), goes on here, in the function's middle body.
+    ///
+    /// A runtime call (or a split/middle body) still returns `next` on a normal return; on
+    /// mismatch any `EXIT_RET` is promoted to `EXIT_JUMP` before propagating up.
     fn come_back(&mut self, regs: &Regs, back: &Back, next: u32, carried: Carried) {
-        let (go, cold, out) = (self.fresh("ret"), self.fresh("cold"), self.fresh("out"));
+        let (go, cold) = (self.fresh("ret"), self.fresh("cold"));
         let row = self.row();
         let here = match back {
             Back::Body(tag) => {
-                self.body += &row.returned(tag, next);
+                self.body += &row.returned(tag);
                 format!("%{tag}here")
+            }
+            Back::Zero(w) => {
+                let _ = writeln!(self.body, "  {w}here = icmp eq i64 {w}, 0");
+                format!("{w}here")
             }
             Back::Runtime(w) => {
                 let _ = writeln!(self.body, "  {w}here = icmp eq i64 {w}, {next}");
@@ -504,30 +792,13 @@ impl Lx<'_> {
             "  br i1 {here}, label %{go}, label %{cold}, !prof !5"
         );
         self.label(cold);
-        let left = match back {
+        let word = match back {
             Back::Body(tag) => {
-                self.body += &row.left(tag);
-                format!("%{tag}")
+                self.body += &row.word(tag);
+                format!("%{tag}w64")
             }
-            Back::Runtime(w) => {
-                let _ = writeln!(
-                    self.body,
-                    "  {w}k = lshr i64 {w}, 32\n  {w}kind = trunc i64 {w}k to i32\n  {w}pc = trunc i64 {w} to i32"
-                );
-                w.clone()
-            }
+            Back::Zero(w) | Back::Runtime(w) => w.clone(),
         };
-        // C4 must add the ESP test here (ticket 3044). A JUMP to `next` goes on in whichever
-        // activation of this function takes it, the right one or one below it: the same thing,
-        // while a body's host frame holds nothing of the guest's. Once a frame has guest values
-        // of its own, only the activation whose return address was stored just below the new
-        // ESP may take it.
-        let _ = writeln!(
-            self.body,
-            "  %{out}j = icmp eq i32 {left}kind, {EXIT_JUMP}\n  %{out}n = icmp eq i32 {left}pc, {}\n  %{out}h = and i1 %{out}j, %{out}n\n  br i1 %{out}h, label %{go}, label %{out}, !prof !19",
-            next as i32
-        );
-        self.label(out);
         let tag = self.fresh("po");
         self.carry_rest(carried, &tag);
         let pc = self.r.pc;
@@ -535,10 +806,12 @@ impl Lx<'_> {
             let name = other_entries(row, pc);
             let _ = writeln!(
                 self.body,
-                "  %{tag}jump = icmp ne i32 {left}kind, {EXIT_UNWIND}
+                "  %{tag}kind = lshr i64 {word}, 32
+  %{tag}pc = trunc i64 {word} to i32
+  %{tag}jump = icmp ne i64 %{tag}kind, {EXIT_UNWIND}
   br i1 %{tag}jump, label %{tag}check, label %{tag}pass
 {tag}check:
-  %{tag}entry = call i64 @frame_{pc:x}(i32 {left}pc, i32 {}, i32 {})
+  %{tag}entry = call i64 @frame_{pc:x}(i32 %{tag}pc, i32 {}, i32 {})
   %{tag}same = icmp eq i64 %{tag}entry, %activation
   %{tag}known = icmp ne i64 %{tag}entry, -1
   %{tag}ok = and i1 %{tag}same, %{tag}known
@@ -546,15 +819,43 @@ impl Lx<'_> {
 {tag}resume:",
                 regs[ESP], regs[7]
             );
-            self.body += &row.call(
-                &tag,
-                How::Jump,
-                &format!("@{name}"),
-                &call_args(regs, &format!("{left}pc")),
-            );
+            if self.mid && row.mid_apart {
+                self.body += &row.call(
+                    &tag,
+                    How::Jump,
+                    &format!("@{name}"),
+                    &call_args(regs, &format!("%{tag}pc")),
+                );
+            } else if self.mid && !row.mid_apart {
+                let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
+                let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
+                self.label(rm);
+                self.body += &row.call(
+                    &format!("{tag}m"),
+                    How::Jump,
+                    &format!("@{name}"),
+                    &call_args(regs, &format!("%{tag}pc")),
+                );
+                self.label(rs);
+                let (res_regs, res_st, res_mem, res_w) =
+                    self.call_body_dyn(&name, regs, &format!("%{tag}pc"));
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
+            } else {
+                let (res_regs, res_st, res_mem, res_w) =
+                    self.call_body_dyn(&name, regs, &format!("%{tag}pc"));
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
+            }
             self.label(format!("{tag}pass"));
         }
-        self.cold(regs, &format!("{left}kind"), &format!("{left}pc"));
+        // A return elsewhere is a jump from here on: no caller further up may take the
+        // address for the return of its own callee.
+        const { assert!(EXIT_RET | EXIT_JUMP == EXIT_JUMP && EXIT_UNWIND & EXIT_JUMP != 0) };
+        let _ = writeln!(
+            self.body,
+            "  %{tag}up = or i64 {word}, {}",
+            u64::from(EXIT_JUMP) << 32
+        );
+        self.leave_with(regs, &format!("%{tag}up"));
         self.label(go);
     }
 
@@ -577,25 +878,27 @@ impl Lx<'_> {
     }
 
     /// The bodies of the targets predicted for the call `c` through a pointer
-    /// (`Links::predicted`), each with its pc; a target without a body here is left out.
+    /// (`Links::predicted`), each with its pc; a target without a non-split primary body here
+    /// is left out.
     fn predicted_bodies(&self, c: &Call) -> Vec<(u32, String)> {
         let Some(pcs) = self.predicted.and_then(|m| m.get(&c.exit.at)) else {
             return vec![];
         };
         (pcs.iter())
-            .filter(|&&pc| self.owner(pc) == Some(pc))
-            .filter_map(|&pc| Some((pc, self.body_of(pc)?)))
+            .filter_map(|&pc| self.primary_target(Some(pc)))
             .collect()
     }
 
     /// A call through a pointer with predicted targets: the target is compared with each, and
     /// one of them is called directly, the registers in host registers, as a direct call is.
-    /// Any other target goes through the runtime (`call_runtime`). All come back with a word.
+    /// Any other target goes through the runtime (`call_runtime`). All come back with word 0 on
+    /// normal return (`Back::Zero`).
     fn call_predicted(
         &mut self,
         me: &str,
         regs: &Regs,
         t: &str,
+        next: u32,
         bodies: &[(u32, String)],
         carried: Carried,
     ) -> (Regs, Back) {
@@ -649,7 +952,14 @@ impl Lx<'_> {
         }
         self.label(miss);
         let (back, word) = self.call_runtime(regs, None, t);
-        incoming.push((back, word, self.cur.clone()));
+        let mtag = self.fresh("missw");
+        const { assert!(EXIT_RET | EXIT_JUMP == EXIT_JUMP && EXIT_UNWIND & EXIT_JUMP != 0) };
+        let _ = writeln!(
+            self.body,
+            "  %{mtag}h = icmp eq i64 {word}, {next}\n  %{mtag}u = or i64 {word}, {}\n  %{mtag} = select i1 %{mtag}h, i64 0, i64 %{mtag}u",
+            u64::from(EXIT_JUMP) << 32
+        );
+        incoming.push((back, format!("%{mtag}"), self.cur.clone()));
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(join.clone());
         let regs: Regs = std::array::from_fn(|k| {
@@ -668,7 +978,7 @@ impl Lx<'_> {
         if state {
             self.body += STATE_MARK;
         }
-        (regs, Back::Runtime(word))
+        (regs, Back::Zero(word))
     }
 
     /// tc's call in this form. A lowered callee is called by its body, anything else through the runtime.
@@ -709,14 +1019,24 @@ impl Lx<'_> {
                 self.use_body(name);
                 self.count_call(1);
             }
-            let back = self.call_body(name, &regs, t);
+            let (res_regs, back) = self.call_body(name, &regs, t);
             if leaf.is_none() {
                 self.count_call(-1);
             }
-            back
+            let normal_callee = leaf.is_some() || self.primary_target(Some(t)).is_some();
+            let back = if normal_callee {
+                back
+            } else {
+                let Back::Body(ctag) = back else {
+                    unreachable!()
+                };
+                self.body += &self.row().word(&ctag);
+                Back::Runtime(format!("%{ctag}w64"))
+            };
+            (res_regs, back)
         } else if !predicted.is_empty() {
             let t = self.val(c.exit.pc);
-            self.call_predicted(me, &regs, &t, &predicted, carried)
+            self.call_predicted(me, &regs, &t, next, &predicted, carried)
         } else {
             let t = self.val(c.exit.pc);
             let (regs, word) = self.call_runtime(&regs, target, &t);
@@ -766,25 +1086,26 @@ impl Lx<'_> {
     }
 }
 
-/// The body every cold edge jumps to: out with the kind the edge stored and the pc it passed. A
-/// return that no call took becomes a jump, so that no caller further up takes the word for a
-/// return of its own callee. Each module that needs it has it, and the linker keeps one.
-fn shared(row: &Row) -> String {
-    let regs: Regs = REGS.map(|r| format!("%{r}"));
-    let mut s = format!("${COLD} = comdat any\n");
-    s += &row.define_as(COLD, "linkonce_odr hidden ", " noinline comdat");
-    let _ = writeln!(
-        s,
-        "  %left = getelementptr i8, ptr %st, i64 {LEFT_OFF}
-  %kind = load i32, ptr %left, align 4
-  %ret = icmp eq i32 %kind, {EXIT_RET}
-  %up = select i1 %ret, i32 {EXIT_JUMP}, i32 %kind
-  %hi = zext i32 %up to i64
-  %hi32 = shl i64 %hi, 32
-  %lo = zext i32 %pc_in to i64
-  %w = or i64 %hi32, %lo"
-    );
-    s + &row.ret_word("o", &call_args(&regs, "0"), "%w", "poison") + "}\n"
+/// Prepend `%at_start` and `%entry_ret` to `entry` when any block references them.
+pub(super) fn prepend_entry_ret(
+    row: Option<&Row>,
+    pc: u32,
+    entry: &mut String,
+    blocks: &[&mut String],
+) {
+    if row.is_none() {
+        return;
+    }
+    let mut head = String::new();
+    if blocks.iter().any(|b| b.contains("%at_start")) {
+        let _ = writeln!(head, "  %at_start = icmp eq i32 %pc_in, {}", pc as i32);
+    }
+    if blocks.iter().any(|b| b.contains("%entry_ret")) {
+        head += "  %er_z = zext i32 %esp to i64\n  %er_p = getelementptr i8, ptr %mem, i64 %er_z\n  %entry_ret = load i32, ptr %er_p, align 1, !tbaa !4\n";
+    }
+    if !head.is_empty() {
+        entry.insert_str(0, &head);
+    }
 }
 
 /// The text after a function's head: `entry` and its blocks. Where callees hand the state
@@ -888,8 +1209,9 @@ fn rename(text: &str, mut new: impl FnMut(&str) -> Option<String>) -> String {
 
 /// `t_X`: the function as Rust calls it, with the registers in the state: the trampoline, the
 /// runtime's callbacks and the interpreter enter by it. Whether a body for the middle exists
-/// (`mid`), and whether the first takes any entry (`any`).
-pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool) -> String {
+/// (`mid`), whether the first takes any entry (`any`), and whether this is a split chunk
+/// (`split`, which never returns word 0).
+pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool, split: bool) -> String {
     let mut s = format!("define i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n");
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
@@ -899,8 +1221,15 @@ pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool) -> String {
         );
     }
     let regs: Regs = REGS.map(|r| format!("%{r}"));
-    let run = |tag: &str, name: String| {
-        let mut s = row.call(
+    let run = |tag: &str, name: String, expect_zero: bool| {
+        let mut s = String::new();
+        if expect_zero {
+            let _ = writeln!(
+                s,
+                "  %{tag}ez = zext i32 %esp to i64\n  %{tag}ep = getelementptr i8, ptr %mem, i64 %{tag}ez\n  %{tag}er = load i32, ptr %{tag}ep, align 1, !tbaa !4\n  %{tag}er64 = zext i32 %{tag}er to i64"
+            );
+        }
+        s += &row.call(
             tag,
             How::FromC,
             &format!("@{name}"),
@@ -917,30 +1246,40 @@ pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool) -> String {
                 param_off(k as u32)
             );
         }
-        // A jump that no caller took goes on at the trampoline.
-        s + &row.word(tag)
-            + &format!(
-                "  %{tag}w32 = lshr i64 %{tag}w64, 32
+        // A jump that no caller took goes on at the trampoline. Word 0 is a normal return to
+        // the return address saved at entry ESP.
+        s += &row.word(tag);
+        let _ = writeln!(
+            s,
+            "  %{tag}w32 = lshr i64 %{tag}w64, 32
   %{tag}jump = icmp eq i64 %{tag}w32, {EXIT_JUMP}
   %{tag}bare = and i64 %{tag}w64, 4294967295
   %{tag}up = or i64 %{tag}bare, {}
-  %{tag}ret = select i1 %{tag}jump, i64 %{tag}up, i64 %{tag}w64
-  ret i64 %{tag}ret\n",
-                u64::from(EXIT_UNWIND) << 32
-            )
+  %{tag}non0 = select i1 %{tag}jump, i64 %{tag}up, i64 %{tag}w64",
+            u64::from(EXIT_UNWIND) << 32
+        );
+        if expect_zero {
+            let _ = writeln!(
+                s,
+                "  %{tag}norm = icmp eq i64 %{tag}w64, 0\n  %{tag}ret = select i1 %{tag}norm, i64 %{tag}er64, i64 %{tag}non0\n  ret i64 %{tag}ret"
+            );
+        } else {
+            let _ = writeln!(s, "  ret i64 %{tag}non0");
+        }
+        s
     };
     if any {
-        return s + &run("a", symbol(pc)) + "}\n\n";
+        return s + &run("a", symbol(pc), !split) + "}\n\n";
     }
     let _ = write!(
         s,
         "  %start = icmp eq i32 %pc_in, {}\n  br i1 %start, label %first, label %middle, !prof !5\nfirst:\n",
         pc as i32
     );
-    s += &run("a", symbol(pc));
+    s += &run("a", symbol(pc), !split);
     s += "middle:\n";
     s += &if mid {
-        run("m", mid_symbol(pc))
+        run("m", mid_symbol(pc), false)
     } else {
         // No block of the function that anything enters.
         format!(
@@ -986,7 +1325,7 @@ pub(super) fn emit_bodies(
             leaves,
             links,
         );
-        *out += &wrapper(row, r.pc, false, true);
+        *out += &wrapper(row, r.pc, false, true, r.split);
         return;
     }
     let plan = (vec_mask(r) & TC_X87 == 0)
@@ -1011,7 +1350,7 @@ pub(super) fn emit_bodies(
         let mode = EntryMode::OtherEntry;
         emit_with(out, r, tc, decls, mode, native_sse, leaves, links);
     }
-    *out += &wrapper(row, r.pc, mid, false);
+    *out += &wrapper(row, r.pc, mid, false, r.split);
 }
 
 /// The entries of a leaf at which its copies in its callers' modules go on in the leaf's own
@@ -1033,7 +1372,7 @@ pub(super) fn copy_goes_on_at(
 }
 
 /// The declarations a module of bodies needs: not of what it has itself.
-pub(super) fn declarations(row: &Row, text: &mut String, decls: &mut Vec<String>) {
+pub(super) fn declarations(text: &str, decls: &mut Vec<String>) {
     let name = |line: &str| Some(line.split_once('@')?.1.split_once('(')?.0.to_string());
     let have: std::collections::HashSet<String> = (text.lines())
         .filter(|l| l.starts_with("define "))
@@ -1050,11 +1389,509 @@ pub(super) fn declarations(row: &Row, text: &mut String, decls: &mut Vec<String>
             decls.push(d.into());
         }
     }
-    let cold = decls.iter().any(|d| name(d).as_deref() == Some(COLD));
-    decls.retain(|d| name(d).is_none_or(|n| n != COLD && !have.contains(&n)));
-    if cold {
-        *text += &shared(row);
+    decls.retain(|d| name(d).is_none_or(|n| !have.contains(&n)));
+}
+
+/// Prove which non-split functions may return word 0 at every `EXIT_RET` without comparing the
+/// popped address against `[entry_esp]`: every reachable `EXIT_RET` pops `[entry_esp]` directly,
+/// every tail jump leaves at `entry_esp` to another proved function, and nothing visible through
+/// `ESP` or `EBP` writes or escapes `[entry_esp, entry_esp+4)`.
+pub fn prove_normal_returns<'a>(regions: impl IntoIterator<Item = &'a Region>) -> BTreeSet<u32> {
+    const EBP: usize = 7;
+    const EDI: usize = 5;
+    const ROUNDS: usize = 40;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Av {
+        Entry(u8, i32),
+        Const(u32),
+        Stack,
+        Other,
     }
+    impl Av {
+        fn stacky(self) -> bool {
+            matches!(self, Av::Entry(r, _) if r as usize == ESP || r as usize == EBP)
+                || matches!(self, Av::Stack)
+        }
+        fn join(self, other: Av) -> Av {
+            if self == other {
+                self
+            } else if self.stacky() || other.stacky() {
+                Av::Stack
+            } else {
+                Av::Other
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct St {
+        regs: [Av; 8],
+        saved_ebp: Option<i32>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Clean {
+        Unseen,
+        Known(i32),
+        Varies,
+        Unsafe,
+    }
+    impl Clean {
+        fn merge(self, other: Clean) -> Clean {
+            match (self, other) {
+                (Clean::Unsafe, _) | (_, Clean::Unsafe) => Clean::Unsafe,
+                (Clean::Varies, _) | (_, Clean::Varies) => Clean::Varies,
+                (Clean::Unseen, x) | (x, Clean::Unseen) => x,
+                (Clean::Known(a), Clean::Known(b)) if a == b => Clean::Known(a),
+                _ => Clean::Varies,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Sum {
+        clean: Clean,
+        keeps_ebp: bool,
+        max_arg_write: i32,
+    }
+    const UNSAFE: Sum = Sum {
+        clean: Clean::Unsafe,
+        keeps_ebp: false,
+        max_arg_write: i32::MAX,
+    };
+
+    let all: Vec<&Region> = regions.into_iter().collect();
+    let mut block_owners: HashMap<u32, u32> = HashMap::new();
+    let mut shared_funcs: BTreeSet<u32> = BTreeSet::new();
+    for r in &all {
+        for b in &r.blocks {
+            if let Some(&prev) = block_owners.get(&b.pc) {
+                if prev != r.pc {
+                    shared_funcs.insert(prev);
+                    shared_funcs.insert(r.pc);
+                }
+            } else {
+                block_owners.insert(b.pc, r.pc);
+            }
+        }
+    }
+
+    let mut by_pc: BTreeMap<u32, &Region> = BTreeMap::new();
+    for &r in &all {
+        if r.split || r.dos || shared_funcs.contains(&r.pc) {
+            continue;
+        }
+        let has_fs = r
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, Op::LoadState(o) if *o == S_FS));
+        if !has_fs {
+            by_pc.insert(r.pc, r);
+        }
+    }
+
+    let mut sums: BTreeMap<u32, Sum> = by_pc
+        .keys()
+        .map(|&pc| {
+            (
+                pc,
+                Sum {
+                    clean: Clean::Unseen,
+                    keeps_ebp: true,
+                    max_arg_write: 0,
+                },
+            )
+        })
+        .collect();
+
+    let check_store_addr =
+        |addr: Av, size: Option<i32>, st: &mut St, bad: &mut bool, max_arg: &mut i32| match (
+            addr, size,
+        ) {
+            (Av::Entry(r, d), Some(n)) if r as usize == ESP => {
+                if let Some(hi) = d.checked_add(n) {
+                    if d < 4 && hi > 0 {
+                        *bad = true;
+                    }
+                    if hi > 4 {
+                        *max_arg = (*max_arg).max(hi);
+                    }
+                    if st
+                        .saved_ebp
+                        .is_some_and(|se| d < se.saturating_add(4) && hi > se)
+                    {
+                        st.saved_ebp = None;
+                    }
+                } else {
+                    *bad = true;
+                }
+            }
+            (a, _) if a.stacky() => {
+                *bad = true;
+                st.saved_ebp = None;
+                *max_arg = i32::MAX;
+            }
+            _ => {}
+        };
+
+    let check_escape = |v: Av, st: &mut St, bad: &mut bool, max_arg: &mut i32| match v {
+        Av::Entry(r, d) if r as usize == ESP => {
+            if (0..4).contains(&d) {
+                *bad = true;
+                *max_arg = i32::MAX;
+            } else if d >= 4 {
+                *max_arg = i32::MAX;
+            } else if st.saved_ebp == Some(d) {
+                st.saved_ebp = None;
+            }
+        }
+        Av::Stack => {
+            *bad = true;
+            st.saved_ebp = None;
+            *max_arg = i32::MAX;
+        }
+        _ => {}
+    };
+
+    for round in 0..=ROUNDS {
+        let mut changed = false;
+        let prev = sums.clone();
+        for (&pc, &r) in &by_pc {
+            if prev[&pc] == UNSAFE {
+                continue;
+            }
+            let entry_b = start(r) as usize;
+            let mut states: Vec<Option<St>> = vec![None; r.blocks.len()];
+            states[entry_b] = Some(St {
+                regs: std::array::from_fn(|k| Av::Entry(k as u8, 0)),
+                saved_ebp: None,
+            });
+            let mut todo = vec![entry_b];
+            let mut bad = false;
+            let mut clean = Clean::Unseen;
+            let mut keeps_ebp = true;
+            let mut max_arg = 0i32;
+            let mut vals: Vec<Av> = Vec::new();
+
+            while let Some(bi) = todo.pop() {
+                let mut st = states[bi].unwrap();
+                let ops = &r.blocks[bi].ops;
+                vals.clear();
+                vals.reserve(ops.len());
+                let push_edge = |to: usize,
+                                 next_st: St,
+                                 states: &mut [Option<St>],
+                                 todo: &mut Vec<usize>| {
+                    match &mut states[to] {
+                        None => {
+                            states[to] = Some(next_st);
+                            todo.push(to);
+                        }
+                        Some(old) => {
+                            let joined = St {
+                                regs: std::array::from_fn(|k| old.regs[k].join(next_st.regs[k])),
+                                saved_ebp: if old.saved_ebp == next_st.saved_ebp {
+                                    old.saved_ebp
+                                } else {
+                                    None
+                                },
+                            };
+                            if joined != *old {
+                                *old = joined;
+                                todo.push(to);
+                            }
+                        }
+                    }
+                };
+
+                for op in ops {
+                    let v = match op {
+                        Op::Param(k) if (*k as usize) < 8 => st.regs[*k as usize],
+                        Op::Const(c) => Av::Const(*c),
+                        Op::Bin(Bin::Add, x, y) => match (vals[*x as usize], vals[*y as usize]) {
+                            (Av::Entry(r, d), Av::Const(c)) | (Av::Const(c), Av::Entry(r, d)) => {
+                                Av::Entry(r, d.wrapping_add(c as i32))
+                            }
+                            (Av::Const(a), Av::Const(b)) => Av::Const(a.wrapping_add(b)),
+                            (a, b) if a.stacky() || b.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        },
+                        Op::Bin(Bin::Sub, x, y) => match (vals[*x as usize], vals[*y as usize]) {
+                            (Av::Entry(r, d), Av::Const(c)) => {
+                                Av::Entry(r, d.wrapping_sub(c as i32))
+                            }
+                            (Av::Entry(r1, d1), Av::Entry(r2, d2)) if r1 == r2 => {
+                                Av::Const(d1.wrapping_sub(d2) as u32)
+                            }
+                            (Av::Const(a), Av::Const(b)) => Av::Const(a.wrapping_sub(b)),
+                            (a, _) if a.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        },
+                        Op::Bin(_, x, y) => {
+                            if vals[*x as usize].stacky() || vals[*y as usize].stacky() {
+                                Av::Stack
+                            } else {
+                                Av::Other
+                            }
+                        }
+                        Op::Select(_, x, y) => vals[*x as usize].join(vals[*y as usize]),
+                        Op::Load { size: 4, addr, .. } => match vals[*addr as usize] {
+                            Av::Entry(r, d) if r as usize == ESP && st.saved_ebp == Some(d) => {
+                                Av::Entry(EBP as u8, 0)
+                            }
+                            _ => Av::Other,
+                        },
+                        Op::Store { size, addr, val } => {
+                            let a = vals[*addr as usize];
+                            let v = vals[*val as usize];
+                            if *size == 4
+                                && matches!(a, Av::Entry(r, d) if r as usize == ESP && d < 0)
+                                && v == Av::Entry(EBP as u8, 0)
+                                && st.saved_ebp.is_none()
+                            {
+                                let Av::Entry(_, d) = a else { unreachable!() };
+                                st.saved_ebp = Some(d);
+                            } else {
+                                check_store_addr(
+                                    a,
+                                    Some(*size as i32),
+                                    &mut st,
+                                    &mut bad,
+                                    &mut max_arg,
+                                );
+                            }
+                            check_escape(v, &mut st, &mut bad, &mut max_arg);
+                            Av::Other
+                        }
+                        Op::RepStr { state, .. } => {
+                            check_store_addr(
+                                vals[state[EDI] as usize],
+                                None,
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            Av::Other
+                        }
+                        Op::FpuImage(_, addr) => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                None,
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            Av::Other
+                        }
+                        Op::Swap { size, addr, .. }
+                        | Op::Locked { size, addr, .. }
+                        | Op::CmpXchg { size, addr, .. } => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(*size as i32),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            Av::Other
+                        }
+                        Op::CmpXchg8 { addr, .. } => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(8),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            Av::Other
+                        }
+                        Op::MaskMov { addr, .. } => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(4),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            Av::Other
+                        }
+                        Op::DivError { .. }
+                        | Op::Fallback { .. }
+                        | Op::Ext { .. }
+                        | Op::Dos { .. } => {
+                            bad = true;
+                            st.saved_ebp = None;
+                            max_arg = i32::MAX;
+                            Av::Other
+                        }
+                        Op::Call(c) => {
+                            let esp = vals[c.exit.state[ESP] as usize];
+                            for k in (0..8).filter(|&k| k != ESP) {
+                                check_escape(
+                                    vals[c.exit.state[k] as usize],
+                                    &mut st,
+                                    &mut bad,
+                                    &mut max_arg,
+                                );
+                            }
+                            let Av::Entry(r_sp, d) = esp else {
+                                bad = true;
+                                max_arg = i32::MAX;
+                                st.saved_ebp = None;
+                                vals.push(Av::Other);
+                                continue;
+                            };
+                            if r_sp as usize != ESP || d > 0 {
+                                bad = true;
+                                max_arg = i32::MAX;
+                                st.saved_ebp = None;
+                                vals.push(Av::Other);
+                                continue;
+                            }
+                            let callee = match vals[c.exit.pc as usize] {
+                                Av::Const(t) => prev.get(&t).copied(),
+                                _ => None,
+                            };
+                            let Some(csum) = callee else {
+                                bad = true;
+                                max_arg = i32::MAX;
+                                st.saved_ebp = None;
+                                vals.push(Av::Other);
+                                continue;
+                            };
+                            let reach = d.saturating_sub(4).saturating_add(csum.max_arg_write);
+                            if reach > 0 {
+                                bad = true;
+                            }
+                            if reach > 4 {
+                                max_arg = max_arg.max(reach);
+                            }
+                            if st.saved_ebp.is_some_and(|se| d > se || reach > se) {
+                                st.saved_ebp = None;
+                            }
+                            if let Some(to) = c.cont {
+                                match csum.clean {
+                                    Clean::Unseen => {}
+                                    Clean::Known(n) => {
+                                        let mut regs = [Av::Other; 8];
+                                        regs[ESP] = Av::Entry(ESP as u8, d.wrapping_add(n));
+                                        regs[EBP] = if csum.keeps_ebp {
+                                            vals[c.exit.state[EBP] as usize]
+                                        } else {
+                                            Av::Stack
+                                        };
+                                        push_edge(
+                                            to as usize,
+                                            St {
+                                                regs,
+                                                saved_ebp: st.saved_ebp,
+                                            },
+                                            &mut states,
+                                            &mut todo,
+                                        );
+                                    }
+                                    Clean::Varies | Clean::Unsafe => {
+                                        bad = true;
+                                    }
+                                }
+                            }
+                            Av::Other
+                        }
+                        Op::Br(t) | Op::BrIf(_, t) => {
+                            match t {
+                                Target::Block(e) => {
+                                    let regs = std::array::from_fn(|k| vals[e.args[k] as usize]);
+                                    push_edge(
+                                        e.to as usize,
+                                        St {
+                                            regs,
+                                            saved_ebp: st.saved_ebp,
+                                        },
+                                        &mut states,
+                                        &mut todo,
+                                    );
+                                }
+                                Target::Out(x) => match x.kind {
+                                    EXIT_RET => {
+                                        let pops_entry = matches!(
+                                            ops.get(x.pc as usize),
+                                            Some(Op::Load { size: 4, addr, .. })
+                                                if vals[*addr as usize] == Av::Entry(ESP as u8, 0)
+                                        );
+                                        if pops_entry
+                                            && let Av::Entry(r_sp, n) = vals[x.state[ESP] as usize]
+                                            && r_sp as usize == ESP
+                                            && n >= 4
+                                        {
+                                            clean = clean.merge(Clean::Known(n - 4));
+                                            if vals[x.state[EBP] as usize]
+                                                != Av::Entry(EBP as u8, 0)
+                                            {
+                                                keeps_ebp = false;
+                                            }
+                                        } else {
+                                            bad = true;
+                                        }
+                                    }
+                                    EXIT_JUMP | EXIT_NEXT => {
+                                        if let Av::Const(t) = vals[x.pc as usize]
+                                            && vals[x.state[ESP] as usize]
+                                                == Av::Entry(ESP as u8, 0)
+                                            && let Some(&tsum) = prev.get(&t)
+                                        {
+                                            max_arg = max_arg.max(tsum.max_arg_write);
+                                            clean = clean.merge(tsum.clean);
+                                            if tsum.clean == Clean::Unsafe {
+                                                bad = true;
+                                            }
+                                            if !tsum.keeps_ebp
+                                                || vals[x.state[EBP] as usize]
+                                                    != Av::Entry(EBP as u8, 0)
+                                            {
+                                                keeps_ebp = false;
+                                            }
+                                        } else {
+                                            bad = true;
+                                            max_arg = i32::MAX;
+                                        }
+                                    }
+                                    EXIT_TRAP | EXIT_GAP | EXIT_GUARD | EXIT_UNWIND
+                                    | EXIT_ENTRY => {}
+                                    _ => bad = true,
+                                },
+                            }
+                            Av::Other
+                        }
+                        _ => Av::Other,
+                    };
+                    vals.push(v);
+                }
+            }
+
+            let next = if bad {
+                UNSAFE
+            } else {
+                Sum {
+                    clean,
+                    keeps_ebp,
+                    max_arg_write: max_arg,
+                }
+            };
+            if next != prev[&pc] {
+                sums.insert(pc, if round == ROUNDS { UNSAFE } else { next });
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    sums.into_iter()
+        .filter_map(|(pc, s)| matches!(s.clean, Clean::Known(_) | Clean::Varies).then_some(pc))
+        .collect()
 }
 
 /// Which blocks can be reached from those in `from`.

@@ -163,11 +163,12 @@ fn own_words_are_told_apart() {
         return;
     };
     let ll = self::body(&l, 0);
-    // Only the return address is read: every other word was stored here.
+    // Not even the return address is read: normal return hands back word 0, and every other
+    // word was stored here.
     let loads = ll
         .lines()
         .filter(|l| l.contains("!alias.scope") && l.contains(" load "));
-    assert_eq!(loads.count(), 1, "{ll}");
+    assert_eq!(loads.count(), 0, "{ll}");
 }
 
 /// An argument whose address is stored is written through the pointer.
