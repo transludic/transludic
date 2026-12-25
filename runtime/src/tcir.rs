@@ -189,7 +189,7 @@ pub fn call_leaf(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     if entry != func {
         return call_leaf_side(ctx, entry, func, t);
     }
-    ctx.cpu.flags = crate::Flags::empty();
+    ctx.cpu.flags = crate::Flags::from_bits_retain(crate::Flags::FIXED_1);
     let mem = ctx.memory.base_ptr();
     let result = unsafe { t(cpu_ptr(ctx), mem, entry) };
     if (result >> 32) as u32 == EXIT_RET {
@@ -219,7 +219,7 @@ fn call_leaf_side(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 #[inline(always)]
 pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     if entry == func {
-        ctx.cpu.flags = crate::Flags::empty();
+        ctx.cpu.flags = crate::Flags::from_bits_retain(crate::Flags::FIXED_1);
     }
     run(ctx, entry, func, t)
 }
@@ -263,7 +263,9 @@ pub fn enter_body(
         return entry;
     }
     match flags {
-        crate::codemap::IR_FLAGS_CLEAR => ctx.cpu.flags = crate::Flags::empty(),
+        crate::codemap::IR_FLAGS_CLEAR => {
+            ctx.cpu.flags = crate::Flags::from_bits_retain(crate::Flags::FIXED_1);
+        }
         crate::codemap::IR_FLAGS_CLEAR_DF => ctx.cpu.flags.remove(crate::Flags::DF),
         _ => {}
     }
@@ -321,7 +323,8 @@ fn translated_exit_kinds() {
     // refuses each of the others by number. (EXIT_GAP and EXIT_GUARD run the interpreter:
     // theseus-jit tests_tcexec.rs tc_ir_gap_returns.)
     let mut seen = 0;
-    for (entry, flags) in [(0x1000, Flags::empty()), (0x1010, Flags::DF | Flags::CF)] {
+    let cleared = Flags::from_bits_retain(Flags::FIXED_1);
+    for (entry, flags) in [(0x1000, cleared), (0x1010, Flags::DF | Flags::CF)] {
         for (kind, name) in exit_kind::ALL {
             let next = match kind {
                 EXIT_RET | EXIT_UNWIND | EXIT_KEPT => Some(PC),
@@ -378,7 +381,7 @@ fn translated_exit_kinds() {
     }
     let sentinel = 0x1234usize as *const u8;
     for (mode, want_flags) in [
-        (crate::codemap::IR_FLAGS_CLEAR, Flags::empty()),
+        (crate::codemap::IR_FLAGS_CLEAR, cleared),
         (crate::codemap::IR_FLAGS_CLEAR_DF, Flags::CF),
         (crate::codemap::IR_FLAGS_KEEP, Flags::DF | Flags::CF),
     ] {
