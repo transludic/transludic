@@ -217,6 +217,8 @@ fn the_image_is_as_described() {
 /// The runs: three relocated dwords 4 bytes apart are a table, two are not (an instruction's
 /// displacement and immediate), and 5 bytes apart is not in a row.
 #[test]
+// Comparing single-range slices against `pointer_runs` output.
+#[allow(clippy::single_range_in_vec_init)]
 fn three_relocated_dwords_in_a_row_are_a_table() {
     let code = |a: u32| (0x1000..0x2000).contains(&a);
     let runs = |relocated: &[u32]| pointer_runs(relocated, code);

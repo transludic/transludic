@@ -252,6 +252,8 @@ fn run(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 /// per the entry's rule (`IR_FLAGS_*`), invokes the shared LLVM adapter `tcir_enter(st, mem,
 /// entry, body)`, and handles non-RET exits. Replaces per-function `f_X` wrappers on x86-64.
 #[inline(never)]
+// `body` is a compiled IR body function pointer from `IrBodies`, matching `pub fn enter`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn enter_body(
     ctx: &mut Context,
     entry: u32,
