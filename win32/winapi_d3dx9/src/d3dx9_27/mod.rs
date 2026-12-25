@@ -1087,7 +1087,8 @@ pub mod ID3DXEffectCompiler {
         _bytes: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetValue");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; void *data; UINT bytes)
@@ -1107,7 +1108,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetBool(_ctx: &mut Context, _this: u32, _parameter: u32, _b: u32) -> u32 {
         note("ID3DXEffectCompiler::SetBool");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; BOOL* b)
@@ -1127,7 +1129,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetBoolArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; BOOL* b; UINT count)
@@ -1147,7 +1150,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetInt(_ctx: &mut Context, _this: u32, _parameter: u32, _n: u32) -> u32 {
         note("ID3DXEffectCompiler::SetInt");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; INT* n)
@@ -1167,7 +1171,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetIntArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; INT* n; UINT count)
@@ -1187,7 +1192,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetFloat(_ctx: &mut Context, _this: u32, _parameter: u32, _f: f32) -> u32 {
         note("ID3DXEffectCompiler::SetFloat");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; FLOAT* f)
@@ -1207,7 +1213,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetFloatArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; FLOAT* f; UINT count)
@@ -1227,7 +1234,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetVector(_ctx: &mut Context, _this: u32, _parameter: u32, _vector: u32) -> u32 {
         note("ID3DXEffectCompiler::SetVector");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXVECTOR4* vector)
@@ -1247,7 +1255,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetVectorArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXVECTOR4* vector; UINT count)
@@ -1267,7 +1276,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetMatrix(_ctx: &mut Context, _this: u32, _parameter: u32, _matrix: u32) -> u32 {
         note("ID3DXEffectCompiler::SetMatrix");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX* matrix)
@@ -1287,7 +1297,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetMatrixArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX* matrix; UINT count)
@@ -1313,7 +1324,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetMatrixPointerArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX** matrix; UINT count)
@@ -1338,7 +1350,8 @@ pub mod ID3DXEffectCompiler {
         _matrix: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetMatrixTranspose");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX* matrix)
@@ -1363,7 +1376,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetMatrixTransposeArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX* matrix; UINT count)
@@ -1389,7 +1403,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetMatrixTransposePointerArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX** matrix; UINT count)
@@ -1409,7 +1424,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetString(_ctx: &mut Context, _this: u32, _parameter: u32, _string: u32) -> u32 {
         note("ID3DXEffectCompiler::SetString");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; const char **string)
@@ -1423,7 +1439,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetTexture(_ctx: &mut Context, _this: u32, _parameter: u32, _texture: u32) -> u32 {
         note("ID3DXEffectCompiler::SetTexture");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; struct IDirect3DBaseTexture9 **texture)
@@ -1457,14 +1474,16 @@ pub mod ID3DXEffectCompiler {
         _end: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetArrayRange");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; BOOL literal)
     #[win32_derive::dllexport]
     pub fn SetLiteral(_ctx: &mut Context, _this: u32, _parameter: u32, _literal: u32) -> u32 {
         note("ID3DXEffectCompiler::SetLiteral");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; BOOL* literal)

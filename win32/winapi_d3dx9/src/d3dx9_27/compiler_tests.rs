@@ -105,3 +105,40 @@ fn buffer_query_interface() {
         assert_eq!(ID3DXBuffer::Release(c, buf), 0);
     });
 }
+
+const E_NOTIMPL: u32 = 0x8000_4001;
+
+/// Wine: effect.c ID3DXEffectCompilerImpl_Set* (SetValue ... SetLiteral) are FIXME stubs that
+/// return E_NOTIMPL, as the Get* ones (issue 995).
+#[test]
+fn compiler_setters_are_not_implemented() {
+    in_own_process(
+        concat!(module_path!(), "::compiler_setters_are_not_implemented"),
+        || {
+            let mut ctx = setup();
+            let c = &mut ctx;
+            let k = compiler(c);
+            let (p, d) = (0x5000, 0x5100);
+            use ID3DXEffectCompiler as C;
+            assert_eq!(C::SetValue(c, k, p, d, 4), E_NOTIMPL);
+            assert_eq!(C::SetBool(c, k, p, 1), E_NOTIMPL);
+            assert_eq!(C::SetBoolArray(c, k, p, d, 2), E_NOTIMPL);
+            assert_eq!(C::SetInt(c, k, p, 3), E_NOTIMPL);
+            assert_eq!(C::SetIntArray(c, k, p, d, 2), E_NOTIMPL);
+            assert_eq!(C::SetFloat(c, k, p, 1.5), E_NOTIMPL);
+            assert_eq!(C::SetFloatArray(c, k, p, d, 2), E_NOTIMPL);
+            assert_eq!(C::SetVector(c, k, p, d), E_NOTIMPL);
+            assert_eq!(C::SetVectorArray(c, k, p, d, 2), E_NOTIMPL);
+            assert_eq!(C::SetMatrix(c, k, p, d), E_NOTIMPL);
+            assert_eq!(C::SetMatrixArray(c, k, p, d, 2), E_NOTIMPL);
+            assert_eq!(C::SetMatrixPointerArray(c, k, p, d, 2), E_NOTIMPL);
+            assert_eq!(C::SetMatrixTranspose(c, k, p, d), E_NOTIMPL);
+            assert_eq!(C::SetMatrixTransposeArray(c, k, p, d, 2), E_NOTIMPL);
+            assert_eq!(C::SetMatrixTransposePointerArray(c, k, p, d, 2), E_NOTIMPL);
+            assert_eq!(C::SetString(c, k, p, d), E_NOTIMPL);
+            assert_eq!(C::SetTexture(c, k, p, d), E_NOTIMPL);
+            assert_eq!(C::SetArrayRange(c, k, p, 0, 1), E_NOTIMPL);
+            assert_eq!(C::SetLiteral(c, k, p, 1), E_NOTIMPL);
+        },
+    );
+}
