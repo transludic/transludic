@@ -322,12 +322,14 @@ fn decode_bitmap_to_32bpp(ctx: &mut Context, src: u32) -> HANDLE {
     if bmp.pixels == 0 {
         return tmp;
     }
-    let (dst_pixels, dst_stride) = match gdi32::lock().objects.get(tmp) {
-        Some(gdi32::Object::Bitmap(b)) => (b.pixels, b.stride()),
-        _ => {
-            DeleteObject(ctx, tmp);
-            return HANDLE::null();
-        }
+    // The gdi32 lock ends with this statement: DeleteObject takes it again.
+    let dst = match gdi32::lock().objects.get(tmp) {
+        Some(gdi32::Object::Bitmap(b)) => Some((b.pixels, b.stride())),
+        _ => None,
+    };
+    let Some((dst_pixels, dst_stride)) = dst else {
+        DeleteObject(ctx, tmp);
+        return HANDLE::null();
     };
     let Some(src_bytes) =
         crate::guest::bytes(&ctx.memory, bmp.pixels, bmp.pixels_len()).map(<[u8]>::to_vec)
@@ -846,9 +848,14 @@ fn copy_icon_or_cursor_sized(
     let found = icons()
         .get(&h_icon)
         .map(|i| (i.is_icon, i.hotspot, i.mask, i.color));
+    // Looked up in a statement of its own: making the icon runs without the table's lock.
+    let standin = match found {
+        Some(_) => None,
+        None => standins().by_handle.get(&h_icon).cloned(),
+    };
     let (is_icon, hotspot, mask, color, owns_source) = if let Some(icon) = found {
         (icon.0, icon.1, icon.2, icon.3, false)
-    } else if let Some(standin) = standins().by_handle.get(&h_icon).cloned() {
+    } else if let Some(standin) = standin {
         if let Some((is_icon, hotspot, mask, color)) = resolve_standin(ctx, &standin, target_size) {
             (is_icon, hotspot, mask, color, true)
         } else {

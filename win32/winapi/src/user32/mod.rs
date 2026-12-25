@@ -424,6 +424,8 @@ mod tests_stdctrl;
 #[cfg(test)]
 mod tests_stdctrl_class_c13;
 #[cfg(test)]
+mod tests_stdctrl_long_text;
+#[cfg(test)]
 mod tests_stdctrl_paint_c12;
 #[cfg(test)]
 mod tests_sysparams_c34;

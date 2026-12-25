@@ -1786,7 +1786,8 @@ pub fn SetSystemMenu(ctx: &mut Context, hWnd: HWND, hMenu: HMENU) -> bool {
         return false;
     }
     let hwnd = hWnd.to_raw();
-    if let Some(old) = sys_menus().remove(&hwnd) {
+    let old = sys_menus().remove(&hwnd);
+    if let Some(old) = old {
         DestroyMenu(ctx, old);
     }
     let sys = get_sys_menu(ctx, hWnd, hMenu);
