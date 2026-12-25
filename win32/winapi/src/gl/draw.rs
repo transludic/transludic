@@ -1035,7 +1035,7 @@ impl Front {
     }
 
     /// Room for a draw's blocks, header and scratch, or submit first.
-    fn room(&mut self, scratch: usize) {
+    pub(super) fn room(&mut self, scratch: usize) {
         if self.core.data.len() * 16 + 32768 > DATA_BYTES as usize
             || self.core.hd.len() * 16 + 16 > HD_BYTES as usize
             || self.core.scratch.len() + scratch + 4096 > SCRATCH_BYTES as usize
@@ -1853,7 +1853,7 @@ impl Front {
         pf
     }
 
-    fn pipeline(&mut self, k: &PipeKey) -> H {
+    pub(super) fn pipeline(&mut self, k: &PipeKey) -> H {
         if let Some(&p) = self.pipelines.get(k) {
             return p;
         }

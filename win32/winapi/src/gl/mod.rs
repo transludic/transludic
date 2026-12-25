@@ -23,6 +23,7 @@ pub mod arb;
 pub mod exports;
 pub mod ffp;
 pub mod state;
+mod zs;
 
 use crate::d3d9::format::{self, Convert};
 use crate::d3d9::shader::Stage;
@@ -303,6 +304,8 @@ pub struct Front {
     dummies: [(H, H); DUMMY_DIMS],
     /// Scratch 2D texture for glDrawPixels: (w, h, texture, view).
     pixels_tex: Option<(u32, u32, H, H)>,
+    /// Depth/stencil readback and masked clear resources (zs.rs).
+    zs: Option<zs::ZsResources>,
     bc: bool,
     /// The last blend constant and its number (draw.rs's blend key).
     blend_sent: ([u32; 4], u32),
@@ -424,7 +427,11 @@ impl Front {
         };
         [
             target("rgba8unorm", rt, "gl back buffer"),
-            target("depth24plus-stencil8", TEX_USAGE_RENDER, "gl depth stencil"),
+            target(
+                "depth24plus-stencil8",
+                TEX_USAGE_RENDER | TEX_USAGE_BINDING,
+                "gl depth stencil",
+            ),
             target("rgba8unorm", rt, "gl present"),
         ]
     }
@@ -491,6 +498,7 @@ impl Front {
             samplers: HashMap::new(),
             dummies,
             pixels_tex: None,
+            zs: None,
             bc,
             blend_sent: ([0; 4], 0),
             error: 0,
@@ -1526,44 +1534,60 @@ impl Front {
 
     /// Clear (glClear) the back buffer's planes, in the scissor box if the test is on.
     pub fn clear(&mut self, mask: u32) {
-        let mut flags = 0;
-        if mask & 0x4000 != 0 && self.st.color_mask.iter().any(|&m| m) {
-            if !self.st.color_mask.iter().all(|&m| m) {
-                self.warn("glClear with a partial color mask: all channels cleared".into());
-            }
-            flags |= 1;
-        }
-        if mask & 0x100 != 0 && self.st.depth_mask {
-            flags |= 2;
-        }
-        // The front face's write mask applies (a partial one can't be kept by a clear).
+        let color_bits = self
+            .st
+            .color_mask
+            .iter()
+            .enumerate()
+            .fold(0u8, |m, (i, &b)| m | (b as u8) << i);
+        let clear_color = mask & 0x4000 != 0 && color_bits != 0;
+        let clear_depth = mask & 0x100 != 0 && self.st.depth_mask;
         let smask = self.st.stencil[0].write_mask & 0xff;
-        if mask & 0x400 != 0 && smask != 0 {
-            if smask != 0xff {
-                self.warn("glClear with a partial stencil mask: all bits cleared".into());
-            }
-            flags |= 4;
-        }
-        if flags == 0 {
+        let clear_stencil = mask & 0x400 != 0 && smask != 0;
+        if !clear_color && !clear_depth && !clear_stencil {
             return;
         }
-        self.bind_targets();
-        let rect = if self.st.scissor_test {
+        let sc = if self.st.scissor_test {
             let [x, y, w, h] = self.st.scissor;
             let x0 = x.clamp(0, self.w as i32) as u32;
             let y0 = y.clamp(0, self.h as i32) as u32;
-            let x1 = (x + w).clamp(x0 as i32, self.w as i32) as u32;
-            let y1 = (y + h).clamp(y0 as i32, self.h as i32) as u32;
+            let x1 = x.saturating_add(w).clamp(x0 as i32, self.w as i32) as u32;
+            let y1 = y.saturating_add(h).clamp(y0 as i32, self.h as i32) as u32;
             if x1 == x0 || y1 == y0 {
                 return;
             }
-            if x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h {
-                [0, 0, 0, 0]
-            } else {
-                [x0, y0, x1 - x0, y1 - y0]
-            }
+            [x0, y0, x1 - x0, y1 - y0]
         } else {
+            [0, 0, self.w, self.h]
+        };
+        let partial_color = clear_color && color_bits != 0xf;
+        let partial_stencil = clear_stencil && smask != 0xff;
+        if partial_color || partial_stencil {
+            self.masked_clear(
+                clear_color,
+                clear_depth,
+                clear_stencil,
+                color_bits,
+                smask,
+                sc,
+            );
+            return;
+        }
+        let mut flags = 0;
+        if clear_color {
+            flags |= 1;
+        }
+        if clear_depth {
+            flags |= 2;
+        }
+        if clear_stencil {
+            flags |= 4;
+        }
+        self.bind_targets();
+        let rect = if sc == [0, 0, self.w, self.h] {
             [0, 0, 0, 0]
+        } else {
+            sc
         };
         let c = self.st.clear_color;
         self.core.emit(
@@ -1630,15 +1654,16 @@ impl Front {
         self.frames += 1;
     }
 
-    /// glReadPixels of the back buffer as RGBA bytes, rows from the bottom (GL's order).
-    pub fn read_back(&mut self) -> Vec<u8> {
-        let mut px = vec![0u8; (self.w * self.h * 4) as usize];
+    /// glReadPixels of the back buffer `(0, 0, read_w, read_h)` as RGBA bytes, rows from the
+    /// bottom (GL's order). Reading only up to `(c.x + c.w, c.y + c.h)` avoids copying the full
+    /// framebuffer on 1x1 probes.
+    pub fn read_back_rect(&mut self, read_w: u32, read_h: u32) -> Vec<u8> {
+        let (rw, rh) = (read_w.min(self.w).max(1), read_h.min(self.h).max(1));
+        let mut px = vec![0u8; (rw as usize).saturating_mul(rh as usize).saturating_mul(4)];
         self.core.submit();
         let ptr = self.core.rec.read_ptr(px.as_mut_ptr());
-        self.core.emit(
-            Op::ReadTexture,
-            &[self.back.0, 0, 0, self.w, self.h, 4, ptr],
-        );
+        self.core
+            .emit(Op::ReadTexture, &[self.back.0, 0, 0, rw, rh, 4, ptr]);
         self.core.flush_run();
         self.core.rec.sync();
         px
@@ -1652,6 +1677,10 @@ impl Front {
     /// objects and state carry on (they're the live context's too).
     fn resize_targets(&mut self, w: u32, h: u32) {
         self.core.flush_run();
+        if let Some(mut z) = self.zs.take() {
+            z.drop_targets(&mut self.core);
+            self.zs = Some(z);
+        }
         for (t, v) in [self.back, self.depth, self.present] {
             self.core.emit(Op::Destroy, &[v]);
             self.core.emit(Op::Destroy, &[t]);
@@ -1682,6 +1711,9 @@ impl Front {
         gone.extend(self.modules.drain().map(|(_, m)| m.h));
         if let Some((_, _, tex, view)) = self.pixels_tex.take() {
             gone.extend([view, tex]);
+        }
+        if let Some(z) = self.zs.take() {
+            z.destroy(&mut self.core);
         }
         for (t, v) in [self.back, self.depth, self.present] {
             gone.extend([v, t]);

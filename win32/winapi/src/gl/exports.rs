@@ -1947,17 +1947,27 @@ pub fn glReadPixels(
         with(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
         return;
     }
-    if !crate::opengl32::pack::supported(format, ty) {
+    const GL_STENCIL_INDEX: u32 = 0x1901;
+    const GL_DEPTH_COMPONENT: u32 = 0x1902;
+    let is_zs = matches!(format, GL_DEPTH_COMPONENT | GL_STENCIL_INDEX);
+    if is_zs {
+        if !crate::opengl32::pack::zs_supported(ty) {
+            crate::faked::faked!(
+                "gl",
+                "glReadPixels of depth/stencil with GL_BITMAP or packed type: nothing written"
+            );
+            with(|f| f.warn(format!("glReadPixels of format {format:#x} type {ty:#x}")));
+            return;
+        }
+    } else if !crate::opengl32::pack::supported(format, ty) {
         crate::faked::faked!(
             "gl",
-            "glReadPixels of a depth/stencil/index format or a packed type: nothing written"
+            "glReadPixels of a colour-index format or a packed type: nothing written"
         );
         with(|f| f.warn(format!("glReadPixels of format {format:#x} type {ty:#x}")));
         return;
     }
-    let Some((px, (bw, bh), align)) =
-        with(|f| (f.read_back(), f.size(), f.st.pack_alignment.max(1) as usize))
-    else {
+    let Some(((bw, bh), align)) = with(|f| (f.size(), f.st.pack_alignment.max(1) as usize)) else {
         return;
     };
     // Only the part inside the framebuffer is read and written (opengl32::pack::clip, as
@@ -1969,33 +1979,76 @@ pub fn glReadPixels(
     let Some(c) = crate::opengl32::pack::clip(rx, ry, rw, rh, fb) else {
         return;
     };
-    let Some(n) = c.w.checked_mul(c.h).and_then(|n| n.checked_mul(4)) else {
-        return;
-    };
-    let mut rgba = vec![0u8; n];
-    let bw = bw as usize;
+    let read_w = (c.x as u32).saturating_add(c.w as u32).min(bw);
+    let read_h = (c.y as u32).saturating_add(c.h as u32).min(bh);
+    let rw_stride = read_w as usize;
     let (cx, cy) = (c.x as usize, c.y as usize);
-    let row = c.w.saturating_mul(4);
-    for j in 0..c.h {
-        let k = cy
-            .saturating_add(j)
-            .saturating_mul(bw)
-            .saturating_add(cx)
-            .saturating_mul(4);
-        let at = j.saturating_mul(row);
-        let (Some(p), Some(d)) = (
-            px.get(k..k.saturating_add(row)),
-            rgba.get_mut(at..at.saturating_add(row)),
-        ) else {
-            continue;
+    let rows = if is_zs {
+        let Some(px) = with(|f| {
+            if format == GL_DEPTH_COMPONENT {
+                f.read_depth_rect(read_w, read_h)
+            } else {
+                f.read_stencil_rect(read_w, read_h)
+            }
+        }) else {
+            return;
         };
-        for (o, b) in d.iter_mut().zip(p) {
-            *o = *b;
+        let mut packed = Vec::new();
+        for j in 0..c.h {
+            let row_base = cy
+                .saturating_add(j)
+                .saturating_mul(rw_stride)
+                .saturating_add(cx);
+            for i in 0..c.w {
+                let off = row_base.saturating_add(i).saturating_mul(4);
+                let Some(p) = px.get(off..off.saturating_add(4)) else {
+                    continue;
+                };
+                if format == GL_DEPTH_COMPONENT {
+                    let v = (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2]);
+                    let d = (v as f32 / 16_777_215.0).clamp(0.0, 1.0);
+                    packed.extend_from_slice(&crate::opengl32::pack::depth_bytes(ty, d));
+                } else {
+                    packed.extend_from_slice(&crate::opengl32::pack::stencil_bytes(ty, p[0]));
+                }
+            }
         }
-    }
-    let Some(rows) = crate::opengl32::pack::place(&rgba, c, width as usize, format, ty, align)
-    else {
-        return;
+        let Some(rows) = crate::opengl32::pack::place_single(&packed, c, width as usize, ty, align)
+        else {
+            return;
+        };
+        rows
+    } else {
+        let Some(px) = with(|f| f.read_back_rect(read_w, read_h)) else {
+            return;
+        };
+        let Some(n) = c.w.checked_mul(c.h).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        let mut rgba = vec![0u8; n];
+        let row = c.w.saturating_mul(4);
+        for j in 0..c.h {
+            let k = cy
+                .saturating_add(j)
+                .saturating_mul(rw_stride)
+                .saturating_add(cx)
+                .saturating_mul(4);
+            let at = j.saturating_mul(row);
+            let (Some(p), Some(d)) = (
+                px.get(k..k.saturating_add(row)),
+                rgba.get_mut(at..at.saturating_add(row)),
+            ) else {
+                continue;
+            };
+            for (o, b) in d.iter_mut().zip(p) {
+                *o = *b;
+            }
+        }
+        let Some(rows) = crate::opengl32::pack::place(&rgba, c, width as usize, format, ty, align)
+        else {
+            return;
+        };
+        rows
     };
     // A row past the program's memory: Windows faults in the driver; here the call stops
     // there (guest::bad_pointer).
@@ -2138,3 +2191,7 @@ mod tests_shade_model;
 #[cfg(test)]
 #[path = "tests_draw_pixels.rs"]
 mod tests_draw_pixels;
+
+#[cfg(test)]
+#[path = "tests_zs_read.rs"]
+mod tests_zs_read;
