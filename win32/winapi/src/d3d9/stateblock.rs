@@ -329,8 +329,9 @@ impl StateBlock {
     }
 
     /// CreateStateBlock's (Wine: wined3d stateblock_init for D3DSBT_ALL/PIXELSTATE/
-    /// VERTEXSTATE): the states of the type, captured from the device. None for another type.
-    pub fn of_type(ty: u32, st: &State, refs: &mut Refs) -> Option<StateBlock> {
+    /// VERTEXSTATE): the states of the type, captured from `dev` (or `st.device` if 0).
+    /// None for another type.
+    pub fn of_type(ty: u32, dev: u32, st: &State, refs: &mut Refs) -> Option<StateBlock> {
         let mut b = StateBlock::recording();
         b.v = Values::sized();
         let s = &mut b.saved;
@@ -386,7 +387,7 @@ impl StateBlock {
         if b.saved.lights {
             b.v.lights = st.lights.iter().map(|(&i, &l)| (i, l)).collect();
         }
-        b.capture(st, refs);
+        b.capture(dev, st, refs);
         // "According to the tests, stream offset is not updated in the captured state if the
         // state was captured on state block creation."
         b.store_stream_offset = false;
@@ -404,7 +405,7 @@ impl StateBlock {
     }
 
     /// Wine: wined3d_stateblock_capture: the device's values of the states held.
-    pub fn capture(&mut self, st: &State, refs: &mut Refs) {
+    pub fn capture(&mut self, dev: u32, st: &State, refs: &mut Refs) {
         let (s, v) = (&self.saved, &mut self.v);
         if s.vs && v.vs != st.vertex_shader {
             refs.push((v.vs, st.vertex_shader));
@@ -439,11 +440,26 @@ impl StateBlock {
         if s.material {
             v.material = st.material;
         }
+        let target = if dev != 0 { dev } else { st.device };
         if s.viewport {
-            v.viewport = st.viewport;
+            v.viewport = if target != 0 {
+                st.device_viewport
+                    .get(&target)
+                    .copied()
+                    .unwrap_or(st.viewport)
+            } else {
+                st.viewport
+            };
         }
         if s.scissor {
-            v.scissor = st.scissor;
+            v.scissor = if target != 0 {
+                st.device_scissor
+                    .get(&target)
+                    .copied()
+                    .unwrap_or(st.scissor)
+            } else {
+                st.scissor
+            };
         }
         for (i, cur) in v.streams.iter_mut().enumerate() {
             if !has(s.streams, i) {
@@ -499,7 +515,7 @@ impl StateBlock {
     /// Wine: wined3d_stateblock_apply: set the states held on the device. `refs` gets the
     /// device's binding changes; the render states it changed are returned, for
     /// `flag_render_state` once the state is unlocked.
-    pub fn apply(&self, st: &mut State, refs: &mut Refs) -> Vec<(u32, u32)> {
+    pub fn apply(&self, dev: u32, st: &mut State, refs: &mut Refs) -> Vec<(u32, u32)> {
         let (s, v) = (&self.saved, &self.v);
         if s.vs {
             refs.push((std::mem::replace(&mut st.vertex_shader, v.vs), v.vs));
@@ -552,11 +568,22 @@ impl StateBlock {
         if s.material {
             st.material = v.material;
         }
+        let target = if dev != 0 { dev } else { st.device };
         if s.viewport {
-            st.viewport = v.viewport;
+            if target != 0 {
+                st.device_viewport.insert(target, v.viewport);
+            }
+            if target == 0 || target == st.device {
+                st.viewport = v.viewport;
+            }
         }
         if s.scissor {
-            st.scissor = v.scissor;
+            if target != 0 {
+                st.device_scissor.insert(target, v.scissor);
+            }
+            if target == 0 || target == st.device {
+                st.scissor = v.scissor;
+            }
         }
         for (i, &new) in v.streams.iter().enumerate() {
             if has(s.streams, i) {

@@ -100,11 +100,14 @@ fn sysmem_texture_skips_redundant_uploads_and_keeps_dirty() {
             assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
 
             // Must have uploaded only once (not 3 times) and kept dirty=true for UpdateTexture.
-            let uploads = glbackend::test_tex_uploads(src);
-            if uploads > 0 {
+            // R34: only skip upload-count checks when there is no GL backend; with GL active,
+            // require exact counts (failing if uploads == 0).
+            let has_gl = glbackend::test_has_gl();
+            if has_gl {
                 assert_eq!(
-                    uploads, 1,
-                    "unchanged sysmem texture re-uploaded every draw"
+                    glbackend::test_tex_uploads(src),
+                    1,
+                    "unchanged sysmem texture must upload exactly once"
                 );
             }
             assert!(
@@ -121,7 +124,7 @@ fn sysmem_texture_skips_redundant_uploads_and_keeps_dirty() {
             assert_eq!(IDirect3DDevice9::BeginScene(ctx, dev), S_OK);
             draw_tri(ctx, dev);
             assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
-            if uploads > 0 {
+            if has_gl {
                 assert_eq!(glbackend::test_tex_uploads(src), 1);
             }
 
@@ -159,7 +162,7 @@ fn sysmem_texture_skips_redundant_uploads_and_keeps_dirty() {
             draw_tri(ctx, dev);
             draw_tri(ctx, dev);
             assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
-            if uploads > 0 {
+            if has_gl {
                 assert_eq!(glbackend::test_tex_uploads(src), 2);
             }
             assert!(!lock().objects.get(&surf).unwrap().dirty);
@@ -195,7 +198,7 @@ fn sysmem_texture_skips_redundant_uploads_and_keeps_dirty() {
             assert_eq!(IDirect3DDevice9::BeginScene(ctx, dev), S_OK);
             draw_tri(ctx, dev);
             assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
-            if uploads > 0 {
+            if has_gl {
                 assert_eq!(glbackend::test_tex_uploads(src), 3);
             }
         },

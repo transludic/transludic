@@ -20,6 +20,7 @@ fn setup() -> Context {
         IDirect3DDevice9::VTABLE = ret;
         IDirect3DSurface9::VTABLE = ret;
         IDirect3DSwapChain9::VTABLE = ret;
+        IDirect3DStateBlock9::VTABLE = ret;
     }
     ctx
 }
@@ -136,6 +137,63 @@ fn two_devices_keep_separate_viewport_scissor_and_depth_stencil() {
                 crate::d3d8::IDirect3DDevice8::SetViewport(ctx, dev1, VP),
                 S_OK
             );
+
+            // R2: Clear on dev1 must activate dev1's saved state (DS=0, RT0=rt1, VP=32x24,
+            // SC=[3,4,20,22]) rather than using dev2's globals.
+            assert_eq!(
+                IDirect3DDevice9::Clear(ctx, dev1, 0, 0, 2 /* D3DCLEAR_ZBUFFER */, 0, 1.0, 0),
+                D3DERR_INVALIDCALL,
+                "Clear(ZBUFFER) on dev1 with DS=0 must fail even while dev2 has DS"
+            );
+            assert_eq!(
+                IDirect3DDevice9::Clear(ctx, dev1, 0, 0, 1 /* D3DCLEAR_TARGET */, 0, 1.0, 0),
+                S_OK
+            );
+            {
+                let st = lock();
+                assert_eq!(st.device, dev1);
+                assert_eq!(st.render_targets[0], rt1);
+                assert_eq!(st.depth_stencil, 0);
+                assert_eq!(&st.viewport[..4], &[0, 0, 32, 24]);
+                assert_eq!(st.scissor, [3, 4, 20, 22]);
+            }
+
+            // Switch active device back to dev2 via Clear, then Release dev2: st.device must
+            // fall back to live dev1 so subsequent SetViewport on dev1 takes effect globally.
+            assert_eq!(IDirect3DDevice9::Clear(ctx, dev2, 0, 0, 1, 0, 1.0, 0), S_OK);
+            assert_eq!(lock().device, dev2);
+            IDirect3DSurface9::Release(ctx, ds2);
+            IDirect3DSurface9::Release(ctx, ds2);
+            IDirect3DSurface9::Release(ctx, ds1);
+            assert_eq!(IDirect3DDevice9::Release(ctx, dev2), 0);
+            assert_eq!(lock().device, dev1);
+            ctx.memory
+                .write(VP, [2u32, 3, 28, 20, 0f32.to_bits(), 1f32.to_bits()]);
+            assert_eq!(IDirect3DDevice9::SetViewport(ctx, dev1, VP), S_OK);
+            assert_eq!(&lock().viewport[..4], &[2, 3, 28, 20]);
+
+            // R1: StateBlock::Apply must update per-device viewport & scissor so GetViewport /
+            // GetScissorRect (and d3d8::GetViewport) see the restored values.
+            assert_eq!(
+                IDirect3DDevice9::CreateStateBlock(ctx, dev1, stateblock::D3DSBT_ALL, OUT),
+                S_OK
+            );
+            let sb = ctx.memory.read::<u32>(OUT);
+            ctx.memory
+                .write(VP, [0u32, 0, 16, 16, 0f32.to_bits(), 1f32.to_bits()]);
+            assert_eq!(IDirect3DDevice9::SetViewport(ctx, dev1, VP), S_OK);
+            ctx.memory.write(SC, [0i32, 0, 16, 16]);
+            assert_eq!(IDirect3DDevice9::SetScissorRect(ctx, dev1, SC), S_OK);
+            assert_eq!(IDirect3DStateBlock9::Apply(ctx, sb), S_OK);
+            assert_eq!(IDirect3DDevice9::GetViewport(ctx, dev1, VP), S_OK);
+            assert_eq!(&ctx.memory.read::<[u32; 6]>(VP)[..4], &[2, 3, 28, 20]);
+            assert_eq!(
+                crate::d3d8::IDirect3DDevice8::GetViewport(ctx, dev1, VP),
+                S_OK
+            );
+            assert_eq!(&ctx.memory.read::<[u32; 6]>(VP)[..4], &[2, 3, 28, 20]);
+            assert_eq!(IDirect3DDevice9::GetScissorRect(ctx, dev1, SC), S_OK);
+            assert_eq!(ctx.memory.read::<[i32; 4]>(SC), [3, 4, 20, 22]);
         },
     );
 }

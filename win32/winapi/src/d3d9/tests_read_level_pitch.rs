@@ -93,13 +93,14 @@ fn read_level_uses_aligned_row_pitch() {
                 }
                 assert_eq!(IDirect3DSurface9::UnlockRect(ctx, surf), S_OK);
 
-                // Trigger upload + GL readback via read_level (skip GL readback check only if
-                // running without an EGL backend).
+                // Trigger upload + GL readback via read_level (R34: skip only when no GL
+                // backend is initialized; otherwise require Some).
                 let o = lock().objects.get(&surf).cloned().unwrap();
                 let mut st = lock();
                 let got = read_level(ctx, &mut st, surf, &o);
                 drop(st);
-                if let Some(got) = got {
+                if glbackend::test_has_gl() {
+                    let got = got.expect("read_level returned None with active GL backend");
                     assert_eq!(got.len(), expected.len(), "fmt={fmt:#x} {w}x{h}");
                     for y in 0..h as usize {
                         let row_start = y * (pitch as usize);

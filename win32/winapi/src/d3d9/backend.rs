@@ -5063,6 +5063,11 @@ pub(super) fn test_enable_stats() {
 }
 
 #[cfg(test)]
+pub(super) fn test_has_gl() -> bool {
+    backend_lock().is_some()
+}
+
+#[cfg(test)]
 pub(super) fn test_tex_uploads(owner: u32) -> u32 {
     backend_lock()
         .as_ref()
