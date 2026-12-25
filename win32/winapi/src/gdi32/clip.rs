@@ -260,7 +260,10 @@ pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
     }
     match gdi32::lock().dcs.get_mut(hdc) {
         Some(dc) => dc.save_state(),
-        None => return 0,
+        None => {
+            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+            return 0;
+        }
     }
     crate::faked::faked!(
         "gdi32",
@@ -352,5 +355,27 @@ pub fn Escape(
         "gdi32",
         "Escape: no escape is supported (0), not even Wine's QUERYESCSUPPORT and page-size answers"
     );
+    0
+}
+
+/// ExtEscape: validates the DC and returns 0 (no driver escapes supported, faked).
+// Wine: dlls/gdi32/dc.c ExtEscape -> dlls/win32u/dc.c NtGdiExtEscape
+#[win32_derive::dllexport]
+pub fn ExtEscape(
+    _ctx: &mut Context,
+    hdc: HDC,
+    iEscape: i32,
+    _cjInput: i32,
+    _lpInData: u32,
+    _cjOutput: i32,
+    _lpOutData: u32,
+) -> i32 {
+    const QUERYESCSUPPORT: i32 = 8;
+    if gdi32::lock().dcs.get(hdc).is_none() {
+        return 0;
+    }
+    if iEscape != QUERYESCSUPPORT {
+        crate::faked::faked!("gdi32", "ExtEscape: no driver escape is supported (0)");
+    }
     0
 }

@@ -34,6 +34,27 @@ struct Header {
 }
 
 fn read_header(ctx: &Context, info: u32) -> Option<(u32, Header)> {
+    let head = crate::guest::bytes(&ctx.memory, info, 4)?;
+    let size = u32::from_le_bytes(<[u8; 4]>::try_from(head).ok()?);
+    if size == 12 {
+        // Wine: dlls/win32u/dib.c bitmapinfoheader_from_user_bitmapinfo (BITMAPCOREHEADER).
+        let b = crate::guest::bytes(&ctx.memory, info, 12)?;
+        let u16_at = |i: usize| {
+            b.get(i..i.saturating_add(2))
+                .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                .map(u16::from_le_bytes)
+        };
+        return Some((
+            12,
+            Header {
+                width: i32::from(u16_at(4)?),
+                height: i32::from(u16_at(6)?),
+                planes: u16_at(8)?,
+                bit_count: u16_at(10)?,
+                compression: BI_RGB,
+            },
+        ));
+    }
     let b = crate::guest::bytes(&ctx.memory, info, 20)?;
     let u32_at = |i: usize| {
         b.get(i..i.saturating_add(4))
@@ -46,7 +67,7 @@ fn read_header(ctx: &Context, info: u32) -> Option<(u32, Header)> {
             .map(u16::from_le_bytes)
     };
     Some((
-        u32_at(0)?,
+        size,
         Header {
             width: u32_at(4)? as i32,
             height: u32_at(8)? as i32,
@@ -62,10 +83,22 @@ fn put(ctx: &mut Context, addr: u32, v: u32) -> bool {
 }
 
 /// The caller's header filled in from the bitmap (the "query" form: no bits and a zero
-/// bit count): its size, one plane, its depth, BI_BITFIELDS for 16 and 32 bits (else BI_RGB),
-/// the image size, no resolution and no colours used; the bitmap's height returned.
-fn query(ctx: &mut Context, info: u32, bmp: &Bitmap) -> i32 {
+/// bit count): for BITMAPCOREHEADER, its width, height, 1 plane and depth; for
+/// BITMAPINFOHEADER+, its size, one plane, its depth, BI_BITFIELDS for 16 and 32 bits (else
+/// BI_RGB), the image size, no resolution and no colours used; the bitmap's height returned.
+// Wine: dlls/win32u/dib.c fill_query_info
+fn query(ctx: &mut Context, info: u32, size: u32, bmp: &Bitmap) -> i32 {
     let bpp = u32::from(bmp.bit_count);
+    if size == 12 {
+        let mut h = Vec::with_capacity(8);
+        for v in [bmp.width as u16, bmp.height as u16, 1u16, bpp as u16] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        if !crate::guest::write_bytes(&mut ctx.memory, info.saturating_add(4), &h) {
+            return 0;
+        }
+        return i32::try_from(bmp.height).unwrap_or(i32::MAX);
+    }
     let compression = if matches!(bpp, 16 | 32) {
         BI_BITFIELDS
     } else {
@@ -77,8 +110,8 @@ fn query(ctx: &mut Context, info: u32, bmp: &Bitmap) -> i32 {
     }
     h.extend_from_slice(&1u16.to_le_bytes());
     h.extend_from_slice(&(bpp as u16).to_le_bytes());
-    let size = dib_stride(bmp.width, bpp).saturating_mul(bmp.height);
-    for v in [compression, size, 0, 0, 0, 0] {
+    let image_size = dib_stride(bmp.width, bpp).saturating_mul(bmp.height);
+    for v in [compression, image_size, 0, 0, 0, 0] {
         h.extend_from_slice(&v.to_le_bytes());
     }
     if !crate::guest::write_bytes(&mut ctx.memory, info.saturating_add(4), &h) {
@@ -372,24 +405,25 @@ impl PaletteOut {
 }
 
 /// GetDIBits.
-/// - The header: a BITMAPINFOHEADER or larger (a BITMAPCOREHEADER is refused here, faked;
-///   Wine takes it); DIB_RGB_COLORS or DIB_PAL_COLORS; JPEG or PNG with bits: 0. An unknown DC:
-///   0 with ERROR_INVALID_PARAMETER; a handle that isn't a bitmap: 0.
+/// - The header: a BITMAPCOREHEADER (12 bytes) or BITMAPINFOHEADER (40+ bytes); DIB_RGB_COLORS
+///   or DIB_PAL_COLORS; JPEG or PNG with bits: 0. An unknown DC: 0 with ERROR_INVALID_PARAMETER;
+///   a handle that isn't a bitmap: 0.
 /// - No lines, or the first one past the header's height, asks for no bits.
 /// - No bits and a zero bit count: the header filled in from the bitmap (query).
 /// - Otherwise the header must describe a DIB Windows has (width > 0, height != 0, the
 ///   compression and depth pairs it allows, planes with lines), else 0.
-/// - Converted here: 16, 24 and 32 bits (BI_RGB: 5-5-5 and 8-8-8; BI_BITFIELDS at the
-///   bitmap's own depth: its masks) and 1, 4 and 8 bits (palette_out: the colour table and
-///   each pixel's index; with DIB_PAL_COLORS and no palette entries, 0). BI_BITFIELDS at
-///   another depth is refused (0, faked).
+/// - Converted here: 16, 24 and 32 bits (BI_RGB: 5-5-5 and 8-8-8; BI_BITFIELDS: the bitmap's
+///   own masks when depths match and DIB_RGB_COLORS, else default 5-5-5 / 8-8-8 masks) and 1, 4
+///   and 8 bits (palette_out: the colour table and each pixel's index; with DIB_PAL_COLORS and
+///   no palette entries, 0).
 /// - With bits: scanlines start..start+lines of the header's image (bottom-up for a positive
 ///   height, so scanline 0 is its last row; top-down for a negative one, the scanlines then
 ///   being the last rows asked for), clipped to that image, each the bitmap's row at the same
 ///   distance from the top, columns up to the narrower width. Rows of the image past the
 ///   bitmap are zeroed; the number of rows copied is returned. Without bits, 1.
-/// - Then the header's colour info: for a BI_BITFIELDS header, the bitmap's masks at
-///   bmiColors; for 1, 4 and 8 bits the colour table (DIB_PAL_COLORS: the WORDs 0, 1, ...);
+/// - Then the header's colour info: for a BI_BITFIELDS header, the masks at bmiColors; for 1,
+///   4 and 8 bits the colour table (RGBTRIPLEs for BITMAPCOREHEADER, RGBQUADs for
+///   BITMAPINFOHEADER+, or with DIB_PAL_COLORS the WORDs 0, 1, ...); for BITMAPINFOHEADER+,
 ///   biClrUsed 0 and biSizeImage the header's image size.
 // provenance: wine-informed dlls/win32u/dib.c NtGdiGetDIBitsInternal
 // Wine: dlls/gdi32/dib.c GetDIBits -> dlls/win32u/dib.c NtGdiGetDIBitsInternal, fill_query_info,
@@ -408,15 +442,8 @@ pub fn GetDIBits(
     let Some((size, h)) = read_header(ctx, lpbmi) else {
         return 0;
     };
-    if size == 12 {
-        crate::faked::faked!(
-            kind: "refused",
-            "gdi32",
-            "GetDIBits with a BITMAPCOREHEADER: 0 (Wine converts it)"
-        );
-        return 0;
-    }
-    if size < 40 || usage > DIB_PAL_COLORS {
+    let core = size == 12;
+    if (!core && size < 40) || usage > DIB_PAL_COLORS {
         return 0;
     }
     if lpvBits != 0 && matches!(h.compression, BI_JPEG | BI_PNG) {
@@ -442,7 +469,7 @@ pub fn GetDIBits(
     };
     let bpp = u32::from(h.bit_count);
     if bits == 0 && bpp == 0 {
-        return query(ctx, lpbmi, &bmp);
+        return query(ctx, lpbmi, size, &bmp);
     }
     if h.width <= 0 || h.height == 0 {
         return 0;
@@ -469,19 +496,11 @@ pub fn GetDIBits(
         };
         pal = Some(p);
     }
-    // BI_BITFIELDS output takes the source's own masks (Wine copies them over the header's
-    // working copy when the depths match, and that copy holds only the header otherwise: the
-    // caller's masks are never read). A different depth is refused here (faked).
+    // Wine: dlls/win32u/dib.c NtGdiGetDIBitsInternal: BI_BITFIELDS never reads caller's
+    // bmiColors; when depths match (and DIB_RGB_COLORS) it takes the bitmap's masks, otherwise
+    // the default masks for the requested depth (5-5-5 for 16bpp, 8-8-8 for 32bpp).
     let bitfields = h.compression == BI_BITFIELDS;
     let same_depth = usage != DIB_PAL_COLORS && u32::from(bmp.bit_count) == bpp;
-    if bitfields && !same_depth {
-        crate::faked::faked!(
-            kind: "refused",
-            "gdi32",
-            "GetDIBits into BI_BITFIELDS of another depth than the bitmap's: 0"
-        );
-        return 0;
-    }
     // The source's own layout: a 32-bit DIB section made with BI_BITFIELDS keeps its masks; any
     // other 32-bit bitmap is 8-8-8.
     let src_masks = if bmp.bit_count == 32 && !bmp.bitfields {
@@ -489,7 +508,7 @@ pub fn GetDIBits(
     } else {
         bmp.masks
     };
-    let masks = if bitfields {
+    let masks = if bitfields && same_depth {
         src_masks
     } else if bpp == 16 {
         crate::bitmap_format::MASKS_555
@@ -592,6 +611,8 @@ pub fn GetDIBits(
             (0..pal.table.len())
                 .flat_map(|i| u16::try_from(i).unwrap_or(u16::MAX).to_le_bytes())
                 .collect()
+        } else if core {
+            pal.table.iter().flat_map(|&[r, g, b]| [b, g, r]).collect()
         } else {
             pal.table
                 .iter()
@@ -605,12 +626,14 @@ pub fn GetDIBits(
         // Always at bmiColors (after a BITMAPINFOHEADER), whatever the header's size.
         crate::guest::write_bytes(&mut ctx.memory, lpbmi.saturating_add(40), &bytes);
     }
-    put(ctx, lpbmi.saturating_add(32), 0);
-    put(
-        ctx,
-        lpbmi.saturating_add(20),
-        stride.saturating_mul(image_h),
-    );
+    if !core {
+        put(ctx, lpbmi.saturating_add(32), 0);
+        put(
+            ctx,
+            lpbmi.saturating_add(20),
+            stride.saturating_mul(image_h),
+        );
+    }
     ret
 }
 
@@ -621,3 +644,7 @@ mod tests;
 #[cfg(test)]
 #[path = "tests_dibits_palette_out.rs"]
 mod tests_palette_out;
+
+#[cfg(test)]
+#[path = "tests_dibits_core_bitfields.rs"]
+mod tests_core_bitfields;

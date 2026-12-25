@@ -320,6 +320,24 @@ pub fn CreateHalftonePalette(_ctx: &mut Context, _hdc: HDC) -> HGDIOBJ {
     gdi32::lock().objects.add(Object::Palette(entries))
 }
 
+// provenance: wine-informed dlls/win32u/palette.c NtGdiResizePalette
+/// ResizePalette: changes the number of entries in a logical palette, zero-filling any new
+/// entries. Returns FALSE for a non-palette handle, the stock DEFAULT_PALETTE, or count 0.
+// Wine: dlls/win32u/palette.c NtGdiResizePalette
+#[win32_derive::dllexport]
+pub fn ResizePalette(_ctx: &mut Context, hpal: HGDIOBJ, n: u32) -> bool {
+    const MAX_ENTRIES: u32 = 0x1_0000;
+    if n == 0 || n > MAX_ENTRIES || hpal == gdi32::default_palette() {
+        return false;
+    }
+    let mut state = gdi32::lock();
+    let Some(Object::Palette(pal)) = state.objects.get_mut(hpal) else {
+        return false;
+    };
+    pal.resize(n as usize, 0);
+    true
+}
+
 /// PALETTEENTRY's peFlags: an entry the program may animate.
 const PC_RESERVED: u8 = 0x01;
 

@@ -1,24 +1,23 @@
-//! gdi32 functions refused here, each logged with faked! and exercised by a test (the strict
-//! import gate: tools/import_gate.py STRICT), with Wine's behaviour cited for what isn't done.
+//! Rectangle: rasterize the DC's brush fill and pen outline into the DC's bitmap.
 // provenance-default: wine-informed
 
 use runtime::Context;
 
 use crate::gdi32::{self, HDC};
 
-/// Wine: dlls/win32u/painting.c NtGdiRectangle (the pen's outline, the brush's fill). Neither is
-/// drawn here (faked); an unknown DC is FALSE. Strict import gate
-/// (StarCraft's storm.dll): it was unimplemented.
+/// Rectangle: fills the interior with the current brush and strokes the border with the current
+/// pen under the DC's ROP2 and clip region, updating bounds; an unknown DC returns FALSE.
+// Wine: dlls/win32u/painting.c NtGdiRectangle, dlls/win32u/dibdrv/graphics.c dibdrv_Rectangle
 #[win32_derive::dllexport]
 pub fn Rectangle(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     hdc: HDC,
     left: i32,
     top: i32,
     right: i32,
     bottom: i32,
 ) -> bool {
-    let rect = {
+    let (rect, bmp, pen_handle, pen_color, bk, rop2) = {
         let gdi = gdi32::lock();
         let Some(dc) = gdi.dcs.get(hdc) else {
             return false;
@@ -26,7 +25,7 @@ pub fn Rectangle(
         // Wine: dibdrv/graphics.c dibdrv_Rectangle: under GM_ADVANCED the four corners go to
         // dibdrv_PolyPolygon (lp_to_dp, no RTL correction), whose outline includes its right
         // and bottom edges (add_pen_lines_bounds: each point's pixel).
-        if dc.mapping.graphics_mode == super::mapping::GM_ADVANCED {
+        let rect = if dc.mapping.graphics_mode == super::mapping::GM_ADVANCED {
             let corners = [(left, top), (right, top), (right, bottom), (left, bottom)]
                 .map(|(x, y)| dc.mapping.lp_to_dp(crate::POINT { x, y }));
             let xs = corners.map(|p| p.x);
@@ -57,14 +56,93 @@ pub fn Rectangle(
                 right: a.x.max(b.x),
                 bottom: a.y.max(b.y),
             }
-        }
+        };
+        (
+            rect,
+            dc.bitmap().clone(),
+            dc.pen.0,
+            dc.pen.1.0.as_win32(),
+            dc.bk_color,
+            dc.rop2(),
+        )
     };
-    // Wine: dibdrv_Rectangle adds the rectangle to the DC's bounds (add_clipped_bounds),
-    // though nothing is drawn here.
+    if rect.left == rect.right || rect.top == rect.bottom {
+        return true;
+    }
+    // Wine: dibdrv_Rectangle adds the rectangle to the DC's bounds (add_clipped_bounds).
     super::bounds::add_clipped_bounds(hdc, rect);
-    crate::faked::faked!(
-        "gdi32",
-        "Rectangle: nothing drawn (neither the pen's outline nor the brush's fill)"
-    );
+    if bmp.pixels == 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "Rectangle into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        return true;
+    }
+    let (is_null_pen, pen_color) = if pen_handle.is_null() {
+        (false, pen_color)
+    } else if let Some(log) = super::pen::logpen_of(pen_handle) {
+        let style = log.style & super::pen::PS_STYLE_MASK;
+        let is_null = style == super::pen::PS_NULL;
+        if !is_null && (log.width > 1 || (style != super::pen::PS_SOLID && style != 6)) {
+            crate::faked::faked!(
+                "gdi32",
+                "Rectangle with wide or styled pen: drawn as 1-pixel solid outline"
+            );
+        }
+        (is_null, log.color)
+    } else {
+        (false, pen_color)
+    };
+    let (x0, y0) = (rect.left, rect.top);
+    let (x1, y1) = (rect.right.saturating_sub(1), rect.bottom.saturating_sub(1));
+    if is_null_pen {
+        // Wine: dlls/win32u/dibdrv/graphics.c dibdrv_Rectangle: with PS_NULL, fill
+        // [left, right - 1) x [top, bottom - 1).
+        if x0 < x1 && y0 < y1 {
+            super::fill::fill_rect(&mut ctx.memory, hdc, (x0, y0, x1, y1), rop2);
+        }
+        return true;
+    }
+    let (ix0, iy0) = (x0.saturating_add(1), y0.saturating_add(1));
+    if ix0 < x1 && iy0 < y1 {
+        super::fill::fill_rect(&mut ctx.memory, hdc, (ix0, iy0, x1, y1), rop2);
+    }
+    if rop2 == super::fill::R2_NOP {
+        return true;
+    }
+    let pixel = if matches!(
+        rop2,
+        super::fill::R2_BLACK | super::fill::R2_NOT | super::fill::R2_WHITE
+    ) {
+        Some(0)
+    } else {
+        super::fill::pixel_color(hdc, &bmp, pen_color, bk, true)
+    };
+    let Some(pixel) = pixel else {
+        crate::faked::faked!(
+            "gdi32",
+            "Rectangle pen outline into a bitmap of 8 bits or fewer without a colour table: nothing drawn"
+        );
+        return true;
+    };
+    let (and, xor) = super::fill::rop2_masks(rop2, pixel);
+    let clip = super::draw_clip::DrawClip::of(hdc);
+    // Four disjoint edge rects so corner pixels are written once (exact under R2_XORPEN/R2_NOT).
+    let mut edges = Vec::with_capacity(4);
+    edges.push((x0, y0, rect.right, iy0));
+    if y0 < y1 {
+        edges.push((x0, y1, rect.right, rect.bottom));
+    }
+    if iy0 < y1 {
+        edges.push((x0, iy0, ix0, y1));
+        if x0 < x1 {
+            edges.push((x1, iy0, rect.right, y1));
+        }
+    }
+    for edge in edges {
+        for r in clip.rects(edge) {
+            super::fill::solid_rect(&mut ctx.memory, &bmp, r, and, xor);
+        }
+    }
     true
 }
