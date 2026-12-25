@@ -1400,9 +1400,6 @@ struct Fe<'a> {
     frame: u32,
     /// The instructions of the block run before the one being lowered (an exit's `count`).
     n: u32,
-    /// True when the immediately preceding instruction in the block was `ffree st(0)`,
-    /// making a following `fincstp` part of that single pop rather than an extra TOP increment.
-    prev_ffree_st0: bool,
     /// When `End::Rep` is split into an inner block so `Op::Cov` runs once on block entry rather
     /// than on every string element, this is the inner block's index for the per-element back-edge.
     rep_self: Option<usize>,
@@ -1443,7 +1440,6 @@ impl<'a> Fe<'a> {
             bi,
             frame: f.blocks[bi].frame,
             n: 0,
-            prev_ffree_st0: false,
             rep_self: None,
         }
     }
@@ -3955,21 +3951,13 @@ impl<'a> Fe<'a> {
             }
             // irsimd: `ffree st(0)` is a pop and `ffree st(i)` (i > 0) nothing; a fincstp right
             // after `ffree st(0)` is part of that pop (runtime interp_isa.rs FFREE_ST0_END, tc
-            // fpu.rs; the model has no tags). A standalone fincstp increments TOP mod 8, mapping
-            // 7 -> 8 (empty, TOP 0) so subsequent pushes do not overflow, and 8 -> 1.
+            // fpu.rs; the model has no tags). `step` and `tcfn::form` admit no other fincstp.
             Ffree_sti => {
                 if sti(0) == 0 {
                     self.emit(Op::X87(X87::Pop));
                 }
             }
-            Fincstp => {
-                if !self.prev_ffree_st0 {
-                    let top = self.emit(Op::LoadState(S_FTOP));
-                    let t = self.binc(Bin::And, top, 7);
-                    let t = self.binc(Bin::Add, t, 1);
-                    self.emit(Op::StoreState(S_FTOP, t));
-                }
-            }
+            Fincstp => {}
             // ffreep st(i): st(i) freed, then a pop; the model has no tags, so the pop
             // (runtime interp_isa.rs Ffreep).
             Ffreep_sti => {
@@ -7074,13 +7062,23 @@ fn fill(r: &mut Region, inner: &mut [Block], slot: Option<usize>, pc: u32, ops: 
     }
 }
 
+/// Whether `i` is `ffree st(0)`, which already emits `X87::Pop` so an immediately following
+/// `fincstp` in the same straight-line run is part of that pop.
+fn is_ffree_st0(i: &Instruction) -> bool {
+    i.code() == Code::Ffree_sti && i.op0_register() == Register::ST0
+}
+
 /// Lower `i`, the `k`th instruction of block `b`'s `body` (or a version's in its place).
+/// `prev` is the instruction that immediately precedes `i` in the same run (`body` or the SMC
+/// version's `o.instrs`), or `None` at a block head or after an SMC version merge.
+#[allow(clippy::too_many_arguments)]
 fn step(
     fe: &mut Fe<'_>,
     st: &mut Stats,
     b: &SBlock,
     body: &[Instruction],
     k: usize,
+    prev: Option<&Instruction>,
     i: &Instruction,
     run: &mut Run,
 ) {
@@ -7096,6 +7094,9 @@ fn step(
     let ok = if f.tc {
         (supported(i) || f.dos.is_some() || f.real.is_some())
             && (i.mnemonic() != Mnemonic::Cpuid || f.cpuid.is_some())
+            // irsimd: fincstp only as the second half of `ffree st(0); fincstp` (a standalone
+            // fincstp cannot be lowered safely without x87 tags and is left to the interpreter).
+            && (i.mnemonic() != Mnemonic::Fincstp || prev.is_some_and(is_ffree_st0))
     } else {
         jit_supported(i)
     };
@@ -7105,10 +7106,6 @@ fn step(
         }
         st.lowered += 1;
         fe.n = k as u32;
-        fe.prev_ffree_st0 = k
-            .checked_sub(1)
-            .and_then(|p| body.get(p))
-            .is_some_and(|p| p.code() == Code::Ffree_sti && p.op0_register() == Register::ST0);
         fe.lower(i);
         fe.smc_exit(i, k as u32 + 1);
         fe.note_exit(i, k as u32 + 1);
@@ -7220,6 +7217,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             slot = Some(inner_idx);
         }
         let mut k = 0;
+        let mut prev: Option<&Instruction> = None;
         while let Some(i) = body.get(k) {
             // Before the instruction's own count: what the guard hands to the interpreter,
             // the interpreter counts.
@@ -7247,8 +7245,10 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                         ops: Vec::new(),
                     });
                     fe.or_else(c, k as u32, to(first));
+                    let mut orig_prev = prev;
                     for (n, i) in body.iter().enumerate().take(next).skip(k) {
-                        step(&mut fe, &mut st, b, body, n, i, &mut run);
+                        step(&mut fe, &mut st, b, body, n, orig_prev, i, &mut run);
+                        orig_prev = Some(i);
                     }
                     let t = fe.within(to(after), live_after, next as u32);
                     fe.emit(Op::Br(t));
@@ -7261,8 +7261,10 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                             e.guard(i_pc, k as u32, &o.checks);
                         }
                         let (mut run, mut es) = (None, Stats::default());
+                        let mut ver_prev = prev;
                         for i in &o.instrs {
-                            step(&mut e, &mut es, b, body, k, i, &mut run);
+                            step(&mut e, &mut es, b, body, k, ver_prev, i, &mut run);
+                            ver_prev = Some(i);
                         }
                         st.fallbacks += es.fallbacks;
                         let t = e.within(to(after), live_after, next as u32);
@@ -7277,12 +7279,14 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                     fill(&mut r, &mut inner, slot, b.pc, done.ops);
                     slot = Some(after);
                     run = None;
+                    prev = None;
                     k = next;
                     continue;
                 }
                 fe.guard(i_pc, k as u32, c);
             }
-            step(&mut fe, &mut st, b, body, k, i, &mut run);
+            step(&mut fe, &mut st, b, body, k, prev, i, &mut run);
+            prev = Some(i);
             k += 1;
         }
         // The guard of the block's last instruction, as the body's. Its other versions are the
@@ -8643,11 +8647,15 @@ pub mod tcfn {
         dos::is_trap(i)
     }
 
-    /// Whether the front end takes `i` in a Windows module, as a trap or lowered; `_prev` is the
+    /// Whether the front end takes `i` in a Windows module, as a trap or lowered; `prev` is the
     /// instruction before it in its block. What it doesn't take can only be stepped
     /// (`form_steps`).
-    pub fn lowers(i: &Instruction, _prev: Option<&Instruction>) -> bool {
+    pub fn lowers(i: &Instruction, prev: Option<&Instruction>) -> bool {
         let i = &tc_flat_segment(*i);
+        // fincstp only as the second half of `ffree st(0); fincstp` (`step`).
+        if i.mnemonic() == Mnemonic::Fincstp {
+            return prev.is_some_and(super::is_ffree_st0);
+        }
         is_trap(i)
             || is_rep_string(i)
             || match end_of(i) {
@@ -8656,9 +8664,13 @@ pub mod tcfn {
             }
     }
 
-    /// Whether the front end takes `i` in a flat DOS module, as a trap or lowered. What it
-    /// doesn't take can only be stepped (`form_dos_steps`).
-    pub fn lowers_dos(i: &Instruction) -> bool {
+    /// Whether the front end takes `i` in a flat DOS module, as a trap or lowered; `prev` is the
+    /// instruction before it in its block. What it doesn't take can only be stepped
+    /// (`form_dos_steps`).
+    pub fn lowers_dos(i: &Instruction, prev: Option<&Instruction>) -> bool {
+        if i.mnemonic() == Mnemonic::Fincstp {
+            return prev.is_some_and(super::is_ffree_st0);
+        }
         let kind = dos::bare(i);
         dos::is_trap(i)
             || is_rep_bulk(&kind)
@@ -8683,13 +8695,21 @@ pub mod tcfn {
     /// flow"), not only the first: what keeps a function out of IR mode (tc's coverage report).
     pub fn blockers(blocks: &[(u32, &[Instruction])]) -> Vec<(&'static str, Mnemonic)> {
         let mut v = Vec::new();
-        for i in blocks.iter().flat_map(|(_, is)| is.iter()) {
-            let i = &tc_flat_segment(*i);
-            match end_of(i) {
-                _ if is_trap(i) || is_rep_string(i) => {}
-                None if !supported(i) => v.push((unsupported(i), i.mnemonic())),
-                Some(Err(())) => v.push(("control flow", i.mnemonic())),
-                _ => {}
+        for (_, is) in blocks {
+            for (k, i) in is.iter().enumerate() {
+                let prev = k.checked_sub(1).map(|p| &is[p]);
+                let i = &tc_flat_segment(*i);
+                match end_of(i) {
+                    _ if is_trap(i) || is_rep_string(i) => {}
+                    None if !supported(i)
+                        || (i.mnemonic() == Mnemonic::Fincstp
+                            && !prev.is_some_and(super::is_ffree_st0)) =>
+                    {
+                        v.push((unsupported(i), i.mnemonic()))
+                    }
+                    Some(Err(())) => v.push(("control flow", i.mnemonic())),
+                    _ => {}
+                }
             }
         }
         v
@@ -8697,23 +8717,36 @@ pub mod tcfn {
 
     /// `blockers` in a flat DOS module, with their addresses: tc's error lists them.
     pub fn blockers_dos(blocks: &[(u32, &[Instruction])]) -> Vec<Reject> {
-        blocks
-            .iter()
-            .flat_map(|(_, is)| is.iter())
-            .filter(|i| !dos::is_trap(i) && !is_rep_string(&dos::bare(i)))
-            .filter_map(|i| {
+        let mut v = Vec::new();
+        for (_, is) in blocks {
+            for (k, i) in is.iter().enumerate() {
+                if dos::is_trap(i) || is_rep_string(&dos::bare(i)) {
+                    continue;
+                }
+                let prev = k.checked_sub(1).map(|p| &is[p]);
                 let why = match dos::end_of(i, end_of) {
-                    None => dos::refused(i)?,
+                    None => {
+                        if i.mnemonic() == Mnemonic::Fincstp
+                            && !prev.is_some_and(super::is_ffree_st0)
+                        {
+                            "unsupported"
+                        } else if let Some(w) = dos::refused(i) {
+                            w
+                        } else {
+                            continue;
+                        }
+                    }
                     Some(Err(())) => "control flow",
-                    Some(Ok(_)) => return None,
+                    Some(Ok(_)) => continue,
                 };
-                Some(Reject {
+                v.push(Reject {
                     at: i.ip32(),
                     mnemonic: i.mnemonic(),
                     why,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        v
     }
 
     /// `blockers` in a real-mode 16-bit DOS module, with linear addresses.
@@ -8972,7 +9005,12 @@ pub mod tcfn {
                 };
                 let end = match end {
                     None => {
-                        let refused = if is_real {
+                        let refused = if i.mnemonic() == Mnemonic::Fincstp
+                            && (f.instrs.len() <= from
+                                || !super::is_ffree_st0(&f.instrs[f.instrs.len() - 1]))
+                        {
+                            Some("unsupported")
+                        } else if is_real {
                             real::refused(i)
                         } else if is_dos {
                             dos::refused(i)

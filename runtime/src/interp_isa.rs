@@ -31,9 +31,17 @@ pub enum Flow {
 }
 
 thread_local! {
-    /// The end of the last `ffree st(0)` interpreted: a `fincstp` right there is part of the
-    /// pop (tc fpu.rs FFREE_ST0_END).
+    /// The end of the last `ffree st(0)` interpreted (carried across consecutive `ffree st(i)`):
+    /// a `fincstp` right there is part of that pop (tc fpu.rs FFREE_ST0_END). Cleared on every
+    /// interpreted instruction so it never leaks across branches or loops.
     static FFREE_ST0_END: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Consume the pending `ffree st(0)` mark for `ip`: always clears the mark and returns whether
+/// `ip` immediately follows that `ffree st(0)` (possibly after `ffree st(i)` for `i > 0`).
+#[inline(always)]
+fn take_ffree_st0(ip: u32) -> bool {
+    FFREE_ST0_END.with(|e| e.replace(None)) == Some(ip)
 }
 
 #[cfg(test)]
@@ -778,6 +786,7 @@ fn binop(ctx: &mut Context, i: &Dec, m: Mnemonic) -> u32 {
 
 /// One instruction, decoded but not predecoded (real.rs, tests): its `Pre` is made here.
 pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
+    let prev_ffree_st0 = take_ffree_st0(i.ip32());
     let pre = Pre::new(i);
     step_class(
         ctx,
@@ -785,6 +794,7 @@ pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
             instr: i,
             pre: &pre,
         },
+        prev_ffree_st0,
     )
     .0
 }
@@ -803,7 +813,7 @@ pub mod class {
 }
 
 /// `step`, and which handler ran the instruction (`class`; UNKNOWN for a locked step).
-fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
+fn step_class(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> (Flow, u8) {
     use class::*;
     if i.pre.lockish && crate::interrupt::atomic_locked() && locked_step(ctx, i) {
         return (Flow::Next, UNKNOWN);
@@ -838,7 +848,7 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     if misc(ctx, i) {
         return (Flow::Next, MISC);
     }
-    if fpu(ctx, i) {
+    if fpu(ctx, i, prev_ffree_st0) {
         return (Flow::Next, FPU);
     }
     if mmx(ctx, i) {
@@ -857,6 +867,7 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
 /// runs and the hint is learned again.
 pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Flow {
     crate::ircount::step(Some(i.ip32()));
+    let prev_ffree_st0 = take_ffree_st0(i.ip32());
     use class::*;
     let h = hint.get();
     // With parallel threads (atomic_locked), a lock-prefixed instruction or xchg always goes
@@ -871,7 +882,7 @@ pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Fl
             MATH => math(ctx, i).then_some(Flow::Next),
             STRING => string(ctx, i).then_some(Flow::Next),
             MISC => misc(ctx, i).then_some(Flow::Next),
-            FPU => fpu(ctx, i).then_some(Flow::Next),
+            FPU => fpu(ctx, i, prev_ffree_st0).then_some(Flow::Next),
             MMX => mmx(ctx, i).then_some(Flow::Next),
             _ => None,
         };
@@ -879,7 +890,7 @@ pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Fl
             return flow;
         }
     }
-    let (flow, c) = step_class(ctx, i);
+    let (flow, c) = step_class(ctx, i, prev_ffree_st0);
     if c != UNKNOWN {
         hint.set(c);
     }
@@ -1908,7 +1919,7 @@ fn fpu_store_int(ctx: &mut Context, i: &Dec, v: i64) {
     }
 }
 
-fn fpu(ctx: &mut Context, i: &Dec) -> bool {
+fn fpu(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> bool {
     use Mnemonic::*;
     let m = i.mnemonic();
     let st0 = |ctx: &Context| ctx.cpu.fpu.get(0);
@@ -2130,16 +2141,23 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         }
         Fnclex | Fnop => {}
         // `ffree st(0)` is a pop, and a `fincstp` right after it part of that pop (see tc
-        // fpu.rs); `ffree st(i)` for i > 0 does nothing.
+        // fpu.rs); `ffree st(i)` for i > 0 does nothing, except carrying a pending `ffree st(0)`
+        // mark across consecutive `ffree st(i)` instructions (e.g. `ffree st(0); ffree st(1);
+        // fincstp; fincstp`) so the first `fincstp` does not double-pop `st(0)` while the second
+        // pops `st(1)`.
         Ffree if i.op0_register() == Register::ST0 => {
             FFREE_ST0_END.with(|e| e.set(Some(i.next_ip32())));
             ctx.cpu.fpu.pop();
         }
-        Fincstp if FFREE_ST0_END.with(|e| e.get()) == Some(i.ip32()) => {}
-        // fincstp: TOP + 1 mod 8; st_top == 7 wraps to 8 (empty, TOP 0) so subsequent pushes
-        // do not falsely see a full stack, while st_top == 8 (TOP 0) advances to 1.
-        Fincstp => ctx.cpu.fpu.st_top = (ctx.cpu.fpu.st_top & 7) + 1,
-        Ffree => {}
+        Ffree => {
+            if prev_ffree_st0 {
+                FFREE_ST0_END.with(|e| e.set(Some(i.next_ip32())));
+            }
+        }
+        Fincstp if prev_ffree_st0 => {}
+        // Standalone `fincstp`: advance TOP by one (pop) without wrapping an empty stack
+        // (`st_top == 8`) to nearly full (`1`), which would silently drop subsequent `fld`s.
+        Fincstp => ctx.cpu.fpu.pop(),
         // ffreep st(i): the register freed (no tags in the model), then a pop.
         Ffreep => ctx.cpu.fpu.pop(),
         // fneni, fndisi: the 8087's interrupt mask; no-ops from the 80287 on.

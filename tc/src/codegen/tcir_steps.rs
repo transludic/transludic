@@ -86,7 +86,7 @@ impl Steps {
 /// Whether tc's IR takes `i`: the front end does, and tc's own limits (tcir.rs try_ir) allow it.
 pub(super) fn lowered(i: &Instruction, prev: Option<&Instruction>, dos: bool) -> bool {
     let fe = if dos {
-        front::tcfn::lowers_dos(i)
+        front::tcfn::lowers_dos(i, prev)
     } else {
         front::tcfn::lowers(i, prev)
     };

@@ -382,20 +382,38 @@ fn vga_planar_emits_guards_only_when_enabled() {
     }
 }
 
-/// R14: standalone `fincstp`, flat-DOS SMC branch-retarget (`jne near`), and flat-DOS
-/// interpreter-step fallback (`arpl`, `verr`, `verw`, `ud0`, `reservednop`) all lower cleanly.
+/// R14 & H184: paired `ffree st(0); fincstp` lowers directly, standalone `fincstp` is left to
+/// interpreter steps (never silently mis-popped), flat-DOS SMC branch-retarget (`jne near`)
+/// lowers, and flat-DOS interpreter-step fallback (`arpl`, `verr`, `verw`, `ud0`, `reservednop`,
+/// standalone `fincstp`) all lower cleanly.
 #[test]
 fn flat_dos_fincstp_smc_branch_and_steps() {
     super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
-    // 1. Standalone fincstp (D9 F7) lowers without needing a preceding `ffree st(0)`.
-    let r = lower(&[(0x1000, &[0xd9, 0xf7, 0xc3])]);
-    assert!(
-        r.blocks
-            .iter()
-            .flat_map(|b| &b.ops)
-            .any(|op| matches!(op, ir::Op::StoreState(s, _) if *s == ir::S_FTOP)),
-        "standalone fincstp must update S_FTOP"
-    );
+    // 1a. Paired `ffree st(0); fincstp` (DD C0 D9 F7) lowers directly as a single X87::Pop.
+    let r = lower(&[(0x1000, &[0xdd, 0xc0, 0xd9, 0xf7, 0xc3])]);
+    let pops = r
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|op| matches!(op, ir::Op::X87(ir::X87::Pop)))
+        .count();
+    assert_eq!(pops, 1, "ffree st(0); fincstp must emit exactly one Pop");
+    // 1b. Standalone `fincstp` and `ffree st(0); ffree st(1); fincstp; fincstp` are refused
+    //     without `ir_steps` (H184).
+    for bytes in [
+        &[0xd9, 0xf7, 0xc3][..],
+        &[0xdd, 0xc0, 0xdd, 0xc1, 0xd9, 0xf7, 0xd9, 0xf7, 0xc3],
+    ] {
+        let s = module(true);
+        let blks = super::tests::blocks32(&[(0x1000, bytes)]);
+        let p = partition(&[(0x1000, &[0x1000])], &[]);
+        assert!(
+            CodeGen::new(&s, false, false, false)
+                .try_ir(&p.funcs[0], &p, &blks)
+                .is_err(),
+            "non-pair fincstp must not be lowered without ir_steps"
+        );
+    }
 
     // 2. Flat-DOS SMC branch retarget (`jne near`, SiteEmit::Check -> n == 0): must lower
     //    both the original and alternate `jne near` targets instead of refusing `jne`.
@@ -429,14 +447,20 @@ fn flat_dos_fincstp_smc_branch_and_steps() {
     cg.try_ir(&part.funcs[0], &part, &blocks)
         .expect("flat-DOS SMC jne near retarget must lower");
 
-    // 3. Unlowerable flat-DOS instructions (`arpl`, `verr`, `verw`, `ud0`, `reservednop`)
-    //    lower via interpreter steps when `ir_steps` is active (matching 32-bit Windows).
+    // 3. Unlowerable flat-DOS instructions (`arpl`, `verr`, `verw`, `ud0`, `reservednop`,
+    //    standalone `fincstp`, and `ffree st(0); ffree st(1); fincstp; fincstp`) lower via
+    //    interpreter steps when `ir_steps` is active (matching 32-bit Windows).
     for (name, bytes) in [
         ("arpl", &[0x63, 0xc0, 0xc3][..]),
         ("verr", &[0x0f, 0x00, 0xe0, 0xc3]),
         ("verw", &[0x0f, 0x00, 0xeb, 0xc3]),
         ("ud0", &[0x0f, 0xff, 0xc0]),
         ("reservednop", &[0x0f, 0x1d, 0x3f, 0xc3]),
+        ("fincstp", &[0xd9, 0xf7, 0xc3]),
+        (
+            "ffree_ffree_fincstp_fincstp",
+            &[0xdd, 0xc0, 0xdd, 0xc1, 0xd9, 0xf7, 0xd9, 0xf7, 0xc3],
+        ),
     ] {
         let mut s = State {
             module: Module::Windows(WindowsModule {

@@ -1990,26 +1990,7 @@ fn tc_native_x87_more() {
             a.ret()
         }),
         case("fincstp", |a| {
-            // Standalone fincstp from empty stack (TOP 0 -> 1).
-            a.fninit()?;
-            a.fincstp()?;
-            a.fnstsw(ax)?;
-            a.and(ax, 0x7f00)?;
-            a.mov(word_ptr(edi), ax)?;
-            // Standalone fincstp wrapping TOP 7 -> 0.
-            a.fninit()?;
-            a.fld(qword_ptr(esi))?;
-            a.fincstp()?;
-            a.fnstsw(ax)?;
-            a.and(ax, 0x7f00)?;
-            a.mov(word_ptr(edi + 2), ax)?;
-            // Standalone fincstp advancing TOP 6 -> 7 (old st(1) becomes st(0)).
-            a.fninit()?;
-            a.fld(qword_ptr(esi))?;
-            a.fld(qword_ptr(esi + 8))?;
-            a.fincstp()?;
-            a.fstp(qword_ptr(edi + 8))?;
-            // Paired `ffree st(0); fincstp` remains a single pop (must not double-pop) and
+            // Paired `ffree st(0); fincstp` is a single pop (must not double-pop) and
             // allows a subsequent push without overflow.
             a.fninit()?;
             a.fld(qword_ptr(esi))?;
