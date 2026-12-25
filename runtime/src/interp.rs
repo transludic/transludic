@@ -238,12 +238,15 @@ mod stats {
 static CODE_PAGES: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 /// Whether any range was registered (without, the spike's rule: pages next to translated code).
 static ANY_RANGE: AtomicBool = AtomicBool::new(false);
+/// Incremented whenever pages are removed from `CODE_PAGES`, so cached `Ins::stay` targets cannot
+/// skip re-checking `stays` after a range is freed or shrunk.
+static RANGE_GEN: AtomicU64 = AtomicU64::new(0);
 /// The modules' executable sections, for reports (the rest of CODE_PAGES is executable
 /// allocations: code made at run time, which tc can't take).
 static IMAGE_RANGES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
 /// [lo, hi) holds code the interpreter may run: a module's executable section (`image`) or an
-/// executable allocation (VirtualAlloc/VirtualProtect with PAGE_EXECUTE*).
+/// executable allocation (VirtualAlloc/VirtualProtect with PAGE_EXECUTE*, DPMI 0501h).
 pub fn add_code_range(lo: u32, hi: u32, image: bool) {
     if hi <= lo {
         return;
@@ -255,6 +258,29 @@ pub fn add_code_range(lo: u32, hi: u32, image: bool) {
     if image {
         IMAGE_RANGES.lock().unwrap().push((lo, hi));
     }
+}
+
+/// Remove a non-image executable allocation [lo, hi) (e.g. DPMI 0502h free / 0503h shrink or move)
+/// from `CODE_PAGES`, leaving any page overlapping a registered image range intact.
+pub fn remove_code_range(lo: u32, hi: u32) {
+    if hi <= lo {
+        return;
+    }
+    let images = IMAGE_RANGES.lock().unwrap();
+    for page in (lo >> 12)..=((hi - 1) >> 12) {
+        let p_lo = u64::from(page) << 12;
+        let p_hi = p_lo + 0x1000;
+        if images
+            .iter()
+            .any(|&(ilo, ihi)| u64::from(ilo) < p_hi && u64::from(ihi) > p_lo)
+        {
+            continue;
+        }
+        CODE_PAGES[(page / 64) as usize].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
+    }
+    drop(images);
+    RANGE_GEN.fetch_add(1, Ordering::Relaxed);
+    clear_blocks();
 }
 
 /// Whether `pc` is code made at run time (outside every module's executable sections), which tc
@@ -636,9 +662,9 @@ struct Ins {
     pre: isa::Pre,
     writes: bool,
     /// A jump target this instruction went to that the interpreter keeps (no translated block
-    /// there: the block map doesn't change; and `accepts`, which stays true once a code range is
-    /// registered: see body), so it isn't looked up again.
-    stay: std::cell::Cell<Option<u32>>,
+    /// there: the block map doesn't change; and `accepts`, tagged with `RANGE_GEN` so removing a
+    /// code range invalidates cached targets), so it isn't looked up again.
+    stay: std::cell::Cell<Option<(u32, u64)>>,
     /// The handler that ran it (isa::step_hinted).
     class: std::cell::Cell<u8>,
 }
@@ -1427,16 +1453,18 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                     // through a thunk), or out of the code the interpreter may run (copied
                     // code, or junk that should fail as unknown-addr): dispatch takes it from
                     // here.
-                    if d.stay.get() != Some(t) {
+                    let epoch = RANGE_GEN.load(Ordering::Relaxed);
+                    if d.stay.get() != Some((t, epoch)) {
                         if !stays(ctx, t) {
                             return ctx.dispatch(t);
                         }
                         // Kept only once a code range is registered: before that, `plausible`
                         // uses the spike's page_has_code rule, and the first add_code_range
                         // switches it to CODE_PAGES, which may refuse `t` (then dispatch must
-                        // fail it as unknown-addr, as before). After it, pages are only added.
+                        // fail it as unknown-addr, as before). Tagged with `RANGE_GEN` so
+                        // `remove_code_range` invalidates cached targets.
                         if ANY_RANGE.load(Ordering::Relaxed) {
-                            d.stay.set(Some(t));
+                            d.stay.set(Some((t, epoch)));
                         }
                     }
                     // A backward jump is a loop: let a pending interrupt in (the trampoline

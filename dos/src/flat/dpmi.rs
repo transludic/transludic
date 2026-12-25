@@ -181,6 +181,16 @@ impl Arena {
         }
     }
 
+    /// Remove every live block in this arena from the interpreter's plausible code ranges.
+    #[cfg(test)]
+    pub(crate) fn clear_code_ranges(&self) {
+        for &(addr, size) in &self.used {
+            let start = addr + self.guard;
+            let end = addr.saturating_add(size);
+            runtime::interp_api::remove_code_range(start, end);
+        }
+    }
+
     pub fn size_of(&self, addr: u32) -> Option<u32> {
         let addr = addr.wrapping_sub(self.guard);
         self.used
@@ -1165,12 +1175,24 @@ pub fn int31(ctx: &mut Context) {
         // Allocate a memory block: bx:cx bytes -> bx:cx address, si:di handle.
         0x0501 => {
             let size = bx_cx(ctx);
-            let addr = state().heap.alloc(size);
-            match addr {
-                Some(addr) => {
+            let alloc = {
+                let mut st = state();
+                st.heap
+                    .alloc(size)
+                    .map(|addr| (addr, st.heap.size_of(addr).unwrap_or(size)))
+            };
+            match alloc {
+                Some((addr, alloc_size)) => {
                     log::info!("dpmi: alloc {size:#x} at {addr:#x}");
                     clear(ctx, addr, size);
                     runtime::note_guest_top(addr + size);
+                    // DPMI programs load dynamically loaded drivers/overlays into 0501h blocks
+                    // (e.g. HMI/SOS drivers, issue #3136); allow the interpreter to execute there.
+                    runtime::interp_api::add_code_range(
+                        addr,
+                        addr.saturating_add(alloc_size),
+                        false,
+                    );
                     set_bx_cx(ctx, addr);
                     set_si_di(ctx, addr);
                 }
@@ -1183,8 +1205,17 @@ pub fn int31(ctx: &mut Context) {
         // Free a memory block (handle si:di).
         0x0502 => {
             let handle = si_di(ctx);
-            if state().heap.free(handle) {
+            let freed = {
+                let mut st = state();
+                let old = st.heap.size_of(handle);
+                st.heap.free(handle).then(|| old.unwrap_or(0))
+            };
+            if let Some(old) = freed {
                 log::debug!("dpmi: free {handle:#x}");
+                if old > 0 {
+                    runtime::interp_api::remove_code_range(handle, handle.saturating_add(old));
+                    invalidate_dispatch_caches(ctx);
+                }
             } else {
                 log::warn!("dpmi: free {handle:#x} refused: not a block");
                 fail(ctx, 0x8023);
@@ -1193,16 +1224,44 @@ pub fn int31(ctx: &mut Context) {
         // Resize a memory block (handle si:di) to bx:cx bytes.
         0x0503 => {
             let (handle, size) = (si_di(ctx), bx_cx(ctx));
-            let old = state().heap.size_of(handle);
-            let new = state().heap.resize(handle, size);
-            log::debug!("dpmi: resize {handle:#x} ({old:#x?}) to {size:#x}: {new:#x?}");
-            match (old, new) {
-                (Some(old), Some(addr)) => {
+            let resized = {
+                let mut st = state();
+                let old = st.heap.size_of(handle);
+                let new = st.heap.resize(handle, size);
+                let new_size = new.and_then(|addr| st.heap.size_of(addr));
+                (old, new, new_size)
+            };
+            log::debug!(
+                "dpmi: resize {handle:#x} ({:#x?}) to {size:#x}: {:#x?}",
+                resized.0,
+                resized.1
+            );
+            match resized {
+                (Some(old), Some(addr), Some(new_size)) => {
                     if addr != handle {
                         ctx.memory.bytes.copy_within(
                             handle as usize..(handle + old.min(size)) as usize,
                             addr as usize,
                         );
+                        runtime::interp_api::remove_code_range(handle, handle.saturating_add(old));
+                        runtime::interp_api::add_code_range(
+                            addr,
+                            addr.saturating_add(new_size),
+                            false,
+                        );
+                        invalidate_dispatch_caches(ctx);
+                    } else if new_size > old {
+                        runtime::interp_api::add_code_range(
+                            addr.saturating_add(old),
+                            addr.saturating_add(new_size),
+                            false,
+                        );
+                    } else if new_size < old {
+                        runtime::interp_api::remove_code_range(
+                            addr.saturating_add(new_size),
+                            addr.saturating_add(old),
+                        );
+                        invalidate_dispatch_caches(ctx);
                     }
                     if size > old {
                         clear(ctx, addr + old, size - old);
@@ -1471,11 +1530,21 @@ fn clear(ctx: &mut Context, addr: u32, size: u32) {
     ctx.memory.bytes[addr as usize..(addr + size) as usize].fill(0);
 }
 
+fn invalidate_dispatch_caches(ctx: &mut Context) {
+    ctx.clear_func_cache();
+    *ctx.cache.borrow_mut() = Default::default();
+}
+
 /// int 21h 48h-4Ah under DOS/4GW: allocate memory in paragraphs; the "segment" is a selector
 /// whose base is the block.
 pub fn dos_alloc(ctx: &mut Context, paras: u32) -> Option<u16> {
     let size = paras.checked_mul(16)?;
-    let addr = state().heap.alloc(size)?;
+    let (addr, alloc_size) = {
+        let mut st = state();
+        let addr = st.heap.alloc(size)?;
+        let alloc_size = st.heap.size_of(addr).unwrap_or(size);
+        (addr, alloc_size)
+    };
     clear(ctx, addr, size);
     runtime::note_guest_top(addr + size);
     let mut st = state();
@@ -1483,18 +1552,36 @@ pub fn dos_alloc(ctx: &mut Context, paras: u32) -> Option<u16> {
         st.heap.free(addr);
         return None;
     };
+    drop(st);
     runtime::dos::set_seg_base(sel, addr);
+    runtime::interp_api::add_code_range(addr, addr.saturating_add(alloc_size), false);
     Some(sel)
 }
 
 /// int 21h 4Ah on a block from 48h: resize it in place to `paras` paragraphs. Err(Some(max
 /// paragraphs)) if it doesn't fit, Err(None) if the selector isn't a block.
-pub fn dos_resize(sel: u16, paras: u32) -> Result<(), Option<u32>> {
+pub fn dos_resize(ctx: &mut Context, sel: u16, paras: u32) -> Result<(), Option<u32>> {
     let base = runtime::dos::seg_base_of(sel);
     let mut st = state();
+    let old = st.heap.size_of(base).ok_or(None)?;
     let max = st.heap.max_in_place(base).ok_or(None)?;
     match paras.checked_mul(16) {
         Some(size) if st.heap.resize_in_place(base, size) => {
+            let new_size = st.heap.size_of(base).unwrap_or(size);
+            drop(st);
+            if new_size > old {
+                runtime::interp_api::add_code_range(
+                    base.saturating_add(old),
+                    base.saturating_add(new_size),
+                    false,
+                );
+            } else if new_size < old {
+                runtime::interp_api::remove_code_range(
+                    base.saturating_add(new_size),
+                    base.saturating_add(old),
+                );
+                invalidate_dispatch_caches(ctx);
+            }
             runtime::note_guest_top(base + size);
             Ok(())
         }
@@ -1502,12 +1589,18 @@ pub fn dos_resize(sel: u16, paras: u32) -> Result<(), Option<u32>> {
     }
 }
 
-pub fn dos_free(sel: u16) -> bool {
+pub fn dos_free(ctx: &mut Context, sel: u16) -> bool {
     let base = runtime::dos::seg_base_of(sel);
     let mut st = state();
+    let old = st.heap.size_of(base);
     let ok = st.heap.free(base);
     if ok {
         st.selectors.free(sel);
+    }
+    drop(st);
+    if ok && let Some(old) = old {
+        runtime::interp_api::remove_code_range(base, base.saturating_add(old));
+        invalidate_dispatch_caches(ctx);
     }
     ok
 }
