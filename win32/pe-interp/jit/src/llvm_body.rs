@@ -249,9 +249,134 @@ enum Back {
     Runtime(String),
 }
 
+/// Shared cold materializer entries: `(spill_masks, Vec<(pred_label, regs, packed_word_i64)>)`.
+/// Both refused calls (`EXIT_UNWIND | target`) and abnormal returns (`word | EXIT_JUMP`) share
+/// ONE materialization block per unique mask set!
+pub(super) type SpillGroups = Vec<(frame::SpillMasks, Vec<(String, Regs, String)>)>;
+
+/// Emit shared `%fspill_leave_N` blocks after the region's blocks.
+pub(super) fn emit_spill_blocks(
+    row: &Row,
+    slots: &[frame::LocalSlot],
+    flat: bool,
+    leaves: &SpillGroups,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(leaves.len());
+    for (idx, (masks, edges)) in leaves.iter().enumerate() {
+        let mut s = format!("fspill_leave_{idx}:\n");
+        let regs: Regs = std::array::from_fn(|k| {
+            let arms: Vec<String> = edges
+                .iter()
+                .map(|(l, r, _)| format!("[ {}, %{l} ]", r[k]))
+                .collect();
+            let v = format!("%fsl{idx}_r{k}");
+            let _ = writeln!(s, "  {v} = phi i32 {}", arms.join(", "));
+            v
+        });
+        let w_arms: Vec<String> = edges
+            .iter()
+            .map(|(l, _, w)| format!("[ {w}, %{l} ]"))
+            .collect();
+        let word = format!("%fsl{idx}_w");
+        let _ = writeln!(s, "  {word} = phi i64 {}", w_arms.join(", "));
+        if row.returns_state() {
+            s += STATE_MARK;
+        }
+        let mut cur = format!("fspill_leave_{idx}");
+        frame::emit_transfer(
+            &mut s,
+            &mut cur,
+            slots,
+            *masks,
+            false,
+            flat,
+            &format!("fsl{idx}"),
+        );
+        s += &row.ret_word(&format!("fsl{idx}_o"), &call_args(&regs, "0"), &word, "poison");
+        out.push(s);
+    }
+    out
+}
+
 impl Lx<'_> {
     pub(super) fn row(&self) -> &'static Row {
         self.row.expect("a tc function has a target")
+    }
+
+    /// True when this body handles middle entries separately from the primary body (`tm_X`).
+    fn is_separate_mid(&self) -> bool {
+        self.mid && (self.row().mid_apart || self.internal_mid)
+    }
+
+    /// True when this body handles both primary and middle entries via `%at_start` (unpromoted wasm).
+    fn is_shared_mid(&self) -> bool {
+        self.mid && !self.row().mid_apart && !self.internal_mid
+    }
+
+    /// Materialize promoted local frame slots in `masks` back to guest `%mem`.
+    pub(super) fn materialize_slots(&mut self, masks: frame::SpillMasks, tag: &str) {
+        if (masks.0 | masks.1) == 0 {
+            return;
+        }
+        let flat = self.addresses == Addresses::Flat;
+        frame::emit_transfer(
+            &mut self.body,
+            &mut self.cur,
+            self.frame.promoted_slots(),
+            masks,
+            false,
+            flat,
+            tag,
+        );
+    }
+
+    /// Reload promoted local frame slots in `masks` from guest `%mem`.
+    pub(super) fn reload_slots(&mut self, masks: frame::SpillMasks, tag: &str) {
+        if (masks.0 | masks.1) == 0 {
+            return;
+        }
+        let flat = self.addresses == Addresses::Flat;
+        frame::emit_transfer(
+            &mut self.body,
+            &mut self.cur,
+            self.frame.promoted_slots(),
+            masks,
+            true,
+            flat,
+            tag,
+        );
+    }
+
+    /// Branch to the shared `%fspill_leave_{idx}` cold block with pre-packed i64 exit word.
+    fn branch_leave_spill(&mut self, regs: &Regs, word: String, cold_spill: frame::SpillMasks) {
+        let idx = match self
+            .leave_spills
+            .iter()
+            .position(|(m, _)| *m == cold_spill)
+        {
+            Some(i) => i,
+            None => {
+                let i = self.leave_spills.len();
+                self.leave_spills.push((cold_spill, Vec::new()));
+                i
+            }
+        };
+        self.leave_spills[idx]
+            .1
+            .push((self.cur.clone(), regs.clone(), word));
+        let _ = writeln!(self.body, "  br label %fspill_leave_{idx}");
+    }
+
+    /// Leave with `EXIT_UNWIND` after materializing `cold_spill` promoted slots, sharing one cold
+    /// block per unique mask set in integer functions.
+    fn leave_unwind_spill(&mut self, regs: &Regs, t: u32, cold_spill: frame::SpillMasks, tag: &str) {
+        if self.vmask == 0 && (cold_spill.0 | cold_spill.1) != 0 {
+            let word = ((u64::from(EXIT_UNWIND) << 32) | u64::from(t)).to_string();
+            self.branch_leave_spill(regs, word, cold_spill);
+            return;
+        }
+        self.materialize_slots(cold_spill, &format!("{tag}fs"));
+        self.leave(regs, EXIT_UNWIND, &(t as i32).to_string());
     }
 
     /// The registers of an exit's or a call's state.
@@ -508,7 +633,7 @@ impl Lx<'_> {
   %{tag}w = select i1 %{tag}ok, i64 0, i64 %{tag}nz",
             u64::from(EXIT_JUMP) << 32
         );
-        let word = if self.mid && !self.row().mid_apart {
+        let word = if self.is_shared_mid() {
             let _ = writeln!(
                 self.body,
                 "  %{tag}mw = select i1 %at_start, i64 %{tag}w, i64 %{tag}z"
@@ -560,7 +685,7 @@ impl Lx<'_> {
         word: &str,
         expected: &str,
     ) {
-        if self.r.split || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.is_separate_mid() {
             return self.leave_with_state(regs, st, mem, word);
         }
         let tag = self.fresh("norm");
@@ -573,7 +698,7 @@ impl Lx<'_> {
   %{tag}w = select i1 %{tag}ok, i64 0, i64 %{tag}nz",
             u64::from(EXIT_JUMP) << 32
         );
-        let out = if self.mid && !self.row().mid_apart {
+        let out = if self.is_shared_mid() {
             let _ = writeln!(
                 self.body,
                 "  %{tag}mw = select i1 %at_start, i64 %{tag}w, i64 {word}"
@@ -703,9 +828,8 @@ impl Lx<'_> {
         flags_need: bool,
         at: Option<u32>,
     ) {
-        let row = self.row();
         // Split chunk or separate middle body: %esp isn't the function's entry ESP.
-        if kind == EXIT_CHUNK || self.r.split || (self.mid && row.mid_apart) {
+        if kind == EXIT_CHUNK || self.r.split || self.is_separate_mid() {
             self.hand_flags(flags, flags_need && self.flags_in(to));
             if kind != EXIT_CHUNK
                 && let Some((_, name)) = self.primary_target(to)
@@ -718,8 +842,7 @@ impl Lx<'_> {
             };
             return self.tail_body(regs, &name, pc);
         }
-        let any = self.mid && !row.mid_apart;
-        let has_mid = any && self.r.entries.iter().any(|e| e.0 != self.r.pc);
+        let has_mid = self.is_shared_mid() && self.r.entries.iter().any(|e| e.0 != self.r.pc);
         // Tail jump to a non-split primary body.
         if let Some((_, name)) = self.primary_target(to) {
             if has_mid {
@@ -813,6 +936,8 @@ impl Lx<'_> {
         let (pc, flags) = (self.val(x.pc), self.val(x.state[FLAGS]));
         let tag = self.fresh("vo");
         self.park(&tag);
+        let exit_plan = self.frame.exit_plan(self.at);
+        self.materialize_slots(exit_plan.spill, &format!("{tag}fs"));
         let to = self.constant(x.pc);
         match x.kind {
             // The portable IR represents a transfer to a sibling as a
@@ -824,11 +949,10 @@ impl Lx<'_> {
                 if self.returns_flags && (x.flags != 0 || self.writes_direction) {
                     self.store_state(S_FLAGS, &flags);
                 }
-                if self.r.split || (self.mid && self.row().mid_apart) {
+                if self.r.split || self.is_separate_mid() {
                     self.leave(&regs, EXIT_RET, &pc);
                 } else if self.returns_normal() {
-                    let has_mid = self.mid
-                        && !self.row().mid_apart
+                    let has_mid = self.is_shared_mid()
                         && self.r.entries.iter().any(|e| e.0 != self.r.pc);
                     if has_mid {
                         let tag = self.fresh("out");
@@ -878,10 +1002,16 @@ impl Lx<'_> {
     pub(super) fn enter_mid(&mut self, args: &[String], pc: u32) {
         debug_assert_eq!(self.vmask, 0);
         let regs: Regs = std::array::from_fn(|k| args[k].clone());
+        let em_tag = self.fresh("em");
+        self.materialize_slots(self.frame.enter_mid_spill(), &em_tag);
         self.store_state(S_FLAGS, &args[FLAGS]);
-        let name = other_entries(self.row(), self.r.pc);
+        let name = if self.frame.has_promoted() || self.internal_mid {
+            mid_symbol(self.r.pc)
+        } else {
+            other_entries(self.row(), self.r.pc)
+        };
         let pc = (pc as i32).to_string();
-        if self.r.split || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.is_separate_mid() {
             self.use_body(&name);
             let tag = self.fresh("mid");
             let text =
@@ -972,7 +1102,14 @@ impl Lx<'_> {
     ///
     /// A runtime call (or a split/middle body) still returns `next` on a normal return; on
     /// mismatch any `EXIT_RET` is promoted to `EXIT_JUMP` before propagating up.
-    fn come_back(&mut self, regs: &Regs, back: &Back, next: u32, carried: Carried) {
+    fn come_back(
+        &mut self,
+        regs: &Regs,
+        back: &Back,
+        next: u32,
+        carried: Carried,
+        call_plan: frame::CallPlan,
+    ) {
         let (go, cold) = (self.fresh("ret"), self.fresh("cold"));
         let row = self.row();
         let here = match back {
@@ -989,23 +1126,58 @@ impl Lx<'_> {
                 format!("{w}here")
             }
         };
-        let _ = writeln!(
-            self.body,
-            "  br i1 {here}, label %{go}, label %{cold}, !prof !5"
-        );
+        if let Some(post_esp) = call_plan.check_esp {
+            let et = self.fresh("cesp");
+            let _ = writeln!(
+                self.body,
+                "  %{et}e = add i32 %esp, {post_esp}\n  %{et}ok = icmp eq i32 {}, %{et}e\n  %{et}both = and i1 {here}, %{et}ok\n  br i1 %{et}both, label %{go}, label %{cold}, !prof !5",
+                regs[ESP]
+            );
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  br i1 {here}, label %{go}, label %{cold}, !prof !5"
+            );
+        }
         self.label(cold);
-        let word = match back {
+        let mut word = match back {
             Back::Body(tag) => {
                 self.body += &row.word(tag);
                 format!("%{tag}w64")
             }
             Back::Zero(w) | Back::Runtime(w) => w.clone(),
         };
+        if call_plan.check_esp.is_some() && !matches!(back, Back::Runtime(_)) {
+            let et = self.fresh("cespw");
+            let _ = writeln!(
+                self.body,
+                "  %{et}z = icmp eq i64 {word}, 0\n  %{et} = select i1 %{et}z, i64 {}, i64 {word}",
+                (u64::from(EXIT_JUMP) << 32) | u64::from(next)
+            );
+            word = format!("%{et}");
+        }
         let tag = self.fresh("po");
         self.carry_rest(carried, &tag);
         let pc = self.r.pc;
-        if self.facts.is_some_and(|f| f.owner(pc)) {
-            let name = other_entries(row, pc);
+        let is_owner = self.facts.is_some_and(|f| f.owner(pc));
+        if self.vmask == 0 && !is_owner && (call_plan.cold_spill.0 | call_plan.cold_spill.1) != 0 {
+            const { assert!(EXIT_RET | EXIT_JUMP == EXIT_JUMP && EXIT_UNWIND & EXIT_JUMP != 0) };
+            let _ = writeln!(
+                self.body,
+                "  %{tag}up = or i64 {word}, {}",
+                u64::from(EXIT_JUMP) << 32
+            );
+            self.branch_leave_spill(regs, format!("%{tag}up"), call_plan.cold_spill);
+            self.label(go);
+            return;
+        }
+        self.materialize_slots(call_plan.cold_spill, &format!("{tag}fs"));
+        if is_owner {
+            let name = if self.frame.has_promoted() || self.internal_mid {
+                mid_symbol(pc)
+            } else {
+                other_entries(row, pc)
+            };
             let _ = writeln!(
                 self.body,
                 "  %{tag}kind = lshr i64 {word}, 32
@@ -1021,14 +1193,14 @@ impl Lx<'_> {
 {tag}resume:",
                 regs[ESP], regs[7]
             );
-            if self.mid && row.mid_apart {
+            if self.is_separate_mid() {
                 self.body += &row.call(
                     &tag,
                     How::Jump,
                     &format!("@{name}"),
                     &call_args(regs, &format!("%{tag}pc")),
                 );
-            } else if self.mid && !row.mid_apart {
+            } else if self.is_shared_mid() {
                 let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
                 let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
                 self.label(rm);
@@ -1305,6 +1477,11 @@ impl Lx<'_> {
     pub(super) fn call_registers(&mut self, c: &Call, me: &str) {
         let target = self.constant(c.exit.pc);
         let next = c.exit.next;
+        let call_plan = self.frame.call_plan(self.at);
+        let tag = &me[1..];
+        // For unknown-arity calls, materialize live promoted slots before pushing the return
+        // address or checking call depth (so both the callee and any refused-call unwind see them).
+        self.materialize_slots(call_plan.pre_spill, &format!("{tag}fp"));
         let mut regs = self.regs(&c.exit.state);
         regs[ESP] = self.push_return(me, c.exit.state[ESP], &regs[ESP], next);
         if c.cont.is_some() && self.primary_target(target).is_some() {
@@ -1320,7 +1497,6 @@ impl Lx<'_> {
             .and_then(|t| self.by_pc?.get(&t).copied())
             .filter(|r| leaf::inline_return(r));
         let carried = self.carried(return_leaf);
-        let tag = &me[1..];
         self.carry_out(carried, &format!("{tag}vo"));
         // Through a pointer, into Windows or into Rust mode the flags are undefined; without
         // the facts, anything may read them.
@@ -1340,7 +1516,7 @@ impl Lx<'_> {
             // Refused: the trampoline makes the call, with the return address on the stack.
             self.label(full);
             self.carry_rest(carried, &format!("{tag}fo"));
-            self.leave(&regs, EXIT_UNWIND, &(t as i32).to_string());
+            self.leave_unwind_spill(&regs, t, call_plan.cold_spill, tag);
             self.label(run);
             self.use_body(name);
             if return_leaf.is_none() {
@@ -1378,7 +1554,7 @@ impl Lx<'_> {
             let (regs, word) = self.call_runtime(&regs, target, &t);
             (regs, Back::Runtime(word))
         };
-        self.come_back(&regs, &back, next, carried);
+        self.come_back(&regs, &back, next, carried, call_plan);
         // The flags of a return a caller reads: the callee stored them.
         let returned = match self.flag_returns {
             None => true,
@@ -1393,6 +1569,7 @@ impl Lx<'_> {
         match c.cont {
             Some(to) => {
                 self.carry_back(carried, &format!("{tag}vi"), to);
+                self.reload_slots(call_plan.post_reload, &format!("{tag}fr"));
                 // A return-only leaf cannot take a redirect that supplied no
                 // f64. Keep the slots authoritative for every other path.
                 if let Back::Body(call) = &back
@@ -1416,6 +1593,7 @@ impl Lx<'_> {
             }
             None => {
                 self.carry_rest(carried, &format!("{tag}no"));
+                self.materialize_slots(call_plan.cold_spill, &format!("{tag}fn"));
                 let pc = (next as i32).to_string();
                 self.jump(&regs, &flags, c.after, &pc, Some(next), true, None);
             }
@@ -1434,7 +1612,7 @@ pub(super) fn prepend_entry_ret(
         return;
     }
     let mut head = String::new();
-    if blocks.iter().any(|b| b.contains("%at_start")) {
+    if blocks.iter().any(|b| b.contains("%at_start")) && !entry.contains("%at_start =") {
         let _ = writeln!(head, "  %at_start = icmp eq i32 %pc_in, {}", pc as i32);
     }
     if blocks.iter().any(|b| b.contains("%entry_ret")) {
@@ -1647,6 +1825,47 @@ pub(super) fn emit_bodies(
         f.frame(out, r.pc);
     }
     if !row.mid_apart {
+        let live_all = vec![true; r.blocks.len()];
+        let promote = frame::will_promote(
+            links.frames.and_then(|f| f.get(&r.pc)),
+            r,
+            &live_all,
+            row.arch != "wasm32",
+        );
+        if promote {
+            let plan = (vec_mask(r) & TC_X87 == 0)
+                .then(|| primary_entry(r, &[]))
+                .flatten();
+            let mode = plan.map_or(EntryMode::Normal, EntryMode::Primary);
+            let mut first = String::new();
+            let tc = Some(resolve);
+            let prim_links = Links {
+                wasm_mid_dispatch: true,
+                ..links
+            };
+            emit_with(&mut first, r, tc, decls, mode, native_sse, &[], prim_links);
+            let resumes = first.contains(&format!("@{}(", mid_symbol(r.pc)));
+            *out += &first;
+            if resumes {
+                let mid_links = Links {
+                    mid_start: true,
+                    internal_mid: true,
+                    ..links
+                };
+                emit_with(
+                    out,
+                    r,
+                    tc,
+                    decls,
+                    EntryMode::OtherEntry,
+                    native_sse,
+                    &[],
+                    mid_links,
+                );
+            }
+            *out += &wrapper(row, r.pc, false, true, r.split);
+            return;
+        }
         let links = Links {
             mid_start: true,
             ..links

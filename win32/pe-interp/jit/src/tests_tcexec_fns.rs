@@ -1129,16 +1129,31 @@ fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
     if c.mmx != i.mmx {
         bad.push(format!("mm {:x?} interp {:x?}", c.mmx, i.mmx));
     }
-    if let Some(o) = first_apart(&c.mem, &i.mem, stored) {
-        let a = if (o as u32) < DATA_LEN {
-            DATA + o as u32
-        } else {
-            STACK_LO + (o as u32 - DATA_LEN)
-        };
+    let data_len = DATA_LEN as usize;
+    if let Some(o) = first_apart(&c.mem[..data_len], &i.mem[..data_len], stored) {
+        let a = DATA + o as u32;
         bad.push(format!(
             "byte {a:#x}: {:#x} interp {:#x}",
             c.mem[o], i.mem[o]
         ));
+    } else {
+        // Every byte of the stack from the interpreter's ESP up counts; freed slots strictly
+        // below ESP are unobservable leftover values (as `watch_apart`).
+        let stack_top = i.regs[6];
+        let skip = if (STACK_LO..=STACK + 4).contains(&stack_top) {
+            stack_top.min(STACK).saturating_sub(STACK_LO) as usize
+        } else {
+            0
+        };
+        let from = data_len + skip;
+        if let Some(o) = first_apart(&c.mem[from..], &i.mem[from..], stored) {
+            let a = STACK_LO + (skip + o) as u32;
+            bad.push(format!(
+                "byte {a:#x}: {:#x} interp {:#x}",
+                c.mem[from + o],
+                i.mem[from + o]
+            ));
+        }
     }
     bad
 }
@@ -1235,6 +1250,7 @@ pub(crate) fn check_addressed(
         registers: registers(),
         reads_flags: None,
         predict: &[],
+        frames: false,
     };
     check_form(name, cases.as_ref(), runs, hooks, form, inspect)
 }
@@ -1257,6 +1273,22 @@ pub(crate) fn check_bodies(
         registers: true,
         reads_flags: Some(&reads.iter().copied().collect()),
         predict: &[],
+        frames: false,
+    };
+    check_form(name, cases, runs, hooks, form, |_| {})
+}
+
+/// `check_bodies`, with frame alias/promotion facts (`facts_frame.rs` + `llvm_frame.rs`) and
+/// `Addresses::Flat`, compiled for both x86-64 and wasm32.
+pub(crate) fn check_frames(name: &str, cases: &[Fun], runs: usize, hooks: &Hooks) -> bool {
+    assert!(cases.iter().all(|f| f.callees.is_empty()), "{name}");
+    let form = Form {
+        native_sse: true,
+        addresses: llvm::Addresses::Flat,
+        registers: true,
+        reads_flags: None,
+        predict: &[],
+        frames: true,
     };
     check_form(name, cases, runs, hooks, form, |_| {})
 }
@@ -1277,6 +1309,7 @@ pub(crate) fn check_predicted(
         registers: true,
         reads_flags: None,
         predict,
+        frames: false,
     };
     check_form(name, cases, runs, hooks, form, |_| {})
 }
@@ -1294,6 +1327,9 @@ struct Form<'a> {
     reads_flags: Option<&'a BTreeSet<u32>>,
     /// With `registers`: a function, and the targets predicted at its calls through pointers.
     predict: &'a [(u32, Vec<u32>)],
+    /// With `registers`: compute frame facts (`facts::analyze` + `Facts::frames`) for slot
+    /// promotion and alias scopes.
+    frames: bool,
 }
 
 fn check_form(
@@ -1497,6 +1533,7 @@ fn check_form(
         registers,
         reads_flags,
         predict,
+        frames,
     } = form;
     // A call or jump from one case to another goes to its body.
     if registers {
@@ -1518,14 +1555,31 @@ fn check_form(
         }
         assert!(!predicted.is_empty(), "{name}: no call in {at:#x}");
     }
+    let frame_map = frames.then(|| {
+        let opt = crate::facts::Options {
+            pops: true,
+            ..crate::tests_facts::STRICT
+        };
+        let facts = crate::facts::analyze(&refs, opt, &|_| None);
+        facts.frames(
+            opt,
+            &crate::facts::frame::Around {
+                open: &|_| false,
+                unseen: &|_| false,
+                skip: &|_| false,
+            },
+        )
+    });
     let bodies = |row| {
-        llvm::module_tc_registers(
+        llvm::module_tc_registers_frames(
             &refs,
             &resolve,
             row,
             Some(&depths),
             reads_flags,
             Some(&predicted),
+            frame_map.as_ref(),
+            addresses,
         )
     };
     let mut ll = if registers {

@@ -1784,6 +1784,12 @@ struct Found {
     escaped: u8,
     escaped_at: Vec<i32>,
     escaped_wild: bool,
+    /// Same as `escaped*` for `facts_frame.rs`, excluding `EBP` passed directly to a lowered
+    /// callee (recorded in `ebp_passed` so `Facts::frames` can ignore opaque `push ebp`/`pop ebp`).
+    frame_escaped: u8,
+    frame_escaped_at: Vec<i32>,
+    frame_escaped_wild: bool,
+    ebp_passed: Vec<(u32, u8, Option<i32>)>,
     /// Stores through the FS segment (the thread's exception handler list at `fs:[0]`).
     fs_stores: u32,
     /// Registers a normal return of the function may leave with a value out of memory or a
@@ -1799,6 +1805,17 @@ struct Found {
     args_indexed: bool,
     /// The loads and stores: the op, its address, what it touches (facts_frame.rs).
     touch: Vec<(V, V, frame::Touch)>,
+    /// Real unknown-offset stack access (excluding `Av::Was(_, CalleeWrites(_, EBP))`).
+    any_touch: bool,
+    /// Access through `Av::Was(_, CalleeWrites(_, EBP))` (resolved if all callees keep EBP).
+    was_ebp_touch: bool,
+    /// Highest `d + n` for `ARGS` accesses through `Av::Was(_, CalleeWrites(_, EBP))`.
+    was_ebp_top: i32,
+    /// Guest memory ops outside `access(op)` that may touch the stack (RepStr, FpuImage,
+    /// Fallback, Ext, Dos).
+    stacky_mem: bool,
+    /// Entry-relative ESP at calls, exits and divide errors in this block.
+    op_esp: Vec<(V, Option<i32>)>,
     /// The interpreter runs an instruction for the function.
     steps: bool,
 }
@@ -1830,14 +1847,40 @@ impl Found {
     fn escapes(&mut self, how: Escape, zone: u8, at: Option<i32>) {
         self.counts.escapes += 1;
         self.escape.get_or_insert(how);
-        self.escaped |= match zone & (LOCALS | ARGS) {
+        let z = match zone & (LOCALS | ARGS) {
             0 => LOCALS | ARGS,
             z => z,
         };
+        self.escaped |= z;
+        self.frame_escaped |= z;
+        match at {
+            Some(d) => {
+                self.escaped_at.push(d);
+                self.frame_escaped_at.push(d);
+            }
+            None => {
+                self.escaped_wild = true;
+                self.frame_escaped_wild = true;
+            }
+        }
+    }
+
+    /// Passing `EBP` holding a frame address to a direct lowered callee `callee`: counts as a
+    /// strict escape for `facts::analyze`, while `Facts::frames` may discount it when `callee` is
+    /// proved to treat incoming `EBP` as an opaque callee-saved cookie.
+    fn escapes_ebp_call(&mut self, callee: u32, zone: u8, at: Option<i32>) {
+        self.counts.escapes += 1;
+        self.escape.get_or_insert(Escape::Passed);
+        let z = match zone & (LOCALS | ARGS) {
+            0 => LOCALS | ARGS,
+            z => z,
+        };
+        self.escaped |= z;
         match at {
             Some(d) => self.escaped_at.push(d),
             None => self.escaped_wild = true,
         }
+        self.ebp_passed.push((callee, z, at));
     }
 }
 
@@ -2209,9 +2252,27 @@ impl Walk<'_> {
             let a = |v: V| vals.at(v);
             if let Some((addr, store)) = access(op) {
                 let c = &mut out.counts;
-                if store { &mut c.stores } else { &mut c.loads }.count(a(addr));
-                out.touch
-                    .push((i as V, addr, frame::Touch::of(a(addr), access_size(op))));
+                let av = a(addr);
+                let sz = access_size(op);
+                if store { &mut c.stores } else { &mut c.loads }.count(av);
+                let t = frame::Touch::of(av, sz);
+                if let (Av::Was(d, Why::CalleeWrites(_, k)), Some(n)) = (av, sz)
+                    && k as usize == EBP
+                {
+                    match d.checked_add(n) {
+                        None => out.any_touch = true,
+                        Some(hi) if d < 0 && hi > 0 => out.any_touch = true,
+                        Some(hi) => {
+                            out.was_ebp_touch = true;
+                            if d >= 0 {
+                                out.was_ebp_top = out.was_ebp_top.max(hi);
+                            }
+                        }
+                    }
+                } else if t == frame::Touch::Any {
+                    out.any_touch = true;
+                }
+                out.touch.push((i as V, addr, t));
             }
             // The op only hands its inputs on: no use of an entry value, no stack address
             // going anywhere new.
@@ -2407,18 +2468,21 @@ impl Walk<'_> {
                 }
                 // An image's size depends on its kind: not bounded here.
                 Op::FpuImage(_, addr) => {
+                    out.stacky_mem |= a(*addr).stacky();
                     mem_write(mode, &mut mem, a(*addr), None);
                     Av::Unknown(Why::Computed)
                 }
                 // Through edi, any length, up or down.
-                Op::RepStr { state, .. } => {
+                Op::RepStr { movs, state, .. } => {
                     let (s, _) = vals.state(state);
+                    out.stacky_mem |= s[EDI].stacky() || (*movs && s[ESI].stacky());
                     out.may_write |= written(&s);
                     mem_write(mode, &mut mem, s[EDI], None);
                     rep = Some(s);
                     Av::Unknown(Why::Computed)
                 }
                 Op::DivError { bad, state, .. } => {
+                    out.op_esp.push((i as V, a(state[ESP]).frame()));
                     out.counts.div_errors += 1;
                     out.may_write |= written(&vals.state(state).0);
                     div_bad = Some(*bad);
@@ -2433,6 +2497,7 @@ impl Walk<'_> {
                     Av::Unknown(Why::Computed)
                 }
                 Op::Fallback { .. } | Op::Ext { .. } | Op::Dos { .. } => {
+                    out.stacky_mem = true;
                     out.lost.push((i, Why::NotTc));
                     mem.clear();
                     Av::Unknown(Why::Computed)
@@ -2471,6 +2536,9 @@ impl Walk<'_> {
                 | Op::LoadSlot(_)
                 | Op::StoreSlot(..) => Av::Unknown(Why::Computed),
                 Op::BrIf(_, t) | Op::Br(t) => {
+                    if let Target::Out(x) = t {
+                        out.op_esp.push((i as V, a(x.state[ESP]).frame()));
+                    }
                     let at = Point {
                         mem: &mem,
                         stored: &stored,
@@ -2480,6 +2548,7 @@ impl Walk<'_> {
                     Av::Unknown(Why::Computed)
                 }
                 Op::Call(c) => {
+                    out.op_esp.push((i as V, a(c.exit.state[ESP]).frame()));
                     let at = Point {
                         mem: &mem,
                         stored: &stored,
@@ -3519,7 +3588,15 @@ impl Walk<'_> {
         };
         for k in (0..8).filter(|&k| k != ESP && reads & (1 << k) != 0 && regs[k].stacky()) {
             let at = regs[k].frame().or(regs[k].was());
-            out.escapes(Escape::Passed, vals.zone(c.exit.state[k]), at);
+            if k == EBP
+                && unknown.is_none()
+                && (self.outside)(c.exit.at).is_none()
+                && let Some(t) = target
+            {
+                out.escapes_ebp_call(t, vals.zone(c.exit.state[k]), at);
+            } else {
+                out.escapes(Escape::Passed, vals.zone(c.exit.state[k]), at);
+            }
         }
         // The registers and the stack the callee uses: its arguments start above the return
         // address the host pushes, and with an unknown number of them they end in this
@@ -3717,6 +3794,14 @@ fn function(
     let mut lv = LiveFacts::default();
     let mut touch = Vec::with_capacity(n);
     let mut steps = false;
+    let mut any_touch = false;
+    let mut was_ebp_touch = false;
+    let mut was_ebp_top = 0i32;
+    let mut stacky_mem = false;
+    let mut frame_escaped = 0u8;
+    let mut frame_escaped_at = BTreeSet::new();
+    let mut frame_escaped_wild = false;
+    let mut ebp_passed: Vec<(u32, u8, Option<i32>)> = Vec::new();
     // A block entered by dispatch: esp is a stack address, ebp may be one.
     let mut nowhere = State {
         regs: [Av::Unknown(Why::Dispatch); 8],
@@ -3735,10 +3820,18 @@ fn function(
         flow.push(std::mem::take(&mut f.flow));
         touch.push(std::mem::take(&mut f.touch));
         steps |= f.steps;
+        any_touch |= f.any_touch;
+        was_ebp_touch |= f.was_ebp_touch;
+        was_ebp_top = was_ebp_top.max(f.was_ebp_top);
+        stacky_mem |= f.stacky_mem;
         if st.is_some() {
             lv.escaped |= f.escaped;
             lv.escaped_at.extend(f.escaped_at.iter().copied());
             lv.escaped_wild |= f.escaped_wild;
+            frame_escaped |= f.frame_escaped;
+            frame_escaped_at.extend(f.frame_escaped_at.iter().copied());
+            frame_escaped_wild |= f.frame_escaped_wild;
+            ebp_passed.extend(f.ebp_passed.iter().copied());
             lv.fs_stores += f.fs_stores;
             lv.ret_wild |= f.pass_wild;
             lv.args_indexed |= f.args_indexed;
@@ -4075,7 +4168,18 @@ fn function(
     let own = if r.split || r.dos || steps || counts.unreached != 0 {
         frame::Own::default()
     } else {
-        frame::Own::new(r, states, &touch, &lv)
+        frame::Own::new(
+            r,
+            states,
+            &touch,
+            frame_escaped,
+            frame_escaped_at,
+            frame_escaped_wild,
+            ebp_passed,
+            any_touch || stacky_mem,
+            was_ebp_touch,
+            was_ebp_top,
+        )
     };
     FuncFacts {
         pc: r.pc,
