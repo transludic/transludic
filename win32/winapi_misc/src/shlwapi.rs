@@ -17,6 +17,7 @@ mod istream;
 pub use istream::*;
 mod path;
 pub use path::*;
+mod path_wine;
 mod string;
 pub use string::*;
 mod wide;

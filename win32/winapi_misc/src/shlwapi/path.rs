@@ -7,41 +7,76 @@
 
 use runtime::Context;
 
+use super::path_wine::{canonicalize_w, combine_w};
 use crate::kernel32;
 
-const MAX_PATH: usize = 260;
+pub(super) const MAX_PATH: usize = 260;
 
-fn read_a(ctx: &Context, p: u32) -> Option<Vec<u8>> {
+/// Read a NUL-terminated ANSI string from guest user memory.
+/// Returns `Ok(None)` when `p == 0`, `Err(())` (and logs `bad_pointer`) on unreadable/null-page address.
+fn read_a_opt(ctx: &Context, call: &str, p: u32) -> Result<Option<Vec<u8>>, ()> {
     if p == 0 {
-        return None;
+        return Ok(None);
     }
     let mut out = Vec::new();
     let mut at = p;
     loop {
-        let b = crate::guest::bytes(&ctx.memory, at, 1)?.first().copied()?;
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 1).and_then(|s| s.first().copied())
+        else {
+            crate::guest::bad_pointer(call, p);
+            return Err(());
+        };
         if b == 0 {
-            return Some(out);
+            return Ok(Some(out));
         }
         out.push(b);
-        at = at.checked_add(1)?;
+        let Some(next) = at.checked_add(1) else {
+            crate::guest::bad_pointer(call, p);
+            return Err(());
+        };
+        at = next;
     }
 }
 
-fn read_w(ctx: &Context, p: u32) -> Option<Vec<u16>> {
+/// Read a NUL-terminated UTF-16 string from guest user memory.
+/// Returns `Ok(None)` when `p == 0`, `Err(())` (and logs `bad_pointer`) on unreadable/null-page address.
+fn read_w_opt(ctx: &Context, call: &str, p: u32) -> Result<Option<Vec<u16>>, ()> {
     if p == 0 {
-        return None;
+        return Ok(None);
     }
     let mut out = Vec::new();
     let mut at = p;
     loop {
-        let b = crate::guest::bytes(&ctx.memory, at, 2)?;
-        let u = u16::from_le_bytes([*b.first()?, *b.get(1)?]);
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 2) else {
+            crate::guest::bad_pointer(call, p);
+            return Err(());
+        };
+        let Some(u) = b
+            .first()
+            .zip(b.get(1))
+            .map(|(&lo, &hi)| u16::from_le_bytes([lo, hi]))
+        else {
+            crate::guest::bad_pointer(call, p);
+            return Err(());
+        };
         if u == 0 {
-            return Some(out);
+            return Ok(Some(out));
         }
         out.push(u);
-        at = at.checked_add(2)?;
+        let Some(next) = at.checked_add(2) else {
+            crate::guest::bad_pointer(call, p);
+            return Err(());
+        };
+        at = next;
     }
+}
+
+fn read_a(ctx: &Context, call: &str, p: u32) -> Option<Vec<u8>> {
+    read_a_opt(ctx, call, p).ok().flatten()
+}
+
+fn read_w(ctx: &Context, call: &str, p: u32) -> Option<Vec<u16>> {
+    read_w_opt(ctx, call, p).ok().flatten()
 }
 
 fn write_a(ctx: &mut Context, call: &str, dst: u32, s: &[u8]) -> bool {
@@ -67,12 +102,12 @@ fn write_w(ctx: &mut Context, call: &str, dst: u32, s: &[u16]) -> bool {
     true
 }
 
-fn is_unc_w(s: &[u16]) -> bool {
+pub(super) fn is_unc_w(s: &[u16]) -> bool {
     s.get(..2) == Some(&[b'\\' as u16, b'\\' as u16])
 }
 
 /// Wine: dlls/kernelbase/path.c PathIsUNCServerShareW (`\\` followed by exactly one `\`).
-fn is_unc_server_share_w(s: &[u16]) -> bool {
+pub(super) fn is_unc_server_share_w(s: &[u16]) -> bool {
     if !is_unc_w(s) {
         return false;
     }
@@ -89,7 +124,7 @@ fn is_unc_server_share_w(s: &[u16]) -> bool {
 }
 
 /// Wine: dlls/kernelbase/path.c PathIsRelativeW.
-fn is_relative_w(s: &[u16]) -> bool {
+pub(super) fn is_relative_w(s: &[u16]) -> bool {
     if s.is_empty() {
         return true;
     }
@@ -130,7 +165,7 @@ fn root_len_w(s: &[u16]) -> usize {
 /// Strip a UTF-16 path in place to its root ("C:\\", "\\\\server\\share", "\\"), returning false
 /// and clearing it if it has no root.
 // Wine: dlls/kernelbase/path.c PathStripToRootW
-fn strip_to_root_vec(s: &mut Vec<u16>) -> bool {
+pub(super) fn strip_to_root_vec(s: &mut Vec<u16>) -> bool {
     let mut root = root_len_w(s);
     if root == 0 {
         s.clear();
@@ -163,187 +198,11 @@ fn skip_root_w(s: &[u16]) -> Option<usize> {
     None
 }
 
-/// Canonicalize a path in UTF-16 following Windows/Wine's character walk over `.\` and `\..`.
-// Wine: dlls/kernelbase/path.c PathCanonicalizeW
-fn canonicalize_w(src: &[u16]) -> Option<Vec<u16>> {
-    if src.len() >= MAX_PATH {
-        return None;
-    }
-    if src.is_empty() {
-        return Some(vec![b'\\' as u16]);
-    }
-    let bs = b'\\' as u16;
-    let dot = b'.' as u16;
-    let colon = b':' as u16;
-
-    let mut buf = vec![0u16; MAX_PATH + 2];
-    let mut dst = 0usize;
-    let mut i = 0usize;
-
-    // Copy path root.
-    if src.first() == Some(&bs) {
-        if let Some(slot) = buf.get_mut(dst) {
-            *slot = bs;
-        }
-        dst = dst.saturating_add(1);
-        i = 1;
-    } else if src.len() >= 2 && src.get(1) == Some(&colon) {
-        for &c in src.get(..2).unwrap_or(&[]) {
-            if let Some(slot) = buf.get_mut(dst) {
-                *slot = c;
-            }
-            dst = dst.saturating_add(1);
-        }
-        i = 2;
-        if src.get(2) == Some(&bs) {
-            if let Some(slot) = buf.get_mut(dst) {
-                *slot = bs;
-            }
-            dst = dst.saturating_add(1);
-            i = 3;
-        }
-    }
-
-    while let Some(&c) = src.get(i) {
-        if c == dot {
-            if src.get(i.saturating_add(1)) == Some(&bs)
-                && (i == 0
-                    || src.get(i.saturating_sub(1)) == Some(&bs)
-                    || src.get(i.saturating_sub(1)) == Some(&colon))
-            {
-                // Skip `.\`.
-                i = i.saturating_add(2);
-                continue;
-            }
-            if src.get(i.saturating_add(1)) == Some(&dot)
-                && dst > 0
-                && buf.get(dst.saturating_sub(1)) == Some(&bs)
-            {
-                if let Some(slot) = buf.get_mut(dst) {
-                    *slot = 0;
-                }
-                if dst > 1
-                    && buf.get(dst.saturating_sub(1)) == Some(&bs)
-                    && (buf.get(dst.saturating_sub(2)) != Some(&bs) || dst > 2)
-                {
-                    if buf.get(dst.saturating_sub(2)) == Some(&colon)
-                        && (dst > 3 || buf.get(dst.saturating_sub(3)) == Some(&colon))
-                    {
-                        dst = dst.saturating_sub(2);
-                        while dst > 0 && buf.get(dst) != Some(&bs) {
-                            dst = dst.saturating_sub(1);
-                        }
-                        if buf.get(dst) == Some(&bs) {
-                            dst = dst.saturating_add(1);
-                        } else {
-                            dst = 0;
-                        }
-                    } else if buf.get(dst.saturating_sub(2)) != Some(&colon)
-                        && !is_unc_server_share_w(buf.get(..dst).unwrap_or(&[]))
-                    {
-                        dst = dst.saturating_sub(2);
-                    }
-                }
-                while dst > 0 && buf.get(dst) != Some(&bs) {
-                    dst = dst.saturating_sub(1);
-                }
-                if dst == 0 {
-                    if let Some(slot) = buf.get_mut(dst) {
-                        *slot = bs;
-                    }
-                    dst = 1;
-                    i = i.saturating_add(1);
-                }
-                i = i.saturating_add(2).min(src.len());
-                continue;
-            }
-        }
-        if dst >= MAX_PATH {
-            return None;
-        }
-        if let Some(slot) = buf.get_mut(dst) {
-            *slot = c;
-        }
-        dst = dst.saturating_add(1);
-        i = i.saturating_add(1);
-    }
-
-    // Append '\' to naked drive specs (e.g. "C:" -> "C:\").
-    if dst == 2 && buf.get(1) == Some(&colon) {
-        if let Some(slot) = buf.get_mut(dst) {
-            *slot = bs;
-        }
-        dst = 3;
-    }
-    if dst >= MAX_PATH {
-        return None;
-    }
-    Some(buf.get(..dst).unwrap_or(&[]).to_vec())
-}
-
-// Wine: dlls/kernelbase/path.c PathCombineW
-fn combine_w(dir: Option<&[u16]>, file: Option<&[u16]>) -> Option<Vec<u16>> {
-    if dir.is_none() && file.is_none() {
-        return None;
-    }
-    if dir.is_some_and(|d| d.len() >= MAX_PATH) || file.is_some_and(|f| f.len() >= MAX_PATH) {
-        return None;
-    }
-    let bs = b'\\' as u16;
-    let mut use_both = false;
-    let mut strip = false;
-    let mut tmp: Vec<u16> = Vec::new();
-    let mut file_slice: &[u16] = file.unwrap_or(&[]);
-
-    if file.is_none_or(<[u16]>::is_empty)
-        && let Some(d) = dir
-    {
-        tmp.extend_from_slice(d);
-    } else if dir.is_none_or(<[u16]>::is_empty) || !is_relative_w(file_slice) {
-        if dir.is_none_or(<[u16]>::is_empty)
-            || file_slice.first() != Some(&bs)
-            || is_unc_w(file_slice)
-        {
-            tmp.extend_from_slice(file_slice);
-        } else {
-            use_both = true;
-            strip = true;
-        }
-    } else {
-        use_both = true;
-    }
-
-    if use_both {
-        if let Some(d) = dir {
-            tmp.extend_from_slice(d);
-        }
-        if strip {
-            strip_to_root_vec(&mut tmp);
-            file_slice = file_slice.get(1..).unwrap_or(&[]);
-        }
-        if tmp.len() >= MAX_PATH {
-            return None;
-        }
-        if !tmp.is_empty() && tmp.last() != Some(&bs) {
-            if tmp.len().saturating_add(1) >= MAX_PATH {
-                return None;
-            }
-            tmp.push(bs);
-        }
-        if tmp.len().saturating_add(file_slice.len()) >= MAX_PATH {
-            return None;
-        }
-        tmp.extend_from_slice(file_slice);
-    }
-
-    canonicalize_w(&tmp)
-}
-
 /// PathFindFileNameW: start of filename component in UTF-16 path, or NULL.
 // Wine: dlls/kernelbase/path.c PathFindFileNameW
 #[win32_derive::dllexport]
 pub fn PathFindFileNameW(ctx: &mut Context, pszPath: u32) -> u32 {
-    let Some(s) = read_w(ctx, pszPath) else {
+    let Some(s) = read_w(ctx, "PathFindFileNameW", pszPath) else {
         return 0;
     };
     let mut last = 0usize;
@@ -364,7 +223,7 @@ pub fn PathFindFileNameW(ctx: &mut Context, pszPath: u32) -> u32 {
 // Wine: dlls/kernelbase/path.c PathFindExtensionW
 #[win32_derive::dllexport]
 pub fn PathFindExtensionW(ctx: &mut Context, pszPath: u32) -> u32 {
-    let Some(s) = read_w(ctx, pszPath) else {
+    let Some(s) = read_w(ctx, "PathFindExtensionW", pszPath) else {
         return 0;
     };
     let mut dot = None;
@@ -383,8 +242,8 @@ pub fn PathFindExtensionW(ctx: &mut Context, pszPath: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn PathRemoveExtensionA(ctx: &mut Context, pszPath: u32) {
     let ext = super::PathFindExtensionA(ctx, pszPath);
-    if ext != 0 {
-        let _ = crate::guest::write_user(&mut ctx.memory, ext, &[0u8]);
+    if ext != 0 && !crate::guest::write_user(&mut ctx.memory, ext, &[0u8]) {
+        crate::guest::bad_pointer("PathRemoveExtensionA", ext);
     }
 }
 
@@ -393,8 +252,8 @@ pub fn PathRemoveExtensionA(ctx: &mut Context, pszPath: u32) {
 #[win32_derive::dllexport]
 pub fn PathRemoveExtensionW(ctx: &mut Context, pszPath: u32) {
     let ext = PathFindExtensionW(ctx, pszPath);
-    if ext != 0 {
-        let _ = crate::guest::write_user(&mut ctx.memory, ext, &[0u8, 0u8]);
+    if ext != 0 && !crate::guest::write_user(&mut ctx.memory, ext, &[0u8, 0u8]) {
+        crate::guest::bad_pointer("PathRemoveExtensionW", ext);
     }
 }
 
@@ -402,14 +261,15 @@ pub fn PathRemoveExtensionW(ctx: &mut Context, pszPath: u32) {
 // Wine: dlls/kernelbase/path.c PathIsUNCW
 #[win32_derive::dllexport]
 pub fn PathIsUNCW(ctx: &mut Context, pszPath: u32) -> bool {
-    read_w(ctx, pszPath).is_some_and(|s| s.get(..2) == Some(&[b'\\' as u16, b'\\' as u16]))
+    read_w(ctx, "PathIsUNCW", pszPath)
+        .is_some_and(|s| s.get(..2) == Some(&[b'\\' as u16, b'\\' as u16]))
 }
 
 /// PathStripToRootW: cuts a UTF-16 path to its root ("C:\\" or "\\\\server\\share"), FALSE if it has none.
 // Wine: dlls/kernelbase/path.c PathStripToRootW
 #[win32_derive::dllexport]
 pub fn PathStripToRootW(ctx: &mut Context, pszPath: u32) -> bool {
-    let Some(mut s) = read_w(ctx, pszPath) else {
+    let Some(mut s) = read_w(ctx, "PathStripToRootW", pszPath) else {
         return false;
     };
     let ok = strip_to_root_vec(&mut s);
@@ -425,7 +285,7 @@ pub fn PathStripToRootW(ctx: &mut Context, pszPath: u32) -> bool {
 // Wine: dlls/kernelbase/path.c PathIsRelativeA
 #[win32_derive::dllexport]
 pub fn PathIsRelativeA(ctx: &mut Context, pszPath: u32) -> bool {
-    let Some(s) = read_a(ctx, pszPath) else {
+    let Some(s) = read_a(ctx, "PathIsRelativeA", pszPath) else {
         return true;
     };
     let w: Vec<u16> = s.into_iter().map(u16::from).collect();
@@ -436,7 +296,7 @@ pub fn PathIsRelativeA(ctx: &mut Context, pszPath: u32) -> bool {
 // Wine: dlls/kernelbase/path.c PathIsRelativeW
 #[win32_derive::dllexport]
 pub fn PathIsRelativeW(ctx: &mut Context, pszPath: u32) -> bool {
-    let Some(w) = read_w(ctx, pszPath) else {
+    let Some(w) = read_w(ctx, "PathIsRelativeW", pszPath) else {
         return true;
     };
     is_relative_w(&w)
@@ -446,7 +306,7 @@ pub fn PathIsRelativeW(ctx: &mut Context, pszPath: u32) -> bool {
 // Wine: dlls/kernelbase/path.c PathSkipRootA
 #[win32_derive::dllexport]
 pub fn PathSkipRootA(ctx: &mut Context, pszPath: u32) -> u32 {
-    let Some(s) = read_a(ctx, pszPath) else {
+    let Some(s) = read_a(ctx, "PathSkipRootA", pszPath) else {
         return 0;
     };
     let w: Vec<u16> = s.into_iter().map(u16::from).collect();
@@ -457,7 +317,7 @@ pub fn PathSkipRootA(ctx: &mut Context, pszPath: u32) -> u32 {
 // Wine: dlls/kernelbase/path.c PathSkipRootW
 #[win32_derive::dllexport]
 pub fn PathSkipRootW(ctx: &mut Context, pszPath: u32) -> u32 {
-    let Some(w) = read_w(ctx, pszPath) else {
+    let Some(w) = read_w(ctx, "PathSkipRootW", pszPath) else {
         return 0;
     };
     skip_root_w(&w).map_or(0, |r| pszPath.wrapping_add((r as u32).wrapping_mul(2)))
@@ -469,7 +329,7 @@ pub fn PathSkipRootW(ctx: &mut Context, pszPath: u32) -> u32 {
 pub fn PathStripPathA(ctx: &mut Context, pszPath: u32) {
     let fname = super::PathFindFileNameA(ctx, pszPath);
     if fname != 0 && fname != pszPath {
-        if let Some(s) = read_a(ctx, fname) {
+        if let Some(s) = read_a(ctx, "PathStripPathA", fname) {
             let _ = write_a(ctx, "PathStripPathA", pszPath, &s);
         }
     }
@@ -481,7 +341,7 @@ pub fn PathStripPathA(ctx: &mut Context, pszPath: u32) {
 pub fn PathStripPathW(ctx: &mut Context, pszPath: u32) {
     let fname = PathFindFileNameW(ctx, pszPath);
     if fname != 0 && fname != pszPath {
-        if let Some(s) = read_w(ctx, fname) {
+        if let Some(s) = read_w(ctx, "PathStripPathW", fname) {
             let _ = write_w(ctx, "PathStripPathW", pszPath, &s);
         }
     }
@@ -492,7 +352,7 @@ pub fn PathStripPathW(ctx: &mut Context, pszPath: u32) {
 // Wine: dlls/kernelbase/path.c PathAddBackslashA
 #[win32_derive::dllexport]
 pub fn PathAddBackslashA(ctx: &mut Context, pszPath: u32) -> u32 {
-    let Some(mut s) = read_a(ctx, pszPath) else {
+    let Some(mut s) = read_a(ctx, "PathAddBackslashA", pszPath) else {
         return 0;
     };
     if s.len() >= MAX_PATH {
@@ -517,7 +377,7 @@ pub fn PathAddBackslashA(ctx: &mut Context, pszPath: u32) -> u32 {
 // Wine: dlls/kernelbase/path.c PathAddBackslashW
 #[win32_derive::dllexport]
 pub fn PathAddBackslashW(ctx: &mut Context, pszPath: u32) -> u32 {
-    let Some(mut s) = read_w(ctx, pszPath) else {
+    let Some(mut s) = read_w(ctx, "PathAddBackslashW", pszPath) else {
         return 0;
     };
     if s.len() >= MAX_PATH {
@@ -542,7 +402,7 @@ pub fn PathAddBackslashW(ctx: &mut Context, pszPath: u32) -> u32 {
 // Wine: dlls/kernelbase/path.c PathRemoveFileSpecA
 #[win32_derive::dllexport]
 pub fn PathRemoveFileSpecA(ctx: &mut Context, pszPath: u32) -> bool {
-    let Some(s) = read_a(ctx, pszPath) else {
+    let Some(s) = read_a(ctx, "PathRemoveFileSpecA", pszPath) else {
         return false;
     };
     let w: Vec<u16> = s.iter().map(|&b| u16::from(b)).collect();
@@ -570,7 +430,7 @@ pub fn PathCanonicalizeA(ctx: &mut Context, pszBuf: u32, pszPath: u32) -> bool {
         kernel32::set_last_error(87);
         return false;
     }
-    let Some(s) = read_a(ctx, pszPath) else {
+    let Some(s) = read_a(ctx, "PathCanonicalizeA", pszPath) else {
         return false;
     };
     let w: Vec<u16> = s.iter().map(|&b| kernel32::cp1252_to_unicode(b)).collect();
@@ -597,7 +457,7 @@ pub fn PathCanonicalizeW(ctx: &mut Context, pszBuf: u32, pszPath: u32) -> bool {
         kernel32::set_last_error(87);
         return false;
     }
-    let Some(w) = read_w(ctx, pszPath) else {
+    let Some(w) = read_w(ctx, "PathCanonicalizeW", pszPath) else {
         return false;
     };
     let Some(out_w) = canonicalize_w(&w) else {
@@ -613,12 +473,18 @@ pub fn PathCombineA(ctx: &mut Context, pszDest: u32, pszDir: u32, pszFile: u32) 
     if pszDest == 0 {
         return 0;
     }
-    let d = read_a(ctx, pszDir).map(|b| {
+    let Ok(d_opt) = read_a_opt(ctx, "PathCombineA", pszDir) else {
+        return 0;
+    };
+    let Ok(f_opt) = read_a_opt(ctx, "PathCombineA", pszFile) else {
+        return 0;
+    };
+    let d = d_opt.map(|b| {
         b.into_iter()
             .map(kernel32::cp1252_to_unicode)
             .collect::<Vec<_>>()
     });
-    let f = read_a(ctx, pszFile).map(|b| {
+    let f = f_opt.map(|b| {
         b.into_iter()
             .map(kernel32::cp1252_to_unicode)
             .collect::<Vec<_>>()
@@ -646,8 +512,12 @@ pub fn PathCombineW(ctx: &mut Context, pszDest: u32, pszDir: u32, pszFile: u32) 
     if pszDest == 0 {
         return 0;
     }
-    let d = read_w(ctx, pszDir);
-    let f = read_w(ctx, pszFile);
+    let Ok(d) = read_w_opt(ctx, "PathCombineW", pszDir) else {
+        return 0;
+    };
+    let Ok(f) = read_w_opt(ctx, "PathCombineW", pszFile) else {
+        return 0;
+    };
     let Some(out_w) = combine_w(d.as_deref(), f.as_deref()) else {
         if !crate::guest::write_user(&mut ctx.memory, pszDest, &[0u8, 0u8]) {
             crate::guest::bad_pointer("PathCombineW", pszDest);
@@ -667,10 +537,10 @@ pub fn PathAppendA(ctx: &mut Context, pszPath: u32, pszMore: u32) -> bool {
     if pszPath == 0 || pszMore == 0 {
         return false;
     }
-    let Some(d_a) = read_a(ctx, pszPath) else {
+    let Some(d_a) = read_a(ctx, "PathAppendA", pszPath) else {
         return false;
     };
-    let Some(m_a) = read_a(ctx, pszMore) else {
+    let Some(m_a) = read_a(ctx, "PathAppendA", pszMore) else {
         return false;
     };
     let d_w: Vec<u16> = d_a.into_iter().map(kernel32::cp1252_to_unicode).collect();
@@ -705,10 +575,10 @@ pub fn PathAppendW(ctx: &mut Context, pszPath: u32, pszMore: u32) -> bool {
     if pszPath == 0 || pszMore == 0 {
         return false;
     }
-    let Some(d_w) = read_w(ctx, pszPath) else {
+    let Some(d_w) = read_w(ctx, "PathAppendW", pszPath) else {
         return false;
     };
-    let Some(m_w) = read_w(ctx, pszMore) else {
+    let Some(m_w) = read_w(ctx, "PathAppendW", pszMore) else {
         return false;
     };
     let m_trim: Vec<u16> = if is_unc_w(&m_w) {
