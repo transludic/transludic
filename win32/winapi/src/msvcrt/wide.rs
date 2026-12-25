@@ -24,6 +24,25 @@ fn wlen(ctx: &Context, s: u32) -> usize {
     n
 }
 
+/// Length of wide string `s`, checking at most `max` UTF-16 code units.
+// C / MSDN: wcsnlen
+// Wine: dlls/msvcrt/wcs.c wcsnlen
+#[win32_derive::dllexport(cdecl)]
+pub fn wcsnlen(ctx: &mut Context, s: u32, max: u32) -> u32 {
+    let start = runtime::fold(s) as usize;
+    let Some(rest) = ctx.memory.bytes.get(start..) else {
+        return 0;
+    };
+    let max_units = (max as usize).min(rest.len() >> 1);
+    for i in 0..max_units {
+        let off = i.saturating_mul(2);
+        if rest.get(off..off.saturating_add(2)) == Some(&[0, 0]) {
+            return i as u32;
+        }
+    }
+    max_units as u32
+}
+
 /// Copies at most n characters and pads with NULs to n; no terminator if src is that long.
 // Wine: dlls/msvcrt/wcs.c wcsncpy.
 #[win32_derive::dllexport(cdecl)]

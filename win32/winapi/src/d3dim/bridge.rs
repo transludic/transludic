@@ -192,8 +192,7 @@ pub fn ensure_mirror(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror>
 
 /// Bytes per pixel of a d3d9 format the bridge mirrors.
 fn bpp(format: u32) -> u32 {
-    let (pitch, _) = crate::d3d9::image_size(format, 1, 1);
-    pitch
+    crate::d3d9::format_block(format).1
 }
 
 /// Copy rows between a ddraw surface's pixels (its stride) and a mirror's guest copy (tight).

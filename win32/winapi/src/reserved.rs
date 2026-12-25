@@ -7,7 +7,7 @@
 use runtime::{ContFn, Context};
 
 /// The reserved entries: (address, builtin).
-fn entries() -> [(u32, ContFn); 12] {
+fn entries() -> [(u32, ContFn); 14] {
     [
         (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
         (
@@ -47,13 +47,21 @@ fn entries() -> [(u32, ContFn); 12] {
             crate::user32::DEF_DLG_PROC_W,
             crate::user32::DefDlgProcW_stdcall,
         ),
-        // The ListBox, Edit and ComboBox classes' window procedures (user32/controls.rs).
+        // The builtin control classes' window procedures (user32/controls.rs).
         (
             crate::user32::LISTBOX_PROC,
             crate::user32::listbox_proc_stdcall,
         ),
         (crate::user32::EDIT_PROC, crate::user32::edit_proc_stdcall),
         (crate::user32::COMBO_PROC, crate::user32::combo_proc_stdcall),
+        (
+            crate::user32::STATIC_PROC,
+            crate::user32::static_proc_stdcall,
+        ),
+        (
+            crate::user32::BUTTON_PROC,
+            crate::user32::button_proc_stdcall,
+        ),
     ]
 }
 

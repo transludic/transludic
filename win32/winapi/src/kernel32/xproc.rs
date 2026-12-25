@@ -376,6 +376,10 @@ mod link {
                     // Children that have exited go (their links closed at the end of stream).
                     c.retain(|(p, l)| *p != pid && !l.is_closed());
                     c.push((pid, link));
+                    drop(c);
+                    if crate::kernel32::event::has_named_event() {
+                        crate::kernel32::event::note_xproc_named_event();
+                    }
                 }
                 Err(e) => log::warn!("xproc: child {pid:#x}: no reader: {e}"),
             }

@@ -373,7 +373,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                 continue;
             }
             _ if set < k.tex_sets as usize => {
-                if k.tex_transform[i] != 0 {
+                if k.tex_transform[i] >= 2 && !k.rhw {
                     match k.tex_dims[set] {
                         1 => format!("vec4f(a_tex{set}.x, 1.0, 0.0, 0.0)"),
                         2 => format!("vec4f(a_tex{set}.xy, 1.0, 0.0)"),
@@ -386,7 +386,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
             }
             _ => "vec4f(0.0, 0.0, 0.0, 1.0)".to_string(),
         };
-        if k.tex_transform[i] != 0 && !k.rhw {
+        if k.tex_transform[i] >= 2 && !k.rhw {
             let _ = writeln!(
                 s,
                 "    o.t{i} = {} * {coord};",

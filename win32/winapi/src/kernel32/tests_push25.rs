@@ -783,7 +783,10 @@ fn push_long_path_name_follows_wine() {
             put_a(&mut ctx, 0x2000, b"sub\\.\\short.txt\0");
             assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 260), 15);
             assert_eq!(get_a(&ctx, 0x3000, 16), b"Sub\\.\\Short.TXT\0");
-            // 1168-1184 a "\\?\" path comes back as given (Wine's UNC branch).
+            // 1168-1184 a "\\?\" path to an existing file returns its expanded length + 1 when
+            // the buffer is NULL or too small (path.c creates tempfile first; missing "\\?\"
+            // paths fail with ERROR_FILE_NOT_FOUND per path.c:1299-1305).
+            std::fs::write(dir.join("x"), b"").unwrap();
             put_a(&mut ctx, 0x2000, b"\\\\?\\C:\\x\0");
             // 8 characters: Wine's explength = strlen + 1 = 9.
             assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0, 0), 9);

@@ -794,6 +794,12 @@ const DSEFFECTDESC_SIZE: u32 = 32;
 const SLOT_SET_INPUT_TYPE: u32 = 8;
 const SLOT_SET_OUTPUT_TYPE: u32 = 9;
 const SLOT_DISCONTINUITY: u32 = 17;
+/// IMediaObjectInPlace's vtable slot for Process (mediaobj.h: QI=0, AddRef=1, Release=2, Process=3).
+const SLOT_INPLACE_PROCESS: u32 = 3;
+/// IID_IMediaObjectInPlace {651b9ad0-0fc7-4aa9-9538-d89931010741} (mediaobj.idl).
+const IID_IMEDIAOBJECTINPLACE: [u8; 16] = [
+    0xd0, 0x9a, 0x1b, 0x65, 0xc7, 0x0f, 0xa9, 0x4a, 0x95, 0x38, 0xd8, 0x99, 0x31, 0x01, 0x07, 0x41,
+];
 /// Codes SetFX reports per effect (dsound.h DSFXR_*).
 const DSFXR_PRESENT: u32 = 0;
 const DSFXR_LOCSOFTWARE: u32 = 2;
@@ -864,8 +870,9 @@ pub(crate) fn release_fx(ctx: &mut Context, buffer: u32) {
     }
 }
 
-/// Play: IMediaObject::Discontinuity(0) on each of `buffer`'s effects.
-// Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play
+/// Play: IMediaObject::Discontinuity(0) on each of `buffer`'s effects, followed by
+/// IMediaObjectInPlace::Process on a scratch copy of the buffer's PCM data (Wine:
+/// dlls/dsound/buffer.c IDirectSoundBufferImpl_Play, dlls/dsound/mixer.c DSOUND_MixInBuffer).
 pub(crate) fn fx_discontinuity(ctx: &mut Context, buffer: u32) {
     let objs: Vec<u32> = {
         let fx = FX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -873,9 +880,45 @@ pub(crate) fn fx_discontinuity(ctx: &mut Context, buffer: u32) {
             .map(|f| f.iter().map(|f| f.obj).collect())
             .unwrap_or_default()
     };
-    for obj in objs {
+    if objs.is_empty() {
+        return;
+    }
+    for &obj in &objs {
         call_method(ctx, obj, SLOT_DISCONTINUITY, &[0]);
     }
+    let Some((pcm_addr, pcm_size)) = dsound::buffer_pcm(buffer) else {
+        return;
+    };
+    let chunk_len = pcm_size.min(65536);
+    let total = 24u32.saturating_add(chunk_len);
+    let Some(scratch) = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, total)
+    else {
+        return;
+    };
+    let (iid, out, data_ptr) = (scratch, scratch.wrapping_add(16), scratch.wrapping_add(24));
+    ctx.memory.write(iid, IID_IMEDIAOBJECTINPLACE);
+    if crate::guest::copy(&mut ctx.memory, data_ptr, pcm_addr, chunk_len as usize) {
+        for &obj in &objs {
+            ctx.memory.write::<u32>(out, 0);
+            let hr = call_method(ctx, obj, 0, &[iid, out]).unwrap_or(E_NOINTERFACE);
+            let inplace = ctx.memory.read::<u32>(out);
+            if hr & 0x8000_0000 == 0 && inplace != 0 {
+                // REFERENCE_TIME start = 0 (two u32s on x86 stdcall), dwFlags = 0.
+                call_method(
+                    ctx,
+                    inplace,
+                    SLOT_INPLACE_PROCESS,
+                    &[chunk_len, data_ptr, 0, 0, 0],
+                );
+                call_method(ctx, inplace, 2, &[]);
+            }
+        }
+    }
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, scratch);
 }
 
 /// SetFX's work once its arguments are checked (`count` > 0, `descs` non-NULL): see
@@ -2483,3 +2526,7 @@ mod dsound8_acquire_tests;
 #[cfg(test)]
 #[path = "dsound8_crysis_tests.rs"]
 mod dsound8_crysis_tests;
+
+#[cfg(test)]
+#[path = "dsound8_dmo_process_tests.rs"]
+mod dsound8_dmo_process_tests;

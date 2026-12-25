@@ -20,6 +20,10 @@ pub const EDIT_PROC: u32 = 0xfafa_0011;
 /// The ComboBox class's window procedure (its ComboLBox list runs LISTBOX_PROC, as Wine's
 /// ComboLBox class runs the listbox procedure).
 pub const COMBO_PROC: u32 = 0xfafa_0012;
+/// The Static class's window procedure (Wine: dlls/user32/static.c StaticWndProc_common).
+pub const STATIC_PROC: u32 = 0xfafa_0014;
+/// The Button class's window procedure (Wine: dlls/user32/button.c ButtonWndProc_common).
+pub const BUTTON_PROC: u32 = 0xfafa_0015;
 
 /// The window procedure of the modelled builtin class `name` (lower case), if any.
 pub(crate) fn class_proc(name: &str) -> Option<u32> {
@@ -28,6 +32,8 @@ pub(crate) fn class_proc(name: &str) -> Option<u32> {
         "edit" => Some(EDIT_PROC),
         "combobox" => Some(COMBO_PROC),
         "mdiclient" => Some(super::mdi::MDICLIENT_PROC),
+        "static" => Some(STATIC_PROC),
+        "button" => Some(BUTTON_PROC),
         _ => None,
     }
 }
@@ -52,6 +58,8 @@ pub(crate) fn dispatch(
         LISTBOX_PROC => super::listbox::proc(ctx, hwnd, msg, w, l, wide),
         EDIT_PROC => super::edit::proc(ctx, hwnd, msg, w, l, wide),
         super::mdi::MDICLIENT_PROC => super::mdi::proc(ctx, hwnd, msg, w, l, wide),
+        STATIC_PROC => super::stdctrl::static_proc(ctx, hwnd, msg, w, l, wide),
+        BUTTON_PROC => super::stdctrl::button_proc(ctx, hwnd, msg, w, l, wide),
         _ => super::combo::proc(ctx, hwnd, msg, w, l, wide),
     }))
 }
@@ -60,7 +68,12 @@ pub(crate) fn dispatch(
 pub(crate) fn is_control_proc(wndproc: u32) -> bool {
     matches!(
         wndproc,
-        LISTBOX_PROC | EDIT_PROC | COMBO_PROC | super::mdi::MDICLIENT_PROC
+        LISTBOX_PROC
+            | EDIT_PROC
+            | COMBO_PROC
+            | super::mdi::MDICLIENT_PROC
+            | STATIC_PROC
+            | BUTTON_PROC
     )
 }
 
@@ -73,7 +86,10 @@ pub(crate) fn sized(ctx: &mut Context, hwnd: u32, old_client: Option<(i32, i32)>
     let Some(proc) = super::wnd::with_window(HWND::from_raw(hwnd), |w| w.wndproc) else {
         return;
     };
-    if !is_control_proc(proc) {
+    if !matches!(
+        proc,
+        LISTBOX_PROC | EDIT_PROC | COMBO_PROC | super::mdi::MDICLIENT_PROC
+    ) {
         return;
     }
     let (cw, ch) = client(hwnd);
@@ -246,6 +262,16 @@ pub fn edit_proc_stdcall(ctx: &mut Context) -> Cont {
 /// The ComboBox procedure called directly by the guest (as listbox_proc_stdcall).
 pub fn combo_proc_stdcall(ctx: &mut Context) -> Cont {
     guest_entry(ctx, COMBO_PROC)
+}
+
+/// The Static procedure called directly by the guest (as listbox_proc_stdcall).
+pub fn static_proc_stdcall(ctx: &mut Context) -> Cont {
+    guest_entry(ctx, STATIC_PROC)
+}
+
+/// The Button procedure called directly by the guest (as listbox_proc_stdcall).
+pub fn button_proc_stdcall(ctx: &mut Context) -> Cont {
+    guest_entry(ctx, BUTTON_PROC)
 }
 
 fn guest_entry(ctx: &mut Context, proc: u32) -> Cont {

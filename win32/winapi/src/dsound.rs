@@ -4686,6 +4686,15 @@ pub(crate) fn buffer_format(buffer: u32) -> Option<Vec<u8>> {
     lock().buffers.get(&buffer).map(format_bytes)
 }
 
+/// Guest address and byte length of a secondary buffer's PCM data (None for primary/unknown).
+pub(crate) fn buffer_pcm(buffer: u32) -> Option<(u32, u32)> {
+    lock()
+        .buffers
+        .get(&buffer)
+        .filter(|b| !b.primary && b.addr != 0 && b.size != 0)
+        .map(|b| (b.addr, b.size))
+}
+
 /// Whether the buffer is playing (an unknown one: no).
 pub(crate) fn is_playing(buffer: u32) -> bool {
     lock().buffers.get(&buffer).is_some_and(|b| b.playing)
@@ -4743,6 +4752,15 @@ pub(crate) fn is_locked(buffer: u32) -> bool {
 #[cfg(test)]
 pub(crate) fn insert_test_buffer(addr: u32) {
     insert_test_buffer_with(addr, DSBCAPS_FLAGS::empty(), false);
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_buffer_with_pcm(addr: u32, pcm: u32, size: u32) {
+    insert_test_buffer_with(addr, DSBCAPS_FLAGS::empty(), false);
+    if let Some(b) = lock().buffers.get_mut(&addr) {
+        b.addr = pcm;
+        b.size = size;
+    }
 }
 
 /// Make the test buffer at `addr` the primary one.

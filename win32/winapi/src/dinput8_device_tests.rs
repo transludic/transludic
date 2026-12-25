@@ -291,6 +291,7 @@ fn keyboard_poll_acquire_cooperative_level() {
                 IDirectInputDevice8::SetCooperativeLevel(ctx, dev, 0, 2 | 8),
                 DI_OK
             );
+            ctx.memory.write::<[u32; 6]>(BUF, [24, 16, 2, 256, 0, 0]);
             assert_eq!(IDirectInputDevice8::SetDataFormat(ctx, dev, BUF), DI_OK);
             assert_eq!(
                 IDirectInputDevice8::SetEventNotification(ctx, dev, 0),
@@ -367,6 +368,7 @@ fn desktop_window_cooperative_level_and_mouse_poll() {
                 IDirectInputDevice8::SetCooperativeLevel(ctx, mouse, desktop, 2 | 4),
                 DI_OK
             );
+            ctx.memory.write::<[u32; 6]>(BUF, [24, 16, 2, 16, 0, 0]);
             assert_eq!(IDirectInputDevice8::SetDataFormat(ctx, mouse, BUF), DI_OK);
             assert_eq!(IDirectInputDevice8::Acquire(ctx, mouse), DI_OK);
             assert_eq!(IDirectInputDevice8::Poll(ctx, mouse), DI_OK);

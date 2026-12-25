@@ -157,12 +157,13 @@ fn dialog_functions_and_cursor() {
                 "the message wasn't dispatched"
             );
 
+            // CreateCursor is now backed by real bitmaps in cursoricon.rs (no longer faked).
             assert_ne!(
                 CreateCursor(ctx, 0, 0, 0, 32, 32, Ptr::new(0), Ptr::new(0)),
                 0
             );
             let faked = crate::faked::snapshot();
-            for what in ["IsDialogMessage", "CreateCursor"] {
+            for what in ["IsDialogMessage"] {
                 assert!(
                     faked.iter().any(|(_, _, w, _)| w.starts_with(what)),
                     "{what} not logged"

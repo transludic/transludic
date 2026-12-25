@@ -63,7 +63,11 @@ mod material;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_find_device3;
+#[cfg(test)]
 mod tests_material_handles;
+#[cfg(test)]
+mod tests_settexture_alphaop;
 #[cfg(test)]
 mod tests_vertex_buffer;
 mod texture;
