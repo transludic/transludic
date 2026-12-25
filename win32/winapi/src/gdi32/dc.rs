@@ -590,7 +590,7 @@ fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl Fn
     for_each_line_point_stepped(from, to, w, h, |x, y, _| plot(x, y));
 }
 
-fn for_each_line_point_stepped(
+pub(super) fn for_each_line_point_stepped(
     from: POINT,
     to: POINT,
     w: i64,

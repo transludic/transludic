@@ -648,11 +648,13 @@ pub fn SetBkMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
     ) {
         return r as i32;
     }
-    let prev = set_dc_value(hdc, 0, |dc| std::mem::replace(&mut dc.bk_mode, mode) as u32) as i32;
-    if prev == 0 {
+    let mut state = gdi32::lock();
+    let Some(dc) = state.dcs.get_mut(hdc) else {
+        drop(state);
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
-    }
-    prev
+        return 0;
+    };
+    std::mem::replace(&mut dc.bk_mode, mode)
 }
 
 // Wine: dlls/gdi32/dc.c GetBkMode
@@ -1124,6 +1126,18 @@ pub fn GdiGetCharDimensions(ctx: &mut Context, hdc: HDC, lptm: u32, height: u32)
     let Some(f) = realize(&mut gdi32::lock(), hdc) else {
         return 0;
     };
+    let tm = f.tm();
+    let cy = tm.height;
+    if height != 0 && !guest::write_bytes(&mut ctx.memory, height, &cy.to_le_bytes()) {
+        guest::bad_pointer("GdiGetCharDimensions", height);
+        return 0;
+    }
+    // Wine: dlls/gdi32/text.c GdiGetCharDimensions: TMPF_FIXED_PITCH (0x01) clear means
+    // fixed pitch — return tmAveCharWidth directly without measuring the alphabet or adding
+    // character extra.
+    if tm.pitch_and_family & 0x01 == 0 {
+        return tm.ave_char_width;
+    }
     const ALPHABET: [u32; 52] = [
         b'a' as u32,
         b'b' as u32,
@@ -1182,11 +1196,6 @@ pub fn GdiGetCharDimensions(ctx: &mut Context, hdc: HDC, lptm: u32, height: u32)
     let mut cx = 0i32;
     for a in f.advances(&ALPHABET) {
         cx = cx.saturating_add(a.saturating_add(extra));
-    }
-    let cy = f.tm().height;
-    if height != 0 && !guest::write_bytes(&mut ctx.memory, height, &cy.to_le_bytes()) {
-        guest::bad_pointer("GdiGetCharDimensions", height);
-        return 0;
     }
     cx.checked_div(26)
         .unwrap_or(0)

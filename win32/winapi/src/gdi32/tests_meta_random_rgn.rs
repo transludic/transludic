@@ -5,8 +5,9 @@ use crate::{
     Ptr, RECT,
     gdi32::{
         CombineRgn, CreateCompatibleDC, CreateRectRgn, DeleteDC, DeleteObject, EqualRgn,
-        GetClipBox, GetMetaRgn, GetRandomRgn, GetRgnBox, HDC, HGDIOBJ, IntersectClipRect,
-        RestoreDC, SaveDC, SetMetaRgn,
+        ExcludeClipRect, ExtSelectClipRgn, GetClipBox, GetMetaRgn, GetRandomRgn, GetRgnBox, HDC,
+        HGDIOBJ, IntersectClipRect, NULLREGION, OffsetClipRgn, RGN_ERROR, RestoreDC, SIMPLEREGION,
+        SaveDC, SetMetaRgn,
     },
 };
 
@@ -126,5 +127,45 @@ fn get_random_rgn_and_set_meta_rgn_lifecycle() {
     assert_ne!(GetClipBox(ctx, hdc, rc_ptr()), 0);
 
     assert!(DeleteObject(ctx, out));
+    assert!(DeleteDC(ctx, hdc));
+}
+
+#[test]
+fn set_meta_rgn_empty_dc_and_clip_ops_return_effective_clip_and_meta_type() {
+    let mut ctx = crate::test_util::context();
+    let ctx = &mut ctx;
+
+    // Invalid DC still returns RGN_ERROR.
+    assert_eq!(SetMetaRgn(ctx, HDC::null()), RGN_ERROR);
+
+    let hdc = CreateCompatibleDC(ctx, HDC::null());
+    assert!(!hdc.is_null());
+
+    // Valid DC with neither clip nor meta set: SetMetaRgn returns SIMPLEREGION (not RGN_ERROR).
+    assert_eq!(SetMetaRgn(ctx, hdc), SIMPLEREGION);
+
+    // Establish meta region (0,0)-(10,10) and clear clip region.
+    assert_eq!(IntersectClipRect(ctx, hdc, 0, 0, 10, 10), SIMPLEREGION);
+    assert_eq!(SetMetaRgn(ctx, hdc), SIMPLEREGION);
+
+    // Disjoint IntersectClipRect: raw clip is non-empty, but clip & meta is empty -> NULLREGION.
+    assert_eq!(IntersectClipRect(ctx, hdc, 20, 20, 30, 30), NULLREGION);
+
+    // OffsetClipRgn moves clip into (0,0)-(10,10) -> SIMPLEREGION; moving away -> NULLREGION.
+    assert_eq!(OffsetClipRgn(ctx, hdc, -20, -20), SIMPLEREGION);
+    assert_eq!(OffsetClipRgn(ctx, hdc, 50, 50), NULLREGION);
+
+    // ExtSelectClipRgn with disjoint region returns NULLREGION; NULL/RGN_COPY returns meta type.
+    let disjoint = CreateRectRgn(ctx, 40, 40, 60, 60);
+    assert_eq!(ExtSelectClipRgn(ctx, hdc, disjoint, 5), NULLREGION); // RGN_COPY
+    assert_eq!(ExtSelectClipRgn(ctx, hdc, HGDIOBJ::null(), 5), SIMPLEREGION);
+
+    // ExcludeClipRect covering the meta region makes clip & meta empty -> NULLREGION.
+    let big = CreateRectRgn(ctx, 0, 0, 100, 100);
+    assert_eq!(ExtSelectClipRgn(ctx, hdc, big, 5), SIMPLEREGION);
+    assert_eq!(ExcludeClipRect(ctx, hdc, 0, 0, 10, 10), NULLREGION);
+
+    assert!(DeleteObject(ctx, disjoint));
+    assert!(DeleteObject(ctx, big));
     assert!(DeleteDC(ctx, hdc));
 }

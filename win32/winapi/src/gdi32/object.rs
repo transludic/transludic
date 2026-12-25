@@ -559,10 +559,8 @@ fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // Likewise its pen, the stock BLACK_PEN (Wine: dlls/win32u/dc.c set_initial_dc_state;
     // gdi32 tests gdiobj.c 60-63: the first pen selection answers it).
     let black = GetStockObject(ctx, Ok(GetStockObjectArg::BLACK_PEN));
-    // Display color depth (BITSPIXEL), read before taking gdi32::lock().
-    let dc_bpp = u8::try_from(gdi32::device_caps(gdi32::GetDeviceCapsArg::BITSPIXEL)).unwrap_or(32);
     super::metafile::note_unrecorded(hdc, true);
-    let state = &mut *gdi32::lock();
+    let mut state = gdi32::lock();
     if state.dcs.get(hdc).is_none() {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return HGDIOBJ::null();
@@ -586,40 +584,75 @@ fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         return HGDIOBJ::null();
     }
     if let Some(Object::Font(_)) = state.objects.get(h) {
-        return gdi32::select_font(state, hdc, h);
+        return gdi32::select_font(&mut state, hdc, h);
     }
+    if matches!(state.objects.get(h), Some(Object::Bitmap(_))) {
+        let (is_non_mem, need_bpp_check) = {
+            let (Some(dc), Some(Object::Bitmap(bitmap))) =
+                (state.dcs.get(hdc), state.objects.get(h))
+            else {
+                return HGDIOBJ::null();
+            };
+            // Wine: dlls/win32u/bitmap.c NtGdiSelectBitmap: bitmaps can only be selected into
+            // memory DCs (OBJ_MEMDC), never display, window or metafile DCs (bitmap.c:2667,
+            // dc.c:783).
+            let non_mem = dc.display || dc.hwnd != 0 || dc.meta.is_some();
+            // Only query display BITSPIXEL for non-1bpp/non-32bpp DDBs (avoid hot-path lock).
+            let need_bpp = !bitmap.dib && bitmap.bit_count != 1 && bitmap.bit_count != 32;
+            (non_mem, need_bpp)
+        };
+        if is_non_mem {
+            return HGDIOBJ::null();
+        }
+        // Release gdi32::lock() before checking user32 DCEs (e.g. detached CS_CLASSDC) or
+        // display caps so lock ordering matches user32::dce.
+        drop(state);
+        if crate::user32::dce::is_dce(hdc) {
+            return HGDIOBJ::null();
+        }
+        let dc_bpp = if need_bpp_check {
+            Some(u8::try_from(gdi32::device_caps(gdi32::GetDeviceCapsArg::BITSPIXEL)).unwrap_or(32))
+        } else {
+            None
+        };
+        let mut guard = gdi32::lock();
+        let state = &mut *guard;
+        let (Some(dc), Some(Object::Bitmap(bitmap))) =
+            (state.dcs.get_mut(hdc), state.objects.get(h))
+        else {
+            return HGDIOBJ::null();
+        };
+        if dc.display || dc.hwnd != 0 || dc.meta.is_some() {
+            return HGDIOBJ::null();
+        }
+        if h == dc.bitmap.0 {
+            return h;
+        }
+        // Wine: dlls/win32u/bitmap.c NtGdiSelectBitmap: a DDB must be monochrome (1 bpp) or
+        // match the DC's color depth (DIB sections of any depth are accepted; bitmap.c:2719).
+        // Also accept 32 bpp because CreateCompatibleBitmap builds 32-bit bitmaps even when
+        // BITSPIXEL is configured to a lower depth.
+        if let Some(dc_bpp) = dc_bpp
+            && !bitmap.dib
+            && bitmap.bit_count != 1
+            && bitmap.bit_count != dc_bpp
+            && bitmap.bit_count != 32
+        {
+            return HGDIOBJ::null();
+        }
+        let prev = dc.bitmap.0;
+        dc.bitmap = (h, bitmap.clone());
+        // Wine: NtGdiSelectBitmap sets vis_rect to the bitmap and DC_InitDC updates the
+        // transforms (an RTL layout mirrors in the new width).
+        dc.mapping.vis_width = i32::try_from(bitmap.width).unwrap_or(i32::MAX);
+        return prev;
+    }
+    let state = &mut *state;
     let (Some(dc), Some(object)) = (state.dcs.get_mut(hdc), state.objects.get(h)) else {
         return HGDIOBJ::null();
     };
     match object {
-        Object::Bitmap(bitmap) => {
-            // Wine: dlls/win32u/bitmap.c NtGdiSelectBitmap: bitmaps can only be selected into
-            // memory DCs (OBJ_MEMDC), never display, window or metafile DCs (bitmap.c:2667,
-            // dc.c:783).
-            if dc.display || dc.hwnd != 0 || dc.meta.is_some() {
-                return HGDIOBJ::null();
-            }
-            if h == dc.bitmap.0 {
-                return h;
-            }
-            // Wine: dlls/win32u/bitmap.c NtGdiSelectBitmap: a DDB must be monochrome (1 bpp) or
-            // match the DC's color depth (DIB sections of any depth are accepted; bitmap.c:2719).
-            // Also accept 32 bpp because CreateCompatibleBitmap builds 32-bit bitmaps even when
-            // BITSPIXEL is configured to a lower depth.
-            if !bitmap.dib
-                && bitmap.bit_count != 1
-                && bitmap.bit_count != dc_bpp
-                && bitmap.bit_count != 32
-            {
-                return HGDIOBJ::null();
-            }
-            let prev = dc.bitmap.0;
-            dc.bitmap = (h, bitmap.clone());
-            // Wine: NtGdiSelectBitmap sets vis_rect to the bitmap and DC_InitDC updates the
-            // transforms (an RTL layout mirrors in the new width).
-            dc.mapping.vis_width = i32::try_from(bitmap.width).unwrap_or(i32::MAX);
-            prev
-        }
+        Object::Bitmap(_) => HGDIOBJ::null(), // handled above
         Object::Pen(pen) => {
             let prev = dc.pen.0;
             dc.pen = (h, pen.clone());

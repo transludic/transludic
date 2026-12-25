@@ -507,7 +507,19 @@ fn mci_sysinfo_string(
                     crate::guest::bad_pointer("mciSendStringA lpstrReturnString", ret_buf);
                     return (MCIERR_PARAM_OVERFLOW, false);
                 }
+                if notify {
+                    crate::faked::faked!(
+                        "winmm",
+                        "mciSendStringA sysinfo: notify flag (MM_MCINOTIFY) is ignored"
+                    );
+                }
                 return (0, true);
+            }
+            if notify {
+                crate::faked::faked!(
+                    "winmm",
+                    "mciSendStringA sysinfo: notify flag (MM_MCINOTIFY) is ignored"
+                );
             }
             (0, false)
         }

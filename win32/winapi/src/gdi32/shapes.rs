@@ -113,50 +113,19 @@ fn stroke_segment(
     xor: u32,
     alternate: bool,
 ) {
-    let mut x0 = i64::from(from.x);
-    let mut y0 = i64::from(from.y);
-    let x1 = i64::from(to.x);
-    let y1 = i64::from(to.y);
-    let dx = (x1.saturating_sub(x0)).abs();
-    let dy = (y1.saturating_sub(y0)).abs();
-    let sx: i64 = if x0 < x1 { 1 } else { -1 };
-    let sy: i64 = if y0 < y1 { 1 } else { -1 };
-    let mut err = dx.saturating_sub(dy);
-    let max_steps = dx.max(dy).min(
-        i64::from(bmp.width)
-            .saturating_add(i64::from(bmp.height))
-            .saturating_mul(4)
-            .max(1024),
+    super::dc::for_each_line_point_stepped(
+        from,
+        to,
+        i64::from(bmp.width),
+        i64::from(bmp.height),
+        |x, y, step| {
+            if (!alternate || (step & 1) == 0)
+                && let (Ok(px), Ok(py)) = (i32::try_from(x), i32::try_from(y))
+            {
+                plot_px(mem, bmp, clip, px, py, and, xor);
+            }
+        },
     );
-    let bw = i64::from(bmp.width);
-    let bh = i64::from(bmp.height);
-    // Reject segments whose bounding box is completely outside the bitmap.
-    if x0.max(x1) < 0 || x0.min(x1) >= bw || y0.max(y1) < 0 || y0.min(y1) >= bh {
-        return;
-    }
-    for step in 0..max_steps {
-        if x0 == x1 && y0 == y1 {
-            break;
-        }
-        if (!alternate || (step & 1) == 0)
-            && x0 >= 0
-            && x0 < bw
-            && y0 >= 0
-            && y0 < bh
-            && let (Ok(px), Ok(py)) = (i32::try_from(x0), i32::try_from(y0))
-        {
-            plot_px(mem, bmp, clip, px, py, and, xor);
-        }
-        let e2 = err.saturating_mul(2);
-        if e2 > dy.saturating_neg() {
-            err = err.saturating_sub(dy);
-            x0 = x0.saturating_add(sx);
-        }
-        if e2 < dx {
-            err = err.saturating_add(dx);
-            y0 = y0.saturating_add(sy);
-        }
-    }
 }
 
 fn device_rect(dc: &gdi32::DC, left: i32, top: i32, right: i32, bottom: i32) -> RECT {

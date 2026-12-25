@@ -190,6 +190,11 @@ fn class_dc_object_type_survives_destroy_window() {
                 gdi32::GetDeviceCaps(&mut ctx, hdc, Ok(gdi32::GetDeviceCapsArg::TECHNOLOGY)),
                 1
             );
+            // Detached CS_CLASSDC is still a DCE (not OBJ_MEMDC), so SelectObject must reject bitmaps.
+            let bmp = CreateCompatibleBitmap(&mut ctx, hdc, 8, 8);
+            assert!(!bmp.is_null());
+            assert!(SelectObject(&mut ctx, hdc, bmp).is_null());
+            DeleteObject(&mut ctx, bmp);
         },
     );
 }

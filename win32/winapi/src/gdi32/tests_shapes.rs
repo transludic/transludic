@@ -143,3 +143,53 @@ fn polyline_polypolyline_roundrect_arc_and_extescape() {
         },
     );
 }
+
+#[test]
+fn polyline_clips_far_offscreen_segment_preserving_ps_alternate_parity() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::polyline_clips_far_offscreen_segment_preserving_ps_alternate_parity"
+        ),
+        || {
+            let mut ctx = crate::test_util::context();
+            let hdc = dib_dc(&mut ctx, 0x4000, 16, 16);
+            // PS_COSMETIC (0) | PS_ALTERNATE (8) with red color.
+            let lb_addr = 0x2200u32;
+            let mut lb = Vec::with_capacity(12);
+            lb.extend_from_slice(&0u32.to_le_bytes()); // BS_SOLID
+            lb.extend_from_slice(&COLORREF::from_rgb(0xff, 0, 0).as_win32().to_le_bytes());
+            lb.extend_from_slice(&0u32.to_le_bytes());
+            crate::guest::write_bytes(&mut ctx.memory, lb_addr, &lb);
+            let pen = gdi32::ExtCreatePen(&mut ctx, 8, 1, lb_addr, 0, 0);
+            assert!(!pen.is_null());
+            let old_pen = SelectObject(&mut ctx, hdc, pen);
+
+            // Segment starting far off-screen at x = -100_000 (even) to x = 10 on y = 5:
+            // step = x - (-100_000) = x + 100_000, so even x in 0..10 are lit and odd x stay 0.
+            let pts_addr = 0x2000u32;
+            let pts: [i32; 4] = [-100_000, 5, 10, 5];
+            let pt_bytes: Vec<u8> = pts.iter().flat_map(|v| v.to_le_bytes()).collect();
+            crate::guest::write_bytes(&mut ctx.memory, pts_addr, &pt_bytes);
+            assert!(Polyline(&mut ctx, hdc, pts_addr, 2));
+            for x in 0..10 {
+                let expected = if x & 1 == 0 { 0x0000_00ff } else { 0 };
+                assert_eq!(GetPixel(&mut ctx, hdc, x, 5), expected, "x={x}");
+            }
+            assert_eq!(GetPixel(&mut ctx, hdc, 10, 5), 0);
+
+            // Odd start x = -100_001 shifts PS_ALTERNATE parity: odd x in 0..10 are lit on y = 7.
+            let pts_odd: [i32; 4] = [-100_001, 7, 10, 7];
+            let odd_bytes: Vec<u8> = pts_odd.iter().flat_map(|v| v.to_le_bytes()).collect();
+            crate::guest::write_bytes(&mut ctx.memory, pts_addr, &odd_bytes);
+            assert!(Polyline(&mut ctx, hdc, pts_addr, 2));
+            for x in 0..10 {
+                let expected = if x & 1 == 1 { 0x0000_00ff } else { 0 };
+                assert_eq!(GetPixel(&mut ctx, hdc, x, 7), expected, "odd start x={x}");
+            }
+
+            SelectObject(&mut ctx, hdc, old_pen);
+            DeleteObject(&mut ctx, pen);
+        },
+    );
+}

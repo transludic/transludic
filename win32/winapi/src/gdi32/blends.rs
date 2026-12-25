@@ -103,10 +103,11 @@ fn row_index(bmp: &gdi32::Bitmap, y: u32) -> u32 {
 }
 
 fn write_px32(mem: &mut runtime::Memory, bmp: &gdi32::Bitmap, x: u32, y: u32, rgb: [u8; 3]) {
+    let [r, g, b] = rgb;
     let px = if bmp.bgrx {
-        [rgb[2], rgb[1], rgb[0], 0]
+        [b, g, r, 0]
     } else {
-        [rgb[0], rgb[1], rgb[2], 0xff]
+        [r, g, b, 0xff]
     };
     let at = u64::from(bmp.pixels)
         .saturating_add(u64::from(row_index(bmp, y)).saturating_mul(u64::from(bmp.stride())))
@@ -186,6 +187,7 @@ pub fn GdiGradientFill(
             return false;
         };
         if idx >= nVertex {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
             return false;
         }
         mesh.push(idx as usize);
@@ -337,13 +339,25 @@ pub fn GdiGradientFill(
                         .saturating_mul(py.saturating_sub(uy))
                         .saturating_sub(vy.saturating_sub(uy).saturating_mul(px.saturating_sub(ux)))
                 };
+                let is_top_left = |ux: i64, uy: i64, vx: i64, vy: i64| -> bool {
+                    vy < uy || (vy == uy && vx > ux)
+                };
+                let tl0 = is_top_left(bx, by, cx, cy);
+                let tl1 = is_top_left(cx, cy, ax, ay);
+                let tl2 = is_top_left(ax, ay, bx, by);
                 for y in min_y..max_y {
                     let yi = i32::try_from(y).unwrap_or(i32::MAX);
                     for x in min_x..max_x {
                         let w0 = edge(x, y, bx, by, cx, cy);
                         let w1 = edge(x, y, cx, cy, ax, ay);
                         let w2 = edge(x, y, ax, ay, bx, by);
-                        if w0 < 0 || w1 < 0 || w2 < 0 {
+                        if w0 < 0
+                            || (w0 == 0 && !tl0)
+                            || w1 < 0
+                            || (w1 == 0 && !tl1)
+                            || w2 < 0
+                            || (w2 == 0 && !tl2)
+                        {
                             continue;
                         }
                         let xi = i32::try_from(x).unwrap_or(i32::MAX);

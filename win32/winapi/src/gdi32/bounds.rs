@@ -265,7 +265,7 @@ pub fn SetBoundsRect(ctx: &mut Context, hdc: HDC, lprc: Ptr<RECT>, flags: u32) -
         dc.bounds_enabled = true;
         crate::faked::faked!(
             "gdi32",
-            "SetBoundsRect(DCB_ENABLE): only LineTo, Rectangle and SetPixel accumulate bounds (blits, fills and text don't)"
+            "SetBoundsRect(DCB_ENABLE): only LineTo, Polyline, PolyPolyline, Rectangle, RoundRect, Arc and SetPixel accumulate bounds (blits, fills and text don't)"
         );
     }
     if flags & DCB_DISABLE != 0 {

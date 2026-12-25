@@ -220,11 +220,12 @@ pub fn CreateDIBitmap(
     let bpp: u8 = if hdc.is_null() {
         1
     } else {
+        let is_dce = crate::user32::dce::is_dce(hdc);
         let gdi = gdi32::lock();
         let Some(dc) = gdi.dcs.get(hdc) else {
             return HBITMAP::null();
         };
-        if dc.display || dc.hwnd != 0 {
+        if dc.display || dc.hwnd != 0 || is_dce {
             let bits = super::misc::device_caps(super::misc::GetDeviceCapsArg::BITSPIXEL);
             u8::try_from(bits).unwrap_or(32).max(1)
         } else {

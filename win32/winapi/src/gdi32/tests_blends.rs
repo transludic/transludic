@@ -92,9 +92,11 @@ fn gdi_gradient_fill_rect_and_triangle() {
             assert!((p2 & 0xff) > 100 && (p2 & 0xff) < 160, "mid={p2:#x}");
             assert!((p3 & 0xff) > 170, "right={p3:#x}");
 
-            // Out-of-range mesh index fails cleanly without panic.
+            // Out-of-range mesh index fails cleanly and sets ERROR_INVALID_PARAMETER (87).
+            kernel32::set_last_error(0);
             crate::guest::write_bytes(&mut ctx.memory, mesh, &[0, 0, 0, 0, 5, 0, 0, 0]);
             assert!(!GdiGradientFill(&mut ctx, dst, verts, 2, mesh, 1, 0));
+            assert_eq!(kernel32::last_error(), 87);
 
             // Triangle gradient: red at (0,0), green at (4,0), blue at (0,4).
             let tri_dst = dib_dc(&mut ctx, 0x6000, 4, 4, 0);
@@ -105,8 +107,10 @@ fn gdi_gradient_fill_rect_and_triangle() {
             let tri_bytes: Vec<u8> = tri_mesh.iter().flat_map(|v| v.to_le_bytes()).collect();
             crate::guest::write_bytes(&mut ctx.memory, mesh, &tri_bytes);
             assert!(GdiGradientFill(&mut ctx, tri_dst, verts, 3, mesh, 1, 2));
-            // Pixel (0, 0) is pure red (BGRX: 0x00ff0000).
+            // Pixel (0, 0) is on top & left edges -> drawn pure red (BGRX: 0x00ff0000).
             assert_eq!(ctx.memory.read::<u32>(0x6000), 0x00ff_0000);
+            // Pixel (2, 2) lies on the right-side diagonal edge -> excluded by top-left rule.
+            assert_eq!(ctx.memory.read::<u32>(0x6000 + (2 * 4 + 2) * 4), 0);
             // Pixel (3, 3) is outside the triangle, stays 0.
             assert_eq!(ctx.memory.read::<u32>(0x6000 + (3 * 4 + 3) * 4), 0);
         },

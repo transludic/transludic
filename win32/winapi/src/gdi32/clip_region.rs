@@ -78,6 +78,39 @@ fn set_clip(hdc: HDC, clip: Option<Region>) {
     }
 }
 
+/// Updates `hdc`'s clip region and returns `(effective_region_type, has_meta)` where the
+/// effective region is `clip & meta` when a meta region is set.
+fn set_clip_and_type(hdc: HDC, clip: Option<Region>) -> (i32, bool) {
+    let mut all = clips();
+    match all.iter_mut().find(|c| c.hdc == hdc) {
+        Some(c) => {
+            c.clip = clip;
+            let has_meta = c.meta.is_some();
+            let kind = match (&c.clip, &c.meta) {
+                (Some(cl), Some(m)) => gdi32::region_type(&cl.combine(m, RgnOp::And)),
+                (Some(cl), None) => gdi32::region_type(cl),
+                (None, Some(m)) => gdi32::region_type(m),
+                (None, None) => gdi32::SIMPLEREGION,
+            };
+            (kind, has_meta)
+        }
+        None => {
+            let kind = clip
+                .as_ref()
+                .map_or(gdi32::SIMPLEREGION, gdi32::region_type);
+            if clip.is_some() {
+                all.push(ClipState {
+                    hdc,
+                    clip,
+                    meta: None,
+                    saved: Vec::new(),
+                });
+            }
+            (kind, false)
+        }
+    }
+}
+
 /// SaveDC: the clip and meta regions are kept with the new level.
 pub(crate) fn save_clip(hdc: HDC) {
     let mut all = clips();
@@ -146,8 +179,7 @@ pub(crate) fn select_region(hdc: HDC, r: &Region, rtl_width: Option<i32>) -> HGD
         Some(w) => r.mirror(w),
         None => r.clone(),
     };
-    let kind = gdi32::region_type(&clip);
-    set_clip(hdc, Some(clip));
+    let (kind, _) = set_clip_and_type(hdc, Some(clip));
     HGDIOBJ::from_raw(kind as u32)
 }
 
@@ -183,8 +215,7 @@ pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) 
         if mode != RGN_COPY {
             return gdi32::RGN_ERROR;
         }
-        set_clip(hdc, None);
-        return gdi32::SIMPLEREGION;
+        return set_clip_and_type(hdc, None).0;
     }
     // create_default_clip_region runs before NtGdiCombineRgn can fail, so a DC without a
     // clip region has the default one afterwards even when the call is ERROR (issue 1432).
@@ -207,9 +238,7 @@ pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) 
         };
         current.combine(&rgn, op)
     };
-    let kind = gdi32::region_type(&clip);
-    set_clip(hdc, Some(clip));
-    kind
+    set_clip_and_type(hdc, Some(clip)).0
 }
 
 /// Wine: dlls/gdi32/dc.c SelectClipRgn: ExtSelectClipRgn with RGN_COPY.
@@ -275,16 +304,16 @@ pub fn IntersectClipRect(
     let Some(rect) = clip_rect(hdc, left, top, right, bottom) else {
         return gdi32::RGN_ERROR;
     };
-    let (clip, kind) = match raw_clip(hdc) {
-        None => (rect, gdi32::SIMPLEREGION),
-        Some(c) => {
-            let c = c.combine(&rect, RgnOp::And);
-            let kind = gdi32::region_type(&c);
-            (c, kind)
-        }
+    let (clip, had_clip) = match raw_clip(hdc) {
+        None => (rect, false),
+        Some(c) => (c.combine(&rect, RgnOp::And), true),
     };
-    set_clip(hdc, Some(clip));
-    kind
+    let (kind, has_meta) = set_clip_and_type(hdc, Some(clip));
+    if !had_clip && !has_meta {
+        gdi32::SIMPLEREGION
+    } else {
+        kind
+    }
 }
 
 /// Wine: dlls/win32u/clipping.c NtGdiExcludeClipRect: ERROR for an unknown DC; the rectangle
@@ -316,9 +345,7 @@ pub fn ExcludeClipRect(
     let clip = raw_clip(hdc)
         .unwrap_or_else(|| default_clip(hdc))
         .combine(&rect, RgnOp::Diff);
-    let kind = gdi32::region_type(&clip);
-    set_clip(hdc, Some(clip));
-    kind
+    set_clip_and_type(hdc, Some(clip)).0
 }
 
 /// Wine: dlls/win32u/clipping.c NtGdiOffsetClipRgn: ERROR for an unknown DC, NULLREGION when
@@ -351,9 +378,7 @@ pub fn OffsetClipRgn(_ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> i32 {
         dx = dx.wrapping_neg();
     }
     let clip = clip.offset(dx, gdi32::muldiv(y, vy, wy));
-    let kind = gdi32::region_type(&clip);
-    set_clip(hdc, Some(clip));
-    kind
+    set_clip_and_type(hdc, Some(clip)).0
 }
 
 /// Copies `rgn` into destination handle `hrgn`, returning 1 on success or -1 if `hrgn` is not
@@ -447,26 +472,32 @@ pub fn GetRandomRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, iNum: i32) -> i
 
 /// Wine: dlls/win32u/clipping.c NtGdiSetMetaRgn: intersects the current clip region into the
 /// meta region (or moves it there when no meta region is set), clears the clip region, and
-/// returns the new meta region's type (ERROR when no meta region exists or DC is invalid).
+/// returns the new meta region's type (or the DC's visible region type when neither clip nor
+/// meta region is set; ERROR for an invalid DC).
 #[win32_derive::dllexport]
 pub fn SetMetaRgn(_ctx: &mut Context, hdc: HDC) -> i32 {
     if gdi32::lock().dcs.get(hdc).is_none() {
         return gdi32::RGN_ERROR;
     }
-    let mut all = clips();
-    let Some(state) = all.iter_mut().find(|c| c.hdc == hdc) else {
-        return gdi32::RGN_ERROR;
+    let meta_type = {
+        let mut all = clips();
+        if let Some(state) = all.iter_mut().find(|c| c.hdc == hdc) {
+            if let Some(clip) = state.clip.take() {
+                state.meta = Some(match state.meta.take() {
+                    Some(meta) => meta.combine(&clip, RgnOp::And),
+                    None => clip,
+                });
+            }
+            state.meta.as_ref().map(gdi32::region_type)
+        } else {
+            None
+        }
     };
-    if let Some(clip) = state.clip.take() {
-        state.meta = Some(match state.meta.take() {
-            Some(meta) => meta.combine(&clip, RgnOp::And),
-            None => clip,
-        });
-    }
-    state
-        .meta
-        .as_ref()
-        .map_or(gdi32::RGN_ERROR, gdi32::region_type)
+    meta_type.unwrap_or_else(|| {
+        gdi32::vis_rect(hdc).map_or(gdi32::SIMPLEREGION, |r| {
+            gdi32::region_type(&Region::from_rect_ordered(r))
+        })
+    })
 }
 
 /// Wine: dlls/gdi32/objects.c CreateRectRgnIndirect: CreateRectRgn of the RECT. A RECT it

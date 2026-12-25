@@ -28,6 +28,17 @@ fn invalid_dc_last_errors_and_create_dc_null_driver_display() {
     assert_eq!(SetBkMode(ctx, bad, 2), 0); // OPAQUE
     assert_eq!(GetLastError(ctx), 6);
 
+    // Valid DC whose previous bk_mode is 0 must NOT falsely set ERROR_INVALID_HANDLE.
+    let mem_dc = crate::gdi32::CreateCompatibleDC(ctx, crate::gdi32::HDC::null());
+    assert!(!mem_dc.is_null());
+    if let Some(dc) = crate::gdi32::lock().dcs.get_mut(mem_dc) {
+        dc.bk_mode = 0;
+    }
+    set_last_error(0xdead_beef);
+    assert_eq!(SetBkMode(ctx, mem_dc, 2), 0);
+    assert_eq!(GetLastError(ctx), 0xdead_beef);
+    assert!(DeleteDC(ctx, mem_dc));
+
     set_last_error(0xdead_beef);
     assert_eq!(SaveDC(ctx, bad), 0);
     assert_eq!(GetLastError(ctx), 6);
