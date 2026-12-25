@@ -641,6 +641,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     ctx.call32_x86(entry, vec![]);
     let code = state().exit_code.unwrap_or(0);
     crate::services::flush();
+    host::fs::store_open_files();
     log::info!("dos: program returned from its entry point (exit code {code})");
 }
 
@@ -702,6 +703,8 @@ fn end_web_run(code: u8, stop: fn(i32) -> !) -> ! {
 /// Tell the page the program ended by itself (the JSON of winapi crash.rs's kind "exit").
 pub fn report_exit(code: u8) {
     crate::note_ended();
+    // (Before the report: the page ends the program's workers when it gets it.)
+    host::fs::store_open_files();
     host::report(
         "fail",
         &format!("{{\"kind\":\"exit\",\"code\":{code},\"msg\":\"exit({code})\"}}"),
@@ -1076,6 +1079,9 @@ mod svc_tests;
 
 #[cfg(test)]
 mod tests_exit;
+
+#[cfg(test)]
+mod tests_perf_fix1_exit;
 
 #[cfg(test)]
 mod tests {
