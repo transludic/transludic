@@ -40,17 +40,73 @@ fn add_bounds_rect(bounds: &mut RECT, r: &RECT) {
     bounds.bottom = bounds.bottom.max(r.bottom);
 }
 
-/// The device rectangle a line through `pts` (device units) with the DC's pen covers, as
-/// Wine's add_pen_lines_bounds estimates it for a one-pixel pen: each point's pixel. Pens are all
-/// drawn one pixel wide here (object.rs CreatePen), so the wide-pen heuristic doesn't apply.
-pub(crate) fn line_bounds(pts: &[POINT]) -> RECT {
+const PS_GEOMETRIC: u32 = 0x0001_0000;
+const PS_ENDCAP_SQUARE: u32 = 0x0000_0100;
+const PS_ENDCAP_MASK: u32 = 0x0000_0f00;
+const PS_JOIN_MITER: u32 = 0x0000_2000;
+const PS_JOIN_MASK: u32 = 0x0000_f000;
+
+/// Device-unit width of a pen (Wine: dlls/win32u/dibdrv/objects.c get_pen_device_width).
+fn pen_device_width(dc: &DC, logical_width: u32) -> i32 {
+    if logical_width == 0 {
+        return 1;
+    }
+    let w = i32::try_from(logical_width).unwrap_or(i32::MAX);
+    let p0 = dc.mapping.lp_to_dp(POINT { x: 0, y: 0 });
+    let p1 = dc.mapping.lp_to_dp(POINT { x: w, y: 0 });
+    let dx = f64::from(p1.x) - f64::from(p0.x);
+    let dy = f64::from(p1.y) - f64::from(p0.y);
+    let len = dx.hypot(dy).floor();
+    if !len.is_finite() || len >= f64::from(i32::MAX) {
+        i32::MAX
+    } else {
+        (len as i32).max(1)
+    }
+}
+
+/// Wide-pen bounds inflation heuristic in device units (Wine: dlls/win32u/dibdrv/graphics.c
+/// add_pen_lines_bounds, dlls/win32u/dibdrv/objects.c dibdrv_SelectPen).
+pub(crate) fn pen_bounds_inflate(dc: &DC, pen: Option<&super::pen::PenLog>) -> i32 {
+    let Some(log) = pen else {
+        return 0;
+    };
+    let is_geometric = log.style & PS_GEOMETRIC != 0;
+    // Cosmetic extended pens are always 1-pixel wide (Wine: dibdrv_SelectPen).
+    let raw_width = if log.ext && !is_geometric {
+        0
+    } else {
+        log.width
+    };
+    let dev_width = pen_device_width(dc, raw_width);
+    if !is_geometric && dev_width <= 1 {
+        return 0;
+    }
+    let join = log.style & PS_JOIN_MASK;
+    let endcap = log.style & PS_ENDCAP_MASK;
+    let mut inflate = i64::from(dev_width).saturating_add(2);
+    if join == PS_JOIN_MITER {
+        inflate = inflate.saturating_mul(5);
+        if endcap == PS_ENDCAP_SQUARE {
+            inflate = inflate.saturating_mul(3).saturating_add(1) / 2;
+        }
+    } else if endcap == PS_ENDCAP_SQUARE {
+        inflate = inflate.saturating_sub(inflate / 4);
+    } else {
+        inflate = inflate.saturating_add(1) / 2;
+    }
+    i32::try_from(inflate).unwrap_or(i32::MAX).max(0)
+}
+
+/// The device rectangle a line through `pts` (device units) with the DC's pen covers, using
+/// Wine's add_pen_lines_bounds wide-pen heuristic when the pen is geometric or wider than 1px.
+pub(crate) fn line_bounds(pts: &[POINT], inflate: i32) -> RECT {
     let mut b = RESET_BOUNDS;
     for p in pts {
         let r = RECT {
-            left: p.x,
-            top: p.y,
-            right: p.x.saturating_add(1),
-            bottom: p.y.saturating_add(1),
+            left: p.x.saturating_sub(inflate),
+            top: p.y.saturating_sub(inflate),
+            right: p.x.saturating_add(inflate).saturating_add(1),
+            bottom: p.y.saturating_add(inflate).saturating_add(1),
         };
         add_bounds_rect(&mut b, &r);
     }
@@ -209,7 +265,7 @@ pub fn SetBoundsRect(ctx: &mut Context, hdc: HDC, lprc: Ptr<RECT>, flags: u32) -
         dc.bounds_enabled = true;
         crate::faked::faked!(
             "gdi32",
-            "SetBoundsRect(DCB_ENABLE): only LineTo, Rectangle and SetPixel accumulate bounds (blits, fills and text don't), and pens count as 1 pixel wide"
+            "SetBoundsRect(DCB_ENABLE): only LineTo, Rectangle and SetPixel accumulate bounds (blits, fills and text don't)"
         );
     }
     if flags & DCB_DISABLE != 0 {

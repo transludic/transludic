@@ -3328,11 +3328,16 @@ pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
             Some(super::metafile::Recorder::Emf { .. }) => return 12,
             None => {}
         }
-        // (A display DC, CreateDC("DISPLAY") or GetDC(NULL), is OBJ_DC too: dcobj.rs.)
-        return if dc.hwnd == 0 && !dc.display {
-            OBJ_MEMDC
-        } else {
+        // (A display DC, CreateDC("DISPLAY") or GetDC(NULL), is OBJ_DC too: dcobj.rs.
+        // A CS_CLASSDC whose window was destroyed has dc.hwnd == 0 but is still a DCE: OBJ_DC.)
+        if dc.hwnd != 0 || dc.display {
+            return OBJ_DC;
+        }
+        drop(state);
+        return if crate::user32::dce::is_dce(h) {
             OBJ_DC
+        } else {
+            OBJ_MEMDC
         };
     }
     match state.objects.get(h) {

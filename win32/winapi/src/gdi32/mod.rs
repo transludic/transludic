@@ -10,6 +10,8 @@ pub mod font;
 mod text;
 pub use dc::*;
 #[cfg(test)]
+mod tests_dc_conformance;
+#[cfg(test)]
 mod tests_dc_errors;
 #[cfg(test)]
 mod tests_dc_state;

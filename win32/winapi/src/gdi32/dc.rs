@@ -748,11 +748,10 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     // A PS_NULL pen draws nothing (Wine: dlls/win32u/dibdrv/objects.c null_pen_lines); the
     // bounds and the position still move. (Before the lock: logpen_of takes it.)
     let pen = gdi32::lock().dcs.get(hdc).map(|dc| dc.pen.0);
-    let pen_style = pen
-        .and_then(super::pen::logpen_of)
-        .map_or(super::pen::PS_SOLID, |l| {
-            l.style & super::pen::PS_STYLE_MASK
-        });
+    let pen_log = pen.and_then(super::pen::logpen_of);
+    let pen_style = pen_log.as_ref().map_or(super::pen::PS_SOLID, |l| {
+        l.style & super::pen::PS_STYLE_MASK
+    });
     let null_pen = pen_style == super::pen::PS_NULL;
     let alternate = pen_style == super::pen::PS_ALTERNATE;
     let mut state = gdi32::lock();
@@ -762,10 +761,14 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     };
     // Wine: dibdrv_LineTo adds the line's extent to the bounds (add_pen_lines_bounds) whatever
     // the bitmap and pen, a NULL pen too.
-    let line = super::bounds::line_bounds(&[
-        dc.mapping.lp_to_dp(dc.pos),
-        dc.mapping.lp_to_dp(POINT { x, y }),
-    ]);
+    let inflate = super::bounds::pen_bounds_inflate(dc, pen_log.as_ref());
+    let line = super::bounds::line_bounds(
+        &[
+            dc.mapping.lp_to_dp(dc.pos),
+            dc.mapping.lp_to_dp(POINT { x, y }),
+        ],
+        inflate,
+    );
     let bounds_on = dc.bounds_enabled;
     if bounds_on {
         drop(state);
