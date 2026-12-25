@@ -1073,7 +1073,7 @@ impl Lx<'_> {
         if self.reads_flags.is_some_and(|m| m.contains(&pc)) {
             self.restore_call_flags(c.exit.state[P_FLAGS as usize]);
         } else {
-            self.store_state(S_FLAGS, "0");
+            self.store_state(S_FLAGS, "2");
         }
         let regs = if self.private_regs {
             "%leaf_regs"

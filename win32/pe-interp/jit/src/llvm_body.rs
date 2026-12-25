@@ -480,7 +480,7 @@ impl Lx<'_> {
         if reads {
             self.store_state(S_FLAGS, flags);
         } else if self.writes_direction {
-            self.store_state(S_FLAGS, "0");
+            self.store_state(S_FLAGS, "2");
         }
     }
 
