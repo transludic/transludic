@@ -18,6 +18,8 @@ pub enum Rep {
 trait StringInt: Int + MemRead + MemWrite {
     fn from_eax(u: u32) -> Self;
     fn set_eax(&self, regs: &mut Regs);
+    fn read_le(b: &[u8]) -> Self;
+    fn write_le(&self, b: &mut [u8]);
 }
 
 impl StringInt for u8 {
@@ -28,6 +30,12 @@ impl StringInt for u8 {
         // Note: cannot use `eax = Self as u8` because that clears high bits of eax.
         regs.set_al(*self);
     }
+    fn read_le(b: &[u8]) -> Self {
+        b[0]
+    }
+    fn write_le(&self, b: &mut [u8]) {
+        b[0] = *self;
+    }
 }
 impl StringInt for u16 {
     fn from_eax(u: u32) -> Self {
@@ -37,13 +45,25 @@ impl StringInt for u16 {
         // Note: cannot use `eax = Self as u16` because that clears high bits of eax.
         regs.set_ax(*self);
     }
+    fn read_le(b: &[u8]) -> Self {
+        u16::from_le_bytes([b[0], b[1]])
+    }
+    fn write_le(&self, b: &mut [u8]) {
+        b[..2].copy_from_slice(&self.to_le_bytes());
+    }
 }
 impl StringInt for u32 {
     fn from_eax(u: u32) -> Self {
-        u as u32
+        u
     }
     fn set_eax(&self, regs: &mut Regs) {
         regs.eax = *self;
+    }
+    fn read_le(b: &[u8]) -> Self {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+    fn write_le(&self, b: &mut [u8]) {
+        b[..4].copy_from_slice(&self.to_le_bytes());
     }
 }
 
@@ -409,14 +429,46 @@ impl Context {
         }
     }
 
+    #[inline]
+    fn read_str<S: StringInt, const ADDR16: bool>(&self, base: u32, off: u32) -> S {
+        let sz = std::mem::size_of::<S>();
+        if ADDR16 && sz > 1 && (off as u16) as u32 + sz as u32 > 0x1_0000 {
+            let mut b = [0u8; 4];
+            let o = off as u16;
+            for (k, slot) in b[..sz].iter_mut().enumerate() {
+                *slot = self
+                    .memory
+                    .read::<u8>(base.wrapping_add(o.wrapping_add(k as u16) as u32));
+            }
+            S::read_le(&b[..sz])
+        } else {
+            self.memory.read::<S>(base.wrapping_add(off))
+        }
+    }
+
+    #[inline]
+    fn write_str<S: StringInt, const ADDR16: bool>(&mut self, base: u32, off: u32, val: S) {
+        let sz = std::mem::size_of::<S>();
+        if ADDR16 && sz > 1 && (off as u16) as u32 + sz as u32 > 0x1_0000 {
+            let mut b = [0u8; 4];
+            val.write_le(&mut b[..sz]);
+            let o = off as u16;
+            for (k, &byte) in b[..sz].iter().enumerate() {
+                self.memory
+                    .write::<u8>(base.wrapping_add(o.wrapping_add(k as u16) as u32), byte);
+            }
+        } else {
+            self.memory.write::<S>(base.wrapping_add(off), val);
+        }
+    }
+
     fn lods_base<S: StringInt, const ADDR16: bool>(&mut self, src_base: u32) {
         let si = if ADDR16 {
             self.cpu.regs.get_si() as u32
         } else {
             self.cpu.regs.esi
         };
-        self.memory
-            .read::<S>(src_base.wrapping_add(si))
+        self.read_str::<S, ADDR16>(src_base, si)
             .set_eax(&mut self.cpu.regs);
         self.step_si::<ADDR16>(std::mem::size_of::<S>() as u32);
     }
@@ -465,8 +517,7 @@ impl Context {
         } else {
             self.cpu.regs.edi
         };
-        self.memory
-            .write::<S>(dst_base.wrapping_add(di), S::from_eax(self.cpu.regs.eax));
+        self.write_str::<S, ADDR16>(dst_base, di, S::from_eax(self.cpu.regs.eax));
         self.step_di::<ADDR16>(std::mem::size_of::<S>() as u32);
     }
 
@@ -508,7 +559,7 @@ impl Context {
         } else {
             self.cpu.regs.edi
         };
-        let mem = self.memory.read::<S>(dst_base.wrapping_add(di));
+        let mem = self.read_str::<S, ADDR16>(dst_base, di);
         let _ = sub::<S>(S::from_eax(self.cpu.regs.eax), mem, &mut self.cpu.flags);
         self.step_di::<ADDR16>(std::mem::size_of::<S>() as u32);
     }
@@ -565,8 +616,8 @@ impl Context {
         } else {
             self.cpu.regs.edi
         };
-        let src = self.memory.read::<S>(src_base.wrapping_add(si));
-        let dst = self.memory.read::<S>(dst_base.wrapping_add(di));
+        let src = self.read_str::<S, ADDR16>(src_base, si);
+        let dst = self.read_str::<S, ADDR16>(dst_base, di);
         let _ = sub::<S>(src, dst, &mut self.cpu.flags);
         let step = std::mem::size_of::<S>() as u32;
         self.step_si::<ADDR16>(step);
@@ -627,8 +678,8 @@ impl Context {
         } else {
             self.cpu.regs.edi
         };
-        let val = self.memory.read::<S>(src_base.wrapping_add(si));
-        self.memory.write::<S>(dst_base.wrapping_add(di), val);
+        let val = self.read_str::<S, ADDR16>(src_base, si);
+        self.write_str::<S, ADDR16>(dst_base, di, val);
         let step = std::mem::size_of::<S>() as u32;
         self.step_si::<ADDR16>(step);
         self.step_di::<ADDR16>(step);

@@ -1584,6 +1584,8 @@ mod tests_step_native32;
 ))]
 mod tests_step_rows;
 #[cfg(test)]
+mod tests_string16_wrap;
+#[cfg(test)]
 mod tests_ud;
 #[cfg(test)]
 mod tests_unreal_mode;

@@ -662,29 +662,19 @@ fn string(ctx: &mut Context, i: &Instruction) -> Result<(), String> {
     if !string16(i) {
         return Err(err(ctx, i, "32-bit address size not implemented:"));
     }
-    let seg = isa::reg_get(ctx, i.memory_segment()) as u16;
-    let one = |ctx: &mut Context| {
-        let (hi_si, hi_di) = (ctx.cpu.regs.esi & !0xffff, ctx.cpu.regs.edi & !0xffff);
-        match i.mnemonic() {
-            Movsb => ctx.movsb(seg),
-            Movsw => ctx.movsw(seg),
-            Movsd => ctx.movsd(seg),
-            Stosb => ctx.stosb(),
-            Stosw => ctx.stosw(),
-            Stosd => ctx.stosd(),
-            Lodsb => ctx.lodsb(seg),
-            Lodsw => ctx.lodsw(seg),
-            Lodsd => ctx.lodsd(seg),
-            Cmpsb => ctx.cmpsb(seg),
-            Cmpsw => ctx.cmpsw(seg),
-            Cmpsd => ctx.cmpsd(seg),
-            Scasb => ctx.scasb(),
-            Scasw => ctx.scasw(),
-            _ => ctx.scasd(),
-        }
-        let r = &mut ctx.cpu.regs;
-        r.esi = hi_si | r.esi & 0xffff;
-        r.edi = hi_di | r.edi & 0xffff;
+    let sb = segofs(isa::reg_get(ctx, i.memory_segment()) as u16, 0);
+    let db = segofs(ctx.cpu.regs.es, 0);
+    let size = match i.mnemonic() {
+        Movsb | Stosb | Lodsb | Cmpsb | Scasb => 1,
+        Movsw | Stosw | Lodsw | Cmpsw | Scasw => 2,
+        _ => 4,
+    };
+    let one = |ctx: &mut Context| match i.mnemonic() {
+        Movsb | Movsw | Movsd => ctx.movs16_base(size, sb, db),
+        Stosb | Stosw | Stosd => ctx.stos16_base(size, db),
+        Lodsb | Lodsw | Lodsd => ctx.lods16_base(size, sb),
+        Cmpsb | Cmpsw | Cmpsd => ctx.cmps16_base(size, sb, db),
+        _ => ctx.scas16_base(size, db),
     };
     let compares = matches!(i.mnemonic(), Cmpsb | Cmpsw | Cmpsd | Scasb | Scasw | Scasd);
     if i.has_rep_prefix() || i.has_repe_prefix() || i.has_repne_prefix() {
