@@ -304,6 +304,188 @@ impl Formed {
         self
     }
 
+    /// True if any address-taken block inside this function reads arithmetic flags at its start.
+    /// Such a function may be using an un-tabled `jmp reg` / `jmp [mem]` as an intra-function
+    /// computed jump into flag-reading code (e.g. an unrolled `adc` chain) rather than a tail call.
+    fn has_address_taken_flag_reader(&self) -> bool {
+        let n = self.blocks.len();
+        let mut has_pred = vec![false; n];
+        let mut min_pc = u32::MAX;
+        let mut max_end = 0u32;
+        for (bi, b) in self.blocks.iter().enumerate() {
+            if b.frame == 0 && b.to > b.from {
+                min_pc = min_pc.min(b.pc);
+                if let Some(last) = self.instrs.get(b.to - 1) {
+                    max_end = max_end.max(last.next_ip32());
+                }
+            }
+            let last = self
+                .instrs
+                .get(b.to.wrapping_sub(1))
+                .filter(|_| b.to > b.from);
+            let mark = |pc: u32, has_pred: &mut [bool]| {
+                if let Some(s) = self.block_of(pc, b.frame) {
+                    has_pred[s] = true;
+                }
+            };
+            match (b.end, last) {
+                (End::Jcc, Some(l)) => {
+                    mark(l.near_branch32(), &mut has_pred);
+                    mark(l.next_ip32(), &mut has_pred);
+                }
+                (End::Jmp, Some(l)) => mark(l.near_branch32(), &mut has_pred),
+                (End::Stop(pc) | End::Gap(pc), _) if self.tc => {
+                    if let Some(s) = self.block_of(pc, b.frame)
+                        && s != bi
+                    {
+                        has_pred[s] = true;
+                    }
+                }
+                (End::Call | End::CallInd, Some(l)) if self.tc => {
+                    mark(l.next_ip32(), &mut has_pred)
+                }
+                (End::Rep, Some(l)) => {
+                    mark(l.ip32(), &mut has_pred);
+                    mark(l.next_ip32(), &mut has_pred);
+                }
+                (End::RepBulk(lp), Some(l)) => {
+                    has_pred[lp] = true;
+                    mark(l.next_ip32(), &mut has_pred);
+                }
+                (End::RepLoop, Some(l)) => {
+                    has_pred[bi] = true;
+                    mark(l.next_ip32(), &mut has_pred);
+                }
+                (End::JmpInd, Some(l)) if b.frame == 0 => {
+                    if let Some(ts) = self.jumps.get(&l.ip32()) {
+                        for &t in ts {
+                            mark(t, &mut has_pred);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut any_code_ref = false;
+        let mut taken_pcs = HashSet::new();
+        if min_pc < max_end {
+            for i in &self.instrs {
+                for op in 0..i.op_count() {
+                    if i.op_kind(op) == OpKind::Immediate32 {
+                        let imm = i.immediate32();
+                        if imm >= min_pc && imm < max_end {
+                            any_code_ref = true;
+                            taken_pcs.insert(imm);
+                        }
+                    }
+                }
+                if i.memory_base() == Register::None
+                    && (i.mnemonic() == Mnemonic::Lea
+                        || (0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Memory))
+                {
+                    let disp = i.memory_displacement32();
+                    if disp >= min_pc && disp < max_end {
+                        any_code_ref = true;
+                        taken_pcs.insert(disp);
+                    }
+                }
+            }
+        }
+        let mut taken = vec![false; n];
+        let mut any_taken = false;
+        for (bi, b) in self.blocks.iter().enumerate() {
+            if b.frame == 0
+                && b.end != End::RepLoop
+                && !self.inner.contains(&b.pc)
+                && (any_code_ref || (bi > 0 && !has_pred[bi]) || taken_pcs.contains(&b.pc))
+            {
+                taken[bi] = true;
+                any_taken = true;
+            }
+        }
+        if !any_taken {
+            return false;
+        }
+        let mut used = vec![0u32; n];
+        let mut def = vec![0u32; n];
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut out_need = vec![0u32; n];
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let is = self.instrs.get(b.from..b.to).unwrap_or(&[]);
+            (used[bi], def[bi]) = flag_use(self, is);
+            let last = is.last();
+            let mut add =
+                |pc: u32, succ: &mut Vec<usize>, need: &mut u32| match self.block_of(pc, b.frame) {
+                    Some(s) => succ.push(s),
+                    None if self.tc => *need |= self.need_jump(pc, b.frame),
+                    None => {}
+                };
+            let succ = &mut succs[bi];
+            let need = &mut out_need[bi];
+            match (b.end, last) {
+                (End::Jcc, Some(l)) => {
+                    add(l.near_branch32(), succ, need);
+                    add(l.next_ip32(), succ, need);
+                }
+                (End::Jmp, Some(l)) => add(l.near_branch32(), succ, need),
+                (End::Stop(pc) | End::Gap(pc), _) if self.tc => match self.block_of(pc, b.frame) {
+                    Some(s) if s != bi => succ.push(s),
+                    _ => *need |= self.need_jump(pc, b.frame),
+                },
+                (End::Call, Some(l)) if self.tc => {
+                    if self
+                        .call_reads
+                        .as_ref()
+                        .is_some_and(|r| r.contains(&l.near_branch32()))
+                    {
+                        *need |= TRACKED;
+                    }
+                }
+                (End::Rep, Some(l)) => {
+                    add(l.ip32(), succ, need);
+                    add(l.next_ip32(), succ, need);
+                }
+                (End::RepBulk(lp), Some(l)) => {
+                    succ.push(lp);
+                    add(l.next_ip32(), succ, need);
+                }
+                (End::RepLoop, Some(l)) => {
+                    succ.push(bi);
+                    add(l.next_ip32(), succ, need);
+                }
+                (End::JmpInd, Some(l)) if b.frame == 0 => {
+                    if let Some(ts) = self.jumps.get(&l.ip32()) {
+                        for &t in ts {
+                            if let Some(s) = self.block_of(t, 0) {
+                                succ.push(s);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut live = vec![0u32; n];
+        loop {
+            let mut changed = false;
+            for bi in (0..n).rev() {
+                let mut out = out_need[bi];
+                for &s in &succs[bi] {
+                    out |= live[s];
+                }
+                let v = used[bi] | (out & !def[bi]);
+                if v != live[bi] {
+                    live[bi] = v;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (0..n).any(|bi| taken[bi] && live[bi] != 0)
+    }
+
     /// Indirect jumps (`End::JmpInd` with no jump table) that are tail calls to a callee rather
     /// than intra-function computed jumps or `longjmp`: those explicitly marked as non-context
     /// Windows imports (`tail_jumps`), plus in a non-split function any `jmp reg` / `jmp [base+d]`
@@ -327,7 +509,7 @@ impl Formed {
                         && l.memory_index() == Register::None
                 })
         });
-        if !has_candidate {
+        if !has_candidate || self.has_address_taken_flag_reader() {
             return out;
         }
         // Forward tracking of (esp - entry_esp, ebp - entry_esp) per block.
