@@ -315,8 +315,8 @@ pub use broadcast::*;
 pub use caret::*;
 pub use combo::*;
 pub use controls::{
-    COMBO_PROC, EDIT_PROC, LISTBOX_PROC, combo_proc_stdcall, edit_proc_stdcall,
-    listbox_proc_stdcall,
+    BUTTON_PROC, COMBO_PROC, EDIT_PROC, LISTBOX_PROC, STATIC_PROC, button_proc_stdcall,
+    combo_proc_stdcall, edit_proc_stdcall, listbox_proc_stdcall, static_proc_stdcall,
 };
 pub use cursor_clip::*;
 pub use cursor_file::*;
@@ -405,6 +405,8 @@ mod tests_listbox_fixes;
 mod tests_load_accel_a;
 #[cfg(test)]
 mod tests_stdctrl;
+#[cfg(test)]
+mod tests_stdctrl_class_c13;
 #[cfg(test)]
 mod tests_stdctrl_paint_c12;
 #[cfg(test)]

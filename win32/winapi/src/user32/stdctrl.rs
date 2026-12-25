@@ -5,9 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-/// Call the underlying `DefWindowProcA/W` directly (bypassing `maybe_dispatch`) so nested
-/// messages dispatched while `DefWindowProc` runs (e.g. `WM_CLOSE` -> `DestroyWindow` ->
-/// `WM_NCDESTROY`) still route through `static_proc`/`button_proc` without leaking state.
+/// Call `DefWindowProcA/W` for messages not handled by `static_proc`/`button_proc`.
 fn def(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide: bool) -> u32 {
     let h = HWND::from_raw(hwnd);
     if wide {
@@ -15,27 +13,6 @@ fn def(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide: bool) -> u3
     } else {
         super::window::def_window_proc_a_inner(ctx, h, msg.try_into(), w, l)
     }
-}
-
-/// Dispatch `DefWindowProcA/W` to `static_proc` or `button_proc` when `hwnd` is a builtin
-/// `"Static"` or `"Button"` window (keeping the class's `lpfnWndProc` at the guest-callable
-/// `DefWindowProc` address so direct guest calls and subclassing work without reserved thunks).
-pub(crate) fn maybe_dispatch(
-    ctx: &mut Context,
-    hwnd: u32,
-    msg: u32,
-    w: u32,
-    l: u32,
-    wide: bool,
-) -> Option<u32> {
-    let class = super::wnd::class_name_of(hwnd)?;
-    if class.eq_ignore_ascii_case("static") {
-        return Some(static_proc(ctx, hwnd, msg, w, l, wide));
-    }
-    if class.eq_ignore_ascii_case("button") {
-        return Some(button_proc(ctx, hwnd, msg, w, l, wide));
-    }
-    None
 }
 
 use runtime::Context;

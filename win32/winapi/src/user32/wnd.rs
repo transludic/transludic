@@ -748,18 +748,22 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     };
     log::info!("RegisterClassEx({:?}) = {atom:#x}", class.name);
     // window.rs keeps one class for painting (its background); that is never needed for
-    // these windows' content, so keep it to the procedure.
-    let wndproc = ctx.indirect32(class.wndproc);
+    // these windows' content, so keep it to the procedure. Builtin control procs (e.g.
+    // superclassed Static/Button via GetClassInfo -> RegisterClass) aren't guest code
+    // addresses, so resolve fallibly.
+    let wndproc = ctx.try_indirect32(class.wndproc);
     if class.local {
         ws.classes.insert(0, class);
     } else {
         ws.classes.push(class);
     }
     drop(ws);
-    *state().wndclass.borrow_mut() = Some(WndClass {
-        wndproc,
-        background: None,
-    });
+    if let Some(wndproc) = wndproc {
+        *state().wndclass.borrow_mut() = Some(WndClass {
+            wndproc,
+            background: None,
+        });
+    }
     atom
 }
 

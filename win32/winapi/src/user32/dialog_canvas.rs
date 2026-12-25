@@ -108,7 +108,8 @@ fn check_proc(hwnd: u32, msg: u32, w: u32) -> Option<u32> {
         return None;
     }
     if !matches!(msg, BM_GETCHECK | BM_SETCHECK)
-        || !super::wnd::class_name_of(hwnd).is_some_and(|c| c.eq_ignore_ascii_case("button"))
+        || super::wnd::with_window(HWND::from_raw(hwnd), |w| w.wndproc)
+            != Some(super::controls::BUTTON_PROC)
     {
         return None;
     }
