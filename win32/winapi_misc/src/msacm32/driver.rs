@@ -22,6 +22,12 @@ const ACM_DRIVERENUMF_DISABLED: u32 = 0x8000_0000;
 
 /// sizeof(ACMFORMATDETAILSA) on 32-bit Windows: 6 DWORDs + CHAR[128].
 const SIZEOF_ACMFORMATDETAILSA: u32 = 152;
+/// Matches `acmMetrics(ACM_METRIC_MAX_SIZE_FORMAT)` in `msacm32.rs`.
+const ACM_MAX_SIZE_FORMAT: u32 = 64;
+const ACM_FORMATENUMF_WFORMATTAG: u32 = 0x0001_0000;
+const ACM_FORMATENUMF_HARDWARE: u32 = 0x0040_0000;
+const ACM_FORMATENUMF_INPUT: u32 = 0x0080_0000;
+const ACM_FORMATENUMF_OUTPUT: u32 = 0x0100_0000;
 
 const DRV_LOAD: u32 = 1;
 const DRV_ENABLE: u32 = 2;
@@ -152,10 +158,27 @@ pub fn acmDriverDetailsA(ctx: &mut Context, hadid: u32, padd: u32, fdwDetails: u
     MMSYSERR_INVALHANDLE
 }
 
-/// acmFormatEnumA: validates `pafd`, `fnCallback`, `cbStruct`, and `had`. With no external
-/// drivers registered, returns `MMSYSERR_NOERROR` without invoking the callback.
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    bytes
+        .get(off..off.saturating_add(4))
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+fn read_u16(ctx: &Context, addr: u32) -> Option<u16> {
+    crate::guest::user_bytes(&ctx.memory, addr, 2)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_le_bytes)
+}
+
+/// acmFormatEnumA: validates `pafd`, `fnCallback`, `cbStruct`, `fdwSupport`, `pwfx`, `cbwfx`,
+/// `fdwEnum` combinations, and `had`. With no external drivers registered, returns
+/// `MMSYSERR_NOERROR` without invoking the callback.
 // provenance: wine-informed dlls/msacm32/format.c acmFormatEnumA
-// Wine: dlls/msacm32/format.c acmFormatEnumA (!pafd || !fnCallback || cbStruct < sizeof(ACMFORMATDETAILSA) -> INVALPARAM)
+// Wine: dlls/msacm32/format.c:666-718 acmFormatEnumW (!pafd || !fnCallback ||
+// cbStruct < sizeof(ACMFORMATDETAILSA) || fdwSupport != 0 || !pwfx ||
+// (HARDWARE && !(INPUT|OUTPUT)) || (WFORMATTAG && dwFormatTag != pwfx->wFormatTag) ||
+// cbwfx < ACM_METRIC_MAX_SIZE_FORMAT -> MMSYSERR_INVALPARAM)
 #[win32_derive::dllexport]
 pub fn acmFormatEnumA(
     ctx: &mut Context,
@@ -165,20 +188,56 @@ pub fn acmFormatEnumA(
     dwInstance: u32,
     fdwEnum: u32,
 ) -> u32 {
-    let _ = (dwInstance, fdwEnum);
+    let _ = dwInstance;
     if pafd == 0 || fnCallback == 0 {
         return MMSYSERR_INVALPARAM;
     }
-    if read_u32(ctx, pafd).unwrap_or(0) < SIZEOF_ACMFORMATDETAILSA {
+    let Some(hdr) = crate::guest::user_bytes(&ctx.memory, pafd, 24) else {
+        return MMSYSERR_INVALPARAM;
+    };
+    let cb_struct = read_u32_le(hdr, 0);
+    let dw_format_tag = read_u32_le(hdr, 8);
+    let fdw_support = read_u32_le(hdr, 12);
+    let pwfx = read_u32_le(hdr, 16);
+    let cbwfx = read_u32_le(hdr, 20);
+
+    if cb_struct < SIZEOF_ACMFORMATDETAILSA {
+        return MMSYSERR_INVALPARAM;
+    }
+    if fdw_support != 0 || pwfx == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    if (fdwEnum & ACM_FORMATENUMF_HARDWARE) != 0
+        && (fdwEnum & (ACM_FORMATENUMF_INPUT | ACM_FORMATENUMF_OUTPUT)) == 0
+    {
+        return MMSYSERR_INVALPARAM;
+    }
+    if (fdwEnum & ACM_FORMATENUMF_WFORMATTAG) != 0 {
+        let Some(wfx_tag) = read_u16(ctx, pwfx) else {
+            return MMSYSERR_INVALPARAM;
+        };
+        if dw_format_tag != u32::from(wfx_tag) {
+            return MMSYSERR_INVALPARAM;
+        }
+    }
+    if cbwfx < ACM_MAX_SIZE_FORMAT {
         return MMSYSERR_INVALPARAM;
     }
     if had != 0 {
         return MMSYSERR_INVALHANDLE;
     }
-    crate::faked::faked!(
-        "msacm32",
-        "acmFormatEnumA: 0 formats enumerated (no external ACM drivers)"
-    );
+    if fdwEnum != 0 {
+        crate::faked::hit_dyn(
+            "faked",
+            "msacm32",
+            &format!("acmFormatEnumA: unhandled fdwEnum {fdwEnum:#x} (0 formats enumerated)"),
+        );
+    } else {
+        crate::faked::faked!(
+            "msacm32",
+            "acmFormatEnumA: 0 formats enumerated (no external ACM drivers)"
+        );
+    }
     MMSYSERR_NOERROR
 }
 
@@ -292,27 +351,75 @@ mod tests {
             MMSYSERR_INVALHANDLE
         );
 
-        // acmFormatEnumA
+        // acmFormatEnumA (N20: Wine dlls/msacm32/format.c:666-718 validation)
+        let afd = 0x2200;
+        let wfx = 0x2400;
         assert_eq!(
             acmFormatEnumA(&mut ctx, 0, 0, 0x1000, 0, 0),
             MMSYSERR_INVALPARAM
         );
         assert_eq!(
-            acmFormatEnumA(&mut ctx, 0, 0x2200, 0, 0, 0),
+            acmFormatEnumA(&mut ctx, 0, afd, 0, 0, 0),
             MMSYSERR_INVALPARAM
         );
-        ctx.memory.write::<u32>(0x2200, 16);
+        ctx.memory.write::<[u32; 6]>(afd, [16, 0, 1, 0, wfx, 64]);
         assert_eq!(
-            acmFormatEnumA(&mut ctx, 0, 0x2200, 0x1000, 0, 0),
+            acmFormatEnumA(&mut ctx, 0, afd, 0x1000, 0, 0),
             MMSYSERR_INVALPARAM
         );
-        ctx.memory.write::<u32>(0x2200, SIZEOF_ACMFORMATDETAILSA);
+        // fdwSupport != 0 -> INVALPARAM
+        ctx.memory
+            .write::<[u32; 6]>(afd, [SIZEOF_ACMFORMATDETAILSA, 0, 1, 1, wfx, 64]);
         assert_eq!(
-            acmFormatEnumA(&mut ctx, 1, 0x2200, 0x1000, 0, 0),
+            acmFormatEnumA(&mut ctx, 0, afd, 0x1000, 0, 0),
+            MMSYSERR_INVALPARAM
+        );
+        // pwfx == NULL -> INVALPARAM
+        ctx.memory
+            .write::<[u32; 6]>(afd, [SIZEOF_ACMFORMATDETAILSA, 0, 1, 0, 0, 64]);
+        assert_eq!(
+            acmFormatEnumA(&mut ctx, 0, afd, 0x1000, 0, 0),
+            MMSYSERR_INVALPARAM
+        );
+        // cbwfx too small (< 64) -> INVALPARAM
+        ctx.memory
+            .write::<[u32; 6]>(afd, [SIZEOF_ACMFORMATDETAILSA, 0, 1, 0, wfx, 18]);
+        assert_eq!(
+            acmFormatEnumA(&mut ctx, 0, afd, 0x1000, 0, 0),
+            MMSYSERR_INVALPARAM
+        );
+        // HARDWARE without INPUT/OUTPUT -> INVALPARAM
+        ctx.memory
+            .write::<[u32; 6]>(afd, [SIZEOF_ACMFORMATDETAILSA, 0, 1, 0, wfx, 64]);
+        ctx.memory.write::<u16>(wfx, 1);
+        assert_eq!(
+            acmFormatEnumA(&mut ctx, 0, afd, 0x1000, 0, ACM_FORMATENUMF_HARDWARE),
+            MMSYSERR_INVALPARAM
+        );
+        // WFORMATTAG with mismatched dwFormatTag vs pwfx->wFormatTag -> INVALPARAM
+        ctx.memory.write::<u16>(wfx, 2);
+        assert_eq!(
+            acmFormatEnumA(&mut ctx, 0, afd, 0x1000, 0, ACM_FORMATENUMF_WFORMATTAG),
+            MMSYSERR_INVALPARAM
+        );
+        // Matching WFORMATTAG succeeds and logs faked! for unhandled fdwEnum
+        ctx.memory.write::<u16>(wfx, 1);
+        assert_eq!(
+            acmFormatEnumA(&mut ctx, 0, afd, 0x1000, 0, ACM_FORMATENUMF_WFORMATTAG),
+            MMSYSERR_NOERROR
+        );
+        assert!(
+            crate::faked::snapshot()
+                .iter()
+                .any(|(_, area, what, _)| *area == "msacm32" && what.contains("fdwEnum"))
+        );
+        // Non-null had -> INVALHANDLE; valid had == 0 -> NOERROR
+        assert_eq!(
+            acmFormatEnumA(&mut ctx, 1, afd, 0x1000, 0, 0),
             MMSYSERR_INVALHANDLE
         );
         assert_eq!(
-            acmFormatEnumA(&mut ctx, 0, 0x2200, 0x1000, 0, 0),
+            acmFormatEnumA(&mut ctx, 0, afd, 0x1000, 0, 0),
             MMSYSERR_NOERROR
         );
 

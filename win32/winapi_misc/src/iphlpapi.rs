@@ -104,8 +104,8 @@ pub fn GetIpAddrTable(ctx: &mut Context, pIpAddrTable: u32, pdwSize: u32, bOrder
     0 // NO_ERROR
 }
 
-/// IcmpCreateFile: allocates an ICMP handle for subsequent `IcmpSendEcho` / `IcmpCloseHandle`
-/// calls.
+/// IcmpCreateFile: allocates a synthetic ICMP handle for subsequent `IcmpSendEcho` /
+/// `IcmpCloseHandle` calls (no host raw ICMP sockets are opened).
 // provenance: wine-informed dlls/iphlpapi/iphlpapi_main.c IcmpCreateFile
 // Wine: dlls/iphlpapi/iphlpapi_main.c IcmpCreateFile (returns handle, or INVALID_HANDLE_VALUE on error)
 #[win32_derive::dllexport]
@@ -116,6 +116,10 @@ pub fn IcmpCreateFile(_ctx: &mut Context) -> u32 {
         return INVALID_HANDLE_VALUE;
     }
     icmp_handles().push(h);
+    crate::faked::faked!(
+        "iphlpapi",
+        "IcmpCreateFile: synthetic ICMP handle (no host raw ICMP sockets)"
+    );
     h
 }
 
@@ -239,6 +243,11 @@ mod tests {
         // ICMP handle create -> send echo -> close -> double close.
         let h = IcmpCreateFile(&mut ctx);
         assert!(h != 0 && h != INVALID_HANDLE_VALUE);
+        assert!(
+            crate::faked::snapshot()
+                .iter()
+                .any(|(_, area, what, _)| *area == "iphlpapi" && what.contains("IcmpCreateFile"))
+        );
         assert_eq!(
             IcmpSendEcho(&mut ctx, h, 0x0100_007f, 0, 0, 0, 0, 32, 100),
             0

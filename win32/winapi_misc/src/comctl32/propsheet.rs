@@ -10,11 +10,15 @@ use runtime::Context;
 const PROPSHEETPAGE_V1_SIZE: u32 = 40;
 /// `PROPSHEETHEADERA_V1_SIZE` / `PROPSHEETHEADERW_V1_SIZE` (10 DWORDs through `pfnCallback`).
 const PROPSHEETHEADER_V1_SIZE: u32 = 40;
+const PSP_USECALLBACK: u32 = 0x0000_0080;
+const PSH_PROPSHEETPAGE: u32 = 0x0000_0008;
+const MAX_PROPSHEET_PAGES: usize = 1024;
 
 struct PropPage {
     handle: u32,
     _unicode: bool,
-    _flags: u32,
+    flags: u32,
+    pfn_callback: u32,
 }
 
 static PROP_PAGES: Mutex<Vec<PropPage>> = Mutex::new(Vec::new());
@@ -46,14 +50,68 @@ fn create_prop_page(ctx: &mut Context, lp_psp: u32, unicode: bool) -> u32 {
     if dw_size < PROPSHEETPAGE_V1_SIZE {
         return 0;
     }
+    let Some(full) = crate::guest::user_bytes(&ctx.memory, lp_psp, PROPSHEETPAGE_V1_SIZE as usize)
+    else {
+        crate::guest::bad_pointer("CreatePropertySheetPage", lp_psp);
+        return 0;
+    };
+    let pfn_callback = read_u32_le(full, 32);
     let n = NEXT_PROP_PAGE.fetch_add(1, Ordering::Relaxed);
     let handle = 0x5053_0004u32.wrapping_add(n.wrapping_mul(4));
     prop_pages().push(PropPage {
         handle,
         _unicode: unicode,
-        _flags: dw_flags,
+        flags: dw_flags,
+        pfn_callback,
     });
+    let fn_name = if unicode {
+        "CreatePropertySheetPageW"
+    } else {
+        "CreatePropertySheetPageA"
+    };
+    if dw_flags & PSP_USECALLBACK != 0 && pfn_callback != 0 {
+        crate::faked::hit_dyn(
+            "faked",
+            "comctl32",
+            &format!(
+                "{fn_name}: PSPCB_ADDREF callback not invoked and page fields stored partially"
+            ),
+        );
+    } else {
+        crate::faked::hit_dyn(
+            "faked",
+            "comctl32",
+            &format!(
+                "{fn_name}: partial PROPSHEETPAGE storage (handle tracked without dialog template copy)"
+            ),
+        );
+    }
     handle
+}
+
+fn destroy_page_handle(h_page: u32, caller: &str) -> bool {
+    if h_page == 0 {
+        return false;
+    }
+    let removed = {
+        let mut guard = prop_pages();
+        if let Some(pos) = guard.iter().position(|p| p.handle == h_page) {
+            Some(guard.remove(pos))
+        } else {
+            None
+        }
+    };
+    let Some(page) = removed else {
+        return false;
+    };
+    if page.flags & PSP_USECALLBACK != 0 && page.pfn_callback != 0 {
+        crate::faked::hit_dyn(
+            "faked",
+            "comctl32",
+            &format!("{caller}: PSPCB_RELEASE callback not invoked when destroying page"),
+        );
+    }
+    true
 }
 
 /// CreatePropertySheetPageA: validates `dwSize >= PROPSHEETPAGEA_V1_SIZE` and returns a page handle.
@@ -80,13 +138,7 @@ pub fn CreatePropertySheetPageW(ctx: &mut Context, lpPropSheetPage: u32) -> u32 
 // frees handle and returns TRUE if valid)
 #[win32_derive::dllexport]
 pub fn DestroyPropertySheetPage(_ctx: &mut Context, hPSPage: u32) -> bool {
-    if hPSPage == 0 {
-        return false;
-    }
-    let mut guard = prop_pages();
-    let before = guard.len();
-    guard.retain(|p| p.handle != hPSPage);
-    guard.len() != before
+    destroy_page_handle(hPSPage, "DestroyPropertySheetPage")
 }
 
 fn property_sheet_common(ctx: &mut Context, lppsph: u32, name: &str) -> i32 {
@@ -101,27 +153,56 @@ fn property_sheet_common(ctx: &mut Context, lppsph: u32, name: &str) -> i32 {
     if dw_size < PROPSHEETHEADER_V1_SIZE {
         return -1;
     }
+    // Wine dlls/comctl32/propsheet.c: PropertySheet takes ownership of HPROPSHEETPAGE handles
+    // passed via phpage (when PSH_PROPSHEETPAGE is clear) and destroys them on exit.
+    if let Some(full) =
+        crate::guest::user_bytes(&ctx.memory, lppsph, PROPSHEETHEADER_V1_SIZE as usize)
+    {
+        let dw_flags = read_u32_le(full, 4);
+        let n_pages = usize::try_from(read_u32_le(full, 24))
+            .unwrap_or(0)
+            .min(MAX_PROPSHEET_PAGES);
+        let phpage = read_u32_le(full, 32);
+        if (dw_flags & PSH_PROPSHEETPAGE) == 0 && phpage != 0 && n_pages > 0 {
+            let mut page_handles = Vec::with_capacity(n_pages);
+            for i in 0..n_pages {
+                let Some(off) = u32::try_from(i.saturating_mul(4)).ok() else {
+                    break;
+                };
+                let Some(addr) = phpage.checked_add(off) else {
+                    break;
+                };
+                let Some(bytes) = crate::guest::user_bytes(&ctx.memory, addr, 4) else {
+                    break;
+                };
+                page_handles.push(read_u32_le(bytes, 0));
+            }
+            for h in page_handles {
+                let _ = destroy_page_handle(h, name);
+            }
+        }
+    }
     crate::faked::hit_dyn(
         "faked",
         "comctl32",
-        &format!("{name}: no property sheet dialog UI (returns 0 / cancelled)"),
+        &format!("{name}: no property sheet dialog UI (destroyed pages, returns 0 / cancelled)"),
     );
     0
 }
 
-/// PropertySheetA: validates header size; no property sheet dialog UI is shown (returns 0).
+/// PropertySheetA: validates header size, destroys caller-owned pages, and returns 0 (cancelled).
 // provenance: wine-informed dlls/comctl32/propsheet.c PropertySheetA
-// Wine: dlls/comctl32/propsheet.c PropertySheetA (-1 on invalid header; 0 when modal
-// property sheet is cancelled without changes)
+// Wine: dlls/comctl32/propsheet.c PropertySheetA (-1 on invalid header; takes ownership of
+// phpage handles and destroys them before returning 0 when cancelled)
 #[win32_derive::dllexport]
 pub fn PropertySheetA(ctx: &mut Context, lppsph: u32) -> i32 {
     property_sheet_common(ctx, lppsph, "PropertySheetA")
 }
 
-/// PropertySheetW: validates header size; no property sheet dialog UI is shown (returns 0).
+/// PropertySheetW: validates header size, destroys caller-owned pages, and returns 0 (cancelled).
 // provenance: wine-informed dlls/comctl32/propsheet.c PropertySheetW
-// Wine: dlls/comctl32/propsheet.c PropertySheetW (-1 on invalid header; 0 when modal
-// property sheet is cancelled without changes)
+// Wine: dlls/comctl32/propsheet.c PropertySheetW (-1 on invalid header; takes ownership of
+// phpage handles and destroys them before returning 0 when cancelled)
 #[win32_derive::dllexport]
 pub fn PropertySheetW(ctx: &mut Context, lppsph: u32) -> i32 {
     property_sheet_common(ctx, lppsph, "PropertySheetW")

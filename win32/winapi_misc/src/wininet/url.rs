@@ -1,5 +1,5 @@
 //! WinINet URL parsing and canonicalization (`InternetCrackUrlW`, `InternetCanonicalizeUrlW`).
-// provenance-default: wine-informed (behaviour from Wine's wininet internet.c)
+// provenance-default: wine-informed (behaviour from Wine's wininet internet.c and kernelbase path.c)
 
 use runtime::Context;
 
@@ -7,12 +7,12 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_INTERNET_UNRECOGNIZED_SCHEME: u32 = 12006;
 
-const ICU_ESCAPE: u32 = 0x8000_0000;
 const ICU_NO_ENCODE: u32 = 0x2000_0000;
 const ICU_DECODE: u32 = 0x1000_0000;
 const ICU_NO_META: u32 = 0x0800_0000;
 const ICU_ENCODE_SPACES_ONLY: u32 = 0x0400_0000;
 const ICU_ENCODE_PERCENT: u32 = 0x0000_1000;
+const ICU_ESCAPE: u32 = 0x8000_0000;
 
 const INTERNET_SCHEME_UNKNOWN: i32 = -1;
 const INTERNET_SCHEME_FTP: i32 = 1;
@@ -28,13 +28,11 @@ const INTERNET_SCHEME_VBSCRIPT: i32 = 10;
 const INTERNET_SCHEME_RES: i32 = 11;
 
 const INTERNET_DEFAULT_FTP_PORT: u16 = 21;
-const INTERNET_DEFAULT_GOPHER_PORT: u16 = 70;
 const INTERNET_DEFAULT_HTTP_PORT: u16 = 80;
 const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
-const INTERNET_DEFAULT_SOCKS_PORT: u16 = 1080;
 
 /// `sizeof(URL_COMPONENTSW)` on 32-bit x86 (15 DWORD slots = 60 bytes).
-const SIZEOF_URL_COMPONENTSW: u32 = 60;
+const SIZEOF_URL_COMPONENTSW: usize = 60;
 const MAX_URL_CHARS: usize = 65_536;
 
 fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
@@ -124,6 +122,39 @@ fn hex_digit(nibble: u8) -> u16 {
         .unwrap_or(b'0' as u16)
 }
 
+fn to_ascii_lower(u: u16) -> u16 {
+    if (b'A' as u16..=b'Z' as u16).contains(&u) {
+        u.saturating_add(32)
+    } else {
+        u
+    }
+}
+
+fn eq_ascii_ci(units: &[u16], target: &[u8]) -> bool {
+    if units.len() != target.len() {
+        return false;
+    }
+    units
+        .iter()
+        .zip(target.iter())
+        .all(|(&u, &t)| u <= 0x7f && (u as u8).to_ascii_lowercase() == t)
+}
+
+fn is_ascii_alpha(u: u16) -> bool {
+    u <= 0x7f && (u as u8).is_ascii_alphabetic()
+}
+
+fn is_slash(u: u16) -> bool {
+    u == b'/' as u16 || u == b'\\' as u16
+}
+
+fn is_drive_spec(units: &[u16]) -> bool {
+    match (units.first().copied(), units.get(1).copied()) {
+        (Some(a), Some(b)) => is_ascii_alpha(a) && (b == b':' as u16 || b == b'|' as u16),
+        _ => false,
+    }
+}
+
 fn percent_decode(units: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(units.len());
     let mut i = 0;
@@ -156,17 +187,36 @@ fn is_unsafe_url_char(ch: u16, spaces_only: bool, encode_percent: bool) -> bool 
         return encode_percent;
     }
     ch <= 0x20
-        || ch >= 0x7f
-        || matches!(
-            ch as u8,
-            b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
-        )
+        || (0x7f..=0xff).contains(&ch)
+        || (ch <= 0x7f
+            && matches!(
+                ch as u8,
+                b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'[' | b']' | b'`'
+            ))
 }
 
-fn percent_encode(units: &[u16], spaces_only: bool, encode_percent: bool) -> Vec<u16> {
+fn percent_encode(
+    units: &[u16],
+    spaces_only: bool,
+    encode_percent: bool,
+    stop_on_extra: bool,
+    stop_on_hash_only_for_file: bool,
+    bash_as_slash: bool,
+) -> Vec<u16> {
     let mut out = Vec::with_capacity(units.len());
-    for &ch in units {
-        if is_unsafe_url_char(ch, spaces_only, encode_percent) && ch <= 0xff {
+    let mut stopped = false;
+    for &raw_ch in units {
+        if stop_on_extra
+            && (raw_ch == b'?' as u16 || (raw_ch == b'#' as u16 && !stop_on_hash_only_for_file))
+        {
+            stopped = true;
+        }
+        let ch = if raw_ch == b'\\' as u16 && bash_as_slash && !stopped {
+            b'/' as u16
+        } else {
+            raw_ch
+        };
+        if !stopped && is_unsafe_url_char(ch, spaces_only, encode_percent) && ch <= 0xff {
             let b = ch as u8;
             out.push(b'%' as u16);
             out.push(hex_digit(b >> 4));
@@ -178,81 +228,28 @@ fn percent_encode(units: &[u16], spaces_only: bool, encode_percent: bool) -> Vec
     out
 }
 
-fn collapse_dot_segments(path: &[u16]) -> Vec<u16> {
-    let leading_slash = path.first().copied() == Some(b'/' as u16);
-    let trailing_slash = path.len() > 1 && path.last().copied() == Some(b'/' as u16);
-    let mut segs: Vec<&[u16]> = Vec::new();
-    let mut start = if leading_slash { 1 } else { 0 };
-    let mut i = start;
-    while i <= path.len() {
-        let at_sep = i == path.len() || path.get(i).copied() == Some(b'/' as u16);
-        if at_sep {
-            let seg = path.get(start..i).unwrap_or(&[]);
-            if seg == [b'.' as u16] {
-                // skip "."
-            } else if seg == [b'.' as u16, b'.' as u16] {
-                if segs
-                    .last()
-                    .is_some_and(|s| *s != [b'.' as u16, b'.' as u16])
-                {
-                    segs.pop();
-                } else if !leading_slash {
-                    segs.push(seg);
-                }
-            } else if !seg.is_empty() || (!leading_slash && i < path.len()) {
-                segs.push(seg);
-            }
-            start = i.saturating_add(1);
-        }
-        i = i.saturating_add(1);
-    }
-    let mut out = Vec::with_capacity(path.len());
-    if leading_slash {
-        out.push(b'/' as u16);
-    }
-    for (idx, seg) in segs.iter().enumerate() {
-        if idx > 0 {
-            out.push(b'/' as u16);
-        }
-        out.extend_from_slice(seg);
-    }
-    if trailing_slash && !segs.is_empty() && out.last().copied() != Some(b'/' as u16) {
-        out.push(b'/' as u16);
-    }
-    out
-}
-
 fn scheme_from_units(scheme: &[u16]) -> i32 {
-    let eq_ci = |target: &[u8]| -> bool {
-        if scheme.len() != target.len() {
-            return false;
-        }
-        scheme
-            .iter()
-            .zip(target.iter())
-            .all(|(&u, &t)| u <= 0x7f && (u as u8).to_ascii_lowercase() == t)
-    };
-    if eq_ci(b"ftp") {
+    if eq_ascii_ci(scheme, b"ftp") {
         INTERNET_SCHEME_FTP
-    } else if eq_ci(b"gopher") {
+    } else if eq_ascii_ci(scheme, b"gopher") {
         INTERNET_SCHEME_GOPHER
-    } else if eq_ci(b"http") {
+    } else if eq_ascii_ci(scheme, b"http") {
         INTERNET_SCHEME_HTTP
-    } else if eq_ci(b"https") {
+    } else if eq_ascii_ci(scheme, b"https") {
         INTERNET_SCHEME_HTTPS
-    } else if eq_ci(b"file") {
+    } else if eq_ascii_ci(scheme, b"file") {
         INTERNET_SCHEME_FILE
-    } else if eq_ci(b"news") {
+    } else if eq_ascii_ci(scheme, b"news") {
         INTERNET_SCHEME_NEWS
-    } else if eq_ci(b"mailto") {
+    } else if eq_ascii_ci(scheme, b"mailto") {
         INTERNET_SCHEME_MAILTO
-    } else if eq_ci(b"socks") {
+    } else if eq_ascii_ci(scheme, b"socks") {
         INTERNET_SCHEME_SOCKS
-    } else if eq_ci(b"javascript") {
+    } else if eq_ascii_ci(scheme, b"javascript") {
         INTERNET_SCHEME_JAVASCRIPT
-    } else if eq_ci(b"vbscript") {
+    } else if eq_ascii_ci(scheme, b"vbscript") {
         INTERNET_SCHEME_VBSCRIPT
-    } else if eq_ci(b"res") {
+    } else if eq_ascii_ci(scheme, b"res") {
         INTERNET_SCHEME_RES
     } else {
         INTERNET_SCHEME_UNKNOWN
@@ -281,15 +278,159 @@ fn parse_port(units: &[u16]) -> u16 {
     acc as u16
 }
 
+/// Wine `dlls/wininet/internet.c:2241-2254`: only HTTP, HTTPS, and FTP get default ports;
+/// gopher, socks, and other schemes keep `INTERNET_INVALID_PORT_NUMBER` (0).
 fn default_port(scheme: i32) -> u16 {
     match scheme {
         INTERNET_SCHEME_HTTP => INTERNET_DEFAULT_HTTP_PORT,
         INTERNET_SCHEME_HTTPS => INTERNET_DEFAULT_HTTPS_PORT,
         INTERNET_SCHEME_FTP => INTERNET_DEFAULT_FTP_PORT,
-        INTERNET_SCHEME_GOPHER => INTERNET_DEFAULT_GOPHER_PORT,
-        INTERNET_SCHEME_SOCKS => INTERNET_DEFAULT_SOCKS_PORT,
         _ => 0,
     }
+}
+
+/// Classified form of the remainder of a `file:` URL after the `file:` prefix.
+enum FileUrlForm<'a> {
+    /// Local or drive-rooted path (`C:\...` or relative), optionally percent-decoded.
+    Local { path: &'a [u16], decode: bool },
+    /// Single-backslash rooted path (`\...`), percent-decoded.
+    Rooted { path: &'a [u16] },
+    /// UNC path (`\\host\...`), with optional host/drive quirk and decode flag.
+    Unc {
+        host: &'a [u16],
+        tail: &'a [u16],
+        decode: bool,
+    },
+}
+
+fn classify_file_url(after_scheme: &[u16]) -> FileUrlForm<'_> {
+    let leading = after_scheme.iter().take_while(|&&c| is_slash(c)).count();
+    let body = after_scheme.get(leading..).unwrap_or(&[]);
+
+    match leading {
+        0 => FileUrlForm::Local {
+            path: body,
+            decode: true,
+        },
+        1 | 3 if is_drive_spec(body) => FileUrlForm::Local {
+            path: body,
+            decode: true,
+        },
+        1 | 3 => FileUrlForm::Rooted { path: body },
+        2 => {
+            if let Some(after_lh) = strip_localhost_prefix(body) {
+                FileUrlForm::Local {
+                    path: after_lh,
+                    decode: true,
+                }
+            } else if is_drive_spec(body) {
+                FileUrlForm::Local {
+                    path: body,
+                    decode: false,
+                }
+            } else {
+                let split = body.iter().position(|&c| is_slash(c)).unwrap_or(body.len());
+                let host = body.get(..split).unwrap_or(&[]);
+                let tail = body.get(split..).unwrap_or(&[]);
+                let tail = if tail.len() >= 3 && is_drive_spec(tail.get(1..).unwrap_or(&[])) {
+                    tail.get(1..).unwrap_or(&[])
+                } else {
+                    tail
+                };
+                FileUrlForm::Unc {
+                    host,
+                    tail,
+                    decode: true,
+                }
+            }
+        }
+        4 if is_drive_spec(body) => FileUrlForm::Local {
+            path: body,
+            decode: false,
+        },
+        4 => FileUrlForm::Unc {
+            host: &[],
+            tail: body,
+            decode: false,
+        },
+        _ => FileUrlForm::Unc {
+            host: &[],
+            tail: body,
+            decode: true,
+        },
+    }
+}
+
+fn strip_localhost_prefix(units: &[u16]) -> Option<&[u16]> {
+    let prefix = units.get(..9)?;
+    let sep = *units.get(9)?;
+    if eq_ascii_ci(prefix, b"localhost") && is_slash(sep) {
+        units.get(10..)
+    } else {
+        None
+    }
+}
+
+/// Convert a `file:` URL to a Windows DOS/UNC path per `PathCreateFromUrlW` rules.
+fn file_url_to_dos_path(units: &[u16]) -> Vec<u16> {
+    let Some(after_scheme) = units.get(5..) else {
+        return Vec::new();
+    };
+    let form = classify_file_url(after_scheme);
+    let mut path = Vec::with_capacity(after_scheme.len().saturating_add(2));
+    let decode = match form {
+        FileUrlForm::Local { path: p, decode } => {
+            path.extend_from_slice(p);
+            decode
+        }
+        FileUrlForm::Rooted { path: p } => {
+            path.push(b'\\' as u16);
+            path.extend_from_slice(p);
+            true
+        }
+        FileUrlForm::Unc { host, tail, decode } => {
+            path.push(b'\\' as u16);
+            path.push(b'\\' as u16);
+            path.extend_from_slice(host);
+            path.extend_from_slice(tail);
+            decode
+        }
+    };
+    for ch in &mut path {
+        if *ch == b'/' as u16 {
+            *ch = b'\\' as u16;
+        }
+    }
+    if is_drive_spec(&path)
+        && let Some(sep) = path.get_mut(1)
+    {
+        *sep = b':' as u16;
+    }
+    if decode { percent_decode(&path) } else { path }
+}
+
+/// When `InternetCrackUrlW` copies a `file:` URL's path into a caller buffer, convert to a DOS
+/// path and append `\` if it ends in `\.` or `\..`.
+fn crack_file_url_dos_path(full_url: &[u16], path_slice: &[u16]) -> Vec<u16> {
+    let mut out = if path_slice.first().copied() == Some(b'/' as u16) {
+        file_url_to_dos_path(full_url)
+    } else {
+        path_slice
+            .iter()
+            .map(|&c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+            .collect()
+    };
+    let ends_dot = matches!(
+        out.last_chunk::<2>(),
+        Some(&[a, b]) if a == b'\\' as u16 && b == b'.' as u16
+    ) || matches!(
+        out.last_chunk::<3>(),
+        Some(&[a, b, c]) if a == b'\\' as u16 && b == b'.' as u16 && c == b'.' as u16
+    );
+    if ends_dot {
+        out.push(b'\\' as u16);
+    }
+    out
 }
 
 fn write_component(
@@ -300,7 +441,7 @@ fn write_component(
     lpsz_url: u32,
     source_is_guest: bool,
     slice: &[u16],
-    guest_char_offset: usize,
+    guest_char_offset: Option<usize>,
 ) -> Result<(), u32> {
     let ptr_addr = uc_ptr.checked_add(ptr_off).ok_or(ERROR_INVALID_PARAMETER)?;
     let len_addr = uc_ptr.checked_add(len_off).ok_or(ERROR_INVALID_PARAMETER)?;
@@ -317,18 +458,20 @@ fn write_component(
     }
     if buf_ptr == 0 {
         // Caller wants pointer into the input string + length.
-        if slice.is_empty() {
+        // Wine set_url_component: writes pointer + length 0 when component is present-but-empty,
+        // or NULL + length 0 when component is absent (guest_char_offset == None).
+        let Some(char_off) = guest_char_offset else {
             if !write_user_u32(ctx, ptr_addr, 0) || !write_user_u32(ctx, len_addr, 0) {
                 crate::guest::bad_pointer("InternetCrackUrlW", ptr_addr);
                 return Err(ERROR_INVALID_PARAMETER);
             }
             return Ok(());
-        }
+        };
         if !source_is_guest {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let byte_off = u32::try_from(guest_char_offset.saturating_mul(2))
-            .map_err(|_| ERROR_INVALID_PARAMETER)?;
+        let byte_off =
+            u32::try_from(char_off.saturating_mul(2)).map_err(|_| ERROR_INVALID_PARAMETER)?;
         let out_ptr = lpsz_url
             .checked_add(byte_off)
             .ok_or(ERROR_INVALID_PARAMETER)?;
@@ -362,8 +505,10 @@ fn write_component(
 
 /// InternetCrackUrlW: parses a UTF-16 URL into its `URL_COMPONENTSW` fields.
 // provenance: wine-informed dlls/wininet/internet.c InternetCrackUrlW
-// Wine: dlls/wininet/internet.c InternetCrackUrlW (RFC 1808 cracking into scheme, host, port,
-// username, password, path, and extra info; supports both caller buffers and in-place pointers)
+// Wine: dlls/wininet/internet.c:2006-2345 InternetCrackUrlW (does not check dwStructSize on the
+// W variant per tests/url.c:630; default ports HTTP=80/HTTPS=443/FTP=21/others=0; converts
+// file: paths to DOS paths when caller supplies lpszUrlPath buffer; returns pointer+len 0 for
+// present-but-empty host/path)
 #[win32_derive::dllexport]
 pub fn InternetCrackUrlW(
     ctx: &mut Context,
@@ -376,19 +521,13 @@ pub fn InternetCrackUrlW(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let Some(hdr) = crate::guest::user_bytes(
-        &ctx.memory,
-        lpUrlComponents,
-        SIZEOF_URL_COMPONENTSW as usize,
-    ) else {
+    let Some(hdr) = crate::guest::user_bytes(&ctx.memory, lpUrlComponents, SIZEOF_URL_COMPONENTSW)
+    else {
         crate::guest::bad_pointer("InternetCrackUrlW", lpUrlComponents);
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    if read_u32_le(hdr, 0) != SIZEOF_URL_COMPONENTSW {
-        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
-        return false;
-    }
+    let path_buf_supplied = read_u32_le(hdr, 44) != 0 && read_u32_le(hdr, 48) != 0;
     let extra_requested = read_u32_le(hdr, 52) != 0 || read_u32_le(hdr, 56) != 0;
     let max_chars = if dwUrlLength == 0 {
         None
@@ -407,7 +546,10 @@ pub fn InternetCrackUrlW(
     let (units, source_is_guest) = if dwFlags & ICU_DECODE != 0 {
         (percent_decode(&raw), false)
     } else if dwFlags & ICU_ESCAPE != 0 {
-        (percent_encode(&raw, false, false), false)
+        (
+            percent_encode(&raw, false, false, true, false, false),
+            false,
+        )
     } else {
         (raw, true)
     };
@@ -433,21 +575,19 @@ pub fn InternetCrackUrlW(
 
     // Extra info starts at first '?' or '#' after scheme.
     let after_colon = colon.saturating_add(1);
-    let extra_start = units
-        .get(after_colon..)
-        .and_then(|rest| {
-            rest.iter()
-                .position(|&c| c == b'?' as u16 || c == b'#' as u16)
-                .map(|p| after_colon.saturating_add(p))
-        })
-        .unwrap_or(units.len());
+    let extra_pos = units.get(after_colon..).and_then(|rest| {
+        rest.iter()
+            .position(|&c| c == b'?' as u16 || c == b'#' as u16)
+            .map(|p| after_colon.saturating_add(p))
+    });
+    let extra_start = extra_pos.unwrap_or(units.len());
     let extra_slice = units.get(extra_start..).unwrap_or(&[]);
 
     // Parse authority if "//" follows ':'
     let mut pos = after_colon;
-    let mut user_range = (0usize, 0usize);
-    let mut pass_range = (0usize, 0usize);
-    let mut host_range = (0usize, 0usize);
+    let mut user_range: Option<(usize, usize)> = None;
+    let mut pass_range: Option<(usize, usize)> = None;
+    let mut host_range: Option<(usize, usize)> = None;
     let mut port = default_port(n_scheme);
 
     if units.get(pos) == Some(&(b'/' as u16))
@@ -466,10 +606,10 @@ pub fn InternetCrackUrlW(
             let user_info = units.get(pos..at).unwrap_or(&[]);
             if let Some(c_rel) = user_info.iter().position(|&c| c == b':' as u16) {
                 let c_abs = pos.saturating_add(c_rel);
-                user_range = (pos, c_abs);
-                pass_range = (c_abs.saturating_add(1), at);
+                user_range = Some((pos, c_abs));
+                pass_range = Some((c_abs.saturating_add(1), at));
             } else {
-                user_range = (pos, at);
+                user_range = Some((pos, at));
             }
             at.saturating_add(1)
         } else {
@@ -477,7 +617,8 @@ pub fn InternetCrackUrlW(
         };
 
         if n_scheme == INTERNET_SCHEME_RES {
-            host_range = (host_start, auth_end);
+            host_range = Some((host_start, auth_end));
+            pos = auth_end;
         } else {
             let host_port = units.get(host_start..auth_end).unwrap_or(&[]);
             let port_colon = host_port
@@ -486,10 +627,11 @@ pub fn InternetCrackUrlW(
                 .map(|r| host_start.saturating_add(r));
             let host_end = port_colon.unwrap_or(auth_end);
             if n_scheme == INTERNET_SCHEME_FILE && host_end.saturating_sub(host_start) <= 1 {
-                // Single-letter drive prefix in file://c:/... is path, not host.
+                // Single-letter drive prefix or empty host in file:///... / file://c:/... is path.
                 pos = host_start;
+                host_range = None;
             } else {
-                host_range = (host_start, host_end);
+                host_range = Some((host_start, host_end));
                 if let Some(pc) = port_colon {
                     let port_units = units.get(pc.saturating_add(1)..auth_end).unwrap_or(&[]);
                     port = parse_port(port_units);
@@ -501,10 +643,16 @@ pub fn InternetCrackUrlW(
 
     // Wine dlls/wininet/internet.c:2284-2296: only split ?query/#fragment off lpszUrlPath when
     // the caller requested ExtraInfo (lpszExtraInfo != 0 || dwExtraInfoLength != 0).
-    let path_range = if extra_requested {
-        (pos, extra_start)
+    let path_end = if extra_requested {
+        extra_start
     } else {
-        (pos, units.len())
+        units.len()
+    };
+    let raw_path_slice = units.get(pos..path_end).unwrap_or(&[]);
+    let dos_path_buf = if n_scheme == INTERNET_SCHEME_FILE && path_buf_supplied {
+        Some(crack_file_url_dos_path(&units, raw_path_slice))
+    } else {
+        None
     };
 
     // Write nScheme (offset 12) and nPort (offset 24, u16)
@@ -527,22 +675,32 @@ pub fn InternetCrackUrlW(
         return false;
     }
 
-    let components: [(u32, u32, usize, usize); 6] = [
-        (4, 8, 0, colon),                     // lpszScheme / dwSchemeLength
-        (16, 20, host_range.0, host_range.1), // lpszHostName / dwHostNameLength
-        (28, 32, user_range.0, user_range.1), // lpszUserName / dwUserNameLength
-        (36, 40, pass_range.0, pass_range.1), // lpszPassword / dwPasswordLength
-        (44, 48, path_range.0, path_range.1), // lpszUrlPath / dwUrlPathLength
+    let path_slice: &[u16] = dos_path_buf.as_deref().unwrap_or(raw_path_slice);
+    let components: [(u32, u32, &[u16], Option<usize>); 6] = [
+        (4, 8, scheme_slice, Some(0)),
         (
-            52,
-            56,
-            extra_start,
-            extra_start.saturating_add(extra_slice.len()),
-        ), // lpszExtraInfo
+            16,
+            20,
+            host_range.and_then(|(s, e)| units.get(s..e)).unwrap_or(&[]),
+            host_range.map(|(s, _)| s),
+        ),
+        (
+            28,
+            32,
+            user_range.and_then(|(s, e)| units.get(s..e)).unwrap_or(&[]),
+            user_range.map(|(s, _)| s),
+        ),
+        (
+            36,
+            40,
+            pass_range.and_then(|(s, e)| units.get(s..e)).unwrap_or(&[]),
+            pass_range.map(|(s, _)| s),
+        ),
+        (44, 48, path_slice, Some(pos)),
+        (52, 56, extra_slice, extra_pos),
     ];
 
-    for (p_off, l_off, start, end) in components {
-        let slice = units.get(start..end).unwrap_or(&[]);
+    for (p_off, l_off, slice, guest_off) in components {
         if let Err(err) = write_component(
             ctx,
             lpUrlComponents,
@@ -551,7 +709,7 @@ pub fn InternetCrackUrlW(
             lpszUrl,
             source_is_guest,
             slice,
-            start,
+            guest_off,
         ) {
             crate::kernel32::set_last_error(err);
             return false;
@@ -561,10 +719,451 @@ pub fn InternetCrackUrlW(
     true
 }
 
-/// InternetCanonicalizeUrlW: normalizes dot segments and applies percent-encoding/decoding.
+/// Canonicalization root for `file:` / DOS / UNC URLs.
+enum FileRoot<'a> {
+    /// Local drive token (`C:`, `C|`, etc.), optionally followed by a separator.
+    Drive { token: &'a [u16], has_sep: bool },
+    /// UNC server name (`\\server\`).
+    Unc(&'a [u16]),
+    /// Root without drive or UNC host (`file://\`).
+    BareRoot,
+}
+
+/// Authority component of a hierarchical URL (`//host/`).
+struct UrlAuthority<'a> {
+    prefix_seps: [u16; 2],
+    host: &'a [u16],
+    trailing_sep: u16,
+}
+
+/// Structured representation of a URL prior to path-segment normalization.
+enum ParsedUrl<'a> {
+    Opaque {
+        scheme: &'a [u16],
+        scheme_id: i32,
+        payload: &'a [u16],
+    },
+    File {
+        root: FileRoot<'a>,
+        path: &'a [u16],
+        query: &'a [u16],
+    },
+    Hierarchical {
+        scheme: Option<&'a [u16]>,
+        scheme_id: i32,
+        authority: Option<UrlAuthority<'a>>,
+        leading_sep: Option<u16>,
+        path: &'a [u16],
+        extra: &'a [u16],
+    },
+}
+
+fn keeps_backslashes(scheme_id: i32) -> bool {
+    matches!(
+        scheme_id,
+        INTERNET_SCHEME_FTP | INTERNET_SCHEME_RES | INTERNET_SCHEME_UNKNOWN
+    )
+}
+
+fn is_opaque_scheme(scheme_id: i32) -> bool {
+    matches!(
+        scheme_id,
+        INTERNET_SCHEME_MAILTO | INTERNET_SCHEME_JAVASCRIPT | INTERNET_SCHEME_VBSCRIPT
+    )
+}
+
+fn is_path_sep(scheme_id: i32, c: u16) -> bool {
+    c == b'/' as u16 || (c == b'\\' as u16 && scheme_id != INTERNET_SCHEME_UNKNOWN)
+}
+
+fn split_scheme_prefix(url: &[u16]) -> Option<(&[u16], &[u16])> {
+    let n = url.iter().take_while(|&&c| is_scheme_char(c)).count();
+    if n >= 2 && url.get(n) == Some(&(b':' as u16)) {
+        Some((url.get(..n)?, url.get(n.saturating_add(1)..)?))
+    } else {
+        None
+    }
+}
+
+fn split_at_extra(tail: &[u16], stop_on_hash: bool) -> (&[u16], &[u16]) {
+    let pos = tail
+        .iter()
+        .position(|&c| c == b'?' as u16 || (stop_on_hash && c == b'#' as u16))
+        .unwrap_or(tail.len());
+    (
+        tail.get(..pos).unwrap_or(&[]),
+        tail.get(pos..).unwrap_or(&[]),
+    )
+}
+
+fn parse_file_target(after_scheme: &[u16]) -> ParsedUrl<'_> {
+    let slashes = after_scheme.iter().take_while(|&&c| is_slash(c)).count();
+    let mut rest = after_scheme;
+    let mut host: &[u16] = &[];
+
+    if slashes >= 2 {
+        // Skip two slashes (or all leading slashes if 4+ slashes precede the target).
+        let skip = if slashes >= 4 { slashes } else { 2 };
+        rest = after_scheme.get(skip..).unwrap_or(&[]);
+        let host_end = rest
+            .iter()
+            .position(|&c| is_slash(c) || c == b'?' as u16)
+            .unwrap_or(rest.len());
+        host = rest.get(..host_end).unwrap_or(&[]);
+        rest = rest.get(host_end..).unwrap_or(&[]);
+        if rest.first().is_some_and(|&c| is_slash(c)) {
+            rest = rest.get(1..).unwrap_or(&[]);
+        }
+    } else if slashes == 1 {
+        rest = after_scheme.get(1..).unwrap_or(&[]);
+    }
+
+    if eq_ascii_ci(host, b"localhost") {
+        host = &[];
+        if rest.first().is_some_and(|&c| is_slash(c)) {
+            rest = rest.get(1..).unwrap_or(&[]);
+        }
+    }
+
+    let (root, tail) = if host.len() >= 2 && is_drive_spec(host) {
+        (
+            FileRoot::Drive {
+                token: host,
+                has_sep: true,
+            },
+            rest,
+        )
+    } else if is_drive_spec(rest) {
+        let end = rest
+            .iter()
+            .position(|&c| is_slash(c) || c == b'?' as u16)
+            .unwrap_or(rest.len());
+        let token = rest.get(..end).unwrap_or(&[]);
+        let after = rest.get(end..).unwrap_or(&[]);
+        let (has_sep, rem) = if after.first().is_some_and(|&c| is_slash(c)) {
+            (true, after.get(1..).unwrap_or(&[]))
+        } else {
+            (false, after)
+        };
+        (FileRoot::Drive { token, has_sep }, rem)
+    } else if !host.is_empty() {
+        (FileRoot::Unc(host), rest)
+    } else {
+        (FileRoot::BareRoot, rest)
+    };
+
+    let (path, query) = split_at_extra(tail, false);
+    ParsedUrl::File { root, path, query }
+}
+
+fn parse_url_for_canonicalize(url: &[u16]) -> ParsedUrl<'_> {
+    if is_drive_spec(url) {
+        return parse_file_target(url);
+    }
+    if url.get(..2) == Some(&[b'\\' as u16, b'\\' as u16]) {
+        return parse_file_target(url);
+    }
+
+    let (scheme, scheme_id, rest) = match split_scheme_prefix(url) {
+        Some((s, tail)) => (Some(s), scheme_from_units(s), tail),
+        None => (None, INTERNET_SCHEME_UNKNOWN, url),
+    };
+
+    if is_opaque_scheme(scheme_id) {
+        return ParsedUrl::Opaque {
+            scheme: scheme.unwrap_or(&[]),
+            scheme_id,
+            payload: rest,
+        };
+    }
+
+    if scheme_id == INTERNET_SCHEME_FILE {
+        return parse_file_target(rest);
+    }
+
+    let preserve_bs = keeps_backslashes(scheme_id);
+    let has_two_seps = rest.first().is_some_and(|&c| is_path_sep(scheme_id, c))
+        && rest.get(1).is_some_and(|&c| is_path_sep(scheme_id, c));
+
+    if has_two_seps {
+        let s0 = rest.first().copied().unwrap_or(b'/' as u16);
+        let s1 = rest.get(1).copied().unwrap_or(b'/' as u16);
+        let prefix_seps = if preserve_bs {
+            [s0, s1]
+        } else {
+            [b'/' as u16, b'/' as u16]
+        };
+        let after = rest.get(2..).unwrap_or(&[]);
+        let host_end = after
+            .iter()
+            .position(|&c| {
+                c == b'/' as u16
+                    || c == b'?' as u16
+                    || c == b'#' as u16
+                    || (c == b'\\' as u16 && !preserve_bs)
+            })
+            .unwrap_or(after.len());
+        let host = after.get(..host_end).unwrap_or(&[]);
+        let after_host = after.get(host_end..).unwrap_or(&[]);
+        let (trailing_sep, tail) = match after_host.first().copied() {
+            Some(c) if is_slash(c) => (
+                if preserve_bs { c } else { b'/' as u16 },
+                after_host.get(1..).unwrap_or(&[]),
+            ),
+            _ => (b'/' as u16, after_host),
+        };
+        let (path, extra) = split_at_extra(tail, true);
+        return ParsedUrl::Hierarchical {
+            scheme,
+            scheme_id,
+            authority: Some(UrlAuthority {
+                prefix_seps,
+                host,
+                trailing_sep,
+            }),
+            leading_sep: None,
+            path,
+            extra,
+        };
+    }
+
+    let (leading_sep, tail) = if let Some(&c) = rest.first()
+        && is_path_sep(scheme_id, c)
+    {
+        if scheme_id == INTERNET_SCHEME_UNKNOWN {
+            let mut rem = rest.get(1..).unwrap_or(&[]);
+            if rem.first() == Some(&(b'\\' as u16)) {
+                rem = rem.get(1..).unwrap_or(&[]);
+            }
+            (Some(c), rem)
+        } else {
+            (None, rest)
+        }
+    } else {
+        (None, rest)
+    };
+
+    let (path, extra) = split_at_extra(tail, true);
+    ParsedUrl::Hierarchical {
+        scheme,
+        scheme_id,
+        authority: None,
+        leading_sep,
+        path,
+        extra,
+    }
+}
+
+struct Segment<'a> {
+    text: &'a [u16],
+    sep: Option<u16>,
+    locked: bool,
+}
+
+fn path_starts_with_dot_segment(path: &[u16], scheme_id: i32) -> bool {
+    let first_end = path
+        .iter()
+        .position(|&c| is_path_sep(scheme_id, c))
+        .unwrap_or(path.len());
+    let first = path.get(..first_end).unwrap_or(&[]);
+    first == [b'.' as u16] || first == [b'.' as u16, b'.' as u16]
+}
+
+fn normalize_path_segments(
+    path: &[u16],
+    scheme_id: i32,
+    default_sep: u16,
+    allow_parent_underflow: bool,
+    keep_dots: bool,
+    relative_unknown: bool,
+) -> Vec<u16> {
+    let preserve_bs = keeps_backslashes(scheme_id);
+    let norm_sep = |raw: u16| -> u16 { if preserve_bs { raw } else { default_sep } };
+
+    if relative_unknown {
+        let mut out = Vec::with_capacity(path.len());
+        if !keep_dots && path == [b'.' as u16] {
+            return out;
+        }
+        for &c in path {
+            if is_path_sep(scheme_id, c) {
+                out.push(norm_sep(c));
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+
+    let mut stack: Vec<Segment<'_>> = Vec::new();
+    let mut pos = 0usize;
+    while pos < path.len() {
+        let rem = path.get(pos..).unwrap_or(&[]);
+        let seg_len = rem
+            .iter()
+            .position(|&c| is_path_sep(scheme_id, c))
+            .unwrap_or(rem.len());
+        let text = rem.get(..seg_len).unwrap_or(&[]);
+        let raw_sep = rem.get(seg_len).copied();
+        pos = pos.saturating_add(seg_len);
+        if raw_sep.is_some() {
+            pos = pos.saturating_add(1);
+        }
+
+        let is_single_dot = text == [b'.' as u16];
+        let is_double_dot = text == [b'.' as u16, b'.' as u16];
+
+        if !keep_dots && is_single_dot {
+            continue;
+        }
+        if !keep_dots && is_double_dot {
+            if stack.last().is_some_and(|top| !top.locked) {
+                stack.pop();
+            } else if allow_parent_underflow {
+                stack.push(Segment {
+                    text,
+                    sep: Some(raw_sep.map_or(default_sep, norm_sep)),
+                    locked: true,
+                });
+            }
+            continue;
+        }
+
+        let mut sep = raw_sep.map(norm_sep);
+        if sep.is_none() && (is_single_dot || is_double_dot) && allow_parent_underflow {
+            sep = Some(default_sep);
+        }
+        stack.push(Segment {
+            text,
+            sep,
+            locked: false,
+        });
+    }
+
+    let mut out = Vec::with_capacity(path.len().saturating_add(2));
+    for seg in stack {
+        out.extend_from_slice(seg.text);
+        if let Some(s) = seg.sep {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Clean-room WinINet URL structural canonicalizer (scheme lowercasing, `file:` / DOS / UNC
+/// normalization, separator normalization, and dot-segment collapse).
+fn canonicalize_url_structure(url: &[u16], keep_dots: bool) -> (Vec<u16>, i32) {
+    match parse_url_for_canonicalize(url) {
+        ParsedUrl::Opaque {
+            scheme,
+            scheme_id,
+            payload,
+        } => {
+            let mut out =
+                Vec::with_capacity(scheme.len().saturating_add(1).saturating_add(payload.len()));
+            for &c in scheme {
+                out.push(to_ascii_lower(c));
+            }
+            out.push(b':' as u16);
+            out.extend_from_slice(payload);
+            (out, scheme_id)
+        }
+        ParsedUrl::File { root, path, query } => {
+            let mut out = Vec::with_capacity(url.len().saturating_add(16));
+            for &b in b"file://" {
+                out.push(u16::from(b));
+            }
+            match root {
+                FileRoot::Drive { token, has_sep } => {
+                    out.extend_from_slice(token);
+                    if has_sep {
+                        out.push(b'\\' as u16);
+                    }
+                }
+                FileRoot::Unc(host) => {
+                    out.push(b'\\' as u16);
+                    out.push(b'\\' as u16);
+                    out.extend_from_slice(host);
+                    out.push(b'\\' as u16);
+                }
+                FileRoot::BareRoot => {
+                    out.push(b'\\' as u16);
+                }
+            }
+            let norm = normalize_path_segments(
+                path,
+                INTERNET_SCHEME_FILE,
+                b'\\' as u16,
+                true,
+                keep_dots,
+                false,
+            );
+            out.extend_from_slice(&norm);
+            out.extend_from_slice(query);
+            (out, INTERNET_SCHEME_FILE)
+        }
+        ParsedUrl::Hierarchical {
+            scheme,
+            scheme_id,
+            authority,
+            leading_sep,
+            path,
+            extra,
+        } => {
+            let mut out = Vec::with_capacity(url.len().saturating_add(16));
+            if let Some(s) = scheme {
+                for &c in s {
+                    out.push(to_ascii_lower(c));
+                }
+                out.push(b':' as u16);
+            }
+            let has_authority = authority.is_some();
+            if let Some(auth) = authority {
+                out.extend_from_slice(&auth.prefix_seps);
+                for &c in auth.host {
+                    out.push(if scheme_id == INTERNET_SCHEME_UNKNOWN {
+                        c
+                    } else {
+                        to_ascii_lower(c)
+                    });
+                }
+                out.push(auth.trailing_sep);
+            } else if let Some(sep) = leading_sep {
+                out.push(sep);
+            }
+
+            let allow_parent_underflow = scheme_id == INTERNET_SCHEME_UNKNOWN;
+            let relative_unknown =
+                scheme_id == INTERNET_SCHEME_UNKNOWN && !has_authority && leading_sep.is_none();
+            let preserve_leading_dots = has_authority
+                && !allow_parent_underflow
+                && path_starts_with_dot_segment(path, scheme_id);
+            let effective_keep_dots = keep_dots || preserve_leading_dots;
+
+            let norm = normalize_path_segments(
+                path,
+                scheme_id,
+                b'/' as u16,
+                allow_parent_underflow,
+                effective_keep_dots,
+                relative_unknown,
+            );
+            out.extend_from_slice(&norm);
+            if out.is_empty() && !path.is_empty() {
+                out.push(b'/' as u16);
+            }
+            out.extend_from_slice(extra);
+            (out, scheme_id)
+        }
+    }
+}
+
+/// InternetCanonicalizeUrlW: canonicalizes a URL via Wine `UrlCanonicalizeW`
+/// (`URL_WININET_COMPATIBILITY`) and `UrlEscapeW` semantics.
 // provenance: wine-informed dlls/wininet/internet.c InternetCanonicalizeUrlW
-// Wine: dlls/wininet/internet.c InternetCanonicalizeUrlW (converts ICU_* flags, writes required
-// size + ERROR_INSUFFICIENT_BUFFER when too small, writes length excluding NUL on success)
+// Wine: dlls/wininet/internet.c:2362-2425 InternetCanonicalizeUrlW + dlls/kernelbase/path.c
+// UrlCanonicalizeW (maps ICU_* flags, trims C0 controls, converts \ -> / and file: URLs,
+// preserves trailing slash after ./.., stops escaping at #/? for HTTP/HTTPS)
 #[win32_derive::dllexport]
 pub fn InternetCanonicalizeUrlW(
     ctx: &mut Context,
@@ -592,73 +1191,54 @@ pub fn InternetCanonicalizeUrlW(
         return false;
     };
 
-    // Strip embedded CR/LF/TAB and trim leading/trailing ASCII whitespace.
-    let mut cleaned: Vec<u16> = raw
-        .into_iter()
+    // Trim leading/trailing C0 control characters and space, and strip embedded \t, \n, \r.
+    let start = raw.iter().position(|&c| c > 0x20).unwrap_or(raw.len());
+    let end = raw
+        .iter()
+        .rposition(|&c| c > 0x20)
+        .map_or(start, |p| p.saturating_add(1));
+    let cleaned: Vec<u16> = raw
+        .get(start..end)
+        .unwrap_or(&[])
+        .iter()
+        .copied()
         .filter(|&c| c != b'\r' as u16 && c != b'\n' as u16 && c != b'\t' as u16)
         .collect();
-    while cleaned.first().copied() == Some(b' ' as u16) {
-        cleaned.remove(0);
-    }
-    while cleaned.last().copied() == Some(b' ' as u16) {
-        cleaned.pop();
-    }
 
-    // Collapse '.' / '..' in path unless ICU_NO_META is set.
-    let meta_done = if dwFlags & ICU_NO_META == 0 {
-        // Find scheme://authority boundary so we only collapse the path component.
-        let mut path_start = 0usize;
-        if let Some(colon) = cleaned.iter().position(|&c| c == b':' as u16) {
-            let after = colon.saturating_add(1);
-            if cleaned.get(after) == Some(&(b'/' as u16))
-                && cleaned.get(after.saturating_add(1)) == Some(&(b'/' as u16))
-            {
-                let auth_from = after.saturating_add(2);
-                path_start = cleaned
-                    .get(auth_from..)
-                    .and_then(|s| {
-                        s.iter()
-                            .position(|&c| c == b'/' as u16 || c == b'?' as u16 || c == b'#' as u16)
-                    })
-                    .map(|p| auth_from.saturating_add(p))
-                    .unwrap_or(cleaned.len());
-            } else {
-                path_start = after;
-            }
-        }
-        let extra_start = cleaned
-            .get(path_start..)
-            .and_then(|s| s.iter().position(|&c| c == b'?' as u16 || c == b'#' as u16))
-            .map(|p| path_start.saturating_add(p))
-            .unwrap_or(cleaned.len());
-        let prefix = cleaned.get(0..path_start).unwrap_or(&[]);
-        let path = cleaned.get(path_start..extra_start).unwrap_or(&[]);
-        let suffix = cleaned.get(extra_start..).unwrap_or(&[]);
-        let mut rebuilt = Vec::with_capacity(cleaned.len());
-        rebuilt.extend_from_slice(prefix);
-        if !path.is_empty() {
-            rebuilt.extend_from_slice(&collapse_dot_segments(path));
-        }
-        rebuilt.extend_from_slice(suffix);
-        rebuilt
+    let (rewritten, scheme) = if cleaned.is_empty() {
+        (Vec::new(), INTERNET_SCHEME_UNKNOWN)
     } else {
-        cleaned
+        canonicalize_url_structure(&cleaned, dwFlags & ICU_NO_META != 0)
     };
 
     let decoded = if dwFlags & ICU_DECODE != 0 {
-        percent_decode(&meta_done)
+        percent_decode(&rewritten)
     } else {
-        meta_done
+        rewritten
     };
 
-    let result = if dwFlags & ICU_NO_ENCODE != 0 {
-        decoded
-    } else {
+    let escape_unsafe = dwFlags & ICU_NO_ENCODE == 0;
+    let spaces_only = dwFlags & ICU_ENCODE_SPACES_ONLY != 0;
+    let encode_percent = dwFlags & ICU_ENCODE_PERCENT != 0;
+    let do_escape = escape_unsafe || spaces_only || encode_percent;
+
+    let result = if do_escape {
+        let stop_on_extra = !spaces_only;
+        let stop_on_hash_only_for_file = scheme == INTERNET_SCHEME_FILE;
+        let bash_as_slash = matches!(
+            scheme,
+            INTERNET_SCHEME_HTTP | INTERNET_SCHEME_HTTPS | INTERNET_SCHEME_FILE
+        );
         percent_encode(
             &decoded,
-            dwFlags & ICU_ENCODE_SPACES_ONLY != 0,
-            dwFlags & ICU_ENCODE_PERCENT != 0,
+            spaces_only,
+            encode_percent,
+            stop_on_extra,
+            stop_on_hash_only_for_file,
+            bash_as_slash,
         )
+    } else {
+        decoded
     };
 
     let Ok(need) = u32::try_from(result.len().saturating_add(1)) else {

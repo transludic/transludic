@@ -6,11 +6,23 @@ use runtime::Context;
 const CDERR_STRUCTSIZE: u32 = 1;
 /// CDERR_INITIALIZATION.
 const CDERR_INITIALIZATION: u32 = 2;
+/// CDERR_NOHINSTANCE.
+const CDERR_NOHINSTANCE: u32 = 4;
+/// CDERR_NOHOOK.
+const CDERR_NOHOOK: u32 = 0x000B;
+/// CDERR_DIALOGFAILURE.
+const CDERR_DIALOGFAILURE: u32 = 0xFFFF;
+/// FRERR_BUFFERLENGTHZERO.
+const FRERR_BUFFERLENGTHZERO: u32 = 0x4001;
 /// PDERR_RETDEFFAILURE / PDERR_NODEFAULTPRN.
 const PDERR_RETDEFFAILURE: u32 = 0x1003;
 const PDERR_NODEFAULTPRN: u32 = 0x1008;
 const PD_RETURNDEFAULT: u32 = 0x400;
 const PD_NOPAGENUMS: u32 = 0x8;
+const FR_ENABLEHOOK: u32 = 0x0000_0100;
+const FR_ENABLETEMPLATEHANDLE: u32 = 0x0000_2000;
+const PSD_RETURNDEFAULT: u32 = 0x0000_0400;
+const PSD_ENABLEPAGEPAINTHOOK: u32 = 0x0004_0000;
 /// OPENFILENAME_SIZE_VERSION_400A/W and sizeof(OPENFILENAMEA/W): the sizes the dialogs take.
 const OFN_SIZE_400: u32 = 76;
 const OFN_SIZE: u32 = 88;
@@ -142,6 +154,20 @@ fn read_w_str(ctx: &Context, ptr: u32) -> Option<Vec<u16>> {
     }
 }
 
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    bytes
+        .get(off..off.saturating_add(4))
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
+    bytes
+        .get(off..off.saturating_add(2))
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map_or(0, u16::from_le_bytes)
+}
+
 /// Shared struct-size validation + cancelled dialog return for modal common dialogs.
 fn modal_dialog_cancel(ctx: &mut Context, ptr: u32, expected_size: u32, what: &str) -> bool {
     if ptr == 0 {
@@ -161,23 +187,97 @@ fn modal_dialog_cancel(ctx: &mut Context, ptr: u32, expected_size: u32, what: &s
     false
 }
 
-/// Shared struct-size validation + NULL HWND return for modeless find/replace dialogs.
-fn modeless_dialog_none(ctx: &mut Context, ptr: u32, expected_size: u32, what: &str) -> u32 {
-    if ptr == 0 {
+/// Shared parameter validation for `FindTextA/W` and `ReplaceTextA/W` matching Wine
+/// `dlls/comdlg32/finddlg.c:302-355` (`COMDLG32_FR_CheckPartial`).
+fn find_replace_dialog(ctx: &mut Context, lpfr: u32, is_replace: bool, what: &str) -> u32 {
+    if lpfr == 0 {
         set_extended_error(ctx, CDERR_INITIALIZATION);
         return 0;
     }
-    if read_u32(ctx, ptr).unwrap_or(0) != expected_size {
+    let Some(bytes) = crate::guest::user_bytes(&ctx.memory, lpfr, SIZEOF_FINDREPLACE as usize)
+    else {
+        set_extended_error(ctx, CDERR_INITIALIZATION);
+        return 0;
+    };
+    let size = read_u32_le(bytes, 0);
+    let hwnd_owner = read_u32_le(bytes, 4);
+    let h_instance = read_u32_le(bytes, 8);
+    let flags = read_u32_le(bytes, 12);
+    let find_what = read_u32_le(bytes, 16);
+    let replace_with = read_u32_le(bytes, 20);
+    let find_what_len = read_u16_le(bytes, 24);
+    let lpfn_hook = read_u32_le(bytes, 32);
+
+    if size != SIZEOF_FINDREPLACE {
         set_extended_error(ctx, CDERR_STRUCTSIZE);
+        return 0;
+    }
+    if hwnd_owner == 0 || !crate::user32::IsWindow(ctx, crate::user32::HWND::from_raw(hwnd_owner)) {
+        set_extended_error(ctx, CDERR_DIALOGFAILURE);
+        return 0;
+    }
+    if find_what_len < 1 || find_what == 0 || (is_replace && replace_with == 0) {
+        set_extended_error(ctx, FRERR_BUFFERLENGTHZERO);
+        return 0;
+    }
+    if (flags & FR_ENABLEHOOK) != 0 && lpfn_hook == 0 {
+        set_extended_error(ctx, CDERR_NOHOOK);
+        return 0;
+    }
+    if (flags & FR_ENABLETEMPLATEHANDLE) != 0 && h_instance == 0 {
+        set_extended_error(ctx, CDERR_NOHINSTANCE);
         return 0;
     }
     crate::faked::hit_dyn(
         "faked",
         "comdlg32",
-        &format!("{what}: no dialog is shown; NULL HWND returned"),
+        &format!("{what}: no modeless find/replace dialog is shown; NULL HWND returned"),
     );
     set_extended_error(ctx, 0);
     0
+}
+
+/// Shared validation for `PageSetupDlgA/W` matching Wine `dlls/comdlg32/printdlg.c:3853-3905`.
+fn page_setup_dlg_common(ctx: &mut Context, lppsd: u32, what: &str) -> bool {
+    if lppsd == 0 {
+        set_extended_error(ctx, CDERR_INITIALIZATION);
+        return false;
+    }
+    let Some(bytes) = crate::guest::user_bytes(&ctx.memory, lppsd, SIZEOF_PAGESETUPDLG as usize)
+    else {
+        set_extended_error(ctx, CDERR_INITIALIZATION);
+        return false;
+    };
+    let size = read_u32_le(bytes, 0);
+    let dev_mode = read_u32_le(bytes, 8);
+    let dev_names = read_u32_le(bytes, 12);
+    let flags = read_u32_le(bytes, 16);
+    let page_paint_hook = read_u32_le(bytes, 72);
+
+    if size != SIZEOF_PAGESETUPDLG {
+        set_extended_error(ctx, CDERR_STRUCTSIZE);
+        return false;
+    }
+    if (flags & PSD_ENABLEPAGEPAINTHOOK) != 0 && page_paint_hook == 0 {
+        set_extended_error(ctx, CDERR_NOHOOK);
+        return false;
+    }
+    if dev_mode == 0 || dev_names == 0 || (flags & PSD_RETURNDEFAULT) != 0 {
+        crate::faked::hit_dyn(
+            "faked",
+            "comdlg32",
+            &format!("{what}: no default printer installed (PDERR_NODEFAULTPRN)"),
+        );
+        set_extended_error(ctx, PDERR_NODEFAULTPRN);
+        return false;
+    }
+    crate::faked::hit_dyn(
+        "faked",
+        "comdlg32",
+        &format!("{what}: no page setup dialog is shown; FALSE as if the user cancelled"),
+    );
+    set_extended_error(ctx, 0);
+    false
 }
 
 /// ChooseColorA: no dialog is shown: FALSE as if the user cancelled (CommDlgExtendedError 0),
@@ -194,76 +294,88 @@ pub fn ChooseColorA(ctx: &mut Context, _lpcc: u32) -> bool {
     false
 }
 
-/// ChooseColorW: wide color picker dialog; validates struct size, else FALSE as if cancelled.
+/// ChooseColorW: wide color picker dialog; validates struct size per Microsoft Docs
+/// `CommDlgExtendedError` (`CDERR_STRUCTSIZE`/`CDERR_INITIALIZATION`), else FALSE as if cancelled.
 // provenance: wine-informed dlls/comdlg32/colordlg.c ChooseColorW
-// Wine: dlls/comdlg32/colordlg.c ChooseColorW (shows the dialog; FALSE when cancelled)
+// Wine: dlls/comdlg32/colordlg.c ChooseColorW (shows the dialog; FALSE when cancelled;
+// lStructSize validation per Microsoft Docs CommDlgExtendedError)
 #[win32_derive::dllexport]
 pub fn ChooseColorW(ctx: &mut Context, lpcc: u32) -> bool {
     modal_dialog_cancel(ctx, lpcc, SIZEOF_CHOOSECOLOR, "ChooseColorW")
 }
 
-/// ChooseFontA: validates `CHOOSEFONTA.lStructSize`, else FALSE as if cancelled.
+/// ChooseFontA: validates `CHOOSEFONTA.lStructSize` per Microsoft Docs `CommDlgExtendedError`,
+/// else FALSE as if cancelled.
 // provenance: wine-informed dlls/comdlg32/fontdlg.c ChooseFontA
-// Wine: dlls/comdlg32/fontdlg.c ChooseFontA (lStructSize != sizeof(CHOOSEFONTA) -> CDERR_STRUCTSIZE)
+// Wine: dlls/comdlg32/fontdlg.c ChooseFontA (shows the dialog; FALSE when cancelled;
+// lStructSize validation per Microsoft Docs CommDlgExtendedError)
 #[win32_derive::dllexport]
 pub fn ChooseFontA(ctx: &mut Context, lpcf: u32) -> bool {
     modal_dialog_cancel(ctx, lpcf, SIZEOF_CHOOSEFONT, "ChooseFontA")
 }
 
-/// ChooseFontW: validates `CHOOSEFONTW.lStructSize`, else FALSE as if cancelled.
+/// ChooseFontW: validates `CHOOSEFONTW.lStructSize` per Microsoft Docs `CommDlgExtendedError`,
+/// else FALSE as if cancelled.
 // provenance: wine-informed dlls/comdlg32/fontdlg.c ChooseFontW
-// Wine: dlls/comdlg32/fontdlg.c ChooseFontW (lStructSize != sizeof(CHOOSEFONTW) -> CDERR_STRUCTSIZE)
+// Wine: dlls/comdlg32/fontdlg.c ChooseFontW (shows the dialog; FALSE when cancelled;
+// lStructSize validation per Microsoft Docs CommDlgExtendedError)
 #[win32_derive::dllexport]
 pub fn ChooseFontW(ctx: &mut Context, lpcf: u32) -> bool {
     modal_dialog_cancel(ctx, lpcf, SIZEOF_CHOOSEFONT, "ChooseFontW")
 }
 
-/// FindTextA: validates `FINDREPLACEA.lStructSize`, else returns NULL HWND.
+/// FindTextA: validates `FINDREPLACEA` per Wine `COMDLG32_FR_CheckPartial`, else returns NULL.
 // provenance: wine-informed dlls/comdlg32/finddlg.c FindTextA
-// Wine: dlls/comdlg32/finddlg.c FindTextA (lStructSize != sizeof(FINDREPLACEA) -> CDERR_STRUCTSIZE)
+// Wine: dlls/comdlg32/finddlg.c:302-355 COMDLG32_FR_CheckPartial (NULL -> CDERR_INITIALIZATION;
+// bad lStructSize -> CDERR_STRUCTSIZE; invalid hwndOwner -> CDERR_DIALOGFAILURE; empty/NULL
+// find buffer -> FRERR_BUFFERLENGTHZERO; missing hook/hInstance -> CDERR_NOHOOK/CDERR_NOHINSTANCE)
 #[win32_derive::dllexport]
 pub fn FindTextA(ctx: &mut Context, lpfr: u32) -> u32 {
-    modeless_dialog_none(ctx, lpfr, SIZEOF_FINDREPLACE, "FindTextA")
+    find_replace_dialog(ctx, lpfr, false, "FindTextA")
 }
 
-/// FindTextW: validates `FINDREPLACEW.lStructSize`, else returns NULL HWND.
+/// FindTextW: validates `FINDREPLACEW` per Wine `COMDLG32_FR_CheckPartial`, else returns NULL.
 // provenance: wine-informed dlls/comdlg32/finddlg.c FindTextW
-// Wine: dlls/comdlg32/finddlg.c FindTextW (lStructSize != sizeof(FINDREPLACEW) -> CDERR_STRUCTSIZE)
+// Wine: dlls/comdlg32/finddlg.c:302-355 COMDLG32_FR_CheckPartial
 #[win32_derive::dllexport]
 pub fn FindTextW(ctx: &mut Context, lpfr: u32) -> u32 {
-    modeless_dialog_none(ctx, lpfr, SIZEOF_FINDREPLACE, "FindTextW")
+    find_replace_dialog(ctx, lpfr, false, "FindTextW")
 }
 
-/// ReplaceTextA: validates `FINDREPLACEA.lStructSize`, else returns NULL HWND.
+/// ReplaceTextA: validates `FINDREPLACEA` per Wine `COMDLG32_FR_CheckPartial`, else returns NULL.
 // provenance: wine-informed dlls/comdlg32/finddlg.c ReplaceTextA
-// Wine: dlls/comdlg32/finddlg.c ReplaceTextA (lStructSize != sizeof(FINDREPLACEA) -> CDERR_STRUCTSIZE)
+// Wine: dlls/comdlg32/finddlg.c:302-355 COMDLG32_FR_CheckPartial (also requires lpstrReplaceWith)
 #[win32_derive::dllexport]
 pub fn ReplaceTextA(ctx: &mut Context, lpfr: u32) -> u32 {
-    modeless_dialog_none(ctx, lpfr, SIZEOF_FINDREPLACE, "ReplaceTextA")
+    find_replace_dialog(ctx, lpfr, true, "ReplaceTextA")
 }
 
-/// ReplaceTextW: validates `FINDREPLACEW.lStructSize`, else returns NULL HWND.
+/// ReplaceTextW: validates `FINDREPLACEW` per Wine `COMDLG32_FR_CheckPartial`, else returns NULL.
 // provenance: wine-informed dlls/comdlg32/finddlg.c ReplaceTextW
-// Wine: dlls/comdlg32/finddlg.c ReplaceTextW (lStructSize != sizeof(FINDREPLACEW) -> CDERR_STRUCTSIZE)
+// Wine: dlls/comdlg32/finddlg.c:302-355 COMDLG32_FR_CheckPartial (also requires lpstrReplaceWith)
 #[win32_derive::dllexport]
 pub fn ReplaceTextW(ctx: &mut Context, lpfr: u32) -> u32 {
-    modeless_dialog_none(ctx, lpfr, SIZEOF_FINDREPLACE, "ReplaceTextW")
+    find_replace_dialog(ctx, lpfr, true, "ReplaceTextW")
 }
 
-/// PageSetupDlgA: validates `PAGESETUPDLGA.lStructSize`, else FALSE as if cancelled.
+/// PageSetupDlgA: validates `PAGESETUPDLGA` and fails with `PDERR_NODEFAULTPRN` when no default
+/// printer is configured.
 // provenance: wine-informed dlls/comdlg32/printdlg.c PageSetupDlgA
-// Wine: dlls/comdlg32/printdlg.c PageSetupDlgA (lStructSize != sizeof(PAGESETUPDLGA) -> CDERR_STRUCTSIZE)
+// Wine: dlls/comdlg32/printdlg.c:3853-3905 pagesetup_common (NULL -> CDERR_INITIALIZATION;
+// bad lStructSize -> CDERR_STRUCTSIZE; missing page paint hook -> CDERR_NOHOOK; no default
+// printer -> PDERR_NODEFAULTPRN)
 #[win32_derive::dllexport]
 pub fn PageSetupDlgA(ctx: &mut Context, lppsd: u32) -> bool {
-    modal_dialog_cancel(ctx, lppsd, SIZEOF_PAGESETUPDLG, "PageSetupDlgA")
+    page_setup_dlg_common(ctx, lppsd, "PageSetupDlgA")
 }
 
-/// PageSetupDlgW: validates `PAGESETUPDLGW.lStructSize`, else FALSE as if cancelled.
+/// PageSetupDlgW: validates `PAGESETUPDLGW` and fails with `PDERR_NODEFAULTPRN` when no default
+/// printer is configured.
 // provenance: wine-informed dlls/comdlg32/printdlg.c PageSetupDlgW
-// Wine: dlls/comdlg32/printdlg.c PageSetupDlgW (lStructSize != sizeof(PAGESETUPDLGW) -> CDERR_STRUCTSIZE)
+// Wine: dlls/comdlg32/printdlg.c:3853-3905 pagesetup_common
 #[win32_derive::dllexport]
 pub fn PageSetupDlgW(ctx: &mut Context, lppsd: u32) -> bool {
-    modal_dialog_cancel(ctx, lppsd, SIZEOF_PAGESETUPDLG, "PageSetupDlgW")
+    page_setup_dlg_common(ctx, lppsd, "PageSetupDlgW")
 }
 
 /// Extract the file title from a UTF-16 path according to `GetFileTitleW` rules.
@@ -551,13 +663,11 @@ mod tests {
         assert!(!GetSaveFileNameW(&mut ctx, buf));
         assert_eq!(CommDlgExtendedError(&mut ctx), 0);
 
-        // ChooseColorW, ChooseFontA/W, PageSetupDlgA/W
-        let cases: [(u32, fn(&mut Context, u32) -> bool); 5] = [
+        // ChooseColorW, ChooseFontA/W
+        let cases: [(u32, fn(&mut Context, u32) -> bool); 3] = [
             (SIZEOF_CHOOSECOLOR, ChooseColorW),
             (SIZEOF_CHOOSEFONT, ChooseFontA),
             (SIZEOF_CHOOSEFONT, ChooseFontW),
-            (SIZEOF_PAGESETUPDLG, PageSetupDlgA),
-            (SIZEOF_PAGESETUPDLG, PageSetupDlgW),
         ];
         for (size, call) in cases {
             assert!(!call(&mut ctx, 0));
@@ -570,14 +680,78 @@ mod tests {
             assert_eq!(CommDlgExtendedError(&mut ctx), 0);
         }
 
-        // FindTextA/W, ReplaceTextA/W
-        for call in [FindTextA, FindTextW, ReplaceTextA, ReplaceTextW] {
+        // N19: PageSetupDlgA/W (Wine printdlg.c:3853-3905): no default printer -> PDERR_NODEFAULTPRN
+        // (including PSD_RETURNDEFAULT), missing paint hook -> CDERR_NOHOOK.
+        for call in [PageSetupDlgA, PageSetupDlgW] {
+            assert!(!call(&mut ctx, 0));
+            assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_INITIALIZATION);
+            crate::guest::write_bytes(&mut ctx.memory, buf, &[0u8; 84]);
+            ctx.memory.write::<u32>(buf, SIZEOF_PAGESETUPDLG - 4);
+            assert!(!call(&mut ctx, buf));
+            assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_STRUCTSIZE);
+            ctx.memory.write::<u32>(buf, SIZEOF_PAGESETUPDLG);
+            ctx.memory.write::<u32>(buf + 16, PSD_ENABLEPAGEPAINTHOOK);
+            assert!(!call(&mut ctx, buf));
+            assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_NOHOOK);
+            ctx.memory.write::<u32>(buf + 16, 0);
+            assert!(!call(&mut ctx, buf));
+            assert_eq!(CommDlgExtendedError(&mut ctx), PDERR_NODEFAULTPRN);
+            ctx.memory.write::<u32>(buf + 16, PSD_RETURNDEFAULT);
+            assert!(!call(&mut ctx, buf));
+            assert_eq!(CommDlgExtendedError(&mut ctx), PDERR_NODEFAULTPRN);
+        }
+
+        // N19: FindTextA/W, ReplaceTextA/W matching Wine dlls/comdlg32/tests/finddlg.c:88-140.
+        let owner = crate::user32::GetDesktopWindow(&mut ctx).to_raw();
+        assert_ne!(owner, 0);
+        for (idx, call) in [FindTextA, FindTextW, ReplaceTextA, ReplaceTextW]
+            .into_iter()
+            .enumerate()
+        {
+            let is_replace = idx >= 2;
             assert_eq!(call(&mut ctx, 0), 0);
             assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_INITIALIZATION);
+
+            crate::guest::write_bytes(&mut ctx.memory, buf, &[0u8; 40]);
             ctx.memory.write::<u32>(buf, 16);
             assert_eq!(call(&mut ctx, buf), 0);
             assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_STRUCTSIZE);
+
+            // Missing owner window -> CDERR_DIALOGFAILURE (0xFFFF)
             ctx.memory.write::<u32>(buf, SIZEOF_FINDREPLACE);
+            assert_eq!(call(&mut ctx, buf), 0);
+            assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_DIALOGFAILURE);
+
+            // Valid owner, wFindWhatLen == 0 -> FRERR_BUFFERLENGTHZERO (0x4001)
+            ctx.memory.write::<u32>(buf + 4, owner);
+            assert_eq!(call(&mut ctx, buf), 0);
+            assert_eq!(CommDlgExtendedError(&mut ctx), FRERR_BUFFERLENGTHZERO);
+
+            // wFindWhatLen > 0, lpstrFindWhat == NULL -> FRERR_BUFFERLENGTHZERO
+            ctx.memory.write::<u16>(buf + 24, 32);
+            assert_eq!(call(&mut ctx, buf), 0);
+            assert_eq!(CommDlgExtendedError(&mut ctx), FRERR_BUFFERLENGTHZERO);
+
+            // lpstrFindWhat set, lpstrReplaceWith == NULL: fails only for ReplaceText*
+            ctx.memory.write::<u32>(buf + 16, 0x2800);
+            if is_replace {
+                assert_eq!(call(&mut ctx, buf), 0);
+                assert_eq!(CommDlgExtendedError(&mut ctx), FRERR_BUFFERLENGTHZERO);
+                ctx.memory.write::<u32>(buf + 20, 0x2900);
+            }
+
+            // FR_ENABLEHOOK without lpfnHook -> CDERR_NOHOOK (0x000B)
+            ctx.memory.write::<u32>(buf + 12, FR_ENABLEHOOK);
+            assert_eq!(call(&mut ctx, buf), 0);
+            assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_NOHOOK);
+
+            // FR_ENABLETEMPLATEHANDLE without hInstance -> CDERR_NOHINSTANCE (0x0004)
+            ctx.memory.write::<u32>(buf + 12, FR_ENABLETEMPLATEHANDLE);
+            assert_eq!(call(&mut ctx, buf), 0);
+            assert_eq!(CommDlgExtendedError(&mut ctx), CDERR_NOHINSTANCE);
+
+            // Valid parameters -> no modeless dialog UI (faked, returns 0 with error 0)
+            ctx.memory.write::<u32>(buf + 12, 0);
             assert_eq!(call(&mut ctx, buf), 0);
             assert_eq!(CommDlgExtendedError(&mut ctx), 0);
         }
