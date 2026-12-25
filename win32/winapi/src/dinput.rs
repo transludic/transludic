@@ -1117,6 +1117,7 @@ pub mod IDirectInputDevice {
                     }
                 }
                 DeviceKind::Mouse => {
+                    let legacy = is_legacy(this);
                     let ((dx, dy), buttons) = input.mouse.take_state();
                     let axes = [dx, dy, 0];
                     let g_x = guid_bytes(&GUID_XAXIS);
@@ -1134,7 +1135,7 @@ pub mod IDirectInputDevice {
                                 Some(_) => None,
                                 None => {
                                     let inst = ((obj.ty >> 8) & 0xffff) as usize;
-                                    let a = if inst == 0xffff {
+                                    let a = if inst == 0xffff || (legacy && inst == 0xff) {
                                         let a = next_axis;
                                         next_axis = next_axis.saturating_add(1);
                                         a
@@ -1154,16 +1155,20 @@ pub mod IDirectInputDevice {
                             }
                         } else if obj.ty & DIDFT_BUTTON != 0 && obj.guid.is_none_or(|g| g == g_btn)
                         {
+                            // Wine: dlls/dinput/mouse.c mouse_enum_objects assigns mouse buttons
+                            // instances 3..=7 (after axes 0..=2); device.c match_device_object
+                            // treats 0xff as DIDFT_ANYINSTANCE on pre-DX7 interfaces.
                             let inst = ((obj.ty >> 8) & 0xffff) as usize;
-                            let btn = if inst == 0xffff {
+                            let btn = if inst == 0xffff || (legacy && inst == 0xff) {
                                 let b = next_btn;
                                 next_btn = next_btn.saturating_add(1);
-                                b
+                                Some(b)
                             } else {
-                                inst
+                                inst.checked_sub(3)
                             };
-                            if let (Some(&val), Some(dst)) =
-                                (buttons.get(btn), buf.get_mut(obj.ofs))
+                            if let Some(btn) = btn
+                                && let (Some(&val), Some(dst)) =
+                                    (buttons.get(btn), buf.get_mut(obj.ofs))
                             {
                                 *dst = val;
                             }
@@ -1859,3 +1864,7 @@ mod createw_tests;
 #[cfg(test)]
 #[path = "dinput_dataformat_tests.rs"]
 mod dataformat_tests;
+
+#[cfg(test)]
+#[path = "dinput_mouse_inst_tests.rs"]
+mod mouse_inst_tests;
