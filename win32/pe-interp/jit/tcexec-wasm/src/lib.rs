@@ -183,7 +183,7 @@ fn interp_until(
         let next = ins.next_ip32();
         match step_instr(ctx, &ins) {
             Flow::Next => pc = next,
-            Flow::Jump(t) => pc = t,
+            Flow::Jump(t) | Flow::Fault(t) => pc = t,
             Flow::Call(t) => {
                 ctx.push32(next);
                 depth += 1;
