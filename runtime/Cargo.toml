@@ -23,6 +23,9 @@ ts-rs = { optional = true, version = "12.0.1" }
 wee_alloc = { optional = true, version = "0.4.5" }
 
 [features]
+# In IR mode a dropped or refused function has no other body, so the interpreter is on by default
+# for every build (R27); `--no-default-features` keeps `interp_off.rs` until Rust mode is removed.
+default = ["interp"]
 wasm = ["dep:wee_alloc"]
 # The guest's memory (memory.rs GUEST_SIZE): 1 GB, unless one of these picks another size
 # (build-wasm.sh, per program). Set more than one and the largest wins. guest-2g and guest-3g are
