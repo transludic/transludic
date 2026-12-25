@@ -392,6 +392,8 @@ mod tests_char_buff;
 #[cfg(test)]
 mod tests_clipboard_extra;
 #[cfg(test)]
+mod tests_copy_icon_c16;
+#[cfg(test)]
 mod tests_copy_image;
 #[cfg(test)]
 mod tests_copy_image_c15;
