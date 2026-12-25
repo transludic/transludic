@@ -1,0 +1,77 @@
+//! D3DXCreateMesh's size limits as Microsoft's d3dx9_27 has them (issue 1213): a 16-bit mesh
+//! takes at most 0xfffe faces and 0xfffe vertices, a 32-bit one fewer than 0xffffffff
+//! vertices. Expected values: the native Microsoft DLL's answers recorded in
+//! tools/wineprobe/d3dx9_mesh_limits.ms-d3dx9_27.txt (probe d3dx9_mesh_limits.c; Wine accepts
+//! 0x10000 vertices in a 16-bit mesh and answers E_OUTOFMEMORY for 0x2aaaaaab faces).
+
+use super::image_tests::big_context;
+use super::mesh::*;
+use super::*;
+use crate::d3d9;
+use crate::test_util::in_own_process;
+use runtime::Context;
+
+const DEV: u32 = 0x77;
+const OUT: u32 = 0x3000;
+const DECL: u32 = 0x3100;
+
+fn setup() -> Context {
+    let mut ctx = big_context();
+    unsafe {
+        ID3DXMesh::VTABLE = crate::test_util::RET;
+        d3d9::IDirect3DVertexDeclaration9::VTABLE = crate::test_util::RET;
+        d3d9::IDirect3DVertexBuffer9::VTABLE = crate::test_util::RET;
+        d3d9::IDirect3DIndexBuffer9::VTABLE = crate::test_util::RET;
+    }
+    let mut st = d3d9::lock();
+    *st = d3d9::State::default();
+    d3d9::reset_states(&mut st, true, 640, 480);
+    drop(st);
+    // One FLOAT1 position, D3DDECL_END.
+    let mut decl = Vec::new();
+    decl.extend_from_slice(&[0u8, 0, 0, 0, 0, 0, 0, 0]);
+    decl.extend_from_slice(&[0xff, 0, 0, 0, 17, 0, 0, 0]);
+    assert!(crate::guest::write_bytes(&mut ctx.memory, DECL, &decl));
+    ctx
+}
+
+const INVALIDCALL: u32 = 0x8876_086c;
+const SYSTEMMEM: u32 = 0x110; // D3DXMESH_SYSTEMMEM
+const BIT32: u32 = D3DXMESH_32BIT;
+
+#[test]
+fn create_mesh_limits() {
+    in_own_process(concat!(module_path!(), "::create_mesh_limits"), || {
+        let mut ctx = setup();
+        let c = &mut ctx;
+        // (faces, vertices, options, Microsoft's result), from the .ms-d3dx9_27.txt file.
+        for (faces, verts, options, want) in [
+            (1, 3, SYSTEMMEM, S_OK),
+            (0xfffe, 3, SYSTEMMEM, S_OK),
+            (0xffff, 3, SYSTEMMEM, INVALIDCALL),
+            (0x10000, 3, SYSTEMMEM, INVALIDCALL),
+            (0x2aaa_aaab, 3, SYSTEMMEM, INVALIDCALL),
+            (1, 0xfffe, SYSTEMMEM, S_OK),
+            (1, 0xffff, SYSTEMMEM, INVALIDCALL),
+            (1, 0x10000, SYSTEMMEM, INVALIDCALL),
+            (1, 0x10000, BIT32 | SYSTEMMEM, S_OK),
+            (0x10000, 0x10000, BIT32 | SYSTEMMEM, S_OK),
+            (1, 0xffff_ffff, BIT32 | SYSTEMMEM, INVALIDCALL),
+            (1, 0xffff, D3DXMESH_MANAGED, INVALIDCALL),
+            (1, 0xfffe, D3DXMESH_MANAGED, S_OK),
+        ] {
+            c.memory.write::<u32>(OUT, 0);
+            let hr = D3DXCreateMesh(c, faces, verts, options, DECL, DEV, OUT);
+            assert_eq!(
+                hr, want,
+                "faces {faces:#x}, vertices {verts:#x}, options {options:#x}"
+            );
+            if hr == S_OK {
+                let m = c.memory.read::<u32>(OUT);
+                assert_eq!(ID3DXMesh::GetNumFaces(c, m), faces);
+                assert_eq!(ID3DXMesh::GetNumVertices(c, m), verts);
+                ID3DXMesh::Release(c, m);
+            }
+        }
+    });
+}

@@ -73,6 +73,8 @@ pub mod mesh;
 #[cfg(test)]
 mod mesh_attrsort_oom_tests;
 #[cfg(test)]
+mod mesh_limits_tests;
+#[cfg(test)]
 mod mesh_tests;
 #[cfg(test)]
 mod mesh_wrap_tests;

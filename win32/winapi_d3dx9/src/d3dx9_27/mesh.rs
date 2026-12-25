@@ -563,6 +563,18 @@ fn create_mesh(
     {
         return Err(D3DERR_INVALIDCALL);
     }
+    // Microsoft's d3dx9_27 (tools/wineprobe/d3dx9_mesh_limits.ms-d3dx9_27.txt; issue 1213): the
+    // highest index value stays unused, so a 16-bit mesh has at most 0xfffe faces and vertices
+    // and a 32-bit one fewer than 0xffffffff vertices. Wine has no such limit.
+    // provenance: clean (values measured on Microsoft's DLL)
+    let too_many = if options & D3DXMESH_32BIT == 0 {
+        numfaces >= 0xffff || numvertices >= 0xffff
+    } else {
+        numvertices == u32::MAX
+    };
+    if too_many {
+        return Err(D3DERR_INVALIDCALL);
+    }
     let mut num_elem = 0usize;
     while num_elem < MAX_FVF_DECL_SIZE - 1 && stream(&at(decl, num_elem)) != 0xff {
         if stream(&at(decl, num_elem)) != 0 {
@@ -675,6 +687,14 @@ fn create_mesh(
     // E_OUTOFMEMORY for an attribute table that doesn't fit.
     let bytes = numfaces.wrapping_mul(4);
     let attrib = if numfaces > 0x3fff_ffff {
+        // Microsoft's d3dx9_27 wraps the table's size and goes on for some counts (a 32-bit mesh
+        // of 0x40000001 or 0x55555556 faces is S_OK there, with 4 and 8 byte buffers: probe
+        // d3dx9_mesh_limits); a mesh that large would send every later call round billions of
+        // faces.
+        crate::faked::faked!(
+            "d3dx9",
+            "D3DXCreateMesh with more than 0x3fffffff faces: E_OUTOFMEMORY, where Microsoft's d3dx9_27 wraps the attribute table's size"
+        );
         None
     } else {
         kernel32::lock()
