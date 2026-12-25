@@ -175,13 +175,24 @@ fn interrupt(ctx: &mut Context, n: u8, next: u16) -> u16 {
 }
 
 /// A far pointer in memory (offset, then segment) at the instruction's memory operand, with an
-/// offset of `size` bytes, wrapping within the 64 KB segment (E8.4).
+/// offset of `size` bytes; wraps within the 64 KB segment only under 16-bit addressing (E8.4/F15).
 fn far_ptr(ctx: &Context, i: &Instruction, size: u32) -> (u16, u32) {
-    let seg = isa::reg_get(ctx, i.memory_segment()) as u16;
-    let off = isa::ea_offset_any(ctx, i) as u16;
-    let ofs = isa::read_real_seg(ctx, seg, off, size);
-    let sel = isa::read_real_seg(ctx, seg, off.wrapping_add(size as u16), 2) as u16;
-    (sel, ofs)
+    if isa::addr16(i) {
+        let seg = isa::reg_get(ctx, i.memory_segment()) as u16;
+        let off = isa::ea_offset_any(ctx, i) as u16;
+        let ofs = isa::read_real_seg(ctx, seg, off, size);
+        let sel = isa::read_real_seg(ctx, seg, off.wrapping_add(size as u16), 2) as u16;
+        (sel, ofs)
+    } else {
+        let a = isa::ea_any(ctx, i);
+        let ofs = if size == 4 {
+            ctx.memory.read::<u32>(a)
+        } else {
+            ctx.memory.read::<u16>(a) as u32
+        };
+        let sel = ctx.memory.read::<u16>(a.wrapping_add(size));
+        (sel, ofs)
+    }
 }
 
 /// Whether a loop counts with CX (no address-size prefix in 16-bit code) rather than ECX.
@@ -384,9 +395,17 @@ fn step(
             let new_sp = old_sp.wrapping_add(size as u16);
             if i.op0_kind() == OpKind::Memory {
                 let new_esp = (ctx.cpu.regs.esp & !0xffff) | new_sp as u32;
-                let seg = isa::reg_get(ctx, i.memory_segment()) as u16;
-                let off = isa::ea_offset_with_esp_any(ctx, i, new_esp) as u16;
-                isa::write_real_seg(ctx, seg, off, size, v);
+                if isa::addr16(i) {
+                    let seg = isa::reg_get(ctx, i.memory_segment()) as u16;
+                    let off = isa::ea_offset_with_esp_any(ctx, i, new_esp) as u16;
+                    isa::write_real_seg(ctx, seg, off, size, v);
+                } else {
+                    let a = isa::ea_with_esp_any(ctx, i, new_esp);
+                    match size {
+                        2 => ctx.memory.write::<u16>(a, v as u16),
+                        _ => ctx.memory.write::<u32>(a, v),
+                    }
+                }
                 ctx.cpu.regs.set_sp(new_sp);
             } else {
                 ctx.cpu.regs.set_sp(new_sp);

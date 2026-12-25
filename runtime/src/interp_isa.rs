@@ -435,7 +435,7 @@ pub fn get_any(ctx: &Context, i: &Instruction, n: u32) -> u32 {
             if !matches!(size, 1 | 2 | 4) {
                 unimplemented(ctx, i, "operand size");
             }
-            if ctx.cpu.real_mode {
+            if ctx.cpu.real_mode && addr16(i) {
                 let seg = reg_get(ctx, i.memory_segment()) as u16;
                 let off = ea_offset_any(ctx, i) as u16;
                 return read_real_seg(ctx, seg, off, size);
@@ -468,7 +468,7 @@ pub fn set_any(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
             if !matches!(size, 1 | 2 | 4) {
                 unimplemented(ctx, i, "operand size");
             }
-            if ctx.cpu.real_mode {
+            if ctx.cpu.real_mode && addr16(i) {
                 let seg = reg_get(ctx, i.memory_segment()) as u16;
                 let off = ea_offset_any(ctx, i) as u16;
                 write_real_seg(ctx, seg, off, size, v);
@@ -772,7 +772,7 @@ pub fn get(ctx: &Context, i: &Dec, n: u32) -> u32 {
             {
                 return old;
             }
-            if ctx.cpu.real_mode {
+            if ctx.cpu.real_mode && addr16(i.instr) {
                 let seg = reg_get(ctx, i.memory_segment()) as u16;
                 let off = ea_offset_any(ctx, i.instr) as u16;
                 return read_real_seg(ctx, seg, off, size as u32);
@@ -800,7 +800,7 @@ pub fn set(ctx: &mut Context, i: &Dec, n: u32, v: u32) {
                 LOCKED.set(Some((old, Some(v))));
                 return;
             }
-            if ctx.cpu.real_mode {
+            if ctx.cpu.real_mode && addr16(i.instr) {
                 let seg = reg_get(ctx, i.memory_segment()) as u16;
                 let off = ea_offset_any(ctx, i.instr) as u16;
                 write_real_seg(ctx, seg, off, size as u32, v);
@@ -1918,7 +1918,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         Les | Lds | Lfs | Lgs | Lss => {
             let wide = size_of(i, 0) == 4;
             let sz = if wide { 4u32 } else { 2u32 };
-            let (off, sel) = if ctx.cpu.real_mode {
+            let (off, sel) = if ctx.cpu.real_mode && addr16(i.instr) {
                 let seg = reg_get(ctx, i.memory_segment()) as u16;
                 let base_off = ea_offset_any(ctx, i.instr) as u16;
                 (
@@ -2362,7 +2362,7 @@ pub(super) fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
 /// Whether the memory operand uses 16-bit addressing (real-mode code without an address-size
 /// prefix, 32-bit code with one: [bx+si+disp16] and the like), whose offset wraps at 64K before
 /// the segment's base is added (Intel SDM vol. 1 3.3.6, 3.7.5; tests_addr16.rs, the processor).
-fn addr16(i: &Instruction) -> bool {
+pub(super) fn addr16(i: &Instruction) -> bool {
     let wide = |r: Register| r != Register::None && r.size() == 4;
     !wide(i.memory_base()) && !wide(i.memory_index()) && i.memory_displ_size() <= 2
 }
