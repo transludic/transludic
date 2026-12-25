@@ -1991,14 +1991,10 @@ impl Lx<'_> {
                 {
                     let ops = &self.r.blocks[self.bi].ops;
                     for k in 0..8usize {
-                        if hi_only & (1 << k) != 0 {
-                            if let Some(prev) = lo16_overwrite(ops, e.args[k]) {
-                                args[k] = self.val(prev);
-                            } else if e.to as usize <= self.bi {
-                                let t = self.fresh("hi");
-                                let _ = writeln!(self.body, "  %{t} = and i32 {}, -65536", args[k]);
-                                args[k] = format!("%{t}");
-                            }
+                        if hi_only & (1 << k) != 0
+                            && let Some(prev) = lo16_overwrite(ops, e.args[k])
+                        {
+                            args[k] = self.val(prev);
                         }
                     }
                 }
