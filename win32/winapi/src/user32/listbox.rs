@@ -273,12 +273,35 @@ impl Lb {
         self.count().saturating_sub(self.page_size(hwnd)).max(0)
     }
 
-    /// Sync the window's SB_VERT scroll bar with the list's count, page size and top index.
+    /// Sync the window's scroll bars with the list's count, page size and top index.
+    /// For `LBS_MULTICOLUMN`, update `SB_HORZ` in columns and reset `SB_VERT` to 0..0.
     // Wine: dlls/user32/listbox.c LISTBOX_UpdateScroll
     fn update_vscroll(&self, hwnd: u32) {
+        const WS_HSCROLL: u32 = 0x0010_0000;
         const WS_VSCROLL: u32 = 0x0020_0000;
+        const SB_HORZ: i32 = 0;
         const SB_VERT: i32 = 1;
-        if self.style & WS_VSCROLL == 0 || !self.redraw {
+        if !self.redraw {
+            return;
+        }
+        if self.style & LBS_MULTICOLUMN != 0 {
+            let (per, cols) = self.columns(hwnd);
+            if self.style & WS_HSCROLL != 0 {
+                let max = self
+                    .count()
+                    .saturating_sub(1)
+                    .max(0)
+                    .checked_div(per)
+                    .unwrap_or(0);
+                let pos = self.top.max(0).checked_div(per).unwrap_or(0);
+                super::mfc::update_scroll_bar(hwnd, SB_HORZ, 0, max, cols.max(1) as u32, pos);
+            }
+            if self.style & WS_VSCROLL != 0 {
+                super::mfc::update_scroll_bar(hwnd, SB_VERT, 0, 0, 0, 0);
+            }
+            return;
+        }
+        if self.style & WS_VSCROLL == 0 {
             return;
         }
         let max = self.count().saturating_sub(1).max(0);
@@ -1456,7 +1479,10 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             0
         }
         0x195 => {
-            with(hwnd, |lb| lb.column_width = (w as i32).max(1));
+            with(hwnd, |lb| {
+                lb.column_width = (w as i32).max(1);
+                lb.update_vscroll(hwnd);
+            });
             LB_OKAY
         }
         0x197 => {
