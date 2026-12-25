@@ -3,8 +3,10 @@
 
     python3 -m unittest discover -s convert/tests
 """
+import contextlib
 import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -13,6 +15,7 @@ import tempfile
 import tomllib
 import unittest
 import zipfile
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -279,6 +282,12 @@ class Win32Translate(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for crate in ("g", "m", "prog"):
             self.assertTrue(os.path.isfile(os.path.join(repo, "out", "t", crate, "Cargo.toml")), crate)
+        # In IR mode a tc that writes Rust text all the same (as this one does) fails it.
+        shutil.rmtree(os.path.join(repo, "out", "t"))
+        r = subprocess.run(["bash", os.path.join(convert.CONVERT, "translate_program.sh"), layout, "t", "t"],
+                           env=env | {"TC_IR": "all"}, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("m: all of it is Rust text", r.stdout)
         # A layout with absolute module paths (as written by hand) works too. (A layout is
         # space-separated, so this one's directory has no space.)
         plain = os.path.join(self.root, "plain")
@@ -291,6 +300,105 @@ class Win32Translate(unittest.TestCase):
         r = subprocess.run(["bash", os.path.join(convert.CONVERT, "translate_program.sh"), absolute, "t", "t"],
                            env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class IrMode(unittest.TestCase):
+    """translate.env TC_IR = "all": convert/verify_ir.py passes only a program whose every function is IR
+    code, convert.py lets no other tc setting in, and web/build_mode.py writes down what was built."""
+
+    GOOD = "define i32 @t_401000() {\n  ret i32 1\n}\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def crate(self, name="m", functions=("401000",), lowered=("401000",), refused=(), ll=GOOD):
+        d = os.path.join(self.root, name)
+        os.makedirs(os.path.join(d, "src"))
+        with open(os.path.join(d, "funcs.map"), "w") as f:
+            f.write("# theseus funcs map 1\nS 0\n" + "".join(f"F 0x{a} 0x{a} -1 0 0 1\n" for a in functions))
+        if lowered is not None:
+            os.makedirs(os.path.join(d, "ir"))
+            for n, lines in (("lowered.txt", [f"{a} 1 1" for a in lowered]), ("unlowered.txt", refused)):
+                with open(os.path.join(d, "ir", n), "w") as f:
+                    f.write("# entry (tc IR mode)\n" + "".join(x + "\n" for x in lines))
+            for a in lowered:
+                with open(os.path.join(d, "ir", f"t_{a}.ll"), "w") as f:
+                    f.write(ll.replace("401000", a))
+        return d
+
+    def verify(self, *crates):
+        r = subprocess.run([sys.executable, "-I", os.path.join(convert.CONVERT, "verify_ir.py"), *crates],
+                           capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_every_function_lowered_passes(self):
+        rc, out = self.verify(self.crate("a"), self.crate("b"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ok: 2 files", out)
+        self.assertEqual(self.verify(self.crate("c", ("401000", "402000"), ("401000",), ["402000 hooked"]))[0], 0)
+
+    def test_rust_text_fails(self):
+        good = self.crate("good")
+        for name, crate, said in (
+            ("all", self.crate("all", lowered=None), "all: all of it is Rust text"),
+            ("one", self.crate("one", ("401000", "402000"), ("401000",), ["402000 far call"]), "one: 0x402000 is Rust text: far call"),
+            ("lost", self.crate("lost", ("401000", "402000")), "lost: 0x402000 is Rust text: tc names it nowhere"),
+        ):
+            with self.subTest(name):
+                rc, out = self.verify(good, crate)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(said, out)
+
+    def test_a_bad_file_fails(self):
+        rc, out = self.verify(self.crate("good"), self.crate("bad", ll="define i32 @t_401000() {\n  ret i64 1\n}\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("bad/ir/t_401000.ll", out)
+
+    def test_tc_settings_come_from_the_recipe_only(self):
+        env = {"TC_FOLD_LOW": "1", "TC_IR": "0x401000", "TCIR_LLVM_BIN": "/llvm", "TC": "/tc"}
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as said:
+            plain = convert.recipe_tc_env(plain_recipe())
+            ir = convert.recipe_tc_env(plain_recipe(**{"translate.env": {"TC_IR": "all"}}))
+        self.assertEqual([k for k in plain if k.startswith("TC_")], [])
+        self.assertEqual({k: v for k, v in ir.items() if k.startswith("TC_")}, {"TC_IR": "all"})
+        self.assertEqual((ir["TCIR_LLVM_BIN"], ir["TC"], "PATH" in ir), ("/llvm", "/tc", True))
+        self.assertIn("TC_FOLD_LOW TC_IR", said.getvalue())
+        convert.validate(plain_recipe(**{"translate.env": {"TC_IR": "all"}}), "recipe.toml")
+        with self.assertRaises(SystemExit):
+            convert.validate(plain_recipe(**{"translate.env": {"TC_IR": "0x401000"}}), "recipe.toml")
+
+    def mode(self, *crates):
+        wasm = os.path.join(self.root, "p_bg.wasm")
+        with open(wasm, "wb") as f:
+            f.write(b"module")
+        r = subprocess.run([sys.executable, "-I", os.path.join(REPO, "web", "build_mode.py"), "p", wasm, self.root, *crates],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        path = os.path.join(self.root, "p.mode.json")
+        if not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return json.load(f)
+
+    def test_mode_record(self):
+        ir, rust = self.crate("ir"), self.crate("rust", lowered=None)
+        got = self.mode(ir)
+        self.assertEqual((got["mode"], got["modules"]), ("ir", {"ir": {"ir": 1, "rust": 0, "hooked": 0}}))
+        self.assertEqual(got["wasm_sha256"], hashlib.sha256(b"module").hexdigest())
+        self.assertEqual(self.mode(rust)["mode"], "rust")
+        self.assertEqual(self.mode(ir, rust)["mode"], "mixed")
+        self.assertEqual(self.mode(self.crate("lost", ("401000", "402000")))["mode"], "mixed")
+        self.assertEqual(self.mode(self.crate("hook", ("401000", "402000"), refused=["402000 hooked"]))["mode"], "ir")
+        plain = os.path.join(self.root, "plain", "src")
+        os.makedirs(plain)
+        self.assertIsNone(self.mode(os.path.dirname(plain)), "no translated crate: no record, and an old one goes")
+        with open(os.path.join(plain, "generated.rs"), "w"):
+            pass
+        self.assertEqual(self.mode(os.path.dirname(plain))["modules"], {"plain": {"ir": 0, "rust": None, "hooked": 0}})
 
 
 class Gate(unittest.TestCase):

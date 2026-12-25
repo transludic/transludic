@@ -18,7 +18,10 @@ Which functions go where is decided by their names (the names section: wasm-opt 
 a function whose Rust path starts with a crate the pattern matches goes to the module named by
 the pattern's first group, e.g. 'hbm_(m\\d\\d|hideout)\\[[0-9a-f]+\\]::generated::part_\\d+::'
 (hbm_m00[<hash>]::generated::part_03::f_10d1000: the translated code, not the crate's init, which
-runs at startup).
+runs at startup). In tc's IR mode that function is only a wrapper, and the code is in LLVM's
+functions, whose names have no crate: t_10d1000, tcc_10d1000, x87_slow_10d1000_b0_x871. Those go
+where the wrapper at their address goes (ir_functions). A pattern that matches nothing fails the
+build: the page would then compile every DLL's code at start, which is what it's there to prevent.
 
 Writes <name>.split.json beside the module: the build's id (also in a custom section of the
 program's module, "theseus.split", which the page checks, and in the namespace the DLL modules
@@ -39,6 +42,7 @@ Prune to profile (tc TC_KEEP_FUNCS): the module named "cold" holds the cold code
 Usage: python3 web/wasm_split.py <module.wasm> <pattern> [wasm-split binary] [<name>=<image>...]
 """
 
+import bisect
 import hashlib
 import json
 import os
@@ -93,6 +97,25 @@ def function_names(d):
             p += size
 
 
+# A translated function's Rust name, in whichever crate and part; and the LLVM functions tc's IR mode
+# names by the guest address of the function (or of the part of one) they hold.
+RUST_NAME = re.compile(r"::generated::(?:(?:part|cold)_\d+::)?f_([0-9a-f]+)$")
+IR_NAME = re.compile(r"^(?:t[a-z]{0,3}|x87_slow|tcir_[a-z]+|frame|r)_([0-9a-f]{4,8})(?:_|$)")
+
+
+def ir_functions(names, group_of):
+    """(name, group) of each IR function that belongs to a function that moves: the one of the last
+    translated function at or before its address, since a part of a large function has an address
+    inside it. The programs' modules are at addresses of their own, so an address is in one crate."""
+    starts = sorted((int(m[1], 16), n) for n in names if (m := RUST_NAME.search(n)))
+    addresses = [a for a, _ in starts]
+    for n in names:
+        if m := IR_NAME.match(n):
+            i = bisect.bisect_right(addresses, int(m[1], 16)) - 1
+            if i >= 0 and starts[i][1] in group_of:
+                yield n, group_of[starts[i][1]]
+
+
 def short_hash(data):
     return hashlib.sha256(data).hexdigest()[:16]
 
@@ -123,19 +146,26 @@ def main():
     out_dir = os.path.dirname(os.path.abspath(path))
     stem = os.path.basename(path).removesuffix("_bg.wasm")
     data = open(path, "rb").read()
-    groups = {}
-    for _, n in function_names(data):
+    names = [n for _, n in function_names(data)]
+    group_of = {}
+    for n in names:
         m = pattern.match(n)
         if m:
             # The first group that matched names the module (a pattern may join alternatives).
-            mod = next(g for g in m.groups() if g is not None)
-            groups.setdefault(mod.lower(), []).append(n)
-    if not groups and not image_args:
-        print(f"{path}: no function matches {pattern.pattern}; not split", file=sys.stderr)
-        return
+            group_of[n] = next(g for g in m.groups() if g is not None).lower()
+    if not group_of:
+        sys.exit(f"{path}: no function matches {pattern.pattern}: nothing to split out (WASM_SPLIT=0 builds one module)")
+    from_ir = dict(ir_functions(names, group_of))
+    groups = {}
+    for n, mod in [*group_of.items(), *from_ir.items()]:
+        groups.setdefault(mod, []).append(n)
+    print(f"{path}: {len(group_of)} translated functions split out" + (f", with {len(from_ir)} of LLVM's" if from_ir else ""))
     # An image needs no code module of its own (the loader places it when the program loads the
     # DLL, code module or not: a profile-pruned build may leave a DLL no split code at all).
+    # Otherwise its functions' names no longer match.
     missing = [n for n, _ in image_args if n.lower() not in groups and n != "cold"]
+    if missing and "cold" not in groups:
+        sys.exit(f"{path}: images split out, and no function of theirs matches {pattern.pattern}: {', '.join(missing)}")
     if missing:
         print(f"{path}: images split out without a code module of their own: {', '.join(missing)}",
               file=sys.stderr)
@@ -149,19 +179,14 @@ def main():
             for mod, names in sorted(groups.items()):
                 f.write(mod + "\n" + "\n".join(names) + "\n\n")
         primary = os.path.join(tmp, "primary.wasm")
-        if not groups:
-            # Images only: the module stays whole (it still gets the build's id).
-            with open(primary, "wb") as f:
-                f.write(data)
-        else:
-            subprocess.run(
-                [tool, "--multi-split", "-g", "--manifest", manifest, "--out-prefix", os.path.join(tmp, "s_"),
-                 "-o", primary, "--no-placeholders", "--import-namespace", imports_ns, "--enable-threads", "--enable-bulk-memory",
-                 "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-sign-ext",
-                 "--enable-simd", "--enable-reference-types", "--enable-multivalue", path],
-                check=True,
-            )
-            check_no_direct_calls(primary, tool)
+        subprocess.run(
+            [tool, "--multi-split", "-g", "--manifest", manifest, "--out-prefix", os.path.join(tmp, "s_"),
+             "-o", primary, "--no-placeholders", "--import-namespace", imports_ns, "--enable-threads", "--enable-bulk-memory",
+             "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-sign-ext",
+             "--enable-simd", "--enable-reference-types", "--enable-multivalue", path],
+            check=True,
+        )
+        check_no_direct_calls(primary, tool)
         # The build's id, for the page to check (a custom section: id 0, size, name, payload).
         pdata = open(primary, "rb").read()
         section = b"\x0dtheseus.split" + build.encode()

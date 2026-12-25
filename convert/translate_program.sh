@@ -122,12 +122,19 @@ for k in "${!stems[@]}"; do
   fi
   # 64-bit code (ctx.cpu64) and imports of winapi's variables need the x64 feature of runtime
   # (and of winapi, in the program crate). 32-bit programs build without it, which keeps
-  # runtime's and winapi's data laid out as without 64-bit support.
-  if grep -rqsE 'ctx\.cpu64|register_data_import' "$O/src"; then
+  # runtime's and winapi's data laid out as without 64-bit support. Functions lowered to LLVM IR
+  # (TC_IR) reach the xmm registers through the runtime's tcir_xmm_off, which needs it too.
+  if grep -rqsE 'ctx\.cpu64|register_data_import' "$O/src" || grep -rqsw tcir_xmm_off "$O/ir"; then
     sed -i 's|^runtime = { workspace = true }$|runtime = { workspace = true, features = ["x64"] }|' "$O/Cargo.toml"
     x64=1
   fi
 done
+
+# IR mode: every function has to be IR code, and every IR file good, before any of it compiles.
+if [ "${TC_IR:-}" = all ]; then
+  python3 -I "$C/verify_ir.py" "${stems[@]/#/$T/out/$D/}" ||
+    { echo "translate_program.sh: the IR check failed (above): nothing to build"; exit 1; }
+fi
 
 # Lifted replacements of translated functions (runtime hooks.rs), if out/<dir>/lift exists: a
 # crate <prefix>_lift (depending on runtime) whose install() calls runtime::register_lifted.

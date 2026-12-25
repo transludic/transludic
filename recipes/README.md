@@ -51,7 +51,8 @@ flags = ["--functions", ...]   # tc flags
 entries = "duke3d.entries"     # dos: code addresses tc's discovery misses (win32: <module>.entries
                                # files beside the layout, one per module)
 accepted = "imports.accepted"  # win32: the import gate's reviewed keys, one per line with a "# why"
-env = { TC_HOOK = "0x..." }    # tc settings for this game, if any
+env = { TC_HOOK = "0x..." }    # tc settings for this game, if any: TC_HOOK, TC_FOLD_LOW, and TC_IR = "all"
+                               # (its code goes through LLVM IR; a function that can't fails the build)
 prog = "duk_prog"              # the program crate's name, <name>_prog
 window_title = "..."           # dos: the window's title
 

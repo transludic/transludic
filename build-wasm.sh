@@ -105,10 +105,10 @@ split_pattern() {
     case $1 in
         # Only the translated functions (generated::part_N::f_<addr>): the crate's init, which
         # copies the DLL's image into the guest at startup, stays.
-        hbm_prog) echo 'hbm_(m\d\d|hideout)\[[0-9a-f]+\]::generated::part_\d+::' ;;
+        hbm_prog) echo 'hbm_(m\d\d|hideout)\[[0-9a-f]+\]::generated::(?:part_\d+::)?f_' ;;
         # The Deus Ex demo's software renderer and network driver: never loaded with the page's
         # ini (OpenGlDrv, no network play), 2 MB of code (deusex-web plans/MODULE_USAGE.md).
-        dxd_prog) echo 'dxd_(softdrv|ipdrv)\[[0-9a-f]+\]::generated::part_\d+::' ;;
+        dxd_prog) echo 'dxd_(softdrv|ipdrv)\[[0-9a-f]+\]::generated::(?:part_\d+::)?f_' ;;
     esac
 }
 
@@ -287,6 +287,13 @@ for package in $packages; do
             echo "$file: no wasm-split (WASM_SPLIT=<path>): one module"
         fi
     fi
+    # How its translated code was made, IR or Rust text, in $file.mode.json beside the finished module
+    # (web/build_mode.py; deusex-web's publish/build.py records it).
+    mode_dirs=()
+    for d in $cold_dirs; do
+        if grep -qsE "^name = \"($package|${file%_prog}_[^\"]*)\"" "$d/Cargo.toml"; then mode_dirs+=("$d"); fi
+    done
+    python3 -I web/build_mode.py $file $out_dir/${file}/${file}_bg.wasm $out_dir/${file} "${mode_dirs[@]}"
     echo "$file: wasm memory minimum and maximum (MB): $(python3 -I web/wasm_memory.py $out_dir/$file/${file}_bg.wasm)"
     # It must start with the memory its page creates (a missing guest_feature case is a LinkError
     # there). WASM_PAGE=<host.ts>: another checkout's page, e.g. a hosted one's, which lists programs
