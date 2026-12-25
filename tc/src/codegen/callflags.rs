@@ -211,17 +211,15 @@ pub(super) fn marks(
             }
         }
         if links_eh(f) {
-            // For external `_EH_prolog` imports where `facts` has no body for the helper,
-            // `_EH_prolog` sets `ebp = call_esp - 4`.
-            let prolog_ebp = f
-                .sites
-                .iter()
-                .find(|s| {
-                    told.windows
-                        .get(&s.at)
-                        .is_some_and(|n| func::links_eh_frame(n))
-                })
-                .and_then(|s| s.esp.map(|e| e.wrapping_sub(4)));
+            // For external `_EH_prolog` imports where `facts` has no body for the helper, only
+            // `_EH_prolog` / `__EH_prolog` have the fixed `ebp = call_esp - 4` layout (H45).
+            let prolog_ebp = f.sites.iter().find_map(|s| {
+                let delta = told
+                    .windows
+                    .get(&s.at)
+                    .and_then(|n| func::eh_prolog_ebp_offset(n))?;
+                s.esp.map(|e| e.wrapping_add(delta))
+            });
             for &(pc, b) in &r.entries {
                 let block = &f.blocks[b as usize];
                 if pc != r.pc {

@@ -6,11 +6,7 @@
 
 use runtime::{CodeMap, ContFn};
 
-const ROWS: [(u32, ContFn); 12] = [
-    (
-        crate::kernel32::SEH_AFTER_HANDLER,
-        crate::kernel32::seh_after_handler,
-    ),
+const ROWS: [(u32, ContFn); 10] = [
     (
         crate::kernel32::SEH_NESTED_HANDLER,
         crate::kernel32::seh_nested_handler,
@@ -38,10 +34,6 @@ const ROWS: [(u32, ContFn); 12] = [
     (
         crate::user32::DEF_DLG_PROC_W,
         crate::user32::DefDlgProcW_stdcall,
-    ),
-    (
-        crate::kernel32::VEH_AFTER_HANDLER,
-        crate::kernel32::veh_after_handler,
     ),
     (
         crate::kernel32::VEH64_AFTER_HANDLER,

@@ -181,6 +181,17 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
     kernel32::thread_ended(handle, tid, code);
 }
 
+#[cfg(test)]
+pub(super) fn mark_terminated_without_wake(tid: u32) {
+    let mut set = TERMINATED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !set.contains(&tid) {
+        set.push(tid);
+        TERMINATIONS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Fast check for `runtime::interrupt::set_terminate_hook`: whether thread `tid` was terminated
 /// by another thread and must unwind out of compiled frames.
 pub fn is_terminated(tid: u32) -> bool {
@@ -1026,7 +1037,7 @@ pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
 pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
     let hThread = real_thread_handle(ctx, hThread);
     let mut k = kernel32::lock();
-    let (prev, wake) = match k.objects.get_mut(hThread) {
+    let (prev, wakes) = match k.objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
             let state = p.state.clone();
             drop(k);
@@ -1038,8 +1049,12 @@ pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
         Some(Object::Thread(t)) => {
             let tid = t.id;
             let prev = t.resume();
-            let wake = (prev == 1).then(|| super::event::wake_thread_locked(&mut k, tid));
-            (prev, wake.flatten())
+            let wakes = if prev == 1 {
+                super::event::wake_thread_locked(&mut k, tid)
+            } else {
+                Vec::new()
+            };
+            (prev, wakes)
         }
         _ => {
             drop(k);
@@ -1048,7 +1063,7 @@ pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
         }
     };
     drop(k);
-    if let Some(n) = wake {
+    for n in wakes {
         n.wake_all_raw();
     }
     if prev == 1 {

@@ -1644,11 +1644,7 @@ impl CodeGen<'_> {
         let mut first_x64: Option<(u32, String, String)> = None;
         let mut first_arm64: Option<(u32, String, String)> = None;
         for (name, ll) in modules_for(&ir.regions, &resolve, plan, target) {
-            let target_kept = if name.ends_with(".ll-x86_64") || name.ends_with(".ll-aarch64") {
-                kept
-            } else {
-                wasm_kept
-            };
+            let target_kept = target_kept_for(&name, kept, wasm_kept);
             llvm::handed(&ll)
                 .into_iter()
                 .for_each(|pc| need_for(target_kept, pc));
@@ -1945,6 +1941,20 @@ pub(super) fn parse_tso(var: Option<&str>) -> TsoSetting {
         Some("on") | Some("1") => TsoSetting::On,
         Some("off") | Some("0") => TsoSetting::Off,
         Some(v) => panic!("TC_TSO={v}: expected auto, on or off"),
+    }
+}
+
+/// Native register-form modules (`.ll-x86_64`, `.ll-aarch64`) emit from the native `kept` list;
+/// depth-checked targets (`.ll-wasm32` and portable `.ll`) emit from `wasm_kept`.
+pub(super) fn target_kept_for<'a>(
+    name: &str,
+    kept: Option<&'a super::kept::Kept>,
+    wasm_kept: Option<&'a super::kept::Kept>,
+) -> Option<&'a super::kept::Kept> {
+    if name.ends_with(".ll-x86_64") || name.ends_with(".ll-aarch64") {
+        kept
+    } else {
+        wasm_kept
     }
 }
 

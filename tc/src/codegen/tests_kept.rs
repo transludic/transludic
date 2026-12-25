@@ -536,13 +536,17 @@ fn setjmp_and_stack_switch_returns_kept_without_ordinary_returns() {
     );
 }
 
-/// Wasm32 depth-refusal recovery (`Kept::for_wasm`):
-/// - Nested loop with a call keeps ONLY the outermost loop header (`LOOP`), not the inner header.
+/// Wasm32 depth-refusal recovery (`Kept::for_wasm`, H33):
+/// - Nested loop where the inner loop contains a call keeps BOTH outer and inner loop headers
+///   (`LOOP`), so a depth refusal / timer tick inside the inner loop re-enters compiled code on
+///   the next inner iteration.
+/// - Nested loop where only the outer loop contains a call keeps ONLY the outer loop header;
+///   the inner call-free compute loop stays single-entry.
 /// - Loop-only function without calls keeps NO loop header.
 /// - Non-recursive caller keeps NO return address.
 /// - Self-recursive and mutually recursive functions keep their call return addresses (`RETURN`).
 #[test]
-fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
+fn wasm_keeps_call_loop_headers_and_recursive_returns() {
     use iced_x86::code_asm::*;
 
     const LEAF: u32 = 0x401000;
@@ -551,6 +555,7 @@ fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
     const SELF_REC: u32 = 0x401300;
     const MUT_A: u32 = 0x401400;
     const MUT_B: u32 = 0x401500;
+    const NESTED_COMPUTE_INNER: u32 = 0x401600;
 
     let asm = |base: u32, f: fn(&mut CodeAssembler) -> Result<(), IcedError>| -> Vec<u8> {
         let mut a = CodeAssembler::new(32).unwrap();
@@ -581,6 +586,21 @@ fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
         a.mov(ecx, 2)?;
         a.set_label(&mut inner)?;
         a.call(LEAF as u64)?;
+        a.dec(ecx)?;
+        a.jnz(inner)?;
+        a.dec(ebx)?;
+        a.jnz(outer)?;
+        a.ret()
+    });
+    // NESTED_COMPUTE_INNER: outer loop calls LEAF, inner loop has NO calls.
+    let c_nested_compute = asm(NESTED_COMPUTE_INNER, |a| {
+        let (mut outer, mut inner) = (a.create_label(), a.create_label());
+        a.mov(ebx, 3)?;
+        a.set_label(&mut outer)?;
+        a.call(LEAF as u64)?;
+        a.mov(ecx, 4)?;
+        a.set_label(&mut inner)?;
+        a.inc(eax)?;
         a.dec(ecx)?;
         a.jnz(inner)?;
         a.dec(ebx)?;
@@ -631,6 +651,7 @@ fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
     for (addr, bytes) in [
         (LEAF, &c_leaf),
         (NESTED, &c_nested),
+        (NESTED_COMPUTE_INNER, &c_nested_compute),
         (NO_CALL_LOOP, &c_nocall),
         (SELF_REC, &c_self),
         (MUT_A, &c_mut_a),
@@ -639,10 +660,18 @@ fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
         state.mem.write_bytes(addr, bytes);
     }
     state.gather(Gather {
-        entry_points: [LEAF, NESTED, NO_CALL_LOOP, SELF_REC, MUT_A, MUT_B]
-            .into_iter()
-            .map(|a| EntryPoint::Single(IP::Flat(a)))
-            .collect(),
+        entry_points: [
+            LEAF,
+            NESTED,
+            NESTED_COMPUTE_INNER,
+            NO_CALL_LOOP,
+            SELF_REC,
+            MUT_A,
+            MUT_B,
+        ]
+        .into_iter()
+        .map(|a| EntryPoint::Single(IP::Flat(a)))
+        .collect(),
         ..Default::default()
     });
 
@@ -656,7 +685,15 @@ fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
         &|_, _| kept::Leaves::No,
     );
     // Native keeps ONLY function starts here!
-    for f in [LEAF, NESTED, NO_CALL_LOOP, SELF_REC, MUT_A, MUT_B] {
+    for f in [
+        LEAF,
+        NESTED,
+        NESTED_COMPUTE_INNER,
+        NO_CALL_LOOP,
+        SELF_REC,
+        MUT_A,
+        MUT_B,
+    ] {
         assert_eq!(
             native.list(f),
             [f],
@@ -665,7 +702,7 @@ fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
     }
 
     let wasm = native.for_wasm(&part, &state.blocks);
-    // 1. NESTED: keeps start + ONLY the outermost loop header (NOT inner loop header, NOT call ret).
+    // 1. NESTED: inner loop calls LEAF, so BOTH outer and inner loop headers are kept (`LOOP`).
     let nested_blocks: Vec<u32> = part
         .funcs
         .iter()
@@ -675,7 +712,6 @@ fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
         .iter()
         .copied()
         .collect();
-    // Block order: [NESTED (mov ebx,3), outer (mov ecx,2), inner (call LEAF), after_call (dec ecx; jnz inner), after_inner (dec ebx; jnz outer), ret]
     assert!(nested_blocks.len() >= 5, "{nested_blocks:x?}");
     let outer_head = nested_blocks[1];
     let inner_head = nested_blocks[2];
@@ -683,11 +719,12 @@ fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
     assert_eq!(
         wasm.why(outer_head) & kept::LOOP,
         kept::LOOP,
-        "outermost loop header must be kept on wasm"
+        "outer loop header containing a call must be kept on wasm"
     );
-    assert!(
-        !wasm.keeps(inner_head),
-        "inner loop header {inner_head:#x} must NOT be kept on wasm: {:x?}",
+    assert_eq!(
+        wasm.why(inner_head) & kept::LOOP,
+        kept::LOOP,
+        "inner loop header containing a call must be kept on wasm (H33): {:x?}",
         wasm.list(NESTED)
     );
     assert!(
@@ -695,10 +732,34 @@ fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
         "non-recursive call return {call_ret:#x} must NOT be kept on wasm"
     );
 
-    // 2. NO_CALL_LOOP: loop without calls keeps ONLY start.
+    // 2. NESTED_COMPUTE_INNER: outer loop calls LEAF (kept), inner compute loop has no calls (NOT kept).
+    let compute_blocks: Vec<u32> = part
+        .funcs
+        .iter()
+        .find(|f| f.entry == NESTED_COMPUTE_INNER)
+        .unwrap()
+        .blocks
+        .iter()
+        .copied()
+        .collect();
+    assert!(compute_blocks.len() >= 5, "{compute_blocks:x?}");
+    let c_outer = compute_blocks[1];
+    let c_inner = compute_blocks[3];
+    assert_eq!(
+        wasm.why(c_outer) & kept::LOOP,
+        kept::LOOP,
+        "outer loop header with call must be kept"
+    );
+    assert!(
+        !wasm.keeps(c_inner),
+        "call-free inner compute loop header {c_inner:#x} must NOT be kept: {:x?}",
+        wasm.list(NESTED_COMPUTE_INNER)
+    );
+
+    // 3. NO_CALL_LOOP: loop without calls keeps ONLY start.
     assert_eq!(wasm.list(NO_CALL_LOOP), [NO_CALL_LOOP]);
 
-    // 3. SELF_REC, MUT_A, MUT_B: recursive functions keep their call return addresses!
+    // 4. SELF_REC, MUT_A, MUT_B: recursive functions keep their call return addresses!
     for rec in [SELF_REC, MUT_A, MUT_B] {
         let rets: Vec<u32> = wasm
             .list(rec)
@@ -712,5 +773,85 @@ fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
             "recursive function {rec:#x} must keep its call return address: {:x?}",
             wasm.list(rec)
         );
+    }
+}
+
+/// H41: `.ll-aarch64` must validate handed-out PCs against the native `kept` list (like
+/// `.ll-x86_64`), never against `wasm_kept`.
+#[test]
+fn h41_aarch64_checks_native_kept_not_wasm_kept() {
+    let state = program(true);
+    let (part, native) = kept_with(&state, None, false);
+    let wasm = native.for_wasm(&part, &state.blocks);
+    // 0x401005 is A's call-containing loop header: absent from native `kept`, present in `wasm`.
+    assert!(!native.keeps(0x401005));
+    assert!(wasm.keeps(0x401005));
+
+    for name in ["t_401000.ll-x86_64", "t_401000.ll-aarch64"] {
+        let chosen = super::tcir::target_kept_for(name, Some(&native), Some(&wasm)).unwrap();
+        assert!(
+            chosen.need(&part, 0x401005).is_err(),
+            "{name} must reject wasm-only loop header 0x401005"
+        );
+    }
+    for name in ["t_401000.ll-wasm32", "t_401000.ll"] {
+        let chosen = super::tcir::target_kept_for(name, Some(&native), Some(&wasm)).unwrap();
+        assert_eq!(
+            chosen.need(&part, 0x401005),
+            Ok(()),
+            "{name} must accept wasm loop header 0x401005"
+        );
+    }
+}
+
+/// H43: iterative Tarjan SCC handles deep call graphs without overflowing the Rust stack and
+/// accurately detects self-loops and multi-node cycles.
+#[test]
+fn h43_iterative_tarjan_handles_deep_call_chain() {
+    use std::collections::BTreeMap;
+
+    const DEPTH: u32 = 12_000;
+    let mut calls_in: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for i in 0..DEPTH {
+        calls_in.insert(i, BTreeSet::from([i + 1]));
+    }
+    // 3-node cycle at the bottom: DEPTH -> DEPTH+1 -> DEPTH+2 -> DEPTH.
+    calls_in.insert(DEPTH, BTreeSet::from([DEPTH + 1]));
+    calls_in.insert(DEPTH + 1, BTreeSet::from([DEPTH + 2]));
+    calls_in.insert(DEPTH + 2, BTreeSet::from([DEPTH]));
+    // Independent self-recursive node.
+    const SELF_NODE: u32 = 99_999;
+    calls_in.insert(SELF_NODE, BTreeSet::from([SELF_NODE]));
+
+    let rec = kept::recursive_groups(&calls_in);
+    assert_eq!(
+        rec,
+        BTreeSet::from([DEPTH, DEPTH + 1, DEPTH + 2, SELF_NODE])
+    );
+}
+
+/// H45: only `_EH_prolog` / `__EH_prolog` establish `ebp = call_esp - 4`; `_EH_prolog3*` and
+/// `__SEH_prolog*` still link an EH frame (`links_eh_frame`) without assuming `-4`.
+#[test]
+fn h45_eh_prolog_ebp_offset_only_for_eh_prolog() {
+    for name in [
+        "_EH_prolog",
+        "__EH_prolog",
+        "winapi::msvcrt::_EH_prolog",
+        "msvcrt___EH_prolog",
+    ] {
+        assert!(func::links_eh_frame(name), "{name}");
+        assert_eq!(func::eh_prolog_ebp_offset(name), Some(-4), "{name}");
+    }
+    for name in [
+        "_EH_prolog3",
+        "_EH_prolog3_catch",
+        "_EH_prolog3_GS",
+        "__SEH_prolog",
+        "__SEH_prolog4",
+        "__SEH_prolog4_GS",
+    ] {
+        assert!(func::links_eh_frame(name), "{name}");
+        assert_eq!(func::eh_prolog_ebp_offset(name), None, "{name}");
     }
 }

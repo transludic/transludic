@@ -2093,13 +2093,13 @@ regs.esp = {stack_pointer:#x};
                             log::warn!("kept.map: {e}");
                         }
                     }
-                    self.wasm_kept = Some(
-                        if !self.module.segment_addressed() && self.module.bitness() != 64 {
-                            kept.for_wasm(&part, blocks)
-                        } else {
-                            kept.clone()
-                        },
-                    );
+                    self.wasm_kept = if target() == Some(Target::Native) {
+                        None
+                    } else if !self.module.segment_addressed() && self.module.bitness() != 64 {
+                        Some(kept.for_wasm(&part, blocks))
+                    } else {
+                        Some(kept.clone())
+                    };
                 }
                 self.returns_flags = Some(marks);
             }

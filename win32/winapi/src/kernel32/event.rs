@@ -1,7 +1,7 @@
 //! Kernel objects that can be waited for (threads, events, mutexes, semaphores) and the waits.
-//! Threads take turns (crate::gil): an object's state only changes on the thread holding the
-//! turn, and a wait that can't be satisfied hands the turn over until something is signalled
-//! (gil::wait_until).
+//! In parallel mode (the default on x86-64), waits synchronize via `kernel32::lock()` and
+//! per-object / per-wait `WaitNotify` queues without holding `WINAPI_GIL`; in Turn mode,
+//! threads take turns (`crate::gil`) and unsatisfied waits yield via `gil::wait_until`.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::Arc;
@@ -232,24 +232,23 @@ fn maybe_gil_signal() {
     }
 }
 
-/// Wake a specific thread if it is currently parked inside a parallel per-object/WFMO wait
-/// (`QueueUserAPC`, `TerminateThread`, `ResumeThread`).
-pub(super) fn wake_thread_locked(k: &mut super::State, tid: u32) -> Option<Arc<WaitNotify>> {
-    for (t, notify) in &k.parked_waiters {
-        if *t == tid {
-            return notify.bump_if_waiting();
-        }
-    }
-    None
+/// Wake every active parallel wait of thread `tid` (`QueueUserAPC`, `TerminateThread`,
+/// `ResumeThread`), including nested waits inside timer/sound callbacks (H28).
+pub(super) fn wake_thread_locked(k: &mut super::State, tid: u32) -> Vec<Arc<WaitNotify>> {
+    k.parked_waiters
+        .iter()
+        .filter(|(t, _)| *t == tid)
+        .filter_map(|(_, notify)| notify.bump_if_waiting())
+        .collect()
 }
 
 /// Wake thread `tid` if parked in a parallel wait (acquires `kernel32::STATE` rank 40 briefly).
 pub(crate) fn wake_thread(tid: u32) {
-    let wake = {
+    let wakes = {
         let mut k = lock();
         wake_thread_locked(&mut k, tid)
     };
-    if let Some(n) = wake {
+    for n in wakes {
         n.wake_all_raw();
     }
 }
@@ -258,34 +257,41 @@ pub(crate) fn wake_thread(tid: u32) {
 /// Lets external timer publishers (`winmm::time::publish`) skip acquiring `kernel32::lock()`
 /// when no parallel waiter is parked (including standalone unit tests that never initialize
 /// `kernel32::State`).
-static PARKED_WAITERS_COUNT: AtomicU32 = AtomicU32::new(0);
+pub(super) static PARKED_WAITERS_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Wake every thread currently parked in a parallel wait so they recompute external timer
-/// deadlines (e.g. a newly published winmm timer while a wait thread is blocked on `INFINITE`).
-pub(crate) fn wake_all_parked() {
+#[cfg(test)]
+pub(super) static TEST_AFTER_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnMut(u32) + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// Wake one thread currently parked in a parallel wait so it recomputes its external timer
+/// deadline when an earlier winmm timer is published while wait threads are blocked (H31).
+/// Must be called with `winmm::STATE` dropped to preserve lock ordering.
+pub(crate) fn wake_one_parked() {
     std::sync::atomic::fence(Ordering::SeqCst);
     if PARKED_WAITERS_COUNT.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let wakes: Vec<Arc<WaitNotify>> = {
+    let wake = {
         let k = lock();
         k.parked_waiters
             .iter()
-            .filter_map(|(_, notify)| notify.bump_if_waiting())
-            .collect()
+            .find_map(|(_, notify)| {
+                (notify.waiter_count() != 0)
+                    .then(|| notify.bump_if_waiting())
+                    .flatten()
+            })
+            .or_else(|| {
+                // Waiter registered in `parked_waiters` but has not yet incremented `waiters`:
+                // bumping `seq` makes its upcoming `wait(seen, ...)` return immediately.
+                k.parked_waiters.first().map(|(_, notify)| {
+                    notify.seq.fetch_add(1, Ordering::SeqCst);
+                    Arc::clone(notify)
+                })
+            })
     };
-    for n in wakes {
-        n.wake_all_raw();
+    if let Some(n) = wake {
+        n.wake_one_raw();
     }
-}
-
-/// Thread-local reusable `WaitNotify` for parallel `WaitForMultipleObjects` calls (avoids
-/// per-wait heap allocation).
-fn thread_multi_notify() -> Arc<WaitNotify> {
-    thread_local! {
-        static NOTIFY: Arc<WaitNotify> = Arc::new(WaitNotify::new());
-    }
-    NOTIFY.with(Arc::clone)
 }
 
 pub enum Object {
@@ -514,7 +520,7 @@ fn granted_threads() -> std::sync::MutexGuard<'static, std::collections::BTreeSe
 /// wake_thread -> event_satisfied resets the event then), so terminating the thread afterwards
 /// doesn't give it back: the other waiters stay blocked and the event unsignaled.
 pub(super) fn thread_terminated(tid: u32) {
-    let wake = {
+    let wakes = {
         let mut k = lock();
         for (_, o) in k.objects.iter_mut() {
             if let Object::Event(e) = o {
@@ -524,7 +530,7 @@ pub(super) fn thread_terminated(tid: u32) {
         }
         wake_thread_locked(&mut k, tid)
     };
-    if let Some(n) = wake {
+    for n in wakes {
         n.wake_all_raw();
     }
     crate::gil::signal();
@@ -754,7 +760,17 @@ pub fn close(handle: HANDLE) -> bool {
 /// Detach a last file reference for `CloseHandle`. The caller finishes removing the handle's
 /// metadata before dropping the host file outside `kernel32::STATE` and `WINAPI_GIL`.
 pub(super) fn close_deferred(handle: HANDLE, deferred: &mut Option<Object>) -> bool {
-    let mut k = lock();
+    close_deferred_with(lock(), handle, deferred)
+}
+
+/// Like `close_deferred`, reusing an already-held `kernel32::State` lock (e.g. from `lock_io`)
+/// so no concurrent `DuplicateHandle` can interleave between `take_duplicate` and object removal
+/// (H29).
+pub(super) fn close_deferred_with(
+    mut k: super::Lock,
+    handle: HANDLE,
+    deferred: &mut Option<Object>,
+) -> bool {
     // An alias (OpenMutex & co. with less than all access) goes, and its object loses a reference.
     let handle = k.objects.remove_alias(handle).unwrap_or(handle);
     match k.objects.get_mut(handle) {
@@ -812,13 +828,13 @@ const WAIT_ABANDONED_0: u32 = 0x80;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
-/// Whether `obj` is signalled for thread `tid`, and if `claim`, take it (reset an auto-reset
-/// event, own a mutex, take a semaphore count). None: not waitable.
 /// Take the signal `e` handed thread `tid`.
 fn try_claim_granted(e: &mut Event, tid: u32) {
     e.take_grant(tid);
 }
 
+/// Whether `obj` is signalled for thread `tid`, and if `claim`, take it (reset an auto-reset
+/// event, own a mutex, take a semaphore count). None: not waitable.
 fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
     Some(match obj {
         Object::Thread(t) => t.exit_code.is_some(),
@@ -888,10 +904,6 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
     wait_handles_ex(ctx, handles, all, ms, false)
 }
 
-/// wait_handles, and if `alertable`, also until an APC is queued for this thread (by itself
-/// before, or by another thread during the wait): its APCs then run and the wait returns
-/// WAIT_IO_COMPLETION (SleepEx, WaitFor*ObjectsEx, MsgWaitForMultipleObjectsEx).
-// provenance: wine-informed server/thread.c wait_on
 /// Check if `handles` can immediately satisfy a wait for `tid` (under an already-held
 /// `kernel32::State` lock), claiming on success. Returns `Some(Ok(code))`, `Some(Err(bad_handle))`,
 /// or `None` when the wait is not yet satisfied.
@@ -1080,32 +1092,32 @@ fn wait_handles_parallel(
     let mut has_timer = false;
     let mut has_child = false;
     let mut has_event = false;
-    let mut single_re_wake_on_suspend = false;
+    let mut single_re_wake = false;
     for &h in handles {
         match k.objects.get(h) {
             Some(Object::Timer(_)) => has_timer = true,
             Some(Object::Process(_)) => has_child = true,
             Some(Object::Event(_)) => has_event = true,
             Some(Object::Mutex(_) | Object::Semaphore(_)) if handles.len() == 1 => {
-                single_re_wake_on_suspend = true;
+                single_re_wake = true;
             }
             _ => {}
         }
     }
 
+    // H27: give each blocking WFMO its own `WaitNotify` so a nested wait inside a timer or
+    // sound callback never removes the enclosing wait's `WaitSlot::multi` registration on drop.
     let (notify, is_multi) = if handles.len() == 1 {
         if let Some(slot) = k.objects.get_mut(handles[0]).and_then(Object::wait_slot) {
             (Arc::clone(&slot.notify), false)
         } else {
-            (thread_multi_notify(), true)
+            (Arc::new(WaitNotify::new()), true)
         }
     } else {
-        let n = thread_multi_notify();
+        let n = Arc::new(WaitNotify::new());
         for &h in handles {
             if let Some(slot) = k.objects.get_mut(h).and_then(Object::wait_slot) {
-                if !slot.multi.iter().any(|m| Arc::ptr_eq(m, &n)) {
-                    slot.multi.push(Arc::clone(&n));
-                }
+                slot.multi.push(Arc::clone(&n));
             }
         }
         (n, true)
@@ -1192,7 +1204,20 @@ fn wait_handles_parallel(
             };
 
             host::waiting_in_guest(|| notify.wait(seen, cap));
+            #[cfg(test)]
+            if let Some(cb) = TEST_AFTER_WAIT_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                cb(tid);
+            }
             if super::thread::is_terminated(tid) {
+                // H26: if we were woken for a Mutex/Semaphore just as we were terminated, pass
+                // the single wake on so another waiter isn't stranded forever.
+                if single_re_wake {
+                    notify.wake_one_raw();
+                }
                 terminated = true;
                 break None;
             }
@@ -1200,26 +1225,22 @@ fn wait_handles_parallel(
             if crate::hooks::self_suspended() {
                 // If we were woken for a Mutex/Semaphore while suspended, pass the wake on before
                 // parking so another non-suspended waiter isn't starved.
-                if single_re_wake_on_suspend {
+                if single_re_wake {
                     notify.wake_one_raw();
                 }
                 crate::gil::park_if_suspended();
                 if super::thread::is_terminated(tid) {
+                    if single_re_wake {
+                        notify.wake_one_raw();
+                    }
                     terminated = true;
                     break None;
                 }
             }
 
-            if timers {
-                let now2 = host::host().time();
-                if crate::winmm::next_timer_in(now2).is_some_and(|d| d <= 0) {
-                    crate::winmm::run_timers(ctx);
-                }
-                if crate::dsound::next_mix_in().is_some() {
-                    crate::dsound::wait_pump(ctx);
-                }
-            }
-
+            // H36: attempt to claim the waited object(s) BEFORE running timer callbacks or the
+            // sound pump so a thread woken for a Mutex/Semaphore never runs a callback that
+            // deadlocks against a sibling waiter still asleep on the same object.
             let mut k = lock();
             if let Some(res) = check_and_claim(&mut k, handles, all, tid, alertable) {
                 drop(k);
@@ -1230,6 +1251,38 @@ fn wait_handles_parallel(
             }
             seen = notify.load_seq();
             drop(k);
+
+            if timers {
+                let mut ran = false;
+                let now2 = host::host().time();
+                if crate::winmm::next_timer_in(now2).is_some_and(|d| d <= 0) {
+                    crate::winmm::run_timers(ctx);
+                    ran = true;
+                }
+                if crate::dsound::next_mix_in().is_some() {
+                    crate::dsound::wait_pump(ctx);
+                    ran = true;
+                }
+                if ran {
+                    if super::thread::is_terminated(tid) {
+                        if single_re_wake {
+                            notify.wake_one_raw();
+                        }
+                        terminated = true;
+                        break None;
+                    }
+                    let mut k = lock();
+                    if let Some(res) = check_and_claim(&mut k, handles, all, tid, alertable) {
+                        drop(k);
+                        break Some(res);
+                    }
+                    if !all && has_event {
+                        guard.event_waiter.register(&mut k);
+                    }
+                    seen = notify.load_seq();
+                    drop(k);
+                }
+            }
         }
     };
 
@@ -1265,6 +1318,10 @@ fn wait_handles_parallel(
     }
 }
 
+/// wait_handles, and if `alertable`, also until an APC is queued for this thread (by itself
+/// before, or by another thread during the wait): its APCs then run and the wait returns
+/// WAIT_IO_COMPLETION (SleepEx, WaitFor*ObjectsEx, MsgWaitForMultipleObjectsEx).
+// provenance: wine-informed server/thread.c wait_on
 pub fn wait_handles_ex(
     ctx: &mut Context,
     handles: &[HANDLE],
@@ -1567,6 +1624,10 @@ fn wait_handles_held(
         deadline(ms),
         || {
             if timers && ms != 0 && !std::mem::take(&mut first) {
+                // H30: in parallel mode (including single-threaded waits before thread #2 is
+                // created), hold WINAPI_GIL around timer callbacks and the sound pump so a
+                // callback that spawns a second thread cannot race inside winapi.
+                let _g = crate::gil::parallel().then(|| crate::gil::enter("wait_timers"));
                 crate::winmm::run_timers(ctx);
                 crate::dsound::wait_pump(ctx);
             }

@@ -185,9 +185,36 @@ static OPENING: OpeningTable = OpeningTable {
     cv: std::sync::Condvar::new(),
 };
 
-fn wait_open_clear(k: &str) {
+#[cfg(test)]
+pub(super) fn test_key(name: &str) -> String {
+    key(name)
+}
+
+#[cfg(test)]
+pub(super) static TEST_WAIT_OPEN_HOOK: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
+    std::sync::Mutex::new(None);
+
+pub(super) fn wait_open_clear(k: &str) {
     let mut pending = OPENING.names.lock().unwrap_or_else(|e| e.into_inner());
-    while pending.iter().any(|(n, _)| n == k) {
+    loop {
+        let mut found = false;
+        for (n, waiting) in pending.iter_mut() {
+            if n == k {
+                *waiting = true;
+                found = true;
+            }
+        }
+        if !found {
+            break;
+        }
+        #[cfg(test)]
+        if let Some(cb) = TEST_WAIT_OPEN_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            cb();
+        }
         pending = OPENING.cv.wait(pending).unwrap_or_else(|e| e.into_inner());
     }
 }

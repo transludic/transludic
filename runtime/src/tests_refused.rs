@@ -159,3 +159,185 @@ fn a_builtin_at_the_bound_is_not_handed_back() {
     assert_eq!(ctx.dispatch(BUILTIN), AFTER);
     assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.esp), (AFTER + 5, STACK));
 }
+
+/// H20: Catching an exception sets `ctx.jump_frame` to the catching frame; once the jump lands,
+/// `ctx.jump_frame` must be cleared so a later callback performing a `longjmp` within itself is
+/// judged by its own `esp` rather than the stale outer `jump_frame`.
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(any(feature = "guest-fold", feature = "null_page_check"))
+))]
+#[test]
+fn h20_stale_jump_frame_does_not_corrupt_later_in_callback_longjmp() {
+    const MAIN: u32 = 0x3000;
+    const EXCEPT_LAND: u32 = 0x3010;
+    const CB_ENTRY: u32 = 0x3020;
+    const CB_LONGJMP_LAND: u32 = 0x3030;
+    const RAISE_EXCEPT: u32 = 0x3100;
+    const RUN_CALLBACK: u32 = 0x3110;
+    const DO_INNER_LONGJMP: u32 = 0x3120;
+
+    fn raise_except(ctx: &mut Context) -> Cont {
+        assert_eq!(ctx.pop32(), RETURN_FROM_X86_ADDR32);
+        // Simulate `_except_handler3` redirecting to MAIN's `__except` block with `jump_frame`
+        // set to MAIN's frame (higher on the stack than the later callback's `target_esp`).
+        ctx.jump_frame = STACK - 4;
+        ctx.redirect = EXCEPT_LAND;
+        Cont(Context::return_from_x86, 0)
+    }
+
+    fn run_callback(ctx: &mut Context) -> Cont {
+        assert_eq!(ctx.pop32(), RETURN_FROM_X86_ADDR32);
+        // Reserve stack space below MAIN so the callback's `target_esp` is strictly below the
+        // earlier caught exception's `jump_frame` (`STACK - 4`).
+        ctx.cpu.regs.esp -= 0x40;
+        let saved_esp = ctx.cpu.regs.esp;
+        let cb = ctx.indirect32(CB_ENTRY);
+        ctx.call32_x86(cb, vec![]);
+        assert_eq!(ctx.cpu.regs.esp, saved_esp);
+        assert_eq!(ctx.cpu.regs.eax, 0xbeef);
+        ctx.cpu.regs.esp += 0x40;
+        ctx.cpu.regs.eax = 0x1234;
+        Cont(Context::return_from_x86, 0)
+    }
+
+    fn do_inner_longjmp(ctx: &mut Context) -> Cont {
+        assert_eq!(ctx.pop32(), RETURN_FROM_X86_ADDR32);
+        // Longjmp that stays INSIDE the callback (esp below callback's `target_esp`, i.e.
+        // restoring to CB_ENTRY's local frame, NOT above `target_esp`).
+        ctx.cpu.regs.esp += 8;
+        ctx.redirect = CB_LONGJMP_LAND;
+        Cont(Context::return_from_x86, 0)
+    }
+
+    fn guest_fn(ctx: &mut Context, pc: u32) -> u32 {
+        match pc {
+            MAIN => {
+                // Step 1: catch an exception that sets `jump_frame = STACK - 4` and lands at
+                // `EXCEPT_LAND`.
+                ctx.push32(0xdead_0001);
+                let r = ctx.dispatch(RAISE_EXCEPT);
+                assert!(ctx.unwinding);
+                r
+            }
+            EXCEPT_LAND => {
+                // The exception has landed: `jump_frame` must already be cleared!
+                assert_eq!(
+                    ctx.jump_frame, 0,
+                    "enter_func must clear jump_frame when jump lands"
+                );
+                // Step 2: invoke a callback via `tcir::enter` + `tcir_call` (arming
+                // `callback_unwind_depth > 0`) that performs a `longjmp` WITHIN itself.
+                ctx.push32(0xdead_0002);
+                unsafe extern "C-unwind" fn enter_cb(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+                    let w = unsafe { crate::tcir::tcir_call(st, RUN_CALLBACK) };
+                    let (kind, ret_pc) = crate::exit_kind::unpack(w);
+                    assert_eq!(
+                        kind,
+                        crate::exit_kind::EXIT_RET,
+                        "in-callback longjmp must NOT unwind callback via CallbackJump (got kind={kind}, pc={ret_pc:#x})"
+                    );
+                    assert_eq!(ret_pc, 0xdead_0002);
+                    w
+                }
+                let ret_pc = crate::tcir::enter(ctx, 0x3301, 0x3301, enter_cb);
+                assert_eq!(ret_pc, 0xdead_0002);
+                ctx.pop32()
+            }
+            CB_ENTRY => {
+                // Allocate local frame inside callback, then call inner longjmp builtin.
+                ctx.cpu.regs.esp -= 16;
+                ctx.push32(0xdead_0003);
+                let r = ctx.dispatch(DO_INNER_LONGJMP);
+                assert!(ctx.unwinding);
+                r
+            }
+            CB_LONGJMP_LAND => {
+                // Landed inside the callback after inner longjmp: tear down remaining local frame
+                // (16 - 8 = 8 bytes) and return normally to `call32_x86`.
+                ctx.cpu.regs.esp += 8;
+                ctx.cpu.regs.eax = 0xbeef;
+                ctx.pop32()
+            }
+            _ => panic!("unexpected pc {pc:#x}"),
+        }
+    }
+
+    static H20_FUNCS: [(u32, FuncFn); 4] = [
+        (MAIN, guest_fn),
+        (EXCEPT_LAND, guest_fn),
+        (CB_ENTRY, guest_fn),
+        (CB_LONGJMP_LAND, guest_fn),
+    ];
+
+    let mut ctx = crate::test_context();
+    ctx.funcs = CodeMap::made(&H20_FUNCS);
+    ctx.blocks = CodeMap::made(&[
+        (RAISE_EXCEPT, raise_except),
+        (RUN_CALLBACK, run_callback),
+        (DO_INNER_LONGJMP, do_inner_longjmp),
+        (RETURN_FROM_X86_ADDR32, marker),
+    ]);
+    ctx.cpu.regs.esp = STACK;
+    let entry = ctx.indirect32(MAIN);
+    ctx.call32_x86(entry, vec![]);
+    assert_eq!(ctx.cpu.regs.esp, STACK);
+    assert_eq!(ctx.cpu.regs.eax, 0x1234);
+    assert_eq!(ctx.jump_frame, 0);
+}
+
+/// H42 + H20: When a callback unwinds via `CallbackJump`, `catch_callback_jump` restores
+/// `ctx.depth` and clears `ctx.jump_frame`.
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(any(feature = "guest-fold", feature = "null_page_check"))
+))]
+#[test]
+fn h42_catch_callback_jump_restores_depth_and_clears_jump_frame() {
+    const CB: u32 = 0x3200;
+    const TARGET: u32 = 0x3210;
+    const BUILTIN_CB: u32 = 0x3220;
+
+    fn builtin_cb(ctx: &mut Context) -> Cont {
+        assert_eq!(ctx.pop32(), RETURN_FROM_X86_ADDR32);
+        // Simulate nested guest frames that leave `ctx.depth` elevated when `CallbackJump` unwinds.
+        ctx.depth += 5;
+        let f = ctx.indirect32(CB);
+        ctx.call32_x86(f, vec![]);
+        unreachable!("CallbackJump must unwind builtin_cb");
+    }
+
+    fn cb_fn(ctx: &mut Context, pc: u32) -> u32 {
+        assert_eq!(pc, CB);
+        // Jump to outer frame above callback's `target_esp` using `jump_frame`.
+        ctx.jump_frame = STACK;
+        ctx.unwinding = true;
+        ctx.jumped = true;
+        TARGET
+    }
+
+    static FNS: [(u32, FuncFn); 2] = [(CB, cb_fn), (TARGET, cb_fn)];
+    let mut ctx = crate::test_context();
+    ctx.funcs = CodeMap::made(&FNS);
+    ctx.blocks = CodeMap::made(&[(BUILTIN_CB, builtin_cb), (RETURN_FROM_X86_ADDR32, marker)]);
+    ctx.cpu.regs.esp = STACK - 0x20;
+    ctx.stack_top = STACK;
+    ctx.depth = 3;
+    ctx.push32(0xdead_0004);
+    unsafe extern "C-unwind" fn enter_tramp(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        let w = unsafe { crate::tcir::tcir_call(st, BUILTIN_CB) };
+        assert_eq!(
+            crate::exit_kind::unpack(w),
+            (crate::exit_kind::EXIT_JUMP, TARGET)
+        );
+        crate::exit_kind::pack(crate::exit_kind::EXIT_RET, TARGET)
+    }
+    let pc = crate::tcir::enter(&mut ctx, 0x3300, 0x3300, enter_tramp);
+    assert_eq!(pc, TARGET);
+    assert_eq!(ctx.depth, 3, "ctx.depth must be restored on CallbackJump");
+    assert_eq!(
+        ctx.jump_frame, 0,
+        "ctx.jump_frame must be cleared on CallbackJump"
+    );
+    assert_eq!(ctx.callback_unwind_depth, 0);
+}

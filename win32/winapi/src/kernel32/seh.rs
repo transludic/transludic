@@ -19,12 +19,8 @@ const EH_EXIT_UNWIND: u32 = 4;
 const STATUS_UNWIND: u32 = 0xc000_0027;
 const CXX_EXCEPTION: u32 = 0xe06d_7363;
 
-/// Where handlers called by RaiseException return to (see program::run).
-pub const SEH_AFTER_HANDLER: u32 = 0xfafa_0001;
-/// The handler of the dispatcher's own registration frame (see call_handler).
+/// The handler of the dispatcher's own registration frame (see `dispatch_nested`).
 pub const SEH_NESTED_HANDLER: u32 = 0xfafa_0002;
-/// Where vectored exception handlers called by the dispatcher return to (see call_vectored).
-pub const VEH_AFTER_HANDLER: u32 = 0xfafa_0009;
 /// Where 64-bit vectored exception handlers return to (see call_vectored64).
 pub const VEH64_AFTER_HANDLER: u32 = 0xfafa_000a;
 
@@ -126,64 +122,6 @@ fn describe(ctx: &Context, record: u32) -> String {
         }
     }
     s
-}
-
-/// Set up the call of `frame`'s handler for the exception dispatch whose record is at `base`,
-/// returning the handler's address.
-fn call_handler(ctx: &mut Context, base: u32, frame: u32) -> u32 {
-    if is_chain_end(frame) {
-        let what = describe(ctx, base);
-        panic!("unhandled {what}");
-    }
-    let state = base + RECORD_SIZE + CONTEXT_SIZE;
-    ctx.memory.write::<u32>(state, frame);
-    let handler = ctx.memory.read::<u32>(frame + 4);
-    // Like Windows' dispatcher, register a frame of our own while the handler runs: the
-    // Visual C++ runtime relies on it (_UnwindNestedFrames saves and re-links fs:[0] around
-    // RtlUnwind, and _JumpToContinuation unlinks one frame, "NT's frame", before resuming).
-    let d = state + STATE_DISPATCHER_FRAME;
-    let head = chain_head(ctx);
-    ctx.memory.write::<u32>(d, head);
-    ctx.memory.write::<u32>(d + 4, SEH_NESTED_HANDLER);
-    set_chain_head(ctx, d);
-    ctx.cpu.regs.esp = base;
-    // handler(record, frame, context, dispatcher_context), cdecl.
-    ctx.push32(state + 4);
-    ctx.push32(base + RECORD_SIZE);
-    ctx.push32(frame);
-    ctx.push32(base);
-    ctx.push32(SEH_AFTER_HANDLER);
-    handler
-}
-
-/// Raise an exception: build its record and context below the stack and start calling the
-/// handlers. `ret` is where RaiseException would return to, `esp_after` the stack pointer
-/// after it returns.
-pub(crate) fn raise(
-    ctx: &mut Context,
-    code: u32,
-    flags: u32,
-    args: &[u32],
-    ret: u32,
-    esp_after: u32,
-) -> u32 {
-    raise_with(ctx, code, flags, args, ret, esp_after, false)
-}
-
-/// RtlRaiseStatus (EnterCriticalSection's raise): `raise`, but a vectored handler continuing the
-/// exception doesn't resume the raiser: the same record is dispatched again from the first
-/// vectored handler, as Wine's raise_status loops `for (;;) RtlRaiseException(&rec)` and never
-/// returns.
-// Wine: dlls/ntdll/exception.c raise_status, RtlRaiseStatus
-pub(crate) fn raise_status(
-    ctx: &mut Context,
-    code: u32,
-    flags: u32,
-    args: &[u32],
-    ret: u32,
-    esp_after: u32,
-) -> u32 {
-    raise_with(ctx, code, flags, args, ret, esp_after, true)
 }
 
 /// Outcome of nested exception dispatch (`dispatch_exception` / `dispatch_status`).
@@ -411,19 +349,6 @@ fn dispatch_nested(
     }
 }
 
-fn raise_with(
-    ctx: &mut Context,
-    code: u32,
-    flags: u32,
-    args: &[u32],
-    ret: u32,
-    esp_after: u32,
-    reraise: bool,
-) -> u32 {
-    let base = prepare_dispatch(ctx, code, flags, args, ret, esp_after, reraise);
-    call_vectored(ctx, base, 0)
-}
-
 // ---- vectored exception handlers
 //
 // provenance: wine-informed dlls/ntdll/exception.c add_vectored_handler, remove_vectored_handler,
@@ -461,45 +386,6 @@ fn release(v: &mut [Veh], i: usize) -> bool {
     })
 }
 
-/// Set up the call of the vectored handler at `index` (or, past the last, of the fs:[0] chain's
-/// head) for the dispatch whose record is at `base`, returning its address.
-fn call_vectored(ctx: &mut Context, base: u32, index: usize) -> u32 {
-    let picked = {
-        let mut v = vectored();
-        let mut i = index;
-        loop {
-            match v.get_mut(i) {
-                Some(e) if e.func == 0 => {
-                    // Windows and Wine call it and fault in the dispatcher; returning here would
-                    // leave the program with esp inside the exception's frame.
-                    crate::faked::faked!(
-                        "kernel32",
-                        "vectored exception handler NULL: skipped (Windows: an access violation in the dispatcher)"
-                    );
-                    i = i.saturating_add(1);
-                }
-                Some(e) => {
-                    e.count = e.count.saturating_add(1);
-                    break Some((e.handle, e.func));
-                }
-                None => break None,
-            }
-        }
-    };
-    let Some((handle, func)) = picked else {
-        let head = chain_head(ctx);
-        return call_handler(ctx, base, head);
-    };
-    let state = base.wrapping_add(RECORD_SIZE + CONTEXT_SIZE);
-    ctx.memory
-        .write::<u32>(state.wrapping_add(STATE_VEH), handle);
-    ctx.cpu.regs.esp = base;
-    // handler(EXCEPTION_POINTERS *), stdcall: on return esp is `base` again.
-    ctx.push32(state.wrapping_add(STATE_POINTERS));
-    ctx.push32(VEH_AFTER_HANDLER);
-    func
-}
-
 /// Restore GPRs and flags from the (possibly edited) CONTEXT at `c`, returning `(eip, esp)`.
 fn restore_context_regs(ctx: &mut Context, c: u32) -> (u32, u32) {
     let m = &ctx.memory;
@@ -517,52 +403,6 @@ fn restore_context_regs(ctx: &mut Context, c: u32) -> (u32, u32) {
     let esp = r.esp;
     ctx.cpu.flags = runtime::Flags::from_bits_truncate(eflags);
     (eip, esp)
-}
-
-/// Resume after an exception with the (possibly edited) CONTEXT at `c`.
-fn continue_with_context(ctx: &mut Context, c: u32) -> Cont {
-    let (eip, _) = restore_context_regs(ctx, c);
-    ctx.indirect32(eip)
-}
-
-/// Where a vectored handler returns to: act on its verdict in eax.
-pub fn veh_after_handler(ctx: &mut Context) -> Cont {
-    // The handler popped our address and its argument: esp is the dispatch's base again.
-    let base = ctx.cpu.regs.esp;
-    let state = base.wrapping_add(RECORD_SIZE + CONTEXT_SIZE);
-    let handle = ctx.memory.read::<u32>(state.wrapping_add(STATE_VEH));
-    // The next handler: the one after this one (still listed: its running call holds a
-    // reference), found by handle, whatever the handler added or removed meanwhile.
-    let (next, free) = {
-        let mut v = vectored();
-        match v.iter().position(|e| e.handle == handle) {
-            Some(i) => {
-                if release(&mut v, i) {
-                    // Removed while it ran: gone now.
-                    v.remove(i);
-                    (i, true)
-                } else {
-                    (i.saturating_add(1), false)
-                }
-            }
-            None => (v.len(), false),
-        }
-    };
-    if free {
-        crate::d3dim::heap_free(ctx, handle);
-    }
-    if ctx.cpu.regs.eax == EXCEPTION_CONTINUE_EXECUTION {
-        if ctx.memory.read::<u32>(state.wrapping_add(STATE_RERAISE)) != 0 {
-            // RtlRaiseStatus never returns: the same record again, from the first handler.
-            // (Wine's loop captures a fresh context there; this one keeps the handler's edits.)
-            log::info!("RaiseException (RtlRaiseStatus, continued): raised again");
-            let to = call_vectored(ctx, base, 0);
-            return ctx.indirect32(to);
-        }
-        return continue_with_context(ctx, base.wrapping_add(RECORD_SIZE));
-    }
-    let to = call_vectored(ctx, base, next);
-    ctx.indirect32(to)
 }
 
 /// AddVectoredExceptionHandler: a handle (non-NULL) for RemoveVectoredExceptionHandler, NULL
@@ -899,37 +739,6 @@ pub fn RaiseException_stdcall(ctx: &mut Context) -> Cont {
         DispatchResult::Transfer(target) => ctx.redirect = target,
     }
     Cont(Context::return_from_x86, 0)
-}
-
-/// Where a handler called by RaiseException returns to: act on its verdict in eax.
-pub fn seh_after_handler(ctx: &mut Context) -> Cont {
-    // The handler's `ret` popped our address; its cdecl arguments are still on the stack.
-    let base = ctx.memory.read::<u32>(ctx.cpu.regs.esp);
-    let state = base + RECORD_SIZE + CONTEXT_SIZE;
-    let frame = ctx.memory.read::<u32>(state);
-    // Unlink the dispatcher's frame (see call_handler).
-    let d = state + STATE_DISPATCHER_FRAME;
-    let next = ctx.memory.read::<u32>(d);
-    set_chain_head(ctx, next);
-    match ctx.cpu.regs.eax {
-        1 => {
-            // ExceptionContinueSearch: on to the next frame.
-            let next = ctx.memory.read::<u32>(frame);
-            let handler = call_handler(ctx, base, next);
-            ctx.indirect32(handler)
-        }
-        0 => {
-            // ExceptionContinueExecution: resume with the (possibly edited) context.
-            if ctx.memory.read::<u32>(base + 4) & EXCEPTION_NONCONTINUABLE != 0 {
-                panic!("handler continued a noncontinuable {}", describe(ctx, base));
-            }
-            continue_with_context(ctx, base + RECORD_SIZE)
-        }
-        d => panic!(
-            "exception handler disposition {d} for {}",
-            describe(ctx, base)
-        ),
-    }
 }
 
 /// The dispatcher frame's handler: nothing to do, for exceptions or unwinds.

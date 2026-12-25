@@ -1662,13 +1662,6 @@ kernel32/seh.rs::RtlUnwind::arith::base+o 1
 kernel32/seh.rs::RtlUnwind::arith::ctx_addr+CONTEXT_SIZE 1
 kernel32/seh.rs::RtlUnwind::arith::frame+4 1
 kernel32/seh.rs::RtlUnwind::arith::record+4 2
-kernel32/seh.rs::call_handler::arith::base+RECORD_SIZE 1
-kernel32/seh.rs::call_handler::arith::base+RECORD_SIZE+CONTEXT_SIZE 1
-kernel32/seh.rs::call_handler::arith::d+4 1
-kernel32/seh.rs::call_handler::arith::frame+4 1
-kernel32/seh.rs::call_handler::arith::state+4 1
-kernel32/seh.rs::call_handler::arith::state+STATE_DISPATCHER_FRAME 1
-kernel32/seh.rs::call_handler::explicit::panic!("unhandled{what}") 1
 kernel32/seh.rs::describe::arith::ct+4 1
 kernel32/seh.rs::describe::arith::record+12 1
 kernel32/seh.rs::describe::arith::record+16 1
@@ -1680,12 +1673,6 @@ kernel32/seh.rs::describe::arith::types+4 1
 kernel32/seh.rs::describe::unwrap::write!(s,"(C++{})",ctx.memory.read_str(td+8)).unwrap() 1 # fmt::Write to a String never returns Err, and the arguments' Display and Debug don't either
 kernel32/seh.rs::describe::unwrap::write!(s,":{:?}",msg.chars().take(200).collect::<String>()).unwrap() 1 # fmt::Write to a String never returns Err, and the arguments' Display and Debug don't either
 kernel32/seh.rs::describe::unwrap::write!(s,"exception{code:#010x}at{address:#x}").unwrap() 1 # fmt::Write to a String never returns Err, and the arguments' Display and Debug don't either
-kernel32/seh.rs::seh_after_handler::arith::base+4 1
-kernel32/seh.rs::seh_after_handler::arith::base+RECORD_SIZE 1
-kernel32/seh.rs::seh_after_handler::arith::base+RECORD_SIZE+CONTEXT_SIZE 1
-kernel32/seh.rs::seh_after_handler::arith::state+STATE_DISPATCHER_FRAME 1
-kernel32/seh.rs::seh_after_handler::explicit::panic!("exceptionhandlerdisposition{d}for{}",describe(ctx,base)) 1
-kernel32/seh.rs::seh_after_handler::explicit::panic!("handlercontinuedanoncontinuable{}",describe(ctx,base)) 1
 kernel32/seh.rs::tests::exception_description::slice-api::.copy_from_slice(ty.as_bytes()) 1 # a unit test's own fixed addresses and string
 kernel32/seh.rs::write_context::arith::at+o 2
 kernel32/state.rs::init_state::unwrap::STATE.lock().unwrap() 1

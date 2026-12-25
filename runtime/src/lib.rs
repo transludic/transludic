@@ -306,6 +306,7 @@ impl Context {
             self.stack_top = target_esp;
         }
         let _top_guard = StackTopGuard(&raw mut self.stack_top, prev_top);
+        self.jump_frame = 0;
         let _guest = interrupt::guest_run();
         code_epoch::bump(code_epoch::Site::Enter);
         struct AttentionEspReset(*mut Option<u32>, bool);
@@ -362,6 +363,7 @@ impl Context {
                     if self.callback_unwind_depth > 0 {
                         self.unwinding = false;
                         self.jumped = false;
+                        self.jump_frame = 0;
                         std::panic::resume_unwind(Box::new(CallbackJump { target: f.1 }));
                     }
                     if self.in_attention {
@@ -372,6 +374,9 @@ impl Context {
             }
         }
         drop(_attn_esp_reset);
+        if !self.in_attention {
+            self.jump_frame = 0;
+        }
     }
 
     /// Run an exception handler (VEH, SEH frame handler, or C++ catch funclet) nested on top of
@@ -380,6 +385,7 @@ impl Context {
     /// non-locally (`__except`, C++ catch continuation, `longjmp`, or thread termination).
     pub fn call_seh_handler(&mut self, mut f: Cont, args: &[u32]) -> Result<(), u32> {
         let target_esp = self.cpu.regs.esp;
+        self.jump_frame = 0;
         for &arg in args.iter().rev() {
             self.push32(arg);
         }
@@ -422,6 +428,7 @@ impl Context {
                 }
             }
         }
+        self.jump_frame = 0;
         Ok(())
     }
 
@@ -431,6 +438,7 @@ impl Context {
         let pc = self.cont_pc;
         self.unwinding = false;
         self.jumped = false;
+        self.jump_frame = 0;
         if self.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             let w = interrupt::serve_attention(self, pc);
             if w != 0 {

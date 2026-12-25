@@ -12,22 +12,40 @@
 //! loops on RtlRaiseException and never returns).
 
 use super::*;
-use crate::test_util::{
-    CALLBACK_1, CALLBACK_2, CALLBACK_3, CALLBACK_C, ON_CALLBACK, context, in_own_process,
-};
+use crate::test_util::{CALLBACK_1, CALLBACK_C, ON_CALLBACK, context, in_own_process};
 use std::{cell::RefCell, rc::Rc};
 
 const CS: u32 = 0x2000;
 const FS: u32 = 0x5000;
 const FRAME: u32 = 0x5100;
-// Handler addresses the test context's code map has (veh_after_handler resolves them), each
-// distinct, so a check of which one is called tells them apart.
+// Distinct 1-arg stdcall VEH handler addresses (`VEH` uses `CALLBACK_1`; `VEH2` and `VEH3` are
+// registered in `setup()` with the same 1-arg stdcall convention).
 const VEH: u32 = CALLBACK_1;
-const VEH2: u32 = CALLBACK_3;
-const VEH3: u32 = CALLBACK_2;
+const VEH2: u32 = 0x40_1000;
+const VEH3: u32 = 0x40_2000;
+
+fn veh_cb<const ADDR: u32>(ctx: &mut runtime::Context) -> runtime::Cont {
+    let esp = ctx.cpu.regs.esp;
+    let ret = ctx.memory.read::<u32>(esp);
+    let arg0 = ctx.memory.read::<u32>(esp + 4);
+    let mut f = ON_CALLBACK.with(|c| c.borrow_mut().take());
+    if let Some(f) = f.as_mut() {
+        f(ctx, ADDR, [arg0, 0, 0, 0, 0]);
+    }
+    ON_CALLBACK.with(|c| *c.borrow_mut() = f);
+    ctx.cpu.regs.esp = esp + 8; // stdcall(EXCEPTION_POINTERS*) pops return address + 1 arg
+    ctx.indirect32(ret)
+}
 
 fn setup() -> runtime::Context {
     let mut ctx = context();
+    ctx.blocks = runtime::CodeMap::join([
+        ctx.blocks,
+        runtime::CodeMap::made(&[
+            (VEH2, veh_cb::<VEH2> as runtime::ContFn),
+            (VEH3, veh_cb::<VEH3> as runtime::ContFn),
+        ]),
+    ]);
     init_state(0x40_0000, 0..0);
     lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
     ctx.thread_id = 1;
@@ -159,27 +177,6 @@ fn zeroed_section_is_entered() {
     );
 }
 
-/// The handle of the vectored handler a dispatch is calling (seh.rs: the dispatch state after
-/// the record (80 bytes) and context (0x2cc), the running handler's handle at 24), from the
-/// handler's esp (its return address and argument pushed above the dispatch's base).
-fn running(ctx: &runtime::Context) -> u32 {
-    let base = ctx.cpu.regs.esp.wrapping_add(8);
-    ctx.memory.read::<u32>(base + 80 + 0x2cc + 24)
-}
-
-/// The running handler searches on (returns 0): the handle of the next one called, or 0 when
-/// the fs:[0] chain is next.
-fn search_on(ctx: &mut runtime::Context) -> u32 {
-    ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
-    ctx.cpu.regs.eax = 0;
-    veh_after_handler(ctx);
-    if ctx.memory.read::<u32>(ctx.cpu.regs.esp) == VEH_AFTER_HANDLER {
-        running(ctx)
-    } else {
-        0
-    }
-}
-
 /// The dispatch goes on after the running handler whatever it adds or removes (Wine
 /// call_vectored_handlers: list_next of the running entry, which its reference keeps listed): a
 /// handler added at the head meanwhile isn't called, the running one isn't called twice, and one
@@ -196,19 +193,33 @@ fn dispatch_goes_on_after_the_running_handler() {
             let a = AddVectoredExceptionHandler(&mut ctx, 0, VEH);
             let b = AddVectoredExceptionHandler(&mut ctx, 0, VEH2);
             let esp = ctx.cpu.regs.esp;
-            assert_eq!(raise(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp), VEH);
-            assert_eq!(running(&ctx), a);
-            // A adds C at the head, then searches on: B, not A again.
-            let c = AddVectoredExceptionHandler(&mut ctx, 1, VEH3);
-            assert_eq!(search_on(&mut ctx), b);
-            // B removes itself while it runs: still TRUE; the search goes on to the chain.
-            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, b), 1);
-            assert_eq!(search_on(&mut ctx), 0);
-            assert_eq!(
-                ctx.memory.read::<u32>(ctx.cpu.regs.esp),
-                SEH_AFTER_HANDLER,
-                "the fs:[0] chain after the last vectored handler"
-            );
+            let order = Rc::new(RefCell::new(Vec::<u32>::new()));
+            let added_c = Rc::new(RefCell::new(0u32));
+            let ord = order.clone();
+            let c_cell = added_c.clone();
+            ON_CALLBACK.with(|cb| {
+                *cb.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                    ord.borrow_mut().push(addr);
+                    if addr == VEH {
+                        // A adds C at the head, then searches on: B, not A again and not C.
+                        *c_cell.borrow_mut() = AddVectoredExceptionHandler(ctx, 1, VEH3);
+                        ctx.cpu.regs.eax = 0;
+                    } else if addr == VEH2 {
+                        // B removes itself while it runs: still TRUE; the search goes on to the chain.
+                        assert_eq!(RemoveVectoredExceptionHandler(ctx, b), 1);
+                        ctx.cpu.regs.eax = 0;
+                    } else if addr == CALLBACK_C {
+                        // fs:[0] chain after the last vectored handler: continue execution.
+                        ctx.cpu.regs.eax = 0;
+                    }
+                }));
+            });
+            let res = dispatch_exception(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp);
+            ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+            assert_eq!(res, DispatchResult::ContinueHere);
+            assert_eq!(*order.borrow(), vec![VEH, VEH2, CALLBACK_C]);
+            let c = *added_c.borrow();
+            assert_ne!(c, 0);
             // B is gone once it returned; A and C stay.
             assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, b), 0);
             assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, a), 1);
@@ -219,9 +230,23 @@ fn dispatch_goes_on_after_the_running_handler() {
             let a = AddVectoredExceptionHandler(&mut ctx, 0, VEH);
             let b = AddVectoredExceptionHandler(&mut ctx, 0, VEH2);
             let esp = ctx.cpu.regs.esp;
-            assert_eq!(raise(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp), VEH);
-            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, a), 1);
-            assert_eq!(search_on(&mut ctx), b);
+            let order = Rc::new(RefCell::new(Vec::<u32>::new()));
+            let ord = order.clone();
+            ON_CALLBACK.with(|cb| {
+                *cb.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                    ord.borrow_mut().push(addr);
+                    if addr == VEH {
+                        assert_eq!(RemoveVectoredExceptionHandler(ctx, a), 1);
+                        ctx.cpu.regs.eax = 0;
+                    } else if addr == VEH2 {
+                        ctx.cpu.regs.eax = 0xffff_ffff; // EXCEPTION_CONTINUE_EXECUTION
+                    }
+                }));
+            });
+            let res = dispatch_exception(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp);
+            ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+            assert_eq!(res, DispatchResult::ContinueHere);
+            assert_eq!(*order.borrow(), vec![VEH, VEH2]);
             assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, a), 0);
             assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, b), 1);
         },
@@ -239,14 +264,36 @@ fn null_vectored_handler_is_skipped() {
             let n = AddVectoredExceptionHandler(&mut ctx, 0, 0);
             assert_ne!(n, 0);
             let esp = ctx.cpu.regs.esp;
-            let to = raise(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp);
-            assert_eq!(to, CALLBACK_C, "the frame handler");
-            assert_eq!(ctx.memory.read::<u32>(ctx.cpu.regs.esp), SEH_AFTER_HANDLER);
-            // A NULL one ahead of a real one: the real one.
+            let order = Rc::new(RefCell::new(Vec::<u32>::new()));
+            let ord = order.clone();
+            ON_CALLBACK.with(|cb| {
+                *cb.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                    ord.borrow_mut().push(addr);
+                    ctx.cpu.regs.eax = 0; // ExceptionContinueExecution on the frame handler
+                }));
+            });
+            let res = dispatch_exception(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp);
+            ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+            assert_eq!(res, DispatchResult::ContinueHere);
+            assert_eq!(*order.borrow(), vec![CALLBACK_C], "the frame handler");
+
+            // A NULL one ahead of a real one: the real one runs.
             let n2 = AddVectoredExceptionHandler(&mut ctx, 0, VEH2);
             let esp = ctx.cpu.regs.esp;
-            assert_eq!(raise(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp), VEH2);
-            assert_eq!(running(&ctx), n2);
+            order.borrow_mut().clear();
+            let ord = order.clone();
+            ON_CALLBACK.with(|cb| {
+                *cb.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                    ord.borrow_mut().push(addr);
+                    ctx.cpu.regs.eax = 0xffff_ffff; // EXCEPTION_CONTINUE_EXECUTION
+                }));
+            });
+            let res = dispatch_exception(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp);
+            ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+            assert_eq!(res, DispatchResult::ContinueHere);
+            assert_eq!(*order.borrow(), vec![VEH2]);
+            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, n), 1);
+            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, n2), 1);
         },
     );
 }

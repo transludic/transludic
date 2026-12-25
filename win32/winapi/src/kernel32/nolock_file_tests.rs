@@ -596,3 +596,279 @@ fn same_handle_read_query_close_and_exclusive_open_serialize() {
         },
     );
 }
+
+/// H21 (file I/O wait): when a back-to-back `IoWaiting` starts with `waiting = false` before a
+/// waiting thread enters `wait_io_clear`, `wait_io_clear` must set `waiting = true` on every
+/// pass inside the CV loop so `IoWaiting::drop` always notifies instead of stranding the waiter.
+#[test]
+fn h21_back_to_back_io_wait_never_strands_waiter() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h21_back_to_back_io_wait_never_strands_waiter"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let (_mem, dir) = setup_mem_and_dir("h21_io");
+            // Ensure `threaded() == true` so `start_io_wait` creates a real `IoWaiting`.
+            let _keep_threaded = spawn_guest_worker(|| {});
+            let _ = _keep_threaded.join();
+            // Spawn a parked helper to keep `threaded() == true` while running the handoff.
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            let helper = spawn_guest_worker(move || {
+                let _ = stop_rx.recv();
+            });
+
+            const H: u32 = 0x1234;
+            let io_fresh = super::file::start_io_wait(H).expect("parallel+threaded IoWaiting");
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            *super::file::TEST_WAIT_IO_HOOK.lock().unwrap() = Some(Box::new(move || {
+                let _ = entered_tx.send(());
+            }));
+
+            let waiter = std::thread::spawn(move || {
+                super::file::wait_io_clear(H);
+                let _ = done_tx.send(());
+            });
+
+            // `entered_tx` fires while `wait_io_clear` holds `IO_WAITING.handles` right before
+            // `cv.wait`. Dropping `io_fresh` then blocks on `IO_WAITING.handles` until the waiter
+            // is atomically inside `cv.wait`, forcing the exact H21 lost-wakeup interleaving.
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(io_fresh);
+
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("H21: wait_io_clear stranded because waiting was not set inside CV loop");
+            waiter.join().unwrap();
+            *super::file::TEST_WAIT_IO_HOOK.lock().unwrap() = None;
+            let _ = stop_tx.send(());
+            helper.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// H21 (share.rs open wait): when a back-to-back `Opening` starts with `waiting = false` before
+/// a waiting thread enters `wait_open_clear`, `wait_open_clear` must set `waiting = true` inside
+/// the CV loop so `Opening::drop` always notifies instead of stranding the waiter.
+#[test]
+fn h21_back_to_back_open_wait_never_strands_waiter() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h21_back_to_back_open_wait_never_strands_waiter"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let (_mem, dir) = setup_mem_and_dir("h21_open");
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            let helper = spawn_guest_worker(move || {
+                let _ = stop_rx.recv();
+            });
+
+            let name = "h21_target.bin";
+            let open_fresh = super::share::begin_open(name).expect("parallel+threaded Opening");
+            let key = std::fs::canonicalize(".")
+                .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                .join(name)
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            // Resolve through `share::key` implicitly by checking the recorded opening name:
+            // reuse `begin_open`'s exact key by calling `wait_open_clear` via a fresh key match.
+            // Better: `share::begin_open` uses `key(name)`; verify `wait_open_clear` matches it.
+            let _ = key;
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            *super::share::TEST_WAIT_OPEN_HOOK.lock().unwrap() = Some(Box::new(move || {
+                let _ = entered_tx.send(());
+            }));
+
+            let waiter = std::thread::spawn(move || {
+                let k = super::share::test_key(name);
+                super::share::wait_open_clear(&k);
+                let _ = done_tx.send(());
+            });
+
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(open_fresh);
+
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("H21: wait_open_clear stranded because waiting was not set inside CV loop");
+            waiter.join().unwrap();
+            *super::share::TEST_WAIT_OPEN_HOOK.lock().unwrap() = None;
+            let _ = stop_tx.send(());
+            helper.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// H29: `CloseHandle` must keep one `kernel32::State` lock across `take_duplicate` and object
+/// removal (`close_deferred_with`) so a concurrent `DuplicateHandle` cannot slip in between,
+/// report success on a destroyed handle, or leak a stale `DUPLICATES` entry.
+#[test]
+fn h29_close_handle_and_duplicate_handle_are_atomic() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h29_close_handle_and_duplicate_handle_are_atomic"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let (mut mem, dir) = setup_mem_and_dir("h29");
+            write_cstr(&mut mem, 0x5_0000, "h29.bin");
+
+            // Part 1: Deterministic hook ordering between `take_duplicate` and `close_deferred_with`.
+            {
+                let mut main_ctx = context();
+                main_ctx.memory = mem.unsafe_clone();
+                main_ctx.thread_id = 1;
+                let h = call_stdcall(
+                    &mut main_ctx,
+                    STACK,
+                    super::CreateFileA_stdcall,
+                    &[0x5_0000, 0xc000_0000, 3, 0, 2, 0x80, 0],
+                );
+                assert_ne!(h, u32::MAX);
+
+                let (go_tx, go_rx) = mpsc::channel();
+                let (dup_done_tx, dup_done_rx) = mpsc::channel();
+                let wmem = mem.unsafe_clone();
+                let dup_thread = spawn_guest_worker(move || {
+                    go_rx.recv().unwrap();
+                    let mut w = context();
+                    w.memory = wmem;
+                    w.thread_id = 2;
+                    let ok = call_stdcall(
+                        &mut w,
+                        STACK + 0x1_0000,
+                        super::DuplicateHandle_stdcall,
+                        &[0xffff_ffff, h, 0xffff_ffff, 0x6_0000, 0, 0, 2],
+                    );
+                    let _ = dup_done_tx.send(ok);
+                });
+
+                let dup_finished_early = Arc::new(AtomicBool::new(false));
+                let dup_finished_early_hook = dup_finished_early.clone();
+                let (hook_check_tx, hook_check_rx) = mpsc::channel();
+                *super::file::TEST_CLOSE_AFTER_DUP_HOOK.lock().unwrap() =
+                    Some(Box::new(move || {
+                        let _ = go_tx.send(());
+                        // Give the worker plenty of time to try to sneak into `DuplicateHandle`.
+                        // With H29 fixed, `CloseHandle` still holds `kernel32::State`, so
+                        // `DuplicateHandle` MUST stay blocked until `CloseHandle` detaches `h`.
+                        if hook_check_rx
+                            .recv_timeout(Duration::from_millis(40))
+                            .is_ok()
+                        {
+                            dup_finished_early_hook.store(true, Ordering::SeqCst);
+                        }
+                    }));
+
+                // Bridge `dup_done_rx` to `hook_check_tx` so the hook sees if DuplicateHandle
+                // returns before `close_deferred_with` finishes.
+                let (result_tx, result_rx) = mpsc::channel();
+                let observer = std::thread::spawn(move || {
+                    let ok = dup_done_rx.recv().unwrap();
+                    let _ = hook_check_tx.send(());
+                    let _ = result_tx.send(ok);
+                });
+
+                assert_eq!(
+                    call_stdcall(&mut main_ctx, STACK, super::CloseHandle_stdcall, &[h]),
+                    1
+                );
+                *super::file::TEST_CLOSE_AFTER_DUP_HOOK.lock().unwrap() = None;
+                let dup_ok = result_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                dup_thread.join().unwrap();
+                observer.join().unwrap();
+
+                assert!(
+                    !dup_finished_early.load(Ordering::SeqCst),
+                    "H29: DuplicateHandle ran between CloseHandle's take_duplicate and close_deferred"
+                );
+                assert_eq!(
+                    dup_ok, 0,
+                    "H29: DuplicateHandle must fail with ERROR_INVALID_HANDLE after CloseHandle"
+                );
+                assert!(
+                    !super::file::take_duplicate(h),
+                    "H29: failed DuplicateHandle must not leak a DUPLICATES entry"
+                );
+            }
+
+            // Part 2: Concurrent DuplicateHandle vs CloseHandle stress invariant check.
+            for round in 0..50u32 {
+                let fname = format!("h29_r{round}.bin");
+                write_cstr(&mut mem, 0x5_0100, &fname);
+                let mut main_ctx = context();
+                main_ctx.memory = mem.unsafe_clone();
+                main_ctx.thread_id = 1;
+                let h = call_stdcall(
+                    &mut main_ctx,
+                    STACK,
+                    super::CreateFileA_stdcall,
+                    &[0x5_0100, 0xc000_0000, 3, 0, 2, 0x80, 0],
+                );
+                assert_ne!(h, u32::MAX);
+
+                let bar = Arc::new(Barrier::new(2));
+                let bar_w = bar.clone();
+                let wmem = mem.unsafe_clone();
+                let worker = spawn_guest_worker(move || {
+                    let mut w = context();
+                    w.memory = wmem;
+                    w.thread_id = 3;
+                    let sp = STACK + 0x2_0000;
+                    bar_w.wait();
+                    let ok = call_stdcall(
+                        &mut w,
+                        sp,
+                        super::DuplicateHandle_stdcall,
+                        &[0xffff_ffff, h, 0xffff_ffff, 0x6_0100, 0, 0, 2],
+                    );
+                    if ok == 1 {
+                        let dup_h = w.memory.read::<u32>(0x6_0100);
+                        w.memory[0x6_0200..0x6_0204].copy_from_slice(b"ok!!");
+                        assert_eq!(
+                            call_stdcall(
+                                &mut w,
+                                sp,
+                                super::WriteFile_stdcall,
+                                &[dup_h, 0x6_0200, 4, 0x6_0210, 0]
+                            ),
+                            1,
+                            "round {round}: duplicated handle destroyed out from under DuplicateHandle"
+                        );
+                        assert_eq!(
+                            call_stdcall(&mut w, sp, super::CloseHandle_stdcall, &[dup_h]),
+                            1
+                        );
+                    }
+                });
+
+                bar.wait();
+                assert_eq!(
+                    call_stdcall(&mut main_ctx, STACK, super::CloseHandle_stdcall, &[h]),
+                    1
+                );
+                worker.join().unwrap();
+                assert!(!super::file::take_duplicate(h));
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
