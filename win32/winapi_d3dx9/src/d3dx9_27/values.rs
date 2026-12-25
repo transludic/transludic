@@ -465,18 +465,65 @@ impl Effect {
         Ok(self.at(p, 0))
     }
 
-    /// Where SetRawValue's bytes `offset..offset + len` of parameter `p` land, as Microsoft's
-    /// d3dx9_27 writes them (tools/wineprobe/d3dx9_effect_consts.ms-d3dx9_27.txt and
-    /// d3dx9_effect_raw.ms-d3dx9_27.txt; issue 976): leaf by leaf through the parameter's
-    /// top-level parameter (a struct's members, an array's elements), then on into the next
-    /// top-level parameters while each starts where the last ended and is numeric and not a
-    /// struct (the probe's a -> b -> c). Walked lazily, only as far as the write reaches.
-    /// Returns the leaves written (with their byte ranges), how many bytes land, and why the
-    /// walk stopped short (None: all of them land, or none because the offset is past the
-    /// top-level parameter's end, where Microsoft's writes change no parameter: "SetRawValue(w,
-    /// 56,8)" and "(w,72,16)").
+    /// The leaves of the effect's raw value image in Microsoft's d3dx9_27 order, each with the
+    /// 16-byte slots it takes. SetRawValue and its GetValue read-back treat the effect's values as
+    /// the image of the constant registers (tools/wineprobe/d3dx9_effect_raw_names.ms-d3dx9_27.txt,
+    /// d3dx9_effect_raw_order and d3dx9_effect_consts, issues 976 and 1238):
+    /// - the top-level parameters in three groups, each in declaration order: matrices, then
+    ///   scalars and vectors (and arrays of them), then structs (and arrays of them);
+    /// - a struct's members and an array's elements in order;
+    /// - a scalar or vector (each array element) takes one slot, a matrix four (one per column,
+    ///   whatever its size, as float2x2 in a struct shows), `m[r][c]` at float `4 * c + r`.
+    /// Objects are not in the image (where Microsoft puts them isn't recorded).
+    fn raw_image(&self) -> Vec<RawLeaf> {
+        let mut tops: Vec<usize> = self
+            .top
+            .iter()
+            .copied()
+            .filter(|&t| self.params.get(t).is_some_and(|x| x.class != PC_OBJECT))
+            .collect();
+        tops.sort_by_key(|&t| match self.params[t].class {
+            PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => 0,
+            PC_STRUCT => 2,
+            _ => 1,
+        });
+        let mut image = Vec::new();
+        let mut slot = 0usize;
+        let mut stack: Vec<usize> = Vec::new();
+        for top in tops {
+            stack.push(top);
+            while let Some(l) = stack.pop() {
+                let Some(y) = self.params.get(l) else {
+                    continue;
+                };
+                if !y.members.is_empty() {
+                    stack.extend(y.members.iter().rev());
+                    continue;
+                }
+                let slots = match y.class {
+                    PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => 4,
+                    PC_SCALAR | PC_VECTOR => 1,
+                    _ => continue,
+                };
+                image.push(RawLeaf { leaf: l, slot });
+                slot = slot.saturating_add(slots);
+            }
+        }
+        image.push(RawLeaf {
+            leaf: usize::MAX,
+            slot,
+        });
+        image
+    }
+
+    /// Where SetRawValue's bytes `offset..offset + len` of parameter `p` land in the raw value
+    /// image (`raw_image`): from `offset` bytes into the image at `p`'s first leaf, as far as the
+    /// image goes. An offset past the end of `p`'s own slots changes nothing (S_OK):
+    /// "SetRawValue(w,56,8)" and "(w,72,16)" on a 48-byte w, "(v3,40,8)" on a float3[2] of 32
+    /// bytes in slots, where an offset equal to the size writes on into the next parameter
+    /// ("(v3,32,8)"; unrecorded for a member handle, whose own size is used).
     /// An object or a typed struct: D3DERR_INVALIDCALL.
-    fn raw_walk(&self, p: usize, offset: u32, len: usize) -> R<RawWalk> {
+    fn raw_place(&self, p: usize, offset: u32, len: usize) -> R<RawPlace> {
         let Some(q) = self.params.get(p) else {
             return Err(Fail::InvalidCall);
         };
@@ -488,174 +535,125 @@ impl Effect {
             );
             return Err(Fail::InvalidCall);
         }
-        let t = q.top.unwrap_or(p);
-        let start = q.data.saturating_add(offset as usize);
-        let end = start.saturating_add(len);
-        let mut walk = RawWalk {
-            segs: Vec::new(),
+        let image = self.raw_image();
+        let end = image.last().map_or(0, |l| l.slot).saturating_mul(16);
+        // p's leaves are the image's run from its first leaf to the first leaf after them.
+        let mut leaves: Vec<usize> = Vec::new();
+        let mut stack = vec![p];
+        while let Some(l) = stack.pop() {
+            match self.params.get(l) {
+                Some(y) if !y.members.is_empty() => stack.extend(y.members.iter().rev()),
+                Some(_) => leaves.push(l),
+                None => {}
+            }
+        }
+        leaves.sort_unstable();
+        let mut in_image = image
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| leaves.binary_search(&r.leaf).is_ok());
+        let first = in_image.next();
+        let count = first.map_or(0, |_| in_image.count().saturating_add(1));
+        let none = |start: usize| RawPlace {
+            image: Vec::new(),
             start,
             landed: 0,
             stop: None,
         };
-        let t_end = self
-            .params
-            .get(t)
-            .map_or(0, |x| x.data.saturating_add(x.bytes as usize));
-        if start >= t_end || len == 0 {
-            return Ok(walk);
+        let Some((at, f)) = first else {
+            return Ok(none(0));
+        };
+        let size = image
+            .get(at.saturating_add(count))
+            .map_or(0, |next| next.slot.saturating_sub(f.slot))
+            .saturating_mul(16);
+        let start = f.slot.saturating_mul(16).saturating_add(offset as usize);
+        if offset as usize > size || len == 0 {
+            return Ok(none(start));
         }
-        let first = self.top.iter().position(|&x| x == t).unwrap_or(usize::MAX);
-        let next = self
-            .top
-            .get(first.saturating_add(1)..)
-            .unwrap_or_default()
-            .iter()
-            .copied();
-        let mut at = start;
-        let mut prev_end = 0usize;
-        let mut stack: Vec<usize> = Vec::new();
-        'tops: for (n, top) in std::iter::once(t).chain(next).enumerate() {
-            let Some(x) = self.params.get(top) else { break };
-            if n > 0 {
-                if x.class == PC_OBJECT {
-                    walk.stop = Some(RawStop::Object);
-                    break;
-                }
-                if !x.members.is_empty() && x.element_count == 0 || x.class == PC_STRUCT {
-                    walk.stop = Some(RawStop::Struct);
-                    break;
-                }
-                if x.data != prev_end || at != prev_end {
-                    walk.stop = Some(RawStop::Gap);
-                    break;
-                }
-            }
-            prev_end = x.data.saturating_add(x.bytes as usize);
-            stack.clear();
-            stack.push(top);
-            while let Some(l) = stack.pop() {
-                let Some(y) = self.params.get(l) else {
-                    continue;
-                };
-                if !y.members.is_empty() {
-                    stack.extend(y.members.iter().rev());
-                    continue;
-                }
-                let (base, n) = (y.data, y.bytes as usize);
-                if n == 0 || base.saturating_add(n) <= at {
-                    continue; // before the write's start
-                }
-                if base > at {
-                    walk.stop = Some(RawStop::Gap);
-                    break 'tops;
-                }
-                if y.class == PC_OBJECT {
-                    walk.stop = Some(RawStop::Object);
-                    break 'tops;
-                }
-                let upto = base.saturating_add(n).min(end);
-                walk.segs.push(RawSeg {
-                    leaf: l,
-                    base,
-                    len: n,
-                    class: y.class,
-                    matrix: y.class == PC_MATRIX_ROWS && y.rows == 4 && y.columns == 4,
-                });
-                at = upto;
-                if at >= end {
-                    break 'tops;
-                }
-            }
-        }
-        walk.landed = at.saturating_sub(start);
-        if walk.landed < len && walk.stop.is_none() {
-            walk.stop = Some(RawStop::End);
-        }
-        Ok(walk)
+        let landed = len.min(end.saturating_sub(start));
+        Ok(RawPlace {
+            image,
+            start,
+            landed,
+            stop: (landed < len).then_some(RawStop::End),
+        })
     }
 
-    /// How many of SetRawValue's `len` bytes at `offset` of `p` land (see `raw_walk`), and why
+    /// How many of SetRawValue's `len` bytes at `offset` of `p` land (see `raw_place`), and why
     /// the rest don't: the caller reads no more than that from the guest.
     pub fn raw_room(&self, p: usize, offset: u32, len: usize) -> R<(usize, Option<RawStop>)> {
-        self.raw_walk(p, offset, len).map(|w| (w.landed, w.stop))
+        self.raw_place(p, offset, len).map(|w| (w.landed, w.stop))
     }
 
-    /// SetRawValue: `data` written where `raw_walk` says, each 4x4 matrix leaf stored
-    /// transposed float by float (a row of the source lands in a column), the rest as given.
-    /// Bytes past where the walk stops are dropped; the caller logs why (`raw_room`).
-    /// Microsoft's writes beyond our walk (past the last parameter into the first; past a
-    /// float4x4 array into w, which its storage puts after rb, rather than the struct after
-    /// it: "SetRawValue(rb,0,144)" sets c16 = w[0]) follow its own storage order, not ours.
-    /// Wine: dlls/d3dx9_36/effect.c d3dx_effect_SetRawValue transposes whole 4x4 matrix
-    /// parameters and returns E_NOTIMPL for partial ones, other classes and writes past the
-    /// end; Microsoft's behaviour wins.
+    /// SetRawValue: `data` written into the raw value image at `offset` bytes into `p` (see
+    /// `raw_image` for what lands where; the slots' padding bytes are dropped). Bytes past the
+    /// image's end are dropped too; the caller logs that (`raw_room`).
     pub fn set_raw_value(&mut self, p: usize, data: &[u8], offset: u32) -> R<()> {
-        let walk = self.raw_walk(p, offset, data.len())?;
-        let mut at = walk.start;
-        let mut written = 0usize;
-        let mut untransposed = false;
-        for seg in &walk.segs {
-            untransposed |= !seg.matrix && matches!(seg.class, PC_MATRIX_ROWS | PC_MATRIX_COLUMNS);
-            let from = at.saturating_sub(seg.base);
-            for rel_in in from..seg.len {
-                let Some(&b) = data.get(written) else { break };
-                let rel = if seg.matrix {
-                    // Float f of the source goes to float (f % 4) * 4 + f / 4: transposed.
-                    // (Bytes of a 4x4 matrix: rel_in < 64, so f < 16.)
-                    let (f, k) = (rel_in >> 2, rel_in & 3);
-                    ((f & 3) << 4) | ((f >> 2) << 2) | k
-                } else {
-                    rel_in
-                };
-                if let Some(v) = self.values.get_mut(seg.base.saturating_add(rel)) {
-                    *v = b;
+        let place = self.raw_place(p, offset, data.len())?;
+        let mut touched: Vec<usize> = Vec::new();
+        for (i, &b) in data.iter().take(place.landed).enumerate() {
+            let at = place.start.saturating_add(i);
+            // The last image entry is the end marker, never a leaf.
+            let idx = place
+                .image
+                .partition_point(|r| r.slot.saturating_mul(16) <= at)
+                .saturating_sub(1);
+            let Some(r) = place.image.get(idx).filter(|r| r.leaf != usize::MAX) else {
+                continue;
+            };
+            let q = &self.params[r.leaf];
+            let rel = at.saturating_sub(r.slot.saturating_mul(16));
+            // The float of the leaf's slots this byte is in, and the leaf's own float for it.
+            let (float, byte) = (rel / 4, rel % 4);
+            let own = match q.class {
+                PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => {
+                    let (col, row) = (float / 4, float % 4);
+                    (col < q.columns as usize && row < q.rows as usize)
+                        .then(|| row.saturating_mul(q.columns as usize).saturating_add(col))
                 }
-                written = written.saturating_add(1);
+                _ => (float < q.bytes as usize / 4).then_some(float),
+            };
+            let Some(own) = own else { continue };
+            let off = q
+                .data
+                .saturating_add(own.saturating_mul(4))
+                .saturating_add(byte);
+            if let Some(v) = self.values.get_mut(off) {
+                *v = b;
             }
-            at = seg.base.saturating_add(seg.len);
+            if touched.last() != Some(&r.leaf) {
+                touched.push(r.leaf);
+            }
         }
-        if untransposed {
-            // Microsoft's layout for these wasn't recorded (Wine: E_NOTIMPL).
-            crate::faked::faked!(
-                "d3dx9",
-                "ID3DXEffect::SetRawValue: non-4x4 or column-class matrix stored untransposed (unverified)"
-            );
-        }
-        if walk.segs.is_empty() {
+        if touched.is_empty() {
             self.set_dirty(p);
         }
-        for seg in &walk.segs {
-            self.set_dirty(seg.leaf);
+        for leaf in touched {
+            self.set_dirty(leaf);
         }
         Ok(())
     }
 }
 
-/// Why SetRawValue's walk stopped before all the bytes landed (`Effect::raw_room`).
+/// Why SetRawValue's bytes didn't all land (`Effect::raw_room`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawStop {
-    /// A texture, sampler, shader or string.
-    Object,
-    /// A struct after the written parameter.
-    Struct,
-    /// Storage that isn't the next parameter's value.
-    Gap,
-    /// Past the last parameter.
+    /// Past the last slot of the raw value image. Microsoft's would write on past its storage.
     End,
 }
 
-/// One leaf SetRawValue writes.
-struct RawSeg {
+/// One leaf of the raw value image: the leaf's parameter and its first 16-byte slot (the last
+/// entry has no leaf, `usize::MAX`: the slot after the last).
+struct RawLeaf {
     leaf: usize,
-    base: usize,
-    len: usize,
-    class: u32,
-    matrix: bool,
+    slot: usize,
 }
 
-/// Where SetRawValue's bytes land (`Effect::raw_walk`).
-struct RawWalk {
-    segs: Vec<RawSeg>,
+/// Where SetRawValue's bytes land (`Effect::raw_place`): `landed` of them from byte `start` of
+/// the image (`image` is empty when none do).
+struct RawPlace {
+    image: Vec<RawLeaf>,
     start: usize,
     landed: usize,
     stop: Option<RawStop>,

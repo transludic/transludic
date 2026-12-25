@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use runtime::Context;
 
 use super::fx::{self, Effect, Op};
-use super::values::{Fail, RawStop};
+use super::values::Fail;
 use crate::{
     com::{self, com_methods, note},
     d3d9, kernel32,
@@ -2320,7 +2320,7 @@ pub mod ID3DXEffect {
             return D3DERR_INVALIDCALL;
         }
         // Microsoft's d3dx9_27 writes past the parameter's end on into the values after it
-        // (set_raw_value; tools/wineprobe/d3dx9_effect_raw.ms-d3dx9_27.txt): only an unknown
+        // (set_raw_value; tools/wineprobe/d3dx9_effect_raw_names.ms-d3dx9_27.txt): only an unknown
         // parameter, an object or a typed struct is refused before the read. Data past the
         // guest memory faults (guest::bad_pointer), all `bytes` of it as Microsoft reads them,
         // when any byte lands; only those (raw_room) are copied, never a guest-sized buffer.
@@ -2336,24 +2336,11 @@ pub mod ID3DXEffect {
             crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
             return D3DERR_INVALIDCALL;
         }
-        match stop {
-            None => {}
-            Some(RawStop::Object) => crate::faked::faked!(
+        if stop.is_some() {
+            crate::faked::faked!(
                 "d3dx9",
-                "ID3DXEffect::SetRawValue reached an object parameter: the rest dropped (Microsoft writes on into its own storage)"
-            ),
-            Some(RawStop::Struct) => crate::faked::faked!(
-                "d3dx9",
-                "ID3DXEffect::SetRawValue reached a struct parameter: the rest dropped (Microsoft's storage order isn't ours there: rb's excess goes to w)"
-            ),
-            Some(RawStop::Gap) => crate::faked::faked!(
-                "d3dx9",
-                "ID3DXEffect::SetRawValue reached storage that isn't the next value: the rest dropped"
-            ),
-            Some(RawStop::End) => crate::faked::faked!(
-                "d3dx9",
-                "ID3DXEffect::SetRawValue past the last parameter: the rest dropped (Microsoft writes on into its first)"
-            ),
+                "ID3DXEffect::SetRawValue past the end of the effect's values: the rest dropped (Microsoft writes on past its storage)"
+            );
         }
         let src = if room == 0 {
             Vec::new()

@@ -45,9 +45,13 @@ mod effect_consts_test_data;
 #[cfg(test)]
 mod effect_consts_tests;
 #[cfg(test)]
+mod effect_image_tests;
+#[cfg(test)]
 mod effect_misc_test_data;
 #[cfg(test)]
 mod effect_misc_tests;
+#[cfg(test)]
+mod effect_mixed_rows_data;
 #[cfg(test)]
 mod effect_mixed_test_data;
 #[cfg(test)]
