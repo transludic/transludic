@@ -1072,12 +1072,20 @@ pub fn snapshot_draw_arrays(ctx: &Context, first: u32, count: u32) -> Vec<ImmVer
     if (count as i32) <= 0 || (first as i32) < 0 {
         return Vec::new();
     }
+    if count > super::draw::MAX_DRAW_VERTICES {
+        with(|f| f.warn(format!("display-list draw of {count} vertices skipped")));
+        return Vec::new();
+    }
     let idxs: Vec<u32> = (0..count).map(|i| first.wrapping_add(i)).collect();
     with(|f| f.snapshot_vertices(&ctx.memory, &idxs)).unwrap_or_default()
 }
 /// Snapshot glDrawElements vertices for display-list compilation (Mesa: main/dlist.c).
 pub fn snapshot_draw_elements(ctx: &Context, count: u32, ty: u32, ptr: u32) -> Vec<ImmVertex> {
     if (count as i32) <= 0 {
+        return Vec::new();
+    }
+    if count > super::draw::MAX_DRAW_VERTICES {
+        with(|f| f.warn(format!("display-list draw of {count} vertices skipped")));
         return Vec::new();
     }
     let size = match ty {

@@ -185,7 +185,7 @@ fn alpha_code(st: &GlState) -> u8 {
 /// The element sequence of a primitive mode as a WebGPU topology and the vertices (as indices
 /// into `e`) in list order when GL's mode has no WebGPU equivalent.
 /// The most vertices one draw takes (larger ones are skipped and reported).
-const MAX_DRAW_VERTICES: u32 = 1 << 22;
+pub(super) const MAX_DRAW_VERTICES: u32 = 1 << 22;
 
 /// Expand `verts` for `glShadeModel(GL_FLAT)` into non-indexed LINES or TRIANGLES where every
 /// vertex of each primitive takes the provoking vertex's color (GL 1.1 spec 2.13.7, table 2.9:
@@ -525,6 +525,10 @@ impl Front {
         if count == 0 {
             return;
         }
+        if count > MAX_DRAW_VERTICES {
+            self.warn(format!("draw of {count} vertices skipped"));
+            return;
+        }
         self.draw(mem, mode, None, first, count, None);
     }
 
@@ -541,6 +545,10 @@ impl Front {
             return self.set_error(0x0501);
         }
         if count == 0 {
+            return;
+        }
+        if count > MAX_DRAW_VERTICES {
+            self.warn(format!("draw of {count} vertices skipped"));
             return;
         }
         let size = match ty {
