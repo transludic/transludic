@@ -36,8 +36,19 @@ const str = (s) => [...leb(Buffer.byteLength(s)), ...Buffer.from(s)];
 const section = (id, body) => [id, ...leb(body.length), ...body];
 const list = (items) => [...leb(items.length), ...items.flat()];
 
-// Below 2^31, and above it, where the i32.const of it is negative.
-const ADDRESSES = [0x52eff20c, 0x92eff20c, 0x1234];
+// Below 2^31 and above it (where i32.const is negative), plus 1- to 5-byte LEB128/SLEB128
+// boundary addresses where the unsigned and signed encodings differ in length or top byte.
+const ADDRESSES = [
+  0x40,
+  0x1234,
+  0x2000,
+  0x100000,
+  0x08000000,
+  0x52eff20c,
+  0x7fffffff,
+  0x80000000,
+  0x92eff20c,
+];
 const zero = [0x41, 0];
 const end = 0x0b;
 const drop = 0x1a;

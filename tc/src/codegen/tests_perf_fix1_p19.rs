@@ -61,12 +61,28 @@ fn p19_flat_dos_smc_branch_retarget_lowers() {
 
 #[test]
 fn p19_flat_dos_smc_unsupported_variant_is_interpreted_not_refused() {
-    // 0x1000: nop; ret, with SMC variant 0xce (into, a trap unsupported in flat DOS IR).
-    let code: &[(u32, &[u8])] = &[(0x1000, &[0x90, 0xc3])];
+    // 0x1000: mov eax, eax (89 c0); ret (c3).
+    // Variant 63 c8 is `arpl ax, cx`: accepted by `smc::variant_ok` (plain 286 Next-flow op using
+    // only GPRs) and refused by `front::dos_lowers`. Without P19's flat-DOS SMC filter, `try_ir`
+    // refuses the function.
+    let variant: &[u8] = &[0x63, 0xc8];
+    let mut dec = iced_x86::Decoder::with_ip(32, variant, 0x1000, 0);
+    let ins = dec.decode();
+    assert_eq!(ins.mnemonic(), iced_x86::Mnemonic::Arpl);
+    assert!(
+        super::smc::variant_ok(&ins),
+        "variant must pass smc::variant_ok so the flat-DOS dos_lowers filter is exercised"
+    );
+    assert!(
+        !crate::front::dos_lowers(&ins),
+        "variant must be refused by front::dos_lowers"
+    );
+
+    let code: &[(u32, &[u8])] = &[(0x1000, &[0x89, 0xc0, 0xc3])];
     let site = SmcSite {
         start: 0x1000,
-        end: 0x1001,
-        variants: vec![vec![0x90], vec![0xce]],
+        end: 0x1002,
+        variants: vec![vec![0x89, 0xc0], variant.to_vec()],
     };
     let res = lower_dos_smc(code, vec![site]);
     assert!(

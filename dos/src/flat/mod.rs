@@ -639,7 +639,11 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     };
     crate::guard::set_regs(&ctx.cpu.regs);
     ctx.call32_x86(entry, vec![]);
-    let code = state().exit_code.unwrap_or(0);
+    finish_entry_return(state().exit_code.unwrap_or(0));
+}
+
+/// Clean up when a flat DOS program returns from its entry point instead of calling int 21h 4Ch.
+fn finish_entry_return(code: u8) {
     crate::services::flush();
     host::fs::store_open_files();
     log::info!("dos: program returned from its entry point (exit code {code})");

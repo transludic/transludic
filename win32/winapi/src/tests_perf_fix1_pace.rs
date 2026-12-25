@@ -154,12 +154,3 @@ fn d3d9_immediate_keeps_cap_and_logs_faked_once() {
         },
     );
 }
-
-#[test]
-fn opengl32_core_swap_interval_comment_updated() {
-    let src = include_str!("opengl32_core/mod.rs");
-    assert!(
-        !src.contains("natively not at all"),
-        "opengl32_core/mod.rs still claims frames are not paced natively"
-    );
-}

@@ -47,7 +47,7 @@ pub(super) enum SiteEmit<'s> {
 }
 
 /// Whether a variant's instruction can be translated in place of the original.
-fn variant_ok(x: &iced_x86::Instruction) -> bool {
+pub(super) fn variant_ok(x: &iced_x86::Instruction) -> bool {
     use iced_x86::{CpuidFeature as C, Register as R};
     if x.flow_control() != iced_x86::FlowControl::Next
         || x.is_invalid()

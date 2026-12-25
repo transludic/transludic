@@ -215,11 +215,20 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+static OPEN_STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The program ends without closing its files: the page gets what it wrote to them (issue
 /// 3072). The native hosts' files have it already.
 pub fn store_open_files() {
+    OPEN_STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_family = "wasm")]
     imp::store_open("/");
+}
+
+/// How many times `store_open_files` ran (for tests on native hosts where files are already on
+/// disk).
+pub fn open_stores_counted() -> u64 {
+    OPEN_STORES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn set_current_dir(path: &Path) -> Result<()> {

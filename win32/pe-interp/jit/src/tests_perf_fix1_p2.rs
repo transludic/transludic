@@ -116,13 +116,86 @@ fn loop_bases_guard_bailout_spills_preheader_promoted_slots() {
     });
     assert_eq!(l.ctx.cpu.regs.eax, 0x1234_5678 + 1 + 2 + 3 + 4);
 
-    // Case 2: Guard SUCCEEDS (`esi = 0x1000`, `edx = DATA + 0x1_0000`? Wait: keep valid guest
-    // memory with non-wrapping base `esi = 0`, `edx = DATA + 0x1_0000` -> `DATA + 0x1_0000` is
-    // inside our 1 MiB memory).
+    // Case 2: Guard SUCCEEDS (non-wrapping base `esi = 0`, `edx = DATA + 0x1_0000`).
     run_compare(&mut l, |ctx| {
         ctx.memory.write::<u32>(DATA + 0x1_0000, 0x0506_0708);
         ctx.cpu.regs.esi = 0;
         ctx.cpu.regs.edx = DATA + 0x1_0000;
     });
     assert_eq!(l.ctx.cpu.regs.eax, 0x1234_5678 + 5 + 6 + 7 + 8);
+}
+
+/// Entry block (block 0) is the straight-line preheader of a `ByteBases`-guarded descending
+/// byte-lookup self-loop: it allocates a promoted local slot `[ebp - 4]` after block start,
+/// writes `0x1234_5678` into it, and enters the loop. When `ByteBases::guard` fails (because a
+/// stream pointer `< 8` wraps below 0), `enter_mid` must spill `[ebp - 4]` to guest memory
+/// before entering `@tm_`.
+#[test]
+fn byte_bases_guard_bailout_spills_preheader_promoted_slots() {
+    let _serial = crate::tests_exec::serial();
+
+    fn byte_lookup_fn(a: &mut CodeAssembler) -> Result<(), IcedError> {
+        let mut top = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 8)?;
+        a.mov(dword_ptr(ebp - 4), 0x1234_5678u32)?;
+        a.mov(ecx, edi)?;
+        a.sub(esi, edi)?;
+        a.mov(edx, 8)?;
+        a.set_label(&mut top)?;
+        a.movzx(eax, byte_ptr(esi + ecx))?;
+        a.mov(al, byte_ptr(ebx + eax))?;
+        a.mov(byte_ptr(ecx), al)?;
+        a.dec(ecx)?;
+        a.dec(edx)?;
+        a.jnz(top)?;
+        a.mov(eax, dword_ptr(ebp - 4))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    }
+
+    let Some(mut l) = link_promoted("p2_byte_bases_bailout", &[byte_lookup_fn]) else {
+        return;
+    };
+    assert!(
+        l.text[0].contains("%fslot_"),
+        "expected [ebp-4] to be promoted to %fslot_:\n{}",
+        l.text[0]
+    );
+    assert!(
+        l.text[0].contains("label %lookup_wrap"),
+        "expected ByteBases::guard in tr_:\n{}",
+        l.text[0]
+    );
+    assert!(
+        l.text[0].contains("@tm_"),
+        "expected ByteBases::guard bailout to @tm_ in tr_:\n{}",
+        l.text[0]
+    );
+
+    // Case 1: Guard FAILS (`esi = 7 < 8`, so `%lookup0fits` is false -> `lookup_wrap` ->
+    // `enter_mid` -> `@tm_`). Must spill `[ebp - 4] = 0x1234_5678` before entering `@tm_`.
+    run_compare(&mut l, |ctx| {
+        for i in 0..96 {
+            ctx.memory.write::<u8>(i, (i & 15) as u8);
+            ctx.memory.write::<u8>(DATA + i, ((i ^ 3) & 15) as u8);
+        }
+        ctx.cpu.regs.esi = 7;
+        ctx.cpu.regs.edi = DATA + 64;
+        ctx.cpu.regs.ebx = DATA;
+    });
+    assert_eq!(l.ctx.cpu.regs.eax, 0x1234_5678);
+
+    // Case 2: Guard SUCCEEDS (`esi = DATA + 32`, `edi = DATA + 64`).
+    run_compare(&mut l, |ctx| {
+        for i in 0..96 {
+            ctx.memory.write::<u8>(DATA + i, ((i ^ 5) & 15) as u8);
+        }
+        ctx.cpu.regs.esi = DATA + 32;
+        ctx.cpu.regs.edi = DATA + 64;
+        ctx.cpu.regs.ebx = DATA;
+    });
+    assert_eq!(l.ctx.cpu.regs.eax, 0x1234_5678);
 }
