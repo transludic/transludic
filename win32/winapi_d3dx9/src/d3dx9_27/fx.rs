@@ -1060,16 +1060,26 @@ impl Effect {
         if name.is_empty() {
             return None;
         }
-        let Some(parent) = parent else {
-            return self.names.get(name).copied();
+        // The name table has every full name as the effect spells it; a name it lacks may still
+        // reach a parameter through an element index spelled otherwise ("a[ 2]", issue 989).
+        let exact = match parent {
+            None => self.names.get(name).copied(),
+            Some(parent) => self.params[parent]
+                .full_name
+                .as_ref()
+                .and_then(|full| self.names.get(&format!("{full}.{name}")).copied()),
         };
-        if let Some(full) = &self.params[parent].full_name {
-            return self.names.get(&format!("{full}.{name}")).copied();
+        if exact.is_some() {
+            return exact;
         }
         // Pass and technique annotations are not in the name table.
         let length = name.find(['[', '.']).unwrap_or(name.len());
         let (head, part) = name.split_at(length);
-        for &m in &self.params[parent].members {
+        let candidates = match parent {
+            None => &self.top,
+            Some(parent) => &self.params[parent].members,
+        };
+        for &m in candidates {
             let mp = &self.params[m];
             if mp.name == name {
                 return Some(m);
@@ -1086,13 +1096,14 @@ impl Effect {
     }
 
     fn get_parameter_element_by_name(&self, p: usize, name: &str) -> Option<usize> {
-        let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let element: u32 = digits.parse().unwrap_or(0);
+        // The index as C's atoi reads it: blanks and a sign first, a negative or wrapped value
+        // is past the elements (issue 989).
+        let element = super::ctab::atoi(name.as_bytes());
         let close = name.find(']')?;
         if close == 0 || element >= self.params[p].element_count {
             return None;
         }
-        let m = self.params[p].members[element as usize];
+        let m = *self.params[p].members.get(element as usize)?;
         let rest = &name[close + 1..];
         match rest.as_bytes().first() {
             Some(b'.') => self.get_parameter_by_name(Some(m), &rest[1..]),

@@ -199,7 +199,7 @@ pub fn D3DXGetShaderConstantTable(ctx: &mut Context, byte_code: u32, constant_ta
 }
 
 /// C's atoi: optional blanks and sign, then digits (wrapping as the UINT Wine stores it in).
-fn atoi(s: &[u8]) -> u32 {
+pub(super) fn atoi(s: &[u8]) -> u32 {
     let mut i = 0;
     while s
         .get(i)
