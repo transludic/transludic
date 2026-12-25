@@ -276,6 +276,8 @@ mod tests_heap_inplace;
 #[cfg(test)]
 mod tests_heap_ranges;
 #[cfg(test)]
+mod tests_heap_rtl;
+#[cfg(test)]
 mod tests_heap_validate;
 #[cfg(test)]
 mod tests_heapcreate;

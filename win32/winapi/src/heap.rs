@@ -220,6 +220,16 @@ impl Heap {
         !self.fixed
     }
 
+    /// Whether the heap was created with HEAP_NO_SERIALIZE.
+    pub fn no_serialize(&self) -> bool {
+        self.no_serialize
+    }
+
+    /// Whether `addr` was allocated with HEAP_ADD_USER_INFO (`alloc_padded`).
+    pub fn is_padded(&self, addr: u32) -> bool {
+        self.padded.borrow().contains(&addr)
+    }
+
     pub fn alloc(&self, mem: &mut Memory, size: u32) -> u32 {
         self.try_alloc(mem, size).unwrap_or_else(|| {
             panic!(

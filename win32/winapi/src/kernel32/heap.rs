@@ -15,7 +15,117 @@ win32flags! {
         const ZERO_MEMORY         = 0x08;
         const REALLOC_IN_PLACE_ONLY = 0x10;
         const ADD_USER_INFO       = 0x100;
+        const USER_FLAG1          = 0x200;
+        const USER_FLAG2          = 0x400;
+        const USER_FLAG3          = 0x800;
     }
+}
+
+/// Active HeapLock holders: heap handle -> (owner thread id, recursion count).
+static HEAP_LOCKS: std::sync::Mutex<std::collections::BTreeMap<u32, (u32, u32)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Number of currently locked heaps (fast-path check for HeapAlloc/HeapFree/HeapReAlloc).
+static LOCKED_HEAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Per-block user flags for blocks allocated with HEAP_ADD_USER_INFO (0x200|0x400|0x800).
+/// The user value itself lives in guest memory at `block + size + 4` (inside `alloc_padded`'s
+/// 8-byte padding) so direct guest inspection matches Wine/Windows (heap.c 3167-3176).
+static USER_FLAGS: std::sync::Mutex<std::collections::BTreeMap<(u32, u32), u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+const HEAP_USER_FLAGS_MASK: u32 = 0x0e00;
+
+fn wait_heap_unlocked(tid: u32, heap: u32) {
+    if LOCKED_HEAPS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let no_ser = kernel32::lock().heap(heap).is_none_or(Heap::no_serialize);
+    if no_ser {
+        return;
+    }
+    let ready = || {
+        let locks = HEAP_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        locks.get(&heap).is_none_or(|&(owner, _)| owner == tid)
+    };
+    if ready() {
+        return;
+    }
+    let _ = crate::gil::wait_until(None, || ready().then_some(()), || None);
+}
+
+// Wine: dlls/kernelbase/memory.c HeapLock -> ntdll RtlLockHeap
+#[win32_derive::dllexport]
+pub fn HeapLock(ctx: &mut Context, hHeap: HANDLE) -> bool {
+    let no_ser = {
+        let state = kernel32::lock();
+        let Some(heap) = state.heap(hHeap) else {
+            drop(state);
+            kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        };
+        heap.no_serialize()
+    };
+    if no_ser {
+        return true;
+    }
+    let tid = ctx.thread_id;
+    let try_acquire = || {
+        let mut locks = HEAP_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        match locks.get_mut(&hHeap) {
+            Some(&mut (owner, ref mut count)) if owner == tid => {
+                *count = count.saturating_add(1);
+                true
+            }
+            Some(_) => false,
+            None => {
+                locks.insert(hHeap, (tid, 1));
+                LOCKED_HEAPS.fetch_add(1, std::sync::atomic::Ordering::Release);
+                true
+            }
+        }
+    };
+    if !try_acquire() {
+        let _ = crate::gil::wait_until(None, || try_acquire().then_some(()), || None);
+    }
+    true
+}
+
+// Wine: dlls/kernelbase/memory.c HeapUnlock -> ntdll RtlUnlockHeap
+#[win32_derive::dllexport]
+pub fn HeapUnlock(ctx: &mut Context, hHeap: HANDLE) -> bool {
+    let no_ser = {
+        let state = kernel32::lock();
+        let Some(heap) = state.heap(hHeap) else {
+            drop(state);
+            kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        };
+        heap.no_serialize()
+    };
+    if no_ser {
+        return true;
+    }
+    let tid = ctx.thread_id;
+    let woke = {
+        let mut locks = HEAP_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        match locks.get_mut(&hHeap) {
+            Some(&mut (owner, ref mut count)) if owner == tid => {
+                if *count <= 1 {
+                    locks.remove(&hHeap);
+                    LOCKED_HEAPS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                    true
+                } else {
+                    *count -= 1;
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+    if woke {
+        crate::gil::signal();
+    }
+    true
 }
 
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -125,6 +235,12 @@ pub(super) fn heap_alloc(
         alloc_failed("HeapAlloc", heap, flags, bytes);
         return 0;
     };
+    if flags.contains(HEAP_FLAGS::ADD_USER_INFO) {
+        USER_FLAGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((heap.addr, addr), flags.bits() & HEAP_USER_FLAGS_MASK);
+    }
     // (The heap's block is guest memory: a range outside it is a heap bug, failed as a full heap.)
     if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
         && !crate::guest::fill(mem, addr, zeroed_size(bytes) as usize, 0)
@@ -176,6 +292,9 @@ pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) 
 #[win32_derive::dllexport]
 #[inline(always)]
 pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
+    if !dwFlags.contains(HEAP_FLAGS::NO_SERIALIZE) {
+        wait_heap_unlocked(ctx.thread_id, hHeap);
+    }
     let state = super::state::lock_inline();
     let Some(heap) = state.heap(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
@@ -309,6 +428,19 @@ pub fn HeapDestroy(_ctx: &mut Context, hHeap: HANDLE) -> bool {
     let mut state = kernel32::lock();
     if let Some(heap) = state.heaps.remove(hHeap) {
         drop(state);
+        USER_FLAGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(h, _), _| h != hHeap);
+        let removed_lock = HEAP_LOCKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hHeap)
+            .is_some();
+        if removed_lock {
+            LOCKED_HEAPS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            crate::gil::signal();
+        }
         // VirtualQuery no longer reports HeapCreate's reservation, nor the segments it grew.
         super::vprot::released(hHeap);
         for (segment, _) in heap.segments() {
@@ -365,6 +497,9 @@ pub fn HeapFree(
     if lpMem.addr == 0 {
         return true;
     }
+    if dwFlags & 0x01 == 0 {
+        wait_heap_unlocked(ctx.thread_id, hHeap);
+    }
     let state = super::state::lock_inline();
     let Some(heap) = state.heap(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -377,6 +512,10 @@ pub fn HeapFree(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
+    USER_FLAGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(heap.addr, lpMem.addr));
     true
 }
 
@@ -513,10 +652,15 @@ pub fn HeapReAlloc(
     lpMem: Ptr<()>,
     dwBytes: u32,
 ) -> u32 {
-    // Wine: dlls/ntdll/heap.c RtlReAllocateHeap: NULL gives NULL; a handle that isn't a heap,
-    // NULL with ERROR_INVALID_HANDLE.
+    // Wine: dlls/ntdll/heap.c RtlReAllocateHeap / kernel32 tests heap.c 260: NULL on a valid
+    // heap returns NULL with NO_ERROR (0); an invalid heap handle sets ERROR_INVALID_HANDLE.
     if lpMem.addr == 0 {
+        let valid = kernel32::lock().heap(hHeap).is_some();
+        kernel32::set_last_error(if valid { 0 } else { ERROR_INVALID_HANDLE });
         return 0;
+    }
+    if !dwFlags.contains(HEAP_FLAGS::NO_SERIALIZE) {
+        wait_heap_unlocked(ctx.thread_id, hHeap);
     }
     let state = kernel32::lock();
     let Some(heap) = state.heap(hHeap) else {
@@ -932,6 +1076,190 @@ pub fn HeapWalk(ctx: &mut Context, hHeap: HANDLE, lpEntry: u32) -> bool {
         crate::guest::bad_pointer("HeapWalk", lpEntry);
         return false;
     }
+    true
+}
+
+/// RtlWalkHeap helper for ntdll: walks `hHeap` using the undocumented 28-byte `rtl_heap_entry`
+/// layout and RTL_HEAP_ENTRY_* flags.
+// Wine: dlls/ntdll/heap.c RtlWalkHeap, dlls/kernelbase/memory.c HeapWalk
+pub(crate) fn rtl_walk_heap(ctx: &mut Context, hHeap: HANDLE, entry_ptr: u32) -> u32 {
+    const STATUS_SUCCESS: u32 = 0;
+    const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+    const STATUS_NO_MORE_ENTRIES: u32 = 0x8000_001a;
+    const RTL_BUSY: u16 = 0x0001;
+    const RTL_REGION: u16 = 0x0002;
+    const RTL_BLOCK: u16 = 0x0010;
+    const RTL_UNCOMMITTED: u16 = 0x1000;
+    const RTL_COMMITTED: u16 = 0x4000;
+
+    if entry_ptr == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(head) = crate::guest::bytes(&ctx.memory, entry_ptr, 12).map(|b| b.to_vec()) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let word = |i: usize| {
+        head.get(i..i.saturating_add(4))
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    let data = word(0);
+    let rtl_in = (word(8) >> 16) as u16;
+    let mut proc_flags = 0u16;
+    if rtl_in & RTL_BUSY != 0 {
+        proc_flags |= 0x0004; // PROCESS_HEAP_ENTRY_BUSY
+    }
+    if rtl_in & RTL_REGION != 0 {
+        proc_flags |= 0x0001; // PROCESS_HEAP_REGION
+    }
+    if rtl_in & RTL_UNCOMMITTED != 0 {
+        proc_flags |= 0x0002; // PROCESS_HEAP_UNCOMMITTED_RANGE
+    }
+    let state = kernel32::lock();
+    let Some(heap) = state.heap(hHeap) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let next = heap.walk(&ctx.memory, data, proc_flags);
+    drop(state);
+    let e = match next {
+        Ok(e) => e,
+        Err(259) => return STATUS_NO_MORE_ENTRIES,
+        Err(_) => return STATUS_INVALID_PARAMETER,
+    };
+    let rtl_flags = if e.flags & 0x0004 != 0 {
+        RTL_COMMITTED | RTL_BLOCK | RTL_BUSY
+    } else if e.flags & 0x0001 != 0 {
+        RTL_REGION
+    } else if e.flags & 0x0002 != 0 {
+        RTL_UNCOMMITTED
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(28);
+    out.extend_from_slice(&e.data.to_le_bytes());
+    out.extend_from_slice(&e.size.to_le_bytes());
+    out.push(e.overhead);
+    out.push(e.region_index);
+    out.extend_from_slice(&rtl_flags.to_le_bytes());
+    if let Some(region) = e.region {
+        for v in region {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, entry_ptr, &out) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
+}
+
+/// RtlGetUserInfoHeap helper for ntdll.
+// Wine: dlls/ntdll/heap.c RtlGetUserInfoHeap
+pub(crate) fn rtl_get_user_info_heap(
+    ctx: &mut Context,
+    handle: HANDLE,
+    _flags: u32,
+    ptr: u32,
+    user_value_ptr: u32,
+    user_flags_ptr: u32,
+) -> bool {
+    if user_flags_ptr != 0 {
+        let _ = crate::guest::write_bytes(&mut ctx.memory, user_flags_ptr, &0u32.to_le_bytes());
+    }
+    let state = kernel32::lock();
+    let Some(heap) = state.heap(handle) else {
+        return true;
+    };
+    if !heap.is_live(&ctx.memory, ptr) {
+        drop(state);
+        if user_value_ptr != 0 {
+            let _ = crate::guest::write_bytes(&mut ctx.memory, user_value_ptr, &0u32.to_le_bytes());
+        }
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let padded = heap.is_padded(ptr);
+    let size = if padded {
+        heap.size(&mut ctx.memory, ptr)
+    } else {
+        0
+    };
+    let heap_addr = heap.addr;
+    drop(state);
+    if !padded {
+        return true;
+    }
+    let uflags = USER_FLAGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(heap_addr, ptr))
+        .copied()
+        .unwrap_or(0);
+    if user_flags_ptr != 0 {
+        let _ = crate::guest::write_bytes(
+            &mut ctx.memory,
+            user_flags_ptr,
+            &(uflags & HEAP_USER_FLAGS_MASK).to_le_bytes(),
+        );
+    }
+    if user_value_ptr != 0 {
+        let val_addr = ptr.wrapping_add(size).wrapping_add(4);
+        let val = crate::guest::bytes(&ctx.memory, val_addr, 4)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u32::from_le_bytes);
+        let _ = crate::guest::write_bytes(&mut ctx.memory, user_value_ptr, &val.to_le_bytes());
+    }
+    true
+}
+
+/// RtlSetUserValueHeap helper for ntdll.
+// Wine: dlls/ntdll/heap.c RtlSetUserValueHeap
+pub(crate) fn rtl_set_user_value_heap(
+    ctx: &mut Context,
+    handle: HANDLE,
+    _flags: u32,
+    ptr: u32,
+    user_value: u32,
+) -> bool {
+    let state = kernel32::lock();
+    let Some(heap) = state.heap(handle) else {
+        return true;
+    };
+    if !heap.is_live(&ctx.memory, ptr) || !heap.is_padded(ptr) {
+        return false;
+    }
+    let size = heap.size(&mut ctx.memory, ptr);
+    drop(state);
+    let val_addr = ptr.wrapping_add(size).wrapping_add(4);
+    crate::guest::write_bytes(&mut ctx.memory, val_addr, &user_value.to_le_bytes())
+}
+
+/// RtlSetUserFlagsHeap helper for ntdll.
+// Wine: dlls/ntdll/heap.c RtlSetUserFlagsHeap
+pub(crate) fn rtl_set_user_flags_heap(
+    ctx: &mut Context,
+    handle: HANDLE,
+    _flags: u32,
+    ptr: u32,
+    clear: u32,
+    set: u32,
+) -> bool {
+    if (clear | set) & !HEAP_USER_FLAGS_MASK != 0 {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let state = kernel32::lock();
+    let Some(heap) = state.heap(handle) else {
+        return true;
+    };
+    if !heap.is_live(&ctx.memory, ptr) || !heap.is_padded(ptr) {
+        return false;
+    }
+    let heap_addr = heap.addr;
+    drop(state);
+    let mut map = USER_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry((heap_addr, ptr)).or_insert(0);
+    *entry = (*entry & !clear) | set;
     true
 }
 

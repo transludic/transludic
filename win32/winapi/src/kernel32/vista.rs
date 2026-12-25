@@ -689,6 +689,23 @@ pub fn GlobalMemoryStatusEx(ctx: &mut Context, lpBuffer: u32) -> bool {
     true
 }
 
+/// GetPhysicallyInstalledSystemMemory: reports TotalPhys in KiB.
+// Wine: dlls/kernelbase/memory.c GetPhysicallyInstalledSystemMemory
+#[win32_derive::dllexport]
+pub fn GetPhysicallyInstalledSystemMemory(ctx: &mut Context, TotalMemoryInKilobytes: u32) -> bool {
+    if TotalMemoryInKilobytes == 0 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let (_, vals) = memory_status();
+    let kb = vals[0] / 1024;
+    if !crate::guest::write_bytes(&mut ctx.memory, TotalMemoryInKilobytes, &kb.to_le_bytes()) {
+        crate::guest::bad_pointer("GetPhysicallyInstalledSystemMemory", TotalMemoryInKilobytes);
+        return false;
+    }
+    true
+}
+
 #[win32_derive::dllexport]
 pub fn VirtualLock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
     true

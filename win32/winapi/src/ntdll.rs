@@ -220,6 +220,70 @@ pub fn RtlRunOnceExecuteOnce(
     crate::kernel32::rtl_run_once_execute(ctx, once, func, param, context_ptr)
 }
 
+// --- heap helpers ---------------------------------------------------------------------------
+
+// Wine: dlls/ntdll/rtl.c RtlGetNtGlobalFlags
+#[win32_derive::dllexport]
+pub fn RtlGetNtGlobalFlags(_ctx: &mut Context) -> u32 {
+    0
+}
+
+// Wine: dlls/ntdll/heap.c RtlLockHeap
+#[win32_derive::dllexport]
+pub fn RtlLockHeap(ctx: &mut Context, handle: u32) -> bool {
+    crate::kernel32::HeapLock(ctx, handle)
+}
+
+// Wine: dlls/ntdll/heap.c RtlUnlockHeap
+#[win32_derive::dllexport]
+pub fn RtlUnlockHeap(ctx: &mut Context, handle: u32) -> bool {
+    crate::kernel32::HeapUnlock(ctx, handle)
+}
+
+// Wine: dlls/ntdll/heap.c RtlWalkHeap
+#[win32_derive::dllexport]
+pub fn RtlWalkHeap(ctx: &mut Context, handle: u32, entry: u32) -> u32 {
+    crate::kernel32::rtl_walk_heap(ctx, handle, entry)
+}
+
+// Wine: dlls/ntdll/heap.c RtlGetUserInfoHeap
+#[win32_derive::dllexport]
+pub fn RtlGetUserInfoHeap(
+    ctx: &mut Context,
+    handle: u32,
+    flags: u32,
+    ptr: u32,
+    user_value: u32,
+    user_flags: u32,
+) -> bool {
+    crate::kernel32::rtl_get_user_info_heap(ctx, handle, flags, ptr, user_value, user_flags)
+}
+
+// Wine: dlls/ntdll/heap.c RtlSetUserValueHeap
+#[win32_derive::dllexport]
+pub fn RtlSetUserValueHeap(
+    ctx: &mut Context,
+    handle: u32,
+    flags: u32,
+    ptr: u32,
+    user_value: u32,
+) -> bool {
+    crate::kernel32::rtl_set_user_value_heap(ctx, handle, flags, ptr, user_value)
+}
+
+// Wine: dlls/ntdll/heap.c RtlSetUserFlagsHeap
+#[win32_derive::dllexport]
+pub fn RtlSetUserFlagsHeap(
+    ctx: &mut Context,
+    handle: u32,
+    flags: u32,
+    ptr: u32,
+    clear: u32,
+    set: u32,
+) -> bool {
+    crate::kernel32::rtl_set_user_flags_heap(ctx, handle, flags, ptr, clear, set)
+}
+
 /// NtQueueApcThread: `func(arg1, arg2, arg3)` queued to the thread, run in its next alertable
 /// wait as QueueUserAPC's (whose single argument is the one-argument case of this). A handle
 /// that is no thread is STATUS_INVALID_HANDLE, a thread that has ended STATUS_UNSUCCESSFUL (with
