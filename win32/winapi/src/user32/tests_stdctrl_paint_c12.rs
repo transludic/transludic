@@ -667,3 +667,106 @@ fn canvas_dialog_controls_do_not_paint_into_host_window() {
         },
     );
 }
+
+#[test]
+fn shrunk_canvas_dialog_controls_clear_repaint_on_wm_paint() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::shrunk_canvas_dialog_controls_clear_repaint_on_wm_paint"
+        ),
+        || {
+            let mut ctx = context_of(0x40_0000);
+            let ctx = &mut ctx;
+            setup(ctx);
+
+            let app = create_win(
+                ctx,
+                b"Static",
+                b"App",
+                WS_POPUP | WS_VISIBLE,
+                120,
+                80,
+                HWND::null(),
+                0,
+            );
+            let dlg = create_win(
+                ctx,
+                b"Static",
+                b"Dialog",
+                WS_POPUP | WS_VISIBLE,
+                100,
+                60,
+                app,
+                0,
+            );
+            let btn = create_win(
+                ctx,
+                b"Button",
+                b"OK",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                80,
+                24,
+                dlg,
+                1,
+            );
+            let st = create_win(
+                ctx,
+                b"Static",
+                b"Label",
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                80,
+                20,
+                dlg,
+                2,
+            );
+
+            super::dialog_canvas::begin(ctx, dlg.to_raw());
+            super::paint::forget(app.to_raw());
+            super::paint::forget(dlg.to_raw());
+            super::paint::forget(btn.to_raw());
+            super::paint::forget(st.to_raw());
+            assert!(!super::paint::has_window_to_repaint());
+
+            // Invalidate while large, then shrink both controls before WM_PAINT arrives.
+            const SWP_NOMOVE: u32 = 0x0002;
+            const SWP_NOZORDER: u32 = 0x0004;
+            const SWP_NOACTIVATE: u32 = 0x0010;
+            InvalidateRect(ctx, btn, Ptr::new(0), true);
+            InvalidateRect(ctx, st, Ptr::new(0), true);
+            SetWindowPos(
+                ctx,
+                btn,
+                0,
+                0,
+                0,
+                40,
+                12,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            SetWindowPos(
+                ctx,
+                st,
+                0,
+                0,
+                0,
+                40,
+                10,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            assert!(super::paint::has_window_to_repaint());
+
+            // A single WM_PAINT must drop the entire update region so the modal loop does not spin.
+            SendMessageA(ctx, btn, 0x000f, 0, 0);
+            SendMessageA(ctx, st, 0x000f, 0, 0);
+            assert!(
+                !super::paint::has_window_to_repaint(),
+                "WM_PAINT on a shrunk canvas-dialog control must clear its entire update region"
+            );
+
+            super::dialog_canvas::end(ctx, dlg.to_raw());
+            DestroyWindow(ctx, dlg);
+            DestroyWindow(ctx, app);
+        },
+    );
+}

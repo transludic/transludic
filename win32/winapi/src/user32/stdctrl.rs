@@ -871,7 +871,7 @@ pub(crate) fn static_proc(
                 }
             } else if super::dialog_canvas::owns_control(hwnd) {
                 super::dialog_canvas::dirty();
-                super::ValidateRect(ctx, h, Ptr::new(0));
+                super::paint::forget(hwnd);
             } else {
                 controls::with_guest_bytes(ctx, &[0u8; 64], |ctx, ps| {
                     let hdc = super::BeginPaint(ctx, h, Ptr::new(ps));
@@ -1541,7 +1541,7 @@ pub(crate) fn button_proc(
                 );
             } else if super::dialog_canvas::owns_control(hwnd) {
                 super::dialog_canvas::dirty();
-                super::ValidateRect(ctx, h, Ptr::new(0));
+                super::paint::forget(hwnd);
             } else {
                 controls::with_guest_bytes(ctx, &[0u8; 64], |ctx, ps| {
                     let hdc = super::BeginPaint(ctx, h, Ptr::new(ps));
