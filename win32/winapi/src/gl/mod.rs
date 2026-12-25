@@ -306,8 +306,6 @@ pub struct Front {
     pixels_tex: Option<(u32, u32, H, H)>,
     /// Depth/stencil readback and masked clear resources (zs.rs).
     zs: Option<zs::ZsResources>,
-    /// Pre-pass recursion guards for flat shading and eye-space clip-plane expansion.
-    skip_flat: bool,
     bc: bool,
     /// The last blend constant and its number (draw.rs's blend key).
     blend_sent: ([u32; 4], u32),
@@ -508,7 +506,6 @@ impl Front {
             dummies,
             pixels_tex: None,
             zs: None,
-            skip_flat: false,
             bc,
             blend_sent: ([0; 4], 0),
             error: 0,

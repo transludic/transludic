@@ -182,160 +182,122 @@ fn alpha_code(st: &GlState) -> u8 {
     }
 }
 
-/// The element sequence of a primitive mode as a WebGPU topology and the vertices (as indices
-/// into `e`) in list order when GL's mode has no WebGPU equivalent.
 /// The most vertices one draw takes (larger ones are skipped and reported).
 pub(super) const MAX_DRAW_VERTICES: u32 = 1 << 22;
 
-/// Expand `verts` for `glShadeModel(GL_FLAT)` into non-indexed LINES or TRIANGLES where every
-/// vertex of each primitive takes the provoking vertex's color (GL 1.1 spec 2.13.7, table 2.9:
-/// last vertex of each line, triangle, quad, strip or fan element; first vertex of a polygon).
-pub(crate) fn expand_flat(mode: u32, verts: &[ImmVertex]) -> Option<(u32, Vec<ImmVertex>)> {
-    let n = verts.len();
-    let with_col = |mut v: ImmVertex, p: &ImmVertex| -> ImmVertex {
-        if let (Some(dst), Some(src)) = (v.get_mut(4..8), p.get(4..8)) {
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d = s;
-            }
-        }
-        v
-    };
-    let mut out = Vec::new();
-    match mode {
-        e::LINES => {
-            for pair in verts.chunks_exact(2) {
-                if let [a, b] = pair {
-                    out.push(with_col(*a, b));
-                    out.push(*b);
-                }
-            }
-            Some((e::LINES, out))
-        }
-        e::LINE_STRIP => {
-            for w in verts.windows(2) {
-                if let [a, b] = w {
-                    out.push(with_col(*a, b));
-                    out.push(*b);
-                }
-            }
-            Some((e::LINES, out))
-        }
-        e::LINE_LOOP => {
-            if n >= 2 {
-                for w in verts.windows(2) {
-                    if let [a, b] = w {
-                        out.push(with_col(*a, b));
-                        out.push(*b);
-                    }
-                }
-                if let (Some(last), Some(first)) = (verts.last(), verts.first()) {
-                    out.push(with_col(*last, first));
-                    out.push(*first);
-                }
-            }
-            Some((e::LINES, out))
-        }
-        e::TRIANGLES => {
-            for tri in verts.chunks_exact(3) {
-                if let [a, b, c] = tri {
-                    out.push(with_col(*a, c));
-                    out.push(with_col(*b, c));
-                    out.push(*c);
-                }
-            }
-            Some((e::TRIANGLES, out))
-        }
-        e::TRIANGLE_STRIP => {
-            for (i, w) in verts.windows(3).enumerate() {
-                if let [w0, w1, w2] = w {
-                    let (a, b, c) = if i & 1 == 0 {
-                        (*w0, *w1, *w2)
-                    } else {
-                        (*w1, *w0, *w2)
-                    };
-                    out.push(with_col(a, &c));
-                    out.push(with_col(b, &c));
-                    out.push(c);
-                }
-            }
-            Some((e::TRIANGLES, out))
-        }
-        e::TRIANGLE_FAN => {
-            if let Some(first) = verts.first() {
-                for w in verts.get(1..).unwrap_or(&[]).windows(2) {
-                    if let [w0, w1] = w {
-                        out.push(with_col(*first, w1));
-                        out.push(with_col(*w0, w1));
-                        out.push(*w1);
-                    }
-                }
-            }
-            Some((e::TRIANGLES, out))
-        }
-        e::QUADS => {
-            for q in verts.chunks_exact(4) {
-                if let [q0, q1, q2, q3] = q {
-                    for v in [*q0, *q1, *q2, *q0, *q2, *q3] {
-                        out.push(with_col(v, q3));
-                    }
-                }
-            }
-            Some((e::TRIANGLES, out))
-        }
-        e::QUAD_STRIP => {
-            let mut i = 0usize;
-            while i.saturating_add(3) < n {
-                if let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
-                    verts.get(i),
-                    verts.get(i.saturating_add(1)),
-                    verts.get(i.saturating_add(2)),
-                    verts.get(i.saturating_add(3)),
-                ) {
-                    for v in [v0, v1, v3, v0, v3, v2] {
-                        out.push(with_col(v, &v3));
-                    }
-                }
-                i = i.saturating_add(2);
-            }
-            Some((e::TRIANGLES, out))
-        }
-        e::POLYGON => {
-            if let Some(first) = verts.first() {
-                for w in verts.get(1..).unwrap_or(&[]).windows(2) {
-                    if let [w0, w1] = w {
-                        out.push(*first);
-                        out.push(with_col(*w0, first));
-                        out.push(with_col(*w1, first));
-                    }
-                }
-            }
-            Some((e::TRIANGLES, out))
-        }
-        _ => None,
-    }
-}
-
-fn topology(mode: u32, n: usize) -> (u8, Option<Vec<u32>>) {
+/// The element sequence of a primitive mode as a WebGPU topology and optional reordered index
+/// list. When `flat` is true, primitives are reordered into list topologies with GL's provoking
+/// vertex (GL 1.1 spec 2.13.7, Table 2.9: last vertex of each line, triangle, quad, strip, or
+/// fan element; first vertex of a polygon) placed FIRST to match WebGPU's `@interpolate(flat)`
+/// convention while preserving triangle winding.
+pub(crate) fn topology(mode: u32, n: usize, flat: bool) -> (u8, Option<Vec<u32>>) {
     let n32 = n as u32;
+    if !flat {
+        return match mode {
+            e::POINTS => (0, None),
+            e::LINES => (1, None),
+            e::LINE_STRIP => (2, None),
+            e::TRIANGLES => (3, None),
+            e::TRIANGLE_STRIP => (4, None),
+            e::LINE_LOOP => {
+                let mut v = Vec::new();
+                if n32 >= 2 {
+                    for i in 0..n32 {
+                        v.push(i);
+                        v.push((i + 1) % n32);
+                    }
+                }
+                (1, Some(v))
+            }
+            e::QUADS => {
+                let mut v = Vec::new();
+                for q in 0..n32 / 4 {
+                    let b = q * 4;
+                    v.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+                }
+                (3, Some(v))
+            }
+            e::QUAD_STRIP => {
+                let mut v = Vec::new();
+                let mut i = 0;
+                while i + 3 < n32 {
+                    v.extend_from_slice(&[i, i + 1, i + 3, i, i + 3, i + 2]);
+                    i += 2;
+                }
+                (3, Some(v))
+            }
+            // TRIANGLE_FAN, POLYGON
+            _ => {
+                let mut v = Vec::new();
+                for i in 1..n32.saturating_sub(1) {
+                    v.extend_from_slice(&[0, i, i + 1]);
+                }
+                (3, Some(v))
+            }
+        };
+    }
     match mode {
         e::POINTS => (0, None),
-        e::LINES => (1, None),
-        e::LINE_STRIP => (2, None),
-        e::TRIANGLES => (3, None),
-        e::TRIANGLE_STRIP => (4, None),
-        e::LINE_LOOP => {
-            let mut v = Vec::new();
-            for i in 0..n32 {
-                v.push(i);
-                v.push((i + 1) % n32);
+        e::LINES => {
+            let mut v = Vec::with_capacity(n & !1);
+            for i in 0..n32 / 2 {
+                let b = i * 2;
+                v.extend_from_slice(&[b + 1, b]);
             }
             (1, Some(v))
         }
-        e::QUADS => {
+        e::LINE_STRIP => {
+            let mut v = Vec::with_capacity(n.saturating_sub(1).saturating_mul(2));
+            for i in 0..n32.saturating_sub(1) {
+                v.extend_from_slice(&[i + 1, i]);
+            }
+            (1, Some(v))
+        }
+        e::LINE_LOOP => {
             let mut v = Vec::new();
-            for q in 0..n32 / 4 {
+            if n32 >= 2 {
+                v.reserve(n.saturating_mul(2));
+                for i in 0..n32.saturating_sub(1) {
+                    v.extend_from_slice(&[i + 1, i]);
+                }
+                v.extend_from_slice(&[0, n32 - 1]);
+            }
+            (1, Some(v))
+        }
+        e::TRIANGLES => {
+            let tris = n32 / 3;
+            let mut v = Vec::with_capacity((tris * 3) as usize);
+            for t in 0..tris {
+                let b = t * 3;
+                v.extend_from_slice(&[b + 2, b, b + 1]);
+            }
+            (3, Some(v))
+        }
+        e::TRIANGLE_STRIP => {
+            let mut v = Vec::with_capacity(n.saturating_sub(2).saturating_mul(3));
+            for i in 0..n32.saturating_sub(2) {
+                if i & 1 == 0 {
+                    v.extend_from_slice(&[i + 2, i, i + 1]);
+                } else {
+                    v.extend_from_slice(&[i + 2, i + 1, i]);
+                }
+            }
+            (3, Some(v))
+        }
+        e::TRIANGLE_FAN => {
+            let mut v = Vec::with_capacity(n.saturating_sub(2).saturating_mul(3));
+            for i in 1..n32.saturating_sub(1) {
+                v.extend_from_slice(&[i + 1, 0, i]);
+            }
+            (3, Some(v))
+        }
+        e::QUADS => {
+            let qs = n32 / 4;
+            let mut v = Vec::with_capacity((qs * 6) as usize);
+            for q in 0..qs {
                 let b = q * 4;
-                v.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+                // Diagonal b+3 -> b+1 keeps winding and puts provoking vertex b+3 first.
+                v.extend_from_slice(&[b + 3, b, b + 1, b + 3, b + 1, b + 2]);
             }
             (3, Some(v))
         }
@@ -343,14 +305,15 @@ fn topology(mode: u32, n: usize) -> (u8, Option<Vec<u32>>) {
             let mut v = Vec::new();
             let mut i = 0;
             while i + 3 < n32 {
-                v.extend_from_slice(&[i, i + 1, i + 3, i, i + 3, i + 2]);
+                // Cyclic rotations of (i, i+1, i+3) and (i, i+3, i+2) putting i+3 first.
+                v.extend_from_slice(&[i + 3, i, i + 1, i + 3, i + 2, i]);
                 i += 2;
             }
             (3, Some(v))
         }
-        // TRIANGLE_FAN, POLYGON
+        // POLYGON: vertex 0 is the provoking vertex (GL 1.1 Table 2.9), already first.
         _ => {
-            let mut v = Vec::new();
+            let mut v = Vec::with_capacity(n.saturating_sub(2).saturating_mul(3));
             for i in 1..n32.saturating_sub(1) {
                 v.extend_from_slice(&[0, i, i + 1]);
             }
@@ -873,7 +836,7 @@ impl Front {
 
     /// The fixed-function fragment key and its textures (per unit: slot, dimension, view,
     /// sampler, texture).
-    fn ffp_fragment(&mut self, clip: bool) -> (ffp::PsKey, Vec<(u8, u8, H, H, H)>) {
+    fn ffp_fragment(&mut self, clip: bool, flat: bool) -> (ffp::PsKey, Vec<(u8, u8, H, H, H)>) {
         let fog = if self.st.fog {
             match self.st.fog_mode {
                 0x2601 => 1, // GL_LINEAR
@@ -888,6 +851,7 @@ impl Front {
             alpha_func: alpha_code(&self.st),
             fog,
             clip,
+            flat,
             ..Default::default()
         };
         let mut texs = Vec::new();
@@ -1186,46 +1150,39 @@ impl Front {
             self.warn(format!("draw of {count} vertices skipped"));
             return;
         }
-        // glShadeModel(GL_FLAT): WebGPU has no last-vertex provoking mode, so expand flat-shaded
-        // FFP draws with per-vertex colors into flat-colored primitives using GL's table 2.9
-        // provoking vertex before submitting.
-        if !self.skip_flat
-            && self.st.shade_model == 0x1D00
-            && !self.st.vertex_program
-            && mode != e::POINTS
-            && (imm.is_some() || self.st.color_array.enabled)
-        {
-            let owned;
-            let src: &[ImmVertex] = match imm {
-                Some(v) => v,
-                None => {
-                    let idxs: Vec<u32> = match &indices {
-                        Some(ix) => ix.clone(),
-                        None => (0..count).map(|i| first.wrapping_add(i)).collect(),
-                    };
-                    owned = self.snapshot_vertices(mem, &idxs);
-                    &owned
-                }
-            };
-            if let Some((flat_mode, flat_verts)) = expand_flat(mode, src) {
-                if !flat_verts.is_empty() {
-                    let prev_flat = self.skip_flat;
-                    self.skip_flat = true;
-                    self.draw(
-                        mem,
-                        flat_mode,
-                        None,
-                        0,
-                        flat_verts.len() as u32,
-                        Some(&flat_verts),
-                    );
-                    self.skip_flat = prev_flat;
-                }
-                return;
-            }
+        // ---- Vertex/fragment stages.
+        let vp = self
+            .st
+            .vertex_program
+            .then_some(self.st.vp)
+            .filter(|n| self.programs.get(n).is_some_and(|p| p.parsed.is_some()));
+        let fp = self
+            .st
+            .fragment_program
+            .then_some(self.st.fp)
+            .filter(|n| self.programs.get(n).is_some_and(|p| p.parsed.is_some()));
+        if (self.st.vertex_program && vp.is_none()) || (self.st.fragment_program && fp.is_none()) {
+            // An enabled program that didn't translate: GL would raise INVALID_OPERATION.
+            return;
         }
+        // glShadeModel(GL_FLAT): use @interpolate(flat) in the FFP shaders and reorder indices
+        // so GL's Table 2.9 provoking vertex is first (no CPU vertex copying; works directly on
+        // GPU VBOs). Register if an ARB program is active (uses smooth VOUT_GL).
+        let flat = if self.st.shade_model == 0x1D00 && mode != e::POINTS {
+            if vp.is_some() || fp.is_some() {
+                crate::faked::faked!(
+                    "gl",
+                    "glShadeModel(GL_FLAT) with ARB vertex or fragment program: interpolated smoothly"
+                );
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
         // Elements in draw order, and the topology.
-        let (topo, order) = topology(mode, count as usize);
+        let (topo, order) = topology(mode, count as usize, flat);
         let elems: Option<Vec<u32>> = match (&indices, &order) {
             (Some(ix), Some(o)) => Some(
                 o.iter()
@@ -1248,22 +1205,6 @@ impl Front {
         let nverts = u64::from(vmax.saturating_sub(vmin)).saturating_add(1);
         if nverts > u64::from(MAX_DRAW_VERTICES) {
             self.warn(format!("draw over {nverts} vertices skipped"));
-            return;
-        }
-
-        // ---- Vertex stage and its inputs.
-        let vp = self
-            .st
-            .vertex_program
-            .then_some(self.st.vp)
-            .filter(|n| self.programs.get(n).is_some_and(|p| p.parsed.is_some()));
-        let fp = self
-            .st
-            .fragment_program
-            .then_some(self.st.fp)
-            .filter(|n| self.programs.get(n).is_some_and(|p| p.parsed.is_some()));
-        if (self.st.vertex_program && vp.is_none()) || (self.st.fragment_program && fp.is_none()) {
-            // An enabled program that didn't translate: GL would raise INVALID_OPERATION.
             return;
         }
         // Clip planes are evaluated in the FFP fragment shader via a dedicated eye-position
@@ -1311,7 +1252,7 @@ impl Front {
                 (ModKey::ArbFs(p, ver, alpha_code(&self.st)), ftex)
             }
             None => {
-                let (k, t) = self.ffp_fragment(frag_clip_mask != 0);
+                let (k, t) = self.ffp_fragment(frag_clip_mask != 0, flat);
                 (ModKey::FfpFs(k), t)
             }
         };
@@ -1352,11 +1293,12 @@ impl Front {
                 let mut k = ffp::VsKey {
                     fog: self.st.fog,
                     clip: frag_clip_mask != 0,
+                    flat,
                     ..Default::default()
                 };
                 // Units whose coordinates the fragment stage reads.
                 let mut units = 0u8;
-                match &fs_key {
+                match fs_key {
                     ModKey::FfpFs(f) => {
                         for u in 0..UNITS {
                             if f.units.get(u).is_some_and(|unit| unit.target != 0) {
@@ -1549,24 +1491,230 @@ impl Front {
         let scratch_need: usize = feeds
             .iter()
             .map(|(_, f)| match f {
-                Feed::Bytes(b, _, _) => b.len() + 4,
+                Feed::Bytes(b, _, _) => b.len().saturating_add(4),
                 _ => 0,
             })
             .sum::<usize>()
-            + elems.as_ref().map_or(0, |e| e.len() * 4 + 4);
-        if scratch_need + 8192 > SCRATCH_BYTES as usize {
-            self.warn(format!(
-                "draw of {scratch_need} bytes of copied vertices skipped"
-            ));
+            .saturating_add(
+                elems
+                    .as_ref()
+                    .map_or(0, |e| e.len().saturating_mul(4).saturating_add(4)),
+            );
+        if scratch_need.saturating_add(8192) > SCRATCH_BYTES as usize {
+            // Split draws exceeding the 4 MiB scratch buffer along primitive boundaries so
+            // arbitrarily large meshes (both GPU VBOs with huge index lists and client arrays)
+            // render completely without dropping or shrinking geometry.
+            let (step, overlap): (usize, usize) = match topo {
+                0 => (1, 0),
+                1 => (2, 0),
+                2 => (1, 1),
+                3 => (3, 0),
+                _ => (2, 2),
+            };
+            if direct {
+                if let Some(ix) = elems.as_deref() {
+                    let budget = (SCRATCH_BYTES as usize / 2) / 4;
+                    let body = budget.saturating_sub(overlap) / step * step;
+                    let cap = body.max(step).saturating_add(overlap);
+                    let mut off = 0usize;
+                    while off.saturating_add(overlap) < ix.len() {
+                        let raw_end = off.saturating_add(cap).min(ix.len());
+                        let usable = overlap.saturating_add(
+                            raw_end.saturating_sub(off).saturating_sub(overlap) / step * step,
+                        );
+                        if usable <= overlap {
+                            break;
+                        }
+                        let end = off.saturating_add(usable);
+                        if let Some(chunk) = ix.get(off..end) {
+                            self.submit_draw(
+                                topo,
+                                Some(chunk),
+                                0,
+                                chunk.len() as u32,
+                                vmin,
+                                vmax,
+                                true,
+                                &feeds,
+                                &vs_key,
+                                &fs_key,
+                                &ftex,
+                                &missing,
+                                frag_clip_mask,
+                            );
+                        }
+                        if end >= ix.len() {
+                            break;
+                        }
+                        off = end.saturating_sub(overlap);
+                    }
+                }
+                return;
+            }
+            let bytes_per_vert: usize = feeds
+                .iter()
+                .map(|(_, f)| match f {
+                    Feed::Bytes(_, stride, _) => *stride as usize,
+                    _ => 0,
+                })
+                .sum::<usize>()
+                .max(1);
+            let max_verts =
+                ((SCRATCH_BYTES as usize / 2) / bytes_per_vert).max(step.saturating_add(overlap));
+            let body = max_verts.saturating_sub(overlap) / step * step;
+            let cap = body.max(step).saturating_add(overlap);
+            match elems.as_deref() {
+                Some(ix) => {
+                    let mut off = 0usize;
+                    while off.saturating_add(overlap) < ix.len() {
+                        let raw_end = off.saturating_add(cap).min(ix.len());
+                        let usable = overlap.saturating_add(
+                            raw_end.saturating_sub(off).saturating_sub(overlap) / step * step,
+                        );
+                        if usable <= overlap {
+                            break;
+                        }
+                        let end = off.saturating_add(usable);
+                        let Some(chunk) = ix.get(off..end) else {
+                            break;
+                        };
+                        let mut cfeeds: Vec<(u32, Feed)> = Vec::with_capacity(feeds.len());
+                        for &(loc, ref f) in &feeds {
+                            if let Feed::Bytes(b, stride, fmt) = f {
+                                let s = *stride as usize;
+                                let mut out = Vec::with_capacity(chunk.len().saturating_mul(s));
+                                for &idx in chunk {
+                                    let rel = idx.saturating_sub(vmin) as usize;
+                                    let start = rel.saturating_mul(s);
+                                    if let Some(el) =
+                                        start.checked_add(s).and_then(|e| b.get(start..e))
+                                    {
+                                        out.extend_from_slice(el);
+                                    } else {
+                                        out.resize(out.len().saturating_add(s), 0);
+                                    }
+                                }
+                                cfeeds.push((loc, Feed::Bytes(out, *stride, fmt)));
+                            }
+                        }
+                        let clen = chunk.len() as u32;
+                        self.submit_draw(
+                            topo,
+                            None,
+                            0,
+                            clen,
+                            0,
+                            clen.saturating_sub(1),
+                            false,
+                            &cfeeds,
+                            &vs_key,
+                            &fs_key,
+                            &ftex,
+                            &missing,
+                            frag_clip_mask,
+                        );
+                        if end >= ix.len() {
+                            break;
+                        }
+                        off = end.saturating_sub(overlap);
+                    }
+                }
+                None => {
+                    let total = count as usize;
+                    let mut off = 0usize;
+                    while off.saturating_add(overlap) < total {
+                        let raw_end = off.saturating_add(cap).min(total);
+                        let usable = overlap.saturating_add(
+                            raw_end.saturating_sub(off).saturating_sub(overlap) / step * step,
+                        );
+                        if usable <= overlap {
+                            break;
+                        }
+                        let end = off.saturating_add(usable);
+                        let mut cfeeds: Vec<(u32, Feed)> = Vec::with_capacity(feeds.len());
+                        for &(loc, ref f) in &feeds {
+                            if let Feed::Bytes(b, stride, fmt) = f {
+                                let s = *stride as usize;
+                                let lo = off.saturating_mul(s);
+                                let hi = end.saturating_mul(s);
+                                let slice = b.get(lo..hi).unwrap_or(&[]);
+                                cfeeds.push((loc, Feed::Bytes(slice.to_vec(), *stride, fmt)));
+                            }
+                        }
+                        let clen = usable as u32;
+                        self.submit_draw(
+                            topo,
+                            None,
+                            0,
+                            clen,
+                            0,
+                            clen.saturating_sub(1),
+                            false,
+                            &cfeeds,
+                            &vs_key,
+                            &fs_key,
+                            &ftex,
+                            &missing,
+                            frag_clip_mask,
+                        );
+                        if end >= total {
+                            break;
+                        }
+                        off = end.saturating_sub(overlap);
+                    }
+                }
+            }
             return;
         }
+        self.submit_draw(
+            topo,
+            elems.as_deref(),
+            first,
+            count,
+            vmin,
+            vmax,
+            direct,
+            &feeds,
+            &vs_key,
+            &fs_key,
+            &ftex,
+            &missing,
+            frag_clip_mask,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_draw(
+        &mut self,
+        topo: u8,
+        elems: Option<&[u32]>,
+        first: u32,
+        count: u32,
+        vmin: u32,
+        vmax: u32,
+        direct: bool,
+        feeds: &[(u32, Feed)],
+        vs_key: &ModKey,
+        fs_key: &ModKey,
+        ftex: &[(u8, u8, H, H, H)],
+        missing: &[u32],
+        frag_clip_mask: u8,
+    ) {
+        let scratch_need: usize = feeds
+            .iter()
+            .map(|(_, f)| match f {
+                Feed::Bytes(b, _, _) => b.len().saturating_add(4),
+                _ => 0,
+            })
+            .sum::<usize>()
+            .saturating_add(elems.map_or(0, |e| e.len().saturating_mul(4).saturating_add(4)));
         self.room(scratch_need);
 
         // Slots: buffer objects grouped by (buffer, stride) where the attributes fit one
         // stride from the lowest; copies one slot each.
         let mut slots: Vec<(H, u32, u32, Vec<(u32, &'static str, u32)>)> = Vec::new();
         let mut gpu: Vec<(H, u32, u32, u32, &'static str)> = Vec::new();
-        for (loc, f) in &feeds {
+        for (loc, f) in feeds {
             match f {
                 Feed::Gpu(h, ptr, stride, fmt) => gpu.push((*h, *stride, *ptr, *loc, fmt)),
                 Feed::Bytes(b, stride, fmt) => {
@@ -1614,7 +1762,7 @@ impl Front {
         let (fs_h, fs_at, fs_size) = (fsm.h, fsm.consts_at, fsm.size);
 
         // ---- Textures: bind group 1.
-        let mut ftex = ftex;
+        let mut ftex = ftex.to_vec();
         ftex.sort_by_key(|t| t.0);
         let sig: Sig = ftex.iter().map(|t| (t.0, t.1, true)).collect();
         let (bgl, layout) = self.core.layout(&sig);
@@ -1781,7 +1929,7 @@ impl Front {
         // ---- Constant blocks.
         let mut vb = vec![[0u32; 4]; vs_size as usize];
         vb[0] = bits4(pf);
-        match &vs_key {
+        match vs_key {
             ModKey::FfpVs(_) => self.ffp_vs_block(&mut vb),
             ModKey::ArbVs(p, _, _) => {
                 for (k, &n) in missing.iter().enumerate() {
@@ -1823,7 +1971,7 @@ impl Front {
                 *r = bits4([mode, self.st.fog_end, inv_range, self.st.fog_density]);
             }
         }
-        match &fs_key {
+        match fs_key {
             ModKey::FfpFs(pk) => {
                 for u in 0..UNITS {
                     if let (Some(r), Some(unit)) = (

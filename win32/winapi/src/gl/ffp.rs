@@ -41,6 +41,8 @@ pub struct VsKey {
     pub fog: bool,
     /// Whether any user clip plane is enabled.
     pub clip: bool,
+    /// Whether glShadeModel(GL_FLAT) is active (marks c0 @interpolate(flat)).
+    pub flat: bool,
 }
 
 /// Where a vertex stage's values sit in its block (vec4s from its base).
@@ -61,10 +63,17 @@ pub const VB_NORMAL_MATRIX: u32 = 19;
 pub const VB_UNITS: u32 = 22;
 pub const VB_SIZE: u32 = VB_UNITS + 8 * UNITS as u32;
 
-/// The VOut struct: VOUT_GL for plain shaders, or with `@location(14) eye: vec4f` appended
-/// when user clip planes are enabled so secondary color `c1` is never repurposed.
-fn vout(clip: bool) -> String {
+/// The VOut struct: VOUT_GL for plain shaders, with `@interpolate(flat)` on `c0` when flat
+/// shading is active and `@location(14) eye: vec4f` appended when user clip planes are enabled
+/// so secondary color `c1` is never repurposed.
+fn vout(clip: bool, flat: bool) -> String {
     let mut s = crate::d3d9::wgsl::VOUT_GL.to_string();
+    if flat {
+        s = s.replace(
+            "@location(0) c0: vec4f,",
+            "@location(0) @interpolate(flat) c0: vec4f,",
+        );
+    }
     if clip {
         s.truncate(s.len().saturating_sub("};\n".len()));
         s.push_str("    @location(14) eye: vec4f,\n};\n");
@@ -77,7 +86,7 @@ fn vout(clip: bool) -> String {
 pub fn vertex(k: &VsKey) -> String {
     let mut s = String::new();
     s.push_str(crate::d3d9::wgsl::BINDINGS);
-    s.push_str(&vout(k.clip));
+    s.push_str(&vout(k.clip, k.flat));
     s.push_str(crate::d3d9::wgsl::GL_POS);
     s.push_str(crate::d3d9::wgsl::DID);
     s.push_str(
@@ -269,6 +278,8 @@ pub struct PsKey {
     pub fog: u8,
     /// Whether any user clip plane is enabled.
     pub clip: bool,
+    /// Whether glShadeModel(GL_FLAT) is active (matches VsKey::flat).
+    pub flat: bool,
 }
 
 /// The pixel block: d3d9's PS_HEADER rows (row 0 x: alpha reference 0..255, y: clip plane
@@ -313,7 +324,7 @@ fn combine(f: u8, a: &[String; 3], alpha: bool) -> String {
 pub fn fragment(k: &PsKey) -> String {
     let mut s = String::from("diagnostic(off, derivative_uniformity);\n");
     s.push_str(crate::d3d9::wgsl::BINDINGS);
-    s.push_str(&vout(k.clip));
+    s.push_str(&vout(k.clip, k.flat));
     for (n, u) in k.units.iter().enumerate() {
         let t = match u.target {
             1 => "texture_2d<f32>",

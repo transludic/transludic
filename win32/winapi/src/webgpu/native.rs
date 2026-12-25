@@ -450,6 +450,7 @@ struct Applied {
 
 type FnTextureView = unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32);
 type FnClipControl = unsafe extern "system" fn(u32, u32);
+type FnProvokingVertex = unsafe extern "system" fn(u32);
 
 pub struct Player {
     gl: glow::Context,
@@ -617,6 +618,7 @@ impl Player {
         let (gl, load) = crate::opengl32::egl::create_core()?;
         let texture_view = load("glTextureView");
         let clip_control = load("glClipControl");
+        let provoking_vertex = load("glProvokingVertex");
         if texture_view.is_null() || clip_control.is_null() {
             return Err("GL 4.5 without glTextureView/glClipControl".into());
         }
@@ -629,6 +631,7 @@ impl Player {
         };
         const UPPER_LEFT: u32 = 0x8CA2;
         const ZERO_TO_ONE: u32 = 0x935F;
+        const FIRST_VERTEX_CONVENTION: u32 = 0x8E4D;
         let exts = gl.supported_extensions().clone();
         // Vertex buffers stepped per instance (VertexBuffer::instance).
         let mut features = vec!["theseus-instancing"];
@@ -637,6 +640,15 @@ impl Player {
         }
         unsafe {
             clip_control(UPPER_LEFT, ZERO_TO_ONE);
+            // WebGPU uses the first vertex of each primitive for @interpolate(flat); OpenGL
+            // defaults to GL_LAST_VERTEX_CONVENTION.
+            if !provoking_vertex.is_null() {
+                let pv: FnProvokingVertex = std::mem::transmute::<
+                    *const std::ffi::c_void,
+                    FnProvokingVertex,
+                >(provoking_vertex);
+                pv(FIRST_VERTEX_CONVENTION);
+            }
             let vao = gl.create_vertex_array()?;
             gl.bind_vertex_array(Some(vao));
             let read_fbo = gl.create_framebuffer()?;
