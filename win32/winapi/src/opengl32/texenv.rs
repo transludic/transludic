@@ -295,7 +295,19 @@ pub fn glGetTexLevelParameterfv(
         if !list::outside_begin_end() {
             return;
         }
-        let v = crate::gl::with(|f| f.level_parameter(target, level as u32, pname)).unwrap_or(0);
+        // Mesa: main/texparam.c get_tex_level_parameter: a negative or out-of-range level
+        // sets GL_INVALID_VALUE and writes nothing.
+        let Some(v) = crate::gl::with(|f| {
+            if level < 0 || f.bad_level(target, level as u32) {
+                f.set_error(list::GL_INVALID_VALUE);
+                None
+            } else {
+                Some(f.level_parameter(target, level as u32, pname))
+            }
+        })
+        .flatten() else {
+            return;
+        };
         ctx.memory.write::<f32>(params, v as f32);
         return;
     }

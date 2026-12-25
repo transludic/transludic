@@ -1750,7 +1750,7 @@ impl Front {
         log::info!("OpenGL (compat on WebGPU): a new context at {w}x{h}");
     }
 
-    /// glGetTexLevelParameteriv.
+    /// glGetTexLevelParameteriv / glGetTexLevelParameterfv.
     pub fn level_parameter(&self, target: u32, level: u32, pname: u32) -> i32 {
         let (slot, name, _) = self.bound_target(target);
         let Some(t) = self.texture(slot, name) else {
@@ -1759,10 +1759,15 @@ impl Front {
         if t.w == 0 || t.h == 0 || t.gpu.is_none() {
             return 0;
         }
-        let (w, h) = ((t.w >> level).max(1), (t.h >> level).max(1));
+        let (w, h, d) = (
+            t.w.checked_shr(level).unwrap_or(0).max(1),
+            t.h.checked_shr(level).unwrap_or(0).max(1),
+            t.d.checked_shr(level).unwrap_or(0).max(1),
+        );
         match pname {
             0x1000 => w as i32,
             0x1001 => h as i32,
+            0x8071 => d as i32, // GL_TEXTURE_DEPTH
             0x1003 => match t.storage {
                 Storage::Rgba8 => 0x8058, // RGBA8
                 Storage::Bc(1) => e::DXT1_RGBA as i32,
