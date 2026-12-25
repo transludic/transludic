@@ -646,3 +646,234 @@ fn case11_deep_recursion_and_mutual_cycle_cuts() {
     assert_eq!(l.ctx.cpu.regs.eax, 3000);
     assert_eq!(l.ctx.depth, 0, "native calls do not touch Context::depth");
 }
+
+/// P4 on native rows: tail jumps (`tail_body`) and cross-form jumps (`call_tail_as_ret`,
+/// middle-entry jump) check `ATTN_OFF` on native rows so a pending attention/timer request
+/// unwinds with `EXIT_UNWIND`, and cross-form non-tail jumps bound nesting via `DEPTH_OFF` so
+/// cross-function jump loops unwind instead of overflowing the host stack.
+#[test]
+fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
+    use crate::tests_tcexec_fns::{assemble, blocks_of};
+    use runtime::exit_kind::EXIT_UNWIND;
+
+    let _serial = crate::tests_exec::serial();
+    // 1. Plain tail jump (`tail_body`): A tail-jumps to B. With pending attention it must unwind.
+    let tail_a = b(|a| {
+        a.add(eax, 1)?;
+        a.jmp(at(1) as u64)
+    });
+    let tail_b = b(|a| {
+        a.add(eax, 2)?;
+        a.ret()
+    });
+    let Some(mut lt) = link_native("p4_native_tail", vec![tail_a, tail_b], Default::default())
+    else {
+        return;
+    };
+    init(&mut lt.ctx, 0);
+    lt.ctx.cpu.regs.eax = 10;
+    lt.ctx.cpu.regs.esp = STACK;
+    lt.ctx.memory.write::<u32>(STACK, DONE);
+    lt.ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let raw = run_body_raw(&mut lt, CODE);
+    assert_eq!(
+        unpack(raw),
+        (EXIT_UNWIND, at(1)),
+        "pending attention on native tail_body must unwind to target"
+    );
+    assert_eq!(lt.ctx.cpu.regs.eax, 11);
+
+    // 2. Acyclic cross-form jumps: A (primary) -> B's middle body (`tm_B`, middle-entry jump)
+    //    -> C (primary, `call_tail_as_ret`). No cycle-cut polls exist, so pending attention must
+    //    unwind directly at each cross-form jump site.
+    let b_mid = at(1) + 1; // after 1-byte `nop`
+    let acyclic_a = b(move |a| {
+        a.add(eax, 1)?;
+        a.jmp(b_mid as u64)
+    });
+    let acyclic_b = b(|a| {
+        a.nop()?;
+        a.add(eax, 2)?;
+        a.jmp(at(2) as u64)
+    });
+    let acyclic_c = b(|a| {
+        a.add(eax, 4)?;
+        a.ret()
+    });
+    let mut actx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let ra = install_leaf(&mut actx, at(0), acyclic_a);
+    let bytes_ab = assemble(&acyclic_b, at(1), "p4_acyclic_b");
+    actx.memory.bytes[at(1) as usize..at(1) as usize + bytes_ab.len()].copy_from_slice(&bytes_ab);
+    let blocks_ab = blocks_of(&bytes_ab, at(1), &[b_mid]);
+    let refs_ab: Vec<_> = blocks_ab.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let rb = crate::front::tcfn::lower(&crate::front::tcfn::form(at(1), &refs_ab).unwrap()).0;
+    let rc = install_leaf(&mut actx, at(2), acyclic_c);
+    let ac_regions = vec![ra, rb, rc];
+    let ac_by_pc: HashMap<u32, &Region> = ac_regions.iter().map(|r| (r.pc, r)).collect();
+    let mut ac_plan = llvm::Indirect::new(&ac_regions, &[], |_| true);
+    let host_row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&crate::calls::X86_64);
+    ac_plan.registers = Some(host_row);
+    let ac_resolve = |pc: u32| Some(format!("tcc_{:x}", if pc == b_mid { at(1) } else { pc }));
+    let ac_text: Vec<String> = ac_regions
+        .iter()
+        .map(|r| {
+            let (_, native) = llvm::module_tc_linked(r, &ac_by_pc, &ac_resolve, &ac_plan);
+            native.expect("native row")
+        })
+        .collect();
+    assert!(
+        ac_text[0].contains(&format!("@tm_{:x}(", at(1))),
+        "A should call B's middle body:\n{}",
+        ac_text[0]
+    );
+    assert!(
+        ac_text[1].contains(&format!("@tr_{:x}(", at(2))),
+        "B's middle body should call C's primary body:\n{}",
+        ac_text[1]
+    );
+    let ac_stubs = crate::tests_tcexec_fns::stubs(&BTreeSet::new());
+    let mut ac_modules: Vec<&str> = ac_text.iter().map(String::as_str).collect();
+    ac_modules.push(&ac_stubs);
+    let Some(ac_m) = crate::tests_tcexec_fns::load_modules(
+        &ac_modules,
+        "p4_native_acyclic_cross",
+        &[CODE, at(1)],
+    ) else {
+        return;
+    };
+
+    // Subtest 2a: middle-entry jump unwinds on pending attention.
+    init(&mut actx, 0);
+    actx.cpu.regs.eax = 10;
+    actx.cpu.regs.esp = STACK;
+    actx.memory.write::<u32>(STACK, DONE);
+    actx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let mem = actx.memory.base_ptr();
+    let st =
+        unsafe { (&mut actx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
+    let raw = unsafe { ac_m.fns[0](st, mem, CODE) };
+    assert_eq!(unpack(raw), (EXIT_UNWIND, b_mid));
+    assert_eq!(actx.cpu.regs.eax, 11);
+    assert_eq!(actx.depth, 0);
+
+    // Subtest 2b: call_tail_as_ret (`tm_B` -> `tr_C`) unwinds on pending attention.
+    init(&mut actx, 0);
+    actx.cpu.regs.eax = 20;
+    actx.cpu.regs.esp = STACK;
+    actx.memory.write::<u32>(STACK, DONE);
+    actx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let mem = actx.memory.base_ptr();
+    let st =
+        unsafe { (&mut actx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
+    let raw = unsafe { ac_m.fns[1](st, mem, b_mid) };
+    assert_eq!(unpack(raw), (EXIT_UNWIND, at(2)));
+    assert_eq!(actx.cpu.regs.eax, 22);
+    assert_eq!(actx.depth, 0);
+
+    // 3. Cross-form jump loop: A (primary) jumps into middle of B (`tm_B`), and `tm_B` jumps
+    //    back to A (`call_tail_as_ret`). 200 iterations (> 64 bound) must unwind periodically
+    //    instead of growing unbounded host frames.
+    let cross_a = b(move |a| {
+        let mut done = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(done)?;
+        a.dec(ecx)?;
+        a.add(eax, 1)?;
+        a.jmp(b_mid as u64)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let cross_b = b(|a| {
+        a.nop()?;
+        a.add(eax, 2)?;
+        a.jmp(at(0) as u64)
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let r_a = install_leaf(&mut ctx, at(0), cross_a);
+    let bytes_b = assemble(&cross_b, at(1), "p4_cross_b");
+    ctx.memory.bytes[at(1) as usize..at(1) as usize + bytes_b.len()].copy_from_slice(&bytes_b);
+    let blocks_b = blocks_of(&bytes_b, at(1), &[b_mid]);
+    let refs_b: Vec<_> = blocks_b.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let formed_b = crate::front::tcfn::form(at(1), &refs_b).unwrap();
+    let r_b = crate::front::tcfn::lower(&formed_b).0;
+    assert!(
+        r_b.entries.iter().any(|&(pc, _)| pc == b_mid),
+        "B must have middle entry at {b_mid:#x}"
+    );
+    let regions = vec![r_a, r_b];
+    let c_by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
+    let mut c_plan = llvm::Indirect::new(&regions, &[], |_| true);
+    c_plan.registers = Some(host_row);
+    let c_resolve = |pc: u32| Some(format!("tcc_{:x}", if pc == b_mid { at(1) } else { pc }));
+    let c_text: Vec<String> = regions
+        .iter()
+        .map(|r| {
+            let (_, native) = llvm::module_tc_linked(r, &c_by_pc, &c_resolve, &c_plan);
+            native.expect("native row")
+        })
+        .collect();
+    assert!(
+        c_text[0].contains(&format!("@tm_{:x}(", at(1))),
+        "A should call B's middle body:\n{}",
+        c_text[0]
+    );
+    assert!(
+        c_text[1].contains(&format!("@tr_{:x}(", at(0))),
+        "B's middle body should call A's primary body:\n{}",
+        c_text[1]
+    );
+    let c_stubs = crate::tests_tcexec_fns::stubs(&BTreeSet::new());
+    let mut c_modules: Vec<&str> = c_text.iter().map(String::as_str).collect();
+    c_modules.push(&c_stubs);
+    let Some(c_m) =
+        crate::tests_tcexec_fns::load_modules(&c_modules, "p4_native_cross", &[CODE, at(1)])
+    else {
+        return;
+    };
+
+    init(&mut ctx, 0);
+    ctx.cpu.regs.ecx = 200;
+    ctx.cpu.regs.eax = 0;
+    ctx.cpu.regs.esp = STACK;
+    ctx.memory.write::<u32>(STACK, DONE);
+    ctx.attention.store(0, Ordering::Relaxed);
+    let mut pc = CODE;
+    let mut unwinds = 0u32;
+    loop {
+        let idx = if pc == CODE { 0 } else { 1 };
+        let mem = ctx.memory.base_ptr();
+        let st = unsafe {
+            (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu))
+        };
+        let res = unsafe { c_m.fns[idx](st, mem, pc) };
+        let (kind, next) = unpack(res);
+        assert_eq!(ctx.depth, 0, "depth must be restored on exit");
+        if kind == 0 && next == DONE {
+            break;
+        }
+        assert_eq!(kind, EXIT_UNWIND, "unexpected exit ({kind}, {next:#x})");
+        unwinds += 1;
+        assert!(unwinds < 20, "too many unwinds");
+        pc = next;
+    }
+    assert!(
+        unwinds >= 3,
+        "expected periodic unwinds at depth bound, got {unwinds}"
+    );
+    assert_eq!(ctx.cpu.regs.eax, 200 * 3);
+    assert_eq!(ctx.cpu.regs.ecx, 0);
+}
