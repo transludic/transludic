@@ -1,6 +1,7 @@
 use crate::gdi32::{
     CreateBitmap, CreateCompatibleDC, CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject,
-    GetPixel, GetRgnBox, SelectObject,
+    GetBkColor, GetPixel, GetRgnBox, GetTextColor, SelectObject, SetBkColor, SetPixel,
+    SetTextColor,
 };
 use crate::test_util::in_own_process;
 use crate::user32::{
@@ -183,9 +184,33 @@ fn draw_icon_ex_and_play_sound_event() {
             ));
             assert_eq!(GetPixel(ctx, dc, 2, 2), 0x0011_2233);
 
-            // Real icon via CreateIconIndirect draws cleanly via DI_IMAGE.
-            let mask = CreateBitmap(ctx, 4, 4, 1, 1, 0);
+            // Real icon via CreateIconIndirect draws masked/color pixels accurately even with
+            // non-default DC TextColor/BkColor, and restores both DC colors afterwards.
+            let mask_bits_addr = 0x1_9080;
+            // 4x4 1-bpp monochrome mask (2 bytes per row): x=0 is 0 (opaque), x=1..3 are 1 (transparent).
+            let mask_bits: [u8; 8] = [0x70, 0x00, 0x70, 0x00, 0x70, 0x00, 0x70, 0x00];
+            crate::guest::write_bytes(&mut ctx.memory, mask_bits_addr, &mask_bits);
+            let mask = CreateBitmap(ctx, 4, 4, 1, 1, mask_bits_addr);
             let color = CreateBitmap(ctx, 4, 4, 1, 32, 0);
+            let color_dc = CreateCompatibleDC(ctx, crate::gdi32::HDC::null());
+            let prev_c = SelectObject(ctx, color_dc, color);
+            SetPixel(
+                ctx,
+                color_dc,
+                0,
+                0,
+                crate::FromABIParam::from_abi(0x0033_6699),
+            );
+            SetPixel(
+                ctx,
+                color_dc,
+                1,
+                0,
+                crate::FromABIParam::from_abi(0x0000_0000),
+            );
+            SelectObject(ctx, color_dc, prev_c);
+            DeleteDC(ctx, color_dc);
+
             let info_addr = 0x1_9100;
             ctx.memory.write::<u32>(info_addr, 1); // fIcon = TRUE
             ctx.memory.write::<u32>(info_addr + 4, 0);
@@ -194,7 +219,20 @@ fn draw_icon_ex_and_play_sound_event() {
             ctx.memory.write::<u32>(info_addr + 16, color.to_raw());
             let icon = CreateIconIndirect(ctx, info_addr);
             assert_ne!(icon, 0);
+
+            // Paint a known background and set non-default TextColor/BkColor on the target DC.
+            SetPixel(ctx, dc, 0, 0, crate::FromABIParam::from_abi(0x00ee_ddcc));
+            SetPixel(ctx, dc, 1, 0, crate::FromABIParam::from_abi(0x00ee_ddcc));
+            SetTextColor(ctx, dc, 0x0012_3456);
+            SetBkColor(ctx, dc, 0x00ab_cdef);
+
             assert!(DrawIconEx(ctx, dc, 0, 0, icon, 4, 4, 0, 0, 3));
+            // Opaque pixel (mask bit 0) takes color bitmap pixel; transparent pixel (mask bit 1)
+            // preserves background. Both fail if TextColor/BkColor weren't temporarily set to 0/white.
+            assert_eq!(GetPixel(ctx, dc, 0, 0), 0x0033_6699);
+            assert_eq!(GetPixel(ctx, dc, 1, 0), 0x00ee_ddcc);
+            assert_eq!(GetTextColor(ctx, dc), 0x0012_3456);
+            assert_eq!(GetBkColor(ctx, dc), 0x00ab_cdef);
             assert_ne!(DestroyIcon(ctx, icon), 0);
 
             // PlaySoundEvent returns TRUE cleanly.

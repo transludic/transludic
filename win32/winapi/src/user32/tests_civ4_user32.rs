@@ -2,12 +2,13 @@ use crate::gdi32::{
     CreateBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject, GetPixel,
     SelectObject,
 };
-use crate::test_util::in_own_process;
+use crate::test_util::{CALLBACK_4, ON_CALLBACK, in_own_process};
 use crate::user32::{
-    AnimateWindow, CharNextW, CharUpperW, CheckRadioButton, CreateWindowExA, CreateWindowExW,
-    DestroyWindow, FindWindowW, FrameRect, GetWindowContextHelpId, GrayStringW, HWND,
-    IsDialogMessageW, IsWindowVisible, LoadAcceleratorsW, MapDialogRect, SendMessageA,
-    SetWindowContextHelpId, TranslateMDISysAccel,
+    AnimateWindow, CharNextW, CharUpperW, CheckRadioButton, CreateMDIWindowA, CreateWindowExA,
+    CreateWindowExW, DefFrameProcA, DefMDIChildProcA, DestroyWindow, FindWindowW, FrameRect,
+    GetFocus, GetParent, GetWindowContextHelpId, GrayStringW, HWND, IsDialogMessageW,
+    IsWindowVisible, LoadAcceleratorsW, MapDialogRect, RegisterClassExA, SendMessageA, SetFocus,
+    SetKeyboardState, SetWindowContextHelpId, TranslateMDISysAccel,
 };
 use crate::{Ptr, RECT};
 
@@ -234,6 +235,46 @@ fn dialog_radio_map_rect_is_dialog_msg_w_and_mdi_accel() {
             assert_eq!(SendMessageA(ctx, btns[1], BM_GETCHECK, 0, 0), 1);
             assert_eq!(SendMessageA(ctx, btns[2], BM_GETCHECK, 0, 0), 0);
 
+            // IsDialogMessageW: Tab focus navigation between WS_TABSTOP controls before dlg info
+            // is attached, and dispatching BM_SETCHECK to a child control.
+            let msg_addr = 0x1_8500;
+            let t1 = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(0x1_8020),
+                Ptr::new(0),
+                0x5001_0000, // WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                0,
+                0,
+                crate::FromABIParam::from_abi(20),
+                crate::FromABIParam::from_abi(20),
+                dlg,
+                200,
+                0x40_0000,
+                Ptr::new(0),
+            );
+            let t2 = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(0x1_8020),
+                Ptr::new(0),
+                0x5001_0000, // WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                0,
+                0,
+                crate::FromABIParam::from_abi(20),
+                crate::FromABIParam::from_abi(20),
+                dlg,
+                201,
+                0x40_0000,
+                Ptr::new(0),
+            );
+            SetFocus(ctx, t1);
+            assert_eq!(GetFocus(ctx), t1);
+            ctx.memory
+                .write::<[u32; 7]>(msg_addr, [t1.to_raw(), 0x0100, 0x09, 0, 0, 0, 0]); // WM_KEYDOWN VK_TAB
+            assert!(IsDialogMessageW(ctx, dlg, Ptr::new(msg_addr)));
+            assert_eq!(GetFocus(ctx), t2);
+
             // MapDialogRect: non-dialog fails; dialog with base units (6, 13) maps accurately.
             let rc_addr = 0x1_8400;
             Ptr::<RECT>::new(rc_addr).write(
@@ -260,13 +301,205 @@ fn dialog_radio_map_rect_is_dialog_msg_w_and_mdi_accel() {
                 }
             );
 
-            // IsDialogMessageW returns false for a message targeting an unrelated window.
-            let msg_addr = 0x1_8500;
+            // IsDialogMessageW returns false for a message targeting an unrelated window,
+            // and dispatches child messages (BM_SETCHECK on btns[0]) to the dialog's controls.
             ctx.memory
                 .write::<[u32; 7]>(msg_addr, [0, 0x0100, 0x41, 0, 0, 0, 0]);
             assert!(!IsDialogMessageW(ctx, dlg, Ptr::new(msg_addr)));
+
+            const BM_SETCHECK: u32 = 0x00f1;
+            assert_eq!(SendMessageA(ctx, btns[0], BM_GETCHECK, 0, 0), 0);
+            ctx.memory
+                .write::<[u32; 7]>(msg_addr, [btns[0].to_raw(), BM_SETCHECK, 1, 0, 0, 0, 0]);
+            assert!(IsDialogMessageW(ctx, dlg, Ptr::new(msg_addr)));
+            assert_eq!(SendMessageA(ctx, btns[0], BM_GETCHECK, 0, 0), 1);
+
             // TranslateMDISysAccel returns false for non-MDI client window.
             assert!(!TranslateMDISysAccel(ctx, dlg, Ptr::new(msg_addr)));
+        },
+    );
+}
+
+#[test]
+fn translate_mdi_sys_accel_switches_and_closes_active_child() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::translate_mdi_sys_accel_switches_and_closes_active_child"
+        ),
+        || {
+            let mut ctx = crate::test_util::context_of(0x20_0000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+            let sys_cmds: std::rc::Rc<std::cell::RefCell<Vec<(u32, u32)>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log_cmds = sys_cmds.clone();
+            const WM_SYSCOMMAND: u32 = 0x0112;
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut runtime::Context, _addr, a| {
+                    let [hwnd, msg, w, l, _] = a;
+                    let parent = GetParent(ctx, HWND::from_raw(hwnd)).to_raw();
+                    ctx.cpu.regs.eax = if crate::user32::mdi::is_client(parent) {
+                        if msg == WM_SYSCOMMAND {
+                            log_cmds.borrow_mut().push((hwnd, w));
+                        }
+                        DefMDIChildProcA(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l)
+                    } else {
+                        DefFrameProcA(
+                            ctx,
+                            HWND::from_raw(hwnd),
+                            HWND::null(),
+                            msg.try_into(),
+                            w,
+                            l,
+                        )
+                    };
+                }))
+            });
+            let ctx = &mut ctx;
+
+            const FRAME_CLS: u32 = 0x1_0000;
+            const CHILD_CLS: u32 = 0x1_0020;
+            const MDICLIENT: u32 = 0x1_0040;
+            const TITLE: u32 = 0x1_0060;
+            const WCX: u32 = 0x1_0100;
+            const CLIENT_CS: u32 = 0x1_0200;
+            const KEYS: u32 = 0x1_0300;
+            const MSG_ADDR: u32 = 0x1_0500;
+            const WM_MDIGETACTIVE: u32 = 0x0229;
+            const WM_KEYDOWN: u32 = 0x0100;
+            const VK_TAB: u32 = 0x09;
+            const VK_SHIFT: usize = 0x10;
+            const VK_CONTROL: usize = 0x11;
+            const VK_MENU: usize = 0x12;
+            const VK_F4: u32 = 0x73;
+            const SC_NEXTWINDOW: u32 = 0xf040;
+            const SC_PREVWINDOW: u32 = 0xf050;
+            const SC_CLOSE: u32 = 0xf060;
+
+            crate::guest::write_bytes(&mut ctx.memory, FRAME_CLS, b"Civ4MdiFrame\0");
+            crate::guest::write_bytes(&mut ctx.memory, CHILD_CLS, b"Civ4MdiChild\0");
+            crate::guest::write_bytes(&mut ctx.memory, MDICLIENT, b"mdiclient\0");
+            crate::guest::write_bytes(&mut ctx.memory, TITLE, b"Doc\0");
+            for cls in [FRAME_CLS, CHILD_CLS] {
+                ctx.memory.write::<[u32; 12]>(
+                    WCX,
+                    [48, 0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 6, 0, cls, 0],
+                );
+                assert_ne!(RegisterClassExA(ctx, WCX), 0);
+            }
+
+            let frame = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(FRAME_CLS),
+                Ptr::new(TITLE),
+                0x10c8_0000, // WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+                0,
+                0,
+                crate::FromABIParam::from_abi(300),
+                crate::FromABIParam::from_abi(200),
+                HWND::null(),
+                0,
+                0x40_0000,
+                Ptr::new(0),
+            );
+            ctx.memory.write::<[u32; 2]>(CLIENT_CS, [0, 1]);
+            let client = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(MDICLIENT),
+                Ptr::new(0),
+                0x5000_0000, // WS_CHILD | WS_VISIBLE
+                0,
+                0,
+                crate::FromABIParam::from_abi(300),
+                crate::FromABIParam::from_abi(200),
+                frame,
+                0,
+                0x40_0000,
+                Ptr::new(CLIENT_CS),
+            );
+            assert!(!client.is_null());
+
+            let c1 = CreateMDIWindowA(
+                ctx,
+                CHILD_CLS,
+                TITLE,
+                0x10c8_0000, // WS_VISIBLE | WS_CAPTION | WS_SYSMENU
+                0,
+                0,
+                100,
+                80,
+                client.to_raw(),
+                0x40_0000,
+                0,
+            );
+            let c2 = CreateMDIWindowA(
+                ctx,
+                CHILD_CLS,
+                TITLE,
+                0x10c8_0000,
+                10,
+                10,
+                100,
+                80,
+                client.to_raw(),
+                0x40_0000,
+                0,
+            );
+            assert_ne!(c1, 0);
+            assert_ne!(c2, 0);
+            assert_eq!(SendMessageA(ctx, client, WM_MDIGETACTIVE, 0, 0), c2);
+
+            // Without Ctrl held, Ctrl+Tab is not translated.
+            let mut keystate = [0u8; 256];
+            crate::guest::write_bytes(&mut ctx.memory, KEYS, &keystate);
+            assert!(SetKeyboardState(ctx, KEYS));
+            ctx.memory
+                .write::<[u32; 7]>(MSG_ADDR, [c2, WM_KEYDOWN, VK_TAB, 0, 0, 0, 0]);
+            assert!(!TranslateMDISysAccel(ctx, client, Ptr::new(MSG_ADDR)));
+            assert!(sys_cmds.borrow().is_empty());
+
+            // With Ctrl held, Ctrl+Tab sends WM_SYSCOMMAND(SC_PREVWINDOW) to active child c2.
+            keystate[VK_CONTROL] = 0x80;
+            crate::guest::write_bytes(&mut ctx.memory, KEYS, &keystate);
+            assert!(SetKeyboardState(ctx, KEYS));
+            assert!(TranslateMDISysAccel(ctx, client, Ptr::new(MSG_ADDR)));
+            assert_eq!(sys_cmds.borrow().as_slice(), &[(c2, SC_PREVWINDOW)]);
+
+            // With Ctrl+Shift held, Ctrl+Shift+Tab sends WM_SYSCOMMAND(SC_NEXTWINDOW).
+            keystate[VK_SHIFT] = 0x80;
+            crate::guest::write_bytes(&mut ctx.memory, KEYS, &keystate);
+            assert!(SetKeyboardState(ctx, KEYS));
+            let active_before = SendMessageA(ctx, client, WM_MDIGETACTIVE, 0, 0);
+            assert!(TranslateMDISysAccel(ctx, client, Ptr::new(MSG_ADDR)));
+            assert_eq!(
+                sys_cmds.borrow().last().copied(),
+                Some((active_before, SC_NEXTWINDOW))
+            );
+
+            // Ctrl+F4 sends WM_SYSCOMMAND(SC_CLOSE) to the active MDI child.
+            keystate[VK_SHIFT] = 0;
+            crate::guest::write_bytes(&mut ctx.memory, KEYS, &keystate);
+            assert!(SetKeyboardState(ctx, KEYS));
+            let to_close = SendMessageA(ctx, client, WM_MDIGETACTIVE, 0, 0);
+            ctx.memory
+                .write::<[u32; 7]>(MSG_ADDR, [to_close, WM_KEYDOWN, VK_F4, 0, 0, 0, 0]);
+            assert!(TranslateMDISysAccel(ctx, client, Ptr::new(MSG_ADDR)));
+            assert_eq!(
+                sys_cmds.borrow().last().copied(),
+                Some((to_close, SC_CLOSE))
+            );
+
+            // Ctrl+Alt+Tab is not an MDI system accelerator.
+            keystate[VK_MENU] = 0x80;
+            crate::guest::write_bytes(&mut ctx.memory, KEYS, &keystate);
+            assert!(SetKeyboardState(ctx, KEYS));
+            ctx.memory
+                .write::<[u32; 7]>(MSG_ADDR, [to_close, WM_KEYDOWN, VK_TAB, 0, 0, 0, 0]);
+            assert!(!TranslateMDISysAccel(ctx, client, Ptr::new(MSG_ADDR)));
+            assert_eq!(sys_cmds.borrow().len(), 3);
         },
     );
 }

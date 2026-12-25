@@ -382,6 +382,10 @@ pub fn GrayStringW(
     };
     let fg = gdi32::SetTextColor(ctx, hDC, 0);
     let bg = gdi32::SetBkColor(ctx, hDC, 0x00ff_ffff);
+    crate::faked::faked!(
+        "user32",
+        "GrayStringW: draws solid text with brush/DC colors without 55AA dither pattern pass"
+    );
     gdi32::BitBlt(ctx, hDC, X, Y, bmp_w, bmp_h, mem_dc, 0, 0, ROP_DSPDXAX);
     gdi32::SetTextColor(ctx, hDC, fg);
     gdi32::SetBkColor(ctx, hDC, bg);
@@ -420,6 +424,10 @@ pub fn AnimateWindow(ctx: &mut Context, hWnd: HWND, _dwTime: u32, dwFlags: u32) 
     } else {
         SW_SHOWNA
     };
+    crate::faked::faked!(
+        "user32",
+        "AnimateWindow: shows/hides immediately without timed visual animation frames"
+    );
     super::ShowWindow(ctx, hWnd, cmd);
     true
 }
@@ -511,6 +519,8 @@ pub fn DrawIconEx(
     }
 
     if let Some((mask, color, bw, bh)) = real {
+        let prev_fg = gdi32::SetTextColor(ctx, hdc, 0);
+        let prev_bg = gdi32::SetBkColor(ctx, hdc, 0x00ff_ffff);
         if diFlags & DI_MASK != 0 && mask != 0 {
             let rop = if diFlags & DI_IMAGE != 0 {
                 SRCAND
@@ -542,6 +552,8 @@ pub fn DrawIconEx(
                 }
             }
         }
+        gdi32::SetTextColor(ctx, hdc, prev_fg);
+        gdi32::SetBkColor(ctx, hdc, prev_bg);
     } else {
         crate::faked::faked!(
             "user32",

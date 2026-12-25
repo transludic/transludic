@@ -1505,13 +1505,14 @@ pub fn DefDlgProcW(ctx: &mut Context, hDlg: HWND, Msg: u32, wParam: u32, lParam:
     def_dlg_proc(ctx, hDlg.to_raw(), Msg, wParam, lParam, true)
 }
 
-/// Wine: dlls/user32/dialog.c IsDialogMessageW: FALSE for a message not for the dialog or one
-/// of its descendants. A WM_KEYDOWN asks the window WM_GETDLGCODE first: a navigation key it
-/// doesn't want (Tab without DLGC_WANTTAB, an arrow without DLGC_WANTARROWS, Enter, Escape,
-/// Cancel, Execute; none with DLGC_WANTMESSAGE) is the dialog's (dialog_key, which can say
-/// FALSE for Tab).
-/// Everything else is translated (TranslateMessage: a loop that hands every message to
-/// IsDialogMessageA/W shared body.
+/// Shared body for IsDialogMessageA/W (Wine: dlls/user32/dialog.c IsDialogMessageW): returns
+/// FALSE for a message not targeting the dialog or one of its descendants. A WM_KEYDOWN asks
+/// the window WM_GETDLGCODE first: a navigation key it does not want (Tab without DLGC_WANTTAB,
+/// an arrow without DLGC_WANTARROWS, Enter, Escape, Cancel, Execute; none with
+/// DLGC_WANTMESSAGE) is handled by `dialog_key` and neither translated nor dispatched (issue
+/// 1173). Everything else is translated (TranslateMessage so a loop handing every message to
+/// IsDialogMessage gets its WM_CHAR, issue 1163) and dispatched, returning TRUE. Mnemonics and
+/// the MSGF_DIALOGBOX hook are not implemented (faked).
 fn is_dialog_message(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>, wide: bool) -> bool {
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_GETDLGCODE: u32 = 0x0087;
@@ -1582,10 +1583,7 @@ fn is_dialog_message(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>, wide
     true
 }
 
-/// IsDialogMessage gets its WM_CHAR from it, issue 1163) and dispatched, TRUE. A key the
-/// dialog's is handled by dialog_key and neither translated nor dispatched (issue 1173).
-/// Mnemonics and the MSGF_DIALOGBOX hook aren't done (faked). Strict import gate (StarCraft):
-/// it was unimplemented.
+/// ANSI variant of IsDialogMessageW (dispatches via DispatchMessageA).
 // Wine: dlls/user32/dialog.c IsDialogMessageA
 #[win32_derive::dllexport]
 pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {

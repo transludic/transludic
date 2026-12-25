@@ -90,6 +90,10 @@ pub fn SetWindowRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bRedraw: bool) -> 
         };
         regions().insert(hwnd, rgn);
         gdi32::DeleteObject(ctx, HGDIOBJ::from_raw(hRgn));
+        crate::faked::faked!(
+            "user32",
+            "SetWindowRgn: region stored and redrawn, but window painting and hit-testing are not clipped to it"
+        );
     } else {
         regions().remove(&hwnd);
     }
