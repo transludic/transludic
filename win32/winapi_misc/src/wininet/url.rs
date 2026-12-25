@@ -44,6 +44,22 @@ fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
     }
 }
 
+fn read_user_u32(ctx: &Context, addr: u32) -> Option<u32> {
+    let bytes = crate::guest::user_bytes(&ctx.memory, addr, 4)?;
+    match bytes {
+        &[a, b, c, d] => Some(u32::from_le_bytes([a, b, c, d])),
+        _ => None,
+    }
+}
+
+fn write_user_u32(ctx: &mut Context, addr: u32, val: u32) -> bool {
+    crate::guest::write_user(&mut ctx.memory, addr, &val.to_le_bytes())
+}
+
+fn write_user_u16(ctx: &mut Context, addr: u32, val: u16) -> bool {
+    crate::guest::write_user(&mut ctx.memory, addr, &val.to_le_bytes())
+}
+
 fn read_wstr_bounded(ctx: &Context, ptr: u32, max_chars: Option<usize>) -> Option<Vec<u16>> {
     if ptr == 0 {
         return None;
@@ -53,7 +69,7 @@ fn read_wstr_bounded(ctx: &Context, ptr: u32, max_chars: Option<usize>) -> Optio
     for i in 0..limit {
         let off = u32::try_from(i.saturating_mul(2)).ok()?;
         let addr = ptr.checked_add(off)?;
-        let bytes = crate::guest::bytes(&ctx.memory, addr, 2)?;
+        let bytes = crate::guest::user_bytes(&ctx.memory, addr, 2)?;
         let ch = match bytes {
             &[lo, hi] => u16::from_le_bytes([lo, hi]),
             _ => return None,
@@ -72,7 +88,7 @@ fn write_wstr(ctx: &mut Context, ptr: u32, units: &[u16]) -> bool {
         bytes.extend_from_slice(&u.to_le_bytes());
     }
     bytes.extend_from_slice(&0u16.to_le_bytes());
-    crate::guest::write_bytes(&mut ctx.memory, ptr, &bytes)
+    crate::guest::write_user(&mut ctx.memory, ptr, &bytes)
 }
 
 fn hex_val(u: u16) -> Option<u8> {
@@ -288,16 +304,24 @@ fn write_component(
 ) -> Result<(), u32> {
     let ptr_addr = uc_ptr.checked_add(ptr_off).ok_or(ERROR_INVALID_PARAMETER)?;
     let len_addr = uc_ptr.checked_add(len_off).ok_or(ERROR_INVALID_PARAMETER)?;
-    let buf_ptr = ctx.memory.read::<u32>(ptr_addr);
-    let buf_len = ctx.memory.read::<u32>(len_addr);
+    let Some(buf_ptr) = read_user_u32(ctx, ptr_addr) else {
+        crate::guest::bad_pointer("InternetCrackUrlW", ptr_addr);
+        return Err(ERROR_INVALID_PARAMETER);
+    };
+    let Some(buf_len) = read_user_u32(ctx, len_addr) else {
+        crate::guest::bad_pointer("InternetCrackUrlW", len_addr);
+        return Err(ERROR_INVALID_PARAMETER);
+    };
     if buf_ptr == 0 && buf_len == 0 {
         return Ok(());
     }
     if buf_ptr == 0 {
         // Caller wants pointer into the input string + length.
         if slice.is_empty() {
-            ctx.memory.write::<u32>(ptr_addr, 0);
-            ctx.memory.write::<u32>(len_addr, 0);
+            if !write_user_u32(ctx, ptr_addr, 0) || !write_user_u32(ctx, len_addr, 0) {
+                crate::guest::bad_pointer("InternetCrackUrlW", ptr_addr);
+                return Err(ERROR_INVALID_PARAMETER);
+            }
             return Ok(());
         }
         if !source_is_guest {
@@ -309,21 +333,30 @@ fn write_component(
             .checked_add(byte_off)
             .ok_or(ERROR_INVALID_PARAMETER)?;
         let out_len = u32::try_from(slice.len()).map_err(|_| ERROR_INVALID_PARAMETER)?;
-        ctx.memory.write::<u32>(ptr_addr, out_ptr);
-        ctx.memory.write::<u32>(len_addr, out_len);
+        if !write_user_u32(ctx, ptr_addr, out_ptr) || !write_user_u32(ctx, len_addr, out_len) {
+            crate::guest::bad_pointer("InternetCrackUrlW", ptr_addr);
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         return Ok(());
     }
     // Caller supplied an output buffer: must hold slice.len() + 1 (for NUL).
     let need = u32::try_from(slice.len().saturating_add(1)).map_err(|_| ERROR_INVALID_PARAMETER)?;
     if buf_len < need {
-        ctx.memory.write::<u32>(len_addr, need);
+        if !write_user_u32(ctx, len_addr, need) {
+            crate::guest::bad_pointer("InternetCrackUrlW", len_addr);
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         return Err(ERROR_INSUFFICIENT_BUFFER);
     }
     if !write_wstr(ctx, buf_ptr, slice) {
+        crate::guest::bad_pointer("InternetCrackUrlW", buf_ptr);
         return Err(ERROR_INVALID_PARAMETER);
     }
     let written = u32::try_from(slice.len()).map_err(|_| ERROR_INVALID_PARAMETER)?;
-    ctx.memory.write::<u32>(len_addr, written);
+    if !write_user_u32(ctx, len_addr, written) {
+        crate::guest::bad_pointer("InternetCrackUrlW", len_addr);
+        return Err(ERROR_INVALID_PARAMETER);
+    }
     Ok(())
 }
 
@@ -343,7 +376,7 @@ pub fn InternetCrackUrlW(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let Some(hdr) = crate::guest::bytes(
+    let Some(hdr) = crate::guest::user_bytes(
         &ctx.memory,
         lpUrlComponents,
         SIZEOF_URL_COMPONENTSW as usize,
@@ -356,6 +389,7 @@ pub fn InternetCrackUrlW(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
+    let extra_requested = read_u32_le(hdr, 52) != 0 || read_u32_le(hdr, 56) != 0;
     let max_chars = if dwUrlLength == 0 {
         None
     } else {
@@ -465,14 +499,32 @@ pub fn InternetCrackUrlW(
         }
     }
 
-    let path_range = (pos, extra_start);
+    // Wine dlls/wininet/internet.c:2284-2296: only split ?query/#fragment off lpszUrlPath when
+    // the caller requested ExtraInfo (lpszExtraInfo != 0 || dwExtraInfoLength != 0).
+    let path_range = if extra_requested {
+        (pos, extra_start)
+    } else {
+        (pos, units.len())
+    };
 
     // Write nScheme (offset 12) and nPort (offset 24, u16)
-    if let Some(addr) = lpUrlComponents.checked_add(12) {
-        ctx.memory.write::<i32>(addr, n_scheme);
+    let Some(scheme_addr) = lpUrlComponents.checked_add(12) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if !write_user_u32(ctx, scheme_addr, n_scheme as u32) {
+        crate::guest::bad_pointer("InternetCrackUrlW", scheme_addr);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
     }
-    if let Some(addr) = lpUrlComponents.checked_add(24) {
-        ctx.memory.write::<u16>(addr, port);
+    let Some(port_addr) = lpUrlComponents.checked_add(24) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if !write_user_u16(ctx, port_addr, port) {
+        crate::guest::bad_pointer("InternetCrackUrlW", port_addr);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
     }
 
     let components: [(u32, u32, usize, usize); 6] = [
@@ -521,11 +573,21 @@ pub fn InternetCanonicalizeUrlW(
     lpdwBufferLength: u32,
     dwFlags: u32,
 ) -> bool {
-    if lpszUrl == 0 || lpdwBufferLength == 0 {
+    if lpszUrl == 0 || lpszBuffer == 0 || lpdwBufferLength == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(have) = read_user_u32(ctx, lpdwBufferLength) else {
+        crate::guest::bad_pointer("InternetCanonicalizeUrlW", lpdwBufferLength);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if have == 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
     let Some(raw) = read_wstr_bounded(ctx, lpszUrl, None) else {
+        crate::guest::bad_pointer("InternetCanonicalizeUrlW", lpszUrl);
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
@@ -599,13 +661,16 @@ pub fn InternetCanonicalizeUrlW(
         )
     };
 
-    let have = ctx.memory.read::<u32>(lpdwBufferLength);
     let Ok(need) = u32::try_from(result.len().saturating_add(1)) else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    if lpszBuffer == 0 || have < need {
-        ctx.memory.write::<u32>(lpdwBufferLength, need);
+    if have < need {
+        if !write_user_u32(ctx, lpdwBufferLength, need) {
+            crate::guest::bad_pointer("InternetCanonicalizeUrlW", lpdwBufferLength);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
         crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return false;
     }
@@ -618,6 +683,10 @@ pub fn InternetCanonicalizeUrlW(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    ctx.memory.write::<u32>(lpdwBufferLength, out_len);
+    if !write_user_u32(ctx, lpdwBufferLength, out_len) {
+        crate::guest::bad_pointer("InternetCanonicalizeUrlW", lpdwBufferLength);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     true
 }

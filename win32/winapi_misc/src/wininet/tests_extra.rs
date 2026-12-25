@@ -216,3 +216,128 @@ fn wide_http_ftp_gopher_cookies_and_handles() {
     assert!(InternetCloseHandle(&mut ctx, conn));
     assert!(InternetCloseHandle(&mut ctx, sess));
 }
+
+#[test]
+fn review_blocker_regressions() {
+    let mut ctx = crate::test_util::context();
+    let url_ptr = 0x4000;
+    let uc = 0x4200;
+    let host_buf = 0x4300;
+    let path_buf = 0x4400;
+    let out_buf = 0x4600;
+    let len_ptr = 0x4800;
+    let err_ptr = 0x4804;
+
+    // Blocker 2: Wine tests/url.c:762-798 — keep ?query/#fragment in lpszUrlPath when
+    // ExtraInfo is not requested, and split it when lpszExtraInfo==NULL && dwExtraInfoLength!=0.
+    write_w(
+        &mut ctx,
+        url_ptr,
+        "http://www.winehq.org/site/about?foo=bar&baz=1#frag",
+    );
+    ctx.memory.write::<[u32; 15]>(
+        uc,
+        [60, 0, 0, 0, host_buf, 64, 0, 0, 0, 0, 0, path_buf, 64, 0, 0],
+    );
+    assert!(InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, uc));
+    assert_eq!(read_w(&ctx, host_buf, None), "www.winehq.org");
+    assert_eq!(
+        read_w(&ctx, path_buf, None),
+        "/site/about?foo=bar&baz=1#frag"
+    );
+    assert_eq!(ctx.memory.read::<u32>(uc + 48), 30);
+    assert_eq!(ctx.memory.read::<u32>(uc + 56), 0);
+
+    ctx.memory.write::<[u32; 15]>(
+        uc,
+        [
+            60, 0, 0, 0, host_buf, 64, 0, 0, 0, 0, 0, path_buf, 64, 0, 64,
+        ],
+    );
+    assert!(InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, uc));
+    assert_eq!(read_w(&ctx, path_buf, None), "/site/about");
+    assert_eq!(ctx.memory.read::<u32>(uc + 48), 11);
+    let extra_ptr = ctx.memory.read::<u32>(uc + 52);
+    let extra_len = ctx.memory.read::<u32>(uc + 56) as usize;
+    assert_eq!(extra_len, 19);
+    assert_eq!(
+        read_w(&ctx, extra_ptr, Some(extra_len)),
+        "?foo=bar&baz=1#frag"
+    );
+
+    // Blocker 3: Wine cookie.c:759-771 — NULL buffer returns TRUE with BYTE count;
+    // too-small buffer returns FALSE + ERROR_INSUFFICIENT_BUFFER with BYTE count;
+    // success writes WCHAR count including NUL.
+    let curl = 0x4900;
+    let cname = 0x4980;
+    let cval = 0x49c0;
+    write_w(&mut ctx, curl, "http://cookie-units.example/");
+    write_w(&mut ctx, cname, "k");
+    write_w(&mut ctx, cval, "val"); // "k=val" -> 5 chars, 6 WCHARs w/ NUL, 12 bytes
+    assert!(InternetSetCookieW(&mut ctx, curl, cname, cval));
+
+    ctx.memory.write::<u32>(len_ptr, 0);
+    assert!(InternetGetCookieW(&mut ctx, curl, 0, 0, len_ptr));
+    assert_eq!(ctx.memory.read::<u32>(len_ptr), 12);
+
+    ctx.memory.write::<u32>(len_ptr, 4);
+    assert!(!InternetGetCookieW(&mut ctx, curl, 0, out_buf, len_ptr));
+    assert_eq!(GetLastError(&mut ctx), 122);
+    assert_eq!(ctx.memory.read::<u32>(len_ptr), 12);
+
+    ctx.memory.write::<u32>(len_ptr, 6);
+    assert!(InternetGetCookieW(&mut ctx, curl, 0, out_buf, len_ptr));
+    assert_eq!(read_w(&ctx, out_buf, None), "k=val");
+    assert_eq!(ctx.memory.read::<u32>(len_ptr), 6);
+
+    // Blocker 4: Wine internet.c:1496-1515 — InternetGetLastResponseInfoW returns TRUE
+    // with *lpdwError=0 and *lpdwBufferLength=0 even if lpszBuffer==NULL or *len==0.
+    ctx.memory.write::<u32>(err_ptr, 99);
+    ctx.memory.write::<u32>(len_ptr, 10);
+    assert!(InternetGetLastResponseInfoW(&mut ctx, err_ptr, 0, len_ptr));
+    assert_eq!(ctx.memory.read::<u32>(err_ptr), 0);
+    assert_eq!(ctx.memory.read::<u32>(len_ptr), 0);
+
+    ctx.memory.write::<u16>(out_buf, 0x1234);
+    ctx.memory.write::<u32>(err_ptr, 77);
+    ctx.memory.write::<u32>(len_ptr, 0);
+    assert!(InternetGetLastResponseInfoW(
+        &mut ctx, err_ptr, out_buf, len_ptr
+    ));
+    assert_eq!(ctx.memory.read::<u32>(err_ptr), 0);
+    assert_eq!(ctx.memory.read::<u32>(len_ptr), 0);
+    assert_eq!(ctx.memory.read::<u16>(out_buf), 0x1234);
+
+    // Cleanup: InternetCanonicalizeUrlW rejects NULL buffer or *lpdwBufferLength==0 with 87.
+    ctx.memory.write::<u32>(len_ptr, 64);
+    assert!(!InternetCanonicalizeUrlW(&mut ctx, url_ptr, 0, len_ptr, 0));
+    assert_eq!(GetLastError(&mut ctx), 87);
+    ctx.memory.write::<u32>(len_ptr, 0);
+    assert!(!InternetCanonicalizeUrlW(
+        &mut ctx, url_ptr, out_buf, len_ptr, 0
+    ));
+    assert_eq!(GetLastError(&mut ctx), 87);
+
+    // Blocker 1: Bad user pointers (null page + past guest memory) fail cleanly without panic.
+    let sess = InternetOpenW(&mut ctx, 0, 1, 0, 0, 0);
+    for bad in [0x100u32, 0xffff_fff0u32] {
+        assert!(!InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, bad));
+        assert_eq!(GetLastError(&mut ctx), 87);
+        assert!(!InternetCanonicalizeUrlW(
+            &mut ctx, url_ptr, out_buf, bad, 0
+        ));
+        assert_eq!(GetLastError(&mut ctx), 87);
+        assert!(!InternetGetCookieW(&mut ctx, curl, 0, 0, bad));
+        assert_eq!(GetLastError(&mut ctx), 87);
+        assert!(!InternetGetLastResponseInfoW(
+            &mut ctx, bad, out_buf, len_ptr
+        ));
+        assert_eq!(GetLastError(&mut ctx), 87);
+        assert!(!InternetQueryOptionW(&mut ctx, sess, 9, out_buf, bad));
+        assert_eq!(GetLastError(&mut ctx), 87);
+        ctx.memory.write::<u32>(len_ptr, 4);
+        assert!(!InternetQueryOptionW(&mut ctx, sess, 9, bad, len_ptr));
+        assert_eq!(GetLastError(&mut ctx), 87);
+    }
+    assert!(InternetCloseHandle(&mut ctx, sess));
+}

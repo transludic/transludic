@@ -41,6 +41,22 @@ fn cookies() -> std::sync::MutexGuard<'static, Vec<(String, String, String)>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn read_user_u32(ctx: &Context, addr: u32) -> Option<u32> {
+    let bytes = crate::guest::user_bytes(&ctx.memory, addr, 4)?;
+    match bytes {
+        &[a, b, c, d] => Some(u32::from_le_bytes([a, b, c, d])),
+        _ => None,
+    }
+}
+
+fn write_user_u32(ctx: &mut Context, addr: u32, val: u32) -> bool {
+    crate::guest::write_user(&mut ctx.memory, addr, &val.to_le_bytes())
+}
+
+fn write_user_u16(ctx: &mut Context, addr: u32, val: u16) -> bool {
+    crate::guest::write_user(&mut ctx.memory, addr, &val.to_le_bytes())
+}
+
 fn read_wstr_lossy(ctx: &Context, ptr: u32, max_chars: usize) -> Option<String> {
     if ptr == 0 {
         return None;
@@ -49,7 +65,7 @@ fn read_wstr_lossy(ctx: &Context, ptr: u32, max_chars: usize) -> Option<String> 
     for i in 0..max_chars {
         let off = u32::try_from(i.saturating_mul(2)).ok()?;
         let addr = ptr.checked_add(off)?;
-        let bytes = crate::guest::bytes(&ctx.memory, addr, 2)?;
+        let bytes = crate::guest::user_bytes(&ctx.memory, addr, 2)?;
         let ch = match bytes {
             &[lo, hi] => u16::from_le_bytes([lo, hi]),
             _ => return None,
@@ -68,7 +84,7 @@ fn write_wstr(ctx: &mut Context, ptr: u32, s: &str) -> bool {
         bytes.extend_from_slice(&u.to_le_bytes());
     }
     bytes.extend_from_slice(&0u16.to_le_bytes());
-    crate::guest::write_bytes(&mut ctx.memory, ptr, &bytes)
+    crate::guest::write_user(&mut ctx.memory, ptr, &bytes)
 }
 
 fn handle_kind(h: u32) -> Option<HandleKind> {
@@ -220,12 +236,10 @@ pub fn InternetQueryDataAvailable(
     dwContext: u32,
 ) -> bool {
     let _ = (dwFlags, dwContext);
-    if lpdwNumberOfBytesAvailable != 0 {
-        crate::guest::write_bytes(
-            &mut ctx.memory,
-            lpdwNumberOfBytesAvailable,
-            &0u32.to_le_bytes(),
-        );
+    if lpdwNumberOfBytesAvailable != 0 && !write_user_u32(ctx, lpdwNumberOfBytesAvailable, 0) {
+        crate::guest::bad_pointer("InternetQueryDataAvailable", lpdwNumberOfBytesAvailable);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
     }
     match handle_kind(hFile) {
         None => crate::kernel32::set_last_error(ERROR_INVALID_HANDLE),
@@ -251,21 +265,17 @@ pub fn InternetWriteFile(
 ) -> bool {
     let _ = dwNumberOfBytesToWrite;
     if lpBuffer == 0 || lpdwNumberOfBytesWritten == 0 {
-        if lpdwNumberOfBytesWritten != 0 {
-            crate::guest::write_bytes(
-                &mut ctx.memory,
-                lpdwNumberOfBytesWritten,
-                &0u32.to_le_bytes(),
-            );
+        if lpdwNumberOfBytesWritten != 0 && !write_user_u32(ctx, lpdwNumberOfBytesWritten, 0) {
+            crate::guest::bad_pointer("InternetWriteFile", lpdwNumberOfBytesWritten);
         }
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    crate::guest::write_bytes(
-        &mut ctx.memory,
-        lpdwNumberOfBytesWritten,
-        &0u32.to_le_bytes(),
-    );
+    if !write_user_u32(ctx, lpdwNumberOfBytesWritten, 0) {
+        crate::guest::bad_pointer("InternetWriteFile", lpdwNumberOfBytesWritten);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     match handle_kind(hFile) {
         None => crate::kernel32::set_last_error(ERROR_INVALID_HANDLE),
         Some(HandleKind::HttpRequest) => {
@@ -430,28 +440,58 @@ pub fn InternetGetCookieW(
         return false;
     }
     let chars_with_nul = joined.encode_utf16().count().saturating_add(1);
-    let Ok(need) = u32::try_from(chars_with_nul) else {
+    let Ok(need_chars) = u32::try_from(chars_with_nul) else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    let have = ctx.memory.read::<u32>(lpdwSize);
-    if lpszCookieData == 0 || have < need {
-        ctx.memory.write::<u32>(lpdwSize, need);
+    let Ok(need_bytes) = u32::try_from(chars_with_nul.saturating_mul(2)) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    // Wine dlls/wininet/cookie.c:759-771:
+    // - NULL lpszCookieData -> write required size in BYTES and return TRUE.
+    // - Too-small buffer -> write required size in BYTES, ERROR_INSUFFICIENT_BUFFER, FALSE.
+    // - Success -> write WCHAR count (including NUL) and return TRUE.
+    if lpszCookieData == 0 {
+        if !write_user_u32(ctx, lpdwSize, need_bytes) {
+            crate::guest::bad_pointer("InternetGetCookieW", lpdwSize);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        return true;
+    }
+    let Some(have) = read_user_u32(ctx, lpdwSize) else {
+        crate::guest::bad_pointer("InternetGetCookieW", lpdwSize);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if have < need_chars {
+        if !write_user_u32(ctx, lpdwSize, need_bytes) {
+            crate::guest::bad_pointer("InternetGetCookieW", lpdwSize);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
         crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return false;
     }
     if !write_wstr(ctx, lpszCookieData, &joined) {
+        crate::guest::bad_pointer("InternetGetCookieW", lpszCookieData);
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    ctx.memory.write::<u32>(lpdwSize, need);
+    if !write_user_u32(ctx, lpdwSize, need_chars) {
+        crate::guest::bad_pointer("InternetGetCookieW", lpdwSize);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     true
 }
 
 /// InternetGetLastResponseInfoW: reports no extended server error string (0 / empty string).
 // provenance: wine-informed dlls/wininet/internet.c InternetGetLastResponseInfoW
-// Wine: dlls/wininet/internet.c InternetGetLastResponseInfoW (sets *lpdwError = 0, writes NUL
-// string and *lpdwBufferLength = 0 when buffer holds at least 1 WCHAR)
+// Wine: dlls/wininet/internet.c:1496-1515 InternetGetLastResponseInfoW (when no extended error
+// exists, writes 0 to *lpdwError and *lpdwBufferLength and returns TRUE even if lpszBuffer is
+// NULL or *lpdwBufferLength is 0)
 #[win32_derive::dllexport]
 pub fn InternetGetLastResponseInfoW(
     ctx: &mut Context,
@@ -463,15 +503,26 @@ pub fn InternetGetLastResponseInfoW(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    ctx.memory.write::<u32>(lpdwError, 0);
-    let have = ctx.memory.read::<u32>(lpdwBufferLength);
-    if lpszBuffer == 0 || have < 1 {
-        ctx.memory.write::<u32>(lpdwBufferLength, 1);
-        crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    let Some(have) = read_user_u32(ctx, lpdwBufferLength) else {
+        crate::guest::bad_pointer("InternetGetLastResponseInfoW", lpdwBufferLength);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if !write_user_u32(ctx, lpdwError, 0) {
+        crate::guest::bad_pointer("InternetGetLastResponseInfoW", lpdwError);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    ctx.memory.write::<u16>(lpszBuffer, 0);
-    ctx.memory.write::<u32>(lpdwBufferLength, 0);
+    if !write_user_u32(ctx, lpdwBufferLength, 0) {
+        crate::guest::bad_pointer("InternetGetLastResponseInfoW", lpdwBufferLength);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if lpszBuffer != 0 && have > 0 && !write_user_u16(ctx, lpszBuffer, 0) {
+        crate::guest::bad_pointer("InternetGetLastResponseInfoW", lpszBuffer);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     true
 }
 
@@ -505,7 +556,12 @@ pub fn InternetQueryOptionW(
             crate::kernel32::set_last_error(ERROR_INTERNET_INVALID_OPTION);
             return false;
         }
-        if ctx.memory.read::<u32>(lpdwBufferLength) < 4 || lpBuffer == 0 {
+        let Some(have) = read_user_u32(ctx, lpdwBufferLength) else {
+            crate::guest::bad_pointer("InternetQueryOptionW", lpdwBufferLength);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        };
+        if have < 4 || lpBuffer == 0 {
             crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return false;
         }
@@ -514,8 +570,16 @@ pub fn InternetQueryOptionW(
             HandleKind::ConnectHttp => INTERNET_HANDLE_TYPE_CONNECT_HTTP,
             HandleKind::HttpRequest => INTERNET_HANDLE_TYPE_HTTP_REQUEST,
         };
-        ctx.memory.write::<u32>(lpdwBufferLength, 4);
-        ctx.memory.write::<u32>(lpBuffer, htype);
+        if !write_user_u32(ctx, lpBuffer, htype) {
+            crate::guest::bad_pointer("InternetQueryOptionW", lpBuffer);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        if !write_user_u32(ctx, lpdwBufferLength, 4) {
+            crate::guest::bad_pointer("InternetQueryOptionW", lpdwBufferLength);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
         return true;
     }
     if dwOption == INTERNET_OPTION_PROXY {
