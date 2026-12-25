@@ -101,9 +101,15 @@ impl<'a> Traverse<'a> {
     /// first entry that doesn't look like code, and compilers happily place a
     /// table whose first slot is unreachable padding.
     pub fn scan_jump_table(&mut self, table: u32, known_len: Option<usize>) -> usize {
-        if !self.seen_tables.insert(table) {
+        let covered = match self.seen_tables.get(&table) {
+            Some(None) => true,
+            Some(Some(prev)) => known_len.is_some_and(|k| k <= *prev),
+            None => false,
+        };
+        if covered {
             return 0;
         }
+        self.seen_tables.insert(table, known_len);
         self.note_table_start(table);
         // Entries usually run forward from the displacement, but MSVC also
         // emits tables indexed by a negative register — `sub ecx, 4; jb ...;
@@ -111,6 +117,28 @@ impl<'a> Traverse<'a> {
         let forward = self.scan_jump_table_from(table, 1, known_len);
         let backward = self.scan_jump_table_from(table, -1, known_len);
         forward + backward
+    }
+
+    /// Valid forward targets in the first `count` slots of `table` (for a cross-block bound
+    /// verified after all incoming branches are known, H103).
+    pub(super) fn bounded_forward_targets(&self, table: u32, count: usize) -> Vec<u32> {
+        let code = self.module.code_memory();
+        let mut out = Vec::new();
+        let mut addr = table;
+        for _ in 0..count {
+            if addr as usize + 4 > self.mem.bytes.len() {
+                break;
+            }
+            let target = self.mem.read::<u32>(addr);
+            if code.contains(&target) && self.is_case(target, true) {
+                out.push(target);
+            }
+            let Some(next) = addr.checked_add(4) else {
+                break;
+            };
+            addr = next;
+        }
+        out
     }
 
     /// Read consecutive code pointers from `table`, stepping by `direction`
@@ -149,11 +177,13 @@ impl<'a> Traverse<'a> {
             if valid {
                 self.table_targets.entry(table).or_default().push(target);
                 if direction > 0 {
+                    self.mark_entry_edge(target);
                     self.queue.enqueue(self.module.local_addr(target));
                 } else {
                     // Backwards we may be reading the code that precedes a
                     // normal table, so treat these as candidates: they get
                     // dropped if they'd land inside a block we already know.
+                    self.mark_entry_edge(target);
                     self.queue.add_candidate(target);
                 }
                 found += 1;
@@ -192,9 +222,15 @@ impl<'a> Traverse<'a> {
         base: u32,
         known_len: Option<usize>,
     ) -> usize {
-        if !self.seen_tables.insert(table) {
+        let covered = match self.seen_tables.get(&table) {
+            Some(None) => true,
+            Some(Some(prev)) => known_len.is_some_and(|k| k <= *prev),
+            None => false,
+        };
+        if covered {
             return 0;
         }
+        self.seen_tables.insert(table, known_len);
         let code = self.module.code_memory();
         let limit = known_len.unwrap_or(2048);
         let (mut addr, mut found) = (table, 0);
@@ -214,6 +250,7 @@ impl<'a> Traverse<'a> {
             }
             if valid {
                 self.table_targets.entry(table).or_default().push(target);
+                self.mark_entry_edge(target);
                 self.queue.enqueue(self.module.local_addr(target));
                 found += 1;
             }

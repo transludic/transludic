@@ -618,20 +618,24 @@ fn h90_writable_jump_table_is_not_complete() {
     assert!(rw_call.taken.contains(&0x1030) && rw_call.taken.contains(&0x1038));
 }
 
-/// H96: `cmp reg, limit` bounds survive the conditional branch that follows them (`ja`/`jae`/
-/// `jbe`, without falsely truncating on `je`), and for a scaled index whose limit is not a
-/// multiple of 4 (`cmp esi, 7`), the entry count is `(limit / 4) + 1 = 2`, not 8.
+/// H96 + H103: `cmp reg, limit` bounds survive the conditional branch that follows them
+/// (`ja`/`jae`/`jbe`, without falsely truncating on `je`), and for a scaled index whose limit is
+/// not a multiple of 4 (`cmp esi, 7`), the entry count is `(limit / 4) + 1 = 2`, not 8.
+/// Under H103, discovery scans cross-block-bounded tables unbounded (as `main` does) so a later
+/// unbounded path can never miss cases, then narrows `jump_targets` to the verified bound once
+/// all branches to the dispatch block are known.
 #[test]
 fn h96_cmp_bound_survives_branch_and_scales_accurately() {
     // 2 real entries (0x1018, 0x1020) followed immediately by 6 entries pointing to adjacent
-    // code at 0x1028: without an accurate bound of 2, 0x1028 is pulled in as a bogus target.
+    // code at 0x1028: once all branches to the dispatch block are known, `jump_targets` is
+    // bounded to `[0x1018, 0x1020]`, excluding the adjacent table's `0x1028`.
     let mut table = Vec::new();
     for target in [
         0x1018u32, 0x1020, 0x1028, 0x1028, 0x1028, 0x1028, 0x1028, 0x1028,
     ] {
         table.extend(target.to_le_bytes());
     }
-    let cases: &[(&str, &[u8], u32, &[u32], bool)] = &[
+    let cases: &[(&str, &[u8], u32, &[u32])] = &[
         // cmp eax, 1; ja 0x1030; jmp [eax*4 + 0x1040] -> inclusive bound 2 on fallthrough
         (
             "cmp_ja",
@@ -640,7 +644,6 @@ fn h96_cmp_bound_survives_branch_and_scales_accurately() {
             ],
             0x1005,
             &[0x1018, 0x1020],
-            false,
         ),
         // cmp eax, 2; jae 0x1030; jmp [eax*4 + 0x1040] -> strict bound 2 on fallthrough
         (
@@ -650,7 +653,6 @@ fn h96_cmp_bound_survives_branch_and_scales_accurately() {
             ],
             0x1005,
             &[0x1018, 0x1020],
-            false,
         ),
         // cmp eax, 1; jbe 0x1008; ret; cc cc; jmp [eax*4 + 0x1040] -> bound 2 on taken edge
         (
@@ -660,7 +662,6 @@ fn h96_cmp_bound_survives_branch_and_scales_accurately() {
             ],
             0x1008,
             &[0x1018, 0x1020],
-            false,
         ),
         // cmp eax, 0; je 0x1030; jmp [eax*4 + 0x1040] -> non-range `je` must NOT truncate to 1
         (
@@ -670,7 +671,6 @@ fn h96_cmp_bound_survives_branch_and_scales_accurately() {
             ],
             0x1005,
             &[0x1018, 0x1020, 0x1028],
-            true,
         ),
         // shl esi, 2; cmp esi, 7; ja 0x1030; call [esi + 0x1040]; ret -> (7/4)+1 = 2, NOT 8!
         (
@@ -680,11 +680,10 @@ fn h96_cmp_bound_survives_branch_and_scales_accurately() {
             ],
             0x1008,
             &[0x1018, 0x1020],
-            false,
         ),
     ];
 
-    for &(name, code, dispatch_ip, want_targets, expect_1028) in cases {
+    for &(name, code, dispatch_ip, want_targets) in cases {
         let state = module(
             0x1000..0x3000,
             &[
@@ -696,16 +695,246 @@ fn h96_cmp_bound_survives_branch_and_scales_accurately() {
                 (0x1040, &table),
             ],
         );
-        let (state, got) = discover(state, &[0x1000], &[]);
+        let (state, _) = discover(state, &[0x1000], &[]);
         assert_eq!(
             state.jump_targets.get(&dispatch_ip).map(Vec::as_slice),
             Some(want_targets),
             "case {name}"
         );
-        assert_eq!(
-            got.contains_key(&0x1028),
-            expect_1028,
-            "case {name}: 0x1028 discovery"
+    }
+}
+
+/// H103: a bound arriving from another block must never truncate a jump-table scan when another
+/// path to the dispatch block is discovered later with a weaker/no bound, nor falsely mark the
+/// table complete. Same-block bounds and cross-block bounds where every incoming path agrees
+/// still apply cleanly.
+#[test]
+fn h103_cross_block_bound_does_not_truncate_later_unbounded_path() {
+    let cases8: [u32; 8] = [
+        0x1040, 0x1048, 0x1050, 0x1058, 0x1060, 0x1068, 0x1070, 0x1078,
+    ];
+    let mut table8 = Vec::new();
+    for t in cases8 {
+        table8.extend(t.to_le_bytes());
+    }
+    let case_body: &[u8] = &[0x40, 0xc3]; // inc eax; ret
+
+    // Helper: assemble `jmp [ecx*4 + 0x1100]` (ff 24 8d 00 11 00 00).
+    let dispatch: &[u8] = &[0xff, 0x24, 0x8d, 0x00, 0x11, 0, 0];
+
+    let build = |entry: &[u8], path1: &[u8], path2: &[u8], disp: &[u8]| {
+        let mut chunks: Vec<(u32, &[u8])> = vec![
+            (0x1000, entry),
+            (0x1010, path1),
+            (0x1018, path2),
+            (0x1020, disp),
+            (0x1100, &table8),
+        ];
+        for &c in &cases8 {
+            chunks.push((c, case_body));
+        }
+        let state = module(0x1000..0x3000, &chunks);
+        discover(state, &[0x1000], &[])
+    };
+
+    // 1. Path 1 (`and ecx, 3; jmp 0x1020`) reaches 0x1020 BEFORE Path 2 (`mov ecx, [0x5000];
+    //    jmp 0x1020`, one hop behind fallthrough 0x1004 -> 0x1018):
+    //      1000: test eax, eax; jz 0x1010       (85 c0 74 0c)
+    //      1004: jmp 0x1018                     (eb 12)
+    //      1010: and ecx, 3; jmp 0x1020         (83 e1 03 eb 0b)
+    //      1018: mov ecx, [0x5000]; jmp 0x1020  (8b 0d 00 50 00 00 eb 00)
+    let (state, _) = build(
+        &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x12],
+        &[0x83, 0xe1, 0x03, 0xeb, 0x0b],
+        &[0x8b, 0x0d, 0x00, 0x50, 0, 0, 0xeb, 0x00],
+        dispatch,
+    );
+    for &c in &cases8 {
+        assert!(
+            state.blocks.contains_key(&c),
+            "case {c:#x} must be discovered (not cut to 4 by Path 1's cross-block bound)"
+        );
+        assert!(
+            state.taken.contains(&c),
+            "incomplete cross-block table case {c:#x} must remain taken"
         );
     }
+    assert!(
+        !state.jump_targets.contains_key(&0x1020),
+        "dispatch with weakened cross-block bound must not be marked complete"
+    );
+
+    // 2. Mismatched cross-block bounds: Path 1 `and ecx, 3; jmp 0x1020`, Path 2 `and ecx, 7;
+    //    jmp 0x1020` (83 e1 07 eb 03). All 8 entries must be discovered, not cut to 4.
+    let (state, _) = build(
+        &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x12],
+        &[0x83, 0xe1, 0x03, 0xeb, 0x0b],
+        &[0x83, 0xe1, 0x07, 0xeb, 0x03],
+        dispatch,
+    );
+    for &c in &cases8 {
+        assert!(
+            state.blocks.contains_key(&c),
+            "mismatched bounds: case {c:#x} must be discovered"
+        );
+    }
+    assert!(!state.jump_targets.contains_key(&0x1020));
+
+    // 3. Both paths agree on `and ecx, 3; jmp 0x1020` and 0x1020 is not taken: once all
+    //    branches are known, the verified shorter 4-entry table applies.
+    let (state, _) = build(
+        &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x12],
+        &[0x83, 0xe1, 0x03, 0xeb, 0x0b],
+        &[0x83, 0xe1, 0x03, 0xeb, 0x03],
+        dispatch,
+    );
+    assert_eq!(
+        state.jump_targets.get(&0x1020).map(Vec::as_slice),
+        Some(&cases8[..4])
+    );
+
+    // 4. Same-block bound (`and ecx, 3; jmp [ecx*4 + 0x1100]` at 0x1020): proved inside the
+    //    dispatch block itself, so even with an unbounded incoming Path 2 it bounds to 4.
+    let same_block_disp: &[u8] = &[0x83, 0xe1, 0x03, 0xff, 0x24, 0x8d, 0x00, 0x11, 0, 0];
+    let (state, _) = build(
+        &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x12],
+        &[0xeb, 0x0e],
+        &[0x8b, 0x0d, 0x00, 0x50, 0, 0, 0xeb, 0x00],
+        same_block_disp,
+    );
+    assert_eq!(
+        state.jump_targets.get(&0x1023).map(Vec::as_slice),
+        Some(&cases8[..4])
+    );
+    for &c in &cases8[4..] {
+        assert!(
+            !state.blocks.contains_key(&c),
+            "same-block bound should not read past entry 3 ({c:#x})"
+        );
+    }
+}
+
+/// H103: a case label reached through a jump table (32-bit and 64-bit) records an empty incoming
+/// edge state so a bound from an ordinary branch to the same label never stays on it, in either
+/// discovery order.
+#[test]
+fn h103_jump_table_target_clears_edge_bound() {
+    let cases8: [u32; 8] = [
+        0x1040, 0x1048, 0x1050, 0x1058, 0x1060, 0x1068, 0x1070, 0x1078,
+    ];
+    let mut t2 = Vec::new();
+    for t in cases8 {
+        t2.extend(t.to_le_bytes());
+    }
+    let t1: [u8; 8] = [0x20, 0x10, 0, 0, 0x30, 0x10, 0, 0]; // [0x1020, 0x1030]
+    let case_body: &[u8] = &[0x40, 0xc3];
+    // 0x1020 (case label C): jmp [ecx*4 + 0x1140]
+    let c_disp: &[u8] = &[0xff, 0x24, 0x8d, 0x40, 0x11, 0, 0];
+    // jmp [edx*4 + 0x1100]
+    let t1_disp: &[u8] = &[0xff, 0x24, 0x95, 0x00, 0x11, 0, 0];
+
+    // Order A (32-bit): normal branch (`and ecx, 3; jmp 0x1020` at 0x1010) decodes 0x1020 BEFORE
+    // jump table T1 (behind hop 0x1004 -> 0x1018) is scanned.
+    let mut chunks_a: Vec<(u32, &[u8])> = vec![
+        (0x1000, &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x12]), // test eax,eax; jz 1010; jmp 1018
+        (0x1010, &[0x83, 0xe1, 0x03, 0xeb, 0x0b]),       // and ecx, 3; jmp 1020
+        (0x1018, t1_disp),                               // jmp [edx*4 + 0x1100]
+        (0x1020, c_disp),                                // C: jmp [ecx*4 + 0x1140]
+        (0x1030, &[0xc3]),                               // T1 case 1
+        (0x1100, &t1),
+        (0x1140, &t2),
+    ];
+    for &c in &cases8 {
+        chunks_a.push((c, case_body));
+    }
+    let (state_a, _) = discover(module(0x1000..0x3000, &chunks_a), &[0x1000], &[]);
+    for &c in &cases8 {
+        assert!(
+            state_a.blocks.contains_key(&c),
+            "order A: T2 case {c:#x} must be discovered"
+        );
+    }
+    assert!(
+        !state_a.jump_targets.contains_key(&0x1020),
+        "order A: C reached by T1 must not keep normal branch's bound"
+    );
+
+    // Order B (32-bit): jump table T1 (at 0x1010) scans BEFORE normal branch (`and ecx, 3; jmp
+    // 0x1020` behind hop 0x1004 -> 0x1018). T1's empty edge state blocks the later bound.
+    let mut chunks_b: Vec<(u32, &[u8])> = vec![
+        (0x1000, &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x12]),
+        (0x1010, t1_disp),                         // jmp [edx*4 + 0x1100]
+        (0x1018, &[0x83, 0xe1, 0x03, 0xeb, 0x03]), // and ecx, 3; jmp 1020
+        (0x1020, c_disp),                          // C: jmp [ecx*4 + 0x1140]
+        (0x1030, &[0xc3]),
+        (0x1100, &t1),
+        (0x1140, &t2),
+    ];
+    for &c in &cases8 {
+        chunks_b.push((c, case_body));
+    }
+    let (state_b, _) = discover(module(0x1000..0x3000, &chunks_b), &[0x1000], &[]);
+    for &c in &cases8 {
+        assert!(
+            state_b.blocks.contains_key(&c),
+            "order B: T2 case {c:#x} must be discovered"
+        );
+    }
+
+    // 64-bit (`scan_rel_jump_table` at jump_table.rs:217): T1 targets C=0x1030; an ordinary
+    // branch `and ecx, 1; jmp 0x1030` also targets C=0x1030. Because T1 records an empty edge
+    // state on 0x1030, the normal branch's bound of 2 does not stay on 0x1030 and all 4 entries
+    // of C's x64 relative table T2 (at 0x1140) are discovered.
+    let cases4: [u32; 4] = [0x1060, 0x1068, 0x1070, 0x1078];
+    let mut t1_64 = Vec::new();
+    for target in [0x1030u32, 0x1050] {
+        t1_64.extend(target.wrapping_sub(0x1100).to_le_bytes());
+    }
+    let mut t2_64 = Vec::new();
+    for target in cases4 {
+        t2_64.extend(target.wrapping_sub(0x1140).to_le_bytes());
+    }
+    let mut chunks64: Vec<(u32, &[u8])> = vec![
+        // 1000: test eax, eax; jz 0x1010; jmp 0x1022
+        (0x1000, &[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0x1c]),
+        // 1010: lea rax, [rip -> 0x1100]; movsxd rdx, [rax+rdx*4]; add rdx, rax; jmp rdx
+        (
+            0x1010,
+            &[
+                0x48, 0x8d, 0x05, 0xe9, 0x00, 0x00, 0x00, // 1010..1017: lea rax, [0x1100]
+                0x48, 0x63, 0x14, 0x90, // 1017..101b: movsxd rdx, [rax+rdx*4]
+                0x48, 0x01, 0xc2, // 101b..101e: add rdx, rax
+                0xff, 0xe2, // 101e..1020: jmp rdx
+            ],
+        ),
+        // 1022: and ecx, 1; jmp 0x1030
+        (0x1022, &[0x83, 0xe1, 0x01, 0xeb, 0x09]),
+        // 1030 (C): lea rax, [rip -> 0x1140]; movsxd rdx, [rax+rcx*4]; add rdx, rax; jmp rdx
+        (
+            0x1030,
+            &[
+                0x48, 0x8d, 0x05, 0x09, 0x01, 0x00, 0x00, // 1030..1037: lea rax, [0x1140]
+                0x48, 0x63, 0x14, 0x88, // 1037..103b: movsxd rdx, [rax+rcx*4]
+                0x48, 0x01, 0xc2, // 103b..103e: add rdx, rax
+                0xff, 0xe2, // 103e..1040: jmp rdx
+            ],
+        ),
+        (0x1050, &[0xc3]),
+        (0x1100, &t1_64),
+        (0x1140, &t2_64),
+    ];
+    for &c in &cases4 {
+        chunks64.push((c, &[0xff, 0xc0, 0xc3])); // inc eax; ret
+    }
+    let mut state64 = module(0x1000..0x3000, &chunks64);
+    let crate::Module::Windows(m) = &mut state64.module else {
+        unreachable!()
+    };
+    m.bits = 64;
+    let (state64, _) = discover(state64, &[0x1000], &[]);
+    assert_eq!(
+        state64.jump_targets.get(&0x103e).map(Vec::as_slice),
+        Some(&cases4[..]),
+        "64-bit jump table target must clear normal branch's bound so all 4 cases are found"
+    );
 }

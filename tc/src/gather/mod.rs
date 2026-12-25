@@ -99,11 +99,15 @@ impl Gather {
         let resolved = std::mem::take(&mut traverse.resolved_indirect);
         let report = traverse.generate_report();
         let mut jump_targets = HashMap::new();
-        for (&jmp, table) in &traverse.jump_table_of {
-            if let Some(targets) = traverse.table_targets.get(table) {
+        for (&jmp, &table) in &traverse.jump_table_of {
+            let raw = if let Some(&bound) = traverse.bounded_table_len.get(&jmp) {
+                Some(traverse.bounded_forward_targets(table, bound))
+            } else {
+                traverse.table_targets.get(&table).cloned()
+            };
+            if let Some(targets) = raw {
                 let mut t: Vec<u32> = targets
-                    .iter()
-                    .copied()
+                    .into_iter()
                     .filter(|a| traverse.blocks.contains_key(a))
                     .collect();
                 t.sort();
@@ -177,6 +181,17 @@ impl IPQueue {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CrossBlockBound {
+    block_addr: u32,
+    ip: u32,
+    table: u32,
+    entry_reg: Option<iced_x86::Register>,
+    bound: usize,
+    is_call: bool,
+    direct_scale4: bool,
+}
+
 /// Data managed while traversing the executable code.
 struct Traverse<'a> {
     gather: &'a Gather,
@@ -189,8 +204,8 @@ struct Traverse<'a> {
     /// Address of IAT entry => function it refers to.
     iat_refs: HashMap<u32, &'a Import>,
     queue: IPQueue,
-    /// Jump table addresses already scanned.
-    seen_tables: HashSet<u32>,
+    /// Jump table addresses already scanned -> widest `known_len` scanned (`None` = unbounded).
+    seen_tables: HashMap<u32, Option<usize>>,
     /// Ends of unrolled loops already scanned (unrolled.rs): their own set, since a loop's end
     /// may also be where a jump table starts.
     seen_unrolled: HashSet<u32>,
@@ -210,6 +225,10 @@ struct Traverse<'a> {
     /// (H85 pre-shifted / register-loaded tables, or H90 writable-section tables): their
     /// targets are not placed in `jump_targets`, so they stay `taken` for runtime dispatch.
     incomplete_jmp_tables: HashSet<u32>,
+    /// Dispatches where a cross-block bound arrived via `edge_states32` (H103).
+    cross_block_bounds: Vec<CrossBlockBound>,
+    /// Verified cross-block-bounded dispatch `ip` -> exact forward table entry count (H103).
+    bounded_table_len: HashMap<u32, usize>,
     /// 32-bit code: register facts carried along incoming branches (`scaled` multiples of 2/4
     /// and index bounds from `and` or `cmp` + branch).
     edge_states32: HashMap<u32, block::EdgeState32>,
@@ -245,7 +264,7 @@ impl<'a> Traverse<'a> {
 
             iat_refs: Default::default(),
             queue: IPQueue::default(),
-            seen_tables: HashSet::new(),
+            seen_tables: HashMap::new(),
             seen_unrolled: HashSet::new(),
             data_ranges: Vec::new(),
             blocks: Default::default(),
@@ -254,6 +273,8 @@ impl<'a> Traverse<'a> {
             table_ranges: Default::default(),
             called_tables: Default::default(),
             incomplete_jmp_tables: Default::default(),
+            cross_block_bounds: Vec::new(),
+            bounded_table_len: HashMap::new(),
             edge_states32: Default::default(),
             edge_states: Default::default(),
             imm_pointers: Vec::new(),
@@ -358,19 +379,117 @@ impl<'a> Traverse<'a> {
         if self.gather.scan_immediates && !self.module.segment_addressed() {
             self.promote_immediates();
         }
+        self.resolve_cross_block_bounds();
         self.split_at_continuations();
         self.split_after_steps();
     }
 
     /// Record an empty incoming edge state at an entry point so a later jump into it cannot
     /// attach path-specific register facts to a block that can also be entered from outside.
-    fn mark_entry_edge(&mut self, addr: u32) {
+    pub(super) fn mark_entry_edge(&mut self, addr: u32) {
         if self.module.bitness() == 64 {
             self.edge_states.insert(addr, block::EdgeState::default());
         } else if !self.module.segment_addressed() {
             self.edge_states32
                 .insert(addr, block::EdgeState32::default());
         }
+    }
+
+    pub(super) fn record_cross_block_bound(
+        &mut self,
+        block_addr: u32,
+        ip: u32,
+        table: u32,
+        entry_reg: Option<iced_x86::Register>,
+        bound: usize,
+        is_call: bool,
+        direct_scale4: bool,
+    ) {
+        self.cross_block_bounds.push(CrossBlockBound {
+            block_addr,
+            ip,
+            table,
+            entry_reg,
+            bound,
+            is_call,
+            direct_scale4,
+        });
+    }
+
+    /// Resolve 32-bit jump tables whose index bound arrived across a branch (H103).
+    ///
+    /// During discovery these tables were scanned unbounded (as `main` does) so a later,
+    /// weaker branch can never have its cases cut short. Now that all branches are known, use
+    /// the shorter table and mark complete only when every incoming path to `block_addr` is
+    /// known and agrees on the bound (not taken, not promoted, not weakened by any other
+    /// direct branch, call, entry, or jump-table edge).
+    fn resolve_cross_block_bounds(&mut self) {
+        if self.cross_block_bounds.is_empty() {
+            return;
+        }
+        let is_all_bounded = |this: &Self, taken_set: &HashSet<u32>, cb: &CrossBlockBound| {
+            cb.entry_reg.is_some_and(|reg| {
+                !taken_set.contains(&cb.block_addr)
+                    && !this.imm_entries.contains(&cb.block_addr)
+                    && this
+                        .edge_states32
+                        .get(&cb.block_addr)
+                        .and_then(|st| st.bounds.get(&reg))
+                        == Some(&cb.bound)
+            })
+        };
+
+        // If a verified table had a non-code hole before `cb.bound`, discover the remaining
+        // valid targets within `0..cb.bound` and re-drain before finalizing `all_bounded`.
+        loop {
+            let taken_set: HashSet<u32> = self.taken().into_iter().collect();
+            let mut new_targets = Vec::new();
+            for cb in &self.cross_block_bounds {
+                if is_all_bounded(self, &taken_set, cb) {
+                    for t in self.bounded_forward_targets(cb.table, cb.bound) {
+                        if !self.blocks.contains_key(&t) && !self.queue.invalid.contains(&t) {
+                            new_targets.push((cb.table, t));
+                        }
+                    }
+                }
+            }
+            if new_targets.is_empty() {
+                break;
+            }
+            for (table, t) in new_targets {
+                self.table_targets.entry(table).or_default().push(t);
+                self.mark_entry_edge(t);
+                self.queue.enqueue(self.module.local_addr(t));
+            }
+            self.drain();
+        }
+
+        let taken_set: HashSet<u32> = self.taken().into_iter().collect();
+        let mut verified = 0usize;
+        let mut unverified = 0usize;
+        for cb in std::mem::take(&mut self.cross_block_bounds) {
+            if is_all_bounded(self, &taken_set, &cb) {
+                verified += 1;
+                self.bounded_table_len.insert(cb.ip, cb.bound);
+                let complete = cb.is_call || (cb.direct_scale4 && self.is_readonly_table(cb.table));
+                if complete {
+                    self.jump_table_of.insert(cb.ip, cb.table);
+                } else {
+                    self.incomplete_jmp_tables.insert(cb.table);
+                }
+            } else {
+                unverified += 1;
+                if cb.is_call {
+                    self.jump_table_of.insert(cb.ip, cb.table);
+                } else {
+                    self.incomplete_jmp_tables.insert(cb.table);
+                }
+            }
+        }
+        log::debug!(
+            "jump tables: cross-block bounds: {verified} verified (all branches bounded), \
+             {unverified} unverified (kept unbounded and incomplete)"
+        );
     }
 
     /// --scan-immediates: a code address pushed or stored by mov (a callback: `push offset f`
@@ -489,7 +608,7 @@ impl<'a> Traverse<'a> {
             // A switch's jump table (its targets are labels within a function). A table
             // reached by a `call` holds functions, so its words still become function entries.
             if !self.called_tables.contains(&x)
-                && (self.seen_tables.contains(&x) || self.table_targets.contains_key(&x))
+                && (self.seen_tables.contains_key(&x) || self.table_targets.contains_key(&x))
             {
                 continue;
             }
@@ -595,6 +714,7 @@ impl<'a> Traverse<'a> {
                 self.queue.refused.insert(addr);
                 continue;
             }
+            self.mark_entry_edge(addr);
             self.queue.enqueue(self.module.local_addr(addr));
         }
     }

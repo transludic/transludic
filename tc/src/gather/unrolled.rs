@@ -40,8 +40,10 @@ impl<'a> Traverse<'a> {
             if count >= 4 && code.contains(&(end - unit * count)) {
                 for i in 0..=count {
                     // Reached by the computed jump only.
-                    self.taken.name(end - unit * i);
-                    self.queue.enqueue(self.module.local_addr(end - unit * i));
+                    let target = end - unit * i;
+                    self.taken.name(target);
+                    self.mark_entry_edge(target);
+                    self.queue.enqueue(self.module.local_addr(target));
                 }
                 return count as usize + 1;
             }
