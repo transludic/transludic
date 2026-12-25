@@ -766,7 +766,10 @@ fn wasm_keeps_call_loop_headers_and_recursive_returns() {
         "non-recursive call return {call_ret:#x} must NOT be kept on wasm"
     );
 
-    // 2. NESTED_COMPUTE_INNER: outer loop calls LEAF (kept), inner compute loop has no calls (NOT kept).
+    // 2. NESTED_COMPUTE_INNER: outer loop calls LEAF, followed immediately by a call-free inner
+    //    compute loop: both outer and inner loop headers are kept (`LOOP`) on wasm so a timer
+    //    tick at `call LEAF` re-enters compiled code at the inner loop header (H104), while the
+    //    call return address itself (`mov ecx, 4`) stays unkept.
     let compute_blocks: Vec<u32> = part
         .funcs
         .iter()
@@ -778,16 +781,22 @@ fn wasm_keeps_call_loop_headers_and_recursive_returns() {
         .collect();
     assert!(compute_blocks.len() >= 5, "{compute_blocks:x?}");
     let c_outer = compute_blocks[1];
+    let c_call_ret = compute_blocks[2];
     let c_inner = compute_blocks[3];
     assert_eq!(
         wasm.why(c_outer) & kept::LOOP,
         kept::LOOP,
         "outer loop header with call must be kept"
     );
-    assert!(
-        !wasm.keeps(c_inner),
-        "call-free inner compute loop header {c_inner:#x} must NOT be kept: {:x?}",
+    assert_eq!(
+        wasm.why(c_inner) & kept::LOOP,
+        kept::LOOP,
+        "post-call call-free inner compute loop header {c_inner:#x} must be kept (H104): {:x?}",
         wasm.list(NESTED_COMPUTE_INNER)
+    );
+    assert!(
+        !wasm.keeps(c_call_ret),
+        "non-recursive call return {c_call_ret:#x} stays unkept when loop header is kept"
     );
 
     // 3. NO_CALL_LOOP: loop without calls keeps ONLY start.
@@ -887,5 +896,320 @@ fn h45_eh_prolog_ebp_offset_only_for_eh_prolog() {
     ] {
         assert!(func::links_eh_frame(name), "{name}");
         assert_eq!(func::eh_prolog_ebp_offset(name), None, "{name}");
+    }
+}
+
+/// H104 (`Kept::for_wasm`): call-free loops reachable from an unkept call return address keep
+/// their outermost loop header (`LOOP`), while:
+/// - inner nested call-free loops behind that kept outer header stay single-entry;
+/// - call-free loops strictly before a call stay single-entry;
+/// - multiple calls converging on one call-free loop add only one entry (the loop header), not
+///   each return address.
+#[test]
+fn h104_wasm_keeps_outermost_post_call_loop_header() {
+    use iced_x86::code_asm::*;
+
+    const LEAF: u32 = 0x401000;
+    const PRE_CALL_LOOP: u32 = 0x401100;
+    const NESTED_2D_AFTER_CALL: u32 = 0x401200;
+    const MULTI_CALL_ONE_LOOP: u32 = 0x401300;
+
+    let asm = |base: u32, f: fn(&mut CodeAssembler) -> Result<(), IcedError>| -> Vec<u8> {
+        let mut a = CodeAssembler::new(32).unwrap();
+        f(&mut a).unwrap();
+        a.assemble(base as u64).unwrap()
+    };
+
+    let mut state = State::default();
+    state.module = Module::Windows(WindowsModule {
+        bits: 32,
+        image_base: 0x400000,
+        entry_point: PRE_CALL_LOOP,
+        code_memory: 0x401000..0x402000,
+        ..Default::default()
+    });
+    state.mem.reserve("code".into(), 0x401000, 0x1000);
+
+    let c_leaf = asm(LEAF, |a| {
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    // PRE_CALL_LOOP: call-free loop BEFORE a call -> return address cannot reach the loop.
+    let c_pre = asm(PRE_CALL_LOOP, |a| {
+        let mut lp = a.create_label();
+        a.mov(ecx, 10)?;
+        a.set_label(&mut lp)?;
+        a.inc(eax)?;
+        a.dec(ecx)?;
+        a.jnz(lp)?;
+        a.call(LEAF as u64)?;
+        a.ret()
+    });
+    // NESTED_2D_AFTER_CALL: call LEAF -> outer_y -> inner_x -> jnz inner_x -> jnz outer_y -> ret.
+    let c_2d = asm(NESTED_2D_AFTER_CALL, |a| {
+        let (mut outer_y, mut inner_x) = (a.create_label(), a.create_label());
+        a.call(LEAF as u64)?;
+        a.mov(ebx, 4)?;
+        a.set_label(&mut outer_y)?;
+        a.mov(ecx, 8)?;
+        a.set_label(&mut inner_x)?;
+        a.inc(eax)?;
+        a.dec(ecx)?;
+        a.jnz(inner_x)?;
+        a.dec(ebx)?;
+        a.jnz(outer_y)?;
+        a.ret()
+    });
+    // MULTI_CALL_ONE_LOOP: two calls on separate branches converging into one call-free loop.
+    let c_multi = asm(MULTI_CALL_ONE_LOOP, |a| {
+        let (mut alt, mut join, mut lp) = (a.create_label(), a.create_label(), a.create_label());
+        a.test(edx, edx)?;
+        a.jz(alt)?;
+        a.call(LEAF as u64)?;
+        a.jmp(join)?;
+        a.set_label(&mut alt)?;
+        a.call(LEAF as u64)?;
+        a.set_label(&mut join)?;
+        a.mov(ecx, 16)?;
+        a.set_label(&mut lp)?;
+        a.inc(eax)?;
+        a.dec(ecx)?;
+        a.jnz(lp)?;
+        a.ret()
+    });
+
+    for (addr, bytes) in [
+        (LEAF, &c_leaf),
+        (PRE_CALL_LOOP, &c_pre),
+        (NESTED_2D_AFTER_CALL, &c_2d),
+        (MULTI_CALL_ONE_LOOP, &c_multi),
+    ] {
+        state.mem.write_bytes(addr, bytes);
+    }
+    state.gather(Gather {
+        entry_points: [
+            LEAF,
+            PRE_CALL_LOOP,
+            NESTED_2D_AFTER_CALL,
+            MULTI_CALL_ONE_LOOP,
+        ]
+        .into_iter()
+        .map(|a| EntryPoint::Single(IP::Flat(a)))
+        .collect(),
+        ..Default::default()
+    });
+
+    let part = func::partition(&state.blocks, &state.jump_targets, PRE_CALL_LOOP, &[]);
+    let native = Kept::new(
+        &part,
+        &state.blocks,
+        &[],
+        &std::collections::HashMap::new(),
+        false,
+        &|_, _| kept::Leaves::No,
+    );
+    let wasm = native.for_wasm(&part, &state.blocks);
+
+    // 1. PRE_CALL_LOOP: loop precedes the call -> NOT kept!
+    assert_eq!(
+        wasm.list(PRE_CALL_LOOP),
+        [PRE_CALL_LOOP],
+        "pre-call loop must stay single-entry"
+    );
+
+    // 2. NESTED_2D_AFTER_CALL: ONLY outer_y is kept (LOOP); call return and inner_x stay unkept!
+    let blocks_2d: Vec<u32> = part
+        .funcs
+        .iter()
+        .find(|f| f.entry == NESTED_2D_AFTER_CALL)
+        .unwrap()
+        .blocks
+        .iter()
+        .copied()
+        .collect();
+    assert!(blocks_2d.len() >= 5, "{blocks_2d:x?}");
+    let ret_2d = blocks_2d[1];
+    let outer_y = blocks_2d[2];
+    let inner_x = blocks_2d[3];
+    assert_eq!(wasm.why(outer_y) & kept::LOOP, kept::LOOP);
+    assert!(!wasm.keeps(ret_2d), "call return stays unkept");
+    assert!(
+        !wasm.keeps(inner_x),
+        "inner 2D loop header {inner_x:#x} behind kept outer header stays single-entry: {:x?}",
+        wasm.list(NESTED_2D_AFTER_CALL)
+    );
+
+    // 3. MULTI_CALL_ONE_LOOP: keeps ONLY start + the single shared loop header (2 entries total).
+    assert_eq!(
+        wasm.list(MULTI_CALL_ONE_LOOP).len(),
+        2,
+        "two calls feeding one loop must keep only 1 extra entry (the loop header): {:x?}",
+        wasm.list(MULTI_CALL_ONE_LOOP)
+    );
+}
+
+/// Executed H33/H104 verification: a call immediately before a call-free `N`-iteration compute
+/// loop (`N = 10, 100, 1000`). On a depth refusal unwinding to the call's return address:
+/// - without H104 (neither return address nor loop header kept): interpreter executes `3*N + 2`
+///   instructions (grows linearly with `N`: 32, 302, 3002);
+/// - with H104 (`Kept::for_wasm` keeps the call-free loop header): interpreter executes `1`
+///   instruction (`mov ecx, N`, O(1) independent of `N`), then re-enters compiled code at the
+///   loop header with exact result `eax == N*(N+1)/2`.
+#[test]
+fn h104_executed_post_call_loop_steps_independent_of_n() {
+    use iced_x86::code_asm::*;
+    use runtime::{CPU, CodeMap, Context, FuncFn, Memory};
+
+    const CODE: u32 = 0x10000;
+    const LEAF: u32 = 0x10000;
+    const CALLER: u32 = 0x10100;
+    const DONE: u32 = 0xdead_0000;
+
+    fn compiled_loop_body(ctx: &mut Context, _entry: u32) -> u32 {
+        // Compiled equivalent of `lp: add eax, ecx; dec ecx; jnz lp; ret`.
+        let mut cnt = ctx.cpu.regs.ecx;
+        let mut acc = ctx.cpu.regs.eax;
+        loop {
+            acc = acc.wrapping_add(cnt);
+            cnt = cnt.wrapping_sub(1);
+            if cnt == 0 {
+                break;
+            }
+        }
+        ctx.cpu.regs.eax = acc;
+        ctx.cpu.regs.ecx = cnt;
+        ctx.pop32()
+    }
+
+    for n in [10u32, 100, 1000] {
+        let mut a = CodeAssembler::new(32).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.ret().unwrap();
+        let leaf_bytes = a.assemble(LEAF as u64).unwrap();
+
+        let mut a = CodeAssembler::new(32).unwrap();
+        let mut lp = a.create_label();
+        a.call(LEAF as u64).unwrap();
+        a.mov(ecx, n).unwrap(); // call return address (1 instruction before loop header)
+        a.set_label(&mut lp).unwrap();
+        a.add(eax, ecx).unwrap(); // 3 instructions per loop iteration
+        a.dec(ecx).unwrap();
+        a.jnz(lp).unwrap();
+        a.ret().unwrap();
+        let caller_bytes = a.assemble(CALLER as u64).unwrap();
+
+        let mut state = State::default();
+        state.module = Module::Windows(WindowsModule {
+            bits: 32,
+            image_base: CODE,
+            entry_point: CALLER,
+            code_memory: CODE..CODE + 0x1000,
+            ..Default::default()
+        });
+        state.mem.reserve("code".into(), CODE, 0x1000);
+        state.mem.write_bytes(LEAF, &leaf_bytes);
+        state.mem.write_bytes(CALLER, &caller_bytes);
+        state.gather(Gather {
+            entry_points: vec![
+                EntryPoint::Single(IP::Flat(CALLER)),
+                EntryPoint::Single(IP::Flat(LEAF)),
+            ],
+            ..Default::default()
+        });
+
+        let part = func::partition(&state.blocks, &state.jump_targets, CALLER, &[]);
+        let native = Kept::new(
+            &part,
+            &state.blocks,
+            &[],
+            &std::collections::HashMap::new(),
+            false,
+            &|_, _| kept::Leaves::No,
+        );
+        let wasm = native.for_wasm(&part, &state.blocks);
+        let blocks: Vec<u32> = part
+            .funcs
+            .iter()
+            .find(|f| f.entry == CALLER)
+            .unwrap()
+            .blocks
+            .iter()
+            .copied()
+            .collect();
+        let call_ret = blocks[1];
+        let loop_head = blocks[2];
+        assert!(!native.keeps(call_ret) && !native.keeps(loop_head));
+        assert!(!wasm.keeps(call_ret) && wasm.keeps(loop_head));
+
+        // Helper: step interpreter from `call_ret` until hitting a kept entry (or DONE), counting
+        // exact interpreted x86 instructions.
+        let count_interp_steps = |kept_set: &Kept| -> (u64, u32, u32) {
+            let mut mem = Memory::leak_new(1 << 20);
+            mem[LEAF..][..leaf_bytes.len()].copy_from_slice(&leaf_bytes);
+            mem[CALLER..][..caller_bytes.len()].copy_from_slice(&caller_bytes);
+            let mut ctx = Context::new(CPU::default(), 0, 0, mem, CodeMap::EMPTY, CodeMap::EMPTY);
+            ctx.cpu.regs.esp = 0x80000;
+            ctx.push32(DONE);
+            let mut pc = call_ret;
+            let mut steps = 0u64;
+            while pc != DONE && !kept_set.keeps(pc) {
+                let bytes = &ctx.memory.bytes[pc as usize..pc as usize + 15];
+                let instr = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0).decode();
+                pc = match runtime::interp_api::step_instr(&mut ctx, &instr) {
+                    runtime::interp_api::Flow::Next => instr.next_ip32(),
+                    runtime::interp_api::Flow::Jump(t)
+                    | runtime::interp_api::Flow::Call(t)
+                    | runtime::interp_api::Flow::Ret(t) => t,
+                };
+                steps += 1;
+            }
+            if pc == loop_head {
+                pc = compiled_loop_body(&mut ctx, pc);
+            }
+            (steps, pc, ctx.cpu.regs.eax)
+        };
+
+        let want_sum = n * (n + 1) / 2;
+        // Without H104 (`native` kept): interpreter runs the whole loop (3*N + 2 steps).
+        let (steps_without, pc_without, sum_without) = count_interp_steps(&native);
+        assert_eq!(pc_without, DONE);
+        assert_eq!(sum_without, want_sum);
+        assert_eq!(steps_without, 3 * u64::from(n) + 2, "N={n}");
+
+        // With H104 (`wasm` kept): interpreter runs ONLY 1 step (`mov ecx, N`) independent of N!
+        let (steps_with, pc_with, sum_with) = count_interp_steps(&wasm);
+        assert_eq!(pc_with, DONE);
+        assert_eq!(sum_with, want_sum);
+        assert_eq!(steps_with, 1, "H104 must be O(1) independent of N={n}");
+
+        // Also execute end-to-end through `runtime::interp_api::dropped` + `Context::dispatch`
+        // using the `Kept::for_wasm` code map to verify live handoff to compiled `loop_head`.
+        let mut mem = Memory::leak_new(1 << 20);
+        mem[LEAF..][..leaf_bytes.len()].copy_from_slice(&leaf_bytes);
+        mem[CALLER..][..caller_bytes.len()].copy_from_slice(&caller_bytes);
+        let rows: Vec<(u32, FuncFn)> = blocks
+            .iter()
+            .map(|&b| {
+                if b == loop_head && wasm.keeps(b) {
+                    (b, compiled_loop_body as FuncFn)
+                } else {
+                    (b, runtime::interp_api::dropped as FuncFn)
+                }
+            })
+            .collect();
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            mem,
+            CodeMap::EMPTY,
+            CodeMap::made(&rows),
+        );
+        ctx.cpu.regs.esp = 0x80000;
+        ctx.push32(DONE);
+        let pc = ctx.dispatch(call_ret);
+        assert_eq!(pc, DONE);
+        assert_eq!(ctx.cpu.regs.eax, want_sum);
+        assert_eq!(ctx.cpu.regs.ecx, 0);
     }
 }

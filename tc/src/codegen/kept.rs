@@ -305,10 +305,14 @@ impl Kept {
     /// Build the Wasm32 / depth-checked entry list from this native `Kept` (design2-03-code-size
     /// §3): in addition to every native entry, keeps:
     /// 1. Every loop header whose loop body contains a call (so a depth refusal or timer tick
-    ///    inside an inner call-bearing loop re-enters compiled code on the next iteration, while
-    ///    tight inner compute loops without calls stay single-entry).
+    ///    inside an inner call-bearing loop re-enters compiled code on the next iteration).
     /// 2. Return addresses of recursive functions (call-graph SCCs of size > 1 or self-recursive),
     ///    so refused frames of recursive descents re-enter compiled code immediately.
+    /// 3. Outermost call-free loop headers reachable from an unkept call return address without
+    ///    passing through another kept entry (H104): prevents a timer tick at a call immediately
+    ///    before a compute loop from interpreting all N iterations, while keeping inner nested
+    ///    loops and pre-call loops single-entry (smaller than keeping return addresses on both
+    ///    kept-entry count and compiled Wasm32 code size).
     pub fn for_wasm(&self, part: &Partition, blocks: &HashMap<u32, Block>) -> Kept {
         let mut why = self.why.clone();
         let group = |entry: u32| part.split.get(&entry).copied().unwrap_or(entry);
@@ -366,6 +370,18 @@ impl Kept {
                 for &next in sites {
                     if part.owner.contains_key(&next) {
                         *why.entry(next).or_default() |= RETURN;
+                    }
+                }
+            }
+        }
+
+        // 3. Outermost call-free loop headers reachable from an unkept call return address before
+        //    hitting another kept entry (H104).
+        for (g, sites) in &ret_sites {
+            if let Some(graph) = graphs.get(g) {
+                for h in post_call_loop_heads(graph, sites, &why) {
+                    if part.owner.contains_key(&h) {
+                        *why.entry(h).or_default() |= LOOP;
                     }
                 }
             }
@@ -708,6 +724,102 @@ fn call_loop_heads(
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// Outermost loop headers of cycles reachable from unkept call `ret_sites` in the unkept subgraph
+/// of `graph` (H104).
+///
+/// Only blocks not already in `why` are traversed (any edge into a kept entry immediately
+/// re-enters compiled code). Keeping each outermost reachable cycle header breaks every cycle
+/// reachable from a call return address while leaving inner nested compute loops and loops before
+/// calls single-entry.
+fn post_call_loop_heads(
+    graph: &BTreeMap<u32, Vec<u32>>,
+    ret_sites: &[u32],
+    why: &BTreeMap<u32, u8>,
+) -> Vec<u32> {
+    use std::collections::VecDeque;
+
+    let mut added: BTreeSet<u32> = BTreeSet::new();
+    loop {
+        let is_kept = |b: u32| why.contains_key(&b) || added.contains(&b);
+        let unkept_sites: Vec<u32> = ret_sites
+            .iter()
+            .copied()
+            .filter(|&r| graph.contains_key(&r) && !is_kept(r))
+            .collect();
+        if unkept_sites.is_empty() {
+            break;
+        }
+        // 1. Iterative DFS from unkept return sites over the unkept subgraph to find back-edge
+        //    targets (every unbroken cycle reachable from an unkept return site has at least one).
+        let mut heads: BTreeSet<u32> = BTreeSet::new();
+        let mut seen: HashMap<u32, bool> = HashMap::new();
+        for &root in &unkept_sites {
+            if seen.contains_key(&root) {
+                continue;
+            }
+            seen.insert(root, true);
+            let mut path = vec![(root, 0usize)];
+            while let Some((b, k)) = path.last_mut() {
+                let Some(&t) = graph.get(b).and_then(|s| s.get(*k)) else {
+                    seen.insert(*b, false);
+                    path.pop();
+                    continue;
+                };
+                *k += 1;
+                if !graph.contains_key(&t) || is_kept(t) {
+                    continue;
+                }
+                match seen.get(&t) {
+                    Some(true) => {
+                        heads.insert(t);
+                    }
+                    Some(false) => {}
+                    None => {
+                        seen.insert(t, true);
+                        path.push((t, 0));
+                    }
+                }
+            }
+        }
+        if heads.is_empty() {
+            break;
+        }
+        // 2. Forward BFS from unkept return sites stopping at the first (outermost) cycle header
+        //    hit along each path; nested inner loop headers behind it stay single-entry.
+        let mut new_heads = Vec::new();
+        let mut visited: BTreeSet<u32> = BTreeSet::new();
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for &r in &unkept_sites {
+            if visited.insert(r) {
+                queue.push_back(r);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            if heads.contains(&u) {
+                new_heads.push(u);
+                continue;
+            }
+            if let Some(succs) = graph.get(&u) {
+                for &v in succs {
+                    if graph.contains_key(&v) && !is_kept(v) && visited.insert(v) {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        let mut newly = 0usize;
+        for h in new_heads {
+            if added.insert(h) {
+                newly += 1;
+            }
+        }
+        if newly == 0 {
+            break;
+        }
+    }
+    added.into_iter().collect()
 }
 
 /// Whole function groups belonging to a direct call-graph cycle (SCC of size > 1 or self-edge),
