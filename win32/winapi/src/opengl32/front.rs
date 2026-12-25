@@ -667,7 +667,7 @@ impl Gl {
         }
         let mut clip_mask = 0i32;
         for i in 0..6u32 {
-            if self.shadow.caps.contains(&(0x3000 + i)) {
+            if self.shadow.caps.contains(&0x3000u32.saturating_add(i)) {
                 clip_mask |= 1 << i;
             }
         }
@@ -2084,8 +2084,14 @@ fn clip_triangle_gl1(
         next.clear();
         let n = poly.len();
         for i in 0..n {
-            let a = poly[i];
-            let b = poly[(i + 1) % n];
+            let next_i = if i.saturating_add(1) < n {
+                i.saturating_add(1)
+            } else {
+                0
+            };
+            let (Some(&a), Some(&b)) = (poly.get(i), poly.get(next_i)) else {
+                continue;
+            };
             let da = dist(&a);
             let db = dist(&b);
             let ina = da >= 0.0;
@@ -2100,21 +2106,23 @@ fn clip_triangle_gl1(
                 } else {
                     0.5
                 };
-                let mut m = [0.0f32; 10];
-                for k in 0..10 {
-                    m[k] = a[k] + t * (b[k] - a[k]);
-                }
+                let m: Vertex = std::array::from_fn(|k| {
+                    let av = a.get(k).copied().unwrap_or(0.0);
+                    let bv = b.get(k).copied().unwrap_or(0.0);
+                    av + t * (bv - av)
+                });
                 next.push(m);
             }
         }
         std::mem::swap(&mut poly, &mut next);
     }
-    if poly.len() >= 3 {
-        let p0 = poly[0];
-        for w in poly[1..].windows(2) {
-            out.push(p0);
-            out.push(w[0]);
-            out.push(w[1]);
+    if let Some(&p0) = poly.first() {
+        for w in poly.get(1..).unwrap_or(&[]).windows(2) {
+            if let [b, c] = w {
+                out.push(p0);
+                out.push(*b);
+                out.push(*c);
+            }
         }
     }
 }
@@ -2138,10 +2146,10 @@ pub fn raster_pos(x: f32, y: f32, z: f32, w: f32) {
         let inside = cw > 0. && [cx, cy, cz].iter().all(|c| -cw <= *c && *c <= cw);
         let planes = g.legacy.clip_planes();
         let user_clipped = (0..6u32).any(|i| {
-            g.shadow.caps.contains(&(0x3000 + i)) && {
-                let p = planes[i as usize];
-                eye[0] * p[0] + eye[1] * p[1] + eye[2] * p[2] + eye[3] * p[3] < 0.0
-            }
+            g.shadow.caps.contains(&0x3000u32.saturating_add(i))
+                && planes.get(i as usize).is_some_and(|p| {
+                    eye[0] * p[0] + eye[1] * p[1] + eye[2] * p[2] + eye[3] * p[3] < 0.0
+                })
         });
         if !inside || user_clipped {
             g.raster.valid = false;
@@ -3355,6 +3363,7 @@ pub fn tex_env() -> TexEnv {
     with(|g| g.tex_env)
 }
 
+// Mesa: mesa/main/teximage.c _mesa_TexSubImage2D
 #[win32_derive::dllexport]
 pub fn glTexSubImage2D(
     ctx: &mut Context,

@@ -132,7 +132,7 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x0C10 => st.scissor.iter().map(|&v| v as f32).collect(),
         0x0BA3 => vec![st.modelview.len() as f32], // MODELVIEW_STACK_DEPTH
         0x0BA4 => vec![st.projection.len() as f32], // PROJECTION_STACK_DEPTH
-        0x0BA5 => vec![st.units[st.active].matrix.len() as f32], // TEXTURE_STACK_DEPTH
+        0x0BA5 => vec![st.units.get(st.active).map_or(1, |u| u.matrix.len()) as f32], // TEXTURE_STACK_DEPTH
         0x0BA6 => st.mv().to_vec(),
         0x0BA7 => st.proj().to_vec(),
         0x0BA8 => st.units[st.active].matrix.last().unwrap().to_vec(),
@@ -181,7 +181,7 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x0B64 => vec![st.fog_end],
         0x0B65 => vec![st.fog_mode as f32],
         0x0B66 => st.fog_color.to_vec(),
-        c @ 0x3000..=0x3005 => vec![b(st.clip_mask & (1u8 << (c - 0x3000)) != 0)],
+        c @ 0x3000..=0x3005 => vec![b(st.clip_mask & (1u8 << c.saturating_sub(0x3000)) != 0)],
         _ => return None,
     })
 }
@@ -244,7 +244,7 @@ fn is_cap(f: &mut Front, cap: u32) -> bool {
         e::TEXTURE_CUBE_MAP => st.units[u].enabled[1],
         e::TEXTURE_3D => st.units[u].enabled[2],
         0x0C60..=0x0C63 => st.units[u].texgen[(cap - 0x0C60) as usize].enabled,
-        0x3000..=0x3005 => st.clip_mask & (1u8 << (cap - 0x3000)) != 0,
+        0x3000..=0x3005 => st.clip_mask & (1u8 << cap.saturating_sub(0x3000)) != 0,
         0x8074..=0x8078 => client_array(st, cap).is_some_and(|a| a.enabled),
         _ => st.other_caps.contains(&cap),
     }
@@ -273,7 +273,7 @@ fn set_cap(f: &mut Front, cap: u32, on: bool) {
         e::TEXTURE_3D => st.units[u].enabled[2] = on,
         0x0C60..=0x0C63 => st.units[u].texgen[(cap - 0x0C60) as usize].enabled = on,
         0x3000..=0x3005 => {
-            let bit = 1u8 << (cap - 0x3000);
+            let bit = 1u8 << cap.saturating_sub(0x3000);
             if on {
                 st.clip_mask |= bit;
             } else {
@@ -416,7 +416,7 @@ pub fn clip_plane(plane: u32, eq: [f64; 4]) {
         let e: [f64; 4] = std::array::from_fn(|j| {
             (0..4)
                 .map(|k| {
-                    eq[k]
+                    eq.get(k).copied().unwrap_or(0.0)
                         * inv
                             .get(j.wrapping_mul(4).wrapping_add(k))
                             .copied()
@@ -1110,11 +1110,17 @@ pub fn snapshot_draw_elements(ctx: &Context, count: u32, ty: u32, ptr: u32) -> V
             1 => bytes.iter().map(|&b| b as u32).collect(),
             2 => bytes
                 .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32)
+                .filter_map(|c| match c {
+                    &[b0, b1] => Some(u16::from_le_bytes([b0, b1]) as u32),
+                    _ => None,
+                })
                 .collect(),
             _ => bytes
                 .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .filter_map(|c| match c {
+                    &[b0, b1, b2, b3] => Some(u32::from_le_bytes([b0, b1, b2, b3])),
+                    _ => None,
+                })
                 .collect(),
         };
         f.snapshot_vertices(&ctx.memory, &idxs)
@@ -1159,8 +1165,11 @@ pub fn glMultiDrawArrays(ctx: &mut Context, mode: u32, first: u32, count: u32, d
         return crate::guest::bad_pointer("glMultiDrawArrays", count);
     };
     for (f_b, c_b) in firsts.chunks_exact(4).zip(counts.chunks_exact(4)) {
-        let f = u32::from_le_bytes([f_b[0], f_b[1], f_b[2], f_b[3]]);
-        let c = u32::from_le_bytes([c_b[0], c_b[1], c_b[2], c_b[3]]);
+        let (&[f0, f1, f2, f3], &[c0, c1, c2, c3]) = (f_b, c_b) else {
+            continue;
+        };
+        let f = u32::from_le_bytes([f0, f1, f2, f3]);
+        let c = u32::from_le_bytes([c0, c1, c2, c3]);
         if (c as i32) > 0 {
             crate::opengl32::glDrawArrays(ctx, mode, f as i32, c as i32);
         } else if (c as i32) < 0 {
@@ -1195,8 +1204,11 @@ pub fn glMultiDrawElements(
         return crate::guest::bad_pointer("glMultiDrawElements", indices);
     };
     for (c_b, p_b) in counts.chunks_exact(4).zip(ptrs.chunks_exact(4)) {
-        let c = u32::from_le_bytes([c_b[0], c_b[1], c_b[2], c_b[3]]);
-        let p = u32::from_le_bytes([p_b[0], p_b[1], p_b[2], p_b[3]]);
+        let (&[c0, c1, c2, c3], &[p0, p1, p2, p3]) = (c_b, p_b) else {
+            continue;
+        };
+        let c = u32::from_le_bytes([c0, c1, c2, c3]);
+        let p = u32::from_le_bytes([p0, p1, p2, p3]);
         if (c as i32) > 0 {
             crate::opengl32::glDrawElements(ctx, mode, c as i32, ty, p);
         } else if (c as i32) < 0 {
@@ -1506,6 +1518,7 @@ pub fn glGetTexImage(
 pub fn glGetCompressedTexImageARB(_ctx: &mut Context, _target: u32, _level: u32, _img: u32) {
     with(|f| f.warn("glGetCompressedTexImageARB: not supported".into()));
 }
+// Mesa: mesa/main/pixelstore.c _mesa_PixelStorei
 pub fn glPixelStorei(_ctx: &mut Context, pname: u32, param: u32) {
     let v = param as i32;
     w(|f| match pname {
@@ -1541,23 +1554,44 @@ pub fn unpack_store() -> (u32, crate::opengl32::unpack::Store) {
 pub fn raster_pos(x: f32, y: f32, z: f32, w_coord: f32) {
     w(|f| {
         let transform = |m: &M4, v: [f32; 4]| -> [f32; 4] {
-            std::array::from_fn(|r| {
-                m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r] * v[3]
-            })
+            let [
+                m0,
+                m1,
+                m2,
+                m3,
+                m4,
+                m5,
+                m6,
+                m7,
+                m8,
+                m9,
+                m10,
+                m11,
+                m12,
+                m13,
+                m14,
+                m15,
+            ] = *m;
+            [
+                m0 * v[0] + m4 * v[1] + m8 * v[2] + m12 * v[3],
+                m1 * v[0] + m5 * v[1] + m9 * v[2] + m13 * v[3],
+                m2 * v[0] + m6 * v[1] + m10 * v[2] + m14 * v[3],
+                m3 * v[0] + m7 * v[1] + m11 * v[2] + m15 * v[3],
+            ]
         };
         let eye = transform(f.st.mv(), [x, y, z, w_coord]);
         let clip = transform(f.st.proj(), eye);
         let [cx, cy, cz, cw] = clip;
         let inside = cw > 0.0 && [cx, cy, cz].iter().all(|c| -cw <= *c && *c <= cw);
         let user_clipped = (0..6u8).any(|i| {
-            (f.st.clip_mask & (1u8 << i)) != 0 && {
-                let p = f.st.clip_planes[i as usize];
-                f64::from(eye[0]) * p[0]
-                    + f64::from(eye[1]) * p[1]
-                    + f64::from(eye[2]) * p[2]
-                    + f64::from(eye[3]) * p[3]
-                    < 0.0
-            }
+            (f.st.clip_mask & (1u8 << i)) != 0
+                && f.st.clip_planes.get(i as usize).is_some_and(|p| {
+                    f64::from(eye[0]) * p[0]
+                        + f64::from(eye[1]) * p[1]
+                        + f64::from(eye[2]) * p[2]
+                        + f64::from(eye[3]) * p[3]
+                        < 0.0
+                })
         });
         if !inside || user_clipped {
             f.st.raster_valid = false;
@@ -1569,10 +1603,13 @@ pub fn raster_pos(x: f32, y: f32, z: f32, w_coord: f32) {
             f.st.depth_range[1].clamp(0.0, 1.0),
         ];
         let (xd, yd, zd) = (cx / cw, cy / cw, cz / cw);
-        let tc = transform(
-            f.st.units[0].matrix.last().unwrap_or(&IDENTITY),
-            f.st.units[0].texcoord,
-        );
+        let (tmat, tcrd) =
+            f.st.units
+                .first()
+                .map_or((&IDENTITY, [0.0, 0.0, 0.0, 1.0]), |u| {
+                    (u.matrix.last().unwrap_or(&IDENTITY), u.texcoord)
+                });
+        let tc = transform(tmat, tcrd);
         f.st.raster_pos = [
             (xd + 1.0) * vw as f32 / 2.0 + vx as f32,
             (yd + 1.0) * vh as f32 / 2.0 + vy as f32,
@@ -1644,7 +1681,7 @@ pub fn get_tex_env(target: u32, pname: u32) -> Option<(bool, [f32; 4])> {
                 false,
                 [
                     env.src_rgb
-                        .get((pname - 0x8580) as usize)
+                        .get(pname.saturating_sub(0x8580) as usize)
                         .copied()
                         .unwrap_or(0) as f32,
                     0.0,
@@ -1656,7 +1693,7 @@ pub fn get_tex_env(target: u32, pname: u32) -> Option<(bool, [f32; 4])> {
                 false,
                 [
                     env.src_alpha
-                        .get((pname - 0x8588) as usize)
+                        .get(pname.saturating_sub(0x8588) as usize)
                         .copied()
                         .unwrap_or(0) as f32,
                     0.0,
@@ -1668,7 +1705,7 @@ pub fn get_tex_env(target: u32, pname: u32) -> Option<(bool, [f32; 4])> {
                 false,
                 [
                     env.op_rgb
-                        .get((pname - 0x8590) as usize)
+                        .get(pname.saturating_sub(0x8590) as usize)
                         .copied()
                         .unwrap_or(0) as f32,
                     0.0,
@@ -1680,7 +1717,7 @@ pub fn get_tex_env(target: u32, pname: u32) -> Option<(bool, [f32; 4])> {
                 false,
                 [
                     env.op_alpha
-                        .get((pname - 0x8598) as usize)
+                        .get(pname.saturating_sub(0x8598) as usize)
                         .copied()
                         .unwrap_or(0) as f32,
                     0.0,
@@ -2001,15 +2038,15 @@ pub fn glReadPixels(
                 .saturating_add(cx);
             for i in 0..c.w {
                 let off = row_base.saturating_add(i).saturating_mul(4);
-                let Some(p) = px.get(off..off.saturating_add(4)) else {
+                let Some(&[r, g, b, _]) = px.get(off..off.saturating_add(4)) else {
                     continue;
                 };
                 if format == GL_DEPTH_COMPONENT {
-                    let v = (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2]);
+                    let v = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
                     let d = (v as f32 / 16_777_215.0).clamp(0.0, 1.0);
                     packed.extend_from_slice(&crate::opengl32::pack::depth_bytes(ty, d));
                 } else {
-                    packed.extend_from_slice(&crate::opengl32::pack::stencil_bytes(ty, p[0]));
+                    packed.extend_from_slice(&crate::opengl32::pack::stencil_bytes(ty, r));
                 }
             }
         }

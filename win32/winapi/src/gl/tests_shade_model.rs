@@ -7,7 +7,11 @@ fn vert(x: f32, col: [f32; 4]) -> ImmVertex {
     let mut v: ImmVertex = [0.0; 4 + 4 + 4 + 4 * UNITS];
     v[0] = x;
     v[3] = 1.0;
-    v[4..8].copy_from_slice(&col);
+    if let Some(dst) = v.get_mut(4..8) {
+        for (d, &s) in dst.iter_mut().zip(&col) {
+            *d = s;
+        }
+    }
     v
 }
 

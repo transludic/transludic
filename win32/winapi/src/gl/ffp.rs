@@ -262,7 +262,7 @@ pub fn pack_unit_cfg(u: &UnitCfg) -> [f32; 4] {
         let mut out = 0u32;
         for (i, &(src, op)) in args.iter().enumerate() {
             let entry = u32::from(src & 15) | (u32::from(op & 3) << 4);
-            out |= entry << (i * 6);
+            out |= entry << i.saturating_mul(6);
         }
         out
     };
@@ -449,8 +449,8 @@ pub fn fragment(k: &PsKey) -> String {
             let _ = writeln!(
                 s,
                 "    prev = gl_apply_unit(texs[{n}], D[pb + {}u], D[pb + {}u], prim, prev, texs);",
-                PB_ENV + n as u32,
-                PB_UNIT_CFG + n as u32
+                PB_ENV.saturating_add(n as u32),
+                PB_UNIT_CFG.saturating_add(n as u32)
             );
         }
     }

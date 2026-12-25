@@ -193,30 +193,40 @@ const MAX_DRAW_VERTICES: u32 = 1 << 22;
 pub(crate) fn expand_flat(mode: u32, verts: &[ImmVertex]) -> Option<(u32, Vec<ImmVertex>)> {
     let n = verts.len();
     let with_col = |mut v: ImmVertex, p: &ImmVertex| -> ImmVertex {
-        v[4..8].copy_from_slice(&p[4..8]);
+        if let (Some(dst), Some(src)) = (v.get_mut(4..8), p.get(4..8)) {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s;
+            }
+        }
         v
     };
     let mut out = Vec::new();
     match mode {
         e::LINES => {
             for pair in verts.chunks_exact(2) {
-                out.push(with_col(pair[0], &pair[1]));
-                out.push(pair[1]);
+                if let [a, b] = pair {
+                    out.push(with_col(*a, b));
+                    out.push(*b);
+                }
             }
             Some((e::LINES, out))
         }
         e::LINE_STRIP => {
             for w in verts.windows(2) {
-                out.push(with_col(w[0], &w[1]));
-                out.push(w[1]);
+                if let [a, b] = w {
+                    out.push(with_col(*a, b));
+                    out.push(*b);
+                }
             }
             Some((e::LINES, out))
         }
         e::LINE_LOOP => {
             if n >= 2 {
                 for w in verts.windows(2) {
-                    out.push(with_col(w[0], &w[1]));
-                    out.push(w[1]);
+                    if let [a, b] = w {
+                        out.push(with_col(*a, b));
+                        out.push(*b);
+                    }
                 }
                 if let (Some(last), Some(first)) = (verts.last(), verts.first()) {
                     out.push(with_col(*last, first));
@@ -227,40 +237,47 @@ pub(crate) fn expand_flat(mode: u32, verts: &[ImmVertex]) -> Option<(u32, Vec<Im
         }
         e::TRIANGLES => {
             for tri in verts.chunks_exact(3) {
-                out.push(with_col(tri[0], &tri[2]));
-                out.push(with_col(tri[1], &tri[2]));
-                out.push(tri[2]);
+                if let [a, b, c] = tri {
+                    out.push(with_col(*a, c));
+                    out.push(with_col(*b, c));
+                    out.push(*c);
+                }
             }
             Some((e::TRIANGLES, out))
         }
         e::TRIANGLE_STRIP => {
             for (i, w) in verts.windows(3).enumerate() {
-                let (a, b, c) = if i & 1 == 0 {
-                    (w[0], w[1], w[2])
-                } else {
-                    (w[1], w[0], w[2])
-                };
-                out.push(with_col(a, &c));
-                out.push(with_col(b, &c));
-                out.push(c);
+                if let [w0, w1, w2] = w {
+                    let (a, b, c) = if i & 1 == 0 {
+                        (*w0, *w1, *w2)
+                    } else {
+                        (*w1, *w0, *w2)
+                    };
+                    out.push(with_col(a, &c));
+                    out.push(with_col(b, &c));
+                    out.push(c);
+                }
             }
             Some((e::TRIANGLES, out))
         }
         e::TRIANGLE_FAN => {
             if let Some(first) = verts.first() {
                 for w in verts.get(1..).unwrap_or(&[]).windows(2) {
-                    out.push(with_col(*first, &w[1]));
-                    out.push(with_col(w[0], &w[1]));
-                    out.push(w[1]);
+                    if let [w0, w1] = w {
+                        out.push(with_col(*first, w1));
+                        out.push(with_col(*w0, w1));
+                        out.push(*w1);
+                    }
                 }
             }
             Some((e::TRIANGLES, out))
         }
         e::QUADS => {
             for q in verts.chunks_exact(4) {
-                let p = &q[3];
-                for &k in &[0usize, 1, 2, 0, 2, 3] {
-                    out.push(with_col(q[k], p));
+                if let [q0, q1, q2, q3] = q {
+                    for v in [*q0, *q1, *q2, *q0, *q2, *q3] {
+                        out.push(with_col(v, q3));
+                    }
                 }
             }
             Some((e::TRIANGLES, out))
@@ -270,9 +287,9 @@ pub(crate) fn expand_flat(mode: u32, verts: &[ImmVertex]) -> Option<(u32, Vec<Im
             while i.saturating_add(3) < n {
                 if let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
                     verts.get(i),
-                    verts.get(i + 1),
-                    verts.get(i + 2),
-                    verts.get(i + 3),
+                    verts.get(i.saturating_add(1)),
+                    verts.get(i.saturating_add(2)),
+                    verts.get(i.saturating_add(3)),
                 ) {
                     for v in [v0, v1, v3, v0, v3, v2] {
                         out.push(with_col(v, &v3));
@@ -285,9 +302,11 @@ pub(crate) fn expand_flat(mode: u32, verts: &[ImmVertex]) -> Option<(u32, Vec<Im
         e::POLYGON => {
             if let Some(first) = verts.first() {
                 for w in verts.get(1..).unwrap_or(&[]).windows(2) {
-                    out.push(*first);
-                    out.push(with_col(w[0], first));
-                    out.push(with_col(w[1], first));
+                    if let [w0, w1] = w {
+                        out.push(*first);
+                        out.push(with_col(*w0, first));
+                        out.push(with_col(*w1, first));
+                    }
                 }
             }
             Some((e::TRIANGLES, out))
@@ -314,23 +333,29 @@ pub(crate) fn clip_triangles_compat(
         }
         e::TRIANGLE_STRIP => {
             for (i, w) in verts.windows(3).enumerate() {
-                if i & 1 == 0 {
-                    tris.extend_from_slice(&[w[0], w[1], w[2]]);
-                } else {
-                    tris.extend_from_slice(&[w[1], w[0], w[2]]);
+                if let [w0, w1, w2] = w {
+                    if i & 1 == 0 {
+                        tris.extend_from_slice(&[*w0, *w1, *w2]);
+                    } else {
+                        tris.extend_from_slice(&[*w1, *w0, *w2]);
+                    }
                 }
             }
         }
         e::TRIANGLE_FAN | e::POLYGON => {
             if let Some(&first) = verts.first() {
                 for w in verts.get(1..).unwrap_or(&[]).windows(2) {
-                    tris.extend_from_slice(&[first, w[0], w[1]]);
+                    if let [w0, w1] = w {
+                        tris.extend_from_slice(&[first, *w0, *w1]);
+                    }
                 }
             }
         }
         e::QUADS => {
             for q in verts.chunks_exact(4) {
-                tris.extend_from_slice(&[q[0], q[1], q[2], q[0], q[2], q[3]]);
+                if let [q0, q1, q2, q3] = q {
+                    tris.extend_from_slice(&[*q0, *q1, *q2, *q0, *q2, *q3]);
+                }
             }
         }
         e::QUAD_STRIP => {
@@ -338,9 +363,9 @@ pub(crate) fn clip_triangles_compat(
             while i.saturating_add(3) < verts.len() {
                 if let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
                     verts.get(i),
-                    verts.get(i + 1),
-                    verts.get(i + 2),
-                    verts.get(i + 3),
+                    verts.get(i.saturating_add(1)),
+                    verts.get(i.saturating_add(2)),
+                    verts.get(i.saturating_add(3)),
                 ) {
                     tris.extend_from_slice(&[v0, v1, v3, v0, v3, v2]);
                 }
@@ -349,6 +374,24 @@ pub(crate) fn clip_triangles_compat(
         }
         _ => return None,
     }
+    let [
+        m0,
+        m1,
+        m2,
+        m3,
+        m4,
+        m5,
+        m6,
+        m7,
+        m8,
+        m9,
+        m10,
+        m11,
+        m12,
+        m13,
+        m14,
+        m15,
+    ] = *mv;
     let mut out = Vec::with_capacity(tris.len());
     let mut poly: Vec<ImmVertex> = Vec::with_capacity(9);
     let mut next: Vec<ImmVertex> = Vec::with_capacity(9);
@@ -364,20 +407,33 @@ pub(crate) fn clip_triangles_compat(
                 break;
             }
             let dist = |v: &ImmVertex| -> f64 {
-                let mut eye = [0.0f64; 4];
-                for r in 0..4 {
-                    eye[r] = f64::from(mv[r]) * f64::from(v[0])
-                        + f64::from(mv[4 + r]) * f64::from(v[1])
-                        + f64::from(mv[8 + r]) * f64::from(v[2])
-                        + f64::from(mv[12 + r]) * f64::from(v[3]);
-                }
-                eye[0] * plane[0] + eye[1] * plane[1] + eye[2] * plane[2] + eye[3] * plane[3]
+                let (x, y, z, w) = (
+                    f64::from(v[0]),
+                    f64::from(v[1]),
+                    f64::from(v[2]),
+                    f64::from(v[3]),
+                );
+                let ex =
+                    f64::from(m0) * x + f64::from(m4) * y + f64::from(m8) * z + f64::from(m12) * w;
+                let ey =
+                    f64::from(m1) * x + f64::from(m5) * y + f64::from(m9) * z + f64::from(m13) * w;
+                let ez =
+                    f64::from(m2) * x + f64::from(m6) * y + f64::from(m10) * z + f64::from(m14) * w;
+                let ew =
+                    f64::from(m3) * x + f64::from(m7) * y + f64::from(m11) * z + f64::from(m15) * w;
+                ex * plane[0] + ey * plane[1] + ez * plane[2] + ew * plane[3]
             };
             next.clear();
             let n = poly.len();
             for i in 0..n {
-                let a = poly[i];
-                let b = poly[(i + 1) % n];
+                let next_i = if i.saturating_add(1) < n {
+                    i.saturating_add(1)
+                } else {
+                    0
+                };
+                let (Some(&a), Some(&b)) = (poly.get(i), poly.get(next_i)) else {
+                    continue;
+                };
                 let da = dist(&a);
                 let db = dist(&b);
                 let ina = da >= 0.0;
@@ -392,21 +448,23 @@ pub(crate) fn clip_triangles_compat(
                     } else {
                         0.5
                     };
-                    let mut m: ImmVertex = [0.0; 4 + 4 + 4 + 4 * UNITS];
-                    for k in 0..m.len() {
-                        m[k] = a[k] + t * (b[k] - a[k]);
-                    }
+                    let m: ImmVertex = std::array::from_fn(|k| {
+                        let av = a.get(k).copied().unwrap_or(0.0);
+                        let bv = b.get(k).copied().unwrap_or(0.0);
+                        av + t * (bv - av)
+                    });
                     next.push(m);
                 }
             }
             std::mem::swap(&mut poly, &mut next);
         }
-        if poly.len() >= 3 {
-            let p0 = poly[0];
-            for w in poly[1..].windows(2) {
-                out.push(p0);
-                out.push(w[0]);
-                out.push(w[1]);
+        if let Some(&p0) = poly.first() {
+            for w in poly.get(1..).unwrap_or(&[]).windows(2) {
+                if let [b, c] = w {
+                    out.push(p0);
+                    out.push(*b);
+                    out.push(*c);
+                }
             }
         }
     }
@@ -730,7 +788,7 @@ impl Front {
                 vbytes.extend_from_slice(&f.to_le_bytes());
             }
         }
-        self.room(vbytes.len() + 64);
+        self.room(vbytes.len().saturating_add(64));
         let Some(voff) = self.core.scratch(&vbytes, 4) else {
             return;
         };
@@ -751,10 +809,10 @@ impl Front {
         let (tw, th) = (self.w as i32, self.h as i32);
         let sc = if self.st.scissor_test {
             let [x, y, sw, sh] = self.st.scissor;
-            let sx0 = x.clamp(0, tw) as u32;
-            let sy0 = y.clamp(0, th) as u32;
-            let sx1 = (x.saturating_add(sw)).clamp(sx0 as i32, tw) as u32;
-            let sy1 = (y.saturating_add(sh)).clamp(sy0 as i32, th) as u32;
+            let sx0 = x.max(0).min(tw) as u32;
+            let sy0 = y.max(0).min(th) as u32;
+            let sx1 = x.saturating_add(sw).max(sx0 as i32).min(tw) as u32;
+            let sy1 = y.saturating_add(sh).max(sy0 as i32).min(th) as u32;
             [sx0, sy0, sx1.saturating_sub(sx0), sy1.saturating_sub(sy0)]
         } else {
             [0, 0, self.w, self.h]
@@ -802,26 +860,38 @@ impl Front {
         self.core.set_vb(0, sb, voff);
 
         let mut vb = vec![[0u32; 4]; vs_size as usize];
-        vb[0] = bits4([1.0, -1.0, 0.0, 0.0]);
-        vb[ffp::VB_COLOR as usize] = bits4([1.0, 1.0, 1.0, 1.0]);
+        if let Some(s) = vb.get_mut(0) {
+            *s = bits4([1.0, -1.0, 0.0, 0.0]);
+        }
+        if let Some(s) = vb.get_mut(ffp::VB_COLOR as usize) {
+            *s = bits4([1.0, 1.0, 1.0, 1.0]);
+        }
         for r in 0..4 {
-            vb[(ffp::VB_MVP as usize) + r] = bits4(row(&IDENTITY, r));
-            vb[(ffp::VB_MODELVIEW as usize) + r] = bits4(row(&IDENTITY, r));
+            if let Some(s) = vb.get_mut((ffp::VB_MVP as usize).saturating_add(r)) {
+                *s = bits4(row(&IDENTITY, r));
+            }
+            if let Some(s) = vb.get_mut((ffp::VB_MODELVIEW as usize).saturating_add(r)) {
+                *s = bits4(row(&IDENTITY, r));
+            }
         }
         let mut pb = vec![[0u32; 4]; fs_size.max(wgsl::PS_HEADER) as usize];
-        pb[0] = bits4([(self.st.alpha_ref.clamp(0.0, 1.0) * 255.0), 0.0, 0.0, 0.0]);
-        pb[ffp::PB_UNIT_CFG as usize] = bits4(ffp::pack_unit_cfg(&ffp::UnitCfg {
-            mode: ffp::ENV_REPLACE,
-            has_rgb: true,
-            has_alpha: true,
-            intensity: false,
-            ..Default::default()
-        }));
+        if let Some(s) = pb.get_mut(0) {
+            *s = bits4([(self.st.alpha_ref.clamp(0.0, 1.0) * 255.0), 0.0, 0.0, 0.0]);
+        }
+        if let Some(s) = pb.get_mut(ffp::PB_UNIT_CFG as usize) {
+            *s = bits4(ffp::pack_unit_cfg(&ffp::UnitCfg {
+                mode: ffp::ENV_REPLACE,
+                has_rgb: true,
+                has_alpha: true,
+                intensity: false,
+                ..Default::default()
+            }));
+        }
         let vbase = self.core.block(vb, true);
         let pbase = self.core.block(pb, false);
         let did = self.core.hd.len() as u32;
         self.core.hd.push([vbase, pbase, 0, 0]);
-        self.draws += 1;
+        self.draws = self.draws.saturating_add(1);
         self.core.draw_now(false, 6, 0, 0, did);
     }
 
@@ -864,6 +934,13 @@ impl Front {
             }
             out
         };
+        let put4 = |dst: &mut ImmVertex, off: usize, src: &[f32; 4]| {
+            if let Some(s) = dst.get_mut(off..off.saturating_add(4)) {
+                for (d, &v) in s.iter_mut().zip(src) {
+                    *d = v;
+                }
+            }
+        };
         let mut verts = Vec::with_capacity(indices.len());
         for &idx in indices {
             let mut x: ImmVertex = [0.0; 4 + 4 + 4 + 4 * UNITS];
@@ -874,12 +951,18 @@ impl Front {
                 idx,
                 [self.st.normal[0], self.st.normal[1], self.st.normal[2], 1.0],
             );
-            x[0..4].copy_from_slice(&pos);
-            x[4..8].copy_from_slice(&col);
-            x[8..12].copy_from_slice(&nrm);
+            put4(&mut x, 0, &pos);
+            put4(&mut x, 4, &col);
+            put4(&mut x, 8, &nrm);
             for u in 0..UNITS {
-                let tc = read_attr(&self.st.texcoord[u], idx, self.st.units[u].texcoord);
-                x[12 + 4 * u..16 + 4 * u].copy_from_slice(&tc);
+                if let (Some(ta), Some(unit)) = (self.st.texcoord.get(u), self.st.units.get(u)) {
+                    let tc = read_attr(ta, idx, unit.texcoord);
+                    put4(
+                        &mut x,
+                        12usize.saturating_add(4usize.saturating_mul(u)),
+                        &tc,
+                    );
+                }
             }
             verts.push(x);
         }
@@ -1015,24 +1098,28 @@ impl Front {
                 Base::LuminanceAlpha => 4,
                 Base::Intensity => 5,
             };
-            k.targets[u] = [1, 2, 3][slot];
-            cfgs[u] = ffp::UnitCfg {
-                mode,
-                has_rgb: base.has_rgb(),
-                has_alpha: base.has_alpha(),
-                intensity: base == Base::Intensity,
-                base: base_code,
-                rgb: (
-                    func(env.combine_rgb),
-                    std::array::from_fn(|i| (src(env.src_rgb[i]), opnd(env.op_rgb[i]))),
-                    scale(env.scale_rgb),
-                ),
-                alpha: (
-                    func(env.combine_alpha),
-                    std::array::from_fn(|i| (src(env.src_alpha[i]), opnd(env.op_alpha[i]))),
-                    scale(env.scale_alpha),
-                ),
-            };
+            if let Some(t) = k.targets.get_mut(u) {
+                *t = [1, 2, 3].get(slot).copied().unwrap_or(1);
+            }
+            if let Some(c) = cfgs.get_mut(u) {
+                *c = ffp::UnitCfg {
+                    mode,
+                    has_rgb: base.has_rgb(),
+                    has_alpha: base.has_alpha(),
+                    intensity: base == Base::Intensity,
+                    base: base_code,
+                    rgb: (
+                        func(env.combine_rgb),
+                        std::array::from_fn(|i| (src(env.src_rgb[i]), opnd(env.op_rgb[i]))),
+                        scale(env.scale_rgb),
+                    ),
+                    alpha: (
+                        func(env.combine_alpha),
+                        std::array::from_fn(|i| (src(env.src_alpha[i]), opnd(env.op_alpha[i]))),
+                        scale(env.scale_alpha),
+                    ),
+                };
+            }
             texs.push((u as u8, slot as u8, view, samp, tex));
         }
         (k, cfgs, texs)
@@ -1230,21 +1317,6 @@ impl Front {
         count: u32,
         imm: Option<&[ImmVertex]>,
     ) {
-        self.draw_inner(mem, mode, indices, first, count, imm, true, true);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_inner(
-        &mut self,
-        mem: &runtime::Memory,
-        mode: u32,
-        indices: Option<Vec<u32>>,
-        first: u32,
-        count: u32,
-        imm: Option<&[ImmVertex]>,
-        allow_flat: bool,
-        allow_clip: bool,
-    ) {
         if self.st.cull && self.st.cull_face == 0x0408 && mode >= e::TRIANGLES {
             return; // FRONT_AND_BACK culls every polygon
         }
@@ -1257,7 +1329,7 @@ impl Front {
         // glShadeModel(GL_FLAT): WebGPU has no last-vertex provoking mode, so expand flat-shaded
         // FFP draws with per-vertex colors into flat-colored primitives using GL's table 2.9
         // provoking vertex before submitting.
-        if allow_flat
+        if !self.skip_flat
             && self.st.shade_model == 0x1D00
             && !self.st.vertex_program
             && mode != e::POINTS
@@ -1277,23 +1349,28 @@ impl Front {
             };
             if let Some((flat_mode, flat_verts)) = expand_flat(mode, src) {
                 if !flat_verts.is_empty() {
-                    self.draw_inner(
+                    let prev_flat = self.skip_flat;
+                    self.skip_flat = true;
+                    self.draw(
                         mem,
                         flat_mode,
                         None,
                         0,
                         flat_verts.len() as u32,
                         Some(&flat_verts),
-                        false,
-                        allow_clip,
                     );
+                    self.skip_flat = prev_flat;
                 }
                 return;
             }
         }
         // User clip planes on polygon primitives (GL 1.1 spec 2.11): clip triangle geometry in
         // eye space before rasterization so boundary pixels obey exact rasterization tie-breaking.
-        if allow_clip && self.st.clip_mask != 0 && !self.st.vertex_program && mode >= e::TRIANGLES {
+        if !self.skip_clip
+            && self.st.clip_mask != 0
+            && !self.st.vertex_program
+            && mode >= e::TRIANGLES
+        {
             let owned;
             let src: &[ImmVertex] = match imm {
                 Some(v) => v,
@@ -1314,16 +1391,19 @@ impl Front {
                 &self.st.clip_planes,
             ) {
                 if !clipped.is_empty() {
-                    self.draw_inner(
+                    let (prev_flat, prev_clip) = (self.skip_flat, self.skip_clip);
+                    self.skip_flat = true;
+                    self.skip_clip = true;
+                    self.draw(
                         mem,
                         e::TRIANGLES,
                         None,
                         0,
                         clipped.len() as u32,
                         Some(&clipped),
-                        false,
-                        false,
                     );
+                    self.skip_flat = prev_flat;
+                    self.skip_clip = prev_clip;
                 }
                 return;
             }
@@ -1883,14 +1963,20 @@ impl Front {
             }
             _ => {}
         }
-        let frag_clip_mask = if allow_clip { self.st.clip_mask } else { 0 };
+        let frag_clip_mask = if !self.skip_clip {
+            self.st.clip_mask
+        } else {
+            0
+        };
         let mut pb = vec![[0u32; 4]; fs_size.max(wgsl::PS_HEADER) as usize];
-        pb[0] = bits4([
-            (self.st.alpha_ref.clamp(0.0, 1.0) * 255.0),
-            frag_clip_mask as f32,
-            0.0,
-            0.0,
-        ]);
+        if let Some(r) = pb.get_mut(0) {
+            *r = bits4([
+                (self.st.alpha_ref.clamp(0.0, 1.0) * 255.0),
+                frag_clip_mask as f32,
+                0.0,
+                0.0,
+            ]);
+        }
         if self.st.fog {
             let mode = match self.st.fog_mode {
                 0x2601 => 1.0f32, // GL_LINEAR
@@ -1904,23 +1990,36 @@ impl Front {
             } else {
                 1.0 / (self.st.fog_end - self.st.fog_start)
             };
-            pb[1] = bits4(self.st.fog_color);
-            pb[2] = bits4([mode, self.st.fog_end, inv_range, self.st.fog_density]);
+            if let Some(r) = pb.get_mut(1) {
+                *r = bits4(self.st.fog_color);
+            }
+            if let Some(r) = pb.get_mut(2) {
+                *r = bits4([mode, self.st.fog_end, inv_range, self.st.fog_density]);
+            }
         }
         match &fs_key {
             ModKey::FfpFs(_) => {
                 for u in 0..UNITS {
-                    if let Some(r) = pb.get_mut((ffp::PB_ENV as usize) + u) {
-                        *r = bits4(self.st.units[u].env.color);
+                    if let (Some(r), Some(unit)) = (
+                        pb.get_mut((ffp::PB_ENV as usize).saturating_add(u)),
+                        self.st.units.get(u),
+                    ) {
+                        *r = bits4(unit.env.color);
                     }
-                    if let Some(r) = pb.get_mut((ffp::PB_UNIT_CFG as usize) + u) {
-                        *r = bits4(ffp::pack_unit_cfg(&ffp_cfgs[u]));
+                    if let (Some(r), Some(cfg)) = (
+                        pb.get_mut((ffp::PB_UNIT_CFG as usize).saturating_add(u)),
+                        ffp_cfgs.get(u),
+                    ) {
+                        *r = bits4(ffp::pack_unit_cfg(cfg));
                     }
                 }
                 if self.st.clip_mask != 0 {
                     for i in 0..6 {
-                        if let Some(r) = pb.get_mut((ffp::PB_CLIP_PLANES as usize) + i) {
-                            *r = bits4(self.st.clip_planes[i].map(|x| x as f32));
+                        if let (Some(r), Some(pl)) = (
+                            pb.get_mut((ffp::PB_CLIP_PLANES as usize).saturating_add(i)),
+                            self.st.clip_planes.get(i),
+                        ) {
+                            *r = bits4(pl.map(|x| x as f32));
                         }
                     }
                 }

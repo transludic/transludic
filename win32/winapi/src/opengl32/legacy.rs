@@ -140,7 +140,7 @@ impl Legacy {
 
     /// Eye-space user clip planes 0..5 as floats (for render.rs).
     pub(super) fn clip_planes(&self) -> [[f32; 4]; 6] {
-        std::array::from_fn(|i| self.clip[i].map(|x| x as f32))
+        self.clip.map(|p| p.map(|x| x as f32))
     }
 
     pub(super) fn rasterizes(&self) -> bool {

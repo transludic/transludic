@@ -306,6 +306,9 @@ pub struct Front {
     pixels_tex: Option<(u32, u32, H, H)>,
     /// Depth/stencil readback and masked clear resources (zs.rs).
     zs: Option<zs::ZsResources>,
+    /// Pre-pass recursion guards for flat shading and eye-space clip-plane expansion.
+    skip_flat: bool,
+    skip_clip: bool,
     bc: bool,
     /// The last blend constant and its number (draw.rs's blend key).
     blend_sent: ([u32; 4], u32),
@@ -499,6 +502,8 @@ impl Front {
             dummies,
             pixels_tex: None,
             zs: None,
+            skip_flat: false,
+            skip_clip: false,
             bc,
             blend_sent: ([0; 4], 0),
             error: 0,
@@ -573,7 +578,7 @@ impl Front {
         let (slot, face) = match target {
             e::TEXTURE_CUBE_MAP => (1, 0),
             t if (e::CUBE_POSITIVE_X..e::CUBE_POSITIVE_X + 6).contains(&t) => {
-                (1, (t - e::CUBE_POSITIVE_X) as usize)
+                (1, t.saturating_sub(e::CUBE_POSITIVE_X) as usize)
             }
             e::TEXTURE_3D => (2, 0),
             _ => (0, 0),

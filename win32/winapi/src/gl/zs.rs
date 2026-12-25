@@ -191,8 +191,12 @@ impl Front {
                     r#"{{"layout":{stencil_layout},"vs":{fs_vs},"fs":{fs},"buffers":[],"topology":"triangle-list","cull":"none","depth":{{"format":"depth24plus-stencil8","write":false,"compare":"always","bias":0,"slope":0,"front":["equal","keep","keep","keep"],"back":["equal","keep","keep","keep"],"rmask":{mask},"wmask":0}},"targets":[{{"format":"rgba8unorm","blend":["add","one","one","add","one","one"],"mask":15}}]}}"#
                 ),
             );
-            stencil_fs[b as usize] = fs;
-            stencil_pipes[b as usize] = pipe;
+            if let Some(slot) = stencil_fs.get_mut(b as usize) {
+                *slot = fs;
+            }
+            if let Some(slot) = stencil_pipes.get_mut(b as usize) {
+                *slot = pipe;
+            }
         }
         let clear_vs = rec.create(
             K::Shader,
@@ -251,9 +255,12 @@ impl Front {
         let (rw, rh) = (read_w.min(self.w).max(1), read_h.min(self.h).max(1));
         let (scratch_tex, scratch_view) = self.ensure_zs_scratch();
         let depth_tex = self.depth.0;
-        let (depth_bgl, depth_pipe, depth_samp, existing_dv) = {
-            let z = self.zs.as_ref().unwrap();
-            (z.depth_bgl, z.depth_pipe, z.depth_samp, z.depth_view)
+        let Some((depth_bgl, depth_pipe, depth_samp, existing_dv)) = self
+            .zs
+            .as_ref()
+            .map(|z| (z.depth_bgl, z.depth_pipe, z.depth_samp, z.depth_view))
+        else {
+            return Vec::new();
         };
         let depth_bg = match existing_dv {
             Some((dt, _, bg)) if dt == depth_tex => bg,
@@ -316,7 +323,9 @@ impl Front {
     pub fn read_stencil_rect(&mut self, read_w: u32, read_h: u32) -> Vec<u8> {
         let (rw, rh) = (read_w.min(self.w).max(1), read_h.min(self.h).max(1));
         let (scratch_tex, scratch_view) = self.ensure_zs_scratch();
-        let pipes = self.zs.as_ref().unwrap().stencil_pipes;
+        let Some(pipes) = self.zs.as_ref().map(|z| z.stencil_pipes) else {
+            return Vec::new();
+        };
 
         self.core.submit();
         self.core.emit(
@@ -368,9 +377,12 @@ impl Front {
         scissor: [u32; 4],
     ) {
         self.ensure_zs();
-        let (layout, vs, fs) = {
-            let z = self.zs.as_ref().unwrap();
-            (z.stencil_layout, z.clear_vs, z.clear_fs)
+        let Some((layout, vs, fs)) = self
+            .zs
+            .as_ref()
+            .map(|z| (z.stencil_layout, z.clear_vs, z.clear_fs))
+        else {
+            return;
         };
         let stencil = clear_stencil.then_some([
             0x0207,       // GL_ALWAYS
@@ -435,7 +447,7 @@ impl Front {
         let pbase = self.core.block(pb, false);
         let did = self.core.hd.len() as u32;
         self.core.hd.push([vbase, pbase, 0, 0]);
-        self.draws += 1;
+        self.draws = self.draws.saturating_add(1);
         self.core.draw_now(false, 3, 0, 0, did);
     }
 }
