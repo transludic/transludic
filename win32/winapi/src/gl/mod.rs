@@ -308,7 +308,6 @@ pub struct Front {
     zs: Option<zs::ZsResources>,
     /// Pre-pass recursion guards for flat shading and eye-space clip-plane expansion.
     skip_flat: bool,
-    skip_clip: bool,
     bc: bool,
     /// The last blend constant and its number (draw.rs's blend key).
     blend_sent: ([u32; 4], u32),
@@ -510,7 +509,6 @@ impl Front {
             pixels_tex: None,
             zs: None,
             skip_flat: false,
-            skip_clip: false,
             bc,
             blend_sent: ([0; 4], 0),
             error: 0,

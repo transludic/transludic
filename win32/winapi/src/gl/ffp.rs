@@ -61,12 +61,23 @@ pub const VB_NORMAL_MATRIX: u32 = 19;
 pub const VB_UNITS: u32 = 22;
 pub const VB_SIZE: u32 = VB_UNITS + 8 * UNITS as u32;
 
+/// The VOut struct: VOUT_GL for plain shaders, or with `@location(14) eye: vec4f` appended
+/// when user clip planes are enabled so secondary color `c1` is never repurposed.
+fn vout(clip: bool) -> String {
+    let mut s = crate::d3d9::wgsl::VOUT_GL.to_string();
+    if clip {
+        s.truncate(s.len().saturating_sub("};\n".len()));
+        s.push_str("    @location(14) eye: vec4f,\n};\n");
+    }
+    s
+}
+
 /// The fixed-function vertex stage. Inputs: location 0 position, 3 color, 2 normal, 8 + n
 /// texcoord n (the ARB programs' aliasing).
 pub fn vertex(k: &VsKey) -> String {
     let mut s = String::new();
     s.push_str(crate::d3d9::wgsl::BINDINGS);
-    s.push_str(crate::d3d9::wgsl::VOUT_GL);
+    s.push_str(&vout(k.clip));
     s.push_str(crate::d3d9::wgsl::GL_POS);
     s.push_str(crate::d3d9::wgsl::DID);
     s.push_str(
@@ -118,10 +129,9 @@ pub fn vertex(k: &VsKey) -> String {
             VB_MODELVIEW + 3
         );
     }
+    s.push_str("    o.c1 = vec4f(0.0);\n");
     if k.clip {
-        s.push_str("    o.c1 = eye;\n");
-    } else {
-        s.push_str("    o.c1 = vec4f(0.0);\n");
+        s.push_str("    o.eye = eye;\n");
     }
     // Signed eye-space z interpolated across primitives; abs(vin.fog) per fragment avoids
     // over-fogging primitives straddling the eye plane (GL 1.1 spec 3.9, Mesa #15407).
@@ -303,7 +313,7 @@ fn combine(f: u8, a: &[String; 3], alpha: bool) -> String {
 pub fn fragment(k: &PsKey) -> String {
     let mut s = String::from("diagnostic(off, derivative_uniformity);\n");
     s.push_str(crate::d3d9::wgsl::BINDINGS);
-    s.push_str(crate::d3d9::wgsl::VOUT_GL);
+    s.push_str(&vout(k.clip));
     for (n, u) in k.units.iter().enumerate() {
         let t = match u.target {
             1 => "texture_2d<f32>",
@@ -322,10 +332,10 @@ pub fn fragment(k: &PsKey) -> String {
         "@fragment\nfn main(vin: VOut) -> @location(0) vec4f {\n    let pb = HD[vin.did].y;\n",
     );
     if k.clip {
-        // User clip planes (GL 1.1 spec 2.11): eye-space position in vin.c1, mask in D[pb].y.
+        // User clip planes (GL 1.1 spec 2.11): eye-space position in vin.eye, mask in D[pb].y.
         let _ = writeln!(
             s,
-            "    let cm = u32(D[pb].y);\n    for (var ci = 0u; ci < 6u; ci = ci + 1u) {{\n        if ((cm & (1u << ci)) != 0u && dot(vin.c1, D[pb + {PB_CLIP_PLANES}u + ci]) < 0.0) {{ discard; }}\n    }}"
+            "    let cm = u32(D[pb].y);\n    for (var ci = 0u; ci < 6u; ci = ci + 1u) {{\n        if ((cm & (1u << ci)) != 0u && dot(vin.eye, D[pb + {PB_CLIP_PLANES}u + ci]) < 0.0) {{ discard; }}\n    }}"
         );
     }
     s.push_str("    let prim = vin.c0;\n    var prev = vin.c0;\n");
@@ -589,6 +599,7 @@ mod tests {
         assert!(!f.contains("switch"), "{f}");
         assert!(!f.contains("discard"), "{f}");
         assert!(!f.contains("vin.fog"), "{f}");
+        assert!(!f.contains("vin.eye"), "{f}");
         assert!(!f.contains("vin.c1"), "{f}");
     }
 

@@ -315,162 +315,6 @@ pub(crate) fn expand_flat(mode: u32, verts: &[ImmVertex]) -> Option<(u32, Vec<Im
     }
 }
 
-/// Expand polygon/triangle primitives into non-indexed `TRIANGLES` and clip against enabled
-/// eye-space user clip planes (Sutherland-Hodgman, GL 1.1 spec 2.11).
-pub(crate) fn clip_triangles_compat(
-    mode: u32,
-    verts: &[ImmVertex],
-    mv: &M4,
-    clip_mask: u8,
-    planes: &[[f64; 4]; 6],
-) -> Option<Vec<ImmVertex>> {
-    let mut tris: Vec<ImmVertex> = Vec::new();
-    match mode {
-        e::TRIANGLES => {
-            for t in verts.chunks_exact(3) {
-                tris.extend_from_slice(t);
-            }
-        }
-        e::TRIANGLE_STRIP => {
-            for (i, w) in verts.windows(3).enumerate() {
-                if let [w0, w1, w2] = w {
-                    if i & 1 == 0 {
-                        tris.extend_from_slice(&[*w0, *w1, *w2]);
-                    } else {
-                        tris.extend_from_slice(&[*w1, *w0, *w2]);
-                    }
-                }
-            }
-        }
-        e::TRIANGLE_FAN | e::POLYGON => {
-            if let Some(&first) = verts.first() {
-                for w in verts.get(1..).unwrap_or(&[]).windows(2) {
-                    if let [w0, w1] = w {
-                        tris.extend_from_slice(&[first, *w0, *w1]);
-                    }
-                }
-            }
-        }
-        e::QUADS => {
-            for q in verts.chunks_exact(4) {
-                if let [q0, q1, q2, q3] = q {
-                    tris.extend_from_slice(&[*q0, *q1, *q2, *q0, *q2, *q3]);
-                }
-            }
-        }
-        e::QUAD_STRIP => {
-            let mut i = 0usize;
-            while i.saturating_add(3) < verts.len() {
-                if let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
-                    verts.get(i),
-                    verts.get(i.saturating_add(1)),
-                    verts.get(i.saturating_add(2)),
-                    verts.get(i.saturating_add(3)),
-                ) {
-                    tris.extend_from_slice(&[v0, v1, v3, v0, v3, v2]);
-                }
-                i = i.saturating_add(2);
-            }
-        }
-        _ => return None,
-    }
-    let [
-        m0,
-        m1,
-        m2,
-        m3,
-        m4,
-        m5,
-        m6,
-        m7,
-        m8,
-        m9,
-        m10,
-        m11,
-        m12,
-        m13,
-        m14,
-        m15,
-    ] = *mv;
-    let mut out = Vec::with_capacity(tris.len());
-    let mut poly: Vec<ImmVertex> = Vec::with_capacity(9);
-    let mut next: Vec<ImmVertex> = Vec::with_capacity(9);
-    for tri in tris.chunks_exact(3) {
-        poly.clear();
-        poly.extend_from_slice(tri);
-        for (pi, plane) in planes.iter().enumerate() {
-            if clip_mask & (1u8 << pi) == 0 {
-                continue;
-            }
-            if poly.len() < 3 {
-                poly.clear();
-                break;
-            }
-            let dist = |v: &ImmVertex| -> f64 {
-                let (x, y, z, w) = (
-                    f64::from(v[0]),
-                    f64::from(v[1]),
-                    f64::from(v[2]),
-                    f64::from(v[3]),
-                );
-                let ex =
-                    f64::from(m0) * x + f64::from(m4) * y + f64::from(m8) * z + f64::from(m12) * w;
-                let ey =
-                    f64::from(m1) * x + f64::from(m5) * y + f64::from(m9) * z + f64::from(m13) * w;
-                let ez =
-                    f64::from(m2) * x + f64::from(m6) * y + f64::from(m10) * z + f64::from(m14) * w;
-                let ew =
-                    f64::from(m3) * x + f64::from(m7) * y + f64::from(m11) * z + f64::from(m15) * w;
-                ex * plane[0] + ey * plane[1] + ez * plane[2] + ew * plane[3]
-            };
-            next.clear();
-            let n = poly.len();
-            for i in 0..n {
-                let next_i = if i.saturating_add(1) < n {
-                    i.saturating_add(1)
-                } else {
-                    0
-                };
-                let (Some(&a), Some(&b)) = (poly.get(i), poly.get(next_i)) else {
-                    continue;
-                };
-                let da = dist(&a);
-                let db = dist(&b);
-                let ina = da >= 0.0;
-                let inb = db >= 0.0;
-                if ina {
-                    next.push(a);
-                }
-                if ina != inb {
-                    let denom = da - db;
-                    let t = if denom != 0.0 {
-                        (da / denom).clamp(0.0, 1.0) as f32
-                    } else {
-                        0.5
-                    };
-                    let m: ImmVertex = std::array::from_fn(|k| {
-                        let av = a.get(k).copied().unwrap_or(0.0);
-                        let bv = b.get(k).copied().unwrap_or(0.0);
-                        av + t * (bv - av)
-                    });
-                    next.push(m);
-                }
-            }
-            std::mem::swap(&mut poly, &mut next);
-        }
-        if let Some(&p0) = poly.first() {
-            for w in poly.get(1..).unwrap_or(&[]).windows(2) {
-                if let [b, c] = w {
-                    out.push(p0);
-                    out.push(*b);
-                    out.push(*c);
-                }
-            }
-        }
-    }
-    Some(out)
-}
-
 fn topology(mode: u32, n: usize) -> (u8, Option<Vec<u32>>) {
     let n32 = n as u32;
     match mode {
@@ -1380,50 +1224,6 @@ impl Front {
                 return;
             }
         }
-        // User clip planes on polygon primitives (GL 1.1 spec 2.11): clip triangle geometry in
-        // eye space before rasterization so boundary pixels obey exact rasterization tie-breaking.
-        if !self.skip_clip
-            && self.st.clip_mask != 0
-            && !self.st.vertex_program
-            && mode >= e::TRIANGLES
-        {
-            let owned;
-            let src: &[ImmVertex] = match imm {
-                Some(v) => v,
-                None => {
-                    let idxs: Vec<u32> = match &indices {
-                        Some(ix) => ix.clone(),
-                        None => (0..count).map(|i| first.wrapping_add(i)).collect(),
-                    };
-                    owned = self.snapshot_vertices(mem, &idxs);
-                    &owned
-                }
-            };
-            if let Some(clipped) = clip_triangles_compat(
-                mode,
-                src,
-                self.st.mv(),
-                self.st.clip_mask,
-                &self.st.clip_planes,
-            ) {
-                if !clipped.is_empty() {
-                    let (prev_flat, prev_clip) = (self.skip_flat, self.skip_clip);
-                    self.skip_flat = true;
-                    self.skip_clip = true;
-                    self.draw(
-                        mem,
-                        e::TRIANGLES,
-                        None,
-                        0,
-                        clipped.len() as u32,
-                        Some(&clipped),
-                    );
-                    self.skip_flat = prev_flat;
-                    self.skip_clip = prev_clip;
-                }
-                return;
-            }
-        }
         // Elements in draw order, and the topology.
         let (topo, order) = topology(mode, count as usize);
         let elems: Option<Vec<u32>> = match (&indices, &order) {
@@ -1466,10 +1266,25 @@ impl Front {
             // An enabled program that didn't translate: GL would raise INVALID_OPERATION.
             return;
         }
-        let frag_clip_mask = if !self.skip_clip {
-            self.st.clip_mask
-        } else {
+        // Clip planes are evaluated in the FFP fragment shader via a dedicated eye-position
+        // varying (only compiled when a clip plane is enabled). Mask them to 0 when an ARB
+        // vertex or fragment program is active and register the divergence.
+        let frag_clip_mask = if self.st.clip_mask == 0 {
             0
+        } else if vp.is_some() {
+            crate::faked::faked!(
+                "gl",
+                "user clip planes with ARB_vertex_program (including position-invariant vertex programs): masked off"
+            );
+            0
+        } else if fp.is_some() {
+            crate::faked::faked!(
+                "gl",
+                "user clip planes with ARB_fragment_program (triangles, lines, points): masked off"
+            );
+            0
+        } else {
+            self.st.clip_mask
         };
         let (fs_key, ftex) = match fp {
             Some(p) => {
