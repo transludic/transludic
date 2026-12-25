@@ -99,7 +99,10 @@ pub fn vertex(k: &VsKey) -> String {
     } else {
         let _ = writeln!(s, "    o.c0 = saturate(D[cb + {VB_COLOR}u]);");
     }
-    s.push_str("    o.c1 = vec4f(0.0);\n    o.fog = 0.0;\n");
+    s.push_str("    o.c1 = vec4f(0.0);\n");
+    // Signed eye-space z interpolated across primitives; abs(vin.fog) per fragment avoids
+    // over-fogging primitives straddling the eye plane (GL 1.1 spec 3.9, Mesa #15407).
+    let _ = writeln!(s, "    o.fog = dot(v0, D[cb + {}u]);", VB_MODELVIEW + 2);
     // Eye-space position and normal, when a texgen needs them.
     let needs = |m: &[u8]| {
         (0..UNITS).any(|u| k.units & (1 << u) != 0 && k.texgen[u].iter().any(|g| m.contains(g)))
@@ -435,6 +438,24 @@ pub fn fragment(k: &PsKey) -> String {
         }
     }
     s.push_str("    var c = prev;\n");
+    // Fixed-function fog (GL 1.1 spec 3.9): blends RGB (not alpha) before alpha test using
+    // |z_eye| = abs(vin.fog). D[pb + 1u] = fog color; D[pb + 2u] = (mode, end, inv_range, density).
+    s.push_str(
+        "    let fm = u32(D[pb + 2u].x);\n\
+         if (fm != 0u) {\n\
+             let fz = abs(vin.fog);\n\
+             var ff = 1.0;\n\
+             if (fm == 1u) {\n\
+                 ff = (D[pb + 2u].y - fz) * D[pb + 2u].z;\n\
+             } else if (fm == 2u) {\n\
+                 ff = exp(-D[pb + 2u].w * fz);\n\
+             } else {\n\
+                 let fd = D[pb + 2u].w * fz;\n\
+                 ff = exp(-(fd * fd));\n\
+             }\n\
+             c = vec4f(mix(D[pb + 1u].rgb, c.rgb, saturate(ff)), c.a);\n\
+         }\n",
+    );
     crate::d3d9::wgsl::frag_epilogue(
         &mut s,
         crate::d3d9::glsl::FragCommon {

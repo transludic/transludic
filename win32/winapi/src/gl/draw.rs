@@ -1233,6 +1233,22 @@ impl Front {
         }
         let mut pb = vec![[0u32; 4]; fs_size.max(wgsl::PS_HEADER) as usize];
         pb[0] = bits4([(self.st.alpha_ref.clamp(0.0, 1.0) * 255.0), 0.0, 0.0, 0.0]);
+        if self.st.fog {
+            let mode = match self.st.fog_mode {
+                0x2601 => 1.0f32, // GL_LINEAR
+                0x0800 => 2.0,    // GL_EXP
+                0x0801 => 3.0,    // GL_EXP2
+                _ => 0.0,
+            };
+            // Mesa: main/fog.c update_fog_scale, 1 when start == end.
+            let inv_range = if self.st.fog_end == self.st.fog_start {
+                1.0
+            } else {
+                1.0 / (self.st.fog_end - self.st.fog_start)
+            };
+            pb[1] = bits4(self.st.fog_color);
+            pb[2] = bits4([mode, self.st.fog_end, inv_range, self.st.fog_density]);
+        }
         match &fs_key {
             ModKey::FfpFs(_) => {
                 for u in 0..UNITS {

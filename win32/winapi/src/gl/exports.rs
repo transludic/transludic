@@ -166,6 +166,12 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x0C11 => vec![b(st.scissor_test)],
         0x0B90 => vec![b(st.stencil_test)],
         0x0BC0 => vec![b(st.alpha_test)],
+        0x0B60 => vec![b(st.fog)],
+        0x0B62 => vec![st.fog_density],
+        0x0B63 => vec![st.fog_start],
+        0x0B64 => vec![st.fog_end],
+        0x0B65 => vec![st.fog_mode as f32],
+        0x0B66 => st.fog_color.to_vec(),
         _ => return None,
     })
 }
@@ -216,6 +222,7 @@ fn is_cap(f: &mut Front, cap: u32) -> bool {
         0x0B71 => st.depth_test,
         0x0B44 => st.cull,
         0x0BC0 => st.alpha_test,
+        0x0B60 => st.fog,
         0x0C11 => st.scissor_test,
         0x0B90 => st.stencil_test,
         0x8910 => st.stencil_two_side,
@@ -242,6 +249,7 @@ fn set_cap(f: &mut Front, cap: u32, on: bool) {
         0x0B71 => st.depth_test = on,
         0x0B44 => st.cull = on,
         0x0BC0 => st.alpha_test = on,
+        0x0B60 => st.fog = on,
         0x0C11 => st.scissor_test = on,
         0x0B90 => st.stencil_test = on,
         0x8910 => st.stencil_two_side = on,
@@ -345,6 +353,39 @@ pub fn glAlphaFunc(_ctx: &mut Context, func: u32, r: f32) {
         f.st.alpha_func = func;
         f.st.alpha_ref = r;
     })
+}
+/// OpenGL 1.1 spec 3.9 / Mesa: main/fog.c _mesa_Fogfv.
+pub fn fog_values(pname: u32, v: &[f32]) {
+    const GL_FOG_INDEX: u32 = 0x0B61;
+    const GL_FOG_DENSITY: u32 = 0x0B62;
+    const GL_FOG_START: u32 = 0x0B63;
+    const GL_FOG_END: u32 = 0x0B64;
+    const GL_FOG_MODE: u32 = 0x0B65;
+    const GL_FOG_COLOR: u32 = 0x0B66;
+    const GL_FOG_COORD_SRC: u32 = 0x8450;
+    const GL_FRAGMENT_DEPTH: u32 = 0x8452;
+    let Some(&x) = v.first() else { return };
+    w(|f| match pname {
+        GL_FOG_MODE => match x as u32 {
+            m @ (0x2601 | 0x0800 | 0x0801) => f.st.fog_mode = m,
+            _ => f.set_error(0x0500), // GL_INVALID_ENUM
+        },
+        GL_FOG_DENSITY if x >= 0.0 => f.st.fog_density = x,
+        GL_FOG_DENSITY => f.set_error(0x0501), // GL_INVALID_VALUE
+        GL_FOG_START => f.st.fog_start = x,
+        GL_FOG_END => f.st.fog_end = x,
+        GL_FOG_COLOR => {
+            if let [r, g, b, a, ..] = *v {
+                f.st.fog_color = [r, g, b, a].map(|c| c.clamp(0.0, 1.0));
+            }
+        }
+        GL_FOG_COORD_SRC if x as u32 == GL_FRAGMENT_DEPTH => {}
+        GL_FOG_INDEX | GL_FOG_COORD_SRC => crate::faked::faked!(
+            "gl",
+            "glFog GL_FOG_INDEX / GL_FOG_COORDINATE source ignored: fog from fragment depth"
+        ),
+        _ => f.set_error(0x0500), // GL_INVALID_ENUM
+    });
 }
 pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
     w(|f| f.st.offset = [factor, units])
@@ -1943,3 +1984,7 @@ mod tests_retro;
 #[cfg(test)]
 #[path = "tests_matrix_stack.rs"]
 mod tests_matrix_stack;
+
+#[cfg(test)]
+#[path = "tests_fog.rs"]
+mod tests_fog;

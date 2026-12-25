@@ -1469,10 +1469,7 @@ fn fog_cmd(pname: u32, v: Vec<f32>) {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "gl",
-            "fog (glFog*): ignored on the compatibility front, nothing is fogged (GL 1.1 spec 3.9)"
-        );
+        crate::gl::exports::fog_values(pname, &v);
         return;
     }
     front::fog(pname, &v);
