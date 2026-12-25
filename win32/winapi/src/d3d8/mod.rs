@@ -743,7 +743,7 @@ fn copy_rects(
     }
     // The destination is in guest memory: the source's bytes (read back from GL if it is a
     // render target) copied row by row, in the format's blocks. CopyRects reads/writes
-    // regardless of whether the surfaces are CPU-lockable or already locked; when src == dst,
+    // regardless of whether the surfaces are CPU-lockable; when src == dst,
     // lock once and copy bottom-up if shifting downward so overlapping rows stay intact.
     // Wine: dlls/d3d8/device.c d3d8_device_CopyRects
     let (sp, sbits, dp, dbits) = if src == dst {

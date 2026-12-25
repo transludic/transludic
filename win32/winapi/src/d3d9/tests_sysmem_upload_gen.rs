@@ -163,6 +163,41 @@ fn sysmem_texture_skips_redundant_uploads_and_keeps_dirty() {
                 assert_eq!(glbackend::test_tex_uploads(src), 2);
             }
             assert!(!lock().objects.get(&surf).unwrap().dirty);
+
+            // GetRenderTargetData writing into a SYSTEMMEM surface must also bump data_gen so
+            // subsequent sampling uploads the updated pixels.
+            assert_eq!(
+                IDirect3DDevice9::CreateRenderTarget(
+                    ctx,
+                    dev,
+                    4,
+                    4,
+                    D3DFMT_A8R8G8B8,
+                    0,
+                    0,
+                    0,
+                    OUT,
+                    0
+                ),
+                S_OK
+            );
+            let rt = ctx.memory.read::<u32>(OUT);
+            let gen_before = lock().objects.get(&surf).unwrap().data_gen;
+            assert_eq!(
+                IDirect3DDevice9::GetRenderTargetData(ctx, dev, rt, surf),
+                S_OK
+            );
+            let gen_after = lock().objects.get(&surf).unwrap().data_gen;
+            assert_ne!(
+                gen_after, gen_before,
+                "GetRenderTargetData must bump dest surface data_gen"
+            );
+            assert_eq!(IDirect3DDevice9::BeginScene(ctx, dev), S_OK);
+            draw_tri(ctx, dev);
+            assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
+            if uploads > 0 {
+                assert_eq!(glbackend::test_tex_uploads(src), 3);
+            }
         },
     );
 }

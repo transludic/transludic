@@ -2204,7 +2204,9 @@ fn pack_level_from_rgba(format: u32, width: u32, height: u32, px: &[u8]) -> Opti
                 let d0 = y.checked_mul(pitch)?;
                 let srow = px.get(s0..s0.checked_add(src_row_bytes)?)?;
                 let drow = out.get_mut(d0..d0.checked_add(dst_row_bytes)?)?;
-                drow.copy_from_slice(srow);
+                for (d, &s) in drow.iter_mut().zip(srow) {
+                    *d = s;
+                }
             }
         }
         fmt::L8 | fmt::A8 => {
@@ -3249,8 +3251,12 @@ fn add_dirty_rect(ctx: &Context, this: u32, face: u32, dirty_rect: u32) -> u32 {
                 let t = (r[1].max(0) as u32)
                     .wrapping_shr(shift)
                     .min(co.height.saturating_sub(1));
-                let rr = ceil_shift(r[2]).clamp(l.saturating_add(1).min(co.width), co.width);
-                let b = ceil_shift(r[3]).clamp(t.saturating_add(1).min(co.height), co.height);
+                let rr = ceil_shift(r[2])
+                    .max(l.saturating_add(1).min(co.width))
+                    .min(co.width);
+                let b = ceil_shift(r[3])
+                    .max(t.saturating_add(1).min(co.height))
+                    .min(co.height);
                 let u = lock_extent(
                     co.format,
                     co.width,
@@ -6179,6 +6185,9 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         backend::read_back(ctx, &mut st, pRenderTarget, pDestSurface);
+        if let Some(o) = st.objects.get_mut(&pDestSurface) {
+            bump_data_gen(o);
+        }
         S_OK
     }
 
@@ -6565,6 +6574,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DSurface9** ppZStencilSurface)
+    // Wine: dlls/d3d9/device.c d3d9_device_GetDepthStencilSurface
     #[win32_derive::dllexport]
     pub fn GetDepthStencilSurface(ctx: &mut Context, this: u32, ppZStencilSurface: u32) -> u32 {
         note("IDirect3DDevice9::GetDepthStencilSurface");
@@ -6761,6 +6771,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DVIEWPORT9* pViewport)
+    // Wine: dlls/d3d9/device.c d3d9_device_GetViewport
     #[win32_derive::dllexport]
     pub fn GetViewport(ctx: &mut Context, this: u32, pViewport: u32) -> u32 {
         note("IDirect3DDevice9::GetViewport");
@@ -7434,6 +7445,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (RECT* pRect)
+    // Wine: dlls/d3d9/device.c d3d9_device_GetScissorRect
     #[win32_derive::dllexport]
     pub fn GetScissorRect(ctx: &mut Context, this: u32, pRect: u32) -> u32 {
         note("IDirect3DDevice9::GetScissorRect");
