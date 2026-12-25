@@ -1510,9 +1510,10 @@ impl CodeGen<'_> {
                         let whole = part.split.get(&owner).copied().unwrap_or(owner);
                         let reads = (self.ir_call_flags.as_ref())
                             .is_some_and(|(entry, _)| entry.contains(&whole));
+                        let split = part.split.contains_key(&owner);
                         let flags = if owner != whole {
                             IR_FLAGS_KEEP
-                        } else if reads {
+                        } else if reads || split {
                             IR_FLAGS_CLEAR_DF
                         } else {
                             IR_FLAGS_CLEAR
