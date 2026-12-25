@@ -85,8 +85,8 @@ class Audit(unittest.TestCase):
         rc, out, err = self.audit()
         self.assertEqual((rc, err), (1, ""))
         self.assertIn("6 sites, 6 kinds; cpu reported: FPU, TSC, MMX (cpuid)", out)
-        sites = [line for line in rust if line.startswith("     ")]
-        self.assertEqual(sites, [line for line in out.splitlines() if " at " in line and line.startswith("     ")])
+        sites = [x for x in rust if x.startswith("     ")]
+        self.assertEqual(sites, [x for x in out.splitlines() if " at " in x and x.startswith("     ")])
         self.assertIn("2 functions lowered to IR, 1 with a trap", out)
         self.assertIn("2 functions left as Rust text", out)
         self.assertIn("401046 mmx/sse 401051 Addps", out)

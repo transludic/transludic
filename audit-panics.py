@@ -149,8 +149,8 @@ def read_ir(ir):
     for name in ("lowered.txt", "unlowered.txt"):
         if not (ir / name).is_file():
             fail(f"{ir / name} is missing: not a finished IR translation")
-        lists.append([line for line in (ir / name).read_text().splitlines()
-                      if line.strip() and not line.startswith("#")])
+        text = (ir / name).read_text()
+        lists.append([x for x in text.splitlines() if x.strip() and not x.startswith("#")])
     traps = collections.defaultdict(list)
     rewritten = set()
     cpuids = collections.Counter()
