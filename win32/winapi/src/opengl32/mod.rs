@@ -51,6 +51,8 @@ mod tests_initial_viewport;
 #[cfg(test)]
 mod tests_no_context;
 #[cfg(test)]
+mod tests_opengl_review;
+#[cfg(test)]
 mod tests_wgl_busy;
 #[cfg(test)]
 mod tests_wgl_get_proc;

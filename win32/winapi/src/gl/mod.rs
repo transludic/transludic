@@ -1683,6 +1683,16 @@ impl Front {
         (self.w, self.h)
     }
 
+    #[cfg(test)]
+    pub(crate) fn bind_group_count(&self) -> usize {
+        self.core.bind_groups.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cur_viewport(&self) -> Option<[u32; 6]> {
+        self.core.cur.viewport
+    }
+
     /// A second live context at another size: what's drawn into follows the new size; the
     /// objects and state carry on (they're the live context's too).
     fn resize_targets(&mut self, w: u32, h: u32) {
