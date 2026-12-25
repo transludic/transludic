@@ -4937,6 +4937,9 @@ pub fn module_tc_linked(
     let emit =
         |native, regions: &[&Region], links| emit_linked(r, resolve, plan, native, regions, links);
     let ll = emit(false, &regions, links);
+    if plan.wasm {
+        return (ll, None);
+    }
     if let (Some(row), Some(by_pc)) = (plan.registers, by_pc) {
         return (ll, Some(module_tc_body(r, by_pc, resolve, plan, row)));
     }

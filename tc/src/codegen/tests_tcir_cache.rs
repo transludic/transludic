@@ -1244,3 +1244,40 @@ fn late_strength_reduction_is_scoped_and_keyed() {
         assert!(other.for_module(dense.as_bytes()).is_none());
     }
 }
+
+#[test]
+fn modules_for_target_emits_only_needed_variants() {
+    use super::Target;
+    use super::tcir::modules_for;
+    let rs = [region(0x1000, &[0x31, 0xc0, 0xc3])];
+    let resolve = |_: u32| None;
+    let make_plan = || {
+        let mut p = crate::llvm::Indirect::default();
+        p.registers = Some(&crate::calls::X86_64);
+        p
+    };
+    let names = |t: Option<Target>| -> Vec<String> {
+        let mut v: Vec<String> = modules_for(&rs, &resolve, make_plan(), t)
+            .map(|(n, _)| n)
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        names(Some(Target::Wasm)),
+        vec!["t_1000.ll", "t_1000.ll-wasm32"]
+    );
+    assert_eq!(
+        names(Some(Target::Native)),
+        vec!["t_1000.ll", "t_1000.ll-aarch64", "t_1000.ll-x86_64"]
+    );
+    assert_eq!(
+        names(None),
+        vec![
+            "t_1000.ll",
+            "t_1000.ll-aarch64",
+            "t_1000.ll-wasm32",
+            "t_1000.ll-x86_64"
+        ]
+    );
+}

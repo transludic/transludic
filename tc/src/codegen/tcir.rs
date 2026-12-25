@@ -1533,7 +1533,7 @@ impl CodeGen<'_> {
                 }
             }
         }
-        if plan.registers.is_some() {
+        if plan.registers.is_some() && target != Some(super::Target::Wasm) {
             plan.bodies.poll_entries = Some(llvm::compute_cycle_cuts(
                 &ir.regions,
                 (!hints.is_empty()).then_some(&hints),
@@ -1575,7 +1575,7 @@ impl CodeGen<'_> {
         let mut has_mid: HashSet<u32> = HashSet::new();
         let mut first_x64: Option<(u32, String, String)> = None;
         let mut first_arm64: Option<(u32, String, String)> = None;
-        for (name, ll) in modules(&ir.regions, &resolve, plan) {
+        for (name, ll) in modules_for(&ir.regions, &resolve, plan, target) {
             llvm::handed(&ll).into_iter().for_each(need);
             if let Some(stem) = name.strip_suffix(".ll-x86_64")
                 && let Some(hex) = stem.strip_prefix("t_")
@@ -1720,7 +1720,8 @@ impl CodeGen<'_> {
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
         }
-        let non_native = if dos {
+        let has_native_ir = self.ir_funcs_native.is_some();
+        let non_native = if !has_native_ir {
             ""
         } else {
             "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
@@ -1752,7 +1753,7 @@ impl CodeGen<'_> {
         }
         for o in called.into_inner() {
             let name = Self::func_name(o);
-            let cfg = if !dos && self.ir_lowered.contains(&o) {
+            let cfg = if has_native_ir && self.ir_lowered.contains(&o) {
                 "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
             } else {
                 ""
@@ -1858,21 +1859,40 @@ impl CodeGen<'_> {
 /// `<crate>/ir/t_<entry>.ll` for each lowered function: a module of its own, so its text (the
 /// cache key's input) depends only on that function and the callees it names.
 /// Lazy: a big game's modules are GBs of text.
+#[cfg(test)]
 pub(crate) fn modules<'a>(
     regions: &'a [ir::Region],
     resolve: &'a dyn Fn(u32) -> Option<String>,
     plan: llvm::Indirect<'a>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
+    modules_for(regions, resolve, plan, None)
+}
+
+/// Like `modules`, emitting only the per-architecture variants needed for `target`:
+/// - `Some(Target::Native)`: `.ll`, `.ll-x86_64`, and `.ll-aarch64` (no `.ll-wasm32`).
+/// - `Some(Target::Wasm)`: `.ll` and `.ll-wasm32` (no `.ll-x86_64` or `.ll-aarch64`).
+/// - `None` (portable): all variants.
+pub(crate) fn modules_for<'a>(
+    regions: &'a [ir::Region],
+    resolve: &'a dyn Fn(u32) -> Option<String>,
+    mut plan: llvm::Indirect<'a>,
+    target: Option<super::Target>,
+) -> impl Iterator<Item = (String, String)> + 'a {
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let emit_native = target != Some(super::Target::Wasm);
+    let emit_wasm = target != Some(super::Target::Native);
+    if !emit_native {
+        plan.wasm = true;
+    }
     regions.iter().flat_map(move |r| {
         let _at = At("writing", r.pc);
         let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, &plan);
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
-        let arm64 = plan.registers.map(|_| {
+        let arm64 = (emit_native && plan.registers.is_some() && !r.dos).then(|| {
             let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::ARM64);
             (format!("t_{:x}.ll-aarch64", r.pc), body)
         });
-        let wasm = plan.registers.map(|_| {
+        let wasm = (emit_wasm && plan.registers.is_some() && !r.dos).then(|| {
             let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::WASM32);
             (format!("t_{:x}.ll-wasm32", r.pc), body)
         });
