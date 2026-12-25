@@ -49,31 +49,31 @@ pub mod IDirectDraw7 {
     );
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_QueryInterface
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> DD {
         crate::ddraw::ddraw::ddraw_query_interface(ctx, this, riid, ppvObject)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_AddRef
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         crate::ddraw::ddraw::ddraw_addref(this)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_Release
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         crate::ddraw::ddraw::release_notify(ctx, this)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_Compact
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Compact(_ctx: &mut Context, this: u32) -> DD {
         crate::ddraw::methods::compact(this)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_CreateClipper
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateClipper(
         ctx: &mut Context,
         this: u32,
@@ -88,7 +88,7 @@ pub mod IDirectDraw7 {
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_CreatePalette
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreatePalette(
         ctx: &mut Context,
         this: u32,
@@ -109,7 +109,7 @@ pub mod IDirectDraw7 {
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_CreateSurface
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateSurface(
         ctx: &mut Context,
         this: u32,
@@ -121,7 +121,7 @@ pub mod IDirectDraw7 {
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_DuplicateSurface
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn DuplicateSurface(
         ctx: &mut Context,
         this: u32,
@@ -132,7 +132,7 @@ pub mod IDirectDraw7 {
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_EnumDisplayModes
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn EnumDisplayModes(
         ctx: &mut Context,
         this: u32,
@@ -152,7 +152,7 @@ pub mod IDirectDraw7 {
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_EnumSurfaces
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn EnumSurfaces(
         ctx: &mut Context,
         this: u32,
@@ -172,73 +172,73 @@ pub mod IDirectDraw7 {
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_FlipToGDISurface
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn FlipToGDISurface(_ctx: &mut Context, this: u32) -> DD {
         crate::ddraw::methods::flip_to_gdi_surface(this)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_GetCaps
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetCaps(ctx: &mut Context, this: u32, lpDDDriverCaps: u32, lpDDHELCaps: u32) -> DD {
         crate::ddraw::methods::get_caps(ctx, this, lpDDDriverCaps, lpDDHELCaps)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_GetDisplayMode
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDisplayMode(ctx: &mut Context, this: u32, lpDDSurfaceDesc: u32) -> DD {
         crate::ddraw::methods::get_display_mode(ctx, this, lpDDSurfaceDesc)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_GetFourCCCodes
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetFourCCCodes(ctx: &mut Context, this: u32, lpNumCodes: u32, lpCodes: u32) -> DD {
         crate::ddraw::methods::get_fourcc_codes(ctx, this, lpNumCodes, lpCodes)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_GetGDISurface
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetGDISurface(ctx: &mut Context, this: u32, lplpGDIDDSurface: u32) -> DD {
         crate::ddraw::methods::get_gdi_surface(ctx, this, lplpGDIDDSurface)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_GetMonitorFrequency
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetMonitorFrequency(ctx: &mut Context, this: u32, lpdwFrequency: u32) -> DD {
         crate::ddraw::methods::get_monitor_frequency(ctx, this, lpdwFrequency)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_GetScanLine
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetScanLine(ctx: &mut Context, this: u32, lpdwScanLine: u32) -> DD {
         crate::ddraw::methods::get_scan_line(ctx, this, lpdwScanLine)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_GetVerticalBlankStatus
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetVerticalBlankStatus(ctx: &mut Context, this: u32, lpbIsInVB: u32) -> DD {
         crate::ddraw::methods::get_vertical_blank_status(ctx, this, lpbIsInVB)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_Initialize
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Initialize(_ctx: &mut Context, this: u32, _lpGUID: u32) -> DD {
         crate::ddraw::methods::initialize(this)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_RestoreDisplayMode
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn RestoreDisplayMode(ctx: &mut Context, this: u32) -> DD {
         crate::ddraw::methods::restore_display_mode(ctx, this)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_SetCooperativeLevel
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetCooperativeLevel(ctx: &mut Context, this: u32, hWnd: u32, dwFlags: u32) -> DD {
         crate::ddraw::methods::set_cooperative_level(ctx, this, hWnd, dwFlags)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetDisplayMode(
         ctx: &mut Context,
         this: u32,
@@ -260,13 +260,13 @@ pub mod IDirectDraw7 {
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_WaitForVerticalBlank
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn WaitForVerticalBlank(ctx: &mut Context, this: u32, dwFlags: u32, _hEvent: u32) -> DD {
         crate::ddraw::methods::wait_for_vertical_blank(ctx, this, dwFlags)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_GetAvailableVidMem
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAvailableVidMem(
         ctx: &mut Context,
         this: u32,
@@ -278,31 +278,31 @@ pub mod IDirectDraw7 {
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_GetSurfaceFromDC
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetSurfaceFromDC(ctx: &mut Context, this: u32, hdc: u32, lpDDS: u32) -> DD {
         crate::ddraw::methods::get_surface_from_dc(ctx, this, hdc, lpDDS)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_RestoreAllSurfaces
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn RestoreAllSurfaces(_ctx: &mut Context, this: u32) -> DD {
         crate::ddraw::methods::restore_all_surfaces(this)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_TestCooperativeLevel
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn TestCooperativeLevel(_ctx: &mut Context, this: u32) -> DD {
         crate::ddraw::methods::test_cooperative_level(this)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_GetDeviceIdentifier
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDeviceIdentifier(ctx: &mut Context, this: u32, lpdddi: u32, dwFlags: u32) -> DD {
         crate::ddraw::methods::get_device_identifier(ctx, this, lpdddi, dwFlags)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_StartModeTest
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn StartModeTest(
         _ctx: &mut Context,
         this: u32,
@@ -314,7 +314,7 @@ pub mod IDirectDraw7 {
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_EvaluateMode
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn EvaluateMode(
         _ctx: &mut Context,
         this: u32,
@@ -327,11 +327,6 @@ pub mod IDirectDraw7 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            "ddraw",
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, "ddraw", std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 }

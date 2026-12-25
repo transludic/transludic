@@ -165,12 +165,14 @@ fn check_rect(st: &State, dev: u32, x: u32, y: u32, w: u32, h: u32) -> Result<()
     if d.version <= 1 {
         return Ok(());
     }
-    let Some(s) = crate::ddraw::ddraw::surface_of(d.target).map(|(s, _)| s) else {
+    let Some((addr, _)) = crate::ddraw::ddraw::surface_of(d.target) else {
         return Err(DDERR_INVALIDCAPS);
     };
-    let (tw, th) = {
-        let s = s.borrow();
-        (s.width, s.height)
+    let Some((tw, th)) = ({
+        let dd = crate::ddraw::lock();
+        dd.surface(addr).map(|s| (s.width, s.height))
+    }) else {
+        return Err(DDERR_INVALIDCAPS);
     };
     if !bound(x, w, tw) || !bound(y, h, th) {
         return Err(DDERR_INVALIDPARAMS);

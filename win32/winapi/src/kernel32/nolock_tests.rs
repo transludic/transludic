@@ -249,13 +249,14 @@ fn tls_get_set_free_concurrent_without_teb_aliasing() {
     );
 }
 
-/// `QueryPerformanceCounter` and `GetTickCount` are `dllexport(nolock)`, but when a DirectDraw
-/// primary has a due held present (`ddraw::flush_held_presents`), they must escalate cleanly to
-/// `WINAPI_GIL` before touching `ddraw::state()` — without tripping `THESEUS_STRICT_LOCKS=1`.
+/// `QueryPerformanceCounter` and `GetTickCount` are `dllexport(nolock)`. Now that `ddraw::State`
+/// is behind its own `LockedState` (rank `DDRAW = 30`), `ddraw::flush_held_presents` does not
+/// need `WINAPI_GIL` when no primary present needs `user32` — it completes without blocking on
+/// `WINAPI_GIL` and without tripping `THESEUS_STRICT_LOCKS=1`.
 #[test]
-fn clock_builtins_flush_ddraw_held_present_under_gil() {
+fn clock_builtins_flush_ddraw_held_present_without_gil() {
     in_own_process(
-        "kernel32::nolock_tests::clock_builtins_flush_ddraw_held_present_under_gil",
+        "kernel32::nolock_tests::clock_builtins_flush_ddraw_held_present_without_gil",
         || {
             // SAFETY: in its own process, before any thread reads the environment.
             unsafe {
@@ -267,7 +268,7 @@ fn clock_builtins_flush_ddraw_held_present_under_gil() {
             crate::kernel32::init_state(0, 0..0);
 
             // Run both QueryPerformanceCounter and GetTickCount with a held present due while
-            // another thread briefly holds WINAPI_GIL.
+            // another thread holds WINAPI_GIL.
             crate::gil::as_guest(|| {
                 for &(name, func, args) in &[
                     (
@@ -277,8 +278,6 @@ fn clock_builtins_flush_ddraw_held_present_under_gil() {
                     ),
                     ("GetTickCount", super::GetTickCount_stdcall, &[][..]),
                 ] {
-                    // Let the worker finish thread_body's initial GIL acquire and enter guest
-                    // mode before the main thread grabs WINAPI_GIL.
                     let (ready_tx, ready_rx) = mpsc::channel();
                     let (go_tx, go_rx) = mpsc::channel();
                     let (done_tx, done_rx) = mpsc::channel();
@@ -300,23 +299,19 @@ fn clock_builtins_flush_ddraw_held_present_under_gil() {
                     });
 
                     ready_rx.recv().unwrap();
-                    let lock = crate::gil::enter("HoldingTest");
+                    let _lock = crate::gil::enter("HoldingTest");
                     crate::ddraw::set_held_for_test();
                     assert!(crate::ddraw::is_held_for_test());
                     go_tx.send(()).unwrap();
 
-                    // While we hold WINAPI_GIL, the slow-path ddraw flush must wait for the lock
-                    // rather than racing into ddraw::state() without owns_turn().
-                    assert!(
-                        done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
-                        "{name}: touched ddraw flush without waiting for WINAPI_GIL"
-                    );
-                    // Release WINAPI_GIL so the guest thread acquires it, flushes HELD cleanly
-                    // under THESEUS_STRICT_LOCKS=1, and returns.
-                    drop(lock);
+                    // Because ddraw::State is behind its own Mutex (no longer WINAPI_GIL), the
+                    // clock builtin flushes HELD without blocking on WINAPI_GIL.
                     let eax = done_rx
-                        .recv_timeout(Duration::from_secs(10))
-                        .expect("clock builtin did not finish after GIL release");
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap_or_else(|_| {
+                            panic!("{name}: blocked on WINAPI_GIL during ddraw flush")
+                        });
+                    drop(_lock);
                     h.join().unwrap();
                     if name == "QueryPerformanceCounter" {
                         assert_eq!(eax, 1);

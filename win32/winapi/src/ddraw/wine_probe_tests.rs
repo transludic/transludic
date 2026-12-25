@@ -1207,14 +1207,22 @@ fn short_palette_on_8_bit_surface() {
             assert_eq!(hr, DD::OK);
             let pal = rd(ctx, OUT);
             assert_eq!(IDirectDrawSurface::SetPalette(ctx, s, pal), DD::OK);
-            let (surf, _) = crate::ddraw::ddraw::surface_of(s).unwrap();
-            let addr = surf.borrow_mut().lock(&mut ctx.memory);
-            let surf = surf.borrow();
+            let (surf_addr, _) = crate::ddraw::ddraw::surface_of(s).unwrap();
+            let (addr, stride) = {
+                let mut dd = crate::ddraw::lock();
+                let surf = dd.surface_mut(surf_addr).unwrap();
+                let addr = surf.lock(&mut ctx.memory);
+                (addr, surf.stride())
+            };
             // Row by row: a system-memory surface's pitch is a multiple of 8 bytes (issue 1578).
-            let stride = surf.stride();
             crate::guest::write_bytes(&mut ctx.memory, addr, &[1, 200]);
             crate::guest::write_bytes(&mut ctx.memory, addr + stride, &[3, 255]);
-            let rgba = surf.to_rgba(&ctx.memory, &surf.palette).unwrap();
+            let rgba = {
+                let dd = crate::ddraw::lock();
+                let surf = dd.surface(surf_addr).unwrap();
+                let pal_ref = surf.palette.and_then(|p| dd.palettes.get(&p));
+                surf.to_rgba(&ctx.memory, pal_ref).unwrap().into_owned()
+            };
             // Entry 1; 200 past the end (wined3d's zeroed table); entry 3; 255, white without
             // DDPCAPS_ALLOW256 whatever the palette's size (wined3d_palette_set_entries).
             assert_eq!(

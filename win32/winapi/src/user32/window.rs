@@ -244,6 +244,67 @@ pub fn host_window_size() -> Option<(u32, u32)> {
     })
 }
 
+/// The host window's HWND, if created.
+pub fn host_window_hwnd() -> Option<HWND> {
+    state().window.borrow().as_ref().map(|w| w.borrow().hwnd)
+}
+
+/// The host window's client rect, if created.
+pub fn host_window_rect() -> Option<RECT> {
+    state().window.borrow().as_ref().map(|w| w.borrow().rect())
+}
+
+/// Whether the host window currently has `ddraw_primary` set (for tests).
+#[cfg(test)]
+pub fn host_window_ddraw_primary() -> bool {
+    state()
+        .window
+        .borrow()
+        .as_ref()
+        .is_some_and(|w| w.borrow().ddraw_primary)
+}
+
+/// The host window's canvas origin for DirectDraw windowed presents.
+pub fn host_window_canvas_origin() -> Option<(i32, i32)> {
+    let (hwnd, mode_canvas) = {
+        let w = state().window.borrow();
+        let w = w.as_ref()?.borrow();
+        (w.hwnd.to_raw(), w.mode_canvas)
+    };
+    Some(canvas_origin_of(hwnd, mode_canvas))
+}
+
+/// Create a `host::Surface` on the host window's renderer, if a host window exists.
+pub fn host_window_create_surface(width: u32, height: u32) -> Option<host::Surface> {
+    let w = state().window.borrow();
+    let w = w.as_ref()?;
+    let mut w = w.borrow_mut();
+    Some(w.host.create_surface(width, height))
+}
+
+/// Upload pixels into `screen` (creating it on first use) and render it to the host window.
+pub fn host_window_present_surface(
+    width: u32,
+    height: u32,
+    screen: &mut Option<host::Surface>,
+    send: impl FnOnce(&mut host::Surface),
+) {
+    let w = state().window.borrow();
+    let Some(w) = w.as_ref() else { return };
+    let mut w = w.borrow_mut();
+    let surf = screen.get_or_insert_with(|| w.host.create_surface(width, height));
+    send(surf);
+    w.host.render(surf);
+}
+
+/// Render an existing `host::Surface` to the host window.
+pub fn host_window_render_surface(texture: &mut host::Surface) {
+    let w = state().window.borrow();
+    let Some(w) = w.as_ref() else { return };
+    let mut w = w.borrow_mut();
+    w.host.render(texture);
+}
+
 /// The screen when THESEUS_SCREEN doesn't set one: 1024x768, a desktop of the games' era and
 /// larger than their 640x480 main windows (648x507 with an overlapped frame), which
 /// WM_GETMINMAXINFO's max-track size (the screen plus the frame) must not cut. GetDeviceCaps

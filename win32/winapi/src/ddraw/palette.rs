@@ -1,14 +1,12 @@
 //! IDirectDrawPalette. Wine: dlls/ddraw/palette.c, with the entries kept as
 //! dlls/wined3d/palette.c keeps them.
 
-use std::{cell::RefCell, rc::Rc};
-
 use runtime::Context;
 use zerocopy::IntoBytes;
 
 use crate::{
     com::{self, com_methods},
-    ddraw::{DD, ddraw::release_by_holder, state, types::*},
+    ddraw::{DD, State, ddraw::release_by_holder, lock, types::*},
 };
 
 /// DDPCAPS_ flags (Wine include/ddraw.h).
@@ -124,7 +122,7 @@ pub fn create_palette(
     if outer != 0 {
         return DD::CLASS_E_NOAGGREGATION;
     }
-    let Some(coop) = state().get_ddraw(this).map(|dd| dd.cooperative_level) else {
+    let Some(coop) = lock().get_ddraw(this).map(|dd| dd.cooperative_level) else {
         return DD::ERR_INVALIDOBJECT;
     };
     if coop == 0 {
@@ -165,10 +163,7 @@ pub fn create_palette(
         crate::ddraw::ddraw::ddraw_addref(h);
     }
     palette.addr = addr;
-    state()
-        .palette
-        .borrow_mut()
-        .insert(addr, Rc::new(RefCell::new(palette)));
+    lock().palettes.insert(addr, palette);
     if !crate::guest::write_bytes(&mut ctx.memory, out, &addr.to_le_bytes()) {
         crate::guest::bad_pointer("IDirectDraw::CreatePalette", out);
     }
@@ -176,50 +171,59 @@ pub fn create_palette(
 }
 
 fn new_palette_iface(ctx: &mut Context) -> Option<u32> {
-    let vtable = unsafe { &mut *std::ptr::addr_of_mut!(IDirectDrawPalette::VTABLE) };
-    com::try_new_object(ctx, "ddraw", vtable, IDirectDrawPalette::EXPORTS).ok()
-}
-
-/// The live palette at `addr`.
-pub fn palette_of(addr: u32) -> Option<Rc<RefCell<Palette>>> {
-    state().palette.borrow().get(&addr).cloned()
+    com::try_new_object_ptr(
+        ctx,
+        "ddraw",
+        std::ptr::addr_of_mut!(IDirectDrawPalette::VTABLE),
+        IDirectDrawPalette::EXPORTS,
+    )
+    .ok()
 }
 
 /// A reference on the palette (SetPalette's, IDirectDrawPalette::AddRef's).
-pub fn palette_addref(palette: &Rc<RefCell<Palette>>) -> u32 {
-    let mut p = palette.borrow_mut();
-    p.refs = p.refs.saturating_add(1);
-    p.refs
+pub fn palette_addref(addr: u32) -> u32 {
+    match lock().palettes.get_mut(&addr) {
+        Some(p) => {
+            p.refs = p.refs.saturating_add(1);
+            p.refs
+        }
+        None => 0,
+    }
 }
 
-/// Drop a reference on the palette; at 0 it is freed and releases its DirectDraw interface.
-/// Wine: dlls/ddraw/palette.c ddraw_palette_Release.
-pub fn palette_unref(palette: &Rc<RefCell<Palette>>) -> u32 {
-    let (left, addr, holder) = {
-        let mut p = palette.borrow_mut();
+/// Drop a reference on the palette inside a held `State` lock; returns `(remaining, holder_to_release)`.
+pub(crate) fn palette_unref_in(st: &mut State, addr: u32) -> (u32, Option<u32>) {
+    let Some((left, flags, holder)) = st.palettes.get_mut(&addr).map(|p| {
         p.refs = p.refs.saturating_sub(1);
-        (p.refs, p.addr, p.holder)
+        (p.refs, p.flags, p.holder)
+    }) else {
+        return (0, None);
     };
     if left == 0 {
         // Wine: ddraw_palette_Release: a freed DDPCAPS_PRIMARYSURFACE palette is taken off the
         // primary (ddraw->primary->palette = NULL), so its GetPalette is DDERR_NOPALETTEATTACHED.
-        if palette.borrow().flags & DDPCAPS_PRIMARYSURFACE != 0 {
-            // (try_borrow: a surface being torn down holds its own borrow and drops the palette
-            // itself.)
-            if let Ok(surfaces) = crate::ddraw::state().surf.try_borrow() {
-                for s in surfaces.values() {
-                    if let Ok(mut s) = s.try_borrow_mut() {
-                        if s.palette.as_ref().is_some_and(|p| Rc::ptr_eq(p, palette)) {
-                            s.palette = None;
-                        }
-                    }
+        if flags & DDPCAPS_PRIMARYSURFACE != 0 {
+            for s in st.surfaces.values_mut() {
+                if s.palette == Some(addr) {
+                    s.palette = None;
                 }
             }
         }
-        state().palette.borrow_mut().remove(&addr);
-        if let Some(h) = holder {
-            release_by_holder(h);
-        }
+        st.palettes.remove(&addr);
+        return (0, holder);
+    }
+    (left, None)
+}
+
+/// Drop a reference on the palette; at 0 it is freed and releases its DirectDraw interface.
+/// Wine: dlls/ddraw/palette.c ddraw_palette_Release.
+pub fn palette_unref(addr: u32) -> u32 {
+    let (left, holder) = {
+        let mut st = lock();
+        palette_unref_in(&mut st, addr)
+    };
+    if let Some(h) = holder {
+        release_by_holder(h);
     }
     left
 }
@@ -243,18 +247,20 @@ pub mod IDirectDrawPalette {
     /// Wine: dlls/ddraw/palette.c ddraw_palette_QueryInterface: IUnknown and
     /// IDirectDrawPalette are the palette itself, with a reference added; else E_NOINTERFACE
     /// with *obj cleared.
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> DD {
         let name = crate::guest::bytes(&ctx.memory, riid, 16)
             .filter(|_| riid != 0)
             .and_then(|b| <[u8; 16]>::try_from(b).ok())
             .and_then(|g| crate::faked::guid_name(&g));
-        let (hr, obj) = match (name, palette_of(this)) {
-            (Some("IID_IUnknown" | "IID_IDirectDrawPalette"), Some(p)) => {
-                palette_addref(&p);
-                (DD::OK, this)
+        let (hr, obj) = match name {
+            Some("IID_IUnknown" | "IID_IDirectDrawPalette") => {
+                if palette_addref(this) != 0 {
+                    (DD::OK, this)
+                } else {
+                    (DD::ERR_INVALIDOBJECT, 0)
+                }
             }
-            (Some("IID_IUnknown" | "IID_IDirectDrawPalette"), None) => (DD::ERR_INVALIDOBJECT, 0),
             _ => {
                 crate::faked::qi_refused(&ctx.memory, "ddraw", "IDirectDrawPalette", riid);
                 (DD::E_NOINTERFACE, 0)
@@ -267,27 +273,26 @@ pub mod IDirectDrawPalette {
     }
 
     /// Wine: dlls/ddraw/palette.c ddraw_palette_AddRef.
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
-        palette_of(this).map_or(0, |p| palette_addref(&p))
+        palette_addref(this)
     }
 
     /// Wine: dlls/ddraw/palette.c ddraw_palette_Release. (Surfaces it is set on hold their own
     /// references: it outlives the program's last one while it is set.)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
-        let left = palette_of(this).map_or(0, |p| palette_unref(&p));
+        let left = palette_unref(this);
         crate::ddraw::ddraw::send_pending_display_change(ctx);
         left
     }
 
     /// Wine: dlls/ddraw/palette.c ddraw_palette_GetCaps: the flags it was created with.
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetCaps(ctx: &mut Context, this: u32, lpdwCaps: u32) -> DD {
-        let Some(p) = palette_of(this) else {
+        let Some(flags) = lock().palettes.get(&this).map(|p| p.flags) else {
             return DD::ERR_INVALIDOBJECT;
         };
-        let flags = p.borrow().flags;
         if !crate::guest::write_bytes(&mut ctx.memory, lpdwCaps, &flags.to_le_bytes()) {
             crate::guest::bad_pointer("IDirectDrawPalette::GetCaps", lpdwCaps);
             return DD::ERR_INVALIDPARAMS;
@@ -299,7 +304,7 @@ pub mod IDirectDrawPalette {
     /// NULL entries are DDERR_INVALIDPARAMS; any flags, or a range past the palette's entries,
     /// is wined3d's WINED3DERR_INVALIDCALL, which ddraw passes on as it is; 8-bit-entry palettes
     /// give one byte each, the red.
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetEntries(
         ctx: &mut Context,
         this: u32,
@@ -311,31 +316,33 @@ pub mod IDirectDrawPalette {
         if lpEntries == 0 {
             return DD::ERR_INVALIDPARAMS;
         }
-        let Some(p) = palette_of(this) else {
-            return DD::ERR_INVALIDOBJECT;
-        };
-        let p = p.borrow();
-        let (start, count) = (dwBase as usize, dwNumEntries as usize);
-        if dwFlags != 0
-            || start
-                .checked_add(count)
-                .is_none_or(|end| end > p.entries.len())
-        {
-            return DD::D3DERR_INVALIDCALL;
-        }
-        let bytes: Vec<u8> = if p.flags & DDPCAPS_8BITENTRIES != 0 {
-            p.entries
-                .iter()
-                .skip(start)
-                .take(count)
-                .map(|e| e.peRed)
-                .collect()
-        } else {
-            p.entries
-                .get(start..start.saturating_add(count))
-                .unwrap_or_default()
-                .as_bytes()
-                .to_vec()
+        let bytes: Vec<u8> = {
+            let st = lock();
+            let Some(p) = st.palettes.get(&this) else {
+                return DD::ERR_INVALIDOBJECT;
+            };
+            let (start, count) = (dwBase as usize, dwNumEntries as usize);
+            if dwFlags != 0
+                || start
+                    .checked_add(count)
+                    .is_none_or(|end| end > p.entries.len())
+            {
+                return DD::D3DERR_INVALIDCALL;
+            }
+            if p.flags & DDPCAPS_8BITENTRIES != 0 {
+                p.entries
+                    .iter()
+                    .skip(start)
+                    .take(count)
+                    .map(|e| e.peRed)
+                    .collect()
+            } else {
+                p.entries
+                    .get(start..start.saturating_add(count))
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .to_vec()
+            }
         };
         if !crate::guest::write_bytes(&mut ctx.memory, lpEntries, &bytes) {
             crate::guest::bad_pointer("IDirectDrawPalette::GetEntries", lpEntries);
@@ -346,7 +353,7 @@ pub mod IDirectDrawPalette {
 
     /// Wine: dlls/ddraw/palette.c ddraw_palette_Initialize: DDERR_ALREADYINITIALIZED (every
     /// palette is made initialized).
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Initialize(
         _ctx: &mut Context,
         _this: u32,
@@ -361,7 +368,7 @@ pub mod IDirectDrawPalette {
     /// NULL entries are DDERR_INVALIDPARAMS. wined3d checks neither the flags nor the range (it
     /// writes past its table); here only the entries that land in the palette are taken, DD_OK.
     /// A surface showing the palette is shown again with the new colors.
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetEntries(
         ctx: &mut Context,
         this: u32,
@@ -373,16 +380,19 @@ pub mod IDirectDrawPalette {
         if lpEntries == 0 {
             return DD::ERR_INVALIDPARAMS;
         }
-        let Some(palette) = palette_of(this) else {
-            log::warn!(
-                "IDirectDrawPalette::SetEntries({this:#x}): not a live palette: DDERR_INVALIDOBJECT"
-            );
-            return DD::ERR_INVALIDOBJECT;
+        let (start, count, len) = {
+            let st = lock();
+            let Some(p) = st.palettes.get(&this) else {
+                log::warn!(
+                    "IDirectDrawPalette::SetEntries({this:#x}): not a live palette: DDERR_INVALIDOBJECT"
+                );
+                return DD::ERR_INVALIDOBJECT;
+            };
+            let size = p.entries.len();
+            let start = (dwStartingEntry as usize).min(size);
+            let count = (dwCount as usize).min(size.saturating_sub(start));
+            (start, count, p.entry_bytes(count))
         };
-        let size = palette.borrow().entries.len();
-        let start = (dwStartingEntry as usize).min(size);
-        let count = (dwCount as usize).min(size.saturating_sub(start));
-        let len = palette.borrow().entry_bytes(count);
         let Some(src) = crate::guest::bytes(&ctx.memory, lpEntries, len)
             .filter(|_| lpEntries >= 0x1000)
             .map(|b| b.to_vec())
@@ -390,25 +400,21 @@ pub mod IDirectDrawPalette {
             crate::guest::bad_pointer("IDirectDrawPalette::SetEntries", lpEntries);
             return DD::ERR_INVALIDPARAMS;
         };
-        palette.borrow_mut().set(start, count, &src);
+        let surfaces: Vec<u32> = {
+            let mut st = lock();
+            let Some(p) = st.palettes.get_mut(&this) else {
+                return DD::ERR_INVALIDOBJECT;
+            };
+            p.set(start, count, &src);
+            st.surfaces
+                .values()
+                .filter(|s| s.palette == Some(this))
+                .map(|s| s.addr)
+                .collect()
+        };
         // The screen shows the new colors (palette fades change nothing else).
-        // Each surface once: the table has it under each of its interfaces (issue 0927).
-        let surfaces: Vec<_> = state()
-            .surf
-            .borrow()
-            .iter()
-            .filter(|(a, s)| **a == s.borrow().addr)
-            .map(|(_, s)| s.clone())
-            .collect();
-        for surface in surfaces {
-            let mut surface = surface.borrow_mut();
-            if surface
-                .palette
-                .as_ref()
-                .is_some_and(|p| Rc::ptr_eq(p, &palette))
-            {
-                surface.present(&mut ctx.memory);
-            }
+        for surf_addr in surfaces {
+            crate::ddraw::ddraw::present_surface(&mut ctx.memory, surf_addr);
         }
         DD::OK
     }
@@ -416,11 +422,6 @@ pub mod IDirectDrawPalette {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            "ddraw",
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, "ddraw", std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 }

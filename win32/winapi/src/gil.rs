@@ -333,11 +333,21 @@ pub mod lock_audit {
     pub const LOADER: u8 = 10;
     /// `gil::enter` / `WINAPI_GIL` (recursive).
     pub const WINAPI_GIL: u8 = 20;
-    /// `user32::State` / `ddraw::State`.
+    /// `d3dim::STATE` / `d3dim::BRIDGE` (calls `ddraw` (30) and `d3d6`/`d3d9`).
+    pub const D3DIM: u8 = 28;
+    /// `ddraw::State` (legacy alias `USER32_DDRAW` retained for lock-audit tests).
+    pub const DDRAW: u8 = 30;
+    /// `user32::State` / `ddraw::State` boundary for `assert_none_held` (ranks >= 28).
     pub const USER32_DDRAW: u8 = 30;
-    /// `d3d*` / `opengl32` / `dsound` / `winmm`.
-    pub const D3D_GDI_AUDIO: u8 = 35;
-    /// `gdi32::STATE` (acquired under `d3d9` `SURFACE_DCS`: 35 -> 36).
+    /// `d3d6::STATE` / `d3d8::HANDLES` (calls `d3d9` (33) and `user32` (35)).
+    pub const D3D6_D3D8: u8 = 31;
+    /// `d3d9` / `opengl32` / `dsound` / `winmm` (may query `user32` (35) and `gdi32` (36)).
+    pub const D3D_GDI_AUDIO: u8 = 33;
+    /// `dinput::STATE` (reads `user32` (35)).
+    pub const DINPUT: u8 = 34;
+    /// `user32::STATE` (calls `gdi32` (36) and `kernel32` (40)).
+    pub const USER32: u8 = 35;
+    /// `gdi32::STATE` (acquired under `d3d9` `SURFACE_DCS` / `user32`: 33/35 -> 36).
     pub const GDI32: u8 = 36;
     /// Auxiliary subsystem tables taken under rank-35 locks (`dsound::DEVICES`, `dsound8::*`,
     /// `dsound_propset::OBJECTS`, `dsdmo::OBJS`).
@@ -359,7 +369,7 @@ pub mod lock_audit {
 
     #[cfg(any(debug_assertions, test))]
     mod imp {
-        use super::{LOADER, USER32_DDRAW, WINAPI_GIL};
+        use super::{D3DIM, LOADER, WINAPI_GIL};
         use std::cell::RefCell;
 
         thread_local! {
@@ -410,7 +420,7 @@ pub mod lock_audit {
         pub fn push_loader(name: &'static str) -> Guard {
             HELD_RANKS.with(|held| {
                 let mut held = held.borrow_mut();
-                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= USER32_DDRAW) {
+                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= D3DIM) {
                     panic!(
                         "lock_audit: rank inversion acquiring {name} (rank {LOADER}) while \
                          holding {n} (rank {r}); held={held:?}"
@@ -426,7 +436,7 @@ pub mod lock_audit {
         pub fn assert_none_held(site: &'static str) {
             let _ = HELD_RANKS.try_with(|held| {
                 let held = held.borrow();
-                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= USER32_DDRAW) {
+                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= D3DIM) {
                     panic!("lock_audit: lock {n} (rank {r}) held across {site}; held={held:?}");
                 }
             });
