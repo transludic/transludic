@@ -1768,11 +1768,23 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (IDirectDrawClipper **clipper)
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetClipper
     #[win32_derive::dllexport]
-    pub fn GetClipper(ctx: &mut Context, _this: u32, clipper: u32) -> u32 {
+    pub fn GetClipper(ctx: &mut Context, this: u32, clipper: u32) -> u32 {
         note("IDirectDrawSurface4::GetClipper");
-        out_ptr(ctx, clipper, 0);
-        DDERR_NOTFOUND
+        const DDERR_NOCLIPPERATTACHED: u32 = 0x8876_0238;
+        if clipper == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let c = surf(this).map_or(0, |s| s.clipper);
+        out_ptr(ctx, clipper, c);
+        if c == 0 {
+            return DDERR_NOCLIPPERATTACHED;
+        }
+        if lock().clippers.contains_key(&c) {
+            obj_addref(c);
+        }
+        DD_OK
     }
 
     /// HRESULT (DWORD flags; DDCOLORKEY *color_key)
@@ -1886,9 +1898,30 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (IDirectDrawClipper *clipper)
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_SetClipper
     #[win32_derive::dllexport]
-    pub fn SetClipper(_ctx: &mut Context, _this: u32, _clipper: u32) -> u32 {
+    pub fn SetClipper(_ctx: &mut Context, this: u32, clipper: u32) -> u32 {
         note("IDirectDrawSurface4::SetClipper");
+        let mut st = lock();
+        let Some(s) = st.surfaces.get_mut(&this) else {
+            return DDERR_INVALIDOBJECT;
+        };
+        if s.clipper == clipper {
+            return DD_OK;
+        }
+        let old = s.clipper;
+        s.clipper = clipper;
+        if clipper != 0 && st.clippers.contains_key(&clipper) {
+            let r = st.refs.entry(clipper).or_insert(1);
+            *r = r.saturating_add(1);
+        }
+        if old != 0 && st.clippers.contains_key(&old) {
+            let r = st.refs.entry(old).or_insert(1);
+            *r = r.saturating_sub(1);
+            if *r == 0 {
+                st.clippers.remove(&old);
+            }
+        }
         DD_OK
     }
 
@@ -2336,12 +2369,16 @@ pub mod IDirectDrawClipper {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+        let obj = com::new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
             EXPORTS,
-        )
+        );
+        let mut st = lock();
+        st.clippers.insert(obj, 0);
+        st.refs.insert(obj, 1);
+        obj
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
@@ -2354,17 +2391,35 @@ pub mod IDirectDrawClipper {
     }
 
     /// ULONG ()
+    // Wine: dlls/ddraw/clipper.c ddraw_clipper_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDrawClipper::AddRef");
-        obj_addref(this)
+        let mut st = lock();
+        if !st.clippers.contains_key(&this) {
+            return 0;
+        }
+        let r = st.refs.entry(this).or_insert(1);
+        *r = r.saturating_add(1);
+        *r
     }
 
     /// ULONG ()
+    // Wine: dlls/ddraw/clipper.c ddraw_clipper_Release
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDrawClipper::Release");
-        obj_release(this)
+        let mut st = lock();
+        if !st.clippers.contains_key(&this) {
+            return 0;
+        }
+        let r = st.refs.entry(this).or_insert(1);
+        *r = r.saturating_sub(1);
+        let left = *r;
+        if left == 0 {
+            st.clippers.remove(&this);
+        }
+        left
     }
 
     /// HRESULT (LPRECT lpRect; LPRGNDATA lpClipList; LPDWORD lpdwSize)
@@ -2390,16 +2445,24 @@ pub mod IDirectDrawClipper {
     }
 
     /// HRESULT (struct IDirectDraw *ddraw; DWORD flags)
+    // Wine: dlls/ddraw/clipper.c ddraw_clipper_Initialize
     #[win32_derive::dllexport]
-    pub fn Initialize(_ctx: &mut Context, _this: u32, _ddraw: u32, _flags: u32) -> u32 {
+    pub fn Initialize(_ctx: &mut Context, this: u32, _ddraw: u32, _flags: u32) -> u32 {
         note("IDirectDrawClipper::Initialize");
+        if !lock().clippers.contains_key(&this) {
+            return DDERR_INVALIDPARAMS;
+        }
         DD_OK
     }
 
     /// HRESULT (BOOL *lpbChanged)
+    // Wine: dlls/ddraw/clipper.c ddraw_clipper_IsClipListChanged
     #[win32_derive::dllexport]
-    pub fn IsClipListChanged(ctx: &mut Context, _this: u32, lpbChanged: u32) -> u32 {
+    pub fn IsClipListChanged(ctx: &mut Context, this: u32, lpbChanged: u32) -> u32 {
         note("IDirectDrawClipper::IsClipListChanged");
+        if !lock().clippers.contains_key(&this) {
+            return DDERR_INVALIDPARAMS;
+        }
         out_ptr(ctx, lpbChanged, 0);
         DD_OK
     }

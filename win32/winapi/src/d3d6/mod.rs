@@ -75,6 +75,8 @@ mod tests_manual_flip;
 #[cfg(test)]
 mod tests_mip_sublevel_caps;
 #[cfg(test)]
+mod tests_mipmap_clipper;
+#[cfg(test)]
 mod tests_process_vertices;
 #[cfg(test)]
 mod tests_qi_versions;
@@ -252,6 +254,8 @@ pub struct Surf {
     pub gamma: u32,
     /// The IDirectDrawPalette attached (8-bit surfaces).
     pub palette: u32,
+    /// The IDirectDrawClipper attached via SetClipper (0 if none).
+    pub clipper: u32,
     /// The interfaces it was handed out as (IFACE_V1, IFACE_V4): this one object serves both,
     /// and their GetCaps differ in size (see IDirectDrawSurface4::GetCaps).
     pub ifaces: u8,
@@ -911,16 +915,21 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
     if caps & DDSCAPS_3DDEVICE != 0 {
         ensure_device(ctx, w, h);
     }
-    let levels = if caps & DDSCAPS_TEXTURE != 0 && caps & DDSCAPS_MIPMAP != 0 {
-        let full = 32 - w.max(h).leading_zeros();
-        if flags & DDSD_MIPMAPCOUNT != 0 {
-            mip_count.clamp(1, full)
+    let levels =
+        if caps & DDSCAPS_TEXTURE != 0 && caps & DDSCAPS_MIPMAP != 0 && caps & DDSCAPS_COMPLEX != 0
+        {
+            // Wine: dlls/ddraw/surface.c ddraw_surface_create: without DDSCAPS_COMPLEX a mipmap
+            // surface has 1 level; with DDSCAPS_COMPLEX the default mip count stops when either
+            // dimension reaches 1 (ddraw2.c:7687-7690: 128x32 -> 6 levels).
+            let full = (32 - w.min(h).max(1).leading_zeros()).max(1);
+            if flags & DDSD_MIPMAPCOUNT != 0 {
+                mip_count.clamp(1, full)
+            } else {
+                full
+            }
         } else {
-            full
-        }
-    } else {
-        1
-    };
+            1
+        };
     if caps & DDSCAPS_FLIP != 0 {
         caps |= DDSCAPS_FRONTBUFFER;
     }
@@ -1166,7 +1175,11 @@ pub(crate) fn detach_from_flip(ctx: &mut Context, this: u32, a: u32) -> u32 {
         return DDERR_SURFACENOTATTACHED;
     };
     if !t.v1 || t.flip_next != a {
-        return DDERR_SURFACENOTATTACHED;
+        return if t.flip_next == 0 {
+            DDERR_CANNOTDETACHSURFACE
+        } else {
+            DDERR_SURFACENOTATTACHED
+        };
     }
     if x.root != 0 || x.flip_chain_start {
         return DDERR_CANNOTDETACHSURFACE;
@@ -1388,6 +1401,16 @@ pub(crate) fn free_surface(ctx: &mut Context, this: u32) {
     let Some(s) = lock().surfaces.remove(&this) else {
         return;
     };
+    if s.clipper != 0 {
+        let mut st = lock();
+        if st.clippers.contains_key(&s.clipper) {
+            let r = st.refs.entry(s.clipper).or_insert(1);
+            *r = r.saturating_sub(1);
+            if *r == 0 {
+                st.clippers.remove(&s.clipper);
+            }
+        }
+    }
     {
         let mut st = lock();
         st.shadows.remove(&this);
@@ -1625,10 +1648,15 @@ pub fn fill_desc(ctx: &mut Context, this: u32, desc: u32, surface: u32, pitch: u
     }
     if s.caps & DDSCAPS_MIPMAP != 0 {
         flags |= DDSD_MIPMAPCOUNT;
-        let n = d3d9::lock()
-            .objects
-            .get(&s.tex)
-            .map_or(1, |o| o.children.len().max(1) as u32);
+        let n = d3d9::lock().objects.get(&s.tex).map_or(1, |o| {
+            let total = o.children.len().max(1);
+            let idx = if s.root != 0 {
+                o.children.iter().position(|&c| c == s.obj).unwrap_or(0)
+            } else {
+                0
+            };
+            total.saturating_sub(idx).max(1) as u32
+        });
         ctx.memory.write::<u32>(desc + 24, n);
     }
     if let Some(k) = s.ckey {
