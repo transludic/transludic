@@ -7,8 +7,8 @@ use runtime::Context;
 
 use super::safearray::{
     SafeArrayCopy, SafeArrayCreate, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
-    SafeArrayGetLBound, SafeArrayGetUBound,
 };
+use super::variant_ops::VariantCopyInd;
 use super::{ordinal6, ordinal9, ordinal10, ordinal149, ordinal150, valid_vartype};
 
 const S_OK: u32 = 0;
@@ -48,6 +48,7 @@ const VT_BYREF: u16 = 0x4000;
 
 const VARIANT_TRUE: i16 = -1;
 const VARIANT_FALSE: i16 = 0;
+const VARIANT_NOVALUEPROP: u16 = 0x0001;
 const VARIANT_ALPHABOOL: u16 = 0x0002;
 const VARIANT_LOCALBOOL: u16 = 0x0010;
 
@@ -270,7 +271,9 @@ enum Scalar {
     I64(i64),
     U64(u64),
     F64(f64),
-    Bool(bool),
+    /// Raw `VARIANT_BOOL` (`i16`) so `VarUI1FromBool`/`VarUI2FromBool`/`VarUI4FromBool`/
+    /// `VarUI8FromBool`/`VarI1FromBool` preserve bit truncation of `-1` (and non-canonical values).
+    Bool(i16),
 }
 
 fn parse_bstr_number(s: &str) -> Result<Scalar, u32> {
@@ -304,7 +307,7 @@ fn parse_bstr_bool(s: &str) -> Result<bool, u32> {
         Scalar::I64(v) => Ok(v != 0),
         Scalar::U64(v) => Ok(v != 0),
         Scalar::F64(v) => Ok(v != 0.0),
-        Scalar::Bool(b) => Ok(b),
+        Scalar::Bool(b) => Ok(b != 0),
     }
 }
 
@@ -322,11 +325,12 @@ fn read_scalar(ctx: &Context, src_vt: u16, raw: &[u8; 16], want_bool: bool) -> R
         VT_UI8 => Ok(Scalar::U64(p)),
         VT_R4 => Ok(Scalar::F64(f64::from(f32::from_bits(p as u32)))),
         VT_R8 => Ok(Scalar::F64(f64::from_bits(p))),
-        VT_BOOL => Ok(Scalar::Bool((p as u16 as i16) != 0)),
+        VT_BOOL => Ok(Scalar::Bool(p as u16 as i16)),
         VT_BSTR => {
             let s = read_bstr_string(ctx, p as u32).ok_or(E_INVALIDARG)?;
             if want_bool {
-                parse_bstr_bool(&s).map(Scalar::Bool)
+                parse_bstr_bool(&s)
+                    .map(|b| Scalar::Bool(if b { VARIANT_TRUE } else { VARIANT_FALSE }))
             } else {
                 parse_bstr_number(&s)
             }
@@ -348,13 +352,7 @@ fn scalar_to_i64(s: &Scalar, min: i64, max: i64) -> Result<i64, u32> {
     let v = match *s {
         Scalar::I64(n) => n,
         Scalar::U64(n) => i64::try_from(n).map_err(|_| DISP_E_OVERFLOW)?,
-        Scalar::Bool(b) => {
-            if b {
-                -1
-            } else {
-                0
-            }
-        }
+        Scalar::Bool(b) => i64::from(b),
         Scalar::F64(f) => {
             if !f.is_finite() {
                 return Err(DISP_E_OVERFLOW);
@@ -379,13 +377,9 @@ fn scalar_to_u64(s: &Scalar, max: u64) -> Result<u64, u32> {
     let v = match *s {
         Scalar::I64(n) => u64::try_from(n).map_err(|_| DISP_E_OVERFLOW)?,
         Scalar::U64(n) => n,
-        Scalar::Bool(b) => {
-            if b {
-                // VT_BOOL TRUE is -1, which overflows unsigned types (except VT_UI1/2/4? Wine: -1 overflows UI1/UI2/UI4/UI8!)
-                return Err(DISP_E_OVERFLOW);
-            }
-            0
-        }
+        // Wine VarUI1/2/4/8FromBool cast VARIANT_BOOL (i16) to the target unsigned width
+        // (truncating/sign-extending -1 to 255 / 0xffff / 0xffff_ffff / u64::MAX).
+        Scalar::Bool(b) => (i64::from(b) as u64) & max,
         Scalar::F64(f) => {
             if !f.is_finite() {
                 return Err(DISP_E_OVERFLOW);
@@ -407,13 +401,22 @@ fn scalar_to_f64(s: &Scalar) -> f64 {
         Scalar::I64(n) => n as f64,
         Scalar::U64(n) => n as f64,
         Scalar::F64(f) => f,
-        Scalar::Bool(b) => {
-            if b {
-                -1.0
-            } else {
-                0.0
-            }
-        }
+        Scalar::Bool(b) => f64::from(b),
+    }
+}
+
+/// Wine `VARIANT_Coerce` copies raw bits without range checking for same-width signed/unsigned
+/// integer pairs (`I1<->UI1`, `I2<->UI2`, `I4|INT<->UI4|UINT`, `I8<->UI8`) and `INT<->I4`,
+/// `UINT<->UI4`.
+fn same_width_int_bits(src_vt: u16, dst_vt: u16, raw: &[u8; 16]) -> Option<u64> {
+    let p = var_u64(raw, 8);
+    match (src_vt, dst_vt) {
+        (VT_I1, VT_UI1) | (VT_UI1, VT_I1) => Some(p & 0xff),
+        (VT_I2, VT_UI2) | (VT_UI2, VT_I2) => Some(p & 0xffff),
+        (VT_I4 | VT_INT, VT_UI4 | VT_UINT | VT_I4 | VT_INT)
+        | (VT_UI4 | VT_UINT, VT_I4 | VT_INT | VT_UI4 | VT_UINT) => Some(p & 0xffff_ffff),
+        (VT_I8, VT_UI8) | (VT_UI8, VT_I8) => Some(p),
+        _ => None,
     }
 }
 
@@ -628,44 +631,57 @@ pub fn VariantChangeTypeEx(
         if orig_src_vt & VT_BYREF == 0 {
             return ordinal10(ctx, pvargDest, pvargSrc);
         }
-        // Source was VT_BYREF of same type: materialize via stack/heap temp for VariantCopy.
+        // Source was VT_BYREF of same type: make a full owned copy into a separate temporary
+        // first (VariantCopyInd) so a VT_BYREF pointing into pvargDest's own BSTR/interface
+        // slot isn't freed before it is copied.
         let Some(tmp) = crate::kernel32::lock()
             .process_heap
             .try_alloc(&mut ctx.memory, 16)
         else {
             return E_OUTOFMEMORY;
         };
-        crate::guest::write_user(&mut ctx.memory, tmp, &deref);
-        let hr = ordinal10(ctx, pvargDest, tmp);
+        crate::guest::write_user(&mut ctx.memory, tmp, &[0u8; 16]);
+        let hr = VariantCopyInd(ctx, tmp, pvargSrc);
+        if (hr as i32) < 0 {
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, tmp);
+            return hr;
+        }
+        let clear_hr = ordinal9(ctx, pvargDest);
+        if (clear_hr as i32) < 0 {
+            ordinal9(ctx, tmp);
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, tmp);
+            return clear_hr;
+        }
+        let copied = rd_var(ctx, tmp).unwrap_or([0u8; 16]);
+        let ok = crate::guest::write_user(&mut ctx.memory, pvargDest, &copied);
+        if !ok {
+            ordinal9(ctx, tmp);
+        }
         crate::kernel32::lock()
             .process_heap
             .free(&mut ctx.memory, tmp);
-        return hr;
+        return if ok {
+            S_OK
+        } else {
+            crate::guest::bad_pointer("VariantChangeTypeEx", pvargDest);
+            E_INVALIDARG
+        };
     }
 
-    // Target is VT_EMPTY: allowed for standard scalar value types (rejects VT_NULL, VT_ERROR,
-    // VT_RECORD, VT_CLSID, interfaces, etc.).
+    // Wine VARIANT_Coerce: VARIANT_NOVALUEPROP prevents coercing IDispatch via its default
+    // property (except to VT_UNKNOWN or same-type VT_DISPATCH handled above).
+    if (wFlags & VARIANT_NOVALUEPROP) != 0 && src_vt == VT_DISPATCH && vt != VT_UNKNOWN {
+        return DISP_E_TYPEMISMATCH;
+    }
+
+    // Target is VT_EMPTY: allowed for every type up to VT_UINT except 15, VT_ERROR, VT_NULL
+    // (including VT_DISPATCH, VT_UNKNOWN, VT_VARIANT; matching Wine VARIANT_Coerce).
     if vt == VT_EMPTY {
-        let ok = matches!(
-            src_vt,
-            VT_I2
-                | VT_I4
-                | VT_R4
-                | VT_R8
-                | VT_CY
-                | VT_DATE
-                | VT_BSTR
-                | VT_BOOL
-                | VT_DECIMAL
-                | VT_I1
-                | VT_UI1
-                | VT_UI2
-                | VT_UI4
-                | VT_I8
-                | VT_UI8
-                | VT_INT
-                | VT_UINT
-        );
+        let ok = src_vt <= VT_UINT && src_vt != 15 && src_vt != VT_ERROR && src_vt != VT_NULL;
         if !ok {
             return DISP_E_TYPEMISMATCH;
         }
@@ -678,6 +694,11 @@ pub fn VariantChangeTypeEx(
             return DISP_E_TYPEMISMATCH;
         }
         return commit_dest(ctx, pvargDest, make_var(VT_NULL, 0), |_| {});
+    }
+
+    // Same-width signed/unsigned integer pairs copy raw bits without range checks (Wine VARIANT_Coerce).
+    if let Some(bits) = same_width_int_bits(src_vt, vt, &deref) {
+        return commit_dest(ctx, pvargDest, make_var(vt, bits), |_| {});
     }
 
     // Target is VT_BSTR.
@@ -699,9 +720,13 @@ pub fn VariantChangeTypeEx(
     };
 
     let payload: u64 = match vt {
-        VT_I1 => match scalar_to_i64(&scalar, i64::from(i8::MIN), i64::from(i8::MAX)) {
-            Ok(v) => u64::from(v as i8 as u8),
-            Err(hr) => return hr,
+        VT_I1 => match scalar {
+            // Wine VarI1FromBool truncates VARIANT_BOOL (i16) to CHAR (i8).
+            Scalar::Bool(b) => u64::from(b as i8 as u8),
+            _ => match scalar_to_i64(&scalar, i64::from(i8::MIN), i64::from(i8::MAX)) {
+                Ok(v) => u64::from(v as i8 as u8),
+                Err(hr) => return hr,
+            },
         },
         VT_UI1 => match scalar_to_u64(&scalar, u64::from(u8::MAX)) {
             Ok(v) => v,
@@ -745,7 +770,7 @@ pub fn VariantChangeTypeEx(
                 Scalar::I64(n) => n != 0,
                 Scalar::U64(n) => n != 0,
                 Scalar::F64(f) => f != 0.0,
-                Scalar::Bool(b) => b,
+                Scalar::Bool(b) => b != 0,
             };
             u64::from((if b { VARIANT_TRUE } else { VARIANT_FALSE }) as u16)
         }
@@ -760,8 +785,6 @@ pub fn VariantChangeTypeEx(
         _ => return DISP_E_TYPEMISMATCH,
     };
 
-    // Keep unused import check clean: SafeArrayGetLBound/UBound reserved if needed.
-    let _ = (SafeArrayGetLBound, SafeArrayGetUBound);
     commit_dest(ctx, pvargDest, make_var(vt, payload), |_| {})
 }
 

@@ -35,6 +35,10 @@ mod tests_errorinfo;
 mod tests_variant_change;
 
 #[cfg(test)]
+#[path = "oleaut32/tests_variant_r1.rs"]
+mod tests_variant_r1;
+
+#[cfg(test)]
 #[path = "oleaut32/tests_safearray.rs"]
 mod tests_safearray;
 
