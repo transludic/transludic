@@ -418,6 +418,8 @@ mod tests_valloc_fileview;
 #[cfg(test)]
 mod tests_veh;
 #[cfg(test)]
+mod tests_virtual_views;
+#[cfg(test)]
 mod tests_volguid;
 #[cfg(test)]
 mod tests_volpath;

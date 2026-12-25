@@ -1431,6 +1431,8 @@ pub struct FileMapping {
     file: HANDLE,
     size: u64,
     memory: Option<u32>,
+    /// Base page protection passed to CreateFileMapping (PAGE_READONLY, PAGE_READWRITE, ...).
+    protect: u32,
     /// SEC_IMAGE: its views' pages are copy-on-write (issue 1515).
     image: bool,
     /// Open handles to it (a named one is shared: CreateFileMapping of its name again).
@@ -1508,6 +1510,38 @@ static VIEWS: Mutex<Vec<(u32, u32, String, u32, bool)>> = Mutex::new(Vec::new())
 /// that is no view must not drop a hold that another view or the mapping handle owns), and
 /// the view's protection.
 static SHARED_VIEWS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+/// Access rights granted by a section protection or required by a view protection.
+// Wine: dlls/kernel32/tests/virtual.c map_prot_to_access, is_compatible_access
+fn map_prot_to_access(prot: u32) -> u32 {
+    const SECTION_QUERY: u32 = 1;
+    const SECTION_MAP_WRITE: u32 = 2;
+    const SECTION_MAP_READ: u32 = 4;
+    const SECTION_MAP_EXECUTE: u32 = 8;
+    match prot & 0xff {
+        0x04 => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_QUERY,
+        0x40 => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE | SECTION_QUERY,
+        0x02 | 0x08 => SECTION_MAP_READ | SECTION_QUERY,
+        0x10 | 0x20 | 0x80 => SECTION_MAP_READ | SECTION_MAP_EXECUTE | SECTION_QUERY,
+        _ => 0,
+    }
+}
+
+/// Whether a section created with `map_prot` (and optional duplicated-handle `handle_access`)
+/// allows `MapViewOfFile` with `desired_access`.
+// Wine: dlls/ntdll/unix/virtual.c NtMapViewOfSection / kernel32 tests virtual.c is_compatible_access
+fn section_allows_view(map_prot: u32, handle_access: Option<u32>, desired_access: u32) -> bool {
+    const SECTION_MAP_READ: u32 = 4;
+    let mut sec_access = map_prot_to_access(map_prot);
+    if let Some(alias) = handle_access {
+        sec_access &= alias;
+    }
+    let mut view_access = map_prot_to_access(view_protection(desired_access));
+    if view_access == 0 {
+        view_access = SECTION_MAP_READ;
+    }
+    (view_access & sec_access) == view_access
+}
 
 /// The protection a view is mapped with, from MapViewOfFile's access (issue 1515).
 // provenance: wine-port dlls/kernelbase/memory.c MapViewOfFileEx (LGPL-2.1-or-later)
@@ -1741,6 +1775,16 @@ fn create_file_mapping(
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return HANDLE::null();
     }
+    const SEC_IMAGE_FLAG: u32 = 0x0100_0000;
+    let base_protect = match flProtect & 0xff {
+        0 => 0x02, // PAGE_READONLY (Win9x compatibility)
+        p => p,
+    };
+    // Wine: server/mapping.c / kernel32 tests virtual.c 4231: SEC_IMAGE rejects write protections.
+    if flProtect & SEC_IMAGE_FLAG != 0 && matches!(base_protect, 0x04 | 0x40) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HANDLE::null();
+    }
     if super::share::recorded(hFile.to_raw()) {
         // Wine: server/fd.c check_sharing: a mapped file refuses a later open that doesn't share
         // writing with a writable mapping, CREATE_ALWAYS over it (ERROR_USER_MAPPED_FILE), and
@@ -1779,6 +1823,7 @@ fn create_file_mapping(
             file: HANDLE::null(),
             size: size as u64,
             memory: Some(addr),
+            protect: base_protect,
             image: false,
             refs: 1,
         }));
@@ -1848,6 +1893,7 @@ fn create_file_mapping(
         file: hFile,
         size,
         memory: None,
+        protect: base_protect,
         image,
         refs: 1,
     }));
@@ -1873,12 +1919,18 @@ pub fn MapViewOfFile(
 ) -> u32 {
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
     let mut k = lock();
+    let alias_access = k.objects.alias_access(hFileMappingObject);
     let Some(Object::FileMapping(m)) = k.objects.get(hFileMappingObject) else {
         log::warn!("MapViewOfFile({hFileMappingObject:?}): not a file mapping");
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    if !section_allows_view(m.protect, alias_access, dwDesiredAccess) {
+        drop(k);
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return 0;
+    }
     if let Some(addr) = m.memory {
         // Shared memory: the view is the mapping's own memory.
         if offset >= m.size {

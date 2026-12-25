@@ -349,9 +349,18 @@ fn note_copied(
 fn untracked_mapped(mem: &runtime::Memory, addr: u32) -> Untracked {
     let page = addr & !0xfff;
     if let Some((view, len, protect)) = super::vista::view_of(addr) {
-        // A file mapping's view: MEM_MAPPED, allocated with the protection its access asked
-        // for (issue 1515; Wine: get_basic_memory_info of a mapped view).
+        // A file mapping's view: MEM_MAPPED (or MEM_IMAGE for SEC_IMAGE with headers
+        // PAGE_READONLY and allocation PAGE_EXECUTE_WRITECOPY; Wine: kernel32 virtual.c 4304-4319).
         let end = view.wrapping_add(len).wrapping_add(0xfff) & !0xfff;
+        if super::vista::image_view(addr) {
+            return Untracked {
+                alloc_base: view & !0xfff,
+                alloc_prot: PAGE_EXECUTE_WRITECOPY,
+                size: end.saturating_sub(page).max(0x1000),
+                protect: PAGE_READONLY,
+                kind: MEM_IMAGE,
+            };
+        }
         return Untracked {
             alloc_base: view & !0xfff,
             alloc_prot: protect,
@@ -533,6 +542,40 @@ pub fn VirtualProtect(
     }
     crate::interp::note_protection(lpAddress, dwSize, flNewProtect);
     true
+}
+
+/// VirtualAlloc(MEM_COMMIT) inside a paging-file (anonymous) mapped view: validates
+/// `fl_protect` against the view's mapped protection and records the page protection for
+/// VirtualQuery (Wine: kernel32 tests virtual.c 4364-4398).
+pub(super) fn commit_shared_view(
+    mem: &runtime::Memory,
+    addr: u32,
+    size: u32,
+    fl_protect: u32,
+) -> Result<(), u32> {
+    let Some((_, _, view_prot)) = super::vista::view_of(addr) else {
+        return Ok(());
+    };
+    let needed = page_access(fl_protect);
+    if page_access(view_prot) & needed != needed {
+        return Err(87); // ERROR_INVALID_PARAMETER
+    }
+    let first = addr & !0xfff;
+    let end = addr.saturating_add(size.max(1)).saturating_add(0xfff) & !0xfff;
+    let mut set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let mut copy = COPY_ON_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let write_copy = written_protection(fl_protect) != fl_protect;
+    let mut page = first;
+    while page < end {
+        set.insert(page, fl_protect);
+        if write_copy {
+            copy.insert(page, Some(page_hash(mem, page)));
+        } else {
+            copy.remove(&page);
+        }
+        page = page.saturating_add(0x1000);
+    }
+    Ok(())
 }
 
 /// A protection's access as read 1, write 2, execute 4. PAGE_WRITECOPY and PAGE_EXECUTE count as

@@ -998,6 +998,13 @@ const GENERIC_EXECUTE: u32 = 0x2000_0000;
 /// An object type's generic mapping: what GENERIC_READ, _WRITE, _EXECUTE and _ALL grant.
 // Wine: server/mutex.c, semaphore.c, timer.c (each type's GENERIC_MAPPING)
 type GenericMapping = [u32; 4];
+const SECTION_MAPPING: GenericMapping = [
+    READ_CONTROL | 0x0001 | 0x0004, // SECTION_QUERY | SECTION_MAP_READ
+    READ_CONTROL | 0x0002,          // SECTION_MAP_WRITE
+    READ_CONTROL | 0x0008,          // SECTION_MAP_EXECUTE
+    0x000f_001f,                    // SECTION_ALL_ACCESS
+];
+
 const MUTANT_MAPPING: GenericMapping = [
     READ_CONTROL | 0x0001, // MUTANT_QUERY_STATE
     READ_CONTROL,
@@ -1231,6 +1238,8 @@ pub(super) fn duplicate_with_access(src: HANDLE, desired: u32) -> Option<HANDLE>
         &SEMAPHORE_MAPPING
     } else if is_timer(obj) {
         &TIMER_MAPPING
+    } else if matches!(obj, Object::FileMapping(_)) {
+        &SECTION_MAPPING
     } else {
         return None;
     };
