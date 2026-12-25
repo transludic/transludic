@@ -82,6 +82,24 @@ mod entry {
     #[unsafe(no_mangle)]
     pub unsafe extern "C-unwind" fn tcir_dos(st: *mut u8, id: u32, a: u32, b: u32) -> u32 {
         let ctx = unsafe { crate::tcir::ctx_of(st) };
+        // `tcir_dos` has no `catch_callback_jump` catcher (and `deliver_pending` / hardware
+        // interrupt handlers cannot be unwound through), so suspend any outer
+        // `callback_unwind_depth` across the DOS call.
+        #[cfg(not(target_family = "wasm"))]
+        struct SuspendCallbackUnwind(*mut u32, u32);
+        #[cfg(not(target_family = "wasm"))]
+        impl Drop for SuspendCallbackUnwind {
+            #[inline(always)]
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let _suspend = {
+            let prev = ctx.callback_unwind_depth;
+            ctx.callback_unwind_depth = 0;
+            SuspendCallbackUnwind(&raw mut ctx.callback_unwind_depth, prev)
+        };
         match id {
             INT => dos::int(ctx, a as u8, b),
             SERVE => interrupt::serve(ctx),

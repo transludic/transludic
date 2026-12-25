@@ -218,6 +218,27 @@ pub fn unknown_block(addr: u32) -> Cont {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct CallbackJump {
     pub target: u32,
+    pub target_esp: u32,
+    pub check_sp: u32,
+    pub stack_hi: u32,
+    pub depth: u32,
+    pub caught: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for CallbackJump {
+    fn drop(&mut self) {
+        if !self.caught {
+            let msg = format!(
+                "runtime: uncaught CallbackJump to {:#x} (target_esp={:#x}, check_sp={:#x}, \
+                 stack_hi={:#x}, callback_unwind_depth={}); a caller raised \
+                 callback_unwind_depth without a matching catch_callback_jump",
+                self.target, self.target_esp, self.check_sp, self.stack_hi, self.depth,
+            );
+            log::error!("{msg}");
+            eprintln!("{msg}");
+        }
+    }
 }
 
 impl Context {
@@ -405,7 +426,19 @@ impl Context {
         esp >= target_esp && esp <= stack_hi
     }
 
-    pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
+    /// Run a guest continuation loop on a separate stack whose upper bound is `stack_top`
+    /// (for example, a DPMI host's hardware interrupt or exception stack). Restores the
+    /// outer `self.stack_top` on exit so switching stacks inside the handler is bounded by
+    /// `stack_top` rather than an unrelated outer stack.
+    pub fn cpu_loop_on_stack(&mut self, f: Cont, target_esp: u32, stack_top: u32) {
+        self.cpu_loop_inner(f, target_esp, Some(stack_top));
+    }
+
+    pub fn cpu_loop(&mut self, f: Cont, target_esp: u32) {
+        self.cpu_loop_inner(f, target_esp, None);
+    }
+
+    fn cpu_loop_inner(&mut self, mut f: Cont, target_esp: u32, stack_top: Option<u32>) {
         struct StackTopGuard(*mut u32, u32);
         impl Drop for StackTopGuard {
             fn drop(&mut self) {
@@ -413,7 +446,9 @@ impl Context {
             }
         }
         let prev_top = self.stack_top;
-        if self.stack_top == 0 {
+        if let Some(top) = stack_top {
+            self.stack_top = top;
+        } else if self.stack_top == 0 {
             self.stack_top = target_esp;
         }
         let _top_guard = StackTopGuard(&raw mut self.stack_top, prev_top);
@@ -459,8 +494,9 @@ impl Context {
                 } else {
                     self.cpu.regs.esp
                 };
+                let stack_hi = self.stack_hi32(target_esp);
                 let above = check_sp.wrapping_sub(target_esp);
-                let span = self.stack_hi32(target_esp).wrapping_sub(target_esp);
+                let span = stack_hi.wrapping_sub(target_esp);
                 let leaves_callback = if self.in_attention {
                     (above > 0 && above <= span) || (self.jump_frame != 0 && above <= span)
                 } else {
@@ -469,10 +505,18 @@ impl Context {
                 if leaves_callback {
                     #[cfg(not(target_family = "wasm"))]
                     if self.callback_unwind_depth > 0 {
+                        let depth = self.callback_unwind_depth;
                         self.unwinding = false;
                         self.jumped = false;
                         self.jump_frame = 0;
-                        std::panic::resume_unwind(Box::new(CallbackJump { target: f.1 }));
+                        std::panic::resume_unwind(Box::new(CallbackJump {
+                            target: f.1,
+                            target_esp,
+                            check_sp,
+                            stack_hi,
+                            depth,
+                            caught: false,
+                        }));
                     }
                     if self.in_attention {
                         self.redirect = f.1;

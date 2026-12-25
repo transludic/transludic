@@ -841,7 +841,11 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u1
         runtime::dos::set_if(false);
     }
     (ctx.cpu.regs.ds, ctx.cpu.regs.es) = ds_es;
-    ctx.cpu_loop(Cont(Context::enter_func, handler), esp);
+    if hw {
+        ctx.cpu_loop_on_stack(Cont(Context::enter_func, handler), esp, ISR_STACK.1);
+    } else {
+        ctx.cpu_loop(Cont(Context::enter_func, handler), esp);
+    }
     // Software interrupts return their results in the general registers and flags, but the
     // caller's segment registers are its own: `int` doesn't change them (the flat ds/es above
     // are only the handler's), so they come back as they were. Hardware ones change nothing.

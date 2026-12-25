@@ -412,3 +412,138 @@ fn f1_refused_function_runs_in_interpreter_win32_and_flat_dos() {
         );
     }
 }
+
+/// R12/R13: A hardware interrupt handler invoked from IR-compiled DOS code (`enter_dos` ->
+/// `tcir_dos` `INT`) runs on an alternate ISR stack below the main stack (`ISR_TOP < MAIN_STACK`),
+/// switches to a private stack located between `ISR_TOP` and `MAIN_STACK`, experiences an
+/// `unwinding` transfer on that private stack, switches back to the ISR stack, and returns with
+/// `iretd`. Neither `enter_dos` nor `cpu_loop_on_stack` may trigger `CallbackJump`.
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(any(feature = "guest-fold", feature = "null_page_check"))
+))]
+#[test]
+fn interrupt_handler_switches_stacks_and_returns_with_iret() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const MAIN_STACK: u32 = 0x18000;
+    const ISR_TOP: u32 = 0xf000;
+    const PRIVATE_STACK: u32 = 0x14000; // strictly between ISR_TOP and MAIN_STACK
+    const ISR_ENTRY: u32 = 0x3500;
+    const ISR_ON_PRIVATE: u32 = 0x3510;
+    const ISR_RESTORE_IRET: u32 = 0x3520;
+    const CALL_ON_ISR_BUILTIN: u32 = 0x3530;
+
+    static SAVED_ISR_ESP: AtomicU32 = AtomicU32::new(0);
+    static IRET_COUNT: AtomicU32 = AtomicU32::new(0);
+    SAVED_ISR_ESP.store(0, Ordering::Relaxed);
+    IRET_COUNT.store(0, Ordering::Relaxed);
+
+    fn run_isr(ctx: &mut Context) {
+        let saved_esp = ctx.cpu.regs.esp;
+        let saved_flags = ctx.cpu.flags;
+        // Switch to low ISR stack and push iretd frame (EFLAGS, CS, EIP=RETURN_FROM_X86_ADDR32).
+        ctx.cpu.regs.esp = ISR_TOP;
+        ctx.push32(saved_flags.bits());
+        ctx.push32(0x170);
+        ctx.push32(RETURN_FROM_X86_ADDR32);
+        ctx.cpu_loop_on_stack(Cont(Context::enter_func, ISR_ENTRY), ISR_TOP, ISR_TOP);
+        assert_eq!(ctx.cpu.regs.esp, ISR_TOP);
+        ctx.cpu.regs.esp = saved_esp;
+        ctx.cpu.flags = saved_flags;
+    }
+
+    fn isr_fn(ctx: &mut Context, pc: u32) -> u32 {
+        match pc {
+            ISR_ENTRY => {
+                // Save ISR_STACK ESP, switch to private stack in [ISR_TOP, MAIN_STACK], and
+                // unwind to ISR_ON_PRIVATE (simulating a stack-switching DOS extender handler).
+                SAVED_ISR_ESP.store(ctx.cpu.regs.esp, Ordering::Relaxed);
+                ctx.cpu.regs.esp = PRIVATE_STACK;
+                ctx.unwinding = true;
+                ISR_ON_PRIVATE
+            }
+            ISR_ON_PRIVATE => {
+                assert_eq!(ctx.cpu.regs.esp, PRIVATE_STACK);
+                // Another unwinding transfer while on PRIVATE_STACK: must NOT trigger CallbackJump
+                // even when callback_unwind_depth > 0.
+                ctx.unwinding = true;
+                ISR_RESTORE_IRET
+            }
+            ISR_RESTORE_IRET => {
+                // Switch back to ISR_STACK and execute iretd (pop EIP, CS, EFLAGS).
+                ctx.cpu.regs.esp = SAVED_ISR_ESP.load(Ordering::Relaxed);
+                let eip = ctx.pop32();
+                let _cs = ctx.pop32();
+                let eflags = ctx.pop32();
+                ctx.cpu.flags = crate::Flags::from_bits_retain(eflags);
+                IRET_COUNT.fetch_add(1, Ordering::Relaxed);
+                eip
+            }
+            _ => panic!("unexpected ISR pc {pc:#x}"),
+        }
+    }
+
+    fn builtin_call_isr(ctx: &mut Context) -> Cont {
+        assert_eq!(ctx.pop32(), RETURN_FROM_X86_ADDR32);
+        // Inside `tcir_call` -> `catch_callback_jump`, `callback_unwind_depth` IS armed (> 0).
+        // `cpu_loop_on_stack` must still bound `stack_hi32` to `ISR_TOP` so switching to
+        // `PRIVATE_STACK` does not falsely fire `CallbackJump`.
+        assert!(ctx.callback_unwind_depth > 0);
+        run_isr(ctx);
+        ctx.cpu.regs.eax = 0x5a5a;
+        Cont(Context::return_from_x86, 0)
+    }
+
+    static FNS: [(u32, FuncFn); 3] = [
+        (ISR_ENTRY, isr_fn),
+        (ISR_ON_PRIVATE, isr_fn),
+        (ISR_RESTORE_IRET, isr_fn),
+    ];
+
+    let mut ctx = crate::test_context();
+    ctx.funcs = CodeMap::made(&FNS);
+    ctx.blocks = CodeMap::made(&[
+        (CALL_ON_ISR_BUILTIN, builtin_call_isr),
+        (RETURN_FROM_X86_ADDR32, marker),
+    ]);
+    ctx.stack_top = MAIN_STACK;
+    ctx.cpu.regs.esp = MAIN_STACK - 0x40;
+
+    // Case 1: `enter_dos` must NOT raise `callback_unwind_depth` without a catcher; an interrupt
+    // running on `ISR_STACK` that switches to `PRIVATE_STACK` returns cleanly with `iretd`.
+    unsafe extern "C-unwind" fn dos_body(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        let ctx = unsafe { crate::tcir::ctx_of(st) };
+        assert_eq!(
+            ctx.callback_unwind_depth, 0,
+            "enter_dos must not raise callback_unwind_depth without catching"
+        );
+        run_isr(ctx);
+        crate::exit_kind::pack(crate::exit_kind::EXIT_RET, 0xdead_1001)
+    }
+    let ret = crate::tcir::enter_dos(&mut ctx, 0x3600, 0x3600, dos_body);
+    assert_eq!(ret, 0xdead_1001);
+    assert_eq!(IRET_COUNT.load(Ordering::Relaxed), 1);
+    assert_eq!(ctx.stack_top, MAIN_STACK);
+    assert_eq!(ctx.callback_unwind_depth, 0);
+
+    // Case 2: Even when `callback_unwind_depth > 0` (inside `tcir_call` -> `catch_callback_jump`),
+    // `cpu_loop_on_stack(..., ISR_TOP, ISR_TOP)` bounds the ISR stack to `ISR_TOP` so switching
+    // to `PRIVATE_STACK` does not count as leaving the callback.
+    ctx.push32(0xdead_1002);
+    unsafe extern "C-unwind" fn armed_body(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        let w = unsafe { crate::tcir::tcir_call(st, CALL_ON_ISR_BUILTIN) };
+        assert_eq!(
+            crate::exit_kind::unpack(w),
+            (crate::exit_kind::EXIT_RET, 0xdead_1002),
+            "stack-switching ISR must not unwind via CallbackJump"
+        );
+        w
+    }
+    let ret = crate::tcir::enter_dos(&mut ctx, 0x3610, 0x3610, armed_body);
+    assert_eq!(ret, 0xdead_1002);
+    assert_eq!(IRET_COUNT.load(Ordering::Relaxed), 2);
+    assert_eq!(ctx.cpu.regs.eax, 0x5a5a);
+    assert_eq!(ctx.stack_top, MAIN_STACK);
+    assert_eq!(ctx.callback_unwind_depth, 0);
+}
