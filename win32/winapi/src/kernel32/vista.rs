@@ -1989,6 +1989,7 @@ fn map_view_internal(
     dwDesiredAccess: u32,
     offset: u64,
     dwNumberOfBytesToMap: u32,
+    req_base: Option<u32>,
 ) -> (u32, u32) {
     let mut k = lock();
     let alias_access = k.objects.alias_access(hFileMappingObject);
@@ -2016,9 +2017,21 @@ fn map_view_internal(
         } else {
             max_len
         };
+        let view = addr.wrapping_add(offset as u32);
+        if let Some(req) = req_base
+            && req != view
+        {
+            drop(k);
+            crate::faked::faked!(
+                kind: "differs",
+                "ntdll",
+                "NtMapViewOfSection: non-NULL BaseAddress for paging-file section cannot be relocated: STATUS_CONFLICTING_ADDRESSES"
+            );
+            set_last_error(487); // ERROR_INVALID_ADDRESS
+            return (0, 0);
+        }
         drop(k);
         shared_hold(addr);
-        let view = addr.wrapping_add(offset as u32);
         SHARED_VIEWS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2040,7 +2053,7 @@ fn map_view_internal(
     } else {
         size.saturating_sub(offset)
     };
-    if !room_for(len) {
+    if len > 0xffff_f000 || (req_base.is_none() && !room_for(len)) {
         drop(k);
         log::warn!("MapViewOfFile({hFileMappingObject:?}): no room for {len:#x} bytes");
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -2055,7 +2068,16 @@ fn map_view_internal(
     };
     // (The address range is taken only once the view is certain: no early return after it.)
     let alloc_len = len.max(1);
-    let addr = super::state::mappings().alloc(desc.clone(), alloc_len);
+    let addr = if let Some(req) = req_base {
+        if !super::state::mappings().reserve_at(desc.clone(), req, alloc_len) {
+            drop(k);
+            set_last_error(487); // ERROR_INVALID_ADDRESS
+            return (0, 0);
+        }
+        req
+    } else {
+        super::state::mappings().alloc(desc.clone(), alloc_len)
+    };
     let pos = file.stream_position().unwrap_or(0);
     // (The mapping allocator handed out [addr, addr+alloc_len): guest memory, so the slice is
     // there; taken checked all the same, issue 1086.)
@@ -2128,6 +2150,7 @@ pub fn MapViewOfFile(
         dwDesiredAccess,
         offset,
         dwNumberOfBytesToMap,
+        None,
     )
     .0
 }
@@ -2438,16 +2461,20 @@ pub(crate) fn nt_map_view_of_section(
     offset_ptr: u32,
     view_size_ptr: u32,
     _inherit: u32,
-    _alloc_type: u32,
+    alloc_type: u32,
     protect: u32,
 ) -> u32 {
     const STATUS_SUCCESS: u32 = 0;
     const STATUS_IMAGE_NOT_AT_BASE: u32 = 0x4000_0003;
     const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
     const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
-    const STATUS_INVALID_PAGE_PROTECTION: u32 = 0xc000_0045;
-    const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
     const STATUS_NO_MEMORY: u32 = 0xc000_0017;
+    const STATUS_CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
+    const STATUS_INVALID_PAGE_PROTECTION: u32 = 0xc000_0045;
+    const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_00b8;
+    const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
+    const AT_ROUND_TO_PAGE: u32 = 0x4000_0000;
+    const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 
     let proc_raw = process.to_raw();
     if proc_raw != 0xffff_ffff && proc_raw != 0x7fff_ffff && !super::selfproc::is_open(proc_raw) {
@@ -2459,12 +2486,32 @@ pub(crate) fn nt_map_view_of_section(
     if zero_bits > 21 {
         return STATUS_INVALID_PARAMETER_4;
     }
+    let Some(mut req_base) = crate::guest::bytes(&ctx.memory, base_addr_ptr, 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        return STATUS_ACCESS_VIOLATION;
+    };
     let Some(req_size) = crate::guest::bytes(&ctx.memory, view_size_ptr, 4)
         .and_then(|b| b.try_into().ok())
         .map(u32::from_le_bytes)
     else {
         return STATUS_ACCESS_VIOLATION;
     };
+    if zero_bits != 0 && req_base != 0 && (req_base >> (32u32.saturating_sub(zero_bits))) != 0 {
+        return STATUS_INVALID_PARAMETER_4;
+    }
+    let align_mask = if alloc_type & AT_ROUND_TO_PAGE != 0 {
+        req_base &= !0xfff;
+        0xfff
+    } else if alloc_type & MEM_REPLACE_PLACEHOLDER != 0 {
+        0xfff
+    } else {
+        0xffff
+    };
+    if req_base != 0 && (req_base & align_mask) != 0 {
+        return STATUS_MAPPED_ALIGNMENT;
+    }
     let offset = if offset_ptr != 0 {
         let Some(off_bytes) = crate::guest::bytes(&ctx.memory, offset_ptr, 8) else {
             return STATUS_ACCESS_VIOLATION;
@@ -2494,13 +2541,21 @@ pub(crate) fn nt_map_view_of_section(
     };
 
     let prev_err = super::last_error();
-    let (addr, mapped_len) = map_view_internal(ctx, section, desired_access, offset, req_size);
+    let (addr, mapped_len) = map_view_internal(
+        ctx,
+        section,
+        desired_access,
+        offset,
+        req_size,
+        (req_base != 0).then_some(req_base),
+    );
     let err = super::last_error();
     set_last_error(prev_err);
     if addr == 0 {
         return match err {
             6 => STATUS_INVALID_HANDLE,
             5 => 0xc000_0022, // STATUS_ACCESS_DENIED
+            487 => STATUS_CONFLICTING_ADDRESSES,
             _ => STATUS_NO_MEMORY,
         };
     }
