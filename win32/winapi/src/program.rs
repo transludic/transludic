@@ -642,17 +642,23 @@ pub fn run(
     // THESEUS_INTERP_HEAP=1 for code generated into heap memory, as StarCraft's Storm does).
     crate::interp::configure();
     #[cfg(not(target_family = "wasm"))]
-    if max_call_depth() < u32::MAX
-        && !crate::ucdiff::active()
-        && host::env_var("TCIR_CHECKED_DEPTH").as_deref() != Some("1")
-        && runtime::interp_api::interp_enabled()
     {
-        log::info!(
-            "THESEUS_MAX_DEPTH={}: routing native execution through checked interpreter path \
-             (build and run with TCIR_CHECKED_DEPTH=1 to run checked compiled code)",
-            max_call_depth()
-        );
-        runtime::interp_api::set_force(vec![], vec![(0, u32::MAX)], None);
+        #[cfg(target_os = "linux")]
+        let ucdiff_active = crate::ucdiff::active();
+        #[cfg(not(target_os = "linux"))]
+        let ucdiff_active = false;
+        if max_call_depth() < u32::MAX
+            && !ucdiff_active
+            && host::env_var("TCIR_CHECKED_DEPTH").as_deref() != Some("1")
+            && runtime::interp_api::interp_enabled()
+        {
+            log::info!(
+                "THESEUS_MAX_DEPTH={}: routing native execution through checked interpreter path \
+                 (build and run with TCIR_CHECKED_DEPTH=1 to run checked compiled code)",
+                max_call_depth()
+            );
+            runtime::interp_api::set_force(vec![], vec![(0, u32::MAX)], None);
+        }
     }
     // (A module whose image isn't placed yet registers when it is: program::place_image.)
     let placed: Vec<&'static ModuleData> = all

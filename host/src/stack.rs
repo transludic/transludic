@@ -313,6 +313,22 @@ pub fn run_on_protected_stack<F: FnOnce() -> R, R>(f: F) -> Result<R, String> {
     Ok(f())
 }
 
+#[cfg(all(unix, target_vendor = "apple"))]
+unsafe fn set_guardsize(attr: *mut libc::pthread_attr_t, guard: libc::size_t) -> libc::c_int {
+    unsafe extern "C" {
+        fn pthread_attr_setguardsize(
+            attr: *mut libc::pthread_attr_t,
+            guardsize: libc::size_t,
+        ) -> libc::c_int;
+    }
+    unsafe { pthread_attr_setguardsize(attr, guard) }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+unsafe fn set_guardsize(attr: *mut libc::pthread_attr_t, guard: libc::size_t) -> libc::c_int {
+    unsafe { libc::pthread_attr_setguardsize(attr, guard) }
+}
+
 /// Spawn a native guest worker thread with a protected stack (256 MiB halving down to 16 MiB
 /// usable + 1 MiB `PROT_NONE` guard + per-thread `sigaltstack`).
 #[cfg(unix)]
@@ -383,7 +399,7 @@ pub fn spawn_protected_thread(name: String, f: Box<dyn FnOnce() + Send>) -> Resu
             let set_ok =
                 libc::pthread_attr_setdetachstate(&mut attr, libc::PTHREAD_CREATE_DETACHED) == 0
                     && libc::pthread_attr_setstacksize(&mut attr, usable) == 0
-                    && libc::pthread_attr_setguardsize(&mut attr, guard) == 0;
+                    && set_guardsize(&mut attr, guard) == 0;
             if set_ok {
                 let raw = Box::into_raw(payload.take().unwrap()) as *mut libc::c_void;
                 let mut tid: libc::pthread_t = std::mem::zeroed();

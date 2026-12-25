@@ -862,13 +862,20 @@ impl FPU {
 
 impl crate::Context {
     fn write_bytes(&mut self, addr: u32, b: &[u8]) {
+        if !cfg!(feature = "tso-atomic") && !b.is_empty() {
+            crate::memory::tso_bulk_release();
+        }
         for (i, &v) in b.iter().enumerate() {
             self.memory.write::<u8>(addr.wrapping_add(i as u32), v);
         }
     }
 
     fn read_bytes<const N: usize>(&self, addr: u32) -> [u8; N] {
-        std::array::from_fn(|i| self.memory.read::<u8>(addr.wrapping_add(i as u32)))
+        let out = std::array::from_fn(|i| self.memory.read::<u8>(addr.wrapping_add(i as u32)));
+        if !cfg!(feature = "tso-atomic") && N != 0 {
+            crate::memory::tso_bulk_acquire();
+        }
+        out
     }
 
     /// fnstenv/fstenv: store the environment (28 bytes, or 14 with a 16-bit operand size),

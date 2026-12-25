@@ -1720,6 +1720,9 @@ pub fn ReadFile(
     // thread starved while its program thread held the turn through ~20 network reads (issue
     // 1880). Guest memory is written only with the turn held again.
     let mut local = crate::gil::threaded();
+    if nNumberOfBytesToRead != 0 {
+        runtime::tso_bulk_release();
+    }
     while let Some(rest) = buf.get_mut(total..).filter(|r| !r.is_empty()) {
         let want = rest.len();
         let read = if local {
@@ -1763,6 +1766,11 @@ pub fn ReadFile(
         }
     }
     drop(kernel32);
+    if total != 0 {
+        // Order the bulk guest-buffer writes before completion stores (*lpNumberOfBytesRead,
+        // overlapped event, or subsequent guest flags).
+        runtime::tso_bulk_release();
+    }
     crate::idle::progress(crate::idle::Progress::Read);
     if lpOverlapped.addr != 0 {
         // Wine: reading nothing at the end of the file is STATUS_END_OF_FILE, which an
@@ -1832,6 +1840,9 @@ pub fn WriteFile(
             // With a console, its screen buffer gets the bytes too (Wine: WriteFile on a
             // console handle is WriteConsoleA, kernelbase/file.c WriteFile -> console.c).
             let buf = buf.to_vec();
+            if nNumberOfBytesToWrite != 0 {
+                runtime::tso_bulk_acquire();
+            }
             super::console::write_file(hFile, &buf);
         }
         return written(ctx);
@@ -1841,6 +1852,9 @@ pub fn WriteFile(
             crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
         {
             let buf = buf.to_vec();
+            if nNumberOfBytesToWrite != 0 {
+                runtime::tso_bulk_acquire();
+            }
             super::console::write_file(hFile, &buf);
         }
         return written(ctx);
@@ -1891,6 +1905,9 @@ pub fn WriteFile(
     }
     match file.write_all(buf) {
         Ok(()) => {
+            if nNumberOfBytesToWrite != 0 {
+                runtime::tso_bulk_acquire();
+            }
             drop(kernel32);
             if nNumberOfBytesToWrite != 0 {
                 use super::change::*;

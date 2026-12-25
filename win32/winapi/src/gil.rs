@@ -997,7 +997,11 @@ pub fn install() {
         DEPTH.set(1);
     }
     if parallel() {
-        // The interpreter's locked instructions become atomic only now (interp_isa locked_step).
+        // On x86/x86-64 hosts, hardware gives TSO; keep setting atomic_locked(true) at install.
+        // On non-TSO hosts (ARM64/Wasm32), keep ATOMIC_LOCKED (@tcir_parallel) at 0 until the
+        // first guest thread is spawned (`thread_created`) so single-threaded runs pay zero
+        // software-TSO overhead (Layer 1 lazy 0 -> 1 transition).
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         runtime::interrupt::set_atomic_locked(true);
         runtime::interrupt::set_guest_hooks(guest_enter, guest_leave);
         runtime::interrupt::set_safepoint_hook(safepoint);
@@ -1986,6 +1990,11 @@ pub fn first_thread() {
 /// Returns the new thread's first ticket with deterministic turns (taken now, by the creator,
 /// which holds the turn; see `parked`), for `thread_body`.
 pub fn thread_created() -> u64 {
+    if parallel() {
+        // Layer 1 lazy 0 -> 1 transition on non-TSO hosts (SeqCst before host::spawn_thread so
+        // both parent and child immediately see @tcir_parallel == 1).
+        runtime::interrupt::set_atomic_locked(true);
+    }
     OTHERS.fetch_add(1, Ordering::Relaxed);
     if !parked::on() {
         return 0;
@@ -2051,6 +2060,41 @@ mod tests {
         in_own_process("gil::tests::nested_parallel_entries_lock_once", || {
             nested_entries(true);
         });
+    }
+
+    /// Layer 1 lazy 0 -> 1 transition: in parallel mode on non-TSO hosts, `atomic_locked()`
+    /// stays false after `install()` until the first `thread_created()`, then flips to true.
+    /// On x86/x86-64 it is already true after `install()`.
+    #[test]
+    fn lazy_parallel_transition_on_first_thread() {
+        in_own_process(
+            "gil::tests::lazy_parallel_transition_on_first_thread",
+            || {
+                // SAFETY: in its own process, before starting the watchdog.
+                unsafe { envvar::set_var("THESEUS_THREADS", "parallel") };
+                watchdog(20);
+                assert!(super::parallel());
+                super::install();
+                if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+                    assert!(runtime::interrupt::atomic_locked());
+                } else {
+                    assert!(
+                        !runtime::interrupt::atomic_locked(),
+                        "non-TSO host must stay at @tcir_parallel == 0 before first CreateThread"
+                    );
+                }
+                let ticket = super::thread_created();
+                assert!(
+                    runtime::interrupt::atomic_locked(),
+                    "@tcir_parallel must be 1 after first thread_created()"
+                );
+                super::thread_failed(ticket);
+                assert!(
+                    runtime::interrupt::atomic_locked(),
+                    "@tcir_parallel stays 1 monotonically"
+                );
+            },
+        );
     }
 
     /// Ends the test process if it deadlocks: the turn never comes back.

@@ -315,7 +315,11 @@ impl<'a> Memory<'a> {
         let addr = fold(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
-            return T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
+            let v = T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
+            if cfg!(feature = "tso-atomic") {
+                tso_fence(std::sync::atomic::Ordering::Acquire);
+            }
+            return v;
         }
         // Safety: natively base..base + 4 GiB + SLACK is allocated; on wasm see the struct.
         let p = unsafe { self.base().add(addr as usize) };
@@ -323,6 +327,9 @@ impl<'a> Memory<'a> {
             if let Some(v) = ordered_read::<T>(p) {
                 return v;
             }
+            let v = unsafe { (p as *const T).read_unaligned() };
+            tso_fence(std::sync::atomic::Ordering::Acquire);
+            return v;
         }
         unsafe { std::ptr::read_unaligned(p as *const T) }
     }
@@ -339,14 +346,20 @@ impl<'a> Memory<'a> {
         let addr = fold(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
+            if cfg!(feature = "tso-atomic") {
+                tso_fence(std::sync::atomic::Ordering::Release);
+            }
             val.write_to(&mut self.bytes[addr..addr + std::mem::size_of::<T>()])
                 .unwrap();
             return;
         }
         // Safety: as in read.
         let p = unsafe { self.base().add(addr as usize) };
-        if cfg!(feature = "tso-atomic") && ordered_write(p, &val) {
-            return;
+        if cfg!(feature = "tso-atomic") {
+            if ordered_write(p, &val) {
+                return;
+            }
+            tso_fence(std::sync::atomic::Ordering::Release);
         }
         unsafe { std::ptr::write_unaligned(p as *mut T, val) }
     }
@@ -374,7 +387,11 @@ impl<'a> Memory<'a> {
         self.check_access(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
-            return T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
+            let v = T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
+            if cfg!(feature = "tso-atomic") {
+                tso_fence(std::sync::atomic::Ordering::Acquire);
+            }
+            return v;
         }
         // Safety: as in read.
         let p = unsafe { self.base().add(addr as usize) };
@@ -382,6 +399,9 @@ impl<'a> Memory<'a> {
             if let Some(v) = ordered_read::<T>(p) {
                 return v;
             }
+            let v = unsafe { (p as *const T).read_unaligned() };
+            tso_fence(std::sync::atomic::Ordering::Acquire);
+            return v;
         }
         unsafe { std::ptr::read_unaligned(p as *const T) }
     }
@@ -392,14 +412,20 @@ impl<'a> Memory<'a> {
         self.check_access(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
+            if cfg!(feature = "tso-atomic") {
+                tso_fence(std::sync::atomic::Ordering::Release);
+            }
             val.write_to(&mut self.bytes[addr..addr + std::mem::size_of::<T>()])
                 .unwrap();
             return;
         }
         // Safety: as in read.
         let p = unsafe { self.base().add(addr as usize) };
-        if cfg!(feature = "tso-atomic") && ordered_write(p, &val) {
-            return;
+        if cfg!(feature = "tso-atomic") {
+            if ordered_write(p, &val) {
+                return;
+            }
+            tso_fence(std::sync::atomic::Ordering::Release);
         }
         unsafe { std::ptr::write_unaligned(p as *mut T, val) }
     }
@@ -645,7 +671,14 @@ impl Memory<'_> {
         let (mut want, mut put) = (expected, new);
         loop {
             match self.atomic_cas(addr, want, put) {
-                Ok(v) => return v,
+                Ok(v) => {
+                    // A success on a value other than `expected` is the write-back's.
+                    #[cfg(test)]
+                    if v != expected {
+                        test_hooks::count(&test_hooks::WRITE_BACKS);
+                    }
+                    return v;
+                }
                 Err(cur) if cur == expected => (want, put) = (expected, new),
                 Err(cur) => (want, put) = (cur, cur),
             }
@@ -753,6 +786,142 @@ mod atomic_tests {
         }
     }
 
+    /// cmpxchg's failed compare stores the value it read back, as x86's locked cmpxchg does
+    /// (issue 2846). On an x86 host the stress test above passes without it (a failed lock
+    /// cmpxchg is a full barrier there), so this counts the write-backs: one per failed compare,
+    /// none for a match, aligned and misaligned (the split-lock path), each width.
+    #[test]
+    fn cmpxchg_failure_writes_back() {
+        use super::test_hooks::{WRITE_BACKS, get};
+        let mut mem = Memory::leak_new(0x10000);
+        mem.null_page = false;
+        fn check<T>(mem: &mut Memory, addr: u32, seen: T, other: T, new: T)
+        where
+            T: super::AtomicWord + std::fmt::Debug,
+        {
+            mem.write::<T>(addr, seen);
+            let n = get(&WRITE_BACKS);
+            assert_eq!(mem.atomic_cmpxchg::<T>(addr, other, new), seen);
+            assert_eq!(
+                mem.read::<T>(addr),
+                seen,
+                "failed cmpxchg at {addr:#x} changed the word"
+            );
+            assert_eq!(
+                get(&WRITE_BACKS),
+                n + 1,
+                "failed cmpxchg at {addr:#x}: no write-back"
+            );
+            assert_eq!(mem.atomic_cmpxchg::<T>(addr, seen, new), seen);
+            assert_eq!(
+                mem.read::<T>(addr),
+                new,
+                "cmpxchg at {addr:#x} didn't store"
+            );
+            assert_eq!(
+                get(&WRITE_BACKS),
+                n + 1,
+                "matching cmpxchg at {addr:#x} wrote back"
+            );
+        }
+        for addr in [0x1000u32, 0x2001] {
+            check::<u32>(&mut mem, addr, 9, 1, 5);
+            check::<u16>(&mut mem, addr + 0x10, 0x1234, 0, 7);
+            check::<u64>(&mut mem, addr + 0x20, 1 << 40, 3, 4);
+        }
+        check::<u8>(&mut mem, 0x3003, 0xaa, 0x55, 1);
+    }
+
+    /// tso-atomic: a guest access that isn't one aligned 1/2/4/8-byte atomic (misaligned, 3 or
+    /// 16 bytes, a slice past SLACK) gets an acquire fence after a read and a release fence
+    /// before a write; an aligned word gets none (its own acquire/release). Without the feature
+    /// nothing is fenced. Through read/write and read_low/write_low; values round-trip.
+    #[test]
+    fn tso_fences_where_no_ordered_access() {
+        use super::test_hooks::{ACQUIRE_FENCES, RELEASE_FENCES, get};
+        let mut mem = Memory::leak_new(0x10000);
+        mem.null_page = false;
+        let on = cfg!(feature = "tso-atomic") as u32;
+        fn check<T>(mem: &mut Memory, addr: u32, v: T, fenced: u32)
+        where
+            T: super::MemRead + super::MemWrite + Copy + PartialEq + std::fmt::Debug,
+        {
+            for low in [false, true] {
+                let (a, r) = (get(&ACQUIRE_FENCES), get(&RELEASE_FENCES));
+                if low {
+                    mem.write_low::<T>(addr, v);
+                } else {
+                    mem.write::<T>(addr, v);
+                }
+                assert_eq!(
+                    get(&RELEASE_FENCES),
+                    r + fenced,
+                    "write at {addr:#x} (low {low})"
+                );
+                assert_eq!(get(&ACQUIRE_FENCES), a, "write at {addr:#x} (low {low})");
+                let got = if low {
+                    mem.read_low::<T>(addr)
+                } else {
+                    mem.read::<T>(addr)
+                };
+                assert_eq!(got, v, "read at {addr:#x} (low {low})");
+                assert_eq!(
+                    get(&ACQUIRE_FENCES),
+                    a + fenced,
+                    "read at {addr:#x} (low {low})"
+                );
+                assert_eq!(
+                    get(&RELEASE_FENCES),
+                    r + fenced,
+                    "read at {addr:#x} (low {low})"
+                );
+            }
+        }
+        // Aligned words: ordered_read/ordered_write, no fence.
+        check::<u8>(&mut mem, 0x1001, 0x5a, 0);
+        check::<u16>(&mut mem, 0x1002, 0x1234, 0);
+        check::<u32>(&mut mem, 0x1004, 0x1234_5678, 0);
+        check::<u64>(&mut mem, 0x1008, 0x0102_0304_0506_0708, 0);
+        // Misaligned words, odd and wide sizes, a slice past SLACK: fenced.
+        check::<u16>(&mut mem, 0x1101, 0x1234, on);
+        check::<u32>(&mut mem, 0x1203, 0x1234_5678, on);
+        check::<u64>(&mut mem, 0x1305, 0x0102_0304_0506_0708, on);
+        check::<[u8; 3]>(&mut mem, 0x1400, [1, 2, 3], on);
+        check::<u128>(
+            &mut mem,
+            0x1500,
+            0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+            on,
+        );
+        check::<[u8; 80]>(&mut mem, 0x1600, [0xc3; 80], on);
+    }
+
+    /// Bulk guest-memory ops (`rep_movs32`, `rep_stos32`, `fxsave`/`fxrstor`) emit release
+    /// fences before bulk writes and acquire fences after bulk reads when `bulk_tso_needed()`.
+    #[test]
+    fn bulk_ops_fence_under_tso() {
+        use super::test_hooks::{ACQUIRE_FENCES, RELEASE_FENCES, get};
+        let mut ctx = crate::test_context();
+        let need = super::bulk_tso_needed() as u32;
+        // rep movsd (bulk copy_within)
+        ctx.cpu.regs.esi = 0x2000;
+        ctx.cpu.regs.edi = 0x3000;
+        ctx.cpu.regs.ecx = 16;
+        let (a, r) = (get(&ACQUIRE_FENCES), get(&RELEASE_FENCES));
+        ctx.rep_movs32(4, 0);
+        assert_eq!(get(&RELEASE_FENCES), r + need, "rep_movs32 release");
+        assert_eq!(get(&ACQUIRE_FENCES), a + need, "rep_movs32 acquire");
+
+        // rep stosd (bulk fill)
+        ctx.cpu.regs.edi = 0x3000;
+        ctx.cpu.regs.eax = 0x1122_3344;
+        ctx.cpu.regs.ecx = 16;
+        let (a, r) = (get(&ACQUIRE_FENCES), get(&RELEASE_FENCES));
+        ctx.rep_stos32(4);
+        assert_eq!(get(&RELEASE_FENCES), r + need, "rep_stos32 release");
+        assert_eq!(get(&ACQUIRE_FENCES), a, "rep_stos32 acquire");
+    }
+
     /// swap and cmpxchg return the old value; cmpxchg stores only on a match; the narrow types
     /// touch only their own bytes.
     #[test]
@@ -770,6 +939,76 @@ mod atomic_tests {
         assert_eq!(mem.read::<u32>(0x200), 0x1122_3244);
         assert_eq!(mem.atomic_swap::<u16>(0x203, 0xabcd), 0x0011); // misaligned
         assert_eq!(mem.read::<u8>(0x204), 0xab);
+    }
+}
+
+/// tso-atomic: the fence for a guest access ordered_read/ordered_write can't make one atomic
+/// (misaligned, or not 1, 2, 4 or 8 bytes: SSE's 16, a fetch's 15, a slice past SLACK): an
+/// acquire fence after such a read, a release fence before such a write, so it keeps x86's
+/// order with the accesses around it (issue 2847). Ordering only, not single-copy atomicity,
+/// which x86 doesn't give a split-line or wider-than-8-byte access either.
+#[inline(always)]
+fn tso_fence(order: std::sync::atomic::Ordering) {
+    std::sync::atomic::fence(order);
+    #[cfg(test)]
+    test_hooks::count(match order {
+        std::sync::atomic::Ordering::Acquire => &test_hooks::ACQUIRE_FENCES,
+        _ => &test_hooks::RELEASE_FENCES,
+    });
+}
+
+/// Whether a non-atomic bulk guest memory operation (`rep movs`/`stos`, `fsave`/`fxsave`,
+/// WinAPI raw slice transfers) must emit explicit release/acquire fences to maintain x86-TSO
+/// ordering. Always false on default x86/x86-64 builds (hardware TSO). Enabled whenever
+/// `tso-atomic` is built or when parallel guest threads are active (`atomic_locked()`) on
+/// non-TSO hosts (ARM64, Wasm32).
+#[inline(always)]
+pub fn bulk_tso_needed() -> bool {
+    cfg!(feature = "tso-atomic")
+        || (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+            && crate::interrupt::atomic_locked())
+}
+
+/// Emit a `Release` fence before a bulk guest-memory write when `bulk_tso_needed()`.
+#[inline(always)]
+pub fn tso_bulk_release() {
+    if bulk_tso_needed() {
+        tso_fence(std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Emit an `Acquire` fence after a bulk guest-memory read when `bulk_tso_needed()`.
+#[inline(always)]
+pub fn tso_bulk_acquire() {
+    if bulk_tso_needed() {
+        tso_fence(std::sync::atomic::Ordering::Acquire);
+    }
+}
+
+/// Test-only counts of what an x86 host can't show (issue 2887): a failed cmpxchg's write-back
+/// and tso-atomic's fences change no value there (a failed lock cmpxchg is a full barrier, x86
+/// loads and stores are ordered anyway), so a test that deletes one still passes a stress run.
+/// Per thread, so parallel tests don't see each other's.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    thread_local! {
+        /// atomic_cmpxchg's write-backs that stored (the CAS of the value seen succeeded).
+        pub static WRITE_BACKS: Cell<u32> = const { Cell::new(0) };
+        /// tso_fence(Acquire) calls.
+        pub static ACQUIRE_FENCES: Cell<u32> = const { Cell::new(0) };
+        /// tso_fence(Release) calls.
+        pub static RELEASE_FENCES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub fn count(c: &'static LocalKey<Cell<u32>>) {
+        c.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn get(c: &'static LocalKey<Cell<u32>>) -> u32 {
+        c.with(|c| c.get())
     }
 }
 
