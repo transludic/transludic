@@ -2965,7 +2965,7 @@ pub fn ExtTextOutW(
     c: u32,
     lpDx: u32,
 ) -> bool {
-    if c > i32::MAX as u32 {
+    if c > i32::MAX as u32 || (options & ETO_PDY != 0 && lpDx == 0) {
         return false;
     }
     if options & ETO_GLYPH_INDEX != 0 {
@@ -3003,7 +3003,7 @@ pub fn ExtTextOutA(
     c: u32,
     lpDx: u32,
 ) -> bool {
-    if c > i32::MAX as u32 {
+    if c > i32::MAX as u32 || (options & ETO_PDY != 0 && lpDx == 0) {
         return false;
     }
     if options & ETO_GLYPH_INDEX != 0 {
