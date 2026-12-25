@@ -1628,6 +1628,30 @@ pub(super) fn view_of(addr: u32) -> Option<(u32, u32, u32)> {
         .map(|&(v, base, prot)| (v, base.wrapping_add(size_of(base)).wrapping_sub(v), prot))
 }
 
+/// File paths of live file-backed mapped views: `(view_addr, len, path)`.
+static VIEW_PATHS: Mutex<Vec<(u32, u32, String)>> = Mutex::new(Vec::new());
+
+/// The host/Windows file path backing a file-mapped view covering `addr`, if any.
+pub(super) fn mapped_view_path(addr: u32) -> Option<String> {
+    VIEW_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|&&(v, len, _)| addr >= v && addr.wrapping_sub(v) < len)
+        .map(|(_, _, p)| p.clone())
+}
+
+/// Whether `addr` lies in a paging-file-backed shared memory view.
+pub(super) fn is_shared_view(addr: u32) -> bool {
+    let shared_views = SHARED_VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let size_of = |base: u32| shared().iter().find(|e| e.0 == base).map_or(0, |e| e.1);
+    shared_views
+        .iter()
+        .any(|&(v, base, _)| v <= addr && addr >= base && addr.wrapping_sub(base) < size_of(base))
+}
+
 /// Whether `addr` is in a view of a file's mapping (an image's too), not the paging file's.
 pub(super) fn file_view(addr: u32) -> bool {
     VIEWS
@@ -2117,15 +2141,24 @@ fn map_view_internal(
         read_file_at(file, offset, buf);
     }
     let _ = file.seek(SeekFrom::Start(pos));
+    let view_path =
+        super::file::handle_path(file_h.to_raw()).map(|p| p.to_string_lossy().into_owned());
     super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
     drop(k);
     let mapped_len = runtime::round_to_page(alloc_len);
+    let view_len = if layout_image { mapped_len } else { alloc_len };
+    if let Some(path) = view_path {
+        VIEW_PATHS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((addr, view_len, path));
+    }
     VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((
             addr,
-            if layout_image { mapped_len } else { alloc_len },
+            view_len,
             desc,
             view_protection(dwDesiredAccess),
             image,
@@ -2173,6 +2206,10 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     {
         let (addr, len, desc, _, _) = views.remove(i);
         drop(views);
+        VIEW_PATHS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&(v, _, _)| v != addr);
         super::k32file3::view_unmapped(addr);
         // A view's VirtualProtect ends with it (issue 1515).
         super::system::forget_protections(addr, len);
