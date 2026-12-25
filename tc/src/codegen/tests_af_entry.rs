@@ -243,10 +243,10 @@ fn af_modes_cross_function_and_split_chunks() {
     assert!(!entry.contains(&0x2070) && !ret.contains(&0x2070));
 }
 
-/// `callflags::marks` rejects undefined AF reads after an indirect call (`call eax; aaa` and
-/// `call eax; clc; daa`) just as it rejects undefined CF/ZF reads.
+/// G2: `callflags::marks` leaves AF out of undefined-flag refusals so programs with an AF-only
+/// read after an indirect call (`call eax; aaa` or `call eax; clc; daa`) still build cleanly.
 #[test]
-fn callflags_rejects_undefined_af_after_indirect_call() {
+fn callflags_allows_undefined_af_after_indirect_call() {
     for (name, bytes) in [
         ("call_eax_aaa", &[0xffu8, 0xd0, 0x37, 0xc3][..]),
         ("call_eax_clc_daa", &[0xffu8, 0xd0, 0xf8, 0x27, 0xc3][..]),
@@ -289,11 +289,12 @@ fn callflags_rejects_undefined_af_after_indirect_call() {
         let mut ir = Ir::default();
         ir.regions
             .push(cg.try_ir(&part.funcs[0], &part, &blocks).expect("lowered"));
-        let err = callflags::marks(&ir, &part, &blocks, &[], &[], None, &HashMap::new(), None)
-            .expect_err(&format!("{name}: expected undefined AF read error"));
+        let marks = callflags::marks(&ir, &part, &blocks, &[], &[], None, &HashMap::new(), None)
+            .unwrap_or_else(|e| panic!("{name}: expected build to succeed, got error: {e}"));
         assert!(
-            err.contains("AF") && err.contains("0x3000"),
-            "{name}: error should mention AF and call at 0x3000, got: {err}"
+            marks.warnings.is_empty(),
+            "{name}: expected no undefined-AF warning, got: {:?}",
+            marks.warnings
         );
     }
 }

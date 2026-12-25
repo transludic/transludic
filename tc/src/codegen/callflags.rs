@@ -437,7 +437,8 @@ impl<'a> Reads<'a> {
                 && open(f.entry)
                 && !direct_targets.contains(&f.entry)
             {
-                let bits = self.entry.get(&f.entry).copied().unwrap_or_default().read;
+                let bits =
+                    self.entry.get(&f.entry).copied().unwrap_or_default().read & !RflagsBits::AF;
                 if bits != 0 {
                     warnings.insert(format!(
                         "function {:#x}: {} read at entry of a pointer-called function, \
@@ -448,6 +449,9 @@ impl<'a> Reads<'a> {
                 }
             }
             let mut report = |i: &Instr, bits: u32, what: &str| {
+                // G2: leave AF out of undefined-flag refusals (AF after an opaque call is
+                // architectural noise like `lahf`/`pushfd` or unanalyzed data, not an ABI flag).
+                let bits = bits & !RflagsBits::AF;
                 if bits != 0 {
                     let what = format!(
                         "function {:#x}: {} read after the {what} at {:#x}, where nothing \
