@@ -7,12 +7,18 @@
 
 use runtime::Context;
 
+mod date;
+pub use date::*;
 mod errorinfo;
 pub use errorinfo::*;
 mod safearray;
 pub use safearray::*;
 mod variant;
 pub use variant::*;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_date.rs"]
+mod tests_date;
 
 #[cfg(test)]
 #[path = "oleaut32/tests_errorinfo.rs"]
