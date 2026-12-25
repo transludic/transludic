@@ -115,11 +115,19 @@ fn nt_map_view_of_sec_image_maps_full_size_of_image_and_sections() {
             assert_ne!(base, 0);
             assert_eq!(view_size, 0x3000);
 
-            // The full reported ViewSize must actually be mapped as MEM_IMAGE in VirtualQuery,
-            // including the section at RVA 0x2000 (beyond the 0x400-byte on-disk file!).
+            // Headers at `base` must report a 1-page PAGE_READONLY region (matching virtual.c:4298),
+            // and the `.data` section at RVA 0x2000 (beyond the 0x400-byte on-disk file) must also
+            // be mapped as MEM_IMAGE with AllocationBase == base.
             let mbi = 0x2200;
+            assert_eq!(VirtualQuery(&mut ctx, base, mbi, 28), 28);
+            assert_eq!(ctx.memory.read::<u32>(mbi + 4), base); // AllocationBase
+            assert_eq!(ctx.memory.read::<u32>(mbi + 12), 0x1000); // RegionSize (headers page)
+            assert_eq!(ctx.memory.read::<u32>(mbi + 20), PAGE_READONLY); // Protect
+            assert_eq!(ctx.memory.read::<u32>(mbi + 24), MEM_IMAGE); // Type
+
             assert_eq!(VirtualQuery(&mut ctx, base + 0x2000, mbi, 28), 28);
             assert_eq!(ctx.memory.read::<u32>(mbi + 4), base); // AllocationBase
+            assert_eq!(ctx.memory.read::<u32>(mbi + 12), 0x1000); // RegionSize (section page)
             assert_eq!(ctx.memory.read::<u32>(mbi + 16), 0x1000); // MEM_COMMIT
             assert_eq!(ctx.memory.read::<u32>(mbi + 24), MEM_IMAGE); // Type
 
