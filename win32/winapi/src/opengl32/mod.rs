@@ -47,6 +47,8 @@ mod tests_canvas_frames;
 #[cfg(test)]
 mod tests_clip_planes;
 #[cfg(test)]
+mod tests_initial_viewport;
+#[cfg(test)]
 mod tests_no_context;
 #[cfg(test)]
 mod tests_wgl_busy;
@@ -873,6 +875,17 @@ pub fn wglMakeCurrent(ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
         } else {
             contexts::make_current_on(hglrc, ctx.thread_id);
             front::reclaim_from_core();
+            // GL 1.1 spec 2.10.1 / 4.1.2 (Wine: dlls/win32u/opengl.c): on a context's first
+            // wglMakeCurrent to a window DC, initial viewport and scissor match the window's
+            // client rectangle (Wine tests/opengl.c:4327, 4503).
+            if let Some(hwnd) = pixelformat::dc_window(hdc)
+                && hwnd != 0
+            {
+                let r = crate::user32::client_rect_of(crate::user32::HWND::from_raw(hwnd));
+                let w = r.right.saturating_sub(r.left).max(0);
+                let h = r.bottom.saturating_sub(r.top).max(0);
+                front::init_viewport_scissor(w, h);
+            }
         }
     } else if gl1() {
         // A core context replaces the GL 1.x one.

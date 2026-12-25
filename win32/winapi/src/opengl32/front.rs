@@ -2180,6 +2180,23 @@ pub fn keep_viewport(v: [i32; 4]) {
     with(|g| g.viewport = Some(v));
 }
 
+/// Initialize a fresh context's viewport and scissor box to the target window's client rect
+/// on its first wglMakeCurrent (GL 1.1 spec 2.10.1, 4.1.2; Wine: tests/opengl.c:4327, 4503).
+pub fn init_viewport_scissor(w: i32, h: i32) {
+    let w = w.max(0);
+    let h = h.max(0);
+    change(|g| {
+        if g.viewport.is_none() {
+            g.viewport = Some([0, 0, w, h]);
+            g.r.viewport(0, 0, w, h);
+        }
+        if g.shadow.scissor.is_none() {
+            g.shadow.scissor = Some([0, 0, w, h]);
+            g.r.scissor(0, 0, w, h);
+        }
+    });
+}
+
 pub fn keep_depth_range(n: f64, f: f64) {
     with(|g| g.depth_range = [n.clamp(0., 1.), f.clamp(0., 1.)]);
 }
