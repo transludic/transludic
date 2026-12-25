@@ -1,9 +1,6 @@
 //! Debug/test lock-rank DAG and boundary assertion tests (`gil::lock_audit`).
 
-use super::{
-    blocking, check_held, enter, guest_enter, guest_leave, install, lock_audit, sleep, wait_until,
-    yield_now,
-};
+use super::{blocking, enter, guest_enter, lock_audit, sleep, wait_until, yield_now};
 use crate::test_util::{in_own_process, in_own_process_with_env};
 
 fn panic_message(err: Box<dyn std::any::Any + Send>) -> String {
@@ -165,57 +162,42 @@ fn wired_mappings_across_blocking_panics() {
 }
 
 #[test]
-fn strict_locks_panics_when_parallel_guest_reaches_state_without_lock() {
+fn strict_locks_enforces_ddraw_api_and_dinput_rank_dag() {
     in_own_process_with_env(
         concat!(
             module_path!(),
-            "::strict_locks_panics_when_parallel_guest_reaches_state_without_lock"
+            "::strict_locks_enforces_ddraw_api_and_dinput_rank_dag"
         ),
         &[
             ("THESEUS_THREADS", "parallel"),
             ("THESEUS_STRICT_LOCKS", "1"),
         ],
         || {
-            install();
-            check_held("allowed while holding lock");
-            let depth = guest_enter();
-            let err = std::panic::catch_unwind(|| {
-                check_held("user32 state");
-            })
-            .expect_err("expected THESEUS_STRICT_LOCKS panic");
-            let msg = panic_message(err);
-            assert!(
-                msg.contains("THESEUS_STRICT_LOCKS") && msg.contains("user32 state"),
-                "unexpected panic: {msg}"
-            );
-            guest_leave(depth);
-            check_held("allowed after guest_leave");
-        },
-    );
-}
+            // Valid ascending chain: DDRAW_API -> D3DIM -> D3DIM_BRIDGE -> DDRAW -> D3D6_D3D8 ->
+            // DINPUT -> USER32 -> GDI32 -> KERNEL32.
+            let _g_api = lock_audit::push(lock_audit::DDRAW_API, "ddraw::API_LOCK");
+            let _g_dim = lock_audit::push(lock_audit::D3DIM, "d3dim::STATE");
+            let _g_br = lock_audit::push(lock_audit::D3DIM_BRIDGE, "d3dim::bridge::BRIDGE");
+            let _g_dd = lock_audit::push(lock_audit::DDRAW, "ddraw::STATE");
+            let _g_d6 = lock_audit::push(lock_audit::D3D6_D3D8, "d3d6::STATE");
+            let _g_di = lock_audit::push(lock_audit::DINPUT, "dinput::STATE");
+            let _g_u = lock_audit::push(lock_audit::USER32, "user32::STATE");
+            let _g_g = lock_audit::push(lock_audit::GDI32, "gdi32::STATE");
+            let _g_k = lock_audit::push(lock_audit::KERNEL32, "kernel32::STATE");
+            drop((_g_k, _g_g, _g_u, _g_di, _g_d6, _g_dd, _g_br, _g_dim, _g_api));
 
-#[test]
-fn strict_locks_panics_inside_blocking_in_turn_mode() {
-    in_own_process_with_env(
-        concat!(
-            module_path!(),
-            "::strict_locks_panics_inside_blocking_in_turn_mode"
-        ),
-        &[("THESEUS_THREADS", "turn"), ("THESEUS_STRICT_LOCKS", "1")],
-        || {
-            install();
-            check_held("allowed in turn mode");
+            // Invalid reverse order: acquiring DDRAW_API while holding USER32 must panic.
+            let _g_u = lock_audit::push(lock_audit::USER32, "user32::STATE");
             let err = std::panic::catch_unwind(|| {
-                blocking(|| {
-                    check_held("ddraw state");
-                });
+                let _g_api = lock_audit::push(lock_audit::DDRAW_API, "ddraw::API_LOCK");
             })
-            .expect_err("expected THESEUS_STRICT_LOCKS panic inside blocking");
+            .expect_err("expected lock-order violation for USER32 -> DDRAW_API");
             let msg = panic_message(err);
             assert!(
-                msg.contains("THESEUS_STRICT_LOCKS") && msg.contains("ddraw state"),
+                msg.contains("lock_audit: rank inversion") && msg.contains("ddraw::API_LOCK"),
                 "unexpected panic: {msg}"
             );
+            drop(_g_u);
         },
     );
 }

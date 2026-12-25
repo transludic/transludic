@@ -558,7 +558,9 @@ pub fn enter_nolock(name: &'static str) -> Option<Enter> {
         if cfg!(test) || lock_stats::on() {
             NOLOCK.fetch_add(1, Ordering::Relaxed);
         }
-        if threaded() && !holding() {
+        // H97: only check suspension when a safepoint/suspend request is actually live (avoids
+        // per-call TLS + indirect hook call while another thread is self-suspended).
+        if runtime::interrupt::SAFEPOINT_REQUESTS.load(Ordering::Relaxed) != 0 && !holding() {
             park_if_suspended();
         }
         None
@@ -1126,79 +1128,6 @@ mod owner {
 #[cfg(any(debug_assertions, test))]
 pub fn owns_turn() -> bool {
     GUEST.get() && owner::held()
-}
-
-/// Parallel mode: winapi state reached by a guest thread without the lock (an entry into
-/// winapi that bypasses the builtins' wrappers). Logged the first few times per `what`, with
-/// where from, then counted (THESEUS_THREAD_STATS).
-///
-/// In debug/test builds with `THESEUS_STRICT_LOCKS=1`, panics immediately if a guest thread
-/// reaches protected state without `owns_turn()` (including inside `gil::blocking` or in parallel
-/// mode without the winapi lock).
-#[inline]
-pub fn check_held(what: &'static str) {
-    #[cfg(any(debug_assertions, test))]
-    if GUEST.get() && !ACQUIRING.get() && !owns_turn() {
-        check_held_strict(what);
-    }
-    // A translated init registers exports under the kernel32 lock before the loader has counted
-    // the modules. A diagnostic must never choose (and cache) the process mode while those notes
-    // are still arriving.
-    if MODE.get() != Some(&Mode::Parallel) || OWN.get() || !GUEST.get() || ACQUIRING.get() {
-        return;
-    }
-    check_held_report(what);
-}
-
-#[cfg(any(debug_assertions, test))]
-#[cold]
-#[inline(never)]
-fn check_held_strict(what: &'static str) {
-    if envvar::var("THESEUS_STRICT_LOCKS").as_deref() == Ok("1") {
-        let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let frames: Vec<&str> = bt
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.contains("winapi::") && !l.contains("gil::check_held"))
-            .take(6)
-            .collect();
-        panic!(
-            "THESEUS_STRICT_LOCKS: {what} reached without owns_turn(): {}",
-            frames.join(" <- ")
-        );
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn check_held_report(what: &'static str) {
-    static SEEN: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
-    let n = {
-        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-        match seen.iter_mut().find(|e| e.0 == what) {
-            Some(e) => {
-                e.1 = e.1.saturating_add(1);
-                e.1
-            }
-            None => {
-                seen.push((what, 1));
-                1
-            }
-        }
-    };
-    if n <= 3 || n.is_power_of_two() {
-        let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let frames: Vec<&str> = bt
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.contains("winapi::") && !l.contains("gil::check_held"))
-            .take(4)
-            .collect();
-        log::warn!(
-            "parallel: {what} without the winapi lock (#{n}): {}",
-            frames.join(" <- ")
-        );
-    }
 }
 
 /// Install the parallel mode's guest hooks (at load, before any guest code runs).

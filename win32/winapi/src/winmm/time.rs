@@ -118,7 +118,7 @@ pub fn timeSetEvent(
     let wake = publish_locked(&mut state);
     drop(state);
     if wake {
-        crate::kernel32::wake_one_parked();
+        crate::kernel32::wake_timer_waiters();
     }
     start_interrupts(ctx);
     id
@@ -130,7 +130,8 @@ static DUE: AtomicU32 = AtomicU32::new(0);
 
 /// Update `DUE` and `state.published_due` from `state.timers`, returning `true` only when the
 /// earliest deadline moves strictly earlier (or transitions from no timers to at least one) so
-/// the caller wakes a single parked wait thread after releasing `winmm::STATE` (H31).
+/// the caller wakes every parked timer-running wait thread after releasing `winmm::STATE` (H31,
+/// H83).
 fn publish_locked(state: &mut super::State) -> bool {
     let now = host::host().time();
     let first = state
@@ -159,7 +160,7 @@ fn remove_one_shot(id: u32) {
         publish_locked(&mut state)
     };
     if wake {
-        crate::kernel32::wake_one_parked();
+        crate::kernel32::wake_timer_waiters();
     }
 }
 
@@ -240,7 +241,7 @@ pub fn timeKillEvent(_ctx: &mut Context, uTimerID: u32) -> u32 {
     let removed = state.timers.len() < count;
     drop(state);
     if wake {
-        crate::kernel32::wake_one_parked();
+        crate::kernel32::wake_timer_waiters();
     }
     if removed {
         TIMERR_NOERROR
@@ -472,7 +473,7 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
         (due, wake)
     };
     if wake {
-        crate::kernel32::wake_one_parked();
+        crate::kernel32::wake_timer_waiters();
     }
     for id in due {
         // Skip a timer killed by an earlier callback of this pass. A one-shot timer stays set
@@ -492,7 +493,7 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
             (call.0, call.1, call.2, call.3, wake)
         };
         if wake {
-            crate::kernel32::wake_one_parked();
+            crate::kernel32::wake_timer_waiters();
         }
         RUNS.fetch_add(1, Ordering::Relaxed);
         // Preserve the interrupted thread's LastError across every timer action (Windows runs
@@ -613,7 +614,7 @@ pub(crate) fn hold_pass_with_a_due_timer(thread_id: u32, callback: u32) {
         publish_locked(&mut state)
     };
     if wake {
-        crate::kernel32::wake_one_parked();
+        crate::kernel32::wake_timer_waiters();
     }
 }
 

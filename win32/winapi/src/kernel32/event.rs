@@ -237,8 +237,8 @@ fn maybe_gil_signal() {
 pub(super) fn wake_thread_locked(k: &mut super::State, tid: u32) -> Vec<Arc<WaitNotify>> {
     k.parked_waiters
         .iter()
-        .filter(|(t, _)| *t == tid)
-        .filter_map(|(_, notify)| notify.bump_if_waiting())
+        .filter(|(t, _, _)| *t == tid)
+        .filter_map(|(_, notify, _)| notify.bump_if_waiting())
         .collect()
 }
 
@@ -263,34 +263,32 @@ pub(super) static PARKED_WAITERS_COUNT: AtomicU32 = AtomicU32::new(0);
 pub(super) static TEST_AFTER_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnMut(u32) + Send>>> =
     std::sync::Mutex::new(None);
 
-/// Wake one thread currently parked in a parallel wait so it recomputes its external timer
-/// deadline when an earlier winmm timer is published while wait threads are blocked (H31).
-/// Must be called with `winmm::STATE` dropped to preserve lock ordering.
-pub(crate) fn wake_one_parked() {
+/// Wake every thread currently parked in a parallel wait that runs timers (skipping waiters inside
+/// a critical section or timer callback) so each recomputes its external timer deadline when an
+/// earlier winmm timer is published while wait threads are blocked (H31, H83). Must be called with
+/// `winmm::STATE` dropped to preserve lock ordering.
+pub(crate) fn wake_timer_waiters() {
     std::sync::atomic::fence(Ordering::SeqCst);
     if PARKED_WAITERS_COUNT.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let wake = {
+    let wakes = {
         let k = lock();
-        k.parked_waiters
-            .iter()
-            .find_map(|(_, notify)| {
-                (notify.waiter_count() != 0)
-                    .then(|| notify.bump_if_waiting())
-                    .flatten()
-            })
-            .or_else(|| {
-                // Waiter registered in `parked_waiters` but has not yet incremented `waiters`:
-                // bumping `seq` makes its upcoming `wait(seen, ...)` return immediately.
-                k.parked_waiters.first().map(|(_, notify)| {
-                    notify.seq.fetch_add(1, Ordering::SeqCst);
-                    Arc::clone(notify)
-                })
-            })
+        let mut out: Vec<Arc<WaitNotify>> = Vec::new();
+        for (_, notify, runs_timers) in &k.parked_waiters {
+            if !*runs_timers {
+                continue;
+            }
+            if out.iter().any(|seen| Arc::ptr_eq(seen, notify)) {
+                continue;
+            }
+            notify.seq.fetch_add(1, Ordering::SeqCst);
+            out.push(Arc::clone(notify));
+        }
+        out
     };
-    if let Some(n) = wake {
-        n.wake_one_raw();
+    for n in wakes {
+        n.wake_all_raw();
     }
 }
 
@@ -998,7 +996,7 @@ impl Drop for ParallelWaitGuard<'_> {
             if let Some(i) = k
                 .parked_waiters
                 .iter()
-                .rposition(|(t, n)| *t == self.tid && Arc::ptr_eq(n, &self.notify))
+                .rposition(|(t, n, _)| *t == self.tid && Arc::ptr_eq(n, &self.notify))
             {
                 k.parked_waiters.remove(i);
                 PARKED_WAITERS_COUNT.fetch_sub(1, Ordering::SeqCst);
@@ -1139,8 +1137,9 @@ fn wait_handles_parallel(
         Vec::new()
     };
 
+    let timers = !crate::kernel32::in_critical_section() && !crate::winmm::in_timer();
     notify.waiters.fetch_add(1, Ordering::SeqCst);
-    k.parked_waiters.push((tid, Arc::clone(&notify)));
+    k.parked_waiters.push((tid, Arc::clone(&notify), timers));
     PARKED_WAITERS_COUNT.fetch_add(1, Ordering::SeqCst);
     let mut seen = notify.load_seq();
     let already_terminated = super::thread::is_terminated(tid);
@@ -1157,7 +1156,6 @@ fn wait_handles_parallel(
 
     let mut terminated = already_terminated;
     let dl = deadline(ms);
-    let timers = !crate::kernel32::in_critical_section();
     let r = if terminated {
         None
     } else {
@@ -1624,10 +1622,6 @@ fn wait_handles_held(
         deadline(ms),
         || {
             if timers && ms != 0 && !std::mem::take(&mut first) {
-                // H30: in parallel mode (including single-threaded waits before thread #2 is
-                // created), hold WINAPI_GIL around timer callbacks and the sound pump so a
-                // callback that spawns a second thread cannot race inside winapi.
-                let _g = crate::gil::parallel().then(|| crate::gil::enter("wait_timers"));
                 crate::winmm::run_timers(ctx);
                 crate::dsound::wait_pump(ctx);
             }

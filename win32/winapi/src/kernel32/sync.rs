@@ -481,16 +481,16 @@ pub fn InitializeSRWLock(ctx: &mut Context, SRWLock: u32) {
 }
 
 // Wine: dlls/ntdll/sync.c RtlAcquireSRWLockExclusive
-// Lock-free uncontended fast path in parallel mode (nolock, issue 2011); escalates to WINAPI_GIL
-// at rank 0 only when waiting.
+// Lock-free uncontended fast path in parallel mode (nolock, issue 2011); parks on per-lock
+// WaitNotify when contended.
 #[win32_derive::dllexport(nolock)]
 pub fn AcquireSRWLockExclusive(ctx: &mut Context, SRWLock: u32) {
     srw_acquire(ctx, SRWLock, true);
 }
 
 // Wine: dlls/ntdll/sync.c RtlAcquireSRWLockShared
-// Lock-free uncontended fast path in parallel mode (nolock, issue 2011); escalates to WINAPI_GIL
-// at rank 0 only when waiting.
+// Lock-free uncontended fast path in parallel mode (nolock, issue 2011); parks on per-lock
+// WaitNotify when contended.
 #[win32_derive::dllexport(nolock)]
 pub fn AcquireSRWLockShared(ctx: &mut Context, SRWLock: u32) {
     srw_acquire(ctx, SRWLock, false);
@@ -538,12 +538,12 @@ fn cv_sleep(
     release: impl FnOnce(&mut Context) -> u32,
     reacquire: impl FnOnce(&mut Context, u32),
 ) -> bool {
-    let seen = ctx.memory.read::<u32>(cv);
+    let seen = ctx.memory.atomic_load::<u32>(cv);
     let held = release(ctx);
     let deadline = (ms != u32::MAX).then(|| host::host().time().wrapping_add(ms));
     let woke = crate::gil::wait_until(
         deadline,
-        || (ctx.memory.read::<u32>(cv) != seen).then_some(()),
+        || (ctx.memory.atomic_load::<u32>(cv) != seen).then_some(()),
         || None,
     )
     .is_some();
@@ -556,7 +556,7 @@ fn cv_sleep(
 
 #[win32_derive::dllexport]
 pub fn InitializeConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
-    ctx.memory.write::<u32>(ConditionVariable, 0);
+    ctx.memory.atomic_store_relaxed::<u32>(ConditionVariable, 0);
 }
 
 #[win32_derive::dllexport]
@@ -606,9 +606,7 @@ pub fn WakeConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
 
 #[win32_derive::dllexport]
 pub fn WakeAllConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
-    let v = ctx.memory.read::<u32>(ConditionVariable);
-    ctx.memory
-        .write::<u32>(ConditionVariable, v.wrapping_add(1));
+    ctx.memory.atomic_fetch_add::<u32>(ConditionVariable, 1);
     crate::gil::signal();
 }
 

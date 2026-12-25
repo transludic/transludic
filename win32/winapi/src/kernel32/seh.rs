@@ -223,48 +223,66 @@ fn dispatch_nested(
     let ptrs = state.wrapping_add(STATE_POINTERS);
     'dispatch: loop {
         // Phase 1: vectored exception handlers (stdcall(EXCEPTION_POINTERS *)).
-        let mut idx = 0usize;
-        loop {
-            let picked = {
-                let mut v = vectored();
-                let mut i = idx;
-                loop {
-                    match v.get_mut(i) {
-                        Some(e) if e.func == 0 => {
-                            crate::faked::faked!(
-                                "kernel32",
-                                "vectored exception handler NULL: skipped (Windows: an access violation in the dispatcher)"
-                            );
-                            i = i.saturating_add(1);
-                        }
-                        Some(e) => {
-                            e.count = e.count.saturating_add(1);
-                            break Some((e.handle, e.func));
-                        }
-                        None => break None,
-                    }
+        // Wine: dlls/ntdll/exception.c call_vectored_handlers: acquire the first handler's
+        // refcount under `vectored()`, and after each handler returns, release it and advance to
+        // + refcount the next handler atomically under ONE `vectored()` lock so a concurrent
+        // prepend cannot shift indices and run the same handler twice (H99).
+        let mut next = {
+            let mut v = vectored();
+            let mut found = None;
+            for e in v.iter_mut() {
+                if e.func == 0 {
+                    crate::faked::faked!(
+                        "kernel32",
+                        "vectored exception handler NULL: skipped (Windows: an access violation in the dispatcher)"
+                    );
+                    continue;
                 }
-            };
-            let Some((handle, func)) = picked else {
+                e.count = e.count.saturating_add(1);
+                found = Some((e.handle, e.func));
                 break;
-            };
+            }
+            found
+        };
+        while let Some((handle, func)) = next {
             ctx.memory
                 .write::<u32>(state.wrapping_add(STATE_VEH), handle);
             ctx.cpu.regs.esp = base;
             let f = ctx.indirect32(func);
             let res = ctx.call_seh_handler(f, &[ptrs]);
-            let (next_idx, free) = {
+            let want_next =
+                matches!(res, Ok(())) && ctx.cpu.regs.eax != EXCEPTION_CONTINUE_EXECUTION;
+            let (following, free) = {
                 let mut v = vectored();
                 match v.iter().position(|e| e.handle == handle) {
                     Some(i) => {
-                        if release(&mut v, i) {
+                        let (start, free) = if release(&mut v, i) {
                             v.remove(i);
                             (i, true)
                         } else {
                             (i.saturating_add(1), false)
-                        }
+                        };
+                        let following = if want_next {
+                            let mut found = None;
+                            for e in v.iter_mut().skip(start) {
+                                if e.func == 0 {
+                                    crate::faked::faked!(
+                                        "kernel32",
+                                        "vectored exception handler NULL: skipped (Windows: an access violation in the dispatcher)"
+                                    );
+                                    continue;
+                                }
+                                e.count = e.count.saturating_add(1);
+                                found = Some((e.handle, e.func));
+                                break;
+                            }
+                            found
+                        } else {
+                            None
+                        };
+                        (following, free)
                     }
-                    None => (v.len(), false),
+                    None => (None, false),
                 }
             };
             if free {
@@ -284,7 +302,7 @@ fn dispatch_nested(
                         }
                         return DispatchResult::Transfer(eip);
                     }
-                    idx = next_idx;
+                    next = following;
                 }
             }
         }
@@ -433,7 +451,7 @@ pub fn AddVectoredExceptionHandler(ctx: &mut Context, First: u32, Handler: u32) 
 #[win32_derive::dllexport]
 pub fn RemoveVectoredExceptionHandler(ctx: &mut Context, Handle: u32) -> u32 {
     // Wine: the reference goes; a handler that is running stays listed (and its block
-    // allocated) until it returns (veh_after_handler).
+    // allocated) until it returns and `dispatch_exception` releases the final reference.
     let (found, free) = {
         let mut v = vectored();
         match v.iter().position(|e| e.handle == Handle) {
