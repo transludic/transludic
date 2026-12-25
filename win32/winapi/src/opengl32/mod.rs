@@ -52,6 +52,8 @@ mod tests_initial_viewport;
 mod tests_no_context;
 #[cfg(test)]
 mod tests_wgl_busy;
+#[cfg(test)]
+mod tests_wgl_get_proc;
 mod texenv;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod texfloat_tests;
@@ -1172,9 +1174,15 @@ pub fn wglGetProcAddress(ctx: &mut Context, name: u32) -> u32 {
     // 1.1 with no GL extensions, so GL functions are NULL (1.1's own are opengl32 exports, never
     // returned here); its WGL extensions (opengl32_core's WGL_EXTENSIONS, how a program reaches
     // wglCreateContextAttribsARB) are given. A core context gets its GL 4.6 entry points.
-    // Wine: wgl.c wglGetProcAddress: NULL with no context current.
+    // Wine: wgl.c wglGetProcAddress: NULL with no context current, and NULL on a memory DC
+    // (Windows' generic bitmap renderer has no WGL extensions; tests/opengl.c:2679, 2681).
     if !crate::opengl32_core::active() && contexts::current() == 0 {
         log::trace!("wglGetProcAddress({name}): no context current");
+        return 0;
+    }
+    let cur_dc = STATE.lock().unwrap_or_else(|e| e.into_inner()).dc;
+    if !crate::opengl32_core::active() && pixelformat::dc_window(cur_dc) == Some(0) {
+        log::trace!("wglGetProcAddress({name}): memory DC has no extensions");
         return 0;
     }
     if !crate::opengl32_core::active() && !name.starts_with("wgl") {
