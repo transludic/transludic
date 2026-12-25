@@ -324,6 +324,10 @@ mod tests_same_file;
 #[path = "fs_tests_create_visible.rs"]
 mod tests_create_visible;
 
+#[cfg(test)]
+#[path = "tests_perf_fix1_fs.rs"]
+mod tests_perf_fix1_fs;
+
 #[cfg(not(target_family = "wasm"))]
 mod imp {
     use super::*;
@@ -1463,9 +1467,10 @@ mod mem {
             }
             let n = {
                 let mut live = lock(live);
+                let n = mem_write_at(&mut live.data, self.pos, buf)?;
                 live.dirty = true;
                 self.changed = true;
-                mem_write_at(&mut live.data, self.pos, buf)?
+                n
             };
             self.pos += n as u64;
             Ok(n)
