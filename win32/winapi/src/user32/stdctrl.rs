@@ -2,8 +2,54 @@
 //! dlls/user32/button.c ButtonWndProc_common).
 // provenance-file: wine-informed dlls/user32/static.c, dlls/user32/button.c
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
+
+thread_local! {
+    /// Re-entrancy guard: set only while `stdctrl::def` is forwarding to `DefWindowProcA/W`
+    /// so nested `SendMessage(hwnd, ...)` calls (e.g. `BM_CLICK` -> `WM_LBUTTONDOWN`) still
+    /// dispatch through `static_proc` / `button_proc`.
+    static IN_STDCTRL_DEF: Cell<bool> = const { Cell::new(false) };
+}
+
+struct StdCtrlDefGuard(bool);
+
+impl Drop for StdCtrlDefGuard {
+    fn drop(&mut self) {
+        IN_STDCTRL_DEF.with(|c| c.set(self.0));
+    }
+}
+
+fn def(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide: bool) -> u32 {
+    let prev = IN_STDCTRL_DEF.with(|c| c.replace(true));
+    let _guard = StdCtrlDefGuard(prev);
+    controls::def(ctx, hwnd, msg, w, l, wide)
+}
+
+/// Dispatch `DefWindowProcA/W` to `static_proc` or `button_proc` when `hwnd` is a builtin
+/// `"Static"` or `"Button"` window (keeping the class's `lpfnWndProc` at the guest-callable
+/// `DefWindowProc` address so direct guest calls and subclassing work without reserved thunks).
+pub(crate) fn maybe_dispatch(
+    ctx: &mut Context,
+    hwnd: u32,
+    msg: u32,
+    w: u32,
+    l: u32,
+    wide: bool,
+) -> Option<u32> {
+    if IN_STDCTRL_DEF.with(Cell::get) {
+        return None;
+    }
+    let class = super::wnd::class_name_of(hwnd)?;
+    if class.eq_ignore_ascii_case("static") {
+        return Some(static_proc(ctx, hwnd, msg, w, l, wide));
+    }
+    if class.eq_ignore_ascii_case("button") {
+        return Some(button_proc(ctx, hwnd, msg, w, l, wide));
+    }
+    None
+}
 
 use runtime::Context;
 
@@ -209,7 +255,7 @@ fn static_try_paint(ctx: &mut Context, hwnd: u32, full_style: u32) {
     crate::gdi32::SelectClipRgn(ctx, hdc, hrgn);
     let hbrush = send_ctlcolor_static(ctx, hwnd, hdc.to_raw());
     let style = full_style & SS_TYPEMASK;
-    if has_text_style(full_style) && hbrush != 0 && cw > 0 && ch > 0 {
+    if has_text_style(full_style) && style != SS_OWNERDRAW && hbrush != 0 && cw > 0 && ch > 0 {
         controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
     } else if style == SS_BITMAP {
         let _ = hbrush;
@@ -359,7 +405,7 @@ pub(crate) fn static_proc(
             if style == SS_ICON {
                 0
             } else {
-                controls::def(ctx, hwnd, msg, w, l, wide)
+                def(ctx, hwnd, msg, w, l, wide)
             }
         }
         WM_ERASEBKGND => 1,
@@ -370,7 +416,12 @@ pub(crate) fn static_proc(
                 let hrgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, cw, ch);
                 crate::gdi32::SelectClipRgn(ctx, hdc, hrgn);
                 let hbrush = send_ctlcolor_static(ctx, hwnd, w);
-                if has_text_style(full_style) && hbrush != 0 && cw > 0 && ch > 0 {
+                if has_text_style(full_style)
+                    && style != SS_OWNERDRAW
+                    && hbrush != 0
+                    && cw > 0
+                    && ch > 0
+                {
                     controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
                 }
                 crate::gdi32::SelectClipRgn(ctx, hdc, crate::HANDLE::null());
@@ -384,7 +435,12 @@ pub(crate) fn static_proc(
                         let hrgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, cw, ch);
                         crate::gdi32::SelectClipRgn(ctx, hdc, hrgn);
                         let hbrush = send_ctlcolor_static(ctx, hwnd, hdc.to_raw());
-                        if has_text_style(full_style) && hbrush != 0 && cw > 0 && ch > 0 {
+                        if has_text_style(full_style)
+                            && style != SS_OWNERDRAW
+                            && hbrush != 0
+                            && cw > 0
+                            && ch > 0
+                        {
                             controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
                         }
                         crate::gdi32::SelectClipRgn(ctx, hdc, crate::HANDLE::null());
@@ -514,11 +570,11 @@ pub(crate) fn static_proc(
                     _ => {}
                 }
             }
-            controls::def(ctx, hwnd, msg, w, l, wide)
+            def(ctx, hwnd, msg, w, l, wide)
         }
         WM_SETTEXT => {
             if has_text_style(full_style) {
-                let r = controls::def(ctx, hwnd, msg, w, l, wide);
+                let r = def(ctx, hwnd, msg, w, l, wide);
                 static_try_paint(ctx, hwnd, full_style);
                 r
             } else {
@@ -590,7 +646,7 @@ pub(crate) fn static_proc(
             static_try_paint(ctx, hwnd, full_style);
             res
         }
-        _ => controls::def(ctx, hwnd, msg, w, l, wide),
+        _ => def(ctx, hwnd, msg, w, l, wide),
     }
 }
 
@@ -649,7 +705,7 @@ pub(crate) fn button_proc(
         }
         WM_NCDESTROY => {
             forget_button(hwnd);
-            controls::def(ctx, hwnd, msg, w, l, wide)
+            def(ctx, hwnd, msg, w, l, wide)
         }
         WM_ERASEBKGND => {
             if btn_type == BS_OWNERDRAW && w != 0 {
@@ -879,14 +935,14 @@ pub(crate) fn button_proc(
             if btn_type == BS_GROUPBOX {
                 HTTRANSPARENT
             } else {
-                controls::def(ctx, hwnd, msg, w, l, wide)
+                def(ctx, hwnd, msg, w, l, wide)
             }
         }
         WM_SYSCOLORCHANGE => {
             super::InvalidateRect(ctx, h, Ptr::new(0), true);
             0
         }
-        _ => controls::def(ctx, hwnd, msg, w, l, wide),
+        _ => def(ctx, hwnd, msg, w, l, wide),
     }
 }
 

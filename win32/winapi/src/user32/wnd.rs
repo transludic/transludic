@@ -1564,9 +1564,16 @@ fn free_window(ctx: &mut Context, hwnd: u32, depth: u32) {
             free_window(ctx, child, depth.saturating_add(1));
         }
     }
+    let parent_to_erase = with_window(HWND::from_raw(hwnd), |w| {
+        (w.parent != 0 && w.visible).then_some(w.parent)
+    })
+    .flatten();
     state().windows.borrow_mut().destroying.insert(hwnd);
     send_message(ctx, hwnd, WM_NCDESTROY, 0, 0);
     forget_window(ctx, hwnd);
+    if let Some(p) = parent_to_erase {
+        super::InvalidateRect(ctx, HWND::from_raw(p), crate::Ptr::new(0), true);
+    }
 }
 
 /// Forget `hwnd`: its menu (for a window that isn't a child), properties, text, capture and

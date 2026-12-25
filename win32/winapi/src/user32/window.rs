@@ -972,6 +972,32 @@ pub fn UpdateWindow(ctx: &mut Context, hWnd: HWND) -> bool {
 
 /// Wine: dlls/user32/defwnd.c DefWindowProcA (win32u default_window_proc with ansi): the
 /// text messages in ANSI, the rest as DefWindowProcW.
+fn raw_wm(msg: &Result<WM, u32>) -> u32 {
+    match msg {
+        Ok(WM::ACTIVATE) => 0x6,
+        Ok(WM::SETFOCUS) => 0x7,
+        Ok(WM::PAINT) => 0xf,
+        Ok(WM::QUIT) => 0x12,
+        Ok(WM::SHOWWINDOW) => 0x18,
+        Ok(WM::ACTIVATEAPP) => 0x1c,
+        Ok(WM::KEYDOWN) => 0x100,
+        Ok(WM::KEYUP) => 0x101,
+        Ok(WM::CHAR) => 0x102,
+        Ok(WM::SYSKEYDOWN) => 0x104,
+        Ok(WM::SYSKEYUP) => 0x105,
+        Ok(WM::TIMER) => 0x113,
+        Ok(WM::MOUSEMOVE) => 0x200,
+        Ok(WM::LBUTTONDOWN) => 0x201,
+        Ok(WM::LBUTTONUP) => 0x202,
+        Ok(WM::RBUTTONDOWN) => 0x204,
+        Ok(WM::RBUTTONUP) => 0x205,
+        Ok(WM::MBUTTONDOWN) => 0x207,
+        Ok(WM::MBUTTONUP) => 0x208,
+        Ok(WM::MOUSEWHEEL) => 0x20a,
+        Err(r) => *r,
+    }
+}
+
 #[win32_derive::dllexport]
 pub fn DefWindowProcA(
     ctx: &mut Context,
@@ -980,6 +1006,11 @@ pub fn DefWindowProcA(
     wParam: u32,
     lParam: u32,
 ) -> u32 {
+    let raw = raw_wm(&msg);
+    if let Some(r) = super::stdctrl::maybe_dispatch(ctx, hWnd.to_raw(), raw, wParam, lParam, false)
+    {
+        return r;
+    }
     // (The text messages aren't WM variants: they come as Err.)
     if let Err(raw) = msg {
         if let Some(r) = default_text_message(ctx, hWnd.to_raw(), raw, wParam, lParam, true) {
@@ -1209,6 +1240,12 @@ pub fn DefWindowProcW(
     _wParam: u32,
     _lParam: u32,
 ) -> u32 {
+    let raw = raw_wm(&msg);
+    if let Some(r) =
+        super::stdctrl::maybe_dispatch(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam, true)
+    {
+        return r;
+    }
     if let Err(raw) = msg {
         if let Some(r) = default_text_message(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam, false) {
             return r;
@@ -1216,14 +1253,6 @@ pub fn DefWindowProcW(
     }
     // A dialog's push button under THE SWITCH's real mode clicks (dialog_canvas::button_proc;
     // switched off, None: the stand-in as before).
-    let raw = match &msg {
-        Ok(WM::LBUTTONDOWN) => 0x0201,
-        Ok(WM::LBUTTONUP) => 0x0202,
-        Ok(WM::KEYDOWN) => 0x0100,
-        Ok(WM::KEYUP) => 0x0101,
-        Ok(_) => 0,
-        Err(r) => *r,
-    };
     if let Some(r) = super::dialog_canvas::button_proc(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam)
     {
         return r;

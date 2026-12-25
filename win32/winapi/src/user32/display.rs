@@ -179,6 +179,15 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
             field(ctx, DM_PELSHEIGHT, 10),
             field(ctx, DM_DISPLAYFREQUENCY, 18),
         );
+        // Wine: dlls/win32u/sysparams.c change_display_settings: DM_POSITION + DM_PELSWIDTH=0 +
+        // DM_PELSHEIGHT=0 is a monitor detach request (succeeds as no-op on the sole primary).
+        let is_detach = (dm_fields & (DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT))
+            == (DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT)
+            && w == 0
+            && h == 0;
+        if is_detach {
+            return DISP_CHANGE_SUCCESSFUL;
+        }
         if (dm_fields & DM_BITSPERPEL != 0 && bpp == 0)
             || (dm_fields & DM_PELSWIDTH != 0 && w == 0)
             || (dm_fields & DM_PELSHEIGHT != 0 && h == 0)

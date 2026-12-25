@@ -33,8 +33,12 @@ fn sysparams_metrics_roundtrip_and_sync() {
             assert_eq!(ctx.memory.read::<i32>(ncm + 4), 1); // iBorderWidth
             assert_eq!(ctx.memory.read::<i32>(ncm + 8), 16); // iScrollWidth
             ctx.memory.write::<i32>(ncm + 8, 22);
+            ctx.memory.write::<i32>(ncm + 20, 20); // iCaptionHeight = 20 -> SM_CYCAPTION = 21
             assert!(SystemParametersInfoA(ctx, 42, 340, ncm, 0));
             assert_eq!(GetSystemMetrics(ctx, 2), 22); // SM_CXVSCROLL
+            assert_eq!(GetSystemMetrics(ctx, 4), 21); // SM_CYCAPTION
+            assert_eq!(GetSystemMetrics(ctx, 29), 29); // SM_CYMIN = 21 + 2 * 4
+            assert_eq!(GetSystemMetrics(ctx, 58), 26); // SM_CYMINIMIZED = 21 + 5
 
             // MINIMIZEDMETRICS round-trip & sync.
             let mm = 0x1_0400;

@@ -131,6 +131,16 @@ fn enum_display_devices_fills_id_and_key_and_ex_clamps_dmsize() {
             assert_eq!(ctx.memory.read::<u16>(dm + 36), 41);
             assert_eq!(ctx.memory.read::<u32>(dm + 40), 0x20 | 0x80);
             assert_eq!(ctx.memory.read::<u32>(dm + 108), 0);
+
+            // Detach request (DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT with w=0, h=0) succeeds.
+            ctx.memory.write::<[u8; 256]>(dm, [0; 256]);
+            ctx.memory.write::<u16>(dm + 36, 156);
+            ctx.memory
+                .write::<u32>(dm + 40, 0x20 | 0x8_0000 | 0x10_0000);
+            assert_eq!(
+                ChangeDisplaySettingsExA(ctx, adapter, dm, 0, 0x1 | 0x1000_0000, 0),
+                0
+            );
         },
     );
 }

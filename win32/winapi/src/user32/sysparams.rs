@@ -117,13 +117,13 @@ impl Default for NonClientMetrics {
             scroll_width: 16,
             scroll_height: 16,
             caption_width: 18,
-            caption_height: 19,
+            caption_height: 18,
             caption_font: LogFont::default(),
             sm_caption_width: 12,
             sm_caption_height: 15,
             sm_caption_font: LogFont::default(),
             menu_width: 18,
-            menu_height: 19,
+            menu_height: 18,
             menu_font: LogFont::default(),
             status_font: LogFont::default(),
             message_font: LogFont::default(),
@@ -284,33 +284,43 @@ pub(super) fn metric_override(index: u32) -> Option<i32> {
         // SM_SWAPBUTTON
         return Some(i32::from(super::unimpl::mouse_buttons_swapped_get()));
     }
-    with_params(|sp| match index {
-        2 => Some(sp.ncm.scroll_width),   // SM_CXVSCROLL
-        3 => Some(sp.ncm.scroll_height),  // SM_CYHSCROLL
-        4 => Some(sp.ncm.caption_height), // SM_CYCAPTION
-        15 => Some(sp.ncm.menu_height),   // SM_CYMENU
-        30 => Some(sp.ncm.caption_width), // SM_CXSIZE
-        31 => Some(sp.ncm.caption_height.saturating_sub(1).max(1)), // SM_CYSIZE
-        36 => Some(sp.double_clk_width),  // SM_CXDOUBLECLK
-        37 => Some(sp.double_clk_height), // SM_CYDOUBLECLK
-        38 => Some(sp.icon_h_spacing),    // SM_CXICONSPACING
-        39 => Some(sp.icon_v_spacing),    // SM_CYICONSPACING
-        40 => Some(i32::from(sp.menu_drop_alignment)), // SM_MENUDROPALIGNMENT
-        47 => Some(sp.mm.width.saturating_add(6).saturating_add(sp.mm.horz_gap)), // SM_CXMINSPACING
-        48 => Some(24i32.saturating_add(sp.mm.vert_gap)), // SM_CYMINSPACING
-        51 => Some(sp.ncm.sm_caption_height.saturating_add(1)), // SM_CYSMCAPTION
-        52 => Some(sp.ncm.sm_caption_width), // SM_CXSMSIZE
-        53 => Some(sp.ncm.sm_caption_height), // SM_CYSMSIZE
-        54 => Some(sp.ncm.menu_width),    // SM_CXMENUSIZE
-        55 => Some(sp.ncm.menu_height.saturating_sub(1).max(1)), // SM_CYMENUSIZE
-        56 => Some(sp.mm.arrange),        // SM_ARRANGE
-        57 => Some(sp.mm.width.saturating_add(6)), // SM_CXMINIMIZED
-        58 => Some(24),                   // SM_CYMINIMIZED
-        68 => Some(sp.drag_width),        // SM_CXDRAG
-        69 => Some(sp.drag_height),       // SM_CYDRAG
-        70 => Some(i32::from(sp.show_sounds)), // SM_SHOWSOUNDS
-        92 => Some(sp.ncm.padded_border_width), // SM_CXPADDEDBORDER
-        _ => None,
+    with_params(|sp| {
+        let cy_caption = sp.ncm.caption_height.saturating_add(1);
+        let cy_frame = sp.ncm.border_width.saturating_add(3);
+        let cy_min = cy_caption.saturating_add(cy_frame.saturating_mul(2));
+        let cy_minimized = cy_caption.saturating_add(5);
+        match index {
+            2 => Some(sp.ncm.scroll_width),                   // SM_CXVSCROLL
+            3 => Some(sp.ncm.scroll_height),                  // SM_CYHSCROLL
+            4 => Some(cy_caption),                            // SM_CYCAPTION
+            15 => Some(sp.ncm.menu_height.saturating_add(1)), // SM_CYMENU
+            20 => Some(sp.ncm.scroll_height),                 // SM_CYVSCROLL
+            21 => Some(sp.ncm.scroll_height),                 // SM_CXHSCROLL
+            29 | 35 => Some(cy_min),                          // SM_CYMIN, SM_CYMINTRACK
+            30 => Some(sp.ncm.caption_width),                 // SM_CXSIZE
+            31 => Some(sp.ncm.caption_height),                // SM_CYSIZE
+            32 | 33 => Some(cy_frame),                        // SM_CXFRAME, SM_CYFRAME
+            36 => Some(sp.double_clk_width),                  // SM_CXDOUBLECLK
+            37 => Some(sp.double_clk_height),                 // SM_CYDOUBLECLK
+            38 => Some(sp.icon_h_spacing),                    // SM_CXICONSPACING
+            39 => Some(sp.icon_v_spacing),                    // SM_CYICONSPACING
+            40 => Some(i32::from(sp.menu_drop_alignment)),    // SM_MENUDROPALIGNMENT
+            47 => Some(sp.mm.width.saturating_add(6).saturating_add(sp.mm.horz_gap)), // SM_CXMINSPACING
+            48 => Some(cy_minimized.saturating_add(sp.mm.vert_gap)), // SM_CYMINSPACING
+            51 => Some(sp.ncm.sm_caption_height.saturating_add(1)),  // SM_CYSMCAPTION
+            52 => Some(sp.ncm.sm_caption_width),                     // SM_CXSMSIZE
+            53 => Some(sp.ncm.sm_caption_height),                    // SM_CYSMSIZE
+            54 => Some(sp.ncm.menu_width),                           // SM_CXMENUSIZE
+            55 => Some(sp.ncm.menu_height),                          // SM_CYMENUSIZE
+            56 => Some(sp.mm.arrange),                               // SM_ARRANGE
+            57 => Some(sp.mm.width.saturating_add(6)),               // SM_CXMINIMIZED
+            58 => Some(cy_minimized),                                // SM_CYMINIMIZED
+            68 => Some(sp.drag_width),                               // SM_CXDRAG
+            69 => Some(sp.drag_height),                              // SM_CYDRAG
+            70 => Some(i32::from(sp.show_sounds)),                   // SM_SHOWSOUNDS
+            92 => Some(sp.ncm.padded_border_width),                  // SM_CXPADDEDBORDER
+            _ => None,
+        }
     })
 }
 
