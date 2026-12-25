@@ -246,6 +246,8 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_dup_mapping_access;
+#[cfg(test)]
 mod tests_env_a;
 #[cfg(test)]
 mod tests_env_defaults;

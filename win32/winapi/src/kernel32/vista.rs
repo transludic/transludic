@@ -1532,35 +1532,46 @@ static VIEWS: Mutex<Vec<(u32, u32, String, u32, bool)>> = Mutex::new(Vec::new())
 /// the view's protection.
 static SHARED_VIEWS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
-/// Access rights granted by a section protection or required by a view protection.
-// Wine: dlls/kernel32/tests/virtual.c map_prot_to_access, is_compatible_access
+/// Access rights granted by a section protection (without SECTION_QUERY, which MapViewOfFile
+/// does not require from a duplicated handle).
+// Wine: dlls/ntdll/unix/virtual.c virtual_map_section, dlls/kernel32/tests/virtual.c map_prot_to_access
 fn map_prot_to_access(prot: u32) -> u32 {
-    const SECTION_QUERY: u32 = 1;
     const SECTION_MAP_WRITE: u32 = 2;
     const SECTION_MAP_READ: u32 = 4;
     const SECTION_MAP_EXECUTE: u32 = 8;
     match prot & 0xff {
-        0x04 => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_QUERY,
-        0x40 => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE | SECTION_QUERY,
-        0x02 | 0x08 => SECTION_MAP_READ | SECTION_QUERY,
-        0x10 | 0x20 | 0x80 => SECTION_MAP_READ | SECTION_MAP_EXECUTE | SECTION_QUERY,
+        0x04 => SECTION_MAP_READ | SECTION_MAP_WRITE,
+        0x40 => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
+        0x02 | 0x08 => SECTION_MAP_READ,
+        0x10 | 0x20 | 0x80 => SECTION_MAP_READ | SECTION_MAP_EXECUTE,
         _ => 0,
+    }
+}
+
+/// Access rights required on the section handle for a view protection.
+// Wine: dlls/ntdll/unix/virtual.c virtual_map_section
+fn view_prot_to_access(prot: u32) -> u32 {
+    const SECTION_MAP_WRITE: u32 = 2;
+    const SECTION_MAP_READ: u32 = 4;
+    const SECTION_MAP_EXECUTE: u32 = 8;
+    match prot & 0xff {
+        0x01 | 0x02 | 0x08 => SECTION_MAP_READ,
+        0x04 => SECTION_MAP_WRITE,
+        0x10 | 0x20 | 0x80 => SECTION_MAP_READ | SECTION_MAP_EXECUTE,
+        0x40 => SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
+        _ => SECTION_MAP_READ,
     }
 }
 
 /// Whether a section created with `map_prot` (and optional duplicated-handle `handle_access`)
 /// allows `MapViewOfFile` with `desired_access`.
-// Wine: dlls/ntdll/unix/virtual.c NtMapViewOfSection / kernel32 tests virtual.c is_compatible_access
+// Wine: dlls/ntdll/unix/virtual.c virtual_map_section
 fn section_allows_view(map_prot: u32, handle_access: Option<u32>, desired_access: u32) -> bool {
-    const SECTION_MAP_READ: u32 = 4;
     let mut sec_access = map_prot_to_access(map_prot);
     if let Some(alias) = handle_access {
         sec_access &= alias;
     }
-    let mut view_access = map_prot_to_access(view_protection(desired_access));
-    if view_access == 0 {
-        view_access = SECTION_MAP_READ;
-    }
+    let view_access = view_prot_to_access(view_protection(desired_access));
     (view_access & sec_access) == view_access
 }
 
