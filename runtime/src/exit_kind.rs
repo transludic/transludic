@@ -15,17 +15,14 @@
 
 /// The number of the convention between tc's compiled code and this runtime. 1 (never written
 /// down) was EXIT_NEXT = 0 and EXIT_RET = 4; 2 loaded the call depth's offset from a global
-/// (`tcir_depth_off`); 3 had nothing of compiled code's below the call depth (`LEFT_OFF`).
-pub const ABI: u32 = 4;
+/// (`tcir_depth_off`); 3 had nothing of compiled code's below the call depth (`LEFT_OFF`);
+/// 4 used `LEFT_OFF` and `tcir_cold`; 5 returns word 0 for a normal return and drops `LEFT_OFF`.
+pub const ABI: u32 = 5;
 
 /// Where the call depth (`Context::depth`, a u32) is from the state pointer compiled code is
 /// given (`Context::cpu`'s address): just below it on every target, so a call's depth check is
 /// a load at a constant offset. machine.rs lays `Context` out so and asserts it.
 pub const DEPTH_OFF: i64 = -4;
-
-/// Where compiled code leaves the kind of a call's odd return for the body every such edge
-/// jumps to (theseus-jit llvm_body.rs `shared`; `Context::left`, a u32), from the state pointer.
-pub const LEFT_OFF: i64 = -8;
 
 /// The `ret` at `at` returned to `pc` (already popped).
 pub const EXIT_RET: u32 = 0;

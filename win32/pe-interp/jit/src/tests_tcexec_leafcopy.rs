@@ -14,11 +14,11 @@ use crate::{ir, llvm};
 
 const LEAF: u32 = CODE + SPAN;
 
-/// The constant `pc` argument of each jump in `text` to the body `name`.
+/// The constant `pc` argument of each call or jump in `text` to the body `name`.
 fn handed_to(text: &str, name: &str) -> BTreeSet<u32> {
     let to = format!(" @{name}(");
     text.lines()
-        .filter(|l| l.contains(" musttail call "))
+        .filter(|l| l.contains(" call "))
         .filter_map(|l| {
             let args = l.split_once(&to)?.1.split(')').next()?;
             let mut items = args.split(',').map(str::trim);

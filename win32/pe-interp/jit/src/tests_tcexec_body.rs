@@ -312,39 +312,165 @@ fn a_wild_return_leaves() {
 #[test]
 fn a_jump_back_to_an_outer_call() {
     let _serial = crate::tests_exec::serial();
-    let funs = vec![
-        b(|a| {
-            a.push(ebp)?;
-            a.mov(ebp, esp)?;
-            a.and(ecx, 3)?;
-            a.lea(edx, dword_ptr(esp - 4))?;
-            a.call(at(1) as u64)?;
-            a.xor(eax, 0x55)?;
-            a.mov(esp, ebp)?;
-            a.pop(ebp)?;
-            a.ret()
-        }),
-        // Calls itself ECX times, then goes back to the return of the outermost call.
-        b(|a| {
-            let mut out = a.create_label();
-            a.add(eax, ecx)?;
-            a.jecxz(out)?;
-            a.dec(ecx)?;
-            a.call(at(1) as u64)?;
-            a.add(eax, 0x1000)?;
-            a.ret()?;
-            a.set_label(&mut out)?;
-            a.mov(ecx, dword_ptr(edx))?;
-            a.lea(esp, dword_ptr(edx + 4))?;
-            a.jmp(ecx)
-        }),
-        // Not reached; keeps the module count at three.
-        b(|a| a.ret()),
-    ];
-    let Some(mut l) = link("body_longjmp", funs, vec![]) else {
+    let funs = || {
+        vec![
+            b(|a| {
+                a.push(ebp)?;
+                a.mov(ebp, esp)?;
+                a.and(ecx, 3)?;
+                a.lea(edx, dword_ptr(esp - 4))?;
+                a.call(at(1) as u64)?;
+                a.xor(eax, 0x55)?;
+                a.mov(esp, ebp)?;
+                a.pop(ebp)?;
+                a.ret()
+            }),
+            // Calls itself ECX times, then goes back to the return of the outermost call.
+            b(|a| {
+                let mut out = a.create_label();
+                a.add(eax, ecx)?;
+                a.jecxz(out)?;
+                a.dec(ecx)?;
+                a.call(at(1) as u64)?;
+                a.add(eax, 0x1000)?;
+                a.ret()?;
+                a.set_label(&mut out)?;
+                a.mov(ecx, dword_ptr(edx))?;
+                a.lea(esp, dword_ptr(edx + 4))?;
+                a.jmp(ecx)
+            }),
+            // Not reached; keeps the module count at three.
+            b(|a| a.ret()),
+        ]
+    };
+    let bytes = crate::tests_tcexec_fns::assemble(&funs()[0], CODE, "body_longjmp");
+    let next_pc = iced_x86::Decoder::with_ip(32, &bytes, CODE as u64, 0)
+        .into_iter()
+        .find(|i| i.flow_control() == iced_x86::FlowControl::Call)
+        .expect("call instruction")
+        .next_ip32();
+    let mut facts = llvm::BodyFacts::default();
+    facts.owners.insert(CODE, [(next_pc, (true, -4))].into());
+    let Some(mut l) = link_with(
+        "body_longjmp_owner",
+        funs(),
+        vec![],
+        &HashMap::new(),
+        facts,
+        None,
+    ) else {
         return;
     };
     l.run(DONE, none);
+}
+
+/// Review 4.1: `llvm_body.rs::come_back` must not hijack an `EXIT_JUMP` to `next` in an inner
+/// recursive activation when `ESP` belongs to an outer activation (longjmp out of recursion).
+/// Without owner facts it goes through the trampoline (2 entries); with owner facts the outer
+/// activation resumes locally (1 entry). In both cases `ctx.depth` returns to 2.
+#[test]
+fn review_4_1_come_back_recursive_longjmp_checks_activation() {
+    let _serial = crate::tests_exec::serial();
+    // DATA+0x20: saved outer ESP; DATA+0x24: saved return address (`next` in F).
+    // F(ecx = depth):
+    //   if ecx == 2 { save esp + next; call F(1); ... }
+    //   if ecx == 1 { call F(0); ... }
+    //   if ecx == 0 { restore saved esp; mov eax, 0x42; jmp [DATA+0x24] }
+    let make_f = || {
+        b(|a| {
+            let mut not2 = a.create_label();
+            let mut leaf = a.create_label();
+            let mut after_call = a.create_label();
+            a.cmp(ecx, 0)?;
+            a.je(leaf)?;
+            a.cmp(ecx, 2)?;
+            a.jne(not2)?;
+            a.mov(dword_ptr(DATA + 0x20), esp)?;
+            a.set_label(&mut not2)?;
+            a.dec(ecx)?;
+            a.call(at(0) as u64)?;
+            a.set_label(&mut after_call)?;
+            a.add(eax, 1)?;
+            a.ret()?;
+            a.set_label(&mut leaf)?;
+            a.mov(esp, dword_ptr(DATA + 0x20))?;
+            a.mov(eax, 0x42)?;
+            a.jmp(dword_ptr(DATA + 0x24))
+        })
+    };
+    let bytes = crate::tests_tcexec_fns::assemble(&make_f(), at(0), "review_4_1");
+    let next_pc = iced_x86::Decoder::with_ip(32, &bytes, at(0) as u64, 0)
+        .into_iter()
+        .find(|i| i.flow_control() == iced_x86::FlowControl::Call)
+        .expect("call instruction")
+        .next_ip32();
+    let prep = |ctx: &mut Context| {
+        ctx.cpu.regs.ecx = 2;
+        ctx.memory.write::<u32>(DATA + 0x24, next_pc);
+    };
+    let Some(mut l) = link("review_4_1_recursive_longjmp", vec![make_f()], vec![]) else {
+        return;
+    };
+    // Direct jump from F(0) to its own return address `next_pc` resumes in F(1) and unwinds
+    // F(2) cleanly on `DONE` in 1 entry, with depth back at 2.
+    assert_eq!(crate::tests_tcexec_longjmp::run(&mut l, prep), 1);
+    assert_eq!(l.ctx.depth, 2);
+
+    // Through a helper `longjmp` (at(1)), whose entry return address is inside F(0) rather than
+    // `next_pc`: F(1) must NOT hijack the `EXIT_JUMP` to `next_pc`. Without owner facts it
+    // returns to the trampoline (2 entries); with owner facts F(2) resumes locally (1 entry).
+    let make_via = || {
+        let f = b(|a| {
+            let mut not2 = a.create_label();
+            let mut leaf = a.create_label();
+            a.cmp(ecx, 0)?;
+            a.je(leaf)?;
+            a.cmp(ecx, 2)?;
+            a.jne(not2)?;
+            a.mov(dword_ptr(DATA + 0x20), esp)?;
+            a.set_label(&mut not2)?;
+            a.dec(ecx)?;
+            a.call(at(0) as u64)?;
+            a.add(eax, 1)?;
+            a.ret()?;
+            a.set_label(&mut leaf)?;
+            a.call(at(1) as u64)?;
+            a.ret()
+        });
+        let lj = b(|a| {
+            a.mov(esp, dword_ptr(DATA + 0x20))?;
+            a.mov(eax, 0x42)?;
+            a.jmp(dword_ptr(DATA + 0x24))
+        });
+        vec![f, lj]
+    };
+    let bytes = crate::tests_tcexec_fns::assemble(&make_via()[0], at(0), "review_4_1_via");
+    let next_pc = iced_x86::Decoder::with_ip(32, &bytes, at(0) as u64, 0)
+        .into_iter()
+        .find(|i| i.flow_control() == iced_x86::FlowControl::Call)
+        .expect("call instruction")
+        .next_ip32();
+    let prep = |ctx: &mut Context| {
+        ctx.cpu.regs.ecx = 2;
+        ctx.memory.write::<u32>(DATA + 0x24, next_pc);
+    };
+    let mut l = link("review_4_1_via_up", make_via(), vec![]).unwrap();
+    assert_eq!(crate::tests_tcexec_longjmp::run(&mut l, prep), 2);
+    assert_eq!(l.ctx.depth, 2);
+
+    let mut facts = llvm::BodyFacts::default();
+    facts.owners.insert(CODE, [(next_pc, (false, 0))].into());
+    let mut l = link_with(
+        "review_4_1_via_owner",
+        make_via(),
+        vec![],
+        &HashMap::new(),
+        facts,
+        None,
+    )
+    .unwrap();
+    assert_eq!(crate::tests_tcexec_longjmp::run(&mut l, prep), 1);
+    assert_eq!(l.ctx.depth, 2);
 }
 
 /// A return with `pop; jmp`, a call through a pointer and into Rust, and a tail jump.
