@@ -24,6 +24,8 @@ const tmp = mkdtempSync(join(tmpdir(), "theseus-wasmsplit-"));
 const script = readFileSync(join(web, "..", "build-wasm.sh"), "utf8");
 const patternOf = (prog) => sh(script.match(/^split_pattern\(\) \{\n[^]*?^\}\n/m)[0] + 'split_pattern "$1"', prog);
 const skipOf = (pattern, env = "") => sh(`${env}\npattern=$1\n${script.match(/^ *skip=\n.*\n/m)[0]}echo $skip`, pattern);
+// What the modules use: only what wasm_split.py lets the tools read.
+const FEATURES = readFileSync(join(web, "wasm_split.py"), "utf8").match(/^FEATURES = \[[^\]]*\]/m)[0].match(/--enable-[\w-]+/g).join(" ");
 
 // wasm-split itself, with a copy of what it was asked to move kept as moved.txt.
 const tool = join(tmp, "wasm-split");
@@ -39,25 +41,27 @@ symlinkSync(join(binaryen, "wasm-opt"), optTool);
 // function without one, and a number stands for the function at that index. Beside them (`calls`)
 // one of the program's own with a call, which every program has.
 const MAIN_LOOP = ["main_loop", '(if (result i32) (local.get 0) (then (call $"main_loop" (i32.load (local.get 0)))) (else (i32.const 7)))', "loop"];
-function wasm(functions, table = [], calls = true) {
+function wasm(functions, table = [], calls = true, imports = 0) {
   const id = (n) => (n === null ? "" : typeof n === "number" ? n : `$"${n.replaceAll('"', "\\22")}"`);
   const text = [...functions, ...(calls ? [MAIN_LOOP] : [])].map((f, i) => {
     const [name, body, out] = Array.isArray(f) ? f : [f];
     return `(func ${id(name)} ${out ? `(export "${out}")` : ""} (param i32) (result i32) ${body ?? `(i32.add (local.get 0) (i32.const ${1000 + i}))`})`;
   });
   const path = join(tmp, "m.wat");
-  writeFileSync(path, `(module (memory (export "memory") 1)
+  const imported = Array.from({ length: imports }, (_, i) => `(import "env" "i${i}" (func $env${i} (param i32) (result i32)))`);
+  if (imports) imported.push('(import "env" "g" (global i32))', '(import "env" "h" (global (mut i32)))'); // (no functions)
+  writeFileSync(path, `(module ${imported.join(" ")} (memory (export "memory") 1)
 (table (export "table") ${table.length + 1} funcref) (elem (i32.const 1) ${table.map(id).join(" ")})
 ${text.join("\n")})`);
-  sh('"$1/wasm-as" -g -all "$2" -o "$3"', binaryen, path, join(tmp, "dxd_prog_bg.wasm"));
+  sh(`"$1/wasm-as" -g ${FEATURES} "$2" -o "$3"`, binaryen, path, join(tmp, "dxd_prog_bg.wasm"));
 }
 
 const PATTERN = patternOf("dxd_prog");
 const COLD = String.raw`(?:${PATTERN})|(?:dxd_\w+\[[0-9a-f]+\]::generated::(cold)_\d+::)`;
-function split(functions, { pattern = PATTERN, args = [], table = [], opt = null, calls = true, ownOpt = null } = {}) {
+function split(functions, { pattern = PATTERN, args = [], table = [], opt = null, calls = true, imports = 0 } = {}) {
   const path = join(tmp, "dxd_prog_bg.wasm");
-  wasm(functions, table, calls);
-  if (opt !== null) sh('"$1/wasm-opt" -all -Oz -g $3 -o "$2" "$2"', binaryen, path, opt);
+  wasm(functions, table, calls, imports);
+  if (opt !== null) sh(`"$1/wasm-opt" ${FEATURES} -Oz -g $3 -o "$2" "$2"`, binaryen, path, opt);
   rmSync(join(tmp, "moved.txt"), { force: true });
   rmSync(join(tmp, "dxd_prog.split.json"), { force: true });
   const r = spawnSync("python3", ["-I", join(web, "wasm_split.py"), path, pattern, tool, ...args], { encoding: "utf8" });
@@ -167,15 +171,21 @@ try {
 
   // A function without a name goes with its only callers, unless the program's table has it: then it stays
   // where a call through the table finds it before the DLL's module is loaded.
-  const nameless = [[null, body(3)], [soft[0], "(call 0 (local.get 0))"], core[0]];
-  r = split(nameless);
-  assert.equal(r.rc, 0, r.out);
-  assert.deepEqual(r.moved, { softdrv: [soft[0], "0"] });
-  r = split(nameless, { table: [0, soft[0]] });
-  assert.equal(r.rc, 0, r.out);
-  assert.deepEqual(r.moved, { softdrv: [soft[0]] });
-  const alone = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(join(tmp, "dxd_prog_bg.wasm"))));
-  assert.equal(alone.exports.table.get(1)(9), f(9, 3));
+  // The table has it by its index, which counts the imported functions, and Binaryen's name for it doesn't:
+  // with two imports, "2" is the function at 4, and the one at 2 is another, in the table (core[0]).
+  for (const imports of [0, 2]) {
+    const nameless = [core[0], ip[0], [null, body(3)], [soft[0], `(call ${2 + imports} (local.get 0))`]];
+    const at = { imports, table: [soft[0], core[0]] };
+    r = split(nameless, at);
+    assert.equal(r.rc, 0, r.out);
+    assert.deepEqual(r.moved, { softdrv: [soft[0], "2"], ipdrv: ip });
+    r = split(nameless, { ...at, table: [soft[0], 2 + imports] });
+    assert.equal(r.rc, 0, r.out);
+    assert.deepEqual(r.moved, { softdrv: [soft[0]], ipdrv: ip });
+    const env = { g: 0, h: new WebAssembly.Global({ value: "i32", mutable: true }, 0), i0: (x) => x, i1: (x) => x };
+    const alone = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(join(tmp, "dxd_prog_bg.wasm"))), { env });
+    assert.equal(alone.exports.table.get(2)(9), f(9, 3));
+  }
 
   // The same through the table alone: the program's code-map entry of a function that no one calls directly.
   const leaves = [[soft[0], body(3)], [core[0], body(3)], [soft[1], body(4)], ...ip];

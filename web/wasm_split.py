@@ -107,6 +107,38 @@ def function_names(d):
             p += size
 
 
+def function_imports(d):
+    """How many functions the module imports: they have the first function indices."""
+    for sid, a, _ in sections(d):
+        if sid != 2:
+            continue
+        functions = 0
+        count, p = leb(d, a)
+        for _ in range(count):
+            _, p = name(d, p)
+            _, p = name(d, p)
+            kind = d[p]
+            p += 1
+            if kind in (0, 4):  # a function's type; a tag: its attribute, then its type
+                functions += kind == 0
+                _, p = leb(d, p + (kind == 4))
+                continue
+            if kind in (1, 3):  # a table or a global: its type (0x63, 0x64: a heap type follows)
+                heap = d[p] in (0x63, 0x64)
+                p += 1
+                if heap:
+                    _, p = leb(d, p)
+            if kind == 3:
+                p += 1  # mutable
+                continue
+            flags = d[p]
+            _, p = leb(d, p + 1)
+            if flags & 1:
+                _, p = leb(d, p)
+        return functions
+    return 0
+
+
 def table_functions(d):
     """The function indices in the module's tables, one per slot."""
     def expr(p):  # an offset or a slot: i32.const, global.get, ref.func or ref.null, then end
@@ -169,7 +201,8 @@ def short_hash(data):
 
 def call_graph(path, opt):
     """The direct calls in a module, (caller, callee) by name, from Binaryen (wasm-opt
-    --print-call-graph). A function without a name is called by its index, as wasm-split does.
+    --print-call-graph). A function without a name is called by its number among the
+    functions the module defines (its index less the imported ones), as in wasm-split's manifest.
     Fails at a call it can't read, and where there is none: such a module would pass unchecked."""
     graph = subprocess.run([opt, *FEATURES, path, "--print-call-graph", "-o", os.devnull],
                            check=True, capture_output=True, text=True).stdout
@@ -190,7 +223,7 @@ def call_graph(path, opt):
 
 def place_unnamed(calls, group_of, in_table):
     """Add the functions without a name to group_of that only one module's functions call (or other
-    such functions that go there). Not those in the program's table (in_table, by index): anything
+    such functions that go there). Not those in the program's table (in_table, by such number): anything
     can call them there, before that module is loaded too."""
     callers = {}
     for a, b in calls:
@@ -252,7 +285,8 @@ def main():
         print(f"{path}: {len(lost)} functions named by an address outside the translated code stay in "
               f"the program's module: {', '.join(lost[:5])}", file=sys.stderr)
     calls = call_graph(path, opt)
-    place_unnamed(calls, group_of, set(table_functions(data)))
+    imports = function_imports(data)
+    place_unnamed(calls, group_of, {f - imports for f in table_functions(data)})
     check_calls(path, calls, group_of)
     groups = {}
     for n, mod in group_of.items():
