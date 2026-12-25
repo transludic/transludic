@@ -112,12 +112,12 @@ fn read_bstr_string(ctx: &Context, bstr: u32) -> Option<String> {
     if bstr == 0 {
         return Some(String::new());
     }
-    let bytes = rd32(ctx, bstr.wrapping_sub(4)).unwrap_or(0);
-    let chars = bytes >> 1;
-    let mut units = Vec::with_capacity(chars as usize);
-    for i in 0..chars {
-        units.push(rd16(ctx, bstr.wrapping_add(i.wrapping_mul(2)))?);
-    }
+    let byte_len = rd32(ctx, bstr.checked_sub(4)?)?;
+    let slice = crate::guest::user_bytes(&ctx.memory, bstr, byte_len as usize)?;
+    let units: Vec<u16> = slice
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
     Some(String::from_utf16_lossy(&units))
 }
 
@@ -161,6 +161,20 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
         return E_INVALIDARG;
     }
 
+    let byref_ptr = var_u32(&src_raw, 8);
+    // Validate nested VT_VARIANT|VT_BYREF before clearing pvargDest so in-place self-referential
+    // variants (pvargDest == pvargSrc == byref_ptr) are rejected without corrupting the source.
+    if src_vt == (VT_VARIANT | VT_BYREF) {
+        let Some(inner_vt) = rd16(ctx, byref_ptr) else {
+            crate::guest::bad_pointer("VariantCopyInd", byref_ptr);
+            return E_INVALIDARG;
+        };
+        if inner_vt == (VT_VARIANT | VT_BYREF) {
+            return E_INVALIDARG;
+        }
+        return VariantCopyInd(ctx, pvargDest, byref_ptr);
+    }
+
     if pvargSrc == pvargDest {
         if !crate::guest::write_user(&mut ctx.memory, pvargDest, &VT_EMPTY.to_le_bytes()) {
             crate::guest::bad_pointer("VariantCopyInd", pvargDest);
@@ -173,7 +187,6 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
         }
     }
 
-    let byref_ptr = var_u32(&src_raw, 8);
     if src_vt & VT_ARRAY != 0 {
         let Some(psa) = rd32(ctx, byref_ptr) else {
             crate::guest::bad_pointer("VariantCopyInd", byref_ptr);
@@ -224,16 +237,6 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
         );
         crate::guest::write_user(&mut ctx.memory, pvargDest, &base.to_le_bytes());
         return S_OK;
-    }
-    if src_vt == (VT_VARIANT | VT_BYREF) {
-        let Some(inner_vt) = rd16(ctx, byref_ptr) else {
-            crate::guest::bad_pointer("VariantCopyInd", byref_ptr);
-            return E_INVALIDARG;
-        };
-        if inner_vt == (VT_VARIANT | VT_BYREF) {
-            return E_INVALIDARG;
-        }
-        return VariantCopyInd(ctx, pvargDest, byref_ptr);
     }
     if src_vt == (VT_DECIMAL | VT_BYREF) {
         let Some(src_dec) = crate::guest::user_bytes(&ctx.memory, byref_ptr.wrapping_add(2), 14)
@@ -664,30 +667,44 @@ fn format_dec(d: Dec) -> String {
     }
 }
 
-fn is_varcat_supported_vt(vt: u16) -> bool {
-    matches!(
-        vt,
-        VT_EMPTY
-            | VT_NULL
-            | VT_I2
-            | VT_I4
-            | VT_R4
-            | VT_R8
-            | VT_CY
-            | VT_DATE
-            | VT_BSTR
-            | VT_DISPATCH
-            | VT_BOOL
-            | VT_DECIMAL
-            | VT_I1
-            | VT_UI1
-            | VT_UI2
-            | VT_UI4
-            | VT_I8
-            | VT_UI8
-            | VT_INT
-            | VT_UINT
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatClass {
+    Null,
+    Dispatch,
+    Scalar,
+    Error,
+    Variant,
+    OtherLow,
+    OtherHigh,
+}
+
+fn classify_cat_vt(vt: u16) -> CatClass {
+    match vt {
+        VT_NULL => CatClass::Null,
+        VT_DISPATCH => CatClass::Dispatch,
+        VT_ERROR => CatClass::Error,
+        VT_VARIANT => CatClass::Variant,
+        VT_EMPTY | VT_I2 | VT_I4 | VT_R4 | VT_R8 | VT_CY | VT_DATE | VT_BSTR | VT_BOOL
+        | VT_DECIMAL | VT_I1 | VT_UI1 | VT_UI2 | VT_UI4 | VT_I8 | VT_UI8 | VT_INT | VT_UINT => {
+            CatClass::Scalar
+        }
+        v if v < VT_VOID => CatClass::OtherLow,
+        _ => CatClass::OtherHigh,
+    }
+}
+
+fn validate_cat_pair(left: CatClass, right: CatClass) -> Result<(), u32> {
+    let supported = |c| matches!(c, CatClass::Null | CatClass::Dispatch | CatClass::Scalar);
+    if supported(left) && supported(right) {
+        return Ok(());
+    }
+    let hr = match (left, right) {
+        (CatClass::Error | CatClass::Variant, _) => DISP_E_TYPEMISMATCH,
+        (_, CatClass::Error) if left != CatClass::OtherHigh => DISP_E_TYPEMISMATCH,
+        (CatClass::Null | CatClass::Scalar, CatClass::Variant) => DISP_E_TYPEMISMATCH,
+        _ => DISP_E_BADVARTYPE,
+    };
+    Err(hr)
 }
 
 /// Convert a variant operand to a BSTR for `VarCat` or `VarCmp`. Returns `(bstr, should_free)`.
@@ -793,37 +810,17 @@ pub fn VarCat(ctx: &mut Context, left: u32, right: u32, out: u32) -> u32 {
     let (Some(lraw), Some(rraw)) = (rd_var(ctx, left), rd_var(ctx, right)) else {
         return E_INVALIDARG;
     };
-    let lvt = var_u16(&lraw, 0);
-    let rvt = var_u16(&rraw, 0);
+    let lclass = classify_cat_vt(var_u16(&lraw, 0));
+    let rclass = classify_cat_vt(var_u16(&rraw, 0));
 
-    if lvt == VT_NULL && rvt == VT_NULL {
+    if lclass == CatClass::Null && rclass == CatClass::Null {
         crate::guest::write_user(&mut ctx.memory, out, &VT_NULL.to_le_bytes());
         return S_OK;
     }
 
-    let check_hr = if lvt == VT_VARIANT && matches!(rvt, VT_ERROR | VT_DATE | VT_DECIMAL) {
-        DISP_E_TYPEMISMATCH
-    } else if is_varcat_supported_vt(lvt) && is_varcat_supported_vt(rvt) {
-        S_OK
-    } else if (rvt == VT_ERROR && lvt < VT_VOID)
-        || (lvt == VT_ERROR && matches!(rvt, VT_DATE | VT_ERROR | VT_DECIMAL))
-    {
-        DISP_E_TYPEMISMATCH
-    } else if matches!(rvt, VT_DATE | VT_ERROR | VT_DECIMAL) {
-        DISP_E_BADVARTYPE
-    } else if lvt == VT_ERROR
-        || rvt == VT_ERROR
-        || lvt == VT_VARIANT
-        || (rvt == VT_VARIANT && is_varcat_supported_vt(lvt) && lvt != VT_DISPATCH)
-    {
-        DISP_E_TYPEMISMATCH
-    } else {
-        DISP_E_BADVARTYPE
-    };
-
-    if check_hr != S_OK {
+    if let Err(hr) = validate_cat_pair(lclass, rclass) {
         crate::guest::write_user(&mut ctx.memory, out, &VT_EMPTY.to_le_bytes());
-        return check_hr;
+        return hr;
     }
 
     let flags = VARIANT_ALPHABOOL | VARIANT_LOCALBOOL;
@@ -845,7 +842,6 @@ pub fn VarCat(ctx: &mut Context, left: u32, right: u32, out: u32) -> u32 {
         }
     };
 
-    crate::guest::write_user(&mut ctx.memory, out, &VT_BSTR.to_le_bytes());
     let hr = VarBstrCat(ctx, left_bstr, right_bstr, out.wrapping_add(8));
     if free_left {
         ordinal6(ctx, left_bstr);
@@ -853,6 +849,8 @@ pub fn VarCat(ctx: &mut Context, left: u32, right: u32, out: u32) -> u32 {
     if free_right {
         ordinal6(ctx, right_bstr);
     }
+    let out_vt = if hr == S_OK { VT_BSTR } else { VT_EMPTY };
+    crate::guest::write_user(&mut ctx.memory, out, &out_vt.to_le_bytes());
     hr
 }
 
@@ -954,6 +952,185 @@ fn cmp_ord<T: PartialOrd>(a: T, b: T) -> u32 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CmpOperand {
+    addr: u32,
+    raw: [u8; 16],
+    base_vt: u16,
+    reserved: bool,
+}
+
+impl CmpOperand {
+    fn from_guest(ctx: &Context, addr: u32) -> Option<Self> {
+        let raw = rd_var(ctx, addr)?;
+        let full_vt = var_u16(&raw, 0);
+        Some(Self {
+            addr,
+            raw,
+            base_vt: full_vt & VT_TYPEMASK,
+            reserved: (full_vt & VT_RESERVED) != 0,
+        })
+    }
+
+    fn has_unsupported_flags(&self) -> bool {
+        (var_u16(&self.raw, 0) & !VT_TYPEMASK & !VT_RESERVED) != 0
+    }
+}
+
+fn is_cmp_allowed_base(vt: u16) -> bool {
+    matches!(
+        vt,
+        VT_EMPTY
+            | VT_NULL
+            | VT_I2
+            | VT_I4
+            | VT_R4
+            | VT_R8
+            | VT_CY
+            | VT_DATE
+            | VT_BSTR
+            | VT_ERROR
+            | VT_BOOL
+            | VT_DECIMAL
+            | VT_UI1
+            | VT_I8
+            | VT_INT
+    )
+}
+
+enum BstrCmpOutcome {
+    Ordered(u32),
+    CompareAsNumeric,
+    Error(u32),
+}
+
+fn bstr_is_empty(ctx: &Context, ptr: u32) -> bool {
+    ptr == 0 || rd16(ctx, ptr).unwrap_or(0) == 0
+}
+
+fn invert_cmp_order(ord: u32) -> u32 {
+    match ord {
+        VARCMP_LT => VARCMP_GT,
+        VARCMP_GT => VARCMP_LT,
+        other => other,
+    }
+}
+
+/// Compare a `VT_BSTR` operand against a non-`VT_BSTR` operand, returning the ordering from
+/// the `bstr_op` perspective (or `CompareAsNumeric` when numeric coercion applies).
+fn cmp_bstr_against_other(
+    ctx: &mut Context,
+    bstr_op: &CmpOperand,
+    other_op: &CmpOperand,
+    lcid: u32,
+    flags: u32,
+) -> BstrCmpOutcome {
+    let bstr_ptr = var_u32(&bstr_op.raw, 8);
+    if other_op.base_vt == VT_EMPTY {
+        return BstrCmpOutcome::Ordered(if bstr_is_empty(ctx, bstr_ptr) {
+            VARCMP_EQ
+        } else {
+            VARCMP_GT
+        });
+    }
+    match (bstr_op.reserved, other_op.reserved) {
+        (false, false) => BstrCmpOutcome::Ordered(VARCMP_GT),
+        (true, false) => match var_to_bstr(ctx, other_op.addr, &other_op.raw, lcid, 0, false) {
+            Ok((other_bstr, should_free)) => {
+                let ord = VarBstrCmp(ctx, bstr_ptr, other_bstr, lcid, flags);
+                if should_free {
+                    ordinal6(ctx, other_bstr);
+                }
+                BstrCmpOutcome::Ordered(ord)
+            }
+            Err(hr) => BstrCmpOutcome::Error(hr),
+        },
+        (false, true) => {
+            if !bstr_is_empty(ctx, bstr_ptr) && parse_bstr_f64(ctx, bstr_ptr).is_ok() {
+                BstrCmpOutcome::CompareAsNumeric
+            } else {
+                BstrCmpOutcome::Ordered(VARCMP_GT)
+            }
+        }
+        (true, true) => {
+            if !bstr_is_empty(ctx, bstr_ptr)
+                && let Ok(val) = parse_bstr_f64(ctx, bstr_ptr)
+            {
+                BstrCmpOutcome::Ordered(if val < 0.0 { VARCMP_LT } else { VARCMP_GT })
+            } else {
+                BstrCmpOutcome::Ordered(VARCMP_GT)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NumericDomain {
+    Decimal,
+    Float32,
+    Currency,
+    Float64,
+    Int64,
+}
+
+fn choose_numeric_domain(l_vt: u16, r_vt: u16) -> NumericDomain {
+    let either = |vt| l_vt == vt || r_vt == vt;
+    if either(VT_DECIMAL) {
+        NumericDomain::Decimal
+    } else if either(VT_BSTR) {
+        NumericDomain::Float64
+    } else if either(VT_R4) {
+        NumericDomain::Float32
+    } else if either(VT_R8) || either(VT_DATE) {
+        NumericDomain::Float64
+    } else if either(VT_CY) {
+        NumericDomain::Currency
+    } else {
+        NumericDomain::Int64
+    }
+}
+
+fn compare_as_f64(ctx: &Context, lraw: &[u8; 16], rraw: &[u8; 16]) -> Result<u32, u32> {
+    let lf = var_as_f64(ctx, lraw)?;
+    let rf = var_as_f64(ctx, rraw)?;
+    Ok(cmp_ord(lf, rf))
+}
+
+fn compare_numeric(
+    ctx: &Context,
+    lraw: &[u8; 16],
+    rraw: &[u8; 16],
+    domain: NumericDomain,
+) -> Result<u32, u32> {
+    match domain {
+        NumericDomain::Decimal => match (var_as_dec(ctx, lraw), var_as_dec(ctx, rraw)) {
+            (Ok(a), Ok(b)) => Ok(cmp_dec(a, b)),
+            (Err(DISP_E_OVERFLOW), _) | (_, Err(DISP_E_OVERFLOW)) => {
+                compare_as_f64(ctx, lraw, rraw)
+            }
+            (Err(hr), _) | (_, Err(hr)) => Err(hr),
+        },
+        NumericDomain::Float32 => {
+            let lf = var_as_f64(ctx, lraw)? as f32;
+            let rf = var_as_f64(ctx, rraw)? as f32;
+            if lf.is_finite() && rf.is_finite() {
+                Ok(cmp_ord(lf, rf))
+            } else {
+                compare_as_f64(ctx, lraw, rraw)
+            }
+        }
+        NumericDomain::Currency => match (var_as_cy(lraw), var_as_cy(rraw)) {
+            (Ok(a), Ok(b)) => Ok(cmp_ord(a, b)),
+            (Err(DISP_E_OVERFLOW), _) | (_, Err(DISP_E_OVERFLOW)) => {
+                compare_as_f64(ctx, lraw, rraw)
+            }
+            (Err(hr), _) | (_, Err(hr)) => Err(hr),
+        },
+        NumericDomain::Float64 => compare_as_f64(ctx, lraw, rraw),
+        NumericDomain::Int64 => Ok(cmp_ord(var_as_i64(lraw)?, var_as_i64(rraw)?)),
+    }
+}
+
 /// VarCmp (ordinal 176): compares two variants according to OLE Automation coercion rules,
 /// returning `VARCMP_LT` (0), `VARCMP_EQ` (1), `VARCMP_GT` (2), `VARCMP_NULL` (3), or an error
 /// HRESULT (`DISP_E_BADVARTYPE` / `DISP_E_TYPEMISMATCH`).
@@ -964,179 +1141,49 @@ pub fn VarCmp(ctx: &mut Context, left: u32, right: u32, lcid: u32, flags: u32) -
     if left == 0 || right == 0 {
         return E_INVALIDARG;
     }
-    let (Some(lraw), Some(rraw)) = (rd_var(ctx, left), rd_var(ctx, right)) else {
+    let (Some(lhs), Some(rhs)) = (
+        CmpOperand::from_guest(ctx, left),
+        CmpOperand::from_guest(ctx, right),
+    ) else {
         return E_INVALIDARG;
     };
-    let raw_lvt = var_u16(&lraw, 0);
-    let raw_rvt = var_u16(&rraw, 0);
-    let lvt = raw_lvt & VT_TYPEMASK;
-    let rvt = raw_rvt & VT_TYPEMASK;
 
-    if ((raw_lvt | raw_rvt) & !VT_TYPEMASK & !VT_RESERVED) != 0 || lvt > VT_INT || rvt > VT_I8 {
+    if lhs.has_unsupported_flags()
+        || rhs.has_unsupported_flags()
+        || lhs.base_vt > VT_INT
+        || rhs.base_vt > VT_I8
+    {
         return DISP_E_BADVARTYPE;
     }
-
-    let xmask: u32 = (1u32 << lvt) | (1u32 << rvt);
-    const DISALLOWED_MASK: u32 = (1 << VT_I1)
-        | (1 << VT_UI2)
-        | (1 << VT_UI4)
-        | (1 << VT_UI8)
-        | (1 << VT_DISPATCH)
-        | (1 << VT_VARIANT)
-        | (1 << VT_UNKNOWN)
-        | (1 << 15);
-    if rvt == VT_INT || (xmask & DISALLOWED_MASK) != 0 {
+    if !is_cmp_allowed_base(lhs.base_vt) || !is_cmp_allowed_base(rhs.base_vt) {
         return DISP_E_TYPEMISMATCH;
     }
 
-    const BIT_ERROR: u32 = 1 << VT_ERROR;
-    const BIT_NULL: u32 = 1 << VT_NULL;
-    const BIT_BSTR: u32 = 1 << VT_BSTR;
-    const BIT_DECIMAL: u32 = 1 << VT_DECIMAL;
-    const BIT_R4: u32 = 1 << VT_R4;
-    const BIT_R8: u32 = 1 << VT_R8;
-    const BIT_DATE: u32 = 1 << VT_DATE;
-    const BIT_CY: u32 = 1 << VT_CY;
-
-    if xmask == BIT_ERROR {
-        return VARCMP_EQ;
-    }
-    if xmask & BIT_ERROR != 0 {
-        return DISP_E_TYPEMISMATCH;
-    }
-    if xmask & BIT_NULL != 0 {
-        return VARCMP_NULL;
-    }
-
-    if xmask == BIT_BSTR {
-        return VarBstrCmp(ctx, var_u32(&lraw, 8), var_u32(&rraw, 8), lcid, flags);
-    }
-
-    if xmask & BIT_BSTR != 0 {
-        let (swap, bstr_raw, nonb_addr, nonb_raw, nonb_vt) = if lvt == VT_BSTR {
-            (false, &lraw, right, &rraw, rvt)
-        } else {
-            (true, &rraw, left, &lraw, lvt)
-        };
-        let bstr_ptr = var_u32(bstr_raw, 8);
-        let mut rc = if nonb_vt == VT_EMPTY {
-            if bstr_ptr == 0 || rd16(ctx, bstr_ptr).unwrap_or(0) == 0 {
-                VARCMP_EQ
-            } else {
-                VARCMP_GT
-            }
-        } else {
-            let breserv = (var_u16(bstr_raw, 0) & VT_RESERVED) != 0;
-            let nreserv = (var_u16(nonb_raw, 0) & VT_RESERVED) != 0;
-            if !breserv && !nreserv {
-                VARCMP_GT
-            } else if breserv && !nreserv {
-                match var_to_bstr(ctx, nonb_addr, nonb_raw, lcid, 0, false) {
-                    Ok((other_bstr, free_other)) => {
-                        let res = VarBstrCmp(ctx, bstr_ptr, other_bstr, lcid, flags);
-                        if free_other {
-                            ordinal6(ctx, other_bstr);
-                        }
-                        res
-                    }
-                    Err(hr) => return hr,
-                }
-            } else if bstr_ptr != 0 && rd16(ctx, bstr_ptr).unwrap_or(0) != 0 {
-                match parse_bstr_f64(ctx, bstr_ptr) {
-                    Err(_) => VARCMP_GT,
-                    Ok(v) if breserv && nreserv => {
-                        if v >= 0.0 {
-                            VARCMP_GT
-                        } else {
-                            VARCMP_LT
-                        }
-                    }
-                    Ok(_) => VARCMP_NULL, // Proceed to numeric comparison below.
-                }
-            } else {
-                VARCMP_GT
-            }
-        };
-
-        if swap {
-            if rc == VARCMP_GT {
-                rc = VARCMP_LT;
-            } else if rc == VARCMP_LT {
-                rc = VARCMP_GT;
-            }
+    match (lhs.base_vt, rhs.base_vt) {
+        (VT_ERROR, VT_ERROR) => return VARCMP_EQ,
+        (VT_ERROR, _) | (_, VT_ERROR) => return DISP_E_TYPEMISMATCH,
+        (VT_NULL, _) | (_, VT_NULL) => return VARCMP_NULL,
+        (VT_BSTR, VT_BSTR) => {
+            return VarBstrCmp(ctx, var_u32(&lhs.raw, 8), var_u32(&rhs.raw, 8), lcid, flags);
         }
-        if rc != VARCMP_NULL {
-            return rc;
-        }
+        (VT_BSTR, _) => match cmp_bstr_against_other(ctx, &lhs, &rhs, lcid, flags) {
+            BstrCmpOutcome::Ordered(ord) => return ord,
+            BstrCmpOutcome::Error(hr) => return hr,
+            BstrCmpOutcome::CompareAsNumeric => {}
+        },
+        (_, VT_BSTR) => match cmp_bstr_against_other(ctx, &rhs, &lhs, lcid, flags) {
+            BstrCmpOutcome::Ordered(ord) => return invert_cmp_order(ord),
+            BstrCmpOutcome::Error(hr) => return hr,
+            BstrCmpOutcome::CompareAsNumeric => {}
+        },
+        _ => {}
     }
 
-    let mut cmp_vt = if xmask & BIT_DECIMAL != 0 {
-        VT_DECIMAL
-    } else if xmask & BIT_BSTR != 0 {
-        VT_R8
-    } else if xmask & BIT_R4 != 0 {
-        VT_R4
-    } else if xmask & (BIT_R8 | BIT_DATE) != 0 {
-        VT_R8
-    } else if xmask & BIT_CY != 0 {
-        VT_CY
-    } else {
-        VT_I8
-    };
-
-    if cmp_vt == VT_DECIMAL {
-        match (var_as_dec(ctx, &lraw), var_as_dec(ctx, &rraw)) {
-            (Ok(a), Ok(b)) => return cmp_dec(a, b),
-            (Err(DISP_E_OVERFLOW), _) | (_, Err(DISP_E_OVERFLOW)) => cmp_vt = VT_R8,
-            (Err(hr), _) | (_, Err(hr)) => return hr,
-        }
+    let domain = choose_numeric_domain(lhs.base_vt, rhs.base_vt);
+    match compare_numeric(ctx, &lhs.raw, &rhs.raw, domain) {
+        Ok(ord) => ord,
+        Err(hr) => hr,
     }
-
-    if cmp_vt == VT_R4 {
-        let lf = match var_as_f64(ctx, &lraw) {
-            Ok(v) => v as f32,
-            Err(hr) => return hr,
-        };
-        let rf = match var_as_f64(ctx, &rraw) {
-            Ok(v) => v as f32,
-            Err(hr) => return hr,
-        };
-        if lf.is_finite() && rf.is_finite() {
-            return cmp_ord(lf, rf);
-        }
-        cmp_vt = VT_R8;
-    }
-
-    if cmp_vt == VT_CY {
-        match (var_as_cy(&lraw), var_as_cy(&rraw)) {
-            (Ok(a), Ok(b)) => return cmp_ord(a, b),
-            (Err(DISP_E_OVERFLOW), _) | (_, Err(DISP_E_OVERFLOW)) => cmp_vt = VT_R8,
-            (Err(hr), _) | (_, Err(hr)) => return hr,
-        }
-    }
-
-    if cmp_vt == VT_R8 {
-        let lf = match var_as_f64(ctx, &lraw) {
-            Ok(v) => v,
-            Err(hr) => return hr,
-        };
-        let rf = match var_as_f64(ctx, &rraw) {
-            Ok(v) => v,
-            Err(hr) => return hr,
-        };
-        return cmp_ord(lf, rf);
-    }
-
-    // Default: VT_I8.
-    let li = match var_as_i64(&lraw) {
-        Ok(v) => v,
-        Err(hr) => return hr,
-    };
-    let ri = match var_as_i64(&rraw) {
-        Ok(v) => v,
-        Err(hr) => return hr,
-    };
-    cmp_ord(li, ri)
 }
 
 /// VarCmp by ordinal (176).

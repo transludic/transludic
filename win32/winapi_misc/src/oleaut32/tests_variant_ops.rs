@@ -108,6 +108,11 @@ fn variant_copy_ind_byref_and_inplace() {
             // Invalid VT_BYREF (VT_EMPTY|VT_BYREF) -> E_INVALIDARG.
             write_var_u64(&mut ctx, src, VT_EMPTY | VT_BYREF, u64::from(scalar_buf));
             assert_eq!(VariantCopyInd(&mut ctx, dst, src), E_INVALIDARG);
+
+            // In-place self-referential VT_VARIANT|VT_BYREF (pvargDest == pvargSrc == ptr) -> E_INVALIDARG.
+            write_var_u64(&mut ctx, src, VT_VARIANT | VT_BYREF, u64::from(src));
+            assert_eq!(VariantCopyInd(&mut ctx, src, src), E_INVALIDARG);
+            assert_eq!(ctx.memory.read::<u16>(src), VT_VARIANT | VT_BYREF);
         },
     );
 }
@@ -243,6 +248,15 @@ fn var_cmp_coercion_and_reserved_rules() {
             ctx.memory.write::<u32>(left.wrapping_add(12), u32::MAX);
             write_var_u64(&mut ctx, right, VT_R8, f64::MAX.to_bits());
             assert_eq!(VarCmp(&mut ctx, left, right, lcid, 0), VARCMP_LT);
+
+            // Forged huge BSTR length prefix (0xFFFF_FFFE) in VarCmp must not OOM host.
+            let fake_hdr = 0x2500u32;
+            let fake_bstr = fake_hdr.wrapping_add(4);
+            ctx.memory.write::<u32>(fake_hdr, 0xffff_fffe);
+            ctx.memory.write::<u16>(fake_bstr, b'7' as u16);
+            write_var_u64(&mut ctx, left, VT_BSTR, u64::from(fake_bstr));
+            write_var_u64(&mut ctx, right, VT_I4 | VT_RESERVED, 42);
+            assert_eq!(VarCmp(&mut ctx, left, right, lcid, 0), VARCMP_GT);
         },
     );
 }

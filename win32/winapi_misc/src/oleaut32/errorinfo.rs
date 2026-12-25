@@ -87,10 +87,7 @@ fn read_wstr_opt(ctx: &Context, ptr: u32) -> Option<Vec<u16>> {
     Some(out)
 }
 
-fn alloc_bstr_from_opt(ctx: &mut Context, text: &Option<Vec<u16>>) -> u32 {
-    let Some(units) = text else {
-        return 0;
-    };
+fn alloc_bstr_from_units(ctx: &mut Context, units: &[u16]) -> u32 {
     let mut bytes = Vec::with_capacity(units.len().saturating_mul(2));
     for &u in units {
         bytes.extend_from_slice(&u.to_le_bytes());
@@ -101,6 +98,38 @@ fn alloc_bstr_from_opt(ctx: &mut Context, text: &Option<Vec<u16>>) -> u32 {
         crate::guest::write_user(&mut ctx.memory, bstr, &bytes);
     }
     bstr
+}
+
+fn get_bstr_field(
+    ctx: &mut Context,
+    this: u32,
+    out_ptr: u32,
+    extract: impl FnOnce(&ErrorInfoData) -> Option<Vec<u16>>,
+) -> u32 {
+    if out_ptr == 0 {
+        return E_INVALIDARG;
+    }
+    let Some(text) = state(|s| {
+        let &id = s.ptr_to_id.get(&this)?;
+        s.objects.get(&id).map(extract)
+    }) else {
+        return E_INVALIDARG;
+    };
+    let bstr = match text {
+        None => 0,
+        Some(units) => {
+            let b = alloc_bstr_from_units(ctx, &units);
+            if b == 0 {
+                return E_OUTOFMEMORY;
+            }
+            b
+        }
+    };
+    if !crate::guest::write_user(&mut ctx.memory, out_ptr, &bstr.to_le_bytes()) {
+        super::ordinal6(ctx, bstr);
+        return E_INVALIDARG;
+    }
+    S_OK
 }
 
 fn qi_common(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
@@ -324,12 +353,13 @@ pub fn GetErrorInfo(ctx: &mut Context, dwReserved: u32, pperrinfo: u32) -> u32 {
         return E_INVALIDARG;
     }
     let cur = state(|s| s.thread_slots.remove(&ctx.thread_id)).unwrap_or(0);
-    if !crate::guest::write_bytes(&mut ctx.memory, pperrinfo, &cur.to_le_bytes()) {
+    if !crate::guest::write_user(&mut ctx.memory, pperrinfo, &cur.to_le_bytes()) {
         if cur != 0 {
             state(|s| {
                 s.thread_slots.insert(ctx.thread_id, cur);
             });
         }
+        crate::guest::bad_pointer("GetErrorInfo", pperrinfo);
         return E_INVALIDARG;
     }
     if cur == 0 { S_FALSE } else { S_OK }
@@ -398,58 +428,19 @@ pub mod IErrorInfo {
     // Wine: dlls/combase/errorinfo.c errorinfo_GetSource
     #[win32_derive::dllexport]
     pub fn GetSource(ctx: &mut Context, this: u32, pBstrSource: u32) -> u32 {
-        if pBstrSource == 0 {
-            return E_INVALIDARG;
-        }
-        let text = state(|s| {
-            let &id = s.ptr_to_id.get(&this)?;
-            s.objects.get(&id).map(|o| o.source.clone())
-        })
-        .flatten();
-        let bstr = alloc_bstr_from_opt(ctx, &text);
-        if !crate::guest::write_user(&mut ctx.memory, pBstrSource, &bstr.to_le_bytes()) {
-            super::super::ordinal6(ctx, bstr);
-            return E_INVALIDARG;
-        }
-        S_OK
+        get_bstr_field(ctx, this, pBstrSource, |o| o.source.clone())
     }
 
     // Wine: dlls/combase/errorinfo.c errorinfo_GetDescription
     #[win32_derive::dllexport]
     pub fn GetDescription(ctx: &mut Context, this: u32, pBstrDescription: u32) -> u32 {
-        if pBstrDescription == 0 {
-            return E_INVALIDARG;
-        }
-        let text = state(|s| {
-            let &id = s.ptr_to_id.get(&this)?;
-            s.objects.get(&id).map(|o| o.description.clone())
-        })
-        .flatten();
-        let bstr = alloc_bstr_from_opt(ctx, &text);
-        if !crate::guest::write_user(&mut ctx.memory, pBstrDescription, &bstr.to_le_bytes()) {
-            super::super::ordinal6(ctx, bstr);
-            return E_INVALIDARG;
-        }
-        S_OK
+        get_bstr_field(ctx, this, pBstrDescription, |o| o.description.clone())
     }
 
     // Wine: dlls/combase/errorinfo.c errorinfo_GetHelpFile
     #[win32_derive::dllexport]
     pub fn GetHelpFile(ctx: &mut Context, this: u32, pBstrHelpFile: u32) -> u32 {
-        if pBstrHelpFile == 0 {
-            return E_INVALIDARG;
-        }
-        let text = state(|s| {
-            let &id = s.ptr_to_id.get(&this)?;
-            s.objects.get(&id).map(|o| o.help_file.clone())
-        })
-        .flatten();
-        let bstr = alloc_bstr_from_opt(ctx, &text);
-        if !crate::guest::write_user(&mut ctx.memory, pBstrHelpFile, &bstr.to_le_bytes()) {
-            super::super::ordinal6(ctx, bstr);
-            return E_INVALIDARG;
-        }
-        S_OK
+        get_bstr_field(ctx, this, pBstrHelpFile, |o| o.help_file.clone())
     }
 
     // Wine: dlls/combase/errorinfo.c errorinfo_GetHelpContext
