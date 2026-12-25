@@ -311,7 +311,7 @@ pub(crate) fn default_color_table(bpp: u8) -> Box<[COLORREF]> {
 /// CreateHalftonePalette: a logical palette of Wine's 256 halftone colours, flags 0.
 // Wine: dlls/win32u/palette.c NtGdiCreateHalftonePalette (get_default_color_table(8) whatever
 // the DC: Wine's FIXME, the halftone palette of a display deeper than 8 bits)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateHalftonePalette(_ctx: &mut Context, _hdc: HDC) -> HGDIOBJ {
     let entries = TABLE_8
         .iter()
@@ -331,7 +331,7 @@ const PC_RESERVED: u8 = 0x01;
 // Wine: dlls/gdi32/objects.c AnimatePalette -> win32u/palette.c NtGdiDoPalette (start and count
 // are WORDs) -> animate_palette. Its FIXME stands here too: a palette realized in a window
 // isn't redrawn (the screen's colours are DirectDraw's here).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AnimatePalette(
     ctx: &mut Context,
     hpal: HGDIOBJ,
@@ -376,7 +376,7 @@ pub fn AnimatePalette(
 /// distance in red, green and blue; the first of equals; an exact match ends the search). 0 for
 /// a handle that isn't a palette.
 // Wine: dlls/win32u/palette.c NtGdiGetNearestPaletteIndex
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetNearestPaletteIndex(_ctx: &mut Context, hpal: HGDIOBJ, crColor: COLORREF) -> u32 {
     let state = gdi32::lock();
     let Some(Object::Palette(pal)) = state.objects.get(hpal) else {

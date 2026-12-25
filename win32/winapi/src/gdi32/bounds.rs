@@ -121,7 +121,7 @@ fn lp_to_dp(dc: &DC, r: RECT) -> RECT {
 /// an empty rectangle with DCB_RESET when nothing is accumulated. DCB_RESET in `flags` empties
 /// them afterwards. (The DIB driver has no bounds of its own: Wine's null driver answers
 /// DCB_RESET.)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetBoundsRect(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>, flags: u32) -> u32 {
     // A WMF DC isn't a device context to win32u (NtGdiGetBoundsRect: get_dc_ptr fails): 0.
     if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf) {
@@ -167,7 +167,7 @@ pub fn GetBoundsRect(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>, flags: u32)
 /// DCB_DISABLE; else the state before the call (DCB_ENABLE or DCB_DISABLE, with DCB_SET when
 /// bounds were accumulated, DCB_RESET when not). DCB_RESET empties the bounds, DCB_ACCUMULATE
 /// adds `lprc` (logical units), DCB_ENABLE/DCB_DISABLE turn accumulation on or off.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetBoundsRect(ctx: &mut Context, hdc: HDC, lprc: Ptr<RECT>, flags: u32) -> u32 {
     // A WMF DC isn't a device context to win32u (NtGdiSetBoundsRect: get_dc_ptr fails): 0.
     if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf) {

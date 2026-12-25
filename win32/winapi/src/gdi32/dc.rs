@@ -252,7 +252,7 @@ impl DC {
 }
 
 // Wine: dlls/win32u/dc.c NtGdiCreateCompatibleDC (a 1x1 monochrome default bitmap)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
     // 1x1 monochrome bitmap
     let bitmap = Bitmap {
@@ -283,7 +283,7 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
 /// ERROR_INVALID_HANDLE) and dlls/win32u/dc.c DC_DeleteObject. A window's DC (GetDC) goes too:
 /// win32u/dce.c delete_dce frees a cached DCE; a CS_OWNDC/CS_CLASSDC one stays and DeleteDC is
 /// TRUE, a released cache DC is FALSE (DC_DeleteObject).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DeleteDC(ctx: &mut Context, hdc: HDC) -> bool {
     // A window's own or class DC isn't deleted (TRUE), a released cache DC is no DC (FALSE),
     // a cache one in use leaves user32's list (Wine: dlls/win32u/dc.c DC_DeleteObject).
@@ -318,7 +318,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Wine: dlls/win32u/dc.c NtGdiGetMiterLimit (a null `limit` is fine).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMiterLimit(ctx: &mut Context, hdc: HDC, plimit: u32) -> bool {
     let Some(limit) = gdi32::lock().dcs.get(hdc).map(|dc| dc.miter_limit) else {
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
@@ -332,7 +332,7 @@ pub fn GetMiterLimit(ctx: &mut Context, hdc: HDC, plimit: u32) -> bool {
 
 /// Wine: dlls/gdi32/dc.c SetMiterLimit (below 1.0: FALSE, the limit kept) and
 /// dlls/win32u/dc.c NtGdiSetMiterLimit (the old limit out when asked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetMiterLimit(ctx: &mut Context, hdc: HDC, limit: f32, pold: u32) -> bool {
     let mut gdi = gdi32::lock();
     let Some(dc) = gdi.dcs.get_mut(hdc) else {
@@ -353,7 +353,7 @@ pub fn SetMiterLimit(ctx: &mut Context, hdc: HDC, limit: f32, pold: u32) -> bool
 
 // Wine: dlls/gdi32/dc.c GetLayout: the DC_ATTR's layout; GDI_ERROR for an unknown DC or a
 // metafile DC (no DC_ATTR: get_dc_attr, ERROR_INVALID_HANDLE).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetLayout(_ctx: &mut Context, hdc: HDC) -> u32 {
     let gdi = gdi32::lock();
     match gdi.dcs.get(hdc) {
@@ -397,7 +397,7 @@ pub enum R2 {
 
 /// Wine: dlls/gdi32/dc.c SetROP2: a mode outside R2_BLACK..R2_WHITE is 0 with
 /// ERROR_INVALID_PARAMETER; an unknown DC is 0 (get_dc_attr: ERROR_INVALID_HANDLE).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetROP2(_ctx: &mut Context, hdc: HDC, rop2: Result<R2, u32>) -> i32 {
     let Ok(rop2) = rop2 else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -426,7 +426,7 @@ fn with_dc<T>(hdc: HDC, none: T, f: impl FnOnce(&mut DC) -> T) -> T {
 }
 
 /// Wine: dlls/gdi32/dc.c GetROP2 (an unknown DC is 0).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetROP2(_ctx: &mut Context, hdc: HDC) -> i32 {
     with_dc(hdc, 0, |dc| dc.rop2 as i32)
 }
@@ -435,14 +435,14 @@ pub const ALTERNATE: i32 = 1;
 pub const WINDING: i32 = 2;
 
 /// Wine: dlls/gdi32/dc.c GetPolyFillMode (an unknown DC is 0).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetPolyFillMode(_ctx: &mut Context, hdc: HDC) -> i32 {
     with_dc(hdc, 0, |dc| dc.poly_fill_mode)
 }
 
 /// Wine: dlls/gdi32/dc.c SetPolyFillMode: a mode outside 1..=POLYFILL_LAST (2) is 0 with
 /// ERROR_INVALID_PARAMETER; else the previous mode.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetPolyFillMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
     if !(ALTERNATE..=WINDING).contains(&mode) {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -457,7 +457,7 @@ pub const AD_CLOCKWISE: i32 = 2;
 // provenance: wine-informed dlls/gdi32/dc.c GetArcDirection
 /// Wine: dlls/gdi32/dc.c GetArcDirection: the DC's direction; 0 for an unknown DC or a WMF one
 /// (get_dc_attr: ERROR_INVALID_HANDLE, it has no DC attributes).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetArcDirection(_ctx: &mut Context, hdc: HDC) -> i32 {
     arc_direction(hdc, None)
 }
@@ -466,7 +466,7 @@ pub fn GetArcDirection(_ctx: &mut Context, hdc: HDC) -> i32 {
 /// Wine: dlls/gdi32/dc.c SetArcDirection: a direction other than AD_COUNTERCLOCKWISE or
 /// AD_CLOCKWISE is 0 with ERROR_INVALID_PARAMETER; an unknown or WMF DC 0 (as GetArcDirection);
 /// an EMF DC records EMR_SETARCDIRECTION first; the previous direction.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetArcDirection(_ctx: &mut Context, hdc: HDC, dir: i32) -> i32 {
     if dir != AD_COUNTERCLOCKWISE && dir != AD_CLOCKWISE {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -498,7 +498,7 @@ fn arc_direction(hdc: HDC, set: Option<i32>) -> i32 {
 
 /// Wine: dlls/gdi32/dc.c GetBrushOrgEx (an unknown DC is FALSE). A null or unwritable
 /// pointer is FALSE here, where Wine would fault.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetBrushOrgEx(ctx: &mut Context, hdc: HDC, lppt: Ptr<POINT>) -> bool {
     let Some(org) = with_dc(hdc, None, |dc| Some(dc.brush_org)) else {
         return false;
@@ -508,7 +508,7 @@ pub fn GetBrushOrgEx(ctx: &mut Context, hdc: HDC, lppt: Ptr<POINT>) -> bool {
 
 /// Wine: dlls/gdi32/dc.c SetBrushOrgEx: the old origin to *oldorg when given, an unknown DC
 /// is FALSE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetBrushOrgEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, oldorg: Ptr<POINT>) -> bool {
     let Some(old) = with_dc(hdc, None, |dc| {
         Some(std::mem::replace(&mut dc.brush_org, POINT { x, y }))
@@ -523,7 +523,7 @@ pub fn SetBrushOrgEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, oldorg: Ptr<PO
 
 /// Wine: dlls/gdi32/dc.c GetCurrentPositionEx (an unknown DC is FALSE). A null or unwritable
 /// pointer is FALSE here, where Wine would fault.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentPositionEx(ctx: &mut Context, hdc: HDC, lppt: Ptr<POINT>) -> bool {
     let Some(pos) = with_dc(hdc, None, |dc| Some(dc.pos)) else {
         return false;
@@ -723,7 +723,7 @@ fn line_any_depth(
 }
 
 // provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     // A PS_NULL pen draws nothing (Wine: dlls/win32u/dibdrv/objects.c null_pen_lines); the
     // bounds and the position still move. (Before the lock: logpen_of takes it.)
@@ -838,7 +838,7 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
 
 // Wine: dlls/gdi32/dc.c MoveToEx (win32u NtGdiMoveTo): the previous position goes to *pt; an
 // unknown DC is FALSE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MoveToEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: Ptr<POINT>) -> bool {
     let mut state = gdi32::lock();
     let Some(dc) = state.dcs.get_mut(hdc) else {
@@ -855,7 +855,7 @@ pub fn MoveToEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: Ptr<POINT>) -
 // METADC_SetLayout: the low word, then the high one) and answers TRUE; an EMF DC records
 // EMR_SETLAYOUT and goes on; then win32u/dc.c NtGdiSetLayout (the previous layout, GDI_ERROR for
 // an unknown DC; Mapping::set_layout).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetLayout(_ctx: &mut Context, hdc: HDC, l: u32 /* DC_LAYOUT */) -> u32 {
     const META_SETLAYOUT: u16 = 0x0149;
     const EMR_SETLAYOUT: u32 = 115;
@@ -884,7 +884,7 @@ pub fn SetLayout(_ctx: &mut Context, hdc: HDC, l: u32 /* DC_LAYOUT */) -> u32 {
 
 // provenance: wine-informed dlls/gdi32/dc.c SetPixelV
 /// Wine: dlls/gdi32/dc.c SetPixelV: SetPixel, TRUE unless it answered CLR_INVALID.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> bool {
     SetPixel(ctx, hdc, x, y, color).0 != 0xffff_ffff
 }
@@ -898,7 +898,7 @@ pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -
 /// filled with the DC's ROP2 where the clip region allows (fill_with_pixel); and the colour the
 /// pixel stands for (pixel_to_colorref) is returned whether or not anything was drawn. Issue
 /// 1015: it drew nothing, logged only as a warning; it drew only into 32-bit top-down bitmaps.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
     // Wine: dlls/gdi32/dc.c SetPixel: a WMF DC records META_SETPIXEL (metadc.c METADC_SetPixel:
     // parameters color low, color high, y, x) and answers TRUE (1); an EMF DC records

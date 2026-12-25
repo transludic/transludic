@@ -25,28 +25,28 @@ fn on_dc(hdc: HDC, ret: i32) -> i32 {
 // provenance: wine-informed dlls/gdi32/dc.c StartDocA
 // Wine: dlls/gdi32/dc.c StartDocA -> StartDocW (get_dc_attr fails: SP_ERROR; no print data:
 // NtGdiStartDoc), dlls/win32u/driver.c nulldrv_StartDoc (0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn StartDocA(_ctx: &mut Context, hdc: HDC, _lpdi: u32) -> i32 {
     on_dc(hdc, 0)
 }
 
 // provenance: wine-informed dlls/gdi32/dc.c EndDoc
 // Wine: dlls/gdi32/dc.c EndDoc -> NtGdiEndDoc, dlls/win32u/driver.c nulldrv_EndDoc (0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EndDoc(_ctx: &mut Context, hdc: HDC) -> i32 {
     on_dc(hdc, 0)
 }
 
 // provenance: wine-informed dlls/gdi32/dc.c StartPage
 // Wine: dlls/gdi32/dc.c StartPage -> NtGdiStartPage, dlls/win32u/driver.c nulldrv_StartPage (1)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn StartPage(_ctx: &mut Context, hdc: HDC) -> i32 {
     on_dc(hdc, 1)
 }
 
 // provenance: wine-informed dlls/gdi32/dc.c EndPage
 // Wine: dlls/gdi32/dc.c EndPage -> NtGdiEndPage, dlls/win32u/driver.c nulldrv_EndPage (0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EndPage(_ctx: &mut Context, hdc: HDC) -> i32 {
     on_dc(hdc, 0)
 }
@@ -54,7 +54,7 @@ pub fn EndPage(_ctx: &mut Context, hdc: HDC) -> i32 {
 // provenance: wine-informed dlls/gdi32/dc.c AbortDoc
 // Wine: dlls/gdi32/dc.c AbortDoc (get_dc_attr fails: SP_ERROR; no print data: NtGdiAbortDoc),
 // dlls/win32u/printdrv.c NtGdiAbortDoc, dlls/win32u/driver.c nulldrv_AbortDoc (0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AbortDoc(_ctx: &mut Context, hdc: HDC) -> i32 {
     on_dc(hdc, 0)
 }
@@ -64,7 +64,7 @@ pub fn AbortDoc(_ctx: &mut Context, hdc: HDC) -> i32 {
 /// printer's, so it is never called and isn't kept.
 // provenance: wine-informed dlls/gdi32/dc.c SetAbortProc
 // Wine: dlls/gdi32/dc.c SetAbortProc (get_dc_attr fails: FALSE)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetAbortProc(_ctx: &mut Context, hdc: HDC, _abrtprc: u32) -> bool {
     if super::lock().dcs.get(hdc).is_some() {
         true

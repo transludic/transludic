@@ -394,7 +394,7 @@ impl PaletteOut {
 // provenance: wine-informed dlls/win32u/dib.c NtGdiGetDIBitsInternal
 // Wine: dlls/gdi32/dib.c GetDIBits -> dlls/win32u/dib.c NtGdiGetDIBitsInternal, fill_query_info,
 // copy_color_info; the row window as dlls/gdi32/tests/bitmap.c test_GetDIBits_scanlines observes
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetDIBits(
     ctx: &mut Context,
     hdc: HDC,

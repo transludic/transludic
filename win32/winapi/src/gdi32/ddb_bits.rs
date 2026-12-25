@@ -62,7 +62,7 @@ fn swap_rb(px: &mut [u8]) {
 /// Wine: dlls/win32u/bitmap.c NtGdiGetBitmapBits: an unknown bitmap is 0; NULL bits ask for
 /// the size (stride * height); otherwise `count` bytes (the whole bitmap when it is negative
 /// or more) of top-down rows, and that count returned.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetBitmapBits(ctx: &mut Context, hbit: HBITMAP, cb: i32, lpvBits: u32) -> i32 {
     let Some(bmp) = bitmap_of(hbit) else {
         return 0;
@@ -101,7 +101,7 @@ pub fn GetBitmapBits(ctx: &mut Context, hbit: HBITMAP, cb: i32, lpvBits: u32) ->
 /// negative count is its magnitude, more than the bitmap holds is the bitmap; rows top-down,
 /// a partial last row only its whole pixels (the clip region Wine builds for it). The count is
 /// returned.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetBitmapBits(ctx: &mut Context, hbm: HBITMAP, cb: i32, pvBits: u32) -> i32 {
     set_bitmap_bits(ctx, hbm, cb, pvBits)
 }

@@ -9,7 +9,7 @@ use crate::gdi32::{self, HDC};
 /// Wine: dlls/win32u/painting.c NtGdiRectangle (the pen's outline, the brush's fill). Neither is
 /// drawn here (faked); an unknown DC is FALSE. Strict import gate
 /// (StarCraft's storm.dll): it was unimplemented.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn Rectangle(
     _ctx: &mut Context,
     hdc: HDC,

@@ -62,7 +62,7 @@ fn opt_str(ctx: &Context, p: u32, wide: bool) -> Result<Option<String>, ()> {
 }
 
 // Wine: dlls/gdi32/dc.c CreateDCA (to CreateDCW)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateDCA(
     ctx: &mut Context,
     pwszDriver: u32,
@@ -81,19 +81,19 @@ pub fn CreateDCA(
 }
 
 // Wine: dlls/gdi32/dc.c CreateICA ("Nothing special yet for ICs": CreateDCA)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateICA(ctx: &mut Context, pszDriver: u32, pszDevice: u32, pszPort: u32, pdm: u32) -> HDC {
     CreateDCA(ctx, pszDriver, pszDevice, pszPort, pdm)
 }
 
 // Wine: dlls/gdi32/dc.c CreateICW ("Nothing special yet for ICs": CreateDCW)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateICW(ctx: &mut Context, pszDriver: u32, pszDevice: u32, pszPort: u32, pdm: u32) -> HDC {
     CreateDCW(ctx, pszDriver, pszDevice, pszPort, pdm)
 }
 
 // Wine: dlls/gdi32/dc.c CreateDCW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateDCW(
     ctx: &mut Context,
     pwszDriver: u32,
@@ -112,20 +112,20 @@ pub fn CreateDCW(
 }
 
 /// Wine: dlls/gdi32/objects.c GdiSetBatchLimit (1, the old limit: GDI calls aren't batched).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GdiSetBatchLimit(_ctx: &mut Context, dw: u32) -> u32 {
     let _ = dw;
     1
 }
 
 /// Wine: dlls/gdi32/objects.c GdiGetBatchLimit (1).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GdiGetBatchLimit(_ctx: &mut Context) -> u32 {
     1
 }
 
 /// Wine: dlls/gdi32/dc.c GdiFlush (NtGdiFlush: TRUE; nothing is batched here either).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GdiFlush(_ctx: &mut Context) -> bool {
     true
 }

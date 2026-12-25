@@ -45,12 +45,17 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 pub type Lock = LockedState<State>;
 pub fn lock() -> Lock {
-    LockedState::from_or_init(&STATE, || State {
-        // avoid low-numbered object handles to avoid conflicting with COLOR_* constants for HBRUSH
-        objects: Handles::new(0x1000),
-        dcs: Default::default(),
-        released: Default::default(),
-    })
+    LockedState::from_or_init_ranked(
+        &STATE,
+        crate::gil::lock_audit::GDI32,
+        "gdi32::STATE",
+        || State {
+            // avoid low-numbered object handles to avoid conflicting with COLOR_* constants for HBRUSH
+            objects: Handles::new(0x1000),
+            dcs: Default::default(),
+            released: Default::default(),
+        },
+    )
 }
 
 #[derive(Debug, Copy, Clone, Default)]
@@ -163,6 +168,8 @@ mod font_language_tests;
 mod pattern;
 mod pen;
 pub use pen::*;
+#[cfg(test)]
+mod nolock_gdi_tests;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
