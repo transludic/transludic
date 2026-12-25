@@ -382,7 +382,11 @@ impl ParsedNum {
                             .min(1_000_000);
                         i = i.saturating_add(1);
                     }
-                    let signed_exp = if exp_neg { -exp_val } else { exp_val };
+                    let signed_exp = if exp_neg {
+                        exp_val.wrapping_neg()
+                    } else {
+                        exp_val
+                    };
                     pwr10 = pwr10.saturating_add(signed_exp as i32);
                     in_exp = false;
                     // Exponent ends the numeric body.
@@ -552,7 +556,7 @@ impl ParsedNum {
                     return Ok(Scalar::I64(i64::MIN));
                 }
                 if u <= i64::MAX as u64 {
-                    return Ok(Scalar::I64(-(u as i64)));
+                    return Ok(Scalar::I64((u as i64).wrapping_neg()));
                 }
                 return Err(DISP_E_OVERFLOW);
             }
@@ -586,7 +590,7 @@ impl ParsedNum {
                 let v = if mag == abs_min {
                     i64::MIN
                 } else {
-                    -(mag as i64)
+                    (mag as i64).wrapping_neg()
                 };
                 return Ok(Scalar::I64(v));
             }
