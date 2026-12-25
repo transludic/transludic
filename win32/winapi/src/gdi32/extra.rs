@@ -198,9 +198,10 @@ pub fn CreateDIBitmap(
     // Wine: dlls/gdi32/objects.c CreateDIBitmap: no header, or a header of neither size, or a
     // JPEG/PNG one, is NULL; a 0 width or height is the default bitmap (the stock 1x1 one).
     // Then dlls/win32u/dib.c NtGdiCreateDIBitmapInternal: a usage past DIB_PAL_INDICES or a
-    // negative width is NULL; NULL hdc yields a 1-bpp DDB, otherwise the DDB matches hdc's color
-    // depth (display DC: BITSPIXEL; memory DC: selected bitmap's depth); and CBM_INIT copies the
-    // pixels via set_di_bits, deleting the bitmap on failure.
+    // negative width is NULL; NULL hdc or a monochrome memory DC yields a 1-bpp DDB, while every
+    // colour DC (display DC even in 8-bpp mode, or memory DC holding any >1-bpp bitmap/DIB)
+    // yields a 32-bpp DDB matching CreateCompatibleBitmap so SetDIBits/BitBlt/SelectObject work;
+    // and CBM_INIT copies the pixels via set_di_bits, deleting the bitmap on failure.
     const CBM_INIT: u32 = 4;
     const BI_JPEG: u32 = 4;
     const BI_PNG: u32 = 5;
@@ -225,11 +226,10 @@ pub fn CreateDIBitmap(
         let Some(dc) = gdi.dcs.get(hdc) else {
             return HBITMAP::null();
         };
-        if dc.display || dc.hwnd != 0 || is_dce {
-            let bits = super::misc::device_caps(super::misc::GetDeviceCapsArg::BITSPIXEL);
-            u8::try_from(bits).unwrap_or(32).max(1)
+        if dc.display || dc.hwnd != 0 || is_dce || dc.bitmap().bit_count > 1 {
+            32
         } else {
-            dc.bitmap().bit_count.max(1)
+            1
         }
     };
     let abs_w = w.unsigned_abs();
