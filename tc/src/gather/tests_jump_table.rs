@@ -18,8 +18,9 @@ use super::tests_tables::{Layout, discover, gather, layout, module};
 /// The index is bounded in the dispatch's own block, which tells the scan the table's length:
 ///   1000: 83 e0 03               and eax, 3
 ///   1003: ff 24 85 40 10 00 00   jmp [eax*4 + 0x1040]
-/// or in the block before, which doesn't (the scan then reads until a word is not code):
-///   1000: 83 f8 03               cmp eax, 3
+/// or guarded on an unrelated memory value, which doesn't (the scan then reads until a word is
+/// not code):
+///   1000: 83 3a 03               cmp dword [edx], 3
 ///   1003: 77 2b                  ja 0x1030                (0x1005 + 0x2b)
 ///   1005: ff 24 85 40 10 00 00   jmp [eax*4 + 0x1040]
 /// Returns the blocks and the cases the dispatch was found to reach.
@@ -28,7 +29,7 @@ fn switch(known_length: bool, case1: &[u8]) -> (Layout, Vec<u32>) {
         &[0x83, 0xe0, 0x03, 0xff, 0x24, 0x85, 0x40, 0x10, 0, 0]
     } else {
         &[
-            0x83, 0xf8, 0x03, 0x77, 0x2b, 0xff, 0x24, 0x85, 0x40, 0x10, 0, 0,
+            0x83, 0x3a, 0x03, 0x77, 0x2b, 0xff, 0x24, 0x85, 0x40, 0x10, 0, 0,
         ]
     };
     let default: &[u8] = if known_length { &[] } else { &[0xc3] };
@@ -369,4 +370,342 @@ fn preshifted_called_table_is_discovered() {
     );
     let (state, _) = discover(state, &[0x1000], &[]);
     assert!(!state.jump_targets.contains_key(&0x1004));
+}
+
+/// H85: four ways `pass_state` + `track32_table` must not invent false scaled-by-4 facts or
+/// treat `track32_table`-discovered lists as complete for indirect jumps:
+/// 1. First jump into a block without facts stores an empty state so a later jump with `shl`
+///    cannot attach `scaled` to the join block.
+/// 2. A call of translated code drops facts on `eax`, `ecx`, `edx` (while callee-saved `esi`
+///    survives).
+/// 3. A second scale (`shl reg, 2`, `add reg, reg`, `lea`, `imul`, or triple shift) and
+///    non-4 stride (`lea eax, [ecx+ecx*4]; shl eax, 2`) drop the x4 fact.
+/// 4. Indirect jumps (`jmp [reg+table]`, `mov r, [...+table]; jmp r`) are never placed in
+///    `jump_targets` as complete jump lists, even when their targets are discovered and taken.
+#[test]
+fn h85_preshifted_table_soundness() {
+    let table: &[u8] = &[0x30, 0x10, 0, 0, 0x38, 0x10, 0, 0];
+    let f0: &[u8] = &[0xf8, 0xc3]; // clc; ret
+    let f1: &[u8] = &[0xf9, 0xc3]; // stc; ret
+
+    // 1. First jump without facts merges with second jump that scales edx:
+    //    1000: test eax, eax; jz 0x1010
+    //    1004: shl edx, 2; jmp 0x1020
+    //    1010: jmp 0x1020                    (decoded before 1004 in BFS, empty facts!)
+    //    1020: call [edx + 0x1040]; ret
+    let state = module(
+        0x1000..0x3000,
+        &[
+            (
+                0x1000,
+                &[0x85, 0xc0, 0x74, 0x0c, 0xc1, 0xe2, 0x02, 0xeb, 0x17],
+            ),
+            (0x1010, &[0xeb, 0x0e]),
+            (0x1020, &[0xff, 0x92, 0x40, 0x10, 0, 0, 0xc3]),
+            (0x1030, f0),
+            (0x1038, f1),
+            (0x1040, table),
+        ],
+    );
+    let (state, _) = discover(state, &[0x1000], &[]);
+    assert!(
+        !state.jump_targets.contains_key(&0x1020),
+        "first-jump empty facts must prevent second jump from attaching scaled[edx]"
+    );
+
+    // 2. Call of translated code (0x1050: ret) drops facts on eax, ecx, edx; preserves esi.
+    let call_cases: &[(&str, &[u8], bool)] = &[
+        (
+            "eax",
+            &[
+                0xc1, 0xe0, 0x02, 0xe8, 0x48, 0, 0, 0, 0xff, 0x90, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            false,
+        ),
+        (
+            "ecx",
+            &[
+                0xc1, 0xe1, 0x02, 0xe8, 0x48, 0, 0, 0, 0xff, 0x91, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            false,
+        ),
+        (
+            "edx",
+            &[
+                0xc1, 0xe2, 0x02, 0xe8, 0x48, 0, 0, 0, 0xff, 0x92, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            false,
+        ),
+        (
+            "esi",
+            &[
+                0xc1, 0xe6, 0x02, 0xe8, 0x48, 0, 0, 0, 0xff, 0x96, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            true,
+        ),
+    ];
+    for &(name, code, expect_found) in call_cases {
+        let state = module(
+            0x1000..0x3000,
+            &[
+                (0x1000, code),
+                (0x1030, f0),
+                (0x1038, f1),
+                (0x1040, table),
+                (0x1050, &[0xc3]),
+            ],
+        );
+        let (state, _) = discover(state, &[0x1000], &[]);
+        assert_eq!(
+            state.jump_targets.contains_key(&0x1008),
+            expect_found,
+            "translated call clobber check for {name}"
+        );
+    }
+
+    // 3. Second scale or >4 stride drops x4 fact.
+    let rescale_cases: &[(&str, &[u8], u32)] = &[
+        (
+            "shl2+shl2",
+            &[
+                0xc1, 0xe2, 0x02, 0xc1, 0xe2, 0x02, 0xff, 0x92, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            0x1006,
+        ),
+        (
+            "shl2+add",
+            &[
+                0xc1, 0xe2, 0x02, 0x01, 0xd2, 0xff, 0x92, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            0x1005,
+        ),
+        (
+            "shl2+lea4",
+            &[
+                0xc1, 0xe2, 0x02, 0x8d, 0x14, 0x95, 0, 0, 0, 0, 0xff, 0x92, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            0x100a,
+        ),
+        (
+            "shl2+imul4",
+            &[
+                0xc1, 0xe2, 0x02, 0x6b, 0xd2, 0x04, 0xff, 0x92, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            0x1006,
+        ),
+        (
+            "shl2+shl1+shl2",
+            &[
+                0xc1, 0xe2, 0x02, 0xd1, 0xe2, 0xc1, 0xe2, 0x02, 0xff, 0x92, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            0x1008,
+        ),
+        (
+            "stride20_lea_shl2",
+            &[
+                0x8d, 0x04, 0x89, 0xc1, 0xe0, 0x02, 0xff, 0x90, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            0x1006,
+        ),
+    ];
+    for &(name, code, call_ip) in rescale_cases {
+        let state = module(
+            0x1000..0x3000,
+            &[(0x1000, code), (0x1030, f0), (0x1038, f1), (0x1040, table)],
+        );
+        let (state, _) = discover(state, &[0x1000], &[]);
+        assert!(
+            !state.jump_targets.contains_key(&call_ip),
+            "rescale case {name} must drop scaled-by-4"
+        );
+    }
+
+    // 4. Indirect jumps via track32_table are never treated as complete jump_targets.
+    let jmp_cases: &[(&str, &[u8], u32, bool)] = &[
+        // 20-byte strided record: lea eax, [ecx+ecx*4]; shl eax, 2; jmp [eax + 0x1040]
+        (
+            "stride20_jmp",
+            &[
+                0x8d, 0x04, 0x89, 0xc1, 0xe0, 0x02, 0xff, 0xa0, 0x40, 0x10, 0, 0,
+            ],
+            0x1006,
+            false,
+        ),
+        // Pre-shifted jump: shl edx, 2; jmp [edx + 0x1040]
+        (
+            "preshifted_jmp",
+            &[0xc1, 0xe2, 0x02, 0xff, 0xa2, 0x40, 0x10, 0, 0],
+            0x1003,
+            true,
+        ),
+        // Register-loaded jump: mov eax, [edx*4 + 0x1040]; jmp eax
+        (
+            "reg_loaded_jmp",
+            &[0x8b, 0x04, 0x95, 0x40, 0x10, 0, 0, 0xff, 0xe0],
+            0x1007,
+            true,
+        ),
+    ];
+    for &(name, code, jmp_ip, expect_discovered) in jmp_cases {
+        let state = module(
+            0x1000..0x3000,
+            &[(0x1000, code), (0x1030, f0), (0x1038, f1), (0x1040, table)],
+        );
+        let (state, _) = discover(state, &[0x1000], &[]);
+        assert!(
+            !state.jump_targets.contains_key(&jmp_ip),
+            "{name} must not be trusted as a complete jump_targets list"
+        );
+        if expect_discovered {
+            assert!(
+                state.blocks.contains_key(&0x1030) && state.blocks.contains_key(&0x1038),
+                "{name} should still discover targets"
+            );
+            assert!(
+                state.taken.contains(&0x1030) && state.taken.contains(&0x1038),
+                "{name} targets must stay taken for runtime dispatch"
+            );
+        }
+    }
+}
+
+/// H90: only jump tables in read-only sections count as complete for indirect jumps; a table
+/// in a writable section (e.g. `.data`) still discovers its statically initialized targets and
+/// marks them `taken`, while leaving `jump_targets` absent so regflow/func/kept stay sound.
+/// Indirect calls through a writable table keep discovering targets for `callflags`.
+#[test]
+fn h90_writable_jump_table_is_not_complete() {
+    let table: &[u8] = &[0x30, 0x10, 0, 0, 0x38, 0x10, 0, 0];
+    let f0: &[u8] = &[0xf8, 0xc3];
+    let f1: &[u8] = &[0xf9, 0xc3];
+
+    let make = |dispatch: &[u8], writable: bool| {
+        let mut state = module(
+            0x1000..0x3000,
+            &[(0x1000, dispatch), (0x1030, f0), (0x1038, f1)],
+        );
+        state.mem.reserve(".data".into(), 0x5000, 0x1000);
+        state.mem.write_bytes(0x5000, table);
+        if writable {
+            let crate::Module::Windows(m) = &mut state.module else {
+                unreachable!()
+            };
+            m.writable.push(0x5000..0x6000);
+        }
+        discover(state, &[0x1000], &[])
+    };
+
+    // jmp [eax*4 + 0x5000]
+    let jmp_code: &[u8] = &[0xff, 0x24, 0x85, 0x00, 0x50, 0, 0];
+    let (ro, _) = make(jmp_code, false);
+    assert_eq!(ro.jump_targets.get(&0x1000), Some(&vec![0x1030, 0x1038]));
+
+    let (rw, _) = make(jmp_code, true);
+    assert!(
+        !rw.jump_targets.contains_key(&0x1000),
+        "writable jump table must not be marked complete"
+    );
+    assert!(rw.blocks.contains_key(&0x1030) && rw.blocks.contains_key(&0x1038));
+    assert!(rw.taken.contains(&0x1030) && rw.taken.contains(&0x1038));
+
+    // call [eax*4 + 0x5000]; ret in a writable section still discovers targets for callflags.
+    let call_code: &[u8] = &[0xff, 0x14, 0x85, 0x00, 0x50, 0, 0, 0xc3];
+    let (rw_call, _) = make(call_code, true);
+    assert_eq!(
+        rw_call.jump_targets.get(&0x1000),
+        Some(&vec![0x1030, 0x1038])
+    );
+    assert!(rw_call.taken.contains(&0x1030) && rw_call.taken.contains(&0x1038));
+}
+
+/// H96: `cmp reg, limit` bounds survive the conditional branch that follows them (`ja`/`jae`/
+/// `jbe`, without falsely truncating on `je`), and for a scaled index whose limit is not a
+/// multiple of 4 (`cmp esi, 7`), the entry count is `(limit / 4) + 1 = 2`, not 8.
+#[test]
+fn h96_cmp_bound_survives_branch_and_scales_accurately() {
+    // 2 real entries (0x1018, 0x1020) followed immediately by 6 entries pointing to adjacent
+    // code at 0x1028: without an accurate bound of 2, 0x1028 is pulled in as a bogus target.
+    let mut table = Vec::new();
+    for target in [
+        0x1018u32, 0x1020, 0x1028, 0x1028, 0x1028, 0x1028, 0x1028, 0x1028,
+    ] {
+        table.extend(target.to_le_bytes());
+    }
+    let cases: &[(&str, &[u8], u32, &[u32], bool)] = &[
+        // cmp eax, 1; ja 0x1030; jmp [eax*4 + 0x1040] -> inclusive bound 2 on fallthrough
+        (
+            "cmp_ja",
+            &[
+                0x83, 0xf8, 0x01, 0x77, 0x2b, 0xff, 0x24, 0x85, 0x40, 0x10, 0, 0,
+            ],
+            0x1005,
+            &[0x1018, 0x1020],
+            false,
+        ),
+        // cmp eax, 2; jae 0x1030; jmp [eax*4 + 0x1040] -> strict bound 2 on fallthrough
+        (
+            "cmp_jae",
+            &[
+                0x83, 0xf8, 0x02, 0x73, 0x2b, 0xff, 0x24, 0x85, 0x40, 0x10, 0, 0,
+            ],
+            0x1005,
+            &[0x1018, 0x1020],
+            false,
+        ),
+        // cmp eax, 1; jbe 0x1008; ret; cc cc; jmp [eax*4 + 0x1040] -> bound 2 on taken edge
+        (
+            "cmp_jbe",
+            &[
+                0x83, 0xf8, 0x01, 0x76, 0x03, 0xc3, 0xcc, 0xcc, 0xff, 0x24, 0x85, 0x40, 0x10, 0, 0,
+            ],
+            0x1008,
+            &[0x1018, 0x1020],
+            false,
+        ),
+        // cmp eax, 0; je 0x1030; jmp [eax*4 + 0x1040] -> non-range `je` must NOT truncate to 1
+        (
+            "cmp_je_no_truncate",
+            &[
+                0x83, 0xf8, 0x00, 0x74, 0x2b, 0xff, 0x24, 0x85, 0x40, 0x10, 0, 0,
+            ],
+            0x1005,
+            &[0x1018, 0x1020, 0x1028],
+            true,
+        ),
+        // shl esi, 2; cmp esi, 7; ja 0x1030; call [esi + 0x1040]; ret -> (7/4)+1 = 2, NOT 8!
+        (
+            "scaled_non_mult4_limit",
+            &[
+                0xc1, 0xe6, 0x02, 0x83, 0xfe, 0x07, 0x77, 0x28, 0xff, 0x96, 0x40, 0x10, 0, 0, 0xc3,
+            ],
+            0x1008,
+            &[0x1018, 0x1020],
+            false,
+        ),
+    ];
+
+    for &(name, code, dispatch_ip, want_targets, expect_1028) in cases {
+        let state = module(
+            0x1000..0x3000,
+            &[
+                (0x1000, code),
+                (0x1018, &[0x40, 0xc3]),
+                (0x1020, &[0x48, 0xc3]),
+                (0x1028, &[0x90, 0xc3]),
+                (0x1030, &[0xc3]),
+                (0x1040, &table),
+            ],
+        );
+        let (state, got) = discover(state, &[0x1000], &[]);
+        assert_eq!(
+            state.jump_targets.get(&dispatch_ip).map(Vec::as_slice),
+            Some(want_targets),
+            "case {name}"
+        );
+        assert_eq!(
+            got.contains_key(&0x1028),
+            expect_1028,
+            "case {name}: 0x1028 discovery"
+        );
+    }
 }

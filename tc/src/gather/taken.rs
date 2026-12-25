@@ -97,9 +97,10 @@ impl<'a> Traverse<'a> {
         }
         let stored = relocated.iter().chain(&self.taken.stored);
         out.extend(stored.filter(|&&(at, _)| !label(at)).map(|&(_, v)| v));
-        // Words of a table reached by a `call` are functions entered indirectly, even when the
-        // table itself lives in a code section (and is in `data_ranges`).
-        for table in &self.called_tables {
+        // Words of a table reached by a `call`, or by an incomplete indirect `jmp` (H85/H90,
+        // where the jump is not in `jump_table_of` and dispatches at run time), stay enterable
+        // even when the table itself lives in a code section (and is in `data_ranges`).
+        for table in self.called_tables.iter().chain(&self.incomplete_jmp_tables) {
             if let Some(targets) = self.table_targets.get(table) {
                 out.extend(targets.iter().copied());
             }

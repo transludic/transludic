@@ -201,12 +201,18 @@ struct Traverse<'a> {
     jump_table_of: HashMap<u32, u32>,
     /// Jump table address -> the code addresses read from it.
     table_targets: HashMap<u32, Vec<u32>>,
+    /// Jump table address -> the byte ranges read from it (for H90 read-only checks).
+    table_ranges: HashMap<u32, Vec<std::ops::Range<u32>>>,
     /// Jump tables reached by a `call` rather than a `jmp`: their words are functions, not
     /// labels of the caller (issue 3130).
     called_tables: HashSet<u32>,
-    /// 32-bit code: registers proved to hold a multiple of 4 (or 2) along incoming branches,
-    /// for recognizing pre-shifted table dispatches (`shl reg, 2; ...; call [reg + table]`).
-    scaled_edges: HashMap<u32, HashMap<iced_x86::Register, u8>>,
+    /// Tables reached by an indirect `jmp` whose target list is not trusted as complete
+    /// (H85 pre-shifted / register-loaded tables, or H90 writable-section tables): their
+    /// targets are not placed in `jump_targets`, so they stay `taken` for runtime dispatch.
+    incomplete_jmp_tables: HashSet<u32>,
+    /// 32-bit code: register facts carried along incoming branches (`scaled` multiples of 2/4
+    /// and index bounds from `and` or `cmp` + branch).
+    edge_states32: HashMap<u32, block::EdgeState32>,
     /// 64-bit code: what is known at the start of a block from the blocks that branch to it
     /// (see block::EdgeState), for recognizing switch tables addressed through a register.
     edge_states: HashMap<u32, block::EdgeState>,
@@ -245,8 +251,10 @@ impl<'a> Traverse<'a> {
             blocks: Default::default(),
             jump_table_of: Default::default(),
             table_targets: Default::default(),
+            table_ranges: Default::default(),
             called_tables: Default::default(),
-            scaled_edges: Default::default(),
+            incomplete_jmp_tables: Default::default(),
+            edge_states32: Default::default(),
             edge_states: Default::default(),
             imm_pointers: Vec::new(),
             imm_entries: Vec::new(),
@@ -297,10 +305,15 @@ impl<'a> Traverse<'a> {
             }
         }
 
-        self.queue.enqueue(self.module.entry_point());
+        let ep = self.module.entry_point();
+        self.mark_entry_edge(ep.to_addr());
+        self.queue.enqueue(ep);
         for entry_point in self.gather.entry_points.iter() {
             match entry_point {
-                EntryPoint::Single(addr) => self.queue.enqueue(*addr),
+                EntryPoint::Single(addr) => {
+                    self.mark_entry_edge(addr.to_addr());
+                    self.queue.enqueue(*addr);
+                }
                 EntryPoint::Range(r) => {
                     let mut ip = r.start;
                     while ip < r.end {
@@ -347,6 +360,17 @@ impl<'a> Traverse<'a> {
         }
         self.split_at_continuations();
         self.split_after_steps();
+    }
+
+    /// Record an empty incoming edge state at an entry point so a later jump into it cannot
+    /// attach path-specific register facts to a block that can also be entered from outside.
+    fn mark_entry_edge(&mut self, addr: u32) {
+        if self.module.bitness() == 64 {
+            self.edge_states.insert(addr, block::EdgeState::default());
+        } else if !self.module.segment_addressed() {
+            self.edge_states32
+                .insert(addr, block::EdgeState32::default());
+        }
     }
 
     /// --scan-immediates: a code address pushed or stored by mov (a callback: `push offset f`

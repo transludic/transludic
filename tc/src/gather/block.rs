@@ -215,6 +215,63 @@ struct TableLoad {
     added: bool,
 }
 
+/// 32-bit code: register facts carried along incoming branches.
+#[derive(Clone, Default)]
+pub struct EdgeState32 {
+    /// Full register -> shift state: 1 = multiple of 2, 2 = multiple of 4, 3 = over-scaled
+    /// (stride > 4 or non-4 multiple such as `lea r, [x + x*4]`, not eligible for stride-4
+    /// table indexing).
+    scaled: HashMap<iced_x86::Register, u8>,
+    /// Full register -> how many table entries a bounds check (`and` or `cmp` + branch)
+    /// limits it to.
+    bounds: HashMap<iced_x86::Register, usize>,
+}
+
+impl EdgeState32 {
+    /// Keep only what both incoming paths agree on.
+    fn merge(&mut self, other: &EdgeState32) {
+        self.scaled.retain(|r, v| other.scaled.get(r) == Some(v));
+        self.bounds.retain(|r, v| other.bounds.get(r) == Some(v));
+    }
+}
+
+/// Entry count implied by an unsigned comparison `cmp reg, limit` on the bounded side of a
+/// conditional branch: `inclusive` is `reg <= limit` (`ja` fallthrough / `jbe` taken),
+/// `!inclusive` is `reg < limit` (`jae` fallthrough / `jb` taken). For a register already
+/// scaled by `1 << scale` (`scale` in 0..=2), divides the maximum byte offset by the scale
+/// so non-multiple-of-4 limits (e.g. `cmp esi, 7` -> 2 entries) aren't inflated 4x (H96).
+fn cmp_bound(limit: u32, scale: u8, inclusive: bool) -> Option<usize> {
+    if scale > 2 {
+        return None;
+    }
+    let max_val = if inclusive {
+        limit
+    } else {
+        limit.checked_sub(1)?
+    };
+    let count = ((max_val >> scale) as usize).checked_add(1)?;
+    (count <= 1024).then_some(count)
+}
+
+/// A 32-bit indirect jump/call table found while decoding a block.
+#[derive(Clone, Copy)]
+struct FoundTable {
+    ip: u32,
+    table: u32,
+    count: Option<usize>,
+    is_call: bool,
+    /// True only for a direct `jmp/call [idx*4 + table]` memory operand (not a pre-shifted
+    /// register or register-loaded table from `track32_table`, which never proves contiguous
+    /// 4-byte stride for an indirect `jmp`, H85).
+    direct_scale4: bool,
+}
+
+/// Registers the Win32 calling conventions (cdecl/stdcall/fastcall/thiscall) let a callee change.
+const VOLATILE32: [iced_x86::Register; 3] = {
+    use iced_x86::Register::*;
+    [RAX, RCX, RDX]
+};
+
 /// Registers the Win64 calling convention lets a callee change.
 const VOLATILE64: [iced_x86::Register; 7] = {
     use iced_x86::Register::*;
@@ -228,12 +285,14 @@ pub struct BlockDecoder<'a, 'b> {
 
     // Code addresses noticed along the way, processed after the decode loop
     // (decoding borrows self.mem).
-    /// (jmp/call instruction address, table address, known length, is_call)
-    found_tables: Vec<(u32, u32, Option<usize>, bool)>,
+    found_tables: Vec<FoundTable>,
     // Index bounds seen so far in this block, keyed by register.
     index_bounds: HashMap<iced_x86::Register, usize>,
-    /// 32-bit code: full register -> shift count (1: multiple of 2, 2: multiple of 4).
+    /// 32-bit code: full register -> shift state (1: x2, 2: x4, 3: over-scaled >4).
     scaled: HashMap<iced_x86::Register, u8>,
+    /// 32-bit code: most recent `cmp reg, imm` whose flags are still live:
+    /// (full register, immediate limit, scale of `reg` at the `cmp`).
+    pending_cmp: Option<(iced_x86::Register, u32, u8)>,
     /// 32-bit code: register loaded from a table (`mov reg, [idx*4 + table]` or pre-shifted
     /// `mov reg, [scaled + table]`): (table address, known length).
     table_reg: HashMap<iced_x86::Register, (u32, Option<usize>)>,
@@ -257,6 +316,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             found_tables: Default::default(),
             index_bounds: Default::default(),
             scaled: Default::default(),
+            pending_cmp: None,
             table_reg: Default::default(),
             code_leas: Default::default(),
             unrolled: Default::default(),
@@ -272,6 +332,16 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
 
     /// Pass register facts at a branch to its target.
     fn pass_state(&mut self, target: u32) {
+        self.pass_state_with_bound(target, None);
+    }
+
+    /// Pass register facts at a branch to `target`, optionally adding a 32-bit comparison
+    /// bound implied on that side of a conditional branch (H96).
+    fn pass_state_with_bound(
+        &mut self,
+        target: u32,
+        extra_bound: Option<(iced_x86::Register, usize)>,
+    ) {
         if self.is64() {
             match self.traverse.edge_states.entry(target) {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -282,16 +352,68 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 }
             }
         } else if !self.traverse.module.segment_addressed() {
-            match self.traverse.scaled_edges.entry(target) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    e.get_mut().retain(|r, v| self.scaled.get(r) == Some(v));
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    if !self.scaled.is_empty() {
-                        e.insert(self.scaled.clone());
-                    }
-                }
+            let mut state = EdgeState32 {
+                scaled: self.scaled.clone(),
+                bounds: self.index_bounds.clone(),
+            };
+            if let Some((r, c)) = extra_bound {
+                state
+                    .bounds
+                    .entry(r)
+                    .and_modify(|cur| *cur = (*cur).min(c))
+                    .or_insert(c);
             }
+            self.pass_state32(target, &state);
+        }
+    }
+
+    /// Merge `state` into `edge_states32[target]`. Always inserts on the first jump into
+    /// `target` even when `state` is empty (H85), so a later jump with facts cannot override
+    /// an earlier path that lacked them.
+    fn pass_state32(&mut self, target: u32, state: &EdgeState32) {
+        match self.traverse.edge_states32.entry(target) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.get_mut().merge(state);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(state.clone());
+            }
+        }
+    }
+
+    /// Record an empty incoming state at `target` (e.g. a direct `call` target or `int`
+    /// continuation).
+    fn pass_empty_state(&mut self, target: u32) {
+        if self.is64() {
+            self.traverse
+                .edge_states
+                .entry(target)
+                .and_modify(|e| e.merge(&EdgeState::default()))
+                .or_default();
+        } else if !self.traverse.module.segment_addressed() {
+            self.pass_state32(target, &EdgeState32::default());
+        }
+    }
+
+    /// For a 32-bit conditional branch following `pending_cmp`, return the bounds implied on
+    /// `(taken_edge, fallthrough_edge)` (H96).
+    fn branch_bounds(
+        &self,
+        mnemonic: iced_x86::Mnemonic,
+    ) -> (
+        Option<(iced_x86::Register, usize)>,
+        Option<(iced_x86::Register, usize)>,
+    ) {
+        use iced_x86::Mnemonic::*;
+        let Some((reg, limit, scale)) = self.pending_cmp else {
+            return (None, None);
+        };
+        match mnemonic {
+            Ja => (None, cmp_bound(limit, scale, true).map(|c| (reg, c))),
+            Jae => (None, cmp_bound(limit, scale, false).map(|c| (reg, c))),
+            Jbe => (cmp_bound(limit, scale, true).map(|c| (reg, c)), None),
+            Jb => (cmp_bound(limit, scale, false).map(|c| (reg, c)), None),
+            _ => (None, None),
         }
     }
 
@@ -315,22 +437,24 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         let mut new_scaled: Option<(Register, u8)> = None;
         let mut new_bound: Option<(Register, usize)> = None;
         let mut new_table_reg: Option<(Register, (u32, Option<usize>))> = None;
+        let mut new_cmp: Option<(Register, u32, u8)> = None;
 
         match instr.mnemonic() {
             Shl | Sal => {
                 if let (Some(dst), Some(cnt)) = (reg32(0), imm_u32(1)) {
                     let f = full(dst);
+                    let cur = self.scaled.get(&f).copied().unwrap_or(0);
                     let shift = match cnt {
-                        2 => Some(2),
-                        1 => {
-                            let cur = self.scaled.get(&f).copied().unwrap_or(0);
-                            (cur < 2).then_some(cur + 1)
-                        }
+                        1 if cur < 2 => Some(cur + 1),
+                        2 if cur == 0 => Some(2),
+                        c if c >= 1 => Some(3), // over-scaled (> 4): drop x4 fact (H85)
                         _ => None,
                     };
                     if let Some(s) = shift {
                         new_scaled = Some((f, s));
-                        new_bound = self.index_bounds.get(&f).copied().map(|c| (f, c));
+                        if s <= 2 {
+                            new_bound = self.index_bounds.get(&f).copied().map(|c| (f, c));
+                        }
                     }
                 }
             }
@@ -343,6 +467,8 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     if cur < 2 {
                         new_scaled = Some((f, cur + 1));
                         new_bound = self.index_bounds.get(&f).copied().map(|c| (f, c));
+                    } else {
+                        new_scaled = Some((f, 3));
                     }
                 }
             }
@@ -353,20 +479,34 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     let fd = full(dst);
                     if instr.memory_base() == Register::None
                         && instr.memory_index() != Register::None
-                        && instr.memory_index_scale() == 4
                     {
                         let fs = full(instr.memory_index());
-                        new_scaled = Some((fd, 2));
-                        new_bound = self.index_bounds.get(&fs).copied().map(|c| (fd, c));
+                        let cur = self.scaled.get(&fs).copied().unwrap_or(0);
+                        match instr.memory_index_scale() {
+                            4 if cur == 0 => {
+                                new_scaled = Some((fd, 2));
+                                new_bound = self.index_bounds.get(&fs).copied().map(|c| (fd, c));
+                            }
+                            2 if cur < 2 => {
+                                new_scaled = Some((fd, cur + 1));
+                                new_bound = self.index_bounds.get(&fs).copied().map(|c| (fd, c));
+                            }
+                            2 | 4 | 8 => {
+                                new_scaled = Some((fd, 3));
+                            }
+                            _ => {}
+                        }
                     } else if instr.memory_base() != Register::None
                         && instr.memory_base() == instr.memory_index()
-                        && instr.memory_index_scale() == 1
                     {
                         let fs = full(instr.memory_base());
                         let cur = self.scaled.get(&fs).copied().unwrap_or(0);
-                        if cur < 2 {
+                        if instr.memory_index_scale() == 1 && cur < 2 {
                             new_scaled = Some((fd, cur + 1));
                             new_bound = self.index_bounds.get(&fs).copied().map(|c| (fd, c));
+                        } else {
+                            // E.g. `lea eax, [ecx + ecx*4]` (x5) or second doubling: stride > 4.
+                            new_scaled = Some((fd, 3));
                         }
                     }
                 }
@@ -377,10 +517,18 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     2 => (reg32(0), reg32(0), imm_u32(1)),
                     _ => (None, None, None),
                 };
-                if let (Some(dst), Some(src), Some(4)) = (dst, src, imm) {
+                if let (Some(dst), Some(src), Some(imm)) = (dst, src, imm) {
                     let (fd, fs) = (full(dst), full(src));
-                    new_scaled = Some((fd, 2));
-                    new_bound = self.index_bounds.get(&fs).copied().map(|c| (fd, c));
+                    let cur = self.scaled.get(&fs).copied().unwrap_or(0);
+                    if imm == 4 && cur == 0 {
+                        new_scaled = Some((fd, 2));
+                        new_bound = self.index_bounds.get(&fs).copied().map(|c| (fd, c));
+                    } else if imm == 2 && cur < 2 {
+                        new_scaled = Some((fd, cur + 1));
+                        new_bound = self.index_bounds.get(&fs).copied().map(|c| (fd, c));
+                    } else if imm > 2 {
+                        new_scaled = Some((fd, 3));
+                    }
                 }
             }
             Mov => {
@@ -433,15 +581,39 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             And => {
                 if let (Some(dst), Some(mask)) = (reg32(0), imm_u32(1)) {
                     let f = full(dst);
-                    if mask & 3 == 0 && self.scaled.get(&f) == Some(&2) {
-                        new_scaled = Some((f, 2));
-                        if let Some(c) = ((mask >> 2) as usize).checked_add(1)
-                            && c <= 1024
-                            && c.is_power_of_two()
-                        {
-                            new_bound = Some((f, c));
-                        } else if let Some(&c) = self.index_bounds.get(&f) {
-                            new_bound = Some((f, c));
+                    match self.scaled.get(&f).copied() {
+                        Some(2) => {
+                            new_scaled = Some((f, 2));
+                            if let Some(c) = ((mask >> 2) as usize).checked_add(1)
+                                && c <= 1024
+                                && c.is_power_of_two()
+                            {
+                                new_bound = Some((f, c));
+                            } else if let Some(&c) = self.index_bounds.get(&f) {
+                                new_bound = Some((f, c));
+                            }
+                        }
+                        Some(1) => {
+                            new_scaled = Some((f, 1));
+                            if let Some(c) = ((mask >> 1) as usize).checked_add(1)
+                                && c <= 1024
+                                && c.is_power_of_two()
+                            {
+                                new_bound = Some((f, c));
+                            } else if let Some(&c) = self.index_bounds.get(&f) {
+                                new_bound = Some((f, c));
+                            }
+                        }
+                        Some(s) => {
+                            new_scaled = Some((f, s));
+                        }
+                        None => {
+                            if let Some(c) = (mask as usize).checked_add(1)
+                                && c <= 1024
+                                && c.is_power_of_two()
+                            {
+                                new_bound = Some((f, c));
+                            }
                         }
                     }
                 }
@@ -449,12 +621,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             Cmp => {
                 if let (Some(dst), Some(limit)) = (reg32(0), imm_u32(1)) {
                     let f = full(dst);
-                    if limit & 3 == 0
-                        && self.scaled.get(&f) == Some(&2)
-                        && let Some(c) = ((limit >> 2) as usize).checked_add(1)
-                        && c <= 1024
-                    {
-                        new_bound = Some((f, c));
+                    let scale = self.scaled.get(&f).copied().unwrap_or(0);
+                    if scale <= 2 {
+                        new_cmp = Some((f, limit, scale));
                     }
                 }
             }
@@ -476,7 +645,16 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 self.scaled.remove(&r);
                 self.table_reg.remove(&r);
                 self.index_bounds.remove(&r);
+                if self.pending_cmp.is_some_and(|(cr, _, _)| cr == r) {
+                    self.pending_cmp = None;
+                }
             }
+        }
+
+        if instr.mnemonic() == Cmp {
+            self.pending_cmp = new_cmp;
+        } else if instr.rflags_modified() != 0 {
+            self.pending_cmp = None;
         }
 
         if let Some((r, s)) = new_scaled {
@@ -486,8 +664,6 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             self.table_reg.insert(r, t);
         }
         if let Some((r, c)) = new_bound {
-            self.index_bounds.insert(r, c);
-        } else if let Some((r, c)) = is_index_bound(instr) {
             self.index_bounds.insert(r, c);
         }
     }
@@ -733,13 +909,11 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 .get(&block_addr)
                 .cloned()
                 .unwrap_or_default();
-        } else if !self.traverse.module.segment_addressed() {
-            self.scaled = self
-                .traverse
-                .scaled_edges
-                .get(&block_addr)
-                .cloned()
-                .unwrap_or_default();
+        } else if !self.traverse.module.segment_addressed()
+            && let Some(st) = self.traverse.edge_states32.get(&block_addr)
+        {
+            self.scaled = st.scaled.clone();
+            self.index_bounds = st.bounds.clone();
         }
         let mut instrs = Vec::new();
         let mut decoder = iced_x86::Decoder::with_ip(
@@ -827,24 +1001,24 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 Call | Jmp | Jcxz | Je | Jne | Jb | Js | Jns | Ja | Jae | Jl | Jge | Jecxz
                 | Jrcxz | Jg | Jle | Jo | Jno | Jp | Jnp | Jbe | Loop | Loope | Loopne => {
                     self.control_flow(ip, new_instr)?;
-                    if instr.mnemonic() == iced_x86::Mnemonic::Call
-                        && new_instr
-                            .hint
-                            .as_deref()
-                            .is_some_and(|h| !crate::codegen::func::returns_twice(h))
-                    {
-                        // call was resolved to a builtin function call, don't end block here
-                        // (unless the builtin can return again later, like setjmp)
-                        for r in [
-                            iced_x86::Register::RAX,
-                            iced_x86::Register::RCX,
-                            iced_x86::Register::RDX,
-                        ] {
+                    if instr.mnemonic() == iced_x86::Mnemonic::Call {
+                        // Any call (builtin or translated code) may clobber eax/ecx/edx and
+                        // flags (H85).
+                        for r in VOLATILE32 {
                             self.scaled.remove(&r);
                             self.table_reg.remove(&r);
                             self.index_bounds.remove(&r);
                         }
-                        continue;
+                        self.pending_cmp = None;
+                        if new_instr
+                            .hint
+                            .as_deref()
+                            .is_some_and(|h| !crate::codegen::func::returns_twice(h))
+                        {
+                            // call was resolved to a builtin function call, don't end block here
+                            // (unless the builtin can return again later, like setjmp)
+                            continue;
+                        }
                     }
                     // A callee that takes its return address never comes back (flat_dos.rs).
                     let gone = instr.code() == iced_x86::Code::Call_rel32_32
@@ -852,7 +1026,8 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     if instr.mnemonic() != Jmp && !gone {
                         // enqueue next instruction as a new block
                         let ip = self.block_ip.with_local(instr.next_ip32());
-                        self.pass_state(ip.to_addr());
+                        let (_, fallthrough_bound) = self.branch_bounds(instr.mnemonic());
+                        self.pass_state_with_bound(ip.to_addr(), fallthrough_bound);
                         self.traverse.queue.enqueue(ip);
                     }
                 }
@@ -883,6 +1058,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 }
                 Int => {
                     let ip = block_ip.with_local(instr.next_ip32());
+                    self.pass_empty_state(ip.to_addr());
                     self.traverse.queue.enqueue(ip);
                 }
                 Syscall | Sysexit | Sysret => anyhow::bail!("syscall not implemented"),
@@ -893,18 +1069,32 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             break;
         }
 
-        for (jmp, table, count, called) in self.found_tables.iter().copied() {
-            self.traverse.jump_table_of.insert(jmp, table);
-            if called {
-                self.traverse.called_tables.insert(table);
+        for ft in self.found_tables.iter().copied() {
+            if ft.is_call {
+                self.traverse.called_tables.insert(ft.table);
             }
-            let n = self.traverse.scan_jump_table(table, count);
-            log::info!("jump table at {table:08x}: {n} entries");
+            let n = self.traverse.scan_jump_table(ft.table, ft.count);
+            log::info!("jump table at {:08x}: {n} entries", ft.table);
+            // H85 + H90: for indirect jumps, only direct `[idx*4 + table]` tables in read-only
+            // sections count as complete jump-target lists (for regflow/func/kept). Indirect
+            // calls still record their table in `jump_table_of` so callflags + discovery see
+            // them (and callflags guards returned-flag calls with a runtime ESP-mark check).
+            let complete =
+                ft.is_call || (ft.direct_scale4 && self.traverse.is_readonly_table(ft.table));
+            if complete {
+                self.traverse.jump_table_of.insert(ft.ip, ft.table);
+            } else {
+                self.traverse.incomplete_jmp_tables.insert(ft.table);
+            }
         }
         for (jmp, table, base, count) in std::mem::take(&mut self.found_rel_tables) {
-            self.traverse.jump_table_of.insert(jmp, table);
             let n = self.traverse.scan_rel_jump_table(table, base, count);
             log::info!("jump table at {table:08x} (offsets from {base:08x}): {n} entries");
+            if self.traverse.is_readonly_table(table) {
+                self.traverse.jump_table_of.insert(jmp, table);
+            } else {
+                self.traverse.incomplete_jmp_tables.insert(table);
+            }
         }
         for end in std::mem::take(&mut self.unrolled) {
             let n = self.traverse.scan_unrolled_loop(end);
@@ -924,8 +1114,11 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
             iced_x86::OpKind::NearBranch32 => {
                 let target = instr.near_branch32();
-                if instr.mnemonic() != iced_x86::Mnemonic::Call {
-                    self.pass_state(target);
+                if instr.mnemonic() == iced_x86::Mnemonic::Call {
+                    self.pass_empty_state(target);
+                } else {
+                    let (taken_bound, _) = self.branch_bounds(instr.mnemonic());
+                    self.pass_state_with_bound(target, taken_bound);
                 }
                 let ip = self.block_ip.with_local(target);
                 self.traverse.queue.enqueue(ip)
@@ -933,7 +1126,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             iced_x86::OpKind::NearBranch64 => {
                 // Code lives below 4 GB (see x64/PLAN.md).
                 let target = instr.near_branch64() as u32;
-                if instr.mnemonic() != iced_x86::Mnemonic::Call {
+                if instr.mnemonic() == iced_x86::Mnemonic::Call {
+                    self.pass_empty_state(target);
+                } else {
                     self.pass_state(target);
                 }
                 self.traverse
@@ -955,12 +1150,13 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     && let Some(&(table, count)) =
                         self.table_reg.get(&instr.op0_register().full_register())
                 {
-                    self.found_tables.push((
-                        instr.ip32(),
+                    self.found_tables.push(FoundTable {
+                        ip: instr.ip32(),
                         table,
                         count,
-                        instr.mnemonic() == iced_x86::Mnemonic::Call,
-                    ));
+                        is_call: instr.mnemonic() == iced_x86::Mnemonic::Call,
+                        direct_scale4: false,
+                    });
                 }
             }
             d => anyhow::bail!("unhandled jmp {d:?}"),
@@ -1004,23 +1200,25 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
         } else if let Some((table, index)) = is_jump_table_ref(&instr) {
             let count = self.index_bounds.get(&index.full_register()).copied();
-            self.found_tables.push((
-                instr.ip32(),
+            self.found_tables.push(FoundTable {
+                ip: instr.ip32(),
                 table,
                 count,
-                instr.mnemonic() == iced_x86::Mnemonic::Call,
-            ));
+                is_call: instr.mnemonic() == iced_x86::Mnemonic::Call,
+                direct_scale4: true,
+            });
         } else if !self.is64()
             && let Some((table, reg)) = is_base_table_ref(&instr)
             && self.scaled.get(&reg.full_register()) == Some(&2)
         {
             let count = self.index_bounds.get(&reg.full_register()).copied();
-            self.found_tables.push((
-                instr.ip32(),
+            self.found_tables.push(FoundTable {
+                ip: instr.ip32(),
                 table,
                 count,
-                instr.mnemonic() == iced_x86::Mnemonic::Call,
-            ));
+                is_call: instr.mnemonic() == iced_x86::Mnemonic::Call,
+                direct_scale4: false,
+            });
         } else {
             log::warn!("{ip} {instr}  ; indirect via memory");
         }

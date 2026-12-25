@@ -5,8 +5,36 @@
 //! and this code scans the addresses found at addr to find the targets of the jmp.
 
 use super::Traverse;
+use crate::Module;
 
 impl<'a> Traverse<'a> {
+    /// Whether `table` (and every scanned range read from it) lies wholly in non-writable
+    /// mapped sections of a Windows module. Writable sections (e.g. `.data`) can be modified
+    /// at run time, so a jump table there must not be trusted as a complete list of
+    /// indirect-jump targets (H90).
+    pub(super) fn is_readonly_table(&self, table: u32) -> bool {
+        let Module::Windows(m) = self.module else {
+            return false;
+        };
+        if m.writable.iter().any(|r| r.contains(&table)) {
+            return false;
+        }
+        if let Some(ranges) = self.table_ranges.get(&table) {
+            for range in ranges {
+                if m.writable
+                    .iter()
+                    .any(|w| w.start < range.end && range.start < w.end)
+                {
+                    return false;
+                }
+            }
+        }
+        self.mem.mappings.vec().iter().any(|map| {
+            map.section
+                && map.addr != 0
+                && (map.addr..map.addr.saturating_add(map.size)).contains(&table)
+        })
+    }
     /// Whether a table's entry `target`, an address in the code, is code. As looks_like_code,
     /// but that takes a leading zero byte for padding, and 00 /r is an instruction too, `add
     /// r/m8, r8`, which a switch case can start with (deusex-web issue 2979). A target whose
@@ -147,6 +175,10 @@ impl<'a> Traverse<'a> {
             } else {
                 addr..table
             };
+            self.table_ranges
+                .entry(table)
+                .or_default()
+                .push(range.clone());
             self.data_ranges.push(range);
         }
         found
@@ -189,7 +221,12 @@ impl<'a> Traverse<'a> {
         }
         self.log_skipped(table, &skipped);
         if found > 0 {
-            self.data_ranges.push(table..addr);
+            let range = table..addr;
+            self.table_ranges
+                .entry(table)
+                .or_default()
+                .push(range.clone());
+            self.data_ranges.push(range);
         }
         found
     }
