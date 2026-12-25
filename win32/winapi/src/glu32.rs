@@ -374,7 +374,7 @@ pub fn gluSphere(ctx: &mut Context, quad: u32, radius: f64, slices: i32, stacks:
                 for i in 0..=slices {
                     let sa = sin_a.get(i).copied().unwrap_or(0.0);
                     let ca = cos_a.get(i).copied().unwrap_or(1.0);
-                    let s = (i as f32) * ds;
+                    let s = 1.0 - (i as f32) * ds;
                     let (n0x, n0y, n0z) = (sa * sb0, ca * sb0, cb0);
                     let (n1x, n1y, n1z) = (sa * sb1, ca * sb1, cb1);
                     if q.orientation == GLU_OUTSIDE {
@@ -477,6 +477,21 @@ mod tests {
             assert!((mv[10] - 1.0).abs() < 1e-4, "mv={mv:?}");
             assert!((mv[14] - (-5.0)).abs() < 1e-4, "mv={mv:?}");
             assert!((mv[15] - 1.0).abs() < 1e-4, "mv={mv:?}");
+
+            // Rotated camera: eye at (5, 0, 0) looking at origin with +Y up.
+            // f = (-1, 0, 0), s = f x up = (0, 0, -1), u = s x f = (0, 1, 0).
+            // Column-major: col0=(0, 0, 1, 0), col1=(0, 1, 0, 0), col2=(-1, 0, 0, 0), col3=(0, 0, -5, 1).
+            crate::opengl32::glLoadIdentity(ctx);
+            gluLookAt(ctx, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+            let rot = read_matrix(ctx, GL_MODELVIEW_MATRIX);
+            assert!(rot[0].abs() < 1e-4, "rot={rot:?}");
+            assert!((rot[2] - 1.0).abs() < 1e-4, "rot={rot:?}");
+            assert!((rot[5] - 1.0).abs() < 1e-4, "rot={rot:?}");
+            assert!((rot[8] - (-1.0)).abs() < 1e-4, "rot={rot:?}");
+            assert!(rot[10].abs() < 1e-4, "rot={rot:?}");
+            assert!(rot[12].abs() < 1e-4, "rot={rot:?}");
+            assert!((rot[14] - (-5.0)).abs() < 1e-4, "rot={rot:?}");
+            assert!((rot[15] - 1.0).abs() < 1e-4, "rot={rot:?}");
         });
     }
 

@@ -200,7 +200,11 @@ pub fn ShellExecuteExA(ctx: &mut Context, pExecInfo: u32) -> bool {
     let file = if lp_file == 0 {
         String::new()
     } else {
-        ctx.memory.read_str(lp_file)
+        let Some(s) = read_user_cstr(&ctx.memory, lp_file) else {
+            crate::guest::bad_pointer("ShellExecuteExA", lp_file);
+            return false;
+        };
+        s
     };
     let _ = shell_execute_refused(&file);
     crate::guest::write_user(
@@ -217,6 +221,44 @@ pub fn ShellExecuteExA(ctx: &mut Context, pExecInfo: u32) -> bool {
     }
     crate::kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
     false
+}
+
+/// Read a NUL-terminated ANSI string from checked user memory (None on null page or OOB).
+fn read_user_cstr(mem: &runtime::Memory, addr: u32) -> Option<String> {
+    if addr < crate::guest::NULL_PAGE_END {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut at = addr;
+    for _ in 0..0x1_0000usize {
+        let b = crate::guest::user_bytes(mem, at, 1)?.first().copied()?;
+        if b == 0 {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        bytes.push(b);
+        at = at.wrapping_add(1);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Read a NUL-terminated UTF-16LE string from checked user memory (None on null page or OOB).
+fn read_user_wstr(mem: &runtime::Memory, addr: u32) -> Option<String> {
+    if addr < crate::guest::NULL_PAGE_END {
+        return None;
+    }
+    let mut units = Vec::new();
+    let mut at = addr;
+    for _ in 0..0x1_0000usize {
+        let raw = crate::guest::user_bytes(mem, at, 2)?;
+        let pair = <[u8; 2]>::try_from(raw).ok()?;
+        let u = u16::from_le_bytes(pair);
+        if u == 0 {
+            return Some(String::from_utf16_lossy(&units));
+        }
+        units.push(u);
+        at = at.wrapping_add(2);
+    }
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// Write a NUL-terminated ASCII/CP-1252 or UTF-16 string into a fixed-capacity guest buffer.
@@ -261,6 +303,7 @@ fn sh_get_file_info(
     const SHGFI_DISPLAYNAME: u32 = 0x0000_0200;
     const SHGFI_TYPENAME: u32 = 0x0000_0400;
     const SHGFI_ATTRIBUTES: u32 = 0x0000_0800;
+    const SHGFI_ICONLOCATION: u32 = 0x0000_1000;
     const SHGFI_EXETYPE: u32 = 0x0000_2000;
     const SHGFI_SYSICONINDEX: u32 = 0x0000_4000;
     const SHGFI_ATTR_SPECIFIED: u32 = 0x0002_0000;
@@ -278,10 +321,20 @@ fn sh_get_file_info(
         );
         return 0;
     }
-    let path = if wide {
-        ctx.memory.read_wstr(psz_path).to_string_lossy()
+    let Some(path) = (if wide {
+        read_user_wstr(&ctx.memory, psz_path)
     } else {
-        ctx.memory.read_str(psz_path)
+        read_user_cstr(&ctx.memory, psz_path)
+    }) else {
+        crate::guest::bad_pointer(
+            if wide {
+                "SHGetFileInfoW"
+            } else {
+                "SHGetFileInfoA"
+            },
+            psz_path,
+        );
+        return 0;
     };
     let expected_size: u32 = if wide { 692 } else { 352 };
     let display_off: u32 = 12;
@@ -402,6 +455,13 @@ fn sh_get_file_info(
         );
     }
 
+    if u_flags & SHGFI_ICONLOCATION != 0 {
+        crate::faked::faked!(
+            "shell32",
+            "SHGetFileInfo(SHGFI_ICONLOCATION): icon location path not populated"
+        );
+    }
+
     1
 }
 
@@ -449,7 +509,7 @@ pub fn SHGetFileInfoW(
 
 /// Shared implementation of ExtractIconA/W.
 // Wine: dlls/shell32/shell32_main.c ExtractIconW
-fn extract_icon(ctx: &mut Context, h_inst: u32, path: &str, icon_index: u32) -> HICON {
+fn extract_icon(ctx: &mut Context, _h_inst: u32, path: &str, icon_index: u32) -> HICON {
     if path.is_empty() {
         return 0;
     }
@@ -469,7 +529,7 @@ fn extract_icon(ctx: &mut Context, h_inst: u32, path: &str, icon_index: u32) -> 
             "shell32",
             "ExtractIcon: returns stand-in application icon for existing file"
         );
-        return crate::user32::LoadIconA(ctx, h_inst, crate::Ptr::new(32512));
+        return crate::user32::LoadIconA(ctx, 0, crate::Ptr::new(32512));
     }
     0
 }
@@ -480,7 +540,10 @@ pub fn ExtractIconA(ctx: &mut Context, hInst: u32, pszExeFileName: u32, nIconInd
     if pszExeFileName == 0 {
         return 0;
     }
-    let path = ctx.memory.read_str(pszExeFileName);
+    let Some(path) = read_user_cstr(&ctx.memory, pszExeFileName) else {
+        crate::guest::bad_pointer("ExtractIconA", pszExeFileName);
+        return 0;
+    };
     extract_icon(ctx, hInst, &path, nIconIndex)
 }
 
@@ -490,7 +553,10 @@ pub fn ExtractIconW(ctx: &mut Context, hInst: u32, pszExeFileName: u32, nIconInd
     if pszExeFileName == 0 {
         return 0;
     }
-    let path = ctx.memory.read_wstr(pszExeFileName).to_string_lossy();
+    let Some(path) = read_user_wstr(&ctx.memory, pszExeFileName) else {
+        crate::guest::bad_pointer("ExtractIconW", pszExeFileName);
+        return 0;
+    };
     extract_icon(ctx, hInst, &path, nIconIndex)
 }
 
@@ -1160,6 +1226,15 @@ mod folder_tests {
                 assert_eq!(ctx.memory.read::<u32>(sei + 32), 2); // SE_ERR_FNF
                 assert_eq!(ctx.memory.read::<u32>(sei + 56), 0); // hProcess cleared
                 assert_eq!(crate::kernel32::last_error(), 2);
+
+                // Null-page path pointers are rejected cleanly without bypassing null-page checks.
+                assert_eq!(SHGetFileInfoA(ctx, 0x100, 0x80, sfi_a, 352, flags), 0);
+                assert_eq!(SHGetFileInfoW(ctx, 0x100, 0x80, sfi_w, 692, flags), 0);
+                assert_eq!(ExtractIconA(ctx, 0, 0x100, 0), 0);
+                assert_eq!(ExtractIconW(ctx, 0, 0x100, 0), 0);
+                ctx.memory.write::<u32>(sei + 16, 0x100);
+                assert!(!ShellExecuteExA(ctx, sei));
+                assert_eq!(crate::kernel32::last_error(), 998);
 
                 let _ = std::fs::remove_dir_all(&root);
             },

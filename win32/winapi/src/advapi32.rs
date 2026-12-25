@@ -2112,10 +2112,24 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
 #[win32_derive::dllexport]
 pub fn RegOpenKeyW(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY) -> u32 {
     if phkResult == 0 {
-        return 87; // ERROR_INVALID_PARAMETER
+        return ERROR_INVALID_PARAMETER;
     }
-    if lpSubKey == 0 || ctx.memory.read::<u16>(lpSubKey) == 0 {
-        ctx.memory.write::<u32>(phkResult, hKey);
+    let empty_sub = if lpSubKey == 0 {
+        true
+    } else {
+        match crate::guest::user_bytes(&ctx.memory, lpSubKey, 2) {
+            Some(b) => b == [0, 0],
+            None => {
+                crate::guest::bad_pointer("RegOpenKeyW", lpSubKey);
+                return crate::guest::ERROR_NOACCESS;
+            }
+        }
+    };
+    if empty_sub {
+        if !crate::guest::write_user(&mut ctx.memory, phkResult, &hKey.to_le_bytes()) {
+            crate::guest::bad_pointer("RegOpenKeyW", phkResult);
+            return crate::guest::ERROR_NOACCESS;
+        }
         return 0;
     }
     RegOpenKeyExW(ctx, hKey, lpSubKey, 0, 0x0200_0000, phkResult) // MAXIMUM_ALLOWED
@@ -2123,7 +2137,7 @@ pub fn RegOpenKeyW(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
 
 /// Shared implementation for RegConnectRegistryA/W: local machine (NULL, empty, or matching the
 /// local computer name with optional leading `\\`) opens the key via RegOpenKeyExW; remote
-/// machines return ERROR_ACCESS_DENIED.
+/// machines return ERROR_BAD_NETPATH.
 // Wine: dlls/advapi32/registry.c RegConnectRegistryW
 fn reg_connect_registry(
     ctx: &mut Context,
@@ -2131,7 +2145,7 @@ fn reg_connect_registry(
     hKey: HKEY,
     phkResult: u32,
 ) -> u32 {
-    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_BAD_NETPATH: u32 = 53;
     if phkResult == 0 {
         return ERROR_INVALID_PARAMETER;
     }
@@ -2150,13 +2164,13 @@ fn reg_connect_registry(
     }
     crate::faked::faked!(
         "advapi32",
-        "RegConnectRegistry: remote machine registry connections are not supported (ERROR_ACCESS_DENIED)"
+        "RegConnectRegistry: remote machine registry connections are not supported (ERROR_BAD_NETPATH)"
     );
-    ERROR_ACCESS_DENIED
+    ERROR_BAD_NETPATH
 }
 
 /// RegConnectRegistryA: opens a predefined registry key on the local machine or refuses remote
-/// machines with ERROR_ACCESS_DENIED.
+/// machines with ERROR_BAD_NETPATH.
 // provenance: wine-informed dlls/advapi32/registry.c RegConnectRegistryA
 // Wine: dlls/advapi32/registry.c RegConnectRegistryA
 #[win32_derive::dllexport]
@@ -2317,7 +2331,7 @@ pub fn IsTextUnicode(ctx: &mut Context, lpv: u32, iSize: i32, lpiResult: u32) ->
     };
 
     let mut byte_len = iSize as usize;
-    let Some(raw) = crate::guest::bytes(&ctx.memory, lpv, byte_len.min(514)) else {
+    let Some(raw) = crate::guest::user_bytes(&ctx.memory, lpv, byte_len.min(514)) else {
         crate::guest::bad_pointer("IsTextUnicode", lpv);
         write_result(ctx, 0);
         return false;
@@ -2353,11 +2367,13 @@ pub fn IsTextUnicode(ctx: &mut Context, lpv: u32, iSize: i32, lpiResult: u32) ->
         }
     }
 
-    if in_flags & IS_TEXT_UNICODE_ASCII16 != 0 && units.iter().all(|&c| c < 0x80) {
+    if in_flags & IS_TEXT_UNICODE_ASCII16 != 0 && units.iter().all(|&c| c > 0 && c < 0x80) {
         out_flags |= IS_TEXT_UNICODE_ASCII16;
     }
     if in_flags & IS_TEXT_UNICODE_REVERSE_ASCII16 != 0
-        && units.iter().all(|&c| (c & 0x00FF) == 0 && (c >> 8) < 0x80)
+        && units
+            .iter()
+            .all(|&c| (c & 0x00FF) == 0 && (c >> 8) > 0 && (c >> 8) < 0x80)
     {
         out_flags |= IS_TEXT_UNICODE_REVERSE_ASCII16;
     }
@@ -2394,7 +2410,7 @@ pub fn IsTextUnicode(ctx: &mut Context, lpv: u32, iSize: i32, lpiResult: u32) ->
     if in_flags & IS_TEXT_UNICODE_ILLEGAL_CHARS != 0
         && units
             .iter()
-            .any(|&c| matches!(c, 0xFFFF | 0xFFFE | 0x0000 | 0x2029 | 0x0A0D))
+            .any(|&c| matches!(c, 0xFFFF | 0xFFFE | 0x0000 | 0x0A0D))
     {
         out_flags |= IS_TEXT_UNICODE_ILLEGAL_CHARS;
     }

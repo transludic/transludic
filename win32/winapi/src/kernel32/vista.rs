@@ -779,7 +779,7 @@ pub fn lstrcpynW(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: 
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         };
-        if !crate::guest::write_bytes(&mut ctx.memory, dst_off, &unit.to_le_bytes()) {
+        if !crate::guest::write_user(&mut ctx.memory, dst_off, &unit.to_le_bytes()) {
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
@@ -790,7 +790,7 @@ pub fn lstrcpynW(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: 
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    if !crate::guest::write_bytes(&mut ctx.memory, nul_off, &0u16.to_le_bytes()) {
+    if !crate::guest::write_user(&mut ctx.memory, nul_off, &0u16.to_le_bytes()) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }

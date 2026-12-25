@@ -135,8 +135,14 @@ pub fn FindResourceExW(
     hModule: HMODULE,
     lpType: Ptr<u16>,
     lpName: Ptr<u16>,
-    _wLanguage: u16,
+    wLanguage: u16,
 ) -> HRSRC {
+    if wLanguage != 0 {
+        crate::faked::faked!(
+            "kernel32",
+            "FindResourceExW: non-zero wLanguage ignored; returns first language entry"
+        );
+    }
     FindResourceW(ctx, hModule, lpName, lpType)
 }
 

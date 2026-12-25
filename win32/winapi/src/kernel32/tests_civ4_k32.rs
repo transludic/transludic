@@ -67,8 +67,10 @@ fn lstrcpynw_truncates_terminates_and_validates() {
                 "Keep"
             );
 
-            // NULL dst fails with ERROR_INVALID_PARAMETER (87).
+            // NULL or null-page dst fails with ERROR_INVALID_PARAMETER (87).
             assert_eq!(lstrcpynW(&mut ctx, 0, src, 4), 0);
+            assert_eq!(GetLastError(&mut ctx), 87);
+            assert_eq!(lstrcpynW(&mut ctx, 0x100, src, 4), 0);
             assert_eq!(GetLastError(&mut ctx), 87);
         },
     );

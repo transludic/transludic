@@ -34,10 +34,12 @@ fn reg_open_connect_load_save() {
             // RegOpenKeyW with NULL subkey returns the same key handle.
             assert_eq!(RegOpenKeyW(&mut ctx, HKCU, 0, 0x2408), 0);
             assert_eq!(ctx.memory.read::<u32>(0x2408), HKCU);
-            // NULL phkResult -> ERROR_INVALID_PARAMETER (87).
+            // NULL phkResult -> ERROR_INVALID_PARAMETER (87); null-page pointers -> ERROR_NOACCESS (998).
             assert_eq!(RegOpenKeyW(&mut ctx, HKCU, 0x2000, 0), 87);
+            assert_eq!(RegOpenKeyW(&mut ctx, HKCU, 0, 0x100), 998);
+            assert_eq!(RegOpenKeyW(&mut ctx, HKCU, 0x100, 0x2408), 998);
 
-            // RegConnectRegistryA/W: local (NULL or empty) opens key; remote -> ERROR_ACCESS_DENIED (5).
+            // RegConnectRegistryA/W: local (NULL or empty) opens key; remote -> ERROR_BAD_NETPATH (53).
             assert_eq!(RegConnectRegistryA(&mut ctx, 0, HKLM, 0x2410), 0);
             assert_ne!(ctx.memory.read::<u32>(0x2410), 0);
             put_w(&mut ctx, 0x2100, "");
@@ -45,9 +47,9 @@ fn reg_open_connect_load_save() {
             assert_ne!(ctx.memory.read::<u32>(0x2414), 0);
 
             crate::guest::write_bytes(&mut ctx.memory, 0x2120, b"\\\\REMOTEHOST\0");
-            assert_eq!(RegConnectRegistryA(&mut ctx, 0x2120, HKLM, 0x2418), 5);
+            assert_eq!(RegConnectRegistryA(&mut ctx, 0x2120, HKLM, 0x2418), 53);
             put_w(&mut ctx, 0x2140, "\\\\REMOTEHOST");
-            assert_eq!(RegConnectRegistryW(&mut ctx, 0x2140, HKLM, 0x241c), 5);
+            assert_eq!(RegConnectRegistryW(&mut ctx, 0x2140, HKLM, 0x241c), 53);
 
             // RegLoadKeyA/W: validates root key + non-empty args -> ERROR_PRIVILEGE_NOT_HELD (1314).
             crate::guest::write_bytes(&mut ctx.memory, 0x2200, b"TempHive\0");
@@ -150,4 +152,21 @@ fn is_text_unicode_heuristics() {
     ctx.memory.write::<u32>(0x2508, 0xffff);
     assert!(!IsTextUnicode(&mut ctx, 0x2100, 1, 0x2508));
     assert_eq!(ctx.memory.read::<u32>(0x2508), 0);
+
+    // Embedded NUL does not set IS_TEXT_UNICODE_ASCII16 (0x0001).
+    let with_nul = [b'A', 0, 0, 0, b'B', 0];
+    crate::guest::write_bytes(&mut ctx.memory, 0x2300, &with_nul);
+    ctx.memory.write::<u32>(0x250c, 0x0001);
+    assert!(!IsTextUnicode(
+        &mut ctx,
+        0x2300,
+        with_nul.len() as i32,
+        0x250c
+    ));
+    assert_eq!(ctx.memory.read::<u32>(0x250c) & 0x0001, 0);
+
+    // Null-page buffer pointer is rejected cleanly without reading null page.
+    ctx.memory.write::<u32>(0x2510, 0xffff);
+    assert!(!IsTextUnicode(&mut ctx, 0x100, 8, 0x2510));
+    assert_eq!(ctx.memory.read::<u32>(0x2510), 0);
 }
