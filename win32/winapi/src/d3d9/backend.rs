@@ -1234,8 +1234,9 @@ impl Backend {
             }
             // Contents written before the GL texture existed. SYSTEMMEM tracks upload
             // freshness via data_gen/uploaded_gen so Object::dirty stays intact for
-            // UpdateTexture.
-            if o.pool != super::D3DPOOL_SYSTEMMEM {
+            // UpdateTexture. Depth textures cannot be uploaded on GLES 3/WebGL2; avoid
+            // falsely marking an unread/unwritten lockable depth buffer dirty on read_back.
+            if o.pool != super::D3DPOOL_SYSTEMMEM && !gl_fmt.depth {
                 if o.children.is_empty() {
                     if o.data != 0
                         && let Some(so) = st.objects.get_mut(&owner)
@@ -1288,6 +1289,7 @@ impl Backend {
             let po = po.clone();
             let t = &self.textures[&owner];
             if t.gl.depth {
+                super::note_depth_upload_skipped(po.format);
                 continue;
             }
             let (pitch, slice) = super::image_size(po.format, po.width, po.height);

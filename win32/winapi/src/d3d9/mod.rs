@@ -1807,6 +1807,17 @@ fn depth_format_lockable(format: u32) -> bool {
     )
 }
 
+/// Report that CPU writes to a lockable depth-stencil surface are not uploaded to the GPU
+/// (GLES 3/WebGL2 and WebGPU do not support uploading CPU bytes directly to depth textures).
+pub(crate) fn note_depth_upload_skipped(format: u32) {
+    if depth_format_lockable(format) {
+        crate::faked::faked!(
+            "d3d9",
+            "lockable depth surface CPU writes (D16_LOCKABLE/D32F_LOCKABLE) are not uploaded to the GPU"
+        );
+    }
+}
+
 /// The device that owns `handle` (following a texture level's parent), or 0.
 pub(crate) fn object_device(st: &State, handle: u32) -> u32 {
     let Some(o) = st.objects.get(&handle) else {
@@ -2481,6 +2492,7 @@ fn lock_bits_inner(
                 // CPU writes to a lockable render target (or d3dx9 staging write) must be uploaded
                 // before StretchRect/use.
                 if !read_only {
+                    note_depth_upload_skipped(o.format);
                     bump_data_gen(o);
                     let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
                     let was = o.dirty;
@@ -2498,6 +2510,7 @@ fn lock_bits_inner(
             // D3DLOCK_NO_DIRTY_UPDATE suppresses dirty marking for MANAGED and SYSTEMMEM
             // textures, but is ignored for D3DPOOL_DEFAULT (DYNAMIC) textures.
             if !read_only {
+                note_depth_upload_skipped(o.format);
                 bump_data_gen(o);
             }
             let no_dirty =
@@ -10884,6 +10897,8 @@ mod tests_fog_caps;
 mod tests_format_pitch;
 #[cfg(test)]
 mod tests_l6v5u5;
+#[cfg(test)]
+mod tests_lockable_depth_faked;
 #[cfg(test)]
 mod tests_present_cursor_validation;
 #[cfg(test)]

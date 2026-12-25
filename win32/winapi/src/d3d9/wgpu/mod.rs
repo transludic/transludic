@@ -746,10 +746,13 @@ impl Gpu {
         let sysmem = o.pool == super::D3DPOOL_SYSTEMMEM;
         if !self.textures.contains_key(&owner) {
             let t = self.make_texture(st, owner, &o)?;
+            let is_depth = t.is_depth;
             self.textures.insert(owner, t);
             // Contents written before the texture existed. SYSTEMMEM tracks upload freshness via
-            // data_gen/uploaded_gen so Object::dirty stays intact for UpdateTexture.
-            if !sysmem {
+            // data_gen/uploaded_gen so Object::dirty stays intact for UpdateTexture. Depth
+            // textures cannot be uploaded via writeTexture; avoid falsely marking an unwritten
+            // lockable depth buffer dirty on read_back.
+            if !sysmem && !is_depth {
                 let parts = if o.children.is_empty() {
                     vec![owner]
                 } else {
@@ -1022,7 +1025,7 @@ impl Gpu {
             return;
         }
         match upload {
-            Upload::None => {}
+            Upload::None => super::note_depth_upload_skipped(po.format),
             Upload::Raw if block => {
                 let Some(src) = crate::guest::bytes(mem, po.data, slice as usize) else {
                     // (The level's own heap block, sized by its format: a range outside the guest
