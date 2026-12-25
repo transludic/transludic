@@ -1106,6 +1106,8 @@ impl State {
         instrs.dedup();
         let mut ranges = Vec::new();
         let mut site_spans: Vec<(u32, u32)> = Vec::new();
+        let mut warned_imm: HashSet<u32> = HashSet::new();
+        let mut warned_other: HashSet<u32> = HashSet::new();
         for (at, size, from) in targets {
             for (start, end) in overlapped(&instrs, at, size) {
                 let bytes = self.mem.slice(start, end - start);
@@ -1138,11 +1140,13 @@ impl State {
                             self.smc_baked_branches.push(start);
                         }
                     } else if hit.clone().any(in_imm) {
-                        log::warn!(
-                            "smc: MISCOMPILE: real-mode store at {from} patches baked immediate of \
-                             {start:x} ({x}); IR mode guards it for run_real_miss (#2982)"
-                        );
-                    } else {
+                        if warned_imm.insert(start) {
+                            log::warn!(
+                                "smc: MISCOMPILE: real-mode store at {from} patches baked immediate \
+                                 of {start:x} ({x}); IR mode guards it for run_real_miss (#2982)"
+                            );
+                        }
+                    } else if warned_other.insert(start) {
                         log::warn!(
                             "smc: real-mode store at {from} rewrites {start:x} ({x}) beyond its \
                              immediate: translated as the image has it"

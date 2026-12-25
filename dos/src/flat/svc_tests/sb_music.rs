@@ -134,3 +134,53 @@ fn fm_music_while_interrupt_unacknowledged() {
         assert!(music_heard(&c), "music while an interrupt waits");
     });
 }
+
+/// Forcing an SB IRQ (`0xF2`), starting a DMA transfer (`0x14`), or unmasking a pending SB IRQ
+/// in the PIC requests an immediate runtime interrupt so IR-compiled poll loops (`Op::DosDue`)
+/// deliver the IRQ without waiting for the host ticker.
+#[test]
+fn sb_irq_and_transfer_request_runtime_interrupt() {
+    run(|| {
+        let mut c = ctx_with_silence();
+        let reset_req = |c: &mut Context| {
+            runtime::interrupt::serve(c);
+            assert!(runtime::max_depth() > 0);
+        };
+
+        // Unmask SB IRQ on master PIC; DSP F2h immediately requests a runtime interrupt.
+        crate::out(&mut c, 0x21, 0x00);
+        reset_req(&mut c);
+        crate::out(&mut c, 0x22c, 0xf2);
+        assert_eq!(runtime::max_depth(), 0, "DSP F2h must request interrupt");
+        // Acknowledge and clear the IRQ edge.
+        let _ = crate::in_(&mut c, 0x22e);
+
+        // Starting a 1-byte single-cycle DMA transfer (DSP 14h) also requests a pump/IRQ.
+        reset_req(&mut c);
+        crate::out(&mut c, 0x22c, 0x14);
+        crate::out(&mut c, 0x22c, 0x00);
+        crate::out(&mut c, 0x22c, 0x00);
+        assert_eq!(
+            runtime::max_depth(),
+            0,
+            "DSP 14h start must request interrupt"
+        );
+
+        // Reset DSP, mask SB IRQ in PIC, raise F2h (must not request yet), then unmask PIC.
+        crate::out(&mut c, 0x226, 1);
+        crate::out(&mut c, 0x226, 0);
+        crate::out(&mut c, 0x21, 0xff);
+        reset_req(&mut c);
+        crate::out(&mut c, 0x22c, 0xf2);
+        assert!(runtime::max_depth() > 0, "masked SB IRQ must not request");
+        crate::out(&mut c, 0x21, 0x00);
+        assert_eq!(
+            runtime::max_depth(),
+            0,
+            "unmasking PIC with pending SB IRQ must request interrupt"
+        );
+
+        let _ = crate::in_(&mut c, 0x22e);
+        reset_req(&mut c);
+    });
+}

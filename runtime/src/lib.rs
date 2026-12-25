@@ -436,12 +436,21 @@ impl Context {
         self.indirect32(ret)
     }
 
-    /// The ContFn for real-mode IR functions (`Module::DOS` under `TC_IR`): run the translated
-    /// real-mode function containing `cont_pc` until it exits to another function, BIOS stub, or
+    /// The ContFn for real-mode IR functions (`Module::DOS` under `TC_IR`): serve any pending
+    /// timer/host interrupt request (restoring `MAX_DEPTH` so real-mode IR wrappers and IRQ
+    /// handlers never deadlock on `MAX_DEPTH == 0`), run the translated real-mode function
+    /// containing `cont_pc` until it exits to another function, BIOS stub, or
     /// `RETURN_FROM_X86_ADDR16`, preserving all guest flags including `DF`.
     pub fn enter_real(&mut self) -> Cont {
         let pc = self.cont_pc;
+        interrupt::serve(self);
+        let depth = self.depth;
+        self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let next = self.dispatch_real(pc);
+        self.depth = depth;
+        if interrupt::take_after_return() {
+            interrupt::request();
+        }
         self.indirect_real(next)
     }
 

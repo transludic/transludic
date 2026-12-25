@@ -34,3 +34,44 @@ fn the_direction_flag_is_cleared_only_at_a_functions_own_entry() {
         assert_eq!(ctx.cpu.flags, want, "{name}");
     }
 }
+
+/// A real-mode IR wrapper with the same depth check `tc` emits: if `Context::enter_real` did
+/// not serve a pending `interrupt::request()` (`MAX_DEPTH == 0`), this wrapper would return
+/// `entry` unchanged and loop forever.
+fn real_wrapper(ctx: &mut Context, entry: u32) -> u32 {
+    if ctx.depth >= crate::max_depth() {
+        return entry;
+    }
+    ctx.cpu.regs.eax = ctx.cpu.regs.eax.wrapping_add(1);
+    crate::tcir_real::enter(ctx, entry, FUNC, body)
+}
+
+#[test]
+fn enter_real_serves_pending_interrupt_and_preserves_df() {
+    let given = Flags::DF | Flags::CF | Flags::ZF;
+    let mut ctx = crate::test_context();
+    ctx.cpu.flags = given;
+    assert_eq!(crate::tcir_real::enter(&mut ctx, FUNC, FUNC, body), PC);
+    assert_eq!(ctx.cpu.flags, given, "tcir_real::enter must preserve DF");
+
+    // Register `real_wrapper` in `funcs`, request an interrupt (`MAX_DEPTH = 0`), and verify
+    // `Context::enter_real` serves it so `real_wrapper` runs instead of bouncing on `MAX_DEPTH`.
+    static FUNCS: [(u32, crate::FuncFn); 2] = [(FUNC, real_wrapper), (PC, real_wrapper)];
+    let mut ctx = Context::new(
+        crate::CPU::default(),
+        0,
+        0,
+        crate::Memory::leak_new(0x1_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::made(&FUNCS),
+    );
+    ctx.cpu.flags = given;
+    ctx.cont_pc = FUNC;
+    crate::interrupt::request();
+    assert_eq!(crate::max_depth(), 0);
+    let cont = ctx.enter_real();
+    assert_eq!(ctx.cpu.regs.eax, 1, "wrapper ran once MAX_DEPTH was served");
+    assert_eq!(cont.1, PC);
+    assert_eq!(ctx.cpu.flags, given);
+    assert!(crate::max_depth() > 0);
+}
