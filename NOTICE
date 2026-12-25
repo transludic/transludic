@@ -134,6 +134,8 @@ in their comments.
     wintrust.rs
   win32/winapi_misc/src/shlwapi/:
     path_wine.rs
+    printf_wine.rs
+    tests_string_wine.rs
 
 bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:
 MIT (LICENSES/MIT.txt), with Wine's tweak under the LGPL.

@@ -1,4 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The test_printf_format and test_StrCmpLogicalW case tables (marked `provenance: wine-data`
+// beside them) are copied from Wine 12.0-rc1 dlls/shlwapi/tests/string.c:
+//   Copyright 2003 Jon Griffiths
+// Those tables are under the GNU Lesser General Public License, version 2.1 or (at your option)
+// any later version, as Wine is (LICENSES/LGPL-2.1-or-later.txt); the rest of this file is
+// Apache-2.0 (LICENSE).
 //! Wine-derived tests for shlwapi string functions:
 //! - wnsprintfA/W & wvnsprintfA/W argument-consumption table and overflow behavior (L3, L28)
 //! - StrCmp* negative counts, Windows sort order, and NULL handling (L4, L14, L29)
@@ -55,6 +61,7 @@ fn wvnsprintf_arg_consumption_table_and_overflow() {
     );
 }
 
+// provenance: wine-data dlls/shlwapi/tests/string.c test_printf_format (LGPL-2.1-or-later)
 fn run_printf_tests() {
     let mut ctx = setup_ctx();
     let end_a = 0x2000;
@@ -533,6 +540,7 @@ fn str_cmp_wine_order_negative_count_and_null() {
     );
 }
 
+// provenance: wine-data dlls/shlwapi/tests/string.c test_StrCmpLogicalW (LGPL-2.1-or-later)
 fn run_cmp_tests() {
     let mut ctx = setup_ctx();
     let s1 = 0x2000;
