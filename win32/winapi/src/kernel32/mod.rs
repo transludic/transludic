@@ -163,6 +163,8 @@ pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
 mod tests_getfiletype;
 #[cfg(test)]
+mod tests_heap_user_info_realloc;
+#[cfg(test)]
 mod tests_k32c;
 #[cfg(test)]
 mod tests_k32d;
