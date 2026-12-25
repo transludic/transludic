@@ -481,6 +481,26 @@ pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
     TIMERR_NOERROR
 }
 
+/// Tests: push an immediately-due one-shot timer without waking parked waiters, so a wait test
+/// can control the exact wake source (e.g. `ReleaseMutex` with an overdue timer already pending).
+#[cfg(test)]
+pub(crate) fn test_push_due_timer(callback: u32) -> u32 {
+    let mut state = state();
+    state.next_timer_id += 1;
+    let id = state.next_timer_id;
+    state.timers.push(Timer {
+        id,
+        period: 1,
+        next: host::host().time().wrapping_sub(1),
+        periodic: false,
+        callback,
+        user_data: 0,
+        audio: false,
+        event: 0,
+    });
+    id
+}
+
 /// Tests: another thread's pass holds the timers (`thread_id` in RUNNING), and a one-shot timer
 /// is due now, so `run_timers` here runs nothing.
 #[cfg(test)]

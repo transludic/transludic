@@ -7,7 +7,7 @@
 
 use crate::HANDLE;
 use crate::test_util::{
-    CALLBACK_1, ON_CALLBACK, STACK, context, in_own_process_with_env, push_call,
+    CALLBACK_1, CALLBACK_A, ON_CALLBACK, STACK, context, in_own_process_with_env, push_call,
 };
 use runtime::{Context, Memory};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -662,6 +662,531 @@ fn suspend_and_terminate_during_parallel_wait() {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert!(super::event::test_event_waiters(HANDLE::from_raw(ev_term)).is_empty());
+        },
+    );
+}
+
+/// H26: if a thread woken for a single Mutex or Semaphore discovers it was terminated before
+/// claiming the object, it must pass the single wake on (`wake_one_raw`) so a sibling waiter is
+/// never stranded forever.
+#[test]
+fn h26_terminated_waiter_passes_mutex_and_semaphore_wake() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h26_terminated_waiter_passes_mutex_and_semaphore_wake"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_mem();
+            crate::gil::first_thread();
+
+            let mut main_ctx = context();
+            main_ctx.memory = mem.unsafe_clone();
+            main_ctx.thread_id = 1;
+
+            // Test both Mutex (0) and Semaphore (1).
+            for (kind, (t_a, t_b)) in [(0u32, (201u32, 202u32)), (1u32, (203u32, 204u32))] {
+                let obj = if kind == 0 {
+                    // Initially owned by main thread (tid 1).
+                    call_stdcall(
+                        &mut main_ctx,
+                        STACK,
+                        super::CreateMutexA_stdcall,
+                        &[0, 1, 0],
+                    )
+                } else {
+                    // Initial count 0, max count 1.
+                    call_stdcall(
+                        &mut main_ctx,
+                        STACK,
+                        super::CreateSemaphoreA_stdcall,
+                        &[0, 0, 1, 0],
+                    )
+                };
+                assert_ne!(obj, 0);
+
+                let (winner_tx, winner_rx) = mpsc::channel();
+                for (idx, tid) in [t_a, t_b].into_iter().enumerate() {
+                    let s = super::SuspendCount::new(0);
+                    let _h = crate::kernel32::lock()
+                        .objects
+                        .add(super::Object::thread_counted(tid, s.clone()));
+                    let wmem = mem.unsafe_clone();
+                    let wtx = winner_tx.clone();
+                    let _th = spawn_guest_worker(move || {
+                        super::bind_own_suspend(tid, s);
+                        let mut w = context();
+                        w.memory = wmem;
+                        w.thread_id = tid;
+                        crate::crash::set_context(&w);
+                        let r = call_stdcall(
+                            &mut w,
+                            STACK + ((idx as u32) + 1) * 0x1_0000,
+                            super::WaitForSingleObject_stdcall,
+                            &[obj, INFINITE],
+                        );
+                        if r == WAIT_OBJECT_0 {
+                            let _ = wtx.send(tid);
+                        }
+                    });
+                }
+
+                // Wait until both sibling waiters are parked in `parked_waiters`.
+                let wait_dl = std::time::Instant::now() + Duration::from_secs(2);
+                while {
+                    let k = crate::kernel32::lock();
+                    let count = k
+                        .parked_waiters
+                        .iter()
+                        .filter(|(t, _)| *t == t_a || *t == t_b)
+                        .count();
+                    count < 2
+                } {
+                    assert!(std::time::Instant::now() < wait_dl);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+
+                // Force the first thread woken by ReleaseMutex/ReleaseSemaphore to see itself as
+                // terminated immediately upon returning from `notify.wait`, without sending any
+                // extra broadcast wake.
+                let terminated_first = Arc::new(AtomicBool::new(false));
+                let tf = terminated_first.clone();
+                *super::event::TEST_AFTER_WAIT_HOOK.lock().unwrap() = Some(Box::new(move |tid| {
+                    if (tid == t_a || tid == t_b) && !tf.swap(true, Ordering::SeqCst) {
+                        super::thread::mark_terminated_without_wake(tid);
+                    }
+                }));
+
+                if kind == 0 {
+                    assert_eq!(
+                        call_stdcall(&mut main_ctx, STACK, super::ReleaseMutex_stdcall, &[obj]),
+                        1
+                    );
+                } else {
+                    assert_eq!(
+                        call_stdcall(
+                            &mut main_ctx,
+                            STACK,
+                            super::ReleaseSemaphore_stdcall,
+                            &[obj, 1, 0]
+                        ),
+                        1
+                    );
+                }
+
+                let winner = winner_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("H26: sibling waiter stranded when woken thread was terminated");
+                assert!(winner == t_a || winner == t_b);
+                *super::event::TEST_AFTER_WAIT_HOOK.lock().unwrap() = None;
+            }
+        },
+    );
+}
+
+/// H36: a thread woken for a Mutex/Semaphore must attempt to claim the object BEFORE running
+/// due timer callbacks so a callback cannot deadlock waiting for a sibling still asleep on the
+/// same object.
+#[test]
+fn h36_wait_claims_mutex_before_running_due_timer_callback() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h36_wait_claims_mutex_before_running_due_timer_callback"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_mem();
+            crate::gil::first_thread();
+
+            let mut main_ctx = context();
+            main_ctx.memory = mem.unsafe_clone();
+            main_ctx.thread_id = 1;
+            let mtx = call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::CreateMutexA_stdcall,
+                &[0, 1, 0],
+            );
+            assert_ne!(mtx, 0);
+
+            let acquired = Arc::new(AtomicU32::new(0));
+            let callback_ran_before_both = Arc::new(AtomicBool::new(false));
+            let (both_tx, both_rx) = mpsc::channel();
+
+            let mut workers = Vec::new();
+            for (idx, tid) in [211u32, 212u32].into_iter().enumerate() {
+                let wmem = mem.unsafe_clone();
+                let acq = acquired.clone();
+                let cb_flag = callback_ran_before_both.clone();
+                let btx = both_tx.clone();
+                workers.push(spawn_guest_worker(move || {
+                    let acq_cb = acq.clone();
+                    let cb_flag_cb = cb_flag.clone();
+                    ON_CALLBACK.with(|c| {
+                        *c.borrow_mut() = Some(Box::new(move |_, _, _| {
+                            // If this callback runs while fewer than 2 threads have acquired the
+                            // mutex, it would deadlock waiting on the sibling waiter!
+                            if acq_cb.load(Ordering::SeqCst) < 2 {
+                                cb_flag_cb.store(true, Ordering::SeqCst);
+                            }
+                        }));
+                    });
+                    let mut w = context();
+                    w.memory = wmem;
+                    w.thread_id = tid;
+                    let sp = STACK + ((idx as u32) + 1) * 0x1_0000;
+                    let r = call_stdcall(
+                        &mut w,
+                        sp,
+                        super::WaitForSingleObject_stdcall,
+                        &[mtx, INFINITE],
+                    );
+                    assert_eq!(r, WAIT_OBJECT_0);
+                    let n = acq.fetch_add(1, Ordering::SeqCst) + 1;
+                    assert_eq!(
+                        call_stdcall(&mut w, sp, super::ReleaseMutex_stdcall, &[mtx]),
+                        1
+                    );
+                    if n == 2 {
+                        let _ = btx.send(());
+                    }
+                    ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+                }));
+            }
+
+            let dl = std::time::Instant::now() + Duration::from_secs(2);
+            while {
+                let k = crate::kernel32::lock();
+                k.parked_waiters
+                    .iter()
+                    .filter(|(t, _)| *t == 211 || *t == 212)
+                    .count()
+                    < 2
+            } {
+                assert!(std::time::Instant::now() < dl);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            // Queue an already-due one-shot timer right before releasing the mutex.
+            let _tid = crate::winmm::test_push_due_timer(CALLBACK_A);
+            assert_eq!(
+                call_stdcall(&mut main_ctx, STACK, super::ReleaseMutex_stdcall, &[mtx]),
+                1
+            );
+
+            both_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("both waiters must claim and release mutex");
+            for w in workers {
+                w.join().unwrap();
+            }
+            assert!(
+                !callback_ran_before_both.load(Ordering::SeqCst),
+                "H36: timer callback ran before the woken waiter claimed the mutex"
+            );
+        },
+    );
+}
+
+/// H27: a nested `WaitForMultipleObjects` inside a timer callback must use its own `WaitNotify`
+/// so dropping it does not remove the outer WFMO's registration on shared handles.
+#[test]
+fn h27_nested_wfmo_preserves_outer_wait_registration() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h27_nested_wfmo_preserves_outer_wait_registration"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_mem();
+            crate::gil::first_thread();
+
+            let mut main_ctx = context();
+            main_ctx.memory = mem.unsafe_clone();
+            main_ctx.thread_id = 1;
+            let ev_a = call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::CreateEventA_stdcall,
+                &[0, 1, 0, 0],
+            );
+            let ev_b = call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::CreateEventA_stdcall,
+                &[0, 1, 0, 0],
+            );
+            let ev_c = call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::CreateEventA_stdcall,
+                &[0, 1, 0, 0],
+            );
+            mem.write::<u32>(0x4_0000, ev_a);
+            mem.write::<u32>(0x4_0004, ev_b);
+            mem.write::<u32>(0x4_0010, ev_a);
+            mem.write::<u32>(0x4_0014, ev_c);
+
+            // Keep `threaded() == true` and signal `ev_a` after the nested WFMO completes.
+            let (nested_done_tx, nested_done_rx) = mpsc::channel();
+            let wmem = mem.unsafe_clone();
+            let signaler = spawn_guest_worker(move || {
+                nested_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("nested WFMO callback did not run");
+                // Give outer WFMO a moment to re-enter `notify.wait`.
+                std::thread::sleep(Duration::from_millis(20));
+                let mut w = context();
+                w.memory = wmem;
+                w.thread_id = 2;
+                assert_eq!(
+                    call_stdcall(&mut w, STACK + 0x1_0000, super::SetEvent_stdcall, &[ev_a]),
+                    1
+                );
+            });
+
+            // Install a due timer whose callback runs a nested WFMO on `[ev_a, ev_c]` in guest
+            // mode (`gil::as_guest` mirrors `guest_enter`/`guest_leave` releasing WINAPI_GIL).
+            let _timer = crate::winmm::test_push_due_timer(CALLBACK_A);
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, _, _| {
+                    let saved_esp = ctx.cpu.regs.esp;
+                    crate::gil::as_guest(|| {
+                        let r = call_stdcall(
+                            ctx,
+                            STACK + 0x2_0000,
+                            super::WaitForMultipleObjects_stdcall,
+                            &[2, 0x4_0010, 0, 15],
+                        );
+                        assert_eq!(r, WAIT_TIMEOUT);
+                    });
+                    ctx.cpu.regs.esp = saved_esp;
+                    let _ = nested_done_tx.send(());
+                }));
+            });
+
+            // Run outer WFMO on main thread (which has ON_CALLBACK installed) with a generous
+            // 2s bound: if H27 deregistered `ev_a`, `SetEvent(ev_a)` never wakes us and we time
+            // out instead of returning `WAIT_OBJECT_0`!
+            let r = call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::WaitForMultipleObjects_stdcall,
+                &[2, 0x4_0000, 0, 2000],
+            );
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+            signaler.join().unwrap();
+            assert_eq!(
+                r, WAIT_OBJECT_0,
+                "H27: nested WFMO deregistered outer wait from ev_a"
+            );
+        },
+    );
+}
+
+/// H28: `wake_thread_locked` must wake ALL parked wait entries of a thread, so `QueueUserAPC`
+/// (and `TerminateThread`/`ResumeThread`) wakes an inner nested alertable wait rather than only
+/// the first/outer wait entry.
+#[test]
+fn h28_queue_user_apc_wakes_nested_alertable_wait() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h28_queue_user_apc_wakes_nested_alertable_wait"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_mem();
+            crate::gil::first_thread();
+
+            let mut main_ctx = context();
+            main_ctx.memory = mem.unsafe_clone();
+            main_ctx.thread_id = 1;
+            let h_main = crate::kernel32::lock()
+                .objects
+                .add(super::Object::thread_counted(
+                    1,
+                    super::SuspendCount::new(0),
+                ));
+            let ev_outer = call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::CreateEventA_stdcall,
+                &[0, 1, 0, 0],
+            );
+            let ev_inner = call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::CreateEventA_stdcall,
+                &[0, 1, 0, 0],
+            );
+
+            let apc_ran = Arc::new(AtomicBool::new(false));
+            let apc_ran_cb = apc_ran.clone();
+            let nested_result = Arc::new(AtomicU32::new(u32::MAX));
+            let nested_result_cb = nested_result.clone();
+            let (in_nested_tx, in_nested_rx) = mpsc::channel();
+
+            let wmem = mem.unsafe_clone();
+            let queuer = spawn_guest_worker(move || {
+                in_nested_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("nested wait callback did not start");
+                // Wait until thread 1 has BOTH outer and inner waits in `parked_waiters`.
+                let dl = std::time::Instant::now() + Duration::from_secs(2);
+                while crate::kernel32::lock()
+                    .parked_waiters
+                    .iter()
+                    .filter(|(t, _)| *t == 1)
+                    .count()
+                    < 2
+                {
+                    assert!(std::time::Instant::now() < dl);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let mut w = context();
+                w.memory = wmem;
+                w.thread_id = 2;
+                assert_eq!(
+                    call_stdcall(
+                        &mut w,
+                        STACK + 0x1_0000,
+                        super::QueueUserAPC_stdcall,
+                        &[CALLBACK_1, h_main.to_raw(), 0]
+                    ),
+                    1
+                );
+            });
+
+            let _timer = crate::winmm::test_push_due_timer(CALLBACK_A);
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, _, _| {
+                    let saved_esp = ctx.cpu.regs.esp;
+                    // `callback_n` temporarily takes `ON_CALLBACK` while running `CALLBACK_A`;
+                    // install the nested APC callback handler before entering the inner alertable
+                    // wait so `CALLBACK_1` records that the APC actually executed.
+                    let apc_flag = apc_ran_cb.clone();
+                    ON_CALLBACK.with(|inner| {
+                        *inner.borrow_mut() = Some(Box::new(move |_, addr, _| {
+                            if addr == CALLBACK_1 {
+                                apc_flag.store(true, Ordering::SeqCst);
+                            }
+                        }));
+                    });
+                    let _ = in_nested_tx.send(());
+                    let r = crate::gil::as_guest(|| {
+                        call_stdcall(
+                            ctx,
+                            STACK + 0x2_0000,
+                            super::WaitForSingleObjectEx_stdcall,
+                            &[ev_inner, 2000, 1],
+                        )
+                    });
+                    ON_CALLBACK.with(|inner| *inner.borrow_mut() = None);
+                    nested_result_cb.store(r, Ordering::SeqCst);
+                    // Release the outer wait now that the nested wait finished.
+                    assert!(super::SetEvent(ctx, HANDLE::from_raw(ev_outer)));
+                    ctx.cpu.regs.esp = saved_esp;
+                }));
+            });
+
+            let outer_r = call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::WaitForSingleObject_stdcall,
+                &[ev_outer, 2000],
+            );
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+            queuer.join().unwrap();
+
+            assert_eq!(
+                nested_result.load(Ordering::SeqCst),
+                WAIT_IO_COMPLETION,
+                "H28: QueueUserAPC did not wake the nested alertable wait"
+            );
+            assert!(apc_ran.load(Ordering::SeqCst));
+            assert_eq!(outer_r, WAIT_OBJECT_0);
+        },
+    );
+}
+
+/// H30: the single-threaded `wait_handles_held` path in parallel mode must acquire `WINAPI_GIL`
+/// around `winmm::run_timers` and `dsound::wait_pump` so a callback spawning thread #2 cannot
+/// race inside winapi.
+#[test]
+fn h30_single_thread_wait_holds_gil_during_timer_callback() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h30_single_thread_wait_holds_gil_during_timer_callback"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_mem();
+            crate::gil::first_thread();
+            // Single-threaded parallel mode: `threaded() == false`, `holding_gil() == false`,
+            // so `WaitForSingleObject(ev, 200)` takes `wait_handles_held` (not `wait_handles_parallel`).
+            assert!(crate::gil::parallel());
+            assert!(!crate::gil::threaded());
+            assert!(!crate::gil::holding_gil());
+
+            let mut main_ctx = context();
+            main_ctx.memory = mem.unsafe_clone();
+            main_ctx.thread_id = 1;
+            let ev = call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::CreateEventA_stdcall,
+                &[0, 1, 0, 0],
+            );
+            assert_ne!(ev, 0);
+
+            let saw_gil = Arc::new(AtomicBool::new(false));
+            let saw_gil_cb = saw_gil.clone();
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_cb = ran.clone();
+
+            let _timer = crate::winmm::test_push_due_timer(CALLBACK_A);
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, _, _| {
+                    ran_cb.store(true, Ordering::SeqCst);
+                    saw_gil_cb.store(crate::gil::holding_gil(), Ordering::SeqCst);
+                    assert!(super::SetEvent(ctx, HANDLE::from_raw(ev)));
+                }));
+            });
+
+            let r = call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::WaitForSingleObject_stdcall,
+                &[ev, 500],
+            );
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+
+            assert_eq!(r, WAIT_OBJECT_0);
+            assert!(ran.load(Ordering::SeqCst), "timer callback must have run");
+            assert!(
+                saw_gil.load(Ordering::SeqCst),
+                "H30: single-threaded wait_handles_held ran timer callback without holding WINAPI_GIL"
+            );
         },
     );
 }
