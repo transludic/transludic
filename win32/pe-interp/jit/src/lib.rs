@@ -93,6 +93,8 @@ mod tests_hwrev;
 #[cfg(test)]
 mod tests_ir;
 #[cfg(test)]
+mod tests_jit_x87_g1;
+#[cfg(test)]
 mod tests_lea16;
 #[cfg(test)]
 mod tests_long_edge;
@@ -887,6 +889,77 @@ struct HostData {
     chained: bool,
 }
 
+/// For each instruction `k` of a JIT region's `f.instrs`, whether any compiled x87 op in `r`
+/// can execute after `Op::Fallback { k, .. }` before the next `Op::Fallback`, `Op::Ext`, or
+/// region exit (G1). When false, `fallback` leaves x87 in `ctx.cpu.fpu` without calling
+/// `to_plain()`, preserving x87 ring/tag state across consecutive fallbacks (e.g. `fincstp`
+/// followed by `fdecstp`).
+fn compute_x87_follows(r: &ir::Region, n_instrs: usize) -> Vec<bool> {
+    let uses_x87 = |op: &ir::Op| match op {
+        ir::Op::X87(_) | ir::Op::FpuImage(..) => true,
+        ir::Op::LoadState(o) | ir::Op::StoreState(o, _) => {
+            matches!(*o, ir::S_FTOP | ir::S_FCW | ir::S_FCC)
+                || (ir::S_ST..ir::S_ST + 64).contains(o)
+        }
+        _ => false,
+    };
+    let mut in_x87 = vec![false; r.blocks.len()];
+    loop {
+        let mut changed = false;
+        for bi in (0..r.blocks.len()).rev() {
+            let mut live = false;
+            for op in r.blocks[bi].ops.iter().rev() {
+                match op {
+                    ir::Op::Br(ir::Target::Block(e)) | ir::Op::BrIf(_, ir::Target::Block(e)) => {
+                        live |= in_x87[e.to as usize];
+                    }
+                    ir::Op::Call(c) => {
+                        if let Some(b) = c.cont {
+                            live |= in_x87[b as usize];
+                        }
+                    }
+                    ir::Op::Fallback { .. } | ir::Op::Ext { .. } => live = false,
+                    _ if uses_x87(op) => live = true,
+                    _ => {}
+                }
+            }
+            if live && !in_x87[bi] {
+                in_x87[bi] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut follows = vec![false; n_instrs];
+    for blk in &r.blocks {
+        let mut live = false;
+        for op in blk.ops.iter().rev() {
+            match op {
+                ir::Op::Br(ir::Target::Block(e)) | ir::Op::BrIf(_, ir::Target::Block(e)) => {
+                    live |= in_x87[e.to as usize];
+                }
+                ir::Op::Call(c) => {
+                    if let Some(b) = c.cont {
+                        live |= in_x87[b as usize];
+                    }
+                }
+                ir::Op::Ext { .. } => live = false,
+                ir::Op::Fallback { k, .. } => {
+                    if let Some(slot) = follows.get_mut(*k as usize) {
+                        *slot |= live;
+                    }
+                    live = false;
+                }
+                _ if uses_x87(op) => live = true,
+                _ => {}
+            }
+        }
+    }
+    follows
+}
+
 /// What a running region's host calls need.
 struct Run {
     instrs: Vec<Instruction>,
@@ -894,6 +967,10 @@ struct Run {
     code: Vec<(u32, Box<[u8]>)>,
     /// Per instruction: it may write memory (a fallback that does checks the code after it).
     writes: Vec<bool>,
+    /// Per instruction: a compiled x87 op in this region can run after this fallback before the
+    /// next fallback or region exit (G1: when false, keep x87 in `ctx.cpu.fpu` without calling
+    /// `to_plain()` so consecutive x87 fallbacks like `fincstp; fdecstp` preserve ring/tags).
+    x87_follows: Vec<bool>,
     /// Per instruction, made at its first fallback: its predecode and handler hint, so a
     /// fallback doesn't redo `Pre::new` and the handler search each time (they were 9% of
     /// HBM's guest thread). They go with the region: changed code is a new region.
@@ -901,12 +978,18 @@ struct Run {
 }
 
 impl Run {
-    fn new(instrs: Vec<Instruction>, code: Vec<(u32, Box<[u8]>)>, writes: Vec<bool>) -> Run {
+    fn new(
+        instrs: Vec<Instruction>,
+        code: Vec<(u32, Box<[u8]>)>,
+        writes: Vec<bool>,
+        x87_follows: Vec<bool>,
+    ) -> Run {
         let pre = instrs.iter().map(|_| OnceCell::new()).collect();
         Run {
             instrs,
             code,
             writes,
+            x87_follows,
             pre,
         }
     }
@@ -965,6 +1048,7 @@ struct Ready {
     blocks: u32,
     stats: front::Stats,
     instrs: Vec<Instruction>,
+    x87_follows: Vec<bool>,
     frames: Vec<Vec<u32>>,
     /// The code bytes it was formed from, captured at formation (`same_code` checks them).
     code: Vec<(u32, Box<[u8]>)>,
@@ -2040,6 +2124,7 @@ impl Jit {
                 self.regions.push(None);
                 self.regions.len() - 1
             });
+            let x87_follows = compute_x87_follows(&r, f.instrs.len());
             regions.push(Ready {
                 index,
                 block_list: if logged { f.block_list() } else { Vec::new() },
@@ -2051,6 +2136,7 @@ impl Jit {
                 blocks: r.blocks.len() as u32,
                 stats,
                 instrs: f.instrs,
+                x87_follows,
                 frames: f.frames,
                 code,
             });
@@ -2169,7 +2255,7 @@ impl Jit {
                 func,
                 check: flat_code(&r.code),
                 valid_at: Cell::new(0),
-                run: Arc::new(Run::new(r.instrs, r.code, writes)),
+                run: Arc::new(Run::new(r.instrs, r.code, writes, r.x87_follows)),
                 frames: r.frames.into_iter().map(Rc::from).collect(),
                 replayable,
                 xmm: r.stats.xmm,
@@ -2496,7 +2582,9 @@ impl Jit {
             wr(ir::S_SP, 0);
             (slot.add(ir::S_EPOCH as usize) as *mut u64).write_unaligned(epoch);
         }
-        ctx.cpu.fpu.to_plain();
+        if r.xmm & front::X87_USED != 0 {
+            ctx.cpu.fpu.to_plain();
+        }
         xmm_in(ctx, slot, r.xmm);
         let d = self.store.data_mut();
         d.ctx = ctx;
@@ -2697,7 +2785,9 @@ fn prepare(mut caller: Caller<'_, HostData>, index: i32) -> i32 {
     }
     // ctx has the registers the state struct doesn't: no region of the chain used them.
     let more = r.xmm & !d.xmm;
-    ctx.cpu.fpu.to_plain();
+    if more & front::X87_USED != 0 {
+        ctx.cpu.fpu.to_plain();
+    }
     xmm_in(ctx, d.slot, more);
     d.xmm |= more;
     unsafe {
@@ -2873,16 +2963,27 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     {
         runtime::code_epoch::bump(runtime::code_epoch::Site::JitFallback);
     }
+    // A write into the region's own code: leave at the next instruction (front.rs EXIT_SMC).
+    let smc = matches!(flow, Flow::Next) && near != Some(false) && !code_same(ctx, &run.code);
+    let leaving = !matches!(flow, Flow::Next) || smc;
+    // Keep x87 tags/ring in `ctx.cpu.fpu` across fallbacks when no compiled x87 op follows in
+    // this region before the next fallback or exit (G1). Clearing X87_USED in S_HAVE ensures a
+    // chained successor that uses x87 goes through `prepare` and flattens on entry.
+    let need_x87 = !leaving && run.x87_follows.get(k as usize).copied().unwrap_or(true);
+    if need_x87 {
+        ctx.cpu.fpu.to_plain();
+        d.xmm |= front::X87_USED;
+    } else {
+        d.xmm &= !front::X87_USED;
+    }
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
         (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
+        (slot.add(ir::S_HAVE as usize) as *mut u32).write(d.xmm);
     }
-    ctx.cpu.fpu.to_plain();
     xmm_in(ctx, slot, d.xmm);
     stop_chain(d, edges);
-    // A write into the region's own code: leave at the next instruction (front.rs EXIT_SMC).
-    let smc = matches!(flow, Flow::Next) && near != Some(false) && !code_same(ctx, &run.code);
     match flow {
         Flow::Next if !smc => 0,
         Flow::Next => {
@@ -2933,6 +3034,7 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     let ret_slot = ctx.cpu.regs.esp;
     let busy = BUSY.load(Relaxed);
     let yields = runtime::yields();
+    ctx.cpu.fpu.to_plain();
     ctx.depth += 1;
     let r = ctx.dispatch(t);
     ctx.depth -= 1;
@@ -2941,13 +3043,17 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
         d.calls_back.insert(t);
         d.ext_cache[ext_index(t)] = (t, EXT_DECLINE);
     }
+    if running(d).xmm & front::X87_USED != 0 {
+        ctx.cpu.fpu.to_plain();
+        d.xmm |= front::X87_USED;
+    }
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
         (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
         (slot.add(ir::S_RES as usize) as *mut u32).write(r);
+        (slot.add(ir::S_HAVE as usize) as *mut u32).write(d.xmm);
     }
-    ctx.cpu.fpu.to_plain();
     xmm_in(ctx, slot, d.xmm);
     stop_chain(d, edges);
     bump(&EXT_RUNS);
@@ -3309,8 +3415,13 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     let (jregs, jflags, jxmm) = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu64.xmm);
     let jmm = mm_regs(&ctx.cpu.mmx);
     let fpu_key = |c: &Context| {
-        let f = &c.cpu.fpu;
-        (f.st_top, f.st.map(f64::to_bits), f.control, f.cc)
+        let mut f = c.cpu.fpu;
+        f.to_plain();
+        let live: Vec<u64> = f.st[f.st_top.min(8)..]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        (f.st_top, live, f.control, f.cc)
     };
     let jfpu = fpu_key(ctx);
     let jvals: Vec<Window> = jlog.iter().map(|(a, _)| read_window(ctx, *a)).collect();

@@ -7502,7 +7502,17 @@ fn step(
                     p.code() == Code::Ffree_sti && p.op0_register() == Register::ST0
                 }))
     } else {
+        let is_ffree0 =
+            |x: &Instruction| x.code() == Code::Ffree_sti && x.op0_register() == Register::ST0;
         jit_supported(i)
+            || (is_ffree0(i)
+                && body
+                    .get(k + 1)
+                    .is_some_and(|n| n.mnemonic() == Mnemonic::Fincstp))
+            || (i.mnemonic() == Mnemonic::Fincstp
+                && k.checked_sub(1)
+                    .and_then(|p| body.get(p))
+                    .is_some_and(is_ffree0))
     };
     if ok {
         if fe.dirty && rounds(i) {

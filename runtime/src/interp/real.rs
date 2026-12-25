@@ -98,7 +98,6 @@ fn run(
         }
         n += 1;
         if n.is_multiple_of(POLL_EVERY) {
-            ctx.cpu.fpu.to_plain();
             host.poll(ctx, ip);
         }
         let cs = ctx.cpu.regs.cs;

@@ -843,6 +843,7 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u1
         runtime::dos::set_if(false);
     }
     (ctx.cpu.regs.ds, ctx.cpu.regs.es) = ds_es;
+    ctx.cpu.fpu.to_plain();
     ctx.cpu_loop(Cont(Context::enter_func, handler), esp);
     // Software interrupts return their results in the general registers and flags, but the
     // caller's segment registers are its own: `int` doesn't change them (the flat ds/es above
@@ -984,6 +985,7 @@ pub fn deliver_pending(ctx: &mut Context) {
         // installed one, otherwise its real-mode handler (DPMI 0.9, "Interrupts").
         let in_rm_code = dpmi::in_real_code();
         if ctx.cpu.real_mode && !in_rm_code {
+            ctx.cpu.fpu.to_plain();
             crate::irq16(ctx, vector);
         } else if handler == DEFAULT_HANDLER {
             dpmi::reflect_irq(ctx, vector);

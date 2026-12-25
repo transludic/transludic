@@ -1436,7 +1436,6 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
         let jit = if let Some(x) = pending.take() {
             Some(x)
         } else if head && !hook.is_null() {
-            ctx.cpu.fpu.to_plain();
             let f: BlockHookFn = unsafe { std::mem::transmute(hook) };
             f(ctx, pc)
         } else {
@@ -1621,6 +1620,8 @@ mod tests_origin;
 mod tests_real;
 #[cfg(test)]
 mod tests_real_de;
+#[cfg(test)]
+mod tests_real_g8;
 #[cfg(test)]
 mod tests_real_hlt;
 #[cfg(test)]
