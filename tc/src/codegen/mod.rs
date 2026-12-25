@@ -909,6 +909,25 @@ pub struct CodeGen<'a> {
 }
 
 impl<'a> CodeGen<'a> {
+    fn module_blockers(&self) -> tcir::IrBlockers {
+        tcir::IrBlockers {
+            long: long_mode(),
+            flat_dos: self.module.is_flat_dos(),
+            coverage: coverage::on(),
+            call_profile: func::call_profile_on(),
+            trace: self.trace,
+            fold_low: self.fold_low,
+        }
+    }
+
+    /// Why TC_IR would leave this module in Rust mode whole, with these settings (None: it wouldn't).
+    pub fn ir_kept_out(&self) -> Option<String> {
+        if !self.functions {
+            return Some("no IR mode without --functions".into());
+        }
+        tcir::kept_out(self.module_blockers())
+    }
+
     pub fn new(state: &'a State, trace: bool, functions: bool, abi_trust: bool) -> Self {
         FLAT_DOS.with(|f| f.set(state.module.is_flat_dos()));
         smc::set_site_ips(&state.smc_sites);
@@ -1606,16 +1625,7 @@ regs.esp = {stack_pointer:#x};
         let blocks = self.blocks;
         // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit or flat DOS code,
         // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
-        let ir_sel = tcir::selection().filter(|_| {
-            tcir::ir_allowed(tcir::IrBlockers {
-                long: long_mode(),
-                flat_dos: self.module.is_flat_dos(),
-                coverage: coverage::on(),
-                call_profile: func::call_profile_on(),
-                trace: self.trace,
-                fold_low: self.fold_low,
-            })
-        });
+        let ir_sel = tcir::selection().filter(|_| tcir::ir_allowed(self.module_blockers()));
         let part = func::partition_selected(
             blocks,
             self.jump_targets,

@@ -247,6 +247,8 @@ def stage_check(r, work):
         targets = tool_version(["rustup", "+nightly", "target", "list", "--installed"]) or ""
         if "wasm32-unknown-unknown" not in targets:
             problems.append("the wasm target: rustup target add wasm32-unknown-unknown --toolchain nightly")
+        if r["translate"].get("env", {}).get("TC_IR") and not os.environ.get("TCIR_LLVM_BIN") and "llvm-tools" not in comps:
+            problems.append("LLVM's tools, for translate.env TC_IR: rustup component add llvm-tools --toolchain nightly")
     want = lock_version("wasm-bindgen")
     have = tool_version(["wasm-bindgen", "--version"])
     if not have or (want and have.split()[-1] != want):
@@ -523,8 +525,33 @@ def recipe_tc_env(r):
     return env | {k: str(v) for k, v in r["translate"].get("env", {}).items() if k in TC_ENV}
 
 
+def ask_tc_for_ir(r, work, tc):
+    """A recipe that asks for IR code (translate.env TC_IR): tc says now, before the gate and the
+    translation, if it can't make any of a module with the recipe's settings (tc --can-ir)."""
+    env = recipe_tc_env(r)
+    if "TC_IR" not in env:
+        return
+    flags = r["translate"].get("flags", [])
+    if r["platform"] == "dos":
+        modules = [safe_join(tree_root(r, work), r["translate"]["exe"])]
+    else:  # (translate_program.sh always translates whole functions)
+        flags = flags + ["--functions"] * ("--functions" not in flags)
+        with open(layout_for(r, work)) as f:
+            lines = [line.split("#")[0].split() for line in f]
+        modules = [os.path.join(work, w[0]) for w in lines if w and w[0] not in LAYOUT_WORDS]
+    for m in modules:
+        p = subprocess.run([tc, "--exe", str(m), "--out", os.devnull, "--can-ir", *flags],
+                           cwd=REPO, env=env, capture_output=True, text=True, errors="replace")
+        if p.returncode:
+            # (tc's log lines come first; its error is the line with "error: ")
+            lines = (p.stderr.strip() or p.stdout.strip() or "no message").splitlines()
+            why = next((x.split("error: ", 1)[1] for x in lines if "error: " in x), lines[-1])
+            die(f"translate.env TC_IR: tc can't make IR code of {os.path.basename(str(m))} with this recipe's settings: {why}")
+
+
 def stage_translate(r, work):
     tc = tc_binary()
+    ask_tc_for_ir(r, work, tc)
     # Never translate without a passing gate for these inputs (running it here if needed).
     if not gate_passed(r, work):
         stage_gate(r, work)
@@ -731,7 +758,7 @@ def stage_gate(r, work):
     # one's staleness; wasm checks the new one against the stamp. IMPORT_GATE=accept (rewriting the
     # accepted list) is never taken from the environment here: accepting keys is a reviewed edit
     # of the recipe's imports.accepted.
-    env = {k: v for k, v in os.environ.items() if k != "IMPORT_GATE"}
+    env = {k: v for k, v in recipe_tc_env(r).items() if k != "IMPORT_GATE"}
     env.update(TC=tc_binary(), GATE_OUT=work, GATE_FRESH="1")
     run(["bash", os.path.join(CONVERT, "import_gate.sh"), REPO, layout, accepted] + r["translate"].get("flags", []), env=env)
     write(stamp, gate_inputs(r, work) + "\n")

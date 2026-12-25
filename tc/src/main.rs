@@ -99,6 +99,10 @@ struct Args {
     /// emit output that traces each basic block as it's executed
     #[argh(switch)]
     trace: bool,
+    /// only say whether TC_IR can make IR code of this module with these flags and settings (exit
+    /// status 0) or would leave all of it as Rust text, and why; writes nothing to --out
+    #[argh(switch)]
+    can_ir: bool,
     /// translate whole functions (registers in locals, native calls) instead of single blocks
     #[argh(switch)]
     functions: bool,
@@ -346,6 +350,13 @@ fn run() -> anyhow::Result<()> {
     let mut candidates = Vec::new();
     // Before discovery: a mode the module's code can't be translated in fails now, not after it.
     state.module.check_mode(args.functions)?;
+    if args.can_ir {
+        if let Some(why) = state.ir_kept_out(args.trace, args.functions) {
+            anyhow::bail!("{why}");
+        }
+        println!("IR mode: possible");
+        return Ok(());
+    }
     if let Module::Windows(m) = &state.module {
         entry_points.extend(
             m.exports

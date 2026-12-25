@@ -65,6 +65,20 @@ pub(super) fn ir_allowed(b: IrBlockers) -> bool {
     !(b.long || b.flat_dos || b.coverage || b.call_profile || b.trace || b.fold_low)
 }
 
+/// What to say where TC_IR would leave a module in Rust mode whole (tc --can-ir).
+pub(super) fn kept_out(b: IrBlockers) -> Option<String> {
+    let why = [
+        ("64-bit code", b.long),
+        ("a flat DOS program", b.flat_dos),
+        ("coverage", b.coverage),
+        ("a call profile", b.call_profile),
+        ("--trace", b.trace),
+        ("TC_FOLD_LOW", b.fold_low),
+    ];
+    let why: Vec<&str> = why.iter().filter(|w| w.1).map(|w| w.0).collect();
+    (!ir_allowed(b)).then(|| format!("no IR mode for {}", why.join(", ")))
+}
+
 /// The warning for the self-checks that are only in Rust-mode functions, if one is asked for
 /// (`var`: the environment).
 fn unchecked(var: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -1234,20 +1248,22 @@ mod tests {
     /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425).
     #[test]
     fn ir_blockers() {
-        use super::{IrBlockers, ir_allowed};
+        use super::{IrBlockers, ir_allowed, kept_out};
         assert!(ir_allowed(IrBlockers::default()));
-        let each: [fn(&mut IrBlockers); 6] = [
-            |b| b.long = true,
-            |b| b.flat_dos = true,
-            |b| b.coverage = true,
-            |b| b.call_profile = true,
-            |b| b.trace = true,
-            |b| b.fold_low = true,
+        assert_eq!(kept_out(IrBlockers::default()), None);
+        let each: [(fn(&mut IrBlockers), &str); 6] = [
+            (|b| b.long = true, "64-bit code"),
+            (|b| b.flat_dos = true, "a flat DOS program"),
+            (|b| b.coverage = true, "coverage"),
+            (|b| b.call_profile = true, "a call profile"),
+            (|b| b.trace = true, "--trace"),
+            (|b| b.fold_low = true, "TC_FOLD_LOW"),
         ];
-        for (k, set) in each.iter().enumerate() {
+        for (set, name) in each {
             let mut b = IrBlockers::default();
             set(&mut b);
-            assert!(!ir_allowed(b), "blocker {k}");
+            assert!(!ir_allowed(b), "{name}");
+            assert_eq!(kept_out(b), Some(format!("no IR mode for {name}")));
         }
     }
 

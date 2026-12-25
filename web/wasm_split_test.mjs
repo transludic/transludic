@@ -1,52 +1,59 @@
-// Which functions web/wasm_split.py moves out of a program's module (build-wasm.sh; issue 3013): in tc's IR
-// mode the translated code is in LLVM's functions, whose names don't have the DLL's crate, and a pattern
-// that matches nothing fails the build. The modules hold only a names section, and a stand-in for
-// Binaryen's wasm-split writes down what it was asked to move.
-// Run: node web/wasm_split_test.mjs   (node 22 and python3; no build, no node_modules)
+// Which functions web/wasm_split.py moves out of a program's module (build-wasm.sh; issues 3013, 3300): in
+// tc's IR mode the translated code is in LLVM's functions, whose names don't have the DLL's crate; no code may
+// call into a module that may not be loaded; and a pattern that matches nothing fails the build. Small modules
+// through Binaryen's own tools (the build's: $WASM_OPT, else wasm-opt on the PATH, and what is beside it).
+// Run: node web/wasm_split_test.mjs   (node 22, python3 and Binaryen; no build, no node_modules)
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const web = import.meta.dirname;
+const sh = (script, ...args) => {
+  const r = spawnSync("bash", ["-c", script, "bash", ...args], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  return r.stdout.trim();
+};
+const found = spawnSync("bash", ["-c", 'command -v "${WASM_OPT:-wasm-opt}"'], { encoding: "utf8" }).stdout.trim();
+assert.ok(found, "no wasm-opt (Binaryen): set WASM_OPT, or put it on the PATH, as for build-wasm.sh");
+const binaryen = existsSync(join(dirname(found), "wasm-as")) ? dirname(found) : sh('dirname "$(readlink -f "$1")"', found);
 const tmp = mkdtempSync(join(tmpdir(), "theseus-wasmsplit-"));
 
-const leb = (n) => {
-  const out = [];
-  do {
-    const b = n & 0x7f;
-    n >>>= 7;
-    out.push(n ? b | 0x80 : b);
-  } while (n);
-  return out;
-};
-const str = (s) => [...leb(Buffer.byteLength(s)), ...Buffer.from(s)];
-const module = (names) => {
-  const map = [...leb(names.length), ...names.flatMap((n, i) => [...leb(i), ...str(n)])];
-  const body = [...str("name"), 1, ...leb(map.length), ...map];
-  return Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 0, ...leb(body.length), ...body]);
-};
+// A build's settings, from build-wasm.sh itself: a program's pattern, and what wasm-opt leaves out before the split.
+const script = readFileSync(join(web, "..", "build-wasm.sh"), "utf8");
+const patternOf = (prog) => sh(script.match(/^split_pattern\(\) \{\n[^]*?^\}\n/m)[0] + 'split_pattern "$1"', prog);
+const skipOf = (pattern, env = "") => sh(`${env}\npattern=$1\n${script.match(/^ *skip=\n.*\n/m)[0]}echo $skip`, pattern);
 
-// The stand-in: the manifest kept as moved.txt, a file per module, the program's module unchanged.
+// wasm-split itself, with a copy of what it was asked to move kept as moved.txt.
 const tool = join(tmp, "wasm-split");
-writeFileSync(tool, `#!/usr/bin/env python3
-import re, shutil, sys
-a = sys.argv
-manifest, prefix, out = (a[a.index(k) + 1] for k in ("--manifest", "--out-prefix", "-o"))
-text = open(manifest).read()
-open(${JSON.stringify(join(tmp, "moved.txt"))}, "w").write(text)
-for block in text.strip().split("\\n\\n"):
-    open(prefix + block.split("\\n")[0] + ".wasm", "wb").write(b"\\0asm")
-shutil.copy(a[-1], out)
+writeFileSync(tool, `#!/bin/bash
+for a in "$@"; do [ "$p" = --manifest ] && cp "$a" '${tmp}/moved.txt'; p=$a; done
+exec '${binaryen}/wasm-split' "$@"
 `);
 chmodSync(tool, 0o755);
+symlinkSync(join(binaryen, "wasm-opt"), join(tmp, "wasm-opt"));
 
-const PATTERN = String.raw`dxd_(softdrv|ipdrv)\[[0-9a-f]+\]::generated::(?:part_\d+::)?f_`;
+// A module of functions: a name (a function like no other), or [name, body, exported as].
+function wasm(functions, table = []) {
+  const id = (n) => `$"${n}"`;
+  const text = functions.map((f, i) => {
+    const [name, body, out] = Array.isArray(f) ? f : [f];
+    return `(func ${id(name)} ${out ? `(export "${out}")` : ""} (param i32) (result i32) ${body ?? `(i32.add (local.get 0) (i32.const ${1000 + i}))`})`;
+  });
+  const path = join(tmp, "m.wat");
+  writeFileSync(path, `(module (memory (export "memory") 1)
+(table (export "table") ${table.length + 1} funcref) (elem (i32.const 1) ${table.map(id).join(" ")})
+${text.join("\n")})`);
+  sh('"$1/wasm-as" -g -all "$2" -o "$3"', binaryen, path, join(tmp, "dxd_prog_bg.wasm"));
+}
+
+const PATTERN = patternOf("dxd_prog");
 const COLD = String.raw`(?:${PATTERN})|(?:dxd_\w+\[[0-9a-f]+\]::generated::(cold)_\d+::)`;
-function split(names, { pattern = PATTERN, args = [] } = {}) {
+function split(functions, { pattern = PATTERN, args = [], table = [], opt = null } = {}) {
   const path = join(tmp, "dxd_prog_bg.wasm");
-  writeFileSync(path, module(names));
+  wasm(functions, table);
+  if (opt !== null) sh('"$1/wasm-opt" -all -Oz -g $3 -o "$2" "$2"', binaryen, path, opt);
   rmSync(join(tmp, "moved.txt"), { force: true });
   rmSync(join(tmp, "dxd_prog.split.json"), { force: true });
   const r = spawnSync("python3", ["-I", join(web, "wasm_split.py"), path, pattern, tool, ...args], { encoding: "utf8" });
@@ -57,7 +64,8 @@ function split(names, { pattern = PATTERN, args = [] } = {}) {
       moved[mod] = fns;
     }
   }
-  return { rc: r.status, out: r.stdout + r.stderr, moved, json: existsSync(join(tmp, "dxd_prog.split.json")) };
+  const json = existsSync(join(tmp, "dxd_prog.split.json")) && JSON.parse(readFileSync(join(tmp, "dxd_prog.split.json"), "utf8"));
+  return { rc: r.status, out: r.stdout + r.stderr, moved, json };
 }
 
 const fn = (crate, addr, part = "part_00") => `dxd_${crate}[9e6e41c402a6d525]::generated::${part}::f_${addr}`;
@@ -71,16 +79,23 @@ try {
   let r = split([...core.slice(0, 1), ...soft, ...ip, ...others]);
   assert.equal(r.rc, 0, r.out);
   assert.deepEqual(r.moved, { softdrv: soft, ipdrv: ip });
-  assert.ok(r.json);
+  assert.equal(r.json.calls_checked, true);
 
   // IR mode: LLVM's functions go with the wrapper at their address: every form of name, and a part of a
   // large function, whose address is inside that function. The other modules' stay, on both sides.
   const ir = ["t_10201000", "tcc_10201000", "t_10201000_ret", "t_10201000_windows_145", "x87_slow_10202000_b0_x871",
-    "tg_10201000", "tcir_iat_10201000", "t_10201a40"];
+    "tg_10201000", "tcir_iat_10201000", "t_10201a40", "x87_return_10201000_b2_x873", "tcipa_10202000", "tgp_10202000",
+    "a_new_kind_10201000"];
   r = split([...core, ...soft, ...ip, ...others, ...ir, "t_10301000"]);
   assert.equal(r.rc, 0, r.out);
   assert.deepEqual(r.moved, { softdrv: [...soft, ...ir], ipdrv: [...ip, "t_10301000"] });
-  assert.match(r.out, /3 translated functions split out, with 9 of LLVM's/);
+  assert.match(r.out, /3 translated functions split out, with 13 of LLVM's/);
+
+  // One with an address in no translated function stays, and is reported.
+  r = split([...core, ...soft, "t_401000", "t_7ffe0000", "t_10201000"]);
+  assert.equal(r.rc, 0, r.out);
+  assert.deepEqual(r.moved, { softdrv: [...soft, "t_10201000"] });
+  assert.match(r.out, /2 functions named by an address outside the translated code stay .*: t_401000, t_7ffe0000/);
 
   // A small module's functions are directly in `generated`; its init stays.
   const small = "dxd_softdrv[9e6e41c402a6d525]::generated::f_10201000";
@@ -94,6 +109,49 @@ try {
   r = split([...core, cold, "t_10102000", ...soft], { pattern: COLD, args: [`cold=${join(tmp, "list")}`] });
   assert.equal(r.rc, 0, r.out);
   assert.deepEqual(r.moved, { cold: [cold, "t_10102000"], softdrv: soft });
+
+  // Identical functions of the program and of a DLL: each keeps its own, so the program runs without the DLL's
+  // module, and the DLL's own calls reach its own once it is there. Merged before the split, the program
+  // would call through an empty slot: refused.
+  const body = (n) => `(i32.xor (i32.mul (local.get 0) (i32.const ${n})) (i32.shr_u (i32.mul (local.get 0) (i32.const 77)) (i32.const 3)))`;
+  const twice = (name, n = 5) => `(i32.add (call $"${name}" (local.get 0)) (call $"${name}" (i32.const ${n})))`;
+  const [ours, theirs] = ["x87_slow_10101000_b0_x871", "x87_slow_10201000_b0_x871"];
+  const twins = [[theirs, body(3)], [ours, body(3)], [core[0], twice(ours), "ours"], [soft[0], twice(theirs, 6)], ip[0]];
+  const table = [core[0], soft[0], ip[0]];
+  r = split(twins, { table, opt: skipOf(PATTERN) });
+  assert.equal(r.rc, 0, r.out);
+  assert.deepEqual(r.moved.softdrv.sort(), [soft[0], theirs].sort());
+  const program = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(join(tmp, "dxd_prog_bg.wasm"))));
+  const f = (x, n) => (Math.imul(x, n) ^ (Math.imul(x, 77) >>> 3)) | 0;
+  const want = (x, n) => (f(x, 3) + f(n, 3)) | 0;
+  assert.equal(program.exports.ours(9), want(9, 5));
+  assert.throws(() => program.exports.table.get(2)(9), WebAssembly.RuntimeError); // not loaded yet
+  new WebAssembly.Instance(new WebAssembly.Module(readFileSync(join(tmp, "dxd_prog.softdrv.wasm"))), { [r.json.imports]: program.exports });
+  assert.equal(program.exports.table.get(2)(9), want(9, 6));
+
+  r = split(twins, { table, opt: "" });
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /calls into code of a module that may not be loaded.*\n.*core.*\(the program\) -> x87_slow_10201000_b0_x871 \(softdrv\)/);
+  assert.ok(!r.json);
+  // Between two DLLs, and from a DLL into its own: only the first is refused.
+  r = split([[theirs, body(3)], [soft[0], twice(theirs)], [ip[0], twice(theirs)], core[0]]);
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /ipdrv.*\(ipdrv\) -> x87_slow_10201000_b0_x871 \(softdrv\)/);
+  r = split([[theirs, body(3)], [soft[0], twice(theirs)], [soft[1], twice(theirs)], core[0]]);
+  assert.equal(r.rc, 0, r.out);
+
+  // The same through the table alone: the program's code-map entry of a function that no one calls directly.
+  const leaves = [[soft[0], body(3)], [core[0], body(3)], [soft[1], body(4)], ...ip];
+  r = split(leaves, { table: [soft[0], core[0], soft[1]], opt: "" });
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /1 functions to split out stand for identical ones too/);
+  r = split(leaves, { table: [soft[0], core[0], soft[1]], opt: skipOf(PATTERN) });
+  assert.equal(r.rc, 0, r.out);
+
+  // Only a build that is split leaves the merging out before the split.
+  assert.equal(skipOf(PATTERN), "--skip-pass=duplicate-function-elimination");
+  assert.equal(skipOf(PATTERN, "WASM_SPLIT=0"), "");
+  assert.equal(skipOf(""), "");
 
   // Nothing to split out: the build fails, with or without images, and says so.
   writeFileSync(join(tmp, "img"), "x");

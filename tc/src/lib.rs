@@ -1023,6 +1023,12 @@ impl State {
         self.smc_writable16 = ranges;
     }
 
+    /// Why TC_IR would leave this module in Rust mode whole, with these settings (None: it
+    /// wouldn't). Needs the module only, not its code found.
+    pub fn ir_kept_out(&self, trace: bool, functions: bool) -> Option<String> {
+        codegen::CodeGen::new(self, trace, functions, false).ir_kept_out()
+    }
+
     pub fn generate(
         mut self,
         trace: bool,

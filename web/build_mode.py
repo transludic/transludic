@@ -18,13 +18,27 @@ Usage: python3 web/build_mode.py <prog> <finished .wasm> <out dir> <crate dir>..
 import hashlib
 import json
 import os
+import re
 import sys
+
+HOOK = re.compile(r"\bentry_hook\(ctx, 0x([0-9a-f]+)\)")
 
 
 def words(path):
     """The words of each line of one of tc's lists."""
     with open(path) as f:
         return [line.split() for line in f if line.strip() and not line.startswith("#")]
+
+
+def hooks(crate):
+    """The functions of a crate with an entry hook (TC_HOOK), from the Rust text tc's gen_hook wrote."""
+    found = set()
+    for dirpath, _, names in os.walk(os.path.join(crate, "src")):
+        for n in names:
+            if n.endswith(".rs"):
+                with open(os.path.join(dirpath, n), errors="replace") as f:
+                    found |= {int(a, 16) for line in f if "entry_hook(" in line for a in HOOK.findall(line)}
+    return found
 
 
 def crate(d):
@@ -38,7 +52,10 @@ def crate(d):
         lost = sum(1 for w in words(funcs) if w[0] == "F" and int(w[1], 16) not in listed)
         return {"ir": len(lowered), "rust": len(refused) + lost, "hooked": sum(w[1:2] == ["hooked"] for w in refused)}
     if os.path.isfile(funcs):
-        return {"ir": 0, "rust": sum(w[0] == "F" for w in words(funcs)), "hooked": 0}
+        # No lists: Rust mode, or a module with nothing to lower (a DLL of resources, or one whose every
+        # function is hooked), for which tc leaves none either.
+        functions = {int(w[1], 16) for w in words(funcs) if w[0] == "F"}
+        return {"ir": 0, "rust": len(functions), "hooked": len(functions & hooks(d))}
     if os.path.exists(os.path.join(d, "src", "generated.rs")) or os.path.isdir(os.path.join(d, "src", "generated")):
         return {"ir": 0, "rust": None, "hooked": 0}
     return None

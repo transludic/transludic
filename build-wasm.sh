@@ -218,11 +218,10 @@ for package in $packages; do
     # goes into a module of its own, "cold", fetched in the background (runtime cold.rs), with the
     # list of the cold functions (their crates' cold.funcs), which the runtime reads first.
     cold_list=
-    if (( ${#found[@]} == 1 )); then
-        cold_dirs=$(ls -d "${found[0]%/Cargo.toml}"/*/ 2>/dev/null)
-    else
-        cold_dirs=$(sed -n '/^members = \[/,/^\]/s/^ *"\([^"]*\)",*$/\1/p' Cargo.toml)
-    fi
+    # (Its workspace's members: a crate an earlier translation left beside them isn't in the program.)
+    cold_dirs=$(python3 -I -c 'import os, sys, tomllib
+for m in tomllib.load(open(sys.argv[1], "rb"))["workspace"].get("members", []):
+    print(os.path.join(os.path.dirname(sys.argv[1]), m))' "${found[0]:-Cargo.toml}")
     for d in $cold_dirs; do
         if [[ -f $d/cold.funcs ]] && grep -qs "^name = \"${file%_prog}_" "$d/Cargo.toml"; then
             cold_list=$(realpath -m "$target_dir")/$file.cold.funcs
@@ -254,13 +253,19 @@ for package in $packages; do
     wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
         $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
+    pattern=$(split_pattern $file)
+    if [[ -n $cold_list ]]; then
+        cold="${file%_prog}_\w+\[[0-9a-f]+\]::generated::(cold)_\d+::"
+        pattern="${pattern:+(?:$pattern)|}(?:$cold)"
+    fi
     if [[ $build_mode == "--release" ]]; then
         path=$out_dir/${file}/${file}_bg.wasm
-        # A pruned build (cold code split out): no duplicate-function-elimination, which merges a
-        # hot function into an identical cold one, whose module isn't there yet: the hot code-map
-        # entry then leads to an empty table slot ("null function"), and the runtime takes the hot
-        # function for cold (it compares translations by pointer).
-        skip=${cold_list:+--skip-pass=duplicate-function-elimination}
+        # A build that is split below: no duplicate-function-elimination. It keeps one of several
+        # identical functions, whichever module they are in, and if that one's module isn't loaded,
+        # the others' callers and code-map entries lead to an empty table slot ("null function";
+        # issues 0763, 3300). web/wasm_split.py runs it on each module after the split.
+        skip=
+        if [[ -n $pattern && "${WASM_SPLIT:-}" != 0 ]]; then skip=--skip-pass=duplicate-function-elimination; fi
         if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g $skip -o "$path" "$path"; fi
         # tc's IR mode: the page bounds nested translated calls by the largest frame the
         # program's crates measured before the link. The module that will run must still fit
@@ -271,11 +276,6 @@ for package in $packages; do
     # already zero, and the fill made every guest page resident (web/wasm_bss.py).
     python3 -I web/wasm_bss.py $out_dir/${file}/${file}_bg.wasm
     rm -f $out_dir/${file}/${file}.*.wasm $out_dir/${file}/${file}.*.img $out_dir/${file}/${file}.split.json
-    pattern=$(split_pattern $file)
-    if [[ -n $cold_list ]]; then
-        cold="${file%_prog}_\w+\[[0-9a-f]+\]::generated::(cold)_\d+::"
-        pattern="${pattern:+(?:$pattern)|}(?:$cold)"
-    fi
     wasm_split=${WASM_SPLIT:-$(dirname "$(command -v "$wasm_opt" || echo .)")/wasm-split}
     if [[ -n "$pattern" && "$wasm_split" != 0 ]]; then
         if [[ -x "$wasm_split" ]]; then
@@ -288,7 +288,7 @@ for package in $packages; do
         fi
     fi
     # How its translated code was made, IR or Rust text, in $file.mode.json beside the finished module
-    # (web/build_mode.py; deusex-web's publish/build.py records it).
+    # (web/build_mode.py).
     mode_dirs=()
     for d in $cold_dirs; do
         if grep -qsE "^name = \"($package|${file%_prog}_[^\"]*)\"" "$d/Cargo.toml"; then mode_dirs+=("$d"); fi

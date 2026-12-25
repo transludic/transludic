@@ -315,11 +315,16 @@ class IrMode(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def crate(self, name="m", functions=("401000",), lowered=("401000",), refused=(), ll=GOOD):
+    def crate(self, name="m", functions=("401000",), lowered=("401000",), refused=(), ll=GOOD, hooked=(), cold=()):
         d = os.path.join(self.root, name)
         os.makedirs(os.path.join(d, "src"))
         with open(os.path.join(d, "funcs.map"), "w") as f:
             f.write("# theseus funcs map 1\nS 0\n" + "".join(f"F 0x{a} 0x{a} -1 0 0 1\n" for a in functions))
+        with open(os.path.join(d, "src", "generated.rs"), "w") as f:
+            f.writelines(f"if entry == 0x{a} {{ if let Some(r) = entry_hook(ctx, 0x{a}) {{ return r; }} }}\n" for a in hooked)
+        if cold:
+            with open(os.path.join(d, "cold.funcs"), "w") as f:
+                f.writelines(f"{a}\n" for a in cold)
         if lowered is not None:
             os.makedirs(os.path.join(d, "ir"))
             for n, lines in (("lowered.txt", [f"{a} 1 1" for a in lowered]), ("unlowered.txt", refused)):
@@ -330,16 +335,36 @@ class IrMode(unittest.TestCase):
                     f.write(ll.replace("401000", a))
         return d
 
-    def verify(self, *crates):
+    def verify(self, *crates, **env):
         r = subprocess.run([sys.executable, "-I", os.path.join(convert.CONVERT, "verify_ir.py"), *crates],
-                           capture_output=True, text=True, timeout=120)
+                           env=os.environ | env, capture_output=True, text=True, timeout=120)
         return r.returncode, r.stdout + r.stderr
 
     def test_every_function_lowered_passes(self):
         rc, out = self.verify(self.crate("a"), self.crate("b"))
         self.assertEqual(rc, 0, out)
         self.assertIn("ok: 2 files", out)
-        self.assertEqual(self.verify(self.crate("c", ("401000", "402000"), ("401000",), ["402000 hooked"]))[0], 0)
+
+    def test_what_tc_was_told_to_leave_passes_and_is_counted(self):
+        """Hooked, cold and skipped functions, and modules tc writes no ir/ for (nothing to lower)."""
+        good, two, one = self.crate("good"), ("401000", "402000"), ("401000",)
+        skip = os.path.join(self.root, "skip")
+        with open(skip, "w") as f:
+            f.write("0x402000  # why\n")
+        for name, crate, env, said in (
+            ("hook", self.crate("hook", two, one, ["402000 hooked"], hooked=["402000"]), {}, "1 functions stay Rust text: hooked"),
+            ("cold", self.crate("cold", two, one, cold=["402000"]), {}, "1 functions stay Rust text: cold"),
+            ("skip", self.crate("skipped", two, one), {"TC_IR_SKIP": skip}, "1 functions stay Rust text: in TC_IR_SKIP"),
+            ("resources", self.crate("res", (), None), {}, "ok: 1 files\n"),
+            ("all hooked", self.crate("hooks", two, None, hooked=two), {}, "2 functions stay Rust text: hooked"),
+        ):
+            with self.subTest(name):
+                rc, out = self.verify(good, crate, **env)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(said, out)
+        self.assertEqual(self.verify(good, self.crate("some", two, None, hooked=one))[0], 1)
+        self.assertEqual(self.verify(good, os.path.join(self.root, "skipped"))[0], 1, "without TC_IR_SKIP")
+        self.assertEqual(self.verify(self.crate("only", (), None))[0], 1, "a program without any IR")
 
     def test_rust_text_fails(self):
         good = self.crate("good")
@@ -347,11 +372,60 @@ class IrMode(unittest.TestCase):
             ("all", self.crate("all", lowered=None), "all: all of it is Rust text"),
             ("one", self.crate("one", ("401000", "402000"), ("401000",), ["402000 far call"]), "one: 0x402000 is Rust text: far call"),
             ("lost", self.crate("lost", ("401000", "402000")), "lost: 0x402000 is Rust text: tc names it nowhere"),
+            ("no file", self.no_file(), "nofile: 0x402000 is lowered, and there is no ir/t_402000.ll"),
         ):
             with self.subTest(name):
                 rc, out = self.verify(good, crate)
                 self.assertEqual(rc, 1, out)
                 self.assertIn(said, out)
+
+    def no_file(self):
+        d = self.crate("nofile", ("401000", "402000"), ("401000", "402000"))
+        os.remove(os.path.join(d, "ir", "t_402000.ll"))
+        return d
+
+    def test_missing_tools_are_one_message(self):
+        """And the functions found to be Rust text are named all the same."""
+        one = self.crate("one", ("401000", "402000"), ("401000",))
+        for env in ({"TCIR_LLVM_BIN": "/nonexistent"}, {"PATH": "/nonexistent", "TCIR_LLVM_BIN": ""}):
+            rc, out = self.verify(one, **env)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("IR check: FAILED: ", out)
+            self.assertIn("one: 0x402000 is Rust text", out)
+            self.assertNotIn("Traceback", out)
+
+    def test_tc_says_before_translating_what_it_cannot_lower(self):
+        """convert.py asks it (tc --can-ir) about every module, with the recipe's flags and settings, and
+        keeps no list of its own; the stand-in here refuses one setting."""
+        tc, said = os.path.join(self.root, "tc"), os.path.join(self.root, "said")
+        with open(tc, "w") as f:
+            f.write(f"#!/bin/sh\necho \"$TC_IR $*\" >> '{said}'\n"
+                    'if [ "$TC_FOLD_LOW" = 1 ]; then echo "DEBUG runtime/src/mapping.rs:93 mapping" >&2\n'
+                    'echo "ERROR tc/src/main.rs:449 error: no IR mode for TC_FOLD_LOW" >&2; exit 1; fi\n')
+        os.chmod(tc, 0o755)
+        work = os.path.join(self.root, "work")
+        os.makedirs(os.path.join(work, "c", "GAME"))
+        with open(os.path.join(self.root, "g.layout"), "w") as f:
+            f.write("# a program\ncrt msvcrt.dll\nC:\\GAME\\G.EXE\nm C:\\GAME\\M.DLL smc  # x\n")
+        def ask(platform, **env):
+            with open(said, "w"):
+                pass
+            r = plain_recipe(**{"platform": platform, "_dir": self.root, "translate.layout": "g.layout",
+                                "translate.flags": ["--sse"], "translate.env": env})
+            convert.validate(r, "recipe.toml")
+            convert.ask_tc_for_ir(r, work, tc)
+            with open(said) as f:
+                return [line.split() for line in f]
+        self.assertEqual(ask("win32"), [])
+        asked = ask("win32", TC_IR="all")
+        self.assertEqual([os.path.relpath(w[2], work) for w in asked], ["c/GAME/G.EXE", "c/GAME/M.DLL"])
+        self.assertTrue(all(w[0] == "all" and {"--can-ir", "--sse", "--functions"} <= set(w) for w in asked), asked)
+        asked = ask("dos", TC_IR="all")
+        self.assertEqual([os.path.relpath(w[2], work) for w in asked], ["c/GAME/G.EXE"])
+        self.assertNotIn("--functions", asked[0], "a real-mode program's recipe has no --functions")
+        with self.assertRaises(SystemExit) as e:
+            ask("win32", TC_IR="all", TC_FOLD_LOW="1")
+        self.assertIn("G.EXE with this recipe's settings: no IR mode for TC_FOLD_LOW", str(e.exception))
 
     def test_a_bad_file_fails(self):
         rc, out = self.verify(self.crate("good"), self.crate("bad", ll="define i32 @t_401000() {\n  ret i64 1\n}\n"))
@@ -393,6 +467,7 @@ class IrMode(unittest.TestCase):
         self.assertEqual(self.mode(ir, rust)["mode"], "mixed")
         self.assertEqual(self.mode(self.crate("lost", ("401000", "402000")))["mode"], "mixed")
         self.assertEqual(self.mode(self.crate("hook", ("401000", "402000"), refused=["402000 hooked"]))["mode"], "ir")
+        self.assertEqual(self.mode(ir, self.crate("hooks", lowered=None, hooked=["401000"]), self.crate("res", (), None))["mode"], "ir")
         plain = os.path.join(self.root, "plain", "src")
         os.makedirs(plain)
         self.assertIsNone(self.mode(os.path.dirname(plain)), "no translated crate: no record, and an old one goes")
