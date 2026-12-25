@@ -464,6 +464,8 @@ struct Lx<'a> {
     move_loop: Option<MoveLoop>,
     lookup_loop: Option<(B, B)>,
     byte_bases: Option<ranges::ByteBases>,
+    loop_bases: &'a ranges::LoopBases,
+    fold: ranges::FoldPlan,
     grow: Option<B>,
     grow_flags: &'a mut HashMap<String, (String, String)>,
     /// Only set on a primary path with exactly one proven self call.
@@ -870,8 +872,13 @@ impl Lx<'_> {
                 let _ = writeln!(self.body, "  {me}y = load double, ptr {q}, align 8");
             }
             FSrc::F32(v) => {
-                let v = self.val(v);
-                self.extend32(&v, &format!("{me}c"));
+                if let Some(&li) = self.fold.f32_loads.get(&(self.at, v)) {
+                    self.emit_folded_f32(li, &format!("{me}cf"));
+                    let _ = writeln!(self.body, "  {me}ce = fpext float {me}cf to double");
+                } else {
+                    let v = self.val(v);
+                    self.extend32(&v, &format!("{me}c"));
+                }
                 return format!("{me}ce");
             }
             FSrc::Mem64(a) => {
@@ -883,8 +890,12 @@ impl Lx<'_> {
                 );
             }
             FSrc::F64(lo, hi) => {
-                self.join64(lo, hi, me);
-                let _ = writeln!(self.body, "  {me}y = bitcast i64 {me}yw to double");
+                if let Some(&spec) = self.fold.f64_loads.get(&self.at) {
+                    self.emit_folded_f64(spec, &format!("{me}y"));
+                } else {
+                    self.join64(lo, hi, me);
+                    let _ = writeln!(self.body, "  {me}y = bitcast i64 {me}yw to double");
+                }
             }
             FSrc::I32(v) => {
                 let v = self.val(v);
@@ -915,8 +926,13 @@ impl Lx<'_> {
                 );
             }
             SdSrc::Mem(lo, hi) => {
-                self.join64(lo, hi, me);
-                let _ = writeln!(self.body, "  {me}y = or i64 {me}yw, 0");
+                if let Some(&spec) = self.fold.f64_loads.get(&self.at) {
+                    self.emit_folded_f64(spec, &format!("{me}yf"));
+                    let _ = writeln!(self.body, "  {me}y = bitcast double {me}yf to i64");
+                } else {
+                    self.join64(lo, hi, me);
+                    let _ = writeln!(self.body, "  {me}y = or i64 {me}yw, 0");
+                }
             }
             SdSrc::I32(v) => {
                 let v = self.val(v);
@@ -927,11 +943,19 @@ impl Lx<'_> {
             }
             // irsimd: cvtss2sd, cvtps2pd.
             SdSrc::F32(v) => {
-                let v = self.val(v);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}cf = bitcast i32 {v} to float\n  {me}ce = fpext float {me}cf to double\n  {me}y = bitcast double {me}ce to i64"
-                );
+                if let Some(&li) = self.fold.f32_loads.get(&(self.at, v)) {
+                    self.emit_folded_f32(li, &format!("{me}cf"));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}ce = fpext float {me}cf to double\n  {me}y = bitcast double {me}ce to i64"
+                    );
+                } else {
+                    let v = self.val(v);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}cf = bitcast i32 {v} to float\n  {me}ce = fpext float {me}cf to double\n  {me}y = bitcast double {me}ce to i64"
+                    );
+                }
             }
         }
     }
@@ -1058,8 +1082,12 @@ impl Lx<'_> {
                 format!("{me}y")
             }
             FSrc::F32(v) => {
-                let v = self.val(v);
-                let _ = writeln!(self.body, "  {me}cf = bitcast i32 {v} to float");
+                if let Some(&li) = self.fold.f32_loads.get(&(self.at, v)) {
+                    self.emit_folded_f32(li, &format!("{me}cf"));
+                } else {
+                    let v = self.val(v);
+                    let _ = writeln!(self.body, "  {me}cf = bitcast i32 {v} to float");
+                }
                 format!("{me}cf")
             }
             FSrc::F64(lo, hi) => {
@@ -1117,16 +1145,23 @@ impl Lx<'_> {
                 if self.x87_is_f32() {
                     let d = self.depth.unwrap();
                     self.bad_depth |= d >= 8;
-                    let v = self.val(v);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}f = bitcast i32 {v} to float\n  store float {me}f, ptr %fs{d}, align 4"
-                    );
+                    if let Some(&li) = self.fold.f32_loads.get(&(self.at, v)) {
+                        self.emit_folded_f32(li, &format!("{me}f"));
+                    } else {
+                        let v = self.val(v);
+                        let _ = writeln!(self.body, "  {me}f = bitcast i32 {v} to float");
+                    }
+                    let _ = writeln!(self.body, "  store float {me}f, ptr %fs{d}, align 4");
                     self.depth = Some(d + 1);
                     return;
                 }
-                let v = self.val(v);
-                self.extend32(&v, me);
+                if let Some(&li) = self.fold.f32_loads.get(&(self.at, v)) {
+                    self.emit_folded_f32(li, &format!("{me}f"));
+                    let _ = writeln!(self.body, "  {me}e = fpext float {me}f to double");
+                } else {
+                    let v = self.val(v);
+                    self.extend32(&v, me);
+                }
                 self.x87_push(&format!("{me}e"), &format!("{me}_"));
             }
             X87::PushF64(lo, hi) => {
@@ -1139,8 +1174,12 @@ impl Lx<'_> {
                     self.depth = Some(d + 1);
                     return;
                 }
-                self.join64(lo, hi, me);
-                let _ = writeln!(self.body, "  {me}w = bitcast i64 {me}yw to double");
+                if let Some(&spec) = self.fold.f64_loads.get(&self.at) {
+                    self.emit_folded_f64(spec, &format!("{me}w"));
+                } else {
+                    self.join64(lo, hi, me);
+                    let _ = writeln!(self.body, "  {me}w = bitcast i64 {me}yw to double");
+                }
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
             X87::PushSt(k) => {
@@ -1877,6 +1916,7 @@ impl Lx<'_> {
                 self.scan_prefix(e.to, &mut args);
                 self.reduce_prefix(e.to, &mut args);
                 self.check_byte_bases(e.to, &args);
+                self.check_loop_bases(e.to, &args);
                 self.delay_flags(e, &args);
                 if self.tc.is_some()
                     && self.row.is_none()
@@ -2045,6 +2085,32 @@ impl Lx<'_> {
         let mut lane_loaded: Option<(usize, String)> = None;
         let mut products = None;
         let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
+        let saved_fold = std::mem::take(&mut self.fold);
+        if self.can_write_addr_cache() && self.guest_volatile().is_empty() {
+            let mut blocked = std::collections::HashSet::new();
+            if let Some(sig) = self.values
+                && self.bi == sig.entry
+            {
+                blocked.extend(sig.words.iter().flatten().copied());
+            }
+            if let Some(p) = self.exchange
+                && p.head == self.bi
+            {
+                blocked.insert(p.load);
+            }
+            if let Some(l) = self.link {
+                blocked.insert(l.load);
+            }
+            self.fold = ranges::FoldPlan::analyze(
+                &b.ops,
+                range.clone(),
+                self.addresses,
+                &self.apart,
+                &self.frame,
+                self.zext_defs,
+                &blocked,
+            );
+        }
         for v in range {
             let op = &b.ops[v];
             self.at = v;
@@ -2054,6 +2120,9 @@ impl Lx<'_> {
                 .get(&(self.bi, v))
                 .copied()
                 .unwrap_or_else(|| (!predicate::conversion(op)).then_some(0));
+            if self.fold.skip.contains(&v) {
+                continue;
+            }
             if v < merged_until && matches!(op, Op::Select(..)) {
                 continue;
             }
@@ -2226,19 +2295,20 @@ impl Lx<'_> {
                         {
                             break 'op;
                         }
-                    let y = self.val(*y);
+                    let (xv, yv) = (*x, *y);
+                    let y = self.val(yv);
                     if self.grow.is_some()
                         && *bo == Bin::Or
                         && self.fast.is_empty()
                         && self.copy_flags.is_none()
-                        && let Op::Bin(Bin::And, raw, mask) = b.ops[*x as usize]
+                        && let Op::Bin(Bin::And, raw, mask) = b.ops[xv as usize]
                         && matches!(b.ops[raw as usize], Op::Param(P_FLAGS))
                         && matches!(b.ops[mask as usize], Op::Const(m) if m == !division::ARITHMETIC_FLAGS)
                     {
                         self.grow_flags
                             .insert(me.clone(), (self.val(raw), y.clone()));
                     }
-                    let x = self.val(*x);
+                    let x = self.val(xv);
                     let cmp = match bo {
                         Bin::Eq => Some("eq"),
                         Bin::Ne => Some("ne"),
@@ -2260,9 +2330,19 @@ impl Lx<'_> {
                         _ => None,
                     };
                     if let Some(p) = fcmp {
+                        if let Some(&li) = self.fold.f32_loads.get(&(v, xv)) {
+                            self.emit_folded_f32(li, &format!("{me}fx"));
+                        } else {
+                            let _ = writeln!(self.body, "  {me}fx = bitcast i32 {x} to float");
+                        }
+                        if let Some(&li) = self.fold.f32_loads.get(&(v, yv)) {
+                            self.emit_folded_f32(li, &format!("{me}fy"));
+                        } else {
+                            let _ = writeln!(self.body, "  {me}fy = bitcast i32 {y} to float");
+                        }
                         let _ = writeln!(
                             self.body,
-                            "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}c = fcmp {p} float {me}fx, {me}fy\n  {me} = zext i1 {me}c to i32"
+                            "  {me}c = fcmp {p} float {me}fx, {me}fy\n  {me} = zext i1 {me}c to i32"
                         );
                     } else if let Some(f) = match bo {
                         Bin::FAdd => Some("fadd"),
@@ -2272,9 +2352,19 @@ impl Lx<'_> {
                         Bin::FDiv => Some("fdiv"),
                         _ => None,
                     } {
+                        if let Some(&li) = self.fold.f32_loads.get(&(v, xv)) {
+                            self.emit_folded_f32(li, &format!("{me}fx"));
+                        } else {
+                            let _ = writeln!(self.body, "  {me}fx = bitcast i32 {x} to float");
+                        }
+                        if let Some(&li) = self.fold.f32_loads.get(&(v, yv)) {
+                            self.emit_folded_f32(li, &format!("{me}fy"));
+                        } else {
+                            let _ = writeln!(self.body, "  {me}fy = bitcast i32 {y} to float");
+                        }
                         let _ = writeln!(
                             self.body,
-                            "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}fr = {f} float {me}fx, {me}fy\n  {me} = bitcast float {me}fr to i32"
+                            "  {me}fr = {f} float {me}fx, {me}fy\n  {me} = bitcast float {me}fr to i32"
                         );
                     } else if *bo == Bin::MulHU {
                         let _ = writeln!(
@@ -2287,9 +2377,25 @@ impl Lx<'_> {
                             "  {me}x = sext i32 {x} to i64\n  {me}y = sext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = ashr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
                         );
                     } else if let Some(c) = cmp {
+                        let (mut lhs, mut rhs) = (x, y);
+                        let mut lhs_loaded = false;
+                        if let Some(&li) = self.fold.i32_loads.get(&(v, xv)) {
+                            let dst = format!("{me}lx");
+                            self.emit_folded_i32(li, &dst);
+                            lhs = dst;
+                            lhs_loaded = true;
+                        }
+                        if let Some(&li) = self.fold.i32_loads.get(&(v, yv)) {
+                            let dst = format!("{me}ly");
+                            self.emit_folded_i32(li, &dst);
+                            rhs = dst;
+                        }
+                        if lhs_loaded && matches!(bo, Bin::Eq | Bin::Ne) {
+                            std::mem::swap(&mut lhs, &mut rhs);
+                        }
                         let _ = writeln!(
                             self.body,
-                            "  {me}c = icmp {c} i32 {x}, {y}\n  {me} = zext i1 {me}c to i32"
+                            "  {me}c = icmp {c} i32 {lhs}, {rhs}\n  {me} = zext i1 {me}c to i32"
                         );
                     } else {
                         let o = match bo {
@@ -2303,21 +2409,49 @@ impl Lx<'_> {
                             Bin::Mul => "mul",
                             _ => "ashr",
                         };
-                        let _ = writeln!(self.body, "  {me} = {o} i32 {x}, {y}");
+                        let (mut lhs, mut rhs) = (x, y);
+                        let mut lhs_loaded = false;
+                        if let Some(&li) = self.fold.i32_loads.get(&(v, xv)) {
+                            let dst = format!("{me}lx");
+                            self.emit_folded_i32(li, &dst);
+                            lhs = dst;
+                            lhs_loaded = true;
+                        }
+                        if let Some(&li) = self.fold.i32_loads.get(&(v, yv)) {
+                            let dst = format!("{me}ly");
+                            self.emit_folded_i32(li, &dst);
+                            rhs = dst;
+                        }
+                        if lhs_loaded
+                            && matches!(bo, Bin::Add | Bin::And | Bin::Or | Bin::Xor | Bin::Mul)
+                        {
+                            std::mem::swap(&mut lhs, &mut rhs);
+                        }
+                        let _ = writeln!(self.body, "  {me} = {o} i32 {lhs}, {rhs}");
                     }
                 }
                 Op::Eqz(x) => {
-                    let x = self.val(*x);
+                    let xv = if let Some(&li) = self.fold.i32_loads.get(&(v, *x)) {
+                        let dst = format!("{me}lx");
+                        self.emit_folded_i32(li, &dst);
+                        dst
+                    } else {
+                        self.val(*x)
+                    };
                     let _ = writeln!(
                         self.body,
-                        "  {me}c = icmp eq i32 {x}, 0\n  {me} = zext i1 {me}c to i32"
+                        "  {me}c = icmp eq i32 {xv}, 0\n  {me} = zext i1 {me}c to i32"
                     );
                 }
                 Op::F32ToI32(x) | Op::F32ToI32Near(x) => {
                     let near = matches!(op, Op::F32ToI32Near(_));
                     let whole = indefinite_use(&b.ops, v, *x);
-                    let x = self.val(*x);
-                    let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
+                    if let Some(&li) = self.fold.f32_loads.get(&(v, *x)) {
+                        self.emit_folded_f32(li, &format!("{me}f"));
+                    } else {
+                        let x = self.val(*x);
+                        let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
+                    }
                     if let Some(i) = whole {
                         // With the front end's range select (Fe::cvt), which then is a copy.
                         converted = Some(i);
@@ -2727,10 +2861,15 @@ impl Lx<'_> {
                 }
                 // irsimd: sqrtss.
                 Op::F32Sqrt(x) => {
-                    let x = self.val(*x);
+                    if let Some(&li) = self.fold.f32_loads.get(&(v, *x)) {
+                        self.emit_folded_f32(li, &format!("{me}f"));
+                    } else {
+                        let x = self.val(*x);
+                        let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
+                    }
                     let _ = writeln!(
                         self.body,
-                        "  {me}f = bitcast i32 {x} to float\n  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me} = bitcast float {me}q to i32"
+                        "  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me} = bitcast float {me}q to i32"
                     );
                 }
                 // irsimd: maskmovq, maskmovdqu.
@@ -3115,6 +3254,7 @@ impl Lx<'_> {
                 self.maybe_emit_def_zext(v as V, &me);
             }
         }
+        self.fold = saved_fold;
     }
 
     fn declare(&mut self, d: String) {
@@ -5345,6 +5485,7 @@ fn primary_entry(r: &Region, leaves: &[&Region]) -> Option<usize> {
         && ops <= 1024
         && (conditional_move_loop(r).is_some()
             || ranges::lookup_loop(r, entry).is_some()
+            || ranges::LoopBases::has_loop_candidate(r, entry)
             || reduce::Exchange::find(r, entry).is_some()
             || byte_index_loop(r).is_some())
         && r.blocks
@@ -6149,6 +6290,36 @@ fn emit_with<'a>(
     let need_entry_esp = bodies_form
         && frame.is_some()
         && links.row.is_none_or(|row| row.arch != "wasm32");
+    let entry_targets: std::collections::HashSet<usize> = incoming.keys().copied().collect();
+    let can_guard_loops = tc.is_some()
+        && vmask == 0
+        && !r.split
+        && !guarded_regs
+        && !borrowed_check
+        && values.is_none()
+        && self_loop.is_none()
+        && tail.is_none()
+        && divided.is_none()
+        && exchange.is_none()
+        && (links.row.is_some_and(|row| row.mid_apart && !matches!(mode, EntryMode::OtherEntry))
+            || matches!(mode, EntryMode::Primary(_)));
+    let loop_bases = if tc.is_some()
+        && values.is_none()
+        && self_loop.is_none()
+        && tail.is_none()
+        && divided.is_none()
+    {
+        ranges::LoopBases::analyze(
+            r,
+            links.addresses,
+            &entry_targets,
+            can_guard_loops,
+            |pc| links.narrow.is_none_or(|n| n.pc != r.pc || n.enter.contains(&pc)),
+            byte_bases.map(|b| b.head),
+        )
+    } else {
+        ranges::LoopBases::default()
+    };
     let zext_plan = if tc.is_some() {
         ranges::ZextPlan::analyze(
             r,
@@ -6156,6 +6327,7 @@ fn emit_with<'a>(
             enable_zext_phis,
             incoming.keys().copied(),
             need_entry_esp,
+            &loop_bases.zext_indices,
         )
     } else {
         ranges::ZextPlan::empty(r.blocks.len())
@@ -6301,6 +6473,8 @@ fn emit_with<'a>(
             move_loop,
             lookup_loop,
             byte_bases,
+            loop_bases: &loop_bases,
+            fold: ranges::FoldPlan::default(),
             grow: append.get(&bi).copied(),
             grow_flags: &mut grow_flags,
             tail,
