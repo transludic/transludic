@@ -201,6 +201,9 @@ struct Traverse<'a> {
     jump_table_of: HashMap<u32, u32>,
     /// Jump table address -> the code addresses read from it.
     table_targets: HashMap<u32, Vec<u32>>,
+    /// The tables of these that a call reads, `call [eax*4+table]`: their words are functions'
+    /// addresses, not a switch's labels.
+    called_tables: HashSet<u32>,
     /// 64-bit code: what is known at the start of a block from the blocks that branch to it
     /// (see block::EdgeState), for recognizing switch tables addressed through a register.
     edge_states: HashMap<u32, block::EdgeState>,
@@ -239,6 +242,7 @@ impl<'a> Traverse<'a> {
             blocks: Default::default(),
             jump_table_of: Default::default(),
             table_targets: Default::default(),
+            called_tables: Default::default(),
             edge_states: Default::default(),
             imm_pointers: Vec::new(),
             imm_entries: Vec::new(),
@@ -455,7 +459,8 @@ impl<'a> Traverse<'a> {
         let mut tables = 0;
         for (x, stored) in refs {
             // A switch's jump table (its targets are labels within a function).
-            if self.seen_tables.contains(&x) || self.table_targets.contains_key(&x) {
+            let read = self.seen_tables.contains(&x) || self.table_targets.contains_key(&x);
+            if read && !self.called_tables.contains(&x) {
                 continue;
             }
             let mut words = Vec::new();

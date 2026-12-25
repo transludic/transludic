@@ -12,7 +12,7 @@
 //!
 //! Everything is recorded where discovery finds it and judged once at the end, when every
 //! jump table is known: a word in a recognised jump table is a label of that switch, not a
-//! name.
+//! name. Unless a call reads the table: what it calls comes in through dispatch.
 //!
 //! Erring towards "taken" only costs speed. Missing one costs speed too, not correctness: a
 //! pc that reaches dispatch and isn't an entry runs in the interpreter to the next one.
@@ -97,6 +97,8 @@ impl<'a> Traverse<'a> {
         }
         let stored = relocated.iter().chain(&self.taken.stored);
         out.extend(stored.filter(|&&(at, _)| !label(at)).map(|&(_, v)| v));
+        let called = self.called_tables.iter();
+        out.extend(called.filter_map(|t| self.table_targets.get(t)).flatten());
         // What the caller listed. A relocated word's value is in these lists too (main.rs
         // passes the ones stored in data as entry points and the ones stored in code as
         // candidates); where the word is decides for it, above.

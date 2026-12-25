@@ -605,6 +605,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
         } else if let Some((table, index)) = is_jump_table_ref(&instr) {
             let count = self.index_bounds.get(&index.full_register()).copied();
+            if instr.mnemonic() == iced_x86::Mnemonic::Call {
+                self.traverse.called_tables.insert(table);
+            }
             self.found_tables.push((instr.ip32(), table, count));
         } else {
             log::warn!("{ip} {instr}  ; indirect via memory");
