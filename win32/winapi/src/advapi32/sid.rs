@@ -425,25 +425,39 @@ pub fn GetSecurityDescriptorDacl(
         }
     };
     let present = control & SE_DACL_PRESENT != 0;
-    if lpbDaclPresent != 0 {
-        let _ = crate::guest::write_user(
+    if lpbDaclPresent != 0
+        && !crate::guest::write_user(
             &mut ctx.memory,
             lpbDaclPresent,
             &(u32::from(present)).to_le_bytes(),
-        );
+        )
+    {
+        crate::guest::bad_pointer("GetSecurityDescriptorDacl", lpbDaclPresent);
+        set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
     }
-    if present {
-        if pDacl != 0 {
-            let _ = crate::guest::write_user(&mut ctx.memory, pDacl, &dacl.to_le_bytes());
-        }
-        if lpbDaclDefaulted != 0 {
-            let defaulted = u32::from(control & SE_DACL_DEFAULTED != 0);
-            let _ = crate::guest::write_user(
-                &mut ctx.memory,
-                lpbDaclDefaulted,
-                &defaulted.to_le_bytes(),
-            );
-        }
+    // Wine: dlls/ntdll/sec.c RtlGetDaclSecurityDescriptor sets *Dacl = NULL and
+    // *DaclDefaulted = FALSE when SE_DACL_PRESENT is not set.
+    let (out_dacl, out_defaulted) = if present {
+        (dacl, u32::from(control & SE_DACL_DEFAULTED != 0))
+    } else {
+        (0u32, 0u32)
+    };
+    if pDacl != 0 && !crate::guest::write_user(&mut ctx.memory, pDacl, &out_dacl.to_le_bytes()) {
+        crate::guest::bad_pointer("GetSecurityDescriptorDacl", pDacl);
+        set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
+    if lpbDaclDefaulted != 0
+        && !crate::guest::write_user(
+            &mut ctx.memory,
+            lpbDaclDefaulted,
+            &out_defaulted.to_le_bytes(),
+        )
+    {
+        crate::guest::bad_pointer("GetSecurityDescriptorDacl", lpbDaclDefaulted);
+        set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
     }
     true
 }
@@ -464,13 +478,18 @@ pub fn GetSecurityDescriptorOwner(
             return false;
         }
     };
-    if pOwner != 0 {
-        let _ = crate::guest::write_user(&mut ctx.memory, pOwner, &owner.to_le_bytes());
+    if pOwner != 0 && !crate::guest::write_user(&mut ctx.memory, pOwner, &owner.to_le_bytes()) {
+        crate::guest::bad_pointer("GetSecurityDescriptorOwner", pOwner);
+        set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
     }
     if lpbOwnerDefaulted != 0 {
         let defaulted = u32::from(control & SE_OWNER_DEFAULTED != 0);
-        let _ =
-            crate::guest::write_user(&mut ctx.memory, lpbOwnerDefaulted, &defaulted.to_le_bytes());
+        if !crate::guest::write_user(&mut ctx.memory, lpbOwnerDefaulted, &defaulted.to_le_bytes()) {
+            crate::guest::bad_pointer("GetSecurityDescriptorOwner", lpbOwnerDefaulted);
+            set_last_error(crate::guest::ERROR_NOACCESS);
+            return false;
+        }
     }
     true
 }
@@ -491,13 +510,18 @@ pub fn GetSecurityDescriptorGroup(
             return false;
         }
     };
-    if pGroup != 0 {
-        let _ = crate::guest::write_user(&mut ctx.memory, pGroup, &group.to_le_bytes());
+    if pGroup != 0 && !crate::guest::write_user(&mut ctx.memory, pGroup, &group.to_le_bytes()) {
+        crate::guest::bad_pointer("GetSecurityDescriptorGroup", pGroup);
+        set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
     }
     if lpbGroupDefaulted != 0 {
         let defaulted = u32::from(control & SE_GROUP_DEFAULTED != 0);
-        let _ =
-            crate::guest::write_user(&mut ctx.memory, lpbGroupDefaulted, &defaulted.to_le_bytes());
+        if !crate::guest::write_user(&mut ctx.memory, lpbGroupDefaulted, &defaulted.to_le_bytes()) {
+            crate::guest::bad_pointer("GetSecurityDescriptorGroup", lpbGroupDefaulted);
+            set_last_error(crate::guest::ERROR_NOACCESS);
+            return false;
+        }
     }
     true
 }
@@ -528,12 +552,15 @@ pub fn CreateWellKnownSid(
         cb_bytes.get(3).copied().unwrap_or(0),
     ]) as usize;
 
+    // Wine: dlls/kernelbase/security.c WellKnownSids & WellKnownRids
     let bytes = match WellKnownSidType {
         0 => encode_sid(0, &[0]),        // WinNullSid
         1 => encode_sid(1, &[0]),        // WinWorldSid
         2 => encode_sid(2, &[0]),        // WinLocalSid
         3 => encode_sid(3, &[0]),        // WinCreatorOwnerSid
         4 => encode_sid(3, &[1]),        // WinCreatorGroupSid
+        5 => encode_sid(3, &[2]),        // WinCreatorOwnerServerSid
+        6 => encode_sid(3, &[3]),        // WinCreatorGroupServerSid
         7 => encode_sid(5, &[]),         // WinNtAuthoritySid
         8 => encode_sid(5, &[1]),        // WinDialupSid
         9 => encode_sid(5, &[2]),        // WinNetworkSid
@@ -547,9 +574,12 @@ pub fn CreateWellKnownSid(
         17 => encode_sid(5, &[11]),      // WinAuthenticatedUserSid
         18 => encode_sid(5, &[12]),      // WinRestrictedCodeSid
         19 => encode_sid(5, &[13]),      // WinTerminalServerSid
+        20 => encode_sid(5, &[14]),      // WinRemoteLogonIdSid
+        21 => encode_sid(5, &[5, 0, 0]), // WinLogonIdsSid
         22 => encode_sid(5, &[18]),      // WinLocalSystemSid
         23 => encode_sid(5, &[19]),      // WinLocalServiceSid
         24 => encode_sid(5, &[20]),      // WinNetworkServiceSid
+        25 => encode_sid(5, &[32]),      // WinBuiltinDomainSid
         26 => encode_sid(5, &[32, 544]), // WinBuiltinAdministratorsSid
         27 => encode_sid(5, &[32, 545]), // WinBuiltinUsersSid
         28 => encode_sid(5, &[32, 546]), // WinBuiltinGuestsSid
@@ -559,7 +589,10 @@ pub fn CreateWellKnownSid(
         32 => encode_sid(5, &[32, 550]), // WinBuiltinPrintOperatorsSid
         33 => encode_sid(5, &[32, 551]), // WinBuiltinBackupOperatorsSid
         34 => encode_sid(5, &[32, 552]), // WinBuiltinReplicatorSid
-        38 | 39 | 41 | 42 | 43 => {
+        35 => encode_sid(5, &[32, 554]), // WinBuiltinPreWindows2000CompatibleAccessSid
+        36 => encode_sid(5, &[32, 555]), // WinBuiltinRemoteDesktopUsersSid
+        37 => encode_sid(5, &[32, 556]), // WinBuiltinNetworkConfigurationOperatorsSid
+        38..=50 => {
             if DomainSid == 0 {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 return false;
@@ -567,9 +600,17 @@ pub fn CreateWellKnownSid(
             let rid = match WellKnownSidType {
                 38 => 500, // WinAccountAdministratorSid
                 39 => 501, // WinAccountGuestSid
+                40 => 502, // WinAccountKrbtgtSid
                 41 => 512, // WinAccountDomainAdminsSid
                 42 => 513, // WinAccountDomainUsersSid
-                _ => 514,  // WinAccountDomainGuestsSid
+                43 => 514, // WinAccountDomainGuestsSid
+                44 => 515, // WinAccountComputersSid
+                45 => 516, // WinAccountControllersSid
+                46 => 517, // WinAccountCertAdminsSid
+                47 => 518, // WinAccountSchemaAdminsSid
+                48 => 519, // WinAccountEnterpriseAdminsSid
+                49 => 520, // WinAccountPolicyAdminsSid
+                _ => 553,  // WinAccountRasAndIasServersSid (50)
             };
             let Some(head) = crate::guest::bytes(&ctx.memory, DomainSid, 8) else {
                 set_last_error(ERROR_INVALID_SID);
@@ -607,11 +648,28 @@ pub fn CreateWellKnownSid(
             subs.push(rid);
             encode_sid_with_authority(authority, &subs)
         }
+        51 => encode_sid(5, &[64, 10]),  // WinNTLMAuthenticationSid
+        52 => encode_sid(5, &[64, 21]),  // WinDigestAuthenticationSid
+        53 => encode_sid(5, &[64, 14]),  // WinSChannelAuthenticationSid
+        54 => encode_sid(5, &[15]),      // WinThisOrganizationSid
+        55 => encode_sid(5, &[1000]),    // WinOtherOrganizationSid
+        56 => encode_sid(5, &[32, 557]), // WinBuiltinIncomingForestTrustBuildersSid
+        57 => encode_sid(5, &[32, 558]), // WinBuiltinPerfMonitoringUsersSid
+        58 => encode_sid(5, &[32, 559]), // WinBuiltinPerfLoggingUsersSid
+        59 => encode_sid(5, &[32, 560]), // WinBuiltinAuthorizationAccessSid
+        60 => encode_sid(5, &[32, 561]), // WinBuiltinTerminalServerLicenseServersSid
+        61 => encode_sid(5, &[32, 562]), // WinBuiltinDCOMUsersSid
         66 => encode_sid(16, &[0x1000]), // WinLowLabelSid
         67 => encode_sid(16, &[0x2000]), // WinMediumLabelSid
         68 => encode_sid(16, &[0x3000]), // WinHighLabelSid
         69 => encode_sid(16, &[0x4000]), // WinSystemLabelSid
+        71 => encode_sid(3, &[4]),       // WinCreatorOwnerRightsSid
+        84 => encode_sid(15, &[2, 1]),   // WinBuiltinAnyPackageSid
         _ => {
+            crate::faked::faked!(
+                "advapi32",
+                "CreateWellKnownSid: unsupported WELL_KNOWN_SID_TYPE answered ERROR_INVALID_PARAMETER"
+            );
             set_last_error(ERROR_INVALID_PARAMETER);
             return false;
         }
@@ -619,7 +677,11 @@ pub fn CreateWellKnownSid(
 
     let needed = bytes.len() as u32;
     if cap < bytes.len() {
-        let _ = crate::guest::write_user(&mut ctx.memory, cbSid, &needed.to_le_bytes());
+        if !crate::guest::write_user(&mut ctx.memory, cbSid, &needed.to_le_bytes()) {
+            crate::guest::bad_pointer("CreateWellKnownSid", cbSid);
+            set_last_error(crate::guest::ERROR_NOACCESS);
+            return false;
+        }
         set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return false;
     }

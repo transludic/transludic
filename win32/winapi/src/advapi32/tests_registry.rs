@@ -58,10 +58,27 @@ fn seeded_keys_hkcc_and_handle_rules() {
     assert_eq!(RegOpenKeyExA(&mut ctx, 0, s, 0, 0x20019, out), 6);
     assert_eq!(ctx.memory.read::<u32>(out), 0xdead_beef);
 
-    // RegOpenKeyExA(HKLM, "\\", ...) succeeds with HKLM.
+    // Wine: RegOpenKeyExA(HKLM, "\\", ...) fails with ERROR_BAD_PATHNAME (161), while
+    // RegOpenKeyExA(HKCR, "\\", ...) strips one leading backslash and returns a NEW handle != HKCR.
     put_a(&mut ctx, s, "\\");
-    assert_eq!(RegOpenKeyExA(&mut ctx, 0x8000_0002, s, 0, 0x20019, out), 0);
-    assert_eq!(ctx.memory.read::<u32>(out), 0x8000_0002);
+    assert_eq!(
+        RegOpenKeyExA(&mut ctx, 0x8000_0002, s, 0, 0x20019, out),
+        ERROR_BAD_PATHNAME
+    );
+    assert_eq!(RegOpenKeyExA(&mut ctx, 0x8000_0000, s, 0, 0x20019, out), 0);
+    let hkcr_dup = ctx.memory.read::<u32>(out);
+    assert_ne!(hkcr_dup, 0x8000_0000);
+    assert_ne!(hkcr_dup, 0);
+    assert_eq!(RegCloseKey(&mut ctx, hkcr_dup), 0);
+    put_a(&mut ctx, s, "\\CLSID");
+    assert_eq!(RegOpenKeyExA(&mut ctx, 0x8000_0000, s, 0, 0x20019, out), 0);
+    let hkcr_clsid = ctx.memory.read::<u32>(out);
+    assert_eq!(RegCloseKey(&mut ctx, hkcr_clsid), 0);
+    put_a(&mut ctx, s, "\\\\CLSID");
+    assert_eq!(
+        RegOpenKeyExA(&mut ctx, 0x8000_0000, s, 0, 0x20019, out),
+        ERROR_BAD_PATHNAME
+    );
 
     // RegCreateKeyA/W with NULL phkResult -> 87; leading backslash -> 161.
     put_a(&mut ctx, s, "Software\\NullOut");
@@ -181,14 +198,15 @@ fn aliased_query_volatile_delete_and_enum() {
     assert_eq!(ctx.memory.read::<u32>(len_ptr), 4);
     assert_eq!(ctx.memory.read::<[u8; 4]>(0x2600), *b"abc\0");
 
-    // RRF_RT_REG_EXPAND_SZ (0x4) without RRF_NOEXPAND -> ERROR_INVALID_PARAMETER + zero buffer.
+    // Wine: RRF_RT_REG_EXPAND_SZ (0x4) without RRF_NOEXPAND -> ERROR_INVALID_PARAMETER, and
+    // pvData is NOT zeroed even with RRF_ZEROONFAILURE because parameter validation fails first.
     crate::guest::write_bytes(&mut ctx.memory, 0x2600, b"XXXX");
     ctx.memory.write::<u32>(len_ptr, 4);
     assert_eq!(
         RegGetValueA(&mut ctx, h, 0, s2, 0x2000_0004, ty_ptr, 0x2600, len_ptr),
         ERROR_INVALID_PARAMETER
     );
-    assert_eq!(ctx.memory.read::<[u8; 4]>(0x2600), [0; 4]);
+    assert_eq!(ctx.memory.read::<[u8; 4]>(0x2600), *b"XXXX");
     assert_eq!(RegDeleteValueA(&mut ctx, h, s2), 0);
 
     // Blocker #8: repeated backslashes normalize consistently across create/open/enum/delete.

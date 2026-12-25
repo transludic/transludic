@@ -16,6 +16,7 @@ pub const DLL: &str = "shlwapi_stream";
 
 pub(crate) const S_OK: u32 = 0;
 pub(crate) const S_FALSE: u32 = 1;
+pub(crate) const E_FAIL: u32 = 0x8000_4005;
 pub(crate) const E_INVALIDARG: u32 = 0x8007_0057;
 pub(crate) const E_NOINTERFACE: u32 = 0x8000_4002;
 pub(crate) const E_NOTIMPL: u32 = 0x8000_4001;
@@ -23,7 +24,6 @@ pub(crate) const E_POINTER: u32 = 0x8000_4003;
 pub(crate) const E_OUTOFMEMORY: u32 = 0x8007_000e;
 pub(crate) const STG_E_ACCESSDENIED: u32 = 0x8003_0005;
 pub(crate) const STG_E_INVALIDPOINTER: u32 = 0x8003_0009;
-pub(crate) const STG_E_SEEKERROR: u32 = 0x8003_0019;
 
 pub(crate) const STGM_READ: u32 = 0x0000_0000;
 pub(crate) const STGM_WRITE: u32 = 0x0000_0001;
@@ -186,11 +186,13 @@ pub mod FileStream {
         );
         let read = read_u32(&ctx.memory, tmp).unwrap_or(0);
         kernel32::lock().process_heap.free(&mut ctx.memory, tmp);
+        if !ok {
+            // Wine: dlls/shcore/main.c filestream_Read returns S_FALSE on ReadFile error
+            // without writing *pcbRead.
+            return S_FALSE;
+        }
         if pcbRead != 0 {
             let _ = crate::guest::write_user(&mut ctx.memory, pcbRead, &read.to_le_bytes());
-        }
-        if !ok {
-            return hresult_from_win32(kernel32::last_error());
         }
         if read < cb { S_FALSE } else { S_OK }
     }
@@ -278,7 +280,8 @@ pub mod FileStream {
             .process_heap
             .free(&mut ctx.memory, high_ptr);
         if new_low == u32::MAX && kernel32::last_error() != 0 {
-            return STG_E_SEEKERROR;
+            // Wine: dlls/shcore/main.c filestream_Seek returns HRESULT_FROM_WIN32(GetLastError()).
+            return hresult_from_win32(kernel32::last_error());
         }
         if plibNewPosition != 0 {
             let pos = (u64::from(new_high) << 32) | u64::from(new_low);
@@ -294,9 +297,6 @@ pub mod FileStream {
         else {
             return E_INVALIDARG;
         };
-        if (mode & 0xf) == STGM_READ {
-            return STG_E_ACCESSDENIED;
-        }
         let high_ptr = kernel32::lock()
             .process_heap
             .try_alloc(&mut ctx.memory, 4)
@@ -316,14 +316,13 @@ pub mod FileStream {
         );
         let cur_hi = read_u32(&ctx.memory, high_ptr).unwrap_or(0) as i32;
         if cur_lo == u32::MAX && kernel32::last_error() != 0 {
-            let err = kernel32::last_error();
             kernel32::lock()
                 .process_heap
                 .free(&mut ctx.memory, high_ptr);
-            return hresult_from_win32(err);
+            return E_FAIL;
         }
 
-        // Seek to 64-bit libNewSize and set EOF.
+        // Seek to 64-bit libNewSize.
         let new_lo = libNewSize as i32;
         let new_hi = (libNewSize >> 32) as i32;
         let _ = crate::guest::write_user(&mut ctx.memory, high_ptr, &new_hi.to_le_bytes());
@@ -335,23 +334,34 @@ pub mod FileStream {
             crate::Ptr::new(high_ptr),
             Ok(kernel32::MoveMethod::FILE_BEGIN),
         );
-        let hr = if set_lo == u32::MAX && kernel32::last_error() != 0 {
-            hresult_from_win32(kernel32::last_error())
-        } else if kernel32::SetEndOfFile(ctx, handle) {
-            S_OK
-        } else {
-            hresult_from_win32(kernel32::last_error())
-        };
+        if set_lo == u32::MAX && kernel32::last_error() != 0 {
+            kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, high_ptr);
+            return E_FAIL;
+        }
 
-        // Restore saved 64-bit position.
-        let _ = crate::guest::write_user(&mut ctx.memory, high_ptr, &cur_hi.to_le_bytes());
-        let _ = kernel32::SetFilePointer(
-            ctx,
-            handle,
-            cur_lo as i32,
-            crate::Ptr::new(high_ptr),
-            Ok(kernel32::MoveMethod::FILE_BEGIN),
-        );
+        // Wine: dlls/shcore/main.c filestream_SetSize only calls SetEndOfFile and restores the
+        // original position when mode != STGM_READ; STGM_READ returns S_OK.
+        let mut hr = S_OK;
+        if mode != STGM_READ {
+            if !kernel32::SetEndOfFile(ctx, handle) {
+                hr = E_FAIL;
+            } else {
+                let _ = crate::guest::write_user(&mut ctx.memory, high_ptr, &cur_hi.to_le_bytes());
+                kernel32::set_last_error(0);
+                let restore_lo = kernel32::SetFilePointer(
+                    ctx,
+                    handle,
+                    cur_lo as i32,
+                    crate::Ptr::new(high_ptr),
+                    Ok(kernel32::MoveMethod::FILE_BEGIN),
+                );
+                if restore_lo == u32::MAX && kernel32::last_error() != 0 {
+                    hr = E_FAIL;
+                }
+            }
+        }
         kernel32::lock()
             .process_heap
             .free(&mut ctx.memory, high_ptr);
@@ -371,19 +381,17 @@ pub mod FileStream {
         if !with_streams(|m| m.contains_key(&this)) {
             return E_INVALIDARG;
         }
-        if cb == 0 {
-            if pcbRead != 0 {
-                let _ = crate::guest::write_user(&mut ctx.memory, pcbRead, &0u64.to_le_bytes());
-            }
-            if pcbWritten != 0 {
-                let _ = crate::guest::write_user(&mut ctx.memory, pcbWritten, &0u64.to_le_bytes());
-            }
+        if pcbRead != 0 {
+            let _ = crate::guest::write_user(&mut ctx.memory, pcbRead, &0u64.to_le_bytes());
+        }
+        if pcbWritten != 0 {
+            let _ = crate::guest::write_user(&mut ctx.memory, pcbWritten, &0u64.to_le_bytes());
+        }
+        // Wine: dlls/shcore/main.c filestream_CopyTo zeroes counts and returns S_OK for NULL dest.
+        if pstm == 0 || cb == 0 {
             return S_OK;
         }
-        if pstm == 0 {
-            return STG_E_INVALIDPOINTER;
-        }
-        const CHUNK: u32 = 4096;
+        const CHUNK: u32 = 1024;
         let scratch = kernel32::lock()
             .process_heap
             .try_alloc(&mut ctx.memory, CHUNK + 8)
@@ -401,12 +409,9 @@ pub mod FileStream {
             let want = remaining.min(u64::from(CHUNK)) as u32;
             let _ = crate::guest::write_user(&mut ctx.memory, cnt_read, &0u32.to_le_bytes());
             let rhr = Read(ctx, this, scratch, want, cnt_read);
-            if rhr & 0x8000_0000 != 0 {
-                hr = rhr;
-                break;
-            }
             let n_read = read_u32(&ctx.memory, cnt_read).unwrap_or(0);
-            if n_read == 0 {
+            if rhr & 0x8000_0000 != 0 || n_read == 0 {
+                hr = rhr;
                 break;
             }
             total_read = total_read.saturating_add(u64::from(n_read));
@@ -418,14 +423,12 @@ pub mod FileStream {
             };
             let n_written = read_u32(&ctx.memory, cnt_written).unwrap_or(0);
             total_written = total_written.saturating_add(u64::from(n_written));
-            if whr & 0x8000_0000 != 0 {
-                hr = whr;
+            hr = whr;
+            // Wine: dlls/shcore/main.c filestream_CopyTo stops on write error or short write.
+            if (whr & 0x8000_0000 != 0) || n_written != want {
                 break;
             }
-            remaining = remaining.saturating_sub(u64::from(n_read));
-            if n_read < want {
-                break;
-            }
+            remaining = remaining.saturating_sub(u64::from(want));
         }
         kernel32::lock().process_heap.free(&mut ctx.memory, scratch);
         if pcbRead != 0 {
@@ -485,9 +488,31 @@ pub mod FileStream {
         else {
             return E_INVALIDARG;
         };
-        // STATSTG is 72 bytes on i386.
-        let _ = crate::guest::write_user(&mut ctx.memory, pstatstg, &[0u8; 72]);
-        // pwcsName (offset 0) unless STATFLAG_NONAME (1).
+        let copy_into = |dst: &mut [u8], src: &[u8]| {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s;
+            }
+        };
+        let fi_ptr = kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, 52)
+            .unwrap_or(0);
+        let mut fi_bytes = [0u8; 52];
+        if fi_ptr != 0 {
+            let _ = crate::guest::write_user(&mut ctx.memory, fi_ptr, &fi_bytes);
+            if kernel32::GetFileInformationByHandle(ctx, handle, crate::Ptr::new(fi_ptr)) {
+                if let Some(src) = crate::guest::bytes(&ctx.memory, fi_ptr, 52) {
+                    copy_into(&mut fi_bytes, src);
+                }
+            }
+            kernel32::lock().process_heap.free(&mut ctx.memory, fi_ptr);
+        }
+
+        // STATSTG is 72 bytes on i386:
+        //   0: pwcsName, 4: type (0 in Wine), 8: cbSize, 16: mtime, 24: ctime, 32: atime,
+        //   40: grfMode, 44: grfLocksSupported, 48: clsid (IID_IStream in Wine),
+        //   64: grfStateBits, 68: reserved.
+        let mut stat = [0u8; 72];
         if grfStatFlag & 1 == 0 {
             let w: Vec<u8> = path
                 .encode_utf16()
@@ -497,42 +522,44 @@ pub mod FileStream {
             let p = crate::ole32::CoTaskMemAlloc(ctx, w.len() as u32);
             if p != 0 {
                 let _ = crate::guest::write_user(&mut ctx.memory, p, &w);
-                let _ = crate::guest::write_user(&mut ctx.memory, pstatstg, &p.to_le_bytes());
+                if let Some(dst) = stat.get_mut(0..4) {
+                    copy_into(dst, &p.to_le_bytes());
+                }
             }
         }
-        // type = STGTY_STREAM (2) at offset 4.
-        let _ = crate::guest::write_user(
-            &mut ctx.memory,
-            pstatstg.wrapping_add(4),
-            &2u32.to_le_bytes(),
-        );
-        // cbSize at offset 8 (64-bit).
-        let high_ptr = kernel32::lock()
-            .process_heap
-            .try_alloc(&mut ctx.memory, 4)
-            .unwrap_or(0);
-        let size = if high_ptr != 0 {
-            let _ = crate::guest::write_user(&mut ctx.memory, high_ptr, &0u32.to_le_bytes());
-            let lo = kernel32::GetFileSize(ctx, handle, crate::Ptr::new(high_ptr));
-            let hi = read_u32(&ctx.memory, high_ptr).unwrap_or(0);
-            kernel32::lock()
-                .process_heap
-                .free(&mut ctx.memory, high_ptr);
-            (u64::from(hi) << 32) | u64::from(lo)
-        } else {
-            u64::from(kernel32::GetFileSize(ctx, handle, crate::Ptr::new(0)))
-        };
-        let _ = crate::guest::write_user(
-            &mut ctx.memory,
-            pstatstg.wrapping_add(8),
-            &size.to_le_bytes(),
-        );
-        // grfMode at offset 40.
-        let _ = crate::guest::write_user(
-            &mut ctx.memory,
-            pstatstg.wrapping_add(40),
-            &mode.to_le_bytes(),
-        );
+        // BY_HANDLE_FILE_INFORMATION: ctime @ 4..12, atime @ 12..20, mtime @ 20..28,
+        // nFileSizeHigh @ 32..36, nFileSizeLow @ 36..40.
+        let size_hi = fi_bytes
+            .get(32..36)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map_or(0, u32::from_le_bytes);
+        let size_lo = fi_bytes
+            .get(36..40)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map_or(0, u32::from_le_bytes);
+        let size = (u64::from(size_hi) << 32) | u64::from(size_lo);
+        if let Some(dst) = stat.get_mut(8..16) {
+            copy_into(dst, &size.to_le_bytes());
+        }
+        if let (Some(dst), Some(src)) = (stat.get_mut(16..24), fi_bytes.get(20..28)) {
+            copy_into(dst, src);
+        }
+        if let (Some(dst), Some(src)) = (stat.get_mut(24..32), fi_bytes.get(4..12)) {
+            copy_into(dst, src);
+        }
+        if let (Some(dst), Some(src)) = (stat.get_mut(32..40), fi_bytes.get(12..20)) {
+            copy_into(dst, src);
+        }
+        if let Some(dst) = stat.get_mut(40..44) {
+            copy_into(dst, &mode.to_le_bytes());
+        }
+        if let Some(dst) = stat.get_mut(48..64) {
+            copy_into(dst, &IID_ISTREAM);
+        }
+        if !crate::guest::write_user(&mut ctx.memory, pstatstg, &stat) {
+            crate::guest::bad_pointer("FileStream::Stat", pstatstg);
+            return STG_E_INVALIDPOINTER;
+        }
         S_OK
     }
 
@@ -586,6 +613,16 @@ pub(crate) fn create_file_stream(
         _ => return E_INVALIDARG,
     };
 
+    // Check layout opt-in before opening/truncating any file on disk (Wine: layout check
+    // precedes CreateFileW so an unopted layout never destroys an existing save with STGM_CREATE).
+    let mut vt = VTABLE.load(Ordering::Relaxed);
+    if !com::can_make(DLL, vt, FileStream::EXPORTS) {
+        if let Err(hr) = com::try_new_object(ctx, DLL, &mut vt, FileStream::EXPORTS) {
+            return hr;
+        }
+        return com::REGDB_E_CLASSNOTREG;
+    }
+
     let h = kernel32::CreateFileW(
         ctx,
         crate::Ptr::new(path_w_ptr),
@@ -600,7 +637,6 @@ pub(crate) fn create_file_stream(
         return hresult_from_win32(kernel32::last_error());
     }
 
-    let mut vt = VTABLE.load(Ordering::Relaxed);
     let obj = match com::try_new_object(ctx, DLL, &mut vt, FileStream::EXPORTS) {
         Ok(o) => {
             VTABLE.store(vt, Ordering::Relaxed);

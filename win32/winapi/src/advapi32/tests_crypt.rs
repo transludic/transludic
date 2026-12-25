@@ -248,4 +248,166 @@ fn run_container_create_open_delete() {
         CRYPT_DELETEKEYSET
     ));
     assert_eq!(ctx.memory.read::<u32>(prov_ptr), 0);
+
+    // L18: missing default container (szContainer == NULL) fails with NTE_BAD_KEYSET.
+    assert!(!CryptAcquireContextA(
+        &mut ctx,
+        prov_ptr,
+        0,
+        p_ptr,
+        PROV_RSA_FULL,
+        0
+    ));
+    assert_eq!(last_error(), NTE_BAD_KEYSET);
+    assert!(!CryptAcquireContextA(
+        &mut ctx,
+        prov_ptr,
+        0,
+        p_ptr,
+        PROV_RSA_FULL,
+        CRYPT_DELETEKEYSET
+    ));
+    assert_eq!(last_error(), NTE_BAD_KEYSET);
+
+    // L25: Wine rsaenh flag checks (CRYPT_VERIFYCONTEXT + named container -> NTE_BAD_FLAGS;
+    // CRYPT_NEWKEYSET | CRYPT_DELETEKEYSET -> NTE_BAD_FLAGS).
+    assert!(!CryptAcquireContextA(
+        &mut ctx,
+        prov_ptr,
+        c_ptr,
+        p_ptr,
+        PROV_RSA_FULL,
+        CRYPT_VERIFYCONTEXT
+    ));
+    assert_eq!(last_error(), NTE_BAD_FLAGS);
+    assert!(!CryptAcquireContextA(
+        &mut ctx,
+        prov_ptr,
+        c_ptr,
+        p_ptr,
+        PROV_RSA_FULL,
+        CRYPT_NEWKEYSET | CRYPT_DELETEKEYSET
+    ));
+    assert_eq!(last_error(), NTE_BAD_FLAGS);
+
+    // L25: bad out pointer does not leak a provider or hash handle.
+    let provs_before = with_state(|s| s.providers.len());
+    assert!(!CryptAcquireContextA(
+        &mut ctx,
+        0xffff_f000,
+        0,
+        p_ptr,
+        PROV_RSA_FULL,
+        CRYPT_VERIFYCONTEXT
+    ));
+    assert_eq!(with_state(|s| s.providers.len()), provs_before);
+
+    // Acquire verify context to test L11/L23/L25 on hash & random.
+    assert!(CryptAcquireContextA(
+        &mut ctx,
+        prov_ptr,
+        0,
+        p_ptr,
+        PROV_RSA_FULL,
+        CRYPT_VERIFYCONTEXT
+    ));
+    let hprov = ctx.memory.read::<u32>(prov_ptr);
+
+    // L25: CryptContextAddRef ignores pdwReserved and dwFlags (Wine advapi32/crypt.c).
+    assert!(CryptContextAddRef(&mut ctx, hprov, 0x1234, 0x5678));
+    assert!(CryptReleaseContext(&mut ctx, hprov, 0));
+
+    // L25: CryptGenRandom with NULL/unmapped buffer returns FALSE + NTE_FAIL.
+    assert!(!CryptGenRandom(&mut ctx, hprov, 16, 0));
+    assert_eq!(last_error(), NTE_FAIL);
+    assert!(!CryptGenRandom(&mut ctx, hprov, 16, 0xffff_f000));
+    assert_eq!(last_error(), NTE_FAIL);
+
+    // L25: bad phHash does not leak a hash handle.
+    let hashes_before = with_state(|s| s.hashes.len());
+    assert!(!CryptCreateHash(
+        &mut ctx,
+        hprov,
+        CALG_MD5,
+        0,
+        0,
+        0xffff_f000
+    ));
+    assert_eq!(with_state(|s| s.hashes.len()), hashes_before);
+
+    // L23: unsupported hash alg & params log faked!.
+    let hash_ptr = 0x2010;
+    assert!(!CryptCreateHash(&mut ctx, hprov, 0x8001, 0, 0, hash_ptr)); // CALG_MD2
+    assert_eq!(last_error(), NTE_BAD_ALGID);
+    assert!(
+        crate::faked::snapshot()
+            .iter()
+            .any(|(_, a, w, n)| *a == "advapi32" && w.contains("CryptCreateHash") && *n > 0)
+    );
+
+    // L11 + L25: streaming multi-chunk MD5/SHA1/SHA256 across 55/56/64/65-byte boundaries +
+    // CRYPT_USERDATA (1) flag accepted.
+    // RFC 1321 MD5("a" * 1000) / FIPS 180-4 SHA-256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").
+    let msg56 = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    let sha256_msg56: [u8; 32] = [
+        0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60,
+        0x39, 0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67, 0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb,
+        0x06, 0xc1,
+    ];
+    let sha1_msg56: [u8; 20] = [
+        0x84, 0x98, 0x3e, 0x44, 0x1c, 0x3b, 0xd2, 0x6e, 0xba, 0xae, 0x4a, 0xa1, 0xf9, 0x51, 0x29,
+        0xe5, 0xe5, 0x46, 0x70, 0xf1,
+    ];
+    let md5_msg56: [u8; 16] = [
+        0x82, 0x15, 0xef, 0x07, 0x96, 0xa2, 0x0b, 0xca, 0xaa, 0xe1, 0x16, 0xd3, 0x87, 0x6c, 0x66,
+        0x4a,
+    ];
+    let data_ptr = 0x2300;
+    let out_ptr = 0x2400;
+    let len_ptr = 0x2500;
+    for (alg, expected) in [
+        (CALG_MD5, md5_msg56.as_slice()),
+        (CALG_SHA1, sha1_msg56.as_slice()),
+        (CALG_SHA_256, sha256_msg56.as_slice()),
+    ] {
+        assert!(CryptCreateHash(&mut ctx, hprov, alg, 0, 0, hash_ptr));
+        let hh = ctx.memory.read::<u32>(hash_ptr);
+        for chunk in msg56.chunks(7) {
+            crate::guest::write_bytes(&mut ctx.memory, data_ptr, chunk);
+            assert!(CryptHashData(&mut ctx, hh, data_ptr, chunk.len() as u32, 1));
+        }
+        ctx.memory.write::<u32>(len_ptr, expected.len() as u32);
+        assert!(CryptGetHashParam(
+            &mut ctx, hh, HP_HASHVAL, out_ptr, len_ptr, 0
+        ));
+        let got = crate::guest::user_bytes(&ctx.memory, out_ptr, expected.len()).unwrap();
+        assert_eq!(got, expected);
+        assert!(CryptDestroyHash(&mut ctx, hh));
+    }
+
+    // Verify 1000-byte incremental streaming matches single-shot digest across all 3 algorithms.
+    let big: Vec<u8> = (0..1000u32)
+        .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+        .collect();
+    for (alg, expected) in [
+        (CALG_MD5, md5_digest(&big).to_vec()),
+        (CALG_SHA1, sha1_digest(&big).to_vec()),
+        (CALG_SHA_256, sha256_digest(&big).to_vec()),
+    ] {
+        assert!(CryptCreateHash(&mut ctx, hprov, alg, 0, 0, hash_ptr));
+        let hh = ctx.memory.read::<u32>(hash_ptr);
+        for chunk in big.chunks(73) {
+            crate::guest::write_bytes(&mut ctx.memory, data_ptr, chunk);
+            assert!(CryptHashData(&mut ctx, hh, data_ptr, chunk.len() as u32, 0));
+        }
+        ctx.memory.write::<u32>(len_ptr, expected.len() as u32);
+        assert!(CryptGetHashParam(
+            &mut ctx, hh, HP_HASHVAL, out_ptr, len_ptr, 0
+        ));
+        let got = crate::guest::user_bytes(&ctx.memory, out_ptr, expected.len()).unwrap();
+        assert_eq!(got, expected.as_slice());
+        assert!(CryptDestroyHash(&mut ctx, hh));
+    }
+
+    assert!(CryptReleaseContext(&mut ctx, hprov, 0));
 }

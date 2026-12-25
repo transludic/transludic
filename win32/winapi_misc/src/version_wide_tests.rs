@@ -59,6 +59,16 @@ fn wide_version_apis_and_builtin_translation_and_strings() {
         "kernel32.dll"
     );
 
+    // VerQueryValueW("\\StringFileInfo\\040904b0\\CompanyName") -> "Microsoft Corporation" (L16;
+    // Wine include/ntverp.h.in VER_COMPANYNAME_STR).
+    put_w(&mut ctx, sub, "\\StringFileInfo\\040904b0\\CompanyName");
+    assert!(VerQueryValueW(&mut ctx, data, sub, ptr, len));
+    let comp_ptr = ctx.memory.read::<u32>(ptr);
+    assert_eq!(
+        ctx.memory.read_wstr(comp_ptr).to_string_lossy(),
+        "Microsoft Corporation"
+    );
+
     // VerQueryValueA on the same block also returns ANSI "kernel32.dll".
     crate::guest::write_bytes(
         &mut ctx.memory,
@@ -71,4 +81,16 @@ fn wide_version_apis_and_builtin_translation_and_strings() {
         ctx.memory.read_str(ctx.memory.read::<u32>(ptr)),
         "kernel32.dll"
     );
+
+    // L20: an existing on-disk file that is not a loaded module or builtin DLL reports
+    // ERROR_RESOURCE_DATA_NOT_FOUND and logs the gap through faked!.
+    let dir = std::env::temp_dir().join(format!("version-disk-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let disk_file = dir.join("unloaded_patch.dll");
+    std::fs::write(&disk_file, b"MZ\0\0").unwrap();
+    let disk_path = disk_file.to_string_lossy().into_owned();
+    put_w(&mut ctx, path, &disk_path);
+    assert_eq!(GetFileVersionInfoSizeW(&mut ctx, path, hdl), 0);
+    assert_eq!(crate::kernel32::last_error(), ERROR_RESOURCE_DATA_NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
 }

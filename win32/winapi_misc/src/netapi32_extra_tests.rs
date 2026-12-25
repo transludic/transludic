@@ -73,7 +73,26 @@ fn run_netapi_tests() {
         ERROR_INVALID_PARAMETER
     );
 
-    // DsRoleGetPrimaryDomainInformation / DsRoleFreeMemory.
+    // L2: NetApiBufferFree validates via HeapFree so double-free and stray pointers do not
+    // corrupt the process heap or cause two later allocations to alias.
+    assert_eq!(NetApiBufferAllocate(&mut ctx, 48, out_ptr), NERR_SUCCESS);
+    let dbl = ctx.memory.read::<u32>(out_ptr);
+    assert_eq!(NetApiBufferFree(&mut ctx, dbl), NERR_SUCCESS);
+    assert_eq!(NetApiBufferFree(&mut ctx, dbl), NERR_SUCCESS);
+    assert_eq!(NetApiBufferFree(&mut ctx, 0x1234), NERR_SUCCESS);
+    assert_eq!(NetApiBufferAllocate(&mut ctx, 48, out_ptr), NERR_SUCCESS);
+    let a = ctx.memory.read::<u32>(out_ptr);
+    assert_eq!(NetApiBufferAllocate(&mut ctx, 48, out_ptr), NERR_SUCCESS);
+    let b = ctx.memory.read::<u32>(out_ptr);
+    assert_ne!(
+        a, b,
+        "double NetApiBufferFree must not alias later allocations"
+    );
+    assert_eq!(NetApiBufferFree(&mut ctx, a), NERR_SUCCESS);
+    assert_eq!(NetApiBufferFree(&mut ctx, b), NERR_SUCCESS);
+
+    // L19: DsRoleGetPrimaryDomainInformation succeeds for level 1 and returns
+    // ERROR_CALL_NOT_IMPLEMENTED with *Buffer == NULL for levels 2 and 3 (Wine dsrole.c).
     assert_eq!(
         DsRoleGetPrimaryDomainInformation(&mut ctx, 0, 1, 0),
         ERROR_INVALID_PARAMETER
@@ -82,15 +101,31 @@ fn run_netapi_tests() {
         DsRoleGetPrimaryDomainInformation(&mut ctx, 0, 4, out_ptr),
         ERROR_INVALID_PARAMETER
     );
-    for level in 1..=3 {
+    assert_eq!(
+        DsRoleGetPrimaryDomainInformation(&mut ctx, 0, 1, out_ptr),
+        NERR_SUCCESS
+    );
+    let dp = ctx.memory.read::<u32>(out_ptr);
+    assert_ne!(dp, 0);
+    DsRoleFreeMemory(&mut ctx, dp);
+    for level in [2u32, 3] {
+        ctx.memory.write::<u32>(out_ptr, 0xdead_beef);
         assert_eq!(
             DsRoleGetPrimaryDomainInformation(&mut ctx, 0, level, out_ptr),
-            NERR_SUCCESS
+            ERROR_CALL_NOT_IMPLEMENTED
         );
-        let dp = ctx.memory.read::<u32>(out_ptr);
-        assert_ne!(dp, 0);
-        DsRoleFreeMemory(&mut ctx, dp);
+        assert_eq!(ctx.memory.read::<u32>(out_ptr), 0);
     }
+
+    // L28: bad output pointers return ERROR_INVALID_PARAMETER instead of ignoring write failure.
+    assert_eq!(
+        NetApiBufferSize(&mut ctx, p0, 0xffff_fff0),
+        ERROR_INVALID_PARAMETER
+    );
+    assert_eq!(
+        NetGetJoinInformation(&mut ctx, 0, out_ptr, 0xffff_fff0),
+        ERROR_INVALID_PARAMETER
+    );
 
     // NetWkstaUserGetInfo (0, 1, 1101, invalid level).
     for level in [0u32, 1, 1101] {

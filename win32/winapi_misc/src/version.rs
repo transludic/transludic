@@ -153,13 +153,18 @@ fn builtin_version_resource(name: &str) -> Option<Vec<u8>> {
         v[1] & 0xffff
     );
     let desc = format!("{stem}.dll");
+    // Wine: include/ntverp.h.in VER_COMPANYNAME_STR ("GameGuard depends on this").
+    crate::faked::faked!(
+        "version",
+        "GetFileVersionInfo(builtin DLL): StringFileInfo uses invented ProductName (\"Theseus\") and omits LegalCopyright"
+    );
     let str_table = build_version_node(
         "040904b0",
         &[],
         0,
         true,
         &[
-            build_string_node("CompanyName", "Theseus"),
+            build_string_node("CompanyName", "Microsoft Corporation"),
             build_string_node("FileDescription", &desc),
             build_string_node("FileVersion", &ver_str),
             build_string_node("InternalName", stem),
@@ -196,9 +201,21 @@ fn read_wide_str(ctx: &Context, addr: u32) -> Option<String> {
     }
 }
 
-/// The version resource for `name`: a module of the program's, else a builtin DLL's.
+/// The version resource for `name`: a loaded module of the program's, else a builtin DLL's.
+/// Arbitrary PE files on disk that are neither loaded modules nor builtin DLLs are not read;
+/// when such a file exists on disk, we report the gap via `faked!`.
 fn version_resource_by_name(ctx: &Context, name: &str) -> Option<Vec<u8>> {
-    module_version_resource(ctx, name).or_else(|| builtin_version_resource(name))
+    if let Some(r) = module_version_resource(ctx, name).or_else(|| builtin_version_resource(name)) {
+        return Some(r);
+    }
+    let p = crate::kernel32::resolve_path(name);
+    if host::fs::exists(&p) && !host::fs::is_dir(&p) {
+        crate::faked::faked!(
+            "version",
+            "GetFileVersionInfo: on-disk file is not a loaded module or builtin DLL; RT_VERSION not read from disk"
+        );
+    }
+    None
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -285,10 +302,13 @@ pub fn GetFileVersionInfoSizeW(ctx: &mut Context, lptstrFilename: u32, lpdwHandl
 #[win32_derive::dllexport]
 pub fn GetFileVersionInfoSizeExA(
     ctx: &mut Context,
-    _dwFlags: u32,
+    dwFlags: u32,
     lpcstrFilename: u32,
     lpdwHandle: u32,
 ) -> u32 {
+    if dwFlags != 0 {
+        crate::faked::faked!("version", "GetFileVersionInfoSizeExA: dwFlags is ignored");
+    }
     GetFileVersionInfoSizeA(ctx, lpcstrFilename, lpdwHandle)
 }
 
@@ -296,10 +316,13 @@ pub fn GetFileVersionInfoSizeExA(
 #[win32_derive::dllexport]
 pub fn GetFileVersionInfoSizeExW(
     ctx: &mut Context,
-    _dwFlags: u32,
+    dwFlags: u32,
     lpcwstrFilename: u32,
     lpdwHandle: u32,
 ) -> u32 {
+    if dwFlags != 0 {
+        crate::faked::faked!("version", "GetFileVersionInfoSizeExW: dwFlags is ignored");
+    }
     GetFileVersionInfoSizeW(ctx, lpcwstrFilename, lpdwHandle)
 }
 
@@ -334,12 +357,15 @@ pub fn GetFileVersionInfoW(
 #[win32_derive::dllexport]
 pub fn GetFileVersionInfoExA(
     ctx: &mut Context,
-    _dwFlags: u32,
+    dwFlags: u32,
     lpcstrFilename: u32,
     dwHandle: u32,
     dwLen: u32,
     lpData: u32,
 ) -> bool {
+    if dwFlags != 0 {
+        crate::faked::faked!("version", "GetFileVersionInfoExA: dwFlags is ignored");
+    }
     GetFileVersionInfoA(ctx, lpcstrFilename, dwHandle, dwLen, lpData)
 }
 
@@ -347,12 +373,15 @@ pub fn GetFileVersionInfoExA(
 #[win32_derive::dllexport]
 pub fn GetFileVersionInfoExW(
     ctx: &mut Context,
-    _dwFlags: u32,
+    dwFlags: u32,
     lpcwstrFilename: u32,
     dwHandle: u32,
     dwLen: u32,
     lpData: u32,
 ) -> bool {
+    if dwFlags != 0 {
+        crate::faked::faked!("version", "GetFileVersionInfoExW: dwFlags is ignored");
+    }
     GetFileVersionInfoW(ctx, lpcwstrFilename, dwHandle, dwLen, lpData)
 }
 

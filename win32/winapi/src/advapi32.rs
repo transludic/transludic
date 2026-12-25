@@ -7,11 +7,14 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_BAD_PATHNAME: u32 = 161;
 const ERROR_MORE_DATA: u32 = 234;
 const ERROR_KEY_DELETED: u32 = 1018;
 const ERROR_CHILD_MUST_BE_VOLATILE: u32 = 1021;
+const ERROR_DATATYPE_MISMATCH: u32 = 1629;
 const ERROR_UNSUPPORTED_TYPE: u32 = 1630;
+const KEY_WOW64_MASK: u32 = 0x0300;
 const REG_OPTION_VOLATILE: u32 = 1;
 /// Synthetic non-zero FILETIME returned by RegQueryInfoKey / RegEnumKeyEx.
 const SYNTHETIC_LAST_WRITE: u64 = 0x01d0_0000_0000_0000;
@@ -81,22 +84,25 @@ mod registry {
             };
             // An unreadable file is a configuration error, reported loudly but not a crash: the
             // first registry read can be the CRT's first GetVersion (osversion.rs), before the
-            // program's own code (issue 0611). The run goes on with every key missing.
-            let data = match data {
-                Ok(d) => d,
+            // program's own code (issue 0611). Skip only the file load so standard Windows base
+            // keys remain seeded.
+            match data {
+                Ok(d) => {
+                    let text = String::from_utf8_lossy(&d).into_owned();
+                    r.parse(&text);
+                    log::info!("registry: {} keys from {path}", r.keys.len());
+                }
                 Err(e) => {
-                    log::error!("THESEUS_REGISTRY {path}: {e}: every key reads as missing");
+                    log::error!(
+                        "THESEUS_REGISTRY {path}: {e}: skipping file (base keys still seeded)"
+                    );
                     crate::faked::faked!(
                         kind: "refused",
                         "advapi32",
-                        "THESEUS_REGISTRY can't be read: an empty registry"
+                        "THESEUS_REGISTRY can't be read: continuing with only default base keys"
                     );
-                    return r;
                 }
-            };
-            let text = String::from_utf8_lossy(&data).into_owned();
-            r.parse(&text);
-            log::info!("registry: {} keys from {path}", r.keys.len());
+            }
         }
         // Standard empty Windows base keys present on every installation.
         for base in [
@@ -330,9 +336,20 @@ mod registry {
             let prefix = format!("{path}\\");
             let existed = r.keys.keys().any(|k| *k == path || k.starts_with(&prefix));
             if !existed {
-                // Creating a non-volatile subkey under a volatile parent is forbidden on Windows.
-                let parent_volatile = r.keys.get(&base).is_some_and(|k| k.volatile);
-                if parent_volatile && !volatile {
+                // Creating a non-volatile subkey under a volatile ancestor is forbidden on Windows
+                // (check the deepest existing key on the path, not only the opened handle).
+                let mut deepest_volatile = r.keys.get(&base).is_some_and(|k| k.volatile);
+                let mut cur = base.clone();
+                for part in norm.split('\\').filter(|p| !p.is_empty()) {
+                    cur.push('\\');
+                    cur.push_str(&super::fold(part));
+                    if let Some(entry) = r.keys.get(&cur) {
+                        deepest_volatile = entry.volatile;
+                    } else {
+                        break;
+                    }
+                }
+                if deepest_volatile && !volatile {
                     return Err(ERROR_CHILD_MUST_BE_VOLATILE);
                 }
                 let raw = if norm.is_empty() {
@@ -620,7 +637,7 @@ pub fn RegCreateKeyExW(
     _Reserved: u32,
     lpClass: u32,               /* WSTR */
     dwOptions: u32,             /* REG_OPEN_CREATE_OPTIONS */
-    _samDesired: u32,           /* REG_SAM_FLAGS */
+    samDesired: u32,            /* REG_SAM_FLAGS */
     _lpSecurityAttributes: u32, /* SECURITY_ATTRIBUTES */
     phkResult: HKEY,
     lpdwDisposition: u32, /* REG_CREATE_KEY_DISPOSITION */
@@ -632,6 +649,7 @@ pub fn RegCreateKeyExW(
         (lpSubKey, wide_arg),
         (lpClass, wide_arg),
         dwOptions,
+        samDesired,
         _Reserved,
         phkResult,
         lpdwDisposition,
@@ -710,11 +728,53 @@ fn wide_to_ansi(bytes: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Write `value` through `ptr` unless it is null (an optional out parameter).
-fn put(ctx: &mut Context, ptr: crate::Ptr<u32>, value: u32) {
-    if ptr.addr != 0 {
-        ptr.write(&mut ctx.memory, value);
+/// Read a guest `u32` via checked `user_bytes`, reporting `ERROR_NOACCESS` on bad pointers.
+fn read_u32_user(ctx: &Context, call: &str, addr: u32) -> Result<u32, u32> {
+    let Some(b) = crate::guest::user_bytes(&ctx.memory, addr, 4) else {
+        crate::guest::bad_pointer(call, addr);
+        return Err(crate::guest::ERROR_NOACCESS);
+    };
+    Ok(u32::from_le_bytes([
+        b.first().copied().unwrap_or(0),
+        b.get(1).copied().unwrap_or(0),
+        b.get(2).copied().unwrap_or(0),
+        b.get(3).copied().unwrap_or(0),
+    ]))
+}
+
+/// Write a guest `u32` via checked `write_user`, reporting `ERROR_NOACCESS` on bad pointers.
+fn write_u32_user(ctx: &mut Context, call: &str, addr: u32, value: u32) -> Result<(), u32> {
+    if crate::guest::write_user(&mut ctx.memory, addr, &value.to_le_bytes()) {
+        return Ok(());
     }
+    crate::guest::bad_pointer(call, addr);
+    Err(crate::guest::ERROR_NOACCESS)
+}
+
+/// Write a guest `u64` via checked `write_user`, reporting `ERROR_NOACCESS` on bad pointers.
+fn write_u64_user(ctx: &mut Context, call: &str, addr: u32, value: u64) -> Result<(), u32> {
+    if crate::guest::write_user(&mut ctx.memory, addr, &value.to_le_bytes()) {
+        return Ok(());
+    }
+    crate::guest::bad_pointer(call, addr);
+    Err(crate::guest::ERROR_NOACCESS)
+}
+
+/// Write guest bytes via checked `write_user`, reporting `ERROR_NOACCESS` on bad pointers.
+fn write_bytes_user(ctx: &mut Context, call: &str, addr: u32, bytes: &[u8]) -> Result<(), u32> {
+    if crate::guest::write_user(&mut ctx.memory, addr, bytes) {
+        return Ok(());
+    }
+    crate::guest::bad_pointer(call, addr);
+    Err(crate::guest::ERROR_NOACCESS)
+}
+
+/// Write `value` through `ptr` unless it is null (an optional out parameter).
+fn put(ctx: &mut Context, call: &str, ptr: crate::Ptr<u32>, value: u32) -> Result<(), u32> {
+    if ptr.addr != 0 {
+        write_u32_user(ctx, call, ptr.addr, value)?;
+    }
+    Ok(())
 }
 
 /// Encode a Rust string to ANSI (Windows-1252) bytes without trailing NUL.
@@ -729,54 +789,35 @@ fn str_to_wide_units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// Write a NUL-terminated ANSI or UTF-16 string into `buf` with capacity `*cch` units.
-/// Updates `*cch` to the length in units (excluding NUL) on success, or returns ERROR_MORE_DATA.
-fn write_reg_name(
+/// Write a NUL-terminated ANSI or UTF-16 string into `buf` (already capacity-checked).
+fn write_nul_name_user(
     ctx: &mut Context,
+    call: &str,
     buf: u32,
-    cch_ptr: u32,
     s: &str,
     wide: bool,
-    write_len_on_overflow: bool,
-) -> u32 {
-    if cch_ptr == 0 {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let cap = ctx.memory.read::<u32>(cch_ptr) as usize;
+) -> Result<u32, u32> {
     if wide {
         let units = str_to_wide_units(s);
-        let len = units.len();
+        let len = units.len() as u32;
         if buf != 0 {
-            if cap <= len {
-                if write_len_on_overflow {
-                    ctx.memory.write::<u32>(cch_ptr, len as u32);
-                }
-                return ERROR_MORE_DATA;
-            }
             let bytes: Vec<u8> = units
                 .iter()
                 .chain(std::iter::once(&0u16))
                 .flat_map(|u| u.to_le_bytes())
                 .collect();
-            let _ = crate::guest::write_user(&mut ctx.memory, buf, &bytes);
+            write_bytes_user(ctx, call, buf, &bytes)?;
         }
-        ctx.memory.write::<u32>(cch_ptr, len as u32);
+        Ok(len)
     } else {
         let mut bytes = str_to_ansi(s);
-        let len = bytes.len();
+        let len = bytes.len() as u32;
         if buf != 0 {
-            if cap <= len {
-                if write_len_on_overflow {
-                    ctx.memory.write::<u32>(cch_ptr, len as u32);
-                }
-                return ERROR_MORE_DATA;
-            }
             bytes.push(0);
-            let _ = crate::guest::write_user(&mut ctx.memory, buf, &bytes);
+            write_bytes_user(ctx, call, buf, &bytes)?;
         }
-        ctx.memory.write::<u32>(cch_ptr, len as u32);
+        Ok(len)
     }
-    0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -796,6 +837,11 @@ fn query_info_key(
     lpftLastWriteTime: u32,
     wide: bool,
 ) -> u32 {
+    let call = if wide {
+        "RegQueryInfoKeyW"
+    } else {
+        "RegQueryInfoKeyA"
+    };
     if lpReserved != 0 || (lpClass != 0 && lpcchClass == 0) {
         return ERROR_INVALID_PARAMETER;
     }
@@ -813,33 +859,91 @@ fn query_info_key(
     let max_subkey_len = subs.iter().map(|(n, _)| name_len(n)).max().unwrap_or(0);
     let max_class_len = subs.iter().map(|(_, c)| name_len(c)).max().unwrap_or(0);
     let max_val_name_len = vals.iter().map(|v| name_len(&v.name)).max().unwrap_or(0);
-    let max_val_len = vals
-        .iter()
-        .map(|v| {
-            if !wide && is_text(v.ty) {
-                wide_to_ansi(&v.data).len() as u32
-            } else {
-                v.data.len() as u32
-            }
-        })
-        .max()
-        .unwrap_or(0);
+    // Wine: dlls/kernelbase/registry.c RegQueryInfoKeyA/W always return the stored UTF-16 byte
+    // length (info->MaxValueDataLen) for lpcbMaxValueLen.
+    let max_val_len = vals.iter().map(|v| v.data.len() as u32).max().unwrap_or(0);
 
-    put(ctx, lpcSubKeys, subs.len() as u32);
-    put(ctx, lpcbMaxSubKeyLen, max_subkey_len);
-    put(ctx, lpcbMaxClassLen, max_class_len);
-    put(ctx, lpcValues, vals.len() as u32);
-    put(ctx, lpcbMaxValueNameLen, max_val_name_len);
-    put(ctx, lpcbMaxValueLen, max_val_len);
-    put(ctx, lpcbSecurityDescriptor, 64);
-    if lpftLastWriteTime != 0 {
-        ctx.memory
-            .write::<u64>(lpftLastWriteTime, SYNTHETIC_LAST_WRITE);
+    for (ptr, val) in [
+        (lpcSubKeys, subs.len() as u32),
+        (lpcbMaxSubKeyLen, max_subkey_len),
+        (lpcbMaxClassLen, max_class_len),
+        (lpcValues, vals.len() as u32),
+        (lpcbMaxValueNameLen, max_val_name_len),
+        (lpcbMaxValueLen, max_val_len),
+    ] {
+        if let Err(e) = put(ctx, call, ptr, val) {
+            return e;
+        }
     }
+    if lpcbSecurityDescriptor.addr != 0 {
+        crate::faked::faked!(
+            "advapi32",
+            "RegQueryInfoKey: lpcbSecurityDescriptor reports a synthetic size of 64"
+        );
+        if let Err(e) = put(ctx, call, lpcbSecurityDescriptor, 64) {
+            return e;
+        }
+    }
+    if lpftLastWriteTime != 0 {
+        crate::faked::faked!(
+            "advapi32",
+            "RegQueryInfoKey: lpftLastWriteTime returns a fixed synthetic FILETIME"
+        );
+        if let Err(e) = write_u64_user(ctx, call, lpftLastWriteTime, SYNTHETIC_LAST_WRITE) {
+            return e;
+        }
+    }
+    // Wine: dlls/kernelbase/registry.c RegQueryInfoKeyW/A only write into lpClass when both
+    // lpClass != NULL and *lpcchClass != 0; when *lpcchClass == 0 they return ERROR_SUCCESS
+    // and write only the class length.
     if lpcchClass != 0 {
-        let rc = write_reg_name(ctx, lpClass, lpcchClass, &class, wide, true);
-        if rc != 0 {
-            return rc;
+        let cap = match read_u32_user(ctx, call, lpcchClass) {
+            Ok(v) => v as usize,
+            Err(e) => return e,
+        };
+        if lpClass != 0 && cap > 0 {
+            if wide {
+                let units = str_to_wide_units(&class);
+                let len = units.len() as u32;
+                if units.len().saturating_add(1) > cap {
+                    if let Err(e) = write_u32_user(ctx, call, lpcchClass, len) {
+                        return e;
+                    }
+                    return ERROR_INSUFFICIENT_BUFFER;
+                }
+                if let Err(e) = write_nul_name_user(ctx, call, lpClass, &class, true) {
+                    return e;
+                }
+                if let Err(e) = write_u32_user(ctx, call, lpcchClass, len) {
+                    return e;
+                }
+            } else {
+                let bytes = str_to_ansi(&class);
+                if bytes.len() >= cap {
+                    let take = cap.saturating_sub(1);
+                    let mut trunc = bytes.get(..take).unwrap_or(&[]).to_vec();
+                    trunc.push(0);
+                    if let Err(e) = write_bytes_user(ctx, call, lpClass, &trunc) {
+                        return e;
+                    }
+                    if let Err(e) = write_u32_user(ctx, call, lpcchClass, take as u32) {
+                        return e;
+                    }
+                    return ERROR_MORE_DATA;
+                }
+                let len = bytes.len() as u32;
+                if let Err(e) = write_nul_name_user(ctx, call, lpClass, &class, false) {
+                    return e;
+                }
+                if let Err(e) = write_u32_user(ctx, call, lpcchClass, len) {
+                    return e;
+                }
+            }
+        } else {
+            let len = name_len(&class);
+            if let Err(e) = write_u32_user(ctx, call, lpcchClass, len) {
+                return e;
+            }
         }
     }
     0
@@ -930,7 +1034,13 @@ fn enum_key_ex(
     lpftLastWriteTime: u32,
     wide: bool,
 ) -> u32 {
-    if lpReserved != 0 || lpName == 0 || lpcchName == 0 || (lpClass != 0 && lpcchClass == 0) {
+    let call = if wide {
+        "RegEnumKeyExW"
+    } else {
+        "RegEnumKeyExA"
+    };
+    // Wine: dlls/kernelbase/registry.c RegEnumKeyExW/A ignore lpClass when lpcchClass is NULL.
+    if lpReserved != 0 || lpName == 0 || lpcchName == 0 {
         return ERROR_INVALID_PARAMETER;
     }
     let subs = match registry::subkeys(hKey) {
@@ -940,19 +1050,65 @@ fn enum_key_ex(
     let Some((name, class)) = subs.get(dwIndex as usize) else {
         return ERROR_NO_MORE_ITEMS;
     };
-    let rc = write_reg_name(ctx, lpName, lpcchName, name, wide, false);
-    if rc != 0 {
-        return rc;
+    let cap_name = match read_u32_user(ctx, call, lpcchName) {
+        Ok(v) => v as usize,
+        Err(e) => return e,
+    };
+    let cap_class = if lpcchClass != 0 {
+        match read_u32_user(ctx, call, lpcchClass) {
+            Ok(v) => v as usize,
+            Err(e) => return e,
+        }
+    } else {
+        0
+    };
+    let name_len = if wide {
+        name.encode_utf16().count()
+    } else {
+        str_to_ansi(name).len()
+    };
+    let class_len = if wide {
+        class.encode_utf16().count()
+    } else {
+        str_to_ansi(class).len()
+    };
+    // Check both buffer sizes before writing name or class.
+    if cap_name <= name_len || (lpClass != 0 && lpcchClass != 0 && cap_class <= class_len) {
+        if lpftLastWriteTime != 0 {
+            crate::faked::faked!(
+                "advapi32",
+                "RegEnumKeyEx: lpftLastWriteTime returns a fixed synthetic FILETIME"
+            );
+            if let Err(e) = write_u64_user(ctx, call, lpftLastWriteTime, SYNTHETIC_LAST_WRITE) {
+                return e;
+            }
+        }
+        return ERROR_MORE_DATA;
     }
-    if lpClass != 0 || lpcchClass != 0 {
-        let crc = write_reg_name(ctx, lpClass, lpcchClass, class, wide, true);
-        if crc != 0 {
-            return crc;
+    if let Err(e) = write_nul_name_user(ctx, call, lpName, name, wide) {
+        return e;
+    }
+    if let Err(e) = write_u32_user(ctx, call, lpcchName, name_len as u32) {
+        return e;
+    }
+    if lpcchClass != 0 {
+        if lpClass != 0
+            && let Err(e) = write_nul_name_user(ctx, call, lpClass, class, wide)
+        {
+            return e;
+        }
+        if let Err(e) = write_u32_user(ctx, call, lpcchClass, class_len as u32) {
+            return e;
         }
     }
     if lpftLastWriteTime != 0 {
-        ctx.memory
-            .write::<u64>(lpftLastWriteTime, SYNTHETIC_LAST_WRITE);
+        crate::faked::faked!(
+            "advapi32",
+            "RegEnumKeyEx: lpftLastWriteTime returns a fixed synthetic FILETIME"
+        );
+        if let Err(e) = write_u64_user(ctx, call, lpftLastWriteTime, SYNTHETIC_LAST_WRITE) {
+            return e;
+        }
     }
     0
 }
@@ -1026,6 +1182,11 @@ fn enum_value(
     lpcbData: u32,
     wide: bool,
 ) -> u32 {
+    let call = if wide {
+        "RegEnumValueW"
+    } else {
+        "RegEnumValueA"
+    };
     if lpReserved != 0 || lpValueName == 0 || lpcchValueName == 0 || (lpData != 0 && lpcbData == 0)
     {
         return ERROR_INVALID_PARAMETER;
@@ -1042,38 +1203,69 @@ fn enum_value(
     } else {
         entry.data.clone()
     };
+    let cap_name = match read_u32_user(ctx, call, lpcchValueName) {
+        Ok(v) => v as usize,
+        Err(e) => return e,
+    };
     let cap_data = if lpcbData != 0 {
-        ctx.memory.read::<u32>(lpcbData) as usize
+        match read_u32_user(ctx, call, lpcbData) {
+            Ok(v) => v as usize,
+            Err(e) => return e,
+        }
     } else {
         0
     };
-    if lpType != 0 {
-        ctx.memory.write::<u32>(lpType, entry.ty);
+    if lpType != 0
+        && let Err(e) = write_u32_user(ctx, call, lpType, entry.ty)
+    {
+        return e;
     }
-    if lpcbData != 0 {
-        ctx.memory.write::<u32>(lpcbData, data.len() as u32);
+    if lpcbData != 0
+        && let Err(e) = write_u32_user(ctx, call, lpcbData, data.len() as u32)
+    {
+        return e;
     }
-    // Check name capacity first.
     let name_units = if wide {
         entry.name.encode_utf16().count()
     } else {
         str_to_ansi(&entry.name).len()
     };
-    let cap_name = ctx.memory.read::<u32>(lpcchValueName) as usize;
-    if cap_name <= name_units {
-        if !wide {
-            // Wine: RegEnumValueA leaves *lpcchValueName as needed or original on overflow.
-            ctx.memory.write::<u32>(lpcchValueName, name_units as u32);
+    if !wide {
+        // Wine: dlls/kernelbase/registry.c RegEnumValueA checks data capacity before writing the
+        // name, and leaves *lpcchValueName unchanged on ERROR_MORE_DATA (tests/registry.c:543).
+        if lpData != 0 && cap_data < data.len() {
+            return ERROR_MORE_DATA;
         }
-        return ERROR_MORE_DATA;
+        if cap_name <= name_units {
+            return ERROR_MORE_DATA;
+        }
+        if let Err(e) = write_nul_name_user(ctx, call, lpValueName, &entry.name, false) {
+            return e;
+        }
+        if let Err(e) = write_u32_user(ctx, call, lpcchValueName, name_units as u32) {
+            return e;
+        }
+    } else {
+        // Wine: dlls/kernelbase/registry.c RegEnumValueW checks name capacity first (leaving
+        // *lpcchValueName unchanged on overflow), writes the name, then checks data capacity.
+        if cap_name <= name_units {
+            return ERROR_MORE_DATA;
+        }
+        if let Err(e) = write_nul_name_user(ctx, call, lpValueName, &entry.name, true) {
+            return e;
+        }
+        if let Err(e) = write_u32_user(ctx, call, lpcchValueName, name_units as u32) {
+            return e;
+        }
+        if lpData != 0 && cap_data < data.len() {
+            return ERROR_MORE_DATA;
+        }
     }
-    if lpData != 0 && cap_data < data.len() {
-        let _ = write_reg_name(ctx, lpValueName, lpcchValueName, &entry.name, wide, false);
-        return ERROR_MORE_DATA;
-    }
-    let _ = write_reg_name(ctx, lpValueName, lpcchValueName, &entry.name, wide, false);
-    if lpData != 0 && !data.is_empty() {
-        let _ = crate::guest::write_user(&mut ctx.memory, lpData, &data);
+    if lpData != 0
+        && !data.is_empty()
+        && let Err(e) = write_bytes_user(ctx, call, lpData, &data)
+    {
+        return e;
     }
     0
 }
@@ -1142,6 +1334,11 @@ fn query_legacy_value(
     lpcbData: u32,
     wide: bool,
 ) -> u32 {
+    let call = if wide {
+        "RegQueryValueW"
+    } else {
+        "RegQueryValueA"
+    };
     if hKey == 0 {
         return ERROR_INVALID_HANDLE;
     }
@@ -1167,17 +1364,25 @@ fn query_legacy_value(
                 raw
             };
             if lpcbData != 0 {
-                let room = ctx.memory.read::<u32>(lpcbData) as usize;
-                ctx.memory.write::<u32>(lpcbData, data.len() as u32);
-                if lpData != 0 {
-                    if room < data.len() {
-                        ERROR_MORE_DATA
-                    } else {
-                        let _ = crate::guest::write_user(&mut ctx.memory, lpData, &data);
-                        0
-                    }
-                } else {
-                    0
+                match read_u32_user(ctx, call, lpcbData) {
+                    Err(e) => e,
+                    Ok(room) => match write_u32_user(ctx, call, lpcbData, data.len() as u32) {
+                        Err(e) => e,
+                        Ok(()) => {
+                            if lpData != 0 {
+                                if (room as usize) < data.len() {
+                                    ERROR_MORE_DATA
+                                } else {
+                                    match write_bytes_user(ctx, call, lpData, &data) {
+                                        Ok(()) => 0,
+                                        Err(e) => e,
+                                    }
+                                }
+                            } else {
+                                0
+                            }
+                        }
+                    },
                 }
             } else {
                 0
@@ -1187,17 +1392,25 @@ fn query_legacy_value(
             // Default value on an existing key with no default value is an empty string (1 or 2 bytes).
             let empty: &[u8] = if wide { &[0, 0] } else { &[0] };
             if lpcbData != 0 {
-                let room = ctx.memory.read::<u32>(lpcbData) as usize;
-                ctx.memory.write::<u32>(lpcbData, empty.len() as u32);
-                if lpData != 0 {
-                    if room < empty.len() {
-                        ERROR_MORE_DATA
-                    } else {
-                        let _ = crate::guest::write_user(&mut ctx.memory, lpData, empty);
-                        0
-                    }
-                } else {
-                    0
+                match read_u32_user(ctx, call, lpcbData) {
+                    Err(e) => e,
+                    Ok(room) => match write_u32_user(ctx, call, lpcbData, empty.len() as u32) {
+                        Err(e) => e,
+                        Ok(()) => {
+                            if lpData != 0 {
+                                if (room as usize) < empty.len() {
+                                    ERROR_MORE_DATA
+                                } else {
+                                    match write_bytes_user(ctx, call, lpData, empty) {
+                                        Ok(()) => 0,
+                                        Err(e) => e,
+                                    }
+                                }
+                            } else {
+                                0
+                            }
+                        }
+                    },
                 }
             } else {
                 0
@@ -1266,8 +1479,22 @@ pub fn RegSetValueA(
             Err(e) => return e,
         }
     };
-    let mut ansi = ctx.memory.read_cstr(lpData).to_vec();
-    ansi.push(0);
+    let mut ansi = Vec::new();
+    let mut at = lpData;
+    loop {
+        let Some(&b) = crate::guest::user_bytes(&ctx.memory, at, 1).and_then(|s| s.first()) else {
+            if owned {
+                registry::close(target);
+            }
+            crate::guest::bad_pointer("RegSetValueA", at);
+            return crate::guest::ERROR_NOACCESS;
+        };
+        ansi.push(b);
+        if b == 0 {
+            break;
+        }
+        at = at.wrapping_add(1);
+    }
     let rc = registry::set_value(target, "", 1, ansi_to_wide(&ansi));
     if owned {
         registry::close(target);
@@ -1370,9 +1597,11 @@ fn open_key(
         }
         return ERROR_INVALID_HANDLE;
     }
-    let trimmed = sub.trim_matches('\\');
-    // Wine: a root key with no subkey (or "\\") is itself (given somewhere to store it).
-    if phkResult != 0 && trimmed.is_empty() && registry::root(hKey).is_some() {
+    // Wine: dlls/kernelbase/registry.c RegOpenKeyExA/W: empty/NULL subkey on a special root
+    // returns that root itself; a single leading backslash is stripped ONLY on HKEY_CLASSES_ROOT
+    // (so HKCR + "\\" opens a new handle to HKCR, and HKCR + "\\CLSID" opens CLSID, while other
+    // roots and double leading backslashes fail with ERROR_BAD_PATHNAME).
+    if phkResult != 0 && sub.is_empty() && registry::root(hKey).is_some() {
         return if store_key(ctx, call, phkResult, hKey) {
             0
         } else {
@@ -1398,13 +1627,23 @@ fn open_key(
     if let Err(e) = registry::check_handle(hKey) {
         return e;
     }
-    if sub.starts_with('\\') && !trimmed.is_empty() {
+    let sub = if hKey == 0x8000_0000 {
+        sub.strip_prefix('\\').unwrap_or(sub)
+    } else {
+        sub
+    };
+    if sub.starts_with('\\') {
         return ERROR_BAD_PATHNAME;
+    }
+    if samDesired & KEY_WOW64_MASK != 0 {
+        crate::faked::faked!(
+            "advapi32",
+            "RegOpenKeyEx: WOW64 registry view flags (KEY_WOW64_32KEY/64KEY) are ignored"
+        );
     }
     let Some(h) = registry::open(hKey, sub) else {
         return ERROR_FILE_NOT_FOUND;
     };
-    const KEY_WOW64_MASK: u32 = 0x0300;
     if access & !KEY_WOW64_MASK == 0 {
         registry::close(h);
         return ERROR_ACCESS_DENIED;
@@ -1666,7 +1905,7 @@ pub fn RegCreateKeyExA(
     _Reserved: u32,
     lpClass: u32,
     dwOptions: u32,
-    _samDesired: u32,
+    samDesired: u32,
     _lpSecurityAttributes: u32,
     phkResult: u32,
     lpdwDisposition: u32,
@@ -1678,6 +1917,7 @@ pub fn RegCreateKeyExA(
         (lpSubKey, ansi_arg),
         (lpClass, ansi_arg),
         dwOptions,
+        samDesired,
         _Reserved,
         phkResult,
         lpdwDisposition,
@@ -1697,6 +1937,7 @@ fn create_key(
     sub: (u32, fn(&Context, u32) -> String),
     class: (u32, fn(&Context, u32) -> String),
     dwOptions: u32,
+    samDesired: u32,
     reserved: u32,
     phkResult: u32,
     lpdwDisposition: u32,
@@ -1718,6 +1959,12 @@ fn create_key(
     if let Err(e) = registry::check_handle(hKey) {
         return e;
     }
+    if samDesired & KEY_WOW64_MASK != 0 {
+        crate::faked::faked!(
+            "advapi32",
+            "RegCreateKeyEx: WOW64 registry view flags (KEY_WOW64_32KEY/64KEY) are ignored"
+        );
+    }
     let sub = (sub.1)(ctx, sub.0);
     if sub.starts_with('\\') {
         return ERROR_BAD_PATHNAME;
@@ -1729,10 +1976,10 @@ fn create_key(
         Err(e) => return e,
     };
     store_key(ctx, call, phkResult, h);
-    if lpdwDisposition != 0 {
-        // REG_OPENED_EXISTING_KEY or REG_CREATED_NEW_KEY
-        ctx.memory
-            .write::<u32>(lpdwDisposition, if existed { 2 } else { 1 });
+    if lpdwDisposition != 0
+        && let Err(e) = write_u32_user(ctx, call, lpdwDisposition, if existed { 2 } else { 1 })
+    {
+        return e;
     }
     0
 }
@@ -1767,11 +2014,17 @@ pub fn RegDeleteKeyExA(
     ctx: &mut Context,
     hKey: HKEY,
     lpSubKey: u32,
-    _samDesired: u32,
+    samDesired: u32,
     Reserved: u32,
 ) -> u32 {
     if Reserved != 0 || lpSubKey == 0 {
         return ERROR_INVALID_PARAMETER;
+    }
+    if samDesired & KEY_WOW64_MASK != 0 {
+        crate::faked::faked!(
+            "advapi32",
+            "RegDeleteKeyExA: WOW64 registry view flags (KEY_WOW64_32KEY/64KEY) are ignored"
+        );
     }
     let sub = ansi_arg(ctx, lpSubKey);
     registry::delete(hKey, &sub)
@@ -1784,11 +2037,17 @@ pub fn RegDeleteKeyExW(
     ctx: &mut Context,
     hKey: HKEY,
     lpSubKey: u32,
-    _samDesired: u32,
+    samDesired: u32,
     Reserved: u32,
 ) -> u32 {
     if Reserved != 0 || lpSubKey == 0 {
         return ERROR_INVALID_PARAMETER;
+    }
+    if samDesired & KEY_WOW64_MASK != 0 {
+        crate::faked::faked!(
+            "advapi32",
+            "RegDeleteKeyExW: WOW64 registry view flags (KEY_WOW64_32KEY/64KEY) are ignored"
+        );
     }
     let sub = wide_arg(ctx, lpSubKey);
     registry::delete(hKey, &sub)
@@ -1838,60 +2097,64 @@ fn get_value(
     wide: bool,
 ) -> u32 {
     const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+    const RRF_RT_REG_BINARY: u32 = 0x0000_0008;
+    const RRF_RT_DWORD: u32 = 0x0000_0018;
+    const RRF_RT_QWORD: u32 = 0x0000_0048;
     const RRF_RT_ANY: u32 = 0x0000_ffff;
+    const RRF_WOW64_MASK: u32 = 0x0003_0000;
     const RRF_NOEXPAND: u32 = 0x1000_0000;
     const RRF_ZEROONFAILURE: u32 = 0x2000_0000;
 
+    let call = if wide { "RegGetValueW" } else { "RegGetValueA" };
+
+    // Wine: dlls/kernelbase/registry.c RegGetValueA/W validate parameters and open the subkey
+    // BEFORE any RRF_ZEROONFAILURE zeroing.
     if hKey == 0 {
         return ERROR_INVALID_HANDLE;
     }
     if pvData != 0 && pcbData == 0 {
         return ERROR_INVALID_PARAMETER;
     }
+    let mask = dwFlags & 0xffff;
+    if mask != RRF_RT_ANY && (mask & RRF_RT_REG_EXPAND_SZ) != 0 && (dwFlags & RRF_NOEXPAND) == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (dwFlags & RRF_WOW64_MASK) == RRF_WOW64_MASK {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if dwFlags & RRF_WOW64_MASK != 0 {
+        crate::faked::faked!(
+            "advapi32",
+            "RegGetValue: WOW64 registry view flags (RRF_SUBKEY_WOW6432KEY/64KEY) are ignored"
+        );
+    }
+
     // Read caller's buffer size BEFORE writing *pdwType (safe when pdwType == pcbData).
     let room = if pcbData != 0 {
-        let Some(b) = crate::guest::bytes(&ctx.memory, pcbData, 4) else {
-            crate::guest::bad_pointer("RegGetValue", pcbData);
-            return crate::guest::ERROR_NOACCESS;
-        };
-        u32::from_le_bytes([
-            b.first().copied().unwrap_or(0),
-            b.get(1).copied().unwrap_or(0),
-            b.get(2).copied().unwrap_or(0),
-            b.get(3).copied().unwrap_or(0),
-        ]) as usize
+        match read_u32_user(ctx, call, pcbData) {
+            Ok(v) => v as usize,
+            Err(e) => return e,
+        }
     } else {
         0
     };
     let zero_on_fail = |ctx: &mut Context| {
         if dwFlags & RRF_ZEROONFAILURE != 0 && pvData != 0 && room > 0 {
-            if let Some(dst) = crate::guest::bytes_mut(&mut ctx.memory, pvData, room) {
+            if let Some(dst) = crate::guest::user_bytes_mut(&mut ctx.memory, pvData, room) {
                 dst.fill(0);
             }
         }
     };
 
-    // Per Wine/Windows: asking specifically for RRF_RT_REG_EXPAND_SZ without RRF_NOEXPAND is invalid
-    // because RegGetValue expands REG_EXPAND_SZ into REG_SZ unless RRF_NOEXPAND is specified.
-    let mask = dwFlags & 0xffff;
-    if mask != RRF_RT_ANY && (mask & RRF_RT_REG_EXPAND_SZ) != 0 && (dwFlags & RRF_NOEXPAND) == 0 {
-        zero_on_fail(ctx);
-        return ERROR_INVALID_PARAMETER;
-    }
-
     let (target, owned) = if sub.is_empty() {
         if let Err(e) = registry::check_handle(hKey) {
-            zero_on_fail(ctx);
             return e;
         }
         (hKey, false)
     } else {
         match registry::open(hKey, sub) {
             Some(h) => (h, true),
-            None => {
-                zero_on_fail(ctx);
-                return ERROR_FILE_NOT_FOUND;
-            }
+            None => return ERROR_FILE_NOT_FOUND,
         }
     };
     let res = registry::value_checked(target, val);
@@ -1920,24 +2183,6 @@ fn get_value(
     } else {
         ty
     };
-
-    // RRF_RT_* type filter (low 16 bits; 0 or 0xffff = RRF_RT_ANY allows all).
-    if mask != 0 && mask != RRF_RT_ANY {
-        let allowed = match out_ty {
-            0 => mask & 0x0001 != 0,
-            1 => mask & 0x0002 != 0,
-            2 => mask & 0x0004 != 0,
-            3 => mask & 0x0008 != 0,
-            4 => mask & 0x0010 != 0,
-            7 => mask & 0x0020 != 0,
-            11 => mask & 0x0040 != 0,
-            _ => false,
-        };
-        if !allowed {
-            zero_on_fail(ctx);
-            return ERROR_UNSUPPORTED_TYPE;
-        }
-    }
 
     let mut data = if !wide && is_text(ty) {
         wide_to_ansi(&raw)
@@ -1986,24 +2231,63 @@ fn get_value(
         }
     }
 
-    if pdwType != 0 && !crate::guest::write_user(&mut ctx.memory, pdwType, &out_ty.to_le_bytes()) {
-        crate::guest::bad_pointer("RegGetValue", pdwType);
-        return crate::guest::ERROR_NOACCESS;
+    // Wine: dlls/kernelbase/registry.c RegGetValue writes *pdwType and *pcbData before checking
+    // type restrictions (tests/registry.c:838 checks both on ERROR_UNSUPPORTED_TYPE).
+    if pdwType != 0
+        && let Err(e) = write_u32_user(ctx, call, pdwType, out_ty)
+    {
+        return e;
     }
     if pcbData != 0 {
         let needed = u32::try_from(data.len()).unwrap_or(u32::MAX);
-        if !crate::guest::write_user(&mut ctx.memory, pcbData, &needed.to_le_bytes()) {
-            crate::guest::bad_pointer("RegGetValue", pcbData);
-            return crate::guest::ERROR_NOACCESS;
+        if let Err(e) = write_u32_user(ctx, call, pcbData, needed) {
+            return e;
         }
-        if pvData != 0 {
-            if room < data.len() {
-                zero_on_fail(ctx);
-                return ERROR_MORE_DATA;
+    }
+
+    // Wine: apply_restrictions (flags without any RRF_RT_* bits -> ERROR_UNSUPPORTED_TYPE).
+    if mask != RRF_RT_ANY {
+        let type_err = if mask == 0 {
+            Some(ERROR_UNSUPPORTED_TYPE)
+        } else if out_ty == 3 {
+            if mask & RRF_RT_REG_BINARY == 0 {
+                Some(ERROR_UNSUPPORTED_TYPE)
+            } else if (mask == RRF_RT_DWORD && data.len() != 4)
+                || (mask == RRF_RT_QWORD && data.len() != 8)
+            {
+                Some(ERROR_DATATYPE_MISMATCH)
+            } else {
+                None
             }
-            if !crate::guest::write_user(&mut ctx.memory, pvData, &data) {
-                return crate::guest::ERROR_NOACCESS;
+        } else {
+            let allowed = match out_ty {
+                0 => mask & 0x0001 != 0,
+                1 => mask & 0x0002 != 0,
+                2 => mask & 0x0004 != 0,
+                4 => mask & 0x0010 != 0,
+                7 => mask & 0x0020 != 0,
+                11 => mask & 0x0040 != 0,
+                _ => false,
+            };
+            if allowed {
+                None
+            } else {
+                Some(ERROR_UNSUPPORTED_TYPE)
             }
+        };
+        if let Some(err) = type_err {
+            zero_on_fail(ctx);
+            return err;
+        }
+    }
+
+    if pvData != 0 {
+        if room < data.len() {
+            zero_on_fail(ctx);
+            return ERROR_MORE_DATA;
+        }
+        if let Err(e) = write_bytes_user(ctx, call, pvData, &data) {
+            return e;
         }
     }
     0
@@ -2099,8 +2383,20 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
     if phkResult == 0 {
         return 87; // ERROR_INVALID_PARAMETER
     }
-    if lpSubKey == 0 || ctx.memory.read::<u8>(lpSubKey) == 0 {
-        ctx.memory.write::<u32>(phkResult, hKey);
+    let empty = if lpSubKey == 0 {
+        true
+    } else {
+        let Some(&b) = crate::guest::user_bytes(&ctx.memory, lpSubKey, 1).and_then(|s| s.first())
+        else {
+            crate::guest::bad_pointer("RegOpenKeyA", lpSubKey);
+            return crate::guest::ERROR_NOACCESS;
+        };
+        b == 0
+    };
+    if empty {
+        if let Err(e) = write_u32_user(ctx, "RegOpenKeyA", phkResult, hKey) {
+            return e;
+        }
         return 0;
     }
     RegOpenKeyExA(ctx, hKey, lpSubKey, 0, 0x0200_0000, phkResult) // MAXIMUM_ALLOWED
@@ -2484,6 +2780,7 @@ pub fn OpenThreadToken(
     true
 }
 
+// Wine: dlls/kernelbase/security.c OpenProcessToken
 #[win32_derive::dllexport]
 pub fn OpenProcessToken(
     ctx: &mut Context,
@@ -2491,11 +2788,14 @@ pub fn OpenProcessToken(
     _DesiredAccess: u32,
     TokenHandle: u32,
 ) -> bool {
-    ctx.memory.write::<u32>(TokenHandle, TOKEN_HANDLE);
+    if let Err(e) = write_u32_user(ctx, "OpenProcessToken", TokenHandle, TOKEN_HANDLE) {
+        crate::kernel32::set_last_error(e);
+        return false;
+    }
     true
 }
 
-// Wine: dlls/kernelbase/security.c DuplicateToken
+// Wine: dlls/kernelbase/security.c DuplicateToken; server/token.c token_duplicate
 #[win32_derive::dllexport]
 pub fn DuplicateToken(
     ctx: &mut Context,
@@ -2503,14 +2803,28 @@ pub fn DuplicateToken(
     ImpersonationLevel: u32,
     DuplicateTokenHandle: u32,
 ) -> bool {
-    if !token::is_valid_token(ExistingTokenHandle) {
-        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
-        return false;
-    }
-    if ImpersonationLevel > 3 || DuplicateTokenHandle == 0 {
+    const ERROR_BAD_IMPERSONATION_LEVEL: u32 = 1346;
+    let src_level = match token::resolve_token(ctx, ExistingTokenHandle) {
+        Ok(level) => level,
+        Err(e) => {
+            crate::kernel32::set_last_error(e);
+            return false;
+        }
+    };
+    if DuplicateTokenHandle == 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
+    // Wine: server/token.c token_duplicate rejects levels > SecurityDelegation (3) and any
+    // attempt to elevate an impersonation token above its source level.
+    if ImpersonationLevel > 3 || src_level.is_some_and(|src| ImpersonationLevel > src) {
+        crate::kernel32::set_last_error(ERROR_BAD_IMPERSONATION_LEVEL);
+        return false;
+    }
+    crate::faked::faked!(
+        "advapi32",
+        "DuplicateToken: returns a shared impersonation token handle whose level is tracked per thread (Wine creates a distinct token object per call)"
+    );
     token::set_impersonation_handle_level(ctx.thread_id, ImpersonationLevel);
     if !crate::guest::write_user(
         &mut ctx.memory,
@@ -2668,15 +2982,17 @@ pub fn IsValidSecurityDescriptor(ctx: &mut Context, pSecurityDescriptor: u32) ->
 }
 
 /// AccessCheck: everything asked for is granted (the user is an administrator). An access
-/// mask with generic rights still in it is ERROR_GENERIC_NOT_MAPPED (1360); DesiredAccess == 0
-/// and ACCESS_SYSTEM_SECURITY set AccessStatus = 0 and GrantedAccess = 0; MAXIMUM_ALLOWED
-/// grants GenericMapping->GenericAll.
+/// mask with generic rights still in it is ERROR_GENERIC_NOT_MAPPED (1360). Per Wine
+/// `server/token.c`, when the security descriptor has no DACL (or a NULL DACL), every requested
+/// mask (including 0 and ACCESS_SYSTEM_SECURITY) is granted; when a DACL is present,
+/// DesiredAccess == 0 sets ERROR_ACCESS_DENIED (5) and ACCESS_SYSTEM_SECURITY sets
+/// ERROR_PRIVILEGE_NOT_HELD (1314). MAXIMUM_ALLOWED grants GenericMapping->GenericAll.
 // provenance: wine-informed dlls/ntdll/sec.c NtAccessCheck
-// Wine: dlls/kernelbase/security.c AccessCheck; dlls/advapi32/tests/security.c test_AccessCheck
+// Wine: dlls/kernelbase/security.c AccessCheck; server/token.c token_access_check; dlls/advapi32/tests/security.c test_AccessCheck
 #[win32_derive::dllexport]
 pub fn AccessCheck(
     ctx: &mut Context,
-    _pSecurityDescriptor: u32,
+    pSecurityDescriptor: u32,
     _ClientToken: u32,
     DesiredAccess: u32,
     GenericMapping: u32,
@@ -2689,52 +3005,73 @@ pub fn AccessCheck(
     const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const SE_DACL_PRESENT: u16 = 0x0004;
 
     if DesiredAccess & 0xf000_0000 != 0 {
         crate::kernel32::set_last_error(ERROR_GENERIC_NOT_MAPPED);
         return false;
     }
-    if DesiredAccess == 0 {
-        if GrantedAccess != 0 {
-            ctx.memory.write::<u32>(GrantedAccess, 0);
-        }
-        if AccessStatus != 0 {
-            ctx.memory.write::<u32>(AccessStatus, 0);
-        }
-        return true;
-    }
-    if DesiredAccess & ACCESS_SYSTEM_SECURITY != 0 {
-        if GrantedAccess != 0 {
-            ctx.memory.write::<u32>(GrantedAccess, 0);
-        }
-        if AccessStatus != 0 {
-            ctx.memory.write::<u32>(AccessStatus, 0);
-        }
-        crate::kernel32::set_last_error(ERROR_PRIVILEGE_NOT_HELD);
-        return true;
-    }
     crate::faked::faked!(
         "advapi32",
-        "AccessCheck: grants every access asked for without reading the DACL (the user is an administrator)"
+        "AccessCheck: grants every access asked for without evaluating DACL ACEs (the user is an administrator)"
     );
-    let granted = if DesiredAccess & MAXIMUM_ALLOWED != 0 {
-        let all = if GenericMapping != 0 {
+    let has_dacl = if pSecurityDescriptor != 0 {
+        let Some(raw) = crate::guest::user_bytes(&ctx.memory, pSecurityDescriptor, 20) else {
+            crate::guest::bad_pointer("AccessCheck", pSecurityDescriptor);
+            crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+            return false;
+        };
+        let rev = raw.first().copied().unwrap_or(0);
+        let control = u16::from_le_bytes([
+            raw.get(2).copied().unwrap_or(0),
+            raw.get(3).copied().unwrap_or(0),
+        ]);
+        let dacl = u32::from_le_bytes([
+            raw.get(16).copied().unwrap_or(0),
+            raw.get(17).copied().unwrap_or(0),
+            raw.get(18).copied().unwrap_or(0),
+            raw.get(19).copied().unwrap_or(0),
+        ]);
+        rev == 1 && (control & SE_DACL_PRESENT != 0) && dacl != 0
+    } else {
+        false
+    };
+
+    let generic_all = || -> u32 {
+        if GenericMapping != 0 {
             crate::guest::user_bytes(&ctx.memory, GenericMapping.wrapping_add(12), 4)
                 .and_then(|b| <[u8; 4]>::try_from(b).ok())
                 .map(u32::from_le_bytes)
                 .unwrap_or(0x001f_01ff)
         } else {
             0x001f_01ff
-        };
-        all | (DesiredAccess & !MAXIMUM_ALLOWED)
-    } else {
-        DesiredAccess
+        }
     };
-    if GrantedAccess != 0 {
-        ctx.memory.write::<u32>(GrantedAccess, granted);
+
+    let (granted, status, deny_err) = if has_dacl && DesiredAccess & ACCESS_SYSTEM_SECURITY != 0 {
+        (0u32, 0u32, Some(ERROR_PRIVILEGE_NOT_HELD))
+    } else if has_dacl && DesiredAccess == 0 {
+        (0u32, 0u32, Some(ERROR_ACCESS_DENIED))
+    } else if DesiredAccess & MAXIMUM_ALLOWED != 0 {
+        (generic_all(), 1u32, None)
+    } else {
+        (DesiredAccess, 1u32, None)
+    };
+
+    if GrantedAccess != 0
+        && let Err(e) = write_u32_user(ctx, "AccessCheck", GrantedAccess, granted)
+    {
+        crate::kernel32::set_last_error(e);
+        return false;
     }
-    if AccessStatus != 0 {
-        ctx.memory.write::<u32>(AccessStatus, 1);
+    if AccessStatus != 0
+        && let Err(e) = write_u32_user(ctx, "AccessCheck", AccessStatus, status)
+    {
+        crate::kernel32::set_last_error(e);
+        return false;
+    }
+    if let Some(err) = deny_err {
+        crate::kernel32::set_last_error(err);
     }
     true
 }
@@ -2777,7 +3114,9 @@ pub fn RegEnumKeyA(ctx: &mut Context, hKey: HKEY, dwIndex: u32, lpName: u32, cch
         return ERROR_MORE_DATA;
     }
     bytes.push(0);
-    let _ = crate::guest::write_user(&mut ctx.memory, lpName, &bytes);
+    if let Err(e) = write_bytes_user(ctx, "RegEnumKeyA", lpName, &bytes) {
+        return e;
+    }
     0
 }
 
@@ -2804,7 +3143,9 @@ pub fn RegEnumKeyW(ctx: &mut Context, hKey: HKEY, dwIndex: u32, lpName: u32, cch
         .chain(std::iter::once(&0u16))
         .flat_map(|u| u.to_le_bytes())
         .collect();
-    let _ = crate::guest::write_user(&mut ctx.memory, lpName, &bytes);
+    if let Err(e) = write_bytes_user(ctx, "RegEnumKeyW", lpName, &bytes) {
+        return e;
+    }
     0
 }
 
@@ -2814,6 +3155,9 @@ mod extra_tests;
 #[cfg(test)]
 #[path = "advapi32/tests_registry.rs"]
 mod registry_tests;
+#[cfg(test)]
+#[path = "advapi32/tests_review_fixes.rs"]
+mod review_fixes_tests;
 
 // The service control manager: advapi32/service.rs. Impersonation, MapGenericMask and
 // GetNamedSecurityInfoA: advapi32/token.rs.
@@ -2866,7 +3210,13 @@ mod random_tests {
                     registry_string(0x8000_0001, "Software\\Wine", "Version"),
                     None
                 );
-                assert_eq!(registry::open(0x8000_0002, "Software"), None);
+                // Standard Windows base keys remain seeded even when THESEUS_REGISTRY is unreadable.
+                let h = registry::open(0x8000_0002, "Software");
+                assert!(h.is_some());
+                if let Some(h) = h {
+                    registry::close(h);
+                }
+                assert_eq!(registry::open(0x8000_0002, "Software\\Nonexistent"), None);
             },
         );
     }
