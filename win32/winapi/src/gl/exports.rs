@@ -152,7 +152,8 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x0B74 => vec![st.depth_func as f32],
         0x0C22 => st.clear_color.to_vec(),
         0x0C23 => st.color_mask.iter().map(|&m| b(m)).collect(),
-        0x0B00 => st.color.to_vec(), // CURRENT_COLOR
+        0x0B00 => st.color.to_vec(),           // CURRENT_COLOR
+        0x0B54 => vec![st.shade_model as f32], // SHADE_MODEL
         0x0B03 => st
             .units
             .get(st.active)
@@ -1825,7 +1826,13 @@ pub fn glFlush(_ctx: &mut Context) {}
 pub fn glDrawBuffer(_ctx: &mut Context, _mode: u32) {}
 pub fn glReadBuffer(_ctx: &mut Context, _mode: u32) {}
 pub fn glHint(_ctx: &mut Context, _target: u32, _mode: u32) {}
-pub fn glShadeModel(_ctx: &mut Context, _mode: u32) {}
+/// OpenGL 1.1 spec 2.13.7 / Mesa: main/light.c _mesa_ShadeModel.
+pub fn glShadeModel(_ctx: &mut Context, mode: u32) {
+    w(|f| match mode {
+        0x1D00 | 0x1D01 => f.st.shade_model = mode,
+        _ => f.set_error(0x0500), // GL_INVALID_ENUM
+    })
+}
 pub fn glLineWidth(_ctx: &mut Context, _width: f32) {}
 pub fn glPointSize(_ctx: &mut Context, size: f32) {
     // WebGPU rasterises points one pixel wide; GL's wide points (GL 1.1 spec 3.3) aren't drawn.
@@ -2038,3 +2045,7 @@ mod tests_matrix_stack;
 #[cfg(test)]
 #[path = "tests_fog.rs"]
 mod tests_fog;
+
+#[cfg(test)]
+#[path = "tests_shade_model.rs"]
+mod tests_shade_model;

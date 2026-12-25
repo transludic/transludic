@@ -140,6 +140,115 @@ fn alpha_code(st: &GlState) -> u8 {
 /// The most vertices one draw takes (larger ones are skipped and reported).
 const MAX_DRAW_VERTICES: u32 = 1 << 22;
 
+/// Expand `verts` for `glShadeModel(GL_FLAT)` into non-indexed LINES or TRIANGLES where every
+/// vertex of each primitive takes the provoking vertex's color (GL 1.1 spec 2.13.7, table 2.9:
+/// last vertex of each line, triangle, quad, strip or fan element; first vertex of a polygon).
+pub(crate) fn expand_flat(mode: u32, verts: &[ImmVertex]) -> Option<(u32, Vec<ImmVertex>)> {
+    let n = verts.len();
+    let with_col = |mut v: ImmVertex, p: &ImmVertex| -> ImmVertex {
+        v[4..8].copy_from_slice(&p[4..8]);
+        v
+    };
+    let mut out = Vec::new();
+    match mode {
+        e::LINES => {
+            for pair in verts.chunks_exact(2) {
+                out.push(with_col(pair[0], &pair[1]));
+                out.push(pair[1]);
+            }
+            Some((e::LINES, out))
+        }
+        e::LINE_STRIP => {
+            for w in verts.windows(2) {
+                out.push(with_col(w[0], &w[1]));
+                out.push(w[1]);
+            }
+            Some((e::LINES, out))
+        }
+        e::LINE_LOOP => {
+            if n >= 2 {
+                for w in verts.windows(2) {
+                    out.push(with_col(w[0], &w[1]));
+                    out.push(w[1]);
+                }
+                if let (Some(last), Some(first)) = (verts.last(), verts.first()) {
+                    out.push(with_col(*last, first));
+                    out.push(*first);
+                }
+            }
+            Some((e::LINES, out))
+        }
+        e::TRIANGLES => {
+            for tri in verts.chunks_exact(3) {
+                out.push(with_col(tri[0], &tri[2]));
+                out.push(with_col(tri[1], &tri[2]));
+                out.push(tri[2]);
+            }
+            Some((e::TRIANGLES, out))
+        }
+        e::TRIANGLE_STRIP => {
+            for (i, w) in verts.windows(3).enumerate() {
+                let (a, b, c) = if i & 1 == 0 {
+                    (w[0], w[1], w[2])
+                } else {
+                    (w[1], w[0], w[2])
+                };
+                out.push(with_col(a, &c));
+                out.push(with_col(b, &c));
+                out.push(c);
+            }
+            Some((e::TRIANGLES, out))
+        }
+        e::TRIANGLE_FAN => {
+            if let Some(first) = verts.first() {
+                for w in verts.get(1..).unwrap_or(&[]).windows(2) {
+                    out.push(with_col(*first, &w[1]));
+                    out.push(with_col(w[0], &w[1]));
+                    out.push(w[1]);
+                }
+            }
+            Some((e::TRIANGLES, out))
+        }
+        e::QUADS => {
+            for q in verts.chunks_exact(4) {
+                let p = &q[3];
+                for &k in &[0usize, 1, 2, 0, 2, 3] {
+                    out.push(with_col(q[k], p));
+                }
+            }
+            Some((e::TRIANGLES, out))
+        }
+        e::QUAD_STRIP => {
+            let mut i = 0usize;
+            while i.saturating_add(3) < n {
+                if let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
+                    verts.get(i),
+                    verts.get(i + 1),
+                    verts.get(i + 2),
+                    verts.get(i + 3),
+                ) {
+                    for v in [v0, v1, v3, v0, v3, v2] {
+                        out.push(with_col(v, &v3));
+                    }
+                }
+                i = i.saturating_add(2);
+            }
+            Some((e::TRIANGLES, out))
+        }
+        e::POLYGON => {
+            if let Some(first) = verts.first() {
+                for w in verts.get(1..).unwrap_or(&[]).windows(2) {
+                    out.push(*first);
+                    out.push(with_col(w[0], first));
+                    out.push(with_col(w[1], first));
+                }
+            }
+            Some((e::TRIANGLES, out))
+        }
+        _ => None,
+    }
+}
+
 fn topology(mode: u32, n: usize) -> (u8, Option<Vec<u32>>) {
     let n32 = n as u32;
     match mode {
@@ -671,6 +780,20 @@ impl Front {
         count: u32,
         imm: Option<&[ImmVertex]>,
     ) {
+        self.draw_inner(mem, mode, indices, first, count, imm, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inner(
+        &mut self,
+        mem: &runtime::Memory,
+        mode: u32,
+        indices: Option<Vec<u32>>,
+        first: u32,
+        count: u32,
+        imm: Option<&[ImmVertex]>,
+        allow_flat: bool,
+    ) {
         if self.st.cull && self.st.cull_face == 0x0408 && mode >= e::TRIANGLES {
             return; // FRONT_AND_BACK culls every polygon
         }
@@ -679,6 +802,42 @@ impl Front {
         if count > MAX_DRAW_VERTICES {
             self.warn(format!("draw of {count} vertices skipped"));
             return;
+        }
+        // glShadeModel(GL_FLAT): WebGPU has no last-vertex provoking mode, so expand flat-shaded
+        // FFP draws with per-vertex colors into flat-colored primitives using GL's table 2.9
+        // provoking vertex before submitting.
+        if allow_flat
+            && self.st.shade_model == 0x1D00
+            && !self.st.vertex_program
+            && mode != e::POINTS
+            && (imm.is_some() || self.st.color_array.enabled)
+        {
+            let owned;
+            let src: &[ImmVertex] = match imm {
+                Some(v) => v,
+                None => {
+                    let idxs: Vec<u32> = match &indices {
+                        Some(ix) => ix.clone(),
+                        None => (0..count).map(|i| first.wrapping_add(i)).collect(),
+                    };
+                    owned = self.snapshot_vertices(mem, &idxs);
+                    &owned
+                }
+            };
+            if let Some((flat_mode, flat_verts)) = expand_flat(mode, src) {
+                if !flat_verts.is_empty() {
+                    self.draw_inner(
+                        mem,
+                        flat_mode,
+                        None,
+                        0,
+                        flat_verts.len() as u32,
+                        Some(&flat_verts),
+                        false,
+                    );
+                }
+                return;
+            }
         }
         // Elements in draw order, and the topology.
         let (topo, order) = topology(mode, count as usize);

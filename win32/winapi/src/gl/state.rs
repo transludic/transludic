@@ -316,6 +316,8 @@ pub struct GlState {
     pub clear_depth: f32,
     pub clear_stencil: i32,
     pub polygon_mode: u32,
+    /// GL_SMOOTH (0x1D01) or GL_FLAT (0x1D00) (GL 1.1 spec 2.13.7).
+    pub shade_model: u32,
     // Current values.
     pub color: [f32; 4],
     pub normal: [f32; 3],
@@ -388,6 +390,7 @@ impl GlState {
             clear_depth: 1.0,
             clear_stencil: 0,
             polygon_mode: 0x1B02,
+            shade_model: 0x1D01, // GL_SMOOTH
             color: [1.0; 4],
             normal: [0.0, 0.0, 1.0],
             attribs: [[0.0, 0.0, 0.0, 1.0]; 16],
