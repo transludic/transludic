@@ -107,6 +107,7 @@ pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
 mod sent;
+mod stdctrl;
 mod sysparams;
 #[cfg(test)]
 mod tests_activate_owned;
@@ -386,6 +387,8 @@ pub use wininfo::*;
 mod tests_char_buff;
 #[cfg(test)]
 mod tests_load_accel_a;
+#[cfg(test)]
+mod tests_stdctrl;
 #[cfg(test)]
 mod tests_win_quickwins;
 #[cfg(test)]

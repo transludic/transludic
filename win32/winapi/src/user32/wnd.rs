@@ -280,10 +280,19 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     // DefDlgProcA/W, DLGWINDOWEXTRA). (One procedure per class here: the A one; a W dialog
     // gets DefDlgProcW from create_dialog.)
     let dialog = name == "#32770";
+    // Builtin class cbWndExtra sizes (Wine: dlls/win32u/class.c builtin_classes, 32-bit guest).
     let (wndproc, wnd_extra) = if dialog {
         (super::dialog::def_dlg_proc_addr(ctx, false), DLGWINDOWEXTRA)
     } else {
-        (super::controls::class_proc(name).unwrap_or(wndproc), 0)
+        let extra = match name.as_str() {
+            "edit" => 6,
+            "static" | "button" | "scrollbar" | "listbox" | "combolbox" | "combobox" | "#32768" => {
+                4
+            }
+            "mdiclient" | "ime" => 8,
+            _ => 0,
+        };
+        (super::controls::class_proc(name).unwrap_or(wndproc), extra)
     };
     let Some(atom) = user_atom(name) else { return };
     // (A system class's module is user32's: Wine's builtin classes are registered for it.)

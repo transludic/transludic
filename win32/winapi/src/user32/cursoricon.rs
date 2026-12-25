@@ -14,7 +14,7 @@ use runtime::Context;
 use crate::HANDLE;
 use crate::gdi32::{
     self, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    HBITMAP, HDC, SelectObject, StretchBlt,
+    HDC, SelectObject, StretchBlt,
 };
 
 const SRCCOPY: u32 = 0x00cc_0020;
@@ -76,6 +76,28 @@ pub(super) fn new_cursor_handle() -> u32 {
 #[cfg(test)]
 pub(super) fn set_next_cursor_id(id: u32) {
     NEXT_ID.store(id, Ordering::Relaxed);
+}
+
+/// Size of an icon/cursor handle, if valid (Wine: dlls/user32/static.c get_icon_size).
+pub(crate) fn icon_size(hicon: u32) -> Option<(i32, i32)> {
+    if hicon == 0 || is_freed(hicon) {
+        return None;
+    }
+    if let Some(icon) = icons().get(&hicon) {
+        if icon.color != 0 {
+            let (w, h, _) = bitmap_size(icon.color)?;
+            return Some((w as i32, h as i32));
+        }
+        let (w, h, _) = bitmap_size(icon.mask)?;
+        return Some((w as i32, (h >> 1) as i32));
+    }
+    if hicon & 0xffff_0000 == 0xc_0000 {
+        return Some((
+            super::misc::system_metric(11),
+            super::misc::system_metric(12),
+        ));
+    }
+    None
 }
 
 /// Bitmap `h`'s width, height and bits a pixel, if it is a bitmap.

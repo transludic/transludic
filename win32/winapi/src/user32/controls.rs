@@ -20,6 +20,10 @@ pub const EDIT_PROC: u32 = 0xfafa_0011;
 /// The ComboBox class's window procedure (its ComboLBox list runs LISTBOX_PROC, as Wine's
 /// ComboLBox class runs the listbox procedure).
 pub const COMBO_PROC: u32 = 0xfafa_0012;
+/// The Static class's window procedure.
+pub const STATIC_PROC: u32 = 0xfafa_0014;
+/// The Button class's window procedure.
+pub const BUTTON_PROC: u32 = 0xfafa_0015;
 
 /// The window procedure of the modelled builtin class `name` (lower case), if any.
 pub(crate) fn class_proc(name: &str) -> Option<u32> {
@@ -28,6 +32,8 @@ pub(crate) fn class_proc(name: &str) -> Option<u32> {
         "edit" => Some(EDIT_PROC),
         "combobox" => Some(COMBO_PROC),
         "mdiclient" => Some(super::mdi::MDICLIENT_PROC),
+        "static" => Some(STATIC_PROC),
+        "button" => Some(BUTTON_PROC),
         _ => None,
     }
 }
@@ -52,6 +58,8 @@ pub(crate) fn dispatch(
         LISTBOX_PROC => super::listbox::proc(ctx, hwnd, msg, w, l, wide),
         EDIT_PROC => super::edit::proc(ctx, hwnd, msg, w, l, wide),
         super::mdi::MDICLIENT_PROC => super::mdi::proc(ctx, hwnd, msg, w, l, wide),
+        STATIC_PROC => super::stdctrl::static_proc(ctx, hwnd, msg, w, l, wide),
+        BUTTON_PROC => super::stdctrl::button_proc(ctx, hwnd, msg, w, l, wide),
         _ => super::combo::proc(ctx, hwnd, msg, w, l, wide),
     }))
 }
@@ -60,7 +68,12 @@ pub(crate) fn dispatch(
 pub(crate) fn is_control_proc(wndproc: u32) -> bool {
     matches!(
         wndproc,
-        LISTBOX_PROC | EDIT_PROC | COMBO_PROC | super::mdi::MDICLIENT_PROC
+        LISTBOX_PROC
+            | EDIT_PROC
+            | COMBO_PROC
+            | super::mdi::MDICLIENT_PROC
+            | STATIC_PROC
+            | BUTTON_PROC
     )
 }
 
