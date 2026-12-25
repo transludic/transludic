@@ -27,6 +27,9 @@ SMC = 'return ctx.translation_gap_cont(0x401070, "smc: 401070..401075 other byte
 
 CPUID_LL = ("  %b0_v16 = select i1 %b0_v16c, i32 {}, i32 0\n"
             "  %b0_v23 = select i1 %b0_v23c, i32 1970169159, i32 %b0_v21\n")
+# The exit of a check of code the program rewrites (EXIT_GUARD), then a return.
+GUARD_LL = ("  %b0_rk7z = zext i32 4198512 to i64\n  %b0_rk7 = or i64 %b0_rk7z, 47244640256\n  ret i64 %b0_rk7\n"
+            "  %b0_rk9z = zext i32 4198520 to i64\n  %b0_rk9 = or i64 %b0_rk9z, 4294967296\n  ret i64 %b0_rk9\n")
 TRAPS_LL = ("declare i64 @tcir_trap(ptr, i32)\n"
             "  %b1_tr6 = call i64 @tcir_trap(ptr %st, i32 4198427)\n"
             "  %b3_tr6 = call i64 @tcir_trap(ptr %st, i32 4198435)\n")
@@ -118,6 +121,46 @@ class Audit(unittest.TestCase):
     def test_a_folder_with_no_translation_is_an_error(self):
         self.write("src/lib.rs", "mod generated;\n")
         self.assertEqual(self.audit()[0], 2)
+
+    def test_code_rustfmt_split_over_lines(self):
+        # tc formats what it writes unless told --no-rustfmt.
+        call = 'translation_gap(\n            ctx,\n            0x40101b,\n            "0040101b int 3: unsupported terminator",\n        )'
+        cont = ('ctx.translation_gap_cont(\n        0x401062,\n        "00401062 lgdt fword ptr ds:[1000h]: Lgdt not implemented",'
+                '\n    )')
+        self.write("src/generated.rs", f"    return {{\n        {call}\n    }};\n    return {cont};\n")
+        rc, out, err = self.audit()
+        self.assertEqual((rc, err), (1, ""))
+        self.assertIn("2 sites, 2 kinds", out)
+        self.assertRegex(out, r"\n     Int3 +1  at 0*40101b\n")
+        self.assertRegex(out, r"\n     Lgdt +1  at 0*401062\n")
+
+    def test_a_gap_it_cannot_read_is_an_error(self):
+        self.write("src/generated.rs", UD2 + 'translation_gap(ctx, SOMEWHERE, "00401023 ud2: x");\n')
+        rc, _, err = self.audit()
+        self.assertEqual(rc, 2)
+        self.assertRegex(err, r"generated\.rs: 2 translation gaps, but only 1 ")
+
+    def test_a_trap_it_cannot_read_is_an_error(self):
+        self.ir()
+        self.write("ir/t_401010.ll", TRAPS_LL + "  %b4_tr6 = call i64 @tcir_trap(ptr %st, i32 %b4_v2)\n")
+        rc, _, err = self.audit()
+        self.assertEqual(rc, 2)
+        self.assertRegex(err, r"t_401010\.ll: 3 traps, but only 2 ")
+
+    def test_a_far_return(self):
+        # tc's text for it has no address in front. Its sources have the word "To", and "Retf" too.
+        self.write("src/generated.rs", GAP.format(0x505247, "retf to another code segment"))
+        self.assertRegex(self.audit()[1], r"\n     Retf +1  at 0*505247\n")
+
+    def test_an_instruction_whose_name_reads_as_hex(self):
+        self.write("src/generated.rs", GAP.format(0x505247, "00505247 lock add [eax],ebx: some form") + GAP.format(0x505250, "add eax,ebx"))
+        self.assertRegex(self.audit()[1], r"\n     Add +2  at 0*505247 0*505250")
+
+    def test_ir_mode_counts_rewritten_code(self):
+        self.ir()
+        self.write("ir/t_401000.ll", CPUID_LL.format(1587) + GUARD_LL)
+        self.write("ir/t_401020.ll", GUARD_LL)
+        self.assertIn("rewritten code the interpreter runs (self-modified): 1 sites", self.audit()[1])
 
     def test_ignored_addresses(self):
         self.ir()

@@ -15,16 +15,17 @@ Usage: audit-panics.py <generated dir> [--builtins <builtins.rs>] [--winapi <win
                    be reachable code: listed apart and not counted as ungated
 
 1. Instructions tc leaves untranslated: a translation gap in Rust text (`translation_gap`), a
-   trap in IR (`tcir_trap`). The interpreter gets them, and ends the program at one it has no arm
-   for, or at any of them in a build without it. They are split by whether the program can reach
-   them on the CPU the runtime reports. The generated code says which cpuid it calls: cpuid_sse2
-   (tc --sse) or cpuid64 report SSE2 and nothing newer; plain cpuid reports FPU, TSC and MMX
-   only. (IR has cpuid's table inline: the leaf-1 signature tells which.) Instructions beyond that sit behind the program's own CPU-feature
-   checks (GATED). Everything else is UNGATED: it runs wherever its code does. A program that
-   never calls cpuid gates nothing. Untranslated instructions in data that tc's memory scan
-   decoded as code also land here (outsb, aas, arpl... at addresses that read as ASCII): check
-   the address before implementing one. An ungated mnemonic that this checkout's tc now
-   translates (named in tc/src/codegen) is marked STALE: retranslating fixes it (SSE in 32-bit
+   trap in IR (`tcir_trap`). (A call of either in a form this script can't read is an error.) The
+   interpreter gets them, and ends the program at one it has no arm for, or at any of them in a
+   build without it. They are split by whether the program can reach them on the CPU the runtime
+   reports. The generated code says which cpuid it calls: cpuid_sse2 (tc --sse) or cpuid64 report
+   SSE2 and nothing newer; plain cpuid reports FPU, TSC and MMX only. (IR has cpuid's table
+   inline: the leaf-1 signature tells which.) Instructions beyond that sit behind the program's
+   own CPU-feature checks (GATED). Everything else is UNGATED: it runs wherever its code does. A
+   program that never calls cpuid gates nothing. Untranslated instructions in data that tc's
+   memory scan decoded as code also land here (outsb, aas, arpl... at addresses that read as
+   ASCII): check the address before implementing one. An ungated mnemonic that this checkout's tc
+   now translates (named in tc/src/codegen) is marked STALE: retranslating fixes it (SSE in 32-bit
    code: with --sse). Rewritten code (a gap for self-modified bytes) is counted apart. In IR mode
    the functions tc couldn't lower, and so left as Rust text, are listed with the reason.
 2. Imports bound to panicking stubs (functions winapi doesn't have), by DLL.
@@ -32,10 +33,10 @@ Usage: audit-panics.py <generated dir> [--builtins <builtins.rs>] [--winapi <win
    Most panic only for an unusual argument; read the line.
 
 Exits 1 if any ungated instruction is left, so a build script can stop on it, and 2 if there is
-nothing to audit or a file is missing. (Python's own status for a crash is 1 too, with a message
-on stderr; the audit itself writes nothing there.) Mnemonics are
-iced-x86's names. The gated tables are by name, so an instruction missing from them is reported
-as ungated: on the safe side.
+nothing to audit, a file is missing or tc's text isn't in a form it reads. (Python's own status
+for a crash is 1 too, with a message on stderr; the audit itself writes nothing there.) Mnemonics
+are iced-x86's names. The gated tables are by name, so an instruction missing from them is
+reported as ungated: on the safe side.
 """
 import argparse
 import collections
@@ -86,7 +87,13 @@ def sse_sse2_p6(m):
 TRAPS = {0xCC: "Int3", 0xCD: "Int", 0xCE: "Into", 0xF1: "Int1", 0xF4: "Hlt", 0x62: "Bound",
          0x6C: "Insb", 0x6D: "Insd", 0x6E: "Outsb", 0x6F: "Outsd", 0xCA: "Retf", 0xCB: "Retf"}
 PREFIXES = {0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3}
-GAP = re.compile(r'\btranslation_gap(?:_cont)?\((?:ctx, )?0x([0-9a-f]+), "((?:[^"\\]|\\.)*)"')
+# (White space: tc's text may have been through rustfmt.)
+GAP = re.compile(r'\btranslation_gap(?:_cont)?\(\s*(?:ctx,\s*)?0x([0-9a-f]+),\s*"((?:[^"\\]|\\.)*)"')
+GAP_CALL = re.compile(r"\btranslation_gap(?:_cont)?\s*\(")
+TRAP = re.compile(r"\bcall i64 @tcir_trap\(ptr %\w+, i32 (-?\d+)\)")
+TRAP_CALL = re.compile(r"\bcall\b[^\n@]*@tcir_trap\(")
+# How IR leaves at the check of code bytes the program rewrites: EXIT_GUARD (11, runtime exit_kind.rs) << 32 | address.
+GUARD = re.compile(r"%(\w+) = zext i32 (-?\d+) to i64\n\s*%\w+ = or i64 %\1, 47244640256\n")
 # cpuid's vendor string and leaf-1 signature (runtime ops/misc.rs cpuid_leaves), as IR selects.
 CPUID_LL = re.compile(r"= select i1 %\w+, i32 1970169159,")
 SSE2_LL = re.compile(r"= select i1 %\w+, i32 3881,")
@@ -98,11 +105,12 @@ def fail(why):
 
 
 def gap_mnemonic(what):
-    """iced-x86's name for a gap's instruction: "<address> <instruction>: <why>"."""
+    """iced-x86's name for a gap's instruction: "<address> <instruction>: <why>", or without the address."""
     m = re.search(r": ([A-Z][A-Za-z0-9_]*) not implemented$", what)
     if m:
         return m[1]
-    words = [w for w in what.split(":")[0].split()[1:]
+    what = re.sub(r"^(?:[0-9a-f]{4}:[0-9a-f]{4}|[0-9a-f]{8}) ", "", what)
+    words = [w for w in what.split(":")[0].split()
              if w not in ("lock", "rep", "repe", "repne", "xacquire", "xrelease", "bnd", "notrack")]
     if not words:
         return "Unknown"
@@ -124,9 +132,19 @@ def trap_mnemonic(data, at):
     return "Trap"
 
 
+def found(call, read, text, f, what):
+    """Everything `read` finds in f's text; an error when that isn't every `call`: this script no
+    longer reads what tc writes, and would report nothing where there is something."""
+    calls, got = len(call.findall(text)), read.findall(text)
+    if calls != len(got):
+        fail(f"{f}: {calls} {what}, but only {len(got)} in a form this script reads")
+    return got
+
+
 def read_ir(ir):
     """An IR crate's functions (tc/src/codegen/tcir.rs): how many were lowered, the lines of
-    unlowered.txt, the traps ({address: functions}), and the cpuid the code calls."""
+    unlowered.txt, the traps ({address: functions}), the addresses of rewritten code, and the
+    cpuid the code calls."""
     lists = []
     for name in ("lowered.txt", "unlowered.txt"):
         if not (ir / name).is_file():
@@ -134,14 +152,16 @@ def read_ir(ir):
         lists.append([line for line in (ir / name).read_text().splitlines()
                       if line.strip() and not line.startswith("#")])
     traps = collections.defaultdict(list)
+    rewritten = set()
     cpuids = collections.Counter()
     for f in sorted(ir.glob("t_*.ll")):
         text = f.read_text()
-        for a in re.findall(r"call i64 @tcir_trap\(ptr %\w+, i32 (-?\d+)\)", text):
+        for a in found(TRAP_CALL, TRAP, text, f, "traps"):
             traps[int(a) & 0xFFFFFFFF].append(f.stem.removeprefix("t_"))
+        rewritten.update(int(a) & 0xFFFFFFFF for _, a in GUARD.findall(text))
         if CPUID_LL.search(text):
             cpuids["cpuid_sse2" if SSE2_LL.search(text) else "cpuid"] += 1
-    return len(lists[0]), lists[1], traps, cpuids
+    return len(lists[0]), lists[1], traps, rewritten, cpuids
 
 
 def main():
@@ -173,7 +193,7 @@ def main():
         text = f.read_text(errors="replace")
         for c in re.findall(r"ctx\.(cpuid(?:_sse2|64)?)\(\)", text):
             cpuids[c] += 1
-        for a, what in GAP.findall(text):
+        for a, what in found(GAP_CALL, GAP, text, f, "translation gaps"):
             if what.startswith("smc: "):
                 rewritten.add(int(a, 16))
             else:
@@ -181,7 +201,8 @@ def main():
     crate = src.parent
     lowered = None
     if (crate / "ir").is_dir():
-        lowered, unlowered, traps, ir_cpuids = read_ir(crate / "ir")
+        lowered, unlowered, traps, ir_rewritten, ir_cpuids = read_ir(crate / "ir")
+        rewritten |= ir_rewritten
         cpuids += ir_cpuids
         data = [(int(f.stem, 16), f.read_bytes()) for f in crate.glob("data/*.raw")
                 if re.fullmatch(r"[0-9a-f]+", f.stem)] if traps else []
