@@ -438,12 +438,9 @@ pub fn GetHandleInformation(ctx: &mut Context, hObject: HANDLE, lpdwFlags: u32) 
         kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     }
-    crate::faked::faked!(
-        kind: "differs",
-        "kernel32",
-        "GetHandleInformation: handle flags aren't kept (HANDLE_FLAG_INHERIT and HANDLE_FLAG_PROTECT_FROM_CLOSE always 0)"
-    );
-    if lpdwFlags != 0 && !crate::guest::write_bytes(&mut ctx.memory, lpdwFlags, &0u32.to_le_bytes())
+    let flags = super::handleinfo::get_flags(hObject);
+    if lpdwFlags != 0
+        && !crate::guest::write_bytes(&mut ctx.memory, lpdwFlags, &flags.to_le_bytes())
     {
         crate::guest::bad_pointer("GetHandleInformation", lpdwFlags);
         return false;
@@ -477,12 +474,22 @@ pub fn DuplicateHandle(
     const CURRENT_THREAD: u32 = 0xffff_fffe;
     let src = hSourceHandle;
     let (target, counted) = if src == CURRENT_PROCESS_HANDLE {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "DuplicateHandle(GetCurrentProcess()): the pseudo-handle itself, not a real process handle"
-        );
-        (src, false)
+        // Wine: server/handle.c dup_handle turns GetCurrentProcess() into a real process handle.
+        let access = if dwOptions & DUPLICATE_SAME_ACCESS != 0 {
+            super::selfproc::PROCESS_ALL_ACCESS
+        } else {
+            super::selfproc::map_access(dwDesiredAccess)
+        };
+        let dup = super::selfproc::open(access);
+        if lpTargetHandle != 0
+            && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes())
+        {
+            super::selfproc::close(dup);
+            crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
+            return false;
+        }
+        super::handleinfo::set_flags(dup, u32::from(_bInheritHandle));
+        return true;
     } else if src == CURRENT_THREAD {
         // The current thread's own handle (Windows and Wine give a real one).
         (ctx.thread_handle, true)
@@ -504,9 +511,11 @@ pub fn DuplicateHandle(
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;
         }
-        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 {
+        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 && super::handleinfo::get_flags(src) & 2 == 0 {
             super::selfproc::close(src);
+            super::handleinfo::forget_flags(src);
         }
+        super::handleinfo::set_flags(dup, u32::from(_bInheritHandle));
         return true;
     } else if let Some(dup) = if dwOptions & DUPLICATE_SAME_ACCESS == 0 {
         // A mutex, semaphore or timer: a handle with the requested access (issue 1654), one
@@ -539,9 +548,11 @@ pub fn DuplicateHandle(
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;
         }
-        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 {
+        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 && super::handleinfo::get_flags(src) & 2 == 0 {
             kernel32::close(crate::HANDLE::from_raw(src));
+            super::handleinfo::forget_flags(src);
         }
+        super::handleinfo::set_flags(dup.to_raw(), u32::from(_bInheritHandle));
         return true;
     } else {
         let mut k = lock();
@@ -598,6 +609,12 @@ pub fn DuplicateHandle(
     if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 || src == CURRENT_THREAD {
         kernel32::add_ref(crate::HANDLE::from_raw(target));
     }
+    let keep_protect = if target == src {
+        super::handleinfo::get_flags(target) & 2
+    } else {
+        0
+    };
+    super::handleinfo::set_flags(target, u32::from(_bInheritHandle) | keep_protect);
     true
 }
 

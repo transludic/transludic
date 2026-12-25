@@ -2264,10 +2264,16 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         }
     }
     let raw = hObject.to_raw();
+    // Wine: server/handle.c close_handle refuses handles with HANDLE_FLAG_PROTECT_FROM_CLOSE.
+    if super::handleinfo::get_flags(raw) & 2 != 0 {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
     if always_open(raw) {
         return true;
     }
     if super::console::close_buffer(raw) || super::selfproc::close(raw) {
+        super::handleinfo::forget_flags(raw);
         return true; // a CreateConsoleScreenBuffer handle, or OpenProcess of this process
     }
     // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes
@@ -2300,6 +2306,7 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         m.remove(&hObject.to_raw());
     }
     if lock().objects.get(hObject).is_none() {
+        super::handleinfo::forget_flags(hObject.to_raw());
         let del = DELETE_ON_CLOSE
             .lock()
             .unwrap_or_else(|e| e.into_inner())

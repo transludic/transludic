@@ -262,6 +262,8 @@ mod tests_gsize;
 #[cfg(test)]
 mod tests_handle_flags;
 #[cfg(test)]
+mod tests_handle_flags_dup;
+#[cfg(test)]
 mod tests_handle_info;
 #[cfg(test)]
 mod tests_hardlink;

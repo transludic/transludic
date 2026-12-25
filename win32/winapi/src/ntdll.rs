@@ -407,7 +407,9 @@ pub fn NtQueryObject(
             if !handle_is_open(ctx, handle) {
                 return STATUS_INVALID_HANDLE;
             }
-            ctx.memory.write::<[u8; 2]>(ptr, [0, 0]); // Inherit, ProtectFromClose
+            let flags = crate::kernel32::get_flags(handle.to_raw());
+            ctx.memory
+                .write::<[u8; 2]>(ptr, [u8::from(flags & 1 != 0), u8::from(flags & 2 != 0)]);
             if used_len != 0 {
                 ctx.memory.write::<u32>(used_len, 2);
             }
