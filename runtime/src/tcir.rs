@@ -627,15 +627,6 @@ pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) 
     }
 }
 
-/// A divide error in compiled code (jit ir::Op::DivError), the state written back: Rust mode's
-/// delivery (tc func.rs func_divide_error), Context::divide_error for the div/idiv at `at`.
-/// The address to go on at: `next`, the handler having resumed after the instruction or, with
-/// no handler, the quotient and remainder truncated (as the interpreter's, interp_isa.rs
-/// divide); any other, the handler's (the compiled code leaves unwinding there). `y`: the
-/// divisor, zero-extended; `op`: the operand size in bytes, bit 8 set for idiv.
-///
-/// # Safety
-/// `st` is the `st` a compiled function was entered with.
 /// Execute a runtime call (`tcir_call`, `tcir_builtin`, `tcir_jump`, `tcir_leave`,
 /// `tcir_attention`) while armed to catch a `CallbackJump` unwind from a nested guest callback.
 /// On wasm32 (where panic=abort), runs `f` directly without `catch_unwind`.
@@ -653,14 +644,17 @@ fn catch_callback_jump(ctx: &mut Context, f: impl FnOnce(&mut Context) -> u64) -
                 unsafe { *self.0 -= 1 };
             }
         }
+        let saved_depth = ctx.depth;
         ctx.callback_unwind_depth += 1;
         let _guard = DepthGuard(&raw mut ctx.callback_unwind_depth);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ctx))) {
             Ok(word) => word,
             Err(payload) => match payload.downcast::<crate::CallbackJump>() {
                 Ok(jump) => {
+                    ctx.depth = saved_depth;
                     ctx.unwinding = false;
                     ctx.jumped = false;
+                    ctx.jump_frame = 0;
                     ctx.redirect = 0;
                     crate::exit_kind::pack(EXIT_JUMP, jump.target)
                 }
@@ -670,6 +664,15 @@ fn catch_callback_jump(ctx: &mut Context, f: impl FnOnce(&mut Context) -> u64) -
     }
 }
 
+/// A divide error in compiled code (jit ir::Op::DivError), the state written back: Rust mode's
+/// delivery (tc func.rs func_divide_error), Context::divide_error for the div/idiv at `at`.
+/// The address to go on at: `next`, the handler having resumed after the instruction or, with
+/// no handler, the quotient and remainder truncated (as the interpreter's, interp_isa.rs
+/// divide); any other, the handler's (the compiled code leaves unwinding there). `y`: the
+/// divisor, zero-extended; `op`: the operand size in bytes, bit 8 set for idiv.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_divide_error(
     st: *mut u8,
