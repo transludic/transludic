@@ -103,6 +103,8 @@ mod store_golden;
 mod store_tests;
 mod surface;
 #[cfg(test)]
+mod surface_p8_tests;
+#[cfg(test)]
 mod surface_test_data;
 #[cfg(test)]
 mod surface_tests;

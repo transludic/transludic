@@ -252,10 +252,6 @@ pub(super) fn load_surface_from_memory(
             palette,
         } => {
             let src_pal = read_palette(ctx, palette);
-            if sd.index() && src_pal.is_none() {
-                // Wine reads the NULL palette and faults.
-                return D3DERR_INVALIDCALL;
-            }
             let (off, mut src) = pixel::pixels_init(
                 sd,
                 pitch,
@@ -322,6 +318,15 @@ pub(super) fn load_surface_from_memory(
         ],
     };
     if fill_from_guest(ctx, &mut dst, &dd, bits).is_none() {
+        unlock(ctx, dst_surface);
+        return D3DERR_INVALIDCALL;
+    }
+    if sd.index()
+        && src.palette.is_none()
+        && !pixel::is_plain_copy(&dst, &dd, &src, sd, filter, color_key)
+    {
+        // Wine reads the NULL palette of a converted index source and faults; a plain copy
+        // (d3dx_load_pixels_from_pixels' "Everything matches") never looks at it.
         unlock(ctx, dst_surface);
         return D3DERR_INVALIDCALL;
     }
