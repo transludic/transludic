@@ -322,6 +322,41 @@ fn error_text(
     MMSYSERR_NOERROR
 }
 
+/// The W error-text calls: NULL text MMSYSERR_INVALPARAM, no room 0, a code without a text
+/// MMSYSERR_BADERRNUM; else the UTF-16 text, cut to `size` - 1 units and NUL-terminated.
+// Wine: dlls/winmm/waveform.c waveOutGetErrorTextW; dlls/winmm/winmm.c midiOutGetErrorTextW
+fn error_text_w(
+    ctx: &mut Context,
+    call: &str,
+    code: u32,
+    out: u32,
+    size: u32,
+    range: (u32, u32),
+) -> u32 {
+    if out == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    if size == 0 {
+        return MMSYSERR_NOERROR;
+    }
+    let Some(t) = errtext_wine::text(code, range.0, range.1) else {
+        return MMSYSERR_BADERRNUM;
+    };
+    let max_units = usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(1);
+    let mut bytes = Vec::with_capacity(t.len().min(max_units).saturating_add(1).saturating_mul(2));
+    for u in t.encode_utf16().take(max_units) {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    if !crate::guest::write_bytes(&mut ctx.memory, out, &bytes) {
+        crate::guest::bad_pointer(call, out);
+        return MMSYSERR_INVALPARAM;
+    }
+    MMSYSERR_NOERROR
+}
+
 // provenance: wine-informed dlls/winmm/waveform.c waveOutGetErrorTextA
 /// waveInGetErrorTextA: the text of an MMSYSERR or WAVERR code (waveOutGetErrorTextA's).
 // Wine: dlls/winmm/winmm.spec waveInGetErrorTextA = waveOutGetErrorTextA
@@ -337,6 +372,20 @@ pub fn waveInGetErrorTextA(ctx: &mut Context, mmrError: u32, pszText: u32, cchTe
     )
 }
 
+/// waveInGetErrorTextW: UTF-16 text of an MMSYSERR or WAVERR code.
+// Wine: dlls/winmm/winmm.spec waveInGetErrorTextW = waveOutGetErrorTextW
+#[win32_derive::dllexport]
+pub fn waveInGetErrorTextW(ctx: &mut Context, mmrError: u32, pszText: u32, cchText: u32) -> u32 {
+    error_text_w(
+        ctx,
+        "waveInGetErrorTextW",
+        mmrError,
+        pszText,
+        cchText,
+        (32, 35),
+    )
+}
+
 // provenance: wine-informed dlls/winmm/waveform.c waveOutGetErrorTextA
 /// waveOutGetErrorTextA: the text of an MMSYSERR or WAVERR code.
 // Wine: dlls/winmm/waveform.c waveOutGetErrorTextA
@@ -345,6 +394,20 @@ pub fn waveOutGetErrorTextA(ctx: &mut Context, mmrError: u32, pszText: u32, cchT
     error_text(
         ctx,
         "waveOutGetErrorTextA",
+        mmrError,
+        pszText,
+        cchText,
+        (32, 35),
+    )
+}
+
+/// waveOutGetErrorTextW: UTF-16 text of an MMSYSERR or WAVERR code.
+// Wine: dlls/winmm/waveform.c waveOutGetErrorTextW
+#[win32_derive::dllexport]
+pub fn waveOutGetErrorTextW(ctx: &mut Context, mmrError: u32, pszText: u32, cchText: u32) -> u32 {
+    error_text_w(
+        ctx,
+        "waveOutGetErrorTextW",
         mmrError,
         pszText,
         cchText,
@@ -543,6 +606,16 @@ pub fn midiOutGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pmoc: u32, _cbmoc
     MMSYSERR_BADDEVICEID
 }
 
+/// midiOutGetDevCapsW: NULL caps MMSYSERR_INVALPARAM; no device: MMSYSERR_BADDEVICEID.
+// Wine: dlls/winmm/winmm.c midiOutGetDevCapsW
+#[win32_derive::dllexport]
+pub fn midiOutGetDevCapsW(_ctx: &mut Context, _uDeviceID: u32, pmoc: u32, _cbmoc: u32) -> u32 {
+    if pmoc == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    MMSYSERR_BADDEVICEID
+}
+
 // provenance: wine-informed dlls/winmm/winmm.c midiOutOpen
 /// midiOutOpen: the handle zeroed first; a bad callback as WINMM_CheckCallback; then no device:
 /// MMSYSERR_BADDEVICEID, the MIDI mapper included. Wine 12 answers the mapper with
@@ -679,6 +752,127 @@ pub fn midiInOpen(
         return r;
     }
     MMSYSERR_BADDEVICEID
+}
+
+/// midiInGetDevCapsA: NULL caps MMSYSERR_INVALPARAM; no MIDI input device: MMSYSERR_BADDEVICEID.
+// Wine: dlls/winmm/winmm.c midiInGetDevCapsA -> midiInGetDevCapsW
+#[win32_derive::dllexport]
+pub fn midiInGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pmic: u32, _cbmic: u32) -> u32 {
+    if pmic == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    MMSYSERR_BADDEVICEID
+}
+
+/// midiInGetDevCapsW: NULL caps MMSYSERR_INVALPARAM; no MIDI input device: MMSYSERR_BADDEVICEID.
+// Wine: dlls/winmm/winmm.c midiInGetDevCapsW
+#[win32_derive::dllexport]
+pub fn midiInGetDevCapsW(_ctx: &mut Context, _uDeviceID: u32, pmic: u32, _cbmic: u32) -> u32 {
+    if pmic == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    MMSYSERR_BADDEVICEID
+}
+
+/// midiInStart: no MIDI input handle exists: MMSYSERR_INVALHANDLE.
+// Wine: dlls/winmm/winmm.c midiInStart
+#[win32_derive::dllexport]
+pub fn midiInStart(_ctx: &mut Context, _hmi: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+/// midiInStop: no MIDI input handle exists: MMSYSERR_INVALHANDLE.
+// Wine: dlls/winmm/winmm.c midiInStop
+#[win32_derive::dllexport]
+pub fn midiInStop(_ctx: &mut Context, _hmi: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+/// midiInReset: no MIDI input handle exists: MMSYSERR_INVALHANDLE.
+// Wine: dlls/winmm/winmm.c midiInReset
+#[win32_derive::dllexport]
+pub fn midiInReset(_ctx: &mut Context, _hmi: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+/// midiInPrepareHeader: no MIDI input handle exists: MMSYSERR_INVALHANDLE.
+// Wine: dlls/winmm/winmm.c midiInPrepareHeader
+#[win32_derive::dllexport]
+pub fn midiInPrepareHeader(_ctx: &mut Context, _hmi: u32, _pmh: u32, _cbmh: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+/// midiInUnprepareHeader: no MIDI input handle exists: MMSYSERR_INVALHANDLE.
+// Wine: dlls/winmm/winmm.c midiInUnprepareHeader
+#[win32_derive::dllexport]
+pub fn midiInUnprepareHeader(_ctx: &mut Context, _hmi: u32, _pmh: u32, _cbmh: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+/// midiInAddBuffer: no MIDI input handle exists: MMSYSERR_INVALHANDLE.
+// Wine: dlls/winmm/winmm.c midiInAddBuffer
+#[win32_derive::dllexport]
+pub fn midiInAddBuffer(_ctx: &mut Context, _hmi: u32, _pmh: u32, _cbmh: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+/// midiInGetID: NULL output pointer MMSYSERR_INVALPARAM; else MMSYSERR_INVALHANDLE.
+// Wine: dlls/winmm/winmm.c midiInGetID
+#[win32_derive::dllexport]
+pub fn midiInGetID(_ctx: &mut Context, _hmi: u32, puDeviceID: u32) -> u32 {
+    if puDeviceID == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    MMSYSERR_INVALHANDLE
+}
+
+/// midiInMessage: no MIDI input handle exists: MMSYSERR_INVALHANDLE.
+// Wine: dlls/winmm/winmm.c midiInMessage
+#[win32_derive::dllexport]
+pub fn midiInMessage(_ctx: &mut Context, _hmi: u32, _uMsg: u32, _dw1: u32, _dw2: u32) -> u32 {
+    MMSYSERR_INVALHANDLE
+}
+
+/// midiOutGetErrorTextW: UTF-16 text of an MMSYSERR or MIDIERR code.
+// Wine: dlls/winmm/winmm.c midiOutGetErrorTextW
+#[win32_derive::dllexport]
+pub fn midiOutGetErrorTextW(ctx: &mut Context, mmrError: u32, pszText: u32, cchText: u32) -> u32 {
+    error_text_w(
+        ctx,
+        "midiOutGetErrorTextW",
+        mmrError,
+        pszText,
+        cchText,
+        (64, 71),
+    )
+}
+
+/// midiInGetErrorTextA: ANSI text of an MMSYSERR or MIDIERR code.
+// Wine: dlls/winmm/winmm.spec midiInGetErrorTextA = midiOutGetErrorTextA
+#[win32_derive::dllexport]
+pub fn midiInGetErrorTextA(ctx: &mut Context, mmrError: u32, pszText: u32, cchText: u32) -> u32 {
+    error_text(
+        ctx,
+        "midiInGetErrorTextA",
+        mmrError,
+        pszText,
+        cchText,
+        (64, 71),
+    )
+}
+
+/// midiInGetErrorTextW: UTF-16 text of an MMSYSERR or MIDIERR code.
+// Wine: dlls/winmm/winmm.spec midiInGetErrorTextW = midiOutGetErrorTextW
+#[win32_derive::dllexport]
+pub fn midiInGetErrorTextW(ctx: &mut Context, mmrError: u32, pszText: u32, cchText: u32) -> u32 {
+    error_text_w(
+        ctx,
+        "midiInGetErrorTextW",
+        mmrError,
+        pszText,
+        cchText,
+        (64, 71),
+    )
 }
 
 #[cfg(test)]
