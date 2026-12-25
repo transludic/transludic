@@ -269,7 +269,7 @@ pub enum Object {
     Mutex(Mutex),
     Semaphore(Semaphore),
     Timer(Timer),
-    File(host::fs::File),
+    File(SharedFile),
     FindHandle(crate::kernel32::FindHandle),
     FileMapping(crate::kernel32::FileMapping),
     /// An anonymous pipe's end (pipe.rs).
@@ -644,8 +644,91 @@ pub fn add_ref(handle: HANDLE) {
     }
 }
 
+/// An open file, shared so I/O runs outside `kernel32::STATE` (rank 40) and `WINAPI_GIL` (rank 20)
+/// under its own ranked lock (`lock_audit::FILE = 45`).
+#[derive(Clone)]
+pub struct SharedFile(Arc<std::sync::Mutex<host::fs::File>>);
+
+/// Guard holding a `SharedFile` mutex audited at `lock_audit::FILE` (rank 45).
+pub struct SharedFileGuard<'a> {
+    guard: std::sync::MutexGuard<'a, host::fs::File>,
+    _audit: crate::gil::lock_audit::Guard,
+}
+
+impl std::ops::Deref for SharedFileGuard<'_> {
+    type Target = host::fs::File;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for SharedFileGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl From<host::fs::File> for SharedFile {
+    fn from(file: host::fs::File) -> Self {
+        SharedFile(Arc::new(std::sync::Mutex::new(file)))
+    }
+}
+
+impl SharedFile {
+    /// Lock the underlying host file at `lock_audit::FILE` (rank 45).
+    pub fn get(&self) -> SharedFileGuard<'_> {
+        let _audit = crate::gil::lock_audit::push(crate::gil::lock_audit::FILE, "SharedFile");
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        SharedFileGuard { guard, _audit }
+    }
+
+    /// The whole seek-to-end and restore must be atomic with respect to parallel I/O.
+    pub(super) fn size(&self) -> u64 {
+        use std::io::{Seek, SeekFrom};
+        let mut file = self.get();
+        let pos = file.stream_position().unwrap_or(0);
+        let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(pos));
+        len
+    }
+
+    pub fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        self.get().set_len(len)
+    }
+}
+
+impl std::io::Read for SharedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.get().read(buf)
+    }
+}
+
+impl std::io::Write for SharedFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.get().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.get().flush()
+    }
+}
+
+impl std::io::Seek for SharedFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.get().seek(pos)
+    }
+}
+
 /// CloseHandle: drop the object with its last handle (a running thread keeps its own).
 pub fn close(handle: HANDLE) -> bool {
+    close_deferred(handle, &mut None)
+}
+
+/// Detach a last file reference for `CloseHandle`. The caller finishes removing the handle's
+/// metadata before dropping the host file outside `kernel32::STATE` and `WINAPI_GIL`.
+pub(super) fn close_deferred(handle: HANDLE, deferred: &mut Option<Object>) -> bool {
     let mut k = lock();
     // An alias (OpenMutex & co. with less than all access) goes, and its object loses a reference.
     let handle = k.objects.remove_alias(handle).unwrap_or(handle);
@@ -661,12 +744,12 @@ pub fn close(handle: HANDLE) -> bool {
             let shared = match k.objects.remove(handle) {
                 Some(Object::FileMapping(m)) => {
                     let (file, shared) = (m.file(), m.shared_memory());
-                    super::vista::release_mapped_file(&mut k.objects, file);
+                    *deferred = super::vista::release_mapped_file(&mut k.objects, file);
                     shared
                 }
                 // A file a mapping was made of stays open for the mapping (issue 1084).
                 Some(file @ Object::File(_)) => {
-                    drop(super::vista::keep_mapped_file(&mut k.objects, handle, file));
+                    *deferred = super::vista::keep_mapped_file(&mut k.objects, handle, file);
                     None
                 }
                 // A grant it holds goes with it: its thread is released by other events again

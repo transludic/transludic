@@ -89,7 +89,7 @@ pub fn ReadFileEx(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     // Wine: dlls/kernelbase/file.c ReadFileEx: no OVERLAPPED is ERROR_INVALID_PARAMETER.
     if lpOverlapped == 0 {
         set_last_error(87); // ERROR_INVALID_PARAMETER
@@ -125,20 +125,13 @@ pub fn ReadFileEx(
         crate::guest::bad_pointer("ReadFileEx", lpBuffer);
         return false;
     };
-    let mut total = 0;
-    let mut error = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) => {
-                log::warn!("ReadFileEx({hFile:?}): {err}");
-                error = 0x1f; // ERROR_GEN_FAILURE
-                break;
-            }
-        }
-    }
-    drop(kernel32);
+    let (total, result) = super::file::read_host(file.clone(), kernel32, hFile, buf, false);
+    let error = if let Some(err) = result {
+        log::warn!("ReadFileEx({hFile:?}): {err}");
+        0x1f_u32 // ERROR_GEN_FAILURE
+    } else {
+        0
+    };
     crate::idle::progress(crate::idle::Progress::Read);
     // Reading at or past the end: ERROR_HANDLE_EOF, and no completion routine.
     if total == 0 && nNumberOfBytesToRead != 0 && error == 0 {

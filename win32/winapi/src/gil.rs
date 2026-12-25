@@ -508,6 +508,7 @@ impl Drop for Enter {
         if let Some(name) = self.name {
             leave_parallel(name);
         } else {
+            suspend_before_guest();
             held::event(held::RETURN);
             if WAITING.load(Ordering::Relaxed) != 0 {
                 time_slice();
@@ -520,6 +521,9 @@ impl Drop for Enter {
 fn leave_parallel(name: &'static str) {
     // Let go only on the outermost return (1 -> 0), never at a DEPTH already 0.
     let d = DEPTH.get();
+    if d == 1 {
+        suspend_before_guest();
+    }
     DEPTH.set(d.saturating_sub(1));
     if d == 1 {
         release();
@@ -954,6 +958,7 @@ fn guest_enter() -> u32 {
     lock_audit::assert_none_held("gil::guest_enter");
     let d = DEPTH.get();
     if d > 0 {
+        suspend_before_guest();
         DEPTH.set(0);
         release();
     }
@@ -1324,7 +1329,26 @@ thread_local! {
     pub(crate) static ACQUIRES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    // A thread suspended during a host I/O operation must finish releasing its handle/open
+    // reservation before it parks (par4-astra 772b00ff7).
+    static SUSPEND_ON_RETURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// With the lock still held, before returning to guest code or calling it back.
+#[inline]
+fn suspend_before_guest() {
+    if SUSPEND_ON_RETURN.get() {
+        SUSPEND_ON_RETURN.set(false);
+        hold_suspended();
+    }
+}
+
 fn acquire() {
+    acquire_inner(false);
+}
+
+fn acquire_inner(finishing_io: bool) {
     #[cfg(test)]
     ACQUIRES.set(ACQUIRES.get() + 1);
     loop {
@@ -1340,7 +1364,10 @@ fn acquire() {
         ACQUIRING.set(true);
         let suspended = crate::hooks::self_suspended();
         ACQUIRING.set(false);
-        if !suspended {
+        if suspended && finishing_io {
+            SUSPEND_ON_RETURN.set(true);
+        }
+        if !suspended || finishing_io {
             OWN.set(true);
             owner::set(true);
             // Running again (trace::LastCall::state): acquire_turn notes it in turn mode, the
@@ -1471,6 +1498,17 @@ pub fn threaded() -> bool {
 /// deterministic turns `f` doesn't block: the virtual clock's sleeps return at once. It runs,
 /// then the turn goes round.)
 pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    blocking_inner(f, false)
+}
+
+/// A host operation with a live file reservation. On reacquiring the lock,
+/// complete the I/O and release the reservation before honoring `SuspendThread`.
+/// Ordinary waits (including waiting to acquire a reservation) still park.
+pub(crate) fn blocking_io<R>(f: impl FnOnce() -> R) -> R {
+    blocking_inner(f, true)
+}
+
+fn blocking_inner<R>(f: impl FnOnce() -> R, finishing_io: bool) -> R {
     lock_audit::assert_none_held("gil::blocking");
     // `f` is marked on every path (`owns_turn` is false inside it), in release builds nothing.
     let f = || owner::closure(f);
@@ -1487,7 +1525,7 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     release();
     crate::trace::note_state(2);
     let r = f();
-    acquire();
+    acquire_inner(finishing_io);
     r
 }
 

@@ -161,6 +161,8 @@ pub use namedpipe_call::*;
 #[cfg(test)]
 mod nolock_cs_tests;
 #[cfg(test)]
+mod nolock_file_tests;
+#[cfg(test)]
 mod nolock_heap_vm_tests;
 #[cfg(test)]
 mod nolock_sync_tests;

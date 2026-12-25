@@ -46,7 +46,7 @@ fn a_read_waiting_for_a_download_lets_the_mixer_thread_run() {
                 std::env::temp_dir().join(format!("winapi-fetch-{}-slow", std::process::id()));
             std::fs::write(&path, &data).unwrap();
             let file = host::fs::OpenOptions::new().read(true).open(&path).unwrap();
-            let h = lock().objects.add(Object::File(file));
+            let h = lock().objects.add(Object::File(file.into()));
 
             let (passes, stop) = (
                 Arc::new(AtomicU32::new(0)),
@@ -104,7 +104,7 @@ fn fixture(tag: &str) -> (Context, std::path::PathBuf, Vec<u8>, crate::HANDLE) {
     let path = std::env::temp_dir().join(format!("winapi-fetch-{}-{tag}", std::process::id()));
     std::fs::write(&path, &data).unwrap();
     let file = host::fs::OpenOptions::new().read(true).open(&path).unwrap();
-    let h = lock().objects.add(Object::File(file));
+    let h = lock().objects.add(Object::File(file.into()));
     (ctx, path, data, h)
 }
 

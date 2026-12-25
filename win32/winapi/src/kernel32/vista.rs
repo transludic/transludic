@@ -719,18 +719,20 @@ pub fn FreeResource(_ctx: &mut Context, hResData: u32) -> bool {
 
 // --- files ----------------------------------------------------------------------------------
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool {
-    let mut k = lock();
-    let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
+    let k = super::lock_io(hFile.to_raw());
+    let Some(Object::File(file)) = k.objects.get(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
-    let pos = file.stream_position().unwrap_or(0);
-    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-    let _ = file.seek(SeekFrom::Start(pos));
+    let file = file.clone();
+    let waiting = super::file::start_io_wait(hFile.to_raw());
     drop(k);
+    let len = super::file::host_io(|| file.size());
+    drop(waiting);
+    super::file::finish_nolock_io();
     ctx.memory.write::<u64>(lpFileSize, len);
     true
 }
@@ -738,7 +740,7 @@ pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool 
 /// liDistanceToMove is a LARGE_INTEGER passed by value: two stack slots.
 // Wine: dlls/kernelbase/file.c SetFilePointerEx (NtSetInformationFile FilePositionInformation;
 // I/O on a synchronous handle is serialized: lock_io)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetFilePointerEx(
     ctx: &mut Context,
     hFile: HANDLE,
@@ -757,14 +759,18 @@ pub fn SetFilePointerEx(
             return false;
         }
     };
-    let mut k = super::file::lock_io(hFile.to_raw());
-    let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
+    let k = super::file::lock_io(hFile.to_raw());
+    let Some(Object::File(file)) = k.objects.get(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
-    let r = file.seek(from);
+    let file = file.clone();
+    let waiting = super::file::start_io_wait(hFile.to_raw());
     drop(k);
+    let r = super::file::host_io(|| file.get().seek(from));
+    drop(waiting);
+    super::file::finish_nolock_io();
     match r {
         Ok(pos) => {
             if lpNewFilePointer != 0 {
@@ -1006,14 +1012,19 @@ pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u
     if unique != 0 {
         return (format!("{base}{unique:X}.tmp"), unique);
     }
-    let mut last = LAST_TEMP.lock().unwrap_or_else(|e| e.into_inner());
-    let mut num = (crate::idle::clock_ns().checked_div(1_000_000).unwrap_or(0) as u32) & 0xffff;
-    if last.wrapping_sub(num) < 10 {
-        num = last.wrapping_add(1);
-    }
-    if num == 0 {
-        num = 1;
-    }
+    // Release LAST_TEMP before calling create_file so blocking host opens never hold a
+    // mutex across create_file / gil::blocking (par4-astra 4076f765b).
+    let num = {
+        let last = *LAST_TEMP.lock().unwrap_or_else(|e| e.into_inner());
+        let mut num = (crate::idle::clock_ns().checked_div(1_000_000).unwrap_or(0) as u32) & 0xffff;
+        if last.wrapping_sub(num) < 10 {
+            num = last.wrapping_add(1);
+        }
+        if num == 0 {
+            num = 1;
+        }
+        num
+    };
     let mut unique = num;
     loop {
         let name = format!("{base}{unique:X}.tmp");
@@ -1026,7 +1037,7 @@ pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u
         );
         if !h.is_invalid() {
             super::event::close(h);
-            *last = unique;
+            *LAST_TEMP.lock().unwrap_or_else(|e| e.into_inner()) = unique;
             return (name, unique);
         }
         let err = kernel32::last_error();
@@ -1155,7 +1166,10 @@ pub(super) fn keep_mapped_file(
 
 /// A mapping (made of the file `file`) was closed: a file kept only for mappings goes when the
 /// last of them does.
-pub(super) fn release_mapped_file(objects: &mut crate::handle::Handles<Object>, file: HANDLE) {
+pub(super) fn release_mapped_file(
+    objects: &mut crate::handle::Handles<Object>,
+    file: HANDLE,
+) -> Option<Object> {
     let mut kept = KEPT_FILES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1164,10 +1178,10 @@ pub(super) fn release_mapped_file(objects: &mut crate::handle::Handles<Object>, 
             .iter()
             .any(|(_, o)| matches!(o, Object::FileMapping(m) if m.file == file))
     {
-        return;
+        return None;
     }
     kept.retain(|&k| k != file);
-    objects.remove(file);
+    objects.remove(file)
 }
 
 impl FileMapping {
@@ -1471,10 +1485,15 @@ fn create_file_mapping(
         set_last_error(0);
         return h;
     }
+    if dwMaximumSizeHigh == 0 && dwMaximumSizeLow == 0 {
+        // The size query below uses the file position. Wait before looking up the name, which
+        // another thread could claim while we wait (par4-astra 5e62ebab2).
+        drop(super::lock_io(hFile.to_raw()));
+    }
     if let Some(h) = existing_mapping(&name) {
         return h;
     }
-    let mut k = lock();
+    let mut k = super::lock_io(hFile.to_raw());
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         log::warn!("CreateFileMappingA({hFile:?}): only file-backed mappings are supported");
         drop(k);
@@ -1482,14 +1501,7 @@ fn create_file_mapping(
         return HANDLE::null();
     };
     let max = (dwMaximumSizeHigh as u64) << 32 | dwMaximumSizeLow as u64;
-    let size = if max != 0 {
-        max
-    } else {
-        let pos = file.stream_position().unwrap_or(0);
-        let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-        let _ = file.seek(SeekFrom::Start(pos));
-        len
-    };
+    let size = if max != 0 { max } else { file.size() };
     const SEC_IMAGE: u32 = 0x0100_0000;
     let image = flProtect & SEC_IMAGE != 0;
     if image {
@@ -1528,7 +1540,10 @@ pub fn MapViewOfFile(
     dwNumberOfBytesToMap: u32,
 ) -> u32 {
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
-    let mut k = lock();
+    let mut k = super::file::lock_io_for(|k| match k.objects.get(hFileMappingObject) {
+        Some(Object::FileMapping(m)) if m.memory.is_none() => Some(m.file.to_raw()),
+        _ => None,
+    });
     let Some(Object::FileMapping(m)) = k.objects.get(hFileMappingObject) else {
         log::warn!("MapViewOfFile({hFileMappingObject:?}): not a file mapping");
         drop(k);
@@ -1572,7 +1587,6 @@ pub fn MapViewOfFile(
     };
     // (The address range is taken only once the view is certain: no early return after it.)
     let addr = super::state::mappings().alloc(desc.clone(), len.max(1));
-    let pos = file.stream_position().unwrap_or(0);
     // (The mapping allocator handed out [addr, addr+len): guest memory, so the slice is
     // there; taken checked all the same, issue 1086.)
     let Some(buf) = crate::guest::bytes_mut(&mut ctx.memory, addr, len as usize) else {
@@ -1582,6 +1596,8 @@ pub fn MapViewOfFile(
         return 0;
     };
     buf.fill(0);
+    let mut file = file.get();
+    let pos = file.stream_position().unwrap_or(0);
     let _ = file.seek(SeekFrom::Start(offset));
     let mut total = 0;
     while total < buf.len() {
@@ -1591,6 +1607,7 @@ pub fn MapViewOfFile(
         }
     }
     let _ = file.seek(SeekFrom::Start(pos));
+    drop(file);
     drop(k);
     VIEWS
         .lock()
