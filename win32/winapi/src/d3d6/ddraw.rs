@@ -902,6 +902,7 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (DDSURFACEDESC2 *surface_desc; struct IDirectDrawSurface4 **surface; IUnknown *outer)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_CreateSurface
     #[win32_derive::dllexport]
     pub fn CreateSurface(
         ctx: &mut Context,
@@ -940,6 +941,7 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (DWORD flags; DDSURFACEDESC2 *surface_desc; void *ctx; LPDDENUMMODESCALLBACK2 cb)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_EnumDisplayModes
     #[win32_derive::dllexport]
     pub fn EnumDisplayModes(
         ctx: &mut Context,
@@ -1006,6 +1008,7 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (struct IDirectDrawSurface4 **surface)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_GetGDISurface
     #[win32_derive::dllexport]
     pub fn GetGDISurface(ctx: &mut Context, this: u32, surface: u32) -> u32 {
         note("IDirectDraw4::GetGDISurface");

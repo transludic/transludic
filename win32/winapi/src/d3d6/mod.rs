@@ -921,7 +921,7 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
             // Wine: dlls/ddraw/surface.c ddraw_surface_create: without DDSCAPS_COMPLEX a mipmap
             // surface has 1 level; with DDSCAPS_COMPLEX the default mip count stops when either
             // dimension reaches 1 (ddraw2.c:7687-7690: 128x32 -> 6 levels).
-            let full = (32 - w.min(h).max(1).leading_zeros()).max(1);
+            let full = 32u32.saturating_sub(w.min(h).max(1).leading_zeros()).max(1);
             if flags & DDSD_MIPMAPCOUNT != 0 {
                 mip_count.clamp(1, full)
             } else {

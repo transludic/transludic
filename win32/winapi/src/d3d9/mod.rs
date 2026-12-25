@@ -2487,10 +2487,10 @@ fn surface_copy(
             && t < b
             && r <= w
             && b <= h
-            && l % bw == 0
-            && t % bh == 0
-            && (r % bw == 0 || r == w)
-            && (b % bh == 0 || b == h)
+            && l.checked_rem(bw) == Some(0)
+            && t.checked_rem(bh) == Some(0)
+            && (r.checked_rem(bw) == Some(0) || r == w)
+            && (b.checked_rem(bh) == Some(0) || b == h)
     };
     let (w, h) = (r.checked_sub(l)?, b.checked_sub(t)?);
     if !inside(l, t, r, b, src) || !inside(dx, dy, dx.checked_add(w)?, dy.checked_add(h)?, dst) {
@@ -2668,8 +2668,8 @@ fn lock_extent(format: u32, width: u32, height: u32, r: [i32; 4]) -> [u32; 4] {
     let (l, t) = (c(r[0], width), c(r[1], height));
     let (rr, b) = (c(r[2], width).max(l), c(r[3], height).max(t));
     [
-        l / bw * bw,
-        t / bh * bh,
+        l.checked_div(bw).unwrap_or(0).saturating_mul(bw),
+        t.checked_div(bh).unwrap_or(0).saturating_mul(bh),
         rr.div_ceil(bw).saturating_mul(bw).min(width),
         b.div_ceil(bh).saturating_mul(bh).min(height),
     ]
@@ -4422,7 +4422,7 @@ pub mod IDirect3D9 {
             bb.unlockable = pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0;
             backbuffers.push(create_implicit(ctx, Kind::Surface, bb));
         }
-        let backbuffer = backbuffers[0];
+        let backbuffer = backbuffers.first().copied().unwrap_or(0);
         let depth = if pp[9] != 0 {
             let mut ds = surface(
                 pp[0],
@@ -4815,10 +4815,9 @@ pub mod IDirect3DDevice9 {
                 DESKTOP
             };
             st.objects.get(&_pCursorBitmap).is_some_and(|o| {
-                let pow2 = |v: u32| v > 0 && v & (v - 1) == 0;
                 o.format == D3DFMT_A8R8G8B8
-                    && pow2(o.width)
-                    && pow2(o.height)
+                    && o.width.is_power_of_two()
+                    && o.height.is_power_of_two()
                     && o.width <= mode_w
                     && o.height <= mode_h
             })
@@ -6292,9 +6291,13 @@ pub mod IDirect3DDevice9 {
             let idx = RenderTargetIndex as usize;
             if this != 0 && this != st.device {
                 let rts = st.device_rts.entry(this).or_insert([0; 4]);
-                std::mem::replace(&mut rts[idx], pRenderTarget)
+                rts.get_mut(idx)
+                    .map_or(0, |slot| std::mem::replace(slot, pRenderTarget))
             } else {
-                let old = std::mem::replace(&mut st.render_targets[idx], pRenderTarget);
+                let old = st
+                    .render_targets
+                    .get_mut(idx)
+                    .map_or(0, |slot| std::mem::replace(slot, pRenderTarget));
                 if this != 0 {
                     let cur = st.render_targets;
                     st.device_rts.insert(this, cur);
@@ -6307,6 +6310,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD RenderTargetIndex; IDirect3DSurface9** ppRenderTarget)
+    // Wine: dlls/d3d9/device.c d3d9_device_GetRenderTarget
     #[win32_derive::dllexport]
     pub fn GetRenderTarget(
         ctx: &mut Context,
@@ -6327,12 +6331,14 @@ pub mod IDirect3DDevice9 {
         }
         let st = lock();
         let idx = RenderTargetIndex as usize;
+        let def_rt = st.render_targets.get(idx).copied().unwrap_or(0);
         let rt = if this != 0 {
             st.device_rts
                 .get(&this)
-                .map_or(st.render_targets[idx], |r| r[idx])
+                .and_then(|r| r.get(idx).copied())
+                .unwrap_or(def_rt)
         } else {
-            st.render_targets[idx]
+            def_rt
         };
         drop(st);
         out_ref(ctx, ppRenderTarget, rt)
@@ -9029,6 +9035,7 @@ pub mod IDirect3DVolume9 {
     }
 
     /// HRESULT (D3DLOCKED_BOX *locked_box; const D3DBOX *box; DWORD flags)
+    // Wine: dlls/d3d9/volume.c d3d9_volume_LockBox
     #[win32_derive::dllexport]
     pub fn LockBox(ctx: &mut Context, this: u32, locked_box: u32, box_: u32, flags: u32) -> u32 {
         note("IDirect3DVolume9::LockBox");
@@ -10158,6 +10165,7 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// HRESULT (UINT level; D3DLOCKED_BOX *locked_box; const D3DBOX *box; DWORD flags)
+    // Wine: dlls/d3d9/texture.c d3d9_texture_3d_LockBox
     #[win32_derive::dllexport]
     pub fn LockBox(
         ctx: &mut Context,

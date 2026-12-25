@@ -1533,7 +1533,7 @@ impl Gpu {
         let lod_key = if mip == 0 {
             base << 16
         } else {
-            (s[ss::MAXMIPLEVEL].max(base) + 1) | (1 << 31)
+            s[ss::MAXMIPLEVEL].max(base).saturating_add(1) | (1 << 31)
         };
         let key = [
             (lin(s[ss::MAGFILTER]) || aniso > 1) as u32,

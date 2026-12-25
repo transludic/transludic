@@ -244,12 +244,13 @@ pub struct DataFormatObj {
 
 fn guid_bytes(g: &GUID) -> [u8; 16] {
     let (d1, d2, d3, d4) = g.0;
-    let mut b = [0u8; 16];
-    b[0..4].copy_from_slice(&d1.to_le_bytes());
-    b[4..6].copy_from_slice(&d2.to_le_bytes());
-    b[6..8].copy_from_slice(&d3.to_le_bytes());
-    b[8..16].copy_from_slice(&d4);
-    b
+    let [a0, a1, a2, a3] = d1.to_le_bytes();
+    let [b0, b1] = d2.to_le_bytes();
+    let [c0, c1] = d3.to_le_bytes();
+    let [e0, e1, e2, e3, e4, e5, e6, e7] = d4;
+    [
+        a0, a1, a2, a3, b0, b1, c0, c1, e0, e1, e2, e3, e4, e5, e6, e7,
+    ]
 }
 
 /// A parsed DIDATAFORMAT stored by IDirectInputDevice::SetDataFormat.
@@ -1147,7 +1148,9 @@ pub mod IDirectInputDevice {
                                 && let Some(&val) = axes.get(a)
                                 && let Some(dst) = buf.get_mut(obj.ofs..obj.ofs.saturating_add(4))
                             {
-                                dst.copy_from_slice(&val.to_le_bytes());
+                                for (d, s) in dst.iter_mut().zip(val.to_le_bytes()) {
+                                    *d = s;
+                                }
                             }
                         } else if obj.ty & DIDFT_BUTTON != 0 && obj.guid.is_none_or(|g| g == g_btn)
                         {
@@ -1173,7 +1176,7 @@ pub mod IDirectInputDevice {
                 if obj.ty & DIDFT_POV != 0
                     && let Some(dst) = buf.get_mut(obj.ofs..obj.ofs.saturating_add(4))
                 {
-                    dst.copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+                    dst.fill(0xff);
                 }
             }
         } else {
@@ -1190,9 +1193,11 @@ pub mod IDirectInputDevice {
                 DeviceKind::Mouse => {
                     let ((dx, dy), buttons) = input.mouse.take_state();
                     // DIMOUSESTATE: lX, lY, lZ, then rgbButtons.
-                    for (ofs, value) in [(0, dx), (4, dy), (8, 0)] {
-                        if let Some(dst) = buf.get_mut(ofs..ofs + 4) {
-                            dst.copy_from_slice(&value.to_le_bytes());
+                    for (ofs, value) in [(0usize, dx), (4, dy), (8, 0)] {
+                        if let Some(dst) = buf.get_mut(ofs..ofs.saturating_add(4)) {
+                            for (d, s) in dst.iter_mut().zip(value.to_le_bytes()) {
+                                *d = s;
+                            }
                         }
                     }
                     for (index, &button) in buttons.iter().enumerate() {
@@ -1312,7 +1317,7 @@ pub mod IDirectInputDevice {
             return E_POINTER;
         };
         let u32_at = |b: &[u8], off: usize| -> u32 {
-            b.get(off..off + 4)
+            b.get(off..off.saturating_add(4))
                 .and_then(|s| <[u8; 4]>::try_from(s).ok())
                 .map_or(0, u32::from_le_bytes)
         };

@@ -498,7 +498,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
                 gl.tex_storage_2d(target, 1, format::GL_RGBA8, 1, 1);
                 for f in 0..6u32 {
                     gl.tex_sub_image_2d(
-                        TEXTURE_CUBE_MAP_POSITIVE_X + f,
+                        TEXTURE_CUBE_MAP_POSITIVE_X.wrapping_add(f),
                         0,
                         0,
                         0,
@@ -1406,8 +1406,8 @@ impl Backend {
                     );
                 }
                 if let Some(s) = self.stats.as_mut() {
-                    s.tex_uploads += 1;
-                    s.tex_bytes += part_rect.len() as u64;
+                    s.tex_uploads = s.tex_uploads.saturating_add(1);
+                    s.tex_bytes = s.tex_bytes.saturating_add(part_rect.len() as u64);
                 }
                 self.cache.active = Some(UPLOAD_UNIT);
                 continue;
@@ -1968,7 +1968,7 @@ impl Backend {
                     && tx.base_level != base
                 {
                     if cache.active != Some(i as u32) {
-                        gl.active_texture(TEXTURE0 + i as u32);
+                        gl.active_texture(TEXTURE0.wrapping_add(i as u32));
                         cache.active = Some(i as u32);
                     }
                     gl.tex_parameter_i32(target, TEXTURE_BASE_LEVEL, base as i32);
@@ -3151,7 +3151,9 @@ impl Backend {
                     for &(idx, bits) in &p.vs_defs {
                         let base = (idx as usize).saturating_mul(4);
                         if let Some(dst) = c.get_mut(base..base.saturating_add(4)) {
-                            dst.copy_from_slice(&bits);
+                            for (d, s) in dst.iter_mut().zip(bits) {
+                                *d = s;
+                            }
                         }
                     }
                 }
@@ -3185,7 +3187,9 @@ impl Backend {
                     for &(idx, bits) in &p.ps_defs {
                         let base = (idx as usize).saturating_mul(4);
                         if let Some(dst) = c.get_mut(base..base.saturating_add(4)) {
-                            dst.copy_from_slice(&bits);
+                            for (d, s) in dst.iter_mut().zip(bits) {
+                                *d = s;
+                            }
                         }
                     }
                 }

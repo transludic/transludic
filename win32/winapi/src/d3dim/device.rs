@@ -219,7 +219,13 @@ fn fixup_texture_alpha_op(id: u32) {
         surface_of(addr).is_none_or(|(s, _)| s.borrow().desc.ddpfPixelFormat.dwRGBAlphaBitMask != 0)
     };
     // D3DTSS_ALPHAOP = 4; D3DTOP_SELECTARG1 = 2, D3DTOP_SELECTARG2 = 3.
-    crate::d3d9::lock().stage_states[0][4] = if tex_alpha { 2 } else { 3 };
+    if let Some(slot) = crate::d3d9::lock()
+        .stage_states
+        .get_mut(0)
+        .and_then(|s| s.get_mut(4))
+    {
+        *slot = if tex_alpha { 2 } else { 3 };
+    }
 }
 
 // provenance: wine-port dlls/ddraw/device.c d3d_device_sync_surfaces (LGPL-2.1-or-later)
