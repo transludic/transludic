@@ -1580,6 +1580,8 @@ mod tests_smc;
 mod tests_sse_no_flag;
 #[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
 mod tests_step;
+#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+mod tests_step_fixes;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod tests_step_native32;
 #[cfg(all(
