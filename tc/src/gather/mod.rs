@@ -204,8 +204,8 @@ struct Traverse<'a> {
     /// Address of IAT entry => function it refers to.
     iat_refs: HashMap<u32, &'a Import>,
     queue: IPQueue,
-    /// Jump table addresses already scanned -> widest `known_len` scanned (`None` = unbounded).
-    seen_tables: HashMap<u32, Option<usize>>,
+    /// Jump table addresses already scanned -> unbounded flag and forward slots read (H123).
+    seen_tables: HashMap<u32, jump_table::SeenTable>,
     /// Ends of unrolled loops already scanned (unrolled.rs): their own set, since a loop's end
     /// may also be where a jump table starts.
     seen_unrolled: HashSet<u32>,
@@ -225,8 +225,9 @@ struct Traverse<'a> {
     /// (H85 pre-shifted / register-loaded tables, or H90 writable-section tables): their
     /// targets are not placed in `jump_targets`, so they stay `taken` for runtime dispatch.
     incomplete_jmp_tables: HashSet<u32>,
-    /// Dispatches where a cross-block bound arrived via `edge_states32` (H103).
-    cross_block_bounds: Vec<CrossBlockBound>,
+    /// Dispatches where a cross-block bound arrived via `edge_states32`, keyed by dispatch
+    /// instruction `ip` so a later re-decode after block splitting replaces it (H103/H120).
+    cross_block_bounds: HashMap<u32, CrossBlockBound>,
     /// Verified cross-block-bounded dispatch `ip` -> exact forward table entry count (H103).
     bounded_table_len: HashMap<u32, usize>,
     /// 32-bit code: register facts carried along incoming branches (`scaled` multiples of 2/4
@@ -273,7 +274,7 @@ impl<'a> Traverse<'a> {
             table_ranges: Default::default(),
             called_tables: Default::default(),
             incomplete_jmp_tables: Default::default(),
-            cross_block_bounds: Vec::new(),
+            cross_block_bounds: HashMap::new(),
             bounded_table_len: HashMap::new(),
             edge_states32: Default::default(),
             edge_states: Default::default(),
@@ -395,6 +396,26 @@ impl<'a> Traverse<'a> {
         }
     }
 
+    /// Merge `state` into `edge_states[target]` (64-bit): inserts `state` if `target` has no
+    /// recorded incoming state yet, otherwise keeps only agreeing facts (H122).
+    pub(super) fn merge_edge_state64(&mut self, target: u32, state: &block::EdgeState) {
+        match self.edge_states.entry(target) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().merge(state),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(state.clone());
+            }
+        }
+    }
+
+    /// Clear any prior jump-table record for dispatch instruction `ip` (called on every decode
+    /// of that instruction so a block split cannot leave a stale cross-block bound or table
+    /// entry behind, H120).
+    pub(super) fn clear_jump_dispatch(&mut self, ip: u32) {
+        self.cross_block_bounds.remove(&ip);
+        self.jump_table_of.remove(&ip);
+        self.bounded_table_len.remove(&ip);
+    }
+
     pub(super) fn record_cross_block_bound(
         &mut self,
         block_addr: u32,
@@ -405,47 +426,140 @@ impl<'a> Traverse<'a> {
         is_call: bool,
         direct_scale4: bool,
     ) {
-        self.cross_block_bounds.push(CrossBlockBound {
-            block_addr,
+        self.cross_block_bounds.insert(
             ip,
-            table,
-            entry_reg,
-            bound,
-            is_call,
-            direct_scale4,
-        });
+            CrossBlockBound {
+                block_addr,
+                ip,
+                table,
+                entry_reg,
+                bound,
+                is_call,
+                direct_scale4,
+            },
+        );
     }
 
-    /// Resolve 32-bit jump tables whose index bound arrived across a branch (H103).
+    /// Resolve 32-bit jump tables whose index bound arrived across a branch (H103 / H119 / H120).
     ///
     /// During discovery these tables were scanned unbounded (as `main` does) so a later,
-    /// weaker branch can never have its cases cut short. Now that all branches are known, use
-    /// the shorter table and mark complete only when every incoming path to `block_addr` is
-    /// known and agrees on the bound (not taken, not promoted, not weakened by any other
-    /// direct branch, call, entry, or jump-table edge).
+    /// weaker branch can never have its cases cut short. Now that all final blocks are known,
+    /// verify a table ONLY against the final blocks (never decoding-time `edge_states32`):
+    /// every way into `cb.block_addr` must be a direct branch or fall-through whose own block
+    /// sets the exact bound itself (`and`, or `cmp` + branch), with nothing in between writing
+    /// the register, and `cb.block_addr` must not be taken, promoted, an entry point, or
+    /// reached by a call, trap, or jump table. Anything else stays unbounded and incomplete.
     fn resolve_cross_block_bounds(&mut self) {
         if self.cross_block_bounds.is_empty() {
             return;
         }
-        let is_all_bounded = |this: &Self, taken_set: &HashSet<u32>, cb: &CrossBlockBound| {
-            cb.entry_reg.is_some_and(|reg| {
-                !taken_set.contains(&cb.block_addr)
-                    && !this.imm_entries.contains(&cb.block_addr)
-                    && this
-                        .edge_states32
-                        .get(&cb.block_addr)
-                        .and_then(|st| st.bounds.get(&reg))
-                        == Some(&cb.bound)
+        let near_branch_target = |instr: &iced_x86::Instruction| {
+            use iced_x86::OpKind;
+            match instr.op0_kind() {
+                OpKind::NearBranch16 => Some(instr.near_branch16() as u32),
+                OpKind::NearBranch32 => Some(instr.near_branch32()),
+                OpKind::NearBranch64 => Some(instr.near_branch64() as u32),
+                _ => None,
+            }
+        };
+        let build_cfg = |this: &Self| {
+            let mut unbounded: HashSet<u32> = this.taken().into_iter().collect();
+            unbounded.extend(this.imm_entries.iter().copied());
+            unbounded.insert(this.module.entry_point().to_addr());
+            for ep in &this.gather.entry_points {
+                if let EntryPoint::Single(ip) = ep {
+                    unbounded.insert(ip.to_addr());
+                }
+            }
+            for targets in this.table_targets.values() {
+                unbounded.extend(targets.iter().copied());
+            }
+            unbounded.extend(this.resolved_indirect.values().copied());
+
+            let mut preds: HashMap<u32, Vec<(u32, bool)>> = HashMap::new();
+            for (&baddr, block) in &this.blocks {
+                let BlockType::Instrs(instrs) = &block.ty else {
+                    continue;
+                };
+                let Some(last) = instrs.last() else {
+                    continue;
+                };
+                let next = last.next_ip().to_addr();
+                use iced_x86::{FlowControl, Mnemonic::*};
+                match last.iced.mnemonic() {
+                    Call => {
+                        if let Some(target) = near_branch_target(&last.iced) {
+                            unbounded.insert(target);
+                        }
+                        unbounded.insert(next);
+                    }
+                    Jmp => {
+                        if let Some(target) = near_branch_target(&last.iced) {
+                            preds.entry(target).or_default().push((baddr, true));
+                        }
+                    }
+                    Ja | Jae | Jb | Jbe | Je | Jne | Jg | Jge | Jl | Jle | Jo | Jno | Jp | Jnp
+                    | Js | Jns | Jcxz | Jecxz | Jrcxz | Loop | Loope | Loopne => {
+                        if let Some(target) = near_branch_target(&last.iced) {
+                            preds.entry(target).or_default().push((baddr, true));
+                        }
+                        preds.entry(next).or_default().push((baddr, false));
+                    }
+                    Ret | Retf | Iret | Iretd | Iretq | Into | Syscall | Sysexit | Sysret => {}
+                    Int | Int1 | Int3 | Ud2 => {
+                        unbounded.insert(next);
+                    }
+                    _ => {
+                        if last.iced.flow_control() == FlowControl::Next {
+                            preds.entry(next).or_default().push((baddr, false));
+                        } else {
+                            unbounded.insert(next);
+                        }
+                    }
+                }
+            }
+            (unbounded, preds)
+        };
+        let is_verified = |this: &Self,
+                           unbounded: &HashSet<u32>,
+                           preds: &HashMap<u32, Vec<(u32, bool)>>,
+                           cb: &CrossBlockBound| {
+            let Some(reg) = cb.entry_reg else {
+                return false;
+            };
+            if unbounded.contains(&cb.block_addr) {
+                return false;
+            }
+            let Some(BlockType::Instrs(b_instrs)) = this.blocks.get(&cb.block_addr).map(|b| &b.ty)
+            else {
+                return false;
+            };
+            if !block::block_preserves_index(b_instrs, cb.ip, reg, cb.direct_scale4) {
+                return false;
+            }
+            let Some(incoming) = preds.get(&cb.block_addr) else {
+                return false;
+            };
+            if incoming.is_empty() {
+                return false;
+            }
+            incoming.iter().all(|&(pred_addr, taken)| {
+                let Some(BlockType::Instrs(p_instrs)) = this.blocks.get(&pred_addr).map(|b| &b.ty)
+                else {
+                    return false;
+                };
+                block::pred_self_edge_bound(p_instrs, taken, reg, cb.direct_scale4)
+                    == Some(cb.bound)
             })
         };
 
         // If a verified table had a non-code hole before `cb.bound`, discover the remaining
-        // valid targets within `0..cb.bound` and re-drain before finalizing `all_bounded`.
-        loop {
-            let taken_set: HashSet<u32> = self.taken().into_iter().collect();
+        // valid targets within `0..cb.bound` and re-drain before finalizing verification.
+        let (unbounded, preds) = loop {
+            let (unbounded, preds) = build_cfg(self);
             let mut new_targets = Vec::new();
-            for cb in &self.cross_block_bounds {
-                if is_all_bounded(self, &taken_set, cb) {
+            for cb in self.cross_block_bounds.values() {
+                if is_verified(self, &unbounded, &preds, cb) {
                     for t in self.bounded_forward_targets(cb.table, cb.bound) {
                         if !self.blocks.contains_key(&t) && !self.queue.invalid.contains(&t) {
                             new_targets.push((cb.table, t));
@@ -454,7 +568,7 @@ impl<'a> Traverse<'a> {
                 }
             }
             if new_targets.is_empty() {
-                break;
+                break (unbounded, preds);
             }
             for (table, t) in new_targets {
                 self.table_targets.entry(table).or_default().push(t);
@@ -462,13 +576,12 @@ impl<'a> Traverse<'a> {
                 self.queue.enqueue(self.module.local_addr(t));
             }
             self.drain();
-        }
+        };
 
-        let taken_set: HashSet<u32> = self.taken().into_iter().collect();
         let mut verified = 0usize;
         let mut unverified = 0usize;
-        for cb in std::mem::take(&mut self.cross_block_bounds) {
-            if is_all_bounded(self, &taken_set, &cb) {
+        for cb in std::mem::take(&mut self.cross_block_bounds).into_values() {
+            if is_verified(self, &unbounded, &preds, &cb) {
                 verified += 1;
                 self.bounded_table_len.insert(cb.ip, cb.bound);
                 let complete = cb.is_call || (cb.direct_scale4 && self.is_readonly_table(cb.table));
@@ -487,7 +600,7 @@ impl<'a> Traverse<'a> {
             }
         }
         log::debug!(
-            "jump tables: cross-block bounds: {verified} verified (all branches bounded), \
+            "jump tables: cross-block bounds: {verified} verified (direct pred bounds), \
              {unverified} unverified (kept unbounded and incomplete)"
         );
     }

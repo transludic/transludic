@@ -29,7 +29,9 @@ FOLDED = re.compile(r'(descend|looped|resume|quick|ancestor)\d+$')
 AHEAD = {"scan", "copy", "pair", "bytecmp", "reduce", "desc", "fill", "bounded"}
 ENDS = {"br", "switch", "ret", "unreachable", "resume"}
 # Native unchecked rows fold Op::Barrier into the per-thread attention poll at ATTN_OFF (-8 from %st).
-ATTN_PTR = re.compile(r'^  (%[-\w$.]+) = getelementptr i8, ptr %st, i64 -8\b')
+# Functions with compiled calls thread %st per block part (%st.<block>_<part>, llvm_body.rs thread_state).
+ATTN_PTR = re.compile(r'^  (%[-\w$.]+) = getelementptr i8, ptr %st(?:\.\d+_\d+)?, i64 -8\b')
+ATTN_LOAD = re.compile(r'\bload atomic\b.*?\bptr (%[-\w$.]+)(?![-\w$.])')
 
 
 class Bad(Exception):
@@ -62,7 +64,7 @@ def functions(path):
                     safe.add(cur)
                 elif m := ATTN_PTR.match(s):
                     attn_ptrs.add(m[1])
-                elif attn_ptrs and "load atomic" in s and any(f"ptr {p}" in s for p in attn_ptrs):
+                elif attn_ptrs and (m := ATTN_LOAD.search(s)) and m[1] in attn_ptrs:
                     safe.add(cur)
                 folded |= s.startswith("  %active = alloca i32")
                 if ended is None:

@@ -4,7 +4,7 @@
 //! The larger gathering process repeatedly invokes this to actually parse the
 //! instruction stream.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::Instr;
 
@@ -186,7 +186,7 @@ pub struct EdgeState {
 
 impl EdgeState {
     /// Keep what both paths agree on.
-    fn merge(&mut self, other: &EdgeState) {
+    pub(super) fn merge(&mut self, other: &EdgeState) {
         self.consts.retain(|r, v| other.consts.get(r) == Some(v));
         self.bounds.retain(|r, v| other.bounds.get(r) == Some(v));
         self.sub_bounds
@@ -198,6 +198,18 @@ impl EdgeState {
         self.consts.remove(&reg);
         self.bounds.remove(&reg);
         self.sub_bounds.retain(|r, _| r.full_register() != reg);
+    }
+
+    /// Keep only known register addresses (`consts`), dropping index bounds (`bounds` and
+    /// `sub_bounds`). Passed from a 64-bit switch block to its case labels so shared base
+    /// registers such as `lea r15, [__ImageBase]` survive while path-specific bounds are
+    /// cleared (H122).
+    pub(super) fn consts_only(&self) -> EdgeState {
+        EdgeState {
+            consts: self.consts.clone(),
+            bounds: HashMap::new(),
+            sub_bounds: HashMap::new(),
+        }
     }
 }
 
@@ -360,14 +372,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         extra_bound: Option<(iced_x86::Register, usize)>,
     ) {
         if self.is64() {
-            match self.traverse.edge_states.entry(target) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    e.get_mut().merge(&self.state)
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(self.state.clone());
-                }
-            }
+            self.traverse.merge_edge_state64(target, &self.state);
         } else if !self.traverse.module.segment_addressed() {
             let mut state = EdgeState32 {
                 scaled: self.scaled.clone(),
@@ -1133,6 +1138,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         }
 
         for ft in self.found_tables.iter().copied() {
+            // H120: replace any prior record for this dispatch address (including when a split
+            // block re-decodes it with no bound) and clear stale completion / length entries.
+            self.traverse.clear_jump_dispatch(ft.ip);
             if ft.is_call {
                 self.traverse.called_tables.insert(ft.table);
             }
@@ -1156,9 +1164,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     }
                 }
                 Some(IndexBound { count, origin }) => {
-                    // H103: a bound that arrived from another block never limits the scan during
-                    // discovery. Scan unbounded (as `main` does) and defer using the shorter
-                    // table / marking complete until all branches to `block_addr` are known.
+                    // H103 / H119: a bound that arrived from another block never limits the scan
+                    // during discovery. Scan unbounded (as `main` does) and defer verifying it
+                    // against the final blocks until discovery finishes.
                     let n = self.traverse.scan_jump_table(ft.table, None);
                     log::info!("jump table at {:08x}: {n} entries", ft.table);
                     let entry_reg = match origin {
@@ -1188,8 +1196,14 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 }
             }
         }
+        let case_state64 = self.is64().then(|| self.state.consts_only());
         for (jmp, table, base, count) in std::mem::take(&mut self.found_rel_tables) {
-            let n = self.traverse.scan_rel_jump_table(table, base, count);
+            let n = self.traverse.scan_rel_jump_table(
+                table,
+                base,
+                count,
+                case_state64.as_ref().unwrap(),
+            );
             log::info!("jump table at {table:08x} (offsets from {base:08x}): {n} entries");
             if self.traverse.is_readonly_table(table) {
                 self.traverse.jump_table_of.insert(jmp, table);
@@ -1198,7 +1212,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
         }
         for end in std::mem::take(&mut self.unrolled) {
-            let n = self.traverse.scan_unrolled_loop(end);
+            let n = self.traverse.scan_unrolled_loop(end, case_state64.as_ref());
             log::info!("unrolled loop ending at {end:08x}: {n} entries");
         }
 
@@ -1324,6 +1338,323 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             log::warn!("{ip} {instr}  ; indirect via memory");
         }
         Ok(())
+    }
+}
+
+/// Whether final block `instrs` contains `ip` and does not overwrite `entry_reg` (or its
+/// direct 32-bit register copy used as the dispatch index) before `ip` (H119).
+pub(super) fn block_preserves_index(
+    instrs: &[Instr],
+    ip: u32,
+    entry_reg: iced_x86::Register,
+    direct_scale4: bool,
+) -> bool {
+    use iced_x86::{FlowControl, Mnemonic, OpAccess, OpKind, Register};
+    let full = |r: Register| r.full_register();
+    let reg32 = |instr: &iced_x86::Instruction, n: u32| {
+        (instr.op_kind(n) == OpKind::Register)
+            .then(|| instr.op_register(n))
+            .filter(|r| *r == r.full_register32())
+    };
+    let mut aliases: HashSet<Register> = HashSet::from([entry_reg]);
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    for item in instrs {
+        if item.ip.to_addr() == ip {
+            if direct_scale4 {
+                return is_jump_table_ref(&item.iced)
+                    .is_some_and(|(_, idx)| aliases.contains(&full(idx)));
+            }
+            return aliases.contains(&entry_reg);
+        }
+        let instr = &item.iced;
+        if instr.mnemonic() == Mnemonic::Mov
+            && let (Some(dst), Some(src)) = (reg32(instr, 0), reg32(instr, 1))
+        {
+            let (fd, fs) = (full(dst), full(src));
+            if aliases.contains(&fs) {
+                aliases.insert(fd);
+            } else {
+                aliases.remove(&fd);
+            }
+            continue;
+        }
+        let info = factory.info(instr);
+        for used in info.used_registers() {
+            if matches!(
+                used.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            ) {
+                aliases.remove(&full(used.register()));
+            }
+        }
+        if matches!(
+            instr.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) {
+            for r in VOLATILE32 {
+                aliases.remove(&r);
+            }
+        }
+    }
+    false
+}
+
+/// Index bound on `reg` proved by a single final 32-bit predecessor block `instrs` *itself*
+/// (starting from an empty incoming state: only `and`, or `cmp` + branch inside `instrs`, with
+/// nothing after writing `reg`) on its `taken` or fallthrough (`!taken`) outgoing edge (H119).
+pub(super) fn pred_self_edge_bound(
+    instrs: &[Instr],
+    taken: bool,
+    reg: iced_x86::Register,
+    direct_scale4: bool,
+) -> Option<usize> {
+    use iced_x86::{FlowControl, Mnemonic::*, OpAccess, OpKind, Register};
+    let last = instrs.last()?;
+    let full = |r: Register| r.full_register();
+    let reg32 = |instr: &iced_x86::Instruction, n: u32| {
+        (instr.op_kind(n) == OpKind::Register)
+            .then(|| instr.op_register(n))
+            .filter(|r| *r == r.full_register32())
+    };
+    let imm_u32 = |instr: &iced_x86::Instruction, n: u32| match instr.op_kind(n) {
+        OpKind::Immediate8 => Some(instr.immediate8() as u32),
+        OpKind::Immediate8to32 | OpKind::Immediate32 => Some(instr.immediate32()),
+        _ => None,
+    };
+
+    let mut scaled: HashMap<Register, u8> = HashMap::new();
+    let mut bounds: HashMap<Register, usize> = HashMap::new();
+    let mut pending_cmp: Option<(Register, u32, u8)> = None;
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+
+    let last_is_next = last.iced.flow_control() == FlowControl::Next;
+    let body = if last_is_next {
+        instrs
+    } else {
+        &instrs[..instrs.len() - 1]
+    };
+
+    for item in body {
+        let instr = &item.iced;
+        let mut new_scaled: Option<(Register, u8)> = None;
+        let mut new_bound: Option<(Register, usize)> = None;
+        let mut new_cmp: Option<(Register, u32, u8)> = None;
+
+        match instr.mnemonic() {
+            Shl | Sal => {
+                if let (Some(dst), Some(cnt)) = (reg32(instr, 0), imm_u32(instr, 1)) {
+                    let f = full(dst);
+                    let cur = scaled.get(&f).copied().unwrap_or(0);
+                    let shift = match cnt {
+                        1 if cur < 2 => Some(cur + 1),
+                        2 if cur == 0 => Some(2),
+                        c if c >= 1 => Some(3),
+                        _ => None,
+                    };
+                    if let Some(s) = shift {
+                        new_scaled = Some((f, s));
+                        if s <= 2 {
+                            new_bound = bounds.get(&f).copied().map(|c| (f, c));
+                        }
+                    }
+                }
+            }
+            Add => {
+                if let (Some(dst), Some(src)) = (reg32(instr, 0), reg32(instr, 1))
+                    && dst == src
+                {
+                    let f = full(dst);
+                    let cur = scaled.get(&f).copied().unwrap_or(0);
+                    if cur < 2 {
+                        new_scaled = Some((f, cur + 1));
+                        new_bound = bounds.get(&f).copied().map(|c| (f, c));
+                    } else {
+                        new_scaled = Some((f, 3));
+                    }
+                }
+            }
+            Lea => {
+                if let Some(dst) = reg32(instr, 0)
+                    && instr.memory_displacement32() == 0
+                {
+                    let fd = full(dst);
+                    if instr.memory_base() == Register::None
+                        && instr.memory_index() != Register::None
+                    {
+                        let fs = full(instr.memory_index());
+                        let cur = scaled.get(&fs).copied().unwrap_or(0);
+                        match instr.memory_index_scale() {
+                            4 if cur == 0 => {
+                                new_scaled = Some((fd, 2));
+                                new_bound = bounds.get(&fs).copied().map(|c| (fd, c));
+                            }
+                            2 if cur < 2 => {
+                                new_scaled = Some((fd, cur + 1));
+                                new_bound = bounds.get(&fs).copied().map(|c| (fd, c));
+                            }
+                            2 | 4 | 8 => {
+                                new_scaled = Some((fd, 3));
+                            }
+                            _ => {}
+                        }
+                    } else if instr.memory_base() != Register::None
+                        && instr.memory_base() == instr.memory_index()
+                    {
+                        let fs = full(instr.memory_base());
+                        let cur = scaled.get(&fs).copied().unwrap_or(0);
+                        if instr.memory_index_scale() == 1 && cur < 2 {
+                            new_scaled = Some((fd, cur + 1));
+                            new_bound = bounds.get(&fs).copied().map(|c| (fd, c));
+                        } else {
+                            new_scaled = Some((fd, 3));
+                        }
+                    }
+                }
+            }
+            Imul => {
+                let (dst, src, imm) = match instr.op_count() {
+                    3 => (reg32(instr, 0), reg32(instr, 1), imm_u32(instr, 2)),
+                    2 => (reg32(instr, 0), reg32(instr, 0), imm_u32(instr, 1)),
+                    _ => (None, None, None),
+                };
+                if let (Some(dst), Some(src), Some(imm)) = (dst, src, imm) {
+                    let (fd, fs) = (full(dst), full(src));
+                    let cur = scaled.get(&fs).copied().unwrap_or(0);
+                    if imm == 4 && cur == 0 {
+                        new_scaled = Some((fd, 2));
+                        new_bound = bounds.get(&fs).copied().map(|c| (fd, c));
+                    } else if imm == 2 && cur < 2 {
+                        new_scaled = Some((fd, cur + 1));
+                        new_bound = bounds.get(&fs).copied().map(|c| (fd, c));
+                    } else if imm > 2 {
+                        new_scaled = Some((fd, 3));
+                    }
+                }
+            }
+            Mov => {
+                if let (Some(dst), Some(src)) = (reg32(instr, 0), reg32(instr, 1)) {
+                    let (fd, fs) = (full(dst), full(src));
+                    if let Some(&s) = scaled.get(&fs) {
+                        new_scaled = Some((fd, s));
+                    }
+                    if let Some(&c) = bounds.get(&fs) {
+                        new_bound = Some((fd, c));
+                    }
+                }
+            }
+            And => {
+                if let (Some(dst), Some(mask)) = (reg32(instr, 0), imm_u32(instr, 1)) {
+                    let f = full(dst);
+                    match scaled.get(&f).copied() {
+                        Some(s @ (1 | 2)) => {
+                            new_scaled = Some((f, s));
+                            if let Some(c) = ((mask >> s) as usize).checked_add(1)
+                                && c <= 1024
+                                && c.is_power_of_two()
+                            {
+                                new_bound = Some((f, c));
+                            } else if let Some(&b) = bounds.get(&f) {
+                                new_bound = Some((f, b));
+                            }
+                        }
+                        Some(s) => {
+                            new_scaled = Some((f, s));
+                        }
+                        None => {
+                            if let Some(c) = (mask as usize).checked_add(1)
+                                && c <= 1024
+                                && c.is_power_of_two()
+                            {
+                                new_bound = Some((f, c));
+                            }
+                        }
+                    }
+                }
+            }
+            Cmp => {
+                if let (Some(dst), Some(limit)) = (reg32(instr, 0), imm_u32(instr, 1)) {
+                    let f = full(dst);
+                    let scale = scaled.get(&f).copied().unwrap_or(0);
+                    if scale <= 2 {
+                        new_cmp = Some((f, limit, scale));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let info = factory.info(instr);
+        for used in info.used_registers() {
+            if matches!(
+                used.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            ) {
+                let r = full(used.register());
+                scaled.remove(&r);
+                bounds.remove(&r);
+                if pending_cmp.is_some_and(|(cr, _, _)| cr == r) {
+                    pending_cmp = None;
+                }
+            }
+        }
+        if matches!(
+            instr.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) {
+            for r in VOLATILE32 {
+                scaled.remove(&r);
+                bounds.remove(&r);
+            }
+            pending_cmp = None;
+        } else if instr.mnemonic() == Cmp {
+            pending_cmp = new_cmp;
+        } else if instr.rflags_modified() != 0 {
+            pending_cmp = None;
+        }
+
+        if let Some((r, s)) = new_scaled {
+            scaled.insert(r, s);
+        }
+        if let Some((r, c)) = new_bound {
+            bounds.insert(r, c);
+        }
+    }
+
+    if direct_scale4 && scaled.contains_key(&reg) {
+        return None;
+    }
+
+    if last_is_next {
+        return (!taken).then(|| bounds.get(&reg).copied()).flatten();
+    }
+
+    let local = bounds.get(&reg).copied();
+    match last.iced.mnemonic() {
+        Jmp => taken.then_some(local).flatten(),
+        Ja | Jae | Jb | Jbe | Je | Jne | Jg | Jge | Jl | Jle | Jo | Jno | Jp | Jnp | Js | Jns
+        | Jcxz | Jecxz | Jrcxz | Loop | Loope | Loopne => {
+            let cmp_b = pending_cmp.and_then(|(cr, limit, scale)| {
+                if cr != reg {
+                    return None;
+                }
+                match (last.iced.mnemonic(), taken) {
+                    (Ja, false) | (Jbe, true) => cmp_bound(limit, scale, true),
+                    (Jae, false) | (Jb, true) => cmp_bound(limit, scale, false),
+                    _ => None,
+                }
+            });
+            match (local, cmp_b) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        }
+        _ => None,
     }
 }
 

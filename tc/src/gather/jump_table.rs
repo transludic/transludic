@@ -7,6 +7,17 @@
 use super::Traverse;
 use crate::Module;
 
+/// How much of a jump/call table has been scanned so far (H123).
+#[derive(Clone, Copy, Default)]
+pub(super) struct SeenTable {
+    /// Whether an unbounded scan has already run on this table.
+    pub(super) unbounded: bool,
+    /// Number of forward slots actually read and checked so far (for `known_len = Some(k)`,
+    /// `k` slots up to EOF; for an unbounded scan, the number of valid slots read before
+    /// stopping at the first non-code slot).
+    pub(super) slots_read: usize,
+}
+
 impl<'a> Traverse<'a> {
     /// Whether `table` (and every scanned range read from it) lies wholly in non-writable
     /// mapped sections of a Windows module. Writable sections (e.g. `.data`) can be modified
@@ -101,21 +112,25 @@ impl<'a> Traverse<'a> {
     /// first entry that doesn't look like code, and compilers happily place a
     /// table whose first slot is unreachable padding.
     pub fn scan_jump_table(&mut self, table: u32, known_len: Option<usize>) -> usize {
-        let covered = match self.seen_tables.get(&table) {
-            Some(None) => true,
-            Some(Some(prev)) => known_len.is_some_and(|k| k <= *prev),
-            None => false,
+        let seen = self.seen_tables.get(&table).copied().unwrap_or_default();
+        let covered = match known_len {
+            None => seen.unbounded,
+            Some(k) => k <= seen.slots_read,
         };
         if covered {
             return 0;
         }
-        self.seen_tables.insert(table, known_len);
         self.note_table_start(table);
         // Entries usually run forward from the displacement, but MSVC also
         // emits tables indexed by a negative register — `sub ecx, 4; jb ...;
         // jmp [ecx*4 + table]` reaches table[-4..-1] — so look both ways.
-        let forward = self.scan_jump_table_from(table, 1, known_len);
-        let backward = self.scan_jump_table_from(table, -1, known_len);
+        let (forward, forward_read) = self.scan_jump_table_from(table, 1, known_len);
+        let (backward, _) = self.scan_jump_table_from(table, -1, known_len);
+        let entry = self.seen_tables.entry(table).or_default();
+        if known_len.is_none() {
+            entry.unbounded = true;
+        }
+        entry.slots_read = entry.slots_read.max(forward_read);
         forward + backward
     }
 
@@ -144,12 +159,13 @@ impl<'a> Traverse<'a> {
     /// Read consecutive code pointers from `table`, stepping by `direction`
     /// entries. Without a known length, stops at the first value that isn't
     /// plausible code; with one, reads exactly that many and skips the rest.
+    /// Returns `(valid_targets_found, slots_read)`.
     fn scan_jump_table_from(
         &mut self,
         table: u32,
         direction: i32,
         known_len: Option<usize>,
-    ) -> usize {
+    ) -> (usize, usize) {
         let code = self.module.code_memory();
         let limit = known_len.unwrap_or(2048);
         let mut addr = table;
@@ -211,29 +227,35 @@ impl<'a> Traverse<'a> {
                 .push(range.clone());
             self.data_ranges.push(range);
         }
-        found
+        (found, count)
     }
 
     /// Queue the targets of an x64 switch table of 32-bit offsets from `base` (see
-    /// block::TableLoad), returning how many it had.
+    /// block::TableLoad), returning how many it had. `case_state` carries the switch block's
+    /// known register addresses without its index bounds (H122).
     pub fn scan_rel_jump_table(
         &mut self,
         table: u32,
         base: u32,
         known_len: Option<usize>,
+        case_state: &super::block::EdgeState,
     ) -> usize {
-        let covered = match self.seen_tables.get(&table) {
-            Some(None) => true,
-            Some(Some(prev)) => known_len.is_some_and(|k| k <= *prev),
-            None => false,
+        let seen = self.seen_tables.get(&table).copied().unwrap_or_default();
+        let covered = match known_len {
+            None => seen.unbounded,
+            Some(k) => k <= seen.slots_read,
         };
         if covered {
+            if let Some(targets) = self.table_targets.get(&table).cloned() {
+                for target in targets {
+                    self.merge_edge_state64(target, case_state);
+                }
+            }
             return 0;
         }
-        self.seen_tables.insert(table, known_len);
         let code = self.module.code_memory();
         let limit = known_len.unwrap_or(2048);
-        let (mut addr, mut found) = (table, 0);
+        let (mut addr, mut found, mut read) = (table, 0, 0);
         let mut skipped = Vec::new();
         for n in 0..limit {
             if addr as usize + 4 > self.mem.bytes.len() {
@@ -250,12 +272,18 @@ impl<'a> Traverse<'a> {
             }
             if valid {
                 self.table_targets.entry(table).or_default().push(target);
-                self.mark_entry_edge(target);
+                self.merge_edge_state64(target, case_state);
                 self.queue.enqueue(self.module.local_addr(target));
                 found += 1;
             }
             addr += 4;
+            read += 1;
         }
+        let entry = self.seen_tables.entry(table).or_default();
+        if known_len.is_none() {
+            entry.unbounded = true;
+        }
+        entry.slots_read = entry.slots_read.max(read);
         self.log_skipped(table, &skipped);
         if found > 0 {
             let range = table..addr;
