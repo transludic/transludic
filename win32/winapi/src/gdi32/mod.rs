@@ -208,6 +208,8 @@ mod tests_pen;
 #[cfg(test)]
 mod tests_pen_alternate;
 #[cfg(test)]
+mod tests_rectangle;
+#[cfg(test)]
 mod tests_reset_dc;
 #[cfg(test)]
 mod tests_resize_palette;

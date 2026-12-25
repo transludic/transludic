@@ -249,6 +249,10 @@ impl DC {
     pub fn bitmap(&self) -> &Arc<Bitmap> {
         &self.bitmap.1
     }
+
+    pub(crate) fn rop2(&self) -> u32 {
+        self.rop2 as u32
+    }
 }
 
 // Wine: dlls/win32u/dc.c NtGdiCreateCompatibleDC (a 1x1 monochrome default bitmap; a non-NULL
