@@ -103,7 +103,9 @@ fn plot_px(
 
 /// Bresenham segment from `from` to `to` (excluding `to`, matching GDI's last-pixel rule).
 /// Clipped to the bitmap before stepping so huge guest coordinates stay O(bitmap perimeter).
-fn stroke_segment(
+/// Advances `phase` by the segment's major-axis step count so `PS_ALTERNATE` carries across
+/// consecutive segments of a polyline or arc.
+pub(super) fn stroke_segment(
     mem: &mut runtime::Memory,
     bmp: &Bitmap,
     clip: &super::draw_clip::DrawClip,
@@ -112,20 +114,31 @@ fn stroke_segment(
     and: u32,
     xor: u32,
     alternate: bool,
+    phase: &mut u64,
 ) {
+    let start_phase = *phase;
+    let dx = i128::from(to.x)
+        .saturating_sub(i128::from(from.x))
+        .saturating_abs();
+    let dy = i128::from(to.y)
+        .saturating_sub(i128::from(from.y))
+        .saturating_abs();
+    let major = dx.max(dy);
     super::dc::for_each_line_point_stepped(
         from,
         to,
         i64::from(bmp.width),
         i64::from(bmp.height),
         |x, y, step| {
-            if (!alternate || (step & 1) == 0)
+            let idx = start_phase.wrapping_add(step as u64);
+            if (!alternate || (idx & 1) == 0)
                 && let (Ok(px), Ok(py)) = (i32::try_from(x), i32::try_from(y))
             {
                 plot_px(mem, bmp, clip, px, py, and, xor);
             }
         },
     );
+    *phase = start_phase.wrapping_add(major as u64);
 }
 
 fn device_rect(dc: &gdi32::DC, left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -192,9 +205,20 @@ fn draw_polylines(ctx: &mut Context, hdc: HDC, polylines: &[Vec<POINT>]) -> bool
     };
     let clip = super::draw_clip::DrawClip::of(hdc);
     for poly in &mapped {
+        let mut phase = 0u64;
         for pair in poly.windows(2) {
             if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
-                stroke_segment(&mut ctx.memory, &bmp, &clip, a, b, and, xor, alternate);
+                stroke_segment(
+                    &mut ctx.memory,
+                    &bmp,
+                    &clip,
+                    a,
+                    b,
+                    and,
+                    xor,
+                    alternate,
+                    &mut phase,
+                );
             }
         }
     }
@@ -289,6 +313,28 @@ pub fn PolyPolyline(ctx: &mut Context, hdc: HDC, apt: u32, asz: u32, csz: u32) -
     draw_polylines(ctx, hdc, &polylines)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stroke_hspan(
+    mem: &mut runtime::Memory,
+    bmp: &Bitmap,
+    clip: &super::draw_clip::DrawClip,
+    yi: i32,
+    x0: i64,
+    x1: i64,
+    and: u32,
+    xor: u32,
+) {
+    let cx0 = x0.max(0).min(i64::from(bmp.width));
+    let cx1 = x1.max(0).min(i64::from(bmp.width));
+    if let (Ok(sx0), Ok(sx1)) = (i32::try_from(cx0), i32::try_from(cx1))
+        && sx0 < sx1
+    {
+        for r in clip.rects((sx0, yi, sx1, yi.saturating_add(1))) {
+            super::fill::solid_rect(mem, bmp, r, and, xor);
+        }
+    }
+}
+
 /// RoundRect: fills and outlines a rectangle with elliptical corners `(width, height)` using the
 /// DC's current brush and pen under ROP2 and clip region, updating bounds.
 // Wine: dlls/win32u/painting.c NtGdiRoundRect -> dlls/win32u/dibdrv/graphics.c dibdrv_RoundRect
@@ -303,7 +349,7 @@ pub fn RoundRect(
     width: i32,
     height: i32,
 ) -> bool {
-    let (rect, bmp, pen_handle, pen_color, bk, rop2) = {
+    let (rect, mapping, bmp, pen_handle, pen_color, bk, rop2) = {
         let gdi = gdi32::lock();
         let Some(dc) = gdi.dcs.get(hdc) else {
             return false;
@@ -311,6 +357,7 @@ pub fn RoundRect(
         let rect = device_rect(dc, left, top, right, bottom);
         (
             rect,
+            dc.mapping,
             dc.bitmap().clone(),
             dc.pen.0,
             dc.pen.1.0.as_win32(),
@@ -321,6 +368,34 @@ pub fn RoundRect(
     if rect.left >= rect.right || rect.top >= rect.bottom {
         return true;
     }
+    // Wine: dibdrv_RoundRect maps the corner extents through lp_to_dp and falls back to
+    // dibdrv_Rectangle when either device extent is <= 2.
+    let w = i64::from(rect.right).saturating_sub(i64::from(rect.left));
+    let h = i64::from(rect.bottom).saturating_sub(i64::from(rect.top));
+    let p0 = mapping.lp_to_dp(POINT { x: 0, y: 0 });
+    let p1 = mapping.lp_to_dp(POINT {
+        x: width,
+        y: height,
+    });
+    let ew = i64::from(p1.x)
+        .saturating_sub(i64::from(p0.x))
+        .saturating_abs()
+        .min(w);
+    let eh = i64::from(p1.y)
+        .saturating_sub(i64::from(p0.y))
+        .saturating_abs()
+        .min(h);
+    if ew <= 2 || eh <= 2 {
+        return super::Rectangle(ctx, hdc, left, top, right, bottom);
+    }
+    if mapping.graphics_mode == super::mapping::GM_ADVANCED
+        && (mapping.world.m12 != 0.0 || mapping.world.m21 != 0.0)
+    {
+        crate::faked::faked!(
+            "gdi32",
+            "RoundRect under rotated or sheared GM_ADVANCED world transform: drawn axis-aligned"
+        );
+    }
     super::bounds::add_clipped_bounds(hdc, rect);
     if bmp.pixels == 0 {
         crate::faked::faked!(
@@ -329,18 +404,19 @@ pub fn RoundRect(
         );
         return true;
     }
-    let w = i64::from(rect.right).saturating_sub(i64::from(rect.left));
-    let h = i64::from(rect.bottom).saturating_sub(i64::from(rect.top));
-    let rx = (i64::from(width.unsigned_abs()) >> 1).min(w >> 1);
-    let ry = (i64::from(height.unsigned_abs()) >> 1).min(h >> 1);
-    if rx <= 0 || ry <= 0 {
-        return super::Rectangle(ctx, hdc, left, top, right, bottom);
-    }
+    let rx = ew >> 1;
+    let ry = eh >> 1;
 
     let is_null_pen = !pen_handle.is_null()
         && super::pen::logpen_of(pen_handle)
             .is_some_and(|l| (l.style & super::pen::PS_STYLE_MASK) == super::pen::PS_NULL);
     let stroke = resolve_pen_stroke(hdc, &bmp, pen_handle, pen_color, bk, rop2);
+    if let Some((_, _, true)) = stroke {
+        crate::faked::faked!(
+            "gdi32",
+            "RoundRect with PS_ALTERNATE pen: drawn as solid outline"
+        );
+    }
     let clip = super::draw_clip::DrawClip::of(hdc);
 
     let y_start = i64::from(rect.top).max(0);
@@ -355,9 +431,8 @@ pub fn RoundRect(
     );
     let rx_f = rx as f64;
     let ry_f = ry as f64;
-
-    for y in y_start..y_end {
-        let inset: i64 = if y < y_min.saturating_add(ry) {
+    let row_inset = |y: i64| -> i64 {
+        let raw: i64 = if y < y_min.saturating_add(ry) {
             let dy = (y_min.saturating_add(ry).saturating_sub(y)) as f64 - 0.5;
             let norm = (dy / ry_f).min(1.0);
             let dx = rx_f * (1.0 - norm * norm).max(0.0).sqrt();
@@ -370,7 +445,11 @@ pub fn RoundRect(
         } else {
             0
         };
-        let inset = inset.max(0).min(rx);
+        raw.max(0).min(rx)
+    };
+
+    for y in y_start..y_end {
+        let inset = row_inset(y);
         let xl = x_min.saturating_add(inset);
         let xr = x_max.saturating_sub(inset);
         if xl > xr {
@@ -388,33 +467,68 @@ pub fn RoundRect(
             continue;
         }
         let on_cap = y == y_min || y == y_max;
-        if !on_cap {
-            if let (Ok(fx0), Ok(fx1)) = (i32::try_from(xl.saturating_add(1)), i32::try_from(xr))
-                && fx0 < fx1
+        if on_cap {
+            if let Some((and, xor, _)) = stroke {
+                stroke_hspan(
+                    &mut ctx.memory,
+                    &bmp,
+                    &clip,
+                    yi,
+                    xl,
+                    xr.saturating_add(1),
+                    and,
+                    xor,
+                );
+            }
+            continue;
+        }
+        // Bridge horizontally to the adjacent outer row's start so curved corner outlines have
+        // no pixel gaps, keeping left outline, interior fill, and right outline disjoint.
+        let outer_inset = row_inset(y.saturating_sub(1)).max(row_inset(y.saturating_add(1)));
+        let left_end = x_min.saturating_add(outer_inset).saturating_sub(1).max(xl);
+        let right_start = x_max.saturating_sub(outer_inset).saturating_add(1).min(xr);
+        if left_end >= right_start {
+            if let Some((and, xor, _)) = stroke {
+                stroke_hspan(
+                    &mut ctx.memory,
+                    &bmp,
+                    &clip,
+                    yi,
+                    xl,
+                    xr.saturating_add(1),
+                    and,
+                    xor,
+                );
+            }
+        } else {
+            if let (Ok(fx0), Ok(fx1)) = (
+                i32::try_from(left_end.saturating_add(1)),
+                i32::try_from(right_start),
+            ) && fx0 < fx1
             {
                 super::fill::fill_rect(&mut ctx.memory, hdc, (fx0, yi, fx1, yi_next), rop2);
             }
-        }
-        if let Some((and, xor, _)) = stroke {
-            if on_cap {
-                let cx0 = xl.max(0).min(i64::from(bmp.width));
-                let cx1 = xr.saturating_add(1).max(0).min(i64::from(bmp.width));
-                if let (Ok(sx0), Ok(sx1)) = (i32::try_from(cx0), i32::try_from(cx1))
-                    && sx0 < sx1
-                {
-                    for r in clip.rects((sx0, yi, sx1, yi_next)) {
-                        super::fill::solid_rect(&mut ctx.memory, &bmp, r, and, xor);
-                    }
-                }
-            } else {
-                if let Ok(xli) = i32::try_from(xl) {
-                    plot_px(&mut ctx.memory, &bmp, &clip, xli, yi, and, xor);
-                }
-                if xr != xl
-                    && let Ok(xri) = i32::try_from(xr)
-                {
-                    plot_px(&mut ctx.memory, &bmp, &clip, xri, yi, and, xor);
-                }
+            if let Some((and, xor, _)) = stroke {
+                stroke_hspan(
+                    &mut ctx.memory,
+                    &bmp,
+                    &clip,
+                    yi,
+                    xl,
+                    left_end.saturating_add(1),
+                    and,
+                    xor,
+                );
+                stroke_hspan(
+                    &mut ctx.memory,
+                    &bmp,
+                    &clip,
+                    yi,
+                    right_start,
+                    xr.saturating_add(1),
+                    and,
+                    xor,
+                );
             }
         }
     }
@@ -438,7 +552,7 @@ pub fn Arc(
     x2: i32,
     y2: i32,
 ) -> bool {
-    let (rect, p1, p2, bmp, pen_handle, pen_color, bk, rop2, arc_dir) = {
+    let (rect, mapping, p1, p2, bmp, pen_handle, pen_color, bk, rop2, arc_dir) = {
         let gdi = gdi32::lock();
         let Some(dc) = gdi.dcs.get(hdc) else {
             return false;
@@ -448,6 +562,7 @@ pub fn Arc(
         let p2 = dc.mapping.lp_to_dp(POINT { x: x2, y: y2 });
         (
             rect,
+            dc.mapping,
             p1,
             p2,
             dc.bitmap().clone(),
@@ -461,6 +576,14 @@ pub fn Arc(
     if rect.left >= rect.right || rect.top >= rect.bottom {
         return true;
     }
+    if mapping.graphics_mode == super::mapping::GM_ADVANCED
+        && (mapping.world.m12 != 0.0 || mapping.world.m21 != 0.0)
+    {
+        crate::faked::faked!(
+            "gdi32",
+            "Arc under rotated or sheared GM_ADVANCED world transform: drawn axis-aligned"
+        );
+    }
     super::bounds::add_clipped_bounds(hdc, rect);
     if bmp.pixels == 0 {
         crate::faked::faked!(
@@ -469,7 +592,9 @@ pub fn Arc(
         );
         return true;
     }
-    let Some((and, xor, _)) = resolve_pen_stroke(hdc, &bmp, pen_handle, pen_color, bk, rop2) else {
+    let Some((and, xor, alternate)) =
+        resolve_pen_stroke(hdc, &bmp, pen_handle, pen_color, bk, rop2)
+    else {
         return true;
     };
     let clip = super::draw_clip::DrawClip::of(hdc);
@@ -482,8 +607,19 @@ pub fn Arc(
     let cx = f64::from(rect.left) + rx;
     let cy = f64::from(rect.top) + ry;
 
-    // Mathematical CCW angle in screen space (y grows downward, so negate dy).
-    let angle = |p: POINT| -> f64 { (cy - f64::from(p.y)).atan2(f64::from(p.x) - cx) };
+    if rx == 0.0 && ry == 0.0 {
+        plot_px(&mut ctx.memory, &bmp, &clip, rect.left, rect.top, and, xor);
+        return true;
+    }
+
+    // Parametric angle on the ellipse (cx + rx*cos(t), cy - ry*sin(t)): atan2(dy/ry, dx/rx).
+    let angle = |p: POINT| -> f64 {
+        let dx = f64::from(p.x) - cx;
+        let dy = cy - f64::from(p.y);
+        let nx = if rx > 0.0 { dx / rx } else { dx };
+        let ny = if ry > 0.0 { dy / ry } else { dy };
+        ny.atan2(nx)
+    };
     let two_pi = std::f64::consts::TAU;
     let a1 = angle(p1);
     let a2 = angle(p2);
@@ -492,31 +628,75 @@ pub fn Arc(
     } else {
         (a2 - a1).rem_euclid(two_pi)
     };
-    if sweep == 0.0 {
+    let is_full_turn = sweep == 0.0;
+    if is_full_turn {
         sweep = two_pi;
     }
 
-    let max_perim = f64::from(bmp.width.saturating_add(bmp.height).saturating_mul(4)).max(64.0);
-    let steps = ((rx + ry) * 4.0).min(max_perim).max(16.0) as u32;
-    let mut last: Option<(i32, i32)> = None;
+    // Chord sagitta stays < 0.1 px at any radius while stroke_segment eliminates pixel gaps.
+    let steps = (rx.max(ry).sqrt() * 8.0 * (sweep / two_pi))
+        .ceil()
+        .clamp(32.0, 4096.0) as u32;
+    let mut pts: Vec<POINT> = Vec::with_capacity((steps as usize).saturating_add(1));
     for i in 0..=steps {
-        let t = f64::from(i) / f64::from(steps);
-        let theta = if arc_dir == super::AD_CLOCKWISE {
-            a1 - sweep * t
+        let pt = if is_full_turn && i == steps {
+            match pts.first().copied() {
+                Some(first) => first,
+                None => continue,
+            }
         } else {
-            a1 + sweep * t
+            let t = f64::from(i) / f64::from(steps);
+            let theta = if arc_dir == super::AD_CLOCKWISE {
+                a1 - sweep * t
+            } else {
+                a1 + sweep * t
+            };
+            let px = (cx + rx * theta.cos()).round();
+            let py = (cy - ry * theta.sin()).round();
+            if !px.is_finite() || !py.is_finite() {
+                continue;
+            }
+            POINT {
+                x: px as i32,
+                y: py as i32,
+            }
         };
-        let px = (cx + rx * theta.cos()).round();
-        let py = (cy - ry * theta.sin()).round();
-        if !px.is_finite() || !py.is_finite() {
-            continue;
+        if pts.last().is_none_or(|p| p.x != pt.x || p.y != pt.y) {
+            pts.push(pt);
         }
-        let (xi, yi) = (px as i32, py as i32);
-        if last == Some((xi, yi)) {
-            continue;
+    }
+
+    if pts.len() == 1 {
+        if let Some(&p) = pts.first() {
+            plot_px(&mut ctx.memory, &bmp, &clip, p.x, p.y, and, xor);
         }
-        last = Some((xi, yi));
-        plot_px(&mut ctx.memory, &bmp, &clip, xi, yi, and, xor);
+        return true;
+    }
+
+    let mut phase = 0u64;
+    for pair in pts.windows(2) {
+        if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+            stroke_segment(
+                &mut ctx.memory,
+                &bmp,
+                &clip,
+                a,
+                b,
+                and,
+                xor,
+                alternate,
+                &mut phase,
+            );
+        }
+    }
+    // For a full turn, the closing segment already ends at pts[0] (excluded by stroke_segment),
+    // so pts[0] is plotted once (XOR/NOT safe). For an open arc, plot the final endpoint pixel.
+    if !is_full_turn
+        && let (Some(&first), Some(&last)) = (pts.first(), pts.last())
+        && (last.x != first.x || last.y != first.y)
+        && (!alternate || (phase & 1) == 0)
+    {
+        plot_px(&mut ctx.memory, &bmp, &clip, last.x, last.y, and, xor);
     }
     true
 }

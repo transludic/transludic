@@ -138,6 +138,24 @@ fn sample_s16(sample: Sample, s: &[u8]) -> i16 {
     }
 }
 
+static REFUSED_FORMAT_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn log_refused_once(fmt: &super::WAVEFORMATEX, err: u32) {
+    if !REFUSED_FORMAT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!(
+            "waveOutOpen: refused format tag={:#x} ch={} rate={} avg={} align={} bits={} cb={} (err={err})",
+            fmt.wFormatTag,
+            fmt.nChannels,
+            fmt.nSamplesPerSec,
+            fmt.nAvgBytesPerSec,
+            fmt.nBlockAlign,
+            fmt.wBitsPerSample,
+            fmt.cbSize,
+        );
+    }
+}
+
 /// waveOutOpen's verdict on a format: the layout it plays, or the error. `ext` is the
 /// WAVEFORMATEXTENSIBLE tail when the tag is WAVE_FORMAT_EXTENSIBLE and cbSize covers it (None
 /// for a short cbSize). `direct` is WAVE_FORMAT_DIRECT: a container size no device takes is then
@@ -149,6 +167,18 @@ fn sample_s16(sample: Sample, s: &[u8]) -> i16 {
 /// WAVERR_BADFORMAT (faked).
 // Wine: dlls/winmm/tests/wave.c validate_fmt (the expected results)
 pub fn classify(
+    fmt: &super::WAVEFORMATEX,
+    ext: Option<&Extensible>,
+    direct: bool,
+) -> Result<Layout, u32> {
+    let res = classify_inner(fmt, ext, direct);
+    if let Err(err) = res {
+        log_refused_once(fmt, err);
+    }
+    res
+}
+
+fn classify_inner(
     fmt: &super::WAVEFORMATEX,
     ext: Option<&Extensible>,
     direct: bool,

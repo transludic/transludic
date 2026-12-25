@@ -472,8 +472,8 @@ pub fn GetRandomRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, iNum: i32) -> i
 
 /// Wine: dlls/win32u/clipping.c NtGdiSetMetaRgn: intersects the current clip region into the
 /// meta region (or moves it there when no meta region is set), clears the clip region, and
-/// returns the new meta region's type (or the DC's visible region type when neither clip nor
-/// meta region is set; ERROR for an invalid DC).
+/// returns the new meta region's type (ERROR when neither clip nor meta region is set, or for an
+/// invalid DC: NtGdiGetRgnBox(dc->hMetaRgn, &dummy)).
 #[win32_derive::dllexport]
 pub fn SetMetaRgn(_ctx: &mut Context, hdc: HDC) -> i32 {
     if gdi32::lock().dcs.get(hdc).is_none() {
@@ -493,11 +493,7 @@ pub fn SetMetaRgn(_ctx: &mut Context, hdc: HDC) -> i32 {
             None
         }
     };
-    meta_type.unwrap_or_else(|| {
-        gdi32::vis_rect(hdc).map_or(gdi32::SIMPLEREGION, |r| {
-            gdi32::region_type(&Region::from_rect_ordered(r))
-        })
-    })
+    meta_type.unwrap_or(gdi32::RGN_ERROR)
 }
 
 /// Wine: dlls/gdi32/objects.c CreateRectRgnIndirect: CreateRectRgn of the RECT. A RECT it

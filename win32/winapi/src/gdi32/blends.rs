@@ -77,6 +77,7 @@ struct TriVertex {
     r: u16,
     g: u16,
     b: u16,
+    a: u16,
 }
 
 fn read_u32_le(slice: &[u8], off: usize) -> Option<u32> {
@@ -102,10 +103,12 @@ fn row_index(bmp: &gdi32::Bitmap, y: u32) -> u32 {
     }
 }
 
-fn write_px32(mem: &mut runtime::Memory, bmp: &gdi32::Bitmap, x: u32, y: u32, rgb: [u8; 3]) {
-    let [r, g, b] = rgb;
+fn write_px32(mem: &mut runtime::Memory, bmp: &gdi32::Bitmap, x: u32, y: u32, rgba: [u8; 4]) {
+    let [r, g, b, a] = rgba;
+    // Wine: dlls/win32u/dibdrv/primitives.c gradient_rgb_8888 / gradient_triangle_8888:
+    // 32-bit DIBs receive the interpolated alpha byte in byte 3.
     let px = if bmp.bgrx {
-        [b, g, r, 0]
+        [b, g, r, a]
     } else {
         [r, g, b, 0xff]
     };
@@ -181,35 +184,41 @@ pub fn GdiGradientFill(
         return false;
     };
 
+    let (bmp, mapping) = {
+        let gdi = gdi32::lock();
+        let Some(dc) = gdi.dcs.get(hdc) else {
+            drop(gdi);
+            // Wine: dlls/gdi32/tests/bitmap.c test_GdiGradientFill: unknown DC sets 87.
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        };
+        (dc.bitmap().clone(), dc.mapping)
+    };
+
     let mut mesh = Vec::with_capacity(mesh_count);
     for i in 0..mesh_count {
         let Some(idx) = read_u32_le(mesh_bytes, i.saturating_mul(4)) else {
             return false;
         };
         if idx >= nVertex {
-            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            // Wine: dlls/win32u/painting.c NtGdiGradientFill / tests/bitmap.c
+            // test_GdiGradientFill: out-of-range vertex index returns FALSE without changing
+            // LastError.
             return false;
         }
         mesh.push(idx as usize);
     }
 
-    let (bmp, mapping) = {
-        let gdi = gdi32::lock();
-        let Some(dc) = gdi.dcs.get(hdc) else {
-            return false;
-        };
-        (dc.bitmap().clone(), dc.mapping)
-    };
-
     let mut verts = Vec::with_capacity(nVertex as usize);
     for i in 0..(nVertex as usize) {
         let base = i.saturating_mul(16);
-        let (Some(x), Some(y), Some(r), Some(g), Some(b)) = (
+        let (Some(x), Some(y), Some(r), Some(g), Some(b), Some(a)) = (
             read_i32_le(vert_bytes, base),
             read_i32_le(vert_bytes, base.saturating_add(4)),
             read_u16_le(vert_bytes, base.saturating_add(8)),
             read_u16_le(vert_bytes, base.saturating_add(10)),
             read_u16_le(vert_bytes, base.saturating_add(12)),
+            read_u16_le(vert_bytes, base.saturating_add(14)),
         ) else {
             return false;
         };
@@ -220,6 +229,7 @@ pub fn GdiGradientFill(
             r,
             g,
             b,
+            a,
         });
     }
 
@@ -270,12 +280,13 @@ pub fn GdiGradientFill(
                 let dy = y1.saturating_sub(y0);
                 for y in cy0..cy1 {
                     let yi = i32::try_from(y).unwrap_or(i32::MAX);
-                    let row_rgb = if ulMode == GRADIENT_FILL_RECT_V {
+                    let row_rgba = if ulMode == GRADIENT_FILL_RECT_V {
                         let t = y.saturating_sub(y0);
                         Some([
                             interp_channel(c0.r, c1.r, t, dy),
                             interp_channel(c0.g, c1.g, t, dy),
                             interp_channel(c0.b, c1.b, t, dy),
+                            interp_channel(c0.a, c1.a, t, dy),
                         ])
                     } else {
                         None
@@ -285,18 +296,19 @@ pub fn GdiGradientFill(
                         if !clip.contains(xi, yi) {
                             continue;
                         }
-                        let rgb = match row_rgb {
-                            Some(rgb) => rgb,
+                        let rgba = match row_rgba {
+                            Some(rgba) => rgba,
                             None => {
                                 let t = x.saturating_sub(x0);
                                 [
                                     interp_channel(c0.r, c1.r, t, dx),
                                     interp_channel(c0.g, c1.g, t, dx),
                                     interp_channel(c0.b, c1.b, t, dx),
+                                    interp_channel(c0.a, c1.a, t, dx),
                                 ]
                             }
                         };
-                        write_px32(&mut ctx.memory, &bmp, x as u32, y as u32, rgb);
+                        write_px32(&mut ctx.memory, &bmp, x as u32, y as u32, rgba);
                     }
                 }
             }
@@ -372,12 +384,13 @@ pub fn GdiGradientFill(
                             let v = s.checked_div(i128::from(denom)).unwrap_or(0);
                             (v.max(0).min(0xffff) >> 8) as u8
                         };
-                        let rgb = [
+                        let rgba = [
                             blend(a.r, b.r, c.r),
                             blend(a.g, b.g, c.g),
                             blend(a.b, b.b, c.b),
+                            blend(a.a, b.a, c.a),
                         ];
-                        write_px32(&mut ctx.memory, &bmp, x as u32, y as u32, rgb);
+                        write_px32(&mut ctx.memory, &bmp, x as u32, y as u32, rgba);
                     }
                 }
             }

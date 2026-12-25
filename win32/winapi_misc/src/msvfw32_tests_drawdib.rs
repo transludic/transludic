@@ -283,3 +283,127 @@ fn drawdib_flags_update_and_per_axis_default_extents() {
         },
     );
 }
+
+#[test]
+fn drawdib_update_uses_owned_frame_copy_and_failed_begin_ends_session() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::drawdib_update_uses_owned_frame_copy_and_failed_begin_ends_session"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+
+            let hdc = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
+            write_bmi32(ctx, BUF, 16, 12, 0, 0);
+            let dib =
+                gdi32::CreateDIBSection(ctx, hdc, Ptr::new(BUF), 0, Ptr::new(BUF + 0x100), 0, 0);
+            assert!(!dib.is_null());
+            gdi32::SelectObject(ctx, hdc, dib);
+            let dst_bits = ctx.memory.read::<u32>(BUF + 0x100);
+
+            let src_data = vec![0x33u8; 16 * 6 * 4];
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                SRC_BITS,
+                &src_data
+            ));
+            write_bmi32(ctx, SRC_BMI, 16, 6, 0, 0);
+
+            let hdd = DrawDibOpen(ctx);
+            assert_ne!(hdd, 0);
+            assert!(DrawDibDraw(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                0,
+                0,
+                16,
+                6,
+                SRC_BMI,
+                SRC_BITS,
+                0,
+                0,
+                16,
+                6,
+                0
+            ));
+
+            // N5: overwrite caller's header and pixel buffers with garbage before DDF_UPDATE;
+            // DrawDibDraw must repaint from its own saved copy of the frame.
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                SRC_BMI,
+                &[0; 40]
+            ));
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                SRC_BITS,
+                &[0xaa; 16 * 6 * 4]
+            ));
+            let ff = vec![0xffu8; 16 * 12 * 4];
+            assert!(crate::guest::write_bytes(&mut ctx.memory, dst_bits, &ff));
+            assert!(DrawDibDraw(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                DDF_UPDATE
+            ));
+            let out = crate::guest::bytes(&ctx.memory, dst_bits, 16 * 12 * 4).unwrap();
+            assert!(
+                out.get(..6 * 64)
+                    .is_some_and(|s| s.iter().all(|&b| b == 0xff)),
+                "DDF_UPDATE overwrote bottom rows"
+            );
+            assert!(
+                out.get(6 * 64..)
+                    .is_some_and(|s| s.iter().all(|&b| b == 0x33)),
+                "DDF_UPDATE read mutated caller buffer instead of owned frame copy"
+            );
+
+            // N22: a failing DrawDibBegin ends the earlier active session first (matching Wine).
+            write_bmi32(ctx, SRC_BMI, 16, -6, 0, 0); // inverted DIB -> rejected
+            assert!(!DrawDibBegin(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                16,
+                6,
+                SRC_BMI,
+                16,
+                6,
+                0
+            ));
+            // Earlier session must no longer be active: DDF_UPDATE with NULL lpbi fails.
+            assert!(!DrawDibDraw(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                DDF_UPDATE
+            ));
+
+            assert!(DrawDibClose(ctx, hdd));
+        },
+    );
+}

@@ -1132,12 +1132,6 @@ pub fn GdiGetCharDimensions(ctx: &mut Context, hdc: HDC, lptm: u32, height: u32)
         guest::bad_pointer("GdiGetCharDimensions", height);
         return 0;
     }
-    // Wine: dlls/gdi32/text.c GdiGetCharDimensions: TMPF_FIXED_PITCH (0x01) clear means
-    // fixed pitch — return tmAveCharWidth directly without measuring the alphabet or adding
-    // character extra.
-    if tm.pitch_and_family & 0x01 == 0 {
-        return tm.ave_char_width;
-    }
     const ALPHABET: [u32; 52] = [
         b'a' as u32,
         b'b' as u32,

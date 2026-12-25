@@ -1198,21 +1198,14 @@ pub fn StretchDIBits(
             "StretchDIBits in HALFTONE mode: sampled as COLORONCOLOR, not filtered"
         );
     }
-    // Wine clips StretchDIBits to the DC's region too (dibdrv PutImage, get_clipped_rects); here
-    // it is drawn unclipped, as before the shared draw_plan, and said so.
+    // Wine: dibdrv_PutImage clips StretchDIBits to the DC's clip region (get_clipped_rects).
     let clip = super::draw_clip::DrawClip::of(hdc);
-    if clip.is_set() {
-        crate::faked::faked!(
-            "gdi32",
-            "StretchDIBits on a DC with a clip region: drawn unclipped (Wine clips to it)"
-        );
-    }
     draw_plan(
         ctx,
         &plan,
         &bmp_src,
         &bmp_dst,
-        &super::draw_clip::DrawClip::none(),
+        &clip,
         DstFormat::Rgb32,
         rop3,
     );

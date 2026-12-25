@@ -181,6 +181,6 @@ fn sysinfo_string_parser_cases() {
         b"sysinfo all quantity"
     ));
     assert_eq!(mciSendStringA(ctx, CMD, BUF, 1, 0), MCIERR_PARAM_OVERFLOW);
-    // NULL return buffer is allowed.
-    assert_eq!(mciSendStringA(ctx, CMD, 0, 0, 0), 0);
+    // NULL return buffer -> MCIERR_PARAM_OVERFLOW (Wine: dlls/winmm/tests/mci.c:1164).
+    assert_eq!(mciSendStringA(ctx, CMD, 0, 0, 0), MCIERR_PARAM_OVERFLOW);
 }
