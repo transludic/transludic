@@ -1598,6 +1598,7 @@ pub fn inputs(op: &Op, mut f: impl FnMut(V, bool)) {
         | Op::Spin(_)
         | Op::Barrier
         | Op::Rdtsc
+        | Op::Stmxcsr
         | Op::DosDue
         | Op::LoadSlot(_) => {}
         Op::StoreState(_, x)
@@ -2447,6 +2448,7 @@ impl Walk<'_> {
                 | Op::RtF32(..)
                 | Op::F32Sqrt(_)
                 | Op::Ldmxcsr(_)
+                | Op::Stmxcsr
                 | Op::Packed { .. }
                 | Op::PackedLane { .. }
                 | Op::FCmp64(..)

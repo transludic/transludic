@@ -107,6 +107,8 @@ mod tests_lowered2;
 #[cfg(test)]
 mod tests_lowered3;
 #[cfg(test)]
+mod tests_mxcsr_compiled;
+#[cfg(test)]
 mod tests_pc_scope;
 #[cfg(test)]
 mod tests_spin;

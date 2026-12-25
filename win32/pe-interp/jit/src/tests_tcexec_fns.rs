@@ -597,7 +597,8 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     // irsimd:
     ("tcir_fprem", "double", &["double", "double", "i32"]),
     ("tcir_fprem_cc", "i32", &["double", "double", "i32"]),
-    ("tcir_ldmxcsr", "void", &["i32"]),
+    ("tcir_ldmxcsr", "void", &["ptr", "i32"]),
+    ("tcir_stmxcsr", "i32", &["ptr"]),
     ("tcir_maskmov", "void", &["ptr", "i32", "i32", "i32"]),
     // llvm_body.rs:
     ("tcir_left", "i64", &["ptr", "i32"]),
@@ -639,6 +640,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_fprem as *const () as usize,
         t::tcir_fprem_cc as *const () as usize,
         t::tcir_ldmxcsr as *const () as usize,
+        t::tcir_stmxcsr as *const () as usize,
         t::tcir_maskmov as *const () as usize,
         // llvm_body.rs:
         t::tcir_left as *const () as usize,

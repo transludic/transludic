@@ -3195,10 +3195,10 @@ impl<'a> Fe<'a> {
                 let f = self.emit(Op::I32ToF32(v));
                 self.xset(d, 0, f);
             }
-            // The interpreter's MXCSR is always the default (ldmxcsr is a no-op there).
+            // stmxcsr: reads `ctx.cpu.mxcsr` (F7).
             Stmxcsr_m32 => {
                 let a = at(self, 0);
-                let v = self.c(0x1f80);
+                let v = self.emit(Op::Stmxcsr);
                 self.store(4, a, v);
             }
             Cvttsd2si_r32_xmmm64 | Cvtsd2si_r32_xmmm64 => {

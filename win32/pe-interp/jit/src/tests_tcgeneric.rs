@@ -247,7 +247,8 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
         ("tcir_fprem", e!(c t::tcir_fprem, _, _, _)),
         ("tcir_fprem_cc", e!(c t::tcir_fprem_cc, _, _, _)),
         ("tcir_x87", e!(c t::tcir_x87, _, _, _, _)),
-        ("tcir_ldmxcsr", e!(c t::tcir_ldmxcsr, _)),
+        ("tcir_ldmxcsr", e!(uc t::tcir_ldmxcsr, _, _)),
+        ("tcir_stmxcsr", e!(uc t::tcir_stmxcsr, _)),
         ("tcir_fpu_image", e!(ucu t::tcir_fpu_image, _, _, _)),
         (
             "tcir_divide_error",

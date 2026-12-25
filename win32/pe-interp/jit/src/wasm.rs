@@ -1665,6 +1665,7 @@ impl Fx<'_> {
             | Op::Packed { .. }
             | Op::PackedLane { .. }
             | Op::Ldmxcsr(_)
+            | Op::Stmxcsr
             | Op::Fence
             | Op::Count(_)
             | Op::Swap { .. }

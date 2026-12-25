@@ -341,10 +341,10 @@ pub enum Op {
     /// 0xffc0_0000, -0 stays -0 (Intel SDM vol. 2B SQRTSS; runtime interp_isa.rs Sqrtss).
     /// llvm.rs: any NaN (Bin::FAdd).
     F32Sqrt(V),
-    /// ldmxcsr of the value: MXCSR isn't modelled, so the runtime only reports a mode it would
-    /// ignore (runtime fpu.rs ldmxcsr, as Rust mode's codegen/sse.rs calls it). tc only
-    /// (`tcir_ldmxcsr`).
+    /// ldmxcsr of the value: writes `ctx.cpu.mxcsr` and reports unmodelled modes (`tcir_ldmxcsr`).
     Ldmxcsr(V),
+    /// stmxcsr: reads `ctx.cpu.mxcsr` (`tcir_stmxcsr`, F7).
+    Stmxcsr,
     /// One unaligned 16-byte guest access, as in interp_isa::xget/xset.
     /// The base address wraps at 32 bits once, before accessing any lane.
     /// Load128 returns dword 0, with the rest read through PackedLane. tc only.
@@ -960,6 +960,7 @@ impl Op {
                 | Op::X87(X87::Rt(_) | X87::Prem(_))
                 | Op::MaskMov { .. }
                 | Op::Ldmxcsr(_)
+                | Op::Stmxcsr
         )
     }
 }
@@ -1127,9 +1128,13 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
-                Op::Spin(_) | Op::Barrier | Op::Rdtsc | Op::Fence | Op::Count(_) | Op::DosDue => {
-                    true
-                }
+                Op::Spin(_)
+                | Op::Barrier
+                | Op::Rdtsc
+                | Op::Stmxcsr
+                | Op::Fence
+                | Op::Count(_)
+                | Op::DosDue => true,
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
                 }
