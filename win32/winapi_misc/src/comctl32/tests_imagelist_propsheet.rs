@@ -127,18 +127,30 @@ fn property_sheet_and_drag_list() {
     assert_eq!(CreatePropertySheetPageA(&mut ctx, buf), 0);
     assert_eq!(CreatePropertySheetPageW(&mut ctx, buf), 0);
 
+    // Slot [8] (offset 32) is pfnCallback; slot [9] (offset 36) is pcRefParent.
+    let addref_count = || -> u64 {
+        crate::faked::snapshot()
+            .iter()
+            .filter(|(_, area, what, _)| *area == "comctl32" && what.contains("PSPCB_ADDREF"))
+            .map(|(_, _, _, n)| *n)
+            .sum()
+    };
+    let before_no_cb = addref_count();
     ctx.memory
         .write::<[u32; 10]>(buf, [40, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x40_1234]);
+    let p_no_cb = CreatePropertySheetPageA(&mut ctx, buf);
+    assert_ne!(p_no_cb, 0);
+    assert!(DestroyPropertySheetPage(&mut ctx, p_no_cb));
+    assert_eq!(addref_count(), before_no_cb);
+
+    ctx.memory
+        .write::<[u32; 10]>(buf, [40, 0x80, 0, 0, 0, 0, 0, 0, 0x40_1234, 0]);
     let pa = CreatePropertySheetPageA(&mut ctx, buf);
     let pw = CreatePropertySheetPageW(&mut ctx, buf);
     assert_ne!(pa, 0);
     assert_ne!(pw, 0);
     assert_ne!(pa, pw);
-    assert!(
-        crate::faked::snapshot()
-            .iter()
-            .any(|(_, area, what, _)| *area == "comctl32" && what.contains("PSPCB_ADDREF"))
-    );
+    assert!(addref_count() > before_no_cb);
 
     assert!(!DestroyPropertySheetPage(&mut ctx, 0));
     assert!(!DestroyPropertySheetPage(&mut ctx, 0x1234));

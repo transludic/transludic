@@ -55,7 +55,7 @@ fn create_prop_page(ctx: &mut Context, lp_psp: u32, unicode: bool) -> u32 {
         crate::guest::bad_pointer("CreatePropertySheetPage", lp_psp);
         return 0;
     };
-    let pfn_callback = read_u32_le(full, 36);
+    let pfn_callback = read_u32_le(full, 32);
     let n = NEXT_PROP_PAGE.fetch_add(1, Ordering::Relaxed);
     let handle = 0x5053_0004u32.wrapping_add(n.wrapping_mul(4));
     prop_pages().push(PropPage {
