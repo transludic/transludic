@@ -2251,9 +2251,9 @@ fn get_value(
         } else if out_ty == 3 {
             if mask & RRF_RT_REG_BINARY == 0 {
                 Some(ERROR_UNSUPPORTED_TYPE)
-            } else if mask == RRF_RT_DWORD && data.len() != 4 {
-                Some(ERROR_DATATYPE_MISMATCH)
-            } else if mask == RRF_RT_QWORD && data.len() != 8 {
+            } else if (mask == RRF_RT_DWORD && data.len() != 4)
+                || (mask == RRF_RT_QWORD && data.len() != 8)
+            {
                 Some(ERROR_DATATYPE_MISMATCH)
             } else {
                 None
