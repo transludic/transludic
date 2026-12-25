@@ -54,6 +54,8 @@ pub struct Core {
     fixed: bool,
     /// HeapCreate's HEAP_NO_SERIALIZE: HeapSetInformation can't turn the LFH on.
     no_serialize: bool,
+    /// Stands in for a heap whose lists a panic may have left half written (`refused`).
+    refused: bool,
     /// Windows 2000/XP (NT 5.x): the LFH serves nothing until HeapSetInformation sets
     /// HeapCompatibilityInformation 2 (Vista and later: on by allocation pattern).
     lfh_opt_in: bool,
@@ -175,6 +177,7 @@ impl Core {
             segment_prot: None,
             fixed: false,
             no_serialize: false,
+            refused: false,
             lfh_opt_in: false,
             compat: Default::default(),
             lfh: None,
@@ -224,6 +227,23 @@ impl Core {
             )),
             ..Core::new(addr, size)
         }
+    }
+
+    /// What takes the place of the heap `desc` at `addr` after a panic under its lock
+    /// (owner.rs, `Shell::refuse`): a heap with no memory that never grows, so it gives no block
+    /// and no address is one of its blocks.
+    fn refused(addr: u32, desc: &str) -> Self {
+        Core {
+            addr,
+            desc: format!("{desc}, refused after a panic"),
+            refused: true,
+            ..Core::default()
+        }
+    }
+
+    /// Whether this heap was damaged by a panic and refuses every call (`refused`).
+    pub fn is_refused(&self) -> bool {
+        self.refused
     }
 
     /// Whether the heap is HEAP_GROWABLE as Windows has it: all but HeapCreate's heaps with a
@@ -784,7 +804,10 @@ impl Core {
         }
         let at = addr.wrapping_sub(4);
         if self.freelist.borrow().live_regular_start(at).is_none() {
-            log::error!("free of addr not on heap");
+            // (A refused heap said so once, when it was damaged.)
+            if !self.refused {
+                log::error!("free of addr not on heap");
+            }
             return;
         }
         let header = mem.read(at);

@@ -61,8 +61,13 @@ fn wait_heap_unlocked(tid: u32, heap: u32) {
     if LOCKED_HEAPS.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    let no_ser = kernel32::lock().heap(heap).is_none_or(Heap::no_serialize);
-    if no_ser {
+    // (A heap a panic damaged refuses the call: nothing to wait for, and the thread that
+    // panicked may be its HeapLock's owner.)
+    let no_wait = kernel32::lock().heap(heap).is_none_or(|heap| {
+        let heap = heap.lock();
+        heap.no_serialize() || heap.is_refused()
+    });
+    if no_wait {
         return;
     }
     let ready = || {
@@ -78,14 +83,9 @@ fn wait_heap_unlocked(tid: u32, heap: u32) {
 // Wine: dlls/kernelbase/memory.c HeapLock -> ntdll RtlLockHeap
 #[win32_derive::dllexport]
 pub fn HeapLock(ctx: &mut Context, hHeap: HANDLE) -> bool {
-    let no_ser = {
-        let state = kernel32::lock();
-        let Some(heap) = state.heap(hHeap) else {
-            drop(state);
-            kernel32::set_last_error(ERROR_INVALID_HANDLE);
-            return false;
-        };
-        heap.no_serialize()
+    let Some(no_ser) = usable(hHeap).map(|heap| heap.no_serialize()) else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
     };
     if no_ser {
         return true;
@@ -115,14 +115,11 @@ pub fn HeapLock(ctx: &mut Context, hHeap: HANDLE) -> bool {
 // Wine: dlls/kernelbase/memory.c HeapUnlock -> ntdll RtlUnlockHeap
 #[win32_derive::dllexport]
 pub fn HeapUnlock(ctx: &mut Context, hHeap: HANDLE) -> bool {
-    let no_ser = {
-        let state = kernel32::lock();
-        let Some(heap) = state.heap(hHeap) else {
-            drop(state);
-            kernel32::set_last_error(ERROR_INVALID_HANDLE);
-            return false;
-        };
-        heap.no_serialize()
+    let Some((no_ser, refused)) =
+        locked(hHeap).map(|heap| (heap.no_serialize(), heap.is_refused()))
+    else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
     };
     if no_ser {
         return true;
@@ -147,7 +144,12 @@ pub fn HeapUnlock(ctx: &mut Context, hHeap: HANDLE) -> bool {
     if woke {
         crate::gil::signal();
     }
-    true
+    // A damaged heap's lock is let go like any other (threads may wait for it), but the call
+    // fails as every call on that heap does.
+    if refused {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    }
+    !refused
 }
 
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -160,6 +162,9 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 /// one, each is logged and the first is reported as a failure of kind "oom" (THESEUS_FAIL, see
 /// crash.rs). HEAP_GENERATE_EXCEPTIONS would raise STATUS_NO_MEMORY instead, but raising from
 /// here isn't supported (kernel32::seh raises only from raw builtins), so it returns NULL too.
+/// A heap a panic damaged comes here as well, and was logged when it was damaged.
+// Microsoft's HeapAlloc and HeapReAlloc: NULL, or with HEAP_GENERATE_EXCEPTIONS STATUS_NO_MEMORY
+// "because of a lack of available memory or heap corruption".
 fn alloc_failed(api: &str, heap: &Core, flags: HEAP_FLAGS, bytes: u32) {
     static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // HEAP_GENERATE_EXCEPTIONS on the call or given to HeapCreate (Wine: RtlAllocateHeap's
@@ -171,6 +176,10 @@ fn alloc_failed(api: &str, heap: &Core, flags: HEAP_FLAGS, bytes: u32) {
             "kernel32",
             "HEAP_GENERATE_EXCEPTIONS: a failed HeapAlloc/HeapReAlloc returns NULL instead of raising STATUS_NO_MEMORY (not a raw builtin)"
         );
+    }
+    if heap.is_refused() {
+        kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return;
     }
     // A full fixed-size heap (HeapCreate with a maximum) fails as on NT; a program written for
     // Windows 9x, whose fixed heaps grow, may not expect it: counted for triage.
@@ -304,6 +313,10 @@ pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) 
         return false;
     };
     if lpMem == 0 {
+        // Microsoft's HeapValidate: zero for an invalid heap, the last error not set.
+        if heap.is_refused() {
+            return false;
+        }
         // (Program-observable: _heapchk and _CrtCheckMemory report what it says.)
         crate::faked::faked!(
             "kernel32",
@@ -574,7 +587,11 @@ fn core_realloc(
     // (heap.c 1394, a BLOCK_TYPE_FREE block: an in-place growth of one cleared BINNED, leaving it
     // in its bin to be handed out twice).
     if !heap.is_live(mem, addr) {
-        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        if heap.is_refused() {
+            alloc_failed("HeapReAlloc", heap, flags, bytes);
+        } else {
+            kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        }
         return 0;
     }
     let (old_size, padded) = heap.size_and_padded(mem, addr);
@@ -755,6 +772,13 @@ fn locked(hHeap: HANDLE) -> Option<crate::heap::Guard> {
 fn locked_by_owner(hHeap: HANDLE) -> Option<crate::heap::Guard> {
     let state = kernel32::lock();
     Some(state.heap(hHeap)?.registered())
+}
+
+/// `locked`, for the functions that treat a heap a panic damaged (heap/owner.rs) as a handle
+/// that is no heap. HeapAlloc, HeapReAlloc, HeapFree and HeapSize need no such test: that heap
+/// gives no block and has none, so their own failures are the answer.
+fn usable(hHeap: HANDLE) -> Option<crate::heap::Guard> {
+    locked(hHeap).filter(|heap| !heap.is_refused())
 }
 
 impl kernel32::State {
@@ -1086,7 +1110,7 @@ pub fn HeapSummary(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpSummary: u3
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let Some(heap) = locked(hHeap) else {
+    let Some(heap) = usable(hHeap) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
@@ -1133,7 +1157,8 @@ pub fn HeapWalk(ctx: &mut Context, hHeap: HANDLE, lpEntry: u32) -> bool {
     };
     let data = word(0);
     let flags = (word(8) >> 16) as u16;
-    let Some(heap) = locked(hHeap) else {
+    let Some(heap) = usable(hHeap) else {
+        // (Not ERROR_NO_MORE_ITEMS for a damaged heap: that is a walk that reached the end.)
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
@@ -1201,12 +1226,11 @@ pub(crate) fn rtl_walk_heap(ctx: &mut Context, hHeap: HANDLE, entry_ptr: u32) ->
     if rtl_in & RTL_UNCOMMITTED != 0 {
         proc_flags |= 0x0002; // PROCESS_HEAP_UNCOMMITTED_RANGE
     }
-    let state = kernel32::lock();
-    let Some(heap) = state.heap(hHeap) else {
+    let Some(heap) = usable(hHeap) else {
         return STATUS_INVALID_HANDLE;
     };
     let next = heap.walk(&ctx.memory, data, proc_flags);
-    drop(state);
+    drop(heap);
     let e = match next {
         Ok(e) => e,
         Err(259) => return STATUS_NO_MORE_ENTRIES,
@@ -1375,7 +1399,7 @@ pub fn HeapQueryInformation(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let Some(info) = locked(HeapHandle).map(|heap| heap.compat_info()) else {
+    let Some(info) = usable(HeapHandle).map(|heap| heap.compat_info()) else {
         kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
     };
@@ -1452,7 +1476,7 @@ pub fn HeapSetInformation(
         crate::guest::bad_pointer("HeapSetInformation", HeapInformation);
         return false;
     };
-    let Some(heap) = locked(HeapHandle) else {
+    let Some(heap) = usable(HeapHandle) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };

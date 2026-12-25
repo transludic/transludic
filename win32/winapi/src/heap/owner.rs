@@ -27,6 +27,12 @@
 //! it, and the other is found through its owner again. A program's heaps never do
 //! (HeapCreate's start on 64 KiB boundaries, and the process heap is larger than that); heaps
 //! that tests place by hand can.
+//!
+//! A panic under a heap's lock may leave its lists or a block's header half written. The next
+//! call that takes the lock puts an empty heap in the damaged one's place (`Shell::refuse`):
+//! same handle, no memory, `Core::is_refused`. From then on every call on that heap fails the
+//! way it fails for a full heap or a stray pointer, and nothing reads the damaged lists again.
+//! Other heaps are not concerned, and the shell serves a later heap as any other.
 
 use std::ops::Deref;
 #[cfg(debug_assertions)]
@@ -96,11 +102,10 @@ impl Shell {
             self.holder.load(Ordering::Relaxed) != thread_mark(),
             "a heap's lock taken again by the thread that holds it"
         );
-        // A panic under a Heap* call may leave the free list or a header half written: fail-stop,
-        // as kernel32's state lock does, rather than let other threads allocate from it.
-        let slot = self.slot.lock();
-        assert!(slot.is_ok(), "a heap whose lock a panic poisoned");
-        let slot = slot.unwrap_or_else(PoisonError::into_inner);
+        let slot = match self.slot.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => self.refuse(poisoned.into_inner()),
+        };
         #[cfg(debug_assertions)]
         self.holder.store(thread_mark(), Ordering::Relaxed);
         Guard {
@@ -108,6 +113,25 @@ impl Shell {
             #[cfg(debug_assertions)]
             shell: self,
         }
+    }
+
+    /// A thread panicked while it held this lock: the heap's lists can't be trusted. An empty
+    /// heap that refuses everything takes the damaged one's place, which is neither read nor
+    /// dropped (its host memory stays allocated, once for each damaged heap).
+    #[cold]
+    #[inline(never)]
+    fn refuse(&self, mut slot: MutexGuard<'static, Slot>) -> MutexGuard<'static, Slot> {
+        self.slot.clear_poison();
+        if !slot.core.refused {
+            let refused = Core::refused(slot.core.addr, &slot.core.desc);
+            std::mem::forget(std::mem::replace(&mut slot.core, refused));
+            log::error!(
+                "heap {:#x} ({}): its lists may be half written, every later call on it fails",
+                slot.core.addr,
+                slot.core.desc
+            );
+        }
+        slot
     }
 
     /// The heap in this shell, locked, if it is the registered heap with this handle: a
@@ -163,17 +187,6 @@ impl Default for Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        if self.shell.slot.is_poisoned() {
-            if let Some(e) = entry(self.addr) {
-                let _ = e.compare_exchange(
-                    std::ptr::from_ref(self.shell).cast_mut(),
-                    std::ptr::null_mut(),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-            }
-            return;
-        }
         self.retire(false);
     }
 }
@@ -212,7 +225,9 @@ impl Heap {
 
     /// HeapDestroy: the heap dropped, and the segments it had at the end (review heap-2977 M2:
     /// read before the drop, in a hold of its own, they missed a segment another thread grew
-    /// in between, which VirtualQuery then went on reporting).
+    /// in between, which VirtualQuery then went on reporting). None for a heap a panic damaged:
+    /// the list of them is one of those nothing reads any more, so the segments it grew stay
+    /// reported, as they stay mapped.
     pub fn destroy(self) -> Vec<(std::ops::Range<u32>, u32)> {
         let had = self.retire(true);
         std::mem::forget(self);
@@ -304,6 +319,7 @@ macro_rules! locked {
 locked! {
     pub fn growable(&self) -> bool;
     pub fn no_serialize(&self) -> bool;
+    pub fn is_refused(&self) -> bool;
     pub fn is_padded(&self, addr: u32) -> bool;
     pub fn alloc(&self, mem: &mut Memory, size: u32) -> u32;
     pub fn alloc_padded(&self, mem: &mut Memory, size: u32) -> Option<u32>;
