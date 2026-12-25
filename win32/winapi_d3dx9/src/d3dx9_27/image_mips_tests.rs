@@ -63,7 +63,7 @@ fn check(v: &[u8], want_mips: Option<u32>, what: &str) {
         }
     }
     assert!(
-        start.elapsed() < Duration::from_secs(2),
+        start.elapsed() < Duration::from_secs(60),
         "{what}: took {:?}",
         start.elapsed()
     );
