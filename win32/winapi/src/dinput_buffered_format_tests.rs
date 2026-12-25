@@ -163,6 +163,57 @@ fn get_device_data_maps_custom_format_and_skips_unmapped_objects() {
             );
             assert_eq!(ctx.memory.read::<u32>(EVENTS), 2, "DIK_D mapped to ofs 2");
             assert_eq!(ctx.memory.read::<u32>(EVENTS + 4), 0x80);
+
+            // 3. NULL rgdod with !peek and finite *pdwInOut drains only that many mapped events.
+            {
+                let mut input = user32::state().input.borrow_mut();
+                input.on_key(
+                    &host::KeyMessage {
+                        scancode: 0x20,
+                        vkey: b'D',
+                        extended: false,
+                        repeat: false,
+                        time: Some(300),
+                    },
+                    true,
+                );
+                input.on_key(
+                    &host::KeyMessage {
+                        scancode: 0x20,
+                        vkey: b'D',
+                        extended: false,
+                        repeat: false,
+                        time: Some(301),
+                    },
+                    false,
+                );
+            }
+            ctx.memory.write::<u32>(COUNT, 0);
+            assert_eq!(
+                IDirectInputDevice::GetDeviceData(ctx, KBD, 16, 0, COUNT, 0),
+                DI_OK
+            );
+            assert_eq!(ctx.memory.read::<u32>(COUNT), 0);
+
+            ctx.memory.write::<u32>(COUNT, 1);
+            assert_eq!(
+                IDirectInputDevice::GetDeviceData(ctx, KBD, 16, 0, COUNT, 0),
+                DI_OK
+            );
+            assert_eq!(ctx.memory.read::<u32>(COUNT), 1);
+
+            ctx.memory.write::<u32>(COUNT, 4);
+            assert_eq!(
+                IDirectInputDevice::GetDeviceData(ctx, KBD, 16, EVENTS, COUNT, 0),
+                DI_OK
+            );
+            assert_eq!(
+                ctx.memory.read::<u32>(COUNT),
+                1,
+                "second event must survive a 1-event NULL-buffer discard"
+            );
+            assert_eq!(ctx.memory.read::<u32>(EVENTS), 2);
+            assert_eq!(ctx.memory.read::<u32>(EVENTS + 4), 0);
         },
     );
 }

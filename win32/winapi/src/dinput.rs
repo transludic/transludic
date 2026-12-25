@@ -1335,12 +1335,14 @@ pub mod IDirectInputDevice {
         }
         user32::pump_host_input();
 
-        // A null array means the caller wants the pending events discarded,
-        // or, with DIGDD_PEEK, just counted.
-        let capacity = if rgdod == 0 {
+        // Wine: dlls/dinput/device.c dinput_device_GetDeviceData honors *pdwInOut unless it is
+        // INFINITE (u32::MAX), even when rgdod is NULL (e.g. *pdwInOut = 0 checks overflow
+        // without draining; *pdwInOut = INFINITE flushes or counts every queued event).
+        let raw_cap = ctx.memory.read::<u32>(pdwInOut);
+        let capacity = if raw_cap == u32::MAX {
             usize::MAX
         } else {
-            ctx.memory.read::<u32>(pdwInOut) as usize
+            raw_cap as usize
         };
         let peek = dwFlags & DIGDD_PEEK != 0;
         static SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -1359,14 +1361,15 @@ pub mod IDirectInputDevice {
         // the next read returns. A flush (null array) takes them all.
         let (events, overflowed) = if let Some(ref fmt) = fmt {
             let mut input = user32::state().input.borrow_mut();
-            let (raw, overflowed) = if rgdod == 0 {
-                input.take_events(is_kbd, usize::MAX, peek, false)
-            } else if peek {
-                input.take_events(is_kbd, usize::MAX, true, true)
+            let split = rgdod != 0;
+            let (raw, overflowed) = if peek {
+                input.take_events(is_kbd, usize::MAX, true, split)
             } else if capacity == 0 {
                 input.take_events(is_kbd, 0, false, false)
+            } else if rgdod == 0 && capacity >= u32::MAX as usize {
+                input.take_events(is_kbd, usize::MAX, false, false)
             } else {
-                let (preview, _) = input.take_events(is_kbd, usize::MAX, true, true);
+                let (preview, _) = input.take_events(is_kbd, usize::MAX, true, split);
                 let mut raw_take = 0usize;
                 let mut kept = 0usize;
                 for ev in &preview {
