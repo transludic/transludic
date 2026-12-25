@@ -2228,6 +2228,10 @@ impl Lx<'_> {
         let mut converted = None;
         let mut lane_stored: Vec<usize> = Vec::new();
         let mut lane_loaded: Option<(usize, String)> = None;
+        let mut used = vec![false; b.ops.len()];
+        for op in &b.ops {
+            inputs(op, |u| used[u as usize] = true);
+        }
         let mut products = None;
         let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
         let saved_fold = std::mem::take(&mut self.fold);
@@ -2301,9 +2305,11 @@ impl Lx<'_> {
                             break 'op;
                         }
                         if self.tc.is_some()
+                            && used[v]
                             && (S_MM..S_MM + 64).contains(off)
                             && (*off - S_MM) % 8 == 0
                             && v + 1 < end
+                            && used[v + 1]
                             && matches!(b.ops[v + 1], Op::LoadState(o2) if o2 == *off + 4)
                         {
                             self.n += 1;

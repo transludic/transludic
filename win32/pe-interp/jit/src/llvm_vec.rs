@@ -88,7 +88,21 @@ fn events(ops: &[Op], kept: bool, words: Option<&Words>) -> Vec<Event> {
             ..Event::default()
         };
         match op {
-            Op::LoadState(off) if used[at] => e.read = lane(*off),
+            Op::LoadState(off) if used[at] => {
+                e.read = lane(*off);
+                // Match llvm.rs's fused `<2 x i32>` MMX load: when both dwords of an MMX register
+                // are loaded adjacently and both are used, the vector load executes at `at`, so
+                // `%vs` must already hold the high dword at `at` too (even if the low dword is
+                // no longer pending).
+                if (S_MM..S_MM + 64).contains(off)
+                    && (*off - S_MM) % 8 == 0
+                    && at + 1 < ops.len()
+                    && used[at + 1]
+                    && matches!(ops[at + 1], Op::LoadState(o2) if o2 == *off + 4)
+                {
+                    e.read |= lane(*off + 4);
+                }
+            }
             Op::StoreState(off, _) => e.write = lane(*off),
             Op::Sd(x) => {
                 let high = matches!(x, Sd::ArithHi(..));
