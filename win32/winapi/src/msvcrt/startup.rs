@@ -65,21 +65,38 @@ fn parse_cmdline(cmd: &[u8]) -> Vec<(Vec<u8>, bool)> {
 /// Expand unquoted wildcard arguments (after argv[0]) against the guest filesystem when
 /// `doWildCard` is requested in __getmainargs/__wgetmainargs.
 // C / MSDN: Expanding Wildcard Arguments
+// Wine: dlls/msvcrt/data.c expand_argument
 fn expand_wildcard_arg(arg: &[u8]) -> Option<Vec<Vec<u8>>> {
     if !arg.iter().any(|&b| b == b'*' || b == b'?') {
         return None;
     }
-    let s = String::from_utf8_lossy(arg);
-    let split = s.rfind(['\\', '/']).map_or(0, |i| i.saturating_add(1));
-    let prefix = s.get(..split).unwrap_or("");
+    let split = arg
+        .iter()
+        .rposition(|&b| b == b'\\' || b == b'/')
+        .map_or(0, |i| i.saturating_add(1));
+    let prefix = arg.get(..split).unwrap_or(&[]);
     // Wildcards in directory components are not expanded (data.c:162 `%s*\*`).
-    if prefix.contains(['*', '?']) {
+    if prefix.iter().any(|&b| b == b'*' || b == b'?') {
         return None;
     }
-    let matches: Vec<Vec<u8>> = kernel32::find_entries(&s)
+    let pattern: String = arg
+        .iter()
+        .map(|&b| char::from_u32(u32::from(kernel32::cp1252_to_unicode(b))).unwrap_or('?'))
+        .collect();
+    let matches: Vec<Vec<u8>> = kernel32::find_entries(&pattern)
         .into_iter()
         .filter(|e| e.name != "." && e.name != "..")
-        .map(|e| format!("{prefix}{}", e.name).into_bytes())
+        .map(|e| {
+            let mut out = Vec::with_capacity(prefix.len().saturating_add(e.name.len()));
+            out.extend_from_slice(prefix);
+            out.extend(e.name.chars().map(|c| {
+                u16::try_from(c as u32)
+                    .ok()
+                    .and_then(kernel32::unicode_to_cp1252)
+                    .unwrap_or(b'?')
+            }));
+            out
+        })
         .collect();
     (!matches.is_empty()).then_some(matches)
 }

@@ -114,6 +114,8 @@ mod tests_string_bounds;
 #[cfg(test)]
 mod tests_wcsnlen;
 #[cfg(test)]
+mod tests_wildcard_ansi;
+#[cfg(test)]
 mod tests_wildcard_args;
 #[cfg(test)]
 mod tests_xcptinfoptrs_filter;
