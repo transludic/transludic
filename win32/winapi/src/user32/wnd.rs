@@ -1136,10 +1136,20 @@ pub(crate) fn create_window_ex_plain(
     let top_level = style & (WS_CHILD | WS_POPUP) != WS_CHILD;
     // The CBT hook and the CREATESTRUCT see the ex style with its WS_EX_WINDOWEDGE fixed
     // (Wine: NtUserCreateWindowEx's fix_exstyle before create_window_handle).
-    let ex_style = fix_exstyle(style, ex_style);
+    let mut ex_style = fix_exstyle(style, ex_style);
     let Some((tree_parent, owner)) = parent_and_owner(parent, style) else {
         return Some(HWND::null());
     };
+    // Wine: dlls/win32u/window.c NtUserCreateWindowEx: WS_CHILD inherits WS_EX_LAYOUTRTL from
+    // its parent unless the parent has WS_EX_NOINHERITLAYOUT.
+    const WS_EX_NOINHERITLAYOUT: u32 = 0x0010_0000;
+    const WS_EX_LAYOUTRTL: u32 = 0x0040_0000;
+    if !top_level && tree_parent != 0 {
+        let parent_ex = with_window(HWND::from_raw(tree_parent), |w| w.ex_style).unwrap_or(0);
+        if parent_ex & WS_EX_LAYOUTRTL != 0 && parent_ex & WS_EX_NOINHERITLAYOUT == 0 {
+            ex_style |= WS_EX_LAYOUTRTL;
+        }
+    }
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
         ws.next_hwnd = ws
