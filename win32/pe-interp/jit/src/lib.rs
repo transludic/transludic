@@ -89,6 +89,8 @@ mod tests_hwrev;
 #[cfg(test)]
 mod tests_ir;
 #[cfg(test)]
+mod tests_lea16;
+#[cfg(test)]
 mod tests_long_edge;
 #[cfg(test)]
 mod tests_long_flow;

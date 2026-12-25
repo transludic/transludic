@@ -7578,7 +7578,7 @@ pub fn supported(i: &Instruction) -> bool {
             (4 | 2, OpKind::Memory) => true,
             _ => false,
         },
-        Lea => i.op0_register().is_gpr32(),
+        Lea => i.op0_register().is_gpr32() || i.op0_register().is_gpr16(),
         // r/m32, r32, imm8 or cl (the interpreter has no 16-bit form).
         Shld | Shrd => {
             op_size(i, 0) == 4
