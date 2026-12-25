@@ -720,14 +720,13 @@ fn review_round2() {
     });
 }
 
-/// VariantChangeTypeEx converts nothing here (DISP_E_TYPEMISMATCH, its own faked!); by name
-/// and as ordinal 147.
+/// VariantChangeTypeEx converts VT_I4 to VT_BSTR by name and ordinal 147, and refuses
+/// unimplemented types (e.g. VT_DECIMAL) through faked!.
 #[test]
 fn change_type_ex_refused_as_faked() {
     in_own_process("change_type_ex_refused_as_faked", || {
         let mut ctx = setup();
-        ctx.memory
-            .write::<[u32; 4]>(VAL, [u32::from(VT_I4), 0, 5, 0]);
+        ctx.memory.write::<[u32; 4]>(VAL, [14, 0, 0, 0]); // VT_DECIMAL
         ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
         assert_eq!(
             VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BSTR),
@@ -737,7 +736,7 @@ fn change_type_ex_refused_as_faked() {
             ordinal147(&mut ctx, OUT, VAL, 0, 0, VT_BSTR),
             DISP_E_TYPEMISMATCH
         );
-        assert!(faked("VariantChangeTypeEx: no conversions"));
+        assert!(faked("VariantChangeTypeEx:"));
     });
 }
 

@@ -9,6 +9,12 @@ use runtime::Context;
 
 mod safearray;
 pub use safearray::*;
+mod variant;
+pub use variant::*;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_variant_change.rs"]
+mod tests_variant_change;
 
 #[cfg(test)]
 #[path = "oleaut32/tests_safearray.rs"]
@@ -218,24 +224,13 @@ pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
     alloc_bstr(ctx, bytes, strIn)
 }
 
-/// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH), refused through
-/// faked! (Wine's dlls/oleaut32/variant.c VariantChangeTypeEx converts between the VARIANT
-/// types). id Tech 4's WMI query for the video memory fails before needing one.
+/// VariantChangeType (ordinal 12): delegates to VariantChangeTypeEx with LOCALE_USER_DEFAULT.
+// provenance: wine-informed dlls/oleaut32/variant.c VariantChangeType
 // Wine: dlls/oleaut32/variant.c VariantChangeType
 #[win32_derive::dllexport]
-pub fn ordinal12(
-    _ctx: &mut Context,
-    _pvargDest: u32,
-    _pvarSrc: u32,
-    _wFlags: u16,
-    _vt: u16,
-) -> u32 {
-    crate::faked::faked!(
-        kind: "refused",
-        "oleaut32",
-        "VariantChangeType: no conversions (DISP_E_TYPEMISMATCH)"
-    );
-    0x8002_0005
+pub fn ordinal12(ctx: &mut Context, pvargDest: u32, pvarSrc: u32, wFlags: u16, vt: u16) -> u32 {
+    const LOCALE_USER_DEFAULT: u32 = 0x0400;
+    VariantChangeTypeEx(ctx, pvargDest, pvarSrc, LOCALE_USER_DEFAULT, wFlags, vt)
 }
 
 /// SysReAllocStringLen (ordinal 5): *pbstr becomes a BSTR of `len` characters from `psz`, or
@@ -553,10 +548,12 @@ mod retro_tests;
 
 #[cfg(test)]
 mod change_type_tests {
-    /// VariantChangeType is refused (DISP_E_TYPEMISMATCH) and the refusal is a faked site.
+    /// VariantChangeType refuses unimplemented conversions (e.g. VT_DATE -> VT_BSTR) through faked!.
     #[test]
-    fn variant_change_type_refused_as_faked() {
+    fn variant_change_type_unsupported_is_faked() {
         let mut ctx = crate::test_util::context();
+        ctx.memory.write::<[u32; 4]>(0x2010, [7, 0, 0, 0]); // VT_DATE
+        ctx.memory.write::<[u32; 4]>(0x2000, [0; 4]);
         assert_eq!(
             super::ordinal12(&mut ctx, 0x2000, 0x2010, 0, 8),
             0x8002_0005
@@ -565,7 +562,7 @@ mod change_type_tests {
             crate::faked::snapshot()
                 .iter()
                 .any(|(_, area, what, _)| *area == "oleaut32"
-                    && what.starts_with("VariantChangeType: no conversions"))
+                    && what.starts_with("VariantChangeTypeEx:"))
         );
     }
 }

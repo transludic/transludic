@@ -145,11 +145,13 @@ fn bstr_large_source() {
     });
 }
 
-/// VariantChangeType (ordinal 12): every conversion is refused (DISP_E_TYPEMISMATCH, ours: Wine
-/// converts), reported through faked!.
+/// VariantChangeType (ordinal 12): unimplemented conversions (e.g. VT_CY -> VT_BSTR) return
+/// DISP_E_TYPEMISMATCH and report through faked!.
 #[test]
 fn variant_change_type_refused_ours() {
     let mut ctx = context();
+    ctx.memory.write::<[u32; 4]>(0x2000, [6, 0, 0, 0]); // VT_CY
+    ctx.memory.write::<[u32; 4]>(0x1000, [0; 4]);
     assert_eq!(ordinal12(&mut ctx, 0x1000, 0x2000, 0, 8), 0x8002_0005);
     assert!(
         crate::faked::snapshot()

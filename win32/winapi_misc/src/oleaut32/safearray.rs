@@ -1825,41 +1825,6 @@ pub fn SysAllocStringLen(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
     super::ordinal4(ctx, strIn, ui)
 }
 
-/// VariantChangeTypeEx (ordinal 147): no conversions, as VariantChangeType here (refused
-/// through its own faked!, DISP_E_TYPEMISMATCH); the locale isn't used. Wine converts between
-/// the VARIANT types, arrays included (VARIANT_CoerceArray).
-// Wine: dlls/oleaut32/variant.c VariantChangeTypeEx
-#[win32_derive::dllexport]
-pub fn VariantChangeTypeEx(
-    _ctx: &mut Context,
-    _pvargDest: u32,
-    _pvargSrc: u32,
-    _lcid: u32,
-    _wFlags: u16,
-    _vt: u16,
-) -> u32 {
-    crate::faked::faked!(
-        kind: "refused",
-        "oleaut32",
-        "VariantChangeTypeEx: no conversions (DISP_E_TYPEMISMATCH)"
-    );
-    0x8002_0005
-}
-
-/// VariantChangeTypeEx.
-// Wine: dlls/oleaut32/oleaut32.spec 147 VariantChangeTypeEx
-#[win32_derive::dllexport]
-pub fn ordinal147(
-    ctx: &mut Context,
-    pvargDest: u32,
-    pvargSrc: u32,
-    lcid: u32,
-    wFlags: u16,
-    vt: u16,
-) -> u32 {
-    VariantChangeTypeEx(ctx, pvargDest, pvargSrc, lcid, wFlags, vt)
-}
-
 /// VariantInit by name (the ordinal 8 export), for programs importing it by name.
 // Wine: dlls/oleaut32/oleaut32.spec 8 VariantInit
 #[win32_derive::dllexport]
