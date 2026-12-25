@@ -1,9 +1,6 @@
-//! tc IR's iretd (deusex-web issue 2968): a return that pops eip and drops the next two dwords,
-//! the code selector and the eflags image (Intel SDM vol. 2A IRET/IRETD, 32-bit operand size:
-//! EIP, CS and EFLAGS are popped, 12 bytes). tc's Rust mode and the interpreter don't load the
-//! two (tc codegen func.rs; runtime interp_isa.rs control_flow): in a Windows program the
-//! instruction only turns up where a scan took data for code (the two programs below), and a
-//! function the IR takes must do what Rust mode's does.
+//! tc IR's iretd (deusex-web issue 2968): a return that pops eip, ignores the code selector in
+//! flat Windows code, and restores eflags from the stack image (Intel SDM vol. 2A IRET/IRETD,
+//! 32-bit operand size: EIP, CS and EFLAGS are popped, 12 bytes).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -56,7 +53,7 @@ fn tc_iretd_forms() {
         assert_eq!(st.fallbacks, 0, "{pc:#x}");
         ir::verify(&r).unwrap();
         llvm::tc_check(&r).unwrap();
-        assert_eq!(exits(&r), [ir::EXIT_TRAP, ir::EXIT_RET], "{pc:#x}");
+        assert_eq!(exits(&r), [ir::EXIT_RET], "{pc:#x}");
     }
     // iret with 16-bit operands (66 cf) pops words: not this return, and still refused.
     let w = tc_blocks(&[(0x1000, &[0x66, 0xcf])]);
@@ -103,11 +100,11 @@ fn tc_iretd_returns() {
             Vec::new(),
         ),
         fun(
-            "iretd to cs, restores flags image 0 after stc",
+            "iretd, selector 0x33, restores flags image 0 after stc",
             b(|a| {
                 a.pop(eax)?;
                 a.push(0)?;
-                a.push(cs)?;
+                a.push(0x33)?;
                 a.push(eax)?;
                 a.stc()?;
                 a.db(&[0xcf])

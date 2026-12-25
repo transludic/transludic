@@ -94,16 +94,7 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
         // The front end's other trap forms (jit front.rs `is_trap`) and a retf to another code
         // segment: the interpreter's own step, as before steps (its report and panic where it
         // has no arm), counted as a helper's instruction.
-        Insb | Insw | Insd | Outsb | Outsw | Outsd | Bound | Into | Retf | Iretd => {
-            crate::ircount::add(crate::ircount::HELPER, 1);
-            return match isa::step(ctx, i) {
-                Flow::Next => Did::On(next),
-                Flow::Jump(t) | Flow::Call(t) | Flow::Call16(t) => Did::On(t),
-                Flow::Fault(t) => Did::Left(TrapGo::Unwind(t)),
-                Flow::Ret(t) => Did::Left(TrapGo::Ret(t)),
-            };
-        }
-        Jmp if i.code() == iced_x86::Code::Jmp_m1632 => {
+        Insb | Insw | Insd | Outsb | Outsw | Outsd | Bound | Into | Retf => {
             crate::ircount::add(crate::ircount::HELPER, 1);
             return match isa::step(ctx, i) {
                 Flow::Next => Did::On(next),

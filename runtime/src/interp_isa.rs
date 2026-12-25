@@ -1140,44 +1140,50 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         _ => i.near_branch32(),
     };
     Some(match i.mnemonic() {
-        // Far jump (m16:32, m16:16, ptr16:32, ptr16:16): check selector in Windows mode,
-        // apply selector base in flat DOS mode (0 when flat).
+        // Far jump (m16:32, m16:16, ptr16:32, ptr16:16): in Windows mode ignore the selector as
+        // at 64f95f635 (Windows code is flat and regs.cs is 0); in flat DOS mode add the
+        // selector's base.
         Jmp if matches!(
             i.code(),
             Code::Jmp_m1632 | Code::Jmp_m1616 | Code::Jmp_ptr1632 | Code::Jmp_ptr1616
         ) =>
         {
-            let (sel, ofs) = far_target(ctx, i);
-            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
-                far_transfer_err(ctx, i, "jmp far", sel);
-            }
-            let ofs = if crate::dos::installed() {
-                ofs.wrapping_add(crate::dos::seg_base_of(sel))
+            if !crate::dos::installed() {
+                let ofs = match i.code() {
+                    Code::Jmp_m1632 => ctx.memory.read::<u32>(ea(ctx, i)),
+                    Code::Jmp_m1616 => ctx.memory.read::<u16>(ea(ctx, i)) as u32,
+                    Code::Jmp_ptr1632 => i.far_branch32(),
+                    _ => i.far_branch16() as u32,
+                };
+                Flow::Jump(ofs)
             } else {
-                ofs
-            };
-            Flow::Jump(ofs)
+                let (sel, ofs) = far_target(ctx, i);
+                Flow::Jump(ofs.wrapping_add(crate::dos::seg_base_of(sel)))
+            }
         }
         Jmp => {
             let t = target(ctx);
             Flow::Jump(if is_branch16(i) { t & 0xffff } else { t })
         }
-        // Far call (m16:32, m16:16, ptr16:32, ptr16:16): check selector in Windows mode,
-        // push CS slot (4 bytes for 32-bit, 2 bytes for 16-bit), then caller pushes return EIP/IP.
+        // Far call (m16:32, m16:16, ptr16:32, ptr16:16): ignore the selector in Windows mode,
+        // apply selector base in flat DOS mode; push CS slot (4 bytes for 32-bit, 2 bytes for
+        // 16-bit), then caller pushes return EIP/IP.
         Call if matches!(
             i.code(),
             Code::Call_m1632 | Code::Call_m1616 | Code::Call_ptr1632 | Code::Call_ptr1616
         ) =>
         {
             let wide = matches!(i.code(), Code::Call_m1632 | Code::Call_ptr1632);
-            let (sel, ofs) = far_target(ctx, i);
-            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
-                far_transfer_err(ctx, i, "call far", sel);
-            }
-            let ofs = if crate::dos::installed() {
-                ofs.wrapping_add(crate::dos::seg_base_of(sel))
+            let ofs = if !crate::dos::installed() {
+                match i.code() {
+                    Code::Call_m1632 => ctx.memory.read::<u32>(ea(ctx, i)),
+                    Code::Call_m1616 => ctx.memory.read::<u16>(ea(ctx, i)) as u32,
+                    Code::Call_ptr1632 => i.far_branch32(),
+                    _ => i.far_branch16() as u32,
+                }
             } else {
-                ofs
+                let (sel, ofs) = far_target(ctx, i);
+                ofs.wrapping_add(crate::dos::seg_base_of(sel))
             };
             if wide {
                 ctx.push32(ctx.cpu.regs.cs as u32);
@@ -1208,16 +1214,12 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
             Flow::Ret(t)
         }
         // Protected-mode interrupt return (Intel SDM vol. 2A IRET/IRETD, same privilege level):
-        // pops EIP, CS, and EFLAGS (12 bytes for IRETD; 6 bytes for 16-bit IRETW), checks CS in
-        // Windows mode, and restores EFLAGS (plus DOS IF when installed).
+        // pops EIP, CS (ignored in flat Windows/DOS code), and EFLAGS (12 bytes for IRETD; 6 bytes
+        // for 16-bit IRETW), and restores EFLAGS (plus DOS IF when installed).
         Iretd => {
             let esp = ctx.cpu.regs.esp;
             let t = ctx.memory.read::<u32>(esp);
-            let sel = ctx.memory.read::<u32>(esp.wrapping_add(4)) as u16;
             let eflags = ctx.memory.read::<u32>(esp.wrapping_add(8));
-            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
-                far_transfer_err(ctx, i, "iretd", sel);
-            }
             ctx.cpu.regs.esp = esp.wrapping_add(12);
             popped_if(eflags, i);
             ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_32(
@@ -1230,11 +1232,7 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         Iret => {
             let esp = ctx.cpu.regs.esp;
             let t = ctx.memory.read::<u16>(esp) as u32;
-            let sel = ctx.memory.read::<u16>(esp.wrapping_add(2));
             let flags16 = ctx.memory.read::<u16>(esp.wrapping_add(4)) as u32;
-            if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
-                far_transfer_err(ctx, i, "iretw", sel);
-            }
             ctx.cpu.regs.esp = esp.wrapping_add(6);
             popped_if(flags16, i);
             ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_16(

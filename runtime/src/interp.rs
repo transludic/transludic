@@ -1580,6 +1580,8 @@ mod tests_step_rows;
 #[cfg(test)]
 mod tests_ud;
 #[cfg(test)]
+mod tests_win_far;
+#[cfg(test)]
 mod tests_x87_handover;
 #[cfg(test)]
 mod tests_x87pc;

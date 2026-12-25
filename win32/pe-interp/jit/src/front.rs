@@ -1976,13 +1976,13 @@ impl<'a> Fe<'a> {
                     return;
                 }
                 let esp = self.reg32(Register::ESP);
-                // irops: retf and iretd (tc only) to cs itself: eip popped, then the selector's
-                // dword (and eflags for iretd; Intel SDM vol. 2A IRET/IRETD, vol. 2B RET).
-                // Another selector leaves before anything is popped: the interpreter's step
-                // there reports it (runtime interp_isa.rs far_transfer_err).
+                // irops: retf (tc only) to cs itself: eip popped, then the selector's dword
+                // (Intel SDM vol. 2B RET). Another selector leaves before anything is popped:
+                // the interpreter's step there reports it (runtime interp_isa.rs retf_far).
+                // iretd (tc only) ignores the selector in Windows mode and restores EFLAGS.
                 let far = i.mnemonic() == Mnemonic::Retf;
                 let iretd = i.code() == Code::Iretd;
-                if far || iretd {
+                if far {
                     let at_sel = self.binc(Bin::Add, esp, 4);
                     let sel = self.load(4, false, at_sel);
                     let sel = self.binc(Bin::And, sel, 0xffff);
@@ -2036,16 +2036,6 @@ impl<'a> Fe<'a> {
                 self.emit(Op::Br(Target::Out(x)));
             }
             End::JmpInd if frame != 0 => {
-                if i.code() == Code::Jmp_m1632 && self.f.dos.is_none() {
-                    let a = self.ea(i);
-                    let at_sel = self.binc(Bin::Add, a, 4);
-                    let sel = self.load(2, false, at_sel);
-                    let cs = self.get_sreg(Register::CS);
-                    let other = self.bin(Bin::Ne, sel, cs);
-                    let ip = self.c(i.ip32());
-                    let x = self.exit(EXIT_TRAP, i.ip32(), n, ip, frame, 0);
-                    self.emit(Op::BrIf(other, Target::Out(x)));
-                }
                 // A tail jump out of an inline call (an import thunk's `jmp [iat]`): the host
                 // runs a builtin target in place, as the interpreter's jump would dispatch it,
                 // and the call's frame returns where the builtin returned (to the inline
@@ -2080,16 +2070,6 @@ impl<'a> Fe<'a> {
                 self.emit(Op::Br(Target::Out(x)));
             }
             End::JmpInd => {
-                if i.code() == Code::Jmp_m1632 && self.f.dos.is_none() {
-                    let a = self.ea(i);
-                    let at_sel = self.binc(Bin::Add, a, 4);
-                    let sel = self.load(2, false, at_sel);
-                    let cs = self.get_sreg(Register::CS);
-                    let other = self.bin(Bin::Ne, sel, cs);
-                    let ip = self.c(i.ip32());
-                    let x = self.exit(EXIT_TRAP, i.ip32(), n, ip, frame, 0);
-                    self.emit(Op::BrIf(other, Target::Out(x)));
-                }
                 let t = self.ind_target(i);
                 // A jump table (tc): the known targets, by compare and branch (LLVM makes the
                 // chain a switch). One that is no block here (another function's entry, a
@@ -8242,7 +8222,7 @@ pub mod tcfn {
             FlowControl::Return if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) => End::Ret,
             // irops: a far return with 32-bit operands.
             FlowControl::Return if matches!(i.code(), Code::Retfd | Code::Retfd_imm16) => End::Ret,
-            // irops: iretd, the return Rust mode makes of it (eip, then 8 bytes dropped).
+            // irops: iretd (pops eip, ignores selector in Windows mode, restores eflags).
             FlowControl::Return if i.code() == Code::Iretd => End::Ret,
             _ => return Some(Err(())),
         }))

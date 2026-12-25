@@ -47,8 +47,8 @@ fn tc_far_jmp_forms() {
             _ => None,
         })
         .collect();
-    assert_eq!(exits, [ir::EXIT_TRAP, ir::EXIT_JUMP]);
-    // Reads the selector word (for the cs check) and the offset dword at [eax+10h].
+    assert_eq!(exits, [ir::EXIT_JUMP]);
+    // What it reads of the six bytes at [eax+10h]: the offset dword, and not the selector.
     let loads: Vec<(u8, bool)> = r
         .blocks
         .iter()
@@ -58,7 +58,7 @@ fn tc_far_jmp_forms() {
             _ => None,
         })
         .collect();
-    assert_eq!(loads, [(2, false), (4, false)]);
+    assert_eq!(loads, [(4, false)]);
     let v = tc_blocks(&[(0x1000, &[0xff, 0x58, 0x10])]);
     assert_eq!(v[0].1[0].code(), Code::Call_m1632);
     let e = front::tcfn::form(0x1000, &[(0x1000, &v[0].1[..])])
@@ -103,7 +103,7 @@ fn tc_far_jmp_runs() {
             })],
         )
     };
-    let cases = vec![case(0, CS)];
+    let cases = vec![case(0, CS), case(1, 0x33)];
     // Each run's start: the registers (eax, ecx, edx, ebx, esi, edi, esp, ebp) and selectors.
     type Pre = ([u32; 8], [u16; 6]);
     let pre: RefCell<HashMap<usize, Pre>> = RefCell::new(HashMap::new());
