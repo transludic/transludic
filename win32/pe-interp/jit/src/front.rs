@@ -686,6 +686,113 @@ pub fn code_ranges(mut spans: Vec<(u32, u32)>) -> Option<Vec<(u32, u32)>> {
 
 // ---- Flag liveness.
 
+/// Whether `i` reads AF (`aaa`, `aas`, `daa`, `das`, `lahf`, `pushf`, `pushfd`; D2).
+fn reads_af(i: &Instruction) -> bool {
+    matches!(
+        i.mnemonic(),
+        Mnemonic::Aaa
+            | Mnemonic::Aas
+            | Mnemonic::Daa
+            | Mnemonic::Das
+            | Mnemonic::Lahf
+            | Mnemonic::Pushf
+            | Mnemonic::Pushfd
+    )
+}
+
+/// Whether `i` unconditionally overwrites AF.
+fn kills_af(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    if i.has_rep_prefix() || i.has_repne_prefix() {
+        return false;
+    }
+    matches!(
+        i.mnemonic(),
+        Add | Adc
+            | Sub
+            | Sbb
+            | Inc
+            | Dec
+            | Neg
+            | Cmp
+            | And
+            | Or
+            | Xor
+            | Test
+            | Sahf
+            | Popf
+            | Popfd
+            | Iretd
+            | Ucomiss
+            | Ucomisd
+            | Comiss
+            | Comisd
+            | Fcomi
+            | Fcomip
+            | Fucomi
+            | Fucomip
+            | Aaa
+            | Aas
+            | Daa
+            | Das
+            | Aam
+            | Aad
+    )
+}
+
+/// Per block: whether an AF reader (`reads_af`) is reachable from block entry before AF is
+/// unconditionally overwritten (`kills_af`). Never seeds from external calls/returns (D2).
+fn af_liveness(f: &Formed) -> Vec<bool> {
+    let n = f.blocks.len();
+    let mut reads = vec![false; n];
+    let mut kills = vec![false; n];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let is = f.instrs.get(b.from..b.to).unwrap_or(&[]);
+        for i in is {
+            if reads_af(i) {
+                reads[bi] = true;
+                break;
+            }
+            if kills_af(i) {
+                kills[bi] = true;
+                break;
+            }
+        }
+    }
+    let succs: Vec<Vec<usize>> = (0..n)
+        .map(|bi| f.succ(bi).0.into_iter().map(|(s, _)| s).collect())
+        .collect();
+    let mut live = reads.clone();
+    loop {
+        let mut changed = false;
+        for bi in (0..n).rev() {
+            let v = reads[bi] || (!kills[bi] && succs[bi].iter().any(|&s| live[s]));
+            if v != live[bi] {
+                live[bi] = v;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    live
+}
+
+/// Whether an AF reader is reachable after instruction `after_k` (0-based exclusive) of block `bi`.
+fn af_live_after(f: &Formed, af_in: &[bool], bi: usize, after_k: usize) -> bool {
+    let b = &f.blocks[bi];
+    for i in f.instrs.get(b.from + after_k..b.to).unwrap_or(&[]) {
+        if reads_af(i) {
+            return true;
+        }
+        if kills_af(i) {
+            return false;
+        }
+    }
+    f.succ(bi).0.iter().any(|&(s, _)| af_in[s])
+}
+
 /// Per block: the tracked flags live on entry.
 fn liveness(f: &Formed) -> Vec<u32> {
     let n = f.blocks.len();
@@ -970,6 +1077,8 @@ struct Fe<'a> {
     /// changes the SSA index and automatically invalidates this shortcut.
     flag_base: Option<(V, V)>,
     pending: Option<Pending>,
+    /// Whether an AF reader (`reads_af`) is reachable from `pending` before AF is overwritten.
+    pending_af: bool,
     /// `pending` is already folded into `flags`. Set only by `cur_flags`, cleared by every new
     /// pending computation (`set_pending`). It was the folded computation's result value, which
     /// two computations can share (issue 2185: `cmp x, 0` folds `x - 0` to `x`, the result of
@@ -1004,6 +1113,7 @@ struct Fe<'a> {
     /// `Formed::patched`, or a site version's own.
     patched: &'a HashMap<u32, Patched>,
     live: &'a [u32],
+    af_in: &'a [bool],
     bi: usize,
     frame: u32,
     /// The instructions of the block run before the one being lowered (an exit's `count`).
@@ -1013,13 +1123,21 @@ struct Fe<'a> {
 impl<'a> Fe<'a> {
     /// At the start of guest block `bi` or of an IR block within it: the state is its
     /// parameters.
-    fn new(f: &'a Formed, live: &'a [u32], bi: usize, mode: X87Mode, unnoted: u8) -> Self {
+    fn new(
+        f: &'a Formed,
+        live: &'a [u32],
+        af_in: &'a [bool],
+        bi: usize,
+        mode: X87Mode,
+        unnoted: u8,
+    ) -> Self {
         Fe {
             ops: Vec::new(),
             regs: [None; 8],
             flags: None,
             flag_base: None,
             pending: None,
+            pending_af: false,
             applied: false,
             from_state: false,
             aff: HashMap::new(),
@@ -1036,10 +1154,15 @@ impl<'a> Fe<'a> {
             f,
             patched: &f.patched,
             live,
+            af_in,
             bi,
             frame: f.blocks[bi].frame,
             n: 0,
         }
+    }
+
+    fn af_live_after(&self) -> bool {
+        af_live_after(self.f, self.af_in, self.bi, self.n as usize + 1)
     }
 
     /// `i`'s immediate is read from the code bytes (`Formed::with_patched`).
@@ -1248,14 +1371,16 @@ impl<'a> Fe<'a> {
             bits = self.bin(Bin::Or, bits, o);
         }
         let mut mask = PF | ZF | SF | OF;
-        if matches!(p.kind, Fk::Add | Fk::Adc | Fk::Sub | Fk::Sbb) {
-            let x = self.bin(Bin::Xor, p.a, p.b);
-            let x = self.bin(Bin::Xor, x, p.r);
-            let af = self.binc(Bin::And, x, AF);
-            bits = self.bin(Bin::Or, bits, af);
-            mask |= AF;
-        } else if p.kind == Fk::Logic {
-            mask |= AF;
+        if self.pending_af {
+            if matches!(p.kind, Fk::Add | Fk::Adc | Fk::Sub | Fk::Sbb) {
+                let x = self.bin(Bin::Xor, p.a, p.b);
+                let x = self.bin(Bin::Xor, x, p.r);
+                let af = self.binc(Bin::And, x, AF);
+                bits = self.bin(Bin::Or, bits, af);
+                mask |= AF;
+            } else if p.kind == Fk::Logic {
+                mask |= AF;
+            }
         }
         if !p.keep_cf {
             mask |= CF;
@@ -1282,6 +1407,7 @@ impl<'a> Fe<'a> {
     /// A new flag computation, not yet in `flags`.
     fn set_pending(&mut self, p: Pending) {
         self.pending = Some(p);
+        self.pending_af = self.af_live_after();
         self.applied = false;
     }
 
@@ -1517,7 +1643,12 @@ impl<'a> Fe<'a> {
                 .is_some_and(|b| self.live.get(b) == Some(&0))
         {
             let old = self.old_flags();
-            let mask = PF | ZF | SF | OF | AF | if p.keep_cf { 0 } else { CF };
+            let mask = PF
+                | ZF
+                | SF
+                | OF
+                | if self.pending_af { AF } else { 0 }
+                | if p.keep_cf { 0 } else { CF };
             let kept = self.binc(Bin::And, old, !mask);
             self.flags = Some(self.binc(Bin::Or, kept, PF | ZF));
             self.pending = None;
@@ -2679,7 +2810,8 @@ impl<'a> Fe<'a> {
                 let v = self.emit(Op::Select(lt, lt, v));
                 let v = self.emit(Op::Select(un, c45, v));
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(CF | PF | AF | ZF | SF | OF));
+                let af = if self.af_live_after() { AF } else { 0 };
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF | af));
                 self.flags = Some(self.bin(Bin::Or, kept, v));
                 self.pending = None;
                 self.applied = false;
@@ -3040,7 +3172,8 @@ impl<'a> Fe<'a> {
                 self.xmm_used |= 1 << d;
                 let v = self.emit(Op::Sd(Sd::Cmp(d, s)));
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(CF | PF | AF | ZF | SF | OF));
+                let af = if self.af_live_after() { AF } else { 0 };
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF | af));
                 self.flags = Some(self.bin(Bin::Or, kept, v));
                 self.pending = None;
                 self.applied = false;
@@ -3226,7 +3359,8 @@ impl<'a> Fe<'a> {
             Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
                 let v = self.emit(Op::X87(X87::Comi(sti(1))));
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(CF | PF | AF | ZF | SF | OF));
+                let af = if self.af_live_after() { AF } else { 0 };
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF | af));
                 self.flags = Some(self.bin(Bin::Or, kept, v));
                 self.pending = None;
                 self.applied = false;
@@ -5492,10 +5626,6 @@ impl<'a> Fe<'a> {
                     }
                     return;
                 }
-                if !self.f.tc && self.pending.is_some() {
-                    self.cur_flags();
-                    self.pending = None;
-                }
                 let (r, kind) = match m {
                     Shr => (self.binc(Bin::ShrU, a, n), Fk::Shr),
                     Sar => {
@@ -6680,6 +6810,7 @@ fn step(
 /// change it (`Fe::mode_guard`).
 pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     let live = liveness(f);
+    let af_in = af_liveness(f);
     let mode = x87_mode(f, x);
     let mut r = Region {
         pc: f.pc,
@@ -6701,7 +6832,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     // follow the guest blocks' own; none is an entry.
     let mut inner: Vec<Block> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
-        let mut fe = Fe::new(f, &live, bi, mode, x.unnoted);
+        let mut fe = Fe::new(f, &live, &af_in, bi, mode, x.unnoted);
         // A loop barrier is the head block's first op, as Rust mode's `runtime::loop_barrier()`
         // comes before its spin check and its code. `fe.mem` is empty here (a block's own).
         if f.barriers.contains(&b.pc) {
@@ -6757,7 +6888,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                     let t = fe.within(to(after), live_after, next as u32);
                     fe.emit(Op::Br(t));
                     for (n, o) in v.other.iter().enumerate() {
-                        let mut e = Fe::new(f, &live, bi, mode, x.unnoted);
+                        let mut e = Fe::new(f, &live, &af_in, bi, mode, x.unnoted);
                         (e.patched, e.dirty) = (&o.patched, fe.dirty);
                         if n + 1 < v.other.len() {
                             e.or_else(&o.checks, k as u32, to(first + n + 1));
@@ -6774,7 +6905,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                         st.xmm |= e.xmm_used;
                         inner[first + n].ops = e.ops;
                     }
-                    let mut e = Fe::new(f, &live, bi, mode, x.unnoted);
+                    let mut e = Fe::new(f, &live, &af_in, bi, mode, x.unnoted);
                     e.dirty = fe.dirty;
                     let done = std::mem::replace(&mut fe, e);
                     st.xmm |= done.xmm_used;
@@ -6806,7 +6937,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                     let to = |n: usize| f.blocks.len() + n;
                     fe.or_else(c, at_end, to(first));
                     for (n, o) in v.other.iter().enumerate() {
-                        let mut e = Fe::new(f, &live, bi, mode, x.unnoted);
+                        let mut e = Fe::new(f, &live, &af_in, bi, mode, x.unnoted);
                         if n + 1 < v.other.len() {
                             e.or_else(&o.checks, at_end, to(first + n + 1));
                         } else {

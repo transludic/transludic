@@ -65,7 +65,7 @@ fn body(case: Case) -> Asm {
     })
 }
 
-/// A line `X = and i32 ..., -2262` (all but CF, PF, AF, ZF, SF and OF) whose X a phi takes from a
+/// A line `X = and i32 ..., -2246` (all but CF, PF, ZF, SF and OF) whose X a phi takes from a
 /// block: the way past the divide without the flags of before it (tests_tcexec_fns.rs
 /// tc_divide_packed_flags).
 fn masked(ll: &str) -> bool {
@@ -73,7 +73,7 @@ fn masked(ll: &str) -> bool {
         let Some((v, rest)) = line.trim().split_once(" = and i32 ") else {
             return false;
         };
-        rest.ends_with(", -2262") && ll.contains(&format!(" = phi i32 [ {v}, %"))
+        rest.ends_with(", -2246") && ll.contains(&format!(" = phi i32 [ {v}, %"))
     })
 }
 

@@ -156,7 +156,7 @@ fn delay(r: &Region, bi: usize, from: &[Branch]) -> Option<(Vec<Op>, Vec<V>)> {
         let Op::Bin(Bin::And, _, mask) = body[x as usize] else {
             return None;
         };
-        if !matches!(body[mask as usize], Op::Const(n) if n == !FLAGS || n == !(FLAGS | 0x10)) {
+        if !matches!(body[mask as usize], Op::Const(n) if n == !FLAGS) {
             return None;
         }
         sources.push((body, e));
@@ -165,7 +165,7 @@ fn delay(r: &Region, bi: usize, from: &[Branch]) -> Option<(Vec<Op>, Vec<V>)> {
     }
     // Bound code growth and leave small expressions to LLVM.
     let mut memo = HashMap::new();
-    let bits = shared(&sources, bits, &mut ops, &mut memo, &mut 56)?;
+    let bits = shared(&sources, bits, &mut ops, &mut memo, &mut 48)?;
     if memo.len() < 8 {
         return None;
     }
@@ -218,7 +218,7 @@ fn preserved(r: &Region, entry: B, cont: B) -> Option<Region> {
             }
             if let Op::Bin(Bin::And, x, y) = *op
                 && raw(b, x)
-                && matches!(b.ops[y as usize], Op::Const(mask) if mask == !FLAGS || mask == !(FLAGS | 0x10))
+                && matches!(b.ops[y as usize], Op::Const(mask) if mask == !FLAGS)
             {
                 if bi != entry as usize && bi != cont as usize {
                     masked.push((bi, i));

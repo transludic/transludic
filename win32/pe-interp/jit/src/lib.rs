@@ -45,6 +45,8 @@ pub mod wasm;
 
 mod diffwin;
 #[cfg(test)]
+mod tests_af_liveness;
+#[cfg(test)]
 mod tests_calls;
 #[cfg(test)]
 mod tests_chain;
@@ -3315,7 +3317,10 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
             r(&ctx.cpu.regs)
         ));
     }
-    if ctx.cpu.flags.bits() != jflags.bits() {
+    // Compiled code computes AF only when an AF reader (aaa/aas/daa/das/lahf/pushf) is
+    // reachable (D2); mask AF out here when comparing against the interpreter.
+    let fmask = !runtime::Flags::AF.bits();
+    if ctx.cpu.flags.bits() & fmask != jflags.bits() & fmask {
         bad.push(format!(
             "flags jit {:#x} interp {:#x}",
             jflags.bits(),
