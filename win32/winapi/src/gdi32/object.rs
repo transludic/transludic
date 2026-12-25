@@ -557,6 +557,8 @@ fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // Likewise its pen, the stock BLACK_PEN (Wine: dlls/win32u/dc.c set_initial_dc_state;
     // gdi32 tests gdiobj.c 60-63: the first pen selection answers it).
     let black = GetStockObject(ctx, Ok(GetStockObjectArg::BLACK_PEN));
+    // Display color depth (BITSPIXEL), read before taking gdi32::lock().
+    let dc_bpp = u8::try_from(gdi32::device_caps(gdi32::GetDeviceCapsArg::BITSPIXEL)).unwrap_or(32);
     super::metafile::note_unrecorded(hdc, true);
     let state = &mut *gdi32::lock();
     if state.dcs.get(hdc).is_none() {
@@ -589,6 +591,26 @@ fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     };
     match object {
         Object::Bitmap(bitmap) => {
+            // Wine: dlls/win32u/bitmap.c NtGdiSelectBitmap: bitmaps can only be selected into
+            // memory DCs (OBJ_MEMDC), never display, window or metafile DCs (bitmap.c:2667,
+            // dc.c:783).
+            if dc.display || dc.hwnd != 0 || dc.meta.is_some() {
+                return HGDIOBJ::null();
+            }
+            if h == dc.bitmap.0 {
+                return h;
+            }
+            // Wine: dlls/win32u/bitmap.c NtGdiSelectBitmap: a DDB must be monochrome (1 bpp) or
+            // match the DC's color depth (DIB sections of any depth are accepted; bitmap.c:2719).
+            // Also accept 32 bpp because CreateCompatibleBitmap builds 32-bit bitmaps even when
+            // BITSPIXEL is configured to a lower depth.
+            if !bitmap.dib
+                && bitmap.bit_count != 1
+                && bitmap.bit_count != dc_bpp
+                && bitmap.bit_count != 32
+            {
+                return HGDIOBJ::null();
+            }
             let prev = dc.bitmap.0;
             dc.bitmap = (h, bitmap.clone());
             // Wine: NtGdiSelectBitmap sets vis_rect to the bitmap and DC_InitDC updates the

@@ -247,9 +247,11 @@ fn device_bitmaps_read_through_the_default_colour_tables() {
             gdi32::SelectObject(ctx, mdc, mono.into());
             assert_eq!(gdi32::GetPixel(ctx, mdc, 0, 0), 0x00ff_ffff);
             assert_eq!(gdi32::GetPixel(ctx, mdc, 4, 0), 0);
-            // An 8 x 1 top-down 32-bit BI_RGB DIB section to blit into.
+            // 4- and 8-bit DDBs cannot be selected into a 32-bit display's memory DC (Wine:
+            // bitmap.c:2719), so read them into a 32-bit BI_RGB DIB via GetDIBits (which reads
+            // through Bitmap::read_pixels and the DDB's default colour table).
             let mut bi = Vec::new();
-            for v in [40u32, 8, (-1i32) as u32] {
+            for v in [40u32, 2, (-1i32) as u32] {
                 bi.extend_from_slice(&v.to_le_bytes());
             }
             bi.extend_from_slice(&1u16.to_le_bytes());
@@ -257,10 +259,7 @@ fn device_bitmaps_read_through_the_default_colour_tables() {
             bi.extend_from_slice(&[0; 24]);
             assert!(crate::guest::write_bytes(&mut ctx.memory, BI, &bi));
             let dst = gdi32::CreateCompatibleDC(ctx, HDC::null());
-            let dib = gdi32::CreateDIBSection(ctx, dst, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
-            gdi32::SelectObject(ctx, dst, dib);
-            let bits = ctx.memory.read::<u32>(BITS_OUT);
-            let src = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let px = |ctx: &Context, i: u32| ctx.memory.read::<u32>(BUF + 4 * i) & 0xff_ffff;
             // 4 bits, 2 x 1: indexes 9 (table_4: pure red) and 15 (white).
             assert!(crate::guest::write_bytes(
                 &mut ctx.memory,
@@ -268,9 +267,7 @@ fn device_bitmaps_read_through_the_default_colour_tables() {
                 &[0x9f, 0]
             ));
             let b4 = gdi32::CreateBitmap(ctx, 2, 1, 1, 4, BITS_IN);
-            gdi32::SelectObject(ctx, src, b4.into());
-            assert!(gdi32::BitBlt(ctx, dst, 0, 0, 2, 1, src, 0, 0, SRCCOPY));
-            let px = |ctx: &Context, i: u32| ctx.memory.read::<u32>(bits + 4 * i) & 0xff_ffff;
+            assert_eq!(gdi32::GetDIBits(ctx, dst, b4, 0, 1, BUF, BI, 0), 1);
             assert_eq!((px(ctx, 0), px(ctx, 1)), (0x00ff_0000, 0x00ff_ffff));
             // 8 bits, 2 x 1: indexes 9 (table_8: RGB a6 ca f0, "cream") and 255 (white).
             assert!(crate::guest::write_bytes(
@@ -279,8 +276,7 @@ fn device_bitmaps_read_through_the_default_colour_tables() {
                 &[9, 255, 0, 0]
             ));
             let b8 = gdi32::CreateBitmap(ctx, 2, 1, 1, 8, BITS_IN);
-            gdi32::SelectObject(ctx, src, b8.into());
-            assert!(gdi32::BitBlt(ctx, dst, 0, 0, 2, 1, src, 0, 0, SRCCOPY));
+            assert_eq!(gdi32::GetDIBits(ctx, dst, b8, 0, 1, BUF, BI, 0), 1);
             assert_eq!((px(ctx, 0), px(ctx, 1)), (0x00a6_caf0, 0x00ff_ffff));
         },
     );
