@@ -465,8 +465,64 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     let dir =
         std::env::temp_dir().join(format!("theseus-tcexec-{}-{n}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // Register-form x86-64 modules no longer emit per-function `t_X` wrappers; synthesize a tiny
+    // test entry shim delegating to the production `@tcir_enter` adapter when entries need `t_X`.
+    let has_def = |sym: &str| {
+        let pat = format!("@{sym}(");
+        modules.iter().any(|m| {
+            m.lines()
+                .any(|l| l.starts_with("define ") && l.contains(&pat))
+        })
+    };
+    let mut shim = String::new();
+    let mut need_leave = false;
+    for &e in entries {
+        if !has_def(&format!("t_{e:x}")) && has_def(&format!("tr_{e:x}")) {
+            if shim.is_empty() {
+                shim += &llvm::tcir_enter_only(&crate::calls::X86_64);
+            }
+            let tr = format!("tr_{e:x}");
+            shim += &crate::calls::X86_64.declare(&tr);
+            let tm = format!("tm_{e:x}");
+            if has_def(&tm) {
+                shim += &crate::calls::X86_64.declare(&tm);
+                shim += &format!(
+                    "define i64 @t_{e:x}(ptr %st, ptr %mem, i32 %pc_in) {{\n\
+                       %start = icmp eq i32 %pc_in, {}\n\
+                       %body = select i1 %start, ptr @{tr}, ptr @{tm}\n\
+                       %r = tail call i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body)\n\
+                       ret i64 %r\n\
+                     }}\n",
+                    e as i32
+                );
+            } else {
+                need_leave = true;
+                shim += &format!(
+                    "define i64 @t_{e:x}(ptr %st, ptr %mem, i32 %pc_in) {{\n\
+                       %start = icmp eq i32 %pc_in, {}\n\
+                       br i1 %start, label %first, label %miss\n\
+                     first:\n\
+                       %r = tail call i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr @{tr})\n\
+                       ret i64 %r\n\
+                     miss:\n\
+                       %bad = call i64 @tcir_leave(ptr %st, i32 %pc_in, i32 {})\n\
+                       ret i64 %bad\n\
+                     }}\n",
+                    e as i32,
+                    runtime::exit_kind::EXIT_ENTRY
+                );
+            }
+        }
+    }
+    if need_leave {
+        shim += "declare i64 @tcir_leave(ptr, i32, i32)\n";
+    }
+    let mut all_modules: Vec<&str> = modules.to_vec();
+    if !shim.is_empty() {
+        all_modules.push(&shim);
+    }
     let mut objs = Vec::new();
-    for (k, text) in modules.iter().enumerate() {
+    for (k, text) in all_modules.iter().enumerate() {
         let src = dir.join(format!("m{k}.ll"));
         std::fs::write(&src, text).unwrap();
         let bc = dir.join(format!("m{k}.bc"));

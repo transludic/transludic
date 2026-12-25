@@ -1002,6 +1002,11 @@ pub struct CodeGen<'a> {
     barrier_heads: std::cell::RefCell<Option<(u32, std::collections::HashSet<u32>)>>,
     /// Function mode: the functions TC_IR and TC_IR_SKIP pick for the IR (tcir.rs).
     ir_select: Option<&'a tcir::Selection>,
+    /// 32-bit Windows functions lowered to IR in this module: on x86-64 they use the shared
+    /// `tcir_enter` table instead of per-function `f_X` / `tcc_X` wrappers.
+    ir_lowered: std::collections::HashSet<u32>,
+    /// Generated `#[cfg(target_arch = "x86_64")]` `FUNCS` expression built by `finish_ir`.
+    ir_funcs_x64: Option<String>,
     /// The functions whose lowering broke an invariant of the IR (tcir.rs stop_if_wrong).
     wrong: std::cell::RefCell<std::collections::BTreeSet<u32>>,
     /// The functions try_ir breaks, for the tests of `wrong`.
@@ -1099,6 +1104,8 @@ impl<'a> CodeGen<'a> {
             smc_cur16: Default::default(),
             barrier_heads: Default::default(),
             ir_select: tcir::selection(),
+            ir_lowered: Default::default(),
+            ir_funcs_x64: None,
             wrong: Default::default(),
             #[cfg(test)]
             break_ir: Default::default(),
@@ -1917,6 +1924,79 @@ regs.esp = {stack_pointer:#x};
         let mut refused = tcir_dos::Refused::default();
         // Codegen gaps are caught per instruction (gen_instr_caught), which keeps their panics'
         // messages out of the log.
+        // Lower IR functions before generating Rust-mode bodies so Rust-mode callers know which
+        // targets are lowered (their `f_X` wrappers are omitted on x86-64).
+        let mut ir_leaves: HashMap<u32, bool> = HashMap::new();
+        let register_form = ir_sel.is_some() && !self.module.is_flat_dos() && long_sel.is_none();
+        if ir_sel.is_some() && long_sel.is_none() {
+            for f in &part.funcs {
+                self.cur_cold.set(self.cold.contains(&f.entry));
+                let lowered = match ir_sel {
+                    Some(sel) if sel.wants(f.entry, &part) && !self.cur_cold.get() => {
+                        match self.try_ir(f, &part, blocks) {
+                            Ok(r) => Some(r),
+                            Err((why, at)) => {
+                                if matches!(
+                                    why,
+                                    "unsupported" | "unsupported lock" | "control flow" | "mmx/sse"
+                                ) {
+                                    ir.blockers.insert(
+                                        f.entry,
+                                        Self::ir_blockers(f, blocks, self.module.is_flat_dos()),
+                                    );
+                                }
+                                if self.module.is_flat_dos() {
+                                    refused.add(f, blocks, (why, at));
+                                }
+                                ir.unlowered.push((f.entry, why, at));
+                                None
+                            }
+                        }
+                    }
+                    // Held back by TC_IR_SKIP: said and counted, as a refusal is.
+                    Some(sel) if sel.excludes(f.entry, &part) && !self.cur_cold.get() => {
+                        log::info!(
+                            "tc IR: {:x} stays Rust mode: excluded (TC_IR_SKIP)",
+                            f.entry
+                        );
+                        ir.unlowered.push((f.entry, tcir::EXCLUDED, None));
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(r) = lowered {
+                    if let Some(depths) = func::ir_depths(
+                        f,
+                        &part,
+                        blocks,
+                        &ret_depths,
+                        r.blocks.iter().map(|b| b.pc),
+                    ) {
+                        ir.depths.insert(f.entry, depths);
+                    }
+                    ir.steps.extend(self.step_sites(f, &part, blocks));
+                    let n = r.blocks.len();
+                    let instrs = f
+                        .blocks
+                        .iter()
+                        .filter_map(|b| blocks.get(b).and_then(func::instrs))
+                        .map(|i| i.len())
+                        .sum();
+                    ir.lowered.push((f.entry, n, instrs));
+                    if func::loop_barriers() && !self.module.is_flat_dos() {
+                        let loops = func::loops(self.module, f, &part, blocks);
+                        let line = looplist::line(f, &part, blocks, &loops, &r, self.module);
+                        ir.loops.push_str(&line);
+                    }
+                    ir_leaves.insert(f.entry, crate::llvm::tc_return_leaf(&r));
+                    if register_form {
+                        self.ir_lowered.insert(f.entry);
+                    }
+                    ir.regions.push(r);
+                }
+            }
+            self.cur_cold.set(false);
+        }
         for f in &part.funcs {
             let start = self.buf.len();
             self.cur_cold.set(self.cold.contains(&f.entry));
@@ -1925,61 +2005,8 @@ regs.esp = {stack_pointer:#x};
                 boundaries.push(self.buf.len());
                 continue;
             }
-            let lowered = match ir_sel {
-                Some(sel) if sel.wants(f.entry, &part) && !self.cur_cold.get() => {
-                    match self.try_ir(f, &part, blocks) {
-                        Ok(r) => Some(r),
-                        Err((why, at)) => {
-                            if matches!(
-                                why,
-                                "unsupported" | "unsupported lock" | "control flow" | "mmx/sse"
-                            ) {
-                                ir.blockers.insert(
-                                    f.entry,
-                                    Self::ir_blockers(f, blocks, self.module.is_flat_dos()),
-                                );
-                            }
-                            if self.module.is_flat_dos() {
-                                refused.add(f, blocks, (why, at));
-                            }
-                            ir.unlowered.push((f.entry, why, at));
-                            None
-                        }
-                    }
-                }
-                // Held back by TC_IR_SKIP: said and counted, as a refusal is.
-                Some(sel) if sel.excludes(f.entry, &part) && !self.cur_cold.get() => {
-                    log::info!(
-                        "tc IR: {:x} stays Rust mode: excluded (TC_IR_SKIP)",
-                        f.entry
-                    );
-                    ir.unlowered.push((f.entry, tcir::EXCLUDED, None));
-                    None
-                }
-                _ => None,
-            };
-            if let Some(r) = lowered {
-                if let Some(depths) =
-                    func::ir_depths(f, &part, blocks, &ret_depths, r.blocks.iter().map(|b| b.pc))
-                {
-                    ir.depths.insert(f.entry, depths);
-                }
-                ir.steps.extend(self.step_sites(f, &part, blocks));
-                let n = r.blocks.len();
-                let instrs = f
-                    .blocks
-                    .iter()
-                    .filter_map(|b| blocks.get(b).and_then(func::instrs))
-                    .map(|i| i.len())
-                    .sum();
-                ir.lowered.push((f.entry, n, instrs));
-                if func::loop_barriers() && !self.module.is_flat_dos() {
-                    let loops = func::loops(self.module, f, &part, blocks);
-                    let line = looplist::line(f, &part, blocks, &loops, &r, self.module);
-                    ir.loops.push_str(&line);
-                }
-                self.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
-                ir.regions.push(r);
+            if let Some(&leaf) = ir_leaves.get(&f.entry) {
+                self.gen_ir_wrapper(f, &part, leaf);
                 // Under their own key, not the last Rust function's (issue 2435).
                 *self.struct_stats.entry("ir").or_default() += 1;
             } else {
@@ -2105,7 +2132,17 @@ regs.esp = {stack_pointer:#x};
             };
             rows.push((*addr, f));
         }
-        self.code_map("FUNCS", "FuncFn", &rows)?;
+        if let Some(ir_funcs) = self.ir_funcs_x64.take() {
+            let image = self.code_map_range();
+            let portable = crate::tables::code_map(&rows, "FuncFn", image)
+                .map_err(|e| anyhow!("FUNCS: {e}"))?;
+            self.line(format!(
+                "#[cfg(not(target_arch = \"x86_64\"))]\nconst FUNCS: runtime::CodeMap<FuncFn> = {portable};\n\
+                 #[cfg(target_arch = \"x86_64\")]\nconst FUNCS: runtime::CodeMap<FuncFn> = {ir_funcs};\n"
+            ));
+        } else {
+            self.code_map("FUNCS", "FuncFn", &rows)?;
+        }
         if ir_sel.is_some() {
             log::info!(
                 "tc IR: {dropped} of {} blocks have no entry",
@@ -2119,15 +2156,19 @@ regs.esp = {stack_pointer:#x};
         Ok(parts)
     }
 
-    /// `const <name>: CodeMap<ty>` with `rows` (tables.rs).
-    fn code_map(&mut self, name: &str, ty: &str, rows: &[(u32, String)]) -> Result<()> {
-        // (A program's lookups go by module: each one's code is in its image.)
-        let image = match self.module {
+    pub(super) fn code_map_range(&self) -> std::ops::Range<u64> {
+        match self.module {
             Module::Windows(m) if self.layout.is_some() => {
                 u64::from(m.image_base)..u64::from(m.image_base) + u64::from(m.image_size)
             }
             _ => 0..1 << 32,
-        };
+        }
+    }
+
+    /// `const <name>: CodeMap<ty>` with `rows` (tables.rs).
+    fn code_map(&mut self, name: &str, ty: &str, rows: &[(u32, String)]) -> Result<()> {
+        // (A program's lookups go by module: each one's code is in its image.)
+        let image = self.code_map_range();
         let map = crate::tables::code_map(rows, ty, image).map_err(|e| anyhow!("{name}: {e}"))?;
         self.line(format!("const {name}: runtime::CodeMap<{ty}> = {map};\n"));
         Ok(())
@@ -2249,6 +2290,7 @@ use runtime::Context;",
                 func::CallTarget::Code(c)
                     if part.owner.contains_key(&c)
                         && !self.cold.contains(&part.owner[&c])
+                        && !self.ir_lowered.contains(&part.owner[&c])
                         && self.is_entry(c) =>
                 {
                     format!("{}(ctx, {c:#x})", Self::func_name(part.owner[&c]))

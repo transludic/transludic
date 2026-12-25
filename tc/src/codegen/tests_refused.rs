@@ -331,6 +331,8 @@ struct Loaded {
     owner: BTreeMap<u32, Option<Code>>,
     /// The blocks tc gave no entry: the interpreter's in the code map.
     dropped: BTreeSet<u32>,
+    /// On x86-64 register-form builds, the real `CodeMap` backed by `IrBodies` and `@tcir_enter`.
+    ir_funcs: Option<runtime::CodeMap<FuncFn>>,
     /// `tcir_xmm_off`, 0 if no module reads it.
     xmm_off: usize,
 }
@@ -339,7 +341,11 @@ static LOADED: OnceLock<Loaded> = OnceLock::new();
 /// Every function's `f_X`: what its wrapper in generated.rs does.
 fn call(ctx: &mut Context, entry: u32) -> u32 {
     use runtime::tcir::{TFn, call_leaf, enter, enter_with_flags};
-    let code = LOADED.get().unwrap().owner[&entry];
+    let loaded = LOADED.get().unwrap();
+    if loaded.ir_funcs.is_some() {
+        return ctx.dispatch(entry);
+    }
+    let code = loaded.owner[&entry];
     // Not in FUNCS either: dispatch gives it to the interpreter.
     let Some(c) = code else {
         return ctx.dispatch(entry);
@@ -567,45 +573,150 @@ fn load(out: &Path) -> &'static Loaded {
     }
 
     let text = generated(out);
-    let mut code = BTreeMap::new();
-    for l in text.lines() {
-        let Some(at) = l.trim_start().strip_prefix("pub fn f_") else {
-            continue;
-        };
-        let how = if l.contains("tcir::call_leaf(") {
-            How::Leaf
-        } else if l.contains("tcir::enter(") {
-            How::Enter
-        } else if l.contains("tcir::enter_with_flags(") {
-            How::Flags
+    let enter_sym = symbol("tcir_enter");
+    let (owner, dropped, ir_funcs) = if enter_sym != 0
+        && let Some(parsed) = crate::tables::read_ir_code_map(&text, "FUNCS")
+    {
+        let table_sym = symbol(&parsed.table_sym);
+        assert!(table_sym != 0, "no {}", parsed.table_sym);
+        let enter: runtime::codemap::EnterFn = unsafe { std::mem::transmute(enter_sym) };
+        let ir: &'static runtime::IrBodies = Box::leak(Box::new(runtime::IrBodies {
+            enter,
+            table: table_sym as *const i32,
+            len: parsed.len,
+            clear_flags_end: parsed.clear_flags_end,
+            clear_df_end: parsed.clear_df_end,
+        }));
+        let has_dropped = parsed
+            .fns
+            .iter()
+            .any(|f| f.ends_with("interp_api::dropped"));
+        let fns: &'static [FuncFn] = if has_dropped {
+            Box::leak(Box::new([runtime::interp_api::dropped as FuncFn]))
         } else {
-            continue;
+            &[]
         };
-        let (entry, args) = (hex(at), l.split("(ctx, entry, ").nth(1).unwrap());
-        let (of, name) = args.split_once(", ").unwrap();
-        let of = hex(&of[2..]);
-        let name = &name[..name.find(')').unwrap()];
-        let at = symbol(name);
-        assert!(at != 0, "no {name}");
-        code.insert(entry, Code { at, of, how });
-    }
-    assert!(!code.is_empty(), "no wrapper found in the generated code");
-    let rows = crate::tables::read_code_map(&text, "FUNCS");
-    // A block tc dropped (runtime::interp_api::dropped) has no function.
-    let dropped = (rows.iter())
-        .filter(|(_, f)| f.ends_with("interp_api::dropped"))
-        .map(|(addr, _)| *addr)
-        .collect();
-    let owner = (rows.iter())
-        .map(|(addr, f)| {
-            let f = f.strip_prefix("f_");
-            (*addr, f.and_then(|f| code.get(&hex(f)).copied()))
-        })
-        .collect();
+        let old_base = parsed.fns.len() as u32;
+        let new_base = fns.len() as u32;
+        // Map each function/chunk entry to its whole-function address from the non-x86_64 wrappers
+        // (for `tests_refused_chunk.rs`), and each block address to its chunk owner.
+        let mut whole_of: BTreeMap<u32, u32> = BTreeMap::new();
+        for l in text.lines() {
+            let Some(at) = l.trim_start().strip_prefix("pub fn f_") else {
+                continue;
+            };
+            let Some(args) = l.split("(ctx, entry, ").nth(1) else {
+                continue;
+            };
+            let Some((of, _)) = args.split_once(", ") else {
+                continue;
+            };
+            whole_of.insert(hex(at), hex(&of[2..]));
+        }
+        let portable_rows: BTreeMap<u32, u32> = crate::tables::read_code_map(&text, "FUNCS")
+            .into_iter()
+            .filter_map(|(a, f)| Some((a, hex(f.strip_prefix("f_")?))))
+            .collect();
+        let mut owner = BTreeMap::new();
+        let mut dropped = BTreeSet::new();
+        let mut tables = Vec::new();
+        for (first, starts, words) in parsed.tables {
+            let mut new_starts = Vec::with_capacity(starts.len());
+            let mut new_words = Vec::with_capacity(words.len());
+            for (g, w) in starts.windows(2).enumerate() {
+                new_starts.push(new_words.len() as u32);
+                let base_addr = (first + g as u32) << runtime::codemap::GRANULE_BITS;
+                for &word in &words[w[0] as usize..w[1] as usize] {
+                    let addr = base_addr | (word & 0xff);
+                    let num = word >> runtime::codemap::GRANULE_BITS;
+                    if num < old_base {
+                        if parsed.fns[num as usize].ends_with("interp_api::dropped") {
+                            dropped.insert(addr);
+                            owner.insert(addr, None);
+                            new_words.push(word & 0xff);
+                        } else {
+                            // Refused (Rust-mode) function: omitted so `ctx.dispatch` interprets it.
+                            owner.insert(addr, None);
+                        }
+                    } else {
+                        let ir_idx = num - old_base;
+                        let body_addr = unsafe {
+                            (ir.table as *const u8).offset(*ir.table.add(ir_idx as usize) as isize)
+                                as usize
+                        };
+                        let chunk = portable_rows.get(&addr).copied().unwrap_or(addr);
+                        let of = whole_of.get(&chunk).copied().unwrap_or(chunk);
+                        owner.insert(
+                            addr,
+                            Some(Code {
+                                at: body_addr,
+                                of,
+                                how: How::Enter,
+                            }),
+                        );
+                        new_words.push(
+                            ((new_base + ir_idx) << runtime::codemap::GRANULE_BITS) | (word & 0xff),
+                        );
+                    }
+                }
+            }
+            new_starts.push(new_words.len() as u32);
+            tables.push(runtime::CodeTable {
+                first,
+                starts: new_starts.leak(),
+                rows: new_words.leak(),
+                fns,
+                ir: Some(ir),
+            });
+        }
+        (
+            owner,
+            dropped,
+            Some(runtime::CodeMap(Box::leak(tables.into_boxed_slice()))),
+        )
+    } else {
+        let mut code = BTreeMap::new();
+        for l in text.lines() {
+            let Some(at) = l.trim_start().strip_prefix("pub fn f_") else {
+                continue;
+            };
+            let how = if l.contains("tcir::call_leaf(") {
+                How::Leaf
+            } else if l.contains("tcir::enter(") {
+                How::Enter
+            } else if l.contains("tcir::enter_with_flags(") {
+                How::Flags
+            } else {
+                continue;
+            };
+            let (entry, args) = (hex(at), l.split("(ctx, entry, ").nth(1).unwrap());
+            let (of, name) = args.split_once(", ").unwrap();
+            let of = hex(&of[2..]);
+            let name = &name[..name.find(')').unwrap()];
+            let at = symbol(name);
+            assert!(at != 0, "no {name}");
+            code.insert(entry, Code { at, of, how });
+        }
+        assert!(!code.is_empty(), "no wrapper found in the generated code");
+        let rows = crate::tables::read_code_map(&text, "FUNCS");
+        // A block tc dropped (runtime::interp_api::dropped) has no function.
+        let dropped = (rows.iter())
+            .filter(|(_, f)| f.ends_with("interp_api::dropped"))
+            .map(|(addr, _)| *addr)
+            .collect();
+        let owner = (rows.iter())
+            .map(|(addr, f)| {
+                let f = f.strip_prefix("f_");
+                (*addr, f.and_then(|f| code.get(&hex(f)).copied()))
+            })
+            .collect();
+        (owner, dropped, None)
+    };
     let xmm_off = symbol("tcir_xmm_off");
     LOADED.get_or_init(|| Loaded {
         owner,
         dropped,
+        ir_funcs,
         xmm_off,
     })
 }
@@ -640,22 +751,18 @@ struct Xmm([u8; 256]);
 /// a case with `flags` compares them after a function marked for that, and no other. Its marked
 /// callees are entered from outside as well: what they leave there is what their caller reads.
 fn run_all(p: &Program, l: &Loaded) -> Vec<String> {
-    let funcs: Vec<(u32, FuncFn)> = (l.owner.iter())
-        .filter_map(|(&a, c)| match c {
-            Some(_) => Some((a, call as FuncFn)),
-            None if l.dropped.contains(&a) => Some((a, runtime::interp_api::dropped as FuncFn)),
-            None => None,
-        })
-        .collect();
+    let funcs = l.ir_funcs.unwrap_or_else(|| {
+        let rows: Vec<(u32, FuncFn)> = (l.owner.iter())
+            .filter_map(|(&a, c)| match c {
+                Some(_) => Some((a, call as FuncFn)),
+                None if l.dropped.contains(&a) => Some((a, runtime::interp_api::dropped as FuncFn)),
+                None => None,
+            })
+            .collect();
+        runtime::CodeMap::made(&rows)
+    });
     let memory = runtime::Memory::leak_new(SIZE);
-    let mut ctx = Context::new(
-        CPU::default(),
-        0,
-        0,
-        memory,
-        runtime::CodeMap::EMPTY,
-        runtime::CodeMap::made(&funcs),
-    );
+    let mut ctx = Context::new(CPU::default(), 0, 0, memory, runtime::CodeMap::EMPTY, funcs);
     runtime::set_divide_error_hook(divide_error);
     let xmm = Box::leak(Box::new(Xmm([0; 256])));
     if l.xmm_off != 0 {

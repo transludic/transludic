@@ -23,13 +23,13 @@ pub(crate) fn force_active() -> bool {
 }
 
 #[inline(always)]
-pub(crate) fn forced(_: crate::CodeMap<FuncFn>, _: u32, _: FuncFn) -> bool {
+pub(crate) fn forced(_: crate::CodeMap<FuncFn>, _: u32, _: crate::codemap::FuncEntry) -> bool {
     false
 }
 
 /// Code with blocks without an entry doesn't compile with such a runtime (interp.rs `dropped`).
 #[inline(always)]
-pub(crate) fn is_dropped_row(_: FuncFn) -> bool {
+pub(crate) fn is_dropped_row(_: crate::codemap::FuncEntry) -> bool {
     false
 }
 

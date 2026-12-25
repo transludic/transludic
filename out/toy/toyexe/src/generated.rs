@@ -478,7 +478,7 @@ pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
 const FUNCS: runtime::CodeMap<FuncFn> = {
 static FNS: [FuncFn; 1] = [f_401000];
 runtime::CodeMap(&[
-runtime::CodeTable { first: 0x4010, starts: &[0,7], rows: &[0x0,0x14,0x26,0x63,0x6b,0xd0,0xda,], fns: &FNS },
+runtime::CodeTable { first: 0x4010, starts: &[0,7], rows: &[0x0,0x14,0x26,0x63,0x6b,0xd0,0xda,], fns: &FNS, ir: None },
 ])
 };
 

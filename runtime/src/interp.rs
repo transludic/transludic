@@ -343,8 +343,8 @@ fn is_dropped(ctx: &Context, pc: u32) -> bool {
 }
 
 /// The same of a code map row's function.
-pub(crate) fn is_dropped_row(f: FuncFn) -> bool {
-    f as usize == dropped as FuncFn as usize
+pub(crate) fn is_dropped_row(f: crate::codemap::FuncEntry) -> bool {
+    matches!(f, crate::codemap::FuncEntry::Rust(g) if g as usize == dropped as FuncFn as usize)
 }
 
 /// Whether the interpreter goes on at a jump's target `t` itself. The rest is dispatch's: a
@@ -399,7 +399,11 @@ pub(crate) fn force_active() -> bool {
 
 /// Whether block `addr`, of translated function `f`, is dropped (`set_force`).
 #[cold]
-pub(crate) fn forced(funcs: crate::CodeMap<FuncFn>, addr: u32, f: FuncFn) -> bool {
+pub(crate) fn forced(
+    funcs: crate::CodeMap<FuncFn>,
+    addr: u32,
+    f: crate::codemap::FuncEntry,
+) -> bool {
     let Some(force) = FORCE.get() else {
         return false;
     };
@@ -414,15 +418,15 @@ pub(crate) fn forced(funcs: crate::CodeMap<FuncFn>, addr: u32, f: FuncFn) -> boo
         force
             .entries
             .iter()
-            .filter_map(|&e| Some(funcs.find(e)? as usize))
+            .filter_map(|&e| Some(funcs.find_entry(e)?.id()))
             .collect()
     });
-    if fns.contains(&(f as usize)) {
+    if fns.contains(&f.id()) {
         return true;
     }
     if let Some((seed, per_mille)) = force.auto {
         // The function's offset in the binary: the same pick in every run of one build.
-        let off = (f as usize).wrapping_sub(run as FuncFn as usize) as u64;
+        let off = f.id().wrapping_sub(run as FuncFn as usize) as u64;
         let mut h = (off ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
         return (h % 1000) < per_mille as u64;

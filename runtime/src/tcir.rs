@@ -240,6 +240,49 @@ fn run(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     finish(ctx, func, r)
 }
 
+/// Shared Rust entry for register-form IR bodies (`IrBodies`): checks call depth, clears flags
+/// per the entry's rule (`IR_FLAGS_*`), invokes the shared LLVM adapter `tcir_enter(st, mem,
+/// entry, body)`, and handles non-RET exits. Replaces per-function `f_X` wrappers on x86-64.
+#[inline(never)]
+pub fn enter_body(
+    ctx: &mut Context,
+    entry: u32,
+    body: *const u8,
+    flags: u8,
+    enter: crate::codemap::EnterFn,
+) -> u32 {
+    if ctx.depth >= crate::interrupt::max_depth() {
+        return entry;
+    }
+    match flags {
+        crate::codemap::IR_FLAGS_CLEAR => ctx.cpu.flags = crate::Flags::empty(),
+        crate::codemap::IR_FLAGS_CLEAR_DF => ctx.cpu.flags.remove(crate::Flags::DF),
+        _ => {}
+    }
+    let expect_zero = flags != crate::codemap::IR_FLAGS_KEEP;
+    let entry_ret = if expect_zero {
+        ctx.memory.read::<u32>(ctx.cpu.regs.esp)
+    } else {
+        0
+    };
+    ctx.depth += 1;
+    let mem = ctx.memory.base_ptr();
+    let st = cpu_ptr(ctx);
+    let r = unsafe { enter(st, mem, entry, body) };
+    let r = if expect_zero && r == 0 {
+        u64::from(entry_ret)
+    } else {
+        r
+    };
+    let ret = if (r >> 32) as u32 == EXIT_RET {
+        r as u32
+    } else {
+        finish(ctx, entry, r)
+    };
+    ctx.depth -= 1;
+    ret
+}
+
 #[test]
 fn translated_exit_kinds() {
     use crate::Flags;
@@ -314,6 +357,51 @@ fn translated_exit_kinds() {
             _ => assert!(r.is_err(), "{name}: a leaf's wrapper accepted it"),
         }
     }
+    // Shared `enter_body` honors depth refusal, flag modes, and all exit kinds.
+    unsafe extern "C-unwind" fn shared_body(
+        st: *mut u8,
+        _: *mut u8,
+        entry: u32,
+        body: *const u8,
+    ) -> u64 {
+        let ctx = unsafe { ctx_of(st) };
+        ctx.cpu.regs.ebx = body as usize as u32 ^ entry;
+        pack(ctx.cpu.regs.eax, PC)
+    }
+    let sentinel = 0x1234usize as *const u8;
+    for (mode, want_flags) in [
+        (crate::codemap::IR_FLAGS_CLEAR, Flags::empty()),
+        (crate::codemap::IR_FLAGS_CLEAR_DF, Flags::CF),
+        (crate::codemap::IR_FLAGS_KEEP, Flags::DF | Flags::CF),
+    ] {
+        ctx.depth = 7;
+        ctx.unwinding = false;
+        ctx.cpu.flags = Flags::DF | Flags::CF;
+        ctx.cpu.regs.eax = EXIT_RET;
+        assert_eq!(
+            enter_body(&mut ctx, 0x1000, sentinel, mode, shared_body),
+            PC
+        );
+        assert_eq!(ctx.cpu.flags, want_flags);
+        assert_eq!(ctx.cpu.regs.ebx, 0x1234 ^ 0x1000);
+        assert_eq!(ctx.depth, 7);
+    }
+    // Refused at depth bound: returns entry without touching flags or invoking body.
+    ctx.depth = crate::interrupt::max_depth();
+    ctx.cpu.flags = Flags::DF | Flags::CF;
+    ctx.cpu.regs.ebx = 0;
+    assert_eq!(
+        enter_body(
+            &mut ctx,
+            0x2000,
+            sentinel,
+            crate::codemap::IR_FLAGS_CLEAR,
+            shared_body
+        ),
+        0x2000
+    );
+    assert_eq!(ctx.cpu.flags, Flags::DF | Flags::CF);
+    assert_eq!(ctx.cpu.regs.ebx, 0);
 }
 
 /// Complete an unexpected result from a directly called IR primary entry.

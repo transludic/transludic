@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "x64")]
 use crate::Regs64;
-use crate::codemap::CodeMap;
+use crate::codemap::{CodeMap, EnterFn, FuncEntry};
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
 /// `repr(C)`: tc IR mode's compiled functions take it as their state struct (tcir.rs), the GPRs
@@ -204,6 +204,8 @@ pub struct Context {
     /// redirect) propagates up through translated frames, so that only the innermost frame
     /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
     pub unwinding: bool,
+    /// Shared LLVM entry adapter for `Target::Ir` cache hits (`IrBodies::enter`).
+    pub ir_enter: Option<EnterFn>,
     /// 64-bit code's registers (unused by 32-bit code).
     #[cfg(feature = "x64")]
     pub cpu64: Cpu64,
@@ -226,8 +228,16 @@ pub const FUNC_CACHE: usize = 4096;
 #[derive(Clone, Copy)]
 pub enum Target {
     Func(FuncFn, u32),
+    Ir(*const u8, u32, u8),
     Builtin(ContFn),
 }
+
+// SAFETY: `Target::Ir`'s pointer refers to immutable static compiled code.
+unsafe impl Send for Target {}
+unsafe impl Sync for Target {}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Target>() == 16);
 
 /// Whether dispatch enters code past `jmp rel32` thunks (`follow_thunks`); THESEUS_THUNKS=0
 /// turns it off (winapi), to compare with one binary.
@@ -340,7 +350,7 @@ impl Context {
     /// Function mode: the translated function containing block `addr` (codemap.rs), unless it
     /// is dropped from the code map for the interpreter (THESEUS_INTERP_FORCE) or is cold code
     /// not callable in this thread yet (cold.rs).
-    pub fn find_func(&self, addr: u32) -> Option<FuncFn> {
+    pub fn find_func(&self, addr: u32) -> Option<FuncEntry> {
         let f = self.find_func_raw(addr)?;
         if crate::interp::force_active() && crate::interp::forced(self.funcs, addr, f) {
             return None;
@@ -353,8 +363,8 @@ impl Context {
     }
 
     /// `find_func`, dropped functions included.
-    pub fn find_func_raw(&self, addr: u32) -> Option<FuncFn> {
-        self.funcs.find(addr)
+    pub fn find_func_raw(&self, addr: u32) -> Option<FuncEntry> {
+        self.funcs.find_entry(addr)
     }
 
     /// Where control really goes from `pc`, function `f`: past `jmp rel32` instructions into
@@ -362,7 +372,7 @@ impl Context {
     /// exports through such thunks, so nearly every indirect call in Deus Ex lands on one;
     /// entering the code it leads to directly saves a translated function call per call. The
     /// jump changes nothing else (registers, flags, stack), so this is exact.
-    fn follow_thunks(&self, mut pc: u32, mut f: FuncFn) -> (FuncFn, u32) {
+    fn follow_thunks(&self, mut pc: u32, mut f: FuncEntry) -> (FuncEntry, u32) {
         if !FOLLOW_THUNKS.load(Ordering::Relaxed) {
             return (f, pc);
         }
@@ -385,12 +395,17 @@ impl Context {
     /// Function mode: the translated function to run for block `addr`, and the block to enter
     /// it at (see `follow_thunks`).
     #[inline]
-    pub fn lookup_func(&mut self, addr: u32) -> Option<(FuncFn, u32)> {
+    pub fn lookup_func(&mut self, addr: u32) -> Option<(FuncEntry, u32)> {
         let slot = func_slot(addr);
-        if let (a, Some(Target::Func(f, entry))) = self.func_cache[slot] {
-            if a == addr {
-                return Some((f, entry));
+        match self.func_cache[slot] {
+            (a, Some(Target::Func(f, entry))) if a == addr => {
+                return Some((FuncEntry::Rust(f), entry));
             }
+            (a, Some(Target::Ir(body, entry, flags))) if a == addr => {
+                let enter = self.ir_enter?;
+                return Some((FuncEntry::Ir { enter, body, flags }, entry));
+            }
+            _ => {}
         }
         let (f, entry) = self.follow_thunks(addr, self.find_func(addr)?);
         if let Some(&(lo, hi, hook)) = CODE_HOOK.get() {
@@ -398,8 +413,40 @@ impl Context {
                 hook(entry);
             }
         }
-        self.func_cache[slot] = (addr, Some(Target::Func(f, entry)));
+        let target = match f {
+            FuncEntry::Rust(g) => Target::Func(g, entry),
+            FuncEntry::Ir { enter, body, flags } => {
+                self.ir_enter = Some(enter);
+                Target::Ir(body, entry, flags)
+            }
+        };
+        self.func_cache[slot] = (addr, Some(target));
         Some((f, entry))
+    }
+
+    #[inline(never)]
+    fn call_ir(&mut self, body: *const u8, entry: u32, flags: u8) -> u32 {
+        #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+        {
+            let enter = self.ir_enter.expect("Target::Ir without ir_enter");
+            crate::tcir::enter_body(self, entry, body, flags, enter)
+        }
+        #[cfg(any(feature = "guest-fold", feature = "null_page_check"))]
+        {
+            let _ = (body, entry, flags);
+            unreachable!("tcir disabled with guest-fold or null_page_check")
+        }
+    }
+
+    #[inline(always)]
+    fn call_entry(&mut self, f: FuncEntry, entry: u32) -> u32 {
+        match f {
+            FuncEntry::Rust(g) => g(self, entry),
+            FuncEntry::Ir { enter, body, flags } => {
+                self.ir_enter = Some(enter);
+                self.call_ir(body, entry, flags)
+            }
+        }
     }
 
     /// Function mode: transfer control to `pc` as `jmp` would, with the return address the
@@ -414,6 +461,7 @@ impl Context {
         }
         match target {
             Some(Target::Func(f, entry)) => f(self, entry),
+            Some(Target::Ir(body, entry, flags)) => self.call_ir(body, entry, flags),
             Some(Target::Builtin(b)) => self.run_builtin(b),
             None => self.dispatch_slow(pc),
         }
@@ -432,7 +480,7 @@ impl Context {
     #[inline(never)]
     fn dispatch_slow(&mut self, pc: u32) -> u32 {
         if let Some((f, entry)) = self.lookup_func(pc) {
-            return f(self, entry);
+            return self.call_entry(f, entry);
         }
         if let Some(b) = self.find_block(pc) {
             self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
@@ -442,7 +490,7 @@ impl Context {
         // the copy's address: the copy is compared with the original at every dispatch.
         if let Some(src) = self.copied_code(pc) {
             if let Some((f, entry)) = self.lookup_func(src) {
-                return f(self, entry);
+                return self.call_entry(f, entry);
             }
         }
         // Code the translation doesn't have: the interpreter, cached like a translated
@@ -540,6 +588,7 @@ impl Context {
             cont_pc: 0,
             redirect: 0,
             unwinding: false,
+            ir_enter: funcs.ir_enter(),
             _cpu_align: [],
             _depth_pad: [0; DEPTH_PAD],
             depth: 0,

@@ -1343,7 +1343,51 @@ pub(super) fn emit_bodies(
         let mode = EntryMode::OtherEntry;
         emit_with(out, r, tc, decls, mode, native_sse, &[], links);
     }
-    *out += &wrapper(row, r.pc, mid, false, r.split);
+    if row.arch != "x86_64" {
+        *out += &wrapper(row, r.pc, mid, false, r.split);
+    }
+}
+
+/// One shared C-to-body entry adapter `@tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body)`,
+/// replacing per-function `t_X` wrappers on x86-64. `weak_odr` + `comdat any` keeps one copy per
+/// linked binary while surviving opt DCE when called only from Rust.
+pub(super) fn shared_enter(row: &Row) -> String {
+    let mut s = String::from(
+        "$tcir_enter = comdat any\n\
+         define weak_odr i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body) comdat {\n\
+         entry:\n",
+    );
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %{r}_p = getelementptr inbounds i8, ptr %st, i64 {off}\n  %{r} = load i32, ptr %{r}_p, align 4"
+        );
+    }
+    let regs: Regs = REGS.map(|r| format!("%{r}"));
+    s += &row.call("a", How::FromC, "%body", &call_args(&regs, "%pc_in"));
+    let (text, res) = row.results("a", "%st", "%mem");
+    s += &text;
+    for (k, v) in res.regs.iter().enumerate() {
+        let p = format!("%a{}_p", REGS[k]);
+        let _ = writeln!(
+            s,
+            "  {p} = getelementptr inbounds i8, ptr {}, i64 {}\n  store i32 {v}, ptr {p}, align 4",
+            res.st,
+            param_off(k as u32)
+        );
+    }
+    s + &row.word("a")
+        + &format!(
+            "  %aw32 = lshr i64 %aw64, 32
+  %ajump = icmp eq i64 %aw32, {EXIT_JUMP}
+  %abare = and i64 %aw64, 4294967295
+  %aup = or i64 %abare, {}
+  %aret = select i1 %ajump, i64 %aup, i64 %aw64
+  ret i64 %aret
+}}\n",
+            u64::from(EXIT_UNWIND) << 32
+        )
 }
 
 /// The declarations a module of bodies needs: not of what it has itself.

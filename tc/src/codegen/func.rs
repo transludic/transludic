@@ -2230,8 +2230,9 @@ impl<'a> CodeGen<'a> {
             Some(&o) if group(f.entry).is_some() && group(f.entry) == group(o) => {
                 format!("{spill} ctx.cpu.flags = flags.to_flags(); return {t:#x};")
             }
-            // Hot code never names cold code (TC_KEEP_FUNCS): dispatch takes it.
-            Some(&o) if self.cold_target(o) => {
+            // Hot code never names cold code (TC_KEEP_FUNCS), nor x86-64 IR functions (which
+            // have no per-function `f_X` wrapper): dispatch takes them.
+            Some(&o) if self.cold_target(o) || self.ir_lowered.contains(&o) => {
                 format!("{spill} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({t:#x});")
             }
             Some(&o) => format!(
@@ -2433,8 +2434,9 @@ impl<'a> CodeGen<'a> {
             return None;
         };
         let o = *part.owner.get(&c)?;
-        // A profile can name a block that isn't an entry (kept.rs): dispatch's then.
-        if self.cold_target(o) || !self.is_entry(c) {
+        // A profile can name a block that isn't an entry (kept.rs), or an x86-64 IR function
+        // without a per-function `f_X` wrapper: dispatch's then.
+        if self.cold_target(o) || !self.is_entry(c) || self.ir_lowered.contains(&o) {
             return None;
         }
         let w = if part.split.contains_key(&o) || c != o {
@@ -2827,7 +2829,7 @@ impl<'a> CodeGen<'a> {
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
-                        Some(&o) if self.cold_target(o) => {
+                        Some(&o) if self.cold_target(o) || self.ir_lowered.contains(&o) => {
                             (format!("ctx.dispatch({t:#x})"), 0xff, false)
                         }
                         Some(&o) => {

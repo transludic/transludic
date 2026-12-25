@@ -1295,9 +1295,14 @@ impl CodeGen<'_> {
                 f.entry
             )
         };
+        let cfg = if dos {
+            ""
+        } else {
+            "#[cfg(not(target_arch = \"x86_64\"))]\n"
+        };
         self.line(format!(
-            "unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
-             pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ {body} }}\n",
+            "{cfg}unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
+             {cfg}pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ {body} }}\n",
             e = f.entry
         ));
     }
@@ -1397,12 +1402,81 @@ impl CodeGen<'_> {
         };
         // One module per function, named by its entry: build.rs caches each object under a hash
         // of its module, so a translator change that touches a few functions recompiles only those.
+        // On x86-64 register-form modules, hold the first `.ll-x86_64` to append the shared
+        // `@tcir_enter` adapter and compact 4-byte offset table `@{table_sym}`.
         let mut names = HashSet::new();
+        let mut has_mid: HashSet<u32> = HashSet::new();
+        let mut first_x64: Option<(u32, String, String)> = None;
         for (name, ll) in modules(&ir.regions, &resolve, plan) {
             llvm::handed(&ll).into_iter().for_each(need);
+            if let Some(stem) = name.strip_suffix(".ll-x86_64")
+                && let Some(hex) = stem.strip_prefix("t_")
+                && let Ok(pc) = u32::from_str_radix(hex, 16)
+            {
+                let mid_pat = format!("@tm_{pc:x}(");
+                if ll
+                    .lines()
+                    .any(|l| l.starts_with("define ") && l.contains(&mid_pat))
+                {
+                    has_mid.insert(pc);
+                }
+                if !dos && first_x64.is_none() {
+                    names.insert(name.clone());
+                    first_x64 = Some((pc, name, ll));
+                    continue;
+                }
+            }
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);
         }
+        let mut ir_funcs_x64 = None;
+        if let Some((first_pc, first_name, mut first_ll)) = first_x64 {
+            use crate::tables::CodeRow;
+            use runtime::codemap::{IR_FLAGS_CLEAR, IR_FLAGS_CLEAR_DF, IR_FLAGS_KEEP};
+            let table_sym = format!("tcir_bodies_{first_pc:x}");
+            let mut ir_rows = Vec::with_capacity(part.owner.len());
+            for (&addr, &owner) in &part.owner {
+                let row = if self.ir_lowered.contains(&owner) {
+                    if !self.is_entry(addr) {
+                        CodeRow::Rust("runtime::interp_api::dropped".to_string())
+                    } else if addr == owner {
+                        let whole = part.split.get(&owner).copied().unwrap_or(owner);
+                        let reads = (self.ir_call_flags.as_ref())
+                            .is_some_and(|(entry, _)| entry.contains(&whole));
+                        let flags = if owner != whole {
+                            IR_FLAGS_KEEP
+                        } else if reads {
+                            IR_FLAGS_CLEAR_DF
+                        } else {
+                            IR_FLAGS_CLEAR
+                        };
+                        CodeRow::Ir {
+                            body: format!("tr_{owner:x}"),
+                            flags,
+                        }
+                    } else if has_mid.contains(&owner) {
+                        CodeRow::Ir {
+                            body: format!("tm_{owner:x}"),
+                            flags: IR_FLAGS_KEEP,
+                        }
+                    } else {
+                        CodeRow::Rust("runtime::interp_api::dropped".to_string())
+                    }
+                } else {
+                    CodeRow::Rust(Self::func_name(owner))
+                };
+                ir_rows.push((addr, row));
+            }
+            let (expr, bodies) =
+                crate::tables::code_map_ir(&ir_rows, &table_sym, self.code_map_range())?;
+            if !bodies.is_empty() {
+                first_ll +=
+                    &llvm::tcir_enter_table(&crate::calls::X86_64, &table_sym, &bodies, &first_ll);
+                ir_funcs_x64 = Some(expr);
+            }
+            write_if_changed(&format!("{dir}/{first_name}"), first_ll.as_bytes())?;
+        }
+        self.ir_funcs_x64 = ir_funcs_x64;
         let gaps = gaps.into_inner();
         if !gaps.is_empty() {
             let list: Vec<String> = gaps.into_iter().collect();
@@ -1435,10 +1509,15 @@ impl CodeGen<'_> {
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
         }
+        let non_x64 = if dos {
+            ""
+        } else {
+            "#[cfg(not(target_arch = \"x86_64\"))]\n"
+        };
         for pc in checked {
             let name = Self::func_name(pc);
             self.line(format!(
-                "#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
+                "{non_x64}#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
                  unsafe {{ runtime::tcir::cached_leaf(st, {pc:#x}, {name}) }} }}"
             ));
         }
@@ -1456,14 +1535,19 @@ impl CodeGen<'_> {
                 );
             }
             self.line(format!(
-                "#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, target: u32) -> u32 {{ \
+                "{non_x64}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, target: u32) -> u32 {{ \
                  unsafe {{ {body} runtime::tcir::tcir_dispatch(st, target) }} }}"
             ));
         }
         for o in called.into_inner() {
             let name = Self::func_name(o);
+            let cfg = if !dos && self.ir_lowered.contains(&o) {
+                "#[cfg(not(target_arch = \"x86_64\"))]\n"
+            } else {
+                ""
+            };
             self.line(format!(
-                "#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_{o:x}(st: *mut u8, entry: u32) -> u32 {{ \
+                "{cfg}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_{o:x}(st: *mut u8, entry: u32) -> u32 {{ \
                  unsafe {{ runtime::tcir::shim(st, entry, {name}) }} }}"
             ));
         }
