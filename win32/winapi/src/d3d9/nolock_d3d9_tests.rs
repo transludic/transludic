@@ -1492,6 +1492,36 @@ fn h144_unlock_bumps_data_gen_for_sysmem_and_no_dirty_update() {
             let vtex = ctx.memory.read::<u32>(ppvtex);
             let vol = super::level(vtex, 0, 0).unwrap();
             let lbox = 0x38040u32;
+            // 4a. Normal writable LockBox -> interleaved upload clears dirty -> UnlockBox bumps
+            //     data_gen and re-marks dirty.
+            super::lock().objects.get_mut(&vol).unwrap().dirty = false;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DVolumeTexture9::LockBox_stdcall,
+                    &[vtex, 0, lbox, 0, 0]
+                ),
+                0
+            );
+            let vol_gen_norm = super::lock().objects.get(&vol).unwrap().data_gen;
+            super::lock().objects.get_mut(&vol).unwrap().dirty = false;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DVolumeTexture9::UnlockBox_stdcall,
+                    &[vtex, 0]
+                ),
+                0
+            );
+            {
+                let st = super::lock();
+                let o = st.objects.get(&vol).unwrap();
+                assert!(o.dirty);
+                assert_ne!(o.data_gen, vol_gen_norm);
+            }
+            // 4b. D3DLOCK_NO_DIRTY_UPDATE LockBox -> UnlockBox bumps data_gen without marking dirty.
             super::lock().objects.get_mut(&vol).unwrap().dirty = false;
             assert_eq!(
                 call_stdcall(

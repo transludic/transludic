@@ -44,6 +44,8 @@ mod edge_tests_gdi_window;
 mod edge_tests_multisample;
 mod ifaces;
 #[cfg(test)]
+mod nolock_d3d8_tests;
+#[cfg(test)]
 mod tests_copy_rects_raw;
 #[cfg(test)]
 mod tests_copy_rects_same;
@@ -478,8 +480,9 @@ fn create_device(
     S_OK
 }
 
-/// Called from d3d9::free when a device reaches 0 references and is destroyed: frees d3d8's
-/// handle table (Wine: dlls/d3d8/device.c d3d8_device_Release).
+/// Called from `d3d9::drain_com_releases` after `d3d9::STATE` is unlocked when a device reaches 0
+/// references and is destroyed: frees d3d8's handle table (Wine: dlls/d3d8/device.c
+/// d3d8_device_Release).
 pub(crate) fn on_device_freed(ctx: &mut Context, this: u32) {
     let entries = with_handles(|h| {
         if h.device == this {
@@ -511,7 +514,8 @@ fn drop_handles(ctx: &mut Context, entries: Vec<Entry>) {
 }
 
 /// IDirect3DDevice8::Release: the last reference frees the device, drops its reference on
-/// IDirect3D8 (`o.owner`), and frees the handle table (`on_device_freed` via `d3d9::free`).
+/// IDirect3D8 (`o.owner`), and frees the handle table (`on_device_freed` via
+/// `d3d9::drain_com_releases` after `d3d9::STATE` is unlocked).
 // Wine: dlls/d3d8/device.c d3d8_device_Release
 fn release_device(ctx: &mut Context, this: u32) -> u32 {
     d3d9::release(ctx, this)

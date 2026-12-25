@@ -2632,7 +2632,7 @@ fn lock_bits_inner_locked(
                 o.lock_write = true;
                 o.lock_data_write = true;
                 o.lock_dirty_rect = ext;
-            } else if o.locks == 1 {
+            } else {
                 o.lock_write = false;
                 o.lock_data_write = false;
                 o.lock_dirty_rect = None;
@@ -2648,7 +2648,7 @@ fn lock_bits_inner_locked(
             note_depth_upload_skipped(o.format);
             bump_data_gen(o);
             o.lock_data_write = true;
-        } else if o.locks == 1 {
+        } else {
             o.lock_data_write = false;
         }
         let no_dirty =
@@ -2666,7 +2666,7 @@ fn lock_bits_inner_locked(
             if o.parent != 0 && o.pool != D3DPOOL_DEFAULT {
                 propagate_mip_dirty = Some((o.parent, r));
             }
-        } else if o.locks == 1 {
+        } else {
             o.lock_write = false;
             o.lock_dirty_rect = None;
         }
@@ -3226,7 +3226,7 @@ fn lock_box_locked(
         if !read_only {
             bump_data_gen(o);
             o.lock_data_write = true;
-        } else if o.locks == 1 {
+        } else {
             o.lock_data_write = false;
         }
         let no_dirty =
@@ -3235,7 +3235,7 @@ fn lock_box_locked(
             mark_dirty(o);
             o.lock_write = true;
             o.lock_dirty_rect = None;
-        } else if o.locks == 1 {
+        } else {
             o.lock_write = false;
             o.lock_dirty_rect = None;
         }

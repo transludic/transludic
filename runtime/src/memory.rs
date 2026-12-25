@@ -1110,10 +1110,15 @@ pub(crate) mod test_hooks {
     pub fn get(c: &'static LocalKey<Cell<u32>>) -> u32 {
         c.with(|c| c.get())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Memory;
 
     #[test]
     fn read_wstr_out_of_bounds_returns_empty() {
-        let mut mem = super::Memory::leak_new(0x10000);
+        let mut mem = Memory::leak_new(0x10000);
         mem.null_page = false;
         assert!(mem.read_wstr(0xffff_fffe).is_empty());
         assert!(mem.read_wstr(0x10000).is_empty());
