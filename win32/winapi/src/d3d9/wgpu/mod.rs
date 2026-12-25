@@ -290,28 +290,28 @@ pub(super) fn sub_rect(
     r: [u32; 4],
     blocks: bool,
 ) -> Option<SubRect> {
-    let (block, bytes) = super::format_block(format);
+    let (bw, bh, bytes) = super::format_block_dim(format);
     let [l, t, rr, b] = r;
     if l >= rr || t >= b || rr > size.0 || b > size.1 || (l, t, rr, b) == (0, 0, size.0, size.1) {
         return None;
     }
     // (From guest sizes and a locked rect: computed checked, an overflow uploading the level whole.)
-    let (bl, bt) = (l / block, t / block);
-    let (bw, bh) = (
-        rr.div_ceil(block).checked_sub(bl)?,
-        b.div_ceil(block).checked_sub(bt)?,
+    let (bl, bt) = (l.checked_div(bw)?, t.checked_div(bh)?);
+    let (bw_cnt, bh_cnt) = (
+        rr.div_ceil(bw).checked_sub(bl)?,
+        b.div_ceil(bh).checked_sub(bt)?,
     );
     let offset = bt.checked_mul(pitch)?.checked_add(bl.checked_mul(bytes)?)?;
-    let len = bh
+    let len = bh_cnt
         .checked_sub(1)?
         .checked_mul(pitch)?
-        .checked_add(bw.checked_mul(bytes)?)?;
+        .checked_add(bw_cnt.checked_mul(bytes)?)?;
     let region = if blocks {
         [
-            bl.checked_mul(block)?,
-            bt.checked_mul(block)?,
-            bw.checked_mul(block)?,
-            bh.checked_mul(block)?,
+            bl.checked_mul(bw)?,
+            bt.checked_mul(bh)?,
+            bw_cnt.checked_mul(bw)?,
+            bh_cnt.checked_mul(bh)?,
         ]
     } else {
         [l, t, rr.checked_sub(l)?, b.checked_sub(t)?]
@@ -320,8 +320,21 @@ pub(super) fn sub_rect(
         region,
         offset,
         len,
-        rows: bh,
+        rows: bh_cnt,
     })
+}
+
+/// Overlay `def cN` constants into the float-constant slice `base..base + n` of a uniform block,
+/// ignoring any `def cN` with `N >= n` so adjacent `ints`/`bools` slots are never overwritten.
+pub(super) fn overlay_defs(b: &mut [[u32; 4]], base: usize, n: usize, defs: &[(u16, [u32; 4])]) {
+    for &(idx, bits) in defs {
+        let idx = idx as usize;
+        if idx < n
+            && let Some(slot) = b.get_mut(base.saturating_add(idx))
+        {
+            *slot = bits;
+        }
+    }
 }
 
 /// The inverse of a 4x4 matrix (Direct3D's row-major layout, as `transforms` holds it), None
@@ -2550,11 +2563,7 @@ impl Gpu {
                     b[l.c as usize + k] = c.map(f32::to_bits);
                 }
                 if let Some(m) = self.modules.get(&key) {
-                    for &(idx, bits) in &m.defs {
-                        if let Some(slot) = b.get_mut((l.c as usize).saturating_add(idx as usize)) {
-                            *slot = bits;
-                        }
-                    }
+                    overlay_defs(&mut b, l.c as usize, n, &m.defs);
                 }
                 if let Some(i) = l.ints {
                     for (k, c) in st.vs_const_i.iter().take(16).enumerate() {
@@ -2714,11 +2723,7 @@ impl Gpu {
                     b[l.c as usize + k] = c.map(f32::to_bits);
                 }
                 if let Some(m) = self.modules.get(&key) {
-                    for &(idx, bits) in &m.defs {
-                        if let Some(slot) = b.get_mut((l.c as usize).saturating_add(idx as usize)) {
-                            *slot = bits;
-                        }
-                    }
+                    overlay_defs(&mut b, l.c as usize, n, &m.defs);
                 }
                 if let Some(i) = l.ints {
                     for (k, c) in st.ps_const_i.iter().take(16).enumerate() {

@@ -275,6 +275,9 @@ pub struct Surf {
     pub flip_chain_start: bool,
     /// True if DDSD_BACKBUFFERCOUNT should be reported/updated on this surface.
     pub has_back_count: bool,
+    /// IDirectDrawSurface7::SetPriority / SetLOD stored values.
+    pub priority: u32,
+    pub lod: u32,
 }
 
 /// Surf::ifaces: handed out as an IDirectDrawSurface (DDSCAPS, 4 bytes).

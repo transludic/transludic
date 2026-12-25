@@ -1111,6 +1111,7 @@ pub fn set_render_state(ctx: &mut Context, id: u32, state: u32, value: u32) -> u
                     d.texture_handle = 0;
                 }
                 crate::d3d9::lock().textures.remove(&0);
+                fixup_texture_alpha_op(id);
                 return D3D_OK;
             }
             let Some(addr) = super::texture::by_handle(value) else {
@@ -1120,6 +1121,7 @@ pub fn set_render_state(ctx: &mut Context, id: u32, state: u32, value: u32) -> u
                 d.textures[0] = addr;
                 d.texture_handle = value;
             }
+            fixup_texture_alpha_op(id);
             D3D_OK
         }
         RS_TEXTUREMAPBLEND => {

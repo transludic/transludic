@@ -1620,7 +1620,7 @@ pub fn format_block_dim(format: u32) -> (u32, u32, u32) {
         D3DFMT_DXT2 | D3DFMT_DXT3 | D3DFMT_DXT4 | D3DFMT_DXT5 => (4, 4, 16),
         D3DFMT_UYVY | D3DFMT_YUY2 | D3DFMT_R8G8_B8G8 | D3DFMT_G8R8_G8B8 => (2, 1, 4),
         20 => (1, 1, 3),
-        21 | 22 | 31 | 32 | 33 | 34 | 35 | 62 | 63 | 64 | 67 | 71 | 75 | 77 | 79 | 82 | 83
+        21 | 22 | 31 | 32 | 33 | 34 | 35 | 62 | 63 | 64 | 67 | 71 | 75 | 77 | 79 | 82 | 83 | 84
         | 102 | 112 | 114 => (1, 1, 4),
         23..=27 | 29 | 30 | 40 | 51 | 60 | 61 | 70 | 73 | 80 | 81 | 101 | 111 => (1, 1, 2),
         28 | 41 | 50 | 52 => (1, 1, 1),
@@ -10741,6 +10741,8 @@ mod tests_d3d9_cs;
 mod tests_d3d9_replica;
 #[cfg(test)]
 mod tests_dirty_lod_stretch;
+#[cfg(test)]
+mod tests_dx_review;
 #[cfg(test)]
 mod tests_fog_caps;
 #[cfg(test)]

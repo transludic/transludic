@@ -1425,7 +1425,7 @@ pub mod IDirectDrawSurface4 {
         }
         // DirectX 3's flipping chains built by hand (Wine: ddraw_surface_attach_surface's
         // surface_attachable_for_flip branch).
-        if for_flip {
+        if t.v1 && for_flip {
             if t.caps & DDSCAPS_PRIMARYSURFACE != 0 && lock().exclusive_owner == 0 {
                 return DDERR_NOEXCLUSIVEMODE;
             }
@@ -2129,40 +2129,62 @@ pub mod IDirectDrawSurface4 {
     /// HRESULT (DWORD dwPriority) — IDirectDrawSurface7 slot 45.
     // Wine: dlls/ddraw/surface.c ddraw_surface7_SetPriority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _priority: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, priority: u32) -> u32 {
         note("IDirectDrawSurface4::SetPriority");
+        if let Some(s) = lock().surfaces.get_mut(&this) {
+            s.priority = priority;
+        }
+        if priority != 0 {
+            crate::faked::faked!(
+                kind: "ignores",
+                "d3d6",
+                "IDirectDrawSurface7::SetPriority: priority stored but unused for eviction"
+            );
+        }
         DD_OK
     }
 
     /// HRESULT (LPDWORD lpdwPriority) — IDirectDrawSurface7 slot 46.
     // Wine: dlls/ddraw/surface.c ddraw_surface7_GetPriority
     #[win32_derive::dllexport]
-    pub fn GetPriority(ctx: &mut Context, _this: u32, priority: u32) -> u32 {
+    pub fn GetPriority(ctx: &mut Context, this: u32, priority: u32) -> u32 {
         note("IDirectDrawSurface4::GetPriority");
         if priority == 0 {
             return DDERR_INVALIDPARAMS;
         }
-        out_ptr(ctx, priority, 0);
+        let v = surf(this).map_or(0, |s| s.priority);
+        out_ptr(ctx, priority, v);
         DD_OK
     }
 
     /// HRESULT (DWORD dwMaxLOD) — IDirectDrawSurface7 slot 47.
     // Wine: dlls/ddraw/surface.c ddraw_surface7_SetLOD
     #[win32_derive::dllexport]
-    pub fn SetLOD(_ctx: &mut Context, _this: u32, _lod: u32) -> u32 {
+    pub fn SetLOD(_ctx: &mut Context, this: u32, lod: u32) -> u32 {
         note("IDirectDrawSurface4::SetLOD");
+        if let Some(s) = lock().surfaces.get_mut(&this) {
+            s.lod = lod;
+        }
+        if lod != 0 {
+            crate::faked::faked!(
+                kind: "ignores",
+                "d3d6",
+                "IDirectDrawSurface7::SetLOD: max LOD stored but not applied to d3d6 sampling"
+            );
+        }
         DD_OK
     }
 
     /// HRESULT (LPDWORD lpdwMaxLOD) — IDirectDrawSurface7 slot 48.
     // Wine: dlls/ddraw/surface.c ddraw_surface7_GetLOD
     #[win32_derive::dllexport]
-    pub fn GetLOD(ctx: &mut Context, _this: u32, lod: u32) -> u32 {
+    pub fn GetLOD(ctx: &mut Context, this: u32, lod: u32) -> u32 {
         note("IDirectDrawSurface4::GetLOD");
         if lod == 0 {
             return DDERR_INVALIDPARAMS;
         }
-        out_ptr(ctx, lod, 0);
+        let v = surf(this).map_or(0, |s| s.lod);
+        out_ptr(ctx, lod, v);
         DD_OK
     }
 }

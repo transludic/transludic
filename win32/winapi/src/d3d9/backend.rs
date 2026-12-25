@@ -1318,21 +1318,25 @@ impl Backend {
                         continue 'parts;
                     };
                     let [x, y, sw, sh] = sub.region;
-                    let packed = format::convert(&t.gl, src, pitch as usize, sw, sh, palette);
-                    unsafe {
-                        gl.compressed_tex_sub_image_2d(
-                            target,
-                            level as i32,
-                            x as i32,
-                            y as i32,
-                            sw as i32,
-                            sh as i32,
-                            t.gl.internal,
-                            glow::CompressedPixelUnpackData::Slice(&packed),
-                        );
+                    let sw = sw.min(po.width.saturating_sub(x));
+                    let sh = sh.min(po.height.saturating_sub(y));
+                    if sw > 0 && sh > 0 {
+                        let packed = format::convert(&t.gl, src, pitch as usize, sw, sh, palette);
+                        unsafe {
+                            gl.compressed_tex_sub_image_2d(
+                                target,
+                                level as i32,
+                                x as i32,
+                                y as i32,
+                                sw as i32,
+                                sh as i32,
+                                t.gl.internal,
+                                glow::CompressedPixelUnpackData::Slice(&packed),
+                            );
+                        }
+                        self.cache.active = Some(UPLOAD_UNIT);
+                        continue;
                     }
-                    self.cache.active = Some(UPLOAD_UNIT);
-                    continue;
                 }
                 // Direct3D's level is GL's: rows of blocks, tightly packed (image_size).
                 let Some(src) = gx.bytes(po.data, slice as usize) else {
@@ -1391,26 +1395,30 @@ impl Backend {
                     continue 'parts;
                 };
                 let [x, y, sw, sh] = sub.region;
-                let part_rect = format::convert(&t.gl, src, pitch as usize, sw, sh, palette);
-                unsafe {
-                    gl.tex_sub_image_2d(
-                        target,
-                        level as i32,
-                        x as i32,
-                        y as i32,
-                        sw as i32,
-                        sh as i32,
-                        t.gl.format,
-                        t.gl.ty,
-                        glow::PixelUnpackData::Slice(Some(&part_rect)),
-                    );
+                let sw = sw.min(po.width.saturating_sub(x));
+                let sh = sh.min(po.height.saturating_sub(y));
+                if sw > 0 && sh > 0 {
+                    let part_rect = format::convert(&t.gl, src, pitch as usize, sw, sh, palette);
+                    unsafe {
+                        gl.tex_sub_image_2d(
+                            target,
+                            level as i32,
+                            x as i32,
+                            y as i32,
+                            sw as i32,
+                            sh as i32,
+                            t.gl.format,
+                            t.gl.ty,
+                            glow::PixelUnpackData::Slice(Some(&part_rect)),
+                        );
+                    }
+                    if let Some(s) = self.stats.as_mut() {
+                        s.tex_uploads = s.tex_uploads.saturating_add(1);
+                        s.tex_bytes = s.tex_bytes.saturating_add(part_rect.len() as u64);
+                    }
+                    self.cache.active = Some(UPLOAD_UNIT);
+                    continue;
                 }
-                if let Some(s) = self.stats.as_mut() {
-                    s.tex_uploads = s.tex_uploads.saturating_add(1);
-                    s.tex_bytes = s.tex_bytes.saturating_add(part_rect.len() as u64);
-                }
-                self.cache.active = Some(UPLOAD_UNIT);
-                continue;
             }
             // Only the rows written (a 2D level whose rows Unlock compared).
             if let Some((y0, y1)) = rows

@@ -760,22 +760,20 @@ fn copy_rects(
             return hr;
         }
     };
-    let (block, bytes) = d3d9::format_block(sf);
-    let block = block.max(1);
+    let (bw, bh, bytes) = d3d9::format_block_dim(sf);
+    let (bw, bh) = (bw.max(1), bh.max(1));
     for &(r, p) in &copies {
-        let blocks = |v: u32| v.checked_div(block).unwrap_or(0);
-        let row_bytes = r[2]
-            .saturating_sub(r[0])
-            .div_ceil(block)
-            .saturating_mul(bytes);
-        let rows = r[3].saturating_sub(r[1]).div_ceil(block);
+        let bx = |v: u32| v.checked_div(bw).unwrap_or(0);
+        let by = |v: u32| v.checked_div(bh).unwrap_or(0);
+        let row_bytes = r[2].saturating_sub(r[0]).div_ceil(bw).saturating_mul(bytes);
+        let rows = r[3].saturating_sub(r[1]).div_ceil(bh);
         for y in 0..rows {
             let s = sbits
-                .wrapping_add(blocks(r[1]).wrapping_add(y).wrapping_mul(sp))
-                .wrapping_add(blocks(r[0]).wrapping_mul(bytes));
+                .wrapping_add(by(r[1]).wrapping_add(y).wrapping_mul(sp))
+                .wrapping_add(bx(r[0]).wrapping_mul(bytes));
             let d = dbits
-                .wrapping_add(blocks(p[1]).wrapping_add(y).wrapping_mul(dp))
-                .wrapping_add(blocks(p[0]).wrapping_mul(bytes));
+                .wrapping_add(by(p[1]).wrapping_add(y).wrapping_mul(dp))
+                .wrapping_add(bx(p[0]).wrapping_mul(bytes));
             copy_guest(ctx, d, s, row_bytes);
         }
     }
