@@ -46,6 +46,12 @@ fn create_process_validation_and_zeroes_process_info() {
                 );
                 assert_eq!(last_error(), 87, "cmdline {bad:?}");
             }
+            // Quoted tab is a filename lookup (ERROR_FILE_NOT_FOUND), not ERROR_INVALID_PARAMETER (process.c:1125).
+            let qtab = put_cstr(&mut ctx, 0x2000, "\"\t\"");
+            assert!(!CreateProcessA(
+                &mut ctx, 0, qtab, 0, 0, false, 0, 0, 0, 0, pi
+            ));
+            assert_eq!(last_error(), 2);
         },
     );
 }

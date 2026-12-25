@@ -404,7 +404,12 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
                 return Err(ERROR_INVALID_PARAMETER);
             }
             if let Some(rest) = cmd.strip_prefix('"')
-                && rest.split('"').next().unwrap_or("").trim().is_empty()
+                && rest
+                    .split('"')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(' ')
+                    .is_empty()
             {
                 return Err(ERROR_INVALID_PARAMETER);
             }
