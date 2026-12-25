@@ -114,9 +114,15 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// nothing may lock State while holding it.
 static MAPPINGS: Mutex<Mappings> = Mutex::new(Mappings::new());
 
-pub fn mappings() -> std::sync::MutexGuard<'static, Mappings> {
+pub type MappingsGuard = crate::gil::lock_audit::RankedMutexGuard<Mappings>;
+
+pub fn mappings() -> MappingsGuard {
     crate::gil::check_held("kernel32 mappings");
-    MAPPINGS.lock().unwrap()
+    let audit = crate::gil::lock_audit::push(
+        crate::gil::lock_audit::MAPPINGS_POOL_VPROT,
+        "kernel32::MAPPINGS",
+    );
+    MappingsGuard::new(MAPPINGS.lock().unwrap(), audit)
 }
 
 /// The program's image base, or `None` before init_state (unit tests without a process).
@@ -177,7 +183,7 @@ pub(super) fn lock_inline() -> Lock {
     crate::gil::check_held("kernel32 state");
     #[cfg(test)]
     LOCKS_TAKEN.set(LOCKS_TAKEN.get() + 1);
-    LockedState::from(&STATE)
+    LockedState::from_ranked(&STATE, crate::gil::lock_audit::KERNEL32, "kernel32::STATE")
 }
 
 #[cfg(test)]
