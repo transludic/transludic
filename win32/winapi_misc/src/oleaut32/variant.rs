@@ -10,8 +10,7 @@ use super::safearray::{
 };
 use super::variant_ops::VariantCopyInd;
 use super::{
-    alloc_bstr_str, ordinal6, ordinal9, ordinal10, ordinal149, ordinal150, read_bstr_string,
-    valid_vartype,
+    alloc_bstr_str, ordinal6, ordinal9, ordinal149, ordinal150, read_bstr_cstr, valid_vartype,
 };
 
 const S_OK: u32 = 0;
@@ -53,7 +52,14 @@ const VARIANT_TRUE: i16 = -1;
 const VARIANT_FALSE: i16 = 0;
 const VARIANT_NOVALUEPROP: u16 = 0x0001;
 const VARIANT_ALPHABOOL: u16 = 0x0002;
+const VARIANT_NOUSEROVERRIDE: u16 = 0x0004;
+const VARIANT_CALENDAR_HIJRI: u16 = 0x0008;
 const VARIANT_LOCALBOOL: u16 = 0x0010;
+const VARIANT_CALENDAR_THAI: u16 = 0x0020;
+const VARIANT_CALENDAR_GREGORIAN: u16 = 0x0040;
+const VARIANT_USE_NLS: u16 = 0x0080;
+const VARIANT_CALENDAR_MASK: u16 =
+    VARIANT_CALENDAR_HIJRI | VARIANT_CALENDAR_THAI | VARIANT_CALENDAR_GREGORIAN;
 
 fn rd16(ctx: &Context, at: u32) -> Option<u16> {
     crate::guest::user_bytes(&ctx.memory, at, 2)
@@ -259,354 +265,6 @@ enum Scalar {
     Bool(i16),
 }
 
-/// Parsed numeric string modeled on Wine `VarParseNumFromStr` (`NUMPRS_STD`, en-US syntax):
-/// leading/trailing whitespace, leading/trailing `+`/`-`, negative parentheses `"(5)"`,
-/// thousands separator `','`, currency `'$'`, decimal `'.'`, exponent `'e'`/`'E'`, and
-/// Basic hex/octal prefixes (`"&H"`/`"&O"`).
-struct ParsedNum {
-    neg: bool,
-    digits: Vec<u8>,
-    pwr10: i32,
-    base_shift: u8,
-}
-
-impl ParsedNum {
-    fn parse(s: &str) -> Result<Self, u32> {
-        let chars: Vec<char> = s.chars().collect();
-        let n = chars.len();
-        let mut i = 0usize;
-
-        let mut neg = false;
-        let mut seen_lead_plus = false;
-        let mut seen_lead_minus = false;
-        let mut seen_currency = false;
-        let mut seen_open_paren = false;
-        let mut had_decimal = false;
-        let mut had_leading_zero = false;
-        let mut pwr10: i32 = 0;
-
-        // Leading symbols and whitespace.
-        while let Some(&ch) = chars.get(i) {
-            if ch.is_whitespace() {
-                i = i.saturating_add(1);
-            } else if ch == ',' {
-                // Thousands separator is not allowed before the first digit.
-                return Err(DISP_E_TYPEMISMATCH);
-            } else if ch == '.' {
-                had_decimal = true;
-                i = i.saturating_add(1);
-                while chars.get(i).copied() == Some('0') {
-                    had_leading_zero = true;
-                    i = i.saturating_add(1);
-                    pwr10 = pwr10.saturating_sub(1);
-                }
-                break;
-            } else if ch == '+' && !seen_lead_plus && !seen_lead_minus {
-                seen_lead_plus = true;
-                i = i.saturating_add(1);
-            } else if ch == '-' && !seen_lead_plus && !seen_lead_minus {
-                seen_lead_minus = true;
-                neg = true;
-                i = i.saturating_add(1);
-            } else if ch == '$' && !seen_currency {
-                seen_currency = true;
-                i = i.saturating_add(1);
-            } else if ch == '(' && !seen_open_paren {
-                seen_open_paren = true;
-                i = i.saturating_add(1);
-            } else {
-                break;
-            }
-        }
-
-        // Optional Basic hex (&H) or octal (&O) prefix (not after currency or decimal).
-        let mut base_shift: u8 = 0;
-        if !seen_currency
-            && !had_decimal
-            && chars.get(i).copied() == Some('&')
-            && let Some(tag) = chars.get(i.saturating_add(1)).copied()
-        {
-            if tag == 'H' || tag == 'h' {
-                base_shift = 4;
-                i = i.saturating_add(2);
-            } else if tag == 'O' || tag == 'o' {
-                base_shift = 3;
-                i = i.saturating_add(2);
-            }
-        }
-
-        // Strip leading zeros.
-        while chars.get(i).copied() == Some('0') {
-            had_leading_zero = true;
-            i = i.saturating_add(1);
-        }
-
-        const MAX_DIGITS: usize = 64;
-        let mut digits: Vec<u8> = Vec::new();
-        let mut had_exp = false;
-        let mut in_exp = false;
-        let mut exp_neg = false;
-        let mut exp_sign_seen = false;
-
-        while let Some(&ch) = chars.get(i) {
-            if base_shift == 4 {
-                if let Some(d) = ch.to_digit(16) {
-                    if digits.len() >= MAX_DIGITS {
-                        return Err(DISP_E_OVERFLOW);
-                    }
-                    digits.push(d as u8);
-                    i = i.saturating_add(1);
-                } else {
-                    break;
-                }
-            } else if base_shift == 3 {
-                if let Some(d) = ch.to_digit(8) {
-                    if digits.len() >= MAX_DIGITS {
-                        return Err(DISP_E_OVERFLOW);
-                    }
-                    digits.push(d as u8);
-                    i = i.saturating_add(1);
-                } else {
-                    break;
-                }
-            } else if let Some(d) = ch.to_digit(10) {
-                if in_exp {
-                    let mut exp_val: i64 = 0;
-                    while let Some(&ec) = chars.get(i) {
-                        let Some(ed) = ec.to_digit(10) else {
-                            break;
-                        };
-                        exp_val = exp_val
-                            .saturating_mul(10)
-                            .saturating_add(i64::from(ed))
-                            .min(1_000_000);
-                        i = i.saturating_add(1);
-                    }
-                    let signed_exp = if exp_neg {
-                        exp_val.wrapping_neg()
-                    } else {
-                        exp_val
-                    };
-                    pwr10 = pwr10.saturating_add(signed_exp as i32);
-                    in_exp = false;
-                    // Exponent ends the numeric body.
-                    break;
-                } else {
-                    if digits.len() >= MAX_DIGITS {
-                        if !had_decimal {
-                            pwr10 = pwr10.saturating_add(1);
-                        }
-                    } else {
-                        if had_decimal {
-                            pwr10 = pwr10.saturating_sub(1);
-                        }
-                        digits.push(d as u8);
-                    }
-                    i = i.saturating_add(1);
-                }
-            } else if in_exp && !exp_sign_seen && (ch == '+' || ch == '-') {
-                exp_sign_seen = true;
-                exp_neg = ch == '-';
-                i = i.saturating_add(1);
-            } else if ch == ',' && !in_exp && !had_exp {
-                i = i.saturating_add(1);
-            } else if ch == '.' && !had_decimal && !had_exp {
-                had_decimal = true;
-                i = i.saturating_add(1);
-                if digits.is_empty() {
-                    while chars.get(i).copied() == Some('0') {
-                        had_leading_zero = true;
-                        i = i.saturating_add(1);
-                        pwr10 = pwr10.saturating_sub(1);
-                    }
-                }
-            } else if (ch == 'e' || ch == 'E')
-                && !seen_currency
-                && !had_exp
-                && (!digits.is_empty() || had_leading_zero)
-            {
-                had_exp = true;
-                in_exp = true;
-                i = i.saturating_add(1);
-            } else {
-                break;
-            }
-        }
-
-        if in_exp {
-            return Err(DISP_E_TYPEMISMATCH);
-        }
-        if digits.is_empty() && had_leading_zero {
-            digits.push(0);
-            pwr10 = 0;
-        }
-        if digits.is_empty() {
-            return Err(DISP_E_TYPEMISMATCH);
-        }
-
-        if base_shift == 0 {
-            while digits.len() > 1 && digits.last().copied() == Some(0) {
-                digits.pop();
-                pwr10 = pwr10.saturating_add(1);
-            }
-            if digits.len() == 1 && digits.first().copied() == Some(0) {
-                pwr10 = 0;
-            }
-        } else {
-            pwr10 = 0;
-        }
-
-        // Trailing symbols and whitespace.
-        let mut seen_trail_sign = false;
-        let mut seen_close_paren = false;
-        while let Some(&ch) = chars.get(i) {
-            if ch.is_whitespace() || (ch == ',' && base_shift == 0) {
-                i = i.saturating_add(1);
-            } else if ch == '+' && !seen_lead_plus && !seen_lead_minus && !seen_trail_sign {
-                seen_trail_sign = true;
-                i = i.saturating_add(1);
-            } else if ch == '-' && !seen_lead_plus && !seen_lead_minus && !seen_trail_sign {
-                seen_trail_sign = true;
-                neg = true;
-                i = i.saturating_add(1);
-            } else if ch == ')' && seen_open_paren && !seen_close_paren {
-                seen_close_paren = true;
-                neg = true;
-                i = i.saturating_add(1);
-            } else if ch == '$' && !seen_currency && base_shift == 0 {
-                seen_currency = true;
-                i = i.saturating_add(1);
-            } else {
-                break;
-            }
-        }
-
-        if seen_open_paren && !seen_close_paren {
-            return Err(DISP_E_TYPEMISMATCH);
-        }
-        if i != n {
-            return Err(DISP_E_TYPEMISMATCH);
-        }
-
-        Ok(Self {
-            neg,
-            digits,
-            pwr10,
-            base_shift,
-        })
-    }
-
-    fn to_hex_or_oct_u64(&self) -> Result<u64, u32> {
-        let shift = u32::from(self.base_shift);
-        let mut acc: u64 = 0;
-        for &d in &self.digits {
-            if acc > (u64::MAX >> shift) {
-                return Err(DISP_E_OVERFLOW);
-            }
-            acc = (acc << shift) | u64::from(d);
-        }
-        Ok(acc)
-    }
-
-    fn to_f64(&self) -> Result<f64, u32> {
-        if self.base_shift != 0 {
-            let u = self.to_hex_or_oct_u64()?;
-            let v = u as f64;
-            return Ok(if self.neg && u != 0 { -v } else { v });
-        }
-        if self.digits.len() == 1 && self.digits.first().copied() == Some(0) {
-            return Ok(0.0);
-        }
-        let top_exp = i64::from(self.pwr10)
-            .saturating_add(self.digits.len() as i64)
-            .saturating_sub(1);
-        if top_exp > 309 {
-            return Err(DISP_E_OVERFLOW);
-        }
-        if top_exp < -325 {
-            return Ok(0.0);
-        }
-        let mut ascii = String::with_capacity(self.digits.len().saturating_add(16));
-        if self.neg {
-            ascii.push('-');
-        }
-        for &d in &self.digits {
-            ascii.push((b'0'.wrapping_add(d)) as char);
-        }
-        if self.pwr10 != 0 {
-            ascii.push('e');
-            ascii.push_str(&self.pwr10.to_string());
-        }
-        let v = ascii.parse::<f64>().map_err(|_| DISP_E_TYPEMISMATCH)?;
-        if v.is_finite() {
-            Ok(v)
-        } else {
-            Err(DISP_E_OVERFLOW)
-        }
-    }
-
-    fn to_scalar(&self) -> Result<Scalar, u32> {
-        if self.base_shift != 0 {
-            let u = self.to_hex_or_oct_u64()?;
-            if self.neg {
-                let abs_min = (i64::MAX as u64).wrapping_add(1);
-                if u == abs_min {
-                    return Ok(Scalar::I64(i64::MIN));
-                }
-                if u <= i64::MAX as u64 {
-                    return Ok(Scalar::I64((u as i64).wrapping_neg()));
-                }
-                return Err(DISP_E_OVERFLOW);
-            }
-            return Ok(if u <= i64::MAX as u64 {
-                Scalar::I64(u as i64)
-            } else {
-                Scalar::U64(u)
-            });
-        }
-        if self.digits.len() == 1 && self.digits.first().copied() == Some(0) {
-            return Ok(Scalar::I64(0));
-        }
-        if self.pwr10 >= 0 && i64::from(self.pwr10).saturating_add(self.digits.len() as i64) <= 20 {
-            let mut mag: u128 = 0;
-            for &d in &self.digits {
-                mag = mag.saturating_mul(10).saturating_add(u128::from(d));
-            }
-            for _ in 0..self.pwr10 {
-                mag = mag.saturating_mul(10);
-            }
-            if !self.neg && mag <= u128::from(u64::MAX) {
-                let u = mag as u64;
-                return Ok(if u <= i64::MAX as u64 {
-                    Scalar::I64(u as i64)
-                } else {
-                    Scalar::U64(u)
-                });
-            }
-            let abs_min = u128::from(i64::MAX as u64).saturating_add(1);
-            if self.neg && mag <= abs_min {
-                let v = if mag == abs_min {
-                    i64::MIN
-                } else {
-                    (mag as i64).wrapping_neg()
-                };
-                return Ok(Scalar::I64(v));
-            }
-        }
-        self.to_f64().map(Scalar::F64)
-    }
-}
-
-/// Shared OLE number string parser for `VarCmp` (returns `DISP_E_OVERFLOW` on overflow such as
-/// `"1e400"`, `DISP_E_TYPEMISMATCH` on invalid syntax).
-pub(super) fn parse_ole_number_f64(s: &str) -> Result<f64, u32> {
-    ParsedNum::parse(s)?.to_f64()
-}
-
-fn parse_bstr_number(s: &str) -> Result<Scalar, u32> {
-    ParsedNum::parse(s)?.to_scalar()
-}
-
 /// Shared real-to-BSTR formatter matching Wine `VARIANT_BstrFromReal` (`VarBstrFromR4` uses 7
 /// significant digits, `VarBstrFromR8` uses 15): behaves like C `%.7G`/`%.15G` with round-half-up
 /// on ties, expands scientific notation to fixed-point when `|exp| + extra_decimals < sig_digits`,
@@ -615,14 +273,30 @@ fn parse_bstr_number(s: &str) -> Result<Scalar, u32> {
 // Wine: dlls/oleaut32/vartype.c VARIANT_BstrFromReal
 pub(super) fn format_real_bstr(val: f64, sig_digits: usize) -> String {
     if !val.is_finite() {
-        return format!("{val}");
+        // Wine dlls/oleaut32/vartype.c VARIANT_BstrFromReal delegates to UCRT _swprintf_l("%.*G")
+        // (dlls/msvcrt/printf.h pf_output_special_fp): "INF", "-INF", "NAN", "-NAN(IND)".
+        if val.is_nan() {
+            return if val.is_sign_negative() {
+                "-NAN(IND)".to_string()
+            } else {
+                "NAN".to_string()
+            };
+        }
+        return if val.is_sign_negative() {
+            "-INF".to_string()
+        } else {
+            "INF".to_string()
+        };
     }
     if val == 0.0 {
         return "0".to_string();
     }
     let prec = sig_digits.max(1);
     let neg = val.is_sign_negative();
-    let sci = format!("{:E}", val.abs());
+    // Format enough exact decimal digits (81 sig digits, well past the worst-case binary64
+    // distance to a 15-digit midpoint) so we round half-up ONCE at `prec` without double-rounding
+    // from Rust's 17-digit shortest form.
+    let sci = format!("{:.80E}", val.abs());
     let Some((mant_str, exp_str)) = sci.split_once('E') else {
         return sci;
     };
@@ -727,19 +401,21 @@ pub(super) fn format_real_bstr(val: f64, sig_digits: usize) -> String {
 }
 
 fn parse_bstr_bool(s: &str) -> Result<bool, u32> {
-    let t = s.trim();
-    if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("#true#") {
+    // Wine dlls/oleaut32/vartype.c VarBoolFromStr: try VarR8FromStr first; on
+    // DISP_E_TYPEMISMATCH check exact "#TRUE#"/"#FALSE#" (case-sensitive) and
+    // "true"/"false" (case-insensitive, without trimming whitespace).
+    match super::numparse_wine::parse_num_f64(s) {
+        Ok(v) => return Ok(v != 0.0),
+        Err(DISP_E_TYPEMISMATCH) => {}
+        Err(hr) => return Err(hr),
+    }
+    if s == "#TRUE#" || s.eq_ignore_ascii_case("true") {
         return Ok(true);
     }
-    if t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("#false#") {
+    if s == "#FALSE#" || s.eq_ignore_ascii_case("false") {
         return Ok(false);
     }
-    match parse_bstr_number(t)? {
-        Scalar::I64(v) => Ok(v != 0),
-        Scalar::U64(v) => Ok(v != 0),
-        Scalar::F64(v) => Ok(v != 0.0),
-        Scalar::Bool(b) => Ok(b != 0),
-    }
+    Err(DISP_E_TYPEMISMATCH)
 }
 
 fn read_scalar(ctx: &Context, src_vt: u16, raw: &[u8; 16], want_bool: bool) -> Result<Scalar, u32> {
@@ -758,12 +434,12 @@ fn read_scalar(ctx: &Context, src_vt: u16, raw: &[u8; 16], want_bool: bool) -> R
         VT_R8 => Ok(Scalar::F64(f64::from_bits(p))),
         VT_BOOL => Ok(Scalar::Bool(p as u16 as i16)),
         VT_BSTR => {
-            let s = read_bstr_string(ctx, p as u32).ok_or(E_INVALIDARG)?;
+            let s = read_bstr_cstr(ctx, p as u32).ok_or(E_INVALIDARG)?;
             if want_bool {
                 parse_bstr_bool(&s)
                     .map(|b| Scalar::Bool(if b { VARIANT_TRUE } else { VARIANT_FALSE }))
             } else {
-                parse_bstr_number(&s)
+                super::numparse_wine::parse_num_f64(&s).map(Scalar::F64)
             }
         }
         VT_NULL | VT_ERROR | VT_UNKNOWN | VT_RECORD => Err(DISP_E_TYPEMISMATCH),
@@ -1077,12 +753,10 @@ pub fn VariantChangeTypeEx(
         if pvargDest == pvargSrc && orig_src_vt & VT_BYREF == 0 {
             return S_OK;
         }
-        if orig_src_vt & VT_BYREF == 0 {
-            return ordinal10(ctx, pvargDest, pvargSrc);
-        }
-        // Source was VT_BYREF of same type: make a full owned copy into a separate temporary
-        // first (VariantCopyInd) so a VT_BYREF pointing into pvargDest's own BSTR/interface
-        // slot isn't freed before it is copied.
+        // Always make a full owned copy into a separate temporary first (matching Wine
+        // VariantCopyInd into vSrcDeref) before clearing pvargDest, so neither a VT_BYREF
+        // pointing into pvargDest nor a by-value source inside pvargDest's own SAFEARRAY
+        // can be freed before it is copied (M1, X2).
         let Some(tmp) = crate::kernel32::lock()
             .process_heap
             .try_alloc(&mut ctx.memory, 16)
@@ -1150,8 +824,34 @@ pub fn VariantChangeTypeEx(
         return commit_dest(ctx, pvargDest, make_var(vt, bits), |_| {});
     }
 
-    // Log once when a non-English LCID is passed to a string-formatting or string-parsing coercion.
-    if is_non_english_lcid(lcid) && (src_vt == VT_BSTR || vt == VT_BSTR) {
+    // Log once when ignored flags or a non-English LCID (for real/date/currency string
+    // conversions where locale actually changes formatting/parsing) are passed (X12).
+    if (wFlags & VARIANT_USE_NLS) != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VariantChangeTypeEx: VARIANT_USE_NLS flag ignored"
+        );
+    }
+    if (wFlags & VARIANT_NOUSEROVERRIDE) != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VariantChangeTypeEx: VARIANT_NOUSEROVERRIDE flag ignored"
+        );
+    }
+    if (wFlags & VARIANT_CALENDAR_MASK) != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VariantChangeTypeEx: VARIANT_CALENDAR_* flag ignored"
+        );
+    }
+    if is_non_english_lcid(lcid)
+        && (src_vt == VT_BSTR || vt == VT_BSTR)
+        && (matches!(src_vt, VT_R4 | VT_R8 | VT_DATE | VT_CY)
+            || matches!(vt, VT_R4 | VT_R8 | VT_DATE | VT_CY))
+    {
         crate::faked::faked!(
             kind: "flag",
             "oleaut32",
@@ -1168,6 +868,48 @@ pub fn VariantChangeTypeEx(
         return commit_dest(ctx, pvargDest, make_var(VT_BSTR, u64::from(bstr)), |ctx| {
             ordinal6(ctx, bstr);
         });
+    }
+
+    // Unimplemented target types must log and refuse BEFORE reading/parsing the source so
+    // non-numeric date strings ("1/1/2001" -> VT_DATE) and interface conversions
+    // (VT_UNKNOWN -> VT_DISPATCH) are never refused silently (X3).
+    if matches!(vt, VT_CY | VT_DATE | VT_DECIMAL | VT_DISPATCH | VT_UNKNOWN) {
+        crate::faked::faked!(
+            kind: "refused",
+            "oleaut32",
+            "VariantChangeTypeEx: coercion to VT_CY/VT_DATE/VT_DECIMAL/VT_DISPATCH/VT_UNKNOWN not implemented"
+        );
+        return DISP_E_TYPEMISMATCH;
+    }
+
+    // Source is VT_BSTR -> numeric target: dispatch directly to Wine's VarParseNumFromStr +
+    // VarNumFromParseNum port so hex/octal bit patterns, Dutch rounding, and VT_R4 underflow
+    // match Wine exactly.
+    if src_vt == VT_BSTR
+        && matches!(
+            vt,
+            VT_I1
+                | VT_UI1
+                | VT_I2
+                | VT_UI2
+                | VT_I4
+                | VT_UI4
+                | VT_I8
+                | VT_UI8
+                | VT_INT
+                | VT_UINT
+                | VT_R4
+                | VT_R8
+        )
+    {
+        let Some(s) = read_bstr_cstr(ctx, var_u32(&deref, 8)) else {
+            return E_INVALIDARG;
+        };
+        let payload = match super::numparse_wine::parse_num_for_vt(&s, vt) {
+            Ok(p) => p,
+            Err(hr) => return hr,
+        };
+        return commit_dest(ctx, pvargDest, make_var(vt, payload), |_| {});
     }
 
     // Target is numeric or VT_BOOL.
@@ -1231,14 +973,6 @@ pub fn VariantChangeTypeEx(
                 Scalar::Bool(b) => b != 0,
             };
             u64::from((if b { VARIANT_TRUE } else { VARIANT_FALSE }) as u16)
-        }
-        VT_CY | VT_DATE | VT_DECIMAL | VT_DISPATCH | VT_UNKNOWN => {
-            crate::faked::faked!(
-                kind: "refused",
-                "oleaut32",
-                "VariantChangeTypeEx: coercion to VT_CY/VT_DATE/VT_DECIMAL/VT_DISPATCH/VT_UNKNOWN not implemented"
-            );
-            return DISP_E_TYPEMISMATCH;
         }
         _ => return DISP_E_TYPEMISMATCH,
     };

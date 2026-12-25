@@ -11,6 +11,7 @@ mod date;
 pub use date::*;
 mod errorinfo;
 pub use errorinfo::*;
+mod numparse_wine;
 mod safearray;
 pub use safearray::*;
 mod variant;
@@ -194,6 +195,13 @@ pub(super) fn read_bstr_string(ctx: &Context, bstr: u32) -> Option<String> {
         .map(u16::from_le_bytes)
         .collect();
     Some(String::from_utf16_lossy(&units))
+}
+
+/// Read a guest BSTR truncated at the first NUL unit, for numeric and boolean string parsing
+/// (Wine `VarParseNumFromStr` / `VarBoolFromStr` walk the `const OLECHAR*` until `'\0'`).
+pub(super) fn read_bstr_cstr(ctx: &Context, bstr: u32) -> Option<String> {
+    let s = read_bstr_string(ctx, bstr)?;
+    Ok::<_, ()>(s.split('\0').next().unwrap_or("").to_string()).ok()
 }
 
 /// VariantInit (ordinal 8): VT_EMPTY.

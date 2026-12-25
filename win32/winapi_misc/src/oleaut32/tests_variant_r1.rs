@@ -22,6 +22,7 @@ const VT_I2: u16 = 2;
 const VT_I4: u16 = 3;
 const VT_R4: u16 = 4;
 const VT_R8: u16 = 5;
+const VT_DATE: u16 = 7;
 const VT_BSTR: u16 = 8;
 const VT_DISPATCH: u16 = 9;
 const VT_ERROR: u16 = 10;
@@ -37,10 +38,14 @@ const VT_UI8: u16 = 21;
 const VT_INT: u16 = 22;
 const VT_UINT: u16 = 23;
 const VT_RECORD: u16 = 36;
+const VT_ARRAY: u16 = 0x2000;
 const VT_BYREF: u16 = 0x4000;
 const VT_RESERVED: u16 = 0x8000;
 const VARIANT_NOVALUEPROP: u16 = 0x0001;
+const VARIANT_NOUSEROVERRIDE: u16 = 0x0004;
 const VARIANT_LOCALBOOL: u16 = 0x0010;
+const VARIANT_CALENDAR_THAI: u16 = 0x0020;
+const VARIANT_USE_NLS: u16 = 0x0080;
 const VARCMP_EQ: u32 = 1;
 
 fn make_bstr(ctx: &mut Context, s: &str) -> u32 {
@@ -505,11 +510,35 @@ fn m12_faked_diagnostics_for_ignored_lcid_flags_and_byref_record() {
             let mut ctx = setup();
             ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
 
-            // Non-English LCID (Spanish 0x0c0a) on VariantChangeTypeEx(VT_I4 -> VT_BSTR).
+            // X12: non-English LCID on whole-number -> BSTR must NOT log (locale doesn't affect
+            // integers), whereas float -> BSTR DOES log, and VARIANT_USE_NLS /
+            // VARIANT_NOUSEROVERRIDE / VARIANT_CALENDAR_* flags each log.
             ctx.memory
                 .write::<[u32; 4]>(VAL, [u32::from(VT_I4), 0, 42, 0]);
             assert_eq!(
-                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0x0c0a, 0, VT_BSTR),
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0x0407, 0, VT_BSTR),
+                S_OK
+            );
+            assert_eq!(VariantClear(&mut ctx, OUT), S_OK);
+            assert!(
+                !crate::faked::snapshot().iter().any(|(_, area, what, _)| {
+                    *area == "oleaut32" && what.contains("non-English LCID")
+                }),
+                "whole-number -> BSTR must not emit non-English LCID faked!"
+            );
+
+            ctx.memory.write::<[u32; 4]>(VAL, [0; 4]);
+            ctx.memory.write::<u16>(VAL, VT_R8);
+            ctx.memory.write::<f64>(VAL.wrapping_add(8), 1.5);
+            assert_eq!(
+                VariantChangeTypeEx(
+                    &mut ctx,
+                    OUT,
+                    VAL,
+                    0x0c0a,
+                    VARIANT_USE_NLS | VARIANT_NOUSEROVERRIDE | VARIANT_CALENDAR_THAI,
+                    VT_BSTR
+                ),
                 S_OK
             );
             assert_eq!(VariantClear(&mut ctx, OUT), S_OK);
@@ -548,7 +577,10 @@ fn m12_faked_diagnostics_for_ignored_lcid_flags_and_byref_record() {
 
             let snap = crate::faked::snapshot();
             for needle in [
-                "VariantChangeTypeEx",
+                "non-English LCID",
+                "VARIANT_USE_NLS",
+                "VARIANT_NOUSEROVERRIDE",
+                "VARIANT_CALENDAR_",
                 "VarBstrFromBool",
                 "VT_RECORD|VT_BYREF",
                 "VarUdateFromDate",
@@ -560,6 +592,272 @@ fn m12_faked_diagnostics_for_ignored_lcid_flags_and_byref_record() {
                     "expected faked! entry containing {needle}"
                 );
             }
+        },
+    );
+}
+
+#[test]
+fn x4_x6_x14_numparse_hex_octal_nul_bool_and_edge_cases() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::x4_x6_x14_numparse_hex_octal_nul_bool_and_edge_cases"
+        ),
+        || {
+            let mut ctx = setup();
+            ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
+
+            // X4: hex/octal strings with top bit set copy bit pattern into signed integer types
+            // and ignore leading minus sign (Wine VarNumFromParseNum).
+            let set_bstr = |ctx: &mut Context, text: &str| {
+                let b = make_bstr(ctx, text);
+                ctx.memory
+                    .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, b, 0]);
+            };
+
+            set_bstr(&mut ctx, "&HFFFFFFFF");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I4), S_OK);
+            assert_eq!(ctx.memory.read::<i32>(OUT.wrapping_add(8)), -1);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            set_bstr(&mut ctx, "&HFFFF");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I2), S_OK);
+            assert_eq!(ctx.memory.read::<i16>(OUT.wrapping_add(8)), -1);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            set_bstr(&mut ctx, "&HFF");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I1), S_OK);
+            assert_eq!(ctx.memory.read::<i8>(OUT.wrapping_add(8)), -1);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            set_bstr(&mut ctx, "&O377");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I1), S_OK);
+            assert_eq!(ctx.memory.read::<i8>(OUT.wrapping_add(8)), -1);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            set_bstr(&mut ctx, "-&H10");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I4), S_OK);
+            assert_eq!(ctx.memory.read::<i32>(OUT.wrapping_add(8)), 16);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            set_bstr(&mut ctx, "&H80000000");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R8), S_OK);
+            assert_eq!(
+                ctx.memory.read::<f64>(OUT.wrapping_add(8)),
+                -2_147_483_648.0
+            );
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            // X6: BSTR whose counted length includes a trailing NUL (e.g. SysAllocStringLen
+            // with MultiByteToWideChar(-1) count) parses cleanly for numbers and booleans.
+            let nul_num = make_bstr(&mut ctx, "42\0garbage");
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, nul_num, 0]);
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I4), S_OK);
+            assert_eq!(ctx.memory.read::<i32>(OUT.wrapping_add(8)), 42);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            let nul_bool = make_bstr(&mut ctx, "true\0tail");
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, nul_bool, 0]);
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BOOL), S_OK);
+            assert_eq!(ctx.memory.read::<i16>(OUT.wrapping_add(8)), -1);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            // X14: Wine VarParseNumFromStr parser edge cases accepted by Wine.
+            for &(text, expect) in &[
+                ("-+5", -5.0_f64),
+                ("+5-", -5.0_f64),
+                ("(-5", -5.0_f64),
+                ("$5$", 5.0_f64),
+                ("1e+-5", 1e-5_f64),
+                ("1e,5", 100_000.0_f64),
+            ] {
+                set_bstr(&mut ctx, text);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R8),
+                    S_OK,
+                    "expected Wine parser to accept {text:?}"
+                );
+                assert_eq!(
+                    ctx.memory.read::<f64>(OUT.wrapping_add(8)),
+                    expect,
+                    "input={text:?}"
+                );
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+
+            // X14: Wine VarBoolFromStr rejects padded " true " and lowercase "#true#", while
+            // accepting exact "#TRUE#"/"#FALSE#" and unpadded case-insensitive "true"/"false".
+            for bad_bool in [" true ", "#true#", "#false#", " false "] {
+                set_bstr(&mut ctx, bad_bool);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BOOL),
+                    DISP_E_TYPEMISMATCH,
+                    "expected VarBoolFromStr to reject {bad_bool:?}"
+                );
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+            for &(ok_bool, expect) in &[("#TRUE#", -1i16), ("#FALSE#", 0i16), ("TrUe", -1i16)] {
+                set_bstr(&mut ctx, ok_bool);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BOOL),
+                    S_OK,
+                    "expected VarBoolFromStr to accept {ok_bool:?}"
+                );
+                assert_eq!(ctx.memory.read::<i16>(OUT.wrapping_add(8)), expect);
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+
+            // X14: VT_R4 underflow (non-zero magnitude < FLT_MIN) returns DISP_E_OVERFLOW.
+            set_bstr(&mut ctx, "1e-45");
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R4),
+                DISP_E_OVERFLOW
+            );
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            set_bstr(&mut ctx, "1e-100");
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R4),
+                DISP_E_OVERFLOW
+            );
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            // Zero still succeeds.
+            set_bstr(&mut ctx, "0");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R4), S_OK);
+            assert_eq!(ctx.memory.read::<f32>(OUT.wrapping_add(8)), 0.0_f32);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+        },
+    );
+}
+
+#[test]
+fn x2_byval_source_inside_dest_variant_safearray() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::x2_byval_source_inside_dest_variant_safearray"
+        ),
+        || {
+            let mut ctx = setup();
+            let sa = SafeArrayCreateVector(&mut ctx, VT_VARIANT, 0, 2);
+            assert_ne!(sa, 0);
+
+            let elem0_bstr = make_bstr(&mut ctx, "from_safearray_element");
+            let data_ptr = ctx.memory.read::<u32>(sa.wrapping_add(12));
+            assert_ne!(data_ptr, 0);
+            ctx.memory
+                .write::<[u32; 4]>(data_ptr, [u32::from(VT_BSTR), 0, elem0_bstr, 0]);
+
+            // dest owns the VT_ARRAY|VT_VARIANT; src is a by-value VT_BSTR element inside
+            // dest's own SAFEARRAY buffer. VariantChangeTypeEx must copy src before clearing dest.
+            ctx.memory
+                .write::<[u32; 4]>(OUT, [u32::from(VT_ARRAY | VT_VARIANT), 0, sa, 0]);
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, data_ptr, 0, 0, VT_BSTR),
+                S_OK
+            );
+            assert_eq!(ctx.memory.read::<u16>(OUT), VT_BSTR);
+            let out_bstr = ctx.memory.read::<u32>(OUT.wrapping_add(8));
+            assert_ne!(out_bstr, 0);
+            assert_eq!(read_bstr(&mut ctx, out_bstr), "from_safearray_element");
+            assert_eq!(VariantClear(&mut ctx, OUT), S_OK);
+        },
+    );
+}
+
+#[test]
+fn x3_unimplemented_targets_log_faked_before_read_scalar() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::x3_unimplemented_targets_log_faked_before_read_scalar"
+        ),
+        || {
+            let mut ctx = setup();
+            ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
+
+            // "1/1/2001" -> VT_DATE must log faked! and refuse before read_scalar fails.
+            let b_date = make_bstr(&mut ctx, "1/1/2001");
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, b_date, 0]);
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_DATE),
+                DISP_E_TYPEMISMATCH
+            );
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            let count_after_date: u64 = crate::faked::snapshot()
+                .iter()
+                .filter(|(_, area, what, _)| {
+                    *area == "oleaut32" && what.contains("VT_CY/VT_DATE/VT_DECIMAL")
+                })
+                .map(|(_, _, _, n)| *n)
+                .sum();
+            assert!(
+                count_after_date >= 1,
+                "expected faked! hit for \"1/1/2001\" -> VT_DATE"
+            );
+
+            // VT_UNKNOWN -> VT_DISPATCH must also log faked! before read_scalar fails.
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_UNKNOWN), 0, 0, 0]);
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_DISPATCH),
+                DISP_E_TYPEMISMATCH
+            );
+            let count_after_disp: u64 = crate::faked::snapshot()
+                .iter()
+                .filter(|(_, area, what, _)| {
+                    *area == "oleaut32" && what.contains("VT_CY/VT_DATE/VT_DECIMAL")
+                })
+                .map(|(_, _, _, n)| *n)
+                .sum();
+            assert!(
+                count_after_disp > count_after_date,
+                "expected faked! hit for VT_UNKNOWN -> VT_DISPATCH"
+            );
+        },
+    );
+}
+
+#[test]
+fn x5_x14_real_to_bstr_single_rounding_and_specials() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::x5_x14_real_to_bstr_single_rounding_and_specials"
+        ),
+        || {
+            let mut ctx = setup();
+            ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
+
+            // X5: exact single rounding (no double-rounding from 17-digit shortest form).
+            let r8_cases: &[(f64, &str)] = &[
+                (1.0_f64 / 105.0_f64, "0.00952380952380952"),
+                (0.7030407620656315_f64, "0.703040762065631"),
+                (f64::INFINITY, "INF"),
+                (f64::NEG_INFINITY, "-INF"),
+                (f64::from_bits(0x7ff8_0000_0000_0000), "NAN"),
+                (f64::from_bits(0xfff8_0000_0000_0000), "-NAN(IND)"),
+            ];
+            for &(v, expect) in r8_cases {
+                ctx.memory.write::<[u32; 4]>(VAL, [0; 4]);
+                ctx.memory.write::<u16>(VAL, VT_R8);
+                ctx.memory.write::<f64>(VAL.wrapping_add(8), v);
+                assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BSTR), S_OK);
+                let bstr = ctx.memory.read::<u32>(OUT.wrapping_add(8));
+                assert_eq!(read_bstr(&mut ctx, bstr), expect, "VT_R8({v:?})");
+                assert_eq!(VariantClear(&mut ctx, OUT), S_OK);
+            }
+
+            // Exact half-tie on R4 rounds half-up (Wine vartype.c: 654322.25f -> "654322.3").
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_R4), 0, 654322.25_f32.to_bits(), 0]);
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BSTR), S_OK);
+            let bstr = ctx.memory.read::<u32>(OUT.wrapping_add(8));
+            assert_eq!(read_bstr(&mut ctx, bstr), "654322.3");
+            assert_eq!(VariantClear(&mut ctx, OUT), S_OK);
         },
     );
 }

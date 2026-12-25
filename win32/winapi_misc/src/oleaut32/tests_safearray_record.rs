@@ -110,21 +110,15 @@ fn vt_record_create_put_get_copy_destroy() {
             assert_eq!(state.borrow().refs, 2);
             assert_eq!(ctx.memory.read::<u32>(sa.wrapping_sub(4)), irec);
 
-            // PutElement / GetElement call RecordCopy with (src, dst).
+            // PutElement / GetElement call RecordCopy with (src, dst) for valid mapped buffers.
             ctx.memory.write::<i32>(IDX, 2);
-            assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, 0xDEAD_BEEF), S_OK);
+            assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, VAL), S_OK);
             let data = ctx.memory.read::<u32>(sa.wrapping_add(12));
-            assert_eq!(
-                state.borrow().copy_calls,
-                [(0xDEAD_BEEF, data.wrapping_add(32))]
-            );
+            assert_eq!(state.borrow().copy_calls, [(VAL, data.wrapping_add(32))]);
             state.borrow_mut().copy_calls.clear();
 
-            assert_eq!(SafeArrayGetElement(&mut ctx, sa, IDX, 0xCAFE_BABE), S_OK);
-            assert_eq!(
-                state.borrow().copy_calls,
-                [(data.wrapping_add(32), 0xCAFE_BABE)]
-            );
+            assert_eq!(SafeArrayGetElement(&mut ctx, sa, IDX, OUT), S_OK);
+            assert_eq!(state.borrow().copy_calls, [(data.wrapping_add(32), OUT)]);
             state.borrow_mut().copy_calls.clear();
 
             // CopyData calls RecordCopy for all 4 elements without clearing first.
@@ -355,6 +349,58 @@ fn m15_record_bounds_checked_before_loop() {
 
             // Restore and clean up.
             ctx.memory.write::<u32>(sa1.wrapping_add(12), orig_data);
+            assert_eq!(SafeArrayDestroy(&mut ctx, sa1), S_OK);
+            assert_eq!(SafeArrayDestroy(&mut ctx, sa2), S_OK);
+        },
+    );
+}
+
+#[test]
+fn x10_record_put_get_pointer_bounds_and_zero_size_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::x10_record_put_get_pointer_bounds_and_zero_size_refused"
+        ),
+        || {
+            let mut ctx = setup();
+            let state = Rc::new(RefCell::new(RecState {
+                refs: 1,
+                elem_size: 16,
+                ..Default::default()
+            }));
+            let irec = setup_record_info(&mut ctx, Rc::clone(&state));
+            set_bounds(&mut ctx, &[(2, 0)]);
+
+            let sa1 = SafeArrayCreateEx(&mut ctx, VT_RECORD, 1, SAB, irec);
+            let sa2 = SafeArrayCreateEx(&mut ctx, VT_RECORD, 1, SAB, irec);
+            assert_ne!(sa1, 0);
+            assert_ne!(sa2, 0);
+            ctx.memory.write::<i32>(IDX, 0);
+
+            // Unreadable caller buffer must be refused before invoking RecordCopy.
+            assert_eq!(
+                SafeArrayPutElement(&mut ctx, sa1, IDX, 0xDEAD_BEEF),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                SafeArrayGetElement(&mut ctx, sa1, IDX, 0xCAFE_BABE),
+                E_INVALIDARG
+            );
+            assert!(state.borrow().copy_calls.is_empty());
+
+            // Corrupt cbElements = 0: PutElement, GetElement, CopyData, and DestroyData must
+            // refuse with E_INVALIDARG without calling RecordCopy or RecordClear.
+            ctx.memory.write::<u32>(sa1.wrapping_add(4), 0);
+            assert_eq!(SafeArrayPutElement(&mut ctx, sa1, IDX, VAL), E_INVALIDARG);
+            assert_eq!(SafeArrayGetElement(&mut ctx, sa1, IDX, OUT), E_INVALIDARG);
+            assert_eq!(SafeArrayCopyData(&mut ctx, sa1, sa2), E_INVALIDARG);
+            assert_eq!(SafeArrayDestroyData(&mut ctx, sa1), E_INVALIDARG);
+            assert!(state.borrow().copy_calls.is_empty());
+            assert!(state.borrow().clear_calls.is_empty());
+
+            // Restore cbElements and clean up.
+            ctx.memory.write::<u32>(sa1.wrapping_add(4), 16);
             assert_eq!(SafeArrayDestroy(&mut ctx, sa1), S_OK);
             assert_eq!(SafeArrayDestroy(&mut ctx, sa2), S_OK);
         },

@@ -133,6 +133,8 @@ in their comments.
     shlwapi.rs
     urlmon.rs
     wintrust.rs
+  win32/winapi_misc/src/oleaut32/:
+    numparse_wine.rs
   win32/winapi_misc/src/shlwapi/:
     path_wine.rs
     printf_wine.rs

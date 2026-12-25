@@ -166,7 +166,9 @@ fn apartments<R>(f: impl FnOnce(&mut Apartments) -> R) -> R {
 }
 
 /// Keep the multithreaded apartment alive with no thread in it (true), or let one such hold go
-/// (false): threads outside any apartment are then in it implicitly.
+/// (false): threads outside any apartment are then in it implicitly. Callers with a `Context`
+/// should call [`mta_usage_release`] (or [`revoke_ended`]) when dropping a hold so any ended
+/// apartment revokes and releases immediately.
 // Wine: dlls/combase/combase.c CoIncrementMTAUsage / CoDecrementMTAUsage (the MTA's refcount)
 pub(crate) fn mta_usage(hold: bool) {
     apartments(|a| {
@@ -177,6 +179,14 @@ pub(crate) fn mta_usage(hold: bool) {
             a.mta_maybe_ended();
         }
     });
+}
+
+/// Drop an MTA usage hold and immediately revoke any apartment that ended with it (X9).
+// Wine: dlls/combase/combase.c CoDecrementMTAUsage -> apartment_release
+#[cfg(test)]
+pub(crate) fn mta_usage_release(ctx: &mut Context) {
+    mta_usage(false);
+    revoke_ended(ctx);
 }
 
 /// CoInitialize: CoInitializeEx with COINIT_APARTMENTTHREADED.
@@ -198,7 +208,7 @@ pub fn CoUninitialize(ctx: &mut Context) {
 /// them (issue 1342), outside the apartments' lock: Release calls back into the program.
 // Wine: dlls/combase/apartment.c apartment_release -> apartment_revoke_all_classes
 // Wine: dlls/combase/apartment.c apartment_release (apt->filter: IMessageFilter_Release)
-fn revoke_ended(ctx: &mut Context) {
+pub(crate) fn revoke_ended(ctx: &mut Context) {
     let ended = apartments(|a| std::mem::take(&mut a.ended));
     for apartment in ended {
         crate::ole32_inproc::revoke_apartment(ctx, apartment);
@@ -270,14 +280,11 @@ pub fn register_errorinfo_thread_exit(f: fn(&mut Context)) {
     let _ = ERRORINFO_THREAD_EXIT.set(f);
 }
 
-/// A thread exits (kernel32 exit_thread): it releases any per-thread error info, leaves its
-/// apartment however many CoInitialize(Ex) calls it made, and an apartment that ends with it
-/// is revoked.
+/// A thread exits (kernel32 thread return or exit_thread): it leaves its apartment however
+/// many CoInitialize(Ex) calls it made, revokes any apartment that ends with it, and then
+/// releases any per-thread error info (matching Wine `com_cleanup_tlsdata` teardown order).
 // Wine: dlls/combase/combase.c DllMain DLL_THREAD_DETACH, com_cleanup_tlsdata (apartment_release)
 pub fn thread_exiting(ctx: &mut Context) {
-    if let Some(f) = ERRORINFO_THREAD_EXIT.get() {
-        f(ctx);
-    }
     apartments(|a| {
         if let Some((_, inits)) = a.threads.get_mut(&ctx.thread_id) {
             *inits = 1;
@@ -287,6 +294,9 @@ pub fn thread_exiting(ctx: &mut Context) {
         a.ole_inits.remove(&ctx.thread_id);
     });
     revoke_ended(ctx);
+    if let Some(f) = ERRORINFO_THREAD_EXIT.get() {
+        f(ctx);
+    }
 }
 
 /// OleInitialize: CoInitializeEx(NULL, COINIT_APARTMENTTHREADED), then this thread's OLE count:

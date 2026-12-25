@@ -506,3 +506,162 @@ fn m6_revoke_drag_drop_inside_drag_over_prevents_drop() {
         },
     );
 }
+
+#[test]
+fn x11_revoked_drop_after_extra_dragover_and_target_notreg_hr_and_disabled_skip() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::x11_revoked_drop_after_extra_dragover_and_target_notreg_hr_and_disabled_skip"
+        ),
+        || {
+            let mut ctx = context_with(0x40000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10000, 0x20000);
+
+            assert_eq!(OleInitialize(&mut ctx, 0), S_OK);
+            let effect_ptr = 0x32400u32;
+            let data_obj = 0x33200u32;
+            let data_vtbl = 0x33220u32;
+            let drop_src = 0x33300u32;
+            let src_vtbl = 0x33400u32;
+            let target = 0x33500u32;
+            let tgt_vtbl = 0x33600u32;
+
+            // Enabled parent window under cursor, plus a disabled top-level window on top of it
+            // that hit_test_window must skip.
+            let hwnd = make_test_window(&mut ctx, 0x32000, 20, 20, 100, 100);
+            user32::ShowWindow(&mut ctx, hwnd, 5);
+            let disabled = make_test_window(&mut ctx, 0x32100, 20, 20, 100, 100);
+            user32::ShowWindow(&mut ctx, disabled, 5);
+            user32::EnableWindow(&mut ctx, disabled, false);
+            assert!(user32::SetCursorPos(&mut ctx, 70, 70));
+
+            ctx.memory.write::<u32>(data_obj, data_vtbl);
+            ctx.memory
+                .write::<u32>(data_vtbl.wrapping_add(32), CALLBACK_3);
+            ctx.memory.write::<u32>(drop_src, src_vtbl);
+            ctx.memory
+                .write::<u32>(src_vtbl.wrapping_add(12), CALLBACK_3);
+            ctx.memory
+                .write::<u32>(src_vtbl.wrapping_add(16), CALLBACK_2);
+            ctx.memory.write::<u32>(target, tgt_vtbl);
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(4), CALLBACK_1);
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(8), CALLBACK_1);
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(12), CALLBACK_6);
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(16), CALLBACK_5);
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(20), CALLBACK_1);
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(24), CALLBACK_6);
+
+            // Case 1: Target revokes on tick 1 DragOver, tick 2 is another S_OK (DragOver sees
+            // revoked target and zeroes effect), tick 3 releases with DRAGDROP_S_DROP.
+            // Must still return DRAGDROP_E_NOTREGISTERED (not DRAGDROP_S_DROP).
+            let mode = Rc::new(RefCell::new(0u32));
+            let qcd_calls = Rc::new(RefCell::new(0u32));
+            let entered = Rc::new(RefCell::new(false));
+            let drop_called = Rc::new(RefCell::new(false));
+            let mode_cb = Rc::clone(&mode);
+            let qcd_cb = Rc::clone(&qcd_calls);
+            let enter_cb = Rc::clone(&entered);
+            let drop_cb = Rc::clone(&drop_called);
+            let raw_hwnd = hwnd.to_raw();
+
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                    let this = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(4));
+                    if addr == CALLBACK_3 && this == data_obj {
+                        ctx.cpu.regs.eax = 0x8000_4001;
+                    } else if addr == CALLBACK_3 && this == drop_src {
+                        let mut n = qcd_cb.borrow_mut();
+                        *n = n.wrapping_add(1);
+                        let m = *mode_cb.borrow();
+                        if m == 0 {
+                            // 2 S_OK ticks then drop.
+                            ctx.cpu.regs.eax = if *n <= 2 { S_OK } else { DRAGDROP_S_DROP };
+                        } else {
+                            // 1 S_OK tick then drop.
+                            ctx.cpu.regs.eax = if *n == 1 { S_OK } else { DRAGDROP_S_DROP };
+                        }
+                    } else if addr == CALLBACK_2 && this == drop_src {
+                        ctx.cpu.regs.eax = S_OK;
+                    } else if addr == CALLBACK_6 && this == target {
+                        let pdw_eff = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(24));
+                        let mut e = enter_cb.borrow_mut();
+                        if !*e {
+                            *e = true;
+                            ctx.memory.write::<u32>(pdw_eff, DROPEFFECT_COPY);
+                            ctx.cpu.regs.eax = S_OK;
+                        } else {
+                            *drop_cb.borrow_mut() = true;
+                            ctx.memory.write::<u32>(pdw_eff, DROPEFFECT_COPY);
+                            ctx.cpu.regs.eax = DRAGDROP_E_NOTREGISTERED;
+                        }
+                    } else if addr == CALLBACK_5 && this == target {
+                        let pdw_eff = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(20));
+                        ctx.memory.write::<u32>(pdw_eff, DROPEFFECT_COPY);
+                        if *mode_cb.borrow() == 0 {
+                            assert_eq!(RevokeDragDrop(ctx, raw_hwnd), S_OK);
+                            ctx.cpu.regs.eax = S_OK;
+                        } else {
+                            // Target itself returns DRAGDROP_E_NOTREGISTERED without revoking.
+                            ctx.cpu.regs.eax = DRAGDROP_E_NOTREGISTERED;
+                        }
+                    } else {
+                        ctx.cpu.regs.eax = 1;
+                    }
+                }));
+            });
+
+            assert_eq!(RegisterDragDrop(&mut ctx, raw_hwnd, target), S_OK);
+            assert_eq!(
+                DoDragDrop(&mut ctx, data_obj, drop_src, DROPEFFECT_COPY, effect_ptr),
+                DRAGDROP_E_NOTREGISTERED
+            );
+            assert_eq!(ctx.memory.read::<u32>(effect_ptr), 0);
+            assert!(!*drop_called.borrow());
+
+            // Case 2: Target is NOT revoked, but its DragOver and Drop return 0x80040100.
+            // Because "no target" uses Option rather than overloading the HRESULT, effect_out
+            // stays DROPEFFECT_COPY and Drop IS called (and preserves its effect_out).
+            *mode.borrow_mut() = 1;
+            *qcd_calls.borrow_mut() = 0;
+            *entered.borrow_mut() = false;
+            *drop_called.borrow_mut() = false;
+            assert_eq!(RegisterDragDrop(&mut ctx, raw_hwnd, target), S_OK);
+            assert_eq!(
+                DoDragDrop(&mut ctx, data_obj, drop_src, DROPEFFECT_COPY, effect_ptr),
+                DRAGDROP_E_NOTREGISTERED
+            );
+            assert!(*drop_called.borrow(), "target's Drop must still be invoked");
+            assert_eq!(
+                ctx.memory.read::<u32>(effect_ptr),
+                DROPEFFECT_COPY,
+                "target's own 0x80040100 must not be mistaken for a revoked target"
+            );
+
+            // X15/M20: RegisterDragDrop reuses the existing global atom instead of adding
+            // another reference on each registration.
+            assert_eq!(RevokeDragDrop(&mut ctx, raw_hwnd), S_OK);
+            assert_eq!(RegisterDragDrop(&mut ctx, raw_hwnd, target), S_OK);
+            assert_eq!(RevokeDragDrop(&mut ctx, raw_hwnd), S_OK);
+            let atom = crate::kernel32::find_global_atom("OleDropTargetInterface")
+                .expect("global atom present after registration");
+            assert_eq!(crate::kernel32::GlobalDeleteAtom(&mut ctx, atom), 0);
+            assert_eq!(
+                crate::kernel32::find_global_atom("OleDropTargetInterface"),
+                None,
+                "atom refcount must have stayed 1 across multiple RegisterDragDrop calls"
+            );
+
+            user32::DestroyWindow(&mut ctx, disabled);
+            user32::DestroyWindow(&mut ctx, hwnd);
+            OleUninitialize(&mut ctx);
+        },
+    );
+}

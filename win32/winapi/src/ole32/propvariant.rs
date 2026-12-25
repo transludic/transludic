@@ -226,7 +226,7 @@ fn prop_variant_clear_inner(ctx: &mut Context, pvar: u32, depth: usize) -> u32 {
         crate::faked::faked!(
             kind: "refused",
             "ole32",
-            "PropVariantClear: VT_VECTOR|VT_VARIANT nesting deeper than 16 refused"
+            "PropVariantClear: VT_VECTOR|VT_VARIANT nesting deeper than 64 refused"
         );
         return STG_E_INVALIDPARAMETER;
     }
@@ -394,7 +394,7 @@ fn prop_variant_copy_inner(ctx: &mut Context, pvarDest: u32, pvarSrc: u32, depth
         crate::faked::faked!(
             kind: "refused",
             "ole32",
-            "PropVariantCopy: VT_VECTOR|VT_VARIANT nesting deeper than 16 refused"
+            "PropVariantCopy: VT_VECTOR|VT_VARIANT nesting deeper than 64 refused"
         );
         return E_INVALIDARG;
     }
