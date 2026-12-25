@@ -16,7 +16,7 @@
 #![allow(non_snake_case, unused_variables)]
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
 use runtime::Context;
@@ -1684,6 +1684,23 @@ pub(super) fn view_of(addr: u32) -> Option<(u32, u32, u32)> {
 /// File paths of live file-backed mapped views: `(view_addr, len, path)`.
 static VIEW_PATHS: Mutex<Vec<(u32, u32, String)>> = Mutex::new(Vec::new());
 
+/// Where a live file-backed view's bytes came from, for FlushViewOfFile to write them back.
+#[derive(Clone)]
+struct ViewBacking {
+    view_addr: u32,
+    /// The bytes of the view read from the file (from `view_addr`).
+    file_len: u32,
+    /// The mapping's file handle, written through while it is still that file.
+    file_handle: HANDLE,
+    file_offset: u64,
+    /// Mapped PAGE_READWRITE or PAGE_EXECUTE_READWRITE (not write-copy, not an image).
+    writable: bool,
+    /// The file's host path, reopened once the handle is closed.
+    host_path: Option<std::path::PathBuf>,
+}
+
+static VIEW_BACKINGS: Mutex<Vec<ViewBacking>> = Mutex::new(Vec::new());
+
 /// The host/Windows file path backing a file-mapped view covering `addr`, if any.
 pub(super) fn mapped_view_path(addr: u32) -> Option<String> {
     VIEW_PATHS
@@ -2232,28 +2249,34 @@ fn map_view_internal(
         read_file_at(file, offset, buf);
     }
     let _ = file.seek(SeekFrom::Start(pos));
-    let view_path =
-        super::file::handle_path(file_h.to_raw()).map(|p| p.to_string_lossy().into_owned());
+    let host_path = super::file::handle_path(file_h.to_raw());
+    let view_path = host_path.as_ref().map(|p| p.to_string_lossy().into_owned());
     super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
     drop(k);
     let mapped_len = runtime::round_to_page(alloc_len);
     let view_len = if layout_image { mapped_len } else { alloc_len };
+    let view_prot = view_protection(dwDesiredAccess);
     if let Some(path) = view_path {
         VIEW_PATHS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((addr, view_len, path));
     }
+    VIEW_BACKINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(ViewBacking {
+            view_addr: addr,
+            file_len: len,
+            file_handle: file_h,
+            file_offset: offset,
+            writable: !image && matches!(view_prot, 0x04 | 0x40),
+            host_path,
+        });
     VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((
-            addr,
-            view_len,
-            desc,
-            view_protection(dwDesiredAccess),
-            image,
-        ));
+        .push((addr, view_len, desc, view_prot, image));
     (addr, mapped_len)
 }
 
@@ -2328,6 +2351,10 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|&(v, _, _)| v != addr);
+        VIEW_BACKINGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|b| b.view_addr != addr);
         super::k32file3::view_unmapped(addr);
         // A view's VirtualProtect ends with it (issue 1515).
         super::system::forget_protections(addr, len);
@@ -2356,6 +2383,119 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     let len = base.wrapping_add(size_of(base)).wrapping_sub(view);
     super::system::forget_protections(view, len);
     shared_release(base)
+}
+
+/// Write guest bytes `[start, end)` of a file-backed view back to its file. The view's handle is
+/// written through while it still names the file the view was mapped from (its file position is
+/// kept); once that handle is closed, the file is reopened by its host path.
+fn flush_file_view_range(
+    mem: &runtime::Memory,
+    backing: &ViewBacking,
+    start: u32,
+    end: u32,
+) -> std::io::Result<()> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "view out of range");
+    let len =
+        usize::try_from(end.checked_sub(start).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    if len == 0 {
+        return Ok(());
+    }
+    let data = crate::guest::bytes(mem, start, len)
+        .ok_or_else(invalid)?
+        .to_vec();
+    let file_pos = backing
+        .file_offset
+        .checked_add(u64::from(
+            start.checked_sub(backing.view_addr).ok_or_else(invalid)?,
+        ))
+        .ok_or_else(invalid)?;
+    let write_at = |file: &mut host::fs::File| -> std::io::Result<()> {
+        file.seek(SeekFrom::Start(file_pos))?;
+        file.write_all(&data)?;
+        file.flush()
+    };
+    {
+        let mut k = lock();
+        let same_file = super::file::handle_path(backing.file_handle.to_raw())
+            .is_some_and(|p| backing.host_path.as_ref() == Some(&p));
+        if same_file && let Some(Object::File(file)) = k.objects.get_mut(backing.file_handle) {
+            let saved = file.stream_position();
+            let res = write_at(file);
+            if let Ok(pos) = saved {
+                let _ = file.seek(SeekFrom::Start(pos));
+            }
+            return res;
+        }
+    }
+    match backing.host_path {
+        Some(ref path) => write_at(&mut host::fs::OpenOptions::new().write(true).open(path)?),
+        None => Err(invalid()),
+    }
+}
+
+/// FlushViewOfFile. Wine: NtFlushVirtualMemory rounds the address down to a page and needs
+/// `[address, address + size)` inside one view (else STATUS_INVALID_PARAMETER,
+/// ERROR_INVALID_PARAMETER); size 0 is the rest of the view. Any view or VirtualAlloc
+/// reservation flushes (kernelbase turns msync's STATUS_NOT_MAPPED_DATA into success). Pages are
+/// the guest's 4 KiB pages, whatever the host's page size.
+///
+/// Views here are copies of the file (map_view_internal), so a writable file view's pages in
+/// the range are written back to the file.
+// provenance: wine-informed dlls/kernelbase/memory.c FlushViewOfFile
+// Wine: dlls/kernelbase/memory.c FlushViewOfFile; dlls/ntdll/unix/virtual.c NtFlushVirtualMemory
+#[win32_derive::dllexport]
+pub fn FlushViewOfFile(ctx: &mut Context, lpBaseAddress: u32, dwNumberOfBytesToFlush: u32) -> bool {
+    const ERROR_WRITE_FAULT: u32 = 29;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const GUEST_PAGE: u64 = 0x1000;
+    let addr = lpBaseAddress & !(GUEST_PAGE as u32 - 1);
+    // u64: a range past 4 GiB is no view's.
+    let req_end = u64::from(addr) + u64::from(dwNumberOfBytesToFlush);
+    let view = view_of(addr)
+        .map(|(v, len, _)| {
+            (
+                v,
+                u64::from(v) + u64::from(runtime::round_to_page(len.max(1))),
+            )
+        })
+        .or_else(|| {
+            super::vprot::reservation(addr).map(|(base, len)| (base, u64::from(base) + len))
+        });
+    let Some((view_addr, view_end)) = view else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if req_end > view_end {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let backing = VIEW_BACKINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|b| b.view_addr == view_addr)
+        .cloned();
+    let Some(b) = backing.filter(|b| b.writable) else {
+        return true;
+    };
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "FlushViewOfFile: a file view is a copy, so its pages overwrite the file, including changes WriteFile made after MapViewOfFile"
+    );
+    let flush_end = if dwNumberOfBytesToFlush == 0 {
+        view_end
+    } else {
+        req_end.saturating_add(GUEST_PAGE - 1) & !(GUEST_PAGE - 1)
+    };
+    let file_end = u64::from(b.view_addr) + u64::from(b.file_len);
+    let start = addr.max(b.view_addr);
+    let end = u32::try_from(flush_end.min(file_end)).unwrap_or(u32::MAX);
+    if end > start && flush_file_view_range(&ctx.memory, &b, start, end).is_err() {
+        set_last_error(ERROR_WRITE_FAULT);
+        return false;
+    }
+    true
 }
 
 fn read_u16_le(d: &[u8], at: usize) -> Option<u16> {
