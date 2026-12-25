@@ -126,13 +126,16 @@ impl FPU {
     }
 
     /// `EMMS` / `FEMMS`: mark all 8 x87 slots empty (`tag_word() == 0xffff`,
-    /// `abridged_tags() == 0`), preserving `TOP` (collapsing to linear `st_top = 8` when
-    /// `TOP == 0`). Clears MMX mode and dirty tags (Intel SDM Vol. 2A `EMMS`).
+    /// `abridged_tags() == 0`). When MMX mode was active, MMX instructions already set TOP to 0
+    /// (Intel SDM Vol. 1 §9.6), so `emms` always leaves a plain empty stack (`st_top = 8`,
+    /// `ring = false`; F6). Otherwise preserve `TOP` (collapsing to linear `st_top = 8` when
+    /// `TOP == 0`).
     #[inline]
     pub fn emms(&mut self) {
+        let was_mmx = self.mmx_mode;
         self.mmx_mode = false;
         self.mmx_dirty = 0;
-        let top = self.st_top & 7;
+        let top = if was_mmx { 0 } else { self.st_top & 7 };
         if top == 0 {
             self.st_top = 8;
             self.occupied = 0;
