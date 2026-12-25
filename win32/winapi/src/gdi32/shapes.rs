@@ -637,7 +637,7 @@ pub fn Arc(
     let steps = (rx.max(ry).sqrt() * 8.0 * (sweep / two_pi))
         .ceil()
         .clamp(32.0, 4096.0) as u32;
-    let mut pts: Vec<POINT> = Vec::with_capacity(steps as usize + 1);
+    let mut pts: Vec<POINT> = Vec::with_capacity((steps as usize).saturating_add(1));
     for i in 0..=steps {
         let pt = if is_full_turn && i == steps {
             match pts.first().copied() {
