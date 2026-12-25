@@ -3179,15 +3179,15 @@ pub(super) fn poll_blocks(
     if row.depth_checked || r.dos {
         return polled;
     }
-    let (cut_entry, cuts) = if let Some(cuts) = facts.and_then(|f| f.poll_entries.as_ref()) {
-        (cuts.contains(&r.pc), cuts.clone())
-    } else if let Some(by_pc) = by_pc {
-        let cuts = compute_cycle_cuts(by_pc.values().copied(), predicted);
-        (cuts.contains(&r.pc), cuts)
-    } else {
-        let cuts = compute_cycle_cuts(std::iter::once(r), predicted);
-        (cuts.contains(&r.pc), cuts)
-    };
+    let cuts: std::borrow::Cow<'_, BTreeSet<u32>> =
+        if let Some(cuts) = facts.and_then(|f| f.poll_entries.as_ref()) {
+            std::borrow::Cow::Borrowed(cuts)
+        } else if let Some(by_pc) = by_pc {
+            std::borrow::Cow::Owned(compute_cycle_cuts(by_pc.values().copied(), predicted))
+        } else {
+            std::borrow::Cow::Owned(compute_cycle_cuts(std::iter::once(r), predicted))
+        };
+    let cut_entry = cuts.contains(&r.pc);
     let n = r.blocks.len();
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
