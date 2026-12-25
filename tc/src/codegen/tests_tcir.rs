@@ -639,8 +639,8 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
     // Portable `.ll` (ARM64) and `.ll-wasm32` keep `t_X` wrappers intact.
     let port_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
     let wasm_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-wasm32")).unwrap();
-    assert!(port_0.contains("define i64 @t_1000("), "{port_0}");
-    assert!(wasm_0.contains("define i64 @t_1000("), "{wasm_0}");
+    assert!(port_0.contains("define dso_local i64 @t_1000("), "{port_0}");
+    assert!(wasm_0.contains("define dso_local i64 @t_1000("), "{wasm_0}");
 
     // Generated Rust: lowered `f_1000`/`f_1010` and `tcc_1010` are gated out on x86-64,
     // while mixed Rust-mode callee `tcc_1020` stays unconditional.

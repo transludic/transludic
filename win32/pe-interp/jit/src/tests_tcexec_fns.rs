@@ -489,9 +489,21 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
                 shim += &format!(
                     "define i64 @t_{e:x}(ptr %st, ptr %mem, i32 %pc_in) {{\n\
                        %start = icmp eq i32 %pc_in, {}\n\
-                       %body = select i1 %start, ptr @{tr}, ptr @{tm}\n\
-                       %r = tail call i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body)\n\
-                       ret i64 %r\n\
+                       br i1 %start, label %first, label %middle\n\
+                     first:\n\
+                       %esp_p = getelementptr inbounds i8, ptr %st, i64 24\n\
+                       %esp = load i32, ptr %esp_p, align 4\n\
+                       %ez = zext i32 %esp to i64\n\
+                       %ep = getelementptr i8, ptr %mem, i64 %ez\n\
+                       %er = load i32, ptr %ep, align 1\n\
+                       %er64 = zext i32 %er to i64\n\
+                       %r = call i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr @{tr})\n\
+                       %norm = icmp eq i64 %r, 0\n\
+                       %ret = select i1 %norm, i64 %er64, i64 %r\n\
+                       ret i64 %ret\n\
+                     middle:\n\
+                       %rm = tail call i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr @{tm})\n\
+                       ret i64 %rm\n\
                      }}\n",
                     e as i32
                 );
@@ -502,8 +514,16 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
                        %start = icmp eq i32 %pc_in, {}\n\
                        br i1 %start, label %first, label %miss\n\
                      first:\n\
-                       %r = tail call i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr @{tr})\n\
-                       ret i64 %r\n\
+                       %esp_p = getelementptr inbounds i8, ptr %st, i64 24\n\
+                       %esp = load i32, ptr %esp_p, align 4\n\
+                       %ez = zext i32 %esp to i64\n\
+                       %ep = getelementptr i8, ptr %mem, i64 %ez\n\
+                       %er = load i32, ptr %ep, align 1\n\
+                       %er64 = zext i32 %er to i64\n\
+                       %r = call i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr @{tr})\n\
+                       %norm = icmp eq i64 %r, 0\n\
+                       %ret = select i1 %norm, i64 %er64, i64 %r\n\
+                       ret i64 %ret\n\
                      miss:\n\
                        %bad = call i64 @tcir_leave(ptr %st, i32 %pc_in, i32 {})\n\
                        ret i64 %bad\n\
