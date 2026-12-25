@@ -588,7 +588,7 @@ fn a_trap_after_a_call_reads_no_flags() {
 /// naming the function and the flag instead of failing the build; a directly called one builds
 /// without that warning and is marked in `read`.
 #[test]
-fn a_pointer_called_function_reading_flags_fails_the_build() {
+fn a_pointer_called_function_reading_flags_warns_instead_of_failing() {
     const ADC: u32 = 0x1060;
     let adc: &[(u32, &[u8])] = &[(ADC, &[0x83, 0xd0, 0x00, 0xc3])]; // adc eax, 0; ret
     let ind_caller: &[(u32, &[u8])] = &[(PASSER, &[0xff, 0xd0]), (PASSER + 2, &[0xc3])]; // call eax; ret

@@ -510,8 +510,15 @@ fn cross_call_flags_keep_direct_callees_and_refuse_undefined_reads() {
     for f in &part.funcs {
         assert!(cg.try_ir_long(&mut long, f, &part, &ptr_entry.blocks));
     }
-    cg.finish_ir_long(out, long, &part, &ptr_entry.blocks)
+    let warnings = cg
+        .finish_ir_long(out, long, &part, &ptr_entry.blocks)
         .unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("function 0x1010") && w.contains("CF are read at entry")),
+        "{warnings:?}"
+    );
 
     // Cold branch target placed directly after a noreturn indirect call (as GCC emits for
     // `ri.Error(ERR_FATAL, ...)` in ioquake3's renderer): `cmp eax, 4; jle 0x1007; call rax;
@@ -527,8 +534,15 @@ fn cross_call_flags_keep_direct_callees_and_refuse_undefined_reads() {
     let (part, _, took) = run(&noreturn_cold, &mut long);
     assert!(took.iter().all(|t| t.1), "{:?}", long.refused);
     let mut cg = CodeGen::new(&noreturn_cold, false, true, false);
-    cg.finish_ir_long(out, long, &part, &noreturn_cold.blocks)
+    let warnings = cg
+        .finish_ir_long(out, long, &part, &noreturn_cold.blocks)
         .unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("function 0x1000") && w.contains("ZF") && w.contains("0x1005")),
+        "{warnings:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

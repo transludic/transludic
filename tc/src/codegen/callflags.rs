@@ -847,24 +847,27 @@ pub(super) fn check_long_undefined(
     lowered: &dyn Fn(&u32) -> bool,
     open: &dyn Fn(u32) -> bool,
     gaps: &BTreeSet<u32>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let reads = Reads::new(part, blocks, lowered);
     let cold_calls = noreturn_cold_calls(part, blocks);
     let (undefined, warnings) = reads.undefined(lowered, open);
     let (warned, undefined): (Vec<_>, Vec<_>) = undefined
         .into_iter()
         .partition(|(f, at, _)| gaps.contains(f) || at.is_some_and(|ip| cold_calls.contains(&ip)));
+    let mut emitted = Vec::with_capacity(warned.len() + warnings.len());
     for (_, _, what) in warned {
         log::warn!("tc IR (64-bit): {what} (gap exit or branch target after likely noreturn call)");
+        emitted.push(what);
     }
-    for what in &warnings {
+    for what in warnings {
         log::warn!("tc IR (64-bit): {what}");
+        emitted.push(what);
     }
     if !undefined.is_empty() {
         let lines: Vec<String> = undefined.into_iter().map(|(_, _, what)| what).collect();
         return Err(lines.join("\n"));
     }
-    Ok(())
+    Ok(emitted)
 }
 
 /// The functions with an instruction that writes the direction flag.

@@ -377,7 +377,7 @@ impl CodeGen<'_> {
         long: Long,
         part: &Partition,
         blocks: &HashMap<u32, Block>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let dir = format!("{outdir}/ir");
         log::info!("{}", summary(&long));
         if !long.refused.is_empty() {
@@ -388,7 +388,7 @@ impl CodeGen<'_> {
         }
         if long.funcs.is_empty() {
             tcir::clear_ir(outdir);
-            return Ok(());
+            return Ok(Vec::new());
         }
         let lowered_set: BTreeSet<u32> = long.lowered.iter().map(|&(e, _, _)| e).collect();
         let gap_funcs: BTreeSet<u32> = long.gaps.iter().map(|&(f, _, _)| f).collect();
@@ -396,7 +396,7 @@ impl CodeGen<'_> {
         if let crate::Module::Windows(m) = self.module {
             open_set.extend(&m.exports);
         }
-        super::callflags::check_long_undefined(
+        let flag_warnings = super::callflags::check_long_undefined(
             part,
             blocks,
             &|pc| lowered_set.contains(pc),
@@ -460,7 +460,7 @@ impl CodeGen<'_> {
         write_if_changed(&format!("{dir}/unlowered.txt"), unlowered.as_bytes())?;
         write_if_changed(&format!("{dir}/gap_exits.txt"), gaps.as_bytes())?;
         write_if_changed(&format!("{outdir}/build.rs"), BUILD_RS.as_bytes())?;
-        Ok(())
+        Ok(flag_warnings)
     }
 }
 

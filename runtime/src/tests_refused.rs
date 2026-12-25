@@ -15,7 +15,7 @@ const CALLED_BACK: u32 = 0x1030;
 const BUILTIN: u32 = 0x2000;
 const CALLS_BACK: u32 = 0x2010;
 const REDIRECTS: u32 = 0x2020;
-/// As winapi's SEH_AFTER_HANDLER: code returns to it, and its own Cont says where to go on.
+/// A continuation builtin that guest code returns to: its own Cont says where to go on.
 const CONTINUATION: u32 = 0x2030;
 const STACK: u32 = 0x8000;
 
