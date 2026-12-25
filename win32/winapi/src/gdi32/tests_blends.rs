@@ -135,3 +135,78 @@ fn gdi_gradient_fill_rect_and_triangle() {
         },
     );
 }
+
+#[test]
+fn gdi_gradient_fill_32bpp_bitfields_alpha_and_masks() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::gdi_gradient_fill_32bpp_bitfields_alpha_and_masks"
+        ),
+        || {
+            let mut ctx = crate::test_util::context();
+            let verts = 0x5000u32;
+            let mesh = 0x5100u32;
+
+            // 1) 32bpp BI_BITFIELDS with standard masks 0x00ff0000 / 0x0000ff00 / 0x000000ff:
+            // Wine dibdrv/bitblt.c:1459,1471,1483 clears Alpha to 0 (Windows bug).
+            crate::guest::write_bytes(&mut ctx.memory, 0x2000, &[0; 64]);
+            let mut bf_std = Bitmap::new_simple(4, 4, 0x2000);
+            bf_std.bgrx = true;
+            bf_std.dib = true;
+            bf_std.bitfields = true;
+            bf_std.masks = [0x00ff_0000, 0x0000_ff00, 0x0000_00ff];
+            let dc_std = gdi32::lock().new_memory_dc(bf_std);
+
+            write_trivertex(&mut ctx, verts, 0, 0, 0xff00, 0, 0, 0x8000);
+            write_trivertex(&mut ctx, verts + 16, 4, 4, 0xff00, 0, 0, 0xff00);
+            crate::guest::write_bytes(&mut ctx.memory, mesh, &[0, 0, 0, 0, 1, 0, 0, 0]);
+            assert!(GdiGradientFill(&mut ctx, dc_std, verts, 2, mesh, 1, 0));
+            assert_eq!(
+                ctx.memory.read::<u32>(0x2000),
+                0x00ff_0000,
+                "32bpp BI_BITFIELDS rect gradient must write alpha=0"
+            );
+
+            // Triangle mode on BI_BITFIELDS also writes alpha=0.
+            crate::guest::write_bytes(&mut ctx.memory, 0x2000, &[0; 64]);
+            write_trivertex(&mut ctx, verts, 0, 0, 0, 0xff00, 0, 0xff00);
+            write_trivertex(&mut ctx, verts + 16, 4, 0, 0, 0xff00, 0, 0xff00);
+            write_trivertex(&mut ctx, verts + 32, 0, 4, 0, 0xff00, 0, 0xff00);
+            let tri_bytes: Vec<u8> = [0u32, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+            crate::guest::write_bytes(&mut ctx.memory, mesh, &tri_bytes);
+            assert!(GdiGradientFill(&mut ctx, dc_std, verts, 3, mesh, 1, 2));
+            assert_eq!(
+                ctx.memory.read::<u32>(0x2000),
+                0x0000_ff00,
+                "32bpp BI_BITFIELDS triangle gradient must write alpha=0"
+            );
+
+            // 2) 32bpp BI_BITFIELDS with swapped masks R=0xff, G=0xff00, B=0xff0000:
+            // red writes into the low byte, blue into byte 2, and alpha stays 0.
+            crate::guest::write_bytes(&mut ctx.memory, 0x3000, &[0; 64]);
+            let mut bf_swap = Bitmap::new_simple(4, 4, 0x3000);
+            bf_swap.bgrx = true;
+            bf_swap.dib = true;
+            bf_swap.bitfields = true;
+            bf_swap.masks = [0x0000_00ff, 0x0000_ff00, 0x00ff_0000];
+            let dc_swap = gdi32::lock().new_memory_dc(bf_swap);
+
+            write_trivertex(&mut ctx, verts, 0, 0, 0xff00, 0, 0, 0xff00);
+            write_trivertex(&mut ctx, verts + 16, 4, 4, 0, 0, 0xff00, 0xff00);
+            crate::guest::write_bytes(&mut ctx.memory, mesh, &[0, 0, 0, 0, 1, 0, 0, 0]);
+            assert!(GdiGradientFill(&mut ctx, dc_swap, verts, 2, mesh, 1, 0));
+            assert_eq!(
+                ctx.memory.read::<u32>(0x3000),
+                0x0000_00ff,
+                "swapped BI_BITFIELDS left edge red in low byte with alpha=0"
+            );
+            let right = ctx.memory.read::<u32>(0x300c);
+            assert_eq!(right >> 24, 0, "swapped BI_BITFIELDS alpha=0");
+            assert!(
+                ((right >> 16) & 0xff) > 170,
+                "swapped BI_BITFIELDS blue in byte 2: {right:#x}"
+            );
+        },
+    );
+}

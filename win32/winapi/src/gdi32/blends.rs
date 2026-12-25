@@ -105,9 +105,15 @@ fn row_index(bmp: &gdi32::Bitmap, y: u32) -> u32 {
 
 fn write_px32(mem: &mut runtime::Memory, bmp: &gdi32::Bitmap, x: u32, y: u32, rgba: [u8; 4]) {
     let [r, g, b, a] = rgba;
-    // Wine: dlls/win32u/dibdrv/primitives.c gradient_rgb_8888 / gradient_triangle_8888:
-    // 32-bit DIBs receive the interpolated alpha byte in byte 3.
-    let px = if bmp.bgrx {
+    // Wine: dlls/win32u/dibdrv/bitblt.c:1459,1471,1483 ("Windows bug: no alpha on a8r8g8b8
+    // created with bitfields") and dibdrv/primitives.c convert_to_32: BI_BITFIELDS packs RGB
+    // through bmp.masks with alpha/X bits 0; BI_RGB 32-bit DIBs write interpolated alpha in
+    // byte 3 (primitives.c gradient_rgb_8888 / gradient_triangle_8888).
+    let px = if bmp.bitfields {
+        super::fill::colorref_to_pixel(bmp, [r, g, b])
+            .unwrap_or(0)
+            .to_le_bytes()
+    } else if bmp.bgrx {
         [b, g, r, a]
     } else {
         [r, g, b, 0xff]
