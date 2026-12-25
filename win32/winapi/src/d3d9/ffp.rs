@@ -160,6 +160,9 @@ pub struct PsKey {
     /// key's range (State::color_key). Wine: wined3d_ffp_get_fs_settings color_key_enabled,
     /// glsl_shader.c shader_glsl_generate_colour_key_test.
     pub color_key: bool,
+    /// D3DRS_POINTSPRITEENABLE on a point-list draw: stage texture coordinates come from
+    /// `gl_PointCoord` (with flipped Y matching `d3d_fixup`).
+    pub point_sprite: bool,
 }
 
 // Wine: dlls/wined3d/utils.c compute_texture_matrix
@@ -257,7 +260,7 @@ uniform float u_mat_power;\nuniform vec4 u_ambient;
 uniform vec4 u_light_diffuse[8];\nuniform vec4 u_light_specular[8];\nuniform vec4 u_light_ambient[8];
 uniform vec4 u_light_pos[8];\nuniform vec4 u_light_dir[8];
 uniform vec4 u_light_att[8];\nuniform vec4 u_light_spot[8];
-uniform vec4 u_fogparam;\nuniform vec4 u_pointsize;
+uniform vec4 u_fogparam;\nuniform vec4 u_pointsize;\nuniform vec4 u_pointscale;
 vec3 ffp_normalize(vec3 n) { float l = dot(n, n); return l == 0.0 ? n : n * inversesqrt(l); }
 void main() {
 ",
@@ -492,12 +495,27 @@ void main() {
         _ => s.push_str("    d3d_fog = 1.0;\n"),
     }
     // provenance-end
-    if k.point_size {
-        s.push_str("    gl_PointSize = clamp(a_psize, u_pointsize.y, u_pointsize.z);\n");
+    // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (point size
+    // attenuation and [POINTSIZE_MIN, POINTSIZE_MAX] clamp).
+    let ps_in = if k.point_size {
+        "a_psize"
     } else {
-        s.push_str("    gl_PointSize = u_pointsize.x;\n");
+        "u_pointsize.x"
+    };
+    if k.rhw {
+        let _ = writeln!(
+            s,
+            "    gl_PointSize = min(max({ps_in}, u_pointsize.y), u_pointsize.z);"
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "    {{ float d3d_pa = u_pointscale.x + u_pointscale.y * length(ec_pos.xyz) + u_pointscale.z * dot(ec_pos.xyz, ec_pos.xyz); float d3d_ps = d3d_pa > 0.0 ? ({ps_in}) / sqrt(d3d_pa) : ({ps_in}); gl_PointSize = min(max(d3d_ps, u_pointsize.y), u_pointsize.z); }}"
+        );
     }
-    s.push_str("}\n");
+    s.push_str(
+        "    if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n}\n",
+    );
     s
 }
 
@@ -639,7 +657,14 @@ pub fn fragment(k: &PsKey) -> String {
             let _ = writeln!(s, "    vec4 tex{i} = vec4(1.0);");
             continue;
         }
-        let tc = format!("d3d_t{i}");
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader:
+        // point sprites replace every stage's texture coordinate with point coords (z=0, w=0).
+        // `d3d_fixup` flips Y, so D3D top (v=0) is GL bottom (gl_PointCoord.y=1).
+        let tc = if k.point_sprite {
+            "vec4(gl_PointCoord.x, 1.0 - gl_PointCoord.y, 0.0, 0.0)".to_string()
+        } else {
+            format!("d3d_t{i}")
+        };
         // The stage before a bump-mapping stage perturbs this one's coordinates.
         let coord = if i > 0
             && matches!(

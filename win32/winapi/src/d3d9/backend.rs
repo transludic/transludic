@@ -151,6 +151,11 @@ pub mod rs {
     pub const EMISSIVEMATERIALSOURCE: usize = 148;
     pub const POINTSIZE: usize = 154;
     pub const POINTSIZE_MIN: usize = 155;
+    pub const POINTSPRITEENABLE: usize = 156;
+    pub const POINTSCALEENABLE: usize = 157;
+    pub const POINTSCALE_A: usize = 158;
+    pub const POINTSCALE_B: usize = 159;
+    pub const POINTSCALE_C: usize = 160;
     pub const POINTSIZE_MAX: usize = 166;
     pub const COLORWRITEENABLE: usize = 168;
     pub const COLORWRITEENABLE1: usize = 190;
@@ -2762,10 +2767,13 @@ impl Backend {
         };
         let vertex_fog = matches!(vs, VsHalf::Shader(..))
             || matches!(vs, VsHalf::Ffp(k) if k.fog != 0 && k.fog != 5);
+        let is_points = d.prim == 1;
+        let point_sprite = is_points && st.render_states[rs::POINTSPRITEENABLE] != 0;
         let ps = match ps_obj {
             Some(obj) => {
                 let mut key = glsl::PsKey {
                     common: Self::frag_common(st, vertex_fog),
+                    point_sprite,
                     ..Default::default()
                 };
                 let ver = st.objects[&obj]
@@ -2804,6 +2812,7 @@ impl Backend {
             None => {
                 let mut k = Self::ffp_ps_key(st);
                 k.common = Self::frag_common(st, vertex_fog);
+                k.point_sprite = point_sprite;
                 PsHalf::Ffp(k)
             }
         };
@@ -2827,7 +2836,7 @@ impl Backend {
         }
         drop(program_span);
         let uniforms = span(Phase::DrawUniforms);
-        self.set_uniforms(st, key, size, vs_consts, ps_consts);
+        self.set_uniforms(st, key, size, vs_consts, ps_consts, is_points);
         drop(uniforms);
         let textures = span(Phase::DrawTextures);
         self.bind_textures(gx, st, samplers);
@@ -3049,6 +3058,7 @@ impl Backend {
         _size: (u32, u32),
         vs_consts: usize,
         ps_consts: usize,
+        is_points: bool,
     ) {
         let r = &st.render_states;
         let [vx, vy, vw, vh, _, _] = st.viewport;
@@ -3057,6 +3067,16 @@ impl Backend {
             "u_posfix",
             3,
             &fw(&[1.0 / vw.max(1) as f32, 1.0 / vh.max(1) as f32, 0.0, 0.0]),
+        );
+        // Wine: dlls/wined3d/stateblock.c (point size & clamp constants; MaxPointSize = 64.0).
+        let ps_size = f32::from_bits(r[rs::POINTSIZE]);
+        let ps_min = f32::from_bits(r[rs::POINTSIZE_MIN]).max(0.0);
+        let ps_max = f32::from_bits(r[rs::POINTSIZE_MAX]).clamp(0.0, 64.0);
+        self.set(
+            key,
+            "u_pointsize",
+            3,
+            &fw(&[ps_size, ps_min, ps_max, if is_points { 1.0 } else { 0.0 }]),
         );
         self.set(key, "u_alpharef", 0, &fw(&[(r[rs::ALPHAREF] & 255) as f32]));
         let (fs, fe, fd) = (
@@ -3104,17 +3124,20 @@ impl Backend {
                         -2.0 / vh.max(1) as f32,
                     ]),
                 );
-                self.set(
-                    key,
-                    "u_pointsize",
-                    3,
-                    &[
-                        r[rs::POINTSIZE],
-                        r[rs::POINTSIZE_MIN],
-                        r[rs::POINTSIZE_MAX],
-                        0,
-                    ],
-                );
+                // Wine: dlls/wined3d/stateblock.c (point scale attenuation divided by vh^2).
+                let point_scale = if r[rs::POINTSCALEENABLE] != 0 {
+                    let h = vh.max(1) as f32;
+                    let sf = h * h;
+                    [
+                        f32::from_bits(r[rs::POINTSCALE_A]) / sf,
+                        f32::from_bits(r[rs::POINTSCALE_B]) / sf,
+                        f32::from_bits(r[rs::POINTSCALE_C]) / sf,
+                        0.0,
+                    ]
+                } else {
+                    [1.0, 0.0, 0.0, 0.0]
+                };
+                self.set(key, "u_pointscale", 3, &fw(&point_scale));
                 if k.lighting {
                     // D3DMATERIAL9: Diffuse, Ambient, Specular, Emissive (RGBA floats), Power.
                     let m = &st.material;

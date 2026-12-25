@@ -973,8 +973,9 @@ fn ignored_render_state(state: u32) -> Option<(&'static str, u32)> {
         151 => ("D3DRS_VERTEXBLEND", 0),
         // Applied by the WebGPU backend (clip distances; MRT write masks), not by GL.
         152 if !backend::webgpu() => ("D3DRS_CLIPPLANEENABLE", 0),
-        156 => ("D3DRS_POINTSPRITEENABLE", 0),
-        157 => ("D3DRS_POINTSCALEENABLE", 0),
+        // Applied by the GL backend (gl_PointSize/gl_PointCoord), not by WebGPU (1px points).
+        156 if backend::webgpu() => ("D3DRS_POINTSPRITEENABLE", 0),
+        157 if backend::webgpu() => ("D3DRS_POINTSCALEENABLE", 0),
         163 => ("D3DRS_PATCHEDGESTYLE", 0),
         167 => ("D3DRS_INDEXEDVERTEXBLENDENABLE", 0),
         184 => ("D3DRS_ENABLEADAPTIVETESSELLATION", 0),
@@ -10749,6 +10750,8 @@ mod tests_fog_caps;
 mod tests_format_pitch;
 #[cfg(test)]
 mod tests_l6v5u5;
+#[cfg(test)]
+mod tests_point_sprites;
 #[cfg(test)]
 mod tests_present_cursor_validation;
 #[cfg(test)]

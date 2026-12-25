@@ -234,7 +234,14 @@ pub struct PsKey {
     /// Star Wars: The Old Republic samples a 2D texture through a volume sampler).
     pub bound_2d: u16,
     pub bound_3d: u16,
+    /// D3DRS_POINTSPRITEENABLE on a point-list draw: texture coordinate inputs read
+    /// `vec4(gl_PointCoord.x, 1.0 - gl_PointCoord.y, 0.0, 0.0)`.
+    pub point_sprite: bool,
 }
+
+/// GLSL expression for a D3D9 point sprite coordinate (Y flipped to match `d3d_fixup`,
+/// z = 0, w = 0 per Wine's `glsl_shader.c` `shader_glsl_generate_pshader`).
+const POINT_COORD_GLSL: &str = "vec4(gl_PointCoord.x, 1.0 - gl_PointCoord.y, 0.0, 0.0)";
 
 /// A shader model 2+ sampler's type (0 2D, 1 cube, 2 volume) from its dcl's D3DSAMPLER_TEXTURE_TYPE,
 /// or the bound texture's where a 2D and volume texture and sampler are mismatched.
@@ -388,6 +395,8 @@ impl Gen<'_> {
             reg::TEXTURE => {
                 if self.ps1() {
                     format!("t{n}")
+                } else if self.ps_key.point_sprite {
+                    POINT_COORD_GLSL.to_string()
                 } else {
                     format!("d3d_t{n}")
                 }
@@ -644,7 +653,14 @@ impl Gen<'_> {
     fn tex(&mut self, i: &Ins) -> Option<Vec<String>> {
         let d = i.dst?;
         let dn = d.reg.num;
-        let tc = |n: u16| format!("d3d_t{n}");
+        let ps = self.ps_key.point_sprite;
+        let tc = |n: u16| {
+            if ps {
+                POINT_COORD_GLSL.to_string()
+            } else {
+                format!("d3d_t{n}")
+            }
+        };
         let mut out = Vec::new();
         match i.op {
             op::TEX if self.ver < 0x0104 => {
@@ -1131,6 +1147,7 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
     s.push_str(HELPERS);
     s.push_str(POSITION_FIXUP);
+    s.push_str("uniform vec4 u_pointsize;\n");
     s.push_str(VARYINGS_OUT);
     for &(n, _, _) in &inputs {
         let _ = writeln!(s, "in vec4 vs_in{n};");
@@ -1169,6 +1186,7 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
             let _ = writeln!(s, "    d3d_t{n} = vec4(0.0, 0.0, 0.0, 1.0);");
         }
         s.push_str("    d3d_fog = 0.0;\n");
+        let mut psize_reg: Option<u8> = None;
         for (r, u, i) in dcls(sh, reg::TEXCRDOUT) {
             match (u, i) {
                 (shader::usage::POSITION, 0) => {
@@ -1176,6 +1194,9 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
                 }
                 (shader::usage::FOG, 0) => {
                     let _ = writeln!(s, "    d3d_fog = oT{r}.x;");
+                }
+                (shader::usage::PSIZE, 0) => {
+                    psize_reg = Some(r);
                 }
                 (shader::usage::PSIZE, _) => {}
                 _ => match sm3_varying(u, i) {
@@ -1188,7 +1209,24 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
                 },
             }
         }
-        s.push_str("    gl_Position = d3d_fixup(oPos);\n    gl_PointSize = 1.0;\n}\n");
+        s.push_str("    gl_Position = d3d_fixup(oPos);\n");
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (point size).
+        match psize_reg {
+            Some(r) => {
+                let _ = writeln!(
+                    s,
+                    "    gl_PointSize = min(max(oT{r}.x, u_pointsize.y), u_pointsize.z);"
+                );
+            }
+            None => {
+                s.push_str(
+                    "    gl_PointSize = min(max(u_pointsize.x, u_pointsize.y), u_pointsize.z);\n",
+                );
+            }
+        }
+        s.push_str(
+            "    if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n}\n",
+        );
     } else {
         s.push_str("    gl_Position = d3d_fixup(oPos);\n");
         s.push_str("    d3d_c0 = clamp(oD0, 0.0, 1.0);\n    d3d_c1 = clamp(oD1, 0.0, 1.0);\n");
@@ -1203,6 +1241,10 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
             i.dst
                 .is_some_and(|d| d.reg.ty == reg::RASTOUT && d.reg.num == 1)
         });
+        let writes_psize = sh.ins.iter().any(|i| {
+            i.dst
+                .is_some_and(|d| d.reg.ty == reg::RASTOUT && d.reg.num == 2)
+        });
         if key.fog_src == 1 {
             s.push_str("    d3d_fog = oPos.z;\n");
         } else if key.fog_src == 2 {
@@ -1212,7 +1254,16 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
         } else {
             s.push_str("    d3d_fog = d3d_c1.w;\n");
         }
-        s.push_str("    gl_PointSize = 1.0;\n}\n");
+        if writes_psize {
+            s.push_str("    gl_PointSize = min(max(oPts.x, u_pointsize.y), u_pointsize.z);\n");
+        } else {
+            s.push_str(
+                "    gl_PointSize = min(max(u_pointsize.x, u_pointsize.y), u_pointsize.z);\n",
+            );
+        }
+        s.push_str(
+            "    if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n}\n",
+        );
     }
     for w in &g.warnings {
         log::warn!("d3d9 vs translation: {w}");
@@ -1266,6 +1317,10 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
         // Inputs by their dcl semantics.
         s.push_str("void main() {\n");
         for (r, u, i) in dcls(sh, reg::INPUT) {
+            if key.point_sprite && u == shader::usage::TEXCOORD {
+                let _ = writeln!(s, "    v{r} = {POINT_COORD_GLSL};");
+                continue;
+            }
             match sm3_varying(u, i) {
                 Some(v) => {
                     let _ = writeln!(s, "    v{r} = {v};");
