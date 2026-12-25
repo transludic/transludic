@@ -1030,6 +1030,71 @@ pub fn glDrawRangeElementsEXT(
 ) {
     glDrawElements(ctx, mode, count, ty, indices)
 }
+/// OpenGL 1.4 spec 2.8 / Mesa: main/draw.c _mesa_MultiDrawArrays.
+pub fn glMultiDrawArrays(ctx: &mut Context, mode: u32, first: u32, count: u32, drawcount: u32) {
+    if (drawcount as i32) < 0 {
+        return w(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
+    }
+    if drawcount == 0 {
+        return;
+    }
+    let Some(bytes) = drawcount.checked_mul(4).map(|n| n as usize) else {
+        return crate::guest::bad_pointer("glMultiDrawArrays", first);
+    };
+    let Some(firsts) = crate::guest::user_bytes(&ctx.memory, first, bytes).map(|b| b.to_vec())
+    else {
+        return crate::guest::bad_pointer("glMultiDrawArrays", first);
+    };
+    let Some(counts) = crate::guest::user_bytes(&ctx.memory, count, bytes).map(|b| b.to_vec())
+    else {
+        return crate::guest::bad_pointer("glMultiDrawArrays", count);
+    };
+    for (f_b, c_b) in firsts.chunks_exact(4).zip(counts.chunks_exact(4)) {
+        let f = u32::from_le_bytes([f_b[0], f_b[1], f_b[2], f_b[3]]);
+        let c = u32::from_le_bytes([c_b[0], c_b[1], c_b[2], c_b[3]]);
+        if (c as i32) > 0 {
+            crate::opengl32::glDrawArrays(ctx, mode, f as i32, c as i32);
+        } else if (c as i32) < 0 {
+            w(|fr| fr.set_error(0x0501));
+        }
+    }
+}
+/// OpenGL 1.4 spec 2.8 / Mesa: main/draw.c _mesa_MultiDrawElements.
+pub fn glMultiDrawElements(
+    ctx: &mut Context,
+    mode: u32,
+    count: u32,
+    ty: u32,
+    indices: u32,
+    drawcount: u32,
+) {
+    if (drawcount as i32) < 0 {
+        return w(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
+    }
+    if drawcount == 0 {
+        return;
+    }
+    let Some(bytes) = drawcount.checked_mul(4).map(|n| n as usize) else {
+        return crate::guest::bad_pointer("glMultiDrawElements", count);
+    };
+    let Some(counts) = crate::guest::user_bytes(&ctx.memory, count, bytes).map(|b| b.to_vec())
+    else {
+        return crate::guest::bad_pointer("glMultiDrawElements", count);
+    };
+    let Some(ptrs) = crate::guest::user_bytes(&ctx.memory, indices, bytes).map(|b| b.to_vec())
+    else {
+        return crate::guest::bad_pointer("glMultiDrawElements", indices);
+    };
+    for (c_b, p_b) in counts.chunks_exact(4).zip(ptrs.chunks_exact(4)) {
+        let c = u32::from_le_bytes([c_b[0], c_b[1], c_b[2], c_b[3]]);
+        let p = u32::from_le_bytes([p_b[0], p_b[1], p_b[2], p_b[3]]);
+        if (c as i32) > 0 {
+            crate::opengl32::glDrawElements(ctx, mode, c as i32, ty, p);
+        } else if (c as i32) < 0 {
+            w(|fr| fr.set_error(0x0501));
+        }
+    }
+}
 // EXT_compiled_vertex_array: locking is a hint that the arrays won't change, letting a driver
 // cache transformed vertices; drawing without that cache is conformant (its spec, "Overview").
 // Mesa: src/mesa/main/varray.c _mesa_LockArraysEXT

@@ -52,6 +52,10 @@ pub const EXPORTS: &[&str] = &[
     "glIsProgramARB",
     "glMapBuffer",
     "glMapBufferARB",
+    "glMultiDrawArrays",
+    "glMultiDrawArraysEXT",
+    "glMultiDrawElements",
+    "glMultiDrawElementsEXT",
     "glMultiTexCoord1d",
     "glMultiTexCoord1dv",
     "glMultiTexCoord1f",
@@ -752,5 +756,31 @@ pub fn glMultiTexCoord4sv(ctx: &mut Context, a0: u32, a1: u32) {
     crate::gl::exports::glMultiTexCoord4sv(ctx, a0, a1)
 }
 
+/// Mesa: main/draw.c _mesa_MultiDrawArrays (OpenGL 1.4).
+#[win32_derive::dllexport]
+pub fn glMultiDrawArrays(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
+    crate::gl::exports::glMultiDrawArrays(ctx, a0, a1, a2, a3)
+}
+
+/// Mesa: main/draw.c _mesa_MultiDrawArrays (EXT_multi_draw_arrays).
+#[win32_derive::dllexport]
+pub fn glMultiDrawArraysEXT(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
+    crate::gl::exports::glMultiDrawArrays(ctx, a0, a1, a2, a3)
+}
+
+/// Mesa: main/draw.c _mesa_MultiDrawElements (OpenGL 1.4).
+#[win32_derive::dllexport]
+pub fn glMultiDrawElements(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) {
+    crate::gl::exports::glMultiDrawElements(ctx, a0, a1, a2, a3, a4)
+}
+
+/// Mesa: main/draw.c _mesa_MultiDrawElements (EXT_multi_draw_arrays).
+#[win32_derive::dllexport]
+pub fn glMultiDrawElementsEXT(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) {
+    crate::gl::exports::glMultiDrawElements(ctx, a0, a1, a2, a3, a4)
+}
+
 #[cfg(test)]
 mod tests_gl12_15_aliases;
+#[cfg(test)]
+mod tests_multidraw;
