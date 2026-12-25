@@ -1028,6 +1028,11 @@ pub fn FreeResource(_ctx: &mut Context, hResData: u32) -> bool {
 #[win32_derive::dllexport]
 pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool {
     let mut k = lock();
+    if matches!(k.objects.get(hFile), Some(Object::Nul(_))) {
+        drop(k);
+        ctx.memory.write::<u64>(lpFileSize, 0);
+        return true;
+    }
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
@@ -1064,6 +1069,13 @@ pub fn SetFilePointerEx(
         }
     };
     let mut k = super::file::lock_io(hFile.to_raw());
+    if matches!(k.objects.get(hFile), Some(Object::Nul(_))) {
+        drop(k);
+        if lpNewFilePointer != 0 {
+            ctx.memory.write::<u64>(lpNewFilePointer, 0);
+        }
+        return true;
+    }
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);

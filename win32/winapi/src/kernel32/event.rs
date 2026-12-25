@@ -28,6 +28,8 @@ pub enum Object {
     Mailslot(crate::kernel32::mailslot::MailslotEnd),
     /// A CreateToolhelp32Snapshot snapshot (toolhelp.rs).
     Snapshot(crate::kernel32::toolhelp::Snapshot),
+    /// The NUL bit-bucket device (file.rs).
+    Nul(u32),
 }
 
 impl Object {
@@ -44,6 +46,7 @@ impl Object {
             Object::Pipe(p) => Some(&mut p.refs),
             Object::Process(p) => Some(&mut p.refs),
             Object::Mailslot(m) => Some(&mut m.refs),
+            Object::Nul(r) => Some(r),
             _ => None,
         }
     }

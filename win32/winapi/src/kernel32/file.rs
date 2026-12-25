@@ -1035,6 +1035,34 @@ static FILE_ACCESS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>
 static FILE_PATHS: std::sync::Mutex<Option<std::collections::HashMap<u32, std::path::PathBuf>>> =
     std::sync::Mutex::new(None);
 
+/// Handles opened with FILE_FLAG_DELETE_ON_CLOSE: (real host path, opened host path).
+/// Unlinked when the last handle to the file closes.
+static DELETE_ON_CLOSE: std::sync::Mutex<
+    Option<std::collections::HashMap<u32, (std::path::PathBuf, std::path::PathBuf)>>,
+> = std::sync::Mutex::new(None);
+
+/// Whether `name` names the NUL DOS device ("NUL", "NUL:", "\\.\NUL", "//./NUL", "C:\NUL", etc.).
+// Wine: dlls/ntdll/path.c RtlIsDosDeviceName_U / server/file.c
+fn is_nul_device(name: &str) -> bool {
+    let b = name.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    if b.len() >= 4
+        && b.first().copied().is_some_and(sep)
+        && b.get(1).copied().is_some_and(sep)
+        && matches!(b.get(2), Some(b'.' | b'?'))
+        && b.get(3).copied().is_some_and(sep)
+    {
+        let rest = name.get(4..).unwrap_or("").trim_end_matches([':', ' ']);
+        return rest.eq_ignore_ascii_case("NUL");
+    }
+    if let Some((start, len)) = super::k32file3::dos_device(name)
+        && let Some(dev) = name.get(start..start.saturating_add(len))
+    {
+        return dev.eq_ignore_ascii_case("NUL");
+    }
+    false
+}
+
 /// The host path a CreateFile handle was opened on.
 pub(super) fn handle_path(handle: u32) -> Option<std::path::PathBuf> {
     FILE_PATHS
@@ -1184,6 +1212,12 @@ pub(super) fn create_file(
     }
     if let Some(h) = console_device(name, dwDesiredAccess) {
         return h;
+    }
+    // Wine: server/file.c / dlls/ntdll/path.c — NUL device is a character bit-bucket.
+    if is_nul_device(name) {
+        let handle = lock().objects.add(Object::Nul(1));
+        super::set_last_error(0);
+        return handle;
     }
     if let Some(code) = super::k32file3::name_refusal(name) {
         super::set_last_error(code);
@@ -1342,6 +1376,14 @@ pub(super) fn create_file(
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
             let handle = add_file_handle(file, &path, dwDesiredAccess, dwFlagsAndAttributes);
+            if dwFlagsAndAttributes & 0x0400_0000 != 0 {
+                // FILE_FLAG_DELETE_ON_CLOSE: unlink when the last handle closes.
+                DELETE_ON_CLOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .insert(handle.to_raw(), (real.clone(), path.clone()));
+            }
             if dwFlagsAndAttributes & 0x4000_0000 != 0 {
                 // FILE_FLAG_OVERLAPPED: BindIoCompletionCallback takes only these (issue 1571).
                 super::iocb::note_overlapped(handle.to_raw());
@@ -1737,6 +1779,38 @@ pub fn ReadFile(
     }
     let offset = overlapped_pos(ctx, lpOverlapped.addr, false);
     let mut kernel32 = lock_io(hFile.to_raw());
+    if matches!(kernel32.objects.get(hFile), Some(Object::Nul(_))) {
+        drop(kernel32);
+        if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToRead, true) {
+            super::set_last_error(998); // ERROR_NOACCESS
+            return false;
+        }
+        if crate::guest::bytes_mut(
+            &mut ctx.memory,
+            lpBuffer.addr,
+            nNumberOfBytesToRead as usize,
+        )
+        .is_none()
+        {
+            crate::guest::bad_pointer("ReadFile", lpBuffer.addr);
+            return false;
+        }
+        if lpOverlapped.addr != 0 {
+            let eof = nNumberOfBytesToRead != 0;
+            overlapped_done(
+                ctx,
+                hFile.to_raw(),
+                lpOverlapped.addr,
+                if eof { STATUS_END_OF_FILE } else { 0 },
+                0,
+            );
+            if eof {
+                super::set_last_error(38); // ERROR_HANDLE_EOF
+                return false;
+            }
+        }
+        return true;
+    }
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("ReadFile({hFile:?}): unknown handle");
         drop(kernel32);
@@ -1928,6 +2002,20 @@ pub fn WriteFile(
         return r.is_some() as u32;
     }
     let mut kernel32 = lock_io(hFile);
+    if matches!(
+        kernel32.objects.get(crate::HANDLE::from_raw(hFile)),
+        Some(Object::Nul(_))
+    ) {
+        drop(kernel32);
+        if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToWrite, false) {
+            super::set_last_error(1784); // ERROR_INVALID_USER_BUFFER
+            return 0;
+        }
+        if lpOverlapped.addr != 0 {
+            overlapped_done(ctx, hFile, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
+        }
+        return written(ctx);
+    }
     let Some(Object::File(file)) = kernel32.objects.get_mut(crate::HANDLE::from_raw(hFile)) else {
         log::warn!("WriteFile({hFile:x}): unknown handle");
         drop(kernel32);
@@ -2003,6 +2091,16 @@ pub fn SetFilePointer(
         lDistanceToMove as i64
     };
     let mut kernel32 = lock_io(hFile.to_raw());
+    if matches!(kernel32.objects.get(hFile), Some(Object::Nul(_))) {
+        drop(kernel32);
+        if lpDistanceToMoveHigh.addr != 0
+            && lpDistanceToMoveHigh.write(&mut ctx.memory, 0).is_none()
+        {
+            crate::guest::bad_pointer("SetFilePointer", lpDistanceToMoveHigh.addr);
+            return INVALID_SET_FILE_POINTER;
+        }
+        return 0;
+    }
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("SetFilePointer({hFile:?}): unknown handle");
         drop(kernel32);
@@ -2112,6 +2210,7 @@ pub fn FlushFileBuffers(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock_io(hFile.to_raw());
     match kernel32.objects.get_mut(hFile) {
         Some(Object::File(file)) => file.flush().is_ok(),
+        Some(Object::Nul(_)) => true,
         Some(Object::Pipe(p)) if !p.is_write_end() => {
             drop(kernel32);
             super::set_last_error(5); // ERROR_ACCESS_DENIED
@@ -2201,6 +2300,24 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         m.remove(&hObject.to_raw());
     }
     if lock().objects.get(hObject).is_none() {
+        let del = DELETE_ON_CLOSE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|m| m.remove(&hObject.to_raw()));
+        if let Some((real, path)) = del {
+            let in_overlay = overlay().is_some_and(|ov| path.starts_with(ov));
+            if !in_overlay {
+                let _ = host::fs::remove_file(&path);
+            }
+            if let Some(ov) = overlay()
+                && shadow(ov, initial_cwd(), &real).is_some()
+            {
+                super::whiteout::add(initial_cwd(), &real);
+            }
+            super::wide::set_read_only(&path, false);
+            super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+        }
         super::share::forget(hObject.to_raw());
         super::ntquery_file::forget(hObject.to_raw());
         // Outstanding directory change requests complete first: their completion packet or
@@ -2296,6 +2413,7 @@ pub fn GetFileType(_ctx: &mut Context, hFile: u32) -> u32 /* FILE_TYPE */ {
     }
     match lock().objects.get(crate::HANDLE::from_raw(hFile)) {
         Some(Object::File(_)) => return FILE_TYPE_DISK,
+        Some(Object::Nul(_)) => return FILE_TYPE_CHAR,
         Some(Object::Pipe(_)) => return FILE_TYPE_PIPE,
         Some(Object::Mailslot(_)) => {
             super::set_last_error(0); // NO_ERROR

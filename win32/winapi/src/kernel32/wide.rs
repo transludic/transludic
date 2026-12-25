@@ -494,6 +494,13 @@ pub fn CreateFileW(
 #[win32_derive::dllexport]
 pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<u32>) -> u32 {
     let mut kernel32 = lock();
+    if matches!(kernel32.objects.get(hFile), Some(Object::Nul(_))) {
+        drop(kernel32);
+        if lpFileSizeHigh.addr != 0 {
+            ctx.memory.write::<u32>(lpFileSizeHigh.addr, 0);
+        }
+        return 0;
+    }
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("GetFileSize({hFile:?}): unknown handle");
         return 0xffff_ffff;
