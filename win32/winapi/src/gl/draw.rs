@@ -125,6 +125,53 @@ fn gl_blend_op(e: u32) -> &'static str {
     }
 }
 
+/// Canonicalize a `[op_rgb, src_rgb, dst_rgb, op_a, src_a, dst_a]` blend state into its
+/// WebGPU-equivalent key so equivalent GL blend factor/equation combinations share one
+/// compiled WebGPU pipeline (GL 1.5 spec Table 4.1: alpha `*_COLOR` == `*_ALPHA`,
+/// `SRC_ALPHA_SATURATE` in alpha == `ONE`, `MIN`/`MAX` ignore factors).
+pub(super) fn canonical_blend(b: [u32; 6]) -> [u32; 6] {
+    let canon_rgb = |f: u32| match f {
+        0x8003 => 0x8001, // GL_CONSTANT_ALPHA -> constant
+        0x8004 => 0x8002, // GL_ONE_MINUS_CONSTANT_ALPHA -> one-minus-constant
+        _ => f,
+    };
+    let canon_alpha = |f: u32| match f {
+        0x0300 => 0x0302, // GL_SRC_COLOR -> GL_SRC_ALPHA
+        0x0301 => 0x0303, // GL_ONE_MINUS_SRC_COLOR -> GL_ONE_MINUS_SRC_ALPHA
+        0x0306 => 0x0304, // GL_DST_COLOR -> GL_DST_ALPHA
+        0x0307 => 0x0305, // GL_ONE_MINUS_DST_COLOR -> GL_ONE_MINUS_DST_ALPHA
+        0x0308 => 1,      // GL_SRC_ALPHA_SATURATE -> GL_ONE
+        0x8003 => 0x8001, // GL_CONSTANT_ALPHA -> constant
+        0x8004 => 0x8002, // GL_ONE_MINUS_CONSTANT_ALPHA -> one-minus-constant
+        _ => f,
+    };
+    let (sr, dr) = if matches!(b[0], 0x8007 | 0x8008) {
+        (1, 1)
+    } else {
+        (canon_rgb(b[1]), canon_rgb(b[2]))
+    };
+    let (sa, da) = if matches!(b[3], 0x8007 | 0x8008) {
+        (1, 1)
+    } else {
+        (canon_alpha(b[4]), canon_alpha(b[5]))
+    };
+    [b[0], sr, dr, b[3], sa, da]
+}
+
+/// WebGPU blend constant for GL's `blend_color` and RGB blend factors: when RGB uses
+/// `GL_CONSTANT_ALPHA` / `GL_ONE_MINUS_CONSTANT_ALPHA` (and not `GL_CONSTANT_COLOR` /
+/// `GL_ONE_MINUS_CONSTANT_COLOR`), broadcast `a` to `[a, a, a, a]` so WebGPU's `"constant"`
+/// factor multiplies RGB by `Ac` while alpha still sees `Ac`.
+pub(super) fn effective_blend_color(color: [f32; 4], src_rgb: u32, dst_rgb: u32) -> [f32; 4] {
+    let uses_alpha = matches!(src_rgb, 0x8003 | 0x8004) || matches!(dst_rgb, 0x8003 | 0x8004);
+    let uses_color = matches!(src_rgb, 0x8001 | 0x8002) || matches!(dst_rgb, 0x8001 | 0x8002);
+    if uses_alpha && !uses_color {
+        [color[3]; 4]
+    } else {
+        color
+    }
+}
+
 /// GL's alpha test function as D3DCMPFUNC (0: no test).
 fn alpha_code(st: &GlState) -> u8 {
     if !st.alpha_test || st.alpha_func == 0x0207 {
@@ -624,14 +671,14 @@ impl Front {
             ]
         });
         let blend = st.blend.then(|| {
-            [
+            canonical_blend([
                 st.blend_eq[0],
                 st.blend_src[0],
                 st.blend_dst[0],
                 st.blend_eq[1],
                 st.blend_src[1],
                 st.blend_dst[1],
-            ]
+            ])
         });
         let mask = st
             .color_mask
@@ -736,14 +783,18 @@ impl Front {
                 .iter()
                 .any(|f| (0x8001..=0x8004).contains(f))
         {
-            let c = bits4(self.st.blend_color);
+            let eff = effective_blend_color(
+                self.st.blend_color,
+                self.st.blend_src[0],
+                self.st.blend_dst[0],
+            );
+            let c = bits4(eff);
             if self.blend_sent.0 != c {
                 self.blend_sent = (c, self.blend_sent.1.wrapping_add(1));
             }
             let key = self.blend_sent.1;
             if self.core.cur.blend != Some(key) {
-                self.core
-                    .emit(Op::BlendConstant, &bits4(self.st.blend_color));
+                self.core.emit(Op::BlendConstant, &c);
                 self.core.cur.blend = Some(key);
             }
         }
@@ -1717,14 +1768,14 @@ impl Front {
             ]
         });
         let blend = st.blend.then(|| {
-            [
+            canonical_blend([
                 st.blend_eq[0],
                 st.blend_src[0],
                 st.blend_dst[0],
                 st.blend_eq[1],
                 st.blend_src[1],
                 st.blend_dst[1],
-            ]
+            ])
         });
         let mask = st
             .color_mask
@@ -1793,14 +1844,18 @@ impl Front {
         {
             // The pass's blend key: a number per run of the same color (a hash of the color
             // could match another).
-            let c = bits4(self.st.blend_color);
+            let eff = effective_blend_color(
+                self.st.blend_color,
+                self.st.blend_src[0],
+                self.st.blend_dst[0],
+            );
+            let c = bits4(eff);
             if self.blend_sent.0 != c {
                 self.blend_sent = (c, self.blend_sent.1.wrapping_add(1));
             }
             let key = self.blend_sent.1;
-            let c = self.st.blend_color;
             if self.core.cur.blend != Some(key) {
-                self.core.emit(Op::BlendConstant, &bits4(c));
+                self.core.emit(Op::BlendConstant, &c);
                 self.core.cur.blend = Some(key);
             }
         }
