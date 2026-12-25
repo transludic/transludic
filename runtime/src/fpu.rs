@@ -680,6 +680,10 @@ pub fn set_faked(f: FakedFn) {
     let _ = FAKED.set(f);
 }
 
+/// Supported MXCSR bits advertised by `fxsave` (offset 28): bits 0..15 except bit 6 (DAZ,
+/// denormals-are-zero), matching Intel SDM vol. 2A FXSAVE/LDMXCSR.
+pub const MXCSR_MASK: u32 = 0xffbf;
+
 /// MXCSR fields a program set that aren't modelled, each reported once (bit set: reported).
 static MXCSR_IGNORED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1253,7 +1257,7 @@ impl crate::Context {
         b[4] = fpu.abridged_tags();
         // FOP, FIP, FCS, FDP, FDS: 0.
         b[24..28].copy_from_slice(&self.cpu.mxcsr.to_le_bytes());
-        b[28..32].copy_from_slice(&0xffbfu32.to_le_bytes());
+        b[28..32].copy_from_slice(&MXCSR_MASK.to_le_bytes());
         for k in 0..8 {
             b[32 + 16 * k..][..10].copy_from_slice(&fpu.image_reg(&self.cpu.mmx, k));
         }
@@ -1279,7 +1283,7 @@ impl crate::Context {
         cpu.fpu
             .load_stack(top, |j| tags >> j & 1 != 0, Some((&regs, &mut cpu.mmx)));
         let mxcsr = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
-        cpu.mxcsr = mxcsr & 0xffff;
+        cpu.mxcsr = mxcsr & MXCSR_MASK;
         ldmxcsr(mxcsr);
         let n = self.fx_xmm_count();
         #[cfg(feature = "x64")]

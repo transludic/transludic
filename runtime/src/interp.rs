@@ -1549,6 +1549,8 @@ mod tests_maskmov;
 #[cfg(test)]
 mod tests_mfence;
 #[cfg(test)]
+mod tests_mxcsr_daz;
+#[cfg(test)]
 mod tests_operands;
 #[cfg(test)]
 mod tests_origin;

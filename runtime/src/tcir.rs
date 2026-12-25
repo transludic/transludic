@@ -494,7 +494,7 @@ pub extern "C" fn tcir_fist(width: u32, cw: u32, a: f64) -> i64 {
 pub unsafe extern "C" fn tcir_ldmxcsr(st: *mut u8, v: u32) {
     let ctx = unsafe { ctx_of(st) };
     crate::ldmxcsr(v);
-    ctx.cpu.mxcsr = v & 0xffbf;
+    ctx.cpu.mxcsr = v & crate::fpu::MXCSR_MASK;
 }
 
 /// stmxcsr (jit ir::Op::Stmxcsr; F7): reads `ctx.cpu.mxcsr`.
