@@ -1819,6 +1819,7 @@ pub fn RegDeleteValueW(ctx: &mut Context, hKey: HKEY, lpValueName: u32) -> u32 {
     }
 }
 
+// Wine: dlls/advapi32/registry.c RegFlushKey
 #[win32_derive::dllexport]
 pub fn RegFlushKey(_ctx: &mut Context, _a0: u32) -> u32 {
     0x0
@@ -2103,6 +2104,329 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
         return 0;
     }
     RegOpenKeyExA(ctx, hKey, lpSubKey, 0, 0x0200_0000, phkResult) // MAXIMUM_ALLOWED
+}
+
+/// RegOpenKeyW: wide variant of RegOpenKeyA.
+// provenance: wine-informed dlls/advapi32/registry.c RegOpenKeyW
+// Wine: dlls/advapi32/registry.c RegOpenKeyW
+#[win32_derive::dllexport]
+pub fn RegOpenKeyW(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY) -> u32 {
+    if phkResult == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let empty_sub = if lpSubKey == 0 {
+        true
+    } else {
+        match crate::guest::user_bytes(&ctx.memory, lpSubKey, 2) {
+            Some(b) => b == [0, 0],
+            None => {
+                crate::guest::bad_pointer("RegOpenKeyW", lpSubKey);
+                return crate::guest::ERROR_NOACCESS;
+            }
+        }
+    };
+    if empty_sub {
+        if !crate::guest::write_user(&mut ctx.memory, phkResult, &hKey.to_le_bytes()) {
+            crate::guest::bad_pointer("RegOpenKeyW", phkResult);
+            return crate::guest::ERROR_NOACCESS;
+        }
+        return 0;
+    }
+    RegOpenKeyExW(ctx, hKey, lpSubKey, 0, 0x0200_0000, phkResult) // MAXIMUM_ALLOWED
+}
+
+/// Shared implementation for RegConnectRegistryA/W: local machine (NULL, empty, or matching the
+/// local computer name with optional leading `\\`) opens the key via RegOpenKeyExW; remote
+/// machines return ERROR_BAD_NETPATH.
+// Wine: dlls/advapi32/registry.c RegConnectRegistryW
+fn reg_connect_registry(
+    ctx: &mut Context,
+    machine: Option<String>,
+    hKey: HKEY,
+    phkResult: u32,
+) -> u32 {
+    const ERROR_BAD_NETPATH: u32 = 53;
+    if phkResult == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let is_local = match machine.as_deref() {
+        None | Some("") => true,
+        Some(name) => {
+            let trimmed = name.strip_prefix("\\\\").unwrap_or(name);
+            trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed.eq_ignore_ascii_case(".")
+                || trimmed.eq_ignore_ascii_case("THESEUS")
+        }
+    };
+    if is_local {
+        return RegOpenKeyExW(ctx, hKey, 0, 0, 0x0200_0000, phkResult);
+    }
+    crate::faked::faked!(
+        "advapi32",
+        "RegConnectRegistry: remote machine registry connections are not supported (ERROR_BAD_NETPATH)"
+    );
+    ERROR_BAD_NETPATH
+}
+
+/// RegConnectRegistryA: opens a predefined registry key on the local machine or refuses remote
+/// machines with ERROR_BAD_NETPATH.
+// provenance: wine-informed dlls/advapi32/registry.c RegConnectRegistryA
+// Wine: dlls/advapi32/registry.c RegConnectRegistryA
+#[win32_derive::dllexport]
+pub fn RegConnectRegistryA(
+    ctx: &mut Context,
+    lpMachineName: u32,
+    hKey: HKEY,
+    phkResult: u32,
+) -> u32 {
+    let machine = if lpMachineName == 0 {
+        None
+    } else {
+        Some(ansi_arg(ctx, lpMachineName))
+    };
+    reg_connect_registry(ctx, machine, hKey, phkResult)
+}
+
+/// RegConnectRegistryW: wide variant of RegConnectRegistryA.
+// provenance: wine-informed dlls/advapi32/registry.c RegConnectRegistryW
+// Wine: dlls/advapi32/registry.c RegConnectRegistryW
+#[win32_derive::dllexport]
+pub fn RegConnectRegistryW(
+    ctx: &mut Context,
+    lpMachineName: u32,
+    hKey: HKEY,
+    phkResult: u32,
+) -> u32 {
+    let machine = if lpMachineName == 0 {
+        None
+    } else {
+        Some(wide_arg(ctx, lpMachineName))
+    };
+    reg_connect_registry(ctx, machine, hKey, phkResult)
+}
+
+fn reg_load_key_common(hKey: HKEY, subkey: &str, file: &str) -> u32 {
+    const HKEY_LOCAL_MACHINE: u32 = 0x8000_0002;
+    const HKEY_USERS: u32 = 0x8000_0003;
+    const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    if hKey != HKEY_LOCAL_MACHINE && hKey != HKEY_USERS {
+        return ERROR_INVALID_HANDLE;
+    }
+    if subkey.is_empty() || file.is_empty() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    crate::faked::faked!(
+        "advapi32",
+        "RegLoadKey: loading registry hive files is not supported (ERROR_PRIVILEGE_NOT_HELD)"
+    );
+    ERROR_PRIVILEGE_NOT_HELD
+}
+
+/// RegLoadKeyA: validates parameters and returns ERROR_PRIVILEGE_NOT_HELD (no hive file mounting).
+// provenance: wine-informed dlls/kernelbase/registry.c RegLoadKeyA
+// Wine: dlls/kernelbase/registry.c RegLoadKeyA
+#[win32_derive::dllexport]
+pub fn RegLoadKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, lpFile: u32) -> u32 {
+    if lpSubKey == 0 || lpFile == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let subkey = ansi_arg(ctx, lpSubKey);
+    let file = ansi_arg(ctx, lpFile);
+    reg_load_key_common(hKey, &subkey, &file)
+}
+
+/// RegLoadKeyW: wide variant of RegLoadKeyA.
+// provenance: wine-informed dlls/kernelbase/registry.c RegLoadKeyW
+// Wine: dlls/kernelbase/registry.c RegLoadKeyW
+#[win32_derive::dllexport]
+pub fn RegLoadKeyW(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, lpFile: u32) -> u32 {
+    if lpSubKey == 0 || lpFile == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let subkey = wide_arg(ctx, lpSubKey);
+    let file = wide_arg(ctx, lpFile);
+    reg_load_key_common(hKey, &subkey, &file)
+}
+
+fn reg_save_key_common(hKey: HKEY, file: &str) -> u32 {
+    const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    if file.is_empty() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if let Err(e) = registry::subkeys(hKey) {
+        return e;
+    }
+    crate::faked::faked!(
+        "advapi32",
+        "RegSaveKey: saving registry hive files is not supported (ERROR_PRIVILEGE_NOT_HELD)"
+    );
+    ERROR_PRIVILEGE_NOT_HELD
+}
+
+/// RegSaveKeyA: validates key handle and output path, then returns ERROR_PRIVILEGE_NOT_HELD.
+// provenance: wine-informed dlls/advapi32/registry.c RegSaveKeyA; dlls/kernelbase/registry.c RegSaveKeyExA
+// Wine: dlls/advapi32/registry.c RegSaveKeyA
+#[win32_derive::dllexport]
+pub fn RegSaveKeyA(ctx: &mut Context, hKey: HKEY, lpFile: u32, _lpSecurityAttributes: u32) -> u32 {
+    if lpFile == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let file = ansi_arg(ctx, lpFile);
+    reg_save_key_common(hKey, &file)
+}
+
+/// RegSaveKeyW: wide variant of RegSaveKeyA.
+// provenance: wine-informed dlls/advapi32/registry.c RegSaveKeyW; dlls/kernelbase/registry.c RegSaveKeyExW
+// Wine: dlls/advapi32/registry.c RegSaveKeyW
+#[win32_derive::dllexport]
+pub fn RegSaveKeyW(ctx: &mut Context, hKey: HKEY, lpFile: u32, _lpSecurityAttributes: u32) -> u32 {
+    if lpFile == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let file = wide_arg(ctx, lpFile);
+    reg_save_key_common(hKey, &file)
+}
+
+/// IsTextUnicode: heuristic test for UTF-16LE text matching RtlIsTextUnicode.
+// provenance: wine-informed dlls/advapi32/advapi.c IsTextUnicode; dlls/ntdll/rtlstr.c RtlIsTextUnicode
+// Wine: dlls/advapi32/advapi.c IsTextUnicode -> dlls/ntdll/rtlstr.c RtlIsTextUnicode
+#[win32_derive::dllexport]
+pub fn IsTextUnicode(ctx: &mut Context, lpv: u32, iSize: i32, lpiResult: u32) -> bool {
+    const IS_TEXT_UNICODE_ASCII16: u32 = 0x0001;
+    const IS_TEXT_UNICODE_STATISTICS: u32 = 0x0002;
+    const IS_TEXT_UNICODE_CONTROLS: u32 = 0x0004;
+    const IS_TEXT_UNICODE_SIGNATURE: u32 = 0x0008;
+    const IS_TEXT_UNICODE_UNICODE_MASK: u32 = 0x000F;
+
+    const IS_TEXT_UNICODE_REVERSE_ASCII16: u32 = 0x0010;
+    const IS_TEXT_UNICODE_REVERSE_CONTROLS: u32 = 0x0040;
+    const IS_TEXT_UNICODE_REVERSE_SIGNATURE: u32 = 0x0080;
+    const IS_TEXT_UNICODE_REVERSE_MASK: u32 = 0x00F0;
+
+    const IS_TEXT_UNICODE_ILLEGAL_CHARS: u32 = 0x0100;
+    const IS_TEXT_UNICODE_ODD_LENGTH: u32 = 0x0200;
+    const IS_TEXT_UNICODE_NOT_UNICODE_MASK: u32 = 0x0F00;
+
+    const IS_TEXT_UNICODE_NULL_BYTES: u32 = 0x1000;
+    const IS_TEXT_UNICODE_NOT_ASCII_MASK: u32 = 0xF000;
+
+    let write_result = |ctx: &mut Context, val: u32| {
+        if lpiResult != 0 {
+            let _ = crate::guest::write_user(&mut ctx.memory, lpiResult, &val.to_le_bytes());
+        }
+    };
+
+    if lpv == 0 || iSize < 2 {
+        write_result(ctx, 0);
+        return false;
+    }
+
+    let in_flags = if lpiResult != 0 {
+        crate::guest::user_bytes(&ctx.memory, lpiResult, 4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(u32::MAX, u32::from_le_bytes)
+    } else {
+        u32::MAX
+    };
+
+    let mut byte_len = iSize as usize;
+    let Some(raw) = crate::guest::user_bytes(&ctx.memory, lpv, byte_len.min(514)) else {
+        crate::guest::bad_pointer("IsTextUnicode", lpv);
+        write_result(ctx, 0);
+        return false;
+    };
+
+    let mut out_flags: u32 = 0;
+    if (byte_len & 1) != 0 {
+        out_flags |= IS_TEXT_UNICODE_ODD_LENGTH;
+    }
+    if byte_len <= raw.len() && raw.get(byte_len.saturating_sub(1)) == Some(&0) {
+        byte_len = byte_len.saturating_sub(1);
+    }
+
+    let char_count = (byte_len >> 1).min(256).min(raw.len() >> 1);
+    if char_count == 0 {
+        write_result(ctx, out_flags & in_flags);
+        return false;
+    }
+
+    let mut units = Vec::with_capacity(char_count);
+    for chunk in raw.chunks_exact(2).take(char_count) {
+        let lo = chunk.first().copied().unwrap_or(0);
+        let hi = chunk.get(1).copied().unwrap_or(0);
+        units.push(u16::from_le_bytes([lo, hi]));
+    }
+
+    if let Some(&first) = units.first() {
+        if first == 0xFEFF {
+            out_flags |= IS_TEXT_UNICODE_SIGNATURE;
+        }
+        if first == 0xFFFE {
+            out_flags |= IS_TEXT_UNICODE_REVERSE_SIGNATURE;
+        }
+    }
+
+    if in_flags & IS_TEXT_UNICODE_ASCII16 != 0 && units.iter().all(|&c| c > 0 && c < 0x80) {
+        out_flags |= IS_TEXT_UNICODE_ASCII16;
+    }
+    if in_flags & IS_TEXT_UNICODE_REVERSE_ASCII16 != 0
+        && units
+            .iter()
+            .all(|&c| (c & 0x00FF) == 0 && (c >> 8) > 0 && (c >> 8) < 0x80)
+    {
+        out_flags |= IS_TEXT_UNICODE_REVERSE_ASCII16;
+    }
+
+    if in_flags & IS_TEXT_UNICODE_STATISTICS != 0 {
+        let ascii_like = units.iter().filter(|&&c| c <= 255).count();
+        if ascii_like > (units.len() >> 1) {
+            out_flags |= IS_TEXT_UNICODE_STATISTICS;
+        }
+    }
+
+    if in_flags & IS_TEXT_UNICODE_NULL_BYTES != 0
+        && units.iter().any(|&c| (c & 0xff) == 0 || (c >> 8) == 0)
+    {
+        out_flags |= IS_TEXT_UNICODE_NULL_BYTES;
+    }
+
+    if in_flags & IS_TEXT_UNICODE_CONTROLS != 0
+        && units
+            .iter()
+            .any(|&c| matches!(c, 0x000D | 0x000A | 0x0009 | 0x0020 | 0x3000))
+    {
+        out_flags |= IS_TEXT_UNICODE_CONTROLS;
+    }
+
+    if in_flags & IS_TEXT_UNICODE_REVERSE_CONTROLS != 0
+        && units
+            .iter()
+            .any(|&c| matches!(c, 0x0D00 | 0x0A00 | 0x0900 | 0x2000))
+    {
+        out_flags |= IS_TEXT_UNICODE_REVERSE_CONTROLS;
+    }
+
+    if in_flags & IS_TEXT_UNICODE_ILLEGAL_CHARS != 0
+        && units
+            .iter()
+            .any(|&c| matches!(c, 0xFFFF | 0xFFFE | 0x0000 | 0x0A0D))
+    {
+        out_flags |= IS_TEXT_UNICODE_ILLEGAL_CHARS;
+    }
+
+    if lpiResult != 0 {
+        out_flags &= in_flags;
+        write_result(ctx, out_flags);
+    }
+
+    if out_flags & (IS_TEXT_UNICODE_REVERSE_MASK | IS_TEXT_UNICODE_NOT_UNICODE_MASK) != 0 {
+        return false;
+    }
+    if out_flags & IS_TEXT_UNICODE_NOT_ASCII_MASK != 0 {
+        return true;
+    }
+    (out_flags & IS_TEXT_UNICODE_UNICODE_MASK) != 0
 }
 
 // Security: tokens, SIDs, ACLs and security descriptors, as far as a program checking whether its
@@ -2484,6 +2808,9 @@ pub fn RegEnumKeyW(ctx: &mut Context, hKey: HKEY, dwIndex: u32, lpName: u32, cch
     0
 }
 
+#[cfg(test)]
+#[path = "advapi32/tests_extra.rs"]
+mod extra_tests;
 #[cfg(test)]
 #[path = "advapi32/tests_registry.rs"]
 mod registry_tests;

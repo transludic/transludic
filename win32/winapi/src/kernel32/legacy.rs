@@ -145,6 +145,19 @@ pub fn GetStringTypeExA(
     super::GetStringTypeA(ctx, Locale, dwInfoType, lpSrcStr, cchSrc, lpCharType)
 }
 
+// Wine: dlls/kernelbase/locale.c GetStringTypeExW
+#[win32_derive::dllexport]
+pub fn GetStringTypeExW(
+    ctx: &mut Context,
+    _Locale: u32,
+    dwInfoType: u32,
+    lpSrcStr: Ptr<u16>,
+    cchSrc: i32,
+    lpCharType: Ptr<u16>,
+) -> bool {
+    super::GetStringTypeW(ctx, dwInfoType, lpSrcStr, cchSrc, lpCharType)
+}
+
 /// ConvertDefaultLocale. Wine: dlls/kernelbase/locale.c ConvertDefaultLocale
 /// (NlsValidateLocale): LOCALE_NEUTRAL, LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT,
 /// LOCALE_CUSTOM_DEFAULT and LOCALE_CUSTOM_UNSPECIFIED are the user's (system's) default
@@ -222,6 +235,72 @@ pub fn EnumResourceLanguagesA(
         }
     }
     ret
+}
+
+/// EnumResourceLanguagesW: UTF-16 counterpart of EnumResourceLanguagesA.
+// Wine: dlls/kernelbase/loader.c EnumResourceLanguagesExW
+#[win32_derive::dllexport]
+pub fn EnumResourceLanguagesW(
+    ctx: &mut Context,
+    hModule: u32,
+    lpType: u32,
+    lpName: u32,
+    lpEnumFunc: u32,
+    lParam: u32,
+) -> u32 {
+    let module = if hModule == 0 {
+        super::lock().image_base
+    } else {
+        hModule
+    };
+    let type_units = res_name_units_w(ctx, lpType);
+    let name_units = res_name_units_w(ctx, lpName);
+    let langs = {
+        let state = super::lock();
+        state.resource_languages_in(
+            ctx,
+            module,
+            res_name(lpType, &type_units),
+            res_name(lpName, &name_units),
+        )
+    };
+    let langs = match langs {
+        Ok(l) => l,
+        Err(code) => {
+            super::set_last_error(code);
+            return 0;
+        }
+    };
+    let mut ret = 0;
+    for lang in langs {
+        let f = ctx.indirect32(lpEnumFunc);
+        ret = ctx.call_guest(f, &[module, lpType, lpName, lang, lParam]);
+        if ret == 0 {
+            break;
+        }
+    }
+    ret
+}
+
+/// A resource type or name argument's text (UTF-16), empty for an id (MAKEINTRESOURCE).
+fn res_name_units_w(ctx: &Context, arg: u32) -> Vec<u16> {
+    let mut units = Vec::new();
+    if arg >> 16 == 0 {
+        return units;
+    }
+    let mut at = arg;
+    while let Some(pair) = crate::guest::bytes(&ctx.memory, at, 2) {
+        let Ok(bytes) = <[u8; 2]>::try_from(pair) else {
+            break;
+        };
+        let u = u16::from_le_bytes(bytes);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+        at = at.wrapping_add(2);
+    }
+    units
 }
 
 /// A resource type or name argument's text (UTF-16, from the ANSI code page), empty for an id

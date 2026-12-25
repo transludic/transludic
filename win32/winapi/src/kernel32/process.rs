@@ -308,6 +308,75 @@ pub fn GetThreadContext(ctx: &mut Context, hThread: HANDLE, lpContext: u32) -> b
     crate::unimplemented_call!("kernel32!GetThreadContext", 0u32, hThread, lpContext) != 0
 }
 
+/// Encode an x86 8-byte `LDT_ENTRY` segment descriptor.
+fn encode_ldt_entry(base: u32, limit: u32, seg_type: u8, gran: u8) -> [u8; 8] {
+    let limit_low = (limit & 0xffff) as u16;
+    let base_low = (base & 0xffff) as u16;
+    let base_mid = ((base >> 16) & 0xff) as u8;
+    // Flags1: Type (bits 0..5), Dpl=3 (bits 5..7), Pres=1 (bit 7)
+    let flags1 = (seg_type & 0x1f) | (3 << 5) | (1 << 7);
+    // Flags2: LimitHi (bits 0..4), Sys=0 (bit 4), Reserved_0=0 (bit 5), Default_Big=1 (bit 6), Granularity (bit 7)
+    let flags2 = (((limit >> 16) & 0x0f) as u8) | (1 << 6) | ((gran & 1) << 7);
+    let base_hi = ((base >> 24) & 0xff) as u8;
+    let [ll0, ll1] = limit_low.to_le_bytes();
+    let [bl0, bl1] = base_low.to_le_bytes();
+    [ll0, ll1, bl0, bl1, base_mid, flags1, flags2, base_hi]
+}
+
+/// GetThreadSelectorEntry: fills an 8-byte `LDT_ENTRY` for the standard 32-bit Windows GDT
+/// selectors (null, CS=0x1b, DS/ES/SS=0x23, FS=0x3b -> thread TEB).
+// provenance: wine-informed dlls/kernel32/thread.c GetThreadSelectorEntry
+// Wine: dlls/kernel32/thread.c GetThreadSelectorEntry (dlls/ntdll/unix/signal_i386.c get_thread_ldt_entry)
+#[win32_derive::dllexport]
+pub fn GetThreadSelectorEntry(
+    ctx: &mut Context,
+    hThread: HANDLE,
+    dwSelector: u32,
+    lpSelectorEntry: u32,
+) -> bool {
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const ERROR_GEN_FAILURE: u32 = 31;
+    const ERROR_NOACCESS: u32 = 998;
+    if dwSelector >> 16 != 0 {
+        kernel32::set_last_error(ERROR_GEN_FAILURE);
+        return false;
+    }
+    let Some((_, teb_addr, _, _, _)) =
+        super::thread::thread_basic_info(ctx, crate::HANDLE::from_raw(hThread))
+    else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    // Only GDT selectors exist (TI bit 2 == 0).
+    let entry = if dwSelector & 4 != 0 {
+        kernel32::set_last_error(ERROR_GEN_FAILURE);
+        return false;
+    } else if dwSelector & !3 == 0 {
+        [0u8; 8]
+    } else if (dwSelector | 3) == 0x1b {
+        encode_ldt_entry(0, 0x000f_ffff, 0x1a, 1)
+    } else if (dwSelector | 3) == 0x23 {
+        encode_ldt_entry(0, 0x000f_ffff, 0x12, 1)
+    } else if (dwSelector | 3) == 0x3b {
+        encode_ldt_entry(teb_addr, 0x0fff, 0x12, 0)
+    } else {
+        kernel32::set_last_error(ERROR_GEN_FAILURE);
+        return false;
+    };
+    if lpSelectorEntry == 0 {
+        kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    let Some(dst) = crate::guest::user_bytes_mut(&mut ctx.memory, lpSelectorEntry, 8) else {
+        kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    };
+    for (d, s) in dst.iter_mut().zip(entry.iter()) {
+        *d = *s;
+    }
+    true
+}
+
 /// UTRegister/UTUnRegister and ThunkConnect32: Win95's 32-to-16-bit thunks, through Wine's
 /// krnl386.exe16. There's no 16-bit code here, so the 16-bit DLL never loads: UTRegister fails
 /// with LoadLibrary16's ERROR_FILE_NOT_FOUND (Wine 12, a missing DLL), UTUnRegister has

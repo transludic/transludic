@@ -570,6 +570,165 @@ pub fn AdjustTokenPrivileges(
     true
 }
 
+fn get_file_security_common(
+    ctx: &mut Context,
+    exists: bool,
+    requested_info: u32,
+    p_sd: u32,
+    length: u32,
+    lpn_needed: u32,
+) -> bool {
+    if lpn_needed == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if !exists {
+        return false;
+    }
+    crate::faked::faked!(
+        "advapi32",
+        "GetFileSecurity: returns Administrators owner/group and Everyone full-access DACL (Wine reads the host file descriptor)"
+    );
+    let (block, _) = security_descriptor(requested_info);
+    let needed = u32::try_from(block.len()).unwrap_or(u32::MAX);
+    if !crate::guest::write_user(&mut ctx.memory, lpn_needed, &needed.to_le_bytes()) {
+        crate::guest::bad_pointer("GetFileSecurity", lpn_needed);
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    if length < needed || p_sd == 0 {
+        crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    if !crate::guest::write_user(&mut ctx.memory, p_sd, &block) {
+        crate::guest::bad_pointer("GetFileSecurity", p_sd);
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    true
+}
+
+/// GetFileSecurityA: checks that the file exists and fills a self-relative SECURITY_DESCRIPTOR
+/// with the requested parts (or returns ERROR_INSUFFICIENT_BUFFER with the required size).
+// provenance: wine-informed dlls/advapi32/security.c GetFileSecurityA; dlls/kernelbase/security.c GetFileSecurityW
+// Wine: dlls/advapi32/security.c GetFileSecurityA -> dlls/kernelbase/security.c GetFileSecurityW
+#[win32_derive::dllexport]
+pub fn GetFileSecurityA(
+    ctx: &mut Context,
+    lpFileName: u32,
+    RequestedInformation: u32,
+    pSecurityDescriptor: u32,
+    nLength: u32,
+    lpnLengthNeeded: u32,
+) -> bool {
+    if lpFileName == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let exists = crate::kernel32::GetFileAttributesA(ctx, crate::ptr::Ptr::new(lpFileName))
+        != INVALID_FILE_ATTRIBUTES;
+    get_file_security_common(
+        ctx,
+        exists,
+        RequestedInformation,
+        pSecurityDescriptor,
+        nLength,
+        lpnLengthNeeded,
+    )
+}
+
+/// GetFileSecurityW: wide variant of GetFileSecurityA.
+// provenance: wine-informed dlls/kernelbase/security.c GetFileSecurityW
+// Wine: dlls/kernelbase/security.c GetFileSecurityW
+#[win32_derive::dllexport]
+pub fn GetFileSecurityW(
+    ctx: &mut Context,
+    lpFileName: u32,
+    RequestedInformation: u32,
+    pSecurityDescriptor: u32,
+    nLength: u32,
+    lpnLengthNeeded: u32,
+) -> bool {
+    if lpFileName == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let exists = crate::kernel32::GetFileAttributesW(ctx, crate::ptr::Ptr::new(lpFileName))
+        != INVALID_FILE_ATTRIBUTES;
+    get_file_security_common(
+        ctx,
+        exists,
+        RequestedInformation,
+        pSecurityDescriptor,
+        nLength,
+        lpnLengthNeeded,
+    )
+}
+
+fn set_file_security_common(ctx: &mut Context, exists: bool, p_sd: u32) -> bool {
+    const ERROR_INVALID_SECURITY_DESCR: u32 = 1338;
+    if p_sd == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(hdr) = crate::guest::user_bytes(&ctx.memory, p_sd, 20) else {
+        crate::guest::bad_pointer("SetFileSecurity", p_sd);
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    };
+    if hdr.first().copied() != Some(1) {
+        crate::kernel32::set_last_error(ERROR_INVALID_SECURITY_DESCR);
+        return false;
+    }
+    if !exists {
+        return false;
+    }
+    crate::faked::faked!(
+        "advapi32",
+        "SetFileSecurity: accepted after validating descriptor and path without modifying host ACLs"
+    );
+    true
+}
+
+/// SetFileSecurityA: validates file path and security descriptor revision, then succeeds without
+/// modifying host ACLs.
+// provenance: wine-informed dlls/advapi32/security.c SetFileSecurityA; dlls/kernelbase/security.c SetFileSecurityW
+// Wine: dlls/advapi32/security.c SetFileSecurityA -> dlls/kernelbase/security.c SetFileSecurityW
+#[win32_derive::dllexport]
+pub fn SetFileSecurityA(
+    ctx: &mut Context,
+    lpFileName: u32,
+    _SecurityInformation: u32,
+    pSecurityDescriptor: u32,
+) -> bool {
+    if lpFileName == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let exists = crate::kernel32::GetFileAttributesA(ctx, crate::ptr::Ptr::new(lpFileName))
+        != INVALID_FILE_ATTRIBUTES;
+    set_file_security_common(ctx, exists, pSecurityDescriptor)
+}
+
+/// SetFileSecurityW: wide variant of SetFileSecurityA.
+// provenance: wine-informed dlls/kernelbase/security.c SetFileSecurityW
+// Wine: dlls/kernelbase/security.c SetFileSecurityW
+#[win32_derive::dllexport]
+pub fn SetFileSecurityW(
+    ctx: &mut Context,
+    lpFileName: u32,
+    _SecurityInformation: u32,
+    pSecurityDescriptor: u32,
+) -> bool {
+    if lpFileName == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let exists = crate::kernel32::GetFileAttributesW(ctx, crate::ptr::Ptr::new(lpFileName))
+        != INVALID_FILE_ATTRIBUTES;
+    set_file_security_common(ctx, exists, pSecurityDescriptor)
+}
+
 #[cfg(test)]
 #[path = "tests_token.rs"]
 mod tests;

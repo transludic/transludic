@@ -140,6 +140,31 @@ pub(crate) fn icon_size(hicon: u32) -> Option<(i32, i32)> {
     None
 }
 
+/// Bitmaps and dimensions `(mask, color, width, height)` of a real icon created with
+/// `CreateIconIndirect` (None for stand-ins or invalid handles).
+pub(super) fn icon_bitmaps(hicon: u32) -> Option<(u32, u32, i32, i32)> {
+    if hicon == 0 || is_freed(hicon) {
+        return None;
+    }
+    let (mask, color) = {
+        let map = icons();
+        let icon = map.get(&hicon)?;
+        (icon.mask, icon.color)
+    };
+    if color != 0 {
+        let (w, h, _) = bitmap_size(color)?;
+        Some((mask, color, w as i32, h as i32))
+    } else {
+        let (w, h, _) = bitmap_size(mask)?;
+        Some((mask, 0, w as i32, (h >> 1) as i32))
+    }
+}
+
+/// Whether `hicon` is a registered stand-in handle from LoadIcon/LoadCursor/LoadImage.
+pub(super) fn is_standin_icon(hicon: u32) -> bool {
+    hicon != 0 && !is_freed(hicon) && (standins().contains_key(&hicon) || (hicon >> 16) == 0xc)
+}
+
 /// Bitmap `h`'s width, height, bits a pixel, DIB flag, 16-bit masks, and palette, if it is a bitmap.
 fn bitmap_meta(h: u32) -> Option<(u32, u32, u8, bool, [u32; 3], Vec<gdi32::COLORREF>)> {
     match gdi32::lock().objects.get(HANDLE::from_raw(h)) {
