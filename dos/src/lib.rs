@@ -103,6 +103,16 @@ pub const DOSBOX_SEG: u16 = 0x813;
 /// starts there, so a guest pointer never reaches past the end.
 pub const REAL_MEMORY: usize = 0x12_0000;
 
+/// Read a real-mode IVT entry (`n` in `0..=255`) directly from guest memory without slice
+/// indexing.
+fn ivt_entry(mem: &Memory, n: u8) -> SegOfs {
+    let base = u32::from(n) << 2;
+    SegOfs {
+        ofs: mem.read::<u16>(base),
+        seg: mem.read::<u16>(base | 2),
+    }
+}
+
 pub fn ivt<'a>(mem: &'a mut Memory) -> &'a mut [SegOfs] {
     <[SegOfs]>::mut_from_prefix_with_elems(&mut mem.bytes, 0x400)
         .unwrap()
@@ -312,7 +322,7 @@ impl runtime::interp_api::RealHost for RealDosHost {
     }
 
     fn int(&mut self, ctx: &mut Context, n: u8) -> bool {
-        let v = ivt(&mut ctx.memory)[n as usize];
+        let v = ivt_entry(&ctx.memory, n);
         if !is_bios(v, n) && (v.seg, v.ofs) != (0, 0) {
             return false;
         }
@@ -367,7 +377,10 @@ pub fn run_real_smc_miss(ctx: &mut Context, cs: u16, ip: u16) -> u32 {
         &mut host,
         50_000_000,
     )
-    .unwrap_or_else(|e| panic!("real-mode SMC miss failed at {cs:04x}:{ip:04x}: {e}"));
+    .unwrap_or_else(|e| {
+        runtime::note_failure("real-smc", segofs(cs, ip));
+        panic!("real-mode SMC miss failed at {cs:04x}:{ip:04x}: {e}");
+    });
     runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
     ctx.cpu.regs.set_cs(new_cs);
     segofs(new_cs, new_ip)
@@ -377,7 +390,7 @@ pub fn run_real_smc_miss(ctx: &mut Context, cs: u16, ip: u16) -> u32 {
 /// the BIOS/DOS `service` in place and returns `segofs(CS, next_ip)` (or
 /// `RETURN_FROM_X86_ADDR16` on exit/TSR).
 pub fn real_int(ctx: &mut Context, n: u8, next_ip: u16) -> u32 {
-    let v = ivt(&mut ctx.memory)[n as usize];
+    let v = ivt_entry(&ctx.memory, n);
     if !is_bios(v, n) {
         return runtime::tcir_real::push_ivt_frame(ctx, v.seg, v.ofs, next_ip);
     }
@@ -396,7 +409,7 @@ pub fn real_divide_error(
     next_ip: u16,
     zero: bool,
 ) -> Option<u32> {
-    let v = ivt(&mut ctx.memory)[0];
+    let v = ivt_entry(&ctx.memory, 0);
     if !is_bios(v, 0) && (v.seg, v.ofs) != (0, 0) {
         return Some(runtime::tcir_real::push_ivt_frame(
             ctx,

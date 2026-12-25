@@ -1061,6 +1061,41 @@ fn h120_split_block_clears_stale_cross_block_bound() {
     );
 }
 
+/// H157: when a block originally decoded `mov eax, [ecx*4 + T]; L: call eax` and recorded `T`
+/// in `jump_table_of[L]`, a later branch jumping directly to `L` splits the block so `L` now
+/// decodes only `call eax` with no known table; `clear_jump_dispatch(L)` must clear the stale
+/// `jump_targets[L]` record so `callflags` does not treat `T` as the only callees of `L`.
+#[test]
+fn h157_split_block_clears_stale_table_on_plain_indirect_call() {
+    let cases2: [u32; 2] = [0x1040, 0x1048];
+    let mut table2 = Vec::new();
+    for t in cases2 {
+        table2.extend(t.to_le_bytes());
+    }
+    // 1000: test edx, edx; jz 0x1010; jmp 0x1018
+    // 1010: mov eax, [ecx*4 + 0x1100] (8b 04 8d 00 11 00 00) -> 7 bytes, so L = 0x1017
+    // 1017: call eax (ff d0); ret (c3)
+    // 1018: wait — put the arbitrary-eax path at 0x1020:
+    // 1020: mov eax, [0x5000] (a1 00 50 00 00); jmp 0x1017 (eb f0)
+    let chunks: Vec<(u32, &[u8])> = vec![
+        (0x1000, &[0x85, 0xd2, 0x74, 0x0c, 0xeb, 0x1a]),
+        (
+            0x1010,
+            &[0x8b, 0x04, 0x8d, 0x00, 0x11, 0, 0, 0xff, 0xd0, 0xc3],
+        ),
+        (0x1020, &[0xa1, 0x00, 0x50, 0, 0, 0xeb, 0xf0]),
+        (0x1100, &table2),
+        (0x1040, &[0x40, 0xc3]),
+        (0x1048, &[0x43, 0xc3]),
+    ];
+    let (state, _) = discover(module(0x1000..0x3000, &chunks), &[0x1000], &[]);
+    assert_eq!(
+        state.jump_targets.get(&0x1017),
+        None,
+        "H157: split block starting at L=0x1017 (`call eax`) must clear stale jump_targets record"
+    );
+}
+
 /// H123: an unbounded scan that stops early at a non-code hole (e.g. unused slot 0) must
 /// remember only the slots actually read, so a later switch on the same table with a known
 /// length (`and eax, 7`) rescans and discovers the cases behind the hole (32-bit and 64-bit).

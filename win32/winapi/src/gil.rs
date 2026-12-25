@@ -935,12 +935,13 @@ mod lock_stats {
     }
 }
 
-/// THESEUS_THREAD_STATS=1: per host thread, how long it waited to get the winapi lock (parallel
-/// mode, plock's contended path: re-entries after callbacks and blocking calls included) or the
-/// turn (turn mode: the waits for a ticket), how often, and the longest wait; one line with each
-/// stats line, the threads that waited most since the last line first. The thread is the host's
-/// (Linux: the tid /proc lists, so the line joins a per-thread CPU sample). Nothing is timed with
-/// the stats off, and an uncontended lock is never timed.
+/// THESEUS_THREAD_STATS=1: per host thread, how long it waited to get the winapi lock or
+/// DirectDraw API lock (parallel mode, `FairLock`'s contended path: re-entries after callbacks
+/// and blocking calls included) or the turn (turn mode: the waits for a ticket), how often, and
+/// the longest wait; one line with each stats line, the threads that waited most since the last
+/// line first. The thread is the host's (Linux: the tid /proc lists, so the line joins a
+/// per-thread CPU sample). Nothing is timed with the stats off, and an uncontended lock is never
+/// timed.
 pub(crate) mod thread_waits {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Mutex, PoisonError};

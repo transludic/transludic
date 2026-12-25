@@ -2974,6 +2974,7 @@ mod temp_tests {
                     });
                 }
 
+                let mut mapped = 0u32;
                 for _ in 0..200 {
                     let h = CreateFileMappingA(
                         &mut ctx,
@@ -2999,6 +3000,7 @@ mod temp_tests {
                     closer.join().unwrap();
 
                     if view != 0 {
+                        mapped += 1;
                         let held = shared().iter().any(|e| holds(e, view) && e.2 >= 1);
                         assert!(
                             held,
@@ -3007,6 +3009,10 @@ mod temp_tests {
                         assert!(UnmapViewOfFile(&mut ctx, view));
                     }
                 }
+                assert!(
+                    mapped > 0,
+                    "H164: expected at least one MapViewOfFile to succeed across 200 concurrent CloseHandle iterations"
+                );
             },
         );
     }

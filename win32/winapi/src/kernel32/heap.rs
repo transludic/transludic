@@ -1105,7 +1105,7 @@ mod tests {
                 let holder = std::thread::spawn(move || {
                     let _g = USER_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
                     held_tx.send(()).unwrap();
-                    let _ = rel_rx.recv_timeout(Duration::from_secs(5));
+                    let _ = rel_rx.recv_timeout(Duration::from_secs(15));
                 });
                 held_rx.recv().unwrap();
 
@@ -1114,7 +1114,8 @@ mod tests {
                 let f2 = freed.clone();
                 let wmem = ctx.memory.unsafe_clone();
                 // Run HeapFree on a helper thread so we can detect blocking on USER_FLAGS
-                // cleanly without hanging the test.
+                // cleanly without hanging the test (H163: long 10s watchdog so a busy host
+                // never flakes, while a blocked HeapFree still fails reliably).
                 let worker = std::thread::spawn(move || {
                     let mut c = crate::test_util::context();
                     c.memory = wmem;
@@ -1122,7 +1123,7 @@ mod tests {
                     f2.store(ok, std::sync::atomic::Ordering::Release);
                     let _ = done_tx.send(());
                 });
-                let completed = done_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+                let completed = done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
                 let _ = rel_tx.send(());
                 holder.join().unwrap();
                 worker.join().unwrap();

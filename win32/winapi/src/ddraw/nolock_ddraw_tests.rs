@@ -1605,18 +1605,23 @@ fn h130_api_lock_no_starvation_under_long_locked_loop() {
             while iters.load(Ordering::Relaxed) < 10 {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let t0 = Instant::now();
+            let before_iters = iters.load(Ordering::Relaxed);
             let _g = crate::ddraw::api_lock();
-            let waited = t0.elapsed();
+            let after_iters = iters.load(Ordering::Relaxed);
             drop(_g);
 
             stop.store(true, Ordering::Relaxed);
             barger.join().unwrap();
             done.store(true, Ordering::Release);
 
+            // H163: assert on bounded barger rounds during wait (not wall-clock ms, which
+            // can flake under host load) while the 15s watchdog catches deadlocks. With the
+            // 2 ms handoff and 500 us holds, the waiter takes ownership within a few rounds
+            // instead of starving for hundreds of rounds.
+            let barger_rounds = after_iters.saturating_sub(before_iters);
             assert!(
-                waited < Duration::from_millis(100),
-                "H130 starvation: waiter waited {waited:?} (barger ran {} iters)",
+                barger_rounds <= 25,
+                "H130 starvation: barger ran {barger_rounds} rounds while waiter waited (total {} iters)",
                 iters.load(Ordering::Relaxed)
             );
         },

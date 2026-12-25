@@ -1254,8 +1254,25 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 let ip = IP::Seg((instr.far_branch_selector(), instr.far_branch16()).into());
                 self.traverse.queue.enqueue(ip);
             }
-            iced_x86::OpKind::Memory => self.control_flow_indirect(ip, new_instr)?,
+            iced_x86::OpKind::Memory => {
+                if matches!(
+                    instr.mnemonic(),
+                    iced_x86::Mnemonic::Call | iced_x86::Mnemonic::Jmp
+                ) {
+                    // H120 / H157: clear any prior dispatch record at this IP on every decode,
+                    // even when a split block no longer recognizes a jump/call table here.
+                    self.traverse.clear_jump_dispatch(instr.ip32());
+                }
+                self.control_flow_indirect(ip, new_instr)?;
+            }
             iced_x86::OpKind::Register => {
+                if matches!(
+                    instr.mnemonic(),
+                    iced_x86::Mnemonic::Call | iced_x86::Mnemonic::Jmp
+                ) {
+                    // H120 / H157: clear stale table/bound records before checking `table_reg`.
+                    self.traverse.clear_jump_dispatch(instr.ip32());
+                }
                 if !self.is64()
                     && !self.traverse.module.segment_addressed()
                     && matches!(
