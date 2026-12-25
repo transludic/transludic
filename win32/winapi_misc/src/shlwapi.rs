@@ -23,6 +23,9 @@ mod wide;
 pub use wide::*;
 
 #[cfg(test)]
+#[path = "shlwapi/tests_path_wine.rs"]
+mod path_wine_tests;
+#[cfg(test)]
 #[path = "shlwapi/tests_string_path.rs"]
 mod string_path_tests;
 
