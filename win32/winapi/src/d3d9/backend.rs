@@ -171,6 +171,7 @@ pub mod rs {
     pub const CCW_STENCILPASS: usize = 188;
     pub const CCW_STENCILFUNC: usize = 189;
     pub const BLENDFACTOR: usize = 193;
+    pub const SRGBWRITEENABLE: usize = 194;
     pub const DEPTHBIAS: usize = 195;
     pub const SEPARATEALPHABLENDENABLE: usize = 206;
     pub const SRCBLENDALPHA: usize = 207;
@@ -1810,7 +1811,7 @@ impl Backend {
     pub(super) fn depth_bias_scale_fallback(internal: u32) -> f32 {
         match internal {
             format::GL_DEPTH_COMPONENT16 => 65_535.0,
-            format::GL_DEPTH24_STENCIL8 => 8_388_608.0,
+            format::GL_DEPTH_COMPONENT24 | format::GL_DEPTH24_STENCIL8 => 8_388_608.0,
             _ => 16_777_215.0,
         }
     }
@@ -4222,21 +4223,39 @@ fn draw_gx(gx: &Gx<'_>, st: &mut State, d: &Draw) {
     });
 }
 
+/// Convert a linear 8-bit channel to sRGB (IEC 61966-2-1) for `D3DRS_SRGBWRITEENABLE` on Clear
+/// (Wine: dlls/d3d9/tests/visual.c test_srgb_clear).
+pub(super) fn linear_to_srgb_u8(v: u8) -> u8 {
+    let f = f32::from(v) / 255.0;
+    let s = if f <= 0.003_130_8 {
+        f * 12.92
+    } else {
+        1.055 * f.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Convert the RGB channels of a D3DCOLOR from linear to sRGB (alpha unchanged).
+pub(super) fn srgb_d3dcolor(c: u32) -> u32 {
+    let a = c & 0xff00_0000;
+    let r = u32::from(linear_to_srgb_u8(((c >> 16) & 0xff) as u8));
+    let g = u32::from(linear_to_srgb_u8(((c >> 8) & 0xff) as u8));
+    let b = u32::from(linear_to_srgb_u8((c & 0xff) as u8));
+    a | (r << 16) | (g << 8) | b
+}
+
 /// IDirect3DDevice9::Clear: rects in render target pixels (empty: the whole viewport).
 fn clear_gx(gx: &Gx<'_>, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32, z: f32, s: u32) {
     with(gx, |b| {
-        // Attach only the targets being cleared so a smaller depth buffer never clips a
-        // color-only clear of a larger render target (Wine: dlls/d3d9/tests/visual.c
-        // autogenmipmap_test).
-        let colors = if flags & 1 != 0 {
-            st.render_targets
+        let c = if st
+            .render_states
+            .get(rs::SRGBWRITEENABLE)
+            .is_some_and(|&v| v != 0)
+        {
+            srgb_d3dcolor(c)
         } else {
-            [0; 4]
+            c
         };
-        let depth = if flags & 6 != 0 { st.depth_stencil } else { 0 };
-        if b.framebuffer(gx, st, colors, depth).is_none() {
-            return;
-        }
         let [x, y, w, h, _, _] = st.viewport;
         let mut area = [
             x as i32,
@@ -4262,6 +4281,50 @@ fn clear_gx(gx: &Gx<'_>, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32,
         } else {
             flags
         };
+        // Check whether all targets being cleared share one size; if not (e.g. a 1x1 RT paired
+        // with a 4x4 depth buffer in Wine's test_clear_different_size_surfaces), clear color and
+        // depth surfaces separately so GL's FBO intersection doesn't clip the larger target.
+        let mut rt_sizes = st
+            .render_targets
+            .iter()
+            .filter(|&&r| r != 0)
+            .filter_map(|r| st.objects.get(r).map(|o| (o.width, o.height)));
+        let first_rt = rt_sizes.next();
+        let same_rts = first_rt.is_some_and(|s0| rt_sizes.all(|s| s == s0));
+        let ds_size = st
+            .objects
+            .get(&st.depth_stencil)
+            .map(|o| (o.width, o.height));
+        let split = (flags & 1 != 0 && !same_rts)
+            || (flags & 1 != 0 && flags & 6 != 0 && first_rt != ds_size);
+        if split {
+            if flags & 1 != 0 {
+                for rt in st.render_targets {
+                    if rt != 0 && b.framebuffer(gx, st, [rt, 0, 0, 0], 0).is_some() {
+                        b.clear_rects(rects, area, 1, c, z, s);
+                    }
+                }
+            }
+            if flags & 6 != 0
+                && st.depth_stencil != 0
+                && b.framebuffer(gx, st, [0; 4], st.depth_stencil).is_some()
+            {
+                b.clear_rects(rects, area, flags & 6, c, z, s);
+            }
+            return;
+        }
+        // Attach only the targets being cleared so a smaller depth buffer never clips a
+        // color-only clear of a larger render target (Wine: dlls/d3d9/tests/visual.c
+        // autogenmipmap_test).
+        let colors = if flags & 1 != 0 {
+            st.render_targets
+        } else {
+            [0; 4]
+        };
+        let depth = if flags & 6 != 0 { st.depth_stencil } else { 0 };
+        if b.framebuffer(gx, st, colors, depth).is_none() {
+            return;
+        }
         b.clear_rects(rects, area, flags, c, z, s);
     });
 }

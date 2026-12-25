@@ -313,6 +313,9 @@ pub struct Object {
     pub gen_levels: u32,
     /// 2D and cube textures: SetAutoGenFilterType's filter (None: the default by usage).
     pub autogen_filter: Option<u32>,
+    /// D3DPOOL_DEFAULT offscreen-plain surface whose latest contents were written in GL by
+    /// StretchRect (Wine: dlls/d3d9/tests/visual.c stretchrect_test).
+    pub gl_written: bool,
 }
 
 const D3DTEXF_NONE: u32 = 0;
@@ -1130,12 +1133,12 @@ pub fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
     st.pixel_shader = 0;
 }
 
-/// Whether a surface lives in GL (render targets, depth buffers, back buffers) rather than in
-/// guest memory.
+/// Whether a surface lives in GL (render targets, depth buffers, back buffers, or offscreen-plain
+/// surfaces written in GL by StretchRect) rather than only in guest memory.
 fn gl_backed(st: &State, surface: u32) -> bool {
-    st.objects
-        .get(&surface)
-        .is_some_and(|o| o.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0)
+    st.objects.get(&surface).is_some_and(|o| {
+        o.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0 || o.gl_written
+    })
 }
 
 /// Before a Present takes the device's lock: wait for the page to finish the frames sent, with
@@ -2656,6 +2659,49 @@ pub(crate) fn unlock_rect_raw(surface: u32) {
     let _ = unlock_rect(surface);
 }
 
+/// Read a lockable depth surface (`D16_LOCKABLE`, `D32F_LOCKABLE`, `D32_LOCKABLE`) back from
+/// GL into its guest memory buffer (Wine: dlls/d3d9/tests/visual.c test_clear_different_size_surfaces).
+fn read_back_depth_surface(ctx: &mut Context, st: &mut State, surface: u32) {
+    let Some(o) = st.objects.get(&surface).cloned() else {
+        return;
+    };
+    if o.data == 0 {
+        return;
+    }
+    let Some(depth) = backend::read_depth(ctx, st, surface) else {
+        return;
+    };
+    let (pitch, _) = image_size(o.format, o.width, o.height);
+    let w = o.width as usize;
+    let h = o.height as usize;
+    for y in 0..h {
+        let row_at = o.data.wrapping_add((y as u32).wrapping_mul(pitch));
+        for x in 0..w {
+            let Some(&z24) = depth.get(y.saturating_mul(w).saturating_add(x)) else {
+                break;
+            };
+            match o.format {
+                format::fmt::D16_LOCKABLE => {
+                    let v = ((u64::from(z24) * 65_535 + 0x7f_ffff) / 0xff_ffff) as u16;
+                    let at = row_at.wrapping_add((x as u32).wrapping_mul(2));
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
+                }
+                format::fmt::D32F_LOCKABLE => {
+                    let v = (z24 as f32 / 16_777_215.0).to_bits();
+                    let at = row_at.wrapping_add((x as u32).wrapping_mul(4));
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
+                }
+                D3DFMT_D32_LOCKABLE => {
+                    let v = z24 << 8;
+                    let at = row_at.wrapping_add((x as u32).wrapping_mul(4));
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Internal StretchRect for d3d8::CopyRects, bypassing D3D9 pool/type restrictions.
 pub(crate) fn stretch_rect_raw(
     ctx: &Context,
@@ -2667,6 +2713,10 @@ pub(crate) fn stretch_rect_raw(
 ) {
     let mut st = lock();
     backend::stretch_rect(ctx, &mut st, src, sr, dst, dr, filter);
+    if let Some(o) = st.objects.get_mut(&dst) {
+        o.gl_written = true;
+        o.dirty = false;
+    }
     flag_autogen(&mut st, dst);
 }
 
@@ -2728,8 +2778,12 @@ fn lock_bits_inner(
     {
         let mut st = lock();
         if gl_backed(&st, surface) {
-            // GL holds a render target's contents.
-            backend::read_back(ctx, &mut st, surface, surface);
+            // GL holds a render target's or depth surface's contents.
+            if o.usage & D3DUSAGE_DEPTHSTENCIL != 0 {
+                read_back_depth_surface(ctx, &mut st, surface);
+            } else {
+                backend::read_back(ctx, &mut st, surface, surface);
+            }
             if let Some(o) = st.objects.get_mut(&surface) {
                 o.locks = o.locks.saturating_add(1);
                 o.lock_gen = o.lock_gen.wrapping_add(1);
@@ -3898,7 +3952,10 @@ fn format_caps(format: u32, webgpu: bool) -> Option<FormatCaps> {
         render_target,
         depth_stencil: glf.depth,
         filter: !glf.depth && !float32,
-        blend: render_target && !float32,
+        // OpenGL natively supports blending on 32-bit float render targets; WebGPU requires the
+        // optional `float32-blendable` feature (Wine: dlls/d3d9/tests/visual.c
+        // test_post_pixelshader_blending).
+        blend: render_target && (!float32 || !webgpu),
         vertex_texture: webgpu && !glf.depth,
         bump: matches!(format, V8U8 | L6V5U5 | X8L8V8U8 | Q8W8V8U8 | V16U16),
     })
@@ -4048,6 +4105,61 @@ fn check_format(
         return D3DOK_NOAUTOGEN;
     }
     S_OK
+}
+
+/// IDirect3D9::CheckDeviceFormatConversion: same-format conversion always succeeds; cross-format
+/// conversion requires a non-depth source (RGB, YUV, or compressed) and a simple integer RGB
+/// destination (not luminance, alpha-only, YUV, compressed, depth, or float-to-different-float).
+// Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormatConversion,
+// dlls/wined3d/directx.c wined3d_check_device_format_conversion,
+// dlls/d3d9/tests/visual.c test_format_conversion
+fn check_format_conversion(adapter: u32, src_format: u32, dst_format: u32) -> u32 {
+    use format::fmt::*;
+    if adapter != 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    if src_format == dst_format {
+        return S_OK;
+    }
+    const YUY2: u32 = fourcc(b"YUY2");
+    const UYVY: u32 = fourcc(b"UYVY");
+    const R8G8_B8G8: u32 = fourcc(b"RGBG");
+    const G8R8_G8B8: u32 = fourcc(b"GRGB");
+    let src_ok = matches!(src_format, YUY2 | UYVY | R8G8_B8G8 | G8R8_G8B8)
+        || format::gl_format(src_format).is_some_and(|f| !f.depth)
+            && !matches!(
+                src_format,
+                L8 | A8
+                    | A8L8
+                    | A4L4
+                    | L16
+                    | R16F
+                    | G16R16F
+                    | A16B16G16R16F
+                    | R32F
+                    | G32R32F
+                    | A32B32G32R32F
+            );
+    let dst_ok = matches!(
+        dst_format,
+        R8G8B8
+            | A8R8G8B8
+            | X8R8G8B8
+            | R5G6B5
+            | X1R5G5B5
+            | A1R5G5B5
+            | A4R4G4B4
+            | X4R4G4B4
+            | A8B8G8R8
+            | X8B8G8R8
+            | A2B10G10R10
+            | A2R10G10B10
+    );
+    if src_ok && dst_ok {
+        S_OK
+    } else {
+        D3DERR_NOTAVAILABLE
+    }
 }
 
 /// D3DPRASTERCAPS_WFOG.
@@ -4667,17 +4779,19 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT SourceFormat; D3DFORMAT TargetFormat)
+    // Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormatConversion,
+    // dlls/wined3d/directx.c wined3d_check_device_format_conversion
     #[win32_derive::dllexport]
     pub fn CheckDeviceFormatConversion(
         _ctx: &mut Context,
         _this: u32,
-        _Adapter: u32,
+        Adapter: u32,
         _DeviceType: u32,
-        _SourceFormat: u32,
-        _TargetFormat: u32,
+        SourceFormat: u32,
+        TargetFormat: u32,
     ) -> u32 {
         note("IDirect3D9::CheckDeviceFormatConversion");
-        S_OK
+        check_format_conversion(Adapter, SourceFormat, TargetFormat)
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DCAPS9* pCaps)
@@ -6428,11 +6542,23 @@ pub mod IDirect3DDevice9 {
             );
         }
         let mut st = lock();
-        // Wine: dlls/d3d9/device.c d3d9_device_StretchRect: both surfaces must be in
-        // D3DPOOL_DEFAULT; allowed (src, dst) combinations are RT->RT, Plain->Plain, Plain->RT,
-        // Texture->RT (D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES), and whole-surface DS->DS
-        // outside BeginScene/EndScene.
-        let valid = {
+        // Wine: dlls/d3d9/device.c d3d9_device_StretchRect, dlls/d3d9/tests/visual.c
+        // stretchrect_test: filter must be NONE/POINT/LINEAR; rects must be non-empty and
+        // within bounds (no flipped rects); both surfaces must be in D3DPOOL_DEFAULT; allowed
+        // (src, dst) combinations are RT->RT, same-size Plain->Plain, Plain->RT, Texture->RT,
+        // and whole-surface DS->DS outside BeginScene/EndScene.
+        let valid = if !matches!(filter, 0 | 1 | 2) {
+            false
+        } else {
+            let rect_ok = |r: Option<[i32; 4]>, w: u32, h: u32| {
+                r.is_none_or(|[l, t, rr, b]| {
+                    l >= 0 && t >= 0 && l < rr && t < b && rr <= w as i32 && b <= h as i32
+                })
+            };
+            let rect_size = |r: Option<[i32; 4]>, w: u32, h: u32| match r {
+                Some([l, t, rr, b]) => (rr - l, b - t),
+                None => (w as i32, h as i32),
+            };
             let classify = |o: &Object| -> u8 {
                 if o.usage & D3DUSAGE_RENDERTARGET != 0 {
                     1
@@ -6446,10 +6572,17 @@ pub mod IDirect3DDevice9 {
             };
             match (st.objects.get(&src_surface), st.objects.get(&dst_surface)) {
                 (Some(so), Some(dobj))
-                    if so.pool == D3DPOOL_DEFAULT && dobj.pool == D3DPOOL_DEFAULT =>
+                    if so.pool == D3DPOOL_DEFAULT
+                        && dobj.pool == D3DPOOL_DEFAULT
+                        && rect_ok(sr, so.width, so.height)
+                        && rect_ok(dr, dobj.width, dobj.height) =>
                 {
                     match (classify(so), classify(dobj)) {
-                        (1, 1) | (4, 4) | (4, 1) | (3, 1) => true,
+                        (1, 1) | (4, 1) | (3, 1) => true,
+                        (4, 4) => {
+                            rect_size(sr, so.width, so.height)
+                                == rect_size(dr, dobj.width, dobj.height)
+                        }
                         (2, 2) => {
                             let full = |r: Option<[i32; 4]>, w: u32, h: u32| {
                                 r.is_none_or(|[l, t, rr, b]| {
@@ -6472,6 +6605,10 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         backend::stretch_rect(ctx, &mut st, src_surface, sr, dst_surface, dr, filter);
+        if let Some(o) = st.objects.get_mut(&dst_surface) {
+            o.gl_written = true;
+            o.dirty = false;
+        }
         flag_autogen(&mut st, dst_surface);
         backend::dump_surface(ctx, &mut st, dst_surface, "stretch");
         S_OK
@@ -11489,6 +11626,8 @@ fn process_vertices(
 
 #[cfg(test)]
 mod tests_buffer_present;
+#[cfg(test)]
+mod tests_clear_stretch;
 #[cfg(test)]
 mod tests_clip_planes;
 #[cfg(all(test, not(target_family = "wasm")))]

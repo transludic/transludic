@@ -2866,6 +2866,11 @@ impl Backend for WebGpu {
             if flags == 0 {
                 return;
             }
+            let c = if st.render_states[rs::SRGBWRITEENABLE] != 0 {
+                gl::srgb_d3dcolor(c)
+            } else {
+                c
+            };
             let col = gl::color(c);
             let whole = [area];
             let list: &[[i32; 4]] = if rects.is_empty() { &whole } else { rects };
