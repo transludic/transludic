@@ -18,6 +18,11 @@ pub const IDENTITY: M4 = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
+/// Maximum matrix stack depths (GL 1.1 spec table 6.24).
+pub const MAX_MODELVIEW_STACK_DEPTH: usize = 32;
+pub const MAX_PROJECTION_STACK_DEPTH: usize = 16;
+pub const MAX_TEXTURE_STACK_DEPTH: usize = 16;
+
 /// a * b (column-major).
 pub fn mul(a: &M4, b: &M4) -> M4 {
     let mut r = [0.0; 16];
@@ -422,6 +427,15 @@ impl GlState {
             raster_texcoord: [0.0, 0.0, 0.0, 1.0],
             raster_distance: 0.0,
             pixel_zoom: [1.0, 1.0],
+        }
+    }
+
+    /// Maximum depth of the matrix stack glMatrixMode selects (GL 1.1 spec table 6.24).
+    pub fn max_stack_depth(&self) -> usize {
+        match self.matrix_mode {
+            0x1701 => MAX_PROJECTION_STACK_DEPTH,
+            0x1702 => MAX_TEXTURE_STACK_DEPTH,
+            _ => MAX_MODELVIEW_STACK_DEPTH,
         }
     }
 

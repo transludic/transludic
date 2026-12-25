@@ -115,8 +115,9 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x84FD => vec![16.0],            // MAX_TEXTURE_LOD_BIAS
         0x80E8 | 0x80E9 => vec![65536.0], // MAX_ELEMENTS_VERTICES/INDICES
         0x0D32 => vec![6.0],             // MAX_CLIP_PLANES
-        0x0D36 => vec![32.0],            // MAX_MODELVIEW_STACK_DEPTH
-        0x0D38 | 0x0D39 => vec![16.0],   // MAX_PROJECTION/TEXTURE_STACK_DEPTH
+        0x0D36 => vec![MAX_MODELVIEW_STACK_DEPTH as f32], // MAX_MODELVIEW_STACK_DEPTH
+        0x0D38 => vec![MAX_PROJECTION_STACK_DEPTH as f32], // MAX_PROJECTION_STACK_DEPTH
+        0x0D39 => vec![MAX_TEXTURE_STACK_DEPTH as f32], // MAX_TEXTURE_STACK_DEPTH
         0x0D52..=0x0D55 => vec![8.0],    // RED..ALPHA_BITS
         0x0D56 => vec![24.0],            // DEPTH_BITS
         0x0D57 => vec![8.0],             // STENCIL_BITS
@@ -537,8 +538,9 @@ pub fn glMultMatrixd(ctx: &mut Context, m: u32) {
 /// OpenGL 1.1 spec 2.10.2 / Mesa: main/matrix.c _mesa_PushMatrix.
 pub fn glPushMatrix(_ctx: &mut Context) {
     w(|f| {
+        let max = f.st.max_stack_depth();
         let s = f.st.stack();
-        if s.len() < 64 {
+        if s.len() < max {
             if let Some(&t) = s.last() {
                 s.push(t);
             }
