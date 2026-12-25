@@ -224,9 +224,9 @@ function instantiate(load) {
     new DataView(r.memory.buffer).setUint32(at(name), f, true);
   }
   // The runtime's own layout, where the stubs have the build host's.
-  const layout = ['tcir_xmm_off', 'tcir_fpu_cw_off', 'tcir_mmx_off', 'tcir_mmx_stride'];
+  const layout = ['tcir_xmm_off', 'tcir_fpu_cw_off', 'tcir_mmx_off', 'tcir_mmx_stride', 'tcir_func_cache_off'];
   layout.forEach((name, k) => {
-    new DataView(r.memory.buffer).setBigInt64(at(name), r.X.tcx_layout(k), true);
+    if (C[name]) new DataView(r.memory.buffer).setBigInt64(at(name), r.X.tcx_layout(k), true);
   });
   const state = {};
   for (const name of ['tcx_parallel', 'tcx_spins', 'tcir_count', 'tcx_limit', 'tcx_requests']) state[name] = at(name);
