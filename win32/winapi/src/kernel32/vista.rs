@@ -1453,6 +1453,9 @@ pub struct FileMapping {
     protect: u32,
     /// SEC_IMAGE: its views' pages are copy-on-write (issue 1515).
     image: bool,
+    /// Parsed PE header metadata cached at SEC_IMAGE creation time so NtQuerySection and
+    /// NtMapViewOfSection remain accurate even after hFile is closed or mutated.
+    pe_info: Option<PeSectionInfo>,
     /// Open handles to it (a named one is shared: CreateFileMapping of its name again).
     pub(super) refs: u32,
 }
@@ -1843,6 +1846,7 @@ fn create_file_mapping(
             memory: Some(addr),
             protect: base_protect,
             image: false,
+            pe_info: None,
             refs: 1,
         }));
         if let Some(name) = name {
@@ -1895,13 +1899,21 @@ fn create_file_mapping(
     let size = if max != 0 { max } else { len };
     const SEC_IMAGE: u32 = 0x0100_0000;
     let image = flProtect & SEC_IMAGE != 0;
-    if image {
+    let pe_info = if image {
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
             "CreateFileMapping SEC_IMAGE: views are the file's bytes, not laid out by section (Windows: sections at their RVAs with their own protections, MEM_IMAGE)"
         );
-    }
+        let cur = file.stream_position().unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let mut data = Vec::new();
+        let _ = file.read_to_end(&mut data);
+        let _ = file.seek(SeekFrom::Start(cur));
+        parse_pe_section_info(&data)
+    } else {
+        None
+    };
     if flProtect & 0x0e != 0 {
         log::warn!(
             "CreateFileMappingA: protect {flProtect:#x}: writes to views aren't written back"
@@ -1913,6 +1925,7 @@ fn create_file_mapping(
         memory: None,
         protect: base_protect,
         image,
+        pe_info,
         refs: 1,
     }));
     if let Some(name) = name {
@@ -2080,10 +2093,12 @@ fn read_u32_le(d: &[u8], at: usize) -> Option<u32> {
     ))
 }
 
+#[derive(Clone)]
 struct PeSectionInfo {
     entry_rva: u32,
     image_base: u32,
     size_of_image: u32,
+    file_size: u32,
     stack_reserve: u32,
     stack_commit: u32,
     subsystem: u32,
@@ -2135,19 +2150,24 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
     let checksum = read_u32_le(data, oh.checked_add(64)?)?;
     let subsystem = u32::from(read_u16_le(data, oh.checked_add(68)?)?);
     let dll_characteristics = read_u16_le(data, oh.checked_add(70)?)?;
-    let (stack_reserve, stack_commit, loader_flags) = if is_pe64 {
-        (
-            0x10_0000,
-            0x1_0000,
-            read_u32_le(data, oh.checked_add(104)?)?,
-        )
+    let (stack_reserve, stack_commit, dir_count_rel, dir_table_rel) = if is_pe64 {
+        (0x10_0000, 0x1_0000, 108usize, 112usize)
     } else {
         (
             read_u32_le(data, oh.checked_add(72)?)?,
             read_u32_le(data, oh.checked_add(76)?)?,
-            read_u32_le(data, oh.checked_add(88)?)?,
+            92usize,
+            96usize,
         )
     };
+    // Wine: server/mapping.c: LoaderFlags is non-zero iff the PE has a non-empty CLR
+    // (IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR = 14) data directory.
+    let clr_rel = dir_table_rel.saturating_add(14usize.saturating_mul(8));
+    let clr_present = opt_size >= clr_rel.saturating_add(8)
+        && read_u32_le(data, oh.checked_add(dir_count_rel)?).unwrap_or(0) > 14
+        && read_u32_le(data, oh.checked_add(clr_rel)?).unwrap_or(0) != 0
+        && read_u32_le(data, oh.checked_add(clr_rel.saturating_add(4))?).unwrap_or(0) != 0;
+    let loader_flags = u32::from(clr_present);
     let mut has_code = size_of_code != 0;
     let sec_start = oh.checked_add(opt_size)?;
     for i in 0..nsec {
@@ -2170,6 +2190,7 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
         entry_rva,
         image_base,
         size_of_image,
+        file_size: data.len().min(u32::MAX as usize) as u32,
         stack_reserve,
         stack_commit,
         subsystem,
@@ -2185,19 +2206,6 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
         loader_flags,
         checksum,
     })
-}
-
-fn read_mapping_file_bytes(file_h: HANDLE) -> Option<Vec<u8>> {
-    let mut k = lock();
-    let Object::File(file) = k.objects.get_mut(file_h)? else {
-        return None;
-    };
-    let pos = file.stream_position().unwrap_or(0);
-    let _ = file.seek(SeekFrom::Start(0));
-    let mut data = Vec::new();
-    let _ = file.read_to_end(&mut data);
-    let _ = file.seek(SeekFrom::Start(pos));
-    Some(data)
 }
 
 /// NtQuerySection helper backed by kernel32's FileMapping objects.
@@ -2260,20 +2268,17 @@ pub(crate) fn nt_query_section(
             if ptr == 0 {
                 return STATUS_ACCESS_VIOLATION;
             }
-            let (image, file_h) = {
+            let (image, pe_info) = {
                 let k = lock();
                 let Some(Object::FileMapping(m)) = k.objects.get(handle) else {
                     return STATUS_INVALID_HANDLE;
                 };
-                (m.image, m.file)
+                (m.image, m.pe_info.clone())
             };
             if !image {
                 return STATUS_SECTION_NOT_IMAGE;
             }
-            let Some(data) = read_mapping_file_bytes(file_h) else {
-                return STATUS_INVALID_HANDLE;
-            };
-            let Some(pe) = parse_pe_section_info(&data) else {
+            let Some(pe) = pe_info else {
                 return STATUS_SECTION_NOT_IMAGE;
             };
             let transfer = pe.image_base.wrapping_add(pe.entry_rva);
@@ -2293,7 +2298,7 @@ pub(crate) fn nt_query_section(
             buf.push(pe.contains_code);
             buf.push(pe.image_flags);
             buf.extend_from_slice(&pe.loader_flags.to_le_bytes());
-            buf.extend_from_slice(&pe.size_of_image.to_le_bytes());
+            buf.extend_from_slice(&pe.file_size.to_le_bytes());
             buf.extend_from_slice(&pe.checksum.to_le_bytes());
             if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
                 return STATUS_ACCESS_VIOLATION;
@@ -2367,17 +2372,12 @@ pub(crate) fn nt_map_view_of_section(
         _ => return STATUS_INVALID_PAGE_PROTECTION,
     };
 
-    let (is_image, file_h, map_size) = {
+    let (pe_info, map_size) = {
         let k = lock();
         let Some(Object::FileMapping(m)) = k.objects.get(section) else {
             return STATUS_INVALID_HANDLE;
         };
-        (m.image, m.file, m.size)
-    };
-    let pe_info = if is_image {
-        read_mapping_file_bytes(file_h).and_then(|d| parse_pe_section_info(&d))
-    } else {
-        None
+        (m.pe_info.clone(), m.size)
     };
 
     let prev_err = super::last_error();

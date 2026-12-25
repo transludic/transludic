@@ -24,8 +24,8 @@ fn put_bytes(img: &mut [u8], off: usize, src: &[u8]) {
     }
 }
 
-fn minimal_pe32(image_base: u32, dll_charact: u16) -> Vec<u8> {
-    let mut img = vec![0u8; 0x400];
+fn minimal_pe32(image_base: u32, dll_charact: u16, has_clr: bool) -> Vec<u8> {
+    let mut img = vec![0u8; 0x480];
     put_bytes(&mut img, 0, b"MZ");
     put_bytes(&mut img, 0x3c, &0x80u32.to_le_bytes());
     let nt = 0x80;
@@ -41,6 +41,17 @@ fn minimal_pe32(image_base: u32, dll_charact: u16) -> Vec<u8> {
     put_bytes(&mut img, oh.saturating_add(56), &0x2000u32.to_le_bytes()); // SizeOfImage
     put_bytes(&mut img, oh.saturating_add(68), &3u16.to_le_bytes()); // Subsystem CUI
     put_bytes(&mut img, oh.saturating_add(70), &dll_charact.to_le_bytes());
+    put_bytes(
+        &mut img,
+        oh.saturating_add(88),
+        &0x1234_5678u32.to_le_bytes(),
+    ); // OptionalHeader.LoaderFlags (ignored)
+    put_bytes(&mut img, oh.saturating_add(92), &16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    if has_clr {
+        // IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR (index 14 -> oh + 96 + 14*8 = oh + 208)
+        put_bytes(&mut img, oh.saturating_add(208), &0x2008u32.to_le_bytes());
+        put_bytes(&mut img, oh.saturating_add(212), &0x48u32.to_le_bytes());
+    }
     img
 }
 
@@ -110,10 +121,12 @@ fn nt_query_and_map_section_basic_and_image() {
             assert!(UnmapViewOfFile(&mut ctx, view));
             assert!(CloseHandle(&mut ctx, m));
 
-            // 2. SEC_IMAGE mapping: SectionImageInformation reports dynamic base flag & NtMapViewOfSection
-            // reports STATUS_IMAGE_NOT_AT_BASE when DYNAMIC_BASE is absent and mapped elsewhere.
+            // 2. SEC_IMAGE mapping: SectionImageInformation caches PE metadata at CreateFileMapping
+            // time (survives CloseHandle(hf)), reports on-disk ImageFileSize (0x480 != SizeOfImage
+            // 0x2000) and CLR-based LoaderFlags (0 for native PE), and NtMapViewOfSection reports
+            // STATUS_IMAGE_NOT_AT_BASE when DYNAMIC_BASE is absent and mapped elsewhere.
             let pe_path = dir.join("test.dll");
-            std::fs::write(&pe_path, minimal_pe32(0x1000_0000, 0)).unwrap();
+            std::fs::write(&pe_path, minimal_pe32(0x1000_0000, 0, false)).unwrap();
             put_a(&mut ctx, 0x2300, "test.dll");
             let hf = CreateFileA(
                 &mut ctx,
@@ -138,6 +151,36 @@ fn nt_query_and_map_section_basic_and_image() {
             assert_eq!(ctx.memory.read::<u16>(info + 32), 0x014c); // i386
             assert_eq!(ctx.memory.read::<u8>(info + 34), 0); // ImageContainsCode = 0
             assert_eq!(ctx.memory.read::<u8>(info + 35), 0); // ImageDynamicallyRelocated = 0
+            assert_eq!(ctx.memory.read::<u32>(info + 36), 0); // LoaderFlags = 0 (no CLR dir)
+            assert_eq!(ctx.memory.read::<u32>(info + 40), 0x480); // ImageFileSize = on-disk size
+
+            // 3. CLR PE sets LoaderFlags = 1 even after hFile is closed.
+            let clr_path = dir.join("clr.dll");
+            std::fs::write(&clr_path, minimal_pe32(0x1000_0000, 0x40, true)).unwrap();
+            put_a(&mut ctx, 0x2340, "clr.dll");
+            let hf_clr = CreateFileA(
+                &mut ctx,
+                Ptr::new(0x2340),
+                GENERIC_READ,
+                1,
+                Ptr::new(0),
+                Ok(CreationDisposition::OPEN_EXISTING),
+                0x80,
+                0,
+            );
+            assert!(!hf_clr.is_invalid());
+            let clr_map =
+                CreateFileMappingA(&mut ctx, hf_clr, 0, SEC_IMAGE | PAGE_READONLY, 0, 0, 0);
+            assert!(!clr_map.is_null());
+            assert!(CloseHandle(&mut ctx, hf_clr));
+            assert_eq!(
+                crate::ntdll::NtQuerySection(&mut ctx, clr_map, 1, info, 48, ret_len),
+                0
+            );
+            assert_eq!(ctx.memory.read::<u8>(info + 35), 0x04); // ImageDynamicallyRelocated
+            assert_eq!(ctx.memory.read::<u32>(info + 36), 1); // LoaderFlags = 1 (CLR present)
+            assert_eq!(ctx.memory.read::<u32>(info + 40), 0x480); // ImageFileSize
+            assert!(CloseHandle(&mut ctx, clr_map));
 
             ctx.memory.write::<u32>(base_ptr, 0);
             ctx.memory.write::<u32>(size_ptr, 0);
