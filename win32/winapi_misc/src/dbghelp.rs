@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
 /// HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED): MiniDumpWriteDump's last error is an HRESULT.
 const HRESULT_NOT_SUPPORTED: u32 = 0x8007_0032;
 
@@ -511,9 +512,41 @@ pub fn MiniDumpWriteDump(
     false
 }
 
+/// ImageNtHeader: validates the DOS ("MZ") and NT ("PE\0\0") headers at `Base` in guest memory
+/// and returns the guest address of `IMAGE_NT_HEADERS`, or NULL with `ERROR_BAD_EXE_FORMAT`.
+// provenance: wine-informed dlls/ntdll/loader.c RtlImageNtHeader
+// Wine: dlls/dbghelp/dbghelp.spec ImageNtHeader -> ntdll.RtlImageNtHeader
+#[win32_derive::dllexport]
+pub fn ImageNtHeader(ctx: &mut Context, Base: u32) -> u32 {
+    let valid_nt = (|| -> Option<u32> {
+        let dos = crate::guest::user_bytes(&ctx.memory, Base, 0x40)?;
+        if dos.get(..2) != Some(b"MZ".as_slice()) {
+            return None;
+        }
+        let lfanew = dos
+            .get(0x3c..0x40)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)?;
+        let nt = Base.checked_add(lfanew)?;
+        let sig = crate::guest::user_bytes(&ctx.memory, nt, 4)?;
+        (sig == b"PE\0\0").then_some(nt)
+    })();
+    match valid_nt {
+        Some(nt) => nt,
+        None => {
+            crate::kernel32::set_last_error(ERROR_BAD_EXE_FORMAT);
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "dbghelp_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests_image_nt_header.rs"]
+mod nt_header_tests;
 
 #[cfg(test)]
 #[path = "dbghelp_stackwalk_tests.rs"]
