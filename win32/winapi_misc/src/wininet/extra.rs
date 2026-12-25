@@ -198,9 +198,18 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
-    let mp = (month.saturating_add(9)) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let mp = month.saturating_add(9).rem_euclid(12);
+    let doy = mp
+        .saturating_mul(153)
+        .saturating_add(2)
+        .div_euclid(5)
+        .saturating_add(day)
+        .saturating_sub(1);
+    let doe = yoe
+        .saturating_mul(365)
+        .saturating_add(yoe.div_euclid(4))
+        .saturating_sub(yoe.div_euclid(100))
+        .saturating_add(doy);
     era.saturating_mul(146_097)
         .saturating_add(doe)
         .saturating_sub(719_468)
@@ -244,7 +253,7 @@ fn parse_cookie_expires(raw: &str) -> Option<i64> {
                     month = MONTHS
                         .iter()
                         .position(|m| prefix.eq_ignore_ascii_case(m))
-                        .map(|m| m as i64 + 1);
+                        .map(|m| (m as i64).saturating_add(1));
                 }
             }
         }
@@ -255,8 +264,8 @@ fn parse_cookie_expires(raw: &str) -> Option<i64> {
         _ => return None,
     };
     let year = match year {
-        0..=79 => year + 2000,
-        80..=99 => year + 1900,
+        0..=79 => year.saturating_add(2000),
+        80..=99 => year.saturating_add(1900),
         _ => year,
     };
     if !(1..=12).contains(&mon) || !(1..=31).contains(&day) {
