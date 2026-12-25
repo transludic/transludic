@@ -203,7 +203,9 @@ pub(super) fn icon_bitmaps(hicon: u32) -> Option<(u32, u32, i32, i32)> {
 
 /// Whether `hicon` is a registered stand-in handle from LoadIcon/LoadCursor/LoadImage.
 pub(super) fn is_standin_icon(hicon: u32) -> bool {
-    hicon != 0 && !is_freed(hicon) && (standins().contains_key(&hicon) || (hicon >> 16) == 0xc)
+    hicon != 0
+        && !is_freed(hicon)
+        && (standins().by_handle.contains_key(&hicon) || (hicon >> 16) == 0xc)
 }
 
 /// Bitmap `h`'s width, height, bits a pixel, DIB flag, 16-bit masks, and palette, if it is a bitmap.

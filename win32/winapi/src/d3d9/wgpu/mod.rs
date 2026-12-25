@@ -26,7 +26,7 @@ pub(crate) use crate::webgpu::rec::wait_idle;
 use super::backend::{Backend, Draw, Element, Frame, decl_elements, fvf_elements, rs, ss, tss};
 use super::ffp_wgsl;
 use super::format::{self, fmt};
-use super::glbackend as gl;
+use super::glbackend::{self as gl, invert, transform4, transpose};
 use super::pipeline::{self, PipelineKey};
 use super::shader::{self, usage};
 use super::{Kind, Object, State, ffp, glsl, wgsl};
@@ -337,101 +337,6 @@ pub(super) fn overlay_defs(b: &mut [[u32; 4]], base: usize, n: usize, defs: &[(u
             *slot = bits;
         }
     }
-}
-
-/// The inverse of a 4x4 matrix (Direct3D's row-major layout, as `transforms` holds it), None
-/// when it is singular.
-fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
-    let m: [f64; 16] = m.map(|v| v as f64);
-    let mut inv = [0f64; 16];
-    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
-        + m[9] * m[7] * m[14]
-        + m[13] * m[6] * m[11]
-        - m[13] * m[7] * m[10];
-    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
-        - m[8] * m[7] * m[14]
-        - m[12] * m[6] * m[11]
-        + m[12] * m[7] * m[10];
-    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
-        + m[8] * m[7] * m[13]
-        + m[12] * m[5] * m[11]
-        - m[12] * m[7] * m[9];
-    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
-        - m[8] * m[6] * m[13]
-        - m[12] * m[5] * m[10]
-        + m[12] * m[6] * m[9];
-    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15]
-        - m[9] * m[3] * m[14]
-        - m[13] * m[2] * m[11]
-        + m[13] * m[3] * m[10];
-    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15]
-        + m[8] * m[3] * m[14]
-        + m[12] * m[2] * m[11]
-        - m[12] * m[3] * m[10];
-    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15]
-        - m[8] * m[3] * m[13]
-        - m[12] * m[1] * m[11]
-        + m[12] * m[3] * m[9];
-    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14]
-        + m[8] * m[2] * m[13]
-        + m[12] * m[1] * m[10]
-        - m[12] * m[2] * m[9];
-    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15]
-        + m[5] * m[3] * m[14]
-        + m[13] * m[2] * m[7]
-        - m[13] * m[3] * m[6];
-    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15]
-        - m[4] * m[3] * m[14]
-        - m[12] * m[2] * m[7]
-        + m[12] * m[3] * m[6];
-    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15]
-        + m[4] * m[3] * m[13]
-        + m[12] * m[1] * m[7]
-        - m[12] * m[3] * m[5];
-    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14]
-        - m[4] * m[2] * m[13]
-        - m[12] * m[1] * m[6]
-        + m[12] * m[2] * m[5];
-    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
-        - m[5] * m[3] * m[10]
-        - m[9] * m[2] * m[7]
-        + m[9] * m[3] * m[6];
-    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
-        + m[4] * m[3] * m[10]
-        + m[8] * m[2] * m[7]
-        - m[8] * m[3] * m[6];
-    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11]
-        - m[4] * m[3] * m[9]
-        - m[8] * m[1] * m[7]
-        + m[8] * m[3] * m[5];
-    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10]
-        + m[4] * m[2] * m[9]
-        + m[8] * m[1] * m[6]
-        - m[8] * m[2] * m[5];
-    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
-    if det.abs() < 1e-30 {
-        return None;
-    }
-    Some(inv.map(|v| (v / det) as f32))
-}
-
-fn transpose(m: &[f32; 16]) -> [f32; 16] {
-    let mut t = [0.0; 16];
-    for r in 0..4 {
-        for c in 0..4 {
-            t[c * 4 + r] = m[r * 4 + c];
-        }
-    }
-    t
-}
-
-/// Row vector `v` times matrix `m` (Direct3D's convention: v' = v M).
-fn transform4(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
-    let mut o = [0.0; 4];
-    for (c, oc) in o.iter_mut().enumerate() {
-        *oc = (0..4).map(|r| v[r] * m[r * 4 + c]).sum();
-    }
-    o
 }
 
 /// The pipeline's vertex buffers as the page takes them: per slot its stride, attributes
@@ -1640,26 +1545,41 @@ impl Gpu {
                         self.core.cur.ib = None;
                     }
                 }
+                if std::mem::take(&mut o.locked_default) {
+                    o.locked = vec![(0, o.size)];
+                }
                 let (lo, hi) = (
                     need.0.min(o.size),
                     need.0.saturating_add(need.1).min(o.size),
                 );
+                let still_locked = o.locks > 0;
                 let mut rest = Vec::new();
-                for (offset, len) in o.locked.drain(..) {
+                let ranges: Vec<(u32, u32)> = if still_locked {
+                    o.locked.clone()
+                } else {
+                    std::mem::take(&mut o.locked)
+                };
+                for (offset, len) in ranges {
                     let (a, b) = (offset.max(lo), (offset + len).min(hi));
                     if a >= b {
-                        rest.push((offset, len));
+                        if !still_locked {
+                            rest.push((offset, len));
+                        }
                         continue;
                     }
                     writes.push((a, b));
-                    if offset < a {
-                        rest.push((offset, a - offset));
-                    }
-                    if offset + len > b {
-                        rest.push((b, offset + len - b));
+                    if !still_locked {
+                        if offset < a {
+                            rest.push((offset, a - offset));
+                        }
+                        if offset + len > b {
+                            rest.push((b, offset + len - b));
+                        }
                     }
                 }
-                o.locked = rest;
+                if !still_locked {
+                    o.locked = rest;
+                }
                 h
             }
             None => {
@@ -1668,7 +1588,12 @@ impl Gpu {
                     K::Buffer,
                     &format!(r#"{{"size":{size4},"usage":{usage},"label":"d3d9 {obj:#x}"}}"#),
                 );
-                o.locked.clear();
+                if o.locks == 0 {
+                    o.locked.clear();
+                    o.locked_default = false;
+                } else if std::mem::take(&mut o.locked_default) {
+                    o.locked = vec![(0, o.size)];
+                }
                 o.discarded = false;
                 writes.push((0, o.size));
                 self.buffers.insert(obj, (h, size4));
@@ -2614,7 +2539,7 @@ impl Gpu {
                 };
                 mat(&mut b, vs::WV, &wv);
                 mat(&mut b, vs::PROJ, &proj);
-                let nm = gl::normal_matrix(&wv);
+                let nm = gl::normal_matrix(&wv, k.legacy_lighting);
                 for c in 0..3 {
                     b[(vs::NORMAL + c) as usize] = f4([
                         nm[c as usize * 3],
@@ -2653,6 +2578,21 @@ impl Gpu {
                         }
                     }
                 }
+                if k.vertex_blends > 0 && size >= vs::BLEND_SIZE {
+                    for i in 1..=3u32 {
+                        let w = st
+                            .transforms
+                            .get(&256u32.wrapping_add(i))
+                            .copied()
+                            .unwrap_or(ident);
+                        let wv_i = gl::mat_mul(&w, &view);
+                        mat(
+                            &mut b,
+                            vs::WV_BLEND.wrapping_add(i.saturating_sub(1).wrapping_mul(4)),
+                            &wv_i,
+                        );
+                    }
+                }
                 b[vs::POINTSIZE as usize] = [
                     r[rs::POINTSIZE],
                     r[rs::POINTSIZE_MIN],
@@ -2660,7 +2600,7 @@ impl Gpu {
                     0,
                 ];
                 for i in 0..8u32 {
-                    let t = st.transforms.get(&(16 + i)).copied().unwrap_or(ident);
+                    let t = gl::Backend::stage_texture_matrix(st, &k, i as usize);
                     mat(&mut b, vs::TEXMAT + 4 * i, &t);
                 }
                 if size >= vs::LIT_SIZE && k.lighting {
@@ -2918,71 +2858,147 @@ impl Backend for WebGpu {
         s: u32,
     ) {
         with(|g| {
-            let Some((size, _, dformat, _)) =
-                g.targets(ctx, st, st.render_targets, st.depth_stencil)
-            else {
-                return;
+            let emit_pass = |g: &mut Gpu,
+                             st: &mut State,
+                             colors: [u32; 4],
+                             depth: u32,
+                             pass_flags: u32,
+                             pass_color: u32| {
+                let Some((size, _, dformat, _)) = g.targets(ctx, st, colors, depth) else {
+                    return;
+                };
+                let [vx, vy, vw, vh, _, _] = st.viewport;
+                let (mut a0, mut a1, mut a2, mut a3) = (
+                    vx as i32,
+                    vy as i32,
+                    vx.saturating_add(vw) as i32,
+                    vy.saturating_add(vh) as i32,
+                );
+                if st
+                    .render_states
+                    .get(rs::SCISSORTESTENABLE)
+                    .copied()
+                    .unwrap_or(0)
+                    != 0
+                {
+                    let [s0, s1, s2, s3] = st.scissor;
+                    (a0, a1, a2, a3) = (a0.max(s0), a1.max(s1), a2.min(s2), a3.min(s3));
+                }
+                (a0, a1, a2, a3) = (
+                    a0.max(0),
+                    a1.max(0),
+                    a2.min(size.0 as i32),
+                    a3.min(size.1 as i32),
+                );
+                let mut f = pass_flags & 7;
+                match dformat {
+                    None => f &= 1,
+                    Some(df) if !df.contains("stencil") => f &= 3,
+                    _ => {}
+                }
+                if f == 0 {
+                    return;
+                }
+                let [c0, c1, c2, c3] = gl::color(pass_color);
+                let whole = [[a0, a1, a2, a3]];
+                let list: &[[i32; 4]] = if rects.is_empty() { &whole } else { rects };
+                for &[r0, r1, r2, r3] in list {
+                    let l = r0.max(a0);
+                    let t = r1.max(a1);
+                    let rr = r2.min(a2);
+                    let b = r3.min(a3);
+                    if rr <= l || b <= t {
+                        continue;
+                    }
+                    let all = l == 0 && t == 0 && rr == size.0 as i32 && b == size.1 as i32;
+                    let (x, y, w, h) = if all {
+                        (0, 0, 0, 0)
+                    } else {
+                        (
+                            l as u32,
+                            t as u32,
+                            rr.saturating_sub(l) as u32,
+                            b.saturating_sub(t) as u32,
+                        )
+                    };
+                    g.core.emit(
+                        Op::Clear,
+                        &[
+                            f,
+                            c0.to_bits(),
+                            c1.to_bits(),
+                            c2.to_bits(),
+                            c3.to_bits(),
+                            z.max(0.0).min(1.0).to_bits(),
+                            s & 0xff,
+                            x,
+                            y,
+                            w,
+                            h,
+                        ],
+                    );
+                }
             };
-            let [x, y, w, h, _, _] = st.viewport;
-            let mut area = [x as i32, y as i32, (x + w) as i32, (y + h) as i32];
-            if st.render_states[rs::SCISSORTESTENABLE] != 0 {
-                let sc = st.scissor;
-                area = [
-                    area[0].max(sc[0]),
-                    area[1].max(sc[1]),
-                    area[2].min(sc[2]),
-                    area[3].min(sc[3]),
-                ];
-            }
-            area = [
-                area[0].max(0),
-                area[1].max(0),
-                area[2].min(size.0 as i32),
-                area[3].min(size.1 as i32),
-            ];
-            let mut flags = flags & 7;
-            match dformat {
-                None => flags &= 1,
-                Some(f) if !f.contains("stencil") => flags &= 3,
-                _ => {}
-            }
+
+            let flags = if st.depth_stencil == 0 {
+                flags & 1
+            } else {
+                flags & 7
+            };
             if flags == 0 {
                 return;
             }
-            let col = gl::color(c);
-            let whole = [area];
-            let list: &[[i32; 4]] = if rects.is_empty() { &whole } else { rects };
-            for r in list {
-                let l = r[0].max(area[0]);
-                let t = r[1].max(area[1]);
-                let rr = r[2].min(area[2]);
-                let b = r[3].min(area[3]);
-                if rr <= l || b <= t {
-                    continue;
+            // Split color and depth clears when RT/DS sizes differ (matching GL `clear_gx`;
+            // Wine: dlls/d3d9/tests/visual.c test_clear_different_size_surfaces) or when MRT
+            // mixes UNORM and float HDR formats under D3DRS_SRGBWRITEENABLE.
+            let mut rt_sizes = st
+                .render_targets
+                .iter()
+                .filter(|&&r| r != 0)
+                .filter_map(|r| st.objects.get(r).map(|o| (o.width, o.height)));
+            let first_rt = rt_sizes.next();
+            let same_rts = first_rt.is_some_and(|s0| rt_sizes.all(|s| s == s0));
+            let first_rt_handle = st
+                .render_targets
+                .iter()
+                .copied()
+                .find(|&r| r != 0)
+                .unwrap_or(0);
+            let first_rt_color = gl::clear_color_for_rt(st, first_rt_handle, c);
+            let rt_colors_differ = flags & 1 != 0
+                && st
+                    .render_targets
+                    .iter()
+                    .copied()
+                    .filter(|&r| r != 0)
+                    .any(|r| gl::clear_color_for_rt(st, r, c) != first_rt_color);
+            let ds_size = st
+                .objects
+                .get(&st.depth_stencil)
+                .map(|o| (o.width, o.height));
+            let split = (flags & 1 != 0 && (!same_rts || rt_colors_differ))
+                || (flags & 1 != 0 && flags & 6 != 0 && first_rt != ds_size);
+            if split {
+                if flags & 1 != 0 {
+                    for rt in st.render_targets {
+                        if rt != 0 {
+                            let rc = gl::clear_color_for_rt(st, rt, c);
+                            emit_pass(g, st, [rt, 0, 0, 0], 0, 1, rc);
+                        }
+                    }
                 }
-                let all = l == 0 && t == 0 && rr == size.0 as i32 && b == size.1 as i32;
-                let (x, y, w, h) = if all {
-                    (0, 0, 0, 0)
-                } else {
-                    (l as u32, t as u32, (rr - l) as u32, (b - t) as u32)
-                };
-                g.core.emit(
-                    Op::Clear,
-                    &[
-                        flags,
-                        col[0].to_bits(),
-                        col[1].to_bits(),
-                        col[2].to_bits(),
-                        col[3].to_bits(),
-                        z.clamp(0.0, 1.0).to_bits(),
-                        s & 0xff,
-                        x,
-                        y,
-                        w,
-                        h,
-                    ],
-                );
+                if flags & 6 != 0 && st.depth_stencil != 0 {
+                    emit_pass(g, st, [0; 4], st.depth_stencil, flags & 6, c);
+                }
+                return;
             }
+            let colors = if flags & 1 != 0 {
+                st.render_targets
+            } else {
+                [0; 4]
+            };
+            let depth = if flags & 6 != 0 { st.depth_stencil } else { 0 };
+            emit_pass(g, st, colors, depth, flags, first_rt_color);
         });
     }
 
@@ -3217,6 +3233,52 @@ impl Backend for WebGpu {
         } else {
             Frame::None
         }
+    }
+
+    fn rotate_surfaces(ctx: &Context, st: &mut State, surfaces: &[u32]) {
+        if surfaces.len() < 2 {
+            return;
+        }
+        with(|g| {
+            for &s in surfaces {
+                let _ = g.attachment(ctx, st, s);
+            }
+            if !surfaces.iter().all(|s| g.textures.contains_key(s)) {
+                return;
+            }
+            // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_rotate
+            let Some(&first_id) = surfaces.first() else {
+                return;
+            };
+            let Some(first) = g.textures.remove(&first_id) else {
+                return;
+            };
+            let first_view = g.att_views.remove(&(first_id, 0, 0));
+            for pair in surfaces.windows(2) {
+                if let [dst, src] = *pair {
+                    if let Some(next) = g.textures.remove(&src) {
+                        g.textures.insert(dst, next);
+                    }
+                    match g.att_views.remove(&(src, 0, 0)) {
+                        Some(v) => {
+                            g.att_views.insert((dst, 0, 0), v);
+                        }
+                        None => {
+                            g.att_views.remove(&(dst, 0, 0));
+                        }
+                    }
+                }
+            }
+            if let Some(&last_id) = surfaces.last() {
+                g.textures.insert(last_id, first);
+                if let Some(v) = first_view {
+                    g.att_views.insert((last_id, 0, 0), v);
+                } else {
+                    g.att_views.remove(&(last_id, 0, 0));
+                }
+            }
+            g.core.cur.targets = None;
+        });
     }
 
     fn show(_ctx: &mut Context, frame: Frame) {

@@ -149,8 +149,9 @@ pub fn frag_epilogue(out: &mut String, f: FragCommon, c: &str) {
     if f.fog != 0 {
         let factor = match f.fog {
             // Table fog on the vertex stage's fog coordinate (clip z or w: glsl::fog_coord), as
-            // wined3d's ffp_varying_fogcoord, not the window depth.
-            1 => "(u_fogparam.y - d3d_fog) * u_fogparam.w".to_string(),
+            // wined3d's ffp_varying_fogcoord, not the window depth. When start == end, pixels in
+            // front of start stay unfogged (Wine: dlls/d3d9/tests/visual.c fog_special_test).
+            1 => "(u_fogparam.x == u_fogparam.y ? (d3d_fog < u_fogparam.x ? 1.0 : 0.0) : (u_fogparam.y - d3d_fog) * u_fogparam.w)".to_string(),
             2 => "exp(-u_fogparam.z * d3d_fog)".to_string(),
             3 => "exp(-(u_fogparam.z * d3d_fog) * (u_fogparam.z * d3d_fog))".to_string(),
             _ => "d3d_fog".to_string(),
@@ -189,6 +190,67 @@ vec4 d3d_lit(vec4 s) {
 }
 ";
 
+/// User clip planes: the vec4 interpolators the distances of the enabled planes (bit per plane,
+/// `D3DRS_CLIPPLANEENABLE`) take, planes 0-3 in `d3d_cd0`, 4-5 in `d3d_cd1`.
+pub fn clip_vec4s(mask: u8) -> u8 {
+    if mask & 0x30 != 0 {
+        2
+    } else if mask & 0x0f != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Vertex-stage clip distance output declarations for `n` (`clip_vec4s`) vec4 interpolators.
+pub fn clip_varyings_out(n: u8) -> String {
+    let mut s = String::new();
+    for k in 0..n.min(2) {
+        let _ = writeln!(s, "out vec4 d3d_cd{k};");
+    }
+    s
+}
+
+/// Fragment-stage clip distance input declarations for `n` (`clip_vec4s`) vec4 interpolators.
+pub fn clip_varyings_in(n: u8) -> String {
+    let mut s = String::new();
+    for k in 0..n.min(2) {
+        let _ = writeln!(s, "in vec4 d3d_cd{k};");
+    }
+    s
+}
+
+// Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue /
+// shader_glsl_generate_ffp_vertex_shader (gl_ClipDistance[i] = dot(pos, clip_planes[i])).
+/// Vertex-stage clip distance writes (`d3d_cd<k>`) from `pos` against `u_clip_planes[0..6]`.
+/// Disabled planes write `1.0` (never clipped).
+pub fn clip_distances(mask: u8, pos: &str) -> String {
+    let mut s = String::new();
+    for k in 0..clip_vec4s(mask) {
+        let mut parts = Vec::with_capacity(4);
+        for c in 0..4u8 {
+            let n = k.saturating_mul(4).saturating_add(c);
+            if n < 6 && mask & (1 << n) != 0 {
+                parts.push(format!("dot(u_clip_planes[{n}], {pos})"));
+            } else {
+                parts.push("1.0".to_string());
+            }
+        }
+        let _ = writeln!(s, "    d3d_cd{k} = vec4({});", parts.join(", "));
+    }
+    s
+}
+
+/// Fragment-stage user clip test: discard any fragment with a negative interpolated distance
+/// (GLSL ES 3.00 / WebGL2 portable alternative to `gl_ClipDistance`).
+pub fn clip_discard(n: u8) -> String {
+    let mut s = String::new();
+    for k in 0..n.min(2) {
+        let _ = writeln!(s, "    if (any(lessThan(d3d_cd{k}, vec4(0.0)))) discard;");
+    }
+    s
+}
+
 /// What the draw's state adds to a vertex shader's translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VsKey {
@@ -197,6 +259,8 @@ pub struct VsKey {
     /// Table fog's coordinate from a shader before 3.0 (`fog_coord`): 0 none (`d3d_fog` is
     /// the vertex fog factor), 1 oPos.z (orthogonal projection), 2 oPos.w.
     pub fog_src: u8,
+    /// User clip planes enabled (bit per plane 0..6, `D3DRS_CLIPPLANEENABLE`).
+    pub clip: u8,
 }
 
 /// Table fog's coordinate source for a projection matrix (row-major _11.._44): 1, the clip z,
@@ -226,15 +290,22 @@ pub struct PsKey {
     /// Shader model 3 (WebGPU, wgsl.rs): the semantics the vertex shader passes in the extra
     /// interpolators (`wgsl::sm3_links`), for a ps_3_0 to find its inputs by.
     pub links: [u16; 3],
-    /// User clip planes (WebGPU, wgsl.rs): the clip distance interpolators the vertex stage
-    /// passes (`clip_vec4s`), whose negative components the pixel stage discards.
+    /// User clip planes: the clip distance interpolators the vertex stage passes
+    /// (`clip_vec4s`), whose negative components the pixel stage discards.
     pub clip: u8,
     /// Shader model 2+: samplers whose bound texture is 2D / a volume. A sampler declared as
     /// the other of the two samples the bound texture's type (wined3d find_ps_compile_args:
     /// Star Wars: The Old Republic samples a 2D texture through a volume sampler).
     pub bound_2d: u16,
     pub bound_3d: u16,
+    /// D3DRS_POINTSPRITEENABLE on a point-list draw: texture coordinate inputs read
+    /// `vec4(gl_PointCoord.x, 1.0 - gl_PointCoord.y, 0.0, 0.0)`.
+    pub point_sprite: bool,
 }
+
+/// GLSL expression for a D3D9 point sprite coordinate (Y flipped to match `d3d_fixup`,
+/// z = 0, w = 0 per Wine's `glsl_shader.c` `shader_glsl_generate_pshader`).
+const POINT_COORD_GLSL: &str = "vec4(gl_PointCoord.x, 1.0 - gl_PointCoord.y, 0.0, 0.0)";
 
 /// A shader model 2+ sampler's type (0 2D, 1 cube, 2 volume) from its dcl's D3DSAMPLER_TEXTURE_TYPE,
 /// or the bound texture's where a 2D and volume texture and sampler are mismatched.
@@ -333,7 +404,7 @@ impl Gen<'_> {
         } else {
             "pc"
         };
-        match r.rel {
+        let raw = match r.rel {
             Some(rel) => {
                 self.rel_consts = true;
                 let addr = if rel.ty == reg::LOOP {
@@ -352,6 +423,13 @@ impl Gen<'_> {
                     format!("{arr}[{}]", r.num)
                 }
             }
+        };
+        // Direct3D 9 ps_1_1..ps_1_4 clamp constant registers to [-1.0, 1.0].
+        // Wine: dlls/d3d9/tests/visual.c texdepth_test, ps_const_clamping_test
+        if self.ps1() {
+            format!("clamp({raw}, -1.0, 1.0)")
+        } else {
+            raw
         }
     }
 
@@ -388,6 +466,8 @@ impl Gen<'_> {
             reg::TEXTURE => {
                 if self.ps1() {
                     format!("t{n}")
+                } else if self.ps_key.point_sprite {
+                    POINT_COORD_GLSL.to_string()
                 } else {
                     format!("d3d_t{n}")
                 }
@@ -519,10 +599,16 @@ impl Gen<'_> {
         let ty = self.ps_key.tex_types[n as usize & 15];
         let s = format!("s{n}");
         let e = match (ty, project, bias) {
-            (0, true, _) => format!("textureProj({s}, ({coord}).xyw)"),
+            (0, true, _) => format!(
+                "texture({s}, (({coord}).w != 0.0 ? ({coord}).xy / ({coord}).w : vec2(0.0)))"
+            ),
             (0, false, Some(b)) => format!("texture({s}, ({coord}).xy, {b})"),
             (0, false, None) => format!("texture({s}, ({coord}).xy)"),
-            (_, true, _) => format!("texture({s}, ({coord}).xyz / ({coord}).w)"),
+            (1, _, Some(b)) => format!("texture({s}, ({coord}).xyz, {b})"),
+            (1, _, None) => format!("texture({s}, ({coord}).xyz)"),
+            (_, true, _) => format!(
+                "texture({s}, (({coord}).w != 0.0 ? ({coord}).xyz / ({coord}).w : vec3(0.0)))"
+            ),
             (_, false, Some(b)) => format!("texture({s}, ({coord}).xyz, {b})"),
             (_, false, None) => format!("texture({s}, ({coord}).xyz)"),
         };
@@ -638,7 +724,14 @@ impl Gen<'_> {
     fn tex(&mut self, i: &Ins) -> Option<Vec<String>> {
         let d = i.dst?;
         let dn = d.reg.num;
-        let tc = |n: u16| format!("d3d_t{n}");
+        let ps = self.ps_key.point_sprite;
+        let tc = |n: u16| {
+            if ps {
+                POINT_COORD_GLSL.to_string()
+            } else {
+                format!("d3d_t{n}")
+            }
+        };
         let mut out = Vec::new();
         match i.op {
             op::TEX if self.ver < 0x0104 => {
@@ -729,10 +822,19 @@ impl Gen<'_> {
                 });
             }
             op::TEXBEM | op::TEXBEML => {
+                // Wine: dlls/wined3d/glsl_shader.c shader_glsl_texbem:
+                // With projected textures, divide only the static texture coordinate by .w,
+                // not the bump displacement.
                 let s = self.src(&i.src[0]);
+                let proj = self.ps_key.projected & (1 << (dn & 15)) != 0;
+                let t = tc(dn);
+                let base = if proj {
+                    format!("(({t}).w != 0.0 ? ({t}).xyz / ({t}).w : vec3(0.0))")
+                } else {
+                    format!("({t}).xyz")
+                };
                 let coord = format!(
-                    "vec4({}.xy + mat2(u_bumpenv[{dn}].xy, u_bumpenv[{dn}].zw) * ({s}).xy, 0.0, 1.0)",
-                    tc(dn)
+                    "vec4({base} + vec3(mat2(u_bumpenv[{dn}].xy, u_bumpenv[{dn}].zw) * ({s}).xy, 0.0), 1.0)"
                 );
                 let e = self.sample(dn, &coord, false, None);
                 out.push(format!("t{dn} = {e};"));
@@ -1125,7 +1227,20 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
     s.push_str(HELPERS);
     s.push_str(POSITION_FIXUP);
+    s.push_str("uniform vec4 u_pointsize;\n");
+    if key.clip != 0 {
+        s.push_str("uniform vec4 u_clip_planes[6];\n");
+    }
+    let links = super::wgsl::sm3_links(sh);
     s.push_str(VARYINGS_OUT);
+    for (k, &c) in links.iter().enumerate() {
+        if c != 0 {
+            let _ = writeln!(s, "out vec4 d3d_g{k};");
+        }
+    }
+    if key.clip != 0 {
+        s.push_str(&clip_varyings_out(clip_vec4s(key.clip)));
+    }
     for &(n, _, _) in &inputs {
         let _ = writeln!(s, "in vec4 vs_in{n};");
     }
@@ -1163,6 +1278,12 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
             let _ = writeln!(s, "    d3d_t{n} = vec4(0.0, 0.0, 0.0, 1.0);");
         }
         s.push_str("    d3d_fog = 0.0;\n");
+        for (k, &c) in links.iter().enumerate() {
+            if c != 0 {
+                let _ = writeln!(s, "    d3d_g{k} = vec4(0.0);");
+            }
+        }
+        let mut psize_reg: Option<u8> = None;
         for (r, u, i) in dcls(sh, reg::TEXCRDOUT) {
             match (u, i) {
                 (shader::usage::POSITION, 0) => {
@@ -1171,19 +1292,54 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
                 (shader::usage::FOG, 0) => {
                     let _ = writeln!(s, "    d3d_fog = oT{r}.x;");
                 }
+                (shader::usage::PSIZE, 0) => {
+                    psize_reg = Some(r);
+                }
                 (shader::usage::PSIZE, _) => {}
-                _ => match sm3_varying(u, i) {
-                    Some(v) => {
-                        let _ = writeln!(s, "    {v} = oT{r};");
+                _ => {
+                    // Wine: dlls/wined3d/glsl_shader.c shader_glsl_setup_sm3_rasterizer_input
+                    let v = sm3_varying(u, i).or_else(|| {
+                        links
+                            .iter()
+                            .position(|&c| c == super::wgsl::link_code(u, i))
+                            .map(|k| format!("d3d_g{k}"))
+                    });
+                    match v {
+                        Some(v) => {
+                            let _ = writeln!(s, "    {v} = oT{r};");
+                        }
+                        None => g.warnings.push(format!(
+                            "vs_3_0 output o{r}: usage {u} index {i} has no varying"
+                        )),
                     }
-                    None => g.warnings.push(format!(
-                        "vs_3_0 output o{r}: usage {u} index {i} has no varying"
-                    )),
-                },
+                }
             }
         }
-        s.push_str("    gl_Position = d3d_fixup(oPos);\n    gl_PointSize = 1.0;\n}\n");
+        if key.clip != 0 {
+            s.push_str(&clip_distances(key.clip, "oPos"));
+        }
+        s.push_str("    gl_Position = d3d_fixup(oPos);\n");
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (point size).
+        match psize_reg {
+            Some(r) => {
+                let _ = writeln!(
+                    s,
+                    "    gl_PointSize = min(max(oT{r}.x, u_pointsize.y), u_pointsize.z);"
+                );
+            }
+            None => {
+                s.push_str(
+                    "    gl_PointSize = min(max(u_pointsize.x, u_pointsize.y), u_pointsize.z);\n",
+                );
+            }
+        }
+        s.push_str(
+            "    if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n}\n",
+        );
     } else {
+        if key.clip != 0 {
+            s.push_str(&clip_distances(key.clip, "oPos"));
+        }
         s.push_str("    gl_Position = d3d_fixup(oPos);\n");
         s.push_str("    d3d_c0 = clamp(oD0, 0.0, 1.0);\n    d3d_c1 = clamp(oD1, 0.0, 1.0);\n");
         for n in 0..8 {
@@ -1197,6 +1353,10 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
             i.dst
                 .is_some_and(|d| d.reg.ty == reg::RASTOUT && d.reg.num == 1)
         });
+        let writes_psize = sh.ins.iter().any(|i| {
+            i.dst
+                .is_some_and(|d| d.reg.ty == reg::RASTOUT && d.reg.num == 2)
+        });
         if key.fog_src == 1 {
             s.push_str("    d3d_fog = oPos.z;\n");
         } else if key.fog_src == 2 {
@@ -1206,7 +1366,16 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
         } else {
             s.push_str("    d3d_fog = d3d_c1.w;\n");
         }
-        s.push_str("    gl_PointSize = 1.0;\n}\n");
+        if writes_psize {
+            s.push_str("    gl_PointSize = min(max(oPts.x, u_pointsize.y), u_pointsize.z);\n");
+        } else {
+            s.push_str(
+                "    gl_PointSize = min(max(u_pointsize.x, u_pointsize.y), u_pointsize.z);\n",
+            );
+        }
+        s.push_str(
+            "    if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n}\n",
+        );
     }
     for w in &g.warnings {
         log::warn!("d3d9 vs translation: {w}");
@@ -1232,7 +1401,18 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
     };
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
     s.push_str(HELPERS);
+    let sm3 = sh.version.major >= 3;
     s.push_str(VARYINGS_IN);
+    if sm3 {
+        for (k, &c) in key.links.iter().enumerate() {
+            if c != 0 {
+                let _ = writeln!(s, "in vec4 d3d_g{k};");
+            }
+        }
+    }
+    if key.clip != 0 {
+        s.push_str(&clip_varyings_in(key.clip));
+    }
     s.push_str(FRAG_COMMON_UNIFORMS);
     s.push_str("uniform vec4 u_bumpenv[8];\nuniform vec2 u_bumplum[8];\n");
     for n in 0..16 {
@@ -1247,7 +1427,6 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
     }
     s.push_str("out vec4 o_color;\n");
     s.push_str(&globals(&g, "pc", consts));
-    let sm3 = sh.version.major >= 3;
     let inputs = if sm3 { 10 } else { 2 };
     for n in 0..inputs {
         let _ = writeln!(s, "vec4 v{n} = vec4(0.0);");
@@ -1259,8 +1438,21 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
     if sm3 {
         // Inputs by their dcl semantics.
         s.push_str("void main() {\n");
+        if key.clip != 0 {
+            s.push_str(&clip_discard(key.clip));
+        }
         for (r, u, i) in dcls(sh, reg::INPUT) {
-            match sm3_varying(u, i) {
+            if key.point_sprite && u == shader::usage::TEXCOORD {
+                let _ = writeln!(s, "    v{r} = {POINT_COORD_GLSL};");
+                continue;
+            }
+            let v = sm3_varying(u, i).or_else(|| {
+                key.links
+                    .iter()
+                    .position(|&c| c == super::wgsl::link_code(u, i))
+                    .map(|k| format!("d3d_g{k}"))
+            });
+            match v {
                 Some(v) => {
                     let _ = writeln!(s, "    v{r} = {v};");
                 }
@@ -1270,7 +1462,11 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
             }
         }
     } else {
-        s.push_str("void main() {\n    v0 = d3d_c0;\n    v1 = d3d_c1;\n");
+        s.push_str("void main() {\n");
+        if key.clip != 0 {
+            s.push_str(&clip_discard(key.clip));
+        }
+        s.push_str("    v0 = d3d_c0;\n    v1 = d3d_c1;\n");
     }
     s.push_str(&def_inits(&g, "pc"));
     if sh.version.num() >= 0x0200 {
@@ -1523,13 +1719,16 @@ pub(super) mod tests {
         );
         assert!(g.contains("r0.xyz = ((ci0) * 2.0).xyz;"), "{g}");
         assert!(g.contains("r0.w = (clamp(ci1, 0.0, 1.0)).w;"), "{g}");
-        assert!(g.contains("r1 = (mix(pc[2], r0, pc_d7));"), "{g}");
+        assert!(
+            g.contains("r1 = (mix(clamp(pc[2], -1.0, 1.0), r0, clamp(pc_d7, -1.0, 1.0)));"),
+            "{g}"
+        );
         assert!(
             g.contains("pc_d7 = uintBitsToFloat(uvec4(0x3f000000u"),
             "{g}"
         );
         assert!(
-            g.contains("((r0.wwww).w > 0.5 ? r1 : (pc[1] - 0.5))"),
+            g.contains("((r0.wwww).w > 0.5 ? r1 : (clamp(pc[1], -1.0, 1.0) - 0.5))"),
             "{g}"
         );
         assert!(g.contains("if (!(a > u_alpharef)) discard;"), "{g}");
@@ -1561,7 +1760,12 @@ pub(super) mod tests {
         let sh = parse(&t).unwrap();
         let g = pixel(&sh, PsKey::default()).unwrap().glsl;
         assert!(g.contains("r0.xyz = (d3d_t0).xyz;"), "{g}");
-        assert!(g.contains("r1 = (textureProj(s1, (d3d_t1).xyw));"), "{g}");
+        assert!(
+            g.contains(
+                "r1 = (texture(s1, ((d3d_t1).w != 0.0 ? (d3d_t1).xy / (d3d_t1).w : vec2(0.0))));"
+            ),
+            "{g}"
+        );
         assert!(g.contains("r2 = (texture(s2, (r0).xy));"), "{g}");
         assert!(g.contains("vec4(greaterThan(r1, vec4(0.5)))"), "{g}");
     }

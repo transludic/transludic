@@ -48,6 +48,8 @@ mod tests_copy_rects_raw;
 #[cfg(test)]
 mod tests_copy_rects_same;
 #[cfg(test)]
+mod tests_device_conformance;
+#[cfg(test)]
 mod tests_device_refcount;
 #[cfg(test)]
 mod tests_legacy_lighting_cleared;
@@ -284,10 +286,138 @@ fn qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32, iface: &str, has: &[&st
     S_OK
 }
 
+/// Known D3D8 interface IIDs (d3d8.h), mapped to their interface names for GetContainer checks.
+fn d3d8_iid_name(g: &[u8; 16]) -> Option<&'static str> {
+    // Little-endian GUID bytes: Data1 (u32), Data2 (u16), Data3 (u16), Data4 ([u8; 8]).
+    const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
+        let a = d1.to_le_bytes();
+        let b = d2.to_le_bytes();
+        let c = d3.to_le_bytes();
+        [
+            a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d4[0], d4[1], d4[2], d4[3], d4[4],
+            d4[5], d4[6], d4[7],
+        ]
+    }
+    const IIDS: &[([u8; 16], &str)] = &[
+        (
+            guid(
+                0x1DD9E8DA,
+                0x1C77,
+                0x4D40,
+                [0xB0, 0xCF, 0x98, 0xFE, 0xFD, 0xFF, 0x95, 0x12],
+            ),
+            "IDirect3D8",
+        ),
+        (
+            guid(
+                0x7385E5DF,
+                0x8FE8,
+                0x41D5,
+                [0x86, 0xB6, 0xD7, 0xB4, 0x85, 0x47, 0xB6, 0xCF],
+            ),
+            "IDirect3DDevice8",
+        ),
+        (
+            guid(
+                0x1B36BB7B,
+                0x09B7,
+                0x410A,
+                [0xB4, 0x45, 0x7D, 0x14, 0x30, 0xD7, 0xB3, 0x3F],
+            ),
+            "IDirect3DResource8",
+        ),
+        (
+            guid(
+                0x8AEEEAC7,
+                0x05F9,
+                0x44D4,
+                [0xB5, 0x91, 0x00, 0x0B, 0x0D, 0xF1, 0xCB, 0x95],
+            ),
+            "IDirect3DVertexBuffer8",
+        ),
+        (
+            guid(
+                0xBD7349F5,
+                0x14F1,
+                0x42E4,
+                [0x9C, 0x79, 0x97, 0x23, 0x80, 0xDB, 0x40, 0xC0],
+            ),
+            "IDirect3DVolume8",
+        ),
+        (
+            guid(
+                0x928C088B,
+                0x76B9,
+                0x4C6B,
+                [0xA5, 0x36, 0xA5, 0x90, 0x85, 0x38, 0x76, 0xCD],
+            ),
+            "IDirect3DSwapChain8",
+        ),
+        (
+            guid(
+                0xB96EEBCA,
+                0xB326,
+                0x4EA5,
+                [0x88, 0x2F, 0x2F, 0xF5, 0xBA, 0xE0, 0x21, 0xDD],
+            ),
+            "IDirect3DSurface8",
+        ),
+        (
+            guid(
+                0x0E689C9A,
+                0x053D,
+                0x44A0,
+                [0x9D, 0x92, 0xDB, 0x0E, 0x3D, 0x75, 0x0F, 0x86],
+            ),
+            "IDirect3DIndexBuffer8",
+        ),
+        (
+            guid(
+                0xB4211CFA,
+                0x51B9,
+                0x4A9F,
+                [0xAB, 0x78, 0xDB, 0x99, 0xB2, 0xBB, 0x67, 0x8E],
+            ),
+            "IDirect3DBaseTexture8",
+        ),
+        (
+            guid(
+                0xE4CDD575,
+                0x2866,
+                0x4F01,
+                [0xB1, 0x2E, 0x7E, 0xEC, 0xE1, 0xEC, 0x93, 0x58],
+            ),
+            "IDirect3DTexture8",
+        ),
+        (
+            guid(
+                0x3EE5B968,
+                0x2ACA,
+                0x4C34,
+                [0x8B, 0xB5, 0x7E, 0x0C, 0x3D, 0x19, 0xB7, 0x50],
+            ),
+            "IDirect3DCubeTexture8",
+        ),
+        (
+            guid(
+                0x4B8AAAFA,
+                0x140F,
+                0x42BA,
+                [0x91, 0x31, 0x59, 0x7E, 0xAF, 0xAA, 0x2E, 0xAD],
+            ),
+            "IDirect3DVolumeTexture8",
+        ),
+    ];
+    IIDS.iter().find(|(id, _)| id == g).map(|(_, name)| *name)
+}
+
 /// GetContainer of a d3d8 surface or volume: the texture of a level, else the device, through
 /// d3d8's QueryInterface (d3d9's knows only Direct3D 9 IIDs).
 // Wine: dlls/d3d8/surface.c d3d8_surface_GetContainer, volume.c d3d8_volume_GetContainer
 pub(crate) fn get_container(ctx: &mut Context, this: u32, riid: u32, pp: u32) -> u32 {
+    if pp == 0 {
+        return D3DERR_INVALIDCALL;
+    }
     let (parent, device) = {
         let st = d3d9::lock();
         (st.objects.get(&this).map_or(0, |o| o.parent), st.device)
@@ -300,6 +430,19 @@ pub(crate) fn get_container(ctx: &mut Context, this: u32, riid: u32, pp: u32) ->
         Some(Kind::VolumeTexture) => ("IDirect3DVolumeTexture8", TEX),
         _ => ("IDirect3DDevice8", &[][..]),
     };
+    // Wine: dlls/d3d8/tests/device.c test_get_container: asking for a known D3D8 interface the
+    // container does not implement (e.g. IID_IDirect3DSurface8 / IID_IDirect3DVolume8) returns
+    // E_NOINTERFACE and writes NULL without AddRef'ing the container.
+    if riid != 0 {
+        let g = ctx.memory.read::<[u8; 16]>(riid);
+        if let Some(name) = d3d8_iid_name(&g)
+            && name != iface
+            && !has.contains(&name)
+        {
+            ctx.memory.write::<u32>(pp, 0);
+            return 0x8000_4002; // E_NOINTERFACE
+        }
+    }
     qi(ctx, container, riid, pp, iface, has)
 }
 
@@ -366,7 +509,6 @@ pub fn ValidateVertexShader(
     return_error: u32,
     errors: u32,
 ) -> u32 {
-    let _ = declaration;
     let (hr, message) = if vs_code == 0 {
         (E_FAIL, "Invalid code pointer.\n")
     } else {
@@ -379,6 +521,49 @@ pub fn ValidateVertexShader(
                 .read::<u32>(caps.wrapping_add(translate::caps::VERTEX_SHADER_VERSION_AT))
         {
             (E_FAIL, "Shader version not supported by caps.\n")
+        } else if declaration != 0 || caps != 0 {
+            // Wine: dlls/d3d8/tests/device.c test_validate_vs: validate declared input registers
+            // against shader v# reads and shader c# constant reads against caps.MaxVertexShaderConst.
+            let mut result = (S_OK, "");
+            if let Some(tokens) = read_code(ctx, vs_code)
+                && let Ok(parsed) = d3d9::shader::parse(&tokens)
+            {
+                if declaration != 0 {
+                    let declared_regs: Option<Vec<u16>> = read_declaration(ctx, declaration)
+                        .and_then(|d| translate::convert_declaration(&d, false).ok())
+                        .map(|d| d.elements.iter().map(|e| u16::from(e.reg)).collect());
+                    match declared_regs {
+                        None => result = (E_FAIL, "Invalid vertex shader declaration.\n"),
+                        Some(regs) => {
+                            let missing = parsed.ins.iter().any(|ins| {
+                                ins.src.iter().any(|s| {
+                                    s.reg.ty == d3d9::shader::reg::INPUT
+                                        && !regs.contains(&s.reg.num)
+                                })
+                            });
+                            if missing {
+                                result =
+                                    (E_FAIL, "Shader reads undeclared vertex input register.\n");
+                            }
+                        }
+                    }
+                }
+                if result.0 == S_OK && caps != 0 {
+                    let max_const = ctx.memory.read::<u32>(caps.wrapping_add(
+                        (translate::caps::MAX_VERTEX_SHADER_CONST as u32).wrapping_mul(4),
+                    ));
+                    let oob = parsed.ins.iter().any(|ins| {
+                        ins.src.iter().any(|s| {
+                            s.reg.ty == d3d9::shader::reg::CONST
+                                && u32::from(s.reg.num) >= max_const
+                        })
+                    });
+                    if oob {
+                        result = (E_FAIL, "Constant register exceeds MaxVertexShaderConst.\n");
+                    }
+                }
+            }
+            result
         } else {
             (S_OK, "")
         }
@@ -640,28 +825,40 @@ fn volume_desc(ctx: &mut Context, volume: u32, desc: u32) -> u32 {
     hr
 }
 
-/// IDirect3DSurface8::LockRect: a rectangle outside a surface that isn't a texture's level is
-/// D3DERR_INVALIDCALL, with a null pointer and pitch. Wine: dlls/d3d8/surface.c
-/// d3d8_surface_LockRect.
+/// IDirect3DSurface8::LockRect (and IDirect3DCubeTexture8::LockRect): standalone surfaces and
+/// cube texture faces validate rectangles against surface bounds and clear `locked` to (0, 0) on
+/// failure; 2D texture levels neither validate nor clear `locked` on failure
+/// (Wine: dlls/d3d8/surface.c d3d8_surface_LockRect, dlls/d3d8/tests/device.c test_lockrect_invalid).
 fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32) -> u32 {
     if locked == 0 {
         return D3DERR_INVALIDCALL;
     }
-    let Some((w, h, level)) = d3d9::lock()
-        .objects
-        .get(&surface)
-        .map(|o| (o.width as i32, o.height as i32, o.parent != 0))
-    else {
+    let Some((w, h, validate_and_clear)) = ({
+        let st = d3d9::lock();
+        st.objects.get(&surface).map(|o| {
+            let is_2d_level = o.parent != 0
+                && st
+                    .objects
+                    .get(&o.parent)
+                    .is_some_and(|p| p.kind == Some(Kind::Texture));
+            (o.width as i32, o.height as i32, !is_2d_level)
+        })
+    }) else {
+        ctx.memory.write::<[u32; 2]>(locked, [0, 0]);
         return D3DERR_INVALIDCALL;
     };
-    if rect != 0 && !level {
+    if rect != 0 && validate_and_clear {
         let [l, t, r, b]: [i32; 4] = ctx.memory.read(rect);
         if l < 0 || t < 0 || l >= r || t >= b || r > w || b > h {
             ctx.memory.write::<[u32; 2]>(locked, [0, 0]);
             return D3DERR_INVALIDCALL;
         }
     }
-    d3d9::IDirect3DSurface9::LockRect(ctx, surface, locked, rect, flags)
+    let hr = d3d9::IDirect3DSurface9::LockRect(ctx, surface, locked, rect, flags);
+    if hr != S_OK && validate_and_clear {
+        ctx.memory.write::<[u32; 2]>(locked, [0, 0]);
+    }
+    hr
 }
 
 /// A surface's size, format and usage.

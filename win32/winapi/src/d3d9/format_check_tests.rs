@@ -39,9 +39,10 @@ fn wine_conformance() {
     );
     // An unknown resource type.
     assert_eq!(check(0, 99, A8R8G8B8), D3DERR_INVALIDCALL);
-    // Buffers: only DYNAMIC.
-    assert_eq!(check(0, VB, 100), S_OK);
-    assert_eq!(check(SOFTWAREPROCESSING, VB, 100), D3DERR_NOTAVAILABLE);
+    // Buffers: Windows returns D3DERR_INVALIDCALL for VERTEXBUFFER/INDEXBUFFER
+    // (Wine: dlls/d3d9/tests/device.c test_check_device_format).
+    assert_eq!(check(0, VB, 100), D3DERR_INVALIDCALL);
+    assert_eq!(check(SOFTWAREPROCESSING, VB, 100), D3DERR_INVALIDCALL);
 }
 
 /// Usage is honoured: render targets, depth buffers, filtering, blending, vertex textures,
@@ -99,7 +100,8 @@ fn usage_and_type() {
     }
     for f in [D24S8, D24X8, D16, D32] {
         assert_eq!(check(DEPTHSTENCIL, SURFACE, f), S_OK, "{f}");
-        // Not sampled as Direct3D samples them (hardware shadow maps).
+        // Not sampled as Direct3D samples them (hardware shadow maps), and not plain surfaces.
+        assert_eq!(check(0, SURFACE, f), D3DERR_NOTAVAILABLE, "{f}");
         assert_eq!(check(DEPTHSTENCIL, TEXTURE, f), D3DERR_NOTAVAILABLE, "{f}");
         assert_eq!(check(0, TEXTURE, f), D3DERR_NOTAVAILABLE, "{f}");
         assert_eq!(check(RENDERTARGET, SURFACE, f), D3DERR_NOTAVAILABLE, "{f}");

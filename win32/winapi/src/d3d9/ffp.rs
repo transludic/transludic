@@ -95,7 +95,7 @@ pub struct VsKey {
     pub normal: bool,
     pub diffuse: bool,
     pub specular: bool,
-    /// Bits: the diffuse (1) and specular (2) inputs are D3DCOLOR (B, G, R, A bytes).
+    /// Bits: diffuse (1), specular (2), and blendweight (4) inputs are D3DCOLOR (B, G, R, A).
     pub color_bgra: u8,
     /// Texture coordinate sets in the vertex, and each one's component count (1-4).
     pub tex_sets: u8,
@@ -117,9 +117,6 @@ pub struct VsKey {
     /// Per stage: D3DTSS_TEXCOORDINDEX (generation mode << 16 folded to bits 4-7, set index in
     /// bits 0-3).
     pub texgen: [u8; 8],
-    /// Per stage: D3DTSS_TEXTURETRANSFORMFLAGS count (0: no transform) | 0x100 projected... as
-    /// the count only (projection is the pixel side's).
-    pub tex_transform: [u8; 8],
     /// Vertex fog: 0 none, 1 linear, 2 exp, 3 exp2 (on eye depth), 4 the specular alpha (fog
     /// factor of pretransformed vertices, or FOGVERTEXMODE none), 5 the eye depth itself (for
     /// table fog, which the pixel side computes).
@@ -128,7 +125,10 @@ pub struct VsKey {
     pub fog_coord: u8,
     pub range_fog: bool,
     pub point_size: bool,
-    /// User clip planes enabled (bit per plane; WebGPU only, ffp_wgsl.rs).
+    /// D3DRS_VERTEXBLEND weight count (0 = disabled/0weights, 1..=3 = 1..=3 weights across
+    /// WORLDMATRIX(0..=vertex_blends)).
+    pub vertex_blends: u8,
+    /// User clip planes enabled (bit per plane 0..6, `D3DRS_CLIPPLANEENABLE`).
     pub clip: u8,
 }
 
@@ -142,7 +142,7 @@ pub struct Stage {
     pub temp: bool,
     /// Texture type: 0 2D, 1 cube, 2 volume.
     pub tex_type: u8,
-    /// D3DTTFF_PROJECTED: the coordinate component to divide by (2, 3 or 4), 0 for none.
+    /// D3DTTFF_PROJECTED: non-zero when projected (the vertex stage places the divisor in W).
     pub projected: u8,
     /// How the shader completes the texture's channels (format::Fixup::code).
     pub fixup: u8,
@@ -155,14 +155,81 @@ pub struct PsKey {
     pub count: u8,
     pub specular_add: bool,
     pub common: FragCommon,
-    /// User clip planes: the clip distance interpolators to test (wgsl::clip_vec4s; WebGPU
-    /// only).
+    /// User clip planes: the clip distance interpolators to test (`glsl::clip_vec4s`).
     pub clip: u8,
     /// Direct3D-immediate-mode colour keying (D3DRENDERSTATE_COLORKEYENABLE with a stage-0
     /// texture that has a source colour key): stage 0's texel is discarded when it lies in the
     /// key's range (State::color_key). Wine: wined3d_ffp_get_fs_settings color_key_enabled,
     /// glsl_shader.c shader_glsl_generate_colour_key_test.
     pub color_key: bool,
+    /// D3DRS_POINTSPRITEENABLE on a point-list draw: stage texture coordinates come from
+    /// `gl_PointCoord` (with flipped Y matching `d3d_fixup`).
+    pub point_sprite: bool,
+}
+
+// Wine: dlls/wined3d/utils.c compute_texture_matrix
+/// Effective 4x4 row-major texture matrix for FFP stage `flags` (`D3DTSS_TEXTURETRANSFORMFLAGS`)
+/// and input attribute component count `attrib_count` (0..=4; 3 for generated coordinates).
+pub fn compute_texture_matrix(raw: &[f32; 16], flags: u32, attrib_count: u8) -> [f32; 16] {
+    const D3DTTFF_PROJECTED: u32 = 0x100;
+    let count = flags & !D3DTTFF_PROJECTED;
+    let projected = flags & D3DTTFF_PROJECTED != 0;
+    if !(2..=4).contains(&count) {
+        let mut m = super::IDENTITY;
+        if attrib_count < 4 {
+            m[15] = 0.0;
+        }
+        if projected {
+            match attrib_count {
+                1 => m[3] = 1.0,
+                2 => m[7] = 1.0,
+                3 => m[11] = 1.0,
+                _ => {}
+            }
+        }
+        return m;
+    }
+    let mut m = *raw;
+    // GL/WGPU pads attributes with < 4 components as (..., 0, 0, 1), whereas D3D FFP texture
+    // transforms treat them as having 1.0 in the first unused component and 0.0 after.
+    if attrib_count == 1 {
+        m[12] = m[4];
+        m[13] = m[5];
+        m[14] = m[6];
+        m[15] = m[7];
+    } else if attrib_count == 2 {
+        m[12] = m[8];
+        m[13] = m[9];
+        m[14] = m[10];
+        m[15] = m[11];
+    }
+    if count < 4 {
+        m[3] = 0.0;
+        m[7] = 0.0;
+        m[11] = 0.0;
+        m[15] = 0.0;
+    }
+    if count < 3 {
+        m[2] = 0.0;
+        m[6] = 0.0;
+        m[10] = 0.0;
+        m[14] = 0.0;
+    }
+    // Projected sampling in the fragment stage always divides by W: copy the divisor column.
+    if projected {
+        if count == 2 {
+            m[3] = m[1];
+            m[7] = m[5];
+            m[11] = m[9];
+            m[15] = m[13];
+        } else if count == 3 {
+            m[3] = m[2];
+            m[7] = m[6];
+            m[11] = m[10];
+            m[15] = m[14];
+        }
+    }
+    m
 }
 
 // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_mcs (lines 9001-9015) (LGPL-2.1-or-later)
@@ -180,22 +247,28 @@ pub fn vertex(k: &VsKey) -> String {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
     s.push_str(glsl::POSITION_FIXUP);
     s.push_str(glsl::VARYINGS_OUT);
+    if k.clip != 0 {
+        s.push_str(&glsl::clip_varyings_out(glsl::clip_vec4s(k.clip)));
+    }
     s.push_str(
-        "in vec4 a_pos;\nin vec3 a_normal;\nin vec4 a_diffuse;\nin vec4 a_specular;\nin float a_psize;\n",
+        "in vec4 a_pos;\nin vec4 a_blendweight;\nin vec3 a_normal;\nin vec4 a_diffuse;\nin vec4 a_specular;\nin float a_psize;\n",
     );
     for i in 0..k.tex_sets.min(8) {
         let _ = writeln!(s, "in vec4 a_tex{i};");
     }
+    if k.clip != 0 {
+        s.push_str("uniform vec4 u_clip_planes[6];\n");
+    }
     // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (lines 9268-9271) (LGPL-2.1-or-later)
     s.push_str(
-        "uniform mat4 u_wv;\nuniform mat4 u_proj;\nuniform mat3 u_normalmat;\nuniform mat4 u_texmat[8];
+        "uniform mat4 u_wv;\nuniform mat4 u_wv_blend[3];\nuniform mat4 u_proj;\nuniform mat3 u_normalmat;\nuniform mat4 u_texmat[8];
 uniform vec4 u_screen;
 uniform vec4 u_mat_diffuse;\nuniform vec4 u_mat_ambient;\nuniform vec4 u_mat_specular;\nuniform vec4 u_mat_emissive;
 uniform float u_mat_power;\nuniform vec4 u_ambient;
 uniform vec4 u_light_diffuse[8];\nuniform vec4 u_light_specular[8];\nuniform vec4 u_light_ambient[8];
 uniform vec4 u_light_pos[8];\nuniform vec4 u_light_dir[8];
 uniform vec4 u_light_att[8];\nuniform vec4 u_light_spot[8];
-uniform vec4 u_fogparam;\nuniform vec4 u_pointsize;
+uniform vec4 u_fogparam;\nuniform vec4 u_pointsize;\nuniform vec4 u_pointscale;
 vec3 ffp_normalize(vec3 n) { float l = dot(n, n); return l == 0.0 ? n : n * inversesqrt(l); }
 void main() {
 ",
@@ -226,19 +299,58 @@ void main() {
             s.push_str("    clip.z = max(min(clip.z, clip.w), 0.0);\n");
         }
         s.push_str("    gl_Position = d3d_fixup(clip);\n");
+        for idx in 0..glsl::clip_vec4s(k.clip) {
+            let _ = writeln!(s, "    d3d_cd{idx} = vec4(1.0);");
+        }
+    } else if k.vertex_blends > 0 {
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (vertexblends).
+        let n = k.vertex_blends.min(3) as usize;
+        let _ = writeln!(s, "    vec4 bw = a_blendweight{};", bgra(4));
+        let mut last = String::from("1.0");
+        for i in 0..n {
+            let _ = write!(last, " - bw[{i}]");
+        }
+        let _ = writeln!(s, "    bw[{n}] = {last};");
+        s.push_str("    vec4 pos4 = vec4(a_pos.xyz, 1.0);\n");
+        s.push_str("    vec4 ec_pos = bw[0] * (u_wv * pos4);\n");
+        for i in 1..=n {
+            let bi = i.saturating_sub(1);
+            let _ = writeln!(s, "    ec_pos += bw[{i}] * (u_wv_blend[{bi}] * pos4);");
+        }
+        s.push_str(
+            "    vec4 d3d_clip = u_proj * ec_pos;\n    gl_Position = d3d_fixup(d3d_clip);\n",
+        );
+        if k.clip != 0 {
+            s.push_str(&glsl::clip_distances(k.clip, "ec_pos"));
+        }
+        s.push_str("    float d3d_ez = ec_pos.z;\n    ec_pos /= ec_pos.w;\n");
     } else {
         s.push_str(
             "    vec4 ec_pos = u_wv * vec4(a_pos.xyz, 1.0);
     vec4 d3d_clip = u_proj * ec_pos;
     gl_Position = d3d_fixup(d3d_clip);
-    float d3d_ez = ec_pos.z;
-    ec_pos /= ec_pos.w;
 ",
         );
+        if k.clip != 0 {
+            s.push_str(&glsl::clip_distances(k.clip, "ec_pos"));
+        }
+        s.push_str("    float d3d_ez = ec_pos.z;\n    ec_pos /= ec_pos.w;\n");
     }
     s.push_str("    vec3 normal = vec3(0.0);\n");
     if k.normal && !k.rhw {
-        s.push_str("    normal = u_normalmat * a_normal;\n");
+        if k.vertex_blends > 0 {
+            let n = k.vertex_blends.min(3) as usize;
+            s.push_str("    normal = bw[0] * (mat3(u_wv) * a_normal);\n");
+            for i in 1..=n {
+                let bi = i.saturating_sub(1);
+                let _ = writeln!(
+                    s,
+                    "    normal += bw[{i}] * (mat3(u_wv_blend[{bi}]) * a_normal);"
+                );
+            }
+        } else {
+            s.push_str("    normal = u_normalmat * a_normal;\n");
+        }
         if k.normalize {
             s.push_str("    normal = ffp_normalize(normal);\n");
         }
@@ -370,30 +482,26 @@ void main() {
             2 => "ec_pos".to_string(),
             3 => "vec4(reflect(ffp_normalize(ec_pos.xyz), normal), 1.0)".to_string(),
             4 => {
+                let expr = if k.rhw {
+                    "sm".to_string()
+                } else {
+                    format!("u_texmat[{i}] * sm")
+                };
+                // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
+                // (WINED3DTSS_TCI_SPHEREMAP uses r.z - 1.0 in D3D's left-handed eye space).
                 let _ = writeln!(
                     s,
-                    "    {{ vec3 r = reflect(ffp_normalize(ec_pos.xyz), normal); float m = 2.0 * length(vec3(r.xy, r.z + 1.0)); d3d_t{i} = vec4(r.xy / m + 0.5, 0.0, 1.0); }}"
+                    "    {{ vec3 r = reflect(ffp_normalize(ec_pos.xyz), normal); float m = 2.0 * length(vec3(r.xy, r.z - 1.0)); vec4 sm = vec4(r.xy / m + 0.5, 0.0, 1.0); d3d_t{i} = {expr}; }}"
                 );
                 continue;
             }
-            _ if set < k.tex_sets as usize => {
-                // Direct3D pads a coordinate with 1 after its last component, then zeros,
-                // only when a texture matrix transform (COUNT2..=COUNT4, non-RHW) runs
-                // (Wine: dlls/d3d9/tests/visual.c:29055).
-                if k.tex_transform[i] >= 2 && !k.rhw {
-                    match k.tex_dims[set] {
-                        1 => format!("vec4(a_tex{set}.x, 1.0, 0.0, 0.0)"),
-                        2 => format!("vec4(a_tex{set}.xy, 1.0, 0.0)"),
-                        3 => format!("vec4(a_tex{set}.xyz, 1.0)"),
-                        _ => format!("a_tex{set}"),
-                    }
-                } else {
-                    format!("a_tex{set}")
-                }
+            _ if set < k.tex_sets as usize && k.tex_dims.get(set).copied().unwrap_or(0) > 0 => {
+                format!("a_tex{set}")
             }
-            _ => "vec4(0.0, 0.0, 0.0, 1.0)".to_string(),
+            _ if k.rhw => "vec4(0.0, 0.0, 0.0, 1.0)".to_string(),
+            _ => "vec4(0.0)".to_string(),
         };
-        if k.tex_transform[i] >= 2 && !k.rhw {
+        if !k.rhw {
             let _ = writeln!(s, "    d3d_t{i} = u_texmat[{i}] * {coord};");
         } else {
             let _ = writeln!(s, "    d3d_t{i} = {coord};");
@@ -436,18 +544,34 @@ void main() {
         _ => s.push_str("    d3d_fog = 1.0;\n"),
     }
     // provenance-end
-    if k.point_size {
-        s.push_str("    gl_PointSize = clamp(a_psize, u_pointsize.y, u_pointsize.z);\n");
+    // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (point size
+    // attenuation and [POINTSIZE_MIN, POINTSIZE_MAX] clamp).
+    let ps_in = if k.point_size {
+        "a_psize"
     } else {
-        s.push_str("    gl_PointSize = u_pointsize.x;\n");
+        "u_pointsize.x"
+    };
+    if k.rhw {
+        let _ = writeln!(
+            s,
+            "    gl_PointSize = min(max({ps_in}, u_pointsize.y), u_pointsize.z);"
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "    {{ float d3d_pa = u_pointscale.x + u_pointscale.y * length(ec_pos.xyz) + u_pointscale.z * dot(ec_pos.xyz, ec_pos.xyz); float d3d_ps = d3d_pa > 0.0 ? ({ps_in}) / sqrt(d3d_pa) : ({ps_in}); gl_PointSize = min(max(d3d_ps, u_pointsize.y), u_pointsize.z); }}"
+        );
     }
-    s.push_str("}\n");
+    s.push_str(
+        "    if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n}\n",
+    );
     s
 }
 
 /// The fixed-function vertex shader's attribute names, by location.
-pub const ATTRIB_NAMES: [(&str, u32); 13] = [
+pub const ATTRIB_NAMES: [(&str, u32); 14] = [
     ("a_pos", attr::POSITION),
+    ("a_blendweight", attr::BLENDWEIGHT),
     ("a_normal", attr::NORMAL),
     ("a_psize", attr::PSIZE),
     ("a_diffuse", attr::DIFFUSE),
@@ -558,6 +682,9 @@ fn uses_texture(st: &Stage) -> bool {
 pub fn fragment(k: &PsKey) -> String {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
     s.push_str(glsl::VARYINGS_IN);
+    if k.clip != 0 {
+        s.push_str(&glsl::clip_varyings_in(k.clip));
+    }
     s.push_str(glsl::FRAG_COMMON_UNIFORMS);
     s.push_str("uniform vec4 u_tfactor;\nuniform vec4 u_tssconst[8];\nuniform vec4 u_bumpenv[8];\nuniform vec2 u_bumplum[8];\n");
     if k.color_key {
@@ -575,6 +702,9 @@ pub fn fragment(k: &PsKey) -> String {
         }
     }
     s.push_str("out vec4 o_color;\nvoid main() {\n");
+    if k.clip != 0 {
+        s.push_str(&glsl::clip_discard(k.clip));
+    }
     s.push_str(
         "    vec4 ret = d3d_c0;\n    vec4 temp_reg = vec4(0.0);\n    vec4 arg0, arg1, arg2;\n",
     );
@@ -583,7 +713,14 @@ pub fn fragment(k: &PsKey) -> String {
             let _ = writeln!(s, "    vec4 tex{i} = vec4(1.0);");
             continue;
         }
-        let tc = format!("d3d_t{i}");
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader:
+        // point sprites replace every stage's texture coordinate with point coords (z=0, w=0).
+        // `d3d_fixup` flips Y, so D3D top (v=0) is GL bottom (gl_PointCoord.y=1).
+        let tc = if k.point_sprite {
+            "vec4(gl_PointCoord.x, 1.0 - gl_PointCoord.y, 0.0, 0.0)".to_string()
+        } else {
+            format!("d3d_t{i}")
+        };
         // The stage before a bump-mapping stage perturbs this one's coordinates.
         let coord = if i > 0
             && matches!(
@@ -591,19 +728,30 @@ pub fn fragment(k: &PsKey) -> String {
                 top::BUMPENVMAP | top::BUMPENVMAPLUMINANCE
             ) {
             let b = i - 1;
-            format!(
-                "vec4({tc}.xy + mat2(u_bumpenv[{b}].xy, u_bumpenv[{b}].zw) * tex{b}.xy, {tc}.zw)"
-            )
+            if st.projected != 0 {
+                format!(
+                    "vec4({tc}.xy + (mat2(u_bumpenv[{b}].xy, u_bumpenv[{b}].zw) * tex{b}.xy) * {tc}.w, {tc}.zw)"
+                )
+            } else {
+                format!(
+                    "vec4({tc}.xy + mat2(u_bumpenv[{b}].xy, u_bumpenv[{b}].zw) * tex{b}.xy, {tc}.zw)"
+                )
+            }
         } else {
             tc
         };
-        let lookup = match (st.tex_type, st.projected) {
-            (0, 2) => format!("texture(s{i}, ({coord}).xy / ({coord}).y)"),
-            (0, 3) => format!("textureProj(s{i}, ({coord}).xyz)"),
-            (0, 4) => format!("textureProj(s{i}, ({coord}).xyw)"),
-            (0, _) => format!("texture(s{i}, ({coord}).xy)"),
-            (_, p) if p != 0 => format!("texture(s{i}, ({coord}).xyz / ({coord}).w)"),
-            _ => format!("texture(s{i}, ({coord}).xyz)"),
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader:
+        // projected sampling divides by W (cube textures are never projected).
+        let lookup = match (st.tex_type, st.projected != 0) {
+            (0, true) => format!(
+                "texture(s{i}, (({coord}).w != 0.0 ? ({coord}).xy / ({coord}).w : vec2(0.0)))"
+            ),
+            (0, false) => format!("texture(s{i}, ({coord}).xy)"),
+            (1, _) => format!("texture(s{i}, ({coord}).xyz)"),
+            (_, true) => format!(
+                "texture(s{i}, (({coord}).w != 0.0 ? ({coord}).xyz / ({coord}).w : vec3(0.0)))"
+            ),
+            (_, false) => format!("texture(s{i}, ({coord}).xyz)"),
         };
         let lookup = super::format::fixup_glsl(st.fixup, &lookup);
         let _ = writeln!(s, "    vec4 tex{i} = {lookup};");
@@ -624,6 +772,11 @@ pub fn fragment(k: &PsKey) -> String {
     for (i, st) in k.stages[..n].iter().enumerate() {
         if st.cop == top::DISABLE {
             break;
+        }
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader:
+        // bump-map stages skip both color and alpha ops.
+        if matches!(st.cop, top::BUMPENVMAP | top::BUMPENVMAPLUMINANCE) {
+            continue;
         }
         if st.cop == st.aop && st.carg == st.aarg && st.cop != top::DOTPRODUCT3 {
             op(&mut s, i, "", st.temp, st.cop, st.carg);
