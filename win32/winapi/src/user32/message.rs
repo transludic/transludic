@@ -117,14 +117,27 @@ win32flags! {
 }
 
 fn mouse_button_to_wm(is_down: bool, message: &host::MouseMessage) -> WM {
+    // Wine: dlls/win32u/input.c: swap logical left/right mouse button messages when
+    // SwapMouseButton / SPI_SETMOUSEBUTTONSWAP (SM_SWAPBUTTON) is active.
+    let swapped = super::unimpl::mouse_buttons_swapped_get();
+    let logical_left = if swapped {
+        host::MouseButton::Right
+    } else {
+        host::MouseButton::Left
+    };
+    let logical_right = if swapped {
+        host::MouseButton::Left
+    } else {
+        host::MouseButton::Right
+    };
     // Can't use a match here because MouseButton is a bitfield, not an enum.
-    if message.button == host::MouseButton::Left {
+    if message.button == logical_left {
         if is_down {
             return WM::LBUTTONDOWN;
         } else {
             return WM::LBUTTONUP;
         }
-    } else if message.button == host::MouseButton::Right {
+    } else if message.button == logical_right {
         if is_down {
             return WM::RBUTTONDOWN;
         } else {
@@ -142,15 +155,16 @@ fn mouse_button_to_wm(is_down: bool, message: &host::MouseMessage) -> WM {
 }
 
 fn mouse_msg(wm: WM, hwnd: HWND, message: &host::MouseMessage) -> MSG {
+    let swapped = super::unimpl::mouse_buttons_swapped_get();
     let mut wParam = MK::empty();
     if message.buttons.contains(host::MouseButton::Left) {
-        wParam |= MK::LBUTTON;
+        wParam |= if swapped { MK::RBUTTON } else { MK::LBUTTON };
     }
     if message.buttons.contains(host::MouseButton::Middle) {
         wParam |= MK::MBUTTON;
     }
     if message.buttons.contains(host::MouseButton::Right) {
-        wParam |= MK::RBUTTON;
+        wParam |= if swapped { MK::LBUTTON } else { MK::RBUTTON };
     }
 
     // pt: the screen position (canvas + canvas_origin); lParam: hwnd's client coordinates, the
