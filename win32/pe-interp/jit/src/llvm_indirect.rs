@@ -26,6 +26,10 @@ pub struct Indirect<'a> {
     /// Guest call instruction -> the targets `bind_profile` took for it. A body calls each one
     /// directly where the target is that (llvm_body.rs `call_registers`); no shim.
     pub(super) predicted: HashMap<u32, Vec<u32>>,
+    /// Statically resolved IAT call sites (`call [iat_slot]`): call instruction PC ->
+    /// `(expected_thunk_pc, iat_table_index)`. Verified against the loaded IAT value before
+    /// invoking `@tr_via_iat`; overwritten/hooked slots fall back to `@tr_via`.
+    pub iat_calls: HashMap<u32, (u32, u32)>,
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
     pub(super) signatures: HashMap<u32, abi::Signature>,

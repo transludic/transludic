@@ -303,6 +303,7 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ("tcir_ldmxcsr", t::tcir_ldmxcsr as *const () as usize),
         ("tcir_maskmov", t::tcir_maskmov as *const () as usize),
         ("tcir_left", t::tcir_left as *const () as usize),
+        ("tcir_builtin", t::tcir_builtin as *const () as usize),
         ("tcir_call", t::tcir_call as *const () as usize),
         ("tcir_jump", t::tcir_jump as *const () as usize),
         ("tcir_leave", t::tcir_leave as *const () as usize),
@@ -518,6 +519,8 @@ fn stubs(sources: &[PathBuf]) -> String {
             s += &format!(".globl {n}\n{n}: jmp *slot_tcc(%rip)\n");
         } else if let Some(x) = n.strip_prefix("tcic_") {
             s += &format!(".globl {n}\n{n}: mov $0x{x}, %esi\njmp *slot_tcic(%rip)\n");
+        } else if n.starts_with("tcir_iat_") {
+            data += &format!(".globl {n}\n{n}: .zero 4096\n");
         } else if known.iter().any(|(k, _)| *k == n) {
             data += &format!(".globl slot_{n}\nslot_{n}: .quad 0\n");
             s += &format!(".globl {n}\n{n}: jmp *slot_{n}(%rip)\n");

@@ -286,6 +286,8 @@ struct Links<'a> {
     /// In the body form: the targets predicted at each call through a pointer
     /// (`Indirect::predictions`), by call instruction.
     predicted: Option<&'a HashMap<u32, Vec<u32>>>,
+    /// Statically resolved IAT call sites (`Indirect::iat_calls`): call PC -> (expected_pc, idx).
+    iat_calls: Option<&'a HashMap<u32, (u32, u32)>>,
     /// Shared between the caller and promoted bodies so signatures agree.
     reusable: &'a [u32],
     signatures: Option<&'a HashMap<u32, abi::Signature>>,
@@ -420,6 +422,7 @@ struct Lx<'a> {
     profiled: Option<&'a HashMap<u32, String>>,
     /// `Links::predicted`.
     predicted: Option<&'a HashMap<u32, Vec<u32>>>,
+    iat_calls: Option<&'a HashMap<u32, (u32, u32)>>,
     /// Nested calls from promoted callbacks use their ordinary shims.
     callback_body: bool,
     values: Option<abi::Signature>,
@@ -4684,6 +4687,7 @@ pub fn tcir_enter_table(
     row: &crate::calls::Row,
     table_sym: &str,
     bodies: &[String],
+    iat_table_sym: Option<&str>,
     existing: &str,
 ) -> String {
     let mut known = std::collections::HashSet::new();
@@ -4717,6 +4721,10 @@ pub fn tcir_enter_table(
     out += "], align 4\n";
     out += &body::shared_enter(row);
     out += &body::shared_via(row, existing);
+    if let Some(iat_sym) = iat_table_sym {
+        let combined = format!("{existing}\n{out}");
+        out += &body::shared_via_iat(row, iat_sym, &combined);
+    }
     out
 }
 
@@ -4728,6 +4736,11 @@ pub fn tcir_enter_only(row: &crate::calls::Row) -> String {
 /// Standalone `@tr_via` definition (for JIT execution tests that invoke register-form bodies).
 pub fn tcir_via_only(row: &crate::calls::Row, existing: &str) -> String {
     body::shared_via(row, existing)
+}
+
+/// Standalone `@tr_via_iat` definition (for JIT execution tests verifying direct IAT dispatch).
+pub fn tcir_via_iat_only(row: &crate::calls::Row, iat_table_sym: &str, existing: &str) -> String {
+    body::shared_via_iat(row, iat_table_sym, existing)
 }
 
 /// Register form for one target, sharing the portable module's resolution and kept entries.
@@ -4744,6 +4757,7 @@ pub fn module_tc_body(
     let links = Links {
         row: Some(row),
         predicted: Some(&predicted),
+        iat_calls: (!plan.iat_calls.is_empty()).then_some(&plan.iat_calls),
         depths: plan.depths,
         caller: Some(r),
         by_pc: Some(by_pc),
@@ -6202,6 +6216,7 @@ fn emit_with<'a>(
             indirect: sites.and_then(|m| m.get(&bi)).map_or(&[], Vec::as_slice),
             profiled: links.profiled,
             predicted: links.predicted,
+            iat_calls: links.iat_calls,
             leaves,
             unroll_pairs: unroll_packed || unroll_spin,
             exchange,

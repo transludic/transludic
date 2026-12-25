@@ -711,6 +711,7 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_maskmov", "void", &["ptr", "i32", "i32", "i32"]),
     // llvm_body.rs:
     ("tcir_left", "i64", &["ptr", "i32"]),
+    ("tcir_builtin", "i64", &["ptr", "ptr"]),
     ("tcir_call", "i64", &["ptr", "i32"]),
     ("tcir_jump", "i64", &["ptr", "i32"]),
     ("tcir_leave", "i64", &["ptr", "i32", "i32"]),
@@ -752,6 +753,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_maskmov as *const () as usize,
         // llvm_body.rs:
         t::tcir_left as *const () as usize,
+        t::tcir_builtin as *const () as usize,
         call_out as *const () as usize,
         t::tcir_jump as *const () as usize,
         t::tcir_leave as *const () as usize,

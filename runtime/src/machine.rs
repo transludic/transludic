@@ -232,7 +232,8 @@ pub struct FuncCacheSlot {
     /// Cached guest PC key.
     pub pc: u32,
     /// `1` iff `ptr` is a direct-callable non-split primary `tr_X` IR body (`IR_FLAGS_CLEAR`,
-    /// returning word 0 on normal return); `0` otherwise. Combined with `pc` in one 64-bit load.
+    /// returning word 0 on normal return); `2` iff `ptr` is a `ContFn` builtin callable via
+    /// `@tcir_builtin`; `0` otherwise. Combined with `pc` in one 64-bit load.
     pub fast_ir: u32,
     /// Raw target pointer (`*const u8` body / `FuncFn` / `ContFn` / null).
     pub ptr: *const u8,
@@ -274,6 +275,11 @@ impl FuncCacheSlot {
     }
 
     #[inline(always)]
+    pub fn builtin(pc: u32, func: ContFn) -> Self {
+        Self::from_pair(pc, Some(Target::Builtin(func)))
+    }
+
+    #[inline(always)]
     pub fn from_pair(pc: u32, target: Option<Target>) -> Self {
         match target {
             None => Self { pc, ..Self::EMPTY },
@@ -299,7 +305,7 @@ impl FuncCacheSlot {
             },
             Some(Target::Builtin(b)) => Self {
                 pc,
-                fast_ir: 0,
+                fast_ir: 2,
                 ptr: b as *const u8,
                 entry: 0,
                 kind: 3,
@@ -627,7 +633,7 @@ impl Context {
     /// So the trampoline never gets a builtin's address to call, only ones that code returns to
     /// (winapi's SEH_AFTER_HANDLER), which pop nothing: `indirect32` (tests_refused.rs).
     #[inline(never)]
-    fn run_builtin(&mut self, b: ContFn) -> u32 {
+    pub(crate) fn run_builtin(&mut self, b: ContFn) -> u32 {
         if self.depth >= crate::interrupt::max_depth() {
             return self.run_builtin_at_bound(b);
         }

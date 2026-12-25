@@ -894,6 +894,13 @@ impl<'a> CodeGen<'a> {
     }
 }
 
+pub(super) enum IatBuiltin {
+    /// Standalone module: resolved to a local `tcir_iat_<first_pc>` table entry.
+    Local(String),
+    /// Multi-module `--layout` program: index into `builtins.rs`'s `tcir_iat_layout`.
+    Layout(u32),
+}
+
 pub struct CodeGen<'a> {
     module: &'a Module,
     mem: &'a Memory,
@@ -1007,6 +1014,8 @@ pub struct CodeGen<'a> {
     ir_lowered: std::collections::HashSet<u32>,
     /// Generated `#[cfg(target_arch = "x86_64")]` `FUNCS` expression built by `finish_ir`.
     ir_funcs_x64: Option<String>,
+    /// 32-bit Windows PE IAT slots: `iat_addr -> (expected_thunk_pc, target)`.
+    iat_builtins: HashMap<u32, (u32, IatBuiltin)>,
     /// The functions whose lowering broke an invariant of the IR (tcir.rs stop_if_wrong).
     wrong: std::cell::RefCell<std::collections::BTreeSet<u32>>,
     /// The functions try_ir breaks, for the tests of `wrong`.
@@ -1106,6 +1115,7 @@ impl<'a> CodeGen<'a> {
             ir_select: tcir::selection(),
             ir_lowered: Default::default(),
             ir_funcs_x64: None,
+            iat_builtins: Default::default(),
             wrong: Default::default(),
             #[cfg(test)]
             break_ir: Default::default(),
@@ -2058,6 +2068,45 @@ regs.esp = {stack_pointer:#x};
                     start.elapsed().as_millis()
                 );
                 self.returns_flags = Some(marks);
+            }
+            if let Module::Windows(m) = self.module
+                && !m.flat_dos
+                && m.bits == 32
+            {
+                let code = self.module.code_memory();
+                if let Some((layout, _)) = self.layout {
+                    let n = layout.builtins.len() as u32;
+                    self.iat_builtins = m
+                        .imports
+                        .iter()
+                        .filter(|i| {
+                            !i.module
+                                && !i.data
+                                && !part.owner.contains_key(&i.addr)
+                                && !code.contains(&i.addr)
+                        })
+                        .filter_map(|i| {
+                            let idx = i.addr.checked_sub(crate::layout::BUILTIN_BASE)?;
+                            (idx < n).then(|| (i.iat_addr, (i.addr, IatBuiltin::Layout(idx))))
+                        })
+                        .collect();
+                } else {
+                    self.iat_builtins = m
+                        .imports
+                        .iter()
+                        .filter(|i| {
+                            !i.module
+                                && !i.data
+                                && !part.owner.contains_key(&i.addr)
+                                && !code.contains(&i.addr)
+                        })
+                        .filter_map(|i| {
+                            let b = blocks.get(&i.addr)?;
+                            matches!(b.ty, BlockType::Stdcall(_))
+                                .then(|| (i.iat_addr, (i.addr, IatBuiltin::Local(b.name()))))
+                        })
+                        .collect();
+                }
             }
             self.finish_ir(outdir, &ir, &part, target())?;
             // After the reports (ir/unlowered.txt).

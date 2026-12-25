@@ -1387,6 +1387,40 @@ impl CodeGen<'_> {
             plan.registers = Some(&crate::calls::X86_64);
             plan.bind_profile(&ir.regions, &hints, available)
         };
+        // Collect statically resolved IAT import calls (`call [iat_addr]`) for verified direct
+        // dispatch via `@tr_via_iat` on x86-64 (bypassing `Context::dispatch` hash lookup while
+        // still comparing the runtime-loaded IAT word against its expected thunk PC).
+        let mut iat_fns: Vec<String> = Vec::new();
+        let mut iat_index: HashMap<String, u32> = HashMap::new();
+        let mut use_layout_iat = false;
+        if !dos && !self.iat_builtins.is_empty() {
+            for r in &ir.regions {
+                for b in &r.blocks {
+                    let Some(ir::Op::Call(c)) = b.ops.last() else {
+                        continue;
+                    };
+                    if let ir::Op::Load { size: 4, addr, .. } = b.ops[c.exit.pc as usize]
+                        && let ir::Op::Const(iat_addr) = b.ops[addr as usize]
+                        && let Some(&(expected_pc, ref target)) = self.iat_builtins.get(&iat_addr)
+                    {
+                        let idx = match target {
+                            super::IatBuiltin::Layout(idx) => {
+                                use_layout_iat = true;
+                                *idx
+                            }
+                            super::IatBuiltin::Local(fn_name) => {
+                                *iat_index.entry(fn_name.clone()).or_insert_with(|| {
+                                    let n = iat_fns.len() as u32;
+                                    iat_fns.push(fn_name.clone());
+                                    n
+                                })
+                            }
+                        };
+                        plan.iat_calls.insert(c.exit.at, (expected_pc, idx));
+                    }
+                }
+            }
+        }
         let checked = plan.targets();
         let kept = self.kept.as_ref();
         plan.kept = kept.map(|k| {
@@ -1502,10 +1536,27 @@ impl CodeGen<'_> {
             }
             let (expr, bodies) =
                 crate::tables::code_map_ir(&ir_rows, &table_sym, self.code_map_range())?;
+            let iat_table_sym = if use_layout_iat {
+                Some("tcir_iat_layout".to_string())
+            } else {
+                (!iat_fns.is_empty()).then(|| format!("tcir_iat_{first_pc:x}"))
+            };
             if !bodies.is_empty() {
-                first_ll +=
-                    &llvm::tcir_enter_table(&crate::calls::X86_64, &table_sym, &bodies, &first_ll);
+                first_ll += &llvm::tcir_enter_table(
+                    &crate::calls::X86_64,
+                    &table_sym,
+                    &bodies,
+                    iat_table_sym.as_deref(),
+                    &first_ll,
+                );
                 ir_funcs_x64 = Some(expr);
+                if !use_layout_iat && let Some(sym) = &iat_table_sym {
+                    self.line(format!(
+                        "#[cfg(target_arch = \"x86_64\")]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static {sym}: [ContFn; {}] = [{}];",
+                        iat_fns.len(),
+                        iat_fns.join(", ")
+                    ));
+                }
             }
             write_if_changed(&format!("{dir}/{first_name}"), first_ll.as_bytes())?;
         }

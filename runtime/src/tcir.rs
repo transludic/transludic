@@ -790,6 +790,20 @@ pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
     left(ctx, pc)
 }
 
+/// Direct Win32 import invocation from a verified IAT call site, bypassing `Context::dispatch`
+/// hash lookup and `func_cache` probing while preserving depth/interrupt serving,
+/// `BUILTIN_HOOK`, `code_epoch`, `eip_context`, redirects, and `unwinding`.
+///
+/// # Safety
+/// As for `tcir_left`, and `func` must be a valid `ContFn` pointer from the program's IAT table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    let func = unsafe { std::mem::transmute::<*const u8, crate::ContFn>(func) };
+    let pc = ctx.run_builtin(func);
+    left(ctx, pc)
+}
+
 /// The jump to `target`, which has no body the compiled code knows.
 ///
 /// # Safety

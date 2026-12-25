@@ -1223,6 +1223,82 @@ impl Lx<'_> {
         (res.regs, Back::Body(tag))
     }
 
+    /// Direct verified IAT import call on x86-64: verify the runtime-loaded IAT target `t` still
+    /// equals `expected_pc` (catching runtime IAT hooks/overwrites); on match invoke the shared
+    /// `@tr_via_iat` stub with `iat_idx` (calling `@tcir_builtin` directly with no `dispatch`
+    /// hash lookup), otherwise fall back to `@tr_via` with the actual runtime `t`.
+    fn call_iat(&mut self, regs: &Regs, t: &str, expected_pc: u32, iat_idx: u32) -> (Regs, Back) {
+        self.use_body("tr_via_iat");
+        self.use_body("tr_via");
+        let row = self.row();
+        let (hit, miss, join) = (
+            self.fresh("iathit"),
+            self.fresh("iatmiss"),
+            self.fresh("iatjoin"),
+        );
+        let _ = writeln!(
+            self.body,
+            "  %{hit}ok = icmp eq i32 {t}, {}\n  br i1 %{hit}ok, label %{hit}, label %{miss}, !prof !5",
+            expected_pc as i32
+        );
+        let mut incoming: Vec<(Regs, String, String)> = Vec::new();
+        let mut state = false;
+
+        self.label(hit);
+        let htag = self.fresh("iat");
+        let idx_s = (iat_idx as i32).to_string();
+        self.body += &row.call(&htag, How::Call, "@tr_via_iat", &call_args(regs, &idx_s));
+        let (text, hres) = row.results(&htag, "%st", "%mem");
+        self.body += &text;
+        if hres.st != "%st" {
+            let _ = writeln!(
+                self.body,
+                "  store ptr {}, ptr %st_at, align 8\n  store ptr {}, ptr %mem_at, align 8",
+                hres.st, hres.mem
+            );
+            state = true;
+        }
+        self.body += &row.word(&htag);
+        incoming.push((hres.regs, format!("%{htag}w64"), self.cur.clone()));
+        let _ = writeln!(self.body, "  br label %{join}");
+
+        self.label(miss);
+        let mtag = self.fresh("via");
+        self.body += &row.call(&mtag, How::Call, "@tr_via", &call_args(regs, t));
+        let (text, mres) = row.results(&mtag, "%st", "%mem");
+        self.body += &text;
+        if mres.st != "%st" {
+            let _ = writeln!(
+                self.body,
+                "  store ptr {}, ptr %st_at, align 8\n  store ptr {}, ptr %mem_at, align 8",
+                mres.st, mres.mem
+            );
+            state = true;
+        }
+        self.body += &row.word(&mtag);
+        incoming.push((mres.regs, format!("%{mtag}w64"), self.cur.clone()));
+        let _ = writeln!(self.body, "  br label %{join}");
+
+        self.label(join.clone());
+        let regs: Regs = std::array::from_fn(|k| {
+            let arms: Vec<String> = (incoming.iter())
+                .map(|(r, _, from)| format!("[ {}, %{from} ]", r[k]))
+                .collect();
+            let v = format!("%{join}r{k}");
+            let _ = writeln!(self.body, "  {v} = phi i32 {}", arms.join(", "));
+            v
+        });
+        let arms: Vec<String> = (incoming.iter())
+            .map(|(_, w, from)| format!("[ {w}, %{from} ]"))
+            .collect();
+        let word = format!("%{join}w");
+        let _ = writeln!(self.body, "  {word} = phi i64 {}", arms.join(", "));
+        if state {
+            self.body += STATE_MARK;
+        }
+        (regs, Back::Zero(word))
+    }
+
     /// tc's call in this form. A lowered callee is called by its body, anything else through the runtime.
     pub(super) fn call_registers(&mut self, c: &Call, me: &str) {
         let target = self.constant(c.exit.pc);
@@ -1286,6 +1362,12 @@ impl Lx<'_> {
         } else if !predicted.is_empty() {
             let t = self.val(c.exit.pc);
             self.call_predicted(me, &regs, &t, next, &predicted, carried)
+        } else if self.row().arch == "x86_64"
+            && target.is_none()
+            && let Some(&(expected_pc, iat_idx)) = self.iat_calls.and_then(|m| m.get(&c.exit.at))
+        {
+            let t = self.val(c.exit.pc);
+            self.call_iat(&regs, &t, expected_pc, iat_idx)
         } else if self.row().arch == "x86_64" && target.and_then(|t| self.tc?(t)).is_none() {
             let t = self.val(c.exit.pc);
             self.call_via(&regs, &t)
@@ -1664,11 +1746,18 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
     {
         s += "declare i64 @tcir_call(ptr, i32)\n";
     }
+    if !existing.contains("declare i64 @tcir_builtin(")
+        && !existing.contains("define i64 @tcir_builtin(")
+    {
+        s += "declare i64 @tcir_builtin(ptr, ptr)\n";
+    }
     let ty = row.result();
     let regs: Regs = REGS.map(|r| format!("%{r}"));
     let shift = 32 - runtime::FUNC_CACHE.trailing_zeros();
     s += "$tr_via = comdat any\n";
-    s += &row.define_as("tr_via", "weak_odr hidden ", " comdat");
+    s += &row.define_as("tr_via", "weak_odr hidden ", " noinline comdat");
+    let fast_ir_tag: u64 = 1u64 << 32; // exit-kind-lint: ok
+    let fast_builtin_tag: u64 = 2u64 << 32; // exit-kind-lint: ok
     let _ = writeln!(
         s,
         "entry:\n\
@@ -1681,7 +1770,7 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
            %slot = getelementptr i8, ptr %fc_base, i64 %off_slot\n\
            %hdr = load i64, ptr %slot, align 8\n\
            %pc64 = zext i32 %pc_in to i64\n\
-           %want = or i64 %pc64, 4294967296\n\
+           %want = or i64 %pc64, {fast_ir_tag}\n\
            %hit = icmp eq i64 %hdr, %want\n\
            br i1 %hit, label %check_depth, label %miss\n\
          check_depth:\n\
@@ -1730,7 +1819,22 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
             "  %ms_{r}_p = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %{r}, ptr %ms_{r}_p, align 4"
         );
     }
-    s += "  %w = call i64 @tcir_call(ptr %st, i32 %pc_in)\n";
+    let _ = writeln!(
+        s,
+        "  %bwant = or i64 %pc64, {fast_builtin_tag}\n\
+           %bhit = icmp eq i64 %hdr, %bwant\n\
+           br i1 %bhit, label %do_builtin, label %do_call\n\
+         do_builtin:\n\
+           %bfp = getelementptr i8, ptr %slot, i64 8\n\
+           %bfn = load ptr, ptr %bfp, align 8\n\
+           %wb = call i64 @tcir_builtin(ptr %st, ptr %bfn)\n\
+           br label %after_slow\n\
+         do_call:\n\
+           %wc = call i64 @tcir_call(ptr %st, i32 %pc_in)\n\
+           br label %after_slow\n\
+         after_slow:\n\
+           %w = phi i64 [%wb, %do_builtin], [%wc, %do_call]"
+    );
     let mut loaded: [String; 8] = Default::default();
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
@@ -1749,6 +1853,66 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
         u64::from(EXIT_JUMP) << 32
     );
     s += &row.ret_word("m", &call_args(&loaded, "0"), "%nw", "poison");
+    s += "}\n";
+    s
+}
+
+/// Shared x86-64 register-form direct IAT import stub `@tr_via_iat`: called after the caller
+/// verifies the loaded IAT slot still matches its expected thunk PC. `%pc_in` carries the index
+/// into `@{table_sym}` (`[ContFn; K]`), calling `@tcir_builtin(st, func)` directly without
+/// `Context::dispatch` hash lookup or `func_cache` probing. Returns word 0 on normal return.
+pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> String {
+    let mut s = String::new();
+    let global_pat = format!("@{table_sym}");
+    if !existing.contains(&global_pat) {
+        let _ = writeln!(s, "@{table_sym} = external constant [0 x ptr]");
+    }
+    if !existing.contains("declare i64 @tcir_builtin(")
+        && !existing.contains("define i64 @tcir_builtin(")
+    {
+        s += "declare i64 @tcir_builtin(ptr, ptr)\n";
+    }
+    s += "$tr_via_iat = comdat any\n";
+    s += &row.define_as("tr_via_iat", "weak_odr hidden ", " noinline comdat");
+    let _ = writeln!(
+        s,
+        "entry:\n\
+           %ez = zext i32 %esp to i64\n\
+           %ep = getelementptr i8, ptr %mem, i64 %ez\n\
+           %expected = load i32, ptr %ep, align 1"
+    );
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %is_{r}_p = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %{r}, ptr %is_{r}_p, align 4"
+        );
+    }
+    let _ = writeln!(
+        s,
+        "  %idx = zext i32 %pc_in to i64\n\
+           %fslot = getelementptr inbounds ptr, ptr @{table_sym}, i64 %idx\n\
+           %func = load ptr, ptr %fslot, align 8, !invariant.load !{{}}\n\
+           %w = call i64 @tcir_builtin(ptr %st, ptr %func)"
+    );
+    let mut loaded: [String; 8] = Default::default();
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %il_{r}_p = getelementptr inbounds i8, ptr %st, i64 {off}\n  %il_{r} = load i32, ptr %il_{r}_p, align 4"
+        );
+        loaded[k] = format!("%il_{r}");
+    }
+    let _ = writeln!(
+        s,
+        "  %exp64 = zext i32 %expected to i64\n\
+           %ok = icmp eq i64 %w, %exp64\n\
+           %up = or i64 %w, {}\n\
+           %nw = select i1 %ok, i64 0, i64 %up",
+        u64::from(EXIT_JUMP) << 32
+    );
+    s += &row.ret_word("i", &call_args(&loaded, "0"), "%nw", "poison");
     s += "}\n";
     s
 }
