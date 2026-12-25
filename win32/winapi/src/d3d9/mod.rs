@@ -234,6 +234,8 @@ pub struct Object {
     pub pool: u32,
     /// Textures and buffers in D3DPOOL_MANAGED: SetPriority's value (wined3d resource priority).
     pub priority: u32,
+    /// Textures in D3DPOOL_MANAGED: SetLOD's base mip level (Wine: wined3d_texture_set_lod).
+    pub lod: u32,
     pub size: u32,
     /// Guest memory behind Lock, allocated on the first lock (0 until then).
     pub data: u32,
@@ -1784,6 +1786,7 @@ pub fn surface(width: u32, height: u32, format: u32, usage: u32, pool: u32, pare
         pool,
         size,
         parent,
+        dirty: pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_MANAGED,
         ..Default::default()
     }
 }
@@ -2278,6 +2281,7 @@ pub fn memstat() -> Vec<String> {
 }
 
 const D3DLOCK_READONLY: u32 = 0x10;
+const D3DLOCK_NO_DIRTY_UPDATE: u32 = 0x8000;
 
 /// Wine: dlls/wined3d/resource.c wined3d_resource_check_box_dimensions for a rectangle
 /// (left, top, right, bottom) of a `width` x `height` surface with `(bw, bh)`-pixel blocks.
@@ -2405,11 +2409,27 @@ fn lock_bits_inner(
             if let Some(o) = st.objects.get_mut(&surface) {
                 o.locks = o.locks.saturating_add(1);
                 o.lock_gen = o.lock_gen.wrapping_add(1);
+                // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map:
+                // CPU writes to a lockable render target must be uploaded before StretchRect/use.
+                if !read_only && !bypass_lockable {
+                    let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
+                    let was = o.dirty;
+                    o.dirty = true;
+                    o.dirty_rect = union_rect(
+                        if was { o.dirty_rect } else { Some([0; 4]) },
+                        r.map(|r| lock_extent(o.format, o.width, o.height, r)),
+                    );
+                }
             }
         } else if let Some(o) = st.objects.get_mut(&surface) {
             o.locks = o.locks.saturating_add(1);
             o.lock_gen = o.lock_gen.wrapping_add(1);
-            if !read_only {
+            // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map:
+            // D3DLOCK_NO_DIRTY_UPDATE suppresses dirty marking for MANAGED and SYSTEMMEM
+            // textures, but is ignored for D3DPOOL_DEFAULT (DYNAMIC) textures.
+            let no_dirty =
+                read_only || (o.pool != D3DPOOL_DEFAULT && flags & D3DLOCK_NO_DIRTY_UPDATE != 0);
+            if !no_dirty {
                 let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
                 let was = o.dirty;
                 o.dirty = true;
@@ -2841,12 +2861,7 @@ fn surface_get_dc(ctx: &mut Context, this: u32, phdc: u32) -> u32 {
         unlock_rect(this);
         return D3DERR_INVALIDCALL;
     };
-    if render_target {
-        crate::faked::faked!(
-            "d3d9",
-            "GetDC of a render target: GDI draws into its CPU copy, which GL doesn't take back"
-        );
-    }
+    let _ = render_target;
     let hdc = crate::gdi32::lock().new_memory_dc(bmp).to_raw();
     let r = dc_resource(&lock(), this);
     surface_dcs().push((this, r, hdc));
@@ -2872,7 +2887,7 @@ fn surface_release_dc(this: u32, hdc: u32) -> u32 {
 }
 
 /// LockBox of a volume: D3DLOCKED_BOX { RowPitch, SlicePitch, pBits }.
-fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
+fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32, flags: u32) -> u32 {
     // A failed lock still writes the D3DLOCKED_BOX, with pBits NULL (Wine: dlls/d3d9/volume.c
     // d3d9_volume_LockBox; d3d9 tests test_volume_locking).
     let fail = |ctx: &mut Context, o: Option<&Object>| {
@@ -2917,7 +2932,11 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
         }
     }
     if let Some(o) = lock().objects.get_mut(&volume) {
-        mark_dirty(o);
+        let no_dirty = flags & D3DLOCK_READONLY != 0
+            || (o.pool != D3DPOOL_DEFAULT && flags & D3DLOCK_NO_DIRTY_UPDATE != 0);
+        if !no_dirty {
+            mark_dirty(o);
+        }
         o.locks = o.locks.saturating_add(1);
         o.lock_gen = o.lock_gen.wrapping_add(1);
     }
@@ -3011,6 +3030,113 @@ fn level_count(this: u32) -> u32 {
         1
     };
     o.children.len() as u32 / faces
+}
+
+// Wine: dlls/wined3d/texture.c wined3d_texture_set_lod
+fn set_lod(this: u32, lod_new: u32) -> u32 {
+    let mut state = lock();
+    let Some(o) = state.objects.get_mut(&this) else {
+        return 0;
+    };
+    if o.pool != D3DPOOL_MANAGED {
+        return 0;
+    }
+    let faces = if o.kind == Some(Kind::CubeTexture) {
+        6usize
+    } else {
+        1usize
+    };
+    let levels = o.children.len().checked_div(faces).unwrap_or(0).max(1) as u32;
+    let old = o.lod;
+    o.lod = lod_new.min(levels.saturating_sub(1));
+    old
+}
+
+// Wine: dlls/wined3d/texture.c wined3d_texture_get_lod
+fn get_lod(this: u32) -> u32 {
+    let state = lock();
+    state
+        .objects
+        .get(&this)
+        .filter(|o| o.pool == D3DPOOL_MANAGED)
+        .map_or(0, |o| o.lod)
+}
+
+// Wine: dlls/wined3d/texture.c wined3d_texture_add_dirty_region
+fn add_dirty_rect(ctx: &Context, this: u32, face: u32, dirty_rect: u32) -> u32 {
+    let rect = (dirty_rect != 0).then(|| ctx.memory.read::<[i32; 4]>(dirty_rect));
+    let mut state = lock();
+    let Some(o) = state.objects.get(&this).cloned() else {
+        return D3DERR_INVALIDCALL;
+    };
+    let faces = if o.kind == Some(Kind::CubeTexture) {
+        6u32
+    } else {
+        1u32
+    };
+    if face >= faces {
+        return D3DERR_INVALIDCALL;
+    }
+    if let Some(r) = rect {
+        let (bw, bh, _) = format_block_dim(o.format);
+        if !box_fits(r, (o.width, o.height), (bw, bh)) {
+            return D3DERR_INVALIDCALL;
+        }
+    }
+    if o.pool == D3DPOOL_DEFAULT {
+        return S_OK;
+    }
+    let levels = o.children.len().checked_div(faces as usize).unwrap_or(0);
+    let start = (face as usize).saturating_mul(levels);
+    match rect {
+        None => {
+            for &c in o
+                .children
+                .get(start..start.saturating_add(levels))
+                .unwrap_or(&[])
+            {
+                if let Some(co) = state.objects.get_mut(&c) {
+                    mark_dirty(co);
+                }
+            }
+        }
+        Some(r) => {
+            if let Some(&c) = o.children.get(start)
+                && let Some(co) = state.objects.get_mut(&c)
+            {
+                let was = co.dirty;
+                co.dirty = true;
+                let u = [r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32];
+                co.dirty_rect = union_rect(if was { co.dirty_rect } else { Some([0; 4]) }, Some(u));
+            }
+        }
+    }
+    S_OK
+}
+
+// Wine: dlls/wined3d/texture.c wined3d_texture_add_dirty_region (3D volume)
+fn add_dirty_box(ctx: &Context, this: u32, dirty_box: u32) -> u32 {
+    let bx = (dirty_box != 0).then(|| ctx.memory.read::<[i32; 6]>(dirty_box));
+    let mut state = lock();
+    let Some(o) = state.objects.get(&this).cloned() else {
+        return D3DERR_INVALIDCALL;
+    };
+    if let Some([l, t, r, b, f, k]) = bx {
+        let (bw, bh, _) = format_block_dim(o.format);
+        let depth_ok = f >= 0 && k > f && (k as u32) <= o.depth.max(1);
+        if !depth_ok || !box_fits([l, t, r, b], (o.width, o.height), (bw, bh)) {
+            return D3DERR_INVALIDCALL;
+        }
+    }
+    if o.pool == D3DPOOL_DEFAULT {
+        return S_OK;
+    }
+    for &c in &o.children {
+        if let Some(co) = state.objects.get_mut(&c) {
+            mark_dirty(co);
+        }
+    }
+    S_OK
 }
 
 // Wine: include/d3d9.h D3DERR_MOREDATA, MAKE_D3DHRESULT(2151) (d3d8.h's is the same).
@@ -4580,11 +4706,18 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT ()
+    // Wine: dlls/d3d9/device.c d3d9_device_EvictManagedResources
     #[win32_derive::dllexport]
     pub fn EvictManagedResources(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::EvictManagedResources");
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::EvictManagedResources ");
+        }
+        let mut st = lock();
+        for o in st.objects.values_mut() {
+            if o.pool == D3DPOOL_MANAGED && matches!(o.kind, Some(Kind::Surface | Kind::Volume)) {
+                mark_dirty(o);
+            }
         }
         S_OK
     }
@@ -4673,7 +4806,10 @@ pub mod IDirect3DDevice9 {
         }
         let valid = {
             let st = lock();
-            let (mode_w, mode_h) = if st.present_params[8] == 0 {
+            let (mode_w, mode_h) = if st.present_params[8] == 0
+                && st.present_params[0] != 0
+                && st.present_params[1] != 0
+            {
                 (st.present_params[0], st.present_params[1])
             } else {
                 DESKTOP
@@ -5748,7 +5884,17 @@ pub mod IDirect3DDevice9 {
             }
             pairs
         };
+        let mut copied_any = false;
         for (s, d) in plan {
+            let (s_dirty, s_rect) = {
+                let st = lock();
+                st.objects
+                    .get(&s)
+                    .map_or((false, None), |o| (o.dirty, o.dirty_rect))
+            };
+            if !s_dirty {
+                continue;
+            }
             let (Some((sa, so)), Some((da, dobj))) = (object_data(ctx, s), object_data(ctx, d))
             else {
                 continue;
@@ -5772,18 +5918,75 @@ pub mod IDirect3DDevice9 {
                     "UpdateTexture between different level sizes: copied as memory, rows unaligned"
                 );
             }
-            let n = so.size.min(dobj.size) as usize;
-            // (The levels' own heap blocks: a range outside the guest memory is a bug of ours.)
-            if !crate::guest::copy(&mut ctx.memory, da, sa, n) {
-                log::error!("d3d9: UpdateTexture: {sa:#x} or {da:#x} (+{n:#x}) isn't guest memory");
-                return D3DERR_INVALIDCALL;
+            let partial = s_rect.filter(|&r| {
+                so.depth <= 1
+                    && dobj.depth <= 1
+                    && (so.width, so.height) == (dobj.width, dobj.height)
+                    && alpha_x(so.format) == alpha_x(dobj.format)
+                    && r != [0, 0, so.width, so.height]
+            });
+            if let Some(r) = partial
+                && let Some(rows) = surface_copy(
+                    so.format,
+                    (so.width, so.height),
+                    (dobj.width, dobj.height),
+                    Some([r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32]),
+                    Some([r[0] as i32, r[1] as i32]),
+                )
+            {
+                for (soff, doff, len) in rows {
+                    if !crate::guest::copy(
+                        &mut ctx.memory,
+                        da.wrapping_add(doff),
+                        sa.wrapping_add(soff),
+                        len as usize,
+                    ) {
+                        log::error!(
+                            "d3d9: UpdateTexture partial: {sa:#x}+{soff:#x} or {da:#x}+{doff:#x} isn't guest memory"
+                        );
+                        return D3DERR_INVALIDCALL;
+                    }
+                }
+                if let Some(o) = lock().objects.get_mut(&d) {
+                    let was = o.dirty;
+                    o.dirty = true;
+                    o.dirty_rect =
+                        union_rect(if was { o.dirty_rect } else { Some([0; 4]) }, Some(r));
+                }
+            } else {
+                let n = so.size.min(dobj.size) as usize;
+                // (The levels' own heap blocks: a range outside the guest memory is a bug of ours.)
+                if !crate::guest::copy(&mut ctx.memory, da, sa, n) {
+                    log::error!(
+                        "d3d9: UpdateTexture: {sa:#x} or {da:#x} (+{n:#x}) isn't guest memory"
+                    );
+                    return D3DERR_INVALIDCALL;
+                }
+                if let Some(o) = lock().objects.get_mut(&d) {
+                    mark_dirty(o);
+                }
             }
-            if let Some(o) = lock().objects.get_mut(&d) {
-                mark_dirty(o);
+            copied_any = true;
+        }
+        // Clear dirty state on all source levels after UpdateTexture.
+        // Wine: dlls/wined3d/device.c wined3d_device_update_texture
+        {
+            let mut st = lock();
+            let src_children = st
+                .objects
+                .get(&pSourceTexture)
+                .map(|o| o.children.clone())
+                .unwrap_or_default();
+            for c in src_children {
+                if let Some(co) = st.objects.get_mut(&c) {
+                    co.dirty = false;
+                    co.dirty_rect = None;
+                }
+            }
+            if copied_any {
+                flag_autogen(&mut st, pDestinationTexture);
             }
         }
-        // Wine: dlls/d3d9/device.c d3d9_device_UpdateTexture (d3d9_texture_flag_auto_gen_mipmap)
-        flag_autogen(&mut lock(), pDestinationTexture);
         S_OK
     }
 
@@ -8827,9 +9030,9 @@ pub mod IDirect3DVolume9 {
 
     /// HRESULT (D3DLOCKED_BOX *locked_box; const D3DBOX *box; DWORD flags)
     #[win32_derive::dllexport]
-    pub fn LockBox(ctx: &mut Context, this: u32, locked_box: u32, box_: u32, _flags: u32) -> u32 {
+    pub fn LockBox(ctx: &mut Context, this: u32, locked_box: u32, box_: u32, flags: u32) -> u32 {
         note("IDirect3DVolume9::LockBox");
-        lock_box(ctx, this, locked_box, box_)
+        lock_box(ctx, this, locked_box, box_, flags)
     }
 
     /// HRESULT ()
@@ -9360,17 +9563,19 @@ pub mod IDirect3DTexture9 {
     }
 
     /// DWORD (DWORD LODNew)
+    // Wine: dlls/d3d9/texture.c d3d9_texture_2d_SetLOD
     #[win32_derive::dllexport]
-    pub fn SetLOD(_ctx: &mut Context, _this: u32, _LODNew: u32) -> u32 {
+    pub fn SetLOD(_ctx: &mut Context, this: u32, LODNew: u32) -> u32 {
         note("IDirect3DTexture9::SetLOD");
-        0
+        super::set_lod(this, LODNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GetLOD
     #[win32_derive::dllexport]
-    pub fn GetLOD(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetLOD(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::GetLOD");
-        0
+        super::get_lod(this)
     }
 
     /// DWORD ()
@@ -9473,10 +9678,11 @@ pub mod IDirect3DTexture9 {
     }
 
     /// HRESULT (const RECT *dirty_rect)
+    // Wine: dlls/d3d9/texture.c d3d9_texture_2d_AddDirtyRect
     #[win32_derive::dllexport]
-    pub fn AddDirtyRect(_ctx: &mut Context, _this: u32, _dirty_rect: u32) -> u32 {
+    pub fn AddDirtyRect(ctx: &mut Context, this: u32, dirty_rect: u32) -> u32 {
         note("IDirect3DTexture9::AddDirtyRect");
-        S_OK
+        super::add_dirty_rect(ctx, this, 0, dirty_rect)
     }
 }
 
@@ -9624,17 +9830,19 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// DWORD (DWORD LODNew)
+    // Wine: dlls/d3d9/texture.c d3d9_texture_cube_SetLOD
     #[win32_derive::dllexport]
-    pub fn SetLOD(_ctx: &mut Context, _this: u32, _LODNew: u32) -> u32 {
+    pub fn SetLOD(_ctx: &mut Context, this: u32, LODNew: u32) -> u32 {
         note("IDirect3DCubeTexture9::SetLOD");
-        0
+        super::set_lod(this, LODNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/d3d9/texture.c d3d9_texture_cube_GetLOD
     #[win32_derive::dllexport]
-    pub fn GetLOD(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetLOD(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GetLOD");
-        0
+        super::get_lod(this)
     }
 
     /// DWORD ()
@@ -9730,10 +9938,11 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// HRESULT (D3DCUBEMAP_FACES face; const RECT *dirty_rect)
+    // Wine: dlls/d3d9/texture.c d3d9_texture_cube_AddDirtyRect
     #[win32_derive::dllexport]
-    pub fn AddDirtyRect(_ctx: &mut Context, _this: u32, _face: u32, _dirty_rect: u32) -> u32 {
+    pub fn AddDirtyRect(ctx: &mut Context, this: u32, face: u32, dirty_rect: u32) -> u32 {
         note("IDirect3DCubeTexture9::AddDirtyRect");
-        S_OK
+        super::add_dirty_rect(ctx, this, face, dirty_rect)
     }
 }
 
@@ -9881,17 +10090,19 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// DWORD (DWORD LODNew)
+    // Wine: dlls/d3d9/texture.c d3d9_texture_3d_SetLOD
     #[win32_derive::dllexport]
-    pub fn SetLOD(_ctx: &mut Context, _this: u32, _LODNew: u32) -> u32 {
+    pub fn SetLOD(_ctx: &mut Context, this: u32, LODNew: u32) -> u32 {
         note("IDirect3DVolumeTexture9::SetLOD");
-        0
+        super::set_lod(this, LODNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/d3d9/texture.c d3d9_texture_3d_GetLOD
     #[win32_derive::dllexport]
-    pub fn GetLOD(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetLOD(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetLOD");
-        0
+        super::get_lod(this)
     }
 
     /// DWORD ()
@@ -9954,11 +10165,11 @@ pub mod IDirect3DVolumeTexture9 {
         level: u32,
         locked_box: u32,
         box_: u32,
-        _flags: u32,
+        flags: u32,
     ) -> u32 {
         note("IDirect3DVolumeTexture9::LockBox");
         match super::level(this, 0, level) {
-            Some(volume) => lock_box(ctx, volume, locked_box, box_),
+            Some(volume) => lock_box(ctx, volume, locked_box, box_, flags),
             None => D3DERR_INVALIDCALL,
         }
     }
@@ -9976,10 +10187,11 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// HRESULT (const D3DBOX *dirty_box)
+    // Wine: dlls/d3d9/texture.c d3d9_texture_3d_AddDirtyBox
     #[win32_derive::dllexport]
-    pub fn AddDirtyBox(_ctx: &mut Context, _this: u32, _dirty_box: u32) -> u32 {
+    pub fn AddDirtyBox(ctx: &mut Context, this: u32, dirty_box: u32) -> u32 {
         note("IDirect3DVolumeTexture9::AddDirtyBox");
-        S_OK
+        super::add_dirty_box(ctx, this, dirty_box)
     }
 }
 
@@ -10516,6 +10728,8 @@ mod tests_canvas_frames;
 mod tests_d3d9_cs;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_d3d9_replica;
+#[cfg(test)]
+mod tests_dirty_lod_stretch;
 #[cfg(test)]
 mod tests_fog_caps;
 #[cfg(test)]

@@ -224,6 +224,8 @@ struct Tex {
     target: u32,
     gl: GlFormat,
     levels: u32,
+    /// Last GL_TEXTURE_BASE_LEVEL set on this texture (SetLOD).
+    base_level: u32,
     /// Bytes of GL storage (all levels and faces), for THESEUS_D3D9_STATS.
     bytes: u64,
 }
@@ -1218,6 +1220,7 @@ impl Backend {
                     target,
                     gl: gl_fmt,
                     levels,
+                    base_level: 0,
                     bytes,
                 },
             );
@@ -1245,7 +1248,9 @@ impl Backend {
                 }
             }
         }
-        // Upload the levels written since.
+        // Upload the levels written since. SYSTEMMEM textures keep their dirty state for
+        // UpdateTexture; direct sampling uploads from guest memory without clearing it.
+        let sysmem = o.pool == super::D3DPOOL_SYSTEMMEM;
         let parts: Vec<u32> = if o.children.is_empty() {
             vec![owner]
         } else {
@@ -1255,11 +1260,15 @@ impl Backend {
             let Some(po) = st.objects.get_mut(part) else {
                 continue;
             };
-            if !po.dirty || po.data == 0 {
+            if po.data == 0 || (!sysmem && !po.dirty) {
                 continue;
             }
-            po.dirty = false;
-            let rows = po.dirty_rows.take();
+            let (rows, rect) = if sysmem {
+                (None, None)
+            } else {
+                po.dirty = false;
+                (po.dirty_rows.take(), po.dirty_rect.take())
+            };
             let po = po.clone();
             let t = &self.textures[&owner];
             if t.gl.depth {
@@ -1293,6 +1302,38 @@ impl Backend {
             };
             let start = self.stats.as_ref().map(|_| host::host().time_ns());
             if t.gl.convert == format::Convert::Blocks {
+                if let Some(r) = rect
+                    && depth == 1
+                    && let Some(sub) =
+                        super::wgpu::sub_rect(po.format, (po.width, po.height), pitch, r, true)
+                {
+                    let Some(src) = po
+                        .data
+                        .checked_add(sub.offset)
+                        .and_then(|a| gx.bytes(a, sub.len as usize))
+                    else {
+                        log::error!(
+                            "d3d9: texture level {part:#x}: partial blocks aren't guest memory"
+                        );
+                        continue 'parts;
+                    };
+                    let [x, y, sw, sh] = sub.region;
+                    let packed = format::convert(&t.gl, src, pitch as usize, sw, sh, palette);
+                    unsafe {
+                        gl.compressed_tex_sub_image_2d(
+                            target,
+                            level as i32,
+                            x as i32,
+                            y as i32,
+                            sw as i32,
+                            sh as i32,
+                            t.gl.internal,
+                            glow::CompressedPixelUnpackData::Slice(&packed),
+                        );
+                    }
+                    self.cache.active = Some(UPLOAD_UNIT);
+                    continue;
+                }
                 // Direct3D's level is GL's: rows of blocks, tightly packed (image_size).
                 let Some(src) = gx.bytes(po.data, slice as usize) else {
                     // (The level's own heap block, sized by its format: a range outside the guest
@@ -1322,6 +1363,51 @@ impl Backend {
                     s.tex_uploads += 1;
                     s.tex_bytes += slice as u64;
                     s.dxt = (s.dxt.0 + 1, s.dxt.1 + slice as u64, s.dxt.2);
+                }
+                self.cache.active = Some(UPLOAD_UNIT);
+                continue;
+            }
+            // Only the dirty rectangle (AddDirtyRect / partial LockRect on a 2D level).
+            if rows.is_none()
+                && let Some(r) = rect
+                && depth == 1
+                && let Some(sub) = super::wgpu::sub_rect(
+                    po.format,
+                    (po.width, po.height),
+                    pitch,
+                    r,
+                    matches!(
+                        t.gl.convert,
+                        format::Convert::Dxt1 | format::Convert::Dxt3 | format::Convert::Dxt5
+                    ),
+                )
+            {
+                let Some(src) = po
+                    .data
+                    .checked_add(sub.offset)
+                    .and_then(|a| gx.bytes(a, sub.len as usize))
+                else {
+                    log::error!("d3d9: texture level {part:#x}: dirty rect isn't guest memory");
+                    continue 'parts;
+                };
+                let [x, y, sw, sh] = sub.region;
+                let part_rect = format::convert(&t.gl, src, pitch as usize, sw, sh, palette);
+                unsafe {
+                    gl.tex_sub_image_2d(
+                        target,
+                        level as i32,
+                        x as i32,
+                        y as i32,
+                        sw as i32,
+                        sh as i32,
+                        t.gl.format,
+                        t.gl.ty,
+                        glow::PixelUnpackData::Slice(Some(&part_rect)),
+                    );
+                }
+                if let Some(s) = self.stats.as_mut() {
+                    s.tex_uploads += 1;
+                    s.tex_bytes += part_rect.len() as u64;
                 }
                 self.cache.active = Some(UPLOAD_UNIT);
                 continue;
@@ -1871,9 +1957,23 @@ impl Backend {
                     }
                     cache.bound[i] = Some(want);
                 }
-                let Some((_, _, f, levels)) = tex else {
+                let Some((_, target, f, levels)) = tex else {
                     continue;
                 };
+                // Wine: dlls/wined3d/texture.c wined3d_texture_set_lod: managed texture LOD sets
+                // GL_TEXTURE_BASE_LEVEL, and MAXMIPLEVEL shifts MIN_LOD relative to it.
+                let lod = st.objects.get(&t).map_or(0, |o| o.lod);
+                let base = lod.min(levels.saturating_sub(1));
+                if let Some(tx) = self.textures.get_mut(&t)
+                    && tx.base_level != base
+                {
+                    if cache.active != Some(i as u32) {
+                        gl.active_texture(TEXTURE0 + i as u32);
+                        cache.active = Some(i as u32);
+                    }
+                    gl.tex_parameter_i32(target, TEXTURE_BASE_LEVEL, base as i32);
+                    tx.base_level = base;
+                }
                 let sm = self.samplers[i];
                 if cache.sampler_bound & (1 << i) == 0 {
                     gl.bind_sampler(i as u32, Some(sm));
@@ -1911,13 +2011,18 @@ impl Backend {
                     3 | 4 => CLAMP_TO_EDGE,
                     _ => REPEAT,
                 };
+                let min_lod = if mip == 0 {
+                    0
+                } else {
+                    s[ss::MAXMIPLEVEL].saturating_sub(base) as i32
+                };
                 let params = [
                     mag,
                     min,
                     wrap(s[ss::ADDRESSU]),
                     wrap(s[ss::ADDRESSV]),
                     wrap(s[ss::ADDRESSW]),
-                    s[ss::MAXMIPLEVEL] as i32,
+                    min_lod,
                 ];
                 let old = cache.sampler_params[i];
                 let changed = |k: usize| old.is_none_or(|o| o[k] != params[k]);

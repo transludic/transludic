@@ -272,18 +272,18 @@ fn depth_range(minz: u32, maxz: u32) -> (f32, f32) {
 /// A part of a level to upload: the region (x, y, width, height) of the texture, and the
 /// guest bytes from `offset` (`len` of them, `rows` rows or block rows at the level's pitch).
 #[derive(Debug, PartialEq)]
-struct SubRect {
-    region: [u32; 4],
-    offset: u32,
-    len: u32,
-    rows: u32,
+pub(super) struct SubRect {
+    pub(super) region: [u32; 4],
+    pub(super) offset: u32,
+    pub(super) len: u32,
+    pub(super) rows: u32,
 }
 
 /// The upload of rectangle `r` (left, top, right, bottom) of a `size` level of `format` at
 /// `pitch`; for BC blocks uploaded as they are (`blocks`), the region is in whole blocks (WebGPU
 /// copies them so, up to the level's block-rounded size). None when the rectangle is empty or
 /// is the whole level (the whole upload does).
-fn sub_rect(
+pub(super) fn sub_rect(
     format: u32,
     size: (u32, u32),
     pitch: u32,
@@ -756,15 +756,20 @@ impl Gpu {
         } else {
             parts.len() as u32
         };
+        let sysmem = o.pool == super::D3DPOOL_SYSTEMMEM;
         for (i, part) in parts.iter().enumerate() {
             let Some(po) = st.objects.get_mut(part) else {
                 continue;
             };
-            if !po.dirty || po.data == 0 {
+            if po.data == 0 || (!sysmem && !po.dirty) {
                 continue;
             }
-            po.dirty = false;
-            let rect = po.dirty_rect.take();
+            let rect = if sysmem {
+                None
+            } else {
+                po.dirty = false;
+                po.dirty_rect.take()
+            };
             let po = po.clone();
             self.upload_level(ctx, owner, i as u32, per_face, &po, rect);
         }
@@ -1506,9 +1511,10 @@ impl Gpu {
         p
     }
 
-    fn sampler(&mut self, s: &[u32; 14], levels: u32, filterable: bool) -> H {
+    fn sampler(&mut self, s: &[u32; 14], levels: u32, filterable: bool, lod: u32) -> H {
         let lin = |v: u32| filterable && v >= 2;
         let mip = if levels > 1 { s[ss::MIPFILTER] } else { 0 };
+        let base = lod.min(levels.saturating_sub(1));
         let aniso = anisotropy(s, levels, filterable);
         if aniso == 1
             && filterable
@@ -1524,6 +1530,11 @@ impl Gpu {
                 "D3DTEXF_ANISOTROPIC without a linear mip filter (or mipmaps) filtered without anisotropy"
             );
         }
+        let lod_key = if mip == 0 {
+            base << 16
+        } else {
+            (s[ss::MAXMIPLEVEL].max(base) + 1) | (1 << 31)
+        };
         let key = [
             (lin(s[ss::MAGFILTER]) || aniso > 1) as u32,
             (lin(s[ss::MINFILTER]) || aniso > 1) as u32,
@@ -1531,7 +1542,7 @@ impl Gpu {
             s[ss::ADDRESSU],
             s[ss::ADDRESSV],
             s[ss::ADDRESSW],
-            if mip == 0 { 0 } else { s[ss::MAXMIPLEVEL] + 1 },
+            lod_key,
             filterable as u32,
             aniso,
         ];
@@ -1544,11 +1555,11 @@ impl Gpu {
             3 | 4 => "clamp-to-edge",
             _ => "repeat",
         };
-        // No mip filter: level 0 only. MAXMIPLEVEL: the most detailed level used.
+        // No mip filter: base level only. With mip filter: max(MAXMIPLEVEL, base)..end.
         let (lmin, lmax) = if mip == 0 {
-            (0.0, 0.0)
+            (base as f32, base as f32)
         } else {
-            (s[ss::MAXMIPLEVEL] as f32, 32.0)
+            (s[ss::MAXMIPLEVEL].max(base) as f32, 32.0)
         };
         let h = self.core.rec.create(
             K::Sampler,
@@ -1980,8 +1991,9 @@ impl Gpu {
                             tx.width, tx.height, tx.format, levels, tx.ty
                         );
                     }
+                    let lod = st.objects.get(&t).map_or(0, |o| o.lod);
                     self.core.used_tex.insert(th);
-                    let smp = self.sampler(&sstate, levels, filt);
+                    let smp = self.sampler(&sstate, levels, filt, lod);
                     chosen = Some((view, smp, filt));
                 } else if n >= 16 && self.textures.get(&t).is_some_and(|x| x.arrayed) {
                     crate::faked::faked!(
@@ -1992,7 +2004,7 @@ impl Gpu {
                 }
             }
             let (view, smp, filt) = chosen.unwrap_or_else(|| {
-                let smp = self.sampler(&st.sampler_states[n], 1, true);
+                let smp = self.sampler(&st.sampler_states[n], 1, true, 0);
                 (self.dummies[dim as usize % 4], smp, true)
             });
             sig.push((n as u8, dim, filt));
