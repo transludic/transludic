@@ -53,12 +53,11 @@ fn unimplemented_methods_answer_as_wine_and_are_flagged() {
             assert!(faked(
                 "IDirect3DSwapChain9::GetFrontBufferData: destination not written"
             ));
-            // ProcessVertices: refused, and said so.
+            // ProcessVertices: NULL destination buffer is refused with D3DERR_INVALIDCALL.
             assert_eq!(
                 IDirect3DDevice9::ProcessVertices(&mut ctx, 0, 0, 0, 1, 0, 0, 0),
-                E_NOTIMPL
+                D3DERR_INVALIDCALL
             );
-            assert!(faked("ProcessVertices: E_NOTIMPL"));
         },
     );
 }

@@ -7861,36 +7861,40 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT SrcStartIndex; UINT DestIndex; UINT VertexCount; IDirect3DVertexBuffer9* pDestBuffer; IDirect3DVertexDeclaration9* pVertexDecl; DWORD Flags)
+    // Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices, dlls/wined3d/device.c
+    // wined3d_device_process_vertices / process_vertices_strided
     #[win32_derive::dllexport]
     pub fn ProcessVertices(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _SrcStartIndex: u32,
-        _DestIndex: u32,
-        _VertexCount: u32,
-        _pDestBuffer: u32,
-        _pVertexDecl: u32,
-        _Flags: u32,
+        SrcStartIndex: u32,
+        DestIndex: u32,
+        VertexCount: u32,
+        pDestBuffer: u32,
+        pVertexDecl: u32,
+        Flags: u32,
     ) -> u32 {
         note("IDirect3DDevice9::ProcessVertices");
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::ProcessVertices SrcStartIndex={:#x} DestIndex={:#x} VertexCount={:#x} pDestBuffer={:#x} pVertexDecl={:#x} Flags={:#x}",
-                _SrcStartIndex,
-                _DestIndex,
-                _VertexCount,
-                _pDestBuffer,
-                _pVertexDecl,
-                _Flags
+                SrcStartIndex,
+                DestIndex,
+                VertexCount,
+                pDestBuffer,
+                pVertexDecl,
+                Flags
             );
         }
-        // Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices transforms the vertices in
-        // software (wined3d_device_process_vertices); nothing here does.
-        crate::faked::faked!(
-            "d3d9",
-            "ProcessVertices: E_NOTIMPL, no software vertex processing (Wine transforms them)"
-        );
-        E_NOTIMPL
+        process_vertices(
+            ctx,
+            SrcStartIndex,
+            DestIndex,
+            VertexCount,
+            pDestBuffer,
+            pVertexDecl,
+            Flags,
+        )
     }
 
     /// HRESULT (const D3DVERTEXELEMENT9 *elements; IDirect3DVertexDeclaration9 **declaration)
@@ -11053,6 +11057,393 @@ mod fog_source_tests;
 mod stateblock_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_canvas_frames;
+/// Byte size of a `D3DDECLTYPE` element (for software vertex processing strides/copies).
+fn decl_elem_bytes(ty: u8) -> u32 {
+    match ty {
+        0 => 4,                    // FLOAT1
+        1 => 8,                    // FLOAT2
+        2 => 12,                   // FLOAT3
+        3 => 16,                   // FLOAT4
+        4..=6 => 4,                // D3DCOLOR, UBYTE4, SHORT2
+        7 | 10 | 12 | 16 => 8,     // SHORT4, SHORT4N, USHORT4N, FLOAT16_4
+        8 | 9 | 11 | 13..=15 => 4, // UBYTE4N, SHORT2N, USHORT2N, UDEC3, DEC3N, FLOAT16_2
+        _ => 0,
+    }
+}
+
+/// Software fixed-function vertex processing into a destination vertex buffer.
+// Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices, dlls/wined3d/device.c
+// wined3d_device_process_vertices / process_vertices_strided
+fn process_vertices(
+    ctx: &mut Context,
+    src_start: u32,
+    dst_index: u32,
+    vertex_count: u32,
+    dst_buf: u32,
+    vdecl: u32,
+    flags: u32,
+) -> u32 {
+    use glbackend::{Element, mat_mul, rs, transform4};
+    use shader::usage;
+
+    const D3DPV_DONOTCOPYDATA: u32 = 1;
+    if dst_buf == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+
+    // Snapshot destination/source layouts and pipeline state before touching guest memory.
+    let (
+        dst_elems,
+        dst_stride,
+        dst_size,
+        src_elems,
+        streams,
+        viewport,
+        mvp_mats,
+        blends,
+        do_clip,
+        lighting,
+        point_size_bits,
+        vs_bound,
+    ) = {
+        let st = lock();
+        let Some(dst_obj) = st
+            .objects
+            .get(&dst_buf)
+            .filter(|o| o.kind == Some(Kind::VertexBuffer))
+        else {
+            return D3DERR_INVALIDCALL;
+        };
+        let (dst_elems, dst_stride) = if vdecl != 0 {
+            let Some(decl_obj) = st
+                .objects
+                .get(&vdecl)
+                .filter(|o| o.kind == Some(Kind::VertexDeclaration))
+            else {
+                return D3DERR_INVALIDCALL;
+            };
+            let elems = glbackend::decl_elements(&decl_obj.blob);
+            let stride = elems
+                .iter()
+                .map(|e| e.offset.saturating_add(decl_elem_bytes(e.ty)))
+                .max()
+                .unwrap_or(0);
+            (elems, stride)
+        } else if dst_obj.format != 0 {
+            glbackend::fvf_elements(dst_obj.format)
+        } else {
+            return D3DERR_INVALIDCALL;
+        };
+        if dst_elems.is_empty() || dst_stride == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        let src_elems = match st.objects.get(&st.vertex_declaration) {
+            Some(o) if st.vertex_declaration != 0 && st.use_decl => {
+                glbackend::decl_elements(&o.blob)
+            }
+            _ => glbackend::fvf_elements(st.fvf).0,
+        };
+        let streams = st.streams.clone();
+        let viewport = st.viewport;
+        let world0 = st.transforms.get(&256).copied().unwrap_or(IDENTITY);
+        let view = st.transforms.get(&2).copied().unwrap_or(IDENTITY);
+        let proj = st.transforms.get(&3).copied().unwrap_or(IDENTITY);
+        let vp_mat = mat_mul(&view, &proj);
+        let blends = match st.render_states.get(rs::VERTEXBLEND).copied().unwrap_or(0) {
+            1 => 1usize,
+            2 => 2,
+            3 => 3,
+            _ => 0,
+        };
+        let mut mvp_mats = [IDENTITY; 4];
+        mvp_mats[0] = mat_mul(&world0, &vp_mat);
+        for i in 1..=blends {
+            let w = st
+                .transforms
+                .get(&(256 + i as u32))
+                .copied()
+                .unwrap_or(IDENTITY);
+            mvp_mats[i] = mat_mul(&w, &vp_mat);
+        }
+        let do_clip = st.render_states.get(rs::CLIPPING).copied().unwrap_or(1) != 0;
+        let lighting = st.render_states.get(rs::LIGHTING).copied().unwrap_or(0) != 0;
+        let point_size_bits = st
+            .render_states
+            .get(rs::POINTSIZE)
+            .copied()
+            .unwrap_or(1.0f32.to_bits());
+        let vs_bound = st.vertex_shader != 0
+            && st
+                .objects
+                .get(&st.vertex_shader)
+                .is_some_and(|o| o.kind == Some(Kind::VertexShader) && !o.blob.is_empty());
+        (
+            dst_elems,
+            dst_stride,
+            dst_obj.size,
+            src_elems,
+            streams,
+            viewport,
+            mvp_mats,
+            blends,
+            do_clip,
+            lighting,
+            point_size_bits,
+            vs_bound,
+        )
+    };
+
+    if vertex_count == 0 {
+        return S_OK;
+    }
+
+    let Some(dst_byte_off) = dst_index.checked_mul(dst_stride) else {
+        return D3DERR_INVALIDCALL;
+    };
+    let Some(total_dst_bytes) = vertex_count.checked_mul(dst_stride) else {
+        return D3DERR_INVALIDCALL;
+    };
+    if dst_byte_off
+        .checked_add(total_dst_bytes)
+        .is_none_or(|end| end > dst_size)
+    {
+        return D3DERR_INVALIDCALL;
+    }
+
+    if vs_bound {
+        crate::faked::faked!(
+            "d3d9",
+            "ProcessVertices: programmable vertex shader ignored, using fixed-function transform"
+        );
+    }
+    if lighting && dst_elems.iter().any(|e| e.usage == usage::COLOR) {
+        crate::faked::faked!(
+            "d3d9",
+            "ProcessVertices: software FFP lighting not computed, copying source/material color"
+        );
+    }
+
+    // Resolve destination and referenced source VB guest pointers.
+    let Some((dst_base, _)) = object_data(ctx, dst_buf) else {
+        return D3DERR_INVALIDCALL;
+    };
+    let mut stream_mem: HashMap<u32, (u32, u32, u32, u32)> = HashMap::default();
+    for e in &src_elems {
+        if stream_mem.contains_key(&e.stream) {
+            continue;
+        }
+        if let Some(&(vb, offset, stride)) = streams.get(&e.stream)
+            && vb != 0
+            && let Some((base, o)) = object_data(ctx, vb)
+        {
+            stream_mem.insert(e.stream, (base, offset, stride, o.size));
+        }
+    }
+
+    let find_src = |u: u8, idx: u8| -> Option<Element> {
+        src_elems
+            .iter()
+            .copied()
+            .find(|e| e.usage == u && e.index == idx)
+    };
+    let src_pos = find_src(usage::POSITION, 0);
+    let src_post = find_src(usage::POSITIONT, 0);
+    let src_bw = find_src(usage::BLENDWEIGHT, 0);
+    if src_pos.is_none() && src_post.is_none() {
+        return D3DERR_INVALIDCALL;
+    }
+    if let Some(pe) = src_pos.or(src_post)
+        && !stream_mem.contains_key(&pe.stream)
+    {
+        return D3DERR_INVALIDCALL;
+    }
+
+    let read_elem = |ctx: &Context, e: Element, v_idx: u32, len: u32| -> Option<Vec<u8>> {
+        let &(base, s_off, stride, buf_size) = stream_mem.get(&e.stream)?;
+        let rel = s_off
+            .checked_add(v_idx.checked_mul(stride)?)?
+            .checked_add(e.offset)?;
+        if rel.checked_add(len).is_none_or(|end| end > buf_size) {
+            return None;
+        }
+        let addr = base.checked_add(rel)?;
+        crate::guest::bytes(&ctx.memory, addr, len as usize).map(|s| s.to_vec())
+    };
+    let read_f32 = |bytes: &[u8], i: usize| -> f32 {
+        let start = i.saturating_mul(4);
+        bytes
+            .get(start..start.saturating_add(4))
+            .and_then(|s| s.try_into().ok())
+            .map_or(0.0, f32::from_le_bytes)
+    };
+
+    let vx = viewport[0] as f32;
+    let vy = viewport[1] as f32;
+    let vw = viewport[2] as f32;
+    let vh = viewport[3] as f32;
+    let min_z = f32::from_bits(viewport[4]);
+    let max_z = f32::from_bits(viewport[5]);
+    let copy_data = flags & D3DPV_DONOTCOPYDATA == 0;
+    const EPS: f32 = 1e-6;
+
+    for i in 0..vertex_count {
+        let Some(src_v) = src_start.checked_add(i) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let (sx, sy, sz, rhw) = if let Some(pe) = src_pos {
+            let comps = if pe.ty == 3 { 4u32 } else { 3u32 };
+            let Some(pb) = read_elem(ctx, pe, src_v, comps * 4) else {
+                return D3DERR_INVALIDCALL;
+            };
+            let p = [
+                read_f32(&pb, 0),
+                read_f32(&pb, 1),
+                read_f32(&pb, 2),
+                if comps == 4 { read_f32(&pb, 3) } else { 1.0 },
+            ];
+            let clip = if blends > 0 {
+                let mut bw = [0.0f32; 4];
+                if let Some(bwe) = src_bw {
+                    let bw_len = decl_elem_bytes(bwe.ty);
+                    if let Some(bb) = read_elem(ctx, bwe, src_v, bw_len) {
+                        if bwe.ty == 4 && bb.len() >= 4 {
+                            // D3DCOLOR: B, G, R, A -> RGBA weights.
+                            bw[0] = bb[2] as f32 / 255.0;
+                            bw[1] = bb[1] as f32 / 255.0;
+                            bw[2] = bb[0] as f32 / 255.0;
+                            bw[3] = bb[3] as f32 / 255.0;
+                        } else {
+                            for (k, slot) in bw.iter_mut().take(blends).enumerate() {
+                                *slot = read_f32(&bb, k);
+                            }
+                        }
+                    }
+                }
+                let mut sum = 0.0f32;
+                for w in bw.iter().take(blends) {
+                    sum += *w;
+                }
+                bw[blends] = 1.0 - sum;
+                let mut acc = [0.0f32; 4];
+                for k in 0..=blends {
+                    let c = transform4(&mvp_mats[k], p);
+                    for d in 0..4 {
+                        acc[d] += bw[k] * c[d];
+                    }
+                }
+                acc
+            } else {
+                transform4(&mvp_mats[0], p)
+            };
+            let [x, y, z, w] = clip;
+            let unclipped = !do_clip
+                || (-w - EPS < x
+                    && x <= w + EPS
+                    && -w - EPS < y
+                    && y <= w + EPS
+                    && -EPS < z
+                    && z <= w + EPS
+                    && w > EPS);
+            if unclipped && w != 0.0 {
+                let inv_w = 1.0 / w;
+                (
+                    (x * inv_w) * (vw * 0.5) + (vw * 0.5) + vx,
+                    -(y * inv_w) * (vh * 0.5) + (vh * 0.5) + vy,
+                    (z * inv_w) * (max_z - min_z) + min_z,
+                    inv_w,
+                )
+            } else {
+                ((x + w) * 0.5, (y + w) * 0.5, z, w)
+            }
+        } else if let Some(pe) = src_post {
+            let Some(pb) = read_elem(ctx, pe, src_v, 16) else {
+                return D3DERR_INVALIDCALL;
+            };
+            (
+                read_f32(&pb, 0),
+                read_f32(&pb, 1),
+                read_f32(&pb, 2),
+                read_f32(&pb, 3),
+            )
+        } else {
+            return D3DERR_INVALIDCALL;
+        };
+
+        let Some(dst_v_off) = dst_index
+            .checked_add(i)
+            .and_then(|idx| idx.checked_mul(dst_stride))
+            .and_then(|off| dst_base.checked_add(off))
+        else {
+            return D3DERR_INVALIDCALL;
+        };
+
+        for de in &dst_elems {
+            let Some(addr) = dst_v_off.checked_add(de.offset) else {
+                return D3DERR_INVALIDCALL;
+            };
+            match (de.usage, de.index) {
+                (usage::POSITIONT, 0) => {
+                    let mut out = [0u8; 16];
+                    out[0..4].copy_from_slice(&sx.to_le_bytes());
+                    out[4..8].copy_from_slice(&sy.to_le_bytes());
+                    out[8..12].copy_from_slice(&sz.to_le_bytes());
+                    out[12..16].copy_from_slice(&rhw.to_le_bytes());
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &out);
+                }
+                (usage::POSITION, 0) => {
+                    let len = if de.ty == 3 { 16 } else { 12 };
+                    let mut out = [0u8; 16];
+                    out[0..4].copy_from_slice(&sx.to_le_bytes());
+                    out[4..8].copy_from_slice(&sy.to_le_bytes());
+                    out[8..12].copy_from_slice(&sz.to_le_bytes());
+                    out[12..16].copy_from_slice(&rhw.to_le_bytes());
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &out[..len]);
+                }
+                (usage::PSIZE, 0) if copy_data => {
+                    let bytes = find_src(usage::PSIZE, 0)
+                        .and_then(|se| read_elem(ctx, se, src_v, 4))
+                        .unwrap_or_else(|| point_size_bits.to_le_bytes().to_vec());
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &bytes);
+                }
+                (usage::NORMAL, 0) if copy_data => {
+                    if let Some(se) = find_src(usage::NORMAL, 0)
+                        && let Some(bytes) = read_elem(ctx, se, src_v, 12)
+                    {
+                        let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &bytes);
+                    }
+                }
+                (usage::COLOR, idx @ (0 | 1)) if copy_data => {
+                    let default = if idx == 0 { 0xffff_ffffu32 } else { 0u32 };
+                    let bytes = find_src(usage::COLOR, idx)
+                        .and_then(|se| read_elem(ctx, se, src_v, 4))
+                        .unwrap_or_else(|| default.to_le_bytes().to_vec());
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &bytes);
+                }
+                (usage::TEXCOORD, idx) if copy_data => {
+                    let want = decl_elem_bytes(de.ty);
+                    if want > 0 {
+                        let mut buf = vec![0u8; want as usize];
+                        if let Some(se) = find_src(usage::TEXCOORD, idx) {
+                            let have = decl_elem_bytes(se.ty).min(want);
+                            if have > 0
+                                && let Some(src_b) = read_elem(ctx, se, src_v, have)
+                                && let Some(dst_s) = buf.get_mut(..src_b.len())
+                            {
+                                dst_s.copy_from_slice(&src_b);
+                            }
+                        }
+                        let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &buf);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    note_locked(dst_buf, dst_byte_off, total_dst_bytes, 0);
+    S_OK
+}
+
 #[cfg(test)]
 mod tests_clip_planes;
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -11081,6 +11472,8 @@ mod tests_miptree_alignment;
 mod tests_point_sprites;
 #[cfg(test)]
 mod tests_present_cursor_validation;
+#[cfg(test)]
+mod tests_process_vertices;
 #[cfg(test)]
 mod tests_replica_unit;
 #[cfg(test)]
