@@ -63,6 +63,8 @@ mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_flip_chain;
 #[cfg(test)]
+mod tests_flip_chain_cleanup;
+#[cfg(test)]
 mod tests_flip_review;
 #[cfg(test)]
 mod tests_flip_rotate;
@@ -1150,10 +1152,12 @@ pub(crate) fn update_backbuffer_count(start: u32, inc: bool) {
 /// Detach any manually-attached flip-chain members following `surface` before `surface` is freed.
 // Wine: dlls/ddraw/surface.c ddraw_surface_cleanup
 fn detach_flip_members(ctx: &mut Context, surface: u32) {
-    loop {
-        let next = {
+    let limit = lock().surfaces.len().saturating_add(1);
+    let mut cur = surface;
+    for _ in 0..limit {
+        let step = {
             let st = lock();
-            let Some(s) = st.surfaces.get(&surface) else {
+            let Some(s) = st.surfaces.get(&cur) else {
                 break;
             };
             let n = s.flip_next;
@@ -1163,15 +1167,27 @@ fn detach_flip_members(ctx: &mut Context, surface: u32) {
             let Some(ns) = st.surfaces.get(&n) else {
                 break;
             };
-            if ns.root != 0 || ns.flip_chain_start {
+            if ns.root == surface {
+                // Walk past implicit buffers owned by `surface` so manually-attached
+                // extra buffers chained after them are detached on release.
+                Err(n)
+            } else if ns.root != 0 || ns.flip_chain_start {
                 break;
+            } else {
+                Ok(n)
             }
-            n
         };
-        if detach_from_flip(ctx, surface, next) != DD_OK {
+        let next = match step {
+            Err(implicit_next) => {
+                cur = implicit_next;
+                continue;
+            }
+            Ok(n) => n,
+        };
+        if detach_from_flip(ctx, cur, next) != DD_OK {
             break;
         }
-        if surf(surface).is_some_and(|s| s.flip_next == next) {
+        if surf(cur).is_some_and(|s| s.flip_next == next) {
             break;
         }
     }
