@@ -166,8 +166,12 @@ fn wide_http_ftp_gopher_cookies_and_handles() {
     assert_eq!(InternetSetFilePointer(&mut ctx, req, 0, 0, 0, 0), u32::MAX);
     assert!(!InternetFindNextFileW(&mut ctx, sess, buf));
     assert_eq!(GetLastError(&mut ctx), 12018);
+    // Wine dlls/wininet/dialogs.c:486-615: !hWnd without NO_UI(0x08) -> ERROR_INVALID_HANDLE(6);
+    // default dwError (12007) with NO_UI(0x08) -> ERROR_CANCELLED(1223), or ERROR_SUCCESS(0)
+    // with FLAGS_ERROR_UI_FILTER_FOR_ERRORS(0x01).
     assert_eq!(InternetErrorDlg(&mut ctx, 0, req, 12007, 0, 0), 6);
-    assert_eq!(InternetErrorDlg(&mut ctx, 0, req, 12007, 0x04, 0), 0);
+    assert_eq!(InternetErrorDlg(&mut ctx, 0, req, 12007, 0x08, 0), 1223);
+    assert_eq!(InternetErrorDlg(&mut ctx, 0, req, 12007, 0x08 | 0x01, 0), 0);
     ctx.memory.write::<u32>(len, 16);
     assert!(InternetGetLastResponseInfoW(&mut ctx, err_out, buf, len));
     assert_eq!(ctx.memory.read::<u32>(err_out), 0);
@@ -340,4 +344,113 @@ fn review_blocker_regressions() {
         assert_eq!(GetLastError(&mut ctx), 87);
     }
     assert!(InternetCloseHandle(&mut ctx, sess));
+}
+
+#[test]
+fn close_handle_invalidates_children_and_http_errors_match_wine() {
+    let mut ctx = crate::test_util::context();
+    let host = 0x5000;
+    let path = 0x5100;
+    let hdr1 = 0x5200;
+    let hdr2 = 0x5280;
+    let buf = 0x5400;
+    let len = 0x5600;
+    write_w(&mut ctx, host, "example.com");
+    write_w(&mut ctx, path, "/test");
+    write_w(&mut ctx, hdr1, "X-Test: one\r\n");
+    write_w(&mut ctx, hdr2, "x-test: two\r\n");
+
+    let sess = InternetOpenW(&mut ctx, 0, 1, 0, 0, 0);
+    let conn = InternetConnectW(&mut ctx, sess, host, 80, 0, 0, 3, 0, 0);
+    let req = HttpOpenRequestW(&mut ctx, conn, 0, path, 0, 0, 0, 0, 0);
+    assert_ne!(req, 0);
+
+    // N10: HttpAddRequestHeadersW — NULL headers -> TRUE; ADD_IF_NEW fails on duplicate
+    // (ERROR_HTTP_INVALID_HEADER = 12153); unhandled modifier logs faked!.
+    assert!(HttpAddRequestHeadersW(&mut ctx, req, 0, 0, 0));
+    assert!(HttpAddRequestHeadersW(
+        &mut ctx,
+        req,
+        hdr1,
+        u32::MAX,
+        0x1000_0000
+    ));
+    assert!(!HttpAddRequestHeadersW(
+        &mut ctx,
+        req,
+        hdr2,
+        u32::MAX,
+        0x1000_0000
+    ));
+    assert_eq!(GetLastError(&mut ctx), 12153);
+    assert!(HttpAddRequestHeadersW(
+        &mut ctx,
+        req,
+        hdr2,
+        u32::MAX,
+        0x8000_0000
+    ));
+    assert!(HttpAddRequestHeadersW(
+        &mut ctx,
+        req,
+        hdr2,
+        u32::MAX,
+        0x4000_0000
+    ));
+    assert!(
+        crate::faked::snapshot()
+            .iter()
+            .any(|(_, area, what, _)| *area == "wininet" && what.contains("dwModifiers"))
+    );
+
+    // N10: unknown handles return ERROR_INTERNET_INCORRECT_HANDLE_TYPE (12018), not 6.
+    let bogus = 0x00ff_9999;
+    assert_eq!(HttpOpenRequestW(&mut ctx, bogus, 0, path, 0, 0, 0, 0, 0), 0);
+    assert_eq!(GetLastError(&mut ctx), 12018);
+    assert!(!HttpAddRequestHeadersW(&mut ctx, bogus, hdr1, u32::MAX, 0));
+    assert_eq!(GetLastError(&mut ctx), 12018);
+    assert!(!HttpSendRequestW(&mut ctx, bogus, 0, 0, 0, 0));
+    assert_eq!(GetLastError(&mut ctx), 12018);
+    assert!(!HttpSendRequestExW(&mut ctx, bogus, 0, 0, 0, 0));
+    assert_eq!(GetLastError(&mut ctx), 12018);
+    assert!(!HttpEndRequestW(&mut ctx, bogus, 0, 0, 0));
+    assert_eq!(GetLastError(&mut ctx), 12018);
+
+    // N10: HttpEndRequestW rejects non-NULL lpBuffersOut with ERROR_INVALID_PARAMETER (87).
+    assert!(!HttpEndRequestW(&mut ctx, req, buf, 0, 0));
+    assert_eq!(GetLastError(&mut ctx), 87);
+
+    // N10: InternetReadFile on unsent HTTP request returns 12019 (Wine tests/http.c:884).
+    ctx.memory.write::<u32>(len, 99);
+    assert!(!InternetReadFile(&mut ctx, req, buf, 16, len));
+    assert_eq!(GetLastError(&mut ctx), 12019);
+    assert_eq!(ctx.memory.read::<u32>(len), 0);
+
+    // N11: InternetErrorDlg Wine dwError cases.
+    assert_eq!(InternetErrorDlg(&mut ctx, 0, req, 12161, 0x08, 0), 12162); // COOKIE_NEEDS_CONFIRMATION -> DECLINED
+    assert_eq!(InternetErrorDlg(&mut ctx, 0, req, 12038, 0x08, 0), 1223); // SEC_CERT_CN_INVALID -> CANCELLED
+    assert_eq!(InternetErrorDlg(&mut ctx, 0, 0, 12044, 0x08, 0), 87); // CLIENT_AUTH_CERT_NEEDED without req -> 87
+    assert_eq!(InternetErrorDlg(&mut ctx, 0, req, 12040, 0x08, 0), 0); // HTTPS_TO_HTTP_ON_REDIR + NO_UI -> 0
+    assert_eq!(InternetErrorDlg(&mut ctx, 1, req, 12040, 0, 0), 1223); // HTTPS_TO_HTTP_ON_REDIR w/ UI -> CANCELLED
+    assert_eq!(InternetErrorDlg(&mut ctx, 1, req, 12039, 0, 0), 0); // HTTP_TO_HTTPS_ON_REDIR -> 0
+    assert_eq!(InternetErrorDlg(&mut ctx, 0, sess, 12038, 0x08, 0), 0); // non-request handle -> 0
+
+    // N7: closing parent invalidates child connections and requests (Wine invalidate_handle).
+    assert!(InternetCloseHandle(&mut ctx, sess));
+    assert!(!InternetCloseHandle(&mut ctx, conn));
+    assert_eq!(GetLastError(&mut ctx), 6);
+    assert!(!InternetCloseHandle(&mut ctx, req));
+    assert_eq!(GetLastError(&mut ctx), 6);
+    ctx.memory.write::<u32>(len, 4);
+    assert!(!InternetQueryOptionW(&mut ctx, req, 9, buf, len));
+    assert_eq!(GetLastError(&mut ctx), 6);
+
+    // Closing connection invalidates its request while keeping session alive.
+    let s2 = InternetOpenW(&mut ctx, 0, 1, 0, 0, 0);
+    let c2 = InternetConnectW(&mut ctx, s2, host, 80, 0, 0, 3, 0, 0);
+    let r2 = HttpOpenRequestW(&mut ctx, c2, 0, path, 0, 0, 0, 0, 0);
+    assert!(InternetCloseHandle(&mut ctx, c2));
+    assert!(!InternetCloseHandle(&mut ctx, r2));
+    assert_eq!(GetLastError(&mut ctx), 6);
+    assert!(InternetCloseHandle(&mut ctx, s2));
 }

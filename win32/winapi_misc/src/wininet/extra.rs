@@ -12,7 +12,8 @@ use std::sync::Mutex;
 use runtime::Context;
 
 use super::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INTERNET_INCORRECT_HANDLE_TYPE, ERROR_INTERNET_INVALID_OPTION,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INTERNET_INCORRECT_HANDLE_STATE,
+    ERROR_INTERNET_INCORRECT_HANDLE_TYPE, ERROR_INTERNET_INVALID_OPTION,
     ERROR_INTERNET_NAME_NOT_RESOLVED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, HandleKind,
     INTERNET_HANDLE_TYPE_CONNECT_HTTP, INTERNET_HANDLE_TYPE_HTTP_REQUEST,
     INTERNET_HANDLE_TYPE_INTERNET, INTERNET_INVALID_STATUS_CALLBACK, INTERNET_OPEN_TYPE_PROXY,
@@ -23,14 +24,38 @@ const ERROR_SUCCESS: u32 = 0;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 const ERROR_CANCELLED: u32 = 1223;
-const ERROR_INTERNET_INCORRECT_HANDLE_STATE: u32 = 12019;
+const ERROR_INTERNET_INCORRECT_PASSWORD: u32 = 12014;
+const ERROR_INTERNET_SEC_CERT_DATE_INVALID: u32 = 12037;
+const ERROR_INTERNET_SEC_CERT_CN_INVALID: u32 = 12038;
+const ERROR_INTERNET_HTTP_TO_HTTPS_ON_REDIR: u32 = 12039;
+const ERROR_INTERNET_HTTPS_TO_HTTP_ON_REDIR: u32 = 12040;
+const ERROR_INTERNET_MIXED_SECURITY: u32 = 12041;
+const ERROR_INTERNET_CHG_POST_IS_NON_SECURE: u32 = 12042;
+const ERROR_INTERNET_POST_IS_NON_SECURE: u32 = 12043;
+const ERROR_INTERNET_CLIENT_AUTH_CERT_NEEDED: u32 = 12044;
+const ERROR_INTERNET_INVALID_CA: u32 = 12045;
+const ERROR_INTERNET_HTTPS_HTTP_SUBMIT_REDIR: u32 = 12052;
+const ERROR_INTERNET_INSERT_CDROM: u32 = 12053;
+const ERROR_INTERNET_SEC_CERT_ERRORS: u32 = 12055;
+const ERROR_INTERNET_SEC_CERT_REV_FAILED: u32 = 12057;
+const ERROR_INTERNET_SEC_CERT_WEAK_SIGNATURE: u32 = 12062;
 const ERROR_HTTP_HEADER_NOT_FOUND: u32 = 12150;
+const ERROR_HTTP_INVALID_HEADER: u32 = 12153;
+const ERROR_HTTP_COOKIE_NEEDS_CONFIRMATION: u32 = 12161;
+const ERROR_HTTP_COOKIE_DECLINED: u32 = 12162;
+const ERROR_INTERNET_BAD_AUTO_PROXY_SCRIPT: u32 = 12166;
+const ERROR_INTERNET_UNABLE_TO_DOWNLOAD_SCRIPT: u32 = 12167;
+const ERROR_HTTP_REDIRECT_NEEDS_CONFIRMATION: u32 = 12168;
 
 const INTERNET_SERVICE_FTP: u32 = 1;
 const INTERNET_SERVICE_GOPHER: u32 = 2;
 const INTERNET_SERVICE_HTTP: u32 = 3;
 
-const FLAGS_ERROR_UI_FLAGS_NO_UI: u32 = 0x04;
+const FLAGS_ERROR_UI_FILTER_FOR_ERRORS: u32 = 0x01;
+const FLAGS_ERROR_UI_FLAGS_NO_UI: u32 = 0x08;
+const HTTP_ADDREQ_FLAG_ADD_IF_NEW: u32 = 0x1000_0000;
+const HTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
+const HTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
 const INVALID_SET_FILE_POINTER: u32 = u32::MAX;
 
 static COOKIES: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
@@ -127,7 +152,7 @@ pub fn InternetOpenW(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    alloc_handle(HandleKind::Session)
+    alloc_handle(HandleKind::Session, 0)
 }
 
 /// InternetConnectW: opens an HTTP connection handle offline; FTP and Gopher fail offline with
@@ -173,7 +198,7 @@ pub fn InternetConnectW(
     match dwService {
         INTERNET_SERVICE_HTTP => {
             crate::kernel32::set_last_error(0);
-            alloc_handle(HandleKind::ConnectHttp)
+            alloc_handle(HandleKind::ConnectHttp, hInternet)
         }
         INTERNET_SERVICE_FTP | INTERNET_SERVICE_GOPHER => {
             crate::faked::faked!(
@@ -286,10 +311,12 @@ pub fn InternetWriteFile(
     false
 }
 
-/// InternetErrorDlg: validates hWnd/hRequest as Wine does; no interactive dialog is shown.
+/// InternetErrorDlg: validates hWnd/hRequest and handles dwError cases as Wine does; no
+/// interactive dialog is shown.
 // provenance: wine-informed dlls/wininet/dialogs.c InternetErrorDlg
-// Wine: dlls/wininet/dialogs.c InternetErrorDlg (!hWnd && !(dwFlags & NO_UI) -> INVALID_HANDLE;
-// unknown hRequest -> INVALID_HANDLE; non-HTTP-request hRequest -> ERROR_SUCCESS)
+// Wine: dlls/wininet/dialogs.c:486-615 InternetErrorDlg (!hWnd && !(dwFlags & NO_UI) ->
+// ERROR_INVALID_HANDLE; unknown hRequest -> ERROR_INVALID_HANDLE; non-HTTP-request hRequest ->
+// ERROR_SUCCESS; dwError dispatch returns ERROR_CANCELLED for most errors even with NO_UI)
 #[win32_derive::dllexport]
 pub fn InternetErrorDlg(
     _ctx: &mut Context,
@@ -299,25 +326,109 @@ pub fn InternetErrorDlg(
     dwFlags: u32,
     lppvData: u32,
 ) -> u32 {
-    let _ = (dwError, lppvData);
-    if hWnd == 0 && (dwFlags & FLAGS_ERROR_UI_FLAGS_NO_UI) == 0 {
+    let _ = lppvData;
+    let no_ui = (dwFlags & FLAGS_ERROR_UI_FLAGS_NO_UI) != 0;
+    let filter_errors = (dwFlags & FLAGS_ERROR_UI_FILTER_FOR_ERRORS) != 0;
+    if hWnd == 0 && !no_ui {
         return ERROR_INVALID_HANDLE;
     }
-    if hRequest != 0 {
+    let has_req = if hRequest != 0 {
         match handle_kind(hRequest) {
             None => return ERROR_INVALID_HANDLE,
-            Some(HandleKind::HttpRequest) => {}
+            Some(HandleKind::HttpRequest) => true,
             Some(_) => return ERROR_SUCCESS,
         }
-    }
-    crate::faked::faked!(
-        "wininet",
-        "InternetErrorDlg: no UI dialog (returns ERROR_CANCELLED / ERROR_SUCCESS)"
-    );
-    if dwFlags & FLAGS_ERROR_UI_FLAGS_NO_UI != 0 {
-        ERROR_SUCCESS
     } else {
-        ERROR_CANCELLED
+        false
+    };
+
+    match dwError {
+        ERROR_SUCCESS | ERROR_INTERNET_INCORRECT_PASSWORD => {
+            if dwError == ERROR_SUCCESS && !filter_errors {
+                return ERROR_SUCCESS;
+            }
+            if !has_req {
+                return ERROR_INVALID_PARAMETER;
+            }
+            if dwError == ERROR_INTERNET_INCORRECT_PASSWORD {
+                crate::faked::faked!(
+                    "wininet",
+                    "InternetErrorDlg: no auth dialog for ERROR_INTERNET_INCORRECT_PASSWORD"
+                );
+            }
+            ERROR_SUCCESS
+        }
+        ERROR_INTERNET_CLIENT_AUTH_CERT_NEEDED
+        | ERROR_INTERNET_SEC_CERT_ERRORS
+        | ERROR_INTERNET_SEC_CERT_CN_INVALID
+        | ERROR_INTERNET_SEC_CERT_DATE_INVALID
+        | ERROR_INTERNET_INVALID_CA
+        | ERROR_INTERNET_SEC_CERT_REV_FAILED
+        | ERROR_INTERNET_SEC_CERT_WEAK_SIGNATURE => {
+            if dwError == ERROR_INTERNET_CLIENT_AUTH_CERT_NEEDED && !has_req {
+                return ERROR_INVALID_PARAMETER;
+            }
+            if !no_ui {
+                crate::faked::faked!(
+                    "wininet",
+                    "InternetErrorDlg: no UI certificate dialog (returns ERROR_CANCELLED)"
+                );
+            }
+            ERROR_CANCELLED
+        }
+        ERROR_HTTP_COOKIE_NEEDS_CONFIRMATION => {
+            if no_ui {
+                return ERROR_HTTP_COOKIE_DECLINED;
+            }
+            crate::faked::faked!(
+                "wininet",
+                "InternetErrorDlg: no UI cookie confirmation dialog (returns ERROR_CANCELLED)"
+            );
+            ERROR_CANCELLED
+        }
+        ERROR_INTERNET_INSERT_CDROM
+        | ERROR_HTTP_REDIRECT_NEEDS_CONFIRMATION
+        | ERROR_INTERNET_BAD_AUTO_PROXY_SCRIPT
+        | ERROR_INTERNET_UNABLE_TO_DOWNLOAD_SCRIPT
+        | ERROR_INTERNET_MIXED_SECURITY
+        | ERROR_INTERNET_HTTPS_HTTP_SUBMIT_REDIR => {
+            if dwError == ERROR_INTERNET_INSERT_CDROM && !has_req {
+                return ERROR_INVALID_PARAMETER;
+            }
+            if !no_ui {
+                crate::faked::faked!(
+                    "wininet",
+                    "InternetErrorDlg: no UI dialog (returns ERROR_CANCELLED)"
+                );
+            }
+            ERROR_CANCELLED
+        }
+        ERROR_INTERNET_HTTPS_TO_HTTP_ON_REDIR | ERROR_INTERNET_CHG_POST_IS_NON_SECURE => {
+            if no_ui {
+                return ERROR_SUCCESS;
+            }
+            crate::faked::faked!(
+                "wininet",
+                "InternetErrorDlg: no UI redirect warning dialog (returns ERROR_CANCELLED)"
+            );
+            ERROR_CANCELLED
+        }
+        ERROR_INTERNET_HTTP_TO_HTTPS_ON_REDIR | ERROR_INTERNET_POST_IS_NON_SECURE => {
+            if !no_ui {
+                crate::faked::faked!(
+                    "wininet",
+                    "InternetErrorDlg: no UI warning dialog (returns ERROR_SUCCESS)"
+                );
+            }
+            ERROR_SUCCESS
+        }
+        _ => {
+            if !filter_errors {
+                ERROR_CANCELLED
+            } else {
+                ERROR_SUCCESS
+            }
+        }
     }
 }
 
@@ -643,8 +754,8 @@ pub fn InternetSetStatusCallbackW(
 
 /// HttpOpenRequestW: creates an HTTP request handle on an HTTP connection handle.
 // provenance: wine-informed dlls/wininet/http.c HttpOpenRequestW
-// Wine: dlls/wininet/http.c HttpOpenRequestW (requires WH_HHTTPSESSION connection handle;
-// allocates WH_HHTTPREQ handle without performing network I/O)
+// Wine: dlls/wininet/http.c HttpOpenRequestW (unknown or non-WH_HHTTPSESSION handle ->
+// ERROR_INTERNET_INCORRECT_HANDLE_TYPE; allocates child WH_HHTTPREQ handle without network I/O)
 #[win32_derive::dllexport]
 pub fn HttpOpenRequestW(
     _ctx: &mut Context,
@@ -667,15 +778,11 @@ pub fn HttpOpenRequestW(
         dwContext,
     );
     match handle_kind(hConnect) {
-        None => {
-            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
-            0
-        }
         Some(HandleKind::ConnectHttp) => {
             crate::kernel32::set_last_error(0);
-            alloc_handle(HandleKind::HttpRequest)
+            alloc_handle(HandleKind::HttpRequest, hConnect)
         }
-        Some(_) => {
+        _ => {
             crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
             0
         }
@@ -683,8 +790,10 @@ pub fn HttpOpenRequestW(
 }
 
 /// HttpAddRequestHeadersW: attaches request headers to an HTTP request handle.
-// provenance: wine-informed dlls/wininet/http.c HttpAddRequestHeadersW
-// Wine: dlls/wininet/http.c HttpAddRequestHeadersW (requires WH_HHTTPREQ and non-NULL headers)
+// provenance: wine-informed dlls/wininet/http.c HttpAddRequestHeadersW, HTTP_ProcessHeader
+// Wine: dlls/wininet/http.c:1254-1277 HttpAddRequestHeadersW (NULL headers -> TRUE; unknown or
+// non-WH_HHTTPREQ -> ERROR_INTERNET_INCORRECT_HANDLE_TYPE; HTTP_ADDREQ_FLAG_ADD_IF_NEW fails
+// with ERROR_HTTP_INVALID_HEADER when header already exists)
 #[win32_derive::dllexport]
 pub fn HttpAddRequestHeadersW(
     ctx: &mut Context,
@@ -693,12 +802,22 @@ pub fn HttpAddRequestHeadersW(
     dwHeadersLength: u32,
     dwModifiers: u32,
 ) -> bool {
-    let _ = dwModifiers;
     if lpszHeaders == 0 {
-        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
-        return false;
+        return true;
     }
-    let max_chars = if dwHeadersLength == 0 || dwHeadersLength == u32::MAX {
+    let handled_mask =
+        HTTP_ADDREQ_FLAG_ADD | HTTP_ADDREQ_FLAG_ADD_IF_NEW | HTTP_ADDREQ_FLAG_REPLACE;
+    if dwModifiers & !handled_mask != 0 {
+        crate::faked::hit_dyn(
+            "flag",
+            "wininet",
+            &format!(
+                "HttpAddRequestHeadersW: unhandled dwModifiers {:#x}",
+                dwModifiers & !handled_mask
+            ),
+        );
+    }
+    let max_chars = if dwHeadersLength == u32::MAX {
         4096
     } else {
         usize::try_from(dwHeadersLength).unwrap_or(4096).min(4096)
@@ -708,24 +827,70 @@ pub fn HttpAddRequestHeadersW(
         return false;
     };
     let mut guard = handles();
-    let Some(entry) = guard.iter_mut().find(|e| e.handle == hRequest) else {
-        drop(guard);
-        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
-        return false;
-    };
-    if entry.kind != HandleKind::HttpRequest {
+    let Some(entry) = guard
+        .iter_mut()
+        .find(|e| e.handle == hRequest && e.kind == HandleKind::HttpRequest)
+    else {
         drop(guard);
         crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
         return false;
+    };
+
+    let mut effective_mod = dwModifiers;
+    if effective_mod & HTTP_ADDREQ_FLAG_REPLACE != 0 {
+        effective_mod &= !HTTP_ADDREQ_FLAG_ADD;
     }
-    entry.headers.push(hdrs);
+    let mut res = ERROR_HTTP_INVALID_HEADER;
+    for raw_line in hdrs.split(['\r', '\n']) {
+        if raw_line.is_empty() {
+            res = ERROR_SUCCESS;
+            continue;
+        }
+        let Some((raw_field, raw_val)) = raw_line.split_once(':') else {
+            res = ERROR_HTTP_INVALID_HEADER;
+            break;
+        };
+        let field = raw_field.trim();
+        let value = raw_val.trim();
+        let existing_idx = if effective_mod & HTTP_ADDREQ_FLAG_ADD != 0 {
+            None
+        } else {
+            entry
+                .headers
+                .iter()
+                .position(|(k, _)| k.eq_ignore_ascii_case(field))
+        };
+        if let Some(idx) = existing_idx {
+            if effective_mod & HTTP_ADDREQ_FLAG_ADD_IF_NEW != 0 {
+                res = ERROR_HTTP_INVALID_HEADER;
+                break;
+            }
+            if effective_mod & HTTP_ADDREQ_FLAG_REPLACE != 0 {
+                entry.headers.remove(idx);
+                if !value.is_empty() {
+                    entry.headers.push((field.to_string(), value.to_string()));
+                }
+            } else {
+                entry.headers.push((field.to_string(), value.to_string()));
+            }
+            res = ERROR_SUCCESS;
+        } else {
+            entry.headers.push((field.to_string(), value.to_string()));
+            res = ERROR_SUCCESS;
+        }
+    }
+    drop(guard);
+    if res != ERROR_SUCCESS {
+        crate::kernel32::set_last_error(res);
+        return false;
+    }
     true
 }
 
 /// HttpSendRequestW: offline refusal on an HTTP request handle (`ERROR_INTERNET_NAME_NOT_RESOLVED`).
 // provenance: wine-informed dlls/wininet/http.c HttpSendRequestW
-// Wine: dlls/wininet/http.c HttpSendRequestW (requires WH_HHTTPREQ; offline fails with
-// ERROR_INTERNET_NAME_NOT_RESOLVED)
+// Wine: dlls/wininet/http.c:5750-5756 HttpSendRequestW (unknown or non-WH_HHTTPREQ ->
+// ERROR_INTERNET_INCORRECT_HANDLE_TYPE; offline fails with ERROR_INTERNET_NAME_NOT_RESOLVED)
 #[win32_derive::dllexport]
 pub fn HttpSendRequestW(
     _ctx: &mut Context,
@@ -736,16 +901,9 @@ pub fn HttpSendRequestW(
     dwOptionalLength: u32,
 ) -> bool {
     let _ = (lpszHeaders, dwHeadersLength, lpOptional, dwOptionalLength);
-    match handle_kind(hRequest) {
-        None => {
-            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
-            return false;
-        }
-        Some(HandleKind::HttpRequest) => {}
-        Some(_) => {
-            crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
-            return false;
-        }
+    if handle_kind(hRequest) != Some(HandleKind::HttpRequest) {
+        crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return false;
     }
     crate::faked::faked!(
         kind: "differs",
@@ -758,8 +916,8 @@ pub fn HttpSendRequestW(
 
 /// HttpSendRequestExW: offline refusal on an HTTP request handle (`ERROR_INTERNET_NAME_NOT_RESOLVED`).
 // provenance: wine-informed dlls/wininet/http.c HttpSendRequestExW
-// Wine: dlls/wininet/http.c HttpSendRequestExW (requires WH_HHTTPREQ; offline fails with
-// ERROR_INTERNET_NAME_NOT_RESOLVED)
+// Wine: dlls/wininet/http.c:5657-5663 HttpSendRequestExW (unknown or non-WH_HHTTPREQ ->
+// ERROR_INTERNET_INCORRECT_HANDLE_TYPE; offline fails with ERROR_INTERNET_NAME_NOT_RESOLVED)
 #[win32_derive::dllexport]
 pub fn HttpSendRequestExW(
     _ctx: &mut Context,
@@ -770,16 +928,9 @@ pub fn HttpSendRequestExW(
     dwContext: u32,
 ) -> bool {
     let _ = (lpBuffersIn, lpBuffersOut, dwFlags, dwContext);
-    match handle_kind(hRequest) {
-        None => {
-            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
-            return false;
-        }
-        Some(HandleKind::HttpRequest) => {}
-        Some(_) => {
-            crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
-            return false;
-        }
+    if handle_kind(hRequest) != Some(HandleKind::HttpRequest) {
+        crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return false;
     }
     crate::faked::faked!(
         kind: "differs",
@@ -792,7 +943,8 @@ pub fn HttpSendRequestExW(
 
 /// HttpEndRequestW: fails because no `HttpSendRequestExW` request is in progress offline.
 // provenance: wine-informed dlls/wininet/http.c HttpEndRequestW
-// Wine: dlls/wininet/http.c HttpEndRequestW (requires WH_HHTTPREQ; fails when not in send state)
+// Wine: dlls/wininet/http.c:5530-5543 HttpEndRequestW (non-NULL lpBuffersOut ->
+// ERROR_INVALID_PARAMETER; unknown or non-WH_HHTTPREQ -> ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
 #[win32_derive::dllexport]
 pub fn HttpEndRequestW(
     _ctx: &mut Context,
@@ -801,17 +953,14 @@ pub fn HttpEndRequestW(
     dwFlags: u32,
     dwContext: u32,
 ) -> bool {
-    let _ = (lpBuffersOut, dwFlags, dwContext);
-    match handle_kind(hRequest) {
-        None => {
-            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
-            return false;
-        }
-        Some(HandleKind::HttpRequest) => {}
-        Some(_) => {
-            crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
-            return false;
-        }
+    let _ = (dwFlags, dwContext);
+    if lpBuffersOut != 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if handle_kind(hRequest) != Some(HandleKind::HttpRequest) {
+        crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return false;
     }
     crate::faked::faked!(
         kind: "differs",
