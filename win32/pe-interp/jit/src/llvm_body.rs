@@ -292,7 +292,12 @@ pub(super) fn emit_spill_blocks(
             flat,
             &format!("fsl{idx}"),
         );
-        s += &row.ret_word(&format!("fsl{idx}_o"), &call_args(&regs, "0"), &word, "poison");
+        s += &row.ret_word(
+            &format!("fsl{idx}_o"),
+            &call_args(&regs, "0"),
+            &word,
+            "poison",
+        );
         out.push(s);
     }
     out
@@ -349,11 +354,7 @@ impl Lx<'_> {
 
     /// Branch to the shared `%fspill_leave_{idx}` cold block with pre-packed i64 exit word.
     fn branch_leave_spill(&mut self, regs: &Regs, word: String, cold_spill: frame::SpillMasks) {
-        let idx = match self
-            .leave_spills
-            .iter()
-            .position(|(m, _)| *m == cold_spill)
-        {
+        let idx = match self.leave_spills.iter().position(|(m, _)| *m == cold_spill) {
             Some(i) => i,
             None => {
                 let i = self.leave_spills.len();
@@ -369,7 +370,13 @@ impl Lx<'_> {
 
     /// Leave with `EXIT_UNWIND` after materializing `cold_spill` promoted slots, sharing one cold
     /// block per unique mask set in integer functions.
-    fn leave_unwind_spill(&mut self, regs: &Regs, t: u32, cold_spill: frame::SpillMasks, tag: &str) {
+    fn leave_unwind_spill(
+        &mut self,
+        regs: &Regs,
+        t: u32,
+        cold_spill: frame::SpillMasks,
+        tag: &str,
+    ) {
         if self.vmask == 0 && (cold_spill.0 | cold_spill.1) != 0 {
             let word = ((u64::from(EXIT_UNWIND) << 32) | u64::from(t)).to_string();
             self.branch_leave_spill(regs, word, cold_spill);
@@ -952,8 +959,8 @@ impl Lx<'_> {
                 if self.r.split || self.is_separate_mid() {
                     self.leave(&regs, EXIT_RET, &pc);
                 } else if self.returns_normal() {
-                    let has_mid = self.is_shared_mid()
-                        && self.r.entries.iter().any(|e| e.0 != self.r.pc);
+                    let has_mid =
+                        self.is_shared_mid() && self.r.entries.iter().any(|e| e.0 != self.r.pc);
                     if has_mid {
                         let tag = self.fresh("out");
                         let fp = self.load_ret_fp(&tag);
@@ -2430,6 +2437,42 @@ pub fn prove_normal_returns<'a>(regions: impl IntoIterator<Item = &'a Region>) -
                                 );
                             }
                             check_escape(v, &mut st, &mut bad, &mut max_arg);
+                            Av::Other
+                        }
+                        Op::Store64(addr, vs) => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(8),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            for &v in vs {
+                                check_escape(vals[v as usize], &mut st, &mut bad, &mut max_arg);
+                            }
+                            Av::Other
+                        }
+                        Op::Store128(addr, vs) => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(16),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            for &v in vs {
+                                check_escape(vals[v as usize], &mut st, &mut bad, &mut max_arg);
+                            }
+                            Av::Other
+                        }
+                        Op::X87(X87::StoreF64(addr)) => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(8),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
                             Av::Other
                         }
                         Op::RepStr { state, .. } => {

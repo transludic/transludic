@@ -107,6 +107,8 @@ mod tests_perf_fix1_p12;
 #[cfg(test)]
 mod tests_perf_fix1_p5;
 #[cfg(test)]
+mod tests_perf_fix1_p8;
+#[cfg(test)]
 mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;
