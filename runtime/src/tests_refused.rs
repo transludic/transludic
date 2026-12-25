@@ -226,19 +226,21 @@ fn h20_stale_jump_frame_does_not_corrupt_later_in_callback_longjmp() {
                     ctx.jump_frame, 0,
                     "enter_func must clear jump_frame when jump lands"
                 );
-                // Step 2: invoke a callback via `tcir_call` (arming `callback_unwind_depth > 0`)
-                // that performs a `longjmp` WITHIN itself.
+                // Step 2: invoke a callback via `tcir::enter` + `tcir_call` (arming
+                // `callback_unwind_depth > 0`) that performs a `longjmp` WITHIN itself.
                 ctx.push32(0xdead_0002);
-                let st = unsafe {
-                    (ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu))
-                };
-                let w = unsafe { crate::tcir::tcir_call(st, RUN_CALLBACK) };
-                let (kind, ret_pc) = crate::exit_kind::unpack(w);
-                assert_eq!(
-                    kind,
-                    crate::exit_kind::EXIT_RET,
-                    "in-callback longjmp must NOT unwind callback via CallbackJump (got kind={kind}, pc={ret_pc:#x})"
-                );
+                unsafe extern "C-unwind" fn enter_cb(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+                    let w = unsafe { crate::tcir::tcir_call(st, RUN_CALLBACK) };
+                    let (kind, ret_pc) = crate::exit_kind::unpack(w);
+                    assert_eq!(
+                        kind,
+                        crate::exit_kind::EXIT_RET,
+                        "in-callback longjmp must NOT unwind callback via CallbackJump (got kind={kind}, pc={ret_pc:#x})"
+                    );
+                    assert_eq!(ret_pc, 0xdead_0002);
+                    w
+                }
+                let ret_pc = crate::tcir::enter(ctx, 0x3301, 0x3301, enter_cb);
                 assert_eq!(ret_pc, 0xdead_0002);
                 ctx.pop32()
             }
@@ -322,13 +324,16 @@ fn h42_catch_callback_jump_restores_depth_and_clears_jump_frame() {
     ctx.stack_top = STACK;
     ctx.depth = 3;
     ctx.push32(0xdead_0004);
-    let st =
-        unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
-    let w = unsafe { crate::tcir::tcir_call(st, BUILTIN_CB) };
-    assert_eq!(
-        crate::exit_kind::unpack(w),
-        (crate::exit_kind::EXIT_JUMP, TARGET)
-    );
+    unsafe extern "C-unwind" fn enter_tramp(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        let w = unsafe { crate::tcir::tcir_call(st, BUILTIN_CB) };
+        assert_eq!(
+            crate::exit_kind::unpack(w),
+            (crate::exit_kind::EXIT_JUMP, TARGET)
+        );
+        crate::exit_kind::pack(crate::exit_kind::EXIT_RET, TARGET)
+    }
+    let pc = crate::tcir::enter(&mut ctx, 0x3300, 0x3300, enter_tramp);
+    assert_eq!(pc, TARGET);
     assert_eq!(ctx.depth, 3, "ctx.depth must be restored on CallbackJump");
     assert_eq!(
         ctx.jump_frame, 0,

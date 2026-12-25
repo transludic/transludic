@@ -237,6 +237,20 @@ pub fn enter_with_flags(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32
 
 #[inline(always)]
 fn run(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
+    #[cfg(not(target_family = "wasm"))]
+    struct CallbackArm(*mut u32);
+    #[cfg(not(target_family = "wasm"))]
+    impl Drop for CallbackArm {
+        #[inline(always)]
+        fn drop(&mut self) {
+            unsafe { *self.0 -= 1 };
+        }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    let _arm = {
+        ctx.callback_unwind_depth += 1;
+        CallbackArm(&raw mut ctx.callback_unwind_depth)
+    };
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { t(st, mem, entry) };
@@ -273,7 +287,29 @@ pub fn enter_body(
     } else {
         0
     };
-    ctx.depth += 1;
+    #[cfg(not(target_family = "wasm"))]
+    struct EnterGuard(*mut u32, *mut u32, u32);
+    #[cfg(not(target_family = "wasm"))]
+    impl Drop for EnterGuard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            unsafe {
+                *self.0 = self.2;
+                *self.1 -= 1;
+            }
+        }
+    }
+    let saved_depth = ctx.depth;
+    ctx.depth = saved_depth + 1;
+    #[cfg(not(target_family = "wasm"))]
+    let _guard = {
+        ctx.callback_unwind_depth += 1;
+        EnterGuard(
+            &raw mut ctx.depth,
+            &raw mut ctx.callback_unwind_depth,
+            saved_depth,
+        )
+    };
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { enter(st, mem, entry, body) };
@@ -287,7 +323,10 @@ pub fn enter_body(
     } else {
         finish(ctx, entry, r)
     };
-    ctx.depth -= 1;
+    #[cfg(target_family = "wasm")]
+    {
+        ctx.depth = saved_depth;
+    }
     ret
 }
 
@@ -627,10 +666,34 @@ pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) 
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+#[inline(never)]
+fn finish_callback_jump(
+    ctx: &mut Context,
+    saved_depth: u32,
+    payload: Box<dyn std::any::Any + Send>,
+) -> u64 {
+    match payload.downcast::<crate::CallbackJump>() {
+        Ok(jump) => {
+            ctx.depth = saved_depth;
+            ctx.unwinding = false;
+            ctx.jumped = false;
+            ctx.jump_frame = 0;
+            ctx.redirect = 0;
+            crate::exit_kind::pack(EXIT_JUMP, jump.target)
+        }
+        Err(other) => std::panic::resume_unwind(other),
+    }
+}
+
 /// Execute a runtime call (`tcir_call`, `tcir_builtin`, `tcir_jump`, `tcir_leave`,
 /// `tcir_attention`) while armed to catch a `CallbackJump` unwind from a nested guest callback.
 /// On wasm32 (where panic=abort), runs `f` directly without `catch_unwind`.
-#[inline]
+/// `callback_unwind_depth` is maintained once at the `enter`/`enter_body` boundary rather than
+/// incremented/decremented per call, and the catch handler is outlined (`#[cold] #[inline(never)]`)
+/// so the normal path pays zero `callback_unwind_depth` RMWs or extra callee-saved spills.
+#[inline(always)]
 fn catch_callback_jump(ctx: &mut Context, f: impl FnOnce(&mut Context) -> u64) -> u64 {
     #[cfg(target_family = "wasm")]
     {
@@ -638,28 +701,12 @@ fn catch_callback_jump(ctx: &mut Context, f: impl FnOnce(&mut Context) -> u64) -
     }
     #[cfg(not(target_family = "wasm"))]
     {
-        struct DepthGuard(*mut u32);
-        impl Drop for DepthGuard {
-            fn drop(&mut self) {
-                unsafe { *self.0 -= 1 };
-            }
-        }
         let saved_depth = ctx.depth;
-        ctx.callback_unwind_depth += 1;
-        let _guard = DepthGuard(&raw mut ctx.callback_unwind_depth);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ctx))) {
+        let ctx_ptr = ctx as *mut Context;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(unsafe { &mut *ctx_ptr })))
+        {
             Ok(word) => word,
-            Err(payload) => match payload.downcast::<crate::CallbackJump>() {
-                Ok(jump) => {
-                    ctx.depth = saved_depth;
-                    ctx.unwinding = false;
-                    ctx.jumped = false;
-                    ctx.jump_frame = 0;
-                    ctx.redirect = 0;
-                    crate::exit_kind::pack(EXIT_JUMP, jump.target)
-                }
-                Err(other) => std::panic::resume_unwind(other),
-            },
+            Err(payload) => finish_callback_jump(unsafe { &mut *ctx_ptr }, saved_depth, payload),
         }
     }
 }
@@ -875,6 +922,16 @@ pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
     })
 }
 
+#[cold]
+#[inline(never)]
+fn tcir_builtin_attention(ctx: &mut Context, pc: u32) -> u64 {
+    let word = crate::interrupt::serve_attention(ctx, pc);
+    if word != 0 {
+        return word;
+    }
+    left(ctx, pc)
+}
+
 /// Direct Win32 import invocation from a verified IAT call site, bypassing `Context::dispatch`
 /// hash lookup and `func_cache` probing while preserving depth/interrupt serving,
 /// `BUILTIN_HOOK`, `code_epoch`, `eip_context`, redirects, and `unwinding`.
@@ -892,10 +949,7 @@ pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u6
             && pc != 0
             && ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0
         {
-            let word = crate::interrupt::serve_attention(ctx, pc);
-            if word != 0 {
-                return word;
-            }
+            return tcir_builtin_attention(ctx, pc);
         }
         left(ctx, pc)
     })
