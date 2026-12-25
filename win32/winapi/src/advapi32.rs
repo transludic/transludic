@@ -4,26 +4,61 @@ use runtime::Context;
 pub type HKEY = u32;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_BAD_PATHNAME: u32 = 161;
 const ERROR_MORE_DATA: u32 = 234;
+const ERROR_KEY_DELETED: u32 = 1018;
+const ERROR_CHILD_MUST_BE_VOLATILE: u32 = 1021;
+const ERROR_UNSUPPORTED_TYPE: u32 = 1630;
+const REG_OPTION_VOLATILE: u32 = 1;
+/// Synthetic non-zero FILETIME returned by RegQueryInfoKey / RegEnumKeyEx.
+const SYNTHETIC_LAST_WRITE: u64 = 0x01d0_0000_0000_0000;
 
 /// A registry to read from, empty unless a program brings one: THESEUS_REGISTRY names a text
 /// file of values, one per line, tab-separated: `<key path>\t<value name>\t<type>\t<data>`,
-/// where the key path starts with HKLM, HKCU, HKCR or HKU, the type is sz, expand_sz or dword
-/// (decimal, or hex after 0x), and `#` starts a comment line; the file is UTF-8. Keys and value
-/// names are found case-insensitively (Unicode case folding). Text values are kept as UTF-16, as
-/// Windows keeps them; the A functions convert through the ANSI code page (Windows-1252). Without
-/// the file every key is missing, which some games depend on (Red Alert's Westwood Chat lookup).
+/// where the key path starts with HKLM, HKCU, HKCR, HKU or HKCC, the type is sz, expand_sz or
+/// dword (decimal, or hex after 0x), and `#` starts a comment line; the file is UTF-8. Keys and
+/// value names are found case-insensitively (Unicode case folding). Text values are kept as
+/// UTF-16, as Windows keeps them; the A functions convert through the ANSI code page
+/// (Windows-1252).
 mod registry {
     use std::{collections::HashMap, sync::Mutex};
 
-    use super::HKEY;
+    use super::{
+        ERROR_ACCESS_DENIED, ERROR_CHILD_MUST_BE_VOLATILE, ERROR_FILE_NOT_FOUND,
+        ERROR_INVALID_HANDLE, ERROR_KEY_DELETED, HKEY,
+    };
+
+    #[derive(Clone, Default)]
+    pub(super) struct ValueEntry {
+        pub(super) name: String,
+        pub(super) ty: u32,
+        pub(super) data: Vec<u8>,
+    }
+
+    #[derive(Clone, Default)]
+    struct KeyEntry {
+        /// Original-case leaf name (e.g. "Software").
+        name: String,
+        class: String,
+        volatile: bool,
+        values: HashMap<String, ValueEntry>,
+    }
+
+    #[derive(Clone)]
+    struct OpenKey {
+        path: String,
+        deleted: bool,
+    }
 
     #[derive(Default)]
     struct Registry {
-        /// Folded key path -> folded value name (see fold) -> (REG_* type, data; text as UTF-16LE).
-        keys: HashMap<String, HashMap<String, (u32, Vec<u8>)>>,
-        /// Open handles: the key path each stands for.
-        open: HashMap<HKEY, String>,
+        /// Folded key path -> KeyEntry.
+        keys: HashMap<String, KeyEntry>,
+        /// Open handles: the key path each stands for (and whether deleted while open).
+        open: HashMap<HKEY, OpenKey>,
         next: HKEY,
     }
 
@@ -31,7 +66,8 @@ mod registry {
 
     fn load() -> Registry {
         let mut r = Registry {
-            next: 0x5e00_0001,
+            // Multiple of 4 so bit 1 (Wine's IS_HKCR) is never set on open handles.
+            next: 0x5e00_0004,
             ..Default::default()
         };
         if let Some(path) = host::env_var("THESEUS_REGISTRY") {
@@ -62,6 +98,16 @@ mod registry {
             r.parse(&text);
             log::info!("registry: {} keys from {path}", r.keys.len());
         }
+        // Standard empty Windows base keys present on every installation.
+        for base in [
+            "HKLM\\Software",
+            "HKCU\\Software",
+            "HKCR\\CLSID",
+            "HKU\\.DEFAULT",
+            "HKCC\\Software",
+        ] {
+            r.ensure_path(base, "", false);
+        }
         r
     }
 
@@ -75,6 +121,32 @@ mod registry {
     }
 
     impl Registry {
+        /// Ensure `raw_path` and every ancestor above it exist in `self.keys`.
+        fn ensure_path(&mut self, raw_path: &str, class: &str, volatile: bool) {
+            let mut cur = String::new();
+            let parts: Vec<&str> = raw_path.split('\\').filter(|p| !p.is_empty()).collect();
+            let last_idx = parts.len().saturating_sub(1);
+            for (i, part) in parts.iter().enumerate() {
+                if !cur.is_empty() {
+                    cur.push('\\');
+                }
+                cur.push_str(&super::fold(part));
+                let entry = self.keys.entry(cur.clone()).or_insert_with(|| KeyEntry {
+                    name: (*part).to_string(),
+                    class: if i == last_idx {
+                        class.to_string()
+                    } else {
+                        String::new()
+                    },
+                    volatile,
+                    values: HashMap::new(),
+                });
+                if i == last_idx && entry.class.is_empty() && !class.is_empty() {
+                    entry.class = class.to_string();
+                }
+            }
+        }
+
         /// Add the values of a registry file's text (format above); bad lines are logged and
         /// skipped.
         fn parse(&mut self, text: &str) {
@@ -109,26 +181,86 @@ mod registry {
                         continue;
                     }
                 };
+                self.ensure_path(key, "", false);
                 self.keys
                     .entry(super::fold(key))
                     .or_default()
-                    .insert(super::fold(name), (ty, bytes));
+                    .values
+                    .insert(
+                        super::fold(name),
+                        ValueEntry {
+                            name: name.to_string(),
+                            ty,
+                            data: bytes,
+                        },
+                    );
             }
         }
 
-        /// The key path a handle stands for: a root key's, or an opened one's.
+        fn alloc_handle(&mut self, path: String) -> HKEY {
+            if self.next == 0 {
+                self.next = 0x5e00_0004;
+            }
+            let h = self.next;
+            self.next = self.next.wrapping_add(4);
+            self.open.insert(
+                h,
+                OpenKey {
+                    path,
+                    deleted: false,
+                },
+            );
+            h
+        }
+
+        /// The key path a handle stands for: Ok(path), Err(ERROR_KEY_DELETED), or
+        /// Err(ERROR_INVALID_HANDLE).
+        fn resolve(&self, h: HKEY) -> Result<String, u32> {
+            if let Some(s) = root(h) {
+                return Ok(s.to_string());
+            }
+            match self.open.get(&h) {
+                Some(ok) if ok.deleted => Err(ERROR_KEY_DELETED),
+                Some(ok) => Ok(ok.path.clone()),
+                None => Err(ERROR_INVALID_HANDLE),
+            }
+        }
+
         fn path(&self, h: HKEY) -> Option<String> {
-            match root(h) {
-                Some(s) => Some(s.to_string()),
-                None => self.open.get(&h).cloned(),
-            }
+            self.resolve(h).ok()
         }
 
-        fn value(&self, key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
-            let path = self.path(key)?;
-            let v = self.keys.get(&path)?.get(&super::fold(name)).cloned();
+        fn value(&self, key: HKEY, name: &str) -> Result<Option<(u32, Vec<u8>)>, u32> {
+            let path = self.resolve(key)?;
+            let v = self
+                .keys
+                .get(&path)
+                .and_then(|k| k.values.get(&super::fold(name)))
+                .map(|e| (e.ty, e.data.clone()));
             log::debug!("registry: {path}\\{name}: {}", v.is_some());
-            v
+            Ok(v)
+        }
+
+        fn direct_subkeys(&self, base: &str) -> Vec<(String, String)> {
+            let prefix = format!("{base}\\");
+            let mut out: Vec<(String, String)> = self
+                .keys
+                .iter()
+                .filter_map(|(k, entry)| {
+                    let rest = k.strip_prefix(&prefix)?;
+                    if rest.is_empty() || rest.contains('\\') {
+                        return None;
+                    }
+                    let name = if entry.name.is_empty() {
+                        rest.to_string()
+                    } else {
+                        entry.name.clone()
+                    };
+                    Some((name, entry.class.clone()))
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
         }
     }
 
@@ -137,103 +269,133 @@ mod registry {
         f(guard.get_or_insert_with(load))
     }
 
-    fn root(h: HKEY) -> Option<&'static str> {
+    pub(super) fn root(h: HKEY) -> Option<&'static str> {
         Some(match h {
             0x8000_0000 => "HKCR",
             0x8000_0001 => "HKCU",
             0x8000_0002 => "HKLM",
             0x8000_0003 => "HKU",
+            0x8000_0005 => "HKCC",
             _ => return None,
         })
     }
 
-    /// Whether `key` is a root or an open key.
-    pub fn valid(key: HKEY) -> bool {
-        with(|r| r.path(key).is_some())
+    /// Resolve a handle's validity: Ok(()) if live, Err(ERROR_KEY_DELETED) if deleted while open,
+    /// Err(ERROR_INVALID_HANDLE) otherwise.
+    pub fn check_handle(key: HKEY) -> Result<(), u32> {
+        with(|r| r.resolve(key).map(|_| ()))
     }
 
-    /// Open `sub` under `parent`: a handle if the key, or a key below it, has values.
+    /// Open `sub` under `parent`: a handle if the key, or a key below it, exists.
     pub fn open(parent: HKEY, sub: &str) -> Option<HKEY> {
         with(|r| {
             let base = r.path(parent)?;
-            let sub = super::fold(sub.trim_matches('\\'));
-            let path = if sub.is_empty() {
+            let trimmed = sub.trim_matches('\\');
+            let path = if trimmed.is_empty() {
                 base
             } else {
-                format!("{base}\\{sub}")
+                format!("{base}\\{}", super::fold(trimmed))
             };
             let prefix = format!("{path}\\");
-            let found = r.keys.keys().any(|k| *k == path || k.starts_with(&prefix));
+            let found = root(parent).is_some() && trimmed.is_empty()
+                || r.keys.keys().any(|k| *k == path || k.starts_with(&prefix));
             log::debug!("registry: open {path}: {found}");
             if !found {
                 return None;
             }
-            let h = r.next;
-            r.next += 1;
-            r.open.insert(h, path);
-            Some(h)
+            Some(r.alloc_handle(path))
         })
     }
 
-    /// Create `sub` under `parent` (or open it): its handle, and whether it existed. Created
-    /// keys and values set (set_value) live in memory for the run; nothing is written back.
-    pub fn create(parent: HKEY, sub: &str) -> Option<(HKEY, bool)> {
+    /// Create `sub` under `parent` (or open it): Ok((handle, existed)) or Err(win32 error).
+    pub fn create_with_opts(
+        parent: HKEY,
+        sub: &str,
+        class: &str,
+        volatile: bool,
+    ) -> Result<(HKEY, bool), u32> {
         with(|r| {
-            let base = r.path(parent)?;
-            let sub = super::fold(sub.trim_matches('\\'));
-            let path = if sub.is_empty() {
-                base
+            let base = r.resolve(parent)?;
+            let trimmed = sub.trim_end_matches('\\');
+            let path = if trimmed.is_empty() {
+                base.clone()
             } else {
-                format!("{base}\\{sub}")
+                format!("{base}\\{}", super::fold(trimmed))
             };
             let prefix = format!("{path}\\");
             let existed = r.keys.keys().any(|k| *k == path || k.starts_with(&prefix));
-            r.keys.entry(path.clone()).or_default();
-            let h = r.next;
-            r.next += 1;
-            r.open.insert(h, path);
-            Some((h, existed))
+            if !existed {
+                // Creating a non-volatile subkey under a volatile parent is forbidden on Windows.
+                let parent_volatile = r.keys.get(&base).is_some_and(|k| k.volatile);
+                if parent_volatile && !volatile {
+                    return Err(ERROR_CHILD_MUST_BE_VOLATILE);
+                }
+                let raw = if trimmed.is_empty() {
+                    base
+                } else {
+                    format!("{base}\\{trimmed}")
+                };
+                r.ensure_path(&raw, class, volatile);
+            }
+            let h = r.alloc_handle(path);
+            Ok((h, existed))
         })
     }
 
-    /// Delete `sub` under `parent` with its values (in memory, see create); false if it
-    /// doesn't exist or has subkeys (RegDeleteKey deletes leaves only).
-    pub fn delete(parent: HKEY, sub: &str) -> bool {
+    pub fn create(parent: HKEY, sub: &str) -> Option<(HKEY, bool)> {
+        create_with_opts(parent, sub, "", false).ok()
+    }
+
+    /// Delete `sub` under `parent` with its values (in memory, see create).
+    pub fn delete(parent: HKEY, sub: &str) -> u32 {
         with(|r| {
-            let Some(base) = r.path(parent) else {
-                return false;
+            let base = match r.resolve(parent) {
+                Ok(p) => p,
+                Err(e) => return e,
             };
-            let sub = super::fold(sub.trim_matches('\\'));
-            let path = format!("{base}\\{sub}");
+            let trimmed = sub.trim_matches('\\');
+            let path = if trimmed.is_empty() {
+                if root(parent).is_some() {
+                    return ERROR_ACCESS_DENIED;
+                }
+                base
+            } else {
+                format!("{base}\\{}", super::fold(trimmed))
+            };
             let prefix = format!("{path}\\");
             if r.keys.keys().any(|k| k.starts_with(&prefix)) {
-                return false;
+                return ERROR_ACCESS_DENIED;
             }
-            r.keys.remove(&path).is_some()
+            if r.keys.remove(&path).is_none() {
+                return ERROR_FILE_NOT_FOUND;
+            }
+            for open in r.open.values_mut() {
+                if open.path == path {
+                    open.deleted = true;
+                }
+            }
+            0
         })
     }
 
-    /// Delete a value of an opened key: None for an unknown handle, Some(false) for a value
-    /// it doesn't have.
-    pub fn delete_value(key: HKEY, name: &str) -> Option<bool> {
+    /// Delete a value of an opened key: Err(win32 error) for bad/deleted handle, Ok(false) for
+    /// a value it doesn't have.
+    pub fn delete_value(key: HKEY, name: &str) -> Result<bool, u32> {
         with(|r| {
-            let path = r.path(key)?;
-            Some(
-                r.keys
-                    .get_mut(&path)
-                    .is_some_and(|v| v.remove(&super::fold(name)).is_some()),
-            )
+            let path = r.resolve(key)?;
+            Ok(r.keys
+                .get_mut(&path)
+                .is_some_and(|k| k.values.remove(&super::fold(name)).is_some()))
         })
     }
 
-    /// Set a value of an opened key (in memory, see create); false for an unknown handle.
-    pub fn set_value(key: HKEY, name: &str, ty: u32, data: Vec<u8>) -> bool {
+    /// Set a value of an opened key (in memory, see create).
+    pub fn set_value(key: HKEY, name: &str, ty: u32, data: Vec<u8>) -> u32 {
         with(|r| {
-            let Some(path) = r.path(key) else {
-                return false;
+            let path = match r.resolve(key) {
+                Ok(p) => p,
+                Err(e) => return e,
             };
-            // Less than Windows does: nothing outlives the run. Within the run the value reads
-            // back as on Windows, so a soft kind (strict runs go on: review of 7f4899d9).
             crate::faked::faked!(
                 kind: "differs",
                 "advapi32",
@@ -243,21 +405,82 @@ mod registry {
                 "registry: set {path}\\{name} (type {ty}, {} bytes)",
                 data.len()
             );
-            r.keys
-                .entry(path)
-                .or_default()
-                .insert(super::fold(name), (ty, data));
-            true
+            r.keys.entry(path).or_default().values.insert(
+                super::fold(name),
+                ValueEntry {
+                    name: name.to_string(),
+                    ty,
+                    data,
+                },
+            );
+            0
         })
     }
 
     /// A value of an opened key, or of a root key (HKEY_LOCAL_MACHINE...) itself.
-    pub fn value(key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
+    pub fn value_checked(key: HKEY, name: &str) -> Result<Option<(u32, Vec<u8>)>, u32> {
         with(|r| r.value(key, name))
     }
 
-    pub fn close(key: HKEY) {
-        with(|r| r.open.remove(&key));
+    pub fn value(key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
+        value_checked(key, name).ok().flatten()
+    }
+
+    /// Direct child subkeys of `key`: Ok(vec of (name, class)) or Err(win32 error).
+    pub fn subkeys(key: HKEY) -> Result<Vec<(String, String)>, u32> {
+        with(|r| {
+            let path = r.resolve(key)?;
+            Ok(r.direct_subkeys(&path))
+        })
+    }
+
+    /// Key metadata for RegQueryInfoKey: Ok((class, subkeys, values)) or Err(win32 error).
+    pub fn info(key: HKEY) -> Result<(String, Vec<(String, String)>, Vec<ValueEntry>), u32> {
+        with(|r| {
+            let path = r.resolve(key)?;
+            let subs = r.direct_subkeys(&path);
+            let (class, mut vals) = match r.keys.get(&path) {
+                Some(entry) => (
+                    entry.class.clone(),
+                    entry.values.values().cloned().collect::<Vec<_>>(),
+                ),
+                None => (String::new(), Vec::new()),
+            };
+            vals.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok((class, subs, vals))
+        })
+    }
+
+    /// Values of `key` in deterministic order for RegEnumValue.
+    pub fn values(key: HKEY) -> Result<Vec<ValueEntry>, u32> {
+        with(|r| {
+            let path = r.resolve(key)?;
+            let mut vals: Vec<ValueEntry> = r
+                .keys
+                .get(&path)
+                .map(|k| k.values.values().cloned().collect())
+                .unwrap_or_default();
+            vals.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(vals)
+        })
+    }
+
+    /// Close a key handle: ERROR_INVALID_HANDLE for NULL/unknown, 0 for predefined roots
+    /// (>= 0x8000_0000, Wine: dlls/kernelbase/registry.c RegCloseKey) or open handles.
+    pub fn close(key: HKEY) -> u32 {
+        if key == 0 {
+            return ERROR_INVALID_HANDLE;
+        }
+        if key >= 0x8000_0000 {
+            return 0;
+        }
+        with(|r| {
+            if r.open.remove(&key).is_some() {
+                0
+            } else {
+                ERROR_INVALID_HANDLE
+            }
+        })
     }
 
     #[cfg(test)]
@@ -276,9 +499,11 @@ mod registry {
                 "HKLM\\Software\\Game\tJunk\tdword\tlots\n",
                 "HKLM\\Software\\Game\tNeg\tdword\t-1\n",
             ));
-            let game = &r.keys["HKLM\\SOFTWARE\\GAME"];
-            assert_eq!(game["DEC"], (4, 42u32.to_le_bytes().to_vec()));
-            assert_eq!(game["HEX"], (4, 0x1fu32.to_le_bytes().to_vec()));
+            let game = &r.keys["HKLM\\SOFTWARE\\GAME"].values;
+            assert_eq!(game["DEC"].ty, 4);
+            assert_eq!(game["DEC"].data, 42u32.to_le_bytes().to_vec());
+            assert_eq!(game["HEX"].ty, 4);
+            assert_eq!(game["HEX"].data, 0x1fu32.to_le_bytes().to_vec());
             assert!(!game.contains_key("JUNK"));
             assert!(!game.contains_key("NEG"));
             // HKEY_LOCAL_MACHINE itself.
@@ -286,10 +511,19 @@ mod registry {
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
-            assert_eq!(r.value(0x8000_0002, "rootvalue"), Some((1, text)));
-            assert_eq!(r.value(0x8000_0001, "rootvalue"), None); // HKCU
-            r.open.insert(7, "HKLM\\SOFTWARE\\GAME".into());
-            assert_eq!(r.value(7, "HEX"), Some((4, 0x1fu32.to_le_bytes().to_vec())));
+            assert_eq!(r.value(0x8000_0002, "rootvalue"), Ok(Some((1, text))));
+            assert_eq!(r.value(0x8000_0001, "rootvalue"), Ok(None)); // HKCU
+            r.open.insert(
+                8,
+                OpenKey {
+                    path: "HKLM\\SOFTWARE\\GAME".into(),
+                    deleted: false,
+                },
+            );
+            assert_eq!(
+                r.value(8, "HEX"),
+                Ok(Some((4, 0x1fu32.to_le_bytes().to_vec())))
+            );
         }
     }
 }
@@ -339,10 +573,10 @@ pub fn value_of(root: HKEY, sub: &str, name: &str) -> Option<(u32, Vec<u8>)> {
     v
 }
 
+// Wine: dlls/kernelbase/registry.c RegCloseKey (NULL or unknown handle -> ERROR_INVALID_HANDLE)
 #[win32_derive::dllexport]
 pub fn RegCloseKey(_ctx: &mut Context, hKey: HKEY) -> u32 /* WIN32_ERROR */ {
-    registry::close(hKey);
-    0
+    registry::close(hKey)
 }
 
 /// GetUserNameA: the user's name ("user") and its size with the NUL in *pcbBuffer; a buffer
@@ -379,8 +613,8 @@ pub fn RegCreateKeyExW(
     hKey: HKEY,
     lpSubKey: u32, /* WSTR */
     _Reserved: u32,
-    _lpClass: u32,              /* WSTR */
-    _dwOptions: u32,            /* REG_OPEN_CREATE_OPTIONS */
+    lpClass: u32,               /* WSTR */
+    dwOptions: u32,             /* REG_OPEN_CREATE_OPTIONS */
     _samDesired: u32,           /* REG_SAM_FLAGS */
     _lpSecurityAttributes: u32, /* SECURITY_ATTRIBUTES */
     phkResult: HKEY,
@@ -391,6 +625,8 @@ pub fn RegCreateKeyExW(
         "RegCreateKeyExW",
         hKey,
         (lpSubKey, wide_arg),
+        (lpClass, wide_arg),
+        dwOptions,
         _Reserved,
         phkResult,
         lpdwDisposition,
@@ -476,16 +712,143 @@ fn put(ctx: &mut Context, ptr: crate::Ptr<u32>, value: u32) {
     }
 }
 
-/// There is no registry: every key is empty. Red Alert looks for Westwood Chat (Internet Game)
-/// and modems by listing a root key's subkeys (Get_Registry_Sub_Key: RegQueryInfoKey, then
-/// RegEnumKeyEx for each), and finds none.
+/// Encode a Rust string to ANSI (Windows-1252) bytes without trailing NUL.
+fn str_to_ansi(s: &str) -> Vec<u8> {
+    s.encode_utf16()
+        .map(crate::kernel32::unicode_to_cp1252_best_fit)
+        .collect()
+}
+
+/// Encode a Rust string to UTF-16 code units without trailing NUL.
+fn str_to_wide_units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// Write a NUL-terminated ANSI or UTF-16 string into `buf` with capacity `*cch` units.
+/// Updates `*cch` to the length in units (excluding NUL) on success, or returns ERROR_MORE_DATA.
+fn write_reg_name(
+    ctx: &mut Context,
+    buf: u32,
+    cch_ptr: u32,
+    s: &str,
+    wide: bool,
+    write_len_on_overflow: bool,
+) -> u32 {
+    if cch_ptr == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let cap = ctx.memory.read::<u32>(cch_ptr) as usize;
+    if wide {
+        let units = str_to_wide_units(s);
+        let len = units.len();
+        if buf != 0 {
+            if cap <= len {
+                if write_len_on_overflow {
+                    ctx.memory.write::<u32>(cch_ptr, len as u32);
+                }
+                return ERROR_MORE_DATA;
+            }
+            let bytes: Vec<u8> = units
+                .iter()
+                .chain(std::iter::once(&0u16))
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            let _ = crate::guest::write_user(&mut ctx.memory, buf, &bytes);
+        }
+        ctx.memory.write::<u32>(cch_ptr, len as u32);
+    } else {
+        let mut bytes = str_to_ansi(s);
+        let len = bytes.len();
+        if buf != 0 {
+            if cap <= len {
+                if write_len_on_overflow {
+                    ctx.memory.write::<u32>(cch_ptr, len as u32);
+                }
+                return ERROR_MORE_DATA;
+            }
+            bytes.push(0);
+            let _ = crate::guest::write_user(&mut ctx.memory, buf, &bytes);
+        }
+        ctx.memory.write::<u32>(cch_ptr, len as u32);
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_info_key(
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpClass: u32,
+    lpcchClass: u32,
+    lpReserved: u32,
+    lpcSubKeys: crate::Ptr<u32>,
+    lpcbMaxSubKeyLen: crate::Ptr<u32>,
+    lpcbMaxClassLen: crate::Ptr<u32>,
+    lpcValues: crate::Ptr<u32>,
+    lpcbMaxValueNameLen: crate::Ptr<u32>,
+    lpcbMaxValueLen: crate::Ptr<u32>,
+    lpcbSecurityDescriptor: crate::Ptr<u32>,
+    lpftLastWriteTime: u32,
+    wide: bool,
+) -> u32 {
+    if lpReserved != 0 || (lpClass != 0 && lpcchClass == 0) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let (class, subs, vals) = match registry::info(hKey) {
+        Ok(info) => info,
+        Err(e) => return e,
+    };
+    let name_len = |s: &str| -> u32 {
+        if wide {
+            s.encode_utf16().count() as u32
+        } else {
+            str_to_ansi(s).len() as u32
+        }
+    };
+    let max_subkey_len = subs.iter().map(|(n, _)| name_len(n)).max().unwrap_or(0);
+    let max_class_len = subs.iter().map(|(_, c)| name_len(c)).max().unwrap_or(0);
+    let max_val_name_len = vals.iter().map(|v| name_len(&v.name)).max().unwrap_or(0);
+    let max_val_len = vals
+        .iter()
+        .map(|v| {
+            if !wide && is_text(v.ty) {
+                wide_to_ansi(&v.data).len() as u32
+            } else {
+                v.data.len() as u32
+            }
+        })
+        .max()
+        .unwrap_or(0);
+
+    put(ctx, lpcSubKeys, subs.len() as u32);
+    put(ctx, lpcbMaxSubKeyLen, max_subkey_len);
+    put(ctx, lpcbMaxClassLen, max_class_len);
+    put(ctx, lpcValues, vals.len() as u32);
+    put(ctx, lpcbMaxValueNameLen, max_val_name_len);
+    put(ctx, lpcbMaxValueLen, max_val_len);
+    put(ctx, lpcbSecurityDescriptor, 64);
+    if lpftLastWriteTime != 0 {
+        ctx.memory
+            .write::<u64>(lpftLastWriteTime, SYNTHETIC_LAST_WRITE);
+    }
+    if lpcchClass != 0 {
+        let rc = write_reg_name(ctx, lpClass, lpcchClass, &class, wide, true);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    0
+}
+
+/// RegQueryInfoKeyA: queries real subkey/value counts, max lengths, and class from the in-memory registry.
+// Wine: dlls/kernelbase/registry.c RegQueryInfoKeyA
 #[win32_derive::dllexport]
 pub fn RegQueryInfoKeyA(
     ctx: &mut Context,
-    _hKey: HKEY,
+    hKey: HKEY,
     lpClass: crate::Ptr<u8>,
     lpcchClass: crate::Ptr<u32>,
-    _lpReserved: u32,
+    lpReserved: u32,
     lpcSubKeys: crate::Ptr<u32>,
     lpcbMaxSubKeyLen: crate::Ptr<u32>,
     lpcbMaxClassLen: crate::Ptr<u32>,
@@ -495,12 +858,12 @@ pub fn RegQueryInfoKeyA(
     lpcbSecurityDescriptor: crate::Ptr<u32>,
     lpftLastWriteTime: u32, /* FILETIME */
 ) -> u32 /* WIN32_ERROR */ {
-    // An empty class name, if there is room for its terminator.
-    if lpClass.addr != 0 && lpcchClass.addr != 0 && lpcchClass.read(&ctx.memory).unwrap_or(0) > 0 {
-        ctx.memory.write::<u8>(lpClass.addr, 0);
-    }
-    for ptr in [
-        lpcchClass,
+    query_info_key(
+        ctx,
+        hKey,
+        lpClass.addr,
+        lpcchClass.addr,
+        lpReserved,
         lpcSubKeys,
         lpcbMaxSubKeyLen,
         lpcbMaxClassLen,
@@ -508,19 +871,89 @@ pub fn RegQueryInfoKeyA(
         lpcbMaxValueNameLen,
         lpcbMaxValueLen,
         lpcbSecurityDescriptor,
-    ] {
-        put(ctx, ptr, 0);
-    }
-    if lpftLastWriteTime != 0 {
-        ctx.memory.write::<u64>(lpftLastWriteTime, 0);
-    }
-    0 // ERROR_SUCCESS
+        lpftLastWriteTime,
+        false,
+    )
 }
 
-/// RegEnumKeyExA: no key has subkeys here, THESEUS_REGISTRY's included: ERROR_NO_MORE_ITEMS
-/// (faked: Wine enumerates the key's subkeys; issue 1963).
-// provenance: wine-informed dlls/kernelbase/registry.c RegEnumKeyExA
-// Wine: dlls/kernelbase/registry.c RegEnumKeyExA (STATUS_NO_MORE_ENTRIES past the last subkey: ERROR_NO_MORE_ITEMS)
+/// RegQueryInfoKeyW: wide variant of RegQueryInfoKeyA.
+// Wine: dlls/kernelbase/registry.c RegQueryInfoKeyW
+#[win32_derive::dllexport]
+pub fn RegQueryInfoKeyW(
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpClass: crate::Ptr<u16>,
+    lpcchClass: crate::Ptr<u32>,
+    lpReserved: u32,
+    lpcSubKeys: crate::Ptr<u32>,
+    lpcbMaxSubKeyLen: crate::Ptr<u32>,
+    lpcbMaxClassLen: crate::Ptr<u32>,
+    lpcValues: crate::Ptr<u32>,
+    lpcbMaxValueNameLen: crate::Ptr<u32>,
+    lpcbMaxValueLen: crate::Ptr<u32>,
+    lpcbSecurityDescriptor: crate::Ptr<u32>,
+    lpftLastWriteTime: u32, /* FILETIME */
+) -> u32 /* WIN32_ERROR */ {
+    query_info_key(
+        ctx,
+        hKey,
+        lpClass.addr,
+        lpcchClass.addr,
+        lpReserved,
+        lpcSubKeys,
+        lpcbMaxSubKeyLen,
+        lpcbMaxClassLen,
+        lpcValues,
+        lpcbMaxValueNameLen,
+        lpcbMaxValueLen,
+        lpcbSecurityDescriptor,
+        lpftLastWriteTime,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enum_key_ex(
+    ctx: &mut Context,
+    hKey: HKEY,
+    dwIndex: u32,
+    lpName: u32,
+    lpcchName: u32,
+    lpReserved: u32,
+    lpClass: u32,
+    lpcchClass: u32,
+    lpftLastWriteTime: u32,
+    wide: bool,
+) -> u32 {
+    if lpReserved != 0 || lpName == 0 || lpcchName == 0 || (lpClass != 0 && lpcchClass == 0) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let subs = match registry::subkeys(hKey) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let Some((name, class)) = subs.get(dwIndex as usize) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let rc = write_reg_name(ctx, lpName, lpcchName, name, wide, false);
+    if rc != 0 {
+        return rc;
+    }
+    if lpClass != 0 || lpcchClass != 0 {
+        let crc = write_reg_name(ctx, lpClass, lpcchClass, class, wide, true);
+        if crc != 0 {
+            return crc;
+        }
+    }
+    if lpftLastWriteTime != 0 {
+        ctx.memory
+            .write::<u64>(lpftLastWriteTime, SYNTHETIC_LAST_WRITE);
+    }
+    0
+}
+
+/// RegEnumKeyExA: enumerates direct child subkeys of `hKey`.
+// Wine: dlls/kernelbase/registry.c RegEnumKeyExA
 #[win32_derive::dllexport]
 pub fn RegEnumKeyExA(
     ctx: &mut Context,
@@ -528,39 +961,353 @@ pub fn RegEnumKeyExA(
     dwIndex: u32,
     lpName: u32,
     lpcchName: u32,
-    _lpReserved: u32,
-    _lpClass: u32,
-    _lpcchClass: u32,
-    _lpftLastWriteTime: u32,
+    lpReserved: u32,
+    lpClass: u32,
+    lpcchClass: u32,
+    lpftLastWriteTime: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    // *lpcchName, the name buffer's size in characters.
-    let name_len = crate::guest::user_bytes(&ctx.memory, lpcchName, 4)
-        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-        .map(u32::from_le_bytes);
-    enum_key(hKey, dwIndex, lpName, name_len)
+    enum_key_ex(
+        ctx,
+        hKey,
+        dwIndex,
+        lpName,
+        lpcchName,
+        lpReserved,
+        lpClass,
+        lpcchClass,
+        lpftLastWriteTime,
+        false,
+    )
 }
 
-/// RegEnumKeyExA's enumeration, given the name buffer and its size in characters (RegEnumKeyA
-/// passes its cchName, RegEnumKeyExA *lpcchName): there is no subkey to write into it.
-fn enum_key(hKey: HKEY, dwIndex: u32, lpName: u32, name_len: Option<u32>) -> u32 {
-    let _ = (hKey, dwIndex, lpName, name_len);
-    crate::faked::faked!(
-        "advapi32",
-        "RegEnumKeyExA/RegEnumKeyA: every key has no subkeys, THESEUS_REGISTRY's included: ERROR_NO_MORE_ITEMS (Wine enumerates them; issue 1963)"
-    );
-    ERROR_NO_MORE_ITEMS
+/// RegEnumKeyExW: wide variant of RegEnumKeyExA.
+// Wine: dlls/kernelbase/registry.c RegEnumKeyExW
+#[win32_derive::dllexport]
+pub fn RegEnumKeyExW(
+    ctx: &mut Context,
+    hKey: HKEY,
+    dwIndex: u32,
+    lpName: u32,
+    lpcchName: u32,
+    lpReserved: u32,
+    lpClass: u32,
+    lpcchClass: u32,
+    lpftLastWriteTime: u32,
+) -> u32 /* WIN32_ERROR */ {
+    enum_key_ex(
+        ctx,
+        hKey,
+        dwIndex,
+        lpName,
+        lpcchName,
+        lpReserved,
+        lpClass,
+        lpcchClass,
+        lpftLastWriteTime,
+        true,
+    )
 }
 
-/// There is no registry: no value exists.
+#[allow(clippy::too_many_arguments)]
+fn enum_value(
+    ctx: &mut Context,
+    hKey: HKEY,
+    dwIndex: u32,
+    lpValueName: u32,
+    lpcchValueName: u32,
+    lpReserved: u32,
+    lpType: u32,
+    lpData: u32,
+    lpcbData: u32,
+    wide: bool,
+) -> u32 {
+    if lpReserved != 0 || lpValueName == 0 || lpcchValueName == 0 || (lpData != 0 && lpcbData == 0)
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let vals = match registry::values(hKey) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Some(entry) = vals.get(dwIndex as usize) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let data: Vec<u8> = if !wide && is_text(entry.ty) {
+        wide_to_ansi(&entry.data)
+    } else {
+        entry.data.clone()
+    };
+    let cap_data = if lpcbData != 0 {
+        ctx.memory.read::<u32>(lpcbData) as usize
+    } else {
+        0
+    };
+    if lpType != 0 {
+        ctx.memory.write::<u32>(lpType, entry.ty);
+    }
+    if lpcbData != 0 {
+        ctx.memory.write::<u32>(lpcbData, data.len() as u32);
+    }
+    // Check name capacity first.
+    let name_units = if wide {
+        entry.name.encode_utf16().count()
+    } else {
+        str_to_ansi(&entry.name).len()
+    };
+    let cap_name = ctx.memory.read::<u32>(lpcchValueName) as usize;
+    if cap_name <= name_units {
+        if !wide {
+            // Wine: RegEnumValueA leaves *lpcchValueName as needed or original on overflow.
+            ctx.memory.write::<u32>(lpcchValueName, name_units as u32);
+        }
+        return ERROR_MORE_DATA;
+    }
+    if lpData != 0 && cap_data < data.len() {
+        let _ = write_reg_name(ctx, lpValueName, lpcchValueName, &entry.name, wide, false);
+        return ERROR_MORE_DATA;
+    }
+    let _ = write_reg_name(ctx, lpValueName, lpcchValueName, &entry.name, wide, false);
+    if lpData != 0 && !data.is_empty() {
+        let _ = crate::guest::write_user(&mut ctx.memory, lpData, &data);
+    }
+    0
+}
+
+/// RegEnumValueA: enumerates values of `hKey`.
+// Wine: dlls/kernelbase/registry.c RegEnumValueA
+#[win32_derive::dllexport]
+pub fn RegEnumValueA(
+    ctx: &mut Context,
+    hKey: HKEY,
+    dwIndex: u32,
+    lpValueName: u32,
+    lpcchValueName: u32,
+    lpReserved: u32,
+    lpType: u32,
+    lpData: u32,
+    lpcbData: u32,
+) -> u32 {
+    enum_value(
+        ctx,
+        hKey,
+        dwIndex,
+        lpValueName,
+        lpcchValueName,
+        lpReserved,
+        lpType,
+        lpData,
+        lpcbData,
+        false,
+    )
+}
+
+/// RegEnumValueW: wide variant of RegEnumValueA.
+// Wine: dlls/kernelbase/registry.c RegEnumValueW
+#[win32_derive::dllexport]
+pub fn RegEnumValueW(
+    ctx: &mut Context,
+    hKey: HKEY,
+    dwIndex: u32,
+    lpValueName: u32,
+    lpcchValueName: u32,
+    lpReserved: u32,
+    lpType: u32,
+    lpData: u32,
+    lpcbData: u32,
+) -> u32 {
+    enum_value(
+        ctx,
+        hKey,
+        dwIndex,
+        lpValueName,
+        lpcchValueName,
+        lpReserved,
+        lpType,
+        lpData,
+        lpcbData,
+        true,
+    )
+}
+
+fn query_legacy_value(
+    ctx: &mut Context,
+    hKey: HKEY,
+    sub: &str,
+    lpData: u32,
+    lpcbData: u32,
+    wide: bool,
+) -> u32 {
+    if hKey == 0 {
+        return ERROR_INVALID_HANDLE;
+    }
+    if lpData != 0 && lpcbData == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let (target, owned) = if sub.is_empty() {
+        if let Err(e) = registry::check_handle(hKey) {
+            return e;
+        }
+        (hKey, false)
+    } else {
+        match registry::open(hKey, sub) {
+            Some(h) => (h, true),
+            None => return ERROR_FILE_NOT_FOUND,
+        }
+    };
+    let ret = match registry::value_checked(target, "") {
+        Ok(Some((ty, raw))) => {
+            let data = if !wide && is_text(ty) {
+                wide_to_ansi(&raw)
+            } else {
+                raw
+            };
+            if lpcbData != 0 {
+                let room = ctx.memory.read::<u32>(lpcbData) as usize;
+                ctx.memory.write::<u32>(lpcbData, data.len() as u32);
+                if lpData != 0 {
+                    if room < data.len() {
+                        ERROR_MORE_DATA
+                    } else {
+                        let _ = crate::guest::write_user(&mut ctx.memory, lpData, &data);
+                        0
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        Ok(None) => {
+            // Default value on an existing key with no default value is an empty string (1 or 2 bytes).
+            let empty: &[u8] = if wide { &[0, 0] } else { &[0] };
+            if lpcbData != 0 {
+                let room = ctx.memory.read::<u32>(lpcbData) as usize;
+                ctx.memory.write::<u32>(lpcbData, empty.len() as u32);
+                if lpData != 0 {
+                    if room < empty.len() {
+                        ERROR_MORE_DATA
+                    } else {
+                        let _ = crate::guest::write_user(&mut ctx.memory, lpData, empty);
+                        0
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        Err(e) => e,
+    };
+    if owned {
+        registry::close(target);
+    }
+    ret
+}
+
+/// RegQueryValueA: legacy API reading the default value of `hKey` or `lpSubKey`.
+// Wine: dlls/advapi32/registry.c RegQueryValueA
 #[win32_derive::dllexport]
 pub fn RegQueryValueA(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _lpSubKey: u32,
-    _lpData: u32,
-    _lpcbData: u32,
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32,
+    lpData: u32,
+    lpcbData: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    ERROR_FILE_NOT_FOUND
+    let sub = ansi_arg(ctx, lpSubKey);
+    query_legacy_value(ctx, hKey, &sub, lpData, lpcbData, false)
+}
+
+/// RegQueryValueW: wide legacy API reading the default value of `hKey` or `lpSubKey`.
+// Wine: dlls/advapi32/registry.c RegQueryValueW
+#[win32_derive::dllexport]
+pub fn RegQueryValueW(
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32,
+    lpData: u32,
+    lpcbData: u32,
+) -> u32 /* WIN32_ERROR */ {
+    let sub = wide_arg(ctx, lpSubKey);
+    query_legacy_value(ctx, hKey, &sub, lpData, lpcbData, true)
+}
+
+/// RegSetValueA: legacy API setting the default REG_SZ value of `hKey` or `lpSubKey`.
+// Wine: dlls/advapi32/registry.c RegSetValueA (dwType must be REG_SZ, lpData != NULL)
+#[win32_derive::dllexport]
+pub fn RegSetValueA(
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32,
+    dwType: u32,
+    lpData: u32,
+    cbData: u32,
+) -> u32 {
+    let _ = cbData;
+    if dwType != 1 || lpData == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let sub = ansi_arg(ctx, lpSubKey);
+    let (target, owned) = if sub.is_empty() {
+        if let Err(e) = registry::check_handle(hKey) {
+            return e;
+        }
+        (hKey, false)
+    } else {
+        match registry::create_with_opts(hKey, &sub, "", false) {
+            Ok((h, _)) => (h, true),
+            Err(e) => return e,
+        }
+    };
+    let mut ansi = ctx.memory.read_cstr(lpData).to_vec();
+    ansi.push(0);
+    let rc = registry::set_value(target, "", 1, ansi_to_wide(&ansi));
+    if owned {
+        registry::close(target);
+    }
+    rc
+}
+
+/// RegSetValueW: wide legacy API setting the default REG_SZ value of `hKey` or `lpSubKey`.
+// Wine: dlls/advapi32/registry.c RegSetValueW (dwType must be REG_SZ, lpData != NULL)
+#[win32_derive::dllexport]
+pub fn RegSetValueW(
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32,
+    dwType: u32,
+    lpData: u32,
+    cbData: u32,
+) -> u32 {
+    let _ = cbData;
+    if dwType != 1 || lpData == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let sub = wide_arg(ctx, lpSubKey);
+    let (target, owned) = if sub.is_empty() {
+        if let Err(e) = registry::check_handle(hKey) {
+            return e;
+        }
+        (hKey, false)
+    } else {
+        match registry::create_with_opts(hKey, &sub, "", false) {
+            Ok((h, _)) => (h, true),
+            Err(e) => return e,
+        }
+    };
+    let text = wide_arg(ctx, lpData);
+    let bytes: Vec<u8> = text
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let rc = registry::set_value(target, "", 1, bytes);
+    if owned {
+        registry::close(target);
+    }
+    rc
 }
 
 /// RegOpenKeyExA. Keys exist where the registry file (THESEUS_REGISTRY) has values below them;
@@ -611,8 +1358,16 @@ fn open_key(
     phkResult: u32,
     ansi: bool,
 ) -> u32 {
-    // Wine: a root key with no subkey is itself (given somewhere to store it).
-    if phkResult != 0 && sub.is_empty() && (0x8000_0000..=0x8000_0006).contains(&hKey) {
+    // Wine: RegOpenKeyExA(NULL, ...) fails with ERROR_INVALID_HANDLE without modifying *phkResult.
+    if hKey == 0 {
+        if phkResult == 0 && !ansi {
+            return ERROR_INVALID_PARAMETER;
+        }
+        return ERROR_INVALID_HANDLE;
+    }
+    let trimmed = sub.trim_matches('\\');
+    // Wine: a root key with no subkey (or "\\") is itself (given somewhere to store it).
+    if phkResult != 0 && trimmed.is_empty() && registry::root(hKey).is_some() {
         return if store_key(ctx, call, phkResult, hKey) {
             0
         } else {
@@ -622,7 +1377,7 @@ fn open_key(
     // Wine: RegOpenKeyExW refuses a NULL result pointer (ERROR_INVALID_PARAMETER); the A
     // function's NtOpenKeyEx stores through it (a fault: ERROR_NOACCESS, bad_pointer below).
     if phkResult == 0 && !ansi {
-        return 87; // ERROR_INVALID_PARAMETER
+        return ERROR_INVALID_PARAMETER;
     }
     // Wine: Win95 ignores the access mask (!is_version_nt(): MAXIMUM_ALLOWED), in the A function.
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
@@ -632,16 +1387,14 @@ fn open_key(
     } else {
         MAXIMUM_ALLOWED
     };
-    // Wine 12 (tools/wineprobe/advapi32_regopen.c): the server looks the key up before it checks
-    // the access, so a bad handle is ERROR_INVALID_HANDLE and a missing key
-    // ERROR_FILE_NOT_FOUND whatever the access; an existing key opened with no access (or only
-    // the KEY_WOW64_* view bits) is ERROR_ACCESS_DENIED (issues 0635, 0743). *retkey is NULL on
-    // failure.
     if !store_key(ctx, call, phkResult, 0) {
         return crate::guest::ERROR_NOACCESS;
     }
-    if !registry::valid(hKey) {
-        return 6; // ERROR_INVALID_HANDLE
+    if let Err(e) = registry::check_handle(hKey) {
+        return e;
+    }
+    if sub.starts_with('\\') && !trimmed.is_empty() {
+        return ERROR_BAD_PATHNAME;
     }
     let Some(h) = registry::open(hKey, sub) else {
         return ERROR_FILE_NOT_FOUND;
@@ -649,7 +1402,7 @@ fn open_key(
     const KEY_WOW64_MASK: u32 = 0x0300;
     if access & !KEY_WOW64_MASK == 0 {
         registry::close(h);
-        return 5; // ERROR_ACCESS_DENIED
+        return ERROR_ACCESS_DENIED;
     }
     store_key(ctx, call, phkResult, h);
     0
@@ -703,14 +1456,20 @@ fn query_value(
         "RegQueryValueExA"
     };
     if (lpData != 0 && lpcbData == 0) || _lpReserved != 0 {
-        return 87; // ERROR_INVALID_PARAMETER
+        return ERROR_INVALID_PARAMETER;
     }
     // provenance: wine-informed dlls/kernelbase/registry.c get_special_root_hkey (RegQueryValueExA)
     // Wine: get_special_root_hkey(NULL) fails before anything is stored: ERROR_INVALID_HANDLE
     // with *type and *count untouched (a NULL key, as RegOpenKeyExA's failure leaves).
     if hKey == 0 {
-        return 6; // ERROR_INVALID_HANDLE
+        return ERROR_INVALID_HANDLE;
     }
+    // Read caller's buffer length BEFORE writing *lpType (handles aliased lpType == lpcbData).
+    let room = if lpcbData != 0 {
+        ctx.memory.read::<u32>(lpcbData) as usize
+    } else {
+        0
+    };
     if lpType != 0 {
         ctx.memory.write::<u32>(lpType, 0); // REG_NONE
     }
@@ -719,12 +1478,12 @@ fn query_value(
     }
     // provenance: wine-informed dlls/kernelbase/registry.c RegQueryValueExA (NtQueryValueKey on an unopened key)
     // Wine: any other key that isn't open fails in NtQueryValueKey, after the stores above.
-    if !registry::valid(hKey) {
-        return 6; // ERROR_INVALID_HANDLE
-    }
-    let Some((ty, data)) = registry::value(hKey, name) else {
-        return ERROR_FILE_NOT_FOUND;
+    let val = match registry::value_checked(hKey, name) {
+        Ok(Some(v)) => v,
+        Ok(None) => return ERROR_FILE_NOT_FOUND,
+        Err(e) => return e,
     };
+    let (ty, data) = val;
     // The A functions get text in the ANSI code page (Wine: RtlUnicodeToMultiByteN).
     let text = is_text(ty);
     let data: Vec<u8> = if !wide && text {
@@ -738,7 +1497,6 @@ fn query_value(
     if lpcbData == 0 {
         return 0;
     }
-    let room = ctx.memory.read::<u32>(lpcbData) as usize;
     ctx.memory.write::<u32>(lpcbData, data.len() as u32);
     if lpData == 0 {
         return 0;
@@ -820,11 +1578,7 @@ pub fn RegSetValueExW(
         crate::guest::bad_pointer("RegSetValueExW", lpData);
         return crate::guest::ERROR_NOACCESS;
     };
-    if registry::set_value(hKey, &name, dwType, data) {
-        0
-    } else {
-        6 // ERROR_INVALID_HANDLE
-    }
+    registry::set_value(hKey, &name, dwType, data)
 }
 
 #[win32_derive::dllexport]
@@ -893,8 +1647,8 @@ pub fn RegCreateKeyExA(
     hKey: HKEY,
     lpSubKey: u32,
     _Reserved: u32,
-    _lpClass: u32,
-    _dwOptions: u32,
+    lpClass: u32,
+    dwOptions: u32,
     _samDesired: u32,
     _lpSecurityAttributes: u32,
     phkResult: u32,
@@ -905,6 +1659,8 @@ pub fn RegCreateKeyExA(
         "RegCreateKeyExA",
         hKey,
         (lpSubKey, ansi_arg),
+        (lpClass, ansi_arg),
+        dwOptions,
         _Reserved,
         phkResult,
         lpdwDisposition,
@@ -916,11 +1672,14 @@ pub fn RegCreateKeyExA(
 /// ERROR_INVALID_PARAMETER) before the key, and NtCreateKey clears *key before the handle's
 /// check (an invalid one leaves it NULL).
 // Wine: dlls/kernelbase/registry.c RegCreateKeyExW/RegCreateKeyExA
+#[allow(clippy::too_many_arguments)]
 fn create_key(
     ctx: &mut Context,
     call: &str,
     hKey: HKEY,
     sub: (u32, fn(&Context, u32) -> String),
+    class: (u32, fn(&Context, u32) -> String),
+    dwOptions: u32,
     reserved: u32,
     phkResult: u32,
     lpdwDisposition: u32,
@@ -929,22 +1688,28 @@ fn create_key(
         return 1010; // ERROR_BADKEY
     }
     if reserved != 0 {
-        return 87; // ERROR_INVALID_PARAMETER
+        return ERROR_INVALID_PARAMETER;
     }
     // A NULL key fails in get_special_root_hkey before NtCreateKey (nothing stored).
     if hKey == 0 {
-        return 6; // ERROR_INVALID_HANDLE
+        return ERROR_INVALID_HANDLE;
     }
     // NtCreateKey clears *key first (a pointer it can't write faults).
     if !store_key(ctx, call, phkResult, 0) {
         return crate::guest::ERROR_NOACCESS;
     }
-    if !registry::valid(hKey) {
-        return 6; // ERROR_INVALID_HANDLE
+    if let Err(e) = registry::check_handle(hKey) {
+        return e;
     }
     let sub = (sub.1)(ctx, sub.0);
-    let Some((h, existed)) = registry::create(hKey, &sub) else {
-        return 6; // ERROR_INVALID_HANDLE
+    if sub.starts_with('\\') {
+        return ERROR_BAD_PATHNAME;
+    }
+    let class = (class.1)(ctx, class.0);
+    let volatile = dwOptions & REG_OPTION_VOLATILE != 0;
+    let (h, existed) = match registry::create_with_opts(hKey, &sub, &class, volatile) {
+        Ok(res) => res,
+        Err(e) => return e,
     };
     store_key(ctx, call, phkResult, h);
     if lpdwDisposition != 0 {
@@ -956,16 +1721,60 @@ fn create_key(
 }
 
 /// Delete a key (in memory for the run, as created keys are; see registry::create).
-// Wine: dlls/advapi32/registry.c RegDeleteKeyA (RegDeleteKeyExA: a key with subkeys or none
-// is an error; here ERROR_FILE_NOT_FOUND)
+// Wine: dlls/advapi32/registry.c RegDeleteKeyA (NULL subkey -> ERROR_INVALID_PARAMETER;
+// empty subkey deletes hKey itself).
 #[win32_derive::dllexport]
 pub fn RegDeleteKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32) -> u32 /* WIN32_ERROR */ {
-    let sub = ansi_arg(ctx, lpSubKey);
-    if registry::delete(hKey, &sub) {
-        0
-    } else {
-        ERROR_FILE_NOT_FOUND
+    if lpSubKey == 0 {
+        return ERROR_INVALID_PARAMETER;
     }
+    let sub = ansi_arg(ctx, lpSubKey);
+    registry::delete(hKey, &sub)
+}
+
+/// RegDeleteKeyW: wide variant of RegDeleteKeyA.
+// Wine: dlls/advapi32/registry.c RegDeleteKeyW
+#[win32_derive::dllexport]
+pub fn RegDeleteKeyW(ctx: &mut Context, hKey: HKEY, lpSubKey: u32) -> u32 /* WIN32_ERROR */ {
+    if lpSubKey == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let sub = wide_arg(ctx, lpSubKey);
+    registry::delete(hKey, &sub)
+}
+
+/// RegDeleteKeyExA: deletes a key (ignoring WOW64 view flags).
+// Wine: dlls/kernelbase/registry.c RegDeleteKeyExA
+#[win32_derive::dllexport]
+pub fn RegDeleteKeyExA(
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32,
+    _samDesired: u32,
+    Reserved: u32,
+) -> u32 {
+    if Reserved != 0 || lpSubKey == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let sub = ansi_arg(ctx, lpSubKey);
+    registry::delete(hKey, &sub)
+}
+
+/// RegDeleteKeyExW: wide variant of RegDeleteKeyExA.
+// Wine: dlls/kernelbase/registry.c RegDeleteKeyExW
+#[win32_derive::dllexport]
+pub fn RegDeleteKeyExW(
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32,
+    _samDesired: u32,
+    Reserved: u32,
+) -> u32 {
+    if Reserved != 0 || lpSubKey == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let sub = wide_arg(ctx, lpSubKey);
+    registry::delete(hKey, &sub)
 }
 
 /// RegDeleteValueA: a value of an open key goes (in memory, as the key's values are kept);
@@ -975,9 +1784,21 @@ pub fn RegDeleteKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32) -> u32 /* WIN
 pub fn RegDeleteValueA(ctx: &mut Context, hKey: HKEY, lpValueName: u32) -> u32 {
     let name = ansi_arg(ctx, lpValueName);
     match registry::delete_value(hKey, &name) {
-        None => 6, // ERROR_INVALID_HANDLE
-        Some(true) => 0,
-        Some(false) => ERROR_FILE_NOT_FOUND,
+        Err(e) => e,
+        Ok(true) => 0,
+        Ok(false) => ERROR_FILE_NOT_FOUND,
+    }
+}
+
+/// RegDeleteValueW: wide variant of RegDeleteValueA.
+// Wine: dlls/kernelbase/registry.c RegDeleteValueW
+#[win32_derive::dllexport]
+pub fn RegDeleteValueW(ctx: &mut Context, hKey: HKEY, lpValueName: u32) -> u32 {
+    let name = wide_arg(ctx, lpValueName);
+    match registry::delete_value(hKey, &name) {
+        Err(e) => e,
+        Ok(true) => 0,
+        Ok(false) => ERROR_FILE_NOT_FOUND,
     }
 }
 
@@ -986,18 +1807,122 @@ pub fn RegFlushKey(_ctx: &mut Context, _a0: u32) -> u32 {
     0x0
 }
 
+#[allow(clippy::too_many_arguments)]
+fn get_value(
+    ctx: &mut Context,
+    hKey: HKEY,
+    sub: &str,
+    val: &str,
+    dwFlags: u32,
+    pdwType: u32,
+    pvData: u32,
+    pcbData: u32,
+    wide: bool,
+) -> u32 {
+    if hKey == 0 {
+        return ERROR_INVALID_HANDLE;
+    }
+    if pvData != 0 && pcbData == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let (target, owned) = if sub.is_empty() {
+        if let Err(e) = registry::check_handle(hKey) {
+            return e;
+        }
+        (hKey, false)
+    } else {
+        match registry::open(hKey, sub) {
+            Some(h) => (h, true),
+            None => return ERROR_FILE_NOT_FOUND,
+        }
+    };
+    let res = registry::value_checked(target, val);
+    if owned {
+        registry::close(target);
+    }
+    let (ty, raw) = match res {
+        Ok(Some(v)) => v,
+        Ok(None) => return ERROR_FILE_NOT_FOUND,
+        Err(e) => return e,
+    };
+    // RRF_RT_* type filter (low 16 bits; 0 or 0xffff = RRF_RT_ANY allows all).
+    let mask = dwFlags & 0xffff;
+    if mask != 0 && mask != 0xffff {
+        let allowed = match ty {
+            0 => mask & 0x0001 != 0,
+            1 => mask & 0x0002 != 0,
+            2 => mask & 0x0004 != 0,
+            3 => mask & 0x0008 != 0,
+            4 => mask & 0x0010 != 0,
+            7 => mask & 0x0020 != 0,
+            11 => mask & 0x0040 != 0,
+            _ => false,
+        };
+        if !allowed {
+            return ERROR_UNSUPPORTED_TYPE;
+        }
+    }
+    let data = if !wide && is_text(ty) {
+        wide_to_ansi(&raw)
+    } else {
+        raw
+    };
+    if pdwType != 0 {
+        ctx.memory.write::<u32>(pdwType, ty);
+    }
+    if pcbData != 0 {
+        let room = ctx.memory.read::<u32>(pcbData) as usize;
+        ctx.memory.write::<u32>(pcbData, data.len() as u32);
+        if pvData != 0 {
+            if room < data.len() {
+                return ERROR_MORE_DATA;
+            }
+            if !crate::guest::write_user(&mut ctx.memory, pvData, &data) {
+                return crate::guest::ERROR_NOACCESS;
+            }
+        }
+    }
+    0
+}
+
+/// RegGetValueA: retrieves type and data for a registry value, optionally under `lpSubKey`.
+// Wine: dlls/kernelbase/registry.c RegGetValueA
+#[win32_derive::dllexport]
+pub fn RegGetValueA(
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32,
+    lpValue: u32,
+    dwFlags: u32,
+    pdwType: u32,
+    pvData: u32,
+    pcbData: u32,
+) -> u32 {
+    let sub = ansi_arg(ctx, lpSubKey);
+    let val = ansi_arg(ctx, lpValue);
+    get_value(
+        ctx, hKey, &sub, &val, dwFlags, pdwType, pvData, pcbData, false,
+    )
+}
+
+/// RegGetValueW: wide variant of RegGetValueA.
+// Wine: dlls/kernelbase/registry.c RegGetValueW
 #[win32_derive::dllexport]
 pub fn RegGetValueW(
-    _ctx: &mut Context,
-    a0: u32,
-    a1: u32,
-    a2: u32,
-    a3: u32,
-    a4: u32,
-    a5: u32,
-    a6: u32,
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32,
+    lpValue: u32,
+    dwFlags: u32,
+    pdwType: u32,
+    pvData: u32,
+    pcbData: u32,
 ) -> u32 {
-    crate::unimplemented_call!("advapi32!RegGetValueW", 0x2u32, a0, a1, a2, a3, a4, a5, a6)
+    let sub = wide_arg(ctx, lpSubKey);
+    let val = wide_arg(ctx, lpValue);
+    get_value(
+        ctx, hKey, &sub, &val, dwFlags, pdwType, pvData, pcbData, true,
+    )
 }
 
 /// RegSetValueExA: kept in memory for the run (see registry::create).
@@ -1037,11 +1962,7 @@ pub fn RegSetValueExA(
     } else {
         data
     };
-    if registry::set_value(hKey, &name, dwType, data) {
-        0
-    } else {
-        6 // ERROR_INVALID_HANDLE
-    }
+    registry::set_value(hKey, &name, dwType, data)
 }
 
 /// RegOpenKeyA: RegOpenKeyExA with MAXIMUM_ALLOWED (issue 0742: access 0 refused every
@@ -1301,20 +2222,78 @@ pub fn AccessCheck(
     true
 }
 
+// Wine: dlls/advapi32/registry.c RegCreateKeyA (NULL phkResult -> ERROR_INVALID_PARAMETER)
 #[win32_derive::dllexport]
 pub fn RegCreateKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: u32) -> u32 {
+    if phkResult == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
     RegCreateKeyExA(ctx, hKey, lpSubKey, 0, 0, 0, 0, 0, phkResult, 0)
 }
 
-/// RegEnumKeyA: RegEnumKeyExA's enumeration with cchName as the name buffer's size (a key has
-/// no subkeys here: ERROR_NO_MORE_ITEMS, faked; issue 1963).
+// Wine: dlls/advapi32/registry.c RegCreateKeyW (NULL phkResult -> ERROR_INVALID_PARAMETER)
+#[win32_derive::dllexport]
+pub fn RegCreateKeyW(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: u32) -> u32 {
+    if phkResult == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    RegCreateKeyExW(ctx, hKey, lpSubKey, 0, 0, 0, 0, 0, phkResult, 0)
+}
+
+/// RegEnumKeyA: enumerates direct child subkeys of `hKey` using `cchName` as the buffer size.
 // provenance: wine-informed dlls/advapi32/registry.c RegEnumKeyA
-// Wine: dlls/advapi32/registry.c RegEnumKeyA (RegEnumKeyExA(hkey, index, name, &name_len, NULL, ...))
+// Wine: dlls/advapi32/registry.c RegEnumKeyA
 #[win32_derive::dllexport]
 pub fn RegEnumKeyA(ctx: &mut Context, hKey: HKEY, dwIndex: u32, lpName: u32, cchName: u32) -> u32 {
-    let _ = ctx;
-    enum_key(hKey, dwIndex, lpName, Some(cchName))
+    if lpName == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let subs = match registry::subkeys(hKey) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let Some((name, _)) = subs.get(dwIndex as usize) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let mut bytes = str_to_ansi(name);
+    if (cchName as usize) <= bytes.len() {
+        return ERROR_MORE_DATA;
+    }
+    bytes.push(0);
+    let _ = crate::guest::write_user(&mut ctx.memory, lpName, &bytes);
+    0
 }
+
+/// RegEnumKeyW: wide variant of RegEnumKeyA.
+// Wine: dlls/advapi32/registry.c RegEnumKeyW
+#[win32_derive::dllexport]
+pub fn RegEnumKeyW(ctx: &mut Context, hKey: HKEY, dwIndex: u32, lpName: u32, cchName: u32) -> u32 {
+    if lpName == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let subs = match registry::subkeys(hKey) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let Some((name, _)) = subs.get(dwIndex as usize) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let units = str_to_wide_units(name);
+    if (cchName as usize) <= units.len() {
+        return ERROR_MORE_DATA;
+    }
+    let bytes: Vec<u8> = units
+        .iter()
+        .chain(std::iter::once(&0u16))
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let _ = crate::guest::write_user(&mut ctx.memory, lpName, &bytes);
+    0
+}
+
+#[cfg(test)]
+#[path = "advapi32/tests_registry.rs"]
+mod registry_tests;
 
 // The service control manager: advapi32/service.rs. Impersonation, MapGenericMask and
 // GetNamedSecurityInfoA: advapi32/token.rs.
