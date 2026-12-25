@@ -242,6 +242,8 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // address). ddraw's importers renumber (tc sorts by name); d3d6's layouts gain it too.
     ("ddraw", &["DDrawWindowProc"]),
     ("d3d6", &["DDrawWindowProc"]),
+    // CoGetMalloc's singleton IMalloc COM interface (ole32/malloc.rs).
+    ("ole32", ole32::IMalloc::EXPORTS),
 ];
 
 /// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may
