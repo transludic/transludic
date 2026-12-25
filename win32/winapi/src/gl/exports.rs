@@ -129,6 +129,9 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         ],
         0x0BA2 => st.viewport.iter().map(|&v| v as f32).collect(),
         0x0C10 => st.scissor.iter().map(|&v| v as f32).collect(),
+        0x0BA3 => vec![st.modelview.len() as f32], // MODELVIEW_STACK_DEPTH
+        0x0BA4 => vec![st.projection.len() as f32], // PROJECTION_STACK_DEPTH
+        0x0BA5 => vec![st.units[st.active].matrix.len() as f32], // TEXTURE_STACK_DEPTH
         0x0BA6 => st.mv().to_vec(),
         0x0BA7 => st.proj().to_vec(),
         0x0BA8 => st.units[st.active].matrix.last().unwrap().to_vec(),
@@ -432,20 +435,27 @@ pub fn glMultMatrixd(ctx: &mut Context, m: u32) {
     let m = m16d(ctx, m);
     w(|f| mult(f, &m))
 }
+/// OpenGL 1.1 spec 2.10.2 / Mesa: main/matrix.c _mesa_PushMatrix.
 pub fn glPushMatrix(_ctx: &mut Context) {
     w(|f| {
         let s = f.st.stack();
         if s.len() < 64 {
-            let t = *s.last().unwrap();
-            s.push(t);
+            if let Some(&t) = s.last() {
+                s.push(t);
+            }
+        } else {
+            f.set_error(0x0503); // GL_STACK_OVERFLOW
         }
     })
 }
+/// OpenGL 1.1 spec 2.10.2 / Mesa: main/matrix.c _mesa_PopMatrix.
 pub fn glPopMatrix(_ctx: &mut Context) {
     w(|f| {
         let s = f.st.stack();
         if s.len() > 1 {
             s.pop();
+        } else {
+            f.set_error(0x0504); // GL_STACK_UNDERFLOW
         }
     })
 }
@@ -1929,3 +1939,7 @@ pub(crate) fn fresh() {
 #[cfg(test)]
 #[path = "exports_tests_retro.rs"]
 mod tests_retro;
+
+#[cfg(test)]
+#[path = "tests_matrix_stack.rs"]
+mod tests_matrix_stack;
