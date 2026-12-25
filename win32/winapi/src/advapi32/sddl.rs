@@ -798,6 +798,375 @@ pub fn ConvertStringSecurityDescriptorToSecurityDescriptorA(
     )
 }
 
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_INVALID_SECURITY_DESCR: u32 = 1338;
+const SE_OWNER_DEFAULTED: u16 = 0x0001;
+const SE_GROUP_DEFAULTED: u16 = 0x0002;
+const SE_DACL_DEFAULTED: u16 = 0x0008;
+
+fn convert_string_sid_to_sid(ctx: &mut Context, s: Option<Vec<u16>>, sid_out: u32) -> bool {
+    let Some(s) = s.filter(|_| sid_out != 0) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let (_, end, bytes) = match parse_sid(&s, 0, true) {
+        Ok(res) => res,
+        Err(e) => {
+            set_last_error(e);
+            return false;
+        }
+    };
+    if skip_spaces(&s, end) != s.len() {
+        set_last_error(ERROR_INVALID_SID);
+        return false;
+    }
+    let block = crate::kernel32::LocalAlloc(ctx, LMEM_ZEROINIT, bytes.len() as u32);
+    if block == 0 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    let _ = crate::guest::write_user(&mut ctx.memory, block, &bytes);
+    let _ = crate::guest::write_user(&mut ctx.memory, sid_out, &block.to_le_bytes());
+    set_last_error(0);
+    true
+}
+
+/// ConvertStringSidToSidW: parses an SDDL SID string into a LocalAlloc SID buffer.
+// Wine: dlls/sechost/security.c ConvertStringSidToSidW
+#[win32_derive::dllexport]
+pub fn ConvertStringSidToSidW(ctx: &mut Context, StringSid: u32, Sid: u32) -> bool {
+    let s = (StringSid != 0).then(|| wide_units(ctx, StringSid));
+    convert_string_sid_to_sid(ctx, s, Sid)
+}
+
+/// ConvertStringSidToSidA: ANSI wrapper over ConvertStringSidToSidW.
+// Wine: dlls/advapi32/security.c ConvertStringSidToSidA
+#[win32_derive::dllexport]
+pub fn ConvertStringSidToSidA(ctx: &mut Context, StringSid: u32, Sid: u32) -> bool {
+    let s = (StringSid != 0).then(|| ansi_units(ctx, StringSid));
+    convert_string_sid_to_sid(ctx, s, Sid)
+}
+
+fn format_sid_string(ctx: &Context, sid: u32) -> Result<String, u32> {
+    let Some(head) = crate::guest::bytes(&ctx.memory, sid, 8) else {
+        return Err(ERROR_INVALID_SID);
+    };
+    let rev = head.first().copied().unwrap_or(0);
+    let count = head.get(1).copied().unwrap_or(0) as usize;
+    if rev != SID_REVISION || count > SID_MAX_SUB_AUTHORITIES {
+        return Err(ERROR_INVALID_SID);
+    }
+    let total = 8usize.saturating_add(count.saturating_mul(4));
+    let Some(all) = crate::guest::bytes(&ctx.memory, sid, total) else {
+        return Err(ERROR_INVALID_SID);
+    };
+    let mut auth: u64 = 0;
+    for b in all.get(2..8).unwrap_or(&[]) {
+        auth = (auth << 8) | u64::from(*b);
+    }
+    let mut out = if auth >= (1u64 << 32) {
+        format!("S-{rev}-0x{auth:x}")
+    } else {
+        format!("S-{rev}-{auth}")
+    };
+    for i in 0..count {
+        let off = 8usize.saturating_add(i.saturating_mul(4));
+        let sub = u32::from_le_bytes([
+            all.get(off).copied().unwrap_or(0),
+            all.get(off.saturating_add(1)).copied().unwrap_or(0),
+            all.get(off.saturating_add(2)).copied().unwrap_or(0),
+            all.get(off.saturating_add(3)).copied().unwrap_or(0),
+        ]);
+        out.push_str(&format!("-{sub}"));
+    }
+    Ok(out)
+}
+
+/// ConvertSidToStringSidW: formats a binary SID into a LocalAlloc UTF-16 string.
+// Wine: dlls/sechost/security.c ConvertSidToStringSidW
+#[win32_derive::dllexport]
+pub fn ConvertSidToStringSidW(ctx: &mut Context, Sid: u32, StringSid: u32) -> bool {
+    if Sid == 0 || StringSid == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let text = match format_sid_string(ctx, Sid) {
+        Ok(t) => t,
+        Err(e) => {
+            set_last_error(e);
+            return false;
+        }
+    };
+    let bytes: Vec<u8> = text
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let block = crate::kernel32::LocalAlloc(ctx, LMEM_ZEROINIT, bytes.len() as u32);
+    if block == 0 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    let _ = crate::guest::write_user(&mut ctx.memory, block, &bytes);
+    let _ = crate::guest::write_user(&mut ctx.memory, StringSid, &block.to_le_bytes());
+    set_last_error(0);
+    true
+}
+
+/// ConvertSidToStringSidA: formats a binary SID into a LocalAlloc ANSI string.
+// Wine: dlls/advapi32/security.c ConvertSidToStringSidA
+#[win32_derive::dllexport]
+pub fn ConvertSidToStringSidA(ctx: &mut Context, Sid: u32, StringSid: u32) -> bool {
+    if Sid == 0 || StringSid == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let text = match format_sid_string(ctx, Sid) {
+        Ok(t) => t,
+        Err(e) => {
+            set_last_error(e);
+            return false;
+        }
+    };
+    let mut bytes = text.into_bytes();
+    bytes.push(0);
+    let block = crate::kernel32::LocalAlloc(ctx, LMEM_ZEROINIT, bytes.len() as u32);
+    if block == 0 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    let _ = crate::guest::write_user(&mut ctx.memory, block, &bytes);
+    let _ = crate::guest::write_user(&mut ctx.memory, StringSid, &block.to_le_bytes());
+    set_last_error(0);
+    true
+}
+
+fn sd_field(ctx: &Context, sd: u32, offset: u32) -> Result<(u16, u32), u32> {
+    if sd == 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let Some(raw) = crate::guest::bytes(&ctx.memory, sd, SD_SIZE as usize) else {
+        return Err(ERROR_INVALID_SECURITY_DESCR);
+    };
+    if raw.first().copied().unwrap_or(0) != 1 {
+        return Err(ERROR_UNKNOWN_REVISION);
+    }
+    let control = u16::from_le_bytes([
+        raw.get(2).copied().unwrap_or(0),
+        raw.get(3).copied().unwrap_or(0),
+    ]);
+    let off = offset as usize;
+    let val = u32::from_le_bytes([
+        raw.get(off).copied().unwrap_or(0),
+        raw.get(off.saturating_add(1)).copied().unwrap_or(0),
+        raw.get(off.saturating_add(2)).copied().unwrap_or(0),
+        raw.get(off.saturating_add(3)).copied().unwrap_or(0),
+    ]);
+    let ptr = if control & SE_SELF_RELATIVE != 0 && val != 0 {
+        sd.wrapping_add(val)
+    } else {
+        val
+    };
+    Ok((control, ptr))
+}
+
+/// GetSecurityDescriptorDacl: retrieves DACL presence, pointer, and defaulted flag from an
+/// absolute or self-relative SECURITY_DESCRIPTOR.
+// Wine: dlls/ntdll/sec.c RtlGetDaclSecurityDescriptor / dlls/kernelbase/security.c GetSecurityDescriptorDacl
+#[win32_derive::dllexport]
+pub fn GetSecurityDescriptorDacl(
+    ctx: &mut Context,
+    pSecurityDescriptor: u32,
+    lpbDaclPresent: u32,
+    pDacl: u32,
+    lpbDaclDefaulted: u32,
+) -> bool {
+    let (control, dacl) = match sd_field(ctx, pSecurityDescriptor, SD_DACL as u32) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return false;
+        }
+    };
+    let present = control & SE_DACL_PRESENT != 0;
+    if lpbDaclPresent != 0 {
+        let _ = crate::guest::write_user(
+            &mut ctx.memory,
+            lpbDaclPresent,
+            &(u32::from(present)).to_le_bytes(),
+        );
+    }
+    if present {
+        if pDacl != 0 {
+            let _ = crate::guest::write_user(&mut ctx.memory, pDacl, &dacl.to_le_bytes());
+        }
+        if lpbDaclDefaulted != 0 {
+            let defaulted = u32::from(control & SE_DACL_DEFAULTED != 0);
+            let _ = crate::guest::write_user(
+                &mut ctx.memory,
+                lpbDaclDefaulted,
+                &defaulted.to_le_bytes(),
+            );
+        }
+    }
+    true
+}
+
+/// GetSecurityDescriptorOwner: retrieves owner SID pointer and defaulted flag.
+// Wine: dlls/ntdll/sec.c RtlGetOwnerSecurityDescriptor / dlls/kernelbase/security.c GetSecurityDescriptorOwner
+#[win32_derive::dllexport]
+pub fn GetSecurityDescriptorOwner(
+    ctx: &mut Context,
+    pSecurityDescriptor: u32,
+    pOwner: u32,
+    lpbOwnerDefaulted: u32,
+) -> bool {
+    let (control, owner) = match sd_field(ctx, pSecurityDescriptor, SD_OWNER as u32) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return false;
+        }
+    };
+    if pOwner != 0 {
+        let _ = crate::guest::write_user(&mut ctx.memory, pOwner, &owner.to_le_bytes());
+    }
+    if lpbOwnerDefaulted != 0 {
+        let defaulted = u32::from(control & SE_OWNER_DEFAULTED != 0);
+        let _ =
+            crate::guest::write_user(&mut ctx.memory, lpbOwnerDefaulted, &defaulted.to_le_bytes());
+    }
+    true
+}
+
+/// GetSecurityDescriptorGroup: retrieves primary group SID pointer and defaulted flag.
+// Wine: dlls/ntdll/sec.c RtlGetGroupSecurityDescriptor / dlls/kernelbase/security.c GetSecurityDescriptorGroup
+#[win32_derive::dllexport]
+pub fn GetSecurityDescriptorGroup(
+    ctx: &mut Context,
+    pSecurityDescriptor: u32,
+    pGroup: u32,
+    lpbGroupDefaulted: u32,
+) -> bool {
+    let (control, group) = match sd_field(ctx, pSecurityDescriptor, SD_GROUP as u32) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return false;
+        }
+    };
+    if pGroup != 0 {
+        let _ = crate::guest::write_user(&mut ctx.memory, pGroup, &group.to_le_bytes());
+    }
+    if lpbGroupDefaulted != 0 {
+        let defaulted = u32::from(control & SE_GROUP_DEFAULTED != 0);
+        let _ =
+            crate::guest::write_user(&mut ctx.memory, lpbGroupDefaulted, &defaulted.to_le_bytes());
+    }
+    true
+}
+
+/// CreateWellKnownSid: builds a standard Windows well-known SID in caller's buffer.
+// Wine: dlls/kernelbase/security.c CreateWellKnownSid
+#[win32_derive::dllexport]
+pub fn CreateWellKnownSid(
+    ctx: &mut Context,
+    WellKnownSidType: u32,
+    DomainSid: u32,
+    pSid: u32,
+    cbSid: u32,
+) -> bool {
+    if cbSid == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let bytes = match WellKnownSidType {
+        0 => sid_bytes(0, &[0]),        // WinNullSid
+        1 => sid_bytes(1, &[0]),        // WinWorldSid
+        2 => sid_bytes(2, &[0]),        // WinLocalSid
+        3 => sid_bytes(3, &[0]),        // WinCreatorOwnerSid
+        4 => sid_bytes(3, &[1]),        // WinCreatorGroupSid
+        7 => sid_bytes(5, &[]),         // WinNtAuthoritySid
+        8 => sid_bytes(5, &[1]),        // WinDialupSid
+        9 => sid_bytes(5, &[2]),        // WinNetworkSid
+        10 => sid_bytes(5, &[3]),       // WinBatchSid
+        11 => sid_bytes(5, &[4]),       // WinInteractiveSid
+        12 => sid_bytes(5, &[6]),       // WinServiceSid
+        13 => sid_bytes(5, &[7]),       // WinAnonymousSid
+        14 => sid_bytes(5, &[8]),       // WinProxySid
+        15 => sid_bytes(5, &[9]),       // WinEnterpriseControllersSid
+        16 => sid_bytes(5, &[10]),      // WinSelfSid
+        17 => sid_bytes(5, &[11]),      // WinAuthenticatedUserSid
+        18 => sid_bytes(5, &[12]),      // WinRestrictedCodeSid
+        19 => sid_bytes(5, &[13]),      // WinTerminalServerSid
+        22 => sid_bytes(5, &[18]),      // WinLocalSystemSid
+        23 => sid_bytes(5, &[19]),      // WinLocalServiceSid
+        24 => sid_bytes(5, &[20]),      // WinNetworkServiceSid
+        26 => sid_bytes(5, &[32, 544]), // WinBuiltinAdministratorsSid
+        27 => sid_bytes(5, &[32, 545]), // WinBuiltinUsersSid
+        28 => sid_bytes(5, &[32, 546]), // WinBuiltinGuestsSid
+        29 => sid_bytes(5, &[32, 547]), // WinBuiltinPowerUsersSid
+        30 => sid_bytes(5, &[32, 548]), // WinBuiltinAccountOperatorsSid
+        31 => sid_bytes(5, &[32, 549]), // WinBuiltinSystemOperatorsSid
+        32 => sid_bytes(5, &[32, 550]), // WinBuiltinPrintOperatorsSid
+        33 => sid_bytes(5, &[32, 551]), // WinBuiltinBackupOperatorsSid
+        34 => sid_bytes(5, &[32, 552]), // WinBuiltinReplicatorSid
+        38 | 39 | 41 | 42 | 43 => {
+            let rid = match WellKnownSidType {
+                38 => 500, // WinAccountAdministratorSid
+                39 => 501, // WinAccountGuestSid
+                41 => 512, // WinAccountDomainAdminsSid
+                42 => 513, // WinAccountDomainUsersSid
+                _ => 514,  // WinAccountDomainGuestsSid
+            };
+            let mut subs = if DomainSid != 0 {
+                let Some(head) = crate::guest::bytes(&ctx.memory, DomainSid, 8) else {
+                    set_last_error(ERROR_INVALID_SID);
+                    return false;
+                };
+                let cnt = head.get(1).copied().unwrap_or(0) as usize;
+                if head.first().copied() != Some(SID_REVISION) || cnt >= SID_MAX_SUB_AUTHORITIES {
+                    set_last_error(ERROR_INVALID_SID);
+                    return false;
+                }
+                let mut v = Vec::with_capacity(cnt.saturating_add(1));
+                for i in 0..cnt {
+                    let off = DomainSid
+                        .wrapping_add(8)
+                        .wrapping_add((i as u32).wrapping_mul(4));
+                    v.push(ctx.memory.read::<u32>(off));
+                }
+                v
+            } else {
+                COMPUTER_SID.to_vec()
+            };
+            subs.push(rid);
+            sid_bytes(5, &subs)
+        }
+        66 => sid_bytes(16, &[0x1000]), // WinLowLabelSid
+        67 => sid_bytes(16, &[0x2000]), // WinMediumLabelSid
+        68 => sid_bytes(16, &[0x3000]), // WinHighLabelSid
+        69 => sid_bytes(16, &[0x4000]), // WinSystemLabelSid
+        _ => {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+    };
+    let cap = ctx.memory.read::<u32>(cbSid) as usize;
+    let needed = bytes.len() as u32;
+    let _ = crate::guest::write_user(&mut ctx.memory, cbSid, &needed.to_le_bytes());
+    if pSid == 0 || cap < bytes.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    let _ = crate::guest::write_user(&mut ctx.memory, pSid, &bytes);
+    set_last_error(0);
+    true
+}
+
 #[cfg(test)]
 #[path = "tests_sddl.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "tests_sid_sd.rs"]
+mod tests_sid_sd;
