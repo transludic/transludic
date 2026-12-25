@@ -2143,36 +2143,91 @@ fn restore_copy(ctx: &mut Context, st: &mut State, surface: u32, o: &Object, dat
     }
 }
 
+/// Pack tightly-packed RGBA8 texels (`width * height * 4` bytes, as returned by
+/// `backend::read_rgba`) into Direct3D's level layout using `image_size`'s 4-byte-aligned row
+/// pitch so non-4-byte-multiple `L8`, `A8`, and `A8L8` levels match their guest memory stride.
+// Wine: dlls/wined3d/resource.c wined3d_format_calculate_pitch
+fn pack_level_from_rgba(format: u32, width: u32, height: u32, px: &[u8]) -> Option<Vec<u8>> {
+    let (pitch, size) = image_size(format, width, height);
+    let pitch = pitch as usize;
+    let w = width as usize;
+    let h = height as usize;
+    let src_row_bytes = w.checked_mul(4)?;
+    let total_src = src_row_bytes.checked_mul(h)?;
+    if px.len() < total_src {
+        return None;
+    }
+    let mut out = vec![0u8; size as usize];
+    use format::fmt;
+    match format {
+        fmt::A8R8G8B8 => {
+            let dst_row_bytes = w.checked_mul(4)?;
+            for y in 0..h {
+                let s0 = y.checked_mul(src_row_bytes)?;
+                let d0 = y.checked_mul(pitch)?;
+                let srow = px.get(s0..s0.checked_add(src_row_bytes)?)?;
+                let drow = out.get_mut(d0..d0.checked_add(dst_row_bytes)?)?;
+                for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    if let ([b0, b1, b2, b3], [r, g, b, a]) = (d, s) {
+                        (*b0, *b1, *b2, *b3) = (*b, *g, *r, *a);
+                    }
+                }
+            }
+        }
+        fmt::A8B8G8R8 => {
+            let dst_row_bytes = w.checked_mul(4)?;
+            for y in 0..h {
+                let s0 = y.checked_mul(src_row_bytes)?;
+                let d0 = y.checked_mul(pitch)?;
+                let srow = px.get(s0..s0.checked_add(src_row_bytes)?)?;
+                let drow = out.get_mut(d0..d0.checked_add(dst_row_bytes)?)?;
+                drow.copy_from_slice(srow);
+            }
+        }
+        fmt::L8 | fmt::A8 => {
+            for y in 0..h {
+                let s0 = y.checked_mul(src_row_bytes)?;
+                let d0 = y.checked_mul(pitch)?;
+                let srow = px.get(s0..s0.checked_add(src_row_bytes)?)?;
+                let drow = out.get_mut(d0..d0.checked_add(w)?)?;
+                for (d, s) in drow.iter_mut().zip(srow.chunks_exact(4)) {
+                    if let [r, _, _, _] = *s {
+                        *d = r;
+                    }
+                }
+            }
+        }
+        fmt::A8L8 => {
+            let dst_row_bytes = w.checked_mul(2)?;
+            for y in 0..h {
+                let s0 = y.checked_mul(src_row_bytes)?;
+                let d0 = y.checked_mul(pitch)?;
+                let srow = px.get(s0..s0.checked_add(src_row_bytes)?)?;
+                let drow = out.get_mut(d0..d0.checked_add(dst_row_bytes)?)?;
+                for (d, s) in drow.chunks_exact_mut(2).zip(srow.chunks_exact(4)) {
+                    if let ([b0, b1], [r, g, _, _]) = (d, s) {
+                        (*b0, *b1) = (*r, *g);
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
 /// A texture level of one of the formats `backend::copy_droppable` admits, read from its GL
 /// texture and laid out as Direct3D does (`o.size` bytes).
 fn read_level(ctx: &Context, st: &mut State, surface: u32, o: &Object) -> Option<Vec<u8>> {
     let px = backend::read_rgba(ctx, st, surface)?;
-    let n = (o.width * o.height) as usize;
-    let mut out = vec![0u8; o.size as usize];
-    use format::fmt;
-    match o.format {
-        fmt::A8R8G8B8 => {
-            for (d, s) in out.chunks_exact_mut(4).zip(px.chunks_exact(4)).take(n) {
-                d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
-            }
-        }
-        fmt::A8B8G8R8 => out[..n * 4].copy_from_slice(&px[..n * 4]),
-        fmt::L8 | fmt::A8 => {
-            for (d, s) in out.iter_mut().zip(px.chunks_exact(4)).take(n) {
-                *d = s[0];
-            }
-        }
-        fmt::A8L8 => {
-            for (d, s) in out.chunks_exact_mut(2).zip(px.chunks_exact(4)).take(n) {
-                d.copy_from_slice(&[s[0], s[1]]);
-            }
-        }
-        f => {
-            log::error!("d3d9: texture level {surface:#x} of format {f:#x} can't be read back");
-            return None;
-        }
+    let out = pack_level_from_rgba(o.format, o.width, o.height, &px);
+    if out.is_none() {
+        log::error!(
+            "d3d9: texture level {surface:#x} of format {:#x} can't be read back",
+            o.format
+        );
     }
-    Some(out)
+    out
 }
 
 /// A buffer's Unlock: one map fewer (note_locked). Still D3D_OK without a Lock, as d3d9's
@@ -10761,6 +10816,8 @@ mod tests_format_pitch;
 mod tests_l6v5u5;
 #[cfg(test)]
 mod tests_present_cursor_validation;
+#[cfg(test)]
+mod tests_read_level_pitch;
 #[cfg(test)]
 mod tests_replica_unit;
 #[cfg(test)]
