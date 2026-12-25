@@ -100,6 +100,15 @@ const _: () = {
     assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, RuntimeInfo) == 136);
 };
 
+/// Synthetic handle placed in PEB->ProcessParameters->CurrentDirectory.Handle with
+/// FILE_TRAVERSE | SYNCHRONIZE access (kernel32 tests directory.c 466, 515).
+const CWD_HANDLE_VALUE: u32 = 0xF11E_0010;
+static CWD_HANDLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn cwd_handle() -> u32 {
+    CWD_HANDLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Default)]
 pub struct CommandLine {
     pub command_line_8: u32,
@@ -185,6 +194,8 @@ impl kernel32::State {
         let (params, buf) = RTL_USER_PROCESS_PARAMETERS::mut_from_prefix(buf).unwrap();
         params.hStdOutput = 0xF11E_0002;
         params.hStdError = 0xF11E_0003;
+        CWD_HANDLE.store(CWD_HANDLE_VALUE, std::sync::atomic::Ordering::Relaxed);
+        params.CurrentDirectory.Handle = CWD_HANDLE_VALUE;
         // GetCommandLineW is the PEB's command line (kernelbase caches the pointer at start:
         // dlls/kernel32/tests/process.c 1166-1175).
         let chars = command_line.len().saturating_sub(1); // without the NUL

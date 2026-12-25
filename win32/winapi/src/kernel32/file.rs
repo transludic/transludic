@@ -1107,6 +1107,12 @@ pub(super) fn access_grants(access: u32, write: bool) -> bool {
     access & (rights | GENERIC_ALL) != 0
 }
 
+/// The desired access mask a file handle was opened with (None if not recorded).
+pub(crate) fn file_handle_access(handle: u32) -> Option<u32> {
+    let guard = FILE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|m| m.get(&handle)).copied()
+}
+
 /// Whether a file handle's access mask allows CreateFileMapping with `protect`.
 // Wine: dlls/ntdll/unix/sync.c NtCreateSection; kernel32 tests virtual.c test_mapping
 // (4183-4191): PAGE_READWRITE / PAGE_EXECUTE_READWRITE without SEC_IMAGE need write access;

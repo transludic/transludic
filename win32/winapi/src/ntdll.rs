@@ -175,15 +175,31 @@ pub(crate) fn handle_is_open(ctx: &Context, handle: HANDLE) -> bool {
         return true;
     }
     raw == ctx.thread_handle
+        || (raw != 0 && raw == crate::kernel32::cwd_handle())
         || crate::kernel32::lock().objects.get(handle).is_some()
         || crate::kernel32::selfproc::is_open(raw)
 }
 
-/// NtQueryObject. ObjectHandleFlagInformation (4) as Wine's: handles here are never inheritable
-/// or protected from closing (SetHandleInformation keeps no flags), so both are FALSE. The
-/// classes that need the object's granted access, name or type (Basic 0, Name 1, Type 2,
-/// Types 3) aren't tracked by this handle table: STATUS_NOT_IMPLEMENTED, as Wine's answer for
-/// a class it lacks, and logged.
+/// Map generic file rights to specific rights for ObjectBasicInformation::GrantedAccess.
+fn map_granted_access(access: u32) -> u32 {
+    let mut a = access;
+    if a & 0x8000_0000 != 0 {
+        a |= 0x0012_0089; // FILE_GENERIC_READ
+    }
+    if a & 0x4000_0000 != 0 {
+        a |= 0x0012_0116; // FILE_GENERIC_WRITE
+    }
+    if a & 0x2000_0000 != 0 {
+        a |= 0x0012_00a0; // FILE_GENERIC_EXECUTE
+    }
+    if a & 0x1000_0000 != 0 {
+        a |= 0x001f_01ff; // FILE_ALL_ACCESS
+    }
+    a & 0x01ff_ffff
+}
+
+/// NtQueryObject. Supports ObjectBasicInformation (0) and ObjectHandleFlagInformation (4).
+/// Name (1), Type (2), and Types (3) remain STATUS_NOT_IMPLEMENTED.
 // Wine: dlls/ntdll/unix/file.c NtQueryObject
 #[win32_derive::dllexport]
 pub fn NtQueryObject(
@@ -198,6 +214,34 @@ pub fn NtQueryObject(
         ctx.memory.write::<u32>(used_len, 0);
     }
     match info_class {
+        0 => {
+            // ObjectBasicInformation (56 bytes: Attributes, GrantedAccess, HandleCount, PointerCount, ...)
+            if len < 56 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let raw = handle.to_raw();
+            if !handle_is_open(ctx, handle) {
+                return STATUS_INVALID_HANDLE;
+            }
+            let granted = if raw != 0 && raw == crate::kernel32::cwd_handle() {
+                0x0010_0020 // FILE_TRAVERSE | SYNCHRONIZE
+            } else if let Some(acc) = crate::kernel32::file_handle_access(raw) {
+                map_granted_access(acc)
+            } else {
+                0x001f_01ff
+            };
+            let mut buf = [0u8; 56];
+            buf[4..8].copy_from_slice(&granted.to_le_bytes());
+            buf[8..12].copy_from_slice(&1u32.to_le_bytes()); // HandleCount
+            buf[12..16].copy_from_slice(&1u32.to_le_bytes()); // PointerCount
+            if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
+                return 0xc000_0005; // STATUS_ACCESS_VIOLATION
+            }
+            if used_len != 0 {
+                ctx.memory.write::<u32>(used_len, 56);
+            }
+            STATUS_SUCCESS
+        }
         4 => {
             if len < 2 {
                 return STATUS_INVALID_BUFFER_SIZE;
@@ -214,7 +258,7 @@ pub fn NtQueryObject(
         _ => {
             crate::faked::faked!(
                 "ntdll",
-                "NtQueryObject: basic/name/type information not tracked: STATUS_NOT_IMPLEMENTED"
+                "NtQueryObject: name/type information not tracked: STATUS_NOT_IMPLEMENTED"
             );
             STATUS_NOT_IMPLEMENTED
         }
@@ -266,6 +310,11 @@ mod tests {
         );
         assert_eq!(
             NtQueryObject(&mut ctx, me, 0, out, 56, used),
+            STATUS_SUCCESS
+        );
+        assert_eq!(ctx.memory.read::<u32>(used), 56);
+        assert_eq!(
+            NtQueryObject(&mut ctx, me, 1, out, 56, used),
             STATUS_NOT_IMPLEMENTED
         );
         assert_eq!(ctx.memory.read::<u32>(used), 0);
