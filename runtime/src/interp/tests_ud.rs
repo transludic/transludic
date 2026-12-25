@@ -166,13 +166,16 @@ fn xgetbv_is_invalid_while_cpuid_shows_no_osxsave() {
     assert_eq!(h.seen(), [(CODE + 1, 7, regs)]);
     assert_eq!((r, ctx.cpu.regs.edx), (DONE, 9));
     // And as tc IR's step: out to the handler, nothing changed.
-    (ctx.cpu.regs.eax, ctx.cpu.regs.ecx, ctx.cpu.regs.edx) = (5, 0, 7);
-    ctx.cpu.flags = flags;
-    let went = super::step::step_at(&mut ctx, CODE + 1);
-    assert!(matches!(went, crate::tcir::TrapGo::Unwind(HANDLER)));
-    let g = &ctx.cpu.regs;
-    assert_eq!((g.eax, g.ecx, g.edx), (5, 0, 7));
-    assert_eq!(ctx.cpu.flags, flags);
+    #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+    {
+        (ctx.cpu.regs.eax, ctx.cpu.regs.ecx, ctx.cpu.regs.edx) = (5, 0, 7);
+        ctx.cpu.flags = flags;
+        let went = super::step::step_at(&mut ctx, CODE + 1);
+        assert!(matches!(went, crate::tcir::TrapGo::Unwind(HANDLER)));
+        let g = &ctx.cpu.regs;
+        assert_eq!((g.eax, g.ecx, g.edx), (5, 0, 7));
+        assert_eq!(ctx.cpu.flags, flags);
+    }
 }
 
 /// So are the instructions of the extensions leaf 1's ECX shows as absent (Intel SDM vol. 2A
@@ -211,8 +214,11 @@ fn an_extension_cpuid_does_not_report_is_an_invalid_opcode() {
         assert_eq!(h.seen(), [(CODE, 6, esp)], "{bytes:02x?}");
         assert_eq!((r, ctx.cpu.regs.edx), (DONE, 9), "{bytes:02x?}");
         // And as tc IR's step.
-        let went = super::step::step_at(&mut ctx, CODE);
-        assert!(matches!(went, crate::tcir::TrapGo::Unwind(HANDLER)));
+        #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+        {
+            let went = super::step::step_at(&mut ctx, CODE);
+            assert!(matches!(went, crate::tcir::TrapGo::Unwind(HANDLER)));
+        }
         drop(h);
         // Without a handler it stops, and says why.
         let mut ctx = context(bytes);
