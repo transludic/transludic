@@ -203,8 +203,13 @@ impl Row {
 
     /// `declare` of the body `name`.
     pub fn declare(&self, name: &str) -> String {
+        let vis = if self.arch == "x86_64" {
+            "hidden"
+        } else {
+            "dso_local"
+        };
         format!(
-            "declare dso_local {}{} @{name}({}){}\n",
+            "declare {vis} {}{} @{name}({}){}\n",
             space(self.convention),
             self.result(),
             self.list([""; 8], ["ptr".into(), "ptr".into(), "i32".into()], ""),
@@ -222,6 +227,11 @@ impl Row {
     /// `define` with a linkage (a trailing space included) and further attributes (a leading
     /// one).
     pub fn define_as(&self, name: &str, linkage: &str, more: &str) -> String {
+        let linkage = if (linkage.is_empty() || linkage == "dso_local ") && self.arch == "x86_64" {
+            "hidden "
+        } else {
+            linkage
+        };
         let regs = REGS.map(|r| format!(" %{r}"));
         format!(
             "define {linkage}{}{} @{name}({}){}{more} {{\n",

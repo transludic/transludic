@@ -6,7 +6,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 use anyhow::{Result, bail};
-use runtime::codemap::{GRANULE_BITS, MAX_GAP};
+use runtime::codemap::{GRANULE_BITS, IR_FLAGS_CLEAR, IR_FLAGS_CLEAR_DF, MAX_GAP};
+
+/// One row of an x86-64 register-form `FUNCS` table: either a Rust `FuncFn` (e.g.
+/// `runtime::interp_api::dropped` or a non-lowered `f_X`) or a register-form IR body symbol
+/// (`tr_X` / `tm_X`) with its flag-clearing rule (`IR_FLAGS_*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeRow {
+    Rust(String),
+    Ir { body: String, flags: u8 },
+}
 
 /// A `runtime::CodeMap` expression with `rows` (address, the name of its `ty`, a function
 /// type). Refuses rows that aren't in ascending order, or not in `range`: a program's modules
@@ -51,7 +60,7 @@ pub fn code_map(rows: &[(u32, String)], ty: &str, range: std::ops::Range<u64>) -
         write!(starts, "{}", part.len())?;
         writeln!(
             tables,
-            "runtime::CodeTable {{ first: {first:#x}, starts: &[{starts}], rows: &[{words}], fns: &FNS }},"
+            "runtime::CodeTable {{ first: {first:#x}, starts: &[{starts}], rows: &[{words}], fns: &FNS, ir: None }},"
         )?;
     }
     Ok(format!(
@@ -59,6 +68,133 @@ pub fn code_map(rows: &[(u32, String)], ty: &str, range: std::ops::Range<u64>) -
         fns.len(),
         fns.join(", ")
     ))
+}
+
+/// A `runtime::CodeMap<FuncFn>` expression for a module whose lowered functions use the shared
+/// LLVM entry adapter `@tcir_enter` and compact 4-byte PC-relative body table `@{table_sym}`.
+/// Returns the Rust expression and the ordered list of IR body symbols to emit into `@{table_sym}`.
+pub fn code_map_ir(
+    rows: &[(u32, CodeRow)],
+    table_sym: &str,
+    range: std::ops::Range<u64>,
+) -> Result<(String, Vec<String>)> {
+    if let Some(w) = rows.windows(2).find(|w| w[0].0 >= w[1].0) {
+        bail!(
+            "code table out of order: {:#x} before {:#x}",
+            w[0].0,
+            w[1].0
+        );
+    }
+    if let Some(r) = rows.iter().find(|r| !range.contains(&u64::from(r.0))) {
+        bail!("code table: {:#x} is outside its module's image", r.0);
+    }
+    if rows.is_empty() {
+        return Ok(("runtime::CodeMap::EMPTY".to_string(), Vec::new()));
+    }
+    let mut fns: Vec<&str> = Vec::new();
+    let mut rust_numbers: HashMap<&str, u32> = HashMap::new();
+    let mut buckets: [Vec<&str>; 3] = Default::default();
+    let mut ir_seen: [HashMap<&str, ()>; 3] = Default::default();
+    for (_, row) in rows {
+        match row {
+            CodeRow::Rust(name) => {
+                rust_numbers.entry(name.as_str()).or_insert_with(|| {
+                    fns.push(name.as_str());
+                    fns.len() as u32 - 1
+                });
+            }
+            CodeRow::Ir { body, flags } => {
+                let b = match *flags {
+                    IR_FLAGS_CLEAR => 0,
+                    IR_FLAGS_CLEAR_DF => 1,
+                    _ => 2,
+                };
+                ir_seen[b].entry(body.as_str()).or_insert_with(|| {
+                    buckets[b].push(body.as_str());
+                });
+            }
+        }
+    }
+    let clear_flags_end = buckets[0].len() as u32;
+    let clear_df_end = clear_flags_end + buckets[1].len() as u32;
+    let mut bodies: Vec<String> = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
+    let mut ir_numbers: HashMap<(&str, u8), u32> = HashMap::new();
+    let base = fns.len() as u32;
+    for (b, list) in buckets.into_iter().enumerate() {
+        let mode = match b {
+            0 => IR_FLAGS_CLEAR,
+            1 => IR_FLAGS_CLEAR_DF,
+            _ => runtime::codemap::IR_FLAGS_KEEP,
+        };
+        for sym in list {
+            let num = base + bodies.len() as u32;
+            ir_numbers.insert((sym, mode), num);
+            bodies.push(sym.to_string());
+        }
+    }
+    if bodies.is_empty() {
+        let plain: Vec<(u32, String)> = rows
+            .iter()
+            .map(|(a, r)| match r {
+                CodeRow::Rust(s) => (*a, s.clone()),
+                CodeRow::Ir { .. } => unreachable!(),
+            })
+            .collect();
+        return Ok((code_map(&plain, "FuncFn", range)?, Vec::new()));
+    }
+    let mut tables = String::new();
+    let granule = |r: &(u32, CodeRow)| r.0 >> GRANULE_BITS;
+    for part in rows.chunk_by(|a, b| granule(b) - granule(a) <= MAX_GAP) {
+        let first = granule(&part[0]);
+        let (mut starts, mut words) = (String::new(), String::new());
+        let mut granules = 0;
+        for (i, r) in part.iter().enumerate() {
+            while granules <= granule(r) - first {
+                write!(starts, "{i},")?;
+                granules += 1;
+            }
+            let number = match &r.1 {
+                CodeRow::Rust(name) => rust_numbers[name.as_str()],
+                CodeRow::Ir { body, flags } => {
+                    let mode = match *flags {
+                        IR_FLAGS_CLEAR => IR_FLAGS_CLEAR,
+                        IR_FLAGS_CLEAR_DF => IR_FLAGS_CLEAR_DF,
+                        _ => runtime::codemap::IR_FLAGS_KEEP,
+                    };
+                    ir_numbers[&(body.as_str(), mode)]
+                }
+            };
+            if number >> (32 - GRANULE_BITS) != 0 {
+                bail!("code table: too many functions");
+            }
+            let low = r.0 & ((1 << GRANULE_BITS) - 1);
+            write!(words, "{:#x},", number << GRANULE_BITS | low)?;
+        }
+        write!(starts, "{}", part.len())?;
+        writeln!(
+            tables,
+            "runtime::CodeTable {{ first: {first:#x}, starts: &[{starts}], rows: &[{words}], fns: &FNS, ir: Some(&IR) }},"
+        )?;
+    }
+    let expr = format!(
+        "{{\n\
+         unsafe extern \"C-unwind\" {{ fn tcir_enter(st: *mut u8, mem: *mut u8, entry: u32, body: *const u8) -> u64; }}\n\
+         unsafe extern \"C\" {{ static {table_sym}: [i32; {}]; }}\n\
+         static FNS: [FuncFn; {}] = [{}];\n\
+         static IR: runtime::IrBodies = runtime::IrBodies {{\n\
+             enter: tcir_enter,\n\
+             table: unsafe {{ (&raw const {table_sym}) as *const i32 }},\n\
+             len: {},\n\
+             clear_flags_end: {clear_flags_end},\n\
+             clear_df_end: {clear_df_end},\n\
+         }};\n\
+         runtime::CodeMap(&[\n{tables}])\n}}",
+        bodies.len(),
+        fns.len(),
+        fns.join(", "),
+        bodies.len(),
+    );
+    Ok((expr, bodies))
 }
 
 /// The builtin DLLs a program has loaded, each with its exports by name, in the order their
@@ -148,6 +284,73 @@ pub fn read_code_map(text: &str, name: &str) -> Vec<(u32, String)> {
     rows
 }
 
+/// Parsed x86-64 `const <name>: CodeMap<FuncFn>` using `IrBodies` (for `tests_refused.rs`).
+#[cfg(test)]
+pub struct ParsedIrMap {
+    pub table_sym: String,
+    pub len: u32,
+    pub clear_flags_end: u32,
+    pub clear_df_end: u32,
+    pub fns: Vec<String>,
+    pub tables: Vec<(u32, Vec<u32>, Vec<u32>)>,
+}
+
+/// Parses the `#[cfg(target_arch = "x86_64")]` `const <name>` table when it uses `IrBodies`.
+#[cfg(test)]
+pub fn read_ir_code_map(text: &str, name: &str) -> Option<ParsedIrMap> {
+    let compact: String = text.split_whitespace().collect();
+    let needle = format!("const{name}:");
+    let mut rest = compact.as_str();
+    while let Some(at) = rest.find(&needle) {
+        let block = &rest[at..];
+        let end = block.find("])};").map_or(block.len(), |i| i + 4);
+        let chunk = &block[..end];
+        if chunk.contains("staticIR:runtime::IrBodies") {
+            let list = |text: &str, before: &str| -> Vec<String> {
+                let Some((_, r)) = text.split_once(before) else {
+                    return Vec::new();
+                };
+                r[..r.find(']').unwrap()]
+                    .split(',')
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            };
+            let number = |w: &str| match w.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(&hex.replace('_', ""), 16).unwrap(),
+                None => w.parse().unwrap(),
+            };
+            let after_sym = chunk.split_once("extern\"C\"{static")?.1;
+            let table_sym = after_sym[..after_sym.find(':').unwrap()].to_string();
+            let field = |k: &str| {
+                let r = chunk.split_once(k).unwrap().1;
+                number(&r[..r.find([',', '}']).unwrap()])
+            };
+            let len = field("len:");
+            let clear_flags_end = field("clear_flags_end:");
+            let clear_df_end = field("clear_df_end:");
+            let fns = list(&chunk[chunk.find("staticFNS").unwrap_or(0)..], "]=[");
+            let mut tables = Vec::new();
+            for table in chunk.split("CodeTable{first:").skip(1) {
+                let first = number(&table[..table.find(',').unwrap()]);
+                let starts: Vec<u32> = list(table, "starts:&[").iter().map(|s| number(s)).collect();
+                let words: Vec<u32> = list(table, "rows:&[").iter().map(|s| number(s)).collect();
+                tables.push((first, starts, words));
+            }
+            return Some(ParsedIrMap {
+                table_sym,
+                len,
+                clear_flags_end,
+                clear_df_end,
+                fns,
+                tables,
+            });
+        }
+        rest = &block[needle.len()..];
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +406,51 @@ mod tests {
             0x1000..0x3000,
         );
         assert!(e.unwrap_err().to_string().contains("outside"));
+    }
+
+    #[test]
+    fn code_map_ir_groups_flags_and_parses() {
+        use runtime::codemap::{IR_FLAGS_CLEAR, IR_FLAGS_CLEAR_DF, IR_FLAGS_KEEP};
+        let rows = vec![
+            (
+                0x40_1000,
+                CodeRow::Ir {
+                    body: "tr_401000".into(),
+                    flags: IR_FLAGS_CLEAR_DF,
+                },
+            ),
+            (
+                0x40_1010,
+                CodeRow::Ir {
+                    body: "tm_401000".into(),
+                    flags: IR_FLAGS_KEEP,
+                },
+            ),
+            (
+                0x40_1020,
+                CodeRow::Rust("runtime::interp_api::dropped".into()),
+            ),
+            (
+                0x40_1030,
+                CodeRow::Ir {
+                    body: "tr_401030".into(),
+                    flags: IR_FLAGS_CLEAR,
+                },
+            ),
+            (0x40_1040, CodeRow::Rust("f_401040".into())),
+        ];
+        let (expr, bodies) =
+            code_map_ir(&rows, "tcir_bodies_401000", 0x40_0000..0x41_0000).unwrap();
+        assert_eq!(bodies, ["tr_401030", "tr_401000", "tm_401000"]);
+        let text = format!("const FUNCS: runtime::CodeMap<FuncFn> = {expr};");
+        let parsed = read_ir_code_map(&text, "FUNCS").expect("parsed");
+        assert_eq!(parsed.table_sym, "tcir_bodies_401000");
+        assert_eq!(parsed.len, 3);
+        assert_eq!(parsed.clear_flags_end, 1);
+        assert_eq!(parsed.clear_df_end, 2);
+        assert_eq!(parsed.fns, ["runtime::interp_api::dropped", "f_401040"]);
+        assert_eq!(parsed.tables.len(), 1);
+        assert_eq!(parsed.tables[0].2.len(), 5);
     }
 
     #[test]

@@ -236,7 +236,7 @@ pub fn f_1001060(ctx: &mut Context, entry: u32) -> u32 {
 const FUNCS: runtime::CodeMap<FuncFn> = {
 static FNS: [FuncFn; 4] = [f_1001000, f_1001020, f_1001040, f_1001060];
 runtime::CodeMap(&[
-runtime::CodeTable { first: 0x10010, starts: &[0,6], rows: &[0x0,0x120,0x240,0x360,0x367,0x377,], fns: &FNS },
+runtime::CodeTable { first: 0x10010, starts: &[0,6], rows: &[0x0,0x120,0x240,0x360,0x367,0x377,], fns: &FNS, ir: None },
 ])
 };
 

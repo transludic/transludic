@@ -145,7 +145,7 @@ fn write_chain(ctx: &Context, out: &mut impl Write) -> std::fmt::Result {
     while at < end && n < 16 {
         let v = ctx.memory.read::<u32>(at);
         // (The code map itself: find_func may allocate, which a signal handler mustn't.)
-        if v >= 8 && v < limit && ctx.funcs.find(v).is_some() && after_call(&ctx.memory, v) {
+        if v >= 8 && v < limit && ctx.find_func_raw(v).is_some() && after_call(&ctx.memory, v) {
             write!(out, "{}\"{v:#x}\"", if n > 0 { "," } else { "" })?;
             n = n.saturating_add(1);
         }

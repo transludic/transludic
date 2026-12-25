@@ -19,6 +19,54 @@ const LOW: u32 = (1 << GRANULE_BITS) - 1;
 /// would take more than a table does.
 pub const MAX_GAP: u32 = 256;
 
+/// Shared LLVM entry adapter for register-form IR bodies:
+/// `(st, mem, entry_pc, body_ptr) -> (exit_kind << 32) | pc`.
+pub type EnterFn = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32, *const u8) -> u64;
+
+/// Flag-clearing rule when entering a register-form IR body from Rust.
+pub const IR_FLAGS_CLEAR: u8 = 0;
+pub const IR_FLAGS_CLEAR_DF: u8 = 1;
+pub const IR_FLAGS_KEEP: u8 = 2;
+
+/// Static table of register-form IR bodies for one `CodeTable`, emitted in an LLVM module as
+/// 4-byte PC-relative offsets from `table` (zero dynamic relocations).
+/// Entries are ordered by flag-clearing rule:
+/// - `0..clear_flags_end`: clear all flags (`Flags::empty()`).
+/// - `clear_flags_end..clear_df_end`: clear `Flags::DF` only.
+/// - `clear_df_end..len`: leave flags unchanged (middle entries and split chunks).
+pub struct IrBodies {
+    pub enter: EnterFn,
+    pub table: *const i32,
+    pub len: u32,
+    pub clear_flags_end: u32,
+    pub clear_df_end: u32,
+}
+
+// SAFETY: points to immutable static `.rodata` emitted in the linked LLVM module.
+unsafe impl Sync for IrBodies {}
+
+/// What a row of `Context::funcs` resolves to: a Rust `FuncFn` or a register-form IR body.
+#[derive(Clone, Copy)]
+pub enum FuncEntry {
+    Rust(crate::FuncFn),
+    Ir {
+        enter: EnterFn,
+        body: *const u8,
+        flags: u8,
+    },
+}
+
+impl FuncEntry {
+    /// Identity of the target function or IR body (for `cold` and `forced` sets).
+    #[inline]
+    pub fn id(self) -> usize {
+        match self {
+            FuncEntry::Rust(f) => f as usize,
+            FuncEntry::Ir { body, .. } => body as usize,
+        }
+    }
+}
+
 /// The rows of one stretch of the address space (a module's code, the program's builtins).
 pub struct CodeTable<F: 'static> {
     /// The first row's granule (address >> GRANULE_BITS).
@@ -30,6 +78,8 @@ pub struct CodeTable<F: 'static> {
     pub rows: &'static [u32],
     /// The functions, by number.
     pub fns: &'static [F],
+    /// Register-form IR bodies (function numbers starting at `fns.len()`), if any.
+    pub ir: Option<&'static IrBodies>,
 }
 
 impl<F> Clone for CodeTable<F> {
@@ -49,13 +99,18 @@ impl<F: Copy> CodeTable<F> {
     }
 
     #[inline]
-    fn find(&self, addr: u32) -> Option<F> {
+    fn find_num(&self, addr: u32) -> Option<usize> {
         let g = (addr >> GRANULE_BITS).wrapping_sub(self.first) as usize;
         let [lo, hi] = *self.starts.get(g..)?.first_chunk::<2>()?;
         let rows = &self.rows[lo as usize..hi as usize];
         let i = rows.partition_point(|r| r & LOW < addr & LOW);
         let row = *rows.get(i)?;
-        (row & LOW == addr & LOW).then(|| self.fns[(row >> GRANULE_BITS) as usize])
+        (row & LOW == addr & LOW).then_some((row >> GRANULE_BITS) as usize)
+    }
+
+    #[inline]
+    fn find(&self, addr: u32) -> Option<F> {
+        self.fns.get(self.find_num(addr)?).copied()
     }
 
     fn iter(self) -> impl Iterator<Item = (u32, F)> {
@@ -64,6 +119,47 @@ impl<F: Copy> CodeTable<F> {
             self.rows[self.starts[g] as usize..self.starts[g + 1] as usize]
                 .iter()
                 .map(move |r| (base | r & LOW, self.fns[(r >> GRANULE_BITS) as usize]))
+        })
+    }
+}
+
+impl CodeTable<crate::FuncFn> {
+    #[inline]
+    fn entry(&self, num: usize) -> Option<FuncEntry> {
+        if let Some(&f) = self.fns.get(num) {
+            return Some(FuncEntry::Rust(f));
+        }
+        let ir = self.ir?;
+        let idx = num - self.fns.len();
+        debug_assert!(idx < ir.len as usize);
+        let body = unsafe { (ir.table as *const u8).offset(*ir.table.add(idx) as isize) };
+        let flags = if (idx as u32) < ir.clear_flags_end {
+            IR_FLAGS_CLEAR
+        } else if (idx as u32) < ir.clear_df_end {
+            IR_FLAGS_CLEAR_DF
+        } else {
+            IR_FLAGS_KEEP
+        };
+        Some(FuncEntry::Ir {
+            enter: ir.enter,
+            body,
+            flags,
+        })
+    }
+
+    #[inline]
+    fn find_entry(&self, addr: u32) -> Option<FuncEntry> {
+        self.entry(self.find_num(addr)?)
+    }
+
+    fn iter_entries(self) -> impl Iterator<Item = (u32, FuncEntry)> {
+        (0..self.starts.len() - 1).flat_map(move |g| {
+            let base = (self.first + g as u32) << GRANULE_BITS;
+            self.rows[self.starts[g] as usize..self.starts[g + 1] as usize]
+                .iter()
+                .filter_map(move |r| {
+                    Some((base | r & LOW, self.entry((r >> GRANULE_BITS) as usize)?))
+                })
         })
     }
 }
@@ -100,15 +196,19 @@ impl<F: Copy> CodeMap<F> {
     /// What the row of exactly `addr` has.
     #[inline]
     pub fn find(self, addr: u32) -> Option<F> {
+        self.table_for(addr)?.find(addr)
+    }
+
+    #[inline]
+    fn table_for(self, addr: u32) -> Option<&'static CodeTable<F>> {
         // (A program of one module has one table.)
-        let table = match self.0 {
+        Some(match self.0 {
             [one] => one,
             many => {
                 let after = many.partition_point(|t| t.first <= addr >> GRANULE_BITS);
                 &many[after.checked_sub(1)?]
             }
-        };
-        table.find(addr)
+        })
     }
 
     /// Whether the 4 KiB page of `addr` has a row.
@@ -171,9 +271,28 @@ impl<F: Copy> CodeMap<F> {
                     .collect::<Vec<_>>()
                     .leak(),
                 fns: part.iter().map(|r| r.1).collect::<Vec<_>>().leak(),
+                ir: None,
             });
         }
         CodeMap(tables.leak())
+    }
+}
+
+impl CodeMap<crate::FuncFn> {
+    /// What the row of exactly `addr` resolves to: a Rust `FuncFn` or a register-form IR body.
+    #[inline]
+    pub fn find_entry(self, addr: u32) -> Option<FuncEntry> {
+        self.table_for(addr)?.find_entry(addr)
+    }
+
+    /// Every row, by address, including register-form IR entries.
+    pub fn iter_entries(self) -> impl Iterator<Item = (u32, FuncEntry)> {
+        self.0.iter().flat_map(|t| t.iter_entries())
+    }
+
+    /// The shared IR entry adapter of this map, if any table has IR bodies.
+    pub fn ir_enter(self) -> Option<EnterFn> {
+        self.0.iter().find_map(|t| t.ir.map(|ir| ir.enter))
     }
 }
 
@@ -203,6 +322,7 @@ macro_rules! code_table {
             starts: &STARTS,
             rows: &WORDS,
             fns: &FNS,
+            ir: None,
         }
     }};
 }
@@ -312,5 +432,64 @@ mod tests {
             CodeMap::made(&[(0x1000, 1), (0x3000, 1)]),
             CodeMap::made(&[(0x2000, 2)]),
         ]);
+    }
+
+    #[test]
+    fn ir_bodies_resolve_offsets_and_flag_modes() {
+        use crate::{Context, FuncFn};
+        unsafe extern "C-unwind" fn dummy_enter(
+            _: *mut u8,
+            _: *mut u8,
+            pc: u32,
+            _: *const u8,
+        ) -> u64 {
+            pc as u64
+        }
+        fn rust_fn(_: &mut Context, pc: u32) -> u32 {
+            pc
+        }
+        static OFFSETS: [i32; 3] = [0x100, -0x40, 0x220];
+        static FNS: [FuncFn; 1] = [rust_fn];
+        static IR: IrBodies = IrBodies {
+            enter: dummy_enter,
+            table: OFFSETS.as_ptr(),
+            len: 3,
+            clear_flags_end: 1,
+            clear_df_end: 2,
+        };
+        static STARTS: [u32; 2] = [0, 4];
+        static WORDS: [u32; 4] = [
+            0x000, // rust_fn at 0x1000
+            0x110, // ir[0] (clear all) at 0x1010
+            0x220, // ir[1] (clear DF) at 0x1020
+            0x330, // ir[2] (keep) at 0x1030
+        ];
+        static TABLES: [CodeTable<FuncFn>; 1] = [CodeTable {
+            first: 0x10,
+            starts: &STARTS,
+            rows: &WORDS,
+            fns: &FNS,
+            ir: Some(&IR),
+        }];
+        let map = CodeMap(&TABLES);
+        let base = OFFSETS.as_ptr() as *const u8;
+        assert!(matches!(
+            map.find_entry(0x1000),
+            Some(FuncEntry::Rust(f)) if std::ptr::fn_addr_eq(f, rust_fn as FuncFn)
+        ));
+        for (addr, off, want_flags) in [
+            (0x1010, 0x100isize, IR_FLAGS_CLEAR),
+            (0x1020, -0x40isize, IR_FLAGS_CLEAR_DF),
+            (0x1030, 0x220isize, IR_FLAGS_KEEP),
+        ] {
+            let Some(FuncEntry::Ir { enter, body, flags }) = map.find_entry(addr) else {
+                panic!("missing IR entry at {addr:#x}");
+            };
+            assert!(std::ptr::fn_addr_eq(enter, dummy_enter as EnterFn));
+            assert_eq!(body, unsafe { base.offset(off) });
+            assert_eq!(flags, want_flags);
+        }
+        assert!(map.find_entry(0x1011).is_none());
+        assert_eq!(map.iter_entries().count(), 4);
     }
 }

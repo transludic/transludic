@@ -81,7 +81,7 @@ pub mod interp_api {
     #[cfg(feature = "interp")]
     pub use crate::interp::{FLAGS_WORD, StepWords, can_step, step_words};
 }
-pub use codemap::{CodeMap, CodeTable};
+pub use codemap::{CodeMap, CodeTable, IrBodies};
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
 pub mod code_epoch;

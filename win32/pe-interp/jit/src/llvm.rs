@@ -3780,6 +3780,49 @@ fn emit_linked(
     check::module(ll)
 }
 
+/// Shared LLVM entry adapter `@tcir_enter` plus the compact 4-byte PC-relative offset table
+/// `@{table_sym}` for all `bodies` (`tr_X` / `tm_X`) of a register-form module, to append to one
+/// `.ll-x86_64` module. Declares only bodies not already defined or declared in `existing`.
+pub fn tcir_enter_table(
+    row: &crate::calls::Row,
+    table_sym: &str,
+    bodies: &[String],
+    existing: &str,
+) -> String {
+    let mut known = std::collections::HashSet::new();
+    for line in existing.lines() {
+        if line.starts_with("define ") || line.starts_with("declare ") {
+            if let Some((_, rest)) = line.split_once('@')
+                && let Some((name, _)) = rest.split_once('(')
+            {
+                known.insert(name);
+            }
+        }
+    }
+    let mut out = String::new();
+    for sym in bodies {
+        if known.insert(sym.as_str()) {
+            out += &row.declare(sym);
+        }
+    }
+    let _ = writeln!(out, "@{table_sym} = dso_local constant [{} x i32] [", bodies.len());
+    for (i, sym) in bodies.iter().enumerate() {
+        let comma = if i + 1 < bodies.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "  i32 trunc (i64 sub (i64 ptrtoint (ptr @{sym} to i64), i64 ptrtoint (ptr @{table_sym} to i64)) to i32){comma}"
+        );
+    }
+    out += "], align 4\n";
+    out += &body::shared_enter(row);
+    out
+}
+
+/// Standalone `@tcir_enter` definition (for JIT execution tests that invoke register-form bodies).
+pub fn tcir_enter_only(row: &crate::calls::Row) -> String {
+    body::shared_enter(row)
+}
+
 /// Register form for one target, sharing the portable module's resolution and kept entries.
 pub fn module_tc_body(
     r: &Region,

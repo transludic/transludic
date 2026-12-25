@@ -69,14 +69,21 @@ struct Runs {
 static RUNS: OnceLock<Runs> = OnceLock::new();
 
 fn runs_of(funcs: CodeMap<FuncFn>) -> Box<[(u32, u32)]> {
-    // (first block, last block, function)
-    let mut runs: Vec<(u32, u32, FuncFn)> = Vec::new();
-    for (addr, f) in funcs.iter() {
-        let dropped = crate::interp::is_dropped_row(f);
+    // (first block, last block, function id)
+    let mut runs: Vec<(u32, u32, usize)> = Vec::new();
+    for (addr, f) in funcs.iter_entries() {
+        let cont = crate::interp::is_dropped_row(f)
+            || matches!(
+                f,
+                crate::codemap::FuncEntry::Ir {
+                    flags: crate::codemap::IR_FLAGS_KEEP,
+                    ..
+                }
+            );
         match runs.last_mut() {
-            Some((_, last, g)) if dropped || std::ptr::fn_addr_eq(*g, f) => *last = addr,
-            _ if dropped => {}
-            _ => runs.push((addr, addr, f)),
+            Some((_, last, g)) if cont || *g == f.id() => *last = addr,
+            _ if cont => {}
+            _ => runs.push((addr, addr, f.id())),
         }
     }
     let end = |i: usize| {
@@ -191,7 +198,7 @@ impl Context {
     /// `own_code` of the function whose range is [start, end). Decoded each time a whole copy is
     /// found: that is rare, and costs little beside the search.
     fn own_len(&self, start: u32, end: u32) -> Option<u32> {
-        let rows = self.funcs.iter().map(|(a, _)| a);
+        let rows = self.funcs.iter_entries().map(|(a, _)| a);
         let blocks: Vec<u32> = rows
             .skip_while(|a| *a < start)
             .take_while(|a| *a < end)
