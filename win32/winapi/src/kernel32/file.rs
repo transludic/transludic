@@ -2313,17 +2313,7 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
             .as_mut()
             .and_then(|m| m.remove(&hObject.to_raw()));
         if let Some((real, path)) = del {
-            let in_overlay = overlay().is_some_and(|ov| path.starts_with(ov));
-            if !in_overlay {
-                let _ = host::fs::remove_file(&path);
-            }
-            if let Some(ov) = overlay()
-                && shadow(ov, initial_cwd(), &real).is_some()
-            {
-                super::whiteout::add(initial_cwd(), &real);
-            }
-            super::wide::set_read_only(&path, false);
-            super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+            run_delete_on_close(&real, &path);
         }
         super::share::forget(hObject.to_raw());
         super::ntquery_file::forget(hObject.to_raw());
@@ -2333,6 +2323,80 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         super::iocb::forget(hObject.to_raw());
     }
     true
+}
+
+/// Unlink a FILE_FLAG_DELETE_ON_CLOSE file once its last file and mapping references are closed.
+// Wine: server/fd.c inode_destroy, unlink_closed_fd
+fn run_delete_on_close(real: &std::path::Path, path: &std::path::Path) {
+    let in_overlay = overlay().is_some_and(|ov| path.starts_with(ov));
+    if !in_overlay {
+        let _ = host::fs::remove_file(path);
+    }
+    if let Some(ov) = overlay()
+        && shadow(ov, initial_cwd(), real).is_some()
+    {
+        super::whiteout::add(initial_cwd(), real);
+    }
+    super::wide::set_read_only(path, false);
+    super::change::notify(path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+}
+
+/// A mapped file's handle was closed while mappings still hold it: transfer its deferred close
+/// state (`DELETE_ON_CLOSE`, `FILE_PATHS`) to the internal kept handle so cleanup runs when the
+/// last mapping closes (`finish_mapped_file_close`).
+// Wine: server/mapping.c mapping_destroy, server/fd.c inode_destroy
+pub(super) fn defer_close_for_mapping(from: u32, to: u32) {
+    if let Some(m) = FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        && let Some(path) = m.remove(&from)
+    {
+        m.insert(to, path);
+    }
+    if let Some(m) = DELETE_ON_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        && let Some(entry) = m.remove(&from)
+    {
+        m.insert(to, entry);
+    }
+}
+
+/// Finish close cleanup for a deferred-close file whose last mapping just closed.
+// Wine: server/mapping.c mapping_destroy, server/fd.c inode_destroy
+pub(super) fn finish_mapped_file_close(kept: u32) {
+    if let Some(m) = FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        m.remove(&kept);
+    }
+    let del = DELETE_ON_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.remove(&kept));
+    if let Some((real, path)) = del {
+        run_delete_on_close(&real, &path);
+    }
+    super::share::forget(kept);
+}
+
+/// Delete any remaining FILE_FLAG_DELETE_ON_CLOSE files when the process exits.
+// Wine: server/process.c process_destroy -> close_handle -> inode_destroy
+pub(super) fn flush_delete_on_close() {
+    let entries: Vec<_> = DELETE_ON_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .map(|m| m.drain().map(|(_, v)| v).collect())
+        .unwrap_or_default();
+    for (real, path) in entries {
+        run_delete_on_close(&real, &path);
+    }
 }
 
 /// Extra references DuplicateHandle made to objects without a count of their own (files;

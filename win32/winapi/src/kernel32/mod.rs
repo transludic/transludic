@@ -232,6 +232,8 @@ mod tests_datafile;
 #[cfg(test)]
 mod tests_debug_events;
 #[cfg(test)]
+mod tests_delete_on_close_map;
+#[cfg(test)]
 mod tests_dir_handle;
 #[cfg(test)]
 mod tests_dirchanges_latch;

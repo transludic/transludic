@@ -12,6 +12,7 @@ use crate::{
 /// before it is ours).
 #[win32_derive::dllexport]
 pub fn ExitProcess(_ctx: &mut Context, uExitCode: u32) -> u32 {
+    super::file::flush_delete_on_close();
     // Not a crash (the web build traps here): reported, so a run that ends is told apart.
     crate::crash::report_exit(uExitCode);
     // Direct3D 3/5's upload and read-back counts (d3dim bridge), when it ran.

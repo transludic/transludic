@@ -1491,12 +1491,17 @@ pub(super) fn keep_mapped_file(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(kept);
+    super::file::defer_close_for_mapping(h.to_raw(), kept.to_raw());
     None
 }
 
 /// A mapping (made of the file `file`) was closed: a file kept only for mappings goes when the
-/// last of them does.
-pub(super) fn release_mapped_file(objects: &mut crate::handle::Handles<Object>, file: HANDLE) {
+/// last of them does, returning the released internal handle so the caller can finish close
+/// cleanup outside kernel32's lock.
+pub(super) fn release_mapped_file(
+    objects: &mut crate::handle::Handles<Object>,
+    file: HANDLE,
+) -> Option<HANDLE> {
     let mut kept = KEPT_FILES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1505,10 +1510,11 @@ pub(super) fn release_mapped_file(objects: &mut crate::handle::Handles<Object>, 
             .iter()
             .any(|(_, o)| matches!(o, Object::FileMapping(m) if m.file == file))
     {
-        return;
+        return None;
     }
     kept.retain(|&k| k != file);
     objects.remove(file);
+    Some(file)
 }
 
 impl FileMapping {

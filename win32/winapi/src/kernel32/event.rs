@@ -299,17 +299,17 @@ pub fn close(handle: HANDLE) -> bool {
                     return true;
                 }
             }
-            let shared = match k.objects.remove(handle) {
+            let (shared, released_file) = match k.objects.remove(handle) {
                 Some(Object::FileMapping(m)) => {
                     super::k32file3::mapping_closed(handle.to_raw());
                     let (file, shared) = (m.file(), m.shared_memory());
-                    super::vista::release_mapped_file(&mut k.objects, file);
-                    shared
+                    let released = super::vista::release_mapped_file(&mut k.objects, file);
+                    (shared, released)
                 }
                 // A file a mapping was made of stays open for the mapping (issue 1084).
                 Some(file @ Object::File(_)) => {
                     drop(super::vista::keep_mapped_file(&mut k.objects, handle, file));
-                    None
+                    (None, None)
                 }
                 // A grant it holds goes with it: its thread is released by other events again
                 // (Wine: a wait holds its objects, end_wait releases them, so a satisfied wait
@@ -319,14 +319,17 @@ pub fn close(handle: HANDLE) -> bool {
                     for tid in &e.granted {
                         granted.remove(tid);
                     }
-                    None
+                    (None, None)
                 }
-                _ => None,
+                _ => (None, None),
             };
             // Its name goes with it (a later object of that name is a new one).
             k.names.retain(|_, h| *h != handle);
             drop(k);
             crate::kernel32::drop_file_locks(handle.to_raw());
+            if let Some(kept) = released_file {
+                super::file::finish_mapped_file_close(kept.to_raw());
+            }
             if let Some(addr) = shared {
                 crate::kernel32::shared_release(addr);
             }
