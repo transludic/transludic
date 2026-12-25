@@ -507,6 +507,7 @@ impl<'a> Reads<'a> {
                 if bits != 0 {
                     found.insert((
                         owner,
+                        None,
                         format!(
                             "function {owner:#x}: {} read at entry of a pointer-called function, \
                              where nothing defines them",
