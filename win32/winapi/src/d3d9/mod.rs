@@ -622,6 +622,11 @@ fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     if let Some((entries, objs)) = (*st.screen_palette).clone() {
         backend::set_screen_palette(&entries, &objs);
     }
+    // Hand the current texture palette back too: SetCurrentTexturePalette early-returns
+    // when the palette index is unchanged, so P8 textures would otherwise upload white.
+    if let Some(entries) = st.palettes.get(&st.current_palette) {
+        backend::set_palette(entries);
+    }
     // Levels whose guest copy was freed (THESEUS_D3D9_COPIES=drop) have nothing to come back from.
     st.uploaded.clear();
     let gone = st.objects.values().filter(|o| o.dropped).count();

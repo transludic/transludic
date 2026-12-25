@@ -3377,6 +3377,13 @@ impl Backend for WebGpu {
     }
 }
 
+#[cfg(test)]
+pub(super) fn palette_for_test() -> Option<[[u8; 4]; 256]> {
+    GPU.lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|gpu| gpu.palette))
+}
+
 /// `surface`'s color (0xRRGGBB) at its pixel (x, y) from the top left, for a scripted wait
 /// (probe_present): the texel copied into a 1x1 texture and that read back (the page waits for
 /// it), not the whole frame. WebGPU's texel coordinates count rows from the top, as

@@ -313,3 +313,52 @@ fn plain_surface_gl_written_clears_after_lock_readback() {
         },
     );
 }
+
+#[test]
+fn rebuild_backend_restores_current_texture_palette() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::rebuild_backend_restores_current_texture_palette"
+        ),
+        || {
+            use std::sync::atomic::Ordering;
+            // SAFETY: this test's own process, before anything reads the environment.
+            unsafe { envvar::set_var("THESEUS_D3D9_BACKEND", "webgpu") };
+            assert!(backend::webgpu());
+
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            backend::init(ctx.thread_id, 64, 64);
+
+            let mut pal = [[0x00, 0x00, 0x00, 0xff]; 256];
+            pal[0] = [0x11, 0x22, 0x33, 0xff];
+            pal[1] = [0xaa, 0xbb, 0xcc, 0xff];
+            let pal_addr = 0x0010_0000u32;
+            ctx.memory.write(pal_addr, pal);
+
+            assert_eq!(
+                IDirect3DDevice9::SetPaletteEntries(&mut ctx, 0x1000, 3, pal_addr),
+                S_OK
+            );
+            assert_eq!(
+                IDirect3DDevice9::SetCurrentTexturePalette(&mut ctx, 0x1000, 3),
+                S_OK
+            );
+            assert_eq!(wgpu::palette_for_test(), Some(pal));
+
+            DEVICE_STATE.store(DEVICE_NOT_RESET, Ordering::Release);
+            assert!(rebuild_backend(&mut ctx, 64, 64));
+            assert_eq!(
+                wgpu::palette_for_test(),
+                Some(pal),
+                "rebuilt backend must receive the active texture palette"
+            );
+            // Re-selecting the same palette early-returns and must still keep the restored entries.
+            assert_eq!(
+                IDirect3DDevice9::SetCurrentTexturePalette(&mut ctx, 0x1000, 3),
+                S_OK
+            );
+            assert_eq!(wgpu::palette_for_test(), Some(pal));
+        },
+    );
+}
