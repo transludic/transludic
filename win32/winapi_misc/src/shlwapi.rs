@@ -19,6 +19,8 @@ mod path;
 pub use path::*;
 mod string;
 pub use string::*;
+mod url_assoc;
+pub use url_assoc::*;
 mod wide;
 pub use wide::*;
 

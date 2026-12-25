@@ -1,0 +1,1138 @@
+//! Wide WinINet session/connection/HTTP/FTP/Gopher/cookie/option exports.
+//!
+//! Preserves real handle lifecycle (`InternetOpenW` -> `InternetConnectW` -> `HttpOpenRequestW`
+//! -> `HttpAddRequestHeadersW` -> `InternetCloseHandle`) and returns honest offline WinINet error
+//! codes (`ERROR_INTERNET_NAME_NOT_RESOLVED`, `ERROR_INTERNET_INCORRECT_HANDLE_TYPE`,
+//! `ERROR_INTERNET_INCORRECT_HANDLE_STATE`, `ERROR_NO_MORE_ITEMS`) with `faked!` logging for
+//! operations that would require a network.
+// provenance-default: wine-informed (behaviour from Wine's wininet internet.c, http.c, ftp.c, gopher.c, dialogs.c)
+
+use std::sync::Mutex;
+
+use runtime::Context;
+
+use super::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INTERNET_INCORRECT_HANDLE_TYPE, ERROR_INTERNET_INVALID_OPTION,
+    ERROR_INTERNET_NAME_NOT_RESOLVED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, HandleKind,
+    INTERNET_HANDLE_TYPE_CONNECT_HTTP, INTERNET_HANDLE_TYPE_HTTP_REQUEST,
+    INTERNET_HANDLE_TYPE_INTERNET, INTERNET_INVALID_STATUS_CALLBACK, INTERNET_OPEN_TYPE_PROXY,
+    INTERNET_OPTION_HANDLE_TYPE, INTERNET_OPTION_PROXY, alloc_handle, handles,
+};
+
+const ERROR_SUCCESS: u32 = 0;
+const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+const ERROR_NO_MORE_ITEMS: u32 = 259;
+const ERROR_CANCELLED: u32 = 1223;
+const ERROR_INTERNET_INCORRECT_HANDLE_STATE: u32 = 12019;
+const ERROR_HTTP_HEADER_NOT_FOUND: u32 = 12150;
+
+const INTERNET_SERVICE_FTP: u32 = 1;
+const INTERNET_SERVICE_GOPHER: u32 = 2;
+const INTERNET_SERVICE_HTTP: u32 = 3;
+
+const FLAGS_ERROR_UI_FLAGS_NO_UI: u32 = 0x04;
+const INVALID_SET_FILE_POINTER: u32 = u32::MAX;
+
+static COOKIES: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+
+fn cookies() -> std::sync::MutexGuard<'static, Vec<(String, String, String)>> {
+    COOKIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn read_user_u32(ctx: &Context, addr: u32) -> Option<u32> {
+    let bytes = crate::guest::user_bytes(&ctx.memory, addr, 4)?;
+    match bytes {
+        &[a, b, c, d] => Some(u32::from_le_bytes([a, b, c, d])),
+        _ => None,
+    }
+}
+
+fn write_user_u32(ctx: &mut Context, addr: u32, val: u32) -> bool {
+    crate::guest::write_user(&mut ctx.memory, addr, &val.to_le_bytes())
+}
+
+fn write_user_u16(ctx: &mut Context, addr: u32, val: u16) -> bool {
+    crate::guest::write_user(&mut ctx.memory, addr, &val.to_le_bytes())
+}
+
+fn read_wstr_lossy(ctx: &Context, ptr: u32, max_chars: usize) -> Option<String> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut units = Vec::new();
+    for i in 0..max_chars {
+        let off = u32::try_from(i.saturating_mul(2)).ok()?;
+        let addr = ptr.checked_add(off)?;
+        let bytes = crate::guest::user_bytes(&ctx.memory, addr, 2)?;
+        let ch = match bytes {
+            &[lo, hi] => u16::from_le_bytes([lo, hi]),
+            _ => return None,
+        };
+        if ch == 0 {
+            break;
+        }
+        units.push(ch);
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn write_wstr(ctx: &mut Context, ptr: u32, s: &str) -> bool {
+    let mut bytes = Vec::with_capacity(s.len().saturating_add(1).saturating_mul(2));
+    for u in s.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    crate::guest::write_user(&mut ctx.memory, ptr, &bytes)
+}
+
+fn handle_kind(h: u32) -> Option<HandleKind> {
+    handles().iter().find(|e| e.handle == h).map(|e| e.kind)
+}
+
+fn ftp_handle_error(h_connect: u32) -> u32 {
+    if h_connect == 0 {
+        return ERROR_INVALID_HANDLE;
+    }
+    match handle_kind(h_connect) {
+        Some(_) => ERROR_INTERNET_INCORRECT_HANDLE_TYPE,
+        None => ERROR_INVALID_HANDLE,
+    }
+}
+
+/// InternetOpenW: creates a WinINet session handle (wide variant of InternetOpenA).
+// provenance: wine-informed dlls/wininet/internet.c InternetOpenW
+// Wine: dlls/wininet/internet.c InternetOpenW (INTERNET_SetLastError(0);
+// INTERNET_OPEN_TYPE_PROXY without proxy -> ERROR_INVALID_PARAMETER; returns WH_HINIT handle)
+#[win32_derive::dllexport]
+pub fn InternetOpenW(
+    ctx: &mut Context,
+    lpszAgent: u32,
+    dwAccessType: u32,
+    lpszProxy: u32,
+    lpszProxyBypass: u32,
+    dwFlags: u32,
+) -> u32 {
+    let _ = (ctx, lpszAgent, lpszProxyBypass);
+    if dwFlags & super::INTERNET_FLAG_ASYNC != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "wininet",
+            "InternetOpenW: INTERNET_FLAG_ASYNC ignored (offline; no async callbacks)"
+        );
+    }
+    crate::kernel32::set_last_error(0);
+    if dwAccessType == INTERNET_OPEN_TYPE_PROXY && lpszProxy == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    alloc_handle(HandleKind::Session)
+}
+
+/// InternetConnectW: opens an HTTP connection handle offline; FTP and Gopher fail offline with
+/// `ERROR_INTERNET_NAME_NOT_RESOLVED`.
+// provenance: wine-informed dlls/wininet/internet.c InternetConnectW
+// Wine: dlls/wininet/internet.c InternetConnectW (validates WH_HINIT handle, non-NULL server,
+// and dwService; HTTP allocates a connection handle without connecting yet, FTP/Gopher connect)
+#[win32_derive::dllexport]
+pub fn InternetConnectW(
+    ctx: &mut Context,
+    hInternet: u32,
+    lpszServerName: u32,
+    nServerPort: u32,
+    lpszUserName: u32,
+    lpszPassword: u32,
+    dwService: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> u32 {
+    let _ = (
+        ctx,
+        nServerPort,
+        lpszUserName,
+        lpszPassword,
+        dwFlags,
+        dwContext,
+    );
+    if lpszServerName == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    match handle_kind(hInternet) {
+        None => {
+            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        Some(HandleKind::Session) => {}
+        Some(_) => {
+            crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+            return 0;
+        }
+    }
+    match dwService {
+        INTERNET_SERVICE_HTTP => {
+            crate::kernel32::set_last_error(0);
+            alloc_handle(HandleKind::ConnectHttp)
+        }
+        INTERNET_SERVICE_FTP | INTERNET_SERVICE_GOPHER => {
+            crate::faked::faked!(
+                kind: "differs",
+                "wininet",
+                "InternetConnectW(FTP/Gopher): offline, ERROR_INTERNET_NAME_NOT_RESOLVED"
+            );
+            crate::kernel32::set_last_error(ERROR_INTERNET_NAME_NOT_RESOLVED);
+            0
+        }
+        _ => {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+}
+
+/// InternetOpenUrlW: offline refusal with `ERROR_INTERNET_NAME_NOT_RESOLVED`.
+// provenance: wine-informed dlls/wininet/internet.c InternetOpenUrlW
+// Wine: dlls/wininet/internet.c InternetOpenUrlW (!lpszUrl -> ERROR_INVALID_PARAMETER;
+// non-session handle -> ERROR_INTERNET_INCORRECT_HANDLE_TYPE; offline -> NAME_NOT_RESOLVED)
+#[win32_derive::dllexport]
+pub fn InternetOpenUrlW(
+    ctx: &mut Context,
+    hInternet: u32,
+    lpszUrl: u32,
+    lpszHeaders: u32,
+    dwHeadersLength: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> u32 {
+    let _ = (ctx, lpszHeaders, dwHeadersLength, dwFlags, dwContext);
+    if lpszUrl == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if handle_kind(hInternet) != Some(HandleKind::Session) {
+        crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return 0;
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "wininet",
+        "InternetOpenUrlW: offline, ERROR_INTERNET_NAME_NOT_RESOLVED"
+    );
+    crate::kernel32::set_last_error(ERROR_INTERNET_NAME_NOT_RESOLVED);
+    0
+}
+
+/// InternetQueryDataAvailable: validates handle and output pointer; no response data exists offline.
+// provenance: wine-informed dlls/wininet/internet.c InternetQueryDataAvailable
+// Wine: dlls/wininet/internet.c InternetQueryDataAvailable (ERROR_INVALID_HANDLE for unknown,
+// ERROR_INTERNET_INCORRECT_HANDLE_TYPE for non-file/request, INCORRECT_HANDLE_STATE if unsent)
+#[win32_derive::dllexport]
+pub fn InternetQueryDataAvailable(
+    ctx: &mut Context,
+    hFile: u32,
+    lpdwNumberOfBytesAvailable: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> bool {
+    let _ = (dwFlags, dwContext);
+    if lpdwNumberOfBytesAvailable != 0 && !write_user_u32(ctx, lpdwNumberOfBytesAvailable, 0) {
+        crate::guest::bad_pointer("InternetQueryDataAvailable", lpdwNumberOfBytesAvailable);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    match handle_kind(hFile) {
+        None => crate::kernel32::set_last_error(ERROR_INVALID_HANDLE),
+        Some(HandleKind::HttpRequest) => {
+            crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE);
+        }
+        Some(_) => crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE),
+    }
+    false
+}
+
+/// InternetWriteFile: validates buffer/count pointers and handle; fails offline.
+// provenance: wine-informed dlls/wininet/internet.c InternetWriteFile
+// Wine: dlls/wininet/internet.c InternetWriteFile (!lpBuffer || !lpdwWritten -> INVALID_PARAMETER;
+// unknown handle -> INVALID_HANDLE; unsent request -> INCORRECT_HANDLE_STATE)
+#[win32_derive::dllexport]
+pub fn InternetWriteFile(
+    ctx: &mut Context,
+    hFile: u32,
+    lpBuffer: u32,
+    dwNumberOfBytesToWrite: u32,
+    lpdwNumberOfBytesWritten: u32,
+) -> bool {
+    let _ = dwNumberOfBytesToWrite;
+    if lpBuffer == 0 || lpdwNumberOfBytesWritten == 0 {
+        if lpdwNumberOfBytesWritten != 0 && !write_user_u32(ctx, lpdwNumberOfBytesWritten, 0) {
+            crate::guest::bad_pointer("InternetWriteFile", lpdwNumberOfBytesWritten);
+        }
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if !write_user_u32(ctx, lpdwNumberOfBytesWritten, 0) {
+        crate::guest::bad_pointer("InternetWriteFile", lpdwNumberOfBytesWritten);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    match handle_kind(hFile) {
+        None => crate::kernel32::set_last_error(ERROR_INVALID_HANDLE),
+        Some(HandleKind::HttpRequest) => {
+            crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE);
+        }
+        Some(_) => crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE),
+    }
+    false
+}
+
+/// InternetErrorDlg: validates hWnd/hRequest as Wine does; no interactive dialog is shown.
+// provenance: wine-informed dlls/wininet/dialogs.c InternetErrorDlg
+// Wine: dlls/wininet/dialogs.c InternetErrorDlg (!hWnd && !(dwFlags & NO_UI) -> INVALID_HANDLE;
+// unknown hRequest -> INVALID_HANDLE; non-HTTP-request hRequest -> ERROR_SUCCESS)
+#[win32_derive::dllexport]
+pub fn InternetErrorDlg(
+    _ctx: &mut Context,
+    hWnd: u32,
+    hRequest: u32,
+    dwError: u32,
+    dwFlags: u32,
+    lppvData: u32,
+) -> u32 {
+    let _ = (dwError, lppvData);
+    if hWnd == 0 && (dwFlags & FLAGS_ERROR_UI_FLAGS_NO_UI) == 0 {
+        return ERROR_INVALID_HANDLE;
+    }
+    if hRequest != 0 {
+        match handle_kind(hRequest) {
+            None => return ERROR_INVALID_HANDLE,
+            Some(HandleKind::HttpRequest) => {}
+            Some(_) => return ERROR_SUCCESS,
+        }
+    }
+    crate::faked::faked!(
+        "wininet",
+        "InternetErrorDlg: no UI dialog (returns ERROR_CANCELLED / ERROR_SUCCESS)"
+    );
+    if dwFlags & FLAGS_ERROR_UI_FLAGS_NO_UI != 0 {
+        ERROR_SUCCESS
+    } else {
+        ERROR_CANCELLED
+    }
+}
+
+/// InternetSetFilePointer: no seekable network stream exists offline.
+// provenance: wine-informed dlls/wininet/internet.c InternetSetFilePointer
+// Wine: dlls/wininet/internet.c InternetSetFilePointer (returns INVALID_SET_FILE_POINTER with
+// ERROR_INVALID_HANDLE or ERROR_INTERNET_INCORRECT_HANDLE_TYPE)
+#[win32_derive::dllexport]
+pub fn InternetSetFilePointer(
+    _ctx: &mut Context,
+    hFile: u32,
+    lDistanceToMove: i32,
+    pReserved: u32,
+    dwMoveMethod: u32,
+    dwContext: u32,
+) -> u32 {
+    let _ = (lDistanceToMove, pReserved, dwMoveMethod, dwContext);
+    let err = match handle_kind(hFile) {
+        None => ERROR_INVALID_HANDLE,
+        Some(HandleKind::HttpRequest) => ERROR_INTERNET_INCORRECT_HANDLE_STATE,
+        Some(_) => ERROR_INTERNET_INCORRECT_HANDLE_TYPE,
+    };
+    crate::kernel32::set_last_error(err);
+    INVALID_SET_FILE_POINTER
+}
+
+/// InternetFindNextFileW: no FTP/Gopher enumeration handles exist offline.
+// provenance: wine-informed dlls/wininet/internet.c InternetFindNextFileW
+// Wine: dlls/wininet/internet.c InternetFindNextFileW (!lpvFindData -> INVALID_PARAMETER;
+// unknown handle -> INVALID_HANDLE; non-find handle -> INCORRECT_HANDLE_TYPE)
+#[win32_derive::dllexport]
+pub fn InternetFindNextFileW(_ctx: &mut Context, hFind: u32, lpvFindData: u32) -> bool {
+    if lpvFindData == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let err = match handle_kind(hFind) {
+        None => ERROR_INVALID_HANDLE,
+        Some(_) => ERROR_INTERNET_INCORRECT_HANDLE_TYPE,
+    };
+    crate::kernel32::set_last_error(err);
+    false
+}
+
+/// InternetSetCookieW: stores an in-memory session cookie for the URL.
+// provenance: wine-informed dlls/wininet/cookie.c InternetSetCookieW
+// Wine: dlls/wininet/cookie.c InternetSetCookieW (!lpszUrl || !lpszCookieData -> INVALID_PARAMETER)
+#[win32_derive::dllexport]
+pub fn InternetSetCookieW(
+    ctx: &mut Context,
+    lpszUrl: u32,
+    lpszCookieName: u32,
+    lpszCookieData: u32,
+) -> bool {
+    if lpszUrl == 0 || lpszCookieData == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(url) = read_wstr_lossy(ctx, lpszUrl, 4096) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let Some(data) = read_wstr_lossy(ctx, lpszCookieData, 4096) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let name = if lpszCookieName != 0 {
+        read_wstr_lossy(ctx, lpszCookieName, 1024).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let url_key = url.to_ascii_lowercase();
+    let mut jar = cookies();
+    if let Some(entry) = jar.iter_mut().find(|(u, n, _)| *u == url_key && *n == name) {
+        entry.2 = data;
+    } else {
+        jar.push((url_key, name, data));
+    }
+    true
+}
+
+/// InternetGetCookieW: retrieves cookies stored via `InternetSetCookieW`, or `ERROR_NO_MORE_ITEMS`.
+// provenance: wine-informed dlls/wininet/cookie.c InternetGetCookieW
+// Wine: dlls/wininet/cookie.c InternetGetCookieW (!lpszUrl || !lpdwSize -> INVALID_PARAMETER;
+// no matching cookie -> ERROR_NO_MORE_ITEMS; too-small buffer -> ERROR_INSUFFICIENT_BUFFER)
+#[win32_derive::dllexport]
+pub fn InternetGetCookieW(
+    ctx: &mut Context,
+    lpszUrl: u32,
+    lpszCookieName: u32,
+    lpszCookieData: u32,
+    lpdwSize: u32,
+) -> bool {
+    let _ = lpszCookieName;
+    if lpszUrl == 0 || lpdwSize == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(url) = read_wstr_lossy(ctx, lpszUrl, 4096) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let url_key = url.to_ascii_lowercase();
+    let joined: String = {
+        let jar = cookies();
+        let mut parts = Vec::new();
+        for (u, n, d) in jar.iter() {
+            if *u == url_key {
+                if n.is_empty() {
+                    parts.push(d.clone());
+                } else {
+                    parts.push(format!("{n}={d}"));
+                }
+            }
+        }
+        parts.join("; ")
+    };
+    if joined.is_empty() {
+        crate::kernel32::set_last_error(ERROR_NO_MORE_ITEMS);
+        return false;
+    }
+    let chars_with_nul = joined.encode_utf16().count().saturating_add(1);
+    let Ok(need_chars) = u32::try_from(chars_with_nul) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let Ok(need_bytes) = u32::try_from(chars_with_nul.saturating_mul(2)) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    // Wine dlls/wininet/cookie.c:759-771:
+    // - NULL lpszCookieData -> write required size in BYTES and return TRUE.
+    // - Too-small buffer -> write required size in BYTES, ERROR_INSUFFICIENT_BUFFER, FALSE.
+    // - Success -> write WCHAR count (including NUL) and return TRUE.
+    if lpszCookieData == 0 {
+        if !write_user_u32(ctx, lpdwSize, need_bytes) {
+            crate::guest::bad_pointer("InternetGetCookieW", lpdwSize);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        return true;
+    }
+    let Some(have) = read_user_u32(ctx, lpdwSize) else {
+        crate::guest::bad_pointer("InternetGetCookieW", lpdwSize);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if have < need_chars {
+        if !write_user_u32(ctx, lpdwSize, need_bytes) {
+            crate::guest::bad_pointer("InternetGetCookieW", lpdwSize);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    if !write_wstr(ctx, lpszCookieData, &joined) {
+        crate::guest::bad_pointer("InternetGetCookieW", lpszCookieData);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if !write_user_u32(ctx, lpdwSize, need_chars) {
+        crate::guest::bad_pointer("InternetGetCookieW", lpdwSize);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    true
+}
+
+/// InternetGetLastResponseInfoW: reports no extended server error string (0 / empty string).
+// provenance: wine-informed dlls/wininet/internet.c InternetGetLastResponseInfoW
+// Wine: dlls/wininet/internet.c:1496-1515 InternetGetLastResponseInfoW (when no extended error
+// exists, writes 0 to *lpdwError and *lpdwBufferLength and returns TRUE even if lpszBuffer is
+// NULL or *lpdwBufferLength is 0)
+#[win32_derive::dllexport]
+pub fn InternetGetLastResponseInfoW(
+    ctx: &mut Context,
+    lpdwError: u32,
+    lpszBuffer: u32,
+    lpdwBufferLength: u32,
+) -> bool {
+    if lpdwError == 0 || lpdwBufferLength == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(have) = read_user_u32(ctx, lpdwBufferLength) else {
+        crate::guest::bad_pointer("InternetGetLastResponseInfoW", lpdwBufferLength);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if !write_user_u32(ctx, lpdwError, 0) {
+        crate::guest::bad_pointer("InternetGetLastResponseInfoW", lpdwError);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if !write_user_u32(ctx, lpdwBufferLength, 0) {
+        crate::guest::bad_pointer("InternetGetLastResponseInfoW", lpdwBufferLength);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if lpszBuffer != 0 && have > 0 && !write_user_u16(ctx, lpszBuffer, 0) {
+        crate::guest::bad_pointer("InternetGetLastResponseInfoW", lpszBuffer);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    true
+}
+
+/// InternetQueryOptionW: wide variant of InternetQueryOptionA; answers global proxy and handle type.
+// provenance: wine-informed dlls/wininet/internet.c InternetQueryOptionW
+// Wine: dlls/wininet/internet.c InternetQueryOptionW (same handle-type and global-proxy rules as
+// InternetQueryOptionA)
+#[win32_derive::dllexport]
+pub fn InternetQueryOptionW(
+    ctx: &mut Context,
+    hInternet: u32,
+    dwOption: u32,
+    lpBuffer: u32,
+    lpdwBufferLength: u32,
+) -> bool {
+    if hInternet != 0 {
+        let Some(kind) = handle_kind(hInternet) else {
+            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        };
+        if lpdwBufferLength == 0 {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        if dwOption != INTERNET_OPTION_HANDLE_TYPE {
+            crate::faked::hit_dyn(
+                "faked",
+                "wininet",
+                &format!("InternetQueryOptionW handle option {dwOption} not supported"),
+            );
+            crate::kernel32::set_last_error(ERROR_INTERNET_INVALID_OPTION);
+            return false;
+        }
+        let Some(have) = read_user_u32(ctx, lpdwBufferLength) else {
+            crate::guest::bad_pointer("InternetQueryOptionW", lpdwBufferLength);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        };
+        if have < 4 || lpBuffer == 0 {
+            crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return false;
+        }
+        let htype = match kind {
+            HandleKind::Session => INTERNET_HANDLE_TYPE_INTERNET,
+            HandleKind::ConnectHttp => INTERNET_HANDLE_TYPE_CONNECT_HTTP,
+            HandleKind::HttpRequest => INTERNET_HANDLE_TYPE_HTTP_REQUEST,
+        };
+        if !write_user_u32(ctx, lpBuffer, htype) {
+            crate::guest::bad_pointer("InternetQueryOptionW", lpBuffer);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        if !write_user_u32(ctx, lpdwBufferLength, 4) {
+            crate::guest::bad_pointer("InternetQueryOptionW", lpdwBufferLength);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        return true;
+    }
+    if dwOption == INTERNET_OPTION_PROXY {
+        return super::InternetQueryOptionA(ctx, 0, dwOption, lpBuffer, lpdwBufferLength);
+    }
+    if lpdwBufferLength == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    crate::faked::hit_dyn(
+        "faked",
+        "wininet",
+        &format!("InternetQueryOptionW global option {dwOption} not supported"),
+    );
+    crate::kernel32::set_last_error(ERROR_INTERNET_INVALID_OPTION);
+    false
+}
+
+/// InternetSetOptionExW: validates handle; refuses unsupported options with `ERROR_INTERNET_INVALID_OPTION`.
+// provenance: wine-informed dlls/wininet/internet.c InternetSetOptionExW
+// Wine: dlls/wininet/internet.c InternetSetOptionExW (unknown handle -> ERROR_INVALID_HANDLE;
+// unsupported option -> ERROR_INTERNET_INVALID_OPTION)
+#[win32_derive::dllexport]
+pub fn InternetSetOptionExW(
+    _ctx: &mut Context,
+    hInternet: u32,
+    dwOption: u32,
+    lpBuffer: u32,
+    dwBufferLength: u32,
+    dwFlags: u32,
+) -> bool {
+    let _ = (lpBuffer, dwBufferLength, dwFlags);
+    if hInternet != 0 && handle_kind(hInternet).is_none() {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    crate::faked::hit_dyn(
+        "faked",
+        "wininet",
+        &format!("InternetSetOptionExW option {dwOption} refused"),
+    );
+    crate::kernel32::set_last_error(ERROR_INTERNET_INVALID_OPTION);
+    false
+}
+
+/// InternetSetStatusCallbackW: swaps the status callback on any live WinINet handle.
+// provenance: wine-informed dlls/wininet/internet.c InternetSetStatusCallbackW
+// Wine: dlls/wininet/internet.c InternetSetStatusCallbackW (unknown handle ->
+// INTERNET_INVALID_STATUS_CALLBACK; returns previous callback otherwise)
+#[win32_derive::dllexport]
+pub fn InternetSetStatusCallbackW(
+    _ctx: &mut Context,
+    hInternet: u32,
+    lpfnInternetCallback: u32,
+) -> u32 {
+    match handles().iter_mut().find(|e| e.handle == hInternet) {
+        Some(entry) => std::mem::replace(&mut entry.callback, lpfnInternetCallback),
+        None => INTERNET_INVALID_STATUS_CALLBACK,
+    }
+}
+
+/// HttpOpenRequestW: creates an HTTP request handle on an HTTP connection handle.
+// provenance: wine-informed dlls/wininet/http.c HttpOpenRequestW
+// Wine: dlls/wininet/http.c HttpOpenRequestW (requires WH_HHTTPSESSION connection handle;
+// allocates WH_HHTTPREQ handle without performing network I/O)
+#[win32_derive::dllexport]
+pub fn HttpOpenRequestW(
+    _ctx: &mut Context,
+    hConnect: u32,
+    lpszVerb: u32,
+    lpszObjectName: u32,
+    lpszVersion: u32,
+    lpszReferer: u32,
+    lplpszAcceptTypes: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> u32 {
+    let _ = (
+        lpszVerb,
+        lpszObjectName,
+        lpszVersion,
+        lpszReferer,
+        lplpszAcceptTypes,
+        dwFlags,
+        dwContext,
+    );
+    match handle_kind(hConnect) {
+        None => {
+            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+        Some(HandleKind::ConnectHttp) => {
+            crate::kernel32::set_last_error(0);
+            alloc_handle(HandleKind::HttpRequest)
+        }
+        Some(_) => {
+            crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+            0
+        }
+    }
+}
+
+/// HttpAddRequestHeadersW: attaches request headers to an HTTP request handle.
+// provenance: wine-informed dlls/wininet/http.c HttpAddRequestHeadersW
+// Wine: dlls/wininet/http.c HttpAddRequestHeadersW (requires WH_HHTTPREQ and non-NULL headers)
+#[win32_derive::dllexport]
+pub fn HttpAddRequestHeadersW(
+    ctx: &mut Context,
+    hRequest: u32,
+    lpszHeaders: u32,
+    dwHeadersLength: u32,
+    dwModifiers: u32,
+) -> bool {
+    let _ = dwModifiers;
+    if lpszHeaders == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let max_chars = if dwHeadersLength == 0 || dwHeadersLength == u32::MAX {
+        4096
+    } else {
+        usize::try_from(dwHeadersLength).unwrap_or(4096).min(4096)
+    };
+    let Some(hdrs) = read_wstr_lossy(ctx, lpszHeaders, max_chars) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let mut guard = handles();
+    let Some(entry) = guard.iter_mut().find(|e| e.handle == hRequest) else {
+        drop(guard);
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    if entry.kind != HandleKind::HttpRequest {
+        drop(guard);
+        crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return false;
+    }
+    entry.headers.push(hdrs);
+    true
+}
+
+/// HttpSendRequestW: offline refusal on an HTTP request handle (`ERROR_INTERNET_NAME_NOT_RESOLVED`).
+// provenance: wine-informed dlls/wininet/http.c HttpSendRequestW
+// Wine: dlls/wininet/http.c HttpSendRequestW (requires WH_HHTTPREQ; offline fails with
+// ERROR_INTERNET_NAME_NOT_RESOLVED)
+#[win32_derive::dllexport]
+pub fn HttpSendRequestW(
+    _ctx: &mut Context,
+    hRequest: u32,
+    lpszHeaders: u32,
+    dwHeadersLength: u32,
+    lpOptional: u32,
+    dwOptionalLength: u32,
+) -> bool {
+    let _ = (lpszHeaders, dwHeadersLength, lpOptional, dwOptionalLength);
+    match handle_kind(hRequest) {
+        None => {
+            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        }
+        Some(HandleKind::HttpRequest) => {}
+        Some(_) => {
+            crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+            return false;
+        }
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "wininet",
+        "HttpSendRequestW: offline, ERROR_INTERNET_NAME_NOT_RESOLVED"
+    );
+    crate::kernel32::set_last_error(ERROR_INTERNET_NAME_NOT_RESOLVED);
+    false
+}
+
+/// HttpSendRequestExW: offline refusal on an HTTP request handle (`ERROR_INTERNET_NAME_NOT_RESOLVED`).
+// provenance: wine-informed dlls/wininet/http.c HttpSendRequestExW
+// Wine: dlls/wininet/http.c HttpSendRequestExW (requires WH_HHTTPREQ; offline fails with
+// ERROR_INTERNET_NAME_NOT_RESOLVED)
+#[win32_derive::dllexport]
+pub fn HttpSendRequestExW(
+    _ctx: &mut Context,
+    hRequest: u32,
+    lpBuffersIn: u32,
+    lpBuffersOut: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> bool {
+    let _ = (lpBuffersIn, lpBuffersOut, dwFlags, dwContext);
+    match handle_kind(hRequest) {
+        None => {
+            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        }
+        Some(HandleKind::HttpRequest) => {}
+        Some(_) => {
+            crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+            return false;
+        }
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "wininet",
+        "HttpSendRequestExW: offline, ERROR_INTERNET_NAME_NOT_RESOLVED"
+    );
+    crate::kernel32::set_last_error(ERROR_INTERNET_NAME_NOT_RESOLVED);
+    false
+}
+
+/// HttpEndRequestW: fails because no `HttpSendRequestExW` request is in progress offline.
+// provenance: wine-informed dlls/wininet/http.c HttpEndRequestW
+// Wine: dlls/wininet/http.c HttpEndRequestW (requires WH_HHTTPREQ; fails when not in send state)
+#[win32_derive::dllexport]
+pub fn HttpEndRequestW(
+    _ctx: &mut Context,
+    hRequest: u32,
+    lpBuffersOut: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> bool {
+    let _ = (lpBuffersOut, dwFlags, dwContext);
+    match handle_kind(hRequest) {
+        None => {
+            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        }
+        Some(HandleKind::HttpRequest) => {}
+        Some(_) => {
+            crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+            return false;
+        }
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "wininet",
+        "HttpEndRequestW: offline, ERROR_INTERNET_INCORRECT_HANDLE_STATE"
+    );
+    crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE);
+    false
+}
+
+/// HttpQueryInfoW: validates HTTP request handle; no response headers exist offline.
+// provenance: wine-informed dlls/wininet/http.c HttpQueryInfoW
+// Wine: dlls/wininet/http.c HttpQueryInfoW (non-HTTP-request -> INCORRECT_HANDLE_TYPE;
+// unsent HTTP request -> ERROR_HTTP_HEADER_NOT_FOUND)
+#[win32_derive::dllexport]
+pub fn HttpQueryInfoW(
+    _ctx: &mut Context,
+    hRequest: u32,
+    dwInfoLevel: u32,
+    lpBuffer: u32,
+    lpdwBufferLength: u32,
+    lpdwIndex: u32,
+) -> bool {
+    let _ = (dwInfoLevel, lpBuffer, lpdwBufferLength, lpdwIndex);
+    if handle_kind(hRequest) != Some(HandleKind::HttpRequest) {
+        crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return false;
+    }
+    crate::kernel32::set_last_error(ERROR_HTTP_HEADER_NOT_FOUND);
+    false
+}
+
+// --- FTP (offline: no FTP connection handle can be established) ---
+
+/// FtpCommandW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpCommandW
+// Wine: dlls/wininet/ftp.c FtpCommandW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpCommandW(
+    _ctx: &mut Context,
+    hConnect: u32,
+    fExpectResponse: u32,
+    dwFlags: u32,
+    lpszCommand: u32,
+    dwContext: u32,
+    phFtpCommand: u32,
+) -> bool {
+    let _ = (
+        fExpectResponse,
+        dwFlags,
+        lpszCommand,
+        dwContext,
+        phFtpCommand,
+    );
+    crate::faked::faked!("wininet", "FtpCommandW: offline (no FTP connections)");
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    false
+}
+
+/// FtpCreateDirectoryW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpCreateDirectoryW
+// Wine: dlls/wininet/ftp.c FtpCreateDirectoryW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpCreateDirectoryW(_ctx: &mut Context, hConnect: u32, lpszDirectory: u32) -> bool {
+    let _ = lpszDirectory;
+    crate::faked::faked!(
+        "wininet",
+        "FtpCreateDirectoryW: offline (no FTP connections)"
+    );
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    false
+}
+
+/// FtpDeleteFileW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpDeleteFileW
+// Wine: dlls/wininet/ftp.c FtpDeleteFileW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpDeleteFileW(_ctx: &mut Context, hConnect: u32, lpszFileName: u32) -> bool {
+    let _ = lpszFileName;
+    crate::faked::faked!("wininet", "FtpDeleteFileW: offline (no FTP connections)");
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    false
+}
+
+/// FtpFindFirstFileW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpFindFirstFileW
+// Wine: dlls/wininet/ftp.c FtpFindFirstFileW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpFindFirstFileW(
+    _ctx: &mut Context,
+    hConnect: u32,
+    lpszSearchFile: u32,
+    lpFindFileData: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> u32 {
+    let _ = (lpszSearchFile, lpFindFileData, dwFlags, dwContext);
+    crate::faked::faked!("wininet", "FtpFindFirstFileW: offline (no FTP connections)");
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    0
+}
+
+/// FtpGetCurrentDirectoryW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpGetCurrentDirectoryW
+// Wine: dlls/wininet/ftp.c FtpGetCurrentDirectoryW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpGetCurrentDirectoryW(
+    _ctx: &mut Context,
+    hConnect: u32,
+    lpszCurrentDirectory: u32,
+    lpdwCurrentDirectory: u32,
+) -> bool {
+    let _ = (lpszCurrentDirectory, lpdwCurrentDirectory);
+    crate::faked::faked!(
+        "wininet",
+        "FtpGetCurrentDirectoryW: offline (no FTP connections)"
+    );
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    false
+}
+
+/// FtpGetFileW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpGetFileW
+// Wine: dlls/wininet/ftp.c FtpGetFileW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpGetFileW(
+    _ctx: &mut Context,
+    hConnect: u32,
+    lpszRemoteFile: u32,
+    lpszNewFile: u32,
+    fFailIfExists: u32,
+    dwFlagsAndAttributes: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> bool {
+    let _ = (
+        lpszRemoteFile,
+        lpszNewFile,
+        fFailIfExists,
+        dwFlagsAndAttributes,
+        dwFlags,
+        dwContext,
+    );
+    crate::faked::faked!("wininet", "FtpGetFileW: offline (no FTP connections)");
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    false
+}
+
+/// FtpOpenFileW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpOpenFileW
+// Wine: dlls/wininet/ftp.c FtpOpenFileW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpOpenFileW(
+    _ctx: &mut Context,
+    hConnect: u32,
+    lpszFileName: u32,
+    dwAccess: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> u32 {
+    let _ = (lpszFileName, dwAccess, dwFlags, dwContext);
+    crate::faked::faked!("wininet", "FtpOpenFileW: offline (no FTP connections)");
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    0
+}
+
+/// FtpPutFileW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpPutFileW
+// Wine: dlls/wininet/ftp.c FtpPutFileW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpPutFileW(
+    _ctx: &mut Context,
+    hConnect: u32,
+    lpszLocalFile: u32,
+    lpszNewRemoteFile: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> bool {
+    let _ = (lpszLocalFile, lpszNewRemoteFile, dwFlags, dwContext);
+    crate::faked::faked!("wininet", "FtpPutFileW: offline (no FTP connections)");
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    false
+}
+
+/// FtpRemoveDirectoryW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpRemoveDirectoryW
+// Wine: dlls/wininet/ftp.c FtpRemoveDirectoryW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpRemoveDirectoryW(_ctx: &mut Context, hConnect: u32, lpszDirectory: u32) -> bool {
+    let _ = lpszDirectory;
+    crate::faked::faked!(
+        "wininet",
+        "FtpRemoveDirectoryW: offline (no FTP connections)"
+    );
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    false
+}
+
+/// FtpRenameFileW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpRenameFileW
+// Wine: dlls/wininet/ftp.c FtpRenameFileW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpRenameFileW(_ctx: &mut Context, hConnect: u32, lpszExisting: u32, lpszNew: u32) -> bool {
+    let _ = (lpszExisting, lpszNew);
+    crate::faked::faked!("wininet", "FtpRenameFileW: offline (no FTP connections)");
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    false
+}
+
+/// FtpSetCurrentDirectoryW: offline FTP refusal.
+// provenance: wine-informed dlls/wininet/ftp.c FtpSetCurrentDirectoryW
+// Wine: dlls/wininet/ftp.c FtpSetCurrentDirectoryW (requires WH_HFTPSESSION handle)
+#[win32_derive::dllexport]
+pub fn FtpSetCurrentDirectoryW(_ctx: &mut Context, hConnect: u32, lpszDirectory: u32) -> bool {
+    let _ = lpszDirectory;
+    crate::faked::faked!(
+        "wininet",
+        "FtpSetCurrentDirectoryW: offline (no FTP connections)"
+    );
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    false
+}
+
+// --- Gopher (offline / unsupported) ---
+
+/// GopherCreateLocatorW: Gopher is unsupported (matches Wine stub returning FALSE).
+// provenance: wine-informed dlls/wininet/gopher.c GopherCreateLocatorW
+// Wine: dlls/wininet/gopher.c GopherCreateLocatorW (returns FALSE)
+#[win32_derive::dllexport]
+pub fn GopherCreateLocatorW(
+    _ctx: &mut Context,
+    lpszHost: u32,
+    nServerPort: u32,
+    lpszDisplayString: u32,
+    lpszSelectorString: u32,
+    dwGopherType: u32,
+    lpszLocator: u32,
+    lpdwBufferLength: u32,
+) -> bool {
+    let _ = (
+        lpszHost,
+        nServerPort,
+        lpszDisplayString,
+        lpszSelectorString,
+        dwGopherType,
+        lpszLocator,
+        lpdwBufferLength,
+    );
+    crate::faked::faked!("wininet", "GopherCreateLocatorW: Gopher not implemented");
+    crate::kernel32::set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+    false
+}
+
+/// GopherFindFirstFileW: offline Gopher refusal.
+// provenance: wine-informed dlls/wininet/gopher.c GopherFindFirstFileW
+// Wine: dlls/wininet/gopher.c GopherFindFirstFileW (returns NULL)
+#[win32_derive::dllexport]
+pub fn GopherFindFirstFileW(
+    _ctx: &mut Context,
+    hConnect: u32,
+    lpszLocator: u32,
+    lpszSearchString: u32,
+    lpFindData: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> u32 {
+    let _ = (
+        lpszLocator,
+        lpszSearchString,
+        lpFindData,
+        dwFlags,
+        dwContext,
+    );
+    crate::faked::faked!("wininet", "GopherFindFirstFileW: offline (no Gopher)");
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    0
+}
+
+/// GopherGetAttributeW: offline Gopher refusal.
+// provenance: wine-informed dlls/wininet/gopher.c GopherGetAttributeW
+// Wine: dlls/wininet/gopher.c GopherGetAttributeW (returns FALSE)
+#[win32_derive::dllexport]
+pub fn GopherGetAttributeW(
+    _ctx: &mut Context,
+    hConnect: u32,
+    lpszLocator: u32,
+    lpszAttributeName: u32,
+    lpBuffer: u32,
+    dwBufferLength: u32,
+    lpdwCharactersReturned: u32,
+    lpfnEnumerator: u32,
+    dwContext: u32,
+) -> bool {
+    let _ = (
+        lpszLocator,
+        lpszAttributeName,
+        lpBuffer,
+        dwBufferLength,
+        lpdwCharactersReturned,
+        lpfnEnumerator,
+        dwContext,
+    );
+    crate::faked::faked!("wininet", "GopherGetAttributeW: offline (no Gopher)");
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    false
+}
+
+/// GopherOpenFileW: offline Gopher refusal.
+// provenance: wine-informed dlls/wininet/gopher.c GopherOpenFileW
+// Wine: dlls/wininet/gopher.c GopherOpenFileW (returns NULL)
+#[win32_derive::dllexport]
+pub fn GopherOpenFileW(
+    _ctx: &mut Context,
+    hConnect: u32,
+    lpszLocator: u32,
+    lpszView: u32,
+    dwFlags: u32,
+    dwContext: u32,
+) -> u32 {
+    let _ = (lpszLocator, lpszView, dwFlags, dwContext);
+    crate::faked::faked!("wininet", "GopherOpenFileW: offline (no Gopher)");
+    crate::kernel32::set_last_error(ftp_handle_error(hConnect));
+    0
+}

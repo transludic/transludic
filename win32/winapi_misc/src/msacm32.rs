@@ -6,6 +6,8 @@
 
 use runtime::Context;
 
+mod driver;
+pub use driver::*;
 mod suggest;
 pub use suggest::*;
 

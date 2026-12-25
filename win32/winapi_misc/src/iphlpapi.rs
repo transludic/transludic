@@ -55,6 +55,132 @@ pub fn GetIfEntry(_ctx: &mut Context, pIfRow: u32) -> u32 {
     13 // ERROR_INVALID_DATA
 }
 
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const IP_BUF_TOO_SMALL: u32 = 11001;
+const IP_REQ_TIMED_OUT: u32 = 11010;
+const INVALID_HANDLE_VALUE: u32 = u32::MAX;
+/// sizeof(ICMP_ECHO_REPLY) on 32-bit Windows.
+const SIZEOF_ICMP_ECHO_REPLY: u32 = 28;
+
+static ICMP_HANDLES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+static NEXT_ICMP_HANDLE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x001c_0004);
+
+fn icmp_handles() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    ICMP_HANDLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// GetIpAddrTable: reports an empty IPv4 address table (`dwNumEntries = 0`) because no host
+/// network interfaces are exposed. Validates `pdwSize` and buffer size first.
+// provenance: wine-informed dlls/iphlpapi/iphlpapi_main.c GetIpAddrTable
+// Wine: dlls/iphlpapi/iphlpapi_main.c GetIpAddrTable (!size -> ERROR_INVALID_PARAMETER; !table || *size < needed -> ERROR_INSUFFICIENT_BUFFER)
+#[win32_derive::dllexport]
+pub fn GetIpAddrTable(ctx: &mut Context, pIpAddrTable: u32, pdwSize: u32, bOrder: bool) -> u32 {
+    let _ = bOrder;
+    if pdwSize == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(size_bytes) = crate::guest::user_bytes(&ctx.memory, pdwSize, 4) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    let have = <[u8; 4]>::try_from(size_bytes)
+        .map(u32::from_le_bytes)
+        .unwrap_or(0);
+    let needed: u32 = 4; // dwNumEntries alone for 0 rows
+    if pIpAddrTable == 0 || have < needed {
+        let _ = crate::guest::write_user(&mut ctx.memory, pdwSize, &needed.to_le_bytes());
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    crate::faked::faked!(
+        "iphlpapi",
+        "GetIpAddrTable: 0 entries (host IPv4 addresses are not exposed)"
+    );
+    let _ = crate::guest::write_user(&mut ctx.memory, pIpAddrTable, &0u32.to_le_bytes());
+    let _ = crate::guest::write_user(&mut ctx.memory, pdwSize, &needed.to_le_bytes());
+    0 // NO_ERROR
+}
+
+/// IcmpCreateFile: allocates an ICMP handle for subsequent `IcmpSendEcho` / `IcmpCloseHandle`
+/// calls.
+// provenance: wine-informed dlls/iphlpapi/iphlpapi_main.c IcmpCreateFile
+// Wine: dlls/iphlpapi/iphlpapi_main.c IcmpCreateFile (returns handle, or INVALID_HANDLE_VALUE on error)
+#[win32_derive::dllexport]
+pub fn IcmpCreateFile(_ctx: &mut Context) -> u32 {
+    let h = NEXT_ICMP_HANDLE.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+    if h == 0 || h == INVALID_HANDLE_VALUE {
+        crate::kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return INVALID_HANDLE_VALUE;
+    }
+    icmp_handles().push(h);
+    h
+}
+
+/// IcmpCloseHandle: closes a handle returned by `IcmpCreateFile`.
+// provenance: wine-informed dlls/iphlpapi/iphlpapi_main.c IcmpCloseHandle
+// Wine: dlls/iphlpapi/iphlpapi_main.c IcmpCloseHandle (NULL or INVALID_HANDLE_VALUE -> FALSE)
+#[win32_derive::dllexport]
+pub fn IcmpCloseHandle(_ctx: &mut Context, IcmpHandle: u32) -> bool {
+    if IcmpHandle == 0 || IcmpHandle == INVALID_HANDLE_VALUE {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    let mut handles = icmp_handles();
+    let Some(pos) = handles.iter().position(|&h| h == IcmpHandle) else {
+        drop(handles);
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    handles.remove(pos);
+    true
+}
+
+/// IcmpSendEcho: validates the handle and reply buffer, then fails offline with
+/// `IP_REQ_TIMED_OUT` (no host raw ICMP sockets).
+// provenance: wine-informed dlls/iphlpapi/iphlpapi_main.c IcmpSendEcho
+// Wine: dlls/iphlpapi/iphlpapi_main.c IcmpSendEcho -> IcmpSendEcho2Ex
+#[win32_derive::dllexport]
+pub fn IcmpSendEcho(
+    _ctx: &mut Context,
+    IcmpHandle: u32,
+    DestinationAddress: u32,
+    RequestData: u32,
+    RequestSize: u32,
+    RequestOptions: u32,
+    ReplyBuffer: u32,
+    ReplySize: u32,
+    Timeout: u32,
+) -> u32 {
+    let _ = (
+        DestinationAddress,
+        RequestData,
+        RequestSize,
+        RequestOptions,
+        Timeout,
+    );
+    if !icmp_handles().contains(&IcmpHandle) {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if ReplyBuffer == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if ReplySize < SIZEOF_ICMP_ECHO_REPLY {
+        crate::kernel32::set_last_error(IP_BUF_TOO_SMALL);
+        return 0;
+    }
+    crate::faked::faked!(
+        "iphlpapi",
+        "IcmpSendEcho: 0 replies, IP_REQ_TIMED_OUT (no host raw ICMP sockets)"
+    );
+    crate::kernel32::set_last_error(IP_REQ_TIMED_OUT);
+    0
+}
+
 #[cfg(test)]
 mod interface_tests {
     use super::*;
@@ -96,5 +222,45 @@ mod tests {
                 .iter()
                 .any(|(_, area, _, _)| *area == "iphlpapi")
         );
+    }
+
+    #[test]
+    fn ip_addr_table_and_icmp_lifecycle() {
+        let mut ctx = crate::test_util::context();
+        // GetIpAddrTable validation and empty table.
+        assert_eq!(GetIpAddrTable(&mut ctx, 0x2000, 0, false), 87);
+        ctx.memory.write::<u32>(0x2100, 0);
+        assert_eq!(GetIpAddrTable(&mut ctx, 0, 0x2100, false), 122);
+        assert_eq!(ctx.memory.read::<u32>(0x2100), 4);
+        ctx.memory.write::<u32>(0x2000, 0xdead_beef);
+        assert_eq!(GetIpAddrTable(&mut ctx, 0x2000, 0x2100, true), 0);
+        assert_eq!(ctx.memory.read::<u32>(0x2000), 0);
+
+        // ICMP handle create -> send echo -> close -> double close.
+        let h = IcmpCreateFile(&mut ctx);
+        assert!(h != 0 && h != INVALID_HANDLE_VALUE);
+        assert_eq!(
+            IcmpSendEcho(&mut ctx, h, 0x0100_007f, 0, 0, 0, 0, 32, 100),
+            0
+        );
+        assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(
+            IcmpSendEcho(&mut ctx, h, 0x0100_007f, 0, 0, 0, 0x2200, 8, 100),
+            0
+        );
+        assert_eq!(crate::kernel32::last_error(), IP_BUF_TOO_SMALL);
+        assert_eq!(
+            IcmpSendEcho(&mut ctx, h, 0x0100_007f, 0, 0, 0, 0x2200, 32, 100),
+            0
+        );
+        assert_eq!(crate::kernel32::last_error(), IP_REQ_TIMED_OUT);
+        assert!(IcmpCloseHandle(&mut ctx, h));
+        assert!(!IcmpCloseHandle(&mut ctx, h));
+        assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(
+            IcmpSendEcho(&mut ctx, h, 0x0100_007f, 0, 0, 0, 0x2200, 32, 100),
+            0
+        );
+        assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_HANDLE);
     }
 }

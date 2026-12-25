@@ -17,6 +17,8 @@ use runtime::Context;
 use crate::kernel32;
 
 const S_OK: u32 = 0;
+const S_FALSE: u32 = 1;
+const E_NOTIMPL: u32 = 0x8000_4001;
 const E_POINTER: u32 = 0x8000_4003;
 const E_INVALIDARG: u32 = 0x8007_0057;
 const E_OUTOFMEMORY: u32 = 0x8007_000E;
@@ -159,6 +161,92 @@ pub fn CopyStgMedium(ctx: &mut Context, src: u32, dst: u32) -> u32 {
     S_OK
 }
 
+/// CreateAsyncBindCtx: validates required arguments (`pBSCb`, `ppBC`), zeros `*ppBC`, and returns
+/// `E_NOTIMPL` (asynchronous bind contexts are not implemented).
+// provenance: wine-informed dlls/urlmon/bindctx.c CreateAsyncBindCtx
+// Wine: dlls/urlmon/bindctx.c CreateAsyncBindCtx (!pbind || !callback -> E_INVALIDARG)
+#[win32_derive::dllexport]
+pub fn CreateAsyncBindCtx(
+    ctx: &mut Context,
+    reserved: u32,
+    pBSCb: u32,
+    pEFetc: u32,
+    ppBC: u32,
+) -> u32 {
+    let _ = (reserved, pEFetc);
+    if ppBC == 0 || pBSCb == 0 {
+        return E_INVALIDARG;
+    }
+    let _ = crate::guest::write_user(&mut ctx.memory, ppBC, &0u32.to_le_bytes());
+    crate::faked::faked!(
+        "urlmon",
+        "CreateAsyncBindCtx: E_NOTIMPL (async bind contexts not implemented)"
+    );
+    E_NOTIMPL
+}
+
+/// CreateURLMoniker: validates `szURL` and `ppmk`, zeros `*ppmk`, and returns `E_NOTIMPL`
+/// (URL monikers are not implemented).
+// provenance: wine-informed dlls/urlmon/umon.c CreateURLMoniker
+// Wine: dlls/urlmon/umon.c CreateURLMoniker -> CreateURLMonikerEx (!ppmk || !szURL -> E_INVALIDARG)
+#[win32_derive::dllexport]
+pub fn CreateURLMoniker(ctx: &mut Context, pMkCtx: u32, szURL: u32, ppmk: u32) -> u32 {
+    let _ = pMkCtx;
+    if ppmk == 0 {
+        return E_INVALIDARG;
+    }
+    let _ = crate::guest::write_user(&mut ctx.memory, ppmk, &0u32.to_le_bytes());
+    if szURL == 0 {
+        return E_INVALIDARG;
+    }
+    crate::faked::faked!(
+        "urlmon",
+        "CreateURLMoniker: E_NOTIMPL (URL monikers not implemented)"
+    );
+    E_NOTIMPL
+}
+
+/// IsAsyncMoniker: `E_INVALIDARG` for NULL moniker, else `S_FALSE` (no async moniker support).
+// provenance: wine-informed dlls/urlmon/umon.c IsAsyncMoniker
+// Wine: dlls/urlmon/umon.c IsAsyncMoniker (!pmk -> E_INVALIDARG; else QI IID_IAsyncMoniker -> S_OK/S_FALSE)
+#[win32_derive::dllexport]
+pub fn IsAsyncMoniker(_ctx: &mut Context, pmk: u32) -> u32 {
+    if pmk == 0 {
+        return E_INVALIDARG;
+    }
+    crate::faked::faked!(
+        "urlmon",
+        "IsAsyncMoniker: S_FALSE without QueryInterface(IID_IAsyncMoniker)"
+    );
+    S_FALSE
+}
+
+/// RegisterBindStatusCallback: validates `pBC` and `pBSCb`, zeros `*ppBSCBPrev` if provided, and
+/// returns `E_NOTIMPL`.
+// provenance: wine-informed dlls/urlmon/bindctx.c RegisterBindStatusCallback
+// Wine: dlls/urlmon/bindctx.c RegisterBindStatusCallback (!pbc || !pbsc -> E_INVALIDARG)
+#[win32_derive::dllexport]
+pub fn RegisterBindStatusCallback(
+    ctx: &mut Context,
+    pBC: u32,
+    pBSCb: u32,
+    ppBSCBPrev: u32,
+    dwReserved: u32,
+) -> u32 {
+    let _ = dwReserved;
+    if pBC == 0 || pBSCb == 0 {
+        return E_INVALIDARG;
+    }
+    if ppBSCBPrev != 0 {
+        let _ = crate::guest::write_user(&mut ctx.memory, ppBSCBPrev, &0u32.to_le_bytes());
+    }
+    crate::faked::faked!(
+        "urlmon",
+        "RegisterBindStatusCallback: E_NOTIMPL (bind status callbacks not implemented)"
+    );
+    E_NOTIMPL
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +341,43 @@ mod tests {
             URLDownloadToFileA(&mut ctx, 0, 0x1000, 0x1100, 0, 0),
             INET_E_DOWNLOAD_FAILURE
         );
+    }
+
+    #[test]
+    fn bind_ctx_and_moniker_helpers() {
+        let mut ctx = crate::test_util::context();
+        let out = 0x2000;
+
+        assert_eq!(CreateAsyncBindCtx(&mut ctx, 0, 0, 0, out), E_INVALIDARG);
+        assert_eq!(CreateAsyncBindCtx(&mut ctx, 0, 0x1000, 0, 0), E_INVALIDARG);
+        ctx.memory.write::<u32>(out, 0xdead_beef);
+        assert_eq!(CreateAsyncBindCtx(&mut ctx, 0, 0x1000, 0, out), E_NOTIMPL);
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+
+        assert_eq!(CreateURLMoniker(&mut ctx, 0, 0x1000, 0), E_INVALIDARG);
+        ctx.memory.write::<u32>(out, 0xdead_beef);
+        assert_eq!(CreateURLMoniker(&mut ctx, 0, 0, out), E_INVALIDARG);
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+        ctx.memory.write::<u32>(out, 0xdead_beef);
+        assert_eq!(CreateURLMoniker(&mut ctx, 0, 0x1000, out), E_NOTIMPL);
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+
+        assert_eq!(IsAsyncMoniker(&mut ctx, 0), E_INVALIDARG);
+        assert_eq!(IsAsyncMoniker(&mut ctx, 0x1000), S_FALSE);
+
+        assert_eq!(
+            RegisterBindStatusCallback(&mut ctx, 0, 0x1000, out, 0),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            RegisterBindStatusCallback(&mut ctx, 0x1000, 0, out, 0),
+            E_INVALIDARG
+        );
+        ctx.memory.write::<u32>(out, 0xdead_beef);
+        assert_eq!(
+            RegisterBindStatusCallback(&mut ctx, 0x1000, 0x1100, out, 0),
+            E_NOTIMPL
+        );
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
     }
 }

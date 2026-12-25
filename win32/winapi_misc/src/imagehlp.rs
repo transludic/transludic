@@ -493,6 +493,99 @@ pub fn ReBaseImage(
     false
 }
 
+/// StackWalk: 32-bit stack-walking API mirroring `dbghelp::StackWalk64`. Rejects unknown machine
+/// types with `ERROR_INVALID_PARAMETER`; otherwise returns FALSE (no frames walked, via `faked!`).
+// provenance: wine-informed dlls/dbghelp/stack.c StackWalk
+// Wine: dlls/dbghelp/stack.c StackWalk (cpu_find fails -> ERROR_INVALID_PARAMETER, else walks frames)
+#[win32_derive::dllexport]
+pub fn StackWalk(
+    _ctx: &mut Context,
+    MachineType: u32,
+    hProcess: u32,
+    hThread: u32,
+    StackFrame: u32,
+    ContextRecord: u32,
+    ReadMemoryRoutine: u32,
+    FunctionTableAccessRoutine: u32,
+    GetModuleBaseRoutine: u32,
+    TranslateAddress: u32,
+) -> bool {
+    let _ = (hProcess, hThread, StackFrame, ContextRecord);
+    let _ = (
+        ReadMemoryRoutine,
+        FunctionTableAccessRoutine,
+        GetModuleBaseRoutine,
+        TranslateAddress,
+    );
+    if !matches!(MachineType, 0x14c | 0x8664 | 0x1c4 | 0xaa64) {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    crate::faked::faked!(
+        "imagehlp",
+        "StackWalk: FALSE, no frames walked (Wine walks frames through callbacks)"
+    );
+    false
+}
+
+/// SymFunctionTableAccess: 32-bit wrapper forwarding to `dbghelp::SymFunctionTableAccess64`.
+// provenance: wine-informed dlls/dbghelp/module.c SymFunctionTableAccess
+// Wine: dlls/dbghelp/module.c SymFunctionTableAccess (calls SymFunctionTableAccess64)
+#[win32_derive::dllexport]
+pub fn SymFunctionTableAccess(ctx: &mut Context, hProcess: u32, AddrBase: u32) -> u32 {
+    crate::dbghelp::SymFunctionTableAccess64(ctx, hProcess, u64::from(AddrBase))
+}
+
+/// SymGetModuleBase: 32-bit wrapper forwarding to `dbghelp::SymGetModuleBase64`.
+// provenance: wine-informed dlls/dbghelp/module.c SymGetModuleBase
+// Wine: dlls/dbghelp/module.c SymGetModuleBase (0 when process uninitialized or no module at address)
+#[win32_derive::dllexport]
+pub fn SymGetModuleBase(ctx: &mut Context, hProcess: u32, dwAddr: u32) -> u32 {
+    crate::dbghelp::SymGetModuleBase64(ctx, hProcess, u64::from(dwAddr)) as u32
+}
+
+/// SymGetSymFromAddr: 32-bit symbol lookup. Validates `IMAGEHLP_SYMBOL.SizeOfStruct` (>= 24 bytes
+/// on 32-bit), then delegates to `dbghelp::SymFromAddr` (sets `ERROR_INVALID_HANDLE` or
+/// `ERROR_MOD_NOT_FOUND` and returns FALSE when no symbol modules are loaded).
+// provenance: wine-informed dlls/dbghelp/symbol.c SymGetSymFromAddr
+// Wine: dlls/dbghelp/symbol.c SymGetSymFromAddr (SizeOfStruct < sizeof(IMAGEHLP_SYMBOL) -> FALSE; else SymFromAddr)
+#[win32_derive::dllexport]
+pub fn SymGetSymFromAddr(
+    ctx: &mut Context,
+    hProcess: u32,
+    Address: u32,
+    Displacement: u32,
+    Symbol: u32,
+) -> bool {
+    const IMAGEHLP_SYMBOL_SIZE: u32 = 24;
+    let size = read_u32(&ctx.memory, Symbol).unwrap_or(0);
+    if Symbol == 0 || size < IMAGEHLP_SYMBOL_SIZE {
+        return false;
+    }
+    crate::dbghelp::SymFromAddr(ctx, hProcess, u64::from(Address), Displacement, Symbol)
+}
+
+/// SymGetLineFromAddr: 32-bit source-line lookup. Validates `IMAGEHLP_LINE.SizeOfStruct` (>= 20
+/// bytes on 32-bit), then reports uninitialized process (`ERROR_INVALID_HANDLE`) or missing
+/// module (`ERROR_MOD_NOT_FOUND`).
+// provenance: wine-informed dlls/dbghelp/symbol.c SymGetLineFromAddr
+// Wine: dlls/dbghelp/symbol.c SymGetLineFromAddr (SizeOfStruct < sizeof(IMAGEHLP_LINE) -> FALSE; else module lookup)
+#[win32_derive::dllexport]
+pub fn SymGetLineFromAddr(
+    ctx: &mut Context,
+    hProcess: u32,
+    dwAddr: u32,
+    pdwDisplacement: u32,
+    Line: u32,
+) -> bool {
+    const IMAGEHLP_LINE_SIZE: u32 = 20;
+    let size = read_u32(&ctx.memory, Line).unwrap_or(0);
+    if Line == 0 || size < IMAGEHLP_LINE_SIZE {
+        return false;
+    }
+    crate::dbghelp::SymFromAddr(ctx, hProcess, u64::from(dwAddr), pdwDisplacement, Line)
+}
+
 #[cfg(test)]
 #[path = "imagehlp_header_tests.rs"]
 mod header_tests;
@@ -632,5 +725,52 @@ mod tests {
         for at in [0x3000, 0x3004, 0x3008, 0x300c] {
             assert_eq!(ctx.memory.read::<u32>(at), 0x1234_5678);
         }
+    }
+
+    #[test]
+    fn sym_and_stack_walk_32bit() {
+        let mut ctx = crate::test_util::context();
+        // Unknown machine type -> ERROR_INVALID_PARAMETER.
+        crate::kernel32::set_last_error(0);
+        assert!(!StackWalk(
+            &mut ctx, 0x9999, 1, 2, 0x2000, 0x2100, 0, 0, 0, 0
+        ));
+        assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_PARAMETER);
+        // Valid machine type (I386) -> FALSE, faked.
+        assert!(!StackWalk(
+            &mut ctx, 0x14c, 1, 2, 0x2000, 0x2100, 0, 0, 0, 0
+        ));
+
+        // Uninitialized process -> ERROR_INVALID_HANDLE.
+        let proc_h = 0x5555;
+        assert_eq!(SymFunctionTableAccess(&mut ctx, proc_h, 0x401000), 0);
+        assert_eq!(crate::kernel32::last_error(), 6);
+        assert_eq!(SymGetModuleBase(&mut ctx, proc_h, 0x401000), 0);
+        assert_eq!(crate::kernel32::last_error(), 6);
+
+        // SizeOfStruct checks on SymGetSymFromAddr / SymGetLineFromAddr.
+        ctx.memory.write::<u32>(0x2200, 12);
+        assert!(!SymGetSymFromAddr(
+            &mut ctx, proc_h, 0x401000, 0x2300, 0x2200
+        ));
+        assert!(!SymGetLineFromAddr(
+            &mut ctx, proc_h, 0x401000, 0x2300, 0x2200
+        ));
+
+        // Initialized process -> ERROR_MOD_NOT_FOUND (126).
+        assert!(crate::dbghelp::SymInitialize(&mut ctx, proc_h, 0, false));
+        ctx.memory.write::<u32>(0x2200, 24);
+        assert!(!SymGetSymFromAddr(
+            &mut ctx, proc_h, 0x401000, 0x2300, 0x2200
+        ));
+        assert_eq!(crate::kernel32::last_error(), 126);
+        ctx.memory.write::<u32>(0x2200, 20);
+        assert!(!SymGetLineFromAddr(
+            &mut ctx, proc_h, 0x401000, 0x2300, 0x2200
+        ));
+        assert_eq!(crate::kernel32::last_error(), 126);
+        assert_eq!(SymGetModuleBase(&mut ctx, proc_h, 0x401000), 0);
+        assert_eq!(crate::kernel32::last_error(), 126);
+        assert!(crate::dbghelp::SymCleanup(&mut ctx, proc_h));
     }
 }
