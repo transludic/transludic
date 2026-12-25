@@ -134,15 +134,22 @@ fn co_lock_object_external_refcounts() {
             assert_eq!(CoLockObjectExternal(&mut ctx, obj, 0, 1), S_OK);
             assert_eq!(*refs.borrow(), 1);
 
-            // External lock state is cleared when the apartment ends on CoUninitialize, so a
-            // later apartment cannot unlock a stale entry from the ended apartment.
+            // M5: external locks are released once per counted lock when the apartment ends
+            // on CoUninitialize (refcount returns to 1, not leaked at 2), and a later apartment
+            // cannot unlock a stale entry from the ended apartment.
             assert_eq!(CoLockObjectExternal(&mut ctx, obj, 1, 1), S_OK);
-            assert_eq!(*refs.borrow(), 2);
+            assert_eq!(CoLockObjectExternal(&mut ctx, obj, 1, 1), S_OK);
+            assert_eq!(*refs.borrow(), 3);
             CoUninitialize(&mut ctx);
+            assert_eq!(*refs.borrow(), 1);
             assert_eq!(CoInitialize(&mut ctx, 0), S_OK);
             assert_eq!(CoLockObjectExternal(&mut ctx, obj, 0, 1), S_OK);
-            assert_eq!(*refs.borrow(), 2);
+            assert_eq!(*refs.borrow(), 1);
+
+            // M16: unreadable pUnk does not run AddRef and does not increment EXTERNAL_LOCKS.
+            assert_eq!(CoLockObjectExternal(&mut ctx, 0xdead_beef, 1, 1), S_OK);
             CoUninitialize(&mut ctx);
+            assert_eq!(*refs.borrow(), 1);
         },
     );
 }
