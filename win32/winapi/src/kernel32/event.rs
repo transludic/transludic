@@ -1296,6 +1296,86 @@ fn new_event(manual_reset: bool, signaled: bool) -> Object {
     })
 }
 
+fn create_event(name: Option<String>, manual_reset: bool, initial_state: bool) -> HANDLE {
+    if let Some(ref n) = name {
+        let existing = {
+            let k = lock();
+            k.names.contains_key(n)
+        };
+        if !existing
+            && super::xproc::linked()
+            && let Some((peer_manual, peer_signaled)) = super::xproc::query_event(n)
+        {
+            return attach_remote_event(n.clone(), peer_manual, peer_signaled, true);
+        }
+    }
+    named(name, is_event, || new_event(manual_reset, initial_state))
+}
+
+/// Attach a local mirror for a named event owned by a linked peer process.
+pub(super) fn attach_remote_event(
+    name: String,
+    manual_reset: bool,
+    signaled: bool,
+    already_exists_error: bool,
+) -> HANDLE {
+    let mut k = lock();
+    if let Some(&h) = k.names.get(&name) {
+        if let Some(obj) = k.objects.get_mut(h)
+            && is_event(obj)
+        {
+            if let Some(refs) = obj.refs() {
+                *refs = refs.saturating_add(1);
+            }
+            drop(k);
+            set_last_error(if already_exists_error {
+                ERROR_ALREADY_EXISTS
+            } else {
+                0
+            });
+            return h;
+        }
+    }
+    let h = k.objects.add(new_event(manual_reset, signaled));
+    k.names.insert(name, h);
+    drop(k);
+    set_last_error(if already_exists_error {
+        ERROR_ALREADY_EXISTS
+    } else {
+        0
+    });
+    h
+}
+
+/// Query local named event state for a linked peer process: `(manual_reset, signaled)`.
+pub(super) fn query_named_event(name: &str) -> Option<(bool, bool)> {
+    let k = lock();
+    let &h = k.names.get(name)?;
+    match k.objects.get(h) {
+        Some(Object::Event(e)) => Some((e.manual_reset, e.signaled)),
+        _ => None,
+    }
+}
+
+/// Apply a SetEvent (1), ResetEvent (2), or PulseEvent (3) received from a linked peer process.
+pub(super) fn apply_remote_event_op(name: &str, op: u32) {
+    let mut k = lock();
+    let Some(&h) = k.names.get(name) else {
+        return;
+    };
+    let suspended = suspended_threads(&k);
+    if let Some(Object::Event(e)) = k.objects.get_mut(h) {
+        match op {
+            1 => e.set(&suspended),
+            2 => e.signaled = false,
+            3 => e.pulse(&suspended),
+            _ => {}
+        }
+    }
+    drop(k);
+    crate::gil::signal();
+}
+
 // Wine: dlls/kernelbase/sync.c CreateEventA (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateEventA(
@@ -1305,9 +1385,7 @@ pub fn CreateEventA(
     bInitialState: bool,
     lpName: Ptr<u8>,
 ) -> HANDLE {
-    named(name_a(ctx, lpName), is_event, || {
-        new_event(bManualReset, bInitialState)
-    })
+    create_event(name_a(ctx, lpName), bManualReset, bInitialState)
 }
 
 // Wine: dlls/kernelbase/sync.c CreateEventW (named(): a named object, as NtCreate* opens it)
@@ -1319,13 +1397,11 @@ pub fn CreateEventW(
     bInitialState: bool,
     lpName: Ptr<u16>,
 ) -> HANDLE {
-    named(name_w(ctx, lpName), is_event, || {
-        new_event(bManualReset, bInitialState)
-    })
+    create_event(name_w(ctx, lpName), bManualReset, bInitialState)
 }
 
-/// Change an event's state; false if `h` isn't one.
-fn set_event(h: HANDLE, f: impl FnOnce(&mut Event, &[u32])) -> bool {
+/// Change an event's state; returns `(ok, event_name_if_named)`.
+fn set_event(h: HANDLE, f: impl FnOnce(&mut Event, &[u32])) -> (bool, Option<String>) {
     let mut k = lock();
     let suspended = suspended_threads(&k);
     let ok = match k.objects.get_mut(h) {
@@ -1335,17 +1411,29 @@ fn set_event(h: HANDLE, f: impl FnOnce(&mut Event, &[u32])) -> bool {
         }
         _ => false,
     };
+    let name = if ok && super::xproc::linked() {
+        let resolved = k.objects.resolve(h);
+        k.names
+            .iter()
+            .find_map(|(n, &nh)| (nh == resolved).then(|| n.clone()))
+    } else {
+        None
+    };
+    drop(k);
     if !ok {
         set_last_error(ERROR_INVALID_HANDLE);
     }
-    ok
+    (ok, name)
 }
 
 /// SetEvent from winapi's own code (DirectInput's SetEventNotification): false if `h` isn't an
 /// event.
 pub(crate) fn signal_event(h: HANDLE) -> bool {
-    let ok = set_event(h, Event::set);
+    let (ok, name) = set_event(h, Event::set);
     crate::gil::signal();
+    if let Some(n) = name {
+        super::xproc::broadcast_event_op(&n, 1);
+    }
     ok
 }
 
@@ -1353,8 +1441,11 @@ pub(crate) fn signal_event(h: HANDLE) -> bool {
 // auto-reset event's signal goes to one waiter, which consumes it)
 #[win32_derive::dllexport]
 pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let ok = set_event(hEvent, Event::set);
+    let (ok, name) = set_event(hEvent, Event::set);
     crate::gil::signal();
+    if let Some(n) = name {
+        super::xproc::broadcast_event_op(&n, 1);
+    }
     ok
 }
 
@@ -1371,7 +1462,11 @@ pub(crate) fn auto_event_is_set(h: HANDLE) -> Option<bool> {
 // Wine: dlls/kernelbase/sync.c ResetEvent (NtResetEvent), server/event.c reset_event
 #[win32_derive::dllexport]
 pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    set_event(hEvent, |e, _| e.signaled = false)
+    let (ok, name) = set_event(hEvent, |e, _| e.signaled = false);
+    if let Some(n) = name {
+        super::xproc::broadcast_event_op(&n, 2);
+    }
+    ok
 }
 
 /// Let the threads waiting now go (all of them, or one for an auto-reset event) and leave it
@@ -1380,8 +1475,11 @@ pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
 // (set_event then reset_event)
 #[win32_derive::dllexport]
 pub fn PulseEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let ok = set_event(hEvent, Event::pulse);
+    let (ok, name) = set_event(hEvent, Event::pulse);
     crate::gil::signal();
+    if let Some(n) = name {
+        super::xproc::broadcast_event_op(&n, 3);
+    }
     crate::gil::yield_now();
     ok
 }

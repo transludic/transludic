@@ -36,6 +36,12 @@ pub(crate) const SEND: u32 = 4;
 /// A message sent to a window of the receiving process without waiting for its result
 /// (SendNotifyMessage): as POST; the reply is [1] once queued for the receiver's message loop.
 pub(crate) const NOTIFY: u32 = 5;
+/// Query whether a peer process holds a named Event: [byte_len, packed_utf8_words...];
+/// reply is [1, manual_reset, signaled] if found, else [0].
+pub(crate) const EVENT_QUERY: u32 = 6;
+/// Propagate a named Event operation to peer processes: [op (1=set, 2=reset, 3=pulse),
+/// byte_len, packed_utf8_words...]; reply is [1].
+pub(crate) const EVENT_OP: u32 = 7;
 /// The REPLY bit of a frame's kind.
 const REPLY: u32 = 0x8000_0000;
 /// Payloads are small: a longer frame is a broken stream.
@@ -363,6 +369,8 @@ mod link {
             let handler: Handler = Box::new(|kind, words| match kind {
                 super::POST => super::receive_post(words),
                 super::NOTIFY => super::receive_notify(words),
+                super::EVENT_QUERY => super::receive_event_query(words),
+                super::EVENT_OP => super::receive_event_op(words),
                 // Not this process's window (see read_loop).
                 super::SEND => vec![0],
                 _ => {
@@ -452,6 +460,8 @@ fn serve(ctx: &mut Context, kind: u32, words: &[u32]) -> Vec<u32> {
         VM_FREE => free_local(ctx, w(0), w(1), w(2)).to_vec(),
         POST => receive_post(words),
         NOTIFY => receive_notify(words),
+        EVENT_QUERY => receive_event_query(words),
+        EVENT_OP => receive_event_op(words),
         // Not this process's window (see read_loop).
         SEND => vec![0],
         _ => {
@@ -1104,4 +1114,111 @@ pub(crate) fn send_foreign(
 ) -> Option<u32> {
     let r = to_owner(SEND, [hwnd, msg, w, l], run)?;
     Some(r.get(1).copied().unwrap_or(0))
+}
+
+// ---- cross-process named events
+
+#[cfg(unix)]
+fn encode_event_name(prefix: &[u32], name: &str) -> Vec<u32> {
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(prefix.len() + 1 + bytes.len().div_ceil(4));
+    out.extend_from_slice(prefix);
+    out.push(bytes.len() as u32);
+    for chunk in bytes.chunks(4) {
+        let mut b = [0u8; 4];
+        b[..chunk.len()].copy_from_slice(chunk);
+        out.push(u32::from_le_bytes(b));
+    }
+    out
+}
+
+fn decode_event_name(words: &[u32], offset: usize) -> Option<String> {
+    let len = *words.get(offset)? as usize;
+    if len > 4096 {
+        return None;
+    }
+    let rest = words.get(offset.checked_add(1)?..)?;
+    let mut bytes = Vec::with_capacity(len);
+    for &w in rest {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    bytes.truncate(len);
+    String::from_utf8(bytes).ok()
+}
+
+fn receive_event_query(words: &[u32]) -> Vec<u32> {
+    let Some(name) = decode_event_name(words, 0) else {
+        return vec![0];
+    };
+    match super::event::query_named_event(&name) {
+        Some((manual_reset, signaled)) => {
+            vec![1, u32::from(manual_reset), u32::from(signaled)]
+        }
+        None => vec![0],
+    }
+}
+
+fn receive_event_op(words: &[u32]) -> Vec<u32> {
+    let Some(&op) = words.first() else {
+        return vec![0];
+    };
+    let Some(name) = decode_event_name(words, 1) else {
+        return vec![0];
+    };
+    super::event::apply_remote_event_op(&name, op);
+    vec![1]
+}
+
+/// Ask linked processes whether any holds a named event `name`: `(manual_reset, signaled)`.
+pub(crate) fn query_event(name: &str) -> Option<(bool, bool)> {
+    #[cfg(unix)]
+    {
+        let links = link::all_links();
+        if links.is_empty() {
+            return None;
+        }
+        let words = encode_event_name(&[], name);
+        let limit = Some(std::time::Duration::from_millis(500));
+        for l in &links {
+            let Some(id) = l.request(EVENT_QUERY, &words) else {
+                continue;
+            };
+            if let link::Reply::Got(v) = crate::gil::blocking(|| l.wait_reply(id, limit))
+                && v.first() == Some(&1)
+            {
+                let manual = v.get(1).copied().unwrap_or(0) != 0;
+                let signaled = v.get(2).copied().unwrap_or(0) != 0;
+                return Some((manual, signaled));
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Propagate SetEvent (1), ResetEvent (2), or PulseEvent (3) on named event `name` to all
+/// linked peer processes.
+pub(crate) fn broadcast_event_op(name: &str, op: u32) {
+    #[cfg(unix)]
+    {
+        let links = link::all_links();
+        if links.is_empty() {
+            return;
+        }
+        let words = encode_event_name(&[op], name);
+        let limit = Some(std::time::Duration::from_millis(500));
+        for l in &links {
+            if let Some(id) = l.request(EVENT_OP, &words) {
+                let _ = crate::gil::blocking(|| l.wait_reply(id, limit));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (name, op);
+    }
 }

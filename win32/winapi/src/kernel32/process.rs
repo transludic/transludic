@@ -812,6 +812,10 @@ fn read_environment(ctx: &Context, block: u32, flags: u32) -> Option<Vec<(String
 }
 
 fn create_process(ctx: &mut Context, req: &super::child::Request, info: u32) -> bool {
+    // Wine: dlls/kernelbase/process.c CreateProcessInternalW zeroes PROCESS_INFORMATION up front.
+    if info != 0 {
+        let _ = crate::guest::fill(&mut ctx.memory, info, 16, 0);
+    }
     match super::child::create_process(req) {
         Ok(started) => {
             if info != 0 {

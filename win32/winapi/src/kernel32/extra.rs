@@ -1431,6 +1431,11 @@ fn open_event(name: Option<String>) -> u32 {
     let mut k = super::lock();
     let Some(&h) = k.names.get(&name) else {
         drop(k);
+        if super::xproc::linked()
+            && let Some((manual, signaled)) = super::xproc::query_event(&name)
+        {
+            return super::event::attach_remote_event(name, manual, signaled, false).to_raw();
+        }
         set_last_error(2); // ERROR_FILE_NOT_FOUND
         return 0;
     };

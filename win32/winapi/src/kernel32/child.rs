@@ -388,11 +388,30 @@ const DEBUG_ONLY_THIS_PROCESS: u32 = 0x2;
 const CREATE_SUSPENDED: u32 = 0x4;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_DIRECTORY: u32 = 267;
 
 /// CreateProcess: start the child, or the Windows error it fails with.
 // Wine: dlls/kernelbase/process.c CreateProcessInternalW
 pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
+    // Wine: kernel32 tests process.c 1067-1120: NULL/empty/leading-whitespace/blank-quoted
+    // command line without lpApplicationName is ERROR_INVALID_PARAMETER; empty lpApplicationName
+    // is ERROR_PATH_NOT_FOUND. Checked before spawner lookup so callers always see the right error.
+    match (&req.application, &req.command_line) {
+        (None, None) => return Err(ERROR_INVALID_PARAMETER),
+        (None, Some(cmd)) => {
+            if cmd.is_empty() || cmd.starts_with([' ', '\t']) {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+            if let Some(rest) = cmd.strip_prefix('"')
+                && rest.split('"').next().unwrap_or("").trim().is_empty()
+            {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+        }
+        (Some(app), _) if app.is_empty() => return Err(ERROR_PATH_NOT_FOUND),
+        _ => {}
+    }
     // (Child ids count from this process's own.)
     let _ = super::extra::current_process_id();
     let Some(spawner) = SPAWNER.get() else {
