@@ -590,3 +590,751 @@ fn concurrent_d3d9_state_and_buffer_stress() {
         },
     );
 }
+
+#[test]
+fn h52_lock_rect_vs_drop_copies_forced_order() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h52_lock_rect_vs_drop_copies_forced_order"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let (_d3d, dev, tex, surf, old_data) = {
+                let mut ctx = context();
+                ctx.memory = mem.unsafe_clone();
+                ctx.thread_id = 1;
+                ctx.cpu.regs.fs_base = 0x1000;
+                let (d3d, dev) = create_test_device(&mut ctx, 0x20000);
+                let pptex = 0x32000u32;
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx,
+                        0x20000,
+                        super::IDirect3DDevice9::CreateTexture_stdcall,
+                        &[
+                            dev, 8, 8, 1, 0, 21, /* A8R8G8B8 */
+                            1,  /* MANAGED */
+                            pptex, 0
+                        ]
+                    ),
+                    0
+                );
+                let tex = ctx.memory.read::<u32>(pptex);
+                let surf = super::level(tex, 0, 0).unwrap();
+                let (data, _) = super::object_data(&mut ctx, surf).unwrap();
+                assert_ne!(data, 0);
+                {
+                    let mut st = super::lock();
+                    let o = st.objects.get_mut(&surf).unwrap();
+                    o.dirty = false;
+                    o.keep = false;
+                    o.locks = 0;
+                    st.uploaded.push((surf, 0));
+                    st.frames = super::COPY_FRAMES + 1;
+                }
+                (d3d, dev, tex, surf, data)
+            };
+            let _ = dev;
+
+            // Synchronize with Condvar (zero sleep): Thread A hits TEST_AFTER_LOCK_DATA
+            // while holding d3d9::STATE between object_data_locked and o.locks += 1, wakes
+            // Thread B, waits until Thread B is about to enter drop_copies, then finishes
+            // LockRect while Thread B blocks on d3d9::STATE.
+            let gate = Arc::new((
+                std::sync::Mutex::new((false, false)),
+                std::sync::Condvar::new(),
+            ));
+            let gate_hook = gate.clone();
+            *super::TEST_AFTER_LOCK_DATA.lock().unwrap() = Some(Box::new(move || {
+                let (mu, cv) = &*gate_hook;
+                let mut g = mu.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }));
+
+            let gate_b = gate.clone();
+            let mem_b = mem.unsafe_clone();
+            let thread_b = std::thread::spawn(move || {
+                let mut ctx = context();
+                ctx.memory = mem_b;
+                ctx.thread_id = 3;
+                ctx.cpu.regs.fs_base = 0x3000;
+                {
+                    let (mu, cv) = &*gate_b;
+                    let mut g = mu.lock().unwrap();
+                    while !g.0 {
+                        g = cv.wait(g).unwrap();
+                    }
+                    g.1 = true;
+                    cv.notify_all();
+                }
+                super::drop_copies(&mut ctx);
+            });
+
+            let mut ctx_a = context();
+            ctx_a.memory = mem.unsafe_clone();
+            ctx_a.thread_id = 2;
+            ctx_a.cpu.regs.fs_base = 0x2000;
+            let locked_rect = 0x33000u32;
+            let hr = call_stdcall(
+                &mut ctx_a,
+                0x28000,
+                super::IDirect3DTexture9::LockRect_stdcall,
+                &[tex, 0, locked_rect, 0, 0],
+            );
+            *super::TEST_AFTER_LOCK_DATA.lock().unwrap() = None;
+            thread_b.join().unwrap();
+
+            assert_eq!(hr, 0);
+            let [pitch, bits] = ctx_a.memory.read::<[u32; 2]>(locked_rect);
+            assert_eq!(pitch, 8 * 4);
+            assert_eq!(bits, old_data);
+            {
+                let st = super::lock();
+                let o = st.objects.get(&surf).unwrap();
+                assert_eq!(o.locks, 1);
+                assert_eq!(o.data, bits);
+                assert!(
+                    !o.dropped,
+                    "drop_copies must not free data while LockRect holds lock"
+                );
+            }
+            ctx_a.memory.write::<u32>(bits, 0xdead_beef);
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx_a,
+                    0x28000,
+                    super::IDirect3DTexture9::UnlockRect_stdcall,
+                    &[tex, 0]
+                ),
+                0
+            );
+            assert_eq!(super::lock().objects.get(&surf).unwrap().locks, 0);
+        },
+    );
+}
+
+#[test]
+fn h53_object_data_race_and_release_forced_order() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h53_object_data_race_and_release_forced_order"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let (_d3d, dev) = {
+                let mut ctx = context();
+                ctx.memory = mem.unsafe_clone();
+                ctx.thread_id = 1;
+                ctx.cpu.regs.fs_base = 0x1000;
+                create_test_device(&mut ctx, 0x20000)
+            };
+
+            // Part A: two threads racing object_data on the same unallocated surface must
+            // both get the exact same data pointer with no duplicate allocation or panic.
+            for iter in 0..10u32 {
+                let surf = {
+                    let mut ctx = context();
+                    ctx.memory = mem.unsafe_clone();
+                    ctx.thread_id = 1;
+                    ctx.cpu.regs.fs_base = 0x1000;
+                    let pp = 0x34000u32;
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x20000,
+                            super::IDirect3DDevice9::CreateOffscreenPlainSurface_stdcall,
+                            &[dev, 8, 8, 21, 2 /* SYSTEMMEM */, pp, 0]
+                        ),
+                        0
+                    );
+                    ctx.memory.read::<u32>(pp)
+                };
+                assert_eq!(super::lock().objects.get(&surf).unwrap().data, 0);
+
+                let barrier = Arc::new(Barrier::new(2));
+                let b2 = barrier.clone();
+                let mem_b = mem.unsafe_clone();
+                let t = std::thread::spawn(move || {
+                    let mut ctx = context();
+                    ctx.memory = mem_b;
+                    ctx.thread_id = 3;
+                    ctx.cpu.regs.fs_base = 0x3000;
+                    b2.wait();
+                    super::object_data(&mut ctx, surf).map(|(d, _)| d)
+                });
+                let mut ctx_a = context();
+                ctx_a.memory = mem.unsafe_clone();
+                ctx_a.thread_id = 2;
+                ctx_a.cpu.regs.fs_base = 0x2000;
+                barrier.wait();
+                let d_a = super::object_data(&mut ctx_a, surf).map(|(d, _)| d);
+                let d_b = t.join().unwrap();
+                assert_eq!(
+                    d_a, d_b,
+                    "iter {iter}: both threads must observe the same data block"
+                );
+                let addr = d_a.expect("surface must have allocated data");
+                assert_ne!(addr, 0);
+                assert_eq!(super::lock().objects.get(&surf).unwrap().data, addr);
+                call_stdcall(
+                    &mut ctx_a,
+                    0x28000,
+                    super::IDirect3DSurface9::Release_stdcall,
+                    &[surf],
+                );
+            }
+
+            // Part B: one thread calls object_data while another calls Release on the same
+            // surface — must never panic (no unwrap on removed object) and must clean up.
+            for _ in 0..20u32 {
+                let surf = {
+                    let mut ctx = context();
+                    ctx.memory = mem.unsafe_clone();
+                    ctx.thread_id = 1;
+                    ctx.cpu.regs.fs_base = 0x1000;
+                    let pp = 0x34010u32;
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x20000,
+                            super::IDirect3DDevice9::CreateOffscreenPlainSurface_stdcall,
+                            &[dev, 8, 8, 21, 2 /* SYSTEMMEM */, pp, 0]
+                        ),
+                        0
+                    );
+                    ctx.memory.read::<u32>(pp)
+                };
+                let barrier = Arc::new(Barrier::new(2));
+                let b2 = barrier.clone();
+                let mem_b = mem.unsafe_clone();
+                let t = std::thread::spawn(move || {
+                    let mut ctx = context();
+                    ctx.memory = mem_b;
+                    ctx.thread_id = 3;
+                    ctx.cpu.regs.fs_base = 0x3000;
+                    b2.wait();
+                    call_stdcall(
+                        &mut ctx,
+                        0x38000,
+                        super::IDirect3DSurface9::Release_stdcall,
+                        &[surf],
+                    )
+                });
+                let mut ctx_a = context();
+                ctx_a.memory = mem.unsafe_clone();
+                ctx_a.thread_id = 2;
+                ctx_a.cpu.regs.fs_base = 0x2000;
+                barrier.wait();
+                let _ = super::object_data(&mut ctx_a, surf);
+                let left = t.join().unwrap();
+                assert_eq!(left, 0);
+                assert!(!super::lock().objects.contains_key(&surf));
+            }
+        },
+    );
+}
+
+#[test]
+fn h54_rebind_same_slot_race_forced_order() {
+    in_own_process_with_env(
+        concat!(module_path!(), "::h54_rebind_same_slot_race_forced_order"),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let (_d3d, dev) = {
+                let mut ctx = context();
+                ctx.memory = mem.unsafe_clone();
+                ctx.thread_id = 1;
+                ctx.cpu.regs.fs_base = 0x1000;
+                create_test_device(&mut ctx, 0x20000)
+            };
+
+            let make_tex = |ctx: &mut Context, out: u32| -> u32 {
+                assert_eq!(
+                    call_stdcall(
+                        ctx,
+                        0x20000,
+                        super::IDirect3DDevice9::CreateTexture_stdcall,
+                        &[dev, 4, 4, 1, 0, 21, 1, out, 0]
+                    ),
+                    0
+                );
+                ctx.memory.read::<u32>(out)
+            };
+            let make_vb = |ctx: &mut Context, out: u32| -> u32 {
+                assert_eq!(
+                    call_stdcall(
+                        ctx,
+                        0x20000,
+                        super::IDirect3DDevice9::CreateVertexBuffer_stdcall,
+                        &[dev, 32, 0, 0x04, 1, out, 0]
+                    ),
+                    0
+                );
+                ctx.memory.read::<u32>(out)
+            };
+
+            for _ in 0..15u32 {
+                let (tex_old, tex_a, tex_b, vb_old, vb_a, vb_b) = {
+                    let mut ctx = context();
+                    ctx.memory = mem.unsafe_clone();
+                    ctx.thread_id = 1;
+                    ctx.cpu.regs.fs_base = 0x1000;
+                    let t_old = make_tex(&mut ctx, 0x35000);
+                    let t_a = make_tex(&mut ctx, 0x35004);
+                    let t_b = make_tex(&mut ctx, 0x35008);
+                    let v_old = make_vb(&mut ctx, 0x3500c);
+                    let v_a = make_vb(&mut ctx, 0x35010);
+                    let v_b = make_vb(&mut ctx, 0x35014);
+                    // Bind old objects and drop caller refs so they are kept alive ONLY by
+                    // their single binding (refs == 0, binds == 1).
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x20000,
+                            super::IDirect3DDevice9::SetTexture_stdcall,
+                            &[dev, 0, t_old]
+                        ),
+                        0
+                    );
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x20000,
+                            super::IDirect3DTexture9::Release_stdcall,
+                            &[t_old]
+                        ),
+                        0
+                    );
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x20000,
+                            super::IDirect3DDevice9::SetStreamSource_stdcall,
+                            &[dev, 0, v_old, 0, 16]
+                        ),
+                        0
+                    );
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x20000,
+                            super::IDirect3DVertexBuffer9::Release_stdcall,
+                            &[v_old]
+                        ),
+                        0
+                    );
+                    (t_old, t_a, t_b, v_old, v_a, v_b)
+                };
+
+                let barrier = Arc::new(Barrier::new(2));
+                let b2 = barrier.clone();
+                let mem_b = mem.unsafe_clone();
+                let t = std::thread::spawn(move || {
+                    let mut ctx = context();
+                    ctx.memory = mem_b;
+                    ctx.thread_id = 3;
+                    ctx.cpu.regs.fs_base = 0x3000;
+                    b2.wait();
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x38000,
+                            super::IDirect3DDevice9::SetTexture_stdcall,
+                            &[dev, 0, tex_b]
+                        ),
+                        0
+                    );
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x38000,
+                            super::IDirect3DDevice9::SetStreamSource_stdcall,
+                            &[dev, 0, vb_b, 0, 16]
+                        ),
+                        0
+                    );
+                });
+
+                let mut ctx_a = context();
+                ctx_a.memory = mem.unsafe_clone();
+                ctx_a.thread_id = 2;
+                ctx_a.cpu.regs.fs_base = 0x2000;
+                barrier.wait();
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx_a,
+                        0x28000,
+                        super::IDirect3DDevice9::SetTexture_stdcall,
+                        &[dev, 0, tex_a]
+                    ),
+                    0
+                );
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx_a,
+                        0x28000,
+                        super::IDirect3DDevice9::SetStreamSource_stdcall,
+                        &[dev, 0, vb_a, 0, 16]
+                    ),
+                    0
+                );
+                t.join().unwrap();
+
+                {
+                    let st = super::lock();
+                    assert!(!st.objects.contains_key(&tex_old), "tex_old must be freed");
+                    assert!(!st.objects.contains_key(&vb_old), "vb_old must be freed");
+                    let bound_tex = st.textures.get(&0).copied().unwrap_or(0);
+                    assert!(bound_tex == tex_a || bound_tex == tex_b);
+                    let other_tex = if bound_tex == tex_a { tex_b } else { tex_a };
+                    assert_eq!(st.objects.get(&bound_tex).unwrap().binds, 1);
+                    assert_eq!(st.objects.get(&other_tex).unwrap().binds, 0);
+
+                    let bound_vb = st.streams.get(&0).map_or(0, |s| s.0);
+                    assert!(bound_vb == vb_a || bound_vb == vb_b);
+                    let other_vb = if bound_vb == vb_a { vb_b } else { vb_a };
+                    assert_eq!(st.objects.get(&bound_vb).unwrap().binds, 1);
+                    assert_eq!(st.objects.get(&other_vb).unwrap().binds, 0);
+                }
+
+                // Clean up bindings and objects for next iteration.
+                call_stdcall(
+                    &mut ctx_a,
+                    0x28000,
+                    super::IDirect3DDevice9::SetTexture_stdcall,
+                    &[dev, 0, 0],
+                );
+                call_stdcall(
+                    &mut ctx_a,
+                    0x28000,
+                    super::IDirect3DDevice9::SetStreamSource_stdcall,
+                    &[dev, 0, 0, 0, 0],
+                );
+                for obj in [tex_a, tex_b] {
+                    call_stdcall(
+                        &mut ctx_a,
+                        0x28000,
+                        super::IDirect3DTexture9::Release_stdcall,
+                        &[obj],
+                    );
+                }
+                for obj in [vb_a, vb_b] {
+                    call_stdcall(
+                        &mut ctx_a,
+                        0x28000,
+                        super::IDirect3DVertexBuffer9::Release_stdcall,
+                        &[obj],
+                    );
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn h63_draw_between_lock_and_unlock_preserves_dirty() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h63_draw_between_lock_and_unlock_preserves_dirty"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let mut ctx = context();
+            ctx.memory = mem.unsafe_clone();
+            ctx.thread_id = 1;
+            ctx.cpu.regs.fs_base = 0x1000;
+            let (_d3d, dev) = create_test_device(&mut ctx, 0x20000);
+
+            // 2D texture sub-rect writable LockRect -> interleaved upload clears dirty ->
+            // guest writes pixel -> UnlockRect must re-mark dirty with the locked rect.
+            let pptex = 0x36000u32;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DDevice9::CreateTexture_stdcall,
+                    &[dev, 8, 8, 1, 0, 21, 1, pptex, 0]
+                ),
+                0
+            );
+            let tex = ctx.memory.read::<u32>(pptex);
+            let surf = super::level(tex, 0, 0).unwrap();
+            let rect = 0x36010u32;
+            ctx.memory.write::<[i32; 4]>(rect, [2, 2, 6, 6]);
+            let locked = 0x36020u32;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DTexture9::LockRect_stdcall,
+                    &[tex, 0, locked, rect, 0]
+                ),
+                0
+            );
+            {
+                let mut st = super::lock();
+                let o = st.objects.get_mut(&surf).unwrap();
+                assert!(o.dirty);
+                assert_eq!(o.dirty_rect, Some([2, 2, 6, 6]));
+                // Simulate an interleaved draw uploading the level while locked.
+                o.dirty = false;
+                o.dirty_rect = Some([0; 4]);
+            }
+            let [_, bits] = ctx.memory.read::<[u32; 2]>(locked);
+            ctx.memory.write::<u32>(bits, 0xff12_3456);
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DTexture9::UnlockRect_stdcall,
+                    &[tex, 0]
+                ),
+                0
+            );
+            {
+                let st = super::lock();
+                let o = st.objects.get(&surf).unwrap();
+                assert!(o.dirty, "UnlockRect after writable lock must re-mark dirty");
+                assert_eq!(o.dirty_rect, Some([2, 2, 6, 6]));
+            }
+
+            // Read-only lock must NOT re-mark dirty on UnlockRect (Halo perf invariant).
+            {
+                let mut st = super::lock();
+                let o = st.objects.get_mut(&surf).unwrap();
+                o.dirty = false;
+                o.dirty_rect = Some([0; 4]);
+            }
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DTexture9::LockRect_stdcall,
+                    &[tex, 0, locked, 0, 0x10 /* D3DLOCK_READONLY */]
+                ),
+                0
+            );
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DTexture9::UnlockRect_stdcall,
+                    &[tex, 0]
+                ),
+                0
+            );
+            assert!(!super::lock().objects.get(&surf).unwrap().dirty);
+
+            // Volume texture LockBox -> interleaved clear -> UnlockBox re-marks dirty.
+            let ppvtex = 0x36030u32;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DDevice9::CreateVolumeTexture_stdcall,
+                    &[dev, 4, 4, 4, 1, 0, 21, 1, ppvtex, 0]
+                ),
+                0
+            );
+            let vtex = ctx.memory.read::<u32>(ppvtex);
+            let vol = super::level(vtex, 0, 0).unwrap();
+            let lbox = 0x36040u32;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DVolumeTexture9::LockBox_stdcall,
+                    &[vtex, 0, lbox, 0, 0]
+                ),
+                0
+            );
+            super::lock().objects.get_mut(&vol).unwrap().dirty = false;
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x20000,
+                    super::IDirect3DVolumeTexture9::UnlockBox_stdcall,
+                    &[vtex, 0]
+                ),
+                0
+            );
+            assert!(super::lock().objects.get(&vol).unwrap().dirty);
+        },
+    );
+}
+
+#[test]
+fn h65_concurrent_double_lock_rect_and_get_dc_refusal() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h65_concurrent_double_lock_rect_and_get_dc_refusal"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let (_d3d, dev, surf) = {
+                let mut ctx = context();
+                ctx.memory = mem.unsafe_clone();
+                ctx.thread_id = 1;
+                ctx.cpu.regs.fs_base = 0x1000;
+                let (d3d, dev) = create_test_device(&mut ctx, 0x20000);
+                let pp = 0x37000u32;
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx,
+                        0x20000,
+                        super::IDirect3DDevice9::CreateOffscreenPlainSurface_stdcall,
+                        &[dev, 8, 8, 21, 2 /* SYSTEMMEM */, pp, 0]
+                    ),
+                    0
+                );
+                (d3d, dev, ctx.memory.read::<u32>(pp))
+            };
+            let _ = dev;
+
+            // Part A: concurrent double LockRect — exactly one succeeds, one returns INVALIDCALL.
+            for iter in 0..20u32 {
+                let barrier = Arc::new(Barrier::new(2));
+                let b2 = barrier.clone();
+                let mem_b = mem.unsafe_clone();
+                let t = std::thread::spawn(move || {
+                    let mut ctx = context();
+                    ctx.memory = mem_b;
+                    ctx.thread_id = 3;
+                    ctx.cpu.regs.fs_base = 0x3000;
+                    b2.wait();
+                    call_stdcall(
+                        &mut ctx,
+                        0x38000,
+                        super::IDirect3DSurface9::LockRect_stdcall,
+                        &[surf, 0x37100, 0, 0],
+                    )
+                });
+                let mut ctx_a = context();
+                ctx_a.memory = mem.unsafe_clone();
+                ctx_a.thread_id = 2;
+                ctx_a.cpu.regs.fs_base = 0x2000;
+                barrier.wait();
+                let hr_a = call_stdcall(
+                    &mut ctx_a,
+                    0x28000,
+                    super::IDirect3DSurface9::LockRect_stdcall,
+                    &[surf, 0x37110, 0, 0],
+                );
+                let hr_b = t.join().unwrap();
+                let ok_count = usize::from(hr_a == 0) + usize::from(hr_b == 0);
+                let fail_count = usize::from(hr_a == super::D3DERR_INVALIDCALL)
+                    + usize::from(hr_b == super::D3DERR_INVALIDCALL);
+                assert_eq!(
+                    (ok_count, fail_count),
+                    (1, 1),
+                    "iter {iter}: hr_a={hr_a:#x} hr_b={hr_b:#x}"
+                );
+                assert_eq!(super::lock().objects.get(&surf).unwrap().locks, 1);
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx_a,
+                        0x28000,
+                        super::IDirect3DSurface9::UnlockRect_stdcall,
+                        &[surf]
+                    ),
+                    0
+                );
+                assert_eq!(super::lock().objects.get(&surf).unwrap().locks, 0);
+            }
+
+            // Part B: concurrent GetDC vs LockRect — exactly one succeeds, one fails.
+            for iter in 0..20u32 {
+                let barrier = Arc::new(Barrier::new(2));
+                let b2 = barrier.clone();
+                let mem_b = mem.unsafe_clone();
+                let t = std::thread::spawn(move || {
+                    let mut ctx = context();
+                    ctx.memory = mem_b;
+                    ctx.thread_id = 3;
+                    ctx.cpu.regs.fs_base = 0x3000;
+                    b2.wait();
+                    call_stdcall(
+                        &mut ctx,
+                        0x38000,
+                        super::IDirect3DSurface9::GetDC_stdcall,
+                        &[surf, 0x37200],
+                    )
+                });
+                let mut ctx_a = context();
+                ctx_a.memory = mem.unsafe_clone();
+                ctx_a.thread_id = 2;
+                ctx_a.cpu.regs.fs_base = 0x2000;
+                barrier.wait();
+                let hr_lock = call_stdcall(
+                    &mut ctx_a,
+                    0x28000,
+                    super::IDirect3DSurface9::LockRect_stdcall,
+                    &[surf, 0x37210, 0, 0],
+                );
+                let hr_dc = t.join().unwrap();
+                let ok_count = usize::from(hr_lock == 0) + usize::from(hr_dc == 0);
+                let fail_count = usize::from(hr_lock == super::D3DERR_INVALIDCALL)
+                    + usize::from(hr_dc == super::D3DERR_INVALIDCALL);
+                assert_eq!(
+                    (ok_count, fail_count),
+                    (1, 1),
+                    "iter {iter}: hr_lock={hr_lock:#x} hr_dc={hr_dc:#x}"
+                );
+                assert_eq!(super::lock().objects.get(&surf).unwrap().locks, 1);
+                if hr_dc == 0 {
+                    let hdc = ctx_a.memory.read::<u32>(0x37200);
+                    assert_ne!(hdc, 0);
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx_a,
+                            0x28000,
+                            super::IDirect3DSurface9::ReleaseDC_stdcall,
+                            &[surf, hdc]
+                        ),
+                        0
+                    );
+                } else {
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx_a,
+                            0x28000,
+                            super::IDirect3DSurface9::UnlockRect_stdcall,
+                            &[surf]
+                        ),
+                        0
+                    );
+                }
+                assert_eq!(super::lock().objects.get(&surf).unwrap().locks, 0);
+                assert!(super::lock().surface_dcs.is_empty());
+            }
+        },
+    );
+}
