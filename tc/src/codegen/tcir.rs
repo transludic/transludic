@@ -1499,12 +1499,10 @@ impl CodeGen<'_> {
         plan.depths = Some(&ir.depths);
         plan.wasm = target == Some(super::Target::Wasm);
         let tso_setting = parse_tso(std::env::var("TC_TSO").ok().as_deref());
-        let ir_has_tso = !dos
-            && match tso_setting {
-                TsoSetting::On => true,
-                TsoSetting::Off => false,
-                TsoSetting::Auto => self.atomics_on(),
-            };
+        // H56/H57: Web never runs parallel threads and ARM64 takes turns by default, so emit
+        // software TSO ordering (`@tcir_parallel`, `_st`/`_tso` copies, post-call flag reloads)
+        // only when explicitly requested with `TC_TSO=on`.
+        let ir_has_tso = !dos && matches!(tso_setting, TsoSetting::On);
         plan.tso = ir_has_tso;
         // What the code itself says of an indirect call's target, and over it a profile of
         // the program. Every target is compared at the call (below).
@@ -1931,8 +1929,9 @@ impl CodeGen<'_> {
 }
 
 /// `TC_TSO` mode (`auto`, `on`, or `off`): controls software TSO memory ordering in emitted
-/// non-x86 LLVM IR (`.ll-aarch64`, `.ll-wasm32`, generic `.ll`). Defaults to `auto` (on for
-/// non-x86 targets when `TC_ATOMICS` is active, off for `.ll-x86_64`).
+/// LLVM IR (`.ll-aarch64`, `.ll-wasm32`, generic `.ll`). Defaults to `auto` (off on all targets
+/// while Web is single-threaded and ARM64 takes turns by default; enable explicitly with
+/// `TC_TSO=on`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum TsoSetting {
     Auto,
@@ -1982,15 +1981,28 @@ pub(crate) fn modules<'a>(
 pub(crate) fn modules_for<'a>(
     regions: &'a [ir::Region],
     resolve: &'a dyn Fn(u32) -> Option<String>,
-    mut plan: llvm::Indirect<'a>,
+    plan: llvm::Indirect<'a>,
     target: Option<super::Target>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
     let tso_setting = parse_tso(std::env::var("TC_TSO").ok().as_deref());
+    modules_for_tso(regions, resolve, plan, target, tso_setting)
+}
+
+pub(super) fn modules_for_tso<'a>(
+    regions: &'a [ir::Region],
+    resolve: &'a dyn Fn(u32) -> Option<String>,
+    mut plan: llvm::Indirect<'a>,
+    target: Option<super::Target>,
+    tso_setting: TsoSetting,
+) -> impl Iterator<Item = (String, String)> + 'a {
     let non_x86_tso = match tso_setting {
         TsoSetting::On => true,
         TsoSetting::Off => false,
         TsoSetting::Auto => plan.tso,
     };
+    // H56: Wasm never runs parallel threads by default, so `.ll-wasm32` (and `Target::Wasm`
+    // portable `.ll`) only emit software TSO ordering when `TC_TSO=on`.
+    let wasm_tso = matches!(tso_setting, TsoSetting::On);
     let x86_tso = matches!(tso_setting, TsoSetting::On);
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let emit_native = target != Some(super::Target::Wasm);
@@ -2000,15 +2012,16 @@ pub(crate) fn modules_for<'a>(
     }
     regions.iter().flat_map(move |r| {
         let _at = At("writing", r.pc);
+        let portable_tso = if emit_native { non_x86_tso } else { wasm_tso };
         let (ll, native) = if let Some(row) = plan.registers {
-            plan.tso = non_x86_tso && !r.dos;
+            plan.tso = portable_tso && !r.dos;
             let ll = llvm::module_tc_portable(r, &by_pc, resolve, &plan);
             plan.tso = x86_tso && !r.dos;
             let native = (emit_native && !r.dos)
                 .then(|| llvm::module_tc_body(r, &by_pc, resolve, &plan, row));
             (ll, native)
         } else {
-            plan.tso = non_x86_tso && !r.dos;
+            plan.tso = portable_tso && !r.dos;
             llvm::module_tc_linked(r, &by_pc, resolve, &plan)
         };
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
@@ -2017,6 +2030,7 @@ pub(crate) fn modules_for<'a>(
             let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::ARM64);
             (format!("t_{:x}.ll-aarch64", r.pc), body)
         });
+        plan.tso = wasm_tso && !r.dos;
         let wasm = (emit_wasm && plan.registers.is_some() && !r.dos).then(|| {
             let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::WASM32);
             (format!("t_{:x}.ll-wasm32", r.pc), body)
@@ -2288,5 +2302,98 @@ mod tests {
                 "{api} must disable readonly_ranges"
             );
         }
+    }
+
+    /// H56/H57: default `TC_TSO=auto` emits zero software TSO ordering (`@tcir_parallel`,
+    /// `_st`/`_tso` splits, `load atomic`/`store atomic`) for `.ll-wasm32`, `.ll-aarch64`, and
+    /// `.ll`. Only explicit `TC_TSO=on` turns it on.
+    #[test]
+    fn default_auto_omits_tso_for_wasm32_and_aarch64_until_tso_on() {
+        use std::collections::BTreeMap;
+
+        // mov eax, [0x4000]; mov [0x4004], eax; ret
+        let code: &[u8] = &[
+            0xa1, 0x00, 0x40, 0x00, 0x00, 0xa3, 0x04, 0x40, 0x00, 0x00, 0xc3,
+        ];
+        let mut dec = iced_x86::Decoder::with_ip(32, code, 0x1000, 0);
+        let insns: Vec<iced_x86::Instruction> = dec.iter().collect();
+        let f = crate::front::tcfn::form(0x1000, &[(0x1000, &insns[..])])
+            .expect("formed")
+            .with_atomics(true);
+        let (r, st) = crate::front::tcfn::lower(&f);
+        assert_eq!(st.fallbacks, 0);
+        let regions = [r];
+        let resolve = |pc| Some(format!("tcc_{pc:x}"));
+
+        let make_plan = || {
+            let mut plan = crate::llvm::Indirect::new(&regions, &[], |_| true);
+            plan.registers = Some(&crate::calls::X86_64);
+            plan
+        };
+
+        // Default plan (`plan.tso = false`) with `TsoSetting::Auto`: zero TSO on every variant.
+        let plan = make_plan();
+        assert!(!plan.tso);
+        let auto_out: BTreeMap<String, String> =
+            super::modules_for_tso(&regions, &resolve, plan, None, super::TsoSetting::Auto)
+                .collect();
+        for ext in [".ll", ".ll-x86_64", ".ll-aarch64", ".ll-wasm32"] {
+            let ll = &auto_out[&format!("t_1000{ext}")];
+            assert!(
+                !ll.contains("@tcir_parallel"),
+                "default {ext} must not reference @tcir_parallel:\n{ll}"
+            );
+            assert!(
+                !ll.contains("_tso(") && !ll.contains("_st("),
+                "default {ext} must not emit _st/_tso split thunks:\n{ll}"
+            );
+            assert!(
+                !ll.contains("load atomic ") && !ll.contains("store atomic "),
+                "default {ext} must not emit atomic guest memory ops:\n{ll}"
+            );
+        }
+
+        // Even if a caller sets `plan.tso = true`, `TsoSetting::Auto` still omits TSO for
+        // `Target::Wasm` and `.ll-wasm32` (H56).
+        let mut forced_plan = make_plan();
+        forced_plan.tso = true;
+        let wasm_auto: BTreeMap<String, String> = super::modules_for_tso(
+            &regions,
+            &resolve,
+            forced_plan,
+            Some(crate::codegen::Target::Wasm),
+            super::TsoSetting::Auto,
+        )
+        .collect();
+        for ext in [".ll", ".ll-wasm32"] {
+            let ll = &wasm_auto[&format!("t_1000{ext}")];
+            assert!(
+                !ll.contains("@tcir_parallel")
+                    && !ll.contains("_tso(")
+                    && !ll.contains("_st(")
+                    && !ll.contains("load atomic ")
+                    && !ll.contains("store atomic "),
+                "Target::Wasm under Auto must omit TSO in {ext}:\n{ll}"
+            );
+        }
+
+        // Explicit `TC_TSO=on`: both `.ll-aarch64` and `.ll-wasm32` emit software TSO.
+        let on_out: BTreeMap<String, String> =
+            super::modules_for_tso(&regions, &resolve, make_plan(), None, super::TsoSetting::On)
+                .collect();
+        let arm_on = &on_out["t_1000.ll-aarch64"];
+        assert!(
+            arm_on.contains("@tcir_parallel")
+                && arm_on.contains("@tr_1000_st(")
+                && arm_on.contains("@tr_1000_tso("),
+            "TC_TSO=on must emit TSO split on aarch64:\n{arm_on}"
+        );
+        let wasm_on = &on_out["t_1000.ll-wasm32"];
+        assert!(
+            wasm_on.contains("@tcir_parallel")
+                && wasm_on.contains("load atomic i32")
+                && wasm_on.contains("store atomic i32"),
+            "TC_TSO=on must emit TSO ordering on wasm32:\n{wasm_on}"
+        );
     }
 }

@@ -370,10 +370,7 @@ fn vga_planar_emits_guards_only_when_enabled() {
                 runtime::exit_kind::ABI
             )
         } else {
-            format!(
-                "runtime::ir_mode_check!(tso {});\n",
-                runtime::exit_kind::ABI
-            )
+            format!("runtime::ir_mode_check!({});\n", runtime::exit_kind::ABI)
         };
         assert!(
             cg.buf.contains(&want_check),
