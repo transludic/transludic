@@ -575,3 +575,80 @@ fn stretch_dibits_matches_wine() {
         },
     );
 }
+
+#[test]
+fn stretch_dibits_respects_clip_region_for_srccopy_and_rop3() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::stretch_dibits_respects_clip_region_for_srccopy_and_rop3"
+        ),
+        || {
+            const SRCPAINT: u32 = 0x00ee_0086;
+            const SRCINVERT: u32 = 0x0066_0046;
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let (dc, dst_bits) = dest(ctx);
+
+            // Clip to [2, 4) x [2, 4) in the 16x16 destination.
+            let rgn = gdi32::CreateRectRgn(ctx, 2, 2, 4, 4);
+            assert_ne!(gdi32::SelectClipRgn(ctx, dc, rgn), 0);
+
+            header(ctx, (4, -4, 32, 0));
+            let src_bits = bits(ctx, Bits::S32);
+
+            // 1) SRCCOPY into [1, 5) x [1, 5): only pixels inside [2, 4) x [2, 4) are written.
+            let sentinel = 0x00aa_55aa_u32;
+            let init: Vec<u8> = (0..256).flat_map(|_| sentinel.to_le_bytes()).collect();
+            assert!(crate::guest::write_bytes(&mut ctx.memory, dst_bits, &init));
+            let ret =
+                gdi32::StretchDIBits(ctx, dc, 1, 1, 4, 4, 0, 0, 4, 4, src_bits, INFO, 0, SRCCOPY);
+            assert_eq!(ret, 4);
+            for y in 0..6u32 {
+                for x in 0..6u32 {
+                    let px = ctx.memory.read::<u32>(dst_bits + (y * 16 + x) * 4);
+                    if (2..4).contains(&x) && (2..4).contains(&y) {
+                        let expected = 0x0001_0000 * y + x;
+                        assert_eq!(px, expected, "SRCCOPY inside clip ({x},{y})");
+                    } else {
+                        assert_eq!(px, sentinel, "SRCCOPY outside clip ({x},{y})");
+                    }
+                }
+            }
+
+            // 2) Non-SRCCOPY ROPs (SRCPAINT and SRCINVERT): pixels outside clip stay untouched.
+            for rop in [SRCPAINT, SRCINVERT] {
+                assert!(crate::guest::write_bytes(&mut ctx.memory, dst_bits, &init));
+                let ret =
+                    gdi32::StretchDIBits(ctx, dc, 1, 1, 4, 4, 0, 0, 4, 4, src_bits, INFO, 0, rop);
+                assert_eq!(ret, -4);
+                for y in 0..6u32 {
+                    for x in 0..6u32 {
+                        let px = ctx.memory.read::<u32>(dst_bits + (y * 16 + x) * 4);
+                        if (2..4).contains(&x) && (2..4).contains(&y) {
+                            let src_px = 0x0001_0000 * y + x;
+                            let expected = if rop == SRCPAINT {
+                                sentinel | src_px
+                            } else {
+                                sentinel ^ src_px
+                            };
+                            assert_eq!(px, expected, "rop={rop:#x} inside clip ({x},{y})");
+                        } else {
+                            assert_eq!(px, sentinel, "rop={rop:#x} outside clip ({x},{y})");
+                        }
+                    }
+                }
+            }
+
+            let faked = crate::faked::snapshot();
+            assert!(
+                !faked
+                    .iter()
+                    .any(|(_, _, w, _)| w.contains("StretchDIBits on a DC with a clip region")),
+                "clip region should no longer be logged as unclipped"
+            );
+
+            gdi32::DeleteObject(ctx, rgn);
+        },
+    );
+}
