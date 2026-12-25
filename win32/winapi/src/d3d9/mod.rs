@@ -239,6 +239,19 @@ pub struct Object {
     pub size: u32,
     /// Guest memory behind Lock, allocated on the first lock (0 until then).
     pub data: u32,
+    /// Raw guest-heap pointer backing `data` (or a texture's `slab_base`) when aligned
+    /// inside a padded allocation; `0` when `data` itself is the heap block.
+    pub alloc_base: u32,
+    /// 2D and cube textures: byte size and aligned base address of the contiguous miptree slab
+    /// shared by `children` (0 until first child lock).
+    pub slab_size: u32,
+    pub slab_base: u32,
+    /// Surface level whose `data` points into its parent texture's contiguous miptree slab
+    /// at `slab_offset` (not individually freed by `heap_free`).
+    pub slab_backed: bool,
+    pub slab_offset: u32,
+    /// Managed texture level uploaded to GL (for whole-slab `drop_copies` eligibility).
+    pub uploaded_ok: bool,
     /// A texture's level surfaces (a cube texture's: face-major), a swap chain's back buffer.
     pub children: Vec<u32>,
     /// A level surface's texture.
@@ -1445,8 +1458,15 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
             st.device = 0;
         }
     }
-    if o.data != 0 {
-        heap_free(ctx, o.data);
+    if !o.slab_backed {
+        let ptr = if o.alloc_base != 0 {
+            o.alloc_base
+        } else {
+            o.data
+        };
+        if ptr != 0 {
+            heap_free(ctx, ptr);
+        }
     }
     let chain = o.kind == Some(Kind::SwapChain);
     for child in o.children {
@@ -1937,7 +1957,48 @@ fn texture_format_valid(
     true
 }
 
+/// Whether a 2D or cube texture's entire contiguous miptree slab (+ 15 bytes for 16-byte
+/// alignment) fits in `u32` bytes without overflowing.
+// Wine: dlls/wined3d/texture.c wined3d_texture_init / dlls/d3d9/tests/device.c test_miptree_layout
+pub(crate) fn miptree_fits(
+    format: u32,
+    width: u32,
+    height: u32,
+    levels: u32,
+    usage: u32,
+    faces: u32,
+) -> bool {
+    if !image_fits(format, width, height, 1) {
+        return false;
+    }
+    let (levels, _) = texture_levels(width, height, 1, levels, usage, format);
+    let mut total = 0u32;
+    for _ in 0..faces {
+        for level in 0..levels {
+            let w = (width >> level).max(1);
+            let h = (height >> level).max(1);
+            if !image_fits(format, w, h, 1) {
+                return false;
+            }
+            let (_, bytes) = image_size(format, w, h);
+            let Some(next) = total.checked_add(bytes) else {
+                return false;
+            };
+            total = next;
+        }
+        if faces > 1 {
+            let Some(aligned) = total.checked_add(15).map(|v| v & !15) else {
+                return false;
+            };
+            total = aligned;
+        }
+    }
+    total.max(1).checked_add(15).is_some()
+}
+
 /// A texture of `faces` x `levels` surfaces (or volumes when depth > 1).
+/// 2D and cube textures lay out their mip levels (and cube faces, 16-byte aligned between faces)
+/// in a single contiguous slab allocated lazily on first lock, matching Wine's `test_miptree_layout`.
 #[allow(clippy::too_many_arguments)]
 fn create_texture(
     ctx: &mut Context,
@@ -1953,6 +2014,7 @@ fn create_texture(
 ) -> u32 {
     let (levels, gen_levels) = texture_levels(width, height, depth, levels, usage, format);
     let unlockable = pool == D3DPOOL_DEFAULT && usage & D3DUSAGE_DYNAMIC == 0;
+    let use_slab = matches!(kind, Kind::Texture | Kind::CubeTexture);
     let tex = create(
         ctx,
         kind,
@@ -1968,6 +2030,7 @@ fn create_texture(
         },
     );
     let mut children = Vec::new();
+    let mut slab_offset = 0u32;
     for _face in 0..faces {
         for level in 0..levels {
             let (w, h, d) = (
@@ -1978,18 +2041,32 @@ fn create_texture(
             let child = if kind == Kind::VolumeTexture {
                 let mut o = surface(w, h, format, usage, pool, tex);
                 o.depth = d;
-                o.size *= d;
+                o.size = o.size.saturating_mul(d);
                 o.unlockable = unlockable;
                 create(ctx, Kind::Volume, o)
             } else {
                 let mut o = surface(w, h, format, usage, pool, tex);
                 o.unlockable = unlockable;
+                if use_slab {
+                    o.slab_backed = true;
+                    o.slab_offset = slab_offset;
+                    slab_offset = slab_offset.saturating_add(o.size);
+                }
                 create(ctx, Kind::Surface, o)
             };
             children.push(child);
         }
+        if use_slab && faces > 1 {
+            // Wine: dlls/d3d9/tests/device.c test_miptree_layout (16-byte alignment between cube faces).
+            slab_offset = slab_offset.saturating_add(15) & !15;
+        }
     }
-    lock().objects.get_mut(&tex).unwrap().children = children;
+    if let Some(t) = lock().objects.get_mut(&tex) {
+        t.children = children;
+        if use_slab {
+            t.slab_size = slab_offset;
+        }
+    }
     tex
 }
 
@@ -2088,11 +2165,86 @@ fn chain_back_buffer(chain: u32, index: u32) -> Option<u32> {
     (index < count.max(1)).then_some(bb)
 }
 
+/// Allocate a 16-byte-aligned guest buffer of `size` bytes, zero-filled.
+/// Returns `(raw_heap_ptr, aligned_ptr)`. Uses 32-bit guest virtual addresses only (no host
+/// page-size assumptions; safe on x86-64, ARM 16 KiB pages, and wasm32).
+fn alloc_aligned_16(ctx: &mut Context, size: u32) -> Option<(u32, u32)> {
+    let alloc_len = size.max(1).checked_add(15)?;
+    let raw = heap_alloc(ctx, alloc_len);
+    if raw == 0 {
+        return None;
+    }
+    let aligned = raw.checked_add(15).map(|v| v & !15)?;
+    if !crate::guest::fill(&mut ctx.memory, aligned, size as usize, 0) {
+        log::error!("d3d9: aligned data {aligned:#x}+{size:#x} isn't guest memory");
+        heap_free(ctx, raw);
+        return None;
+    }
+    Some((raw, aligned))
+}
+
 /// The guest memory behind a surface, volume or buffer (allocated on first use).
+/// 2D/cube texture mip levels share one contiguous 16-byte-aligned slab owned by the parent
+/// texture (Wine: `test_miptree_layout`); vertex buffers are 16-byte aligned
+/// (Wine: `test_vertex_buffer_alignment`).
 pub fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
     let o = lock().objects.get(&this)?.clone();
     if o.data != 0 {
         return Some((o.data, o));
+    }
+    if o.slab_backed && o.parent != 0 {
+        let (slab_base, slab_size) = {
+            let st = lock();
+            let p = st.objects.get(&o.parent)?;
+            (p.slab_base, p.slab_size)
+        };
+        if slab_base == 0 {
+            let (raw, base) = alloc_aligned_16(ctx, slab_size)?;
+            let mut st = lock();
+            let children = match st.objects.get_mut(&o.parent) {
+                Some(p) => {
+                    p.alloc_base = raw;
+                    p.slab_base = base;
+                    p.children.clone()
+                }
+                None => {
+                    drop(st);
+                    heap_free(ctx, raw);
+                    return None;
+                }
+            };
+            let mut to_restore = Vec::new();
+            for child in children {
+                if let Some(c) = st.objects.get_mut(&child) {
+                    let cdata = base.wrapping_add(c.slab_offset);
+                    c.data = cdata;
+                    if c.dropped {
+                        to_restore.push((child, c.clone(), cdata));
+                    }
+                }
+            }
+            for (child, co, cdata) in to_restore {
+                restore_copy(ctx, &mut st, child, &co, cdata);
+            }
+            let so = st.objects.get(&this)?;
+            return Some((so.data, so.clone()));
+        }
+        let data = slab_base.wrapping_add(o.slab_offset);
+        let mut st = lock();
+        if o.dropped {
+            restore_copy(ctx, &mut st, this, &o, data);
+        }
+        let so = st.objects.get_mut(&this)?;
+        so.data = data;
+        return Some((data, so.clone()));
+    }
+    if o.kind == Some(Kind::VertexBuffer) {
+        let (raw, aligned) = alloc_aligned_16(ctx, o.size)?;
+        let mut st = lock();
+        let so = st.objects.get_mut(&this)?;
+        so.alloc_base = raw;
+        so.data = aligned;
+        return Some((aligned, so.clone()));
     }
     let data = heap_alloc(ctx, o.size);
     // (The heap's block is guest memory: a range outside it is a heap bug; no data then.)
@@ -2108,7 +2260,7 @@ pub fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
     if o.dropped {
         restore_copy(ctx, &mut st, this, &o, data);
     }
-    let so = st.objects.get_mut(&this).unwrap();
+    let so = st.objects.get_mut(&this)?;
     so.data = data;
     Some((data, so.clone()))
 }
@@ -2171,6 +2323,75 @@ fn drop_copies(ctx: &mut Context) {
             .partition_point(|&(_, f)| f + COPY_FRAMES <= frame);
         let due: Vec<(u32, u64)> = st.uploaded.drain(..ready).collect();
         for (surface, _) in due {
+            let Some(slab_parent) = st.objects.get(&surface).map(|o| {
+                if o.slab_backed && o.parent != 0 {
+                    Some(o.parent)
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            if let Some(parent) = slab_parent {
+                let (slab_base, alloc_base, children) = match st.objects.get(&parent) {
+                    Some(p) if p.slab_base != 0 => (p.slab_base, p.alloc_base, p.children.clone()),
+                    _ => continue,
+                };
+                // Only drop a contiguous miptree slab when every level has been uploaded and is
+                // clean, unlocked, and not marked `keep`.
+                let all_ready = !children.is_empty()
+                    && children.iter().all(|c| {
+                        st.objects.get(c).is_some_and(|co| {
+                            co.data != 0 && co.uploaded_ok && !co.dirty && co.locks == 0 && !co.keep
+                        })
+                    });
+                if !all_ready {
+                    continue;
+                }
+                if copies_mode() == Some("verify") {
+                    for child in children {
+                        let Some(co) = st.objects.get(&child).cloned() else {
+                            continue;
+                        };
+                        let ok = read_level(ctx, &mut st, child, &co).is_some_and(|b| {
+                            crate::guest::bytes(&ctx.memory, co.data, co.size as usize)
+                                == Some(&b[..])
+                        });
+                        st.copies_dropped.0 += 1;
+                        if !ok {
+                            st.copies_restored += 1;
+                            log::error!(
+                                "d3d9: texture level {child:#x} ({}x{}, format {:#x}) reads back differently",
+                                co.width,
+                                co.height,
+                                co.format
+                            );
+                        }
+                    }
+                    continue;
+                }
+                let ptr = if alloc_base != 0 {
+                    alloc_base
+                } else {
+                    slab_base
+                };
+                freed.push(ptr);
+                if let Some(p) = st.objects.get_mut(&parent) {
+                    p.alloc_base = 0;
+                    p.slab_base = 0;
+                }
+                for child in children {
+                    if let Some(co) = st.objects.get_mut(&child) {
+                        co.data = 0;
+                        co.dropped = true;
+                        co.uploaded_ok = false;
+                        let size = co.size as u64;
+                        st.copies_dropped.0 += 1;
+                        st.copies_dropped.1 += size;
+                    }
+                }
+                continue;
+            }
             let Some(o) = st.objects.get_mut(&surface) else {
                 continue;
             };
@@ -2195,9 +2416,16 @@ fn drop_copies(ctx: &mut Context) {
                 }
                 continue;
             }
-            freed.push(o.data);
+            let ptr = if o.alloc_base != 0 {
+                o.alloc_base
+            } else {
+                o.data
+            };
+            freed.push(ptr);
             o.data = 0;
+            o.alloc_base = 0;
             o.dropped = true;
+            o.uploaded_ok = false;
             let size = o.size as u64;
             st.copies_dropped.0 += 1;
             st.copies_dropped.1 += size;
@@ -5423,7 +5651,7 @@ pub mod IDirect3DDevice9 {
         {
             return D3DERR_INVALIDCALL;
         }
-        if !image_fits(Format, Width, Height, 1) {
+        if !miptree_fits(Format, Width, Height, Levels, Usage, 1) {
             log::warn!("d3d9: CreateTexture: a size beyond memory");
             return D3DERR_INVALIDCALL;
         }
@@ -5562,7 +5790,7 @@ pub mod IDirect3DDevice9 {
         {
             return D3DERR_INVALIDCALL;
         }
-        if !image_fits(Format, EdgeLength, EdgeLength, 1) {
+        if !miptree_fits(Format, EdgeLength, EdgeLength, Levels, Usage, 6) {
             log::warn!("d3d9: CreateCubeTexture: a size beyond memory");
             return D3DERR_INVALIDCALL;
         }
@@ -10834,6 +11062,8 @@ mod tests_fog_caps;
 mod tests_format_pitch;
 #[cfg(test)]
 mod tests_l6v5u5;
+#[cfg(test)]
+mod tests_miptree_alignment;
 #[cfg(test)]
 mod tests_point_sprites;
 #[cfg(test)]

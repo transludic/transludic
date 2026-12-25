@@ -1615,6 +1615,9 @@ impl Backend {
             dump_texture(*part, &po, &all, &t.gl);
             if copy_droppable(&o, &po, &t.gl) {
                 let frame = st.frames;
+                if let Some(p) = st.objects.get_mut(part) {
+                    p.uploaded_ok = true;
+                }
                 st.uploaded.push((*part, frame));
             }
             if let (Some(s), Some(ns)) = (self.stats.as_mut(), converted) {
