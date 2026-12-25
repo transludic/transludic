@@ -22,7 +22,7 @@ esp_computed_jump_clears_arguments	1	calling convention	computed jump
 esp_computed_jump_clears_arguments	1	control word	computed jump
 esp_computed_jump_clears_arguments	1	direct call	jump out of the function
 esp_computed_jump_clears_arguments	1	leaf	jump out of the function
-esp_exception_record	0	direct call	call
+esp_exception_record	0	direct call	loop barrier
 esp_exception_record	1	direct call	register read from the CPU
 esp_exception_record	2	direct call	register read from the CPU
 esp_exception_record	2	leaf	state read or written
@@ -35,7 +35,7 @@ esp_frame_made_and_left_by_helpers	2	calling convention	value computed
 esp_frame_made_and_left_by_helpers	2	direct call	register read from the CPU
 esp_frame_made_and_left_by_helpers	2	leaf	state read or written
 esp_frame_made_and_left_by_helpers	2	return flags	leaves the caller's
-esp_frame_of_any_size	0	direct call	call
+esp_frame_of_any_size	0	direct call	loop barrier
 esp_frame_of_any_size	1	direct call	ESP computed
 esp_from_memory	0	calling convention	saved register or ESP read back from memory that may have changed
 esp_from_memory	0	direct call	call
@@ -108,22 +108,22 @@ not_lowered_instructions	0	direct call	call
 not_lowered_instructions	0	return flags	callee isn't lowered
 not_lowered_instructions	1	lowering	unsupported Lzcnt
 not_lowered_instructions	2	lowering	unsupported lock Not
-regs_aligned_frame	0	direct call	call
-regs_callee_calls	0	direct call	call
+regs_aligned_frame	0	direct call	loop barrier
+regs_callee_calls	0	direct call	loop barrier
 regs_callee_calls	1	direct call	call
 regs_callee_calls	2	return flags	leaves the caller's
 regs_callee_divides	0	control word	calls a function that may change it
-regs_callee_divides	0	direct call	call
+regs_callee_divides	0	direct call	loop barrier
 regs_callee_divides	1	control word	division
 regs_callee_divides	1	direct call	division
 regs_callee_divides	1	leaf	division
-regs_callee_fills	0	direct call	call
+regs_callee_fills	0	direct call	loop barrier
 regs_callee_fills	1	direct call	block the entry doesn't reach
-regs_callee_locks	0	direct call	call
+regs_callee_locks	0	direct call	loop barrier
 regs_callee_locks	1	direct call	runtime helper
 regs_callee_locks	1	leaf	runtime helper
 regs_callee_saved_changed	0	direct call	call
-regs_callee_uses_mmx	0	direct call	call
+regs_callee_uses_mmx	0	direct call	loop barrier
 regs_callee_uses_mmx	1	direct call	x87 or vector state
 regs_callee_uses_mmx	1	leaf	state read or written
 regs_callee_uses_mmx	1	return flags	leaves the caller's
@@ -132,9 +132,11 @@ regs_callee_uses_sse	0	return flags	leaves the caller's
 regs_callee_uses_sse	1	direct call	vector op
 regs_callee_uses_sse	1	leaf	vector op
 regs_callee_uses_sse	1	return flags	leaves the caller's
-regs_callee_uses_x87	0	direct call	call
+regs_callee_uses_x87	0	direct call	loop barrier
 regs_callee_uses_x87	1	direct call	x87 or vector state
 regs_callee_walks_a_list	0	direct call	call
+regs_callee_walks_a_list	1	direct call	loop barrier
+regs_callee_walks_a_list	1	leaf	loop barrier
 regs_frame_kept_by_a_recursive_callee	0	calling convention	saved register or ESP read back from memory that may have changed
 regs_frame_kept_by_a_recursive_callee	0	direct call	call
 regs_frame_kept_by_a_recursive_callee	1	calling convention	saved register or ESP read back from memory that may have changed
@@ -145,8 +147,8 @@ regs_frame_kept_by_a_recursive_callee	3	return flags	leaves the caller's
 regs_frame_pointer_set_by_the_callee	0	calling convention	register changed
 regs_frame_pointer_set_by_the_callee	0	direct call	call
 regs_frame_pointer_set_by_the_callee	1	return flags	leaves the caller's
-regs_long_leaf	0	direct call	call
-regs_many_blocks	0	direct call	call
+regs_long_leaf	0	direct call	loop barrier
+regs_many_blocks	0	direct call	loop barrier
 regs_many_blocks	1	direct call	more than 64 blocks
 regs_many_blocks	1	leaf	too large
 regs_no_register_result	0	direct call	call
@@ -161,8 +163,8 @@ regs_saved_register_written_by_the_callee	0	direct call	call
 regs_saved_register_written_by_the_callee	1	direct call	call
 regs_six_inputs	0	direct call	call
 regs_six_inputs	1	direct call	more than five registers in
-regs_tail_jump	0	direct call	call
-regs_three_way_comparison	0	direct call	call
+regs_tail_jump	0	direct call	loop barrier
+regs_three_way_comparison	0	direct call	loop barrier
 regs_three_way_comparison	1	direct call	block the entry doesn't reach
 ret_address_read	0	direct call	call
 ret_address_read	0	return flags	leaves the caller's
@@ -366,7 +368,8 @@ x87_pointer_result_passed_to_the_next_call	3	return flags	leaves the caller's
 x87_push_in_range_only	0	direct call	no register result
 x87_push_in_range_only	0	return flags	leaves the caller's
 x87_push_in_range_only	0	x87 depth	conditional stack effect
-x87_pushes_in_a_loop	0	direct call	x87 or vector state
+x87_pushes_in_a_loop	0	direct call	x87
+x87_pushes_in_a_loop	0	leaf	loop barrier
 x87_pushes_in_a_loop	0	return flags	leaves the caller's
 x87_pushes_in_a_loop	0	x87 depth	paths merge with different depths
 x87_reads_the_callers_value	0	direct call	x87

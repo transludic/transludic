@@ -29,7 +29,7 @@
 //! take turns: their replays need the deterministic order.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Tickets: the turn belongs to the holder of ticket `serving`; the next to ask gets `next`.
@@ -101,6 +101,36 @@ pub enum Mode {
 
 static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
 
+/// Set by either loader once every module's init ran (`note_translated_modules`).
+static ALL_ATOMIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the process threading mode has not yet been locked in. Loaders assert this before
+/// `note_translated_modules` and `gil::install` so no module init or diagnostic locks in a mode
+/// before all module lock notes have arrived.
+pub fn mode_unselected() -> bool {
+    MODE.get().is_none()
+}
+
+/// After the `modules` translated modules' inits: record whether each noted that its
+/// lock-prefixed instructions are atomic (tc TC_ATOMICS + TC_LOOP_BARRIER:
+/// `runtime::interrupt::note_atomic_locks`) and none noted plain ones. A module translated before
+/// the notes existed notes nothing, and counts as plain here (issue 2299).
+pub fn note_translated_modules(modules: usize) {
+    assert!(
+        MODE.get().is_none(),
+        "gil::mode() was selected before note_translated_modules completed"
+    );
+    let all = modules > 0
+        && runtime::interrupt::plain_lock_modules().is_empty()
+        && runtime::interrupt::atomic_lock_modules().len() >= modules;
+    ALL_ATOMIC.store(all, Ordering::Relaxed);
+}
+
+/// Whether all translated modules in this process noted atomic locks (and none noted plain locks).
+pub fn all_atomic_modules() -> bool {
+    ALL_ATOMIC.load(Ordering::Relaxed)
+}
+
 /// Whether THESEUS_DETERMINISTIC asks for deterministic turns (bot.rs `deterministic_init`):
 /// set, not empty and not "0". They need the parked turns (`parked`), so it takes effect on
 /// x86-64 Linux only; elsewhere it is ignored, with a warning (lib.rs's bot stub), and
@@ -109,12 +139,50 @@ pub fn deterministic_asked() -> bool {
     host::env_var("THESEUS_DETERMINISTIC").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+/// The web keeps turns even with an explicit override until its memory ordering has been
+/// validated. Native builds default to Turn in Phase 1 (explicit `THESEUS_THREADS=parallel`
+/// selects Parallel).
+fn requested_mode(threads: Option<&str>, wasm: bool) -> Mode {
+    match threads {
+        Some("parallel") if wasm => {
+            crate::faked::faked!(
+                kind: "differs",
+                "threads",
+                "THESEUS_THREADS=parallel refused on wasm: guest memory ordering has not been validated"
+            );
+            log::warn!("threads: Turn (THESEUS_THREADS=parallel refused on wasm)");
+            Mode::Turn
+        }
+        _ if wasm => Mode::Turn,
+        Some("parallel") => Mode::Parallel,
+        _ => Mode::Turn,
+    }
+}
+
+/// These modes depend on one guest at a time. The Linux snapshot tools fork from the guest
+/// thread. Match their interpretation of a present environment variable, including an empty value.
+fn serial_execution() -> Option<&'static str> {
+    if host::vclock::on() {
+        return Some("THESEUS_VCLOCK");
+    }
+    #[cfg(target_os = "linux")]
+    for key in [
+        "THESEUS_REPLAY_CAPTURE",
+        "THESEUS_REPLAY",
+        "THESEUS_UCDIFF",
+        "THESEUS_UCSNAP",
+    ] {
+        if envvar::var_os(key).is_some() {
+            return Some(key);
+        }
+    }
+    None
+}
+
 pub fn mode() -> Mode {
     *MODE.get_or_init(|| {
-        let m = match host::env_var("THESEUS_THREADS").as_deref() {
-            Some("parallel") => Mode::Parallel,
-            _ => Mode::Turn,
-        };
+        let threads = host::env_var("THESEUS_THREADS");
+        let m = requested_mode(threads.as_deref(), cfg!(target_family = "wasm"));
         // An empty THESEUS_BOT is no bot, as bot.rs reads it; THESEUS_DETERMINISTIC=1 is the
         // bots' turns without a bot (bot.rs deterministic_init).
         if m != Mode::Turn && host::env_var("THESEUS_BOT").is_some_and(|p| !p.is_empty()) {
@@ -126,6 +194,12 @@ pub fn mode() -> Mode {
             && deterministic_asked()
         {
             log::warn!("THESEUS_THREADS={m:?} ignored: THESEUS_DETERMINISTIC=1 takes turns");
+            return Mode::Turn;
+        }
+        if m == Mode::Parallel
+            && let Some(setting) = serial_execution()
+        {
+            log::warn!("threads: Turn ({setting} requires serialized guest threads)");
             return Mode::Turn;
         }
         // Modules translated without TC_ATOMICS run lock-prefixed instructions as plain reads
@@ -369,6 +443,25 @@ fn enter_parallel(name: &'static str, audit: lock_audit::Guard) -> Enter {
         _audit: audit,
     }
 }
+
+/// A `dllexport(nolock)` builtin's entry: with guest threads in parallel, nothing (it runs
+/// without the winapi lock, beside whichever thread holds it); under turns, `enter` (the turn is
+/// held anyway, and its return is where a thread that used up its slice hands the turn over).
+#[inline(always)]
+pub fn enter_nolock(name: &'static str) -> Option<Enter> {
+    if parallel() {
+        // Avoid cross-core atomic bouncing on `NOLOCK` unless stats or tests are observing it.
+        if cfg!(test) || lock_stats::on() {
+            NOLOCK.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    } else {
+        Some(enter(name))
+    }
+}
+
+/// Calls of `dllexport(nolock)` builtins in parallel mode (made without the lock).
+pub static NOLOCK: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for Enter {
     /// The builtin returns to the program's code: where a thread that has run out its time
@@ -839,6 +932,16 @@ fn guest_leave(d: u32) {
     }
 }
 
+/// Tests: run `f` as guest code runs (parallel mode: without the winapi lock, as runtime's guest
+/// hooks leave it), on a thread inside `thread_body`.
+#[cfg(test)]
+pub(crate) fn as_guest<R>(f: impl FnOnce() -> R) -> R {
+    let d = guest_enter();
+    let r = f();
+    guest_leave(d);
+    r
+}
+
 thread_local! {
     /// This host thread runs guest code (the first thread, CreateThread's): host threads of
     /// winapi's own (the dsound mixer) don't, and take their own locks.
@@ -926,7 +1029,10 @@ pub fn check_held(what: &'static str) {
     if GUEST.get() && !ACQUIRING.get() && !owns_turn() {
         check_held_strict(what);
     }
-    if !parallel() || OWN.get() || !GUEST.get() || ACQUIRING.get() {
+    // A translated init registers exports under the kernel32 lock before the loader has counted
+    // the modules. A diagnostic must never choose (and cache) the process mode while those notes
+    // are still arriving.
+    if MODE.get() != Some(&Mode::Parallel) || OWN.get() || !GUEST.get() || ACQUIRING.get() {
         return;
     }
     check_held_report(what);
@@ -1062,13 +1168,14 @@ fn stats_tick() {
     }
     LAST.store(now, Ordering::Relaxed);
     log::info!(
-        "turn stats: {} blocking calls, {} hand-overs, {} yields, {} preemptions, {} lock entries ({} waited)",
+        "turn stats: {} blocking calls, {} hand-overs, {} yields, {} preemptions, {} lock entries ({} waited), {} lock-free calls",
         BLOCKING.swap(0, Ordering::Relaxed),
         HANDOVERS.swap(0, Ordering::Relaxed),
         YIELDS.swap(0, Ordering::Relaxed),
         PREEMPTIONS.swap(0, Ordering::Relaxed),
         LOCKS.swap(0, Ordering::Relaxed),
-        CONTENDED.swap(0, Ordering::Relaxed)
+        CONTENDED.swap(0, Ordering::Relaxed),
+        NOLOCK.swap(0, Ordering::Relaxed)
     );
     if parallel() {
         lock_stats::report();
@@ -2372,6 +2479,10 @@ mod gil_plock_state_tests;
 #[path = "gil_plain_locks_tests.rs"]
 mod gil_plain_locks_tests;
 
+#[cfg(test)]
+#[path = "gil_nolock_tests.rs"]
+mod gil_nolock_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "gil_thread_waits_tests.rs"]
 mod gil_thread_waits_tests;
@@ -2391,3 +2502,7 @@ mod gil_lock_audit_tests;
 #[cfg(test)]
 #[path = "gil_starve_tests.rs"]
 mod gil_starve_tests;
+
+#[cfg(test)]
+#[path = "gil_loader_policy_tests.rs"]
+mod gil_loader_policy_tests;

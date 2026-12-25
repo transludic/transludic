@@ -234,6 +234,7 @@ fn stop_terminated() {
     TERMINATIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     log::info!("thread {tid}: stopped (TerminateThread from another thread)");
     crate::winmm::thread_exiting(tid);
+    crate::opengl32::release_thread_context();
     crate::gil::thread_gone();
     runtime::interp_api::thread_exiting();
     host::exit_thread()
@@ -725,6 +726,7 @@ fn end_thread(ctx: &mut Context, code: u32) {
     let tid = ctx.thread_id;
     crate::user32::thread_ended(ctx, tid);
     crate::user32::thread_exited(tid);
+    crate::opengl32::release_thread_context();
     let teb_addr = ctx.cpu.regs.fs_base;
     {
         kernel32::lock().tebs.retain(|&t| t != teb_addr);
@@ -841,12 +843,15 @@ pub(crate) fn real_thread_handle(ctx: &Context, h: HANDLE) -> HANDLE {
 /// to the caller (real_thread_handle, thread_id_of); DuplicateHandle turns it into a real one.
 // Wine: dlls/kernelbase/thread.c GetCurrentThread
 // provenance: wine-informed dlls/kernelbase/thread.c GetCurrentThread
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): a constant.
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentThread(_ctx: &mut Context) -> HANDLE {
     HANDLE::from_raw(CURRENT_THREAD)
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/kernel32/thread.c KERNEL32_GetCurrentThreadId (the TEB's ClientId.UniqueThread).
+// Lock-free in parallel mode (nolock, issue 2011): this thread's own id.
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
     ctx.thread_id
 }
@@ -891,6 +896,18 @@ pub fn TlsAlloc(_ctx: &mut Context) -> u32 {
     index
 }
 
+/// Guest address of `TEB::TlsSlots[index]` for the TEB at `teb_addr`.
+///
+/// Accessed via relaxed guest atomics rather than `&TEB` / `&mut TEB` so a concurrent `TlsFree`
+/// zeroing another thread's slot never creates aliasing Rust references against lock-free
+/// `TlsGetValue` / `TlsSetValue`.
+#[inline(always)]
+fn tls_slot_addr(teb_addr: u32, index: u32) -> u32 {
+    teb_addr
+        .wrapping_add(std::mem::offset_of!(TEB, TlsSlots) as u32)
+        .wrapping_add(index.wrapping_mul(4))
+}
+
 /// Free a slot, clearing it in every thread (a later TlsAlloc of it reads 0 everywhere).
 #[win32_derive::dllexport]
 pub fn TlsFree(ctx: &mut Context, dwTlsIndex: u32) -> bool {
@@ -902,14 +919,16 @@ pub fn TlsFree(ctx: &mut Context, dwTlsIndex: u32) -> bool {
     }
     state.tls_used &= !(1 << dwTlsIndex);
     for &teb_addr in &state.tebs {
-        Ptr::<TEB>::new(teb_addr)
-            .aligned_mut(&mut ctx.memory)
-            .TlsSlots[dwTlsIndex as usize] = 0;
+        ctx.memory
+            .atomic_store_relaxed::<u32>(tls_slot_addr(teb_addr, dwTlsIndex), 0);
     }
     true
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/kernelbase/thread.c TlsGetValue (SetLastError(ERROR_SUCCESS), then the TEB's
+// TlsSlots[index]; no lock).
+// Lock-free in parallel mode (nolock, issue 2011): atomic load of this thread's TEB slot.
+#[win32_derive::dllexport(nolock)]
 pub fn TlsGetValue(ctx: &mut Context, dwTlsIndex: u32) -> u32 {
     if dwTlsIndex >= TLS_SLOTS {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -917,16 +936,20 @@ pub fn TlsGetValue(ctx: &mut Context, dwTlsIndex: u32) -> u32 {
     }
     // Success clears the last error: 0 is a valid value, which callers tell apart this way.
     kernel32::set_last_error(0);
-    teb(ctx).TlsSlots[dwTlsIndex as usize]
+    ctx.memory
+        .atomic_load_relaxed::<u32>(tls_slot_addr(ctx.cpu.regs.fs_base, dwTlsIndex))
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/kernelbase/thread.c TlsSetValue (the TEB's TlsSlots[index]; no lock).
+// Lock-free in parallel mode (nolock, issue 2011): atomic store to this thread's TEB slot.
+#[win32_derive::dllexport(nolock)]
 pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: u32) -> bool {
     if dwTlsIndex >= TLS_SLOTS {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    teb_mut(ctx).TlsSlots[dwTlsIndex as usize] = lpTlsValue;
+    ctx.memory
+        .atomic_store_relaxed::<u32>(tls_slot_addr(ctx.cpu.regs.fs_base, dwTlsIndex), lpTlsValue);
     true
 }
 

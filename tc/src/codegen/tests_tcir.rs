@@ -456,6 +456,8 @@ typedef struct { uint32_t r[14]; double st[8]; uintptr_t top; uint16_t cc,cw; } 
 typedef uint64_t Fn(Cpu*,void*,uint32_t);
 extern Fn t_1000,t_1100,t_1200,t_1300,t_1400,t_1500,t_1600,t_1700,t_1800,t_1900,t_1a00,t_1b00,t_1c00;
 void tcir_spin(void) {}
+uint32_t tcir_safepoint_requests;
+void tcir_safepoint(void) {}
 double tcir_x87(int op,int cw,double a,double b) {
     assert(op==6);
     switch((cw>>10)&3) {case 1:return floor(a);case 2:return ceil(a);case 3:return trunc(a);default:return nearbyint(a);}

@@ -246,7 +246,9 @@ impl kernel32::State {
 // MSDN: "A pseudo handle is a special constant, currently (HANDLE)-1, that is interpreted as the current process handle."
 pub const CURRENT_PROCESS_HANDLE: HANDLE = -1i32 as u32;
 
-#[win32_derive::dllexport]
+// Wine: dlls/kernel32/process.c KERNEL32_GetCurrentProcess ((HANDLE)~0).
+// Lock-free in parallel mode (nolock, issue 2011): a constant.
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
     CURRENT_PROCESS_HANDLE
 }

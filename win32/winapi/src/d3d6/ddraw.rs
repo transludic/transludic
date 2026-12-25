@@ -46,8 +46,7 @@ fn fill_ddcaps(ctx: &mut Context, caps: u32) {
 }
 
 /// The display mode as a DDSURFACEDESC2 (or DDSURFACEDESC, by its dwSize).
-fn display_mode_desc(ctx: &mut Context, desc: u32) {
-    let (w, h, bpp) = display_mode();
+fn display_mode_desc(ctx: &mut Context, desc: u32, (w, h, bpp): (u32, u32, u32)) {
     let size = match ctx.memory.read::<u32>(desc) {
         108 => 108,
         _ => 124,
@@ -94,12 +93,9 @@ fn enum_modes(ctx: &mut Context, filter: u32, context: u32, cb: u32, size: u32) 
         (None, None, None)
     };
     let desc = heap_alloc(ctx, 124);
-    for (w, h, bpp) in listed_modes(want) {
+    for mode in listed_modes(want) {
         ctx.memory.write::<u32>(desc, size);
-        let saved = lock().mode;
-        lock().mode = Some((w, h, bpp));
-        display_mode_desc(ctx, desc);
-        lock().mode = saved;
+        display_mode_desc(ctx, desc, mode);
         if ctx.call_guest(Cont(Context::enter_func, cb), &[desc, context]) == 0 {
             break;
         }
@@ -639,11 +635,12 @@ pub mod IDirectDraw {
         DD_OK
     }
 
+    // Wine: dlls/ddraw/ddraw.c ddraw1_GetDisplayMode (current mode via ddraw7_GetDisplayMode)
     /// HRESULT (DDSURFACEDESC *surface_desc)
     #[win32_derive::dllexport]
     pub fn GetDisplayMode(ctx: &mut Context, _this: u32, surface_desc: u32) -> u32 {
         note("IDirectDraw::GetDisplayMode");
-        display_mode_desc(ctx, surface_desc);
+        display_mode_desc(ctx, surface_desc, display_mode());
         DD_OK
     }
 
@@ -942,11 +939,12 @@ pub mod IDirectDraw4 {
         DD_OK
     }
 
+    // Wine: dlls/ddraw/ddraw.c ddraw4_GetDisplayMode (current mode via ddraw7_GetDisplayMode)
     /// HRESULT (DDSURFACEDESC2 *surface_desc)
     #[win32_derive::dllexport]
     pub fn GetDisplayMode(ctx: &mut Context, _this: u32, surface_desc: u32) -> u32 {
         note("IDirectDraw4::GetDisplayMode");
-        display_mode_desc(ctx, surface_desc);
+        display_mode_desc(ctx, surface_desc, display_mode());
         DD_OK
     }
 
@@ -2292,3 +2290,7 @@ pub mod IDirectDrawGammaControl {
         DD_OK
     }
 }
+
+#[cfg(test)]
+#[path = "gil_enum_modes_tests.rs"]
+mod gil_enum_modes_tests;

@@ -134,7 +134,8 @@ pub fn FlsFree(ctx: &mut Context, dwFlsIndex: u32) -> bool {
 }
 
 // Wine: dlls/kernelbase/thread.c FlsGetValue (dlls/ntdll/thread.c RtlFlsGetValue)
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): FLS has its own Mutex.
+#[win32_derive::dllexport(nolock)]
 pub fn FlsGetValue(ctx: &mut Context, dwFlsIndex: u32) -> u32 {
     match fls(|f| f.get(ctx.thread_id, dwFlsIndex)) {
         Some(v) => {
@@ -149,7 +150,8 @@ pub fn FlsGetValue(ctx: &mut Context, dwFlsIndex: u32) -> u32 {
 }
 
 // Wine: dlls/kernelbase/thread.c FlsSetValue (dlls/ntdll/thread.c RtlFlsSetValue)
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): FLS has its own Mutex.
+#[win32_derive::dllexport(nolock)]
 pub fn FlsSetValue(ctx: &mut Context, dwFlsIndex: u32, lpFlsData: u32) -> bool {
     if fls(|f| f.set(ctx.thread_id, dwFlsIndex, lpFlsData)) {
         true

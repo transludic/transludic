@@ -882,7 +882,7 @@ pub fn glCallLists(ctx: &mut Context, n: i32, ty: u32, lists: u32) {
     }
     let m = &ctx.memory;
     let byte = |k: u32| m.read::<u8>(lists.wrapping_add(k)) as u32;
-    let ids: std::rc::Rc<[u32]> = (0..n as u32)
+    let ids: std::sync::Arc<[u32]> = (0..n as u32)
         .map(|i| {
             let at = lists.wrapping_add(i.wrapping_mul(size));
             match ty {

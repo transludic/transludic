@@ -319,9 +319,10 @@ fn instr_name(instr: &iced_x86::Instruction) -> String {
 /// as the plain instruction, which only threads that take turns can rely on. A lock-prefixed
 /// instruction is a locked one on the CPU the game was made for (Intel SDM vol. 3A 9.1.2.2).
 /// Windows modules only: DOS ones (real mode and flat) keep the plain instruction whatever the
-/// setting (CodeGen::atomics_on). The loop barriers that parallel threads also need are a
-/// separate opt-in (TC_LOOP_BARRIER=1, or an explicit TC_ATOMICS=1: func.rs loop_barriers)
-/// until a Turn-mode A/B shows what they cost; only a module with both notes atomic locks.
+/// setting (CodeGen::atomics_on). Loop barriers (func.rs loop_barriers) default to on with
+/// TC_ATOMICS for Win32 modules (now that waits.rs restricts barriers to loops not proven
+/// terminating, issue 3037), and can be overridden with TC_LOOP_BARRIER=0; only a module with
+/// both notes atomic locks.
 fn atomics() -> bool {
     #[cfg(test)]
     if let Some(on) = ATOMICS_TEST.get() {

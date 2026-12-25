@@ -20,7 +20,7 @@ use std::collections::HashMap;
 mod zs;
 
 /// A share group's textures: guest name -> GL texture and the highest mip level uploaded.
-pub type Textures = HashMap<u32, (Texture, i32)>;
+pub(super) type Textures = super::contexts::Shared<HashMap<u32, (Texture, i32)>>;
 
 /// Position (x, y, z, w), texture coordinates, color.
 pub type Vertex = [f32; 10];
@@ -341,7 +341,7 @@ impl Renderer {
                 u_alpha_ref: gl.get_uniform_location(program, "u_alpha_ref"),
                 u_fog: gl.get_uniform_location(program, "u_fog"),
                 gl,
-                textures: HashMap::new(),
+                textures: Textures::default(),
                 width,
                 height,
                 scale,
@@ -368,7 +368,9 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, d: &Draw, vertices: &[Vertex]) {
-        let tex = d.texture.and_then(|t| self.textures.get(&t)).map(|t| t.0);
+        let tex = d
+            .texture
+            .and_then(|t| self.textures.lock().get(&t).map(|t| t.0));
         self.draw_with(d, tex, vertices);
     }
 
@@ -522,7 +524,8 @@ impl Renderer {
     /// The GL texture for a guest texture name, created on first use and left bound.
     fn bind(&mut self, name: u32) -> Texture {
         let gl = &self.gl;
-        let t = self.textures.entry(name).or_insert_with(|| unsafe {
+        let mut textures = self.textures.lock();
+        let t = textures.entry(name).or_insert_with(|| unsafe {
             let t = gl.create_texture().unwrap();
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
             // GL 1.x defaults that GLES doesn't share.
@@ -566,7 +569,10 @@ impl Renderer {
                         glow::UNSIGNED_BYTE,
                         pixels,
                     );
-                    let t = self.textures.get_mut(&name).unwrap();
+                    let mut textures = self.textures.lock();
+                    let Some(t) = textures.get_mut(&name) else {
+                        return;
+                    };
                     if level > t.1 {
                         t.1 = level;
                         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, level);
@@ -600,7 +606,7 @@ impl Renderer {
 
     /// Exchange the current share group's textures with `t` (contexts.rs): what is bound and
     /// what the last draw set are forgotten, so the next draw sets them again.
-    pub fn swap_textures(&mut self, t: &mut Textures) {
+    pub(super) fn swap_textures(&mut self, t: &mut Textures) {
         std::mem::swap(&mut self.textures, t);
         self.bound = None;
         self.last = None;
@@ -608,8 +614,8 @@ impl Renderer {
     }
 
     /// Delete a share group's textures (its last context was deleted).
-    pub fn delete_textures(&mut self, t: Textures) {
-        for (tex, _) in t.into_values() {
+    pub(super) fn delete_textures(&mut self, t: Textures) {
+        for (tex, _) in std::mem::take(&mut *t.lock()).into_values() {
             unsafe { self.gl.delete_texture(tex) };
             if self.bound == Some(tex) {
                 self.bound = None;
@@ -619,7 +625,7 @@ impl Renderer {
     }
 
     pub fn delete_texture(&mut self, name: u32) {
-        if let Some((t, _)) = self.textures.remove(&name) {
+        if let Some((t, _)) = self.textures.lock().remove(&name) {
             unsafe { self.gl.delete_texture(t) };
             if self.bound == Some(t) {
                 self.bound = None;

@@ -8,7 +8,8 @@ use crate::{Ptr, kernel32};
 /// set it through set_last_error (no Context at hand), which keeps it here; the dllexport
 /// wrapper's end (ucsnap) copies it to the TEB (flush_last_error).
 // Wine: dlls/ntdll/error.c RtlGetLastWin32Error / RtlSetLastWin32Error (NtCurrentTeb()->LastErrorValue)
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): this thread's TEB and thread-locals.
+#[win32_derive::dllexport(nolock)]
 pub fn GetLastError(ctx: &mut Context) -> u32 {
     crate::last_error::read_last_error(ctx)
 }
@@ -31,7 +32,8 @@ pub fn io_error_code(err: &std::io::Error) -> u32 {
 }
 
 // Wine: dlls/ntdll/error.c RtlSetLastWin32Error
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): this thread's TEB and thread-locals.
+#[win32_derive::dllexport(nolock)]
 pub fn SetLastError(ctx: &mut Context, dwErrCode: u32) {
     set_last_error(dwErrCode);
     flush_last_error(ctx);

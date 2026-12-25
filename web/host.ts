@@ -2008,8 +2008,7 @@ const PROGRAMS = new Map<string, Program>([
     env: [
       ["THESEUS_CMDLINE", "C:\\Crysis\\Bin32\\Crysis.exe -dx9 -DEVMODE +map island"],
       ["THESEUS_CWD", "C:\\Crysis\\Bin32"],
-      // The environment of the native runs (deusex-web traces/crystc-NOTES.md, run 7 and on).
-      ["THESEUS_THREADS", "parallel"],
+      // Web builds keep turns pending validation of guest memory ordering.
       ["THESEUS_NET", "null"],
       // HLSL compiled offline (tools/shadercap): no compiler runs in the page.
       ["THESEUS_FX_STORE", "C:\\Crysis\\theseus-fx"],

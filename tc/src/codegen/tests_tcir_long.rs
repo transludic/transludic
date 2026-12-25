@@ -512,9 +512,11 @@ fn a_spin_wait_loop_gets_rust_mode_s_spin_check() {
     let spins: Vec<(u32, bool)> = long.funcs[0]
         .blocks
         .iter()
-        .filter_map(|b| match b.ops.first() {
-            Some(ir_long::Op::Spin(every)) => Some((b.label.pc, *every)),
-            _ => None,
+        .filter_map(|b| {
+            b.ops.iter().find_map(|op| match op {
+                ir_long::Op::Spin(every) => Some((b.label.pc, *every)),
+                _ => None,
+            })
         })
         .collect();
     assert_eq!(spins, [(0x1002, true)]);

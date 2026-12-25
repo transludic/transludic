@@ -155,6 +155,7 @@ fn barrier(op: &Op) -> &'static str {
         Op::Call(_) => "call",
         Op::DivError { .. } | Op::Div { .. } => "division",
         Op::Spin(_) => "loop that may wait",
+        Op::Barrier => "loop barrier",
         Op::X87(_) => "x87",
         Op::LoadState(k) | Op::StoreState(k, _) if *k <= S_FLAGS => "register read from the CPU",
         Op::LoadState(_) | Op::StoreState(..) => "x87 or vector state",
