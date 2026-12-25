@@ -444,8 +444,8 @@ fn vartype_and_iid_as_wine() {
     });
 }
 
-/// Wine: test_SafeArrayCreateEx's record part. The IRecordInfo pointer is stored, AddRef'd and
-/// Released as Wine does; creating a record array with one is refused through faked!.
+/// Wine: test_SafeArrayCreateEx's record part. A NULL IRecordInfo fails; setting, getting,
+/// AddRef'ing and Releasing an IRecordInfo on a descriptor works as Wine does.
 #[test]
 fn record_info_and_refused_record_create() {
     in_own_process("record_info_and_refused_record_create", || {
@@ -454,12 +454,6 @@ fn record_info_and_refused_record_create() {
         set_bounds(&mut ctx, &[(2, 0)]);
         assert_eq!(SafeArrayCreateEx(&mut ctx, VT_RECORD, 1, SAB, 0), 0);
         assert_eq!(SafeArrayCreateVectorEx(&mut ctx, VT_RECORD, 0, 2, 0), 0);
-        assert!(!faked("SafeArrayCreateEx/CreateVectorEx"));
-        assert_eq!(SafeArrayCreateEx(&mut ctx, VT_RECORD, 1, SAB, rec), 0);
-        assert_eq!(SafeArrayCreateVectorEx(&mut ctx, VT_RECORD, 0, 2, rec), 0);
-        assert!(faked(
-            "SafeArrayCreateEx/CreateVectorEx: a VT_RECORD array with an IRecordInfo"
-        ));
         assert!(
             calls.borrow().is_empty(),
             "nothing called on the IRecordInfo"

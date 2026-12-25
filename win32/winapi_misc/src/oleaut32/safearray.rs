@@ -12,15 +12,13 @@
 //! IRecordInfo there (FADF_RECORD) or the interface IID at psa-16 (FADF_HAVEIID). A vector's
 //! data follows its descriptor in the same block.
 //!
-//! Element types: every type Wine sizes, with BSTR, VARIANT and interface elements copied,
-//! cleared and reference-counted as Wine does (VARIANT elements through VariantCopy and
-//! VariantClear: an interface in one AddRef'd and Released, an array in one copied with
-//! SafeArrayCopy and destroyed; a record in one is refused through VariantCopy's and
-//! VariantClear's faked!). Refused through faked!: creating a VT_RECORD array with an
-//! IRecordInfo (SafeArrayCreateEx/CreateVectorEx; Wine sizes, clears and copies its records
-//! through it), copying or clearing a record array's elements, growing a vector with Redim
-//! (Wine frees its interior data pointer), and SafeArrayCopy nested past 64 arrays (Wine
-//! recurses until the stack overflows on an array that contains itself).
+//! Element types: every type Wine sizes, with BSTR, VARIANT, interface and VT_RECORD
+//! elements copied, cleared and reference-counted as Wine does (VARIANT elements through
+//! VariantCopy and VariantClear; VT_RECORD elements through IRecordInfo::GetSize, RecordClear
+//! and RecordCopy). Refused through faked!: operating on a record array whose psa-4 has no
+//! registered IRecordInfo, growing a vector with Redim (Wine frees its interior data pointer),
+//! and SafeArrayCopy nested past 64 arrays (Wine recurses until the stack overflows on an array
+//! that contains itself).
 // provenance-default: wine-informed (dlls/oleaut32/safearray.c behaviour; own structure)
 
 #![allow(non_snake_case)]
@@ -265,7 +263,19 @@ fn clear_elements(ctx: &mut Context, call: &str, psa: u32, d: Desc, start: u32) 
         return S_OK;
     }
     if d.features & FADF_RECORD != 0 && d.features & (FADF_UNKNOWN | FADF_DISPATCH) == 0 {
-        refuse_records();
+        let rec = record_info(ctx, psa);
+        if rec == 0 {
+            refuse_records();
+            return S_OK;
+        }
+        // Wine: dlls/oleaut32/safearray.c SAFEARRAY_DestroyData (SafeArrayGetRecordInfo,
+        // IRecordInfo::RecordClear per element, IRecordInfo::Release).
+        crate::ole32::guest_method(ctx, rec, 1, &[]);
+        for i in start..cells {
+            let elem = d.data.wrapping_add(i.wrapping_mul(d.cb));
+            crate::ole32::guest_method(ctx, rec, 4, &[elem]);
+        }
+        crate::ole32::guest_method(ctx, rec, 2, &[]);
         return S_OK;
     }
     for i in start..cells {
@@ -655,14 +665,14 @@ pub fn SafeArrayPutElement(ctx: &mut Context, psa: u32, rgIndices: u32, pvData: 
         None => E_INVALIDARG,
         Some(d) => match element_at(ctx, psa, d, rgIndices, false) {
             Err(hr) => hr,
-            Ok(dest) => put(ctx, d, dest, pvData),
+            Ok(dest) => put(ctx, psa, d, dest, pvData),
         },
     };
     SafeArrayUnlock(ctx, psa);
     hr
 }
 
-fn put(ctx: &mut Context, d: Desc, dest: u32, pvData: u32) -> u32 {
+fn put(ctx: &mut Context, psa: u32, d: Desc, dest: u32, pvData: u32) -> u32 {
     if d.features & FADF_VARIANT != 0 {
         super::ordinal10(ctx, dest, pvData)
     } else if d.features & FADF_BSTR != 0 {
@@ -685,7 +695,15 @@ fn put(ctx: &mut Context, d: Desc, dest: u32, pvData: u32) -> u32 {
         wr32(ctx, dest, pvData);
         S_OK
     } else if d.features & FADF_RECORD != 0 {
-        refuse_records()
+        let rec = record_info(ctx, psa);
+        if rec == 0 {
+            return refuse_records();
+        }
+        // Wine: dlls/oleaut32/safearray.c SafeArrayPutElement (IRecordInfo::RecordCopy).
+        crate::ole32::guest_method(ctx, rec, 1, &[]);
+        let hr = crate::ole32::guest_method(ctx, rec, 5, &[pvData, dest]).unwrap_or(E_INVALIDARG);
+        crate::ole32::guest_method(ctx, rec, 2, &[]);
+        hr
     } else if copy_named(ctx, "SafeArrayPutElement", dest, pvData, d.cb) {
         S_OK
     } else {
@@ -711,14 +729,14 @@ pub fn SafeArrayGetElement(ctx: &mut Context, psa: u32, rgIndices: u32, pvData: 
         None => E_INVALIDARG,
         Some(d) => match element_at(ctx, psa, d, rgIndices, false) {
             Err(hr) => hr,
-            Ok(src) => get(ctx, d, src, pvData),
+            Ok(src) => get(ctx, psa, d, src, pvData),
         },
     };
     SafeArrayUnlock(ctx, psa);
     hr
 }
 
-fn get(ctx: &mut Context, d: Desc, src: u32, pvData: u32) -> u32 {
+fn get(ctx: &mut Context, psa: u32, d: Desc, src: u32, pvData: u32) -> u32 {
     if d.features & FADF_VARIANT != 0 {
         wr16(ctx, pvData, 0);
         super::ordinal10(ctx, pvData, src)
@@ -753,7 +771,15 @@ fn get(ctx: &mut Context, d: Desc, src: u32, pvData: u32) -> u32 {
         }
         S_OK
     } else if d.features & FADF_RECORD != 0 {
-        refuse_records()
+        let rec = record_info(ctx, psa);
+        if rec == 0 {
+            return refuse_records();
+        }
+        // Wine: dlls/oleaut32/safearray.c SafeArrayGetElement (IRecordInfo::RecordCopy).
+        crate::ole32::guest_method(ctx, rec, 1, &[]);
+        let hr = crate::ole32::guest_method(ctx, rec, 5, &[src, pvData]).unwrap_or(E_INVALIDARG);
+        crate::ole32::guest_method(ctx, rec, 2, &[]);
+        hr
     } else if copy_named(ctx, "SafeArrayGetElement", pvData, src, d.cb) {
         S_OK
     } else {
@@ -1042,7 +1068,28 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
         return E_INVALIDARG;
     };
     if sd.features & FADF_RECORD != 0 && sd.features & (FADF_UNKNOWN | FADF_DISPATCH) == 0 {
-        return refuse_records();
+        let rec = record_info(ctx, src);
+        if rec == 0 {
+            return refuse_records();
+        }
+        let features = (dd.features & FADF_CREATEVECTOR) | (sd.features & !IGNORED_COPY_FEATURES);
+        wr16(ctx, dst.wrapping_add(OFF_FEATURES), features);
+        // Wine: dlls/oleaut32/safearray.c SAFEARRAY_CopyData (SafeArrayGetRecordInfo,
+        // IRecordInfo::RecordCopy per element, SafeArraySetRecordInfo, update cbElements, Release).
+        crate::ole32::guest_method(ctx, rec, 1, &[]);
+        let mut hr = S_OK;
+        for i in 0..cells {
+            let s = sd.data.wrapping_add(i.wrapping_mul(sd.cb));
+            let t = dd.data.wrapping_add(i.wrapping_mul(sd.cb));
+            hr = crate::ole32::guest_method(ctx, rec, 5, &[s, t]).unwrap_or(E_INVALIDARG);
+            if hr & 0x8000_0000 != 0 {
+                break;
+            }
+        }
+        SafeArraySetRecordInfo(ctx, dst, rec);
+        wr32(ctx, dst.wrapping_add(4), sd.cb);
+        crate::ole32::guest_method(ctx, rec, 2, &[]);
+        return hr;
     }
     let features = (dd.features & FADF_CREATEVECTOR) | (sd.features & !IGNORED_COPY_FEATURES);
     wr16(ctx, dst.wrapping_add(OFF_FEATURES), features);
@@ -1252,6 +1299,9 @@ fn copy_array(ctx: &mut Context, psa: u32, sd: Desc, ppsaOut: u32) -> u32 {
             && let Some(nd) = desc(ctx, "SafeArrayCopy", new)
         {
             clear_elements(ctx, "SafeArrayCopy", new, nd, 0);
+        }
+        if sd.features & FADF_RECORD != 0 {
+            SafeArraySetRecordInfo(ctx, new, 0);
         }
         free(ctx, data);
         return fail(ctx, hr);
@@ -1476,20 +1526,21 @@ pub fn SafeArrayGetIID(ctx: &mut Context, psa: u32, pGuid: u32) -> u32 {
     }
 }
 
-/// A VT_RECORD array with an IRecordInfo: Wine sizes its elements with IRecordInfo::GetSize
-/// and clears and copies them through it; none of that is here. Refused, NULL.
-fn refuse_record_create(call: &str) -> u32 {
-    log::warn!("{call}: a VT_RECORD array with an IRecordInfo isn't created");
-    crate::faked::faked!(
-        kind: "refused",
-        "oleaut32",
-        "SafeArrayCreateEx/CreateVectorEx: a VT_RECORD array with an IRecordInfo isn't created (no IRecordInfo::GetSize/RecordClear/RecordCopy): NULL"
-    );
-    0
+/// Calls `IRecordInfo::GetSize` (vtable slot 8) on `rec`, ignoring its HRESULT (as Windows
+/// and Wine do), and returns the written element size; None if `rec` is not a readable COM
+/// object or the scratch allocation fails.
+// Wine: dlls/oleaut32/safearray.c SafeArrayCreateEx / SafeArrayCreateVectorEx
+fn record_info_get_size(ctx: &mut Context, rec: u32) -> Option<u32> {
+    let out = alloc_zeroed(ctx, 4)?;
+    let called = crate::ole32::guest_method(ctx, rec, 8, &[out]);
+    let size = rd32(ctx, out).unwrap_or(0);
+    free(ctx, out);
+    called.map(|_| size)
 }
 
-/// SafeArrayCreateEx (ordinal 42): SafeArrayCreate, with pvExtra an interface array's IID.
-/// VT_RECORD without an IRecordInfo is NULL; with one, refused (faked!), NULL.
+/// SafeArrayCreateEx (ordinal 42): SafeArrayCreate, with pvExtra an interface array's IID or
+/// a VT_RECORD array's IRecordInfo. VT_RECORD without an IRecordInfo is NULL; with one,
+/// queries `IRecordInfo::GetSize` and attaches it via `SafeArraySetRecordInfo`.
 // Wine: dlls/oleaut32/safearray.c SafeArrayCreateEx
 #[win32_derive::dllexport]
 pub fn SafeArrayCreateEx(
@@ -1499,22 +1550,30 @@ pub fn SafeArrayCreateEx(
     rgsabound: u32,
     pvExtra: u32,
 ) -> u32 {
-    if vt == VT_RECORD {
-        return if pvExtra == 0 {
-            0
-        } else {
-            refuse_record_create("SafeArrayCreateEx")
+    let size = if vt == VT_RECORD {
+        if pvExtra == 0 {
+            return 0;
+        }
+        let Some(sz) = record_info_get_size(ctx, pvExtra) else {
+            return 0;
         };
-    }
-    let psa = create(ctx, vt, cDims, rgsabound, 0);
-    if psa != 0 && pvExtra != 0 && (vt == VT_UNKNOWN || vt == VT_DISPATCH) {
-        SafeArraySetIID(ctx, psa, pvExtra);
+        sz
+    } else {
+        0
+    };
+    let psa = create(ctx, vt, cDims, rgsabound, size);
+    if psa != 0 && pvExtra != 0 {
+        if vt == VT_RECORD {
+            SafeArraySetRecordInfo(ctx, psa, pvExtra);
+        } else if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+            SafeArraySetIID(ctx, psa, pvExtra);
+        }
     }
     psa
 }
 
 /// SafeArrayCreateVectorEx (ordinal 43): SafeArrayCreateVector, with pvExtra an interface
-/// vector's IID. VT_RECORD without an IRecordInfo is NULL; with one, refused (faked!), NULL.
+/// vector's IID or a VT_RECORD vector's IRecordInfo.
 // Wine: dlls/oleaut32/safearray.c SafeArrayCreateVectorEx
 #[win32_derive::dllexport]
 pub fn SafeArrayCreateVectorEx(
@@ -1524,16 +1583,24 @@ pub fn SafeArrayCreateVectorEx(
     cElements: u32,
     pvExtra: u32,
 ) -> u32 {
-    if vt == VT_RECORD {
-        return if pvExtra == 0 {
-            0
-        } else {
-            refuse_record_create("SafeArrayCreateVectorEx")
+    let size = if vt == VT_RECORD {
+        if pvExtra == 0 {
+            return 0;
+        }
+        let Some(sz) = record_info_get_size(ctx, pvExtra) else {
+            return 0;
         };
-    }
-    let psa = create_vector(ctx, vt, lLbound, cElements, vt_size(vt));
-    if psa != 0 && pvExtra != 0 && (vt == VT_UNKNOWN || vt == VT_DISPATCH) {
-        SafeArraySetIID(ctx, psa, pvExtra);
+        sz
+    } else {
+        vt_size(vt)
+    };
+    let psa = create_vector(ctx, vt, lLbound, cElements, size);
+    if psa != 0 && pvExtra != 0 {
+        if vt == VT_RECORD {
+            SafeArraySetRecordInfo(ctx, psa, pvExtra);
+        } else if vt == VT_UNKNOWN || vt == VT_DISPATCH {
+            SafeArraySetIID(ctx, psa, pvExtra);
+        }
     }
     psa
 }
