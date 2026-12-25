@@ -246,6 +246,40 @@ fn holding() -> bool {
     !parallel() || DEPTH.get() > 0
 }
 
+/// Whether this thread currently holds the turn (turn mode) or `WINAPI_GIL` (parallel mode).
+#[inline]
+pub(crate) fn holding_gil() -> bool {
+    holding()
+}
+
+/// Parallel `nolock` waits: if another thread suspended this thread while it was outside
+/// `WINAPI_GIL`, park on `SIGNALED` until `ResumeThread` or `TerminateThread` wakes it.
+pub(crate) fn park_if_suspended() {
+    if !crate::hooks::self_suspended() {
+        return;
+    }
+    struct SignalWaiter;
+    impl Drop for SignalWaiter {
+        fn drop(&mut self) {
+            SIGNAL_WAITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    SIGNAL_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let _guard = SignalWaiter;
+    loop {
+        let signals = SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        if !crate::hooks::self_suspended() {
+            return;
+        }
+        let seen = *signals;
+        drop(
+            SIGNALED
+                .wait_while(signals, |s| *s == seen)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+}
+
 /// Debug/test per-thread lock-rank DAG checker (THREADING-PLAN.md §2.2 & §2.4).
 ///
 /// Enforces a strict acyclic lock hierarchy in debug and test builds, panicking immediately on
@@ -1871,6 +1905,14 @@ pub fn progress() {
 /// thread ended. Waiters sleep until it moves.
 static SIGNALS: Mutex<u64> = Mutex::new(0);
 static SIGNALED: Condvar = Condvar::new();
+/// Threads currently inside `wait_until` (listening on global `SIGNALS`/`SIGNALED`). When 0 in
+/// parallel mode, per-object waitable sync notifications skip global `SIGNALS` broadcasts.
+static SIGNAL_WAITERS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub(crate) fn has_signal_waiters() -> bool {
+    SIGNAL_WAITERS.load(Ordering::SeqCst) != 0
+}
 
 /// Something a waiter may be waiting for changed: wake them all to look again (under their turn).
 ///
@@ -1930,6 +1972,14 @@ pub fn wait_until<T>(
         }
     }
     let mut waiting = Waiting(false);
+    struct SignalWaiter;
+    impl Drop for SignalWaiter {
+        fn drop(&mut self) {
+            SIGNAL_WAITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    SIGNAL_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let _signal_waiter = SignalWaiter;
     // The one-thread wait forever has said so (once a wait: each host signal looks again).
     let mut warned = false;
     loop {

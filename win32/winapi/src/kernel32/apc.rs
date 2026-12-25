@@ -29,8 +29,9 @@ pub(crate) fn queue(thread_id: u32, func: u32, args: Vec<u32>) {
         func,
         args,
     });
-    // The thread may be in an alertable wait already (queued from another thread): it looks
-    // again (wait_handles_ex).
+    // The thread may be in an alertable wait already (queued from another thread): wake both
+    // any parallel per-object waiter and legacy global waiters (wait_handles_ex).
+    super::event::wake_thread(thread_id);
     crate::gil::signal();
 }
 
@@ -178,7 +179,7 @@ pub(crate) fn thread_has_ended(ctx: &Context, h: HANDLE) -> bool {
 }
 
 // Wine: dlls/kernelbase/thread.c QueueUserAPC (NtQueueApcThread with the function as argument)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32) -> u32 {
     let Some(tid) = thread_of(ctx, hThread) else {
         log::warn!("QueueUserAPC({hThread:?}): not a thread");

@@ -105,6 +105,9 @@ pub struct State {
     pub start_ns: u64,
     /// PEB->LdrData (ldr.rs), 0 before init_process.
     pub ldr_data: u32,
+    /// Threads currently parked in parallel per-object/WFMO waits (for `QueueUserAPC`,
+    /// `TerminateThread`, and `ResumeThread` targeted wakeups without global `SIGNALS`).
+    pub parked_waiters: Vec<(u32, std::sync::Arc<kernel32::event::WaitNotify>)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -168,6 +171,7 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         objects: Handles::new(0x1000),
         start_ns: host::host().time_ns(),
         ldr_data: 0,
+        parked_waiters: Vec::new(),
     });
 }
 

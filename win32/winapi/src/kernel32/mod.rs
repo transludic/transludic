@@ -163,6 +163,8 @@ mod nolock_cs_tests;
 #[cfg(test)]
 mod nolock_heap_vm_tests;
 #[cfg(test)]
+mod nolock_sync_tests;
+#[cfg(test)]
 mod nolock_tests;
 mod ntquery_file;
 pub(crate) use ntquery_file::nt_query_information_file;
