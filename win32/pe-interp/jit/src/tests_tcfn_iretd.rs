@@ -128,6 +128,7 @@ fn tc_iretd_returns() {
     type Pre = (u32, u32, u32, [u16; 6]);
     let pre: RefCell<HashMap<usize, Pre>> = RefCell::new(HashMap::new());
     let prep = |k: usize, ctx: &mut runtime::Context| {
+        ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
         let g = &mut ctx.cpu.regs;
         g.ecx = (k as u32).wrapping_mul(0x9e37_79b9) >> 28;
         g.edx = 7;

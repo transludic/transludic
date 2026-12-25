@@ -828,7 +828,9 @@ fn tc_dos_interrupt_flag() {
             a.pop(ebx)?;
             a.ret()
         })),
-        none,
+        |_, ctx| {
+            ctx.cpu.flags = Flags::from_bits_retain(Flags::FIXED_1);
+        },
         &|_, _, _, e| {
             let mut bad = Vec::new();
             let on: Vec<bool> = e.calls.iter().map(|c| c.enabled).collect();

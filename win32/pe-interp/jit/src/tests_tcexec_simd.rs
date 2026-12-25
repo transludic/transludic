@@ -10,7 +10,7 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 
 use crate::tests_exec::{Asm, case};
-use crate::tests_tcexec_fns::{CODE, Fun, Hooks, SPAN, check, check_target, fun};
+use crate::tests_tcexec_fns::{CODE, Fun, Hooks, SPAN, check, check_hooked, check_target, fun};
 
 /// Singles the harness's data lacks: SNaNs (positive, negative), a negative QNaN, -1, -0, the
 /// smallest denormal, +inf, -inf.
@@ -506,7 +506,21 @@ fn comi_cases() -> Vec<(String, Asm)> {
 
 #[test]
 fn tc_simd_fcomi() {
-    run("tc_simd_fcomi", comi_cases(), 16);
+    let v = comi_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check_hooked(
+        "tc_simd_fcomi",
+        v,
+        16,
+        &Hooks {
+            prep: &|_, ctx| {
+                ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
+            },
+            ..Hooks::none()
+        },
+    );
 }
 
 /// Every fcmovcc under flags from sahf (the data's bytes: CF, PF, ZF, SF in combination) and

@@ -21,9 +21,8 @@ fn the_direction_flag_is_cleared_only_at_a_functions_own_entry() {
     let given = Flags::DF | Flags::CF | Flags::ZF;
     let arith = Flags::CF | Flags::ZF;
     type Enter = fn(&mut Context, u32, u32, TFn) -> u32;
-    let cleared = Flags::from_bits_retain(Flags::FIXED_1);
     let cases: [(&str, Enter, u32, Flags); 4] = [
-        ("enter, own entry", enter, FUNC, cleared),
+        ("enter, own entry", enter, FUNC, Flags::empty()),
         ("enter, middle", enter, MIDDLE, given),
         ("with flags, own entry", enter_with_flags, FUNC, arith),
         ("with flags, middle", enter_with_flags, MIDDLE, given),

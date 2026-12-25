@@ -132,6 +132,7 @@ fn flags_across_a_divide() {
                         let r = &mut ctx.cpu.regs;
                         (r.eax, r.ebx) = (MINUEND[k / 4] as u32, SUBTRAHEND[k / 4] as u32);
                         r.ecx = DIVISOR[k % 4] as u32;
+                        ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
                         if df(k) {
                             ctx.cpu.flags |= runtime::Flags::DF;
                         }

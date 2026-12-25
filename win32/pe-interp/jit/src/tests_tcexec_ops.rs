@@ -11,7 +11,7 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 
 use crate::tests_exec::{Asm, case};
-use crate::tests_tcexec_fns::{CODE, Fun, SPAN, check, fun};
+use crate::tests_tcexec_fns::{CODE, Fun, Hooks, SPAN, check, check_hooked, fun};
 
 fn b(f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static) -> Asm {
     Box::new(f)
@@ -52,62 +52,72 @@ fn tc_rdtsc() {
 /// cpuid probe's toggle of ID.
 #[test]
 fn tc_pushfd_popfd() {
-    run(
+    let cases = vec![
+        case("pushfd after add, std, cmp", |a| {
+            a.add(eax, edx)?;
+            a.pushfd()?;
+            a.std()?;
+            a.cmp(ecx, ebx)?;
+            a.pushfd()?;
+            a.cld()?;
+            a.pop(dword_ptr(edi))?;
+            a.pop(dword_ptr(edi + 4))?;
+            a.ret()
+        }),
+        case("popfd from data, conditions, pushfd", |a| {
+            for k in 0..4u32 {
+                a.mov(ebx, dword_ptr(esi + 4 * k))?;
+                a.and(ebx, 0x0020_0cd5)?;
+                a.or(ebx, 2)?;
+                a.push(ebx)?;
+                a.popfd()?;
+                a.setb(byte_ptr(edi + 8 * k))?;
+                a.sete(byte_ptr(edi + 8 * k + 1))?;
+                a.sets(byte_ptr(edi + 8 * k + 2))?;
+                a.seto(byte_ptr(edi + 8 * k + 3))?;
+                a.setp(byte_ptr(edi + 8 * k + 4))?;
+                a.pushfd()?;
+                a.pop(dword_ptr(edi + 0x40 + 4 * k))?;
+            }
+            a.mov(dword_ptr(edi + 0x60), 0x0020_0cd7)?;
+            a.push(dword_ptr(edi + 0x60))?;
+            a.popfd()?;
+            a.adc(eax, ecx)?;
+            a.mov(dword_ptr(edi + 0x64), eax)?;
+            a.pushfd()?;
+            a.pop(dword_ptr(edi + 0x68))?;
+            a.cld()?;
+            a.ret()
+        }),
+        case("cpuid probe: toggle ID", |a| {
+            a.pushfd()?;
+            a.pop(eax)?;
+            a.mov(ecx, eax)?;
+            a.xor(eax, 0x20_0000)?;
+            a.push(eax)?;
+            a.popfd()?;
+            a.pushfd()?;
+            a.pop(eax)?;
+            a.xor(eax, ecx)?;
+            a.mov(dword_ptr(edi), eax)?;
+            a.push(ecx)?;
+            a.popfd()?;
+            a.ret()
+        }),
+    ]
+    .into_iter()
+    .map(|(n, body)| fun(&n, body, Vec::new()))
+    .collect();
+    check_hooked(
         "tc_pushfd_popfd",
-        vec![
-            case("pushfd after add, std, cmp", |a| {
-                a.add(eax, edx)?;
-                a.pushfd()?;
-                a.std()?;
-                a.cmp(ecx, ebx)?;
-                a.pushfd()?;
-                a.cld()?;
-                a.pop(dword_ptr(edi))?;
-                a.pop(dword_ptr(edi + 4))?;
-                a.ret()
-            }),
-            case("popfd from data, conditions, pushfd", |a| {
-                for k in 0..4u32 {
-                    a.mov(ebx, dword_ptr(esi + 4 * k))?;
-                    a.and(ebx, 0x0020_0cd5)?;
-                    a.or(ebx, 2)?;
-                    a.push(ebx)?;
-                    a.popfd()?;
-                    a.setb(byte_ptr(edi + 8 * k))?;
-                    a.sete(byte_ptr(edi + 8 * k + 1))?;
-                    a.sets(byte_ptr(edi + 8 * k + 2))?;
-                    a.seto(byte_ptr(edi + 8 * k + 3))?;
-                    a.setp(byte_ptr(edi + 8 * k + 4))?;
-                    a.pushfd()?;
-                    a.pop(dword_ptr(edi + 0x40 + 4 * k))?;
-                }
-                a.mov(dword_ptr(edi + 0x60), 0x0020_0cd7)?;
-                a.push(dword_ptr(edi + 0x60))?;
-                a.popfd()?;
-                a.adc(eax, ecx)?;
-                a.mov(dword_ptr(edi + 0x64), eax)?;
-                a.pushfd()?;
-                a.pop(dword_ptr(edi + 0x68))?;
-                a.cld()?;
-                a.ret()
-            }),
-            case("cpuid probe: toggle ID", |a| {
-                a.pushfd()?;
-                a.pop(eax)?;
-                a.mov(ecx, eax)?;
-                a.xor(eax, 0x20_0000)?;
-                a.push(eax)?;
-                a.popfd()?;
-                a.pushfd()?;
-                a.pop(eax)?;
-                a.xor(eax, ecx)?;
-                a.mov(dword_ptr(edi), eax)?;
-                a.push(ecx)?;
-                a.popfd()?;
-                a.ret()
-            }),
-        ],
+        cases,
         16,
+        &Hooks {
+            prep: &|_, ctx| {
+                ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
+            },
+            ..Hooks::none()
+        },
     );
 }
 

@@ -1143,9 +1143,7 @@ pub(crate) fn init(ctx: &mut Context, k: usize) {
         0x2b + k as u16,
         0x23,
     );
-    // Architectural bit 1 starts set so compiled unmasked `pushf`/`pushfd` (G13) agrees with
-    // the interpreter's `Flags::pushed_image` (F25) in differential tests.
-    ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
+    // The flags (none, by default) as at a tc function's own entry (runtime tcir::enter).
     // rdtsc's state, the same for both runs: no clock read for 31 calls (runtime::rdtsc), the
     // low half 2 short of wrapping.
     runtime::set_tsc_state((1, 0x12_ffff_fffe + k as u64));
@@ -3359,6 +3357,7 @@ fn tc_divide_packed_flags() {
                         ctx.cpu.regs.eax = [0, 1, i32::MAX, -12, 14, i32::MIN][k / 4] as u32;
                         ctx.cpu.regs.ebx = [1, 1, -1, 4, 33, 0][k / 4] as u32;
                         ctx.cpu.regs.ecx = [0, -1, 1, 7][k % 4] as u32;
+                        ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
                         if k & 2 == 0 {
                             ctx.cpu.flags |= runtime::Flags::DF;
                         }
@@ -15634,6 +15633,8 @@ fn tc_call_fallthrough_flags() {
             CODE,
             b(move |a| {
                 let mut other = a.create_label();
+                a.push(2)?;
+                a.popfd()?;
                 a.std()?;
                 a.stc()?;
                 match case {

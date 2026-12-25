@@ -136,6 +136,7 @@ fn reachable_af_readers_get_architectural_af() {
                 let (x, y) = pairs[k];
                 ctx.cpu.regs.eax = x as u32;
                 ctx.cpu.regs.ecx = y as u32;
+                ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
             },
             oracle: &|name, k, c: &Out, _| {
                 let (x, y) = pairs[k];
