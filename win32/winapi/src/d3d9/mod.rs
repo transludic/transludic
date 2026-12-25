@@ -10833,6 +10833,8 @@ mod tests_d3d9_cs;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_d3d9_replica;
 #[cfg(test)]
+mod tests_depth_bias;
+#[cfg(test)]
 mod tests_dirty_lod_stretch;
 #[cfg(test)]
 mod tests_dx_review;

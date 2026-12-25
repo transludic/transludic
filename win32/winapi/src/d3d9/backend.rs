@@ -264,6 +264,8 @@ struct GlState {
     /// Per attribute location of the VAO: the buffer and the vertexAttribPointer arguments
     /// (size, type, normalized, stride, offset) it was given, if known.
     attribs: [Option<(Buffer, i32, u32, bool, i32, i32)>; 16],
+    /// Last depth-bias scale factor (float bits) applied to `gl.polygon_offset`.
+    depth_bias_scale: u32,
 }
 
 /// One vertex or pixel half of a program.
@@ -294,6 +296,10 @@ struct Prog {
 }
 
 pub struct Backend {
+    /// Cached `glPolygonOffset` constant-bias scale factor per GL depth internal format
+    /// (Wine: dlls/wined3d/utils.c detect_depth_bias_scale).
+    depth_bias_scales: HashMap<u32, f32>,
+    /// The renderer (holds the GL context).
     r: Renderer,
     /// The thread the context is current on (native).
     thread: u32,
@@ -573,6 +579,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             s3tc,
             dxt_decode,
             tex_live: (0, 0, 0),
+            depth_bias_scales: HashMap::default(),
             r,
         })
     }
@@ -1683,7 +1690,159 @@ impl Backend {
 
     /// The pipeline state of `k`, where it differs from what GL has (all of it after the cache
     /// was forgotten).
-    fn apply_pipeline(&mut self, k: PipelineKey) {
+    /// Fallback `glPolygonOffset` constant-bias scale factor for a GL depth internal format.
+    pub(super) fn depth_bias_scale_fallback(internal: u32) -> f32 {
+        match internal {
+            format::GL_DEPTH_COMPONENT16 => 65_535.0,
+            format::GL_DEPTH24_STENCIL8 => 8_388_608.0,
+            _ => 16_777_215.0,
+        }
+    }
+
+    /// Measure (and cache) the driver's `glPolygonOffset` constant-bias scale factor for `internal`
+    /// (`GL_DEPTH_COMPONENT16`, `GL_DEPTH24_STENCIL8`, or `GL_DEPTH_COMPONENT32F`), matching
+    /// Wine's `wined3d/utils.c` `detect_depth_bias_scale`.
+    // Wine: dlls/wined3d/utils.c detect_depth_bias_scale
+    fn depth_bias_scale(&mut self, internal: u32) -> f32 {
+        if let Some(&s) = self.depth_bias_scales.get(&internal) {
+            return s;
+        }
+        let scale = self.probe_depth_bias_scale(internal);
+        self.depth_bias_scales.insert(internal, scale);
+        scale
+    }
+
+    fn probe_depth_bias_scale(&mut self, internal: u32) -> f32 {
+        let fallback = Self::depth_bias_scale_fallback(internal);
+        let vs = "#version 300 es
+void main() {
+    float x = (gl_VertexID & 1) != 0 ? 1.0 : -1.0;
+    float y = (gl_VertexID & 2) != 0 ? 1.0 : -1.0;
+    float z = (gl_VertexID & 1) != 0 ? 0.0 : -1.0;
+    gl_Position = vec4(x, y, z, 1.0);
+}
+";
+        let fs = "#version 300 es
+precision highp float;
+out vec4 c;
+void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
+";
+        let Some(prog) = self.compile(vs, fs, &[]) else {
+            return fallback;
+        };
+        let main_vao = self.vao;
+        let gl = &self.r.gl;
+        let mut scale = fallback;
+        unsafe {
+            let made = (
+                gl.create_texture().ok(),
+                gl.create_texture().ok(),
+                gl.create_framebuffer().ok(),
+                gl.create_vertex_array().ok(),
+            );
+            if let (Some(color), Some(depth), Some(fb), Some(vao)) = made {
+                gl.bind_texture(TEXTURE_2D, Some(color));
+                gl.tex_storage_2d(TEXTURE_2D, 1, format::GL_RGBA8, 256, 1);
+                gl.bind_texture(TEXTURE_2D, Some(depth));
+                gl.tex_storage_2d(TEXTURE_2D, 1, internal, 256, 1);
+                gl.bind_texture(TEXTURE_2D, None);
+
+                gl.bind_framebuffer(FRAMEBUFFER, Some(fb));
+                gl.framebuffer_texture_2d(
+                    FRAMEBUFFER,
+                    COLOR_ATTACHMENT0,
+                    TEXTURE_2D,
+                    Some(color),
+                    0,
+                );
+                let att = if internal == format::GL_DEPTH24_STENCIL8 {
+                    DEPTH_STENCIL_ATTACHMENT
+                } else {
+                    DEPTH_ATTACHMENT
+                };
+                gl.framebuffer_texture_2d(FRAMEBUFFER, att, TEXTURE_2D, Some(depth), 0);
+
+                #[cfg(not(target_family = "wasm"))]
+                let complete = gl.check_framebuffer_status(FRAMEBUFFER) == 0x8cd5;
+                #[cfg(target_family = "wasm")]
+                let complete = true;
+
+                if complete {
+                    gl.bind_vertex_array(Some(vao));
+                    for cap in [STENCIL_TEST, BLEND, CULL_FACE, SCISSOR_TEST] {
+                        gl.disable(cap);
+                    }
+                    gl.enable(DEPTH_TEST);
+                    gl.depth_func(glow::LEQUAL);
+                    gl.depth_mask(true);
+                    gl.color_mask(true, true, true, true);
+                    gl.enable(POLYGON_OFFSET_FILL);
+                    gl.viewport(0, 0, 256, 1);
+                    gl.depth_range_f32(0.0, 1.0);
+                    gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                    gl.clear_depth_f32(0.5);
+                    gl.use_program(Some(prog));
+                    gl.pixel_store_i32(PACK_ALIGNMENT, 1);
+
+                    let mut px = vec![0u8; 256 * 4];
+                    let (mut low, mut high) = (0u32, 32u32);
+                    loop {
+                        if high.saturating_sub(low) <= 1 {
+                            break;
+                        }
+                        let cur = low.wrapping_add(high) >> 1;
+                        gl.clear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
+                        gl.polygon_offset(0.0, ((1u64 << cur) as f32) * 0.25);
+                        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                        gl.read_pixels(
+                            0,
+                            0,
+                            256,
+                            1,
+                            RGBA,
+                            UNSIGNED_BYTE,
+                            glow::PixelPackData::Slice(Some(&mut px)),
+                        );
+                        let b125 = px.get(125 * 4 + 2).copied().unwrap_or(0);
+                        let b131 = px.get(131 * 4 + 2).copied().unwrap_or(0);
+                        if b125 < 0xa0 {
+                            high = cur;
+                        } else if b131 > 0xa0 {
+                            low = cur;
+                        } else {
+                            scale = (1u64 << cur) as f32;
+                            break;
+                        }
+                    }
+                    gl.disable(POLYGON_OFFSET_FILL);
+                    gl.bind_vertex_array(Some(main_vao));
+                }
+                gl.bind_framebuffer(FRAMEBUFFER, None);
+                gl.delete_vertex_array(vao);
+                gl.delete_framebuffer(fb);
+                gl.delete_texture(depth);
+                gl.delete_texture(color);
+            } else {
+                if let Some(t) = made.0 {
+                    gl.delete_texture(t);
+                }
+                if let Some(t) = made.1 {
+                    gl.delete_texture(t);
+                }
+                if let Some(f) = made.2 {
+                    gl.delete_framebuffer(f);
+                }
+                if let Some(v) = made.3 {
+                    gl.delete_vertex_array(v);
+                }
+            }
+            gl.delete_program(prog);
+        }
+        self.cache = GlState::default();
+        scale
+    }
+
+    fn apply_pipeline(&mut self, k: PipelineKey, depth_scale: f32) {
         let old = self.cache.pipeline;
         if old == Some(k) {
             return;
@@ -1774,16 +1933,20 @@ impl Backend {
                     None => gl.disable(STENCIL_TEST),
                 }
             }
-            if old.is_none_or(|o| o.bias != k.bias) {
+            if old.is_none_or(|o| o.bias != k.bias)
+                || self.cache.depth_bias_scale != depth_scale.to_bits()
+            {
                 match k.bias {
                     Some(b) => {
                         gl.enable(POLYGON_OFFSET_FILL);
-                        // Direct3D's bias is in depth units of [0, 1]; for 24-bit depth one
-                        // unit is 2^-24. A d3d8 ZBIAS is already in GL's units.
-                        gl.polygon_offset(f32::from_bits(b.slope), b.steps_of(16_777_215.0));
+                        // Direct3D's bias is in depth units of [0, 1], scaled by the active
+                        // depth format's detected glPolygonOffset factor (a d3d8 ZBIAS is
+                        // already in GL's steps).
+                        gl.polygon_offset(f32::from_bits(b.slope), b.steps_of(depth_scale));
                     }
                     None => gl.disable(POLYGON_OFFSET_FILL),
                 }
+                self.cache.depth_bias_scale = depth_scale.to_bits();
             }
         }
         self.cache.pipeline = Some(k);
@@ -2701,6 +2864,17 @@ impl Backend {
 
     fn draw(&mut self, gx: &Gx<'_>, st: &mut State, d: &Draw) {
         use super::timing::{Phase, span};
+        let pkey = pipeline::pipeline_key(st);
+        let depth_scale = if pkey.bias.is_some_and(|b| !b.steps) && st.depth_stencil != 0 {
+            let internal = st
+                .objects
+                .get(&st.depth_stencil)
+                .and_then(|o| format::gl_format(o.format))
+                .map_or(format::GL_DEPTH24_STENCIL8, |f| f.internal);
+            self.depth_bias_scale(internal)
+        } else {
+            16_777_215.0
+        };
         let targets = span(Phase::DrawTargets);
         let Some(size) = self.bind_targets(gx, st) else {
             return;
@@ -2709,7 +2883,7 @@ impl Backend {
         self.count_draw();
         let state = span(Phase::DrawState);
         self.apply_view(pipeline::view_key(st));
-        self.apply_pipeline(pipeline::pipeline_key(st));
+        self.apply_pipeline(pkey, depth_scale);
         drop(state);
         // Vertex layout.
         let decl_obj = st.vertex_declaration;
