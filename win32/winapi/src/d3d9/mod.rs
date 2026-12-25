@@ -1866,7 +1866,6 @@ pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, [u8; 16])> {
         }
         _ => {}
     }
-    let mut out = [0u8; 16];
     // (bytes, [(offset, bits) of red, green, blue, alpha]); bits 0: no such channel.
     let (bytes, ch): (u32, [(u32, u32); 4]) = match format {
         fmt::R8G8B8 => (3, [(16, 8), (8, 8), (0, 8), (0, 0)]),
@@ -1901,8 +1900,11 @@ pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, [u8; 16])> {
             v |= q.checked_shl(offset).unwrap_or(0);
         }
     }
-    out[0..8].copy_from_slice(&v.to_le_bytes());
-    Some((bytes, out))
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+    Some((
+        bytes,
+        [b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0],
+    ))
 }
 
 /// The number of levels of a full mip chain down to 1x1.
@@ -2712,10 +2714,11 @@ fn read_back_depth_surface(ctx: &mut Context, st: &mut State, surface: u32) {
             };
             match o.format {
                 format::fmt::D16_LOCKABLE => {
-                    let v = (u64::from(z24)
+                    let v = u64::from(z24)
                         .saturating_mul(65_535)
                         .saturating_add(0x7f_ffff)
-                        / 0xff_ffff) as u16;
+                        .checked_div(0xff_ffff)
+                        .unwrap_or(0) as u16;
                     let at = row_at.wrapping_add((x as u32).wrapping_mul(2));
                     let _ = crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
                 }
