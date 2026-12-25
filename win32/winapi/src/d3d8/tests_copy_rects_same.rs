@@ -1,5 +1,5 @@
 //! C27: IDirect3DDevice8::CopyRects must succeed when src == dst (including overlapping scrolls)
-//! and when either surface is already locked by the caller, without disturbing lock counts.
+//! while still rejecting an already-locked surface as Windows requires (Wine: d3d8/tests/device.c:8433).
 // Wine: dlls/d3d8/device.c d3d8_device_CopyRects
 
 use super::edge_tests::{device, setup};
@@ -92,7 +92,9 @@ fn d3d8_copy_rects_same_surface_and_already_locked() {
             assert_eq!(ctx.memory.read::<u32>(bits + 8), px_val(1, 7));
             assert_eq!(ctx.memory.read::<u32>(bits + 12), px_val(2, 7));
 
-            // 4. CopyRects while another surface is already locked preserves its lock count.
+            // 4. CopyRects while a surface is already locked by the caller returns
+            // D3DERR_INVALIDCALL on Windows (Wine: dlls/d3d8/tests/device.c:8433) and leaves the
+            // lock count intact.
             assert_eq!(
                 IDirect3DDevice8::CreateImageSurface(ctx, dev, 8, 8, D3DFMT_A8R8G8B8, OUT),
                 S_OK
@@ -102,7 +104,7 @@ fn d3d8_copy_rects_same_surface_and_already_locked() {
             assert_eq!(d3d9::lock().objects.get(&surf).unwrap().locks, 1);
             assert_eq!(
                 IDirect3DDevice8::CopyRects(ctx, dev, surf, 0, 0, dst, 0),
-                S_OK
+                D3DERR_INVALIDCALL
             );
             assert_eq!(d3d9::lock().objects.get(&surf).unwrap().locks, 1);
             assert_eq!(IDirect3DSurface8::UnlockRect(ctx, surf), S_OK);
