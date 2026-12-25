@@ -109,15 +109,23 @@ pub mod FileStream {
         if ppv == 0 {
             return E_POINTER;
         }
-        let _ = crate::guest::write_user(&mut ctx.memory, ppv, &0u32.to_le_bytes());
-        let Some(iid) =
-            crate::guest::bytes(&ctx.memory, riid, 16).and_then(|b| <[u8; 16]>::try_from(b).ok())
+        if !crate::guest::write_user(&mut ctx.memory, ppv, &0u32.to_le_bytes()) {
+            crate::guest::bad_pointer("FileStream::QueryInterface", ppv);
+            return E_POINTER;
+        }
+        let Some(iid) = crate::guest::user_bytes(&ctx.memory, riid, 16)
+            .and_then(|b| <[u8; 16]>::try_from(b).ok())
         else {
+            crate::guest::bad_pointer("FileStream::QueryInterface", riid);
             return E_NOINTERFACE;
         };
         if iid == IID_IUNKNOWN || iid == IID_ISTREAM || iid == IID_ISEQUENTIALSTREAM {
             AddRef(ctx, this);
-            let _ = crate::guest::write_user(&mut ctx.memory, ppv, &this.to_le_bytes());
+            if !crate::guest::write_user(&mut ctx.memory, ppv, &this.to_le_bytes()) {
+                Release(ctx, this);
+                crate::guest::bad_pointer("FileStream::QueryInterface", ppv);
+                return E_POINTER;
+            }
             S_OK
         } else {
             E_NOINTERFACE
@@ -157,17 +165,25 @@ pub mod FileStream {
     // Wine: dlls/shcore/main.c filestream_Read
     #[win32_derive::dllexport]
     pub fn Read(ctx: &mut Context, this: u32, pv: u32, cb: u32, pcbRead: u32) -> u32 {
-        if pv == 0 && cb != 0 {
-            return STG_E_INVALIDPOINTER;
-        }
         let Some(handle) = with_streams(|m| m.get(&this).map(|s| s.handle)) else {
             return E_INVALIDARG;
         };
         if cb == 0 {
-            if pcbRead != 0 {
-                let _ = crate::guest::write_user(&mut ctx.memory, pcbRead, &0u32.to_le_bytes());
+            if pcbRead != 0
+                && !crate::guest::write_user(&mut ctx.memory, pcbRead, &0u32.to_le_bytes())
+            {
+                crate::guest::bad_pointer("FileStream::Read", pcbRead);
+                return STG_E_INVALIDPOINTER;
             }
             return S_OK;
+        }
+        // Wine calls ReadFile directly; a NULL or unreadable user buffer fails ReadFile and
+        // filestream_Read returns S_FALSE without touching *pcbRead.
+        if crate::guest::user_bytes(&ctx.memory, pv, cb as usize).is_none() {
+            if pv != 0 {
+                crate::guest::bad_pointer("FileStream::Read", pv);
+            }
+            return S_FALSE;
         }
         let tmp = kernel32::lock()
             .process_heap
@@ -191,8 +207,10 @@ pub mod FileStream {
             // without writing *pcbRead.
             return S_FALSE;
         }
-        if pcbRead != 0 {
-            let _ = crate::guest::write_user(&mut ctx.memory, pcbRead, &read.to_le_bytes());
+        if pcbRead != 0 && !crate::guest::write_user(&mut ctx.memory, pcbRead, &read.to_le_bytes())
+        {
+            crate::guest::bad_pointer("FileStream::Read", pcbRead);
+            return STG_E_INVALIDPOINTER;
         }
         if read < cb { S_FALSE } else { S_OK }
     }
@@ -200,9 +218,6 @@ pub mod FileStream {
     // Wine: dlls/shcore/main.c filestream_Write
     #[win32_derive::dllexport]
     pub fn Write(ctx: &mut Context, this: u32, pv: u32, cb: u32, pcbWritten: u32) -> u32 {
-        if pv == 0 && cb != 0 {
-            return STG_E_INVALIDPOINTER;
-        }
         let Some((handle, mode)) = with_streams(|m| m.get(&this).map(|s| (s.handle, s.mode)))
         else {
             return E_INVALIDARG;
@@ -211,10 +226,21 @@ pub mod FileStream {
             return STG_E_ACCESSDENIED;
         }
         if cb == 0 {
-            if pcbWritten != 0 {
-                let _ = crate::guest::write_user(&mut ctx.memory, pcbWritten, &0u32.to_le_bytes());
+            if pcbWritten != 0
+                && !crate::guest::write_user(&mut ctx.memory, pcbWritten, &0u32.to_le_bytes())
+            {
+                crate::guest::bad_pointer("FileStream::Write", pcbWritten);
+                return STG_E_INVALIDPOINTER;
             }
             return S_OK;
+        }
+        // Wine calls WriteFile directly; a NULL or unreadable user buffer fails WriteFile with
+        // ERROR_NOACCESS and returns HRESULT_FROM_WIN32 without touching *pcbWritten.
+        if crate::guest::user_bytes(&ctx.memory, pv, cb as usize).is_none() {
+            if pv != 0 {
+                crate::guest::bad_pointer("FileStream::Write", pv);
+            }
+            return hresult_from_win32(crate::guest::ERROR_NOACCESS);
         }
         let tmp = kernel32::lock()
             .process_heap
@@ -233,14 +259,16 @@ pub mod FileStream {
         ) != 0;
         let written = read_u32(&ctx.memory, tmp).unwrap_or(0);
         kernel32::lock().process_heap.free(&mut ctx.memory, tmp);
-        if pcbWritten != 0 {
-            let _ = crate::guest::write_user(&mut ctx.memory, pcbWritten, &written.to_le_bytes());
-        }
         if !ok {
-            hresult_from_win32(kernel32::last_error())
-        } else {
-            S_OK
+            return hresult_from_win32(kernel32::last_error());
         }
+        if pcbWritten != 0
+            && !crate::guest::write_user(&mut ctx.memory, pcbWritten, &written.to_le_bytes())
+        {
+            crate::guest::bad_pointer("FileStream::Write", pcbWritten);
+            return STG_E_INVALIDPOINTER;
+        }
+        S_OK
     }
 
     // Wine: dlls/shcore/main.c filestream_Seek
@@ -285,7 +313,10 @@ pub mod FileStream {
         }
         if plibNewPosition != 0 {
             let pos = (u64::from(new_high) << 32) | u64::from(new_low);
-            let _ = crate::guest::write_user(&mut ctx.memory, plibNewPosition, &pos.to_le_bytes());
+            if !crate::guest::write_user(&mut ctx.memory, plibNewPosition, &pos.to_le_bytes()) {
+                crate::guest::bad_pointer("FileStream::Seek", plibNewPosition);
+                return STG_E_INVALIDPOINTER;
+            }
         }
         S_OK
     }
@@ -381,11 +412,16 @@ pub mod FileStream {
         if !with_streams(|m| m.contains_key(&this)) {
             return E_INVALIDARG;
         }
-        if pcbRead != 0 {
-            let _ = crate::guest::write_user(&mut ctx.memory, pcbRead, &0u64.to_le_bytes());
+        if pcbRead != 0 && !crate::guest::write_user(&mut ctx.memory, pcbRead, &0u64.to_le_bytes())
+        {
+            crate::guest::bad_pointer("FileStream::CopyTo", pcbRead);
+            return STG_E_INVALIDPOINTER;
         }
-        if pcbWritten != 0 {
-            let _ = crate::guest::write_user(&mut ctx.memory, pcbWritten, &0u64.to_le_bytes());
+        if pcbWritten != 0
+            && !crate::guest::write_user(&mut ctx.memory, pcbWritten, &0u64.to_le_bytes())
+        {
+            crate::guest::bad_pointer("FileStream::CopyTo", pcbWritten);
+            return STG_E_INVALIDPOINTER;
         }
         // Wine: dlls/shcore/main.c filestream_CopyTo zeroes counts and returns S_OK for NULL dest.
         if pstm == 0 || cb == 0 {
@@ -431,12 +467,17 @@ pub mod FileStream {
             remaining = remaining.saturating_sub(u64::from(want));
         }
         kernel32::lock().process_heap.free(&mut ctx.memory, scratch);
-        if pcbRead != 0 {
-            let _ = crate::guest::write_user(&mut ctx.memory, pcbRead, &total_read.to_le_bytes());
+        if pcbRead != 0
+            && !crate::guest::write_user(&mut ctx.memory, pcbRead, &total_read.to_le_bytes())
+        {
+            crate::guest::bad_pointer("FileStream::CopyTo", pcbRead);
+            return STG_E_INVALIDPOINTER;
         }
-        if pcbWritten != 0 {
-            let _ =
-                crate::guest::write_user(&mut ctx.memory, pcbWritten, &total_written.to_le_bytes());
+        if pcbWritten != 0
+            && !crate::guest::write_user(&mut ctx.memory, pcbWritten, &total_written.to_le_bytes())
+        {
+            crate::guest::bad_pointer("FileStream::CopyTo", pcbWritten);
+            return STG_E_INVALIDPOINTER;
         }
         hr
     }
@@ -566,8 +607,9 @@ pub mod FileStream {
     // Wine: dlls/shcore/main.c shstream_Clone
     #[win32_derive::dllexport]
     pub fn Clone(ctx: &mut Context, _this: u32, ppstm: u32) -> u32 {
-        if ppstm != 0 {
-            let _ = crate::guest::write_user(&mut ctx.memory, ppstm, &0u32.to_le_bytes());
+        if ppstm != 0 && !crate::guest::write_user(&mut ctx.memory, ppstm, &0u32.to_le_bytes()) {
+            crate::guest::bad_pointer("FileStream::Clone", ppstm);
+            return E_POINTER;
         }
         E_NOTIMPL
     }
@@ -587,7 +629,10 @@ pub(crate) fn create_file_stream(
     if path_w_ptr == 0 || ret == 0 || template != 0 {
         return E_INVALIDARG;
     }
-    let _ = crate::guest::write_user(&mut ctx.memory, ret, &0u32.to_le_bytes());
+    if !crate::guest::write_user(&mut ctx.memory, ret, &0u32.to_le_bytes()) {
+        crate::guest::bad_pointer("SHCreateStreamOnFile", ret);
+        return E_POINTER;
+    }
 
     let access = match mode & 0xf {
         STGM_WRITE | STGM_READWRITE => 0x8000_0000u32 | 0x4000_0000u32, // GENERIC_READ | GENERIC_WRITE
@@ -613,8 +658,8 @@ pub(crate) fn create_file_stream(
         _ => return E_INVALIDARG,
     };
 
-    // Check layout opt-in before opening/truncating any file on disk (Wine: layout check
-    // precedes CreateFileW so an unopted layout never destroys an existing save with STGM_CREATE).
+    // Check our COM vtable opt-in before opening/truncating any file on disk so an unopted
+    // layout never destroys an existing file with STGM_CREATE.
     let mut vt = VTABLE.load(Ordering::Relaxed);
     if !com::can_make(DLL, vt, FileStream::EXPORTS) {
         if let Err(hr) = com::try_new_object(ctx, DLL, &mut vt, FileStream::EXPORTS) {
@@ -658,6 +703,10 @@ pub(crate) fn create_file_stream(
             },
         );
     });
-    let _ = crate::guest::write_user(&mut ctx.memory, ret, &obj.to_le_bytes());
+    if !crate::guest::write_user(&mut ctx.memory, ret, &obj.to_le_bytes()) {
+        FileStream::Release(ctx, obj);
+        crate::guest::bad_pointer("SHCreateStreamOnFile", ret);
+        return E_POINTER;
+    }
     S_OK
 }
