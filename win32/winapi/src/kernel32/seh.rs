@@ -535,11 +535,18 @@ mod veh64 {
 
     const CTX64_FLAGS: u32 = 0x30;
     const CTX64_MXCSR: u32 = 0x34;
+    const CTX64_SEG_CS: u32 = 0x38;
+    const CTX64_SEG_SS: u32 = 0x42;
     const CTX64_EFLAGS: u32 = 0x44;
     const CTX64_RAX: u32 = 0x78;
     const CTX64_RIP: u32 = 0xf8;
     const CTX64_XMM0: u32 = 0x1a0;
     const CONTEXT_AMD64_FULL: u32 = 0x0010_000f;
+    /// Standard 64-bit user-mode segment selectors on x86-64 Windows
+    /// (Wine: dlls/ntdll/unix/signal_x86_64.c:2397-2404).
+    const SEG64_CS: u16 = 0x33;
+    const SEG64_SS: u16 = 0x2b;
+    const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
 
     fn write_context64(ctx: &mut Context, at: u32, rip: u32) {
         for o in (0..CONTEXT64_SIZE).step_by(4) {
@@ -549,6 +556,10 @@ mod veh64 {
             .write::<u32>(at.wrapping_add(CTX64_FLAGS), CONTEXT_AMD64_FULL);
         ctx.memory
             .write::<u32>(at.wrapping_add(CTX64_MXCSR), 0x1f80);
+        ctx.memory
+            .write::<u16>(at.wrapping_add(CTX64_SEG_CS), SEG64_CS);
+        ctx.memory
+            .write::<u16>(at.wrapping_add(CTX64_SEG_SS), SEG64_SS);
         ctx.memory
             .write::<u32>(at.wrapping_add(CTX64_EFLAGS), ctx.cpu.flags.bits());
         let r = &ctx.cpu64.regs;
@@ -626,6 +637,10 @@ mod veh64 {
 
     pub fn trap(ctx: &mut Context, code: u32, ip: u32) -> Option<u32> {
         if vectored().is_empty() {
+            crate::faked::faked!(
+                "kernel32",
+                "64-bit trap with no vectored exception handler: table-based SEH/UNWIND_INFO dispatch is not implemented"
+            );
             return None;
         }
         let base = (ctx.cpu64.regs.rsp as u32).wrapping_sub(RAISE64_BELOW) & !0xf;
@@ -634,6 +649,12 @@ mod veh64 {
         }
         ctx.memory.write::<u32>(base, code);
         ctx.memory.write::<u64>(base.wrapping_add(0x10), ip as u64);
+        // Wine: dlls/ntdll/unix/signal_x86_64.c:2397-2404 — EXCEPTION_BREAKPOINT (int3) reports
+        // NumberParameters = 1 with ExceptionInformation[0] = 0.
+        if code == EXCEPTION_BREAKPOINT {
+            ctx.memory.write::<u32>(base.wrapping_add(0x18), 1);
+            ctx.memory.write::<u64>(base.wrapping_add(0x20), 0);
+        }
         let cx = base.wrapping_add(RECORD64_SIZE);
         write_context64(ctx, cx, ip);
         let state = cx.wrapping_add(CONTEXT64_SIZE);
@@ -1092,8 +1113,14 @@ mod tests {
                 crate::kernel32::init_state(0x40_0000, 0..0);
                 crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
                 ctx.cpu.long_mode = true;
-                // No handlers registered: returns None.
+                // No handlers registered: emits faked! (H69) and returns None.
                 assert_eq!(seh64_trap(&mut ctx, 0x8000_0003, 0x40_1234), None);
+                assert!(
+                    crate::faked::snapshot().iter().any(|(_, area, what, n)| {
+                        *area == "kernel32" && what.contains("64-bit trap") && *n >= 1
+                    }),
+                    "64-bit trap with no VEH handler must emit a faked! hit"
+                );
 
                 const HANDLER1: u32 = 0x40_2000;
                 const HANDLER2: u32 = 0x40_2100;
@@ -1144,6 +1171,16 @@ mod tests {
                     assert_eq!(cx & 0xf, 0, "CONTEXT64 must be 16-byte aligned");
                     assert_eq!(ctx.memory.read::<u32>(rec), code);
                     assert_eq!(ctx.memory.read::<u64>(rec + 0x10), ip as u64);
+                    // H70: int3 sets NumberParameters = 1 and ExceptionInformation[0] = 0
+                    // (Wine: dlls/ntdll/unix/signal_x86_64.c:2397-2404); int1/ud2 leave 0.
+                    let expected_params = u32::from(code == 0x8000_0003);
+                    assert_eq!(ctx.memory.read::<u32>(rec + 0x18), expected_params);
+                    if code == 0x8000_0003 {
+                        assert_eq!(ctx.memory.read::<u64>(rec + 0x20), 0);
+                    }
+                    // H70: SegCs = 0x33, SegSs = 0x2b in CONTEXT64.
+                    assert_eq!(ctx.memory.read::<u16>(cx + 0x38), 0x33);
+                    assert_eq!(ctx.memory.read::<u16>(cx + 0x42), 0x2b);
                     assert_eq!(ctx.memory.read::<u64>(cx + 0x78), 0x1111_2222_3333_4444);
                     assert_eq!(ctx.memory.read::<u64>(cx + 0xf0), 0xaaaa_bbbb_cccc_dddd);
                     assert_eq!(ctx.memory.read::<u64>(cx + 0xf8), ip as u64);
