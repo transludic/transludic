@@ -426,6 +426,30 @@ pub(crate) struct Loaded {
     pub(crate) ptrs: Vec<*mut usize>,
 }
 
+impl Loaded {
+    pub(crate) fn extern_calls(&self, name: &str) -> u32 {
+        let i = EXTERNS
+            .iter()
+            .position(|(n, ..)| *n == name)
+            .expect("unknown extern");
+        unsafe { *self.calls[i] }
+    }
+
+    pub(crate) fn reset_extern_calls(&self, name: &str) {
+        let i = EXTERNS
+            .iter()
+            .position(|(n, ..)| *n == name)
+            .expect("unknown extern");
+        let p = self.calls[i];
+        unsafe { *p = 0 };
+    }
+
+    pub(crate) fn dlsym_ptr(&self, name: &str) -> *const u8 {
+        let c = CString::new(name).unwrap();
+        unsafe { dlsym(self.handle, c.as_ptr()) as *const u8 }
+    }
+}
+
 fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
     let o = c.output().map_err(|e| format!("{what}: {e}"))?;
     if o.status.success() {
@@ -536,6 +560,10 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     }
     if need_leave {
         shim += "declare i64 @tcir_leave(ptr, i32, i32)\n";
+    }
+    if modules.iter().any(|m| m.contains("@tr_via(")) && !has_def("tr_via") {
+        let existing = shim.clone();
+        shim += &llvm::tcir_via_only(&crate::calls::X86_64, &existing);
     }
     let mut all_modules: Vec<&str> = modules.to_vec();
     if !shim.is_empty() {
@@ -775,11 +803,12 @@ pub(crate) fn stubs(callees: &BTreeSet<u32>) -> String {
     // ir::Op::Barrier's request word and safepoint entry (`Loaded::requests`, `safepoint`).
     s += "@tcir_safepoint_requests = alias i32, ptr @tcx_requests\n@tcx_requests = global i32 0\n@tcx_safepoint = global ptr null\ndefine void @tcir_safepoint() {\n  %p = load ptr, ptr @tcx_safepoint\n  call void %p()\n  ret void\n}\n";
     s += &format!(
-        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n",
+        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n@tcir_mmx_off = global i64 {}\n@tcir_mmx_stride = global i64 {}\n@tcir_func_cache_off = global i64 {}\n",
         runtime::tcir::tcir_xmm_off,
         runtime::tcir::tcir_fpu_cw_off,
         runtime::tcir::tcir_mmx_off,
-        runtime::tcir::tcir_mmx_stride
+        runtime::tcir::tcir_mmx_stride,
+        runtime::tcir::tcir_func_cache_off
     );
     s += "@tcir_max_depth = alias i32, ptr @tcx_limit\n@tcx_limit = global i32 -1\n";
     for (name, ret, params) in EXTERNS.iter().copied() {
@@ -9043,7 +9072,10 @@ pub(crate) fn check_linked_rest(
     let mut pc = left;
     let mut budget = 500_000usize;
     while pc != DONE {
-        assert!(budget > 0, "left at {left:#x}: interpreter: no return to DONE");
+        assert!(
+            budget > 0,
+            "left at {left:#x}: interpreter: no return to DONE"
+        );
         let before = STEPS.get();
         pc = interp_until(ctx, pc, budget, Some(DONE)).unwrap();
         budget = budget.saturating_sub((STEPS.get() - before) as usize);
@@ -10109,7 +10141,7 @@ fn check_installed_callback(conditional: bool) {
                 pc
             }
             2 => {
-                ctx.func_cache.fill((0, None));
+                ctx.clear_func_cache();
                 ctx.funcs = runtime::CodeMap::made(&[(TARGET, rebound), (CHILD, child)]);
                 pc
             }
@@ -10232,7 +10264,7 @@ fn check_installed_callback(conditional: bool) {
     ] {
         init(&mut ctx, 0);
         ctx.funcs = funcs;
-        ctx.func_cache.fill((0, None));
+        ctx.clear_func_cache();
         if warm {
             ctx.lookup_func(TARGET).unwrap();
         }
@@ -10290,7 +10322,7 @@ fn tc_cached_leaf() {
         ctx.pop32()
     }
     fn rebind(ctx: &mut Context, _: u32) -> u32 {
-        ctx.func_cache.fill((0, None));
+        ctx.clear_func_cache();
         ctx.funcs = runtime::CodeMap::made(&[(LEAF, other)]);
         ctx.pop32()
     }
@@ -10494,7 +10526,7 @@ fn tc_cached_leaf() {
     assert_eq!(ctx.cpu.regs.ecx, 11);
     assert!(present(&mut ctx, LEAF, other));
     ctx.funcs = original;
-    ctx.func_cache.fill((0, None));
+    ctx.clear_func_cache();
     ctx.lookup_func(LEAF).unwrap();
     assert!(present(&mut ctx, LEAF, leaf));
     assert_eq!(run(&mut ctx, &[LEAF, REBIND, LEAF]), DONE);
@@ -10580,7 +10612,7 @@ fn tc_cached_leaf() {
             return;
         };
         ctx.funcs = original;
-        ctx.func_cache.fill((0, None));
+        ctx.clear_func_cache();
         for (slot, target) in [LEAF, OTHER, LEAF].into_iter().enumerate() {
             ctx.memory.write::<u32>(TABLE + 4 * slot as u32, target);
             ctx.lookup_func(target).unwrap();
@@ -10817,7 +10849,7 @@ fn tc_cached_leaf() {
         return;
     };
     ctx.funcs = original;
-    ctx.func_cache.fill((0, None));
+    ctx.clear_func_cache();
     ctx.lookup_func(LEAF).unwrap();
     for (target, limit, ret, count) in [
         (LEAF, 32, DONE, 5),

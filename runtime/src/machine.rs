@@ -109,20 +109,21 @@ fn dispatch_cache_key_and_target() {
     ctx.funcs = CodeMap::made(&[(PC, |_, pc| pc + 1)]);
     let slot = func_slot(PC);
     // A matching key is insufficient when the slot has no entry yet.
-    ctx.func_cache[slot] = (PC, None);
+    ctx.func_cache[slot] = FuncCacheSlot::from_pair(PC, None);
     assert_eq!(ctx.dispatch(PC), PC + 1);
     // A stale target in a colliding slot must miss before dispatch.
-    ctx.func_cache[slot] = (PC + 1, Some(Target::Func(|_, _| 0, PC + 1)));
+    ctx.func_cache[slot] = FuncCacheSlot::from_pair(PC + 1, Some(Target::Func(|_, _| 0, PC + 1)));
     assert_eq!(ctx.dispatch(PC), PC + 1);
     // A cached jump thunk enters the resolved PC.
-    ctx.func_cache[slot] = (PC, Some(Target::Func(|_, entry| entry, PC + 0x20)));
+    ctx.func_cache[slot] =
+        FuncCacheSlot::from_pair(PC, Some(Target::Func(|_, entry| entry, PC + 0x20)));
     assert_eq!(ctx.dispatch(PC), PC + 0x20);
     fn builtin(ctx: &mut Context) -> Cont {
         ctx.pop32();
         ctx.cpu.regs.eax = 42;
         Cont(Context::return_from_x86, 0)
     }
-    ctx.func_cache[slot] = (PC, Some(Target::Builtin(builtin)));
+    ctx.func_cache[slot] = FuncCacheSlot::from_pair(PC, Some(Target::Builtin(builtin)));
     ctx.cpu.regs.esp = 0x8000;
     ctx.push32(PC + 0x40);
     assert_eq!(ctx.dispatch(PC), PC + 0x40);
@@ -172,8 +173,8 @@ fn indirect_cache_keeps_block_and_function_continuations_distinct() {
 /// The two private fields before it put it there whatever `CPU`'s alignment is on the target.
 #[repr(C)]
 pub struct Context {
-    /// Small direct-mapped cache for `dispatch`.
-    pub func_cache: [(u32, Option<Target>); FUNC_CACHE],
+    /// Small direct-mapped cache for `dispatch` and x86-64 register-form `@tr_via`.
+    pub func_cache: [FuncCacheSlot; FUNC_CACHE],
     // TODO: we currently use a single leaked static memory to allow it to be shared between threads.
     pub memory: Memory<'static>,
     /// Nothing: the fields after it start at `CPU`'s alignment.
@@ -221,6 +222,110 @@ const _: () = assert!(
 /// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss
 /// looks the address up in the program's code index (codemap.rs).
 pub const FUNC_CACHE: usize = 4096;
+
+/// One direct-mapped slot of `Context::func_cache`: `#[repr(C)]` so compiled x86-64
+/// register-form indirect dispatch (`@tr_via`) can probe primary IR entries directly in
+/// register ABI without spilling guest registers or crossing into Rust.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FuncCacheSlot {
+    /// Cached guest PC key.
+    pub pc: u32,
+    /// `1` iff `ptr` is a direct-callable non-split primary `tr_X` IR body (`IR_FLAGS_CLEAR`,
+    /// returning word 0 on normal return); `0` otherwise. Combined with `pc` in one 64-bit load.
+    pub fast_ir: u32,
+    /// Raw target pointer (`*const u8` body / `FuncFn` / `ContFn` / null).
+    pub ptr: *const u8,
+    /// Resolved entry PC (for `Func` / `Ir`).
+    pub entry: u32,
+    /// 0 = Empty, 1 = Func, 2 = Ir, 3 = Builtin.
+    pub kind: u8,
+    /// `IR_FLAGS_*` when `kind == 2`.
+    pub flags: u8,
+    pub _pad: [u8; 2],
+}
+
+// SAFETY: `ptr` refers only to immutable static compiled functions or IR bodies (or null).
+unsafe impl Send for FuncCacheSlot {}
+unsafe impl Sync for FuncCacheSlot {}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<FuncCacheSlot>() == 24);
+    assert!(std::mem::offset_of!(FuncCacheSlot, pc) == 0);
+    assert!(std::mem::offset_of!(FuncCacheSlot, fast_ir) == 4);
+    assert!(std::mem::offset_of!(FuncCacheSlot, ptr) == 8);
+};
+
+impl FuncCacheSlot {
+    pub const EMPTY: Self = Self {
+        pc: 0,
+        fast_ir: 0,
+        ptr: std::ptr::null(),
+        entry: 0,
+        kind: 0,
+        flags: 0,
+        _pad: [0; 2],
+    };
+
+    #[inline(always)]
+    pub fn ir(pc: u32, body: *const u8, entry: u32, flags: u8) -> Self {
+        Self::from_pair(pc, Some(Target::Ir(body, entry, flags)))
+    }
+
+    #[inline(always)]
+    pub fn from_pair(pc: u32, target: Option<Target>) -> Self {
+        match target {
+            None => Self { pc, ..Self::EMPTY },
+            Some(Target::Func(f, entry)) => Self {
+                pc,
+                fast_ir: 0,
+                ptr: f as *const u8,
+                entry,
+                kind: 1,
+                flags: 0,
+                _pad: [0; 2],
+            },
+            Some(Target::Ir(body, entry, flags)) => Self {
+                pc,
+                // Non-split primary bodies (`tr_X`) with `IR_FLAGS_CLEAR` ignore `%pc_in`, read no
+                // caller flags, and return word 0 on normal return.
+                fast_ir: u32::from(!body.is_null() && flags == crate::codemap::IR_FLAGS_CLEAR),
+                ptr: body,
+                entry,
+                kind: 2,
+                flags,
+                _pad: [0; 2],
+            },
+            Some(Target::Builtin(b)) => Self {
+                pc,
+                fast_ir: 0,
+                ptr: b as *const u8,
+                entry: 0,
+                kind: 3,
+                flags: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub fn target(&self) -> Option<Target> {
+        match self.kind {
+            1 => Some(Target::Func(
+                // SAFETY: only `FuncCacheSlot::from_pair(Target::Func)` writes `kind == 1`.
+                unsafe { std::mem::transmute::<*const u8, FuncFn>(self.ptr) },
+                self.entry,
+            )),
+            2 => Some(Target::Ir(self.ptr, self.entry, self.flags)),
+            3 => Some(Target::Builtin(
+                // SAFETY: only `FuncCacheSlot::from_pair(Target::Builtin)` writes `kind == 3`.
+                unsafe { std::mem::transmute::<*const u8, ContFn>(self.ptr) },
+            )),
+            _ => None,
+        }
+    }
+}
 
 /// A cached dispatch target: a translated function and the address to enter it at (see
 /// `follow_thunks`), or a builtin reached through a pointer (e.g. GL entry points a driver got
@@ -397,15 +502,18 @@ impl Context {
     #[inline]
     pub fn lookup_func(&mut self, addr: u32) -> Option<(FuncEntry, u32)> {
         let slot = func_slot(addr);
-        match self.func_cache[slot] {
-            (a, Some(Target::Func(f, entry))) if a == addr => {
-                return Some((FuncEntry::Rust(f), entry));
+        let s = self.func_cache[slot];
+        if s.pc == addr {
+            match s.target() {
+                Some(Target::Func(f, entry)) => {
+                    return Some((FuncEntry::Rust(f), entry));
+                }
+                Some(Target::Ir(body, entry, flags)) => {
+                    let enter = self.ir_enter?;
+                    return Some((FuncEntry::Ir { enter, body, flags }, entry));
+                }
+                _ => {}
             }
-            (a, Some(Target::Ir(body, entry, flags))) if a == addr => {
-                let enter = self.ir_enter?;
-                return Some((FuncEntry::Ir { enter, body, flags }, entry));
-            }
-            _ => {}
         }
         let (f, entry) = self.follow_thunks(addr, self.find_func(addr)?);
         if let Some(&(lo, hi, hook)) = CODE_HOOK.get() {
@@ -420,7 +528,7 @@ impl Context {
                 Target::Ir(body, entry, flags)
             }
         };
-        self.func_cache[slot] = (addr, Some(target));
+        self.func_cache[slot] = FuncCacheSlot::from_pair(addr, Some(target));
         Some((f, entry))
     }
 
@@ -455,11 +563,11 @@ impl Context {
     #[inline(always)]
     pub fn dispatch(&mut self, pc: u32) -> u32 {
         // Fast path, inlined at every call site: a hit in the direct-mapped cache.
-        let (cached, target) = self.func_cache[func_slot(pc)];
-        if cached != pc {
+        let slot = self.func_cache[func_slot(pc)];
+        if slot.pc != pc {
             return self.dispatch_slow(pc);
         }
-        match target {
+        match slot.target() {
             Some(Target::Func(f, entry)) => f(self, entry),
             Some(Target::Ir(body, entry, flags)) => self.call_ir(body, entry, flags),
             Some(Target::Builtin(b)) => self.run_builtin(b),
@@ -483,7 +591,7 @@ impl Context {
             return self.call_entry(f, entry);
         }
         if let Some(b) = self.find_block(pc) {
-            self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
+            self.func_cache[func_slot(pc)] = FuncCacheSlot::from_pair(pc, Some(Target::Builtin(b)));
             return self.run_builtin(b);
         }
         // Code the program copied from a translated function (code_copy.rs). Not cached under
@@ -496,7 +604,8 @@ impl Context {
         // Code the translation doesn't have: the interpreter, cached like a translated
         // function (it revalidates the guest bytes it decoded as it goes).
         if let Some(f) = crate::interp::entry(self, pc) {
-            self.func_cache[func_slot(pc)] = (pc, Some(Target::Func(f, pc)));
+            self.func_cache[func_slot(pc)] =
+                FuncCacheSlot::from_pair(pc, Some(Target::Func(f, pc)));
             return f(self, pc);
         }
         self.dump();
@@ -561,8 +670,13 @@ impl Context {
     }
 
     /// Fresh per-thread state for the function-mode fields.
-    pub fn new_func_cache() -> [(u32, Option<Target>); FUNC_CACHE] {
-        [(0, None); FUNC_CACHE]
+    pub fn new_func_cache() -> [FuncCacheSlot; FUNC_CACHE] {
+        [FuncCacheSlot::EMPTY; FUNC_CACHE]
+    }
+
+    /// Invalidate all direct-mapped function/IR dispatch cache slots for this thread.
+    pub fn clear_func_cache(&mut self) {
+        self.func_cache.fill(FuncCacheSlot::EMPTY);
     }
 
     /// A thread's context: its CPU state and the program's code tables, the rest as at the

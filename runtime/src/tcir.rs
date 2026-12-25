@@ -85,6 +85,14 @@ const _: () = {
     assert!(offset_of!(MMX, mm7) == 7 * size_of::<crate::M64>());
 };
 
+/// Signed byte offset of `Context::func_cache` from `Context::cpu` (which compiled code
+/// receives as `%st`): lets the shared x86-64 `@tr_via` stub probe `func_cache` directly in
+/// register ABI without spilling guest registers to `%st`.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static tcir_func_cache_off: i64 = (std::mem::offset_of!(Context, func_cache) as i64)
+    - (std::mem::offset_of!(Context, cpu) as i64);
+
 /// A compiled function: (st, mem, entry) -> (exit kind << 32) | pc.
 ///
 /// `C-unwind`, as are the C entries (`tcc_X`, `tcir_dispatch`): a panic below compiled code
@@ -287,7 +295,7 @@ pub fn enter_body(
 fn translated_exit_kinds() {
     use crate::Flags;
     use crate::exit_kind::{self, pack};
-    use crate::machine::{Target, func_slot};
+    use crate::machine::{FuncCacheSlot, Target, func_slot};
 
     // `call_leaf` reads the process-wide bound on nested calls (interrupt::max_depth), which
     // an interpreter test holds at 0 from its interrupt request until it is served: a leaf
@@ -308,7 +316,7 @@ fn translated_exit_kinds() {
     assert_eq!(exit_kind::unpack(PC as u64), (EXIT_RET, PC));
     let mut ctx = crate::test_context();
     ctx.depth = 7;
-    ctx.func_cache[func_slot(PC)] = (PC, Some(Target::Func(tail, PC)));
+    ctx.func_cache[func_slot(PC)] = FuncCacheSlot::from_pair(PC, Some(Target::Func(tail, PC)));
     // Every kind there is: what `enter` does with the ones tc code may return, and that it
     // refuses each of the others by number. (EXIT_GAP and EXIT_GUARD run the interpreter:
     // theseus-jit tests_tcexec.rs tc_ir_gap_returns.)
@@ -736,8 +744,9 @@ pub unsafe extern "C-unwind" fn tcir_rep_stos(st: *mut u8, size: u32) {
 pub unsafe fn cached_leaf(st: *mut u8, pc: u32, f: FuncFn) -> u32 {
     use crate::machine::{Target, func_slot};
     let ctx = unsafe { ctx_of(st) };
-    matches!(ctx.func_cache[func_slot(pc)], (a, Some(Target::Func(g, entry)))
-        if a == pc && entry == pc && std::ptr::fn_addr_eq(f,g)) as u32
+    let slot = ctx.func_cache[func_slot(pc)];
+    matches!(slot.target(), Some(Target::Func(g, entry))
+        if slot.pc == pc && entry == pc && std::ptr::fn_addr_eq(f, g)) as u32
 }
 
 /// A call from compiled code to an address it has no C entry for (an indirect call, a builtin,

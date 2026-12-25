@@ -117,3 +117,155 @@ fn predicted_recursion() {
     l.run(DONE, none);
     assert_eq!(l.ctx.depth, 2);
 }
+
+/// An unpredicted indirect call on x86-64 goes through the shared register-form `@tr_via` stub:
+/// - Caller contains `@tr_via(` and no inline `@tcir_call(`.
+/// - Cold miss falls back to `@tcir_call`.
+/// - Warm primary IR slot (`fast_ir == 1`, `IR_FLAGS_CLEAR`) dispatches directly to `tr_X` in
+///   register ABI with 0 `@tcir_call` crossings, preserving registers, stack, and depth.
+/// - Depth bound refusal on a warm hit returns `EXIT_UNWIND` directly with 0 `@tcir_call` calls.
+/// - `clear_func_cache()`, colliding PCs, and non-clear flag modes (`IR_FLAGS_KEEP` /
+///   `IR_FLAGS_CLEAR_DF`) cleanly fall back to `@tcir_call`.
+#[test]
+fn unpredicted_indirect_uses_tr_via_fast_cache_and_fallbacks() {
+    use crate::calls::X86_64;
+    use crate::llvm;
+    use crate::tests_tcexec_fns::{WVALS, check_linked_call, install_leaf, load_modules, stubs};
+    use runtime::codemap::{IR_FLAGS_CLEAR, IR_FLAGS_CLEAR_DF, IR_FLAGS_KEEP};
+    use runtime::{CPU, Context, FuncCacheSlot, Memory};
+    use std::collections::BTreeSet;
+
+    let _serial = crate::tests_exec::serial();
+    let caller = b(|a| {
+        a.mov(ebx, dword_ptr(DATA))?;
+        a.push(ecx)?;
+        a.call(ebx)?;
+        a.add(eax, edx)?;
+        a.pop(ecx)?;
+        a.ret()
+    });
+    let callee1 = b(|a| {
+        a.add(edx, eax)?;
+        a.xor(ah, dl)?;
+        a.mov(esi, dword_ptr(esp + 4))?;
+        a.ret()
+    });
+    let callee2 = b(|a| {
+        a.sub(edx, ecx)?;
+        a.lea(edi, dword_ptr(edi + edx * 2 + 3))?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), callee1),
+        install_leaf(&mut ctx, at(2), callee2),
+    ];
+    let by_pc: HashMap<u32, &crate::ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
+    let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+    plan.registers = Some(&X86_64);
+    plan.return_flags([CODE].into());
+    plan.read_flags(BTreeSet::new());
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let texts: Vec<String> = regions
+        .iter()
+        .map(|r| {
+            llvm::module_tc_linked(r, &by_pc, &resolve, &plan)
+                .1
+                .expect("x86_64 body")
+        })
+        .collect();
+    assert!(texts[0].contains("@tr_via("), "{}", texts[0]);
+    assert!(!texts[0].contains("@tcir_call("), "{}", texts[0]);
+
+    let export_bodies = format!(
+        "{}{}@tcx_tr1 = dso_local constant ptr @tr_{:x}\n@tcx_tr2 = dso_local constant ptr @tr_{:x}\n",
+        X86_64.declare(&format!("tr_{:x}", at(1))),
+        X86_64.declare(&format!("tr_{:x}", at(2))),
+        at(1),
+        at(2)
+    );
+    let st = stubs(&BTreeSet::new());
+    let mods: Vec<&str> = texts
+        .iter()
+        .map(String::as_str)
+        .chain([export_bodies.as_str(), st.as_str()])
+        .collect();
+    let Some(m) = load_modules(&mods, "body_tr_via_fast", &[CODE]) else {
+        return;
+    };
+    let body1 = unsafe { *(m.dlsym_ptr("tcx_tr1") as *const *const u8) };
+    let body2 = unsafe { *(m.dlsym_ptr("tcx_tr2") as *const *const u8) };
+    assert!(!body1.is_null() && !body2.is_null());
+
+    let slot_of = |pc: u32| {
+        (pc.wrapping_mul(0x9E37_79B1) >> (32 - runtime::FUNC_CACHE.trailing_zeros())) as usize
+    };
+    let run_once = |ctx: &mut Context, target: u32, end: u32| {
+        for (i, v) in WVALS.into_iter().take(4).enumerate() {
+            check_linked_call(ctx, &m, CODE, end, |ctx| {
+                let r = &mut ctx.cpu.regs;
+                (r.eax, r.ecx, r.edx) = (v, WVALS[(i + 5) % 16], WVALS[(i + 11) % 16]);
+                (r.ebx, r.ebp) = (v.rotate_left(9), !v);
+                ctx.memory.write::<u32>(DATA, target);
+            });
+        }
+    };
+
+    // 1. Cold miss: empty func_cache falls back to @tcir_call.
+    ctx.clear_func_cache();
+    m.reset_extern_calls("tcir_call");
+    run_once(&mut ctx, at(1), DONE);
+    assert_eq!(m.extern_calls("tcir_call"), 4);
+
+    // 2. Warm hit: primary IR body executes directly with 0 @tcir_call crossings.
+    ctx.func_cache[slot_of(at(1))] = FuncCacheSlot::ir(at(1), body1, at(1), IR_FLAGS_CLEAR);
+    ctx.func_cache[slot_of(at(2))] = FuncCacheSlot::ir(at(2), body2, at(2), IR_FLAGS_CLEAR);
+    m.reset_extern_calls("tcir_call");
+    run_once(&mut ctx, at(1), DONE);
+    run_once(&mut ctx, at(2), DONE);
+    assert_eq!(
+        m.extern_calls("tcir_call"),
+        0,
+        "warm hits bypassed tcir_call"
+    );
+    assert_eq!(ctx.depth, 2);
+
+    // 3. Depth bound refusal on warm hit leaves with EXIT_UNWIND and 0 @tcir_call calls.
+    let limit = m.limit;
+    unsafe { *limit = 2 };
+    m.reset_extern_calls("tcir_call");
+    run_once(&mut ctx, at(1), at(1));
+    assert_eq!(m.extern_calls("tcir_call"), 0);
+    unsafe { *limit = 9 };
+
+    // 4. Non-fast flag modes (IR_FLAGS_KEEP, IR_FLAGS_CLEAR_DF) and colliding PCs fall back.
+    for (pc, flags) in [
+        (at(1), IR_FLAGS_KEEP),
+        (at(1), IR_FLAGS_CLEAR_DF),
+        (at(1) + 4, IR_FLAGS_CLEAR),
+    ] {
+        ctx.func_cache[slot_of(at(1))] = FuncCacheSlot::ir(pc, body1, pc, flags);
+        m.reset_extern_calls("tcir_call");
+        run_once(&mut ctx, at(1), DONE);
+        assert_eq!(
+            m.extern_calls("tcir_call"),
+            4,
+            "fallback for flags={flags} pc={pc:#x}"
+        );
+    }
+
+    // 5. Invalidation via clear_func_cache() restores fallback cleanly.
+    ctx.func_cache[slot_of(at(1))] = FuncCacheSlot::ir(at(1), body1, at(1), IR_FLAGS_CLEAR);
+    ctx.clear_func_cache();
+    m.reset_extern_calls("tcir_call");
+    run_once(&mut ctx, at(1), DONE);
+    assert_eq!(m.extern_calls("tcir_call"), 4);
+}

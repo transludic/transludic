@@ -56,20 +56,29 @@ fn only_valid_predictions_are_called_by_their_bodies() {
             let mut called: Vec<u32> = (text.lines())
                 .filter(|l| l.contains(" call ") || l.trim_start().starts_with("call "))
                 .filter_map(|l| l.split_once("@tr_")?.1.split_once('('))
-                .map(|(pc, _)| u32::from_str_radix(pc, 16).unwrap())
+                .filter_map(|(pc, _)| u32::from_str_radix(pc, 16).ok())
                 .filter(|&pc| pc != site)
                 .collect();
             called.sort();
             if site == 0x4800 {
                 // The direct call is made as if the profile said nothing.
                 assert!(!called.contains(&0x3000), "{site:x} {arch}: {called:x?}");
-                assert!(!text.contains("@tcir_call("), "{site:x} {arch}: {text}");
+                assert!(
+                    !text.contains("@tcir_call(") && !text.contains("@tr_via("),
+                    "{site:x} {arch}: {text}"
+                );
                 continue;
             }
             assert_eq!(called, want, "{site:x} {arch}: {text}");
-            // Any other target goes through the runtime, once.
+            // Any other target goes through the runtime (shared `@tr_via` on x86-64, `@tcir_call`
+            // on wasm32), once.
+            let runtime_sym = if arch == "x86_64" {
+                "@tr_via("
+            } else {
+                "@tcir_call("
+            };
             let other = text.lines().filter(|l| l.contains("= call"));
-            let other = other.filter(|l| l.contains("@tcir_call(")).count();
+            let other = other.filter(|l| l.contains(runtime_sym)).count();
             assert_eq!(other, 1, "{site:x} {arch}: {text}");
         }
     }

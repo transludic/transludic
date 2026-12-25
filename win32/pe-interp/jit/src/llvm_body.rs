@@ -1151,16 +1151,36 @@ impl Lx<'_> {
             let _ = writeln!(self.body, "  br label %{join}");
         }
         self.label(miss);
-        let (back, word) = self.call_runtime(regs, None, t);
-        let mtag = self.fresh("missw");
-        const { assert!(EXIT_RET | EXIT_JUMP == EXIT_JUMP && EXIT_UNWIND & EXIT_JUMP != 0) };
-        let _ = writeln!(
-            self.body,
-            "  %{mtag}h = icmp eq i64 {word}, {next}\n  %{mtag}u = or i64 {word}, {}\n  %{mtag} = select i1 %{mtag}h, i64 0, i64 %{mtag}u",
-            u64::from(EXIT_JUMP) << 32
-        );
-        incoming.push((back, format!("%{mtag}"), self.cur.clone()));
-        let _ = writeln!(self.body, "  br label %{join}");
+        if row.arch == "x86_64" {
+            self.use_body("tr_via");
+            let call = self.fresh("via");
+            let text = row.call(&call, How::Call, "@tr_via", &call_args(regs, t));
+            self.body += &text;
+            let (text, res) = row.results(&call, "%st", "%mem");
+            self.body += &text;
+            if res.st != "%st" {
+                let _ = writeln!(
+                    self.body,
+                    "  store ptr {}, ptr %st_at, align 8\n  store ptr {}, ptr %mem_at, align 8",
+                    res.st, res.mem
+                );
+                state = true;
+            }
+            self.body += &row.word(&call);
+            incoming.push((res.regs, format!("%{call}w64"), self.cur.clone()));
+            let _ = writeln!(self.body, "  br label %{join}");
+        } else {
+            let (back, word) = self.call_runtime(regs, None, t);
+            let mtag = self.fresh("missw");
+            const { assert!(EXIT_RET | EXIT_JUMP == EXIT_JUMP && EXIT_UNWIND & EXIT_JUMP != 0) };
+            let _ = writeln!(
+                self.body,
+                "  %{mtag}h = icmp eq i64 {word}, {next}\n  %{mtag}u = or i64 {word}, {}\n  %{mtag} = select i1 %{mtag}h, i64 0, i64 %{mtag}u",
+                u64::from(EXIT_JUMP) << 32
+            );
+            incoming.push((back, format!("%{mtag}"), self.cur.clone()));
+            let _ = writeln!(self.body, "  br label %{join}");
+        }
         self.label(join.clone());
         let regs: Regs = std::array::from_fn(|k| {
             let arms: Vec<String> = (incoming.iter())
@@ -1179,6 +1199,28 @@ impl Lx<'_> {
             self.body += STATE_MARK;
         }
         (regs, Back::Zero(word))
+    }
+
+    /// Call the shared x86-64 register-form indirect/runtime dispatch stub `@tr_via`: keeps all
+    /// 8 guest registers in host registers (~8 B at the call site), directly invokes cached
+    /// primary IR bodies (`tr_X`), and falls back to `@tcir_call` on miss. Returns word 0 on
+    /// normal return (`Back::Body`).
+    fn call_via(&mut self, regs: &Regs, pc: &str) -> (Regs, Back) {
+        self.use_body("tr_via");
+        let tag = self.fresh("via");
+        let row = self.row();
+        let text = row.call(&tag, How::Call, "@tr_via", &call_args(regs, pc));
+        self.body += &text;
+        let (text, res) = row.results(&tag, "%st", "%mem");
+        self.body += &text;
+        if res.st != "%st" {
+            let _ = write!(
+                self.body,
+                "  store ptr {}, ptr %st_at, align 8\n  store ptr {}, ptr %mem_at, align 8\n{STATE_MARK}",
+                res.st, res.mem
+            );
+        }
+        (res.regs, Back::Body(tag))
     }
 
     /// tc's call in this form. A lowered callee is called by its body, anything else through the runtime.
@@ -1244,6 +1286,9 @@ impl Lx<'_> {
         } else if !predicted.is_empty() {
             let t = self.val(c.exit.pc);
             self.call_predicted(me, &regs, &t, next, &predicted, carried)
+        } else if self.row().arch == "x86_64" && target.and_then(|t| self.tc?(t)).is_none() {
+            let t = self.val(c.exit.pc);
+            self.call_via(&regs, &t)
         } else {
             let t = self.val(c.exit.pc);
             let (regs, word) = self.call_runtime(&regs, target, &t);
@@ -1420,9 +1465,8 @@ fn rename(text: &str, mut new: impl FnMut(&str) -> Option<String>) -> String {
 /// (`mid`), whether the first takes any entry (`any`), and whether this is a split chunk
 /// (`split`, which never returns word 0).
 pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool, split: bool) -> String {
-    let mut s = format!(
-        "define dso_local i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n"
-    );
+    let mut s =
+        format!("define dso_local i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n");
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
         let _ = writeln!(
@@ -1600,6 +1644,113 @@ pub(super) fn shared_enter(row: &Row) -> String {
 }}\n",
             u64::from(EXIT_UNWIND) << 32
         )
+}
+
+/// Shared x86-64 register-form indirect/runtime dispatch stub `@tr_via`: probes
+/// `Context::func_cache` directly in register ABI for primary IR entries (`fast_ir == 1`),
+/// checks `depth < tcir_max_depth`, and calls `*body` without spilling guest registers or
+/// crossing into Rust. Misses (uncached, builtins/imports, Rust funcs, middle/split bodies,
+/// hooks) spill once inside the shared stub, call `@tcir_call`, reload, and normalize against
+/// `[%mem + %esp]` so both hit and miss return word 0 on normal return.
+pub(super) fn shared_via(row: &Row, existing: &str) -> String {
+    let mut s = String::new();
+    if !existing.contains("@tcir_func_cache_off") {
+        s += "@tcir_func_cache_off = external global i64\n";
+    }
+    if !existing.contains("@tcir_max_depth") {
+        s += "@tcir_max_depth = external hidden global i32\n";
+    }
+    if !existing.contains("declare i64 @tcir_call(") && !existing.contains("define i64 @tcir_call(")
+    {
+        s += "declare i64 @tcir_call(ptr, i32)\n";
+    }
+    let ty = row.result();
+    let regs: Regs = REGS.map(|r| format!("%{r}"));
+    let shift = 32 - runtime::FUNC_CACHE.trailing_zeros();
+    s += "$tr_via = comdat any\n";
+    s += &row.define_as("tr_via", "weak_odr hidden ", " comdat");
+    let _ = writeln!(
+        s,
+        "entry:\n\
+           %h = mul i32 %pc_in, -1640531535\n\
+           %idx = lshr i32 %h, {shift}\n\
+           %idx64 = zext i32 %idx to i64\n\
+           %off_slot = mul nuw nsw i64 %idx64, 24\n\
+           %fc_off = load i64, ptr @tcir_func_cache_off, align 8, !invariant.load !{{}}\n\
+           %fc_base = getelementptr i8, ptr %st, i64 %fc_off\n\
+           %slot = getelementptr i8, ptr %fc_base, i64 %off_slot\n\
+           %hdr = load i64, ptr %slot, align 8\n\
+           %pc64 = zext i32 %pc_in to i64\n\
+           %want = or i64 %pc64, 4294967296\n\
+           %hit = icmp eq i64 %hdr, %want\n\
+           br i1 %hit, label %check_depth, label %miss\n\
+         check_depth:\n\
+           %dp = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n\
+           %d = load i32, ptr %dp, align 4\n\
+           %lim = load volatile i32, ptr @tcir_max_depth, align 4\n\
+           %full = icmp uge i32 %d, %lim\n\
+           br i1 %full, label %refused, label %fast\n\
+         refused:"
+    );
+    s += &row.ret(
+        "ref",
+        &call_args(&regs, "0"),
+        &Leave {
+            kind: EXIT_UNWIND,
+            pc: "%pc_in",
+        },
+        "poison",
+    );
+    let _ = writeln!(
+        s,
+        "fast:\n\
+           %d1 = add i32 %d, 1\n\
+           store i32 %d1, ptr %dp, align 4\n\
+           %bp = getelementptr i8, ptr %slot, i64 8\n\
+           %body = load ptr, ptr %bp, align 8"
+    );
+    s += &row.call("f", How::Call, "%body", &call_args(&regs, "poison"));
+    let _ = writeln!(
+        s,
+        "  %fst = extractvalue {ty} %f, 8\n\
+           %dp2 = getelementptr i8, ptr %fst, i64 {DEPTH_OFF}\n\
+           %d2 = load i32, ptr %dp2, align 4\n\
+           %d3 = add i32 %d2, -1\n\
+           store i32 %d3, ptr %dp2, align 4\n\
+           ret {ty} %f\n\
+         miss:\n\
+           %ez = zext i32 %esp to i64\n\
+           %ep = getelementptr i8, ptr %mem, i64 %ez\n\
+           %expected = load i32, ptr %ep, align 1"
+    );
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %ms_{r}_p = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %{r}, ptr %ms_{r}_p, align 4"
+        );
+    }
+    s += "  %w = call i64 @tcir_call(ptr %st, i32 %pc_in)\n";
+    let mut loaded: [String; 8] = Default::default();
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %ml_{r}_p = getelementptr inbounds i8, ptr %st, i64 {off}\n  %ml_{r} = load i32, ptr %ml_{r}_p, align 4"
+        );
+        loaded[k] = format!("%ml_{r}");
+    }
+    let _ = writeln!(
+        s,
+        "  %exp64 = zext i32 %expected to i64\n\
+           %ok = icmp eq i64 %w, %exp64\n\
+           %up = or i64 %w, {}\n\
+           %nw = select i1 %ok, i64 0, i64 %up",
+        u64::from(EXIT_JUMP) << 32
+    );
+    s += &row.ret_word("m", &call_args(&loaded, "0"), "%nw", "poison");
+    s += "}\n";
+    s
 }
 
 /// The declarations a module of bodies needs: not of what it has itself.

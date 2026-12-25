@@ -3204,7 +3204,10 @@ impl Lx<'_> {
             let expected = self.dead_return(c, r.pc);
             if r.pc != self.r.pc {
                 self.declare(if expected.is_some() {
-                    format!("declare dso_local i64 @t_{:x}_ret(ptr, ptr, i32, i64)", r.pc)
+                    format!(
+                        "declare dso_local i64 @t_{:x}_ret(ptr, ptr, i32, i64)",
+                        r.pc
+                    )
                 } else {
                     format!("declare dso_local i64 @t_{:x}(ptr, ptr, i32)", r.pc)
                 });
@@ -4699,7 +4702,11 @@ pub fn tcir_enter_table(
             out += &row.declare(sym);
         }
     }
-    let _ = writeln!(out, "@{table_sym} = dso_local constant [{} x i32] [", bodies.len());
+    let _ = writeln!(
+        out,
+        "@{table_sym} = dso_local constant [{} x i32] [",
+        bodies.len()
+    );
     for (i, sym) in bodies.iter().enumerate() {
         let comma = if i + 1 < bodies.len() { "," } else { "" };
         let _ = writeln!(
@@ -4709,12 +4716,18 @@ pub fn tcir_enter_table(
     }
     out += "], align 4\n";
     out += &body::shared_enter(row);
+    out += &body::shared_via(row, existing);
     out
 }
 
 /// Standalone `@tcir_enter` definition (for JIT execution tests that invoke register-form bodies).
 pub fn tcir_enter_only(row: &crate::calls::Row) -> String {
     body::shared_enter(row)
+}
+
+/// Standalone `@tr_via` definition (for JIT execution tests that invoke register-form bodies).
+pub fn tcir_via_only(row: &crate::calls::Row, existing: &str) -> String {
+    body::shared_via(row, existing)
 }
 
 /// Register form for one target, sharing the portable module's resolution and kept entries.
@@ -6367,7 +6380,11 @@ fn emit_with<'a>(
     };
     assert!(
         !chunk_tail
-            || head == format!("define dso_local i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
+            || head
+                == format!(
+                    "define dso_local i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{",
+                    r.pc
+                ),
         "a chunk that jumps to its siblings isn't the plain function: {head}"
     );
     let mut texts: Vec<&mut String> = bodies.iter_mut().map(|(body, _)| body).collect();

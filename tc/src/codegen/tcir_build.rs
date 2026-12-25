@@ -42,8 +42,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// Bumped whenever what goes into an object changes outside the key's inputs, and with the
 /// IR calling convention (runtime exit_kind.rs ABI; 2: EXIT_RET is 0; 3: the call depth at a
 /// fixed offset; 4: the x87 lowering of Rust mode's static plan, rounding decided at translation
-/// time; 5: return word 0 and short cold edge).
-const FORMAT: &[u8] = b"tcir-obj 5";
+/// time; 5: return word 0 and short cold edge; 6: shared `@tr_via` register-form indirect dispatch).
+const FORMAT: &[u8] = b"tcir-obj 6";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
 

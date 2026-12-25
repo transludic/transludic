@@ -309,7 +309,7 @@ fn a_wrapper_calls_the_loops_guarded_callback() {
             (OTHER, method),
         ]);
         for nested in [0, 1] {
-            ctx.func_cache.fill((0, None));
+            ctx.clear_func_cache();
             DISPATCHED.set(0);
             check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
                 let r = &mut ctx.cpu.regs;

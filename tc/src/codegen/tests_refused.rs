@@ -506,6 +506,7 @@ fn stubs(sources: &[PathBuf]) -> String {
             "tcir_fpu_cw_off" => Some(runtime::tcir::tcir_fpu_cw_off),
             "tcir_mmx_off" => Some(runtime::tcir::tcir_mmx_off),
             "tcir_mmx_stride" => Some(runtime::tcir::tcir_mmx_stride),
+            "tcir_func_cache_off" => Some(runtime::tcir::tcir_func_cache_off as u64),
             "tcir_x87_pc_force" => Some(runtime::x87_pc_force() as u64),
             "tcir_max_depth" => Some(runtime::max_depth() as u64),
             "tcir_parallel" | "tcir_after_return" | "tcir_safepoint_requests" => Some(0),

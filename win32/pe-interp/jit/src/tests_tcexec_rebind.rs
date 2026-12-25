@@ -88,7 +88,7 @@ fn rebind(leaf: Asm, shape: &str) {
     };
     for fault in [TRIPS, 0, 1, TRIPS - 1] {
         ctx.funcs = runtime::CodeMap::made(&[(LEAF, old)]);
-        ctx.func_cache.fill((0, None));
+        ctx.clear_func_cache();
         init(&mut ctx, 0);
         ctx.unwinding = false;
         let r = &mut ctx.cpu.regs;
