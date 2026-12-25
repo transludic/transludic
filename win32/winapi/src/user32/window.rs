@@ -1249,6 +1249,11 @@ pub fn DefWindowProcW(
             super::fullscreen::window_pos_changed(_ctx, _hWnd.to_raw(), _lParam);
             return 0;
         }
+        // WM_GETICON / WM_SETICON: Wine: dlls/win32u/defwnd.c get_window_icon / set_window_icon.
+        Err(0x7f) => return super::cursoricon::get_window_icon(_ctx, _hWnd.to_raw(), _wParam),
+        Err(0x80) => {
+            return super::cursoricon::set_window_icon(_ctx, _hWnd.to_raw(), _wParam, _lParam);
+        }
         // WM_NCCALCSIZE: the window rect at lParam (NCCALCSIZE_PARAMS' rgrc[0] with wParam TRUE)
         // becomes the client rect; 0 (Wine: dlls/win32u/defwnd.c default_window_proc ->
         // handle_nc_calc_size, which ignores a NULL rect).

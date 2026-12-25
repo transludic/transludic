@@ -137,40 +137,45 @@ pub fn AttachThreadInput(ctx: &mut Context, idAttach: u32, idAttachTo: u32, fAtt
     }
 }
 
-/// Wine: dlls/user32/cursoricon.c CreateCursor (a cursor from the planes). Cursors aren't drawn
-/// here: a handle of its own that nothing shows (faked), as LoadCursorA's. Strict import gate
-/// (StarCraft's storm.dll): it was a stub returning NULL.
+/// Wine: dlls/user32/cursoricon.c CreateCursor (CreateIconIndirect of combined AND/XOR mask).
 #[win32_derive::dllexport]
 pub fn CreateCursor(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _hInst: HINSTANCE,
-    _xHotSpot: i32,
-    _yHotSpot: i32,
-    _nWidth: i32,
-    _nHeight: i32,
-    _pvANDPlane: Ptr<u8>,
-    _pvXORPlane: Ptr<u8>,
+    xHotSpot: i32,
+    yHotSpot: i32,
+    nWidth: i32,
+    nHeight: i32,
+    pvANDPlane: Ptr<u8>,
+    pvXORPlane: Ptr<u8>,
 ) -> HCURSOR {
-    crate::faked::faked!("user32", "CreateCursor: a handle whose cursor isn't drawn");
-    super::cursoricon::new_cursor_handle()
+    super::cursoricon::create_cursor(
+        ctx,
+        xHotSpot,
+        yHotSpot,
+        nWidth,
+        nHeight,
+        pvANDPlane.addr,
+        pvXORPlane.addr,
+    )
 }
 
-/// Wine: dlls/user32/cursoricon.c CreateIcon (CreateIconIndirect of a mask and color bitmap
-/// made from the planes, hotspot at the centre). Icons aren't drawn here (DrawIcon does
-/// nothing, GetIconInfo is FALSE): a handle of its own, as CreateCursor's (faked).
+/// Wine: dlls/user32/cursoricon.c CreateIcon (CreateIconIndirect of mask and optional color
+/// bitmap from AND/XOR planes, hotspot at the centre).
 #[win32_derive::dllexport]
 pub fn CreateIcon(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _hInstance: u32,
-    _nWidth: i32,
-    _nHeight: i32,
-    _cPlanes: u32,
-    _cBitsPixel: u32,
-    _lpbANDbits: u32,
-    _lpbXORbits: u32,
+    nWidth: i32,
+    nHeight: i32,
+    cPlanes: u32,
+    cBitsPixel: u32,
+    lpbANDbits: u32,
+    lpbXORbits: u32,
 ) -> u32 {
-    crate::faked::faked!("user32", "CreateIcon: a handle whose icon isn't drawn");
-    super::cursoricon::new_cursor_handle()
+    super::cursoricon::create_icon(
+        ctx, nWidth, nHeight, cPlanes, cBitsPixel, lpbANDbits, lpbXORbits,
+    )
 }
 
 // provenance: wine-informed dlls/user32/winhelp.c WinHelpA
