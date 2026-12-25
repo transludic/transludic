@@ -12,6 +12,7 @@ use runtime::Context;
 use crate::RECT;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INVALID_SPI_VALUE: u32 = 1439;
 const SPIF_SENDCHANGE: u32 = 0x0002;
 const WM_SETTINGCHANGE: u32 = 0x001a;
 
@@ -192,6 +193,9 @@ struct SysParams {
     active_wnd_trk_timeout: u32,
     foreground_flash_count: u32,
     caret_width: u32,
+    font_smoothing_type: u32,
+    font_smoothing_contrast: u32,
+    font_smoothing_orientation: u32,
     focus_border_width: u32,
     focus_border_height: u32,
     bool_flags: [bool; 32],
@@ -244,6 +248,10 @@ impl Default for SysParams {
             active_wnd_trk_timeout: 0,
             foreground_flash_count: 3,
             caret_width: 1,
+            // Wine: dlls/win32u/sysparams.c entry_FONTSMOOTHINGTYPE / CONTRAST / ORIENTATION
+            font_smoothing_type: 1,        // FE_FONTSMOOTHINGSTANDARD
+            font_smoothing_contrast: 0,    // FontSmoothingGamma default
+            font_smoothing_orientation: 1, // FE_FONTSMOOTHINGORIENTATIONRGB
             focus_border_width: 1,
             focus_border_height: 1,
             bool_flags,
@@ -343,6 +351,26 @@ fn write_u32(ctx: &mut Context, addr: u32, v: u32) -> bool {
 
 fn write_i32(ctx: &mut Context, addr: u32, v: i32) -> bool {
     write_u32(ctx, addr, v as u32)
+}
+
+/// Write a `cbSize`-prefixed struct of `u32` fields after checking `cbSize == expected_cb`.
+// Wine: dlls/win32u/sysparams.c NtUserSystemParametersInfo (SPI_GETFILTERKEYS, STICKYKEYS, etc.)
+fn write_sized_u32s(ctx: &mut Context, addr: u32, expected_cb: u32, values: &[u32]) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    if read_u32(ctx, addr) != Some(expected_cb) {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(values.len().saturating_mul(4));
+    for &v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    if !crate::guest::write_user(&mut ctx.memory, addr, &bytes) {
+        crate::guest::bad_pointer("SystemParametersInfo", addr);
+        return false;
+    }
+    true
 }
 
 fn bool_flag_slot(action: u32) -> Option<(usize, bool)> {
@@ -718,6 +746,13 @@ fn spi_impl(
                     .is_some()
             }
         }
+        // SPI_GETFILTERKEYS (0x32)
+        // Wine: dlls/win32u/sysparams.c NtUserSystemParametersInfo SPI_GETFILTERKEYS
+        50 => write_sized_u32s(ctx, pvParam, 24, &[24, 0, 0, 0, 0, 0]),
+        // SPI_GETTOGGLEKEYS (0x34)
+        52 => write_sized_u32s(ctx, pvParam, 8, &[8, 0]),
+        // SPI_GETMOUSEKEYS (0x36)
+        54 => write_sized_u32s(ctx, pvParam, 28, &[28, 0, 360, 1000, 0, 0, 0]),
         // SPI_GETSHOWSOUNDS / SPI_SETSHOWSOUNDS
         56 => {
             let v = with_params(|sp| sp.show_sounds);
@@ -728,6 +763,12 @@ fn spi_impl(
             with_params(|sp| sp.show_sounds = uiParam != 0);
             true
         }
+        // SPI_GETSTICKYKEYS (0x3a)
+        58 => write_sized_u32s(ctx, pvParam, 8, &[8, 0]),
+        // SPI_GETACCESSTIMEOUT (0x3c)
+        60 => write_sized_u32s(ctx, pvParam, 12, &[12, 0, 0]),
+        // SPI_GETHIGHCONTRAST (0x42)
+        66 => write_sized_u32s(ctx, pvParam, 12, &[12, 0, 0]),
         // SPI_GETKEYBOARDPREF / SPI_SETKEYBOARDPREF
         68 => {
             let v = with_params(|sp| sp.keyboard_pref);
@@ -746,6 +787,16 @@ fn spi_impl(
         71 => {
             is_setter = true;
             with_params(|sp| sp.screen_reader = uiParam != 0);
+            true
+        }
+        // SPI_GETANIMATION / SPI_SETANIMATION (0x48 / 0x49)
+        72 => write_sized_u32s(ctx, pvParam, 8, &[8, 0]),
+        73 => {
+            is_setter = true;
+            crate::faked::faked!(
+                "user32",
+                "SystemParametersInfo(SPI_SETANIMATION): ignored (returns TRUE as Wine WINE_SPI_WARN)"
+            );
             true
         }
         // SPI_GETFONTSMOOTHING / SPI_SETFONTSMOOTHING
@@ -778,6 +829,12 @@ fn spi_impl(
             is_setter = true;
             with_params(|sp| sp.low_power_active = uiParam != 0);
             true
+        }
+        // SPI_GETDEFAULTINPUTLANG (0x59)
+        // Wine: dlls/win32u/sysparams.c NtUserSystemParametersInfo SPI_GETDEFAULTINPUTLANG
+        89 => {
+            let layout = super::GetKeyboardLayout(ctx, 0);
+            layout != 0 && write_u32(ctx, pvParam, layout)
         }
         // SPI_GETPOWEROFFACTIVE / SPI_SETPOWEROFFACTIVE
         84 => {
@@ -947,6 +1004,26 @@ fn spi_impl(
                 true
             }
         }
+        // SPI_GETFONTSMOOTHINGTYPE / SPI_SETFONTSMOOTHINGTYPE
+        0x200a => {
+            let v = with_params(|sp| sp.font_smoothing_type);
+            write_u32(ctx, pvParam, v)
+        }
+        0x200b => {
+            is_setter = true;
+            with_params(|sp| sp.font_smoothing_type = pvParam);
+            true
+        }
+        // SPI_GETFONTSMOOTHINGCONTRAST / SPI_SETFONTSMOOTHINGCONTRAST
+        0x200c => {
+            let v = with_params(|sp| sp.font_smoothing_contrast);
+            write_u32(ctx, pvParam, v)
+        }
+        0x200d => {
+            is_setter = true;
+            with_params(|sp| sp.font_smoothing_contrast = pvParam);
+            true
+        }
         // SPI_GETFOCUSBORDERWIDTH / HEIGHT
         0x200e => {
             let v = with_params(|sp| sp.focus_border_width);
@@ -964,6 +1041,16 @@ fn spi_impl(
         0x2011 => {
             is_setter = true;
             with_params(|sp| sp.focus_border_height = pvParam);
+            true
+        }
+        // SPI_GETFONTSMOOTHINGORIENTATION / SPI_SETFONTSMOOTHINGORIENTATION
+        0x2012 => {
+            let v = with_params(|sp| sp.font_smoothing_orientation);
+            write_u32(ctx, pvParam, v)
+        }
+        0x2013 => {
+            is_setter = true;
+            with_params(|sp| sp.font_smoothing_orientation = pvParam);
             true
         }
         action => {
@@ -986,7 +1073,7 @@ fn spi_impl(
                     "user32",
                     &format!("SystemParametersInfo: unhandled action {action:#x}"),
                 );
-                crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+                crate::kernel32::set_last_error(ERROR_INVALID_SPI_VALUE);
                 false
             }
         }

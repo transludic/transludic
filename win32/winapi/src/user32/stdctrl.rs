@@ -41,11 +41,13 @@ const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 const WM_CTLCOLORBTN: u32 = 0x0135;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_PRINTCLIENT: u32 = 0x0318;
+const MK_LBUTTON: u32 = 0x0001;
 
 const STM_SETICON: u32 = 0x0170;
 const STM_GETICON: u32 = 0x0171;
@@ -93,6 +95,8 @@ const WS_EX_STATICEDGE: u32 = 0x0002_0000;
 const ODT_BUTTON: u32 = 4;
 const ODT_STATIC: u32 = 5;
 const ODA_DRAWENTIRE: u32 = 1;
+const ODA_SELECT: u32 = 2;
+const ODA_FOCUS: u32 = 4;
 const ODS_SELECTED: u32 = 0x0001;
 const ODS_DISABLED: u32 = 0x0004;
 const ODS_FOCUS: u32 = 0x0010;
@@ -232,6 +236,11 @@ fn forget_button(hwnd: u32) {
     }
 }
 
+/// Current check state (`BST_UNCHECKED` / `BST_CHECKED` / `BST_INDETERMINATE`) for `dialog_canvas`.
+pub(crate) fn button_check_state(hwnd: u32) -> u32 {
+    with_button(hwnd, |b| b.state & 3)
+}
+
 fn has_text_style(style: u32) -> bool {
     matches!(
         style & SS_TYPEMASK,
@@ -256,52 +265,14 @@ fn send_ctlcolor_static(ctx: &mut Context, hwnd: u32, hdc: u32) -> u32 {
     hbrush
 }
 
-/// Draw `hwnd`'s window text into `hdc` inside `rect` with `DrawTextW(format)`.
-fn draw_window_text(
+/// Copy `rect` + `hwnd`'s full UTF-16 text into scratch guest memory (stack when `<= 0x1000`
+/// bytes, otherwise process heap) and invoke `f(ctx, rect_addr, text_addr, utf16_len)`.
+fn with_window_text_rect<R>(
     ctx: &mut Context,
-    hdc: crate::gdi32::HDC,
     hwnd: u32,
     rect: [i32; 4],
-    format: u32,
-) -> i32 {
-    let text = super::state()
-        .windows
-        .borrow()
-        .texts
-        .get(&hwnd)
-        .cloned()
-        .unwrap_or_default();
-    if text.is_empty() {
-        return 0;
-    }
-    let slice = text.get(..text.len().min(0x7e0)).unwrap_or(&[]);
-    let mut bytes = Vec::with_capacity(16usize.saturating_add(slice.len().saturating_mul(2)));
-    for v in rect {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    for &u in slice {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    controls::with_guest_bytes(ctx, &bytes, |ctx, at| {
-        super::DrawTextW(
-            ctx,
-            hdc,
-            at.wrapping_add(16),
-            slice.len() as i32,
-            at,
-            format,
-        )
-    })
-}
-
-/// Measure `hwnd`'s window text width/height using `DrawTextW(format | DT_CALCRECT)`.
-fn measure_window_text(
-    ctx: &mut Context,
-    hdc: crate::gdi32::HDC,
-    hwnd: u32,
-    rect: [i32; 4],
-    format: u32,
-) -> Option<[i32; 4]> {
+    f: impl FnOnce(&mut Context, u32, u32, i32) -> R,
+) -> Option<R> {
     let text = super::state()
         .windows
         .borrow()
@@ -312,30 +283,172 @@ fn measure_window_text(
     if text.is_empty() {
         return None;
     }
+    let build = |slice: &[u16]| {
+        let mut bytes = Vec::with_capacity(16usize.saturating_add(slice.len().saturating_mul(2)));
+        for v in rect {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        for &u in slice {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        bytes
+    };
+    let full_bytes = 16usize.saturating_add(text.len().saturating_mul(2));
+    if full_bytes <= 0x1000 {
+        let bytes = build(&text);
+        return Some(controls::with_guest_bytes(ctx, &bytes, |ctx, at| {
+            f(ctx, at, at.wrapping_add(16), text.len() as i32)
+        }));
+    }
+    if let Some(len_u32) = u32::try_from(full_bytes).ok()
+        && let Some(at) = crate::kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, len_u32)
+            .filter(|&a| a != 0)
+    {
+        let bytes = build(&text);
+        crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
+        let r = f(ctx, at, at.wrapping_add(16), text.len() as i32);
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, at);
+        return Some(r);
+    }
+    crate::faked::faked!(
+        "user32",
+        "stdctrl: long control text truncated to 0x7e0 UTF-16 units when heap scratch allocation fails"
+    );
     let slice = text.get(..text.len().min(0x7e0)).unwrap_or(&[]);
-    let mut bytes = Vec::with_capacity(16usize.saturating_add(slice.len().saturating_mul(2)));
-    for v in rect {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    for &u in slice {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
+    let bytes = build(slice);
     Some(controls::with_guest_bytes(ctx, &bytes, |ctx, at| {
-        super::DrawTextW(
-            ctx,
-            hdc,
-            at.wrapping_add(16),
-            slice.len() as i32,
-            at,
-            format | DT_CALCRECT,
-        );
-        [
-            ctx.memory.read::<i32>(at),
-            ctx.memory.read::<i32>(at.wrapping_add(4)),
-            ctx.memory.read::<i32>(at.wrapping_add(8)),
-            ctx.memory.read::<i32>(at.wrapping_add(12)),
-        ]
+        f(ctx, at, at.wrapping_add(16), slice.len() as i32)
     }))
+}
+
+/// Draw `hwnd`'s window text into `hdc` inside `rect` with `DrawTextW(format)`.
+fn draw_window_text(
+    ctx: &mut Context,
+    hdc: crate::gdi32::HDC,
+    hwnd: u32,
+    rect: [i32; 4],
+    format: u32,
+) -> i32 {
+    with_window_text_rect(ctx, hwnd, rect, |ctx, rect_at, text_at, len| {
+        super::DrawTextW(ctx, hdc, text_at, len, rect_at, format)
+    })
+    .unwrap_or(0)
+}
+
+/// Measure `hwnd`'s window text width/height using `DrawTextW(format | DT_CALCRECT)`.
+fn measure_window_text(
+    ctx: &mut Context,
+    hdc: crate::gdi32::HDC,
+    hwnd: u32,
+    rect: [i32; 4],
+    format: u32,
+) -> Option<[i32; 4]> {
+    with_window_text_rect(ctx, hwnd, rect, |ctx, rect_at, text_at, len| {
+        super::DrawTextW(ctx, hdc, text_at, len, rect_at, format | DT_CALCRECT);
+        [
+            ctx.memory.read::<i32>(rect_at),
+            ctx.memory.read::<i32>(rect_at.wrapping_add(4)),
+            ctx.memory.read::<i32>(rect_at.wrapping_add(8)),
+            ctx.memory.read::<i32>(rect_at.wrapping_add(12)),
+        ]
+    })
+}
+
+/// Draw a 1-pixel alternating dotted focus rectangle inside `r` (Wine: DrawFocusRect).
+fn draw_focus_dots(ctx: &mut Context, hdc: crate::gdi32::HDC, r: [i32; 4]) {
+    let [l, t, rr, b] = r;
+    if rr <= l.saturating_add(1) || b <= t.saturating_add(1) {
+        return;
+    }
+    let col = <crate::gdi32::COLORREF as crate::FromABIParam>::from_abi(super::GetSysColor(
+        ctx,
+        COLOR_WINDOWFRAME,
+    ));
+    let x1 = rr.saturating_sub(1);
+    let y1 = b.saturating_sub(1);
+    let max_span = 4096i32;
+    let x_end = x1.min(l.saturating_add(max_span));
+    let y_end = y1.min(t.saturating_add(max_span));
+    let mut x = l;
+    while x <= x_end {
+        if (x.wrapping_sub(l) & 1) == 0 {
+            crate::gdi32::SetPixel(ctx, hdc, x, t, col);
+            crate::gdi32::SetPixel(ctx, hdc, x, y1, col);
+        }
+        x = x.saturating_add(1);
+    }
+    let mut y = t.saturating_add(1);
+    while y < y_end {
+        if (y.wrapping_sub(t) & 1) == 0 {
+            crate::gdi32::SetPixel(ctx, hdc, l, y, col);
+            crate::gdi32::SetPixel(ctx, hdc, x1, y, col);
+        }
+        y = y.saturating_add(1);
+    }
+}
+
+/// Draw a 13x13 circular radio-button indicator in `rbox` (distinct from a square checkbox).
+fn draw_radio_indicator(
+    ctx: &mut Context,
+    hdc: crate::gdi32::HDC,
+    rbox: [i32; 4],
+    bg_br: u32,
+    mark_br: Option<u32>,
+) {
+    // Horizontal insets for each row of a 13x13 circle.
+    const OUTER: [i32; 13] = [4, 2, 1, 1, 0, 0, 0, 0, 0, 1, 1, 2, 4];
+    const INNER: [i32; 13] = [0, 4, 2, 2, 1, 1, 1, 1, 1, 2, 2, 4, 0];
+    let x0 = rbox[0];
+    let y0 = rbox[1];
+    let shadow = super::GetSysColorBrush(ctx, COLOR_3DSHADOW);
+    let hilight = super::GetSysColorBrush(ctx, COLOR_3DHILIGHT);
+    for (row, &ins) in OUTER.iter().enumerate() {
+        let y = y0.saturating_add(row as i32);
+        let lx = x0.saturating_add(ins);
+        let rx = x0.saturating_add(13i32.saturating_sub(ins));
+        let mid = x0.saturating_add(13i32.saturating_sub(row as i32));
+        if lx < mid.min(rx) {
+            controls::fill(ctx, hdc, [lx, y, mid.min(rx), y.saturating_add(1)], shadow);
+        }
+        if mid.max(lx) < rx {
+            controls::fill(ctx, hdc, [mid.max(lx), y, rx, y.saturating_add(1)], hilight);
+        }
+    }
+    for (row, &ins) in INNER.iter().enumerate() {
+        if row == 0 || row == 12 {
+            continue;
+        }
+        let y = y0.saturating_add(row as i32);
+        let lx = x0.saturating_add(ins);
+        let rx = x0.saturating_add(13i32.saturating_sub(ins));
+        controls::fill(ctx, hdc, [lx, y, rx, y.saturating_add(1)], bg_br);
+    }
+    if let Some(mark) = mark_br {
+        for (dy, (xl, xr)) in [
+            (4, (5, 8)),
+            (5, (4, 9)),
+            (6, (4, 9)),
+            (7, (4, 9)),
+            (8, (5, 8)),
+        ] {
+            let y = y0.saturating_add(dy);
+            controls::fill(
+                ctx,
+                hdc,
+                [
+                    x0.saturating_add(xl),
+                    y,
+                    x0.saturating_add(xr),
+                    y.saturating_add(1),
+                ],
+                mark,
+            );
+        }
+    }
 }
 
 /// Draw a 1-pixel 2-colour rectangular frame (`tl` top/left, `br` bottom/right).
@@ -1178,6 +1291,9 @@ fn button_paint_dc(ctx: &mut Context, hwnd: u32, hdc: crate::gdi32::HDC, style: 
                 crate::gdi32::SetBkMode(ctx, hdc, old_bk);
                 crate::gdi32::SetTextColor(ctx, hdc, old_c);
             }
+            if state & BST_FOCUS != 0 {
+                draw_focus_dots(ctx, hdc, inset_rect(rc, 3));
+            }
         }
     } else if matches!(
         btn_type,
@@ -1215,16 +1331,22 @@ fn button_paint_dc(ctx: &mut Context, hwnd: u32, hdc: crate::gdi32::HDC, style: 
                 COLOR_3DFACE
             };
             let bg_br = super::GetSysColorBrush(ctx, bg_col);
-            controls::fill(ctx, hdc, rbox, bg_br);
-            draw_bevel(ctx, hdc, rbox, COLOR_3DSHADOW, COLOR_3DHILIGHT);
-            if state & (BST_CHECKED | BST_INDETERMINATE) != 0 {
+            let mark_br = (state & (BST_CHECKED | BST_INDETERMINATE) != 0).then(|| {
                 let mark_col = if enabled && state & BST_INDETERMINATE == 0 {
                     COLOR_BTNTEXT
                 } else {
                     COLOR_3DSHADOW
                 };
-                let mark_br = super::GetSysColorBrush(ctx, mark_col);
-                controls::fill(ctx, hdc, inset_rect(rbox, 3), mark_br);
+                super::GetSysColorBrush(ctx, mark_col)
+            });
+            if matches!(btn_type, BS_RADIOBUTTON | BS_AUTORADIOBUTTON) {
+                draw_radio_indicator(ctx, hdc, rbox, bg_br, mark_br);
+            } else {
+                controls::fill(ctx, hdc, rbox, bg_br);
+                draw_bevel(ctx, hdc, rbox, COLOR_3DSHADOW, COLOR_3DHILIGHT);
+                if let Some(mark) = mark_br {
+                    controls::fill(ctx, hdc, inset_rect(rbox, 3), mark);
+                }
             }
             let col = super::GetSysColor(
                 ctx,
@@ -1239,6 +1361,9 @@ fn button_paint_dc(ctx: &mut Context, hwnd: u32, hdc: crate::gdi32::HDC, style: 
             draw_window_text(ctx, hdc, hwnd, rtext, text_format(false));
             crate::gdi32::SetBkMode(ctx, hdc, old_bk);
             crate::gdi32::SetTextColor(ctx, hdc, old_c);
+            if state & BST_FOCUS != 0 {
+                draw_focus_dots(ctx, hdc, rtext);
+            }
         }
     } else if btn_type == BS_GROUPBOX {
         let mut hbrush = send_ctlcolor_static(ctx, hwnd, hdc.to_raw());
@@ -1310,6 +1435,20 @@ fn button_paint_dc(ctx: &mut Context, hwnd: u32, hdc: crate::gdi32::HDC, style: 
     }
     if let Some(old) = old_font {
         crate::gdi32::SelectObject(ctx, hdc, old);
+    }
+}
+
+/// Repaint a visible button immediately (Wine: dlls/user32/button.c paint_button) and mark its
+/// client area invalid so pending paint loops also observe the update.
+fn button_paint_now(ctx: &mut Context, hwnd: u32, style: u32, action: u32) {
+    let h = HWND::from_raw(hwnd);
+    if super::IsWindowVisible(ctx, h) {
+        let hdc = super::GetDC(ctx, h);
+        if !hdc.is_null() {
+            button_paint_dc(ctx, hwnd, hdc, style, action);
+            super::ReleaseDC(ctx, h, hdc);
+        }
+        super::InvalidateRect(ctx, h, Ptr::new(0), false);
     }
 }
 
@@ -1400,6 +1539,19 @@ pub(crate) fn button_proc(
             }
             0
         }
+        WM_ENABLE => {
+            button_paint_now(ctx, hwnd, style, ODA_DRAWENTIRE);
+            0
+        }
+        WM_SETTEXT => {
+            let r = def(ctx, hwnd, msg, w, l, wide);
+            if btn_type == BS_GROUPBOX {
+                super::InvalidateRect(ctx, h, Ptr::new(0), true);
+            } else {
+                button_paint_now(ctx, hwnd, style, ODA_DRAWENTIRE);
+            }
+            r
+        }
         WM_SETFONT => {
             with_button(hwnd, |b| b.font = w);
             if l != 0 {
@@ -1413,6 +1565,7 @@ pub(crate) fn button_proc(
                 b.state |= BST_FOCUS;
                 b.state
             });
+            button_paint_now(ctx, hwnd, style, ODA_FOCUS);
             if style & BS_NOTIFY != 0 {
                 controls::notify(ctx, hwnd, BN_SETFOCUS);
             }
@@ -1429,6 +1582,7 @@ pub(crate) fn button_proc(
                 b.state &= !BST_FOCUS;
                 prev
             });
+            button_paint_now(ctx, hwnd, style, ODA_FOCUS);
             if (st & BUTTON_BTNPRESSED != 0) && super::GetCapture(ctx).to_raw() == hwnd {
                 super::ReleaseCapture(ctx);
             }
@@ -1436,6 +1590,16 @@ pub(crate) fn button_proc(
                 controls::notify(ctx, hwnd, BN_KILLFOCUS);
             }
             super::InvalidateRect(ctx, h, Ptr::new(0), false);
+            0
+        }
+        WM_MOUSEMOVE => {
+            if (w & MK_LBUTTON != 0) && super::GetCapture(ctx).to_raw() == hwnd {
+                let (cw, ch) = controls::client(hwnd);
+                let x = (l & 0xffff) as u16 as i16 as i32;
+                let y = (l >> 16) as u16 as i16 as i32;
+                let inside = x >= 0 && y >= 0 && x < cw && y < ch;
+                super::wnd::send_message(ctx, hwnd, BM_SETSTATE, u32::from(inside), 0);
+            }
             0
         }
         WM_LBUTTONDBLCLK => {
@@ -1576,20 +1740,30 @@ pub(crate) fn button_proc(
                     }
                 });
             }
-            with_button(hwnd, |b| {
+            let changed = with_button(hwnd, |b| {
+                let prev = b.state & 3;
                 b.state = (b.state & !3) | val;
+                prev != val
             });
+            if changed {
+                button_paint_now(ctx, hwnd, style, ODA_SELECT);
+            }
             0
         }
         BM_GETSTATE => with_button(hwnd, |b| b.state),
         BM_SETSTATE => {
-            with_button(hwnd, |b| {
+            let changed = with_button(hwnd, |b| {
+                let was = b.state & BST_PUSHED != 0;
                 if w != 0 {
                     b.state |= BST_PUSHED;
                 } else {
                     b.state &= !BST_PUSHED;
                 }
+                was != (w != 0)
             });
+            if changed {
+                button_paint_now(ctx, hwnd, style, ODA_SELECT);
+            }
             0
         }
         WM_NCHITTEST => {

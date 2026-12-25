@@ -1549,6 +1549,9 @@ fn send_destroy_message(ctx: &mut Context, hwnd: u32, depth: u32) {
     // The active window being destroyed: another is activated first (Wine: dlls/win32u/window.c
     // send_destroy_message, activate_other_window).
     super::activate::leaving(ctx, hwnd);
+    // Delayed-render clipboard owner gets WM_RENDERALLFORMATS before WM_DESTROY (Wine:
+    // dlls/win32u/clipboard.c release_clipboard_owner).
+    super::extra::render_clipboard_on_destroy(ctx, hwnd);
     send_message(ctx, hwnd, WM_DESTROY, 0, 0);
     for child in windows_with(hwnd, |w| w.parent) {
         if child != hwnd {

@@ -2167,7 +2167,14 @@ pub fn SetCursor(_ctx: &mut Context, hCursor: u32) -> u32 {
 pub fn GetCursor(_ctx: &mut Context) -> u32 {
     const IDC_WAIT: u32 = 32514;
     if !HAS_SET_CURSOR.load(std::sync::atomic::Ordering::Relaxed) {
-        return 0xc_0000 | IDC_WAIT; // (resource.rs LoadCursorA's handle for it)
+        return super::cursoricon::intern_standin(
+            0,
+            Some(super::cursoricon::StandInName::Id(IDC_WAIT)),
+            false,
+            0,
+            0,
+            IDC_WAIT,
+        );
     }
     CURSOR.load(std::sync::atomic::Ordering::Relaxed)
 }

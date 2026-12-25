@@ -1,5 +1,5 @@
-//! Regression test for C36: PostMessage to a window whose owning thread has ended (or
-//! has not started) returns FALSE with ERROR_INVALID_THREAD_ID instead of silently
+//! Regression test for C36 / R29: PostMessage to a window whose owning thread has ended (or
+//! has not started) returns FALSE with ERROR_INVALID_WINDOW_HANDLE (1400) instead of silently
 //! dropping the message while reporting TRUE.
 
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
 };
 
 const WM_CLOSE: u32 = 0x0010;
-const ERROR_INVALID_THREAD_ID: u32 = 1444;
+const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 
 #[test]
 fn post_message_to_window_of_dead_thread_returns_false() {
@@ -51,14 +51,14 @@ fn post_message_to_window_of_dead_thread_returns_false() {
                 !PostMessageA(ctx, HWND::from_raw(hwnd), WM_CLOSE, 0, 0),
                 "PostMessage to a window whose thread is gone must return FALSE"
             );
-            assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_THREAD_ID);
+            assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_WINDOW_HANDLE);
 
             crate::kernel32::set_last_error(0);
             assert!(
                 !PostMessageW(ctx, HWND::from_raw(hwnd), WM_CLOSE, 0, 0),
                 "PostMessageW to a window whose thread is gone must return FALSE"
             );
-            assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_THREAD_ID);
+            assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_WINDOW_HANDLE);
         },
     );
 }

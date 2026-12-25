@@ -2401,7 +2401,7 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
         return false;
     }
     if !try_post_message(hWnd, msg, w, l) {
-        crate::kernel32::set_last_error(1444); // ERROR_INVALID_THREAD_ID
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return false;
     }
     true
