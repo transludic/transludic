@@ -499,21 +499,14 @@ fn mci_sysinfo_string(
                     "mciSendStringA sysinfo quantity: no MCI drivers installed (returns 0)"
                 );
             }
-            if ret_buf != 0 {
-                if ret_len < 2 {
-                    return (MCIERR_PARAM_OVERFLOW, false);
-                }
-                if !crate::guest::write_bytes(&mut ctx.memory, ret_buf, b"0\0") {
-                    crate::guest::bad_pointer("mciSendStringA lpstrReturnString", ret_buf);
-                    return (MCIERR_PARAM_OVERFLOW, false);
-                }
-                if notify {
-                    crate::faked::faked!(
-                        "winmm",
-                        "mciSendStringA sysinfo: notify flag (MM_MCINOTIFY) is ignored"
-                    );
-                }
-                return (0, true);
+            // Wine: dlls/winmm/mci.c MCI_SysInfo / tests/mci.c:1164: NULL return buffer or a
+            // buffer too small for "0\0" returns MCIERR_PARAM_OVERFLOW.
+            if ret_buf == 0 || ret_len < 2 {
+                return (MCIERR_PARAM_OVERFLOW, false);
+            }
+            if !crate::guest::write_bytes(&mut ctx.memory, ret_buf, b"0\0") {
+                crate::guest::bad_pointer("mciSendStringA lpstrReturnString", ret_buf);
+                return (MCIERR_PARAM_OVERFLOW, false);
             }
             if notify {
                 crate::faked::faked!(
@@ -521,7 +514,7 @@ fn mci_sysinfo_string(
                     "mciSendStringA sysinfo: notify flag (MM_MCINOTIFY) is ignored"
                 );
             }
-            (0, false)
+            (0, true)
         }
     }
 }
