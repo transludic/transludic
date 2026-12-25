@@ -264,3 +264,53 @@ fn m13_thread_exit_releases_errorinfo_and_m14_unreadable_setters() {
         },
     );
 }
+
+#[test]
+fn x8_x15_real_thread_return_releases_errorinfo() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::x8_x15_real_thread_return_releases_errorinfo"
+        ),
+        || {
+            let mut ctx = crate::test_util::context_of(0x200_0000);
+            crate::kernel32::init_state(0x40_0000, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x60_0000, 0x20_0000);
+            crate::crash::set_context(&ctx);
+            let first = crate::kernel32::first_thread_object(ctx.thread_id);
+            crate::kernel32::lock().objects.add(first);
+            crate::gil::install();
+            register_errorinfo();
+
+            let out = 0x50_0000u32;
+            let iid = 0x50_0020u32;
+            assert_eq!(CreateErrorInfo(&mut ctx, out), S_OK);
+            let create = ctx.memory.read::<u32>(out);
+            ctx.memory.write::<[u8; 16]>(iid, IID_IERRORINFO);
+            assert_eq!(
+                ICreateErrorInfo::QueryInterface(&mut ctx, create, iid, out),
+                S_OK
+            );
+            let err = ctx.memory.read::<u32>(out);
+            assert_eq!(ICreateErrorInfo::Release(&mut ctx, create), 1);
+
+            let (handle, _) = crate::kernel32::lock().create_thread(
+                &mut ctx,
+                "errinfo-return-worker".into(),
+                false,
+                move |ctx| {
+                    assert_eq!(SetErrorInfo(ctx, 0, err), S_OK);
+                    // Return normally without ExitThread or GetErrorInfo.
+                },
+            );
+            assert_eq!(
+                crate::kernel32::WaitForSingleObject(&mut ctx, handle, 5000),
+                0
+            );
+            crate::kernel32::CloseHandle(&mut ctx, handle);
+
+            // Thread return must have released the thread slot's reference so only our ref remains.
+            assert_eq!(IErrorInfo::Release(&mut ctx, err), 0);
+        },
+    );
+}

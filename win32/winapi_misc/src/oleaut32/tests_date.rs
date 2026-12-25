@@ -173,6 +173,18 @@ fn system_time_and_dos_datetime_conversions() {
     assert_eq!(ctx.memory.read::<u16>(st_addr + 10), 0);
     assert_eq!(ctx.memory.read::<u16>(st_addr + 12), 1);
 
+    // X7: exact half-seconds near day 45000 round up to the next whole second (matching Wine's
+    // 1e-11 day epsilon compensation in VarUdateFromDate).
+    for s in 0u32..500 {
+        let dt = 45_000.0 + (f64::from(s) + 0.5) / 86_400.0;
+        assert_eq!(VariantTimeToSystemTime(&mut ctx, dt, st_addr), 1);
+        let h = u32::from(ctx.memory.read::<u16>(st_addr + 8));
+        let m = u32::from(ctx.memory.read::<u16>(st_addr + 10));
+        let sec = u32::from(ctx.memory.read::<u16>(st_addr + 12));
+        let got = h * 3_600 + m * 60 + sec;
+        assert_eq!(got, s + 1, "day 45000 + ({s} + 0.5)/86400");
+    }
+
     // DosDateTimeToVariantTime / VariantTimeToDosDateTime.
     let mk_dos_date =
         |d: u16, m: u16, y: u16| (d & 0x1f) | ((m & 0xf) << 5) | (((y - 1980) & 0x7f) << 9);

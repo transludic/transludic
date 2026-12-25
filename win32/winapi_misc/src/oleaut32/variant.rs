@@ -10,8 +10,7 @@ use super::safearray::{
 };
 use super::variant_ops::VariantCopyInd;
 use super::{
-    alloc_bstr_str, ordinal6, ordinal9, ordinal10, ordinal149, ordinal150, read_bstr_cstr,
-    valid_vartype,
+    alloc_bstr_str, ordinal6, ordinal9, ordinal149, ordinal150, read_bstr_cstr, valid_vartype,
 };
 
 const S_OK: u32 = 0;
@@ -53,7 +52,14 @@ const VARIANT_TRUE: i16 = -1;
 const VARIANT_FALSE: i16 = 0;
 const VARIANT_NOVALUEPROP: u16 = 0x0001;
 const VARIANT_ALPHABOOL: u16 = 0x0002;
+const VARIANT_NOUSEROVERRIDE: u16 = 0x0004;
+const VARIANT_CALENDAR_HIJRI: u16 = 0x0008;
 const VARIANT_LOCALBOOL: u16 = 0x0010;
+const VARIANT_CALENDAR_THAI: u16 = 0x0020;
+const VARIANT_CALENDAR_GREGORIAN: u16 = 0x0040;
+const VARIANT_USE_NLS: u16 = 0x0080;
+const VARIANT_CALENDAR_MASK: u16 =
+    VARIANT_CALENDAR_HIJRI | VARIANT_CALENDAR_THAI | VARIANT_CALENDAR_GREGORIAN;
 
 fn rd16(ctx: &Context, at: u32) -> Option<u16> {
     crate::guest::user_bytes(&ctx.memory, at, 2)
@@ -267,14 +273,30 @@ enum Scalar {
 // Wine: dlls/oleaut32/vartype.c VARIANT_BstrFromReal
 pub(super) fn format_real_bstr(val: f64, sig_digits: usize) -> String {
     if !val.is_finite() {
-        return format!("{val}");
+        // Wine dlls/oleaut32/vartype.c VARIANT_BstrFromReal delegates to UCRT _swprintf_l("%.*G")
+        // (dlls/msvcrt/printf.h pf_output_special_fp): "INF", "-INF", "NAN", "-NAN(IND)".
+        if val.is_nan() {
+            return if val.is_sign_negative() {
+                "-NAN(IND)".to_string()
+            } else {
+                "NAN".to_string()
+            };
+        }
+        return if val.is_sign_negative() {
+            "-INF".to_string()
+        } else {
+            "INF".to_string()
+        };
     }
     if val == 0.0 {
         return "0".to_string();
     }
     let prec = sig_digits.max(1);
     let neg = val.is_sign_negative();
-    let sci = format!("{:E}", val.abs());
+    // Format enough exact decimal digits (81 sig digits, well past the worst-case binary64
+    // distance to a 15-digit midpoint) so we round half-up ONCE at `prec` without double-rounding
+    // from Rust's 17-digit shortest form.
+    let sci = format!("{:.80E}", val.abs());
     let Some((mant_str, exp_str)) = sci.split_once('E') else {
         return sci;
     };
@@ -731,12 +753,10 @@ pub fn VariantChangeTypeEx(
         if pvargDest == pvargSrc && orig_src_vt & VT_BYREF == 0 {
             return S_OK;
         }
-        if orig_src_vt & VT_BYREF == 0 {
-            return ordinal10(ctx, pvargDest, pvargSrc);
-        }
-        // Source was VT_BYREF of same type: make a full owned copy into a separate temporary
-        // first (VariantCopyInd) so a VT_BYREF pointing into pvargDest's own BSTR/interface
-        // slot isn't freed before it is copied.
+        // Always make a full owned copy into a separate temporary first (matching Wine
+        // VariantCopyInd into vSrcDeref) before clearing pvargDest, so neither a VT_BYREF
+        // pointing into pvargDest nor a by-value source inside pvargDest's own SAFEARRAY
+        // can be freed before it is copied (M1, X2).
         let Some(tmp) = crate::kernel32::lock()
             .process_heap
             .try_alloc(&mut ctx.memory, 16)
@@ -804,8 +824,34 @@ pub fn VariantChangeTypeEx(
         return commit_dest(ctx, pvargDest, make_var(vt, bits), |_| {});
     }
 
-    // Log once when a non-English LCID is passed to a string-formatting or string-parsing coercion.
-    if is_non_english_lcid(lcid) && (src_vt == VT_BSTR || vt == VT_BSTR) {
+    // Log once when ignored flags or a non-English LCID (for real/date/currency string
+    // conversions where locale actually changes formatting/parsing) are passed (X12).
+    if (wFlags & VARIANT_USE_NLS) != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VariantChangeTypeEx: VARIANT_USE_NLS flag ignored"
+        );
+    }
+    if (wFlags & VARIANT_NOUSEROVERRIDE) != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VariantChangeTypeEx: VARIANT_NOUSEROVERRIDE flag ignored"
+        );
+    }
+    if (wFlags & VARIANT_CALENDAR_MASK) != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VariantChangeTypeEx: VARIANT_CALENDAR_* flag ignored"
+        );
+    }
+    if is_non_english_lcid(lcid)
+        && (src_vt == VT_BSTR || vt == VT_BSTR)
+        && (matches!(src_vt, VT_R4 | VT_R8 | VT_DATE | VT_CY)
+            || matches!(vt, VT_R4 | VT_R8 | VT_DATE | VT_CY))
+    {
         crate::faked::faked!(
             kind: "flag",
             "oleaut32",
@@ -822,6 +868,18 @@ pub fn VariantChangeTypeEx(
         return commit_dest(ctx, pvargDest, make_var(VT_BSTR, u64::from(bstr)), |ctx| {
             ordinal6(ctx, bstr);
         });
+    }
+
+    // Unimplemented target types must log and refuse BEFORE reading/parsing the source so
+    // non-numeric date strings ("1/1/2001" -> VT_DATE) and interface conversions
+    // (VT_UNKNOWN -> VT_DISPATCH) are never refused silently (X3).
+    if matches!(vt, VT_CY | VT_DATE | VT_DECIMAL | VT_DISPATCH | VT_UNKNOWN) {
+        crate::faked::faked!(
+            kind: "refused",
+            "oleaut32",
+            "VariantChangeTypeEx: coercion to VT_CY/VT_DATE/VT_DECIMAL/VT_DISPATCH/VT_UNKNOWN not implemented"
+        );
+        return DISP_E_TYPEMISMATCH;
     }
 
     // Source is VT_BSTR -> numeric target: dispatch directly to Wine's VarParseNumFromStr +
@@ -915,14 +973,6 @@ pub fn VariantChangeTypeEx(
                 Scalar::Bool(b) => b != 0,
             };
             u64::from((if b { VARIANT_TRUE } else { VARIANT_FALSE }) as u16)
-        }
-        VT_CY | VT_DATE | VT_DECIMAL | VT_DISPATCH | VT_UNKNOWN => {
-            crate::faked::faked!(
-                kind: "refused",
-                "oleaut32",
-                "VariantChangeTypeEx: coercion to VT_CY/VT_DATE/VT_DECIMAL/VT_DISPATCH/VT_UNKNOWN not implemented"
-            );
-            return DISP_E_TYPEMISMATCH;
         }
         _ => return DISP_E_TYPEMISMATCH,
     };

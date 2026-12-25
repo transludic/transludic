@@ -171,7 +171,13 @@ pub(super) fn udate_from_date(date_in: f64) -> Result<UDate, u32> {
     }
 
     let mut whole_days = date_in.trunc() as i32;
-    let frac_day = date_in.fract().abs();
+    // Wine dlls/oleaut32/variant.c VarUdateFromDate adds 1e-11 of a day before splitting time
+    // (omitting it if the sum reaches 1.0) so exact half-seconds on large day counts do not
+    // round down from IEEE-754 representation drift (X7).
+    let mut frac_day = date_in.fract().abs() + 1e-11;
+    if frac_day >= 1.0 {
+        frac_day -= 1e-11;
+    }
     let mut secs = (frac_day * 86_400.0).round() as u32;
     if secs >= 86_400 {
         if whole_days < DATE_MAX_DAYS {

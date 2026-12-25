@@ -11,7 +11,6 @@ use super::safearray::SafeArrayCopy;
 use super::variant::VariantChangeTypeEx;
 use super::{
     alloc_bstr_str, ordinal6, ordinal9, ordinal10, ordinal149, ordinal150, read_bstr_cstr,
-    read_bstr_string,
 };
 
 const S_OK: u32 = 0;

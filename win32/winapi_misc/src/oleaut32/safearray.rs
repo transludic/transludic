@@ -268,13 +268,15 @@ fn clear_elements(ctx: &mut Context, call: &str, psa: u32, d: Desc, start: u32) 
             refuse_records();
             return S_OK;
         }
+        if d.cb == 0 {
+            crate::guest::bad_pointer(call, d.data);
+            return E_INVALIDARG;
+        }
         let Some(total_bytes) = cells.checked_mul(d.cb) else {
             crate::guest::bad_pointer(call, d.data);
             return E_INVALIDARG;
         };
-        if total_bytes != 0
-            && crate::guest::user_bytes(&ctx.memory, d.data, total_bytes as usize).is_none()
-        {
+        if crate::guest::user_bytes(&ctx.memory, d.data, total_bytes as usize).is_none() {
             crate::guest::bad_pointer(call, d.data);
             return E_INVALIDARG;
         }
@@ -709,6 +711,18 @@ fn put(ctx: &mut Context, psa: u32, d: Desc, dest: u32, pvData: u32) -> u32 {
         if rec == 0 {
             return refuse_records();
         }
+        if d.cb == 0 {
+            crate::guest::bad_pointer("SafeArrayPutElement", dest);
+            return E_INVALIDARG;
+        }
+        if crate::guest::user_bytes(&ctx.memory, pvData, d.cb as usize).is_none() {
+            crate::guest::bad_pointer("SafeArrayPutElement", pvData);
+            return E_INVALIDARG;
+        }
+        if crate::guest::user_bytes(&ctx.memory, dest, d.cb as usize).is_none() {
+            crate::guest::bad_pointer("SafeArrayPutElement", dest);
+            return E_INVALIDARG;
+        }
         // Wine: dlls/oleaut32/safearray.c SafeArrayPutElement (IRecordInfo::RecordCopy).
         crate::ole32::guest_method(ctx, rec, 1, &[]);
         let hr = crate::ole32::guest_method(ctx, rec, 5, &[pvData, dest]).unwrap_or(E_INVALIDARG);
@@ -784,6 +798,18 @@ fn get(ctx: &mut Context, psa: u32, d: Desc, src: u32, pvData: u32) -> u32 {
         let rec = record_info(ctx, psa);
         if rec == 0 {
             return refuse_records();
+        }
+        if d.cb == 0 {
+            crate::guest::bad_pointer("SafeArrayGetElement", src);
+            return E_INVALIDARG;
+        }
+        if crate::guest::user_bytes(&ctx.memory, src, d.cb as usize).is_none() {
+            crate::guest::bad_pointer("SafeArrayGetElement", src);
+            return E_INVALIDARG;
+        }
+        if crate::guest::user_bytes(&ctx.memory, pvData, d.cb as usize).is_none() {
+            crate::guest::bad_pointer("SafeArrayGetElement", pvData);
+            return E_INVALIDARG;
         }
         // Wine: dlls/oleaut32/safearray.c SafeArrayGetElement (IRecordInfo::RecordCopy).
         crate::ole32::guest_method(ctx, rec, 1, &[]);
@@ -1089,6 +1115,10 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
         if rec == 0 {
             return refuse_records();
         }
+        if sd.cb == 0 {
+            crate::guest::bad_pointer(call, sd.data);
+            return E_INVALIDARG;
+        }
         let Some(total_bytes) = cells.checked_mul(sd.cb) else {
             crate::guest::bad_pointer(call, sd.data);
             return E_INVALIDARG;
@@ -1129,7 +1159,7 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
                 dd.data.wrapping_add(step(i, 16)),
             );
             let hr = super::ordinal10(ctx, t, s);
-            if hr != S_OK {
+            if hr & 0x8000_0000 != 0 {
                 log::warn!("{call}: VariantCopy of element {i} failed: {hr:#x}");
             }
         }
