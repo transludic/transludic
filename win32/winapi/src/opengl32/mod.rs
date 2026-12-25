@@ -682,8 +682,10 @@ pub fn glGetError(_ctx: &mut Context) -> u32 {
             return 0;
         }
         let le = list::take_error();
-        let ge = crate::gl::exports::glGetError(_ctx);
-        return if le != 0 { le } else { ge };
+        if le != 0 {
+            return le;
+        }
+        return crate::gl::exports::glGetError(_ctx);
     }
     // The GL 1.x front's error flag (list.rs; GL 1.1 spec 2.5).
     list::get_error()

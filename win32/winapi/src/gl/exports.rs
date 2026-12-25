@@ -1155,10 +1155,20 @@ pub fn glDrawRangeElementsEXT(
 ) {
     glDrawElements(ctx, mode, count, ty, indices)
 }
+fn set_multi_draw_error(code: u32) {
+    if crate::gl::active() {
+        w(|f| f.set_error(code));
+    } else {
+        crate::opengl32::list::error(code);
+    }
+}
 /// OpenGL 1.4 spec 2.8 / Mesa: main/draw.c _mesa_MultiDrawArrays.
 pub fn glMultiDrawArrays(ctx: &mut Context, mode: u32, first: u32, count: u32, drawcount: u32) {
+    if !crate::opengl32::list::outside_begin_end() {
+        return;
+    }
     if (drawcount as i32) < 0 {
-        return w(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
+        return set_multi_draw_error(0x0501); // GL_INVALID_VALUE
     }
     if drawcount == 0 {
         return;
@@ -1183,7 +1193,7 @@ pub fn glMultiDrawArrays(ctx: &mut Context, mode: u32, first: u32, count: u32, d
         if (c as i32) > 0 {
             crate::opengl32::glDrawArrays(ctx, mode, f as i32, c as i32);
         } else if (c as i32) < 0 {
-            w(|fr| fr.set_error(0x0501));
+            set_multi_draw_error(0x0501);
         }
     }
 }
@@ -1196,8 +1206,11 @@ pub fn glMultiDrawElements(
     indices: u32,
     drawcount: u32,
 ) {
+    if !crate::opengl32::list::outside_begin_end() {
+        return;
+    }
     if (drawcount as i32) < 0 {
-        return w(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
+        return set_multi_draw_error(0x0501); // GL_INVALID_VALUE
     }
     if drawcount == 0 {
         return;
@@ -1222,7 +1235,7 @@ pub fn glMultiDrawElements(
         if (c as i32) > 0 {
             crate::opengl32::glDrawElements(ctx, mode, c as i32, ty, p);
         } else if (c as i32) < 0 {
-            w(|fr| fr.set_error(0x0501));
+            set_multi_draw_error(0x0501);
         }
     }
 }

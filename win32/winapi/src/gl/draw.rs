@@ -773,15 +773,10 @@ impl Front {
 
         let (fw, fh) = (self.w.max(1) as f32, self.h.max(1) as f32);
         let ndc = |v: f32, sz: f32| v * 2.0 / sz - 1.0;
-        let [lo, hi] = [
-            self.st.depth_range[0].clamp(0.0, 1.0),
-            self.st.depth_range[1].clamp(0.0, 1.0),
-        ];
-        let zc = if hi > lo {
-            ((rz - lo) * 2.0 / (hi - lo) - 1.0).clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
+        // GL 1.1 spec 3.6.4: DrawPixels uses the current raster position's window z directly
+        // (already mapped through glDepthRange, including inverted near > far, by glRasterPos).
+        // With a [0, 1] viewport depth range, gl_pos maps zc -> (zc + 1) * 0.5 == rz.
+        let zc = rz.clamp(0.0, 1.0) * 2.0 - 1.0;
         let (ax, ay, bx, by) = (ndc(x0, fw), ndc(y0, fh), ndc(x1, fw), ndc(y1, fh));
         let verts: [[f32; 8]; 6] = [
             [ax, ay, zc, 1.0, 0.0, 0.0, 0.0, 1.0],
@@ -808,8 +803,8 @@ impl Front {
             0.0f32.to_bits(),
             fw.to_bits(),
             fh.to_bits(),
-            lo.min(hi).to_bits(),
-            hi.max(lo).to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
         ];
         if self.core.cur.viewport != Some(vp) {
             self.core.emit(Op::Viewport, &vp);

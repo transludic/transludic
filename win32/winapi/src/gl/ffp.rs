@@ -329,19 +329,21 @@ fn gl_comb_a(f: u32, a0: f32, a1: f32, a2: f32) -> f32 {
         default: { return a0; }
     }
 }
-fn gl_apply_unit(t_raw: vec4f, env: vec4f, cfg: vec4f, prim: vec4f, prev: vec4f, texs: array<vec4f, 8>) -> vec4f {
+fn gl_swizzle_base(t_raw: vec4f, cfg: vec4f) -> vec4f {
+    let base = (u32(cfg.x) >> 12u) & 7u;
+    if (base == 1u) { return vec4f(t_raw.rgb, 1.0); }
+    else if (base == 2u) { return vec4f(0.0, 0.0, 0.0, t_raw.a); }
+    else if (base == 3u) { return vec4f(t_raw.rrr, 1.0); }
+    else if (base == 4u) { return vec4f(t_raw.rrr, t_raw.a); }
+    else if (base == 5u) { return vec4f(t_raw.r); }
+    return t_raw;
+}
+fn gl_apply_unit(t: vec4f, env: vec4f, cfg: vec4f, prim: vec4f, prev: vec4f, texs: array<vec4f, 8>) -> vec4f {
     let um = u32(cfg.x);
     let mode = um & 7u;
     let has_rgb = (um & 8u) != 0u;
     let has_alpha = (um & 16u) != 0u;
     let intensity = (um & 32u) != 0u;
-    let base = (um >> 12u) & 7u;
-    var t = t_raw;
-    if (base == 1u) { t = vec4f(t.rgb, 1.0); }
-    else if (base == 2u) { t = vec4f(0.0, 0.0, 0.0, t.a); }
-    else if (base == 3u) { t = vec4f(t.rrr, 1.0); }
-    else if (base == 4u) { t = vec4f(t.rrr, t.a); }
-    else if (base == 5u) { t = vec4f(t.r); }
     var c = prev.rgb;
     var a = prev.a;
     switch (mode) {
@@ -432,7 +434,8 @@ pub fn fragment(k: &PsKey) -> String {
             "vin.t0", "vin.t1", "vin.t2", "vin.t3", "vin.t4", "vin.t5", "vin.t6", "vin.t7",
         ];
         s.push_str("    var texs = array<vec4f, 8>(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0));\n");
-        // Samples first (uniform control flow), stored in texs[n].
+        // Samples first (uniform control flow), base-format swizzled into texs[n] so crossbar
+        // sources (GL_TEXTURE0..GL_TEXTURE7) see each unit's effective base internal format.
         for (n, &target) in k.targets.iter().enumerate() {
             let e = match target {
                 1 => format!("textureSample(T{n}, S{n}, {0}.xy / {0}.w)", tc[n]),
@@ -440,7 +443,11 @@ pub fn fragment(k: &PsKey) -> String {
                 3 => format!("textureSample(T{n}, S{n}, {0}.xyz / {0}.w)", tc[n]),
                 _ => continue,
             };
-            let _ = writeln!(s, "    texs[{n}] = {e};");
+            let _ = writeln!(
+                s,
+                "    texs[{n}] = gl_swizzle_base({e}, D[pb + {}u]);",
+                PB_UNIT_CFG.saturating_add(n as u32)
+            );
         }
         for (n, &target) in k.targets.iter().enumerate() {
             if target == 0 {
