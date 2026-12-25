@@ -271,10 +271,8 @@ impl Fe<'_> {
                 self.applied = false;
                 let zero = self.c(0);
                 let on = self.ask_dos(IF_BIT, zero, zero);
-                let rest = self.binc(Bin::And, f, !runtime::Flags::IF_BIT);
+                let rest = self.binc(Bin::And, f, !0x200);
                 let v = self.bin(Bin::Or, rest, on);
-                let v = self.binc(Bin::Or, v, runtime::Flags::FIXED_1);
-                let v = self.binc(Bin::And, v, !runtime::Flags::PUSH_CLEAR);
                 self.push(if i.mnemonic() == Pushf { 2 } else { 4 }, v);
             }
             Popf | Popfd => {
@@ -282,23 +280,14 @@ impl Fe<'_> {
                 let v = self.pop(if short { 2 } else { 4 });
                 let ip = self.c(i.ip32());
                 self.ask_dos(SET_IF, v, ip);
-                let old = self.old_flags();
-                let (keep_mask, user_mask) = if short {
-                    (
-                        runtime::Flags::POPF_KEEP & !runtime::Flags::IF_BIT,
-                        runtime::Flags::POPF_USER | runtime::Flags::IF_BIT,
-                    )
+                let v = if short {
+                    let old = self.cur_flags();
+                    let high = self.binc(Bin::And, old, 0xffff_0000);
+                    self.bin(Bin::Or, high, v)
                 } else {
-                    (
-                        runtime::Flags::POPFD_KEEP & !runtime::Flags::IF_BIT,
-                        runtime::Flags::POPFD_USER | runtime::Flags::IF_BIT,
-                    )
+                    v
                 };
-                let kept = self.binc(Bin::And, old, keep_mask);
-                let v = self.binc(Bin::And, v, user_mask);
-                let f = self.bin(Bin::Or, kept, v);
-                let f = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
-                self.flags = Some(f);
+                self.flags = Some(v);
                 self.pending = None;
                 self.applied = false;
             }

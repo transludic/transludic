@@ -200,14 +200,14 @@ fn tc_popfw_keeps_the_upper_half() {
     // CF PF AF ZF SF DF OF: what the manual has popfw write of the bits the model keeps.
     const LOW: u32 = 0xcd5;
     const ID: u32 = 0x20_0000;
-    // A dword to popfd and a word to popfw.
+    // A dword to popfd and a word to popfw (bit 1 set to match interpreter's pushed_image).
     const IN: [(u32, u16); 6] = [
-        (ID, 0),
-        (ID | LOW, 1),
-        (0, 0xcd5),
-        (LOW, 0x0c0),
-        (ID | 0x44, 0x891),
-        (0x801, 0x414),
+        (ID | 2, 2),
+        (ID | LOW | 2, 3),
+        (2, 0xcd7),
+        (LOW | 2, 0x0c2),
+        (ID | 0x46, 0x893),
+        (0x803, 0x416),
     ];
     let body = b(|a| {
         a.push(dword_ptr(esi))?;

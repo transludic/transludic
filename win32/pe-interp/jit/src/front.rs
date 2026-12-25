@@ -1241,7 +1241,9 @@ fn reads_af(i: &Instruction) -> bool {
 }
 
 /// Whether `i` unconditionally overwrites AF (matching `tc::codegen::flaglive::kills_af`).
-fn kills_af(i: &Instruction, imm_patched: bool) -> bool {
+/// When `div_kills` is false (`f.call_reads.is_none()`), `div`/`idiv` do not kill AF because a
+/// divide-error handler observes the incoming flags (matching `flag_use`).
+fn kills_af(i: &Instruction, imm_patched: bool, div_kills: bool) -> bool {
     use Mnemonic::*;
     if i.has_rep_prefix() || i.has_repne_prefix() {
         return false;
@@ -1253,10 +1255,11 @@ fn kills_af(i: &Instruction, imm_patched: bool) -> bool {
                 && i.op_kind(i.op_count() - 1) == OpKind::Immediate8
                 && (i.immediate8() & 31) != 0
         }
+        Div | Idiv => div_kills,
         Add | Adc | Sub | Sbb | Inc | Dec | Neg | Cmp | Xadd | Cmpxchg | Cmpsb | Cmpsw | Cmpsd
-        | Scasb | Scasw | Scasd | And | Or | Xor | Test | Mul | Imul | Div | Idiv | Sahf | Popf
-        | Popfd | Iretd | Ucomiss | Ucomisd | Comiss | Comisd | Fcomi | Fcomip | Fucomi
-        | Fucomip | Aaa | Aas | Daa | Das | Aam | Aad => true,
+        | Scasb | Scasw | Scasd | And | Or | Xor | Test | Mul | Imul | Sahf | Popf | Popfd
+        | Iretd | Ucomiss | Ucomisd | Comiss | Comisd | Fcomi | Fcomip | Fucomi | Fucomip | Aaa
+        | Aas | Daa | Das | Aam | Aad => true,
         _ => false,
     }
 }
@@ -1266,6 +1269,7 @@ fn kills_af(i: &Instruction, imm_patched: bool) -> bool {
 /// marks that callee/jump/return as reading AF (preserving D2's zero-overhead rule).
 fn af_liveness(f: &Formed, tail_jumps: &HashSet<u32>) -> Vec<bool> {
     let n = f.blocks.len();
+    let div_kills = f.call_reads.is_some();
     let mut reads = vec![false; n];
     let mut kills = vec![false; n];
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -1275,7 +1279,7 @@ fn af_liveness(f: &Formed, tail_jumps: &HashSet<u32>) -> Vec<bool> {
                 reads[bi] = true;
                 break;
             }
-            if kills_af(i, f.imm_patched(i)) {
+            if kills_af(i, f.imm_patched(i), div_kills) {
                 kills[bi] = true;
                 break;
             }
@@ -1325,11 +1329,12 @@ fn af_live_after(
     after_k: usize,
 ) -> bool {
     let b = &f.blocks[bi];
+    let div_kills = f.call_reads.is_some();
     for i in f.instrs.get(b.from + after_k..b.to).unwrap_or(&[]) {
         if reads_af(i) {
             return true;
         }
-        if kills_af(i, f.imm_patched(i)) {
+        if kills_af(i, f.imm_patched(i), div_kills) {
             return false;
         }
     }
@@ -2649,12 +2654,7 @@ impl<'a> Fe<'a> {
                 if iretd {
                     let at_f = self.binc(Bin::Add, esp, 8);
                     let v = self.load(4, false, at_f);
-                    let old = self.old_flags();
-                    let kept = self.binc(Bin::And, old, runtime::Flags::POPFD_KEEP);
-                    let v = self.binc(Bin::And, v, runtime::Flags::POPFD_USER);
-                    let f = self.bin(Bin::Or, kept, v);
-                    let f = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
-                    self.flags = Some(f);
+                    self.flags = Some(v);
                     self.pending = None;
                     self.applied = false;
                 }
@@ -6319,16 +6319,12 @@ impl<'a> Fe<'a> {
                 self.applied = false;
             }
             Shl | Sal | Shr | Sar => {
-                // An immediate count, below the width (supported()); 0 changes nothing, though
-                // a memory operand is still accessed (Intel SDM vol. 2B SAL/SAR/SHL/SHR).
+                // An immediate count, below the width (supported()); 0 changes nothing.
                 let n = (i.immediate8() & 31) as u32;
-                let a = self.read(i, 0, size, addr);
                 if n == 0 {
-                    if addr.is_some() {
-                        self.write(i, 0, size, addr, a);
-                    }
                     return;
                 }
+                let a = self.read(i, 0, size, addr);
                 let (r, kind) = match m {
                     Shr => (self.binc(Bin::ShrU, a, n), Fk::Shr),
                     Sar => {
@@ -6517,20 +6513,16 @@ impl<'a> Fe<'a> {
             }
             Rol | Ror => {
                 // An immediate count, masked to 5 bits, then rotated modulo the width (runtime
-                // ops/shift.rs rol/ror): 0 changes nothing, though a memory operand is still
-                // accessed; else only CF and OF change (rol: CF the result's low bit, OF CF ^
-                // its top bit; ror: CF the top bit, OF the top two bits differ), even when the
-                // rotation is a whole turn.
+                // ops/shift.rs rol/ror): 0 changes nothing; else only CF and OF change (rol: CF
+                // the result's low bit, OF CF ^ its top bit; ror: CF the top bit, OF the top two
+                // bits differ), even when the rotation is a whole turn.
                 let n = (i.immediate8() & 31) as u32;
-                let a = self.read(i, 0, size, addr);
                 if n == 0 {
-                    if addr.is_some() {
-                        self.write(i, 0, size, addr, a);
-                    }
                     return;
                 }
                 let bits = size as u32 * 8;
                 let k = n % bits;
+                let a = self.read(i, 0, size, addr);
                 let r = if k == 0 {
                     a
                 } else {
@@ -7073,51 +7065,39 @@ impl<'a> Fe<'a> {
                 let v = self.c(if r.size() == 2 { 0x0033 } else { 0x8001_0033 });
                 self.set_reg(r, v);
             }
-            // pushf(d): bit 1 forced to 1, reserved bits and VM/RF cleared (Intel SDM vol. 2B
-            // PUSHF/PUSHFD). pushfw (66 9c) pushes the low 16 bits. Not in a DOS program, whose
-            // IF is runtime::dos's (front_dos.rs).
+            // pushf(d): pushes the flags word as it is (short compiled form, G13; exact
+            // architectural masking stays in the interpreter). pushfw (66 9c) pushes the low 16
+            // bits. Not in a DOS program, whose IF is runtime::dos's (front_dos.rs).
             Pushf | Pushfd => {
                 let n = if m == Pushf { 2 } else { 4 };
                 let f = self.cur_flags();
                 self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
-                let img = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
-                let img = self.binc(Bin::And, img, !runtime::Flags::PUSH_CLEAR);
                 let esp = self.reg32(Register::ESP);
                 let sp = self.binc(Bin::Sub, esp, n as u32);
-                self.store(n, sp, img);
+                self.store(n, sp, f);
                 self.set_reg32(Register::ESP, sp);
             }
-            // popfw (66 9d): low user flags written, privileged and upper non-reserved bits kept,
-            // reserved bits cleared and bit 1 forced to 1 (SDM vol. 2B POPF, CPL > IOPL).
+            // popfw (66 9d): a word into the flags' low half (SDM vol. 2B POPF), which holds
+            // every flag of a pending computation; the upper half stays.
             Popf => {
                 let esp = self.reg32(Register::ESP);
                 let v = self.load(2, false, esp);
                 let sp = self.binc(Bin::Add, esp, 2);
                 self.set_reg32(Register::ESP, sp);
                 let old = self.old_flags();
-                let kept = self.binc(Bin::And, old, runtime::Flags::POPF_KEEP);
-                let v = self.binc(Bin::And, v, runtime::Flags::POPF_USER);
-                let f = self.bin(Bin::Or, kept, v);
-                let f = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
-                self.flags = Some(f);
+                let kept = self.binc(Bin::And, old, 0xffff_0000);
+                self.flags = Some(self.bin(Bin::Or, kept, v));
                 self.pending = None;
                 self.applied = false;
             }
-            // popfd (9d): user flags written, privileged bits (IF, IOPL, VM, VIF, VIP) kept,
-            // reserved bits and RF cleared and bit 1 forced to 1 (SDM vol. 2B POPFD, CPL > IOPL).
             Popfd => {
                 let esp = self.reg32(Register::ESP);
                 let v = self.load(4, false, esp);
                 let sp = self.binc(Bin::Add, esp, 4);
                 self.set_reg32(Register::ESP, sp);
-                let old = self.old_flags();
-                let kept = self.binc(Bin::And, old, runtime::Flags::POPFD_KEEP);
-                let v = self.binc(Bin::And, v, runtime::Flags::POPFD_USER);
-                let f = self.bin(Bin::Or, kept, v);
-                let f = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
-                self.flags = Some(f);
+                self.flags = Some(v);
                 self.pending = None;
                 self.applied = false;
             }

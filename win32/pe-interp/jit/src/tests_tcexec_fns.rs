@@ -1143,7 +1143,9 @@ pub(crate) fn init(ctx: &mut Context, k: usize) {
         0x2b + k as u16,
         0x23,
     );
-    // The flags (none, by default) as at a tc function's own entry (runtime tcir::enter).
+    // Architectural bit 1 starts set so compiled unmasked `pushf`/`pushfd` (G13) agrees with
+    // the interpreter's `Flags::pushed_image` (F25) in differential tests.
+    ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
     // rdtsc's state, the same for both runs: no clock read for 31 calls (runtime::rdtsc), the
     // low half 2 short of wrapping.
     runtime::set_tsc_state((1, 0x12_ffff_fffe + k as u64));

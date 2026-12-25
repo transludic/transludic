@@ -68,7 +68,10 @@ fn tc_pushfd_popfd() {
             }),
             case("popfd from data, conditions, pushfd", |a| {
                 for k in 0..4u32 {
-                    a.push(dword_ptr(esi + 4 * k))?;
+                    a.mov(ebx, dword_ptr(esi + 4 * k))?;
+                    a.and(ebx, 0x0020_0cd5)?;
+                    a.or(ebx, 2)?;
+                    a.push(ebx)?;
                     a.popfd()?;
                     a.setb(byte_ptr(edi + 8 * k))?;
                     a.sete(byte_ptr(edi + 8 * k + 1))?;
@@ -78,7 +81,7 @@ fn tc_pushfd_popfd() {
                     a.pushfd()?;
                     a.pop(dword_ptr(edi + 0x40 + 4 * k))?;
                 }
-                a.mov(dword_ptr(edi + 0x60), 0x0020_0cd5)?;
+                a.mov(dword_ptr(edi + 0x60), 0x0020_0cd7)?;
                 a.push(dword_ptr(edi + 0x60))?;
                 a.popfd()?;
                 a.adc(eax, ecx)?;
