@@ -1497,6 +1497,8 @@ mod tests_cache;
 #[cfg(test)]
 mod tests_code_copy;
 #[cfg(test)]
+mod tests_cpuid_sse3;
+#[cfg(test)]
 mod tests_ctrl_audit;
 #[cfg(test)]
 mod tests_divide;

@@ -100,12 +100,8 @@ pub fn has_xmm(i: &Instruction) -> bool {
     (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm())
 }
 
-/// MXCSR's load and store, the scalar conversions to a general register, and SSE3's `fisttp`:
-/// SSE/SSE2/SSE3 instructions whose operands needn't name an XMM register.
-///
-/// Fences (`lfence`/`mfence`/`sfence`), `prefetch*`, and SSE1/SSE2 MMX-register integer ops
-/// (`maskmovq`, `pshufw`, `pavg*`, etc.) are deliberately excluded so non-`x64` builds keep
-/// running them for compatibility with `tc` without `--sse` and `tests_mfence`/`tests_maskmov`.
+/// MXCSR's load and store and the scalar conversions to a general register: SSE instructions
+/// whose operands needn't name an XMM register.
 #[inline(always)]
 pub fn sse_without_xmm(i: &Instruction) -> bool {
     matches!(
@@ -116,7 +112,6 @@ pub fn sse_without_xmm(i: &Instruction) -> bool {
             | Mnemonic::Cvtss2si
             | Mnemonic::Cvttsd2si
             | Mnemonic::Cvtsd2si
-            | Mnemonic::Fisttp
     )
 }
 

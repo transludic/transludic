@@ -183,10 +183,7 @@ fn an_extension_cpuid_does_not_report_is_an_invalid_opcode() {
     // PCLMULQDQ, SSSE3, FMA, SSE4.1, SSE4.2, AES, AVX, F16C.
     const BITS: u32 = 1 << 1 | 1 << 9 | 1 << 12 | 1 << 19 | 1 << 20 | 1 << 25 | 1 << 28 | 1 << 29;
     for sse in [false, true] {
-        let ecx = crate::cpuid_leaf(sse, 1)[2];
-        assert_eq!(ecx & BITS, 0, "sse {sse}");
-        // SSE3 (ECX bit 0) matches whether SSE/SSE2/SSE3 is enabled (E7.3).
-        assert_eq!(ecx & 1, u32::from(sse), "sse3 bit for sse {sse}");
+        assert_eq!(crate::cpuid_leaf(sse, 1)[2] & BITS, 0, "sse {sse}");
     }
     #[cfg(feature = "x64")]
     {
@@ -194,7 +191,6 @@ fn an_extension_cpuid_does_not_report_is_an_invalid_opcode() {
         ctx.cpu64.regs.rax = 1;
         ctx.cpuid64();
         assert_eq!(ctx.cpu64.regs.rcx as u32 & BITS, 0, "64-bit code");
-        assert_eq!(ctx.cpu64.regs.rcx as u32 & 1, 1, "64-bit SSE3");
     }
     // pshufb xmm0, xmm1 (SSSE3); palignr mm0, mm1, 8 (SSSE3); pminsd xmm0, xmm1 (SSE4.1);
     // crc32 eax, ecx (SSE4.2); aesenc xmm0, xmm1; pclmulqdq xmm0, xmm1, 0.
@@ -290,12 +286,8 @@ fn invalid_bytes_without_a_handler_stop_as_before() {
 #[test]
 fn sse_without_xmm_registers_is_an_invalid_opcode() {
     let _serial = serial();
-    // addps xmm0, xmm1; stmxcsr [0x30000]; fisttp dword ptr [0x30000] (SSE3)
-    for bytes in [
-        &[0x0f, 0x58, 0xc1][..],
-        &[0x0f, 0xae, 0x1d, 0, 0, 3, 0],
-        &[0xdb, 0x0d, 0, 0, 3, 0],
-    ] {
+    // addps xmm0, xmm1; stmxcsr [0x30000]
+    for bytes in [&[0x0f, 0x58, 0xc1][..], &[0x0f, 0xae, 0x1d, 0, 0, 3, 0]] {
         let mut ctx = context(bytes);
         ctx.cpu.regs.eax = 6;
         ctx.push32(DONE);

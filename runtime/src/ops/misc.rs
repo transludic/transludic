@@ -86,8 +86,7 @@ impl Context {
     }
 
     /// cpuid for 64-bit code: the x86-64 baseline (FPU, TSC, CX8, CMOV, MMX, FXSR, SSE, SSE2)
-    /// plus SSE3 (ECX bit 0) and long mode. Higher SSE levels and AVX stay off until translated
-    /// (see x64/PLAN.md).
+    /// and long mode. Higher SSE levels and AVX stay off until translated (see x64/PLAN.md).
     #[cfg(feature = "x64")]
     #[inline]
     pub fn cpuid64(&mut self) {
@@ -96,7 +95,7 @@ impl Context {
             1 => (
                 0x0006_06a0, // family 6
                 0,
-                1 << 0, // SSE3
+                0,
                 (1 << 0)
                     | (1 << 4)
                     | (1 << 8)
@@ -528,7 +527,7 @@ pub const fn cpuid_leaves(sse: bool) -> &'static [(u32, [u32; 4])] {
                 [
                     0x0f29, // family 15
                     0,
-                    1 << 0, // SSE3 (matches absent() and tc --sse / jit / interp SSE3 support)
+                    0,
                     (1 << 0)
                         | (1 << 4)
                         | (1 << 8)
