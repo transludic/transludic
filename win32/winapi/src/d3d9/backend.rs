@@ -1995,7 +1995,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
 
     fn apply_pipeline(&mut self, k: PipelineKey, depth_scale: f32) {
         let old = self.cache.pipeline;
-        if old == Some(k) {
+        if pipeline_cache_hit(old, k, self.cache.depth_bias_scale, depth_scale) {
             return;
         }
         let gl = self.gl();
@@ -4292,46 +4292,72 @@ pub(super) fn srgb_d3dcolor(c: u32) -> u32 {
     a | (r << 16) | (g << 8) | b
 }
 
+/// Whether `apply_pipeline` can skip GL state updates for `(k, depth_scale)`.
+/// When polygon offset bias is active, a change in `depth_scale` (e.g. switching between D16 and
+/// D24S8 depth buffers with the same `PipelineKey`) must still re-issue `glPolygonOffset`.
+pub(super) fn pipeline_cache_hit(
+    old: Option<PipelineKey>,
+    k: PipelineKey,
+    cached_depth_scale: u32,
+    depth_scale: f32,
+) -> bool {
+    old == Some(k) && (k.bias.is_none() || cached_depth_scale == depth_scale.to_bits())
+}
+
+/// Apply sRGB encoding to a `Clear` color only when `D3DRS_SRGBWRITEENABLE` is enabled and the
+/// render target is an integer/UNORM color format (not floating-point HDR formats like R16F/R32F).
+// Wine: dlls/d3d9/tests/visual.c test_srgb_clear
+pub(super) fn clear_color_for_rt(st: &State, rt: u32, c: u32) -> u32 {
+    if !st
+        .render_states
+        .get(rs::SRGBWRITEENABLE)
+        .is_some_and(|&v| v != 0)
+    {
+        return c;
+    }
+    let is_float = st.objects.get(&rt).is_some_and(|o| {
+        matches!(
+            o.format,
+            format::fmt::R16F
+                | format::fmt::G16R16F
+                | format::fmt::A16B16G16R16F
+                | format::fmt::R32F
+                | format::fmt::G32R32F
+                | format::fmt::A32B32G32R32F
+        )
+    });
+    if is_float { c } else { srgb_d3dcolor(c) }
+}
+
 /// IDirect3DDevice9::Clear: rects in render target pixels (empty: the whole viewport).
 fn clear_gx(gx: &Gx<'_>, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32, z: f32, s: u32) {
     with(gx, |b| {
-        let c = if st
-            .render_states
-            .get(rs::SRGBWRITEENABLE)
-            .is_some_and(|&v| v != 0)
-        {
-            srgb_d3dcolor(c)
-        } else {
-            c
-        };
         let [x, y, w, h, _, _] = st.viewport;
-        let mut area = [
+        let (mut a0, mut a1, mut a2, mut a3) = (
             x as i32,
             y as i32,
             x.saturating_add(w) as i32,
             y.saturating_add(h) as i32,
-        ];
+        );
         if st
             .render_states
             .get(rs::SCISSORTESTENABLE)
             .is_some_and(|&v| v != 0)
         {
-            let sc = st.scissor;
-            area = [
-                area[0].max(sc[0]),
-                area[1].max(sc[1]),
-                area[2].min(sc[2]),
-                area[3].min(sc[3]),
-            ];
+            let [s0, s1, s2, s3] = st.scissor;
+            (a0, a1, a2, a3) = (a0.max(s0), a1.max(s1), a2.min(s2), a3.min(s3));
         }
+        let area = [a0, a1, a2, a3];
         let flags = if st.depth_stencil == 0 {
             flags & 1
         } else {
             flags
         };
-        // Check whether all targets being cleared share one size; if not (e.g. a 1x1 RT paired
-        // with a 4x4 depth buffer in Wine's test_clear_different_size_surfaces), clear color and
-        // depth surfaces separately so GL's FBO intersection doesn't clip the larger target.
+        // Check whether all targets being cleared share one size and sRGB clear color; if not
+        // (e.g. a 1x1 RT paired with a 4x4 depth buffer in Wine's
+        // test_clear_different_size_surfaces, or MRT mixing UNORM and float HDR under sRGB),
+        // clear color and depth surfaces separately so GL's FBO intersection doesn't clip the
+        // larger target.
         let mut rt_sizes = st
             .render_targets
             .iter()
@@ -4339,17 +4365,32 @@ fn clear_gx(gx: &Gx<'_>, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32,
             .filter_map(|r| st.objects.get(r).map(|o| (o.width, o.height)));
         let first_rt = rt_sizes.next();
         let same_rts = first_rt.is_some_and(|s0| rt_sizes.all(|s| s == s0));
+        let first_rt_handle = st
+            .render_targets
+            .iter()
+            .copied()
+            .find(|&r| r != 0)
+            .unwrap_or(0);
+        let first_rt_color = clear_color_for_rt(st, first_rt_handle, c);
+        let rt_colors_differ = flags & 1 != 0
+            && st
+                .render_targets
+                .iter()
+                .copied()
+                .filter(|&r| r != 0)
+                .any(|r| clear_color_for_rt(st, r, c) != first_rt_color);
         let ds_size = st
             .objects
             .get(&st.depth_stencil)
             .map(|o| (o.width, o.height));
-        let split = (flags & 1 != 0 && !same_rts)
+        let split = (flags & 1 != 0 && (!same_rts || rt_colors_differ))
             || (flags & 1 != 0 && flags & 6 != 0 && first_rt != ds_size);
         if split {
             if flags & 1 != 0 {
                 for rt in st.render_targets {
                     if rt != 0 && b.framebuffer(gx, st, [rt, 0, 0, 0], 0).is_some() {
-                        b.clear_rects(rects, area, 1, c, z, s);
+                        let rc = clear_color_for_rt(st, rt, c);
+                        b.clear_rects(rects, area, 1, rc, z, s);
                     }
                 }
             }
@@ -4373,7 +4414,7 @@ fn clear_gx(gx: &Gx<'_>, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32,
         if b.framebuffer(gx, st, colors, depth).is_none() {
             return;
         }
-        b.clear_rects(rects, area, flags, c, z, s);
+        b.clear_rects(rects, area, flags, first_rt_color, z, s);
     });
 }
 

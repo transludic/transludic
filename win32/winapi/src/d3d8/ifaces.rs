@@ -1010,18 +1010,25 @@ pub mod IDirect3DDevice8 {
         const D3DFMT_DXT3: u32 = u32::from_le_bytes(*b"DXT3");
         const D3DFMT_DXT4: u32 = u32::from_le_bytes(*b"DXT4");
         const D3DFMT_DXT5: u32 = u32::from_le_bytes(*b"DXT5");
-        let core_fmt = Format != 0
-            && (Format < 0xff
-                || matches!(
-                    Format,
-                    D3DFMT_YUY2
-                        | D3DFMT_UYVY
-                        | D3DFMT_DXT1
-                        | D3DFMT_DXT2
-                        | D3DFMT_DXT3
-                        | D3DFMT_DXT4
-                        | D3DFMT_DXT5
-                ));
+        // Core D3D8 non-depth image surface formats (d3d8types.h): color, palette, luminance,
+        // bump, YUV, and DXT1-5. Depth-stencil, index/vertex, and unknown formats are rejected.
+        let core_fmt = matches!(
+            Format,
+            20..=36
+                | 40
+                | 41
+                | 50..=52
+                | 60..=65
+                | 67
+                | 81
+                | D3DFMT_YUY2
+                | D3DFMT_UYVY
+                | D3DFMT_DXT1
+                | D3DFMT_DXT2
+                | D3DFMT_DXT3
+                | D3DFMT_DXT4
+                | D3DFMT_DXT5
+        );
         let dxt_misaligned = matches!(
             Format,
             D3DFMT_DXT1 | D3DFMT_DXT2 | D3DFMT_DXT3 | D3DFMT_DXT4 | D3DFMT_DXT5

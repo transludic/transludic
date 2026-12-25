@@ -191,6 +191,11 @@ fn process_vertices_transforms_offsets_blending_and_copy_flags() {
                 S_OK
             );
             assert_eq!(
+                lock().objects.get(&dst).unwrap().locks,
+                0,
+                "ProcessVertices must leave dst_buf unlocked"
+            );
+            assert_eq!(
                 IDirect3DVertexBuffer9::Lock(&mut ctx, dst, 0, 0, ptr_out, 0),
                 S_OK
             );

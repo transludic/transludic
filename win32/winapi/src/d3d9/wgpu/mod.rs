@@ -2839,86 +2839,147 @@ impl Backend for WebGpu {
         s: u32,
     ) {
         with(|g| {
+            let emit_pass = |g: &mut Gpu,
+                             st: &mut State,
+                             colors: [u32; 4],
+                             depth: u32,
+                             pass_flags: u32,
+                             pass_color: u32| {
+                let Some((size, _, dformat, _)) = g.targets(ctx, st, colors, depth) else {
+                    return;
+                };
+                let [vx, vy, vw, vh, _, _] = st.viewport;
+                let (mut a0, mut a1, mut a2, mut a3) = (
+                    vx as i32,
+                    vy as i32,
+                    vx.saturating_add(vw) as i32,
+                    vy.saturating_add(vh) as i32,
+                );
+                if st
+                    .render_states
+                    .get(rs::SCISSORTESTENABLE)
+                    .copied()
+                    .unwrap_or(0)
+                    != 0
+                {
+                    let [s0, s1, s2, s3] = st.scissor;
+                    (a0, a1, a2, a3) = (a0.max(s0), a1.max(s1), a2.min(s2), a3.min(s3));
+                }
+                (a0, a1, a2, a3) = (
+                    a0.max(0),
+                    a1.max(0),
+                    a2.min(size.0 as i32),
+                    a3.min(size.1 as i32),
+                );
+                let mut f = pass_flags & 7;
+                match dformat {
+                    None => f &= 1,
+                    Some(df) if !df.contains("stencil") => f &= 3,
+                    _ => {}
+                }
+                if f == 0 {
+                    return;
+                }
+                let [c0, c1, c2, c3] = gl::color(pass_color);
+                let whole = [[a0, a1, a2, a3]];
+                let list: &[[i32; 4]] = if rects.is_empty() { &whole } else { rects };
+                for &[r0, r1, r2, r3] in list {
+                    let l = r0.max(a0);
+                    let t = r1.max(a1);
+                    let rr = r2.min(a2);
+                    let b = r3.min(a3);
+                    if rr <= l || b <= t {
+                        continue;
+                    }
+                    let all = l == 0 && t == 0 && rr == size.0 as i32 && b == size.1 as i32;
+                    let (x, y, w, h) = if all {
+                        (0, 0, 0, 0)
+                    } else {
+                        (
+                            l as u32,
+                            t as u32,
+                            rr.saturating_sub(l) as u32,
+                            b.saturating_sub(t) as u32,
+                        )
+                    };
+                    g.core.emit(
+                        Op::Clear,
+                        &[
+                            f,
+                            c0.to_bits(),
+                            c1.to_bits(),
+                            c2.to_bits(),
+                            c3.to_bits(),
+                            z.max(0.0).min(1.0).to_bits(),
+                            s & 0xff,
+                            x,
+                            y,
+                            w,
+                            h,
+                        ],
+                    );
+                }
+            };
+
+            let flags = if st.depth_stencil == 0 {
+                flags & 1
+            } else {
+                flags & 7
+            };
+            if flags == 0 {
+                return;
+            }
+            // Split color and depth clears when RT/DS sizes differ (matching GL `clear_gx`;
+            // Wine: dlls/d3d9/tests/visual.c test_clear_different_size_surfaces) or when MRT
+            // mixes UNORM and float HDR formats under D3DRS_SRGBWRITEENABLE.
+            let mut rt_sizes = st
+                .render_targets
+                .iter()
+                .filter(|&&r| r != 0)
+                .filter_map(|r| st.objects.get(r).map(|o| (o.width, o.height)));
+            let first_rt = rt_sizes.next();
+            let same_rts = first_rt.is_some_and(|s0| rt_sizes.all(|s| s == s0));
+            let first_rt_handle = st
+                .render_targets
+                .iter()
+                .copied()
+                .find(|&r| r != 0)
+                .unwrap_or(0);
+            let first_rt_color = gl::clear_color_for_rt(st, first_rt_handle, c);
+            let rt_colors_differ = flags & 1 != 0
+                && st
+                    .render_targets
+                    .iter()
+                    .copied()
+                    .filter(|&r| r != 0)
+                    .any(|r| gl::clear_color_for_rt(st, r, c) != first_rt_color);
+            let ds_size = st
+                .objects
+                .get(&st.depth_stencil)
+                .map(|o| (o.width, o.height));
+            let split = (flags & 1 != 0 && (!same_rts || rt_colors_differ))
+                || (flags & 1 != 0 && flags & 6 != 0 && first_rt != ds_size);
+            if split {
+                if flags & 1 != 0 {
+                    for rt in st.render_targets {
+                        if rt != 0 {
+                            let rc = gl::clear_color_for_rt(st, rt, c);
+                            emit_pass(g, st, [rt, 0, 0, 0], 0, 1, rc);
+                        }
+                    }
+                }
+                if flags & 6 != 0 && st.depth_stencil != 0 {
+                    emit_pass(g, st, [0; 4], st.depth_stencil, flags & 6, c);
+                }
+                return;
+            }
             let colors = if flags & 1 != 0 {
                 st.render_targets
             } else {
                 [0; 4]
             };
             let depth = if flags & 6 != 0 { st.depth_stencil } else { 0 };
-            let Some((size, _, dformat, _)) = g.targets(ctx, st, colors, depth) else {
-                return;
-            };
-            let [x, y, w, h, _, _] = st.viewport;
-            let mut area = [x as i32, y as i32, (x + w) as i32, (y + h) as i32];
-            if st.render_states[rs::SCISSORTESTENABLE] != 0 {
-                let sc = st.scissor;
-                area = [
-                    area[0].max(sc[0]),
-                    area[1].max(sc[1]),
-                    area[2].min(sc[2]),
-                    area[3].min(sc[3]),
-                ];
-            }
-            area = [
-                area[0].max(0),
-                area[1].max(0),
-                area[2].min(size.0 as i32),
-                area[3].min(size.1 as i32),
-            ];
-            let mut flags = flags & 7;
-            match dformat {
-                None => flags &= 1,
-                Some(f) if !f.contains("stencil") => flags &= 3,
-                _ => {}
-            }
-            if flags == 0 {
-                return;
-            }
-            let c = if st
-                .render_states
-                .get(rs::SRGBWRITEENABLE)
-                .copied()
-                .unwrap_or(0)
-                != 0
-            {
-                gl::srgb_d3dcolor(c)
-            } else {
-                c
-            };
-            let col = gl::color(c);
-            let whole = [area];
-            let list: &[[i32; 4]] = if rects.is_empty() { &whole } else { rects };
-            for r in list {
-                let l = r[0].max(area[0]);
-                let t = r[1].max(area[1]);
-                let rr = r[2].min(area[2]);
-                let b = r[3].min(area[3]);
-                if rr <= l || b <= t {
-                    continue;
-                }
-                let all = l == 0 && t == 0 && rr == size.0 as i32 && b == size.1 as i32;
-                let (x, y, w, h) = if all {
-                    (0, 0, 0, 0)
-                } else {
-                    (l as u32, t as u32, (rr - l) as u32, (b - t) as u32)
-                };
-                g.core.emit(
-                    Op::Clear,
-                    &[
-                        flags,
-                        col[0].to_bits(),
-                        col[1].to_bits(),
-                        col[2].to_bits(),
-                        col[3].to_bits(),
-                        z.clamp(0.0, 1.0).to_bits(),
-                        s & 0xff,
-                        x,
-                        y,
-                        w,
-                        h,
-                    ],
-                );
-            }
+            emit_pass(g, st, colors, depth, flags, first_rt_color);
         });
     }
 
@@ -3173,16 +3234,31 @@ impl Backend for WebGpu {
             let Some(first) = g.textures.remove(&first_id) else {
                 return;
             };
+            let first_view = g.att_views.remove(&(first_id, 0, 0));
             for pair in surfaces.windows(2) {
-                if let [dst, src] = *pair
-                    && let Some(next) = g.textures.remove(&src)
-                {
-                    g.textures.insert(dst, next);
+                if let [dst, src] = *pair {
+                    if let Some(next) = g.textures.remove(&src) {
+                        g.textures.insert(dst, next);
+                    }
+                    match g.att_views.remove(&(src, 0, 0)) {
+                        Some(v) => {
+                            g.att_views.insert((dst, 0, 0), v);
+                        }
+                        None => {
+                            g.att_views.remove(&(dst, 0, 0));
+                        }
+                    }
                 }
             }
             if let Some(&last_id) = surfaces.last() {
                 g.textures.insert(last_id, first);
+                if let Some(v) = first_view {
+                    g.att_views.insert((last_id, 0, 0), v);
+                } else {
+                    g.att_views.remove(&(last_id, 0, 0));
+                }
             }
+            g.core.cur.targets = None;
         });
     }
 

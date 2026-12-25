@@ -534,16 +534,16 @@ pub fn ValidateVertexShader(
                 && let Ok(parsed) = d3d9::shader::parse(&tokens)
             {
                 if declaration != 0 {
-                    let declared_regs: Option<Vec<u8>> = read_declaration(ctx, declaration)
+                    let declared_regs: Option<Vec<u16>> = read_declaration(ctx, declaration)
                         .and_then(|d| translate::convert_declaration(&d, false).ok())
-                        .map(|d| d.elements.iter().map(|e| e.reg).collect());
+                        .map(|d| d.elements.iter().map(|e| u16::from(e.reg)).collect());
                     match declared_regs {
                         None => result = (E_FAIL, "Invalid vertex shader declaration.\n"),
                         Some(regs) => {
                             let missing = parsed.ins.iter().any(|ins| {
                                 ins.src.iter().any(|s| {
                                     s.reg.ty == d3d9::shader::reg::INPUT
-                                        && !regs.contains(&(s.reg.num as u8))
+                                        && !regs.contains(&s.reg.num)
                                 })
                             });
                             if missing {

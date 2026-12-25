@@ -462,7 +462,7 @@ impl Mirror {
                         d.bytes.push((k, o.data, o.size, off, b));
                     }
                 };
-                if new || (o.dirty && o.locked.is_empty()) {
+                if new || o.locked_default || (o.dirty && o.locked.is_empty()) {
                     put(0, o.size);
                 } else {
                     for &(off, len) in &o.locked {

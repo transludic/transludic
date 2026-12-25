@@ -2241,6 +2241,21 @@ pub fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
             let (raw, base) = alloc_aligned_16(ctx, slab_size)?;
             let mut st = lock();
             let children = match st.objects.get_mut(&o.parent) {
+                Some(p) if p.slab_base != 0 => {
+                    // Another thread already initialized the slab; discard our duplicate.
+                    let existing = p.slab_base;
+                    let data = existing.wrapping_add(o.slab_offset);
+                    if o.dropped {
+                        restore_copy(ctx, &mut st, this, &o, data);
+                    }
+                    let res = st.objects.get_mut(&this).map(|so| {
+                        so.data = data;
+                        (data, so.clone())
+                    });
+                    drop(st);
+                    heap_free(ctx, raw);
+                    return res;
+                }
                 Some(p) => {
                     p.alloc_base = raw;
                     p.slab_base = base;
@@ -2534,6 +2549,8 @@ fn unlock_buffer(this: u32) {
 /// Blood Money draws everything so, ~340 locks a frame): D3DLOCK_NOOVERWRITE appends, and
 /// D3DLOCK_DISCARD starts over, which declares the old contents dead.
 fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
+    const D3DLOCK_READONLY: u32 = 0x0010;
+    const D3DLOCK_NOOVERWRITE: u32 = 0x1000;
     const D3DLOCK_DISCARD: u32 = 0x2000;
     const D3DUSAGE_DYNAMIC: u32 = 0x200;
     if let Some(o) = lock().objects.get_mut(&this) {
@@ -2546,9 +2563,14 @@ fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
             o.discarded = true;
             o.locked.clear();
         }
-        // D3DPOOL_DEFAULT buffers expose the full backing buffer on Lock, so writes outside the
-        // locked range still take effect (Wine: dlls/d3d9/tests/visual.c test_map_partial_range).
-        if o.pool == D3DPOOL_DEFAULT {
+        // D3DPOOL_DEFAULT buffers locked without READONLY/DISCARD/NOOVERWRITE expose the full
+        // backing buffer so writes outside the locked range still take effect (Wine:
+        // dlls/d3d9/tests/visual.c test_map_partial_range). Dynamic ring-buffer locks using
+        // D3DLOCK_DISCARD or D3DLOCK_NOOVERWRITE must keep sub-range uploads so hot paths
+        // never re-upload entire vertex buffers.
+        if o.pool == D3DPOOL_DEFAULT
+            && flags & (D3DLOCK_READONLY | D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE) == 0
+        {
             o.locked_default = true;
         }
         let size = if size == 0 {
@@ -2728,7 +2750,7 @@ fn read_back_depth_surface(ctx: &mut Context, st: &mut State, surface: u32) {
                     let _ = crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
                 }
                 D3DFMT_D32_LOCKABLE => {
-                    let v = z24 << 8;
+                    let v = (z24 << 8) | (z24 >> 16);
                     let at = row_at.wrapping_add((x as u32).wrapping_mul(4));
                     let _ = crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
                 }
@@ -6381,6 +6403,7 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         if let Some(o) = st.objects.get_mut(&dst_surface) {
+            o.gl_written = false;
             mark_dirty(o);
         }
         flag_autogen(&mut st, dst_surface);
@@ -6683,6 +6706,7 @@ pub mod IDirect3DDevice9 {
                                 })
                             };
                             !st.in_scene
+                                && so.format == dobj.format
                                 && so.width == dobj.width
                                 && so.height == dobj.height
                                 && full(sr, so.width, so.height)
@@ -7756,6 +7780,9 @@ pub mod IDirect3DDevice9 {
     pub fn SetCurrentTexturePalette(_ctx: &mut Context, _this: u32, PaletteNumber: u32) -> u32 {
         note("IDirect3DDevice9::SetCurrentTexturePalette");
         let mut st = lock();
+        if st.current_palette == PaletteNumber {
+            return S_OK;
+        }
         st.current_palette = PaletteNumber;
         if let Some(e) = st.palettes.get(&PaletteNumber) {
             backend::set_palette(e);
@@ -11780,6 +11807,7 @@ fn process_vertices(
     }
 
     note_locked(dst_buf, dst_byte_off, total_dst_bytes, 0);
+    unlock_buffer(dst_buf);
     S_OK
 }
 
