@@ -300,7 +300,7 @@ fn find_aligned(mappings: &runtime::Mappings, size: u64) -> Option<u32> {
 
 // Wine: dlls/kernelbase/memory.c VirtualAlloc (NtAllocateVirtualMemory: a reservation at an
 // address starts at the 64 KiB boundary below it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualAlloc(
     ctx: &mut Context,
     lpAddress: Ptr<()>,
@@ -385,7 +385,6 @@ pub(crate) fn virtual_alloc_ex(
             }
         }
         let addr = virtual_alloc_at(&mut ctx.memory, &mut k, lpAddress.addr, dwSize);
-        drop(k);
         if !inside && addr != 0 {
             // A new reservation from the 64 KiB boundary through the last page asked for.
             let end = u64::from(lpAddress.addr)
@@ -395,13 +394,16 @@ pub(crate) fn virtual_alloc_ex(
             let size = u32::try_from(end.saturating_sub(u64::from(addr))).unwrap_or(u32::MAX);
             super::vprot::reserved(addr, size, _flAllocationType, flProtect);
         }
+        drop(k);
         addr
     } else {
-        let addr = virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize);
+        let mut k = kernel32::mappings();
+        let addr = virtual_alloc(&mut ctx.memory, &mut k, dwSize);
         if addr != 0 {
             // The allocation is its pages; the rest of the 64 KiB unit isn't part of it.
             super::vprot::reserved(addr, dwSize, _flAllocationType, flProtect);
         }
+        drop(k);
         addr
     };
     // Executable memory: code made at run time, which the interpreter may run.
@@ -522,7 +524,7 @@ pub(crate) fn reserve_aligned(
 // Wine: dlls/kernelbase/memory.c VirtualFree (NtFreeVirtualMemory: MEM_DECOMMIT keeps the
 // pages reserved, MEM_RELEASE frees the whole region, any other type is
 // STATUS_INVALID_PARAMETER: ERROR_INVALID_PARAMETER with nothing freed).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualFree(
     _ctx: &mut Context,
     lpAddress: Ptr<()>,
@@ -544,7 +546,8 @@ pub fn VirtualFree(
         return false;
     }
     // MEM_RELEASE frees a whole allocation, given its base address.
-    let released = kernel32::mappings().remove(lpAddress.addr, "VirtualAlloc");
+    let mut k = kernel32::mappings();
+    let released = k.remove(lpAddress.addr, "VirtualAlloc");
     if released {
         super::vprot::released(lpAddress.addr);
     }

@@ -159,7 +159,7 @@ fn zeroed_size(bytes: u32) -> u32 {
 /// header). The last error is never set.
 // Wine: dlls/ntdll/heap.c RtlValidateHeap (unsafe_heap_from_handle: NULL for no heap,
 // heap_validate_ptr, heap_validate); dlls/kernelbase/memory.c HeapValidate
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) -> bool {
     let _ = dwFlags; // HEAP_NO_SERIALIZE only: the heap's own lock is taken either way.
     let Some(heap) = locked(hHeap) else {
@@ -178,7 +178,7 @@ pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) 
 
 // Wine: dlls/ntdll/heap.c RtlAllocateHeap. A handle that isn't a heap: NULL with
 // ERROR_INVALID_HANDLE (Windows and Wine read through it and crash).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 #[inline(always)]
 pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
     let Some(heap) = locked(hHeap) else {
@@ -188,7 +188,7 @@ pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes:
     core_alloc(&heap, &mut ctx.memory, dwFlags, dwBytes)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn HeapCreate(
     ctx: &mut Context,
     flOptions: u32, /* HEAP_FLAGS */
@@ -285,7 +285,7 @@ pub(crate) fn heap_reservation(initial: u32, maximum: u32) -> Option<u32> {
 /// by address, which grows with creation), stored when that many fit in `NumberOfHeaps`.
 // provenance: wine-informed dlls/ntdll/heap.c RtlGetProcessHeaps
 // Wine: dlls/kernelbase/memory.c GetProcessHeaps (RtlGetProcessHeaps)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32) -> u32 {
     let list: Vec<u32> = {
         let state = kernel32::lock();
@@ -308,7 +308,7 @@ pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32)
 /// The heap's handle stops working; its memory isn't given back (a mapping stays reserved).
 // Wine: dlls/kernelbase/memory.c HeapDestroy, dlls/ntdll/heap.c RtlDestroyHeap: the process
 // heap can't be destroyed, nor a handle that isn't a heap (FALSE, ERROR_INVALID_HANDLE).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn HeapDestroy(_ctx: &mut Context, hHeap: HANDLE) -> bool {
     let mut state = kernel32::lock();
     if let Some(heap) = state.heaps.remove(hHeap) {
@@ -332,7 +332,7 @@ pub fn HeapDestroy(_ctx: &mut Context, hHeap: HANDLE) -> bool {
     false
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn HeapSize(
     ctx: &mut Context,
     hHeap: HANDLE,
@@ -356,7 +356,7 @@ pub fn HeapSize(
     heap.size(&mut ctx.memory, lpMem.addr)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 #[inline(always)]
 pub fn HeapFree(
     ctx: &mut Context,
@@ -524,7 +524,7 @@ fn core_realloc(
     new_addr
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn HeapReAlloc(
     ctx: &mut Context,
     hHeap: HANDLE,
@@ -550,9 +550,7 @@ pub fn HeapReAlloc(
 /// heap in the same 64 KiB took its entry (heap/owner.rs).
 #[inline(always)]
 fn locked(hHeap: HANDLE) -> Option<crate::heap::Guard> {
-    // (As kernel32's lock had it: parallel mode reports a guest thread that got here around
-    // the builtins' wrappers.)
-    crate::gil::check_held("kernel32 heap");
+    // Each heap has its own Shell lock (rank 50) and kernel32::STATE has rank 40.
     crate::heap::by_handle(hHeap).or_else(|| locked_by_owner(hHeap))
 }
 
@@ -598,7 +596,7 @@ win32flags! {
 // process heap (GMEM_ZEROINIT: HEAP_ZERO_MEMORY), a fixed 0-byte GlobalAlloc 1 byte; a moveable
 // one a handle (a 0-byte one discarded). A size the heap can't give: NULL with
 // ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
     super::hlocal::global_alloc(ctx, uFlags.bits(), dwBytes)
 }
@@ -611,7 +609,7 @@ pub(crate) fn is_moveable(p: u32) -> bool {
 
 // Wine: dlls/kernelbase/memory.c GlobalFree (LocalFree): NULL, or the handle with
 // ERROR_INVALID_HANDLE when it is no block
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
     super::hlocal::local_free(ctx, hMem.addr)
 }
@@ -624,13 +622,13 @@ pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
 /// given (NULL with ERROR_NOT_ENOUGH_MEMORY when it can't be); a moveable block's memory may
 /// move, its handle stays. Size 0 discards an unlocked moveable block.
 // Wine: dlls/kernel32/heap.c GlobalReAlloc -> dlls/kernelbase/memory.c LocalReAlloc
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -> u32 {
     super::hlocal::global_realloc(ctx, hMem, dwBytes, uFlags.bits())
 }
 
 // Wine: dlls/kernel32/heap.c GlobalLock (LocalLock: a moveable block's lock count)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GlobalLock(ctx: &mut Context, hMem: u32) -> u32 {
     super::hlocal::local_lock(ctx, hMem)
 }
@@ -638,13 +636,13 @@ pub fn GlobalLock(ctx: &mut Context, hMem: u32) -> u32 {
 // Wine: dlls/kernel32/heap.c GlobalUnlock (a fixed block: TRUE; a moveable handle: LocalUnlock,
 // whether it is still locked, NO_ERROR once the count reaches 0, ERROR_NOT_LOCKED when it
 // wasn't; anything else TRUE with ERROR_INVALID_HANDLE, as Windows: Wine's is FALSE)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GlobalUnlock(ctx: &mut Context, hMem: u32) -> bool {
     super::hlocal::global_unlock(ctx, hMem)
 }
 
 // Wine: dlls/kernel32/heap.c GlobalHandle -> LocalHandle
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GlobalHandle(ctx: &mut Context, pMem: u32) -> u32 {
     super::hlocal::local_handle(ctx, pMem)
 }
@@ -877,7 +875,7 @@ mod invalid_handle_tests {
 // provenance: wine-informed dlls/kernelbase/memory.c HeapSummary
 // Wine: dlls/kernelbase/memory.c HeapSummary (cb checked first; HeapWalk sums cbData of the busy
 // entries and the regions' committed/uncommitted sizes; cbMaxReserve = cbReserved)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn HeapSummary(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpSummary: u32) -> bool {
     const HEAP_SUMMARY_SIZE: u32 = 20;
     let _ = dwFlags;
@@ -922,7 +920,7 @@ pub fn HeapSummary(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpSummary: u3
 // provenance: wine-informed dlls/kernelbase/memory.c HeapWalk
 // Wine: dlls/kernelbase/memory.c HeapWalk (PROCESS_HEAP_* <-> RTL_HEAP_ENTRY_* flags),
 // dlls/ntdll/heap.c RtlWalkHeap (STATUS_INVALID_HANDLE, STATUS_NO_MORE_ENTRIES)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn HeapWalk(ctx: &mut Context, hHeap: HANDLE, lpEntry: u32) -> bool {
     if lpEntry == 0 {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -980,7 +978,7 @@ const HEAP_COMPATIBILITY_INFORMATION: u32 = 0;
 /// Wine implements no other).
 // provenance: wine-informed dlls/ntdll/heap.c RtlQueryHeapInformation
 // Wine: dlls/kernelbase/memory.c HeapQueryInformation, dlls/ntdll/heap.c RtlQueryHeapInformation
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn HeapQueryInformation(
     ctx: &mut Context,
     HeapHandle: HANDLE,
@@ -1045,7 +1043,7 @@ fn heap_information_absent(name: &str) -> bool {
 // provenance: wine-informed dlls/ntdll/heap.c RtlSetHeapInformation
 // Wine: dlls/kernelbase/memory.c HeapSetInformation, dlls/ntdll/heap.c RtlSetHeapInformation
 // (FIXME "HEAP_INFORMATION_CLASS %u not implemented!" -> STATUS_SUCCESS)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn HeapSetInformation(
     ctx: &mut Context,
     HeapHandle: HANDLE,

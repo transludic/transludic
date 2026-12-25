@@ -269,8 +269,10 @@ pub mod lock_audit {
     pub const FILE: u8 = 45;
     /// `heap::owner::Shell`.
     pub const HEAP_SHELL: u8 = 50;
-    /// `kernel32::MAPPINGS` / `heap::POOL` / `kernel32::vprot`.
+    /// `kernel32::MAPPINGS` / `heap::POOL`.
     pub const MAPPINGS_POOL_VPROT: u8 = 60;
+    /// `kernel32::vprot` (taken under `MAPPINGS` during `VirtualAlloc`/`VirtualFree`).
+    pub const VPROT: u8 = 62;
     /// Leaf telemetry/wait locks (`SIGNALS`, `TRACE`, `FAKED`, etc.).
     pub const LEAF: u8 = 70;
 

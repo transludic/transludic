@@ -202,6 +202,18 @@ fn alloc_entry(ctx: &mut Context) -> Option<u32> {
             let first = block.wrapping_add(ENTRY);
             let mut t = table();
             let t = t.get_or_insert_with(Table::default);
+            if t.chunks.len() >= MAX_CHUNKS {
+                drop(t);
+                lock().process_heap.free_live(&mut ctx.memory, block);
+                return None;
+            }
+            // If another thread added a chunk while we allocated ours, preserve any unused bump
+            // entries from the earlier chunk on the free list so no slots are leaked.
+            let mut old_bump = t.bump;
+            while old_bump < t.end {
+                t.free.push(old_bump);
+                old_bump = old_bump.wrapping_add(ENTRY);
+            }
             t.chunks.push(first);
             t.bump = first.wrapping_add(ENTRY);
             t.end = first.wrapping_add(CHUNK_BYTES);
@@ -319,20 +331,18 @@ pub(crate) fn global_alloc(ctx: &mut Context, flags: u32, size: u32) -> u32 {
 // Wine: dlls/kernelbase/memory.c LocalFree
 // provenance: wine-port dlls/kernelbase/memory.c [LocalFree] (LGPL-2.1-or-later)
 pub(crate) fn local_free(ctx: &mut Context, h: u32) -> u32 {
-    if let Some(p) = ptr_from_handle(h)
-        && heap_block(ctx, p)
-    {
-        lock().process_heap.free(&mut ctx.memory, p);
-        owner().remove(&p);
-        return 0;
+    if let Some(p) = ptr_from_handle(h) {
+        let freed = lock().process_heap.free_live(&mut ctx.memory, p);
+        if freed {
+            owner().remove(&p);
+            return 0;
+        }
     }
     if let Some(mem) = mem_from_handle(ctx, h) {
         let p = ptr_of(ctx, mem);
-        if p != 0 && heap_block(ctx, p) {
-            lock().process_heap.free(&mut ctx.memory, p);
-        }
         if p != 0 {
             drop_owner(p, h);
+            let _ = lock().process_heap.free_live(&mut ctx.memory, p);
         }
         free_entry(ctx, mem);
         return 0;
@@ -509,11 +519,9 @@ pub(crate) fn local_realloc(ctx: &mut Context, h: u32, size: u32, flags: u32) ->
     if flags & LMEM_MOVEABLE != 0 && !locked {
         // Only a live block is freed (Wine's HeapFree validates): an entry whose block the
         // program already HeapFreed must not free it again (a double free corrupts the heap).
-        if old != 0 && heap_block(ctx, old) {
-            lock().process_heap.free(&mut ctx.memory, old);
-        }
         if old != 0 {
             drop_owner(old, h);
+            let _ = lock().process_heap.free_live(&mut ctx.memory, old);
         }
         let f = flags_of(ctx, mem) | MEM_FLAG_DISCARDED;
         set_flags(ctx, mem, f);
@@ -598,17 +606,24 @@ fn fixed_to_moveable(ctx: &mut Context, p: u32, flags: u32) -> u32 {
 // Wine: dlls/kernel32/heap.c LocalSize
 // provenance: wine-port dlls/kernel32/heap.c [LocalSize] (LGPL-2.1-or-later)
 pub(crate) fn local_size(ctx: &mut Context, h: u32) -> u32 {
-    if let Some(p) = ptr_from_handle(h)
-        && heap_block(ctx, p)
-    {
-        return lock().process_heap.size(&mut ctx.memory, p);
+    if let Some(p) = ptr_from_handle(h) {
+        let state = lock();
+        let heap = state.process_heap.lock();
+        if heap.is_live(&ctx.memory, p) {
+            return heap.size(&mut ctx.memory, p);
+        }
     }
     if let Some(mem) = mem_from_handle(ctx, h) {
         let p = ptr_of(ctx, mem);
-        if p == 0 || !heap_block(ctx, p) {
+        if p == 0 {
             return 0;
         }
-        return lock().process_heap.size(&mut ctx.memory, p);
+        let state = lock();
+        let heap = state.process_heap.lock();
+        if !heap.is_live(&ctx.memory, p) {
+            return 0;
+        }
+        return heap.size(&mut ctx.memory, p);
     }
     super::set_last_error(ERROR_INVALID_HANDLE);
     0

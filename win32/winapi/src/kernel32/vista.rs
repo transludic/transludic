@@ -390,11 +390,11 @@ pub fn GlobalMemoryStatusEx(ctx: &mut Context, lpBuffer: u32) -> bool {
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualLock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
     true
 }
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
     true
 }
@@ -404,7 +404,7 @@ pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
 /// LocalAlloc: a fixed block's pointer (a 0-byte one allowed) or a moveable block's handle
 /// (hlocal.rs); NULL with ERROR_NOT_ENOUGH_MEMORY when the heap can't give it (issue 1086).
 // Wine: dlls/kernelbase/memory.c LocalAlloc
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, uBytes: u32) -> u32 {
     super::hlocal::local_alloc(ctx, uFlags, uBytes)
 }
