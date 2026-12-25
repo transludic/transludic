@@ -45,6 +45,8 @@ mod tests_batch_a;
 #[cfg(test)]
 mod tests_create_caps;
 #[cfg(test)]
+mod tests_ddraw7_refused;
+#[cfg(test)]
 mod tests_detach_implicit;
 #[cfg(test)]
 mod tests_device3_states;
@@ -346,12 +348,11 @@ pub struct Vb {
 
 #[derive(Default)]
 pub struct State {
-    /// IDirectDraw, IDirectDraw2, IDirectDraw4, IDirectDraw7, IDirect3D3 and IDirect3DDevice3
+    /// IDirectDraw, IDirectDraw2, IDirectDraw4, IDirect3D3 and IDirect3DDevice3
     /// interface pointers (one DirectDraw object; 0 until made), and the references held on each.
     pub ddraw1: u32,
     pub ddraw2: u32,
     pub ddraw4: u32,
-    pub ddraw7: u32,
     pub d3d3: u32,
     pub device: u32,
     /// The surface interface the device renders to, holding a reference on it (Wine:
@@ -2357,11 +2358,7 @@ pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: 
 fn ddraw_alive() -> bool {
     let st = lock();
     let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
-    st.ddraw1 != 0
-        && (refs(st.ddraw1) != 0
-            || refs(st.ddraw2) != 0
-            || refs(st.ddraw4) != 0
-            || refs(st.ddraw7) != 0)
+    st.ddraw1 != 0 && (refs(st.ddraw1) != 0 || refs(st.ddraw2) != 0 || refs(st.ddraw4) != 0)
 }
 
 /// The DirectDraw object's IDirectDraw interface (made on first use, with its IDirectDraw4).
