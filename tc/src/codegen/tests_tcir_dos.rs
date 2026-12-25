@@ -257,9 +257,9 @@ fn ds_base_where_the_function_loads_ds() {
     }
 }
 
-/// The generated crate: every function through `enter_with_flags` (the flags pass both ways), calls
-/// through the callees' wrappers (no function's body or facts in another's module), and the
-/// runtime asked whether it can run them.
+/// The generated crate: every function through `enter_dos` (all flags including DF pass both
+/// ways), calls through the callees' wrappers (no function's body or facts in another's module),
+/// and the runtime asked whether it can run them.
 #[test]
 fn wrappers_and_modules() {
     let state = module(true);
@@ -294,12 +294,12 @@ fn wrappers_and_modules() {
         .unwrap();
     for f in &part.funcs {
         let want = format!(
-            "runtime::tcir::enter_with_flags(ctx, entry, {0:#x}, t_{0:x})",
+            "runtime::tcir::enter_dos(ctx, entry, {0:#x}, t_{0:x})",
             f.entry
         );
         assert_eq!(cg.buf.matches(&want).count(), 1, "{want}: {}", cg.buf);
     }
-    for other in ["call_leaf", "tcir::enter("] {
+    for other in ["call_leaf", "tcir::enter(", "tcir::enter_with_flags("] {
         assert!(!cg.buf.contains(other), "{other}: {}", cg.buf);
     }
     let check = format!(
@@ -310,5 +310,76 @@ fn wrappers_and_modules() {
     let caller = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
     assert!(caller.contains("call i32 @tcc_1010(") || caller.contains("@tcc_1010(ptr"));
     assert!(!caller.contains("@t_1010("), "{caller}");
+    // Non-planar DOS builds must emit zero VGA planar checks.
+    assert!(!caller.contains("tcir_vga_"), "{caller}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--vga-planar` emits cold VGA planar guards and `ir_mode_check!(dos planar ABI)` for flat
+/// DOS modules, while non-planar DOS and Win32 modules emit zero VGA planar checks (issue #2852).
+#[test]
+fn vga_planar_emits_guards_only_when_enabled() {
+    // 0x1000: mov al, [esi]; mov [edi], al; ret
+    let code: [(u32, &[u8]); 1] = [(0x1000, &[0x8a, 0x06, 0x88, 0x07, 0xc3])];
+    let blocks = super::tests::blocks32(&code);
+    let part = partition(&[(0x1000, &[0x1000])], &[]);
+
+    for (flat_dos, vga_planar) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut state = module(flat_dos);
+        state.vga_planar = vga_planar;
+        let mut cg = CodeGen::new(&state, false, false, false);
+        let mut ir = super::tcir::Ir::default();
+        let f = &part.funcs[0];
+        let r = cg.try_ir(f, &part, &blocks).unwrap();
+        cg.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
+        ir.regions.push(r);
+        let dir = std::env::temp_dir().join(format!(
+            "tc-ir-vga-{}-{}-{}",
+            std::process::id(),
+            flat_dos as u8,
+            vga_planar as u8
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None)
+            .unwrap();
+        let ll = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
+        let expect_guards = flat_dos && vga_planar;
+        assert_eq!(
+            ll.contains("@tcir_vga_planar_active"),
+            expect_guards,
+            "flat_dos={flat_dos} vga_planar={vga_planar}: {ll}"
+        );
+        assert_eq!(
+            ll.contains("@tcir_vga_read_1"),
+            expect_guards,
+            "flat_dos={flat_dos} vga_planar={vga_planar}: {ll}"
+        );
+        assert_eq!(
+            ll.contains("@tcir_vga_write_1"),
+            expect_guards,
+            "flat_dos={flat_dos} vga_planar={vga_planar}: {ll}"
+        );
+        let want_check = if expect_guards {
+            format!(
+                "runtime::ir_mode_check!(dos planar {});\n",
+                runtime::exit_kind::ABI
+            )
+        } else if flat_dos {
+            format!(
+                "runtime::ir_mode_check!(dos {});\n",
+                runtime::exit_kind::ABI
+            )
+        } else {
+            format!(
+                "runtime::ir_mode_check!(tso {});\n",
+                runtime::exit_kind::ABI
+            )
+        };
+        assert!(
+            cg.buf.contains(&want_check),
+            "flat_dos={flat_dos} vga_planar={vga_planar}: want {want_check:?} in {}",
+            cg.buf
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

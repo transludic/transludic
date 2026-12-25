@@ -224,14 +224,22 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     run(ctx, entry, func, t)
 }
 
-/// `enter` for a function whose own entry keeps the caller's flags too, as the CPU does: one that
-/// reads them or hands them on (tc callflags.rs), and every one of a flat DOS program (tc's
-/// WindowsModule::flat_dos), whose calls pass flags both ways. The direction flag is clear there.
+/// `enter` for a function whose own entry keeps the caller's arithmetic flags too, as the CPU
+/// does: one that reads them or hands them on (tc callflags.rs). The direction flag is clear
+/// there, as Windows' calling convention requires.
 #[inline(always)]
 pub fn enter_with_flags(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     if entry == func {
         ctx.cpu.flags.remove(crate::Flags::DF);
     }
+    run(ctx, entry, func, t)
+}
+
+/// `enter` for a flat DOS function (tc's `WindowsModule::flat_dos`): keeps all of the caller's
+/// flags, including `DF`, at both the function's own entry and middle entries (matching hardware
+/// x86, where DOS assembly routines pass `DF = 1` across calls and returns).
+#[inline(always)]
+pub fn enter_dos(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     run(ctx, entry, func, t)
 }
 

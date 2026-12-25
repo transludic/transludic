@@ -271,6 +271,30 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
         ("tcir_port_in", e!(c t::tcir_port_in, _)),
         ("tcir_bcd", e!(c runtime::tcir_bcd, _, _, _, _)),
         ("tcir_dos", e!(ucu runtime::tcir_dos::tcir_dos, _, _, _, _)),
+        (
+            "tcir_vga_read_1",
+            e!(ucu runtime::tcir_dos::tcir_vga_read_1, _, _),
+        ),
+        (
+            "tcir_vga_read_2",
+            e!(ucu runtime::tcir_dos::tcir_vga_read_2, _, _),
+        ),
+        (
+            "tcir_vga_read_4",
+            e!(ucu runtime::tcir_dos::tcir_vga_read_4, _, _),
+        ),
+        (
+            "tcir_vga_write_1",
+            e!(ucu runtime::tcir_dos::tcir_vga_write_1, _, _, _),
+        ),
+        (
+            "tcir_vga_write_2",
+            e!(ucu runtime::tcir_dos::tcir_vga_write_2, _, _, _),
+        ),
+        (
+            "tcir_vga_write_4",
+            e!(ucu runtime::tcir_dos::tcir_vga_write_4, _, _, _),
+        ),
     ]);
     m
 }

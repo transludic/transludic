@@ -965,6 +965,8 @@ pub struct CodeGen<'a> {
     /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
     /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
     ir_call_flags: Option<callflags::CallReads>,
+    /// Flat-DOS Mode X (`--vga-planar` / `TC_VGA_PLANAR=1`): guard IR loads/stores on 0xA0000..0xB0000.
+    vga_planar: bool,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -1083,6 +1085,7 @@ impl<'a> CodeGen<'a> {
             wasm_kept: None,
             returns_flags: None,
             ir_call_flags: None,
+            vga_planar: state.vga_planar,
             call_guards: if functions {
                 guards::load()
             } else {

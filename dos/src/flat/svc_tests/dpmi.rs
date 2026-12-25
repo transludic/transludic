@@ -681,3 +681,101 @@ fn int31_0500_agrees_with_cmos() {
         assert_eq!(field(&c, 0x00), field(&c, 0x18) * 4096, "one block");
     });
 }
+
+/// 0501h allocations are registered as plausible interpreter code ranges so dynamically loaded
+/// drivers/overlays execute in the interpreter instead of panicking with `unknown addr`; 0503h
+/// updates the range on grow/shrink/move and 0502h unregisters it on free (issue #3136).
+#[test]
+fn int31_0501_executes_dynamic_code_and_tracks_resize_free() {
+    run(|| {
+        let mut c = ctx();
+        let alloc = |c: &mut Context, size: u32| -> (u32, u32) {
+            c.cpu.regs.set_bx((size >> 16) as u16);
+            c.cpu.regs.set_cx(size as u16);
+            call(c, 0x0501);
+            assert!(!cf(c), "0501h alloc {size:#x} failed");
+            let r = &c.cpu.regs;
+            (
+                (r.get_bx() as u32) << 16 | r.get_cx() as u32,
+                (r.get_si() as u32) << 16 | r.get_di() as u32,
+            )
+        };
+        let resize = |c: &mut Context, handle: u32, size: u32| -> (u32, u32) {
+            c.cpu.regs.set_si((handle >> 16) as u16);
+            c.cpu.regs.set_di(handle as u16);
+            c.cpu.regs.set_bx((size >> 16) as u16);
+            c.cpu.regs.set_cx(size as u16);
+            call(c, 0x0503);
+            assert!(!cf(c), "0503h resize {handle:#x} to {size:#x} failed");
+            let r = &c.cpu.regs;
+            (
+                (r.get_bx() as u32) << 16 | r.get_cx() as u32,
+                (r.get_si() as u32) << 16 | r.get_di() as u32,
+            )
+        };
+        let free = |c: &mut Context, handle: u32| {
+            c.cpu.regs.set_si((handle >> 16) as u16);
+            c.cpu.regs.set_di(handle as u16);
+            call(c, 0x0502);
+            assert!(!cf(c), "0502h free {handle:#x} failed");
+        };
+        const SENTINEL: u32 = 0xdead_beef;
+        const STACK: u32 = 0x5_0000;
+        let run_code = |c: &mut Context, pc: u32, eax_in: u32| -> u32 {
+            c.cpu.regs.esp = STACK;
+            c.memory.write::<u32>(STACK, SENTINEL);
+            c.cpu.regs.eax = eax_in;
+            let ret = c.dispatch(pc);
+            assert_eq!(ret, SENTINEL, "ret from {pc:#x}");
+            c.cpu.regs.eax
+        };
+        let assert_unknown = |c: &mut Context, pc: u32, label: &str| {
+            assert!(
+                !runtime::interp_api::accepts(c, pc),
+                "{label}: {pc:#x} should not be accepted"
+            );
+            c.cpu.regs.esp = STACK;
+            c.memory.write::<u32>(STACK, SENTINEL);
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| c.dispatch(pc)));
+            assert!(res.is_err(), "{label}: dispatch({pc:#x}) should panic");
+        };
+
+        // 32-bit x86: `add eax, 0x1234; ret` (05 34 12 00 00 c3).
+        const ADD_1234: [u8; 6] = [0x05, 0x34, 0x12, 0x00, 0x00, 0xc3];
+        // 32-bit x86: `add eax, 0x5678; ret` (05 78 56 00 00 c3).
+        const ADD_5678: [u8; 6] = [0x05, 0x78, 0x56, 0x00, 0x00, 0xc3];
+
+        // 1. Allocate 1 page, write code, execute via dispatch.
+        let (a, ha) = alloc(&mut c, 0x1000);
+        c.memory.bytes[a as usize..][..ADD_1234.len()].copy_from_slice(&ADD_1234);
+        assert_eq!(run_code(&mut c, a, 0x100), 0x1334);
+        // Unallocated page next door is rejected.
+        assert_unknown(&mut c, a + 0x1000, "unallocated page");
+
+        // 2. Grow in place to 2 pages: second page becomes executable.
+        let (a_grown, ha) = resize(&mut c, ha, 0x2000);
+        assert_eq!(a_grown, a, "expected in-place grow");
+        c.memory.bytes[(a + 0x1000) as usize..][..ADD_5678.len()].copy_from_slice(&ADD_5678);
+        assert_eq!(run_code(&mut c, a + 0x1000, 0x200), 0x5878);
+
+        // 3. Shrink back to 1 page: second page is unregistered and invalidated from cache.
+        let (a_shrunk, ha) = resize(&mut c, ha, 0x1000);
+        assert_eq!(a_shrunk, a, "expected in-place shrink");
+        assert_unknown(&mut c, a + 0x1000, "shrunk tail page");
+        assert_eq!(run_code(&mut c, a, 0x10), 0x1244);
+
+        // 4. Allocate a blocker immediately after `a`, then grow `a` so it moves to `a2`.
+        let (blocker, h_blocker) = alloc(&mut c, 0x1000);
+        assert_eq!(blocker, a + 0x1000);
+        let (a2, ha2) = resize(&mut c, ha, 0x3000);
+        assert_ne!(a2, a, "expected moving resize");
+        // Moved code runs at the new address; old address is no longer executable.
+        assert_eq!(run_code(&mut c, a2, 0x40), 0x1274);
+        assert_unknown(&mut c, a, "old address after move");
+
+        // 5. Free both blocks: freed address is unregistered and fails dispatch.
+        free(&mut c, ha2);
+        free(&mut c, h_blocker);
+        assert_unknown(&mut c, a2, "freed block");
+    });
+}

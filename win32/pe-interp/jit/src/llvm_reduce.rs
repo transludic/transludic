@@ -568,6 +568,9 @@ impl Lx<'_> {
     /// control-flow computations in both copies. Each first address wraps
     /// as usual. A full byte-range check makes subsequent offsets linear.
     pub(super) fn product_loop(&mut self, caller: &Region) -> Option<()> {
+        if self.vga_planar {
+            return None;
+        }
         let bi = self.bi;
         let b = &self.r.blocks[bi];
         if caller.pc == self.r.pc || self.values.is_some() || !load_product(b, bi as B) {
@@ -888,6 +891,9 @@ fn recognize(block: &Block, to: B) -> Option<Reduction> {
 
 impl Lx<'_> {
     pub(super) fn reduce_prefix(&mut self, to: B, args: &mut [String]) {
+        if self.vga_planar {
+            return;
+        }
         if self.tc.is_none() || to as usize == self.bi {
             return;
         }

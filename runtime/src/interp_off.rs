@@ -37,6 +37,7 @@ pub fn set_enabled(_: bool) {}
 pub fn set_log(_: bool) {}
 pub fn set_heap_code(_: bool) {}
 pub fn add_code_range(_: u32, _: u32, _: bool) {}
+pub fn remove_code_range(_: u32, _: u32) {}
 pub fn set_force(_: Vec<u32>, _: Vec<(u32, u32)>, _: Option<(u64, u32)>) {}
 pub fn set_force_suspended(_: bool) {}
 pub type ReportFn = fn(u32, &'static str);

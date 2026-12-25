@@ -20,7 +20,12 @@ macro_rules! ir_mode_check {
     (tso $abi:literal) => {
         $crate::ir_mode_check!($abi);
     };
-    // A flat DOS module's.
+    // A flat DOS module compiled with Mode X (`--vga-planar`) guards.
+    (dos planar $abi:literal) => {
+        $crate::ir_mode_check!($abi);
+        $crate::ir_mode_check_dos!(planar);
+    };
+    // A flat DOS module's (without VGA planar guards).
     (dos $abi:literal) => {
         $crate::ir_mode_check!($abi);
         $crate::ir_mode_check_dos!();
@@ -42,20 +47,24 @@ macro_rules! ir_mode_check {
 
 /// `ir_mode_check!(dos ..)`'s part: a program that needs `vga_planar` (mode X) reads and writes
 /// video memory with ordinary loads and stores, which the feature sends to the VGA's planes.
+/// Modules translated with `tc --vga-planar` emit `ir_mode_check!(dos planar ABI)` and guard
+/// accesses to `0xA0000..0xB0000` at runtime; unguarded DOS IR modules are still refused.
 #[cfg(not(feature = "vga_planar"))]
 #[macro_export]
 macro_rules! ir_mode_check_dos {
     () => {};
+    (planar) => {};
 }
 
 #[cfg(feature = "vga_planar")]
 #[macro_export]
 macro_rules! ir_mode_check_dos {
+    (planar) => {};
     () => {
         compile_error!(
-            "this DOS program has functions compiled through tc's IR (TC_IR), whose loads and \
-             stores don't reach the VGA planes of the runtime feature vga_planar (mode X); the \
-             runtime is built with it. Translate without TC_IR."
+            "this DOS program has functions compiled through tc's IR (TC_IR) without --vga-planar, \
+             whose loads and stores don't reach the VGA planes of the runtime feature vga_planar \
+             (mode X); the runtime is built with it. Translate with --vga-planar (or without TC_IR)."
         );
     };
 }
@@ -73,7 +82,7 @@ macro_rules! ir_mode_check {
              (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
         );
     };
-    ($(dos)? $($abi:literal)?) => {
+    ($(dos $(planar)?)? $($abi:literal)?) => {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR) without TC_TSO, which \
              don't do what the runtime feature tso-atomic adds to memory accesses; translate with \
@@ -85,7 +94,7 @@ macro_rules! ir_mode_check {
 #[cfg(any(feature = "guest-fold", feature = "null_page_check"))]
 #[macro_export]
 macro_rules! ir_mode_check {
-    ($(tso)? $(dos)? $($abi:literal)?) => {
+    ($(tso)? $(dos $(planar)?)? $($abi:literal)?) => {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR), which don't do what the \
              runtime features guest-fold and null_page_check add to memory accesses; \
@@ -150,22 +159,39 @@ mod tests {
                 "{old}: {err}"
             );
         }
-        // A Windows program has no VGA planes to reach; a DOS one does.
+        // A Windows program has no VGA planes to reach; a DOS one does unless compiled with
+        // `--vga-planar` (`dos planar`).
         let dos = &format!("ir_mode_check!(dos {});", crate::exit_kind::ABI);
+        let dos_planar = &format!("ir_mode_check!(dos planar {});", crate::exit_kind::ABI);
         let (ok, err) = build(Some("vga_planar"), check);
         assert!(ok, "{err}");
         let (ok, err) = build(None, dos);
         assert!(ok, "{err}");
+        let (ok, err) = build(None, dos_planar);
+        assert!(ok, "{err}");
+        let (ok, err) = build(Some("vga_planar"), dos_planar);
+        assert!(ok, "dos planar with vga_planar: {err}");
+        let bad_planar = format!("ir_mode_check!(dos planar {});", crate::exit_kind::ABI - 1);
+        let (ok, err) = build(Some("vga_planar"), &bad_planar);
+        assert!(
+            !ok && err.contains("translate the program again"),
+            "mismatched ABI for dos planar: {err}"
+        );
         for f in ["vga_planar", "guest-fold", "null_page_check", "tso-atomic"] {
             let (ok, err) = build(Some(f), dos);
-            assert!(!ok && err.contains("ranslate without TC_IR"), "{f}: {err}");
+            assert!(!ok && err.contains("without TC_IR"), "{f}: {err}");
             // Each refusal names its own reason.
             let planes = err.contains("VGA planes of the runtime feature vga_planar");
             assert_eq!(planes, f == "vga_planar", "{f}: {err}");
         }
         for f in ["guest-fold", "null_page_check", "tso-atomic"] {
+            let (ok, err) = build(Some(f), dos_planar);
+            assert!(
+                !ok && err.contains("without TC_IR"),
+                "dos planar with {f}: {err}"
+            );
             let (ok, err) = build(Some(f), check);
-            assert!(!ok && err.contains("translate without TC_IR"), "{f}: {err}");
+            assert!(!ok && err.contains("without TC_IR"), "{f}: {err}");
             let (ok, err) = build(Some(f), "");
             assert!(ok, "{f}, no IR functions: {err}");
         }

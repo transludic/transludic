@@ -2972,11 +2972,9 @@ impl<'a> CodeGen<'a> {
                 // The depth check (see Context::depth) is the callee's: gen_wrapper.
                 let slots = self.frame_reload(last.iced.ip32());
                 let abi = self.abi_after(last.iced.ip32());
-                // Flat DOS: asm routines return status in the flags (Watcom's DOS error check
-                // reads the CF an int left), so they cross calls through ctx.
-                let flags_back = if self.module.is_flat_dos()
-                    && mode.flags_in.get(&next).copied().unwrap_or(1) != 0
-                {
+                // Flat DOS: asm routines pass both arithmetic flags and DF across calls through
+                // ctx (Watcom's DOS error check reads CF; string helpers may rely on DF).
+                let flags_back = if self.module.is_flat_dos() {
                     "flags = LFlags::from_flags(ctx.cpu.flags);"
                 } else {
                     ""
@@ -3262,14 +3260,16 @@ impl<'a> CodeGen<'a> {
         // by a computed jump that left through dispatch, and the structured form itself,
         // entered from the dispatcher form (see gen_structured).
         let whole = part.split.get(&f.entry).unwrap_or(&f.entry);
-        let ctx_flags = format!(
-            "{{ let mut f = LFlags::from_flags(ctx.cpu.flags); if entry == {whole:#x} {{ f.df = false; }} f }}"
-        );
-        // Flat DOS: flags read before they are set at the entry come from the caller (see
-        // spill_flags).
-        let entry_reads =
-            self.module.is_flat_dos() && mode.flags_in.get(&f.entry).copied().unwrap_or(1) != 0;
-        let flags = if part.split.contains_key(&f.entry) || entry_reads {
+        let dos = self.module.is_flat_dos();
+        let ctx_flags = if dos {
+            "LFlags::from_flags(ctx.cpu.flags)".to_string()
+        } else {
+            format!(
+                "{{ let mut f = LFlags::from_flags(ctx.cpu.flags); if entry == {whole:#x} {{ f.df = false; }} f }}"
+            )
+        };
+        // Flat DOS: preserve all caller flags (including DF) across calls and returns.
+        let flags = if dos || part.split.contains_key(&f.entry) {
             ctx_flags
         } else if mid {
             format!(

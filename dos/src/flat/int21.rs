@@ -702,7 +702,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
         }
         // Free memory (selector es).
         0x49 => {
-            if dpmi::dos_free(ctx.get_sreg(0)) {
+            if dpmi::dos_free(ctx, ctx.get_sreg(0)) {
                 ok(ctx);
             } else {
                 err(ctx, 9);
@@ -720,7 +720,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
             } else if sel == SEL_PSP {
                 ok(ctx);
             } else {
-                match dpmi::dos_resize(sel, paras) {
+                match dpmi::dos_resize(ctx, sel, paras) {
                     Ok(()) => ok(ctx),
                     Err(Some(max)) => {
                         ctx.cpu.regs.ebx = max;

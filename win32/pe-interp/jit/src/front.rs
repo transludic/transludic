@@ -2607,9 +2607,22 @@ impl<'a> Fe<'a> {
         ));
     }
 
+    fn vga_may_hit(&self, addr: V, size: u32) -> bool {
+        if !self.f.dos.as_ref().is_some_and(|d| d.vga_planar) {
+            return false;
+        }
+        if let Some(k) = self.const_of(addr) {
+            let extra = size.saturating_sub(1);
+            return k.wrapping_sub(0xA0000 - extra) < 0x10000 + extra;
+        }
+        true
+    }
+
     fn load(&mut self, size: u8, signed: bool, addr: V) -> V {
         let f = self.aff(addr);
-        if !signed && let Some(&(_, _, v)) = self.mem.iter().find(|(a, s, _)| *a == f && *s == size)
+        if !signed
+            && !self.vga_may_hit(addr, u32::from(size))
+            && let Some(&(_, _, v)) = self.mem.iter().find(|(a, s, _)| *a == f && *s == size)
         {
             return if size == 4 {
                 v

@@ -29,7 +29,8 @@ pub const HOOKED: bool = cfg!(feature = "vga_planar");
 pub const WINDOW: u32 = 0xa0000;
 pub const PLANE_SIZE: usize = 0x10000;
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+#[unsafe(export_name = "tcir_vga_planar_active")]
+pub static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Byte reads and writes the planes took since `take_counts` (THESEUS_DOS_STATS: the cost).
 static READS: AtomicU64 = AtomicU64::new(0);
 static WRITES: AtomicU64 = AtomicU64::new(0);
@@ -164,6 +165,14 @@ pub fn active() -> bool {
 #[inline(always)]
 pub fn hit(addr: u32) -> bool {
     addr.wrapping_sub(WINDOW) < PLANE_SIZE as u32 && active()
+}
+
+/// Whether a `size`-byte access at `addr` overlaps the window while the planes are on
+/// (including accesses straddling `0x9FFFF`/`0xA0000` or `0xAFFFF`/`0xB0000`).
+#[inline(always)]
+pub fn hit_range(addr: u32, size: u32) -> bool {
+    let extra = size.saturating_sub(1);
+    addr.wrapping_sub(WINDOW - extra) < PLANE_SIZE as u32 + extra && active()
 }
 
 /// Whether [addr, addr + len) touches the window while the planes are on (bulk copies take the

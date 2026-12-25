@@ -1212,8 +1212,10 @@ impl CodeGen<'_> {
                 (g.entry == f.entry || whole.is_some() && part.split.get(&g.entry) == whole)
                     && func::loads_ds(g, blocks)
             });
-            front::tcfn::form_dos(f.entry, &refs, ds_moves)
-                .map(|x| x.with_due(func::loop_heads(f, part, blocks)))
+            front::tcfn::form_dos(f.entry, &refs, ds_moves).map(|x| {
+                x.with_due(func::loop_heads(f, part, blocks))
+                    .with_vga_planar(self.vga_planar)
+            })
         } else {
             front::tcfn::form_steps(f.entry, &refs, stepped)
         };
@@ -1409,7 +1411,13 @@ impl CodeGen<'_> {
         let dos = self.module.is_flat_dos();
         let reads = (self.ir_call_flags.as_ref()).is_some_and(|(entry, _)| entry.contains(&whole));
         let flags = dos || reads;
-        let enter = if flags { "enter_with_flags" } else { "enter" };
+        let enter = if dos {
+            "enter_dos"
+        } else if reads {
+            "enter_with_flags"
+        } else {
+            "enter"
+        };
         let body = if leaf && !flags && !part.split.contains_key(&f.entry) {
             format!("runtime::tcir::call_leaf(ctx, entry, {whole:#x}, t_{whole:x})")
         } else {
@@ -1449,6 +1457,7 @@ impl CodeGen<'_> {
         }
         std::fs::create_dir_all(&dir)?;
         let dos = self.module.is_flat_dos();
+        let vga_planar = dos && self.vga_planar;
         let available = |pc| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
         // A flat DOS module's functions pass their whole state, the flags too, through their
         // wrappers: no calls between compiled functions (llvm.rs module_tc_linked).
@@ -1457,6 +1466,7 @@ impl CodeGen<'_> {
         } else {
             llvm::Indirect::new(&ir.regions, &self.mem.bytes, available)
         };
+        plan.vga_planar = vga_planar;
         plan.addresses = flat_addresses(
             self.module,
             self.mem.mappings.vec(),
@@ -1750,15 +1760,17 @@ impl CodeGen<'_> {
         log::info!("{}", wrote(&names));
         // A compile error with a runtime whose features IR functions would ignore, or whose IR
         // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
+        let mode_tag = if vga_planar {
+            "dos planar "
+        } else if dos {
+            "dos "
+        } else if ir_has_tso {
+            "tso "
+        } else {
+            ""
+        };
         self.line(format!(
-            "runtime::ir_mode_check!({}{});",
-            if dos {
-                "dos "
-            } else if ir_has_tso {
-                "tso "
-            } else {
-                ""
-            },
+            "runtime::ir_mode_check!({mode_tag}{});",
             runtime::exit_kind::ABI
         ));
         // Another target's text runs in a browser too, only slower, so nothing else would tell.
