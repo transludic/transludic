@@ -103,6 +103,8 @@ mod tests_lowered3;
 #[cfg(test)]
 mod tests_pc_scope;
 #[cfg(test)]
+mod tests_perf_fix1_p1;
+#[cfg(test)]
 mod tests_perf_fix1_p12;
 #[cfg(test)]
 mod tests_perf_fix1_p2;

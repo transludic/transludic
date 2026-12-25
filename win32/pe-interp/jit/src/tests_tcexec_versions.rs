@@ -411,10 +411,10 @@ fn model(guest: &Guest, c: &Case) -> [u32; 3] {
                 write(r, read(r).wrapping_sub(product));
             }
             Shape::Row => {
-                let float = |at: u32| f32::from_bits(read(at));
+                let float = |at: u32| f64::from(f32::from_bits(read(at)));
                 for k in [0, 4, 8, 12] {
                     let (x, y) = (x.wrapping_add(k), y.wrapping_add(k));
-                    write(x, (float(r) * float(y) + float(x)).to_bits());
+                    write(x, ((float(r) * float(y) + float(x)) as f32).to_bits());
                 }
             }
         }
