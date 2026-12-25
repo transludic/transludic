@@ -1245,6 +1245,7 @@ fn handle_control_color(ctx: &mut Context, hdc_raw: u32, ctl_type: u32) -> u32 {
     super::GetSysColorBrush(ctx, bg_index)
 }
 
+// Wine: dlls/user32/defwnd.c DefWindowProcW
 #[win32_derive::dllexport]
 pub fn DefWindowProcW(
     _ctx: &mut Context,
