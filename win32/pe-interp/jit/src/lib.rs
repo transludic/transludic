@@ -79,6 +79,8 @@ mod tests_facts_pops;
 #[cfg(test)]
 mod tests_facts_words;
 #[cfg(test)]
+mod tests_ffree_pop;
+#[cfg(test)]
 mod tests_flags;
 #[cfg(test)]
 mod tests_helpers;

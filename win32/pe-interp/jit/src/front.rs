@@ -3642,31 +3642,28 @@ impl<'a> Fe<'a> {
                 self.mmx_mode = false;
                 self.mmx_dirty = 0;
             }
-            // `ffree st(i)` marks slot i empty without modifying TOP. `lower_fn` admits `fincstp`
-            // only right after `ffree st(0)`, where the pair is a pop that also clears C1.
-            Ffree_sti => {}
-            Fincstp => {
-                self.emit(Op::X87(X87::Pop));
-                let cc = self.emit(Op::LoadState(S_FCC));
-                let cc = self.binc(Bin::And, cc, !0x0200);
-                self.emit(Op::StoreState(S_FCC, cc));
+            // irsimd: `ffree st(0)` is a pop and `ffree st(i)` (i > 0) nothing; a fincstp right
+            // after `ffree st(0)` is part of that pop (tc fpu.rs; compiled code has no tags).
+            // `lower_fn` admits no other fincstp.
+            Ffree_sti => {
+                if sti(0) == 0 {
+                    self.emit(Op::X87(X87::Pop));
+                }
             }
-            // ffreep st(i): st(i) freed, then TOP incremented (pop in linear mode).
+            Fincstp => {}
+            // ffreep st(i): st(i) freed, then a pop; compiled code has no tags, so the pop.
             Ffreep_sti => {
                 self.emit(Op::X87(X87::Pop));
             }
             // fneni, fndisi: the 8087's interrupt mask; a no-op from the 80287 on (the host
             // runs them as such: tc_native_x87_more).
             Fneni | Fndisi => {}
-            // fdecstp: TOP - 1 mod 8 and clear C1 (Intel SDM Vol. 2A FDECSTP).
+            // fdecstp: TOP - 1 mod 8 (Intel SDM vol. 2A FDECSTP), on the model's top.
             Fdecstp => {
                 let top = self.emit(Op::LoadState(S_FTOP));
                 let t = self.binc(Bin::Add, top, 7);
                 let t = self.binc(Bin::And, t, 7);
                 self.emit(Op::StoreState(S_FTOP, t));
-                let cc = self.emit(Op::LoadState(S_FCC));
-                let cc = self.binc(Bin::And, cc, !0x0200);
-                self.emit(Op::StoreState(S_FCC, cc));
             }
             // fxtract, fbld, fbstp: the runtime's, on the state written back (tcir_fpu_image;
             // runtime fpu.rs FPU::fxtract, Context::fbld, fbstp, which the interpreter runs).
