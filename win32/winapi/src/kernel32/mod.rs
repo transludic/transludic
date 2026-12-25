@@ -334,6 +334,8 @@ mod tests_nt_section;
 #[cfg(test)]
 mod tests_oem;
 #[cfg(test)]
+mod tests_path_long;
+#[cfg(test)]
 mod tests_profile_wine;
 #[cfg(test)]
 mod tests_pseudo;
