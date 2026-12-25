@@ -60,7 +60,7 @@ fn is_aarch64(target: &str) -> bool {
 }
 
 fn is_darwin_arm64(target: &str) -> bool {
-    is_aarch64(target) && (target.contains("-apple-darwin") || target.contains("-apple-ios"))
+    is_aarch64(target) && target.contains("-apple-darwin")
 }
 
 fn macos_version() -> String {
@@ -516,6 +516,10 @@ impl Config {
     }
 
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
+        assert!(
+            !target.contains("-apple-ios"),
+            "iOS targets are not supported: {target}"
+        );
         let wasm = target.starts_with("wasm32");
         let aarch64 = is_aarch64(target);
         let darwin_arm64 = is_darwin_arm64(target);

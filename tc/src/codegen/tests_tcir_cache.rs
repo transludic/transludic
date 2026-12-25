@@ -1281,3 +1281,9 @@ fn modules_for_target_emits_only_needed_variants() {
         ]
     );
 }
+
+#[test]
+#[should_panic(expected = "iOS targets are not supported")]
+fn for_target_refuses_ios() {
+    let _ = Config::for_target("aarch64-apple-ios", "", String::new());
+}
