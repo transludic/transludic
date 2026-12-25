@@ -431,8 +431,10 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
                 );
             }
             TickAction::Call => {
-                // The callback is called from inside some API call: keep that caller's registers.
+                // The callback is called from inside some API call: keep that caller's registers
+                // and LastError (Windows runs timer callbacks on a dedicated timer thread).
                 let (regs, flags) = (ctx.cpu.regs.clone(), ctx.cpu.flags);
+                let last_error = crate::last_error::read_last_error(ctx);
                 CURRENT.set(Some(id));
                 // Windows runs the callback on its timer thread at THREAD_PRIORITY_TIME_CRITICAL
                 // (Wine: dlls/winmm/time.c TIME_MMTimeStart; tests/timer.c:189). Here it runs on
@@ -447,6 +449,7 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
                 if was != THREAD_PRIORITY_ERROR_RETURN {
                     crate::kernel32::SetThreadPriority(ctx, me, was);
                 }
+                crate::kernel32::SetLastError(ctx, last_error);
                 CURRENT.set(None);
                 // If the timer callback redirected (e.g. longjmp out of the callback), preserve
                 // its restored register state and return immediately so `serve_attention` unwinds.
@@ -684,6 +687,42 @@ mod tests {
         assert_eq!(RUNNING.load(Ordering::Relaxed), 0, "the pass let go");
         state().timers.retain(|t| t.id != id);
         ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+    }
+
+    #[test]
+    fn timer_callback_preserves_last_error() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::timer_callback_preserves_last_error"),
+            timer_callback_preserves_last_error_body,
+        );
+    }
+
+    fn timer_callback_preserves_last_error_body() {
+        let mut ctx = context();
+        let teb = 0x2000;
+        ctx.cpu.regs.fs_base = teb;
+        const ORIG_ERR: u32 = 2; // ERROR_FILE_NOT_FOUND
+        const CB_ERR: u32 = 87; // ERROR_INVALID_PARAMETER
+        crate::kernel32::SetLastError(&mut ctx, ORIG_ERR);
+
+        let id = 0x7100_0002;
+        let mine = move |t: &Timer| t.id == id;
+        state().timers.push(timer(id, false, CALLBACK_A));
+        ON_CALLBACK.with(|cb| {
+            *cb.borrow_mut() = Some(Box::new(|ctx, _, _| {
+                crate::kernel32::SetLastError(ctx, CB_ERR);
+                assert_eq!(crate::kernel32::GetLastError(ctx), CB_ERR);
+            }));
+        });
+        run(&mut ctx, mine, 0);
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+        state().timers.retain(|t| t.id != id);
+
+        assert_eq!(
+            crate::kernel32::GetLastError(&mut ctx),
+            ORIG_ERR,
+            "timer callback must not clobber the interrupted thread's LastError"
+        );
     }
 }
 
