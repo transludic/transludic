@@ -460,9 +460,7 @@ impl ParsedNum {
         let mut seen_trail_sign = false;
         let mut seen_close_paren = false;
         while let Some(&ch) = chars.get(i) {
-            if ch.is_whitespace() {
-                i = i.saturating_add(1);
-            } else if ch == ',' && base_shift == 0 {
+            if ch.is_whitespace() || (ch == ',' && base_shift == 0) {
                 i = i.saturating_add(1);
             } else if ch == '+' && !seen_lead_plus && !seen_lead_minus && !seen_trail_sign {
                 seen_trail_sign = true;
