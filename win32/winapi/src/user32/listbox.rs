@@ -80,6 +80,8 @@ struct Lb {
     captured: bool,
     caret_on: bool,
     redraw: bool,
+    /// Wine: LBS_DISPLAYCHANGED — display changed while WM_SETREDRAW(FALSE) was active.
+    dirty: bool,
     tabs: Vec<i32>,
     /// LB_INITSTORAGE's reserved item count (Wine: items_size, LB_ARRAY_GRANULARITY steps).
     reserved: i32,
@@ -271,6 +273,19 @@ impl Lb {
         self.count().saturating_sub(self.page_size(hwnd)).max(0)
     }
 
+    /// Sync the window's SB_VERT scroll bar with the list's count, page size and top index.
+    // Wine: dlls/user32/listbox.c LISTBOX_UpdateScroll
+    fn update_vscroll(&self, hwnd: u32) {
+        const WS_VSCROLL: u32 = 0x0020_0000;
+        const SB_VERT: i32 = 1;
+        if self.style & WS_VSCROLL == 0 || !self.redraw {
+            return;
+        }
+        let max = self.count().saturating_sub(1).max(0);
+        let page = self.page_size(hwnd).max(0) as u32;
+        super::mfc::update_scroll_bar(hwnd, SB_VERT, 0, max, page, self.top);
+    }
+
     fn set_top(&mut self, hwnd: u32, i: i32) {
         let mut i = i.min(self.max_top(hwnd)).max(0);
         if self.style & LBS_MULTICOLUMN != 0 {
@@ -278,6 +293,7 @@ impl Lb {
             i = i.saturating_sub(i.rem_euclid(per));
         }
         self.top = i;
+        self.update_vscroll(hwnd);
     }
 
     /// Scroll so item `i` is visible. Wine: LISTBOX_MakeItemVisible.
@@ -694,6 +710,7 @@ fn insert(ctx: &mut Context, hwnd: u32, at: Option<i32>, l: u32, wide: bool) -> 
         if lb.focus >= index && lb.count() > 1 {
             lb.focus = lb.focus.saturating_add(1);
         }
+        lb.update_vscroll(hwnd);
         Some((index, lb.variable(), lb.item_height))
     })
     .flatten() else {
@@ -824,12 +841,22 @@ fn reset(ctx: &mut Context, hwnd: u32) {
         lb.selected = -1;
         lb.focus = 0;
         lb.anchor = -1;
+        lb.update_vscroll(hwnd);
     });
     invalidate(ctx, hwnd);
 }
 
 fn invalidate(ctx: &mut Context, hwnd: u32) {
-    if with(hwnd, |lb| lb.redraw).unwrap_or(false) {
+    let should_inv = with(hwnd, |lb| {
+        if lb.redraw {
+            true
+        } else {
+            lb.dirty = true;
+            false
+        }
+    })
+    .unwrap_or(false);
+    if should_inv {
         super::InvalidateRect(ctx, HWND::from_raw(hwnd), crate::Ptr::new(0), true);
     }
 }
@@ -1281,12 +1308,23 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             r
         }
         0x186 => {
-            // LB_SETCURSEL
+            // LB_SETCURSEL (Wine: dlls/user32/listbox.c LB_SETCURSEL; Windows also allows
+            // programmatic selection on LBS_NOSEL and returns the selected index).
             let r = with(hwnd, |lb| {
                 if lb.multi() {
                     return LB_ERR;
                 }
-                if lb.valid(ix) && lb.style & LBS_NOSEL == 0 {
+                if lb.style & LBS_NOSEL != 0 {
+                    if ix < -1 || ix >= lb.count() {
+                        return LB_ERR;
+                    }
+                    lb.selected = ix;
+                    if lb.valid(ix) {
+                        lb.make_visible(hwnd, ix);
+                    }
+                    return ix as u32;
+                }
+                if lb.valid(ix) {
                     lb.focus = ix;
                     lb.make_visible(hwnd, ix);
                 }
@@ -1639,10 +1677,29 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         }
         0x31 => with(hwnd, |lb| lb.font).unwrap_or(0), // WM_GETFONT
         0x0b => {
-            // WM_SETREDRAW
-            with(hwnd, |lb| lb.redraw = w != 0);
+            // WM_SETREDRAW (Wine: dlls/user32/listbox.c LISTBOX_SetRedraw)
             if w != 0 {
-                invalidate(ctx, hwnd);
+                let need_inv = with(hwnd, |lb| {
+                    if lb.redraw {
+                        return false;
+                    }
+                    lb.redraw = true;
+                    let dirty = std::mem::take(&mut lb.dirty);
+                    if dirty {
+                        let max_top = lb.max_top(hwnd);
+                        if lb.top > max_top {
+                            lb.top = max_top;
+                        }
+                    }
+                    lb.update_vscroll(hwnd);
+                    dirty
+                })
+                .unwrap_or(false);
+                if need_inv {
+                    super::InvalidateRect(ctx, HWND::from_raw(hwnd), crate::Ptr::new(0), true);
+                }
+            } else {
+                with(hwnd, |lb| lb.redraw = false);
             }
             0
         }

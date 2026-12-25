@@ -339,6 +339,15 @@ pub fn SetScrollInfo(ctx: &mut Context, hwnd: HWND, nBar: i32, lpsi: u32, _redra
     scroll_bar(hwnd, nBar, |s| set_scroll(s, mask, w(2), w(3), w(4), w(5))).unwrap_or(0)
 }
 
+/// Update a window's scroll bar state from a builtin control (e.g. ListBox vertical scroll).
+// Wine: dlls/user32/listbox.c LISTBOX_UpdateScroll
+pub(crate) fn update_scroll_bar(hwnd: u32, bar: i32, min: i32, max: i32, page: u32, pos: i32) {
+    let mask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    let _ = scroll_bar(HWND::from_raw(hwnd), bar, |s| {
+        set_scroll(s, mask, min, max, page as i32, pos)
+    });
+}
+
 /// Whether `hwnd`'s window scroll bars (SB_HORZ, SB_VERT) have state: one of them was set, or
 /// the window has WS_HSCROLL or WS_VSCROLL (Wine: DefWindowProc's WM_NCCREATE sets both bars
 /// for those; a window whose procedure skips it has none on Wine, faked here as having it).
