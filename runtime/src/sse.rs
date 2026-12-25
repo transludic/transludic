@@ -71,17 +71,6 @@ pub fn cvt_i64(v: f64, round: bool) -> u64 {
     }
 }
 
-/// `cvtss2si`/`cvtsd2si` to 64 bits honoring MXCSR rounding control (bits 13..14).
-#[inline(always)]
-pub fn cvt_i64_mxcsr(v: f64, mxcsr: u32) -> u64 {
-    let v = round_mxcsr(v, mxcsr);
-    if v >= -9223372036854775808.0 && v < 9223372036854775808.0 {
-        v as i64 as u64
-    } else {
-        0x8000_0000_0000_0000
-    }
-}
-
 /// ucomiss/comiss/ucomisd/comisd: ZF PF CF = 111 unordered, 001 less, 100 equal, 000
 /// greater; OF, AF, and SF cleared.
 #[inline(always)]
@@ -763,9 +752,6 @@ mod tests {
         assert_eq!(cvt_i32_mxcsr(2147483647.5, NEAR), 0x8000_0000);
         assert_eq!(cvt_i32_mxcsr(2147483647.5, FLOOR), 2147483647);
         assert_eq!(cvt_i32_mxcsr(2147483647.5, TRUNC), 2147483647);
-        assert_eq!(cvt_i64_mxcsr(-1.1, FLOOR), -2i64 as u64);
-        assert_eq!(cvt_i64_mxcsr(1.1, CEIL), 2);
-        assert_eq!(cvt_i64_mxcsr(f64::NAN, CEIL), 0x8000_0000_0000_0000);
         let p = from_ps([1.9, -1.1, 2.5, -2.5]);
         assert_eq!(
             d(cvtps2dq_mxcsr(p, FLOOR)),

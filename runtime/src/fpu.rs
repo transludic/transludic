@@ -683,10 +683,11 @@ pub fn set_faked(f: FakedFn) {
 /// MXCSR fields a program set that aren't modelled, each reported once (bit set: reported).
 static MXCSR_IGNORED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// ldmxcsr (or fxrstor) of `v`. MXCSR isn't modelled (stmxcsr and fxsave read 0x1f80: round to
-/// nearest, exceptions masked, no flush-to-zero or denormals-are-zero), so any other rounding
-/// control, FTZ (bit 15), DAZ (bit 6) or unmasked exception (bits 7-12) the program asks for is
-/// ignored: reported once per field through the faked registry (kind "flag", area "sse").
+/// Report unmodelled MXCSR fields set by `ldmxcsr` or `fxrstor`. `cpu.mxcsr` itself is stored
+/// and returned by `stmxcsr`/`fxsave`, and the 32-bit interpreter honors its rounding control
+/// on SSE integer conversions; compiled SSE arithmetic/conversions always round to nearest, and
+/// FTZ (bit 15), DAZ (bit 6), and unmasked SSE exceptions (bits 7-12) are unmodelled. Each
+/// non-default field is reported once through the faked registry (kind "flag", area "sse").
 #[inline]
 pub fn ldmxcsr(v: u32) {
     if v & 0xffc0 != 0x1f80 {
