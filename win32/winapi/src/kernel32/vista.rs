@@ -67,7 +67,8 @@ pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
 /// whole header, as Windows does it, so it stays atomic against guest code doing its own
 /// cmpxchg8b on the header and against threads running in parallel; the depth and the sequence
 /// count up. Wine: dlls/ntdll/sync.c RtlInterlockedPushEntrySList (32-bit header).
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): 64-bit atomic CAS on guest memory.
+#[win32_derive::dllexport(nolock)]
 pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u32) -> u32 {
     let mut old = ctx.memory.atomic_load::<u64>(ListHead);
     loop {
@@ -150,7 +151,8 @@ pub fn IsDebuggerPresent(_ctx: &mut Context) -> bool {
     false
 }
 
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): host monotonic clock read.
+#[win32_derive::dllexport(nolock)]
 pub fn GetTickCount64(_ctx: &mut Context) -> u64 {
     host::host().time() as u64
 }

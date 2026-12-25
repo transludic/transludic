@@ -525,7 +525,8 @@ pub fn WakeAllConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
 // Under turns they cost a locked instruction where a plain one would do.
 
 // Wine: dlls/kernel32/sync.c InterlockedIncrement (lock xadd 1, returns the new value).
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): an atomic on guest memory.
+#[win32_derive::dllexport(nolock)]
 pub fn InterlockedIncrement(ctx: &mut Context, lpAddend: u32) -> u32 {
     ctx.memory
         .atomic_fetch_add::<u32>(lpAddend, 1)
@@ -533,7 +534,8 @@ pub fn InterlockedIncrement(ctx: &mut Context, lpAddend: u32) -> u32 {
 }
 
 // Wine: dlls/kernel32/sync.c InterlockedDecrement (lock xadd -1, returns the new value).
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): an atomic on guest memory.
+#[win32_derive::dllexport(nolock)]
 pub fn InterlockedDecrement(ctx: &mut Context, lpAddend: u32) -> u32 {
     ctx.memory
         .atomic_fetch_add::<u32>(lpAddend, u32::MAX)
@@ -541,20 +543,23 @@ pub fn InterlockedDecrement(ctx: &mut Context, lpAddend: u32) -> u32 {
 }
 
 // Wine: dlls/kernel32/sync.c InterlockedExchange (lock xchg, returns the old value).
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): an atomic on guest memory.
+#[win32_derive::dllexport(nolock)]
 pub fn InterlockedExchange(ctx: &mut Context, Target: u32, Value: u32) -> u32 {
     ctx.memory.atomic_swap::<u32>(Target, Value)
 }
 
 // Wine: dlls/kernel32/sync.c InterlockedExchangeAdd (lock xadd, returns the old value).
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): an atomic on guest memory.
+#[win32_derive::dllexport(nolock)]
 pub fn InterlockedExchangeAdd(ctx: &mut Context, Addend: u32, Value: u32) -> u32 {
     ctx.memory.atomic_fetch_add::<u32>(Addend, Value)
 }
 
 // Wine: dlls/kernel32/sync.c InterlockedCompareExchange(dest, xchg, compare): lock cmpxchg,
 // stores xchg if *dest == compare, returns the old value.
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): an atomic on guest memory.
+#[win32_derive::dllexport(nolock)]
 pub fn InterlockedCompareExchange(
     ctx: &mut Context,
     Destination: u32,

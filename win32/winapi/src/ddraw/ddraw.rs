@@ -1769,6 +1769,13 @@ pub fn flush_held_presents(mem: &mut Memory, due_only: bool) {
     if !HELD.load(Relaxed) || (due_only && !present_due()) {
         return;
     }
+    // `GetTickCount` / `QueryPerformanceCounter` are `dllexport(nolock)`: acquire `WINAPI_GIL`
+    // before touching `ddraw::state()` on the rare slow path, and re-check under the lock.
+    // Callers hold at most `WINAPI_GIL` (rank 20), never a rank >= 30 subsystem lock.
+    let _lock = crate::gil::enter("ddraw flush");
+    if !HELD.load(Relaxed) || (due_only && !present_due()) {
+        return;
+    }
     HELD.store(false, Relaxed);
     let held: Vec<_> = state()
         .surf
@@ -1786,6 +1793,19 @@ pub fn flush_held_presents(mem: &mut Memory, due_only: bool) {
             Err(_) => HELD.store(true, Relaxed),
         }
     }
+}
+
+/// Tests: mark a primary present as held and immediately due so a `nolock` clock builtin takes
+/// `flush_held_presents`'s slow path.
+#[cfg(test)]
+pub(crate) fn set_held_for_test() {
+    LAST_PRESENT.store(NEVER, Relaxed);
+    HELD.store(true, Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn is_held_for_test() -> bool {
+    HELD.load(Relaxed)
 }
 
 /// Primary surface presents (Surface::present), for the tests.

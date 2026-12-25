@@ -29,7 +29,7 @@
 //! take turns: their replays need the deterministic order.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Tickets: the turn belongs to the holder of ticket `serving`; the next to ask gets `next`.
@@ -443,6 +443,25 @@ fn enter_parallel(name: &'static str, audit: lock_audit::Guard) -> Enter {
         _audit: audit,
     }
 }
+
+/// A `dllexport(nolock)` builtin's entry: with guest threads in parallel, nothing (it runs
+/// without the winapi lock, beside whichever thread holds it); under turns, `enter` (the turn is
+/// held anyway, and its return is where a thread that used up its slice hands the turn over).
+#[inline(always)]
+pub fn enter_nolock(name: &'static str) -> Option<Enter> {
+    if parallel() {
+        // Avoid cross-core atomic bouncing on `NOLOCK` unless stats or tests are observing it.
+        if cfg!(test) || lock_stats::on() {
+            NOLOCK.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    } else {
+        Some(enter(name))
+    }
+}
+
+/// Calls of `dllexport(nolock)` builtins in parallel mode (made without the lock).
+pub static NOLOCK: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for Enter {
     /// The builtin returns to the program's code: where a thread that has run out its time
@@ -913,6 +932,16 @@ fn guest_leave(d: u32) {
     }
 }
 
+/// Tests: run `f` as guest code runs (parallel mode: without the winapi lock, as runtime's guest
+/// hooks leave it), on a thread inside `thread_body`.
+#[cfg(test)]
+pub(crate) fn as_guest<R>(f: impl FnOnce() -> R) -> R {
+    let d = guest_enter();
+    let r = f();
+    guest_leave(d);
+    r
+}
+
 thread_local! {
     /// This host thread runs guest code (the first thread, CreateThread's): host threads of
     /// winapi's own (the dsound mixer) don't, and take their own locks.
@@ -1139,13 +1168,14 @@ fn stats_tick() {
     }
     LAST.store(now, Ordering::Relaxed);
     log::info!(
-        "turn stats: {} blocking calls, {} hand-overs, {} yields, {} preemptions, {} lock entries ({} waited)",
+        "turn stats: {} blocking calls, {} hand-overs, {} yields, {} preemptions, {} lock entries ({} waited), {} lock-free calls",
         BLOCKING.swap(0, Ordering::Relaxed),
         HANDOVERS.swap(0, Ordering::Relaxed),
         YIELDS.swap(0, Ordering::Relaxed),
         PREEMPTIONS.swap(0, Ordering::Relaxed),
         LOCKS.swap(0, Ordering::Relaxed),
-        CONTENDED.swap(0, Ordering::Relaxed)
+        CONTENDED.swap(0, Ordering::Relaxed),
+        NOLOCK.swap(0, Ordering::Relaxed)
     );
     if parallel() {
         lock_stats::report();
@@ -2448,6 +2478,10 @@ mod gil_plock_state_tests;
 #[cfg(test)]
 #[path = "gil_plain_locks_tests.rs"]
 mod gil_plain_locks_tests;
+
+#[cfg(test)]
+#[path = "gil_nolock_tests.rs"]
+mod gil_nolock_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "gil_thread_waits_tests.rs"]

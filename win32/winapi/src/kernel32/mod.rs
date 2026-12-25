@@ -158,6 +158,8 @@ mod hardlink;
 pub use hardlink::*;
 mod namedpipe_call;
 pub use namedpipe_call::*;
+#[cfg(test)]
+mod nolock_tests;
 mod ntquery_file;
 pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]

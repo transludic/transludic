@@ -547,7 +547,8 @@ fn page_access(prot: u32) -> u32 {
     }
 }
 
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): host wall clock written to caller buffer.
+#[win32_derive::dllexport(nolock)]
 pub fn GetSystemTimeAsFileTime(ctx: &mut Context, lpSystemTimeAsFileTime: u32) {
     // 100 ns intervals since 1601-01-01 (wall_clock: ms since 1970).
     let (ms, _) = host::wall_clock();

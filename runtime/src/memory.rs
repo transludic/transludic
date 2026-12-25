@@ -540,6 +540,8 @@ impl<'a> std::ops::IndexMut<std::ops::Range<u32>> for Memory<'a> {
 pub trait AtomicWord: Copy + Eq + MemRead + MemWrite {
     /// Safety: `p` is valid and aligned to the type's size.
     unsafe fn load(p: *mut u8) -> Self;
+    unsafe fn load_relaxed(p: *mut u8) -> Self;
+    unsafe fn store_relaxed(p: *mut u8, v: Self);
     unsafe fn cas(p: *mut u8, old: Self, new: Self) -> Result<Self, Self>;
     unsafe fn swap(p: *mut u8, v: Self) -> Self;
     unsafe fn fetch_add(p: *mut u8, v: Self) -> Self;
@@ -551,6 +553,14 @@ macro_rules! atomic_word {
             #[inline(always)]
             unsafe fn load(p: *mut u8) -> Self {
                 unsafe { (*(p as *const $a)).load(std::sync::atomic::Ordering::SeqCst) }
+            }
+            #[inline(always)]
+            unsafe fn load_relaxed(p: *mut u8) -> Self {
+                unsafe { (*(p as *const $a)).load(std::sync::atomic::Ordering::Relaxed) }
+            }
+            #[inline(always)]
+            unsafe fn store_relaxed(p: *mut u8, v: Self) {
+                unsafe { (*(p as *const $a)).store(v, std::sync::atomic::Ordering::Relaxed) }
             }
             #[inline(always)]
             unsafe fn cas(p: *mut u8, old: Self, new: Self) -> Result<Self, Self> {
@@ -611,6 +621,26 @@ impl Memory<'_> {
         match self.atomic_ptr::<T>(addr) {
             (_, Some(p)) => unsafe { T::load(p) },
             (a, None) => self.split_lock(a, |p: *mut T| unsafe { p.read_unaligned() }),
+        }
+    }
+
+    /// An atomic (relaxed) read of a guest word: data-race-free against concurrent atomic stores
+    /// (such as `TlsFree` zeroing another thread's `TEB.TlsSlots` while `TlsGetValue` reads it)
+    /// without paying a full fence on aligned accesses.
+    #[inline(always)]
+    pub fn atomic_load_relaxed<T: AtomicWord>(&self, addr: u32) -> T {
+        match self.atomic_ptr::<T>(addr) {
+            (_, Some(p)) => unsafe { T::load_relaxed(p) },
+            (a, None) => self.split_lock(a, |p: *mut T| unsafe { p.read_unaligned() }),
+        }
+    }
+
+    /// An atomic (relaxed) store of a guest word (see `atomic_load_relaxed`).
+    #[inline(always)]
+    pub fn atomic_store_relaxed<T: AtomicWord>(&self, addr: u32, v: T) {
+        match self.atomic_ptr::<T>(addr) {
+            (_, Some(p)) => unsafe { T::store_relaxed(p, v) },
+            (a, None) => self.split_lock(a, |p: *mut T| unsafe { p.write_unaligned(v) }),
         }
     }
 
@@ -770,6 +800,10 @@ mod atomic_tests {
         assert_eq!(mem.read::<u32>(0x200), 0x1122_3244);
         assert_eq!(mem.atomic_swap::<u16>(0x203, 0xabcd), 0x0011); // misaligned
         assert_eq!(mem.read::<u8>(0x204), 0xab);
+        mem.atomic_store_relaxed::<u32>(0x300, 0xdead_beef);
+        assert_eq!(mem.atomic_load_relaxed::<u32>(0x300), 0xdead_beef);
+        mem.atomic_store_relaxed::<u32>(0x301, 0x1234_5678); // misaligned
+        assert_eq!(mem.atomic_load_relaxed::<u32>(0x301), 0x1234_5678);
     }
 }
 
