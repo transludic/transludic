@@ -2545,7 +2545,7 @@ pub(crate) fn user_atom_name(atom: u32) -> Option<String> {
     if !(0xc000..=0xffff).contains(&atom) {
         return None;
     }
-    let idx = (atom - 0xc000) as usize;
+    let idx = atom.saturating_sub(0xc000) as usize;
     let ws = state().windows.borrow();
     if ws.atoms.is_empty() {
         return BUILTIN_CLASS_ATOMS.get(idx).map(|s| (*s).to_string());

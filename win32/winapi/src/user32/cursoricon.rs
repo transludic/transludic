@@ -299,8 +299,14 @@ pub(crate) fn create_icon(
         if mask == 0 {
             return 0;
         }
-        let res =
-            create_icon_from_bitmaps(ctx, true, (width / 2) as u32, (height / 2) as u32, mask, 0);
+        let res = create_icon_from_bitmaps(
+            ctx,
+            true,
+            (width >> 1) as u32,
+            (height >> 1) as u32,
+            mask,
+            0,
+        );
         DeleteObject(ctx, HANDLE::from_raw(mask));
         res
     } else {
@@ -309,8 +315,8 @@ pub(crate) fn create_icon(
         let res = create_icon_from_bitmaps(
             ctx,
             true,
-            (width / 2) as u32,
-            (height / 2) as u32,
+            (width >> 1) as u32,
+            (height >> 1) as u32,
             mask,
             color,
         );
@@ -392,7 +398,7 @@ pub(crate) fn copy_icon_sized(
         return 0;
     }
     let hs = if is_icon {
-        [(tw / 2) as u32, (th / 2) as u32]
+        [(tw >> 1) as u32, (th >> 1) as u32]
     } else {
         hotspot
     };

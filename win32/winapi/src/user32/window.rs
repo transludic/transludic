@@ -1236,7 +1236,9 @@ pub fn DefWindowProcW(
         // WM_CTLCOLOR (0x19) and WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC (0x132..=0x138):
         // Wine: dlls/win32u/defwnd.c handle_control_color.
         Err(0x19) => return handle_control_color(_ctx, _wParam, _lParam >> 16),
-        Err(m @ 0x132..=0x138) => return handle_control_color(_ctx, _wParam, m - 0x132),
+        Err(m @ 0x132..=0x138) => {
+            return handle_control_color(_ctx, _wParam, m.wrapping_sub(0x132));
+        }
         // WM_WINDOWPOSCHANGING: the new size held to the track sizes (Wine:
         // dlls/win32u/defwnd.c handle_window_pos_changing; issue 1664); 0.
         Err(0x46) => {

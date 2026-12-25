@@ -307,8 +307,9 @@ pub fn UnregisterDeviceNotification(_ctx: &mut Context, Handle: u32) -> u32 {
     let mut handles = DEV_NOTIFY_HANDLES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(pos) = handles.iter().position(|&h| h == Handle) {
-        handles.swap_remove(pos);
+    let before = handles.len();
+    handles.retain(|&h| h != Handle);
+    if handles.len() != before {
         return 1;
     }
     crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);

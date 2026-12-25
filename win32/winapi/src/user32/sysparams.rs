@@ -28,8 +28,12 @@ impl Default for LogFont {
         // lfHeight = -11, lfWeight = 400 (FW_NORMAL)
         let h = (-11i32).to_le_bytes();
         let w = 400i32.to_le_bytes();
-        header[0..4].copy_from_slice(&h);
-        header[16..20].copy_from_slice(&w);
+        for (dst, b) in header.iter_mut().zip(h) {
+            *dst = b;
+        }
+        for (dst, b) in header.iter_mut().skip(16).zip(w) {
+            *dst = b;
+        }
         let mut face = [0u16; 32];
         for (dst, ch) in face.iter_mut().zip("MS Shell Dlg".encode_utf16()) {
             *dst = ch;
@@ -46,7 +50,9 @@ impl LogFont {
         if wide {
             let mut bytes = [0u8; 64];
             for (dst, &u) in bytes.chunks_exact_mut(2).zip(self.face.iter()) {
-                dst.copy_from_slice(&u.to_le_bytes());
+                for (d, b) in dst.iter_mut().zip(u.to_le_bytes()) {
+                    *d = b;
+                }
             }
             crate::guest::write_user(mem, addr.wrapping_add(28), &bytes)
         } else {
