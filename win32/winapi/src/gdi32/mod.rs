@@ -196,6 +196,8 @@ mod tests_pattern_brush;
 #[cfg(test)]
 mod tests_pen;
 #[cfg(test)]
+mod tests_resize_palette;
+#[cfg(test)]
 mod tests_screen_dc_draw;
 #[cfg(test)]
 mod tests_set_pixel;
