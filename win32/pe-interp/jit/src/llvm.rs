@@ -59,6 +59,8 @@ mod recurrence;
 mod reduce;
 #[path = "llvm_scan.rs"]
 mod scan;
+#[path = "llvm_tso.rs"]
+mod tso;
 #[path = "llvm_vec.rs"]
 mod vec_state;
 
@@ -322,6 +324,12 @@ struct Links<'a> {
     ro_ranges: &'a [std::ops::Range<u32>],
     /// The text is for wasm alone (`Indirect::wasm`).
     wasm: bool,
+    /// Emit software TSO memory ordering on escaped guest accesses (`Indirect::tso`).
+    tso: bool,
+    /// Per-function TSO lowering mode selected for the current emitted body.
+    tso_mode: tso::TsoMode,
+    /// Optional internal clone suffix (`"st"` or `"tso"`) for split call-free TSO bodies.
+    tso_suffix: Option<&'static str>,
     /// A chunk of a split function enters its siblings by tail calls (llvm_chunk.rs): only in
     /// the text for a target that has them.
     chunk_tail: bool,
@@ -508,6 +516,11 @@ struct Lx<'a> {
     fast_suffix: Option<&'static str>,
     /// Keep the original guest accesses on a loop with no scheduler check.
     preserve_accesses: bool,
+    /// Software TSO lowering mode for this body (`llvm_tso.rs`).
+    tso_mode: tso::TsoMode,
+    /// Internal clone suffix (`"st"` or `"tso"`) for split call-free bodies, so self-calls stay
+    /// inside the same variant.
+    tso_suffix: Option<&'static str>,
 }
 
 /// F32ToI32[Near] on its own saturates and maps NaNs to zero. A native
@@ -639,14 +652,21 @@ impl Lx<'_> {
         );
     }
     /// Store `{me}n` (type `t`) at `{me}p` when the i1 `{me}c` holds.
-    fn store_on(&mut self, me: &str, t: &str) {
+    fn store_on(&mut self, op_idx: usize, addr: V, me: &str, t: &str, size: u8) {
         let (yes, go) = (self.fresh("cxs"), self.fresh("cxg"));
         let _ = writeln!(self.body, "  br i1 {me}c, label %{yes}, label %{go}");
         self.label(yes);
-        let _ = writeln!(
-            self.body,
-            "  store {t} {me}n, ptr {me}p, align 1, !tbaa !4\n  br label %{go}"
+        self.emit_guest_store(
+            op_idx,
+            addr,
+            &format!("{me}p"),
+            t,
+            &format!("{me}n"),
+            size,
+            "",
+            "",
         );
+        let _ = writeln!(self.body, "  br label %{go}");
         self.label(go);
     }
     /// The pointer and offset a state word is at: `%st`, or in tc functions the locals.
@@ -909,9 +929,16 @@ impl Lx<'_> {
                     let p = self.guest_ptr(a, me, true);
                     let tag = self.frame.of(self.at);
                     let ro = self.ro_load_tag(a, 8);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}y = load double, ptr {p}, align 1, !tbaa !4{tag}{ro}"
+                    self.emit_guest_load(
+                        self.at,
+                        a,
+                        &p,
+                        "double",
+                        8,
+                        "",
+                        &tag,
+                        ro,
+                        &format!("{me}y"),
                     );
                 }
             }
@@ -1172,16 +1199,19 @@ impl Lx<'_> {
                 let p = self.guest_ptr(addr, me, true);
                 let vol = self.guest_volatile();
                 let tag = self.frame.of(self.at);
-                let src = if load { vol } else { "" };
                 let ro = if load { self.ro_load_tag(addr, 8) } else { "" };
-                let from = if load {
-                    format!("{p}, align 1, !tbaa !4{tag}{ro}")
-                } else {
-                    self.st_ptr(0, &format!("{me}st"));
-                    format!("{me}st, align 8")
-                };
-                let _ = writeln!(self.body, "  {me}d = load {src}double, ptr {from}");
                 if load {
+                    self.emit_guest_load(
+                        self.at,
+                        addr,
+                        &p,
+                        "double",
+                        8,
+                        vol,
+                        &tag,
+                        ro,
+                        &format!("{me}d"),
+                    );
                     if let Some(d) = self.depth {
                         self.bad_depth |= d >= 8;
                         let _ = writeln!(self.body, "  store double {me}d, ptr %f{d}, align 8");
@@ -1190,9 +1220,17 @@ impl Lx<'_> {
                         self.x87_push(&format!("{me}d"), &format!("{me}_"));
                     }
                 } else {
-                    let _ = writeln!(
-                        self.body,
-                        "  store {vol}double {me}d, ptr {p}, align 1, !tbaa !4{tag}"
+                    self.st_ptr(0, &format!("{me}st"));
+                    let _ = writeln!(self.body, "  {me}d = load double, ptr {me}st, align 8");
+                    self.emit_guest_store(
+                        self.at,
+                        addr,
+                        &p,
+                        "double",
+                        &format!("{me}d"),
+                        8,
+                        vol,
+                        &tag,
                     );
                 }
             }
@@ -2656,9 +2694,24 @@ impl Lx<'_> {
                             };
                             let _ = writeln!(
                                 self.body,
-                                "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}l = load {t}, ptr {me}p, align 1, !tbaa !4\n{old}\n{new}\n  {me}c = icmp eq i32 {me}, {e}"
+                                "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
                             );
-                            self.store_on(&me, t);
+                            self.emit_guest_load(
+                                v,
+                                *addr,
+                                &format!("{me}p"),
+                                t,
+                                *size,
+                                "",
+                                "",
+                                "",
+                                &format!("{me}l"),
+                            );
+                            let _ = writeln!(
+                                self.body,
+                                "{old}\n{new}\n  {me}c = icmp eq i32 {me}, {e}"
+                            );
+                            self.store_on(v, *addr, &me, t, *size);
                         }
                     }
                     Op::CmpXchg8 {
@@ -2683,9 +2736,21 @@ impl Lx<'_> {
                         } else {
                             let _ = writeln!(
                                 self.body,
-                                "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}t = load i64, ptr {me}p, align 1, !tbaa !4\n  {me}c = icmp eq i64 {me}t, {me}e"
+                                "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
                             );
-                            self.store_on(&me, "i64");
+                            self.emit_guest_load(
+                                v,
+                                *addr,
+                                &format!("{me}p"),
+                                "i64",
+                                8,
+                                "",
+                                "",
+                                "",
+                                &format!("{me}t"),
+                            );
+                            let _ = writeln!(self.body, "  {me}c = icmp eq i64 {me}t, {me}e");
+                            self.store_on(v, *addr, &me, "i64", 8);
                         }
                         let _ = writeln!(self.body, "  {me} = trunc i64 {me}t to i32");
                     }
@@ -2806,15 +2871,23 @@ impl Lx<'_> {
                         if let Op::Store128(_, lanes) = op {
                             let values = lanes.map(|v| self.val(v));
                             let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
-                            let _ = writeln!(
-                                self.body,
-                                "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
-                            );
+                            self.emit_guest_store(v, *addr, &p, "<4 x i32>", &vec, 16, vol, &tag);
                         } else {
                             let ro = self.ro_load_tag(*addr, 16);
+                            self.emit_guest_load(
+                                v,
+                                *addr,
+                                &p,
+                                "<4 x i32>",
+                                16,
+                                vol,
+                                &tag,
+                                ro,
+                                &format!("{me}v"),
+                            );
                             let _ = writeln!(
                                 self.body,
-                                "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                                "  {me} = extractelement <4 x i32> {me}v, i32 0"
                             );
                         }
                     }
@@ -2838,10 +2911,7 @@ impl Lx<'_> {
                             let p = self.wide_ptr(*addr, &me);
                             let vol = self.guest_volatile();
                             let tag = self.frame.of(v);
-                            let _ = writeln!(
-                                self.body,
-                                "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
-                            );
+                            self.emit_guest_store(v, *addr, &p, "<2 x i32>", &vec, 8, vol, &tag);
                         }
                     }
                     Op::Load64(addr) => {
@@ -2856,9 +2926,20 @@ impl Lx<'_> {
                             let vol = self.guest_volatile();
                             let tag = self.frame.of(v);
                             let ro = self.ro_load_tag(*addr, 8);
+                            self.emit_guest_load(
+                                v,
+                                *addr,
+                                &p,
+                                "<2 x i32>",
+                                8,
+                                vol,
+                                &tag,
+                                ro,
+                                &format!("{me}v"),
+                            );
                             let _ = writeln!(
                                 self.body,
-                                "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                                "  {me} = extractelement <2 x i32> {me}v, i32 0"
                             );
                         }
                     }
@@ -2882,9 +2963,16 @@ impl Lx<'_> {
                             let vol = self.guest_volatile();
                             let tag = self.frame.of(v);
                             let ro = self.ro_load_tag(*addr, u32::from(*size));
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{tag}{ro}"
+                            self.emit_guest_load(
+                                v,
+                                *addr,
+                                &p,
+                                t,
+                                *size,
+                                vol,
+                                &tag,
+                                ro,
+                                &format!("{me}l"),
                             );
                         }
                         if self
@@ -2941,10 +3029,7 @@ impl Lx<'_> {
                             let vol = self.guest_volatile();
                             let tag = self.frame.of(v);
                             if *size == 4 {
-                                let _ = writeln!(
-                                    self.body,
-                                    "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{tag}"
-                                );
+                                self.emit_guest_store(v, *addr, &p, "i32", &x, 4, vol, &tag);
                                 if self.fast.is_empty()
                                     && self.link.and_then(ranges::Link::store) == Some(v)
                                 {
@@ -2955,9 +3040,16 @@ impl Lx<'_> {
                                     );
                                 }
                             } else {
-                                let _ = writeln!(
-                                    self.body,
-                                    "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4{tag}"
+                                let _ = writeln!(self.body, "  {me}t = trunc i32 {x} to {t}");
+                                self.emit_guest_store(
+                                    v,
+                                    *addr,
+                                    &p,
+                                    t,
+                                    &format!("{me}t"),
+                                    *size,
+                                    vol,
+                                    &tag,
                                 );
                             }
                         }
@@ -3167,6 +3259,7 @@ impl Lx<'_> {
                             self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
                         }
                         self.label(back);
+                        self.emit_tso_reload();
                         self.reload_slots(div_plan.reload, &format!("{tag}dfr"));
                         self.vec_back();
                         self.reload_fcc(&format!("{tag}rfcc"));
@@ -3357,6 +3450,7 @@ impl Lx<'_> {
                         self.store_state(S_KIND, &format!("{EXIT_FLOW}"));
                         let _ = writeln!(self.body, "  ret i32 0");
                         self.label(go);
+                        self.emit_tso_reload();
                     }
                     Op::Ext { target, state } => {
                         for (j, &x) in state.iter().enumerate() {
@@ -3365,6 +3459,7 @@ impl Lx<'_> {
                         }
                         let t = self.val(*target);
                         let _ = writeln!(self.body, "  {me} = call i32 @jit_ext(ptr %st, i32 {t})");
+                        self.emit_tso_reload();
                     }
                     Op::BrIf(c, t) => {
                         self.emit_cond_i1(*c, &me);
@@ -3636,6 +3731,7 @@ impl Lx<'_> {
         }
         self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
         self.label(go);
+        self.emit_tso_reload();
         match c.cont {
             Some(cont) => {
                 self.reload_fcc(&format!("{}rfcc", &me[1..]));
@@ -4858,6 +4954,17 @@ pub fn tc_return_leaf(r: &Region) -> bool {
     leaf::eligible(r)
 }
 
+/// Portable `.ll` module only (without building the register-form x86-64 body), for callers
+/// emitting per-target register-form bodies with distinct `plan.tso` flags.
+pub fn module_tc_portable(
+    r: &Region,
+    by_pc: &HashMap<u32, &Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+    plan: &Indirect<'_>,
+) -> String {
+    module_tc_linked_opt(r, by_pc, resolve, plan, false).0
+}
+
 /// A tc module with one public function and optional internal leaves.
 /// Both variants include the same dependencies for the object cache.
 pub fn module_tc_linked(
@@ -4865,6 +4972,16 @@ pub fn module_tc_linked(
     by_pc: &HashMap<u32, &Region>,
     resolve: &dyn Fn(u32) -> Option<String>,
     plan: &Indirect<'_>,
+) -> (String, Option<String>) {
+    module_tc_linked_opt(r, by_pc, resolve, plan, true)
+}
+
+fn module_tc_linked_opt(
+    r: &Region,
+    by_pc: &HashMap<u32, &Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+    plan: &Indirect<'_>,
+    with_native: bool,
 ) -> (String, Option<String>) {
     // A flat DOS callee reads and returns the flags and is entered by its address: no private
     // leaves, and no narrower protocol.
@@ -4921,6 +5038,12 @@ pub fn module_tc_linked(
         addresses: plan.addresses,
         ro_ranges: &plan.ro_ranges,
         wasm: plan.wasm,
+        tso: plan.tso,
+        tso_mode: if plan.tso && !r.dos && tso::has_guest_mem(r) {
+            tso::TsoMode::Dynamic
+        } else {
+            tso::TsoMode::Off
+        },
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
         ..Links::default()
@@ -4928,6 +5051,9 @@ pub fn module_tc_linked(
     let emit =
         |native, regions: &[&Region], links| emit_linked(r, resolve, plan, native, regions, links);
     let ll = emit(false, &regions, links);
+    if !with_native {
+        return (ll, None);
+    }
     if let (Some(row), Some(by_pc)) = (plan.registers, by_pc) {
         return (ll, Some(module_tc_body(r, by_pc, resolve, plan, row)));
     }
@@ -5143,6 +5269,7 @@ pub fn module_tc_body(
         addresses: plan.addresses,
         ro_ranges: &plan.ro_ranges,
         wasm: plan.wasm,
+        tso: plan.tso,
         ..Links::default()
     };
     emit_linked(r, resolve, plan, row.arch == "x86_64", &[r], links)
@@ -5190,6 +5317,8 @@ fn module_tc_inner(
                 dead_returns: links.dead_returns,
                 addresses: links.addresses,
                 wasm: links.wasm,
+                tso: links.tso,
+                tso_mode: links.tso_mode,
                 returns_flags: links.returns_flags,
                 ..Links::default()
             },
@@ -6832,6 +6961,8 @@ fn emit_with<'a>(
             fast: 0..0,
             fast_suffix: None,
             preserve_accesses: preserve_blocks[bi],
+            tso_mode: links.tso_mode,
+            tso_suffix: links.tso_suffix,
         };
         if polled.contains(&bi) {
             lx.emit_attention_poll(bi);
@@ -6938,6 +7069,11 @@ fn emit_with<'a>(
                 }
                 // Bodies are externally linked within the generated image.
                 // Direct calls need no indirection through the GOT.
+                _ if links.tso_suffix.is_some() => (
+                    format!("{}_{}", body::symbol(r.pc), links.tso_suffix.unwrap()),
+                    "internal ",
+                    "",
+                ),
                 _ => (body::symbol(r.pc), "dso_local ", ""),
             };
             row.define_as(&name, linkage, more).trim_end().to_string()
@@ -7005,6 +7141,13 @@ fn emit_with<'a>(
     let _ = writeln!(out, "{head}\nentry:");
     if let Some(p) = frame.as_ref().and_then(|f| f.promote.as_ref()) {
         *out += &p.allocas();
+    }
+    if links.tso_mode == tso::TsoMode::Dynamic {
+        let load = shared_load(Shared::Parallel, links.wasm);
+        let _ = writeln!(
+            out,
+            "  %tso_flag = alloca i1, align 1\n  %tso_p0 = {load}\n  %tso_v0 = icmp ne i8 %tso_p0, 0\n  store i1 %tso_v0, ptr %tso_flag, align 1"
+        );
     }
     if f32_plan.as_ref().is_some_and(X87F32Plan::any_narrow) {
         for k in 0..8 {

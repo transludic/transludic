@@ -697,6 +697,14 @@ pub unsafe extern "C-unwind" fn tcir_trap(st: *mut u8, at: u32) -> u64 {
     crate::exit_kind::pack(kind, pc)
 }
 
+/// Wasm32 `#2848`: fence around RMW helpers under `tso-atomic` so a browser Wasm JIT cannot
+/// reorder an atomic RMW past surrounding non-atomic memory operations.
+#[inline(always)]
+fn wasm_rmw_fence() {
+    #[cfg(all(target_arch = "wasm32", feature = "tso-atomic"))]
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// xchg with memory under TC_ATOMICS: an atomic swap of guest memory's `size` (1, 2 or 4)
 /// bytes at `addr` with `val`'s low bytes, the old value back zero-extended: Rust mode's
 /// `ctx.memory.atomic_swap` (codegen gen_locked).
@@ -705,12 +713,15 @@ pub unsafe extern "C-unwind" fn tcir_trap(st: *mut u8, at: u32) -> u64 {
 /// `st` is the `st` a compiled function was entered with.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_xchg(st: *mut u8, size: u32, addr: u32, val: u32) -> u32 {
+    wasm_rmw_fence();
     let m = &unsafe { ctx_of(st) }.memory;
-    match size {
+    let r = match size {
         1 => m.atomic_swap::<u8>(addr, val as u8) as u32,
         2 => m.atomic_swap::<u16>(addr, val as u16) as u32,
         _ => m.atomic_swap::<u32>(addr, val),
-    }
+    };
+    wasm_rmw_fence();
+    r
 }
 
 /// Four bytes of maskmovq or maskmovdqu (jit ir::Op::MaskMov; irsimd): those of `v` whose byte in
@@ -922,6 +933,7 @@ pub unsafe extern "C-unwind" fn tcir_locked(
     addr: u32,
     val: u32,
 ) -> u32 {
+    wasm_rmw_fence();
     let m = &unsafe { ctx_of(st) }.memory;
     let f = move |a: u32| match op {
         LOCKED_ADD => a.wrapping_add(val),
@@ -930,11 +942,13 @@ pub unsafe extern "C-unwind" fn tcir_locked(
         LOCKED_OR => a | val,
         _ => a ^ val,
     };
-    match size {
+    let r = match size {
         1 => locked_rmw::<u8>(m, addr, |a| f(a as u32) as u8) as u32,
         2 => locked_rmw::<u16>(m, addr, |a| f(a as u32) as u16) as u32,
         _ => locked_rmw::<u32>(m, addr, f),
-    }
+    };
+    wasm_rmw_fence();
+    r
 }
 
 /// lock cmpxchg with memory (jit ir::Op::CmpXchg): guest memory's `size` (1, 2 or 4) bytes at
@@ -951,12 +965,15 @@ pub unsafe extern "C-unwind" fn tcir_cmpxchg(
     expect: u32,
     new: u32,
 ) -> u32 {
+    wasm_rmw_fence();
     let m = &unsafe { ctx_of(st) }.memory;
-    match size {
+    let r = match size {
         1 => m.atomic_cmpxchg::<u8>(addr, expect as u8, new as u8) as u32,
         2 => m.atomic_cmpxchg::<u16>(addr, expect as u16, new as u16) as u32,
         _ => m.atomic_cmpxchg::<u32>(addr, expect, new),
-    }
+    };
+    wasm_rmw_fence();
+    r
 }
 
 /// lock cmpxchg8b (jit ir::Op::CmpXchg8), as `tcir_cmpxchg` with 8 bytes.
@@ -970,9 +987,12 @@ pub unsafe extern "C-unwind" fn tcir_cmpxchg8b(
     expect: u64,
     new: u64,
 ) -> u64 {
-    unsafe { ctx_of(st) }
+    wasm_rmw_fence();
+    let r = unsafe { ctx_of(st) }
         .memory
-        .atomic_cmpxchg::<u64>(addr, expect, new)
+        .atomic_cmpxchg::<u64>(addr, expect, new);
+    wasm_rmw_fence();
+    r
 }
 
 /// `in` from port `port` in Windows code (jit ir::Op::PortIn): Rust mode's runtime::port_in,

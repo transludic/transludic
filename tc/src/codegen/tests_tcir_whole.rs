@@ -215,6 +215,13 @@ fn a_wasm_target_reads_shared_words_plainly() {
     assert_eq!(portable, native);
     let atomic = "load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4";
     let plain = "load volatile i32, ptr @tcir_max_depth, align 4";
+    let atomic_par = "load atomic i8, ptr @tcir_parallel monotonic, align 1";
+    let plain_par = "load volatile i8, ptr @tcir_parallel, align 1";
     assert!(portable.contains(atomic), "{portable}");
-    assert_eq!(portable.replace(atomic, plain), wasm);
+    assert_eq!(
+        portable
+            .replace(atomic, plain)
+            .replace(atomic_par, plain_par),
+        wasm
+    );
 }

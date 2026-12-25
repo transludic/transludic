@@ -16,6 +16,10 @@
 )))]
 #[macro_export]
 macro_rules! ir_mode_check {
+    // A Windows module whose non-x86 IR was compiled with software TSO ordering (TC_TSO).
+    (tso $abi:literal) => {
+        $crate::ir_mode_check!($abi);
+    };
     // A flat DOS module's.
     (dos $abi:literal) => {
         $crate::ir_mode_check!($abi);
@@ -56,17 +60,35 @@ macro_rules! ir_mode_check_dos {
     };
 }
 
-#[cfg(any(
-    feature = "guest-fold",
-    feature = "null_page_check",
-    feature = "tso-atomic"
+#[cfg(all(
+    feature = "tso-atomic",
+    not(any(feature = "guest-fold", feature = "null_page_check"))
 ))]
 #[macro_export]
 macro_rules! ir_mode_check {
+    (tso $abi:literal) => {
+        const _: () = assert!(
+            $abi == $crate::exit_kind::ABI,
+            "this module was translated by a tc whose IR calling convention isn't this runtime's \
+             (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
+        );
+    };
     ($(dos)? $($abi:literal)?) => {
         compile_error!(
+            "this module has functions compiled through tc's IR (TC_IR) without TC_TSO, which \
+             don't do what the runtime feature tso-atomic adds to memory accesses; translate with \
+             TC_TSO=auto/on or translate without TC_IR."
+        );
+    };
+}
+
+#[cfg(any(feature = "guest-fold", feature = "null_page_check"))]
+#[macro_export]
+macro_rules! ir_mode_check {
+    ($(tso)? $(dos)? $($abi:literal)?) => {
+        compile_error!(
             "this module has functions compiled through tc's IR (TC_IR), which don't do what the \
-             runtime features guest-fold, null_page_check and tso-atomic add to memory accesses; \
+             runtime features guest-fold and null_page_check add to memory accesses; \
              the runtime is built with one of them. Turn it off, or translate without TC_IR."
         );
     };
@@ -146,6 +168,22 @@ mod tests {
             assert!(!ok && err.contains("translate without TC_IR"), "{f}: {err}");
             let (ok, err) = build(Some(f), "");
             assert!(ok, "{f}, no IR functions: {err}");
+        }
+        // A Windows IR module compiled with TC_TSO is allowed under tso-atomic (still refused
+        // under guest-fold, null_page_check, and mismatched ABI).
+        let tso_check = &format!("ir_mode_check!(tso {});", crate::exit_kind::ABI);
+        let (ok, err) = build(None, tso_check);
+        assert!(ok, "{err}");
+        let (ok, err) = build(Some("tso-atomic"), tso_check);
+        assert!(ok, "tso IR must compile under tso-atomic: {err}");
+        let (ok, err) = build(
+            Some("tso-atomic"),
+            &format!("ir_mode_check!(tso {});", crate::exit_kind::ABI - 1),
+        );
+        assert!(!ok && err.contains("translate the program again"), "{err}");
+        for f in ["guest-fold", "null_page_check"] {
+            let (ok, err) = build(Some(f), tso_check);
+            assert!(!ok && err.contains("translate without TC_IR"), "{f}: {err}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

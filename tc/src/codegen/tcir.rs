@@ -1466,6 +1466,14 @@ impl CodeGen<'_> {
         plan.ro_ranges = readonly_ranges(self.module, self.mem.mappings.vec(), smc);
         plan.depths = Some(&ir.depths);
         plan.wasm = target == Some(super::Target::Wasm);
+        let tso_setting = parse_tso(std::env::var("TC_TSO").ok().as_deref());
+        let ir_has_tso = !dos
+            && match tso_setting {
+                TsoSetting::On => true,
+                TsoSetting::Off => false,
+                TsoSetting::Auto => self.atomics_on(),
+            };
+        plan.tso = ir_has_tso;
         // What the code itself says of an indirect call's target, and over it a profile of
         // the program. Every target is compared at the call (below).
         let callbacks = llvm::Callbacks::new(if dos { &[] } else { &ir.regions[..] });
@@ -1709,7 +1717,13 @@ impl CodeGen<'_> {
         // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
         self.line(format!(
             "runtime::ir_mode_check!({}{});",
-            if dos { "dos " } else { "" },
+            if dos {
+                "dos "
+            } else if ir_has_tso {
+                "tso "
+            } else {
+                ""
+            },
             runtime::exit_kind::ABI
         ));
         // Another target's text runs in a browser too, only slower, so nothing else would tell.
@@ -1855,19 +1869,55 @@ impl CodeGen<'_> {
     }
 }
 
+/// `TC_TSO` mode (`auto`, `on`, or `off`): controls software TSO memory ordering in emitted
+/// non-x86 LLVM IR (`.ll-aarch64`, `.ll-wasm32`, generic `.ll`). Defaults to `auto` (on for
+/// non-x86 targets when `TC_ATOMICS` is active, off for `.ll-x86_64`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TsoSetting {
+    Auto,
+    On,
+    Off,
+}
+
+pub(super) fn parse_tso(var: Option<&str>) -> TsoSetting {
+    match var.map(str::trim) {
+        None | Some("") | Some("auto") => TsoSetting::Auto,
+        Some("on") | Some("1") => TsoSetting::On,
+        Some("off") | Some("0") => TsoSetting::Off,
+        Some(v) => panic!("TC_TSO={v}: expected auto, on or off"),
+    }
+}
+
 /// `<crate>/ir/t_<entry>.ll` for each lowered function: a module of its own, so its text (the
 /// cache key's input) depends only on that function and the callees it names.
 /// Lazy: a big game's modules are GBs of text.
 pub(crate) fn modules<'a>(
     regions: &'a [ir::Region],
     resolve: &'a dyn Fn(u32) -> Option<String>,
-    plan: llvm::Indirect<'a>,
+    mut plan: llvm::Indirect<'a>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
+    let tso_setting = parse_tso(std::env::var("TC_TSO").ok().as_deref());
+    let non_x86_tso = match tso_setting {
+        TsoSetting::On => true,
+        TsoSetting::Off => false,
+        TsoSetting::Auto => plan.tso,
+    };
+    let x86_tso = matches!(tso_setting, TsoSetting::On);
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     regions.iter().flat_map(move |r| {
         let _at = At("writing", r.pc);
-        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, &plan);
+        let (ll, native) = if let Some(row) = plan.registers {
+            plan.tso = non_x86_tso && !r.dos;
+            let ll = llvm::module_tc_portable(r, &by_pc, resolve, &plan);
+            plan.tso = x86_tso && !r.dos;
+            let native = (!r.dos).then(|| llvm::module_tc_body(r, &by_pc, resolve, &plan, row));
+            (ll, native)
+        } else {
+            plan.tso = non_x86_tso && !r.dos;
+            llvm::module_tc_linked(r, &by_pc, resolve, &plan)
+        };
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
+        plan.tso = non_x86_tso && !r.dos;
         let arm64 = plan.registers.map(|_| {
             let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::ARM64);
             (format!("t_{:x}.ll-aarch64", r.pc), body)

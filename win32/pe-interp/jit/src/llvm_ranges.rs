@@ -2905,10 +2905,7 @@ impl Lx<'_> {
         let tag = self.frame.of(load_idx);
         let ro = self.ro_load_tag(addr, 4);
         self.at = saved_at;
-        let _ = writeln!(
-            self.body,
-            "  {dst} = load float, ptr {p}, align 1, !tbaa !4{tag}{ro}"
-        );
+        self.emit_guest_load(load_idx, addr, &p, "float", 4, "", &tag, ro, dst);
     }
 
     /// Emit a K18-folded single-use 4-byte load directly as `i32` at `{dst}`.
@@ -2923,10 +2920,7 @@ impl Lx<'_> {
         let tag = self.frame.of(load_idx);
         let ro = self.ro_load_tag(addr, 4);
         self.at = saved_at;
-        let _ = writeln!(
-            self.body,
-            "  {dst} = load i32, ptr {p}, align 1, !tbaa !4{tag}{ro}"
-        );
+        self.emit_guest_load(load_idx, addr, &p, "i32", 4, "", &tag, ro, dst);
     }
 
     /// Emit a K18-folded single-use 8-byte load directly as `double` at `{dst}`.
@@ -2940,10 +2934,7 @@ impl Lx<'_> {
                 let tag = self.frame.of(load_idx);
                 let ro = self.ro_load_tag(addr, 8);
                 self.at = saved_at;
-                let _ = writeln!(
-                    self.body,
-                    "  {dst} = load double, ptr {p}, align 1, !tbaa !4{tag}{ro}"
-                );
+                self.emit_guest_load(load_idx, addr, &p, "double", 8, "", &tag, ro, dst);
             }
             FoldF64::Pair {
                 lo_idx,
@@ -2964,10 +2955,7 @@ impl Lx<'_> {
                     self.emit_addr_check(&hi_v, &hi_f, &format!("{me}p"));
                 }
                 self.at = saved_at;
-                let _ = writeln!(
-                    self.body,
-                    "  {dst} = load double, ptr {p}, align 1, !tbaa !4{tag}{ro}"
-                );
+                self.emit_guest_load(lo_idx, addr_lo, &p, "double", 8, "", &tag, ro, dst);
             }
         }
     }
