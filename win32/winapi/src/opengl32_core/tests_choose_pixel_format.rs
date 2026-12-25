@@ -99,6 +99,20 @@ fn choose_filters_support_gdi_swap_method_and_sorts_by_depth() {
     ));
     assert_eq!(ctx.memory.read::<u32>(count), 1);
     assert_eq!(ctx.memory.read::<i32>(formats), 1);
+
+    // 5. K27: WGL_DRAW_TO_PBUFFER_ARB (0x202d) = 1 yields 0 formats (no pbuffers).
+    write_i32s(&mut ctx, attribs, &[0x202d, 1, 0]);
+    assert!(wglChoosePixelFormatARB(
+        &mut ctx, 0, attribs, 0, 8, formats, count
+    ));
+    assert_eq!(ctx.memory.read::<u32>(count), 0);
+
+    // 6. K27: unknown attribute fails with FALSE and ERROR_INVALID_DATA (0xC007000D, Wine wgl.c).
+    write_i32s(&mut ctx, attribs, &[0x9999, 1, 0]);
+    assert!(!wglChoosePixelFormatARB(
+        &mut ctx, 0, attribs, 0, 8, formats, count
+    ));
+    assert_eq!(crate::kernel32::last_error(), 0xC007_000D);
 }
 
 #[test]
@@ -131,8 +145,16 @@ fn get_pixel_format_attrib_matches_pixelformat_table() {
     assert_eq!(ctx.memory.read::<i32>(values), 0);
     assert_eq!(ctx.memory.read::<i32>(values + 4), 0);
 
-    // Out-of-range format fails.
+    // Out-of-range format fails with ERROR_INVALID_DATA (0xC007000D, Wine wgl.c:2179).
     assert!(!wglGetPixelFormatAttribivARB(
         &mut ctx, 0, 3, 0, 1, attribs, values
     ));
+    assert_eq!(crate::kernel32::last_error(), 0xC007_000D);
+
+    // Unknown attribute also fails with ERROR_INVALID_DATA (0xC007000D).
+    write_i32s(&mut ctx, attribs, &[0x9999]);
+    assert!(!wglGetPixelFormatAttribivARB(
+        &mut ctx, 0, 1, 0, 1, attribs, values
+    ));
+    assert_eq!(crate::kernel32::last_error(), 0xC007_000D);
 }

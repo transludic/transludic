@@ -432,6 +432,7 @@ pub fn fog_values(pname: u32, v: &[f32]) {
     const GL_FOG_MODE: u32 = 0x0B65;
     const GL_FOG_COLOR: u32 = 0x0B66;
     const GL_FOG_COORD_SRC: u32 = 0x8450;
+    const GL_FOG_COORD: u32 = 0x8451;
     const GL_FRAGMENT_DEPTH: u32 = 0x8452;
     let Some(&x) = v.first() else { return };
     w(|f| match pname {
@@ -448,11 +449,15 @@ pub fn fog_values(pname: u32, v: &[f32]) {
                 f.st.fog_color = [r, g, b, a].map(|c| c.clamp(0.0, 1.0));
             }
         }
-        GL_FOG_COORD_SRC if x as u32 == GL_FRAGMENT_DEPTH => {}
-        GL_FOG_INDEX | GL_FOG_COORD_SRC => crate::faked::faked!(
-            "gl",
-            "glFog GL_FOG_INDEX / GL_FOG_COORDINATE source ignored: fog from fragment depth"
-        ),
+        GL_FOG_COORD_SRC => match x as u32 {
+            GL_FRAGMENT_DEPTH => {}
+            GL_FOG_COORD => crate::faked::faked!(
+                "gl",
+                "glFog GL_FOG_COORDINATE source ignored: fog from fragment depth"
+            ),
+            _ => f.set_error(0x0500), // GL_INVALID_ENUM (K31)
+        },
+        GL_FOG_INDEX => crate::faked::faked!("gl", "glFog GL_FOG_INDEX ignored: RGBA mode only"),
         _ => f.set_error(0x0500), // GL_INVALID_ENUM
     });
 }
@@ -500,6 +505,12 @@ pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
     w(|f| f.st.offset = [factor, units])
 }
 pub fn glPolygonMode(_ctx: &mut Context, _face: u32, mode: u32) {
+    if mode != 0x1B02 {
+        crate::faked::faked!(
+            "gl",
+            "glPolygonMode non-GL_FILL mode ignored on compat: lines and points draw filled"
+        );
+    }
     w(|f| f.st.polygon_mode = mode)
 }
 pub fn glViewport(_ctx: &mut Context, x: u32, y: u32, width: u32, height: u32) {
@@ -1372,21 +1383,17 @@ pub fn glDrawRangeElementsEXT(
     }
     glDrawElements(ctx, mode, count, ty, indices)
 }
-fn set_multi_draw_error(code: u32) {
-    if crate::gl::active() {
-        w(|f| f.set_error(code));
-    } else {
-        crate::opengl32::list::error(code);
-        w(|f| f.set_error(code));
-    }
-}
 /// OpenGL 1.4 spec 2.8 / Mesa: main/draw.c _mesa_MultiDrawArrays.
+/// Validates mode, drawcount, and every first/count element BEFORE drawing anything (K18, K24).
 pub fn glMultiDrawArrays(ctx: &mut Context, mode: u32, first: u32, count: u32, drawcount: u32) {
     if !crate::opengl32::list::outside_begin_end() {
         return;
     }
+    if mode > e::POLYGON {
+        return w(|f| f.set_error(0x0500)); // GL_INVALID_ENUM
+    }
     if (drawcount as i32) < 0 {
-        return set_multi_draw_error(0x0501); // GL_INVALID_VALUE
+        return w(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
     }
     if drawcount == 0 {
         return;
@@ -1402,20 +1409,26 @@ pub fn glMultiDrawArrays(ctx: &mut Context, mode: u32, first: u32, count: u32, d
     else {
         return crate::guest::bad_pointer("glMultiDrawArrays", count);
     };
+    let mut pairs = Vec::with_capacity(drawcount as usize);
     for (f_b, c_b) in firsts.chunks_exact(4).zip(counts.chunks_exact(4)) {
         let (&[f0, f1, f2, f3], &[c0, c1, c2, c3]) = (f_b, c_b) else {
             continue;
         };
         let f = u32::from_le_bytes([f0, f1, f2, f3]);
         let c = u32::from_le_bytes([c0, c1, c2, c3]);
-        if (c as i32) > 0 {
-            crate::opengl32::glDrawArrays(ctx, mode, f as i32, c as i32);
-        } else if (c as i32) < 0 {
-            set_multi_draw_error(0x0501);
+        if (f as i32) < 0 || (c as i32) < 0 {
+            return w(|fr| fr.set_error(0x0501)); // GL_INVALID_VALUE; draw nothing
+        }
+        pairs.push((f, c));
+    }
+    for (f, c) in pairs {
+        if c > 0 {
+            glDrawArrays(ctx, mode, f, c);
         }
     }
 }
 /// OpenGL 1.4 spec 2.8 / Mesa: main/draw.c _mesa_MultiDrawElements.
+/// Validates mode, type, drawcount, and every count element BEFORE drawing anything (K18, K24).
 pub fn glMultiDrawElements(
     ctx: &mut Context,
     mode: u32,
@@ -1427,8 +1440,11 @@ pub fn glMultiDrawElements(
     if !crate::opengl32::list::outside_begin_end() {
         return;
     }
+    if mode > e::POLYGON || !matches!(ty, e::UNSIGNED_BYTE | e::UNSIGNED_SHORT | e::UNSIGNED_INT) {
+        return w(|f| f.set_error(0x0500)); // GL_INVALID_ENUM
+    }
     if (drawcount as i32) < 0 {
-        return set_multi_draw_error(0x0501); // GL_INVALID_VALUE
+        return w(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
     }
     if drawcount == 0 {
         return;
@@ -1444,16 +1460,21 @@ pub fn glMultiDrawElements(
     else {
         return crate::guest::bad_pointer("glMultiDrawElements", indices);
     };
+    let mut pairs = Vec::with_capacity(drawcount as usize);
     for (c_b, p_b) in counts.chunks_exact(4).zip(ptrs.chunks_exact(4)) {
         let (&[c0, c1, c2, c3], &[p0, p1, p2, p3]) = (c_b, p_b) else {
             continue;
         };
         let c = u32::from_le_bytes([c0, c1, c2, c3]);
         let p = u32::from_le_bytes([p0, p1, p2, p3]);
-        if (c as i32) > 0 {
-            crate::opengl32::glDrawElements(ctx, mode, c as i32, ty, p);
-        } else if (c as i32) < 0 {
-            set_multi_draw_error(0x0501);
+        if (c as i32) < 0 {
+            return w(|fr| fr.set_error(0x0501)); // GL_INVALID_VALUE; draw nothing
+        }
+        pairs.push((c, p));
+    }
+    for (c, p) in pairs {
+        if c > 0 {
+            glDrawElements(ctx, mode, c, ty, p);
         }
     }
 }
@@ -1506,9 +1527,18 @@ pub fn glGenTextures(ctx: &mut Context, n: u32, textures: u32) {
     }
 }
 pub fn glDeleteTextures(ctx: &mut Context, n: u32, textures: u32) {
-    let names: Vec<u32> = (0..n)
-        .map(|i| ctx.memory.read::<u32>(textures + 4 * i))
-        .collect();
+    // Mesa: main/texobj.c _mesa_DeleteTextures: n < 0 is GL_INVALID_VALUE (K21).
+    if (n as i32) < 0 {
+        return w(|f| f.set_error(0x0501));
+    }
+    let mut names = Vec::new();
+    for i in 0..n {
+        let at = textures.wrapping_add(i.wrapping_mul(4));
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 4) else {
+            return crate::guest::bad_pointer("glDeleteTextures", at);
+        };
+        names.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    }
     w(|f| {
         for k in names {
             f.delete_texture(k);
@@ -1519,8 +1549,17 @@ pub fn glIsTexture(_ctx: &mut Context, texture: u32) -> u32 {
     with(|f| f.textures.contains_key(&texture) as u32).unwrap_or(0)
 }
 pub fn glAreTexturesResident(ctx: &mut Context, n: u32, _textures: u32, residences: u32) -> u32 {
+    // Mesa: main/texobj.c _mesa_AreTexturesResident: n < 0 is GL_INVALID_VALUE, returns 0 (K21).
+    if (n as i32) < 0 {
+        w(|f| f.set_error(0x0501));
+        return 0;
+    }
     for i in 0..n {
-        ctx.memory.write::<u8>(residences + i, 1);
+        let at = residences.wrapping_add(i);
+        if !crate::guest::write_user(&mut ctx.memory, at, &[1u8]) {
+            crate::guest::bad_pointer("glAreTexturesResident", at);
+            return 0;
+        }
     }
     1
 }
@@ -1814,6 +1853,40 @@ pub fn glCopyTexSubImage2D(
             target, level, None, xoffset, yoffset, x as i32, y as i32, width, height,
         )
     })
+}
+pub fn glGetTexParameterfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    let Some(vals) = with(|f| f.get_tex_parameter(target, pname)).flatten() else {
+        return;
+    };
+    if params == 0 {
+        return;
+    }
+    for (i, &v) in vals.iter().enumerate() {
+        let at = params.wrapping_add((i as u32).wrapping_mul(4));
+        if !crate::guest::write_user(&mut ctx.memory, at, &v.to_le_bytes()) {
+            return crate::guest::bad_pointer("glGetTexParameterfv", at);
+        }
+    }
+}
+pub fn glGetTexParameteriv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    let Some(vals) = with(|f| f.get_tex_parameter(target, pname)).flatten() else {
+        return;
+    };
+    if params == 0 {
+        return;
+    }
+    for (i, &v) in vals.iter().enumerate() {
+        let iv = if pname == 0x1004 {
+            // GL_TEXTURE_BORDER_COLOR: [-1, 1] maps to [-2^31, 2^31 - 1] (GL 1.1 table 2.6).
+            (v.clamp(-1.0, 1.0) * i32::MAX as f32).round() as i32
+        } else {
+            v.round() as i32
+        };
+        let at = params.wrapping_add((i as u32).wrapping_mul(4));
+        if !crate::guest::write_user(&mut ctx.memory, at, &iv.to_le_bytes()) {
+            return crate::guest::bad_pointer("glGetTexParameteriv", at);
+        }
+    }
 }
 pub fn glGetTexLevelParameteriv(
     ctx: &mut Context,
@@ -2134,9 +2207,18 @@ pub fn glBindBufferARB(_ctx: &mut Context, target: u32, buffer: u32) {
     w(|f| f.bind_buffer(target, buffer))
 }
 pub fn glDeleteBuffersARB(ctx: &mut Context, n: u32, buffers: u32) {
-    let names: Vec<u32> = (0..n)
-        .map(|i| ctx.memory.read::<u32>(buffers + 4 * i))
-        .collect();
+    // Mesa: main/bufferobj.c _mesa_DeleteBuffers: n < 0 is GL_INVALID_VALUE (K21).
+    if (n as i32) < 0 {
+        return w(|f| f.set_error(0x0501));
+    }
+    let mut names = Vec::new();
+    for i in 0..n {
+        let at = buffers.wrapping_add(i.wrapping_mul(4));
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 4) else {
+            return crate::guest::bad_pointer("glDeleteBuffersARB", at);
+        };
+        names.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    }
     w(|f| {
         for k in names {
             f.delete_buffer(k);
@@ -2178,9 +2260,17 @@ pub fn glGenProgramsARB(ctx: &mut Context, n: u32, programs: u32) {
     glGenTextures(ctx, n, programs)
 }
 pub fn glDeleteProgramsARB(ctx: &mut Context, n: u32, programs: u32) {
-    let names: Vec<u32> = (0..n)
-        .map(|i| ctx.memory.read::<u32>(programs + 4 * i))
-        .collect();
+    if (n as i32) < 0 {
+        return w(|f| f.set_error(0x0501));
+    }
+    let mut names = Vec::new();
+    for i in 0..n {
+        let at = programs.wrapping_add(i.wrapping_mul(4));
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 4) else {
+            return crate::guest::bad_pointer("glDeleteProgramsARB", at);
+        };
+        names.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    }
     w(|f| {
         for k in names {
             f.delete_program(k);

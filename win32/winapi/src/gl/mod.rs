@@ -171,7 +171,16 @@ pub struct Texture {
     mag: u32,
     wrap: [u32; 3],
     aniso: f32,
+    base_level: u32,
     max_level: u32,
+    min_lod: f32,
+    max_lod: f32,
+    lod_bias: f32,
+    generate_mipmap: bool,
+    depth_texture_mode: u32,
+    compare_mode: u32,
+    compare_func: u32,
+    priority: f32,
     pub(crate) border_color: [f32; 4],
 }
 
@@ -191,7 +200,16 @@ impl Texture {
             mag: 0x2601, // LINEAR
             wrap: [0x2901; 3],
             aniso: 1.0,
+            base_level: 0,
             max_level: 1000,
+            min_lod: -1000.0,
+            max_lod: 1000.0,
+            lod_bias: 0.0,
+            generate_mipmap: false,
+            depth_texture_mode: 0x1909, // GL_LUMINANCE (GL 1.5 table 6.14)
+            compare_mode: 0,            // GL_NONE
+            compare_func: 0x0203,       // GL_LEQUAL
+            priority: 1.0,
             border_color: [0.0; 4],
         }
     }
@@ -321,9 +339,17 @@ pub struct Front {
 }
 
 static FRONT: Mutex<Option<Front>> = Mutex::new(None);
+/// Thread ID that currently holds the compat context (0 when none; K28 / Wine ERROR_BUSY).
+static OWNER_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 thread_local! {
     static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True when the compat context is currently bound on a different thread (Wine: ERROR_BUSY).
+pub fn owner_conflict(tid: u32) -> bool {
+    let owner = OWNER_TID.load(std::sync::atomic::Ordering::Acquire);
+    owner != 0 && owner != tid
 }
 
 /// Whether the compatibility front end is the GL context (the program's layout opted in with
@@ -378,6 +404,7 @@ pub fn delete_context() -> bool {
         _ => (false, false),
     };
     if last {
+        OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
         // K12: clear display lists when the last compat context is deleted so the next
         // context never inherits stale list definitions.
         crate::opengl32::list::reset();
@@ -390,6 +417,7 @@ pub fn delete_context() -> bool {
 #[cfg(test)]
 pub(crate) fn drop_front() {
     *FRONT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether a compat context is live (created and not yet deleted).
@@ -403,8 +431,22 @@ pub fn live() -> bool {
 
 /// wglMakeCurrent: the compatibility front end is current on this thread with its context.
 pub fn make_current(current: bool) {
+    make_current_on(current, 0);
+}
+
+/// wglMakeCurrent with owning thread ID tracking (Wine: ERROR_BUSY if another thread holds it).
+pub fn make_current_on(current: bool, tid: u32) {
+    let was = ACTIVE.with(|a| a.get());
     let current = current && FRONT.lock().unwrap().is_some();
     ACTIVE.with(|a| a.set(current));
+    if current {
+        OWNER_TID.store(tid, std::sync::atomic::Ordering::Release);
+    } else if was {
+        let cur = OWNER_TID.load(std::sync::atomic::Ordering::Acquire);
+        if cur == tid || tid == 0 {
+            OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 pub fn with<R>(f: impl FnOnce(&mut Front) -> R) -> Option<R> {
@@ -1338,9 +1380,59 @@ impl Front {
             0x2803 => t.wrap[1] = v as u32,
             0x8072 => t.wrap[2] = v as u32,
             0x84FE => t.aniso = v, // TEXTURE_MAX_ANISOTROPY_EXT
-            0x813D => t.max_level = v as u32,
+            0x813A => t.min_lod = v,
+            0x813B => t.max_lod = v,
+            0x813C => t.base_level = v.max(0.0) as u32,
+            0x813D => t.max_level = v.max(0.0) as u32,
+            0x8191 => t.generate_mipmap = v != 0.0,
+            0x8501 => t.lod_bias = v,
+            0x884B => t.depth_texture_mode = v as u32,
+            0x884C => t.compare_mode = v as u32,
+            0x884D => t.compare_func = v as u32,
+            0x8066 => t.priority = v.clamp(0.0, 1.0),
             _ => {}
         }
+    }
+
+    /// OpenGL 1.5 `glGetTexParameterfv`/`iv` (GL 1.5 spec 6.1.3, table 6.14;
+    /// Mesa `main/texparam.c` `get_tex_parameterfv`). Returns `None` after setting
+    /// `GL_INVALID_ENUM` for an invalid target or pname.
+    pub fn get_tex_parameter(&mut self, target: u32, pname: u32) -> Option<Vec<f32>> {
+        if !matches!(
+            target,
+            0x0DE0 | e::TEXTURE_2D | e::TEXTURE_3D | e::TEXTURE_CUBE_MAP
+        ) {
+            self.set_error(0x0500); // GL_INVALID_ENUM
+            return None;
+        }
+        let (slot, name, _) = self.bound_target(target);
+        let default = Texture::new();
+        let t = self.texture(slot, name).unwrap_or(&default);
+        let vals = match pname {
+            0x1004 => t.border_color.to_vec(),   // GL_TEXTURE_BORDER_COLOR
+            0x2800 => vec![t.mag as f32],        // GL_TEXTURE_MAG_FILTER
+            0x2801 => vec![t.min as f32],        // GL_TEXTURE_MIN_FILTER
+            0x2802 => vec![t.wrap[0] as f32],    // GL_TEXTURE_WRAP_S
+            0x2803 => vec![t.wrap[1] as f32],    // GL_TEXTURE_WRAP_T
+            0x8072 => vec![t.wrap[2] as f32],    // GL_TEXTURE_WRAP_R
+            0x8066 => vec![t.priority],          // GL_TEXTURE_PRIORITY
+            0x8067 => vec![1.0],                 // GL_TEXTURE_RESIDENT
+            0x813A => vec![t.min_lod],           // GL_TEXTURE_MIN_LOD
+            0x813B => vec![t.max_lod],           // GL_TEXTURE_MAX_LOD
+            0x813C => vec![t.base_level as f32], // GL_TEXTURE_BASE_LEVEL
+            0x813D => vec![t.max_level as f32],  // GL_TEXTURE_MAX_LEVEL
+            0x8191 => vec![i32::from(t.generate_mipmap) as f32], // GL_GENERATE_MIPMAP
+            0x84FE => vec![t.aniso],             // GL_TEXTURE_MAX_ANISOTROPY_EXT
+            0x8501 => vec![t.lod_bias],          // GL_TEXTURE_LOD_BIAS
+            0x884B => vec![t.depth_texture_mode as f32], // GL_DEPTH_TEXTURE_MODE
+            0x884C => vec![t.compare_mode as f32], // GL_TEXTURE_COMPARE_MODE
+            0x884D => vec![t.compare_func as f32], // GL_TEXTURE_COMPARE_FUNC
+            _ => {
+                self.set_error(0x0500); // GL_INVALID_ENUM
+                return None;
+            }
+        };
+        Some(vals)
     }
 
     // ---- Buffers.

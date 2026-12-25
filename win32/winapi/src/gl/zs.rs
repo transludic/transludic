@@ -2,7 +2,7 @@
 //! the compatibility WebGPU front (A4-15).
 //!
 //! WebGPU cannot copy/read depth-stencil textures directly into RGBA readback buffers, so:
-//! - Depth readback binds a depth-only view of the depth-stencil target as `texture_depth_2d`
+//! - Depth readback binds a depth-only view of the depth-stencil target as `texture_2d<f32>`
 //!   and encodes each pixel's 24-bit depth into RGB8 of a scratch `rgba8unorm` render target.
 //! - Stencil readback attaches the depth-stencil target alongside the scratch `rgba8unorm`
 //!   target and runs 8 fullscreen passes (one per bit, GL_EQUAL with mask = ref = 1 << b and

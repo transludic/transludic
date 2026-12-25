@@ -89,7 +89,12 @@ pub fn swap_lists(o: &mut Lists) {
 }
 
 /// Record `e` unless an error is already pending (GL 1.1 spec 2.5: the flag keeps the first).
+/// When the compat front is active, route into its single error flag (K16).
 pub fn error(e: u32) {
+    if crate::gl::active() {
+        crate::gl::with(|f| f.set_error(e));
+        return;
+    }
     with(|s| {
         if s.error == GL_NO_ERROR {
             s.error = e;
