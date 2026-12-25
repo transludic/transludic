@@ -13,6 +13,8 @@
 
 use runtime::Context;
 
+mod istream;
+pub use istream::*;
 mod wide;
 pub use wide::*;
 
