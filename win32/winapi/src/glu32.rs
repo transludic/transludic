@@ -232,8 +232,8 @@ pub fn gluSphere(ctx: &mut Context, quad: u32, radius: f64, slices: i32, stacks:
         -1.0
     };
 
-    let mut sin_a = Vec::with_capacity(slices + 1);
-    let mut cos_a = Vec::with_capacity(slices + 1);
+    let mut sin_a = Vec::with_capacity(slices.saturating_add(1));
+    let mut cos_a = Vec::with_capacity(slices.saturating_add(1));
     for i in 0..slices {
         let angle = 2.0 * PI * (i as f64) / (slices as f64);
         sin_a.push(angle.sin() as f32);
@@ -242,8 +242,8 @@ pub fn gluSphere(ctx: &mut Context, quad: u32, radius: f64, slices: i32, stacks:
     sin_a.push(sin_a.first().copied().unwrap_or(0.0));
     cos_a.push(cos_a.first().copied().unwrap_or(1.0));
 
-    let mut sin_b = Vec::with_capacity(stacks + 1);
-    let mut cos_b = Vec::with_capacity(stacks + 1);
+    let mut sin_b = Vec::with_capacity(stacks.saturating_add(1));
+    let mut cos_b = Vec::with_capacity(stacks.saturating_add(1));
     for j in 0..=stacks {
         let angle = PI * (j as f64) / (stacks as f64);
         let sb = if j == 0 || j == stacks {
@@ -363,12 +363,13 @@ pub fn gluSphere(ctx: &mut Context, quad: u32, radius: f64, slices: i32, stacks:
             let ds = 1.0f32 / (slices as f32);
             let dt = 1.0f32 / (stacks as f32);
             for j in start..finish {
+                let j1 = j.saturating_add(1);
                 let sb0 = sin_b.get(j).copied().unwrap_or(0.0);
                 let cb0 = cos_b.get(j).copied().unwrap_or(1.0);
-                let sb1 = sin_b.get(j + 1).copied().unwrap_or(0.0);
-                let cb1 = cos_b.get(j + 1).copied().unwrap_or(-1.0);
+                let sb1 = sin_b.get(j1).copied().unwrap_or(0.0);
+                let cb1 = cos_b.get(j1).copied().unwrap_or(-1.0);
                 let t0 = 1.0 - (j as f32) * dt;
-                let t1 = 1.0 - ((j + 1) as f32) * dt;
+                let t1 = 1.0 - (j1 as f32) * dt;
                 crate::opengl32::glBegin(ctx, GL_QUAD_STRIP);
                 for i in 0..=slices {
                     let sa = sin_a.get(i).copied().unwrap_or(0.0);

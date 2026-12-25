@@ -106,11 +106,11 @@ fn to_nt_device_path(path: &str) -> String {
     }
     let normalized = path.replace('/', "\\");
     let bytes = normalized.as_bytes();
-    if bytes.len() >= 2
-        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+    if let Some(&first) = bytes.first()
+        && first.is_ascii_alphabetic()
         && bytes.get(1) == Some(&b':')
     {
-        let drive = bytes[0].to_ascii_uppercase();
+        let drive = first.to_ascii_uppercase();
         let dev = if super::file::cdrom().is_some_and(|cd| cd.letter == drive && drive != b'C') {
             "\\Device\\CdRom0"
         } else {
@@ -152,7 +152,7 @@ pub fn K32EnumProcessModules(
     }
     let modules = super::dll::module_list(ctx);
     let total_bytes = (modules.len() as u32).saturating_mul(4);
-    let cap = (cb / 4) as usize;
+    let cap = (cb >> 2) as usize;
     let count = modules.len().min(cap);
     for (i, &(base, _, _)) in modules.iter().take(count).enumerate() {
         let dst = lphModule.wrapping_add((i as u32).wrapping_mul(4));

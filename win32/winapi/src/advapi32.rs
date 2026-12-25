@@ -1819,6 +1819,7 @@ pub fn RegDeleteValueW(ctx: &mut Context, hKey: HKEY, lpValueName: u32) -> u32 {
     }
 }
 
+// Wine: dlls/advapi32/registry.c RegFlushKey
 #[win32_derive::dllexport]
 pub fn RegFlushKey(_ctx: &mut Context, _a0: u32) -> u32 {
     0x0
@@ -2330,16 +2331,16 @@ pub fn IsTextUnicode(ctx: &mut Context, lpv: u32, iSize: i32, lpiResult: u32) ->
         byte_len = byte_len.saturating_sub(1);
     }
 
-    let char_count = (byte_len / 2).min(256).min(raw.len() / 2);
+    let char_count = (byte_len >> 1).min(256).min(raw.len() >> 1);
     if char_count == 0 {
         write_result(ctx, out_flags & in_flags);
         return false;
     }
 
     let mut units = Vec::with_capacity(char_count);
-    for idx in 0..char_count {
-        let lo = raw.get(idx * 2).copied().unwrap_or(0);
-        let hi = raw.get(idx * 2 + 1).copied().unwrap_or(0);
+    for chunk in raw.chunks_exact(2).take(char_count) {
+        let lo = chunk.first().copied().unwrap_or(0);
+        let hi = chunk.get(1).copied().unwrap_or(0);
         units.push(u16::from_le_bytes([lo, hi]));
     }
 
@@ -2363,7 +2364,7 @@ pub fn IsTextUnicode(ctx: &mut Context, lpv: u32, iSize: i32, lpiResult: u32) ->
 
     if in_flags & IS_TEXT_UNICODE_STATISTICS != 0 {
         let ascii_like = units.iter().filter(|&&c| c <= 255).count();
-        if ascii_like > units.len() / 2 {
+        if ascii_like > (units.len() >> 1) {
             out_flags |= IS_TEXT_UNICODE_STATISTICS;
         }
     }

@@ -784,7 +784,7 @@ pub fn lstrcpynW(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: 
             return 0;
         }
         i = i.saturating_add(1);
-        count -= 1;
+        count = count.saturating_sub(1);
     }
     let Some(nul_off) = lpString1.checked_add(i.saturating_mul(2)) else {
         set_last_error(ERROR_INVALID_PARAMETER);
