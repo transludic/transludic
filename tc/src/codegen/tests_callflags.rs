@@ -584,19 +584,30 @@ fn a_trap_after_a_call_reads_no_flags() {
     );
 }
 
-/// A pointer-called function that reads arithmetic flags at its entry before writing them fails
-/// the build; a directly called one builds and is marked in `read`.
+/// A pointer-called function that reads arithmetic flags at its entry before writing them warns
+/// naming the function and the flag instead of failing the build; a directly called one builds
+/// without that warning and is marked in `read`.
 #[test]
 fn a_pointer_called_function_reading_flags_fails_the_build() {
     const ADC: u32 = 0x1060;
     let adc: &[(u32, &[u8])] = &[(ADC, &[0x83, 0xd0, 0x00, 0xc3])]; // adc eax, 0; ret
     let ind_caller: &[(u32, &[u8])] = &[(PASSER, &[0xff, 0xd0]), (PASSER + 2, &[0xc3])]; // call eax; ret
-    let e = marks(&[(ADD, ADD_CODE), (ADC, adc), (PASSER, ind_caller)]).unwrap_err();
+    let m = marks_with(
+        &[(ADD, ADD_CODE), (ADC, adc), (PASSER, ind_caller)],
+        &[],
+        &[],
+        None,
+    )
+    .unwrap();
     assert!(
-        e.contains("function 0x1060") && e.contains("CF are read at entry of a pointer-called"),
-        "{e}"
+        m.warnings
+            .iter()
+            .any(|w| w.contains("function 0x1060") && w.contains("CF are read at entry")),
+        "{:?}",
+        m.warnings
     );
-    // Direct caller setting CF first: builds fine and marks ADC as reading entry flags.
+    // Direct caller setting CF first: builds fine, warns nothing, and marks ADC as reading entry
+    // flags.
     let mut call = vec![0x83, 0xc0, 0x01, 0xe8]; // add eax, 1; call ADC
     call.extend(ADC.wrapping_sub(PASSER + 8).to_le_bytes());
     let caller: &[(u32, &[u8])] = &[(PASSER, &call), (PASSER + 8, &[0xc3])];
@@ -607,5 +618,6 @@ fn a_pointer_called_function_reading_flags_fails_the_build() {
         None,
     )
     .unwrap();
+    assert!(m.warnings.is_empty(), "{:?}", m.warnings);
     assert!(m.read.contains(&ADC), "{m:?}");
 }
