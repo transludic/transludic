@@ -1,13 +1,23 @@
 //! Interrupts: running something on the program's thread between two of its instructions, as a
 //! thread of its own would (timer callbacks while the program busy-waits on what they update).
 //!
-//! The bound on nested translated calls doubles as the request. Every translated function
-//! compares the depth with `max_depth()` on entry (see Context::depth and tc's gen_wrapper);
-//! `request` sets the bound to 0 from outside the program's thread (natively a host thread, on
-//! the web the page through shared memory), so the program's next call unwinds to the
-//! trampoline, which restores the bound and runs the handler before continuing. A builtin called
-//! through a pointer (Context::run_builtin) runs the handler itself and unwinds nothing. Code
-//! that makes no calls isn't interrupted.
+//! Native IR targets (`x86_64`, `aarch64`) poll a per-thread attention bitmask
+//! (`Context::attention` at `exit_kind::ATTN_OFF`) at compiled loop headers, call-graph cycle
+//! cuts, and runtime entry/builtin boundaries. External threads signal a guest thread via
+//! `signal_thread` / `request_timer` (which sets `ATTN_*` bits in that thread's `attention`
+//! word), and `tcir_attention` / `serve_attention` handles termination, suspension, preemption,
+//! and timer callbacks in place without unwinding compiled frames (saving and restoring guest
+//! CPU state around callbacks). Because loop headers poll `Context::attention`, native code
+//! that makes no calls is still interrupted.
+//!
+//! On wasm (and checked-depth / Rust-mode builds), the bound on nested translated calls doubles
+//! as the request. Every translated function compares the depth with `max_depth()` on entry
+//! (see `Context::depth` and tc's `gen_wrapper`); `request` sets the bound to 0 from outside
+//! the program's thread (on the web, the page through shared memory), so the program's next
+//! call unwinds to the trampoline, which restores the bound and runs the handler before
+//! continuing. A builtin called through a pointer (`Context::run_builtin`) runs the handler
+//! itself and unwinds nothing. On those targets, code that makes no calls isn't interrupted
+//! via `MAX_DEPTH`.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
