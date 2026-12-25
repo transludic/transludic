@@ -352,3 +352,123 @@ fn create_well_known_sid_validates_domain_first() {
         );
     }
 }
+
+#[test]
+fn registry_w9_w10_l33_and_checked_sd_helpers() {
+    let mut ctx = crate::test_util::context();
+    let h_out = 0x2000;
+    let s1 = 0x2100;
+    let s2 = 0x2180;
+    let data_buf = 0x2300;
+    let data_len = 0x2400;
+    let name_buf = 0x2500;
+    let name_len = 0x2600;
+    let ty_ptr = 0x2604;
+
+    put_a(&mut ctx, s1, "Software\\ReviewFixW10");
+    assert_eq!(
+        RegCreateKeyExA(&mut ctx, 0x8000_0001, s1, 0, 0, 0, 0, 0, h_out, 0),
+        0
+    );
+    let h = ctx.memory.read::<u32>(h_out);
+
+    // W9: RegSetValueW with unreadable data pointer fails with ERROR_NOACCESS and preserves value.
+    put_a(&mut ctx, s2, "keep");
+    assert_eq!(RegSetValueA(&mut ctx, h, 0, 1, s2, 5), 0);
+    assert_eq!(RegSetValueW(&mut ctx, h, 0, 1, 0x100, 4), 998);
+    ctx.memory.write::<u32>(data_len, 32);
+    assert_eq!(RegQueryValueA(&mut ctx, h, 0, data_buf, data_len), 0);
+    assert_eq!(ctx.memory.read_str(data_buf), "keep");
+
+    // W10: RegEnumValueA/W append an uncounted NUL to unterminated text when buffer has room.
+    put_a(&mut ctx, s1, "Unterm");
+    crate::guest::write_bytes(&mut ctx.memory, s2, b"abc");
+    assert_eq!(RegSetValueExA(&mut ctx, h, s1, 0, 1, s2, 3), 0);
+    crate::guest::write_bytes(&mut ctx.memory, data_buf, b"ZZZZZZ");
+    ctx.memory.write::<u32>(name_len, 32);
+    ctx.memory.write::<u32>(data_len, 6);
+    assert_eq!(
+        RegEnumValueA(
+            &mut ctx, h, 1, name_buf, name_len, 0, ty_ptr, data_buf, data_len
+        ),
+        0
+    );
+    assert_eq!(ctx.memory.read::<u32>(data_len), 3);
+    assert_eq!(ctx.memory.read::<[u8; 4]>(data_buf), *b"abc\0");
+
+    crate::guest::write_bytes(&mut ctx.memory, data_buf, &[0xee; 12]);
+    ctx.memory.write::<u32>(name_len, 32);
+    ctx.memory.write::<u32>(data_len, 12);
+    assert_eq!(
+        RegEnumValueW(
+            &mut ctx, h, 1, name_buf, name_len, 0, ty_ptr, data_buf, data_len
+        ),
+        0
+    );
+    assert_eq!(ctx.memory.read::<u32>(data_len), 6);
+    assert_eq!(
+        ctx.memory.read::<[u16; 4]>(data_buf),
+        [b'a' as u16, b'b' as u16, b'c' as u16, 0]
+    );
+
+    // L33 remainder: RRF_RT_ANY rejects unknown registry types such as REG_LINK (6) with 1630.
+    put_a(&mut ctx, s1, "LinkVal");
+    crate::guest::write_bytes(&mut ctx.memory, s2, &[1, 2, 3, 4]);
+    assert_eq!(
+        RegSetValueExA(&mut ctx, h, s1, 0, 6 /* REG_LINK */, s2, 4),
+        0
+    );
+    ctx.memory.write::<u32>(data_len, 32);
+    assert_eq!(
+        RegGetValueA(
+            &mut ctx,
+            h,
+            0,
+            s1,
+            0x0000_ffff, // RRF_RT_ANY
+            ty_ptr,
+            data_buf,
+            data_len
+        ),
+        ERROR_UNSUPPORTED_TYPE
+    );
+
+    // W10: RegQueryValueExA rejects null-page lpcbData/lpType with ERROR_NOACCESS (998).
+    assert_eq!(RegQueryValueExA(&mut ctx, h, s1, 0, 0x100, 0, 0), 998);
+    assert_eq!(
+        RegQueryValueExA(&mut ctx, h, s1, 0, 0, data_buf, 0x100),
+        998
+    );
+
+    // W10: RegQueryValue and RegGetValue with a subkey on a deleted or closed key return
+    // ERROR_KEY_DELETED (1018) / ERROR_INVALID_HANDLE (6) instead of ERROR_FILE_NOT_FOUND (2).
+    put_a(&mut ctx, s1, "Software\\ReviewFixW10");
+    assert_eq!(RegDeleteKeyA(&mut ctx, 0x8000_0001, s1), 0);
+    put_a(&mut ctx, s2, "Sub");
+    ctx.memory.write::<u32>(data_len, 32);
+    assert_eq!(
+        RegQueryValueA(&mut ctx, h, s2, data_buf, data_len),
+        1018 /* ERROR_KEY_DELETED */
+    );
+    assert_eq!(
+        RegGetValueA(&mut ctx, h, s2, 0, 0x0000_ffff, 0, data_buf, data_len),
+        1018 /* ERROR_KEY_DELETED */
+    );
+    assert_eq!(RegCloseKey(&mut ctx, h), 0);
+    assert_eq!(
+        RegQueryValueA(&mut ctx, h, s2, data_buf, data_len),
+        ERROR_INVALID_HANDLE
+    );
+    assert_eq!(
+        RegGetValueA(&mut ctx, h, s2, 0, 0x0000_ffff, 0, data_buf, data_len),
+        ERROR_INVALID_HANDLE
+    );
+
+    // L27: SID/ACL/SD helpers fail cleanly on null-page pointers instead of raw memory access.
+    assert!(!InitializeSecurityDescriptor(&mut ctx, 0x100, 1));
+    assert_eq!(crate::kernel32::last_error(), 998);
+    assert!(!InitializeAcl(&mut ctx, 0x100, 64, 2));
+    assert_eq!(crate::kernel32::last_error(), 998);
+    assert!(!IsValidSecurityDescriptor(&mut ctx, 0x100));
+    assert_eq!(GetLengthSid(&mut ctx, 0x100), 0);
+}
