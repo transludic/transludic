@@ -46,7 +46,12 @@ pub fn NetApiBufferAllocate(ctx: &mut Context, ByteCount: u32, Buffer: u32) -> u
     if Buffer == 0 {
         return ERROR_INVALID_PARAMETER;
     }
+    if crate::guest::user_bytes(&ctx.memory, Buffer, 4).is_none() {
+        crate::guest::bad_pointer("NetApiBufferAllocate", Buffer);
+        return ERROR_INVALID_PARAMETER;
+    }
     let Some(ptr) = alloc_apibuf(ctx, ByteCount) else {
+        let _ = crate::guest::write_user(&mut ctx.memory, Buffer, &0u32.to_le_bytes());
         return ERROR_NOT_ENOUGH_MEMORY;
     };
     if !crate::guest::write_user(&mut ctx.memory, Buffer, &ptr.to_le_bytes()) {
@@ -70,6 +75,11 @@ pub fn NetApiBufferReallocate(
     if NewBuffer == 0 {
         return ERROR_INVALID_PARAMETER;
     }
+    // Validate NewBuffer before freeing or reallocating OldBuffer (W12).
+    if crate::guest::user_bytes(&ctx.memory, NewBuffer, 4).is_none() {
+        crate::guest::bad_pointer("NetApiBufferReallocate", NewBuffer);
+        return ERROR_INVALID_PARAMETER;
+    }
     if NewByteCount == 0 {
         if OldBuffer != 0 {
             let heap = crate::kernel32::GetProcessHeap(ctx);
@@ -77,10 +87,7 @@ pub fn NetApiBufferReallocate(
                 return crate::kernel32::last_error();
             }
         }
-        if !crate::guest::write_user(&mut ctx.memory, NewBuffer, &0u32.to_le_bytes()) {
-            crate::guest::bad_pointer("NetApiBufferReallocate", NewBuffer);
-            return ERROR_INVALID_PARAMETER;
-        }
+        let _ = crate::guest::write_user(&mut ctx.memory, NewBuffer, &0u32.to_le_bytes());
         return NERR_SUCCESS;
     }
     if OldBuffer == 0 {
@@ -95,13 +102,11 @@ pub fn NetApiBufferReallocate(
         NewByteCount,
     );
     if new_ptr == 0 {
+        // Wine: dlls/netutils/main.c writes NULL to *NewBuffer on allocation failure.
+        let _ = crate::guest::write_user(&mut ctx.memory, NewBuffer, &0u32.to_le_bytes());
         return crate::kernel32::last_error();
     }
-    if !crate::guest::write_user(&mut ctx.memory, NewBuffer, &new_ptr.to_le_bytes()) {
-        let _ = NetApiBufferFree(ctx, new_ptr);
-        crate::guest::bad_pointer("NetApiBufferReallocate", NewBuffer);
-        return ERROR_INVALID_PARAMETER;
-    }
+    let _ = crate::guest::write_user(&mut ctx.memory, NewBuffer, &new_ptr.to_le_bytes());
     NERR_SUCCESS
 }
 
@@ -163,6 +168,10 @@ pub fn DsRoleGetPrimaryDomainInformation(
     }
     let ptr = match InfoLevel {
         1 => {
+            crate::faked::faked!(
+                "netapi32",
+                "DsRoleGetPrimaryDomainInformation: returns invented standalone workstation in \"WORKGROUP\""
+            );
             // DSROLE_PRIMARY_DOMAIN_INFO_BASIC (36 bytes on i386: MachineRole u32, Flags u32,
             // DomainNameFlat ptr, DomainNameDns ptr, DomainForestName ptr, DomainGuid 16 bytes)
             // followed by L"WORKGROUP\0".
@@ -211,16 +220,20 @@ pub fn NetpGetComputerName(ctx: &mut Context, lpBuffer: u32) -> u32 {
     if lpBuffer == 0 {
         return ERROR_INVALID_PARAMETER;
     }
+    if crate::guest::user_bytes(&ctx.memory, lpBuffer, 4).is_none() {
+        crate::guest::bad_pointer("NetpGetComputerName", lpBuffer);
+        return ERROR_INVALID_PARAMETER;
+    }
+    crate::faked::faked!(
+        "netapi32",
+        "NetpGetComputerName: returns invented computer name \"THESEUS\""
+    );
     let name = write_wstr_bytes("THESEUS");
     let Some(p) = alloc_apibuf(ctx, name.len() as u32) else {
         return ERROR_NOT_ENOUGH_MEMORY;
     };
     let _ = crate::guest::write_user(&mut ctx.memory, p, &name);
-    if !crate::guest::write_user(&mut ctx.memory, lpBuffer, &p.to_le_bytes()) {
-        let _ = NetApiBufferFree(ctx, p);
-        crate::guest::bad_pointer("NetpGetComputerName", lpBuffer);
-        return ERROR_INVALID_PARAMETER;
-    }
+    let _ = crate::guest::write_user(&mut ctx.memory, lpBuffer, &p.to_le_bytes());
     NERR_SUCCESS
 }
 
@@ -322,6 +335,13 @@ pub fn NetWkstaTransportEnum(
     if totalentries == 0 {
         return RPC_X_NULL_REF_POINTER;
     }
+    // Validate all output pointers before allocating and store bufptr last (W12).
+    for ptr_addr in [bufptr, entriesread, totalentries] {
+        if crate::guest::user_bytes(&ctx.memory, ptr_addr, 4).is_none() {
+            crate::guest::bad_pointer("NetWkstaTransportEnum", ptr_addr);
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
     crate::faked::faked!(
         "netapi32",
         "NetWkstaTransportEnum: returns a single synthetic loopback transport entry"
@@ -342,21 +362,9 @@ pub fn NetWkstaTransportEnum(
     let _ = crate::guest::write_user(&mut ctx.memory, p.wrapping_add(12), &addr_ptr.to_le_bytes());
     let _ = crate::guest::write_user(&mut ctx.memory, name_ptr, &tname);
     let _ = crate::guest::write_user(&mut ctx.memory, addr_ptr, &taddr);
-    if !crate::guest::write_user(&mut ctx.memory, bufptr, &p.to_le_bytes()) {
-        let _ = NetApiBufferFree(ctx, p);
-        crate::guest::bad_pointer("NetWkstaTransportEnum", bufptr);
-        return ERROR_INVALID_PARAMETER;
-    }
-    if !crate::guest::write_user(&mut ctx.memory, entriesread, &1u32.to_le_bytes()) {
-        let _ = NetApiBufferFree(ctx, p);
-        crate::guest::bad_pointer("NetWkstaTransportEnum", entriesread);
-        return ERROR_INVALID_PARAMETER;
-    }
-    if !crate::guest::write_user(&mut ctx.memory, totalentries, &1u32.to_le_bytes()) {
-        let _ = NetApiBufferFree(ctx, p);
-        crate::guest::bad_pointer("NetWkstaTransportEnum", totalentries);
-        return ERROR_INVALID_PARAMETER;
-    }
+    let _ = crate::guest::write_user(&mut ctx.memory, entriesread, &1u32.to_le_bytes());
+    let _ = crate::guest::write_user(&mut ctx.memory, totalentries, &1u32.to_le_bytes());
+    let _ = crate::guest::write_user(&mut ctx.memory, bufptr, &p.to_le_bytes());
     NERR_SUCCESS
 }
 
@@ -374,6 +382,13 @@ pub fn NetGetJoinInformation(
     if lpNameBuffer == 0 || BufferType == 0 {
         return ERROR_INVALID_PARAMETER;
     }
+    // Validate both output pointers before allocating and store lpNameBuffer last (W12).
+    for ptr_addr in [lpNameBuffer, BufferType] {
+        if crate::guest::user_bytes(&ctx.memory, ptr_addr, 4).is_none() {
+            crate::guest::bad_pointer("NetGetJoinInformation", ptr_addr);
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
     crate::faked::faked!(
         "netapi32",
         "NetGetJoinInformation: returns invented workgroup name \"WORKGROUP\""
@@ -383,16 +398,8 @@ pub fn NetGetJoinInformation(
         return ERROR_NOT_ENOUGH_MEMORY;
     };
     let _ = crate::guest::write_user(&mut ctx.memory, p, &wg);
-    if !crate::guest::write_user(&mut ctx.memory, lpNameBuffer, &p.to_le_bytes()) {
-        let _ = NetApiBufferFree(ctx, p);
-        crate::guest::bad_pointer("NetGetJoinInformation", lpNameBuffer);
-        return ERROR_INVALID_PARAMETER;
-    }
-    if !crate::guest::write_user(&mut ctx.memory, BufferType, &2u32.to_le_bytes()) {
-        let _ = NetApiBufferFree(ctx, p);
-        crate::guest::bad_pointer("NetGetJoinInformation", BufferType);
-        return ERROR_INVALID_PARAMETER;
-    }
+    let _ = crate::guest::write_user(&mut ctx.memory, BufferType, &2u32.to_le_bytes());
+    let _ = crate::guest::write_user(&mut ctx.memory, lpNameBuffer, &p.to_le_bytes());
     NERR_SUCCESS
 }
 

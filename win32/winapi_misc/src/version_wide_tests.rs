@@ -81,16 +81,41 @@ fn wide_version_apis_and_builtin_translation_and_strings() {
         ctx.memory.read_str(ctx.memory.read::<u32>(ptr)),
         "kernel32.dll"
     );
+}
 
-    // L20: an existing on-disk file that is not a loaded module or builtin DLL reports
-    // ERROR_RESOURCE_DATA_NOT_FOUND and logs the gap through faked!.
-    let dir = std::env::temp_dir().join(format!("version-disk-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let disk_file = dir.join("unloaded_patch.dll");
-    std::fs::write(&disk_file, b"MZ\0\0").unwrap();
-    let disk_path = disk_file.to_string_lossy().into_owned();
-    put_w(&mut ctx, path, &disk_path);
-    assert_eq!(GetFileVersionInfoSizeW(&mut ctx, path, hdl), 0);
-    assert_eq!(crate::kernel32::last_error(), ERROR_RESOURCE_DATA_NOT_FOUND);
-    let _ = std::fs::remove_dir_all(&dir);
+#[test]
+fn on_disk_unloaded_file_logs_l20_faked() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::on_disk_unloaded_file_logs_l20_faked"),
+        || {
+            // L20 + W15: an existing on-disk file that is not a loaded module or builtin DLL
+            // reports ERROR_RESOURCE_DATA_NOT_FOUND and logs the gap through faked!.
+            let dir =
+                std::env::temp_dir().join(format!("version-disk-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_current_dir(&dir).unwrap();
+            std::fs::write(dir.join("unloaded_patch.dll"), b"MZ\0\0").unwrap();
+
+            let mut ctx = context();
+            let (path, hdl) = (0x1000, 0x1100);
+            let faked_count = || -> u64 {
+                crate::faked::snapshot()
+                    .iter()
+                    .filter(|(_, a, w, _)| {
+                        *a == "version" && w.contains("RT_VERSION not read from disk")
+                    })
+                    .map(|(_, _, _, n)| *n)
+                    .sum()
+            };
+            let before = faked_count();
+            put_w(&mut ctx, path, "C:\\unloaded_patch.dll");
+            assert_eq!(GetFileVersionInfoSizeW(&mut ctx, path, hdl), 0);
+            assert_eq!(crate::kernel32::last_error(), ERROR_RESOURCE_DATA_NOT_FOUND);
+            assert!(
+                faked_count() > before,
+                "L20 faked! line must be logged for an unloaded on-disk file"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
 }

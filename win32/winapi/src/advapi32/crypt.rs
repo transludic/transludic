@@ -322,6 +322,12 @@ fn acquire_context(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
+    // Validate phProv before creating or deleting any key container (W11).
+    if crate::guest::user_bytes(&ctx.memory, phProv, 4).is_none() {
+        crate::guest::bad_pointer("CryptAcquireContext", phProv);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     let prov_name: &'static str = match provider.as_deref() {
         None | Some("") => match dwProvType {
             PROV_RSA_FULL => MS_STRONG_PROV,
@@ -356,18 +362,28 @@ fn acquire_context(
     };
 
     let machine = dwFlags & CRYPT_MACHINE_KEYSET != 0;
-    let cname = container.unwrap_or_default();
-    let ckey = (machine, dwProvType, cname.to_ascii_lowercase());
+    let raw_cname = container.unwrap_or_default();
 
     // Wine: dlls/rsaenh/rsaenh.c CPAcquireContext flag dispatch.
     let mode = dwFlags & (CRYPT_NEWKEYSET | CRYPT_VERIFYCONTEXT | CRYPT_DELETEKEYSET);
-    if mode == CRYPT_DELETEKEYSET {
-        let existed = with_state(|s| s.containers.remove(&ckey));
-        if !crate::guest::write_user(&mut ctx.memory, phProv, &0u32.to_le_bytes()) {
-            crate::guest::bad_pointer("CryptAcquireContext", phProv);
-            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+    // Default container name is the current user name ("user") matching GetUserNameW,
+    // except under CRYPT_VERIFYCONTEXT which has no container ("") (W11).
+    let cname = if mode == CRYPT_VERIFYCONTEXT || mode == (CRYPT_VERIFYCONTEXT | CRYPT_NEWKEYSET) {
+        if !raw_cname.is_empty() {
+            crate::kernel32::set_last_error(NTE_BAD_FLAGS);
             return false;
         }
+        String::new()
+    } else if raw_cname.is_empty() {
+        "user".to_string()
+    } else {
+        raw_cname
+    };
+    let ckey = (machine, dwProvType, cname.to_ascii_lowercase());
+
+    if mode == CRYPT_DELETEKEYSET {
+        let existed = with_state(|s| s.containers.remove(&ckey));
+        let _ = crate::guest::write_user(&mut ctx.memory, phProv, &0u32.to_le_bytes());
         if existed {
             crate::kernel32::set_last_error(0);
             return true;
@@ -377,10 +393,7 @@ fn acquire_context(
     }
 
     if mode == CRYPT_VERIFYCONTEXT || mode == (CRYPT_VERIFYCONTEXT | CRYPT_NEWKEYSET) {
-        if !cname.is_empty() {
-            crate::kernel32::set_last_error(NTE_BAD_FLAGS);
-            return false;
-        }
+        // Already validated above.
     } else if mode == CRYPT_NEWKEYSET {
         let created = with_state(|s| {
             if s.containers.contains(&ckey) {
@@ -507,12 +520,12 @@ pub fn CryptReleaseContext(ctx: &mut Context, hProv: u32, dwFlags: u32) -> bool 
             let heap_backed = p.heap_backed;
             s.providers.remove(&hProv);
             s.hashes.retain(|_, h| h.provider != hProv);
-            Some(heap_backed)
+            Some((true, heap_backed))
         } else {
-            Some(false)
+            Some((false, false))
         }
     });
-    let Some(free_heap) = release else {
+    let Some((is_last, free_heap)) = release else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
@@ -521,7 +534,9 @@ pub fn CryptReleaseContext(ctx: &mut Context, hProv: u32, dwFlags: u32) -> bool 
             .process_heap
             .free(&mut ctx.memory, hProv);
     }
-    if dwFlags != 0 {
+    // Wine: dlls/advapi32/crypt.c CryptReleaseContext only calls CPReleaseContext (which checks
+    // dwFlags != 0 -> NTE_BAD_FLAGS) on the final release when refcount reaches 0 (W11).
+    if is_last && dwFlags != 0 {
         crate::kernel32::set_last_error(NTE_BAD_FLAGS);
         return false;
     }
@@ -728,6 +743,11 @@ pub fn CryptHashData(
     dwFlags: u32,
 ) -> bool {
     const CRYPT_USERDATA: u32 = 1;
+    // Check hash handle before flags (Wine: dlls/advapi32/crypt.c CryptHashData) (W11).
+    if !with_state(|s| s.hashes.contains_key(&hHash)) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     if dwFlags & !CRYPT_USERDATA != 0 {
         crate::kernel32::set_last_error(NTE_BAD_FLAGS);
         return false;
@@ -772,6 +792,11 @@ pub fn CryptGetHashParam(
     pdwDataLen: u32,
     dwFlags: u32,
 ) -> bool {
+    // Check hash handle before flags (Wine: dlls/advapi32/crypt.c CryptGetHashParam) (W11).
+    if !with_state(|s| s.hashes.contains_key(&hHash)) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     if dwFlags != 0 {
         crate::kernel32::set_last_error(NTE_BAD_FLAGS);
         return false;
