@@ -22,6 +22,8 @@
 #[cfg(test)]
 mod buffer_oom_tests;
 pub mod compile;
+#[cfg(test)]
+mod compiler_tests;
 pub mod ctab;
 mod disasm;
 #[cfg(test)]
@@ -236,6 +238,20 @@ pub(super) const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
 }
 
 const IID_IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+
+// Wine: include/d3dx9effect.h IID_ID3DXEffectCompiler, include/d3dx9core.h IID_ID3DXBuffer.
+pub(super) const IID_ID3DXEFFECTCOMPILER: [u8; 16] = guid(
+    0x51b8a949,
+    0x1a31,
+    0x47e6,
+    [0xbe, 0xa0, 0x4b, 0x30, 0xdb, 0x53, 0xf1, 0xe0],
+);
+pub(super) const IID_ID3DXBUFFER: [u8; 16] = guid(
+    0x8ba5fb08,
+    0x5195,
+    0x40e2,
+    [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02],
+);
 
 /// QueryInterface as Wine's d3dx9 objects answer it: IUnknown and `iids` give the object
 /// (AddRef'd); anything else is E_NOINTERFACE, with `*out` NULL when `null_on_miss` (Wine's
@@ -888,11 +904,19 @@ pub mod ID3DXEffectCompiler {
     /// HRESULT (REFIID riid; void **out)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
-        crate::faked::qi_any(&ctx.memory, "d3dx9", "ID3DXEffectCompiler", riid, &[]);
         note("ID3DXEffectCompiler::QueryInterface");
-        ID3DXEffectCompiler::AddRef(ctx, this);
-        ctx.memory.write::<u32>(out, this);
-        S_OK
+        // Wine: dlls/d3dx9_36/effect.c ID3DXEffectCompilerImpl_QueryInterface: IUnknown and
+        // ID3DXEffectCompiler; a miss is E_NOINTERFACE with *out NULL.
+        // provenance: wine-informed dlls/d3dx9_36/effect.c ID3DXEffectCompilerImpl_QueryInterface
+        query(
+            ctx,
+            this,
+            riid,
+            out,
+            &[IID_ID3DXEFFECTCOMPILER],
+            ID3DXEffectCompiler::AddRef,
+            true,
+        )
     }
 
     /// ULONG ()
@@ -1561,11 +1585,19 @@ pub mod ID3DXBuffer {
     /// HRESULT (REFIID riid; void **out)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
-        crate::faked::qi_any(&ctx.memory, "d3dx9", "ID3DXBuffer", riid, &[]);
         note("ID3DXBuffer::QueryInterface");
-        ID3DXBuffer::AddRef(ctx, this);
-        ctx.memory.write::<u32>(out, this);
-        S_OK
+        // Wine: dlls/d3dx9_36/core.c ID3DXBufferImpl_QueryInterface: IUnknown and ID3DXBuffer;
+        // a miss is E_NOINTERFACE with *out NULL.
+        // provenance: wine-informed dlls/d3dx9_36/core.c ID3DXBufferImpl_QueryInterface
+        query(
+            ctx,
+            this,
+            riid,
+            out,
+            &[IID_ID3DXBUFFER],
+            ID3DXBuffer::AddRef,
+            true,
+        )
     }
 
     /// ULONG ()
