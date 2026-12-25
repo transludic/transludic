@@ -194,7 +194,11 @@ fn stack_slot(b: &Block, mut v: V) -> bool {
 /// calls to direct, nonrecursive targets invoked via their normal shims.
 fn object_callback(r: &Region) -> Option<usize> {
     let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
-    if r.split || r.blocks.len() > 32 || cost > 1024 || !r.entries.iter().any(|&(pc, _)| pc == r.pc)
+    if r.split
+        || r.hooked
+        || r.blocks.len() > 32
+        || cost > 1024
+        || !r.entries.iter().any(|&(pc, _)| pc == r.pc)
     {
         return None;
     }
@@ -476,6 +480,9 @@ impl<'a> Indirect<'a> {
             }
         }
         for r in regions {
+            if r.hooked {
+                plan.dead_returns.remove(&r.pc);
+            }
             if direct.contains(&r.pc)
                 && available(r.pc)
                 && let Some(summary) = abi::summary(r)

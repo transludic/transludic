@@ -3767,8 +3767,12 @@ impl Lx<'_> {
         if self.is_pointer_flag_call(c.exit.at) {
             return None;
         }
-        let dead = c.flags_dead && self.dead_returns.is_some_and(|s| s.contains(&pc));
-        let carry = self.private_regs && c.flags_carry_only && self.carry_returns.contains(&pc);
+        let hooked = self
+            .by_pc
+            .is_some_and(|m| m.get(&pc).is_some_and(|r| r.hooked));
+        let dead = !hooked && c.flags_dead && self.dead_returns.is_some_and(|s| s.contains(&pc));
+        let carry =
+            !hooked && self.private_regs && c.flags_carry_only && self.carry_returns.contains(&pc);
         (c.cont.is_some() && (dead || carry)).then_some(c.exit.next)
     }
 
@@ -5758,6 +5762,9 @@ fn module_tc_inner(
             );
         }
     }
+    if s.contains("@tcir_entry_hook(") {
+        s += "declare i64 @tcir_entry_hook(ptr, i32)\n";
+    }
     if s.contains("@tcir_ret_flags_trap(") {
         s += "declare void @tcir_ret_flags_trap(ptr, i32, i32) cold noreturn\n";
     }
@@ -6179,7 +6186,7 @@ fn byte_index_loop(r: &Region) -> Option<usize> {
 /// single-entry version for selected loops and direct recursion. Bound
 /// cloning to short functions, leaving large dispatchers alone.
 fn primary_entry(r: &Region, leaves: &[&Region], addresses: Addresses) -> Option<usize> {
-    if r.entries.len() < 2 || r.blocks.len() > 32 {
+    if r.hooked || r.entries.len() < 2 || r.blocks.len() > 32 {
         return None;
     }
     let mask = vec_mask(r);
@@ -6472,6 +6479,7 @@ fn emit_with<'a>(
         .dead_returns
         .is_some_and(|targets| targets.contains(&r.pc))
         || links.carry_returns.contains(&r.pc))
+        && !r.hooked
         && !matches!(mode, EntryMode::OtherEntry);
     let callback_body = sites.is_some_and(|m| m.values().flatten().any(|b| b.pc == r.pc));
     // Keep large callback copies out of the cold resume dispatcher.
@@ -6573,63 +6581,11 @@ fn emit_with<'a>(
     } else {
         ("ptr %st", "%st")
     };
-    let mut eargs = Vec::new();
-    if bodies_form {
-        if links.facts.is_some_and(|f| f.owner(r.pc)) {
-            if matches!(mode, EntryMode::OtherEntry)
-                || (!links.row.unwrap().mid_apart && !links.wasm_mid_dispatch)
-            {
-                let _ = writeln!(
-                    entry,
-                    "  %activation = call i64 @frame_{:x}(i32 %pc_in, i32 %esp, i32 %ebp)",
-                    r.pc
-                );
-            } else {
-                entry += "  %activation = zext i32 %esp to i64\n";
-            }
-        }
-        eargs.extend(crate::calls::REGS.map(|r| format!("%{r}")));
-        let start = !matches!(mode, EntryMode::OtherEntry) && !r.split;
-        let read = !start || links.reads_flags.is_none_or(|m| m.contains(&r.pc));
-        if read && !links.wasm_mid_dispatch {
-            let _ = writeln!(
-                entry,
-                "  %eflags_p = getelementptr inbounds i8, ptr %st, i64 {S_FLAGS}\n  %eflags = load i32, ptr %eflags_p, align 4, !tbaa !2"
-            );
-        }
-        eargs.push(if read { "%eflags" } else { "0" }.into());
-    }
-    for k in (0..NP as u32).filter(|_| !bodies_form) {
-        if let Some(sig) = values {
-            eargs.push(if sig.inputs & (1 << k) != 0 {
-                format!("%e{k}")
-            } else {
-                "0".into()
-            });
-            continue;
-        }
-        let off = param_off(k);
-        let _ = writeln!(
-            entry,
-            "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
-        );
-        eargs.push(format!("%e{k}"));
-    }
-    let entry_regs: [String; 8] = std::array::from_fn(|k| eargs[k].clone());
-    let entry_zext_pos = entry.len();
-    for s in 0..r.slots {
-        let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
-    }
-    // The spin checks' count (ir::Op::Spin), from 0 at every entry.
-    if r.blocks
-        .iter()
-        .any(|b| b.ops.iter().any(|o| matches!(o, Op::Spin(false))))
-    {
-        let _ = writeln!(
-            entry,
-            "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
-        );
-    }
+    let hook_entry = r.hooked
+        && tc.is_some()
+        && values.is_none()
+        && (!matches!(mode, EntryMode::OtherEntry)
+            || (bodies_form && !links.row.unwrap().mid_apart && !links.internal_mid));
     let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
     let vectors = vmask & (TC_MM | 0xff) != 0;
     let integer_leaf = tc.is_some() && vmask == 0 && !(r.dos || r.real) && leaf::eligible(r);
@@ -6653,48 +6609,266 @@ fn emit_with<'a>(
             .iter()
             .flat_map(|b| &b.ops)
             .any(|op| matches!(op, Op::LoadState(S_FCC) | Op::StoreState(S_FCC, _)));
-    if vmask != 0 {
-        if vmask & TC_MM != 0 {
-            let _ = writeln!(entry, "  %vs = alloca [64 x i8], align 16");
+    let need_topb = vmask & TC_X87 != 0
+        && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+            predicate::conversion(op)
+                || matches!(
+                    op,
+                    Op::LoadState(S_FCC | S_FCW)
+                        | Op::StoreState(S_FCC | S_FCW, _)
+                        | Op::FpuImage(..)
+                )
+        });
+    let mut eargs = Vec::new();
+    let entry_label: &str;
+    let entry_regs: [String; 8];
+    let entry_zext_pos: usize;
+    if hook_entry {
+        entry_label = "hook_cont";
+        // Keep all static allocas in the LLVM `entry:` block before branching on the hook.
+        for s in 0..r.slots {
+            let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
         }
-        if vmask & TC_X87 != 0 {
-            let _ = writeln!(
-                entry,
-                "  %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}"
-            );
-        }
-        if vmask & 0xff != 0 {
-            let _ = writeln!(entry, "  %vx = alloca [128 x i8], align 16");
-            let _ = writeln!(
-                entry,
-                "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
-            );
-        }
-        if vmask & TC_X87 != 0
-            && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
-                predicate::conversion(op)
-                    || matches!(
-                        op,
-                        Op::LoadState(S_FCC | S_FCW)
-                            | Op::StoreState(S_FCC | S_FCW, _)
-                            | Op::FpuImage(..)
-                    )
-            })
+        if r.blocks
+            .iter()
+            .any(|b| b.ops.iter().any(|o| matches!(o, Op::Spin(false))))
         {
             let _ = writeln!(
                 entry,
-                "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
+                "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
             );
-            if local_fcc {
-                let _ = writeln!(
-                    entry,
-                    "  %fcc = alloca i16, align 2\n  %fcc_in = load i16, ptr %fccb, align 2, !tbaa !2\n  store i16 %fcc_in, ptr %fcc, align 2"
-                );
+        }
+        if vmask != 0 {
+            if vmask & TC_MM != 0 {
+                let _ = writeln!(entry, "  %vs = alloca [64 x i8], align 16");
+            }
+            if vmask & 0xff != 0 {
+                let _ = writeln!(entry, "  %vx = alloca [128 x i8], align 16");
+            }
+            if need_topb && local_fcc {
+                let _ = writeln!(entry, "  %fcc = alloca i16, align 2");
+            }
+            if depths.is_some() {
+                for k in 0..8 {
+                    let _ = writeln!(entry, "  %f{k} = alloca double, align 8");
+                }
             }
         }
-        if depths.is_some() {
-            for k in 0..8 {
-                let _ = writeln!(entry, "  %f{k} = alloca double, align 8");
+        if bodies_form {
+            let row = links.row.unwrap();
+            let shared_mid = !row.mid_apart;
+            if shared_mid {
+                let _ = writeln!(
+                    entry,
+                    "  %at_start = icmp eq i32 %pc_in, {}\n  br i1 %at_start, label %hook_chk, label %hook_cont, !prof !5\nhook_chk:",
+                    r.pc as i32
+                );
+            }
+            for (k, reg) in crate::calls::REGS.iter().enumerate() {
+                let off = param_off(k as u32);
+                let _ = writeln!(
+                    entry,
+                    "  %hp{k} = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %{reg}, ptr %hp{k}, align 4, !tbaa !2"
+                );
+            }
+            let _ = writeln!(
+                entry,
+                "  %hook_w = call i64 @tcir_entry_hook(ptr %st, i32 {})",
+                r.pc as i32
+            );
+            let mut hook_regs: [String; 8] = std::array::from_fn(|k| format!("%hr{k}"));
+            for (k, hr) in hook_regs.iter().enumerate() {
+                let off = param_off(k as u32);
+                let _ = writeln!(
+                    entry,
+                    "  %hrp{k} = getelementptr inbounds i8, ptr %st, i64 {off}\n  {hr} = load i32, ptr %hrp{k}, align 4, !tbaa !2"
+                );
+            }
+            let _ = writeln!(
+                entry,
+                "  %hook_hit = icmp slt i64 %hook_w, 0\n  br i1 %hook_hit, label %hook_ret, label %hook_cont\nhook_ret:\n  %hook_u = and i64 %hook_w, 9223372036854775807"
+            );
+            let out_word = if r.split {
+                "%hook_u"
+            } else {
+                let _ = writeln!(
+                    entry,
+                    "  %hook_ez = zext i32 %entry_ret to i64\n  %hook_ok = icmp eq i64 %hook_u, %hook_ez\n  %hook_z0 = icmp eq i64 %hook_u, 0\n  %hook_nz = select i1 %hook_z0, i64 {}, i64 %hook_u\n  %hook_out = select i1 %hook_ok, i64 0, i64 %hook_nz",
+                    u64::from(EXIT_JUMP) << 32
+                );
+                "%hook_out"
+            };
+            let ret_args = crate::calls::Args {
+                regs: hook_regs.each_ref().map(String::as_str),
+                st: "%st",
+                mem: "%mem",
+                pc: "0",
+            };
+            entry += &row.ret_word("hookout", &ret_args, out_word, "poison");
+            entry += "hook_cont:\n";
+            if shared_mid {
+                for (k, reg) in crate::calls::REGS.iter().enumerate() {
+                    let _ = writeln!(
+                        entry,
+                        "  %he{k} = phi i32 [ %{reg}, %entry ], [ %hr{k}, %hook_chk ]"
+                    );
+                    hook_regs[k] = format!("%he{k}");
+                }
+            }
+            if links.facts.is_some_and(|f| f.owner(r.pc)) {
+                if shared_mid {
+                    let _ = writeln!(
+                        entry,
+                        "  %activation = call i64 @frame_{:x}(i32 %pc_in, i32 {}, i32 {})",
+                        r.pc, hook_regs[6], hook_regs[7]
+                    );
+                } else {
+                    let _ = writeln!(entry, "  %activation = zext i32 {} to i64", hook_regs[6]);
+                }
+            }
+            eargs.extend(hook_regs.iter().cloned());
+            let _ = writeln!(
+                entry,
+                "  %eflags_p = getelementptr inbounds i8, ptr %st, i64 {S_FLAGS}\n  %eflags = load i32, ptr %eflags_p, align 4, !tbaa !2"
+            );
+            eargs.push("%eflags".into());
+            entry_regs = hook_regs;
+        } else {
+            let _ = writeln!(
+                entry,
+                "  %hook_at = icmp eq i32 %pc_in, {}\n  br i1 %hook_at, label %hook_chk, label %hook_cont, !prof !5\nhook_chk:\n  %hook_w = call i64 @tcir_entry_hook(ptr %st, i32 {})\n  %hook_hit = icmp slt i64 %hook_w, 0\n  br i1 %hook_hit, label %hook_ret, label %hook_cont\nhook_ret:\n  %hook_u = and i64 %hook_w, 9223372036854775807\n  %hook_k = lshr i64 %hook_u, 32\n  %hook_j = icmp eq i64 %hook_k, {EXIT_JUMP}\n  %hook_b = and i64 %hook_u, 4294967295\n  %hook_up = or i64 %hook_b, {}\n  %hook_r = select i1 %hook_j, i64 %hook_up, i64 %hook_u\n  ret i64 %hook_r\nhook_cont:",
+                r.pc as i32,
+                r.pc as i32,
+                u64::from(EXIT_UNWIND) << 32
+            );
+            for k in 0..NP as u32 {
+                let off = param_off(k);
+                let _ = writeln!(
+                    entry,
+                    "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
+                );
+                eargs.push(format!("%e{k}"));
+            }
+            entry_regs = std::array::from_fn(|k| eargs[k].clone());
+        }
+        entry_zext_pos = entry.len();
+        if vmask != 0 {
+            if vmask & TC_X87 != 0 {
+                let _ = writeln!(
+                    entry,
+                    "  %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}"
+                );
+            }
+            if vmask & 0xff != 0 {
+                let _ = writeln!(
+                    entry,
+                    "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
+                );
+            }
+            if need_topb {
+                let _ = writeln!(
+                    entry,
+                    "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
+                );
+                if local_fcc {
+                    let _ = writeln!(
+                        entry,
+                        "  %fcc_in = load i16, ptr %fccb, align 2, !tbaa !2\n  store i16 %fcc_in, ptr %fcc, align 2"
+                    );
+                }
+            }
+        }
+    } else {
+        entry_label = "entry";
+        if bodies_form {
+            if links.facts.is_some_and(|f| f.owner(r.pc)) {
+                if matches!(mode, EntryMode::OtherEntry)
+                    || (!links.row.unwrap().mid_apart && !links.wasm_mid_dispatch)
+                {
+                    let _ = writeln!(
+                        entry,
+                        "  %activation = call i64 @frame_{:x}(i32 %pc_in, i32 %esp, i32 %ebp)",
+                        r.pc
+                    );
+                } else {
+                    entry += "  %activation = zext i32 %esp to i64\n";
+                }
+            }
+            eargs.extend(crate::calls::REGS.map(|r| format!("%{r}")));
+            let start = !matches!(mode, EntryMode::OtherEntry) && !r.split;
+            let read = !start || links.reads_flags.is_none_or(|m| m.contains(&r.pc));
+            if read && !links.wasm_mid_dispatch {
+                let _ = writeln!(
+                    entry,
+                    "  %eflags_p = getelementptr inbounds i8, ptr %st, i64 {S_FLAGS}\n  %eflags = load i32, ptr %eflags_p, align 4, !tbaa !2"
+                );
+            }
+            eargs.push(if read { "%eflags" } else { "0" }.into());
+        }
+        for k in (0..NP as u32).filter(|_| !bodies_form) {
+            if let Some(sig) = values {
+                eargs.push(if sig.inputs & (1 << k) != 0 {
+                    format!("%e{k}")
+                } else {
+                    "0".into()
+                });
+                continue;
+            }
+            let off = param_off(k);
+            let _ = writeln!(
+                entry,
+                "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
+            );
+            eargs.push(format!("%e{k}"));
+        }
+        entry_regs = std::array::from_fn(|k| eargs[k].clone());
+        entry_zext_pos = entry.len();
+        for s in 0..r.slots {
+            let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
+        }
+        // The spin checks' count (ir::Op::Spin), from 0 at every entry.
+        if r.blocks
+            .iter()
+            .any(|b| b.ops.iter().any(|o| matches!(o, Op::Spin(false))))
+        {
+            let _ = writeln!(
+                entry,
+                "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
+            );
+        }
+        if vmask != 0 {
+            if vmask & TC_MM != 0 {
+                let _ = writeln!(entry, "  %vs = alloca [64 x i8], align 16");
+            }
+            if vmask & TC_X87 != 0 {
+                let _ = writeln!(
+                    entry,
+                    "  %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}"
+                );
+            }
+            if vmask & 0xff != 0 {
+                let _ = writeln!(entry, "  %vx = alloca [128 x i8], align 16");
+                let _ = writeln!(
+                    entry,
+                    "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
+                );
+            }
+            if need_topb {
+                let _ = writeln!(
+                    entry,
+                    "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
+                );
+                if local_fcc {
+                    let _ = writeln!(
+                        entry,
+                        "  %fcc = alloca i16, align 2\n  %fcc_in = load i16, ptr %fccb, align 2, !tbaa !2\n  store i16 %fcc_in, ptr %fcc, align 2"
+                    );
+                }
+            }
+            if depths.is_some() {
+                for k in 0..8 {
+                    let _ = writeln!(entry, "  %f{k} = alloca double, align 8");
+                }
             }
         }
     }
@@ -6753,7 +6927,7 @@ fn emit_with<'a>(
             }
             "start"
         } else {
-            "entry"
+            entry_label
         };
         exchange(&mut entry, depth_at(r.pc).unwrap_or(0), true, "take");
         entered.push((entry.len(), b as usize));
@@ -6769,11 +6943,17 @@ fn emit_with<'a>(
             "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_resume({params}, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
             r.pc as i32, r.pc
         );
-        incoming.entry(b).or_default().push(("entry".into(), eargs));
+        incoming
+            .entry(b)
+            .or_default()
+            .push((entry_label.into(), eargs));
     } else if r.entries.is_empty() {
         entered.push((entry.len(), 0));
         let _ = writeln!(entry, "  br label %b0");
-        incoming.entry(0).or_default().push(("entry".into(), eargs));
+        incoming
+            .entry(0)
+            .or_default()
+            .push((entry_label.into(), eargs));
     } else {
         // A large jump table otherwise needs two dispatches on every
         // ordinary call: a sparse search for the initial guest PC, then
@@ -6793,11 +6973,11 @@ fn emit_with<'a>(
             incoming
                 .entry(0)
                 .or_default()
-                .push(("entry".into(), eargs.clone()));
+                .push((entry_label.into(), eargs.clone()));
             entries = &entries[1..];
             "resume"
         } else {
-            "entry"
+            entry_label
         };
         // With their places in the whole list.
         let entries: Vec<(usize, u32, B)> = match narrow {
@@ -6908,6 +7088,7 @@ fn emit_with<'a>(
     let folds = !vga_planar
         && !has_cov
         && !r.split
+        && !r.hooked
         && !bodies_form
         && !links.addresses.is_folded()
         && links.reads_flags.is_none_or(|m| !m.contains(&r.pc));
@@ -7109,7 +7290,7 @@ fn emit_with<'a>(
         }
     }
     let caller_saved_abi = links.row.is_some_and(|row| row.arch != "wasm32");
-    let frame = (!vga_planar)
+    let frame = (!vga_planar && !r.hooked)
         .then(|| links.frames.and_then(|f| f.get(&r.pc)))
         .flatten()
         .map(|f| {
@@ -7300,7 +7481,8 @@ fn emit_with<'a>(
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             // A private register frame and a returned value are the caller's to interpret.
-            returns_flags: guarded_regs
+            returns_flags: r.hooked
+                || guarded_regs
                 || values.is_some()
                 || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
             pointer_returns_flags: links

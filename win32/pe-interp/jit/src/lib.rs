@@ -169,6 +169,8 @@ mod tests_tcexec_guardedregs;
 #[cfg(test)]
 mod tests_tcexec_handflags;
 #[cfg(test)]
+mod tests_tcexec_hook;
+#[cfg(test)]
 mod tests_tcexec_kept;
 #[cfg(test)]
 mod tests_tcexec_kinds;

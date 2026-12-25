@@ -1066,9 +1066,6 @@ impl CodeGen<'_> {
     ) -> std::result::Result<ir::Region, (&'static str, Option<(u32, Mnemonic)>)> {
         let _at = At("lowering", f.entry);
         let siblings = chunk_siblings(f.entry, part);
-        if func::is_hooked(f.entry) {
-            return Err(("hooked", None));
-        }
         let mut code: Vec<(u32, &[crate::Instr])> = Vec::new();
         for &b in &f.blocks {
             let Some(is) = blocks.get(&b).and_then(func::instrs) else {
@@ -1308,6 +1305,7 @@ impl CodeGen<'_> {
             formed.with_cpuid(super::sse())
         };
         let (mut r, st) = front::tcfn::lower(&formed);
+        r.hooked = func::is_hooked(f.entry);
         if !dos && std::env::var("TC_IR_PE_FLAGS").as_deref() == Ok("abi") {
             pe_call_flags(&mut r);
         }

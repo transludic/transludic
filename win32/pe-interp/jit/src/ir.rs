@@ -914,6 +914,9 @@ pub struct Region {
     /// tc: indices of `End::RepLoop` blocks in `blocks` (bounded short-count element loops for
     /// `rep movs` / `rep stos`, entered only with `1 <= ecx <= front::REP_INLINE`).
     pub rep_loops: Vec<B>,
+    /// A `TC_HOOK` function: calls `tcir_entry_hook` at its primary entry before running its
+    /// body, and is never inlined or bypassed by callers.
+    pub hooked: bool,
 }
 
 /// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,

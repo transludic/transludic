@@ -599,7 +599,12 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
         }
         nodes += r.blocks.len();
     }
-    let entry_of = |t: u32| number.get(&t).copied();
+    let entry_of = |t: u32| {
+        order
+            .get(&t)
+            .filter(|r| !r.hooked)
+            .and_then(|_| number.get(&t).copied())
+    };
     let mut m = Module {
         nodes: Vec::with_capacity(nodes),
         funcs,
@@ -704,7 +709,10 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
         let new = w.need | bits & w.may;
         std::mem::replace(&mut w.need, new) != new
     };
-    let open = order.keys().filter(|&&pc| (callers.open)(pc));
+    let open = order
+        .iter()
+        .filter(|&(&pc, r)| r.hooked || (callers.open)(pc))
+        .map(|(pc, _)| pc);
     for f in callers.direct.iter().chain(open).filter_map(|&t| of(t)) {
         ask(&mut m, f, EVERY);
     }

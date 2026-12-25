@@ -59,6 +59,9 @@ pub(super) fn summary_why(r: &Region) -> Result<Summary, &'static str> {
     if r.split {
         return Err("split function");
     }
+    if r.hooked {
+        return Err("hooked");
+    }
     if r.blocks.len() > 64 {
         return Err("more than 64 blocks");
     }

@@ -7158,6 +7158,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         writes_df,
         real: f.real.is_some(),
         rep_loops: Vec::new(),
+        hooked: false,
     };
     let mut st = Stats::default();
     // The IR blocks within guest blocks (site versions, and the code after such a site), which

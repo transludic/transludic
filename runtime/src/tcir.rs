@@ -939,6 +939,23 @@ fn left(ctx: &mut Context, pc: u32) -> u64 {
     crate::exit_kind::pack(if jump { EXIT_JUMP } else { EXIT_RET }, pc)
 }
 
+/// Entry hook check for a `TC_HOOK` function (`entry_hook`). Returns `0` when the hook
+/// returned `None` (run the translated body); otherwise returns `word | (1u64 << 63)` where
+/// `word` is the packed `(kind << 32) | pc` exit from `left(ctx, pc)` (or `EXIT_JUMP | target`
+/// when a `CallbackJump` panicked out of the hook). Bit 63 distinguishes `Some(0)` from `None`.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_entry_hook(st: *mut u8, addr: u32) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    let word = catch_callback_jump(ctx, |ctx| match crate::entry_hook(ctx, addr) {
+        None => 0,
+        Some(pc) => left(ctx, pc) | (1u64 << 63),
+    });
+    if word == 0 { 0 } else { word | (1u64 << 63) }
+}
+
 /// After a C entry gave `pc` and that isn't the return address, or a divide error's handler went
 /// on there.
 ///
@@ -1338,4 +1355,101 @@ fn compiled_longjmp_out_of_attention_callback_unwinds_trampoline() {
     assert_eq!(ctx.attention_esp, None);
     assert_eq!(ctx.cpu.regs.esp, 0x2000);
     assert_eq!(ctx.cpu.regs.eax, 0xcccc);
+}
+
+#[test]
+fn tcir_entry_hook_behavior() {
+    use crate::{Context, Memory};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const HOOK_NONE: u32 = 0x7100_1000;
+    const HOOK_RET: u32 = 0x7100_2000;
+    const HOOK_ZERO: u32 = 0x7100_3000;
+    const HOOK_UNWIND: u32 = 0x7100_4000;
+    const HOOK_BYPASS: u32 = 0x7100_5000;
+    const RET_PC: u32 = 0x0040_9999;
+
+    static BYPASS_RUNS: AtomicU32 = AtomicU32::new(0);
+
+    fn ret_lifted(ctx: &mut Context) -> u32 {
+        let ret = ctx.pop32();
+        ctx.cpu.regs.eax = 0x1234_5678;
+        ret
+    }
+    fn zero_lifted(ctx: &mut Context) -> u32 {
+        let _ = ctx.pop32();
+        ctx.cpu.regs.eax = 0xdead_beef;
+        0
+    }
+    fn unwind_lifted(ctx: &mut Context) -> u32 {
+        ctx.unwinding = true;
+        0x0040_7777
+    }
+    fn bypass_lifted(ctx: &mut Context) -> u32 {
+        let r = crate::run_translated(ctx, HOOK_BYPASS);
+        ctx.cpu.regs.eax = ctx.cpu.regs.eax.wrapping_add(1);
+        r
+    }
+    fn bypass_translated(ctx: &mut Context, entry: u32) -> u32 {
+        assert_eq!(entry, HOOK_BYPASS);
+        let st = &raw mut ctx.cpu as *mut u8;
+        // Nested call inside run_translated must see None (0) from tcir_entry_hook.
+        let h = unsafe { tcir_entry_hook(st, HOOK_BYPASS) };
+        assert_eq!(h, 0);
+        BYPASS_RUNS.fetch_add(1, Ordering::Relaxed);
+        ctx.cpu.regs.eax = 99;
+        ctx.pop32()
+    }
+
+    crate::register_lifted(&[
+        (HOOK_RET, ret_lifted),
+        (HOOK_ZERO, zero_lifted),
+        (HOOK_UNWIND, unwind_lifted),
+        (HOOK_BYPASS, bypass_lifted),
+    ]);
+
+    let mut ctx = Context::new(
+        crate::CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x10_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::made(&[(HOOK_BYPASS, bypass_translated as crate::FuncFn)]),
+    );
+    ctx.cpu.regs.esp = 0x2000;
+    let st = &raw mut ctx.cpu as *mut u8;
+
+    // 1. Unregistered address -> None (0).
+    assert_eq!(unsafe { tcir_entry_hook(st, HOOK_NONE) }, 0);
+
+    // 2. Normal lifted return -> EXIT_RET | ret_pc | (1 << 63), with eax/esp updated.
+    ctx.push32(RET_PC);
+    let w = unsafe { tcir_entry_hook(st, HOOK_RET) };
+    assert_ne!(w & (1u64 << 63), 0);
+    assert_eq!(w & !(1u64 << 63), crate::exit_kind::pack(EXIT_RET, RET_PC));
+    assert_eq!(ctx.cpu.regs.eax, 0x1234_5678);
+    assert_eq!(ctx.cpu.regs.esp, 0x2000);
+
+    // 3. Lifted return of Some(0) is still distinguished from None by bit 63.
+    ctx.push32(RET_PC);
+    let w = unsafe { tcir_entry_hook(st, HOOK_ZERO) };
+    assert_eq!(w, 1u64 << 63);
+    assert_eq!(ctx.cpu.regs.eax, 0xdead_beef);
+
+    // 4. Unwinding lifted return -> EXIT_JUMP | target | (1 << 63).
+    let w = unsafe { tcir_entry_hook(st, HOOK_UNWIND) };
+    assert_eq!(
+        w,
+        crate::exit_kind::pack(EXIT_JUMP, 0x0040_7777) | (1u64 << 63)
+    );
+    ctx.unwinding = false;
+
+    // 5. Lifted wrapper calling run_translated bypasses hook on re-entry and runs body.
+    BYPASS_RUNS.store(0, Ordering::Relaxed);
+    ctx.push32(RET_PC);
+    let w = unsafe { tcir_entry_hook(st, HOOK_BYPASS) };
+    assert_eq!(w, crate::exit_kind::pack(EXIT_RET, RET_PC) | (1u64 << 63));
+    assert_eq!(BYPASS_RUNS.load(Ordering::Relaxed), 1);
+    assert_eq!(ctx.cpu.regs.eax, 100);
+    assert_eq!(ctx.cpu.regs.esp, 0x2000);
 }

@@ -126,7 +126,7 @@ pub(super) fn marks(
     // target as a return (front.rs), and the sibling may read them. A chunk counts as reading
     // the flags it is entered with, as llvm.rs has it. None: every function reads and returns
     // them.
-    let (read, mut returned): (BTreeSet<u32>, BTreeSet<u32>) = match flags {
+    let (mut read, mut returned): (BTreeSet<u32>, BTreeSet<u32>) = match flags {
         Some((entry, ret)) => {
             let chunk = |pc: &u32| part.split.contains_key(pc);
             let read = facts
@@ -146,6 +146,12 @@ pub(super) fn marks(
             facts.funcs.keys().copied().collect(),
         ),
     };
+    for r in &ir.regions {
+        if r.hooked {
+            read.insert(r.pc);
+            returned.insert(r.pc);
+        }
+    }
     let mut direction = direction_writers(part, blocks);
     direction.retain(lowered);
     returned.extend(&direction);
@@ -211,7 +217,7 @@ pub(super) fn marks(
         let Some(f) = facts.funcs.get(&r.pc).filter(|f| !f.split) else {
             continue;
         };
-        if f.sum.x87_ret_depth() == Some(1) && ir.depths.contains_key(&r.pc) {
+        if !r.hooked && f.sum.x87_ret_depth() == Some(1) && ir.depths.contains_key(&r.pc) {
             bodies.fp.insert(r.pc);
         }
         let mut entries = BTreeMap::new();

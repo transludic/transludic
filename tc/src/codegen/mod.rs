@@ -111,6 +111,8 @@ mod tests_tcir_forms2;
 #[cfg(test)]
 mod tests_tcir_frame;
 #[cfg(test)]
+mod tests_tcir_hook;
+#[cfg(test)]
 mod tests_tcir_overlap;
 #[cfg(test)]
 mod tests_tcir_push16;
@@ -1997,24 +1999,22 @@ regs.esp = {stack_pointer:#x};
                                         Self::ir_blockers(f, blocks, self.module.is_flat_dos()),
                                     );
                                 }
-                                if why != "hooked" {
-                                    refused.add(f, blocks, (why, at), self.module.is_flat_dos());
-                                    match at {
-                                        Some((a, m)) => log::warn!(
-                                            "tc IR: function {:x} refused ({why} at {a:x} {m:?}): running in interpreter",
-                                            f.entry
-                                        ),
-                                        None => log::warn!(
-                                            "tc IR: function {:x} refused ({why}): running in interpreter",
-                                            f.entry
-                                        ),
-                                    }
-                                    self.ir_refused.insert(f.entry);
-                                    if let Some(cov) = &mut self.coverage
-                                        && let Some((addr, _)) = at
-                                    {
-                                        cov.mark_gaps(&f.blocks, blocks, [addr]);
-                                    }
+                                refused.add(f, blocks, (why, at), self.module.is_flat_dos());
+                                match at {
+                                    Some((a, m)) => log::warn!(
+                                        "tc IR: function {:x} refused ({why} at {a:x} {m:?}): running in interpreter",
+                                        f.entry
+                                    ),
+                                    None => log::warn!(
+                                        "tc IR: function {:x} refused ({why}): running in interpreter",
+                                        f.entry
+                                    ),
+                                }
+                                self.ir_refused.insert(f.entry);
+                                if let Some(cov) = &mut self.coverage
+                                    && let Some((addr, _)) = at
+                                {
+                                    cov.mark_gaps(&f.blocks, blocks, [addr]);
                                 }
                                 ir.unlowered.push((f.entry, why, at));
                                 None

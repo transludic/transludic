@@ -4290,14 +4290,18 @@ fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
 /// A callee's summary: a cycle member's as it stands, else the finished function's.
 fn callee_of(
     t: u32,
+    order: &[&Region],
     at: &HashMap<u32, usize>,
     sums: &HashMap<usize, Summary>,
     done: &[Option<FuncFacts>],
 ) -> Callee {
-    let Some(i) = at.get(&t) else {
+    let Some(&i) = at.get(&t) else {
         return Callee::None;
     };
-    match (sums.get(i), done.get(*i)) {
+    if order[i].hooked {
+        return Callee::None;
+    }
+    match (sums.get(&i), done.get(i)) {
         (Some(s), _) => Callee::Sum(*s),
         (None, Some(Some(f))) => Callee::Sum(f.sum),
         // Not a member and not done: no edge leads there.
@@ -4401,10 +4405,14 @@ fn analyze_in(m: &Module, opt: Options, outside: Outside) -> Facts {
                 let mut f = function(
                     order[v],
                     opt,
-                    &|t| callee_of(t, &at, &sums, &done),
+                    &|t| callee_of(t, order, &at, &sums, &done),
                     outside,
                     solved.get(v),
                 );
+                if order[v].hooked {
+                    f.sum = Summary::unknown(Why::CallNotLowered(order[v].pc));
+                    f.own = frame::Own::default();
+                }
                 if let Cleanup::Unknown(w) = f.sum.cleanup {
                     f.sum.cleanup = Cleanup::Unknown(*first.entry(v).or_insert(w));
                 }
@@ -4428,10 +4436,13 @@ fn analyze_in(m: &Module, opt: Options, outside: Outside) -> Facts {
                 let mut f = function(
                     order[v],
                     opt,
-                    &|t| callee_of(t, &at, &sums, &done),
+                    &|t| callee_of(t, order, &at, &sums, &done),
                     outside,
                     solved.get(v),
                 );
+                if order[v].hooked {
+                    f.own = frame::Own::default();
+                }
                 f.sum = Summary::unknown(Why::Recursion);
                 f.reg_why = std::array::from_fn(|k| (k != ESP).then_some(Why::Recursion));
                 f.flags_why = Some(Why::Recursion);

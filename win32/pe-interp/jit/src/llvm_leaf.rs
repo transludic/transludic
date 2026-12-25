@@ -36,6 +36,7 @@ pub(super) fn eligible(r: &Region) -> bool {
     // Allow a few more scalar branches within the same budget as a
     // small loop helper. Keep x87 and vector expansion bounded as before.
     if r.split
+        || r.hooked
         || r.blocks.len() > GUARDED_BLOCKS
         || (r.blocks.len() > 8
             && (vec_mask(r) != 0 || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 384))
@@ -51,6 +52,7 @@ pub(super) fn eligible(r: &Region) -> bool {
 /// Allow a larger private copy without widening the public entry policy.
 fn integer_leaf(r: &Region) -> bool {
     !r.split
+        && !r.hooked
         && r.blocks.len() <= 32
         && r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() <= 1024
         && r.entries.iter().any(|&(pc, _)| pc == r.pc)
@@ -69,6 +71,9 @@ pub(super) fn refusal(r: &Region) -> Option<&'static str> {
     }
     if r.split {
         return Some("split function");
+    }
+    if r.hooked {
+        return Some("hooked");
     }
     for op in r.blocks.iter().flat_map(|b| &b.ops) {
         return Some(match op {
@@ -133,7 +138,7 @@ pub(super) fn guarded(r: &Region) -> bool {
 /// A direct tail jump can dispatch through the runtime. Such helpers
 /// need a real depth frame and full exit handling even when inlined.
 pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
-    if r.split || r.blocks.len() > GUARDED_BLOCKS {
+    if r.split || r.hooked || r.blocks.len() > GUARDED_BLOCKS {
         return false;
     }
     let Some(&(_, entry)) = r.entries.iter().find(|&&(pc, _)| pc == r.pc) else {
@@ -186,6 +191,7 @@ fn jump_stub(r: &Region) -> Option<u32> {
         return None;
     };
     (!r.split
+        && !r.hooked
         && r.entries.contains(&(r.pc, 0))
         && x.kind == EXIT_JUMP
         && changed_args(b, &x.state) == 0
@@ -209,6 +215,7 @@ fn wrapper_operand(r: &Region) -> Option<&Op> {
         return None;
     };
     (!r.split
+        && !r.hooked
         && r.entries.contains(&(r.pc, 0))
         && c.cont == Some(1)
         && x.kind == EXIT_RET
@@ -268,7 +275,7 @@ fn stack_arguments(r: &Region, caller: &Block, minimum: usize) -> bool {
 /// independent: a nested direct call cannot reach the caller or any
 /// direct target in this module, including the wrapper itself.
 fn loop_wrapper(r: &Region, already_local: impl Fn(u32) -> bool) -> bool {
-    if r.split || r.blocks.len() > 12 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
+    if r.split || r.hooked || r.blocks.len() > 12 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
         return false;
     }
     let mut calls = 0;
@@ -317,7 +324,11 @@ fn wrappers<'a>(
         let &r = by_pc.get(&pc)?;
         let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
         budget = budget.checked_sub(cost)?;
-        if pc == caller.pc || r.pc != pc || cost > 224 || resolve(pc) != Some(format!("tcc_{pc:x}"))
+        if pc == caller.pc
+            || r.pc != pc
+            || r.hooked
+            || cost > 224
+            || resolve(pc) != Some(format!("tcc_{pc:x}"))
         {
             return None;
         }
@@ -342,6 +353,7 @@ fn thread_leaf(r: &Region) -> bool {
         return false;
     };
     !r.split
+        && !r.hooked
         && r.entries.iter().any(|&(p, i)| p == r.pc && i == 0)
         && x.kind == EXIT_RET
         && body.iter().any(|op| matches!(op, Op::LoadState(S_FS)))
@@ -355,6 +367,7 @@ fn thread_leaf(r: &Region) -> bool {
 /// must go to other functions so the private copies cannot form a cycle.
 fn retry_child(r: &Region, parent: u32, caller: u32) -> bool {
     if r.split
+        || r.hooked
         || r.blocks.len() > GUARDED_BLOCKS
         || !r.entries.contains(&(r.pc, 0))
         || r.blocks.iter().map(|b| b.ops.len()).sum::<usize>() > 384
@@ -388,7 +401,8 @@ fn retry_child(r: &Region, parent: u32, caller: u32) -> bool {
 /// and epilogue. A common branch bypasses all the intervening calls.
 /// Keep the real CPU (including FS), depth checks and redirects.
 fn thread_bypass(r: &Region) -> Option<Vec<u32>> {
-    if r.split || !(4..=7).contains(&r.blocks.len()) || !r.entries.contains(&(r.pc, 0)) {
+    if r.split || r.hooked || !(4..=7).contains(&r.blocks.len()) || !r.entries.contains(&(r.pc, 0))
+    {
         return None;
     }
     let last = r.blocks.len() - 1;
@@ -430,7 +444,7 @@ fn thread_bypass(r: &Region) -> Option<Vec<u32>> {
 /// run with a private register file. Forward edges bound the call count
 /// and exclude a loop inside the loop we are specializing.
 fn direct_child(r: &Region, minimum: usize) -> Option<(u32, usize)> {
-    if r.split || r.blocks.len() > 16 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
+    if r.split || r.hooked || r.blocks.len() > 16 || !r.entries.iter().any(|&(pc, _)| pc == r.pc) {
         return None;
     }
     let mut target = None;

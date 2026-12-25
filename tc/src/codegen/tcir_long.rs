@@ -157,6 +157,21 @@ impl<'a> Long<'a> {
         self.keep_flags = super::callflags::long_entry_flags(part, blocks);
     }
 
+    #[cfg(test)]
+    pub(super) fn all() -> Self {
+        Long::new(Box::new(|_, _| None))
+    }
+
+    #[cfg(test)]
+    pub(super) fn funcs(&self) -> &[ir_long::Func] {
+        &self.funcs
+    }
+
+    #[cfg(test)]
+    pub(super) fn refused_reasons(&self) -> Vec<&'static str> {
+        self.refused.iter().map(|(_, r)| r.why).collect()
+    }
+
     fn picked_by(sel: &'a tcir::Selection) -> Self {
         Long::new(Box::new(move |pc, part| {
             if sel.excludes(pc, part) {
@@ -195,9 +210,6 @@ impl CodeGen<'_> {
         blocks: &HashMap<u32, Block>,
     ) -> std::result::Result<ir_long::Func, Vec<Refused>> {
         let plain = |why| vec![Refused::plain(why)];
-        if func::is_hooked(f.entry) {
-            return Err(plain("hooked"));
-        }
         let mut bad: Vec<Refused> = Vec::new();
         let mut code: Vec<(u32, &[crate::Instr])> = Vec::new();
         for &b in &f.blocks {
@@ -321,7 +333,10 @@ impl CodeGen<'_> {
             bad.push(Refused::plain(why));
         }
         match r {
-            Ok(r) if bad.is_empty() => Ok(r),
+            Ok(mut r) if bad.is_empty() => {
+                r.hooked = func::is_hooked(f.entry);
+                Ok(r)
+            }
             _ => Err(bad),
         }
     }

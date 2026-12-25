@@ -1207,6 +1207,7 @@ fn lower_or(
         blocks: Vec::new(),
         gaps: Vec::new(),
         siblings,
+        hooked: false,
     };
     let depths = x87::depths(entry, code).unwrap_or_else(|r| {
         refused.push(r);

@@ -509,7 +509,11 @@ impl Lx<'_> {
             return true;
         };
         // A part of a function is entered from its other parts, in the middle of anything.
-        let whole = self.by_pc.and_then(|m| m.get(&pc)).filter(|r| !r.split);
+        // A hooked function's entry hook sees the full CPU state.
+        let whole = self
+            .by_pc
+            .and_then(|m| m.get(&pc))
+            .filter(|r| !r.split && !r.hooked);
         whole.is_none() || reads.contains(&pc)
     }
 
@@ -665,7 +669,7 @@ impl Lx<'_> {
     }
 
     fn ret_live(&self) -> u8 {
-        if self.r.split || self.r.dos || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.r.dos || self.r.hooked || (self.mid && self.row().mid_apart) {
             return crate::facts::ALL;
         }
         self.facts
@@ -674,7 +678,7 @@ impl Lx<'_> {
     }
 
     fn call_live(&self, at: u32) -> u8 {
-        if self.r.split || self.r.dos || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.r.dos || self.r.hooked || (self.mid && self.row().mid_apart) {
             return crate::facts::ALL;
         }
         self.facts
@@ -683,7 +687,7 @@ impl Lx<'_> {
     }
 
     fn cont_live(&self, at: u32) -> u8 {
-        if self.r.split || self.r.dos || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.r.dos || self.r.hooked || (self.mid && self.row().mid_apart) {
             return crate::facts::ALL;
         }
         self.facts
@@ -2199,10 +2203,12 @@ pub(super) fn prepend_entry_ret(
         return;
     }
     let mut head = String::new();
-    if blocks.iter().any(|b| b.contains("%at_start")) && !entry.contains("%at_start =") {
+    if (blocks.iter().any(|b| b.contains("%at_start")) || entry.contains("%at_start"))
+        && !entry.contains("%at_start =")
+    {
         let _ = writeln!(head, "  %at_start = icmp eq i32 %pc_in, {}", pc as i32);
     }
-    if blocks.iter().any(|b| b.contains("%entry_ret")) {
+    if blocks.iter().any(|b| b.contains("%entry_ret")) || entry.contains("%entry_ret") {
         let p = emit_mem_ptr(&mut head, "%esp", "%er_", addresses.is_folded());
         let _ = writeln!(head, "  %entry_ret = load i32, ptr {p}, align 1, !tbaa !4");
     }
@@ -2431,12 +2437,13 @@ pub(super) fn emit_bodies(
             ..links
         };
         let live_all = vec![true; r.blocks.len()];
-        let promote = frame::will_promote(
-            links.frames.and_then(|f| f.get(&r.pc)),
-            r,
-            &live_all,
-            row.arch != "wasm32",
-        );
+        let promote = !r.hooked
+            && frame::will_promote(
+                links.frames.and_then(|f| f.get(&r.pc)),
+                r,
+                &live_all,
+                row.arch != "wasm32",
+            );
         if promote {
             let plan = (vec_mask(r) & TC_X87 == 0)
                 .then(|| primary_entry(r, &[], links.addresses))
@@ -2499,7 +2506,7 @@ pub(super) fn emit_bodies(
         && tso::has_guest_mem(r)
         && r.blocks.len() <= 256;
     let osr_split = !leaf_split && tso::can_split_serial_osr(r, &links);
-    let can_split = leaf_split || osr_split;
+    let can_split = !r.hooked && (leaf_split || osr_split);
     let mid_pat = format!("@{}(", mid_symbol(r.pc));
     let resumes = if can_split {
         let mut tso_body = String::new();
@@ -3009,7 +3016,7 @@ pub fn prove_normal_returns<'a>(regions: impl IntoIterator<Item = &'a Region>) -
 
     let mut by_pc: BTreeMap<u32, &Region> = BTreeMap::new();
     for &r in &all {
-        if r.split || r.dos || shared_funcs.contains(&r.pc) {
+        if r.split || r.dos || r.hooked || shared_funcs.contains(&r.pc) {
             continue;
         }
         let has_fs = r
@@ -3517,7 +3524,9 @@ pub fn prove_closed_callees<'a>(
     if row.depth_checked {
         return all
             .into_iter()
-            .filter(|r| normal_ret.contains(&r.pc) && direct(r.pc) && is_return_only_leaf(r))
+            .filter(|r| {
+                !r.hooked && normal_ret.contains(&r.pc) && direct(r.pc) && is_return_only_leaf(r)
+            })
             .map(|r| r.pc)
             .collect();
     }
@@ -3529,7 +3538,7 @@ pub fn prove_closed_callees<'a>(
     // its direct call and tail-jump dependencies.
     let mut deps: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for &r in &all {
-        if !normal_ret.contains(&r.pc) || !direct(r.pc) || r.split || r.dos {
+        if !normal_ret.contains(&r.pc) || !direct(r.pc) || r.split || r.dos || r.hooked {
             continue;
         }
         if !poll_blocks(
@@ -3718,7 +3727,7 @@ pub fn prove_unread_ret_addr<'a>(
 
     let by_pc: BTreeMap<u32, &Region> = regions
         .into_iter()
-        .filter(|r| closed.contains(&r.pc))
+        .filter(|r| !r.hooked && closed.contains(&r.pc))
         .map(|r| (r.pc, r))
         .collect();
     if by_pc.is_empty() {

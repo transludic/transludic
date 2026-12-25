@@ -98,6 +98,8 @@ pub const ROWS: &[Row] = &[
     guest("tcir_divide_error"),
     // An INT and an interrupt served run the program's handlers.
     guest("tcir_dos"),
+    // A TC_HOOK entry hook may run a lifted replacement or call back into guest code.
+    guest("tcir_entry_hook"),
     pure("tcir_f2xm1"),
     // It dispatches a jump out of the function, or interprets on.
     guest("tcir_finish"),

@@ -1332,8 +1332,30 @@ pub fn cold_functions(
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_HOOKED: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn with_hooked_for_test<T>(addrs: &[u32], f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<Vec<u32>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_HOOKED.with(|h| *h.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_HOOKED.with(|h| h.borrow_mut().replace(addrs.to_vec()));
+    let _g = Guard(prev);
+    f()
+}
+
 /// TC_HOOK=<hex address>[,...]: the functions that get an entry hook (gen_hook).
 pub fn is_hooked(addr: u32) -> bool {
+    #[cfg(test)]
+    if let Some(found) = TEST_HOOKED.with(|h| h.borrow().as_ref().map(|v| v.contains(&addr))) {
+        return found;
+    }
     static HOOKED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     HOOKED
         .get_or_init(|| {

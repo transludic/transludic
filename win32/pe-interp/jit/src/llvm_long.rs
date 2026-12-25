@@ -218,6 +218,34 @@ impl<'a> Emit<'a> {
         // The spin checks' count of times round (Op::Spin), one for the function's loops.
         self.line("%spins = alloca i32");
         self.line("store i32 0, ptr %spins");
+        if f.hooked {
+            self.line(format!("%hook_at = icmp eq i32 %entry, {}", f.entry as i32));
+            self.line("br i1 %hook_at, label %hook_chk, label %hook_cont");
+            self.mark("hook_chk");
+            let call = self.call(
+                "i64",
+                "tcir_entry_hook",
+                &[
+                    ("ptr".into(), "%st".into()),
+                    ("i32".into(), format!("{}", f.entry as i32)),
+                ],
+            );
+            self.line(format!("%hook_w = {call}"));
+            self.line("%hook_hit = icmp slt i64 %hook_w, 0");
+            self.line("br i1 %hook_hit, label %hook_ret, label %hook_cont");
+            self.mark("hook_ret");
+            self.line("%hook_u = and i64 %hook_w, 9223372036854775807");
+            self.line("%hook_k = lshr i64 %hook_u, 32");
+            self.line(format!("%hook_j = icmp eq i64 %hook_k, {}", ir::EXIT_JUMP));
+            self.line("%hook_b = and i64 %hook_u, 4294967295");
+            self.line(format!(
+                "%hook_up = or i64 %hook_b, {}",
+                u64::from(ir::EXIT_UNWIND) << 32
+            ));
+            self.line("%hook_r = select i1 %hook_j, i64 %hook_up, i64 %hook_u");
+            self.line("ret i64 %hook_r");
+            self.mark("hook_cont");
+        }
         self.load_state();
         let mut sw = "switch i32 %entry, label %noentry [".to_string();
         for b in f.blocks.iter().filter(|b| b.label.part == 0) {

@@ -414,6 +414,8 @@ pub struct Func {
     /// The blocks of the other chunks of a split function: an indirect jump to one leaves
     /// with EXIT_RET, back to the trampoline, as a direct one does.
     pub siblings: Vec<u32>,
+    /// A `TC_HOOK` function: calls `tcir_entry_hook` when entered at `entry`.
+    pub hooked: bool,
 }
 
 impl Op {

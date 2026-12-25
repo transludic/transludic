@@ -1113,13 +1113,18 @@ pub(super) fn solve(
             vars: Vars::new(),
             syms: &mut syms,
             outside,
-            sums: &|t| at.get(&t).map_or((Sum::Unknown, SAVED), |&i| sums[i]),
+            sums: &|t| {
+                at.get(&t)
+                    .filter(|&&i| !regions[i].hooked)
+                    .map_or((Sum::Unknown, SAVED), |&i| sums[i])
+            },
             at,
             regions,
         })
     };
     // A chunk of a split function isn't entered at the function's entry esp: nothing is said.
-    let whole = |v: usize| !regions[v].split;
+    // A hooked function's replacement may have any cleanup or clobber any register.
+    let whole = |v: usize| !regions[v].split && !regions[v].hooked;
     for scc in cycles {
         let cyclic = scc.len() > 1 || edges[scc[0]].contains(&scc[0]);
         for &v in scc.iter().filter(|&&v| cyclic && whole(v)) {
