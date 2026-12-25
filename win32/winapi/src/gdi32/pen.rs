@@ -23,8 +23,8 @@ pub(crate) const PS_SOLID: u32 = 0;
 pub(crate) const PS_NULL: u32 = 5;
 const PS_INSIDEFRAME: u32 = 6;
 const PS_USERSTYLE: u32 = 7;
-const PS_ALTERNATE: u32 = 8;
-const PS_STYLE_MASK: u32 = 0x0000_000f;
+pub(crate) const PS_ALTERNATE: u32 = 8;
+pub(crate) const PS_STYLE_MASK: u32 = 0x0000_000f;
 const PS_TYPE_MASK: u32 = 0x000f_0000;
 const PS_GEOMETRIC: u32 = 0x0001_0000;
 

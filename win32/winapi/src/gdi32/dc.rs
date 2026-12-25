@@ -591,6 +591,16 @@ fn first_true(mut a: i128, mut b: i128, pred: impl Fn(i128) -> bool) -> i128 {
 /// pixels there.
 // provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, bres_line_with_bias, clip_line
 fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl FnMut(i64, i64)) {
+    for_each_line_point_stepped(from, to, w, h, |x, y, _| plot(x, y));
+}
+
+fn for_each_line_point_stepped(
+    from: POINT,
+    to: POINT,
+    w: i64,
+    h: i64,
+    mut plot: impl FnMut(i64, i64, i128),
+) {
     let (x0, y0) = (from.x as i128, from.y as i128);
     let (dx, dy) = (
         (to.x as i128).saturating_sub(x0),
@@ -676,7 +686,7 @@ fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl Fn
     for i in lo..hi {
         let (m, n) = (m0.saturating_add(sm.saturating_mul(i)), n(i));
         let (x, y) = if ax >= ay { (m, n) } else { (n, m) };
-        plot(x as i64, y as i64);
+        plot(x as i64, y as i64, i);
     }
 }
 
@@ -684,7 +694,8 @@ fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl Fn
 /// (the end point not drawn) inside the bitmap and the DC's clip region set to the pen's pixel
 /// under the ROP2. Nothing for a bitmap without pixels (issue 1857) or a pen colour the bitmap
 /// can't hold (8 bits or fewer without a colour table).
-// provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, get_pixel_color
+// provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, dashed_pen_lines, get_pixel_color
+#[allow(clippy::too_many_arguments)]
 fn line_any_depth(
     ctx: &mut Context,
     hdc: HDC,
@@ -693,6 +704,7 @@ fn line_any_depth(
     color: u32,
     bk: u32,
     rop2: u32,
+    alternate: bool,
 ) {
     if bitmap.pixels == 0 {
         crate::faked::faked!(
@@ -711,7 +723,10 @@ fn line_any_depth(
     let (and, xor) = super::fill::rop2_masks(rop2, pixel);
     let clip = super::draw_clip::DrawClip::of(hdc);
     let (w, h) = (i64::from(bitmap.width), i64::from(bitmap.height));
-    for_each_line_point(from, to, w, h, |px, py| {
+    for_each_line_point_stepped(from, to, w, h, |px, py, step| {
+        if alternate && (step & 1) != 0 {
+            return;
+        }
         let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) else {
             return;
         };
@@ -722,15 +737,19 @@ fn line_any_depth(
     });
 }
 
-// provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line
+// provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line, dashed_pen_lines
 #[win32_derive::dllexport]
 pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     // A PS_NULL pen draws nothing (Wine: dlls/win32u/dibdrv/objects.c null_pen_lines); the
     // bounds and the position still move. (Before the lock: logpen_of takes it.)
     let pen = gdi32::lock().dcs.get(hdc).map(|dc| dc.pen.0);
-    let null_pen = pen
+    let pen_style = pen
         .and_then(super::pen::logpen_of)
-        .is_some_and(|l| l.style & 0xf == 5); // PS_NULL
+        .map_or(super::pen::PS_SOLID, |l| {
+            l.style & super::pen::PS_STYLE_MASK
+        });
+    let null_pen = pen_style == super::pen::PS_NULL;
+    let alternate = pen_style == super::pen::PS_ALTERNATE;
     let mut state = gdi32::lock();
     // Wine: dlls/gdi32/painting.c LineTo (an unknown DC: FALSE).
     let Some(dc) = state.dcs.get_mut(hdc) else {
@@ -781,6 +800,7 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
             color,
             bk,
             rop2 as u32,
+            alternate,
         );
         return true;
     }
@@ -810,7 +830,10 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     // get_clipped_rects); the position moves either way.
     let clip = super::draw_clip::DrawClip::of(hdc);
     let pixels = bitmap.pixels_mut(&mut ctx.memory);
-    for_each_line_point(from, POINT { x, y }, w, h, |px, py| {
+    for_each_line_point_stepped(from, POINT { x, y }, w, h, |px, py, step| {
+        if alternate && (step & 1) != 0 {
+            return;
+        }
         if !clip.contains(
             i32::try_from(px).unwrap_or(i32::MAX),
             i32::try_from(py).unwrap_or(i32::MAX),
