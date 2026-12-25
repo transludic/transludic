@@ -45,9 +45,11 @@ pub fn ICSendMessage(_ctx: &mut Context, hic: u32, msg: u32, dw1: u32, dw2: u32)
 
 /// MCIWndCreateA: no MCI video window (winapi has neither the MCIWndClass window nor an MCI
 /// AVI device): NULL, reported. Wine creates the window and opens `szFile` in it.
+/// VFWAPIV is cdecl: the caller pops the four arguments (msvfw32.spec).
 // Wine: dlls/msvfw32/mciwnd.c MCIWndCreateA -> MCIWndCreateW (MCIWndRegisterClass, then
-// CreateWindowExW(mciWndClassW, ...) with the file as the create parameter)
-#[win32_derive::dllexport]
+// CreateWindowExW(mciWndClassW, ...) with the file as the create parameter);
+// dlls/msvfw32/msvfw32.spec (cdecl MCIWndCreate, MCIWndCreateA, MCIWndCreateW)
+#[win32_derive::dllexport(cdecl)]
 pub fn MCIWndCreateA(
     ctx: &mut Context,
     hwndParent: u32,
@@ -63,11 +65,72 @@ pub fn MCIWndCreateA(
     let file = if szFile == 0 {
         String::new()
     } else {
-        ctx.memory.read_str(szFile)
+        crate::guest::cstr(&ctx.memory, szFile)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default()
     };
     log::warn!("MCIWndCreateA({file:?}): no MCI video window, NULL");
     0
 }
+
+/// MCIWndCreate: cdecl alias for MCIWndCreateA (msvfw32.spec).
+// Wine: dlls/msvfw32/msvfw32.spec MCIWndCreate -> MCIWndCreateA (cdecl)
+#[win32_derive::dllexport(cdecl)]
+pub fn MCIWndCreate(
+    ctx: &mut Context,
+    hwndParent: u32,
+    hInstance: u32,
+    dwStyle: u32,
+    szFile: u32,
+) -> u32 {
+    MCIWndCreateA(ctx, hwndParent, hInstance, dwStyle, szFile)
+}
+
+fn read_wstr_safe(mem: &runtime::Memory, addr: u32) -> String {
+    let mut units = Vec::new();
+    for i in 0u32..4096 {
+        let Some(p) = addr.checked_add(i.saturating_mul(2)) else {
+            break;
+        };
+        let Some(b) = crate::guest::bytes(mem, p, 2) else {
+            break;
+        };
+        let u = <[u8; 2]>::try_from(b).map_or(0, u16::from_le_bytes);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// MCIWndCreateW: wide-character cdecl counterpart of MCIWndCreateA.
+// Wine: dlls/msvfw32/mciwnd.c MCIWndCreateW (VFWAPIV / cdecl)
+#[win32_derive::dllexport(cdecl)]
+pub fn MCIWndCreateW(
+    ctx: &mut Context,
+    hwndParent: u32,
+    hInstance: u32,
+    dwStyle: u32,
+    szFile: u32,
+) -> u32 {
+    let _ = (hwndParent, hInstance, dwStyle);
+    crate::faked::faked!(
+        "msvfw32",
+        "MCIWndCreate: no MCI video window or AVI player, NULL returned; Wine creates the window"
+    );
+    let file = if szFile == 0 {
+        String::new()
+    } else {
+        read_wstr_safe(&ctx.memory, szFile)
+    };
+    log::warn!("MCIWndCreateW({file:?}): no MCI video window, NULL");
+    0
+}
+
+#[cfg(test)]
+#[path = "msvfw32_tests_mciwnd.rs"]
+mod tests_mciwnd;
 
 #[cfg(test)]
 mod tests {
