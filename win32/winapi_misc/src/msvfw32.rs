@@ -58,8 +58,8 @@ impl DrawDibEntry {
         self.begun = false;
         self.hdc = 0;
         self.bi_header = [0u8; 40];
-        self.saved_bmi.clear();
-        self.saved_bits.clear();
+        self.saved_bmi = Vec::new();
+        self.saved_bits = Vec::new();
         self.saved_width = 0;
         self.saved_height = 0;
     }
@@ -171,23 +171,42 @@ pub fn DrawDibClose(_ctx: &mut Context, hdd: u32) -> bool {
     drawdib_lock().entries.remove(&hdd).is_some()
 }
 
+/// Same `< 2 GiB` ceiling as CreateDIBSection (gdi32/extra.rs), preventing 32-bit/wasm32
+/// overflows or unbounded host allocations from damaged or malicious guest headers.
+const MAX_DIB_IMAGE_BYTES: u64 = 0x7fff_ffff;
+
 fn dib_image_bytes(info: &DibInfo) -> Option<usize> {
     let w = u64::try_from(info.width).ok()?;
     let h = u64::try_from(info.height).ok()?;
     let stride = w.checked_mul(u64::from(info.bit_count))?.checked_add(31)? >> 5;
     let size = stride.checked_mul(4)?.checked_mul(h)?;
+    if size == 0 || size > MAX_DIB_IMAGE_BYTES {
+        return None;
+    }
     usize::try_from(size).ok()
 }
 
-fn read_packed_bmi(mem: &runtime::Memory, lpbi: u32, info: &DibInfo) -> Option<Vec<u8>> {
+fn packed_bmi_slice<'a>(mem: &'a runtime::Memory, lpbi: u32, info: &DibInfo) -> Option<&'a [u8]> {
     let colours = num_colours(info).min(256);
     let bmi_size = usize::try_from(info.bi_size.checked_add(colours.checked_mul(4)?)?).ok()?;
-    crate::guest::bytes(mem, lpbi, bmi_size).map(<[u8]>::to_vec)
+    crate::guest::bytes(mem, lpbi, bmi_size)
+}
+
+/// Copies `src` into `dst`, reusing `dst`'s existing allocation when capacity already fits
+/// and allocating fallibly via `try_reserve_exact` otherwise so OOM returns `false` cleanly.
+fn copy_into_vec_fallible(dst: &mut Vec<u8>, src: &[u8]) -> bool {
+    dst.clear();
+    if dst.capacity() < src.len() && dst.try_reserve_exact(src.len()).is_err() {
+        return false;
+    }
+    dst.extend_from_slice(src);
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
 fn stretch_saved_frame(
     ctx: &mut Context,
+    hdd: u32,
     hdc: u32,
     x_dst: i32,
     y_dst: i32,
@@ -197,22 +216,25 @@ fn stretch_saved_frame(
     dib_y_src: i32,
     dx_src: i32,
     dy_src: i32,
-    bmi: &[u8],
-    bits: &[u8],
+    bmi_len: usize,
+    bits_len: usize,
 ) -> bool {
     const MEM_COMMIT_RESERVE: u32 = 0x3000;
     const MEM_RELEASE: u32 = 0x8000;
     const PAGE_READWRITE: u32 = 4;
-    if bmi.is_empty() || bits.is_empty() {
+    if bmi_len == 0 || bits_len == 0 {
         return false;
     }
-    let Some(total) = bmi.len().checked_add(bits.len()) else {
+    let Some(total) = bmi_len.checked_add(bits_len) else {
         return false;
     };
     let Ok(total_u32) = u32::try_from(total.max(4)) else {
         return false;
     };
-    let Ok(bmi_len_u32) = u32::try_from(bmi.len()) else {
+    if u64::from(total_u32) > MAX_DIB_IMAGE_BYTES {
+        return false;
+    }
+    let Ok(bmi_len_u32) = u32::try_from(bmi_len) else {
         return false;
     };
     let tmp = crate::kernel32::VirtualAlloc(
@@ -229,8 +251,20 @@ fn stretch_saved_frame(
         crate::kernel32::VirtualFree(ctx, crate::Ptr::new(tmp), 0, MEM_RELEASE);
         return false;
     };
-    let ok = crate::guest::write_bytes(&mut ctx.memory, tmp, bmi)
-        && crate::guest::write_bytes(&mut ctx.memory, bits_addr, bits);
+    // Stage directly from the entry's owned buffers into the temporary guest buffer without
+    // making intermediate host clones.
+    let ok = {
+        let table = drawdib_lock();
+        if let Some(entry) = table.entries.get(&hdd)
+            && entry.saved_bmi.len() == bmi_len
+            && entry.saved_bits.len() == bits_len
+        {
+            crate::guest::write_bytes(&mut ctx.memory, tmp, &entry.saved_bmi)
+                && crate::guest::write_bytes(&mut ctx.memory, bits_addr, &entry.saved_bits)
+        } else {
+            false
+        }
+    };
     let ret = if ok {
         crate::gdi32::StretchDIBits(
             ctx,
@@ -304,16 +338,22 @@ pub fn DrawDibBegin(
     if !validate_dib_info(&info) {
         return false;
     }
-    let Some(packed_bmi) = read_packed_bmi(&ctx.memory, lpbi, &info) else {
+    let Some(bmi_slice) = packed_bmi_slice(&ctx.memory, lpbi, &info) else {
         return false;
     };
-    let Some(image_bytes) = dib_image_bytes(&info) else {
+    // Refuse oversized/damaged headers (>= 2 GiB) before committing to the session.
+    // Don't pre-allocate and zero-fill saved_bits here; DrawDibDraw allocates/reuses it
+    // fallibly when an actual frame is copied.
+    if dib_image_bytes(&info).is_none() {
         return false;
-    };
+    }
     let mut table = drawdib_lock();
     let Some(entry) = table.entries.get_mut(&hdd) else {
         return false;
     };
+    if !copy_into_vec_fallible(&mut entry.saved_bmi, bmi_slice) {
+        return false;
+    }
     entry.begun = true;
     entry.hdc = hdc;
     entry.dx_dst = dxDst;
@@ -321,8 +361,7 @@ pub fn DrawDibBegin(
     entry.dx_src = dxSrc;
     entry.dy_src = dySrc;
     entry.bi_header = info.raw;
-    entry.saved_bmi = packed_bmi;
-    entry.saved_bits = vec![0u8; image_bytes];
+    entry.saved_bits = Vec::new();
     entry.saved_width = info.width;
     entry.saved_height = info.height;
     true
@@ -391,8 +430,8 @@ pub fn DrawDibDraw(
                     entry.dy_dst,
                     entry.saved_width,
                     entry.saved_height,
-                    entry.saved_bmi.clone(),
-                    entry.saved_bits.clone(),
+                    entry.saved_bmi.len(),
+                    entry.saved_bits.len(),
                 ))
             }
         };
@@ -404,8 +443,8 @@ pub fn DrawDibDraw(
             eff_dy_dst,
             width,
             height,
-            saved_bmi,
-            saved_bits,
+            bmi_len,
+            bits_len,
         )) = update_state
         {
             if wFlags & DDF_DONTDRAW != 0 {
@@ -417,18 +456,8 @@ pub fn DrawDibDraw(
             let dy_dst = if eff_dy_dst == -1 { dy_src } else { eff_dy_dst };
             let dib_y_src = height.saturating_sub(ySrc.saturating_add(dy_src));
             return stretch_saved_frame(
-                ctx,
-                eff_hdc,
-                xDst,
-                yDst,
-                dx_dst,
-                dy_dst,
-                xSrc,
-                dib_y_src,
-                dx_src,
-                dy_src,
-                &saved_bmi,
-                &saved_bits,
+                ctx, hdd, eff_hdc, xDst, yDst, dx_dst, dy_dst, xSrc, dib_y_src, dx_src, dy_src,
+                bmi_len, bits_len,
             );
         }
         // DDF_UPDATE on a context that hasn't begun (or whose earlier DrawDibBegin failed):
@@ -489,15 +518,21 @@ pub fn DrawDibDraw(
     };
     // Keep our own copy of the frame header, colour table, and bits so a subsequent DDF_UPDATE
     // stays valid even if the caller reuses or frees its buffers (matching Wine's DIBSection).
-    if let (Some(packed_bmi), Some(image_bytes)) = (
-        read_packed_bmi(&ctx.memory, lpbi, &info),
-        dib_image_bytes(&info),
-    ) && let Some(src_slice) = crate::guest::bytes(&ctx.memory, bits_addr, image_bytes)
-        && let Some(entry) = drawdib_lock().entries.get_mut(&hdd)
+    // Reuse the existing Vec capacity when frame dimensions match and allocate fallibly.
+    let Some(image_bytes) = dib_image_bytes(&info) else {
+        return false;
+    };
+    if let (Some(bmi_slice), Some(src_slice)) = (
+        packed_bmi_slice(&ctx.memory, lpbi, &info),
+        crate::guest::bytes(&ctx.memory, bits_addr, image_bytes),
+    ) && let Some(entry) = drawdib_lock().entries.get_mut(&hdd)
     {
+        if !copy_into_vec_fallible(&mut entry.saved_bmi, bmi_slice)
+            || !copy_into_vec_fallible(&mut entry.saved_bits, src_slice)
+        {
+            return false;
+        }
         entry.bi_header = info.raw;
-        entry.saved_bmi = packed_bmi;
-        entry.saved_bits = src_slice.to_vec();
         entry.saved_width = info.width;
         entry.saved_height = info.height;
     }

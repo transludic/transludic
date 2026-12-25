@@ -325,7 +325,12 @@ fn create_loaded_bitmap(
     let mut rgba = vec![0u8; row_bytes];
     let mut bgrx = vec![0u8; row_bytes];
     let src_stride = usize::try_from(bitmap.stride()).unwrap_or(0);
-    let raw32 = bitmap.bit_count == 32 && bitmap.bgrx && !bitmap.bitfields;
+    // Wine: dibdrv/dc.c init_dib_info + primitives.c convert_to_8888: 32bpp BI_RGB and
+    // BI_BITFIELDS with standard 8888 masks (0x00ff0000/0x0000ff00/0x000000ff) copy all
+    // 4 bytes per pixel as-is, preserving alpha on V4/V5 bitmaps.
+    let raw32 = bitmap.bit_count == 32
+        && bitmap.bgrx
+        && (!bitmap.bitfields || bitmap.masks == [0x00ff_0000, 0x0000_ff00, 0x0000_00ff]);
     for y in 0..h {
         let stored_y = if bitmap.is_bottom_up {
             h.saturating_sub(1).saturating_sub(y)
