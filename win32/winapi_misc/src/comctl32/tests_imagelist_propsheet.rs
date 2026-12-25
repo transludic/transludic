@@ -15,28 +15,50 @@ fn imagelist_lifecycle_and_operations() {
     let il1 = ImageList_Create(&mut ctx, 16, 20, 0x21, 2, 2);
     assert_ne!(il1, 0);
 
-    // ReplaceIcon: invalid icon/index fails; -1 appends; existing index replaces.
-    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, 0), -1);
-    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, 0, 0x1111), -1);
-    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, 0x1111), 0);
-    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, 0x2222), 1);
-    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, 0, 0x3333), 0);
-    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, 2, 0x4444), -1);
+    // Real icon handles for ReplaceIcon validation (Wine imagelist.c:2520-2532 CopyImage check).
+    let icon1 = crate::user32::LoadIconA(&mut ctx, 0, crate::Ptr::new(32512)); // IDI_APPLICATION
+    let icon2 = crate::user32::LoadIconA(&mut ctx, 0, crate::Ptr::new(32513)); // IDI_HAND
+    let icon3 = crate::user32::LoadIconA(&mut ctx, 0, crate::Ptr::new(32514)); // IDI_QUESTION
+    assert_ne!(icon1, 0);
 
-    // GetImageInfo fills IMAGEINFO with rcImage = {left: i*cx, top: 0, right: (i+1)*cx, bottom: cy}
+    // N17: ReplaceIcon rejects NULL, bogus/non-icon handles (0x1111), and out-of-range indices.
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, 0), -1);
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, 0x1111), -1);
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, 0, icon1), -1);
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, icon1), 0);
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, icon2), 1);
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, 0, icon3), 0);
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, 2, icon1), -1);
+    // Append 4 more so we test row wrapping (indices 2..5, TILE_COUNT = 4).
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, icon1), 2);
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, icon2), 3);
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, icon3), 4);
+    assert_eq!(ImageList_ReplaceIcon(&mut ctx, il1, -1, icon1), 5);
+
+    // N17: GetImageInfo uses Wine's 4-images-per-row tile grid (TILE_COUNT = 4).
     let info_ptr = 0x2000;
     assert!(!ImageList_GetImageInfo(&mut ctx, il1, -1, info_ptr));
-    assert!(!ImageList_GetImageInfo(&mut ctx, il1, 2, info_ptr));
+    assert!(!ImageList_GetImageInfo(&mut ctx, il1, 6, info_ptr));
     assert!(!ImageList_GetImageInfo(&mut ctx, il1, 0, 0));
     assert!(ImageList_GetImageInfo(&mut ctx, il1, 1, info_ptr));
     assert_eq!(
         ctx.memory.read::<[u32; 8]>(info_ptr),
         [0, 0, 0, 0, 16, 0, 32, 20]
     );
+    assert!(ImageList_GetImageInfo(&mut ctx, il1, 4, info_ptr));
+    assert_eq!(
+        ctx.memory.read::<[u32; 8]>(info_ptr),
+        [0, 0, 0, 0, 0, 20, 16, 40]
+    );
+    assert!(ImageList_GetImageInfo(&mut ctx, il1, 5, info_ptr));
+    assert_eq!(
+        ctx.memory.read::<[u32; 8]>(info_ptr),
+        [0, 0, 0, 0, 16, 20, 32, 40]
+    );
 
     // Draw / DrawIndirect
     assert!(!ImageList_Draw(&mut ctx, il1, 0, 0, 0, 0, 0));
-    assert!(!ImageList_Draw(&mut ctx, il1, 5, 0xabcd, 0, 0, 0));
+    assert!(!ImageList_Draw(&mut ctx, il1, 9, 0xabcd, 0, 0, 0));
     assert!(ImageList_Draw(&mut ctx, il1, 1, 0xabcd, 10, 20, 0));
 
     let dp = 0x2100;
@@ -54,8 +76,18 @@ fn imagelist_lifecycle_and_operations() {
     assert_ne!(il2, il1);
     assert!(ImageList_GetImageInfo(&mut ctx, il2, 1, info_ptr));
 
-    // Merge computes merged bounding box (dx = 4, dy = -4 -> cx = 20, cy = 24)
-    assert_eq!(ImageList_Merge(&mut ctx, il1, 9, il2, 0, 0, 0), 0);
+    // N17: Merge rejects invalid lists, accepts out-of-range indices as blank images (Wine imagelist.c:2025).
+    assert_eq!(ImageList_Merge(&mut ctx, 0, 0, il2, 0, 0, 0), 0);
+    assert_eq!(ImageList_Merge(&mut ctx, il1, 0, 0xdead, 0, 0, 0), 0);
+    let merged_oob = ImageList_Merge(&mut ctx, il1, 99, il2, -1, 0, 0);
+    assert_ne!(merged_oob, 0);
+    assert!(ImageList_GetImageInfo(&mut ctx, merged_oob, 0, info_ptr));
+    assert_eq!(
+        ctx.memory.read::<[u32; 8]>(info_ptr),
+        [0, 0, 0, 0, 0, 0, 16, 20]
+    );
+    assert!(ImageList_Destroy(&mut ctx, merged_oob));
+
     let merged = ImageList_Merge(&mut ctx, il1, 0, il2, 1, 4, -4);
     assert_ne!(merged, 0);
     assert!(ImageList_GetImageInfo(&mut ctx, merged, 0, info_ptr));
@@ -86,19 +118,27 @@ fn imagelist_lifecycle_and_operations() {
 fn property_sheet_and_drag_list() {
     let mut ctx = crate::test_util::context();
     let buf = 0x2400;
+    let phpage_arr = 0x2500;
 
-    // CreatePropertySheetPageA/W validate dwSize >= 40
+    // CreatePropertySheetPageA/W validate dwSize >= 40 and log faked!.
     assert_eq!(CreatePropertySheetPageA(&mut ctx, 0), 0);
-    ctx.memory.write::<[u32; 2]>(buf, [36, 0]);
+    ctx.memory
+        .write::<[u32; 10]>(buf, [36, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(CreatePropertySheetPageA(&mut ctx, buf), 0);
     assert_eq!(CreatePropertySheetPageW(&mut ctx, buf), 0);
 
-    ctx.memory.write::<[u32; 2]>(buf, [40, 0]);
+    ctx.memory
+        .write::<[u32; 10]>(buf, [40, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x40_1234]);
     let pa = CreatePropertySheetPageA(&mut ctx, buf);
     let pw = CreatePropertySheetPageW(&mut ctx, buf);
     assert_ne!(pa, 0);
     assert_ne!(pw, 0);
     assert_ne!(pa, pw);
+    assert!(
+        crate::faked::snapshot()
+            .iter()
+            .any(|(_, area, what, _)| *area == "comctl32" && what.contains("PSPCB_ADDREF"))
+    );
 
     assert!(!DestroyPropertySheetPage(&mut ctx, 0));
     assert!(!DestroyPropertySheetPage(&mut ctx, 0x1234));
@@ -106,14 +146,35 @@ fn property_sheet_and_drag_list() {
     assert!(!DestroyPropertySheetPage(&mut ctx, pa));
     assert!(DestroyPropertySheetPage(&mut ctx, pw));
 
-    // PropertySheetA/W
+    // N16: PropertySheetA/W destroys HPROPSHEETPAGE handles passed via phpage so they do not leak,
+    // and logs faked! for PSPCB_RELEASE when a callback is set.
+    let p1 = CreatePropertySheetPageA(&mut ctx, buf);
+    let p2 = CreatePropertySheetPageW(&mut ctx, buf);
+    ctx.memory.write::<[u32; 2]>(phpage_arr, [p1, p2]);
     assert_eq!(PropertySheetA(&mut ctx, 0), -1);
     assert_eq!(PropertySheetW(&mut ctx, 0), -1);
-    ctx.memory.write::<[u32; 2]>(buf, [20, 0]);
+    ctx.memory
+        .write::<[u32; 10]>(buf, [20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(PropertySheetA(&mut ctx, buf), -1);
-    ctx.memory.write::<[u32; 2]>(buf, [40, 0]);
+    ctx.memory
+        .write::<[u32; 10]>(buf, [40, 0, 0, 0, 0, 0, 2, 0, phpage_arr, 0]);
     assert_eq!(PropertySheetA(&mut ctx, buf), 0);
+    // Both pages were owned and destroyed by PropertySheetA.
+    assert!(!DestroyPropertySheetPage(&mut ctx, p1));
+    assert!(!DestroyPropertySheetPage(&mut ctx, p2));
+    assert!(
+        crate::faked::snapshot()
+            .iter()
+            .any(|(_, area, what, _)| *area == "comctl32" && what.contains("PSPCB_RELEASE"))
+    );
+
+    // PSH_PROPSHEETPAGE (0x08): ppsp points to PROPSHEETPAGE structs, not HPROPSHEETPAGE handles.
+    let p3 = CreatePropertySheetPageW(&mut ctx, buf);
+    ctx.memory.write::<[u32; 1]>(phpage_arr, [p3]);
+    ctx.memory
+        .write::<[u32; 10]>(buf, [40, 0x08, 0, 0, 0, 0, 1, 0, phpage_arr, 0]);
     assert_eq!(PropertySheetW(&mut ctx, buf), 0);
+    assert!(DestroyPropertySheetPage(&mut ctx, p3));
 
     // DragList helpers (named + ordinal 13/14)
     assert!(!MakeDragList(&mut ctx, 0));

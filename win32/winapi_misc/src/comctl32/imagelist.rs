@@ -14,6 +14,9 @@ use runtime::Context;
 const IMAGELISTDRAWPARAMS_V3_SIZE: u32 = 56;
 /// `sizeof(IMAGEINFO)` (4 DWORDs + RECT).
 const SIZEOF_IMAGEINFO: usize = 32;
+/// Wine `dlls/comctl32/imagelist.c:160`: `TILE_COUNT = 4` images per bitmap row.
+const TILE_COUNT: i32 = 4;
+const IMAGE_ICON: u32 = 1;
 
 #[derive(Clone)]
 struct ImageList {
@@ -89,13 +92,40 @@ pub fn ImageList_Create(
 
 /// ImageList_ReplaceIcon: appends (`i == -1`) or replaces an icon slot in an image list.
 // provenance: wine-informed dlls/comctl32/imagelist.c ImageList_ReplaceIcon
-// Wine: dlls/comctl32/imagelist.c ImageList_ReplaceIcon (invalid himl/index/hicon -> -1;
-// i == -1 appends and returns the new 0-based index)
+// Wine: dlls/comctl32/imagelist.c:2505-2532 ImageList_ReplaceIcon (validates himl, index, and
+// verifies hicon can be copied via CopyImage(IMAGE_ICON); returns -1 on failure)
 #[win32_derive::dllexport]
-pub fn ImageList_ReplaceIcon(_ctx: &mut Context, himl: u32, i: i32, hicon: u32) -> i32 {
+pub fn ImageList_ReplaceIcon(ctx: &mut Context, himl: u32, i: i32, hicon: u32) -> i32 {
     if himl == 0 || hicon == 0 || i < -1 {
         return -1;
     }
+    let dims = {
+        let guard = lists();
+        guard.iter().find(|il| il.handle == himl).and_then(|il| {
+            if i == -1 {
+                Some((il.cx, il.cy))
+            } else {
+                let slot = usize::try_from(i).ok()?;
+                if slot < il.images.len() {
+                    Some((il.cx, il.cy))
+                } else {
+                    None
+                }
+            }
+        })
+    };
+    let Some((cx, cy)) = dims else {
+        return -1;
+    };
+    // Wine dlls/comctl32/imagelist.c:2520-2532: reject invalid/destroyed icon handles that
+    // CopyImage(IMAGE_ICON) cannot resolve. LR_COPYRETURNORG validates via user32 without
+    // allocating a temporary copy that we would immediately discard.
+    const LR_COPYRETURNORG: u32 = 0x0004;
+    let _ = (cx, cy);
+    if crate::user32::CopyImage(ctx, hicon, IMAGE_ICON, 0, 0, LR_COPYRETURNORG) == 0 {
+        return -1;
+    }
+
     let mut guard = lists();
     let Some(il) = guard.iter_mut().find(|il| il.handle == himl) else {
         return -1;
@@ -125,10 +155,10 @@ pub fn ImageList_ReplaceIcon(_ctx: &mut Context, himl: u32, i: i32, hicon: u32) 
     idx
 }
 
-/// ImageList_GetImageInfo: fills `IMAGEINFO` with the image's tile rectangle.
+/// ImageList_GetImageInfo: fills `IMAGEINFO` with the image's tile rectangle (4 tiles per row).
 // provenance: wine-informed dlls/comctl32/imagelist.c ImageList_GetImageInfo
-// Wine: dlls/comctl32/imagelist.c ImageList_GetImageInfo (validates himl, pImageInfo, and
-// 0 <= i < cCurImage; fills hbmImage, hbmMask, and rcImage)
+// Wine: dlls/comctl32/imagelist.c:160, 1815 ImageList_GetImageInfo (validates himl, pImageInfo,
+// and 0 <= i < cCurImage; rcImage uses TILE_COUNT = 4 images per row)
 #[win32_derive::dllexport]
 pub fn ImageList_GetImageInfo(ctx: &mut Context, himl: u32, i: i32, pImageInfo: u32) -> bool {
     if himl == 0 || pImageInfo == 0 || i < 0 {
@@ -150,8 +180,12 @@ pub fn ImageList_GetImageInfo(ctx: &mut Context, himl: u32, i: i32, pImageInfo: 
     let Some((cx, cy)) = dims else {
         return false;
     };
-    let left = i.saturating_mul(cx);
+    let col = i % TILE_COUNT;
+    let row = i / TILE_COUNT;
+    let left = col.saturating_mul(cx);
+    let top = row.saturating_mul(cy);
     let right = left.saturating_add(cx);
+    let bottom = top.saturating_add(cy);
     let mut out = [0u8; SIZEOF_IMAGEINFO];
     let fields: [u32; 8] = [
         0, // hbmImage
@@ -159,9 +193,9 @@ pub fn ImageList_GetImageInfo(ctx: &mut Context, himl: u32, i: i32, pImageInfo: 
         0, // Unused1
         0, // Unused2
         left as u32,
-        0, // top
+        top as u32,
         right as u32,
-        cy as u32,
+        bottom as u32,
     ];
     for (idx, val) in fields.iter().enumerate() {
         let off = idx.saturating_mul(4);
@@ -277,10 +311,10 @@ pub fn ImageList_Duplicate(_ctx: &mut Context, himl: u32) -> u32 {
     handle
 }
 
-/// ImageList_Merge: creates a 1-image list combining the bounding box of two valid images.
+/// ImageList_Merge: creates a 1-image list combining the bounding box of two image lists.
 // provenance: wine-informed dlls/comctl32/imagelist.c ImageList_Merge
-// Wine: dlls/comctl32/imagelist.c ImageList_Merge (validates both lists and indices;
-// computes merged bounding box cxDst/cyDst and creates a single-image list)
+// Wine: dlls/comctl32/imagelist.c:2025-2088 ImageList_Merge (validates himl1 and himl2;
+// out-of-range i1/i2 are treated as blank images and still produce a 1-image list)
 #[win32_derive::dllexport]
 pub fn ImageList_Merge(
     _ctx: &mut Context,
@@ -291,27 +325,25 @@ pub fn ImageList_Merge(
     dx: i32,
     dy: i32,
 ) -> u32 {
-    if himl1 == 0 || himl2 == 0 || i1 < 0 || i2 < 0 {
+    if himl1 == 0 || himl2 == 0 {
         return 0;
     }
-    let (Ok(s1), Ok(s2)) = (usize::try_from(i1), usize::try_from(i2)) else {
-        return 0;
-    };
     let mut guard = lists();
-    let info1 = guard.iter().find(|il| il.handle == himl1).and_then(|il| {
-        il.images
-            .get(s1)
-            .copied()
-            .map(|img| (il.cx, il.cy, il.flags, img))
+    let info1 = guard.iter().find(|il| il.handle == himl1).map(|il| {
+        let img = usize::try_from(i1)
+            .ok()
+            .and_then(|s| il.images.get(s).copied())
+            .unwrap_or(0);
+        (il.cx, il.cy, il.flags, img)
     });
-    let info2 = guard.iter().find(|il| il.handle == himl2).and_then(|il| {
-        if s2 < il.images.len() {
-            Some((il.cx, il.cy, il.flags))
-        } else {
-            None
-        }
+    let info2 = guard.iter().find(|il| il.handle == himl2).map(|il| {
+        let img = usize::try_from(i2)
+            .ok()
+            .and_then(|s| il.images.get(s).copied())
+            .unwrap_or(0);
+        (il.cx, il.cy, il.flags, img)
     });
-    let (Some((cx1, cy1, flags1, img1)), Some((cx2, cy2, flags2))) = (info1, info2) else {
+    let (Some((cx1, cy1, flags1, img1)), Some((cx2, cy2, flags2, img2))) = (info1, info2) else {
         return 0;
     };
     let min_x = 0i32.min(dx);
@@ -330,7 +362,7 @@ pub fn ImageList_Merge(
         cy: cy_dst,
         flags: flags1 | flags2 | 1, // ILC_MASK
         _c_grow: 1,
-        images: vec![img1],
+        images: vec![if img1 != 0 { img1 } else { img2 }],
     });
     drop(guard);
     crate::faked::faked!(
