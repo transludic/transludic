@@ -363,6 +363,8 @@ pub use unimpl::*;
 mod wininfo;
 pub use wininfo::*;
 #[cfg(test)]
+mod edge_tests_load_bitmap;
+#[cfg(test)]
 mod tests_char_buff;
 #[cfg(test)]
 mod tests_load_accel_a;
