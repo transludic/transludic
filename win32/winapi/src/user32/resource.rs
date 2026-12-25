@@ -112,7 +112,7 @@ pub fn LoadImageA(
     };
     // A resource that isn't a DIB Wine would take: NULL (Wine: user32 cursoricon.c
     // BITMAP_Load, bitmap_info_size failing).
-    let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
+    let Some((bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
         log::warn!(
             "LoadImageA({hInst:#x}, {:#x}): not a bitmap we can read",
             name.addr
@@ -123,8 +123,142 @@ pub fn LoadImageA(
         // BITMAP_Load stretches to the asked size; this one stays as the resource has it.
         crate::faked::faked!("user32", "LoadImageA: bitmap not stretched to cx/cy");
     }
-    bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
-    gdi32::lock().new_bitmap_handle(bitmap).0
+    let pixels = pixels.to_vec();
+    create_loaded_bitmap(ctx, bitmap, &pixels, fuLoad & LR_CREATEDIBSECTION != 0)
+}
+
+/// Wine: dlls/user32/cursoricon.c is_dib_monochrome: 1-bpp with [black, white] colour table.
+fn is_dib_monochrome(bitmap: &gdi32::Bitmap) -> bool {
+    bitmap.bit_count == 1
+        && bitmap.palette.len() >= 2
+        && bitmap.palette.first().map(|c| c.to_rgb()) == Some([0, 0, 0])
+        && bitmap.palette.get(1).map(|c| c.to_rgb()) == Some([0xff, 0xff, 0xff])
+}
+
+/// Creates a GDI bitmap from a parsed DIB and its pixel bytes, matching Wine's BITMAP_Load:
+/// - `LR_CREATEDIBSECTION`: a real DIB section in the source's format with page-aligned bits;
+/// - monochrome 1-bpp ([black, white] table): a 1-bpp DDB;
+/// - any other colour depth (4, 8, 16, 24, 32 bpp or non-BW 1-bpp): a 32-bpp display-compatible
+///   DDB so SelectObject accepts it on 32-bpp and 8-bpp displays.
+// Wine: dlls/user32/cursoricon.c BITMAP_Load
+fn create_loaded_bitmap(
+    ctx: &mut Context,
+    mut bitmap: gdi32::Bitmap,
+    pixels: &[u8],
+    dib_section: bool,
+) -> HANDLE {
+    if dib_section {
+        const MEM_COMMIT_RESERVE: u32 = 0x3000;
+        const PAGE_READWRITE: u32 = 4;
+        let alloc_len = bitmap.pixels_len().max(pixels.len()).max(4);
+        let Ok(alloc_u32) = u32::try_from(alloc_len) else {
+            return HANDLE::null();
+        };
+        let at = kernel32::VirtualAlloc(
+            ctx,
+            crate::Ptr::new(0),
+            alloc_u32,
+            MEM_COMMIT_RESERVE,
+            PAGE_READWRITE,
+        );
+        if at == 0 {
+            return HANDLE::null();
+        }
+        let copy_len = pixels.len().min(alloc_len);
+        if let Some(src) = pixels.get(..copy_len) {
+            crate::guest::write_bytes(&mut ctx.memory, at, src);
+        }
+        bitmap.pixels = at;
+        bitmap.dib = true;
+        return gdi32::lock().new_bitmap_handle(bitmap).0;
+    }
+
+    let (w, h) = (bitmap.width, bitmap.height);
+    if is_dib_monochrome(&bitmap) {
+        let hbm = gdi32::new_bitmap_of(ctx, w, h, 1);
+        if hbm.is_null() {
+            return HANDLE::null();
+        }
+        let (dst_pixels, dst_stride) = match gdi32::lock().objects.get(hbm) {
+            Some(gdi32::Object::Bitmap(b)) => (b.pixels, b.stride()),
+            _ => return HANDLE::null(),
+        };
+        let src_stride = usize::try_from(bitmap.stride()).unwrap_or(0);
+        let dst_stride_usize = usize::try_from(dst_stride).unwrap_or(0);
+        let row_copy = src_stride.min(dst_stride_usize);
+        for y in 0..h {
+            let stored_y = if bitmap.is_bottom_up {
+                h.saturating_sub(1).saturating_sub(y)
+            } else {
+                y
+            };
+            let src_off = usize::try_from(stored_y)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(src_stride);
+            let dst_at = u64::from(dst_pixels)
+                .saturating_add(u64::from(y).saturating_mul(u64::from(dst_stride)));
+            if let (Some(row), Ok(at)) = (
+                pixels.get(src_off..src_off.saturating_add(row_copy)),
+                u32::try_from(dst_at),
+            ) {
+                crate::guest::write_bytes(&mut ctx.memory, at, row);
+            }
+        }
+        return hbm;
+    }
+
+    let hbm = gdi32::new_bitmap(ctx, w, h);
+    if hbm.is_null() {
+        return HANDLE::null();
+    }
+    let (dst_pixels, dst_stride) = match gdi32::lock().objects.get(hbm) {
+        Some(gdi32::Object::Bitmap(b)) => (b.pixels, b.stride()),
+        _ => return HANDLE::null(),
+    };
+    let Ok(w_usize) = usize::try_from(w) else {
+        gdi32::DeleteObject(ctx, hbm);
+        return HANDLE::null();
+    };
+    let Some(row_bytes) = w_usize.checked_mul(4) else {
+        gdi32::DeleteObject(ctx, hbm);
+        return HANDLE::null();
+    };
+    let mut rgba = vec![0u8; row_bytes];
+    let mut bgrx = vec![0u8; row_bytes];
+    let src_stride = usize::try_from(bitmap.stride()).unwrap_or(0);
+    let raw32 = bitmap.bit_count == 32 && bitmap.bgrx && !bitmap.bitfields;
+    for y in 0..h {
+        let stored_y = if bitmap.is_bottom_up {
+            h.saturating_sub(1).saturating_sub(y)
+        } else {
+            y
+        };
+        let dst_at = u64::from(dst_pixels)
+            .saturating_add(u64::from(y).saturating_mul(u64::from(dst_stride)));
+        let Ok(at) = u32::try_from(dst_at) else {
+            continue;
+        };
+        if raw32 {
+            let src_off = usize::try_from(stored_y)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(src_stride);
+            if let Some(src_row) = pixels.get(src_off..src_off.saturating_add(row_bytes)) {
+                crate::guest::write_bytes(&mut ctx.memory, at, src_row);
+                continue;
+            }
+        }
+        bitmap.read_pixels(pixels, stored_y, 0, w, &mut rgba);
+        for (s, d) in rgba.chunks_exact(4).zip(bgrx.chunks_exact_mut(4)) {
+            if let ([r, g, b, _], [db, dg, dr, dx]) = (s, d) {
+                *db = *b;
+                *dg = *g;
+                *dr = *r;
+                *dx = 0;
+            }
+        }
+        crate::guest::write_bytes(&mut ctx.memory, at, &bgrx);
+    }
+    hbm
 }
 
 /// LoadImage(IMAGE_BITMAP, LR_LOADFROMFILE): a .bmp file (BITMAPFILEHEADER "BM", then a packed
@@ -186,7 +320,7 @@ fn bitmap_from_file(ctx: &mut Context, name: &str, dib_section: bool) -> HANDLE 
     } else {
         dib.extend_from_slice(after_table);
     }
-    let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(&dib) else {
+    let Some((bitmap, pixels)) = gdi32::Bitmap::parse(&dib) else {
         return HANDLE::null();
     };
     // (Bits cut short by the file's end, a bfOffBits past it, or a size the header doesn't
@@ -200,45 +334,13 @@ fn bitmap_from_file(ctx: &mut Context, name: &str, dib_section: bool) -> HANDLE 
         );
         return HANDLE::null();
     }
-    let Ok(len) = u32::try_from(pixels.len()) else {
-        return HANDLE::null();
-    };
-    if dib_section {
-        // LR_CREATEDIBSECTION: a DIB section in the file's format (Wine: BITMAP_Load's
-        // CreateDIBSection), its bits page-aligned memory of their own as CreateDIBSection's,
-        // released by DeleteObject; GetObject gives the DIBSECTION and its bmBits.
-        const MEM_COMMIT_RESERVE: u32 = 0x3000;
-        const PAGE_READWRITE: u32 = 4;
-        let at = kernel32::VirtualAlloc(
-            ctx,
-            crate::Ptr::new(0),
-            len.max(4),
-            MEM_COMMIT_RESERVE,
-            PAGE_READWRITE,
-        );
-        if at == 0 {
-            return HANDLE::null();
-        }
-        crate::guest::write_bytes(&mut ctx.memory, at, pixels);
-        bitmap.pixels = at;
-        bitmap.dib = true;
-        return gdi32::lock().new_bitmap_handle(bitmap).0;
-    }
-    let Some(at) = kernel32::lock()
-        .process_heap
-        .try_alloc(&mut ctx.memory, len)
-    else {
-        return HANDLE::null();
-    };
-    crate::guest::write_bytes(&mut ctx.memory, at, pixels);
-    bitmap.pixels = at;
-    let h = gdi32::lock().new_bitmap_handle(bitmap).0;
-    gdi32::note_heap_pixels(h, at); // (freed by DeleteObject)
-    h
+    create_loaded_bitmap(ctx, bitmap, pixels, dib_section)
 }
 
 /// LoadBitmapA: a bitmap resource of `hInstance` (the exe's or a DLL's of the program: Halo's
-/// splash screen is in Strings.dll) as a GDI bitmap, read in place in the module's image.
+/// splash screen is in Strings.dll) as a display-compatible GDI bitmap (1-bpp for monochrome,
+/// 32-bpp for colour).
+// Wine: dlls/user32/cursoricon.c LoadBitmapA -> BITMAP_Load
 #[win32_derive::dllexport]
 pub fn LoadBitmapA(ctx: &mut Context, hInstance: HINSTANCE, lpBitmapName: u32) -> u32 {
     if !is_intresource(lpBitmapName) {
@@ -256,12 +358,12 @@ pub fn LoadBitmapA(ctx: &mut Context, hInstance: HINSTANCE, lpBitmapName: u32) -
         return 0;
     };
     // Wine: user32 cursoricon.c BITMAP_Load: a resource it can't read is 0.
-    let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
+    let Some((bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
         log::warn!("LoadBitmapA({hInstance:#x}, {lpBitmapName}): not a bitmap we can read");
         return 0;
     };
-    bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
-    gdi32::lock().new_bitmap_handle(bitmap).0.to_raw()
+    let pixels = pixels.to_vec();
+    create_loaded_bitmap(ctx, bitmap, &pixels, false).to_raw()
 }
 
 pub type HCURSOR = u32;
