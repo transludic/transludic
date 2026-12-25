@@ -328,6 +328,23 @@ fn round_rect_corner_continuity_and_small_corner_fallback() {
                 );
             }
 
+            // Tall/thin corner (ew=3, eh=20): vertical tip must reach y=0 and y=49 so the pen
+            // outline encloses the brush fill completely.
+            let hdc_tall = dib_dc(&mut ctx, 0x1_c000, 50, 50);
+            SelectObject(&mut ctx, hdc_tall, pen);
+            SelectObject(&mut ctx, hdc_tall, brush);
+            assert!(RoundRect(&mut ctx, hdc_tall, 0, 0, 50, 50, 3, 20));
+            assert_eq!(
+                GetPixel(&mut ctx, hdc_tall, 25, 0),
+                0x0000_00ff,
+                "tall-corner RoundRect top outline must sit at y=0"
+            );
+            assert_eq!(
+                GetPixel(&mut ctx, hdc_tall, 25, 49),
+                0x0000_00ff,
+                "tall-corner RoundRect bottom outline must sit at y=49"
+            );
+
             // Corner width or height <= 2 falls back to a plain Rectangle (corners lit!).
             let hdc_fb = dib_dc(&mut ctx, 0x1_8000, 16, 16);
             SelectObject(&mut ctx, hdc_fb, pen);
@@ -486,6 +503,43 @@ fn arc_non_circular_ellipse_and_full_turn_xor() {
             assert_eq!(
                 same_20, expected_20,
                 "start and end hitting the same pixel must draw the full ellipse"
+            );
+
+            // Tall/thin ellipses (w < h): vertical-tip completion must reach y=0 and y=h-1.
+            let hdc_thin2 = dib_dc(&mut ctx, 0x5_4000, 8, 12);
+            SelectObject(&mut ctx, hdc_thin2, pen);
+            assert!(Arc(&mut ctx, hdc_thin2, 0, 0, 2, 10, 2, 5, 2, 5));
+            assert_eq!(GetPixel(&mut ctx, hdc_thin2, 0, 0), 0x0000_00ff);
+            assert_eq!(GetPixel(&mut ctx, hdc_thin2, 1, 0), 0x0000_00ff);
+            assert_eq!(GetPixel(&mut ctx, hdc_thin2, 0, 9), 0x0000_00ff);
+            assert_eq!(GetPixel(&mut ctx, hdc_thin2, 1, 9), 0x0000_00ff);
+
+            let hdc_thin3 = dib_dc(&mut ctx, 0x5_8000, 8, 24);
+            SelectObject(&mut ctx, hdc_thin3, pen);
+            assert!(Arc(&mut ctx, hdc_thin3, 0, 0, 3, 20, 3, 10, 3, 10));
+            assert_eq!(GetPixel(&mut ctx, hdc_thin3, 1, 0), 0x0000_00ff);
+            assert_eq!(GetPixel(&mut ctx, hdc_thin3, 1, 19), 0x0000_00ff);
+
+            // Four cardinal quarter-arcs (+X -> +Y -> -X -> -Y -> +X) XOR'd together must cover
+            // the exact 52-pixel circle with zero overlaps and zero gaps (including exact -Y pole).
+            let hdc_q = dib_dc(&mut ctx, 0x5_c000, 20, 20);
+            SelectObject(&mut ctx, hdc_q, white_pen);
+            gdi32::SetROP2(&mut ctx, hdc_q, Ok(gdi32::R2::XORPEN));
+            assert!(Arc(&mut ctx, hdc_q, 0, 0, 20, 20, 20, 10, 10, 0));
+            assert!(Arc(&mut ctx, hdc_q, 0, 0, 20, 20, 10, 0, 0, 10));
+            assert!(Arc(&mut ctx, hdc_q, 0, 0, 20, 20, 0, 10, 10, 20));
+            assert!(Arc(&mut ctx, hdc_q, 0, 0, 20, 20, 10, 20, 20, 10));
+            let mut q_20 = std::collections::BTreeSet::new();
+            for y in 0..20i32 {
+                for x in 0..20i32 {
+                    if GetPixel(&mut ctx, hdc_q, x, y) == 0x00ff_ffff {
+                        q_20.insert((x, y));
+                    }
+                }
+            }
+            assert_eq!(
+                q_20, expected_20,
+                "four cardinal quarter-arcs XOR'd must form the exact 52-pixel circle"
             );
 
             SelectObject(&mut ctx, hdc, old_pen);

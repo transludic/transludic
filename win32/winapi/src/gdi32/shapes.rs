@@ -364,6 +364,12 @@ fn zingl_ellipse_quadrant(w: i64, h: i64) -> Option<Vec<(i64, i64)>> {
             err = err.saturating_add(dy);
         }
     }
+    // Tall/thin ellipses (w < h) reach stop_x before y reaches h - 1; complete the vertical tip.
+    let end_y = h.saturating_sub(1);
+    let last_y = out.last().map_or(y.saturating_sub(1), |&(_, ly)| ly);
+    for ty in last_y.saturating_add(1)..=end_y {
+        out.push((stop_x, ty));
+    }
     Some(out)
 }
 
@@ -453,7 +459,11 @@ pub fn RoundRect(
     // Precompute exact per-row horizontal inset for the top/bottom corner rows from the
     // integer ellipse quadrant so interior brush fills stay strictly inside the rounded corners.
     let half_h = usize::try_from(eh >> 1).unwrap_or(0);
-    let mut row_insets = vec![ew >> 1; half_h];
+    let mut row_insets = Vec::new();
+    if row_insets.try_reserve_exact(half_h).is_err() {
+        return false;
+    }
+    row_insets.resize(half_h, ew >> 1);
     for &(qx, qy) in &quad {
         let dy = eh.saturating_sub(1).saturating_sub(qy);
         if let Ok(idx) = usize::try_from(dy)
@@ -567,7 +577,10 @@ pub fn RoundRect(
         }
     }
     // Deduplicate any consecutive coincident points so stroke_segment never double-plots.
-    let mut clean: Vec<POINT> = Vec::with_capacity(ring.len());
+    let mut clean: Vec<POINT> = Vec::new();
+    if clean.try_reserve(ring.len()).is_err() {
+        return false;
+    }
     for pt in ring {
         if clean.last().is_none_or(|p| p.x != pt.x || p.y != pt.y) {
             clean.push(pt);
@@ -643,7 +656,7 @@ fn ellipse_ray_index(rel: &[(i64, i64)], dx: i64, dy: i64) -> usize {
     let neg_dy = dy128.saturating_neg();
     if dx128 >= 0 {
         for (k, &(rx, ry)) in rel.iter().enumerate() {
-            if i128::from(rx).saturating_mul(neg_dy) <= i128::from(ry).saturating_mul(dx128) {
+            if i128::from(rx).saturating_mul(neg_dy) < i128::from(ry).saturating_mul(dx128) {
                 return n.saturating_mul(4).saturating_sub(k);
             }
         }
@@ -651,7 +664,7 @@ fn ellipse_ray_index(rel: &[(i64, i64)], dx: i64, dy: i64) -> usize {
     }
     let neg_dx = dx128.saturating_neg();
     for (k, &(rx, ry)) in rel.iter().enumerate() {
-        if i128::from(rx).saturating_mul(neg_dy) < i128::from(ry).saturating_mul(neg_dx) {
+        if i128::from(rx).saturating_mul(neg_dy) <= i128::from(ry).saturating_mul(neg_dx) {
             return n.saturating_mul(2).saturating_add(k);
         }
     }
@@ -737,10 +750,13 @@ pub fn Arc(
     }
     let half_w = w >> 1;
     let half_h = h >> 1;
-    let rel: Vec<(i64, i64)> = quad
-        .iter()
-        .map(|&(qx, qy)| (qx.saturating_sub(half_w), qy.saturating_sub(half_h)))
-        .collect();
+    let mut rel: Vec<(i64, i64)> = Vec::new();
+    if rel.try_reserve_exact(n).is_err() {
+        return false;
+    }
+    for &(qx, qy) in &quad {
+        rel.push((qx.saturating_sub(half_w), qy.saturating_sub(half_h)));
+    }
 
     let total = n.saturating_mul(4);
     let left_i64 = i64::from(rect.left);
