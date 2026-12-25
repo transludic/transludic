@@ -394,6 +394,8 @@ mod tests_dialog_extra;
 #[cfg(test)]
 mod tests_dlgdir;
 #[cfg(test)]
+mod tests_key_name;
+#[cfg(test)]
 mod tests_listbox_fixes;
 #[cfg(test)]
 mod tests_load_accel_a;

@@ -2,7 +2,7 @@
 use runtime::Context;
 
 use super::*;
-use crate::{Ptr, RECT, stub};
+use crate::Ptr;
 
 // Wine: dlls/win32u/sysparams.c get_system_metrics (the values: system_metric's table)
 #[win32_derive::dllexport]

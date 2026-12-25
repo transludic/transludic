@@ -1188,6 +1188,178 @@ pub fn MapVirtualKeyExA(ctx: &mut Context, uCode: u32, uMapType: u32, _dwhkl: u3
     MapVirtualKeyA(ctx, uCode, uMapType)
 }
 
+/// MapVirtualKeyExW: MapVirtualKeyW, for the one (US) layout there is.
+// Wine: dlls/user32/input.c MapVirtualKeyExW
+#[win32_derive::dllexport]
+pub fn MapVirtualKeyExW(ctx: &mut Context, uCode: u32, uMapType: u32, _dwhkl: u32) -> u32 {
+    MapVirtualKeyW(ctx, uCode, uMapType)
+}
+
+/// US keyboard key names by scancode (extended flag in bit 8).
+// Wine: dlls/win32u/input.c key_names, key_names_ext, NtUserGetKeyNameText
+fn key_name_for_lparam(lparam: i32) -> Option<&'static str> {
+    let raw = lparam as u32;
+    let sc = (raw >> 16) & 0xff;
+    let ext = raw & (1 << 24) != 0;
+    let dont_care = raw & (1 << 25) != 0;
+    let sc = if dont_care && sc == 0x36 { 0x2a } else { sc };
+    if ext && !dont_care {
+        return match sc {
+            0x1c => Some("Num Enter"),
+            0x1d => Some("Right Ctrl"),
+            0x35 => Some("Num /"),
+            0x37 => Some("Prnt Scrn"),
+            0x38 => Some("Right Alt"),
+            0x45 => Some("Num Lock"),
+            0x46 => Some("Break"),
+            0x47 => Some("Home"),
+            0x48 => Some("Up"),
+            0x49 => Some("Page Up"),
+            0x4b => Some("Left"),
+            0x4d => Some("Right"),
+            0x4f => Some("End"),
+            0x50 => Some("Down"),
+            0x51 => Some("Page Down"),
+            0x52 => Some("Insert"),
+            0x53 => Some("Delete"),
+            0x5b => Some("Left Windows"),
+            0x5c => Some("Right Windows"),
+            0x5d => Some("Application"),
+            _ => None,
+        };
+    }
+    match sc {
+        0x01 => Some("Esc"),
+        0x02 => Some("1"),
+        0x03 => Some("2"),
+        0x04 => Some("3"),
+        0x05 => Some("4"),
+        0x06 => Some("5"),
+        0x07 => Some("6"),
+        0x08 => Some("7"),
+        0x09 => Some("8"),
+        0x0a => Some("9"),
+        0x0b => Some("0"),
+        0x0c => Some("-"),
+        0x0d => Some("="),
+        0x0e => Some("Backspace"),
+        0x0f => Some("Tab"),
+        0x10 => Some("Q"),
+        0x11 => Some("W"),
+        0x12 => Some("E"),
+        0x13 => Some("R"),
+        0x14 => Some("T"),
+        0x15 => Some("Y"),
+        0x16 => Some("U"),
+        0x17 => Some("I"),
+        0x18 => Some("O"),
+        0x19 => Some("P"),
+        0x1a => Some("["),
+        0x1b => Some("]"),
+        0x1c => Some("Enter"),
+        0x1d => Some("Ctrl"),
+        0x1e => Some("A"),
+        0x1f => Some("S"),
+        0x20 => Some("D"),
+        0x21 => Some("F"),
+        0x22 => Some("G"),
+        0x23 => Some("H"),
+        0x24 => Some("J"),
+        0x25 => Some("K"),
+        0x26 => Some("L"),
+        0x27 => Some(";"),
+        0x28 => Some("'"),
+        0x29 => Some("`"),
+        0x2a => Some("Shift"),
+        0x2b => Some("\\"),
+        0x2c => Some("Z"),
+        0x2d => Some("X"),
+        0x2e => Some("C"),
+        0x2f => Some("V"),
+        0x30 => Some("B"),
+        0x31 => Some("N"),
+        0x32 => Some("M"),
+        0x33 => Some(","),
+        0x34 => Some("."),
+        0x35 => Some("/"),
+        0x36 => Some("Right Shift"),
+        0x37 => Some("Num *"),
+        0x38 => Some("Alt"),
+        0x39 => Some("Space"),
+        0x3a => Some("Caps Lock"),
+        0x3b => Some("F1"),
+        0x3c => Some("F2"),
+        0x3d => Some("F3"),
+        0x3e => Some("F4"),
+        0x3f => Some("F5"),
+        0x40 => Some("F6"),
+        0x41 => Some("F7"),
+        0x42 => Some("F8"),
+        0x43 => Some("F9"),
+        0x44 => Some("F10"),
+        0x45 => Some("Pause"),
+        0x46 => Some("Scroll Lock"),
+        0x47 => Some("Num 7"),
+        0x48 => Some("Num 8"),
+        0x49 => Some("Num 9"),
+        0x4a => Some("Num -"),
+        0x4b => Some("Num 4"),
+        0x4c => Some("Num 5"),
+        0x4d => Some("Num 6"),
+        0x4e => Some("Num +"),
+        0x4f => Some("Num 1"),
+        0x50 => Some("Num 2"),
+        0x51 => Some("Num 3"),
+        0x52 => Some("Num 0"),
+        0x53 => Some("Num Del"),
+        0x57 => Some("F11"),
+        0x58 => Some("F12"),
+        _ => None,
+    }
+}
+
+/// Wine: dlls/user32/input.c GetKeyNameTextA -> NtUserGetKeyNameText.
+#[win32_derive::dllexport]
+pub fn GetKeyNameTextA(ctx: &mut Context, lParam: i32, lpString: u32, cchSize: i32) -> i32 {
+    if lpString == 0 || cchSize <= 0 {
+        return 0;
+    }
+    let Some(name) = key_name_for_lparam(lParam) else {
+        return 0;
+    };
+    let bytes = name.as_bytes();
+    let n = bytes.len().min((cchSize as usize).saturating_sub(1));
+    let mut out = Vec::with_capacity(n.saturating_add(1));
+    out.extend_from_slice(bytes.get(..n).unwrap_or(&[]));
+    out.push(0);
+    if !crate::guest::write_user(&mut ctx.memory, lpString, &out) {
+        return 0;
+    }
+    n as i32
+}
+
+/// Wine: dlls/user32/input.c GetKeyNameTextW -> NtUserGetKeyNameText.
+#[win32_derive::dllexport]
+pub fn GetKeyNameTextW(ctx: &mut Context, lParam: i32, lpString: u32, cchSize: i32) -> i32 {
+    if lpString == 0 || cchSize <= 0 {
+        return 0;
+    }
+    let Some(name) = key_name_for_lparam(lParam) else {
+        return 0;
+    };
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let n = units.len().min((cchSize as usize).saturating_sub(1));
+    let mut out = Vec::with_capacity(n.saturating_add(1).saturating_mul(2));
+    for u in units.get(..n).unwrap_or(&[]) {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out.extend_from_slice(&[0, 0]);
+    if !crate::guest::write_user(&mut ctx.memory, lpString, &out) {
+        return 0;
+    }
+    n as i32
+}
+
 /// No character for this shift state (the keyboard tables' WCH_NONE).
 const WCH_NONE: u16 = 0xf000;
 
