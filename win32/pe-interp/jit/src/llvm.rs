@@ -325,6 +325,9 @@ struct Links<'a> {
     ro_ranges: &'a [std::ops::Range<u32>],
     /// The text is for wasm alone (`Indirect::wasm`).
     wasm: bool,
+    /// Flat-DOS Mode X (`tc --vga-planar`, issue #2852): guard guest memory accesses against
+    /// `0xA0000..0xB0000` when `@tcir_vga_planar_active != 0`.
+    vga_planar: bool,
     /// A chunk of a split function enters its siblings by tail calls (llvm_chunk.rs): only in
     /// the text for a target that has them.
     chunk_tail: bool,
@@ -350,6 +353,10 @@ pub(crate) enum Shared {
     /// from then on (runtime interrupt.rs ATOMIC_LOCKED), and no loop waits for it to change: a
     /// read before the loop is as good as one in it.
     Parallel,
+    /// `tcir_vga_planar_active`: Mode X planar video memory is active (runtime vga_planar.rs
+    /// `ACTIVE`). Checked only on the cold path when a flat-DOS `--vga-planar` access falls
+    /// inside `0xA0000..0xB0000`.
+    VgaPlanarActive,
 }
 
 /// The load of a shared word: its instruction, up to the metadata.
@@ -372,12 +379,19 @@ pub(crate) fn shared_load(word: Shared, wasm: bool) -> &'static str {
         (Shared::Requests, true) => "load volatile i32, ptr @tcir_safepoint_requests, align 4",
         (Shared::Parallel, false) => "load atomic i8, ptr @tcir_parallel monotonic, align 1",
         (Shared::Parallel, true) => "load volatile i8, ptr @tcir_parallel, align 1",
+        (Shared::VgaPlanarActive, false) => {
+            "load atomic i8, ptr @tcir_vga_planar_active monotonic, align 1"
+        }
+        (Shared::VgaPlanarActive, true) => "load volatile i8, ptr @tcir_vga_planar_active, align 1",
     }
 }
 
 struct Lx<'a> {
     /// The text is for wasm alone (`Indirect::wasm`).
     wasm: bool,
+    /// Flat-DOS Mode X (`--vga-planar`, issue #2852): guard guest memory accesses overlapping
+    /// `0xA0000..0xB0000`. Always false for Win32 and non-planar DOS modules.
+    vga_planar: bool,
     depths: Option<&'a HashMap<u32, usize>>,
     depth: Option<usize>,
     bad_depth: bool,
@@ -909,6 +923,11 @@ impl Lx<'_> {
                         "  {me}yw = load i64, ptr %fslot_{}, align 8\n  {me}y = bitcast i64 {me}yw to double",
                         slot.id
                     );
+                } else if self.vga_may_hit(a, 8) {
+                    let tag = self.frame.of(self.at);
+                    let ro = self.ro_load_tag(a, 8);
+                    self.vga_load_i64(a, me, &format!("{me}yw"), false, "", &tag, &ro);
+                    let _ = writeln!(self.body, "  {me}y = bitcast i64 {me}yw to double");
                 } else {
                     let p = self.guest_ptr(a, me, true);
                     let tag = self.frame.of(self.at);
@@ -1173,9 +1192,31 @@ impl Lx<'_> {
                     }
                     return;
                 }
-                let p = self.guest_ptr(addr, me, true);
                 let vol = self.guest_volatile();
                 let tag = self.frame.of(self.at);
+                if self.vga_may_hit(addr, 8) {
+                    if load {
+                        let ro = self.ro_load_tag(addr, 8);
+                        self.vga_load_i64(addr, me, &format!("{me}dw"), false, vol, &tag, &ro);
+                        let _ = writeln!(self.body, "  {me}d = bitcast i64 {me}dw to double");
+                        if let Some(d) = self.depth {
+                            self.bad_depth |= d >= 8;
+                            let _ = writeln!(self.body, "  store double {me}d, ptr %f{d}, align 8");
+                            self.depth = Some(d + 1);
+                        } else {
+                            self.x87_push(&format!("{me}d"), &format!("{me}_"));
+                        }
+                    } else {
+                        self.st_ptr(0, &format!("{me}st"));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}d = load double, ptr {me}st, align 8\n  {me}dw = bitcast double {me}d to i64"
+                        );
+                        self.vga_store_i64(addr, &format!("{me}dw"), me, false, vol, &tag);
+                    }
+                    return;
+                }
+                let p = self.guest_ptr(addr, me, true);
                 let src = if load { vol } else { "" };
                 let ro = if load { self.ro_load_tag(addr, 8) } else { "" };
                 let from = if load {
@@ -2152,7 +2193,7 @@ impl Lx<'_> {
         let mut products = None;
         let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
         let saved_fold = std::mem::take(&mut self.fold);
-        if self.can_write_addr_cache() && self.guest_volatile().is_empty() {
+        if self.can_write_addr_cache() && self.guest_volatile().is_empty() && !self.vga_planar {
             let mut blocked = std::collections::HashSet::new();
             if let Some(sig) = self.values
                 && self.bi == sig.entry
@@ -2645,6 +2686,16 @@ impl Lx<'_> {
                                 self.body,
                                 "  {me} = call i32 @tcir_cmpxchg(ptr %st, i32 {size}, i32 {a}, i32 {e}, i32 {n})"
                             );
+                        } else if self.vga_may_hit(*addr, u32::from(*size)) {
+                            let t = ["", "i8", "i16", "", "i32"][*size as usize];
+                            self.vga_load_scalar(*addr, *size, &me, "", "", "");
+                            let old = if *size == 4 {
+                                format!("  {me} = add i32 {me}l, 0")
+                            } else {
+                                format!("  {me} = zext {t} {me}l to i32")
+                            };
+                            let _ = writeln!(self.body, "{old}\n  {me}c = icmp eq i32 {me}, {e}");
+                            self.vga_store_on(*addr, *size, &me, &n);
                         } else {
                             let t = ["", "i8", "i16", "", "i32"][*size as usize];
                             let (new, old) = if *size == 4 {
@@ -2684,6 +2735,10 @@ impl Lx<'_> {
                                 self.body,
                                 "  {me}t = call i64 @tcir_cmpxchg8b(ptr %st, i32 {a}, i64 {me}e, i64 {me}n)"
                             );
+                        } else if self.vga_may_hit(*addr, 8) {
+                            self.vga_load_i64(*addr, &me, &format!("{me}t"), false, "", "", "");
+                            let _ = writeln!(self.body, "  {me}c = icmp eq i64 {me}t, {me}e");
+                            self.vga_store_on(*addr, 8, &me, &format!("{me}n"));
                         } else {
                             let _ = writeln!(
                                 self.body,
@@ -2804,22 +2859,37 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "{w}");
                     }
                     Op::Load128(addr) | Op::Store128(addr, _) => {
-                        let p = self.wide_ptr(*addr, &me);
                         let vol = self.guest_volatile();
                         let tag = self.frame.of(v);
-                        if let Op::Store128(_, lanes) = op {
-                            let values = lanes.map(|v| self.val(v));
-                            let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
-                            let _ = writeln!(
-                                self.body,
-                                "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
-                            );
+                        if self.vga_may_hit(*addr, 16) {
+                            if let Op::Store128(_, lanes) = op {
+                                let values = lanes.map(|v| self.val(v));
+                                let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
+                                self.vga_store_v4i32(*addr, &vec, &me, vol, &tag);
+                            } else {
+                                let ro = self.ro_load_tag(*addr, 16);
+                                self.vga_load_v4i32(*addr, &me, vol, &tag, &ro);
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {me} = extractelement <4 x i32> {me}v, i32 0"
+                                );
+                            }
                         } else {
-                            let ro = self.ro_load_tag(*addr, 16);
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <4 x i32> {me}v, i32 0"
-                            );
+                            let p = self.wide_ptr(*addr, &me);
+                            if let Op::Store128(_, lanes) = op {
+                                let values = lanes.map(|v| self.val(v));
+                                let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
+                                let _ = writeln!(
+                                    self.body,
+                                    "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
+                                );
+                            } else {
+                                let ro = self.ro_load_tag(*addr, 16);
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                                );
+                            }
                         }
                     }
                     Op::Store64(addr, lanes) => {
@@ -2838,6 +2908,11 @@ impl Lx<'_> {
                                     slot.id
                                 );
                             }
+                        } else if self.vga_may_hit(*addr, 8) {
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            let _ = writeln!(self.body, "  {me}w = bitcast <2 x i32> {vec} to i64");
+                            self.vga_store_i64(*addr, &format!("{me}w"), &me, true, vol, &tag);
                         } else {
                             let p = self.wide_ptr(*addr, &me);
                             let vol = self.guest_volatile();
@@ -2854,6 +2929,15 @@ impl Lx<'_> {
                                 self.body,
                                 "  {me}w = load i64, ptr %fslot_{}, align 8\n  {me}v = bitcast i64 {me}w to <2 x i32>\n  {me} = extractelement <2 x i32> {me}v, i32 0",
                                 slot.id
+                            );
+                        } else if self.vga_may_hit(*addr, 8) {
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            let ro = self.ro_load_tag(*addr, 8);
+                            self.vga_load_i64(*addr, &me, &format!("{me}w"), true, vol, &tag, &ro);
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}v = bitcast i64 {me}w to <2 x i32>\n  {me} = extractelement <2 x i32> {me}v, i32 0"
                             );
                         } else {
                             let p = self.wide_ptr(*addr, &me);
@@ -2881,6 +2965,11 @@ impl Lx<'_> {
                                 "  {me}l = load {t}, ptr %fslot_{}, align {}",
                                 slot.id, slot.size
                             );
+                        } else if self.vga_may_hit(*addr, u32::from(*size)) {
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            let ro = self.ro_load_tag(*addr, u32::from(*size));
+                            self.vga_load_scalar(*addr, *size, &me, vol, &tag, &ro);
                         } else {
                             let p = self.guest_ptr(*addr, &me, false);
                             let vol = self.guest_volatile();
@@ -2940,6 +3029,10 @@ impl Lx<'_> {
                                     slot.id
                                 );
                             }
+                        } else if self.vga_may_hit(*addr, u32::from(*size)) {
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            self.vga_store_scalar(*addr, *size, &x, &me, vol, &tag);
                         } else {
                             let p = self.guest_ptr(*addr, &me, false);
                             let vol = self.guest_volatile();
@@ -3533,10 +3626,19 @@ impl Lx<'_> {
         let esp = self.val(c.exit.state[6]);
         let _ = writeln!(self.body, "  {me}sp = sub i32 {esp}, 4");
         let slot = self.return_slot(c.exit.state[6], &me);
-        let _ = writeln!(
-            self.body,
-            "  store i32 {next}, ptr {slot}, align 1, !tbaa !4"
-        );
+        if self.vga_planar {
+            self.vga_store_raw_u32(
+                &format!("{me}sp"),
+                &next.to_string(),
+                &format!("{me}ret"),
+                &slot,
+            );
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  store i32 {next}, ptr {slot}, align 1, !tbaa !4"
+            );
+        }
         if fast.is_none() {
             self.store_state(param_off(6), &format!("{me}sp"));
         }
@@ -4796,9 +4898,22 @@ pub fn module_tc_addressed(
     depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
     addresses: Addresses,
 ) -> String {
+    module_tc_dos_planar(regions, resolve, native_sse, depths, addresses, false)
+}
+
+/// As `module_tc_addressed`, with optional flat-DOS `vga_planar` (Mode X) guards.
+pub fn module_tc_dos_planar(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    native_sse: bool,
+    depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
+    addresses: Addresses,
+    vga_planar: bool,
+) -> String {
     let links = Links {
         depths,
         addresses,
+        vga_planar,
         ..Links::default()
     };
     check::module(module_tc_inner(regions, resolve, native_sse, &[], links))
@@ -4925,6 +5040,7 @@ pub fn module_tc_linked(
         addresses: plan.addresses,
         ro_ranges: &plan.ro_ranges,
         wasm: plan.wasm,
+        vga_planar: plan.vga_planar,
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
         ..Links::default()
@@ -5152,6 +5268,7 @@ pub fn module_tc_body(
         addresses: plan.addresses,
         ro_ranges: &plan.ro_ranges,
         wasm: plan.wasm,
+        vga_planar: plan.vga_planar,
         ..Links::default()
     };
     emit_linked(r, resolve, plan, row.arch == "x86_64", &[r], links)
@@ -5199,6 +5316,7 @@ fn module_tc_inner(
                 dead_returns: links.dead_returns,
                 addresses: links.addresses,
                 wasm: links.wasm,
+                vga_planar: links.vga_planar,
                 returns_flags: links.returns_flags,
                 ..Links::default()
             },
@@ -5394,6 +5512,9 @@ fn module_tc_inner(
     }
     if s.contains("@tcir_seg_bases") {
         s += "@tcir_seg_bases = external hidden global [8192 x i32]\n";
+    }
+    if s.contains("@tcir_vga_planar_active") {
+        s += "@tcir_vga_planar_active = external hidden global i8\n";
     }
     let limit = s.contains("@tcir_max_depth");
     if limit || (links.row.is_some() && s.contains("!tbaa !9")) {
@@ -6397,9 +6518,13 @@ fn emit_with<'a>(
             );
         }
     }
+    let vga_planar = links.vga_planar && r.dos;
     // A recursive call folded into a loop enters the function without flags: never one that
     // reads its caller's.
-    let folds = !r.split && !bodies_form && links.reads_flags.is_none_or(|m| !m.contains(&r.pc));
+    let folds = !vga_planar
+        && !r.split
+        && !bodies_form
+        && links.reads_flags.is_none_or(|m| !m.contains(&r.pc));
     let (recurrence, tail) = match mode {
         EntryMode::Primary(entry) if folds => {
             let plans = (recurrence::plan(r, entry), recurrence::tail(r, entry));
@@ -6474,7 +6599,7 @@ fn emit_with<'a>(
     };
     let repeated_divisor = native_sse.then(|| division::repeated_divisor(r)).flatten();
     let lookup_loop = match mode {
-        EntryMode::Primary(entry) if vmask == 0 => ranges::lookup_loop(r, entry),
+        EntryMode::Primary(entry) if vmask == 0 && !vga_planar => ranges::lookup_loop(r, entry),
         _ => None,
     };
     // A primary integer lookup can contain several already-unrolled
@@ -6482,6 +6607,7 @@ fn emit_with<'a>(
     let byte_latch = match mode {
         EntryMode::Primary(_)
             if vmask == 0
+                && !vga_planar
                 && !guarded_regs
                 && !borrowed_check
                 && !r.split
@@ -6494,14 +6620,14 @@ fn emit_with<'a>(
         _ => None,
     };
     let byte_bases = lookup_loop
-        .filter(|_| !guarded_regs && !borrowed_check)
+        .filter(|_| !guarded_regs && !borrowed_check && !vga_planar)
         .and_then(|edge| ranges::ByteBases::find(r, edge));
     let move_loop = match mode {
-        EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
+        EntryMode::Primary(_) if vmask == 0 && !vga_planar => conditional_move_loop(r),
         _ => None,
     };
     let exchange = match mode {
-        EntryMode::Primary(entry) if vmask == 0 && self_loop.is_none() => {
+        EntryMode::Primary(entry) if vmask == 0 && self_loop.is_none() && !vga_planar => {
             reduce::Exchange::find(r, entry)
         }
         _ => None,
@@ -6550,7 +6676,7 @@ fn emit_with<'a>(
         }
     }
     let mut link_slots = Vec::new();
-    let predict = tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Normal);
+    let predict = tc.is_some() && vmask == 0 && !vga_planar && matches!(mode, EntryMode::Normal);
     let live = if bodies_form {
         body::reachable(r, incoming.keys().copied().chain(copies..r.blocks.len()))
     } else {
@@ -6570,7 +6696,8 @@ fn emit_with<'a>(
     };
     let preserve_blocks: Vec<bool> = (0..r.blocks.len())
         .map(|bi| {
-            tc.is_some()
+            !vga_planar
+                && tc.is_some()
                 && (reduce::fill(&r.blocks[bi], bi as B).is_some()
                     || reduce::descending(&r.blocks[bi], bi as B).is_some())
         })
@@ -6592,19 +6719,22 @@ fn emit_with<'a>(
         }
     }
     let caller_saved_abi = links.row.is_some_and(|row| row.arch != "wasm32");
-    let frame = (links.frames.and_then(|f| f.get(&r.pc))).map(|f| {
-        frame::Words::new(
-            f,
-            r,
-            matches!(mode, EntryMode::OtherEntry),
-            bodies_form,
-            caller_saved_abi,
-            &live,
-            &preserve_blocks,
-            &skip_ops,
-            &polled,
-        )
-    });
+    let frame = (!vga_planar)
+        .then(|| links.frames.and_then(|f| f.get(&r.pc)))
+        .flatten()
+        .map(|f| {
+            frame::Words::new(
+                f,
+                r,
+                matches!(mode, EntryMode::OtherEntry),
+                bodies_form,
+                caller_saved_abi,
+                &live,
+                &preserve_blocks,
+                &skip_ops,
+                &polled,
+            )
+        });
     let enable_zext_phis = tc.is_some()
         && links.row.is_none_or(|row| row.arch != "wasm32")
         && values.is_none()
@@ -6746,6 +6876,7 @@ fn emit_with<'a>(
         );
         let mut lx = Lx {
             wasm: links.wasm,
+            vga_planar,
             depths,
             depth: depth_at(r.blocks[bi].pc),
             bad_depth: false,
@@ -7039,7 +7170,7 @@ fn emit_with<'a>(
         let _ = writeln!(out, "b{bi}:");
         let is_polled = polled.contains(&bi);
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
-        let wide = (!is_polled)
+        let wide = (!is_polled && !vga_planar)
             .then(|| tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc)))
             .flatten();
         let mut truncs = Vec::new();

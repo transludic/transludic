@@ -262,6 +262,9 @@ fn vector_copy(ops: &[Op], bi: usize) -> Option<(u32, u32, u32)> {
 
 impl Lx<'_> {
     pub(super) fn copy_vector_prefix(&mut self, ops: &[Op]) {
+        if self.vga_planar {
+            return;
+        }
         let Some((index, src, dst)) = vector_copy(ops, self.bi) else {
             return;
         };
@@ -354,6 +357,9 @@ impl Lx<'_> {
     }
 
     pub(super) fn scan_prefix(&mut self, to: B, args: &mut [String]) {
+        if self.vga_planar {
+            return;
+        }
         if self.tc.is_none() {
             return;
         }

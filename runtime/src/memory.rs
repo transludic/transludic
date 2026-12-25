@@ -309,7 +309,7 @@ impl<'a> Memory<'a> {
         self.check_access(addr);
         // Mode X: the VGA window reads the planes (vga_planar.rs; only with the feature).
         #[cfg(feature = "vga_planar")]
-        if crate::vga_planar::hit(addr) {
+        if crate::vga_planar::hit_range(addr, std::mem::size_of::<T>() as u32) {
             return self.read_planar(addr);
         }
         let addr = fold(addr);
@@ -332,7 +332,7 @@ impl<'a> Memory<'a> {
         self.check_access(addr);
         // Mode X: the VGA window writes the planes (vga_planar.rs; only with the feature).
         #[cfg(feature = "vga_planar")]
-        if crate::vga_planar::hit(addr) {
+        if crate::vga_planar::hit_range(addr, std::mem::size_of::<T>() as u32) {
             crate::vga_planar::write_bytes(addr, val.as_bytes(), self.bytes);
             return;
         }

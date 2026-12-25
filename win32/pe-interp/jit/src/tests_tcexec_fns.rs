@@ -346,6 +346,8 @@ pub(crate) struct Dos {
     /// compiled code. False: it doesn't have one of the instructions, and the compiled run has
     /// the hooks' oracle alone (which gets that run's end twice).
     pub interp: bool,
+    /// Lower with flat-DOS Mode X (`--vga-planar`) guards on guest memory accesses.
+    pub vga_planar: bool,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -700,6 +702,12 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_locked", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
     ("tcir_port_in", "i32", &["i32"]),
     ("tcir_dos", "i32", &["ptr", "i32", "i32", "i32"]),
+    ("tcir_vga_read_1", "i32", &["ptr", "i32"]),
+    ("tcir_vga_read_2", "i32", &["ptr", "i32"]),
+    ("tcir_vga_read_4", "i32", &["ptr", "i32"]),
+    ("tcir_vga_write_1", "void", &["ptr", "i32", "i32"]),
+    ("tcir_vga_write_2", "void", &["ptr", "i32", "i32"]),
+    ("tcir_vga_write_4", "void", &["ptr", "i32", "i32"]),
     ("tcir_rep_movs", "void", &["ptr", "i32", "i32"]),
     ("tcir_rep_stos", "void", &["ptr", "i32"]),
     ("tcir_cmpxchg", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
@@ -755,6 +763,12 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_locked as *const () as usize,
         t::tcir_port_in as *const () as usize,
         runtime::tcir_dos::tcir_dos as *const () as usize,
+        runtime::tcir_dos::tcir_vga_read_1 as *const () as usize,
+        runtime::tcir_dos::tcir_vga_read_2 as *const () as usize,
+        runtime::tcir_dos::tcir_vga_read_4 as *const () as usize,
+        runtime::tcir_dos::tcir_vga_write_1 as *const () as usize,
+        runtime::tcir_dos::tcir_vga_write_2 as *const () as usize,
+        runtime::tcir_dos::tcir_vga_write_4 as *const () as usize,
         t::tcir_rep_movs as *const () as usize,
         t::tcir_rep_stos as *const () as usize,
         t::tcir_cmpxchg as *const () as usize,
@@ -1509,10 +1523,12 @@ fn check_form(
             .map(|i| i.near_branch32())
             .collect();
         dues.push(due.clone());
-        let formed = if f.dos.is_some() {
+        let formed = if let Some(d) = f.dos {
             let ds_moves = refs.iter().flat_map(|(_, v)| *v).any(front::loads_ds);
-            front::tcfn::form_dos(at, &refs, ds_moves)
-                .map(|f| f.with_due(due.into_iter().collect()))
+            front::tcfn::form_dos(at, &refs, ds_moves).map(|f| {
+                f.with_due(due.into_iter().collect())
+                    .with_vga_planar(d.vga_planar)
+            })
         } else {
             front::tcfn::form(at, &refs)
         };
@@ -1568,7 +1584,10 @@ fn check_form(
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
     let plain: Vec<u8> = refs.iter().map(|r| plain_fp(r)).collect();
-    let module = |sse| llvm::module_tc_addressed(&refs, &resolve, sse, Some(&depths), addresses);
+    let vga_planar = cases.iter().any(|f| f.dos.is_some_and(|d| d.vga_planar));
+    let module = |sse| {
+        llvm::module_tc_dos_planar(&refs, &resolve, sse, Some(&depths), addresses, vga_planar)
+    };
     // The call sites, by the address of the call.
     let mut predicted = std::collections::HashMap::new();
     for (at, targets) in predict {
@@ -1659,6 +1678,10 @@ fn check_form(
             (
                 "@tcir_seg_bases",
                 &raw const runtime::dos::SEG_BASES as usize,
+            ),
+            (
+                "@tcir_vga_planar_active",
+                &raw const runtime::vga_planar::ACTIVE as usize,
             ),
         ] {
             ll = ll.replace(

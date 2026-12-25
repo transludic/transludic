@@ -340,6 +340,9 @@ pub struct State {
     /// (store, target) pairs already warned about as holding no translated code: detect_smc
     /// runs twice with --functions (the 2nd gather), and warns once.
     pub smc_warned_stores: Vec<(u32, u32)>,
+    /// Flat-DOS Mode X (`tc --vga-planar`, `TC_VGA_PLANAR=1`, issue #2852): emit cold VGA planar
+    /// window guards in IR mode and emit `ir_mode_check!(dos planar ABI)`.
+    pub vga_planar: bool,
 }
 
 /// Instructions the program rewrites, not only in their operands: a store hits an opcode,
@@ -377,6 +380,7 @@ impl Default for State {
             smc_writable16: Default::default(),
             smc_baked_branches: Default::default(),
             smc_warned_stores: Default::default(),
+            vga_planar: false,
         }
     }
 }

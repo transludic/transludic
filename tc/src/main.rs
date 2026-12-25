@@ -143,6 +143,10 @@ struct Args {
     /// GetProcAddress (also TC_STRICT_STUBS=1)
     #[argh(switch)]
     strict_stubs: bool,
+    /// flat DOS: emit Mode X (vga_planar) cold-path window checks in IR mode so the crate builds
+    /// against runtime's vga_planar feature (also TC_VGA_PLANAR=1)
+    #[argh(switch)]
+    vga_planar: bool,
     /// with --layout: write a report of the program's unimplemented and stub imports and
     /// whether its code reaches them (<layout stem>.txt and .json) to this directory and exit
     /// (--exe is ignored; see tc/src/stubreport.rs)
@@ -163,6 +167,8 @@ fn run() -> anyhow::Result<()> {
 
     let mut state = tc::State::default();
 
+    state.vga_planar =
+        args.vga_planar || std::env::var("TC_VGA_PLANAR").is_ok_and(|v| !v.is_empty() && v != "0");
     if let Some(path) = &args.symbols_csv {
         state.load_symbols(std::fs::File::open(path)?)?;
     }

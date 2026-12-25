@@ -128,6 +128,12 @@ pub const ROWS: &[Row] = &[
     // Another thread may take the turn; its registers are its own.
     pure("tcir_spin"),
     guest("tcir_trap"),
+    pure("tcir_vga_read_1"),
+    pure("tcir_vga_read_2"),
+    pure("tcir_vga_read_4"),
+    pure("tcir_vga_write_1"),
+    pure("tcir_vga_write_2"),
+    pure("tcir_vga_write_4"),
     pure("tcir_x87"),
     pure("tcir_xchg"),
 ];

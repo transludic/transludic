@@ -17,6 +17,10 @@ pub struct Indirect<'a> {
     /// The text is for wasm alone (tc --target wasm): shared words are read with plain loads
     /// (`shared_load`). Off, it does for every target.
     pub wasm: bool,
+    /// Flat-DOS Mode X (`tc --vga-planar`, issue #2852): guard guest memory accesses against the
+    /// `0xA0000..0xB0000` VGA planar window when `@tcir_vga_planar_active != 0`. Off for all
+    /// Win32 and non-planar DOS modules (zero extra IR).
+    pub vga_planar: bool,
     /// tc's Rust-mode plans, indexed by function and then block PC.
     pub depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
     pub(super) sites: HashMap<u32, Sites<'a>>,

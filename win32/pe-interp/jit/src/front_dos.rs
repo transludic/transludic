@@ -26,6 +26,9 @@ pub struct DosForm {
     ds_moves: bool,
     /// The blocks that serve a requested interrupt before they run: tc's loop heads.
     due: HashSet<u32>,
+    /// VGA planar (mode X) video memory at 0xA0000..0xB0000 may be active (issue #2852):
+    /// do not forward stores to subsequent loads when the address can overlap the window.
+    pub(super) vga_planar: bool,
 }
 
 impl DosForm {
@@ -33,6 +36,7 @@ impl DosForm {
         DosForm {
             ds_moves,
             due: HashSet::new(),
+            vga_planar: false,
         }
     }
 
@@ -46,6 +50,14 @@ impl Formed {
     pub fn with_due(mut self, heads: HashSet<u32>) -> Self {
         if let Some(d) = &mut self.dos {
             d.due = heads;
+        }
+        self
+    }
+
+    /// Enable VGA planar (mode X) memory semantics during front-end lowering (issue #2852).
+    pub fn with_vga_planar(mut self, on: bool) -> Self {
+        if let Some(d) = &mut self.dos {
+            d.vga_planar = on;
         }
         self
     }
