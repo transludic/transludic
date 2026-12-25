@@ -57,41 +57,78 @@ fn finish_in_place_user_info(
 
 const HEAP_USER_FLAGS_MASK: u32 = 0x0e00;
 
-fn wait_heap_unlocked(tid: u32, heap: u32) {
-    if LOCKED_HEAPS.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return;
+#[cold]
+#[inline(never)]
+fn clear_user_flags(heap_addr: u32, block_addr: u32) {
+    USER_FLAGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(heap_addr, block_addr));
+}
+
+/// Acquire `hHeap`'s per-heap guard and ensure no other thread currently holds `HeapLock(hHeap)`
+/// (H143). Checking `LOCKED_HEAPS` AFTER taking the per-heap guard closes the TOCTOU window
+/// between `HeapLock` and `HeapAlloc`/`HeapFree`/`HeapReAlloc` while keeping a single load on the
+/// unlocked fast path.
+#[inline(always)]
+fn lock_for_op(tid: u32, hHeap: HANDLE, no_serialize: bool) -> Option<crate::heap::Guard> {
+    let heap = locked(hHeap)?;
+    if no_serialize || LOCKED_HEAPS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Some(heap);
     }
-    let no_ser = locked(heap).is_none_or(|h| h.no_serialize());
-    if no_ser {
-        return;
+    lock_for_op_slow(tid, hHeap, heap)
+}
+
+#[cold]
+#[inline(never)]
+fn lock_for_op_slow(
+    tid: u32,
+    hHeap: HANDLE,
+    mut heap: crate::heap::Guard,
+) -> Option<crate::heap::Guard> {
+    loop {
+        if heap.no_serialize() {
+            return Some(heap);
+        }
+        let ready = {
+            let locks = HEAP_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            locks.get(&hHeap).is_none_or(|&(owner, _)| owner == tid)
+        };
+        if ready {
+            return Some(heap);
+        }
+        // Drop the per-heap guard before blocking so the `HeapLock` owner can operate on the heap
+        // and call `HeapUnlock`.
+        drop(heap);
+        let _ = crate::gil::wait_until(
+            None,
+            || {
+                let locks = HEAP_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+                locks
+                    .get(&hHeap)
+                    .is_none_or(|&(owner, _)| owner == tid)
+                    .then_some(())
+            },
+            || None,
+        );
+        heap = locked(hHeap)?;
     }
-    let ready = || {
-        let locks = HEAP_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        locks.get(&heap).is_none_or(|&(owner, _)| owner == tid)
-    };
-    if ready() {
-        return;
-    }
-    let _ = crate::gil::wait_until(None, || ready().then_some(()), || None);
 }
 
 // Wine: dlls/kernelbase/memory.c HeapLock -> ntdll RtlLockHeap
 #[win32_derive::dllexport(nolock)]
 pub fn HeapLock(ctx: &mut Context, hHeap: HANDLE) -> bool {
-    let no_ser = {
-        let Some(heap) = locked(hHeap) else {
-            kernel32::set_last_error(ERROR_INVALID_HANDLE);
-            return false;
-        };
-        heap.no_serialize()
-    };
-    if no_ser {
-        return true;
-    }
     let tid = ctx.thread_id;
-    let try_acquire = || {
+    let try_acquire = || -> Option<bool> {
+        // Acquire the per-heap guard FIRST so any in-flight HeapAlloc/HeapFree/HeapReAlloc
+        // finishes before HeapLock returns, and `LOCKED_HEAPS`/`HEAP_LOCKS` are published before
+        // releasing the per-heap guard (H143).
+        let heap = locked(hHeap)?;
+        if heap.no_serialize() {
+            return Some(true);
+        }
         let mut locks = HEAP_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        match locks.get_mut(&hHeap) {
+        let acquired = match locks.get_mut(&hHeap) {
             Some(&mut (owner, ref mut count)) if owner == tid => {
                 *count = count.saturating_add(1);
                 true
@@ -102,29 +139,47 @@ pub fn HeapLock(ctx: &mut Context, hHeap: HANDLE) -> bool {
                 LOCKED_HEAPS.fetch_add(1, std::sync::atomic::Ordering::Release);
                 true
             }
-        }
+        };
+        drop(locks);
+        drop(heap);
+        Some(acquired)
     };
-    if !try_acquire() {
-        let _ = crate::gil::wait_until(None, || try_acquire().then_some(()), || None);
+    loop {
+        match try_acquire() {
+            None => {
+                kernel32::set_last_error(ERROR_INVALID_HANDLE);
+                return false;
+            }
+            Some(true) => return true,
+            Some(false) => {
+                let _ = crate::gil::wait_until(
+                    None,
+                    || {
+                        let locks = HEAP_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+                        locks
+                            .get(&hHeap)
+                            .is_none_or(|&(owner, _)| owner == tid)
+                            .then_some(())
+                    },
+                    || None,
+                );
+            }
+        }
     }
-    true
 }
 
 // Wine: dlls/kernelbase/memory.c HeapUnlock -> ntdll RtlUnlockHeap
 #[win32_derive::dllexport(nolock)]
 pub fn HeapUnlock(ctx: &mut Context, hHeap: HANDLE) -> bool {
-    let no_ser = {
+    let tid = ctx.thread_id;
+    let woke = {
         let Some(heap) = locked(hHeap) else {
             kernel32::set_last_error(ERROR_INVALID_HANDLE);
             return false;
         };
-        heap.no_serialize()
-    };
-    if no_ser {
-        return true;
-    }
-    let tid = ctx.thread_id;
-    let woke = {
+        if heap.no_serialize() {
+            return true;
+        }
         let mut locks = HEAP_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
         match locks.get_mut(&hHeap) {
             Some(&mut (owner, ref mut count)) if owner == tid => {
@@ -315,10 +370,11 @@ pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) 
 #[win32_derive::dllexport(nolock)]
 #[inline(always)]
 pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes: u32) -> u32 {
-    if !dwFlags.contains(HEAP_FLAGS::NO_SERIALIZE) {
-        wait_heap_unlocked(ctx.thread_id, hHeap);
-    }
-    let Some(heap) = locked(hHeap) else {
+    let Some(heap) = lock_for_op(
+        ctx.thread_id,
+        hHeap,
+        dwFlags.contains(HEAP_FLAGS::NO_SERIALIZE),
+    ) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
@@ -522,13 +578,13 @@ pub fn HeapFree(
     if lpMem.addr == 0 {
         return true;
     }
-    if dwFlags & 0x01 == 0 {
-        wait_heap_unlocked(ctx.thread_id, hHeap);
-    }
-    let Some(heap) = locked(hHeap) else {
+    let Some(heap) = lock_for_op(ctx.thread_id, hHeap, dwFlags & 0x01 != 0) else {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
+    // Read `has_padded` BEFORE `free_live`, which clears it when freeing the last padded block
+    // (H142). Unpadded heaps skip the process-global `USER_FLAGS` mutex completely.
+    let had_padded = heap.has_padded();
     // RtlFreeHeap -> unsafe_block_from_ptr: a pointer that isn't a live block of the heap (a
     // stray one, or one freed already: freeing it again would put it in its bin twice and hand
     // it out twice, issue 1813) is FALSE, ERROR_INVALID_PARAMETER, and nothing is freed.
@@ -536,10 +592,9 @@ pub fn HeapFree(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    USER_FLAGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(heap.addr, lpMem.addr));
+    if had_padded {
+        clear_user_flags(heap.addr, lpMem.addr);
+    }
     true
 }
 
@@ -724,10 +779,11 @@ pub fn HeapReAlloc(
         kernel32::set_last_error(if valid { 0 } else { ERROR_INVALID_HANDLE });
         return 0;
     }
-    if !dwFlags.contains(HEAP_FLAGS::NO_SERIALIZE) {
-        wait_heap_unlocked(ctx.thread_id, hHeap);
-    }
-    let Some(heap) = locked(hHeap) else {
+    let Some(heap) = lock_for_op(
+        ctx.thread_id,
+        hHeap,
+        dwFlags.contains(HEAP_FLAGS::NO_SERIALIZE),
+    ) else {
         kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
@@ -1014,6 +1070,180 @@ mod tests {
         heap.free(&mut mem, a);
         heap.free(&mut mem, b);
         heap.free(&mut mem, fence);
+    }
+
+    /// H142: `HeapFree` must skip the process-global `USER_FLAGS` mutex when the heap has no
+    /// padded (`HEAP_ADD_USER_INFO`) blocks, and must still clear `USER_FLAGS` when freeing the
+    /// last padded block (`has_padded` read before `free_live`).
+    #[test]
+    fn h142_heap_free_skips_user_flags_when_unpadded_and_clears_when_padded() {
+        crate::test_util::in_own_process_with_env(
+            concat!(
+                module_path!(),
+                "::h142_heap_free_skips_user_flags_when_unpadded_and_clears_when_padded"
+            ),
+            &[
+                ("THESEUS_THREADS", "parallel"),
+                ("THESEUS_STRICT_LOCKS", "1"),
+            ],
+            || {
+                use std::sync::{Arc, mpsc};
+                use std::time::Duration;
+
+                let mut ctx = crate::test_util::context_with(0x10_0000);
+                kernel32::init_state(0, 0..0);
+                kernel32::lock().process_heap = Heap::new(0x1_0000, 0x8_0000);
+                let h = kernel32::lock().process_heap.addr;
+
+                // 1. Unpadded block: HeapFree must NOT touch `USER_FLAGS` even while another
+                // thread holds `USER_FLAGS` locked.
+                let p = HeapAlloc(&mut ctx, h, HEAP_FLAGS::empty(), 64);
+                assert_ne!(p, 0);
+
+                let (held_tx, held_rx) = mpsc::channel();
+                let (rel_tx, rel_rx) = mpsc::channel();
+                let holder = std::thread::spawn(move || {
+                    let _g = USER_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+                    held_tx.send(()).unwrap();
+                    let _ = rel_rx.recv_timeout(Duration::from_secs(5));
+                });
+                held_rx.recv().unwrap();
+
+                let (done_tx, done_rx) = mpsc::channel();
+                let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let f2 = freed.clone();
+                let wmem = ctx.memory.unsafe_clone();
+                // Run HeapFree on a helper thread so we can detect blocking on USER_FLAGS
+                // cleanly without hanging the test.
+                let worker = std::thread::spawn(move || {
+                    let mut c = crate::test_util::context();
+                    c.memory = wmem;
+                    let ok = HeapFree(&mut c, h, 0, Ptr::new(p));
+                    f2.store(ok, std::sync::atomic::Ordering::Release);
+                    let _ = done_tx.send(());
+                });
+                let completed = done_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+                let _ = rel_tx.send(());
+                holder.join().unwrap();
+                worker.join().unwrap();
+                assert!(
+                    completed,
+                    "H142: HeapFree on unpadded heap blocked on global USER_FLAGS mutex"
+                );
+                assert!(freed.load(std::sync::atomic::Ordering::Acquire));
+
+                // 2. Padded block (only padded block in the heap): HeapFree must read `has_padded`
+                // BEFORE `free_live` clears it and remove `(h, q)` from `USER_FLAGS`.
+                let q = HeapAlloc(
+                    &mut ctx,
+                    h,
+                    HEAP_FLAGS::ADD_USER_INFO | HEAP_FLAGS::USER_FLAG1,
+                    64,
+                );
+                assert_ne!(q, 0);
+                assert_eq!(
+                    USER_FLAGS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&(h, q))
+                        .copied(),
+                    Some(HEAP_FLAGS::USER_FLAG1.bits())
+                );
+                assert!(HeapFree(&mut ctx, h, 0, Ptr::new(q)));
+                assert!(
+                    !USER_FLAGS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&(h, q)),
+                    "H142: HeapFree failed to remove freed padded block from USER_FLAGS"
+                );
+            },
+        );
+    }
+
+    /// H143: `HeapLock` must mutually exclude concurrent `HeapAlloc` / `HeapFree` from other
+    /// threads with no TOCTOU window between `LOCKED_HEAPS` and the per-heap guard.
+    #[test]
+    fn h143_heap_lock_excludes_concurrent_alloc_and_free() {
+        crate::test_util::in_own_process_with_env(
+            concat!(
+                module_path!(),
+                "::h143_heap_lock_excludes_concurrent_alloc_and_free"
+            ),
+            &[
+                ("THESEUS_THREADS", "parallel"),
+                ("THESEUS_STRICT_LOCKS", "1"),
+            ],
+            || {
+                use std::sync::{
+                    Arc, Barrier,
+                    atomic::{AtomicBool, Ordering},
+                };
+                use std::time::{Duration, Instant};
+
+                let mut ctx = crate::test_util::context_with(0x20_0000);
+                kernel32::init_state(0, 0..0);
+                kernel32::lock().process_heap = Heap::new(0x2_0000, 0x18_0000);
+                let h = kernel32::lock().process_heap.addr;
+
+                // Share the guest memory buffer across threads.
+                let stop = Arc::new(AtomicBool::new(false));
+                let done = Arc::new(AtomicBool::new(false));
+                const WORKERS: usize = 4;
+                let barrier = Arc::new(Barrier::new(WORKERS + 1));
+
+                let wd_done = done.clone();
+                std::thread::spawn(move || {
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_secs(15) {
+                        if wd_done.load(Ordering::Acquire) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    eprintln!("H143 watchdog fired after 15s!");
+                    std::process::abort();
+                });
+
+                let mut workers = Vec::with_capacity(WORKERS);
+                for w in 0..WORKERS {
+                    let wmem = ctx.memory.unsafe_clone();
+                    let s2 = stop.clone();
+                    let b2 = barrier.clone();
+                    workers.push(std::thread::spawn(move || {
+                        let mut c2 = crate::test_util::context();
+                        c2.memory = wmem;
+                        c2.thread_id = (w + 2) as u32;
+                        b2.wait();
+                        while !s2.load(Ordering::Relaxed) {
+                            let p = HeapAlloc(&mut c2, h, HEAP_FLAGS::empty(), 256);
+                            assert_ne!(p, 0);
+                            assert!(HeapFree(&mut c2, h, 0, Ptr::new(p)));
+                        }
+                    }));
+                }
+
+                ctx.thread_id = 1;
+                barrier.wait();
+                for iter in 0..2000u32 {
+                    assert!(HeapLock(&mut ctx, h));
+                    let (alloc0, _) = locked(h).unwrap().summary(&mut ctx.memory);
+                    std::thread::yield_now();
+                    let (alloc1, _) = locked(h).unwrap().summary(&mut ctx.memory);
+                    assert!(HeapUnlock(&mut ctx, h));
+                    assert_eq!(
+                        alloc0, alloc1,
+                        "H143 mutual exclusion violated on iter {iter}: allocated bytes changed from {alloc0} to {alloc1} while HeapLock was held"
+                    );
+                }
+
+                stop.store(true, Ordering::Relaxed);
+                for w in workers {
+                    w.join().unwrap();
+                }
+                done.store(true, Ordering::Release);
+            },
+        );
     }
 }
 
