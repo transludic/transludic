@@ -104,7 +104,7 @@ macro_rules! ir_mode_check {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR) without TC_TSO, which \
              don't do what the runtime feature tso-atomic adds to memory accesses; translate with \
-             TC_TSO=auto/on or translate without TC_IR."
+             TC_TSO=on or translate without TC_IR."
         );
     };
 }
@@ -156,7 +156,7 @@ macro_rules! ir_mode_check {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR) without TC_TSO, which \
              don't do what the runtime feature tso-atomic adds to memory accesses; translate with \
-             TC_TSO=auto/on or translate without TC_IR."
+             TC_TSO=on or translate without TC_IR."
         );
     };
     ($(tso)? $(dos $(planar)?)? $($abi:literal)?) => {

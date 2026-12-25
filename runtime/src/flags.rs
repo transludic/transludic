@@ -110,6 +110,24 @@ impl LFlags {
     pub fn to_flags(self) -> Flags {
         Flags::from_bits_retain(self.bits())
     }
+    /// Write the five arithmetic flags (`CF`, `PF`, `ZF`, `SF`, `OF`) into `dst`, preserving
+    /// `DF` and untracked bits (such as `ID`/`IF`). Used by flat-DOS functions that never write
+    /// `DF` so caller `DF` survives without carrying it through every function's locals.
+    #[inline(always)]
+    pub fn spill_arith(self, dst: &mut Flags) {
+        const ARITH: u32 = Flags::CF.bits()
+            | Flags::PF.bits()
+            | Flags::ZF.bits()
+            | Flags::SF.bits()
+            | Flags::OF.bits();
+        let kept = dst.bits() & !ARITH;
+        let arith = (self.cf as u32) * Flags::CF.bits()
+            | (self.pf as u32) * Flags::PF.bits()
+            | (self.zf as u32) * Flags::ZF.bits()
+            | (self.sf as u32) * Flags::SF.bits()
+            | (self.of as u32) * Flags::OF.bits();
+        *dst = Flags::from_bits_retain(kept | arith);
+    }
 }
 
 impl FlagSet for LFlags {
@@ -153,5 +171,24 @@ impl FlagSet for LFlags {
             && (b & Flags::DF.bits() == 0 || self.df)
             && (b & Flags::OF.bits() == 0 || self.of)
             && (self.rest & b & !TRACKED) == (b & !TRACKED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spill_arith_preserves_df_and_untracked_bits() {
+        let mut dst = Flags::DF | Flags::ID | Flags::CF | Flags::ZF;
+        let mut lf = LFlags::default();
+        lf.sf = true;
+        lf.of = true;
+        lf.df = false;
+        lf.spill_arith(&mut dst);
+        assert!(dst.contains(Flags::DF), "DF must be preserved");
+        assert!(dst.contains(Flags::ID), "untracked bits must be preserved");
+        assert!(dst.contains(Flags::SF) && dst.contains(Flags::OF));
+        assert!(!dst.contains(Flags::CF) && !dst.contains(Flags::ZF));
     }
 }

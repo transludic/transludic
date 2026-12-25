@@ -529,13 +529,29 @@ impl CodeGen<'_> {
         heads.get_or_insert_with(make).1.get(&addr).copied()
     }
 
-    /// What crosses calls and returns of the flags: nothing, by the ABI (SPILL_DF); in a flat
-    /// DOS program, all of them (asm helpers pass CF, see gen_prologue).
-    fn spill_flags(&self) -> &'static str {
-        if self.module.is_flat_dos() {
-            "ctx.cpu.flags = flags.to_flags();"
+    /// What crosses a flat-DOS call or return for `flags`:
+    /// - Arithmetic flags only when the callee/caller reads them (`arith_live`).
+    /// - `DF` only when this function can write `DF` (`mode.writes_df`).
+    /// When neither is needed, nothing is spilled so `ctx.cpu.flags`'s existing `DF` stays intact.
+    fn spill_flags_kind(&self, mode: &FnMode, arith_live: bool) -> &'static str {
+        if !self.module.is_flat_dos() {
+            return SPILL_DF;
+        }
+        match (arith_live, mode.writes_df) {
+            (true, true) => "ctx.cpu.flags = flags.to_flags();",
+            (true, false) => "flags.spill_arith(&mut ctx.cpu.flags);",
+            (false, true) => "ctx.cpu.flags.set(Flags::DF, flags.df);",
+            (false, false) => "",
+        }
+    }
+
+    /// Spill all flags for non-call/non-ret boundaries (syncs, tail jumps, interrupts, gaps):
+    /// flat-DOS functions that never write `DF` preserve `ctx.cpu.flags`'s `DF` bit.
+    fn spill_all_flags(&self, mode: &FnMode) -> &'static str {
+        if self.module.is_flat_dos() && !mode.writes_df {
+            "flags.spill_arith(&mut ctx.cpu.flags);"
         } else {
-            SPILL_DF
+            "ctx.cpu.flags = flags.to_flags();"
         }
     }
 }
@@ -612,7 +628,12 @@ fn needs_sync(text: &str) -> bool {
 /// Rewrite block-mode instruction text to operate on the function's local registers/flags
 /// (and MMX registers, when the function keeps them in locals; x87 arithmetic tests the
 /// function's `x87p` when `x87p`, see X87P_REFRESH).
+#[cfg(test)]
 pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool, x87p: bool) -> String {
+    localize_in(text, mmx, static_fpu, x87p, false)
+}
+
+fn localize_in(text: &str, mmx: bool, static_fpu: bool, x87p: bool, preserve_df: bool) -> String {
     let mut text = if mmx {
         text.replace("ctx.cpu.mmx", "mmx")
     } else {
@@ -672,8 +693,13 @@ pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool, x87p: bool) -> S
         };
         // A Context method may run other code (a flat DOS program's interrupt handler).
         let x87p = if x87p { X87P_REFRESH } else { "" };
+        let spill_flags = if preserve_df {
+            "flags.spill_arith(&mut ctx.cpu.flags);"
+        } else {
+            "ctx.cpu.flags = flags.to_flags();"
+        };
         return format!(
-            "regs.spill{w}(&mut ctx.{cpu}.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.{cpu}.regs); flags = LFlags::from_flags(ctx.cpu.flags);{x87p}\n"
+            "regs.spill{w}(&mut ctx.{cpu}.regs); {spill_flags}\n{text}regs.reload{w}(&ctx.{cpu}.regs); flags = LFlags::from_flags(ctx.cpu.flags);{x87p}\n"
         );
     }
     // A string op leaves DF in the Context (above), and nothing stores the flags at a call: the
@@ -1954,6 +1980,9 @@ struct FnMode {
     fpu: Option<FpuPlan>,
     /// Flags live at each block's start (flaglive); TC_FLAGS_LIVE=0 turns it off (all live).
     flags_in: HashMap<u32, u32>,
+    /// Flat DOS: whether the function reads or writes `DF` (split chunks count as both).
+    reads_df: bool,
+    writes_df: bool,
     /// Register masks (regmask.rs): the registers kept in locals, and the dirty ones at each
     /// call and ret. None: every spill and reload moves all eight.
     regs: Option<(u8, HashMap<u32, u8>)>,
@@ -1962,6 +1991,83 @@ struct FnMode {
     /// The function has x87 arithmetic, which tests the local `x87p` (X87P_REFRESH) rather than
     /// the control word in ctx (runtime fpu_pc.rs x87_add_p; deusex-web issue 2620).
     x87p: bool,
+}
+
+/// Whether function `f` reads or writes the direction flag (`DF`).
+/// Split chunks count as both because control transfers between siblings carry full flags.
+fn function_df_access(f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> (bool, bool) {
+    if part.split.contains_key(&f.entry) {
+        return (true, true);
+    }
+    let (mut reads, mut writes) = (false, false);
+    for b in &f.blocks {
+        let Some(code) = blocks.get(b).and_then(instrs) else {
+            continue;
+        };
+        for i in code {
+            let x = &i.iced;
+            let m = x.mnemonic();
+            if matches!(
+                m,
+                Mnemonic::Cld
+                    | Mnemonic::Std
+                    | Mnemonic::Popf
+                    | Mnemonic::Popfd
+                    | Mnemonic::Popfq
+                    | Mnemonic::Iret
+                    | Mnemonic::Iretd
+            ) || (x.rflags_written() & iced_x86::RflagsBits::DF) != 0
+            {
+                writes = true;
+            }
+            if matches!(m, Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq)
+                || (x.rflags_read() & iced_x86::RflagsBits::DF) != 0
+            {
+                reads = true;
+            }
+            if reads && writes {
+                return (true, true);
+            }
+        }
+    }
+    (reads, writes)
+}
+
+fn ret_reads_flags(entry: u32, split: bool) -> bool {
+    if split || std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
+        return true;
+    }
+    let mode = super::flaglive::CALL_FLAGS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    match &*mode {
+        super::flaglive::CallFlags::Readers { ret, .. } => ret.contains(&entry),
+        _ => true,
+    }
+}
+
+fn call_reads_flags(last: &Instr, blocks: &HashMap<u32, Block>) -> bool {
+    if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
+        return true;
+    }
+    let Some(t) = near_target(&last.iced) else {
+        return true;
+    };
+    let mode = super::flaglive::CALL_FLAGS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    match &*mode {
+        super::flaglive::CallFlags::Readers { entry, .. } => {
+            if entry.contains(&t) {
+                return true;
+            }
+            match resolve_call(blocks, t) {
+                CallTarget::Code(real) => entry.contains(&real),
+                CallTarget::Builtin(_) => true,
+            }
+        }
+        _ => true,
+    }
 }
 
 /// `x87p`, the function's copy of whether the control word is plain (runtime x87_cw_plain: RC
@@ -2194,8 +2300,9 @@ impl<'a> CodeGen<'a> {
         if mode.fpu.is_some() {
             s.push_str("ctx.cpu.fpu.cc = fcc; ");
         }
+        let spill_flags = self.spill_all_flags(mode);
         format!(
-            "return {{ {s}{} ctx.cpu.flags = flags.to_flags(); translation_gap(ctx, {addr:#x}, {what:?}) }}",
+            "return {{ {s}{} {spill_flags} translation_gap(ctx, {addr:#x}, {what:?}) }}",
             self.spill_full(mode)
         )
     }
@@ -2238,8 +2345,9 @@ impl<'a> CodeGen<'a> {
         } else {
             ""
         };
+        let spill_flags = self.spill_all_flags(mode);
         format!(
-            "{pre}{} ctx.cpu.flags = flags.to_flags(); \
+            "{pre}{} {spill_flags} \
              match ctx.divide_error({ip:#x}, {next:#x}, y == 0) {{ \
              None => {{ {fpu_back} {trunc}(x, y) }} \
              Some(to) if to == {next:#x} => {{ {reload}{mmx} flags = LFlags::from_flags(ctx.cpu.flags); {fpu_back} {back}break 'de }} \
@@ -2278,26 +2386,27 @@ impl<'a> CodeGen<'a> {
         if let Some(d) = self.fpu_depth.get().filter(|_| group(f.entry).is_some()) {
             spill = format!("{} ctx.cpu.fpu.cc = fcc; {spill}", Self::fpu_to_ctx(d));
         }
+        let spill_flags = self.spill_all_flags(mode);
         match part.owner.get(&t) {
             // To a sibling chunk: return the address to the trampoline, which dispatches it,
             // instead of calling the chunk (a loop across chunks would grow the Rust stack).
             Some(&o) if group(f.entry).is_some() && group(f.entry) == group(o) => {
-                format!("{spill} ctx.cpu.flags = flags.to_flags(); return {t:#x};")
+                format!("{spill} {spill_flags} return {t:#x};")
             }
             // Hot code never names cold code (TC_KEEP_FUNCS), nor x86-64 IR functions (which
             // have no per-function `f_X` wrapper): dispatch takes them.
             Some(&o) if self.cold_target(o) || self.ir_lowered.contains(&o) => {
-                format!("{spill} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({t:#x});")
+                format!("{spill} {spill_flags} return ctx.dispatch({t:#x});")
             }
             Some(&o) => format!(
-                "{spill} ctx.cpu.flags = flags.to_flags(); return {}(ctx, {t:#x});",
+                "{spill} {spill_flags} return {}(ctx, {t:#x});",
                 Self::func_name(o)
             ),
             None => {
                 log::warn!("function-mode jump to unknown block {t:08x}");
                 // The flags too: the code there may read them (SSHOCK.EXE's divide-error
                 // handler jumps to an instruction it writes, then branches on its own flags).
-                format!("{spill} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({t:#x});")
+                format!("{spill} {spill_flags} return ctx.dispatch({t:#x});")
             }
         }
     }
@@ -2394,7 +2503,13 @@ impl<'a> CodeGen<'a> {
             return;
         }
         let text = self.buf.split_off(start);
-        let text = localize(&text, mode.mmx, mode.fpu.is_some(), mode.x87p);
+        let text = localize_in(
+            &text,
+            mode.mmx,
+            mode.fpu.is_some(),
+            mode.x87p,
+            self.module.is_flat_dos() && !mode.writes_df,
+        );
         let text = super::math::expand_divide_errors(&text, |ip, next, trunc| {
             self.func_divide_error(mode, ip, next, trunc)
         });
@@ -2609,9 +2724,10 @@ impl<'a> CodeGen<'a> {
             // tick, the keyboard state) in loops without calls, where runtime interrupts can't
             // reach them (see runtime::interrupt): each loop iteration checks for one.
             let x87p = if mode.x87p { X87P_REFRESH } else { "" };
+            let spill_flags = self.spill_all_flags(mode);
             self.line(format!(
                 "if runtime::interrupt::max_depth() == 0 {{ regs.spill(&mut ctx.cpu.regs); \
-                 ctx.cpu.flags = flags.to_flags(); runtime::interrupt::serve(ctx); \
+                 {spill_flags} runtime::interrupt::serve(ctx); \
                  regs.reload(&ctx.cpu.regs); flags = LFlags::from_flags(ctx.cpu.flags); {x87p} }}",
             ));
         }
@@ -2770,7 +2886,11 @@ impl<'a> CodeGen<'a> {
             self.line(format!("if !({orig}) {{ {arms}{{ {exit} }} }}"));
         }
         let spill = self.spill_at(mode, last.iced.ip32());
-        let spill_df = self.spill_flags();
+        let spill_ret = self.spill_flags_kind(
+            mode,
+            ret_reads_flags(f.entry, part.split.contains_key(&f.entry)),
+        );
+        let spill_all = self.spill_all_flags(mode);
         match flow {
             FlowControl::ConditionalBranch => {
                 // No condition for this jcc: a translation gap, as a diverging block in the
@@ -2852,12 +2972,10 @@ impl<'a> CodeGen<'a> {
                         None => String::new(),
                     };
                     self.line(format!(
-                        "let target = {t}; ctx.cpu.flags = flags.to_flags(); match target {{\n{arms}_ => {{ pc = target; {other} }} }}"
+                        "let target = {t}; {spill_all} match target {{\n{arms}_ => {{ pc = target; {other} }} }}"
                     ));
                 } else {
-                    self.line(format!(
-                        "let target = {t}; ctx.cpu.flags = flags.to_flags(); pc = target;"
-                    ));
+                    self.line(format!("let target = {t}; {spill_all} pc = target;"));
                 }
             }
             FlowControl::Call | FlowControl::IndirectCall
@@ -2981,7 +3099,8 @@ impl<'a> CodeGen<'a> {
                 } else {
                     format!("push32(&mut regs, &mut mem, {next:#x})")
                 };
-                self.line(format!("{push}; {spill} {spill_df}"));
+                let spill_call = self.spill_flags_kind(mode, call_reads_flags(last, blocks));
+                self.line(format!("{push}; {spill} {spill_call}"));
                 // A return to somewhere else: hand it upward. Under --abi-trust the callee-saved
                 // registers only live in our locals, so the first frame to see the transfer
                 // writes them back for whoever resumes.
@@ -2993,10 +3112,17 @@ impl<'a> CodeGen<'a> {
                 // The depth check (see Context::depth) is the callee's: gen_wrapper.
                 let slots = self.frame_reload(last.iced.ip32());
                 let abi = self.abi_after(last.iced.ip32());
-                // Flat DOS: asm routines pass both arithmetic flags and DF across calls through
-                // ctx (Watcom's DOS error check reads CF; string helpers may rely on DF).
+                // Flat DOS: asm routines return status in arithmetic flags when live (`flags_in`),
+                // and functions that read or write DF reload DF so callee changes propagate;
+                // functions that never touch DF leave it untouched in `ctx.cpu.flags`.
                 let flags_back = if self.module.is_flat_dos() {
-                    "flags = LFlags::from_flags(ctx.cpu.flags);"
+                    if mode.flags_in.get(&next).copied().unwrap_or(1) != 0 {
+                        "flags = LFlags::from_flags(ctx.cpu.flags);"
+                    } else if mode.reads_df || mode.writes_df {
+                        "flags.df = ctx.cpu.flags.contains(Flags::DF);"
+                    } else {
+                        ""
+                    }
                 } else {
                     ""
                 };
@@ -3035,7 +3161,7 @@ impl<'a> CodeGen<'a> {
                 }
                 self.line(format!(
                     "let ret = {ip}; regs.esp = regs.esp.wrapping_add({}); \
-                     {spill} {spill_df} return ret;",
+                     {spill} {spill_ret} return ret;",
                     4 + n
                 ));
             }
@@ -3064,7 +3190,7 @@ impl<'a> CodeGen<'a> {
                 }
                 self.line(format!(
                     "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add({}); \
-                     {spill} {spill_df} return ret;",
+                     {spill} {spill_ret} return ret;",
                     4 + n
                 ));
             }
@@ -3074,7 +3200,7 @@ impl<'a> CodeGen<'a> {
                 }
                 self.line(format!(
                     "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add(8); \
-                     {spill} {spill_df} return ret;"
+                     {spill} {spill_all} return ret;"
                 ));
             }
             FlowControl::Return if m == Mnemonic::Ret => {
@@ -3095,7 +3221,7 @@ impl<'a> CodeGen<'a> {
                         "let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add({n});"
                     )
                 };
-                self.line(format!("{pop} {spill} {spill_df} return ret;"));
+                self.line(format!("{pop} {spill} {spill_ret} return ret;"));
             }
             _ => {
                 let what = format!(
@@ -3201,6 +3327,11 @@ impl<'a> CodeGen<'a> {
         };
         let mmx = function_has_mmx(f, blocks);
         let x87p = function_has_fpu(f, blocks);
+        let (reads_df, writes_df) = if self.module.is_flat_dos() {
+            function_df_access(f, part, blocks)
+        } else {
+            (false, false)
+        };
         if fpu.is_some() {
             // The depth analysis only checks stack heights. If an instruction still reads a
             // slot below the mapped stack (real depth exceeds the assumed one), the plan is
@@ -3215,6 +3346,8 @@ impl<'a> CodeGen<'a> {
                     mmx,
                     fpu,
                     flags_in,
+                    reads_df,
+                    writes_df,
                     regs: self.reg_plan(f, part, blocks),
                     structured: false,
                     x87p,
@@ -3239,6 +3372,8 @@ impl<'a> CodeGen<'a> {
                 mmx,
                 fpu: None,
                 flags_in,
+                reads_df,
+                writes_df,
                 regs: self.reg_plan(f, part, blocks),
                 structured: false,
                 x87p,
@@ -3283,15 +3418,26 @@ impl<'a> CodeGen<'a> {
         let whole = part.split.get(&f.entry).unwrap_or(&f.entry);
         let dos = self.module.is_flat_dos();
         let ctx_flags = if dos {
-            "LFlags::from_flags(ctx.cpu.flags)".to_string()
+            "{ LFlags::from_flags(ctx.cpu.flags) }".to_string()
         } else {
             format!(
                 "{{ let mut f = LFlags::from_flags(ctx.cpu.flags); if entry == {whole:#x} {{ f.df = false; }} f }}"
             )
         };
-        // Flat DOS: preserve all caller flags (including DF) across calls and returns.
-        let flags = if dos || part.split.contains_key(&f.entry) {
+        // Flat DOS: reload arithmetic flags at entry only when live (`flags_in`), and carry DF
+        // only for functions that read or write DF; other functions leave DF untouched in ctx.
+        let entry_reads = dos && mode.flags_in.get(&f.entry).copied().unwrap_or(1) != 0;
+        let touches_df = dos && (mode.reads_df || mode.writes_df);
+        let dos_df_only =
+            "{ let mut f = LFlags::default(); f.df = ctx.cpu.flags.contains(Flags::DF); f }";
+        let flags = if part.split.contains_key(&f.entry) || entry_reads {
             ctx_flags
+        } else if touches_df {
+            if mid {
+                format!("if entry == {:#x} {dos_df_only} else {ctx_flags}", f.entry)
+            } else {
+                dos_df_only.to_string()
+            }
         } else if mid {
             format!(
                 "if entry == {:#x} {{ LFlags::default() }} else {ctx_flags}",
@@ -3465,6 +3611,7 @@ impl<'a> CodeGen<'a> {
         self.gen_prologue(f, part, mode, true);
         self.line("loop { match pc {");
         let inner: BTreeSet<u32> = layout.inner.iter().copied().collect();
+        let handoff_flags = self.spill_all_flags(mode);
         for &b in &layout.inner {
             // A jump out of the inner blocks enters f_X there, with the state in ctx.
             let handoff = |t: u32| {
@@ -3485,9 +3632,7 @@ impl<'a> CodeGen<'a> {
                 } else {
                     String::new()
                 };
-                format!(
-                    "{spill} ctx.cpu.flags = flags.to_flags(); {fpu} {trace} return {name}(ctx, {t:#x});"
-                )
+                format!("{spill} {handoff_flags} {fpu} {trace} return {name}(ctx, {t:#x});")
             };
             let c = structure::switch(&code[&b], handoff);
             let c: Vec<&str> = c.lines().map(|l| l.trim_end()).collect();

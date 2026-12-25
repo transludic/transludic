@@ -615,17 +615,6 @@ atomic_word!(u64, std::sync::atomic::AtomicU64);
 static SPLIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SPLIT_LOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Issue #2848: on wasm32, an ARM64 LL/SC Wasm engine (Safari/Firefox without LSE) may lower
-/// `atomic.rmw.*` to `ldaxr`/`stlxr`, which does not order a prior plain store against a
-/// following plain load (`SB+xchgs`, `SB+lockadds`). Bracketing Wasm RMWs with `fence(SeqCst)`
-/// (`atomic.fence` -> `dmb ish`) preserves full x86 `lock` barrier semantics. Compiles out on
-/// native targets and lowers to nothing on wasm32 without `+atomics`.
-#[inline(always)]
-fn wasm_rmw_fence() {
-    #[cfg(target_arch = "wasm32")]
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 impl Memory<'_> {
     /// The host pointer to an aligned guest word, or None for a misaligned one.
     #[inline(always)]
@@ -685,12 +674,7 @@ impl Memory<'_> {
     #[inline(always)]
     pub fn atomic_cas<T: AtomicWord>(&self, addr: u32, old: T, new: T) -> Result<T, T> {
         match self.atomic_ptr::<T>(addr) {
-            (_, Some(p)) => {
-                wasm_rmw_fence();
-                let r = unsafe { T::cas(p, old, new) };
-                wasm_rmw_fence();
-                r
-            }
+            (_, Some(p)) => unsafe { T::cas(p, old, new) },
             (a, None) => self.split_lock(a, |p: *mut T| unsafe {
                 let cur = p.read_unaligned();
                 if cur == old {
@@ -735,12 +719,7 @@ impl Memory<'_> {
     #[inline(always)]
     pub fn atomic_swap<T: AtomicWord>(&self, addr: u32, v: T) -> T {
         match self.atomic_ptr::<T>(addr) {
-            (_, Some(p)) => {
-                wasm_rmw_fence();
-                let r = unsafe { T::swap(p, v) };
-                wasm_rmw_fence();
-                r
-            }
+            (_, Some(p)) => unsafe { T::swap(p, v) },
             (a, None) => self.split_lock(a, |p: *mut T| unsafe {
                 let cur = p.read_unaligned();
                 p.write_unaligned(v);
@@ -753,12 +732,7 @@ impl Memory<'_> {
     #[inline(always)]
     pub fn atomic_fetch_add<T: AtomicWord + num_traits::WrappingAdd>(&self, addr: u32, v: T) -> T {
         match self.atomic_ptr::<T>(addr) {
-            (_, Some(p)) => {
-                wasm_rmw_fence();
-                let r = unsafe { T::fetch_add(p, v) };
-                wasm_rmw_fence();
-                r
-            }
+            (_, Some(p)) => unsafe { T::fetch_add(p, v) },
             (a, None) => {
                 let mut cur = self.atomic_load::<T>(a);
                 loop {
@@ -952,30 +926,77 @@ mod atomic_tests {
         check::<[u8; 80]>(&mut mem, 0x1600, [0xc3; 80], on);
     }
 
-    /// Bulk guest-memory ops (`rep_movs32`, `rep_stos32`, `fxsave`/`fxrstor`) emit release
+    /// Bulk guest-memory ops (`rep_movs32`, `rep_stos32`, `fnstenv`/`fldenv`) emit release
     /// fences before bulk writes and acquire fences after bulk reads when `bulk_tso_needed()`.
+    /// Uses `FORCE_BULK_TSO` so a missing fence fails even on x86-64 without `tso-atomic` (H76).
     #[test]
     fn bulk_ops_fence_under_tso() {
-        use super::test_hooks::{ACQUIRE_FENCES, RELEASE_FENCES, get};
+        use super::test_hooks::{ACQUIRE_FENCES, RELEASE_FENCES, force_bulk_tso, get};
         let mut ctx = crate::test_context();
-        let need = super::bulk_tso_needed() as u32;
-        // rep movsd (bulk copy_within)
-        ctx.cpu.regs.esi = 0x2000;
-        ctx.cpu.regs.edi = 0x3000;
-        ctx.cpu.regs.ecx = 16;
-        let (a, r) = (get(&ACQUIRE_FENCES), get(&RELEASE_FENCES));
-        ctx.rep_movs32(4, 0);
-        assert_eq!(get(&RELEASE_FENCES), r + need, "rep_movs32 release");
-        assert_eq!(get(&ACQUIRE_FENCES), a + need, "rep_movs32 acquire");
 
-        // rep stosd (bulk fill)
-        ctx.cpu.regs.edi = 0x3000;
-        ctx.cpu.regs.eax = 0x1122_3344;
-        ctx.cpu.regs.ecx = 16;
-        let (a, r) = (get(&ACQUIRE_FENCES), get(&RELEASE_FENCES));
-        ctx.rep_stos32(4);
-        assert_eq!(get(&RELEASE_FENCES), r + need, "rep_stos32 release");
-        assert_eq!(get(&ACQUIRE_FENCES), a, "rep_stos32 acquire");
+        for forced in [false, true] {
+            let _guard = force_bulk_tso(forced);
+            let need = super::bulk_tso_needed() as u32;
+            if forced {
+                assert_eq!(need, 1, "forced bulk TSO must enable fences even on x86-64");
+            }
+
+            // rep movsd (bulk copy_within)
+            ctx.cpu.regs.esi = 0x2000;
+            ctx.cpu.regs.edi = 0x3000;
+            ctx.cpu.regs.ecx = 16;
+            let (a, r) = (get(&ACQUIRE_FENCES), get(&RELEASE_FENCES));
+            ctx.rep_movs32(4, 0);
+            assert_eq!(
+                get(&RELEASE_FENCES),
+                r + need,
+                "rep_movs32 release (forced={forced})"
+            );
+            assert_eq!(
+                get(&ACQUIRE_FENCES),
+                a + need,
+                "rep_movs32 acquire (forced={forced})"
+            );
+
+            // rep stosd (bulk fill)
+            ctx.cpu.regs.edi = 0x3000;
+            ctx.cpu.regs.eax = 0x1122_3344;
+            ctx.cpu.regs.ecx = 16;
+            let (a, r) = (get(&ACQUIRE_FENCES), get(&RELEASE_FENCES));
+            ctx.rep_stos32(4);
+            assert_eq!(
+                get(&RELEASE_FENCES),
+                r + need,
+                "rep_stos32 release (forced={forced})"
+            );
+            assert_eq!(
+                get(&ACQUIRE_FENCES),
+                a,
+                "rep_stos32 acquire (forced={forced})"
+            );
+
+            // FPU bulk image write/read (`fnstenv` / `fldenv`, which use `write_bytes`/`read_bytes`
+            // and fence via `tso_bulk_release`/`tso_bulk_acquire` when not `tso-atomic`).
+            if !cfg!(feature = "tso-atomic") {
+                let (a, r) = (get(&ACQUIRE_FENCES), get(&RELEASE_FENCES));
+                ctx.fnstenv(0x3000, true);
+                assert_eq!(
+                    get(&RELEASE_FENCES),
+                    r + need,
+                    "fnstenv release (forced={forced})"
+                );
+                assert_eq!(get(&ACQUIRE_FENCES), a, "fnstenv acquire (forced={forced})");
+
+                let (a, r) = (get(&ACQUIRE_FENCES), get(&RELEASE_FENCES));
+                ctx.fldenv(0x3000, true);
+                assert_eq!(get(&RELEASE_FENCES), r, "fldenv release (forced={forced})");
+                assert_eq!(
+                    get(&ACQUIRE_FENCES),
+                    a + need,
+                    "fldenv acquire (forced={forced})"
+                );
+            }
+        }
     }
 
     /// swap and cmpxchg return the old value; cmpxchg stores only on a match; the narrow types
@@ -1024,6 +1045,10 @@ fn tso_fence(order: std::sync::atomic::Ordering) {
 /// non-TSO hosts (ARM64, Wasm32).
 #[inline(always)]
 pub fn bulk_tso_needed() -> bool {
+    #[cfg(test)]
+    if test_hooks::FORCE_BULK_TSO.with(std::cell::Cell::get) {
+        return true;
+    }
     cfg!(feature = "tso-atomic")
         || (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
             && crate::interrupt::atomic_locked())
@@ -1061,6 +1086,21 @@ pub(crate) mod test_hooks {
         pub static ACQUIRE_FENCES: Cell<u32> = const { Cell::new(0) };
         /// tso_fence(Release) calls.
         pub static RELEASE_FENCES: Cell<u32> = const { Cell::new(0) };
+        /// Force `bulk_tso_needed()` on for the current test thread (H76).
+        pub static FORCE_BULK_TSO: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub struct ForceBulkTsoGuard(bool);
+
+    impl Drop for ForceBulkTsoGuard {
+        fn drop(&mut self) {
+            FORCE_BULK_TSO.with(|c| c.set(self.0));
+        }
+    }
+
+    pub fn force_bulk_tso(on: bool) -> ForceBulkTsoGuard {
+        let prev = FORCE_BULK_TSO.with(|c| c.replace(on));
+        ForceBulkTsoGuard(prev)
     }
 
     pub fn count(c: &'static LocalKey<Cell<u32>>) {

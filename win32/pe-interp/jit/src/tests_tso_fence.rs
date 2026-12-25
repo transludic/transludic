@@ -131,14 +131,12 @@ fn cpuid_ends_forwarding() {
     }
 }
 
-/// Issue #2848: on wasm32, RMW helpers (`@tcir_xchg`, `@tcir_locked`, `@tcir_cmpxchg`,
-/// `@tcir_cmpxchg8b`) are bracketed by `fence seq_cst` in the Wasm LLVM IR (which lowers to
-/// `atomic.fence` under `+atomics`) so LL/SC ARM64 Wasm engines preserve full `SeqCst` semantics
-/// (closing `SB+xchgs` and `SB+lockadds`). Native (`plan.wasm == false`) emits no extra fences.
+/// H74: WebAssembly `i32.atomic.rmw.*` instructions are already sequentially consistent under the
+/// Wasm Threads spec, so Wasm IR (`plan.wasm = true`) emits no redundant `fence seq_cst` brackets
+/// around RMW helper calls (`@tcir_xchg`, `@tcir_locked`, `@tcir_cmpxchg`, `@tcir_cmpxchg8b`).
 #[test]
-fn wasm_rmw_helpers_emit_seq_cst_fences() {
+fn wasm_rmw_helpers_omit_redundant_seq_cst_fences() {
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     let cases: &[(&str, &[u8], &str)] = &[
         ("xchg [esi], edx", &[0x87, 0x16], "@tcir_xchg("),
@@ -171,82 +169,14 @@ fn wasm_rmw_helpers_emit_seq_cst_fences() {
         let r = lower(&code);
         let by_pc = HashMap::from([(r.pc, &r)]);
 
-        // Native IR (`plan.wasm = false`): no extra `fence seq_cst` around the helper call.
-        let native_plan = llvm::Indirect::default();
-        let (native_ll, _) = llvm::module_tc_linked(&r, &by_pc, &|_| None, &native_plan);
-        assert!(native_ll.contains(helper), "{name} native: {native_ll}");
-        assert!(
-            !native_ll.contains("fence seq_cst"),
-            "{name} native should not emit extra wasm fences:\n{native_ll}"
-        );
-
-        // Wasm IR (`plan.wasm = true`): `fence seq_cst` immediately before and after the call.
-        let mut wasm_plan = llvm::Indirect::default();
-        wasm_plan.wasm = true;
-        let (wasm_ll, _) = llvm::module_tc_linked(&r, &by_pc, &|_| None, &wasm_plan);
-        let lines: Vec<&str> = wasm_ll.lines().map(str::trim).collect();
-        let call_idx = lines
-            .iter()
-            .position(|l| l.contains("call ") && l.contains(helper))
-            .unwrap_or_else(|| panic!("{name} wasm: missing call to {helper}:\n{wasm_ll}"));
-        assert!(
-            call_idx > 0 && lines[call_idx - 1] == "fence seq_cst",
-            "{name} wasm: expected `fence seq_cst` before {helper}:\n{wasm_ll}"
-        );
-        assert!(
-            call_idx + 1 < lines.len() && lines[call_idx + 1] == "fence seq_cst",
-            "{name} wasm: expected `fence seq_cst` after {helper}:\n{wasm_ll}"
-        );
-
-        // When `llc` is available, verify lowering to wasm32 (+atomics) emits `atomic.fence`
-        // before and after the helper call.
-        if let Some(llc) = crate::tests_ir::tool("llc") {
-            static N: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "theseus-wasm-rmw-fence-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let ll_path = dir.join("m.ll");
-            let s_path = dir.join("m.s");
-            std::fs::write(&ll_path, &wasm_ll).unwrap();
-            let out = std::process::Command::new(&llc)
-                .args([
-                    "-mtriple=wasm32-unknown-unknown",
-                    "-mattr=+atomics,+bulk-memory",
-                    "-O2",
-                    "-filetype=asm",
-                    "-o",
-                ])
-                .arg(&s_path)
-                .arg(&ll_path)
-                .output()
-                .expect("llc");
+        for (label, wasm) in [("native", false), ("wasm", true)] {
+            let mut plan = llvm::Indirect::default();
+            plan.wasm = wasm;
+            let (ll, _) = llvm::module_tc_linked(&r, &by_pc, &|_| None, &plan);
+            assert!(ll.contains(helper), "{name} {label}: {ll}");
             assert!(
-                out.status.success(),
-                "{name}: llc wasm32 failed: {}\n{wasm_ll}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let asm = std::fs::read_to_string(&s_path).unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
-            let helper_sym = helper.trim_start_matches('@').trim_end_matches('(');
-            let asm_lines: Vec<&str> = asm.lines().map(str::trim).collect();
-            let asm_call = asm_lines
-                .iter()
-                .position(|l| l.starts_with("call") && l.contains(helper_sym))
-                .unwrap_or_else(|| panic!("{name}: missing wasm call to {helper_sym}:\n{asm}"));
-            assert!(
-                asm_lines[..asm_call]
-                    .iter()
-                    .any(|l| l.contains("atomic.fence")),
-                "{name}: missing `atomic.fence` before {helper_sym} in wasm asm:\n{asm}"
-            );
-            assert!(
-                asm_lines[asm_call + 1..]
-                    .iter()
-                    .any(|l| l.contains("atomic.fence")),
-                "{name}: missing `atomic.fence` after {helper_sym} in wasm asm:\n{asm}"
+                !ll.contains("fence seq_cst"),
+                "{name} {label} should not emit redundant fence seq_cst around RMW helper:\n{ll}"
             );
         }
     }

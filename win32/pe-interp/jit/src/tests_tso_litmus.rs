@@ -233,6 +233,140 @@ void tcir_maskmov(uint8_t *st, uint32_t a, uint32_t b, uint32_t c) { (void)st; (
 uint64_t tcir_cmpxchg8b(uint8_t *st, uint32_t a, uint64_t b, uint64_t c) { (void)st; (void)a; (void)c; return b; }
 "#;
 
+/// H76: verify ARM64 TSO LLVM IR for each compiled litmus region so a missing atomic/fence
+/// fails even when the suite runs on an x86-64 host (whose hardware TSO hides missing fences).
+fn verify_arm64_tso_region_ir(tag: &str, r: &Region, arm64_ll: &str, tso: bool) {
+    use crate::ir::Op;
+
+    let mut has_fence = false;
+    let mut has_swap = false;
+    let mut has_locked = false;
+    let mut has_cmpxchg = false;
+    let mut has_rep = false;
+    for b in &r.blocks {
+        for op in &b.ops {
+            match op {
+                Op::Fence => has_fence = true,
+                Op::Swap { .. } => has_swap = true,
+                Op::Locked { .. } => has_locked = true,
+                Op::CmpXchg { locked: true, .. } => has_cmpxchg = true,
+                Op::RepStr { .. } => has_rep = true,
+                _ => {}
+            }
+        }
+    }
+
+    if has_fence {
+        assert!(
+            arm64_ll.contains("fence seq_cst"),
+            "{tag} pc={:#x}: missing `fence seq_cst` for Op::Fence in ARM64 IR:\n{arm64_ll}",
+            r.pc
+        );
+    }
+    if has_swap {
+        assert!(
+            arm64_ll.contains("@tcir_xchg("),
+            "{tag} pc={:#x}: missing `@tcir_xchg` in ARM64 IR:\n{arm64_ll}",
+            r.pc
+        );
+    }
+    if has_locked {
+        assert!(
+            arm64_ll.contains("@tcir_locked("),
+            "{tag} pc={:#x}: missing `@tcir_locked` in ARM64 IR:\n{arm64_ll}",
+            r.pc
+        );
+    }
+    if has_cmpxchg {
+        assert!(
+            arm64_ll.contains("@tcir_cmpxchg("),
+            "{tag} pc={:#x}: missing `@tcir_cmpxchg` in ARM64 IR:\n{arm64_ll}",
+            r.pc
+        );
+    }
+    if has_rep {
+        assert!(
+            arm64_ll.contains("@tcir_rep_movs(") || arm64_ll.contains("@tcir_rep_stos("),
+            "{tag} pc={:#x}: missing bulk rep helper in ARM64 IR:\n{arm64_ll}",
+            r.pc
+        );
+    }
+
+    if tso {
+        for line in arm64_ll.lines() {
+            let t = line.trim();
+            let is_wide = (t.contains("load atomic ") || t.contains("store atomic "))
+                && (t.contains("i16") || t.contains("i32") || t.contains("i64"));
+            assert!(
+                !(is_wide && t.contains("align 1")),
+                "{tag} pc={:#x}: bad unaligned wide atomic: {t}",
+                r.pc
+            );
+        }
+        if arm64_ll.contains("_tso(") {
+            assert!(
+                arm64_ll.contains("@tcir_parallel"),
+                "{tag} pc={:#x}: _tso copy missing `@tcir_parallel` check:\n{arm64_ll}",
+                r.pc
+            );
+            let has_order = arm64_ll.contains("load atomic ")
+                || arm64_ll.contains("store atomic ")
+                || arm64_ll.contains("fence acquire")
+                || arm64_ll.contains("fence release");
+            assert!(
+                has_order,
+                "{tag} pc={:#x}: _tso copy emitted no TSO atomics or fences:\n{arm64_ll}",
+                r.pc
+            );
+        }
+    } else {
+        for forbidden in [
+            "@tcir_parallel",
+            "load atomic ",
+            "store atomic ",
+            "fence acquire",
+            "fence release",
+        ] {
+            assert!(
+                !arm64_ll.contains(forbidden),
+                "{tag} pc={:#x}: tso=false ARM64 IR unexpectedly contains `{forbidden}`:\n{arm64_ll}",
+                r.pc
+            );
+        }
+    }
+}
+
+/// Suite-level ARM64 TSO IR assertions: every TSO-enabled litmus suite must emit both
+/// acquire/load-side and release/store-side ordering in ARM64 IR, and unaligned/wide suites
+/// must explicitly emit `fence acquire` and `fence release`.
+fn verify_arm64_tso_suite_ir(tag: &str, arm64_ll: &str, tso: bool) {
+    if !tso {
+        return;
+    }
+    assert!(
+        arm64_ll.contains("@tcir_parallel"),
+        "{tag}: TSO ARM64 IR suite missing `@tcir_parallel` dispatch"
+    );
+    assert!(
+        arm64_ll.contains("load atomic ") || arm64_ll.contains("fence acquire"),
+        "{tag}: TSO ARM64 IR suite missing acquire load/fence"
+    );
+    assert!(
+        arm64_ll.contains("store atomic ") || arm64_ll.contains("fence release"),
+        "{tag}: TSO ARM64 IR suite missing release store/fence"
+    );
+    if matches!(tag, "unalign" | "wide_bulk") {
+        assert!(
+            arm64_ll.contains("fence acquire"),
+            "{tag}: unaligned/wide ARM64 IR missing `fence acquire`"
+        );
+        assert!(
+            arm64_ll.contains("fence release"),
+            "{tag}: unaligned/wide ARM64 IR missing `fence release`"
+        );
+    }
+}
+
 struct CompiledLib {
     _handle: *mut c_void,
     fns: HashMap<u32, EntryFn>,
@@ -267,19 +401,22 @@ impl CompiledLib {
         let resolve = |pc: u32| Some(format!("tcc_{pc:x}"));
 
         let mut objs = Vec::new();
+        let mut arm64_combined = String::new();
         for (idx, r) in regions.iter().enumerate() {
             let mut ll = llvm::module_tc_body(r, &by_pc, &resolve, &plan, row);
             ll.push('\n');
             ll.push_str(&c_wrapper(row, r.pc));
-            // Verify zero unaligned wide atomics on ARM64 TSO!
-            if tso {
-                for line in ll.lines() {
-                    let t = line.trim();
-                    let is_wide = (t.contains("load atomic ") || t.contains("store atomic "))
-                        && (t.contains("i16") || t.contains("i32") || t.contains("i64"));
-                    assert!(!(is_wide && t.contains("align 1")), "bad atomic: {t}");
-                }
-            }
+            // H76: always inspect ARM64 LLVM IR (even when running on x86-64 CI) so a missing
+            // TSO atomic or fence fails the compiled_* litmus tests on x86-64 too.
+            let arm64_ll = if std::ptr::eq(row, &crate::calls::ARM64) {
+                ll.clone()
+            } else {
+                llvm::module_tc_body(r, &by_pc, &resolve, &plan, &crate::calls::ARM64)
+            };
+            verify_arm64_tso_region_ir(tag, r, &arm64_ll, tso);
+            arm64_combined.push_str(&arm64_ll);
+            arm64_combined.push('\n');
+
             let ll_p = p(&format!("f{idx}.ll"));
             let bc_p = p(&format!("f{idx}.bc"));
             let obj_p = p(&format!("f{idx}.o"));
@@ -310,6 +447,7 @@ impl CompiledLib {
             );
             objs.push(obj_p);
         }
+        verify_arm64_tso_suite_ir(tag, &arm64_combined, tso);
 
         let stubs_c = p("stubs.c");
         std::fs::write(&stubs_c, STUBS_C).unwrap();

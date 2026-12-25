@@ -78,7 +78,10 @@ fn function_mode_delivers_the_fault_and_keeps_the_fast_path_local() {
     // complete truncated.
     let slow = &body[body.find("None => {").expect(&text)..];
     let spill = slow.find("regs.spill(&mut ctx.cpu.regs);").expect(&text);
-    let flags = slow.find("ctx.cpu.flags = flags.to_flags();").expect(&text);
+    let flags = slow
+        .find("flags.spill_arith(&mut ctx.cpu.flags);")
+        .or_else(|| slow.find("ctx.cpu.flags = flags.to_flags();"))
+        .expect(&text);
     let call = slow
         .find("ctx.divide_error(0x1000, 0x1002, y == 0)")
         .expect(&text);
@@ -148,7 +151,8 @@ fn jump_to_an_unknown_block_spills_the_flags() {
     let exit = text.find("return ctx.dispatch(0x2000)").expect(&text);
     let line = &text[text[..exit].rfind('\n').unwrap_or(0)..exit];
     assert!(
-        line.contains("ctx.cpu.flags = flags.to_flags();"),
+        line.contains("flags.spill_arith(&mut ctx.cpu.flags);")
+            || line.contains("ctx.cpu.flags = flags.to_flags();"),
         "flags not spilled:\n{text}"
     );
 }

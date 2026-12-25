@@ -2735,18 +2735,10 @@ impl Lx<'_> {
                     }
                     Op::Swap { size, addr, val } => {
                         let (a, v) = (self.val(*addr), self.val(*val));
-                        // Issue #2848: on wasm32, bracket RMW helpers with `fence seq_cst`
-                        // (`atomic.fence`) so LL/SC ARM64 Wasm engines preserve full SeqCst order.
-                        if self.wasm {
-                            let _ = writeln!(self.body, "  fence seq_cst");
-                        }
                         let _ = writeln!(
                             self.body,
                             "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
                         );
-                        if self.wasm {
-                            let _ = writeln!(self.body, "  fence seq_cst");
-                        }
                     }
                     Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => self.dos_op(&me, op),
                     Op::PortIn(p) => {
@@ -2761,16 +2753,10 @@ impl Lx<'_> {
                         val,
                     } => {
                         let (a, v) = (self.val(*addr), self.val(*val));
-                        if self.wasm {
-                            let _ = writeln!(self.body, "  fence seq_cst");
-                        }
                         let _ = writeln!(
                             self.body,
                             "  {me} = call i32 @tcir_locked(ptr %st, i32 {op}, i32 {size}, i32 {a}, i32 {v})"
                         );
-                        if self.wasm {
-                            let _ = writeln!(self.body, "  fence seq_cst");
-                        }
                     }
                     // irops: cmpxchg and cmpxchg8b with memory (runtime tcir.rs tcir_cmpxchg,
                     // tcir_cmpxchg8b); without a lock the store runs on a match only.
@@ -2783,16 +2769,10 @@ impl Lx<'_> {
                     } => {
                         let (a, e, n) = (self.val(*addr), self.val(*expect), self.val(*new));
                         if *locked {
-                            if self.wasm {
-                                let _ = writeln!(self.body, "  fence seq_cst");
-                            }
                             let _ = writeln!(
                                 self.body,
                                 "  {me} = call i32 @tcir_cmpxchg(ptr %st, i32 {size}, i32 {a}, i32 {e}, i32 {n})"
                             );
-                            if self.wasm {
-                                let _ = writeln!(self.body, "  fence seq_cst");
-                            }
                         } else if self.vga_may_hit(*addr, u32::from(*size)) {
                             let t = ["", "i8", "i16", "", "i32"][*size as usize];
                             self.vga_load_scalar(*addr, *size, &me, "", "", "");
@@ -2854,16 +2834,10 @@ impl Lx<'_> {
                             );
                         }
                         if *locked {
-                            if self.wasm {
-                                let _ = writeln!(self.body, "  fence seq_cst");
-                            }
                             let _ = writeln!(
                                 self.body,
                                 "  {me}t = call i64 @tcir_cmpxchg8b(ptr %st, i32 {a}, i64 {me}e, i64 {me}n)"
                             );
-                            if self.wasm {
-                                let _ = writeln!(self.body, "  fence seq_cst");
-                            }
                         } else if self.vga_may_hit(*addr, 8) {
                             self.vga_load_i64(*addr, &me, &format!("{me}t"), false, "", "", "");
                             let _ = writeln!(self.body, "  {me}c = icmp eq i64 {me}t, {me}e");
@@ -5313,6 +5287,7 @@ fn module_tc_linked_opt(
             tso::TsoMode::Off
         },
         vga_planar: plan.vga_planar,
+        writes_direction: plan.direction.contains(&r.pc) || (r.dos && r.writes_df),
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
         pointer_flag_calls: (!plan.pointer_flag_calls.is_empty())
@@ -5574,7 +5549,7 @@ pub fn module_tc_body(
             .then_some(&plan.pointer_returns_flags),
         words: plan.words.as_ref(),
         frames: plan.frames.as_ref(),
-        writes_direction: r.dos || plan.direction.contains(&r.pc),
+        writes_direction: plan.direction.contains(&r.pc) || (r.dos && r.writes_df),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
         ro_ranges: &plan.ro_ranges,
@@ -7247,8 +7222,7 @@ fn emit_with<'a>(
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             // A private register frame and a returned value are the caller's to interpret.
-            returns_flags: r.dos
-                || guarded_regs
+            returns_flags: guarded_regs
                 || values.is_some()
                 || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
             pointer_returns_flags: links
@@ -7257,7 +7231,7 @@ fn emit_with<'a>(
             pointer_flag_calls: links.pointer_flag_calls,
             row: links.row,
             reads_flags: links.reads_flags,
-            writes_direction: r.dos || links.writes_direction,
+            writes_direction: links.writes_direction || (r.dos && r.writes_df),
             flag_returns: links.returns_flags,
             mid: matches!(mode, EntryMode::OtherEntry),
             internal_mid: links.internal_mid,

@@ -516,3 +516,38 @@ fn wasm_tso_uses_volatile_parallel_load() {
         "wasm32 TSO must emit ordered ops:\n{ll}"
     );
 }
+
+/// H56/H57: default `Indirect` (`plan.tso == false`) emits zero `@tcir_parallel`, zero `_st`/`_tso`
+/// thunks, and zero atomic memory ops on both ARM64 and Wasm32.
+#[test]
+fn default_plan_omits_tso_on_arm64_and_wasm32() {
+    let code = assemble(PC, |a| {
+        a.mov(eax, dword_ptr(0x4000))?;
+        a.mov(dword_ptr(0x4004), eax)?;
+        a.ret()?;
+        Ok(())
+    });
+    let r = lower_region(PC, &code);
+    let regions = [r];
+    let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    for (name, row, wasm) in [("aarch64", &ARM64, false), ("wasm32", &WASM32, true)] {
+        let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+        plan.addresses = Addresses::Flat;
+        plan.wasm = wasm;
+        assert!(!plan.tso);
+        let ll = llvm::module_tc_body(&regions[0], &by_pc, &resolve, &plan, row);
+        assert!(
+            !ll.contains("@tcir_parallel"),
+            "{name} default IR must not reference @tcir_parallel:\n{ll}"
+        );
+        assert!(
+            !ll.contains("_tso(") && !ll.contains("_st("),
+            "{name} default IR must not emit _st/_tso thunks:\n{ll}"
+        );
+        assert!(
+            !ll.contains("load atomic ") && !ll.contains("store atomic "),
+            "{name} default IR must not emit atomic guest memory ops:\n{ll}"
+        );
+    }
+}

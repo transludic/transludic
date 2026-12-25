@@ -861,13 +861,23 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 Int1 | Int3 | Ud2 => {
                     // 64-bit code has no interpreter; if a handler skips over a trap (Rip +=
                     // len), the instruction after it needs to be discovered unless it is padding.
+                    // Skip only `0xcc` and runs of `0x00` (NOT `0x90`: compilers emit `nop`
+                    // after `__debugbreak`).
                     if self.traverse.module.bitness() == 64 {
                         let next = instr.next_ip32();
-                        if !matches!(
-                            self.traverse.mem.bytes.get(next as usize),
-                            None | Some(0x00 | 0x90 | 0xcc)
-                        ) {
-                            self.traverse.queue.add_candidate(next);
+                        let tail = self.traverse.mem.bytes.get(next as usize..).unwrap_or(&[]);
+                        let is_pad = tail.is_empty()
+                            || tail[0] == 0xcc
+                            || tail == [0x00]
+                            || tail.starts_with(&[0x00, 0x00]);
+                        if !is_pad {
+                            if tail[0] == 0x00 {
+                                if self.traverse.decodes_like_code(next) {
+                                    self.traverse.queue.enqueue(block_ip.with_local(next));
+                                }
+                            } else {
+                                self.traverse.queue.add_candidate(next);
+                            }
                         }
                     }
                 }
@@ -1015,5 +1025,67 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             log::warn!("{ip} {instr}  ; indirect via memory");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gather::{EntryPoint, Gather, Traverse};
+    use crate::{IP, Module, State, WindowsModule};
+
+    fn gather_at(bits: u32, code: &[u8]) -> Vec<u32> {
+        const BASE: u32 = 0x40_1000;
+        let mut state = State::default();
+        state.module = Module::Windows(WindowsModule {
+            bits,
+            code_memory: BASE..BASE + 0x1000,
+            ..Default::default()
+        });
+        state.mem.reserve(".text".into(), BASE, 0x1000);
+        // Fill with 0xcc so trailing uninitialized bytes don't look like code.
+        state.mem.write_bytes(BASE, &[0xcc; 0x100]);
+        state.mem.write_bytes(BASE, code);
+        let gather = Gather {
+            entry_points: vec![EntryPoint::Single(IP::Flat(BASE))],
+            ..Default::default()
+        };
+        let mut tr = Traverse::new(&state, &gather);
+        tr.discover();
+        tr.blocks.keys().copied().collect()
+    }
+
+    /// H68: in 64-bit code, after `int3`, `int1`, or `ud2`, discover a following `0x90` (`nop`,
+    /// emitted after `__debugbreak`) or single-`0x00` instruction (`add al, al`), while still
+    /// skipping `0xcc` padding and runs of `0x00`.
+    #[test]
+    fn trap_candidate_discovery_64() {
+        const BASE: u32 = 0x40_1000;
+        // int3; nop; mov eax, 1; ret -> discovers nop block at BASE + 1.
+        let blocks = gather_at(64, &[0xcc, 0x90, 0xb8, 1, 0, 0, 0, 0xc3]);
+        assert!(blocks.contains(&(BASE + 1)), "int3 + nop: {blocks:x?}");
+
+        // int1; nop; ret -> discovers nop block at BASE + 1.
+        let blocks = gather_at(64, &[0xf1, 0x90, 0xc3]);
+        assert!(blocks.contains(&(BASE + 1)), "int1 + nop: {blocks:x?}");
+
+        // ud2; nop; ret -> discovers nop block at BASE + 2.
+        let blocks = gather_at(64, &[0x0f, 0x0b, 0x90, 0xc3]);
+        assert!(blocks.contains(&(BASE + 2)), "ud2 + nop: {blocks:x?}");
+
+        // int3; add al, al (00 c0); ret -> single 0x00 is NOT a run of 0x00, so discovered.
+        let blocks = gather_at(64, &[0xcc, 0x00, 0xc0, 0xc3]);
+        assert!(blocks.contains(&(BASE + 1)), "int3 + 00 c0: {blocks:x?}");
+
+        // int3; 0xcc 0xcc -> int3 padding skipped.
+        let blocks = gather_at(64, &[0xcc, 0xcc, 0xcc]);
+        assert!(!blocks.contains(&(BASE + 1)), "int3 + 0xcc: {blocks:x?}");
+
+        // int3; 0x00 0x00 0x00 -> zero-byte padding run skipped.
+        let blocks = gather_at(64, &[0xcc, 0x00, 0x00, 0x00]);
+        assert!(!blocks.contains(&(BASE + 1)), "int3 + 00 00: {blocks:x?}");
+
+        // 32-bit mode: unchanged (does not enqueue candidate after int3).
+        let blocks = gather_at(32, &[0xcc, 0x90, 0xc3]);
+        assert!(!blocks.contains(&(BASE + 1)), "32-bit int3: {blocks:x?}");
     }
 }

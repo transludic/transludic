@@ -27,18 +27,18 @@ below is about parallel mode.
 | plain load, `tso-atomic` | `load(Acquire)` if aligned | memory.rs:307, 773-776 | `ldapr` | `i32.atomic.load` (seq_cst) |
 | plain store, `tso-atomic` | `store(Release)` if aligned | memory.rs:333, 793-796 | `stlr` | `i32.atomic.store` (seq_cst) |
 | mfence | `fence(SeqCst)` in parallel mode, nothing in turns | interp: runtime/src/interp_isa.rs:1431; tc: tc/src/codegen/misc.rs:203 (TC_ATOMICS) | `dmb ish` | `atomic.fence` |
-| xchg [m], lock xchg (tc) | `atomic_swap` = `swap(SeqCst)` (+ `wasm_rmw_fence` on wasm32, #2848) | tc mod.rs:1194; memory.rs:547 | `swpal` | `atomic.fence` + `i32.atomic.rmw.xchg` + `atomic.fence` |
-| lock xadd (tc) | `atomic_fetch_add` = `fetch_add(SeqCst)` (+ `wasm_rmw_fence` on wasm32, #2848) | tc mod.rs:1202; memory.rs:551 | `ldaddal` | `atomic.fence` + `i32.atomic.rmw.add` + `atomic.fence` |
-| lock cmpxchg (tc), cmpxchg8b (tc, interp), InterlockedCompareExchange | `atomic_cmpxchg`: `compare_exchange(SeqCst, SeqCst)` (+ `wasm_rmw_fence` on wasm32, #2848), and on a failed compare a CAS writing back the value seen (issue 2846) | tc mod.rs:1218; interp_isa.rs:1181; win32/winapi/src/kernel32/sync.rs:565; memory.rs:629-637, 543 | `casal` (+ `casal` write-back) | `atomic.fence` + `i32.atomic.rmw.cmpxchg` + `atomic.fence` |
-| other lock ops (tc: add, or, inc, bts, ...) | `atomic_load(SeqCst)` then a `compare_exchange(old, new)` loop (+ `wasm_rmw_fence` on wasm32, #2848) | tc mod.rs:1279-1286; memory.rs:538, 543 | `ldar` + `casal` | `i32.atomic.load` + `atomic.fence` + `i32.atomic.rmw.cmpxchg` + `atomic.fence` |
+| xchg [m], lock xchg (tc) | `atomic_swap` = `swap(SeqCst)` | tc mod.rs:1194; memory.rs:547 | `swpal` | `i32.atomic.rmw.xchg` |
+| lock xadd (tc) | `atomic_fetch_add` = `fetch_add(SeqCst)` | tc mod.rs:1202; memory.rs:551 | `ldaddal` | `i32.atomic.rmw.add` |
+| lock cmpxchg (tc), cmpxchg8b (tc, interp), InterlockedCompareExchange | `atomic_cmpxchg`: `compare_exchange(SeqCst, SeqCst)`, and on a failed compare a CAS writing back the value seen (issue 2846) | tc mod.rs:1218; interp_isa.rs:1181; win32/winapi/src/kernel32/sync.rs:565; memory.rs:629-637, 543 | `casal` (+ `casal` write-back) | `i32.atomic.rmw.cmpxchg` |
+| other lock ops (tc: add, or, inc, bts, ...) | `atomic_load(SeqCst)` then a `compare_exchange(old, new)` loop | tc mod.rs:1279-1286; memory.rs:538, 543 | `ldar` + `casal` | `i32.atomic.load` + `i32.atomic.rmw.cmpxchg` |
 | every locked op (interp) | the same: `atomic_load` then CAS(old, new or old) loop, so a failed cmpxchg also writes | interp_isa.rs:728, 1226, 1236 | `ldar` + `casal` | as tc's |
 | JIT plain load / store | wasm `i32.load` / `i32.store`, whatever `tso-atomic` says (issue 2849) | win32/pe-interp/jit/src/wasm.rs:1027, 1044 | (engine) | `i32.load` / `i32.store` |
 | JIT lock ops, xchg [m], mfence | not lowered: the instruction falls back to the interpreter's arms above | jit/src/front.rs `jit_supported` refuses them (jit/src/tests_xchg_lock.rs) | as interp | as interp |
 | IR (LLVM) plain load / store | `load`/`store ..., align 1`, whatever `tso-atomic` says (issue 2849) | jit/src/llvm.rs `Op::Load`, `Op::Store` | `ldr`/`str` | `i32.load`/`i32.store` |
 | IR (tc) mfence (TC_ATOMICS) | `fence seq_cst`; same mapping as Rust mode. No store is forwarded to a load past it or past a locked op (issue 2902; jit/src/tests_tso_fence.rs) | jit/src/front.rs `Mfence`; llvm.rs `Op::Fence` | `dmb ish` | `atomic.fence` |
-| IR (tc) xchg [m] | same mapping as Rust mode: `tcir_xchg` calls `atomic_swap` (+ `fence seq_cst` around call when `wasm`) | llvm.rs `Op::Swap`; runtime/src/tcir.rs | `swpal` | `atomic.fence` + `i32.atomic.rmw.xchg` + `atomic.fence` |
-| IR (tc) lock cmpxchg, cmpxchg8b | same mapping as Rust mode: `tcir_cmpxchg`, `tcir_cmpxchg8b` call `atomic_cmpxchg` (+ `fence seq_cst` around call when `wasm`) | llvm.rs `Op::CmpXchg`, `Op::CmpXchg8`; tcir.rs | `casal` (+ `casal` write-back) | `atomic.fence` + `i32.atomic.rmw.cmpxchg` + `atomic.fence` |
-| IR (tc) lock add, sub, and, or, xor, inc, dec, and lock xadd | same mapping as Rust mode's other lock ops: `tcir_locked` runs `atomic_load` then the `atomic_cas` loop (+ `fence seq_cst` around call when `wasm`). For lock xadd that is not Rust mode's `fetch_add` | llvm.rs `Op::Locked`; tcir.rs `locked_rmw` | `ldar` + `casal` | `i32.atomic.load` + `atomic.fence` + `i32.atomic.rmw.cmpxchg` + `atomic.fence` |
+| IR (tc) xchg [m] | same mapping as Rust mode: `tcir_xchg` calls `atomic_swap` | llvm.rs `Op::Swap`; runtime/src/tcir.rs | `swpal` | `i32.atomic.rmw.xchg` |
+| IR (tc) lock cmpxchg, cmpxchg8b | same mapping as Rust mode: `tcir_cmpxchg`, `tcir_cmpxchg8b` call `atomic_cmpxchg` | llvm.rs `Op::CmpXchg`, `Op::CmpXchg8`; tcir.rs | `casal` (+ `casal` write-back) | `i32.atomic.rmw.cmpxchg` |
+| IR (tc) lock add, sub, and, or, xor, inc, dec, and lock xadd | same mapping as Rust mode's other lock ops: `tcir_locked` runs `atomic_load` then the `atomic_cas` loop. For lock xadd that is not Rust mode's `fetch_add` | llvm.rs `Op::Locked`; tcir.rs `locked_rmw` | `ldar` + `casal` | `i32.atomic.load` + `i32.atomic.rmw.cmpxchg` |
 
 The instruction columns are what LLVM 21 makes of the Rust: `rustc --emit=llvm-ir` of each
 primitive (the same orderings as above), compiled with `clang --target=arm64-apple-macos
@@ -87,8 +87,7 @@ LB, IRIW and 2+2W (and MP+xchg, MP+cas_ld, IRIW+xchgs, where only one side is lo
 That is parallel mode with plain accesses, the default build (turns mode runs one guest thread at a
 time and is unaffected); strict ordering is the `runtime/tso-atomic` opt-in, made the default only
 if it costs under 10% (issue 2847, which tracks the measurement; those rows' issue column says so).
-On an LL/SC engine, xchg and lock add were not full fences (SB+xchgs, SB+lockadds) until
-`wasm_rmw_fence` / wasm `fence seq_cst` bracketed Wasm RMWs: issue 2848. A failing lock cmpxchg was
+On an LL/SC engine, xchg and lock add are not full fences (SB+xchgs, SB+lockadds: issue 2848). A failing lock cmpxchg was
 not a barrier on
 ARM (SB+cas_lds-fail) until memory.rs's write-back: issue 2846.
 

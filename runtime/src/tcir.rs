@@ -246,18 +246,26 @@ pub fn enter_dos(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 #[inline(always)]
 fn run(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     #[cfg(not(target_family = "wasm"))]
-    struct CallbackArm(*mut u32);
+    struct CallbackArm(*mut u32, *mut u32, u32);
     #[cfg(not(target_family = "wasm"))]
     impl Drop for CallbackArm {
         #[inline(always)]
         fn drop(&mut self) {
-            unsafe { *self.0 -= 1 };
+            unsafe {
+                *self.0 -= 1;
+                *self.1 = self.2;
+            }
         }
     }
     #[cfg(not(target_family = "wasm"))]
     let _arm = {
+        let saved_jump_depth = ctx.jump_depth;
         ctx.callback_unwind_depth += 1;
-        CallbackArm(&raw mut ctx.callback_unwind_depth)
+        CallbackArm(
+            &raw mut ctx.callback_unwind_depth,
+            &raw mut ctx.jump_depth,
+            saved_jump_depth,
+        )
     };
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
@@ -296,18 +304,20 @@ pub fn enter_body(
         0
     };
     #[cfg(not(target_family = "wasm"))]
-    struct EnterGuard(*mut u32, *mut u32, u32);
+    struct EnterGuard(*mut u32, *mut u32, *mut u32, u32, u32);
     #[cfg(not(target_family = "wasm"))]
     impl Drop for EnterGuard {
         #[inline(always)]
         fn drop(&mut self) {
             unsafe {
-                *self.0 = self.2;
+                *self.0 = self.3;
                 *self.1 -= 1;
+                *self.2 = self.4;
             }
         }
     }
     let saved_depth = ctx.depth;
+    let saved_jump_depth = ctx.jump_depth;
     ctx.depth = saved_depth + 1;
     #[cfg(not(target_family = "wasm"))]
     let _guard = {
@@ -315,7 +325,9 @@ pub fn enter_body(
         EnterGuard(
             &raw mut ctx.depth,
             &raw mut ctx.callback_unwind_depth,
+            &raw mut ctx.jump_depth,
             saved_depth,
+            saved_jump_depth,
         )
     };
     let mem = ctx.memory.base_ptr();
@@ -334,6 +346,7 @@ pub fn enter_body(
     #[cfg(target_family = "wasm")]
     {
         ctx.depth = saved_depth;
+        ctx.jump_depth = saved_jump_depth;
     }
     ret
 }
@@ -689,11 +702,13 @@ pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) 
 fn finish_callback_jump(
     ctx: &mut Context,
     saved_depth: u32,
+    saved_jump_depth: u32,
     payload: Box<dyn std::any::Any + Send>,
 ) -> u64 {
     match payload.downcast::<crate::CallbackJump>() {
         Ok(jump) => {
             ctx.depth = saved_depth;
+            ctx.jump_depth = saved_jump_depth;
             ctx.unwinding = false;
             ctx.jumped = false;
             ctx.jump_frame = 0;
@@ -719,11 +734,17 @@ fn catch_callback_jump(ctx: &mut Context, f: impl FnOnce(&mut Context) -> u64) -
     #[cfg(not(target_family = "wasm"))]
     {
         let saved_depth = ctx.depth;
+        let saved_jump_depth = ctx.jump_depth;
         let ctx_ptr = ctx as *mut Context;
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(unsafe { &mut *ctx_ptr })))
         {
             Ok(word) => word,
-            Err(payload) => finish_callback_jump(unsafe { &mut *ctx_ptr }, saved_depth, payload),
+            Err(payload) => finish_callback_jump(
+                unsafe { &mut *ctx_ptr },
+                saved_depth,
+                saved_jump_depth,
+                payload,
+            ),
         }
     }
 }
@@ -808,14 +829,6 @@ pub unsafe extern "C-unwind" fn tcir_trap(st: *mut u8, at: u32) -> u64 {
     crate::exit_kind::pack(kind, pc)
 }
 
-/// Wasm32 `#2848`: fence around RMW helpers under `tso-atomic` so a browser Wasm JIT cannot
-/// reorder an atomic RMW past surrounding non-atomic memory operations.
-#[inline(always)]
-fn wasm_rmw_fence() {
-    #[cfg(all(target_arch = "wasm32", feature = "tso-atomic"))]
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 /// Trap reached when a pointer/table call whose caller reads returned flags returns from a
 /// callee that did not stamp `Context::ret_flags_esp` with the caller's post-call `esp` (e.g.
 /// a table overwritten at runtime with an unmarked callee, or an unmarked callee that called a
@@ -843,15 +856,12 @@ pub unsafe extern "C-unwind" fn tcir_ret_flags_trap(st: *mut u8, call_at: u32, e
 /// `st` is the `st` a compiled function was entered with.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_xchg(st: *mut u8, size: u32, addr: u32, val: u32) -> u32 {
-    wasm_rmw_fence();
     let m = &unsafe { ctx_of(st) }.memory;
-    let r = match size {
+    match size {
         1 => m.atomic_swap::<u8>(addr, val as u8) as u32,
         2 => m.atomic_swap::<u16>(addr, val as u16) as u32,
         _ => m.atomic_swap::<u32>(addr, val),
-    };
-    wasm_rmw_fence();
-    r
+    }
 }
 
 /// Four bytes of maskmovq or maskmovdqu (jit ir::Op::MaskMov; irsimd): those of `v` whose byte in
@@ -1082,7 +1092,6 @@ pub unsafe extern "C-unwind" fn tcir_locked(
     addr: u32,
     val: u32,
 ) -> u32 {
-    wasm_rmw_fence();
     let m = &unsafe { ctx_of(st) }.memory;
     let f = move |a: u32| match op {
         LOCKED_ADD => a.wrapping_add(val),
@@ -1091,13 +1100,11 @@ pub unsafe extern "C-unwind" fn tcir_locked(
         LOCKED_OR => a | val,
         _ => a ^ val,
     };
-    let r = match size {
+    match size {
         1 => locked_rmw::<u8>(m, addr, |a| f(a as u32) as u8) as u32,
         2 => locked_rmw::<u16>(m, addr, |a| f(a as u32) as u16) as u32,
         _ => locked_rmw::<u32>(m, addr, f),
-    };
-    wasm_rmw_fence();
-    r
+    }
 }
 
 /// lock cmpxchg with memory (jit ir::Op::CmpXchg): guest memory's `size` (1, 2 or 4) bytes at
@@ -1114,15 +1121,12 @@ pub unsafe extern "C-unwind" fn tcir_cmpxchg(
     expect: u32,
     new: u32,
 ) -> u32 {
-    wasm_rmw_fence();
     let m = &unsafe { ctx_of(st) }.memory;
-    let r = match size {
+    match size {
         1 => m.atomic_cmpxchg::<u8>(addr, expect as u8, new as u8) as u32,
         2 => m.atomic_cmpxchg::<u16>(addr, expect as u16, new as u16) as u32,
         _ => m.atomic_cmpxchg::<u32>(addr, expect, new),
-    };
-    wasm_rmw_fence();
-    r
+    }
 }
 
 /// lock cmpxchg8b (jit ir::Op::CmpXchg8), as `tcir_cmpxchg` with 8 bytes.
@@ -1136,12 +1140,9 @@ pub unsafe extern "C-unwind" fn tcir_cmpxchg8b(
     expect: u64,
     new: u64,
 ) -> u64 {
-    wasm_rmw_fence();
-    let r = unsafe { ctx_of(st) }
+    unsafe { ctx_of(st) }
         .memory
-        .atomic_cmpxchg::<u64>(addr, expect, new);
-    wasm_rmw_fence();
-    r
+        .atomic_cmpxchg::<u64>(addr, expect, new)
 }
 
 /// `in` from port `port` in Windows code (jit ir::Op::PortIn): Rust mode's runtime::port_in,
@@ -1283,6 +1284,7 @@ fn compiled_longjmp_out_of_attention_callback_unwinds_trampoline() {
     ]);
 
     // Case 1: compiled helper calls longjmp to a frame above the interrupted frame.
+    ctx.stack_top = 0x3000;
     ctx.cpu.regs.esp = 0x2000;
     ctx.cpu.regs.eax = 0xaaaa;
     ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
