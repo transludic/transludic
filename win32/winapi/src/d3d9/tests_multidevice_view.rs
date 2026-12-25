@@ -6,6 +6,8 @@ use crate::test_util::{context_with, in_own_process};
 
 const PP: u32 = 0x2000;
 const OUT: u32 = 0x5000;
+const VP: u32 = 0x5040;
+const SC: u32 = 0x5080;
 
 fn setup() -> Context {
     let ctx = context_with(0x10_0000);
@@ -68,6 +70,103 @@ fn second_live_device_logs_shared_state_faked() {
 
             assert_eq!(IDirect3DDevice9::Release(ctx, dev2), 0);
             assert_eq!(IDirect3DDevice9::Release(ctx, dev1), 0);
+            assert_eq!(IDirect3D9::Release(ctx, d3d), 0);
+        },
+    );
+}
+
+#[test]
+fn single_device_viewport_scissor_rt_reset_and_stateblock() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::single_device_viewport_scissor_rt_reset_and_stateblock"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let d3d = Direct3DCreate9(ctx, 32);
+            let dev = create_dev(ctx, d3d, 640, 480);
+
+            // Initial viewport, scissor rect, and auto depth-stencil surface.
+            assert_eq!(IDirect3DDevice9::GetViewport(ctx, dev, VP), S_OK);
+            assert_eq!(&ctx.memory.read::<[u32; 6]>(VP)[..4], &[0, 0, 640, 480]);
+            assert_eq!(IDirect3DDevice9::GetScissorRect(ctx, dev, SC), S_OK);
+            assert_eq!(ctx.memory.read::<[i32; 4]>(SC), [0, 0, 640, 480]);
+            assert_eq!(
+                IDirect3DDevice9::GetDepthStencilSurface(ctx, dev, OUT),
+                S_OK
+            );
+            let ds = ctx.memory.read::<u32>(OUT);
+            assert_ne!(ds, 0);
+
+            // SetRenderTarget(0, rt) resets viewport and scissor to the new RT's dimensions.
+            assert_eq!(
+                IDirect3DDevice9::CreateRenderTarget(
+                    ctx,
+                    dev,
+                    32,
+                    24,
+                    D3DFMT_A8R8G8B8,
+                    0,
+                    0,
+                    0,
+                    OUT,
+                    0
+                ),
+                S_OK
+            );
+            let rt = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirect3DDevice9::SetRenderTarget(ctx, dev, 0, rt), S_OK);
+            assert_eq!(IDirect3DDevice9::GetViewport(ctx, dev, VP), S_OK);
+            assert_eq!(&ctx.memory.read::<[u32; 6]>(VP)[..4], &[0, 0, 32, 24]);
+            assert_eq!(IDirect3DDevice9::GetScissorRect(ctx, dev, SC), S_OK);
+            assert_eq!(ctx.memory.read::<[i32; 4]>(SC), [0, 0, 32, 24]);
+
+            // Custom viewport and scissor rect round-trip, and d3d8::SetViewport validates
+            // against RT0 dimensions.
+            ctx.memory
+                .write(VP, [0u32, 0, 100, 100, 0f32.to_bits(), 1f32.to_bits()]);
+            assert_eq!(
+                crate::d3d8::IDirect3DDevice8::SetViewport(ctx, dev, VP),
+                D3DERR_INVALIDCALL
+            );
+            ctx.memory
+                .write(VP, [2u32, 3, 28, 20, 0f32.to_bits(), 1f32.to_bits()]);
+            assert_eq!(IDirect3DDevice9::SetViewport(ctx, dev, VP), S_OK);
+            ctx.memory.write(SC, [3i32, 4, 20, 22]);
+            assert_eq!(IDirect3DDevice9::SetScissorRect(ctx, dev, SC), S_OK);
+            assert_eq!(IDirect3DDevice9::GetViewport(ctx, dev, VP), S_OK);
+            assert_eq!(&ctx.memory.read::<[u32; 6]>(VP)[..4], &[2, 3, 28, 20]);
+            assert_eq!(IDirect3DDevice9::GetScissorRect(ctx, dev, SC), S_OK);
+            assert_eq!(ctx.memory.read::<[i32; 4]>(SC), [3, 4, 20, 22]);
+
+            // StateBlock captures viewport and scissor and Apply restores both.
+            assert_eq!(
+                IDirect3DDevice9::CreateStateBlock(ctx, dev, stateblock::D3DSBT_ALL, OUT),
+                S_OK
+            );
+            let sb = ctx.memory.read::<u32>(OUT);
+            ctx.memory
+                .write(VP, [0u32, 0, 16, 16, 0f32.to_bits(), 1f32.to_bits()]);
+            assert_eq!(IDirect3DDevice9::SetViewport(ctx, dev, VP), S_OK);
+            ctx.memory.write(SC, [0i32, 0, 16, 16]);
+            assert_eq!(IDirect3DDevice9::SetScissorRect(ctx, dev, SC), S_OK);
+            assert_eq!(IDirect3DStateBlock9::Apply(ctx, sb), S_OK);
+            assert_eq!(IDirect3DDevice9::GetViewport(ctx, dev, VP), S_OK);
+            assert_eq!(&ctx.memory.read::<[u32; 6]>(VP)[..4], &[2, 3, 28, 20]);
+            assert_eq!(
+                crate::d3d8::IDirect3DDevice8::GetViewport(ctx, dev, VP),
+                S_OK
+            );
+            assert_eq!(&ctx.memory.read::<[u32; 6]>(VP)[..4], &[2, 3, 28, 20]);
+            assert_eq!(IDirect3DDevice9::GetScissorRect(ctx, dev, SC), S_OK);
+            assert_eq!(ctx.memory.read::<[i32; 4]>(SC), [3, 4, 20, 22]);
+
+            IDirect3DStateBlock9::Release(ctx, sb);
+            IDirect3DSurface9::Release(ctx, rt);
+            IDirect3DSurface9::Release(ctx, ds);
+            assert_eq!(IDirect3DDevice9::Release(ctx, dev), 0);
             assert_eq!(IDirect3D9::Release(ctx, d3d), 0);
         },
     );
