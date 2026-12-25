@@ -558,6 +558,12 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
     crash::set_context(ctx);
+    // Register the first thread's per-thread attention word and termination hooks, matching
+    // `program::run`.
+    // SAFETY: `ctx` stays pinned for the duration of `start`.
+    let _attn = unsafe { runtime::interrupt::register_attention(ctx.thread_id, &ctx.attention) };
+    runtime::interrupt::set_terminate_hook(|ctx| kernel32::is_terminated(ctx.thread_id));
+    runtime::interrupt::set_on_terminated(|_| kernel32::stop_if_terminated());
     stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
@@ -570,6 +576,20 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
     crate::gil::install();
     kernel32::init_static_tls(ctx, &[exe.image_base]);
     kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if let Err(err) = host::stack::run_on_protected_stack(|| {
+            ctx.call_guest(exe.entry_point, &[]);
+        }) {
+            log::warn!(
+                "protected host stack unavailable ({err}); routing through bounded interpreter"
+            );
+            runtime::interrupt::set_max_depth(runtime::interrupt::max_depth().min(200));
+            runtime::interp_api::set_force(vec![], vec![(0, u32::MAX)], None);
+            ctx.call_guest(exe.entry_point, &[]);
+        }
+    }
+    #[cfg(target_family = "wasm")]
     ctx.call_guest(exe.entry_point, &[]);
     // TODO: per Windows, we need to join any spawned threads here.
 }
@@ -1253,5 +1273,69 @@ pub mod test_util {
         }
         ctx.cpu.regs.esp -= 4;
         ctx.memory.write::<u32>(ctx.cpu.regs.esp, RET);
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use runtime::Cont;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn start_registers_attention_and_protected_stack() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::start_registers_attention_and_protected_stack"
+            ),
+            start_registers_attention_and_protected_stack_body,
+        );
+    }
+
+    fn start_registers_attention_and_protected_stack_body() {
+        static RAN: AtomicBool = AtomicBool::new(false);
+        fn entry(ctx: &mut Context) -> Cont {
+            RAN.store(true, Ordering::Relaxed);
+            // `start` must have registered this thread's attention word so timer signals land.
+            assert!(
+                runtime::interrupt::signal_thread(ctx.thread_id, runtime::interrupt::ATTN_TIMER,),
+                "start() must register the main thread's attention word"
+            );
+            assert_ne!(
+                ctx.attention.swap(0, Ordering::AcqRel) & runtime::interrupt::ATTN_TIMER,
+                0
+            );
+            #[cfg(target_os = "linux")]
+            assert!(
+                host::stack::is_protected(),
+                "start() must run the entry point on a protected host stack on Linux"
+            );
+            let ret = ctx.pop32();
+            ctx.indirect32(ret)
+        }
+
+        kernel32::init_state(0, 0..0);
+        crate::gil::note_translated_modules(1);
+        let mut ctx = crate::test_util::context();
+        ctx.blocks = runtime::CodeMap::made(&[(
+            runtime::RETURN_FROM_X86_ADDR32,
+            Context::return_from_x86 as runtime::ContFn,
+        )]);
+        let exe = EXEData {
+            image_base: 0,
+            resources: 0..0,
+            blocks: runtime::CodeMap::EMPTY,
+            funcs: runtime::CodeMap::EMPTY,
+            init: |_, _, _| {},
+            entry_point: Cont(entry, 0),
+        };
+        start(&mut ctx, &exe);
+        assert!(RAN.load(Ordering::Relaxed));
+        // Registration guard must have dropped when `start` returned.
+        assert!(!runtime::interrupt::signal_thread(
+            ctx.thread_id,
+            runtime::interrupt::ATTN_TIMER
+        ));
     }
 }

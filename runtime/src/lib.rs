@@ -287,6 +287,17 @@ impl Context {
         self.cpu64.regs.rsp = rsp;
     }
 
+    /// True when a control transfer (`pc` with current `esp`) inside an in-place attention
+    /// callback has jumped to a frame at or above the callback's trampoline (`attention_esp`),
+    /// such as a `longjmp` out of a timer callback.
+    #[inline]
+    pub fn escaped_attention(&self, pc: u32) -> bool {
+        let Some(target_esp) = self.attention_esp else {
+            return false;
+        };
+        pc != RETURN_FROM_X86_ADDR32 && self.cpu.regs.esp.wrapping_sub(target_esp) < (4 << 20)
+    }
+
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
         struct StackTopGuard(*mut u32, u32);
         impl Drop for StackTopGuard {
@@ -301,6 +312,19 @@ impl Context {
         let _top_guard = StackTopGuard(&raw mut self.stack_top, prev_top);
         let _guest = interrupt::guest_run();
         code_epoch::bump(code_epoch::Site::Enter);
+        struct AttentionEspReset(*mut Option<u32>, bool);
+        impl Drop for AttentionEspReset {
+            fn drop(&mut self) {
+                if self.1 {
+                    unsafe { *self.0 = None };
+                }
+            }
+        }
+        let set_attention_esp = self.in_attention && self.attention_esp.is_none();
+        if set_attention_esp {
+            self.attention_esp = Some(target_esp);
+        }
+        let _attn_esp_reset = AttentionEspReset(&raw mut self.attention_esp, set_attention_esp);
         let mut i = 0;
         while self.cpu.regs.esp != target_esp {
             self.recent[i] = f.0;
@@ -308,6 +332,16 @@ impl Context {
             self.cont_pc = f.1;
             f = f.0(self);
             if self.terminating {
+                break;
+            }
+            if self.in_attention && self.redirect != 0 {
+                break;
+            }
+            if self.escaped_attention(f.1)
+                && !std::ptr::fn_addr_eq(f.0, Context::return_from_x86 as ContFn)
+            {
+                self.redirect = f.1;
+                self.unwinding = true;
                 break;
             }
             if self.unwinding && f.1 != RETURN_FROM_X86_ADDR32 {
@@ -341,6 +375,7 @@ impl Context {
                 }
             }
         }
+        drop(_attn_esp_reset);
     }
 
     /// Run an exception handler (VEH, SEH frame handler, or C++ catch funclet) nested on top of
@@ -423,6 +458,11 @@ impl Context {
         self.depth = depth;
         if self.terminating {
             interrupt::on_terminated(self);
+            return Cont(Context::return_from_x86, ret);
+        }
+        if self.escaped_attention(ret) {
+            self.redirect = ret;
+            self.unwinding = true;
             return Cont(Context::return_from_x86, ret);
         }
         // A nested CRT call can temporarily change RC for another callee.

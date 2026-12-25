@@ -776,6 +776,18 @@ fn sse_variant_selected_by_build_target() {
             [d.join("t_1000.ll-aarch64"), d.join("t_4000.ll")]
         );
     }
+    // H3: TCIR_CHECKED_DEPTH=1 (`checked = true`) selects portable `.ll` on both x86-64 and ARM64.
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+    ] {
+        assert_eq!(
+            super::tcir_build::module_sources_with(&d, target, true),
+            [d.join("t_1000.ll"), d.join("t_4000.ll")],
+            "TCIR_CHECKED_DEPTH=1 must select portable .ll for {target}"
+        );
+    }
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -1235,4 +1247,47 @@ fn late_strength_reduction_is_scoped_and_keyed() {
         let other = Config::for_target(target, "", String::new());
         assert!(other.for_module(dense.as_bytes()).is_none());
     }
+}
+
+#[test]
+fn modules_for_target_emits_only_needed_variants() {
+    use super::Target;
+    use super::tcir::modules_for;
+    let rs = [region(0x1000, &[0x31, 0xc0, 0xc3])];
+    let resolve = |_: u32| None;
+    let make_plan = || {
+        let mut p = crate::llvm::Indirect::default();
+        p.registers = Some(&crate::calls::X86_64);
+        p
+    };
+    let names = |t: Option<Target>| -> Vec<String> {
+        let mut v: Vec<String> = modules_for(&rs, &resolve, make_plan(), t)
+            .map(|(n, _)| n)
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        names(Some(Target::Wasm)),
+        vec!["t_1000.ll", "t_1000.ll-wasm32"]
+    );
+    assert_eq!(
+        names(Some(Target::Native)),
+        vec!["t_1000.ll", "t_1000.ll-aarch64", "t_1000.ll-x86_64"]
+    );
+    assert_eq!(
+        names(None),
+        vec![
+            "t_1000.ll",
+            "t_1000.ll-aarch64",
+            "t_1000.ll-wasm32",
+            "t_1000.ll-x86_64"
+        ]
+    );
+}
+
+#[test]
+#[should_panic(expected = "iOS targets are not supported")]
+fn for_target_refuses_ios() {
+    let _ = Config::for_target("aarch64-apple-ios", "", String::new());
 }

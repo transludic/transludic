@@ -1718,3 +1718,61 @@ fn a_stop_at_a_loop_idioms_head_is_at_the_x86_codes_round() {
         }
     }
 }
+
+/// On native unchecked register rows (x86-64 and ARM64), a loop barrier (`Op::Barrier`) folds
+/// into the block's single attention poll (carrying the compiler fence) instead of emitting a
+/// second `@tcir_safepoint_requests` load and `@tcir_safepoint()` call per iteration. Without
+/// `Op::Barrier`, no compiler fence is emitted.
+#[test]
+fn native_row_folds_barrier_into_single_attention_poll() {
+    for (name, body, _) in loops() {
+        let with = lowered_with(&body, CODE, Head::Barrier);
+        let bare = lowered_with(&body, CODE, Head::Bare);
+        let resolve = |pc: u32| Some(format!("tcc_{pc:x}"));
+        for row in [&crate::calls::X86_64, &crate::calls::ARM64] {
+            let by_pc_w = HashMap::from([(with.pc, &with)]);
+            let mut plan_w = llvm::Indirect::new(std::slice::from_ref(&with), &[], |_| true);
+            plan_w.registers = Some(row);
+            let ll_w = llvm::module_tc_body(&with, &by_pc_w, &resolve, &plan_w, row);
+            // Inspect the primary body `@tr_1000` itself (the module also defines `@tm_1000`
+            // and the `@tcir_attn_slow` helper).
+            let tr_start = ll_w
+                .find(&format!("@tr_{:x}(", with.pc))
+                .expect("primary body defined");
+            let tr_end = ll_w[tr_start..].find("\n}\n").expect("primary body end");
+            let tr_body = &ll_w[tr_start..tr_start + tr_end];
+            assert_eq!(
+                tr_body.matches(FENCE).count(),
+                1,
+                "{name}, {}: expected 1 fence in primary body\n{tr_body}",
+                row.arch
+            );
+            assert_eq!(
+                tr_body.matches("@tcir_attn_slow(").count(),
+                1,
+                "{name}, {}: expected 1 attention poll in primary body\n{tr_body}",
+                row.arch
+            );
+            assert!(
+                !ll_w.contains("tcir_safepoint"),
+                "{name}, {}: native row must not emit separate tcir_safepoint\n{ll_w}",
+                row.arch
+            );
+
+            let by_pc_b = HashMap::from([(bare.pc, &bare)]);
+            let mut plan_b = llvm::Indirect::new(std::slice::from_ref(&bare), &[], |_| true);
+            plan_b.registers = Some(row);
+            let ll_b = llvm::module_tc_body(&bare, &by_pc_b, &resolve, &plan_b, row);
+            assert!(
+                !ll_b.contains(FENCE),
+                "{name}, {}: unexpected fence without Op::Barrier\n{ll_b}",
+                row.arch
+            );
+            assert!(
+                !ll_b.contains("tcir_safepoint"),
+                "{name}, {}: unexpected tcir_safepoint without Op::Barrier\n{ll_b}",
+                row.arch
+            );
+        }
+    }
+}

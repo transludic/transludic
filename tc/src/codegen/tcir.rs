@@ -1422,7 +1422,7 @@ impl CodeGen<'_> {
         let cfg = if dos {
             ""
         } else {
-            "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n"
+            "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
         };
         self.line(format!(
             "{cfg}unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
@@ -1546,7 +1546,7 @@ impl CodeGen<'_> {
                 }
             }
         }
-        if plan.registers.is_some() {
+        if plan.registers.is_some() && target != Some(super::Target::Wasm) {
             let cuts = llvm::compute_cycle_cuts(&ir.regions, (!hints.is_empty()).then_some(&hints));
             let normal_ret = plan
                 .bodies
@@ -1611,8 +1611,8 @@ impl CodeGen<'_> {
         let mut has_mid: HashSet<u32> = HashSet::new();
         let mut first_x64: Option<(u32, String, String)> = None;
         let mut first_arm64: Option<(u32, String, String)> = None;
-        for (name, ll) in modules(&ir.regions, &resolve, plan) {
-            let target_kept = if name.ends_with(".ll-x86_64") {
+        for (name, ll) in modules_for(&ir.regions, &resolve, plan, target) {
+            let target_kept = if name.ends_with(".ll-x86_64") || name.ends_with(".ll-aarch64") {
                 kept
             } else {
                 wasm_kept
@@ -1716,7 +1716,7 @@ impl CodeGen<'_> {
                 ir_funcs_native = Some(expr);
                 if !use_layout_iat && let Some(sym) = &iat_table_sym {
                     self.line(format!(
-                        "#[cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\"))]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static {sym}: [ContFn; {}] = [{}];",
+                        "#[cfg(all(any(target_arch = \"x86_64\", target_arch = \"aarch64\"), not(tcir_checked_depth)))]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static {sym}: [ContFn; {}] = [{}];",
                         iat_fns.len(),
                         iat_fns.join(", ")
                     ));
@@ -1769,10 +1769,11 @@ impl CodeGen<'_> {
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
         }
-        let non_native = if dos {
+        let has_native_ir = self.ir_funcs_native.is_some();
+        let non_native = if !has_native_ir {
             ""
         } else {
-            "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n"
+            "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
         };
         for pc in checked {
             let name = Self::func_name(pc);
@@ -1801,8 +1802,8 @@ impl CodeGen<'_> {
         }
         for o in called.into_inner() {
             let name = Self::func_name(o);
-            let cfg = if !dos && self.ir_lowered.contains(&o) {
-                "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n"
+            let cfg = if has_native_ir && self.ir_lowered.contains(&o) {
+                "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
             } else {
                 ""
             };
@@ -1926,10 +1927,24 @@ pub(super) fn parse_tso(var: Option<&str>) -> TsoSetting {
 /// `<crate>/ir/t_<entry>.ll` for each lowered function: a module of its own, so its text (the
 /// cache key's input) depends only on that function and the callees it names.
 /// Lazy: a big game's modules are GBs of text.
+#[cfg(test)]
 pub(crate) fn modules<'a>(
     regions: &'a [ir::Region],
     resolve: &'a dyn Fn(u32) -> Option<String>,
+    plan: llvm::Indirect<'a>,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    modules_for(regions, resolve, plan, None)
+}
+
+/// Like `modules`, emitting only the per-architecture variants needed for `target`:
+/// - `Some(Target::Native)`: `.ll`, `.ll-x86_64`, and `.ll-aarch64` (no `.ll-wasm32`).
+/// - `Some(Target::Wasm)`: `.ll` and `.ll-wasm32` (no `.ll-x86_64` or `.ll-aarch64`).
+/// - `None` (portable): all variants.
+pub(crate) fn modules_for<'a>(
+    regions: &'a [ir::Region],
+    resolve: &'a dyn Fn(u32) -> Option<String>,
     mut plan: llvm::Indirect<'a>,
+    target: Option<super::Target>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
     let tso_setting = parse_tso(std::env::var("TC_TSO").ok().as_deref());
     let non_x86_tso = match tso_setting {
@@ -1939,13 +1954,19 @@ pub(crate) fn modules<'a>(
     };
     let x86_tso = matches!(tso_setting, TsoSetting::On);
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let emit_native = target != Some(super::Target::Wasm);
+    let emit_wasm = target != Some(super::Target::Native);
+    if !emit_native {
+        plan.wasm = true;
+    }
     regions.iter().flat_map(move |r| {
         let _at = At("writing", r.pc);
         let (ll, native) = if let Some(row) = plan.registers {
             plan.tso = non_x86_tso && !r.dos;
             let ll = llvm::module_tc_portable(r, &by_pc, resolve, &plan);
             plan.tso = x86_tso && !r.dos;
-            let native = (!r.dos).then(|| llvm::module_tc_body(r, &by_pc, resolve, &plan, row));
+            let native = (emit_native && !r.dos)
+                .then(|| llvm::module_tc_body(r, &by_pc, resolve, &plan, row));
             (ll, native)
         } else {
             plan.tso = non_x86_tso && !r.dos;
@@ -1953,11 +1974,11 @@ pub(crate) fn modules<'a>(
         };
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
         plan.tso = non_x86_tso && !r.dos;
-        let arm64 = plan.registers.map(|_| {
+        let arm64 = (emit_native && plan.registers.is_some() && !r.dos).then(|| {
             let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::ARM64);
             (format!("t_{:x}.ll-aarch64", r.pc), body)
         });
-        let wasm = plan.registers.map(|_| {
+        let wasm = (emit_wasm && plan.registers.is_some() && !r.dos).then(|| {
             let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::WASM32);
             (format!("t_{:x}.ll-wasm32", r.pc), body)
         });

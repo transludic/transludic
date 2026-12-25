@@ -3062,22 +3062,31 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "  call void @tcir_spin()");
                     }
                     Op::Barrier => {
-                        // Rust mode's `runtime::loop_barrier()`: compiler_fence, then one relaxed
-                        // load and a cold call that returns. Nothing is spilled for it: the hook
-                        // reads no guest CPU state (winapi gil.rs safepoint), as in Rust mode.
-                        let (go, sp) = (self.fresh("bag"), self.fresh("bas"));
-                        let load = self.shared_load(Shared::Requests);
-                        let _ = writeln!(
-                            self.body,
-                            "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = {load}\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
-                        );
-                        self.label(sp);
-                        let bar_plan = self.frame.barrier_plan(v);
-                        self.materialize_slots(bar_plan.spill, &format!("{}bs", &me[1..]));
-                        let _ = writeln!(self.body, "  call void @tcir_safepoint()");
-                        self.reload_slots(bar_plan.reload, &format!("{}br", &me[1..]));
-                        let _ = writeln!(self.body, "  br label %{go}");
-                        self.label(go);
+                        if self.row.is_some_and(|row| !row.depth_checked) && !self.r.dos {
+                            // Native unchecked rows fold the loop barrier into the block's
+                            // attention poll (`emit_attention_poll` emits the compiler fence and
+                            // polls `ctx.attention`, which serves `ATTN_SUSPEND` without a second
+                            // load/branch per iteration).
+                            debug_assert!(self.polled.contains(&self.bi));
+                        } else {
+                            // Rust mode's `runtime::loop_barrier()`: compiler_fence, then one
+                            // relaxed load and a cold call that returns. Nothing is spilled for
+                            // it: the hook reads no guest CPU state (winapi gil.rs safepoint), as
+                            // in Rust mode.
+                            let (go, sp) = (self.fresh("bag"), self.fresh("bas"));
+                            let load = self.shared_load(Shared::Requests);
+                            let _ = writeln!(
+                                self.body,
+                                "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = {load}\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
+                            );
+                            self.label(sp);
+                            let bar_plan = self.frame.barrier_plan(v);
+                            self.materialize_slots(bar_plan.spill, &format!("{}bs", &me[1..]));
+                            let _ = writeln!(self.body, "  call void @tcir_safepoint()");
+                            self.reload_slots(bar_plan.reload, &format!("{}br", &me[1..]));
+                            let _ = writeln!(self.body, "  br label %{go}");
+                            self.label(go);
+                        }
                     }
                     Op::Rdtsc => {
                         let _ = writeln!(
@@ -5055,7 +5064,7 @@ fn module_tc_linked_opt(
     let emit =
         |native, regions: &[&Region], links| emit_linked(r, resolve, plan, native, regions, links);
     let ll = emit(false, &regions, links);
-    if !with_native {
+    if !with_native || plan.wasm {
         return (ll, None);
     }
     if let (Some(row), Some(by_pc)) = (plan.registers, by_pc) {
@@ -6691,6 +6700,7 @@ fn emit_with<'a>(
             links.by_pc,
             links.facts,
             links.predicted,
+            links.iat_calls,
             row,
             matches!(mode, EntryMode::OtherEntry),
         )

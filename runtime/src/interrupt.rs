@@ -1,13 +1,23 @@
 //! Interrupts: running something on the program's thread between two of its instructions, as a
 //! thread of its own would (timer callbacks while the program busy-waits on what they update).
 //!
-//! The bound on nested translated calls doubles as the request. Every translated function
-//! compares the depth with `max_depth()` on entry (see Context::depth and tc's gen_wrapper);
-//! `request` sets the bound to 0 from outside the program's thread (natively a host thread, on
-//! the web the page through shared memory), so the program's next call unwinds to the
-//! trampoline, which restores the bound and runs the handler before continuing. A builtin called
-//! through a pointer (Context::run_builtin) runs the handler itself and unwinds nothing. Code
-//! that makes no calls isn't interrupted.
+//! Native IR targets (`x86_64`, `aarch64`) poll a per-thread attention bitmask
+//! (`Context::attention` at `exit_kind::ATTN_OFF`) at compiled loop headers, call-graph cycle
+//! cuts, and runtime entry/builtin boundaries. External threads signal a guest thread via
+//! `signal_thread` / `request_timer` (which sets `ATTN_*` bits in that thread's `attention`
+//! word), and `tcir_attention` / `serve_attention` handles termination, suspension, preemption,
+//! and timer callbacks in place without unwinding compiled frames (saving and restoring guest
+//! CPU state around callbacks). Because loop headers poll `Context::attention`, native code
+//! that makes no calls is still interrupted.
+//!
+//! On wasm (and checked-depth / Rust-mode builds), the bound on nested translated calls doubles
+//! as the request. Every translated function compares the depth with `max_depth()` on entry
+//! (see `Context::depth` and tc's `gen_wrapper`); `request` sets the bound to 0 from outside
+//! the program's thread (on the web, the page through shared memory), so the program's next
+//! call unwinds to the trampoline, which restores the bound and runs the handler before
+//! continuing. A builtin called through a pointer (`Context::run_builtin`) runs the handler
+//! itself and unwinds nothing. On those targets, code that makes no calls isn't interrupted
+//! via `MAX_DEPTH`.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -336,6 +346,14 @@ pub fn serve_attention_with(
         }
         let prev_in_attention = std::mem::replace(&mut ctx.in_attention, true);
         let _attn_guard = InAttentionGuard(&raw mut ctx.in_attention, prev_in_attention);
+        struct AttentionEspGuard(*mut Option<u32>, Option<u32>);
+        impl Drop for AttentionEspGuard {
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
+        let saved_attention_esp = ctx.attention_esp.take();
+        let _attn_esp_guard = AttentionEspGuard(&raw mut ctx.attention_esp, saved_attention_esp);
 
         if need_preempt && (bits & ATTN_PREEMPT != 0 || PREEMPT.swap(false, Ordering::Relaxed)) {
             PREEMPT.store(false, Ordering::Relaxed);
@@ -348,6 +366,7 @@ pub fn serve_attention_with(
                 f(ctx);
             }
         }
+        drop(_attn_esp_guard);
         drop(_attn_guard);
         crate::code_epoch::bump(crate::code_epoch::Site::Turn);
 
@@ -356,15 +375,17 @@ pub fn serve_attention_with(
             ctx.unwinding = false;
             return crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, target);
         }
-        if ctx.unwinding {
-            return crate::exit_kind::pack(crate::exit_kind::EXIT_UNWIND, pc);
-        }
+        let unwound = ctx.unwinding;
         ctx.cpu = saved_cpu;
         #[cfg(feature = "x64")]
         {
             ctx.cpu64 = saved_cpu64;
         }
         ctx.redirect = saved_redirect;
+        if unwound {
+            ctx.unwinding = true;
+            return crate::exit_kind::pack(crate::exit_kind::EXIT_UNWIND, pc);
+        }
         ctx.unwinding = saved_unwinding;
     }
     // 4. ATTN_APC is delivered only at alertable waits; never dispatch APCs at arbitrary polls.
@@ -833,5 +854,54 @@ mod attention_tests {
         serve_attention_with(&mut ctx, 0x401000, Some(on_t), Some(on_p), None, None);
         assert!(TICKS.load(Ordering::Relaxed) > 0);
         assert!(PREEMPTS.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn attention_unwind_restores_cpu_and_builtin_uses_real_pc() {
+        use crate::codemap::CodeMap;
+        use crate::exit_kind::{EXIT_UNWIND, pack};
+        use crate::{Cont, Flags};
+
+        // 1. Callback returns normally (redirect == 0) while leaving unwinding set:
+        //    saved CPU state must still be restored before returning EXIT_UNWIND.
+        let mut ctx = crate::test_context();
+        ctx.cpu.regs.eax = 0x1357_2468;
+        ctx.cpu.regs.esp = 0x2040;
+        ctx.cpu.flags = Flags::CF | Flags::DF;
+        fn clobber_and_leave_unwinding(c: &mut Context) {
+            c.cpu.regs.eax = 0xdead_beef;
+            c.cpu.regs.esp = 0x9999;
+            c.cpu.flags = Flags::empty();
+            c.unwinding = true;
+        }
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+        let w = serve_attention_with(
+            &mut ctx,
+            0x403333,
+            Some(clobber_and_leave_unwinding),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(w, pack(EXIT_UNWIND, 0x403333));
+        assert!(ctx.unwinding);
+        assert_eq!(ctx.cpu.regs.eax, 0x1357_2468);
+        assert_eq!(ctx.cpu.regs.esp, 0x2040);
+        assert_eq!(ctx.cpu.flags, Flags::CF | Flags::DF);
+
+        // 2. Builtin interrupted by attention passes its own guest address, not stale cont_pc.
+        const STALE_PC: u32 = 0x401111;
+        const BUILTIN_PC: u32 = 0x407777;
+        fn dummy_builtin(_: &mut Context) -> Cont {
+            panic!("builtin should not run when attention unwinds before it");
+        }
+        let mut ctx = crate::test_context();
+        ctx.blocks = CodeMap::made(&[(BUILTIN_PC, dummy_builtin as crate::ContFn)]);
+        ctx.cont_pc = STALE_PC;
+        ctx.attention.fetch_or(ATTN_TERMINATE, Ordering::Release);
+        let ret = ctx.dispatch(BUILTIN_PC);
+        assert_eq!(ret, BUILTIN_PC);
+        assert!(ctx.unwinding);
+        assert!(ctx.terminating);
     }
 }

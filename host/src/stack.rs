@@ -358,6 +358,17 @@ pub fn spawn_protected_thread(name: String, f: Box<dyn FnOnce() + Send>) -> Resu
                 );
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Ok(cname) = std::ffi::CString::new(payload.name.as_bytes()) {
+            let mut truncated = cname.into_bytes_with_nul();
+            if truncated.len() > 64 {
+                truncated.truncate(63);
+                truncated.push(0);
+            }
+            unsafe {
+                libc::pthread_setname_np(truncated.as_ptr() as *const libc::c_char);
+            }
+        }
         let _alt = install_altstack();
         #[cfg(target_os = "linux")]
         let _guard = {
@@ -476,5 +487,30 @@ mod tests {
         )
         .unwrap();
         assert!(rx.recv().unwrap());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn spawn_protected_thread_sets_name() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_protected_thread(
+            "guest-audio".into(),
+            Box::new(move || {
+                let mut buf = [0u8; 64];
+                let rc = unsafe {
+                    libc::pthread_getname_np(
+                        libc::pthread_self(),
+                        buf.as_mut_ptr() as *mut libc::c_char,
+                        buf.len(),
+                    )
+                };
+                assert_eq!(rc, 0);
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                tx.send(String::from_utf8_lossy(&buf[..end]).into_owned())
+                    .unwrap();
+            }),
+        )
+        .unwrap();
+        assert_eq!(rx.recv().unwrap(), "guest-audio");
     }
 }

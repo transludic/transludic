@@ -872,19 +872,74 @@ impl Lx<'_> {
         (res.regs, res.st, res.mem, format!("%{tag}w64"))
     }
 
-    /// Tail-jump to `name`, stopping with `EXIT_UNWIND` if attention was requested on checked rows.
-    fn tail_body(&mut self, regs: &Regs, name: &str, pc: &str) {
+    /// Unwind with `EXIT_UNWIND` if an interrupt/attention request is pending. On depth-checked
+    /// rows this tests `tcir_max_depth == 0`; on native unchecked rows it tests `ctx.attention != 0`.
+    fn unwind_if_attention(&mut self, regs: &Regs, pc: &str) {
+        let (stop, on) = (self.fresh("stop"), self.fresh("on"));
         if self.row().depth_checked {
-            let (stop, on) = (self.fresh("stop"), self.fresh("on"));
             let limit = self.limit();
             let _ = writeln!(
                 self.body,
                 "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
             );
-            self.label(stop);
-            self.leave(regs, EXIT_UNWIND, pc);
-            self.label(on);
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  %{stop}ap = getelementptr i8, ptr %st, i64 {ATTN_OFF}\n  %{stop}aw = load atomic volatile i32, ptr %{stop}ap monotonic, align 4, !tbaa !9\n  %{stop}c = icmp ne i32 %{stop}aw, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+            );
         }
+        self.label(stop);
+        self.leave(regs, EXIT_UNWIND, pc);
+        self.label(on);
+    }
+
+    /// Guard a non-tail cross-form jump (`call_tail_as_ret`, middle-entry/split-chunk jump,
+    /// `enter_mid`): unwind with `EXIT_UNWIND` when attention is pending or cross-form nesting
+    /// reaches the bound, otherwise increment `DEPTH_OFF` across the nested call. Returns the
+    /// SSA name of the saved depth to restore via `end_bounded_call`.
+    fn begin_bounded_call(&mut self, regs: &Regs, pc: &str) -> String {
+        const MAX_NESTED_JUMP_DEPTH: u32 = 64;
+        let (stop, on) = (self.fresh("stop"), self.fresh("on"));
+        let dp = format!("%{stop}dp");
+        let d = format!("%{stop}d");
+        let _ = writeln!(
+            self.body,
+            "  {dp} = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n  {d} = load i32, ptr {dp}, align 4, !tbaa !9"
+        );
+        if self.row().depth_checked {
+            let limit = self.limit();
+            let _ = writeln!(
+                self.body,
+                "  %{stop}c = icmp uge i32 {d}, {limit}\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+            );
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  %{stop}ap = getelementptr i8, ptr %st, i64 {ATTN_OFF}\n  %{stop}aw = load atomic volatile i32, ptr %{stop}ap monotonic, align 4, !tbaa !9\n  %{stop}att = icmp ne i32 %{stop}aw, 0\n  %{stop}deep = icmp uge i32 {d}, {MAX_NESTED_JUMP_DEPTH}\n  %{stop}c = or i1 %{stop}att, %{stop}deep\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+            );
+        }
+        self.label(stop);
+        self.leave(regs, EXIT_UNWIND, pc);
+        self.label(on);
+        let d1 = self.fresh("d1");
+        let _ = writeln!(
+            self.body,
+            "  %{d1} = add i32 {d}, 1\n  store i32 %{d1}, ptr {dp}, align 4, !tbaa !9"
+        );
+        d
+    }
+
+    fn end_bounded_call(&mut self, res_st: &str, saved_depth: &str) {
+        let tag = self.fresh("ed");
+        let _ = writeln!(
+            self.body,
+            "  %{tag}dp = getelementptr i8, ptr {res_st}, i64 {DEPTH_OFF}\n  store i32 {saved_depth}, ptr %{tag}dp, align 4, !tbaa !9"
+        );
+    }
+
+    /// Tail-jump to `name`, stopping with `EXIT_UNWIND` if attention was requested.
+    fn tail_body(&mut self, regs: &Regs, name: &str, pc: &str) {
+        self.unwind_if_attention(regs, pc);
         self.use_body(name);
         let tag = self.fresh("on");
         let text = (self.row()).call(&tag, How::Jump, &format!("@{name}"), &call_args(regs, pc));
@@ -894,17 +949,7 @@ impl Lx<'_> {
     /// From a middle body or split chunk, jump to a non-split primary body `name`: translate
     /// its normal return word `0` back into `EXIT_RET | [regs[ESP]]`.
     fn call_tail_as_ret(&mut self, regs: &Regs, name: &str, pc: &str) {
-        if self.row().depth_checked {
-            let (stop, on) = (self.fresh("stop"), self.fresh("on"));
-            let limit = self.limit();
-            let _ = writeln!(
-                self.body,
-                "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
-            );
-            self.label(stop);
-            self.leave(regs, EXIT_UNWIND, pc);
-            self.label(on);
-        }
+        let saved_depth = self.begin_bounded_call(regs, pc);
         let tag = self.fresh("tret");
         let _ = writeln!(
             self.body,
@@ -912,6 +957,7 @@ impl Lx<'_> {
             regs[ESP]
         );
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(name, regs, pc);
+        self.end_bounded_call(&res_st, &saved_depth);
         let _ = writeln!(
             self.body,
             "  %{tag}norm = icmp eq i64 {w}, 0\n  %{tag}w = select i1 %{tag}norm, i64 %{tag}r64, i64 {w}"
@@ -1024,18 +1070,9 @@ impl Lx<'_> {
             return self.leave_normalized(&regs, &w);
         };
         // Middle entry or split chunk with ESP <= entry ESP.
-        if self.row().depth_checked {
-            let (stop, go) = (self.fresh("stop"), self.fresh("on"));
-            let limit = self.limit();
-            let _ = writeln!(
-                self.body,
-                "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{go}, !prof !19"
-            );
-            self.label(stop);
-            self.leave(regs, EXIT_UNWIND, pc);
-            self.label(go);
-        }
+        let saved_depth = self.begin_bounded_call(regs, pc);
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(&name, regs, pc);
+        self.end_bounded_call(&res_st, &saved_depth);
         self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, "%entry_ret");
     }
 
@@ -1242,6 +1279,7 @@ impl Lx<'_> {
         };
         let pc = (pc as i32).to_string();
         if self.r.split || self.is_separate_mid() {
+            self.unwind_if_attention(&regs, &pc);
             self.use_body(&name);
             let tag = self.fresh("mid");
             let text =
@@ -1249,6 +1287,7 @@ impl Lx<'_> {
             self.body += &text;
             return;
         }
+        let saved_depth = self.begin_bounded_call(&regs, &pc);
         // When the function is proved normal_ret, `[%esp]` is still the untouched entry return
         // address: load it here on the cold bailout path rather than on the hot entry path.
         let expected = if self.returns_normal() {
@@ -1262,6 +1301,7 @@ impl Lx<'_> {
             "%entry_ret".into()
         };
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(&name, &regs, &pc);
+        self.end_bounded_call(&res_st, &saved_depth);
         self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, &expected);
     }
 
@@ -1942,6 +1982,13 @@ impl Lx<'_> {
         let cont = format!("b{bi}_acont");
         let leave = format!("b{bi}_aleave");
         let pfx = format!("%b{bi}_a");
+        if self.r.blocks[bi]
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Barrier))
+        {
+            let _ = writeln!(self.body, "  fence syncscope(\"singlethread\") seq_cst");
+        }
         let _ = writeln!(
             self.body,
             "  {pfx}p = getelementptr i8, ptr %st, i64 {ATTN_OFF}
@@ -3414,7 +3461,17 @@ pub fn prove_closed_callees<'a>(
         if !normal_ret.contains(&r.pc) || !direct(r.pc) || r.split || r.dos {
             continue;
         }
-        if !poll_blocks(r, Some(&by_pc), Some(&poll_facts), predicted, row, false).is_empty() {
+        if !poll_blocks(
+            r,
+            Some(&by_pc),
+            Some(&poll_facts),
+            predicted,
+            None,
+            row,
+            false,
+        )
+        .is_empty()
+        {
             continue;
         }
         let live = reachable(r, std::iter::once(start(r) as usize));
@@ -4473,6 +4530,7 @@ pub(super) fn poll_blocks(
     by_pc: Option<&HashMap<u32, &Region>>,
     facts: Option<&BodyFacts>,
     predicted: Option<&HashMap<u32, Vec<u32>>>,
+    iat_calls: Option<&HashMap<u32, (u32, u32)>>,
     row: &Row,
     mid: bool,
 ) -> BTreeSet<usize> {
@@ -4480,15 +4538,15 @@ pub(super) fn poll_blocks(
     if row.depth_checked || r.dos {
         return polled;
     }
-    let (cut_entry, cuts) = if let Some(cuts) = facts.and_then(|f| f.poll_entries.as_ref()) {
-        (cuts.contains(&r.pc), cuts.clone())
-    } else if let Some(by_pc) = by_pc {
-        let cuts = compute_cycle_cuts(by_pc.values().copied(), predicted);
-        (cuts.contains(&r.pc), cuts)
-    } else {
-        let cuts = compute_cycle_cuts(std::iter::once(r), predicted);
-        (cuts.contains(&r.pc), cuts)
-    };
+    let cuts: std::borrow::Cow<'_, BTreeSet<u32>> =
+        if let Some(cuts) = facts.and_then(|f| f.poll_entries.as_ref()) {
+            std::borrow::Cow::Borrowed(cuts)
+        } else if let Some(by_pc) = by_pc {
+            std::borrow::Cow::Owned(compute_cycle_cuts(by_pc.values().copied(), predicted))
+        } else {
+            std::borrow::Cow::Owned(compute_cycle_cuts(std::iter::once(r), predicted))
+        };
+    let cut_entry = cuts.contains(&r.pc);
     let n = r.blocks.len();
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -4521,13 +4579,16 @@ pub(super) fn poll_blocks(
                             !lowered || cuts.contains(t)
                         }
                         _ => {
-                            // Indirect call: on x86_64 unpredicted sites route through `@tr_via`,
-                            // which can invoke cached non-cut primary IR bodies directly without
-                            // entering `tcir_call`. Only treat predicted sites whose targets are
-                            // all in `cuts` (or non-x86_64 unpredicted sites) as covered.
+                            // Indirect call: on x86_64/arm64 unpredicted sites route through
+                            // `@tr_via`, which can invoke cached non-cut primary IR bodies
+                            // directly without entering `tcir_call`. Verified IAT sites route
+                            // through `@tr_via_iat` -> `@tcir_builtin`, which polls attention.
                             match predicted.and_then(|m| m.get(&c.exit.at)) {
                                 Some(ts) => ts.iter().all(|t| cuts.contains(t)),
-                                None => !row.native_shared_entry(),
+                                None => {
+                                    !row.native_shared_entry()
+                                        || iat_calls.is_some_and(|m| m.contains_key(&c.exit.at))
+                                }
                             }
                         }
                     };

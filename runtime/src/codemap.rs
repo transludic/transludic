@@ -190,6 +190,12 @@ impl<F> CodeMap<F> {
     pub fn id(self) -> usize {
         self.0.as_ptr() as usize
     }
+
+    /// Whether any table in this map uses native register-form `IrBodies` (which omit per-call
+    /// `max_depth()` checks on native x86-64/ARM64 targets).
+    pub fn has_ir_bodies(self) -> bool {
+        self.0.iter().any(|t| t.ir.is_some())
+    }
 }
 
 impl<F: Copy> CodeMap<F> {

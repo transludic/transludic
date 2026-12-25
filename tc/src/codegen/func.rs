@@ -1074,20 +1074,29 @@ pub(crate) fn count_on() -> bool {
 /// TC_LOOP_BARRIER: a compiler barrier at loop heads not proven terminating (see waits.rs,
 /// barrier_heads, gen_block), which guest threads in parallel need so a spin on guest memory
 /// rereads it and `SuspendThread` can stop call-free loops. =1 on, =0 off; unset, it defaults
-/// to on for Win32 modules whenever TC_ATOMICS is on (default on; TC_ATOMICS=0 turns both off).
-/// DOS modules never emit loop barriers (gen_block / tcir.rs). A module without barriers never
-/// notes atomic locks (gen_init).
-pub(crate) fn loop_barriers() -> bool {
+/// to on for native Win32 modules whenever TC_ATOMICS is on (default on; TC_ATOMICS=0 turns both
+/// off) and off for `--target wasm` (web builds always run in Turn mode). On native register rows
+/// the barrier folds into the single per-loop attention poll. DOS modules never emit loop barriers
+/// (gen_block / tcir.rs). A module without barriers never notes atomic locks (gen_init).
+pub(crate) fn loop_barriers_for(target: Option<super::Target>) -> bool {
     #[cfg(test)]
     if let Some(on) = super::LOOP_BARRIER_TEST.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("TC_LOOP_BARRIER").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => std::env::var("TC_ATOMICS").as_deref() != Ok("0"),
-    })
+    static ENV: std::sync::OnceLock<(Option<bool>, bool)> = std::sync::OnceLock::new();
+    let &(explicit, atomics) = ENV.get_or_init(|| {
+        let explicit = match std::env::var("TC_LOOP_BARRIER").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        };
+        (explicit, std::env::var("TC_ATOMICS").as_deref() != Ok("0"))
+    });
+    explicit.unwrap_or_else(|| target != Some(super::Target::Wasm) && atomics)
+}
+
+pub(crate) fn loop_barriers() -> bool {
+    loop_barriers_for(super::target())
 }
 
 // ---------------------------------------------------------------------------------------
