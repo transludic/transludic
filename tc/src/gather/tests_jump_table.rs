@@ -1257,3 +1257,265 @@ fn h122_x64_switch_preserves_image_base_reg_across_case_label() {
         None,
     );
 }
+
+/// Two back-to-back unbounded 32-bit jump tables (as VC 7.1 emits in d3simd 0x42c810): T1's
+/// forward scan must not bleed into T2 and T2's backward scan must not bleed into T1,
+/// regardless of discovery order. Also checks three consecutive unbounded tables.
+#[test]
+fn adjacent_unbounded_tables_do_not_bleed_in_either_order() {
+    let cases1: [u32; 4] = [0x1040, 0x1048, 0x1050, 0x1058];
+    let cases2: [u32; 8] = [
+        0x1060, 0x1068, 0x1070, 0x1078, 0x1080, 0x1088, 0x1090, 0x1098,
+    ];
+    let cases3: [u32; 3] = [0x10a0, 0x10a8, 0x10b0];
+    let case_body: &[u8] = &[0x40, 0xc3]; // inc eax; ret
+
+    let mut tables12 = Vec::new();
+    for t in cases1.into_iter().chain(cases2) {
+        tables12.extend(t.to_le_bytes());
+    }
+    // 0x1000: jmp [eax*4 + 0x1100]  (T1: 4 entries at 0x1100..0x1110)
+    // 0x1010: jmp [ecx*4 + 0x1110]  (T2: 8 entries at 0x1110..0x1130)
+    let disp1: &[u8] = &[0xff, 0x24, 0x85, 0x00, 0x11, 0, 0];
+    let disp2: &[u8] = &[0xff, 0x24, 0x8d, 0x10, 0x11, 0, 0];
+
+    for entries in [[0x1000, 0x1010], [0x1010, 0x1000]] {
+        let mut chunks: Vec<(u32, &[u8])> =
+            vec![(0x1000, disp1), (0x1010, disp2), (0x1100, &tables12)];
+        for c in cases1.into_iter().chain(cases2) {
+            chunks.push((c, case_body));
+        }
+        let (state, _) = discover(module(0x1000..0x3000, &chunks), &entries, &[]);
+        assert_eq!(
+            state.jump_targets.get(&0x1000).map(Vec::as_slice),
+            Some(&cases1[..]),
+            "order {entries:x?}: T1 must not bleed forward into T2"
+        );
+        assert_eq!(
+            state.jump_targets.get(&0x1010).map(Vec::as_slice),
+            Some(&cases2[..]),
+            "order {entries:x?}: T2 must not bleed backward into T1"
+        );
+    }
+
+    // Three back-to-back unbounded tables discovered in reverse order (T3, T2, T1).
+    let mut tables123 = tables12;
+    for t in cases3 {
+        tables123.extend(t.to_le_bytes());
+    }
+    // 0x1020: jmp [edx*4 + 0x1130]  (T3: 3 entries at 0x1130..0x113c)
+    let disp3: &[u8] = &[0xff, 0x24, 0x95, 0x30, 0x11, 0, 0];
+    let mut chunks: Vec<(u32, &[u8])> = vec![
+        (0x1000, disp1),
+        (0x1010, disp2),
+        (0x1020, disp3),
+        (0x1100, &tables123),
+    ];
+    for c in cases1.into_iter().chain(cases2).chain(cases3) {
+        chunks.push((c, case_body));
+    }
+    let (state, _) = discover(
+        module(0x1000..0x3000, &chunks),
+        &[0x1020, 0x1010, 0x1000],
+        &[],
+    );
+    assert_eq!(
+        state.jump_targets.get(&0x1000).map(Vec::as_slice),
+        Some(&cases1[..])
+    );
+    assert_eq!(
+        state.jump_targets.get(&0x1010).map(Vec::as_slice),
+        Some(&cases2[..])
+    );
+    assert_eq!(
+        state.jump_targets.get(&0x1020).map(Vec::as_slice),
+        Some(&cases3[..])
+    );
+}
+
+/// Bounded T1 immediately followed by unbounded T2 (as VC 7.1 emits in d3simd 0x42bb40):
+/// T2's backward scan stops at T1's forward range for both same-block and cross-block bounds
+/// on T1, in either discovery order.
+#[test]
+fn bounded_table_stops_following_unbounded_tables_backward_scan() {
+    let cases1: [u32; 4] = [0x1040, 0x1048, 0x1050, 0x1058];
+    let cases2: [u32; 8] = [
+        0x1060, 0x1068, 0x1070, 0x1078, 0x1080, 0x1088, 0x1090, 0x1098,
+    ];
+    let case_body: &[u8] = &[0x40, 0xc3];
+
+    let mut tables12 = Vec::new();
+    for t in cases1.into_iter().chain(cases2) {
+        tables12.extend(t.to_le_bytes());
+    }
+    let disp2: &[u8] = &[0xff, 0x24, 0x8d, 0x10, 0x11, 0, 0];
+
+    // Variant A: T1 has a same-block bound (`and eax, 3; jmp [eax*4 + 0x1100]`).
+    let same_block_t1: &[u8] = &[0x83, 0xe0, 0x03, 0xff, 0x24, 0x85, 0x00, 0x11, 0, 0];
+    // Variant B: T1 has a cross-block bound (`cmp eax, 3; ja 0x1030; jmp [eax*4 + 0x1100]`).
+    let cross_block_t1: &[u8] = &[
+        0x83, 0xf8, 0x03, 0x77, 0x2b, 0xff, 0x24, 0x85, 0x00, 0x11, 0, 0,
+    ];
+
+    for (label, disp1, jmp1_ip) in [
+        ("same-block", same_block_t1, 0x1003u32),
+        ("cross-block", cross_block_t1, 0x1005u32),
+    ] {
+        for entries in [[0x1000, 0x1010], [0x1010, 0x1000]] {
+            let mut chunks: Vec<(u32, &[u8])> = vec![
+                (0x1000, disp1),
+                (0x1010, disp2),
+                (0x1030, &[0xc3]),
+                (0x1100, &tables12),
+            ];
+            for c in cases1.into_iter().chain(cases2) {
+                chunks.push((c, case_body));
+            }
+            let (state, _) = discover(module(0x1000..0x3000, &chunks), &entries, &[]);
+            assert_eq!(
+                state.jump_targets.get(&jmp1_ip).map(Vec::as_slice),
+                Some(&cases1[..]),
+                "{label} order {entries:x?}: T1 targets"
+            );
+            assert_eq!(
+                state.jump_targets.get(&0x1010).map(Vec::as_slice),
+                Some(&cases2[..]),
+                "{label} order {entries:x?}: T2 must not bleed backward into bounded T1"
+            );
+        }
+    }
+}
+
+/// Genuine backward-indexed tables (no preceding table, negative-indexed alias for the end of
+/// a forward table as in MSVC memcpy, and centered negative+positive tables) keep all of their
+/// backward entries.
+#[test]
+fn genuine_backward_indexed_table_keeps_its_entries() {
+    let cases4: [u32; 4] = [0x1040, 0x1048, 0x1050, 0x1058];
+    let case_body: &[u8] = &[0x40, 0xc3];
+    let mut table4 = Vec::new();
+    for t in cases4 {
+        table4.extend(t.to_le_bytes());
+    }
+    // Code right at 0x1110 (the table's end): mov eax, [ebp+8]; ret (not a code address).
+    let after_table: &[u8] = &[0x8b, 0x45, 0x08, 0xc3];
+
+    // 1. Standalone negative-indexed table (`sub ecx, 4; jmp [ecx*4 + 0x1110]`).
+    let mut chunks: Vec<(u32, &[u8])> = vec![
+        (
+            0x1000,
+            &[0x83, 0xe9, 0x04, 0xff, 0x24, 0x8d, 0x10, 0x11, 0, 0],
+        ),
+        (0x1100, &table4),
+        (0x1110, after_table),
+    ];
+    for c in cases4 {
+        chunks.push((c, case_body));
+    }
+    let (state, _) = discover(module(0x1000..0x3000, &chunks), &[0x1000], &[]);
+    assert_eq!(
+        state.jump_targets.get(&0x1003).map(Vec::as_slice),
+        Some(&cases4[..]),
+        "standalone backward-indexed table must keep all 4 entries"
+    );
+
+    // 2. Negative-indexed alias sharing the end of a forward table (MSVC memcpy pattern):
+    //    0x1000: jmp [edx*4 + 0x1100]  (forward: 0x1100..0x1110)
+    //    0x1010: sub ecx, 4; jmp [ecx*4 + 0x1110]  (backward: 0x110c..0x1100)
+    let mut chunks_alias: Vec<(u32, &[u8])> = vec![
+        (0x1000, &[0xff, 0x24, 0x95, 0x00, 0x11, 0, 0]),
+        (
+            0x1010,
+            &[0x83, 0xe9, 0x04, 0xff, 0x24, 0x8d, 0x10, 0x11, 0, 0],
+        ),
+        (0x1100, &table4),
+        (0x1110, after_table),
+    ];
+    for c in cases4 {
+        chunks_alias.push((c, case_body));
+    }
+    let (state, _) = discover(
+        module(0x1000..0x3000, &chunks_alias),
+        &[0x1000, 0x1010],
+        &[],
+    );
+    assert_eq!(
+        state.jump_targets.get(&0x1000).map(Vec::as_slice),
+        Some(&cases4[..])
+    );
+    assert_eq!(
+        state.jump_targets.get(&0x1013).map(Vec::as_slice),
+        Some(&cases4[..]),
+        "backward alias at end of forward table must keep all 4 entries"
+    );
+
+    // 3. Centered table (`jmp [eax*4 + 0x1108]`, entries at 0x1100..0x1110, no preceding table).
+    let mut chunks_mid: Vec<(u32, &[u8])> = vec![
+        (0x1000, &[0xff, 0x24, 0x85, 0x08, 0x11, 0, 0]),
+        (0x1100, &table4),
+    ];
+    for c in cases4 {
+        chunks_mid.push((c, case_body));
+    }
+    let (state, _) = discover(module(0x1000..0x3000, &chunks_mid), &[0x1000], &[]);
+    assert_eq!(
+        state.jump_targets.get(&0x1000).map(Vec::as_slice),
+        Some(&cases4[..]),
+        "centered table with no preceding table must keep both backward and forward entries"
+    );
+}
+
+/// 64-bit back-to-back unbounded relative jump tables (`scan_rel_jump_table`): T1 stops at T2
+/// in either discovery order.
+#[test]
+fn x64_adjacent_unbounded_rel_tables_do_not_bleed() {
+    let cases1: [u32; 3] = [0x1040, 0x1048, 0x1050];
+    let cases2: [u32; 3] = [0x1060, 0x1068, 0x1070];
+    let mut tables = Vec::new();
+    for t in cases1 {
+        tables.extend(t.wrapping_sub(0x1100).to_le_bytes());
+    }
+    for t in cases2 {
+        tables.extend(t.wrapping_sub(0x110c).to_le_bytes());
+    }
+    // 0x1000: lea rax, [rip -> 0x1100]; movsxd rdx, [rax+rcx*4]; add rdx, rax; jmp rdx
+    let disp1: &[u8] = &[
+        0x48, 0x8d, 0x05, 0xf9, 0x00, 0x00, 0x00, // 0x1007 + 0xf9 = 0x1100
+        0x48, 0x63, 0x14, 0x88, 0x48, 0x01, 0xc2, 0xff, 0xe2, // jmp rdx at 0x100e
+    ];
+    // 0x1020: lea rax, [rip -> 0x110c]; movsxd rdx, [rax+rcx*4]; add rdx, rax; jmp rdx
+    let disp2: &[u8] = &[
+        0x48, 0x8d, 0x05, 0xe5, 0x00, 0x00, 0x00, // 0x1027 + 0xe5 = 0x110c
+        0x48, 0x63, 0x14, 0x88, 0x48, 0x01, 0xc2, 0xff, 0xe2, // jmp rdx at 0x102e
+    ];
+
+    for entries in [[0x1000, 0x1020], [0x1020, 0x1000]] {
+        let mut chunks: Vec<(u32, &[u8])> =
+            vec![(0x1000, disp1), (0x1020, disp2), (0x1100, &tables)];
+        for c in cases1.into_iter().chain(cases2) {
+            chunks.push((c, &[0xff, 0xc0, 0xc3]));
+        }
+        // Without trimming, T1 (base 0x1100) reading T2's offsets (base 0x110c) would
+        // compute 0x1054, 0x105c, 0x1064; place valid code there so T1 actually bleeds
+        // into T2 during raw scanning and must be trimmed at 0x110c.
+        for bogus in [0x1054u32, 0x105c, 0x1064] {
+            chunks.push((bogus, &[0x90, 0xc3]));
+        }
+        let mut state = module(0x1000..0x3000, &chunks);
+        let crate::Module::Windows(m) = &mut state.module else {
+            unreachable!()
+        };
+        m.bits = 64;
+        let (state, _) = discover(state, &entries, &[]);
+        assert_eq!(
+            state.jump_targets.get(&0x100e).map(Vec::as_slice),
+            Some(&cases1[..]),
+            "x64 order {entries:x?}: T1 must not bleed into T2"
+        );
+        assert_eq!(
+            state.jump_targets.get(&0x102e).map(Vec::as_slice),
+            Some(&cases2[..]),
+            "x64 order {entries:x?}: T2 targets"
+        );
+    }
+}
