@@ -90,11 +90,10 @@ fn put(ctx: &mut Context, addr: u32, v: u32) -> bool {
 fn query(ctx: &mut Context, info: u32, size: u32, bmp: &Bitmap) -> i32 {
     let bpp = u32::from(bmp.bit_count);
     if size == 12 {
-        let mut h = [0u8; 8];
-        h[0..2].copy_from_slice(&(bmp.width as u16).to_le_bytes());
-        h[2..4].copy_from_slice(&(bmp.height as u16).to_le_bytes());
-        h[4..6].copy_from_slice(&1u16.to_le_bytes());
-        h[6..8].copy_from_slice(&(bpp as u16).to_le_bytes());
+        let mut h = Vec::with_capacity(8);
+        for v in [bmp.width as u16, bmp.height as u16, 1u16, bpp as u16] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
         if !crate::guest::write_bytes(&mut ctx.memory, info.saturating_add(4), &h) {
             return 0;
         }

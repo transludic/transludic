@@ -18,13 +18,13 @@ fn dib_dc(ctx: &mut Context, at: u32, w: u32, h: u32, fill: u32) -> HDC {
 }
 
 fn write_trivertex(ctx: &mut Context, addr: u32, x: i32, y: i32, r: u16, g: u16, b: u16, a: u16) {
-    let mut buf = [0u8; 16];
-    buf[0..4].copy_from_slice(&x.to_le_bytes());
-    buf[4..8].copy_from_slice(&y.to_le_bytes());
-    buf[8..10].copy_from_slice(&r.to_le_bytes());
-    buf[10..12].copy_from_slice(&g.to_le_bytes());
-    buf[12..14].copy_from_slice(&b.to_le_bytes());
-    buf[14..16].copy_from_slice(&a.to_le_bytes());
+    let mut buf = Vec::with_capacity(16);
+    for v in [x, y] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [r, g, b, a] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
     crate::guest::write_bytes(&mut ctx.memory, addr, &buf);
 }
 

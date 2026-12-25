@@ -148,7 +148,7 @@ fn stroke_segment(
             plot_px(mem, bmp, clip, px, py, and, xor);
         }
         let e2 = err.saturating_mul(2);
-        if e2 > -dy {
+        if e2 > dy.saturating_neg() {
             err = err.saturating_sub(dy);
             x0 = x0.saturating_add(sx);
         }
@@ -362,8 +362,8 @@ pub fn RoundRect(
     }
     let w = i64::from(rect.right).saturating_sub(i64::from(rect.left));
     let h = i64::from(rect.bottom).saturating_sub(i64::from(rect.top));
-    let rx = (i64::from(width.unsigned_abs()) / 2).min(w / 2);
-    let ry = (i64::from(height.unsigned_abs()) / 2).min(h / 2);
+    let rx = (i64::from(width.unsigned_abs()) >> 1).min(w >> 1);
+    let ry = (i64::from(height.unsigned_abs()) >> 1).min(h >> 1);
     if rx <= 0 || ry <= 0 {
         return super::Rectangle(ctx, hdc, left, top, right, bottom);
     }

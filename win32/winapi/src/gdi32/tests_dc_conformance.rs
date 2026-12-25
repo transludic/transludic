@@ -145,12 +145,23 @@ fn class_dc_object_type_survives_destroy_window() {
             let wndclass = 0x2300u32;
             // WNDCLASSEXA (48 bytes): cbSize=48, style=CS_CLASSDC(0x40), lpfnWndProc=0x1000,
             // hInstance=0x400000, lpszClassName=class_name
-            let mut wc = [0u8; 48];
-            wc[0..4].copy_from_slice(&48u32.to_le_bytes());
-            wc[4..8].copy_from_slice(&0x40u32.to_le_bytes()); // CS_CLASSDC
-            wc[8..12].copy_from_slice(&crate::test_util::CALLBACK_4.to_le_bytes());
-            wc[20..24].copy_from_slice(&0x40_0000u32.to_le_bytes());
-            wc[40..44].copy_from_slice(&class_name.to_le_bytes());
+            let mut wc = Vec::with_capacity(48);
+            for v in [
+                48u32,
+                0x40u32, // CS_CLASSDC
+                crate::test_util::CALLBACK_4,
+                0,
+                0,
+                0x40_0000u32,
+                0,
+                0,
+                0,
+                0,
+                class_name,
+                0,
+            ] {
+                wc.extend_from_slice(&v.to_le_bytes());
+            }
             crate::guest::write_bytes(&mut ctx.memory, wndclass, &wc);
             let atom = crate::user32::RegisterClassExA(&mut ctx, wndclass);
             assert_ne!(atom, 0);

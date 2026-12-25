@@ -87,12 +87,12 @@ pub(crate) fn pen_bounds_inflate(dc: &DC, pen: Option<&super::pen::PenLog>) -> i
     if join == PS_JOIN_MITER {
         inflate = inflate.saturating_mul(5);
         if endcap == PS_ENDCAP_SQUARE {
-            inflate = inflate.saturating_mul(3).saturating_add(1) / 2;
+            inflate = inflate.saturating_mul(3).saturating_add(1) >> 1;
         }
     } else if endcap == PS_ENDCAP_SQUARE {
-        inflate = inflate.saturating_sub(inflate / 4);
+        inflate = inflate.saturating_sub(inflate >> 2);
     } else {
-        inflate = inflate.saturating_add(1) / 2;
+        inflate = inflate.saturating_add(1) >> 1;
     }
     i32::try_from(inflate).unwrap_or(i32::MAX).max(0)
 }

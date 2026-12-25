@@ -35,14 +35,14 @@ fn write_bitmap_struct(
     bpp: u16,
     bits: u32,
 ) {
-    let mut buf = [0u8; 24];
-    buf[0..4].copy_from_slice(&bm_type.to_le_bytes());
-    buf[4..8].copy_from_slice(&width.to_le_bytes());
-    buf[8..12].copy_from_slice(&height.to_le_bytes());
-    buf[12..16].copy_from_slice(&width_bytes.to_le_bytes());
-    buf[16..18].copy_from_slice(&planes.to_le_bytes());
-    buf[18..20].copy_from_slice(&bpp.to_le_bytes());
-    buf[20..24].copy_from_slice(&bits.to_le_bytes());
+    let mut buf = Vec::with_capacity(24);
+    for v in [bm_type, width, height, width_bytes] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [planes, bpp] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(&bits.to_le_bytes());
     crate::guest::write_bytes(&mut ctx.memory, addr, &buf);
 }
 
