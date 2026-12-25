@@ -1488,6 +1488,7 @@ impl Lx<'_> {
         }
         if self.tail.is_some()
             || e.poll.is_some()
+            || self.polled.contains(&to)
             || self
                 .late
                 .get(&to)

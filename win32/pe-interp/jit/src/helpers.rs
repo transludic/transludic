@@ -83,6 +83,7 @@ pub const ROWS: &[Row] = &[
     guest("jit_ext"),
     guest("jit_fallback"),
     guest("jit_poll"),
+    guest("tcir_attention"),
     pure("tcir_bcd"),
     guest("tcir_builtin"),
     guest("tcir_call"),

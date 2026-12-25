@@ -24,7 +24,7 @@ use crate::ir::*;
 
 #[path = "llvm_indirect.rs"]
 mod indirect;
-pub use body::{BodyFacts, prove_normal_returns};
+pub use body::{BodyFacts, compute_cycle_cuts, prove_normal_returns};
 pub use indirect::{Callbacks, Indirect};
 
 #[path = "llvm_abi.rs"]
@@ -488,6 +488,8 @@ struct Lx<'a> {
     self_loop: Option<recurrence::SelfLoop>,
     /// Earlier divide blocks whose normal flag input can omit arithmetic bits.
     div_merges: &'a mut std::collections::BTreeSet<usize>,
+    /// Blocks with an attention poll at entry (excluded from `late` flags and `div_merges`).
+    polled: &'a std::collections::BTreeSet<usize>,
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
@@ -1040,10 +1042,8 @@ impl Lx<'_> {
                     self.body,
                     "  {me}yd = bitcast i64 {me}y to double\n  {me}un = fcmp uno double {me}xf, {me}yd\n  {me}lt = fcmp olt double {me}xf, {me}yd\n  {me}eq = fcmp oeq double {me}xf, {me}yd\n  {me}c0 = select i1 {me}eq, i32 64, i32 0\n  {me}c1 = select i1 {me}lt, i32 1, i32 {me}c0\n  {me} = select i1 {me}un, i32 69, i32 {me}c1"
                 );
-                self.fp_cmps.insert(
-                    self.at,
-                    ("double", format!("{me}xf"), format!("{me}yd")),
-                );
+                self.fp_cmps
+                    .insert(self.at, ("double", format!("{me}xf"), format!("{me}yd")));
             }
             // cvttsd2si, cvtsd2si and a lane of cvt(t)pd2dq. On x86-64 the instruction itself:
             // the host's MXCSR is never changed, so the second rounds to nearest even, and
@@ -1092,8 +1092,7 @@ impl Lx<'_> {
     }
 
     fn x87_is_f32(&self) -> bool {
-        self.f32_plan
-            .is_some_and(|p| p.is_f32(self.bi, self.at))
+        self.f32_plan.is_some_and(|p| p.is_f32(self.bi, self.at))
     }
 
     fn x87_src_f32(&mut self, src: FSrc, me: &str) -> String {
@@ -1226,7 +1225,10 @@ impl Lx<'_> {
                     self.bad_depth |= d >= 8;
                     let bits = exact_f32_const(&self.r.blocks[self.bi].ops, lo, hi)
                         .expect("f32 plan constant");
-                    let _ = writeln!(self.body, "  store float 0x{bits:016X}, ptr %fs{d}, align 4");
+                    let _ = writeln!(
+                        self.body,
+                        "  store float 0x{bits:016X}, ptr %fs{d}, align 4"
+                    );
                     self.depth = Some(d + 1);
                     return;
                 }
@@ -1509,8 +1511,16 @@ impl Lx<'_> {
                     let d = self.depth.unwrap();
                     self.bad_depth |= d == 0 || k as usize >= d;
                     let (s0, sk) = (d.saturating_sub(1), d.saturating_sub(1 + k as usize));
-                    let (t0, p0, a0) = if f0 { ("float", "fs", 4) } else { ("double", "f", 8) };
-                    let (tk, pk, ak) = if fk { ("float", "fs", 4) } else { ("double", "f", 8) };
+                    let (t0, p0, a0) = if f0 {
+                        ("float", "fs", 4)
+                    } else {
+                        ("double", "f", 8)
+                    };
+                    let (tk, pk, ak) = if fk {
+                        ("float", "fs", 4)
+                    } else {
+                        ("double", "f", 8)
+                    };
                     let _ = writeln!(
                         self.body,
                         "  {me}x = load {t0}, ptr %{p0}{s0}, align {a0}\n  {me}y = load {tk}, ptr %{pk}{sk}, align {ak}\n  store {t0} {me}x, ptr %{p0}{sk}, align {a0}\n  store {tk} {me}y, ptr %{pk}{s0}, align {ak}"
@@ -1988,11 +1998,7 @@ impl Lx<'_> {
                                 args[k] = self.val(prev);
                             } else if e.to as usize <= self.bi {
                                 let t = self.fresh("hi");
-                                let _ = writeln!(
-                                    self.body,
-                                    "  %{t} = and i32 {}, -65536",
-                                    args[k]
-                                );
+                                let _ = writeln!(self.body, "  %{t} = and i32 {}, -65536", args[k]);
                                 args[k] = format!("%{t}");
                             }
                         }
@@ -2193,11 +2199,8 @@ impl Lx<'_> {
                     Op::Param(_) | Op::Const(_) => {}
                     Op::LoadState(S_FTOP) if self.depth.is_some() => {
                         let top = self.load_state(S_FTOP);
-                        let _ = writeln!(
-                            self.body,
-                            "  {me} = sub i32 {top}, {}",
-                            self.depth.unwrap()
-                        );
+                        let _ =
+                            writeln!(self.body, "  {me} = sub i32 {top}, {}", self.depth.unwrap());
                     }
                     Op::StoreState(S_FTOP, x) if self.depth.is_some() => {
                         self.bad_depth |= !matches!(b.ops[*x as usize], Op::Const(8));
@@ -2304,7 +2307,8 @@ impl Lx<'_> {
                             && start == 0
                             && self.fast.is_empty()
                             && self.copy_flags.is_none()
-                            && let Op::Bin(shift @ (Bin::ShrS | Bin::ShrU), a, s) = b.ops[*x as usize]
+                            && let Op::Bin(shift @ (Bin::ShrS | Bin::ShrU), a, s) =
+                                b.ops[*x as usize]
                             && let Op::Bin(other, z, t) = b.ops[*y as usize]
                             && shift == other
                             && let Op::Const(n @ 1..=31) = b.ops[s as usize]
@@ -2356,95 +2360,130 @@ impl Lx<'_> {
                         {
                             break 'op;
                         }
-                    let (xv, yv) = (*x, *y);
-                    let y = self.val(yv);
-                    if self.grow.is_some()
-                        && *bo == Bin::Or
-                        && self.fast.is_empty()
-                        && self.copy_flags.is_none()
-                        && let Op::Bin(Bin::And, raw, mask) = b.ops[xv as usize]
-                        && matches!(b.ops[raw as usize], Op::Param(P_FLAGS))
-                        && matches!(b.ops[mask as usize], Op::Const(m) if m == !division::ARITHMETIC_FLAGS)
-                    {
-                        self.grow_flags
-                            .insert(me.clone(), (self.val(raw), y.clone()));
-                    }
-                    let x = self.val(xv);
-                    let cmp = match bo {
-                        Bin::Eq => Some("eq"),
-                        Bin::Ne => Some("ne"),
-                        Bin::LtU => Some("ult"),
-                        Bin::LtS => Some("slt"),
-                        Bin::LeU => Some("ule"),
-                        Bin::LeS => Some("sle"),
-                        Bin::GtU => Some("ugt"),
-                        Bin::GtS => Some("sgt"),
-                        Bin::GeU => Some("uge"),
-                        Bin::GeS => Some("sge"),
-                        _ => None,
-                    };
-                    let fcmp = match bo {
-                        Bin::FEq => Some("oeq"),
-                        Bin::FLt => Some("olt"),
-                        Bin::FLe => Some("ole"),
-                        Bin::FUno => Some("uno"),
-                        _ => None,
-                    };
-                    if let Some(p) = fcmp {
-                        if let Some(&li) = self.fold.f32_loads.get(&(v, xv)) {
-                            self.emit_folded_f32(li, &format!("{me}fx"));
-                        } else {
-                            let _ = writeln!(self.body, "  {me}fx = bitcast i32 {x} to float");
+                        let (xv, yv) = (*x, *y);
+                        let y = self.val(yv);
+                        if self.grow.is_some()
+                            && *bo == Bin::Or
+                            && self.fast.is_empty()
+                            && self.copy_flags.is_none()
+                            && let Op::Bin(Bin::And, raw, mask) = b.ops[xv as usize]
+                            && matches!(b.ops[raw as usize], Op::Param(P_FLAGS))
+                            && matches!(b.ops[mask as usize], Op::Const(m) if m == !division::ARITHMETIC_FLAGS)
+                        {
+                            self.grow_flags
+                                .insert(me.clone(), (self.val(raw), y.clone()));
                         }
-                        if let Some(&li) = self.fold.f32_loads.get(&(v, yv)) {
-                            self.emit_folded_f32(li, &format!("{me}fy"));
+                        let x = self.val(xv);
+                        let cmp = match bo {
+                            Bin::Eq => Some("eq"),
+                            Bin::Ne => Some("ne"),
+                            Bin::LtU => Some("ult"),
+                            Bin::LtS => Some("slt"),
+                            Bin::LeU => Some("ule"),
+                            Bin::LeS => Some("sle"),
+                            Bin::GtU => Some("ugt"),
+                            Bin::GtS => Some("sgt"),
+                            Bin::GeU => Some("uge"),
+                            Bin::GeS => Some("sge"),
+                            _ => None,
+                        };
+                        let fcmp = match bo {
+                            Bin::FEq => Some("oeq"),
+                            Bin::FLt => Some("olt"),
+                            Bin::FLe => Some("ole"),
+                            Bin::FUno => Some("uno"),
+                            _ => None,
+                        };
+                        if let Some(p) = fcmp {
+                            if let Some(&li) = self.fold.f32_loads.get(&(v, xv)) {
+                                self.emit_folded_f32(li, &format!("{me}fx"));
+                            } else {
+                                let _ = writeln!(self.body, "  {me}fx = bitcast i32 {x} to float");
+                            }
+                            if let Some(&li) = self.fold.f32_loads.get(&(v, yv)) {
+                                self.emit_folded_f32(li, &format!("{me}fy"));
+                            } else {
+                                let _ = writeln!(self.body, "  {me}fy = bitcast i32 {y} to float");
+                            }
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}c = fcmp {p} float {me}fx, {me}fy\n  {me} = zext i1 {me}c to i32"
+                            );
+                        } else if let Some(f) = match bo {
+                            Bin::FAdd => Some("fadd"),
+                            Bin::FSub => Some("fsub"),
+                            Bin::FMul => Some("fmul"),
+                            // irsimd: divss, divps.
+                            Bin::FDiv => Some("fdiv"),
+                            _ => None,
+                        } {
+                            if let Some(&li) = self.fold.f32_loads.get(&(v, xv)) {
+                                self.emit_folded_f32(li, &format!("{me}fx"));
+                            } else {
+                                let _ = writeln!(self.body, "  {me}fx = bitcast i32 {x} to float");
+                            }
+                            if let Some(&li) = self.fold.f32_loads.get(&(v, yv)) {
+                                self.emit_folded_f32(li, &format!("{me}fy"));
+                            } else {
+                                let _ = writeln!(self.body, "  {me}fy = bitcast i32 {y} to float");
+                            }
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}fr = {f} float {me}fx, {me}fy\n  {me} = bitcast float {me}fr to i32"
+                            );
+                        } else if *bo == Bin::MulHU {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}x = zext i32 {x} to i64\n  {me}y = zext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = lshr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
+                            );
+                        } else if *bo == Bin::MulHS {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}x = sext i32 {x} to i64\n  {me}y = sext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = ashr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
+                            );
+                        } else if let Some(c) = cmp {
+                            if x == y {
+                                let k = matches!(
+                                    bo,
+                                    Bin::Eq | Bin::LeU | Bin::GeU | Bin::LeS | Bin::GeS
+                                ) as u32;
+                                let _ = writeln!(self.body, "  {me} = add i32 {k}, 0");
+                            } else {
+                                let (mut lhs, mut rhs) = (x, y);
+                                let mut lhs_loaded = false;
+                                if let Some(&li) = self.fold.i32_loads.get(&(v, xv)) {
+                                    let dst = format!("{me}lx");
+                                    self.emit_folded_i32(li, &dst);
+                                    lhs = dst;
+                                    lhs_loaded = true;
+                                }
+                                if let Some(&li) = self.fold.i32_loads.get(&(v, yv)) {
+                                    let dst = format!("{me}ly");
+                                    self.emit_folded_i32(li, &dst);
+                                    rhs = dst;
+                                }
+                                if lhs_loaded && matches!(bo, Bin::Eq | Bin::Ne) {
+                                    std::mem::swap(&mut lhs, &mut rhs);
+                                }
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {me}c = icmp {c} i32 {lhs}, {rhs}\n  {me} = zext i1 {me}c to i32"
+                                );
+                            }
+                        } else if matches!(bo, Bin::Xor | Bin::Sub) && x == y {
+                            let _ = writeln!(self.body, "  {me} = add i32 0, 0");
                         } else {
-                            let _ = writeln!(self.body, "  {me}fy = bitcast i32 {y} to float");
-                        }
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}c = fcmp {p} float {me}fx, {me}fy\n  {me} = zext i1 {me}c to i32"
-                        );
-                    } else if let Some(f) = match bo {
-                        Bin::FAdd => Some("fadd"),
-                        Bin::FSub => Some("fsub"),
-                        Bin::FMul => Some("fmul"),
-                        // irsimd: divss, divps.
-                        Bin::FDiv => Some("fdiv"),
-                        _ => None,
-                    } {
-                        if let Some(&li) = self.fold.f32_loads.get(&(v, xv)) {
-                            self.emit_folded_f32(li, &format!("{me}fx"));
-                        } else {
-                            let _ = writeln!(self.body, "  {me}fx = bitcast i32 {x} to float");
-                        }
-                        if let Some(&li) = self.fold.f32_loads.get(&(v, yv)) {
-                            self.emit_folded_f32(li, &format!("{me}fy"));
-                        } else {
-                            let _ = writeln!(self.body, "  {me}fy = bitcast i32 {y} to float");
-                        }
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}fr = {f} float {me}fx, {me}fy\n  {me} = bitcast float {me}fr to i32"
-                        );
-                    } else if *bo == Bin::MulHU {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}x = zext i32 {x} to i64\n  {me}y = zext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = lshr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
-                        );
-                    } else if *bo == Bin::MulHS {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}x = sext i32 {x} to i64\n  {me}y = sext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = ashr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
-                        );
-                    } else if let Some(c) = cmp {
-                        if x == y {
-                            let k = matches!(
-                                bo,
-                                Bin::Eq | Bin::LeU | Bin::GeU | Bin::LeS | Bin::GeS
-                            ) as u32;
-                            let _ = writeln!(self.body, "  {me} = add i32 {k}, 0");
-                        } else {
+                            let o = match bo {
+                                Bin::Add => "add",
+                                Bin::Sub => "sub",
+                                Bin::And => "and",
+                                Bin::Or => "or",
+                                Bin::Xor => "xor",
+                                Bin::Shl => "shl",
+                                Bin::ShrU => "lshr",
+                                Bin::Mul => "mul",
+                                _ => "ashr",
+                            };
                             let (mut lhs, mut rhs) = (x, y);
                             let mut lhs_loaded = false;
                             if let Some(&li) = self.fold.i32_loads.get(&(v, xv)) {
@@ -2458,932 +2497,904 @@ impl Lx<'_> {
                                 self.emit_folded_i32(li, &dst);
                                 rhs = dst;
                             }
-                            if lhs_loaded && matches!(bo, Bin::Eq | Bin::Ne) {
+                            if lhs_loaded
+                                && matches!(bo, Bin::Add | Bin::And | Bin::Or | Bin::Xor | Bin::Mul)
+                            {
                                 std::mem::swap(&mut lhs, &mut rhs);
                             }
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}c = icmp {c} i32 {lhs}, {rhs}\n  {me} = zext i1 {me}c to i32"
-                            );
+                            let _ = writeln!(self.body, "  {me} = {o} i32 {lhs}, {rhs}");
                         }
-                    } else if matches!(bo, Bin::Xor | Bin::Sub) && x == y {
-                        let _ = writeln!(self.body, "  {me} = add i32 0, 0");
-                    } else {
-                        let o = match bo {
-                            Bin::Add => "add",
-                            Bin::Sub => "sub",
-                            Bin::And => "and",
-                            Bin::Or => "or",
-                            Bin::Xor => "xor",
-                            Bin::Shl => "shl",
-                            Bin::ShrU => "lshr",
-                            Bin::Mul => "mul",
-                            _ => "ashr",
-                        };
-                        let (mut lhs, mut rhs) = (x, y);
-                        let mut lhs_loaded = false;
-                        if let Some(&li) = self.fold.i32_loads.get(&(v, xv)) {
+                    }
+                    Op::Eqz(x) => {
+                        let xv = if let Some(&li) = self.fold.i32_loads.get(&(v, *x)) {
                             let dst = format!("{me}lx");
                             self.emit_folded_i32(li, &dst);
-                            lhs = dst;
-                            lhs_loaded = true;
-                        }
-                        if let Some(&li) = self.fold.i32_loads.get(&(v, yv)) {
-                            let dst = format!("{me}ly");
-                            self.emit_folded_i32(li, &dst);
-                            rhs = dst;
-                        }
-                        if lhs_loaded
-                            && matches!(bo, Bin::Add | Bin::And | Bin::Or | Bin::Xor | Bin::Mul)
-                        {
-                            std::mem::swap(&mut lhs, &mut rhs);
-                        }
-                        let _ = writeln!(self.body, "  {me} = {o} i32 {lhs}, {rhs}");
-                    }
-                }
-                Op::Eqz(x) => {
-                    let xv = if let Some(&li) = self.fold.i32_loads.get(&(v, *x)) {
-                        let dst = format!("{me}lx");
-                        self.emit_folded_i32(li, &dst);
-                        dst
-                    } else {
-                        self.val(*x)
-                    };
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}c = icmp eq i32 {xv}, 0\n  {me} = zext i1 {me}c to i32"
-                    );
-                }
-                Op::F32ToI32(x) | Op::F32ToI32Near(x) => {
-                    let near = matches!(op, Op::F32ToI32Near(_));
-                    let whole = indefinite_use(&b.ops, v, *x);
-                    if let Some(&li) = self.fold.f32_loads.get(&(v, *x)) {
-                        self.emit_folded_f32(li, &format!("{me}f"));
-                    } else {
-                        let x = self.val(*x);
-                        let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
-                    }
-                    if let Some(i) = whole {
-                        // With the front end's range select (Fe::cvt), which then is a copy.
-                        converted = Some(i);
-                    }
-                    if whole.is_some() && self.native_sse {
-                        // cvttss2si, cvtss2si themselves: the host's MXCSR is never changed, so
-                        // the second rounds to nearest even, and both give the integer indefinite
-                        // for a NaN or a value out of range. The same bits as the portable forms
-                        // below for every input the front end's range select lets through.
-                        let t = if near { "" } else { "t" };
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}w = insertelement <4 x float> zeroinitializer, float {me}f, i32 0\n  {me} = call i32 @llvm.x86.sse.cvt{t}ss2si(<4 x float> {me}w)"
-                        );
-                    } else if whole.is_some() {
-                        // As Sd::ToI32's portable form: saturation, and the indefinite for a NaN
-                        // and for 2^31 or more. A single that large is an integer already, so
-                        // the unrounded value is compared.
-                        let r = if near {
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}r = call float @llvm.roundeven.f32(float {me}f)"
-                            );
-                            format!("{me}r")
+                            dst
                         } else {
-                            format!("{me}f")
+                            self.val(*x)
                         };
                         let _ = writeln!(
                             self.body,
-                            "  {me}lt = fcmp olt float {me}f, 0x{:016X}\n  {me}k = call i32 @llvm.fptosi.sat.i32.f32(float {r})\n  {me} = select i1 {me}lt, i32 {me}k, i32 {}",
-                            2147483648.0f64.to_bits(),
-                            i32::MIN
-                        );
-                    } else if !near {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
-                        );
-                    } else {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}d = fpext float {me}f to double\n  {me}r = call double @llvm.roundeven.f64(double {me}d)\n  {me} = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)"
+                            "  {me}c = icmp eq i32 {xv}, 0\n  {me} = zext i1 {me}c to i32"
                         );
                     }
-                }
-                Op::Count(n) => {
-                    // The runtime's counters (ircount.rs): [inline, helper, ..].
-                    for (j, &k) in n.iter().enumerate().filter(|(_, k)| **k > 0) {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}c{j} = atomicrmw add ptr getelementptr inbounds ([5 x i64], ptr @tcir_count, i64 0, i64 {j}), i64 {k} monotonic"
-                        );
-                    }
-                }
-                Op::Fence => {
-                    let _ = writeln!(self.body, "  fence seq_cst");
-                }
-                Op::Swap { size, addr, val } => {
-                    let (a, v) = (self.val(*addr), self.val(*val));
-                    let _ = writeln!(
-                        self.body,
-                        "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
-                    );
-                }
-                Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => self.dos_op(&me, op),
-                Op::PortIn(p) => {
-                    let p = self.val(*p);
-                    let _ = writeln!(self.body, "  {me} = call i32 @tcir_port_in(i32 {p})");
-                }
-                // irops: a lock-prefixed read-modify-write (runtime tcir.rs tcir_locked).
-                Op::Locked {
-                    op,
-                    size,
-                    addr,
-                    val,
-                } => {
-                    let (a, v) = (self.val(*addr), self.val(*val));
-                    let _ = writeln!(
-                        self.body,
-                        "  {me} = call i32 @tcir_locked(ptr %st, i32 {op}, i32 {size}, i32 {a}, i32 {v})"
-                    );
-                }
-                // irops: cmpxchg and cmpxchg8b with memory (runtime tcir.rs tcir_cmpxchg,
-                // tcir_cmpxchg8b); without a lock the store runs on a match only.
-                Op::CmpXchg {
-                    locked,
-                    size,
-                    addr,
-                    expect,
-                    new,
-                } => {
-                    let (a, e, n) = (self.val(*addr), self.val(*expect), self.val(*new));
-                    if *locked {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me} = call i32 @tcir_cmpxchg(ptr %st, i32 {size}, i32 {a}, i32 {e}, i32 {n})"
-                        );
-                    } else {
-                        let t = ["", "i8", "i16", "", "i32"][*size as usize];
-                        let (new, old) = if *size == 4 {
-                            (
-                                format!("  {me}n = add i32 {n}, 0"),
-                                format!("  {me} = add i32 {me}l, 0"),
-                            )
+                    Op::F32ToI32(x) | Op::F32ToI32Near(x) => {
+                        let near = matches!(op, Op::F32ToI32Near(_));
+                        let whole = indefinite_use(&b.ops, v, *x);
+                        if let Some(&li) = self.fold.f32_loads.get(&(v, *x)) {
+                            self.emit_folded_f32(li, &format!("{me}f"));
                         } else {
-                            (
-                                format!("  {me}n = trunc i32 {n} to {t}"),
-                                format!("  {me} = zext {t} {me}l to i32"),
-                            )
-                        };
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}l = load {t}, ptr {me}p, align 1, !tbaa !4\n{old}\n{new}\n  {me}c = icmp eq i32 {me}, {e}"
-                        );
-                        self.store_on(&me, t);
-                    }
-                }
-                Op::CmpXchg8 {
-                    locked,
-                    addr,
-                    expect,
-                    new,
-                } => {
-                    let a = self.val(*addr);
-                    for (s, [lo, hi]) in [("e", expect), ("n", new)] {
-                        let (lo, hi) = (self.val(*lo), self.val(*hi));
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}{s}l = zext i32 {lo} to i64\n  {me}{s}h = zext i32 {hi} to i64\n  {me}{s}s = shl i64 {me}{s}h, 32\n  {me}{s} = or i64 {me}{s}s, {me}{s}l"
-                        );
-                    }
-                    if *locked {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}t = call i64 @tcir_cmpxchg8b(ptr %st, i32 {a}, i64 {me}e, i64 {me}n)"
-                        );
-                    } else {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}t = load i64, ptr {me}p, align 1, !tbaa !4\n  {me}c = icmp eq i64 {me}t, {me}e"
-                        );
-                        self.store_on(&me, "i64");
-                    }
-                    let _ = writeln!(self.body, "  {me} = trunc i64 {me}t to i32");
-                }
-                Op::CmpXchg8Hi(x) => {
-                    // The old value (`CmpXchg8`'s `t`): verify checks it is one.
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}s = lshr i64 %b{}_v{x}t, 32\n  {me} = trunc i64 {me}s to i32",
-                        self.bi
-                    );
-                }
-                Op::I32ToF32(x) => {
-                    let x = self.val(*x);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}f = sitofp i32 {x} to float\n  {me} = bitcast float {me}f to i32"
-                    );
-                }
-                Op::Popcnt(x) => {
-                    let x = self.val(*x);
-                    let _ = writeln!(self.body, "  {me} = call i32 @llvm.ctpop.i32(i32 {x})");
-                }
-                // The front end emits both halves of FISTP m64 together.
-                Op::X87(X87::St0I64Hi)
-                    if v > 0 && matches!(b.ops[v - 1], Op::X87(X87::St0I64Lo)) =>
-                {
-                    let lo = self.val(v as V - 1);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}h = lshr i64 {lo}k, 32\n  {me} = trunc i64 {me}h to i32"
-                    );
-                }
-                Op::X87(x) => self.x87(x, &me),
-                Op::Sd(x) => self.sd(x, &me),
-                Op::Select(_, a, _) if converted == Some(v) => {
-                    let _ = writeln!(self.body, "  {me} = add i32 {}, 0", self.val(*a));
-                }
-                // minss, maxss and a lane of minps, maxps (front.rs: a select between the two
-                // operands of their own ordered less-than): a select of the singles, not of
-                // their bits. That is one min or max instruction where the target has x86's
-                // (the source for a NaN or two zeros), a compare and a select of floats
-                // elsewhere; a select of the bits is a compare and a conditional move after
-                // both operands went to general registers.
-                Op::Select(c, a, bb)
-                    if matches!(b.ops[*c as usize], Op::Bin(Bin::FLt, p, q)
-                        if (p, q) == (*a, *bb) || (p, q) == (*bb, *a)) =>
-                {
-                    let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}c = icmp ne i32 {c}, 0\n  {me}fa = bitcast i32 {a} to float\n  {me}fb = bitcast i32 {bb} to float\n  {me}fr = select i1 {me}c, float {me}fa, float {me}fb\n  {me} = bitcast float {me}fr to i32"
-                    );
-                }
-                Op::Select(c, a, bb) => {
-                    let (a, bb) = (self.val(*a), self.val(*bb));
-                    self.emit_cond_i1(*c, &me);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me} = select i1 {me}c, i32 {a}, i32 {bb}"
-                    );
-                }
-                Op::Div {
-                    signed,
-                    part,
-                    hi,
-                    lo,
-                    d,
-                } => {
-                    if self.tc.is_some()
-                        && *signed
-                        && let Op::Bin(Bin::ShrS, x, shift) = b.ops[*hi as usize]
-                        && x == *lo
-                        && matches!(b.ops[shift as usize], Op::Const(31))
-                    {
-                        self.signed_div32(&me, v as V, *part, *lo, *d);
-                        break 'op;
-                    }
-                    // A divisor that can't trap (0, and -1 when signed: x / -1 is -x, which
-                    // wraps where the quotient doesn't fit, as `Ok` says); LLVM folds the parts'
-                    // common code.
-                    let (hi, lo, d) = (self.val(*hi), self.val(*lo), self.val(*d));
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}h = zext i32 {hi} to i64\n  {me}s = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}x = or i64 {me}s, {me}l"
-                    );
-                    let w = match (signed, part) {
-                        (false, DivPart::Ok) => format!(
-                            "  {me}k = icmp ult i32 {hi}, {d}\n  {me} = zext i1 {me}k to i32"
-                        ),
-                        (false, _) => format!(
-                            "  {me}z = icmp eq i32 {d}, 0\n  {me}e = zext i32 {d} to i64\n  {me}y = select i1 {me}z, i64 1, i64 {me}e\n  {me}q = {} i64 {me}x, {me}y\n  {me} = trunc i64 {me}q to i32",
-                            if *part == DivPart::Quot {
-                                "udiv"
-                            } else {
-                                "urem"
-                            }
-                        ),
-                        (true, _) => {
-                            let common = format!(
-                                "  {me}d1 = add i32 {d}, 1\n  {me}z = icmp ult i32 {me}d1, 2\n  {me}e = sext i32 {d} to i64\n  {me}y = select i1 {me}z, i64 1, i64 {me}e\n  {me}r = srem i64 {me}x, {me}y\n  {me}v = sdiv i64 {me}x, {me}y\n  {me}n = sub i64 0, {me}x\n  {me}m = icmp eq i32 {d}, -1\n  {me}q = select i1 {me}m, i64 {me}n, i64 {me}v\n"
-                            );
-                            match part {
-                                DivPart::Quot => format!("{common}  {me} = trunc i64 {me}q to i32"),
-                                DivPart::Rem => format!("{common}  {me} = trunc i64 {me}r to i32"),
-                                DivPart::Ok => format!(
-                                    "{common}  {me}t = trunc i64 {me}q to i32\n  {me}b = sext i32 {me}t to i64\n  {me}f = icmp eq i64 {me}b, {me}q\n  {me}nz = icmp ne i32 {d}, 0\n  {me}k = and i1 {me}f, {me}nz\n  {me} = zext i1 {me}k to i32"
-                                ),
-                            }
+                            let x = self.val(*x);
+                            let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
                         }
-                    };
-                    let _ = writeln!(self.body, "{w}");
-                }
-                Op::Load128(addr) | Op::Store128(addr, _) => {
-                    let p = self.wide_ptr(*addr, &me);
-                    let vol = self.guest_volatile();
-                    let tag = self.frame.of(v);
-                    if let Op::Store128(_, lanes) = op {
-                        let values = lanes.map(|v| self.val(v));
-                        let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
-                        let _ = writeln!(
-                            self.body,
-                            "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
-                        );
-                    } else {
-                        let ro = self.ro_load_tag(*addr, 16);
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <4 x i32> {me}v, i32 0"
-                        );
-                    }
-                }
-                Op::Store64(addr, lanes) => {
-                    let values = lanes.map(|v| self.val(v));
-                    let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
-                    if let Some(slot) = self.frame.promoted(v) {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}w = bitcast <2 x i32> {vec} to i64\n  store i64 {me}w, ptr %fslot_{}, align 8",
-                            slot.id
-                        );
-                        if slot.needs_init_flag {
-                            let _ = writeln!(
-                                self.body,
-                                "  store i1 true, ptr %finit_{}, align 1",
-                                slot.id
-                            );
+                        if let Some(i) = whole {
+                            // With the front end's range select (Fe::cvt), which then is a copy.
+                            converted = Some(i);
                         }
-                    } else {
-                        let p = self.wide_ptr(*addr, &me);
-                        let vol = self.guest_volatile();
-                        let tag = self.frame.of(v);
-                        let _ = writeln!(
-                            self.body,
-                            "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
-                        );
-                    }
-                }
-                Op::Load64(addr) => {
-                    if let Some(slot) = self.frame.promoted(v) {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}w = load i64, ptr %fslot_{}, align 8\n  {me}v = bitcast i64 {me}w to <2 x i32>\n  {me} = extractelement <2 x i32> {me}v, i32 0",
-                            slot.id
-                        );
-                    } else {
-                        let p = self.wide_ptr(*addr, &me);
-                        let vol = self.guest_volatile();
-                        let tag = self.frame.of(v);
-                        let ro = self.ro_load_tag(*addr, 8);
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <2 x i32> {me}v, i32 0"
-                        );
-                    }
-                }
-                Op::Load { size, signed, addr } => {
-                    if let Some(sig) = self.values
-                        && self.bi == sig.entry
-                        && let Some(arg) = sig.words.iter().position(|&op| op == Some(v))
-                    {
-                        self.load_argument(&me, *addr, *size, arg);
-                        break 'op;
-                    }
-                    let t = ["", "i8", "i16", "", "i32"][*size as usize];
-                    if let Some(slot) = self.frame.promoted(v) {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}l = load {t}, ptr %fslot_{}, align {}",
-                            slot.id, slot.size
-                        );
-                    } else {
-                        let p = self.guest_ptr(*addr, &me, false);
-                        let vol = self.guest_volatile();
-                        let tag = self.frame.of(v);
-                        let ro = self.ro_load_tag(*addr, u32::from(*size));
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{tag}{ro}"
-                        );
-                    }
-                    if self
-                        .exchange
-                        .is_some_and(|p| p.head == self.bi && p.load == v)
-                    {
-                        // Keep the first load and every parallel load. The
-                        // separate invariant select lets LLVM unswitch the
-                        // loop without changing either guest store.
-                        let _ = writeln!(
-                            self.body,
-                            "  %have_word = load i1, ptr %exchange_valid, align 1
-  %last_word = load i32, ptr %exchange_slot, align 4
-  %next_word = select i1 %have_word, i32 %last_word, i32 {me}l
-  {me} = select i1 %exchange_serial, i32 %next_word, i32 {me}l, !tc.exchange !{{}}"
-                        );
-                    } else if self.fast.is_empty()
-                        && let Some(link) = self.link.filter(|l| l.load == v)
-                    {
-                        self.predict_link(&me, link);
-                    } else if *size == 4 {
-                        let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
-                    } else {
-                        let e = if *signed { "sext" } else { "zext" };
-                        let _ = writeln!(self.body, "  {me} = {e} {t} {me}l to i32");
-                    }
-                }
-                Op::Store { size, addr, val } => {
-                    let t = ["", "i8", "i16", "", "i32"][*size as usize];
-                    let x = self.val(*val);
-                    if let Some(slot) = self.frame.promoted(v) {
-                        if *size == 4 {
+                        if whole.is_some() && self.native_sse {
+                            // cvttss2si, cvtss2si themselves: the host's MXCSR is never changed, so
+                            // the second rounds to nearest even, and both give the integer indefinite
+                            // for a NaN or a value out of range. The same bits as the portable forms
+                            // below for every input the front end's range select lets through.
+                            let t = if near { "" } else { "t" };
                             let _ = writeln!(
                                 self.body,
-                                "  store i32 {x}, ptr %fslot_{}, align 4",
-                                slot.id
+                                "  {me}w = insertelement <4 x float> zeroinitializer, float {me}f, i32 0\n  {me} = call i32 @llvm.x86.sse.cvt{t}ss2si(<4 x float> {me}w)"
                             );
-                        } else {
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}t = trunc i32 {x} to {t}\n  store {t} {me}t, ptr %fslot_{}, align {}",
-                                slot.id, slot.size
-                            );
-                        }
-                        if slot.needs_init_flag {
-                            let _ = writeln!(
-                                self.body,
-                                "  store i1 true, ptr %finit_{}, align 1",
-                                slot.id
-                            );
-                        }
-                    } else {
-                        let p = self.guest_ptr(*addr, &me, false);
-                        let vol = self.guest_volatile();
-                        let tag = self.frame.of(v);
-                        if *size == 4 {
-                            let _ = writeln!(
-                                self.body,
-                                "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{tag}"
-                            );
-                            if self.fast.is_empty()
-                                && self.link.and_then(ranges::Link::store) == Some(v)
-                            {
+                        } else if whole.is_some() {
+                            // As Sd::ToI32's portable form: saturation, and the indefinite for a NaN
+                            // and for 2^31 or more. A single that large is an integer already, so
+                            // the unrounded value is compared.
+                            let r = if near {
                                 let _ = writeln!(
                                     self.body,
-                                    "  store i32 {x}, ptr %b{}_link, align 4",
-                                    self.bi
+                                    "  {me}r = call float @llvm.roundeven.f32(float {me}f)"
+                                );
+                                format!("{me}r")
+                            } else {
+                                format!("{me}f")
+                            };
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}lt = fcmp olt float {me}f, 0x{:016X}\n  {me}k = call i32 @llvm.fptosi.sat.i32.f32(float {r})\n  {me} = select i1 {me}lt, i32 {me}k, i32 {}",
+                                2147483648.0f64.to_bits(),
+                                i32::MIN
+                            );
+                        } else if !near {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}d = fpext float {me}f to double\n  {me}r = call double @llvm.roundeven.f64(double {me}d)\n  {me} = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)"
+                            );
+                        }
+                    }
+                    Op::Count(n) => {
+                        // The runtime's counters (ircount.rs): [inline, helper, ..].
+                        for (j, &k) in n.iter().enumerate().filter(|(_, k)| **k > 0) {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}c{j} = atomicrmw add ptr getelementptr inbounds ([5 x i64], ptr @tcir_count, i64 0, i64 {j}), i64 {k} monotonic"
+                            );
+                        }
+                    }
+                    Op::Fence => {
+                        let _ = writeln!(self.body, "  fence seq_cst");
+                    }
+                    Op::Swap { size, addr, val } => {
+                        let (a, v) = (self.val(*addr), self.val(*val));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
+                        );
+                    }
+                    Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => self.dos_op(&me, op),
+                    Op::PortIn(p) => {
+                        let p = self.val(*p);
+                        let _ = writeln!(self.body, "  {me} = call i32 @tcir_port_in(i32 {p})");
+                    }
+                    // irops: a lock-prefixed read-modify-write (runtime tcir.rs tcir_locked).
+                    Op::Locked {
+                        op,
+                        size,
+                        addr,
+                        val,
+                    } => {
+                        let (a, v) = (self.val(*addr), self.val(*val));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me} = call i32 @tcir_locked(ptr %st, i32 {op}, i32 {size}, i32 {a}, i32 {v})"
+                        );
+                    }
+                    // irops: cmpxchg and cmpxchg8b with memory (runtime tcir.rs tcir_cmpxchg,
+                    // tcir_cmpxchg8b); without a lock the store runs on a match only.
+                    Op::CmpXchg {
+                        locked,
+                        size,
+                        addr,
+                        expect,
+                        new,
+                    } => {
+                        let (a, e, n) = (self.val(*addr), self.val(*expect), self.val(*new));
+                        if *locked {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me} = call i32 @tcir_cmpxchg(ptr %st, i32 {size}, i32 {a}, i32 {e}, i32 {n})"
+                            );
+                        } else {
+                            let t = ["", "i8", "i16", "", "i32"][*size as usize];
+                            let (new, old) = if *size == 4 {
+                                (
+                                    format!("  {me}n = add i32 {n}, 0"),
+                                    format!("  {me} = add i32 {me}l, 0"),
+                                )
+                            } else {
+                                (
+                                    format!("  {me}n = trunc i32 {n} to {t}"),
+                                    format!("  {me} = zext {t} {me}l to i32"),
+                                )
+                            };
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}l = load {t}, ptr {me}p, align 1, !tbaa !4\n{old}\n{new}\n  {me}c = icmp eq i32 {me}, {e}"
+                            );
+                            self.store_on(&me, t);
+                        }
+                    }
+                    Op::CmpXchg8 {
+                        locked,
+                        addr,
+                        expect,
+                        new,
+                    } => {
+                        let a = self.val(*addr);
+                        for (s, [lo, hi]) in [("e", expect), ("n", new)] {
+                            let (lo, hi) = (self.val(*lo), self.val(*hi));
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}{s}l = zext i32 {lo} to i64\n  {me}{s}h = zext i32 {hi} to i64\n  {me}{s}s = shl i64 {me}{s}h, 32\n  {me}{s} = or i64 {me}{s}s, {me}{s}l"
+                            );
+                        }
+                        if *locked {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}t = call i64 @tcir_cmpxchg8b(ptr %st, i32 {a}, i64 {me}e, i64 {me}n)"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}t = load i64, ptr {me}p, align 1, !tbaa !4\n  {me}c = icmp eq i64 {me}t, {me}e"
+                            );
+                            self.store_on(&me, "i64");
+                        }
+                        let _ = writeln!(self.body, "  {me} = trunc i64 {me}t to i32");
+                    }
+                    Op::CmpXchg8Hi(x) => {
+                        // The old value (`CmpXchg8`'s `t`): verify checks it is one.
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}s = lshr i64 %b{}_v{x}t, 32\n  {me} = trunc i64 {me}s to i32",
+                            self.bi
+                        );
+                    }
+                    Op::I32ToF32(x) => {
+                        let x = self.val(*x);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}f = sitofp i32 {x} to float\n  {me} = bitcast float {me}f to i32"
+                        );
+                    }
+                    Op::Popcnt(x) => {
+                        let x = self.val(*x);
+                        let _ = writeln!(self.body, "  {me} = call i32 @llvm.ctpop.i32(i32 {x})");
+                    }
+                    // The front end emits both halves of FISTP m64 together.
+                    Op::X87(X87::St0I64Hi)
+                        if v > 0 && matches!(b.ops[v - 1], Op::X87(X87::St0I64Lo)) =>
+                    {
+                        let lo = self.val(v as V - 1);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}h = lshr i64 {lo}k, 32\n  {me} = trunc i64 {me}h to i32"
+                        );
+                    }
+                    Op::X87(x) => self.x87(x, &me),
+                    Op::Sd(x) => self.sd(x, &me),
+                    Op::Select(_, a, _) if converted == Some(v) => {
+                        let _ = writeln!(self.body, "  {me} = add i32 {}, 0", self.val(*a));
+                    }
+                    // minss, maxss and a lane of minps, maxps (front.rs: a select between the two
+                    // operands of their own ordered less-than): a select of the singles, not of
+                    // their bits. That is one min or max instruction where the target has x86's
+                    // (the source for a NaN or two zeros), a compare and a select of floats
+                    // elsewhere; a select of the bits is a compare and a conditional move after
+                    // both operands went to general registers.
+                    Op::Select(c, a, bb)
+                        if matches!(b.ops[*c as usize], Op::Bin(Bin::FLt, p, q)
+                        if (p, q) == (*a, *bb) || (p, q) == (*bb, *a)) =>
+                    {
+                        let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}c = icmp ne i32 {c}, 0\n  {me}fa = bitcast i32 {a} to float\n  {me}fb = bitcast i32 {bb} to float\n  {me}fr = select i1 {me}c, float {me}fa, float {me}fb\n  {me} = bitcast float {me}fr to i32"
+                        );
+                    }
+                    Op::Select(c, a, bb) => {
+                        let (a, bb) = (self.val(*a), self.val(*bb));
+                        self.emit_cond_i1(*c, &me);
+                        let _ = writeln!(self.body, "  {me} = select i1 {me}c, i32 {a}, i32 {bb}");
+                    }
+                    Op::Div {
+                        signed,
+                        part,
+                        hi,
+                        lo,
+                        d,
+                    } => {
+                        if self.tc.is_some()
+                            && *signed
+                            && let Op::Bin(Bin::ShrS, x, shift) = b.ops[*hi as usize]
+                            && x == *lo
+                            && matches!(b.ops[shift as usize], Op::Const(31))
+                        {
+                            self.signed_div32(&me, v as V, *part, *lo, *d);
+                            break 'op;
+                        }
+                        // A divisor that can't trap (0, and -1 when signed: x / -1 is -x, which
+                        // wraps where the quotient doesn't fit, as `Ok` says); LLVM folds the parts'
+                        // common code.
+                        let (hi, lo, d) = (self.val(*hi), self.val(*lo), self.val(*d));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}h = zext i32 {hi} to i64\n  {me}s = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}x = or i64 {me}s, {me}l"
+                        );
+                        let w = match (signed, part) {
+                            (false, DivPart::Ok) => format!(
+                                "  {me}k = icmp ult i32 {hi}, {d}\n  {me} = zext i1 {me}k to i32"
+                            ),
+                            (false, _) => format!(
+                                "  {me}z = icmp eq i32 {d}, 0\n  {me}e = zext i32 {d} to i64\n  {me}y = select i1 {me}z, i64 1, i64 {me}e\n  {me}q = {} i64 {me}x, {me}y\n  {me} = trunc i64 {me}q to i32",
+                                if *part == DivPart::Quot {
+                                    "udiv"
+                                } else {
+                                    "urem"
+                                }
+                            ),
+                            (true, _) => {
+                                let common = format!(
+                                    "  {me}d1 = add i32 {d}, 1\n  {me}z = icmp ult i32 {me}d1, 2\n  {me}e = sext i32 {d} to i64\n  {me}y = select i1 {me}z, i64 1, i64 {me}e\n  {me}r = srem i64 {me}x, {me}y\n  {me}v = sdiv i64 {me}x, {me}y\n  {me}n = sub i64 0, {me}x\n  {me}m = icmp eq i32 {d}, -1\n  {me}q = select i1 {me}m, i64 {me}n, i64 {me}v\n"
+                                );
+                                match part {
+                                    DivPart::Quot => {
+                                        format!("{common}  {me} = trunc i64 {me}q to i32")
+                                    }
+                                    DivPart::Rem => {
+                                        format!("{common}  {me} = trunc i64 {me}r to i32")
+                                    }
+                                    DivPart::Ok => format!(
+                                        "{common}  {me}t = trunc i64 {me}q to i32\n  {me}b = sext i32 {me}t to i64\n  {me}f = icmp eq i64 {me}b, {me}q\n  {me}nz = icmp ne i32 {d}, 0\n  {me}k = and i1 {me}f, {me}nz\n  {me} = zext i1 {me}k to i32"
+                                    ),
+                                }
+                            }
+                        };
+                        let _ = writeln!(self.body, "{w}");
+                    }
+                    Op::Load128(addr) | Op::Store128(addr, _) => {
+                        let p = self.wide_ptr(*addr, &me);
+                        let vol = self.guest_volatile();
+                        let tag = self.frame.of(v);
+                        if let Op::Store128(_, lanes) = op {
+                            let values = lanes.map(|v| self.val(v));
+                            let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
+                            let _ = writeln!(
+                                self.body,
+                                "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
+                            );
+                        } else {
+                            let ro = self.ro_load_tag(*addr, 16);
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                            );
+                        }
+                    }
+                    Op::Store64(addr, lanes) => {
+                        let values = lanes.map(|v| self.val(v));
+                        let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
+                        if let Some(slot) = self.frame.promoted(v) {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}w = bitcast <2 x i32> {vec} to i64\n  store i64 {me}w, ptr %fslot_{}, align 8",
+                                slot.id
+                            );
+                            if slot.needs_init_flag {
+                                let _ = writeln!(
+                                    self.body,
+                                    "  store i1 true, ptr %finit_{}, align 1",
+                                    slot.id
                                 );
                             }
                         } else {
+                            let p = self.wide_ptr(*addr, &me);
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
                             let _ = writeln!(
                                 self.body,
-                                "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4{tag}"
+                                "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
                             );
                         }
                     }
-                }
-                Op::Spin(true) => {
-                    let _ = writeln!(self.body, "  call void @tcir_spin()");
-                }
-                Op::Barrier => {
-                    // Rust mode's `runtime::loop_barrier()`: compiler_fence, then one relaxed
-                    // load and a cold call that returns. Nothing is spilled for it: the hook
-                    // reads no guest CPU state (winapi gil.rs safepoint), as in Rust mode.
-                    let (go, sp) = (self.fresh("bag"), self.fresh("bas"));
-                    let load = self.shared_load(Shared::Requests);
-                    let _ = writeln!(
-                        self.body,
-                        "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = {load}\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
-                    );
-                    self.label(sp);
-                    let bar_plan = self.frame.barrier_plan(v);
-                    self.materialize_slots(bar_plan.spill, &format!("{}bs", &me[1..]));
-                    let _ = writeln!(self.body, "  call void @tcir_safepoint()");
-                    self.reload_slots(bar_plan.reload, &format!("{}br", &me[1..]));
-                    let _ = writeln!(self.body, "  br label %{go}");
-                    self.label(go);
-                }
-                Op::Rdtsc => {
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}t = call i64 @tcir_rdtsc()\n  {me} = trunc i64 {me}t to i32"
-                    );
-                }
-                Op::RdtscHi(x) => {
-                    // The reading's helper value (`Rdtsc`'s `t`): verify checks it is one.
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}s = lshr i64 %b{}_v{x}t, 32\n  {me} = trunc i64 {me}s to i32",
-                        self.bi
-                    );
-                }
-                // irops: the decimal adjusts' helper; its flags are the high half.
-                Op::Bcd { op, eax, flags, at } => {
-                    let (eax, flags, at) = (self.val(*eax), self.val(*flags), *at as i32);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}t = call i64 @tcir_bcd(i32 {op}, i32 {eax}, i32 {flags}, i32 {at})\n  {me} = trunc i64 {me}t to i32"
-                    );
-                }
-                Op::BcdHi(x) => {
-                    // The call's value (`Bcd`'s `t`): verify checks it is one.
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}s = lshr i64 %b{}_v{x}t, 32\n  {me} = trunc i64 {me}s to i32",
-                        self.bi
-                    );
-                }
-                // irsimd: sqrtss.
-                Op::F32Sqrt(x) => {
-                    if let Some(&li) = self.fold.f32_loads.get(&(v, *x)) {
-                        self.emit_folded_f32(li, &format!("{me}f"));
-                    } else {
-                        let x = self.val(*x);
-                        let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
-                    }
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me} = bitcast float {me}q to i32"
-                    );
-                }
-                // irsimd: maskmovq, maskmovdqu.
-                Op::MaskMov { addr, val, mask } => {
-                    let (a, v, m) = (self.val(*addr), self.val(*val), self.val(*mask));
-                    let _ = writeln!(
-                        self.body,
-                        "  call void @tcir_maskmov(ptr %st, i32 {a}, i32 {v}, i32 {m})"
-                    );
-                }
-                // irsimd: ldmxcsr.
-                Op::Ldmxcsr(x) => {
-                    let x = self.val(*x);
-                    let _ = writeln!(self.body, "  call void @tcir_ldmxcsr(i32 {x})");
-                }
-                Op::RtF32(f, x) => {
-                    let x = self.val(*x);
-                    self.rt_f32(&me, *f, &x);
-                }
-                // irsimd: the packed byte and word forms, on LLVM vectors.
-                Op::Packed { op, wide, a, b } => {
-                    let a = a.map(|x| self.val(x));
-                    let b = b.map(|x| self.val(x));
-                    packed(&mut self.body, &me, *op, *wide, &a, &b, self.native_sse);
-                }
-                Op::PackedLane { of, lane } => {
-                    // The result vector `packed` named after its op: verify checks it is one.
-                    let n = match self.r.blocks[self.bi].ops.get(*of as usize) {
-                        Some(Op::Packed { wide: true, .. } | Op::Load128(_)) => 4,
-                        _ => 2,
-                    };
-                    let _ = writeln!(
-                        self.body,
-                        "  {me} = extractelement <{n} x i32> %b{}_v{of}v, i32 {lane}",
-                        self.bi
-                    );
-                }
-                Op::FCmp64(bo, v) => {
-                    let p = match bo {
-                        Bin::FEq => "oeq",
-                        Bin::FLt => "olt",
-                        Bin::FLe => "ole",
-                        _ => "uno",
-                    };
-                    let [al, ah, bl, bh] = v.map(|x| self.val(x));
-                    for (n, lo, hi) in [("a", al, ah), ("b", bl, bh)] {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}{n}l = zext i32 {lo} to i64\n  {me}{n}h = zext i32 {hi} to i64\n  {me}{n}s = shl i64 {me}{n}h, 32\n  {me}{n}i = or i64 {me}{n}s, {me}{n}l\n  {me}{n}f = bitcast i64 {me}{n}i to double"
-                        );
-                    }
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}c = fcmp {p} double {me}af, {me}bf\n  {me} = zext i1 {me}c to i32"
-                    );
-                }
-                Op::FpuImage(k, a) => {
-                    // As around a call: the x87 locals to the runtime CPU and back (the image
-                    // operations touch nothing else of it), and the registers in the image
-                    // (vec_state's events).
-                    let a = self.val(*a);
-                    let tag = &me[1..];
-                    self.spill_fpu(&format!("{tag}fo"));
-                    self.vec_out();
-                    let _ = writeln!(
-                        self.body,
-                        "  call void @tcir_fpu_image(ptr %st, i32 {}, i32 {a})",
-                        k.code()
-                    );
-                    self.reload_fcc(&format!("{tag}rfcc"));
-                    if let Some(d) = self.depth {
-                        let after = match k {
-                            FpuImage::Save(_) => 0,
-                            FpuImage::Bld | FpuImage::Xtract => d + 1,
-                            FpuImage::Bstp => d.saturating_sub(1),
-                            _ => d,
-                        };
-                        self.bad_depth |=
-                            after > 8 || d == 0 && matches!(k, FpuImage::Xtract | FpuImage::Bstp);
-                        self.depth = Some(after);
-                        exchange(&mut self.body, after, true, &format!("{tag}fi"));
-                    }
-                }
-                Op::DivError {
-                    bad,
-                    y,
-                    op,
-                    at,
-                    next,
-                    state,
-                } => {
-                    // Rust mode's divide-error path (tc func.rs func_divide_error): the state
-                    // and the vector locals to the runtime CPU, Context::divide_error
-                    // (`tcir_divide_error`), then on at `next` with the runtime CPU's vector
-                    // state (the front end selects its registers and flags), or out unwinding.
-                    let normal = self.cur.clone();
-                    let (b, y) = (self.val(*bad), self.val(*y));
-                    let (de, unw, back, go) = (
-                        self.fresh("de"),
-                        self.fresh("deu"),
-                        self.fresh("deb"),
-                        self.fresh("deg"),
-                    );
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}c = icmp ne i32 {b}, 0\n  br i1 {me}c, label %{de}, label %{go}"
-                    );
-                    self.label(de);
-                    self.invalidate_indirect();
-                    self.commit_state(state);
-                    let private = self.private_regs;
-                    if private {
-                        debug_assert_eq!(self.vmask, 0);
-                        self.dispatch_state(false);
-                    }
-                    // A notice an fldcw before it owes goes first, as before a call.
-                    let tag = &me[1..];
-                    let div_plan = self.frame.div_plan(v);
-                    self.materialize_slots(div_plan.spill, &format!("{tag}dfs"));
-                    self.spill_fpu(&format!("{tag}do"));
-                    self.vec_leave();
-                    // Mark only the exceptional call site cold. This keeps
-                    // the common declaration and its cache keys unchanged.
-                    let (at, next) = (*at as i32, *next as i32);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}r = call i32 @tcir_divide_error(ptr %st, i32 {at}, i32 {next}, i32 {y}, i32 {op}) cold"
-                    );
-                    if private {
-                        self.dispatch_state(true);
-                    }
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}u = icmp ne i32 {me}r, {next}\n  br i1 {me}u, label %{unw}, label %{back}"
-                    );
-                    // Unwinding: the runtime holds the state at the instruction (issue 2433).
-                    self.label(unw);
-                    if self.row.is_some() {
-                        self.leave_at(&format!("{me}r"));
-                    } else {
-                        self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
-                    }
-                    self.label(back);
-                    self.reload_slots(div_plan.reload, &format!("{tag}dfr"));
-                    self.vec_back();
-                    self.reload_fcc(&format!("{tag}rfcc"));
-                    if let Some(d) = self.depth {
-                        exchange(&mut self.body, d, true, &format!("{tag}di"));
-                    }
-                    // after_divide_error selects the resumed CPU's registers
-                    // over the normal results. Load those on the resume path
-                    // alone and merge with phis. Require adjacent load/select
-                    // pairs and a normal value that dominates this branch.
-                    // Keep the original loads for any other users (usually
-                    // none, so LLVM drops them).
-                    let mut phis = String::new();
-                    let ops = &self.r.blocks[self.bi].ops[..end];
-                    merged_until = v + 1;
-                    while let [Op::LoadState(off), Op::Select(c, loaded, value), ..] =
-                        &ops[merged_until..]
-                    {
-                        if c != bad || *loaded as usize != merged_until || *value as usize >= v {
-                            break;
+                    Op::Load64(addr) => {
+                        if let Some(slot) = self.frame.promoted(v) {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}w = load i64, ptr %fslot_{}, align 8\n  {me}v = bitcast i64 {me}w to <2 x i32>\n  {me} = extractelement <2 x i32> {me}v, i32 0",
+                                slot.id
+                            );
+                        } else {
+                            let p = self.wide_ptr(*addr, &me);
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            let ro = self.ro_load_tag(*addr, 8);
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                            );
                         }
-                        let old = if *off == S_FLAGS
-                            && self.tc.is_some()
-                            && division::masked_flags(
-                                &self.r.blocks[self.bi].ops,
-                                (merged_until + 1) as V,
-                            ) {
-                            if self.vmask == 0 && matches!(ops[*value as usize], Op::Param(P_FLAGS))
-                            {
-                                self.div_merges.insert(self.bi);
-                                format!("%b{}_preserved", self.bi)
+                    }
+                    Op::Load { size, signed, addr } => {
+                        if let Some(sig) = self.values
+                            && self.bi == sig.entry
+                            && let Some(arg) = sig.words.iter().position(|&op| op == Some(v))
+                        {
+                            self.load_argument(&me, *addr, *size, arg);
+                            break 'op;
+                        }
+                        let t = ["", "i8", "i16", "", "i32"][*size as usize];
+                        if let Some(slot) = self.frame.promoted(v) {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}l = load {t}, ptr %fslot_{}, align {}",
+                                slot.id, slot.size
+                            );
+                        } else {
+                            let p = self.guest_ptr(*addr, &me, false);
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            let ro = self.ro_load_tag(*addr, u32::from(*size));
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{tag}{ro}"
+                            );
+                        }
+                        if self
+                            .exchange
+                            .is_some_and(|p| p.head == self.bi && p.load == v)
+                        {
+                            // Keep the first load and every parallel load. The
+                            // separate invariant select lets LLVM unswitch the
+                            // loop without changing either guest store.
+                            let _ = writeln!(
+                                self.body,
+                                "  %have_word = load i1, ptr %exchange_valid, align 1
+  %last_word = load i32, ptr %exchange_slot, align 4
+  %next_word = select i1 %have_word, i32 %last_word, i32 {me}l
+  {me} = select i1 %exchange_serial, i32 %next_word, i32 {me}l, !tc.exchange !{{}}"
+                            );
+                        } else if self.fast.is_empty()
+                            && let Some(link) = self.link.filter(|l| l.load == v)
+                        {
+                            self.predict_link(&me, link);
+                        } else if *size == 4 {
+                            let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
+                        } else {
+                            let e = if *signed { "sext" } else { "zext" };
+                            let _ = writeln!(self.body, "  {me} = {e} {t} {me}l to i32");
+                        }
+                    }
+                    Op::Store { size, addr, val } => {
+                        let t = ["", "i8", "i16", "", "i32"][*size as usize];
+                        let x = self.val(*val);
+                        if let Some(slot) = self.frame.promoted(v) {
+                            if *size == 4 {
+                                let _ = writeln!(
+                                    self.body,
+                                    "  store i32 {x}, ptr %fslot_{}, align 4",
+                                    slot.id
+                                );
                             } else {
-                                // Do not keep flag packing live on a successful divide
-                                // solely for this PHI. The handler gets the full word.
-                                self.val(division::preserved_part(ops, *value).unwrap_or(*value))
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {me}t = trunc i32 {x} to {t}\n  store {t} {me}t, ptr %fslot_{}, align {}",
+                                    slot.id, slot.size
+                                );
+                            }
+                            if slot.needs_init_flag {
+                                let _ = writeln!(
+                                    self.body,
+                                    "  store i1 true, ptr %finit_{}, align 1",
+                                    slot.id
+                                );
                             }
                         } else {
-                            self.val(*value)
-                        };
-                        let resumed = self.load_state(*off);
-                        let dst = self.val((merged_until + 1) as V);
-                        let _ = writeln!(
-                            phis,
-                            "  {dst} = phi i32 [ {old}, %{normal} ], [ {resumed}, %{} ]",
-                            self.cur
-                        );
-                        merged_until += 2;
+                            let p = self.guest_ptr(*addr, &me, false);
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            if *size == 4 {
+                                let _ = writeln!(
+                                    self.body,
+                                    "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{tag}"
+                                );
+                                if self.fast.is_empty()
+                                    && self.link.and_then(ranges::Link::store) == Some(v)
+                                {
+                                    let _ = writeln!(
+                                        self.body,
+                                        "  store i32 {x}, ptr %b{}_link, align 4",
+                                        self.bi
+                                    );
+                                }
+                            } else {
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4{tag}"
+                                );
+                            }
+                        }
                     }
-                    let _ = writeln!(self.body, "  br label %{go}");
-                    self.label(go);
-                    self.body.push_str(&phis);
-                }
-                Op::RepStr {
-                    movs,
-                    size,
-                    seg,
-                    state,
-                } => {
-                    // x86-64: the instruction itself, as the original runs it, when the
-                    // direction is up and neither range runs past the guest's 4 GiB (the
-                    // host's string instruction copies element by element as the guest's
-                    // does, overlap included). Only esi, edi and ecx change, and they are
-                    // what comes back from the state after it (Fe::rep_bulk).
-                    // Not in a DOS program: its es and ds have a selector's base, and a copy
-                    // into the frame buffer is counted (the runtime's dos::copied).
-                    let join = self.native_sse && !self.r.dos && (!*movs || *seg == 3);
-                    let (host, call, done) =
-                        (self.fresh("reph"), self.fresh("repc"), self.fresh("repd"));
-                    if join {
-                        let [a, c, s, d, f] =
-                            [0, 1, 4, 5, P_FLAGS as usize].map(|k| self.val(state[k]));
-                        let sfx = match size {
-                            1 => "b",
-                            2 => "w",
-                            _ => "l",
+                    Op::Spin(true) => {
+                        let _ = writeln!(self.body, "  call void @tcir_spin()");
+                    }
+                    Op::Barrier => {
+                        // Rust mode's `runtime::loop_barrier()`: compiler_fence, then one relaxed
+                        // load and a cold call that returns. Nothing is spilled for it: the hook
+                        // reads no guest CPU state (winapi gil.rs safepoint), as in Rust mode.
+                        let (go, sp) = (self.fresh("bag"), self.fresh("bas"));
+                        let load = self.shared_load(Shared::Requests);
+                        let _ = writeln!(
+                            self.body,
+                            "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = {load}\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
+                        );
+                        self.label(sp);
+                        let bar_plan = self.frame.barrier_plan(v);
+                        self.materialize_slots(bar_plan.spill, &format!("{}bs", &me[1..]));
+                        let _ = writeln!(self.body, "  call void @tcir_safepoint()");
+                        self.reload_slots(bar_plan.reload, &format!("{}br", &me[1..]));
+                        let _ = writeln!(self.body, "  br label %{go}");
+                        self.label(go);
+                    }
+                    Op::Rdtsc => {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}t = call i64 @tcir_rdtsc()\n  {me} = trunc i64 {me}t to i32"
+                        );
+                    }
+                    Op::RdtscHi(x) => {
+                        // The reading's helper value (`Rdtsc`'s `t`): verify checks it is one.
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}s = lshr i64 %b{}_v{x}t, 32\n  {me} = trunc i64 {me}s to i32",
+                            self.bi
+                        );
+                    }
+                    // irops: the decimal adjusts' helper; its flags are the high half.
+                    Op::Bcd { op, eax, flags, at } => {
+                        let (eax, flags, at) = (self.val(*eax), self.val(*flags), *at as i32);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}t = call i64 @tcir_bcd(i32 {op}, i32 {eax}, i32 {flags}, i32 {at})\n  {me} = trunc i64 {me}t to i32"
+                        );
+                    }
+                    Op::BcdHi(x) => {
+                        // The call's value (`Bcd`'s `t`): verify checks it is one.
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}s = lshr i64 %b{}_v{x}t, 32\n  {me} = trunc i64 {me}s to i32",
+                            self.bi
+                        );
+                    }
+                    // irsimd: sqrtss.
+                    Op::F32Sqrt(x) => {
+                        if let Some(&li) = self.fold.f32_loads.get(&(v, *x)) {
+                            self.emit_folded_f32(li, &format!("{me}f"));
+                        } else {
+                            let x = self.val(*x);
+                            let _ = writeln!(self.body, "  {me}f = bitcast i32 {x} to float");
+                        }
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}q = call float @llvm.sqrt.f32(float {me}f)\n  {me} = bitcast float {me}q to i32"
+                        );
+                    }
+                    // irsimd: maskmovq, maskmovdqu.
+                    Op::MaskMov { addr, val, mask } => {
+                        let (a, v, m) = (self.val(*addr), self.val(*val), self.val(*mask));
+                        let _ = writeln!(
+                            self.body,
+                            "  call void @tcir_maskmov(ptr %st, i32 {a}, i32 {v}, i32 {m})"
+                        );
+                    }
+                    // irsimd: ldmxcsr.
+                    Op::Ldmxcsr(x) => {
+                        let x = self.val(*x);
+                        let _ = writeln!(self.body, "  call void @tcir_ldmxcsr(i32 {x})");
+                    }
+                    Op::RtF32(f, x) => {
+                        let x = self.val(*x);
+                        self.rt_f32(&me, *f, &x);
+                    }
+                    // irsimd: the packed byte and word forms, on LLVM vectors.
+                    Op::Packed { op, wide, a, b } => {
+                        let a = a.map(|x| self.val(x));
+                        let b = b.map(|x| self.val(x));
+                        packed(&mut self.body, &me, *op, *wide, &a, &b, self.native_sse);
+                    }
+                    Op::PackedLane { of, lane } => {
+                        // The result vector `packed` named after its op: verify checks it is one.
+                        let n = match self.r.blocks[self.bi].ops.get(*of as usize) {
+                            Some(Op::Packed { wide: true, .. } | Op::Load128(_)) => 4,
+                            _ => 2,
                         };
                         let _ = writeln!(
                             self.body,
-                            "  {me}df = and i32 {f}, 1024\n  {me}up = icmp eq i32 {me}df, 0\n  {me}c = zext i32 {c} to i64\n  {me}len = mul i64 {me}c, {size}\n  {me}d = zext i32 {d} to i64\n  {me}de = add i64 {me}d, {me}len\n  {me}dk = icmp ule i64 {me}de, 4294967296\n  {me}k0 = and i1 {me}up, {me}dk"
+                            "  {me} = extractelement <{n} x i32> %b{}_v{of}v, i32 {lane}",
+                            self.bi
                         );
-                        let ok = if *movs {
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}s = zext i32 {s} to i64\n  {me}se = add i64 {me}s, {me}len\n  {me}sk = icmp ule i64 {me}se, 4294967296\n  {me}k1 = and i1 {me}k0, {me}sk"
-                            );
-                            format!("{me}k1")
-                        } else {
-                            format!("{me}k0")
+                    }
+                    Op::FCmp64(bo, v) => {
+                        let p = match bo {
+                            Bin::FEq => "oeq",
+                            Bin::FLt => "olt",
+                            Bin::FLe => "ole",
+                            _ => "uno",
                         };
-                        let _ = writeln!(self.body, "  br i1 {ok}, label %{host}, label %{call}");
-                        self.label(host);
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}pd = getelementptr i8, ptr %mem, i64 {me}d\n  {me}l32 = trunc i64 {me}len to i32\n  {me}nd = add i32 {d}, {me}l32"
-                        );
-                        if *movs {
+                        let [al, ah, bl, bh] = v.map(|x| self.val(x));
+                        for (n, lo, hi) in [("a", al, ah), ("b", bl, bh)] {
                             let _ = writeln!(
                                 self.body,
-                                "  {me}ps = getelementptr i8, ptr %mem, i64 {me}s\n  {me}r = call {{ ptr, ptr, i64 }} asm sideeffect \"rep movs{sfx}\", \"={{di}},={{si}},={{cx}},0,1,2,~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(ptr {me}pd, ptr {me}ps, i64 {me}c)\n  {me}ns = add i32 {s}, {me}l32"
-                            );
-                            self.store_state(param_off(4), &format!("{me}ns"));
-                        } else {
-                            let (t, v) = match size {
-                                1 => ("i8", format!("{me}a8")),
-                                2 => ("i16", format!("{me}a8")),
-                                _ => ("i32", a.clone()),
-                            };
-                            if *size != 4 {
-                                let _ = writeln!(self.body, "  {me}a8 = trunc i32 {a} to {t}");
-                            }
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}r = call {{ ptr, i64 }} asm sideeffect \"rep stos{sfx}\", \"={{di}},={{cx}},0,1,{{ax}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(ptr {me}pd, i64 {me}c, {t} {v})"
+                                "  {me}{n}l = zext i32 {lo} to i64\n  {me}{n}h = zext i32 {hi} to i64\n  {me}{n}s = shl i64 {me}{n}h, 32\n  {me}{n}i = or i64 {me}{n}s, {me}{n}l\n  {me}{n}f = bitcast i64 {me}{n}i to double"
                             );
                         }
-                        self.store_state(param_off(5), &format!("{me}nd"));
-                        self.store_state(param_off(1), "0");
-                        let _ = writeln!(self.body, "  br label %{done}");
-                        self.label(call);
-                    }
-                    // The helper reads the CPU, and so does a fault in it.
-                    for (j, &x) in state.iter().enumerate() {
-                        let s = self.val(x);
-                        self.store_state(param_off(j as u32), &s);
-                    }
-                    let _ = if *movs {
-                        writeln!(
-                            self.body,
-                            "  call void @tcir_rep_movs(ptr %st, i32 {size}, i32 {seg})"
-                        )
-                    } else {
-                        writeln!(self.body, "  call void @tcir_rep_stos(ptr %st, i32 {size})")
-                    };
-                    if join {
-                        let _ = writeln!(self.body, "  br label %{done}");
-                        self.label(done);
-                    }
-                }
-                Op::Spin(false) => {
-                    let (go, sp) = (self.fresh("spg"), self.fresh("sps"));
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}c = load i32, ptr %spins, align 4\n  {me}n = add i32 {me}c, 1\n  store i32 {me}n, ptr %spins, align 4\n  {me}m = and i32 {me}n, 4095\n  {me}z = icmp eq i32 {me}m, 0\n  br i1 {me}z, label %{sp}, label %{go}"
-                    );
-                    self.label(sp);
-                    let private = self.private_regs;
-                    if private {
-                        self.dispatch_state(false);
-                    }
-                    self.body += "  call void @tcir_spin()\n";
-                    if private {
-                        self.dispatch_state(true);
-                    }
-                    let _ = writeln!(self.body, "  br label %{go}");
-                    self.label(go);
-                }
-                Op::LoadSlot(s) => {
-                    let _ = writeln!(self.body, "  {me} = load i32, ptr %slot{s}, align 4");
-                }
-                Op::StoreSlot(s, x) => {
-                    let x = self.val(*x);
-                    let _ = writeln!(self.body, "  store i32 {x}, ptr %slot{s}, align 4");
-                }
-                Op::Fallback {
-                    k,
-                    count,
-                    frame,
-                    state,
-                } => {
-                    for (j, &x) in state.iter().enumerate() {
-                        let s = self.val(x);
-                        self.store_state(param_off(j as u32), &s);
-                    }
-                    let (stop, go) = (self.fresh("stop"), self.fresh("go"));
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}f = call i32 @jit_fallback(ptr %st, i32 {k})\n  {me}c = icmp ne i32 {me}f, 0\n  br i1 {me}c, label %{stop}, label %{go}"
-                    );
-                    self.label(stop);
-                    self.store_state(S_COUNT, &format!("{count}"));
-                    self.store_state(S_FRAME, &format!("{frame}"));
-                    self.store_state(S_KIND, &format!("{EXIT_FLOW}"));
-                    let _ = writeln!(self.body, "  ret i32 0");
-                    self.label(go);
-                }
-                Op::Ext { target, state } => {
-                    for (j, &x) in state.iter().enumerate() {
-                        let s = self.val(x);
-                        self.store_state(param_off(j as u32), &s);
-                    }
-                    let t = self.val(*target);
-                    let _ = writeln!(self.body, "  {me} = call i32 @jit_ext(ptr %st, i32 {t})");
-                }
-                Op::BrIf(c, t) => {
-                    self.emit_cond_i1(*c, &me);
-                    if let Some(p) = self.exchange.filter(|p| p.head == self.bi) {
                         let _ = writeln!(
                             self.body,
-                            "  %exchange_word = select i1 {me}c, i32 {}, i32 {}
+                            "  {me}c = fcmp {p} double {me}af, {me}bf\n  {me} = zext i1 {me}c to i32"
+                        );
+                    }
+                    Op::FpuImage(k, a) => {
+                        // As around a call: the x87 locals to the runtime CPU and back (the image
+                        // operations touch nothing else of it), and the registers in the image
+                        // (vec_state's events).
+                        let a = self.val(*a);
+                        let tag = &me[1..];
+                        self.spill_fpu(&format!("{tag}fo"));
+                        self.vec_out();
+                        let _ = writeln!(
+                            self.body,
+                            "  call void @tcir_fpu_image(ptr %st, i32 {}, i32 {a})",
+                            k.code()
+                        );
+                        self.reload_fcc(&format!("{tag}rfcc"));
+                        if let Some(d) = self.depth {
+                            let after = match k {
+                                FpuImage::Save(_) => 0,
+                                FpuImage::Bld | FpuImage::Xtract => d + 1,
+                                FpuImage::Bstp => d.saturating_sub(1),
+                                _ => d,
+                            };
+                            self.bad_depth |= after > 8
+                                || d == 0 && matches!(k, FpuImage::Xtract | FpuImage::Bstp);
+                            self.depth = Some(after);
+                            exchange(&mut self.body, after, true, &format!("{tag}fi"));
+                        }
+                    }
+                    Op::DivError {
+                        bad,
+                        y,
+                        op,
+                        at,
+                        next,
+                        state,
+                    } => {
+                        // Rust mode's divide-error path (tc func.rs func_divide_error): the state
+                        // and the vector locals to the runtime CPU, Context::divide_error
+                        // (`tcir_divide_error`), then on at `next` with the runtime CPU's vector
+                        // state (the front end selects its registers and flags), or out unwinding.
+                        let normal = self.cur.clone();
+                        let (b, y) = (self.val(*bad), self.val(*y));
+                        let (de, unw, back, go) = (
+                            self.fresh("de"),
+                            self.fresh("deu"),
+                            self.fresh("deb"),
+                            self.fresh("deg"),
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}c = icmp ne i32 {b}, 0\n  br i1 {me}c, label %{de}, label %{go}"
+                        );
+                        self.label(de);
+                        self.invalidate_indirect();
+                        self.commit_state(state);
+                        let private = self.private_regs;
+                        if private {
+                            debug_assert_eq!(self.vmask, 0);
+                            self.dispatch_state(false);
+                        }
+                        // A notice an fldcw before it owes goes first, as before a call.
+                        let tag = &me[1..];
+                        let div_plan = self.frame.div_plan(v);
+                        self.materialize_slots(div_plan.spill, &format!("{tag}dfs"));
+                        self.spill_fpu(&format!("{tag}do"));
+                        self.vec_leave();
+                        // Mark only the exceptional call site cold. This keeps
+                        // the common declaration and its cache keys unchanged.
+                        let (at, next) = (*at as i32, *next as i32);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}r = call i32 @tcir_divide_error(ptr %st, i32 {at}, i32 {next}, i32 {y}, i32 {op}) cold"
+                        );
+                        if private {
+                            self.dispatch_state(true);
+                        }
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}u = icmp ne i32 {me}r, {next}\n  br i1 {me}u, label %{unw}, label %{back}"
+                        );
+                        // Unwinding: the runtime holds the state at the instruction (issue 2433).
+                        self.label(unw);
+                        if self.row.is_some() {
+                            self.leave_at(&format!("{me}r"));
+                        } else {
+                            self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
+                        }
+                        self.label(back);
+                        self.reload_slots(div_plan.reload, &format!("{tag}dfr"));
+                        self.vec_back();
+                        self.reload_fcc(&format!("{tag}rfcc"));
+                        if let Some(d) = self.depth {
+                            exchange(&mut self.body, d, true, &format!("{tag}di"));
+                        }
+                        // after_divide_error selects the resumed CPU's registers
+                        // over the normal results. Load those on the resume path
+                        // alone and merge with phis. Require adjacent load/select
+                        // pairs and a normal value that dominates this branch.
+                        // Keep the original loads for any other users (usually
+                        // none, so LLVM drops them).
+                        let mut phis = String::new();
+                        let ops = &self.r.blocks[self.bi].ops[..end];
+                        merged_until = v + 1;
+                        while let [Op::LoadState(off), Op::Select(c, loaded, value), ..] =
+                            &ops[merged_until..]
+                        {
+                            if c != bad || *loaded as usize != merged_until || *value as usize >= v
+                            {
+                                break;
+                            }
+                            let old = if *off == S_FLAGS
+                                && self.tc.is_some()
+                                && division::masked_flags(
+                                    &self.r.blocks[self.bi].ops,
+                                    (merged_until + 1) as V,
+                                ) {
+                                if self.vmask == 0
+                                    && !self.polled.contains(&self.bi)
+                                    && matches!(ops[*value as usize], Op::Param(P_FLAGS))
+                                {
+                                    self.div_merges.insert(self.bi);
+                                    format!("%b{}_preserved", self.bi)
+                                } else {
+                                    // Do not keep flag packing live on a successful divide
+                                    // solely for this PHI. The handler gets the full word.
+                                    self.val(
+                                        division::preserved_part(ops, *value).unwrap_or(*value),
+                                    )
+                                }
+                            } else {
+                                self.val(*value)
+                            };
+                            let resumed = self.load_state(*off);
+                            let dst = self.val((merged_until + 1) as V);
+                            let _ = writeln!(
+                                phis,
+                                "  {dst} = phi i32 [ {old}, %{normal} ], [ {resumed}, %{} ]",
+                                self.cur
+                            );
+                            merged_until += 2;
+                        }
+                        let _ = writeln!(self.body, "  br label %{go}");
+                        self.label(go);
+                        self.body.push_str(&phis);
+                    }
+                    Op::RepStr {
+                        movs,
+                        size,
+                        seg,
+                        state,
+                    } => {
+                        // x86-64: the instruction itself, as the original runs it, when the
+                        // direction is up and neither range runs past the guest's 4 GiB (the
+                        // host's string instruction copies element by element as the guest's
+                        // does, overlap included). Only esi, edi and ecx change, and they are
+                        // what comes back from the state after it (Fe::rep_bulk).
+                        // Not in a DOS program: its es and ds have a selector's base, and a copy
+                        // into the frame buffer is counted (the runtime's dos::copied).
+                        let join = self.native_sse && !self.r.dos && (!*movs || *seg == 3);
+                        let (host, call, done) =
+                            (self.fresh("reph"), self.fresh("repc"), self.fresh("repd"));
+                        if join {
+                            let [a, c, s, d, f] =
+                                [0, 1, 4, 5, P_FLAGS as usize].map(|k| self.val(state[k]));
+                            let sfx = match size {
+                                1 => "b",
+                                2 => "w",
+                                _ => "l",
+                            };
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}df = and i32 {f}, 1024\n  {me}up = icmp eq i32 {me}df, 0\n  {me}c = zext i32 {c} to i64\n  {me}len = mul i64 {me}c, {size}\n  {me}d = zext i32 {d} to i64\n  {me}de = add i64 {me}d, {me}len\n  {me}dk = icmp ule i64 {me}de, 4294967296\n  {me}k0 = and i1 {me}up, {me}dk"
+                            );
+                            let ok = if *movs {
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {me}s = zext i32 {s} to i64\n  {me}se = add i64 {me}s, {me}len\n  {me}sk = icmp ule i64 {me}se, 4294967296\n  {me}k1 = and i1 {me}k0, {me}sk"
+                                );
+                                format!("{me}k1")
+                            } else {
+                                format!("{me}k0")
+                            };
+                            let _ =
+                                writeln!(self.body, "  br i1 {ok}, label %{host}, label %{call}");
+                            self.label(host);
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}pd = getelementptr i8, ptr %mem, i64 {me}d\n  {me}l32 = trunc i64 {me}len to i32\n  {me}nd = add i32 {d}, {me}l32"
+                            );
+                            if *movs {
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {me}ps = getelementptr i8, ptr %mem, i64 {me}s\n  {me}r = call {{ ptr, ptr, i64 }} asm sideeffect \"rep movs{sfx}\", \"={{di}},={{si}},={{cx}},0,1,2,~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(ptr {me}pd, ptr {me}ps, i64 {me}c)\n  {me}ns = add i32 {s}, {me}l32"
+                                );
+                                self.store_state(param_off(4), &format!("{me}ns"));
+                            } else {
+                                let (t, v) = match size {
+                                    1 => ("i8", format!("{me}a8")),
+                                    2 => ("i16", format!("{me}a8")),
+                                    _ => ("i32", a.clone()),
+                                };
+                                if *size != 4 {
+                                    let _ = writeln!(self.body, "  {me}a8 = trunc i32 {a} to {t}");
+                                }
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {me}r = call {{ ptr, i64 }} asm sideeffect \"rep stos{sfx}\", \"={{di}},={{cx}},0,1,{{ax}},~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"(ptr {me}pd, i64 {me}c, {t} {v})"
+                                );
+                            }
+                            self.store_state(param_off(5), &format!("{me}nd"));
+                            self.store_state(param_off(1), "0");
+                            let _ = writeln!(self.body, "  br label %{done}");
+                            self.label(call);
+                        }
+                        // The helper reads the CPU, and so does a fault in it.
+                        for (j, &x) in state.iter().enumerate() {
+                            let s = self.val(x);
+                            self.store_state(param_off(j as u32), &s);
+                        }
+                        let _ = if *movs {
+                            writeln!(
+                                self.body,
+                                "  call void @tcir_rep_movs(ptr %st, i32 {size}, i32 {seg})"
+                            )
+                        } else {
+                            writeln!(self.body, "  call void @tcir_rep_stos(ptr %st, i32 {size})")
+                        };
+                        if join {
+                            let _ = writeln!(self.body, "  br label %{done}");
+                            self.label(done);
+                        }
+                    }
+                    Op::Spin(false) => {
+                        let (go, sp) = (self.fresh("spg"), self.fresh("sps"));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}c = load i32, ptr %spins, align 4\n  {me}n = add i32 {me}c, 1\n  store i32 {me}n, ptr %spins, align 4\n  {me}m = and i32 {me}n, 4095\n  {me}z = icmp eq i32 {me}m, 0\n  br i1 {me}z, label %{sp}, label %{go}"
+                        );
+                        self.label(sp);
+                        let private = self.private_regs;
+                        if private {
+                            self.dispatch_state(false);
+                        }
+                        self.body += "  call void @tcir_spin()\n";
+                        if private {
+                            self.dispatch_state(true);
+                        }
+                        let _ = writeln!(self.body, "  br label %{go}");
+                        self.label(go);
+                    }
+                    Op::LoadSlot(s) => {
+                        let _ = writeln!(self.body, "  {me} = load i32, ptr %slot{s}, align 4");
+                    }
+                    Op::StoreSlot(s, x) => {
+                        let x = self.val(*x);
+                        let _ = writeln!(self.body, "  store i32 {x}, ptr %slot{s}, align 4");
+                    }
+                    Op::Fallback {
+                        k,
+                        count,
+                        frame,
+                        state,
+                    } => {
+                        for (j, &x) in state.iter().enumerate() {
+                            let s = self.val(x);
+                            self.store_state(param_off(j as u32), &s);
+                        }
+                        let (stop, go) = (self.fresh("stop"), self.fresh("go"));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}f = call i32 @jit_fallback(ptr %st, i32 {k})\n  {me}c = icmp ne i32 {me}f, 0\n  br i1 {me}c, label %{stop}, label %{go}"
+                        );
+                        self.label(stop);
+                        self.store_state(S_COUNT, &format!("{count}"));
+                        self.store_state(S_FRAME, &format!("{frame}"));
+                        self.store_state(S_KIND, &format!("{EXIT_FLOW}"));
+                        let _ = writeln!(self.body, "  ret i32 0");
+                        self.label(go);
+                    }
+                    Op::Ext { target, state } => {
+                        for (j, &x) in state.iter().enumerate() {
+                            let s = self.val(x);
+                            self.store_state(param_off(j as u32), &s);
+                        }
+                        let t = self.val(*target);
+                        let _ = writeln!(self.body, "  {me} = call i32 @jit_ext(ptr %st, i32 {t})");
+                    }
+                    Op::BrIf(c, t) => {
+                        self.emit_cond_i1(*c, &me);
+                        if let Some(p) = self.exchange.filter(|p| p.head == self.bi) {
+                            let _ = writeln!(
+                                self.body,
+                                "  %exchange_word = select i1 {me}c, i32 {}, i32 {}
   store i32 %exchange_word, ptr %exchange_slot, align 4
   store i1 true, ptr %exchange_valid, align 1",
-                            self.val(p.unchanged),
-                            self.val(p.stored)
+                                self.val(p.unchanged),
+                                self.val(p.stored)
+                            );
+                        }
+                        self.branch_if(&format!("{me}c"), t);
+                    }
+                    Op::Br(t) => self.target(t),
+                    Op::Call(c) => {
+                        if self.tc.is_some() {
+                            self.call_tc(c, &me);
+                            break 'op;
+                        }
+                        let Some(cont) = c.cont else {
+                            self.exit(&c.exit);
+                            break 'op;
+                        };
+                        for (j, &x) in c.exit.state.iter().enumerate() {
+                            let s = self.val(x);
+                            self.store_state(param_off(j as u32), &s);
+                        }
+                        let t = self.val(c.exit.pc);
+                        let next = c.exit.next as i32;
+                        let (stop, go) = (self.fresh("unwind"), self.fresh("ret"));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}r = call i32 @jit_call(ptr %st, ptr %mem, i32 {t}, i32 {next})\n  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
                         );
+                        // Returned elsewhere: leave with that address, the state as the callee left it.
+                        self.label(stop);
+                        self.store_state(S_KIND, &format!("{EXIT_RET}"));
+                        let _ = writeln!(self.body, "  ret i32 {me}r");
+                        self.label(go);
+                        let args = (0..NP as u32)
+                            .map(|k| self.load_state(param_off(k)))
+                            .collect();
+                        self.edge(cont, args);
                     }
-                    self.branch_if(&format!("{me}c"), t);
                 }
-                Op::Br(t) => self.target(t),
-                Op::Call(c) => {
-                    if self.tc.is_some() {
-                        self.call_tc(c, &me);
-                        break 'op;
-                    }
-                    let Some(cont) = c.cont else {
-                        self.exit(&c.exit);
-                        break 'op;
-                    };
-                    for (j, &x) in c.exit.state.iter().enumerate() {
-                        let s = self.val(x);
-                        self.store_state(param_off(j as u32), &s);
-                    }
-                    let t = self.val(c.exit.pc);
-                    let next = c.exit.next as i32;
-                    let (stop, go) = (self.fresh("unwind"), self.fresh("ret"));
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}r = call i32 @jit_call(ptr %st, ptr %mem, i32 {t}, i32 {next})\n  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
-                    );
-                    // Returned elsewhere: leave with that address, the state as the callee left it.
-                    self.label(stop);
-                    self.store_state(S_KIND, &format!("{EXIT_RET}"));
-                    let _ = writeln!(self.body, "  ret i32 {me}r");
-                    self.label(go);
-                    let args = (0..NP as u32)
-                        .map(|k| self.load_state(param_off(k)))
-                        .collect();
-                    self.edge(cont, args);
-                }
-            }
             }
             if ranges::ZextPlan::def_eligible(op) {
                 self.maybe_emit_def_zext(v as V, &me);
@@ -4145,7 +4156,8 @@ fn live_lo16(r: &Region) -> Vec<u8> {
         for op in ops {
             match op {
                 Op::Bin(Bin::And, a, bb) => {
-                    let a_hi = matches!(ops.get(*a as usize), Some(Op::Const(c)) if c & 0xffff == 0);
+                    let a_hi =
+                        matches!(ops.get(*a as usize), Some(Op::Const(c)) if c & 0xffff == 0);
                     let b_hi =
                         matches!(ops.get(*bb as usize), Some(Op::Const(c)) if c & 0xffff == 0);
                     if let Some(k) = param_gpr(*a) {
@@ -5166,9 +5178,12 @@ fn module_tc_inner(
             },
         );
     }
-    if links.row.is_some() {
+    if let Some(row) = links.row {
         for r in regions {
             body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, links);
+        }
+        if s.contains("@tcir_attn_slow(") {
+            s += &body::attention_helper(row);
         }
         body::declarations(&s, &mut decls);
     }
@@ -6515,6 +6530,18 @@ fn emit_with<'a>(
     } else {
         vec![true; r.blocks.len()]
     };
+    let polled = if let Some(row) = links.row {
+        body::poll_blocks(
+            r,
+            links.by_pc,
+            links.facts,
+            links.predicted,
+            row,
+            matches!(mode, EntryMode::OtherEntry),
+        )
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let preserve_blocks: Vec<bool> = (0..r.blocks.len())
         .map(|bi| {
             tc.is_some()
@@ -6549,6 +6576,7 @@ fn emit_with<'a>(
             &live,
             &preserve_blocks,
             &skip_ops,
+            &polled,
         )
     });
     let enable_zext_phis = tc.is_some()
@@ -6557,9 +6585,8 @@ fn emit_with<'a>(
         && self_loop.is_none()
         && tail.is_none()
         && divided.is_none();
-    let need_entry_esp = bodies_form
-        && frame.is_some()
-        && links.row.is_none_or(|row| row.arch != "wasm32");
+    let need_entry_esp =
+        bodies_form && frame.is_some() && links.row.is_none_or(|row| row.arch != "wasm32");
     let entry_targets: std::collections::HashSet<usize> = incoming.keys().copied().collect();
     let can_guard_loops = tc.is_some()
         && vmask == 0
@@ -6571,7 +6598,9 @@ fn emit_with<'a>(
         && tail.is_none()
         && divided.is_none()
         && exchange.is_none()
-        && (links.row.is_some_and(|row| row.mid_apart && !matches!(mode, EntryMode::OtherEntry))
+        && (links
+            .row
+            .is_some_and(|row| row.mid_apart && !matches!(mode, EntryMode::OtherEntry))
             || matches!(mode, EntryMode::Primary(_)));
     let loop_bases = if tc.is_some()
         && values.is_none()
@@ -6584,7 +6613,11 @@ fn emit_with<'a>(
             links.addresses,
             &entry_targets,
             can_guard_loops,
-            |pc| links.narrow.is_none_or(|n| n.pc != r.pc || n.enter.contains(&pc)),
+            |pc| {
+                links
+                    .narrow
+                    .is_none_or(|n| n.pc != r.pc || n.enter.contains(&pc))
+            },
             byte_bases.map(|b| b.head),
         )
     } else {
@@ -6598,6 +6631,7 @@ fn emit_with<'a>(
             incoming.keys().copied(),
             need_entry_esp,
             &loop_bases.zext_indices,
+            &polled,
         )
     } else {
         ranges::ZextPlan::empty(r.blocks.len())
@@ -6624,7 +6658,10 @@ fn emit_with<'a>(
                     }
                 })
             });
-            incoming_z.entry(bi).or_default().push((label.clone(), zargs));
+            incoming_z
+                .entry(bi)
+                .or_default()
+                .push((label.clone(), zargs));
         }
     }
     let mut leave_spills: body::SpillGroups = Vec::new();
@@ -6748,6 +6785,7 @@ fn emit_with<'a>(
             tail,
             self_loop,
             div_merges: &mut div_merges,
+            polled: &polled,
             linear_bases: 0,
             addresses: links.addresses,
             ro_ranges: links.ro_ranges,
@@ -6778,6 +6816,9 @@ fn emit_with<'a>(
             fast_suffix: None,
             preserve_accesses: preserve_blocks[bi],
         };
+        if polled.contains(&bi) {
+            lx.emit_attention_poll(bi);
+        }
         if byte_latch == Some(bi)
             || (matches!(mode, EntryMode::Primary(i) if i == bi)
                 && r.blocks.len() == 2
@@ -6968,20 +7009,25 @@ fn emit_with<'a>(
     let _ = writeln!(out, "{entry}");
     for (bi, (body, cold_flags)) in bodies.iter().enumerate().filter(|(bi, _)| live[*bi]) {
         let _ = writeln!(out, "b{bi}:");
+        let is_polled = polled.contains(&bi);
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
-        let wide = tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc));
+        let wide = (!is_polled)
+            .then(|| tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc)))
+            .flatten();
         let mut truncs = Vec::new();
         for k in 0..NP {
             if wide.as_ref().is_some_and(|w| w.replaces(k)) {
                 continue;
             }
-            if k == P_FLAGS as usize
+            if !is_polled
+                && k == P_FLAGS as usize
                 && let Some(plan) = late.get(&bi)
             {
                 plan.emit(out, bi, inc, cold_flags.is_empty());
                 continue;
             }
-            if k == P_FLAGS as usize
+            if !is_polled
+                && k == P_FLAGS as usize
                 && wide.is_none()
                 && inc.len() > 1
                 && !grow_flags.is_empty()
@@ -6989,15 +7035,20 @@ fn emit_with<'a>(
             {
                 continue;
             }
+            let pname = if is_polled {
+                format!("%b{bi}_pin{k}")
+            } else {
+                format!("%b{bi}_p{k}")
+            };
             if inc.is_empty() {
                 // Unreachable block: its parameters are undefined.
-                let _ = writeln!(out, "  %b{bi}_p{k} = add i32 0, 0");
-                if k < 8 && zext_plan.phis[bi] & (1 << k) != 0 {
+                let _ = writeln!(out, "  {pname} = add i32 0, 0");
+                if !is_polled && k < 8 && zext_plan.phis[bi] & (1 << k) != 0 {
                     let _ = writeln!(out, "  %b{bi}_p{k}z = add i64 0, 0");
                 }
                 continue;
             }
-            if k < 8 && zext_plan.phis[bi] & (1 << k) != 0 {
+            if !is_polled && k < 8 && zext_plan.phis[bi] & (1 << k) != 0 {
                 let inc_z = &incoming_z[&bi];
                 let list: Vec<String> = inc_z
                     .iter()
@@ -7011,7 +7062,7 @@ fn emit_with<'a>(
                 .iter()
                 .map(|(l, a)| format!("[ {}, %{l} ]", a[k]))
                 .collect();
-            let _ = writeln!(out, "  %b{bi}_p{k} = phi i32 {}", list.join(", "));
+            let _ = writeln!(out, "  {pname} = phi i32 {}", list.join(", "));
         }
         for k in truncs {
             let _ = writeln!(out, "  %b{bi}_p{k} = trunc i64 %b{bi}_p{k}z to i32");
@@ -7019,14 +7070,15 @@ fn emit_with<'a>(
         if let Some(wide) = wide {
             wide.emit(out, bi, inc);
         }
-        if div_merges.contains(&bi) && !late.contains_key(&bi) {
+        let late_plan = (!is_polled).then(|| late.get(&bi)).flatten();
+        if !is_polled && div_merges.contains(&bi) && late_plan.is_none() {
             let _ = writeln!(out, "  %b{bi}_preserved = add i32 %b{bi}_p{P_FLAGS}, 0");
         }
         let mut start = 0;
         for (i, &at) in cold_flags.iter().enumerate() {
             out.push_str(&body[start..at]);
             start = at;
-            if let Some(plan) = late.get(&bi) {
+            if let Some(plan) = late_plan {
                 plan.cold_copy(out, r, i);
             } else {
                 let _ = writeln!(

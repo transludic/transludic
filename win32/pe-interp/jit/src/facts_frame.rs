@@ -159,8 +159,10 @@ fn local_ebp_deps(
     let mut todo = vec![entry_b];
     let mut deps: Vec<(u32, i32, Option<i32>)> = Vec::new();
     let mut vals: Vec<EAv> = Vec::new();
-    let push = |to: usize, next: ESt, states: &mut [Option<ESt>], todo: &mut Vec<usize>| {
-        match &mut states[to] {
+    let push =
+        |to: usize, next: ESt, states: &mut [Option<ESt>], todo: &mut Vec<usize>| match &mut states
+            [to]
+        {
             None => {
                 states[to] = Some(next);
                 todo.push(to);
@@ -179,8 +181,7 @@ fn local_ebp_deps(
                     todo.push(to);
                 }
             }
-        }
-    };
+        };
     while let Some(bi) = todo.pop() {
         let mut st = states[bi].unwrap();
         let ops = &r.blocks[bi].ops;
@@ -687,7 +688,11 @@ impl Facts {
                     let mut reach = if clean {
                         f.own
                             .top
-                            .max(if f.own.has_was_ebp { f.own.was_ebp_top } else { 0 })
+                            .max(if f.own.has_was_ebp {
+                                f.own.was_ebp_top
+                            } else {
+                                0
+                            })
                             .saturating_sub(4)
                             .max(0)
                     } else {
@@ -811,10 +816,10 @@ impl Facts {
                 .keys()
                 .copied()
                 .filter(|pc| {
-                    self.funcs[pc].sites.iter().any(|s| {
-                        s.target
-                            .is_none_or(|t| !closed.contains_key(&t))
-                    })
+                    self.funcs[pc]
+                        .sites
+                        .iter()
+                        .any(|s| s.target.is_none_or(|t| !closed.contains_key(&t)))
                 })
                 .collect();
             if !drop.is_empty() {
@@ -876,7 +881,9 @@ impl Facts {
                     .sites
                     .iter()
                     .filter(|s| s.kind == SiteKind::Call)
-                    .all(|s| s.outside.is_none() && s.target.is_some_and(|t| keeps_ebp.contains(&t)));
+                    .all(|s| {
+                        s.outside.is_none() && s.target.is_some_and(|t| keeps_ebp.contains(&t))
+                    });
                 if all_keep_ebp {
                     for st in states.values_mut() {
                         if let Av::Was(d, Why::CalleeWrites(_, k)) = st.regs[EBP]

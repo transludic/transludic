@@ -429,11 +429,7 @@ fn return_address_is_one_more_push() {
                 assert_eq!(flat(main, -8), on, "{main}");
                 assert_eq!(flat(main, -12), on, "{main}");
                 // All three pushes (-4, -8, return slot -12) share one ESP flat base.
-                assert_eq!(
-                    main.matches("flat, i64 -12\n").count(),
-                    on,
-                    "{main}"
-                );
+                assert_eq!(main.matches("flat, i64 -12\n").count(), on, "{main}");
                 // The push's operand at esi + 4, and after the call the
                 // return address above the two arguments.
                 assert_eq!(flat(main, 4), on, "{main}");
@@ -648,8 +644,16 @@ fn indexed_fields_share_the_sum() {
                 }
                 // All five fields share one interned 32-bit `shl`, one 32-bit `add`, and one flat base.
                 assert_eq!(main.matches("flat = getelementptr").count(), 1, "{main}");
-                assert_eq!(main.matches("_as1 = shl i32 %b0_p5, 3\n").count(), 1, "{main}");
-                assert_eq!(main.matches("_a32_2 = add i32 %b0_p4, %b0_as1\n").count(), 1, "{main}");
+                assert_eq!(
+                    main.matches("_as1 = shl i32 %b0_p5, 3\n").count(),
+                    1,
+                    "{main}"
+                );
+                assert_eq!(
+                    main.matches("_a32_2 = add i32 %b0_p4, %b0_as1\n").count(),
+                    1,
+                    "{main}"
+                );
             },
         );
     }
@@ -1170,7 +1174,11 @@ fn index_scale_carry_stays_in_32_bits() {
                 guest_steps_may_wrap(ll);
                 if form != Addresses::Wrapping {
                     let main = ll.split("\n}\n").next().unwrap();
-                    assert_eq!(main.matches("_as1 = shl i32 %b0_p5, 2\n").count(), 1, "{main}");
+                    assert_eq!(
+                        main.matches("_as1 = shl i32 %b0_p5, 2\n").count(),
+                        1,
+                        "{main}"
+                    );
                     assert_eq!(main.matches(" = shl i32 %b0_p3, 1\n").count(), 2, "{main}");
                 }
             },
@@ -1216,10 +1224,7 @@ fn bounded_constant_base_index_is_widened() {
                 let main = ll.split("\n}\n").next().unwrap();
                 if form != Addresses::Wrapping {
                     assert!(main.contains(" = shl i64 "), "{main}");
-                    assert!(
-                        main.contains(&format!(", i64 {}\n", DATA + 64)),
-                        "{main}"
-                    );
+                    assert!(main.contains(&format!(", i64 {}\n", DATA + 64)), "{main}");
                 }
             },
         );
@@ -1612,7 +1617,8 @@ fn k18_single_use_load_folding_and_boundaries() {
                 // Shared guest float load must NOT fold to a guest `load float` (`align 1, !tbaa !4`).
                 assert!(
                     !ll.lines()
-                        .any(|l| l.contains(" = load float, ptr ") && l.contains("align 1, !tbaa !4")),
+                        .any(|l| l.contains(" = load float, ptr ")
+                            && l.contains("align 1, !tbaa !4")),
                     "{ll}"
                 );
             },

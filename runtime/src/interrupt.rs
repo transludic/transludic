@@ -93,9 +93,112 @@ pub fn set_handler(f: fn(&mut Context)) {
     let _ = HANDLER.set(f);
 }
 
+/// Attention bits polled in compiled native code (`Context::attention` at
+/// `exit_kind::ATTN_OFF`): a timer tick, a preemption, a thread suspension, a termination, or
+/// an APC. Producers OR bits with `Ordering::Release`; consumers take them with
+/// `swap(0, Ordering::AcqRel)` before handling so concurrent producers are never lost.
+pub const ATTN_TIMER: u32 = 1 << 0;
+pub const ATTN_PREEMPT: u32 = 1 << 1;
+pub const ATTN_SUSPEND: u32 = 1 << 2;
+pub const ATTN_TERMINATE: u32 = 1 << 3;
+pub const ATTN_APC: u32 = 1 << 4;
+
+struct AttnSlot {
+    thread_id: u32,
+    /// Pointer to a live thread's `Context::attention` (`AtomicU32`). Valid while its
+    /// `AttentionGuard` is alive; removed under `ATTN_REGISTRY` before the `Context` drops.
+    word: *const AtomicU32,
+}
+
+// SAFETY: `word` points to an `AtomicU32` that outlives its registration entry.
+unsafe impl Send for AttnSlot {}
+
+static ATTN_REGISTRY: std::sync::Mutex<Vec<AttnSlot>> = std::sync::Mutex::new(Vec::new());
+
+/// RAII registration of a guest thread's attention word (`Context::attention`). Dropping it
+/// removes the entry under the registry lock before `Context` is dropped or moved.
+pub struct AttentionGuard {
+    word: *const AtomicU32,
+}
+
+impl Drop for AttentionGuard {
+    fn drop(&mut self) {
+        let mut reg = ATTN_REGISTRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.retain(|s| !std::ptr::eq(s.word, self.word));
+    }
+}
+
+/// Register `word` (`&ctx.attention`) for guest thread `thread_id` so cross-thread producers
+/// (timers, preemption, SuspendThread, TerminateThread, APC) can signal it safely.
+///
+/// # Safety
+/// `word` must stay pinned and valid until the returned `AttentionGuard` is dropped.
+pub unsafe fn register_attention(thread_id: u32, word: *const AtomicU32) -> AttentionGuard {
+    let mut reg = ATTN_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reg.push(AttnSlot { thread_id, word });
+    AttentionGuard { word }
+}
+
+/// OR `bits` into the attention word of guest thread `thread_id` (or all registered threads if
+/// `thread_id == 0`). Returns whether at least one registered thread was signaled.
+pub fn signal_thread(thread_id: u32, bits: u32) -> bool {
+    let reg = ATTN_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut hit = false;
+    for slot in reg.iter() {
+        if thread_id == 0 || slot.thread_id == thread_id {
+            // SAFETY: slot is alive while registered under ATTN_REGISTRY.
+            unsafe { (*slot.word).fetch_or(bits, Ordering::Release) };
+            hit = true;
+        }
+    }
+    hit
+}
+
+/// OR `bits` into every registered guest thread's attention word.
+pub fn signal_all(bits: u32) {
+    signal_thread(0, bits);
+}
+
+static TERMINATE_HOOK: OnceLock<fn(&mut Context) -> bool> = OnceLock::new();
+static ON_TERMINATED: OnceLock<fn(&mut Context)> = OnceLock::new();
+
+/// Check whether the calling thread has been terminated (returns true to unwind with
+/// `EXIT_TERMINATE`).
+pub fn set_terminate_hook(f: fn(&mut Context) -> bool) {
+    let _ = TERMINATE_HOOK.set(f);
+}
+
+/// Called at the trampoline once `EXIT_TERMINATE` has unwound all compiled frames.
+pub fn set_on_terminated(f: fn(&mut Context)) {
+    let _ = ON_TERMINATED.set(f);
+}
+
+pub(crate) fn on_terminated(ctx: &mut Context) {
+    if let Some(f) = ON_TERMINATED.get() {
+        f(ctx);
+    }
+}
+
+/// Request a timer interrupt, directed to `thread_id` when nonzero (falling back to all threads
+/// if that id is not registered), and also lowering the legacy `MAX_DEPTH` bound for Wasm,
+/// Rust-mode, checked, and interpreter paths.
+pub fn request_timer(thread_id: u32) {
+    MAX_DEPTH.store(0, Ordering::Relaxed);
+    if !signal_thread(thread_id, ATTN_TIMER) && thread_id != 0 {
+        signal_all(ATTN_TIMER);
+    }
+}
+
 /// Request an interrupt (from any thread).
 pub fn request() {
     MAX_DEPTH.store(0, Ordering::Relaxed);
+    signal_all(ATTN_TIMER);
 }
 
 /// Request an interrupt once the function the trampoline is entering now returns (from a
@@ -152,10 +255,113 @@ pub fn set_preempt_hook(f: fn(&mut Context)) {
     let _ = PREEMPT_HOOK.set(f);
 }
 
-/// Request a preemption: the preempt hook runs at the program's next call, as an interrupt.
+/// Request a preemption: the preempt hook runs at the program's next poll or call.
 pub fn preempt() {
     PREEMPT.store(true, Ordering::Relaxed);
-    request();
+    signal_all(ATTN_PREEMPT);
+    MAX_DEPTH.store(0, Ordering::Relaxed);
+}
+
+/// Serve pending per-thread attention bits (`Context::attention`) in place at a compiled poll
+/// site (`pc`) or trampoline root without unwinding compiled frames.
+///
+/// Takes pending bits with `swap(0, AcqRel)` BEFORE handling so concurrent writers during
+/// service are never lost. Returns `0` when served in place (the compiled caller reloads state
+/// and continues at `pc`), or a packed `(kind << 32) | target_pc` word when control must leave:
+/// - `EXIT_TERMINATE | pc`: thread termination (unwinds all compiled frames, even on matching pc)
+/// - `EXIT_JUMP | target`: a callback redirected execution (e.g. `longjmp` out of a timer)
+/// - `EXIT_UNWIND | pc`: a handler unwound without setting a redirect target
+#[cold]
+#[inline(never)]
+pub fn serve_attention(ctx: &mut Context, pc: u32) -> u64 {
+    serve_attention_with(
+        ctx,
+        pc,
+        HANDLER.get().copied(),
+        PREEMPT_HOOK.get().copied(),
+        SAFEPOINT_HOOK.get().copied(),
+        TERMINATE_HOOK.get().copied(),
+    )
+}
+
+/// Core implementation of `serve_attention` parameterized by hooks (used directly by
+/// `serve_attention` with the process-wide `OnceLock` hooks, and by isolated tests).
+#[cold]
+#[inline(never)]
+pub fn serve_attention_with(
+    ctx: &mut Context,
+    pc: u32,
+    on_timer: Option<fn(&mut Context)>,
+    on_preempt: Option<fn(&mut Context)>,
+    on_suspend: Option<fn()>,
+    on_terminate: Option<fn(&mut Context) -> bool>,
+) -> u64 {
+    let bits = ctx.attention.swap(0, Ordering::AcqRel);
+    if bits == 0 {
+        return 0;
+    }
+    // 1. Termination takes priority and unwinds all compiled frames even on matching pc.
+    if bits & ATTN_TERMINATE != 0 {
+        let terminate = on_terminate.map_or(true, |f| f(ctx));
+        if terminate {
+            ctx.unwinding = true;
+            return crate::exit_kind::pack(crate::exit_kind::EXIT_TERMINATE, pc);
+        }
+    }
+    // 2. Suspension parks at the safepoint until resumed, preserving all guest CPU state.
+    if bits & ATTN_SUSPEND != 0 {
+        if let Some(f) = on_suspend {
+            f();
+            crate::code_epoch::bump(crate::code_epoch::Site::Turn);
+        }
+    }
+    // 3. Preemption and timer callbacks run in place. Save all guest CPU state (GPRs, flags
+    //    including DF=1, x87 stack/top/cw/cc, MMX, XMM) and restore it on normal return so
+    //    compiled code continues at `pc` with zero interpreter steps.
+    let need_preempt = (bits & ATTN_PREEMPT != 0) || PREEMPT.load(Ordering::Relaxed);
+    let need_timer = bits & ATTN_TIMER != 0;
+    if need_preempt || need_timer {
+        let lim = LIMIT.load(Ordering::Relaxed);
+        let _ = MAX_DEPTH.compare_exchange(0, lim, Ordering::Relaxed, Ordering::Relaxed);
+        let saved_cpu = ctx.cpu.clone();
+        #[cfg(feature = "x64")]
+        let saved_cpu64 = ctx.cpu64.clone();
+        let saved_redirect = std::mem::take(&mut ctx.redirect);
+        let saved_unwinding = std::mem::take(&mut ctx.unwinding);
+        let prev_in_attention = std::mem::replace(&mut ctx.in_attention, true);
+
+        if need_preempt && (bits & ATTN_PREEMPT != 0 || PREEMPT.swap(false, Ordering::Relaxed)) {
+            PREEMPT.store(false, Ordering::Relaxed);
+            if let Some(f) = on_preempt {
+                f(ctx);
+            }
+        }
+        if need_timer {
+            if let Some(f) = on_timer {
+                f(ctx);
+            }
+        }
+        ctx.in_attention = prev_in_attention;
+        crate::code_epoch::bump(crate::code_epoch::Site::Turn);
+
+        if ctx.redirect != 0 {
+            let target = std::mem::take(&mut ctx.redirect);
+            ctx.unwinding = false;
+            return crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, target);
+        }
+        if ctx.unwinding {
+            return crate::exit_kind::pack(crate::exit_kind::EXIT_UNWIND, pc);
+        }
+        ctx.cpu = saved_cpu;
+        #[cfg(feature = "x64")]
+        {
+            ctx.cpu64 = saved_cpu64;
+        }
+        ctx.redirect = saved_redirect;
+        ctx.unwinding = saved_unwinding;
+    }
+    // 4. ATTN_APC is delivered only at alertable waits; never dispatch APCs at arbitrary polls.
+    0
 }
 
 static PREEMPT_NOW: OnceLock<fn()> = OnceLock::new();
@@ -460,5 +666,164 @@ mod lock_note_tests {
             "{plain:?}"
         );
         assert!(!atomic.contains(&"lock_note_tests_p1"), "{atomic:?}");
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+    use crate::Flags;
+    use crate::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_JUMP, EXIT_TERMINATE, pack};
+
+    #[test]
+    fn context_attention_layout_and_registration() {
+        assert_eq!(
+            std::mem::offset_of!(Context, attention) as i64
+                - std::mem::offset_of!(Context, cpu) as i64,
+            ATTN_OFF
+        );
+        assert_eq!(
+            std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64,
+            DEPTH_OFF
+        );
+        let ctx = crate::test_context();
+        let tid = 0x55aa_0001;
+        let guard = unsafe { register_attention(tid, &ctx.attention) };
+        signal_thread(tid, ATTN_TIMER);
+        signal_thread(tid, ATTN_PREEMPT);
+        assert_eq!(
+            ctx.attention.load(Ordering::Acquire),
+            ATTN_TIMER | ATTN_PREEMPT
+        );
+        drop(guard);
+        ctx.attention.store(0, Ordering::Release);
+        // After unregistering, signaling this tid must not write to the dropped slot.
+        signal_thread(tid, ATTN_TERMINATE);
+        assert_eq!(ctx.attention.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn serve_attention_preserves_state_and_handles_redirect_and_terminate() {
+        let mut ctx = crate::test_context();
+        ctx.cpu.regs.eax = 0x1111_2222;
+        ctx.cpu.regs.esp = 0x47;
+        ctx.cpu.flags = Flags::CF | Flags::DF | Flags::SF;
+        ctx.cpu.fpu.st[7] = 3.25;
+        ctx.cpu.fpu.st_top = 7;
+        #[cfg(feature = "x64")]
+        {
+            ctx.cpu64.xmm[1] = 0xdead_beef_cafe_babe_0123_4567_89ab_cdef;
+        }
+        fn clobber_and_write_mem(c: &mut Context) {
+            assert_eq!(c.cpu.regs.esp, 0x47);
+            c.memory.write::<u32>(0x1000, 0x42);
+            c.cpu.regs.eax = 0xbad0_bad0;
+            c.cpu.regs.esp = 0x9999;
+            c.cpu.flags = Flags::empty();
+            c.cpu.fpu.st[7] = -999.0;
+            c.cpu.fpu.st_top = 8;
+            #[cfg(feature = "x64")]
+            {
+                c.cpu64.xmm[1] = 0;
+            }
+        }
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+        let w = serve_attention_with(
+            &mut ctx,
+            0x401000,
+            Some(clobber_and_write_mem),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(w, 0);
+        assert_eq!(
+            ctx.memory.read::<u32>(0x1000),
+            0x42,
+            "guest write persisted"
+        );
+        assert_eq!(ctx.cpu.regs.eax, 0x1111_2222);
+        assert_eq!(ctx.cpu.regs.esp, 0x47);
+        assert_eq!(ctx.cpu.flags, Flags::CF | Flags::DF | Flags::SF);
+        assert_eq!(ctx.cpu.fpu.st[7], 3.25);
+        assert_eq!(ctx.cpu.fpu.st_top, 7);
+        #[cfg(feature = "x64")]
+        assert_eq!(ctx.cpu64.xmm[1], 0xdead_beef_cafe_babe_0123_4567_89ab_cdef);
+
+        // Callback redirect (longjmp): preserves redirected registers and returns EXIT_JUMP.
+        fn do_redirect(c: &mut Context) {
+            c.cpu.regs.eax = 0x77;
+            c.redirect = 0x402000;
+        }
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+        let w = serve_attention_with(&mut ctx, 0x401000, Some(do_redirect), None, None, None);
+        assert_eq!(w, pack(EXIT_JUMP, 0x402000));
+        assert_eq!(ctx.cpu.regs.eax, 0x77);
+        assert_eq!(ctx.redirect, 0);
+
+        // Termination: returns EXIT_TERMINATE even on matching pc and marks unwinding.
+        ctx.unwinding = false;
+        ctx.attention
+            .fetch_or(ATTN_TIMER | ATTN_TERMINATE, Ordering::Release);
+        let w = serve_attention_with(
+            &mut ctx,
+            0x401000,
+            Some(clobber_and_write_mem),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(w, pack(EXIT_TERMINATE, 0x401000));
+        assert!(ctx.unwinding);
+
+        // Non-alertable APC: returns 0 without disturbing state.
+        ctx.unwinding = false;
+        ctx.attention.fetch_or(ATTN_APC, Ordering::Release);
+        assert_eq!(
+            serve_attention_with(&mut ctx, 0x401000, None, None, None, None),
+            0
+        );
+    }
+
+    #[test]
+    fn concurrent_writers_do_not_lose_attention_bits() {
+        let mut ctx = crate::test_context();
+        let tid = 0x55aa_0002;
+        let _guard = unsafe { register_attention(tid, &ctx.attention) };
+        static TICKS: AtomicU32 = AtomicU32::new(0);
+        static PREEMPTS: AtomicU32 = AtomicU32::new(0);
+        TICKS.store(0, Ordering::Relaxed);
+        PREEMPTS.store(0, Ordering::Relaxed);
+        fn on_t(_: &mut Context) {
+            TICKS.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_p(_: &mut Context) {
+            PREEMPTS.fetch_add(1, Ordering::Relaxed);
+        }
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d1 = done.clone();
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..200 {
+                signal_thread(tid, ATTN_TIMER);
+                std::thread::yield_now();
+            }
+            d1.store(true, Ordering::Release);
+        });
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..200 {
+                signal_thread(tid, ATTN_PREEMPT);
+                std::thread::yield_now();
+            }
+        });
+        while !done.load(Ordering::Acquire) || ctx.attention.load(Ordering::Acquire) != 0 {
+            serve_attention_with(&mut ctx, 0x401000, Some(on_t), Some(on_p), None, None);
+            std::thread::yield_now();
+        }
+        t1.join().unwrap();
+        t2.join().unwrap();
+        // Drain any bit posted just as t2 finished.
+        serve_attention_with(&mut ctx, 0x401000, Some(on_t), Some(on_p), None, None);
+        assert!(TICKS.load(Ordering::Relaxed) > 0);
+        assert!(PREEMPTS.load(Ordering::Relaxed) > 0);
     }
 }

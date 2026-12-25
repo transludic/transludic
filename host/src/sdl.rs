@@ -695,6 +695,33 @@ impl Host {
         if crate::vclock::on() {
             return crate::vclock::add_ticker(request, due, grace_ms);
         }
+        self.spawn_ticker(
+            move || request.store(0, std::sync::atomic::Ordering::Relaxed),
+            due,
+            grace_ms,
+        );
+    }
+
+    /// Runtime interrupts via a callback (signals per-thread attention words and legacy
+    /// `MAX_DEPTH` together without depending on `runtime` in `host`).
+    pub fn start_ticker_fn(
+        &self,
+        on_tick: fn(),
+        due: &'static std::sync::atomic::AtomicU32,
+        grace_ms: u32,
+    ) {
+        if crate::vclock::on() {
+            return crate::vclock::add_ticker_fn(on_tick, due, grace_ms);
+        }
+        self.spawn_ticker(on_tick, due, grace_ms);
+    }
+
+    fn spawn_ticker(
+        &self,
+        fire: impl Fn() + Send + 'static,
+        due: &'static std::sync::atomic::AtomicU32,
+        grace_ms: u32,
+    ) {
         use std::sync::atomic::Ordering::Relaxed;
         let ticker = move || loop {
             let d = due.load(Relaxed);
@@ -707,7 +734,7 @@ impl Host {
             }
             let past = now.wrapping_sub(d.wrapping_sub(1)) as i32;
             if past >= grace_ms as i32 {
-                request.store(0, Relaxed);
+                fire();
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
             }

@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[cfg(feature = "x64")]
 use crate::Regs64;
@@ -168,9 +168,10 @@ fn indirect_cache_keeps_block_and_function_continuations_distinct() {
 /// cache) is at the same offsets with and without the x64 feature. Rustc's own order put
 /// `cpu64` among the 16-byte-aligned fields and moved everything after it.
 ///
-/// `depth` is the four bytes just below `cpu` (`exit_kind::DEPTH_OFF`): tc IR mode's compiled
-/// code is given `cpu`'s address and checks the depth at every call, with no offset to load.
-/// The two private fields before it put it there whatever `CPU`'s alignment is on the target.
+/// `attention` is eight bytes below `cpu` (`exit_kind::ATTN_OFF`) and `depth` is the four bytes
+/// just below `cpu` (`exit_kind::DEPTH_OFF`): tc IR mode's compiled code is given `cpu`'s
+/// address and polls attention or checks depth at constant negative offsets.
+/// The two private fields before them put them there whatever `CPU`'s alignment is on the target.
 #[repr(C)]
 pub struct Context {
     /// Small direct-mapped cache for `dispatch` and x86-64 register-form `@tr_via`.
@@ -179,8 +180,12 @@ pub struct Context {
     pub memory: Memory<'static>,
     /// Nothing: the fields after it start at `CPU`'s alignment.
     _cpu_align: [CPU; 0],
-    /// All of an alignment step but the four bytes of `depth`.
-    _depth_pad: [u8; DEPTH_PAD],
+    /// All of an alignment step but the eight bytes of `attention` and `depth`.
+    _attn_pad: [u8; ATTN_PAD],
+    /// Per-thread pending attention bitmask (`interrupt::ATTN_*`): TIMER, PREEMPT, SUSPEND,
+    /// TERMINATE, APC. Polled at native compiled loop headers and call-graph cycle cuts at
+    /// `exit_kind::ATTN_OFF` (-8) from `cpu`.
+    pub attention: AtomicU32,
     /// Translated calls currently nested as host calls. A translated function (or a builtin
     /// reached by dispatch) entered at `interrupt::max_depth()` returns its own address to the
     /// trampoline instead (see tc's gen_wrapper), unwinding the host stack: every frame's state
@@ -207,17 +212,30 @@ pub struct Context {
     pub unwinding: bool,
     /// Shared LLVM entry adapter for `Target::Ir` cache hits (`IrBodies::enter`).
     pub ir_enter: Option<EnterFn>,
+    /// Set while a thread termination (`EXIT_TERMINATE`) unwinds all compiled frames to the
+    /// trampoline.
+    pub terminating: bool,
+    /// True while `interrupt::serve_attention` is running an interrupt handler or timer callback
+    /// in place, so `cpu_loop` propagates a `longjmp` out of the callback back to the caller.
+    pub in_attention: bool,
     /// 64-bit code's registers (unused by 32-bit code).
     #[cfg(feature = "x64")]
     pub cpu64: Cpu64,
 }
 
-const DEPTH_PAD: usize = std::mem::align_of::<CPU>() - std::mem::size_of::<u32>();
+const ATTN_PAD: usize = std::mem::align_of::<CPU>() - 2 * std::mem::size_of::<u32>();
 
-const _: () = assert!(
-    std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64
-        == crate::exit_kind::DEPTH_OFF
-);
+const _: () = {
+    assert!(
+        std::mem::offset_of!(Context, attention) as i64 - std::mem::offset_of!(Context, cpu) as i64
+            == crate::exit_kind::ATTN_OFF
+    );
+    assert!(
+        std::mem::offset_of!(Context, depth) as i64 - std::mem::offset_of!(Context, cpu) as i64
+            == crate::exit_kind::DEPTH_OFF
+    );
+    assert!(std::mem::offset_of!(Context, attention) % std::mem::align_of::<AtomicU32>() == 0);
+};
 
 /// Entries in the direct-mapped cache of function entry points (Context::dispatch). A miss
 /// looks the address up in the program's code index (codemap.rs).
@@ -634,16 +652,30 @@ impl Context {
     /// (winapi's SEH_AFTER_HANDLER), which pop nothing: `indirect32` (tests_refused.rs).
     #[inline(never)]
     pub(crate) fn run_builtin(&mut self, b: ContFn) -> u32 {
-        if self.depth >= crate::interrupt::max_depth() {
+        if self.depth >= crate::interrupt::max_depth()
+            || self.attention.load(Ordering::Relaxed) != 0
+        {
             return self.run_builtin_at_bound(b);
         }
         self.run_builtin_now(b)
     }
 
-    /// `run_builtin` where a translated function would go back to the trampoline.
+    /// `run_builtin` where a translated function would go back to the trampoline, or when
+    /// thread attention bits are pending.
     #[cold]
     #[inline(never)]
     fn run_builtin_at_bound(&mut self, b: ContFn) -> u32 {
+        if self.attention.load(Ordering::Relaxed) != 0 {
+            let w = crate::interrupt::serve_attention(self, self.cont_pc);
+            if w != 0 {
+                let (kind, pc) = crate::exit_kind::unpack(w);
+                self.unwinding = true;
+                if kind == crate::exit_kind::EXIT_TERMINATE {
+                    self.terminating = true;
+                }
+                return pc;
+            }
+        }
         crate::interrupt::serve(self);
         let ret = self.run_builtin_now(b);
         // The handler may want the next one when the call it came before is over
@@ -709,8 +741,11 @@ impl Context {
             redirect: 0,
             unwinding: false,
             ir_enter: funcs.ir_enter(),
+            terminating: false,
+            in_attention: false,
             _cpu_align: [],
-            _depth_pad: [0; DEPTH_PAD],
+            _attn_pad: [0; ATTN_PAD],
+            attention: AtomicU32::new(0),
             depth: 0,
             #[cfg(feature = "x64")]
             cpu64: Default::default(),

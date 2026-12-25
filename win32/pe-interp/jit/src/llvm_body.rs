@@ -27,7 +27,7 @@
 //! state holds the registers at every call.
 use super::*;
 use crate::calls::{Args, How, Leave, REGS, Row};
-use runtime::exit_kind::{DEPTH_OFF, EXIT_CHUNK};
+use runtime::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_CHUNK, EXIT_TERMINATE};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Facts shared by all modules. A continuation identifies the activation
@@ -53,6 +53,9 @@ pub struct BodyFacts {
     /// 0..8, excluding ESP) observable on the normal continuation path. Missing entry: all GPRs
     /// live (`facts::ALL`).
     pub cont_regs: BTreeMap<(u32, u32), u8>,
+    /// Function entries that cut direct call / tail-jump / predicted-call cycles
+    /// (`compute_cycle_cuts`). `None`: compute on demand from `by_pc` / the region itself.
+    pub poll_entries: Option<BTreeSet<u32>>,
 }
 
 impl BodyFacts {
@@ -292,7 +295,12 @@ pub(super) fn emit_spill_blocks(
             flat,
             &format!("fsl{idx}"),
         );
-        s += &row.ret_word(&format!("fsl{idx}_o"), &call_args(&regs, "0"), &word, "poison");
+        s += &row.ret_word(
+            &format!("fsl{idx}_o"),
+            &call_args(&regs, "0"),
+            &word,
+            "poison",
+        );
         out.push(s);
     }
     out
@@ -349,11 +357,7 @@ impl Lx<'_> {
 
     /// Branch to the shared `%fspill_leave_{idx}` cold block with pre-packed i64 exit word.
     fn branch_leave_spill(&mut self, regs: &Regs, word: String, cold_spill: frame::SpillMasks) {
-        let idx = match self
-            .leave_spills
-            .iter()
-            .position(|(m, _)| *m == cold_spill)
-        {
+        let idx = match self.leave_spills.iter().position(|(m, _)| *m == cold_spill) {
             Some(i) => i,
             None => {
                 let i = self.leave_spills.len();
@@ -369,7 +373,13 @@ impl Lx<'_> {
 
     /// Leave with `EXIT_UNWIND` after materializing `cold_spill` promoted slots, sharing one cold
     /// block per unique mask set in integer functions.
-    fn leave_unwind_spill(&mut self, regs: &Regs, t: u32, cold_spill: frame::SpillMasks, tag: &str) {
+    fn leave_unwind_spill(
+        &mut self,
+        regs: &Regs,
+        t: u32,
+        cold_spill: frame::SpillMasks,
+        tag: &str,
+    ) {
         if self.vmask == 0 && (cold_spill.0 | cold_spill.1) != 0 {
             let word = ((u64::from(EXIT_UNWIND) << 32) | u64::from(t)).to_string();
             self.branch_leave_spill(regs, word, cold_spill);
@@ -769,17 +779,19 @@ impl Lx<'_> {
         (res.regs, res.st, res.mem, format!("%{tag}w64"))
     }
 
-    /// Tail-jump to `name`, stopping with `EXIT_UNWIND` if attention was requested.
+    /// Tail-jump to `name`, stopping with `EXIT_UNWIND` if attention was requested on checked rows.
     fn tail_body(&mut self, regs: &Regs, name: &str, pc: &str) {
-        let (stop, on) = (self.fresh("stop"), self.fresh("on"));
-        let limit = self.limit();
-        let _ = writeln!(
-            self.body,
-            "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
-        );
-        self.label(stop);
-        self.leave(regs, EXIT_UNWIND, pc);
-        self.label(on);
+        if self.row().depth_checked {
+            let (stop, on) = (self.fresh("stop"), self.fresh("on"));
+            let limit = self.limit();
+            let _ = writeln!(
+                self.body,
+                "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+            );
+            self.label(stop);
+            self.leave(regs, EXIT_UNWIND, pc);
+            self.label(on);
+        }
         self.use_body(name);
         let tag = self.fresh("on");
         let text = (self.row()).call(&tag, How::Jump, &format!("@{name}"), &call_args(regs, pc));
@@ -789,15 +801,17 @@ impl Lx<'_> {
     /// From a middle body or split chunk, jump to a non-split primary body `name`: translate
     /// its normal return word `0` back into `EXIT_RET | [regs[ESP]]`.
     fn call_tail_as_ret(&mut self, regs: &Regs, name: &str, pc: &str) {
-        let (stop, on) = (self.fresh("stop"), self.fresh("on"));
-        let limit = self.limit();
-        let _ = writeln!(
-            self.body,
-            "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
-        );
-        self.label(stop);
-        self.leave(regs, EXIT_UNWIND, pc);
-        self.label(on);
+        if self.row().depth_checked {
+            let (stop, on) = (self.fresh("stop"), self.fresh("on"));
+            let limit = self.limit();
+            let _ = writeln!(
+                self.body,
+                "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+            );
+            self.label(stop);
+            self.leave(regs, EXIT_UNWIND, pc);
+            self.label(on);
+        }
         let tag = self.fresh("tret");
         let _ = writeln!(
             self.body,
@@ -917,15 +931,17 @@ impl Lx<'_> {
             return self.leave_normalized(&regs, &w);
         };
         // Middle entry or split chunk with ESP <= entry ESP.
-        let (stop, go) = (self.fresh("stop"), self.fresh("on"));
-        let limit = self.limit();
-        let _ = writeln!(
-            self.body,
-            "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{go}, !prof !19"
-        );
-        self.label(stop);
-        self.leave(regs, EXIT_UNWIND, pc);
-        self.label(go);
+        if self.row().depth_checked {
+            let (stop, go) = (self.fresh("stop"), self.fresh("on"));
+            let limit = self.limit();
+            let _ = writeln!(
+                self.body,
+                "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{go}, !prof !19"
+            );
+            self.label(stop);
+            self.leave(regs, EXIT_UNWIND, pc);
+            self.label(go);
+        }
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(&name, regs, pc);
         self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, "%entry_ret");
     }
@@ -952,8 +968,8 @@ impl Lx<'_> {
                 if self.r.split || self.is_separate_mid() {
                     self.leave(&regs, EXIT_RET, &pc);
                 } else if self.returns_normal() {
-                    let has_mid = self.is_shared_mid()
-                        && self.r.entries.iter().any(|e| e.0 != self.r.pc);
+                    let has_mid =
+                        self.is_shared_mid() && self.r.entries.iter().any(|e| e.0 != self.r.pc);
                     if has_mid {
                         let tag = self.fresh("out");
                         let fp = self.load_ret_fp(&tag);
@@ -1182,7 +1198,7 @@ impl Lx<'_> {
                 self.body,
                 "  %{tag}kind = lshr i64 {word}, 32
   %{tag}pc = trunc i64 {word} to i32
-  %{tag}jump = icmp ne i64 %{tag}kind, {EXIT_UNWIND}
+  %{tag}jump = icmp ule i64 %{tag}kind, {EXIT_JUMP}
   br i1 %{tag}jump, label %{tag}check, label %{tag}pass
 {tag}check:
   %{tag}entry = call i64 @frame_{pc:x}(i32 %{tag}pc, i32 {}, i32 {})
@@ -1222,8 +1238,17 @@ impl Lx<'_> {
             self.label(format!("{tag}pass"));
         }
         // A return elsewhere is a jump from here on: no caller further up may take the
-        // address for the return of its own callee.
-        const { assert!(EXIT_RET | EXIT_JUMP == EXIT_JUMP && EXIT_UNWIND & EXIT_JUMP != 0) };
+        // address for the return of its own callee. EXIT_UNWIND and EXIT_TERMINATE keep bit 0
+        // set so this bitwise OR leaves them unchanged.
+        const {
+            assert!(
+                EXIT_RET | EXIT_JUMP == EXIT_JUMP
+                    && EXIT_UNWIND & EXIT_JUMP != 0
+                    && EXIT_TERMINATE & EXIT_JUMP != 0
+                    && EXIT_UNWIND > EXIT_JUMP
+                    && EXIT_TERMINATE > EXIT_JUMP
+            )
+        };
         let _ = writeln!(
             self.body,
             "  %{tag}up = or i64 {word}, {}",
@@ -1277,12 +1302,15 @@ impl Lx<'_> {
         carried: Carried,
     ) -> (Regs, Back) {
         let tag = &me[1..];
-        let (run, full) = self.depth_guard(me);
-        // Refused: the trampoline makes the call, with the return address on the stack.
-        self.label(full);
-        self.carry_rest(carried, &format!("{tag}fo"));
-        self.leave(regs, EXIT_UNWIND, t);
-        self.label(run);
+        let checked = self.row().depth_checked;
+        if checked {
+            let (run, full) = self.depth_guard(me);
+            // Refused: the trampoline makes the call, with the return address on the stack.
+            self.label(full);
+            self.carry_rest(carried, &format!("{tag}fo"));
+            self.leave(regs, EXIT_UNWIND, t);
+            self.label(run);
+        }
         let (miss, join) = (self.fresh("miss"), self.fresh("joined"));
         let hits: Vec<String> = bodies.iter().map(|_| self.fresh("hit")).collect();
         let _ = writeln!(self.body, "  switch i32 {t}, label %{miss} [");
@@ -1296,8 +1324,10 @@ impl Lx<'_> {
         for ((pc, name), hit) in bodies.iter().zip(hits) {
             self.label(hit);
             self.use_body(name);
-            // Only a body counts: the runtime counts what it enters itself.
-            self.count_call(1);
+            // Only a body counts on depth-checked rows: the runtime counts what it enters itself.
+            if checked {
+                self.count_call(1);
+            }
             let call = self.fresh("call");
             // A separate primary body always starts at its own address (`call_body`).
             let at = if row.mid_apart && *name == symbol(*pc) {
@@ -1319,7 +1349,9 @@ impl Lx<'_> {
                 );
                 state = true;
             }
-            self.count_on(&res.st, -1);
+            if checked {
+                self.count_on(&res.st, -1);
+            }
             self.body += &row.word(&call);
             incoming.push((res.regs, format!("%{call}w64"), self.cur.clone()));
             let _ = writeln!(self.body, "  br label %{join}");
@@ -1512,18 +1544,21 @@ impl Lx<'_> {
             Some(_) => vec![],
         };
         let (regs, back) = if let (Some(name), Some(t)) = (&body, target) {
-            let (run, full) = self.depth_guard(me);
-            // Refused: the trampoline makes the call, with the return address on the stack.
-            self.label(full);
-            self.carry_rest(carried, &format!("{tag}fo"));
-            self.leave_unwind_spill(&regs, t, call_plan.cold_spill, tag);
-            self.label(run);
+            let checked = self.row().depth_checked;
+            if checked {
+                let (run, full) = self.depth_guard(me);
+                // Refused: the trampoline makes the call, with the return address on the stack.
+                self.label(full);
+                self.carry_rest(carried, &format!("{tag}fo"));
+                self.leave_unwind_spill(&regs, t, call_plan.cold_spill, tag);
+                self.label(run);
+            }
             self.use_body(name);
-            if return_leaf.is_none() {
+            if return_leaf.is_none() && checked {
                 self.count_call(1);
             }
             let (res_regs, back) = self.call_body(name, &regs, t);
-            if return_leaf.is_none() {
+            if return_leaf.is_none() && checked {
                 self.count_call(-1);
             }
             let normal_callee = return_leaf.is_some() || self.primary_target(Some(t)).is_some();
@@ -1598,6 +1633,128 @@ impl Lx<'_> {
                 self.jump(&regs, &flags, c.after, &pc, Some(next), true, None);
             }
         }
+    }
+    /// Compact per-thread attention poll at the entry of block `bi` (loop header or call-graph
+    /// cycle cut on native unchecked rows). Fast path: one aligned volatile atomic load at
+    /// `ATTN_OFF` (-8 from `%st`) and a predicted-not-taken branch. Slow path: spill live GPRs,
+    /// flags (including DF), x87 and XMM/MMX, call `tcir_attention(st, pc)`, reload and continue
+    /// in place when `0` is returned, or unwind / resume owner on `EXIT_JUMP` / `EXIT_TERMINATE`.
+    pub(super) fn emit_attention_poll(&mut self, bi: usize) {
+        let pc = self.r.blocks[bi].pc;
+        let go = format!("b{bi}_ago");
+        let slow = format!("b{bi}_aslow");
+        let cont = format!("b{bi}_acont");
+        let leave = format!("b{bi}_aleave");
+        let pfx = format!("%b{bi}_a");
+        let _ = writeln!(
+            self.body,
+            "  {pfx}p = getelementptr i8, ptr %st, i64 {ATTN_OFF}
+  {pfx}w = load atomic volatile i32, ptr {pfx}p monotonic, align 4, !tbaa !9
+  {pfx}z = icmp eq i32 {pfx}w, 0
+  br i1 {pfx}z, label %{go}, label %{slow}, !prof !5"
+        );
+        self.label(slow);
+        let in_regs: Regs = std::array::from_fn(|k| format!("%b{bi}_pin{k}"));
+        let in_flags = format!("%b{bi}_pin{FLAGS}");
+        self.store_state(S_FLAGS, &in_flags);
+        let tag = self.fresh("ap");
+        let poll_plan = self.frame.poll_plan();
+        self.materialize_slots(poll_plan.spill, &format!("{tag}mp"));
+        self.spill_fpu(&format!("{tag}fo"));
+        let vec_lanes = self.vec.map(|flow| flow.block_start_lanes(bi));
+        if let Some((spill, _)) = vec_lanes {
+            self.vec_copy_lanes(spill, false);
+        }
+        let row = self.row();
+        let ctag = self.fresh("ac");
+        self.body += &row.call(
+            &ctag,
+            How::Call,
+            "@tcir_attn_slow",
+            &call_args(&in_regs, &(pc as i32).to_string()),
+        );
+        let (rtext, res) = row.results(&ctag, "%st", "%mem");
+        self.body += &rtext;
+        self.body += &row.word(&ctag);
+        let out_regs = res.regs;
+        let ares = format!("%{ctag}w64");
+        let _ = writeln!(
+            self.body,
+            "  {pfx}ok = icmp eq i64 {ares}, 0
+  br i1 {pfx}ok, label %{cont}, label %{leave}, !prof !5"
+        );
+        self.label(leave);
+        let fpc = self.r.pc;
+        if self.facts.is_some_and(|f| f.owner(fpc)) {
+            let row = self.row();
+            let name = other_entries(row, fpc);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}kind = lshr i64 {ares}, 32
+  %{tag}pc = trunc i64 {ares} to i32
+  %{tag}jump = icmp eq i64 %{tag}kind, {EXIT_JUMP}
+  br i1 %{tag}jump, label %{tag}check, label %{tag}pass
+{tag}check:
+  %{tag}entry = call i64 @frame_{fpc:x}(i32 %{tag}pc, i32 {}, i32 {})
+  %{tag}same = icmp eq i64 %{tag}entry, %activation
+  %{tag}known = icmp ne i64 %{tag}entry, -1
+  %{tag}ok = and i1 %{tag}same, %{tag}known
+  br i1 %{tag}ok, label %{tag}resume, label %{tag}pass
+{tag}resume:",
+                out_regs[ESP], out_regs[7]
+            );
+            if self.mid && row.mid_apart {
+                self.body += &row.call(
+                    &tag,
+                    How::Jump,
+                    &format!("@{name}"),
+                    &call_args(&out_regs, &format!("%{tag}pc")),
+                );
+            } else if self.mid && !row.mid_apart {
+                let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
+                let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
+                self.label(rm);
+                self.body += &row.call(
+                    &format!("{tag}m"),
+                    How::Jump,
+                    &format!("@{name}"),
+                    &call_args(&out_regs, &format!("%{tag}pc")),
+                );
+                self.label(rs);
+                let (res_regs, res_st, res_mem, res_w) =
+                    self.call_body_dyn(&name, &out_regs, &format!("%{tag}pc"));
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
+            } else {
+                let (res_regs, res_st, res_mem, res_w) =
+                    self.call_body_dyn(&name, &out_regs, &format!("%{tag}pc"));
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
+            }
+            self.label(format!("{tag}pass"));
+        }
+        self.leave_with_state(&out_regs, &res.st, &res.mem, &ares);
+        self.label(cont.clone());
+        let out_flags = self.load_state(S_FLAGS);
+        self.reload_slots(poll_plan.reload, &format!("{tag}mr"));
+        if let Some(d) = self.depth {
+            exchange(&mut self.body, d, true, &format!("{tag}fi"));
+        }
+        if let Some((_, reload)) = vec_lanes {
+            self.vec_copy_lanes(reload, true);
+        }
+        let cont_end = self.cur.clone();
+        let _ = writeln!(self.body, "  br label %{go}");
+        self.label(go);
+        for k in 0..8 {
+            let _ = writeln!(
+                self.body,
+                "  %b{bi}_p{k} = phi i32 [ %b{bi}_pin{k}, %b{bi} ], [ {}, %{cont_end} ]",
+                out_regs[k]
+            );
+        }
+        let _ = writeln!(
+            self.body,
+            "  %b{bi}_p{FLAGS} = phi i32 [ %b{bi}_pin{FLAGS}, %b{bi} ], [ {out_flags}, %{cont_end} ]"
+        );
     }
 }
 
@@ -1960,7 +2117,7 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
     if !existing.contains("@tcir_func_cache_off") {
         s += "@tcir_func_cache_off = external global i64\n";
     }
-    if !existing.contains("@tcir_max_depth") {
+    if row.depth_checked && !existing.contains("@tcir_max_depth") {
         s += "@tcir_max_depth = external hidden global i32\n";
     }
     if !existing.contains("declare i64 @tcir_call(") && !existing.contains("define i64 @tcir_call(")
@@ -1979,6 +2136,11 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
     s += &row.define_as("tr_via", "weak_odr hidden ", " noinline comdat");
     let fast_ir_tag: u64 = 1u64 << 32; // exit-kind-lint: ok
     let fast_builtin_tag: u64 = 2u64 << 32; // exit-kind-lint: ok
+    let hit_label = if row.depth_checked {
+        "check_depth"
+    } else {
+        "fast"
+    };
     let _ = writeln!(
         s,
         "entry:\n\
@@ -1993,42 +2155,58 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
            %pc64 = zext i32 %pc_in to i64\n\
            %want = or i64 %pc64, {fast_ir_tag}\n\
            %hit = icmp eq i64 %hdr, %want\n\
-           br i1 %hit, label %check_depth, label %miss\n\
-         check_depth:\n\
-           %dp = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n\
-           %d = load i32, ptr %dp, align 4\n\
-           %lim = load volatile i32, ptr @tcir_max_depth, align 4\n\
-           %full = icmp uge i32 %d, %lim\n\
-           br i1 %full, label %refused, label %fast\n\
-         refused:"
+           br i1 %hit, label %{hit_label}, label %miss"
     );
-    s += &row.ret(
-        "ref",
-        &call_args(&regs, "0"),
-        &Leave {
-            kind: EXIT_UNWIND,
-            pc: "%pc_in",
-        },
-        "poison",
-    );
+    if row.depth_checked {
+        let _ = writeln!(
+            s,
+            "check_depth:\n\
+               %dp = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n\
+               %d = load i32, ptr %dp, align 4\n\
+               %lim = load volatile i32, ptr @tcir_max_depth, align 4\n\
+               %full = icmp uge i32 %d, %lim\n\
+               br i1 %full, label %refused, label %fast\n\
+             refused:"
+        );
+        s += &row.ret(
+            "ref",
+            &call_args(&regs, "0"),
+            &Leave {
+                kind: EXIT_UNWIND,
+                pc: "%pc_in",
+            },
+            "poison",
+        );
+        let _ = writeln!(
+            s,
+            "fast:\n\
+               %d1 = add i32 %d, 1\n\
+               store i32 %d1, ptr %dp, align 4\n\
+               %bp = getelementptr i8, ptr %slot, i64 8\n\
+               %body = load ptr, ptr %bp, align 8"
+        );
+        s += &row.call("f", How::Call, "%body", &call_args(&regs, "poison"));
+        let _ = writeln!(
+            s,
+            "  %fst = extractvalue {ty} %f, 8\n\
+               %dp2 = getelementptr i8, ptr %fst, i64 {DEPTH_OFF}\n\
+               %d2 = load i32, ptr %dp2, align 4\n\
+               %d3 = add i32 %d2, -1\n\
+               store i32 %d3, ptr %dp2, align 4\n\
+               ret {ty} %f"
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "fast:\n\
+               %bp = getelementptr i8, ptr %slot, i64 8\n\
+               %body = load ptr, ptr %bp, align 8"
+        );
+        s += &row.call("f", How::Jump, "%body", &call_args(&regs, "poison"));
+    }
     let _ = writeln!(
         s,
-        "fast:\n\
-           %d1 = add i32 %d, 1\n\
-           store i32 %d1, ptr %dp, align 4\n\
-           %bp = getelementptr i8, ptr %slot, i64 8\n\
-           %body = load ptr, ptr %bp, align 8"
-    );
-    s += &row.call("f", How::Call, "%body", &call_args(&regs, "poison"));
-    let _ = writeln!(
-        s,
-        "  %fst = extractvalue {ty} %f, 8\n\
-           %dp2 = getelementptr i8, ptr %fst, i64 {DEPTH_OFF}\n\
-           %d2 = load i32, ptr %dp2, align 4\n\
-           %d3 = add i32 %d2, -1\n\
-           store i32 %d3, ptr %dp2, align 4\n\
-           ret {ty} %f\n\
-         miss:\n\
+        "miss:\n\
            %ez = zext i32 %esp to i64\n\
            %ep = getelementptr i8, ptr %mem, i64 %ez\n\
            %expected = load i32, ptr %ep, align 1"
@@ -2138,6 +2316,33 @@ pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> Stri
     s
 }
 
+/// Shared per-module cold attention trampoline: stores the 8 GPRs to `%st`, calls
+/// `tcir_attention(st, pc)`, reloads the 8 GPRs, and returns the word in the body's register
+/// convention. Keeps every poll site's cold edge compact (~25 B instead of ~115 B).
+pub(super) fn attention_helper(row: &Row) -> String {
+    let mut s = row.define_as("tcir_attn_slow", "internal ", " noinline cold");
+    s += "entry:\n";
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %{r}_sp = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %{r}, ptr %{r}_sp, align 4, !tbaa !2"
+        );
+    }
+    s += "  %w = call i64 @tcir_attention(ptr %st, i32 %pc_in)\n";
+    let mut out_regs: [String; 8] = Default::default();
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %{r}_lp = getelementptr inbounds i8, ptr %st, i64 {off}\n  %{r}_o = load i32, ptr %{r}_lp, align 4, !tbaa !2"
+        );
+        out_regs[k] = format!("%{r}_o");
+    }
+    s += &row.ret_word("o", &call_args(&out_regs, "0"), "%w", "poison");
+    s + "}\n\n"
+}
+
 /// The declarations a module of bodies needs: not of what it has itself.
 pub(super) fn declarations(text: &str, decls: &mut Vec<String>) {
     let name = |line: &str| Some(line.split_once('@')?.1.split_once('(')?.0.to_string());
@@ -2147,6 +2352,7 @@ pub(super) fn declarations(text: &str, decls: &mut Vec<String>) {
         .collect();
     // The wrapper also reports unknown entries when there is no middle body.
     for d in [
+        "declare i64 @tcir_attention(ptr, i32) cold",
         "declare i64 @tcir_leave(ptr, i32, i32)",
         "declare i64 @tcir_call(ptr, i32)",
         "declare i64 @tcir_jump(ptr, i32)",
@@ -2659,6 +2865,420 @@ pub fn prove_normal_returns<'a>(regions: impl IntoIterator<Item = &'a Region>) -
     sums.into_iter()
         .filter_map(|(pc, s)| matches!(s.clean, Clean::Known(_) | Clean::Varies).then_some(pc))
         .collect()
+}
+
+/// Compute the inter-procedural call / tail-jump / predicted-call cycle cut set over `regions`:
+/// every DFS backedge target in the direct call + tail-jump + predicted-call graph is placed in
+/// the returned set, guaranteeing that deleting the cut nodes leaves a strictly acyclic DAG.
+pub fn compute_cycle_cuts<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+    predicted: Option<&HashMap<u32, Vec<u32>>>,
+) -> BTreeSet<u32> {
+    let mut by_pc: BTreeMap<u32, &Region> = BTreeMap::new();
+    let mut entry_owner: HashMap<u32, u32> = HashMap::new();
+    for r in regions {
+        by_pc.insert(r.pc, r);
+        entry_owner.insert(r.pc, r.pc);
+        for &(pc, _) in &r.entries {
+            entry_owner.insert(pc, r.pc);
+        }
+    }
+    let mut edges: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut mid_targets: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (&pc, &r) in &by_pc {
+        let out = edges.entry(pc).or_default();
+        for b in &r.blocks {
+            for op in &b.ops {
+                match op {
+                    Op::Call(c) => {
+                        if let Some(Op::Const(t)) = b.ops.get(c.exit.pc as usize) {
+                            if let Some(&o) = entry_owner.get(t) {
+                                out.insert(o);
+                                if *t != o {
+                                    mid_targets.entry(o).or_default().insert(*t);
+                                }
+                            }
+                        } else if let Some(targets) = predicted.and_then(|m| m.get(&c.exit.at)) {
+                            for t in targets {
+                                if let Some(&o) = entry_owner.get(t) {
+                                    out.insert(o);
+                                    if *t != o {
+                                        mid_targets.entry(o).or_default().insert(*t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x))
+                        if matches!(x.kind, EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK) =>
+                    {
+                        if let Some(Op::Const(t)) = b.ops.get(x.pc as usize)
+                            && let Some(&o) = entry_owner.get(t)
+                        {
+                            out.insert(o);
+                            if *t != o {
+                                mid_targets.entry(o).or_default().insert(*t);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Iterative 3-color DFS (0 = unvisited, 1 = on stack, 2 = done) in deterministic PC order.
+    let mut color: HashMap<u32, u8> = HashMap::with_capacity(by_pc.len());
+    let mut cuts: BTreeSet<u32> = BTreeSet::new();
+    let mut stack: Vec<(u32, Vec<u32>, usize)> = Vec::new();
+    for &start_pc in by_pc.keys() {
+        if color.get(&start_pc).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        color.insert(start_pc, 1);
+        let succs: Vec<u32> = edges
+            .get(&start_pc)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        stack.push((start_pc, succs, 0));
+        while let Some((u, succs, idx)) = stack.last_mut() {
+            if *idx < succs.len() {
+                let v = succs[*idx];
+                *idx += 1;
+                match color.get(&v).copied().unwrap_or(0) {
+                    1 => {
+                        cuts.insert(v);
+                    }
+                    0 => {
+                        color.insert(v, 1);
+                        let vs: Vec<u32> = edges
+                            .get(&v)
+                            .map(|s| s.iter().copied().collect())
+                            .unwrap_or_default();
+                        stack.push((v, vs, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color.insert(*u, 2);
+                stack.pop();
+            }
+        }
+    }
+    assert!(is_acyclic(&edges, &cuts), "call-graph cycle cut failed");
+    // Include any explicit middle entry PCs targeted by direct calls/tail-jumps into a cut owner.
+    let extra: Vec<u32> = cuts
+        .iter()
+        .filter_map(|o| mid_targets.get(o))
+        .flatten()
+        .copied()
+        .collect();
+    cuts.extend(extra);
+    cuts
+}
+
+fn is_acyclic(edges: &BTreeMap<u32, BTreeSet<u32>>, cuts: &BTreeSet<u32>) -> bool {
+    let mut color: HashMap<u32, u8> = HashMap::new();
+    let mut stack: Vec<(u32, Vec<u32>, usize)> = Vec::new();
+    for &node in edges.keys() {
+        if cuts.contains(&node) || color.get(&node).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        color.insert(node, 1);
+        let succs: Vec<u32> = edges[&node]
+            .iter()
+            .copied()
+            .filter(|v| !cuts.contains(v))
+            .collect();
+        stack.push((node, succs, 0));
+        while let Some((u, succs, idx)) = stack.last_mut() {
+            if *idx < succs.len() {
+                let v = succs[*idx];
+                *idx += 1;
+                match color.get(&v).copied().unwrap_or(0) {
+                    1 => return false,
+                    0 => {
+                        color.insert(v, 1);
+                        let vs: Vec<u32> = edges
+                            .get(&v)
+                            .map(|s| s.iter().copied().filter(|w| !cuts.contains(w)).collect())
+                            .unwrap_or_default();
+                        stack.push((v, vs, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color.insert(*u, 2);
+                stack.pop();
+            }
+        }
+    }
+    true
+}
+
+/// Which blocks of `r` get a compact per-thread attention poll in native unchecked bodies:
+/// - empty on depth-checked rows (wasm32, `X86_64_CHECKED`) and flat DOS;
+/// - entry block if `r.pc` is in the inter-procedural cycle-cut set (`compute_cycle_cuts`);
+/// - intra-procedural DFS backedge targets whose loop contains a call, `Op::Spin`, `Op::Barrier`,
+///   no exit, or a read-only loop-invariant memory load (spin wait `while (t == g_t);`);
+/// - any block containing `Op::Spin(_)` or `Op::Barrier`.
+pub(super) fn poll_blocks(
+    r: &Region,
+    by_pc: Option<&HashMap<u32, &Region>>,
+    facts: Option<&BodyFacts>,
+    predicted: Option<&HashMap<u32, Vec<u32>>>,
+    row: &Row,
+    mid: bool,
+) -> BTreeSet<usize> {
+    let mut polled = BTreeSet::new();
+    if row.depth_checked || r.dos {
+        return polled;
+    }
+    let (cut_entry, cuts) = if let Some(cuts) = facts.and_then(|f| f.poll_entries.as_ref()) {
+        (cuts.contains(&r.pc), cuts.clone())
+    } else if let Some(by_pc) = by_pc {
+        let cuts = compute_cycle_cuts(by_pc.values().copied(), predicted);
+        (cuts.contains(&r.pc), cuts)
+    } else {
+        let cuts = compute_cycle_cuts(std::iter::once(r), predicted);
+        (cuts.contains(&r.pc), cuts)
+    };
+    let n = r.blocks.len();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut block_has_runtime_or_cut_call = vec![false; n];
+    for (bi, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::Spin(_) | Op::Barrier => {
+                    polled.insert(bi);
+                }
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    let to = e.to as usize;
+                    if !succs[bi].contains(&to) {
+                        succs[bi].push(to);
+                        preds[to].push(bi);
+                    }
+                }
+                Op::Call(c) => {
+                    if let Some(to) = c.cont.map(|b| b as usize)
+                        && !succs[bi].contains(&to)
+                    {
+                        succs[bi].push(to);
+                        preds[to].push(bi);
+                    }
+                    // A call that crosses a runtime transition (`tcir_call`, which polls
+                    // `ctx.attention`) or enters a cycle-cut target already covers this block.
+                    let covered_call = match b.ops.get(c.exit.pc as usize) {
+                        Some(Op::Const(t)) => {
+                            let lowered = by_pc.is_some_and(|m| m.contains_key(t));
+                            !lowered || cuts.contains(t)
+                        }
+                        _ => {
+                            // Indirect call: on x86_64 unpredicted sites route through `@tr_via`,
+                            // which can invoke cached non-cut primary IR bodies directly without
+                            // entering `tcir_call`. Only treat predicted sites whose targets are
+                            // all in `cuts` (or non-x86_64 unpredicted sites) as covered.
+                            match predicted.and_then(|m| m.get(&c.exit.at)) {
+                                Some(ts) => ts.iter().all(|t| cuts.contains(t)),
+                                None => row.arch != "x86_64",
+                            }
+                        }
+                    };
+                    if covered_call {
+                        block_has_runtime_or_cut_call[bi] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if cut_entry && (!mid || !row.mid_apart) {
+        polled.insert(start(r) as usize);
+    }
+    if mid {
+        for &(pc, b) in &r.entries {
+            if pc != r.pc && cuts.contains(&pc) {
+                polled.insert(b as usize);
+            }
+        }
+    }
+    // DFS from entry blocks to find all intra-procedural backedges (u -> h), covering both
+    // reducible and irreducible loops.
+    let mut color = vec![0u8; n];
+    let mut backedges: Vec<(usize, usize)> = Vec::new();
+    let mut roots: Vec<usize> = vec![start(r) as usize];
+    for &(_, b) in &r.entries {
+        if !roots.contains(&(b as usize)) {
+            roots.push(b as usize);
+        }
+    }
+    for root in roots {
+        if root >= n || color[root] != 0 {
+            continue;
+        }
+        color[root] = 1;
+        let mut stack = vec![(root, 0usize)];
+        while let Some((u, idx)) = stack.last_mut() {
+            let u = *u;
+            if *idx < succs[u].len() {
+                let v = succs[u][*idx];
+                *idx += 1;
+                match color[v] {
+                    1 => backedges.push((u, v)),
+                    0 => {
+                        color[v] = 1;
+                        stack.push((v, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color[u] = 2;
+                stack.pop();
+            }
+        }
+    }
+    // Collect loop bodies and process inner (smaller) loops before outer loops so an outer loop
+    // whose every trip crosses an inner loop's poll is elided.
+    let mut loops: Vec<(usize, usize, usize, Vec<bool>)> = Vec::new();
+    for (latch, head) in backedges {
+        let mut from_head = vec![false; n];
+        let mut q = vec![head];
+        from_head[head] = true;
+        while let Some(b) = q.pop() {
+            for &s in &succs[b] {
+                if !from_head[s] {
+                    from_head[s] = true;
+                    q.push(s);
+                }
+            }
+        }
+        let mut body = vec![false; n];
+        body[head] = true;
+        if !body[latch] && from_head[latch] {
+            body[latch] = true;
+            let mut rq = vec![latch];
+            while let Some(b) = rq.pop() {
+                for &p in &preds[b] {
+                    if from_head[p] && !body[p] {
+                        body[p] = true;
+                        rq.push(p);
+                    }
+                }
+            }
+        }
+        let size = body.iter().filter(|&&x| x).count();
+        loops.push((size, latch, head, body));
+    }
+    loops.sort_by_key(|&(size, latch, head, _)| (size, head, latch));
+    for (_, latch, head, body) in loops {
+        if polled.contains(&head) {
+            continue;
+        }
+        let mut has_call = false;
+        let mut has_store = false;
+        let mut has_exit = false;
+        let mut invariant_load = false;
+        let mut modified_params = 0u32;
+        for (bi, &in_body) in body.iter().enumerate() {
+            if !in_body {
+                continue;
+            }
+            for op in &r.blocks[bi].ops {
+                match op {
+                    Op::Call(_) => has_call = true,
+                    Op::Store { .. }
+                    | Op::Store64(..)
+                    | Op::Store128(..)
+                    | Op::RepStr { .. }
+                    | Op::Swap { .. }
+                    | Op::Locked { .. }
+                    | Op::CmpXchg { .. }
+                    | Op::CmpXchg8 { .. }
+                    | Op::MaskMov { .. } => has_store = true,
+                    Op::Br(Target::Out(_)) | Op::BrIf(_, Target::Out(_)) => has_exit = true,
+                    Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                        if !body[e.to as usize] {
+                            has_exit = true;
+                        } else {
+                            for (k, &arg) in e.args.iter().enumerate().take(8) {
+                                if !matches!(
+                                    r.blocks[bi].ops.get(arg as usize),
+                                    Some(Op::Param(p)) if *p as usize == k
+                                ) {
+                                    modified_params |= 1 << k;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !has_store {
+            let is_inv = |ops: &[Op], v: V| -> bool {
+                let mut cur = v;
+                for _ in 0..4 {
+                    match ops.get(cur as usize) {
+                        Some(Op::Const(_)) => return true,
+                        Some(Op::Param(k)) if (*k as usize) < 8 => {
+                            return modified_params & (1 << *k) == 0;
+                        }
+                        Some(Op::Bin(Bin::Add | Bin::Sub, a, b)) => {
+                            if matches!(ops.get(*b as usize), Some(Op::Const(_))) {
+                                cur = *a;
+                            } else if matches!(ops.get(*a as usize), Some(Op::Const(_))) {
+                                cur = *b;
+                            } else {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                false
+            };
+            for (bi, &in_body) in body.iter().enumerate() {
+                if !in_body {
+                    continue;
+                }
+                let ops = &r.blocks[bi].ops;
+                if ops
+                    .iter()
+                    .any(|op| matches!(op, Op::Load { addr, .. } if is_inv(ops, *addr)))
+                {
+                    invariant_load = true;
+                    break;
+                }
+            }
+        }
+        if has_call || !has_exit || (!has_store && invariant_load) {
+            // Elide if every trip from `head` to `latch` inside `body` already crosses a
+            // polled block, a runtime call (`tcir_call`), or a cycle-cut callee.
+            let covered = |b: usize| polled.contains(&b) || block_has_runtime_or_cut_call[b];
+            let mut seen = vec![false; n];
+            let mut uncovered_trip = false;
+            if !covered(head) {
+                seen[head] = true;
+                let mut wq = vec![head];
+                while let Some(b) = wq.pop() {
+                    if b == latch {
+                        uncovered_trip = true;
+                        break;
+                    }
+                    for &s in &succs[b] {
+                        if body[s] && !seen[s] && !covered(s) {
+                            seen[s] = true;
+                            wq.push(s);
+                        }
+                    }
+                }
+            }
+            if uncovered_trip {
+                polled.insert(head);
+            }
+        }
+    }
+    polled
 }
 
 /// Which blocks can be reached from those in `from`.

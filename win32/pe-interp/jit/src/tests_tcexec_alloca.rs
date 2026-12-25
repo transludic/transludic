@@ -97,7 +97,9 @@ fn opt_body(l: &Linked, k: usize) -> String {
 
 fn wasm_func_lines(wasm_ll: &str, sym: &str) -> Option<Vec<String>> {
     let code = crate::tests_calls::asm(&WASM32, wasm_ll)?;
-    let start = code.iter().position(|l| l.starts_with(&format!("{sym}:")))?;
+    let start = code
+        .iter()
+        .position(|l| l.starts_with(&format!("{sym}:")))?;
     let end = code[start..]
         .iter()
         .position(|l| l.contains("end_function"))
@@ -167,7 +169,10 @@ fn callee_saves_and_locals_across_calls() {
     assert!(wasm[0].contains("%fslot_5 = alloca i32"), "{}", wasm[0]);
     if let Some(lines) = wasm_func_lines(&wasm[0], "tr_1000") {
         let loads: Vec<_> = lines.iter().filter(|l| l.contains("i32.load")).collect();
-        assert!(loads.is_empty(), "unexpected wasm i32.load: {loads:?}\n{lines:#?}");
+        assert!(
+            loads.is_empty(),
+            "unexpected wasm i32.load: {loads:?}\n{lines:#?}"
+        );
     }
     // On x86-64 (`no_callee_saved_registers`), both loop locals (`[ebp-16]`, `[ebp-20]`, 4+
     // accesses each) promote to `%fslot_0..1`, and `opt -O2` promotes both allocas into host
@@ -181,7 +186,10 @@ fn callee_saves_and_locals_across_calls() {
         .lines()
         .filter(|line| line.contains(" load ") && line.contains("!tbaa !4"))
         .count();
-    assert!(mem_loads <= 4, "unexpected guest loads ({mem_loads}):\n{ll}");
+    assert!(
+        mem_loads <= 4,
+        "unexpected guest loads ({mem_loads}):\n{ll}"
+    );
     l.run(DONE, none);
 }
 
@@ -229,15 +237,23 @@ fn leaf_locals_zero_guest_mem_x64_and_wasm() {
     assert!(!ll.contains("alloca "), "{ll}");
     let mem_ops: Vec<_> = ll
         .lines()
-        .filter(|line| (line.contains(" load ") || line.contains("store ")) && line.contains("!tbaa !4"))
+        .filter(|line| {
+            (line.contains(" load ") || line.contains("store ")) && line.contains("!tbaa !4")
+        })
         .collect();
-    assert!(mem_ops.is_empty(), "unexpected guest mem ops: {mem_ops:?}\n{ll}");
+    assert!(
+        mem_ops.is_empty(),
+        "unexpected guest mem ops: {mem_ops:?}\n{ll}"
+    );
     if let Some(lines) = wasm_func_lines(&wasm[0], "tr_1000") {
         let mem: Vec<_> = lines
             .iter()
             .filter(|l| l.contains(".load") || l.contains(".store"))
             .collect();
-        assert!(mem.is_empty(), "unexpected wasm mem ops: {mem:?}\n{lines:#?}");
+        assert!(
+            mem.is_empty(),
+            "unexpected wasm mem ops: {mem:?}\n{lines:#?}"
+        );
     }
     l.run(DONE, none);
 }
@@ -622,12 +638,11 @@ fn near_miss_dynamic_esp_and_setjmp_owner() {
             a.pop(ebp)?;
             a.ret()
         };
-        if let Some((mut l, _)) = link_alloca(
-            "near_setjmp_skip",
-            &[sj],
-            BodyFacts::default(),
-            &|pc| pc == CODE,
-        ) {
+        if let Some((mut l, _)) =
+            link_alloca("near_setjmp_skip", &[sj], BodyFacts::default(), &|pc| {
+                pc == CODE
+            })
+        {
             assert!(!l.text[0].contains("%fslot_"), "{}", l.text[0]);
             l.run(DONE, none);
         }

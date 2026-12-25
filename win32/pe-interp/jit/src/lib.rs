@@ -121,6 +121,8 @@ mod tests_tcexec_alloca;
 #[cfg(test)]
 mod tests_tcexec_asm;
 #[cfg(test)]
+mod tests_tcexec_attention;
+#[cfg(test)]
 mod tests_tcexec_barrier;
 #[cfg(test)]
 mod tests_tcexec_body;
@@ -153,9 +155,9 @@ mod tests_tcexec_fastint;
 #[cfg(test)]
 mod tests_tcexec_fns;
 #[cfg(test)]
-mod tests_tcexec_frame;
-#[cfg(test)]
 mod tests_tcexec_fnsave_mmx;
+#[cfg(test)]
+mod tests_tcexec_frame;
 #[cfg(test)]
 mod tests_tcexec_fscale;
 #[cfg(test)]
@@ -294,9 +296,9 @@ mod tests_tcwasm;
 #[cfg(test)]
 mod tests_tso_fence;
 #[cfg(test)]
-mod tests_x87;
-#[cfg(test)]
 mod tests_vecpointer;
+#[cfg(test)]
+mod tests_x87;
 #[cfg(test)]
 mod tests_x87blockend;
 #[cfg(test)]

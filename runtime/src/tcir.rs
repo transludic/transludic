@@ -16,8 +16,8 @@ use crate::{Context, FuncFn, machine::CPU};
 /// elsewhere: EXIT_RET, and the Context unwinding.
 /// EXIT_KEPT: EXIT_RET for the runtime (what it adds is for a compiled caller).
 use crate::exit_kind::{
-    EXIT_ENTRY, EXIT_GAP, EXIT_GUARD, EXIT_JUMP, EXIT_KEPT, EXIT_NEXT, EXIT_RET, EXIT_TRAP,
-    EXIT_UNWIND,
+    EXIT_ENTRY, EXIT_GAP, EXIT_GUARD, EXIT_JUMP, EXIT_KEPT, EXIT_NEXT, EXIT_RET, EXIT_TERMINATE,
+    EXIT_TRAP, EXIT_UNWIND,
 };
 
 // The IR's state struct: eax..ebp at 0 (Regs), the flags word at 52 (ir::S_FLAGS).
@@ -324,7 +324,7 @@ fn translated_exit_kinds() {
     for (entry, flags) in [(0x1000, Flags::empty()), (0x1010, Flags::DF | Flags::CF)] {
         for (kind, name) in exit_kind::ALL {
             let next = match kind {
-                EXIT_RET | EXIT_UNWIND | EXIT_KEPT => Some(PC),
+                EXIT_RET | EXIT_UNWIND | EXIT_KEPT | EXIT_TERMINATE => Some(PC),
                 EXIT_NEXT | EXIT_JUMP => Some(PC + 4),
                 EXIT_GAP | EXIT_GUARD => continue,
                 _ => None,
@@ -348,7 +348,12 @@ fn translated_exit_kinds() {
             };
             assert_eq!(enter(&mut ctx, entry, 0x1000, body), next, "{name}");
             assert_eq!(ctx.cpu.flags, flags, "{name}");
-            assert_eq!(ctx.unwinding, kind == EXIT_UNWIND, "{name}");
+            assert_eq!(
+                ctx.unwinding,
+                kind == EXIT_UNWIND || kind == EXIT_TERMINATE,
+                "{name}"
+            );
+            ctx.terminating = false;
             assert_eq!(ctx.depth, 7, "{name}");
         }
     }
@@ -435,6 +440,12 @@ fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
         // back: frames above (an --abi-trust Rust caller) must not write theirs (issue 2433).
         EXIT_UNWIND => {
             ctx.unwinding = true;
+            pc
+        }
+        // Thread termination (ATTN_TERMINATE): unwind all the way out to the trampoline.
+        EXIT_TERMINATE => {
+            ctx.unwinding = true;
+            ctx.terminating = true;
             pc
         }
         // A jump out of the function (a tail call, an indirect jmp), or on past a call whose
@@ -764,6 +775,10 @@ pub unsafe extern "C-unwind" fn tcir_dispatch(st: *mut u8, target: u32) -> u32 {
 // returned there. EXIT_JUMP: the program jumped there out of every activation on the way.
 
 fn left(ctx: &mut Context, pc: u32) -> u64 {
+    if ctx.terminating {
+        ctx.unwinding = false;
+        return crate::exit_kind::pack(EXIT_TERMINATE, pc);
+    }
     let jump = std::mem::take(&mut ctx.unwinding);
     crate::exit_kind::pack(if jump { EXIT_JUMP } else { EXIT_RET }, pc)
 }
@@ -778,6 +793,20 @@ pub unsafe extern "C-unwind" fn tcir_left(st: *mut u8, pc: u32) -> u64 {
     left(unsafe { ctx_of(st) }, pc)
 }
 
+/// Serve pending per-thread attention bits (`Context::attention` at `exit_kind::ATTN_OFF`) in
+/// place at compiled loop headers and call-graph cycle cuts without unwinding compiled frames.
+/// Returns `0` when served in place (caller reloads state and continues at `pc`), or a packed
+/// `(kind << 32) | target_pc` word (`EXIT_JUMP`, `EXIT_UNWIND`, or `EXIT_TERMINATE`) when
+/// control leaves.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[cold]
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_attention(st: *mut u8, pc: u32) -> u64 {
+    crate::interrupt::serve_attention(unsafe { ctx_of(st) }, pc)
+}
+
 /// The call of `target`, its return address pushed: where a pointer goes, or a Windows
 /// function. Where the program went on after it, as a body says it.
 ///
@@ -786,6 +815,12 @@ pub unsafe extern "C-unwind" fn tcir_left(st: *mut u8, pc: u32) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
     let ctx = unsafe { ctx_of(st) };
+    if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        let word = crate::interrupt::serve_attention(ctx, target);
+        if word != 0 {
+            return word;
+        }
+    }
     let pc = ctx.dispatch(target);
     left(ctx, pc)
 }
@@ -801,6 +836,16 @@ pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u6
     let ctx = unsafe { ctx_of(st) };
     let func = unsafe { std::mem::transmute::<*const u8, crate::ContFn>(func) };
     let pc = ctx.run_builtin(func);
+    if !ctx.unwinding
+        && !ctx.terminating
+        && pc != 0
+        && ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0
+    {
+        let word = crate::interrupt::serve_attention(ctx, pc);
+        if word != 0 {
+            return word;
+        }
+    }
     left(ctx, pc)
 }
 
@@ -811,6 +856,12 @@ pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u6
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
     let ctx = unsafe { ctx_of(st) };
+    if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        let word = crate::interrupt::serve_attention(ctx, target);
+        if word != 0 {
+            return word;
+        }
+    }
     let pc = ctx.dispatch(target);
     left(ctx, pc)
 }

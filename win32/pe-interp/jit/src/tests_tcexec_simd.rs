@@ -1790,21 +1790,28 @@ fn tc_simd_mmx_native_vectors() {
             .into_iter()
             .map(|(n, body)| fun(&n, body, Vec::new()))
             .collect();
-        check_target("tc_simd_mmx_native_vectors", v, 16, &Hooks::none(), native, |ll| {
-            assert!(
-                ll.contains("shufflevector <4 x i16>"),
-                "missing <4 x i16> pshufw shuffle in\n{ll}"
-            );
-            assert!(
-                ll.contains("shufflevector <8 x i16>"),
-                "missing <8 x i16> pshuflw/pshufhw shuffle in\n{ll}"
-            );
-            if native {
+        check_target(
+            "tc_simd_mmx_native_vectors",
+            v,
+            16,
+            &Hooks::none(),
+            native,
+            |ll| {
                 assert!(
-                    ll.contains("@llvm.x86.sse2.pmadd.wd("),
-                    "missing native pmaddwd intrinsic in\n{ll}"
+                    ll.contains("shufflevector <4 x i16>"),
+                    "missing <4 x i16> pshufw shuffle in\n{ll}"
                 );
-            }
-        });
+                assert!(
+                    ll.contains("shufflevector <8 x i16>"),
+                    "missing <8 x i16> pshuflw/pshufhw shuffle in\n{ll}"
+                );
+                if native {
+                    assert!(
+                        ll.contains("@llvm.x86.sse2.pmadd.wd("),
+                        "missing native pmaddwd intrinsic in\n{ll}"
+                    );
+                }
+            },
+        );
     }
 }

@@ -3,7 +3,7 @@
 //! compared with the interpreter: what comes back from a call, every way out of a function, and
 //! the entries in its middle.
 
-use crate::calls::X86_64;
+use crate::calls::{X86_64, X86_64_CHECKED};
 use crate::ir::Region;
 use crate::llvm;
 use crate::tests_exec::Asm;
@@ -59,6 +59,29 @@ pub(crate) fn link_predicted(
     returns_flags: Option<&[u32]>,
     predict: &[u32],
 ) -> Option<Linked> {
+    link_predicted_row(
+        name,
+        funs,
+        rust,
+        depths,
+        facts,
+        returns_flags,
+        predict,
+        &X86_64,
+    )
+}
+
+/// `link_predicted` on a chosen target row (`X86_64` or `X86_64_CHECKED`).
+pub(crate) fn link_predicted_row(
+    name: &str,
+    funs: Vec<Asm>,
+    rust: Vec<Asm>,
+    depths: &HashMap<u32, HashMap<u32, usize>>,
+    facts: llvm::BodyFacts,
+    returns_flags: Option<&[u32]>,
+    predict: &[u32],
+    row: &'static crate::calls::Row,
+) -> Option<Linked> {
     let mut ctx = Context::new(
         CPU::default(),
         0,
@@ -84,6 +107,7 @@ pub(crate) fn link_predicted(
         &callees,
         |pc| pc,
         |plan| {
+            plan.registers = Some(row);
             plan.depths = Some(depths);
             plan.bodies = facts;
             if let Some(marks) = returns_flags {
@@ -238,6 +262,39 @@ fn recursion_and_the_depth_bound() {
     assert_eq!(l.ctx.depth, 2);
 }
 
+/// `link` on the explicit finite-depth checked x86-64 row (`X86_64_CHECKED`), for tests that
+/// explicitly lower `limit` (`THESEUS_MAX_DEPTH` / `ucdiff` checked path).
+fn link_checked(name: &str, funs: Vec<Asm>, rust: Vec<Asm>) -> Option<Linked> {
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let n = funs.len() as u32;
+    let regions: Vec<Region> = (0..)
+        .zip(funs)
+        .map(|(k, f)| install_leaf(&mut ctx, at(k), f))
+        .collect();
+    let mut callees = BTreeSet::new();
+    for (k, f) in (n..).zip(rust) {
+        install_leaf(&mut ctx, at(k), f);
+        callees.insert(at(k));
+    }
+    link_regions(
+        name,
+        ctx,
+        &regions,
+        &callees,
+        |pc| pc,
+        |plan| {
+            plan.registers = Some(&X86_64_CHECKED);
+        },
+    )
+}
+
 /// The call at the bound isn't made: the function is left at the callee's start.
 #[test]
 fn a_refused_call_leaves() {
@@ -266,7 +323,7 @@ fn a_refused_call_leaves() {
             a.ret()
         }),
     ];
-    let Some(mut l) = link("body_refused", funs, vec![]) else {
+    let Some(mut l) = link_checked("body_refused", funs, vec![]) else {
         return;
     };
     // `enter` counts one call; the depth is 2 when it starts.
@@ -615,7 +672,7 @@ fn vector_parts_at_the_depth_bound() {
             })
         };
         let funs = (0..4).map(link_one).collect();
-        let Some(mut l) = link("body_vector_bound", funs, vec![]) else {
+        let Some(mut l) = link_checked("body_vector_bound", funs, vec![]) else {
             return;
         };
         let prep = |ctx: &mut Context| {
@@ -634,7 +691,7 @@ fn vector_parts_at_the_depth_bound() {
 
 /// `link`, with the facts of which vector words go over each call. `direct`: called by code
 /// outside, which reads every word it gets back.
-fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32]) -> Option<Linked> {
+fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32], checked: bool) -> Option<Linked> {
     use crate::facts::{self, Callers};
     let mut ctx = Context::new(
         CPU::default(),
@@ -658,7 +715,12 @@ fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32]) -> Option<Linked> {
     };
     let lanes = facts::lanes::analyze(&refs, &facts, &callers);
     let words = lanes.into_iter().map(|(pc, f)| (pc, f.words)).collect();
-    let set = |plan: &mut llvm::Indirect<'_>| plan.words = Some(words);
+    let set = |plan: &mut llvm::Indirect<'_>| {
+        if checked {
+            plan.registers = Some(&X86_64_CHECKED);
+        }
+        plan.words = Some(words);
+    };
     link_regions(name, ctx, &regions, &BTreeSet::new(), |pc| pc, set)
 }
 
@@ -697,7 +759,7 @@ fn vector_words_cross_calls() {
         (0..4).map(one).collect::<Vec<Asm>>()
     });
     for funs in flows.chain(chains) {
-        let Some(mut l) = link_words("body_vector_words", funs, &[CODE]) else {
+        let Some(mut l) = link_words("body_vector_words", funs, &[CODE], true) else {
             return;
         };
         for limit in [2, 3, 4, 9] {
@@ -738,7 +800,7 @@ fn vector_words_nobody_reads() {
         a.movups(xmmword_ptr(edi + 16), xmm0)?;
         a.ret()
     });
-    let Some(l) = link_words("body_vector_nobody", vec![caller, callee], &[]) else {
+    let Some(l) = link_words("body_vector_nobody", vec![caller, callee], &[], false) else {
         return;
     };
     for text in &l.text {

@@ -157,7 +157,11 @@ pub(super) fn fp_predicate(ops: &[Op], cmp: usize, cond: V) -> Option<&'static s
 
 /// Find the most recent FP compare in `ops[start..cond]` whose status bits
 /// uniquely determine `cond != 0`, returning `(cmp_idx, llvm_fcmp_predicate)`.
-pub(super) fn find_fp_predicate(ops: &[Op], start: usize, cond: V) -> Option<(usize, &'static str)> {
+pub(super) fn find_fp_predicate(
+    ops: &[Op],
+    start: usize,
+    cond: V,
+) -> Option<(usize, &'static str)> {
     let limit = (cond as usize).min(ops.len());
     for cmp in (start..limit).rev() {
         if matches!(
