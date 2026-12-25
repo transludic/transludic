@@ -75,6 +75,7 @@ pub fn run_real(
     ctx.cpu.regs.cs = cs;
     let r = run(ctx, ip, stop, host, budget);
     ctx.cpu.real_mode = was_real;
+    ctx.cpu.fpu.to_plain();
     r
 }
 

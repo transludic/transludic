@@ -34,10 +34,13 @@ pub(super) enum Did {
 /// `tcir_trap`'s work: the step at `pc`, and where the compiled code goes on (the module
 /// comment).
 pub(crate) fn step_at(ctx: &mut Context, pc: u32) -> TrapGo {
-    if crate::dos::installed() {
-        return dos_trap(ctx, pc);
-    }
-    step_win(ctx, pc)
+    let go = if crate::dos::installed() {
+        dos_trap(ctx, pc)
+    } else {
+        step_win(ctx, pc)
+    };
+    ctx.cpu.fpu.to_plain();
+    go
 }
 
 /// `step_at` in a Windows program.
@@ -154,6 +157,7 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
         // depth bound) takes the compiled function out with it.
         Flow::Call(t) => {
             ctx.push32(next);
+            ctx.cpu.fpu.to_plain();
             let r = ctx.dispatch(t);
             if super::came_back(ctx, r, next) {
                 Did::On(next)
@@ -163,6 +167,7 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
         }
         Flow::Call16(t) => {
             ctx.push16_flat(next as u16);
+            ctx.cpu.fpu.to_plain();
             let r = ctx.dispatch(t);
             if super::came_back(ctx, r, next) {
                 Did::On(next)

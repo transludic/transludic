@@ -125,6 +125,46 @@ impl FPU {
         }
     }
 
+    /// Bring the x87 state into plain linear form (`st[st_top..8]`, `st_top == 8` when empty,
+    /// `ring == false`, `occupied == 0`, `mmx_mode == false`, `mmx_dirty == 0`) before handing
+    /// control or x87 state to compiled code (F3, F4, F5). Costs a single check when already
+    /// plain.
+    #[inline(always)]
+    pub fn to_plain(&mut self) {
+        if !self.ring && !self.mmx_mode {
+            return;
+        }
+        self.to_plain_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn to_plain_slow(&mut self) {
+        if self.ring {
+            let top = self.st_top & 7;
+            let mut live = [0.0f64; 8];
+            let mut count = 0usize;
+            for k in 0..8 {
+                let j = (top + k) & 7;
+                if self.occupied & (1u8 << j) != 0 {
+                    live[count] = self.st[j];
+                    count += 1;
+                }
+            }
+            self.st = [0.0; 8];
+            self.st_top = 8 - count;
+            for (dst, &val) in self.st[self.st_top..].iter_mut().zip(&live[..count]) {
+                *dst = val;
+            }
+            self.occupied = 0;
+            self.ring = false;
+        } else if self.st_top > 8 {
+            self.st_top = 8;
+        }
+        self.mmx_mode = false;
+        self.mmx_dirty = 0;
+    }
+
     /// `EMMS` / `FEMMS`: mark all 8 x87 slots empty (`tag_word() == 0xffff`,
     /// `abridged_tags() == 0`). When MMX mode was active, MMX instructions already set TOP to 0
     /// (Intel SDM Vol. 1 §9.6), so `emms` always leaves a plain empty stack (`st_top = 8`,

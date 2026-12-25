@@ -1352,8 +1352,6 @@ fn chain_loads_registers_on_the_way() {
                 a.movd(dword_ptr(OUT + 8), xmm3)?;
                 a.paddd(mm1, mm1)?;
                 a.movd(dword_ptr(OUT + 12), mm1)?;
-                // Clear x87 MMX tags before caller invokes the x87 helper again (Intel SDM 9.6).
-                a.emms()?;
                 a.ret()
             }),
         ],

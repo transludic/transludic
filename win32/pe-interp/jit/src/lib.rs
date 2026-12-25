@@ -292,6 +292,8 @@ mod tests_tso_fence;
 #[cfg(test)]
 mod tests_x87;
 #[cfg(test)]
+mod tests_x87_handover;
+#[cfg(test)]
 mod tests_x87blockend;
 #[cfg(test)]
 mod tests_x87default;
@@ -2442,6 +2444,7 @@ impl Jit {
             wr(ir::S_SP, 0);
             (slot.add(ir::S_EPOCH as usize) as *mut u64).write_unaligned(epoch);
         }
+        ctx.cpu.fpu.to_plain();
         xmm_in(ctx, slot, r.xmm);
         let d = self.store.data_mut();
         d.ctx = ctx;
@@ -2622,7 +2625,7 @@ fn prepare(mut caller: Caller<'_, HostData>, index: i32) -> i32 {
     bump(&PREPARES);
     let d = caller.data_mut();
     // SAFETY: as in `running`: `exec` is running one of them, on this ctx.
-    let (ctx, regions) = unsafe { (&*d.ctx, &*d.regions) };
+    let (ctx, regions) = unsafe { (&mut *d.ctx, &*d.regions) };
     // The region's index plus 1: a free link's 0 finds none.
     let i = (index as u32 as usize).wrapping_sub(1);
     let Some(r) = regions.get(i).and_then(Option::as_ref) else {
@@ -2642,6 +2645,7 @@ fn prepare(mut caller: Caller<'_, HostData>, index: i32) -> i32 {
     }
     // ctx has the registers the state struct doesn't: no region of the chain used them.
     let more = r.xmm & !d.xmm;
+    ctx.cpu.fpu.to_plain();
     xmm_in(ctx, d.slot, more);
     d.xmm |= more;
     unsafe {
@@ -2817,6 +2821,7 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
         (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
     }
+    ctx.cpu.fpu.to_plain();
     xmm_in(ctx, slot, d.xmm);
     stop_chain(d, edges);
     // A write into the region's own code: leave at the next instruction (front.rs EXIT_SMC).
@@ -2885,6 +2890,7 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
         (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
         (slot.add(ir::S_RES as usize) as *mut u32).write(r);
     }
+    ctx.cpu.fpu.to_plain();
     xmm_in(ctx, slot, d.xmm);
     stop_chain(d, edges);
     bump(&EXT_RUNS);

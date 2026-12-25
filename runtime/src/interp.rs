@@ -1151,6 +1151,7 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     }
     let hook = ENTRY_HOOK.load(Ordering::Relaxed);
     if !hook.is_null() {
+        ctx.cpu.fpu.to_plain();
         let f: EntryHookFn = unsafe { std::mem::transmute(hook) };
         if let Some(r) = f(ctx, pc) {
             return r;
@@ -1196,6 +1197,7 @@ fn cold_entry(ctx: &mut Context, pc: u32) -> Option<u32> {
         ctx.func_cache = Context::new_func_cache();
         *ctx.cache.borrow_mut() = Default::default();
         clear_blocks();
+        ctx.cpu.fpu.to_plain();
         return Some(ctx.dispatch(pc));
     }
     crate::cold::hit(pc);
@@ -1314,6 +1316,7 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
         Flow::Next => Ok(x.next),
         Flow::Jump(t) | Flow::Fault(t) => {
             if !stays(ctx, t) {
+                ctx.cpu.fpu.to_plain();
                 return Err(ctx.dispatch(t));
             }
             if t <= x.at {
@@ -1321,29 +1324,37 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
             }
             if t <= x.at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                 note_resume(t);
+                ctx.cpu.fpu.to_plain();
                 return Err(t);
             }
             Ok(t)
         }
         Flow::Call(t) => {
             ctx.push32(x.next);
+            ctx.cpu.fpu.to_plain();
             let r = ctx.dispatch(t);
             if !came_back(ctx, r, x.next) {
                 note_resume(x.next);
+                ctx.cpu.fpu.to_plain();
                 return Err(r);
             }
             Ok(x.next)
         }
         Flow::Call16(t) => {
             ctx.push16_flat(x.next as u16);
+            ctx.cpu.fpu.to_plain();
             let r = ctx.dispatch(t);
             if !came_back(ctx, r, x.next) {
                 note_resume(x.next);
+                ctx.cpu.fpu.to_plain();
                 return Err(r);
             }
             Ok(x.next)
         }
-        Flow::Ret(t) => Err(t),
+        Flow::Ret(t) => {
+            ctx.cpu.fpu.to_plain();
+            Err(t)
+        }
     }
 }
 
@@ -1365,6 +1376,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
         let jit = if let Some(x) = pending.take() {
             Some(x)
         } else if head && !hook.is_null() {
+            ctx.cpu.fpu.to_plain();
             let f: BlockHookFn = unsafe { std::mem::transmute(hook) };
             f(ctx, pc)
         } else {
@@ -1394,6 +1406,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
             if log_on() {
                 eprintln!("interp: exit to translated {pc:#x}");
             }
+            ctx.cpu.fpu.to_plain();
             return ctx.dispatch(pc);
         }
         first = false;
@@ -1426,6 +1439,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                     // here.
                     if d.stay.get() != Some(t) {
                         if !stays(ctx, t) {
+                            ctx.cpu.fpu.to_plain();
                             return ctx.dispatch(t);
                         }
                         // Kept only once a code range is registered: before that, `plausible`
@@ -1446,6 +1460,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                     }
                     if t <= at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                         note_resume(t);
+                        ctx.cpu.fpu.to_plain();
                         return t;
                     }
                     pc = t;
@@ -1454,9 +1469,11 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                 }
                 Flow::Call(t) => {
                     ctx.push32(next);
+                    ctx.cpu.fpu.to_plain();
                     let r = ctx.dispatch(t);
                     if !came_back(ctx, r, next) {
                         note_resume(next);
+                        ctx.cpu.fpu.to_plain();
                         return r;
                     }
                     pc = next;
@@ -1465,16 +1482,21 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                 }
                 Flow::Call16(t) => {
                     ctx.push16_flat(next as u16);
+                    ctx.cpu.fpu.to_plain();
                     let r = ctx.dispatch(t);
                     if !came_back(ctx, r, next) {
                         note_resume(next);
+                        ctx.cpu.fpu.to_plain();
                         return r;
                     }
                     pc = next;
                     head = true;
                     break;
                 }
-                Flow::Ret(t) => return t,
+                Flow::Ret(t) => {
+                    ctx.cpu.fpu.to_plain();
+                    return t;
+                }
             }
         }
         last = Some(blk);
