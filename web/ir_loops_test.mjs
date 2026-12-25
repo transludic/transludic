@@ -189,10 +189,64 @@ try {
   r = check({ 1000: loop(scan, LOAD + self) }, ["1000 0:1000 1:1010 2:1020:bar-spin:1020 3:1030"]);
   assert.match(r.out, /^FINDING barred: \S+ 1000 1020 bar-spin scan$/m);
 
-  // A repeated string instruction's own loop.
+  // A repeated string instruction's own loop, and a bounded rep movs/stos short loop (R23).
   r = check({ 1000: loop("  br i1 %c, label %b1, label %b2\n", "  br label %b3\n") }, ["1000 0:1000 1:1010:rep 2:1020 3:1030"]);
   assert.equal(r.rc, 0, r.out);
   assert.equal(r.left, "1000 1010 rep blocks\n");
+  // End::RepLoop: b1 (0x1010) dispatches short counts to b4 (0x1010:rep-short), which loops on itself.
+  const repShort = (b1Body, b2Back) =>
+    fn("t_1000", E, [
+      ["b0", "  br label %b1\n"],
+      ["b1", b1Body],
+      ["b2", b2Back],
+      ["b3", "  ret i64 1\n"],
+      ["b4", "  br i1 %more, label %b4, label %b2\n"],
+    ]);
+  const REP_BR = "  br i1 %short, label %b4, label %b2\n";
+  const BAR_REP = BAR.replace("  br label %b2\n", REP_BR);
+  r = check(
+    { 1000: repShort(REP_BR, "  br label %b3\n") },
+    ["1000 0:1000 1:1010 2:1020 3:1030 4:1010:rep-short"],
+  );
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(r.left, "1000 1010 rep-short blocks\n");
+  // A barred outer loop whose head starts with rep stosd: b4's self-loop is rep-short,
+  // while missing the outer loop's barrier on b1 still produces FINDING barred.
+  r = check(
+    { 1000: repShort(BAR_REP, "  br i1 %c, label %b1, label %b3\n") },
+    ["1000 0:1000 1:1010:bar-call:1020 2:1020 3:1030 4:1010:rep-short"],
+  );
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(r.left, "1000 1010 rep-short blocks\n");
+  r = check(
+    { 1000: repShort(REP_BR, "  br i1 %c, label %b1, label %b3\n") },
+    ["1000 0:1000 1:1010:bar-call:1020 2:1020 3:1030 4:1010:rep-short"],
+  );
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /^FINDING barred: \S+ 1000 1010 bar-call blocks$/m);
+  // A left-out outer loop whose head starts with rep stosd: neither the outer loop nor b4 is unseen,
+  // but an uncounted back edge from 0x1030 still fails.
+  r = check(
+    { 1000: repShort(REP_BR, "  br i1 %c, label %b1, label %b3\n") },
+    ["1000 0:1000 1:1010:left-scan-count:1020 2:1020 3:1030 4:1010:rep-short"],
+  );
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(r.left, "1000 1010 left-scan-count blocks\n");
+  r = check(
+    {
+      1000: fn("t_1000", E, [
+        ["b0", "  br label %b1\n"],
+        ["b1", "  br i1 %short, label %b4, label %b2\n"],
+        ["b2", "  br i1 %c, label %b1, label %b3\n"],
+        ["b3", "  br i1 %d, label %b1, label %b5\n"],
+        ["b4", "  br i1 %more, label %b4, label %b2\n"],
+        ["b5", "  ret i64 1\n"],
+      ]),
+    },
+    ["1000 0:1000 1:1010:left-scan-count:1020 2:1020 3:1030 4:1010:rep-short 5:1040"],
+  );
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /^FINDING unseen: \S+ 1000 1010 left-scan-count blocks$/m);
 
   // A loop in an outlined part that is no function of the game's.
   r = check({ 1000: loop(BAR) + fn("x87_slow_1000_3_x1", E, [["b0", "  br label %b0\n"], ["b1", PLAIN], ["b2", self], ["b3", "  ret i64 1\n"]]) }, [row("bar-call")]);

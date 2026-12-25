@@ -154,7 +154,7 @@ class Listed:
 
     def __init__(self, line):
         t = line.split()
-        self.entry, self.pcs, self.heads, self.reps, self.unseen, self.past = int(t[0], 16), {}, {}, set(), [], {}
+        self.entry, self.pcs, self.heads, self.reps, self.unseen, self.past = int(t[0], 16), {}, {}, {}, [], {}
         for x in t[1:]:
             if x[0] == "!":
                 self.unseen.append(tuple(int(p, 16) for p in x[1:].split(">")))
@@ -166,17 +166,18 @@ class Listed:
             p = x.split(":")
             pc = int(p[1], 16)
             self.pcs[int(p[0])] = pc
-            if p[-1] == "rep":
-                self.reps.add(pc)
-                p.pop()
+            if p[-1] in ("rep", "rep-short"):
+                self.reps[pc] = p.pop()
             if len(p) == 4:
                 self.heads[pc] = (p[2], {int(q, 16) for q in p[3].split(",")})
 
 
 def judge(listed, head, jumps):
     """(finding or None, reason) for a cycle through `head` by the jumps back from the blocks `jumps`."""
-    if head in listed.reps and jumps <= {head}:
-        return None, "rep"
+    if head in listed.reps:
+        if jumps <= {head}:
+            return None, listed.reps[head]
+        jumps = jumps - {head}
     what, known = listed.heads.get(head, (None, set()))
     if what is None:
         return "unseen", "-"

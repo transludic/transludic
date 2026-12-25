@@ -212,3 +212,122 @@ fn a_loop_behind_a_call_in_a_block_is_judged() {
         std::fs::write(dir.join("lowered.txt"), "1000 3 0\n").unwrap();
     }
 }
+
+/// R23: short-count `rep movs` / `rep stos` element loops (`End::RepLoop`) are marked `:rep-short`
+/// in `loops.txt` (not `!pc>pc`), and every entry edge into a `rep_loops` block is guarded by
+/// `ecx <= REP_INLINE` so a count above `REP_INLINE` can never enter the loop.
+#[test]
+fn rep_bulk_short_loops_are_marked_rep_short_and_bounded() {
+    let forms: &[(&str, &[u8])] = &[
+        ("rep movsb", &[0xf3, 0xa4]),
+        ("rep movsd", &[0xf3, 0xa5]),
+        ("rep stosb", &[0xf3, 0xaa]),
+        ("rep stosd", &[0xf3, 0xab]),
+        ("rep stosw (66)", &[0x66, 0xf3, 0xab]),
+    ];
+    for &(name, rep) in forms {
+        // Mid-block rep: `xor eax, eax; <rep>; ret`
+        let mut code = vec![0x31, 0xc0];
+        let rep_pc = 0x1000 + code.len() as u32;
+        code.extend_from_slice(rep);
+        let end = 0x1000 + code.len() as u32;
+        code.push(0xc3);
+        let (state, blocks) = program(&[(0x1000, code)], &[(0x1000, end + 1)]);
+        let part = func::partition(&blocks, &HashMap::new(), 0x1000, &[]);
+        let f = &part.funcs[0];
+        super::LOOP_BARRIER_TEST.set(Some(true));
+        let r = CodeGen::new(&state, false, true, false)
+            .try_ir(f, &part, &blocks)
+            .unwrap();
+        super::LOOP_BARRIER_TEST.set(None);
+        assert_eq!(r.rep_loops.len(), 1, "{name}: expected one End::RepLoop");
+        let lp = r.rep_loops[0];
+        assert_eq!(r.blocks[lp as usize].pc, rep_pc, "{name}");
+
+        // Structural bound check: every edge from another block into `lp` must be guarded by
+        // `Bin::LeU(_, Const(REP_INLINE))`, so counts above `REP_INLINE` take `Op::RepStr`.
+        let mut entries = 0usize;
+        for (bi, b) in r.blocks.iter().enumerate() {
+            if bi == lp as usize {
+                continue;
+            }
+            for op in &b.ops {
+                match op {
+                    ir::Op::Br(ir::Target::Block(e)) if e.to == lp => {
+                        panic!("{name}: unguarded branch into End::RepLoop b{lp} from b{bi}");
+                    }
+                    ir::Op::BrIf(cond, ir::Target::Block(e)) if e.to == lp => {
+                        entries += 1;
+                        let ir::Op::Bin(ir::Bin::LeU, _, rhs) = b.ops[*cond as usize] else {
+                            panic!(
+                                "{name}: End::RepLoop entry guard must be Bin::LeU, got {:?}",
+                                b.ops[*cond as usize]
+                            );
+                        };
+                        assert_eq!(
+                            b.ops[rhs as usize],
+                            ir::Op::Const(crate::front::REP_INLINE),
+                            "{name}: End::RepLoop entry guard must compare against REP_INLINE"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(entries, 1, "{name}: expected one guarded entry into b{lp}");
+
+        let loops = func::loops(&state.module, f, &part, &blocks);
+        let line = looplist::line(f, &part, &blocks, &loops, &r, &state.module);
+        assert!(
+            !line.contains('!'),
+            "{name}: unexpected unseen edge in loops.txt: {line}"
+        );
+        assert!(
+            line.contains(&format!(" {lp}:{rep_pc:x}:rep-short")),
+            "{name}: missing :rep-short in loops.txt: {line}"
+        );
+    }
+
+    // Outer barred loop whose head starts directly with `rep stosd`:
+    //   0x1000: rep stosd
+    //   0x1002: cmp dword ptr [ebx], 0
+    //   0x1005: je 0x1000
+    //   0x1007: ret
+    let code = vec![0xf3, 0xab, 0x83, 0x3b, 0x00, 0x74, 0xf9, 0xc3];
+    let (state, blocks) = program(&[(0x1000, code)], &[(0x1000, 0x1007), (0x1007, 0x1008)]);
+    let part = func::partition(&blocks, &HashMap::new(), 0x1000, &[]);
+    let f = &part.funcs[0];
+    super::LOOP_BARRIER_TEST.set(Some(true));
+    let r = CodeGen::new(&state, false, true, false)
+        .try_ir(f, &part, &blocks)
+        .unwrap();
+    super::LOOP_BARRIER_TEST.set(None);
+    assert_eq!(r.rep_loops.len(), 1);
+    let lp = r.rep_loops[0];
+    let loops = func::loops(&state.module, f, &part, &blocks);
+    let line = looplist::line(f, &part, &blocks, &loops, &r, &state.module);
+    assert!(!line.contains('!'), "unexpected unseen edge: {line}");
+    assert!(
+        line.contains(" 0:1000:bar-"),
+        "head block must keep its barrier entry: {line}"
+    );
+    assert!(
+        line.contains(&format!(" {lp}:1000:rep-short")),
+        "End::RepLoop block must be marked :rep-short: {line}"
+    );
+    // Block 0 (head) must NOT be marked :rep-short, and `lp` must NOT duplicate `:bar-`.
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    assert!(
+        !tokens[1].ends_with(":rep-short"),
+        "head token: {}",
+        tokens[1]
+    );
+    assert_eq!(
+        tokens
+            .iter()
+            .find(|t| t.starts_with(&format!("{lp}:")))
+            .copied(),
+        Some(format!("{lp}:1000:rep-short").as_str()),
+        "RepLoop token must only carry :rep-short: {line}"
+    );
+}

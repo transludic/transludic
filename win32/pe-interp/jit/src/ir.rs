@@ -906,6 +906,9 @@ pub struct Region {
     /// `SS:SP` stack, full flag + DF preservation, VGA planar memory guards, and real-mode
     /// interrupts/divide errors.
     pub real: bool,
+    /// tc: indices of `End::RepLoop` blocks in `blocks` (bounded short-count element loops for
+    /// `rep movs` / `rep stos`, entered only with `1 <= ecx <= front::REP_INLINE`).
+    pub rep_loops: Vec<B>,
 }
 
 /// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,

@@ -7143,6 +7143,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         dos: f.dos.is_some(),
         writes_df,
         real: f.real.is_some(),
+        rep_loops: Vec::new(),
     };
     let mut st = Stats::default();
     // The IR blocks within guest blocks (site versions, and the code after such a site), which
@@ -9028,6 +9029,13 @@ pub mod tcfn {
             .enumerate()
             .filter(|(_, b)| b.end != End::RepLoop && !f.inner.contains(&b.pc))
             .map(|(k, b)| (b.pc, k as B))
+            .collect();
+        r.rep_loops = f
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.end == End::RepLoop)
+            .map(|(k, _)| k as B)
             .collect();
         (r, st)
     }
