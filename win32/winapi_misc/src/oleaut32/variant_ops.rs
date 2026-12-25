@@ -183,7 +183,7 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
         }
     } else {
         let hr = ordinal9(ctx, pvargDest);
-        if hr != S_OK {
+        if (hr as i32) < 0 {
             return hr;
         }
     }
@@ -194,7 +194,7 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
             return E_INVALIDARG;
         };
         let hr = SafeArrayCopy(ctx, psa, pvargDest.wrapping_add(8));
-        if hr == S_OK {
+        if (hr as i32) >= 0 {
             let out_vt = src_vt & !VT_BYREF;
             crate::guest::write_user(&mut ctx.memory, pvargDest, &out_vt.to_le_bytes());
         }
@@ -789,7 +789,7 @@ fn var_to_bstr(
         .process_heap
         .free(&mut ctx.memory, tmp);
 
-    if hr == S_OK {
+    if (hr as i32) >= 0 {
         Ok((out_bstr, true))
     } else if allow_typemismatch_null && hr == DISP_E_TYPEMISMATCH {
         Ok((0, false))

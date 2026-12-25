@@ -268,6 +268,16 @@ fn clear_elements(ctx: &mut Context, call: &str, psa: u32, d: Desc, start: u32) 
             refuse_records();
             return S_OK;
         }
+        let Some(total_bytes) = cells.checked_mul(d.cb) else {
+            crate::guest::bad_pointer(call, d.data);
+            return E_INVALIDARG;
+        };
+        if total_bytes != 0
+            && crate::guest::user_bytes(&ctx.memory, d.data, total_bytes as usize).is_none()
+        {
+            crate::guest::bad_pointer(call, d.data);
+            return E_INVALIDARG;
+        }
         // Wine: dlls/oleaut32/safearray.c SAFEARRAY_DestroyData (SafeArrayGetRecordInfo,
         // IRecordInfo::RecordClear per element, IRecordInfo::Release).
         crate::ole32::guest_method(ctx, rec, 1, &[]);
@@ -823,12 +833,14 @@ thread_local! {
     /// until the stack overflows (a copy also fans out, N^depth copies for N such elements);
     /// here the inner call is refused through faked!.
     static BUSY: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The IRecordInfo each record array holds, as SafeArraySetRecordInfo stored it at psa-4.
-    /// A DWORD there that it didn't store (a forged FADF_RECORD on an array whose psa-4 holds
-    /// its VARTYPE) isn't called as an interface.
-    static RECORD_INFOS: std::cell::RefCell<std::collections::BTreeMap<u32, u32>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
+
+/// Process-wide map of IRecordInfo pointers stored by SafeArraySetRecordInfo at psa-4 so a
+/// VT_RECORD SAFEARRAY created on one thread can be copied or destroyed on another. A DWORD at
+/// psa-4 that SafeArraySetRecordInfo did not store (e.g. a forged FADF_RECORD over a VARTYPE)
+/// isn't called as an interface. Never held across guest callbacks.
+static RECORD_INFOS: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// `psa` marked busy (being copied or destroyed) until dropped.
 struct Busy(u32);
@@ -881,7 +893,12 @@ fn record_info(ctx: &Context, psa: u32) -> u32 {
     if held == 0 {
         return 0;
     }
-    if RECORD_INFOS.with(|m| m.borrow().get(&psa) == Some(&held)) {
+    let known = RECORD_INFOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&psa)
+        == Some(&held);
+    if known {
         return held;
     }
     crate::faked::faked!(
@@ -1071,6 +1088,17 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
         let rec = record_info(ctx, src);
         if rec == 0 {
             return refuse_records();
+        }
+        let Some(total_bytes) = cells.checked_mul(sd.cb) else {
+            crate::guest::bad_pointer(call, sd.data);
+            return E_INVALIDARG;
+        };
+        if total_bytes != 0
+            && (crate::guest::user_bytes(&ctx.memory, sd.data, total_bytes as usize).is_none()
+                || crate::guest::user_bytes(&ctx.memory, dd.data, total_bytes as usize).is_none())
+        {
+            crate::guest::bad_pointer(call, sd.data);
+            return E_INVALIDARG;
         }
         let features = (dd.features & FADF_CREATEVECTOR) | (sd.features & !IGNORED_COPY_FEATURES);
         wr16(ctx, dst.wrapping_add(OFF_FEATURES), features);
@@ -1292,7 +1320,7 @@ fn copy_array(ctx: &mut Context, psa: u32, sd: Desc, ppsaOut: u32) -> u32 {
         return fail(ctx, E_INVALIDARG);
     };
     let hr = copy_data(ctx, "SafeArrayCopy", psa, sd, new, dd);
-    if hr != S_OK {
+    if (hr as i32) < 0 {
         // A BSTR copy out of memory: the strings copied before it are freed with the copy
         // (Wine frees only pvData, leaking them).
         if hr == E_OUTOFMEMORY
@@ -1307,7 +1335,7 @@ fn copy_array(ctx: &mut Context, psa: u32, sd: Desc, ppsaOut: u32) -> u32 {
         return fail(ctx, hr);
     }
     wr32(ctx, ppsaOut, new);
-    S_OK
+    hr
 }
 
 /// SafeArrayRedim (ordinal 40): E_INVALIDARG for a NULL argument; DISP_E_ARRAYISLOCKED for a
@@ -1470,9 +1498,15 @@ pub fn SafeArraySetRecordInfo(ctx: &mut Context, psa: u32, pRinfo: u32) -> u32 {
         crate::ole32::guest_method(ctx, old, 2, &[]);
     }
     if wr32(ctx, psa.wrapping_sub(4), pRinfo) && pRinfo != 0 {
-        RECORD_INFOS.with(|m| m.borrow_mut().insert(psa, pRinfo));
+        RECORD_INFOS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(psa, pRinfo);
     } else {
-        RECORD_INFOS.with(|m| m.borrow_mut().remove(&psa));
+        RECORD_INFOS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&psa);
     }
     S_OK
 }

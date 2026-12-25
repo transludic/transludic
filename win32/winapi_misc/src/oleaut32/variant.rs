@@ -934,7 +934,7 @@ fn commit_dest(
     cleanup: impl FnOnce(&mut Context),
 ) -> u32 {
     let hr = ordinal9(ctx, pvargDest);
-    if hr != S_OK {
+    if (hr as i32) < 0 {
         cleanup(ctx);
         return hr;
     }
@@ -1031,7 +1031,7 @@ pub fn VariantChangeTypeEx(
             crate::kernel32::lock()
                 .process_heap
                 .free(&mut ctx.memory, out_psa);
-            if hr != S_OK {
+            if (hr as i32) < 0 {
                 return hr;
             }
             return commit_dest(
@@ -1059,7 +1059,7 @@ pub fn VariantChangeTypeEx(
             crate::kernel32::lock()
                 .process_heap
                 .free(&mut ctx.memory, out_psa);
-            if hr != S_OK {
+            if (hr as i32) < 0 {
                 return hr;
             }
             return commit_dest(ctx, pvargDest, make_var(vt, u64::from(copy)), |ctx| {
