@@ -563,6 +563,17 @@ fn create_mesh(
     {
         return Err(D3DERR_INVALIDCALL);
     }
+    // Microsoft's d3dx9_27 (tools/wineprobe/d3dx9_mesh_limits.ms-d3dx9_27.txt): a 16-bit mesh
+    // takes at most 0xfffe faces and 0xfffe vertices (0xffff is refused, where Wine takes any
+    // count), a 32-bit mesh fewer than 0xffffffff vertices.
+    let limit_hit = if options & D3DXMESH_32BIT != 0 {
+        numvertices == u32::MAX
+    } else {
+        numfaces > 0xfffe || numvertices > 0xfffe
+    };
+    if limit_hit {
+        return Err(D3DERR_INVALIDCALL);
+    }
     let mut num_elem = 0usize;
     while num_elem < MAX_FVF_DECL_SIZE - 1 && stream(&at(decl, num_elem)) != 0xff {
         if stream(&at(decl, num_elem)) != 0 {
@@ -675,6 +686,14 @@ fn create_mesh(
     // E_OUTOFMEMORY for an attribute table that doesn't fit.
     let bytes = numfaces.wrapping_mul(4);
     let attrib = if numfaces > 0x3fff_ffff {
+        // Only a 32-bit mesh gets here with more than 0xfffe faces. Microsoft's d3dx9_27
+        // answers S_OK for 0x40000001 and 0x55555556 of them because the index buffer's byte
+        // size wraps to 12 or 8 bytes (0x40000000 wraps to 0: E_INVALIDARG); the mesh would
+        // claim faces its buffers don't hold. Refused instead.
+        crate::faked::faked!(
+            "d3dx9",
+            "D3DXCreateMesh: a 32-bit mesh of more than 0x3fffffff faces is refused (E_OUTOFMEMORY); Microsoft's wraps the index buffer size and returns S_OK"
+        );
         None
     } else {
         kernel32::lock()
