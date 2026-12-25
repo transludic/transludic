@@ -702,6 +702,10 @@ pub fn GetPriorityClass(_ctx: &mut Context, hProcess: HANDLE) -> u32 {
 
 static PRIORITY_CLASS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x20);
 
+pub(super) fn current_priority_class() -> u32 {
+    PRIORITY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// SetPriorityClass. Wine: dlls/kernelbase/process.c SetPriorityClass: one of the six classes
 /// (IDLE 0x40, BELOW_NORMAL 0x4000, NORMAL 0x20, ABOVE_NORMAL 0x8000, HIGH 0x80, REALTIME
 /// 0x100), else ERROR_INVALID_PARAMETER; then the process handle's check. The class is
