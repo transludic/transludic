@@ -1737,9 +1737,15 @@ pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
     HWND::from_raw(DESKTOP_HWND)
 }
 
-/// Wine: dlls/win32u/window.c get_client_rect (client_rect_of's rectangle).
+/// Wine: dlls/win32u/window.c get_client_rect (client_rect_of's rectangle; invalid window is
+/// FALSE with ERROR_INVALID_WINDOW_HANDLE).
 #[win32_derive::dllexport]
 pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
+    let raw = hWnd.to_raw();
+    if raw != DESKTOP_HWND && !super::wnd::is_window(raw) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return false;
+    }
     let rect = client_rect_of(hWnd);
     lpRect.write(&mut ctx.memory, rect).is_some()
 }

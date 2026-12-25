@@ -67,9 +67,9 @@ fn set_parent_special_handles() {
             }
             assert_eq!(GetAncestor(ctx, child, GA_PARENT), parent, "unchanged");
 
-            // HWND_MESSAGE: the old parent back; the window is then top-level here.
+            // HWND_MESSAGE: the old parent back; the window's parent is the hidden Message parent.
             assert_eq!(SetParent(ctx, child, HWND::from_raw(HWND_MESSAGE)), parent);
-            assert_eq!(GetAncestor(ctx, child, GA_PARENT).to_raw(), DESKTOP_HWND);
+            assert_eq!(GetAncestor(ctx, child, GA_PARENT).to_raw(), MESSAGE_HWND);
         },
     );
 }

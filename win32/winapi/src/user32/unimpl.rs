@@ -65,11 +65,6 @@ pub fn DialogBoxIndirectParamW(
     crate::unimplemented_call!("user32!DialogBoxIndirectParamW", 0x0u32, a0, a1, a2, a3, a4)
 }
 
-#[win32_derive::dllexport]
-pub fn EnumThreadWindows(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!EnumThreadWindows", 0x0u32, a0, a1, a2)
-}
-
 /// Wine: dlls/win32u/window.c NtUserFlashWindowEx: a NULL FLASHWINFO is FALSE with
 /// ERROR_NOACCESS; no window, a cbSize that isn't sizeof(FLASHWINFO) (20) or a handle that
 /// isn't a window FALSE with ERROR_INVALID_PARAMETER. Otherwise (a minimized window TRUE) the

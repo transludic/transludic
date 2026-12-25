@@ -35,18 +35,12 @@ pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWN
     }
     let parent = match parent {
         0 => super::DESKTOP_HWND,
-        // Wine: dlls/win32u/window.c NtUserSetParent maps HWND_MESSAGE to the message-only
-        // parent; there's none here, so the window becomes top-level (as CreateWindowEx's).
-        HWND_MESSAGE => {
-            crate::faked::faked!(
-                "user32",
-                "SetParent(HWND_MESSAGE): a message-only window is a top-level window here"
-            );
-            super::DESKTOP_HWND
-        }
+        HWND_MESSAGE => super::wnd::ensure_message_parent(),
         p => p,
     };
-    if parent != super::DESKTOP_HWND && !super::wnd::is_window(parent) {
+    if parent != super::DESKTOP_HWND
+        && (!super::wnd::is_window(parent) || super::wnd::is_destroying(parent))
+    {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return HWND::null();
     }
@@ -54,7 +48,7 @@ pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWN
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return HWND::null();
     }
-    if !super::wnd::is_window(child) {
+    if !super::wnd::is_window(child) || super::wnd::is_destroying(child) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return HWND::null();
     }
@@ -145,15 +139,33 @@ pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
     enum_windows(ctx, top_level_windows(), lpEnumFunc, lParam, false)
 }
 
+/// Wine: dlls/user32/win.c EnumThreadWindows: top-level windows belonging to `dwThreadId`.
+#[win32_derive::dllexport]
+pub fn EnumThreadWindows(ctx: &mut Context, dwThreadId: u32, lpfn: u32, lParam: u32) -> bool {
+    let list: Vec<u32> = top_level_windows()
+        .into_iter()
+        .filter(|&h| {
+            super::wnd::with_window(HWND::from_raw(h), |w| w.tid)
+                .unwrap_or(super::message::MAIN_THREAD_ID)
+                == dwThreadId
+        })
+        .collect();
+    enum_windows(ctx, list, lpfn, lParam, false)
+}
+
 /// The top-level windows, top first, the legacy host window among them (EnumWindows's, and
-/// BroadcastSystemMessage's recipients).
+/// BroadcastSystemMessage's recipients), excluding the hidden Message parent window.
 pub(crate) fn top_level_windows() -> Vec<u32> {
     let mut list = Vec::new();
     let host = super::wnd::LEGACY_HOST_HWND;
     if super::wnd::is_window(host) && !state().windows.borrow().windows.contains_key(&host) {
         list.push(host);
     }
-    list.extend(super::wnd::children(0));
+    list.extend(
+        super::wnd::children(0)
+            .into_iter()
+            .filter(|&h| h != super::wnd::MESSAGE_HWND),
+    );
     list
 }
 

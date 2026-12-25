@@ -379,4 +379,6 @@ mod tests_char_buff;
 #[cfg(test)]
 mod tests_load_accel_a;
 #[cfg(test)]
+mod tests_win_quickwins;
+#[cfg(test)]
 mod tests_wininfo;
