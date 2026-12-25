@@ -1339,6 +1339,76 @@ pub fn StgCreateDocfile(
     hr
 }
 
+// Wine: dlls/ole32/storage32.c StgCreateStorageEx (ole32_stg/storage.rs)
+#[allow(clippy::too_many_arguments)]
+#[win32_derive::dllexport]
+pub fn StgCreateStorageEx(
+    ctx: &mut Context,
+    pwcsName: u32,
+    grfMode: u32,
+    stgfmt: u32,
+    grfAttrs: u32,
+    pStgOptions: u32,
+    reserved: u32,
+    riid: u32,
+    ppObjectOpen: u32,
+) -> u32 {
+    let hr = crate::ole32_stg::storage::stg_create_storage_ex(
+        ctx,
+        pwcsName,
+        grfMode,
+        stgfmt,
+        grfAttrs,
+        pStgOptions,
+        reserved,
+        riid,
+        ppObjectOpen,
+    );
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "StgCreateStorageEx: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
+}
+
+// Wine: dlls/ole32/storage32.c StgOpenStorageEx (ole32_stg/storage.rs)
+#[allow(clippy::too_many_arguments)]
+#[win32_derive::dllexport]
+pub fn StgOpenStorageEx(
+    ctx: &mut Context,
+    pwcsName: u32,
+    grfMode: u32,
+    stgfmt: u32,
+    grfAttrs: u32,
+    pStgOptions: u32,
+    reserved: u32,
+    riid: u32,
+    ppObjectOpen: u32,
+) -> u32 {
+    let hr = crate::ole32_stg::storage::stg_open_storage_ex(
+        ctx,
+        pwcsName,
+        grfMode,
+        stgfmt,
+        grfAttrs,
+        pStgOptions,
+        reserved,
+        riid,
+        ppObjectOpen,
+    );
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "StgOpenStorageEx: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
+}
+
 // Wine: dlls/ole32/storage32.c StgOpenStorage (the storage: ole32_stg/storage.rs)
 #[win32_derive::dllexport]
 pub fn StgOpenStorage(
