@@ -1443,223 +1443,677 @@ pub fn StrToInt64ExW(ctx: &mut Context, pszString: u32, dwFlags: u32, pllRet: u3
 
 // ---- wnsprintfA/W and wvnsprintfA/W ----
 
-/// Format `fmt` via `msvcrt::format` with bounded widths/precisions:
-/// - Clamps both literal and dynamic (`*`) widths/precisions above `max_chars + 4096` so
-///   guest-supplied `%999999999d`, `%.999999999d`, `%*d`, or `%.*d` cannot OOM the host while
-///   keeping the truncated prefix and overflow result identical.
-/// - Rewrites `ll` before integer conversions to `I64` so shlwapi matches `ntdll` 64-bit arg
-///   consumption even when msvcrt is in 6.0 / 7.1 mode.
-/// - Logs `faked!` for format extensions `msvcrt::format` does not handle (positional `$` or
-///   NT counted-string `%Z`).
-fn format_bounded(
+/// Fixed upper bound on per-specifier width/precision padding so huge widths (even with
+/// `cchLimitIn = 0x7fffffff`) cannot OOM the host.
+const MAX_FMT_PAD: usize = 65_536;
+
+/// Checked variadic argument reader over guest user memory (never reads raw past memory).
+struct CheckedArgs {
+    addr: u32,
+    long_mode: bool,
+}
+
+impl CheckedArgs {
+    fn stack(ctx: &Context, index: u32) -> Self {
+        let slot: u32 = if ctx.cpu.long_mode() { 8 } else { 4 };
+        let sp: u32 = ctx.cpu.regs.esp;
+        let off = slot.saturating_mul(index.saturating_add(1));
+        Self {
+            addr: sp.wrapping_add(off),
+            long_mode: ctx.cpu.long_mode(),
+        }
+    }
+
+    fn va_list(ctx: &Context, va: u32) -> Self {
+        Self {
+            addr: va,
+            long_mode: ctx.cpu.long_mode(),
+        }
+    }
+
+    fn take(&mut self, ctx: &Context, size: u32, call: &str) -> Result<[u8; 8], ()> {
+        let at = self.addr;
+        let step = if self.long_mode { 8 } else { size };
+        self.addr = at.wrapping_add(step);
+        let Some(raw) = crate::guest::user_bytes(&ctx.memory, at, size as usize) else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
+        let mut buf = [0u8; 8];
+        for (dst, &src) in buf.iter_mut().zip(raw.iter()) {
+            *dst = src;
+        }
+        Ok(buf)
+    }
+
+    fn read_u32(&mut self, ctx: &Context, call: &str) -> Result<u32, ()> {
+        let b = self.take(ctx, 4, call)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self, ctx: &Context, call: &str) -> Result<i32, ()> {
+        self.read_u32(ctx, call).map(|v| v as i32)
+    }
+
+    fn read_u64(&mut self, ctx: &Context, call: &str) -> Result<u64, ()> {
+        let b = self.take(ctx, 8, call)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn read_native(&mut self, ctx: &Context, call: &str) -> Result<u64, ()> {
+        if self.long_mode {
+            self.read_u64(ctx, call)
+        } else {
+            self.read_u32(ctx, call).map(u64::from)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FmtIntLen {
+    Default,
+    Short,
+    Long,
+}
+
+#[derive(Default)]
+struct FmtSpec {
+    left_align: bool,
+    alt: bool,
+    pad_zero: bool,
+    sign: Option<u8>,
+    width: usize,
+    width_clamped: bool,
+    prec: Option<usize>,
+    prec_clamped: bool,
+    int_len: Option<FmtIntLen>,
+    int_64: bool,
+    int_native: bool,
+    wide_str: bool,
+}
+
+impl FmtSpec {
+    fn int_len(&self) -> FmtIntLen {
+        self.int_len.unwrap_or(FmtIntLen::Default)
+    }
+
+    /// Whether `%s`/`%S`/`%c`/`%C` reads UTF-16 under `ntdll`/`shlwapi` rules:
+    /// - Wide API: short (`h`) forces ANSI; uppercase (`S`/`C`) without `l`/`w` is ANSI; else UTF-16.
+    /// - Narrow API: `l`/`w` forces UTF-16; uppercase (`S`/`C`) without `h` is UTF-16; else ANSI.
+    /// Note that `ll` and `I64` only affect integer size and do NOT set `wide_str`.
+    fn arg_is_wide(&self, upper: bool, wide_api: bool) -> bool {
+        if wide_api {
+            !(self.int_len() == FmtIntLen::Short || (upper && !self.wide_str))
+        } else {
+            self.wide_str || (upper && self.int_len() != FmtIntLen::Short)
+        }
+    }
+}
+
+/// Read up to `max_units` bytes of an ANSI string from user memory, stopping at NUL.
+fn read_user_a_prec(
+    ctx: &Context,
+    call: &str,
+    addr: u32,
+    max_units: Option<usize>,
+) -> Result<Vec<u8>, ()> {
+    let cap = max_units.unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    let mut at = addr;
+    while out.len() < cap {
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 1).and_then(|s| s.first().copied())
+        else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
+        if b == 0 {
+            break;
+        }
+        out.push(b);
+        let Some(next) = at.checked_add(1) else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
+        at = next;
+    }
+    Ok(out)
+}
+
+/// Read up to `max_units` UTF-16 code units from user memory, stopping at NUL.
+fn read_user_w_prec(
+    ctx: &Context,
+    call: &str,
+    addr: u32,
+    max_units: Option<usize>,
+) -> Result<Vec<u16>, ()> {
+    let cap = max_units.unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    let mut at = addr;
+    while out.len() < cap {
+        let Some(raw) = crate::guest::user_bytes(&ctx.memory, at, 2) else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
+        let Some(u) = raw
+            .first()
+            .zip(raw.get(1))
+            .map(|(&lo, &hi)| u16::from_le_bytes([lo, hi]))
+        else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
+        if u == 0 {
+            break;
+        }
+        out.push(u);
+        let Some(next) = at.checked_add(2) else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
+        at = next;
+    }
+    Ok(out)
+}
+
+fn format_unsigned_radix(mut v: u64, base: u64, upper: bool) -> Vec<u16> {
+    let digits: &[u8] = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let mut rev = Vec::with_capacity(24);
+    while v != 0 {
+        let idx = (v % base) as usize;
+        if let Some(&d) = digits.get(idx) {
+            rev.push(u16::from(d));
+        }
+        v /= base;
+    }
+    rev.reverse();
+    rev
+}
+
+enum FormatOutcome {
+    /// Formatted cleanly: `units` holds all characters (fits in `limit` or exact `limit`).
+    Fit(Vec<u16>),
+    /// Output exceeded `limit`: `prefix` holds `limit - 1` characters to be NUL-terminated.
+    Overflow(Vec<u16>),
+    /// Hard formatting error (bad pointer, unsupported positional `$` or `%Z`): caller writes `buf[0] = 0` and returns `-1`.
+    Error,
+}
+
+/// Format `fmt` using `shlwapi`/`ntdll` semantics (code page 1252 narrow<->wide conversions,
+/// checked guest memory reads, fixed padding cap, exact `%n` running total across `*` widths,
+/// and Wine `test_printf_format` modifier rules).
+// Wine: dlls/ntdll/printf.h, dlls/shlwapi/shlwapi_main.c wvnsprintfA/W
+fn format_shlwapi(
     ctx: &mut Context,
+    call: &str,
     fmt: &[u16],
-    args: &mut crate::msvcrt::Args,
-    max_chars: usize,
-    wide: bool,
-) -> Result<(Vec<u16>, bool), ()> {
-    let width_cap = max_chars.saturating_add(4096);
-    let prec_cap = width_cap.saturating_add(1);
-    let mut result = Vec::new();
-    let mut truncated = false;
-    let mut seg = Vec::with_capacity(fmt.len());
+    args: &mut CheckedArgs,
+    limit: usize,
+    wide_api: bool,
+) -> FormatOutcome {
+    let mut out: Vec<u16> = Vec::with_capacity(limit.min(256));
+    let mut overflow = false;
     let mut i = 0usize;
+
     let ch_at = |idx: usize| -> u8 {
         fmt.get(idx)
             .copied()
             .filter(|&u| u < 0x80)
             .map_or(0xff, |u| u as u8)
     };
-    let flush = |ctx: &mut Context,
-                 seg: &mut Vec<u16>,
-                 args: &mut crate::msvcrt::Args,
-                 result: &mut Vec<u16>,
-                 truncated: &mut bool|
-     -> Result<(), ()> {
-        if seg.is_empty() {
-            return Ok(());
+
+    let push_units = |out: &mut Vec<u16>, overflow: &mut bool, units: &[u16]| {
+        if *overflow {
+            return;
         }
-        let chunk = crate::msvcrt::format(ctx, seg, args, wide).map_err(|_| ())?;
-        seg.clear();
-        let remaining = max_chars.saturating_sub(result.len());
-        if chunk.len() > remaining {
-            *truncated = true;
-            if let Some(head) = chunk.get(..remaining) {
-                result.extend_from_slice(head);
+        let space = limit.saturating_sub(out.len());
+        if units.len() > space {
+            if let Some(head) = units.get(..space) {
+                out.extend_from_slice(head);
             }
+            *overflow = true;
         } else {
-            result.extend_from_slice(&chunk);
+            out.extend_from_slice(units);
         }
-        Ok(())
+    };
+
+    let push_repeat = |out: &mut Vec<u16>, overflow: &mut bool, ch: u16, count: usize| {
+        if *overflow || count == 0 {
+            return;
+        }
+        let space = limit.saturating_sub(out.len());
+        if count > space {
+            out.extend(std::iter::repeat_n(ch, space));
+            *overflow = true;
+        } else {
+            out.extend(std::iter::repeat_n(ch, count));
+        }
+    };
+
+    let emit_padded = |out: &mut Vec<u16>,
+                       overflow: &mut bool,
+                       spec: &FmtSpec,
+                       sign: Option<u8>,
+                       body: &[u16]| {
+        let sign_len = usize::from(sign.is_some());
+        let width_target = spec.width;
+        let pad_len = width_target.saturating_sub(body.len().saturating_add(sign_len));
+
+        if let Some(s) = sign
+            && spec.pad_zero
+            && !spec.left_align
+        {
+            push_units(out, overflow, &[u16::from(s)]);
+        }
+        if !spec.left_align {
+            let fill = if spec.pad_zero {
+                b'0' as u16
+            } else {
+                b' ' as u16
+            };
+            push_repeat(out, overflow, fill, pad_len);
+            if spec.width_clamped {
+                *overflow = true;
+            }
+        }
+        if let Some(s) = sign
+            && (!spec.pad_zero || spec.left_align)
+        {
+            push_units(out, overflow, &[u16::from(s)]);
+        }
+        push_units(out, overflow, body);
+        if spec.left_align {
+            push_repeat(out, overflow, b' ' as u16, pad_len);
+            if spec.width_clamped {
+                *overflow = true;
+            }
+        }
     };
 
     while i < fmt.len() {
+        if overflow {
+            break;
+        }
         let Some(&u) = fmt.get(i) else {
             break;
         };
         if u != b'%' as u16 {
-            seg.push(u);
+            push_units(&mut out, &mut overflow, &[u]);
             i = i.saturating_add(1);
             continue;
         }
-        if fmt.get(i.saturating_add(1)) == Some(&(b'%' as u16)) {
-            seg.push(b'%' as u16);
-            seg.push(b'%' as u16);
-            i = i.saturating_add(2);
-            continue;
-        }
-        // Scan specifier starting at `i` ('%'); flush `seg` before consuming any dynamic `*` arg
-        // so `args` is positioned at the exact `*` slot.
         i = i.saturating_add(1);
-        let flags_start = i;
-        while matches!(ch_at(i), b' ' | b'+' | b'-' | b'#' | b'0') {
+        if fmt.get(i) == Some(&(b'%' as u16)) {
+            push_units(&mut out, &mut overflow, &[b'%' as u16]);
             i = i.saturating_add(1);
-        }
-        let flags_end = i;
-
-        let has_star_width = ch_at(i) == b'*' && ch_at(i.saturating_add(1)) != b'$';
-        if has_star_width {
-            flush(ctx, &mut seg, args, &mut result, &mut truncated)?;
-        }
-        let mut spec_buf = Vec::with_capacity(16);
-        spec_buf.push(b'%' as u16);
-        if let Some(flags) = fmt.get(flags_start..flags_end) {
-            spec_buf.extend_from_slice(flags);
+            continue;
         }
 
-        // Width: '*' (dynamic) and/or literal digits.
-        if has_star_width {
+        let mut spec = FmtSpec::default();
+
+        // Flags.
+        loop {
+            match ch_at(i) {
+                b'+' => spec.sign = Some(b'+'),
+                b' ' => {
+                    if spec.sign != Some(b'+') {
+                        spec.sign = Some(b' ');
+                    }
+                }
+                b'-' => spec.left_align = true,
+                b'0' => spec.pad_zero = true,
+                b'#' => spec.alt = true,
+                _ => break,
+            }
             i = i.saturating_add(1);
-            let raw_w = args.int(ctx);
-            let mut w_val: usize = if raw_w < 0 {
-                spec_buf.push(b'-' as u16);
+        }
+
+        // Field width: '*' or decimal digits.
+        if ch_at(i) == b'*' {
+            i = i.saturating_add(1);
+            let Ok(raw_w) = args.read_i32(ctx, call) else {
+                return FormatOutcome::Error;
+            };
+            let abs_w = if raw_w < 0 {
+                spec.left_align = true;
                 usize::try_from(raw_w.unsigned_abs()).unwrap_or(usize::MAX)
             } else {
                 usize::try_from(raw_w).unwrap_or(0)
             };
-            while ch_at(i).is_ascii_digit() {
-                w_val = w_val
-                    .saturating_mul(10)
-                    .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
-                i = i.saturating_add(1);
+            if abs_w > MAX_FMT_PAD {
+                spec.width = MAX_FMT_PAD;
+                spec.width_clamped = true;
+            } else {
+                spec.width = abs_w;
             }
-            let clamped = w_val.min(width_cap);
-            spec_buf.extend(clamped.to_string().bytes().map(u16::from));
         } else {
-            if ch_at(i) == b'*' {
-                spec_buf.push(b'*' as u16);
-                i = i.saturating_add(1);
-            }
-            let w_start = i;
-            let mut w_val: usize = 0;
+            let mut w = 0usize;
             while ch_at(i).is_ascii_digit() {
-                w_val = w_val
+                w = w
                     .saturating_mul(10)
                     .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
                 i = i.saturating_add(1);
             }
-            if i > w_start {
-                if w_val > width_cap {
-                    spec_buf.extend(width_cap.to_string().bytes().map(u16::from));
-                } else if let Some(slice) = fmt.get(w_start..i) {
-                    spec_buf.extend_from_slice(slice);
-                }
+            if w > MAX_FMT_PAD {
+                spec.width = MAX_FMT_PAD;
+                spec.width_clamped = true;
+            } else {
+                spec.width = w;
             }
         }
 
-        // Positional parameter check (e.g. %1$d).
+        // Positional parameter check right after width (e.g. %1$s).
         if ch_at(i) == b'$' {
             crate::faked::faked!(
                 "shlwapi",
-                "wvnsprintf: positional format parameters (%) are not supported"
+                "wvnsprintf: positional format parameters ($ syntax) are not supported"
             );
-            spec_buf.push(b'$' as u16);
-            i = i.saturating_add(1);
-            seg.extend_from_slice(&spec_buf);
-            continue;
+            return FormatOutcome::Error;
         }
 
-        // Precision: '.' followed by '*' (dynamic) or digits.
+        // Precision: '.' followed by '*' or decimal digits.
         if ch_at(i) == b'.' {
             i = i.saturating_add(1);
-            let has_star_prec = ch_at(i) == b'*' && ch_at(i.saturating_add(1)) != b'$';
-            if has_star_prec {
-                if !has_star_width {
-                    flush(ctx, &mut seg, args, &mut result, &mut truncated)?;
-                }
+            if ch_at(i) == b'*' {
                 i = i.saturating_add(1);
-                let raw_p = args.int(ctx);
+                let Ok(raw_p) = args.read_i32(ctx, call) else {
+                    return FormatOutcome::Error;
+                };
                 if raw_p >= 0 {
-                    let clamped = usize::try_from(raw_p).unwrap_or(0).min(prec_cap);
-                    spec_buf.push(b'.' as u16);
-                    spec_buf.extend(clamped.to_string().bytes().map(u16::from));
+                    let p = usize::try_from(raw_p).unwrap_or(0);
+                    if p > MAX_FMT_PAD {
+                        spec.prec = Some(MAX_FMT_PAD);
+                        spec.prec_clamped = true;
+                    } else {
+                        spec.prec = Some(p);
+                    }
                 }
             } else {
-                spec_buf.push(b'.' as u16);
-                if ch_at(i) == b'*' {
-                    spec_buf.push(b'*' as u16);
+                let mut p = 0usize;
+                while ch_at(i).is_ascii_digit() {
+                    p = p
+                        .saturating_mul(10)
+                        .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
                     i = i.saturating_add(1);
+                }
+                if p > MAX_FMT_PAD {
+                    spec.prec = Some(MAX_FMT_PAD);
+                    spec.prec_clamped = true;
                 } else {
-                    let p_start = i;
-                    let mut p_val: usize = 0;
-                    while ch_at(i).is_ascii_digit() {
-                        p_val = p_val
-                            .saturating_mul(10)
-                            .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
-                        i = i.saturating_add(1);
-                    }
-                    if i > p_start {
-                        if p_val > prec_cap {
-                            spec_buf.extend(prec_cap.to_string().bytes().map(u16::from));
-                        } else if let Some(slice) = fmt.get(p_start..i) {
-                            spec_buf.extend_from_slice(slice);
-                        }
-                    }
+                    spec.prec = Some(p);
                 }
             }
         }
 
-        // Length modifiers: rewrite `ll` before integer conversions to `I64` so shlwapi matches
-        // ntdll's 64-bit `ll` consumption even when msvcrt is in msvcrt.dll 6.0 / msvcr71 mode.
-        let mod_start = i;
-        let mut l_count = 0usize;
-        while matches!(
-            ch_at(i),
-            b'h' | b'l' | b'j' | b'w' | b'I' | b'z' | b't' | b'L' | b'F' | b'N'
-        ) {
-            if ch_at(i) == b'I'
-                && ((ch_at(i.saturating_add(1)) == b'6' && ch_at(i.saturating_add(2)) == b'4')
-                    || (ch_at(i.saturating_add(1)) == b'3' && ch_at(i.saturating_add(2)) == b'2'))
-            {
-                i = i.saturating_add(3);
-                continue;
+        // Length modifiers matching ntdll / shlwapi test_printf_format.
+        loop {
+            match ch_at(i) {
+                b'l' if ch_at(i.saturating_add(1)) == b'l' => {
+                    spec.int_64 = true;
+                    i = i.saturating_add(2);
+                }
+                b'l' => {
+                    if spec.int_len() != FmtIntLen::Short {
+                        spec.int_len = Some(FmtIntLen::Long);
+                    }
+                    spec.wide_str = true;
+                    i = i.saturating_add(1);
+                }
+                b'L' | b'F' => {
+                    i = i.saturating_add(1);
+                }
+                b'h' => {
+                    spec.int_len = Some(FmtIntLen::Short);
+                    i = i.saturating_add(1);
+                }
+                b'I' => {
+                    let c1 = ch_at(i.saturating_add(1));
+                    let c2 = ch_at(i.saturating_add(2));
+                    if c1 == b'6' && c2 == b'4' {
+                        spec.int_64 = true;
+                        i = i.saturating_add(3);
+                    } else if c1 == b'3' && c2 == b'2' {
+                        i = i.saturating_add(3);
+                    } else if matches!(c1, b'd' | b'i' | b'o' | b'u' | b'x' | b'X') {
+                        spec.int_native = true;
+                        i = i.saturating_add(1);
+                    } else if c1.is_ascii_digit() || i.saturating_add(1) >= fmt.len() {
+                        break;
+                    } else {
+                        i = i.saturating_add(1);
+                    }
+                }
+                b'w' => {
+                    spec.wide_str = true;
+                    i = i.saturating_add(1);
+                }
+                b'z' | b't'
+                    if matches!(
+                        ch_at(i.saturating_add(1)),
+                        b'd' | b'i' | b'o' | b'u' | b'x' | b'X'
+                    ) =>
+                {
+                    spec.int_native = true;
+                    i = i.saturating_add(1);
+                }
+                b'j' => {
+                    spec.int_64 = true;
+                    i = i.saturating_add(1);
+                }
+                _ => break,
             }
-            if ch_at(i) == b'l' {
-                l_count = l_count.saturating_add(1);
-            }
-            i = i.saturating_add(1);
         }
+
+        let Some(&conv_u) = fmt.get(i) else {
+            break;
+        };
         let conv = ch_at(i);
-        if l_count >= 2 && matches!(conv, b'd' | b'i' | b'o' | b'u' | b'x' | b'X') {
-            spec_buf.extend([b'I' as u16, b'6' as u16, b'4' as u16]);
-        } else if let Some(slice) = fmt.get(mod_start..i) {
-            spec_buf.extend_from_slice(slice);
+        i = i.saturating_add(1);
+
+        match conv {
+            b'$' => {
+                crate::faked::faked!(
+                    "shlwapi",
+                    "wvnsprintf: positional format parameters ($ syntax) are not supported"
+                );
+                return FormatOutcome::Error;
+            }
+            b'Z' => {
+                crate::faked::faked!(
+                    "shlwapi",
+                    "wvnsprintf: %Z counted-string conversion is not supported"
+                );
+                return FormatOutcome::Error;
+            }
+            b's' | b'S' => {
+                let Ok(addr) = args.read_u32(ctx, call) else {
+                    return FormatOutcome::Error;
+                };
+                let body: Vec<u16> = if addr == 0 {
+                    let s: Vec<u16> = b"(null)".iter().copied().map(u16::from).collect();
+                    if let Some(p) = spec.prec {
+                        s.get(..p.min(s.len())).unwrap_or(&[]).to_vec()
+                    } else {
+                        s
+                    }
+                } else if spec.arg_is_wide(conv == b'S', wide_api) {
+                    let Ok(units) = read_user_w_prec(ctx, call, addr, spec.prec) else {
+                        return FormatOutcome::Error;
+                    };
+                    if wide_api {
+                        units
+                    } else {
+                        units
+                            .into_iter()
+                            .map(|u| u16::from(unicode_to_cp1252(u)))
+                            .collect()
+                    }
+                } else {
+                    let Ok(bytes) = read_user_a_prec(ctx, call, addr, spec.prec) else {
+                        return FormatOutcome::Error;
+                    };
+                    if wide_api {
+                        bytes.into_iter().map(kernel32::cp1252_to_unicode).collect()
+                    } else {
+                        bytes.into_iter().map(u16::from).collect()
+                    }
+                };
+                emit_padded(&mut out, &mut overflow, &spec, None, &body);
+            }
+            b'c' | b'C' => {
+                let Ok(raw) = args.read_i32(ctx, call) else {
+                    return FormatOutcome::Error;
+                };
+                let body: Vec<u16> = if spec.prec == Some(0) {
+                    Vec::new()
+                } else if spec.arg_is_wide(conv == b'C', wide_api) {
+                    let ch = raw as u16;
+                    if wide_api {
+                        vec![ch]
+                    } else {
+                        vec![u16::from(unicode_to_cp1252(ch))]
+                    }
+                } else {
+                    let ch = raw as u8;
+                    if wide_api {
+                        vec![kernel32::cp1252_to_unicode(ch)]
+                    } else {
+                        vec![u16::from(ch)]
+                    }
+                };
+                emit_padded(&mut out, &mut overflow, &spec, None, &body);
+            }
+            b'n' => {
+                let Ok(dst) = args.read_u32(ctx, call) else {
+                    return FormatOutcome::Error;
+                };
+                let written = out.len() as i32;
+                if !crate::guest::write_user(&mut ctx.memory, dst, &written.to_le_bytes()) {
+                    crate::guest::bad_pointer(call, dst);
+                    return FormatOutcome::Error;
+                }
+            }
+            b'p' => {
+                let Ok(val) = args.read_native(ctx, call) else {
+                    return FormatOutcome::Error;
+                };
+                let digits = if ctx.cpu.long_mode() { 16 } else { 8 };
+                let raw_hex = format_unsigned_radix(val, 16, true);
+                let mut body = Vec::with_capacity(digits.max(raw_hex.len()));
+                let pad = digits.saturating_sub(raw_hex.len());
+                body.extend(std::iter::repeat_n(b'0' as u16, pad));
+                body.extend_from_slice(&raw_hex);
+                let slice = if let Some(p) = spec.prec {
+                    body.get(..p.min(body.len())).unwrap_or(&[])
+                } else {
+                    body.as_slice()
+                };
+                let mut p_spec = spec;
+                p_spec.pad_zero = false;
+                emit_padded(&mut out, &mut overflow, &p_spec, None, slice);
+            }
+            b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => {
+                let is_signed = matches!(conv, b'd' | b'i');
+                let (neg, mag): (bool, u64) =
+                    if spec.int_64 || (spec.int_native && ctx.cpu.long_mode()) {
+                        let Ok(v) = args.read_u64(ctx, call) else {
+                            return FormatOutcome::Error;
+                        };
+                        if is_signed {
+                            let sv = v as i64;
+                            (sv < 0, sv.unsigned_abs())
+                        } else {
+                            (false, v)
+                        }
+                    } else if is_signed {
+                        let Ok(v) = args.read_i32(ctx, call) else {
+                            return FormatOutcome::Error;
+                        };
+                        let sv: i64 = if spec.int_len() == FmtIntLen::Short {
+                            i64::from(v as i16)
+                        } else {
+                            i64::from(v)
+                        };
+                        (sv < 0, sv.unsigned_abs())
+                    } else {
+                        let Ok(v) = args.read_u32(ctx, call) else {
+                            return FormatOutcome::Error;
+                        };
+                        let uv: u64 = if spec.int_len() == FmtIntLen::Short {
+                            u64::from(v as u16)
+                        } else {
+                            u64::from(v)
+                        };
+                        (false, uv)
+                    };
+
+                let base: u64 = match conv {
+                    b'o' => 8,
+                    b'x' | b'X' => 16,
+                    _ => 10,
+                };
+                let sign = if is_signed {
+                    if neg { Some(b'-') } else { spec.sign }
+                } else {
+                    None
+                };
+
+                let mut prec = spec.prec;
+                if matches!(conv, b'x' | b'X')
+                    && spec.pad_zero
+                    && spec.alt
+                    && !spec.left_align
+                    && prec.unwrap_or(0) < spec.width.saturating_sub(2)
+                    && prec.is_none()
+                {
+                    prec = Some(spec.width.saturating_sub(2));
+                }
+
+                let mut digits = if mag == 0 {
+                    if prec == Some(0) {
+                        Vec::new()
+                    } else {
+                        vec![b'0' as u16]
+                    }
+                } else {
+                    format_unsigned_radix(mag, base, conv == b'X')
+                };
+
+                let min_digits = prec.unwrap_or(0);
+                let mut body = Vec::with_capacity(digits.len().max(min_digits).saturating_add(2));
+                if spec.alt && mag != 0 {
+                    if base == 16 {
+                        body.push(b'0' as u16);
+                        body.push(u16::from(conv));
+                    } else if base == 8 && digits.first() != Some(&(b'0' as u16)) {
+                        digits.insert(0, b'0' as u16);
+                    }
+                }
+                let zero_pad = min_digits.saturating_sub(digits.len());
+                body.extend(std::iter::repeat_n(b'0' as u16, zero_pad));
+                body.extend_from_slice(&digits);
+
+                emit_padded(&mut out, &mut overflow, &spec, sign, &body);
+                if spec.prec_clamped {
+                    overflow = true;
+                }
+            }
+            _ => {
+                // Unknown conversion: emit the conversion character literally, consuming 0 args.
+                push_units(&mut out, &mut overflow, &[conv_u]);
+            }
         }
-        // Conversion letter: log faked! on NT counted-string %Z (not in msvcrt::format).
-        if conv == b'Z' {
-            crate::faked::faked!(
-                "shlwapi",
-                "wvnsprintf: %Z counted-string conversion is not supported"
-            );
-        }
-        if let Some(&c) = fmt.get(i) {
-            spec_buf.push(c);
-            i = i.saturating_add(1);
-        }
-        seg.extend_from_slice(&spec_buf);
     }
-    flush(ctx, &mut seg, args, &mut result, &mut truncated)?;
-    Ok((result, truncated))
+
+    if overflow {
+        out.truncate(limit.saturating_sub(1));
+        FormatOutcome::Overflow(out)
+    } else {
+        FormatOutcome::Fit(out)
+    }
 }
 
 fn wvnsprintf_impl(
@@ -1667,60 +2121,79 @@ fn wvnsprintf_impl(
     out: u32,
     limit: i32,
     fmt: u32,
-    mut args: crate::msvcrt::Args,
+    mut args: CheckedArgs,
     wide: bool,
 ) -> i32 {
-    if out == 0 || fmt == 0 {
+    let call = if wide { "wvnsprintfW" } else { "wvnsprintfA" };
+    if out == 0 || fmt == 0 || limit == 0 {
         return -1;
     }
-    if limit == 0 {
-        return -1;
-    }
-    if limit < 0 {
+    let write_empty = |ctx: &mut Context| {
         let nul: &[u8] = if wide { &[0, 0] } else { &[0] };
         if !crate::guest::write_user(&mut ctx.memory, out, nul) {
-            crate::guest::bad_pointer("wvnsprintf", out);
+            crate::guest::bad_pointer(call, out);
         }
+    };
+    if limit < 0 {
+        write_empty(ctx);
         return -1;
     }
     let fmt_units: Vec<u16> = if wide {
-        let Some(u) = read_w(ctx, fmt) else {
-            crate::guest::bad_pointer("wvnsprintfW", fmt);
+        let Ok(u) = read_user_w_prec(ctx, call, fmt, None) else {
+            write_empty(ctx);
             return -1;
         };
         u
     } else {
-        let Some(b) = read_a(ctx, fmt) else {
-            crate::guest::bad_pointer("wvnsprintfA", fmt);
+        let Ok(b) = read_user_a_prec(ctx, call, fmt, None) else {
+            write_empty(ctx);
             return -1;
         };
         b.into_iter().map(u16::from).collect()
     };
-    let max_chars = (limit as usize).saturating_sub(1);
-    let Ok((mut units, truncated)) = format_bounded(ctx, &fmt_units, &mut args, max_chars, wide)
-    else {
-        let nul_off = (max_chars as u32).saturating_mul(if wide { 2 } else { 1 });
-        let nul: &[u8] = if wide { &[0, 0] } else { &[0] };
-        if !crate::guest::write_user(&mut ctx.memory, out.wrapping_add(nul_off), nul) {
-            crate::guest::bad_pointer("wvnsprintf", out);
+
+    let limit_usize = limit as usize;
+    match format_shlwapi(ctx, call, &fmt_units, &mut args, limit_usize, wide) {
+        FormatOutcome::Error => {
+            write_empty(ctx);
+            -1
         }
-        return -1;
-    };
-    units.truncate(max_chars);
-    let written = units.len() as i32;
-    let ok = if wide {
-        units.push(0);
-        write_w_units(ctx, out, &units)
-    } else {
-        let mut bytes: Vec<u8> = units.into_iter().map(|u| (u & 0xff) as u8).collect();
-        bytes.push(0);
-        crate::guest::write_user(&mut ctx.memory, out, &bytes)
-    };
-    if !ok {
-        crate::guest::bad_pointer("wvnsprintf", out);
-        return -1;
+        FormatOutcome::Overflow(mut units) => {
+            // Wine: if ntdll__vsnprintf returns -1, buffer[maxlen - 1] = 0.
+            let max_chars = limit_usize.saturating_sub(1);
+            units.truncate(max_chars);
+            units.push(0);
+            let ok = if wide {
+                write_w_units(ctx, out, &units)
+            } else {
+                let bytes: Vec<u8> = units.into_iter().map(|u| (u & 0xff) as u8).collect();
+                crate::guest::write_user(&mut ctx.memory, out, &bytes)
+            };
+            if !ok {
+                crate::guest::bad_pointer(call, out);
+            }
+            -1
+        }
+        FormatOutcome::Fit(mut units) => {
+            // Wine: when used < limit, append NUL; when used == limit, write `limit` chars with NO NUL
+            // and return `limit`.
+            let written = units.len() as i32;
+            if units.len() < limit_usize {
+                units.push(0);
+            }
+            let ok = if wide {
+                write_w_units(ctx, out, &units)
+            } else {
+                let bytes: Vec<u8> = units.into_iter().map(|u| (u & 0xff) as u8).collect();
+                crate::guest::write_user(&mut ctx.memory, out, &bytes)
+            };
+            if !ok {
+                crate::guest::bad_pointer(call, out);
+                return -1;
+            }
+            written
+        }
     }
-    if truncated { -1 } else { written }
 }
 
 /// wvnsprintfA: bounded sprintf into an ANSI buffer using a va_list.
@@ -1733,7 +2206,7 @@ pub fn wvnsprintfA(
     pszFmt: u32,
     arglist: u32,
 ) -> i32 {
-    let args = crate::msvcrt::Args::va_list(ctx, arglist);
+    let args = CheckedArgs::va_list(ctx, arglist);
     wvnsprintf_impl(ctx, lpOut, cchLimitIn, pszFmt, args, false)
 }
 
@@ -1747,7 +2220,7 @@ pub fn wvnsprintfW(
     pszFmt: u32,
     arglist: u32,
 ) -> i32 {
-    let args = crate::msvcrt::Args::va_list(ctx, arglist);
+    let args = CheckedArgs::va_list(ctx, arglist);
     wvnsprintf_impl(ctx, lpOut, cchLimitIn, pszFmt, args, true)
 }
 
@@ -1755,8 +2228,16 @@ pub fn wvnsprintfW(
 // Wine: dlls/shlwapi/shlwapi_main.c wnsprintfA
 #[win32_derive::dllexport]
 pub fn wnsprintfA(ctx: &mut Context) -> i32 {
-    let mut a = crate::msvcrt::Args::stack(ctx, 0);
-    let (out, limit, fmt) = (a.ptr(ctx), a.int(ctx), a.ptr(ctx));
+    let mut a = CheckedArgs::stack(ctx, 0);
+    let Ok(out) = a.read_u32(ctx, "wnsprintfA") else {
+        return -1;
+    };
+    let Ok(limit) = a.read_i32(ctx, "wnsprintfA") else {
+        return -1;
+    };
+    let Ok(fmt) = a.read_u32(ctx, "wnsprintfA") else {
+        return -1;
+    };
     wvnsprintf_impl(ctx, out, limit, fmt, a, false)
 }
 
@@ -1764,7 +2245,15 @@ pub fn wnsprintfA(ctx: &mut Context) -> i32 {
 // Wine: dlls/shlwapi/shlwapi_main.c wnsprintfW
 #[win32_derive::dllexport]
 pub fn wnsprintfW(ctx: &mut Context) -> i32 {
-    let mut a = crate::msvcrt::Args::stack(ctx, 0);
-    let (out, limit, fmt) = (a.ptr(ctx), a.int(ctx), a.ptr(ctx));
+    let mut a = CheckedArgs::stack(ctx, 0);
+    let Ok(out) = a.read_u32(ctx, "wnsprintfW") else {
+        return -1;
+    };
+    let Ok(limit) = a.read_i32(ctx, "wnsprintfW") else {
+        return -1;
+    };
+    let Ok(fmt) = a.read_u32(ctx, "wnsprintfW") else {
+        return -1;
+    };
     wvnsprintf_impl(ctx, out, limit, fmt, a, true)
 }
