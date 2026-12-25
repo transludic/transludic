@@ -5,7 +5,7 @@
 
 use super::tests_tcexec_refused_cases::{Body, case};
 use super::*;
-use iced_x86::code_asm::{dword_ptr, eax, ecx, edi, edx};
+use iced_x86::code_asm::{dword_ptr, eax, ecx, edi, edx, esi};
 
 fn shapes() -> Vec<Case> {
     let cases: &[(&'static str, &[Body])] = &[
@@ -143,6 +143,257 @@ fn a_direct_callee_gets_the_flags_it_reads() {
     for target in [HOST, "riscv64gc-unknown-linux-gnu"] {
         in_child("flags::child", &[("TC_REFUSED_TARGET", target)]);
     }
+}
+
+/// Executed contract tests for pointer/table-returned flags (issue 3130):
+/// - matching table calls (`shl + call [edx + table]` and `call [edx*4 + table]`, including `ret 8`),
+/// - runtime-overwritten table targeting an unmarked callee that calls a marked helper on the way
+///   (must trap with the call instruction address),
+/// - trampoline-resumed path (both depth-refused portable unwind and direct resume at `next`).
+#[test]
+fn pointer_table_flags_runtime_contract() {
+    for target in [HOST, "riscv64gc-unknown-linux-gnu"] {
+        in_child("flags::pointer_child", &[("TC_REFUSED_TARGET", target)]);
+    }
+}
+
+#[test]
+#[ignore = "pointer_table_flags_runtime_contract runs it, with tc's environment"]
+fn pointer_child() {
+    let Some(out) = std::env::var_os("TC_REFUSED_OUT").map(PathBuf::from) else {
+        return;
+    };
+    let v = vec![
+        // Case 0: pre-shifted `shl edx, 2; call [edx + table]`, `ret`.
+        // fn 0: caller + tail-jump stubs to fn 2 (`clc; ret`) and fn 3 (`stc; ret`).
+        // fn 1: unmarked callee U that calls marked helper fn 3 (`stc; ret`) on the way.
+        case(
+            "ptr_table_call_ret0",
+            &[],
+            &[
+                |a, e| {
+                    let (mut g, mut b, mut l) =
+                        (a.create_label(), a.create_label(), a.create_label());
+                    a.mov(edx, dword_ptr(esi))?;
+                    a.and(edx, 1)?;
+                    a.shl(edx, 2)?;
+                    a.call(dword_ptr(edx + e.table as i32))?;
+                    a.mov(eax, 1)?;
+                    a.jb(l)?;
+                    a.mov(eax, 2)?;
+                    a.set_label(&mut l)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()?;
+                    a.set_label(&mut g)?;
+                    a.jmp(e.at[2] as u64)?;
+                    a.set_label(&mut b)?;
+                    a.jmp(e.at[3] as u64)?;
+                    e.labels.borrow_mut().extend([g, b]);
+                    Ok(())
+                },
+                |a, e| {
+                    a.call(e.at[3] as u64)?;
+                    a.ret()
+                },
+                |a, _| {
+                    a.clc()?;
+                    a.ret()
+                },
+                |a, _| {
+                    a.stc()?;
+                    a.ret()
+                },
+            ],
+        ),
+        // Case 1: scaled `call [edx*4 + table]` with `ret 8` stack-popping callees.
+        case(
+            "ptr_table_call_retn",
+            &[],
+            &[
+                |a, e| {
+                    let (mut g, mut b, mut l) =
+                        (a.create_label(), a.create_label(), a.create_label());
+                    a.mov(edx, dword_ptr(esi))?;
+                    a.and(edx, 1)?;
+                    a.push(0x1111i32)?;
+                    a.push(0x2222i32)?;
+                    a.call(dword_ptr(edx * 4 + e.table as i32))?;
+                    a.mov(eax, 1)?;
+                    a.jb(l)?;
+                    a.mov(eax, 2)?;
+                    a.set_label(&mut l)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()?;
+                    a.set_label(&mut g)?;
+                    a.jmp(e.at[2] as u64)?;
+                    a.set_label(&mut b)?;
+                    a.jmp(e.at[3] as u64)?;
+                    e.labels.borrow_mut().extend([g, b]);
+                    Ok(())
+                },
+                |a, e| {
+                    a.push(0x3333i32)?;
+                    a.push(0x4444i32)?;
+                    a.call(e.at[3] as u64)?;
+                    a.ret_1(8)
+                },
+                |a, _| {
+                    a.clc()?;
+                    a.ret_1(8)
+                },
+                |a, _| {
+                    a.stc()?;
+                    a.ret_1(8)
+                },
+            ],
+        ),
+    ];
+    let p = program(v);
+    translate(&p, &out).unwrap();
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let l = load(&out);
+    // 1. Matching table calls (both `ret` and `ret 8`, at depth 0 and depth max_depth - 1) must
+    //    match the host CPU bit-for-bit.
+    let bad = run_all(&p, l);
+    let target = std::env::var("TC_REFUSED_TARGET");
+    assert!(bad.is_empty(), "{target:?}:\n{}", bad.join("\n"));
+
+    let funcs = l.ir_funcs.unwrap_or_else(|| {
+        let rows: Vec<(u32, FuncFn)> = (l.owner.iter())
+            .filter_map(|(&a, c)| match c {
+                Some(_) => Some((a, call as FuncFn)),
+                None if l.dropped.contains(&a) => Some((a, runtime::interp_api::dropped as FuncFn)),
+                None => None,
+            })
+            .collect();
+        runtime::CodeMap::made(&rows)
+    });
+    let memory = runtime::Memory::leak_new(SIZE);
+    let mut ctx = Context::new(CPU::default(), 0, 0, memory, runtime::CodeMap::EMPTY, funcs);
+    let xmm = Box::leak(Box::new(Xmm([0; 256])));
+    if l.xmm_off != 0 {
+        let off = (&raw mut xmm.0 as u64).wrapping_sub(&raw const ctx.cpu as u64);
+        unsafe { *(l.xmm_off as *mut u64) = off };
+    }
+
+    let find_indirect_call = |entry: u32| -> (u32, u32) {
+        let off = (entry - IMAGE) as usize;
+        let mut d = iced_x86::Decoder::with_ip(32, &p.image[off..], entry as u64, 0);
+        while d.can_decode() {
+            let ins = d.decode();
+            if ins.flow_control() == iced_x86::FlowControl::IndirectCall {
+                return (ins.ip32(), ins.next_ip32());
+            }
+        }
+        panic!("no indirect call in {entry:#x}");
+    };
+
+    // 2. Runtime-overwritten table -> unmarked callee U that calls a marked helper on the way
+    //    must trap with `("ret-flags", call_at)` at both depth 0 and depth max_depth - 1.
+    for case_idx in 0..2 {
+        let caller = p.at[case_idx][0];
+        let unmarked_u = p.at[case_idx][1];
+        let table = TABLES + 0x10 * case_idx as u32;
+        let (call_at, resume_pc) = find_indirect_call(caller);
+
+        for depth in [0, runtime::max_depth() - 1] {
+            let mut mem = vec![0; SIZE];
+            mem[IMAGE as usize..][..p.image.len()].copy_from_slice(&p.image);
+            let s = start(&mut mem, 0, 0);
+            ctx.memory.bytes.copy_from_slice(&mem);
+            // Force index 0 and overwrite table[0] with unmarked callee U.
+            ctx.memory.write::<u32>(s.gpr[6], 0);
+            ctx.memory.write::<u32>(table, unmarked_u);
+            ctx.cpu = CPU::default();
+            let r = &mut ctx.cpu.regs;
+            [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = s.gpr;
+            ctx.cpu.fpu.control = s.cw;
+            ctx.ret_flags_esp = 0xdead_beef;
+            ctx.depth = depth;
+            let _ = runtime::take_failure();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut pc = caller;
+                while pc != DONE {
+                    ctx.unwinding = false;
+                    pc = ctx.dispatch(pc);
+                }
+            }));
+            assert!(
+                res.is_err(),
+                "{target:?} case {case_idx} depth {depth}: expected trap on overwritten table"
+            );
+            assert_eq!(
+                runtime::take_failure(),
+                Some(("ret-flags", call_at)),
+                "{target:?} case {case_idx} depth {depth}: wrong failure report"
+            );
+        }
+
+        // 3. Direct trampoline-resumed entry check at `resume_pc`:
+        //    - matching `ret_flags_esp == esp` with CF=1 succeeds (`[edi] == 1`);
+        //    - stale/zero `ret_flags_esp` traps with `("ret-flags", call_at)`.
+        {
+            let mut mem = vec![0; SIZE];
+            mem[IMAGE as usize..][..p.image.len()].copy_from_slice(&p.image);
+            let s = start(&mut mem, 0, 0);
+            ctx.memory.bytes.copy_from_slice(&mem);
+            ctx.cpu = CPU::default();
+            let r = &mut ctx.cpu.regs;
+            [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = s.gpr;
+            ctx.cpu.fpu.control = s.cw;
+            ctx.cpu.flags = runtime::Flags::CF;
+            ctx.ret_flags_esp = ctx.cpu.regs.esp;
+            ctx.depth = 0;
+            let mut pc = resume_pc;
+            while pc != DONE {
+                ctx.unwinding = false;
+                pc = ctx.dispatch(pc);
+            }
+            assert_eq!(
+                ctx.memory.read::<u32>(s.gpr[7]),
+                1,
+                "{target:?} case {case_idx}: trampoline resume should observe CF=1"
+            );
+        }
+        for bad_mark in [0u32, s_esp(&p.image).wrapping_sub(4)] {
+            let mut mem = vec![0; SIZE];
+            mem[IMAGE as usize..][..p.image.len()].copy_from_slice(&p.image);
+            let s = start(&mut mem, 0, 0);
+            ctx.memory.bytes.copy_from_slice(&mem);
+            ctx.cpu = CPU::default();
+            let r = &mut ctx.cpu.regs;
+            [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi] = s.gpr;
+            ctx.cpu.fpu.control = s.cw;
+            ctx.cpu.flags = runtime::Flags::CF;
+            ctx.ret_flags_esp = bad_mark;
+            ctx.depth = 0;
+            let _ = runtime::take_failure();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut pc = resume_pc;
+                while pc != DONE {
+                    ctx.unwinding = false;
+                    pc = ctx.dispatch(pc);
+                }
+            }));
+            assert!(
+                res.is_err(),
+                "{target:?} case {case_idx} bad_mark={bad_mark:#x}: expected trampoline resume trap"
+            );
+            assert_eq!(
+                runtime::take_failure(),
+                Some(("ret-flags", call_at)),
+                "{target:?} case {case_idx} bad_mark={bad_mark:#x}: wrong failure report"
+            );
+        }
+    }
+}
+
+fn s_esp(image: &[u8]) -> u32 {
+    let mut mem = vec![0; SIZE];
+    mem[IMAGE as usize..][..image.len()].copy_from_slice(image);
+    start(&mut mem, 0, 0).gpr[4]
 }
 
 #[test]

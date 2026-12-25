@@ -299,6 +299,12 @@ struct Links<'a> {
     carry_returns: &'a [u32],
     /// `Indirect::returns_flags`.
     returns_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    /// `Indirect::pointer_flag_calls`.
+    pointer_flag_calls: Option<&'a std::collections::BTreeSet<u32>>,
+    /// `Indirect::pointer_flag_resumes`.
+    pointer_flag_resumes: Option<&'a std::collections::BTreeMap<u32, u32>>,
+    /// `Indirect::pointer_returns_flags`.
+    pointer_returns_flags: Option<&'a std::collections::BTreeSet<u32>>,
     /// Only a linked tc translation can call another LLVM definition.
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
     /// Registers travel in host registers between the functions (llvm_body.rs), as calls are
@@ -456,6 +462,11 @@ struct Lx<'a> {
     carry_returns: &'a [u32],
     /// Something may read the flags this function returns with.
     returns_flags: bool,
+    /// This function may return flags through a pointer/table call and must stamp
+    /// `Context::ret_flags_esp` with its post-`ret` ESP at `ret`.
+    pointer_returns_flags: bool,
+    /// Indirect (table) call PCs whose returned flags are read by this caller.
+    pointer_flag_calls: Option<&'a std::collections::BTreeSet<u32>>,
     /// As in `Links`.
     row: Option<&'static crate::calls::Row>,
     reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
@@ -1780,7 +1791,11 @@ impl Lx<'_> {
         }
         let flags = x.state[P_FLAGS as usize];
         let merged = self.late.get(&self.bi).is_some_and(|p| p.returning);
-        if (x.flags == 0 && !self.writes_direction) || (x.kind == EXIT_RET && !self.returns_flags) {
+        if (x.flags == 0
+            && !self.writes_direction
+            && !(x.kind == EXIT_RET && self.pointer_returns_flags))
+            || (x.kind == EXIT_RET && !self.returns_flags)
+        {
             self.commit_masked(&x.state, !(1 << P_FLAGS));
         } else if self.guarded_return
             && x.kind == EXIT_RET
@@ -1838,6 +1853,14 @@ impl Lx<'_> {
             self.store_state(S_FLAGS, &format!("%{tag}word"));
         } else {
             self.commit_state(&x.state);
+        }
+        if x.kind == EXIT_RET
+            && self.pointer_returns_flags
+            && self.values.is_none()
+            && !(self.r.split && matches!(self.r.blocks[self.bi].ops[x.pc as usize], Op::Const(_)))
+        {
+            let esp = self.val(x.state[P_ESP as usize]);
+            self.store_ret_flags_esp(&esp);
         }
         if let Some(sig) = self.values {
             return self.return_values(sig, x);
@@ -3438,6 +3461,9 @@ impl Lx<'_> {
     }
 
     fn dead_return(&self, c: &Call, pc: u32) -> Option<u32> {
+        if self.is_pointer_flag_call(c.exit.at) {
+            return None;
+        }
         let dead = c.flags_dead && self.dead_returns.is_some_and(|s| s.contains(&pc));
         let carry = self.private_regs && c.flags_carry_only && self.carry_returns.contains(&pc);
         (c.cont.is_some() && (dead || carry)).then_some(c.exit.next)
@@ -3486,7 +3512,9 @@ impl Lx<'_> {
         // A guarded helper may call out, even when its own mask is zero.
         let returns = inline.is_some_and(leaf::inline_return);
         let integer = c.cont.is_some() && returns && inline.is_some_and(|r| vec_mask(r) == 0);
+        let ptr_flag_call = target.is_none() && self.is_pointer_flag_call(c.exit.at);
         let callback = self.forward_callbacks
+            && !ptr_flag_call
             && !self.indirect.is_empty()
             && c.cont.is_some()
             && !nested
@@ -3542,6 +3570,9 @@ impl Lx<'_> {
         }
         self.spill_fpu(&me[1..]);
         self.vec_out();
+        if ptr_flag_call {
+            self.store_ret_flags_esp("0");
+        }
         let t = self.val(c.exit.pc);
         let mut direct_values = None;
         if let Some(sig) = fast {
@@ -3662,6 +3693,9 @@ impl Lx<'_> {
                         })
                         .collect()
                 });
+                if ptr_flag_call {
+                    self.check_ret_flags_esp(c.exit.at, &args[6]);
+                }
                 if self.tail.is_some() {
                     // Only the normal return reaches here. The outer epilogue
                     // will compute its flags from its own pre-cleanup ESP.
@@ -3670,11 +3704,49 @@ impl Lx<'_> {
                 }
                 self.edge(cont, args);
             }
-            None => match self.chunk_target(c.exit.next) {
-                Some(chunk) if c.after == EXIT_CHUNK => self.chunk_jump(chunk, c.exit.next),
-                _ => self.ret_tc(c.after, &format!("{next}")),
-            },
+            None => {
+                if ptr_flag_call {
+                    let post_esp = self.load_state(param_off(6));
+                    self.check_ret_flags_esp(c.exit.at, &post_esp);
+                }
+                match self.chunk_target(c.exit.next) {
+                    Some(chunk) if c.after == EXIT_CHUNK => self.chunk_jump(chunk, c.exit.next),
+                    _ => self.ret_tc(c.after, &format!("{next}")),
+                }
+            }
         }
+    }
+
+    pub(super) fn is_pointer_flag_call(&self, at: u32) -> bool {
+        self.pointer_flag_calls.is_some_and(|m| m.contains(&at))
+    }
+
+    pub(super) fn store_ret_flags_esp(&mut self, val: &str) {
+        let p = self.fresh("rfe");
+        let off = runtime::exit_kind::RET_FLAGS_ESP_OFF;
+        let _ = writeln!(
+            self.body,
+            "  %{p} = getelementptr i8, ptr %st, i64 {off}\n  store i32 {val}, ptr %{p}, align 4, !tbaa !2"
+        );
+    }
+
+    pub(super) fn check_ret_flags_esp(&mut self, call_at: u32, esp: &str) {
+        let p = self.fresh("rfp");
+        let v = self.fresh("rfv");
+        let ok = self.fresh("rfok");
+        let bad = self.fresh("rfbad");
+        let off = runtime::exit_kind::RET_FLAGS_ESP_OFF;
+        let _ = writeln!(
+            self.body,
+            "  %{p} = getelementptr i8, ptr %st, i64 {off}\n  %{v} = load i32, ptr %{p}, align 4, !tbaa !2\n  %{ok}_eq = icmp eq i32 %{v}, {esp}\n  br i1 %{ok}_eq, label %{ok}, label %{bad}, !prof !5"
+        );
+        self.label(bad);
+        let _ = writeln!(
+            self.body,
+            "  call void @tcir_ret_flags_trap(ptr %st, i32 {}, i32 {esp})\n  unreachable",
+            call_at as i32
+        );
+        self.label(ok);
     }
 }
 
@@ -4927,6 +4999,12 @@ pub fn module_tc_linked(
         wasm: plan.wasm,
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
+        pointer_flag_calls: (!plan.pointer_flag_calls.is_empty())
+            .then_some(&plan.pointer_flag_calls),
+        pointer_flag_resumes: (!plan.pointer_flag_resumes.is_empty())
+            .then_some(&plan.pointer_flag_resumes),
+        pointer_returns_flags: (!plan.pointer_returns_flags.is_empty())
+            .then_some(&plan.pointer_returns_flags),
         ..Links::default()
     };
     let emit =
@@ -5063,15 +5141,33 @@ fn emit_linked(
 }
 
 /// Shared LLVM entry adapter `@tcir_enter` plus the compact 4-byte PC-relative offset table
-/// `@{table_sym}` for all `bodies` (`tr_X` / `tm_X`) of a register-form module, to append to one
-/// `.ll-x86_64` module. Declares only bodies not already defined or declared in `existing`.
+/// `@{table_sym}` for all `bodies` (`tr_X` / `tm_X`) of a register-form module, appended to one
+/// `.ll-x86_64` / `.ll-aarch64` module. Declares only bodies not already defined or declared in
+/// `existing`, and strips any earlier `declare` of `@tcir_enter`, `@tr_via`, or `@tr_via_iat`
+/// from `existing` so their `define`s do not collide when the first function itself calls them.
 pub fn tcir_enter_table(
     row: &crate::calls::Row,
     table_sym: &str,
     bodies: &[String],
     iat_table_sym: Option<&str>,
-    existing: &str,
-) -> String {
+    existing: &mut String,
+) {
+    let strip = |line: &str| {
+        line.starts_with("declare ")
+            && (line.contains("@tcir_enter(")
+                || line.contains("@tr_via(")
+                || (iat_table_sym.is_some() && line.contains("@tr_via_iat(")))
+    };
+    if existing.lines().any(strip) {
+        let mut cleaned = String::with_capacity(existing.len());
+        for line in existing.lines() {
+            if !strip(line) {
+                cleaned.push_str(line);
+                cleaned.push('\n');
+            }
+        }
+        *existing = cleaned;
+    }
     let mut known = std::collections::HashSet::new();
     for line in existing.lines() {
         if line.starts_with("define ") || line.starts_with("declare ") {
@@ -5107,7 +5203,7 @@ pub fn tcir_enter_table(
         let combined = format!("{existing}\n{out}");
         out += &body::shared_via_iat(row, iat_sym, &combined);
     }
-    out
+    *existing += &out;
 }
 
 /// Standalone `@tcir_enter` definition (for JIT execution tests that invoke register-form bodies).
@@ -5145,6 +5241,12 @@ pub fn module_tc_body(
         by_pc: Some(by_pc),
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
+        pointer_flag_calls: (!plan.pointer_flag_calls.is_empty())
+            .then_some(&plan.pointer_flag_calls),
+        pointer_flag_resumes: (!plan.pointer_flag_resumes.is_empty())
+            .then_some(&plan.pointer_flag_resumes),
+        pointer_returns_flags: (!plan.pointer_returns_flags.is_empty())
+            .then_some(&plan.pointer_returns_flags),
         words: plan.words.as_ref(),
         frames: plan.frames.as_ref(),
         writes_direction: plan.direction.contains(&r.pc),
@@ -5282,6 +5384,9 @@ fn module_tc_inner(
                 v.join(", ")
             );
         }
+    }
+    if s.contains("@tcir_ret_flags_trap(") {
+        s += "declare void @tcir_ret_flags_trap(ptr, i32, i32) cold noreturn\n";
     }
     for (name, sig) in [
         (
@@ -6329,7 +6434,10 @@ fn emit_with<'a>(
         let cases: Vec<String> = entries
             .iter()
             .map(|&(_, pc, b)| {
-                let prefix = if vectors || depth_at(pc).unwrap_or(0) > 0 {
+                let ptr_resume = links
+                    .pointer_flag_resumes
+                    .is_some_and(|m| m.contains_key(&pc));
+                let prefix = if ptr_resume || vectors || depth_at(pc).unwrap_or(0) > 0 {
                     "take"
                 } else {
                     "b"
@@ -6364,11 +6472,26 @@ fn emit_with<'a>(
         for &(_, pc, b) in &entries {
             let mut dispatch = dispatch.to_owned();
             let d = depth_at(pc).unwrap_or(0);
-            if vectors || d > 0 {
+            let call_at = links.pointer_flag_resumes.and_then(|m| m.get(&pc)).copied();
+            if call_at.is_some() || vectors || d > 0 {
                 dispatch = format!("take{b}");
                 let _ = writeln!(entry, "{dispatch}:");
-                exchange(&mut entry, d, true, &dispatch);
-                entered.push((entry.len(), b as usize));
+                if let Some(call_at) = call_at {
+                    let ok = format!("take{b}_rfok");
+                    let bad = format!("take{b}_rfbad");
+                    let esp = &eargs[6];
+                    let off = runtime::exit_kind::RET_FLAGS_ESP_OFF;
+                    let _ = writeln!(
+                        entry,
+                        "  %{dispatch}_rfp = getelementptr i8, ptr %st, i64 {off}\n  %{dispatch}_rfv = load i32, ptr %{dispatch}_rfp, align 4, !tbaa !2\n  %{dispatch}_rfeq = icmp eq i32 %{dispatch}_rfv, {esp}\n  br i1 %{dispatch}_rfeq, label %{ok}, label %{bad}, !prof !5\n{bad}:\n  call void @tcir_ret_flags_trap(ptr %st, i32 {}, i32 {esp})\n  unreachable\n{ok}:",
+                        call_at as i32
+                    );
+                    dispatch = ok;
+                }
+                if vectors || d > 0 {
+                    exchange(&mut entry, d, true, &dispatch);
+                    entered.push((entry.len(), b as usize));
+                }
                 let _ = writeln!(entry, "  br label %b{b}");
             }
             incoming
@@ -6778,6 +6901,10 @@ fn emit_with<'a>(
             returns_flags: guarded_regs
                 || values.is_some()
                 || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
+            pointer_returns_flags: links
+                .pointer_returns_flags
+                .is_some_and(|m| m.contains(&r.pc)),
+            pointer_flag_calls: links.pointer_flag_calls,
             row: links.row,
             reads_flags: links.reads_flags,
             writes_direction: links.writes_direction,

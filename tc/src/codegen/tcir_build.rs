@@ -43,8 +43,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// IR calling convention (runtime exit_kind.rs ABI; 2: EXIT_RET is 0; 3: the call depth at a
 /// fixed offset; 4: the x87 lowering of Rust mode's static plan, rounding decided at translation
 /// time; 5: return word 0 and short cold edge; 6: shared `@tr_via` indirect dispatch;
-/// 7: per-thread attention word, `EXIT_TERMINATE`, and native depthless calls).
-const FORMAT: &[u8] = b"tcir-obj 7";
+/// 7: per-thread attention word, `EXIT_TERMINATE`, and native depthless calls;
+/// 8: `RET_FLAGS_ESP_OFF` and `tcir_ret_flags_trap` for pointer-called flag-returning callees).
+const FORMAT: &[u8] = b"tcir-obj 8";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
 

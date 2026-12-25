@@ -1528,6 +1528,11 @@ impl CodeGen<'_> {
         if let Some(marks) = self.returns_flags.take() {
             plan.return_flags(marks.returned);
             plan.read_flags(marks.read);
+            plan.pointer_flags(
+                marks.pointer_flag_calls,
+                marks.pointer_flag_resumes,
+                marks.pointer_returned,
+            );
             plan.words = Some(marks.words);
             plan.frames = Some(marks.frames);
             plan.direction = marks.direction;
@@ -1688,20 +1693,20 @@ impl CodeGen<'_> {
                 (!iat_fns.is_empty()).then(|| format!("tcir_iat_{first_pc:x}"))
             };
             if !bodies.is_empty() {
-                first_ll += &llvm::tcir_enter_table(
+                llvm::tcir_enter_table(
                     &crate::calls::X86_64,
                     &table_sym,
                     &bodies,
                     iat_table_sym.as_deref(),
-                    &first_ll,
+                    &mut first_ll,
                 );
                 if let Some((_, ref arm_name, mut arm_ll)) = first_arm64.take() {
-                    arm_ll += &llvm::tcir_enter_table(
+                    llvm::tcir_enter_table(
                         &crate::calls::ARM64,
                         &table_sym,
                         &bodies,
                         iat_table_sym.as_deref(),
-                        &arm_ll,
+                        &mut arm_ll,
                     );
                     write_if_changed(&format!("{dir}/{arm_name}"), arm_ll.as_bytes())?;
                 }

@@ -1851,10 +1851,19 @@ pub fn flag_modes(
                 }
             }
             // A call into the middle of a function returns through that function's ret.
-            consumed.extend(c.into_iter().map(|t| match entries.contains(&t) {
-                true => t,
-                false => part.owner.get(&t).copied().unwrap_or(t),
-            }));
+            for t in c {
+                let real = match resolve_call(blocks, t) {
+                    CallTarget::Code(r) => r,
+                    CallTarget::Builtin(_) => t,
+                };
+                for target in [t, real] {
+                    let owner = match entries.contains(&target) {
+                        true => target,
+                        false => part.owner.get(&target).copied().unwrap_or(target),
+                    };
+                    consumed.insert(owner);
+                }
+            }
             indirect |= ind;
         }
         // Close over chunks split from a returning function (they return for it), the
@@ -1870,6 +1879,7 @@ pub fn flag_modes(
             let Some(f) = work.pop() else {
                 break;
             };
+            let parent = part.split.get(&f).copied().into_iter();
             let chunks = part
                 .split
                 .iter()
@@ -1880,7 +1890,7 @@ pub fn flag_modes(
             let owners = targets
                 .into_iter()
                 .map(|t| part.owner.get(&t).copied().unwrap_or(t));
-            for g in chunks.chain(owners).collect::<Vec<_>>() {
+            for g in parent.chain(chunks).chain(owners).collect::<Vec<_>>() {
                 if consumed.insert(g) {
                     work.push(g);
                 }

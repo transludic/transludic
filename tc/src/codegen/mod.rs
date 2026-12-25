@@ -2078,9 +2078,14 @@ regs.esp = {stack_pointer:#x};
                     let added_sj =
                         kept.add_return_sites(&part, blocks, &marks.setjmp, kept::SETJMP);
                     let added_sw = kept.add_return_sites(&part, blocks, &switch, kept::RETURN);
-                    if added_sj + added_sw > 0 {
+                    let added_pf = kept.add_entries(
+                        &part,
+                        marks.pointer_flag_resumes.keys().copied(),
+                        kept::RETURN,
+                    );
+                    if added_sj + added_sw + added_pf > 0 {
                         log::info!(
-                            "kept entries: +{added_sj} setjmp return sites, +{added_sw} stack-switch return sites"
+                            "kept entries: +{added_sj} setjmp return sites, +{added_sw} stack-switch return sites, +{added_pf} pointer-flag resume sites"
                         );
                         kept.log();
                         if let Err(e) = kept.write(outdir, &part) {

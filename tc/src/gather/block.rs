@@ -54,6 +54,30 @@ fn is_jump_table_ref(instr: &iced_x86::Instruction) -> Option<(u32, iced_x86::Re
     Some((table, instr.memory_index()))
 }
 
+/// If the instruction looks like a pre-shifted table dispatch
+///   jmp/call [reg + table]
+/// where `table` is a constant and `reg` is an unscaled base or index register, return the
+/// address of the table and `reg`.
+fn is_base_table_ref(instr: &iced_x86::Instruction) -> Option<(u32, iced_x86::Register)> {
+    let iced_x86::OpKind::Memory = instr.op0_kind() else {
+        return None;
+    };
+    let reg = match (
+        instr.memory_base(),
+        instr.memory_index(),
+        instr.memory_index_scale(),
+    ) {
+        (base, iced_x86::Register::None, _) if base != iced_x86::Register::None => base,
+        (iced_x86::Register::None, idx, 1) if idx != iced_x86::Register::None => idx,
+        _ => return None,
+    };
+    let table = instr.memory_displacement32();
+    if table < 0x1000 {
+        return None;
+    }
+    Some((table, reg))
+}
+
 /// If the instruction looks like
 ///   lea reg, [x + index*scale]  or  lea reg, [x + reg]
 /// where x is in `code`, return x: with an indirect jmp after it, a jump into an unrolled loop
@@ -162,11 +186,15 @@ pub struct BlockDecoder<'a, 'b> {
 
     // Code addresses noticed along the way, processed after the decode loop
     // (decoding borrows self.mem).
-    // (table address, entry count if a bounds check revealed it)
-    /// (jmp instruction address, table address, known length)
-    found_tables: Vec<(u32, u32, Option<usize>)>,
+    /// (jmp/call instruction address, table address, known length, is_call)
+    found_tables: Vec<(u32, u32, Option<usize>, bool)>,
     // Index bounds seen so far in this block, keyed by register.
     index_bounds: HashMap<iced_x86::Register, usize>,
+    /// 32-bit code: full register -> shift count (1: multiple of 2, 2: multiple of 4).
+    scaled: HashMap<iced_x86::Register, u8>,
+    /// 32-bit code: register loaded from a table (`mov reg, [idx*4 + table]` or pre-shifted
+    /// `mov reg, [scaled + table]`): (table address, known length).
+    table_reg: HashMap<iced_x86::Register, (u32, Option<usize>)>,
     /// Code addresses computed by `lea` so far in this block (is_code_lea).
     code_leas: Vec<u32>,
     /// The ones an indirect jmp followed: ends of unrolled loops.
@@ -186,6 +214,8 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             block_ip,
             found_tables: Default::default(),
             index_bounds: Default::default(),
+            scaled: Default::default(),
+            table_reg: Default::default(),
             code_leas: Default::default(),
             unrolled: Default::default(),
             state: Default::default(),
@@ -198,16 +228,225 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         self.traverse.module.bitness() == 64
     }
 
-    /// 64-bit code: pass the register facts at a branch to its target.
+    /// Pass register facts at a branch to its target.
     fn pass_state(&mut self, target: u32) {
-        if !self.is64() {
-            return;
-        }
-        match self.traverse.edge_states.entry(target) {
-            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().merge(&self.state),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(self.state.clone());
+        if self.is64() {
+            match self.traverse.edge_states.entry(target) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.get_mut().merge(&self.state)
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(self.state.clone());
+                }
             }
+        } else if !self.traverse.module.segment_addressed() {
+            match self.traverse.scaled_edges.entry(target) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.get_mut().retain(|r, v| self.scaled.get(r) == Some(v));
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    if !self.scaled.is_empty() {
+                        e.insert(self.scaled.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// 32-bit code: track registers known to be scaled by 2 or 4 (for pre-shifted
+    /// `shl reg, 2; call/jmp [reg + table]`) and registers loaded from a 4-byte pointer table
+    /// (`mov reg, [... + table]; call/jmp reg`).
+    fn track32_table(&mut self, instr: &iced_x86::Instruction) {
+        use iced_x86::{Mnemonic::*, OpKind, Register};
+        let full = |r: Register| r.full_register();
+        let reg32 = |n: u32| {
+            (instr.op_kind(n) == OpKind::Register)
+                .then(|| instr.op_register(n))
+                .filter(|r| *r == r.full_register32())
+        };
+        let imm_u32 = |n: u32| match instr.op_kind(n) {
+            OpKind::Immediate8 => Some(instr.immediate8() as u32),
+            OpKind::Immediate8to32 | OpKind::Immediate32 => Some(instr.immediate32()),
+            _ => None,
+        };
+
+        let mut new_scaled: Option<(Register, u8)> = None;
+        let mut new_bound: Option<(Register, usize)> = None;
+        let mut new_table_reg: Option<(Register, (u32, Option<usize>))> = None;
+
+        match instr.mnemonic() {
+            Shl | Sal => {
+                if let (Some(dst), Some(cnt)) = (reg32(0), imm_u32(1)) {
+                    let f = full(dst);
+                    let shift = match cnt {
+                        2 => Some(2),
+                        1 => {
+                            let cur = self.scaled.get(&f).copied().unwrap_or(0);
+                            (cur < 2).then_some(cur + 1)
+                        }
+                        _ => None,
+                    };
+                    if let Some(s) = shift {
+                        new_scaled = Some((f, s));
+                        new_bound = self.index_bounds.get(&f).copied().map(|c| (f, c));
+                    }
+                }
+            }
+            Add => {
+                if let (Some(dst), Some(src)) = (reg32(0), reg32(1))
+                    && dst == src
+                {
+                    let f = full(dst);
+                    let cur = self.scaled.get(&f).copied().unwrap_or(0);
+                    if cur < 2 {
+                        new_scaled = Some((f, cur + 1));
+                        new_bound = self.index_bounds.get(&f).copied().map(|c| (f, c));
+                    }
+                }
+            }
+            Lea => {
+                if let Some(dst) = reg32(0)
+                    && instr.memory_displacement32() == 0
+                {
+                    let fd = full(dst);
+                    if instr.memory_base() == Register::None
+                        && instr.memory_index() != Register::None
+                        && instr.memory_index_scale() == 4
+                    {
+                        let fs = full(instr.memory_index());
+                        new_scaled = Some((fd, 2));
+                        new_bound = self.index_bounds.get(&fs).copied().map(|c| (fd, c));
+                    } else if instr.memory_base() != Register::None
+                        && instr.memory_base() == instr.memory_index()
+                        && instr.memory_index_scale() == 1
+                    {
+                        let fs = full(instr.memory_base());
+                        let cur = self.scaled.get(&fs).copied().unwrap_or(0);
+                        if cur < 2 {
+                            new_scaled = Some((fd, cur + 1));
+                            new_bound = self.index_bounds.get(&fs).copied().map(|c| (fd, c));
+                        }
+                    }
+                }
+            }
+            Imul => {
+                let (dst, src, imm) = match instr.op_count() {
+                    3 => (reg32(0), reg32(1), imm_u32(2)),
+                    2 => (reg32(0), reg32(0), imm_u32(1)),
+                    _ => (None, None, None),
+                };
+                if let (Some(dst), Some(src), Some(4)) = (dst, src, imm) {
+                    let (fd, fs) = (full(dst), full(src));
+                    new_scaled = Some((fd, 2));
+                    new_bound = self.index_bounds.get(&fs).copied().map(|c| (fd, c));
+                }
+            }
+            Mov => {
+                if let Some(dst) = reg32(0) {
+                    let fd = full(dst);
+                    if let Some(src) = reg32(1) {
+                        let fs = full(src);
+                        if let Some(&s) = self.scaled.get(&fs) {
+                            new_scaled = Some((fd, s));
+                        }
+                        if let Some(&c) = self.index_bounds.get(&fs) {
+                            new_bound = Some((fd, c));
+                        }
+                        if let Some(&t) = self.table_reg.get(&fs) {
+                            new_table_reg = Some((fd, t));
+                        }
+                    } else if instr.op1_kind() == OpKind::Memory && instr.memory_size().size() == 4
+                    {
+                        let table = instr.memory_displacement32();
+                        if table >= 0x1000 {
+                            if instr.memory_base() == Register::None
+                                && instr.memory_index() != Register::None
+                                && instr.memory_index_scale() == 4
+                            {
+                                let c = self.index_bounds.get(&full(instr.memory_index())).copied();
+                                new_table_reg = Some((fd, (table, c)));
+                            } else {
+                                let reg = match (
+                                    instr.memory_base(),
+                                    instr.memory_index(),
+                                    instr.memory_index_scale(),
+                                ) {
+                                    (base, Register::None, _) if base != Register::None => {
+                                        Some(base)
+                                    }
+                                    (Register::None, idx, 1) if idx != Register::None => Some(idx),
+                                    _ => None,
+                                };
+                                if let Some(reg) = reg
+                                    && self.scaled.get(&full(reg)) == Some(&2)
+                                {
+                                    let c = self.index_bounds.get(&full(reg)).copied();
+                                    new_table_reg = Some((fd, (table, c)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            And => {
+                if let (Some(dst), Some(mask)) = (reg32(0), imm_u32(1)) {
+                    let f = full(dst);
+                    if mask & 3 == 0 && self.scaled.get(&f) == Some(&2) {
+                        new_scaled = Some((f, 2));
+                        if let Some(c) = ((mask >> 2) as usize).checked_add(1)
+                            && c <= 1024
+                            && c.is_power_of_two()
+                        {
+                            new_bound = Some((f, c));
+                        } else if let Some(&c) = self.index_bounds.get(&f) {
+                            new_bound = Some((f, c));
+                        }
+                    }
+                }
+            }
+            Cmp => {
+                if let (Some(dst), Some(limit)) = (reg32(0), imm_u32(1)) {
+                    let f = full(dst);
+                    if limit & 3 == 0
+                        && self.scaled.get(&f) == Some(&2)
+                        && let Some(c) = ((limit >> 2) as usize).checked_add(1)
+                        && c <= 1024
+                    {
+                        new_bound = Some((f, c));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let mut factory = iced_x86::InstructionInfoFactory::new();
+        let info = factory.info(instr);
+        for used in info.used_registers() {
+            use iced_x86::OpAccess;
+            if matches!(
+                used.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            ) {
+                let r = full(used.register());
+                self.scaled.remove(&r);
+                self.table_reg.remove(&r);
+                self.index_bounds.remove(&r);
+            }
+        }
+
+        if let Some((r, s)) = new_scaled {
+            self.scaled.insert(r, s);
+        }
+        if let Some((r, t)) = new_table_reg {
+            self.table_reg.insert(r, t);
+        }
+        if let Some((r, c)) = new_bound {
+            self.index_bounds.insert(r, c);
+        } else if let Some((r, c)) = is_index_bound(instr) {
+            self.index_bounds.insert(r, c);
         }
     }
 
@@ -352,15 +591,30 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             self.traverse.table_refs.push((instr.immediate32(), true));
         }
         if (0..instr.op_count()).any(|n| instr.op_kind(n) == iced_x86::OpKind::Memory)
-            && instr.memory_index() != iced_x86::Register::None
-            && instr.memory_index_scale() == 4
-            && instr.memory_base() == iced_x86::Register::None
             && instr.mnemonic() != iced_x86::Mnemonic::Jmp
             && self.traverse.in_data(instr.memory_displacement32())
         {
-            self.traverse
-                .table_refs
-                .push((instr.memory_displacement32(), false));
+            let scaled4 = instr.memory_index() != iced_x86::Register::None
+                && instr.memory_index_scale() == 4
+                && instr.memory_base() == iced_x86::Register::None;
+            let preshifted = match (
+                instr.memory_base(),
+                instr.memory_index(),
+                instr.memory_index_scale(),
+            ) {
+                (base, iced_x86::Register::None, _) if base != iced_x86::Register::None => {
+                    self.scaled.get(&base.full_register()) == Some(&2)
+                }
+                (iced_x86::Register::None, idx, 1) if idx != iced_x86::Register::None => {
+                    self.scaled.get(&idx.full_register()) == Some(&2)
+                }
+                _ => false,
+            };
+            if scaled4 || preshifted {
+                self.traverse
+                    .table_refs
+                    .push((instr.memory_displacement32(), false));
+            }
         }
 
         for i in 0..instr.op_count() {
@@ -397,6 +651,13 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             self.state = self
                 .traverse
                 .edge_states
+                .get(&block_addr)
+                .cloned()
+                .unwrap_or_default();
+        } else if !self.traverse.module.segment_addressed() {
+            self.scaled = self
+                .traverse
+                .scaled_edges
                 .get(&block_addr)
                 .cloned()
                 .unwrap_or_default();
@@ -439,11 +700,15 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
 
             self.check_instr(&instr)?;
 
-            if let Some((reg, count)) = is_index_bound(&instr) {
-                self.index_bounds.insert(reg, count);
-            }
             if self.is64() {
+                if let Some((reg, count)) = is_index_bound(&instr) {
+                    self.index_bounds.insert(reg, count);
+                }
                 self.track64(&instr);
+            } else if self.traverse.module.segment_addressed() {
+                if let Some((reg, count)) = is_index_bound(&instr) {
+                    self.index_bounds.insert(reg, count);
+                }
             }
             if let Some(end) = is_code_lea(&instr, &self.traverse.module.code_memory())
                 .filter(|&end| self.traverse.module.is_code(end))
@@ -471,6 +736,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
 
             if instr.flow_control() == iced_x86::FlowControl::Next {
+                if !self.is64() && !self.traverse.module.segment_addressed() {
+                    self.track32_table(&instr);
+                }
                 continue;
             }
 
@@ -488,6 +756,15 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     {
                         // call was resolved to a builtin function call, don't end block here
                         // (unless the builtin can return again later, like setjmp)
+                        for r in [
+                            iced_x86::Register::RAX,
+                            iced_x86::Register::RCX,
+                            iced_x86::Register::RDX,
+                        ] {
+                            self.scaled.remove(&r);
+                            self.table_reg.remove(&r);
+                            self.index_bounds.remove(&r);
+                        }
                         continue;
                     }
                     // A callee that takes its return address never comes back (flat_dos.rs).
@@ -515,8 +792,11 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             break;
         }
 
-        for (jmp, table, count) in self.found_tables.iter().copied() {
+        for (jmp, table, count, called) in self.found_tables.iter().copied() {
             self.traverse.jump_table_of.insert(jmp, table);
+            if called {
+                self.traverse.called_tables.insert(table);
+            }
             let n = self.traverse.scan_jump_table(table, count);
             log::info!("jump table at {table:08x}: {n} entries");
         }
@@ -542,7 +822,11 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 self.traverse.queue.enqueue(ip)
             }
             iced_x86::OpKind::NearBranch32 => {
-                let ip = self.block_ip.with_local(instr.near_branch32());
+                let target = instr.near_branch32();
+                if instr.mnemonic() != iced_x86::Mnemonic::Call {
+                    self.pass_state(target);
+                }
+                let ip = self.block_ip.with_local(target);
                 self.traverse.queue.enqueue(ip)
             }
             iced_x86::OpKind::NearBranch64 => {
@@ -561,8 +845,22 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
             iced_x86::OpKind::Memory => self.control_flow_indirect(ip, new_instr)?,
             iced_x86::OpKind::Register => {
-                // jmp [reg]  for some register
-                // log::warn!("{ip} {instr}  ; indirect via register");
+                if !self.is64()
+                    && !self.traverse.module.segment_addressed()
+                    && matches!(
+                        instr.mnemonic(),
+                        iced_x86::Mnemonic::Call | iced_x86::Mnemonic::Jmp
+                    )
+                    && let Some(&(table, count)) =
+                        self.table_reg.get(&instr.op0_register().full_register())
+                {
+                    self.found_tables.push((
+                        instr.ip32(),
+                        table,
+                        count,
+                        instr.mnemonic() == iced_x86::Mnemonic::Call,
+                    ));
+                }
             }
             d => anyhow::bail!("unhandled jmp {d:?}"),
         }
@@ -605,7 +903,23 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
         } else if let Some((table, index)) = is_jump_table_ref(&instr) {
             let count = self.index_bounds.get(&index.full_register()).copied();
-            self.found_tables.push((instr.ip32(), table, count));
+            self.found_tables.push((
+                instr.ip32(),
+                table,
+                count,
+                instr.mnemonic() == iced_x86::Mnemonic::Call,
+            ));
+        } else if !self.is64()
+            && let Some((table, reg)) = is_base_table_ref(&instr)
+            && self.scaled.get(&reg.full_register()) == Some(&2)
+        {
+            let count = self.index_bounds.get(&reg.full_register()).copied();
+            self.found_tables.push((
+                instr.ip32(),
+                table,
+                count,
+                instr.mnemonic() == iced_x86::Mnemonic::Call,
+            ));
         } else {
             log::warn!("{ip} {instr}  ; indirect via memory");
         }

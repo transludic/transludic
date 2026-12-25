@@ -43,6 +43,16 @@ pub(super) struct Marks {
     pub read: BTreeSet<u32>,
     /// They have an instruction that writes the direction flag.
     pub direction: BTreeSet<u32>,
+    /// Indirect (table) call instruction PCs whose returned flags are read by the caller (or
+    /// passed through to its caller): caller clears `ret_flags_esp` before the call and checks
+    /// `ret_flags_esp == esp` on return.
+    pub pointer_flag_calls: BTreeSet<u32>,
+    /// Return address (`next_ip`) -> call instruction PC for every call in `pointer_flag_calls`:
+    /// checked on trampoline-resumed entry arms as well.
+    pub pointer_flag_resumes: BTreeMap<u32, u32>,
+    /// Lowered functions (and tail-jump / split-chunk targets) that may return flags through a
+    /// call in `pointer_flag_calls`: store post-`ret` ESP into `ret_flags_esp` at `ret`.
+    pub pointer_returned: BTreeSet<u32>,
     pub bodies: crate::llvm::BodyFacts,
     /// Lowered `setjmp`-like functions and tail-call wrappers around them (dataflow-proved).
     pub setjmp: BTreeSet<u32>,
@@ -133,6 +143,14 @@ pub(super) fn marks(
     let mut direction = direction_writers(part, blocks);
     direction.retain(lowered);
     returned.extend(&direction);
+    let (pointer_flag_calls, pointer_flag_resumes, pointer_returned) =
+        reads.pointer_flags(&lowered);
+    debug_assert!(
+        pointer_returned.iter().all(|pc| returned.contains(pc)),
+        "flag_modes missed pointer_returned: {:?}",
+        pointer_returned.difference(&returned).collect::<Vec<_>>()
+    );
+    returned.extend(&pointer_returned);
     #[cfg(test)]
     RETURNED.set(returned.clone());
     // Reuse the module analysis. Only a known frame can take an exceptional
@@ -242,6 +260,9 @@ pub(super) fn marks(
         returned,
         read,
         direction,
+        pointer_flag_calls,
+        pointer_flag_resumes,
+        pointer_returned,
         bodies,
         setjmp,
         frames,
@@ -267,7 +288,9 @@ struct Fate {
 /// Where a call goes.
 enum Callee {
     Code(u32),
-    /// Through a pointer, or into Windows.
+    /// Through a discovered pointer table whose entries all resolve to code in this image.
+    Table(Vec<u32>),
+    /// Through an unknown pointer, or into Windows.
     Open,
 }
 
@@ -314,10 +337,19 @@ impl<'a> Reads<'a> {
                 let own = r.after(f.entry);
                 let reads = if lowered(&f.entry) { ARITH } else { 0 };
                 for code in f.blocks.iter().filter_map(|b| r.code(*b)) {
-                    r.walk(code, &mut |_, callee, then| {
-                        if let Callee::Code(t) = callee {
+                    r.walk(code, &mut |_, callee, then| match callee {
+                        Callee::Code(t) => {
                             more.push((t, then.read & reads | then.pass & own));
                         }
+                        Callee::Table(ts) => {
+                            let bits = then.read & reads | then.pass & own;
+                            if bits != 0 {
+                                for t in ts {
+                                    more.push((t, bits));
+                                }
+                            }
+                        }
+                        Callee::Open => {}
                     });
                     // A jump into another function: that one returns for this. (A block of
                     // this one can have another function as its owner.)
@@ -366,10 +398,27 @@ impl<'a> Reads<'a> {
         if call.hint.is_some() {
             return Callee::Open;
         }
-        match func::near_target(&call.iced).map(|t| func::resolve_call(self.blocks, t)) {
-            Some(CallTarget::Code(t)) => Callee::Code(t),
-            Some(CallTarget::Builtin(_)) | None => Callee::Open,
+        if let Some(t) = func::near_target(&call.iced) {
+            return match func::resolve_call(self.blocks, t) {
+                CallTarget::Code(t) => Callee::Code(t),
+                CallTarget::Builtin(_) => Callee::Open,
+            };
         }
+        if let Some(ts) = self.part.jump_targets.get(&call.ip.to_addr())
+            && !ts.is_empty()
+        {
+            let mut code = Vec::with_capacity(ts.len());
+            for &t in ts {
+                match func::resolve_call(self.blocks, t) {
+                    CallTarget::Code(real) => code.push(real),
+                    CallTarget::Builtin(_) => return Callee::Open,
+                }
+            }
+            code.sort_unstable();
+            code.dedup();
+            return Callee::Table(code);
+        }
+        Callee::Open
     }
 
     /// A block backward: what it does with the flags it is entered with. `call` gets each call
@@ -385,9 +434,9 @@ impl<'a> Reads<'a> {
             match i.iced.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
                     let callee = self.callee(i);
-                    let first = match callee {
-                        Callee::Code(t) => of(t),
-                        Callee::Open => Fate::default(),
+                    let first = match &callee {
+                        Callee::Code(t) => of(*t),
+                        Callee::Table(_) | Callee::Open => Fate::default(),
                     };
                     call(i, callee, now);
                     now = Fate {
@@ -422,6 +471,7 @@ impl<'a> Reads<'a> {
     ) -> Vec<(u32, String)> {
         let mut found = BTreeSet::new();
         let mut direct_targets = BTreeSet::new();
+        let mut table_targets = BTreeSet::new();
         let mut has_pointer_call = false;
         for f in &self.part.funcs {
             for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
@@ -429,6 +479,10 @@ impl<'a> Reads<'a> {
                     Callee::Code(t) => {
                         direct_targets.insert(t);
                     }
+                    Callee::Table(ts) if lowered(&f.entry) => {
+                        table_targets.extend(ts);
+                    }
+                    Callee::Table(_) => {}
                     Callee::Open
                         if lowered(&f.entry)
                             && i.iced.flow_control() == FlowControl::IndirectCall
@@ -442,6 +496,24 @@ impl<'a> Reads<'a> {
                     if !f.blocks.contains(&t) {
                         direct_targets.insert(t);
                     }
+                }
+            }
+        }
+        for &t in &table_targets {
+            let Some(&owner) = self.part.owner.get(&t) else {
+                continue;
+            };
+            if lowered(&owner) && !self.part.split.contains_key(&owner) {
+                let bits = self.entry.get(&t).copied().unwrap_or_default().read;
+                if bits != 0 {
+                    found.insert((
+                        owner,
+                        format!(
+                            "function {owner:#x}: {} read at entry of a pointer-called function, \
+                             where nothing defines them",
+                            names(bits),
+                        ),
+                    ));
                 }
             }
         }
@@ -495,6 +567,27 @@ impl<'a> Reads<'a> {
                     let bits = then.read | then.pass & own;
                     match callee {
                         Callee::Open => report(i, bits, "call through a pointer or into Windows"),
+                        Callee::Table(ts) if bits != 0 => {
+                            for t in ts {
+                                let owner = self.part.owner.get(&t);
+                                if owner.is_none_or(|o| !lowered(o)) {
+                                    let what = format!(
+                                        "table call target {t:#x}, which IR mode didn't lower,"
+                                    );
+                                    report(i, bits, &what);
+                                    continue;
+                                }
+                                let pass = self.entry.get(&t).copied().unwrap_or_default().pass;
+                                if pass & bits != 0 {
+                                    let what = format!(
+                                        "table call target {t:#x}, which may leave {} undefined,",
+                                        names(pass & bits)
+                                    );
+                                    report(i, bits & pass, &what);
+                                }
+                            }
+                        }
+                        Callee::Table(_) => {}
                         Callee::Code(t) => {
                             // Without an owner it is no code tc has: garbage, or a call that
                             // the interpreter takes.
@@ -509,6 +602,75 @@ impl<'a> Reads<'a> {
             }
         }
         found.into_iter().collect()
+    }
+
+    /// The accepted pointer/table calls whose returned flags are read, their return resume
+    /// addresses (`next_ip -> call_at`), and the lowered functions that may return for them
+    /// (closed over tail-jumps and sibling chunks of split functions).
+    fn pointer_flags(
+        &self,
+        lowered: &dyn Fn(&u32) -> bool,
+    ) -> (BTreeSet<u32>, BTreeMap<u32, u32>, BTreeSet<u32>) {
+        let mut calls = BTreeSet::new();
+        let mut resumes = BTreeMap::new();
+        let mut work = Vec::new();
+        let mut returned = BTreeSet::new();
+        for f in &self.part.funcs {
+            if !lowered(&f.entry) {
+                continue;
+            }
+            let own = self.after(f.entry);
+            for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
+                self.walk(code, &mut |i, callee, then| {
+                    let bits = then.read | then.pass & own;
+                    if bits == 0 {
+                        return;
+                    }
+                    if let Callee::Table(ts) = callee {
+                        let call_at = i.ip.to_addr();
+                        calls.insert(call_at);
+                        resumes.insert(i.next_ip().to_addr(), call_at);
+                        for t in ts {
+                            if let Some(&o) = self.part.owner.get(&t)
+                                && lowered(&o)
+                                && returned.insert(o)
+                            {
+                                work.push(o);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        let by_entry: HashMap<u32, &func::Func> =
+            self.part.funcs.iter().map(|f| (f.entry, f)).collect();
+        while let Some(entry) = work.pop() {
+            if let Some(&parent) = self.part.split.get(&entry)
+                && lowered(&parent)
+                && returned.insert(parent)
+            {
+                work.push(parent);
+            }
+            for (&chunk, &parent) in &self.part.split {
+                if parent == entry && lowered(&chunk) && returned.insert(chunk) {
+                    work.push(chunk);
+                }
+            }
+            if let Some(f) = by_entry.get(&entry) {
+                for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
+                    for t in self.successors(code) {
+                        if !f.blocks.contains(&t)
+                            && let Some(&o) = self.part.owner.get(&t)
+                            && lowered(&o)
+                            && returned.insert(o)
+                        {
+                            work.push(o);
+                        }
+                    }
+                }
+            }
+        }
+        (calls, resumes, returned)
     }
 }
 
@@ -544,6 +706,13 @@ pub(super) fn list(
                     Callee::Code(t) => {
                         let pass = reads.entry.get(&t).copied().unwrap_or_default().pass;
                         ("direct", format!("{t:x}"), joined(bits & pass, "+"))
+                    }
+                    Callee::Table(ts) => {
+                        let targets: Vec<String> = ts.iter().map(|t| format!("{t:x}")).collect();
+                        let pass = ts.iter().fold(0u32, |acc, t| {
+                            acc | reads.entry.get(t).copied().unwrap_or_default().pass
+                        });
+                        ("table", targets.join(","), joined(bits & pass, "+"))
                     }
                     Callee::Open => {
                         let builtin =

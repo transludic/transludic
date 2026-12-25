@@ -999,6 +999,9 @@ impl Lx<'_> {
             if self.returns_flags {
                 self.store_state(S_FLAGS, flags);
             }
+            if self.pointer_returns_flags {
+                self.store_ret_flags_esp(&regs[ESP]);
+            }
             // A return by `pop reg; jmp reg` matches the return address from entry.
             let (back, away) = (self.fresh("back"), self.fresh("away"));
             let _ = writeln!(
@@ -1049,8 +1052,13 @@ impl Lx<'_> {
                 self.jump(&regs, &flags, EXIT_CHUNK, &pc, to, x.flags != 0, None)
             }
             EXIT_RET => {
-                if self.returns_flags && (x.flags != 0 || self.writes_direction) {
+                if self.returns_flags
+                    && (x.flags != 0 || self.writes_direction || self.pointer_returns_flags)
+                {
                     self.store_state(S_FLAGS, &flags);
+                }
+                if self.pointer_returns_flags {
+                    self.store_ret_flags_esp(&regs[ESP]);
                 }
                 if self.r.split || self.is_separate_mid() {
                     self.leave(&regs, EXIT_RET, &pc);
@@ -1792,6 +1800,10 @@ impl Lx<'_> {
             };
         let flags = self.val(c.exit.state[FLAGS]);
         self.hand_flags(&flags, flags_go);
+        let ptr_flag_call = target.is_none() && self.is_pointer_flag_call(c.exit.at);
+        if ptr_flag_call {
+            self.store_ret_flags_esp("0");
+        }
         let predicted = match target {
             None => self.predicted_bodies(c),
             Some(_) => vec![],
@@ -1852,12 +1864,16 @@ impl Lx<'_> {
         if !closed_callee {
             self.come_back(&regs, &back, next, carried, call_plan);
         }
+        if ptr_flag_call {
+            self.check_ret_flags_esp(c.exit.at, &regs[ESP]);
+        }
         // The flags of a return a caller reads: the callee stored them.
-        let returned = match self.flag_returns {
-            None => true,
-            Some(marks) => (target.filter(|_| body.is_some()))
-                .is_some_and(|t| marks.contains(&self.owner(t).unwrap_or(t))),
-        };
+        let returned = ptr_flag_call
+            || match self.flag_returns {
+                None => true,
+                Some(marks) => (target.filter(|_| body.is_some()))
+                    .is_some_and(|t| marks.contains(&self.owner(t).unwrap_or(t))),
+            };
         let flags = if returned {
             self.load_state(S_FLAGS)
         } else {

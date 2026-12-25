@@ -241,6 +241,10 @@ fn stubs(decls: &[String], tcc: usize) -> String {
         "define i64 @tcir_trap(ptr %st, i32 %a) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call i64 %f(ptr %st, i32 %a)\n  ret i64 %r\n}}\n",
         tcir::tcir_trap as *const () as usize
     );
+    s += &format!(
+        "define void @tcir_ret_flags_trap(ptr %st, i32 %a, i32 %e) {{\n  %f = inttoptr i64 {} to ptr\n  call void %f(ptr %st, i32 %a, i32 %e)\n  ret void\n}}\n",
+        tcir::tcir_ret_flags_trap as *const () as usize
+    );
     for d in decls.iter().filter(|d| d.starts_with("tcc_")) {
         s += &fwd(d, tcc);
     }

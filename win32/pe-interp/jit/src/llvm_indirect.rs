@@ -52,6 +52,15 @@ pub struct Indirect<'a> {
     pub(super) returns_flags: Option<BTreeSet<u32>>,
     /// The functions that read the flags they are entered with; None: every one may.
     pub(super) reads_flags: Option<BTreeSet<u32>>,
+    /// Indirect (table) call PCs whose returned flags are read: caller zeroes `ret_flags_esp`
+    /// before the call and verifies `ret_flags_esp == esp` on return.
+    pub(super) pointer_flag_calls: BTreeSet<u32>,
+    /// Return address -> call instruction PC for every call in `pointer_flag_calls`: checked
+    /// on trampoline-resumed entries.
+    pub(super) pointer_flag_resumes: BTreeMap<u32, u32>,
+    /// Functions that may return flags through a call in `pointer_flag_calls`: store post-`ret`
+    /// ESP into `ret_flags_esp` at `ret`.
+    pub(super) pointer_returns_flags: BTreeSet<u32>,
     /// Which dwords of the vector registers each function hands over at its calls and ways out;
     /// None, or a function not in it: all of them.
     pub words: Option<std::collections::BTreeMap<u32, crate::facts::words::Words>>,
@@ -227,6 +236,19 @@ impl<'a> Indirect<'a> {
     pub fn read_flags(&mut self, marks: BTreeSet<u32>) {
         self.signatures.retain(|pc, _| !marks.contains(pc));
         self.reads_flags = Some(marks);
+    }
+
+    /// Record pointer/table calls whose returned flags are read, their resume addresses
+    /// (`next_ip -> call_at`), and the callees that may return flags through them (issue 3130).
+    pub fn pointer_flags(
+        &mut self,
+        calls: BTreeSet<u32>,
+        resumes: BTreeMap<u32, u32>,
+        callees: BTreeSet<u32>,
+    ) {
+        self.pointer_flag_calls = calls;
+        self.pointer_flag_resumes = resumes;
+        self.pointer_returns_flags = callees;
     }
 
     pub fn new(regions: &'a [Region], image: &[u8], available: impl Fn(u32) -> bool) -> Self {

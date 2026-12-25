@@ -201,6 +201,12 @@ struct Traverse<'a> {
     jump_table_of: HashMap<u32, u32>,
     /// Jump table address -> the code addresses read from it.
     table_targets: HashMap<u32, Vec<u32>>,
+    /// Jump tables reached by a `call` rather than a `jmp`: their words are functions, not
+    /// labels of the caller (issue 3130).
+    called_tables: HashSet<u32>,
+    /// 32-bit code: registers proved to hold a multiple of 4 (or 2) along incoming branches,
+    /// for recognizing pre-shifted table dispatches (`shl reg, 2; ...; call [reg + table]`).
+    scaled_edges: HashMap<u32, HashMap<iced_x86::Register, u8>>,
     /// 64-bit code: what is known at the start of a block from the blocks that branch to it
     /// (see block::EdgeState), for recognizing switch tables addressed through a register.
     edge_states: HashMap<u32, block::EdgeState>,
@@ -239,6 +245,8 @@ impl<'a> Traverse<'a> {
             blocks: Default::default(),
             jump_table_of: Default::default(),
             table_targets: Default::default(),
+            called_tables: Default::default(),
+            scaled_edges: Default::default(),
             edge_states: Default::default(),
             imm_pointers: Vec::new(),
             imm_entries: Vec::new(),
@@ -454,8 +462,11 @@ impl<'a> Traverse<'a> {
         let mut out = Vec::new();
         let mut tables = 0;
         for (x, stored) in refs {
-            // A switch's jump table (its targets are labels within a function).
-            if self.seen_tables.contains(&x) || self.table_targets.contains_key(&x) {
+            // A switch's jump table (its targets are labels within a function). A table
+            // reached by a `call` holds functions, so its words still become function entries.
+            if !self.called_tables.contains(&x)
+                && (self.seen_tables.contains(&x) || self.table_targets.contains_key(&x))
+            {
                 continue;
             }
             let mut words = Vec::new();

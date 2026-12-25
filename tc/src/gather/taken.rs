@@ -97,6 +97,13 @@ impl<'a> Traverse<'a> {
         }
         let stored = relocated.iter().chain(&self.taken.stored);
         out.extend(stored.filter(|&&(at, _)| !label(at)).map(|&(_, v)| v));
+        // Words of a table reached by a `call` are functions entered indirectly, even when the
+        // table itself lives in a code section (and is in `data_ranges`).
+        for table in &self.called_tables {
+            if let Some(targets) = self.table_targets.get(table) {
+                out.extend(targets.iter().copied());
+            }
+        }
         // What the caller listed. A relocated word's value is in these lists too (main.rs
         // passes the ones stored in data as entry points and the ones stored in code as
         // candidates); where the word is decides for it, above.

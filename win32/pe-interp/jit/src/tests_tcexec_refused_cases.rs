@@ -2043,6 +2043,34 @@ fn flags() -> Vec<Case> {
                 ],
             )
         },
+        // The carry says whether it worked, from functions called through a table (issue 3130):
+        // the index is shifted before the call, which leaves a carry of its own.
+        case(
+            "flags_from_a_called_table",
+            &[],
+            &[|a, e| {
+                let (mut good, mut bad, mut l) =
+                    (a.create_label(), a.create_label(), a.create_label());
+                a.mov(edx, dword_ptr(esi))?;
+                a.and(edx, 3)?;
+                a.shl(edx, 2)?;
+                a.call(dword_ptr(edx + e.table as i32))?;
+                a.mov(eax, 1)?;
+                a.jb(l)?;
+                a.mov(eax, 2)?;
+                a.set_label(&mut l)?;
+                a.mov(dword_ptr(edi), eax)?;
+                a.ret()?;
+                a.set_label(&mut good)?;
+                a.clc()?;
+                a.ret()?;
+                a.set_label(&mut bad)?;
+                a.stc()?;
+                a.ret()?;
+                e.labels.borrow_mut().extend([good, bad, bad, good]);
+                Ok(())
+            }],
+        ),
         // Left by a function reached by a jump through a pointer (an import's thunk).
         Case {
             undefined_flags: Some(1),

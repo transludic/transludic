@@ -4,7 +4,9 @@
 //! left the cases after it to the interpreter. Each test lays a switch out by its encodings
 //! and compares the blocks discovery finds (start -> the addresses of its instructions).
 
-use super::tests_tables::{Layout, discover, layout, module};
+//! And tables a call reads: their words are functions, a switch's are not.
+
+use super::tests_tables::{Layout, discover, gather, layout, module};
 
 /// A switch on eax over four cases, its table at 0x1040, zeros after it:
 ///   1010: 40 / c3                inc eax; ret             case 0
@@ -132,4 +134,111 @@ fn zero_byte_that_does_not_start_code_ends_the_scan() {
         assert_eq!(got, blocks(false, false), "{case1:x?}");
         assert_eq!(cases, [0x1010]);
     }
+}
+
+/// --scan-immediates makes the words of a table in data that a call reads functions of their
+/// own (recover_tables), one that other code jumps to as well; those of a jmp's table stay
+/// labels.
+///   1000: ff 14 85 00 50 00 00   call [eax*4 + 0x5000]    (ff 24 85: jmp)
+///   1007: c3                     ret
+///   1010: b9 01 00 00 00 / eb 01 mov ecx, 1; jmp 0x1018   function 0
+///   1018: 40 / c3                inc eax; ret             function 1
+///   5000: 10 10 00 00  18 10 00 00
+#[test]
+fn a_called_tables_words_are_functions() {
+    for (modrm, functions) in [(0x14, &[0x1010, 0x1018][..]), (0x24, &[])] {
+        let mut state = module(
+            0x1000..0x3000,
+            &[
+                (0x1000, &[0xff, modrm, 0x85, 0x00, 0x50, 0, 0, 0xc3]),
+                (0x1010, &[0xb9, 1, 0, 0, 0, 0xeb, 0x01, 0xcc, 0x40, 0xc3]),
+            ],
+        );
+        state.mem.reserve("data".into(), 0x5000, 0x1000);
+        state
+            .mem
+            .write_bytes(0x5000, &[0x10, 0x10, 0, 0, 0x18, 0x10, 0, 0]);
+        let mut g = gather(&mut state, &[0x1000], &[]);
+        g.scan_immediates = true;
+        state.gather(g);
+        assert_eq!(state.entries, functions, "{modrm:x}");
+    }
+}
+
+/// Pre-shifted indirect-call tables (`shl reg, 2; call [reg + table]`, across a bounds check,
+/// via `lea`/`add` scaling, and `mov reg, [reg + table]; call reg`) are discovered and their
+/// targets marked taken, while an unscaled or overwritten register is not.
+#[test]
+fn preshifted_called_table_is_discovered() {
+    // Table at 0x1040 -> [0x1010, 0x1018].
+    let table: &[u8] = &[0x10, 0x10, 0, 0, 0x18, 0x10, 0, 0];
+    let f0: &[u8] = &[0xf8, 0xc3]; // clc; ret
+    let f1: &[u8] = &[0xf9, 0xc3]; // stc; ret
+
+    // 1. Same block: and edx, 1; shl edx, 2; call [edx + 0x1040]; ret
+    //    83 e2 01 | c1 e2 02 | ff 92 40 10 00 00 | c3
+    let same_block: &[u8] = &[
+        0x83, 0xe2, 0x01, 0xc1, 0xe2, 0x02, 0xff, 0x92, 0x40, 0x10, 0, 0, 0xc3,
+    ];
+    let state = module(
+        0x1000..0x3000,
+        &[
+            (0x1000, same_block),
+            (0x1010, f0),
+            (0x1018, f1),
+            (0x1040, table),
+        ],
+    );
+    let (state, _) = discover(state, &[0x1000], &[]);
+    assert_eq!(state.jump_targets.get(&0x1006), Some(&vec![0x1010, 0x1018]));
+    assert!(state.taken.contains(&0x1010) && state.taken.contains(&0x1018));
+
+    // 2. Across a bounds-check branch: shl esi, 2; cmp esi, 4; ja +7 (0x100f); call [esi + 0x1040]; ret
+    //    c1 e6 02 | 83 fe 04 | 77 06 | ff 96 40 10 00 00 | c3
+    let cross_block: &[u8] = &[
+        0xc1, 0xe6, 0x02, 0x83, 0xfe, 0x04, 0x77, 0x06, 0xff, 0x96, 0x40, 0x10, 0, 0, 0xc3,
+    ];
+    let state = module(
+        0x1000..0x3000,
+        &[
+            (0x1000, cross_block),
+            (0x1010, f0),
+            (0x1018, f1),
+            (0x1040, table),
+        ],
+    );
+    let (state, _) = discover(state, &[0x1000], &[]);
+    assert_eq!(state.jump_targets.get(&0x1008), Some(&vec![0x1010, 0x1018]));
+
+    // 3. Double add + mov reg, [reg + table]; call reg:
+    //    01 db | 01 db | 8b 83 40 10 00 00 | ff d0 | c3
+    let add_mov_call: &[u8] = &[
+        0x01, 0xdb, 0x01, 0xdb, 0x8b, 0x83, 0x40, 0x10, 0, 0, 0xff, 0xd0, 0xc3,
+    ];
+    let state = module(
+        0x1000..0x3000,
+        &[
+            (0x1000, add_mov_call),
+            (0x1010, f0),
+            (0x1018, f1),
+            (0x1040, table),
+        ],
+    );
+    let (state, _) = discover(state, &[0x1000], &[]);
+    assert_eq!(state.jump_targets.get(&0x100a), Some(&vec![0x1010, 0x1018]));
+
+    // 4. Negative: `shl edx, 2; inc edx; call [edx + 0x1040]; ret` kills scaling -> NOT discovered.
+    //    c1 e2 02 | 42 | ff 92 40 10 00 00 | c3
+    let killed: &[u8] = &[0xc1, 0xe2, 0x02, 0x42, 0xff, 0x92, 0x40, 0x10, 0, 0, 0xc3];
+    let state = module(
+        0x1000..0x3000,
+        &[
+            (0x1000, killed),
+            (0x1010, f0),
+            (0x1018, f1),
+            (0x1040, table),
+        ],
+    );
+    let (state, _) = discover(state, &[0x1000], &[]);
+    assert!(!state.jump_targets.contains_key(&0x1004));
 }

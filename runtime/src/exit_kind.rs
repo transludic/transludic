@@ -18,8 +18,17 @@
 /// (`tcir_depth_off`); 3 had nothing of compiled code's below the call depth (`LEFT_OFF`);
 /// 4 used `LEFT_OFF` and `tcir_cold`; 5 returns word 0 for a normal return and drops `LEFT_OFF`;
 /// 6 added shared register-form indirect dispatch `@tr_via`; 7 adds the per-thread attention
-/// word (`ATTN_OFF`), `EXIT_TERMINATE`, in-place `tcir_attention`, and native depthless calls.
-pub const ABI: u32 = 7;
+/// word (`ATTN_OFF`), `EXIT_TERMINATE`, in-place `tcir_attention`, and native depthless calls;
+/// 8 adds `RET_FLAGS_ESP_OFF` and `tcir_ret_flags_trap` for pointer-called flag-returning callees.
+pub const ABI: u32 = 8;
+
+/// Where the returned-flags ESP mark (`Context::ret_flags_esp`, a `u32`) is from the state
+/// pointer compiled code is given (`Context::cpu`'s address): 12 bytes below it on every
+/// target. A pointer call whose caller reads returned flags clears this word to 0 before the
+/// call; a marked callee writes its post-`ret` ESP here at `ret`; the caller compares it with
+/// its own ESP after the call and traps via `tcir_ret_flags_trap` on mismatch.
+/// machine.rs lays `Context` out so and asserts it.
+pub const RET_FLAGS_ESP_OFF: i64 = -12;
 
 /// Where the per-thread attention bitmask (`Context::attention`, an `AtomicU32`) is from the
 /// state pointer compiled code is given (`Context::cpu`'s address): 8 bytes below it on every

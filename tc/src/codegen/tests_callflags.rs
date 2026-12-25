@@ -609,3 +609,115 @@ fn a_pointer_called_function_reading_flags_fails_the_build() {
     .unwrap();
     assert!(m.read.contains(&ADC), "{m:?}");
 }
+
+/// A call through a discovered table whose targets are lowered and define the read flags is
+/// accepted and marks the call site, its resume PC, and every table target; targets that leave
+/// a read flag undefined, are unlowered, or read entry flags are refused; table calls whose
+/// returned flags are unread get no ESP-mark instrumentation.
+#[test]
+fn flags_from_a_called_table_marks_callees_and_call() {
+    const GOOD: u32 = 0x1060;
+    const BAD: u32 = 0x1070;
+    const UNDEF: u32 = 0x1080;
+    const ENTRY_READ: u32 = 0x1090;
+    const CALLER: u32 = 0x10a0;
+
+    let run = |caller_blocks: &[(u32, &[u8])],
+               targets: &[u32],
+               rust: &[u32]|
+     -> (Result<callflags::Marks, String>, callflags::CallReads) {
+        let code: Code = &[
+            (GOOD, &[(GOOD, &[0xf8, 0xc3])]),                         // clc; ret
+            (BAD, &[(BAD, &[0xf9, 0xc3])]),                           // stc; ret
+            (UNDEF, &[(UNDEF, &[0xb8, 1, 0, 0, 0, 0xc3])]),           // mov eax, 1; ret
+            (ENTRY_READ, &[(ENTRY_READ, &[0x83, 0xd0, 0x00, 0xc3])]), // adc eax, 0; ret
+            (CALLER, caller_blocks),
+        ];
+        let mut state = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.mem.reserve("code".into(), 0x1000, 0x1000);
+        for &(pc, bytes) in code.iter().flat_map(|f| f.1) {
+            state.mem.write_bytes(pc, bytes);
+        }
+        let (blocks, mut part) = module(code, &[], &state.module);
+        part.jump_targets.insert(CALLER, targets.to_vec());
+        let modes = match super::func::flag_modes(&part, &blocks, &Default::default()) {
+            super::flaglive::CallFlags::Readers { entry, ret } => (entry, ret),
+            _ => unreachable!(),
+        };
+        let mut cg = CodeGen::new(&state, false, false, false);
+        cg.ir_call_flags = Some(modes.clone());
+        let mut ir = Ir::default();
+        for f in part.funcs.iter().filter(|f| !rust.contains(&f.entry)) {
+            let r = cg.try_ir(f, &part, &blocks);
+            ir.regions
+                .push(r.unwrap_or_else(|e| panic!("{:x} not lowered: {e:?}", f.entry)));
+        }
+        let image: Vec<u8> = code.iter().flat_map(|f| f.0.to_le_bytes()).collect();
+        let exports: Vec<u32> = code.iter().map(|f| f.0).collect();
+        let res = callflags::marks(
+            &ir,
+            &part,
+            &blocks,
+            &image,
+            &exports,
+            None,
+            &HashMap::new(),
+            cg.ir_call_flags.as_ref(),
+        );
+        (res, modes)
+    };
+
+    // CALLER: call [eax*4 + 0x10e0] (7 bytes); jc +1; ret; ret
+    let call_read_cf: &[(u32, &[u8])] = &[
+        (CALLER, &[0xff, 0x14, 0x85, 0xe0, 0x10, 0, 0]),
+        (CALLER + 7, &[0x72, 0x01]),
+        (CALLER + 9, &[0xc3]),
+        (CALLER + 10, &[0xc3]),
+    ];
+
+    // 1. Accepted: GOOD and BAD both define CF.
+    let (res, (_, ret_modes)) = run(call_read_cf, &[GOOD, BAD], &[]);
+    let m = res.unwrap();
+    assert!(m.returned.contains(&GOOD) && m.returned.contains(&BAD));
+    assert!(ret_modes.contains(&GOOD) && ret_modes.contains(&BAD));
+    assert_eq!(m.pointer_flag_calls, BTreeSet::from([CALLER]));
+    assert_eq!(
+        m.pointer_flag_resumes,
+        BTreeMap::from([(CALLER + 7, CALLER)])
+    );
+    assert_eq!(m.pointer_returned, BTreeSet::from([GOOD, BAD]));
+
+    // 2. Refused: target UNDEF leaves CF undefined.
+    let err = run(call_read_cf, &[GOOD, UNDEF], &[]).0.unwrap_err();
+    assert!(err.contains("0x1080") && err.contains("undefined"), "{err}");
+
+    // 3. Refused: target BAD is not lowered.
+    let err = run(call_read_cf, &[GOOD, BAD], &[BAD]).0.unwrap_err();
+    assert!(
+        err.contains("0x1070") && err.contains("didn't lower"),
+        "{err}"
+    );
+
+    // 4. Refused: target ENTRY_READ reads CF at entry.
+    let err = run(call_read_cf, &[GOOD, ENTRY_READ], &[]).0.unwrap_err();
+    assert!(
+        err.contains("0x1090") && err.contains("read at entry of a pointer-called"),
+        "{err}"
+    );
+
+    // 5. Dead flags after table call: zero pointer_flag_calls / pointer_returned overhead.
+    let call_dead: &[(u32, &[u8])] = &[
+        (CALLER, &[0xff, 0x14, 0x85, 0xe0, 0x10, 0, 0]),
+        (CALLER + 7, &[0xb8, 1, 0, 0, 0, 0xc3]),
+    ];
+    let m = run(call_dead, &[GOOD, BAD], &[]).0.unwrap();
+    assert!(m.pointer_flag_calls.is_empty());
+    assert!(m.pointer_flag_resumes.is_empty());
+    assert!(m.pointer_returned.is_empty());
+}

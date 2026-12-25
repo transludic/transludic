@@ -64,6 +64,10 @@ esp_return_address_popped	1	control word	computed jump
 esp_return_address_popped	1	direct call	jump out of the function
 esp_return_address_popped	1	leaf	jump out of the function
 esp_return_address_popped	1	return flags	computed jump
+flags_from_a_called_table	0	control word	call through a pointer
+flags_from_a_called_table	0	direct call	call
+flags_from_a_called_table	0	direct call	no register result
+flags_from_a_called_table	0	x87 return	call through a pointer, taken as none
 flags_from_one_callee_to_the_next	0	direct call	call
 flags_from_one_callee_to_the_next	2	return flags	reads the caller's
 flags_kept_by_the_callee	0	direct call	call
