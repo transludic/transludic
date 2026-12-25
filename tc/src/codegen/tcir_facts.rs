@@ -189,6 +189,105 @@ fn in_image(image: &[u8], entries: &HashSet<u32>) -> HashSet<u32> {
         .collect()
 }
 
+/// Lowered functions targeted by a direct relative call or jump (`E8`/`E9`/`0F 8x`/`EB`/`7x`)
+/// from bytes outside any lowered instruction in a virtual-address-indexed `image`.
+///
+/// Static discovery can miss functions reached dynamically (such as `atexit` handlers) that run
+/// in the interpreter and still make direct relative calls into lowered functions; recording
+/// their targets in `unseen_direct` keeps return-register, flag, frame, and vector-lane
+/// summaries sound.
+fn in_image_rel(
+    image: &[u8],
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    lowered: &HashSet<u32>,
+    having: &HashMap<u32, Vec<u32>>,
+) -> Vec<u32> {
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    let mut lo = u32::MAX;
+    let mut hi = 0u32;
+    for f in part.funcs.iter().filter(|f| lowered.contains(&f.entry)) {
+        lo = lo.min(f.entry);
+        hi = hi.max(f.entry);
+        for &b in &f.blocks {
+            lo = lo.min(b);
+            hi = hi.max(b);
+            for i in blocks.get(&b).and_then(func::instrs).unwrap_or(&[]) {
+                let s = i.ip.to_addr() as usize;
+                let e = s.saturating_add(i.iced.len());
+                intervals.push((s, e));
+            }
+        }
+    }
+    // Synthetic tests pass a flat slice of 4-byte addresses shorter than any code address.
+    if lo > hi || image.len() <= lo as usize {
+        return Vec::new();
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    let mut out = BTreeSet::new();
+    let mut ip = image.iter().position(|&b| b != 0).unwrap_or(image.len());
+    let mut ci = merged.partition_point(|&(_, e)| e <= ip);
+    while ip < image.len() {
+        if ci < merged.len() && ip >= merged[ci].0 {
+            ip = merged[ci].1;
+            ci += 1;
+            continue;
+        }
+        let target = match image[ip] {
+            0xe8 | 0xe9 if ip + 5 <= image.len() => {
+                let rel = i32::from_le_bytes([
+                    image[ip + 1],
+                    image[ip + 2],
+                    image[ip + 3],
+                    image[ip + 4],
+                ]);
+                Some((ip as u32).wrapping_add(5).wrapping_add(rel as u32))
+            }
+            0x0f if ip + 6 <= image.len() && (0x80..=0x8f).contains(&image[ip + 1]) => {
+                let rel = i32::from_le_bytes([
+                    image[ip + 2],
+                    image[ip + 3],
+                    image[ip + 4],
+                    image[ip + 5],
+                ]);
+                Some((ip as u32).wrapping_add(6).wrapping_add(rel as u32))
+            }
+            0xeb | 0x70..=0x7f if ip + 2 <= image.len() => {
+                let rel = image[ip + 1] as i8 as i32;
+                Some((ip as u32).wrapping_add(2).wrapping_add(rel as u32))
+            }
+            _ => None,
+        };
+        if let Some(t) = target
+            && lo <= t
+            && t <= hi
+        {
+            if lowered.contains(&t) {
+                out.insert(t);
+            }
+            if let Some(owners) = having.get(&t) {
+                for &o in owners {
+                    if lowered.contains(&o) {
+                        out.insert(o);
+                    }
+                }
+            }
+        }
+        ip += 1;
+    }
+    out.into_iter().collect()
+}
+
 /// The incoming flags a Windows function is said to read: the direction flag, and all of them
 /// for one that captures or restores a context. With them, what is said of the x87
 /// stack for the functions Rust mode takes to keep the control word
@@ -370,6 +469,7 @@ impl<'b> Told<'b> {
                 unseen_direct.extend(fs.iter().copied());
             }
         }
+        unseen_direct.extend(in_image_rel(image, part, blocks, &lowered, &having));
         Told {
             sharing: sharing.len(),
             split: &part.split,
@@ -1176,5 +1276,94 @@ mod tests {
         let entries = HashSet::from([0x40_1000, 0x40_2000]);
         assert_eq!(in_image(&image, &entries), HashSet::from([0x40_1000]));
         assert!(in_image(&[], &entries).is_empty());
+    }
+
+    #[test]
+    fn undiscovered_rel_call_marks_unseen_direct() {
+        // Two lowered functions: CALLEE (0x1000) and CALLER (0x1020) which calls CALLEE and
+        // overwrites EBP immediately afterward (so known callers don't need CALLEE's EBP).
+        // An undiscovered function at 0x1080 in `image` (not in `part.funcs`) also has
+        // `call CALLEE` (`E8 rel32`). `Told::new` must add CALLEE to `unseen_direct` so
+        // `fill_body_regs` keeps all of CALLEE's return registers (including EBP) live.
+        const CALLEE: u32 = 0x1000;
+        const CALLER: u32 = 0x1020;
+        const UNDISCOVERED: u32 = 0x1080;
+        let callee_code: &[u8] = &[0xc3]; // ret
+        let mut caller_code = vec![0xe8];
+        caller_code.extend(CALLEE.wrapping_sub(CALLER + 5).to_le_bytes());
+        // xor ebp, ebp; ret (doesn't read EBP returned by CALLEE)
+        caller_code.extend([0x31, 0xed, 0xc3]);
+
+        let mut state = crate::State {
+            module: crate::Module::Windows(crate::WindowsModule {
+                bits: 32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.mem.reserve("code".into(), 0x1000, 0x1000);
+        state.mem.write_bytes(CALLEE, callee_code);
+        state.mem.write_bytes(CALLER, &caller_code);
+        // Undiscovered code at 0x1080: `call CALLEE; ret` — NOT in `part.funcs` or `blocks`.
+        let mut hidden = vec![0xe8];
+        hidden.extend(CALLEE.wrapping_sub(UNDISCOVERED + 5).to_le_bytes());
+        hidden.push(0xc3);
+        state.mem.write_bytes(UNDISCOVERED, &hidden);
+
+        let mut blocks = HashMap::new();
+        let mut funcs = Vec::new();
+        let mut owner = BTreeMap::new();
+        for (entry, bytes) in [(CALLEE, callee_code), (CALLER, caller_code.as_slice())] {
+            let instrs = iced_x86::Decoder::with_ip(32, bytes, entry as u64, 0)
+                .into_iter()
+                .map(|iced| crate::Instr {
+                    ip: state.module.local_addr(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+            blocks.insert(
+                entry,
+                Block {
+                    name: None,
+                    ty: crate::BlockType::Instrs(instrs),
+                },
+            );
+            owner.insert(entry, entry);
+            funcs.push(super::super::func::Func {
+                entry,
+                blocks: BTreeSet::from([entry]),
+            });
+        }
+        let part = Partition {
+            jump_targets: HashMap::new(),
+            emitted_blocks: blocks.len(),
+            funcs,
+            owner,
+            split: HashMap::new(),
+        };
+        let cg = super::super::CodeGen::new(&state, false, false, false);
+        let mut ir = Ir::default();
+        for f in &part.funcs {
+            ir.regions
+                .push(cg.try_ir(f, &part, &blocks).expect("lowered"));
+        }
+        let slots = HashMap::new();
+        let told = Told::new(&ir, &part, &blocks, &state.mem.bytes, &[], &slots);
+        assert!(
+            told.unseen_direct.contains(&CALLEE),
+            "undiscovered E8 rel32 call at 0x1080 must mark CALLEE in unseen_direct"
+        );
+        assert!(
+            !told.unseen_direct.contains(&CALLER),
+            "CALLER has no unseen direct call"
+        );
+        let facts = told.analyze(&ir, RULE.1, RULE.2).0;
+        let mut bodies = crate::llvm::BodyFacts::default();
+        told.fill_body_regs(&facts, &mut bodies, Some(CALLER));
+        assert!(
+            !bodies.ret_regs.contains_key(&CALLEE),
+            "CALLEE must keep all return registers live (omitted from narrowed ret_regs)"
+        );
     }
 }

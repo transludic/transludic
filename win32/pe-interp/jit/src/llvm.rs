@@ -2267,15 +2267,20 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "  {me} = zext i1 {any} to i32");
                     }
                     Op::Bin(bo, x, y) => {
+                        let has_folded = self.fold.i32_loads.contains_key(&(v, *x))
+                            || self.fold.i32_loads.contains_key(&(v, *y));
                         // Stay in one SSA scope. An outlined suffix may have
                         // the incremented index as an input but not its base.
-                        if *bo == Bin::Mul
+                        if !has_folded
+                            && *bo == Bin::Mul
                             && start == 0
                             && self.tc.is_some()
                             && self.fast.is_empty()
                             && self.copy_flags.is_none()
                             && let Some((base, stride, op)) =
                                 reduce::neighbor_product(&b.ops[..end], &mut products, *x, *y)
+                            && !self.fold.skip.contains(&(base as usize))
+                            && !self.fold.skip.contains(&(stride as usize))
                         {
                             let (base, stride) = (self.val(base), self.val(stride));
                             let _ = writeln!(
@@ -2284,8 +2289,10 @@ impl Lx<'_> {
                             );
                             break 'op;
                         }
-                        if let Some((m, index)) = mask
+                        if !has_folded
+                            && let Some((m, index)) = mask
                             && v == m as usize
+                            && !self.fold.skip.contains(&(index as usize))
                         {
                             let bit = self.val(index);
                             let _ = writeln!(
@@ -2299,7 +2306,8 @@ impl Lx<'_> {
                         // unsigned integers in this test. Set the low bits of
                         // the left span to accept the entire equal-count bucket.
                         // Keep the actual shifts for live results and CMP flags.
-                        if *bo == Bin::GeU
+                        if !has_folded
+                            && *bo == Bin::GeU
                             && self.grow.is_some()
                             && start == 0
                             && self.fast.is_empty()
@@ -2309,6 +2317,8 @@ impl Lx<'_> {
                             && shift == other
                             && let Op::Const(n @ 1..=31) = b.ops[s as usize]
                             && matches!(b.ops[t as usize], Op::Const(k) if k == n)
+                            && !self.fold.skip.contains(&(a as usize))
+                            && !self.fold.skip.contains(&(z as usize))
                         {
                             let (a, z, mask) = (self.val(a), self.val(z), (1u32 << n) - 1);
                             let _ = writeln!(
@@ -2319,13 +2329,15 @@ impl Lx<'_> {
                         }
                         // A promoted callback has to preserve the whole flags
                         // word across the next cache probe and possible miss.
-                        if self.callback_body
+                        if !has_folded
+                            && self.callback_body
                             && self.integer_leaf
                             && *bo == Bin::Or
                             && start == 0
                             && self.fast.is_empty()
                             && self.copy_flags.is_none()
                             && let Some(byte) = leaf::byte_flags(&b.ops, *x, *y)
+                            && !self.fold.skip.contains(&(byte as usize))
                         {
                             let byte = self.val(byte);
                             let _ = writeln!(
@@ -2334,9 +2346,12 @@ impl Lx<'_> {
                             );
                             break 'op;
                         }
-                        if self.integer_leaf
+                        if !has_folded
+                            && self.integer_leaf
                             && *bo == Bin::Ne
                             && let Some((kind, a, b)) = leaf::overflow(&b.ops, *x, *y)
+                            && !self.fold.skip.contains(&(a as usize))
+                            && !self.fold.skip.contains(&(b as usize))
                         {
                             let (a, b) = (self.val(a), self.val(b));
                             let _ = writeln!(
@@ -2345,7 +2360,8 @@ impl Lx<'_> {
                             );
                             break 'op;
                         }
-                        if *bo == Bin::Or
+                        if !has_folded
+                            && *bo == Bin::Or
                             && self.tc.is_some()
                             && self.fast.is_empty()
                             && self.copy_flags.is_none()
@@ -2358,7 +2374,8 @@ impl Lx<'_> {
                         }
                     let (xv, yv) = (*x, *y);
                     let y = self.val(yv);
-                    if self.grow.is_some()
+                    if !has_folded
+                        && self.grow.is_some()
                         && *bo == Bin::Or
                         && self.fast.is_empty()
                         && self.copy_flags.is_none()
