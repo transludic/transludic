@@ -157,7 +157,11 @@ pub(super) fn fp_predicate(ops: &[Op], cmp: usize, cond: V) -> Option<&'static s
 
 /// Find the most recent FP compare in `ops[start..cond]` whose status bits
 /// uniquely determine `cond != 0`, returning `(cmp_idx, llvm_fcmp_predicate)`.
-pub(super) fn find_fp_predicate(ops: &[Op], start: usize, cond: V) -> Option<(usize, &'static str)> {
+pub(super) fn find_fp_predicate(
+    ops: &[Op],
+    start: usize,
+    cond: V,
+) -> Option<(usize, &'static str)> {
     let limit = (cond as usize).min(ops.len());
     for cmp in (start..limit).rev() {
         if matches!(
@@ -180,7 +184,9 @@ pub(super) fn conversion(op: &Op) -> bool {
 
 /// Arithmetic assumes nearest at ABI boundaries. Conversions must honor
 /// the actual incoming RC, including when a saved word is restored.
-pub(super) fn rounding(r: &Region) -> HashMap<(usize, usize), Option<u32>> {
+/// Non-start entry blocks may be entered with any RC, so every entry block
+/// beyond block 0 (and block 0 of a split chunk) starts with an unknown mode.
+pub(super) fn rounding(r: &Region, entries: &[usize]) -> HashMap<(usize, usize), Option<u32>> {
     let mut modes = HashMap::new();
     if !r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
         matches!(
@@ -194,14 +200,19 @@ pub(super) fn rounding(r: &Region) -> HashMap<(usize, usize), Option<u32>> {
     }) {
         return modes;
     }
-    propagate(r, false, &mut modes);
+    propagate(r, false, entries, &mut modes);
     if r.blocks.iter().flat_map(|b| &b.ops).any(conversion) {
-        propagate(r, true, &mut modes);
+        propagate(r, true, entries, &mut modes);
     }
     modes
 }
 
-fn propagate(r: &Region, conversions: bool, modes: &mut HashMap<(usize, usize), Option<u32>>) {
+fn propagate(
+    r: &Region,
+    conversions: bool,
+    entries: &[usize],
+    modes: &mut HashMap<(usize, usize), Option<u32>>,
+) {
     const RC: u32 = 0xc00;
     let nearest = Bits(0, RC);
     let entry = if conversions {
@@ -210,8 +221,29 @@ fn propagate(r: &Region, conversions: bool, modes: &mut HashMap<(usize, usize), 
         nearest
     };
     let mut incoming = vec![None; r.blocks.len()];
-    let mut work = vec![0];
-    incoming[0] = Some(entry);
+    let mut work = Vec::new();
+    let seed = |b: usize, incoming: &mut [Option<Bits>], work: &mut Vec<usize>| {
+        if b >= incoming.len() {
+            return;
+        }
+        let init = if b == 0 && !r.split {
+            entry
+        } else {
+            Bits::default()
+        };
+        let joined = incoming[b].map_or(init, |old| Bits(old.0 & init.0, old.1 & init.1));
+        if incoming[b] != Some(joined) {
+            incoming[b] = Some(joined);
+            work.push(b);
+        }
+    };
+    if entries.is_empty() {
+        seed(0, &mut incoming, &mut work);
+    } else {
+        for &b in entries {
+            seed(b, &mut incoming, &mut work);
+        }
+    }
     while let Some(i) = work.pop() {
         let mut cw = incoming[i].unwrap();
         let ops = &r.blocks[i].ops;

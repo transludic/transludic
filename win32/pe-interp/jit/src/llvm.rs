@@ -6410,7 +6410,8 @@ fn emit_with<'a>(
         _ => None,
     };
     let r = divided.as_ref().map_or(r, |(_, copy)| copy);
-    let modes = predicate::rounding(r);
+    let entry_blocks: Vec<usize> = incoming.keys().copied().collect();
+    let modes = predicate::rounding(r, &entry_blocks);
     let lo16 = live_lo16(r);
     let f32_plan = depths
         .filter(|_| tc.is_some())
