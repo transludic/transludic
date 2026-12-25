@@ -190,6 +190,8 @@ mod tests_glyph_cp;
 #[cfg(test)]
 mod tests_memory_dib;
 #[cfg(test)]
+mod tests_meta_random_rgn;
+#[cfg(test)]
 mod tests_patblt;
 #[cfg(test)]
 mod tests_pattern_brush;

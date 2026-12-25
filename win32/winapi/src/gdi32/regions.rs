@@ -7,7 +7,7 @@ use runtime::Context;
 
 use crate::{
     Ptr, RECT,
-    gdi32::{self, HDC, HGDIOBJ, Object},
+    gdi32::{self, HGDIOBJ, Object},
     region::{Region, RgnOp},
 };
 
@@ -102,6 +102,17 @@ pub fn CombineRgn(
         *d = result;
     }
     kind
+}
+
+/// Wine: dlls/win32u/region.c NtGdiEqualRgn: TRUE when both handles are regions with identical
+/// canonical rectangle sets; FALSE if either is not a region or they differ.
+#[win32_derive::dllexport]
+pub fn EqualRgn(_ctx: &mut Context, hrgn1: HRGN, hrgn2: HRGN) -> bool {
+    let gdi = gdi32::lock();
+    match (gdi.objects.get(hrgn1), gdi.objects.get(hrgn2)) {
+        (Some(Object::Region(r1)), Some(Object::Region(r2))) => r1 == r2,
+        _ => false,
+    }
 }
 
 /// Wine: dlls/win32u/region.c NtGdiGetRegionData: 0 for a handle that isn't a region; the
