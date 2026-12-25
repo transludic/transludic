@@ -172,6 +172,8 @@ mod tests_display_fixes;
 #[cfg(test)]
 mod tests_enum_display_settings;
 #[cfg(test)]
+mod tests_flash_invert_wait;
+#[cfg(test)]
 mod tests_foreground_lock;
 #[cfg(test)]
 mod tests_frame_control_rgn;
@@ -397,6 +399,10 @@ mod tests_civ4_user32;
 mod tests_clipboard_destroy_c18;
 #[cfg(test)]
 mod tests_clipboard_extra;
+#[cfg(test)]
+mod tests_close_window;
+#[cfg(test)]
+mod tests_copy_icon;
 #[cfg(test)]
 mod tests_copy_icon_c16;
 #[cfg(test)]

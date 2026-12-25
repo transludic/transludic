@@ -37,6 +37,8 @@ pub use unimpl::*;
 mod errtext_wine;
 mod mmio_wine;
 pub use mmio_wine::*;
+mod mci_err;
+pub use mci_err::*;
 mod nodev;
 pub use nodev::*;
 
@@ -55,6 +57,10 @@ mod tests_mcistring;
 #[cfg(test)]
 #[path = "tests_mci_sysinfo.rs"]
 mod tests_mci_sysinfo;
+
+#[cfg(test)]
+#[path = "tests_midi_in.rs"]
+mod tests_midi_in;
 
 #[cfg(test)]
 #[path = "tests_sndplaysound.rs"]

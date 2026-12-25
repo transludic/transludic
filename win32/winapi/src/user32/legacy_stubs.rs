@@ -1,13 +1,4 @@
 // provenance-begin: wine-data/fact dlls/user32/user32.spec (export names, argument counts) (borderline: see plans/PROVENANCE_INVENTORY.md)
-//! user32 functions only id Tech 4's statically linked MFC tools reach (menus, scroll bars, DDE,
-//! help): reported and failed (or succeeded where doing nothing is right). Prey's engine imports
-//! them; the game never opens the tools.
-
-use runtime::Context;
-
-#[win32_derive::dllexport]
-pub fn CloseWindow(_ctx: &mut Context, a0: u32) -> u32 {
-    crate::unimplemented_call!("user32!CloseWindow", 0x1u32, a0)
-}
-
+//! Formerly held unimplemented_call! stubs for id Tech 4's statically linked MFC tools;
+//! all remaining stubs have been replaced by real implementations.
 // provenance-end
