@@ -249,11 +249,14 @@ fn duplicate_token_impersonation_level_check() {
     let mut ctx = crate::test_util::context();
     ctx.thread_id = 0x7c42;
     let tok_out = 0x2000;
+    let info_buf = 0x2010;
+    let ret_len = 0x2020;
 
-    // Primary token can be duplicated to SecurityIdentification (1).
+    // Primary token can be duplicated to SecurityIdentification (1); gets its own handle.
     assert!(DuplicateToken(&mut ctx, TOKEN_HANDLE, 1, tok_out));
     let dup = ctx.memory.read::<u32>(tok_out);
-    assert_eq!(dup, THREAD_TOKEN_HANDLE);
+    assert_ne!(dup, 0);
+    assert_ne!(dup, TOKEN_HANDLE);
 
     // L21: Elevating an impersonation token above its source level (1 -> 2) MUST fail with
     // ERROR_BAD_IMPERSONATION_LEVEL (1346), matching Wine server/token.c.
@@ -261,12 +264,91 @@ fn duplicate_token_impersonation_level_check() {
     assert!(!DuplicateToken(&mut ctx, dup, 2, tok_out));
     assert_eq!(crate::kernel32::last_error(), 1346);
 
-    // Same or lower level (1 -> 1, 1 -> 0) succeeds.
+    // Same or lower level (1 -> 1, 1 -> 0) succeeds and yields distinct handles.
     assert!(DuplicateToken(&mut ctx, dup, 1, tok_out));
+    let dup1 = ctx.memory.read::<u32>(tok_out);
+    assert_ne!(dup1, dup);
     assert!(DuplicateToken(&mut ctx, dup, 0, tok_out));
+    let dup0 = ctx.memory.read::<u32>(tok_out);
+    assert_ne!(dup0, dup1);
 
     // Invalid level (> 3) fails with ERROR_BAD_IMPERSONATION_LEVEL (1346).
     crate::kernel32::set_last_error(0);
     assert!(!DuplicateToken(&mut ctx, TOKEN_HANDLE, 4, tok_out));
     assert_eq!(crate::kernel32::last_error(), 1346);
+
+    // W2: ImpersonateSelf(2) -> OpenThreadToken(h) -> DuplicateToken(h, 1) -> DuplicateToken(h, 2)
+    // MUST succeed because each token has its own handle and level, not shared per thread!
+    assert!(token::ImpersonateSelf(&mut ctx, 2));
+    assert!(OpenThreadToken(&mut ctx, 0xffff_fffe, 8, true, tok_out));
+    let h = ctx.memory.read::<u32>(tok_out);
+    assert!(DuplicateToken(&mut ctx, h, 1, tok_out));
+    let h_low = ctx.memory.read::<u32>(tok_out);
+    assert_ne!(h_low, h);
+    assert!(
+        DuplicateToken(&mut ctx, h, 2, tok_out),
+        "duplicating h at level 2 after duplicating h at level 1 must succeed"
+    );
+    let h_same = ctx.memory.read::<u32>(tok_out);
+    assert_ne!(h_same, h_low);
+
+    // W2: bad output pointer fails with ERROR_NOACCESS without mutating h's level.
+    crate::kernel32::set_last_error(0);
+    assert!(!DuplicateToken(&mut ctx, h, 1, 0x100));
+    assert_eq!(crate::kernel32::last_error(), 998);
+    assert!(token::GetTokenInformation(
+        &mut ctx, h, 9, info_buf, 4, ret_len
+    ));
+    assert_eq!(ctx.memory.read::<u32>(info_buf), 2);
+
+    // W2: cross-thread level preservation: a level-3 token created on thread A keeps level 3 on thread B.
+    assert!(DuplicateToken(&mut ctx, TOKEN_HANDLE, 3, tok_out));
+    let h_deleg = ctx.memory.read::<u32>(tok_out);
+    ctx.thread_id = 0x7c99;
+    assert!(token::GetTokenInformation(
+        &mut ctx, h_deleg, 9, info_buf, 4, ret_len
+    ));
+    assert_eq!(ctx.memory.read::<u32>(info_buf), 3);
+    assert!(DuplicateToken(&mut ctx, h_deleg, 3, tok_out));
+    let h_deleg2 = ctx.memory.read::<u32>(tok_out);
+
+    // Clean up handles and verify closed handle is rejected.
+    for handle in [dup, dup1, dup0, h, h_low, h_same, h_deleg, h_deleg2] {
+        assert!(crate::kernel32::CloseHandle(
+            &mut ctx,
+            crate::HANDLE::from_raw(handle)
+        ));
+    }
+    assert!(!token::GetTokenInformation(
+        &mut ctx, h, 8, info_buf, 4, ret_len
+    ));
+    assert_eq!(crate::kernel32::last_error(), 6);
+
+    ctx.thread_id = 0x7c42;
+    assert!(token::RevertToSelf(&mut ctx));
+}
+
+#[test]
+fn create_well_known_sid_validates_domain_first() {
+    let mut ctx = crate::test_util::context();
+    let bad_sid = 0x2000;
+    let out_sid = 0x2100;
+    let cb_sid = 0x2200;
+    // Invalid SID revision (0 instead of 1).
+    crate::guest::write_bytes(&mut ctx.memory, bad_sid, &[0u8; 16]);
+
+    // W14: Wine CreateWellKnownSid checks `domain && !IsValidSid(domain)` up front for EVERY type
+    // (including non-domain types like WinWorldSid = 1) and returns ERROR_INVALID_PARAMETER (87).
+    for sid_ty in [1u32, 26, 38] {
+        ctx.memory.write::<u32>(cb_sid, 64);
+        crate::kernel32::set_last_error(0);
+        assert!(!sid::CreateWellKnownSid(
+            &mut ctx, sid_ty, bad_sid, out_sid, cb_sid
+        ));
+        assert_eq!(
+            crate::kernel32::last_error(),
+            87,
+            "bad domain SID must return ERROR_INVALID_PARAMETER for type {sid_ty}"
+        );
+    }
 }

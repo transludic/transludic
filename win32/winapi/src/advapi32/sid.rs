@@ -540,7 +540,7 @@ pub fn CreateWellKnownSid(
         set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let Some(cb_bytes) = crate::guest::bytes(&ctx.memory, cbSid, 4) else {
+    let Some(cb_bytes) = crate::guest::user_bytes(&ctx.memory, cbSid, 4) else {
         crate::guest::bad_pointer("CreateWellKnownSid", cbSid);
         set_last_error(crate::guest::ERROR_NOACCESS);
         return false;
@@ -551,6 +551,49 @@ pub fn CreateWellKnownSid(
         cb_bytes.get(2).copied().unwrap_or(0),
         cb_bytes.get(3).copied().unwrap_or(0),
     ]) as usize;
+
+    // Wine: dlls/kernelbase/security.c CreateWellKnownSid checks `domain && !IsValidSid(domain)`
+    // up front for EVERY WellKnownSidType and returns ERROR_INVALID_PARAMETER (87).
+    let parsed_domain: Option<([u8; 6], Vec<u32>)> = if DomainSid != 0 {
+        let Some(head) = crate::guest::user_bytes(&ctx.memory, DomainSid, 8) else {
+            crate::guest::bad_pointer("CreateWellKnownSid", DomainSid);
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        };
+        let cnt = head.get(1).copied().unwrap_or(0) as usize;
+        if head.first().copied() != Some(SID_REVISION) || cnt > SID_MAX_SUB_AUTHORITIES {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        let total = 8usize.saturating_add(cnt.saturating_mul(4));
+        let Some(all) = crate::guest::user_bytes(&ctx.memory, DomainSid, total) else {
+            crate::guest::bad_pointer("CreateWellKnownSid", DomainSid);
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        };
+        let authority = [
+            all.get(2).copied().unwrap_or(0),
+            all.get(3).copied().unwrap_or(0),
+            all.get(4).copied().unwrap_or(0),
+            all.get(5).copied().unwrap_or(0),
+            all.get(6).copied().unwrap_or(0),
+            all.get(7).copied().unwrap_or(0),
+        ];
+        let mut subs = Vec::with_capacity(cnt.saturating_add(1));
+        for i in 0..cnt {
+            let off = 8usize.saturating_add(i.saturating_mul(4));
+            let sub = u32::from_le_bytes([
+                all.get(off).copied().unwrap_or(0),
+                all.get(off.saturating_add(1)).copied().unwrap_or(0),
+                all.get(off.saturating_add(2)).copied().unwrap_or(0),
+                all.get(off.saturating_add(3)).copied().unwrap_or(0),
+            ]);
+            subs.push(sub);
+        }
+        Some((authority, subs))
+    } else {
+        None
+    };
 
     // Wine: dlls/kernelbase/security.c WellKnownSids & WellKnownRids
     let bytes = match WellKnownSidType {
@@ -593,7 +636,11 @@ pub fn CreateWellKnownSid(
         36 => encode_sid(5, &[32, 555]), // WinBuiltinRemoteDesktopUsersSid
         37 => encode_sid(5, &[32, 556]), // WinBuiltinNetworkConfigurationOperatorsSid
         38..=50 => {
-            if DomainSid == 0 {
+            let Some((authority, mut subs)) = parsed_domain else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return false;
+            };
+            if subs.len() >= SID_MAX_SUB_AUTHORITIES {
                 set_last_error(ERROR_INVALID_PARAMETER);
                 return false;
             }
@@ -612,39 +659,6 @@ pub fn CreateWellKnownSid(
                 49 => 520, // WinAccountPolicyAdminsSid
                 _ => 553,  // WinAccountRasAndIasServersSid (50)
             };
-            let Some(head) = crate::guest::bytes(&ctx.memory, DomainSid, 8) else {
-                set_last_error(ERROR_INVALID_SID);
-                return false;
-            };
-            let cnt = head.get(1).copied().unwrap_or(0) as usize;
-            if head.first().copied() != Some(SID_REVISION) || cnt >= SID_MAX_SUB_AUTHORITIES {
-                set_last_error(ERROR_INVALID_SID);
-                return false;
-            }
-            let total = 8usize.saturating_add(cnt.saturating_mul(4));
-            let Some(all) = crate::guest::bytes(&ctx.memory, DomainSid, total) else {
-                set_last_error(ERROR_INVALID_SID);
-                return false;
-            };
-            let authority = [
-                all.get(2).copied().unwrap_or(0),
-                all.get(3).copied().unwrap_or(0),
-                all.get(4).copied().unwrap_or(0),
-                all.get(5).copied().unwrap_or(0),
-                all.get(6).copied().unwrap_or(0),
-                all.get(7).copied().unwrap_or(0),
-            ];
-            let mut subs = Vec::with_capacity(cnt.saturating_add(1));
-            for i in 0..cnt {
-                let off = 8usize.saturating_add(i.saturating_mul(4));
-                let sub = u32::from_le_bytes([
-                    all.get(off).copied().unwrap_or(0),
-                    all.get(off.saturating_add(1)).copied().unwrap_or(0),
-                    all.get(off.saturating_add(2)).copied().unwrap_or(0),
-                    all.get(off.saturating_add(3)).copied().unwrap_or(0),
-                ]);
-                subs.push(sub);
-            }
             subs.push(rid);
             encode_sid_with_authority(authority, &subs)
         }

@@ -2409,10 +2409,8 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
 
 /// The process token (OpenProcessToken): always a primary token (`TokenPrimary`).
 pub(crate) const TOKEN_HANDLE: u32 = 0x7ec0_0001;
-/// An impersonation token handle returned by `OpenThreadToken` / `DuplicateToken`.
-/// Uses `0xffff_fffd` (`-3`, accepted by `kernel32::CloseHandle` via `always_open`), distinct from
-/// `TOKEN_HANDLE` and the NT pseudo-tokens `-4`, `-5`, `-6`.
-pub(crate) const THREAD_TOKEN_HANDLE: u32 = 0xffff_fffd;
+
+pub(crate) use token::close_token;
 
 // provenance: wine-informed dlls/kernelbase/security.c OpenThreadToken
 // Wine: dlls/kernelbase/security.c OpenThreadToken (NtOpenThreadToken: STATUS_NO_TOKEN without impersonation); server/token.c open_token (an anonymous impersonation token: STATUS_CANT_OPEN_ANONYMOUS); dlls/advapi32/tests/security.c test_AccessCheck, test_impersonation_level
@@ -2443,12 +2441,14 @@ pub fn OpenThreadToken(
         }
         Some(level) => level,
     };
-    token::set_impersonation_handle_level(ctx.thread_id, level);
-    if !crate::guest::write_user(
-        &mut ctx.memory,
-        TokenHandle,
-        &THREAD_TOKEN_HANDLE.to_le_bytes(),
-    ) {
+    if TokenHandle == 0 || crate::guest::user_bytes(&ctx.memory, TokenHandle, 4).is_none() {
+        crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return false;
+    }
+    let handle = token::alloc_token(Some(level));
+    if !crate::guest::write_user(&mut ctx.memory, TokenHandle, &handle.to_le_bytes()) {
+        token::close_token(handle);
         crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
@@ -2497,16 +2497,14 @@ pub fn DuplicateToken(
         crate::kernel32::set_last_error(ERROR_BAD_IMPERSONATION_LEVEL);
         return false;
     }
-    crate::faked::faked!(
-        "advapi32",
-        "DuplicateToken: returns a shared impersonation token handle whose level is tracked per thread (Wine creates a distinct token object per call)"
-    );
-    token::set_impersonation_handle_level(ctx.thread_id, ImpersonationLevel);
-    if !crate::guest::write_user(
-        &mut ctx.memory,
-        DuplicateTokenHandle,
-        &THREAD_TOKEN_HANDLE.to_le_bytes(),
-    ) {
+    if crate::guest::user_bytes(&ctx.memory, DuplicateTokenHandle, 4).is_none() {
+        crate::guest::bad_pointer("DuplicateToken", DuplicateTokenHandle);
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return false;
+    }
+    let handle = token::alloc_token(Some(ImpersonationLevel));
+    if !crate::guest::write_user(&mut ctx.memory, DuplicateTokenHandle, &handle.to_le_bytes()) {
+        token::close_token(handle);
         crate::guest::bad_pointer("DuplicateToken", DuplicateTokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
@@ -2657,19 +2655,19 @@ pub fn IsValidSecurityDescriptor(ctx: &mut Context, pSecurityDescriptor: u32) ->
     ctx.memory.read::<u8>(pSecurityDescriptor) == 1 // SECURITY_DESCRIPTOR_REVISION
 }
 
-/// AccessCheck: everything asked for is granted (the user is an administrator). An access
-/// mask with generic rights still in it is ERROR_GENERIC_NOT_MAPPED (1360). Per Wine
-/// `server/token.c`, when the security descriptor has no DACL (or a NULL DACL), every requested
-/// mask (including 0 and ACCESS_SYSTEM_SECURITY) is granted; when a DACL is present,
-/// DesiredAccess == 0 sets ERROR_ACCESS_DENIED (5) and ACCESS_SYSTEM_SECURITY sets
-/// ERROR_PRIVILEGE_NOT_HELD (1314). MAXIMUM_ALLOWED grants GenericMapping->GenericAll.
+/// AccessCheck: validates the security descriptor (revision, owner, group) and token
+/// (impersonation token above SecurityAnonymous) per Wine `server/token.c`, rejects unmapped
+/// generic bits with `ERROR_GENERIC_NOT_MAPPED` (1360), then grants access under our single
+/// administrator model. When a DACL is present, `DesiredAccess == 0` sets `ERROR_ACCESS_DENIED`
+/// (5) and `ACCESS_SYSTEM_SECURITY` sets `ERROR_PRIVILEGE_NOT_HELD` (1314). `MAXIMUM_ALLOWED`
+/// grants `GenericMapping->GenericAll`.
 // provenance: wine-informed dlls/ntdll/sec.c NtAccessCheck
-// Wine: dlls/kernelbase/security.c AccessCheck; server/token.c token_access_check; dlls/advapi32/tests/security.c test_AccessCheck
+// Wine: dlls/kernelbase/security.c AccessCheck; server/token.c access_check, token_access_check; dlls/advapi32/tests/security.c test_AccessCheck
 #[win32_derive::dllexport]
 pub fn AccessCheck(
     ctx: &mut Context,
     pSecurityDescriptor: u32,
-    _ClientToken: u32,
+    ClientToken: u32,
     DesiredAccess: u32,
     GenericMapping: u32,
     _PrivilegeSet: u32,
@@ -2677,41 +2675,87 @@ pub fn AccessCheck(
     GrantedAccess: u32,
     AccessStatus: u32,
 ) -> bool {
-    const ERROR_GENERIC_NOT_MAPPED: u32 = 1360;
+    const ERROR_NO_IMPERSONATION_TOKEN: u32 = 1309;
     const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    const ERROR_INVALID_SECURITY_DESCR: u32 = 1338;
+    const ERROR_BAD_IMPERSONATION_LEVEL: u32 = 1346;
+    const ERROR_GENERIC_NOT_MAPPED: u32 = 1360;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     const SE_DACL_PRESENT: u16 = 0x0004;
+
+    // Wine: server/token.c DECL_HANDLER(access_check) validates the SD first (NULL or invalid
+    // revision -> STATUS_ACCESS_VIOLATION -> ERROR_NOACCESS = 998), leaving outputs untouched.
+    if pSecurityDescriptor == 0 {
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
+    let Some(raw) = crate::guest::user_bytes(&ctx.memory, pSecurityDescriptor, 20) else {
+        crate::guest::bad_pointer("AccessCheck", pSecurityDescriptor);
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    };
+    let rev = raw.first().copied().unwrap_or(0);
+    if rev != 1 {
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
+    let control = u16::from_le_bytes([
+        raw.get(2).copied().unwrap_or(0),
+        raw.get(3).copied().unwrap_or(0),
+    ]);
+    let owner = u32::from_le_bytes([
+        raw.get(4).copied().unwrap_or(0),
+        raw.get(5).copied().unwrap_or(0),
+        raw.get(6).copied().unwrap_or(0),
+        raw.get(7).copied().unwrap_or(0),
+    ]);
+    let group = u32::from_le_bytes([
+        raw.get(8).copied().unwrap_or(0),
+        raw.get(9).copied().unwrap_or(0),
+        raw.get(10).copied().unwrap_or(0),
+        raw.get(11).copied().unwrap_or(0),
+    ]);
+    let dacl = u32::from_le_bytes([
+        raw.get(16).copied().unwrap_or(0),
+        raw.get(17).copied().unwrap_or(0),
+        raw.get(18).copied().unwrap_or(0),
+        raw.get(19).copied().unwrap_or(0),
+    ]);
+
+    // Wine: server/token.c DECL_HANDLER(access_check) requires an impersonation token above
+    // SecurityAnonymous; a primary token fails with ERROR_NO_IMPERSONATION_TOKEN (1309).
+    match token::resolve_token(ctx, ClientToken) {
+        Err(e) => {
+            crate::kernel32::set_last_error(e);
+            return false;
+        }
+        Ok(None) => {
+            crate::kernel32::set_last_error(ERROR_NO_IMPERSONATION_TOKEN);
+            return false;
+        }
+        Ok(Some(0)) => {
+            crate::kernel32::set_last_error(ERROR_BAD_IMPERSONATION_LEVEL);
+            return false;
+        }
+        Ok(Some(_)) => {}
+    }
 
     if DesiredAccess & 0xf000_0000 != 0 {
         crate::kernel32::set_last_error(ERROR_GENERIC_NOT_MAPPED);
         return false;
     }
+    // Wine: server/token.c token_access_check requires both owner and primary group on the SD.
+    if owner == 0 || group == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_SECURITY_DESCR);
+        return false;
+    }
+
     crate::faked::faked!(
         "advapi32",
         "AccessCheck: grants every access asked for without evaluating DACL ACEs (the user is an administrator)"
     );
-    let has_dacl = if pSecurityDescriptor != 0 {
-        let Some(raw) = crate::guest::user_bytes(&ctx.memory, pSecurityDescriptor, 20) else {
-            crate::guest::bad_pointer("AccessCheck", pSecurityDescriptor);
-            crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
-            return false;
-        };
-        let rev = raw.first().copied().unwrap_or(0);
-        let control = u16::from_le_bytes([
-            raw.get(2).copied().unwrap_or(0),
-            raw.get(3).copied().unwrap_or(0),
-        ]);
-        let dacl = u32::from_le_bytes([
-            raw.get(16).copied().unwrap_or(0),
-            raw.get(17).copied().unwrap_or(0),
-            raw.get(18).copied().unwrap_or(0),
-            raw.get(19).copied().unwrap_or(0),
-        ]);
-        rev == 1 && (control & SE_DACL_PRESENT != 0) && dacl != 0
-    } else {
-        false
-    };
+    let has_dacl = (control & SE_DACL_PRESENT != 0) && dacl != 0;
 
     let generic_all = || -> u32 {
         if GenericMapping != 0 {
