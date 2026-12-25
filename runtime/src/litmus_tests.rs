@@ -152,7 +152,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         "win32/pe-interp/jit/src/llvm.rs",
-        "Op::Fence => {\n                    let _ = writeln!(self.body, \"  fence seq_cst\");",
+        "Op::Fence => {\n                        let _ = writeln!(self.body, \"  fence seq_cst\");",
         "tc IR mfence: dmb ish",
     ),
     (
