@@ -205,9 +205,16 @@ fn revoke_ended(ctx: &mut Context) {
         if let Some(filter) = apartments(|a| a.filters.remove(&apartment)) {
             crate::ole32_inproc::call_method(ctx, filter, 2, &[]);
         }
-        let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(map) = g.as_mut() {
-            map.remove(&apartment);
+        let locks = {
+            let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_mut().and_then(|map| map.remove(&apartment))
+        };
+        if let Some(locks) = locks {
+            for (punk, count) in locks {
+                for _ in 0..count {
+                    guest_method(ctx, punk, 2, &[]);
+                }
+            }
         }
     }
 }
@@ -255,10 +262,22 @@ pub fn CoRegisterMessageFilter(
     S_OK
 }
 
-/// A thread exits (kernel32 exit_thread): it leaves its apartment however many
-/// CoInitialize(Ex) calls it made, and an apartment that ends with it is revoked.
+static ERRORINFO_THREAD_EXIT: std::sync::OnceLock<fn(&mut Context)> = std::sync::OnceLock::new();
+
+/// Register oleaut32's per-thread `IErrorInfo` teardown callback so `ole32::thread_exiting`
+/// releases any active error object on thread exit without a reverse crate dependency.
+pub fn register_errorinfo_thread_exit(f: fn(&mut Context)) {
+    let _ = ERRORINFO_THREAD_EXIT.set(f);
+}
+
+/// A thread exits (kernel32 exit_thread): it releases any per-thread error info, leaves its
+/// apartment however many CoInitialize(Ex) calls it made, and an apartment that ends with it
+/// is revoked.
 // Wine: dlls/combase/combase.c DllMain DLL_THREAD_DETACH, com_cleanup_tlsdata (apartment_release)
-pub(crate) fn thread_exiting(ctx: &mut Context) {
+pub fn thread_exiting(ctx: &mut Context) {
+    if let Some(f) = ERRORINFO_THREAD_EXIT.get() {
+        f(ctx);
+    }
     apartments(|a| {
         if let Some((_, inits)) = a.threads.get_mut(&ctx.thread_id) {
             *inits = 1;
@@ -276,8 +295,8 @@ pub(crate) fn thread_exiting(ctx: &mut Context) {
 /// The count is the thread's own, apart from the apartment's: CoUninitialize doesn't undo it.
 // Wine: dlls/ole32/ole2.c OleInitialize (COM_CurrentInfo()->ole_inits). On the process's first,
 // Wine also starts the OLE clipboard, drag and drop and shared menus. The OLE clipboard
-// (ole32_clip.rs) needs no start (no clipboard window: issue 1411); drag and drop and shared
-// menus don't exist in winapi yet.
+// (ole32_clip.rs) and drag and drop (ole32/dragdrop.rs) need no upfront start; shared menus
+// don't exist in winapi yet.
 #[win32_derive::dllexport]
 pub fn OleInitialize(ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
     let hr = CoInitializeEx(ctx, 0, COINIT_APARTMENTTHREADED);
@@ -1136,7 +1155,7 @@ pub fn CLSIDFromProgID(ctx: &mut Context, lpszProgID: u32, lpclsid: u32) -> u32 
     if lpszProgID == 0 || lpclsid == 0 {
         return E_INVALIDARG;
     }
-    if crate::guest::bytes(&ctx.memory, lpclsid, 16).is_none() {
+    if crate::guest::user_bytes(&ctx.memory, lpclsid, 16).is_none() {
         return E_INVALIDARG;
     }
     let mut text = Vec::new();
@@ -1146,7 +1165,7 @@ pub fn CLSIDFromProgID(ctx: &mut Context, lpszProgID: u32, lpclsid: u32) -> u32 
             .ok()
             .and_then(|n| n.checked_mul(2))
             .and_then(|off| lpszProgID.checked_add(off))
-            .and_then(|addr| crate::guest::bytes(&ctx.memory, addr, 2))
+            .and_then(|addr| crate::guest::user_bytes(&ctx.memory, addr, 2))
             .and_then(|b| <[u8; 2]>::try_from(b).ok())
             .map(u16::from_le_bytes);
         match ch {
@@ -1160,17 +1179,17 @@ pub fn CLSIDFromProgID(ctx: &mut Context, lpszProgID: u32, lpclsid: u32) -> u32 
     }
     if !readable {
         crate::guest::bad_pointer("CLSIDFromProgID", lpszProgID);
-        crate::guest::write_bytes(&mut ctx.memory, lpclsid, &[0; 16]);
+        crate::guest::write_user(&mut ctx.memory, lpclsid, &[0; 16]);
         return CO_E_CLASSSTRING;
     }
     if !text.is_empty()
         && text.len() < MAX_PROGID
         && let Some(found) = clsid_from_progid(&text)
     {
-        crate::guest::write_bytes(&mut ctx.memory, lpclsid, &found);
+        crate::guest::write_user(&mut ctx.memory, lpclsid, &found);
         return S_OK;
     }
-    crate::guest::write_bytes(&mut ctx.memory, lpclsid, &[0; 16]);
+    crate::guest::write_user(&mut ctx.memory, lpclsid, &[0; 16]);
     if !text.is_empty() {
         crate::faked::faked!(
             "ole32",
@@ -1235,7 +1254,7 @@ pub fn CoLockObjectExternal(
     ctx: &mut Context,
     pUnk: u32,
     fLock: u32,
-    _fLastUnlockReleases: u32,
+    fLastUnlockReleases: u32,
 ) -> u32 {
     if pUnk == 0 {
         return E_INVALIDARG;
@@ -1244,12 +1263,20 @@ pub fn CoLockObjectExternal(
         return CO_E_NOTINITIALIZED;
     };
     if fLock != 0 {
-        guest_method(ctx, pUnk, 1, &[]);
-        let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        let map = g.get_or_insert_with(Default::default);
-        let entry = map.entry(apt).or_default().entry(pUnk).or_insert(0);
-        *entry = entry.saturating_add(1);
+        if guest_method(ctx, pUnk, 1, &[]).is_some() {
+            let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            let map = g.get_or_insert_with(Default::default);
+            let entry = map.entry(apt).or_default().entry(pUnk).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
     } else {
+        if fLastUnlockReleases == 0 {
+            crate::faked::faked!(
+                kind: "flag",
+                "ole32",
+                "CoLockObjectExternal: fLastUnlockReleases=FALSE ignored on unlock (no stub manager)"
+            );
+        }
         let should_release = {
             let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
             let map = g.get_or_insert_with(Default::default);

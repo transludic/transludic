@@ -172,8 +172,7 @@ pub(super) fn udate_from_date(date_in: f64) -> Result<UDate, u32> {
 
     let mut whole_days = date_in.trunc() as i32;
     let frac_day = date_in.fract().abs();
-    let millis = (frac_day * 86_400_000.0).round() as u64;
-    let mut secs = millis.saturating_add(500).wrapping_div(1_000) as u32;
+    let mut secs = (frac_day * 86_400.0).round() as u32;
     if secs >= 86_400 {
         if whole_days < DATE_MAX_DAYS {
             whole_days = whole_days.wrapping_add(1);
@@ -268,12 +267,26 @@ fn write_udate(ctx: &mut Context, addr: u32, ud: UDate) -> bool {
 pub fn VarDateFromUdateEx(
     ctx: &mut Context,
     pUdateIn: u32,
-    _lcid: u32,
+    lcid: u32,
     dwFlags: u32,
     pDateOut: u32,
 ) -> u32 {
     if pUdateIn == 0 || pDateOut == 0 {
         return E_INVALIDARG;
+    }
+    if super::variant::is_non_english_lcid(lcid) {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VarDateFromUdateEx: non-English LCID ignored (using Gregorian calendar)"
+        );
+    }
+    if dwFlags & !(VAR_TIMEVALUEONLY | VAR_DATEVALUEONLY) != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VarDateFromUdateEx: unknown dwFlags ignored (only VAR_TIMEVALUEONLY/VAR_DATEVALUEONLY honored)"
+        );
     }
     let Some(ud) = read_udate(ctx, pUdateIn) else {
         crate::guest::bad_pointer("VarDateFromUdateEx", pUdateIn);
@@ -317,9 +330,16 @@ pub fn ordinal330(ctx: &mut Context, pUdateIn: u32, dwFlags: u32, pDateOut: u32)
 // provenance: wine-informed dlls/oleaut32/variant.c VarUdateFromDate
 // Wine: dlls/oleaut32/variant.c VarUdateFromDate, oleaut32.spec 331 VarUdateFromDate
 #[win32_derive::dllexport]
-pub fn VarUdateFromDate(ctx: &mut Context, dateIn: f64, _dwFlags: u32, lpUdate: u32) -> u32 {
+pub fn VarUdateFromDate(ctx: &mut Context, dateIn: f64, dwFlags: u32, lpUdate: u32) -> u32 {
     if lpUdate == 0 {
         return E_INVALIDARG;
+    }
+    if dwFlags != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VarUdateFromDate: dwFlags ignored (calendar flags not implemented)"
+        );
     }
     let ud = match udate_from_date(dateIn) {
         Ok(v) => v,

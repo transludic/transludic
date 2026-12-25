@@ -151,7 +151,9 @@ pub fn RegisterDragDrop(ctx: &mut Context, hwnd: u32, pDropTarget: u32) -> u32 {
     if get_drop_target_prop(ctx, hwnd) != 0 {
         return DRAGDROP_E_ALREADYREGISTERED;
     }
-    let Some(atom) = crate::kernel32::add_global_atom(PROP_DROP_TARGET) else {
+    let Some(atom) = crate::kernel32::find_global_atom(PROP_DROP_TARGET)
+        .or_else(|| crate::kernel32::add_global_atom(PROP_DROP_TARGET))
+    else {
         return E_OUTOFMEMORY;
     };
     guest_method(ctx, pDropTarget, SLOT_ADDREF, &[]);
@@ -188,6 +190,10 @@ pub fn RevokeDragDrop(ctx: &mut Context, hwnd: u32) -> u32 {
 fn hit_test_window(ctx: &mut Context, x: i32, y: i32, skip_hwnd: u32) -> u32 {
     fn walk_children(ctx: &mut Context, parent: u32, x: i32, y: i32, skip: u32, depth: u32) -> u32 {
         if depth > 64 {
+            crate::faked::faked!(
+                "ole32",
+                "DoDragDrop hit_test_window: window tree deeper than 64 levels truncated"
+            );
             return 0;
         }
         let mut child = if parent == 0 {
@@ -206,10 +212,22 @@ fn hit_test_window(ctx: &mut Context, x: i32, y: i32, skip_hwnd: u32) -> u32 {
                 && y >= r.top
                 && y < r.bottom
             {
+                if !user32::IsWindowEnabled(ctx, HWND::from_raw(child)) {
+                    crate::faked::faked!(
+                        "ole32",
+                        "DoDragDrop hit_test_window: disabled window under cursor hit-tested without WM_NCHITTEST/region checks"
+                    );
+                }
                 let inner = walk_children(ctx, child, x, y, skip, depth.saturating_add(1));
                 return if inner != 0 { inner } else { child };
             }
             child = user32::GetWindow(ctx, child, GW_HWNDNEXT);
+        }
+        if child != 0 && steps >= 1024 {
+            crate::faked::faked!(
+                "ole32",
+                "DoDragDrop hit_test_window: more than 1024 sibling windows truncated"
+            );
         }
         0
     }
@@ -250,15 +268,16 @@ fn query_cursor_pos(ctx: &mut Context, pt_buf: u32) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
-/// Walk `hwnd` and its ancestors for a registered `IDropTarget` property.
-fn find_registered_target(ctx: &mut Context, mut hwnd: u32) -> Option<u32> {
+/// Walk `hwnd` and its ancestors for a window with a registered `IDropTarget` property,
+/// returning that registered window handle (so each callback re-looks up the live property,
+/// matching Wine `get_target_from_wrapper`).
+fn find_registered_hwnd(ctx: &mut Context, mut hwnd: u32) -> Option<u32> {
     for _ in 0..64 {
         if hwnd == 0 {
             break;
         }
-        let prop = get_drop_target_prop(ctx, hwnd);
-        if prop != 0 {
-            return Some(prop);
+        if get_drop_target_prop(ctx, hwnd) != 0 {
+            return Some(hwnd);
         }
         let parent = user32::GetParent(ctx, HWND::from_raw(hwnd)).to_raw();
         if parent == hwnd {
@@ -276,7 +295,10 @@ struct DragSession {
     effect_out: u32,
     capture_hwnd: u32,
     hovered_hwnd: u32,
-    active_target: Option<u32>,
+    /// Registered window holding the active `OleDropTargetInterface` property; re-looked up
+    /// before each DragEnter/DragOver/DragLeave/Drop call so RevokeDragDrop takes effect
+    /// immediately (Wine: dlls/ole32/ole2.c get_target_from_wrapper).
+    active_target_hwnd: Option<u32>,
     escape_pressed: bool,
 }
 
@@ -295,8 +317,36 @@ impl DragSession {
         hr
     }
 
+    fn invoke_target_effect(
+        &self,
+        ctx: &mut Context,
+        target_hwnd: u32,
+        slot: u32,
+        args: &[u32],
+    ) -> u32 {
+        let target = get_drop_target_prop(ctx, target_hwnd);
+        if target == 0 {
+            return DRAGDROP_E_NOTREGISTERED;
+        }
+        guest_method(ctx, target, SLOT_ADDREF, &[]);
+        let hr = self.invoke_effect_callback(ctx, target, slot, args);
+        guest_method(ctx, target, SLOT_RELEASE, &[]);
+        hr
+    }
+
+    fn invoke_target_leave(&self, ctx: &mut Context, target_hwnd: u32) -> u32 {
+        let target = get_drop_target_prop(ctx, target_hwnd);
+        if target == 0 {
+            return DRAGDROP_E_NOTREGISTERED;
+        }
+        guest_method(ctx, target, SLOT_ADDREF, &[]);
+        let hr = guest_method(ctx, target, SLOT_DT_DRAGLEAVE, &[]).unwrap_or(E_FAIL);
+        guest_method(ctx, target, SLOT_RELEASE, &[]);
+        hr
+    }
+
     fn notify_feedback(&self, ctx: &mut Context) {
-        if self.active_target.is_none() {
+        if self.active_target_hwnd.is_none() {
             write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
         }
         let eff = read_u32(ctx, self.effect_out).unwrap_or(DROPEFFECT_NONE);
@@ -311,9 +361,8 @@ impl DragSession {
     }
 
     fn leave_active_target(&mut self, ctx: &mut Context) {
-        if let Some(target) = self.active_target.take() {
-            guest_method(ctx, target, SLOT_DT_DRAGLEAVE, &[]);
-            guest_method(ctx, target, SLOT_RELEASE, &[]);
+        if let Some(target_hwnd) = self.active_target_hwnd.take() {
+            self.invoke_target_leave(ctx, target_hwnd);
         }
         self.hovered_hwnd = 0;
     }
@@ -321,11 +370,10 @@ impl DragSession {
     fn switch_target(&mut self, ctx: &mut Context, new_hwnd: u32, pos: (i32, i32), key_state: u32) {
         self.leave_active_target(ctx);
         self.hovered_hwnd = new_hwnd;
-        if let Some(target) = find_registered_target(ctx, new_hwnd) {
-            guest_method(ctx, target, SLOT_ADDREF, &[]);
-            let hr = self.invoke_effect_callback(
+        if let Some(target_hwnd) = find_registered_hwnd(ctx, new_hwnd) {
+            let hr = self.invoke_target_effect(
                 ctx,
-                target,
+                target_hwnd,
                 SLOT_DT_DRAGENTER,
                 &[
                     self.data_object,
@@ -336,9 +384,8 @@ impl DragSession {
                 ],
             );
             if hr == S_OK {
-                self.active_target = Some(target);
+                self.active_target_hwnd = Some(target_hwnd);
             } else {
-                guest_method(ctx, target, SLOT_RELEASE, &[]);
                 self.hovered_hwnd = 0;
             }
         }
@@ -361,13 +408,16 @@ impl DragSession {
         }
 
         if status == S_OK {
-            if let Some(target) = self.active_target {
-                self.invoke_effect_callback(
+            if let Some(target_hwnd) = self.active_target_hwnd {
+                let hr = self.invoke_target_effect(
                     ctx,
-                    target,
+                    target_hwnd,
                     SLOT_DT_DRAGOVER,
                     &[key_state, pos.0 as u32, pos.1 as u32, self.effect_out],
                 );
+                if hr == DRAGDROP_E_NOTREGISTERED {
+                    write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
+                }
             }
             self.notify_feedback(ctx);
             None
@@ -379,12 +429,12 @@ impl DragSession {
     fn finish(&mut self, ctx: &mut Context, status: u32, pos: (i32, i32), key_state: u32) -> u32 {
         user32::ReleaseCapture(ctx);
         let mut final_hr = status;
-        if let Some(target) = self.active_target.take() {
+        if let Some(target_hwnd) = self.active_target_hwnd.take() {
             let cur_eff = read_u32(ctx, self.effect_out).unwrap_or(DROPEFFECT_NONE);
             if status == DRAGDROP_S_DROP && cur_eff != DROPEFFECT_NONE {
-                let drop_hr = self.invoke_effect_callback(
+                let drop_hr = self.invoke_target_effect(
                     ctx,
-                    target,
+                    target_hwnd,
                     SLOT_DT_DROP,
                     &[
                         self.data_object,
@@ -394,14 +444,16 @@ impl DragSession {
                         self.effect_out,
                     ],
                 );
-                if drop_hr & 0x8000_0000 != 0 {
+                if drop_hr == DRAGDROP_E_NOTREGISTERED {
+                    write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
+                    final_hr = DRAGDROP_E_NOTREGISTERED;
+                } else if drop_hr & 0x8000_0000 != 0 {
                     final_hr = drop_hr;
                 }
             } else {
-                guest_method(ctx, target, SLOT_DT_DRAGLEAVE, &[]);
+                self.invoke_target_leave(ctx, target_hwnd);
                 write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
             }
-            guest_method(ctx, target, SLOT_RELEASE, &[]);
         } else {
             write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
         }
@@ -445,24 +497,21 @@ fn probe_data_object_formats(ctx: &mut Context, data_object: u32, scratch: u32) 
         return;
     }
 
-    // Pass 1: count available formats.
-    let mut count = 0u32;
-    while count < MAX_ENUM_FORMATS {
+    // Pass 1: probe available formats (mirrors Windows DoDragDrop's initial count pass).
+    for _ in 0..MAX_ENUM_FORMATS {
         crate::guest::fill(&mut ctx.memory, fmt_buf, SIZEOF_FORMATETC as usize, 0);
         let next_hr = guest_method(ctx, penum, SLOT_ENUMFMT_NEXT, &[1, fmt_buf, 0]).unwrap_or(1);
         if next_hr != S_OK {
             break;
         }
         free_formatetc_ptd(ctx, fmt_buf);
-        count = count.saturating_add(1);
     }
 
     // Pass 2: reset and collect formats, remembering the first one for QueryGetData.
     let reset_hr = guest_method(ctx, penum, SLOT_ENUMFMT_RESET, &[]).unwrap_or(E_FAIL);
     let mut have_first = false;
     if reset_hr == S_OK {
-        let mut collected = 0u32;
-        while collected < MAX_ENUM_FORMATS {
+        for _ in 0..MAX_ENUM_FORMATS {
             crate::guest::fill(&mut ctx.memory, fmt_buf, SIZEOF_FORMATETC as usize, 0);
             let next_hr =
                 guest_method(ctx, penum, SLOT_ENUMFMT_NEXT, &[1, fmt_buf, 0]).unwrap_or(1);
@@ -482,7 +531,6 @@ fn probe_data_object_formats(ctx: &mut Context, data_object: u32, scratch: u32) 
             } else {
                 free_formatetc_ptd(ctx, fmt_buf);
             }
-            collected = collected.saturating_add(1);
         }
     }
 
@@ -575,7 +623,7 @@ pub fn DoDragDrop(
         effect_out: pdwEffect,
         capture_hwnd: capture_hwnd.to_raw(),
         hovered_hwnd: 0,
-        active_target: None,
+        active_target_hwnd: None,
         escape_pressed: false,
     };
 

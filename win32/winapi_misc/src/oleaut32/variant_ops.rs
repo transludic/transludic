@@ -9,7 +9,9 @@ use runtime::Context;
 use super::date::udate_from_date;
 use super::safearray::SafeArrayCopy;
 use super::variant::VariantChangeTypeEx;
-use super::{ordinal6, ordinal9, ordinal10, ordinal149, ordinal150};
+use super::{
+    alloc_bstr_str, ordinal6, ordinal9, ordinal10, ordinal149, ordinal150, read_bstr_string,
+};
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -94,34 +96,6 @@ fn var_u64(raw: &[u8; 16], off: usize) -> u64 {
         .map_or(0, u64::from_le_bytes)
 }
 
-fn alloc_bstr_str(ctx: &mut Context, s: &str) -> u32 {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let mut bytes = Vec::with_capacity(units.len().saturating_mul(2));
-    for u in units {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let len = u32::try_from(bytes.len()).unwrap_or(0);
-    let bstr = ordinal150(ctx, 0, len);
-    if bstr != 0 && !bytes.is_empty() {
-        crate::guest::write_user(&mut ctx.memory, bstr, &bytes);
-    }
-    bstr
-}
-
-fn read_bstr_string(ctx: &Context, bstr: u32) -> Option<String> {
-    if bstr == 0 {
-        return Some(String::new());
-    }
-    let byte_len = rd32(ctx, bstr.checked_sub(4)?)?;
-    let slice = crate::guest::user_bytes(&ctx.memory, bstr, byte_len as usize)?;
-    let units: Vec<u16> = slice
-        .chunks_exact(2)
-        .filter_map(|c| <[u8; 2]>::try_from(c).ok())
-        .map(u16::from_le_bytes)
-        .collect();
-    Some(String::from_utf16_lossy(&units))
-}
-
 fn scalar_byref_size(base_vt: u16) -> usize {
     match base_vt {
         VT_I1 | VT_UI1 => 1,
@@ -183,7 +157,7 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
         }
     } else {
         let hr = ordinal9(ctx, pvargDest);
-        if hr != S_OK {
+        if (hr as i32) < 0 {
             return hr;
         }
     }
@@ -194,7 +168,7 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
             return E_INVALIDARG;
         };
         let hr = SafeArrayCopy(ctx, psa, pvargDest.wrapping_add(8));
-        if hr == S_OK {
+        if (hr as i32) >= 0 {
             let out_vt = src_vt & !VT_BYREF;
             crate::guest::write_user(&mut ctx.memory, pvargDest, &out_vt.to_le_bytes());
         }
@@ -281,12 +255,19 @@ pub fn ordinal11(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
 pub fn VarBstrFromBool(
     ctx: &mut Context,
     boolIn: u16,
-    _lcid: u32,
+    lcid: u32,
     dwFlags: u32,
     pbstrOut: u32,
 ) -> u32 {
     if pbstrOut == 0 {
         return E_INVALIDARG;
+    }
+    if (dwFlags & u32::from(VARIANT_LOCALBOOL)) != 0 && super::variant::is_non_english_lcid(lcid) {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VarBstrFromBool: VAR_LOCALBOOL with non-English LCID returns English True/False"
+        );
     }
     let is_true = (boolIn as i16) != 0;
     let text = match dwFlags & (u32::from(VARIANT_LOCALBOOL) | VAR_BOOLONOFF | VAR_BOOLYESNO) {
@@ -711,7 +692,6 @@ fn validate_cat_pair(left: CatClass, right: CatClass) -> Result<(), u32> {
 /// Convert a variant operand to a BSTR for `VarCat` or `VarCmp`. Returns `(bstr, should_free)`.
 fn var_to_bstr(
     ctx: &mut Context,
-    var_addr: u32,
     raw: &[u8; 16],
     lcid: u32,
     flags: u16,
@@ -729,6 +709,13 @@ fn var_to_bstr(
         };
     }
     if vt == VT_DATE {
+        if super::variant::is_non_english_lcid(lcid) {
+            crate::faked::faked!(
+                kind: "flag",
+                "oleaut32",
+                "VarCat/VarCmp: VT_DATE formatted as en-US regardless of non-English LCID"
+            );
+        }
         let d = f64::from_bits(var_u64(raw, 8));
         let Some(s) = format_date_us(d) else {
             return Err(E_INVALIDARG);
@@ -789,12 +776,11 @@ fn var_to_bstr(
         .process_heap
         .free(&mut ctx.memory, tmp);
 
-    if hr == S_OK {
+    if (hr as i32) >= 0 {
         Ok((out_bstr, true))
     } else if allow_typemismatch_null && hr == DISP_E_TYPEMISMATCH {
         Ok((0, false))
     } else {
-        let _ = var_addr;
         Err(hr)
     }
 }
@@ -825,20 +811,18 @@ pub fn VarCat(ctx: &mut Context, left: u32, right: u32, out: u32) -> u32 {
     }
 
     let flags = VARIANT_ALPHABOOL | VARIANT_LOCALBOOL;
-    let (left_bstr, free_left) = match var_to_bstr(ctx, left, &lraw, 0, flags, true) {
+    // Wine leaves `out` untouched if operand conversion fails (preserving it when `out` aliases
+    // an input variant).
+    let (left_bstr, free_left) = match var_to_bstr(ctx, &lraw, 0, flags, true) {
         Ok(v) => v,
-        Err(hr) => {
-            crate::guest::write_user(&mut ctx.memory, out, &VT_EMPTY.to_le_bytes());
-            return hr;
-        }
+        Err(hr) => return hr,
     };
-    let (right_bstr, free_right) = match var_to_bstr(ctx, right, &rraw, 0, flags, true) {
+    let (right_bstr, free_right) = match var_to_bstr(ctx, &rraw, 0, flags, true) {
         Ok(v) => v,
         Err(hr) => {
             if free_left {
                 ordinal6(ctx, left_bstr);
             }
-            crate::guest::write_user(&mut ctx.memory, out, &VT_EMPTY.to_le_bytes());
             return hr;
         }
     };
@@ -864,16 +848,7 @@ pub fn ordinal318(ctx: &mut Context, left: u32, right: u32, out: u32) -> u32 {
 
 fn parse_bstr_f64(ctx: &Context, bstr: u32) -> Result<f64, u32> {
     let s = read_bstr_string(ctx, bstr).ok_or(DISP_E_TYPEMISMATCH)?;
-    let t = s.trim();
-    if t.is_empty() {
-        return Err(DISP_E_TYPEMISMATCH);
-    }
-    let v = t.parse::<f64>().map_err(|_| DISP_E_TYPEMISMATCH)?;
-    if v.is_finite() {
-        Ok(v)
-    } else {
-        Err(DISP_E_OVERFLOW)
-    }
+    super::variant::parse_ole_number_f64(&s)
 }
 
 fn var_as_f64(ctx: &Context, raw: &[u8; 16]) -> Result<f64, u32> {
@@ -955,7 +930,6 @@ fn cmp_ord<T: PartialOrd>(a: T, b: T) -> u32 {
 
 #[derive(Clone, Copy)]
 struct CmpOperand {
-    addr: u32,
     raw: [u8; 16],
     base_vt: u16,
     reserved: bool,
@@ -966,7 +940,6 @@ impl CmpOperand {
         let raw = rd_var(ctx, addr)?;
         let full_vt = var_u16(&raw, 0);
         Some(Self {
-            addr,
             raw,
             base_vt: full_vt & VT_TYPEMASK,
             reserved: (full_vt & VT_RESERVED) != 0,
@@ -1036,7 +1009,7 @@ fn cmp_bstr_against_other(
     }
     match (bstr_op.reserved, other_op.reserved) {
         (false, false) => BstrCmpOutcome::Ordered(VARCMP_GT),
-        (true, false) => match var_to_bstr(ctx, other_op.addr, &other_op.raw, lcid, 0, false) {
+        (true, false) => match var_to_bstr(ctx, &other_op.raw, lcid, 0, false) {
             Ok((other_bstr, should_free)) => {
                 let ord = VarBstrCmp(ctx, bstr_ptr, other_bstr, lcid, flags);
                 if should_free {

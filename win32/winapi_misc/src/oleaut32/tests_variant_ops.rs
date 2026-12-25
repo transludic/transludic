@@ -172,6 +172,15 @@ fn var_bstr_helpers_and_varcat() {
             assert_eq!(VarCat(&mut ctx, left, right, out), DISP_E_TYPEMISMATCH);
             assert_eq!(ctx.memory.read::<u16>(out), VT_EMPTY);
 
+            // M18: when an operand conversion inside VarCat fails (e.g. out-of-range VT_DATE),
+            // `out` must be left untouched (preserving it when `out` aliases an input).
+            write_var_u64(&mut ctx, left, VT_BSTR, u64::from(b1));
+            write_var_u64(&mut ctx, right, VT_DATE, 1e20_f64.to_bits());
+            assert_eq!(VarCat(&mut ctx, left, right, left), E_INVALIDARG);
+            assert_eq!(ctx.memory.read::<u16>(left), VT_BSTR);
+            assert_eq!(ctx.memory.read::<u32>(left + 8), b1);
+            assert_eq!(read_bstr(&mut ctx, b1), "12");
+
             SysFreeString(&mut ctx, b1);
             SysFreeString(&mut ctx, b2);
         },

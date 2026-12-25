@@ -397,3 +397,112 @@ fn do_drag_drop_validation_and_cancel_drop_sequences() {
         },
     );
 }
+
+#[test]
+fn m6_revoke_drag_drop_inside_drag_over_prevents_drop() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::m6_revoke_drag_drop_inside_drag_over_prevents_drop"
+        ),
+        || {
+            let mut ctx = context_with(0x40000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10000, 0x20000);
+
+            assert_eq!(OleInitialize(&mut ctx, 0), S_OK);
+            let effect_ptr = 0x32400u32;
+            let data_obj = 0x33200u32;
+            let data_vtbl = 0x33220u32;
+            let drop_src = 0x33300u32;
+            let src_vtbl = 0x33400u32;
+            let target = 0x33500u32;
+            let tgt_vtbl = 0x33600u32;
+
+            let hwnd = make_test_window(&mut ctx, 0x32000, 20, 20, 100, 100);
+            user32::ShowWindow(&mut ctx, hwnd, 5);
+            assert!(user32::SetCursorPos(&mut ctx, 70, 70));
+
+            ctx.memory.write::<u32>(data_obj, data_vtbl);
+            ctx.memory
+                .write::<u32>(data_vtbl.wrapping_add(32), CALLBACK_3); // EnumFormatEtc (fails -> skipped)
+
+            ctx.memory.write::<u32>(drop_src, src_vtbl);
+            ctx.memory
+                .write::<u32>(src_vtbl.wrapping_add(12), CALLBACK_3); // QueryContinueDrag
+            ctx.memory
+                .write::<u32>(src_vtbl.wrapping_add(16), CALLBACK_2); // GiveFeedback
+
+            ctx.memory.write::<u32>(target, tgt_vtbl);
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(4), CALLBACK_1); // AddRef
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(8), CALLBACK_1); // Release
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(12), CALLBACK_6); // DragEnter
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(16), CALLBACK_5); // DragOver
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(20), CALLBACK_1); // DragLeave
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(24), CALLBACK_6); // Drop
+
+            let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+            let qcd_calls = Rc::new(RefCell::new(0u32));
+            let drag_enter_seen = Rc::new(RefCell::new(false));
+            let log_cb = Rc::clone(&log);
+            let qcd_cb = Rc::clone(&qcd_calls);
+            let enter_cb = Rc::clone(&drag_enter_seen);
+            let raw_hwnd = hwnd.to_raw();
+
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                    let this = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(4));
+                    if addr == CALLBACK_3 && this == data_obj {
+                        ctx.cpu.regs.eax = 0x8000_4001; // E_NOTIMPL
+                    } else if addr == CALLBACK_3 && this == drop_src {
+                        let mut n = qcd_cb.borrow_mut();
+                        *n = n.wrapping_add(1);
+                        // Tick 1: S_OK (triggers DragEnter + DragOver -> RevokeDragDrop).
+                        // Tick 2: DRAGDROP_S_DROP (must re-lookup and NOT call Drop).
+                        ctx.cpu.regs.eax = if *n == 1 { S_OK } else { DRAGDROP_S_DROP };
+                    } else if addr == CALLBACK_2 && this == drop_src {
+                        ctx.cpu.regs.eax = S_OK;
+                    } else if addr == CALLBACK_6 && this == target {
+                        let pdw_eff = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(24));
+                        let mut entered = enter_cb.borrow_mut();
+                        if !*entered {
+                            *entered = true;
+                            log_cb.borrow_mut().push("DragEnter");
+                            ctx.memory.write::<u32>(pdw_eff, DROPEFFECT_COPY);
+                        } else {
+                            log_cb.borrow_mut().push("Drop");
+                        }
+                        ctx.cpu.regs.eax = S_OK;
+                    } else if addr == CALLBACK_5 && this == target {
+                        let pdw_eff = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(20));
+                        log_cb.borrow_mut().push("DragOver");
+                        ctx.memory.write::<u32>(pdw_eff, DROPEFFECT_COPY);
+                        // Revoke inside DragOver: Drop must NOT be called on the next tick.
+                        assert_eq!(RevokeDragDrop(ctx, raw_hwnd), S_OK);
+                        ctx.cpu.regs.eax = S_OK;
+                    } else {
+                        ctx.cpu.regs.eax = 1;
+                    }
+                }));
+            });
+
+            assert_eq!(RegisterDragDrop(&mut ctx, raw_hwnd, target), S_OK);
+            assert_eq!(
+                DoDragDrop(&mut ctx, data_obj, drop_src, DROPEFFECT_COPY, effect_ptr),
+                DRAGDROP_E_NOTREGISTERED
+            );
+            assert_eq!(ctx.memory.read::<u32>(effect_ptr), 0);
+            assert_eq!(*log.borrow(), vec!["DragEnter", "DragOver"]);
+            assert!(!log.borrow().contains(&"Drop"));
+
+            user32::DestroyWindow(&mut ctx, hwnd);
+            OleUninitialize(&mut ctx);
+        },
+    );
+}

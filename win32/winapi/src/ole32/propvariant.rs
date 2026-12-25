@@ -223,6 +223,11 @@ fn prop_variant_clear_inner(ctx: &mut Context, pvar: u32, depth: usize) -> u32 {
         return S_OK;
     }
     if depth >= MAX_DEPTH {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "PropVariantClear: VT_VECTOR|VT_VARIANT nesting deeper than 16 refused"
+        );
         return STG_E_INVALIDPARAMETER;
     }
     if pvar < crate::guest::NULL_PAGE_END || crate::guest::bytes(&ctx.memory, pvar, 16).is_none() {
@@ -357,8 +362,9 @@ pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
 // Wine: dlls/combase/combase.c FreePropVariantArray
 #[win32_derive::dllexport]
 pub fn FreePropVariantArray(ctx: &mut Context, cVariants: u32, rgvars: u32) -> u32 {
+    // Microsoft docs specify S_OK for NULL rgvars (Wine returns E_INVALIDARG).
     if rgvars == 0 {
-        return E_INVALIDARG;
+        return S_OK;
     }
     if cVariants == 0 {
         return S_OK;
@@ -381,7 +387,15 @@ pub fn FreePropVariantArray(ctx: &mut Context, cVariants: u32, rgvars: u32) -> u
 }
 
 fn prop_variant_copy_inner(ctx: &mut Context, pvarDest: u32, pvarSrc: u32, depth: usize) -> u32 {
-    if pvarDest == 0 || pvarSrc == 0 || depth >= MAX_DEPTH {
+    if pvarDest == 0 || pvarSrc == 0 {
+        return E_INVALIDARG;
+    }
+    if depth >= MAX_DEPTH {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "PropVariantCopy: VT_VECTOR|VT_VARIANT nesting deeper than 16 refused"
+        );
         return E_INVALIDARG;
     }
     let Some(src) = crate::guest::user_bytes(&ctx.memory, pvarSrc, 16)
