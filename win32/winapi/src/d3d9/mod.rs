@@ -136,11 +136,16 @@ pub(crate) const MODES: [(u32, u32); 6] = [
     (1920, 1080),
 ];
 /// A back buffer width or height of 0 (D3DPRESENT_PARAMETERS words 0 and 1): windowed, the
-/// window's client area's (as Wine and Windows do, each side on its own; 640x480 before there is
-/// a window); full screen, 1280x720. Halo resets to 0x0 when its mode list has nothing to pick
+/// target window's client area (falling back to the host window, or 640x480 before there is a
+/// window); full screen, 1280x720. Halo resets to 0x0 when its mode list has nothing to pick
 /// (an empty entry): the back buffer then stays the window's size instead of becoming one the
 /// window doesn't have.
+// Wine: dlls/wined3d/swapchain.c wined3d_swapchain_init (GetClientRect on device/focus window)
 fn default_size(pp: &mut [u32; 14]) {
+    default_size_for(pp, 0);
+}
+
+fn default_size_for(pp: &mut [u32; 14], focus_window: u32) {
     if pp[0] != 0 && pp[1] != 0 {
         return;
     }
@@ -148,7 +153,19 @@ fn default_size(pp: &mut [u32; 14]) {
         (pp[0], pp[1]) = (1280, 720);
         return;
     }
-    let (w, h) = crate::user32::host_window_size().unwrap_or((640, 480));
+    let win = if pp[7] != 0 { pp[7] } else { focus_window };
+    let (w, h) = if win != 0 {
+        let r = crate::user32::client_rect_of(crate::user32::HWND::from_raw(win));
+        let cw = r.right.saturating_sub(r.left);
+        let ch = r.bottom.saturating_sub(r.top);
+        if cw > 0 && ch > 0 {
+            (cw as u32, ch as u32)
+        } else {
+            crate::user32::host_window_size().unwrap_or((640, 480))
+        }
+    } else {
+        crate::user32::host_window_size().unwrap_or((640, 480))
+    };
     if pp[0] == 0 {
         pp[0] = w;
     }
@@ -1666,6 +1683,19 @@ pub(crate) fn image_fits(format: u32, width: u32, height: u32, depth: u32) -> bo
 /// swapchain_create_texture makes the back buffers and the auto depth stencil as textures,
 /// whose creation fails on such a size, and the swap chain with them.
 fn swapchain_fits(pp: &[u32; 14]) -> bool {
+    let max_se = if lock().d3d8 { 4 } else { 3 };
+    let (count, effect, interval) = (pp[3], pp[6], pp[13]);
+    // Wine: dlls/d3d9/swapchain.c wined3d_swapchain_desc_from_d3d9: valid swap effect, at most
+    // 3 back buffers (1 for COPY/COPY_VSYNC), and a valid presentation interval.
+    if effect == 0 || effect > max_se {
+        return false;
+    }
+    if count > 3 || ((effect == 3 || effect == 4) && count > 1) {
+        return false;
+    }
+    if !matches!(interval, 0 | 1 | 2 | 4 | 8 | 0x8000_0000) {
+        return false;
+    }
     if pp[4] != 0 {
         crate::faked::faked!(
             "d3d9",
@@ -4056,17 +4086,51 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT AdapterFormat; D3DFORMAT RenderTargetFormat; D3DFORMAT DepthStencilFormat)
+    // Wine: dlls/d3d9/directx.c d3d9_CheckDepthStencilMatch, dlls/wined3d/directx.c
+    // wined3d_check_depth_stencil_match
     #[win32_derive::dllexport]
     pub fn CheckDepthStencilMatch(
         _ctx: &mut Context,
         _this: u32,
-        _Adapter: u32,
+        Adapter: u32,
         _DeviceType: u32,
-        _AdapterFormat: u32,
-        _RenderTargetFormat: u32,
-        _DepthStencilFormat: u32,
+        AdapterFormat: u32,
+        RenderTargetFormat: u32,
+        DepthStencilFormat: u32,
     ) -> u32 {
         note("IDirect3D9::CheckDepthStencilMatch");
+        if Adapter != 0
+            || AdapterFormat == D3DFMT_UNKNOWN
+            || RenderTargetFormat == D3DFMT_UNKNOWN
+            || DepthStencilFormat == D3DFMT_UNKNOWN
+        {
+            return D3DERR_INVALIDCALL;
+        }
+        // D3DFMT_D32 (71) is not offered as a matched hardware depth-stencil format (Wine:
+        // d3d9/tests/device.c:12685,12690, d3d8/tests/device.c:9008,9013).
+        if DepthStencilFormat == format::fmt::D32 {
+            return D3DERR_NOTAVAILABLE;
+        }
+        let webgpu = backend::webgpu();
+        if check_format(
+            Adapter,
+            AdapterFormat,
+            usage_bits::RENDERTARGET,
+            D3DRTYPE_SURFACE,
+            RenderTargetFormat,
+            webgpu,
+        ) != S_OK
+            || check_format(
+                Adapter,
+                AdapterFormat,
+                usage_bits::DEPTHSTENCIL,
+                D3DRTYPE_SURFACE,
+                DepthStencilFormat,
+                webgpu,
+            ) != S_OK
+        {
+            return D3DERR_NOTAVAILABLE;
+        }
         S_OK
     }
 
@@ -4159,7 +4223,7 @@ pub mod IDirect3D9 {
         // PresentationInterval. A zero size takes the window's (default_size), a zero format
         // X8R8G8B8.
         let mut pp: [u32; 14] = ctx.memory.read(pPresentationParameters);
-        default_size(&mut pp);
+        default_size_for(&mut pp, hFocusWindow);
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = D3DFMT_X8R8G8B8;
         }
@@ -4179,16 +4243,20 @@ pub mod IDirect3D9 {
         );
         note_fullscreen_mode(pp[8]);
         let device = create(ctx, Kind::Device, Object::default());
-        let mut bb = surface(
-            pp[0],
-            pp[1],
-            pp[2],
-            D3DUSAGE_RENDERTARGET,
-            D3DPOOL_DEFAULT,
-            0,
-        );
-        bb.unlockable = pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0;
-        let backbuffer = create_implicit(ctx, Kind::Surface, bb);
+        let mut backbuffers = Vec::with_capacity(pp[3] as usize);
+        for _ in 0..pp[3] {
+            let mut bb = surface(
+                pp[0],
+                pp[1],
+                pp[2],
+                D3DUSAGE_RENDERTARGET,
+                D3DPOOL_DEFAULT,
+                0,
+            );
+            bb.unlockable = pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0;
+            backbuffers.push(create_implicit(ctx, Kind::Surface, bb));
+        }
+        let backbuffer = backbuffers[0];
         let depth = if pp[9] != 0 {
             let mut ds = surface(
                 pp[0],
@@ -4207,7 +4275,7 @@ pub mod IDirect3D9 {
             ctx,
             Kind::SwapChain,
             Object {
-                children: vec![backbuffer],
+                children: backbuffers.clone(),
                 ..Default::default()
             },
         );
@@ -4242,7 +4310,7 @@ pub mod IDirect3D9 {
         // Its own back buffer, depth stencil and swap chain count on it once the program holds
         // them (`addref`; Wine: d3d8/d3d9 surface.c, swapchain.c). Made before `device` was set,
         // `create` gave them the previous device, whose reference `create_implicit` gave back.
-        for o in [backbuffer, depth, swapchain] {
+        for o in backbuffers.into_iter().chain([depth, swapchain]) {
             if let Some(o) = state.objects.get_mut(&o) {
                 o.owner = device;
             }
@@ -4556,10 +4624,30 @@ pub mod IDirect3DDevice9 {
                 _pCursorBitmap
             );
         }
-        // Wine: d3d9_device_SetCursorProperties: no bitmap is D3DERR_INVALIDCALL; a set cursor
-        // lets ShowCursor change the cursor's state (wined3d_device_show_cursor). The image
-        // isn't drawn: the host's cursor stays.
+        // Wine: d3d9_device_SetCursorProperties / wined3d_device_set_cursor_properties:
+        // NULL bitmap, non-power-of-two dimensions, dimensions exceeding the display mode, or
+        // non-A8R8G8B8 format is D3DERR_INVALIDCALL; a valid cursor lets ShowCursor change the
+        // cursor's state. The image isn't drawn: the host's cursor stays.
         if _pCursorBitmap == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        let valid = {
+            let st = lock();
+            let (mode_w, mode_h) = if st.present_params[8] == 0 {
+                (st.present_params[0], st.present_params[1])
+            } else {
+                DESKTOP
+            };
+            st.objects.get(&_pCursorBitmap).is_some_and(|o| {
+                let pow2 = |v: u32| v > 0 && v & (v - 1) == 0;
+                o.format == D3DFMT_A8R8G8B8
+                    && pow2(o.width)
+                    && pow2(o.height)
+                    && o.width <= mode_w
+                    && o.height <= mode_h
+            })
+        };
+        if !valid {
             return D3DERR_INVALIDCALL;
         }
         crate::faked::faked!(
@@ -4628,17 +4716,17 @@ pub mod IDirect3DDevice9 {
         // A windowed game presents through one of these (Hitman: Blood Money does): its own
         // back buffer, sized by the parameters or the device's.
         let mut pp: [u32; 14] = ctx.memory.read(pPresentationParameters);
-        let dev = lock().present_params;
+        let (dev, focus) = {
+            let st = lock();
+            (st.present_params, st.creation[2])
+        };
         // Wine: d3d9/device.c d3d9_device_CreateAdditionalSwapChain: a fullscreen chain, or any
         // while a chain of the device is fullscreen (its own is the only one that can be), is
         // D3DERR_INVALIDCALL.
         if pp[8] == 0 || dev[8] == 0 {
             return D3DERR_INVALIDCALL;
         }
-        if pp[0] == 0 || pp[1] == 0 {
-            pp[0] = dev[0];
-            pp[1] = dev[1];
-        }
+        default_size_for(&mut pp, focus);
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = dev[2];
         }
@@ -4651,6 +4739,7 @@ pub mod IDirect3DDevice9 {
         if !swapchain_fits(&fits) {
             return D3DERR_INVALIDCALL;
         }
+        pp[3] = pp[3].max(1);
         ctx.memory.write(pPresentationParameters, pp);
         log::info!(
             "d3d9: CreateAdditionalSwapChain: {}x{} format {}",
@@ -4658,16 +4747,19 @@ pub mod IDirect3DDevice9 {
             pp[1],
             pp[2]
         );
-        let mut bb = surface(
-            pp[0],
-            pp[1],
-            pp[2],
-            D3DUSAGE_RENDERTARGET,
-            D3DPOOL_DEFAULT,
-            0,
-        );
-        bb.unlockable = pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0;
-        let backbuffer = create_implicit(ctx, Kind::Surface, bb);
+        let mut backbuffers = Vec::with_capacity(pp[3] as usize);
+        for _ in 0..pp[3] {
+            let mut bb = surface(
+                pp[0],
+                pp[1],
+                pp[2],
+                D3DUSAGE_RENDERTARGET,
+                D3DPOOL_DEFAULT,
+                0,
+            );
+            bb.unlockable = pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0;
+            backbuffers.push(create_implicit(ctx, Kind::Surface, bb));
+        }
         // Its frames go to the host window's canvas, whatever its hDeviceWindow (Wine presents
         // to that window), and its window doesn't hide GDI as the device's does.
         crate::faked::faked!(
@@ -4679,7 +4771,7 @@ pub mod IDirect3DDevice9 {
             ctx,
             Kind::SwapChain,
             Object {
-                children: vec![backbuffer],
+                children: backbuffers,
                 blob,
                 ..Default::default()
             },
@@ -4698,6 +4790,10 @@ pub mod IDirect3DDevice9 {
                 iSwapChain,
                 pSwapChain
             );
+        }
+        // Wine: dlls/d3d9/device.c d3d9_device_GetSwapChain clears *swapchain = NULL first.
+        if pSwapChain != 0 {
+            ctx.memory.write::<u32>(pSwapChain, 0);
         }
         if iSwapChain != 0 {
             return D3DERR_INVALIDCALL;
@@ -4733,7 +4829,8 @@ pub mod IDirect3DDevice9 {
             return D3DERR_DEVICELOST;
         }
         let mut pp: [u32; 14] = ctx.memory.read(pPresentationParameters);
-        default_size(&mut pp);
+        let focus = lock().creation[2];
+        default_size_for(&mut pp, focus);
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = D3DFMT_X8R8G8B8;
         }
@@ -4748,6 +4845,7 @@ pub mod IDirect3DDevice9 {
             );
             return D3DERR_INVALIDCALL;
         }
+        pp[3] = pp[3].max(1);
         // After a lost device the backend is made again. Wine fails the Reset
         // (D3DERR_INVALIDCALL, device.c reset_enum_callback) while a D3DPOOL_DEFAULT resource
         // other than a buffer with a system-memory copy is still alive; here none blocks it (as
@@ -8352,6 +8450,12 @@ pub mod IDirect3DSwapChain9 {
                 *v = u32::from_le_bytes(o.blob[4 * i..4 * i + 4].try_into().unwrap());
             }
         }
+        // Wine: dlls/d3d9/swapchain.c d3d9_swapchain_GetPresentParameters normalizes
+        // BackBufferCount (0 -> 1) and fills in hDeviceWindow from the device's focus window.
+        pp[3] = pp[3].max(1);
+        if pp[7] == 0 {
+            pp[7] = state.creation[2];
+        }
         drop(state);
         ctx.memory.write(pPresentationParameters, pp);
         S_OK
@@ -10377,6 +10481,8 @@ mod tests_fog_caps;
 mod tests_format_pitch;
 #[cfg(test)]
 mod tests_l6v5u5;
+#[cfg(test)]
+mod tests_present_cursor_validation;
 #[cfg(test)]
 mod tests_replica_unit;
 #[cfg(test)]

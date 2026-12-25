@@ -171,6 +171,36 @@ pub mod IDirect3D8 {
         Windowed: u32,
     ) -> u32 {
         note("IDirect3D8::CheckDeviceType");
+        // Wine: dlls/d3d8/directx.c d3d8_CheckDeviceType: unlike D3D9, D3D8 does not allow
+        // arbitrary format conversion in windowed mode; BackBufferFormat must match DisplayFormat
+        // (or its alpha sibling, or UNKNOWN when windowed).
+        if Adapter != 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        const D3DFMT_A8R8G8B8: u32 = 21;
+        const D3DFMT_X8R8G8B8: u32 = 22;
+        const D3DFMT_R5G6B5: u32 = 23;
+        const D3DFMT_X1R5G5B5: u32 = 24;
+        const D3DFMT_A1R5G5B5: u32 = 25;
+        let allowed = match DisplayFormat {
+            D3DFMT_X8R8G8B8 => {
+                BackBufferFormat == D3DFMT_X8R8G8B8
+                    || BackBufferFormat == D3DFMT_A8R8G8B8
+                    || (Windowed != 0 && BackBufferFormat == 0)
+            }
+            D3DFMT_R5G6B5 => {
+                BackBufferFormat == D3DFMT_R5G6B5 || (Windowed != 0 && BackBufferFormat == 0)
+            }
+            D3DFMT_X1R5G5B5 => {
+                BackBufferFormat == D3DFMT_X1R5G5B5
+                    || BackBufferFormat == D3DFMT_A1R5G5B5
+                    || (Windowed != 0 && BackBufferFormat == 0)
+            }
+            _ => false,
+        };
+        if !allowed {
+            return d3d9::D3DERR_NOTAVAILABLE;
+        }
         d3d9::IDirect3D9::CheckDeviceType(
             ctx,
             this,
