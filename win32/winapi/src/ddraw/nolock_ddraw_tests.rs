@@ -1410,3 +1410,140 @@ fn h101_flip_dsound_pump_timer_callback_releases_api_lock_turns() {
         || run_h101_flip_timer_ddraw_test(false),
     );
 }
+
+/// H102 + H107: In turn-taking mode (`THESEUS_THREADS=turn`), `ddraw::api_lock()` is a zero-cost
+/// no-op (zero atomic acquires, zero wakeups) and `gdi32::State::pin_pixels` returns an empty pin.
+#[test]
+fn h102_h107_turn_mode_api_lock_and_pixel_pin_are_noops() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h102_h107_turn_mode_api_lock_and_pixel_pin_are_noops"
+        ),
+        &[("THESEUS_THREADS", "turn"), ("THESEUS_STRICT_LOCKS", "1")],
+        || {
+            use std::sync::atomic::Ordering;
+            assert!(!crate::gil::parallel());
+            let acq0 = crate::ddraw::API_LOCK_ACQUIRES.load(Ordering::Relaxed);
+            let wakes0 = crate::ddraw::API_LOCK_WAKES.load(Ordering::Relaxed);
+            for _ in 0..100 {
+                let g1 = crate::ddraw::api_lock();
+                let g2 = crate::ddraw::api_lock();
+                let r = crate::ddraw::without_api_lock(|| 42u32);
+                assert_eq!(r, 42);
+                drop(g2);
+                drop(g1);
+            }
+            assert_eq!(
+                crate::ddraw::API_LOCK_ACQUIRES.load(Ordering::Relaxed) - acq0,
+                0,
+                "turn mode must not acquire ddraw::API_LOCK"
+            );
+            assert_eq!(
+                crate::ddraw::API_LOCK_WAKES.load(Ordering::Relaxed) - wakes0,
+                0,
+                "turn mode must not issue wakeups"
+            );
+
+            // H107: PixelPin is a no-op in turn mode (leaves pinned_pixels untouched).
+            let mut gdi = crate::gdi32::lock();
+            let pin = gdi.pin_pixels(&[0x1234_0000]);
+            assert!(!gdi.is_pixels_pinned(0x1234_0000));
+            drop(gdi);
+            drop(pin);
+        },
+    );
+}
+
+/// H102: In parallel mode, uncontended outermost acquire/release performs zero kernel wakeups
+/// (`API_LOCK_WAKES == 0`), recursive re-entry performs zero atomic acquires, and contended
+/// multi-thread access + `without_api_lock` + unwind recovery preserve mutual exclusion.
+#[test]
+fn h102_parallel_fast_atomic_api_lock_uncontended_contended_and_unwind() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h102_parallel_fast_atomic_api_lock_uncontended_contended_and_unwind"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            assert!(crate::gil::parallel());
+
+            // 1. Uncontended fast path + recursive re-entry: 0 wakeups, 1 atomic acquire per outer.
+            let acq0 = crate::ddraw::API_LOCK_ACQUIRES.load(Ordering::Relaxed);
+            let wakes0 = crate::ddraw::API_LOCK_WAKES.load(Ordering::Relaxed);
+            for _ in 0..500 {
+                let g1 = crate::ddraw::api_lock();
+                let g2 = crate::ddraw::api_lock();
+                let g3 = crate::ddraw::api_lock();
+                drop(g3);
+                drop(g2);
+                drop(g1);
+            }
+            assert_eq!(
+                crate::ddraw::API_LOCK_ACQUIRES.load(Ordering::Relaxed) - acq0,
+                500,
+                "recursive re-entry must not take the atomic lock again"
+            );
+            assert_eq!(
+                crate::ddraw::API_LOCK_WAKES.load(Ordering::Relaxed) - wakes0,
+                0,
+                "uncontended release must never issue a wakeup"
+            );
+
+            // 2. Unwind inside `without_api_lock` leaves lock cleanly released (not stuck/poisoned).
+            let res = std::panic::catch_unwind(|| {
+                let _g1 = crate::ddraw::api_lock();
+                let _g2 = crate::ddraw::api_lock();
+                crate::ddraw::without_api_lock(|| {
+                    panic!("simulated callback unwind");
+                });
+            });
+            assert!(res.is_err());
+            // Another thread must be able to acquire immediately.
+            let h = std::thread::spawn(|| {
+                let _g = crate::ddraw::api_lock();
+            });
+            h.join().unwrap();
+
+            // 3. Contended 4-thread mutual exclusion + without_api_lock stress.
+            const THREADS: usize = 4;
+            const ITERS: usize = 2_000;
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let in_cs = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::new();
+            for t in 0..THREADS {
+                let b = barrier.clone();
+                let in_cs = in_cs.clone();
+                let counter = counter.clone();
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    for i in 0..ITERS {
+                        let _g1 = crate::ddraw::api_lock();
+                        let _g2 = crate::ddraw::api_lock();
+                        let prev = in_cs.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(prev, 0, "mutual exclusion violated in api_lock");
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        if (i + t) % 32 == 0 {
+                            assert_eq!(in_cs.fetch_sub(1, Ordering::SeqCst), 1);
+                            crate::ddraw::without_api_lock(|| {
+                                std::thread::yield_now();
+                            });
+                            assert_eq!(in_cs.fetch_add(1, Ordering::SeqCst), 0);
+                        }
+                        assert_eq!(in_cs.fetch_sub(1, Ordering::SeqCst), 1);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(counter.load(Ordering::Relaxed), THREADS * ITERS);
+        },
+    );
+}

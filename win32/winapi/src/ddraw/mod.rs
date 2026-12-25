@@ -1,8 +1,16 @@
+#[cfg(any(debug_assertions, test))]
+use std::cell::RefCell;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+#[cfg(not(target_os = "linux"))]
+use std::sync::{Condvar, PoisonError};
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::HashMap,
-    sync::{Condvar, Mutex, PoisonError},
-    thread::ThreadId,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use crate::locked_state::LockedState;
@@ -343,98 +351,199 @@ pub(crate) fn primary_palette_colours() -> Option<Vec<u32>> {
     lock().primary_palette_colours()
 }
 
-// ---- Unified whole-call lock for ddraw, d3dim, d3d6, and d3d8 (H78-H82) ----
+// ---- Unified whole-call lock for ddraw, d3dim, d3d6, and d3d8 (H78-H82, H102) ----
 //
 // Wine holds one reentrant mutex (`wined3d_mutex_lock` / `wined3d_mutex_unlock`) around every
 // DirectDraw and legacy Direct3D API call (pixel reads/writes, GPU bridge uploads/readbacks,
 // render-target/texture/state binding, and presentation included), dropping it only while guest
 // code runs (enumeration callbacks, COM Release callbacks, window messages) or while blocking.
+//
+// When threads take turns (`!gil::parallel()`, including all web/wasm builds), only one guest
+// thread runs at a time and calls cannot be interrupted except where they explicitly release the
+// turn, so `api_lock()` returns a zero-cost no-op guard (identical to `main`; also resolves H109).
+//
+// In parallel mode, we use a classic 3-state futex lock (`0 = free`, `1 = locked, uncontended`,
+// `2 = locked, waiters may exist`) paired with per-thread `API_DEPTH`:
+// - Recursive re-entry on the owning thread: TLS load/store only (zero atomics).
+// - Outermost uncontended acquire: single `compare_exchange(0 -> 1, Acquire)`.
+// - Outermost uncontended release: single `swap(0, Release)`; wakes a waiter ONLY when the prior
+//   state was `2` (never enters the kernel when uncontended).
 
-struct ApiMutexState {
-    owner: Option<ThreadId>,
-    depth: u32,
-}
+static API_LOCK_STATE: AtomicU32 = AtomicU32::new(0);
 
-static API_MUTEX: Mutex<ApiMutexState> = Mutex::new(ApiMutexState {
-    owner: None,
-    depth: 0,
-});
-static API_CONDVAR: Condvar = Condvar::new();
+#[cfg(test)]
+pub(crate) static API_LOCK_ACQUIRES: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static API_LOCK_WAKES: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static API_DEPTH: Cell<u32> = const { Cell::new(0) };
+    #[cfg(any(debug_assertions, test))]
     static API_AUDIT: RefCell<Option<crate::gil::lock_audit::Guard>> = const { RefCell::new(None) };
+}
+
+#[cfg(not(target_os = "linux"))]
+static API_WAIT_MU: Mutex<()> = Mutex::new(());
+#[cfg(not(target_os = "linux"))]
+static API_WAIT_CV: Condvar = Condvar::new();
+
+#[cold]
+#[inline(never)]
+fn wait_contended() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // FUTEX_WAIT | FUTEX_PRIVATE_FLAG (128): sleep while API_LOCK_STATE == 2.
+        libc::syscall(
+            libc::SYS_futex,
+            API_LOCK_STATE.as_ptr(),
+            128,
+            2u32,
+            std::ptr::null::<libc::timespec>(),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let guard = API_WAIT_MU.lock().unwrap_or_else(PoisonError::into_inner);
+        if API_LOCK_STATE.load(Ordering::Acquire) == 2 {
+            drop(
+                API_WAIT_CV
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn wake_waiter() {
+    #[cfg(test)]
+    API_LOCK_WAKES.fetch_add(1, Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // FUTEX_WAKE | FUTEX_PRIVATE_FLAG (129): wake one waiter.
+        libc::syscall(libc::SYS_futex, API_LOCK_STATE.as_ptr(), 129, 1);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _guard = API_WAIT_MU.lock().unwrap_or_else(PoisonError::into_inner);
+        API_WAIT_CV.notify_one();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn acquire_slow() {
+    for _ in 0..40 {
+        std::hint::spin_loop();
+        if API_LOCK_STATE.load(Ordering::Relaxed) == 0
+            && API_LOCK_STATE
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            return;
+        }
+    }
+    loop {
+        if API_LOCK_STATE.swap(2, Ordering::Acquire) == 0 {
+            return;
+        }
+        wait_contended();
+    }
 }
 
 /// Guard holding the unified reentrant `ddraw`/`d3dim`/`d3d6`/`d3d8` API lock (rank `DDRAW_API`).
 #[must_use]
 pub struct ApiLockGuard {
-    _private: (),
+    active: bool,
 }
 
 /// Acquire the unified reentrant call lock for `ddraw`, `d3dim`, `d3d6`, and `d3d8`
-/// (`lock_audit::DDRAW_API = 26`). Reentrant on the owning thread; released when the outermost
-/// guard drops or temporarily inside `without_api_lock`.
+/// (`lock_audit::DDRAW_API = 26`). Zero-cost no-op in turn-taking mode (and on wasm).
+/// Reentrant on the owning thread; released when the outermost guard drops or temporarily inside
+/// `without_api_lock`.
+#[inline(always)]
 pub fn api_lock() -> ApiLockGuard {
+    if cfg!(target_family = "wasm") || !crate::gil::parallel() {
+        return ApiLockGuard { active: false };
+    }
+    api_lock_parallel()
+}
+
+#[inline(never)]
+fn api_lock_parallel() -> ApiLockGuard {
     let d = API_DEPTH.get();
     if d > 0 {
         API_DEPTH.set(d.saturating_add(1));
-        return ApiLockGuard { _private: () };
+        return ApiLockGuard { active: true };
     }
+    #[cfg(any(debug_assertions, test))]
     let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::DDRAW_API, "ddraw::API_LOCK");
-    let me = std::thread::current().id();
-    let mut st = API_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
-    while st.owner.is_some() && st.owner != Some(me) {
-        st = API_CONDVAR.wait(st).unwrap_or_else(PoisonError::into_inner);
+    #[cfg(test)]
+    API_LOCK_ACQUIRES.fetch_add(1, Ordering::Relaxed);
+    if API_LOCK_STATE
+        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        acquire_slow();
     }
-    st.owner = Some(me);
-    st.depth = 1;
-    drop(st);
     API_DEPTH.set(1);
+    #[cfg(any(debug_assertions, test))]
     API_AUDIT.with(|a| *a.borrow_mut() = Some(audit));
-    ApiLockGuard { _private: () }
+    ApiLockGuard { active: true }
 }
 
 impl Drop for ApiLockGuard {
+    #[inline(always)]
     fn drop(&mut self) {
-        let d = API_DEPTH.get();
-        if d == 0 {
-            // Released by `without_api_lock` during an unwind (e.g. CallbackJump/panic).
+        if !self.active {
             return;
         }
-        if d > 1 {
-            API_DEPTH.set(d - 1);
-            return;
-        }
-        API_DEPTH.set(0);
-        {
-            let mut st = API_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
-            debug_assert_eq!(st.owner, Some(std::thread::current().id()));
-            st.owner = None;
-            st.depth = 0;
-            API_CONDVAR.notify_one();
-        }
-        API_AUDIT.with(|a| *a.borrow_mut() = None);
+        api_unlock_parallel();
     }
+}
+
+#[inline(never)]
+fn api_unlock_parallel() {
+    let d = API_DEPTH.get();
+    if d == 0 {
+        // Released by `without_api_lock` during an unwind (e.g. CallbackJump/panic).
+        return;
+    }
+    if d > 1 {
+        API_DEPTH.set(d - 1);
+        return;
+    }
+    API_DEPTH.set(0);
+    if API_LOCK_STATE.swap(0, Ordering::Release) != 1 {
+        wake_waiter();
+    }
+    #[cfg(any(debug_assertions, test))]
+    API_AUDIT.with(|a| *a.borrow_mut() = None);
 }
 
 /// Temporarily release the unified `ddraw`/`d3dim`/`d3d6`/`d3d8` API lock while running guest
 /// code (enumeration/COM callbacks, window messages) or blocking waits, then reacquire it on normal
 /// return. If `f` unwinds (including `CallbackJump` out of a callback), leaves the lock released
 /// so outer `ApiLockGuard`s unwind cleanly without blocking or poisoning.
+#[inline]
 pub fn without_api_lock<R>(f: impl FnOnce() -> R) -> R {
+    if cfg!(target_family = "wasm") || !crate::gil::parallel() {
+        return f();
+    }
+    without_api_lock_parallel(f)
+}
+
+fn without_api_lock_parallel<R>(f: impl FnOnce() -> R) -> R {
     let saved = API_DEPTH.get();
     if saved == 0 {
         return f();
     }
     API_DEPTH.set(0);
-    {
-        let mut st = API_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
-        debug_assert_eq!(st.owner, Some(std::thread::current().id()));
-        st.owner = None;
-        st.depth = 0;
-        API_CONDVAR.notify_one();
+    if API_LOCK_STATE.swap(0, Ordering::Release) != 1 {
+        wake_waiter();
     }
+    #[cfg(any(debug_assertions, test))]
     API_AUDIT.with(|a| *a.borrow_mut() = None);
     crate::gil::lock_audit::assert_none_held("ddraw::without_api_lock");
 
@@ -448,17 +557,19 @@ pub fn without_api_lock<R>(f: impl FnOnce() -> R) -> R {
                 // Leave released on unwind (e.g. CallbackJump or panic inside callback).
                 return;
             }
+            #[cfg(any(debug_assertions, test))]
             let audit =
                 crate::gil::lock_audit::push(crate::gil::lock_audit::DDRAW_API, "ddraw::API_LOCK");
-            let me = std::thread::current().id();
-            let mut st = API_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
-            while st.owner.is_some() && st.owner != Some(me) {
-                st = API_CONDVAR.wait(st).unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            API_LOCK_ACQUIRES.fetch_add(1, Ordering::Relaxed);
+            if API_LOCK_STATE
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                acquire_slow();
             }
-            st.owner = Some(me);
-            st.depth = 1;
-            drop(st);
             API_DEPTH.set(self.saved);
+            #[cfg(any(debug_assertions, test))]
             API_AUDIT.with(|a| *a.borrow_mut() = Some(audit));
         }
     }

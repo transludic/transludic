@@ -126,7 +126,16 @@ pub struct State {
 
 impl State {
     /// Pin each non-zero unique guest pixel address in `addrs` while holding `gdi32::STATE`.
+    /// Zero-cost no-op when threads take turns (and on wasm): a GDI drawing pass never hands
+    /// over the turn while touching pixels (H107).
     pub(crate) fn pin_pixels(&mut self, addrs: &[u32]) -> PixelPin {
+        if cfg!(target_family = "wasm") || !crate::gil::parallel() {
+            return PixelPin {
+                addrs: [0; 2],
+                len: 0,
+                released: true,
+            };
+        }
         let mut out = [0u32; 2];
         let mut len = 0usize;
         for &addr in addrs {
