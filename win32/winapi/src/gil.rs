@@ -344,6 +344,8 @@ pub mod lock_audit {
     pub const DSOUND_AUX: u8 = 37;
     /// Lazy COM vtable initialization (`com::VTABLE_INIT`, calls `lookup_export` (40) / heap (50)).
     pub const COM_VTABLE: u8 = 38;
+    /// `kernel32::hlocal` moveable handle table and block-owner map (acquires `KERNEL32` (40) / heap (50)).
+    pub const HLOCAL: u8 = 39;
     /// `kernel32::STATE`.
     pub const KERNEL32: u8 = 40;
     /// `kernel32::file` handle/open state.
