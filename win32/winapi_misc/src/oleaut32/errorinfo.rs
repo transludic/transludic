@@ -12,7 +12,7 @@ use runtime::Context;
 use crate::com::{self, com_methods};
 use crate::fxhash::FxHashMap as HashMap;
 
-use super::ordinal150;
+use super::alloc_bstr_units;
 
 const S_OK: u32 = 0;
 const S_FALSE: u32 = 1;
@@ -67,37 +67,35 @@ fn state<R>(f: impl FnOnce(&mut ErrorInfoState) -> R) -> R {
     f(g.get_or_insert_with(Default::default))
 }
 
-fn read_wstr_opt(ctx: &Context, ptr: u32) -> Option<Vec<u16>> {
+fn read_wstr_opt(ctx: &Context, call: &'static str, ptr: u32) -> Result<Option<Vec<u16>>, u32> {
     if ptr == 0 {
-        return None;
+        return Ok(None);
     }
     let mut out = Vec::new();
     let mut off = 0u32;
     loop {
-        let addr = ptr.checked_add(off)?;
-        let unit = crate::guest::user_bytes(&ctx.memory, addr, 2)
+        let Some(addr) = ptr.checked_add(off) else {
+            crate::guest::bad_pointer(call, ptr);
+            return Err(E_INVALIDARG);
+        };
+        let Some(unit) = crate::guest::user_bytes(&ctx.memory, addr, 2)
             .and_then(|b| <[u8; 2]>::try_from(b).ok())
-            .map(u16::from_le_bytes)?;
+            .map(u16::from_le_bytes)
+        else {
+            crate::guest::bad_pointer(call, ptr);
+            return Err(E_INVALIDARG);
+        };
         if unit == 0 {
             break;
         }
         out.push(unit);
-        off = off.checked_add(2)?;
+        let Some(next) = off.checked_add(2) else {
+            crate::guest::bad_pointer(call, ptr);
+            return Err(E_INVALIDARG);
+        };
+        off = next;
     }
-    Some(out)
-}
-
-fn alloc_bstr_from_units(ctx: &mut Context, units: &[u16]) -> u32 {
-    let mut bytes = Vec::with_capacity(units.len().saturating_mul(2));
-    for &u in units {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let len = u32::try_from(bytes.len()).unwrap_or(0);
-    let bstr = ordinal150(ctx, 0, len);
-    if bstr != 0 && !bytes.is_empty() {
-        crate::guest::write_user(&mut ctx.memory, bstr, &bytes);
-    }
-    bstr
+    Ok(Some(out))
 }
 
 fn get_bstr_field(
@@ -118,7 +116,7 @@ fn get_bstr_field(
     let bstr = match text {
         None => 0,
         Some(units) => {
-            let b = alloc_bstr_from_units(ctx, &units);
+            let b = alloc_bstr_units(ctx, &units);
             if b == 0 {
                 return E_OUTOFMEMORY;
             }
@@ -255,9 +253,6 @@ pub fn CreateErrorInfo(ctx: &mut Context, pperrinfo: u32) -> u32 {
                 return hr;
             }
         };
-    if err_ptr == 0 || create_ptr == 0 || support_ptr == 0 {
-        return E_OUTOFMEMORY;
-    }
     if !crate::guest::write_user(&mut ctx.memory, pperrinfo, &create_ptr.to_le_bytes()) {
         let k = crate::kernel32::lock();
         k.process_heap.free(&mut ctx.memory, err_ptr);
@@ -301,6 +296,19 @@ pub fn ordinal202(ctx: &mut Context, pperrinfo: u32) -> u32 {
     CreateErrorInfo(ctx, pperrinfo)
 }
 
+/// Release and clear the exiting thread's active `IErrorInfo` slot, invoked from
+/// `ole32::thread_exiting` (Wine: `com_cleanup_tlsdata`).
+pub(super) fn thread_exiting(ctx: &mut Context) {
+    let old = state(|s| s.thread_slots.remove(&ctx.thread_id)).unwrap_or(0);
+    if old != 0 {
+        if is_ours(old) {
+            release_common(ctx, old);
+        } else {
+            crate::ole32::guest_method(ctx, old, 2, &[]);
+        }
+    }
+}
+
 /// SetErrorInfo (ordinal 201): sets the calling thread's error object (`perrinfo` AddRef'd;
 /// previous error object Released; NULL clears the slot).
 // provenance: wine-informed dlls/combase/errorinfo.c SetErrorInfo
@@ -309,6 +317,9 @@ pub fn ordinal202(ctx: &mut Context, pperrinfo: u32) -> u32 {
 pub fn SetErrorInfo(ctx: &mut Context, dwReserved: u32, perrinfo: u32) -> u32 {
     if dwReserved != 0 {
         return E_INVALIDARG;
+    }
+    if perrinfo != 0 {
+        crate::ole32::register_errorinfo_thread_exit(thread_exiting);
     }
     // AddRef new before releasing old so re-setting the same object stays alive.
     if perrinfo != 0 {
@@ -518,7 +529,10 @@ pub mod ICreateErrorInfo {
     // Wine: dlls/combase/errorinfo.c create_errorinfo_SetSource
     #[win32_derive::dllexport]
     pub fn SetSource(ctx: &mut Context, this: u32, szSource: u32) -> u32 {
-        let text = read_wstr_opt(ctx, szSource);
+        let text = match read_wstr_opt(ctx, "ICreateErrorInfo::SetSource", szSource) {
+            Ok(t) => t,
+            Err(hr) => return hr,
+        };
         state(|s| {
             if let Some(&id) = s.ptr_to_id.get(&this)
                 && let Some(obj) = s.objects.get_mut(&id)
@@ -532,7 +546,10 @@ pub mod ICreateErrorInfo {
     // Wine: dlls/combase/errorinfo.c create_errorinfo_SetDescription
     #[win32_derive::dllexport]
     pub fn SetDescription(ctx: &mut Context, this: u32, szDescription: u32) -> u32 {
-        let text = read_wstr_opt(ctx, szDescription);
+        let text = match read_wstr_opt(ctx, "ICreateErrorInfo::SetDescription", szDescription) {
+            Ok(t) => t,
+            Err(hr) => return hr,
+        };
         state(|s| {
             if let Some(&id) = s.ptr_to_id.get(&this)
                 && let Some(obj) = s.objects.get_mut(&id)
@@ -546,7 +563,10 @@ pub mod ICreateErrorInfo {
     // Wine: dlls/combase/errorinfo.c create_errorinfo_SetHelpFile
     #[win32_derive::dllexport]
     pub fn SetHelpFile(ctx: &mut Context, this: u32, szHelpFile: u32) -> u32 {
-        let text = read_wstr_opt(ctx, szHelpFile);
+        let text = match read_wstr_opt(ctx, "ICreateErrorInfo::SetHelpFile", szHelpFile) {
+            Ok(t) => t,
+            Err(hr) => return hr,
+        };
         state(|s| {
             if let Some(&id) = s.ptr_to_id.get(&this)
                 && let Some(obj) = s.objects.get_mut(&id)

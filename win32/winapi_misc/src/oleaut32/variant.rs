@@ -9,7 +9,10 @@ use super::safearray::{
     SafeArrayCopy, SafeArrayCreate, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
 };
 use super::variant_ops::VariantCopyInd;
-use super::{ordinal6, ordinal9, ordinal10, ordinal149, ordinal150, valid_vartype};
+use super::{
+    alloc_bstr_str, ordinal6, ordinal9, ordinal10, ordinal149, ordinal150, read_bstr_string,
+    valid_vartype,
+};
 
 const S_OK: u32 = 0;
 const E_INVALIDARG: u32 = 0x8007_0057;
@@ -244,34 +247,6 @@ fn deref_byref(ctx: &Context, mut raw: [u8; 16]) -> Result<[u8; 16], u32> {
         _ => return Err(DISP_E_BADVARTYPE),
     };
     Ok(make_var(base, payload))
-}
-
-fn read_bstr_string(ctx: &Context, bstr: u32) -> Option<String> {
-    if bstr == 0 {
-        return Some(String::new());
-    }
-    let byte_len = rd32(ctx, bstr.checked_sub(4)?)?;
-    let slice = crate::guest::user_bytes(&ctx.memory, bstr, byte_len as usize)?;
-    let units: Vec<u16> = slice
-        .chunks_exact(2)
-        .filter_map(|c| <[u8; 2]>::try_from(c).ok())
-        .map(u16::from_le_bytes)
-        .collect();
-    Some(String::from_utf16_lossy(&units))
-}
-
-fn alloc_bstr_str(ctx: &mut Context, s: &str) -> u32 {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let mut bytes = Vec::with_capacity(units.len().saturating_mul(2));
-    for u in units {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let len = u32::try_from(bytes.len()).unwrap_or(0);
-    let bstr = ordinal150(ctx, 0, len);
-    if bstr != 0 && !bytes.is_empty() {
-        crate::guest::write_user(&mut ctx.memory, bstr, &bytes);
-    }
-    bstr
 }
 
 /// Extract a numeric value from a scalar variant as `f64` (or exact `i64`/`u64` where applicable).

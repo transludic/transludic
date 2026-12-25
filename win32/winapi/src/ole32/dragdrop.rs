@@ -497,24 +497,21 @@ fn probe_data_object_formats(ctx: &mut Context, data_object: u32, scratch: u32) 
         return;
     }
 
-    // Pass 1: count available formats.
-    let mut count = 0u32;
-    while count < MAX_ENUM_FORMATS {
+    // Pass 1: probe available formats (mirrors Windows DoDragDrop's initial count pass).
+    for _ in 0..MAX_ENUM_FORMATS {
         crate::guest::fill(&mut ctx.memory, fmt_buf, SIZEOF_FORMATETC as usize, 0);
         let next_hr = guest_method(ctx, penum, SLOT_ENUMFMT_NEXT, &[1, fmt_buf, 0]).unwrap_or(1);
         if next_hr != S_OK {
             break;
         }
         free_formatetc_ptd(ctx, fmt_buf);
-        count = count.saturating_add(1);
     }
 
     // Pass 2: reset and collect formats, remembering the first one for QueryGetData.
     let reset_hr = guest_method(ctx, penum, SLOT_ENUMFMT_RESET, &[]).unwrap_or(E_FAIL);
     let mut have_first = false;
     if reset_hr == S_OK {
-        let mut collected = 0u32;
-        while collected < MAX_ENUM_FORMATS {
+        for _ in 0..MAX_ENUM_FORMATS {
             crate::guest::fill(&mut ctx.memory, fmt_buf, SIZEOF_FORMATETC as usize, 0);
             let next_hr =
                 guest_method(ctx, penum, SLOT_ENUMFMT_NEXT, &[1, fmt_buf, 0]).unwrap_or(1);
@@ -534,7 +531,6 @@ fn probe_data_object_formats(ctx: &mut Context, data_object: u32, scratch: u32) 
             } else {
                 free_formatetc_ptd(ctx, fmt_buf);
             }
-            collected = collected.saturating_add(1);
         }
     }
 

@@ -172,8 +172,7 @@ pub(super) fn udate_from_date(date_in: f64) -> Result<UDate, u32> {
 
     let mut whole_days = date_in.trunc() as i32;
     let frac_day = date_in.fract().abs();
-    let millis = (frac_day * 86_400_000.0).round() as u64;
-    let mut secs = millis.saturating_add(500).wrapping_div(1_000) as u32;
+    let mut secs = (frac_day * 86_400.0).round() as u32;
     if secs >= 86_400 {
         if whole_days < DATE_MAX_DAYS {
             whole_days = whole_days.wrapping_add(1);

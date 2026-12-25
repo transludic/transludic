@@ -9,7 +9,9 @@ use runtime::Context;
 use super::date::udate_from_date;
 use super::safearray::SafeArrayCopy;
 use super::variant::VariantChangeTypeEx;
-use super::{ordinal6, ordinal9, ordinal10, ordinal149, ordinal150};
+use super::{
+    alloc_bstr_str, ordinal6, ordinal9, ordinal10, ordinal149, ordinal150, read_bstr_string,
+};
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -92,34 +94,6 @@ fn var_u64(raw: &[u8; 16], off: usize) -> u64 {
     raw.get(off..off.saturating_add(8))
         .and_then(|b| <[u8; 8]>::try_from(b).ok())
         .map_or(0, u64::from_le_bytes)
-}
-
-fn alloc_bstr_str(ctx: &mut Context, s: &str) -> u32 {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let mut bytes = Vec::with_capacity(units.len().saturating_mul(2));
-    for u in units {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let len = u32::try_from(bytes.len()).unwrap_or(0);
-    let bstr = ordinal150(ctx, 0, len);
-    if bstr != 0 && !bytes.is_empty() {
-        crate::guest::write_user(&mut ctx.memory, bstr, &bytes);
-    }
-    bstr
-}
-
-fn read_bstr_string(ctx: &Context, bstr: u32) -> Option<String> {
-    if bstr == 0 {
-        return Some(String::new());
-    }
-    let byte_len = rd32(ctx, bstr.checked_sub(4)?)?;
-    let slice = crate::guest::user_bytes(&ctx.memory, bstr, byte_len as usize)?;
-    let units: Vec<u16> = slice
-        .chunks_exact(2)
-        .filter_map(|c| <[u8; 2]>::try_from(c).ok())
-        .map(u16::from_le_bytes)
-        .collect();
-    Some(String::from_utf16_lossy(&units))
 }
 
 fn scalar_byref_size(base_vt: u16) -> usize {
@@ -718,7 +692,6 @@ fn validate_cat_pair(left: CatClass, right: CatClass) -> Result<(), u32> {
 /// Convert a variant operand to a BSTR for `VarCat` or `VarCmp`. Returns `(bstr, should_free)`.
 fn var_to_bstr(
     ctx: &mut Context,
-    var_addr: u32,
     raw: &[u8; 16],
     lcid: u32,
     flags: u16,
@@ -808,7 +781,6 @@ fn var_to_bstr(
     } else if allow_typemismatch_null && hr == DISP_E_TYPEMISMATCH {
         Ok((0, false))
     } else {
-        let _ = var_addr;
         Err(hr)
     }
 }
@@ -839,20 +811,18 @@ pub fn VarCat(ctx: &mut Context, left: u32, right: u32, out: u32) -> u32 {
     }
 
     let flags = VARIANT_ALPHABOOL | VARIANT_LOCALBOOL;
-    let (left_bstr, free_left) = match var_to_bstr(ctx, left, &lraw, 0, flags, true) {
+    // Wine leaves `out` untouched if operand conversion fails (preserving it when `out` aliases
+    // an input variant).
+    let (left_bstr, free_left) = match var_to_bstr(ctx, &lraw, 0, flags, true) {
         Ok(v) => v,
-        Err(hr) => {
-            crate::guest::write_user(&mut ctx.memory, out, &VT_EMPTY.to_le_bytes());
-            return hr;
-        }
+        Err(hr) => return hr,
     };
-    let (right_bstr, free_right) = match var_to_bstr(ctx, right, &rraw, 0, flags, true) {
+    let (right_bstr, free_right) = match var_to_bstr(ctx, &rraw, 0, flags, true) {
         Ok(v) => v,
         Err(hr) => {
             if free_left {
                 ordinal6(ctx, left_bstr);
             }
-            crate::guest::write_user(&mut ctx.memory, out, &VT_EMPTY.to_le_bytes());
             return hr;
         }
     };
@@ -960,7 +930,6 @@ fn cmp_ord<T: PartialOrd>(a: T, b: T) -> u32 {
 
 #[derive(Clone, Copy)]
 struct CmpOperand {
-    addr: u32,
     raw: [u8; 16],
     base_vt: u16,
     reserved: bool,
@@ -971,7 +940,6 @@ impl CmpOperand {
         let raw = rd_var(ctx, addr)?;
         let full_vt = var_u16(&raw, 0);
         Some(Self {
-            addr,
             raw,
             base_vt: full_vt & VT_TYPEMASK,
             reserved: (full_vt & VT_RESERVED) != 0,
@@ -1041,7 +1009,7 @@ fn cmp_bstr_against_other(
     }
     match (bstr_op.reserved, other_op.reserved) {
         (false, false) => BstrCmpOutcome::Ordered(VARCMP_GT),
-        (true, false) => match var_to_bstr(ctx, other_op.addr, &other_op.raw, lcid, 0, false) {
+        (true, false) => match var_to_bstr(ctx, &other_op.raw, lcid, 0, false) {
             Ok((other_bstr, should_free)) => {
                 let ord = VarBstrCmp(ctx, bstr_ptr, other_bstr, lcid, flags);
                 if should_free {

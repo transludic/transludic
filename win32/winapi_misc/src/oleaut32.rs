@@ -159,6 +159,43 @@ pub fn ordinal150(ctx: &mut Context, psz: u32, len: u32) -> u32 {
     alloc_bstr(ctx, len, psz)
 }
 
+/// Allocate a BSTR containing UTF-16 code units `units` (returns 0 on OOM).
+pub(super) fn alloc_bstr_units(ctx: &mut Context, units: &[u16]) -> u32 {
+    let mut bytes = Vec::with_capacity(units.len().saturating_mul(2));
+    for &u in units {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let len = u32::try_from(bytes.len()).unwrap_or(0);
+    let bstr = ordinal150(ctx, 0, len);
+    if bstr != 0 && !bytes.is_empty() {
+        crate::guest::write_user(&mut ctx.memory, bstr, &bytes);
+    }
+    bstr
+}
+
+/// Allocate a BSTR containing `s` encoded as UTF-16 (returns 0 on OOM).
+pub(super) fn alloc_bstr_str(ctx: &mut Context, s: &str) -> u32 {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    alloc_bstr_units(ctx, &units)
+}
+
+/// Read a guest BSTR (NULL -> empty string) into a Rust `String`; returns `None` if unreadable.
+pub(super) fn read_bstr_string(ctx: &Context, bstr: u32) -> Option<String> {
+    if bstr == 0 {
+        return Some(String::new());
+    }
+    let byte_len = crate::guest::user_bytes(&ctx.memory, bstr.checked_sub(4)?, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)?;
+    let slice = crate::guest::user_bytes(&ctx.memory, bstr, byte_len as usize)?;
+    let units: Vec<u16> = slice
+        .chunks_exact(2)
+        .filter_map(|c| <[u8; 2]>::try_from(c).ok())
+        .map(u16::from_le_bytes)
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
 /// VariantInit (ordinal 8): VT_EMPTY.
 #[win32_derive::dllexport]
 pub fn ordinal8(ctx: &mut Context, pvarg: u32) -> u32 {

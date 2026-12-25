@@ -175,3 +175,92 @@ fn errorinfo_lifecycle_and_thread_isolation() {
         },
     );
 }
+
+#[test]
+fn m13_thread_exit_releases_errorinfo_and_m14_unreadable_setters() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::m13_thread_exit_releases_errorinfo_and_m14_unreadable_setters"
+        ),
+        || {
+            let mut ctx = context_with(0x40000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10000, 0x30000);
+            register_errorinfo();
+
+            let out = 0x2000u32;
+            let iid = 0x2020u32;
+            let s_src = 0x2100u32;
+            let s_desc = 0x2140u32;
+            let s_help = 0x2180u32;
+            write_wstr(&mut ctx, s_src, "kept_src");
+            write_wstr(&mut ctx, s_desc, "kept_desc");
+            write_wstr(&mut ctx, s_help, "kept_help");
+
+            assert_eq!(CreateErrorInfo(&mut ctx, out), S_OK);
+            let create = ctx.memory.read::<u32>(out);
+            assert_eq!(ICreateErrorInfo::SetSource(&mut ctx, create, s_src), S_OK);
+            assert_eq!(
+                ICreateErrorInfo::SetDescription(&mut ctx, create, s_desc),
+                S_OK
+            );
+            assert_eq!(
+                ICreateErrorInfo::SetHelpFile(&mut ctx, create, s_help),
+                S_OK
+            );
+
+            // M14: unreadable non-NULL pointers fail with E_INVALIDARG and preserve fields.
+            let bad = 0xDEAD_BEE0u32;
+            assert_eq!(
+                ICreateErrorInfo::SetSource(&mut ctx, create, bad),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                ICreateErrorInfo::SetDescription(&mut ctx, create, bad),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                ICreateErrorInfo::SetHelpFile(&mut ctx, create, bad),
+                E_INVALIDARG
+            );
+
+            ctx.memory.write::<[u8; 16]>(iid, IID_IERRORINFO);
+            assert_eq!(
+                ICreateErrorInfo::QueryInterface(&mut ctx, create, iid, out),
+                S_OK
+            );
+            let err = ctx.memory.read::<u32>(out);
+
+            assert_eq!(IErrorInfo::GetSource(&mut ctx, err, out), S_OK);
+            let b = ctx.memory.read::<u32>(out);
+            assert_eq!(read_bstr(&mut ctx, b), "kept_src");
+            SysFreeString(&mut ctx, b);
+
+            assert_eq!(IErrorInfo::GetDescription(&mut ctx, err, out), S_OK);
+            let b = ctx.memory.read::<u32>(out);
+            assert_eq!(read_bstr(&mut ctx, b), "kept_desc");
+            SysFreeString(&mut ctx, b);
+
+            assert_eq!(IErrorInfo::GetHelpFile(&mut ctx, err, out), S_OK);
+            let b = ctx.memory.read::<u32>(out);
+            assert_eq!(read_bstr(&mut ctx, b), "kept_help");
+            SysFreeString(&mut ctx, b);
+
+            // M13: SetErrorInfo bumps refcount (2 -> 3); ole32::thread_exiting releases and clears
+            // the thread's error slot without leaking the object.
+            assert_eq!(ICreateErrorInfo::Release(&mut ctx, create), 1);
+            assert_eq!(SetErrorInfo(&mut ctx, 0, err), S_OK);
+            // Local ref + thread slot = 2; AddRef/Release confirms refcount is 2.
+            assert_eq!(IErrorInfo::AddRef(&mut ctx, err), 3);
+            assert_eq!(IErrorInfo::Release(&mut ctx, err), 2);
+
+            crate::ole32::thread_exiting(&mut ctx);
+
+            // Thread slot is now cleared and refcount dropped to 1 (only our local ref left).
+            assert_eq!(GetErrorInfo(&mut ctx, 0, out), S_FALSE);
+            assert_eq!(ctx.memory.read::<u32>(out), 0);
+            assert_eq!(IErrorInfo::Release(&mut ctx, err), 0);
+        },
+    );
+}

@@ -262,10 +262,22 @@ pub fn CoRegisterMessageFilter(
     S_OK
 }
 
-/// A thread exits (kernel32 exit_thread): it leaves its apartment however many
-/// CoInitialize(Ex) calls it made, and an apartment that ends with it is revoked.
+static ERRORINFO_THREAD_EXIT: std::sync::OnceLock<fn(&mut Context)> = std::sync::OnceLock::new();
+
+/// Register oleaut32's per-thread `IErrorInfo` teardown callback so `ole32::thread_exiting`
+/// releases any active error object on thread exit without a reverse crate dependency.
+pub fn register_errorinfo_thread_exit(f: fn(&mut Context)) {
+    let _ = ERRORINFO_THREAD_EXIT.set(f);
+}
+
+/// A thread exits (kernel32 exit_thread): it releases any per-thread error info, leaves its
+/// apartment however many CoInitialize(Ex) calls it made, and an apartment that ends with it
+/// is revoked.
 // Wine: dlls/combase/combase.c DllMain DLL_THREAD_DETACH, com_cleanup_tlsdata (apartment_release)
-pub(crate) fn thread_exiting(ctx: &mut Context) {
+pub fn thread_exiting(ctx: &mut Context) {
+    if let Some(f) = ERRORINFO_THREAD_EXIT.get() {
+        f(ctx);
+    }
     apartments(|a| {
         if let Some((_, inits)) = a.threads.get_mut(&ctx.thread_id) {
             *inits = 1;
@@ -283,8 +295,8 @@ pub(crate) fn thread_exiting(ctx: &mut Context) {
 /// The count is the thread's own, apart from the apartment's: CoUninitialize doesn't undo it.
 // Wine: dlls/ole32/ole2.c OleInitialize (COM_CurrentInfo()->ole_inits). On the process's first,
 // Wine also starts the OLE clipboard, drag and drop and shared menus. The OLE clipboard
-// (ole32_clip.rs) needs no start (no clipboard window: issue 1411); drag and drop and shared
-// menus don't exist in winapi yet.
+// (ole32_clip.rs) and drag and drop (ole32/dragdrop.rs) need no upfront start; shared menus
+// don't exist in winapi yet.
 #[win32_derive::dllexport]
 pub fn OleInitialize(ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
     let hr = CoInitializeEx(ctx, 0, COINIT_APARTMENTTHREADED);

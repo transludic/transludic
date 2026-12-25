@@ -156,6 +156,23 @@ fn system_time_and_dos_datetime_conversions() {
     assert_eq!(ctx.memory.read::<u16>(st_addr + 10), 59);
     assert_eq!(ctx.memory.read::<u16>(st_addr + 12), 59);
 
+    // M21: single rounding of seconds — 0.4996s rounds down to 0s (not double-rounded to 500ms -> 1s),
+    // while 0.5004s rounds up to 1s.
+    assert_eq!(
+        VariantTimeToSystemTime(&mut ctx, 1.0 + 0.4996 / 86_400.0, st_addr),
+        1
+    );
+    assert_eq!(ctx.memory.read::<u16>(st_addr + 8), 0);
+    assert_eq!(ctx.memory.read::<u16>(st_addr + 10), 0);
+    assert_eq!(ctx.memory.read::<u16>(st_addr + 12), 0);
+    assert_eq!(
+        VariantTimeToSystemTime(&mut ctx, 1.0 + 0.5004 / 86_400.0, st_addr),
+        1
+    );
+    assert_eq!(ctx.memory.read::<u16>(st_addr + 8), 0);
+    assert_eq!(ctx.memory.read::<u16>(st_addr + 10), 0);
+    assert_eq!(ctx.memory.read::<u16>(st_addr + 12), 1);
+
     // DosDateTimeToVariantTime / VariantTimeToDosDateTime.
     let mk_dos_date =
         |d: u16, m: u16, y: u16| (d & 0x1f) | ((m & 0xf) << 5) | (((y - 1980) & 0x7f) << 9);
