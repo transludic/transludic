@@ -597,7 +597,7 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec
     // A guarded callback can borrow its caller's mask when the
     // private copy has exactly one possible call out. Keep every
     // resume entry on the same signature as the primary path.
-    let guards = vec_mask(r) == 0 && primary_entry(r, leaves).is_none();
+    let guards = vec_mask(r) == 0 && primary_entry(r, leaves, Addresses::Wrapping).is_none();
     sites
         .values()
         .flatten()

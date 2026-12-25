@@ -897,7 +897,7 @@ fn independent_with(r: &Region, allow_strings: bool, allow_divide: bool) -> bool
 /// only an exceptional divide or periodic spin can reach the runtime.
 /// Keep both hooks on the real CPU, including any updates on resume.
 pub(super) fn guarded_regs(r: &Region, leaves: &[&Region]) -> bool {
-    guarded_body(r, true) && primary_entry(r, leaves).is_none()
+    guarded_body(r, true) && primary_entry(r, leaves, Addresses::Wrapping).is_none()
         || division::inline_pair(r)
             && r.blocks.iter().flat_map(|b| &b.ops).all(|op| match op {
                 Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => e.poll.is_none(),
