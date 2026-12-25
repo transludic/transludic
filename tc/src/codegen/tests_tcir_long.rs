@@ -490,7 +490,8 @@ fn cross_call_flags_keep_direct_callees_and_refuse_undefined_reads() {
         "{err}"
     );
 
-    // Pointer-called (address-taken) function reading CF at entry: refused.
+    // Pointer-called (address-taken) function reading CF at entry when the module has an
+    // unresolved pointer call: warns instead of refusing (P6).
     let mut ptr_entry = state(&[
         (0x1000, &[0xff, 0xd0], None), // call rax
         (0x1002, &[0xc3], None),       // ret
@@ -509,14 +510,8 @@ fn cross_call_flags_keep_direct_callees_and_refuse_undefined_reads() {
     for f in &part.funcs {
         assert!(cg.try_ir_long(&mut long, f, &part, &ptr_entry.blocks));
     }
-    let err = cg
-        .finish_ir_long(out, long, &part, &ptr_entry.blocks)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("function 0x1010") && err.contains("CF") && err.contains("pointer-called"),
-        "{err}"
-    );
+    cg.finish_ir_long(out, long, &part, &ptr_entry.blocks)
+        .unwrap();
 
     // Cold branch target placed directly after a noreturn indirect call (as GCC emits for
     // `ri.Error(ERR_FATAL, ...)` in ioquake3's renderer): `cmp eax, 4; jle 0x1007; call rax;
