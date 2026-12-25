@@ -451,9 +451,15 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
                 }
                 crate::kernel32::SetLastError(ctx, last_error);
                 CURRENT.set(None);
-                // If the timer callback redirected (e.g. longjmp out of the callback), preserve
-                // its restored register state and return immediately so `serve_attention` unwinds.
+                // If the timer callback redirected (e.g. longjmp out of the callback), drop a
+                // one-shot timer before returning immediately so `serve_attention` unwinds
+                // without leaking its slot.
                 if ctx.redirect != 0 {
+                    if !periodic {
+                        let mut state = state();
+                        state.timers.retain(|t| t.id != id);
+                        publish(&state.timers);
+                    }
                     return true;
                 }
                 (ctx.cpu.regs, ctx.cpu.flags) = (regs, flags);
@@ -722,6 +728,42 @@ mod tests {
             crate::kernel32::GetLastError(&mut ctx),
             ORIG_ERR,
             "timer callback must not clobber the interrupted thread's LastError"
+        );
+    }
+
+    #[test]
+    fn oneshot_timer_removed_when_callback_redirects() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::oneshot_timer_removed_when_callback_redirects"
+            ),
+            oneshot_timer_removed_when_callback_redirects_body,
+        );
+    }
+
+    fn oneshot_timer_removed_when_callback_redirects_body() {
+        let mut ctx = context();
+        let id = 0x7100_0003;
+        let mine = move |t: &Timer| t.id == id;
+        state().timers.push(timer(id, false, CALLBACK_A));
+        ON_CALLBACK.with(|cb| {
+            *cb.borrow_mut() = Some(Box::new(|ctx, _, _| {
+                ctx.redirect = 0x405000;
+            }));
+        });
+        run(&mut ctx, mine, 0);
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+
+        assert_eq!(ctx.redirect, 0x405000);
+        assert!(
+            !state().timers.iter().any(|t| t.id == id),
+            "one-shot timer slot must be removed even when callback redirects"
+        );
+        assert_ne!(
+            timeKillEvent(&mut ctx, id),
+            super::TIMERR_NOERROR,
+            "removed one-shot timer must no longer be killable"
         );
     }
 }
