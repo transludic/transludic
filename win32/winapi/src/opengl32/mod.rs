@@ -1969,7 +1969,7 @@ pub fn glDrawPixels(ctx: &mut Context, width: i32, height: i32, format: u32, ty:
     }
     let image = draw_pixels_image(ctx, width, height, format, ty, pixels);
     if list::compiling() {
-        let image: Option<std::rc::Rc<[u8]>> = image.map(|b| b.into());
+        let image: Option<std::sync::Arc<[u8]>> = image.map(|b| b.into());
         let saved = image.clone();
         if list::save(move |_| draw_pixels_run(width, height, format, ty, saved.as_deref())) {
             return;

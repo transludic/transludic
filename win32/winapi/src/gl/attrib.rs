@@ -4,6 +4,7 @@
 //! Mesa: main/attrib.c `_mesa_PushAttrib`, `_mesa_PopAttrib`, `_mesa_PushClientAttrib`,
 //! `_mesa_PopClientAttrib`).
 
+use super::TexParams;
 use super::state::{Array, GlState, StencilFace, TexEnv, TexGen, UNITS};
 use std::collections::HashSet;
 
@@ -61,6 +62,8 @@ fn restore_caps(set: &mut HashSet<u32>, saved: &[(u32, bool)]) {
 struct SavedUnitTex {
     enabled: [bool; 3],
     bound: [u32; 3],
+    /// Bound texture objects' parameters per target slot (2D, CUBE_MAP, 3D; Mesa `copy_texture_attribs`).
+    params: [TexParams; 3],
     env: TexEnv,
     texgen: [TexGen; 4],
 }
@@ -183,7 +186,12 @@ pub struct SavedClientAttrib {
 }
 
 impl SavedAttrib {
-    pub fn capture(st: &GlState, mask: u32, list_base: u32) -> Box<Self> {
+    pub(crate) fn capture(
+        st: &GlState,
+        mask: u32,
+        list_base: u32,
+        get_tex: impl Fn(usize, u32) -> TexParams,
+    ) -> Box<Self> {
         let enable = if mask & GL_ENABLE_BIT != 0 {
             Some(SavedEnable {
                 blend: st.blend,
@@ -220,6 +228,7 @@ impl SavedAttrib {
                 .map(|u| SavedUnitTex {
                     enabled: u.enabled,
                     bound: u.bound,
+                    params: std::array::from_fn(|s| get_tex(s, u.bound[s])),
                     env: u.env,
                     texgen: u.texgen,
                 })
@@ -322,7 +331,11 @@ impl SavedAttrib {
     }
 
     /// Restore the saved groups into `st`. Returns `Some(list_base)` when `GL_LIST_BIT` was set.
-    pub fn restore(self, st: &mut GlState) -> Option<u32> {
+    pub(crate) fn restore(
+        self,
+        st: &mut GlState,
+        mut set_tex: impl FnMut(usize, u32, TexParams),
+    ) -> Option<u32> {
         let m = self.mask;
         if let Some(en) = self.enable {
             st.blend = en.blend;
@@ -433,6 +446,11 @@ impl SavedAttrib {
                 u.bound = saved.bound;
                 u.env = saved.env;
                 u.texgen = saved.texgen;
+                for (slot, (&name, &params)) in
+                    saved.bound.iter().zip(saved.params.iter()).enumerate()
+                {
+                    set_tex(slot, name, params);
+                }
             }
         }
         if m & GL_SCISSOR_BIT != 0 {

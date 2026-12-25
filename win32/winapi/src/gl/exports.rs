@@ -308,26 +308,12 @@ pub fn glDisable(_ctx: &mut Context, cap: u32) {
 /// Mesa: main/attrib.c _mesa_PushAttrib (GL 1.5 spec 6.1.15).
 pub fn glPushAttrib(_ctx: &mut Context, mask: u32) {
     let list_base = crate::opengl32::list::base();
-    w(|f| {
-        if f.st.attrib_stack.len() >= super::attrib::MAX_ATTRIB_STACK_DEPTH {
-            f.set_error(0x0503); // GL_STACK_OVERFLOW
-            return;
-        }
-        let saved = super::attrib::SavedAttrib::capture(&f.st, mask, list_base);
-        f.st.attrib_stack.push(saved);
-    });
+    w(|f| f.push_attrib(mask, list_base));
 }
 
 /// Mesa: main/attrib.c _mesa_PopAttrib (GL 1.5 spec 6.1.15).
 pub fn glPopAttrib(_ctx: &mut Context) {
-    let restored_list_base = with(|f| match f.st.attrib_stack.pop() {
-        Some(saved) => saved.restore(&mut f.st),
-        None => {
-            f.set_error(0x0504); // GL_STACK_UNDERFLOW
-            None
-        }
-    })
-    .flatten();
+    let restored_list_base = with(|f| f.pop_attrib()).flatten();
     if let Some(base) = restored_list_base {
         crate::opengl32::list::set_base(base);
     }

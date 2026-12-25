@@ -9,7 +9,7 @@
 
 use crate::Context;
 use crate::opengl32::list;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Every name, for lib.rs DYNAMIC_EXPORTS.
 pub const EXPORTS: &[&str] = &[
@@ -178,8 +178,8 @@ pub fn glCompressedTexImage2DARB(
 ) {
     let is_proxy = a0 == 0x8064 || a0 == 0x851B; // PROXY_TEXTURE_2D / PROXY_TEXTURE_CUBE_MAP
     if !is_proxy && list::compiling() {
-        let data: Option<Rc<[u8]>> = if a3 > 0 && a4 > 0 {
-            crate::guest::user_bytes(&ctx.memory, a7, a6 as usize).map(Rc::from)
+        let data: Option<Arc<[u8]>> = if a3 > 0 && a4 > 0 {
+            crate::guest::user_bytes(&ctx.memory, a7, a6 as usize).map(Arc::from)
         } else {
             None
         };
@@ -230,7 +230,7 @@ pub fn glDrawRangeElementsEXT(
     a5: u32,
 ) {
     if list::compiling() {
-        let snap = Rc::new(crate::gl::exports::snapshot_list_range_elements(
+        let snap = Arc::new(crate::gl::exports::snapshot_list_range_elements(
             ctx, a0, a1, a2, a3, a4, a5,
         ));
         let saved = snap.clone();
@@ -314,8 +314,8 @@ pub fn glProgramLocalParameter4fvARB(ctx: &mut Context, a0: u32, a1: u32, a2: u3
 #[win32_derive::dllexport]
 pub fn glProgramStringARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if list::compiling() {
-        let text: Option<Rc<str>> = crate::guest::user_bytes(&ctx.memory, a3, a2 as usize)
-            .map(|b| Rc::from(String::from_utf8_lossy(b).into_owned()));
+        let text: Option<Arc<str>> = crate::guest::user_bytes(&ctx.memory, a3, a2 as usize)
+            .map(|b| Arc::from(String::from_utf8_lossy(b).into_owned()));
         let saved = text.clone();
         if list::save(move |_| {
             if list::outside_begin_end()
@@ -357,8 +357,8 @@ pub fn glTexImage3DEXT(
 ) {
     let is_proxy = a0 == 0x8070; // GL_PROXY_TEXTURE_3D
     if !is_proxy && list::compiling() {
-        let data: Option<Rc<[u8]>> =
-            crate::gl::exports::snapshot_tex_rgba(ctx, a3, a4, a5, a7, a8, a9).map(Rc::from);
+        let data: Option<Arc<[u8]>> =
+            crate::gl::exports::snapshot_tex_rgba(ctx, a3, a4, a5, a7, a8, a9).map(Arc::from);
         let saved = data.clone();
         if list::save(move |_| {
             if list::outside_begin_end() {
@@ -396,8 +396,8 @@ pub fn glTexSubImage3D(
     a10: u32,
 ) {
     if list::compiling() {
-        let data: Option<Rc<[u8]>> =
-            crate::gl::exports::snapshot_tex_rgba(ctx, a5, a6, a7, a8, a9, a10).map(Rc::from);
+        let data: Option<Arc<[u8]>> =
+            crate::gl::exports::snapshot_tex_rgba(ctx, a5, a6, a7, a8, a9, a10).map(Arc::from);
         let saved = data.clone();
         if list::save(move |_| {
             if list::outside_begin_end() {
@@ -1129,7 +1129,7 @@ pub fn glMultiTexCoord4sv(ctx: &mut Context, a0: u32, a1: u32) {
 #[win32_derive::dllexport]
 pub fn glMultiDrawArrays(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if list::compiling() {
-        let snap = Rc::new(crate::gl::exports::snapshot_list_multi_arrays(
+        let snap = Arc::new(crate::gl::exports::snapshot_list_multi_arrays(
             ctx, a0, a1, a2, a3,
         ));
         let saved = snap.clone();
@@ -1158,7 +1158,7 @@ pub fn glMultiDrawArraysEXT(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u3
 #[win32_derive::dllexport]
 pub fn glMultiDrawElements(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) {
     if list::compiling() {
-        let snap = Rc::new(crate::gl::exports::snapshot_list_multi_elements(
+        let snap = Arc::new(crate::gl::exports::snapshot_list_multi_elements(
             ctx, a0, a1, a2, a3, a4,
         ));
         let saved = snap.clone();

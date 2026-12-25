@@ -154,6 +154,49 @@ impl Storage {
     }
 }
 
+/// Saveable per-texture-object sampler and level parameters (Y4: `glPushAttrib(GL_TEXTURE_BIT)`,
+/// Mesa `main/attrib.c` `copy_texture_attribs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TexParams {
+    pub(crate) min: u32,
+    pub(crate) mag: u32,
+    pub(crate) wrap: [u32; 3],
+    pub(crate) aniso: f32,
+    pub(crate) base_level: u32,
+    pub(crate) max_level: u32,
+    pub(crate) min_lod: f32,
+    pub(crate) max_lod: f32,
+    pub(crate) lod_bias: f32,
+    pub(crate) generate_mipmap: bool,
+    pub(crate) depth_texture_mode: u32,
+    pub(crate) compare_mode: u32,
+    pub(crate) compare_func: u32,
+    pub(crate) priority: f32,
+    pub(crate) border_color: [f32; 4],
+}
+
+impl Default for TexParams {
+    fn default() -> Self {
+        Self {
+            min: 0x2702, // NEAREST_MIPMAP_LINEAR
+            mag: 0x2601, // LINEAR
+            wrap: [0x2901; 3],
+            aniso: 1.0,
+            base_level: 0,
+            max_level: 1000,
+            min_lod: -1000.0,
+            max_lod: 1000.0,
+            lod_bias: 0.0,
+            generate_mipmap: false,
+            depth_texture_mode: 0x1909, // GL_LUMINANCE (GL 1.5 table 6.14)
+            compare_mode: 0,            // GL_NONE
+            compare_func: 0x0203,       // GL_LEQUAL
+            priority: 1.0,
+            border_color: [0.0; 4],
+        }
+    }
+}
+
 pub struct Texture {
     /// 0 until first bound; then e::TEXTURE_2D / CUBE_MAP / 3D.
     target: u32,
@@ -218,6 +261,44 @@ impl Texture {
         let mut t = Texture::new();
         t.target = target;
         t
+    }
+
+    pub(crate) fn params(&self) -> TexParams {
+        TexParams {
+            min: self.min,
+            mag: self.mag,
+            wrap: self.wrap,
+            aniso: self.aniso,
+            base_level: self.base_level,
+            max_level: self.max_level,
+            min_lod: self.min_lod,
+            max_lod: self.max_lod,
+            lod_bias: self.lod_bias,
+            generate_mipmap: self.generate_mipmap,
+            depth_texture_mode: self.depth_texture_mode,
+            compare_mode: self.compare_mode,
+            compare_func: self.compare_func,
+            priority: self.priority,
+            border_color: self.border_color,
+        }
+    }
+
+    pub(crate) fn set_params(&mut self, p: TexParams) {
+        self.min = p.min;
+        self.mag = p.mag;
+        self.wrap = p.wrap;
+        self.aniso = p.aniso;
+        self.base_level = p.base_level;
+        self.max_level = p.max_level;
+        self.min_lod = p.min_lod;
+        self.max_lod = p.max_lod;
+        self.lod_bias = p.lod_bias;
+        self.generate_mipmap = p.generate_mipmap;
+        self.depth_texture_mode = p.depth_texture_mode;
+        self.compare_mode = p.compare_mode;
+        self.compare_func = p.compare_func;
+        self.priority = p.priority;
+        self.border_color = p.border_color;
     }
 
     /// Levels sampled: the defined ones from 0 (all faces for a cube map).
@@ -403,9 +484,9 @@ pub fn delete_context() -> bool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // K12: clear display lists when the last compat context is deleted so the next
-        // context never inherits stale list definitions.
-        crate::opengl32::list::reset();
+        // K12/Y9: clear process-wide compat display lists when the last compat context is
+        // deleted so the next context never inherits stale list definitions.
+        crate::opengl32::list::reset_compat();
     }
     deleted
 }
@@ -1490,6 +1571,19 @@ impl Front {
     }
 
     pub fn tex_border_color(&mut self, target: u32, color: [f32; 4]) {
+        if !matches!(
+            target,
+            0x0DE0 | e::TEXTURE_2D | e::TEXTURE_3D | e::TEXTURE_CUBE_MAP
+        ) {
+            self.set_error(0x0500); // GL_INVALID_ENUM
+            return;
+        }
+        if color != [0.0; 4] {
+            crate::faked::faked!(
+                "gl",
+                "glTexParameter GL_TEXTURE_BORDER_COLOR: stored for glGetTexParameter, not applied in sampling"
+            );
+        }
         let (slot, name, _) = self.bound_target(target);
         if let Some(t) = self.texture_mut(slot, name) {
             t.border_color = color;
@@ -1497,6 +1591,13 @@ impl Front {
     }
 
     pub fn tex_parameter(&mut self, target: u32, pname: u32, v: f32) {
+        if !matches!(
+            target,
+            0x0DE0 | e::TEXTURE_2D | e::TEXTURE_3D | e::TEXTURE_CUBE_MAP
+        ) {
+            self.set_error(0x0500); // GL_INVALID_ENUM
+            return;
+        }
         let (slot, name, _) = self.bound_target(target);
         let Some(t) = self.texture_mut(slot, name) else {
             return;
@@ -1508,18 +1609,135 @@ impl Front {
             0x2803 => t.wrap[1] = v as u32,
             0x8072 => t.wrap[2] = v as u32,
             0x84FE => t.aniso = v, // TEXTURE_MAX_ANISOTROPY_EXT
-            0x813A => t.min_lod = v,
-            0x813B => t.max_lod = v,
-            0x813C => t.base_level = v.max(0.0) as u32,
-            0x813D => t.max_level = v.max(0.0) as u32,
-            0x8191 => t.generate_mipmap = v != 0.0,
-            0x8501 => t.lod_bias = v,
-            0x884B => t.depth_texture_mode = v as u32,
-            0x884C => t.compare_mode = v as u32,
-            0x884D => t.compare_func = v as u32,
+            0x813A => {
+                if v != -1000.0 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_MIN_LOD: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.min_lod = v;
+            }
+            0x813B => {
+                if v != 1000.0 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_MAX_LOD: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.max_lod = v;
+            }
+            0x813C => {
+                let lv = v.max(0.0) as u32;
+                if lv != 0 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_BASE_LEVEL: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.base_level = lv;
+            }
+            0x813D => {
+                let lv = v.max(0.0) as u32;
+                if lv != 1000 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_MAX_LEVEL: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.max_level = lv;
+            }
+            0x8191 => {
+                let on = v != 0.0;
+                if on {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_GENERATE_MIPMAP: stored for glGetTexParameter, mipmaps not generated"
+                    );
+                }
+                t.generate_mipmap = on;
+            }
+            0x8501 => {
+                if v != 0.0 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_LOD_BIAS: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.lod_bias = v;
+            }
+            0x884B => {
+                let m = v as u32;
+                if m != 0x1909 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_DEPTH_TEXTURE_MODE: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.depth_texture_mode = m;
+            }
+            0x884C => {
+                let m = v as u32;
+                if m != 0 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_COMPARE_MODE: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.compare_mode = m;
+            }
+            0x884D => {
+                let f = v as u32;
+                if f != 0x0203 {
+                    crate::faked::faked!(
+                        "gl",
+                        "glTexParameter GL_TEXTURE_COMPARE_FUNC: stored for glGetTexParameter, not applied in sampling"
+                    );
+                }
+                t.compare_func = f;
+            }
             0x8066 => t.priority = v.clamp(0.0, 1.0),
-            _ => {}
+            _ => self.set_error(0x0500), // GL_INVALID_ENUM (Y8)
         }
+    }
+
+    /// Push server attribute groups onto the compat stack (GL 1.5 spec 6.1.15; Mesa `main/attrib.c`).
+    pub fn push_attrib(&mut self, mask: u32, list_base: u32) {
+        if self.st.attrib_stack.len() >= attrib::MAX_ATTRIB_STACK_DEPTH {
+            self.set_error(0x0503); // GL_STACK_OVERFLOW
+            return;
+        }
+        let textures = &self.textures;
+        let defaults = &self.default_textures;
+        let saved = attrib::SavedAttrib::capture(&self.st, mask, list_base, |slot, name| {
+            let t = if name == 0 {
+                defaults.get(slot)
+            } else {
+                textures.get(&name)
+            };
+            t.map_or_else(TexParams::default, Texture::params)
+        });
+        self.st.attrib_stack.push(saved);
+    }
+
+    /// Pop server attribute groups from the compat stack (GL 1.5 spec 6.1.15; Mesa `main/attrib.c`).
+    pub fn pop_attrib(&mut self) -> Option<u32> {
+        let Some(saved) = self.st.attrib_stack.pop() else {
+            self.set_error(0x0504); // GL_STACK_UNDERFLOW
+            return None;
+        };
+        let textures = &mut self.textures;
+        let defaults = &mut self.default_textures;
+        saved.restore(&mut self.st, |slot, name, p| {
+            let t = if name == 0 {
+                defaults.get_mut(slot)
+            } else {
+                textures.get_mut(&name)
+            };
+            if let Some(t) = t {
+                t.set_params(p);
+            }
+        })
     }
 
     /// OpenGL 1.5 `glGetTexParameterfv`/`iv` (GL 1.5 spec 6.1.3, table 6.14;
@@ -2109,8 +2327,8 @@ impl Front {
         self.error = 0;
         self.prog_error = (-1, String::new());
         self.imm = None;
-        // K12: reset display lists when a fresh compat context replaces the old one.
-        crate::opengl32::list::reset();
+        // K12/Y9: reset process-wide compat display lists when a fresh compat context replaces the old one.
+        crate::opengl32::list::reset_compat();
         log::info!("OpenGL (compat on WebGPU): a new context at {w}x{h}");
     }
 
