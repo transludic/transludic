@@ -2449,10 +2449,12 @@ fn lock_bits_inner(
     // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map: non-lockable resource or
     // already mapped -> WINED3DERR_INVALIDCALL, the D3DLOCKED_RECT left as it was (issue 1044);
     // before anything else happens to the surface (a read back, its memory made).
+    // Internal callers (d3d8::CopyRects, d3dx9) bypass lockability and active lock counts,
+    // balancing the increment with unlock_rect_raw.
     if lock()
         .objects
         .get(&surface)
-        .is_some_and(|o| (!bypass_lockable && o.unlockable) || o.locks != 0)
+        .is_some_and(|o| !bypass_lockable && (o.unlockable || o.locks != 0))
     {
         return Err(D3DERR_INVALIDCALL);
     }
