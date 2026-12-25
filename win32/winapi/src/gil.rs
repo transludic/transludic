@@ -159,8 +159,10 @@ fn default_mode(native_x86_64: bool) -> Mode {
 
 /// The web keeps turns even with an explicit override until its memory ordering has been
 /// validated. Native x86-64 defaults to `Parallel` (`THESEUS_THREADS=turn` opts out); other
-/// native architectures default to `Turn` (`THESEUS_THREADS=parallel` opts in).
-fn requested_mode(threads: Option<&str>, wasm: bool, native_x86_64: bool) -> Mode {
+/// native architectures default to `Turn` and refuse `THESEUS_THREADS=parallel` unless the
+/// build has x86 hardware TSO or software TSO (`runtime::TSO_ATOMIC`, which also enforces
+/// `TC_TSO=on` on every TC_IR module via `runtime::ir_mode_check!`, H105/H62).
+fn requested_mode(threads: Option<&str>, wasm: bool, native_x86_64: bool, has_tso: bool) -> Mode {
     match threads {
         Some("parallel") if wasm => {
             crate::faked::faked!(
@@ -172,6 +174,17 @@ fn requested_mode(threads: Option<&str>, wasm: bool, native_x86_64: bool) -> Mod
             Mode::Turn
         }
         _ if wasm => Mode::Turn,
+        Some("parallel") if !has_tso => {
+            crate::faked::faked!(
+                kind: "differs",
+                "threads",
+                "THESEUS_THREADS=parallel refused on non-x86 host without software TSO (build with TC_TSO=on and runtime/tso-atomic)"
+            );
+            log::warn!(
+                "threads: Turn (THESEUS_THREADS=parallel refused: non-x86 host without TC_TSO / runtime/tso-atomic)"
+            );
+            Mode::Turn
+        }
         Some("parallel") => Mode::Parallel,
         Some(s) if !s.is_empty() => Mode::Turn,
         _ => default_mode(native_x86_64),
@@ -202,10 +215,13 @@ pub fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let threads = host::env_var("THESEUS_THREADS");
         let default = threads.as_deref().is_none_or(str::is_empty);
+        let has_tso =
+            cfg!(any(target_arch = "x86", target_arch = "x86_64")) || runtime::TSO_ATOMIC;
         let m = requested_mode(
             threads.as_deref(),
             cfg!(target_family = "wasm"),
             cfg!(all(not(target_arch = "wasm32"), target_arch = "x86_64")),
+            has_tso,
         );
         // An empty THESEUS_BOT is no bot, as bot.rs reads it; THESEUS_DETERMINISTIC=1 is the
         // bots' turns without a bot (bot.rs deterministic_init).
@@ -2292,6 +2308,11 @@ mod tests {
                 // SAFETY: in its own process, before starting the watchdog.
                 unsafe { envvar::set_var("THESEUS_THREADS", "parallel") };
                 watchdog(20);
+                if !cfg!(any(target_arch = "x86", target_arch = "x86_64")) && !runtime::TSO_ATOMIC {
+                    // H105: non-x86 hosts without software TSO refuse THESEUS_THREADS=parallel.
+                    assert!(!super::parallel());
+                    return;
+                }
                 assert!(super::parallel());
                 super::install();
                 if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {

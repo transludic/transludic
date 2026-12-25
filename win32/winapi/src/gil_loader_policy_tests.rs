@@ -16,21 +16,73 @@ fn explicit_web_override_records_why_it_was_refused() {
             "::explicit_web_override_records_why_it_was_refused"
         ),
         || {
-            assert_eq!(requested_mode(Some("parallel"), true, false), Mode::Turn);
-            assert_eq!(requested_mode(None, true, false), Mode::Turn);
-            assert_eq!(requested_mode(None, false, false), Mode::Turn);
-            assert_eq!(requested_mode(None, false, true), Mode::Parallel);
-            assert_eq!(requested_mode(Some("turn"), false, true), Mode::Turn);
             assert_eq!(
-                requested_mode(Some("parallel"), false, false),
+                requested_mode(Some("parallel"), true, false, false),
+                Mode::Turn
+            );
+            assert_eq!(
+                requested_mode(Some("parallel"), true, false, true),
+                Mode::Turn
+            );
+            assert_eq!(requested_mode(None, true, false, false), Mode::Turn);
+            assert_eq!(requested_mode(None, false, false, false), Mode::Turn);
+            assert_eq!(requested_mode(None, false, true, true), Mode::Parallel);
+            assert_eq!(requested_mode(Some("turn"), false, true, true), Mode::Turn);
+            assert_eq!(
+                requested_mode(Some("parallel"), false, false, true),
                 Mode::Parallel
             );
             assert!(
                 crate::faked::snapshot()
                     .iter()
                     .any(|(kind, area, what, n)| {
-                        *kind == "differs" && *area == "threads" && what.contains("wasm") && *n == 1
+                        *kind == "differs" && *area == "threads" && what.contains("wasm") && *n == 2
                     })
+            );
+        },
+    );
+}
+
+/// H105: On non-x86 hosts (ARM64 etc.), `THESEUS_THREADS=parallel` must be refused with `faked!`
+/// and fall back to `Mode::Turn` unless software TSO (`TC_TSO=on` + `runtime/tso-atomic`) is on.
+#[test]
+fn h105_non_x86_parallel_refused_without_tso_and_allowed_with_tso() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::h105_non_x86_parallel_refused_without_tso_and_allowed_with_tso"
+        ),
+        || {
+            assert_eq!(
+                requested_mode(Some("parallel"), false, false, false),
+                Mode::Turn
+            );
+            let snap = crate::faked::snapshot();
+            assert!(
+                snap.iter().any(|(kind, area, what, n)| {
+                    *kind == "differs"
+                        && *area == "threads"
+                        && what.contains("TC_TSO")
+                        && what.contains("tso-atomic")
+                        && *n == 1
+                }),
+                "expected faked! refusal for non-x86 parallel without TSO: {snap:?}"
+            );
+
+            // With software TSO enabled, explicit opt-in succeeds (no new refusal), while
+            // default mode on non-x86 remains Turn.
+            assert_eq!(
+                requested_mode(Some("parallel"), false, false, true),
+                Mode::Parallel
+            );
+            assert_eq!(requested_mode(None, false, false, true), Mode::Turn);
+            assert_eq!(
+                crate::faked::snapshot()
+                    .iter()
+                    .find(|(_, area, what, _)| *area == "threads" && what.contains("TC_TSO"))
+                    .map(|e| e.3),
+                Some(1),
+                "allowing parallel with software TSO must not record another refusal"
             );
         },
     );

@@ -554,7 +554,7 @@ fn present_lost(ctx: &mut Context) -> Option<u32> {
 /// D3DPOOL_DEFAULT contents after a lost device. False if the device was lost again meanwhile.
 fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     use std::sync::atomic::Ordering;
-    backend::wait_idle();
+    crate::ddraw::without_api_lock(backend::wait_idle);
     // (Whatever the poll count: the state byte decides.)
     if DEVICE_STATE
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
@@ -1130,9 +1130,11 @@ fn wait_page() {
     if !*ON.get_or_init(|| host::env_var("THESEUS_PRESENT_WAIT").as_deref() == Some("1")) {
         return;
     }
-    wgpu::wait_idle();
-    #[cfg(target_family = "wasm")]
-    crate::opengl32::remote::wait_idle();
+    crate::ddraw::without_api_lock(|| {
+        wgpu::wait_idle();
+        #[cfg(target_family = "wasm")]
+        crate::opengl32::remote::wait_idle();
+    });
 }
 
 /// MaxUserClipPlanes in the caps (device_caps) on the WebGPU backend.

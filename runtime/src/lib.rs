@@ -117,6 +117,11 @@ pub mod jit_region {
 }
 pub use interrupt::max_depth;
 
+/// Whether software x86-TSO memory ordering (`runtime/tso-atomic`) is compiled in.
+/// When true, `Memory` enforces acquire/release ordering for interpreter, Rust-mode, and bulk
+/// memory accesses, and `ir_mode_check!` refuses any TC_IR module not compiled with `TC_TSO=on`.
+pub const TSO_ATOMIC: bool = cfg!(feature = "tso-atomic");
+
 pub use exe::{
     EXEData, ModuleData, no_sse, place_split_image, split_image, split_image_pending,
     split_image_sections,
