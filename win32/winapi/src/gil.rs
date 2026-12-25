@@ -1003,6 +1003,10 @@ pub fn install() {
         // software-TSO overhead (Layer 1 lazy 0 -> 1 transition).
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         runtime::interrupt::set_atomic_locked(true);
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        if host::env_var("THESEUS_FORCE_PARALLEL").is_some_and(|v| v == "1") {
+            runtime::interrupt::set_atomic_locked(true);
+        }
         runtime::interrupt::set_guest_hooks(guest_enter, guest_leave);
         runtime::interrupt::set_safepoint_hook(safepoint);
     }
