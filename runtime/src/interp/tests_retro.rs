@@ -216,6 +216,69 @@ fn x87_ring_and_tag_semantics() {
     assert_eq!(c.cpu.fpu.get(0).to_bits(), crate::FPU::QNAN_INDEF.to_bits());
 }
 
+#[test]
+fn mmx_x87_aliasing_and_emms_transitions() {
+    // 1. pxor mm0, mm0 sets TOP=0 and all 8 x87 tags Valid (tag_word == 0x0000, abridged == 0xff).
+    let mut c = ctx();
+    step(&mut c, &decode(&[0xdb, 0xe3])); // fninit
+    step(&mut c, &decode(&[0xd9, 0xe8])); // fld1 (TOP=7)
+    step(&mut c, &decode(&[0x0f, 0xef, 0xc0])); // pxor mm0, mm0
+    c.cpu.regs.eax = 0x2000;
+    step(&mut c, &decode(&[0xd9, 0x30])); // fnstenv [eax]
+    assert_eq!(c.memory.read::<u16>(0x2004) & 0x3800, 0); // TOP == 0
+    assert_eq!(c.memory.read::<u16>(0x2008), 0x0000); // all 8 tags Valid
+    assert_eq!(c.cpu.fpu.abridged_tags(), 0xff);
+
+    // 2. Missing emms before fld1 triggers x87 stack overflow (TOP=7, ST(0)=QNAN_INDEF, C1=1).
+    let mut c = ctx();
+    step(&mut c, &decode(&[0xdb, 0xe3])); // fninit
+    step(&mut c, &decode(&[0x0f, 0xef, 0xc0])); // pxor mm0, mm0
+    step(&mut c, &decode(&[0xd9, 0xe8])); // fld1 -> stack overflow!
+    assert_eq!(c.cpu.fpu.status() & 0x3800, 7 << 11);
+    assert_eq!(c.cpu.fpu.cc & 0x0200, 0x0200); // C1=1
+    assert_eq!(c.cpu.fpu.get(0).to_bits(), crate::FPU::QNAN_INDEF.to_bits());
+
+    // 3. emms / femms clears all 8 x87 tags to Empty (0xffff) so fld1 succeeds cleanly.
+    for clear_op in [&[0x0f, 0x77][..], &[0x0f, 0x0e][..]] {
+        let mut c = ctx();
+        step(&mut c, &decode(&[0xdb, 0xe3])); // fninit
+        step(&mut c, &decode(&[0xd9, 0xe8])); // fld1 (TOP=7, R7 valid)
+        step(&mut c, &decode(clear_op)); // emms / femms
+        assert_eq!(c.cpu.fpu.tag_word(), 0xffff);
+        assert_eq!(c.cpu.fpu.abridged_tags(), 0);
+        // Preserves TOP=7 when called directly after fld1.
+        assert_eq!(c.cpu.fpu.status() & 0x3800, 7 << 11);
+
+        // After MMX + emms/femms from clean stack, fld1 succeeds without overflow.
+        let mut c = ctx();
+        step(&mut c, &decode(&[0xdb, 0xe3])); // fninit
+        step(&mut c, &decode(&[0x0f, 0xef, 0xc0])); // pxor mm0, mm0
+        step(&mut c, &decode(clear_op)); // emms / femms
+        assert_eq!(c.cpu.fpu.tag_word(), 0xffff);
+        step(&mut c, &decode(&[0xd9, 0xe8])); // fld1
+        assert_eq!(c.cpu.fpu.get(0), 1.0);
+        assert_eq!(c.cpu.fpu.cc & 0x0200, 0);
+    }
+
+    // 4. fnsave after MMX write emits [mmj, 0xff, 0xff] and tag_word == 0x0000, and frstor
+    //    round-trips the 64-bit MMX value intact.
+    let mut c = ctx();
+    step(&mut c, &decode(&[0xdb, 0xe3])); // fninit
+    c.cpu.regs.eax = 0x2000;
+    c.memory.write::<u64>(0x2000, 0x0123_4567_89ab_cdef);
+    step(&mut c, &decode(&[0x0f, 0x6f, 0x00])); // movq mm0, [eax]
+    c.cpu.regs.eax = 0x2100;
+    step(&mut c, &decode(&[0xdd, 0x30])); // fnsave [eax]
+    assert_eq!(c.memory.read::<u16>(0x2108), 0x0000); // tag_word == all Valid
+    assert_eq!(c.memory.read::<u64>(0x2100 + 28), 0x0123_4567_89ab_cdef);
+    assert_eq!(c.memory.read::<u16>(0x2100 + 28 + 8), 0xffff); // MMX exponent == 0xffff
+    // fnsave reinitialized FPU.
+    assert_eq!(c.cpu.fpu.tag_word(), 0xffff);
+    c.cpu.mmx.mm0 = crate::m64(0);
+    step(&mut c, &decode(&[0xdd, 0x20])); // frstor [eax]
+    assert_eq!(crate::m64_to_u64(c.cpu.mmx.mm0), 0x0123_4567_89ab_cdef);
+}
+
 #[cfg(feature = "x64")]
 #[test]
 fn mxcsr_persistence_rounding_and_reserved_bits() {

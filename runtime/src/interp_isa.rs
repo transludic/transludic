@@ -2928,7 +2928,10 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
             mset(ctx, i, 0, v);
         }
         // femms (0f 0e, AMD 3DNow!): emms, but for leaving the registers' contents undefined.
-        Emms | Femms => {}
+        Emms | Femms => {
+            ctx.cpu.fpu.emms();
+            return true;
+        }
         Pshufw => {
             let v = pshufw(mget(ctx, i, 1), i.immediate8());
             mset(ctx, i, 0, v);
@@ -2956,6 +2959,7 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
                 xmm_reg(ctx, i.op_register(2)),
             );
             do_maskmov(ctx, i, v, mask, 16);
+            return true;
         }
         #[cfg(feature = "x64")]
         Movdq2q => {
@@ -3052,6 +3056,16 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
             };
             mset(ctx, i, 0, v);
         }
+    }
+    // Intel SDM Vol. 1 §9.6: any MMX instruction referencing an MMX register transitions x87 to
+    // MMX state (TOP = 0, all 8 tags valid; written MMX slot gets 0xffff exponent in images).
+    let uses_mmx = (0..i.op_count())
+        .any(|n| i.op_kind(n) == OpKind::Register && mm_index(i.op_register(n)).is_some());
+    if uses_mmx {
+        let written = (i.op0_kind() == OpKind::Register)
+            .then(|| mm_index(i.op0_register()))
+            .flatten();
+        ctx.cpu.fpu.enter_mmx(written);
     }
     true
 }

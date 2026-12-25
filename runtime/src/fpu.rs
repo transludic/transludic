@@ -35,9 +35,19 @@ pub struct FPU {
     pub occupied: u8,
     /// False in linear mode (occupied slots are `st_top..8`, `st_top` in `0..=8`, directly
     /// compatible with tc/JIT compiled code and tests that mutate `st_top`). True when
-    /// non-linear tag/TOP state is active (`ffree`, `ffreep`, `fincstp`, `fdecstp`, or
-    /// non-contiguous/shifted `fldenv`/`frstor`/`fxrstor`).
+    /// non-linear tag/TOP state is active (`ffree`, `ffreep`, `fincstp`, `fdecstp`, `emms`,
+    /// or non-contiguous/shifted `fldenv`/`frstor`/`fxrstor`).
     pub ring: bool,
+    /// True after an MMX instruction until `emms`/`femms`/`fninit`/image restore or an x87
+    /// stack transition: `TOP` reads as 0, all 8 x87 tags read as Valid (`tag_word() == 0`,
+    /// `abridged_tags() == 0xff`), and pushing an x87 value triggers x87 stack overflow
+    /// (`TOP = 7`, `ST(0) = QNaN indefinite`, `C1 = 1`). Kept separate from `st_top` so
+    /// MMX-only `tcir` functions stay zero-overhead without loading/spilling x87 state.
+    pub mmx_mode: bool,
+    /// Bitmask of physical slots `R0..R7` written by an MMX instruction since the last
+    /// `emms`/`femms`/`fninit`/x87 write to that slot. `fnsave`/`fxsave` emits `0xffff` in
+    /// bits 64..79 (sign+exponent) for these slots (Intel SDM Vol. 1 §9.6).
+    pub mmx_dirty: u8,
 }
 
 impl Default for FPU {
@@ -50,6 +60,8 @@ impl Default for FPU {
             control: 0x037f,
             occupied: 0,
             ring: false,
+            mmx_mode: false,
+            mmx_dirty: 0,
         }
     }
 }
@@ -101,9 +113,60 @@ impl FPU {
         }
     }
 
+    /// Materialize deferred MMX mode (`TOP = 0`, all 8 tags valid) into ring state before an
+    /// x87 stack mutation runs without an intervening `emms`.
+    #[inline]
+    fn materialize_mmx(&mut self) {
+        if self.mmx_mode {
+            self.mmx_mode = false;
+            self.st_top = 0;
+            self.occupied = 0xff;
+            self.ring = true;
+        }
+    }
+
+    /// `EMMS` / `FEMMS`: mark all 8 x87 slots empty (`tag_word() == 0xffff`,
+    /// `abridged_tags() == 0`), preserving `TOP` (collapsing to linear `st_top = 8` when
+    /// `TOP == 0`). Clears MMX mode and dirty tags (Intel SDM Vol. 2A `EMMS`).
+    #[inline]
+    pub fn emms(&mut self) {
+        self.mmx_mode = false;
+        self.mmx_dirty = 0;
+        let top = self.st_top & 7;
+        if top == 0 {
+            self.st_top = 8;
+            self.occupied = 0;
+            self.ring = false;
+        } else {
+            self.st_top = top;
+            self.occupied = 0;
+            self.ring = true;
+        }
+    }
+
+    /// Transition x87 state on an MMX instruction (Intel SDM Vol. 1 §9.6): `TOP` reads as 0,
+    /// all 8 x87 tags become Valid (`00`), and any written physical MMX register `j` is marked
+    /// dirty so `fnsave`/`fxsave` writes `0xffff` in bits 64..79.
+    #[inline]
+    pub fn enter_mmx(&mut self, written: Option<usize>) {
+        self.mmx_mode = true;
+        if let Some(j) = written {
+            self.mmx_dirty |= 1u8 << (j & 7);
+        }
+    }
+
+    /// Enter MMX mode with a bitmask of MMX-written slots (used by `tcir_fpu_image` before
+    /// `fnsave`/`fnstenv`/`fxsave` when compiled code executed MMX instructions).
+    #[inline]
+    pub fn enter_mmx_mask(&mut self, written_mask: u8) {
+        self.mmx_mode = true;
+        self.mmx_dirty |= written_mask;
+    }
+
     /// Get st(0), the current top of the FPU stack.
     #[inline]
     pub fn st0(&mut self) -> &mut f64 {
+        self.materialize_mmx();
         let idx = if self.ring {
             self.st_top & 7
         } else {
@@ -114,9 +177,11 @@ impl FPU {
 
     #[inline]
     pub fn push(&mut self, val: f64) {
+        self.materialize_mmx();
         if self.ring {
             let new_top = (self.st_top + 7) & 7;
             self.st_top = new_top;
+            self.mmx_dirty &= !(1u8 << new_top);
             if (self.occupied >> new_top) & 1 != 0 {
                 Self::exception("fpu stack overflow");
                 self.st[new_top] = Self::QNAN_INDEF;
@@ -134,10 +199,12 @@ impl FPU {
         }
         self.st_top -= 1;
         self.st[self.st_top] = val;
+        self.mmx_dirty &= !(1u8 << (self.st_top & 7));
     }
 
     #[inline]
     pub fn pop(&mut self) {
+        self.materialize_mmx();
         if self.ring {
             let cur = self.st_top & 7;
             if (self.occupied >> cur) & 1 == 0 {
@@ -145,6 +212,7 @@ impl FPU {
                 self.cc &= !Status::C1.bits();
             }
             self.occupied &= !(1u8 << cur);
+            self.mmx_dirty &= !(1u8 << cur);
             self.st_top = (cur + 1) & 7;
             self.try_collapse_linear();
             return;
@@ -153,24 +221,29 @@ impl FPU {
             Self::exception("fpu stack underflow");
             return;
         }
+        self.mmx_dirty &= !(1u8 << (self.st_top & 7));
         self.st_top += 1;
     }
 
     /// `FFREE ST(ofs)`: mark physical register `(TOP + ofs) & 7` empty without changing TOP.
     #[inline]
     pub fn free(&mut self, ofs: usize) {
+        self.materialize_mmx();
         self.enter_ring();
         let j = (self.st_top + ofs) & 7;
         self.occupied &= !(1u8 << j);
+        self.mmx_dirty &= !(1u8 << j);
         self.try_collapse_linear();
     }
 
     /// `FFREEP ST(ofs)`: mark physical register `(TOP + ofs) & 7` empty and increment TOP mod 8.
     #[inline]
     pub fn freep(&mut self, ofs: usize) {
+        self.materialize_mmx();
         self.enter_ring();
         let j = (self.st_top + ofs) & 7;
         self.occupied &= !(1u8 << j);
+        self.mmx_dirty &= !(1u8 << j);
         self.st_top = (self.st_top + 1) & 7;
         self.try_collapse_linear();
     }
@@ -178,6 +251,7 @@ impl FPU {
     /// `FINCSTP`: increment TOP mod 8 without changing tags, and clear C1 (Intel SDM Vol. 2A).
     #[inline]
     pub fn incstp(&mut self) {
+        self.materialize_mmx();
         self.enter_ring();
         self.st_top = (self.st_top + 1) & 7;
         self.cc &= !Status::C1.bits();
@@ -187,6 +261,7 @@ impl FPU {
     /// `FDECSTP`: decrement TOP mod 8 without changing tags, and clear C1 (Intel SDM Vol. 2A).
     #[inline]
     pub fn decstp(&mut self) {
+        self.materialize_mmx();
         self.enter_ring();
         self.st_top = (self.st_top + 7) & 7;
         self.cc &= !Status::C1.bits();
@@ -206,6 +281,7 @@ impl FPU {
 
     #[inline]
     pub fn swap(&mut self, o1: usize, o2: usize) {
+        self.materialize_mmx();
         if self.ring {
             let j1 = (self.st_top + o1) & 7;
             let j2 = (self.st_top + o2) & 7;
@@ -214,6 +290,11 @@ impl FPU {
             let b2 = (self.occupied >> j2) & 1;
             if b1 != b2 {
                 self.occupied ^= (1u8 << j1) | (1u8 << j2);
+            }
+            let d1 = (self.mmx_dirty >> j1) & 1;
+            let d2 = (self.mmx_dirty >> j2) & 1;
+            if d1 != d2 {
+                self.mmx_dirty ^= (1u8 << j1) | (1u8 << j2);
             }
             self.try_collapse_linear();
             return;
@@ -225,6 +306,9 @@ impl FPU {
 
     #[inline]
     pub fn get(&self, ofs: usize) -> f64 {
+        if self.mmx_mode {
+            return self.st[ofs & 7];
+        }
         if self.ring {
             let j = (self.st_top + ofs) & 7;
             if (self.occupied >> j) & 1 == 0 {
@@ -238,20 +322,24 @@ impl FPU {
 
     #[inline]
     pub fn set(&mut self, ofs: usize, val: f64) {
+        self.materialize_mmx();
         if self.ring {
             let j = (self.st_top + ofs) & 7;
             self.st[j] = val;
             self.occupied |= 1u8 << j;
+            self.mmx_dirty &= !(1u8 << j);
             self.try_collapse_linear();
             return;
         }
-        self.st[self.st_offset(ofs)] = val;
+        let j = self.st_offset(ofs);
+        self.st[j] = val;
+        self.mmx_dirty &= !(1u8 << (j & 7));
     }
 
     #[inline]
     pub fn status(&self) -> u16 {
-        // Our status register impl doesn't include st_top so include it here.
-        self.cc | (self.st_top as u16 & 0b111) << 11
+        // Our status register impl doesn't include TOP so include it here.
+        self.cc | (self.top() as u16) << 11
     }
 
     /// The condition codes after fxam of a register holding `v`: its class, and its sign in C1
@@ -898,13 +986,15 @@ impl FPU {
     /// TOP, as the status word reports it.
     #[inline]
     fn top(&self) -> usize {
-        self.st_top & 7
+        if self.mmx_mode { 0 } else { self.st_top & 7 }
     }
 
     /// Physical register j holds a value.
     #[inline]
     fn valid(&self, j: usize) -> bool {
-        if self.ring {
+        if self.mmx_mode {
+            true
+        } else if self.ring {
             (self.occupied >> j) & 1 != 0
         } else {
             j >= self.st_top
@@ -914,9 +1004,14 @@ impl FPU {
     /// The full tag word (fnstenv/fnsave): two bits per physical register, 00 valid, 01 zero,
     /// 10 special (NaN, infinity), 11 empty.
     pub fn tag_word(&self) -> u16 {
+        if self.mmx_mode {
+            return 0;
+        }
         (0..8).fold(0, |tw, j| {
             let tag = if !self.valid(j) {
                 TAG_EMPTY
+            } else if (self.mmx_dirty >> j) & 1 != 0 {
+                0
             } else if self.st[j] == 0.0 {
                 1
             } else if self.st[j].is_finite() {
@@ -933,11 +1028,30 @@ impl FPU {
         (0..8).fold(0, |t, j| t | (self.valid(j) as u8) << j)
     }
 
-    /// ST(k) as a state image stores it: the value, or for an empty register the MMX register
-    /// aliasing it.
+    /// ST(k) as a state image stores it: an MMX-written slot emits `[mmj, 0xff, 0xff]` (Intel
+    /// SDM Vol. 1 §9.6); a valid x87 slot emits its 80-bit float; an empty slot emits the
+    /// aliasing MMX register with zero exponent/sign.
     fn image_reg(&self, mmx: &MMX, k: usize) -> [u8; 10] {
         let j = (self.top() + k) & 7;
-        if self.valid(j) {
+        if (self.mmx_dirty >> j) & 1 != 0 {
+            let mut b = [0u8; 10];
+            b[..8].copy_from_slice(&mm_get(mmx, j).to_le_bytes());
+            b[8..10].copy_from_slice(&[0xff, 0xff]);
+            b
+        } else if self.mmx_mode {
+            let was_valid = if self.ring {
+                (self.occupied >> j) & 1 != 0
+            } else {
+                j >= self.st_top
+            };
+            if was_valid {
+                f64_to_f80(self.st[j])
+            } else {
+                let mut b = [0u8; 10];
+                b[..8].copy_from_slice(&mm_get(mmx, j).to_le_bytes());
+                b
+            }
+        } else if self.valid(j) {
             f64_to_f80(self.st[j])
         } else {
             let mut b = [0; 10];
@@ -974,6 +1088,8 @@ impl FPU {
         self.st_top = top;
         self.occupied = occupied;
         self.ring = true;
+        self.mmx_mode = false;
+        self.mmx_dirty = 0;
         self.try_collapse_linear();
     }
 
@@ -1020,6 +1136,8 @@ impl FPU {
         self.st_top = 8;
         self.occupied = 0;
         self.ring = false;
+        self.mmx_mode = false;
+        self.mmx_dirty = 0;
     }
 }
 

@@ -393,7 +393,7 @@ pub(crate) fn interp(ctx: &mut Context, mut pc: u32) -> u32 {
         let next = ins.next_ip32();
         match step_instr(ctx, &ins) {
             Flow::Next => pc = next,
-            Flow::Jump(t) | Flow::Ret(t) => pc = t,
+            Flow::Jump(t) | Flow::Fault(t) | Flow::Ret(t) => pc = t,
             Flow::Call(t) => {
                 ctx.push32(next);
                 pc = t;

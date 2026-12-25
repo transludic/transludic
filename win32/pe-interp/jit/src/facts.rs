@@ -2186,7 +2186,7 @@ impl Walk<'_> {
                         out.x87_low = x87_low(out.x87_low, st, 1);
                         st = depth(st.0 - 1, st.1);
                     }
-                    FpuImage::FxSave | FpuImage::Stenv(_) => {}
+                    FpuImage::FxSave | FpuImage::Stenv(_) | FpuImage::MmxSync(_) => {}
                     FpuImage::Ldenv(_)
                     | FpuImage::Save(_)
                     | FpuImage::Rstor(_)
