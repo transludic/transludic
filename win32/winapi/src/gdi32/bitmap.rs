@@ -359,7 +359,12 @@ fn draw_plan(
             };
             let bit = match into {
                 DstFormat::Rgb32 => None,
-                DstFormat::MonoDdb { bg } => Some(u32::from([r, g, b] == bg)),
+                DstFormat::MonoDdb { bg } => {
+                    // Wine: dlls/win32u/dibdrv/primitives.c convert_to_1 (rgb_to_pixel_mono):
+                    // for a 32-bit DIB source, the full 32-bit pixel (including the 4th byte)
+                    // is compared against the 0x00rrggbb background colour.
+                    Some(u32::from((!raw32 || a == 0) && [r, g, b] == bg))
+                }
                 DstFormat::Mono1 => {
                     Some(super::fill::colorref_to_pixel(bmp_dst, [r, g, b]).unwrap_or(0))
                 }
@@ -1138,18 +1143,35 @@ pub fn StretchDIBits(
         header.height
     };
     let uncompressed = header.compression == BI_RGB || header.compression == BI_BITFIELDS;
-    if rop != SRCCOPY
-        || iUsage != DIB_RGB_COLORS
+    if iUsage != DIB_RGB_COLORS
         || !uncompressed
         || bmp_dst.bit_count != 32
         || !bmp_dst.palette.is_empty()
     {
         crate::faked::faked!(
             "gdi32",
-            "StretchDIBits other than a SRCCOPY of an uncompressed DIB_RGB_COLORS image into a 32-bit bitmap: nothing drawn (the scan lines returned)"
+            "StretchDIBits other than an uncompressed DIB_RGB_COLORS image into a 32-bit bitmap: nothing drawn (the scan lines returned)"
         );
         return lines;
     }
+    // Wine: dlls/win32u/dib.c nulldrv_StretchDIBits / dibdrv_PutImage: apply the ROP3 with the
+    // DC's brush when the ROP uses the pattern.
+    let code = (rop.wrapping_shr(16) & 0xff) as u8;
+    let pat = if rop_uses_pat(rop) {
+        match super::fill::solid_brush_pixel(hdc, &bmp_dst) {
+            Ok(p) => p,
+            Err(_) => {
+                crate::faked::faked!(
+                    "gdi32",
+                    "StretchDIBits with a ROP that reads the brush, which isn't a solid one: nothing drawn (the scan lines returned)"
+                );
+                return lines;
+            }
+        }
+    } else {
+        0
+    };
+    let rop3 = Rop3 { code, pat };
     let parsed = usize::try_from(lpbmi)
         .ok()
         .and_then(|at| ctx.memory.bytes.get(at..))
@@ -1192,7 +1214,7 @@ pub fn StretchDIBits(
         &bmp_dst,
         &super::draw_clip::DrawClip::none(),
         DstFormat::Rgb32,
-        Rop3::SRCCOPY,
+        rop3,
     );
     lines
 }

@@ -506,16 +506,14 @@ fn stretch_dibits_matches_wine() {
                 let (e_ret, e_err, e_px) = c.expect;
                 assert_eq!(ret, e_ret, "{}: return value", c.name);
                 assert_eq!(err, e_err, "{}: last error", c.name);
-                // A rop other than SRCCOPY is counted, not drawn (faked); the cases' destination
-                // is all 0, which SRCAND leaves 0, so its pixels still compare.
                 assert_eq!(px, e_px, "{}: pixels", c.name);
             }
             let faked = crate::faked::snapshot();
             assert!(
-                faked
+                !faked
                     .iter()
-                    .any(|(_, _, w, _)| w.starts_with("StretchDIBits other than a SRCCOPY")),
-                "the undrawn SRCAND is logged"
+                    .any(|(_, _, w, _)| w.starts_with("StretchDIBits other than")),
+                "ROP3 StretchDIBits into a 32-bit bitmap is drawn, not faked"
             );
 
             // A viewport origin moves the destination (lp_to_dp).

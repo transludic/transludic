@@ -239,6 +239,8 @@ mod tests_select_bitmap;
 #[cfg(test)]
 mod tests_set_pixel;
 #[cfg(test)]
+mod tests_stretch_rop;
+#[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
 mod tests_symbol_cmap;
