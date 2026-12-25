@@ -164,6 +164,17 @@ impl Default for Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
+        if self.shell.slot.is_poisoned() {
+            if let Some(e) = entry(self.addr) {
+                let _ = e.compare_exchange(
+                    std::ptr::from_ref(self.shell).cast_mut(),
+                    std::ptr::null_mut(),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+            return;
+        }
         self.retire(false);
     }
 }

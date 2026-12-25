@@ -91,11 +91,11 @@ fn the_ranges_of_a_full_heap_join_into_one() {
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
-            let heap = HeapCreate(ctx, NO_SERIALIZE, 0x1_0000, 0x7_0000);
+            let heap = HeapCreate(ctx, NO_SERIALIZE, 0x1_0000, 0x48_0000);
             assert_ne!(heap, 0);
             let mut blocks = Vec::new();
             loop {
-                let p = alloc(ctx, heap, 0x500);
+                let p = alloc(ctx, heap, 0x4100);
                 if p == 0 {
                     break;
                 }
@@ -118,7 +118,7 @@ fn the_ranges_of_a_full_heap_join_into_one() {
             rest.push(last);
             assert!(in_heap(heap, |h| h.free_range_count()) >= 128);
             set_last_error(KEPT);
-            assert_eq!(alloc(ctx, heap, 0x600), 0, "no range holds 0x600 bytes");
+            assert_eq!(alloc(ctx, heap, 0x4200), 0, "no range holds 0x4200 bytes");
             assert_eq!(last_error(), ERROR_NOT_ENOUGH_MEMORY);
 
             // The probe's shuffle: the same seed and algorithm.
@@ -132,7 +132,7 @@ fn the_ranges_of_a_full_heap_join_into_one() {
             for p in rest {
                 assert!(free(ctx, heap, p), "HeapFree({p:#x})");
             }
-            for size in [0x4_0000, 0x5_0000, 0x5_8000] {
+            for size in [0x4_0000, 0x5_0000, 0x7_0000] {
                 let p = alloc(ctx, heap, size);
                 assert_ne!(p, 0, "{size:#x} bytes fit once every block is free");
                 assert_eq!(HeapSize(ctx, heap, 0, Ptr::new(p)), size);

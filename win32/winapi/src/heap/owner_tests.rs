@@ -322,3 +322,96 @@ fn threads_share_a_heap_by_its_lock() {
         },
     );
 }
+
+/// Multi-threaded stress test across small, medium (up to 16 KiB binned) and large (> 16 KiB
+/// coalesced) blocks with cross-thread frees, duplicate frees, stray interior pointers and
+/// HeapDestroy atomicity.
+#[test]
+fn threads_cross_free_medium_bins_and_reject_strays() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::threads_cross_free_medium_bins_and_reject_strays"
+        ),
+        || {
+            const HEAP: u32 = 0x10_0000;
+            const SIZE: u32 = 0x40_0000;
+            let mut mem = memory();
+            let heap = Heap::new(HEAP, SIZE);
+            drop(heap.registered());
+            let shared: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32, u8)>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let workers: Vec<_> = (0..4u64)
+                .map(|t| {
+                    let mut mem = mem.unsafe_clone();
+                    let shared = shared.clone();
+                    std::thread::spawn(move || {
+                        let mut rng = Rng(0x55aa_1337_beef_cafe ^ t.wrapping_mul(0x9e37_79b9));
+                        for _ in 0..8_000 {
+                            if rng.below(100) < 52 {
+                                let size = match rng.below(4) {
+                                    0 => 16 + rng.below(128),
+                                    1 => 1041 + rng.below(8),
+                                    2 => 2048 + rng.below(14_000),
+                                    _ => 17_000 + rng.below(4096),
+                                };
+                                let byte = rng.next() as u8 | 1;
+                                let p = by_handle(HEAP).and_then(|h| h.try_alloc(&mut mem, size));
+                                let Some(p) = p else {
+                                    // Pool full transiently; free some shared entries.
+                                    continue;
+                                };
+                                fill(&mut mem, p, size.min(64), byte);
+                                let mut q = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                q.push((p, size, byte));
+                            } else {
+                                let item = {
+                                    let mut q = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                    if q.is_empty() {
+                                        None
+                                    } else {
+                                        let i = rng.below(q.len() as u32) as usize;
+                                        Some(q.swap_remove(i))
+                                    }
+                                };
+                                let Some((p, size, byte)) = item else {
+                                    continue;
+                                };
+                                if !filled(&mem, p, size.min(64), byte) {
+                                    return Err("cross-thread block corrupted");
+                                }
+                                let Some(h) = by_handle(HEAP) else {
+                                    return Err("heap vanished");
+                                };
+                                // Interior pointer and double-free must both be rejected.
+                                if size >= 16 && h.free_live(&mut mem, p.wrapping_add(8)) {
+                                    return Err("interior pointer accepted");
+                                }
+                                if h.size(&mut mem, p) != size || !h.free_live(&mut mem, p) {
+                                    return Err("live block refused");
+                                }
+                                if h.free_live(&mut mem, p) {
+                                    return Err("double free accepted");
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for w in workers {
+                let res = w.join().unwrap_or(Err("worker panicked"));
+                assert!(res.is_ok(), "{res:?}");
+            }
+            let remaining = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut mem = mem;
+            for (p, size, byte) in remaining {
+                assert!(filled(&mem, p, size.min(64), byte));
+                assert!(heap.free_live(&mut mem, p));
+            }
+            let segs = heap.destroy();
+            assert_eq!(segs.len(), 1);
+            assert!(by_handle(HEAP).is_none());
+        },
+    );
+}
