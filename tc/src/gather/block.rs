@@ -186,7 +186,7 @@ pub struct EdgeState {
 
 impl EdgeState {
     /// Keep what both paths agree on.
-    fn merge(&mut self, other: &EdgeState) {
+    pub(super) fn merge(&mut self, other: &EdgeState) {
         self.consts.retain(|r, v| other.consts.get(r) == Some(v));
         self.bounds.retain(|r, v| other.bounds.get(r) == Some(v));
         self.sub_bounds
@@ -198,6 +198,18 @@ impl EdgeState {
         self.consts.remove(&reg);
         self.bounds.remove(&reg);
         self.sub_bounds.retain(|r, _| r.full_register() != reg);
+    }
+
+    /// Keep only known register addresses (`consts`), dropping index bounds (`bounds` and
+    /// `sub_bounds`). Passed from a 64-bit switch block to its case labels so shared base
+    /// registers such as `lea r15, [__ImageBase]` survive while path-specific bounds are
+    /// cleared (H122).
+    pub(super) fn consts_only(&self) -> EdgeState {
+        EdgeState {
+            consts: self.consts.clone(),
+            bounds: HashMap::new(),
+            sub_bounds: HashMap::new(),
+        }
     }
 }
 
@@ -360,14 +372,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         extra_bound: Option<(iced_x86::Register, usize)>,
     ) {
         if self.is64() {
-            match self.traverse.edge_states.entry(target) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    e.get_mut().merge(&self.state)
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(self.state.clone());
-                }
-            }
+            self.traverse.merge_edge_state64(target, &self.state);
         } else if !self.traverse.module.segment_addressed() {
             let mut state = EdgeState32 {
                 scaled: self.scaled.clone(),
@@ -1191,8 +1196,14 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 }
             }
         }
+        let case_state64 = self.is64().then(|| self.state.consts_only());
         for (jmp, table, base, count) in std::mem::take(&mut self.found_rel_tables) {
-            let n = self.traverse.scan_rel_jump_table(table, base, count);
+            let n = self.traverse.scan_rel_jump_table(
+                table,
+                base,
+                count,
+                case_state64.as_ref().unwrap(),
+            );
             log::info!("jump table at {table:08x} (offsets from {base:08x}): {n} entries");
             if self.traverse.is_readonly_table(table) {
                 self.traverse.jump_table_of.insert(jmp, table);
@@ -1201,7 +1212,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
         }
         for end in std::mem::take(&mut self.unrolled) {
-            let n = self.traverse.scan_unrolled_loop(end);
+            let n = self.traverse.scan_unrolled_loop(end, case_state64.as_ref());
             log::info!("unrolled loop ending at {end:08x}: {n} entries");
         }
 

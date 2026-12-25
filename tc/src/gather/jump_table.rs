@@ -231,12 +231,14 @@ impl<'a> Traverse<'a> {
     }
 
     /// Queue the targets of an x64 switch table of 32-bit offsets from `base` (see
-    /// block::TableLoad), returning how many it had.
+    /// block::TableLoad), returning how many it had. `case_state` carries the switch block's
+    /// known register addresses without its index bounds (H122).
     pub fn scan_rel_jump_table(
         &mut self,
         table: u32,
         base: u32,
         known_len: Option<usize>,
+        case_state: &super::block::EdgeState,
     ) -> usize {
         let seen = self.seen_tables.get(&table).copied().unwrap_or_default();
         let covered = match known_len {
@@ -244,6 +246,11 @@ impl<'a> Traverse<'a> {
             Some(k) => k <= seen.slots_read,
         };
         if covered {
+            if let Some(targets) = self.table_targets.get(&table).cloned() {
+                for target in targets {
+                    self.merge_edge_state64(target, case_state);
+                }
+            }
             return 0;
         }
         let code = self.module.code_memory();
@@ -265,7 +272,7 @@ impl<'a> Traverse<'a> {
             }
             if valid {
                 self.table_targets.entry(table).or_default().push(target);
-                self.mark_entry_edge(target);
+                self.merge_edge_state64(target, case_state);
                 self.queue.enqueue(self.module.local_addr(target));
                 found += 1;
             }

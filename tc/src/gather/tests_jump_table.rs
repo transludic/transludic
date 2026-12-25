@@ -1143,3 +1143,117 @@ fn h123_unbounded_stop_at_hole_does_not_block_later_known_len_scan() {
         "H123 (64-bit): known_len rel-table scan must rescan past slot-0 hole"
     );
 }
+
+/// H122: in 64-bit code, two switches share one `lea r15, [__ImageBase]` loaded at the
+/// function's start, where the second switch sits in a block `T` that is also a case of the
+/// first switch. Merging the switch block's known register addresses (without bounds) into
+/// each case label preserves `r15` in `T` (while still clearing path-specific bounds from an
+/// ordinary branch), in both discovery orders and when `T` is reached only through the first
+/// switch.
+#[test]
+fn h122_x64_switch_preserves_image_base_reg_across_case_label() {
+    let base: u32 = 0x1000;
+    let t_block: u32 = 0x1040;
+    let s1_other: u32 = 0x1050;
+    let s2_cases: [u32; 4] = [0x1060, 0x1068, 0x1070, 0x1078];
+
+    let mut t1 = Vec::new();
+    for target in [t_block, s1_other] {
+        t1.extend(target.wrapping_sub(base).to_le_bytes());
+    }
+    t1.extend(0xffff_ffffu32.to_le_bytes()); // sentinel: base - 1 = 0x0fff (outside code)
+    let mut t2 = Vec::new();
+    for target in s2_cases {
+        t2.extend(target.wrapping_sub(base).to_le_bytes());
+    }
+    t2.extend(0xffff_ffffu32.to_le_bytes());
+
+    // S1 (table at 0x1100 = r15 + 0x100):
+    //   movsxd rax, dword [r15 + rcx*4 + 0x100]; add rax, r15; jmp rax  (13 bytes, jmp at +11)
+    let s1_code: &[u8] = &[
+        0x49, 0x63, 0x84, 0x8f, 0x00, 0x01, 0, 0, 0x4c, 0x01, 0xf8, 0xff, 0xe0,
+    ];
+    // S2 at T=0x1040 (table at 0x1140 = r15 + 0x140, NO `lea r15` here!):
+    //   movsxd rax, dword [r15 + rdx*4 + 0x140]; add rax, r15; jmp rax  (13 bytes, jmp at 0x104b)
+    let s2_code: &[u8] = &[
+        0x49, 0x63, 0x84, 0x97, 0x40, 0x01, 0, 0, 0x4c, 0x01, 0xf8, 0xff, 0xe0,
+    ];
+
+    // Order A: S1 (0x1010) decoded BEFORE T (0x1040), while an ordinary branch (0x1028) also
+    // jumps to T with `and edx, 1`. S1 must keep r15=0x1000 on T while clearing `and edx, 1`
+    // so S2 is recognized and discovers all 4 cases (not 0 and not cut to 2).
+    //   0x1000: lea r15, [rip -> 0x1000]  (4c 8d 3d f9 ff ff ff)
+    //   0x1007: test eax, eax; jz 0x1010  (85 c0 74 05)
+    //   0x100b: jmp 0x1028                (eb 1b)
+    //   0x1010: S1                        (jmp rax at 0x101b)
+    //   0x1028: and edx, 1; jmp 0x1040    (83 e2 01 eb 13)
+    //   0x1040: T (S2)                    (jmp rax at 0x104b)
+    let run_order = |label: &str, entry: &[u8], s1_addr: u32, branch_addr: Option<(u32, &[u8])>| {
+        let mut chunks: Vec<(u32, &[u8])> = vec![
+            (0x1000, entry),
+            (s1_addr, s1_code),
+            (t_block, s2_code),
+            (s1_other, &[0xc3]),
+            (0x1100, &t1),
+            (0x1140, &t2),
+        ];
+        if let Some((addr, bytes)) = branch_addr {
+            chunks.push((addr, bytes));
+        }
+        for c in s2_cases {
+            chunks.push((c, &[0xff, 0xc0, 0xc3]));
+        }
+        let mut state = module(0x1000..0x3000, &chunks);
+        let crate::Module::Windows(m) = &mut state.module else {
+            unreachable!()
+        };
+        m.bits = 64;
+        let (state, _) = discover(state, &[0x1000], &[]);
+        assert_eq!(
+            state.jump_targets.get(&(s1_addr + 11)).map(Vec::as_slice),
+            Some(&[t_block, s1_other][..]),
+            "{label}: S1 targets"
+        );
+        assert_eq!(
+            state.jump_targets.get(&(t_block + 11)).map(Vec::as_slice),
+            Some(&s2_cases[..]),
+            "{label}: S2 in T must recognize r15 and discover all 4 cases"
+        );
+    };
+
+    // Order A: S1 decoded first (jz -> 0x1010), ordinary bounded branch decoded second (0x1028 -> T).
+    run_order(
+        "order A (S1 before T)",
+        &[
+            0x4c, 0x8d, 0x3d, 0xf9, 0xff, 0xff, 0xff, // lea r15, [0x1000]
+            0x85, 0xc0, 0x74, 0x05, // test eax, eax; jz 0x1010
+            0xeb, 0x1b, // jmp 0x1028
+        ],
+        0x1010,
+        Some((0x1028, &[0x83, 0xe2, 0x01, 0xeb, 0x13])), // and edx, 1; jmp 0x1040
+    );
+
+    // Order B: ordinary branch reaches T first (jz -> 0x1040), S1 decoded second (0x1020).
+    //   0x1000: lea r15, [0x1000]; test eax, eax; jz 0x1040 (74 35); jmp 0x1020 (eb 13)
+    run_order(
+        "order B (T before S1)",
+        &[
+            0x4c, 0x8d, 0x3d, 0xf9, 0xff, 0xff, 0xff, // lea r15, [0x1000]
+            0x85, 0xc0, 0x74, 0x35, // test eax, eax; jz 0x1040
+            0xeb, 0x13, // jmp 0x1020
+        ],
+        0x1020,
+        None,
+    );
+
+    // Order C: T reached ONLY as a case of S1 (no ordinary branch to T at all).
+    run_order(
+        "order C (T via S1 only)",
+        &[
+            0x4c, 0x8d, 0x3d, 0xf9, 0xff, 0xff, 0xff, // lea r15, [0x1000]
+            0xeb, 0x07, // jmp 0x1010
+        ],
+        0x1010,
+        None,
+    );
+}

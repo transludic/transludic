@@ -396,6 +396,17 @@ impl<'a> Traverse<'a> {
         }
     }
 
+    /// Merge `state` into `edge_states[target]` (64-bit): inserts `state` if `target` has no
+    /// recorded incoming state yet, otherwise keeps only agreeing facts (H122).
+    pub(super) fn merge_edge_state64(&mut self, target: u32, state: &block::EdgeState) {
+        match self.edge_states.entry(target) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().merge(state),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(state.clone());
+            }
+        }
+    }
+
     /// Clear any prior jump-table record for dispatch instruction `ip` (called on every decode
     /// of that instruction so a block split cannot leave a stale cross-block bound or table
     /// entry behind, H120).
