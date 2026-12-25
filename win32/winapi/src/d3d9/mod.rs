@@ -11634,6 +11634,7 @@ fn decl_elem_bytes(ty: u8) -> u32 {
     }
 }
 
+// provenance: wine-informed dlls/wined3d/device.c process_vertices_strided
 /// Software fixed-function vertex processing into a destination vertex buffer.
 // Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices, dlls/wined3d/device.c
 // wined3d_device_process_vertices / process_vertices_strided

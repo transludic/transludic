@@ -96,7 +96,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | d3dx9_27/effect.rs | the effect's COM side (whole file, as a precaution: its structure is its own) | effect.c |
 | d3dx9_27/mesh.rs | ID3DXMesh and the mesh functions (whole file, as a precaution: its header says ported) | mesh.c |
 | win32/winapi/src/d3d9/stateblock.rs | state blocks (port) | dlls/wined3d/stateblock.c, dlls/d3d9/stateblock.c |
-| d3d9/ffp.rs | the vertex lighting and texgen GLSL (in part; judgement) | dlls/wined3d/glsl_shader.c |
+| d3d9/ffp.rs | the vertex lighting, texgen GLSL, and `compute_texture_matrix` (in part; judgement) | dlls/wined3d/glsl_shader.c, dlls/wined3d/utils.c |
 | d3d9/ffp_wgsl.rs | the same lighting, from ffp.rs, in WGSL (in part) | glsl_shader.c |
 | d3d9/mod.rs | `vdecl_convert_fvf` (in part) | dlls/d3d9/vertexdeclaration.c |
 | win32/winapi/src/d3d8/mod.rs | ValidateVertexShader, ValidatePixelShader with Wine's message strings (in part; issue 628) | dlls/d3d8/d3d8_main.c |
@@ -121,7 +121,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 
 | win32/winapi/src/bitmap_format.rs | `field` (port, in part; provenance review; has borderline items) | dlls/win32u/dibdrv/dc.c, dlls/win32u/dibdrv/primitives.c |
 | win32/winapi/src/d3d8/translate.rs | `register_usage`, `type_size`, `token_len`, `convert_declaration`, `stage_state`, `caps_8` (port, in part; provenance review; has borderline items) | dlls/d3d8/device.c, dlls/d3d8/shader.c, dlls/d3d8/vertexdeclaration.c |
-| win32/winapi/src/d3d9/backend.rs | `ffp_ps_key` (port, in part; provenance review; has borderline items) | dlls/wined3d/utils.c |
+| win32/winapi/src/d3d9/backend.rs | `ffp_ps_key`, `probe_depth_bias_scale` (port, in part; provenance review; has borderline items) | dlls/wined3d/utils.c |
 | win32/winapi/src/dsound8.rs | `SetOrientation`, `UNSERVED_CLASSES` (port, in part; provenance review; has borderline items) | dlls/dsound/dsound_main.c, dlls/dsound/sound3d.c |
 | win32/winapi_misc/src/imagehlp.rs | `map_and_load_at`, `pe_bytes`, `image_load_unload` (port, in part; provenance review) | dlls/imagehlp/access.c, dlls/imagehlp/tests/image.c |
 | win32/winapi/src/kernel32/dll.rs | `loader_errors_as_wine`, `trim_tests` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/kernel32/tests/module.c |

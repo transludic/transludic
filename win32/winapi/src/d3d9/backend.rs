@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
-// ffp_ps_key follows Wine (found by the provenance review, issue 628 follow-up); the rest is this
+// ffp_ps_key and probe_depth_bias_scale follow Wine; the rest is this
 // project's. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/wined3d/utils.c:
 //   Copyright 2002-2004 Jason Edmeades
@@ -305,7 +305,7 @@ struct Prog {
 
 pub struct Backend {
     /// Cached `glPolygonOffset` constant-bias scale factor per GL depth internal format
-    /// (Wine: dlls/wined3d/utils.c detect_depth_bias_scale).
+    /// (Wine: dlls/wined3d/utils.c wined3d_adapter_find_polyoffset_scale).
     depth_bias_scales: HashMap<u32, f32>,
     /// The renderer (holds the GL context).
     r: Renderer,
@@ -1884,8 +1884,6 @@ impl Backend {
         self.cache.view = Some(k);
     }
 
-    /// The pipeline state of `k`, where it differs from what GL has (all of it after the cache
-    /// was forgotten).
     /// Fallback `glPolygonOffset` constant-bias scale factor for a GL depth internal format.
     pub(super) fn depth_bias_scale_fallback(internal: u32) -> f32 {
         match internal {
@@ -1897,8 +1895,11 @@ impl Backend {
 
     /// Measure (and cache) the driver's `glPolygonOffset` constant-bias scale factor for `internal`
     /// (`GL_DEPTH_COMPONENT16`, `GL_DEPTH24_STENCIL8`, or `GL_DEPTH_COMPONENT32F`), matching
-    /// Wine's `wined3d/utils.c` `detect_depth_bias_scale`.
-    // Wine: dlls/wined3d/utils.c detect_depth_bias_scale
+    /// Wine's `wined3d/utils.c` `wined3d_adapter_find_polyoffset_scale`.
+    /// Note: WebGPU defines `depthBias` directly in depth-format r-steps (16777215 for 24-bit,
+    /// 65535 for 16-bit), whereas GL drivers vary in how they interpret `glPolygonOffset`'s
+    /// `units` parameter (often 2^23 on 24-bit depth buffers), so GL probes the driver here.
+    // Wine: dlls/wined3d/utils.c wined3d_adapter_find_polyoffset_scale
     fn depth_bias_scale(&mut self, internal: u32) -> f32 {
         if let Some(&s) = self.depth_bias_scales.get(&internal) {
             return s;
@@ -1908,6 +1909,7 @@ impl Backend {
         scale
     }
 
+    // provenance: wine-port dlls/wined3d/utils.c wined3d_adapter_find_polyoffset_scale (LGPL-2.1-or-later)
     fn probe_depth_bias_scale(&mut self, internal: u32) -> f32 {
         let fallback = Self::depth_bias_scale_fallback(internal);
         let vs = "#version 300 es

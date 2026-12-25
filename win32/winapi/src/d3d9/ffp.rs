@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
-// The vertex lighting and texgen GLSL, after wined3d's fixed-function generator.
+// The vertex lighting, texgen GLSL, and compute_texture_matrix follow wined3d.
 // See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/wined3d/glsl_shader.c:
 //   Copyright 2006 Jason Green
 //   Copyright 2006-2007 Henri Verbeet
 //   Copyright 2007-2009, 2013 Stefan Dösinger for CodeWeavers
 //   Copyright 2009-2011 Henri Verbeet for CodeWeavers
+// Wine 12.0-rc1 dlls/wined3d/utils.c:
+//   Copyright 2002-2004 Jason Edmeades
+//   Copyright 2003-2004 Raphael Junqueira
+//   Copyright 2004 Christian Costa
+//   Copyright 2005 Oliver Stieber
+//   Copyright 2006-2008 Henri Verbeet
+//   Copyright 2007-2008 Stefan Dösinger for CodeWeavers
+//   Copyright 2009-2010 Henri Verbeet for CodeWeavers
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -183,7 +191,8 @@ pub struct PsKey {
     pub point_sprite: bool,
 }
 
-// Wine: dlls/wined3d/utils.c compute_texture_matrix
+// provenance: wine-port dlls/wined3d/utils.c get_texture_matrix (LGPL-2.1-or-later)
+// Wine: dlls/wined3d/utils.c get_texture_matrix
 /// Effective 4x4 row-major texture matrix for FFP stage `flags` (`D3DTSS_TEXTURETRANSFORMFLAGS`)
 /// and input attribute component count `attrib_count` (0..=4; 3 for generated coordinates).
 pub fn compute_texture_matrix(raw: &[f32; 16], flags: u32, attrib_count: u8) -> [f32; 16] {
