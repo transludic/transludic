@@ -153,13 +153,18 @@ pub fn frame_cap_period_ns() -> u64 {
 }
 
 /// The display's refresh period (ns) if known (`THESEUS_REFRESH_HZ` or SDL's display mode), or
-/// `None` when the rate isn't known.
+/// `None` when the rate isn't known. `THESEUS_REFRESH_HZ` is parsed once so each present only
+/// reads `DISPLAY_NS`.
 pub fn known_period_ns() -> Option<u64> {
-    let env = crate::env_var("THESEUS_REFRESH_HZ")
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|hz| (20.0..=500.0).contains(hz));
-    if let Some(hz) = env {
-        return Some((1e9 / hz) as u64);
+    static ENV_NS: OnceLock<Option<u64>> = OnceLock::new();
+    let env = *ENV_NS.get_or_init(|| {
+        crate::env_var("THESEUS_REFRESH_HZ")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|hz| (20.0..=500.0).contains(hz))
+            .map(|hz| (1e9 / hz) as u64)
+    });
+    if let Some(ns) = env {
+        return Some(ns);
     }
     let ns = DISPLAY_NS.load(Ordering::Relaxed);
     (ns != 0).then_some(ns)
