@@ -1348,7 +1348,7 @@ impl Front {
         } else {
             self.st.clip_mask
         };
-        let (fs_key, ftex) = match fp {
+        let (fs_key, mut ftex) = match fp {
             Some(p) => {
                 let prog = self.programs[&p].parsed.as_ref().unwrap();
                 let ver = self.programs[&p].version;
@@ -1377,6 +1377,7 @@ impl Front {
                 (ModKey::FfpFs(k), t)
             }
         };
+        ftex.sort_by_key(|t| t.0);
         // Inputs: (location, source).
         let mut inputs: Vec<(u32, Src<'_>)> = Vec::new();
         let mut missing: Vec<u32> = Vec::new();
@@ -1708,6 +1709,7 @@ impl Front {
                         }
                         let end = off.saturating_add(usable);
                         if let Some(chunk) = ix.get(off..end) {
+                            let chunk_scratch = chunk.len().saturating_mul(4).saturating_add(4);
                             self.submit_draw(
                                 topo,
                                 Some(chunk),
@@ -1722,6 +1724,7 @@ impl Front {
                                 &ftex,
                                 &missing,
                                 frag_clip_mask,
+                                chunk_scratch,
                             );
                         }
                         if end >= ix.len() {
@@ -1785,6 +1788,13 @@ impl Front {
                             }
                         }
                         let clen = chunk.len() as u32;
+                        let chunk_scratch: usize = cfeeds
+                            .iter()
+                            .map(|(_, f)| match f {
+                                Feed::Bytes(b, _, _) => b.len().saturating_add(4),
+                                _ => 0,
+                            })
+                            .sum();
                         self.submit_draw(
                             topo,
                             None,
@@ -1799,6 +1809,7 @@ impl Front {
                             &ftex,
                             &missing,
                             frag_clip_mask,
+                            chunk_scratch,
                         );
                         if end >= ix.len() {
                             break;
@@ -1833,6 +1844,13 @@ impl Front {
                             }
                         }
                         let clen = usable as u32;
+                        let chunk_scratch: usize = cfeeds
+                            .iter()
+                            .map(|(_, f)| match f {
+                                Feed::Bytes(b, _, _) => b.len().saturating_add(4),
+                                _ => 0,
+                            })
+                            .sum();
                         self.submit_draw(
                             topo,
                             None,
@@ -1847,6 +1865,7 @@ impl Front {
                             &ftex,
                             &missing,
                             frag_clip_mask,
+                            chunk_scratch,
                         );
                         if end >= total {
                             break;
@@ -1871,6 +1890,7 @@ impl Front {
             &ftex,
             &missing,
             frag_clip_mask,
+            scratch_need,
         );
     }
 
@@ -1890,15 +1910,8 @@ impl Front {
         ftex: &[(u8, u8, H, H, H)],
         missing: &[u32],
         frag_clip_mask: u8,
+        scratch_need: usize,
     ) {
-        let scratch_need: usize = feeds
-            .iter()
-            .map(|(_, f)| match f {
-                Feed::Bytes(b, _, _) => b.len().saturating_add(4),
-                _ => 0,
-            })
-            .sum::<usize>()
-            .saturating_add(elems.map_or(0, |e| e.len().saturating_mul(4).saturating_add(4)));
         self.room(scratch_need);
 
         // Slots: buffer objects grouped by (buffer, stride) where the attributes fit one
@@ -1962,9 +1975,7 @@ impl Front {
         };
         let (fs_h, fs_at, fs_size) = (fsm.h, fsm.consts_at, fsm.size);
 
-        // ---- Textures: bind group 1.
-        let mut ftex = ftex.to_vec();
-        ftex.sort_by_key(|t| t.0);
+        // ---- Textures: bind group 1 (pre-sorted by unit in `draw`).
         let sig: Sig = ftex.iter().map(|t| (t.0, t.1, true)).collect();
         let (bgl, layout) = self.core.layout(&sig);
         let bg1 = if bgl == 0 {
@@ -1976,7 +1987,7 @@ impl Front {
                 Some(&b) => b,
                 None => {
                     let mut e = String::new();
-                    for t in &ftex {
+                    for t in ftex {
                         if !e.is_empty() {
                             e.push(',');
                         }
@@ -1998,7 +2009,7 @@ impl Front {
                 }
             }
         };
-        for t in &ftex {
+        for t in ftex {
             self.core.used_tex.insert(t.4);
         }
 

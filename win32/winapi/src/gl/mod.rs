@@ -856,9 +856,10 @@ impl Front {
         self.core.count_write(data.len());
     }
 
-    /// Guest pixels of an upload (rows aligned per GL_UNPACK_*) to raw RGBA8, before
-    /// applying the texture's base internal format swizzle.
-    pub fn unpack_rgba_raw(
+    /// Guest pixels of an upload (rows aligned per GL_UNPACK_*) to RGBA8, applying `base`'s
+    /// internal-format swizzle in the same pass (Y1: single allocation, single pass).
+    #[allow(clippy::too_many_arguments)]
+    fn unpack_rgba(
         &mut self,
         mem: &runtime::Memory,
         ptr: u32,
@@ -866,6 +867,7 @@ impl Front {
         h: u32,
         format: u32,
         ty: u32,
+        base: Base,
     ) -> Option<Vec<u8>> {
         let comps = match format {
             e::RGBA | e::BGRA => 4u32,
@@ -891,14 +893,22 @@ impl Front {
         let swap = self.st.unpack_swap_bytes;
         let align = align.max(1) as u32;
         let row_px = if row_len > 0 { row_len as u32 } else { w };
-        let row_raw = row_px.checked_mul(px_bytes)?;
-        let stride = row_raw.div_ceil(align).checked_mul(align)?;
-        let skip_r_bytes = (skip_rows.max(0) as u32).checked_mul(stride)?;
-        let skip_p_bytes = (skip_px.max(0) as u32).checked_mul(px_bytes)?;
-        let start = ptr.checked_add(skip_r_bytes)?.checked_add(skip_p_bytes)?;
-        let total_px = w.checked_mul(h)?;
-        let total_bytes = (total_px as usize).checked_mul(4)?;
-        let row_read = (w.checked_mul(px_bytes)?) as usize;
+        let Some((stride, start, total_bytes, row_read)) = (|| {
+            let row_raw = row_px.checked_mul(px_bytes)?;
+            let stride = row_raw.div_ceil(align).checked_mul(align)?;
+            let skip_r_bytes = (skip_rows.max(0) as u32).checked_mul(stride)?;
+            let skip_p_bytes = (skip_px.max(0) as u32).checked_mul(px_bytes)?;
+            let start = ptr.checked_add(skip_r_bytes)?.checked_add(skip_p_bytes)?;
+            let total_px = w.checked_mul(h)?;
+            let total_bytes = (total_px as usize).checked_mul(4)?;
+            let row_read = (w.checked_mul(px_bytes)?) as usize;
+            Some((stride, start, total_bytes, row_read))
+        })() else {
+            self.warn(format!(
+                "glTexImage: pixel unpack size overflow ({w}x{h}, row_len={row_len}, skip={skip_px},{skip_rows})"
+            ));
+            return None;
+        };
         let mut out = vec![0u8; total_bytes];
         for y in 0..h {
             // Mesa (Wine's opengl32 forwards to it) reads the client's pixels with memcpy, which
@@ -938,17 +948,20 @@ impl Front {
                         p.get(k).copied().unwrap_or(0)
                     }
                 };
-                let rgba = match format {
-                    e::RGBA => [ch(0), ch(1), ch(2), ch(3)],
-                    e::BGRA => [ch(2), ch(1), ch(0), ch(3)],
-                    e::RGB => [ch(0), ch(1), ch(2), 255],
-                    e::BGR => [ch(2), ch(1), ch(0), 255],
-                    e::LUMINANCE => [ch(0), ch(0), ch(0), 255],
-                    e::LUMINANCE_ALPHA => [ch(0), ch(0), ch(0), ch(1)],
-                    e::ALPHA => [0, 0, 0, ch(0)],
-                    e::INTENSITY => [ch(0), ch(0), ch(0), ch(0)],
-                    _ => [ch(0), 0, 0, 255], // RED
-                };
+                let rgba = Self::swizzle_pixel(
+                    base,
+                    match format {
+                        e::RGBA => [ch(0), ch(1), ch(2), ch(3)],
+                        e::BGRA => [ch(2), ch(1), ch(0), ch(3)],
+                        e::RGB => [ch(0), ch(1), ch(2), 255],
+                        e::BGR => [ch(2), ch(1), ch(0), 255],
+                        e::LUMINANCE => [ch(0), ch(0), ch(0), 255],
+                        e::LUMINANCE_ALPHA => [ch(0), ch(0), ch(0), ch(1)],
+                        e::ALPHA => [0, 0, 0, ch(0)],
+                        e::INTENSITY => [ch(0), ch(0), ch(0), ch(0)],
+                        _ => [ch(0), 0, 0, 255], // RED
+                    },
+                );
                 let dst_off =
                     ((y as usize).saturating_mul(w as usize).saturating_add(x)).saturating_mul(4);
                 if let Some(dst) = out.get_mut(dst_off..dst_off.saturating_add(4)) {
@@ -961,26 +974,43 @@ impl Front {
         Some(out)
     }
 
-    fn apply_base_swizzle(base: Base, raw: &[u8]) -> Vec<u8> {
+    pub(crate) fn unpack_rgba_raw(
+        &mut self,
+        mem: &runtime::Memory,
+        ptr: u32,
+        w: u32,
+        h: u32,
+        format: u32,
+        ty: u32,
+    ) -> Option<Vec<u8>> {
+        self.unpack_rgba(mem, ptr, w, h, format, ty, Base::Rgba)
+    }
+
+    #[inline]
+    fn swizzle_pixel(base: Base, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
+        match base {
+            Base::Rgba => [r, g, b, a],
+            Base::Rgb => [r, g, b, 255],
+            Base::Luminance => [r, r, r, 255],
+            Base::LuminanceAlpha => [r, r, r, a],
+            Base::Alpha => [0, 0, 0, a],
+            Base::Intensity => [r, r, r, r],
+        }
+    }
+
+    fn apply_base_swizzle_in_place(base: Base, buf: &mut [u8]) {
         if base == Base::Rgba {
-            return raw.to_vec();
+            return;
         }
-        let mut out = Vec::with_capacity(raw.len());
-        for px in raw.chunks_exact(4) {
-            let &[r, g, b, a] = px else {
-                continue;
-            };
-            let o = match base {
-                Base::Rgba => [r, g, b, a],
-                Base::Rgb => [r, g, b, 255],
-                Base::Luminance => [r, r, r, 255],
-                Base::LuminanceAlpha => [r, r, r, a],
-                Base::Alpha => [0, 0, 0, a],
-                Base::Intensity => [r, r, r, r],
-            };
-            out.extend_from_slice(&o);
+        for px in buf.chunks_exact_mut(4) {
+            if let [r, g, b, a] = px {
+                let [nr, ng, nb, na] = Self::swizzle_pixel(base, [*r, *g, *b, *a]);
+                *r = nr;
+                *g = ng;
+                *b = nb;
+                *a = na;
+            }
         }
-        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -992,7 +1022,7 @@ impl Front {
         w: u32,
         h: u32,
         d: u32,
-        raw_rgba: Option<&[u8]>,
+        mut raw_rgba: Option<Vec<u8>>,
     ) {
         if self.bad_level(target, level) {
             return;
@@ -1000,7 +1030,9 @@ impl Front {
         if w == 0 || h == 0 || d == 0 {
             return;
         }
-        let swizzled = raw_rgba.map(|r| Self::apply_base_swizzle(Base::of(internal), r));
+        if let Some(buf) = raw_rgba.as_mut() {
+            Self::apply_base_swizzle_in_place(Base::of(internal), buf);
+        }
         self.define_level(
             target,
             level,
@@ -1009,7 +1041,7 @@ impl Front {
             w,
             h,
             d,
-            swizzled.as_deref(),
+            raw_rgba.as_deref(),
         );
     }
 
@@ -1033,17 +1065,26 @@ impl Front {
         if w == 0 || h == 0 || d == 0 {
             return;
         }
+        let base = Base::of(internal);
         let data = if pixels != 0 && self.st.array_buffer_unpack() == 0 {
             h.checked_mul(d)
-                .and_then(|rows| self.unpack_rgba_raw(mem, pixels, w, rows, format, ty))
+                .and_then(|rows| self.unpack_rgba(mem, pixels, w, rows, format, ty, base))
         } else {
             None
         };
-        self.tex_image_rgba(target, level, internal, w, h, d, data.as_deref());
+        self.define_level(
+            target,
+            level,
+            internal,
+            Storage::Rgba8,
+            w,
+            h,
+            d,
+            data.as_deref(),
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn tex_sub_image_rgba(
+    fn validate_sub_image_2d(
         &mut self,
         target: u32,
         level: u32,
@@ -1051,18 +1092,15 @@ impl Front {
         y: u32,
         w: u32,
         h: u32,
-        raw_rgba: Option<&[u8]>,
-    ) {
+    ) -> Option<(H, Base, u32)> {
         if self.bad_level(target, level) {
-            return;
+            return None;
         }
         let (slot, name, face) = self.bound_target(target);
-        let Some(t) = self.texture(slot, name) else {
-            return;
-        };
+        let t = self.texture(slot, name)?;
         let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
             self.warn("glTexSubImage2D of a compressed or undefined texture".into());
-            return;
+            return None;
         };
         let base = t.base;
         let layer = if t.target == e::TEXTURE_CUBE_MAP {
@@ -1077,15 +1115,32 @@ impl Front {
             || (y as u64).saturating_add(h as u64) > lh as u64
         {
             self.set_error(0x0501); // INVALID_VALUE
-            return;
+            return None;
         }
+        Some((tex, base, layer))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_rgba(
+        &mut self,
+        target: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        raw_rgba: Option<Vec<u8>>,
+    ) {
+        let Some((tex, base, layer)) = self.validate_sub_image_2d(target, level, x, y, w, h) else {
+            return;
+        };
         if w == 0 || h == 0 {
             return;
         }
-        let Some(raw) = raw_rgba else {
+        let Some(mut data) = raw_rgba else {
             return;
         };
-        let data = Self::apply_base_swizzle(base, raw);
+        Self::apply_base_swizzle_in_place(base, &mut data);
         if self.core.used_tex.contains(&tex) {
             self.core.submit();
         }
@@ -1111,17 +1166,28 @@ impl Front {
         ty: u32,
         pixels: u32,
     ) {
-        let raw = if pixels != 0 && w > 0 && h > 0 {
-            self.unpack_rgba_raw(mem, pixels, w, h, format, ty)
-        } else {
-            None
+        let Some((tex, base, layer)) = self.validate_sub_image_2d(target, level, x, y, w, h) else {
+            return;
         };
-        self.tex_sub_image_rgba(target, level, x, y, w, h, raw.as_deref());
+        if pixels == 0 || w == 0 || h == 0 {
+            return;
+        }
+        let Some(data) = self.unpack_rgba(mem, pixels, w, h, format, ty, base) else {
+            return;
+        };
+        if self.core.used_tex.contains(&tex) {
+            self.core.submit();
+        }
+        self.core.emit_bytes(
+            Op::WriteTexture,
+            &[tex, level, layer, x, y, w, h, 1, w.saturating_mul(4), h],
+            &data,
+        );
+        self.core.count_write(data.len());
     }
 
-    /// OpenGL 1.2 spec 3.8.2 / Mesa: main/teximage.c _mesa_TexSubImage3D.
     #[allow(clippy::too_many_arguments)]
-    pub fn tex_sub_image_3d_rgba(
+    fn validate_sub_image_3d(
         &mut self,
         target: u32,
         level: u32,
@@ -1131,18 +1197,15 @@ impl Front {
         w: u32,
         h: u32,
         d: u32,
-        raw_rgba: Option<&[u8]>,
-    ) {
+    ) -> Option<(H, Base, u32)> {
         if self.bad_level(target, level) {
-            return;
+            return None;
         }
         let (slot, name, face) = self.bound_target(target);
-        let Some(t) = self.texture(slot, name) else {
-            return;
-        };
+        let t = self.texture(slot, name)?;
         let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
             self.warn("glTexSubImage3D of a compressed or undefined texture".into());
-            return;
+            return None;
         };
         let base = t.base;
         let layer = if t.target == e::TEXTURE_3D {
@@ -1161,15 +1224,36 @@ impl Front {
             || (z as u64).saturating_add(d as u64) > ld as u64
         {
             self.set_error(0x0501); // INVALID_VALUE
-            return;
+            return None;
         }
+        Some((tex, base, layer))
+    }
+
+    /// OpenGL 1.2 spec 3.8.2 / Mesa: main/teximage.c _mesa_TexSubImage3D.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_3d_rgba(
+        &mut self,
+        target: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        w: u32,
+        h: u32,
+        d: u32,
+        raw_rgba: Option<Vec<u8>>,
+    ) {
+        let Some((tex, base, layer)) = self.validate_sub_image_3d(target, level, x, y, z, w, h, d)
+        else {
+            return;
+        };
         if w == 0 || h == 0 || d == 0 {
             return;
         }
-        let Some(raw) = raw_rgba else {
+        let Some(mut data) = raw_rgba else {
             return;
         };
-        let data = Self::apply_base_swizzle(base, raw);
+        Self::apply_base_swizzle_in_place(base, &mut data);
         if self.core.used_tex.contains(&tex) {
             self.core.submit();
         }
@@ -1198,18 +1282,29 @@ impl Front {
         ty: u32,
         pixels: u32,
     ) {
-        let raw = if pixels != 0 && w > 0 && h > 0 && d > 0 {
-            match h.checked_mul(d) {
-                Some(rows_total) => self.unpack_rgba_raw(mem, pixels, w, rows_total, format, ty),
-                None => {
-                    self.set_error(0x0501);
-                    return;
-                }
-            }
-        } else {
-            None
+        let Some((tex, base, layer)) = self.validate_sub_image_3d(target, level, x, y, z, w, h, d)
+        else {
+            return;
         };
-        self.tex_sub_image_3d_rgba(target, level, x, y, z, w, h, d, raw.as_deref());
+        if pixels == 0 || w == 0 || h == 0 || d == 0 {
+            return;
+        }
+        let Some(rows_total) = h.checked_mul(d) else {
+            self.set_error(0x0501);
+            return;
+        };
+        let Some(data) = self.unpack_rgba(mem, pixels, w, rows_total, format, ty, base) else {
+            return;
+        };
+        if self.core.used_tex.contains(&tex) {
+            self.core.submit();
+        }
+        self.core.emit_bytes(
+            Op::WriteTexture,
+            &[tex, level, layer, x, y, w, h, d, w.saturating_mul(4), h],
+            &data,
+        );
+        self.core.count_write(data.len());
     }
 
     /// glCompressedTexImage2DARB from already-copied compressed bytes (for display-list replay).

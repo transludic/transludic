@@ -1638,7 +1638,17 @@ pub fn tex_image_rgba(
     depth: u32,
     raw_rgba: Option<&[u8]>,
 ) {
-    w(|f| f.tex_image_rgba(target, level, internal, width, height, depth, raw_rgba));
+    w(|f| {
+        f.tex_image_rgba(
+            target,
+            level,
+            internal,
+            width,
+            height,
+            depth,
+            raw_rgba.map(<[u8]>::to_vec),
+        )
+    });
 }
 
 /// Mesa: main/dlist.c save_TexSubImage2D replay.
@@ -1652,7 +1662,17 @@ pub fn tex_sub_image_rgba(
     height: u32,
     raw_rgba: Option<&[u8]>,
 ) {
-    w(|f| f.tex_sub_image_rgba(target, level, x, y, width, height, raw_rgba));
+    w(|f| {
+        f.tex_sub_image_rgba(
+            target,
+            level,
+            x,
+            y,
+            width,
+            height,
+            raw_rgba.map(<[u8]>::to_vec),
+        )
+    });
 }
 
 /// Mesa: main/dlist.c save_TexSubImage3D replay.
@@ -1668,7 +1688,19 @@ pub fn tex_sub_image_3d_rgba(
     depth: u32,
     raw_rgba: Option<&[u8]>,
 ) {
-    w(|f| f.tex_sub_image_3d_rgba(target, level, x, y, z, width, height, depth, raw_rgba));
+    w(|f| {
+        f.tex_sub_image_3d_rgba(
+            target,
+            level,
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            raw_rgba.map(<[u8]>::to_vec),
+        )
+    });
 }
 
 /// Mesa: main/dlist.c save_CompressedTexImage2DARB replay.
