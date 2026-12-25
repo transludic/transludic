@@ -102,7 +102,10 @@ pub enum Mode {
 static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
 
 /// Set by either loader once every module's init ran (`note_translated_modules`).
+/// Set by either loader once every module's init ran (`note_translated_modules`).
 static ALL_ATOMIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRANSLATED_MODULES_NOTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the process threading mode has not yet been locked in. Loaders assert this before
 /// `note_translated_modules` and `gil::install` so no module init or diagnostic locks in a mode
@@ -120,6 +123,7 @@ pub fn note_translated_modules(modules: usize) {
         MODE.get().is_none(),
         "gil::mode() was selected before note_translated_modules completed"
     );
+    TRANSLATED_MODULES_NOTED.store(true, Ordering::Relaxed);
     let all = modules > 0
         && runtime::interrupt::plain_lock_modules().is_empty()
         && runtime::interrupt::atomic_lock_modules().len() >= modules;
@@ -139,10 +143,25 @@ pub fn deterministic_asked() -> bool {
     host::env_var("THESEUS_DETERMINISTIC").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+/// Default threading mode when `THESEUS_THREADS` is unset (issue 2011):
+/// - Native `x86_64` defaults to `Mode::Parallel`, except when translated modules ran their inits
+///   and not all confirmed atomic locks + loop barriers (DOS, plain-lock modules, or modules
+///   translated without `TC_LOOP_BARRIER`).
+/// - Non-x86-64 hosts (`aarch64` awaits Phase 3 `#2847`) and `wasm32` (Phase 4) stay on `Turn`.
+fn default_mode(native_x86_64: bool) -> Mode {
+    if !native_x86_64 {
+        return Mode::Turn;
+    }
+    if TRANSLATED_MODULES_NOTED.load(Ordering::Relaxed) && !all_atomic_modules() {
+        return Mode::Turn;
+    }
+    Mode::Parallel
+}
+
 /// The web keeps turns even with an explicit override until its memory ordering has been
-/// validated. Native builds default to Turn in Phase 1 (explicit `THESEUS_THREADS=parallel`
-/// selects Parallel).
-fn requested_mode(threads: Option<&str>, wasm: bool) -> Mode {
+/// validated. Native x86-64 defaults to `Parallel` (`THESEUS_THREADS=turn` opts out); other
+/// native architectures default to `Turn` (`THESEUS_THREADS=parallel` opts in).
+fn requested_mode(threads: Option<&str>, wasm: bool, native_x86_64: bool) -> Mode {
     match threads {
         Some("parallel") if wasm => {
             crate::faked::faked!(
@@ -155,7 +174,8 @@ fn requested_mode(threads: Option<&str>, wasm: bool) -> Mode {
         }
         _ if wasm => Mode::Turn,
         Some("parallel") => Mode::Parallel,
-        _ => Mode::Turn,
+        Some(s) if !s.is_empty() => Mode::Turn,
+        _ => default_mode(native_x86_64),
     }
 }
 
@@ -182,7 +202,12 @@ fn serial_execution() -> Option<&'static str> {
 pub fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let threads = host::env_var("THESEUS_THREADS");
-        let m = requested_mode(threads.as_deref(), cfg!(target_family = "wasm"));
+        let default = threads.as_deref().is_none_or(str::is_empty);
+        let m = requested_mode(
+            threads.as_deref(),
+            cfg!(target_family = "wasm"),
+            cfg!(all(not(target_arch = "wasm32"), target_arch = "x86_64")),
+        );
         // An empty THESEUS_BOT is no bot, as bot.rs reads it; THESEUS_DETERMINISTIC=1 is the
         // bots' turns without a bot (bot.rs deterministic_init).
         if m != Mode::Turn && host::env_var("THESEUS_BOT").is_some_and(|p| !p.is_empty()) {
@@ -202,26 +227,41 @@ pub fn mode() -> Mode {
             log::warn!("threads: Turn ({setting} requires serialized guest threads)");
             return Mode::Turn;
         }
+        if m != Mode::Turn && parked::on() {
+            log::info!("threads: Turn (deterministic parked turns enabled)");
+            return Mode::Turn;
+        }
         // Modules translated without TC_ATOMICS run lock-prefixed instructions as plain reads
         // and writes, which are atomic only while threads take turns; in parallel a spinlock
         // can be taken twice or left set with no owner (issue 2186). Hardware LOCK is atomic
         // across processors (Intel SDM vol. 3A 9.1.2.2), so turns keep Windows' semantics.
         let plain = runtime::interrupt::plain_lock_modules();
         if m != Mode::Turn && !plain.is_empty() {
-            crate::faked::faked!(
-                kind: "differs",
-                "threads",
-                "THESEUS_THREADS=parallel refused: a module was translated without TC_ATOMICS (plain lock-prefixed read-modify-writes); guest threads take turns"
-            );
-            log::warn!(
-                "THESEUS_THREADS={m:?} refused: {plain:?} translated without TC_ATOMICS; threads take turns"
-            );
+            if default {
+                log::info!(
+                    "threads: Turn (default: {plain:?} translated without TC_ATOMICS)"
+                );
+            } else {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "threads",
+                    "THESEUS_THREADS=parallel refused: a module was translated without TC_ATOMICS (plain lock-prefixed read-modify-writes); guest threads take turns"
+                );
+                log::warn!(
+                    "THESEUS_THREADS={m:?} refused: {plain:?} translated without TC_ATOMICS; threads take turns"
+                );
+            }
             return Mode::Turn;
         }
         if m != Mode::Turn {
             // Nobody holds the lock at the start: the first thread takes it at its first call.
             TURN.lock().unwrap_or_else(PoisonError::into_inner).next = 0;
-            log::warn!("threads: {m:?} (guest code in parallel, winapi under one lock)");
+            let source = if default {
+                "native x86-64 default"
+            } else {
+                "THESEUS_THREADS"
+            };
+            log::warn!("threads: {m:?} ({source}, guest code in parallel)");
         }
         m
     })
@@ -244,6 +284,40 @@ thread_local! {
 #[inline]
 fn holding() -> bool {
     !parallel() || DEPTH.get() > 0
+}
+
+/// Whether this thread currently holds the turn (turn mode) or `WINAPI_GIL` (parallel mode).
+#[inline]
+pub(crate) fn holding_gil() -> bool {
+    holding()
+}
+
+/// Parallel `nolock` waits: if another thread suspended this thread while it was outside
+/// `WINAPI_GIL`, park on `SIGNALED` until `ResumeThread` or `TerminateThread` wakes it.
+pub(crate) fn park_if_suspended() {
+    if !crate::hooks::self_suspended() {
+        return;
+    }
+    struct SignalWaiter;
+    impl Drop for SignalWaiter {
+        fn drop(&mut self) {
+            SIGNAL_WAITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    SIGNAL_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let _guard = SignalWaiter;
+    loop {
+        let signals = SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        if !crate::hooks::self_suspended() {
+            return;
+        }
+        let seen = *signals;
+        drop(
+            SIGNALED
+                .wait_while(signals, |s| *s == seen)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
 }
 
 /// Debug/test per-thread lock-rank DAG checker (THREADING-PLAN.md §2.2 & §2.4).
@@ -269,8 +343,10 @@ pub mod lock_audit {
     pub const FILE: u8 = 45;
     /// `heap::owner::Shell`.
     pub const HEAP_SHELL: u8 = 50;
-    /// `kernel32::MAPPINGS` / `heap::POOL` / `kernel32::vprot`.
+    /// `kernel32::MAPPINGS` / `heap::POOL`.
     pub const MAPPINGS_POOL_VPROT: u8 = 60;
+    /// `kernel32::vprot` (taken under `MAPPINGS` during `VirtualAlloc`/`VirtualFree`).
+    pub const VPROT: u8 = 62;
     /// Leaf telemetry/wait locks (`SIGNALS`, `TRACE`, `FAKED`, etc.).
     pub const LEAF: u8 = 70;
 
@@ -472,6 +548,7 @@ impl Drop for Enter {
         if let Some(name) = self.name {
             leave_parallel(name);
         } else {
+            suspend_before_guest();
             held::event(held::RETURN);
             if WAITING.load(Ordering::Relaxed) != 0 {
                 time_slice();
@@ -484,6 +561,9 @@ impl Drop for Enter {
 fn leave_parallel(name: &'static str) {
     // Let go only on the outermost return (1 -> 0), never at a DEPTH already 0.
     let d = DEPTH.get();
+    if d == 1 {
+        suspend_before_guest();
+    }
     DEPTH.set(d.saturating_sub(1));
     if d == 1 {
         release();
@@ -918,6 +998,7 @@ fn guest_enter() -> u32 {
     lock_audit::assert_none_held("gil::guest_enter");
     let d = DEPTH.get();
     if d > 0 {
+        suspend_before_guest();
         DEPTH.set(0);
         release();
     }
@@ -1288,7 +1369,26 @@ thread_local! {
     pub(crate) static ACQUIRES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    // A thread suspended during a host I/O operation must finish releasing its handle/open
+    // reservation before it parks (par4-astra 772b00ff7).
+    static SUSPEND_ON_RETURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// With the lock still held, before returning to guest code or calling it back.
+#[inline]
+fn suspend_before_guest() {
+    if SUSPEND_ON_RETURN.get() {
+        SUSPEND_ON_RETURN.set(false);
+        hold_suspended();
+    }
+}
+
 fn acquire() {
+    acquire_inner(false);
+}
+
+fn acquire_inner(finishing_io: bool) {
     #[cfg(test)]
     ACQUIRES.set(ACQUIRES.get() + 1);
     loop {
@@ -1304,7 +1404,10 @@ fn acquire() {
         ACQUIRING.set(true);
         let suspended = crate::hooks::self_suspended();
         ACQUIRING.set(false);
-        if !suspended {
+        if suspended && finishing_io {
+            SUSPEND_ON_RETURN.set(true);
+        }
+        if !suspended || finishing_io {
             OWN.set(true);
             owner::set(true);
             // Running again (trace::LastCall::state): acquire_turn notes it in turn mode, the
@@ -1435,6 +1538,17 @@ pub fn threaded() -> bool {
 /// deterministic turns `f` doesn't block: the virtual clock's sleeps return at once. It runs,
 /// then the turn goes round.)
 pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    blocking_inner(f, false)
+}
+
+/// A host operation with a live file reservation. On reacquiring the lock,
+/// complete the I/O and release the reservation before honoring `SuspendThread`.
+/// Ordinary waits (including waiting to acquire a reservation) still park.
+pub(crate) fn blocking_io<R>(f: impl FnOnce() -> R) -> R {
+    blocking_inner(f, true)
+}
+
+fn blocking_inner<R>(f: impl FnOnce() -> R, finishing_io: bool) -> R {
     lock_audit::assert_none_held("gil::blocking");
     // `f` is marked on every path (`owns_turn` is false inside it), in release builds nothing.
     let f = || owner::closure(f);
@@ -1451,7 +1565,7 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     release();
     crate::trace::note_state(2);
     let r = f();
-    acquire();
+    acquire_inner(finishing_io);
     r
 }
 
@@ -1869,6 +1983,14 @@ pub fn progress() {
 /// thread ended. Waiters sleep until it moves.
 static SIGNALS: Mutex<u64> = Mutex::new(0);
 static SIGNALED: Condvar = Condvar::new();
+/// Threads currently inside `wait_until` (listening on global `SIGNALS`/`SIGNALED`). When 0 in
+/// parallel mode, per-object waitable sync notifications skip global `SIGNALS` broadcasts.
+static SIGNAL_WAITERS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub(crate) fn has_signal_waiters() -> bool {
+    SIGNAL_WAITERS.load(Ordering::SeqCst) != 0
+}
 
 /// Something a waiter may be waiting for changed: wake them all to look again (under their turn).
 ///
@@ -1928,6 +2050,14 @@ pub fn wait_until<T>(
         }
     }
     let mut waiting = Waiting(false);
+    struct SignalWaiter;
+    impl Drop for SignalWaiter {
+        fn drop(&mut self) {
+            SIGNAL_WAITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    SIGNAL_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let _signal_waiter = SignalWaiter;
     // The one-thread wait forever has said so (once a wait: each host signal looks again).
     let mut warned = false;
     loop {
@@ -2333,6 +2463,8 @@ mod tests {
         in_own_process(
             "gil::tests::busy_thread_is_preempted_after_its_slice",
             || {
+                // SAFETY: private process before any guest thread starts.
+                unsafe { envvar::set_var("THESEUS_THREADS", "turn") };
                 assert!(waiter_runs_during_busy_thread(2000));
             },
         );
@@ -2342,7 +2474,11 @@ mod tests {
     #[test]
     fn time_slice_zero_turns_preemption_off() {
         in_own_process("gil::tests::time_slice_zero_turns_preemption_off", || {
-            unsafe { envvar::set_var("THESEUS_TIMESLICE_MS", "0") };
+            // SAFETY: private process before any guest thread starts.
+            unsafe {
+                envvar::set_var("THESEUS_THREADS", "turn");
+                envvar::set_var("THESEUS_TIMESLICE_MS", "0");
+            }
             assert!(!waiter_runs_during_busy_thread(300));
         });
     }

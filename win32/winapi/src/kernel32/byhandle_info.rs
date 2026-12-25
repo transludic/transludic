@@ -13,13 +13,12 @@
 // provenance: wine-informed dlls/kernelbase/file.c GetFileInformationByHandleEx, dlls/ntdll/unix/file.c NtQueryInformationFile NtQueryDirectoryFile get_dir_data_entry fill_file_info
 
 use std::collections::HashMap;
-use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use runtime::Context;
 
-use super::{Object, lock, set_last_error};
+use super::{Object, set_last_error};
 
 const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -232,7 +231,10 @@ fn guest_buffer(ctx: &mut Context, buf: u32, size: u32) -> Result<&mut [u8], u32
 /// server_get_unix_fd's STATUS_INVALID_HANDLE); a pipe, console or other non-file object too,
 /// reported (Windows answers some classes for those).
 fn file_handle_path(handle: u32) -> Result<Option<PathBuf>, u32> {
-    let is_file = match lock().objects.get(crate::HANDLE::from_raw(handle)) {
+    let is_file = match super::lock_io(handle)
+        .objects
+        .get(crate::HANDLE::from_raw(handle))
+    {
         Some(Object::File(_)) => true,
         Some(_) => false,
         None => {
@@ -290,14 +292,11 @@ impl FileFacts {
 
 /// The open file's size, from the handle's own host file (as GetFileSize finds it).
 fn open_file_len(handle: u32) -> u64 {
-    let mut kernel32 = lock();
-    let Some(Object::File(file)) = kernel32.objects.get_mut(crate::HANDLE::from_raw(handle)) else {
+    let kernel32 = super::lock_io(handle);
+    let Some(Object::File(file)) = kernel32.objects.get(crate::HANDLE::from_raw(handle)) else {
         return 0;
     };
-    let pos = file.stream_position().unwrap_or(0);
-    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-    let _ = file.seek(SeekFrom::Start(pos));
-    len
+    file.size()
 }
 
 /// A file's allocation size: Wine reports st_blocks * 512, which a 4 KiB-block host file system

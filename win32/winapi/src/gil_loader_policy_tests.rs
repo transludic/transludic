@@ -16,7 +16,15 @@ fn explicit_web_override_records_why_it_was_refused() {
             "::explicit_web_override_records_why_it_was_refused"
         ),
         || {
-            assert_eq!(requested_mode(Some("parallel"), true), Mode::Turn);
+            assert_eq!(requested_mode(Some("parallel"), true, false), Mode::Turn);
+            assert_eq!(requested_mode(None, true, false), Mode::Turn);
+            assert_eq!(requested_mode(None, false, false), Mode::Turn);
+            assert_eq!(requested_mode(None, false, true), Mode::Parallel);
+            assert_eq!(requested_mode(Some("turn"), false, true), Mode::Turn);
+            assert_eq!(
+                requested_mode(Some("parallel"), false, false),
+                Mode::Parallel
+            );
             assert!(
                 crate::faked::snapshot()
                     .iter()
@@ -55,8 +63,8 @@ fn single_exe_loader_defers_mode_until_install() {
         ),
         || {
             clear_serial_env();
-            // SAFETY: private process before any guest starts.
-            unsafe { envvar::set_var("THESEUS_THREADS", "parallel") };
+            // No THESEUS_THREADS set: native x86-64 defaults to Parallel once all translated
+            // modules confirm atomic locks + loop barriers (issue 2011).
             // Install the test host's dummy SDL drivers before load initializes it.
             let _test_host = crate::test_util::context();
             let exe = runtime::EXEData {
@@ -90,7 +98,59 @@ fn single_exe_loader_defers_mode_until_install() {
                 "MODE must stay unselected through load(&exe) until gil::install()"
             );
             assert!(all_atomic_modules());
-            assert_eq!(mode(), Mode::Parallel);
+            if cfg!(all(not(target_arch = "wasm32"), target_arch = "x86_64")) {
+                assert_eq!(mode(), Mode::Parallel);
+            } else {
+                assert_eq!(mode(), Mode::Turn);
+            }
+        },
+    );
+}
+
+#[test]
+fn default_falls_back_to_turn_without_atomic_notes() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::default_falls_back_to_turn_without_atomic_notes"
+        ),
+        || {
+            clear_serial_env();
+            // Module translated without loop barriers or before lock notes existed (or DOS)
+            // notes neither atomic nor plain locks -> default stays Turn.
+            note_translated_modules(1);
+            assert!(!all_atomic_modules());
+            assert_eq!(mode(), Mode::Turn);
+        },
+    );
+}
+
+#[test]
+fn default_falls_back_to_turn_with_bot() {
+    in_own_process(
+        concat!(module_path!(), "::default_falls_back_to_turn_with_bot"),
+        || {
+            clear_serial_env();
+            // SAFETY: private process before any guest starts.
+            unsafe { envvar::set_var("THESEUS_BOT", "bot.json") };
+            runtime::interrupt::note_atomic_locks("game");
+            note_translated_modules(1);
+            assert_eq!(mode(), Mode::Turn);
+        },
+    );
+}
+
+#[test]
+fn explicit_turn_overrides_x86_64_default() {
+    in_own_process(
+        concat!(module_path!(), "::explicit_turn_overrides_x86_64_default"),
+        || {
+            clear_serial_env();
+            // SAFETY: private process before any guest starts.
+            unsafe { envvar::set_var("THESEUS_THREADS", "turn") };
+            runtime::interrupt::note_atomic_locks("game");
+            note_translated_modules(1);
+            assert_eq!(mode(), Mode::Turn);
         },
     );
 }

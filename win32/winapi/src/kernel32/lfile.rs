@@ -436,7 +436,7 @@ fn put_path(ctx: &mut Context, at: u32, path: &str) {
 }
 
 // Wine: dlls/kernelbase/memory.c LocalLock
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LocalLock(ctx: &mut Context, hMem: u32) -> u32 {
     super::hlocal::local_lock(ctx, hMem)
 }
@@ -444,7 +444,7 @@ pub fn LocalLock(ctx: &mut Context, hMem: u32) -> u32 {
 /// LocalUnlock: a fixed block is FALSE with ERROR_NOT_LOCKED (GlobalUnlock's TRUE is
 /// kernel32's own), a moveable one's lock count goes down.
 // Wine: dlls/kernelbase/memory.c LocalUnlock
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LocalUnlock(ctx: &mut Context, hMem: u32) -> bool {
     super::hlocal::local_unlock(ctx, hMem)
 }

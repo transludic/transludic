@@ -1025,22 +1025,35 @@ pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
 #[win32_derive::dllexport]
 pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
     let hThread = real_thread_handle(ctx, hThread);
-    let prev = match kernel32::lock().objects.get_mut(hThread) {
+    let mut k = kernel32::lock();
+    let (prev, wake) = match k.objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
-            return p
-                .state
+            let state = p.state.clone();
+            drop(k);
+            return state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .resume_thread();
         }
-        Some(Object::Thread(t)) => t.resume(),
+        Some(Object::Thread(t)) => {
+            let tid = t.id;
+            let prev = t.resume();
+            let wake = (prev == 1).then(|| super::event::wake_thread_locked(&mut k, tid));
+            (prev, wake.flatten())
+        }
         _ => {
+            drop(k);
             kernel32::set_last_error(6); // ERROR_INVALID_HANDLE (Wine: set_ntstatus, 1081)
             return u32::MAX;
         }
     };
+    drop(k);
+    if let Some(n) = wake {
+        n.wake_all_raw();
+    }
     if prev == 1 {
-        // Wakes it wherever it waits for its count to be 0 (gil::acquire, create_thread's body).
+        // Wakes it wherever it waits for its count to be 0 (gil::acquire, park_if_suspended,
+        // create_thread's body).
         crate::gil::signal();
     }
     prev

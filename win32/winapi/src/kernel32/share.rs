@@ -169,3 +169,72 @@ pub(super) fn recorded(handle: u32) -> bool {
     let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
     !opens.is_empty() && opens.iter().any(|o| o.handle == handle)
 }
+
+/// From the share check through publication (or rollback), a second CreateFile of this
+/// name must wait. Otherwise two exclusive opens could both pass, or a denied open could
+/// truncate the file. Only the name is reserved across a host call, never a mutex guard.
+pub(super) struct Opening(String);
+
+struct OpeningTable {
+    names: Mutex<Vec<(String, bool)>>,
+    cv: std::sync::Condvar,
+}
+
+static OPENING: OpeningTable = OpeningTable {
+    names: Mutex::new(Vec::new()),
+    cv: std::sync::Condvar::new(),
+};
+
+fn wait_open_clear(k: &str) {
+    let mut pending = OPENING.names.lock().unwrap_or_else(|e| e.into_inner());
+    while pending.iter().any(|(n, _)| n == k) {
+        pending = OPENING.cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+pub(super) fn begin_open(name: &str) -> Option<Opening> {
+    if !crate::gil::parallel() || !crate::gil::threaded() {
+        return None;
+    }
+    loop {
+        // Re-resolve after any wait, e.g. for a case-insensitive match just created.
+        let k = key(name);
+        let busy = {
+            let mut pending = OPENING.names.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, waiting)) = pending.iter_mut().find(|(n, _)| *n == k) {
+                *waiting = true;
+                true
+            } else {
+                pending.push((k.clone(), false));
+                false
+            }
+        };
+        if !busy {
+            return Some(Opening(k));
+        }
+        if crate::gil::holding_gil() {
+            crate::gil::blocking(|| wait_open_clear(&k));
+        } else {
+            wait_open_clear(&k);
+        }
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let mut pending = OPENING.names.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wake = false;
+        pending.retain(|(k, waiting)| {
+            if *k == self.0 {
+                wake = *waiting;
+                false
+            } else {
+                true
+            }
+        });
+        drop(pending);
+        if wake {
+            OPENING.cv.notify_all();
+        }
+    }
+}

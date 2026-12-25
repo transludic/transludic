@@ -485,7 +485,7 @@ pub fn SetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>, dwFileAttribu
 
 // Wine: dlls/kernelbase/file.c CreateFileW (the attributes on a created file; a read-only file
 // refuses write access: ERROR_ACCESS_DENIED)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateFileW(
     ctx: &mut Context,
     lpFileName: Ptr<u16>,
@@ -512,17 +512,19 @@ pub fn CreateFileW(
     h
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<u32>) -> u32 {
-    let mut kernel32 = lock();
-    let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
+    let kernel32 = super::lock_io(hFile.to_raw());
+    let Some(Object::File(file)) = kernel32.objects.get(hFile) else {
         log::warn!("GetFileSize({hFile:?}): unknown handle");
         return 0xffff_ffff;
     };
-    let pos = file.stream_position().unwrap_or(0);
-    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-    let _ = file.seek(SeekFrom::Start(pos));
+    let file = file.clone();
+    let waiting = super::file::start_io_wait(hFile.to_raw());
     drop(kernel32);
+    let len = super::file::host_io(|| file.size());
+    drop(waiting);
+    super::file::finish_nolock_io();
     if lpFileSizeHigh.addr != 0 {
         ctx.memory
             .write::<u32>(lpFileSizeHigh.addr, (len >> 32) as u32);

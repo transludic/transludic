@@ -218,6 +218,8 @@ fn send_waits_for_the_receivers_peek_turns() {
         concat!(module_path!(), "::send_waits_for_the_receivers_peek_turns"),
         || {
             watchdog(120);
+            // SAFETY: private process before any guest thread starts.
+            unsafe { envvar::set_var("THESEUS_THREADS", "turn") };
             crate::gil::first_thread();
             assert!(!crate::gil::parallel() && !crate::gil::deterministic());
             send_waits_for_the_receivers_peek();
