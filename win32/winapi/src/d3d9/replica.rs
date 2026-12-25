@@ -370,6 +370,9 @@ impl Mirror {
                 let State {
                     objects: _,
                     device_rts: _,
+                    device_ds: _,
+                    device_viewport: _,
+                    device_scissor: _,
                     queries: _,
                     cursor_visible: _,
                     cursor_set: _,

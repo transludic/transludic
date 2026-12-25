@@ -862,7 +862,16 @@ fn set_viewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
     if viewport == 0 {
         return D3DERR_INVALIDCALL;
     }
-    let rt = d3d9::lock().render_targets[0];
+    let rt = {
+        let st = d3d9::lock();
+        if this != 0 {
+            st.device_rts
+                .get(&this)
+                .map_or(st.render_targets[0], |r| r[0])
+        } else {
+            st.render_targets[0]
+        }
+    };
     let Some((w, h, _, _)) = surface_info(rt) else {
         return D3DERR_NOTFOUND;
     };
