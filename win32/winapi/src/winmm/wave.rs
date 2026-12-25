@@ -692,7 +692,12 @@ pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
     // The mixer thread does it (it holds the blocks), within its 50 ms wait: the turn is
     // handed over meanwhile (crate::gil::sleep), as Wine's call waits on its device thread.
     for _ in 0..100 {
-        if reset.1.load(std::sync::atomic::Ordering::Acquire) == want {
+        if (reset
+            .1
+            .load(std::sync::atomic::Ordering::Acquire)
+            .wrapping_sub(want) as i32)
+            >= 0
+        {
             // Each block the reset took: WHDR_DONE and WOM_DONE, in order, on this thread
             // (Wine: WINMM_Reset notifies after leaving the device lock, in the caller).
             let blocks = std::mem::take(
@@ -1112,17 +1117,22 @@ pub fn waveOutWrite(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) -> u32 {
         wave_trace::count(&wave_trace::STILL_PLAYING);
         return WAVERR_STILLPLAYING;
     }
+    let old_next = crate::Ptr::<u32>::new(pwh.wrapping_add(24))
+        .read(&ctx.memory)
+        .unwrap_or(0);
+    let mut state = state();
+    let Some(wave) = state.wave.as_mut() else {
+        return MMSYSERR_INVALHANDLE;
+    };
     let _ = crate::Ptr::<u32>::new(pwh.wrapping_add(24)).write(&mut ctx.memory, 0); // lpNext
     set_header_flags(
         ctx,
         pwh,
         (flags & !WHDR::DONE.bits()) | WHDR::INQUEUE.bits(),
     );
-    let mut state = state();
-    let Some(wave) = state.wave.as_mut() else {
-        return MMSYSERR_INVALHANDLE;
-    };
     if wave.sender.send(pwh).is_err() {
+        let _ = crate::Ptr::<u32>::new(pwh.wrapping_add(24)).write(&mut ctx.memory, old_next);
+        set_header_flags(ctx, pwh, flags);
         return MMSYSERR_INVALHANDLE;
     }
     wave_trace::count(&wave_trace::WRITTEN);
@@ -1514,6 +1524,92 @@ mod handle_tests {
                     0x03,
                     "WHDR_DONE, not INQUEUE"
                 );
+            },
+        );
+    }
+
+    /// H58: waveOutWrite must not leave WHDR_INQUEUE set or clobber lpNext when the device has
+    /// closed or the mixer channel has disconnected.
+    #[test]
+    fn h58_wave_out_write_restores_header_on_send_failure() {
+        in_own_process(
+            concat!(
+                module_path!(),
+                "::h58_wave_out_write_restores_header_on_send_failure"
+            ),
+            || {
+                let mut ctx = context();
+                let ctx = &mut ctx;
+                let hdr = 0x2000u32;
+                let orig_flags = WHDR::PREPARED.bits() | WHDR::DONE.bits();
+                let orig_next = 0x1234_5678u32;
+                ctx.memory.write::<u32>(hdr, 0x4000); // lpData
+                ctx.memory.write::<u32>(hdr + 4, 64); // dwBufferLength
+                ctx.memory.write::<u32>(hdr + 16, orig_flags);
+                ctx.memory.write::<u32>(hdr + 24, orig_next);
+
+                // Disconnected receiver causes wave.sender.send(pwh) to return Err.
+                let (sender, receiver) = std::sync::mpsc::channel::<u32>();
+                drop(receiver);
+                state().wave = Some(State {
+                    sender,
+                    notify: Notify::None,
+                    device: 0,
+                    volume: std::sync::Arc::default(),
+                    reset: std::sync::Arc::default(),
+                    closed: std::sync::Arc::default(),
+                    paused: Default::default(),
+                    position: std::sync::Arc::default(),
+                });
+                assert_eq!(waveOutWrite(ctx, HWO, hdr, 32), MMSYSERR_INVALHANDLE);
+                assert_eq!(
+                    ctx.memory.read::<u32>(hdr + 16),
+                    orig_flags,
+                    "failed waveOutWrite must restore dwFlags (no stale WHDR_INQUEUE)"
+                );
+                assert_eq!(
+                    ctx.memory.read::<u32>(hdr + 24),
+                    orig_next,
+                    "failed waveOutWrite must restore lpNext"
+                );
+                state().wave = None;
+            },
+        );
+    }
+
+    /// H64: waveOutReset waits until mixer reset generation >= want (not == want), so a second
+    /// concurrent reset advancing the generation past `want` never causes a 1 s timeout.
+    #[test]
+    fn h64_wave_out_reset_accepts_generation_past_want() {
+        in_own_process(
+            concat!(
+                module_path!(),
+                "::h64_wave_out_reset_accepts_generation_past_want"
+            ),
+            || {
+                let mut ctx = context();
+                let ctx = &mut ctx;
+                let (sender, _receiver) = std::sync::mpsc::channel::<u32>();
+                let reset: Reset = std::sync::Arc::default();
+                // Pre-advance the completed generation past want (want will be 1, mixer reports 2).
+                reset.1.store(2, std::sync::atomic::Ordering::Release);
+                state().wave = Some(State {
+                    sender,
+                    notify: Notify::None,
+                    device: 0,
+                    volume: std::sync::Arc::default(),
+                    reset,
+                    closed: std::sync::Arc::default(),
+                    paused: Default::default(),
+                    position: std::sync::Arc::default(),
+                });
+                let start = std::time::Instant::now();
+                assert_eq!(waveOutReset(ctx, HWO), MMSYSERR_NOERROR);
+                assert!(
+                    start.elapsed() < std::time::Duration::from_millis(200),
+                    "waveOutReset should return immediately when mixer generation >= want"
+                );
+                state().wave = None;
             },
         );
     }

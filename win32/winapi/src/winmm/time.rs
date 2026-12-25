@@ -495,15 +495,21 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
             crate::kernel32::wake_one_parked();
         }
         RUNS.fetch_add(1, Ordering::Relaxed);
+        // Preserve the interrupted thread's LastError across every timer action (Windows runs
+        // timers on a dedicated timer thread, so SetEvent/PulseEvent failures or callback
+        // SetLastError calls never affect the caller's TEB LastError).
+        let last_error = crate::last_error::read_last_error(ctx);
         match tick_action(event) {
             TickAction::SetEvent => {
                 crate::kernel32::SetEvent(ctx, crate::HANDLE::from_raw(callback));
+                crate::kernel32::SetLastError(ctx, last_error);
                 if !periodic {
                     remove_one_shot(id);
                 }
             }
             TickAction::PulseEvent => {
                 crate::kernel32::PulseEvent(ctx, crate::HANDLE::from_raw(callback));
+                crate::kernel32::SetLastError(ctx, last_error);
                 if !periodic {
                     remove_one_shot(id);
                 }
@@ -524,7 +530,6 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
                 // The callback is called from inside some API call: keep that caller's registers
                 // and LastError (Windows runs timer callbacks on a dedicated timer thread).
                 let (regs, flags) = (ctx.cpu.regs.clone(), ctx.cpu.flags);
-                let last_error = crate::last_error::read_last_error(ctx);
                 // Windows runs the callback on its timer thread at THREAD_PRIORITY_TIME_CRITICAL
                 // (Wine: dlls/winmm/time.c TIME_MMTimeStart; tests/timer.c:189). Here it runs on
                 // the thread that pumped it, so that thread reports TIME_CRITICAL meanwhile
@@ -829,6 +834,46 @@ mod tests {
             crate::kernel32::GetLastError(&mut ctx),
             ORIG_ERR,
             "timer callback must not clobber the interrupted thread's LastError"
+        );
+    }
+
+    #[test]
+    fn event_set_and_pulse_timer_ticks_preserve_last_error() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::event_set_and_pulse_timer_ticks_preserve_last_error"
+            ),
+            || {
+                crate::kernel32::init_state(0, 0..0);
+                let mut ctx = context();
+                let teb = 0x2000;
+                ctx.cpu.regs.fs_base = teb;
+                const ORIG_ERR: u32 = 2; // ERROR_FILE_NOT_FOUND
+                const BAD_EVENT_HANDLE: u32 = 0xdead_beef;
+                for (i, ev_flag) in [0x10u32, 0x20u32].into_iter().enumerate() {
+                    crate::kernel32::SetLastError(&mut ctx, ORIG_ERR);
+                    let id = 0x7100_0010 + i as u32;
+                    let mine = move |t: &Timer| t.id == id;
+                    state().timers.push(Timer {
+                        id,
+                        period: 10,
+                        next: 0,
+                        periodic: false,
+                        callback: BAD_EVENT_HANDLE,
+                        user_data: 0,
+                        audio: false,
+                        event: ev_flag,
+                    });
+                    run(&mut ctx, mine, 0);
+                    state().timers.retain(|t| t.id != id);
+                    assert_eq!(
+                        crate::kernel32::GetLastError(&mut ctx),
+                        ORIG_ERR,
+                        "event timer (flag {ev_flag:#x}) must preserve the interrupted thread's LastError"
+                    );
+                }
+            },
         );
     }
 
