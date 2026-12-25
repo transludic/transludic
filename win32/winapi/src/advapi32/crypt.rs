@@ -93,12 +93,157 @@ impl HashAlg {
             Self::Sha256 => 32,
         }
     }
+}
 
-    fn compute(self, data: &[u8]) -> Vec<u8> {
+#[derive(Clone)]
+enum HashState {
+    Md5 {
+        h: [u32; 4],
+        block: [u8; 64],
+        block_len: usize,
+        total_len: u64,
+    },
+    Sha1 {
+        h: [u32; 5],
+        block: [u8; 64],
+        block_len: usize,
+        total_len: u64,
+    },
+    Sha256 {
+        h: [u32; 8],
+        block: [u8; 64],
+        block_len: usize,
+        total_len: u64,
+    },
+}
+
+impl HashState {
+    fn new(alg: HashAlg) -> Self {
+        match alg {
+            HashAlg::Md5 => Self::Md5 {
+                h: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
+                block: [0; 64],
+                block_len: 0,
+                total_len: 0,
+            },
+            HashAlg::Sha1 => Self::Sha1 {
+                h: [
+                    0x6745_2301,
+                    0xefcd_ab89,
+                    0x98ba_dcfe,
+                    0x1032_5476,
+                    0xc3d2_e1f0,
+                ],
+                block: [0; 64],
+                block_len: 0,
+                total_len: 0,
+            },
+            HashAlg::Sha256 => Self::Sha256 {
+                h: [
+                    0x6a09_e667,
+                    0xbb67_ae85,
+                    0x3c6e_f372,
+                    0xa54f_f53a,
+                    0x510e_527f,
+                    0x9b05_688c,
+                    0x1f83_d9ab,
+                    0x5be0_cd19,
+                ],
+                block: [0; 64],
+                block_len: 0,
+                total_len: 0,
+            },
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
         match self {
-            Self::Md5 => md5_digest(data).to_vec(),
-            Self::Sha1 => sha1_digest(data).to_vec(),
-            Self::Sha256 => sha256_digest(data).to_vec(),
+            Self::Md5 {
+                h,
+                block,
+                block_len,
+                total_len,
+            } => stream_blocks(data, block, block_len, total_len, |b| md5_compress(h, b)),
+            Self::Sha1 {
+                h,
+                block,
+                block_len,
+                total_len,
+            } => stream_blocks(data, block, block_len, total_len, |b| sha1_compress(h, b)),
+            Self::Sha256 {
+                h,
+                block,
+                block_len,
+                total_len,
+            } => stream_blocks(data, block, block_len, total_len, |b| sha256_compress(h, b)),
+        }
+    }
+
+    fn finalize(&self) -> Vec<u8> {
+        match self {
+            Self::Md5 {
+                h,
+                block,
+                block_len,
+                total_len,
+            } => {
+                let mut h = *h;
+                let mut block = *block;
+                let mut len = *block_len;
+                let bit_len = total_len.wrapping_mul(8);
+                finish_blocks(&mut block, &mut len, &bit_len.to_le_bytes(), |b| {
+                    md5_compress(&mut h, b)
+                });
+                let mut out = [0u8; 16];
+                for (dst, word) in out.chunks_exact_mut(4).zip(h) {
+                    for (d, b) in dst.iter_mut().zip(word.to_le_bytes()) {
+                        *d = b;
+                    }
+                }
+                out.to_vec()
+            }
+            Self::Sha1 {
+                h,
+                block,
+                block_len,
+                total_len,
+            } => {
+                let mut h = *h;
+                let mut block = *block;
+                let mut len = *block_len;
+                let bit_len = total_len.wrapping_mul(8);
+                finish_blocks(&mut block, &mut len, &bit_len.to_be_bytes(), |b| {
+                    sha1_compress(&mut h, b)
+                });
+                let mut out = [0u8; 20];
+                for (dst, word) in out.chunks_exact_mut(4).zip(h) {
+                    for (d, b) in dst.iter_mut().zip(word.to_be_bytes()) {
+                        *d = b;
+                    }
+                }
+                out.to_vec()
+            }
+            Self::Sha256 {
+                h,
+                block,
+                block_len,
+                total_len,
+            } => {
+                let mut h = *h;
+                let mut block = *block;
+                let mut len = *block_len;
+                let bit_len = total_len.wrapping_mul(8);
+                finish_blocks(&mut block, &mut len, &bit_len.to_be_bytes(), |b| {
+                    sha256_compress(&mut h, b)
+                });
+                let mut out = [0u8; 32];
+                for (dst, word) in out.chunks_exact_mut(4).zip(h) {
+                    for (d, b) in dst.iter_mut().zip(word.to_be_bytes()) {
+                        *d = b;
+                    }
+                }
+                out.to_vec()
+            }
         }
     }
 }
@@ -106,7 +251,7 @@ impl HashAlg {
 struct HashObj {
     provider: u32,
     alg: HashAlg,
-    buf: Vec<u8>,
+    state: HashState,
     finished: Option<Vec<u8>>,
 }
 
@@ -182,6 +327,10 @@ fn acquire_context(
             PROV_RSA_FULL => MS_STRONG_PROV,
             PROV_RSA_AES => MS_ENH_RSA_AES_PROV,
             _ => {
+                crate::faked::faked!(
+                    "advapi32",
+                    "CryptAcquireContext: unsupported provider type (only PROV_RSA_FULL and PROV_RSA_AES are implemented)"
+                );
                 crate::kernel32::set_last_error(NTE_PROV_TYPE_NOT_DEF);
                 return false;
             }
@@ -196,6 +345,10 @@ fn acquire_context(
                 canonical
             }
             None => {
+                crate::faked::faked!(
+                    "advapi32",
+                    "CryptAcquireContext: unsupported cryptographic provider name"
+                );
                 crate::kernel32::set_last_error(NTE_KEYSET_NOT_DEF);
                 return false;
             }
@@ -206,10 +359,16 @@ fn acquire_context(
     let cname = container.unwrap_or_default();
     let ckey = (machine, dwProvType, cname.to_ascii_lowercase());
 
-    if dwFlags & CRYPT_DELETEKEYSET != 0 {
+    // Wine: dlls/rsaenh/rsaenh.c CPAcquireContext flag dispatch.
+    let mode = dwFlags & (CRYPT_NEWKEYSET | CRYPT_VERIFYCONTEXT | CRYPT_DELETEKEYSET);
+    if mode == CRYPT_DELETEKEYSET {
         let existed = with_state(|s| s.containers.remove(&ckey));
-        let _ = crate::guest::write_user(&mut ctx.memory, phProv, &0u32.to_le_bytes());
-        if existed || cname.is_empty() {
+        if !crate::guest::write_user(&mut ctx.memory, phProv, &0u32.to_le_bytes()) {
+            crate::guest::bad_pointer("CryptAcquireContext", phProv);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        if existed {
             crate::kernel32::set_last_error(0);
             return true;
         }
@@ -217,27 +376,37 @@ fn acquire_context(
         return false;
     }
 
-    if dwFlags & CRYPT_VERIFYCONTEXT == 0 {
-        let res = with_state(|s| {
-            if dwFlags & CRYPT_NEWKEYSET != 0 {
-                if s.containers.contains(&ckey) {
-                    return Err(NTE_EXISTS);
-                }
-                s.containers.insert(ckey.clone());
-                Ok(())
-            } else if cname.is_empty() {
-                s.containers.insert(ckey.clone());
-                Ok(())
-            } else if s.containers.contains(&ckey) {
-                Ok(())
+    if mode == CRYPT_VERIFYCONTEXT || mode == (CRYPT_VERIFYCONTEXT | CRYPT_NEWKEYSET) {
+        if !cname.is_empty() {
+            crate::kernel32::set_last_error(NTE_BAD_FLAGS);
+            return false;
+        }
+    } else if mode == CRYPT_NEWKEYSET {
+        let created = with_state(|s| {
+            if s.containers.contains(&ckey) {
+                Err(NTE_EXISTS)
             } else {
-                Err(NTE_BAD_KEYSET)
+                s.containers.insert(ckey.clone());
+                Ok(())
             }
         });
-        if let Err(err) = res {
+        if let Err(err) = created {
             crate::kernel32::set_last_error(err);
             return false;
         }
+        crate::faked::faked!(
+            "advapi32",
+            "CryptAcquireContext: key containers are kept in memory only and not persisted"
+        );
+    } else if mode == 0 {
+        let exists = with_state(|s| s.containers.contains(&ckey));
+        if !exists {
+            crate::kernel32::set_last_error(NTE_BAD_KEYSET);
+            return false;
+        }
+    } else {
+        crate::kernel32::set_last_error(NTE_BAD_FLAGS);
+        return false;
     }
 
     let (handle, heap_backed) = alloc_provider_handle(ctx);
@@ -254,6 +423,14 @@ fn acquire_context(
         );
     });
     if !crate::guest::write_user(&mut ctx.memory, phProv, &handle.to_le_bytes()) {
+        with_state(|s| {
+            s.providers.remove(&handle);
+        });
+        if heap_backed {
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, handle);
+        }
         crate::guest::bad_pointer("CryptAcquireContext", phProv);
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
@@ -295,13 +472,14 @@ pub fn CryptAcquireContextW(
 }
 
 /// CryptContextAddRef: increments the reference count of a provider context.
-// Wine: dlls/advapi32/crypt.c CryptContextAddRef
+// Wine: dlls/advapi32/crypt.c CryptContextAddRef (ignores pdwReserved and dwFlags)
 #[win32_derive::dllexport]
-pub fn CryptContextAddRef(_ctx: &mut Context, hProv: u32, pdwReserved: u32, dwFlags: u32) -> bool {
-    if pdwReserved != 0 || dwFlags != 0 {
-        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
-        return false;
-    }
+pub fn CryptContextAddRef(
+    _ctx: &mut Context,
+    hProv: u32,
+    _pdwReserved: u32,
+    _dwFlags: u32,
+) -> bool {
     let ok = with_state(|s| {
         if let Some(p) = s.providers.get_mut(&hProv) {
             p.refcount = p.refcount.saturating_add(1);
@@ -399,7 +577,11 @@ pub fn CryptGetProvParam(
             let info = if dwFlags == 0 { 1 | 2 | 4 } else { dwFlags };
             let (sd, _) = super::token::security_descriptor_bytes(info);
             let needed = u32::try_from(sd.len()).unwrap_or(u32::MAX);
-            let _ = crate::guest::write_user(&mut ctx.memory, pdwDataLen, &needed.to_le_bytes());
+            if !crate::guest::write_user(&mut ctx.memory, pdwDataLen, &needed.to_le_bytes()) {
+                crate::guest::bad_pointer("CryptGetProvParam", pdwDataLen);
+                crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+                return false;
+            }
             if pbData == 0 {
                 // Wine: advapi32/tests/crypt.c test_container_sd expects TRUE with
                 // LastError == ERROR_INSUFFICIENT_BUFFER and *pdwDataLen > 0.
@@ -419,13 +601,21 @@ pub fn CryptGetProvParam(
             return true;
         }
         _ => {
+            crate::faked::faked!(
+                "advapi32",
+                "CryptGetProvParam: unsupported dwParam answered NTE_BAD_TYPE"
+            );
             crate::kernel32::set_last_error(NTE_BAD_TYPE);
             return false;
         }
     };
 
     let needed = u32::try_from(data.len()).unwrap_or(u32::MAX);
-    let _ = crate::guest::write_user(&mut ctx.memory, pdwDataLen, &needed.to_le_bytes());
+    if !crate::guest::write_user(&mut ctx.memory, pdwDataLen, &needed.to_le_bytes()) {
+        crate::guest::bad_pointer("CryptGetProvParam", pdwDataLen);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     if pbData == 0 {
         crate::kernel32::set_last_error(0);
         return true;
@@ -456,7 +646,7 @@ pub fn CryptGenRandom(ctx: &mut Context, hProv: u32, dwLen: u32, pbBuffer: u32) 
     }
     let len = usize::try_from(dwLen).unwrap_or(usize::MAX);
     let filled =
-        crate::guest::bytes_mut(&mut ctx.memory, pbBuffer, len).is_some_and(super::gen_random);
+        crate::guest::user_bytes_mut(&mut ctx.memory, pbBuffer, len).is_some_and(super::gen_random);
     if !filled {
         crate::kernel32::set_last_error(NTE_FAIL);
         return false;
@@ -488,10 +678,18 @@ pub fn CryptCreateHash(
         return false;
     }
     if hKey != 0 {
+        crate::faked::faked!(
+            "advapi32",
+            "CryptCreateHash: keyed hash algorithms are not implemented"
+        );
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
     let Some(alg) = HashAlg::from_algid(Algid) else {
+        crate::faked::faked!(
+            "advapi32",
+            "CryptCreateHash: unsupported hash algorithm (only MD5, SHA-1, SHA-256 are implemented)"
+        );
         crate::kernel32::set_last_error(NTE_BAD_ALGID);
         return false;
     };
@@ -502,12 +700,15 @@ pub fn CryptCreateHash(
             HashObj {
                 provider: hProv,
                 alg,
-                buf: Vec::new(),
+                state: HashState::new(alg),
                 finished: None,
             },
         );
     });
     if !crate::guest::write_user(&mut ctx.memory, phHash, &handle.to_le_bytes()) {
+        with_state(|s| {
+            s.hashes.remove(&handle);
+        });
         crate::guest::bad_pointer("CryptCreateHash", phHash);
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
@@ -517,7 +718,7 @@ pub fn CryptCreateHash(
 }
 
 /// CryptHashData: appends `dwDataLen` bytes from `pbData` into an active hash object.
-// Wine: dlls/advapi32/crypt.c CryptHashData
+// Wine: dlls/advapi32/crypt.c CryptHashData; dlls/rsaenh/rsaenh.c CPHashData (CRYPT_USERDATA = 1)
 #[win32_derive::dllexport]
 pub fn CryptHashData(
     ctx: &mut Context,
@@ -526,19 +727,20 @@ pub fn CryptHashData(
     dwDataLen: u32,
     dwFlags: u32,
 ) -> bool {
-    if dwFlags != 0 {
+    const CRYPT_USERDATA: u32 = 1;
+    if dwFlags & !CRYPT_USERDATA != 0 {
         crate::kernel32::set_last_error(NTE_BAD_FLAGS);
         return false;
     }
-    let bytes: Vec<u8> = if dwDataLen == 0 {
-        Vec::new()
+    let slice: &[u8] = if dwDataLen == 0 {
+        &[]
     } else {
-        let Some(slice) = crate::guest::bytes(&ctx.memory, pbData, dwDataLen as usize) else {
+        let Some(slice) = crate::guest::user_bytes(&ctx.memory, pbData, dwDataLen as usize) else {
             crate::guest::bad_pointer("CryptHashData", pbData);
             crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
             return false;
         };
-        slice.to_vec()
+        slice
     };
     let res = with_state(|s| {
         let Some(h) = s.hashes.get_mut(&hHash) else {
@@ -547,7 +749,7 @@ pub fn CryptHashData(
         if h.finished.is_some() {
             return Err(NTE_BAD_HASH_STATE);
         }
-        h.buf.extend_from_slice(&bytes);
+        h.state.update(slice);
         Ok(())
     });
     match res {
@@ -594,17 +796,23 @@ pub fn CryptGetHashParam(
             HP_HASHSIZE => Ok((h.alg.digest_len() as u32).to_le_bytes().to_vec()),
             HP_HASHVAL => {
                 if pbData == 0 {
-                    // Size query does not require finalizing, or returns digest length.
+                    // Size query does not require finalizing; returns digest length.
                     Ok(vec![0u8; h.alg.digest_len()])
                 } else {
                     if h.finished.is_none() {
-                        let d = h.alg.compute(&h.buf);
+                        let d = h.state.finalize();
                         h.finished = Some(d);
                     }
                     Ok(h.finished.clone().unwrap_or_default())
                 }
             }
-            _ => Err(NTE_BAD_TYPE),
+            _ => {
+                crate::faked::faked!(
+                    "advapi32",
+                    "CryptGetHashParam: unsupported dwParam answered NTE_BAD_TYPE"
+                );
+                Err(NTE_BAD_TYPE)
+            }
         }
     });
     let data = match res {
@@ -615,7 +823,11 @@ pub fn CryptGetHashParam(
         }
     };
     let needed = u32::try_from(data.len()).unwrap_or(u32::MAX);
-    let _ = crate::guest::write_user(&mut ctx.memory, pdwDataLen, &needed.to_le_bytes());
+    if !crate::guest::write_user(&mut ctx.memory, pdwDataLen, &needed.to_le_bytes()) {
+        crate::guest::bad_pointer("CryptGetHashParam", pdwDataLen);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     if pbData == 0 {
         return true;
     }
@@ -741,7 +953,69 @@ fn read_u32_be(chunk: &[u8], off: usize) -> u32 {
     ])
 }
 
-fn md5_digest(input: &[u8]) -> [u8; 16] {
+fn stream_blocks(
+    mut data: &[u8],
+    block: &mut [u8; 64],
+    block_len: &mut usize,
+    total_len: &mut u64,
+    mut compress: impl FnMut(&[u8]),
+) {
+    *total_len = total_len.wrapping_add(data.len() as u64);
+    if *block_len > 0 {
+        let take = (64usize.saturating_sub(*block_len)).min(data.len());
+        if let (Some(dst), Some(src)) = (
+            block.get_mut(*block_len..block_len.saturating_add(take)),
+            data.get(..take),
+        ) {
+            dst.copy_from_slice(src);
+        }
+        *block_len = block_len.saturating_add(take);
+        data = data.get(take..).unwrap_or(&[]);
+        if *block_len == 64 {
+            compress(block);
+            *block_len = 0;
+        }
+    }
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks {
+        compress(chunk);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        if let Some(dst) = block.get_mut(..rem.len()) {
+            dst.copy_from_slice(rem);
+        }
+        *block_len = rem.len();
+    }
+}
+
+fn finish_blocks(
+    block: &mut [u8; 64],
+    block_len: &mut usize,
+    len_bytes: &[u8; 8],
+    mut compress: impl FnMut(&[u8]),
+) {
+    if let Some(slot) = block.get_mut(*block_len) {
+        *slot = 0x80;
+    }
+    *block_len = block_len.saturating_add(1);
+    if *block_len > 56 {
+        if let Some(tail) = block.get_mut(*block_len..) {
+            tail.fill(0);
+        }
+        compress(block);
+        block.fill(0);
+        *block_len = 0;
+    } else if let Some(mid) = block.get_mut(*block_len..56) {
+        mid.fill(0);
+    }
+    if let Some(tail) = block.get_mut(56..64) {
+        tail.copy_from_slice(len_bytes);
+    }
+    compress(block);
+}
+
+fn md5_compress(state: &mut [u32; 4], chunk: &[u8]) {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
         9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
@@ -814,139 +1088,89 @@ fn md5_digest(input: &[u8]) -> [u8; 16] {
         0xeb86_d391,
     ];
 
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut msg = input.to_vec();
-    msg.push(0x80);
-    while (msg.len() & 63) != 56 {
-        msg.push(0);
+    let mut m = [0u32; 16];
+    for (i, slot) in m.iter_mut().enumerate() {
+        *slot = read_u32_le(chunk, i.wrapping_mul(4));
     }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
-    let mut a0: u32 = 0x6745_2301;
-    let mut b0: u32 = 0xefcd_ab89;
-    let mut c0: u32 = 0x98ba_dcfe;
-    let mut d0: u32 = 0x1032_5476;
-
-    for chunk in msg.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for (i, slot) in m.iter_mut().enumerate() {
-            *slot = read_u32_le(chunk, i.wrapping_mul(4));
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64usize {
-            let (f, g) = if i < 16 {
-                ((b & c) | ((!b) & d), i)
-            } else if i < 32 {
-                (
-                    (d & b) | ((!d) & c),
-                    (i.wrapping_mul(5).wrapping_add(1)) & 15,
-                )
-            } else if i < 48 {
-                (b ^ c ^ d, (i.wrapping_mul(3).wrapping_add(5)) & 15)
-            } else {
-                (c ^ (b | (!d)), i.wrapping_mul(7) & 15)
-            };
-            let k = K.get(i).copied().unwrap_or(0);
-            let s = S.get(i).copied().unwrap_or(0);
-            let mg = m.get(g).copied().unwrap_or(0);
-            let tmp = d;
-            d = c;
-            c = b;
-            let sum = a.wrapping_add(f).wrapping_add(k).wrapping_add(mg);
-            let rot = if s & 31 == 0 {
-                sum
-            } else {
-                sum.wrapping_shl(s) | sum.wrapping_shr(32u32.wrapping_sub(s))
-            };
-            b = b.wrapping_add(rot);
-            a = tmp;
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
+    let [mut a, mut b, mut c, mut d] = *state;
+    for i in 0..64usize {
+        let (f, g) = if i < 16 {
+            ((b & c) | ((!b) & d), i)
+        } else if i < 32 {
+            (
+                (d & b) | ((!d) & c),
+                (i.wrapping_mul(5).wrapping_add(1)) & 15,
+            )
+        } else if i < 48 {
+            (b ^ c ^ d, (i.wrapping_mul(3).wrapping_add(5)) & 15)
+        } else {
+            (c ^ (b | (!d)), i.wrapping_mul(7) & 15)
+        };
+        let k = K.get(i).copied().unwrap_or(0);
+        let s = S.get(i).copied().unwrap_or(0);
+        let mg = m.get(g).copied().unwrap_or(0);
+        let tmp = d;
+        d = c;
+        c = b;
+        let sum = a.wrapping_add(f).wrapping_add(k).wrapping_add(mg);
+        let rot = if s & 31 == 0 {
+            sum
+        } else {
+            sum.wrapping_shl(s) | sum.wrapping_shr(32u32.wrapping_sub(s))
+        };
+        b = b.wrapping_add(rot);
+        a = tmp;
     }
-
-    let mut out = [0u8; 16];
-    for (dst, word) in out.chunks_exact_mut(4).zip([a0, b0, c0, d0]) {
-        for (d, b) in dst.iter_mut().zip(word.to_le_bytes()) {
-            *d = b;
-        }
+    for (dst, add) in state.iter_mut().zip([a, b, c, d]) {
+        *dst = dst.wrapping_add(add);
     }
-    out
 }
 
-fn sha1_digest(input: &[u8]) -> [u8; 20] {
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut msg = input.to_vec();
-    msg.push(0x80);
-    while (msg.len() & 63) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xefcd_ab89;
-    let mut h2: u32 = 0x98ba_dcfe;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xc3d2_e1f0;
-
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16usize {
-            if let Some(slot) = w.get_mut(i) {
-                *slot = read_u32_be(chunk, i.wrapping_mul(4));
-            }
-        }
-        for i in 16..80usize {
-            let v = w.get(i.wrapping_sub(3)).copied().unwrap_or(0)
-                ^ w.get(i.wrapping_sub(8)).copied().unwrap_or(0)
-                ^ w.get(i.wrapping_sub(14)).copied().unwrap_or(0)
-                ^ w.get(i.wrapping_sub(16)).copied().unwrap_or(0);
-            if let Some(slot) = w.get_mut(i) {
-                *slot = v.rotate_left(1);
-            }
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = if i < 20 {
-                ((b & c) | ((!b) & d), 0x5a82_7999u32)
-            } else if i < 40 {
-                (b ^ c ^ d, 0x6ed9_eba1u32)
-            } else if i < 60 {
-                ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32)
-            } else {
-                (b ^ c ^ d, 0xca62_c1d6u32)
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    for (dst, word) in out.chunks_exact_mut(4).zip([h0, h1, h2, h3, h4]) {
-        for (d, b) in dst.iter_mut().zip(word.to_be_bytes()) {
-            *d = b;
+fn sha1_compress(state: &mut [u32; 5], chunk: &[u8]) {
+    let mut w = [0u32; 80];
+    for i in 0..16usize {
+        if let Some(slot) = w.get_mut(i) {
+            *slot = read_u32_be(chunk, i.wrapping_mul(4));
         }
     }
-    out
+    for i in 16..80usize {
+        let v = w.get(i.wrapping_sub(3)).copied().unwrap_or(0)
+            ^ w.get(i.wrapping_sub(8)).copied().unwrap_or(0)
+            ^ w.get(i.wrapping_sub(14)).copied().unwrap_or(0)
+            ^ w.get(i.wrapping_sub(16)).copied().unwrap_or(0);
+        if let Some(slot) = w.get_mut(i) {
+            *slot = v.rotate_left(1);
+        }
+    }
+    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    for (i, &wi) in w.iter().enumerate() {
+        let (f, k) = if i < 20 {
+            ((b & c) | ((!b) & d), 0x5a82_7999u32)
+        } else if i < 40 {
+            (b ^ c ^ d, 0x6ed9_eba1u32)
+        } else if i < 60 {
+            ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32)
+        } else {
+            (b ^ c ^ d, 0xca62_c1d6u32)
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(wi);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+    for (dst, add) in state.iter_mut().zip([a, b, c, d, e]) {
+        *dst = dst.wrapping_add(add);
+    }
 }
 
-fn sha256_digest(input: &[u8]) -> [u8; 32] {
+fn sha256_compress(state: &mut [u32; 8], chunk: &[u8]) {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,
@@ -1014,84 +1238,76 @@ fn sha256_digest(input: &[u8]) -> [u8; 32] {
         0xc671_78f2,
     ];
 
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut msg = input.to_vec();
-    msg.push(0x80);
-    while (msg.len() & 63) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16usize {
-            if let Some(slot) = w.get_mut(i) {
-                *slot = read_u32_be(chunk, i.wrapping_mul(4));
-            }
-        }
-        for i in 16..64usize {
-            let w15 = w.get(i.wrapping_sub(15)).copied().unwrap_or(0);
-            let w2 = w.get(i.wrapping_sub(2)).copied().unwrap_or(0);
-            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
-            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
-            let v = w
-                .get(i.wrapping_sub(16))
-                .copied()
-                .unwrap_or(0)
-                .wrapping_add(s0)
-                .wrapping_add(w.get(i.wrapping_sub(7)).copied().unwrap_or(0))
-                .wrapping_add(s1);
-            if let Some(slot) = w.get_mut(i) {
-                *slot = v;
-            }
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64usize {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let ki = K.get(i).copied().unwrap_or(0);
-            let wi = w.get(i).copied().unwrap_or(0);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(ki)
-                .wrapping_add(wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *dst = dst.wrapping_add(add);
+    let mut w = [0u32; 64];
+    for i in 0..16usize {
+        if let Some(slot) = w.get_mut(i) {
+            *slot = read_u32_be(chunk, i.wrapping_mul(4));
         }
     }
-
-    let mut out = [0u8; 32];
-    for (dst, word) in out.chunks_exact_mut(4).zip(h) {
-        for (d, b) in dst.iter_mut().zip(word.to_be_bytes()) {
-            *d = b;
+    for i in 16..64usize {
+        let w15 = w.get(i.wrapping_sub(15)).copied().unwrap_or(0);
+        let w2 = w.get(i.wrapping_sub(2)).copied().unwrap_or(0);
+        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+        let v = w
+            .get(i.wrapping_sub(16))
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(s0)
+            .wrapping_add(w.get(i.wrapping_sub(7)).copied().unwrap_or(0))
+            .wrapping_add(s1);
+        if let Some(slot) = w.get_mut(i) {
+            *slot = v;
         }
     }
-    out
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
+    for i in 0..64usize {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let ki = K.get(i).copied().unwrap_or(0);
+        let wi = w.get(i).copied().unwrap_or(0);
+        let temp1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(ki)
+            .wrapping_add(wi);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        *dst = dst.wrapping_add(add);
+    }
+}
+
+#[cfg(test)]
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    let mut s = HashState::new(HashAlg::Md5);
+    s.update(input);
+    s.finalize().try_into().unwrap_or([0; 16])
+}
+
+#[cfg(test)]
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut s = HashState::new(HashAlg::Sha1);
+    s.update(input);
+    s.finalize().try_into().unwrap_or([0; 20])
+}
+
+#[cfg(test)]
+fn sha256_digest(input: &[u8]) -> [u8; 32] {
+    let mut s = HashState::new(HashAlg::Sha256);
+    s.update(input);
+    s.finalize().try_into().unwrap_or([0; 32])
 }
 
 #[cfg(test)]

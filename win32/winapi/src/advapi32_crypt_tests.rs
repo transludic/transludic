@@ -20,6 +20,13 @@ fn acquire_context_validation() {
     set_last_error(0xdead_beef);
     assert!(!CryptAcquireContextA(&mut ctx, 0x2000, 0, 0, 999, 0));
     assert_eq!(GetLastError(&mut ctx), NTE_PROV_TYPE_NOT_DEF);
+    assert!(
+        crate::faked::snapshot()
+            .iter()
+            .any(|(_, area, what, n)| *area == "advapi32"
+                && what.contains("CryptAcquireContext: unsupported provider type")
+                && *n > 0)
+    );
 }
 
 /// Every other function, with NULL and a bogus handle: FALSE, ERROR_INVALID_PARAMETER (Wine), where
