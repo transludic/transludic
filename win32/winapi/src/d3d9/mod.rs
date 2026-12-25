@@ -359,13 +359,6 @@ pub struct State {
     /// issued) their result.
     pub queries: HashMap<u32, (u64, Option<u32>)>,
     pub render_targets: [u32; 4],
-    /// Per-device render targets (so GetRenderTarget on a still-live earlier device returns its
-    /// own RT0 even after a second device was created).
-    pub device_rts: HashMap<u32, [u32; 4]>,
-    /// Per-device depth-stencil surface, viewport, and scissor rect.
-    pub device_ds: HashMap<u32, u32>,
-    pub device_viewport: HashMap<u32, [u32; 6]>,
-    pub device_scissor: HashMap<u32, [i32; 4]>,
     /// Direct3D immediate mode's colour key for the next draws (d3dim sets it per draw:
     /// D3DRENDERSTATE_COLORKEYENABLE with a stage-0 texture that has a source colour key): the
     /// low and high RGBA bounds the stage-0 texel is discarded between (low <= texel < high;
@@ -1167,10 +1160,9 @@ fn clip_plane_slot(index: u32) -> usize {
 
 /// A state block object for `b` (CreateStateBlock with its type, EndStateBlock with 0): it holds
 /// a reference on the device (Wine: d3d9/stateblock.c stateblock_init).
-fn new_stateblock(ctx: &mut Context, mut b: StateBlock, ty: u32, dev: u32) -> u32 {
-    let device = if dev != 0 { dev } else { lock().device };
+fn new_stateblock(ctx: &mut Context, mut b: StateBlock, ty: u32) -> u32 {
+    let device = lock().device;
     b.device = device;
-    b.target_device = device;
     let sb = create(
         ctx,
         Kind::StateBlock,
@@ -1183,18 +1175,6 @@ fn new_stateblock(ctx: &mut Context, mut b: StateBlock, ty: u32, dev: u32) -> u3
     // Release; d3d8's keeps it in `device` (d3d8/mod.rs takes it: d3d8's state blocks are
     // handles that hold none).
     let mut st = lock();
-    let old_owner = st.objects.get(&sb).map_or(0, |o| o.owner);
-    if !st.d3d8 && device != 0 && old_owner != device {
-        if let Some(o) = st.objects.get_mut(&sb) {
-            o.owner = device;
-        }
-        drop(st);
-        if old_owner != 0 {
-            release(ctx, old_owner);
-        }
-        addref(device);
-        st = lock();
-    }
     let owned = st.objects.get(&sb).is_some_and(|o| o.owner != 0);
     if owned {
         b.device = 0;
@@ -1205,39 +1185,6 @@ fn new_stateblock(ctx: &mut Context, mut b: StateBlock, ty: u32, dev: u32) -> u3
         addref(device);
     }
     sb
-}
-
-/// Load `dev`'s per-device render targets, depth stencil, viewport, and scissor rect into the
-/// shared globals before drawing or clearing on `dev`, saving the outgoing active device's
-/// globals first (R2).
-fn activate_device(st: &mut State, dev: u32) {
-    if dev == 0 || st.device == dev {
-        return;
-    }
-    if st.device != 0 && st.objects.contains_key(&st.device) {
-        let prev = st.device;
-        let rts = st.render_targets;
-        let ds = st.depth_stencil;
-        let vp = st.viewport;
-        let sc = st.scissor;
-        st.device_rts.insert(prev, rts);
-        st.device_ds.insert(prev, ds);
-        st.device_viewport.insert(prev, vp);
-        st.device_scissor.insert(prev, sc);
-    }
-    if let Some(&rts) = st.device_rts.get(&dev) {
-        st.render_targets = rts;
-    }
-    if let Some(&ds) = st.device_ds.get(&dev) {
-        st.depth_stencil = ds;
-    }
-    if let Some(&vp) = st.device_viewport.get(&dev) {
-        st.viewport = vp;
-    }
-    if let Some(&sc) = st.device_scissor.get(&dev) {
-        st.scissor = sc;
-    }
-    st.device = dev;
 }
 
 pub fn lock() -> Lock {
@@ -1495,10 +1442,6 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
         crate::d3d8::on_device_freed(ctx, this);
         crate::user32::set_device_window(this, None);
         let mut st = lock();
-        st.device_rts.remove(&this);
-        st.device_ds.remove(&this);
-        st.device_viewport.remove(&this);
-        st.device_scissor.remove(&this);
         if st.device == this {
             if holds_resources(&st) {
                 crate::faked::faked!(
@@ -1506,14 +1449,7 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
                     "IDirect3DDevice9::Release: what the program released while bound outlives the device (its bindings aren't let go of; issue 1968)"
                 );
             }
-            let next_dev = st
-                .objects
-                .iter()
-                .find_map(|(&k, obj)| (k != this && obj.kind == Some(Kind::Device)).then_some(k));
             st.device = 0;
-            if let Some(other) = next_dev {
-                activate_device(&mut st, other);
-            }
         }
     }
     if o.data != 0 {
@@ -1875,18 +1811,6 @@ pub(crate) fn note_depth_upload_skipped(format: u32) {
             "d3d9",
             "lockable depth surface CPU writes (D16_LOCKABLE/D32F_LOCKABLE) are not uploaded to the GPU"
         );
-    }
-}
-
-/// The device that owns `handle` (following a texture level's parent), or 0.
-pub(crate) fn object_device(st: &State, handle: u32) -> u32 {
-    let Some(o) = st.objects.get(&handle) else {
-        return 0;
-    };
-    if o.parent != 0 {
-        st.objects.get(&o.parent).map_or(0, |p| p.owner)
-    } else {
-        o.owner
     }
 }
 
@@ -4733,12 +4657,17 @@ pub mod IDirect3D9 {
             .objects
             .get(&previous)
             .is_some_and(|o| o.kind == Some(Kind::Device))
-            && holds_resources(&state)
         {
             crate::faked::faked!(
                 "d3d9",
-                "IDirect3D9::CreateDevice: resources bound to a previous live device stay alive (no device reference held by resources; issue 1968)"
+                "IDirect3D9::CreateDevice: multiple live devices share one global device state (render targets, depth stencil, viewport, scissor, back buffer)"
             );
+            if holds_resources(&state) {
+                crate::faked::faked!(
+                    "d3d9",
+                    "IDirect3D9::CreateDevice: resources bound to a previous live device stay alive (no device reference held by resources; issue 1968)"
+                );
+            }
         }
         // Wine: a new device starts with software vertex processing FALSE (its wined3d_device is
         // calloc'd: dlls/wined3d/adapter_gl.c adapter_gl_create_device; softwareVertexProcessing).
@@ -4751,7 +4680,6 @@ pub mod IDirect3D9 {
         state.depth_stencil = depth;
         state.auto_depth = depth;
         state.render_targets = [backbuffer, 0, 0, 0];
-        state.device_rts.insert(device, [backbuffer, 0, 0, 0]);
         state.swapchain = swapchain;
         // Its own back buffer, depth stencil and swap chain count on it once the program holds
         // them (`addref`; Wine: d3d8/d3d9 surface.c, swapchain.c). Made before `device` was set,
@@ -4764,11 +4692,6 @@ pub mod IDirect3D9 {
         state.cursor_visible = false;
         state.cursor_set = false;
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
-        let vp = state.viewport;
-        let sc = state.scissor;
-        state.device_ds.insert(device, depth);
-        state.device_viewport.insert(device, vp);
-        state.device_scissor.insert(device, sc);
         drop(state);
         backend::init(ctx.thread_id, pp[0], pp[1]);
         // Its frames are its window's client area: GDI's pixels aren't shown over them. The
@@ -5359,20 +5282,8 @@ pub mod IDirect3DDevice9 {
         // Reset unbinds everything, then binds the back buffer and the automatic depth buffer.
         let unbound = bindings(&state);
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
-        let rt = [state.backbuffer, 0, 0, 0];
-        state.render_targets = rt;
-        if this != 0 {
-            state.device_rts.insert(this, rt);
-        }
+        state.render_targets = [state.backbuffer, 0, 0, 0];
         state.depth_stencil = if pp[9] != 0 { state.auto_depth } else { 0 };
-        if this != 0 {
-            let ds = state.depth_stencil;
-            let vp = state.viewport;
-            let sc = state.scissor;
-            state.device_ds.insert(this, ds);
-            state.device_viewport.insert(this, vp);
-            state.device_scissor.insert(this, sc);
-        }
         // Without EnableAutoDepthStencil the device lets go of its automatic depth buffer
         // (Wine: wined3d_device_reset decrefs auto_depth_stencil_view): one the program still
         // holds stays, as a back buffer outliving its chain (detach_held), else it goes once
@@ -6305,7 +6216,7 @@ pub mod IDirect3DDevice9 {
         let mut st = lock();
         backend::read_back(ctx, &mut st, pRenderTarget, pDestSurface);
         if let Some(o) = st.objects.get_mut(&pDestSurface) {
-            bump_data_gen(o);
+            mark_dirty(o);
         }
         S_OK
     }
@@ -6546,7 +6457,7 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn SetRenderTarget(
         ctx: &mut Context,
-        this: u32,
+        _this: u32,
         RenderTargetIndex: u32,
         pRenderTarget: u32,
     ) -> u32 {
@@ -6570,10 +6481,6 @@ pub mod IDirect3DDevice9 {
                 if o.usage & D3DUSAGE_RENDERTARGET == 0 {
                     return D3DERR_INVALIDCALL;
                 }
-                let dev = object_device(&st, pRenderTarget);
-                if this != 0 && dev != 0 && dev != this {
-                    return D3DERR_INVALIDCALL;
-                }
             }
             // Render target 0 resets the viewport and the scissor rect to the whole surface
             // (Direct3D 9, as Wine's d3d9): games set a smaller target and then read the
@@ -6582,36 +6489,13 @@ pub mod IDirect3DDevice9 {
                 && let Some(o) = st.objects.get(&pRenderTarget)
             {
                 let (w, h) = (o.width, o.height);
-                let vp = [0, 0, w, h, 0f32.to_bits(), 1f32.to_bits()];
-                let sc = [0, 0, w as i32, h as i32];
-                if this != 0 && this != st.device {
-                    st.device_viewport.insert(this, vp);
-                    st.device_scissor.insert(this, sc);
-                } else {
-                    st.viewport = vp;
-                    st.scissor = sc;
-                    if this != 0 {
-                        st.device_viewport.insert(this, vp);
-                        st.device_scissor.insert(this, sc);
-                    }
-                }
+                st.viewport = [0, 0, w, h, 0f32.to_bits(), 1f32.to_bits()];
+                st.scissor = [0, 0, w as i32, h as i32];
             }
             let idx = RenderTargetIndex as usize;
-            if this != 0 && this != st.device {
-                let rts = st.device_rts.entry(this).or_insert([0; 4]);
-                rts.get_mut(idx)
-                    .map_or(0, |slot| std::mem::replace(slot, pRenderTarget))
-            } else {
-                let old = st
-                    .render_targets
-                    .get_mut(idx)
-                    .map_or(0, |slot| std::mem::replace(slot, pRenderTarget));
-                if this != 0 {
-                    let cur = st.render_targets;
-                    st.device_rts.insert(this, cur);
-                }
-                old
-            }
+            st.render_targets
+                .get_mut(idx)
+                .map_or(0, |slot| std::mem::replace(slot, pRenderTarget))
         };
         rebind(ctx, old, pRenderTarget);
         S_OK
@@ -6622,7 +6506,7 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn GetRenderTarget(
         ctx: &mut Context,
-        this: u32,
+        _this: u32,
         RenderTargetIndex: u32,
         ppRenderTarget: u32,
     ) -> u32 {
@@ -6637,25 +6521,18 @@ pub mod IDirect3DDevice9 {
         if RenderTargetIndex >= 4 {
             return D3DERR_INVALIDCALL;
         }
-        let st = lock();
-        let idx = RenderTargetIndex as usize;
-        let def_rt = st.render_targets.get(idx).copied().unwrap_or(0);
-        let rt = if this != 0 {
-            st.device_rts
-                .get(&this)
-                .and_then(|r| r.get(idx).copied())
-                .unwrap_or(def_rt)
-        } else {
-            def_rt
-        };
-        drop(st);
+        let rt = lock()
+            .render_targets
+            .get(RenderTargetIndex as usize)
+            .copied()
+            .unwrap_or(0);
         out_ref(ctx, ppRenderTarget, rt)
     }
 
     /// HRESULT (IDirect3DSurface9* pNewZStencil)
     // Wine: dlls/d3d9/device.c d3d9_device_SetDepthStencilSurface
     #[win32_derive::dllexport]
-    pub fn SetDepthStencilSurface(ctx: &mut Context, this: u32, pNewZStencil: u32) -> u32 {
+    pub fn SetDepthStencilSurface(ctx: &mut Context, _this: u32, pNewZStencil: u32) -> u32 {
         note("IDirect3DDevice9::SetDepthStencilSurface");
         if super::tracing() {
             log::info!(
@@ -6672,21 +6549,8 @@ pub mod IDirect3DDevice9 {
                 if o.usage & D3DUSAGE_DEPTHSTENCIL == 0 {
                     return D3DERR_INVALIDCALL;
                 }
-                let dev = object_device(&st, pNewZStencil);
-                if this != 0 && dev != 0 && dev != this {
-                    return D3DERR_INVALIDCALL;
-                }
             }
-            if this != 0 && this != st.device {
-                let slot = st.device_ds.entry(this).or_insert(0);
-                std::mem::replace(slot, pNewZStencil)
-            } else {
-                let old = std::mem::replace(&mut st.depth_stencil, pNewZStencil);
-                if this != 0 {
-                    st.device_ds.insert(this, pNewZStencil);
-                }
-                old
-            }
+            std::mem::replace(&mut st.depth_stencil, pNewZStencil)
         };
         rebind(ctx, old, pNewZStencil);
         S_OK
@@ -6695,7 +6559,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (IDirect3DSurface9** ppZStencilSurface)
     // Wine: dlls/d3d9/device.c d3d9_device_GetDepthStencilSurface
     #[win32_derive::dllexport]
-    pub fn GetDepthStencilSurface(ctx: &mut Context, this: u32, ppZStencilSurface: u32) -> u32 {
+    pub fn GetDepthStencilSurface(ctx: &mut Context, _this: u32, ppZStencilSurface: u32) -> u32 {
         note("IDirect3DDevice9::GetDepthStencilSurface");
         if super::tracing() {
             log::info!(
@@ -6703,13 +6567,7 @@ pub mod IDirect3DDevice9 {
                 ppZStencilSurface
             );
         }
-        let st = lock();
-        let ds = if this != 0 {
-            st.device_ds.get(&this).copied().unwrap_or(st.depth_stencil)
-        } else {
-            st.depth_stencil
-        };
-        drop(st);
+        let ds = lock().depth_stencil;
         out_ref(ctx, ppZStencilSurface, ds)
     }
 
@@ -6755,7 +6613,7 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn Clear(
         ctx: &mut Context,
-        this: u32,
+        _this: u32,
         rect_count: u32,
         rects: u32,
         flags: u32,
@@ -6786,7 +6644,6 @@ pub mod IDirect3DDevice9 {
                 })
                 .collect();
         let mut st = lock();
-        activate_device(&mut st, this);
         if flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) != 0 && st.depth_stencil == 0 {
             return D3DERR_INVALIDCALL;
         }
@@ -6862,7 +6719,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (const D3DVIEWPORT9 *viewport)
     // Wine: dlls/d3d9/device.c d3d9_device_SetViewport
     #[win32_derive::dllexport]
-    pub fn SetViewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
+    pub fn SetViewport(ctx: &mut Context, _this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice9::SetViewport");
         let v: [u32; 6] = ctx.memory.read(viewport);
         if tracing() {
@@ -6876,16 +6733,7 @@ pub mod IDirect3DDevice9 {
         let mut st = lock();
         match st.recording.as_mut() {
             Some(b) => b.record_viewport(v),
-            None => {
-                if this != 0 && this != st.device {
-                    st.device_viewport.insert(this, v);
-                } else {
-                    st.viewport = v;
-                    if this != 0 {
-                        st.device_viewport.insert(this, v);
-                    }
-                }
-            }
+            None => st.viewport = v,
         }
         S_OK
     }
@@ -6893,7 +6741,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (D3DVIEWPORT9* pViewport)
     // Wine: dlls/d3d9/device.c d3d9_device_GetViewport
     #[win32_derive::dllexport]
-    pub fn GetViewport(ctx: &mut Context, this: u32, pViewport: u32) -> u32 {
+    pub fn GetViewport(ctx: &mut Context, _this: u32, pViewport: u32) -> u32 {
         note("IDirect3DDevice9::GetViewport");
         if super::tracing() {
             log::info!(
@@ -6901,16 +6749,7 @@ pub mod IDirect3DDevice9 {
                 pViewport
             );
         }
-        let st = lock();
-        let v = if this != 0 {
-            st.device_viewport
-                .get(&this)
-                .copied()
-                .unwrap_or(st.viewport)
-        } else {
-            st.viewport
-        };
-        drop(st);
+        let v = lock().viewport;
         ctx.memory.write(pViewport, v);
         S_OK
     }
@@ -7098,7 +6937,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (D3DSTATEBLOCKTYPE Type; IDirect3DStateBlock9** ppSB)
     #[win32_derive::dllexport]
-    pub fn CreateStateBlock(ctx: &mut Context, this: u32, Type: u32, ppSB: u32) -> u32 {
+    pub fn CreateStateBlock(ctx: &mut Context, _this: u32, Type: u32, ppSB: u32) -> u32 {
         note("IDirect3DDevice9::CreateStateBlock");
         if super::tracing() {
             log::info!(
@@ -7118,11 +6957,11 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         let mut refs = Vec::new();
-        let Some(b) = StateBlock::of_type(Type, this, &st, &mut refs) else {
+        let Some(b) = StateBlock::of_type(Type, &st, &mut refs) else {
             return D3DERR_INVALIDCALL;
         };
         drop(st);
-        let sb = new_stateblock(ctx, b, Type, this);
+        let sb = new_stateblock(ctx, b, Type);
         for (old, new) in refs {
             rebind(ctx, old, new);
         }
@@ -7148,7 +6987,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (IDirect3DStateBlock9** ppSB)
     #[win32_derive::dllexport]
-    pub fn EndStateBlock(ctx: &mut Context, this: u32, ppSB: u32) -> u32 {
+    pub fn EndStateBlock(ctx: &mut Context, _this: u32, ppSB: u32) -> u32 {
         note("IDirect3DDevice9::EndStateBlock");
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::EndStateBlock ppSB={:#x}", ppSB);
@@ -7157,7 +6996,7 @@ pub mod IDirect3DDevice9 {
         let Some(b) = lock().recording.take() else {
             return D3DERR_INVALIDCALL;
         };
-        let sb = new_stateblock(ctx, *b, 0, this);
+        let sb = new_stateblock(ctx, *b, 0);
         ctx.memory.write::<u32>(ppSB, sb);
         S_OK
     }
@@ -7385,7 +7224,7 @@ pub mod IDirect3DDevice9 {
     // Wine: dlls/wined3d/device.c wined3d_device_validate_device (d3d9/device.c
     // d3d9_device_ValidateDevice); checks: dlls/d3d9/tests/device.c test_filter.
     #[win32_derive::dllexport]
-    pub fn ValidateDevice(ctx: &mut Context, this: u32, pNumPasses: u32) -> u32 {
+    pub fn ValidateDevice(ctx: &mut Context, _this: u32, pNumPasses: u32) -> u32 {
         const D3DERR_UNSUPPORTEDTEXTUREFILTER: u32 = 0x8876_0822;
         const D3DERR_CONFLICTINGRENDERSTATE: u32 = 0x8876_0821;
         const D3DTEXF_NONE: u32 = 0;
@@ -7438,19 +7277,8 @@ pub mod IDirect3DDevice9 {
         // D3DRS_ZENABLE 7, D3DRS_ZWRITEENABLE 14, D3DRS_STENCILENABLE 52.
         if rs(7) != 0 || rs(14) != 0 || rs(52) != 0 {
             let size = |h: u32| st.objects.get(&h).map(|o| (o.width, o.height));
-            let ds = if this != 0 {
-                st.device_ds.get(&this).copied().unwrap_or(st.depth_stencil)
-            } else {
-                st.depth_stencil
-            };
-            let rt0 = if this != 0 {
-                st.device_rts
-                    .get(&this)
-                    .map_or(st.render_targets[0], |r| r[0])
-            } else {
-                st.render_targets[0]
-            };
-            if let (Some((dw, dh)), Some((rw, rh))) = (size(ds), size(rt0))
+            if let (Some((dw, dh)), Some((rw, rh))) =
+                (size(st.depth_stencil), size(st.render_targets[0]))
                 && (dw < rw || dh < rh)
             {
                 return D3DERR_CONFLICTINGRENDERSTATE;
@@ -7544,22 +7372,13 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (const RECT *rect)
     // Wine: dlls/d3d9/device.c d3d9_device_SetScissorRect
     #[win32_derive::dllexport]
-    pub fn SetScissorRect(ctx: &mut Context, this: u32, rect: u32) -> u32 {
+    pub fn SetScissorRect(ctx: &mut Context, _this: u32, rect: u32) -> u32 {
         note("IDirect3DDevice9::SetScissorRect");
         let r: [i32; 4] = ctx.memory.read(rect);
         let mut st = lock();
         match st.recording.as_mut() {
             Some(b) => b.record_scissor(r),
-            None => {
-                if this != 0 && this != st.device {
-                    st.device_scissor.insert(this, r);
-                } else {
-                    st.scissor = r;
-                    if this != 0 {
-                        st.device_scissor.insert(this, r);
-                    }
-                }
-            }
+            None => st.scissor = r,
         }
         S_OK
     }
@@ -7567,15 +7386,9 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (RECT* pRect)
     // Wine: dlls/d3d9/device.c d3d9_device_GetScissorRect
     #[win32_derive::dllexport]
-    pub fn GetScissorRect(ctx: &mut Context, this: u32, pRect: u32) -> u32 {
+    pub fn GetScissorRect(ctx: &mut Context, _this: u32, pRect: u32) -> u32 {
         note("IDirect3DDevice9::GetScissorRect");
-        let st = lock();
-        let r = if this != 0 {
-            st.device_scissor.get(&this).copied().unwrap_or(st.scissor)
-        } else {
-            st.scissor
-        };
-        drop(st);
+        let r = lock().scissor;
         ctx.memory.write::<[i32; 4]>(pRect, r);
         S_OK
     }
@@ -7743,7 +7556,7 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn DrawPrimitive(
         ctx: &mut Context,
-        this: u32,
+        _this: u32,
         PrimitiveType: u32,
         StartVertex: u32,
         PrimitiveCount: u32,
@@ -7756,7 +7569,6 @@ pub mod IDirect3DDevice9 {
             log::info!("trace DrawPrimitive {PrimitiveType} {StartVertex} {PrimitiveCount}");
         }
         let mut st = lock();
-        activate_device(&mut st, this);
         if missing_vdecl(&st) {
             return D3DERR_INVALIDCALL;
         }
@@ -7783,7 +7595,7 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitive(
         ctx: &mut Context,
-        this: u32,
+        _this: u32,
         PrimitiveType: u32,
         BaseVertexIndex: u32,
         MinVertexIndex: u32,
@@ -7796,7 +7608,6 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         let mut st = lock();
-        activate_device(&mut st, this);
         if missing_vdecl(&st) || st.indices == 0 {
             return D3DERR_INVALIDCALL;
         }
@@ -7823,7 +7634,7 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn DrawPrimitiveUP(
         ctx: &mut Context,
-        this: u32,
+        _this: u32,
         primitive_type: u32,
         primitive_count: u32,
         data: u32,
@@ -7834,7 +7645,6 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         let mut st = lock();
-        activate_device(&mut st, this);
         if missing_vdecl(&st) {
             let old = clear_stream0_vb(&mut st);
             drop(st);
@@ -7868,7 +7678,7 @@ pub mod IDirect3DDevice9 {
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitiveUP(
         ctx: &mut Context,
-        this: u32,
+        _this: u32,
         primitive_type: u32,
         min_vertex_idx: u32,
         vertex_count: u32,
@@ -7883,7 +7693,6 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         let mut st = lock();
-        activate_device(&mut st, this);
         if missing_vdecl(&st) {
             let old = [clear_stream0_vb(&mut st), std::mem::take(&mut st.indices)];
             drop(st);
@@ -10861,15 +10670,7 @@ pub mod IDirect3DStateBlock9 {
             return D3DERR_INVALIDCALL;
         };
         let mut refs = Vec::new();
-        let owner = st.objects.get(&this).map_or(0, |o| o.owner);
-        let dev = if owner != 0 {
-            owner
-        } else if b.target_device != 0 {
-            b.target_device
-        } else {
-            b.device
-        };
-        b.capture(dev, &st, &mut refs);
+        b.capture(&st, &mut refs);
         st.stateblocks.insert(this, b);
         drop(st);
         for (old, new) in refs {
@@ -10893,16 +10694,8 @@ pub mod IDirect3DStateBlock9 {
         let Some(b) = st.stateblocks.remove(&this) else {
             return D3DERR_INVALIDCALL;
         };
-        let owner = st.objects.get(&this).map_or(0, |o| o.owner);
-        let dev = if owner != 0 {
-            owner
-        } else if b.target_device != 0 {
-            b.target_device
-        } else {
-            b.device
-        };
         let mut refs = Vec::new();
-        let changed = b.apply(dev, &mut st, &mut refs);
+        let changed = b.apply(&mut st, &mut refs);
         st.stateblocks.insert(this, b);
         drop(st);
         for (old, new) in refs {
