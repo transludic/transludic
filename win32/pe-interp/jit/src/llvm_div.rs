@@ -643,7 +643,8 @@ pub(super) fn loop_copy(r: &Region) -> Option<(usize, Region)> {
     Some((i, crate::ir::verified(copy)))
 }
 
-pub(super) const ARITHMETIC_FLAGS: u32 = 0x8d5; // OF, SF, ZF, AF, PF, CF
+pub(super) const ARITHMETIC_FLAGS: u32 = 0x8c5; // OF, SF, ZF, PF, CF
+pub(super) const PACKED_FLAGS: u32 = ARITHMETIC_FLAGS | 0x10; // plus AF
 
 /// The exception handler receives the original flag word. After it
 /// resumes, the selected word can use the masked incoming flags on
@@ -696,8 +697,8 @@ pub(super) fn preserved_part(ops: &[Op], value: V) -> Option<V> {
     let Op::Bin(Bin::And, _, mask) = ops[kept as usize] else {
         return None;
     };
-    (matches!(ops[mask as usize], Op::Const(m) if m == !ARITHMETIC_FLAGS)
-        && subset(ops, set, ARITHMETIC_FLAGS, 8))
+    (matches!(ops[mask as usize], Op::Const(m) if m == !ARITHMETIC_FLAGS || m == !PACKED_FLAGS)
+        && subset(ops, set, PACKED_FLAGS, 8))
     .then_some(kept)
 }
 

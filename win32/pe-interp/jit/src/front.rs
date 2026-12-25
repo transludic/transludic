@@ -5423,6 +5423,10 @@ impl<'a> Fe<'a> {
                 if n == 0 {
                     return;
                 }
+                if !self.f.tc && self.pending.is_some() {
+                    self.cur_flags();
+                    self.pending = None;
+                }
                 let a = self.read(i, 0, size, addr);
                 let (r, kind) = match m {
                     Shr => (self.binc(Bin::ShrU, a, n), Fk::Shr),

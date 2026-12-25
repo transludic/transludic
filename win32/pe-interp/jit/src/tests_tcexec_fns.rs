@@ -7516,9 +7516,9 @@ fn tc_inline_leaf_late_flags() {
         };
         use runtime::Flags as F;
         for (a, b, expected) in [
-            (0, 1, F::CF | F::PF | F::SF),
+            (0, 1, F::CF | F::PF | F::AF | F::SF),
             (1, 0, F::empty()),
-            (0x8000_0000, 1, F::OF | F::PF),
+            (0x8000_0000, 1, F::OF | F::PF | F::AF),
             (0x7fff_ffff, u32::MAX, F::OF | F::PF | F::SF | F::CF),
             (0, 0, F::ZF | F::PF),
         ] {

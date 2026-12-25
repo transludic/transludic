@@ -1877,7 +1877,7 @@ impl Lx<'_> {
                         && self.copy_flags.is_none()
                         && let Op::Bin(Bin::And, raw, mask) = b.ops[*x as usize]
                         && matches!(b.ops[raw as usize], Op::Param(P_FLAGS))
-                        && matches!(b.ops[mask as usize], Op::Const(m) if m == !division::ARITHMETIC_FLAGS)
+                        && matches!(b.ops[mask as usize], Op::Const(m) if m == !division::ARITHMETIC_FLAGS || m == !division::PACKED_FLAGS)
                     {
                         self.grow_flags
                             .insert(me.clone(), (self.val(raw), y.clone()));
