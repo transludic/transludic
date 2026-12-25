@@ -108,6 +108,400 @@ pub fn SetupComm(_ctx: &mut Context, hFile: u32, _dwInQueue: u32, _dwOutQueue: u
     serial_ioctl(hFile, false)
 }
 
+// ---- BuildCommDCB* and GetDefaultCommConfigA
+
+const NOPARITY: u8 = 0;
+const ODDPARITY: u8 = 1;
+const EVENPARITY: u8 = 2;
+const MARKPARITY: u8 = 3;
+const SPACEPARITY: u8 = 4;
+
+const ONESTOPBIT: u8 = 0;
+const ONE5STOPBITS: u8 = 1;
+const TWOSTOPBITS: u8 = 2;
+
+const DCB_SIZE: usize = 28;
+const COMMTIMEOUTS_SIZE: usize = 20;
+
+fn set_flag_bits(flags: &mut u32, shift: u32, mask: u32, val: u32) {
+    *flags = (*flags & !(mask << shift)) | ((val & mask) << shift);
+}
+
+fn parse_start(mut s: &str) -> Option<&str> {
+    if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("COM")) {
+        let rest = s.get(3..)?;
+        let first = rest.as_bytes().first().copied()?;
+        if !(b'1'..=b'9').contains(&first) {
+            return None;
+        }
+        let digits = rest
+            .as_bytes()
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let after = rest.get(digits..)?;
+        let next = after.as_bytes().first().copied()?;
+        if next != b':' && next != b' ' {
+            return None;
+        }
+        let after = after.trim_start_matches(' ');
+        s = if let Some(after_colon) = after.strip_prefix(':') {
+            after_colon.trim_start_matches(' ')
+        } else {
+            after
+        };
+    } else if s.starts_with(' ') {
+        return None;
+    }
+    Some(s)
+}
+
+fn parse_number(s: &str) -> Option<(u32, &str)> {
+    let digits = s
+        .as_bytes()
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return None;
+    }
+    let val = s.get(..digits)?.parse::<u64>().ok()?;
+    Some((val as u32, s.get(digits..)?))
+}
+
+fn parse_parity(s: &str) -> Option<(u8, &str)> {
+    let b = s.as_bytes().first().copied()?;
+    let p = match b.to_ascii_lowercase() {
+        b'e' => EVENPARITY,
+        b'm' => MARKPARITY,
+        b'n' => NOPARITY,
+        b'o' => ODDPARITY,
+        b's' => SPACEPARITY,
+        _ => return None,
+    };
+    Some((p, s.get(1..)?))
+}
+
+fn parse_byte_size(s: &str) -> Option<(u8, &str)> {
+    let (v, rest) = parse_number(s)?;
+    (5..=8).contains(&v).then_some((v as u8, rest))
+}
+
+fn parse_stop_bits(s: &str) -> Option<(u8, &str)> {
+    if let Some(rest) = s.strip_prefix("1.5") {
+        return Some((ONE5STOPBITS, rest));
+    }
+    let (v, rest) = parse_number(s)?;
+    match v {
+        1 => Some((ONESTOPBIT, rest)),
+        2 => Some((TWOSTOPBITS, rest)),
+        _ => None,
+    }
+}
+
+fn parse_on_off(s: &str) -> Option<(u32, &str)> {
+    if s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on")) {
+        Some((1, s.get(2..)?))
+    } else if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("off")) {
+        Some((0, s.get(3..)?))
+    } else {
+        None
+    }
+}
+
+fn parse_dtr_rts(s: &str, allow_toggle: bool) -> Option<(u32, &str)> {
+    if let Some(r) = parse_on_off(s) {
+        return Some(r);
+    }
+    if s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("hs")) {
+        return Some((2, s.get(2..)?));
+    }
+    if allow_toggle && s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("tg")) {
+        return Some((3, s.get(2..)?));
+    }
+    None
+}
+
+fn build_old_dcb(mut s: &str, dcb: &mut [u8; DCB_SIZE]) -> bool {
+    let Some((mut baud, rest)) = parse_number(s) else {
+        return false;
+    };
+    baud = match baud {
+        11 | 30 | 60 => baud.saturating_mul(10),
+        12 | 24 | 48 | 96 => baud.saturating_mul(100),
+        19 => 19200,
+        other => other,
+    };
+    s = rest.trim_start_matches(' ');
+    let Some(rest) = s.strip_prefix(',') else {
+        return false;
+    };
+    let Some((parity, rest)) = parse_parity(rest.trim_start_matches(' ')) else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start_matches(' ').strip_prefix(',') else {
+        return false;
+    };
+    let Some((byte_size, rest)) = parse_byte_size(rest.trim_start_matches(' ')) else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start_matches(' ').strip_prefix(',') else {
+        return false;
+    };
+    let Some((stop_bits, rest)) = parse_stop_bits(rest.trim_start_matches(' ')) else {
+        return false;
+    };
+    let mut s = rest.trim_start_matches(' ');
+    let mut last = 0u8;
+    if let Some(after) = s.strip_prefix(',') {
+        let after = after.trim_start_matches(' ');
+        if let Some(&b) = after.as_bytes().first() {
+            last = b;
+            s = after.get(1..).unwrap_or("").trim_start_matches(' ');
+        } else {
+            s = after;
+        }
+    }
+    if !s.is_empty() {
+        return false;
+    }
+    let mut flags = u32::from_le_bytes([dcb[8], dcb[9], dcb[10], dcb[11]]);
+    match last {
+        0 => {
+            set_flag_bits(&mut flags, 8, 1, 0); // fOutX
+            set_flag_bits(&mut flags, 9, 1, 0); // fInX
+            set_flag_bits(&mut flags, 2, 1, 0); // fOutxCtsFlow
+            set_flag_bits(&mut flags, 3, 1, 0); // fOutxDsrFlow
+            set_flag_bits(&mut flags, 4, 3, 1); // fDtrControl = ENABLE
+            set_flag_bits(&mut flags, 12, 3, 1); // fRtsControl = ENABLE
+        }
+        b'x' | b'X' => {
+            set_flag_bits(&mut flags, 8, 1, 1);
+            set_flag_bits(&mut flags, 9, 1, 1);
+            set_flag_bits(&mut flags, 2, 1, 0);
+            set_flag_bits(&mut flags, 3, 1, 0);
+            set_flag_bits(&mut flags, 4, 3, 1);
+            set_flag_bits(&mut flags, 12, 3, 1);
+        }
+        b'p' | b'P' => {
+            set_flag_bits(&mut flags, 8, 1, 0);
+            set_flag_bits(&mut flags, 9, 1, 0);
+            set_flag_bits(&mut flags, 2, 1, 1);
+            set_flag_bits(&mut flags, 3, 1, 1);
+            set_flag_bits(&mut flags, 4, 3, 2); // HANDSHAKE
+            set_flag_bits(&mut flags, 12, 3, 2); // HANDSHAKE
+        }
+        _ => return false,
+    }
+    dcb[4..8].copy_from_slice(&baud.to_le_bytes());
+    dcb[8..12].copy_from_slice(&flags.to_le_bytes());
+    dcb[18] = byte_size;
+    dcb[19] = parity;
+    dcb[20] = stop_bits;
+    true
+}
+
+fn build_new_dcb(mut s: &str, dcb: &mut [u8; DCB_SIZE], timeouts: &mut [u32; 5]) -> bool {
+    let mut baud_set = false;
+    let mut stop_set = false;
+    let mut flags = u32::from_le_bytes([dcb[8], dcb[9], dcb[10], dcb[11]]);
+    let mut baud = u32::from_le_bytes([dcb[4], dcb[5], dcb[6], dcb[7]]);
+    while !s.is_empty() {
+        s = s.trim_start_matches(' ');
+        if s.is_empty() {
+            break;
+        }
+        let next = if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("baud=")) {
+            baud_set = true;
+            let Some((v, r)) = parse_number(s.get(5..).unwrap_or("")) else {
+                return false;
+            };
+            baud = v;
+            r
+        } else if s
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("parity="))
+        {
+            let Some((v, r)) = parse_parity(s.get(7..).unwrap_or("")) else {
+                return false;
+            };
+            dcb[19] = v;
+            r
+        } else if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data=")) {
+            let Some((v, r)) = parse_byte_size(s.get(5..).unwrap_or("")) else {
+                return false;
+            };
+            dcb[18] = v;
+            r
+        } else if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("stop=")) {
+            stop_set = true;
+            let Some((v, r)) = parse_stop_bits(s.get(5..).unwrap_or("")) else {
+                return false;
+            };
+            dcb[20] = v;
+            r
+        } else if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("to=")) {
+            let Some((v, r)) = parse_on_off(s.get(3..).unwrap_or("")) else {
+                return false;
+            };
+            *timeouts = [0, 0, 0, 0, if v != 0 { 60000 } else { 0 }];
+            r
+        } else if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("xon=")) {
+            let Some((v, r)) = parse_on_off(s.get(4..).unwrap_or("")) else {
+                return false;
+            };
+            set_flag_bits(&mut flags, 8, 1, v);
+            set_flag_bits(&mut flags, 9, 1, v);
+            r
+        } else if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("odsr=")) {
+            let Some((v, r)) = parse_on_off(s.get(5..).unwrap_or("")) else {
+                return false;
+            };
+            set_flag_bits(&mut flags, 3, 1, v);
+            r
+        } else if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("octs=")) {
+            let Some((v, r)) = parse_on_off(s.get(5..).unwrap_or("")) else {
+                return false;
+            };
+            set_flag_bits(&mut flags, 2, 1, v);
+            r
+        } else if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("dtr=")) {
+            let Some((v, r)) = parse_dtr_rts(s.get(4..).unwrap_or(""), false) else {
+                return false;
+            };
+            set_flag_bits(&mut flags, 4, 3, v);
+            r
+        } else if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("rts=")) {
+            let Some((v, r)) = parse_dtr_rts(s.get(4..).unwrap_or(""), true) else {
+                return false;
+            };
+            set_flag_bits(&mut flags, 12, 3, v);
+            r
+        } else if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("idsr=")) {
+            let Some((v, r)) = parse_on_off(s.get(5..).unwrap_or("")) else {
+                return false;
+            };
+            set_flag_bits(&mut flags, 6, 1, v);
+            r
+        } else {
+            return false;
+        };
+        if !next.is_empty() && !next.starts_with(' ') {
+            return false;
+        }
+        s = next;
+    }
+    if !stop_set {
+        dcb[20] = if baud_set && baud == 110 {
+            TWOSTOPBITS
+        } else {
+            ONESTOPBIT
+        };
+    }
+    dcb[4..8].copy_from_slice(&baud.to_le_bytes());
+    dcb[8..12].copy_from_slice(&flags.to_le_bytes());
+    true
+}
+
+fn build_comm_dcb_impl(ctx: &mut Context, def: &str, lpDCB: u32, lpCommTimeouts: u32) -> bool {
+    let Some(raw_dcb) = crate::guest::bytes(&ctx.memory, lpDCB, DCB_SIZE) else {
+        return fail(ERROR_INVALID_PARAMETER);
+    };
+    let mut dcb = [0u8; DCB_SIZE];
+    dcb.copy_from_slice(raw_dcb);
+    let mut timeouts = [0u32; 5];
+    if lpCommTimeouts != 0 {
+        let Some(raw_to) = crate::guest::bytes(&ctx.memory, lpCommTimeouts, COMMTIMEOUTS_SIZE)
+        else {
+            return fail(ERROR_INVALID_PARAMETER);
+        };
+        for (i, slot) in timeouts.iter_mut().enumerate() {
+            let off = i.saturating_mul(4);
+            if let Some(b) = raw_to.get(off..off.saturating_add(4)) {
+                *slot = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+        }
+    }
+    let ok = match parse_start(def) {
+        None => false,
+        Some(rest) if rest.contains(',') => build_old_dcb(rest, &mut dcb),
+        Some(rest) => build_new_dcb(rest, &mut dcb, &mut timeouts),
+    };
+    if !ok {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let _ = crate::guest::write_bytes(&mut ctx.memory, lpDCB, &dcb);
+    if lpCommTimeouts != 0 {
+        let mut out = [0u8; COMMTIMEOUTS_SIZE];
+        for (i, &v) in timeouts.iter().enumerate() {
+            let off = i.saturating_mul(4);
+            if let Some(slot) = out.get_mut(off..off.saturating_add(4)) {
+                slot.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let _ = crate::guest::write_bytes(&mut ctx.memory, lpCommTimeouts, &out);
+    }
+    true
+}
+
+// provenance: wine-informed dlls/kernel32/comm.c BuildCommDCBA
+// Wine: dlls/kernel32/comm.c BuildCommDCBA
+#[win32_derive::dllexport]
+pub fn BuildCommDCBA(ctx: &mut Context, lpDef: u32, lpDCB: u32) -> bool {
+    BuildCommDCBAndTimeoutsA(ctx, lpDef, lpDCB, 0)
+}
+
+// provenance: wine-informed dlls/kernel32/comm.c BuildCommDCBW
+// Wine: dlls/kernel32/comm.c BuildCommDCBW
+#[win32_derive::dllexport]
+pub fn BuildCommDCBW(ctx: &mut Context, lpDef: u32, lpDCB: u32) -> bool {
+    BuildCommDCBAndTimeoutsW(ctx, lpDef, lpDCB, 0)
+}
+
+// provenance: wine-informed dlls/kernel32/comm.c BuildCommDCBAndTimeoutsA
+// Wine: dlls/kernel32/comm.c BuildCommDCBAndTimeoutsA
+#[win32_derive::dllexport]
+pub fn BuildCommDCBAndTimeoutsA(
+    ctx: &mut Context,
+    lpDef: u32,
+    lpDCB: u32,
+    lpCommTimeouts: u32,
+) -> bool {
+    if lpDef == 0 || lpDCB == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let def = ctx.memory.read_str(lpDef);
+    build_comm_dcb_impl(ctx, &def, lpDCB, lpCommTimeouts)
+}
+
+// provenance: wine-informed dlls/kernel32/comm.c BuildCommDCBAndTimeoutsW
+// Wine: dlls/kernel32/comm.c BuildCommDCBAndTimeoutsW
+#[win32_derive::dllexport]
+pub fn BuildCommDCBAndTimeoutsW(
+    ctx: &mut Context,
+    lpDef: u32,
+    lpDCB: u32,
+    lpCommTimeouts: u32,
+) -> bool {
+    if lpDef == 0 || lpDCB == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let def = ctx.memory.read_wstr(lpDef).to_string_lossy();
+    build_comm_dcb_impl(ctx, &def, lpDCB, lpCommTimeouts)
+}
+
+// provenance: wine-informed dlls/kernel32/comm.c GetDefaultCommConfigA
+// Wine: dlls/kernel32/comm.c GetDefaultCommConfigA: no COM ports exist in this environment.
+#[win32_derive::dllexport]
+pub fn GetDefaultCommConfigA(
+    _ctx: &mut Context,
+    _lpszName: u32,
+    _lpCC: u32,
+    _lpdwSize: u32,
+) -> bool {
+    fail(ERROR_INVALID_PARAMETER)
+}
+
 // ---- console input: no console
 
 // provenance: wine-informed dlls/kernelbase/console.c GetNumberOfConsoleInputEvents

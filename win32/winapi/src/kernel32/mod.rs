@@ -194,6 +194,8 @@ mod tests_cmdline_peb;
 #[cfg(test)]
 mod tests_cname;
 #[cfg(test)]
+mod tests_comm_dcb;
+#[cfg(test)]
 mod tests_console_child;
 #[cfg(test)]
 mod tests_console_cp;
