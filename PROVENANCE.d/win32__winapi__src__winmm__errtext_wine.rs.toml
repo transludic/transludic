@@ -2,9 +2,9 @@
 path = "win32/winapi/src/winmm/errtext_wine.rs"
 class = "wine-port"
 scope = "file"
-functions = ["the MMSYSERR/WAVERR/MIDIERR text table (wine-data)", "the error-number range check (wine-port)", "the MCIERR text table (wine-data)", "the MCI error range check (wine-port)"]
+functions = ["the MMSYSERR/WAVERR/MIDIERR text table (wine-data)", "the error-number range check (wine-port)"]
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/winmm/winmm.rc STRINGTABLE (English)", "wine-12.0-rc1 dlls/winmm/waveform.c waveOutGetErrorTextW", "wine-12.0-rc1 dlls/winmm/winmm.c midiOutGetErrorTextW", "wine-12.0-rc1 dlls/winmm/mci.c mciGetErrorStringW"]
+upstream = ["wine-12.0-rc1 dlls/winmm/winmm.rc STRINGTABLE (English)", "wine-12.0-rc1 dlls/winmm/waveform.c waveOutGetErrorTextW", "wine-12.0-rc1 dlls/winmm/winmm.c midiOutGetErrorTextW"]
 introduced_by = ["70be7544"]
 found_by = "lane"
 status = "tainted"

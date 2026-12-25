@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND SGI-B-2.0
 // `perspective_matrix`, `normalize3`, `cross3`, `look_at_rotation`, `gluPerspective`,
-// `gluLookAt`, and `gluSphere` follow SGI GLU (libutil/project.c and libutil/quad.c, as Wine
-// carries them in dlls/glu32/project.c and dlls/glu32/quad.c), under the SGI Free Software
+// `gluLookAt`, `gluUnProject`, `gluSphere` and `gluErrorString` follow SGI GLU (libutil/project.c,
+// libutil/quad.c and libutil/error.c; Wine carries the first two in dlls/glu32), under the SGI Free Software
 // License B, version 2.0; the rest is Apache-2.0. See NOTICE and doc/LICENSING.md.
-// SGI GLU libutil/project.c, libutil/quad.c:
+// SGI GLU libutil/project.c, libutil/quad.c, libutil/error.c:
 //   Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
 // The permission notice: LICENSES/SGI-B-2.0.txt (http://oss.sgi.com/projects/FreeB/).
 //! glu32.dll: OpenGL Utility Library projection matrices and quadric sphere tessellation.
@@ -31,6 +31,23 @@ const GLU_LINE: u32 = 100011;
 const GLU_FILL: u32 = 100012;
 const GLU_SILHOUETTE: u32 = 100013;
 const GLU_OUTSIDE: u32 = 100020;
+const GLU_INSIDE: u32 = 100021;
+
+const GLU_INVALID_ENUM: i32 = 100900;
+const GLU_INVALID_VALUE: i32 = 100901;
+const GLU_OUT_OF_MEMORY: i32 = 100902;
+
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_RED: u32 = 0x1903;
+const GL_ALPHA: u32 = 0x1906;
+const GL_RGB: u32 = 0x1907;
+const GL_RGBA: u32 = 0x1908;
+const GL_LUMINANCE: u32 = 0x1909;
+const GL_LUMINANCE_ALPHA: u32 = 0x190A;
+const GL_BGR: u32 = 0x80E0;
+const GL_BGRA: u32 = 0x80E1;
+
+static ERROR_STRINGS: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug)]
 struct Quadric {
@@ -224,6 +241,468 @@ pub fn gluDeleteQuadric(_ctx: &mut Context, quad: u32) {
     with_quadrics(|table| {
         table.items.remove(&quad);
     });
+}
+
+/// Set the draw style (`GLU_POINT`, `GLU_LINE`, `GLU_FILL`, `GLU_SILHOUETTE`) on a quadric.
+#[win32_derive::dllexport]
+pub fn gluQuadricDrawStyle(_ctx: &mut Context, quad: u32, draw: u32) {
+    if !matches!(draw, GLU_POINT | GLU_LINE | GLU_FILL | GLU_SILHOUETTE) {
+        return;
+    }
+    with_quadrics(|table| {
+        if let Some(q) = table.items.get_mut(&quad) {
+            q.draw_style = draw;
+        }
+    });
+}
+
+/// Set the normal generation mode (`GLU_NONE`, `GLU_FLAT`, `GLU_SMOOTH`) on a quadric.
+#[win32_derive::dllexport]
+pub fn gluQuadricNormals(_ctx: &mut Context, quad: u32, normal: u32) {
+    if !matches!(normal, GLU_NONE | GLU_FLAT | GLU_SMOOTH) {
+        return;
+    }
+    with_quadrics(|table| {
+        if let Some(q) = table.items.get_mut(&quad) {
+            q.normals = normal;
+        }
+    });
+}
+
+/// Enable or disable texture coordinate generation on a quadric.
+#[win32_derive::dllexport]
+pub fn gluQuadricTexture(_ctx: &mut Context, quad: u32, texture: u32) {
+    with_quadrics(|table| {
+        if let Some(q) = table.items.get_mut(&quad) {
+            q.texture_coords = texture != 0;
+        }
+    });
+}
+
+/// Set the surface orientation (`GLU_OUTSIDE` or `GLU_INSIDE`) on a quadric.
+#[win32_derive::dllexport]
+pub fn gluQuadricOrientation(_ctx: &mut Context, quad: u32, orientation: u32) {
+    if !matches!(orientation, GLU_OUTSIDE | GLU_INSIDE) {
+        return;
+    }
+    with_quadrics(|table| {
+        if let Some(q) = table.items.get_mut(&quad) {
+            q.orientation = orientation;
+        }
+    });
+}
+
+/// Define a 2D orthographic projection matrix (`glOrtho(left, right, bottom, top, -1, 1)`).
+#[win32_derive::dllexport]
+pub fn gluOrtho2D(ctx: &mut Context, left: f64, right: f64, bottom: f64, top: f64) {
+    crate::opengl32::glOrtho(ctx, left, right, bottom, top, -1.0, 1.0);
+}
+
+fn read_f64_mat4(mem: &runtime::Memory, addr: u32) -> Option<[f64; 16]> {
+    let raw = crate::guest::user_bytes(mem, addr, 128)?;
+    let mut out = [0.0f64; 16];
+    for (slot, chunk) in out.iter_mut().zip(raw.chunks_exact(8)) {
+        let arr = <[u8; 8]>::try_from(chunk).ok()?;
+        *slot = f64::from_le_bytes(arr);
+    }
+    Some(out)
+}
+
+fn read_i32_vec4(mem: &runtime::Memory, addr: u32) -> Option<[i32; 4]> {
+    let raw = crate::guest::user_bytes(mem, addr, 16)?;
+    let mut out = [0i32; 4];
+    for (slot, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
+        let arr = <[u8; 4]>::try_from(chunk).ok()?;
+        *slot = i32::from_le_bytes(arr);
+    }
+    Some(out)
+}
+
+/// Multiply column-major 4x4 matrix `m` by 4-vector `v`.
+fn mul_mat4_vec4(m: &[f64; 16], v: [f64; 4]) -> [f64; 4] {
+    [
+        m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3],
+        m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3],
+        m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3],
+        m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3],
+    ]
+}
+
+/// Multiply two column-major 4x4 matrices `a * b`.
+fn mul_mat4(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
+    let mut out = [0.0f64; 16];
+    for col in 0..4 {
+        let bv = [b[col * 4], b[col * 4 + 1], b[col * 4 + 2], b[col * 4 + 3]];
+        let res = mul_mat4_vec4(a, bv);
+        out[col * 4] = res[0];
+        out[col * 4 + 1] = res[1];
+        out[col * 4 + 2] = res[2];
+        out[col * 4 + 3] = res[3];
+    }
+    out
+}
+
+/// Invert a column-major 4x4 matrix via Gauss-Jordan elimination with partial pivoting.
+fn invert_mat4(m: &[f64; 16]) -> Option<[f64; 16]> {
+    // Build row-major augmented [A | I].
+    let mut aug = [[0.0f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            aug[r][c] = m[c * 4 + r];
+        }
+        aug[r][4 + r] = 1.0;
+    }
+    for col in 0..4 {
+        let mut pivot_row = col;
+        let mut pivot_abs = aug[col][col].abs();
+        for (r, row) in aug.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > pivot_abs {
+                pivot_abs = v;
+                pivot_row = r;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs < 1e-18 {
+            return None;
+        }
+        if pivot_row != col {
+            aug.swap(col, pivot_row);
+        }
+        let inv_diag = 1.0 / aug[col][col];
+        for val in &mut aug[col] {
+            *val *= inv_diag;
+        }
+        let pivot_vals = aug[col];
+        for (r, row) in aug.iter_mut().enumerate() {
+            if r == col {
+                continue;
+            }
+            let factor = row[col];
+            if factor != 0.0 {
+                for (dst, &pv) in row.iter_mut().zip(pivot_vals.iter()) {
+                    *dst -= factor * pv;
+                }
+            }
+        }
+    }
+    let mut inv = [0.0f64; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            let v = aug[r][4 + c];
+            if !v.is_finite() {
+                return None;
+            }
+            inv[c * 4 + r] = v;
+        }
+    }
+    Some(inv)
+}
+
+/// Map object coordinates to window coordinates (`GL_TRUE` on success, `GL_FALSE` on failure).
+#[win32_derive::dllexport]
+pub fn gluProject(
+    ctx: &mut Context,
+    objX: f64,
+    objY: f64,
+    objZ: f64,
+    model: u32,
+    proj: u32,
+    view: u32,
+    winX: u32,
+    winY: u32,
+    winZ: u32,
+) -> i32 {
+    if winX == 0 || winY == 0 || winZ == 0 {
+        return 0;
+    }
+    let (Some(m), Some(p), Some(vp)) = (
+        read_f64_mat4(&ctx.memory, model),
+        read_f64_mat4(&ctx.memory, proj),
+        read_i32_vec4(&ctx.memory, view),
+    ) else {
+        return 0;
+    };
+    let eye = mul_mat4_vec4(&m, [objX, objY, objZ, 1.0]);
+    let clip = mul_mat4_vec4(&p, eye);
+    if clip[3] == 0.0 || !clip[3].is_finite() {
+        return 0;
+    }
+    let inv_w = 1.0 / clip[3];
+    let wx = f64::from(vp[0]) + f64::from(vp[2]) * (clip[0] * inv_w * 0.5 + 0.5);
+    let wy = f64::from(vp[1]) + f64::from(vp[3]) * (clip[1] * inv_w * 0.5 + 0.5);
+    let wz = clip[2] * inv_w * 0.5 + 0.5;
+    if !crate::guest::write_user(&mut ctx.memory, winX, &wx.to_le_bytes())
+        || !crate::guest::write_user(&mut ctx.memory, winY, &wy.to_le_bytes())
+        || !crate::guest::write_user(&mut ctx.memory, winZ, &wz.to_le_bytes())
+    {
+        return 0;
+    }
+    1
+}
+
+/// Map window coordinates back to object coordinates (`GL_TRUE` on success, `GL_FALSE` on failure).
+// SGI GLU: libutil/project.c gluUnProject (the steps; the matrix inverse is our own)
+#[win32_derive::dllexport]
+pub fn gluUnProject(
+    ctx: &mut Context,
+    winX: f64,
+    winY: f64,
+    winZ: f64,
+    model: u32,
+    proj: u32,
+    view: u32,
+    objX: u32,
+    objY: u32,
+    objZ: u32,
+) -> i32 {
+    if objX == 0 || objY == 0 || objZ == 0 {
+        return 0;
+    }
+    let (Some(m), Some(p), Some(vp)) = (
+        read_f64_mat4(&ctx.memory, model),
+        read_f64_mat4(&ctx.memory, proj),
+        read_i32_vec4(&ctx.memory, view),
+    ) else {
+        return 0;
+    };
+    if vp[2] == 0 || vp[3] == 0 {
+        return 0;
+    }
+    let pm = mul_mat4(&p, &m);
+    let Some(inv) = invert_mat4(&pm) else {
+        return 0;
+    };
+    let nx = 2.0 * (winX - f64::from(vp[0])) / f64::from(vp[2]) - 1.0;
+    let ny = 2.0 * (winY - f64::from(vp[1])) / f64::from(vp[3]) - 1.0;
+    let nz = 2.0 * winZ - 1.0;
+    let out = mul_mat4_vec4(&inv, [nx, ny, nz, 1.0]);
+    if out[3] == 0.0 || !out[3].is_finite() {
+        return 0;
+    }
+    let inv_w = 1.0 / out[3];
+    let ox = out[0] * inv_w;
+    let oy = out[1] * inv_w;
+    let oz = out[2] * inv_w;
+    if !crate::guest::write_user(&mut ctx.memory, objX, &ox.to_le_bytes())
+        || !crate::guest::write_user(&mut ctx.memory, objY, &oy.to_le_bytes())
+        || !crate::guest::write_user(&mut ctx.memory, objZ, &oz.to_le_bytes())
+    {
+        return 0;
+    }
+    1
+}
+
+/// Return a NUL-terminated ASCII description of a GL or GLU error code, or NULL for unknown codes.
+/// SGI's texts for the tessellator and NURBS codes are left out: glu32 has neither here.
+// SGI GLU: libutil/error.c gluErrorString (codes and texts)
+#[win32_derive::dllexport]
+pub fn gluErrorString(ctx: &mut Context, error: u32) -> u32 {
+    let text: &'static [u8] = match error {
+        0 => b"no error\0",
+        0x0500 => b"invalid enumerant\0",
+        0x0501 => b"invalid value\0",
+        0x0502 => b"invalid operation\0",
+        0x0503 => b"stack overflow\0",
+        0x0504 => b"stack underflow\0",
+        0x0505 => b"out of memory\0",
+        0x0506 => b"invalid framebuffer operation\0",
+        0x8031 => b"table too large\0",
+        100900 => b"invalid enumerant\0",
+        100901 => b"invalid value\0",
+        100902 => b"out of memory\0",
+        100903 => b"incompatible gl version\0",
+        100904 => b"invalid operation\0",
+        _ => return 0,
+    };
+    let mut guard = ERROR_STRINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if let Some(&addr) = cache.get(&error)
+        && crate::guest::bytes(&ctx.memory, addr, text.len()) == Some(text)
+    {
+        return addr;
+    }
+    let Ok(len) = u32::try_from(text.len()) else {
+        return 0;
+    };
+    let Some(addr) = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, len)
+    else {
+        return 0;
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, addr, text) {
+        return 0;
+    }
+    cache.insert(error, addr);
+    addr
+}
+
+fn format_components(format: u32) -> Option<usize> {
+    match format {
+        GL_RED | GL_ALPHA | GL_LUMINANCE => Some(1),
+        GL_LUMINANCE_ALPHA => Some(2),
+        GL_RGB | GL_BGR => Some(3),
+        GL_RGBA | GL_BGRA => Some(4),
+        _ => None,
+    }
+}
+
+/// Downsample an unsigned-byte image by 2x along each dimension (clamped to >= 1) via box filter.
+fn downsample_box_u8(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    comps: usize,
+) -> Option<(Vec<u8>, usize, usize)> {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let dst_len = nw.checked_mul(nh)?.checked_mul(comps)?;
+    let mut dst = Vec::new();
+    dst.try_reserve_exact(dst_len).ok()?;
+    dst.resize(dst_len, 0);
+    for y in 0..nh {
+        let sy0 = (y.saturating_mul(2)).min(h.saturating_sub(1));
+        let sy1 = sy0.saturating_add(1).min(h.saturating_sub(1));
+        for x in 0..nw {
+            let sx0 = (x.saturating_mul(2)).min(w.saturating_sub(1));
+            let sx1 = sx0.saturating_add(1).min(w.saturating_sub(1));
+            let dst_base = y.saturating_mul(nw).saturating_add(x).saturating_mul(comps);
+            let p00 = sy0
+                .saturating_mul(w)
+                .saturating_add(sx0)
+                .saturating_mul(comps);
+            let p10 = sy0
+                .saturating_mul(w)
+                .saturating_add(sx1)
+                .saturating_mul(comps);
+            let p01 = sy1
+                .saturating_mul(w)
+                .saturating_add(sx0)
+                .saturating_mul(comps);
+            let p11 = sy1
+                .saturating_mul(w)
+                .saturating_add(sx1)
+                .saturating_mul(comps);
+            for c in 0..comps {
+                let s0 = u32::from(src.get(p00.saturating_add(c)).copied().unwrap_or(0));
+                let s1 = u32::from(src.get(p10.saturating_add(c)).copied().unwrap_or(0));
+                let s2 = u32::from(src.get(p01.saturating_add(c)).copied().unwrap_or(0));
+                let s3 = u32::from(src.get(p11.saturating_add(c)).copied().unwrap_or(0));
+                if let Some(out_byte) = dst.get_mut(dst_base.saturating_add(c)) {
+                    *out_byte = ((s0 + s1 + s2 + s3 + 2) >> 2) as u8;
+                }
+            }
+        }
+    }
+    Some((dst, nw, nh))
+}
+
+/// Build a 2D mipmap pyramid and upload every level with `glTexImage2D`.
+#[win32_derive::dllexport]
+pub fn gluBuild2DMipmaps(
+    ctx: &mut Context,
+    target: u32,
+    internalFormat: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    type_: u32,
+    data: u32,
+) -> i32 {
+    if width < 1 || height < 1 || data == 0 {
+        return GLU_INVALID_VALUE;
+    }
+    let Some(comps) = format_components(format) else {
+        return GLU_INVALID_ENUM;
+    };
+    if type_ != GL_UNSIGNED_BYTE {
+        crate::faked::faked!(
+            "glu32",
+            "gluBuild2DMipmaps: non-GL_UNSIGNED_BYTE pixel type uploaded at level 0 only"
+        );
+        crate::opengl32::glTexImage2D(
+            ctx,
+            target,
+            0,
+            internalFormat,
+            width,
+            height,
+            0,
+            format,
+            type_,
+            data,
+        );
+        return 0;
+    }
+    let (Ok(mut w), Ok(mut h)) = (usize::try_from(width), usize::try_from(height)) else {
+        return GLU_INVALID_VALUE;
+    };
+    let Some(base_bytes) = w.checked_mul(h).and_then(|n| n.checked_mul(comps)) else {
+        return GLU_INVALID_VALUE;
+    };
+    let Some(src_slice) = crate::guest::user_bytes(&ctx.memory, data, base_bytes) else {
+        return GLU_INVALID_VALUE;
+    };
+    let mut cur = Vec::new();
+    if cur.try_reserve_exact(base_bytes).is_err() {
+        return GLU_OUT_OF_MEMORY;
+    }
+    cur.extend_from_slice(src_slice);
+
+    // Upload level 0 directly from caller's guest memory.
+    crate::opengl32::glTexImage2D(
+        ctx,
+        target,
+        0,
+        internalFormat,
+        width,
+        height,
+        0,
+        format,
+        type_,
+        data,
+    );
+
+    let mut level: i32 = 1;
+    while w > 1 || h > 1 {
+        let Some((next, nw, nh)) = downsample_box_u8(&cur, w, h, comps) else {
+            return GLU_OUT_OF_MEMORY;
+        };
+        let Ok(byte_len) = u32::try_from(next.len()) else {
+            return GLU_OUT_OF_MEMORY;
+        };
+        let Some(tmp) = crate::kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, byte_len)
+        else {
+            return GLU_OUT_OF_MEMORY;
+        };
+        let wrote = crate::guest::write_bytes(&mut ctx.memory, tmp, &next);
+        if wrote {
+            crate::opengl32::glTexImage2D(
+                ctx,
+                target,
+                level,
+                internalFormat,
+                nw as i32,
+                nh as i32,
+                0,
+                format,
+                type_,
+                tmp,
+            );
+        }
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, tmp);
+        cur = next;
+        w = nw;
+        h = nh;
+        level = level.saturating_add(1);
+    }
+    0
 }
 
 /// Tessellate and draw a sphere of the given `radius`, `slices`, and `stacks` centered at the
@@ -429,6 +908,10 @@ pub fn gluSphere(ctx: &mut Context, quad: u32, radius: f64, slices: i32, stacks:
         }
     }
 }
+
+#[cfg(test)]
+#[path = "glu32_extra_tests.rs"]
+mod extra_tests;
 
 #[cfg(test)]
 mod tests {
