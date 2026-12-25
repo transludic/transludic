@@ -196,6 +196,8 @@ pub static STATE_TABLE: &[(StateClass, u32, &str)] = &{
         rs(152, "CLIPPLANEENABLE"),
         rs(154, "POINTSIZE"),
         rs(155, "POINTSIZE_MIN"),
+        // fx_2_0 lists the maximum here, after the minimum (issue 620).
+        rs(166, "POINTSIZE_MAX"),
         rs(156, "POINTSPRITEENABLE"),
         rs(157, "POINTSCALEENABLE"),
         rs(158, "POINTSCALE_A"),
@@ -205,7 +207,6 @@ pub static STATE_TABLE: &[(StateClass, u32, &str)] = &{
         rs(162, "MULTISAMPLEMASK"),
         rs(163, "PATCHEDGESTYLE"),
         rs(165, "DEBUGMONITORTOKEN"),
-        rs(166, "POINTSIZE_MAX"),
         rs(167, "INDEXEDVERTEXBLENDENABLE"),
         rs(168, "COLORWRITEENABLE"),
         rs(170, "TWEENFACTOR"),

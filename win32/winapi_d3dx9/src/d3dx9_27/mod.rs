@@ -62,6 +62,10 @@ mod effect_pres_tests;
 mod effect_raw_test_data;
 #[cfg(test)]
 mod effect_raw_tests;
+#[cfg(test)]
+mod effect_states_test_data;
+#[cfg(test)]
+mod effect_states_tests;
 pub mod font;
 pub mod fx;
 mod image;
