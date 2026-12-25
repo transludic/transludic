@@ -190,6 +190,10 @@ pub fn RevokeDragDrop(ctx: &mut Context, hwnd: u32) -> u32 {
 fn hit_test_window(ctx: &mut Context, x: i32, y: i32, skip_hwnd: u32) -> u32 {
     fn walk_children(ctx: &mut Context, parent: u32, x: i32, y: i32, skip: u32, depth: u32) -> u32 {
         if depth > 64 {
+            crate::faked::faked!(
+                "ole32",
+                "DoDragDrop hit_test_window: window tree deeper than 64 levels truncated"
+            );
             return 0;
         }
         let mut child = if parent == 0 {
@@ -208,10 +212,22 @@ fn hit_test_window(ctx: &mut Context, x: i32, y: i32, skip_hwnd: u32) -> u32 {
                 && y >= r.top
                 && y < r.bottom
             {
+                if !user32::IsWindowEnabled(ctx, HWND::from_raw(child)) {
+                    crate::faked::faked!(
+                        "ole32",
+                        "DoDragDrop hit_test_window: disabled window under cursor hit-tested without WM_NCHITTEST/region checks"
+                    );
+                }
                 let inner = walk_children(ctx, child, x, y, skip, depth.saturating_add(1));
                 return if inner != 0 { inner } else { child };
             }
             child = user32::GetWindow(ctx, child, GW_HWNDNEXT);
+        }
+        if child != 0 && steps >= 1024 {
+            crate::faked::faked!(
+                "ole32",
+                "DoDragDrop hit_test_window: more than 1024 sibling windows truncated"
+            );
         }
         0
     }

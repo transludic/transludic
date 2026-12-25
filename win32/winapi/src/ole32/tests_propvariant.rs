@@ -190,6 +190,10 @@ fn propvariant_adversarial_bounds_cycles_and_rollback() {
             assert_eq!(PropVariantClear(&mut ctx, src), STG_E_INVALIDPARAMETER);
             assert_eq!(ctx.memory.read::<[u32; 4]>(src), [0; 4]);
 
+            // M22: FreePropVariantArray(NULL) returns S_OK per Microsoft docs.
+            assert_eq!(FreePropVariantArray(&mut ctx, 0, 0), S_OK);
+            assert_eq!(FreePropVariantArray(&mut ctx, 3, 0), S_OK);
+
             // Huge FreePropVariantArray count must fail immediately without spinning.
             assert_eq!(
                 FreePropVariantArray(&mut ctx, u32::MAX, 0x2100),

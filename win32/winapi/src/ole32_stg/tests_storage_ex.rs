@@ -88,7 +88,7 @@ fn stg_create_and_open_storage_ex_roundtrip() {
                 STG_E_INVALIDPARAMETER
             );
 
-            // Unsupported IID -> E_NOINTERFACE.
+            // Unsupported IID in StgCreateStorageEx -> E_NOINTERFACE + faked! naming the IID.
             assert_eq!(
                 StgCreateStorageEx(
                     &mut ctx,
@@ -102,6 +102,13 @@ fn stg_create_and_open_storage_ex_roundtrip() {
                     out_addr,
                 ),
                 E_NOINTERFACE
+            );
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, _)| *area == "ole32"
+                        && what.contains("StgCreateStorageEx")),
+                "expected faked! entry for StgCreateStorageEx refused IID"
             );
 
             // Valid StgCreateStorageEx with STGOPTIONS {1, 0, 4096}.
@@ -143,6 +150,33 @@ fn stg_create_and_open_storage_ex_roundtrip() {
             let stg2 = ctx.memory.read::<u32>(out_addr);
             assert_ne!(stg2, 0);
             assert_eq!(IStorage::Release(&mut ctx, stg2), 0);
+
+            // M8: StgOpenStorageEx with non-IStorage riid ignores riid and returns IStorage
+            // (matching Wine), logging a faked! naming the requested interface.
+            ctx.memory.write::<u32>(out_addr, 0);
+            assert_eq!(
+                StgOpenStorageEx(
+                    &mut ctx,
+                    name_addr,
+                    STGM_SHARE_EXCLUSIVE | STGM_READWRITE,
+                    STGFMT_STORAGE,
+                    0,
+                    0,
+                    0,
+                    bad_iid_addr,
+                    out_addr,
+                ),
+                0
+            );
+            let stg3 = ctx.memory.read::<u32>(out_addr);
+            assert_ne!(stg3, 0);
+            assert_eq!(IStorage::Release(&mut ctx, stg3), 0);
+            assert!(
+                crate::faked::snapshot().iter().any(
+                    |(_, area, what, _)| *area == "ole32" && what.contains("StgOpenStorageEx(")
+                ),
+                "expected faked! entry for StgOpenStorageEx non-IStorage riid"
+            );
 
             let _ = std::fs::remove_file(&file_path);
             let _ = std::fs::remove_dir(&dir);

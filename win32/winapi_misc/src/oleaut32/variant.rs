@@ -233,6 +233,14 @@ fn deref_byref(ctx: &Context, mut raw: [u8; 16]) -> Result<[u8; 16], u32> {
             dec[1] = t1;
             return Ok(dec);
         }
+        VT_RECORD => {
+            crate::faked::faked!(
+                kind: "refused",
+                "oleaut32",
+                "VariantChangeTypeEx: VT_RECORD|VT_BYREF dereference not implemented"
+            );
+            return Err(DISP_E_BADVARTYPE);
+        }
         _ => return Err(DISP_E_BADVARTYPE),
     };
     Ok(make_var(base, payload))
@@ -866,10 +874,21 @@ fn same_width_int_bits(src_vt: u16, dst_vt: u16, raw: &[u8; 16]) -> Option<u64> 
     }
 }
 
+/// True when `lcid` explicitly names a non-English locale (not 0, `LOCALE_INVARIANT`,
+/// `LOCALE_USER_DEFAULT`, `LOCALE_SYSTEM_DEFAULT`, or primary `LANG_ENGLISH` = 0x09).
+pub(super) fn is_non_english_lcid(lcid: u32) -> bool {
+    let lang = lcid & 0xffff;
+    if matches!(lang, 0 | 0x007f | 0x0400 | 0x0800 | 0x0c00 | 0x1000) {
+        return false;
+    }
+    (lang & 0x03ff) != 0x0009
+}
+
 fn format_scalar_bstr(
     ctx: &mut Context,
     src_vt: u16,
     raw: &[u8; 16],
+    lcid: u32,
     wFlags: u16,
 ) -> Result<u32, u32> {
     let p = var_u64(raw, 8);
@@ -888,6 +907,13 @@ fn format_scalar_bstr(
         VT_BOOL => {
             let is_true = (p as u16 as i16) != 0;
             if wFlags & (VARIANT_ALPHABOOL | VARIANT_LOCALBOOL) != 0 {
+                if (wFlags & VARIANT_LOCALBOOL) != 0 && is_non_english_lcid(lcid) {
+                    crate::faked::faked!(
+                        kind: "flag",
+                        "oleaut32",
+                        "VariantChangeTypeEx: VARIANT_LOCALBOOL with non-English LCID returns English True/False"
+                    );
+                }
                 if is_true { "True" } else { "False" }
             } else if is_true {
                 "-1"
@@ -957,7 +983,7 @@ pub fn VariantChangeTypeEx(
     ctx: &mut Context,
     pvargDest: u32,
     pvargSrc: u32,
-    _lcid: u32,
+    lcid: u32,
     wFlags: u16,
     vt: u16,
 ) -> u32 {
@@ -1147,9 +1173,18 @@ pub fn VariantChangeTypeEx(
         return commit_dest(ctx, pvargDest, make_var(vt, bits), |_| {});
     }
 
+    // Log once when a non-English LCID is passed to a string-formatting or string-parsing coercion.
+    if is_non_english_lcid(lcid) && (src_vt == VT_BSTR || vt == VT_BSTR) {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VariantChangeTypeEx: non-English LCID ignored (using en-US formatting/parsing)"
+        );
+    }
+
     // Target is VT_BSTR.
     if vt == VT_BSTR {
-        let bstr = match format_scalar_bstr(ctx, src_vt, &deref, wFlags) {
+        let bstr = match format_scalar_bstr(ctx, src_vt, &deref, lcid, wFlags) {
             Ok(b) => b,
             Err(hr) => return hr,
         };

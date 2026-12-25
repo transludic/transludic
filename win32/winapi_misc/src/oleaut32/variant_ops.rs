@@ -281,12 +281,19 @@ pub fn ordinal11(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
 pub fn VarBstrFromBool(
     ctx: &mut Context,
     boolIn: u16,
-    _lcid: u32,
+    lcid: u32,
     dwFlags: u32,
     pbstrOut: u32,
 ) -> u32 {
     if pbstrOut == 0 {
         return E_INVALIDARG;
+    }
+    if (dwFlags & u32::from(VARIANT_LOCALBOOL)) != 0 && super::variant::is_non_english_lcid(lcid) {
+        crate::faked::faked!(
+            kind: "flag",
+            "oleaut32",
+            "VarBstrFromBool: VAR_LOCALBOOL with non-English LCID returns English True/False"
+        );
     }
     let is_true = (boolIn as i16) != 0;
     let text = match dwFlags & (u32::from(VARIANT_LOCALBOOL) | VAR_BOOLONOFF | VAR_BOOLYESNO) {
@@ -729,6 +736,13 @@ fn var_to_bstr(
         };
     }
     if vt == VT_DATE {
+        if super::variant::is_non_english_lcid(lcid) {
+            crate::faked::faked!(
+                kind: "flag",
+                "oleaut32",
+                "VarCat/VarCmp: VT_DATE formatted as en-US regardless of non-English LCID"
+            );
+        }
         let d = f64::from_bits(var_u64(raw, 8));
         let Some(s) = format_date_us(d) else {
             return Err(E_INVALIDARG);

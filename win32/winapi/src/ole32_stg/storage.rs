@@ -875,6 +875,7 @@ pub fn stg_create_storage_ex(
         return STG_E_INVALIDPOINTER;
     };
     if iid != IID_ISTORAGE && iid != IID_IUNKNOWN {
+        crate::faked::qi_refused(&ctx.memory, "ole32", "StgCreateStorageEx", riid);
         put32(ctx, ppObjectOpen, 0);
         return E_NOINTERFACE;
     }
@@ -922,15 +923,21 @@ pub fn stg_open_storage_ex(
     if reserved != 0 {
         return STG_E_INVALIDPARAMETER;
     }
-    if riid == 0 {
-        return STG_E_INVALIDPOINTER;
-    }
-    let Some(iid) = iid_at(ctx, riid) else {
-        return STG_E_INVALIDPOINTER;
-    };
-    if iid != IID_ISTORAGE && iid != IID_IUNKNOWN {
-        put32(ctx, ppObjectOpen, 0);
-        return E_NOINTERFACE;
+    // Wine StgOpenStorageEx ignores riid and delegates straight to StgOpenStorage (returning
+    // IStorage). Log a faked! naming the interface whenever a non-IStorage/IUnknown riid is asked.
+    if riid != 0
+        && let Some(iid) = iid_at(ctx, riid)
+        && iid != IID_ISTORAGE
+        && iid != IID_IUNKNOWN
+    {
+        crate::faked::hit_dyn(
+            "qi",
+            "ole32",
+            &format!(
+                "StgOpenStorageEx({}): riid ignored, returning IStorage",
+                crate::faked::guid_text(&iid)
+            ),
+        );
     }
     stg_open_storage(ctx, pwcsName, 0, grfMode, 0, 0, ppObjectOpen)
 }

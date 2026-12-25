@@ -13,6 +13,7 @@ use crate::test_util::{CALLBACK_1, CALLBACK_4, ON_CALLBACK, in_own_process};
 
 const S_OK: u32 = 0;
 const DISP_E_TYPEMISMATCH: u32 = 0x8002_0005;
+const DISP_E_BADVARTYPE: u32 = 0x8002_0008;
 const DISP_E_OVERFLOW: u32 = 0x8002_000a;
 
 const VT_EMPTY: u16 = 0;
@@ -35,9 +36,11 @@ const VT_I8: u16 = 20;
 const VT_UI8: u16 = 21;
 const VT_INT: u16 = 22;
 const VT_UINT: u16 = 23;
+const VT_RECORD: u16 = 36;
 const VT_BYREF: u16 = 0x4000;
 const VT_RESERVED: u16 = 0x8000;
 const VARIANT_NOVALUEPROP: u16 = 0x0001;
+const VARIANT_LOCALBOOL: u16 = 0x0010;
 const VARCMP_EQ: u32 = 1;
 
 fn make_bstr(ctx: &mut Context, s: &str) -> u32 {
@@ -487,6 +490,76 @@ fn m7_shared_ole_number_parser_changetype_and_varcmp() {
                     "VarCmp({text}, {num})"
                 );
                 assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+        },
+    );
+}
+
+#[test]
+fn m12_faked_diagnostics_for_ignored_lcid_flags_and_byref_record() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::m12_faked_diagnostics_for_ignored_lcid_flags_and_byref_record"
+        ),
+        || {
+            let mut ctx = setup();
+            ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
+
+            // Non-English LCID (Spanish 0x0c0a) on VariantChangeTypeEx(VT_I4 -> VT_BSTR).
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_I4), 0, 42, 0]);
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0x0c0a, 0, VT_BSTR),
+                S_OK
+            );
+            assert_eq!(VariantClear(&mut ctx, OUT), S_OK);
+
+            // Non-English LCID + VARIANT_LOCALBOOL on VarBstrFromBool.
+            let bstr_out = VAL.wrapping_add(32);
+            assert_eq!(
+                VarBstrFromBool(
+                    &mut ctx,
+                    u16::MAX,
+                    0x0c0a,
+                    u32::from(VARIANT_LOCALBOOL),
+                    bstr_out
+                ),
+                S_OK
+            );
+            let bstr = ctx.memory.read::<u32>(bstr_out);
+            ordinal6(&mut ctx, bstr);
+
+            // VT_RECORD | VT_BYREF refused with faked!.
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_RECORD | VT_BYREF), 0, OUT, 0]);
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I4),
+                DISP_E_BADVARTYPE
+            );
+
+            // VarUdateFromDate with unknown flag + VarDateFromUdateEx with non-English LCID.
+            let udate_addr = VAL.wrapping_add(64);
+            let date_out = VAL.wrapping_add(128);
+            assert_eq!(VarUdateFromDate(&mut ctx, 2.0, 0x0010, udate_addr), S_OK);
+            assert_eq!(
+                VarDateFromUdateEx(&mut ctx, udate_addr, 0x0c0a, 0, date_out),
+                S_OK
+            );
+
+            let snap = crate::faked::snapshot();
+            for needle in [
+                "VariantChangeTypeEx",
+                "VarBstrFromBool",
+                "VT_RECORD|VT_BYREF",
+                "VarUdateFromDate",
+                "VarDateFromUdateEx",
+            ] {
+                assert!(
+                    snap.iter()
+                        .any(|(_, area, what, _)| *area == "oleaut32" && what.contains(needle)),
+                    "expected faked! entry containing {needle}"
+                );
             }
         },
     );

@@ -1242,7 +1242,7 @@ pub fn CoLockObjectExternal(
     ctx: &mut Context,
     pUnk: u32,
     fLock: u32,
-    _fLastUnlockReleases: u32,
+    fLastUnlockReleases: u32,
 ) -> u32 {
     if pUnk == 0 {
         return E_INVALIDARG;
@@ -1258,6 +1258,13 @@ pub fn CoLockObjectExternal(
             *entry = entry.saturating_add(1);
         }
     } else {
+        if fLastUnlockReleases == 0 {
+            crate::faked::faked!(
+                kind: "flag",
+                "ole32",
+                "CoLockObjectExternal: fLastUnlockReleases=FALSE ignored on unlock (no stub manager)"
+            );
+        }
         let should_release = {
             let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
             let map = g.get_or_insert_with(Default::default);
