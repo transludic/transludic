@@ -209,6 +209,9 @@ thread_local! {
 
 /// Run `f` on the current context (OpenGlDrv only calls GL with one current).
 fn with<R: Default>(f: impl FnOnce(&mut Gl) -> R) -> R {
+    if super::contexts::released() {
+        return R::default();
+    }
     GL.with_borrow_mut(|g| g.as_mut().map(f).unwrap_or_default())
 }
 

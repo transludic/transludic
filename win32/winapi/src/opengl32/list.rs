@@ -113,9 +113,12 @@ pub fn take_error() -> u32 {
 }
 
 /// False, with GL_INVALID_OPERATION, between glBegin and glEnd: for every command 2.6.3 doesn't
-/// allow there.
+/// allow there. When a WGL context was created and then released (none current), GL commands
+/// are silent no-ops without mutating the last context's error flag (Wine: dlls/opengl32/wgl.c).
 pub fn outside_begin_end() -> bool {
-    super::contexts::check_current();
+    if !super::contexts::check_current() {
+        return false;
+    }
     let inside = with(|s| s.inside);
     if inside {
         error(GL_INVALID_OPERATION);

@@ -46,6 +46,8 @@ mod switch_tests;
 mod tests_canvas_frames;
 #[cfg(test)]
 mod tests_clip_planes;
+#[cfg(test)]
+mod tests_no_context;
 mod texenv;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod texfloat_tests;
@@ -447,11 +449,29 @@ const GL_VENDOR: u32 = 0x1f00;
 const GL_MAX_TEXTURE_SIZE: u32 = 0x0d33;
 const GL_MAX_TEXTURE_UNITS_ARB: u32 = 0x84e2;
 
+/// Whether this thread has a current OpenGL context (Wine: dlls/opengl32/wgl.c;
+/// tests/opengl.c:3151, 4618, 6168, 6182-6184).
+// provenance: wine-informed dlls/opengl32/wgl.c
+fn has_current_context() -> bool {
+    if crate::opengl32_core::active() || crate::gl::active() {
+        return true;
+    }
+    if contexts::any() {
+        return contexts::current() != 0;
+    }
+    // Unit tests install GL directly without calling wglCreateContext.
+    GL.with_borrow(|g| g.is_some())
+}
+
 /// GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS. No extensions: single texture units,
 /// no paletted textures, plain RGBA uploads.
 // Mesa: mesa/main/getstring.c _mesa_GetString
+// Wine: dlls/opengl32/wgl.c (NULL with no current context)
 #[win32_derive::dllexport]
 pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
+    if !has_current_context() {
+        return 0;
+    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::get_string(ctx, name);
     }
@@ -641,9 +661,13 @@ pub fn glGenTextures(ctx: &mut Context, n: i32, textures: u32) {
     }
 }
 
-// Mesa: mesa/main/getstring.c _mesa_GetError
+// Mesa: mesa/main/errors.c _mesa_GetError
+// Wine: dlls/opengl32/wgl.c (GL_INVALID_OPERATION with no current context)
 #[win32_derive::dllexport]
 pub fn glGetError(_ctx: &mut Context) -> u32 {
+    if !has_current_context() {
+        return list::GL_INVALID_OPERATION;
+    }
     if crate::opengl32_core::active() {
         return 0;
     }

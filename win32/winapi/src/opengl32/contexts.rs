@@ -123,14 +123,15 @@ pub fn release() -> bool {
     with(|r| r.current.take().is_some())
 }
 
-/// Whether a context is current; GL calls without one are reported (module comment).
-pub fn check_current() {
-    if any() && with(|r| r.current.is_none()) {
-        crate::faked::faked!(
-            "opengl32",
-            "GL call with no context current: applied to the last current one (Windows ignores it)"
-        );
-    }
+/// Whether WGL contexts have been created on this thread, yet none is currently active
+/// (after wglMakeCurrent(NULL, NULL) or deleting the current context).
+pub fn released() -> bool {
+    any() && with(|r| r.current.is_none())
+}
+
+/// Whether a context is current; GL calls without one are no-ops (Wine: dlls/opengl32/wgl.c).
+pub fn check_current() -> bool {
+    !released() || crate::opengl32_core::active() || crate::gl::active()
 }
 
 /// Objects were made or deleted in the loaded share group.
