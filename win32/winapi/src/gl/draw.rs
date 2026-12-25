@@ -1476,7 +1476,7 @@ impl Front {
                         }
                         for u in 0..UNITS {
                             if units & (1 << u) != 0 {
-                                k.arrays |= 1u32 << 8u32.saturating_add(u as u32);
+                                k.arrays |= 1u16 << 8u32.saturating_add(u as u32);
                                 inputs.push((
                                     8u32.saturating_add(u as u32),
                                     Src::Imm(12usize.saturating_add(4usize.saturating_mul(u))),
@@ -1502,7 +1502,7 @@ impl Front {
                                 && s.texcoord_mask & (1u8 << u) != 0
                                 && let Some(tc) = s.texcoords.get(u)
                             {
-                                k.arrays |= 1u32 << 8u32.saturating_add(u as u32);
+                                k.arrays |= 1u16 << 8u32.saturating_add(u as u32);
                                 inputs.push((8u32.saturating_add(u as u32), Src::Saved(tc)));
                             }
                         }
