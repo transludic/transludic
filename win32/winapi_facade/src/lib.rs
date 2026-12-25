@@ -244,6 +244,10 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3d6", &["DDrawWindowProc"]),
     // CoGetMalloc's singleton IMalloc COM interface (ole32/malloc.rs).
     ("ole32", ole32::IMalloc::EXPORTS),
+    // CreateErrorInfo's COM interfaces (oleaut32/errorinfo.rs).
+    ("oleaut32", oleaut32::IErrorInfo::EXPORTS),
+    ("oleaut32", oleaut32::ICreateErrorInfo::EXPORTS),
+    ("oleaut32", oleaut32::ISupportErrorInfo::EXPORTS),
 ];
 
 /// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may

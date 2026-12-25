@@ -7,10 +7,16 @@
 
 use runtime::Context;
 
+mod errorinfo;
+pub use errorinfo::*;
 mod safearray;
 pub use safearray::*;
 mod variant;
 pub use variant::*;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_errorinfo.rs"]
+mod tests_errorinfo;
 
 #[cfg(test)]
 #[path = "oleaut32/tests_variant_change.rs"]
@@ -135,23 +141,6 @@ pub fn ordinal150(ctx: &mut Context, psz: u32, len: u32) -> u32 {
         return 0;
     }
     alloc_bstr(ctx, len, psz)
-}
-
-/// GetErrorInfo (ordinal 200, ole32's): a reserved value other than 0 or a NULL out pointer is
-/// E_INVALIDARG; otherwise the thread's error object, which nothing sets here (SetErrorInfo
-/// isn't exported), so *ppErrInfo = NULL and S_FALSE.
-// provenance: wine-informed dlls/combase/errorinfo.c GetErrorInfo
-// Wine: dlls/combase/errorinfo.c GetErrorInfo (no error info: NULL, S_FALSE)
-#[win32_derive::dllexport]
-pub fn ordinal200(ctx: &mut Context, dwReserved: u32, pperrinfo: u32) -> u32 {
-    const E_INVALIDARG: u32 = 0x8007_0057;
-    if dwReserved != 0 || pperrinfo == 0 {
-        return E_INVALIDARG;
-    }
-    if !crate::guest::write_bytes(&mut ctx.memory, pperrinfo, &0u32.to_le_bytes()) {
-        return E_INVALIDARG;
-    }
-    1 // S_FALSE
 }
 
 /// VariantInit (ordinal 8): VT_EMPTY.
@@ -391,13 +380,6 @@ pub fn SysStringByteLen(ctx: &mut Context, bstr: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn SysAllocStringByteLen(ctx: &mut Context, psz: u32, len: u32) -> u32 {
     ordinal150(ctx, psz, len)
-}
-
-/// GetErrorInfo by name (ordinal 200).
-// Wine: dlls/oleaut32/oleaut32.spec 200 GetErrorInfo
-#[win32_derive::dllexport]
-pub fn GetErrorInfo(ctx: &mut Context, dwReserved: u32, pperrinfo: u32) -> u32 {
-    ordinal200(ctx, dwReserved, pperrinfo)
 }
 
 /// VarI8FromI1 (ordinal 342): sign-extends an 8-bit signed integer (`VT_I1`) into a 64-bit
