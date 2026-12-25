@@ -1,4 +1,4 @@
-//! The compiled effect of tools/wineprobe/d3dx9_effect_state_ops.c (Microsoft's d3dx9_27
+//! The compiled effect of the probe d3dx9_effect_state_ops.c (Microsoft's d3dx9_27
 //! compiler; the probe's "fx.hex" lines) and the render states Microsoft's d3dx9_27 had set on
 //! the device after BeginPass of its one pass (the probe's "rs" lines; the device held 0 for
 //! each of them before). Source:
