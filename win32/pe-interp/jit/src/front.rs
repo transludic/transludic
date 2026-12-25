@@ -3118,7 +3118,8 @@ impl<'a> Fe<'a> {
                 self.xset(d, 0, m);
                 self.xset(d, 1, m);
             }
-            // irsimd: MXCSR isn't modelled: the runtime reports a mode it ignores.
+            // irsimd: persists guest MXCSR in cpu.mxcsr (masked by MXCSR_MASK) and reports
+            // unmodelled modes via tcir_ldmxcsr (F7).
             Ldmxcsr_m32 => {
                 let a = at(self, 0);
                 let v = self.load(4, false, a);
@@ -6528,7 +6529,7 @@ impl<'a> Fe<'a> {
                 });
             }
             // aaa, aas, daa, das: the runtime's helper (ops/bcd.rs, as the interpreter and Rust
-            // mode run them), which notes each execution (AF isn't modelled).
+            // mode run them); af_liveness ensures AF is materialized when reachable here (D2).
             Aaa | Aas | Daa | Das => {
                 let op = match m {
                     Aaa => runtime::BCD_AAA,
