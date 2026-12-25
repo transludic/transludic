@@ -72,7 +72,7 @@ fn runs_of(funcs: CodeMap<FuncFn>) -> Box<[(u32, u32)]> {
     // (first block, last block, function id)
     let mut runs: Vec<(u32, u32, usize)> = Vec::new();
     for (addr, f) in funcs.iter_entries() {
-        let cont = crate::interp::is_dropped_row(f)
+        let cont = crate::interp::is_only_dropped_row(f)
             || matches!(
                 f,
                 crate::codemap::FuncEntry::Ir {
@@ -541,6 +541,50 @@ mod tests {
         assert_eq!(ctx.search(at), Found::Like { src: LONG, len: 40 });
         ctx.memory[at..][..40].copy_from_slice(&long());
         assert_eq!(ctx.search(at), Found::Copy { src: LONG, len: 40 });
+    }
+
+    /// H186: an IR-refused function (`interp::refused`) must still bound the preceding
+    /// function's run and start a run of its own, unlike `interp::dropped` intra-function blocks.
+    #[cfg(feature = "interp")]
+    #[test]
+    fn a_refused_function_bounds_runs_and_keeps_its_own_run() {
+        const REFUSED: u32 = LONG + 0x30;
+        // mov eax, 0x12345678; add eax, 1; ret
+        const REFUSED_CODE: [u8; 9] = [0xb8, 0x78, 0x56, 0x34, 0x12, 0x83, 0xc0, 0x01, 0xc3];
+        static TABLE: &[(u32, FuncFn)] = &[
+            (LONG, f),
+            (LONG + 0x10, crate::interp::dropped),
+            (REFUSED, crate::interp::refused),
+            (REFUSED + 5, crate::interp::refused),
+            (SHORT, g),
+        ];
+        let map = CodeMap::made(TABLE);
+        let runs = runs_of(map);
+        assert_eq!(
+            &runs[..],
+            [(LONG, REFUSED), (REFUSED, SHORT), (SHORT, 0x3000)]
+        );
+
+        let mut ctx = context();
+        ctx.funcs = map;
+        ctx.memory[REFUSED..][..REFUSED_CODE.len()].copy_from_slice(&REFUSED_CODE);
+        ctx.memory[REFUSED + REFUSED_CODE.len() as u32..SHORT].fill(0xcc);
+
+        // A heap copy of LONG matches LONG whole (not swallowed into REFUSED).
+        let at = 0x8_0000u32;
+        ctx.memory[at..][..40].copy_from_slice(&long());
+        assert_eq!(ctx.search(at), Found::Copy { src: LONG, len: 40 });
+
+        // A heap copy of REFUSED matches REFUSED whole (has its own run).
+        let at2 = 0x8_0100u32;
+        ctx.memory[at2..][..REFUSED_CODE.len()].copy_from_slice(&REFUSED_CODE);
+        assert_eq!(
+            ctx.search(at2),
+            Found::Copy {
+                src: REFUSED,
+                len: REFUSED_CODE.len() as u32,
+            }
+        );
     }
 
     #[test]

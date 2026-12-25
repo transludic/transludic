@@ -50,6 +50,8 @@ fn real_wrapper(ctx: &mut Context, entry: u32) -> u32 {
 
 #[test]
 fn enter_real_serves_pending_interrupt_and_preserves_df() {
+    #[cfg(feature = "interp")]
+    let _serial = crate::interp::tests::serial();
     let given = Flags::DF | Flags::CF | Flags::ZF;
     let mut ctx = crate::test_context();
     ctx.cpu.flags = given;

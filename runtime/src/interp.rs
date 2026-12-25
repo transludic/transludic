@@ -400,6 +400,16 @@ fn is_dropped(ctx: &Context, pc: u32) -> bool {
     ctx.find_func_raw(pc).is_some_and(is_dropped_row)
 }
 
+/// Whether a code map row is specifically a dropped intra-function block (`dropped`), excluding
+/// whole IR-refused functions (`refused`). Used by `code_copy::runs_of` so refused functions still
+/// bound the preceding function's run and keep a run of their own (H186).
+pub(crate) fn is_only_dropped_row(f: crate::codemap::FuncEntry) -> bool {
+    matches!(
+        f,
+        crate::codemap::FuncEntry::Rust(g) if g as usize == dropped as FuncFn as usize
+    )
+}
+
 /// The same of a code map row's function (both dropped entries and IR-refused functions stay in
 /// the interpreter across internal branches instead of re-entering themselves via `FUNCS`).
 pub(crate) fn is_dropped_row(f: crate::codemap::FuncEntry) -> bool {

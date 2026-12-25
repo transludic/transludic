@@ -333,3 +333,47 @@ fn real_mode_unhooked_div_overflow_truncates() {
     assert_eq!(ctx.cpu.regs.get_ax(), 5);
     assert_eq!(ctx.cpu.regs.get_dx(), 0);
 }
+
+/// H167: when IVT[0] isn't hooked (e.g. a flat DPMI program running real-mode code via
+/// INT 31h/0301h with a protected-mode exception 0 handler installed via `set_divide_error_hook`),
+/// `div`, `idiv`, and `aam 0` must call `ctx.divide_error` instead of skipping straight to
+/// `default_divide_error`.
+#[test]
+fn real_mode_unhooked_divide_calls_divide_error_hook() {
+    let _serial = super::tests::serial();
+    // Target recovery block at 1000:0020: mov ax, 0x7777; retf
+    let recover: &[u8] = &[0xb8, 0x77, 0x77, 0xcb];
+    let cases: &[(&str, &[u8], u32, u32, u16)] = &[
+        // 1000:0000: div cl (F6 F1) with cl = 0 (#DE zero)
+        ("div zero", &[0xf6, 0xf1, 0xcb], 0x000a, 0x0000, 0x0000),
+        // 1000:0000: idiv cl (F6 F9) with ax = 0x0100, cl = 1 (#DE overflow)
+        ("idiv overflow", &[0xf6, 0xf9, 0xcb], 0x0100, 0x0001, 0x0000),
+        // 1000:0000: aam 0 (D4 00) (#DE zero)
+        ("aam zero", &[0xd4, 0x00, 0xcb], 0x002a, 0x0000, 0x0000),
+    ];
+    for &(name, code, eax, ecx, fault_ip) in cases {
+        let mut ctx = context(&[(0x10000, code), (0x10020, recover)]);
+        // Unhooked BIOS default IVT[0] = F000:FE00.
+        ctx.memory.write::<u16>(0, 0xfe00);
+        ctx.memory.write::<u16>(2, 0xf000);
+        ctx.cpu.regs.eax = eax;
+        ctx.cpu.regs.ecx = ecx;
+        ctx.cpu.regs.ss = 0x5000;
+        ctx.cpu.regs.esp = 0x0100;
+        ctx.push16(0xf000);
+        ctx.push16(0xff60);
+        let h = super::tests_ud::Handler::divide_error(0x10020);
+        let mut host = Host(vec![]);
+        run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 1000).unwrap();
+        assert_eq!(
+            h.seen(),
+            [(0x10000 + u32::from(fault_ip), eax, 0x00fc)],
+            "{name}: divide_error hook must be invoked with linear faulting IP"
+        );
+        assert_eq!(
+            ctx.cpu.regs.get_ax(),
+            0x7777,
+            "{name}: must resume at hook target"
+        );
+    }
+}

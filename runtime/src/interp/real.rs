@@ -549,11 +549,9 @@ fn step(
                         } else {
                             Some(interrupt(ctx, 0, i.ip() as u16))
                         }
+                    } else if let Some(jump) = divide_error_hook(ctx, i.ip() as u16, next, y == 0) {
+                        jump
                     } else {
-                        let cs = ctx.cpu.regs.cs;
-                        let at = segofs(cs, i.ip() as u16);
-                        let nxt = segofs(cs, next);
-                        let _ = crate::fault::default_divide_error(ctx, at, nxt, y == 0);
                         let r = &ctx.cpu.regs;
                         let x = (r.get_ax(), r.get_dx_ax(), r.get_edx_eax());
                         let (q, m) = crate::fault::divide_truncated(size, signed, x, y);
@@ -580,14 +578,7 @@ fn step(
                         Some(interrupt(ctx, 0, i.ip() as u16))
                     }
                 } else {
-                    let cs = ctx.cpu.regs.cs;
-                    let _ = crate::fault::default_divide_error(
-                        ctx,
-                        segofs(cs, i.ip() as u16),
-                        segofs(cs, next),
-                        true,
-                    );
-                    None
+                    divide_error_hook(ctx, i.ip() as u16, next, true).flatten()
                 }
             }
         },
@@ -608,6 +599,27 @@ fn step(
             }
         }
     })
+}
+
+/// Call the installed `ctx.divide_error` hook (e.g. a flat DPMI program's exception 0 handler)
+/// when real-mode IVT[0] isn't hooked. Returns `Some(jump)` when the hook handled `#DE`
+/// (`Some(None)` to resume at `next`, `Some(Some(ip))` to jump to `ip` with `CS` updated),
+/// or `None` when no handler took it.
+fn divide_error_hook(ctx: &mut Context, at_ip: u16, next: u16, zero: bool) -> Option<Option<u16>> {
+    let cs = ctx.cpu.regs.cs;
+    let at = segofs(cs, at_ip);
+    let nxt = segofs(cs, next);
+    let to = ctx.divide_error(at, nxt, zero)?;
+    if to == nxt {
+        return Some(None);
+    }
+    let base = u32::from(ctx.cpu.regs.cs) << 4;
+    if to >= base && to - base < 0x1_0000 {
+        Some(Some((to - base) as u16))
+    } else {
+        ctx.cpu.regs.cs = (to >> 4) as u16;
+        Some(Some((to & 0xf) as u16))
+    }
 }
 
 /// The operand size of enter/leave: 16 unless a 66h prefix makes it 32.

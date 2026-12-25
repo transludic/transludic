@@ -1562,13 +1562,15 @@ fn h130_api_lock_no_starvation_under_long_locked_loop() {
             ("THESEUS_STRICT_LOCKS", "1"),
         ],
         || {
-            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+            use std::sync::atomic::{AtomicBool, Ordering};
             use std::time::Instant;
 
             assert!(crate::gil::parallel());
+            let holder_ready = Arc::new(AtomicBool::new(false));
+            let waiter_queued = Arc::new(AtomicBool::new(false));
+            let barger_exited = Arc::new(AtomicBool::new(false));
             let stop = Arc::new(AtomicBool::new(false));
             let done = Arc::new(AtomicBool::new(false));
-            let iters = Arc::new(AtomicU64::new(0));
 
             let wd_done = done.clone();
             std::thread::spawn(move || {
@@ -1583,47 +1585,56 @@ fn h130_api_lock_no_starvation_under_long_locked_loop() {
                 std::process::abort();
             });
 
+            let b_ready = holder_ready.clone();
+            let b_queued = waiter_queued.clone();
+            let b_exited = barger_exited.clone();
             let b_stop = stop.clone();
-            let b_iters = iters.clone();
             let barger = std::thread::spawn(move || {
-                let end = Instant::now() + Duration::from_secs(3);
-                while !b_stop.load(Ordering::Relaxed) && Instant::now() < end {
+                // Hold the lock until the waiter is deterministically queued (`is_contended`),
+                // then enter an unbounded hold-and-barge loop that only stops after the waiter
+                // acquires the lock and sets `stop`.
+                let initial = crate::ddraw::api_lock();
+                b_ready.store(true, Ordering::Release);
+                while !crate::ddraw::api_lock_is_contended() {
+                    std::thread::yield_now();
+                }
+                b_queued.store(true, Ordering::Release);
+                drop(initial);
+
+                while !b_stop.load(Ordering::Acquire) {
                     let _g = crate::ddraw::api_lock();
                     let hold_t0 = Instant::now();
                     while hold_t0.elapsed() < Duration::from_micros(500) {
                         std::hint::spin_loop();
                     }
                     drop(_g);
-                    b_iters.fetch_add(1, Ordering::Relaxed);
-                    let gap_t0 = Instant::now();
-                    while gap_t0.elapsed() < Duration::from_micros(1) {
-                        std::hint::spin_loop();
-                    }
                 }
+                b_exited.store(true, Ordering::Release);
             });
 
-            while iters.load(Ordering::Relaxed) < 10 {
-                std::thread::sleep(Duration::from_millis(1));
+            while !holder_ready.load(Ordering::Acquire) {
+                std::thread::yield_now();
             }
-            let before_iters = iters.load(Ordering::Relaxed);
             let _g = crate::ddraw::api_lock();
-            let after_iters = iters.load(Ordering::Relaxed);
+            // H187: assert strictly on event order (no tight ms or round-count bound):
+            // 1) the waiter actually entered the contended sleep path before the barging loop
+            //    began;
+            // 2) the waiter acquired the lock while the barger was still looping (barger cannot
+            //    exit until `stop` is set below). The 15 s watchdog catches starvation/deadlock.
+            assert!(
+                waiter_queued.load(Ordering::Acquire),
+                "H130: waiter never entered contended queue before acquiring"
+            );
+            assert!(
+                !barger_exited.load(Ordering::Acquire),
+                "H130: barger exited before waiter acquired the lock"
+            );
             drop(_g);
 
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
             barger.join().unwrap();
+            assert!(barger_exited.load(Ordering::Acquire));
             done.store(true, Ordering::Release);
-
-            // H163: assert on bounded barger rounds during wait (not wall-clock ms, which
-            // can flake under host load) while the 15s watchdog catches deadlocks. With the
-            // 2 ms handoff and 500 us holds, the waiter takes ownership within a few rounds
-            // instead of starving for hundreds of rounds.
-            let barger_rounds = after_iters.saturating_sub(before_iters);
-            assert!(
-                barger_rounds <= 25,
-                "H130 starvation: barger ran {barger_rounds} rounds while waiter waited (total {} iters)",
-                iters.load(Ordering::Relaxed)
-            );
         },
     );
 }

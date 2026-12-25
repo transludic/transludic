@@ -2974,7 +2974,37 @@ mod temp_tests {
                     });
                 }
 
+                // H188: one deterministic round where MapViewOfFile maps before the closing
+                // thread starts CloseHandle, guaranteeing the SHARED hold survives close even if
+                // the closer wins every concurrent race below.
                 let mut mapped = 0u32;
+                {
+                    let h = CreateFileMappingA(
+                        &mut ctx,
+                        crate::HANDLE::from_raw(u32::MAX), // INVALID_HANDLE_VALUE
+                        0,
+                        0x04, // PAGE_READWRITE
+                        0,
+                        0x1000,
+                        0,
+                    );
+                    assert!(!h.is_null());
+                    let view = MapViewOfFile(&mut ctx, h, 0x04 | 0x02, 0, 0, 0);
+                    assert_ne!(view, 0, "H188: deterministic MapViewOfFile must succeed");
+                    let closer = std::thread::spawn(move || {
+                        let mut c2 = crate::test_util::context_with(0x1000);
+                        assert!(kernel32::CloseHandle(&mut c2, h));
+                    });
+                    closer.join().unwrap();
+                    let held = shared().iter().any(|e| holds(e, view) && e.2 >= 1);
+                    assert!(
+                        held,
+                        "H146: mapped shared view {view:#x} lost its SHARED hold after CloseHandle"
+                    );
+                    assert!(UnmapViewOfFile(&mut ctx, view));
+                    mapped += 1;
+                }
+
                 for _ in 0..200 {
                     let h = CreateFileMappingA(
                         &mut ctx,

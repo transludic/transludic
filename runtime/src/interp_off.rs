@@ -29,6 +29,12 @@ pub(crate) fn forced(_: crate::CodeMap<FuncFn>, _: u32, _: crate::codemap::FuncE
 
 /// Code with blocks without an entry doesn't compile with such a runtime (interp.rs `dropped`).
 #[inline(always)]
+pub(crate) fn is_only_dropped_row(_: crate::codemap::FuncEntry) -> bool {
+    false
+}
+
+/// Code with blocks without an entry doesn't compile with such a runtime (interp.rs `dropped`).
+#[inline(always)]
 pub(crate) fn is_dropped_row(_: crate::codemap::FuncEntry) -> bool {
     false
 }
