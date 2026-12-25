@@ -51,6 +51,186 @@ type TFn = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u64;
 thread_local! {
     /// The instructions `interp_until` stepped on this thread (the counted build's oracle).
     static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Active floating-point store slots `(offset_in_out_mem, width)` recorded while the
+    /// interpreter runs (P36). Non-FP stores clear any overlapping slots so integers that
+    /// happen to resemble IEEE-754 NaN bit patterns are never treated as equal.
+    static FP_STORES: RefCell<Vec<(usize, u8)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn mem_window_offset(addr: u32) -> Option<usize> {
+    if (DATA..DATA + DATA_LEN).contains(&addr) {
+        Some((addr - DATA) as usize)
+    } else if (STACK_LO..STACK + 4).contains(&addr) {
+        Some(DATA_LEN as usize + (addr - STACK_LO) as usize)
+    } else {
+        None
+    }
+}
+
+fn mem_ea(ctx: &Context, ins: &Instruction) -> Option<u32> {
+    use iced_x86::Register;
+    let reg = |r: Register| -> Option<u32> {
+        let g = &ctx.cpu.regs;
+        Some(match r {
+            Register::None => 0,
+            Register::EAX => g.eax,
+            Register::ECX => g.ecx,
+            Register::EDX => g.edx,
+            Register::EBX => g.ebx,
+            Register::ESP => g.esp,
+            Register::EBP => g.ebp,
+            Register::ESI => g.esi,
+            Register::EDI => g.edi,
+            _ => return None,
+        })
+    };
+    let base = reg(ins.memory_base())?;
+    let index = reg(ins.memory_index())?;
+    let scale = ins.memory_index_scale();
+    let disp = ins.memory_displacement32();
+    Some(
+        base.wrapping_add(index.wrapping_mul(scale))
+            .wrapping_add(disp),
+    )
+}
+
+fn clear_fp_stores_range(addr: u32, len: u32) {
+    if len == 0 {
+        return;
+    }
+    let Some(start) = mem_window_offset(addr) else {
+        return;
+    };
+    let end = start + len as usize;
+    FP_STORES.with_borrow_mut(|slots| {
+        slots.retain(|&(s, w)| s + w as usize <= start || s >= end);
+    });
+}
+
+fn push_fp_slot(slots: &mut Vec<(usize, u8)>, addr: u32, w: u8) {
+    if let Some(off) = mem_window_offset(addr) {
+        let win_end = if off < DATA_LEN as usize {
+            DATA_LEN as usize
+        } else {
+            DATA_LEN as usize + (STACK + 4 - STACK_LO) as usize
+        };
+        if off + w as usize <= win_end {
+            slots.push((off, w));
+        }
+    }
+}
+
+/// If `ins` is a floating-point memory store, return `(ea, byte_len, slots)` where `slots` are
+/// the `(out.mem offset, width)` FP values written inside the DATA/STACK windows.
+fn fp_store_slots(ctx: &Context, ins: &Instruction) -> Option<(u32, u32, Vec<(usize, u8)>)> {
+    use iced_x86::{MemorySize, Mnemonic};
+    if ins.op0_kind() != OpKind::Memory {
+        return None;
+    }
+    let ea = mem_ea(ctx, ins)?;
+    let mut slots = Vec::new();
+    let len = match ins.mnemonic() {
+        Mnemonic::Fst | Mnemonic::Fstp => match ins.memory_size() {
+            MemorySize::Float32 => {
+                push_fp_slot(&mut slots, ea, 4);
+                4
+            }
+            MemorySize::Float64 => {
+                push_fp_slot(&mut slots, ea, 8);
+                8
+            }
+            _ => return None,
+        },
+        Mnemonic::Movss => {
+            push_fp_slot(&mut slots, ea, 4);
+            4
+        }
+        Mnemonic::Movsd if ins.op1_kind() == OpKind::Register => {
+            push_fp_slot(&mut slots, ea, 8);
+            8
+        }
+        Mnemonic::Movlps | Mnemonic::Movhps => {
+            push_fp_slot(&mut slots, ea, 4);
+            push_fp_slot(&mut slots, ea.wrapping_add(4), 4);
+            8
+        }
+        Mnemonic::Movlpd | Mnemonic::Movhpd => {
+            push_fp_slot(&mut slots, ea, 8);
+            8
+        }
+        Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movntps => {
+            for k in 0..4u32 {
+                push_fp_slot(&mut slots, ea.wrapping_add(k * 4), 4);
+            }
+            for k in 0..2u32 {
+                push_fp_slot(&mut slots, ea.wrapping_add(k * 8), 8);
+            }
+            16
+        }
+        Mnemonic::Movupd | Mnemonic::Movapd | Mnemonic::Movntpd => {
+            for k in 0..2u32 {
+                push_fp_slot(&mut slots, ea.wrapping_add(k * 8), 8);
+            }
+            16
+        }
+        Mnemonic::Movq if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() => {
+            push_fp_slot(&mut slots, ea, 8);
+            push_fp_slot(&mut slots, ea, 4);
+            push_fp_slot(&mut slots, ea.wrapping_add(4), 4);
+            8
+        }
+        _ => return None,
+    };
+    Some((ea, len, slots))
+}
+
+fn non_fp_write_range(ctx: &Context, ins: &Instruction) -> Option<(u32, u32)> {
+    use iced_x86::{InstructionInfoFactory, Mnemonic, OpAccess};
+    match ins.mnemonic() {
+        Mnemonic::Push | Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Call => {
+            let sz = ins.memory_size().size() as u32;
+            let sz = if sz == 0 { 4 } else { sz };
+            Some((ctx.cpu.regs.esp.wrapping_sub(sz), sz))
+        }
+        Mnemonic::Pusha | Mnemonic::Pushad => Some((ctx.cpu.regs.esp.wrapping_sub(32), 32)),
+        Mnemonic::Stosb | Mnemonic::Movsb => Some((ctx.cpu.regs.edi, 1)),
+        Mnemonic::Stosw | Mnemonic::Movsw => Some((ctx.cpu.regs.edi, 2)),
+        Mnemonic::Stosd | Mnemonic::Movsd if ins.op0_kind() != OpKind::Register => {
+            Some((ctx.cpu.regs.edi, 4))
+        }
+        _ => {
+            let mem_op = (0..ins.op_count()).find(|&k| ins.op_kind(k) == OpKind::Memory)?;
+            let mut factory = InstructionInfoFactory::new();
+            let info = factory.info(ins);
+            let writes = matches!(
+                info.op_access(mem_op),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            );
+            if !writes {
+                return None;
+            }
+            let sz = ins.memory_size().size() as u32;
+            (sz > 0)
+                .then(|| mem_ea(ctx, ins).map(|ea| (ea, sz)))
+                .flatten()
+        }
+    }
+}
+
+fn slot_bytes(ctx: &Context, off: usize, w: u8) -> [u8; 8] {
+    let addr = if off < DATA_LEN as usize {
+        DATA + off as u32
+    } else {
+        STACK_LO + (off - DATA_LEN as usize) as u32
+    };
+    let mut buf = [0u8; 8];
+    for (k, b) in buf.iter_mut().take(w as usize).enumerate() {
+        *b = ctx.memory.read::<u8>(addr + k as u32);
+    }
+    buf
 }
 
 /// A `Fun::barrier` run's safepoints, on this thread: the guest's compared windows (`out`'s)
@@ -185,7 +365,48 @@ fn interp_served(
             return Err(format!("interpreter: invalid code at {pc:#x}"));
         }
         let next = ins.next_ip32();
-        match step_instr(ctx, &ins) {
+        let fp_write = fp_store_slots(ctx, &ins);
+        let before_slots = if fp_write.is_none() {
+            FP_STORES.with_borrow(|slots| {
+                if slots.is_empty() {
+                    Vec::new()
+                } else {
+                    slots
+                        .iter()
+                        .map(|&(off, w)| (off, w, slot_bytes(ctx, off, w)))
+                        .collect()
+                }
+            })
+        } else {
+            Vec::new()
+        };
+        let clear_range = if !before_slots.is_empty() {
+            non_fp_write_range(ctx, &ins)
+        } else {
+            None
+        };
+        let flow = step_instr(ctx, &ins);
+        if let Some((ea, len, slots)) = fp_write {
+            clear_fp_stores_range(ea, len);
+            if !slots.is_empty() {
+                FP_STORES.with_borrow_mut(|s| s.extend(slots));
+            }
+        } else {
+            if let Some((ea, len)) = clear_range {
+                clear_fp_stores_range(ea, len);
+            }
+            if !before_slots.is_empty() {
+                FP_STORES.with_borrow_mut(|slots| {
+                    slots.retain(|&(off, w)| {
+                        before_slots
+                            .iter()
+                            .find(|&&(o, bw, _)| o == off && bw == w)
+                            .is_none_or(|&(_, _, ref prev)| slot_bytes(ctx, off, w) == *prev)
+                    });
+                });
+            }
+        }
+        match flow {
             Flow::Next => pc = next,
             Flow::Jump(t) => {
                 if let Some(entry_esp) = unwind_esp
@@ -885,6 +1106,7 @@ pub(crate) const WVALS: [u32; 16] = [
 /// depth k % 4 (top 8 - depth) with DVALS, the control word's rounding mode by k / 4 % 4, the
 /// condition codes, xmm0-7, and the data window.
 pub(crate) fn init(ctx: &mut Context, k: usize) {
+    FP_STORES.with_borrow_mut(Vec::clear);
     // Everything a run can change, the parts set below included: a register left out would
     // carry the compiled run's value into the interpreter's (fs did).
     ctx.cpu = CPU::default();
@@ -994,6 +1216,9 @@ pub(crate) struct Out {
     /// may hold any other (`diff`, `Out::same`). 0 from `out`; `check_target` sets it on the
     /// compiled run.
     pub(crate) plain_fp: u8,
+    /// Active floating-point store slots `(offset_in_mem, width)` recorded by the interpreter
+    /// during this run (P36): only these memory slots may differ in NaN bit patterns.
+    pub(crate) fp_stores: Vec<(usize, u8)>,
 }
 
 /// The widths of the NaN results `r`'s operations leave to LLVM (ir::Bin::FAdd: NaN bits
@@ -1050,6 +1275,51 @@ pub(crate) fn first_apart(got: &[u8], want: &[u8], widths: u8) -> Option<usize> 
     None
 }
 
+/// Like `first_apart`, but allows differing NaN bit patterns ONLY at the exact recorded
+/// floating-point store slots `(offset_in_out_mem, width)` whose width is enabled in `widths`
+/// (P36). Integers that merely look like NaN (e.g. `-2` vs `-3`) in non-FP slots must match
+/// bit for bit.
+fn first_apart_slots(
+    got: &[u8],
+    want: &[u8],
+    base: usize,
+    widths: u8,
+    slots: &[(usize, u8)],
+) -> Option<usize> {
+    assert_eq!(got.len(), want.len());
+    let nan = |b: &[u8]| match b.len() {
+        4 => f32::from_le_bytes(b.try_into().unwrap()).is_nan(),
+        _ => f64::from_le_bytes(b.try_into().unwrap()).is_nan(),
+    };
+    let mut o = 0;
+    'bytes: while o < got.len() {
+        if got[o] == want[o] {
+            o += 1;
+            continue;
+        }
+        if widths != 0 {
+            let abs = base + o;
+            for &(s, w) in slots {
+                let w_usize = w as usize;
+                if widths & w != 0
+                    && s >= base
+                    && abs >= s
+                    && abs < s + w_usize
+                    && s - base + w_usize <= got.len()
+                {
+                    let rel = s - base;
+                    if nan(&got[rel..rel + w_usize]) && nan(&want[rel..rel + w_usize]) {
+                        o = rel + w_usize;
+                        continue 'bytes;
+                    }
+                }
+            }
+        }
+        return Some(o);
+    }
+    None
+}
+
 impl Out {
     /// Whether this run's bytes `got` are the reference's `want`, any NaN for a NaN where the
     /// function's arithmetic is LLVM's (`plain_fp`).
@@ -1079,6 +1349,7 @@ pub(crate) fn out(ctx: &Context, ret: u32) -> Out {
         mmx,
         mem,
         plain_fp: 0,
+        fp_stores: FP_STORES.with_borrow(|s| s.clone()),
     }
 }
 
@@ -1104,7 +1375,7 @@ fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
     if c.ret != i.ret {
         bad.push(format!("returned to {:#x}, interp {:#x}", c.ret, i.ret));
     }
-    if (c.regs.iter().zip(&i.regs)).any(|(x, y)| !c.same(&x.to_le_bytes(), &y.to_le_bytes())) {
+    if c.regs != i.regs {
         bad.push(format!("regs {:x?} interp {:x?}", c.regs, i.regs));
     }
     if c.sregs != i.sregs {
@@ -1130,7 +1401,13 @@ fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
         bad.push(format!("mm {:x?} interp {:x?}", c.mmx, i.mmx));
     }
     let data_len = DATA_LEN as usize;
-    if let Some(o) = first_apart(&c.mem[..data_len], &i.mem[..data_len], stored) {
+    if let Some(o) = first_apart_slots(
+        &c.mem[..data_len],
+        &i.mem[..data_len],
+        0,
+        stored,
+        &i.fp_stores,
+    ) {
         let a = DATA + o as u32;
         bad.push(format!(
             "byte {a:#x}: {:#x} interp {:#x}",
@@ -1146,7 +1423,9 @@ fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
             0
         };
         let from = data_len + skip;
-        if let Some(o) = first_apart(&c.mem[from..], &i.mem[from..], stored) {
+        if let Some(o) =
+            first_apart_slots(&c.mem[from..], &i.mem[from..], from, stored, &i.fp_stores)
+        {
             let a = STACK_LO + (skip + o) as u32;
             bad.push(format!(
                 "byte {a:#x}: {:#x} interp {:#x}",

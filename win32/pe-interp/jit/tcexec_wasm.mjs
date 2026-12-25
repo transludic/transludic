@@ -267,10 +267,39 @@ function firstApart(got, want, widths) {
   return -1;
 }
 
+/// Like `firstApart`, but allows differing NaN bit patterns ONLY at exact recorded FP store
+/// slots `[off, w]` inside the data/stack windows (`base` is the offset of `got[0]` in the
+/// combined data+stack window, P36).
+function firstApartSlots(got, want, base, fp) {
+  const nan = (b, o, w) => Number.isNaN(w === 4 ? b.readFloatLE(o) : b.readDoubleLE(o));
+  bytes: for (let o = 0; o < got.length; ) {
+    if (got[o] === want[o]) {
+      o++;
+      continue;
+    }
+    if (fp && fp.length) {
+      const abs = base + o;
+      for (const [s, w] of fp) {
+        if (s >= base && abs >= s && abs < s + w && s - base + w <= got.length) {
+          const rel = s - base;
+          if (nan(got, rel, w) && nan(want, rel, w)) {
+            o = rel + w;
+            continue bytes;
+          }
+        }
+      }
+    }
+    return o;
+  }
+  return -1;
+}
+
 /// The fields `got` and `want` differ in; the flags only in `mask`'s bits. With `nan` (a record's
-/// widths of the NaNs that count as the same: in registers, in memory) as the tests' `compare`:
-/// the x87 registers in use only, any NaN there for a NaN. Without it, every bit.
-function diff(got, want, mask, nan) {
+/// widths of the NaNs that count as the same: in XMM registers, in memory) and `fp` (exact
+/// recorded FP store slots `[off, width]` in data+stack memory) as the tests' `compare`:
+/// the x87 registers in use only, any NaN there for a NaN; GPRs (`eax..ebp`) must match bit for
+/// bit, and memory allows NaN differences only at recorded `fp` slots. Without `nan`, every bit.
+function diff(got, want, mask, nan, fp) {
   if (got.length !== OUT_LEN || want.length !== OUT_LEN) return [`an end of ${got.length} bytes, want ${want.length}`];
   const bad = [];
   for (const [name, at, len] of OUT) {
@@ -289,10 +318,12 @@ function diff(got, want, mask, nan) {
         const STACK = 0xf0000;
         const STACK_LO = STACK - 0x200;
         const skip = esp >= STACK_LO && esp <= STACK + 4 ? Math.min(esp, STACK) - STACK_LO : 0;
-        o = firstApart(g.subarray(skip), w.subarray(skip), nan ? nan[1] : 0);
+        o = nan && nan[1] ? firstApartSlots(g.subarray(skip), w.subarray(skip), 0x200 + skip, fp) : firstApart(g.subarray(skip), w.subarray(skip), 0);
         if (o >= 0) o += skip;
-      } else if (nan && ['eax..ebp', 'xmm0-7', 'data window'].includes(name)) {
-        o = firstApart(g, w, nan[name.endsWith('window') ? 1 : 0]);
+      } else if (name === 'data window') {
+        o = nan && nan[1] ? firstApartSlots(g, w, 0, fp) : firstApart(g, w, 0);
+      } else if (nan && name === 'xmm0-7') {
+        o = firstApart(g, w, nan[0]);
       } else {
         o = firstApart(g, w, 0);
       }
@@ -416,7 +447,7 @@ const PLATFORM = [
 /// How `got` differs from `want`: { other: [fields that aren't x87 registers or memory],
 /// slots: [[where, got's 8 bytes, want's]] } for the x87 registers and the windows' 8-byte
 /// slots, without what `diff` lets pass by `nan`.
-function slots(got, want, mask, nan) {
+function slots(got, want, mask, nan, fp) {
   const r = { other: [], slots: [] };
   for (const [name, at, len] of OUT) {
     const [g, w] = [got.subarray(at, at + len), want.subarray(at, at + len)];
@@ -426,10 +457,15 @@ function slots(got, want, mask, nan) {
       continue;
     } else if (name === 'st' || name === 'data window' || name === 'stack window') {
       const live = nan && name === 'st' ? 8 * Math.min(8, want.readUInt32LE(X87_TOP)) : 0;
-      const widths = nan ? (name === 'st' ? 8 : nan[1]) : 0;
+      const base = name === 'stack window' ? 0x200 : 0;
       for (let o = live; o < len; o += 8) {
         const [a, b] = [g.subarray(o, o + 8), w.subarray(o, o + 8)];
-        if (firstApart(a, b, widths) < 0) continue;
+        const ap = name === 'st'
+          ? firstApart(a, b, nan ? 8 : 0)
+          : nan && nan[1]
+            ? firstApartSlots(a, b, base + o, fp)
+            : firstApart(a, b, 0);
+        if (ap < 0) continue;
         if (a.length < 8) r.other.push(`${name} +${o}`);
         else r.slots.push([`${name === 'st' ? 'st' : name} +${o}`, a, b]);
       }
@@ -443,8 +479,8 @@ function slots(got, want, mask, nan) {
 /// The PLATFORM entry a run's difference is, or undefined: `ops` is what the runner's
 /// interpreter stepped for the same run (tcx_ops). The entry names every listed instruction
 /// the run stepped: with one it doesn't name, nothing says which made the difference.
-function platformOf(got, want, mask, ops, nan) {
-  const d = slots(got, want, mask, nan);
+function platformOf(got, want, mask, ops, nan, fp) {
+  const d = slots(got, want, mask, nan, fp);
   const did = stepped(ops);
   if (d.other.length || !d.slots.length || !did.length) return undefined;
   const p = PLATFORM.find((e) => did.every((o) => e.ops.includes(o)) && d.slots.every(([, a, b]) => e.slot(a, b)));
@@ -494,8 +530,10 @@ function selfTest() {
   assert.equal(kind([[DATA + 4, one + 1n]], [[DATA + 4, one]], bit('fsin')), undefined);
   assert.equal(kind([[STACK + 0x1f8, one + 1n]], [[STACK + 0x1f8, one]], bit('fsin')), 'libm');
   assert.equal(kind([[STACK + 0x1fc, one + (1n << 32n)]], [[STACK + 0x1fc, one]], bit('fsin')), undefined);
-  // Any NaN for a NaN (a record's `nan`): of the width said, in the fields said, nothing else.
-  const apart = (got, want, nan) => diff(end(got), end(want), 0xffffffff, nan).length;
+  // Any NaN for a NaN (a record's `nan` and recorded `fp` memory slots): of the width said,
+  // in XMM or recorded FP store slots only; GPRs and non-FP memory slots (e.g. -2 vs -3) must
+  // match bit for bit (P36).
+  const apart = (got, want, nan, fp) => diff(end(got), end(want), 0xffffffff, nan, fp).length;
   const [snan4, qnan4, inf4] = [0x7f800123n, 0xffc12345n, 0x7f800000n];
   const XMM = OUT.find(([n]) => n === 'xmm0-7')[1];
   assert.equal(apart([[XMM, snan]], [[XMM, qnan]], [8, 0]), 0);
@@ -504,9 +542,12 @@ function selfTest() {
   assert.equal(apart([[XMM, snan4]], [[XMM, qnan4]], [4, 0]), 0);
   assert.equal(apart([[XMM, snan4]], [[XMM, qnan4]], [8, 0]), 1);
   assert.equal(apart([[XMM, inf4]], [[XMM, qnan4]], [4, 0]), 1);
-  assert.equal(apart([[DATA + 4, snan]], [[DATA + 4, qnan]], [0, 8]), 0);
-  assert.equal(apart([[DATA + 4, snan]], [[DATA + 4, qnan]], [8, 0]), 1);
-  assert.equal(apart([[DATA + 4, snan], [DATA + 24, 1n]], [[DATA + 4, qnan]], [0, 8]), 1);
+  assert.equal(apart([[eax, 0xfffffffen]], [[eax, 0xfffffffdn]], [4, 4]), 1);
+  assert.equal(apart([[DATA + 4, snan]], [[DATA + 4, qnan]], [0, 8], [[4, 8]]), 0);
+  assert.equal(apart([[DATA + 4, snan]], [[DATA + 4, qnan]], [0, 8], []), 1);
+  assert.equal(apart([[DATA + 4, 0xfffffffen]], [[DATA + 4, 0xfffffffdn]], [0, 4], [[16, 4]]), 1);
+  assert.equal(apart([[DATA + 4, snan]], [[DATA + 4, qnan]], [8, 0], [[4, 8]]), 1);
+  assert.equal(apart([[DATA + 4, snan], [DATA + 24, 1n]], [[DATA + 4, qnan]], [0, 8], [[4, 8]]), 1);
   // The x87's: any NaN, and only the registers in use (top 1: not st's first slot).
   const top = [X87_TOP, 1n];
   assert.equal(apart([top, [ST + 8, snan]], [top, [ST + 8, qnan]], [0, 0]), 0);
@@ -589,8 +630,8 @@ function runCase(m, c) {
     const wantFailure = c.failure ? [c.failure[0], String(c.failure[1])] : null;
     if (JSON.stringify(failure) !== JSON.stringify(wantFailure)) fail.push(`reported ${JSON.stringify(failure)}, want ${JSON.stringify(wantFailure)}`);
     const end = take(m, X.tcx_out(c.failure ? c.failure[1] : 0));
-    fail.push(...diff(end, want, c.mask, c.nan).map((d) => `at the trap: ${d}`));
-    return { fail, apart: diff(end, host, 0xffffffff, c.nan), trapped: true };
+    fail.push(...diff(end, want, c.mask, c.nan, c.fp).map((d) => `at the trap: ${d}`));
+    return { fail, apart: diff(end, host, 0xffffffff, c.nan, c.fp), trapped: true };
   }
   if (c.trap !== undefined) return { fail: [`returned ${x.toString(16)}, the test's run trapped ("${c.trap}")`] };
   const fail = [];
@@ -619,14 +660,14 @@ function runCase(m, c) {
     }
   }
   const end = take(m, X.tcx_out(pc));
-  const apart = diff(end, host, 0xffffffff, c.nan);
-  const state = diff(end, want, c.mask, c.nan);
+  const apart = diff(end, host, 0xffffffff, c.nan, c.fp);
+  const state = diff(end, want, c.mask, c.nan, c.fp);
   if (state.length && !fail.length) {
     const own = ownEnd(m, c, kind === EXIT.GAP || kind === EXIT.GUARD ? pc : null);
     if (own === null) return { fail: [...state, "this build's interpreter doesn't finish the run"], trapped: true };
     const ops = X.tcx_ops(0);
-    const same = !diff(end, own, c.mask, c.nan).length;
-    const platform = same ? platformOf(end, want, c.mask, ops, c.nan) : undefined;
+    const same = !diff(end, own, c.mask, c.nan, c.fp).length;
+    const platform = same ? platformOf(end, want, c.mask, ops, c.nan, c.fp) : undefined;
     if (platform) return { fail, platform: { ...platform, ops: stepped(ops) }, apart };
     state.push(`(this build's interpreter ${same ? 'ends the same way' : 'ends another way'}; of PLATFORM's instructions it stepped ${stepped(ops).join(', ') || 'none'}: not a difference PLATFORM lists)`);
   }

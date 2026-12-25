@@ -417,11 +417,18 @@ impl Case {
             return;
         };
         let (kind, pc) = runtime::exit_kind::unpack(x);
+        let fp_slots: Vec<String> = i
+            .fp_stores
+            .iter()
+            .filter(|&&(_, w)| stored & w != 0)
+            .map(|&(off, w)| format!("[{off},{w}]"))
+            .collect();
         let line = format!(
-            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {stored}], \"steps\": {steps}, \"beyond\": {}}}\n",
+            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {stored}], \"fp\": [{}], \"steps\": {steps}, \"beyond\": {}}}\n",
             hex(&bytes(c)),
             hex(&bytes(i)),
             c.plain_fp,
+            fp_slots.join(","),
             beyond(mem),
         );
         append(&dir.join("cases.jsonl"), &line);
@@ -443,13 +450,20 @@ impl Case {
             Some((kind, at)) => format!("[{}, {at}]", quoted(kind)),
             None => "null".to_string(),
         };
+        let fp_slots: Vec<String> = i
+            .fp_stores
+            .iter()
+            .filter(|&&(_, w)| c.plain_fp & w != 0)
+            .map(|&(off, w)| format!("[{off},{w}]"))
+            .collect();
         let line = format!(
-            "{head}, \"trap\": {}, \"failure\": {failure}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {}], \"beyond\": {}}}\n",
+            "{head}, \"trap\": {}, \"failure\": {failure}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {}], \"fp\": [{}], \"beyond\": {}}}\n",
             quoted(text),
             hex(&bytes(c)),
             hex(&bytes(i)),
             c.plain_fp,
             c.plain_fp,
+            fp_slots.join(","),
             beyond(mem),
         );
         append(&dir.join("cases.jsonl"), &line);

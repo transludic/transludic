@@ -113,6 +113,8 @@ mod tests_perf_fix1_p24;
 #[cfg(test)]
 mod tests_perf_fix1_p3;
 #[cfg(test)]
+mod tests_perf_fix1_p36;
+#[cfg(test)]
 mod tests_perf_fix1_p4;
 #[cfg(test)]
 mod tests_perf_fix1_p40;
