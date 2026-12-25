@@ -225,7 +225,13 @@ fn deref_byref(ctx: &Context, mut raw: [u8; 16]) -> Result<[u8; 16], u32> {
         VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT | VT_BSTR | VT_DISPATCH
         | VT_UNKNOWN => u64::from(rd32(ctx, ptr).ok_or(E_INVALIDARG)?),
         VT_R8 | VT_CY | VT_DATE | VT_I8 | VT_UI8 => rd64(ctx, ptr).ok_or(E_INVALIDARG)?,
-        VT_DECIMAL => return rd_var(ctx, ptr).ok_or(E_INVALIDARG),
+        VT_DECIMAL => {
+            let mut dec = rd_var(ctx, ptr).ok_or(E_INVALIDARG)?;
+            let [t0, t1] = VT_DECIMAL.to_le_bytes();
+            dec[0] = t0;
+            dec[1] = t1;
+            return Ok(dec);
+        }
         _ => return Err(DISP_E_BADVARTYPE),
     };
     Ok(make_var(base, payload))

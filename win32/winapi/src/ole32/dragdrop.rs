@@ -521,12 +521,12 @@ pub fn DoDragDrop(
     // [48..76] MSG (28B), [76..84] POINT (8B), [84..340] keyboardState (256B),
     // [340..344] penum, [344..364] FORMATETC, [364..384] first FORMATETC.
     const SCRATCH_SIZE: u32 = 416;
-    let scratch = crate::kernel32::lock()
+    let Some(scratch) = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, SCRATCH_SIZE);
-    if scratch == 0 {
+        .try_alloc(&mut ctx.memory, SCRATCH_SIZE)
+    else {
         return E_OUTOFMEMORY;
-    }
+    };
     let class_buf = scratch;
     let title_buf = scratch.wrapping_add(16);
     let msg_buf = scratch.wrapping_add(48);

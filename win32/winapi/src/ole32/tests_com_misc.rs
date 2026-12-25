@@ -133,6 +133,15 @@ fn co_lock_object_external_refcounts() {
             // Extra unlock is a silent S_OK without under-releasing.
             assert_eq!(CoLockObjectExternal(&mut ctx, obj, 0, 1), S_OK);
             assert_eq!(*refs.borrow(), 1);
+
+            // External lock state is cleared when the apartment ends on CoUninitialize, so a
+            // later apartment cannot unlock a stale entry from the ended apartment.
+            assert_eq!(CoLockObjectExternal(&mut ctx, obj, 1, 1), S_OK);
+            assert_eq!(*refs.borrow(), 2);
+            CoUninitialize(&mut ctx);
+            assert_eq!(CoInitialize(&mut ctx, 0), S_OK);
+            assert_eq!(CoLockObjectExternal(&mut ctx, obj, 0, 1), S_OK);
+            assert_eq!(*refs.borrow(), 2);
             CoUninitialize(&mut ctx);
         },
     );

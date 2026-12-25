@@ -152,12 +152,12 @@ pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
     }
 
     let base = src_vt & VT_TYPEMASK;
-    let valid_byref = (src_vt & VT_ARRAY != 0)
-        || (src_vt == (VT_RECORD | VT_BYREF))
-        || (base > VT_NULL
-            && base != 15
-            && base < VT_VOID
-            && (src_vt & (VT_VECTOR | VT_RESERVED) == 0));
+    let no_bad_flags = (src_vt & (VT_VECTOR | VT_RESERVED)) == 0;
+    let valid_base = base > VT_NULL && base != 15 && base < VT_VOID;
+    let valid_byref = no_bad_flags
+        && ((src_vt & VT_ARRAY != 0 && (valid_base || base == VT_RECORD))
+            || src_vt == (VT_RECORD | VT_BYREF)
+            || valid_base);
     if !valid_byref {
         return E_INVALIDARG;
     }

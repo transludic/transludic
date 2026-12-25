@@ -852,11 +852,19 @@ pub fn stg_create_storage_ex(
         return STG_E_INVALIDPARAMETER;
     }
     if pStgOptions != 0 {
-        let sector_size = crate::guest::user_bytes(&ctx.memory, pStgOptions.wrapping_add(4), 4)
+        let sector_size = pStgOptions
+            .checked_add(4)
+            .and_then(|addr| crate::guest::user_bytes(&ctx.memory, addr, 4))
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
             .map(u32::from_le_bytes);
         match sector_size {
-            Some(512) | Some(4096) => {}
+            Some(512) => {}
+            Some(4096) => {
+                crate::faked::faked!(
+                    "ole32",
+                    "StgCreateStorageEx: ulSectorSize=4096 accepted but v3 512-byte sectors are used"
+                );
+            }
             _ => return STG_E_INVALIDPARAMETER,
         }
     }

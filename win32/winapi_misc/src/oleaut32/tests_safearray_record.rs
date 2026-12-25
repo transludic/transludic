@@ -157,6 +157,16 @@ fn vt_record_create_put_get_copy_destroy() {
             assert_eq!(SafeArrayDestroy(&mut ctx, sav), S_OK);
             assert_eq!(state.borrow().clear_calls.len(), 3);
             assert_eq!(state.borrow().refs, 1);
+
+            // SafeArrayDestroyDescriptor on a VT_RECORD vector must call RecordClear on every
+            // element BEFORE releasing IRecordInfo.
+            state.borrow_mut().clear_calls.clear();
+            let sav2 = SafeArrayCreateVectorEx(&mut ctx, VT_RECORD, 0, 3, irec);
+            assert_ne!(sav2, 0);
+            assert_eq!(state.borrow().refs, 2);
+            assert_eq!(SafeArrayDestroyDescriptor(&mut ctx, sav2), S_OK);
+            assert_eq!(state.borrow().clear_calls.len(), 3);
+            assert_eq!(state.borrow().refs, 1);
         },
     );
 }

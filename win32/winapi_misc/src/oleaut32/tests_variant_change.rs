@@ -20,6 +20,7 @@ const VT_BSTR: u16 = 8;
 const VT_ERROR: u16 = 10;
 const VT_BOOL: u16 = 11;
 const VT_VARIANT: u16 = 12;
+const VT_DECIMAL: u16 = 14;
 const VT_I1: u16 = 16;
 const VT_UI1: u16 = 17;
 const VT_I8: u16 = 20;
@@ -271,6 +272,29 @@ fn adversarial_and_boundary_coercions() {
                 VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_NULL),
                 DISP_E_TYPEMISMATCH
             );
+
+            // VT_DECIMAL | VT_BYREF must stamp VT_DECIMAL into dereferenced bytes regardless
+            // of DECIMAL.wReserved (0 or garbage like 0x1234).
+            let dec_addr = 0x2600u32;
+            for reserved in [0u16, 0x1234u16] {
+                ctx.memory.write::<[u32; 4]>(dec_addr, [0; 4]);
+                ctx.memory.write::<u16>(dec_addr, reserved);
+                ctx.memory.write::<u64>(dec_addr.wrapping_add(8), 42);
+                ctx.memory
+                    .write::<[u32; 4]>(VAL, [u32::from(VT_DECIMAL | VT_BYREF), 0, dec_addr, 0]);
+                ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_DECIMAL),
+                    S_OK
+                );
+                assert_eq!(ctx.memory.read::<u16>(OUT), VT_DECIMAL);
+                assert_eq!(ctx.memory.read::<u64>(OUT.wrapping_add(8)), 42);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_EMPTY),
+                    S_OK
+                );
+                assert_eq!(ctx.memory.read::<u16>(OUT), VT_EMPTY);
+            }
         },
     );
 }

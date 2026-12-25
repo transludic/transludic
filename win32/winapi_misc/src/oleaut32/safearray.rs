@@ -338,13 +338,13 @@ pub(super) fn destroy_descriptor(ctx: &mut Context, call: &str, psa: u32, d: Des
     if d.locks != 0 {
         return DISP_E_ARRAYISLOCKED;
     }
+    if d.features & FADF_CREATEVECTOR != 0 {
+        clear_elements(ctx, call, psa, d, 0);
+    }
     if d.features & FADF_RECORD != 0 {
         // Wine: SafeArraySetRecordInfo(psa, NULL), releasing the IRecordInfo at psa-4 (only
         // one SafeArraySetRecordInfo stored there, record_info).
         SafeArraySetRecordInfo(ctx, psa, 0);
-    }
-    if d.features & FADF_CREATEVECTOR != 0 {
-        clear_elements(ctx, call, psa, d, 0);
     }
     free(ctx, psa.wrapping_sub(HIDDEN));
     S_OK
