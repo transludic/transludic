@@ -437,7 +437,7 @@ pub fn make_current(current: bool) {
 /// wglMakeCurrent with owning thread ID tracking (Wine: ERROR_BUSY if another thread holds it).
 pub fn make_current_on(current: bool, tid: u32) {
     let was = ACTIVE.with(|a| a.get());
-    let current = current && FRONT.lock().unwrap().is_some();
+    let current = current && FRONT.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     ACTIVE.with(|a| a.set(current));
     if current {
         OWNER_TID.store(tid, std::sync::atomic::Ordering::Release);
@@ -882,7 +882,11 @@ impl Front {
                 return None;
             }
         };
-        let px_bytes = if ty == 0x8367 { 4 } else { comps * bpc };
+        let px_bytes = if ty == 0x8367 {
+            4
+        } else {
+            comps.saturating_mul(bpc)
+        };
         let [align, row_len, skip_px, skip_rows] = self.st.unpack;
         let swap = self.st.unpack_swap_bytes;
         let align = align.max(1) as u32;
@@ -921,9 +925,9 @@ impl Front {
                         let o = k.saturating_mul(4);
                         let mut b = [
                             p.get(o).copied().unwrap_or(0),
-                            p.get(o + 1).copied().unwrap_or(0),
-                            p.get(o + 2).copied().unwrap_or(0),
-                            p.get(o + 3).copied().unwrap_or(0),
+                            p.get(o.saturating_add(1)).copied().unwrap_or(0),
+                            p.get(o.saturating_add(2)).copied().unwrap_or(0),
+                            p.get(o.saturating_add(3)).copied().unwrap_or(0),
                         ];
                         if swap {
                             b.reverse();
@@ -948,7 +952,9 @@ impl Front {
                 let dst_off =
                     ((y as usize).saturating_mul(w as usize).saturating_add(x)).saturating_mul(4);
                 if let Some(dst) = out.get_mut(dst_off..dst_off.saturating_add(4)) {
-                    dst.copy_from_slice(&rgba);
+                    for (d, s) in dst.iter_mut().zip(rgba) {
+                        *d = s;
+                    }
                 }
             }
         }
@@ -961,7 +967,9 @@ impl Front {
         }
         let mut out = Vec::with_capacity(raw.len());
         for px in raw.chunks_exact(4) {
-            let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
+            let &[r, g, b, a] = px else {
+                continue;
+            };
             let o = match base {
                 Base::Rgba => [r, g, b, a],
                 Base::Rgb => [r, g, b, 255],
@@ -1064,7 +1072,10 @@ impl Front {
         };
         // The region must lie inside a level the texture has (offsets come as signed ints).
         let (lw, lh) = ((t.w >> level.min(31)).max(1), (t.h >> level.min(31)).max(1));
-        if level >= t.levels || x as u64 + w as u64 > lw as u64 || y as u64 + h as u64 > lh as u64 {
+        if level >= t.levels
+            || (x as u64).saturating_add(w as u64) > lw as u64
+            || (y as u64).saturating_add(h as u64) > lh as u64
+        {
             self.set_error(0x0501); // INVALID_VALUE
             return;
         }
@@ -1080,7 +1091,7 @@ impl Front {
         }
         self.core.emit_bytes(
             Op::WriteTexture,
-            &[tex, level, layer, x, y, w, h, 1, w * 4, h],
+            &[tex, level, layer, x, y, w, h, 1, w.saturating_mul(4), h],
             &data,
         );
         self.core.count_write(data.len());
@@ -1231,9 +1242,9 @@ impl Front {
             return;
         };
         let block = if kind == 1 { 8 } else { 16 };
-        let pitch = (w.div_ceil(4) * block) as usize;
+        let pitch = (w.div_ceil(4).saturating_mul(block)) as usize;
         // BC needs level 0 in whole blocks; small levels of a block texture stay BC.
-        let (lw0, lh0) = (w << level, h << level);
+        let (lw0, lh0) = (w << level.min(31), h << level.min(31));
         if self.bc && lw0 % 4 == 0 && lh0 % 4 == 0 {
             self.define_level(
                 target,
@@ -1249,7 +1260,9 @@ impl Front {
             let mut rgba = format::decode_dxt(src, pitch, w, h, conv);
             if internal == e::DXT1_RGB {
                 for p in rgba.chunks_exact_mut(4) {
-                    p[3] = 255;
+                    if let Some(a) = p.get_mut(3) {
+                        *a = 255;
+                    }
                 }
             }
             self.define_level(

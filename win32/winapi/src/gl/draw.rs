@@ -45,15 +45,19 @@ impl SavedListDraw {
     fn arb_attr(&self, n: u32) -> Option<&[[f32; 4]]> {
         let i = (n as usize) & 15;
         if self.generic_mask & (1u16 << i) != 0 {
-            return Some(&self.generics[i]);
+            return self.generics.get(i).map(Vec::as_slice);
         }
         match n {
             0 if self.has_vertex => Some(&self.positions),
             2 if self.has_normal => Some(&self.normals),
             3 if self.has_color => Some(&self.colors),
             8..=15 => {
-                let u = n as usize - 8;
-                (self.texcoord_mask & (1u8 << u) != 0).then_some(&self.texcoords[u])
+                let u = (n as usize).saturating_sub(8);
+                if self.texcoord_mask & (1u8 << u) != 0 {
+                    self.texcoords.get(u).map(Vec::as_slice)
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -278,18 +282,32 @@ pub(crate) fn topology(mode: u32, n: usize, flat: bool) -> (u8, Option<Vec<u32>>
             }
             e::QUADS => {
                 let mut v = Vec::new();
-                for q in 0..n32 / 4 {
-                    let b = q * 4;
-                    v.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+                for q in 0..(n32 >> 2) {
+                    let b = q.saturating_mul(4);
+                    v.extend_from_slice(&[
+                        b,
+                        b.saturating_add(1),
+                        b.saturating_add(2),
+                        b,
+                        b.saturating_add(2),
+                        b.saturating_add(3),
+                    ]);
                 }
                 (3, Some(v))
             }
             e::QUAD_STRIP => {
                 let mut v = Vec::new();
-                let mut i = 0;
-                while i + 3 < n32 {
-                    v.extend_from_slice(&[i, i + 1, i + 3, i, i + 3, i + 2]);
-                    i += 2;
+                let mut i = 0u32;
+                while i.saturating_add(3) < n32 {
+                    v.extend_from_slice(&[
+                        i,
+                        i.saturating_add(1),
+                        i.saturating_add(3),
+                        i,
+                        i.saturating_add(3),
+                        i.saturating_add(2),
+                    ]);
+                    i = i.saturating_add(2);
                 }
                 (3, Some(v))
             }
@@ -297,7 +315,7 @@ pub(crate) fn topology(mode: u32, n: usize, flat: bool) -> (u8, Option<Vec<u32>>
             _ => {
                 let mut v = Vec::new();
                 for i in 1..n32.saturating_sub(1) {
-                    v.extend_from_slice(&[0, i, i + 1]);
+                    v.extend_from_slice(&[0, i, i.saturating_add(1)]);
                 }
                 (3, Some(v))
             }
@@ -307,16 +325,16 @@ pub(crate) fn topology(mode: u32, n: usize, flat: bool) -> (u8, Option<Vec<u32>>
         e::POINTS => (0, None),
         e::LINES => {
             let mut v = Vec::with_capacity(n & !1);
-            for i in 0..n32 / 2 {
-                let b = i * 2;
-                v.extend_from_slice(&[b + 1, b]);
+            for i in 0..(n32 >> 1) {
+                let b = i.saturating_mul(2);
+                v.extend_from_slice(&[b.saturating_add(1), b]);
             }
             (1, Some(v))
         }
         e::LINE_STRIP => {
             let mut v = Vec::with_capacity(n.saturating_sub(1).saturating_mul(2));
             for i in 0..n32.saturating_sub(1) {
-                v.extend_from_slice(&[i + 1, i]);
+                v.extend_from_slice(&[i.saturating_add(1), i]);
             }
             (1, Some(v))
         }
@@ -325,18 +343,18 @@ pub(crate) fn topology(mode: u32, n: usize, flat: bool) -> (u8, Option<Vec<u32>>
             if n32 >= 2 {
                 v.reserve(n.saturating_mul(2));
                 for i in 0..n32.saturating_sub(1) {
-                    v.extend_from_slice(&[i + 1, i]);
+                    v.extend_from_slice(&[i.saturating_add(1), i]);
                 }
-                v.extend_from_slice(&[0, n32 - 1]);
+                v.extend_from_slice(&[0, n32.saturating_sub(1)]);
             }
             (1, Some(v))
         }
         e::TRIANGLES => {
-            let tris = n32 / 3;
-            let mut v = Vec::with_capacity((tris * 3) as usize);
+            let tris = n32.checked_div(3).unwrap_or(0);
+            let mut v = Vec::with_capacity((tris.saturating_mul(3)) as usize);
             for t in 0..tris {
-                let b = t * 3;
-                v.extend_from_slice(&[b + 2, b, b + 1]);
+                let b = t.saturating_mul(3);
+                v.extend_from_slice(&[b.saturating_add(2), b, b.saturating_add(1)]);
             }
             (3, Some(v))
         }
@@ -344,9 +362,9 @@ pub(crate) fn topology(mode: u32, n: usize, flat: bool) -> (u8, Option<Vec<u32>>
             let mut v = Vec::with_capacity(n.saturating_sub(2).saturating_mul(3));
             for i in 0..n32.saturating_sub(2) {
                 if i & 1 == 0 {
-                    v.extend_from_slice(&[i + 2, i, i + 1]);
+                    v.extend_from_slice(&[i.saturating_add(2), i, i.saturating_add(1)]);
                 } else {
-                    v.extend_from_slice(&[i + 2, i + 1, i]);
+                    v.extend_from_slice(&[i.saturating_add(2), i.saturating_add(1), i]);
                 }
             }
             (3, Some(v))
@@ -354,27 +372,41 @@ pub(crate) fn topology(mode: u32, n: usize, flat: bool) -> (u8, Option<Vec<u32>>
         e::TRIANGLE_FAN => {
             let mut v = Vec::with_capacity(n.saturating_sub(2).saturating_mul(3));
             for i in 1..n32.saturating_sub(1) {
-                v.extend_from_slice(&[i + 1, 0, i]);
+                v.extend_from_slice(&[i.saturating_add(1), 0, i]);
             }
             (3, Some(v))
         }
         e::QUADS => {
-            let qs = n32 / 4;
-            let mut v = Vec::with_capacity((qs * 6) as usize);
+            let qs = n32 >> 2;
+            let mut v = Vec::with_capacity((qs.saturating_mul(6)) as usize);
             for q in 0..qs {
-                let b = q * 4;
+                let b = q.saturating_mul(4);
                 // Diagonal b+3 -> b+1 keeps winding and puts provoking vertex b+3 first.
-                v.extend_from_slice(&[b + 3, b, b + 1, b + 3, b + 1, b + 2]);
+                v.extend_from_slice(&[
+                    b.saturating_add(3),
+                    b,
+                    b.saturating_add(1),
+                    b.saturating_add(3),
+                    b.saturating_add(1),
+                    b.saturating_add(2),
+                ]);
             }
             (3, Some(v))
         }
         e::QUAD_STRIP => {
             let mut v = Vec::new();
-            let mut i = 0;
-            while i + 3 < n32 {
+            let mut i = 0u32;
+            while i.saturating_add(3) < n32 {
                 // Cyclic rotations of (i, i+1, i+3) and (i, i+3, i+2) putting i+3 first.
-                v.extend_from_slice(&[i + 3, i, i + 1, i + 3, i + 2, i]);
-                i += 2;
+                v.extend_from_slice(&[
+                    i.saturating_add(3),
+                    i,
+                    i.saturating_add(1),
+                    i.saturating_add(3),
+                    i.saturating_add(2),
+                    i,
+                ]);
+                i = i.saturating_add(2);
             }
             (3, Some(v))
         }
@@ -382,7 +414,7 @@ pub(crate) fn topology(mode: u32, n: usize, flat: bool) -> (u8, Option<Vec<u32>>
         _ => {
             let mut v = Vec::with_capacity(n.saturating_sub(2).saturating_mul(3));
             for i in 1..n32.saturating_sub(1) {
-                v.extend_from_slice(&[0, i, i + 1]);
+                v.extend_from_slice(&[0, i, i.saturating_add(1)]);
             }
             (3, Some(v))
         }
@@ -848,19 +880,19 @@ impl Front {
             saved.normals = collect_array(&self.st.normal_array, [0.0, 0.0, 1.0, 1.0]);
         }
         for u in 0..UNITS {
-            if let Some(ta) = self.st.texcoord.get(u)
+            if let (Some(ta), Some(slot)) = (self.st.texcoord.get(u), saved.texcoords.get_mut(u))
                 && ta.enabled
             {
                 saved.texcoord_mask |= 1u8 << u;
-                saved.texcoords[u] = collect_array(ta, [0.0, 0.0, 0.0, 1.0]);
+                *slot = collect_array(ta, [0.0, 0.0, 0.0, 1.0]);
             }
         }
         for i in 0..16 {
-            if let Some(ga) = self.st.generic.get(i)
+            if let (Some(ga), Some(slot)) = (self.st.generic.get(i), saved.generics.get_mut(i))
                 && ga.enabled
             {
                 saved.generic_mask |= 1u16 << i;
-                saved.generics[i] = collect_array(ga, [0.0, 0.0, 0.0, 1.0]);
+                *slot = collect_array(ga, [0.0, 0.0, 0.0, 1.0]);
             }
         }
         saved
@@ -1444,8 +1476,11 @@ impl Front {
                         }
                         for u in 0..UNITS {
                             if units & (1 << u) != 0 {
-                                k.arrays |= 1 << (8 + u);
-                                inputs.push((8 + u as u32, Src::Imm(12 + 4 * u)));
+                                k.arrays |= 1u32 << 8u32.saturating_add(u as u32);
+                                inputs.push((
+                                    8u32.saturating_add(u as u32),
+                                    Src::Imm(12usize.saturating_add(4usize.saturating_mul(u))),
+                                ));
                             }
                         }
                     }
@@ -1463,9 +1498,12 @@ impl Front {
                             inputs.push((2, Src::Saved(&s.normals)));
                         }
                         for u in 0..UNITS {
-                            if units & (1 << u) != 0 && s.texcoord_mask & (1u8 << u) != 0 {
-                                k.arrays |= 1 << (8 + u);
-                                inputs.push((8 + u as u32, Src::Saved(&s.texcoords[u])));
+                            if units & (1 << u) != 0
+                                && s.texcoord_mask & (1u8 << u) != 0
+                                && let Some(tc) = s.texcoords.get(u)
+                            {
+                                k.arrays |= 1u32 << 8u32.saturating_add(u as u32);
+                                inputs.push((8u32.saturating_add(u as u32), Src::Saved(tc)));
                             }
                         }
                     }
@@ -1517,11 +1555,13 @@ impl Front {
         let mut feeds: Vec<(u32, Feed)> = Vec::new();
         if direct {
             for &(loc, s) in &inputs {
-                let Src::Array(a) = s else { unreachable!() };
+                let Src::Array(a) = s else { continue };
                 let Some(h) = self.gpu_buffer(a.buffer) else {
                     return;
                 };
-                let (f, _) = direct_format(&a).unwrap();
+                let Some((f, _)) = direct_format(&a) else {
+                    return;
+                };
                 feeds.push((loc, Feed::Gpu(h, a.ptr, a.stride(), f)));
             }
         } else {
@@ -1530,9 +1570,9 @@ impl Front {
                 let fmt = match s {
                     Src::Imm(off) => {
                         let DrawSource::Imm(verts) = source else {
-                            unreachable!()
+                            continue;
                         };
-                        out.reserve(nverts as usize * 16);
+                        out.reserve((nverts as usize).saturating_mul(16));
                         for v in vmin..=vmax {
                             if let Some(vert) = verts.get(v as usize)
                                 && let Some(slice) = vert.get(off..off.saturating_add(4))
@@ -1647,17 +1687,18 @@ impl Front {
                 3 => (3, 0),
                 _ => (2, 2),
             };
+            let align_step = |n: usize| n.checked_div(step).unwrap_or(0).saturating_mul(step);
             if direct {
                 if let Some(ix) = elems.as_deref() {
-                    let budget = (SCRATCH_BYTES as usize / 2) / 4;
-                    let body = budget.saturating_sub(overlap) / step * step;
+                    let budget = (SCRATCH_BYTES as usize) >> 3;
+                    let body = align_step(budget.saturating_sub(overlap));
                     let cap = body.max(step).saturating_add(overlap);
                     let mut off = 0usize;
                     while off.saturating_add(overlap) < ix.len() {
                         let raw_end = off.saturating_add(cap).min(ix.len());
-                        let usable = overlap.saturating_add(
-                            raw_end.saturating_sub(off).saturating_sub(overlap) / step * step,
-                        );
+                        let usable = overlap.saturating_add(align_step(
+                            raw_end.saturating_sub(off).saturating_sub(overlap),
+                        ));
                         if usable <= overlap {
                             break;
                         }
@@ -1695,18 +1736,20 @@ impl Front {
                 })
                 .sum::<usize>()
                 .max(1);
-            let max_verts =
-                ((SCRATCH_BYTES as usize / 2) / bytes_per_vert).max(step.saturating_add(overlap));
-            let body = max_verts.saturating_sub(overlap) / step * step;
+            let max_verts = ((SCRATCH_BYTES as usize) >> 1)
+                .checked_div(bytes_per_vert)
+                .unwrap_or(1)
+                .max(step.saturating_add(overlap));
+            let body = align_step(max_verts.saturating_sub(overlap));
             let cap = body.max(step).saturating_add(overlap);
             match elems.as_deref() {
                 Some(ix) => {
                     let mut off = 0usize;
                     while off.saturating_add(overlap) < ix.len() {
                         let raw_end = off.saturating_add(cap).min(ix.len());
-                        let usable = overlap.saturating_add(
-                            raw_end.saturating_sub(off).saturating_sub(overlap) / step * step,
-                        );
+                        let usable = overlap.saturating_add(align_step(
+                            raw_end.saturating_sub(off).saturating_sub(overlap),
+                        ));
                         if usable <= overlap {
                             break;
                         }
@@ -1760,9 +1803,9 @@ impl Front {
                     let mut off = 0usize;
                     while off.saturating_add(overlap) < total {
                         let raw_end = off.saturating_add(cap).min(total);
-                        let usable = overlap.saturating_add(
-                            raw_end.saturating_sub(off).saturating_sub(overlap) / step * step,
-                        );
+                        let usable = overlap.saturating_add(align_step(
+                            raw_end.saturating_sub(off).saturating_sub(overlap),
+                        ));
                         if usable <= overlap {
                             break;
                         }
@@ -1873,8 +1916,14 @@ impl Front {
         };
         for (h, stride, ptr, loc, fmt) in gpu {
             match slots.last_mut() {
-                Some(s) if s.0 == h && s.2 == stride && ptr - s.1 + fsize(fmt) <= stride => {
-                    s.3.push((loc, fmt, ptr - s.1));
+                Some(s)
+                    if s.0 == h
+                        && s.2 == stride
+                        && ptr
+                            .checked_sub(s.1)
+                            .is_some_and(|off| off.saturating_add(fsize(fmt)) <= stride) =>
+                {
+                    s.3.push((loc, fmt, ptr.saturating_sub(s.1)));
                 }
                 _ => slots.push((h, ptr, stride, vec![(loc, fmt, 0)])),
             }
@@ -1884,7 +1933,11 @@ impl Front {
             return;
         }
         // Copied vertices start at vmin; buffer objects at vertex 0.
-        let base_vertex: i32 = if direct { 0 } else { -(vmin as i32) };
+        let base_vertex: i32 = if direct {
+            0
+        } else {
+            (vmin as i32).wrapping_neg()
+        };
 
         // ---- Shaders.
         let Some(vsm) = self.module(vs_key.clone()) else {
@@ -1915,7 +1968,14 @@ impl Front {
                         if !e.is_empty() {
                             e.push(',');
                         }
-                        let _ = write!(e, "[{},{}],[{},{}]", 2 * t.0, t.2, 2 * t.0 + 1, t.3);
+                        let _ = write!(
+                            e,
+                            "[{},{}],[{},{}]",
+                            t.0.saturating_mul(2),
+                            t.2,
+                            t.0.saturating_mul(2).saturating_add(1),
+                            t.3
+                        );
                     }
                     let b = self.core.rec.create(
                         K::BindGroup,
@@ -1992,7 +2052,7 @@ impl Front {
             buffers: slots.iter().map(|s| (s.2, s.3.clone())).collect(),
             topology: topo,
             strip: if indexed && matches!(topo, 2 | 4) {
-                1 + wide as u8
+                1u8.saturating_add(wide as u8)
             } else {
                 0
             },
@@ -2015,14 +2075,14 @@ impl Front {
             self.core.emit(Op::SetPipeline, &[p]);
             self.core.cur.pipeline = p;
             if let Some(s) = self.core.stats.as_mut() {
-                s.pipelines += 1;
+                s.pipelines = s.pipelines.saturating_add(1);
             }
         }
         if bg1 != 0 && self.core.cur.bg1 != bg1 {
             self.core.emit(Op::SetBindGroup, &[1, bg1]);
             self.core.cur.bg1 = bg1;
             if let Some(s) = self.core.stats.as_mut() {
-                s.bind_groups += 1;
+                s.bind_groups = s.bind_groups.saturating_add(1);
             }
         }
         if stencil.is_some() {
@@ -2057,24 +2117,31 @@ impl Front {
         for (k, s) in slots.iter().enumerate() {
             self.core.set_vb(k, s.0, s.1);
             if s.0 != self.core.scratch_buf {
-                let (lo, hi) = (s.1 + vmin * s.2, s.1 + (vmax + 1) * s.2);
+                let (lo, hi) = (
+                    s.1.saturating_add(vmin.saturating_mul(s.2)),
+                    s.1.saturating_add(vmax.saturating_add(1).saturating_mul(s.2)),
+                );
                 self.core.drawn.entry(s.0).or_default().push((lo, hi));
             }
         }
 
         // ---- Constant blocks.
         let mut vb = vec![[0u32; 4]; vs_size as usize];
-        vb[0] = bits4(pf);
+        if let Some(slot) = vb.get_mut(0) {
+            *slot = bits4(pf);
+        }
         match vs_key {
             ModKey::FfpVs(_) => self.ffp_vs_block(&mut vb),
             ModKey::ArbVs(p, _, _) => {
                 for (k, &n) in missing.iter().enumerate() {
-                    if let Some(r) = vb.get_mut(1 + k) {
+                    if let Some(r) = vb.get_mut(1usize.saturating_add(k)) {
                         *r = bits4(self.current(n));
                     }
                 }
-                let consts = self.programs[p].parsed.as_ref().unwrap().consts.clone();
-                self.arb_consts(&consts, *p, false, &mut vb, vs_at);
+                if let Some(parsed) = self.programs.get(p).and_then(|pr| pr.parsed.as_ref()) {
+                    let consts = parsed.consts.clone();
+                    self.arb_consts(&consts, *p, false, &mut vb, vs_at);
+                }
             }
             _ => {}
         }
@@ -2129,8 +2196,10 @@ impl Front {
                 }
             }
             ModKey::ArbFs(p, _, _) => {
-                let consts = self.programs[p].parsed.as_ref().unwrap().consts.clone();
-                self.arb_consts(&consts, *p, true, &mut pb, fs_at);
+                if let Some(parsed) = self.programs.get(p).and_then(|pr| pr.parsed.as_ref()) {
+                    let consts = parsed.consts.clone();
+                    self.arb_consts(&consts, *p, true, &mut pb, fs_at);
+                }
             }
             _ => {}
         }
@@ -2139,9 +2208,9 @@ impl Front {
         let did = self.core.hd.len() as u32;
         self.core.hd.push([vbase, pbase, 0, 0]);
         if let Some(s) = self.core.stats.as_mut() {
-            s.draws += 1;
+            s.draws = s.draws.saturating_add(1);
         }
-        self.draws += 1;
+        self.draws = self.draws.saturating_add(1);
 
         // ---- The draw.
         match elems {
@@ -2165,7 +2234,7 @@ impl Front {
                     .draw_now(true, ix.len() as u32, 0, base_vertex, did);
             }
             None => {
-                let first = (first as i32 + base_vertex) as u32;
+                let first = (first as i32).wrapping_add(base_vertex) as u32;
                 self.core.draw_now(false, count, first, 0, did);
             }
         }

@@ -305,6 +305,7 @@ pub fn glDisable(_ctx: &mut Context, cap: u32) {
 
 // ---- Attribute stacks (GL 1.5 spec 6.1.15; Mesa: main/attrib.c).
 
+/// Mesa: main/attrib.c _mesa_PushAttrib (GL 1.5 spec 6.1.15).
 pub fn glPushAttrib(_ctx: &mut Context, mask: u32) {
     let list_base = crate::opengl32::list::base();
     w(|f| {
@@ -317,6 +318,7 @@ pub fn glPushAttrib(_ctx: &mut Context, mask: u32) {
     });
 }
 
+/// Mesa: main/attrib.c _mesa_PopAttrib (GL 1.5 spec 6.1.15).
 pub fn glPopAttrib(_ctx: &mut Context) {
     let restored_list_base = with(|f| match f.st.attrib_stack.pop() {
         Some(saved) => saved.restore(&mut f.st),
@@ -331,6 +333,7 @@ pub fn glPopAttrib(_ctx: &mut Context) {
     }
 }
 
+/// Mesa: main/attrib.c _mesa_PushClientAttrib (GL 1.5 spec 6.1.15).
 pub fn glPushClientAttrib(_ctx: &mut Context, mask: u32) {
     w(|f| {
         if f.st.client_attrib_stack.len() >= super::attrib::MAX_CLIENT_ATTRIB_STACK_DEPTH {
@@ -342,6 +345,7 @@ pub fn glPushClientAttrib(_ctx: &mut Context, mask: u32) {
     });
 }
 
+/// Mesa: main/attrib.c _mesa_PopClientAttrib (GL 1.5 spec 6.1.15).
 pub fn glPopClientAttrib(_ctx: &mut Context) {
     w(|f| match f.st.client_attrib_stack.pop() {
         Some(saved) => saved.restore(&mut f.st),
@@ -1132,7 +1136,7 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: u32, count: u32) {
 }
 
 /// Snapshot enabled client arrays for `glDrawArrays` during display-list compilation
-/// (GL 1.5 spec 5.4; Mesa `main/dlist.c` `save_DrawArrays`). Validation errors are returned
+/// (GL 1.5 spec 5.4; Mesa: main/dlist.c save_DrawArrays). Validation errors are returned
 /// as `Err(gl_error)` to be raised when the list executes.
 pub fn snapshot_list_arrays(
     ctx: &Context,
@@ -1158,7 +1162,7 @@ pub fn snapshot_list_arrays(
 }
 
 /// Snapshot enabled client arrays for `glDrawElements` during display-list compilation
-/// (GL 1.5 spec 5.4; Mesa `main/dlist.c` `save_DrawElements`).
+/// (GL 1.5 spec 5.4; Mesa: main/dlist.c save_DrawElements).
 pub fn snapshot_list_elements(
     ctx: &Context,
     mode: u32,
@@ -1227,7 +1231,8 @@ pub fn snapshot_list_elements(
     .unwrap_or_default())
 }
 
-/// Snapshot enabled client arrays for `glDrawRangeElements` during display-list compilation.
+/// Snapshot enabled client arrays for `glDrawRangeElements` during display-list compilation
+/// (Mesa: main/dlist.c save_DrawRangeElements).
 pub fn snapshot_list_range_elements(
     ctx: &Context,
     mode: u32,
@@ -1243,7 +1248,7 @@ pub fn snapshot_list_range_elements(
     snapshot_list_elements(ctx, mode, count, ty, ptr)
 }
 
-/// Snapshot `glMultiDrawArrays` for display-list compilation (GL 1.5 spec 5.4).
+/// Snapshot `glMultiDrawArrays` for display-list compilation (GL 1.5 spec 5.4; Mesa: main/dlist.c).
 pub fn snapshot_list_multi_arrays(
     ctx: &Context,
     mode: u32,
@@ -1292,7 +1297,7 @@ pub fn snapshot_list_multi_arrays(
     Ok(draws)
 }
 
-/// Snapshot `glMultiDrawElements` for display-list compilation (GL 1.5 spec 5.4).
+/// Snapshot `glMultiDrawElements` for display-list compilation (GL 1.5 spec 5.4; Mesa: main/dlist.c).
 pub fn snapshot_list_multi_elements(
     ctx: &Context,
     mode: u32,
@@ -1342,7 +1347,8 @@ pub fn snapshot_list_multi_elements(
     Ok(draws)
 }
 
-/// Replay a snapshotted enabled-array draw (or deferred validation error) from a display list.
+/// Replay a snapshotted enabled-array draw (or deferred validation error) from a display list
+/// (Mesa: main/dlist.c execute_list).
 pub fn draw_saved_list(ctx: &mut Context, mode: u32, saved: &Result<SavedListDraw, u32>) {
     match saved {
         Ok(s) => w(|f| f.draw_saved_list(&ctx.memory, mode, s)),
@@ -1350,7 +1356,7 @@ pub fn draw_saved_list(ctx: &mut Context, mode: u32, saved: &Result<SavedListDra
     }
 }
 
-/// Replay a snapshotted multi-draw from a display list.
+/// Replay a snapshotted multi-draw from a display list (Mesa: main/dlist.c execute_list).
 pub fn draw_saved_multi_list(
     ctx: &mut Context,
     mode: u32,
@@ -1369,6 +1375,7 @@ pub fn draw_saved_multi_list(
 pub fn glDrawElements(ctx: &mut Context, mode: u32, count: u32, ty: u32, indices: u32) {
     w(|f| f.draw_elements(&ctx.memory, mode, count, ty, indices))
 }
+/// Mesa: main/draw.c _mesa_DrawRangeElements.
 pub fn glDrawRangeElementsEXT(
     ctx: &mut Context,
     mode: u32,
@@ -1537,7 +1544,9 @@ pub fn glDeleteTextures(ctx: &mut Context, n: u32, textures: u32) {
         let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 4) else {
             return crate::guest::bad_pointer("glDeleteTextures", at);
         };
-        names.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        if let &[b0, b1, b2, b3] = b {
+            names.push(u32::from_le_bytes([b0, b1, b2, b3]));
+        }
     }
     w(|f| {
         for k in names {
@@ -1573,6 +1582,7 @@ pub fn glTexParameterf(_ctx: &mut Context, target: u32, pname: u32, param: f32) 
 pub fn glTexParameteri(_ctx: &mut Context, target: u32, pname: u32, param: u32) {
     w(|f| f.tex_parameter(target, pname, param as i32 as f32))
 }
+/// Mesa: main/texparam.c _mesa_TexParameterfv.
 pub fn glTexParameterfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if pname == 0x1004 {
         let c = f4(ctx, params);
@@ -1581,6 +1591,7 @@ pub fn glTexParameterfv(ctx: &mut Context, target: u32, pname: u32, params: u32)
     let v = ctx.memory.read::<f32>(params);
     w(|f| f.tex_parameter(target, pname, v))
 }
+/// Mesa: main/texparam.c _mesa_TexParameteriv.
 pub fn glTexParameteriv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if pname == 0x1004 {
         let c: [f32; 4] = std::array::from_fn(|i| {
@@ -1593,12 +1604,13 @@ pub fn glTexParameteriv(ctx: &mut Context, target: u32, pname: u32, params: u32)
     let v = ctx.memory.read::<i32>(params);
     w(|f| f.tex_parameter(target, pname, v as f32))
 }
+/// Mesa: main/dlist.c save_TexParameterfv (border color snapshot replay).
 pub fn tex_parameter_border(target: u32, color: [f32; 4]) {
     w(|f| f.tex_border_color(target, color));
 }
 
 /// Snapshot raw unpacked RGBA8 pixel bytes at display-list compile time respecting current
-/// `GL_UNPACK_*` state (GL 1.5 spec 5.4; Mesa `main/dlist.c`).
+/// `GL_UNPACK_*` state (GL 1.5 spec 5.4; Mesa: main/dlist.c).
 pub fn snapshot_tex_rgba(
     ctx: &Context,
     w: u32,
@@ -1615,6 +1627,7 @@ pub fn snapshot_tex_rgba(
     with(|f| f.unpack_rgba_raw(&ctx.memory, pixels, w, rows, format, ty)).flatten()
 }
 
+/// Mesa: main/dlist.c save_TexImage2D / save_TexImage3D replay.
 #[allow(clippy::too_many_arguments)]
 pub fn tex_image_rgba(
     target: u32,
@@ -1628,6 +1641,7 @@ pub fn tex_image_rgba(
     w(|f| f.tex_image_rgba(target, level, internal, width, height, depth, raw_rgba));
 }
 
+/// Mesa: main/dlist.c save_TexSubImage2D replay.
 #[allow(clippy::too_many_arguments)]
 pub fn tex_sub_image_rgba(
     target: u32,
@@ -1641,6 +1655,7 @@ pub fn tex_sub_image_rgba(
     w(|f| f.tex_sub_image_rgba(target, level, x, y, width, height, raw_rgba));
 }
 
+/// Mesa: main/dlist.c save_TexSubImage3D replay.
 #[allow(clippy::too_many_arguments)]
 pub fn tex_sub_image_3d_rgba(
     target: u32,
@@ -1656,6 +1671,7 @@ pub fn tex_sub_image_3d_rgba(
     w(|f| f.tex_sub_image_3d_rgba(target, level, x, y, z, width, height, depth, raw_rgba));
 }
 
+/// Mesa: main/dlist.c save_CompressedTexImage2DARB replay.
 #[allow(clippy::too_many_arguments)]
 pub fn compressed_tex_image_bytes(
     target: u32,
@@ -1854,6 +1870,7 @@ pub fn glCopyTexSubImage2D(
         )
     })
 }
+/// Mesa: main/texparam.c _mesa_GetTexParameterfv.
 pub fn glGetTexParameterfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     let Some(vals) = with(|f| f.get_tex_parameter(target, pname)).flatten() else {
         return;
@@ -1868,6 +1885,7 @@ pub fn glGetTexParameterfv(ctx: &mut Context, target: u32, pname: u32, params: u
         }
     }
 }
+/// Mesa: main/texparam.c _mesa_GetTexParameteriv.
 pub fn glGetTexParameteriv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     let Some(vals) = with(|f| f.get_tex_parameter(target, pname)).flatten() else {
         return;
@@ -2217,7 +2235,9 @@ pub fn glDeleteBuffersARB(ctx: &mut Context, n: u32, buffers: u32) {
         let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 4) else {
             return crate::guest::bad_pointer("glDeleteBuffersARB", at);
         };
-        names.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        if let &[b0, b1, b2, b3] = b {
+            names.push(u32::from_le_bytes([b0, b1, b2, b3]));
+        }
     }
     w(|f| {
         for k in names {
@@ -2259,6 +2279,7 @@ pub fn glGetBufferParameterivARB(ctx: &mut Context, target: u32, pname: u32, par
 pub fn glGenProgramsARB(ctx: &mut Context, n: u32, programs: u32) {
     glGenTextures(ctx, n, programs)
 }
+/// Mesa: main/arbprogram.c _mesa_DeleteProgramsARB (n < 0 is GL_INVALID_VALUE).
 pub fn glDeleteProgramsARB(ctx: &mut Context, n: u32, programs: u32) {
     if (n as i32) < 0 {
         return w(|f| f.set_error(0x0501));
@@ -2269,7 +2290,9 @@ pub fn glDeleteProgramsARB(ctx: &mut Context, n: u32, programs: u32) {
         let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 4) else {
             return crate::guest::bad_pointer("glDeleteProgramsARB", at);
         };
-        names.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        if let &[b0, b1, b2, b3] = b {
+            names.push(u32::from_le_bytes([b0, b1, b2, b3]));
+        }
     }
     w(|f| {
         for k in names {
@@ -2291,6 +2314,7 @@ pub fn glBindProgramARB(_ctx: &mut Context, target: u32, program: u32) {
         }
     })
 }
+/// Mesa: main/dlist.c save_ProgramStringARB replay.
 pub fn program_string_str(target: u32, text: &str) {
     w(|f| f.program_string(target, text));
 }

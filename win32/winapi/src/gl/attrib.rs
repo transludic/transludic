@@ -202,7 +202,7 @@ impl SavedAttrib {
                 unit_enabled: st
                     .units
                     .iter()
-                    .map(|u| (u.enabled, std::array::from_fn(|i| u.texgen[i].enabled)))
+                    .map(|u| (u.enabled, u.texgen.map(|t| t.enabled)))
                     .collect(),
                 other_caps: st.other_caps.clone(),
             })

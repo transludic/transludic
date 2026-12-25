@@ -1680,6 +1680,7 @@ pub fn glPopAttrib(_ctx: &mut Context) {
     front::pop_attrib();
 }
 
+/// Mesa: main/attrib.c _mesa_PushClientAttrib (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
@@ -1692,6 +1693,7 @@ pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {
     front::push_client_attrib(a0);
 }
 
+/// Mesa: main/attrib.c _mesa_PopClientAttrib (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glPopClientAttrib(_ctx: &mut Context) {
     if !list::outside_begin_end() {

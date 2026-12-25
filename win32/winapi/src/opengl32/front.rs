@@ -676,12 +676,17 @@ impl Gl {
             let mut clip0 = [0.0f32; 16];
             let mut clip1 = [0.0f32; 16];
             for (i, p) in planes.iter().enumerate() {
-                if let Some(dst) = if i < 4 {
-                    clip0.get_mut(i * 4..i * 4 + 4)
+                let dst = if i < 4 {
+                    let off = i.saturating_mul(4);
+                    clip0.get_mut(off..off.saturating_add(4))
                 } else {
-                    clip1.get_mut((i - 4) * 4..(i - 4) * 4 + 4)
-                } {
-                    dst.copy_from_slice(p);
+                    let off = i.saturating_sub(4).saturating_mul(4);
+                    clip1.get_mut(off..off.saturating_add(4))
+                };
+                if let Some(dst) = dst {
+                    for (d, &s) in dst.iter_mut().zip(p) {
+                        *d = s;
+                    }
                 }
             }
             ClipDraw {

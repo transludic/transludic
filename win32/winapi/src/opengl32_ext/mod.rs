@@ -116,6 +116,7 @@ pub const EXPORTS: &[&str] = &[
 
 // ---- Compiled into display lists, forbidden inside glBegin/glEnd (Mesa: main/dlist.c).
 
+/// Mesa: main/stencil.c _mesa_ActiveStencilFaceEXT.
 #[win32_derive::dllexport]
 pub fn glActiveStencilFaceEXT(ctx: &mut Context, a0: u32) {
     if list::save(move |c| glActiveStencilFaceEXT(c, a0)) || !list::outside_begin_end() {
@@ -124,6 +125,7 @@ pub fn glActiveStencilFaceEXT(ctx: &mut Context, a0: u32) {
     crate::gl::exports::glActiveStencilFaceEXT(ctx, a0)
 }
 
+/// Mesa: main/arbprogram.c _mesa_BindProgramARB.
 #[win32_derive::dllexport]
 pub fn glBindProgramARB(ctx: &mut Context, a0: u32, a1: u32) {
     if list::save(move |c| glBindProgramARB(c, a0, a1)) || !list::outside_begin_end() {
@@ -132,6 +134,7 @@ pub fn glBindProgramARB(ctx: &mut Context, a0: u32, a1: u32) {
     crate::gl::exports::glBindProgramARB(ctx, a0, a1)
 }
 
+/// Mesa: main/blend.c _mesa_BlendColor.
 #[win32_derive::dllexport]
 pub fn glBlendColorEXT(ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
     if list::save(move |c| glBlendColorEXT(c, a0, a1, a2, a3)) || !list::outside_begin_end() {
@@ -140,6 +143,7 @@ pub fn glBlendColorEXT(ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
     crate::gl::exports::glBlendColorEXT(ctx, a0, a1, a2, a3)
 }
 
+/// Mesa: main/blend.c _mesa_BlendEquation.
 #[win32_derive::dllexport]
 pub fn glBlendEquationEXT(ctx: &mut Context, a0: u32) {
     if list::save(move |c| glBlendEquationEXT(c, a0)) || !list::outside_begin_end() {
@@ -148,6 +152,7 @@ pub fn glBlendEquationEXT(ctx: &mut Context, a0: u32) {
     crate::gl::exports::glBlendEquationEXT(ctx, a0)
 }
 
+/// Mesa: main/blend.c _mesa_BlendFuncSeparate.
 #[win32_derive::dllexport]
 pub fn glBlendFuncSeparateEXT(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if list::save(move |c| glBlendFuncSeparateEXT(c, a0, a1, a2, a3)) || !list::outside_begin_end()
@@ -157,6 +162,7 @@ pub fn glBlendFuncSeparateEXT(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: 
     crate::gl::exports::glBlendFuncSeparateEXT(ctx, a0, a1, a2, a3)
 }
 
+/// Mesa: main/teximage.c _mesa_CompressedTexImage2D (dlist snapshot: main/dlist.c).
 #[allow(clippy::too_many_arguments)]
 #[win32_derive::dllexport]
 pub fn glCompressedTexImage2DARB(
@@ -203,6 +209,7 @@ pub fn glCompressedTexImage2DARB(
     crate::gl::exports::glCompressedTexImage2DARB(ctx, a0, a1, a2, a3, a4, a5, a6, a7)
 }
 
+/// Mesa: main/depth.c _mesa_DepthBoundsEXT.
 #[win32_derive::dllexport]
 pub fn glDepthBoundsEXT(ctx: &mut Context, a0: f64, a1: f64) {
     if list::save(move |c| glDepthBoundsEXT(c, a0, a1)) || !list::outside_begin_end() {
@@ -211,6 +218,7 @@ pub fn glDepthBoundsEXT(ctx: &mut Context, a0: f64, a1: f64) {
     crate::gl::exports::glDepthBoundsEXT(ctx, a0, a1)
 }
 
+/// Mesa: main/draw.c _mesa_DrawRangeElements (dlist snapshot: main/dlist.c).
 #[win32_derive::dllexport]
 pub fn glDrawRangeElementsEXT(
     ctx: &mut Context,
@@ -244,6 +252,7 @@ pub fn glDrawRangeElementsEXT(
     crate::gl::exports::glDrawRangeElementsEXT(ctx, a0, a1, a2, a3, a4, a5)
 }
 
+/// Mesa: main/arbprogram.c _mesa_ProgramEnvParameter4fARB.
 #[win32_derive::dllexport]
 pub fn glProgramEnvParameter4fARB(
     ctx: &mut Context,
@@ -262,6 +271,7 @@ pub fn glProgramEnvParameter4fARB(
     crate::gl::exports::glProgramEnvParameter4fARB(ctx, a0, a1, a2, a3, a4, a5)
 }
 
+/// Mesa: main/arbprogram.c _mesa_ProgramEnvParameter4fvARB.
 #[win32_derive::dllexport]
 pub fn glProgramEnvParameter4fvARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     let x = ctx.memory.read::<f32>(a2);
@@ -271,6 +281,7 @@ pub fn glProgramEnvParameter4fvARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32)
     glProgramEnvParameter4fARB(ctx, a0, a1, x, y, z, w)
 }
 
+/// Mesa: main/arbprogram.c _mesa_ProgramLocalParameter4fARB.
 #[win32_derive::dllexport]
 pub fn glProgramLocalParameter4fARB(
     ctx: &mut Context,
@@ -289,6 +300,7 @@ pub fn glProgramLocalParameter4fARB(
     crate::gl::exports::glProgramLocalParameter4fARB(ctx, a0, a1, a2, a3, a4, a5)
 }
 
+/// Mesa: main/arbprogram.c _mesa_ProgramLocalParameter4fvARB.
 #[win32_derive::dllexport]
 pub fn glProgramLocalParameter4fvARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     let x = ctx.memory.read::<f32>(a2);
@@ -298,6 +310,7 @@ pub fn glProgramLocalParameter4fvARB(ctx: &mut Context, a0: u32, a1: u32, a2: u3
     glProgramLocalParameter4fARB(ctx, a0, a1, x, y, z, w)
 }
 
+/// Mesa: main/arbprogram.c _mesa_ProgramStringARB (dlist snapshot: main/dlist.c).
 #[win32_derive::dllexport]
 pub fn glProgramStringARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if list::compiling() {
@@ -326,6 +339,7 @@ pub fn glProgramStringARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32)
     crate::gl::exports::glProgramStringARB(ctx, a0, a1, a2, a3)
 }
 
+/// Mesa: main/teximage.c _mesa_TexImage3D (dlist snapshot: main/dlist.c).
 #[allow(clippy::too_many_arguments)]
 #[win32_derive::dllexport]
 pub fn glTexImage3DEXT(
@@ -446,6 +460,7 @@ pub fn glTexSubImage3DEXT(
 // ---- Never compiled into display lists, forbidden inside glBegin/glEnd (GL 1.5 spec 5.4,
 //      ARB_vertex_buffer_object, ARB_vertex_program; Mesa main/dlist.c).
 
+/// Mesa: main/bufferobj.c _mesa_BindBuffer (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glBindBufferARB(ctx: &mut Context, a0: u32, a1: u32) {
     if !list::outside_begin_end() {
@@ -454,6 +469,7 @@ pub fn glBindBufferARB(ctx: &mut Context, a0: u32, a1: u32) {
     crate::gl::exports::glBindBufferARB(ctx, a0, a1)
 }
 
+/// Mesa: main/bufferobj.c _mesa_BufferData (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glBufferDataARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if !list::outside_begin_end() {
@@ -462,6 +478,7 @@ pub fn glBufferDataARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     crate::gl::exports::glBufferDataARB(ctx, a0, a1, a2, a3)
 }
 
+/// Mesa: main/bufferobj.c _mesa_BufferSubData (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glBufferSubDataARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if !list::outside_begin_end() {
@@ -470,6 +487,7 @@ pub fn glBufferSubDataARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32)
     crate::gl::exports::glBufferSubDataARB(ctx, a0, a1, a2, a3)
 }
 
+/// Mesa: main/bufferobj.c _mesa_DeleteBuffers (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glDeleteBuffersARB(ctx: &mut Context, a0: u32, a1: u32) {
     if !list::outside_begin_end() {
@@ -478,6 +496,7 @@ pub fn glDeleteBuffersARB(ctx: &mut Context, a0: u32, a1: u32) {
     crate::gl::exports::glDeleteBuffersARB(ctx, a0, a1)
 }
 
+/// Mesa: main/arbprogram.c _mesa_DeleteProgramsARB (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glDeleteProgramsARB(ctx: &mut Context, a0: u32, a1: u32) {
     if !list::outside_begin_end() {
@@ -486,6 +505,7 @@ pub fn glDeleteProgramsARB(ctx: &mut Context, a0: u32, a1: u32) {
     crate::gl::exports::glDeleteProgramsARB(ctx, a0, a1)
 }
 
+/// Mesa: main/varray.c _mesa_DisableVertexAttribArray (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glDisableVertexAttribArrayARB(ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
@@ -494,6 +514,7 @@ pub fn glDisableVertexAttribArrayARB(ctx: &mut Context, a0: u32) {
     crate::gl::exports::glDisableVertexAttribArrayARB(ctx, a0)
 }
 
+/// Mesa: main/varray.c _mesa_EnableVertexAttribArray (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glEnableVertexAttribArrayARB(ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
@@ -502,6 +523,7 @@ pub fn glEnableVertexAttribArrayARB(ctx: &mut Context, a0: u32) {
     crate::gl::exports::glEnableVertexAttribArrayARB(ctx, a0)
 }
 
+/// Mesa: main/bufferobj.c _mesa_GenBuffers (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glGenBuffersARB(ctx: &mut Context, a0: u32, a1: u32) {
     if !list::outside_begin_end() {
@@ -510,6 +532,7 @@ pub fn glGenBuffersARB(ctx: &mut Context, a0: u32, a1: u32) {
     crate::gl::exports::glGenBuffersARB(ctx, a0, a1)
 }
 
+/// Mesa: main/arbprogram.c _mesa_GenProgramsARB (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glGenProgramsARB(ctx: &mut Context, a0: u32, a1: u32) {
     if !list::outside_begin_end() {
@@ -518,6 +541,7 @@ pub fn glGenProgramsARB(ctx: &mut Context, a0: u32, a1: u32) {
     crate::gl::exports::glGenProgramsARB(ctx, a0, a1)
 }
 
+/// Mesa: main/bufferobj.c _mesa_GetBufferParameteriv (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glGetBufferParameterivARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if !list::outside_begin_end() {
@@ -526,6 +550,7 @@ pub fn glGetBufferParameterivARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::gl::exports::glGetBufferParameterivARB(ctx, a0, a1, a2)
 }
 
+/// Mesa: main/bufferobj.c _mesa_GetBufferSubData (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glGetBufferSubDataARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
     if !list::outside_begin_end() {
@@ -534,6 +559,7 @@ pub fn glGetBufferSubDataARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u
     crate::gl::exports::glGetBufferSubDataARB(ctx, a0, a1, a2, a3)
 }
 
+/// Mesa: main/texgetimage.c _mesa_GetCompressedTexImage (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glGetCompressedTexImageARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if !list::outside_begin_end() {
@@ -542,6 +568,7 @@ pub fn glGetCompressedTexImageARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32) 
     crate::gl::exports::glGetCompressedTexImageARB(ctx, a0, a1, a2)
 }
 
+/// Mesa: main/arbprogram.c _mesa_GetProgramivARB (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glGetProgramivARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if !list::outside_begin_end() {
@@ -550,6 +577,7 @@ pub fn glGetProgramivARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::gl::exports::glGetProgramivARB(ctx, a0, a1, a2)
 }
 
+/// Mesa: main/bufferobj.c _mesa_IsBuffer (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glIsBufferARB(ctx: &mut Context, a0: u32) -> u32 {
     if !list::outside_begin_end() {
@@ -558,6 +586,7 @@ pub fn glIsBufferARB(ctx: &mut Context, a0: u32) -> u32 {
     crate::gl::exports::glIsBufferARB(ctx, a0)
 }
 
+/// Mesa: main/arbprogram.c _mesa_IsProgramARB (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glIsProgramARB(ctx: &mut Context, a0: u32) -> u32 {
     if !list::outside_begin_end() {
@@ -566,6 +595,7 @@ pub fn glIsProgramARB(ctx: &mut Context, a0: u32) -> u32 {
     crate::gl::exports::glIsProgramARB(ctx, a0)
 }
 
+/// Mesa: main/bufferobj.c _mesa_MapBuffer (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glMapBufferARB(ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     if !list::outside_begin_end() {
@@ -574,6 +604,7 @@ pub fn glMapBufferARB(ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::gl::exports::glMapBufferARB(ctx, a0, a1)
 }
 
+/// Mesa: main/bufferobj.c _mesa_UnmapBuffer (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glUnmapBufferARB(ctx: &mut Context, a0: u32) -> u32 {
     if !list::outside_begin_end() {
@@ -582,6 +613,7 @@ pub fn glUnmapBufferARB(ctx: &mut Context, a0: u32) -> u32 {
     crate::gl::exports::glUnmapBufferARB(ctx, a0)
 }
 
+/// Mesa: main/varray.c _mesa_VertexAttribPointer (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glVertexAttribPointerARB(
     ctx: &mut Context,
@@ -600,6 +632,7 @@ pub fn glVertexAttribPointerARB(
 
 // ---- Vertex attribute commands: compiled into display lists AND allowed inside glBegin/glEnd.
 
+/// Mesa: main/vtxfmt.c MultiTexCoord3fARB.
 #[win32_derive::dllexport]
 pub fn glMultiTexCoord3fARB(ctx: &mut Context, a0: u32, a1: f32, a2: f32, a3: f32) {
     if list::save(move |c| glMultiTexCoord3fARB(c, a0, a1, a2, a3)) {
@@ -608,6 +641,7 @@ pub fn glMultiTexCoord3fARB(ctx: &mut Context, a0: u32, a1: f32, a2: f32, a3: f3
     crate::gl::exports::glMultiTexCoord3fARB(ctx, a0, a1, a2, a3)
 }
 
+/// Mesa: main/vtxfmt.c MultiTexCoord3fvARB.
 #[win32_derive::dllexport]
 pub fn glMultiTexCoord3fvARB(ctx: &mut Context, a0: u32, a1: u32) {
     let s = ctx.memory.read::<f32>(a1);
@@ -616,6 +650,7 @@ pub fn glMultiTexCoord3fvARB(ctx: &mut Context, a0: u32, a1: u32) {
     glMultiTexCoord3fARB(ctx, a0, s, t, r)
 }
 
+/// Mesa: main/vtxfmt.c MultiTexCoord4fARB.
 #[win32_derive::dllexport]
 pub fn glMultiTexCoord4fARB(ctx: &mut Context, a0: u32, a1: f32, a2: f32, a3: f32, a4: f32) {
     if list::save(move |c| glMultiTexCoord4fARB(c, a0, a1, a2, a3, a4)) {
@@ -624,6 +659,7 @@ pub fn glMultiTexCoord4fARB(ctx: &mut Context, a0: u32, a1: f32, a2: f32, a3: f3
     crate::gl::exports::glMultiTexCoord4fARB(ctx, a0, a1, a2, a3, a4)
 }
 
+/// Mesa: main/vtxfmt.c MultiTexCoord4fvARB.
 #[win32_derive::dllexport]
 pub fn glMultiTexCoord4fvARB(ctx: &mut Context, a0: u32, a1: u32) {
     let s = ctx.memory.read::<f32>(a1);
@@ -633,6 +669,7 @@ pub fn glMultiTexCoord4fvARB(ctx: &mut Context, a0: u32, a1: u32) {
     glMultiTexCoord4fARB(ctx, a0, s, t, r, q)
 }
 
+/// Mesa: main/vtxfmt.c VertexAttrib4fARB.
 #[win32_derive::dllexport]
 pub fn glVertexAttrib4fARB(ctx: &mut Context, a0: u32, a1: f32, a2: f32, a3: f32, a4: f32) {
     if list::save(move |c| glVertexAttrib4fARB(c, a0, a1, a2, a3, a4)) {
@@ -641,6 +678,7 @@ pub fn glVertexAttrib4fARB(ctx: &mut Context, a0: u32, a1: f32, a2: f32, a3: f32
     crate::gl::exports::glVertexAttrib4fARB(ctx, a0, a1, a2, a3, a4)
 }
 
+/// Mesa: main/vtxfmt.c VertexAttrib4fvARB.
 #[win32_derive::dllexport]
 pub fn glVertexAttrib4fvARB(ctx: &mut Context, a0: u32, a1: u32) {
     let x = ctx.memory.read::<f32>(a1);
@@ -652,21 +690,25 @@ pub fn glVertexAttrib4fvARB(ctx: &mut Context, a0: u32, a1: u32) {
 
 // ---- WGL entry points (not GL commands).
 
+/// Wine: dlls/opengl32/wgl.c wglGetExtensionsStringARB.
 #[win32_derive::dllexport]
 pub fn wglGetExtensionsStringARB(ctx: &mut Context, a0: u32) -> u32 {
     crate::gl::exports::wglGetExtensionsStringARB(ctx, a0)
 }
 
+/// Wine: dlls/opengl32/wgl.c wglGetExtensionsStringEXT.
 #[win32_derive::dllexport]
 pub fn wglGetExtensionsStringEXT(ctx: &mut Context) -> u32 {
     crate::gl::exports::wglGetExtensionsStringEXT(ctx)
 }
 
+/// Wine: dlls/opengl32/wgl.c wglGetSwapIntervalEXT.
 #[win32_derive::dllexport]
 pub fn wglGetSwapIntervalEXT(ctx: &mut Context) -> u32 {
     crate::gl::exports::wglGetSwapIntervalEXT(ctx)
 }
 
+/// Wine: dlls/opengl32/wgl.c wglSwapIntervalEXT.
 #[win32_derive::dllexport]
 pub fn wglSwapIntervalEXT(ctx: &mut Context, a0: u32) -> u32 {
     crate::gl::exports::wglSwapIntervalEXT(ctx, a0)
