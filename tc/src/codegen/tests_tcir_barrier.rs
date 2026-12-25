@@ -105,3 +105,18 @@ fn no_barrier_in_a_flat_dos_module() {
     let (_, rust, ir) = heads(true, true);
     assert_eq!((rust, ir), (0, BTreeSet::new()));
 }
+
+/// Web builds (`--target wasm`) always run in Turn mode, so loop barriers default to off there
+/// while remaining on by default for native builds (unless TC_LOOP_BARRIER/TC_ATOMICS overrides).
+#[test]
+fn wasm_target_defaults_barriers_off() {
+    if std::env::var_os("TC_LOOP_BARRIER").is_some()
+        || std::env::var("TC_ATOMICS").as_deref() == Ok("0")
+    {
+        return;
+    }
+    super::LOOP_BARRIER_TEST.set(None);
+    assert!(!super::func::loop_barriers_for(Some(super::Target::Wasm)));
+    assert!(super::func::loop_barriers_for(Some(super::Target::Native)));
+    assert!(super::func::loop_barriers_for(None));
+}

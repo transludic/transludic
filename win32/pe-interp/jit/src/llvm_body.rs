@@ -1725,6 +1725,13 @@ impl Lx<'_> {
         let cont = format!("b{bi}_acont");
         let leave = format!("b{bi}_aleave");
         let pfx = format!("%b{bi}_a");
+        if self.r.blocks[bi]
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Barrier))
+        {
+            let _ = writeln!(self.body, "  fence syncscope(\"singlethread\") seq_cst");
+        }
         let _ = writeln!(
             self.body,
             "  {pfx}p = getelementptr i8, ptr %st, i64 {ATTN_OFF}

@@ -756,7 +756,7 @@ impl Promote {
                             },
                         );
                     }
-                    Op::Barrier => {
+                    Op::Barrier if !polled.contains(&bi) => {
                         let m = note((cur_def & block_above, (cur_may & !cur_def) & block_above));
                         barriers[bi].insert(
                             vi,
