@@ -219,6 +219,9 @@ pub struct UnitCfg {
     /// An INTENSITY texture (I in every channel): GL_BLEND and GL_ADD treat its alpha as a
     /// color, not as a factor (GL 1.3 spec table 3.23 and ARB_texture_env_add's table).
     pub intensity: bool,
+    /// Texture base internal format swizzle for GPU-copied textures (glCopyTexImage2D):
+    /// 0 RGBA, 1 RGB, 2 ALPHA, 3 LUMINANCE, 4 LUMINANCE_ALPHA, 5 INTENSITY.
+    pub base: u8,
     /// Combine: function, (source, operand) x 3, scale (0 1x, 1 2x, 2 4x); rgb then alpha.
     /// Operands: 0 SRC_COLOR, 1 ONE_MINUS_SRC_COLOR, 2 SRC_ALPHA, 3 ONE_MINUS_SRC_ALPHA.
     pub rgb: (u8, [(u8, u8); 3], u8),
@@ -253,7 +256,8 @@ pub fn pack_unit_cfg(u: &UnitCfg) -> [f32; 4] {
         | (u32::from(u.has_alpha) << 4)
         | (u32::from(u.intensity) << 5)
         | (u32::from(u.rgb.0 & 7) << 6)
-        | (u32::from(u.alpha.0 & 7) << 9);
+        | (u32::from(u.alpha.0 & 7) << 9)
+        | (u32::from(u.base & 7) << 12);
     let pack_args = |args: [(u8, u8); 3]| -> u32 {
         let mut out = 0u32;
         for (i, &(src, op)) in args.iter().enumerate() {
@@ -325,12 +329,19 @@ fn gl_comb_a(f: u32, a0: f32, a1: f32, a2: f32) -> f32 {
         default: { return a0; }
     }
 }
-fn gl_apply_unit(t: vec4f, env: vec4f, cfg: vec4f, prim: vec4f, prev: vec4f, texs: array<vec4f, 8>) -> vec4f {
+fn gl_apply_unit(t_raw: vec4f, env: vec4f, cfg: vec4f, prim: vec4f, prev: vec4f, texs: array<vec4f, 8>) -> vec4f {
     let um = u32(cfg.x);
     let mode = um & 7u;
     let has_rgb = (um & 8u) != 0u;
     let has_alpha = (um & 16u) != 0u;
     let intensity = (um & 32u) != 0u;
+    let base = (um >> 12u) & 7u;
+    var t = t_raw;
+    if (base == 1u) { t = vec4f(t.rgb, 1.0); }
+    else if (base == 2u) { t = vec4f(0.0, 0.0, 0.0, t.a); }
+    else if (base == 3u) { t = vec4f(t.rrr, 1.0); }
+    else if (base == 4u) { t = vec4f(t.rrr, t.a); }
+    else if (base == 5u) { t = vec4f(t.r); }
     var c = prev.rgb;
     var a = prev.a;
     switch (mode) {

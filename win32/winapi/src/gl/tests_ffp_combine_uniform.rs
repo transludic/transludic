@@ -16,6 +16,7 @@ fn combine_changes_keep_single_ps_key_and_pack_distinct_uniforms() {
         has_rgb: true,
         has_alpha: true,
         intensity: false,
+        base: 0,
         rgb: (
             C_MODULATE,
             [(S_TEXTURE, 0), (S_PREVIOUS, 0), (S_CONSTANT, 2)],
@@ -32,6 +33,7 @@ fn combine_changes_keep_single_ps_key_and_pack_distinct_uniforms() {
         has_rgb: true,
         has_alpha: true,
         intensity: false,
+        base: 0,
         rgb: (
             C_DOT3_RGBA,
             [(S_PRIMARY, 1), (S_TEXTURE, 0), (S_CONSTANT, 3)],

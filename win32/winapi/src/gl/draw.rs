@@ -956,12 +956,21 @@ impl Front {
                     0
                 }
             };
+            let base_code = match base {
+                Base::Rgba => 0,
+                Base::Rgb => 1,
+                Base::Alpha => 2,
+                Base::Luminance => 3,
+                Base::LuminanceAlpha => 4,
+                Base::Intensity => 5,
+            };
             k.targets[u] = [1, 2, 3][slot];
             cfgs[u] = ffp::UnitCfg {
                 mode,
                 has_rgb: base.has_rgb(),
                 has_alpha: base.has_alpha(),
                 intensity: base == Base::Intensity,
+                base: base_code,
                 rgb: (
                     func(env.combine_rgb),
                     std::array::from_fn(|i| (src(env.src_rgb[i]), opnd(env.op_rgb[i]))),

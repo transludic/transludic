@@ -2199,3 +2199,7 @@ mod tests_zs_read;
 #[cfg(test)]
 #[path = "tests_clip_geom.rs"]
 mod tests_clip_geom;
+
+#[cfg(test)]
+#[path = "tests_copytex_base.rs"]
+mod tests_copytex_base;

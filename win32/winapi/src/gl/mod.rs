@@ -1140,6 +1140,11 @@ impl Front {
             return;
         }
         if let Some(internal) = internal {
+            // GL 1.1 spec 3.8.2: glCopyTexImage2D forbids legacy 1..=4 component counts.
+            if (1..=4).contains(&internal) {
+                self.set_error(0x0500); // GL_INVALID_ENUM
+                return;
+            }
             self.define_level(target, level, internal, Storage::Rgba8, w, h, 1, None);
             // The whole level is copied.
             let (slot, name, face) = self.bound_target(target);
