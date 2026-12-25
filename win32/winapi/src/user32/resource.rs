@@ -4,16 +4,46 @@ use runtime::*;
 use super::*;
 use crate::{Ptr, gdi32, handle::HANDLE, kernel32, stub};
 
-#[win32_derive::dllexport(nolock)]
-pub fn LoadCursorA(_ctx: &mut Context, _hInstance: HINSTANCE, lpCursorName: Ptr<u8>) -> HCURSOR {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
-    0xc_0000 | (lpCursorName.addr & 0xffff)
+fn standin_name(ctx: &Context, addr: u32, wide: bool) -> Option<super::cursoricon::StandInName> {
+    let parsed = if wide {
+        parse_resource_name_w(ctx, addr)?
+    } else {
+        parse_resource_name_a(ctx, addr)?
+    };
+    Some(match parsed {
+        ResName::Id(id) => super::cursoricon::StandInName::Id(id),
+        ResName::Name(w) => super::cursoricon::StandInName::Name(w),
+    })
 }
 
+// Wine: dlls/user32/cursoricon.c LoadCursorA
 #[win32_derive::dllexport(nolock)]
-pub fn LoadIconA(_ctx: &mut Context, _hInstance: HINSTANCE, lpIconName: Ptr<u8>) -> HICON {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
-    0xc_0000 | (lpIconName.addr & 0xffff)
+pub fn LoadCursorA(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u8>) -> HCURSOR {
+    // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
+    // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
+    super::cursoricon::intern_standin(
+        hInstance,
+        standin_name(ctx, lpCursorName.addr, false),
+        false,
+        0,
+        0,
+        lpCursorName.addr,
+    )
+}
+
+// Wine: dlls/user32/cursoricon.c LoadIconA
+#[win32_derive::dllexport(nolock)]
+pub fn LoadIconA(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u8>) -> HICON {
+    // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
+    // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
+    super::cursoricon::intern_standin(
+        hInstance,
+        standin_name(ctx, lpIconName.addr, false),
+        true,
+        0,
+        0,
+        lpIconName.addr,
+    )
 }
 
 const IMAGE_BITMAP: u32 = 0;
@@ -27,6 +57,46 @@ const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
 
 fn is_intresource(x: u32) -> bool {
     x >> 16 == 0
+}
+
+fn parse_resource_name_a(ctx: &Context, addr: u32) -> Option<ResName> {
+    if is_intresource(addr) {
+        return Some(ResName::Id(addr));
+    }
+    let s = super::guestmem::str_a(&ctx.memory, addr)?;
+    if let Some(rest) = s.strip_prefix('#')
+        && let Ok(id) = rest.parse::<u16>()
+    {
+        return Some(ResName::Id(u32::from(id)));
+    }
+    Some(ResName::Name(widestring::U16String::from_str(&s)))
+}
+
+fn parse_resource_name_w(ctx: &Context, addr: u32) -> Option<ResName> {
+    if is_intresource(addr) {
+        return Some(ResName::Id(addr));
+    }
+    let s = super::guestmem::str_w(&ctx.memory, addr)?;
+    if let Some(rest) = s.strip_prefix('#')
+        && let Ok(id) = rest.parse::<u16>()
+    {
+        return Some(ResName::Id(u32::from(id)));
+    }
+    Some(ResName::Name(widestring::U16String::from_str(&s)))
+}
+
+enum ResName {
+    Id(u32),
+    Name(widestring::U16String),
+}
+
+impl ResName {
+    fn as_ref(&self) -> exe::ResourceName<'_> {
+        match self {
+            ResName::Id(id) => exe::ResourceName::Id(*id),
+            ResName::Name(w) => exe::ResourceName::Name(w),
+        }
+    }
 }
 
 /// LoadImageA: a bitmap resource as a GDI bitmap (as LoadBitmapA, from any of the program's
@@ -44,11 +114,38 @@ pub fn LoadImageA(
     cy: u32,
     fuLoad: u32,
 ) -> HANDLE {
+    load_image(ctx, hInst, name.addr, typ, cx, cy, fuLoad, false)
+}
+
+/// Wine: dlls/user32/cursoricon.c LoadImageW.
+#[win32_derive::dllexport]
+pub fn LoadImageW(
+    ctx: &mut Context,
+    hInst: HINSTANCE,
+    name: Ptr<u16>,
+    typ: u32,
+    cx: u32,
+    cy: u32,
+    fuLoad: u32,
+) -> HANDLE {
+    load_image(ctx, hInst, name.addr, typ, cx, cy, fuLoad, true)
+}
+
+fn load_image(
+    ctx: &mut Context,
+    hInst: HINSTANCE,
+    name_addr: u32,
+    typ: u32,
+    cx: u32,
+    cy: u32,
+    fuLoad: u32,
+    wide: bool,
+) -> HANDLE {
     if fuLoad & LR_LOADFROMFILE != 0 {
         if typ == IMAGE_BITMAP {
             // (An integer "name" has no file; Wine's map_fileW fails on it.)
-            let Some(file) = (!is_intresource(name.addr))
-                .then(|| super::guest_text(ctx, name.addr, true))
+            let Some(file) = (!is_intresource(name_addr))
+                .then(|| super::guest_text(ctx, name_addr, !wide))
                 .flatten()
             else {
                 return HANDLE::null();
@@ -56,13 +153,13 @@ pub fn LoadImageA(
             if cx != 0 || cy != 0 {
                 crate::faked::faked!(
                     "user32",
-                    "LoadImageA(IMAGE_BITMAP, LR_LOADFROMFILE): cx/cy ignored (the bitmap isn't stretched)"
+                    "LoadImage(IMAGE_BITMAP, LR_LOADFROMFILE): cx/cy ignored (the bitmap isn't stretched)"
                 );
             }
             if fuLoad & (LR_LOADTRANSPARENT | LR_LOADMAP3DCOLORS) != 0 {
                 crate::faked::faked!(
                     "user32",
-                    "LoadImageA(IMAGE_BITMAP, LR_LOADFROMFILE): LR_LOADTRANSPARENT/LR_LOADMAP3DCOLORS ignored (the color table isn't remapped)"
+                    "LoadImage(IMAGE_BITMAP, LR_LOADFROMFILE): LR_LOADTRANSPARENT/LR_LOADMAP3DCOLORS ignored (the color table isn't remapped)"
                 );
             }
             return bitmap_from_file(
@@ -73,55 +170,57 @@ pub fn LoadImageA(
         }
         crate::faked::faked!(
             "user32",
-            "LoadImageA(IMAGE_ICON/CURSOR, LR_LOADFROMFILE) refused: 0"
+            "LoadImage(IMAGE_ICON/CURSOR, LR_LOADFROMFILE) refused: 0"
         );
         return HANDLE::null();
     }
     match typ {
         IMAGE_ICON | IMAGE_CURSOR => {
             // CURSORICON_Load's icon: no cursor or icon is drawn, so a stable non-null handle
-            // per resource, as LoadIconA/LoadCursorA give.
-            crate::faked::faked!("user32", "LoadImageA(IMAGE_ICON/CURSOR): an undrawn handle");
-            return HANDLE::from_raw(0xc_0000 | (name.addr & 0xffff));
+            // per (module, type, name, size), with its resource origin recorded.
+            crate::faked::faked!("user32", "LoadImage(IMAGE_ICON/CURSOR): an undrawn handle");
+            let h = super::cursoricon::intern_standin(
+                hInst,
+                standin_name(ctx, name_addr, wide),
+                typ == IMAGE_ICON,
+                cx as i32,
+                cy as i32,
+                name_addr,
+            );
+            return HANDLE::from_raw(h);
         }
         IMAGE_BITMAP => {}
         _ => return HANDLE::null(),
     }
-    let wide: widestring::U16String;
-    let res_name = if is_intresource(name.addr) {
-        exe::ResourceName::Id(name.addr)
+    let res_name = if wide {
+        parse_resource_name_w(ctx, name_addr)
     } else {
-        // (An unreadable name: Windows faults reading it; NULL here, issue 1022.)
-        let Some(s) = super::guestmem::str_a(&ctx.memory, name.addr) else {
-            crate::guest::bad_pointer("LoadImageA", name.addr);
-            return HANDLE::null();
-        };
-        wide = widestring::U16String::from_str(&s);
-        exe::ResourceName::Name(&wide)
+        parse_resource_name_a(ctx, name_addr)
+    };
+    let Some(res_name) = res_name else {
+        crate::guest::bad_pointer("LoadImage", name_addr);
+        return HANDLE::null();
     };
     let found = kernel32::lock().find_resource_in(
         ctx,
         hInst,
         exe::ResourceName::Id(exe::RT::BITMAP as u32),
-        res_name,
+        res_name.as_ref(),
     );
     let Some(buf) = found else {
-        log::warn!("LoadImageA({hInst:#x}, {:#x}): not found", name.addr);
+        log::warn!("LoadImage({hInst:#x}, {name_addr:#x}): not found");
         kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
         return HANDLE::null();
     };
     // A resource that isn't a DIB Wine would take: NULL (Wine: user32 cursoricon.c
     // BITMAP_Load, bitmap_info_size failing).
     let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
-        log::warn!(
-            "LoadImageA({hInst:#x}, {:#x}): not a bitmap we can read",
-            name.addr
-        );
+        log::warn!("LoadImage({hInst:#x}, {name_addr:#x}): not a bitmap we can read");
         return HANDLE::null();
     };
     if (cx != 0 && cx != bitmap.width) || (cy != 0 && cy != bitmap.height) {
         // BITMAP_Load stretches to the asked size; this one stays as the resource has it.
-        crate::faked::faked!("user32", "LoadImageA: bitmap not stretched to cx/cy");
+        crate::faked::faked!("user32", "LoadImage: bitmap not stretched to cx/cy");
     }
     bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
     gdi32::lock().new_bitmap_handle(bitmap).0
@@ -237,31 +336,217 @@ fn bitmap_from_file(ctx: &mut Context, name: &str, dib_section: bool) -> HANDLE 
     h
 }
 
-/// LoadBitmapA: a bitmap resource of `hInstance` (the exe's or a DLL's of the program: Halo's
-/// splash screen is in Strings.dll) as a GDI bitmap, read in place in the module's image.
-#[win32_derive::dllexport(nolock)]
-pub fn LoadBitmapA(ctx: &mut Context, hInstance: HINSTANCE, lpBitmapName: u32) -> u32 {
-    if !is_intresource(lpBitmapName) {
-        log::warn!("LoadBitmapA: named bitmaps aren't supported");
-        return 0;
-    }
+fn load_bitmap(ctx: &mut Context, hInstance: HINSTANCE, res_name: ResName) -> u32 {
     let found = kernel32::lock().find_resource_in(
         ctx,
         hInstance,
         exe::ResourceName::Id(exe::RT::BITMAP as u32),
-        exe::ResourceName::Id(lpBitmapName),
+        res_name.as_ref(),
     );
     let Some(buf) = found else {
-        log::warn!("LoadBitmapA({hInstance:#x}, {lpBitmapName}): not found");
+        log::warn!("LoadBitmap({hInstance:#x}): not found");
         return 0;
     };
     // Wine: user32 cursoricon.c BITMAP_Load: a resource it can't read is 0.
     let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
-        log::warn!("LoadBitmapA({hInstance:#x}, {lpBitmapName}): not a bitmap we can read");
+        log::warn!("LoadBitmap({hInstance:#x}): not a bitmap we can read");
         return 0;
     };
     bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
     gdi32::lock().new_bitmap_handle(bitmap).0.to_raw()
+}
+
+/// LoadBitmapA: a bitmap resource of `hInstance` (the exe's or a DLL's of the program: Halo's
+/// splash screen is in Strings.dll) as a GDI bitmap, read in place in the module's image.
+// Wine: dlls/user32/cursoricon.c LoadBitmapA
+#[win32_derive::dllexport]
+pub fn LoadBitmapA(ctx: &mut Context, hInstance: HINSTANCE, lpBitmapName: u32) -> u32 {
+    let Some(res_name) = parse_resource_name_a(ctx, lpBitmapName) else {
+        crate::guest::bad_pointer("LoadBitmapA", lpBitmapName);
+        return 0;
+    };
+    load_bitmap(ctx, hInstance, res_name)
+}
+
+/// Wine: dlls/user32/cursoricon.c LoadBitmapW.
+#[win32_derive::dllexport]
+pub fn LoadBitmapW(ctx: &mut Context, hInstance: HINSTANCE, lpBitmapName: u32) -> u32 {
+    let Some(res_name) = parse_resource_name_w(ctx, lpBitmapName) else {
+        crate::guest::bad_pointer("LoadBitmapW", lpBitmapName);
+        return 0;
+    };
+    load_bitmap(ctx, hInstance, res_name)
+}
+
+const ACCEL_HANDLE_BASE: u32 = 0x4a00_0001;
+const ACCEL_HANDLE_LIMIT: u32 = 0x4b00_0000;
+const FVIRTKEY_U8: u8 = 0x01;
+
+static ACCEL_TABLES: std::sync::Mutex<
+    Option<std::collections::HashMap<u32, Vec<(u16, u16, u16)>>>,
+> = std::sync::Mutex::new(None);
+static NEXT_ACCEL_HANDLE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(ACCEL_HANDLE_BASE);
+
+pub(super) fn lookup_accel_table(handle: u32) -> Option<Vec<(u16, u16, u16)>> {
+    let tables = ACCEL_TABLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tables.as_ref()?.get(&handle).cloned()
+}
+
+fn is_created_accel_handle(handle: u32) -> bool {
+    (ACCEL_HANDLE_BASE..ACCEL_HANDLE_LIMIT).contains(&handle)
+}
+
+fn create_accelerator_table(ctx: &Context, lpAccel: u32, cAccel: i32, ansi: bool) -> HACCEL {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    if cAccel < 1 || lpAccel == 0 {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let count = cAccel as usize;
+    if count > 0x1_0000 {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(byte_len) = count.checked_mul(6) else {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(raw) = crate::guest::user_bytes(&ctx.memory, lpAccel, byte_len) else {
+        crate::guest::bad_pointer("CreateAcceleratorTable", lpAccel);
+        return 0;
+    };
+    let mut entries = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(6) {
+        let f_virt = chunk.first().copied().unwrap_or(0);
+        let key_raw = u16::from_le_bytes([
+            chunk.get(2).copied().unwrap_or(0),
+            chunk.get(3).copied().unwrap_or(0),
+        ]);
+        let cmd = u16::from_le_bytes([
+            chunk.get(4).copied().unwrap_or(0),
+            chunk.get(5).copied().unwrap_or(0),
+        ]);
+        let key = if ansi && (f_virt & FVIRTKEY_U8) == 0 {
+            crate::kernel32::cp1252_to_unicode(key_raw as u8)
+        } else {
+            key_raw
+        };
+        // Wine: dlls/win32u/menu.c NtUserCreateAcceleratorTable masks fVirt to 0x7f.
+        entries.push((u16::from(f_virt & 0x7f), key, cmd));
+    }
+    let handle = NEXT_ACCEL_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tables = ACCEL_TABLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tables
+        .get_or_insert_with(std::collections::HashMap::new)
+        .insert(handle, entries);
+    handle
+}
+
+/// Wine: dlls/user32/resource.c CreateAcceleratorTableA (converts non-FVIRTKEY ANSI keys,
+/// delegates to NtUserCreateAcceleratorTable).
+#[win32_derive::dllexport]
+pub fn CreateAcceleratorTableA(ctx: &mut Context, lpAccel: u32, cAccel: i32) -> HACCEL {
+    create_accelerator_table(ctx, lpAccel, cAccel, true)
+}
+
+/// Wine: dlls/win32u/menu.c NtUserCreateAcceleratorTable.
+#[win32_derive::dllexport]
+pub fn CreateAcceleratorTableW(ctx: &mut Context, lpAccel: u32, cAccel: i32) -> HACCEL {
+    create_accelerator_table(ctx, lpAccel, cAccel, false)
+}
+
+fn copy_accelerator_table(
+    ctx: &mut Context,
+    hAccelSrc: HACCEL,
+    lpAccelDst: u32,
+    cAccelEntries: i32,
+    ansi: bool,
+) -> i32 {
+    if hAccelSrc == 0 {
+        return 0;
+    }
+    let entries = if let Some(e) = lookup_accel_table(hAccelSrc) {
+        e
+    } else if is_created_accel_handle(hAccelSrc) {
+        return 0;
+    } else {
+        super::message::read_resource_accelerators(ctx, hAccelSrc)
+    };
+    if entries.is_empty() {
+        return 0;
+    }
+    if lpAccelDst == 0 {
+        return entries.len() as i32;
+    }
+    if cAccelEntries <= 0 {
+        return 0;
+    }
+    let n = entries.len().min(cAccelEntries as usize);
+    let mut out = Vec::with_capacity(n.saturating_mul(6));
+    for &(f_virt, key_w, cmd) in entries.iter().take(n) {
+        let f_virt_u8 = (f_virt & 0x7f) as u8;
+        let key = if ansi && (f_virt_u8 & FVIRTKEY_U8) == 0 {
+            u16::from(crate::kernel32::unicode_to_cp1252(key_w).unwrap_or(b'?'))
+        } else {
+            key_w
+        };
+        let kb = key.to_le_bytes();
+        let cb = cmd.to_le_bytes();
+        out.extend_from_slice(&[f_virt_u8, 0, kb[0], kb[1], cb[0], cb[1]]);
+    }
+    if !crate::guest::write_user(&mut ctx.memory, lpAccelDst, &out) {
+        crate::guest::bad_pointer("CopyAcceleratorTable", lpAccelDst);
+        return 0;
+    }
+    n as i32
+}
+
+/// Wine: dlls/user32/resource.c CopyAcceleratorTableA.
+#[win32_derive::dllexport]
+pub fn CopyAcceleratorTableA(
+    ctx: &mut Context,
+    hAccelSrc: HACCEL,
+    lpAccelDst: u32,
+    cAccelEntries: i32,
+) -> i32 {
+    copy_accelerator_table(ctx, hAccelSrc, lpAccelDst, cAccelEntries, true)
+}
+
+/// Wine: dlls/win32u/menu.c NtUserCopyAcceleratorTable.
+#[win32_derive::dllexport]
+pub fn CopyAcceleratorTableW(
+    ctx: &mut Context,
+    hAccelSrc: HACCEL,
+    lpAccelDst: u32,
+    cAccelEntries: i32,
+) -> i32 {
+    copy_accelerator_table(ctx, hAccelSrc, lpAccelDst, cAccelEntries, false)
+}
+
+/// Wine: dlls/win32u/menu.c NtUserDestroyAcceleratorTable: frees a table created by
+/// CreateAcceleratorTableA/W (returning TRUE once, FALSE if already destroyed or NULL).
+#[win32_derive::dllexport]
+pub fn DestroyAcceleratorTable(_ctx: &mut Context, hAccel: u32) -> u32 {
+    if hAccel == 0 {
+        return 0;
+    }
+    if is_created_accel_handle(hAccel) {
+        let mut tables = ACCEL_TABLES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = tables.as_mut().and_then(|m| m.remove(&hAccel)).is_some();
+        return u32::from(removed);
+    }
+    crate::faked::faked!(
+        "user32",
+        "DestroyAcceleratorTable: resource-backed accelerator table handle is not tracked"
+    );
+    1
 }
 
 pub type HCURSOR = u32;
@@ -300,16 +585,34 @@ pub fn LoadAcceleratorsW(
     stub!(0)
 }
 
+// Wine: dlls/user32/cursoricon.c LoadCursorW
 #[win32_derive::dllexport(nolock)]
-pub fn LoadCursorW(_ctx: &mut Context, _hInstance: HINSTANCE, lpCursorName: Ptr<u16>) -> HCURSOR {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
-    0xc_0000 | (lpCursorName.addr & 0xffff)
+pub fn LoadCursorW(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u16>) -> HCURSOR {
+    // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
+    // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
+    super::cursoricon::intern_standin(
+        hInstance,
+        standin_name(ctx, lpCursorName.addr, true),
+        false,
+        0,
+        0,
+        lpCursorName.addr,
+    )
 }
 
+// Wine: dlls/user32/cursoricon.c LoadIconW
 #[win32_derive::dllexport(nolock)]
-pub fn LoadIconW(_ctx: &mut Context, _hInstance: HINSTANCE, lpIconName: Ptr<u16>) -> HICON {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
-    0xc_0000 | (lpIconName.addr & 0xffff)
+pub fn LoadIconW(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u16>) -> HICON {
+    // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
+    // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
+    super::cursoricon::intern_standin(
+        hInstance,
+        standin_name(ctx, lpIconName.addr, true),
+        true,
+        0,
+        0,
+        lpIconName.addr,
+    )
 }
 
 /// String `uID` (UTF-16, not terminated) of the module at `hInstance` (0: the exe).
@@ -339,11 +642,15 @@ fn find_string(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<&[u8]> {
     None
 }
 
+fn is_user32_module(hInstance: HINSTANCE) -> bool {
+    hInstance != 0 && kernel32::lock().dlls.module_handle("user32.dll") == Some(hInstance)
+}
+
 /// user32.dll's own string table (its resources aren't in guest memory here): the strings
 /// dlls/user32/tests/resource.c test_LoadStringW reads from GetModuleHandle("user32.dll") on an
 /// English Windows (string_table_tests: Microsoft's values, which Wine's user32.rc matches).
 fn user32_builtin_string(hInstance: HINSTANCE, id: u32) -> Option<&'static str> {
-    if hInstance == 0 || kernel32::lock().dlls.module_handle("user32.dll") != Some(hInstance) {
+    if !is_user32_module(hInstance) {
         return None;
     }
     Some(match id {
@@ -364,15 +671,21 @@ fn user32_builtin_string(hInstance: HINSTANCE, id: u32) -> Option<&'static str> 
     })
 }
 
-/// The string `uID` as UTF-16 little-endian bytes: the module's string table, else user32's
-/// builtin one. None (ERROR_RESOURCE_NAME_NOT_FOUND set: Wine: dlls/user32/resource.c
-/// LoadStringW's FindResourceW; test_LoadStringW's missing-resource rows) when neither has it.
+/// The string `uID` as UTF-16 little-endian bytes: user32's builtin string table when
+/// `hInstance` is user32.dll (checked before `find_string` so builtin user32 doesn't fall back
+/// to the EXE's string table), else the module's string table. None
+/// (ERROR_RESOURCE_NAME_NOT_FOUND set: Wine: dlls/user32/resource.c LoadStringW's FindResourceW;
+/// test_LoadStringW's missing-resource rows) when not found.
 fn string_bytes(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<Vec<u8>> {
+    if is_user32_module(hInstance) {
+        if let Some(s) = user32_builtin_string(hInstance, uID) {
+            return Some(s.encode_utf16().flat_map(u16::to_le_bytes).collect());
+        }
+        kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+        return None;
+    }
     if let Some(b) = find_string(ctx, hInstance, uID) {
         return Some(b.to_vec());
-    }
-    if let Some(s) = user32_builtin_string(hInstance, uID) {
-        return Some(s.encode_utf16().flat_map(u16::to_le_bytes).collect());
     }
     kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
     None
@@ -392,8 +705,7 @@ pub fn LoadStringW(
         return 0;
     }
     if cchBufferMax <= 0 {
-        let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
-            // (No resource to point into: user32's builtin strings aren't in guest memory.)
+        if is_user32_module(hInstance) {
             if user32_builtin_string(hInstance, uID & 0xffff).is_none() {
                 kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
             } else {
@@ -403,6 +715,10 @@ pub fn LoadStringW(
                     "LoadStringW(cch 0) of a user32.dll string: 0 where Windows returns its length and a pointer"
                 );
             }
+            return 0;
+        }
+        let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
+            kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
             return 0;
         };
         let chars = bytes.len() / 2;

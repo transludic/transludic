@@ -36,6 +36,7 @@ mod d3dx_imports_tests;
 mod difftime;
 #[cfg(test)]
 mod dir_exports_tests;
+mod ecvt;
 mod environ;
 #[cfg(test)]
 mod environ_tests;
@@ -102,6 +103,22 @@ mod strftime_ms;
 mod string;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_crt_misc;
+#[cfg(test)]
+mod tests_path_mbcs;
+#[cfg(test)]
+mod tests_printf_ecvt;
+#[cfg(test)]
+mod tests_string_bounds;
+#[cfg(test)]
+mod tests_wcsnlen;
+#[cfg(test)]
+mod tests_wildcard_ansi;
+#[cfg(test)]
+mod tests_wildcard_args;
+#[cfg(test)]
+mod tests_xcptinfoptrs_filter;
 mod time;
 #[cfg(test)]
 mod time_tests;
@@ -117,6 +134,7 @@ mod wide;
 pub use cxx::*;
 pub use cxx_eh::*;
 pub use difftime::*;
+pub use ecvt::*;
 pub use environ::*;
 pub use error_mode::*;
 pub use heap::*;
@@ -317,7 +335,11 @@ impl Tls {
     const WASCTIME: u32 = 192;
     /// fgetc's byte, past _wasctime's 52 bytes (issue 0910: it was at 240, inside them).
     const SCRATCH: u32 = 244;
-    const SIZE: u32 = 248;
+    /// _ecvt/_fcvt digit buffer (349 digits + NUL).
+    const CVT: u32 = 248;
+    /// __pxcptinfoptrs() pointer slot (8 bytes for 32/64-bit).
+    const XCPTINFO: u32 = 608;
+    const SIZE: u32 = 616;
 }
 
 fn tls(ctx: &mut Context) -> u32 {
@@ -479,6 +501,12 @@ fn os_version(ctx: &mut Context) -> (u32, u32, u32) {
 #[win32_derive::dllexport(cdecl)]
 pub fn __p__fmode(ctx: &mut Context) -> u32 {
     data_export(ctx, "_fmode").unwrap()
+}
+
+// Wine: dlls/msvcrt/data.c __p___argc: &__argc.
+#[win32_derive::dllexport(cdecl)]
+pub fn __p___argc(ctx: &mut Context) -> u32 {
+    data_export(ctx, "__argc").unwrap_or(0)
 }
 
 // Wine: dlls/msvcrt/data.c __p___argv: &__argv.

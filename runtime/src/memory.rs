@@ -455,7 +455,7 @@ impl<'a> Memory<'a> {
     /// This returns an allocated string rather than a reference due to alignment.
     pub fn read_wstr(&self, addr: u32) -> U16String {
         self.check_access(addr);
-        let buf = &self.bytes[fold(addr) as usize..];
+        let buf = self.bytes.get(fold(addr) as usize..).unwrap_or(&[]);
         let mut str: Vec<u16> = vec![];
         for chunk in buf.chunks_exact(2) {
             if chunk == &[0, 0] {
@@ -1109,6 +1109,17 @@ pub(crate) mod test_hooks {
 
     pub fn get(c: &'static LocalKey<Cell<u32>>) -> u32 {
         c.with(|c| c.get())
+    }
+
+    #[test]
+    fn read_wstr_out_of_bounds_returns_empty() {
+        let mut mem = Memory::leak_new(0x10000);
+        mem.null_page = false;
+        assert!(mem.read_wstr(0xffff_fffe).is_empty());
+        assert!(mem.read_wstr(0x10000).is_empty());
+        mem.write::<u16>(0x100, b'A' as u16);
+        mem.write::<u16>(0x102, 0);
+        assert_eq!(mem.read_wstr(0x100).as_slice(), &[b'A' as u16]);
     }
 }
 

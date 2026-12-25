@@ -10,9 +10,4 @@ pub fn CloseWindow(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("user32!CloseWindow", 0x1u32, a0)
 }
 
-#[win32_derive::dllexport(nolock)]
-pub fn GetCaretPos(_ctx: &mut Context, a0: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetCaretPos", 0x0u32, a0)
-}
-
 // provenance-end

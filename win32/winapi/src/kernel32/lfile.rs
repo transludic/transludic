@@ -470,8 +470,23 @@ pub(super) fn is_8dot3(name: &str) -> bool {
 /// component as given and gives any other its short name (shortname.rs). Err is the error code.
 // provenance: wine-informed dlls/kernelbase/file.c GetLongPathNameW
 fn long_path(name: &str, short: bool) -> Result<String, u32> {
+    long_path_inner(name, short, false)
+}
+
+fn long_path_inner(name: &str, short: bool, allow_long: bool) -> Result<String, u32> {
     if name.is_empty() {
         return Err(3); // ERROR_PATH_NOT_FOUND
+    }
+    if let Some(rest) = name.strip_prefix("\\\\?\\")
+        && !rest
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("UNC\\"))
+    {
+        let walked = long_path_inner(rest, short, true)?;
+        return Ok(format!("\\\\?\\{walked}"));
+    }
+    if !allow_long && name.len() >= 260 {
+        return Err(3); // ERROR_PATH_NOT_FOUND (path.c:1296, 1321-1322)
     }
     if name.starts_with("\\\\") {
         // GetLongPathName: Windows walks \\<this computer>\<X>$\... as the X: path it names
@@ -479,7 +494,7 @@ fn long_path(name: &str, short: bool) -> Result<String, u32> {
         // returns every UNC path as given (kernelbase/file.c GetLongPathNameW's FIXME), as we
         // do for other hosts.
         if !short && let Some((share, drive_path)) = local_admin_share(name) {
-            let walked = long_path(&drive_path, false)?;
+            let walked = long_path_inner(&drive_path, false, allow_long)?;
             return Ok(format!("{share}{}", walked.get(2..).unwrap_or("")));
         }
         if short {
@@ -581,7 +596,7 @@ fn put_path_result(
     };
     let units: Vec<u16> = path.encode_utf16().collect();
     let len = units.len() as u32;
-    if len.wrapping_add(1) > size {
+    if buf == 0 || len.wrapping_add(1) > size {
         return len.wrapping_add(1);
     }
     for (i, &u) in units.iter().chain(std::iter::once(&0)).enumerate() {

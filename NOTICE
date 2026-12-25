@@ -92,6 +92,7 @@ in their comments.
     console_wine.rs (when present)
     expand_env_wine.rs
     file.rs
+    find_short_wine.rs
     format_msg.rs
     hlocal.rs
     memstatus_wine.rs

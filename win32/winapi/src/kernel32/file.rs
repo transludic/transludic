@@ -1044,6 +1044,34 @@ static FILE_ACCESS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>
 static FILE_PATHS: std::sync::Mutex<Option<std::collections::HashMap<u32, std::path::PathBuf>>> =
     std::sync::Mutex::new(None);
 
+/// Handles opened with FILE_FLAG_DELETE_ON_CLOSE: (real host path, opened host path).
+/// Unlinked when the last handle to the file closes.
+static DELETE_ON_CLOSE: std::sync::Mutex<
+    Option<std::collections::HashMap<u32, (std::path::PathBuf, std::path::PathBuf)>>,
+> = std::sync::Mutex::new(None);
+
+/// Whether `name` names the NUL DOS device ("NUL", "NUL:", "\\.\NUL", "//./NUL", "C:\NUL", etc.).
+// Wine: dlls/ntdll/path.c RtlIsDosDeviceName_U / server/file.c
+fn is_nul_device(name: &str) -> bool {
+    let b = name.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    if b.len() >= 4
+        && b.first().copied().is_some_and(sep)
+        && b.get(1).copied().is_some_and(sep)
+        && matches!(b.get(2), Some(b'.' | b'?'))
+        && b.get(3).copied().is_some_and(sep)
+    {
+        let rest = name.get(4..).unwrap_or("").trim_end_matches([':', ' ']);
+        return rest.eq_ignore_ascii_case("NUL");
+    }
+    if let Some((start, len)) = super::k32file3::dos_device(name)
+        && let Some(dev) = name.get(start..start.saturating_add(len))
+    {
+        return dev.eq_ignore_ascii_case("NUL");
+    }
+    false
+}
+
 /// The host path a CreateFile handle was opened on.
 pub(super) fn handle_path(handle: u32) -> Option<std::path::PathBuf> {
     FILE_PATHS
@@ -1116,6 +1144,42 @@ pub(super) fn access_grants(access: u32, write: bool) -> bool {
     access & (rights | GENERIC_ALL) != 0
 }
 
+/// The desired access mask a file handle was opened with (None if not recorded).
+pub(crate) fn file_handle_access(handle: u32) -> Option<u32> {
+    let guard = FILE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|m| m.get(&handle)).copied()
+}
+
+/// Whether a file handle's access mask allows CreateFileMapping with `protect`.
+// Wine: dlls/ntdll/unix/sync.c NtCreateSection; kernel32 tests virtual.c test_mapping
+// (4183-4191): PAGE_READWRITE / PAGE_EXECUTE_READWRITE without SEC_IMAGE need write access;
+// execute protections need FILE_EXECUTE; all valid mapping protections need read access.
+pub(super) fn file_access_allows_mapping(handle: u32, protect: u32) -> bool {
+    let guard = FILE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(access) = guard.as_ref().and_then(|m| m.get(&handle)).copied() else {
+        return true;
+    };
+    drop(guard);
+    const SEC_IMAGE: u32 = 0x0100_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    const FILE_EXECUTE: u32 = 0x20;
+    let base = protect & 0xff;
+    let needs_read = matches!(base, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80);
+    let needs_write = matches!(base, 0x04 | 0x40) && protect & SEC_IMAGE == 0;
+    let needs_exec = matches!(base, 0x20 | 0x40 | 0x80);
+    if needs_read && !access_grants(access, false) {
+        return false;
+    }
+    if needs_write && !access_grants(access, true) {
+        return false;
+    }
+    if needs_exec && access & (GENERIC_EXECUTE | GENERIC_ALL | FILE_EXECUTE | MAXIMUM_ALLOWED) == 0
+    {
+        return false;
+    }
+    true
+}
+
 /// With other threads to run, wait for the download an open of `path` would wait for (the web
 /// reads a small file whole when it's opened) with the turn handed over, as ReadFile does (issue
 /// 1880). Before CreateFile's share check, so the check and the open stay one step with the turn
@@ -1179,6 +1243,16 @@ fn open_reserved(
     if let Some(h) = console_device(name, dwDesiredAccess) {
         return h;
     }
+    // Wine: server/file.c / dlls/ntdll/path.c — NUL device is a character bit-bucket.
+    if is_nul_device(name) {
+        let handle = lock().objects.add(Object::Nul(1));
+        super::set_last_error(0);
+        return handle;
+    }
+    if let Some(code) = super::k32file3::name_refusal(name) {
+        super::set_last_error(code);
+        return crate::HANDLE::invalid();
+    }
     // The host file is opened for what the access mask grants (issue 0745: GENERIC_ALL and
     // FILE_WRITE_DATA/FILE_APPEND_DATA write too).
     let write = access_grants(dwDesiredAccess, true);
@@ -1214,6 +1288,15 @@ fn open_reserved(
     // or copied up as a file (issues 1268, 1275, 1276; TRUNCATE_EXISTING without GENERIC_WRITE
     // was refused above, 87, as Windows orders them).
     let real = resolve_real(name);
+    if let Some(code) = super::k32file3::trailing_separator_refusal(
+        name,
+        is_merged_dir(&real),
+        creates,
+        dwFlagsAndAttributes & FILE_FLAG_BACKUP_SEMANTICS != 0,
+    ) {
+        super::set_last_error(code);
+        return crate::HANDLE::invalid();
+    }
     if is_merged_dir(&real) {
         let h = open_directory(
             &real,
@@ -1330,6 +1413,14 @@ fn open_reserved(
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
             let handle = add_file_handle(file, &path, dwDesiredAccess, dwFlagsAndAttributes);
+            if dwFlagsAndAttributes & 0x0400_0000 != 0 {
+                // FILE_FLAG_DELETE_ON_CLOSE: unlink when the last handle closes.
+                DELETE_ON_CLOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .insert(handle.to_raw(), (real.clone(), path.clone()));
+            }
             if dwFlagsAndAttributes & 0x4000_0000 != 0 {
                 // FILE_FLAG_OVERLAPPED: BindIoCompletionCallback takes only these (issue 1571).
                 super::iocb::note_overlapped(handle.to_raw());
@@ -1926,6 +2017,38 @@ pub fn ReadFile(
     }
     let offset = overlapped_pos(ctx, lpOverlapped.addr, false);
     let mut kernel32 = lock_io(hFile.to_raw());
+    if matches!(kernel32.objects.get(hFile), Some(Object::Nul(_))) {
+        drop(kernel32);
+        if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToRead, true) {
+            super::set_last_error(998); // ERROR_NOACCESS
+            return false;
+        }
+        if crate::guest::bytes_mut(
+            &mut ctx.memory,
+            lpBuffer.addr,
+            nNumberOfBytesToRead as usize,
+        )
+        .is_none()
+        {
+            crate::guest::bad_pointer("ReadFile", lpBuffer.addr);
+            return false;
+        }
+        if lpOverlapped.addr != 0 {
+            let eof = nNumberOfBytesToRead != 0;
+            overlapped_done(
+                ctx,
+                hFile.to_raw(),
+                lpOverlapped.addr,
+                if eof { STATUS_END_OF_FILE } else { 0 },
+                0,
+            );
+            if eof {
+                super::set_last_error(38); // ERROR_HANDLE_EOF
+                return false;
+            }
+        }
+        return true;
+    }
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("ReadFile({hFile:?}): unknown handle");
         drop(kernel32);
@@ -1933,15 +2056,17 @@ pub fn ReadFile(
         super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
-    if offset.is_some() && !seek_overlapped(file, offset, "ReadFile", hFile.to_raw()) {
-        return false;
-    }
     if !file_access_allows(hFile.to_raw(), false) {
         return false; // (its error set)
     }
     let file = file.clone();
     // Wine: dlls/kernelbase/file.c ReadFile -> NtReadFile, whose check of the user buffer fails
     // the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS) for memory the process can't write.
+    if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToRead, true) {
+        drop(kernel32);
+        super::set_last_error(998); // ERROR_NOACCESS (kernel32 tests file.c 3538-3584)
+        return false;
+    }
     let Some(buf) = crate::guest::bytes_mut(
         &mut ctx.memory,
         lpBuffer.addr,
@@ -1951,6 +2076,9 @@ pub fn ReadFile(
         crate::guest::bad_pointer("ReadFile", lpBuffer.addr);
         return false;
     };
+    if offset.is_some() && !seek_overlapped(&mut *file.get(), offset, "ReadFile", hFile.to_raw()) {
+        return false;
+    }
     if nNumberOfBytesToRead != 0 {
         runtime::tso_bulk_release();
     }
@@ -2007,6 +2135,11 @@ pub fn WriteFile(
     // Wine: with an OVERLAPPED the write is at its Offset/OffsetHigh, and Internal/InternalHigh
     // receive the status and the count (see ReadFile).
     let offset = overlapped_pos(ctx, lpOverlapped.addr, true);
+    // Wine: dlls/kernelbase/file.c WriteFile: `if (result) *result = 0;` before NtWriteFile, so
+    // a failed write reports 0 bytes (kernel32 tests file.c 3519-3536).
+    if lpNumberOfBytesWritten.addr != 0 {
+        let _ = lpNumberOfBytesWritten.write(&mut ctx.memory, 0);
+    }
     // Wine: dlls/kernelbase/file.c WriteFile -> NtWriteFile: a buffer the process can't read
     // fails the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS); *result is stored when
     // result isn't NULL (a bad one faults: guest::bad_pointer).
@@ -2076,6 +2209,20 @@ pub fn WriteFile(
         return r.is_some() as u32;
     }
     let kernel32 = lock_io(hFile);
+    if matches!(
+        kernel32.objects.get(crate::HANDLE::from_raw(hFile)),
+        Some(Object::Nul(_))
+    ) {
+        drop(kernel32);
+        if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToWrite, false) {
+            super::set_last_error(1784); // ERROR_INVALID_USER_BUFFER
+            return 0;
+        }
+        if lpOverlapped.addr != 0 {
+            overlapped_done(ctx, hFile, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
+        }
+        return written(ctx);
+    }
     let Some(Object::File(file)) = kernel32.objects.get(crate::HANDLE::from_raw(hFile)) else {
         log::warn!("WriteFile({hFile:x}): unknown handle");
         drop(kernel32);
@@ -2085,6 +2232,13 @@ pub fn WriteFile(
     };
     if !file_access_allows(hFile, true) {
         return 0; // (its error set)
+    }
+    // Wine: dlls/ntdll/unix/file.c NtWriteFile: virtual_check_buffer_for_read fails,
+    // STATUS_INVALID_USER_BUFFER (kernel32 tests file.c 3512-3536).
+    if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToWrite, false) {
+        drop(kernel32);
+        super::set_last_error(1784); // ERROR_INVALID_USER_BUFFER
+        return 0;
     }
     let Some(buf) = crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
     else {
@@ -2157,6 +2311,16 @@ pub fn SetFilePointer(
         lDistanceToMove as i64
     };
     let kernel32 = lock_io(hFile.to_raw());
+    if matches!(kernel32.objects.get(hFile), Some(Object::Nul(_))) {
+        drop(kernel32);
+        if lpDistanceToMoveHigh.addr != 0
+            && lpDistanceToMoveHigh.write(&mut ctx.memory, 0).is_none()
+        {
+            crate::guest::bad_pointer("SetFilePointer", lpDistanceToMoveHigh.addr);
+            return INVALID_SET_FILE_POINTER;
+        }
+        return 0;
+    }
     let Some(Object::File(file)) = kernel32.objects.get(hFile) else {
         log::warn!("SetFilePointer({hFile:?}): unknown handle");
         drop(kernel32);
@@ -2234,6 +2398,13 @@ pub fn SetEndOfFile(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let Ok(pos) = file.stream_position() else {
         return false;
     };
+    let len = file.seek(std::io::SeekFrom::End(0)).unwrap_or(pos);
+    let _ = file.seek(std::io::SeekFrom::Start(pos));
+    if let Some(code) = super::k32file3::shrink_refusal(hFile.to_raw(), len, pos) {
+        drop(kernel32);
+        super::set_last_error(code);
+        return false;
+    }
     let ok = file.set_len(pos).is_ok();
     drop(kernel32);
     if ok {
@@ -2273,6 +2444,7 @@ pub fn FlushFileBuffers(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
             finish_nolock_io();
             ok
         }
+        Some(Object::Nul(_)) => true,
         Some(Object::Pipe(p)) if !p.is_write_end() => {
             drop(kernel32);
             super::set_last_error(5); // ERROR_ACCESS_DENIED
@@ -2326,10 +2498,16 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         }
     }
     let raw = hObject.to_raw();
+    // Wine: server/handle.c close_handle refuses handles with HANDLE_FLAG_PROTECT_FROM_CLOSE.
+    if super::handleinfo::get_flags(raw) & 2 != 0 {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
     if always_open(raw) {
         return true;
     }
     if super::console::close_buffer(raw) || super::selfproc::close(raw) {
+        super::handleinfo::forget_flags(raw);
         return true; // a CreateConsoleScreenBuffer handle, or OpenProcess of this process
     }
     // Serialize with any in-flight I/O and hold the `kernel32::State` lock across both the
@@ -2373,6 +2551,15 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         m.remove(&hObject.to_raw());
     }
     if lock().objects.get(hObject).is_none() {
+        super::handleinfo::forget_flags(hObject.to_raw());
+        let del = DELETE_ON_CLOSE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|m| m.remove(&hObject.to_raw()));
+        if let Some((real, path)) = del {
+            run_delete_on_close(&real, &path);
+        }
         super::share::forget(hObject.to_raw());
         super::ntquery_file::forget(hObject.to_raw());
         // Outstanding directory change requests complete first: their completion packet or
@@ -2385,6 +2572,73 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         finish_nolock_io();
     }
     true
+}
+
+/// Unlink a FILE_FLAG_DELETE_ON_CLOSE file once its last file and mapping references are closed,
+/// using wide::delete_file's overlay removal path so any underlying real copy is removed too.
+// Wine: server/fd.c inode_destroy, unlink_closed_fd
+fn run_delete_on_close(real: &std::path::Path, path: &std::path::Path) {
+    let ov_shadow = overlay().and_then(|ov| shadow(ov, initial_cwd(), real));
+    let _ = super::wide::unlink_resolved(real, ov_shadow.as_deref(), path);
+    super::change::notify(path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+}
+
+/// A mapped file's handle was closed while mappings still hold it: transfer its deferred close
+/// state (`DELETE_ON_CLOSE`, `FILE_PATHS`) to the internal kept handle so cleanup runs when the
+/// last mapping closes (`finish_mapped_file_close`).
+// Wine: server/mapping.c mapping_destroy, server/fd.c inode_destroy
+pub(super) fn defer_close_for_mapping(from: u32, to: u32) {
+    if let Some(m) = FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        && let Some(path) = m.remove(&from)
+    {
+        m.insert(to, path);
+    }
+    if let Some(m) = DELETE_ON_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        && let Some(entry) = m.remove(&from)
+    {
+        m.insert(to, entry);
+    }
+}
+
+/// Finish close cleanup for a deferred-close file whose last mapping just closed.
+// Wine: server/mapping.c mapping_destroy, server/fd.c inode_destroy
+pub(super) fn finish_mapped_file_close(kept: u32) {
+    if let Some(m) = FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        m.remove(&kept);
+    }
+    let del = DELETE_ON_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.remove(&kept));
+    if let Some((real, path)) = del {
+        run_delete_on_close(&real, &path);
+    }
+    super::share::forget(kept);
+}
+
+/// Delete any remaining FILE_FLAG_DELETE_ON_CLOSE files when the process exits.
+// Wine: server/process.c process_destroy -> close_handle -> inode_destroy
+pub(super) fn flush_delete_on_close() {
+    let entries: Vec<_> = DELETE_ON_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .map(|m| m.drain().map(|(_, v)| v).collect())
+        .unwrap_or_default();
+    for (real, path) in entries {
+        run_delete_on_close(&real, &path);
+    }
 }
 
 /// Extra references DuplicateHandle made to objects without a count of their own (files;
@@ -2472,6 +2726,7 @@ pub fn GetFileType(_ctx: &mut Context, hFile: u32) -> u32 /* FILE_TYPE */ {
     }
     match lock().objects.get(crate::HANDLE::from_raw(hFile)) {
         Some(Object::File(_)) => return FILE_TYPE_DISK,
+        Some(Object::Nul(_)) => return FILE_TYPE_CHAR,
         Some(Object::Pipe(_)) => return FILE_TYPE_PIPE,
         Some(Object::Mailslot(_)) => {
             super::set_last_error(0); // NO_ERROR
@@ -2522,8 +2777,7 @@ pub struct FindEntry {
     pub name: String,
     pub size: u64,
     pub is_dir: bool,
-    /// Creation, last access and last write, as GetFileTime reports them (ftime.rs); 0 for a
-    /// directory.
+    /// Creation, last access and last write, as GetFileTime reports them (ftime.rs).
     pub times: [u64; 3],
     /// The 8.3 short name (cAlternateFileName, shortname.rs); empty for a name that is a legal
     /// 8.3 name already, and for "." and "..".
@@ -2773,7 +3027,8 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
                     }
                     n = next_dot;
                 }
-                break;
+                // Wine's `break` here leaves the switch, not the outer loop: the name's last
+                // part is then matched against the rest of the mask ("<<" finds "a.a").
             }
             '?' => {
                 m = m.saturating_add(1);
@@ -2815,7 +3070,7 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
 /// "New001").
 // provenance: wine-port dlls/ntdll/unix/file.c match_filename (LGPL-2.1-or-later)
 // Wine: dlls/ntdll/unix/file.c:1233-1240 match_filename (".." is matched as ".")
-fn dos_match(pattern: &str, name: &str) -> bool {
+pub(super) fn dos_match(pattern: &str, name: &str) -> bool {
     let mask = fixup_mask(pattern);
     let mut name: Vec<char> = name.chars().collect();
     if name == ['.', '.'] {
@@ -2826,6 +3081,9 @@ fn dos_match(pattern: &str, name: &str) -> bool {
 
 /// The directory entries a FindFirstFile pattern matches, sorted by name.
 pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
+    if let Some(device) = super::k32file3::device_entries(pattern) {
+        return device;
+    }
     let pattern = pattern.replace('\\', "/");
     let (dir, file_pattern) = match pattern.rfind('/') {
         // "C:\name": the root's entries ("C:" alone is the drive's current directory).
@@ -2863,7 +3121,12 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let alias = super::shortname::long_for_pattern(file_pattern, &listing);
     let matched: Vec<&host::fs::DirEntry> = listing
         .iter()
-        .filter(|e| dos_match(file_pattern, &e.name) || alias.as_deref() == Some(e.name.as_str()))
+        .filter(|e| {
+            let long = dos_match(file_pattern, &e.name);
+            // Wine: dlls/ntdll/unix/file.c append_entry, the short name when the long misses.
+            long || super::find_short_wine::matches_short(file_pattern, &e.name, long)
+                || alias.as_deref() == Some(e.name.as_str())
+        })
         .collect();
     // The short names (cAlternateFileName), numbered over the whole listing as GetShortPathName
     // and opens number them (shortname.rs; Wine: dlls/ntdll/unix/file.c get_dir_data_entry's
@@ -2878,12 +3141,9 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
         // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
         // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
-        // The times GetFileTime gives the same file (ftime.rs), so the two agree.
-        let times = if entry.is_dir {
-            [0; 3]
-        } else {
-            super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)))
-        };
+        // The times GetFileTime gives the same file or directory (ftime.rs), so FileTimeToDosDateTime
+        // succeeds on every FindFirstFile entry.
+        let times = super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)));
         entries.push(FindEntry {
             alt: short.get(&entry.name).cloned().unwrap_or_default(),
             name: entry.name.clone(),
@@ -2907,7 +3167,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
                         name: d.into(),
                         size: 0,
                         is_dir: true,
-                        times: [0; 3],
+                        times: super::ftime::get(&resolve_path(&format!("{dir_name}/{d}"))),
                         alt: String::new(),
                     },
                 );
@@ -2915,7 +3175,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         }
     }
     if entries.is_empty() {
-        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
+        super::set_last_error(super::k32file3::empty_find_error(&dir));
     }
     entries
 }

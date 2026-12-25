@@ -73,7 +73,6 @@ const WS_BORDER: u32 = 0x0080_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
 const WS_HSCROLL: u32 = 0x0010_0000;
 const WS_EX_CLIENTEDGE: u32 = 0x200;
-const WS_EX_TOPMOST: u32 = 0x8;
 const WS_EX_TOOLWINDOW: u32 = 0x80;
 const WS_EX_NOPARENTNOTIFY: u32 = 0x4;
 
@@ -187,7 +186,6 @@ impl Combo {
 }
 
 static COMBOS: std::sync::Mutex<Option<HashMap<u32, Combo>>> = std::sync::Mutex::new(None);
-
 fn combos() -> std::sync::MutexGuard<'static, Option<HashMap<u32, Combo>>> {
     COMBOS
         .lock()
@@ -547,7 +545,9 @@ fn create(ctx: &mut Context, hwnd: u32, parent: u32, style: u32, wide: bool) -> 
         lb_style = (lb_style | WS_VISIBLE) & !WS_BORDER;
         lb_ex |= WS_EX_CLIENTEDGE;
     } else {
-        lb_ex |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        // Wine: dlls/user32/combo.c COMBO_Create (WS_CHILD drops WS_EX_TOPMOST until
+        // CB_SHOWDROPDOWN's SetWindowPos(HWND_TOPMOST); tests/combo.c test_listbox_styles).
+        lb_ex |= WS_EX_TOOLWINDOW;
     }
     let d = c.dropped_rect;
     let list = controls::create_part(

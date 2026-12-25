@@ -6,7 +6,7 @@
 
 use runtime::{CodeMap, ContFn};
 
-const ROWS: [(u32, ContFn); 10] = [
+const ROWS: [(u32, ContFn); 12] = [
     (
         crate::kernel32::SEH_NESTED_HANDLER,
         crate::kernel32::seh_nested_handler,
@@ -39,13 +39,21 @@ const ROWS: [(u32, ContFn); 10] = [
         crate::kernel32::VEH64_AFTER_HANDLER,
         crate::kernel32::veh64_after_handler,
     ),
-    // The ListBox, Edit and ComboBox classes' window procedures (user32/controls.rs).
+    // The builtin control classes' window procedures (user32/controls.rs).
     (
         crate::user32::LISTBOX_PROC,
         crate::user32::listbox_proc_stdcall,
     ),
     (crate::user32::EDIT_PROC, crate::user32::edit_proc_stdcall),
     (crate::user32::COMBO_PROC, crate::user32::combo_proc_stdcall),
+    (
+        crate::user32::STATIC_PROC,
+        crate::user32::static_proc_stdcall,
+    ),
+    (
+        crate::user32::BUTTON_PROC,
+        crate::user32::button_proc_stdcall,
+    ),
 ];
 
 /// The reserved entries.

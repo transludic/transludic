@@ -2,7 +2,7 @@
 use runtime::Context;
 
 use super::*;
-use crate::{Ptr, RECT, stub};
+use crate::Ptr;
 
 // Wine: dlls/win32u/sysparams.c get_system_metrics (the values: system_metric's table)
 #[win32_derive::dllexport(nolock)]
@@ -41,13 +41,28 @@ pub(crate) fn system_metric(nIndex: u32) -> i32 {
     let dx = (w as i32).wrapping_sub(640);
     let dy = (h as i32).wrapping_sub(480);
     let table = |i: u32| METRICS.get(i as usize).copied().unwrap_or(0);
+    if let Some(v) = super::sysparams::metric_override(nIndex) {
+        return v;
+    }
     match nIndex {
         0 | 16 => w as i32, // SM_CXSCREEN, SM_CXFULLSCREEN
         1 | 17 => h as i32, // SM_CYSCREEN, SM_CYFULLSCREEN
-        // SM_CXMAXTRACK, SM_CXMAXIMIZED, SM_CXVIRTUALSCREEN
-        59 | 61 | 78 => table(nIndex).wrapping_add(dx),
-        // SM_CYMAXTRACK, SM_CYMAXIMIZED, SM_CYVIRTUALSCREEN
-        60 | 62 | 79 => table(nIndex).wrapping_add(dy),
+        // Wine: dlls/win32u/sysparams.c get_system_metrics: SM_CX/CYMAXTRACK and SM_CXMAXIMIZED
+        // track SM_CXFRAME/SM_CYFRAME (border_width + 3).
+        59 => (w as i32)
+            .wrapping_add(4)
+            .wrapping_add(system_metric(32).wrapping_mul(2)), // SM_CXMAXTRACK
+        60 => (h as i32)
+            .wrapping_add(4)
+            .wrapping_add(system_metric(33).wrapping_mul(2)), // SM_CYMAXTRACK
+        61 => (w as i32).wrapping_add(system_metric(32).wrapping_mul(2)), // SM_CXMAXIMIZED
+        62 => table(62)
+            .wrapping_add(dy)
+            .wrapping_sub(8)
+            .wrapping_add(system_metric(33).wrapping_mul(2)), // SM_CYMAXIMIZED
+        // SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+        78 => table(nIndex).wrapping_add(dx),
+        79 => table(nIndex).wrapping_add(dy),
         // An index past the table (SM_CMONITORS 80 is in it; SM_REMOTESESSION 0x1000 and
         // SM_SHUTTINGDOWN 0x2000 aren't) is one Windows 2000 doesn't know: 0, as there.
         _ => table(nIndex),
@@ -129,40 +144,45 @@ pub fn AttachThreadInput(ctx: &mut Context, idAttach: u32, idAttachTo: u32, fAtt
     }
 }
 
-/// Wine: dlls/user32/cursoricon.c CreateCursor (a cursor from the planes). Cursors aren't drawn
-/// here: a handle of its own that nothing shows (faked), as LoadCursorA's. Strict import gate
-/// (StarCraft's storm.dll): it was a stub returning NULL.
+/// Wine: dlls/user32/cursoricon.c CreateCursor (CreateIconIndirect of combined AND/XOR mask).
 #[win32_derive::dllexport(nolock)]
 pub fn CreateCursor(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _hInst: HINSTANCE,
-    _xHotSpot: i32,
-    _yHotSpot: i32,
-    _nWidth: i32,
-    _nHeight: i32,
-    _pvANDPlane: Ptr<u8>,
-    _pvXORPlane: Ptr<u8>,
+    xHotSpot: i32,
+    yHotSpot: i32,
+    nWidth: i32,
+    nHeight: i32,
+    pvANDPlane: Ptr<u8>,
+    pvXORPlane: Ptr<u8>,
 ) -> HCURSOR {
-    crate::faked::faked!("user32", "CreateCursor: a handle whose cursor isn't drawn");
-    super::cursoricon::new_cursor_handle()
+    super::cursoricon::create_cursor(
+        ctx,
+        xHotSpot,
+        yHotSpot,
+        nWidth,
+        nHeight,
+        pvANDPlane.addr,
+        pvXORPlane.addr,
+    )
 }
 
-/// Wine: dlls/user32/cursoricon.c CreateIcon (CreateIconIndirect of a mask and color bitmap
-/// made from the planes, hotspot at the centre). Icons aren't drawn here (DrawIcon does
-/// nothing, GetIconInfo is FALSE): a handle of its own, as CreateCursor's (faked).
+/// Wine: dlls/user32/cursoricon.c CreateIcon (CreateIconIndirect of mask and optional color
+/// bitmap from AND/XOR planes, hotspot at the centre).
 #[win32_derive::dllexport(nolock)]
 pub fn CreateIcon(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _hInstance: u32,
-    _nWidth: i32,
-    _nHeight: i32,
-    _cPlanes: u32,
-    _cBitsPixel: u32,
-    _lpbANDbits: u32,
-    _lpbXORbits: u32,
+    nWidth: i32,
+    nHeight: i32,
+    cPlanes: u32,
+    cBitsPixel: u32,
+    lpbANDbits: u32,
+    lpbXORbits: u32,
 ) -> u32 {
-    crate::faked::faked!("user32", "CreateIcon: a handle whose icon isn't drawn");
-    super::cursoricon::new_cursor_handle()
+    super::cursoricon::create_icon(
+        ctx, nWidth, nHeight, cPlanes, cBitsPixel, lpbANDbits, lpbXORbits,
+    )
 }
 
 // provenance: wine-informed dlls/user32/winhelp.c WinHelpA
@@ -209,18 +229,33 @@ fn now_ms() -> u32 {
 /// other message is pending (`idle`), and none for a timer whose WM_TIMER is still queued
 /// (`queued`).
 /// Each as (hwnd, id, callback, time).
+#[cfg(test)]
 pub(super) fn due_timers(
     idle: bool,
     queued: impl Fn(u32, u32) -> bool,
 ) -> Vec<(u32, u32, u32, u32)> {
-    let mut timers = TIMERS.lock().unwrap();
-    if !idle || timers.is_empty() {
+    if !idle {
+        return Vec::new();
+    }
+    due_timers_for(|_| true, queued)
+}
+
+/// Due SetTimer timers whose window matches `want_hwnd` and aren't already queued.
+// Wine: server/queue.c get_message -> find_expired_timer (matched against the caller's hwnd filter)
+pub(super) fn due_timers_for(
+    want_hwnd: impl Fn(u32) -> bool,
+    queued: impl Fn(u32, u32) -> bool,
+) -> Vec<(u32, u32, u32, u32)> {
+    let mut timers = TIMERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if timers.is_empty() {
         return Vec::new();
     }
     let now = now_ms();
     let mut out = Vec::new();
     for t in timers.iter_mut() {
-        if now.wrapping_sub(t.due) as i32 >= 0 && !queued(t.hwnd, t.id) {
+        if want_hwnd(t.hwnd) && now.wrapping_sub(t.due) as i32 >= 0 && !queued(t.hwnd, t.id) {
             t.due = now.wrapping_add(t.elapse);
             out.push((t.hwnd, t.id, t.proc_, now));
         }

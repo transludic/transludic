@@ -260,12 +260,10 @@ pub fn CharNextA(ctx: &mut Context, lpsz: u32) -> u32 {
 }
 
 /// InternalGetWindowIcon (a Windows 10 export; Wine: dlls/win32u/window.c
-/// NtUserInternalGetWindowIcon): a copy of the window's icon, its class's, or IDI_APPLICATION.
-/// An invalid window is 0 with ERROR_INVALID_WINDOW_HANDLE, a type other than ICON_BIG,
-/// ICON_SMALL and ICON_SMALL2 0 with ERROR_INVALID_PARAMETER. The copy isn't made here (icons
-/// can't be copied): refused, 0.
+/// NtUserInternalGetWindowIcon): returns a copy of the window's icon, its class's, or a
+/// default icon; 0 + ERROR_INVALID_WINDOW_HANDLE / ERROR_INVALID_PARAMETER on invalid args.
 #[win32_derive::dllexport(nolock)]
-pub fn InternalGetWindowIcon(_ctx: &mut Context, hwnd: HWND, iconType: u32) -> u32 {
+pub fn InternalGetWindowIcon(ctx: &mut Context, hwnd: HWND, iconType: u32) -> u32 {
     const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
     const ICON_SMALL: u32 = 0;
     const ICON_BIG: u32 = 1;
@@ -278,12 +276,7 @@ pub fn InternalGetWindowIcon(_ctx: &mut Context, hwnd: HWND, iconType: u32) -> u
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    crate::faked::faked!(
-        kind: "refused",
-        "user32",
-        "InternalGetWindowIcon: no copy of the window's icon (0)"
-    );
-    0
+    super::cursoricon::internal_get_window_icon(ctx, hwnd.to_raw(), iconType)
 }
 
 /// Wine: dlls/win32u/hook.c NtUserSetWindowsHookEx and server/hook.c set_hook: the checks a

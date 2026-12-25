@@ -175,7 +175,7 @@ fn reset_degenerate_sizes() {
             (8192, 8192, Some((8192, 8192))),
         ] {
             let mut pp = [0u32; 14];
-            (pp[0], pp[1], pp[2]) = (w, h, D3DFMT_UNKNOWN);
+            (pp[0], pp[1], pp[2], pp[6]) = (w, h, D3DFMT_UNKNOWN, 1);
             (pp[9], pp[10]) = (1, D3DFMT_D24S8);
             ctx.memory.write(pp_at, pp);
             let before = lock().present_params;
@@ -500,7 +500,7 @@ fn reset_adds_auto_depth() {
             D3DERR_NOTFOUND
         );
         let mut pp = [0u32; 14];
-        (pp[0], pp[1], pp[2]) = (400, 300, D3DFMT_X8R8G8B8);
+        (pp[0], pp[1], pp[2], pp[6]) = (400, 300, D3DFMT_X8R8G8B8, 1);
         (pp[9], pp[10]) = (1, D3DFMT_D24S8);
         ctx.memory.write(pp_at, pp);
         assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
@@ -569,7 +569,7 @@ fn lost_device_until_reset() {
         }
         let pp_at = 0x3000;
         let mut pp = [0u32; 14];
-        (pp[0], pp[1], pp[2], pp[8]) = (640, 480, D3DFMT_X8R8G8B8, 1);
+        (pp[0], pp[1], pp[2], pp[6], pp[8]) = (640, 480, D3DFMT_X8R8G8B8, 1, 1);
         (pp[9], pp[10]) = (1, D3DFMT_D24S8);
         ctx.memory.write(pp_at, pp);
         let present = |ctx: &mut Context| IDirect3DDevice9::Present(ctx, 0, 0, 0, 0, 0);
@@ -1324,7 +1324,7 @@ fn reset_with_default_pool_resources_is_logged() {
             }
             let pp_at = 0x3000;
             let mut pp = [0u32; 14];
-            (pp[0], pp[1], pp[2]) = (640, 480, D3DFMT_X8R8G8B8);
+            (pp[0], pp[1], pp[2], pp[6]) = (640, 480, D3DFMT_X8R8G8B8, 1);
             ctx.memory.write(pp_at, pp);
             assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
             assert!(!logged(), "nothing Wine's Reset refuses");

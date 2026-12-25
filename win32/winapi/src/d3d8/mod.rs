@@ -44,7 +44,15 @@ mod edge_tests_gdi_window;
 mod edge_tests_multisample;
 mod ifaces;
 #[cfg(test)]
+mod tests_copy_rects_raw;
+#[cfg(test)]
+mod tests_copy_rects_same;
+#[cfg(test)]
+mod tests_device_refcount;
+#[cfg(test)]
 mod tests_legacy_lighting_cleared;
+#[cfg(test)]
+mod tests_validate_device;
 pub mod translate;
 
 pub use ifaces::*;
@@ -230,15 +238,8 @@ fn write_words(ctx: &mut Context, addr: u32, words: &[u32]) {
 
 /// Copy `n` bytes between guest addresses (a word at a time, then the tail).
 fn copy_guest(ctx: &mut Context, dst: u32, src: u32, n: u32) {
-    let words = n >> 2;
-    for i in 0..words {
-        let at = i.wrapping_mul(4);
-        let w = ctx.memory.read::<u32>(src.wrapping_add(at));
-        ctx.memory.write::<u32>(dst.wrapping_add(at), w);
-    }
-    for i in (words << 2)..n {
-        let b = ctx.memory.read::<u8>(src.wrapping_add(i));
-        ctx.memory.write::<u8>(dst.wrapping_add(i), b);
+    if !crate::guest::copy(&mut ctx.memory, dst, src, n as usize) {
+        log::error!("d3d8: copy_guest: {src:#x} -> {dst:#x} (+{n:#x}) isn't guest memory");
     }
 }
 
@@ -452,11 +453,17 @@ fn create_device(
         return hr;
     }
     d3d8_defaults();
-    // The device holds its IDirect3D8 (Wine: device_init's IDirect3D8_AddRef).
-    d3d9::lock().d3d = this;
+    // The device holds its IDirect3D8 (Wine: dlls/d3d8/device.c device_init IDirect3D8_AddRef).
+    let device = ctx.memory.read::<u32>(out);
+    {
+        let mut st = d3d9::lock();
+        st.d3d = this;
+        if let Some(o) = st.objects.get_mut(&device) {
+            o.owner = this;
+        }
+    }
     d3d9::addref(this);
     // A new device: the old one's handles are gone with it, and their d3d9 objects.
-    let device = ctx.memory.read::<u32>(out);
     let old = with_handles(|h| {
         std::mem::replace(
             h,
@@ -469,6 +476,19 @@ fn create_device(
     });
     drop_handles(ctx, old.entries);
     S_OK
+}
+
+/// Called from d3d9::free when a device reaches 0 references and is destroyed: frees d3d8's
+/// handle table (Wine: dlls/d3d8/device.c d3d8_device_Release).
+pub(crate) fn on_device_freed(ctx: &mut Context, this: u32) {
+    let entries = with_handles(|h| {
+        if h.device == this {
+            std::mem::take(h).entries
+        } else {
+            Vec::new()
+        }
+    });
+    drop_handles(ctx, entries);
 }
 
 /// Release the d3d9 objects behind handle table entries.
@@ -490,29 +510,11 @@ fn drop_handles(ctx: &mut Context, entries: Vec<Entry>) {
     }
 }
 
-/// IDirect3DDevice8::Release: the last reference frees the device and drops its reference on
-/// the IDirect3D8 (Wine: dlls/d3d8/device.c d3d8_device_Release, IDirect3D8_Release(parent)).
-/// Wine frees the handle table there too; here it stays until the next CreateDevice: d3d9's
-/// resources hold no device reference (Wine's do), so a program that releases the device before
-/// its resources reaches 0 early and may still delete its shaders and state blocks.
+/// IDirect3DDevice8::Release: the last reference frees the device, drops its reference on
+/// IDirect3D8 (`o.owner`), and frees the handle table (`on_device_freed` via `d3d9::free`).
+// Wine: dlls/d3d8/device.c d3d8_device_Release
 fn release_device(ctx: &mut Context, this: u32) -> u32 {
-    let n = d3d9::release(ctx, this);
-    if n != 0 || d3d9::lock().objects.contains_key(&this) {
-        return n;
-    }
-    // The device is gone: so is its handle table (Wine: dlls/d3d8/device.c d3d8_device_Release
-    // frees device->handle_table with the device; a new device starts with an empty one).
-    let parent = with_handles(|h| {
-        if h.device == this {
-            std::mem::take(h).parent
-        } else {
-            0
-        }
-    });
-    if parent != 0 {
-        d3d9::release(ctx, parent);
-    }
-    0
+    d3d9::release(ctx, this)
 }
 
 /// Run a d3d9 call with d3d9's present parameters converted from the d3d8 ones at `pp`, and
@@ -727,69 +729,74 @@ fn copy_rects(
         r[2] <= sw && r[3] <= sh && p[0].saturating_add(w) <= dw && p[1].saturating_add(h) <= dh
     });
     if in_gl(du) {
-        // GL holds the destination: d3d9's StretchRect copies on the GPU (a guest source is
-        // uploaded first), point filtered at the same size.
-        let rects = Scratch::new(ctx, 32);
+        // GL holds the destination: d3d9's raw StretchRect copies on the GPU (a guest source is
+        // uploaded first), point filtered at the same size, without D3D9 pool restrictions.
         for &(r, p) in &copies {
-            let d = [
-                p[0],
-                p[1],
-                p[0].saturating_add(r[2].saturating_sub(r[0])),
-                p[1].saturating_add(r[3].saturating_sub(r[1])),
+            let sr = [r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32];
+            let dr = [
+                p[0] as i32,
+                p[1] as i32,
+                p[0].saturating_add(r[2].saturating_sub(r[0])) as i32,
+                p[1].saturating_add(r[3].saturating_sub(r[1])) as i32,
             ];
-            let dst_rect = rects.addr.wrapping_add(16);
-            ctx.memory.write::<[u32; 4]>(rects.addr, r);
-            ctx.memory.write::<[u32; 4]>(dst_rect, d);
-            d3d9::IDirect3DDevice9::StretchRect(
-                ctx,
-                0,
-                src,
-                rects.addr,
-                dst,
-                dst_rect,
-                D3DTEXF_POINT,
-            );
+            d3d9::stretch_rect_raw(ctx, src, Some(sr), dst, Some(dr), D3DTEXF_POINT);
         }
-        rects.free(ctx);
         return S_OK;
     }
     // The destination is in guest memory: the source's bytes (read back from GL if it is a
-    // render target) copied row by row, in the format's blocks.
-    let locked = Scratch::new(ctx, 16);
-    let hr = d3d9::IDirect3DSurface9::LockRect(ctx, src, locked.addr, 0, D3DLOCK_READONLY);
-    if hr != S_OK {
-        locked.free(ctx);
-        return hr;
-    }
-    let hr = d3d9::IDirect3DSurface9::LockRect(ctx, dst, locked.addr.wrapping_add(8), 0, 0);
-    if hr != S_OK {
-        d3d9::IDirect3DSurface9::UnlockRect(ctx, src);
-        locked.free(ctx);
-        return hr;
-    }
-    let [sp, sbits, dp, dbits]: [u32; 4] = ctx.memory.read(locked.addr);
-    let (block, bytes) = d3d9::format_block(sf);
-    let block = block.max(1);
+    // render target) copied row by row, in the format's blocks. CopyRects reads/writes
+    // regardless of whether the surfaces are CPU-lockable; when src == dst,
+    // lock once and copy bottom-up if shifting downward so overlapping rows stay intact.
+    // Wine: dlls/d3d8/device.c d3d8_device_CopyRects
+    let (sp, sbits, dp, dbits) = if src == dst {
+        let (p, bits) = match d3d9::lock_bits_raw(ctx, src, 0, 0) {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
+        (p, bits, p, bits)
+    } else {
+        let (sp, sbits) = match d3d9::lock_bits_raw(ctx, src, 0, D3DLOCK_READONLY) {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
+        let (dp, dbits) = match d3d9::lock_bits_raw(ctx, dst, 0, 0) {
+            Ok(v) => v,
+            Err(hr) => {
+                d3d9::unlock_rect_raw(src);
+                return hr;
+            }
+        };
+        (sp, sbits, dp, dbits)
+    };
+    let (bw, bh, bytes) = d3d9::format_block_dim(sf);
+    let (bw, bh) = (bw.max(1), bh.max(1));
     for &(r, p) in &copies {
-        let blocks = |v: u32| v.checked_div(block).unwrap_or(0);
-        let row_bytes = r[2]
-            .saturating_sub(r[0])
-            .div_ceil(block)
-            .saturating_mul(bytes);
-        let rows = r[3].saturating_sub(r[1]).div_ceil(block);
-        for y in 0..rows {
+        let bx = |v: u32| v.checked_div(bw).unwrap_or(0);
+        let by = |v: u32| v.checked_div(bh).unwrap_or(0);
+        let row_bytes = r[2].saturating_sub(r[0]).div_ceil(bw).saturating_mul(bytes);
+        let rows = r[3].saturating_sub(r[1]).div_ceil(bh);
+        let reverse = src == dst && by(p[1]) > by(r[1]);
+        for i in 0..rows {
+            let y = if reverse {
+                rows.saturating_sub(1).saturating_sub(i)
+            } else {
+                i
+            };
             let s = sbits
-                .wrapping_add(blocks(r[1]).wrapping_add(y).wrapping_mul(sp))
-                .wrapping_add(blocks(r[0]).wrapping_mul(bytes));
+                .wrapping_add(by(r[1]).wrapping_add(y).wrapping_mul(sp))
+                .wrapping_add(bx(r[0]).wrapping_mul(bytes));
             let d = dbits
-                .wrapping_add(blocks(p[1]).wrapping_add(y).wrapping_mul(dp))
-                .wrapping_add(blocks(p[0]).wrapping_mul(bytes));
+                .wrapping_add(by(p[1]).wrapping_add(y).wrapping_mul(dp))
+                .wrapping_add(bx(p[0]).wrapping_mul(bytes));
             copy_guest(ctx, d, s, row_bytes);
         }
     }
-    d3d9::IDirect3DSurface9::UnlockRect(ctx, dst);
-    d3d9::IDirect3DSurface9::UnlockRect(ctx, src);
-    locked.free(ctx);
+    if src == dst {
+        d3d9::unlock_rect_raw(src);
+    } else {
+        d3d9::unlock_rect_raw(dst);
+        d3d9::unlock_rect_raw(src);
+    }
     S_OK
 }
 
@@ -821,6 +828,14 @@ fn get_front_buffer(ctx: &mut Context, dest: u32) -> u32 {
 /// render target, or than the current one when none is given, is D3DERR_INVALIDCALL; no
 /// current one, D3DERR_NOTFOUND).
 fn set_render_target(ctx: &mut Context, this: u32, rt: u32, ds: u32) -> u32 {
+    if rt != 0 {
+        let Some((_, _, _, ru)) = surface_info(rt) else {
+            return D3DERR_INVALIDCALL;
+        };
+        if ru & D3DUSAGE_RENDERTARGET == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+    }
     if ds != 0 {
         let target = if rt != 0 {
             rt
@@ -838,9 +853,6 @@ fn set_render_target(ctx: &mut Context, this: u32, rt: u32, ds: u32) -> u32 {
         if dw < rw || dh < rh || du & D3DUSAGE_DEPTHSTENCIL == 0 {
             return D3DERR_INVALIDCALL;
         }
-    }
-    if rt != 0 && surface_info(rt).is_none() {
-        return D3DERR_INVALIDCALL;
     }
     let hr = d3d9::IDirect3DDevice9::SetDepthStencilSurface(ctx, this, ds);
     if hr != S_OK || rt == 0 {

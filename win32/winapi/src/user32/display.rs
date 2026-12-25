@@ -120,6 +120,7 @@ const CDS_TEST: u32 = 0x2;
 const CDS_NORESET: u32 = 0x1000_0000;
 const DISP_CHANGE_SUCCESSFUL: i32 = 0;
 const DISP_CHANGE_BADMODE: i32 = -2;
+const DISP_CHANGE_BADPARAM: i32 = -5;
 
 /// ChangeDisplaySettings(Ex)A/W's work. `name_units`: dmDeviceName's size (32 A, 64 W).
 // Wine: dlls/win32u/sysparams.c NtUserChangeDisplaySettings: no devmode (or one naming no
@@ -146,6 +147,18 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
     } else {
         let fields = devmode.wrapping_add(name_units); // dmSpecVersion
         let tail = fields.wrapping_add(38).wrapping_add(name_units); // dmLogPixels
+        // Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExW: dmSize must be at least
+        // FIELD_OFFSET(DEVMODEW, dmICMMethod) (188); ChangeDisplaySettingsExA accepts 0.
+        if name_units == 64 {
+            let Some(dm_size) = crate::Ptr::<u16>::new(fields.wrapping_add(4)).read(&ctx.memory)
+            else {
+                crate::guest::bad_pointer("ChangeDisplaySettingsW", devmode);
+                return DISP_CHANGE_BADMODE;
+            };
+            if dm_size < 188 {
+                return DISP_CHANGE_BADMODE;
+            }
+        }
         let Some(dm_fields) = crate::Ptr::<u32>::new(fields.wrapping_add(8)).read(&ctx.memory)
         else {
             crate::guest::bad_pointer("ChangeDisplaySettings", devmode);
@@ -160,11 +173,30 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
                     .unwrap_or(0)
             }
         };
-        let (bpp, w, h) = (
+        let (bpp, w, h, freq) = (
             field(ctx, DM_BITSPERPEL, 2),
             field(ctx, DM_PELSWIDTH, 6),
             field(ctx, DM_PELSHEIGHT, 10),
+            field(ctx, DM_DISPLAYFREQUENCY, 18),
         );
+        // Wine: dlls/win32u/sysparams.c change_display_settings: DM_POSITION + DM_PELSWIDTH=0 +
+        // DM_PELSHEIGHT=0 is a monitor detach request (succeeds as no-op on the sole primary).
+        let is_detach = (dm_fields & (DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT))
+            == (DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT)
+            && w == 0
+            && h == 0;
+        if is_detach {
+            return DISP_CHANGE_SUCCESSFUL;
+        }
+        // Wine: dlls/win32u/sysparams.c find_display_mode / source_get_full_mode:
+        // DM_BITSPERPEL with 0 matches any depth (keep current depth);
+        // DM_DISPLAYFREQUENCY with 0 or 1 is the hardware default (compare only when > 1).
+        if (dm_fields & DM_PELSWIDTH != 0 && w == 0)
+            || (dm_fields & DM_PELSHEIGHT != 0 && h == 0)
+            || (dm_fields & DM_DISPLAYFREQUENCY != 0 && freq > 1 && freq != 60)
+        {
+            return DISP_CHANGE_BADMODE;
+        }
         if (bpp, w, h) == (0, 0, 0) {
             None
         } else {
@@ -249,6 +281,7 @@ fn enum_display_settings(
     mode: u32,
     devmode: u32,
     name_units: u32,
+    ex: bool,
 ) -> bool {
     if !settings_device_ok(ctx, device, name_units == 64) {
         return false;
@@ -287,10 +320,100 @@ fn enum_display_settings(
         },
     };
     let spec = devmode.wrapping_add(name_units); // dmSpecVersion
-    let size: u16 = if name_units == 64 { 188 } else { 124 };
+    let full_size: u16 = if name_units == 64 { 188 } else { 124 };
     let tail = spec.wrapping_add(38).wrapping_add(name_units); // after dmFormName: dmLogPixels
+    let caller_size = crate::Ptr::<u16>::new(spec.wrapping_add(4))
+        .read(&ctx.memory)
+        .unwrap_or(0);
+    // Wine: dlls/user32/tests/sysparams.c test_EnumDisplaySettings: EnumDisplaySettingsEx
+    // preserves a non-zero dmSize smaller than offsetof(DEVMODE, dmICMMethod) and does not
+    // write fields past caller_size.
+    if ex && caller_size > 0 && caller_size < full_size {
+        let limit = u32::from(caller_size);
+        let dm_fields_off = name_units.wrapping_add(8);
+        let mut ok = true;
+        if limit >= name_units.wrapping_add(4) {
+            ok &= crate::Ptr::<[u16; 2]>::new(spec)
+                .write(&mut ctx.memory, [DM_SPECVERSION, DM_SPECVERSION])
+                .is_some();
+        }
+        if limit >= dm_fields_off {
+            ok &= crate::Ptr::<u16>::new(spec.wrapping_add(6))
+                .write(&mut ctx.memory, 0)
+                .is_some();
+        }
+        if limit > dm_fields_off {
+            let tail_off = name_units.wrapping_add(38).wrapping_add(name_units);
+            let mut masked = fields & (DM_POSITION | DM_DISPLAYORIENTATION);
+            if limit >= tail_off.wrapping_add(6) {
+                masked |= fields & DM_BITSPERPEL;
+            }
+            if limit >= tail_off.wrapping_add(10) {
+                masked |= fields & DM_PELSWIDTH;
+            }
+            if limit >= tail_off.wrapping_add(14) {
+                masked |= fields & DM_PELSHEIGHT;
+            }
+            if limit >= tail_off.wrapping_add(18) {
+                masked |= fields & DM_DISPLAYFLAGS;
+            }
+            if limit >= tail_off.wrapping_add(22) {
+                masked |= fields & DM_DISPLAYFREQUENCY;
+            }
+            let fields_bytes = masked.to_le_bytes();
+            let fields_n = limit.saturating_sub(dm_fields_off).min(4) as usize;
+            ok &= crate::guest::write_user(
+                &mut ctx.memory,
+                spec.wrapping_add(8),
+                fields_bytes.get(..fields_n).unwrap_or(&[]),
+            );
+            if limit >= dm_fields_off.wrapping_add(12) {
+                ok &= crate::Ptr::<[u32; 2]>::new(spec.wrapping_add(12))
+                    .write(&mut ctx.memory, [0, 0])
+                    .is_some();
+            }
+            if limit >= dm_fields_off.wrapping_add(16) {
+                ok &= crate::Ptr::<u32>::new(spec.wrapping_add(20))
+                    .write(&mut ctx.memory, 0)
+                    .is_some();
+            }
+            if limit >= tail_off.wrapping_add(6) {
+                ok &= crate::Ptr::<u32>::new(tail.wrapping_add(2))
+                    .write(&mut ctx.memory, bpp)
+                    .is_some();
+            }
+            if limit >= tail_off.wrapping_add(10) {
+                ok &= crate::Ptr::<u32>::new(tail.wrapping_add(6))
+                    .write(&mut ctx.memory, w)
+                    .is_some();
+            }
+            if limit >= tail_off.wrapping_add(14) {
+                ok &= crate::Ptr::<u32>::new(tail.wrapping_add(10))
+                    .write(&mut ctx.memory, h)
+                    .is_some();
+            }
+            if limit >= tail_off.wrapping_add(18) {
+                ok &= crate::Ptr::<u32>::new(tail.wrapping_add(14))
+                    .write(&mut ctx.memory, 0)
+                    .is_some();
+            }
+            if limit >= tail_off.wrapping_add(22) {
+                ok &= crate::Ptr::<u32>::new(tail.wrapping_add(18))
+                    .write(&mut ctx.memory, 60)
+                    .is_some();
+            }
+        }
+        if !ok {
+            crate::guest::bad_pointer("EnumDisplaySettingsEx", devmode);
+            return false;
+        }
+        return true;
+    }
     let ok = crate::Ptr::<[u16; 4]>::new(spec)
-        .write(&mut ctx.memory, [DM_SPECVERSION, DM_SPECVERSION, size, 0])
+        .write(
+            &mut ctx.memory,
+            [DM_SPECVERSION, DM_SPECVERSION, full_size, 0],
+        )
         .and_then(|_| {
             // dmFields, dmPosition, dmDisplayOrientation.
             crate::Ptr::<[u32; 4]>::new(spec.wrapping_add(8))
@@ -311,19 +434,16 @@ fn enum_display_settings(
 /// Wine: dlls/user32/sysparams.c EnumDisplaySettingsA (EnumDisplaySettingsExA, flags 0).
 #[win32_derive::dllexport(nolock)]
 pub fn EnumDisplaySettingsA(ctx: &mut Context, device: u32, mode: u32, devmode: u32) -> bool {
-    enum_display_settings(ctx, device, mode, devmode, 32)
+    enum_display_settings(ctx, device, mode, devmode, 32, false)
 }
 
 /// Wine: dlls/user32/sysparams.c EnumDisplaySettingsW (EnumDisplaySettingsExW, flags 0).
 #[win32_derive::dllexport(nolock)]
 pub fn EnumDisplaySettingsW(ctx: &mut Context, device: u32, mode: u32, devmode: u32) -> bool {
-    enum_display_settings(ctx, device, mode, devmode, 64)
+    enum_display_settings(ctx, device, mode, devmode, 64, false)
 }
 
-/// Wine: dlls/user32/sysparams.c EnumDisplaySettingsExA. The flags (EDS_RAWMODE,
-/// EDS_ROTATEDMODE) pick among modes Wine's driver may hide; every mode here is listed either
-/// way. (Windows keeps a dmSize under dmFields + 1 and writes no field past it: Wine's tests
-/// mark that todo_wine, and Wine writes them as here.)
+/// Wine: dlls/user32/sysparams.c EnumDisplaySettingsExA.
 #[win32_derive::dllexport(nolock)]
 pub fn EnumDisplaySettingsExA(
     ctx: &mut Context,
@@ -332,7 +452,7 @@ pub fn EnumDisplaySettingsExA(
     devmode: u32,
     flags: u32,
 ) -> bool {
-    enum_display_settings(ctx, device, mode, devmode, 32)
+    enum_display_settings(ctx, device, mode, devmode, 32, true)
 }
 
 /// Wine: dlls/user32/sysparams.c EnumDisplaySettingsExW (NtUserEnumDisplaySettings); as
@@ -345,7 +465,7 @@ pub fn EnumDisplaySettingsExW(
     devmode: u32,
     flags: u32,
 ) -> bool {
-    enum_display_settings(ctx, device, mode, devmode, 64)
+    enum_display_settings(ctx, device, mode, devmode, 64, true)
 }
 
 #[win32_derive::dllexport(nolock)]
@@ -474,9 +594,20 @@ fn monitor_info(ctx: &mut Context, call: &str, hMonitor: u32, lpmi: u32, size: u
         return false;
     }
     let (w, h) = monitor_rect();
+    let wa = super::sysparams::work_area();
     let mut out: Vec<u8> = Vec::with_capacity(size as usize);
     out.extend_from_slice(&size.to_le_bytes());
-    for v in [0, 0, w, h, 0, 0, w, h, 1 /* MONITORINFOF_PRIMARY */] {
+    for v in [
+        0u32,
+        0,
+        w,
+        h,
+        wa.left as u32,
+        wa.top as u32,
+        wa.right as u32,
+        wa.bottom as u32,
+        1, /* MONITORINFOF_PRIMARY */
+    ] {
         out.extend_from_slice(&v.to_le_bytes());
     }
     let name = "\\\\.\\DISPLAY1";
@@ -529,7 +660,9 @@ pub fn GetMonitorInfoA(ctx: &mut Context, hMonitor: u32, lpmi: u32) -> bool {
     }
 }
 
-/// Calls the MONITORENUMPROC once, for the one monitor.
+/// Calls the MONITORENUMPROC once for the primary monitor (respecting `lprcClip` and
+/// returning the callback's BOOL result).
+// Wine: dlls/win32u/sysparams.c NtUserEnumDisplayMonitors
 #[win32_derive::dllexport(nolock)]
 pub fn EnumDisplayMonitors(
     ctx: &mut Context,
@@ -538,20 +671,48 @@ pub fn EnumDisplayMonitors(
     lpfnEnum: u32,
     dwData: u32,
 ) -> bool {
+    if lpfnEnum == 0 {
+        return false;
+    }
+    let Some(f) = ctx.try_indirect32(lpfnEnum) else {
+        crate::guest::bad_pointer("EnumDisplayMonitors", lpfnEnum);
+        return false;
+    };
     let (w, h) = monitor_rect();
+    let (mut l, mut t, mut ri, mut b) = (0i32, 0i32, w as i32, h as i32);
+    if lprcClip != 0 {
+        let Some(clip) = crate::Ptr::<crate::RECT>::new(lprcClip).read(&ctx.memory) else {
+            crate::guest::bad_pointer("EnumDisplayMonitors", lprcClip);
+            return false;
+        };
+        l = l.max(clip.left);
+        t = t.max(clip.top);
+        ri = ri.min(clip.right);
+        b = b.min(clip.bottom);
+        if l >= ri || t >= b {
+            return true;
+        }
+    }
     let rect = crate::kernel32::lock()
         .process_heap
         .alloc(&mut ctx.memory, 16);
-    for (i, v) in [0, 0, w, h].iter().enumerate() {
-        ctx.memory.write::<u32>(rect + 4 * i as u32, *v);
+    if rect == 0 {
+        return false;
     }
-    let f = ctx.indirect32(lpfnEnum);
-    let r = ctx.call_guest(f, &[HMONITOR, 0, rect, dwData]);
+    let _ = crate::Ptr::<crate::RECT>::new(rect).write(
+        &mut ctx.memory,
+        crate::RECT {
+            left: l,
+            top: t,
+            right: ri,
+            bottom: b,
+        },
+    );
+    let r = ctx.call_guest(f, &[HMONITOR, hdc, rect, dwData]);
     crate::kernel32::lock()
         .process_heap
         .free(&mut ctx.memory, rect);
-    let _ = r;
-    true
+    r != 0
 }
 
 /// DISPLAY_DEVICEW (840 bytes): adapter 0 is \\.\DISPLAY1, its monitor 0 is
@@ -590,7 +751,9 @@ pub fn EnumDisplayDevicesW(
         };
         Some(d)
     };
-    let Some((name, desc, flags)) = display_device(device.as_deref(), iDevNum) else {
+    let Some((name, desc, flags, dev_id, dev_key)) =
+        display_device(device.as_deref(), iDevNum, dwFlags)
+    else {
         return false;
     };
     // (DISPLAY_DEVICEW: cb, DeviceName[32] at 4, DeviceString[128] at 68, StateFlags at 324,
@@ -615,14 +778,10 @@ pub fn EnumDisplayDevicesW(
         ok &= crate::guest::write_user(&mut ctx.memory, at(324), &flags.to_le_bytes());
     }
     if cb >= 328 + 256 {
-        crate::faked::faked!(
-            "user32",
-            "EnumDisplayDevices: DeviceID and DeviceKey are empty"
-        );
-        ok &= put(ctx, at(328), "");
+        ok &= put(ctx, at(328), dev_id);
     }
     if cb >= 584 + 256 {
-        ok &= put(ctx, at(584), "");
+        ok &= put(ctx, at(584), dev_key);
     }
     if !ok {
         crate::guest::bad_pointer("EnumDisplayDevicesW", lpDisplayDevice);
@@ -633,9 +792,15 @@ pub fn EnumDisplayDevicesW(
 
 /// The display device a name or index gives (Wine: dlls/win32u/sysparams.c
 /// NtUserEnumDisplayDevices): with no device, the adapters (\\.\DISPLAY1 only); with an
-/// adapter's name, its monitors (\\.\DISPLAY1\Monitor0 only). (DeviceName, DeviceString,
-/// StateFlags) or None.
-fn display_device(device: Option<&str>, index: u32) -> Option<(&'static str, &'static str, u32)> {
+/// adapter's name, its monitors (\\.\DISPLAY1\Monitor0 only).
+/// Returns (DeviceName, DeviceString, StateFlags, DeviceID, DeviceKey).
+fn display_device(
+    device: Option<&str>,
+    index: u32,
+    dw_flags: u32,
+) -> Option<(&'static str, &'static str, u32, &'static str, &'static str)> {
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
+    let iface = dw_flags & EDD_GET_DEVICE_INTERFACE_NAME != 0;
     match device {
         None | Some("") if index == 0 => Some((
             "\\\\.\\DISPLAY1",
@@ -643,29 +808,50 @@ fn display_device(device: Option<&str>, index: u32) -> Option<(&'static str, &'s
             "Wine Adapter",
             // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE
             0x1 | 0x4,
+            if iface {
+                ""
+            } else {
+                "PCI\\VEN_1234&DEV_1111&SUBSYS_00000000&REV_00"
+            },
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{00000000-0000-0000-0000-000000000000}\\0000",
         )),
         Some(d) if index == 0 && d.eq_ignore_ascii_case("\\\\.\\DISPLAY1") => Some((
             "\\\\.\\DISPLAY1\\Monitor0",
             "Generic Non-PnP Monitor",
             // DISPLAY_DEVICE_ATTACHED | DISPLAY_DEVICE_ACTIVE
             0x2 | 0x1,
+            if iface {
+                "\\\\?\\DISPLAY#Default_Monitor#4&0&0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            } else {
+                "MONITOR\\Default_Monitor\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000"
+            },
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000",
         )),
         _ => None,
     }
 }
 
 /// Wine: dlls/user32/sysparams.c EnumDisplayDevicesA (EnumDisplayDevicesW, then the names in
-/// the ANSI code page): DeviceName, DeviceString and StateFlags always, DeviceID and DeviceKey
-/// when cb has room for them (left empty here: no device registry, faked).
+/// the ANSI code page).
 #[win32_derive::dllexport(nolock)]
 pub fn EnumDisplayDevicesA(
     ctx: &mut Context,
     lpDevice: u32,
     iDevNum: u32,
     lpDisplayDevice: u32,
-    _dwFlags: u32,
+    dwFlags: u32,
 ) -> bool {
     if lpDisplayDevice == 0 {
+        return false;
+    }
+    let Some(cb) = crate::guest::user_bytes(&ctx.memory, lpDisplayDevice, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    else {
+        crate::guest::bad_pointer("EnumDisplayDevicesA", lpDisplayDevice);
+        return false;
+    };
+    if cb == 0 {
         return false;
     }
     let device = if lpDevice == 0 {
@@ -678,14 +864,9 @@ pub fn EnumDisplayDevicesA(
         };
         Some(d)
     };
-    let Some((name, string, flags)) = display_device(device.as_deref(), iDevNum) else {
-        return false;
-    };
-    let Some(cb) = crate::guest::user_bytes(&ctx.memory, lpDisplayDevice, 4)
-        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-        .map(u32::from_le_bytes)
+    let Some((name, string, flags, dev_id, dev_key)) =
+        display_device(device.as_deref(), iDevNum, dwFlags)
     else {
-        crate::guest::bad_pointer("EnumDisplayDevicesA", lpDisplayDevice);
         return false;
     };
     let put = |ctx: &mut Context, at: u32, len: usize, s: &str| {
@@ -695,54 +876,60 @@ pub fn EnumDisplayDevicesA(
         }
         crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
     };
-    put(ctx, lpDisplayDevice.wrapping_add(4), 32, name); // DeviceName[32]
-    put(ctx, lpDisplayDevice.wrapping_add(36), 128, string); // DeviceString[128]
-    let _ = crate::guest::write_user(
-        &mut ctx.memory,
-        lpDisplayDevice.wrapping_add(164),
-        &flags.to_le_bytes(),
-    );
-    if cb >= 168 + 128 {
-        crate::faked::faked!(
-            "user32",
-            "EnumDisplayDevices: DeviceID and DeviceKey are empty"
+    if cb >= 4 + 32 {
+        put(ctx, lpDisplayDevice.wrapping_add(4), 32, name); // DeviceName[32]
+    }
+    if cb >= 36 + 128 {
+        put(ctx, lpDisplayDevice.wrapping_add(36), 128, string); // DeviceString[128]
+    }
+    if cb >= 164 + 4 {
+        let _ = crate::guest::write_user(
+            &mut ctx.memory,
+            lpDisplayDevice.wrapping_add(164),
+            &flags.to_le_bytes(),
         );
     }
     if cb >= 168 + 128 {
-        put(ctx, lpDisplayDevice.wrapping_add(168), 128, ""); // DeviceID[128]
+        put(ctx, lpDisplayDevice.wrapping_add(168), 128, dev_id); // DeviceID[128]
     }
     if cb >= 296 + 128 {
-        put(ctx, lpDisplayDevice.wrapping_add(296), 128, ""); // DeviceKey[128]
+        put(ctx, lpDisplayDevice.wrapping_add(296), 128, dev_key); // DeviceKey[128]
     }
     true
 }
 
-/// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExA (to ...ExW): the mode is recorded
-/// (change_display_settings); the screen isn't resized yet (faked).
+/// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExA (to ...ExW): validates device name
+/// (DISP_CHANGE_BADPARAM if invalid) and records the mode (change_display_settings).
 #[win32_derive::dllexport(nolock)]
 pub fn ChangeDisplaySettingsExA(
     ctx: &mut Context,
-    _lpszDeviceName: u32,
+    lpszDeviceName: u32,
     lpDevMode: u32,
     _hwnd: u32,
     dwflags: u32,
     _lParam: u32,
 ) -> i32 {
+    if !settings_device_ok(ctx, lpszDeviceName, false) {
+        return DISP_CHANGE_BADPARAM;
+    }
     change_display_settings(ctx, lpDevMode, 32, dwflags)
 }
 
 /// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExW (win32u
-/// NtUserChangeDisplaySettings): the mode is recorded (change_display_settings); the screen
-/// isn't resized yet (faked).
+/// NtUserChangeDisplaySettings): validates device name (DISP_CHANGE_BADPARAM if invalid) and
+/// records the mode (change_display_settings).
 #[win32_derive::dllexport(nolock)]
 pub fn ChangeDisplaySettingsExW(
     ctx: &mut Context,
-    _lpszDeviceName: u32,
+    lpszDeviceName: u32,
     lpDevMode: u32,
     _hwnd: u32,
     dwflags: u32,
     _lParam: u32,
 ) -> i32 {
+    if !settings_device_ok(ctx, lpszDeviceName, true) {
+        return DISP_CHANGE_BADPARAM;
+    }
     change_display_settings(ctx, lpDevMode, 64, dwflags)
 }
 

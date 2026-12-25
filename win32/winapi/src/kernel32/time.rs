@@ -290,9 +290,37 @@ pub(super) fn dos_date_time(filetime: u64) -> (u16, u16) {
     (date, time)
 }
 
-/// Windows fails for a time outside the MS-DOS range; here it reads as the nearest end of it
-/// instead, since the file times this kernel32 reports are zero (1601): Red Alert's Load
-/// Mission list converts each save's time.
+/// Strict MS-DOS date and time conversion (1980..=2107), rounding UP to the next 2-second
+/// boundary as Windows' FileTimeToDosDateTime does (kernel32 tests time.c 960-1045).
+// Wine: dlls/kernelbase/locale.c FileTimeToDosDateTime
+fn try_dos_date_time(filetime: u64) -> Option<(u16, u16)> {
+    // Round up to the next 2-second (20_000_000 * 100ns) boundary.
+    let rounded = filetime.checked_add(19_999_999)?;
+    let ft_i64 = i64::try_from(rounded).ok()?;
+    let secs = ft_i64
+        .checked_sub(UNIX_EPOCH_FILETIME)?
+        .div_euclid(10_000_000);
+    let (y, m, d) = civil_from_days(secs.div_euclid(86400));
+    if !(1980..=2107).contains(&y) {
+        return None;
+    }
+    let rem = secs.rem_euclid(86400);
+    let date = ((y.saturating_sub(1980)) << 9 | m << 5 | d) as u16;
+    let hours = rem.checked_div(3600).unwrap_or(0);
+    let mins = rem
+        .checked_div(60)
+        .unwrap_or(0)
+        .checked_rem(60)
+        .unwrap_or(0);
+    let secs2 = rem.checked_rem(60).unwrap_or(0) >> 1;
+    let time = (hours << 11 | mins << 5 | secs2) as u16;
+    Some((date, time))
+}
+
+/// FileTimeToDosDateTime: converts a FILETIME in 1980..=2107 to DOS date/time (rounded up to
+/// 2-second resolution). NULL out pointers or out-of-range times fail with
+/// ERROR_INVALID_PARAMETER.
+// Wine: dlls/kernelbase/locale.c FileTimeToDosDateTime
 #[win32_derive::dllexport]
 pub fn FileTimeToDosDateTime(
     ctx: &mut Context,
@@ -300,12 +328,80 @@ pub fn FileTimeToDosDateTime(
     lpFatDate: crate::Ptr<u16>,
     lpFatTime: crate::Ptr<u16>,
 ) -> bool {
+    if lpFileTime.addr == 0 || lpFatDate.addr == 0 || lpFatTime.addr == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
     let Some(filetime) = lpFileTime.read(&ctx.memory) else {
+        super::set_last_error(87);
         return false;
     };
-    let (date, time) = dos_date_time(filetime);
+    let Some((date, time)) = try_dos_date_time(filetime) else {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    };
     lpFatDate.write(&mut ctx.memory, date).is_some()
         && lpFatTime.write(&mut ctx.memory, time).is_some()
+}
+
+/// QueryIdleProcessorCycleTime: reports idle cycle time per logical processor.
+// Wine: dlls/kernelbase/process.c QueryIdleProcessorCycleTime (kernel32 tests time.c 1549-1615)
+#[win32_derive::dllexport]
+pub fn QueryIdleProcessorCycleTime(
+    ctx: &mut Context,
+    BufferLength: u32,
+    ProcessorIdleCycleTime: u32,
+) -> bool {
+    query_idle_cycle_time(ctx, 0, BufferLength, ProcessorIdleCycleTime)
+}
+
+/// QueryIdleProcessorCycleTimeEx: reports idle cycle time per logical processor in a group.
+// Wine: dlls/kernelbase/process.c QueryIdleProcessorCycleTimeEx
+#[win32_derive::dllexport]
+pub fn QueryIdleProcessorCycleTimeEx(
+    ctx: &mut Context,
+    Group: u32,
+    BufferLength: u32,
+    ProcessorIdleCycleTime: u32,
+) -> bool {
+    query_idle_cycle_time(ctx, Group & 0xffff, BufferLength, ProcessorIdleCycleTime)
+}
+
+fn query_idle_cycle_time(ctx: &mut Context, group: u32, buf_len_ptr: u32, buf_ptr: u32) -> bool {
+    if group != 0 || buf_len_ptr == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let Some(cur_len) = crate::guest::bytes(&ctx.memory, buf_len_ptr, 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        crate::guest::bad_pointer("QueryIdleProcessorCycleTime", buf_len_ptr);
+        return false;
+    };
+    let count = super::extra::NUMBER_OF_PROCESSORS;
+    let needed = count.saturating_mul(8);
+    if buf_ptr == 0 {
+        if cur_len == 0 {
+            let _ = crate::guest::write_bytes(&mut ctx.memory, buf_len_ptr, &needed.to_le_bytes());
+        }
+        return true;
+    }
+    if cur_len < needed {
+        let _ = crate::guest::write_bytes(&mut ctx.memory, buf_len_ptr, &needed.to_le_bytes());
+        super::set_last_error(24); // ERROR_BAD_LENGTH
+        return false;
+    }
+    let idle_cycles = crate::idle::clock_ns();
+    for i in 0..count {
+        let off = buf_ptr.wrapping_add(i.saturating_mul(8));
+        if !crate::guest::write_bytes(&mut ctx.memory, off, &idle_cycles.to_le_bytes()) {
+            crate::guest::bad_pointer("QueryIdleProcessorCycleTime", off);
+            return false;
+        }
+    }
+    let _ = crate::guest::write_bytes(&mut ctx.memory, buf_len_ptr, &needed.to_le_bytes());
+    true
 }
 
 #[win32_derive::dllexport]

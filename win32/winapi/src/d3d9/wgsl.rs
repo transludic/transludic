@@ -318,6 +318,9 @@ pub struct Translated {
     pub outputs: u8,
     /// vs_3_0: the semantics in the extra interpolators (`sm3_links`).
     pub links: [u16; LINKS],
+    /// Inline `def cN` constants (register, raw IEEE-754 bits), overlaid on the uniform buffer
+    /// when relative addressing reads it.
+    pub defs: Vec<(u16, [u32; 4])>,
 }
 
 /// The colour outputs (oC0-oC3) a pixel shader writes, bit per output; oC0 always (shader
@@ -381,8 +384,8 @@ struct Gen<'a> {
     writes_depth: bool,
     texm_row: usize,
     texm_regs: [u16; 3],
-    /// Open loops: the integer constant each `loop` steps aL with.
-    loops: Vec<String>,
+    /// Open loops: (loop counter id, integer constant each `loop` steps aL with).
+    loops: Vec<(usize, String)>,
     counter: usize,
     warnings: Vec<String>,
     indent: usize,
@@ -978,10 +981,11 @@ impl Gen<'_> {
             op::ELSE => ("} else {".into(), -1, 1),
             op::ENDIF | op::ENDREP => ("}".into(), -1, 0),
             op::ENDLOOP => {
-                let step = self.loops.pop().unwrap_or_else(|| "vec4i(0)".into());
-                // aL steps at the end of each pass (a break skips it, as a for's increment).
+                let (k, step) = self.loops.pop().unwrap_or_else(|| (0, "vec4i(0)".into()));
+                // aL steps at the end of each pass (a break skips it, as a for's increment);
+                // restore enclosing loop's aL after the loop finishes.
                 self.line(&format!("    aL += ({step}).z;"));
-                ("} }".into(), -1, 0)
+                (format!("}} aL = aL_prev{k}; }}"), -1, 0)
             }
             op::REP => {
                 let c = self.int_const(i.src[0].reg.num);
@@ -997,10 +1001,10 @@ impl Gen<'_> {
                 let c = self.int_const(i.src[1].reg.num);
                 self.counter += 1;
                 let k = self.counter;
-                self.loops.push(c.clone());
+                self.loops.push((k, c.clone()));
                 (
                     format!(
-                        "{{ aL = ({c}).y; for (var lp{k}: i32 = 0; lp{k} < ({c}).x; lp{k}++) {{"
+                        "{{ let aL_prev{k}: i32 = aL; aL = ({c}).y; for (var lp{k}: i32 = 0; lp{k} < ({c}).x; lp{k}++) {{"
                     ),
                     0,
                     1,
@@ -1553,6 +1557,7 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
         samplers: g.samplers,
         outputs: 0,
         links,
+        defs: g.defs,
     })
 }
 
@@ -1712,6 +1717,7 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
         samplers: g.samplers,
         outputs,
         links: [0; LINKS],
+        defs: g.defs,
     })
 }
 

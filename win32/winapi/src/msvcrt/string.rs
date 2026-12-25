@@ -18,12 +18,20 @@ fn strlen_at(ctx: &Context, addr: u32) -> u32 {
     cstr(ctx, addr).len() as u32
 }
 
-/// Copy `n` bytes within guest memory (overlap allowed).
+/// Copy `n` bytes within guest memory (overlap allowed), clamped to guest memory bounds.
 fn copy(ctx: &mut Context, dst: u32, src: u32, n: u32) {
-    if n != 0 {
-        ctx.memory
-            .bytes
-            .copy_within(src as usize..(src + n) as usize, dst as usize);
+    if n == 0 {
+        return;
+    }
+    let s = runtime::fold(src) as usize;
+    let d = runtime::fold(dst) as usize;
+    let len = ctx.memory.bytes.len();
+    let avail = len.saturating_sub(s).min(len.saturating_sub(d));
+    let count = (n as usize).min(avail);
+    if count != 0
+        && let Some(end) = s.checked_add(count)
+    {
+        ctx.memory.bytes.copy_within(s..end, d);
     }
 }
 
@@ -32,42 +40,66 @@ pub fn strlen(ctx: &mut Context, s: u32) -> u32 {
     strlen_at(ctx, s)
 }
 
+// Wine: dlls/msvcrt/string.c strnlen
 #[win32_derive::dllexport(cdecl)]
 pub fn strnlen(ctx: &mut Context, s: u32, max: u32) -> u32 {
-    (0..max)
-        .find(|&i| ctx.memory.read::<u8>(s + i) == 0)
-        .unwrap_or(max)
+    let start = runtime::fold(s) as usize;
+    let Some(rest) = ctx.memory.bytes.get(start..) else {
+        return 0;
+    };
+    let limit = (max as usize).min(rest.len());
+    rest.get(..limit)
+        .unwrap_or(&[])
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(limit) as u32
 }
 
+// Wine: dlls/msvcrt/string.c strcpy
 #[win32_derive::dllexport(cdecl)]
 pub fn strcpy(ctx: &mut Context, dst: u32, src: u32) -> u32 {
-    let n = strlen_at(ctx, src) + 1;
+    let n = strlen_at(ctx, src).saturating_add(1);
     copy(ctx, dst, src, n);
     dst
 }
 
 /// Copies at most n bytes and pads with NULs to n; no terminator if src is that long.
+// Wine: dlls/msvcrt/string.c strncpy
 #[win32_derive::dllexport(cdecl)]
 pub fn strncpy(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
     let len = strnlen(ctx, src, n);
     copy(ctx, dst, src, len);
-    ctx.memory[dst + len..][..(n - len) as usize].fill(0);
+    let rem = n.saturating_sub(len) as usize;
+    if rem != 0 {
+        let start = runtime::fold(dst.wrapping_add(len)) as usize;
+        if let Some(rest) = ctx.memory.bytes.get_mut(start..) {
+            let fill = rem.min(rest.len());
+            if let Some(slot) = rest.get_mut(..fill) {
+                slot.fill(0);
+            }
+        }
+    }
     dst
 }
 
+// Wine: dlls/msvcrt/string.c strcat
 #[win32_derive::dllexport(cdecl)]
 pub fn strcat(ctx: &mut Context, dst: u32, src: u32) -> u32 {
-    let end = dst + strlen_at(ctx, dst);
+    let end = dst.wrapping_add(strlen_at(ctx, dst));
     strcpy(ctx, end, src);
     dst
 }
 
+// Wine: dlls/msvcrt/string.c strncat
 #[win32_derive::dllexport(cdecl)]
 pub fn strncat(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
-    let end = dst + strlen_at(ctx, dst);
+    let end = dst.wrapping_add(strlen_at(ctx, dst));
     let len = strnlen(ctx, src, n);
     copy(ctx, end, src, len);
-    ctx.memory.write::<u8>(end + len, 0);
+    let term = end.wrapping_add(len);
+    if (runtime::fold(term) as usize) < ctx.memory.bytes.len() {
+        ctx.memory.write::<u8>(term, 0);
+    }
     dst
 }
 
@@ -233,24 +265,65 @@ pub fn memmove(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
     dst
 }
 
+// Wine: dlls/msvcrt/string.c memset
 #[win32_derive::dllexport(cdecl)]
 pub fn memset(ctx: &mut Context, dst: u32, c: i32, n: u32) -> u32 {
-    ctx.memory[dst..][..n as usize].fill(c as u8);
+    let start = runtime::fold(dst) as usize;
+    if let Some(rest) = ctx.memory.bytes.get_mut(start..) {
+        let fill = (n as usize).min(rest.len());
+        if let Some(slot) = rest.get_mut(..fill) {
+            slot.fill(c as u8);
+        }
+    }
     dst
 }
 
+// Wine: dlls/msvcrt/string.c memcmp
 #[win32_derive::dllexport(cdecl)]
 pub fn memcmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    let sa = ctx
+        .memory
+        .bytes
+        .get(runtime::fold(a) as usize..)
+        .unwrap_or(&[]);
+    let sb = ctx
+        .memory
+        .bytes
+        .get(runtime::fold(b) as usize..)
+        .unwrap_or(&[]);
     let n = n as usize;
-    sign(ctx.memory[a..][..n].cmp(&ctx.memory[b..][..n]))
+    let avail = n.min(sa.len()).min(sb.len());
+    if let (Some(xa), Some(xb)) = (sa.get(..avail), sb.get(..avail)) {
+        let ord = xa.cmp(xb);
+        if ord != std::cmp::Ordering::Equal {
+            return sign(ord);
+        }
+    }
+    if avail < n {
+        let ba = sa.get(avail).copied().unwrap_or(0);
+        let bb = sb.get(avail).copied().unwrap_or(0);
+        return sign(ba.cmp(&bb));
+    }
+    0
 }
 
+// Wine: dlls/msvcrt/string.c memchr
 #[win32_derive::dllexport(cdecl)]
 pub fn memchr(ctx: &mut Context, s: u32, c: i32, n: u32) -> u32 {
-    ctx.memory[s..][..n as usize]
+    let rest = ctx
+        .memory
+        .bytes
+        .get(runtime::fold(s) as usize..)
+        .unwrap_or(&[]);
+    let limit = (n as usize).min(rest.len());
+    rest.get(..limit)
+        .unwrap_or(&[])
         .iter()
         .position(|&b| b == c as u8)
-        .map_or(0, |i| s + i as u32)
+        .map_or(0, |i| s.wrapping_add(i as u32))
 }
 
 /// Under a named LC_CTYPE (setlocale "English", "German"...): the locale's pctype[c] & mask, as
@@ -722,6 +795,9 @@ pub fn atof(ctx: &mut Context, s: u32) -> f64 {
 }
 
 fn wstr(ctx: &Context, addr: u32) -> Vec<u16> {
+    if (runtime::fold(addr) as usize) >= ctx.memory.bytes.len() {
+        return Vec::new();
+    }
     ctx.memory.read_wstr(addr).into_vec()
 }
 
@@ -730,16 +806,18 @@ pub fn wcslen(ctx: &mut Context, s: u32) -> u32 {
     wstr(ctx, s).len() as u32
 }
 
+// Wine: dlls/msvcrt/wcs.c wcscpy
 #[win32_derive::dllexport(cdecl)]
 pub fn wcscpy(ctx: &mut Context, dst: u32, src: u32) -> u32 {
-    let n = wstr(ctx, src).len() as u32 + 1;
-    copy(ctx, dst, src, 2 * n);
+    let n = (wstr(ctx, src).len() as u32).saturating_add(1);
+    copy(ctx, dst, src, n.saturating_mul(2));
     dst
 }
 
+// Wine: dlls/msvcrt/wcs.c wcscat
 #[win32_derive::dllexport(cdecl)]
 pub fn wcscat(ctx: &mut Context, dst: u32, src: u32) -> u32 {
-    let end = dst + 2 * wstr(ctx, dst).len() as u32;
+    let end = dst.wrapping_add((wstr(ctx, dst).len() as u32).saturating_mul(2));
     wcscpy(ctx, end, src);
     dst
 }

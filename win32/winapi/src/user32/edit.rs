@@ -65,7 +65,6 @@ struct Edit {
 }
 
 static EDITS: std::sync::Mutex<Option<HashMap<u32, Edit>>> = std::sync::Mutex::new(None);
-
 fn edits() -> std::sync::MutexGuard<'static, Option<HashMap<u32, Edit>>> {
     EDITS
         .lock()

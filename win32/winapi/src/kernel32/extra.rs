@@ -1120,11 +1120,39 @@ pub fn MulDiv(_ctx: &mut Context, nNumber: i32, nNumerator: i32, nDenominator: i
 // provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") days_from_civil (LicenseRef-PublicDomain)
 
 /// FILETIME (100 ns units since 1601) for a SYSTEMTIME.
+// Wine: dlls/kernelbase/locale.c SystemTimeToFileTime -> dlls/ntdll/time.c RtlTimeFieldsToTime
 #[win32_derive::dllexport]
 pub fn SystemTimeToFileTime(ctx: &mut Context, lpSystemTime: u32, lpFileTime: u32) -> bool {
-    let f = |i: u32| ctx.memory.read::<u16>(lpSystemTime + 2 * i) as i64;
+    if lpSystemTime == 0 || lpFileTime == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let f = |i: u32| {
+        ctx.memory
+            .read::<u16>(lpSystemTime.wrapping_add(i.wrapping_mul(2))) as i64
+    };
     let (y, m, d) = (f(0), f(1), f(3));
     let (hh, mm, ss, ms) = (f(4), f(5), f(6), f(7));
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if !(1601..=30827).contains(&y)
+        || !(1..=12).contains(&m)
+        || d < 1
+        || d > max_day
+        || !(0..24).contains(&hh)
+        || !(0..60).contains(&mm)
+        || !(0..60).contains(&ss)
+        || !(0..1000).contains(&ms)
+    {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
     // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
     let y2 = if m <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
@@ -1136,7 +1164,8 @@ pub fn SystemTimeToFileTime(ctx: &mut Context, lpSystemTime: u32, lpFileTime: u3
     let ms_total = ((days * 86400 + hh * 3600 + mm * 60 + ss) * 1000) + ms;
     let ft = (ms_total * 10_000 + 116_444_736_000_000_000) as u64;
     ctx.memory.write::<u32>(lpFileTime, ft as u32);
-    ctx.memory.write::<u32>(lpFileTime + 4, (ft >> 32) as u32);
+    ctx.memory
+        .write::<u32>(lpFileTime.wrapping_add(4), (ft >> 32) as u32);
     true
 }
 
@@ -1406,6 +1435,9 @@ fn open_event(name: Option<String>) -> u32 {
     let mut k = super::lock();
     let Some(&h) = k.names.get(&name) else {
         drop(k);
+        if super::xproc::linked() {
+            super::event::note_xproc_named_event();
+        }
         set_last_error(2); // ERROR_FILE_NOT_FOUND
         return 0;
     };
@@ -1413,6 +1445,10 @@ fn open_event(name: Option<String>) -> u32 {
         Some(obj @ super::Object::Event(_)) => {
             if let Some(refs) = obj.refs() {
                 *refs = refs.wrapping_add(1);
+            }
+            drop(k);
+            if super::xproc::linked() {
+                super::event::note_xproc_named_event();
             }
             h.to_raw()
         }
@@ -1610,6 +1646,7 @@ pub fn ReadConsoleInputA(
     super::console_input::read_input_a(ctx, hConsoleInput, lpBuffer, nLength, lpNumberOfEventsRead)
 }
 
+// Wine: dlls/kernelbase/process.c FatalAppExitA
 /// The program ends with a message (logged, as a crash is reported).
 #[win32_derive::dllexport]
 pub fn FatalAppExitA(ctx: &mut Context, _uAction: u32, lpMessageText: u32) -> u32 {
@@ -1619,6 +1656,5 @@ pub fn FatalAppExitA(ctx: &mut Context, _uAction: u32, lpMessageText: u32) -> u3
         String::new()
     };
     log::error!("FatalAppExit: {msg}");
-    crate::crash::report_exit(1);
-    std::process::exit(1);
+    super::process::exit_process(1);
 }

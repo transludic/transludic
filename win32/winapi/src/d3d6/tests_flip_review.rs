@@ -298,8 +298,8 @@ fn freed_surface_leaves_attachment_lists() {
     );
 }
 
-/// IDirectDraw's chains are version 1 throughout: a plain v1 surface attached to the chain's
-/// back buffer reaches the logged refusal, not an unlogged DDERR_CANNOTATTACHSURFACE.
+/// IDirectDraw's chains are version 1 throughout: a plain v1 surface attaches into the chain's
+/// flip ring after the back buffer and bumps back_count.
 #[test]
 fn v1_chain_members_are_v1() {
     in_own_process(concat!(module_path!(), "::v1_chain_members_are_v1"), || {
@@ -335,23 +335,25 @@ fn v1_chain_members_are_v1() {
         ctx.memory.write::<u32>(DESC + 104, DDSCAPS_OFFSCREENPLAIN);
         assert_eq!(IDirectDraw::CreateSurface(ctx, 0, DESC, OUT, 0), DD_OK);
         let plain = ctx.memory.read::<u32>(OUT);
-        let what = "IDirectDrawSurface::AddAttachedSurface of a plain surface (a flipping chain built by hand)";
-        let before = faked_count("d3d6", what);
         assert_eq!(
             IDirectDrawSurface4::AddAttachedSurface(ctx, back, plain),
-            DDERR_CANNOTATTACHSURFACE
+            DD_OK
         );
-        assert_eq!(faked_count("d3d6", what) - before, 1);
+        assert_eq!(surf(front).map(|x| x.back_count), Some(2));
+        assert_eq!(
+            IDirectDrawSurface4::DeleteAttachedSurface(ctx, back, 0, plain),
+            DD_OK
+        );
+        assert_eq!(surf(front).map(|x| x.back_count), Some(1));
     });
 }
 
-/// IDirectDraw's (version 1) plain surfaces attached to each other would make a flipping chain
-/// by hand in Wine (ddraw_surface_attach_surface's surface_attachable_for_flip); here it is
-/// refused, DDERR_CANNOTATTACHSURFACE, with a logged faked! site, and the caps are unchanged.
+/// IDirectDraw's (version 1) plain surfaces attached to each other form a manual flipping chain
+/// (Wine: ddraw_surface_attach_surface's surface_attachable_for_flip).
 #[test]
-fn v1_hand_built_chain_is_refused() {
+fn v1_hand_built_chain_flips_and_detaches() {
     in_own_process(
-        concat!(module_path!(), "::v1_hand_built_chain_is_refused"),
+        concat!(module_path!(), "::v1_hand_built_chain_flips_and_detaches"),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
@@ -362,16 +364,24 @@ fn v1_hand_built_chain_is_refused() {
                     x.v1 = true;
                 }
             }
-            let caps = [a, b].map(|s| surf(s).map_or(0, |x| x.caps));
-            let what = "IDirectDrawSurface::AddAttachedSurface of a plain surface (a flipping chain built by hand)";
-            let before = faked_count("d3d6", what);
+            let orig_a = surf(a).map_or(0, |x| x.caps);
+            let orig_b = surf(b).map_or(0, |x| x.caps);
+            assert_eq!(IDirectDrawSurface4::AddAttachedSurface(ctx, a, b), DD_OK);
             assert_eq!(
-                IDirectDrawSurface4::AddAttachedSurface(ctx, a, b),
-                DDERR_CANNOTATTACHSURFACE
+                surf(a).map(|x| x.caps),
+                Some(orig_a | DDSCAPS_FLIP | DDSCAPS_FRONTBUFFER)
             );
-            assert_eq!(faked_count("d3d6", what) - before, 1);
-            assert_eq!(caps, [a, b].map(|s| surf(s).map_or(0, |x| x.caps)));
-            assert!(surf(a).is_some_and(|x| x.attached.is_empty()));
+            assert_eq!(
+                surf(b).map(|x| x.caps),
+                Some(orig_b | DDSCAPS_FLIP | DDSCAPS_BACKBUFFER)
+            );
+            assert_eq!(IDirectDrawSurface4::Flip(ctx, a, 0, 0), DD_OK);
+            assert_eq!(
+                IDirectDrawSurface4::DeleteAttachedSurface(ctx, a, 0, b),
+                DD_OK
+            );
+            assert_eq!(surf(a).map(|x| x.caps), Some(orig_a));
+            assert_eq!(surf(b).map(|x| x.caps), Some(orig_b));
             assert_eq!(IDirectDrawSurface4::Flip(ctx, a, 0, 0), DDERR_NOTFLIPPABLE);
         },
     );

@@ -326,6 +326,7 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
     let mut list = dces();
     let mut regions_to_delete = Vec::new();
     let mut update = true;
+    let mut freshly_created = false;
     let index = match window_kind.filter(|_| flags & DCX_CACHE == 0) {
         Some(kind) => {
             let i = match list.iter().position(|d| d.kind == kind) {
@@ -333,6 +334,7 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
                 None => {
                     drop(list);
                     let hdc = new_dc(ctx, hwnd);
+                    freshly_created = true;
                     list = dces();
                     list.push(Dce {
                         hdc,
@@ -490,6 +492,17 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
     refresh_pixels(ctx, hdc, hwnd);
     if desktop && let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
         dc.display = true;
+    }
+    // Wine: dlls/win32u/dce.c get_dc_ex / reset_dc_defaults: apply WS_EX_LAYOUTRTL (0x400000)
+    // to cache DCs and freshly created own/class DCs.
+    const WS_EX_LAYOUTRTL: u32 = 0x0040_0000;
+    const LAYOUT_RTL: u32 = 1;
+    let rtl = super::wnd::with_window(HWND::from_raw(hwnd), |w| w.ex_style & WS_EX_LAYOUTRTL != 0)
+        .unwrap_or(false);
+    if flags & DCX_NORESETATTRS == 0 {
+        gdi32::SetLayout(ctx, hdc, if rtl { LAYOUT_RTL } else { 0 });
+    } else if freshly_created && rtl {
+        gdi32::SetLayout(ctx, hdc, LAYOUT_RTL);
     }
     hdc
 }

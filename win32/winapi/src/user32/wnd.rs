@@ -133,6 +133,54 @@ pub struct Windows {
     /// Windows being created that aren't in their parent's z-order yet (cbt_create: during the
     /// HCBT_CREATEWND hooks); children() leaves them out.
     pub unlinked: std::collections::BTreeSet<u32>,
+    /// Windows currently executing WM_NCDESTROY (Wine: WIN_DESTROYING).
+    pub destroying: std::collections::BTreeSet<u32>,
+    /// Leading cbWndExtra bytes reserved by a builtin control once its wndproc runs (Wine:
+    /// NtUserSetWindowFNID / get_window_long_ptr).
+    pub private_extra: BTreeMap<u32, usize>,
+}
+
+/// Dedicated hidden `"Message"` parent window for `HWND_MESSAGE` message-only windows.
+pub const MESSAGE_HWND: u32 = 0x1_000c;
+
+/// Ensure `MESSAGE_HWND` exists in `user32::lock().windows` (hidden, class `"Message"`).
+pub(crate) fn ensure_message_parent() -> u32 {
+    let mut st = lock();
+    st.windows
+        .windows
+        .entry(MESSAGE_HWND)
+        .or_insert_with(|| WndInfo {
+            class: 0,
+            wndproc: 0,
+            unicode: true,
+            style: 0,
+            ex_style: 0,
+            parent: 0,
+            owner: 0,
+            id: 0,
+            hinstance: 0,
+            userdata: 0,
+            extra: Vec::new(),
+            rect: RECT::default(),
+            visible: false,
+            style_hidden: false,
+            tid: 0,
+        });
+    MESSAGE_HWND
+}
+
+/// Reserve `bytes` leading extra bytes of `hwnd` against guest GetWindowLong/SetWindowLong.
+pub(crate) fn reserve_private_extra(hwnd: u32, bytes: usize) {
+    let mut st = lock();
+    let slot = st.windows.private_extra.entry(hwnd).or_insert(0);
+    if *slot < bytes {
+        *slot = bytes;
+    }
+}
+
+/// Whether `hwnd` is currently in WM_NCDESTROY (Wine: WIN_DESTROYING).
+pub(crate) fn is_destroying(hwnd: u32) -> bool {
+    lock().windows.destroying.contains(&hwnd)
 }
 
 const WS_CHILD: u32 = 0x4000_0000;
@@ -236,10 +284,19 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     // DefDlgProcA/W, DLGWINDOWEXTRA). (One procedure per class here: the A one; a W dialog
     // gets DefDlgProcW from create_dialog.)
     let dialog = name == "#32770";
+    // Builtin class cbWndExtra sizes (Wine: dlls/win32u/class.c builtin_classes, 32-bit guest).
     let (wndproc, wnd_extra) = if dialog {
         (super::dialog::def_dlg_proc_addr(ctx, false), DLGWINDOWEXTRA)
     } else {
-        (super::controls::class_proc(name).unwrap_or(wndproc), 0)
+        let extra = match name.as_str() {
+            "edit" => 6,
+            "static" | "button" | "scrollbar" | "listbox" | "combolbox" | "combobox" | "#32768" => {
+                4
+            }
+            "mdiclient" | "ime" => 8,
+            _ => 0,
+        };
+        (super::controls::class_proc(name).unwrap_or(wndproc), extra)
     };
     let Some(atom) = user_atom(name) else { return };
     // (A system class's module is user32's: Wine's builtin classes are registered for it.)
@@ -689,7 +746,9 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
         return 0;
     };
     let menu_name = copy_menu_name(ctx, r(36), wide);
-    let wndproc = ctx.indirect32(r(8));
+    // Builtin control procs (e.g. superclassed Static/Button via GetClassInfo -> RegisterClass)
+    // aren't guest code addresses, so resolve fallibly.
+    let wndproc = ctx.try_indirect32(r(8));
     // H87: re-check for a conflicting class and insert atomically under one `user32` lock so two
     // concurrent `RegisterClassEx` calls for the same name cannot both succeed.
     let mut st = lock();
@@ -732,10 +791,12 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     } else {
         st.windows.classes.push(class);
     }
-    st.wndclass = Some(WndClass {
-        wndproc,
-        background: None,
-    });
+    if let Some(wndproc) = wndproc {
+        st.wndclass = Some(WndClass {
+            wndproc,
+            background: None,
+        });
+    }
     atom
 }
 
@@ -916,13 +977,10 @@ fn parent_and_owner(hwnd_parent: u32, style: u32) -> Option<(u32, u32)> {
         return Some((0, 0));
     }
     if hwnd_parent == HWND_MESSAGE {
-        crate::faked::faked!(
-            "user32",
-            "CreateWindowEx(HWND_MESSAGE): a message-only window is a top-level window here"
-        );
-        return Some((0, 0));
+        return Some((ensure_message_parent(), 0));
     }
-    if hwnd_parent != super::DESKTOP_HWND && !is_window(hwnd_parent) {
+    if hwnd_parent != super::DESKTOP_HWND && (!is_window(hwnd_parent) || is_destroying(hwnd_parent))
+    {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return None;
     }
@@ -1133,21 +1191,51 @@ pub(crate) fn create_window_ex_plain(
     } else {
         name_text(ctx, name, wide)
     };
-    let [x, y, mut w, mut h] = xywh;
+    let [mut x, mut y, mut w, mut h] = xywh;
     const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
-    let (x, y) = if x == CW_USEDEFAULT { (0, 0) } else { (x, y) };
-    if w == CW_USEDEFAULT {
-        w = 640;
-        h = 480;
+    // Wine: dlls/win32u/window.c NtUserCreateWindowEx: CW_USEDEFAULT maps to 0 for WS_CHILD
+    // and WS_POPUP windows; only overlapped windows receive default position and size.
+    if style & (WS_CHILD | WS_POPUP) != 0 {
+        if x == CW_USEDEFAULT {
+            x = 0;
+        }
+        if y == CW_USEDEFAULT {
+            y = 0;
+        }
+        if w == CW_USEDEFAULT {
+            w = 0;
+        }
+        if h == CW_USEDEFAULT {
+            h = 0;
+        }
+    } else {
+        if x == CW_USEDEFAULT {
+            x = 0;
+            y = 0;
+        }
+        if w == CW_USEDEFAULT {
+            w = 640;
+            h = 480;
+        }
     }
     // (WS_CHILD|WS_POPUP is top-level: Wine's (style & (WS_CHILD|WS_POPUP)) == WS_CHILD test.)
     let top_level = style & (WS_CHILD | WS_POPUP) != WS_CHILD;
     // The CBT hook and the CREATESTRUCT see the ex style with its WS_EX_WINDOWEDGE fixed
     // (Wine: NtUserCreateWindowEx's fix_exstyle before create_window_handle).
-    let ex_style = fix_exstyle(style, ex_style);
+    let mut ex_style = fix_exstyle(style, ex_style);
     let Some((tree_parent, owner)) = parent_and_owner(parent, style) else {
         return Some(HWND::null());
     };
+    // Wine: dlls/win32u/window.c NtUserCreateWindowEx: WS_CHILD inherits WS_EX_LAYOUTRTL from
+    // its parent unless the parent has WS_EX_NOINHERITLAYOUT.
+    const WS_EX_NOINHERITLAYOUT: u32 = 0x0010_0000;
+    const WS_EX_LAYOUTRTL: u32 = 0x0040_0000;
+    if !top_level && tree_parent != 0 {
+        let parent_ex = with_window(HWND::from_raw(tree_parent), |w| w.ex_style).unwrap_or(0);
+        if parent_ex & WS_EX_LAYOUTRTL != 0 && parent_ex & WS_EX_NOINHERITLAYOUT == 0 {
+            ex_style |= WS_EX_LAYOUTRTL;
+        }
+    }
     let hwnd = {
         let mut st = lock();
         let ws = &mut st.windows;
@@ -1173,14 +1261,10 @@ pub(crate) fn create_window_ex_plain(
                 hinstance,
                 userdata: 0,
                 extra: vec![0; wnd_extra],
-                // Wine: dlls/win32u/window.c create_window: a negative size is 0, and right
-                // and bottom stop at 0x7fffffff ("check for wraparound"; win.c 7043-7092).
-                rect: RECT {
-                    left: x,
-                    top: y,
-                    right: x.saturating_add(w.max(0)),
-                    bottom: y.saturating_add(h.max(0)),
-                },
+                // Wine: dlls/win32u/window.c create_window: the window rect starts at
+                // (0,0,0,0) during HCBT_CREATEWND and WM_GETMINMAXINFO, and is set after
+                // WM_GETMINMAXINFO clamps the size.
+                rect: RECT::default(),
                 visible: style & WS_VISIBLE != 0,
                 style_hidden: false,
                 tid: ctx.thread_id,
@@ -1447,8 +1531,12 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
         .windows
         .get(&h)
         .is_some_and(|w| w.tid == ctx.thread_id);
-    if h == super::DESKTOP_HWND || !mine {
+    if h == super::DESKTOP_HWND || h == MESSAGE_HWND || !mine {
         crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    if is_destroying(h) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
     if !cbt_destroy_allowed(ctx, h) {
@@ -1524,6 +1612,9 @@ fn send_destroy_message(ctx: &mut Context, hwnd: u32, depth: u32) {
     // The active window being destroyed: another is activated first (Wine: dlls/win32u/window.c
     // send_destroy_message, activate_other_window).
     super::activate::leaving(ctx, hwnd);
+    // Delayed-render clipboard owner gets WM_RENDERALLFORMATS before WM_DESTROY (Wine:
+    // dlls/win32u/clipboard.c release_clipboard_owner).
+    super::extra::render_clipboard_on_destroy(ctx, hwnd);
     send_message(ctx, hwnd, WM_DESTROY, 0, 0);
     for child in windows_with(hwnd, |w| w.parent) {
         if child != hwnd {
@@ -1543,8 +1634,16 @@ fn free_window(ctx: &mut Context, hwnd: u32, depth: u32) {
             free_window(ctx, child, depth.saturating_add(1));
         }
     }
+    let parent_to_erase = with_window(HWND::from_raw(hwnd), |w| {
+        (w.parent != 0 && w.visible).then_some(w.parent)
+    })
+    .flatten();
+    lock().windows.destroying.insert(hwnd);
     send_message(ctx, hwnd, WM_NCDESTROY, 0, 0);
     forget_window(ctx, hwnd);
+    if let Some(p) = parent_to_erase {
+        super::InvalidateRect(ctx, HWND::from_raw(p), crate::Ptr::new(0), true);
+    }
 }
 
 /// Forget `hwnd`: its menu (for a window that isn't a child), properties, text, capture and
@@ -1564,6 +1663,8 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     {
         let mut st = lock();
         let ws = &mut st.windows;
+        ws.destroying.remove(&hwnd);
+        ws.private_extra.remove(&hwnd);
         ws.windows.remove(&hwnd);
         crate::kernel32::xproc::window_destroyed(hwnd);
         ws.client.remove(&hwnd);
@@ -1584,6 +1685,8 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     super::activate::forget(hwnd);
     super::paint::forget(hwnd);
     super::dce::forget_window(hwnd);
+    super::cursoricon::forget_window_icons(ctx, hwnd);
+    super::extra::forget_clipboard_window(ctx, hwnd);
     // Its timers go too (Wine: server/queue.c queue_cleanup_window frees the window's timers;
     // issue 1017: they kept firing for the dead window).
     super::misc::kill_window_timers(hwnd);
@@ -1651,6 +1754,12 @@ fn wndproc_out(ctx: &Context, is_proc: bool, value: u32, wide: bool) -> u32 {
 }
 
 fn get_window_long(hwnd: HWND, index: i32) -> u32 {
+    let priv_extra = lock()
+        .windows
+        .private_extra
+        .get(&hwnd.to_raw())
+        .copied()
+        .unwrap_or(0);
     with_window(hwnd, |w| match index {
         GWL_WNDPROC => w.wndproc,
         GWL_HINSTANCE => w.hinstance,
@@ -1665,8 +1774,14 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
         GWL_STYLE => (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 },
         GWL_EXSTYLE => w.ex_style,
         GWL_USERDATA => w.userdata,
-        i if i >= 0 && (i as usize + 4) <= w.extra.len() => {
-            u32::from_le_bytes(w.extra[i as usize..i as usize + 4].try_into().unwrap())
+        i if i >= 0
+            && (i as usize) >= priv_extra
+            && (i as usize).saturating_add(4) <= w.extra.len() =>
+        {
+            w.extra
+                .get(i as usize..(i as usize).saturating_add(4))
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, u32::from_le_bytes)
         }
         // Wine: dlls/win32u/window.c get_window_long: an offset outside the extra bytes (or
         // an unknown index) is 0 with ERROR_INVALID_INDEX.
@@ -1722,6 +1837,12 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
     if index == GWL_HWNDPARENT {
         return set_hwnd_parent(hwnd, value);
     }
+    let priv_extra = lock()
+        .windows
+        .private_extra
+        .get(&hwnd.to_raw())
+        .copied()
+        .unwrap_or(0);
     with_window(hwnd, |w| {
         if index == GWL_WNDPROC {
             // Wine: dlls/win32u/window.c set_window_long (WINPROC_AllocProc(newval, ansi)):
@@ -1762,10 +1883,20 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
             GWL_STYLE => &mut w.style,
             GWL_EXSTYLE => &mut w.ex_style,
             GWL_USERDATA => &mut w.userdata,
-            i if i >= 0 && (i as usize + 4) <= w.extra.len() => {
-                let r = &mut w.extra[i as usize..i as usize + 4];
-                let old = u32::from_le_bytes(r.try_into().unwrap());
-                r.copy_from_slice(&value.to_le_bytes());
+            i if i >= 0
+                && (i as usize) >= priv_extra
+                && (i as usize).saturating_add(4) <= w.extra.len() =>
+            {
+                let start = i as usize;
+                let end = start.saturating_add(4);
+                let Some(r) = w.extra.get_mut(start..end) else {
+                    crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
+                    return 0;
+                };
+                let old = <[u8; 4]>::try_from(&*r).map_or(0, u32::from_le_bytes);
+                for (dst, b) in r.iter_mut().zip(value.to_le_bytes()) {
+                    *dst = b;
+                }
                 return old;
             }
             // Wine: server/window.c set_window_info: an offset < 0 or past the extra bytes is
@@ -1892,9 +2023,28 @@ pub fn IsWindowUnicode(_ctx: &mut Context, hWnd: HWND) -> bool {
     false
 }
 
+// Wine: dlls/win32u/window.c NtUserIsWindowVisible (every ancestor up to the desktop must
+// be visible; MESSAGE_HWND is not visible, so message-only windows return FALSE).
 #[win32_derive::dllexport(nolock)]
 pub fn IsWindowVisible(_ctx: &mut Context, hWnd: HWND) -> bool {
-    with_window(hWnd, |w| w.visible).unwrap_or(false)
+    let mut cur = hWnd.to_raw();
+    if cur == super::DESKTOP_HWND {
+        return true;
+    }
+    for _ in 0..64 {
+        let Some((visible, parent)) = with_window(HWND::from_raw(cur), |w| (w.visible, w.parent))
+        else {
+            return false;
+        };
+        if !visible {
+            return false;
+        }
+        if parent == 0 || parent == super::DESKTOP_HWND {
+            return true;
+        }
+        cur = parent;
+    }
+    false
 }
 
 /// ShowWindow's bookkeeping (window.rs posts the activation messages).
@@ -2048,15 +2198,15 @@ pub fn set_rect(hwnd: HWND, rect: RECT) {
     with_window(hwnd, |w| w.rect = rect);
 }
 
-/// The program's top-level windows (no WS_CHILD), and the legacy host window: where a
-/// broadcast (HWND_BROADCAST) goes, in handle order.
+/// The program's top-level windows (no WS_CHILD, excluding MESSAGE_HWND and message-only
+/// windows), and the legacy host window: where a broadcast (HWND_BROADCAST) goes, in handle order.
 pub(crate) fn top_level_windows() -> Vec<u32> {
     let st = lock();
     let mut out: Vec<u32> = st
         .windows
         .windows
         .iter()
-        .filter(|(_, w)| w.style & WS_CHILD == 0)
+        .filter(|(h, w)| **h != MESSAGE_HWND && w.parent == 0 && w.style & WS_CHILD == 0)
         .map(|(&h, _)| h)
         .collect();
     if let Some(h) = legacy_host_window_in(&st) {
@@ -2527,43 +2677,18 @@ pub fn user_atom(name: &str) -> Option<u16> {
     Some(0xc000 | i as u16) // (i < 0x3fff)
 }
 
-#[win32_derive::dllexport(nolock)]
-pub fn SystemParametersInfoW(
-    ctx: &mut Context,
-    uiAction: u32,
-    _uiParam: u32,
-    pvParam: u32,
-    _fWinIni: u32,
-) -> bool {
-    const SPI_GETWORKAREA: u32 = 0x30;
-    match uiAction {
-        SPI_GETWORKAREA if pvParam != 0 => {
-            for (i, v) in [0u32, 0, 1024, 768].iter().enumerate() {
-                ctx.memory.write::<u32>(pvParam + 4 * i as u32, *v);
-            }
-        }
-        // SPI_GETMOUSE (thresholds and acceleration), SPI_GETSCREENSAVEACTIVE: all off.
-        0x03 if pvParam != 0 => {
-            for i in 0..3 {
-                ctx.memory.write::<u32>(pvParam + 4 * i, 0);
-            }
-        }
-        0x10 if pvParam != 0 => ctx.memory.write::<u32>(pvParam, 0),
-        // Setters (and anything else): accept and ignore.
-        _ => {}
+/// Look up the name of a user atom in `0xc000..=0xffff` (Wine: server/atom.c get_atom_information).
+pub(crate) fn user_atom_name(atom: u32) -> Option<String> {
+    if !(0xc000..=0xffff).contains(&atom) {
+        return None;
     }
-    true
-}
-
-#[win32_derive::dllexport(nolock)]
-pub fn SystemParametersInfoA(
-    ctx: &mut Context,
-    uiAction: u32,
-    uiParam: u32,
-    pvParam: u32,
-    fWinIni: u32,
-) -> bool {
-    SystemParametersInfoW(ctx, uiAction, uiParam, pvParam, fWinIni)
+    let idx = atom.saturating_sub(0xc000) as usize;
+    let st = lock();
+    let ws = &st.windows;
+    if ws.atoms.is_empty() {
+        return BUILTIN_CLASS_ATOMS.get(idx).map(|s| (*s).to_string());
+    }
+    ws.atoms.get(idx).cloned()
 }
 
 /// A property name argument: an atom (below 0x10000) or a string, which names the property by
@@ -2835,6 +2960,8 @@ pub fn FindWindowExA(
     let parent = hWndParent.to_raw();
     let parent = if parent == super::DESKTOP_HWND {
         0
+    } else if parent == HWND_MESSAGE {
+        ensure_message_parent()
     } else {
         parent
     };
@@ -2860,6 +2987,8 @@ pub fn FindWindowExW(
     let parent = hWndParent.to_raw();
     let parent = if parent == super::DESKTOP_HWND {
         0
+    } else if parent == HWND_MESSAGE {
+        ensure_message_parent()
     } else {
         parent
     };
@@ -3383,7 +3512,7 @@ pub fn GetAncestor(ctx: &mut Context, hwnd: HWND, gaFlags: u32) -> HWND {
     let desktop = super::DESKTOP_HWND;
     match gaFlags {
         GA_PARENT => {
-            if h == desktop {
+            if h == desktop || h == MESSAGE_HWND {
                 return HWND::null();
             }
             if legacy_host_window() == Some(h) {
@@ -3399,8 +3528,8 @@ pub fn GetAncestor(ctx: &mut Context, hwnd: HWND, gaFlags: u32) -> HWND {
             }
         }
         GA_ROOT => {
-            // (The desktop has no parents to list: 0, as Wine's test_parent_owner records.)
-            if h == desktop {
+            // (The desktop and message parent have no parents to list: 0.)
+            if h == desktop || h == MESSAGE_HWND {
                 return HWND::null();
             }
             if legacy_host_window() == Some(h) {
@@ -3409,7 +3538,7 @@ pub fn GetAncestor(ctx: &mut Context, hwnd: HWND, gaFlags: u32) -> HWND {
             let mut cur = h;
             for _ in 0..64 {
                 match with_window(HWND::from_raw(cur), |w| w.parent) {
-                    Some(0) => return HWND::from_raw(cur),
+                    Some(0) | Some(MESSAGE_HWND) => return HWND::from_raw(cur),
                     Some(p) => cur = p,
                     // Wine: list_window_parents: get_win_ptr fails, no last error.
                     None if cur == h => return HWND::null(),
@@ -3969,6 +4098,9 @@ pub(crate) fn class_name_of(hwnd: u32) -> Option<String> {
 /// GetClassNameA/W's lookup: the name, or 0 with ERROR_INVALID_WINDOW_HANDLE (a legacy host
 /// window keeps no class name: faked).
 fn class_name_for(hwnd: u32) -> Option<String> {
+    if hwnd == MESSAGE_HWND {
+        return Some("Message".to_string());
+    }
     if let Some(name) = class_name_of(hwnd) {
         return Some(name);
     }

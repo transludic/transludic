@@ -7,16 +7,23 @@ use crate::{
     kernel32::{self, HANDLE, Object, lock, teb},
 };
 
+/// Shared process termination path: flushes deferred delete-on-close files, reports the exit,
+/// dumps d3dim counters, and exits the host process.
+pub(crate) fn exit_process(code: u32) -> ! {
+    super::file::flush_delete_on_close();
+    // Not a crash (the web build traps here): reported, so a run that ends is told apart.
+    crate::crash::report_exit(code);
+    // Direct3D 3/5's upload and read-back counts (d3dim bridge), when it ran.
+    crate::d3dim::bridge::log_counters();
+    std::process::exit(code as i32);
+}
+
 // provenance: wine-informed dlls/kernel32/process.c ExitProcess (LGPL-2.1-or-later)
 /// Wine: dlls/kernel32/process.c ExitProcess (the process ends with `uExitCode`; the logging
 /// before it is ours).
 #[win32_derive::dllexport]
 pub fn ExitProcess(_ctx: &mut Context, uExitCode: u32) -> u32 {
-    // Not a crash (the web build traps here): reported, so a run that ends is told apart.
-    crate::crash::report_exit(uExitCode);
-    // Direct3D 3/5's upload and read-back counts (d3dim bridge), when it ran.
-    crate::d3dim::bridge::log_counters();
-    std::process::exit(uExitCode as i32);
+    exit_process(uExitCode)
 }
 
 #[repr(C)]
@@ -99,6 +106,15 @@ const _: () = {
     assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, Desktop) == 120);
     assert!(offset_of!(RTL_USER_PROCESS_PARAMETERS, RuntimeInfo) == 136);
 };
+
+/// Synthetic handle placed in PEB->ProcessParameters->CurrentDirectory.Handle with
+/// FILE_TRAVERSE | SYNCHRONIZE access (kernel32 tests directory.c 466, 515).
+const CWD_HANDLE_VALUE: u32 = 0xF11E_0010;
+static CWD_HANDLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn cwd_handle() -> u32 {
+    CWD_HANDLE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 #[derive(Default)]
 pub struct CommandLine {
@@ -185,6 +201,8 @@ impl kernel32::State {
         let (params, buf) = RTL_USER_PROCESS_PARAMETERS::mut_from_prefix(buf).unwrap();
         params.hStdOutput = 0xF11E_0002;
         params.hStdError = 0xF11E_0003;
+        CWD_HANDLE.store(CWD_HANDLE_VALUE, std::sync::atomic::Ordering::Relaxed);
+        params.CurrentDirectory.Handle = CWD_HANDLE_VALUE;
         // GetCommandLineW is the PEB's command line (kernelbase caches the pointer at start:
         // dlls/kernel32/tests/process.c 1166-1175).
         let chars = command_line.len().saturating_sub(1); // without the NUL
@@ -215,6 +233,11 @@ impl kernel32::State {
         self.process_heap = process_heap;
 
         let peb_addr = (peb as *const _ as usize - origin) as u32;
+        // PEB.NumberOfProcessors at offset 0x64 (32-bit Windows PEB; Wine include/winternl.h).
+        ctx.memory.write::<u32>(
+            peb_addr.wrapping_add(0x64),
+            super::extra::NUMBER_OF_PROCESSORS,
+        );
         if has_ldr && super::ldr::init(&mut ctx.memory, ldr_data) {
             self.ldr_data = ldr_data;
             self.list_exe(ctx);
@@ -424,12 +447,9 @@ pub fn GetHandleInformation(ctx: &mut Context, hObject: HANDLE, lpdwFlags: u32) 
         kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     }
-    crate::faked::faked!(
-        kind: "differs",
-        "kernel32",
-        "GetHandleInformation: handle flags aren't kept (HANDLE_FLAG_INHERIT and HANDLE_FLAG_PROTECT_FROM_CLOSE always 0)"
-    );
-    if lpdwFlags != 0 && !crate::guest::write_bytes(&mut ctx.memory, lpdwFlags, &0u32.to_le_bytes())
+    let flags = super::handleinfo::get_flags(hObject);
+    if lpdwFlags != 0
+        && !crate::guest::write_bytes(&mut ctx.memory, lpdwFlags, &flags.to_le_bytes())
     {
         crate::guest::bad_pointer("GetHandleInformation", lpdwFlags);
         return false;
@@ -463,12 +483,23 @@ pub fn DuplicateHandle(
     const CURRENT_THREAD: u32 = 0xffff_fffe;
     let src = hSourceHandle;
     let (target, counted, added_in_lock) = if src == CURRENT_PROCESS_HANDLE {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "DuplicateHandle(GetCurrentProcess()): the pseudo-handle itself, not a real process handle"
-        );
-        (src, false, false)
+        // Wine: server/handle.c dup_handle turns GetCurrentProcess() into a real process handle.
+        if lpTargetHandle == 0 {
+            return true;
+        }
+        let access = if dwOptions & DUPLICATE_SAME_ACCESS != 0 {
+            super::selfproc::PROCESS_ALL_ACCESS
+        } else {
+            super::selfproc::map_access(dwDesiredAccess)
+        };
+        let dup = super::selfproc::open(access);
+        if !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes()) {
+            super::selfproc::close(dup);
+            crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
+            return false;
+        }
+        super::handleinfo::set_flags(dup, u32::from(_bInheritHandle));
+        return true;
     } else if src == CURRENT_THREAD {
         // The current thread's own handle (Windows and Wine give a real one).
         (ctx.thread_handle, true, false)
@@ -490,9 +521,11 @@ pub fn DuplicateHandle(
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;
         }
-        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 {
+        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 && super::handleinfo::get_flags(src) & 2 == 0 {
             super::selfproc::close(src);
+            super::handleinfo::forget_flags(src);
         }
+        super::handleinfo::set_flags(dup, u32::from(_bInheritHandle));
         return true;
     } else if let Some(dup) = if dwOptions & DUPLICATE_SAME_ACCESS == 0 {
         // A mutex, semaphore or timer: a handle with the requested access (issue 1654), one
@@ -528,9 +561,11 @@ pub fn DuplicateHandle(
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;
         }
-        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 {
+        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 && super::handleinfo::get_flags(src) & 2 == 0 {
             kernel32::close(crate::HANDLE::from_raw(src));
+            super::handleinfo::forget_flags(src);
         }
+        super::handleinfo::set_flags(dup.to_raw(), u32::from(_bInheritHandle));
         return true;
     } else {
         let mut k = lock();
@@ -601,6 +636,12 @@ pub fn DuplicateHandle(
     if !added_in_lock && (dwOptions & DUPLICATE_CLOSE_SOURCE == 0 || src == CURRENT_THREAD) {
         kernel32::add_ref(crate::HANDLE::from_raw(target));
     }
+    let keep_protect = if target == src {
+        super::handleinfo::get_flags(target) & 2
+    } else {
+        0
+    };
+    super::handleinfo::set_flags(target, u32::from(_bInheritHandle) | keep_protect);
     true
 }
 
@@ -686,6 +727,10 @@ pub fn GetPriorityClass(_ctx: &mut Context, hProcess: HANDLE) -> u32 {
 
 static PRIORITY_CLASS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x20);
 
+pub(super) fn current_priority_class() -> u32 {
+    PRIORITY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// SetPriorityClass. Wine: dlls/kernelbase/process.c SetPriorityClass: one of the six classes
 /// (IDLE 0x40, BELOW_NORMAL 0x4000, NORMAL 0x20, ABOVE_NORMAL 0x8000, HIGH 0x80, REALTIME
 /// 0x100), else ERROR_INVALID_PARAMETER; then the process handle's check. The class is
@@ -708,6 +753,7 @@ pub fn SetPriorityClass(
         return false;
     }
     PRIORITY_CLASS.store(dwPriorityClass, std::sync::atomic::Ordering::Relaxed);
+    super::thread::on_priority_class_changed();
     crate::faked::faked!(
         "kernel32",
         "SetPriorityClass: the class is kept and reported, the scheduling doesn't change"
@@ -815,6 +861,10 @@ fn read_environment(ctx: &Context, block: u32, flags: u32) -> Option<Vec<(String
 }
 
 fn create_process(ctx: &mut Context, req: &super::child::Request, info: u32) -> bool {
+    // Wine: dlls/kernelbase/process.c CreateProcessInternalW zeroes PROCESS_INFORMATION up front.
+    if info != 0 {
+        let _ = crate::guest::fill(&mut ctx.memory, info, 16, 0);
+    }
     match super::child::create_process(req) {
         Ok(started) => {
             if info != 0 {

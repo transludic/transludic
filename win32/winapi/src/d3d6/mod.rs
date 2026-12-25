@@ -45,6 +45,8 @@ mod tests_batch_a;
 #[cfg(test)]
 mod tests_create_caps;
 #[cfg(test)]
+mod tests_ddraw7_refused;
+#[cfg(test)]
 mod tests_detach_implicit;
 #[cfg(test)]
 mod tests_device3_states;
@@ -55,9 +57,13 @@ mod tests_display_mode;
 #[cfg(test)]
 mod tests_enum_devices;
 #[cfg(test)]
+mod tests_enumerate;
+#[cfg(test)]
 mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_flip_chain;
+#[cfg(test)]
+mod tests_flip_chain_cleanup;
 #[cfg(test)]
 mod tests_flip_review;
 #[cfg(test)]
@@ -65,11 +71,23 @@ mod tests_flip_rotate;
 #[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
+mod tests_get_surface_from_dc;
+#[cfg(test)]
 mod tests_legacy_lighting;
+#[cfg(test)]
+mod tests_manual_flip;
+#[cfg(test)]
+mod tests_manual_flip_zbuffer;
 #[cfg(test)]
 mod tests_mip_sublevel_caps;
 #[cfg(test)]
+mod tests_mipmap_clipper;
+#[cfg(test)]
+mod tests_nonsquare_mipcount;
+#[cfg(test)]
 mod tests_process_vertices;
+#[cfg(test)]
+mod tests_qi_versions;
 #[cfg(test)]
 mod tests_texture_load;
 #[cfg(test)]
@@ -244,6 +262,8 @@ pub struct Surf {
     pub gamma: u32,
     /// The IDirectDrawPalette attached (8-bit surfaces).
     pub palette: u32,
+    /// The IDirectDrawClipper attached via SetClipper (0 if none).
+    pub clipper: u32,
     /// The interfaces it was handed out as (IFACE_V1, IFACE_V4): this one object serves both,
     /// and their GetCaps differ in size (see IDirectDrawSurface4::GetCaps).
     pub ifaces: u8,
@@ -253,6 +273,19 @@ pub struct Surf {
     /// Made by IDirectDraw::CreateSurface (Wine's surface version 1): such surfaces are the
     /// ones AddAttachedSurface would link into a flipping chain by hand.
     pub v1: bool,
+    /// The DirectDraw interface pointer that created this surface (for GetDDInterface).
+    pub creator_dd: u32,
+    /// Next surface in a flipping ring (complex or manual AddAttachedSurface); 0 if none.
+    pub flip_next: u32,
+    /// Caps saved before entering a manual flipping ring (DDSCAPS_FRONTBUFFER stripped).
+    pub saved_caps: u32,
+    /// True on the first surface of a manual flipping ring (cannot be detached).
+    pub flip_chain_start: bool,
+    /// True if DDSD_BACKBUFFERCOUNT should be reported/updated on this surface.
+    pub has_back_count: bool,
+    /// IDirectDrawSurface7::SetPriority / SetLOD stored values.
+    pub priority: u32,
+    pub lod: u32,
 }
 
 /// Surf::ifaces: handed out as an IDirectDrawSurface (DDSCAPS, 4 bytes).
@@ -321,9 +354,10 @@ pub struct Vb {
 
 #[derive(Default)]
 pub struct State {
-    /// IDirectDraw, IDirectDraw4, IDirect3D3 and IDirect3DDevice3 interface pointers (one
-    /// DirectDraw object; 0 until made), and the references held on each.
+    /// IDirectDraw, IDirectDraw2, IDirectDraw4, IDirect3D3 and IDirect3DDevice3
+    /// interface pointers (one DirectDraw object; 0 until made), and the references held on each.
     pub ddraw1: u32,
+    pub ddraw2: u32,
     pub ddraw4: u32,
     pub d3d3: u32,
     pub device: u32,
@@ -567,8 +601,12 @@ pub const IID_IUNKNOWN: u32 = 0x0000_0000;
 pub const IID_IDIRECTDRAW: u32 = 0x6c14_db80;
 pub const IID_IDIRECTDRAW2: u32 = 0xb3a6_f3e0;
 pub const IID_IDIRECTDRAW4: u32 = 0x9c59_509a;
+pub const IID_IDIRECTDRAW7: u32 = 0x15e6_5ec0;
 pub const IID_IDIRECTDRAWSURFACE: u32 = 0x6c14_db81;
+pub const IID_IDIRECTDRAWSURFACE2: u32 = 0x5780_5885;
+pub const IID_IDIRECTDRAWSURFACE3: u32 = 0xda04_4e00;
 pub const IID_IDIRECTDRAWSURFACE4: u32 = 0x0b2b_8630;
+pub const IID_IDIRECTDRAWSURFACE7: u32 = 0x0667_5a80;
 pub const IID_IDIRECTDRAWGAMMACONTROL: u32 = 0x69c1_1c3e;
 pub const IID_IDIRECT3D3: u32 = 0xbb22_3240;
 pub const IID_IDIRECT3DTEXTURE2: u32 = 0x9328_1502;
@@ -892,16 +930,26 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
     if caps & DDSCAPS_3DDEVICE != 0 {
         ensure_device(ctx, w, h);
     }
-    let levels = if caps & DDSCAPS_TEXTURE != 0 && caps & DDSCAPS_MIPMAP != 0 {
-        let full = 32 - w.max(h).leading_zeros();
-        if flags & DDSD_MIPMAPCOUNT != 0 {
-            mip_count.clamp(1, full)
+    let levels =
+        if caps & DDSCAPS_TEXTURE != 0 && caps & DDSCAPS_MIPMAP != 0 && caps & DDSCAPS_COMPLEX != 0
+        {
+            // Wine: dlls/ddraw/surface.c ddraw_surface_create: without DDSCAPS_COMPLEX a mipmap
+            // surface has 1 level; with DDSCAPS_COMPLEX, an explicit DDSD_MIPMAPCOUNT is clamped
+            // by the larger side (w.max(h)), while the default stops when either side reaches 1
+            // (w.min(h); ddraw2.c:7687-7690: 128x32 -> 6 levels).
+            if flags & DDSD_MIPMAPCOUNT != 0 {
+                // Wine: dlls/ddraw/surface.c ddraw_surface_create: explicit 0 mip count fails.
+                if mip_count == 0 {
+                    return Err(DDERR_INVALIDPARAMS);
+                }
+                let max_levels = 32u32.saturating_sub(w.max(h).max(1).leading_zeros()).max(1);
+                mip_count.max(1).min(max_levels)
+            } else {
+                32u32.saturating_sub(w.min(h).max(1).leading_zeros()).max(1)
+            }
         } else {
-            full
-        }
-    } else {
-        1
-    };
+            1
+        };
     if caps & DDSCAPS_FLIP != 0 {
         caps |= DDSCAPS_FRONTBUFFER;
     }
@@ -1067,16 +1115,150 @@ fn make_flip_chain(ctx: &mut Context, front: u32, count: u32) {
         }
         if let Some(p) = st.surfaces.get_mut(&prev) {
             p.attached.push(back);
+            p.flip_next = back;
         }
         prev = back;
     }
     let mut st = lock();
     if let Some(p) = st.surfaces.get_mut(&prev) {
         p.attached.push(front);
+        p.flip_next = front;
     }
     if let Some(f) = st.surfaces.get_mut(&front) {
         f.back_count = count;
+        f.has_back_count = true;
     }
+}
+
+/// Update `back_count` on the first non-implicit surface with `has_back_count` around `start`'s
+/// flip ring.
+// Wine: dlls/ddraw/surface.c surface_update_backbuffer_count
+pub(crate) fn update_backbuffer_count(start: u32, inc: bool) {
+    let mut st = lock();
+    let mut cur = start;
+    for _ in 0..=MAX_BACK_BUFFERS.saturating_add(4) {
+        let next = match st.surfaces.get_mut(&cur) {
+            Some(s) => {
+                if s.root == 0 && s.has_back_count {
+                    s.back_count = if inc {
+                        s.back_count.wrapping_add(1)
+                    } else {
+                        s.back_count.wrapping_sub(1)
+                    };
+                    return;
+                }
+                s.flip_next
+            }
+            None => return,
+        };
+        if next == 0 || next == start {
+            return;
+        }
+        cur = next;
+    }
+}
+
+/// Detach any manually-attached flip-chain members following `surface` before `surface` is freed.
+// Wine: dlls/ddraw/surface.c ddraw_surface_cleanup
+fn detach_flip_members(ctx: &mut Context, surface: u32) {
+    let limit = lock().surfaces.len().saturating_add(1);
+    let mut cur = surface;
+    for _ in 0..limit {
+        let step = {
+            let st = lock();
+            let Some(s) = st.surfaces.get(&cur) else {
+                break;
+            };
+            let n = s.flip_next;
+            if n == 0 || n == surface {
+                break;
+            }
+            let Some(ns) = st.surfaces.get(&n) else {
+                break;
+            };
+            if ns.root == surface {
+                // Walk past implicit buffers owned by `surface` so manually-attached
+                // extra buffers chained after them are detached on release.
+                Err(n)
+            } else if ns.root != 0 || ns.flip_chain_start {
+                break;
+            } else {
+                Ok(n)
+            }
+        };
+        let next = match step {
+            Err(implicit_next) => {
+                cur = implicit_next;
+                continue;
+            }
+            Ok(n) => n,
+        };
+        if detach_from_flip(ctx, cur, next) != DD_OK {
+            break;
+        }
+        if surf(cur).is_some_and(|s| s.flip_next == next) {
+            break;
+        }
+    }
+}
+
+/// Detach a manually-attached surface `a` from `this`'s flip ring.
+// Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface
+pub(crate) fn detach_from_flip(ctx: &mut Context, this: u32, a: u32) -> u32 {
+    let (Some(t), Some(x)) = (surf(this), surf(a)) else {
+        return DDERR_SURFACENOTATTACHED;
+    };
+    if !t.v1 || t.flip_next != a {
+        return if t.flip_next == 0 {
+            DDERR_CANNOTDETACHSURFACE
+        } else {
+            DDERR_SURFACENOTATTACHED
+        };
+    }
+    if x.root != 0 || x.flip_chain_start {
+        return DDERR_CANNOTDETACHSURFACE;
+    }
+    update_backbuffer_count(this, false);
+    let next = x.flip_next;
+    let a_front = x.caps & DDSCAPS_FRONTBUFFER != 0;
+    {
+        let mut st = lock();
+        if next == this || next == 0 {
+            if let Some(ts) = st.surfaces.get_mut(&this) {
+                ts.attached.retain(|&y| y != a);
+                ts.flip_chain_start = false;
+                ts.flip_next = 0;
+                ts.caps = ts.saved_caps;
+            }
+        } else {
+            if let Some(ts) = st.surfaces.get_mut(&this) {
+                ts.attached.retain(|&y| y != a);
+                if !ts.attached.contains(&next) {
+                    ts.attached.push(next);
+                }
+                ts.flip_next = next;
+                if a_front {
+                    ts.caps |= DDSCAPS_BACKBUFFER;
+                }
+            }
+            if let Some(ns) = st.surfaces.get_mut(&next) {
+                ns.caps &= !(DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER);
+                if a_front {
+                    ns.caps |= DDSCAPS_FRONTBUFFER;
+                } else {
+                    ns.caps |= DDSCAPS_BACKBUFFER;
+                }
+            }
+        }
+        if let Some(xs) = st.surfaces.get_mut(&a) {
+            xs.attached.retain(|&y| y != next && y != this);
+            xs.caps = xs.saved_caps;
+            xs.flip_next = 0;
+        }
+    }
+    surface_release(ctx, a);
+    refresh_screen_objects();
+    DD_OK
 }
 
 /// A flipping chain's back buffers in order (none for a surface that isn't a chain's front):
@@ -1114,8 +1296,26 @@ pub fn chain_of(this: u32) -> Option<(u32, Vec<u32>)> {
     } else if s.root != 0 {
         s.root
     } else {
-        // Flipping chains are only made by CreateSurface (hand-built ones are refused).
-        return None;
+        // Walk flip_next to find the front buffer of a manually-built chain.
+        let mut cur = s.flip_next;
+        let mut found = 0;
+        for _ in 0..=MAX_BACK_BUFFERS.saturating_add(4) {
+            if cur == 0 || cur == this {
+                break;
+            }
+            let Some(cs) = surf(cur) else {
+                break;
+            };
+            if cs.caps & DDSCAPS_FRONTBUFFER != 0 {
+                found = cur;
+                break;
+            }
+            cur = cs.flip_next;
+        }
+        if found == 0 {
+            return None;
+        }
+        found
     };
     let chain = flip_chain(front);
     (front == this || chain.contains(&this)).then_some((front, chain))
@@ -1231,9 +1431,20 @@ pub fn surface_release(ctx: &mut Context, this: u32) -> u32 {
 /// Free a surface with what it made (a chain's back buffer, a texture's levels); attached
 /// surfaces it doesn't own lose the reference the attachment held.
 pub(crate) fn free_surface(ctx: &mut Context, this: u32) {
+    detach_flip_members(ctx, this);
     let Some(s) = lock().surfaces.remove(&this) else {
         return;
     };
+    if s.clipper != 0 {
+        let mut st = lock();
+        if st.clippers.contains_key(&s.clipper) {
+            let r = st.refs.entry(s.clipper).or_insert(1);
+            *r = r.saturating_sub(1);
+            if *r == 0 {
+                st.clippers.remove(&s.clipper);
+            }
+        }
+    }
     {
         let mut st = lock();
         st.shadows.remove(&this);
@@ -1281,7 +1492,7 @@ pub(crate) fn free_surface(ctx: &mut Context, this: u32) {
     let mut release = Vec::new();
     for x in std::iter::once(&s).chain(owned.iter().map(|(_, x)| x)) {
         for a in &x.attached {
-            if *a != this && !owned_keys.contains(a) {
+            if *a != this && *a != x.flip_next && !owned_keys.contains(a) {
                 release.push(*a);
             }
         }
@@ -1312,6 +1523,9 @@ pub(crate) fn free_surface(ctx: &mut Context, this: u32) {
     // must not read as attached somewhere (AddAttachedSurface's check).
     for x in lock().surfaces.values_mut() {
         x.attached.retain(|a| !gone.contains(a));
+        if gone.contains(&x.flip_next) {
+            x.flip_next = 0;
+        }
     }
     // A DC still out on a freed surface goes with it.
     let stale: Vec<u32> = {
@@ -1462,16 +1676,21 @@ pub fn fill_desc(ctx: &mut Context, this: u32, desc: u32, surface: u32, pitch: u
     }
     // Wine: dlls/ddraw/surface.c ddraw_surface_create: a chain's back buffers keep the front's
     // DDSD_BACKBUFFERCOUNT, with a count of 0.
-    if s.back_count > 0 || (s.caps & DDSCAPS_FLIP != 0 && s.root != 0) {
+    if s.has_back_count || s.back_count > 0 || (s.caps & DDSCAPS_FLIP != 0 && s.root != 0) {
         flags |= DDSD_BACKBUFFERCOUNT;
         ctx.memory.write::<u32>(desc + 20, s.back_count);
     }
     if s.caps & DDSCAPS_MIPMAP != 0 {
         flags |= DDSD_MIPMAPCOUNT;
-        let n = d3d9::lock()
-            .objects
-            .get(&s.tex)
-            .map_or(1, |o| o.children.len().max(1) as u32);
+        let n = d3d9::lock().objects.get(&s.tex).map_or(1, |o| {
+            let total = o.children.len().max(1);
+            let idx = if s.root != 0 {
+                o.children.iter().position(|&c| c == s.obj).unwrap_or(0)
+            } else {
+                0
+            };
+            total.saturating_sub(idx).max(1) as u32
+        });
         ctx.memory.write::<u32>(desc + 24, n);
     }
     if let Some(k) = s.ckey {
@@ -1579,6 +1798,17 @@ fn surface_dcs() -> std::sync::MutexGuard<'static, Vec<(u32, u32, bool)>> {
     SURFACE_DCS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The surface that currently holds `dc` (from GetDC until ReleaseDC), if any.
+pub(crate) fn surface_with_dc(dc: u32) -> Option<u32> {
+    if dc == 0 {
+        return None;
+    }
+    surface_dcs()
+        .iter()
+        .find(|&&(_, d, _)| d == dc)
+        .map(|&(s, _, _)| s)
 }
 
 /// IDirectDrawSurface4::GetDC (and IDirectDrawSurface's). Wine: dlls/ddraw/surface.c
@@ -2158,11 +2388,11 @@ pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: 
     DD_OK
 }
 
-/// Whether the first DirectDraw object is alive: a reference on either of its interfaces.
+/// Whether the first DirectDraw object is alive: a reference on any of its interfaces.
 fn ddraw_alive() -> bool {
     let st = lock();
     let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
-    st.ddraw1 != 0 && (refs(st.ddraw1) != 0 || refs(st.ddraw4) != 0)
+    st.ddraw1 != 0 && (refs(st.ddraw1) != 0 || refs(st.ddraw2) != 0 || refs(st.ddraw4) != 0)
 }
 
 /// The DirectDraw object's IDirectDraw interface (made on first use, with its IDirectDraw4).
@@ -2184,9 +2414,13 @@ pub fn ddraw_object(ctx: &mut Context) -> u32 {
 
 /// DirectDrawEnumerateA: the primary display driver (a NULL GUID). LPDDENUMCALLBACKA
 /// (GUID*, description, driver name, context).
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateA
 #[win32_derive::dllexport]
 pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {
     note("DirectDrawEnumerateA");
+    if lpCallback == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
     let desc = guest_str(ctx, "Primary Display Driver");
     let name = guest_str(ctx, "display");
     crate::ddraw::without_api_lock(|| {
@@ -2200,14 +2434,21 @@ pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) 
     DD_OK
 }
 
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateExA
 #[win32_derive::dllexport]
 pub fn DirectDrawEnumerateExA(
     ctx: &mut Context,
     lpCallback: u32,
     lpContext: u32,
-    _dwFlags: u32,
+    dwFlags: u32,
 ) -> u32 {
     note("DirectDrawEnumerateExA");
+    if dwFlags & !0x7 != 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    if lpCallback == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
     let desc = guest_str(ctx, "Primary Display Driver");
     let name = guest_str(ctx, "display");
     crate::ddraw::without_api_lock(|| {
@@ -2219,4 +2460,51 @@ pub fn DirectDrawEnumerateExA(
     heap_free(ctx, desc);
     heap_free(ctx, name);
     DD_OK
+}
+
+/// Not implemented on Windows.
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateW
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateW(_ctx: &mut Context, lpCallback: u32, _lpContext: u32) -> u32 {
+    note("DirectDrawEnumerateW");
+    if lpCallback == 0 {
+        DDERR_INVALIDPARAMS
+    } else {
+        DDERR_UNSUPPORTED
+    }
+}
+
+/// Not implemented on Windows.
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateExW
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateExW(
+    _ctx: &mut Context,
+    _lpCallback: u32,
+    _lpContext: u32,
+    _dwFlags: u32,
+) -> u32 {
+    note("DirectDrawEnumerateExW");
+    DDERR_UNSUPPORTED
+}
+
+/// Top-level ddraw!GetSurfaceFromDC: look up the surface owning `dc`, falling back to `ddraw`
+/// for surfaces created via DirectDrawCreateEx.
+// Wine: dlls/ddraw/main.c GetSurfaceFromDC
+#[win32_derive::dllexport]
+pub fn GetSurfaceFromDC(ctx: &mut Context, dc: u32, surface: u32, device_dc: u32) -> u32 {
+    note("GetSurfaceFromDC");
+    if surface == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    if device_dc == 0 {
+        out_ptr(ctx, surface, 0);
+        return DDERR_INVALIDPARAMS;
+    }
+    if let Some(s) = surface_with_dc(dc) {
+        surface_addref(s);
+        out_ptr(ctx, surface, s);
+        out_ptr(ctx, device_dc, 0);
+        return DD_OK;
+    }
+    crate::ddraw::GetSurfaceFromDC(ctx, dc, surface, device_dc) as u32
 }

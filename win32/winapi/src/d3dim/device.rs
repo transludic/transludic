@@ -199,6 +199,52 @@ fn bind_targets(ctx: &mut Context, id: u32) -> Option<(u32, u32)> {
     Some((rt.key, ds))
 }
 
+// provenance: wine-port dlls/ddraw/device.c fixup_texture_alpha_op (LGPL-2.1-or-later)
+/// Update stage 0's D3DTSS_ALPHAOP for legacy D3DTBLEND_MODULATE based on whether the
+/// currently bound stage-0 texture has an alpha channel (SELECTARG1) or not (SELECTARG2).
+// Wine: dlls/ddraw/device.c fixup_texture_alpha_op
+fn fixup_texture_alpha_op(id: u32) {
+    let Some((legacy, blend, hardware, addr)) = device(id).map(|d| {
+        (
+            d.legacy_blending,
+            d.texture_map_blend,
+            d.hardware,
+            d.textures[0],
+        )
+    }) else {
+        return;
+    };
+    if !(legacy && blend == TBLEND_MODULATE) {
+        return;
+    }
+    let tex_alpha = if addr == 0 {
+        true
+    } else if let Some((a, _)) = surface_of(addr) {
+        let dd = crate::ddraw::lock();
+        match dd.surface(a) {
+            Some(s) => {
+                let usable = !hardware || s.desc.ddsCaps.dwCaps.bits() & DDSCAPS_TEXTURE != 0;
+                if !usable {
+                    true
+                } else {
+                    s.desc.ddpfPixelFormat.dwRGBAlphaBitMask != 0
+                }
+            }
+            None => true,
+        }
+    } else {
+        true
+    };
+    // D3DTSS_ALPHAOP = 4; D3DTOP_SELECTARG1 = 2, D3DTOP_SELECTARG2 = 3.
+    if let Some(slot) = crate::d3d9::lock()
+        .stage_states
+        .get_mut(0)
+        .and_then(|s| s.get_mut(4))
+    {
+        *slot = if tex_alpha { 2 } else { 3 };
+    }
+}
+
 // provenance: wine-port dlls/ddraw/device.c d3d_device_sync_surfaces (LGPL-2.1-or-later)
 /// Bind the device's textures (their GPU copies, uploaded if the program wrote them since;
 /// Wine: d3d_device_sync_surfaces) before a draw.
@@ -1095,6 +1141,7 @@ pub fn set_render_state(ctx: &mut Context, id: u32, state: u32, value: u32) -> u
                     d.texture_handle = 0;
                 }
                 crate::d3d9::lock().textures.remove(&0);
+                fixup_texture_alpha_op(id);
                 return D3D_OK;
             }
             let Some(addr) = super::texture::by_handle(value) else {
@@ -1104,6 +1151,7 @@ pub fn set_render_state(ctx: &mut Context, id: u32, state: u32, value: u32) -> u
                 d.textures[0] = addr;
                 d.texture_handle = value;
             }
+            fixup_texture_alpha_op(id);
             D3D_OK
         }
         RS_TEXTUREMAPBLEND => {
@@ -1118,6 +1166,7 @@ pub fn set_render_state(ctx: &mut Context, id: u32, state: u32, value: u32) -> u
             // d3d6's TEXTUREMAPBLEND is Wine's d3d_device3_SetRenderState arm (stage 0's states,
             // and the MODULATE alpha fixup at each texture change).
             crate::d3d6::map_blend(value);
+            fixup_texture_alpha_op(id);
             D3D_OK
         }
         RS_LIGHTING | RS_NORMALIZENORMALS | RS_LOCALVIEWER => D3D_OK,
@@ -2914,6 +2963,9 @@ pub mod IDirect3DDevice3 {
             .and_then(|d| d.textures.get_mut(stage as usize))
         {
             *slot = addr;
+        }
+        if stage == 0 {
+            fixup_texture_alpha_op(id);
         }
         D3D_OK
     }

@@ -1150,8 +1150,11 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
             if flags & incompatible != 0 {
                 return DD::ERR_INVALIDPARAMS;
             }
-            // Wine: ddraw_set_focus_window (DDERR_HWNDALREADYSET once a device window exists).
-            if dd.cooperative_level & DDSCL_CREATEDEVICEWINDOW != 0 {
+            // Wine: dlls/ddraw/ddraw.c ddraw_set_focus_window: DDERR_HWNDALREADYSET once a device
+            // window exists or exclusive mode already has a destination window.
+            if dd.cooperative_level & DDSCL_CREATEDEVICEWINDOW != 0
+                || (dd.cooperative_level & DDSCL_EXCLUSIVE != 0 && dd.dest_window != 0)
+            {
                 return DD::ERR_HWNDALREADYSET;
             }
             dd.focus_window = hwnd;
