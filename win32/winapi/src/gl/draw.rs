@@ -626,6 +626,7 @@ impl Front {
             old => {
                 if let Some((_, _, t, v)) = old {
                     self.core.flush_run();
+                    self.forget_view(v);
                     self.core.emit(Op::Destroy, &[v]);
                     self.core.emit(Op::Destroy, &[t]);
                 }
