@@ -64,8 +64,21 @@ pub fn for_buffer(ctx: &mut Context, buffer: u32) -> Option<u32> {
         return None;
     }
     let obj = IKsPropertySet::new(ctx);
-    objects(|o| o.insert(obj, (buffer, 1)));
-    Some(obj)
+    let (res, duplicate) = objects(|o| {
+        if let Some((&k, v)) = o.iter_mut().find(|(_, v)| v.0 == buffer) {
+            v.1 = v.1.saturating_add(1);
+            (k, true)
+        } else {
+            o.insert(obj, (buffer, 1));
+            (obj, false)
+        }
+    });
+    if duplicate {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, obj);
+    }
+    Some(res)
 }
 
 pub mod IKsPropertySet {
