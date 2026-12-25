@@ -11770,6 +11770,28 @@ fn process_vertices(
         return D3DERR_INVALIDCALL;
     }
 
+    // Never write past a declared output element's byte size: refuse compact/non-standard output
+    // element types cleanly before writing any vertex bytes.
+    let copy_data_pre = flags & 1 == 0;
+    for de in &dst_elems {
+        let supported = match (de.usage, de.index) {
+            (usage::POSITIONT, 0) => de.ty == 3, // D3DDECLTYPE_FLOAT4 (16 bytes)
+            (usage::POSITION, 0) => matches!(de.ty, 2 | 3), // FLOAT3 (12) or FLOAT4 (16)
+            (usage::PSIZE, 0) if copy_data_pre => de.ty == 0, // FLOAT1 (4 bytes)
+            (usage::NORMAL, 0) if copy_data_pre => de.ty == 2, // FLOAT3 (12 bytes)
+            (usage::COLOR, 0 | 1) if copy_data_pre => de.ty == 4, // D3DCOLOR (4 bytes)
+            (usage::TEXCOORD, _) if copy_data_pre => decl_elem_bytes(de.ty) > 0,
+            _ => true,
+        };
+        if !supported {
+            crate::faked::faked!(
+                "d3d9",
+                "ProcessVertices: unsupported compact destination vertex element type refused"
+            );
+            return D3DERR_INVALIDCALL;
+        }
+    }
+
     if vs_bound {
         crate::faked::faked!(
             "d3d9",
@@ -11959,25 +11981,31 @@ fn process_vertices(
                 x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3, w0, w1, w2, w3,
             ];
             let out12 = [x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3];
+            let elem_max = decl_elem_bytes(de.ty) as usize;
+            let write_bounded = |mem: &mut runtime::Memory, addr: u32, bytes: &[u8]| {
+                if let Some(slice) = bytes.get(..bytes.len().min(elem_max)) {
+                    let _ = crate::guest::write_bytes(mem, addr, slice);
+                }
+            };
             match (de.usage, de.index) {
                 (usage::POSITIONT, 0) => {
-                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &out16);
+                    write_bounded(&mut ctx.memory, addr, &out16);
                 }
                 (usage::POSITION, 0) => {
                     let bytes: &[u8] = if de.ty == 3 { &out16 } else { &out12 };
-                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, bytes);
+                    write_bounded(&mut ctx.memory, addr, bytes);
                 }
                 (usage::PSIZE, 0) if copy_data => {
                     let bytes = find_src(usage::PSIZE, 0)
                         .and_then(|se| read_elem(ctx, se, src_v, 4))
                         .unwrap_or_else(|| point_size_bits.to_le_bytes().to_vec());
-                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &bytes);
+                    write_bounded(&mut ctx.memory, addr, &bytes);
                 }
                 (usage::NORMAL, 0) if copy_data => {
                     if let Some(se) = find_src(usage::NORMAL, 0)
                         && let Some(bytes) = read_elem(ctx, se, src_v, 12)
                     {
-                        let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &bytes);
+                        write_bounded(&mut ctx.memory, addr, &bytes);
                     }
                 }
                 (usage::COLOR, idx @ (0 | 1)) if copy_data => {
@@ -11985,7 +12013,7 @@ fn process_vertices(
                     let bytes = find_src(usage::COLOR, idx)
                         .and_then(|se| read_elem(ctx, se, src_v, 4))
                         .unwrap_or_else(|| default.to_le_bytes().to_vec());
-                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &bytes);
+                    write_bounded(&mut ctx.memory, addr, &bytes);
                 }
                 (usage::TEXCOORD, idx) if copy_data => {
                     let want = decl_elem_bytes(de.ty);
