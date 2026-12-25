@@ -1409,7 +1409,13 @@ impl CodeGen<'_> {
         let dos = self.module.is_flat_dos();
         let reads = (self.ir_call_flags.as_ref()).is_some_and(|(entry, _)| entry.contains(&whole));
         let flags = dos || reads;
-        let enter = if flags { "enter_with_flags" } else { "enter" };
+        let enter = if dos {
+            "enter_dos"
+        } else if reads {
+            "enter_with_flags"
+        } else {
+            "enter"
+        };
         let body = if leaf && !flags && !part.split.contains_key(&f.entry) {
             format!("runtime::tcir::call_leaf(ctx, entry, {whole:#x}, t_{whole:x})")
         } else {

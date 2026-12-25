@@ -5147,7 +5147,7 @@ pub fn module_tc_body(
         reads_flags: plan.reads_flags.as_ref(),
         words: plan.words.as_ref(),
         frames: plan.frames.as_ref(),
-        writes_direction: plan.direction.contains(&r.pc),
+        writes_direction: r.dos || plan.direction.contains(&r.pc),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
         ro_ranges: &plan.ro_ranges,
@@ -6775,12 +6775,13 @@ fn emit_with<'a>(
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             // A private register frame and a returned value are the caller's to interpret.
-            returns_flags: guarded_regs
+            returns_flags: r.dos
+                || guarded_regs
                 || values.is_some()
                 || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
             row: links.row,
             reads_flags: links.reads_flags,
-            writes_direction: links.writes_direction,
+            writes_direction: r.dos || links.writes_direction,
             flag_returns: links.returns_flags,
             mid: matches!(mode, EntryMode::OtherEntry),
             internal_mid: links.internal_mid,

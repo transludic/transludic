@@ -257,9 +257,9 @@ fn ds_base_where_the_function_loads_ds() {
     }
 }
 
-/// The generated crate: every function through `enter_with_flags` (the flags pass both ways), calls
-/// through the callees' wrappers (no function's body or facts in another's module), and the
-/// runtime asked whether it can run them.
+/// The generated crate: every function through `enter_dos` (all flags including DF pass both
+/// ways), calls through the callees' wrappers (no function's body or facts in another's module),
+/// and the runtime asked whether it can run them.
 #[test]
 fn wrappers_and_modules() {
     let state = module(true);
@@ -294,12 +294,12 @@ fn wrappers_and_modules() {
         .unwrap();
     for f in &part.funcs {
         let want = format!(
-            "runtime::tcir::enter_with_flags(ctx, entry, {0:#x}, t_{0:x})",
+            "runtime::tcir::enter_dos(ctx, entry, {0:#x}, t_{0:x})",
             f.entry
         );
         assert_eq!(cg.buf.matches(&want).count(), 1, "{want}: {}", cg.buf);
     }
-    for other in ["call_leaf", "tcir::enter("] {
+    for other in ["call_leaf", "tcir::enter(", "tcir::enter_with_flags("] {
         assert!(!cg.buf.contains(other), "{other}: {}", cg.buf);
     }
     let check = format!(

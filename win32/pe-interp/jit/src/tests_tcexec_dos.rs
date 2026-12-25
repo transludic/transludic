@@ -1416,6 +1416,289 @@ fn tc_dos_flags_across_calls() {
     );
 }
 
+/// Direction flag across flat-DOS calls and returns (issue #3137): hardware x86 does not clear
+/// `DF` on `call` or `ret`, and DOS assembly helpers rely on `std` before `call` (or `std` in a
+/// callee before `ret`) surviving across the boundary.
+#[test]
+fn tc_dos_df_across_calls() {
+    if !alone("tc_dos_df_across_calls") {
+        return;
+    }
+    let callee_copy: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.rep().movsb()?;
+        a.ret()
+    });
+    let (n1, caller_sets_df) = case("std/cld -> call -> rep movsb -> ret -> lodsb", |a| {
+        let mut up = a.create_label();
+        let mut go = a.create_label();
+        a.test(eax, 1)?;
+        a.jz(up)?;
+        a.std()?;
+        a.jmp(go)?;
+        a.set_label(&mut up)?;
+        a.cld()?;
+        a.set_label(&mut go)?;
+        a.call(crate::tests_tcexec_fns::CODE as u64 + crate::tests_tcexec_fns::SPAN as u64)?;
+        a.lodsb()?;
+        a.ret()
+    });
+    let callee_sets_df: Asm = Box::new(|a: &mut CodeAssembler| {
+        let mut up = a.create_label();
+        a.test(eax, 1)?;
+        a.jz(up)?;
+        a.std()?;
+        a.ret()?;
+        a.set_label(&mut up)?;
+        a.cld()?;
+        a.ret()
+    });
+    let (n2, caller_uses_callee_df) = case("call sets DF -> rep movsb -> ret", |a| {
+        a.call(crate::tests_tcexec_fns::CODE as u64 + 3 * crate::tests_tcexec_fns::SPAN as u64)?;
+        a.rep().movsb()?;
+        a.ret()
+    });
+    run(
+        "tc_dos_df_across_calls",
+        true,
+        vec![
+            (n1, caller_sets_df, vec![callee_copy]),
+            (n2, caller_uses_callee_df, vec![callee_sets_df]),
+        ],
+        |k, ctx| {
+            ctx.cpu.regs.eax = k as u32;
+            ctx.cpu.regs.ecx = 4;
+            ctx.cpu.regs.esi = DATA + 0x20;
+            ctx.cpu.regs.edi = DATA + 0x60;
+            for i in 0..0x40u32 {
+                ctx.memory
+                    .write::<u8>(DATA + i, (0x10u32 + i + (k as u32 & 7)) as u8);
+                ctx.memory.write::<u8>(DATA + 0x40 + i, 0);
+            }
+        },
+        &|name, k, p, e| {
+            let mut bad = Vec::new();
+            let down = k & 1 != 0;
+            let step: i32 = if down { -1 } else { 1 };
+            for i in 0..4i32 {
+                let src = (DATA + 0x20).wrapping_add_signed(i * step);
+                let dst = (DATA + 0x60).wrapping_add_signed(i * step);
+                want(
+                    &mut bad,
+                    &format!("copied byte {i}"),
+                    e.mem(dst, 1),
+                    get(&p.mem, src, 1),
+                );
+            }
+            want(&mut bad, "ecx", e.out.regs[ECX], 0);
+            want(
+                &mut bad,
+                "edi",
+                e.out.regs[EDI],
+                (DATA + 0x60).wrapping_add_signed(4 * step),
+            );
+            want(
+                &mut bad,
+                "DF out",
+                (e.out.flags & Flags::DF.bits()) != 0,
+                down,
+            );
+            if name.starts_with("std/cld") {
+                let fifth = (DATA + 0x20).wrapping_add_signed(4 * step);
+                want(
+                    &mut bad,
+                    "lodsb al",
+                    e.out.regs[EAX] & 0xff,
+                    get(&p.mem, fifth, 1),
+                );
+                want(
+                    &mut bad,
+                    "esi",
+                    e.out.regs[ESI],
+                    (DATA + 0x20).wrapping_add_signed(5 * step),
+                );
+            } else {
+                want(
+                    &mut bad,
+                    "esi",
+                    e.out.regs[ESI],
+                    (DATA + 0x20).wrapping_add_signed(4 * step),
+                );
+            }
+            bad
+        },
+    );
+}
+
+/// Two compiled flat-DOS IR functions calling each other through `runtime::tcir::enter_dos` and
+/// `runtime::tcir::shim`, both directly and across a depth-bound trampoline bounce (issue #3137).
+#[test]
+fn tc_dos_df_enter_dos_and_trampoline() {
+    use crate::tests_tcexec_fns::{
+        CODE, SPAN, assemble, blocks_of, diff, init, interp_until, load, out, stubs,
+    };
+    use crate::{front, ir, llvm};
+    use runtime::tcir::TFn;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if !alone("tc_dos_df_enter_dos_and_trampoline") {
+        return;
+    }
+    const CALLER: u32 = CODE;
+    const CALLEE: u32 = CODE + SPAN;
+    static T_CALLER: AtomicUsize = AtomicUsize::new(0);
+    static T_CALLEE: AtomicUsize = AtomicUsize::new(0);
+    static BOUNCES: AtomicUsize = AtomicUsize::new(0);
+
+    fn f_caller(ctx: &mut Context, entry: u32) -> u32 {
+        if ctx.depth >= runtime::max_depth() {
+            BOUNCES.fetch_add(1, Ordering::Relaxed);
+            return entry;
+        }
+        ctx.depth += 1;
+        let t: TFn = unsafe { std::mem::transmute(T_CALLER.load(Ordering::Relaxed)) };
+        let r = runtime::tcir::enter_dos(ctx, entry, CALLER, t);
+        ctx.depth -= 1;
+        r
+    }
+    fn f_callee(ctx: &mut Context, entry: u32) -> u32 {
+        if ctx.depth >= runtime::max_depth() {
+            BOUNCES.fetch_add(1, Ordering::Relaxed);
+            return entry;
+        }
+        ctx.depth += 1;
+        let t: TFn = unsafe { std::mem::transmute(T_CALLEE.load(Ordering::Relaxed)) };
+        let r = runtime::tcir::enter_dos(ctx, entry, CALLEE, t);
+        ctx.depth -= 1;
+        r
+    }
+    unsafe extern "C-unwind" fn dispatch_cb(st: *mut u8, entry: u32) -> u32 {
+        match entry {
+            CALLEE => unsafe { runtime::tcir::shim(st, entry, f_callee) },
+            _ => unsafe { runtime::tcir::shim(st, entry, f_caller) },
+        }
+    }
+
+    let caller_asm: Asm = Box::new(|a: &mut CodeAssembler| {
+        let mut up = a.create_label();
+        let mut go = a.create_label();
+        a.test(eax, 1)?;
+        a.jz(up)?;
+        a.std()?;
+        a.jmp(go)?;
+        a.set_label(&mut up)?;
+        a.cld()?;
+        a.set_label(&mut go)?;
+        a.call(CALLEE as u64)?;
+        a.lodsb()?;
+        a.ret()
+    });
+    let callee_asm: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.rep().movsb()?;
+        a.ret()
+    });
+
+    let caller_bytes = assemble(&caller_asm, CALLER, "caller");
+    let callee_bytes = assemble(&callee_asm, CALLEE, "callee");
+    let lower_fn = |pc: u32, bytes: &[u8]| {
+        let blocks = blocks_of(bytes, pc, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let f = front::tcfn::form_dos(pc, &refs, false).unwrap();
+        let r = front::tcfn::lower(&f).0;
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        r
+    };
+    let r_caller = lower_fn(CALLER, &caller_bytes);
+    let r_callee = lower_fn(CALLEE, &callee_bytes);
+    let callees = [CALLEE].into_iter().collect();
+    let resolve = |pc: u32| (pc == CALLEE).then(|| format!("tcc_{pc:x}"));
+    let mut ll = llvm::module_tc_target(&[&r_caller, &r_callee], &resolve, false);
+    for (var, at) in [
+        (
+            "@tcir_max_depth",
+            &raw const runtime::interrupt::MAX_DEPTH as usize,
+        ),
+        (
+            "@tcir_seg_bases",
+            &raw const runtime::dos::SEG_BASES as usize,
+        ),
+    ] {
+        ll = ll.replace(
+            &format!("ptr {var}"),
+            &format!("ptr inttoptr (i64 {at} to ptr)"),
+        );
+    }
+    let Some(m) = load(&ll, &stubs(&callees), "dos_df_enter_dos", &[CALLER, CALLEE]) else {
+        return;
+    };
+    T_CALLER.store(m.fns[0] as usize, Ordering::Relaxed);
+    T_CALLEE.store(m.fns[1] as usize, Ordering::Relaxed);
+    unsafe {
+        *(m.dlsym_ptr("tcx_cb") as *mut usize) = dispatch_cb as *const () as usize;
+    }
+
+    for (max_depth, want_bounce) in [(64u32, false), (1u32, true)] {
+        for down in [true, false] {
+            let setup = |ctx: &mut Context| {
+                init(ctx, down as usize);
+                ctx.memory.bytes[CALLER as usize..][..caller_bytes.len()]
+                    .copy_from_slice(&caller_bytes);
+                ctx.memory.bytes[CALLEE as usize..][..callee_bytes.len()]
+                    .copy_from_slice(&callee_bytes);
+                let r = &mut ctx.cpu.regs;
+                (r.ds, r.es, r.fs, r.gs, r.ss) = (FLAT, FLAT, FLAT, FLAT, FLAT);
+                r.eax = down as u32;
+                r.ecx = 4;
+                r.esi = DATA + 0x20;
+                r.edi = DATA + 0x60;
+                for i in 0..0x40u32 {
+                    ctx.memory.write::<u8>(DATA + i, (0x30 + i) as u8);
+                    ctx.memory.write::<u8>(DATA + 0x40 + i, 0);
+                }
+            };
+
+            let mut cctx = crate::tests_exec::test_ctx(1);
+            setup(&mut cctx);
+            BOUNCES.store(0, Ordering::Relaxed);
+            interrupt::set_max_depth(max_depth);
+            let mut pc = CALLER;
+            while pc != DONE {
+                pc = match pc {
+                    p if p >= CALLER && p < CALLER + SPAN => f_caller(&mut cctx, p),
+                    p if p >= CALLEE && p < CALLEE + SPAN => f_callee(&mut cctx, p),
+                    other => panic!("unexpected pc {other:#x}"),
+                };
+            }
+            interrupt::set_max_depth(u32::MAX);
+            if want_bounce {
+                assert!(
+                    BOUNCES.load(Ordering::Relaxed) >= 1,
+                    "expected depth bounce for max_depth={max_depth}, down={down}"
+                );
+            }
+            let got = out(&cctx, pc);
+
+            let mut ictx = crate::tests_exec::test_ctx(1);
+            setup(&mut ictx);
+            interp_until(&mut ictx, CALLER, 10_000, Some(DONE)).unwrap();
+            let want = out(&ictx, DONE);
+
+            let d = diff(&got, &want, 0xfff);
+            assert!(
+                d.is_empty(),
+                "max_depth={max_depth}, down={down}: {d:?}\ncompiled flags={:#x} interp flags={:#x}",
+                got.flags,
+                want.flags
+            );
+            assert_eq!(
+                (got.flags & Flags::DF.bits()) != 0,
+                down,
+                "max_depth={max_depth}, down={down}: DF not preserved"
+            );
+        }
+    }
+}
+
 // ---- Conditional jumps.
 
 /// The condition codes in opcode order (70h + cc), as `tests_exec::jcc` numbers them.
