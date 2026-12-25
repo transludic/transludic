@@ -87,6 +87,9 @@ fn is_index_bound(instr: &iced_x86::Instruction) -> Option<(iced_x86::Register, 
     let imm = match instr.op1_kind() {
         iced_x86::OpKind::Immediate8 => instr.immediate8() as u32,
         iced_x86::OpKind::Immediate8to32 | iced_x86::OpKind::Immediate32 => instr.immediate32(),
+        iced_x86::OpKind::Immediate8to64 | iced_x86::OpKind::Immediate32to64 => {
+            u32::try_from(instr.immediate64()).ok()?
+        }
         _ => return None,
     };
     // An `and` masks to 0..=mask, a `cmp` guards indices 0..=limit; both give
@@ -104,10 +107,42 @@ fn is_index_bound(instr: &iced_x86::Instruction) -> Option<(iced_x86::Register, 
     // indexes with: `and al, 0xf` leaves the rest of eax untouched. Keyed by
     // the full register, which is how the dispatch looks it up.
     let reg = instr.op0_register();
-    if reg != reg.full_register32() {
+    if reg != reg.full_register32() && reg != reg.full_register() {
         return None;
     }
     Some((reg.full_register(), count))
+}
+
+/// 64-bit code: an 8- or 16-bit sub-register bound (`cmp dl, limit` or `and dx, mask`).
+/// Never used directly to bound an index (upper bits may be nonzero), only transferred to the
+/// full register by a subsequent zero-extending `movzx`.
+fn is_sub_index_bound(instr: &iced_x86::Instruction) -> Option<(iced_x86::Register, usize)> {
+    use iced_x86::Mnemonic::*;
+    if !matches!(instr.mnemonic(), And | Cmp) {
+        return None;
+    }
+    if instr.op0_kind() != iced_x86::OpKind::Register {
+        return None;
+    }
+    let reg = instr.op0_register();
+    if !matches!(reg.size(), 1 | 2) {
+        return None;
+    }
+    let imm = match instr.op1_kind() {
+        iced_x86::OpKind::Immediate8 => instr.immediate8() as u32,
+        iced_x86::OpKind::Immediate8to16 | iced_x86::OpKind::Immediate16 => {
+            instr.immediate16() as u32
+        }
+        _ => return None,
+    };
+    let count = (imm as usize).checked_add(1)?;
+    if count > 1024 {
+        return None;
+    }
+    if instr.mnemonic() == And && !count.is_power_of_two() {
+        return None;
+    }
+    Some((reg, count))
 }
 
 /// 64-bit code: what is known about registers at a point in the code, carried along the
@@ -120,6 +155,9 @@ pub struct EdgeState {
     consts: HashMap<iced_x86::Register, u64>,
     /// Full register -> how many values a bounds check before the switch leaves it.
     bounds: HashMap<iced_x86::Register, usize>,
+    /// 8- or 16-bit sub-register -> how many values a bounds check leaves it (becomes a
+    /// full-register bound on `movzx`).
+    sub_bounds: HashMap<iced_x86::Register, usize>,
 }
 
 impl EdgeState {
@@ -127,17 +165,21 @@ impl EdgeState {
     fn merge(&mut self, other: &EdgeState) {
         self.consts.retain(|r, v| other.consts.get(r) == Some(v));
         self.bounds.retain(|r, v| other.bounds.get(r) == Some(v));
+        self.sub_bounds
+            .retain(|r, v| other.sub_bounds.get(r) == Some(v));
     }
 
     fn kill(&mut self, reg: iced_x86::Register) {
         let reg = reg.full_register();
         self.consts.remove(&reg);
         self.bounds.remove(&reg);
+        self.sub_bounds.retain(|r, _| r.full_register() != reg);
     }
 }
 
 /// x64 switch dispatch in progress: `movsxd/mov dest, dword [base + index*4 + disp]` (an
-/// entry of a table of offsets from `base`), then `add dest, base`, then `jmp dest`.
+/// entry of a table of offsets from `base`), then `add dest, base`, then `jmp dest`; or
+/// `add base, dest`, then `jmp base` (`dest` is then the register with the sum).
 /// clang's tables hold offsets from the table itself (disp 0); MSVC's hold RVAs, with the
 /// image base in `base`.
 #[derive(Clone, Copy)]
@@ -239,12 +281,40 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
             _ => None,
         };
-        // `add dest, base` after it.
-        let adds_base = matches!((instr.mnemonic(), self.table_load, reg_op(0), reg_op(1)),
-            (Add, Some(t), Some(d), Some(b)) if full(d) == t.dest && self.state.consts.get(&full(b)) == Some(&t.base));
-        if adds_base {
-            self.table_load.as_mut().unwrap().added = true;
+        // `add dest, base` or `add base, dest` after it: the sum is what is jumped to.
+        let sum = match (instr.mnemonic(), self.table_load, reg_op(0), reg_op(1)) {
+            (Add, Some(t), Some(d), Some(s)) => {
+                let is_base = |r: Register| self.state.consts.get(&full(r)) == Some(&t.base);
+                (full(d) == t.dest && is_base(s) || full(s) == t.dest && is_base(d))
+                    .then_some(full(d))
+            }
+            _ => None,
+        };
+        if let (Some(t), Some(sum)) = (&mut self.table_load, sum) {
+            t.added = true;
+            t.dest = sum;
         }
+        // Keep a register's index bound across a 32-bit zero-extending copy (`mov ecx, ecx`,
+        // `mov eax, ecx`), a 64-bit copy (`mov rdx, rcx`), `movsxd rdx, ecx` (bounds are
+        // <= 1024 so bit 31 is 0), or `movzx edx, dl` from a bounded 8/16-bit sub-register.
+        let copied_bound = match (instr.mnemonic(), reg_op(0), reg_op(1)) {
+            (Mov, Some(d), Some(s)) if d.size() >= 4 && s.size() == d.size() => {
+                self.state.bounds.get(&full(s)).map(|&c| (full(d), c))
+            }
+            (Movsxd, Some(d), Some(s)) if d.size() == 8 && s.size() == 4 => {
+                self.state.bounds.get(&full(s)).map(|&c| (full(d), c))
+            }
+            (Movzx, Some(d), Some(s)) if d.size() >= 4 && s.size() <= 2 => {
+                self.state.sub_bounds.get(&s).map(|&c| (full(d), c))
+            }
+            _ => None,
+        };
+        let copied_const = match (instr.mnemonic(), reg_op(0), reg_op(1)) {
+            (Mov, Some(d), Some(s)) if d.size() == 8 && s.size() == 8 => {
+                self.state.consts.get(&full(s)).map(|&v| (full(d), v))
+            }
+            _ => None,
+        };
 
         // Registers written: their facts die (and a pending table load whose register is
         // overwritten by anything else).
@@ -261,7 +331,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             ) {
                 let r = full(used.register());
                 self.state.kill(r);
-                if !adds_base && self.table_load.is_some_and(|t| t.dest == r) {
+                if sum.is_none() && self.table_load.is_some_and(|t| t.dest == r) {
                     self.table_load = None;
                 }
             }
@@ -275,6 +345,12 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
             }
         }
 
+        if let Some((r, c)) = copied_bound {
+            self.state.bounds.insert(r, c);
+        }
+        if let Some((r, v)) = copied_const {
+            self.state.consts.insert(r, v);
+        }
         if let Some(l) = load {
             self.table_load = Some(l);
         }
@@ -303,6 +379,9 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         }
         if let Some((reg, count)) = is_index_bound(instr) {
             self.state.bounds.insert(reg, count);
+        }
+        if let Some((reg, count)) = is_sub_index_bound(instr) {
+            self.state.sub_bounds.insert(reg, count);
         }
     }
 
@@ -501,8 +580,20 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     }
                 }
                 Ret | Retf | Iret | Iretd | Iretq => {}
-                Into => {}        // terminates
-                Int1 | Int3 => {} // breakpoint
+                Into => {} // terminates
+                Int1 | Int3 | Ud2 => {
+                    // 64-bit code has no interpreter; if a handler skips over a trap (Rip +=
+                    // len), the instruction after it needs to be discovered unless it is padding.
+                    if self.traverse.module.bitness() == 64 {
+                        let next = instr.next_ip32();
+                        if !matches!(
+                            self.traverse.mem.bytes.get(next as usize),
+                            None | Some(0x00 | 0x90 | 0xcc)
+                        ) {
+                            self.traverse.queue.add_candidate(next);
+                        }
+                    }
+                }
                 Int => {
                     let ip = block_ip.with_local(instr.next_ip32());
                     self.traverse.queue.enqueue(ip);

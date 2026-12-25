@@ -311,40 +311,41 @@ fn the_largest_quotients_that_fit_divide() {
 
 // ---- Trap instructions.
 
+thread_local! {
+    static TRAP_HANDLER: Cell<Option<fn(&mut Context, u32, u32) -> Option<u32>>> =
+        const { Cell::new(None) };
+    static LAST_TRAP: Cell<Option<(u32, u32, u64)>> = const { Cell::new(None) };
+    static TRAP_RESUME: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
+}
+
+fn dispatch_trap_hook(ctx: &mut Context, code: u32, ip: u32) -> Option<u32> {
+    TRAP_HANDLER.with(|h| h.get().and_then(|f| f(ctx, code, ip)))
+}
+
+fn ensure_trap_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| runtime::set_trap64_hook(dispatch_trap_hook));
+}
+
 #[test]
 fn a_trap_instruction_is_a_translation_gap() {
     let l = lay();
     let cases = vec![
-        case("int3 first", |a, _| a.int3()),
-        case("int3 after instructions", |a, _| {
-            a.mov(eax, 5)?;
-            a.add(rcx, 2)?;
-            a.int3()?;
-            // Never reached, and not lowered.
-            a.mov(eax, 6)?;
-            a.ret()
-        }),
-        case("ud2", |a, _| {
-            a.mov(eax, 7)?;
-            a.ud2()
-        }),
         case("hlt", |a, _| {
             a.mov(eax, 8)?;
             a.hlt()
         }),
         case("int 0x2e", |a, _| {
             a.mov(eax, 9)?;
-            a.int(0x2e)
+            a.add(rcx, 2)?;
+            a.int(0x2e)?;
+            // Never reached, and not lowered.
+            a.mov(eax, 6)?;
+            a.ret()
         }),
     ];
     let built = assemble(&cases, &l);
-    let traps = [
-        Mnemonic::Int3,
-        Mnemonic::Int3,
-        Mnemonic::Ud2,
-        Mnemonic::Hlt,
-        Mnemonic::Int,
-    ];
+    let traps = [Mnemonic::Hlt, Mnemonic::Int];
     let mut wrong = Vec::new();
     for (b, m) in built.iter().zip(traps) {
         let f = lower(b).unwrap_or_else(|r| panic!("{}: refused: {r:?}", b.name));
@@ -370,18 +371,239 @@ fn a_trap_instruction_is_a_translation_gap() {
             wrong.push(format!("{}: failure noted as {noted:?}", b.name));
         }
     }
-    // What ran before the trap is in the Context: eax 9 from the last case, and rcx from
-    // the second (run again).
-    if xl.ctx.cpu64.regs.rax != 9 {
-        wrong.push(format!("rax before int 0x2e: {:#x}", xl.ctx.cpu64.regs.rax));
-    }
-    let _ = panic_of(|| xl.run(built[1].start, &state, &mem));
-    let _ = runtime::take_failure();
+    // What ran before the gap is in the Context.
     let r = &xl.ctx.cpu64.regs;
-    if (r.rax, r.rcx) != (5, state.gpr[1] + 2) {
-        wrong.push(format!("before int3: rax {:#x}, rcx {:#x}", r.rax, r.rcx));
+    if (r.rax, r.rcx) != (9, state.gpr[1] + 2) {
+        wrong.push(format!(
+            "before int 0x2e: rax {:#x}, rcx {:#x}",
+            r.rax, r.rcx
+        ));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Issue 3123: reached `int3`, `int1`, and `ud2` raise native Windows exceptions
+/// (`0x80000003`, `0x80000004`, `0xc000001d`) at their address: without a handler they panic
+/// naming code and address; with a handler they deliver the exact code and address, allow
+/// resuming past the trap, and allow redirecting into an outer recursive activation.
+#[test]
+fn int3_int1_and_ud2_raise_native_exceptions() {
+    ensure_trap_hook();
+    let l = lay();
+    let cases = vec![
+        case("int3", |a, _| {
+            a.mov(eax, 11)?;
+            a.int3()?;
+            a.add(eax, 100)?;
+            a.ret()
+        }),
+        case("int1", |a, _| {
+            a.mov(eax, 22)?;
+            a.db(&[0xf1])?; // int1 (ICEBP)
+            a.add(eax, 200)?;
+            a.ret()
+        }),
+        case("ud2", |a, _| {
+            a.mov(eax, 33)?;
+            a.ud2()?;
+            a.add(eax, 300)?;
+            a.ret()
+        }),
+    ];
+    let built = assemble(&cases, &l);
+    let specs = [
+        (Mnemonic::Int3, 0x8000_0003u32, 11u64, 111u64),
+        (Mnemonic::Int1, 0x8000_0004u32, 22u64, 222u64),
+        (Mnemonic::Ud2, 0xc000_001du32, 33u64, 333u64),
+    ];
+    for (b, &(m, code, _, _)) in built.iter().zip(&specs) {
+        let f = lower(b).unwrap_or_else(|r| panic!("{}: refused: {r:?}", b.name));
+        assert!(
+            f.gaps.is_empty(),
+            "{}: unexpected gaps {:x?}",
+            b.name,
+            f.gaps
+        );
+        assert!(
+            f.blocks
+                .iter()
+                .any(|blk| blk.term == Term::Trap { code, at: at(b, m) }),
+            "{}: missing Term::Trap",
+            b.name
+        );
+    }
+    let (mut xl, _lib) = translate(&built, "edge-traps", true, &|_| {});
+    let (state, mem) = inputs(&l).swap_remove(0);
+
+    // 1. Without a handler: panics naming code and address, records "trap64", preserves regs.
+    TRAP_HANDLER.set(None);
+    for (b, &(m, code, before_rax, _)) in built.iter().zip(&specs) {
+        let ip = at(b, m);
+        let msg = panic_of(|| xl.run(b.start, &state, &mem));
+        let want = format!("exception {code:#010x} at {ip:#x}");
+        assert!(
+            msg.as_deref().is_some_and(|s| s.contains(&want)),
+            "{}: wanted \"{want}\", got {msg:?}",
+            b.name
+        );
+        assert_eq!(runtime::take_failure(), Some(("trap64", ip)), "{}", b.name);
+        assert_eq!(xl.ctx.cpu64.regs.rax, before_rax, "{}", b.name);
+    }
+
+    // 2. With a handler that resumes at the instruction after the trap: continues cleanly.
+    fn resume_past_trap(ctx: &mut Context, code: u32, ip: u32) -> Option<u32> {
+        LAST_TRAP.set(Some((code, ip, ctx.cpu64.regs.rax)));
+        let (to, stack) = TRAP_RESUME.get();
+        if stack != 0 {
+            ctx.cpu64.regs.rsp = stack;
+        }
+        Some(to)
+    }
+    TRAP_HANDLER.set(Some(resume_past_trap));
+    for (b, &(m, code, before_rax, after_rax)) in built.iter().zip(&specs) {
+        let instr = b.instrs.iter().find(|i| i.mnemonic() == m).unwrap();
+        let ip = instr.ip32();
+        let next = instr.next_ip32();
+        LAST_TRAP.set(None);
+        TRAP_RESUME.set((next, 0));
+        let (out, _) = xl.run(b.start, &state, &mem);
+        assert_eq!(LAST_TRAP.get(), Some((code, ip, before_rax)), "{}", b.name);
+        assert_eq!(out.gpr[0], after_rax, "{}", b.name);
+        assert_eq!(xl.ctx.depth, 0, "{}", b.name);
+    }
+
+    // 3. A trap handler redirecting to an outer recursive activation's return address
+    //    (review 8.3: llvm_long.rs Term::Call reloads all guest state from Context).
+    let rec = assemble(
+        &[case("trap redirect to outer activation", |a, _| {
+            let (mut f, mut leaf, mut back) =
+                (a.create_label(), a.create_label(), a.create_label());
+            a.mov(ecx, 2)?;
+            a.call(f)?;
+            a.add(rax, 1000)?;
+            a.ret()?;
+            a.set_label(&mut f)?;
+            a.test(ecx, ecx)?;
+            a.je(leaf)?;
+            a.push(rcx)?;
+            a.dec(ecx)?;
+            a.call(f)?;
+            a.set_label(&mut back)?;
+            a.pop(rbx)?;
+            a.add(rax, rbx)?;
+            a.ret()?;
+            a.set_label(&mut leaf)?;
+            a.mov(eax, 7)?;
+            a.ud2()?;
+            a.ret()
+        })],
+        &l,
+    );
+    let rb = &rec[0];
+    let back = rb
+        .instrs
+        .iter()
+        .filter(|i| i.mnemonic() == Mnemonic::Call)
+        .nth(1)
+        .unwrap()
+        .next_ip32();
+    let ud2_ip = at(rb, Mnemonic::Ud2);
+    let (mut rxl, _rlib) = translate(&rec, "edge-trap-unwind", true, &|_| {});
+    // Stack at `back` inside f(2): top - 8 (main's ret) - 8 (push rcx=2).
+    let outer_rsp = l.top - 16;
+    LAST_TRAP.set(None);
+    TRAP_RESUME.set((back, outer_rsp));
+    let (out, _) = rxl.run(rb.start, &state, &mem);
+    TRAP_HANDLER.set(None);
+    assert_eq!(LAST_TRAP.get(), Some((0xc000_001d, ud2_ip, 7)));
+    // Resumed in f(2): rax=7, pops rbx=2 -> rax=9, returns to main -> +1000 = 1009.
+    assert_eq!((out.gpr[0], out.gpr[4]), (1009, l.top + 8));
+    assert_eq!(rxl.ctx.depth, 0);
+}
+
+/// Issue 3159: `stc; call f` where `f` starts with `sbb eax, eax` returns `-1` when `f` enters
+/// through `runtime::tcir::enter_with_flags` (what tc's tcir_long wrapper emits for flag-reading
+/// callees), matching the host processor.
+#[test]
+fn cross_call_flags_work_with_enter_with_flags() {
+    let l = lay();
+    let cases = vec![
+        case("stc; call f (sbb eax, eax)", |a, _| {
+            let mut f = a.create_label();
+            a.stc()?;
+            a.call(f)?;
+            a.ret()?;
+            a.set_label(&mut f)?;
+            a.sbb(eax, eax)?;
+            a.ret()
+        }),
+        case("clc; call f (sbb eax, eax)", |a, _| {
+            let mut f = a.create_label();
+            a.clc()?;
+            a.call(f)?;
+            a.ret()?;
+            a.set_label(&mut f)?;
+            a.sbb(eax, eax)?;
+            a.ret()
+        }),
+    ];
+    let built = assemble(&cases, &l);
+    // Split each case into caller (function 0) and callee `f` (function 1) so the call goes
+    // through `tcc_<callee>` -> `runtime::tcir::enter_with_flags`.
+    thread_local! {
+        static CALLEE: Cell<(u32, Option<TFn>)> = const { Cell::new((0, None)) };
+    }
+    fn callee_wrapper(ctx: &mut Context, entry: u32) -> u32 {
+        let (whole, t) = CALLEE.get();
+        ctx.depth += 1;
+        let r = runtime::tcir::enter_with_flags(ctx, entry, whole, t.unwrap());
+        ctx.depth -= 1;
+        r
+    }
+    extern "C-unwind" fn tcc_callee(st: *mut u8, entry: u32) -> u32 {
+        unsafe { runtime::tcir::shim(st, entry, callee_wrapper) }
+    }
+
+    let (state, mem) = inputs(&l).swap_remove(0);
+    for (idx, (b, want_eax)) in built.iter().zip([0xffff_ffffu64, 0u64]).enumerate() {
+        let callee_pc = b.blocks[2].0;
+        let caller_blocks: Vec<(u32, &[Instruction])> =
+            b.blocks[..2].iter().map(|(a, is)| (*a, &is[..])).collect();
+        let callee_blocks: Vec<(u32, &[Instruction])> =
+            b.blocks[2..].iter().map(|(a, is)| (*a, &is[..])).collect();
+        let direct = |t: u32| {
+            if t == callee_pc {
+                Target::Func {
+                    owner: callee_pc,
+                    pc: callee_pc,
+                }
+            } else {
+                Target::Dispatch
+            }
+        };
+        let env = Env {
+            direct: &direct,
+            hinted: &|_| None,
+            siblings: &HashSet::new(),
+            spins: &HashMap::new(),
+            barriers: &HashSet::new(),
+        };
+        let f_caller = crate::front_long::lower(b.start, &caller_blocks, &env).unwrap();
+        let f_callee = crate::front_long::lower(callee_pc, &callee_blocks, &env).unwrap();
+        let (ll, _) = llvm_long::module(&[f_caller, f_callee], true);
+        let sym_name = format!("tcc_{callee_pc:x}");
+        let lib = compile(
+            &ll,
+            &format!("edge-callflags-{idx}"),
+            &[(&sym_name, tcc_callee as *const () as usize)],
+        );
+        CALLEE.set((callee_pc, Some(lib.sym(callee_pc))));
+        let mut xl = Xl::new(&l, &[(b, lib.sym(b.start))]);
+        let (out, _) = xl.run(b.start, &state, &mem);
+        let host = host_runs(std::slice::from_ref(b), &[(state.clone(), mem.clone())]);
+        assert_eq!(out.gpr[0], want_eax, "{}", b.name);
+        assert_eq!(out.gpr[0], host[0][0].0.gpr[0], "{}", b.name);
+    }
 }
 
 // ---- Addresses.

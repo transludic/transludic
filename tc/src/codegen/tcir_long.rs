@@ -35,13 +35,19 @@ const ABI: u32 = 1;
 
 /// f_X for a lowered function: Rust mode's depth check (func.rs gen_wrapper), then the
 /// compiled code. A chunk of a split function passes the whole function's entry (`whole`):
-/// only there do the flags start empty (runtime tcir.rs `enter`).
-fn wrapper(entry: u32, whole: u32) -> String {
+/// only there does `enter` clear the flags, unless `keep_flags` says this function reads or
+/// passes through its caller's arithmetic flags (`enter_with_flags`, issue 3159).
+fn wrapper(entry: u32, whole: u32, keep_flags: bool) -> String {
+    let enter = if keep_flags {
+        "enter_with_flags"
+    } else {
+        "enter"
+    };
     format!(
         "unsafe extern \"C-unwind\" {{ fn t_{entry:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
          pub fn f_{entry:x}(ctx: &mut Context, entry: u32) -> u32 {{ \
          if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
-         let r = runtime::tcir::enter(ctx, entry, {whole:#x}, t_{entry:x}); ctx.depth -= 1; r }}\n"
+         let r = runtime::tcir::{enter}(ctx, entry, {whole:#x}, t_{entry:x}); ctx.depth -= 1; r }}\n"
     )
 }
 
@@ -128,6 +134,8 @@ pub(super) struct Long<'a> {
     gaps: Vec<(u32, u32, Mnemonic)>,
     /// The C entries of builtins called by name: symbol, builtin.
     builtins: RefCell<BTreeMap<String, String>>,
+    /// Functions whose own entry must keep the caller's arithmetic flags (issue 3159).
+    keep_flags: BTreeSet<u32>,
 }
 
 impl<'a> Long<'a> {
@@ -139,7 +147,14 @@ impl<'a> Long<'a> {
             refused: Vec::new(),
             gaps: Vec::new(),
             builtins: RefCell::default(),
+            keep_flags: BTreeSet::new(),
         }
+    }
+
+    /// Scan the module for functions that read or pass through entry arithmetic flags so
+    /// their wrappers enter with `enter_with_flags` instead of zeroing the caller's flags.
+    pub(super) fn prepare_flags(&mut self, part: &Partition, blocks: &HashMap<u32, Block>) {
+        self.keep_flags = super::callflags::long_entry_flags(part, blocks);
     }
 
     fn picked_by(sel: &'a tcir::Selection) -> Self {
@@ -348,7 +363,7 @@ impl CodeGen<'_> {
         long.lowered
             .push((f.entry, r.blocks.len(), instrs().count()));
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
-        self.line(wrapper(f.entry, whole));
+        self.line(wrapper(f.entry, whole, long.keep_flags.contains(&f.entry)));
         long.funcs.push(r);
         *self.struct_stats.entry("ir").or_default() += 1;
         true
@@ -356,7 +371,13 @@ impl CodeGen<'_> {
 
     /// After the functions: `ir/*.ll`, the C entries the compiled code calls, the reports and
     /// build.rs.
-    pub(super) fn finish_ir_long(&mut self, outdir: &str, long: Long) -> Result<()> {
+    pub(super) fn finish_ir_long(
+        &mut self,
+        outdir: &str,
+        long: Long,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+    ) -> Result<()> {
         let dir = format!("{outdir}/ir");
         log::info!("{}", summary(&long));
         if !long.refused.is_empty() {
@@ -368,6 +389,27 @@ impl CodeGen<'_> {
         if long.funcs.is_empty() {
             tcir::clear_ir(outdir);
             return Ok(());
+        }
+        let lowered_set: BTreeSet<u32> = long.lowered.iter().map(|&(e, _, _)| e).collect();
+        let gap_funcs: BTreeSet<u32> = long.gaps.iter().map(|&(f, _, _)| f).collect();
+        let mut open_set: HashSet<u32> = self.taken.iter().copied().collect();
+        if let crate::Module::Windows(m) = self.module {
+            open_set.extend(&m.exports);
+        }
+        super::callflags::check_long_undefined(
+            part,
+            blocks,
+            &|pc| lowered_set.contains(pc),
+            &|pc| open_set.contains(&pc),
+            &gap_funcs,
+        )
+        .map_err(anyhow::Error::msg)?;
+        if !long.keep_flags.is_empty() {
+            log::info!(
+                "tc IR (64-bit): {} of {} functions keep entry flags",
+                long.keep_flags.len(),
+                long.lowered.len()
+            );
         }
         std::fs::create_dir_all(&dir)?;
         // One module per function, named by its entry, as the 32-bit pipeline's: build.rs

@@ -6,7 +6,7 @@
 
 use runtime::{CodeMap, ContFn};
 
-const ROWS: [(u32, ContFn); 11] = [
+const ROWS: [(u32, ContFn); 12] = [
     (
         crate::kernel32::SEH_AFTER_HANDLER,
         crate::kernel32::seh_after_handler,
@@ -42,6 +42,10 @@ const ROWS: [(u32, ContFn); 11] = [
     (
         crate::kernel32::VEH_AFTER_HANDLER,
         crate::kernel32::veh_after_handler,
+    ),
+    (
+        crate::kernel32::VEH64_AFTER_HANDLER,
+        crate::kernel32::veh64_after_handler,
     ),
     // The ListBox, Edit and ComboBox classes' window procedures (user32/controls.rs).
     (

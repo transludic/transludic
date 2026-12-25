@@ -425,7 +425,7 @@ fn runtime_syms() -> HashMap<String, usize> {
             m.insert(stringify!($n).to_string(), $from::$n as *const () as usize);
         )*};
     }
-    entries! { tcir_long: tcir_long_string tcir_long_cpuid tcir_long_divide_error
+    entries! { tcir_long: tcir_long_string tcir_long_cpuid tcir_long_divide_error tcir_long_trap
     tcir_long_builtin_at tcir_long_xchg tcir_long_fld80 tcir_long_fst80_low
     tcir_long_fst80_high }
     entries! { tcir: tcir_dispatch tcir_rcpss tcir_rsqrtss tcir_ldmxcsr tcir_xchg tcir_cmpxchg
@@ -450,6 +450,10 @@ fn sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'static str>)> {
         (
             "tcir_long_string",
             of(tcir_long::tcir_long_string as unsafe extern "C-unwind" fn(_, _, _, _) -> _),
+        ),
+        (
+            "tcir_long_trap",
+            of(tcir_long::tcir_long_trap as unsafe extern "C-unwind" fn(_, _, _) -> _),
         ),
         (
             "tcir_long_builtin_at",
@@ -1212,6 +1216,7 @@ pub(crate) fn leaves(f: &ir_long::Func) -> Vec<u32> {
                 kinds.push(ir::EXIT_UNWIND);
             }
             ir_long::Term::Exit(k, _) => kinds.push(*k),
+            ir_long::Term::Trap { .. } => kinds.push(ir::EXIT_UNWIND),
         }
     }
     kinds.sort();

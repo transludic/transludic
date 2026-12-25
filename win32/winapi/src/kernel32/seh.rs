@@ -25,6 +25,8 @@ pub const SEH_AFTER_HANDLER: u32 = 0xfafa_0001;
 pub const SEH_NESTED_HANDLER: u32 = 0xfafa_0002;
 /// Where vectored exception handlers called by the dispatcher return to (see call_vectored).
 pub const VEH_AFTER_HANDLER: u32 = 0xfafa_0009;
+/// Where 64-bit vectored exception handlers return to (see call_vectored64).
+pub const VEH64_AFTER_HANDLER: u32 = 0xfafa_000a;
 
 const RECORD_SIZE: u32 = 80; // EXCEPTION_RECORD: code flags record address nparams info[15]
 const CONTEXT_SIZE: u32 = 0x2cc;
@@ -668,6 +670,204 @@ pub fn seh_illegal_instruction(ctx: &mut Context, ip: u32) -> Option<u32> {
     Some(to)
 }
 
+// ---- 64-bit trap exception delivery through vectored handlers (deusex-web issue 3123).
+//
+// x64 ABI structs (winnt.h):
+// - EXCEPTION_RECORD64: 152 bytes (padded to 0xa0 for 16-byte CONTEXT alignment):
+//     +0x00 ExceptionCode (u32), +0x04 ExceptionFlags (u32), +0x08 ExceptionRecord (u64),
+//     +0x10 ExceptionAddress (u64), +0x18 NumberParameters (u32), +0x20 ExceptionInformation[15]
+// - CONTEXT64: 0x4d0 bytes, 16-byte aligned:
+//     +0x30 ContextFlags (u32), +0x34 MxCsr (u32), +0x44 EFlags (u32),
+//     +0x78..+0xf8 Rax..R15 (16 x u64), +0xf8 Rip (u64), +0x1a0..+0x2a0 Xmm0..Xmm15 (16 x u128)
+// - EXCEPTION_POINTERS64: 16 bytes (+0x00 ExceptionRecord u64, +0x08 ContextRecord u64).
+
+#[cfg(feature = "x64")]
+mod veh64 {
+    use super::*;
+
+    const RECORD64_SIZE: u32 = 0xa0;
+    const CONTEXT64_SIZE: u32 = 0x4d0;
+    const STATE64_SIZE: u32 = 0x20;
+    const STATE64_HANDLE: u32 = 0x10;
+    const STATE64_CODE: u32 = 0x14;
+    const STATE64_IP: u32 = 0x18;
+    const RAISE64_BELOW: u32 = 0x80 + RECORD64_SIZE + CONTEXT64_SIZE + STATE64_SIZE;
+
+    const CTX64_FLAGS: u32 = 0x30;
+    const CTX64_MXCSR: u32 = 0x34;
+    const CTX64_EFLAGS: u32 = 0x44;
+    const CTX64_RAX: u32 = 0x78;
+    const CTX64_RIP: u32 = 0xf8;
+    const CTX64_XMM0: u32 = 0x1a0;
+    const CONTEXT_AMD64_FULL: u32 = 0x0010_000f;
+
+    fn write_context64(ctx: &mut Context, at: u32, rip: u32) {
+        for o in (0..CONTEXT64_SIZE).step_by(4) {
+            ctx.memory.write::<u32>(at.wrapping_add(o), 0);
+        }
+        ctx.memory
+            .write::<u32>(at.wrapping_add(CTX64_FLAGS), CONTEXT_AMD64_FULL);
+        ctx.memory
+            .write::<u32>(at.wrapping_add(CTX64_MXCSR), 0x1f80);
+        ctx.memory
+            .write::<u32>(at.wrapping_add(CTX64_EFLAGS), ctx.cpu.flags.bits());
+        let r = &ctx.cpu64.regs;
+        let gprs = [
+            r.rax, r.rcx, r.rdx, r.rbx, r.rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11,
+            r.r12, r.r13, r.r14, r.r15,
+        ];
+        for (i, v) in gprs.into_iter().enumerate() {
+            ctx.memory
+                .write::<u64>(at.wrapping_add(CTX64_RAX + 8 * i as u32), v);
+        }
+        ctx.memory
+            .write::<u64>(at.wrapping_add(CTX64_RIP), rip as u64);
+        let xmm = ctx.cpu64.xmm;
+        for (i, v) in xmm.into_iter().enumerate() {
+            ctx.memory
+                .write::<u128>(at.wrapping_add(CTX64_XMM0 + 16 * i as u32), v);
+        }
+    }
+
+    fn continue_with_context64(ctx: &mut Context, c: u32) -> Cont {
+        let m = &ctx.memory;
+        let mut gprs = [0u64; 16];
+        for (i, slot) in gprs.iter_mut().enumerate() {
+            *slot = m.read::<u64>(c.wrapping_add(CTX64_RAX + 8 * i as u32));
+        }
+        let eflags = m.read::<u32>(c.wrapping_add(CTX64_EFLAGS));
+        let rip = m.read::<u64>(c.wrapping_add(CTX64_RIP)) as u32;
+        let mut xmm = [0u128; 16];
+        for (i, slot) in xmm.iter_mut().enumerate() {
+            *slot = m.read::<u128>(c.wrapping_add(CTX64_XMM0 + 16 * i as u32));
+        }
+        let r = &mut ctx.cpu64.regs;
+        [
+            r.rax, r.rcx, r.rdx, r.rbx, r.rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11,
+            r.r12, r.r13, r.r14, r.r15,
+        ] = gprs;
+        ctx.cpu.flags = runtime::Flags::from_bits_truncate(eflags);
+        ctx.cpu64.xmm = xmm;
+        ctx.indirect32(rip)
+    }
+
+    fn call_vectored64(ctx: &mut Context, base: u32, index: usize) -> Option<u32> {
+        let picked = {
+            let mut v = vectored();
+            let mut i = index;
+            loop {
+                match v.get_mut(i) {
+                    Some(e) if e.func == 0 => {
+                        crate::faked::faked!(
+                            "kernel32",
+                            "vectored exception handler NULL: skipped (Windows: an access violation in the dispatcher)"
+                        );
+                        i = i.saturating_add(1);
+                    }
+                    Some(e) => {
+                        e.count = e.count.saturating_add(1);
+                        break Some((e.handle, e.func));
+                    }
+                    None => break None,
+                }
+            }
+        };
+        let (handle, func) = picked?;
+        let state = base.wrapping_add(RECORD64_SIZE + CONTEXT64_SIZE);
+        ctx.memory
+            .write::<u32>(state.wrapping_add(STATE64_HANDLE), handle);
+        // Win64 ABI: rcx = EXCEPTION_POINTERS*, 32-byte shadow space below `base` (16-byte
+        // aligned), then return address pushed so rsp % 16 == 8 at handler entry.
+        ctx.cpu64.regs.rcx = state as u64;
+        ctx.cpu64.regs.rsp = base.wrapping_sub(0x20) as u64;
+        ctx.push64(VEH64_AFTER_HANDLER as u64);
+        Some(func)
+    }
+
+    pub fn trap(ctx: &mut Context, code: u32, ip: u32) -> Option<u32> {
+        if vectored().is_empty() {
+            return None;
+        }
+        let base = (ctx.cpu64.regs.rsp as u32).wrapping_sub(RAISE64_BELOW) & !0xf;
+        for o in (0..RECORD64_SIZE).step_by(4) {
+            ctx.memory.write::<u32>(base.wrapping_add(o), 0);
+        }
+        ctx.memory.write::<u32>(base, code);
+        ctx.memory.write::<u64>(base.wrapping_add(0x10), ip as u64);
+        let cx = base.wrapping_add(RECORD64_SIZE);
+        write_context64(ctx, cx, ip);
+        let state = cx.wrapping_add(CONTEXT64_SIZE);
+        ctx.memory.write::<u64>(state, base as u64);
+        ctx.memory.write::<u64>(state.wrapping_add(8), cx as u64);
+        ctx.memory
+            .write::<u32>(state.wrapping_add(STATE64_CODE), code);
+        ctx.memory.write::<u32>(state.wrapping_add(STATE64_IP), ip);
+        call_vectored64(ctx, base, 0)
+    }
+
+    pub fn after_handler(ctx: &mut Context) -> Cont {
+        let base = (ctx.cpu64.regs.rsp as u32).wrapping_add(0x20);
+        let cx = base.wrapping_add(RECORD64_SIZE);
+        let state = cx.wrapping_add(CONTEXT64_SIZE);
+        let handle = ctx.memory.read::<u32>(state.wrapping_add(STATE64_HANDLE));
+        let (next, free) = {
+            let mut v = vectored();
+            match v.iter().position(|e| e.handle == handle) {
+                Some(i) => {
+                    if release(&mut v, i) {
+                        v.remove(i);
+                        (i, true)
+                    } else {
+                        (i.saturating_add(1), false)
+                    }
+                }
+                None => (v.len(), false),
+            }
+        };
+        if free {
+            crate::d3dim::heap_free(ctx, handle);
+        }
+        if ctx.cpu64.regs.rax as u32 == EXCEPTION_CONTINUE_EXECUTION {
+            return continue_with_context64(ctx, cx);
+        }
+        if let Some(to) = call_vectored64(ctx, base, next) {
+            return ctx.indirect32(to);
+        }
+        let code = ctx.memory.read::<u32>(state.wrapping_add(STATE64_CODE));
+        let ip = ctx.memory.read::<u32>(state.wrapping_add(STATE64_IP));
+        runtime::note_failure("trap64", ip);
+        panic!("unhandled exception {code:#010x} at {ip:#x}");
+    }
+}
+
+/// runtime's 64-bit trap hook (Context::trap64, deusex-web issue 3123): delivers `int3`
+/// (`0x80000003`), `int1` (`0x80000004`) and `ud2` (`0xc000001d`) through registered
+/// vectored exception handlers with an x64 EXCEPTION_RECORD and CONTEXT.
+pub fn seh64_trap(ctx: &mut Context, code: u32, ip: u32) -> Option<u32> {
+    #[cfg(feature = "x64")]
+    {
+        veh64::trap(ctx, code, ip)
+    }
+    #[cfg(not(feature = "x64"))]
+    {
+        let _ = (ctx, code, ip);
+        None
+    }
+}
+
+/// Where a 64-bit vectored handler returns to: act on its verdict in eax.
+pub fn veh64_after_handler(ctx: &mut Context) -> Cont {
+    #[cfg(feature = "x64")]
+    {
+        veh64::after_handler(ctx)
+    }
+    #[cfg(not(feature = "x64"))]
+    {
+        let _ = ctx;
+        unreachable!("veh64_after_handler called without feature x64")
+    }
+}
+
 /// RaiseException (a raw builtin: it runs handlers nested and only sets ctx.redirect on a final
 /// non-local transfer). Called like any builtin, with a marker return address at [esp] and the
 /// real one in eip_context.
@@ -1068,5 +1268,114 @@ mod tests {
                 "dispatcher frame unlinked after handler returned"
             );
         }
+    }
+
+    #[cfg(feature = "x64")]
+    #[test]
+    fn seh64_trap_delivers_codes_context_and_continues() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::seh64_trap_delivers_codes_context_and_continues"
+            ),
+            || {
+                let mut ctx = context();
+                crate::kernel32::init_state(0x40_0000, 0..0);
+                crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
+                ctx.cpu.long_mode = true;
+                // No handlers registered: returns None.
+                assert_eq!(seh64_trap(&mut ctx, 0x8000_0003, 0x40_1234), None);
+
+                const HANDLER1: u32 = 0x40_2000;
+                const HANDLER2: u32 = 0x40_2100;
+                const RESUME_IP: u32 = 0x40_1235;
+                fn handler1_block(_: &mut Context) -> Cont {
+                    Cont(handler1_block, 0)
+                }
+                fn handler2_block(_: &mut Context) -> Cont {
+                    Cont(handler2_block, 0)
+                }
+                fn resume_block(_: &mut Context) -> Cont {
+                    Cont(resume_block, 0)
+                }
+                ctx.blocks = runtime::CodeMap::made(&[
+                    (HANDLER1, handler1_block as runtime::ContFn),
+                    (HANDLER2, handler2_block as runtime::ContFn),
+                    (RESUME_IP, resume_block as runtime::ContFn),
+                ]);
+
+                let h1 = AddVectoredExceptionHandler(&mut ctx, 0, HANDLER1);
+                let h2 = AddVectoredExceptionHandler(&mut ctx, 0, HANDLER2);
+                assert!(h1 != 0 && h2 != 0);
+
+                for (code, ip) in [
+                    (0x8000_0003u32, 0x40_1234u32), // int3
+                    (0x8000_0004u32, 0x40_1240u32), // int1
+                    (0xc000_001du32, 0x40_1250u32), // ud2
+                ] {
+                    ctx.cpu64.regs.rsp = STACK as u64;
+                    ctx.cpu64.regs.rax = 0x1111_2222_3333_4444;
+                    ctx.cpu64.regs.r15 = 0xaaaa_bbbb_cccc_dddd;
+                    ctx.cpu.flags = runtime::Flags::CF | runtime::Flags::ZF;
+                    ctx.cpu64.xmm[0] = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+
+                    let first = seh64_trap(&mut ctx, code, ip);
+                    assert_eq!(first, Some(HANDLER1));
+                    // Win64 ABI: rsp % 16 == 8 at handler entry, return address is VEH64_AFTER_HANDLER.
+                    let entry_rsp = ctx.cpu64.regs.rsp as u32;
+                    assert_eq!(entry_rsp & 0xf, 8);
+                    assert_eq!(
+                        ctx.memory.read::<u64>(entry_rsp),
+                        VEH64_AFTER_HANDLER as u64
+                    );
+
+                    let ptrs = ctx.cpu64.regs.rcx as u32;
+                    let rec = ctx.memory.read::<u64>(ptrs) as u32;
+                    let cx = ctx.memory.read::<u64>(ptrs + 8) as u32;
+                    assert_eq!(cx & 0xf, 0, "CONTEXT64 must be 16-byte aligned");
+                    assert_eq!(ctx.memory.read::<u32>(rec), code);
+                    assert_eq!(ctx.memory.read::<u64>(rec + 0x10), ip as u64);
+                    assert_eq!(ctx.memory.read::<u64>(cx + 0x78), 0x1111_2222_3333_4444);
+                    assert_eq!(ctx.memory.read::<u64>(cx + 0xf0), 0xaaaa_bbbb_cccc_dddd);
+                    assert_eq!(ctx.memory.read::<u64>(cx + 0xf8), ip as u64);
+                    assert_eq!(
+                        ctx.memory.read::<u32>(cx + 0x44),
+                        (runtime::Flags::CF | runtime::Flags::ZF).bits()
+                    );
+                    assert_eq!(
+                        ctx.memory.read::<u128>(cx + 0x1a0),
+                        0x0123_4567_89ab_cdef_fedc_ba98_7654_3210
+                    );
+
+                    // Handler 1 returns EXCEPTION_CONTINUE_SEARCH (0) -> dispatches to Handler 2.
+                    let ret_addr = ctx.pop64() as u32;
+                    assert_eq!(ret_addr, VEH64_AFTER_HANDLER);
+                    ctx.cpu64.regs.rax = 0;
+                    let next = veh64_after_handler(&mut ctx);
+                    assert!(std::ptr::fn_addr_eq(
+                        next.0,
+                        handler2_block as runtime::ContFn
+                    ));
+
+                    // Handler 2 edits Rax and Rip and returns EXCEPTION_CONTINUE_EXECUTION (-1).
+                    ctx.memory.write::<u64>(cx + 0x78, 0x9999_8888_7777_6666);
+                    ctx.memory.write::<u64>(cx + 0xf8, RESUME_IP as u64);
+                    let _ = ctx.pop64();
+                    ctx.cpu64.regs.rax = EXCEPTION_CONTINUE_EXECUTION as u64;
+                    let resumed = veh64_after_handler(&mut ctx);
+                    assert!(std::ptr::fn_addr_eq(
+                        resumed.0,
+                        resume_block as runtime::ContFn
+                    ));
+                    assert_eq!(ctx.cpu64.regs.rax, 0x9999_8888_7777_6666);
+                    assert_eq!(ctx.cpu64.regs.r15, 0xaaaa_bbbb_cccc_dddd);
+                    assert_eq!(ctx.cpu64.regs.rsp, STACK as u64);
+                    assert_eq!(ctx.cpu.flags, runtime::Flags::CF | runtime::Flags::ZF);
+                }
+
+                assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, h1), 1);
+                assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, h2), 1);
+            },
+        );
     }
 }

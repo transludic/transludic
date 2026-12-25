@@ -513,6 +513,9 @@ pub fn run(
 ) {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
+    runtime::set_divide_error_hook(kernel32::seh_divide_error);
+    runtime::set_illegal_instruction_hook(kernel32::seh_illegal_instruction);
+    runtime::set_trap64_hook(kernel32::seh64_trap);
     hooks::install_all();
     crate::trace::init(&host::trace_spec());
     // THESEUS_LIFT=0: lifted replacements of hooked functions off, the translations run (A/B of

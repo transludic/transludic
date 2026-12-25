@@ -374,6 +374,12 @@ pub enum Term {
     },
     /// Out with an address in a value (i64, low 32 bits): a `ret`.
     Exit(u32, V),
+    /// A reached trap instruction (`int3`, `int1`, `ud2`) raising Windows exception `code` at
+    /// `at`: writes state back, calls `tcir_long_trap`, and unwinds to the handler it returns.
+    Trap {
+        code: u32,
+        at: u32,
+    },
 }
 
 /// A block's name: the address of its first instruction, and which part of the tc block
@@ -585,6 +591,7 @@ pub fn verify(f: &Func) -> Result<(), String> {
                         _ => true,
                     }
             }
+            Term::Trap { .. } => true,
         };
         if !ok {
             return err(n, &format!("{:?}", b.term));
