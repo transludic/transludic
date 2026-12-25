@@ -379,27 +379,33 @@ impl Formed {
                 _ => {}
             }
         }
-        let mut any_code_ref = false;
         let mut taken_pcs = HashSet::new();
+        let mut min_indexed: Option<u32> = None;
+        let mut mark_indexed = |addr: u32| {
+            min_indexed = Some(min_indexed.map_or(addr, |m| m.min(addr)));
+        };
         if min_pc < max_end {
             for i in &self.instrs {
                 for op in 0..i.op_count() {
                     if i.op_kind(op) == OpKind::Immediate32 {
                         let imm = i.immediate32();
                         if imm >= min_pc && imm < max_end {
-                            any_code_ref = true;
                             taken_pcs.insert(imm);
+                            if matches!(i.mnemonic(), Mnemonic::Add) {
+                                mark_indexed(imm);
+                            }
                         }
                     }
                 }
-                if i.memory_base() == Register::None
-                    && (i.mnemonic() == Mnemonic::Lea
-                        || (0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Memory))
+                if i.mnemonic() == Mnemonic::Lea
+                    || (0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Memory)
                 {
                     let disp = i.memory_displacement32();
                     if disp >= min_pc && disp < max_end {
-                        any_code_ref = true;
                         taken_pcs.insert(disp);
+                        if i.memory_base() != Register::None || i.memory_index() != Register::None {
+                            mark_indexed(disp);
+                        }
                     }
                 }
             }
@@ -410,7 +416,9 @@ impl Formed {
             if b.frame == 0
                 && b.end != End::RepLoop
                 && !self.inner.contains(&b.pc)
-                && (any_code_ref || (bi > 0 && !has_pred[bi]) || taken_pcs.contains(&b.pc))
+                && ((bi > 0 && !has_pred[bi])
+                    || taken_pcs.contains(&b.pc)
+                    || min_indexed.is_some_and(|m| b.pc >= m))
             {
                 taken[bi] = true;
                 any_taken = true;
