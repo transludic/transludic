@@ -107,6 +107,7 @@ pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
 mod sent;
+mod sysparams;
 #[cfg(test)]
 mod tests_activate_owned;
 #[cfg(test)]
@@ -248,6 +249,8 @@ mod tests_subtract_rect;
 #[cfg(test)]
 mod tests_sys_color_brush;
 #[cfg(test)]
+mod tests_sysparams;
+#[cfg(test)]
 mod tests_thread_input;
 #[cfg(test)]
 mod tests_thread_quit;
@@ -326,6 +329,7 @@ pub use oem::*;
 pub use rect::*;
 pub use resource::*;
 pub use sent::*;
+pub use sysparams::*;
 pub use text::*;
 pub use window::*;
 pub use window_rgn::*;

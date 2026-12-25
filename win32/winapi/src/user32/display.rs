@@ -579,9 +579,20 @@ fn monitor_info(ctx: &mut Context, call: &str, hMonitor: u32, lpmi: u32, size: u
         return false;
     }
     let (w, h) = monitor_rect();
+    let wa = super::sysparams::work_area();
     let mut out: Vec<u8> = Vec::with_capacity(size as usize);
     out.extend_from_slice(&size.to_le_bytes());
-    for v in [0, 0, w, h, 0, 0, w, h, 1 /* MONITORINFOF_PRIMARY */] {
+    for v in [
+        0u32,
+        0,
+        w,
+        h,
+        wa.left as u32,
+        wa.top as u32,
+        wa.right as u32,
+        wa.bottom as u32,
+        1, /* MONITORINFOF_PRIMARY */
+    ] {
         out.extend_from_slice(&v.to_le_bytes());
     }
     let name = "\\\\.\\DISPLAY1";

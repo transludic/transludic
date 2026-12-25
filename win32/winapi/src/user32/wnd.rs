@@ -2520,45 +2520,6 @@ pub fn user_atom(name: &str) -> Option<u16> {
     Some(0xc000 | i as u16) // (i < 0x3fff)
 }
 
-#[win32_derive::dllexport]
-pub fn SystemParametersInfoW(
-    ctx: &mut Context,
-    uiAction: u32,
-    _uiParam: u32,
-    pvParam: u32,
-    _fWinIni: u32,
-) -> bool {
-    const SPI_GETWORKAREA: u32 = 0x30;
-    match uiAction {
-        SPI_GETWORKAREA if pvParam != 0 => {
-            for (i, v) in [0u32, 0, 1024, 768].iter().enumerate() {
-                ctx.memory.write::<u32>(pvParam + 4 * i as u32, *v);
-            }
-        }
-        // SPI_GETMOUSE (thresholds and acceleration), SPI_GETSCREENSAVEACTIVE: all off.
-        0x03 if pvParam != 0 => {
-            for i in 0..3 {
-                ctx.memory.write::<u32>(pvParam + 4 * i, 0);
-            }
-        }
-        0x10 if pvParam != 0 => ctx.memory.write::<u32>(pvParam, 0),
-        // Setters (and anything else): accept and ignore.
-        _ => {}
-    }
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn SystemParametersInfoA(
-    ctx: &mut Context,
-    uiAction: u32,
-    uiParam: u32,
-    pvParam: u32,
-    fWinIni: u32,
-) -> bool {
-    SystemParametersInfoW(ctx, uiAction, uiParam, pvParam, fWinIni)
-}
-
 /// A property name argument: an atom (below 0x10000) or a string, which names the property by
 /// its global atom (Wine: server/window.c set_property/get_property: a string name is added to,
 /// or looked up in, the global atom table; win32u tests win32u.c test_window_props: a

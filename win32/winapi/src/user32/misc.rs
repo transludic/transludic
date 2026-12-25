@@ -41,6 +41,9 @@ pub(crate) fn system_metric(nIndex: u32) -> i32 {
     let dx = (w as i32).wrapping_sub(640);
     let dy = (h as i32).wrapping_sub(480);
     let table = |i: u32| METRICS.get(i as usize).copied().unwrap_or(0);
+    if let Some(v) = super::sysparams::metric_override(nIndex) {
+        return v;
+    }
     match nIndex {
         0 | 16 => w as i32, // SM_CXSCREEN, SM_CXFULLSCREEN
         1 | 17 => h as i32, // SM_CYSCREEN, SM_CYFULLSCREEN
