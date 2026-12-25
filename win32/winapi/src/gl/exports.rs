@@ -115,14 +115,16 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x84FD => vec![16.0],            // MAX_TEXTURE_LOD_BIAS
         0x80E8 | 0x80E9 => vec![65536.0], // MAX_ELEMENTS_VERTICES/INDICES
         0x0D32 => vec![6.0],             // MAX_CLIP_PLANES
+        0x0D35 => vec![super::attrib::MAX_ATTRIB_STACK_DEPTH as f32], // MAX_ATTRIB_STACK_DEPTH
         0x0D36 => vec![MAX_MODELVIEW_STACK_DEPTH as f32], // MAX_MODELVIEW_STACK_DEPTH
         0x0D38 => vec![MAX_PROJECTION_STACK_DEPTH as f32], // MAX_PROJECTION_STACK_DEPTH
         0x0D39 => vec![MAX_TEXTURE_STACK_DEPTH as f32], // MAX_TEXTURE_STACK_DEPTH
-        0x0D52..=0x0D55 => vec![8.0],    // RED..ALPHA_BITS
-        0x0D56 => vec![24.0],            // DEPTH_BITS
-        0x0D57 => vec![8.0],             // STENCIL_BITS
-        0x0D50 => vec![8.0],             // SUBPIXEL_BITS
-        0x86A2 => vec![4.0],             // NUM_COMPRESSED_TEXTURE_FORMATS
+        0x0D3B => vec![super::attrib::MAX_CLIENT_ATTRIB_STACK_DEPTH as f32], // MAX_CLIENT_ATTRIB_STACK_DEPTH
+        0x0D52..=0x0D55 => vec![8.0],                                        // RED..ALPHA_BITS
+        0x0D56 => vec![24.0],                                                // DEPTH_BITS
+        0x0D57 => vec![8.0],                                                 // STENCIL_BITS
+        0x0D50 => vec![8.0],                                                 // SUBPIXEL_BITS
+        0x86A2 => vec![4.0], // NUM_COMPRESSED_TEXTURE_FORMATS
         0x86A3 => vec![
             e::DXT1_RGB as f32,
             e::DXT1_RGBA as f32,
@@ -134,6 +136,8 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x0BA3 => vec![st.modelview.len() as f32], // MODELVIEW_STACK_DEPTH
         0x0BA4 => vec![st.projection.len() as f32], // PROJECTION_STACK_DEPTH
         0x0BA5 => vec![st.units.get(st.active).map_or(1, |u| u.matrix.len()) as f32], // TEXTURE_STACK_DEPTH
+        0x0BB0 => vec![st.attrib_stack.len() as f32], // ATTRIB_STACK_DEPTH
+        0x0BB1 => vec![st.client_attrib_stack.len() as f32], // CLIENT_ATTRIB_STACK_DEPTH
         0x0BA6 => st.mv().to_vec(),
         0x0BA7 => st.proj().to_vec(),
         0x0BA8 => st.units[st.active].matrix.last().unwrap().to_vec(),
@@ -297,6 +301,52 @@ pub fn glEnable(_ctx: &mut Context, cap: u32) {
 }
 pub fn glDisable(_ctx: &mut Context, cap: u32) {
     w(|f| set_cap(f, cap, false))
+}
+
+// ---- Attribute stacks (GL 1.5 spec 6.1.15; Mesa: main/attrib.c).
+
+pub fn glPushAttrib(_ctx: &mut Context, mask: u32) {
+    let list_base = crate::opengl32::list::base();
+    w(|f| {
+        if f.st.attrib_stack.len() >= super::attrib::MAX_ATTRIB_STACK_DEPTH {
+            f.set_error(0x0503); // GL_STACK_OVERFLOW
+            return;
+        }
+        let saved = super::attrib::SavedAttrib::capture(&f.st, mask, list_base);
+        f.st.attrib_stack.push(saved);
+    });
+}
+
+pub fn glPopAttrib(_ctx: &mut Context) {
+    let restored_list_base = with(|f| match f.st.attrib_stack.pop() {
+        Some(saved) => saved.restore(&mut f.st),
+        None => {
+            f.set_error(0x0504); // GL_STACK_UNDERFLOW
+            None
+        }
+    })
+    .flatten();
+    if let Some(base) = restored_list_base {
+        crate::opengl32::list::set_base(base);
+    }
+}
+
+pub fn glPushClientAttrib(_ctx: &mut Context, mask: u32) {
+    w(|f| {
+        if f.st.client_attrib_stack.len() >= super::attrib::MAX_CLIENT_ATTRIB_STACK_DEPTH {
+            f.set_error(0x0503); // GL_STACK_OVERFLOW
+            return;
+        }
+        let saved = super::attrib::SavedClientAttrib::capture(&f.st, mask);
+        f.st.client_attrib_stack.push(saved);
+    });
+}
+
+pub fn glPopClientAttrib(_ctx: &mut Context) {
+    w(|f| match f.st.client_attrib_stack.pop() {
+        Some(saved) => saved.restore(&mut f.st),
+        None => f.set_error(0x0504), // GL_STACK_UNDERFLOW
+    });
 }
 
 fn client_array(st: &mut GlState, array: u32) -> Option<&mut Array> {
@@ -2264,3 +2314,7 @@ mod tests_clip_geom;
 #[cfg(test)]
 #[path = "tests_copytex_base.rs"]
 mod tests_copytex_base;
+
+#[cfg(test)]
+#[path = "tests_attrib.rs"]
+mod tests_attrib;

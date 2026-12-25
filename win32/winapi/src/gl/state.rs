@@ -351,6 +351,9 @@ pub struct GlState {
     pub raster_texcoord: [f32; 4],
     pub raster_distance: f32,
     pub pixel_zoom: [f32; 2],
+    /// Server and client attribute stacks (glPushAttrib / glPushClientAttrib).
+    pub attrib_stack: Vec<Box<super::attrib::SavedAttrib>>,
+    pub client_attrib_stack: Vec<Box<super::attrib::SavedClientAttrib>>,
 }
 
 impl GlState {
@@ -427,6 +430,8 @@ impl GlState {
             raster_texcoord: [0.0, 0.0, 0.0, 1.0],
             raster_distance: 0.0,
             pixel_zoom: [1.0, 1.0],
+            attrib_stack: Vec::new(),
+            client_attrib_stack: Vec::new(),
         }
     }
 

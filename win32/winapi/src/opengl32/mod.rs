@@ -1661,10 +1661,7 @@ pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "attribute stack on the compatibility front: not saved"
-        );
+        crate::gl::exports::glPushAttrib(_ctx, a0);
         return;
     }
     front::push_attrib(a0);
@@ -1680,10 +1677,7 @@ pub fn glPopAttrib(_ctx: &mut Context) {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "attribute stack on the compatibility front: not saved"
-        );
+        crate::gl::exports::glPopAttrib(_ctx);
         return;
     }
     front::pop_attrib();
@@ -1695,10 +1689,7 @@ pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "client attribute stack on the compatibility front: not saved"
-        );
+        crate::gl::exports::glPushClientAttrib(_ctx, a0);
         return;
     }
     front::push_client_attrib(a0);
@@ -1710,10 +1701,7 @@ pub fn glPopClientAttrib(_ctx: &mut Context) {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "client attribute stack on the compatibility front: not saved"
-        );
+        crate::gl::exports::glPopClientAttrib(_ctx);
         return;
     }
     front::pop_client_attrib();

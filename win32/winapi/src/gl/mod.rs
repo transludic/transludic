@@ -20,6 +20,7 @@
 //! use.
 
 pub mod arb;
+pub mod attrib;
 pub mod exports;
 pub mod ffp;
 pub mod state;
