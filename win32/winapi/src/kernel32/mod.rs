@@ -212,6 +212,8 @@ mod tests_console_inherit;
 #[cfg(test)]
 mod tests_console_peb;
 #[cfg(test)]
+mod tests_copyfile_checks;
+#[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
 mod tests_cpconv;

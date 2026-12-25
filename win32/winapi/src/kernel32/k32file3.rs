@@ -229,6 +229,12 @@ pub(super) fn view_unmapped(addr: u32) {
     release(Holder::View(addr));
 }
 
+/// Whether any live file mapping or view currently holds `key` (share.rs key).
+pub(super) fn is_mapped_key(key: &str) -> bool {
+    let m = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    m.iter().any(|(k, _)| k == key)
+}
+
 /// ERROR_USER_MAPPED_FILE for SetEndOfFile shrinking (`new_len` below `len`) a file that a
 /// mapping or a view still holds; growing it, or setting the size it has, is allowed.
 // Wine: server/fd.c set_fd_eof (`eof < st.st_size` with an fd of the inode holding
@@ -238,6 +244,5 @@ pub(super) fn shrink_refusal(file: u32, len: u64, new_len: u64) -> Option<u32> {
         return None;
     }
     let key = super::share::key_for(file)?;
-    let m = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    m.iter().any(|(k, _)| *k == key).then_some(1224) // ERROR_USER_MAPPED_FILE
+    is_mapped_key(&key).then_some(1224) // ERROR_USER_MAPPED_FILE
 }

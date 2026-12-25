@@ -1223,6 +1223,10 @@ pub fn CopyFileW(
     lpNewFileName: Ptr<u16>,
     bFailIfExists: bool,
 ) -> bool {
+    if lpExistingFileName.addr == 0 || lpNewFileName.addr == 0 {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
     let r = copy_file("CopyFileW", &from, &to, bFailIfExists);
     super::dirchanges::deliver(ctx);
@@ -1304,6 +1308,15 @@ pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
 /// ERROR_SHARING_VIOLATION; with it an existing destination is ERROR_FILE_EXISTS (CREATE_NEW);
 /// success sets the last error to 0.
 fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
+    if from.is_empty() || to.is_empty() {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
     let (src, dst) = (resolve_path(from), resolve_path(to));
     // Wine's copy_file opens the source with CreateFileW(GENERIC_READ, OPEN_EXISTING), no
     // FILE_FLAG_BACKUP_SEMANTICS: a directory, also one only the overlay has (issue 1273), is
@@ -1316,6 +1329,17 @@ fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
         set_last_error(if host::fs::is_dir(&src) { 5 } else { 2 }); // ACCESS_DENIED, FILE_NOT_FOUND
         return false;
     }
+    // Wine: kernelbase/file.c copy_file opens source with GENERIC_READ and
+    // FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE (kernel32 tests file.c 740-765).
+    let src_key = super::share::key(from);
+    if super::share::conflicts(
+        &src_key,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    ) {
+        set_last_error(32); // ERROR_SHARING_VIOLATION
+        return false;
+    }
     if fail_if_exists && host::fs::exists(&dst) {
         set_last_error(80); // ERROR_FILE_EXISTS
         return false;
@@ -1324,8 +1348,21 @@ fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
         set_last_error(32); // ERROR_SHARING_VIOLATION
         return false;
     }
-    // Wine's copy_file creates the destination with GENERIC_WRITE (CREATE_ALWAYS): a
-    // read-only one refuses it, ERROR_ACCESS_DENIED; the copy gets the source's attributes.
+    // Wine's copy_file creates the destination with GENERIC_WRITE and
+    // FILE_SHARE_READ|FILE_SHARE_WRITE (no FILE_SHARE_DELETE) (kernel32 tests file.c 767-845):
+    // share conflict -> ERROR_SHARING_VIOLATION, active mapping on existing dest ->
+    // ERROR_USER_MAPPED_FILE, read-only dest -> ERROR_ACCESS_DENIED.
+    if host::fs::exists(&dst) {
+        let dst_key = super::share::key(to);
+        if super::share::conflicts(&dst_key, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE) {
+            set_last_error(32); // ERROR_SHARING_VIOLATION
+            return false;
+        }
+        if super::k32file3::is_mapped_key(&dst_key) {
+            set_last_error(1224); // ERROR_USER_MAPPED_FILE
+            return false;
+        }
+    }
     if read_only_attr(&dst) != 0 {
         set_last_error(5); // ERROR_ACCESS_DENIED
         return false;
@@ -1359,6 +1396,10 @@ pub fn CopyFileA(
     lpNewFileName: Ptr<u8>,
     bFailIfExists: bool,
 ) -> bool {
+    if lpExistingFileName.addr == 0 || lpNewFileName.addr == 0 {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
     let from = ctx.memory.read_str(lpExistingFileName.addr);
     let to = ctx.memory.read_str(lpNewFileName.addr);
     let r = copy_file("CopyFileA", &from, &to, bFailIfExists);
