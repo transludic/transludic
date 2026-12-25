@@ -112,6 +112,31 @@ pub fn CreateDCW(
     create_dc(ctx, driver, device)
 }
 
+/// Wine: dlls/gdi32/dc.c ResetDCW -> NtGdiResetDC (unknown DC or WMF DC: NULL with
+/// ERROR_INVALID_HANDLE; otherwise returns `hdc`; DEVMODE changes are not applied here).
+#[win32_derive::dllexport]
+pub fn ResetDCW(_ctx: &mut Context, hdc: HDC, pdm: u32) -> HDC {
+    if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf)
+        || gdi32::lock().dcs.get(hdc).is_none()
+    {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return HDC::null();
+    }
+    if pdm != 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "ResetDC: DEVMODE settings are not applied to the DC"
+        );
+    }
+    hdc
+}
+
+/// Wine: dlls/gdi32/dc.c ResetDCA (delegates to ResetDCW).
+#[win32_derive::dllexport]
+pub fn ResetDCA(ctx: &mut Context, hdc: HDC, pdm: u32) -> HDC {
+    ResetDCW(ctx, hdc, pdm)
+}
+
 /// Wine: dlls/gdi32/objects.c GdiSetBatchLimit (1, the old limit: GDI calls aren't batched).
 #[win32_derive::dllexport]
 pub fn GdiSetBatchLimit(_ctx: &mut Context, dw: u32) -> u32 {
