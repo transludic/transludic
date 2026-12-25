@@ -1527,7 +1527,7 @@ impl Front {
                 match &fs_key {
                     ModKey::FfpFs(f) => {
                         for u in 0..UNITS {
-                            if f.targets[u] != 0 {
+                            if f.targets.get(u).copied().unwrap_or(0) != 0 {
                                 units |= 1 << u;
                             }
                         }
