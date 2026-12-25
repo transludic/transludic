@@ -5455,14 +5455,16 @@ impl<'a> Fe<'a> {
                     n: 0,
                 });
             }
-            // Double shifts, 32-bit, by imm8 or cl (runtime ops/shift.rs shld, shrd): n = count
-            // & 31; n = 0 changes nothing. Else CF the last bit out of the destination, SF ZF
-            // PF from the result, AF kept, and OF only at n = 1 (shld: the destination's top two
-            // bits differ; shrd: its sign changed), kept at other counts. Counts masked to 5
-            // bits, so the shifts stay defined at n = 0 (whose result is then dropped).
+            // Double shifts, 16- or 32-bit, by imm8 or cl (runtime ops/shift.rs shld, shrd,
+            // shld16, shrd16): n = count & 31; n = 0 changes nothing. Else CF the last bit out of
+            // the destination, SF ZF PF from the result, AF kept, and OF only at n = 1 (shld: the
+            // destination's top two bits differ; shrd: its sign changed), kept at other counts.
+            // Counts masked to 5 bits, so the shifts stay defined at n = 0 (whose result is then
+            // dropped). For 16-bit operands, rotating the 32-bit (dst<<16)|src (shld) or
+            // (src<<16)|dst (shrd) matches both the SDM for 1..=16 and shld16/shrd16 for 17..=31.
             Shld | Shrd => {
-                let x = self.read(i, 0, 4, addr);
-                let y = self.read(i, 1, 4, addr);
+                let x = self.read(i, 0, size, addr);
+                let y = self.read(i, 1, size, addr);
                 let cnt = if i.op2_kind() == OpKind::Register {
                     self.get_reg(Register::CL)
                 } else {
@@ -5472,7 +5474,29 @@ impl<'a> Fe<'a> {
                 let (zero, one, w) = (self.c(0), self.c(1), self.c(32));
                 let inv = self.bin(Bin::Sub, w, n);
                 let inv = self.binc(Bin::And, inv, 31);
-                let (r, cf, of) = if m == Shld {
+                let (r, cf, of) = if size == 2 {
+                    if m == Shld {
+                        let xhi = self.binc(Bin::Shl, x, 16);
+                        let wide = self.bin(Bin::Or, xhi, y);
+                        let h = self.bin(Bin::Shl, wide, n);
+                        let l = self.bin(Bin::ShrU, wide, inv);
+                        let rot = self.bin(Bin::Or, h, l);
+                        let r = self.binc(Bin::ShrU, rot, 16);
+                        let cf = self.binc(Bin::And, rot, 1);
+                        let t = self.bin(Bin::Xor, x, r);
+                        (r, cf, self.binc(Bin::ShrU, t, 15))
+                    } else {
+                        let yhi = self.binc(Bin::Shl, y, 16);
+                        let wide = self.bin(Bin::Or, yhi, x);
+                        let l = self.bin(Bin::ShrU, wide, n);
+                        let h = self.bin(Bin::Shl, wide, inv);
+                        let rot = self.bin(Bin::Or, l, h);
+                        let r = self.binc(Bin::And, rot, 0xffff);
+                        let cf = self.binc(Bin::ShrU, rot, 31);
+                        let t = self.bin(Bin::Xor, x, r);
+                        (r, cf, self.binc(Bin::ShrU, t, 15))
+                    }
+                } else if m == Shld {
                     let h = self.bin(Bin::Shl, x, n);
                     let l = self.bin(Bin::ShrU, y, inv);
                     let r = self.bin(Bin::Or, h, l);
@@ -5495,9 +5519,9 @@ impl<'a> Fe<'a> {
                 };
                 let nz = self.bin(Bin::Ne, n, zero);
                 let r = self.emit(Op::Select(nz, r, x));
-                self.write(i, 0, 4, addr, r);
+                self.write(i, 0, size, addr, r);
                 let zf = self.bin(Bin::Eq, r, zero);
-                let sf = self.binc(Bin::ShrU, r, 31);
+                let sf = self.binc(Bin::ShrU, r, size as u32 * 8 - 1);
                 let lo = self.binc(Bin::And, r, 0xff);
                 let pc = self.emit(Op::Popcnt(lo));
                 let podd = self.binc(Bin::And, pc, 1);
@@ -7576,9 +7600,9 @@ pub fn supported(i: &Instruction) -> bool {
             _ => false,
         },
         Lea => i.op0_register().is_gpr32() || i.op0_register().is_gpr16(),
-        // r/m32, r32, imm8 or cl (the interpreter has no 16-bit form).
+        // r/m16, r16 or r/m32, r32, by imm8 or cl.
         Shld | Shrd => {
-            op_size(i, 0) == 4
+            matches!(op_size(i, 0), 2 | 4)
                 && (i.op2_kind() == OpKind::Immediate8
                     || i.op2_kind() == OpKind::Register && i.op2_register() == Register::CL)
         }

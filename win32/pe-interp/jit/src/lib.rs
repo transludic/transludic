@@ -111,6 +111,8 @@ mod tests_mxcsr_compiled;
 #[cfg(test)]
 mod tests_pc_scope;
 #[cfg(test)]
+mod tests_shld16;
+#[cfg(test)]
 mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;
