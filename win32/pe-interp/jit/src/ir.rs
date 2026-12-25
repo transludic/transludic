@@ -890,6 +890,10 @@ pub struct Region {
     /// A flat DOS program's function (front_dos.rs): calls pass the flags both ways, and the
     /// back end leaves out the Windows-only call shapes.
     pub dos: bool,
+    /// A real-mode 16-bit DOS function (front_real.rs): 16-bit segmented addressing, 16-bit
+    /// `SS:SP` stack, full flag + DF preservation, VGA planar memory guards, and real-mode
+    /// interrupts/divide errors.
+    pub real: bool,
 }
 
 /// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,

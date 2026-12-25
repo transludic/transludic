@@ -362,7 +362,7 @@ impl Fe<'_> {
 
     /// A runtime operation that may read and change the whole CPU: the state goes there and is
     /// read back.
-    fn call_dos(&mut self, id: u32, a: V, b: V) -> V {
+    pub(super) fn call_dos(&mut self, id: u32, a: V, b: V) -> V {
         let state = Some(Box::new(self.state(TRACKED)));
         let v = self.emit(Op::Dos { id, a, b, state });
         self.reload();
@@ -370,7 +370,7 @@ impl Fe<'_> {
     }
 
     /// One that only reads or writes the interrupt flag.
-    fn ask_dos(&mut self, id: u32, a: V, b: V) -> V {
+    pub(super) fn ask_dos(&mut self, id: u32, a: V, b: V) -> V {
         self.emit(Op::Dos {
             id,
             a,
@@ -389,7 +389,7 @@ impl Fe<'_> {
     }
 
     /// STR_IO's operand for `i`.
-    fn string_port(&self, i: &Instruction) -> u32 {
+    pub(super) fn string_port(&self, i: &Instruction) -> u32 {
         let short = (0..i.op_count())
             .any(|n| matches!(i.op_kind(n), OpKind::MemorySegSI | OpKind::MemoryESDI));
         let seg = match i.memory_segment() {

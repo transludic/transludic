@@ -337,6 +337,11 @@ pub struct State {
     /// the image's target: miscompiled when the store runs (issue 1765), warned about once each
     /// (detect_smc16; real-mode code has no sites, so no variant either).
     pub smc_baked_branches: Vec<u32>,
+    /// Real-mode instructions whose opcode/ModRM/displacement/baked-immediate bytes a store
+    /// rewrites (detect_smc16): real-mode IR emits byte-check guards (`EXIT_GUARD`) on these
+    /// and hands off to `interp::real::run_real_miss` (#3095). Kept separate from `smc_sites`
+    /// so Rust block mode's offset-keyed `smc_emit` is unaffected.
+    pub smc_real_sites: Vec<SmcSite>,
     /// (store, target) pairs already warned about as holding no translated code: detect_smc
     /// runs twice with --functions (the 2nd gather), and warns once.
     pub smc_warned_stores: Vec<(u32, u32)>,
@@ -376,6 +381,7 @@ impl Default for State {
             smc_observed: Default::default(),
             smc_writable16: Default::default(),
             smc_baked_branches: Default::default(),
+            smc_real_sites: Default::default(),
             smc_warned_stores: Default::default(),
         }
     }
@@ -1099,6 +1105,7 @@ impl State {
         instrs.sort();
         instrs.dedup();
         let mut ranges = Vec::new();
+        let mut site_spans: Vec<(u32, u32)> = Vec::new();
         for (at, size, from) in targets {
             for (start, end) in overlapped(&instrs, at, size) {
                 let bytes = self.mem.slice(start, end - start);
@@ -1107,39 +1114,59 @@ impl State {
                 let x = d.decode();
                 let co = d.get_constant_offsets(&x);
                 // Only immediates codegen reads (smc_imm_read): a store into another (a branch's
-                // target, enter's level) is warned about below.
+                // target, enter's level, aam/aad's base) is guarded in IR mode and warned about.
                 let read = smc_imm_read(&x, true);
-                let imm = |a: u32| {
+                let in_imm = |a: u32| {
                     let o = (a - start) as usize;
-                    read && co.has_immediate()
+                    co.has_immediate()
                         && (co.immediate_offset()..co.immediate_offset() + co.immediate_size())
                             .contains(&o)
                 };
+                let imm = |a: u32| read && in_imm(a);
                 let hit = at.max(start)..(at + size).min(end);
                 if hit.clone().all(imm) {
                     ranges.push(start..end);
-                } else if smc_hits_branch_target(bytes, start, 16, at, size) {
-                    if !self.smc_baked_branches.contains(&start) {
-                        log::warn!(
-                            "smc: MISCOMPILE: real-mode store at {from} patches the target of \
-                             the branch at {start:x}, translated with the image's target (issue \
-                             1765)"
-                        );
-                        self.smc_baked_branches.push(start);
-                    }
                 } else {
-                    log::warn!(
-                        "smc: real-mode store at {from} rewrites {start:x} ({x}) beyond its \
-                         immediate: translated as the image has it"
-                    );
+                    site_spans.push((start, end));
+                    if smc_hits_branch_target(bytes, start, 16, at, size) {
+                        if !self.smc_baked_branches.contains(&start) {
+                            log::warn!(
+                                "smc: MISCOMPILE: real-mode store at {from} patches the target of \
+                                 the branch at {start:x}, translated with the image's target (issue \
+                                 1765)"
+                            );
+                            self.smc_baked_branches.push(start);
+                        }
+                    } else if hit.clone().any(in_imm) {
+                        log::warn!(
+                            "smc: MISCOMPILE: real-mode store at {from} patches baked immediate of \
+                             {start:x} ({x}); IR mode guards it for run_real_miss (#2982)"
+                        );
+                    } else {
+                        log::warn!(
+                            "smc: real-mode store at {from} rewrites {start:x} ({x}) beyond its \
+                             immediate: translated as the image has it"
+                        );
+                    }
                 }
             }
         }
         ranges.sort_by_key(|r| r.start);
         ranges.dedup();
+        site_spans.sort();
+        site_spans.dedup();
+        self.smc_real_sites = site_spans
+            .into_iter()
+            .map(|(start, end)| SmcSite {
+                start,
+                end,
+                variants: vec![self.mem.slice(start, end - start).to_vec()],
+            })
+            .collect();
         log::info!(
-            "smc: {} real-mode instructions with patched immediates",
-            ranges.len()
+            "smc: {} real-mode instructions with patched immediates, {} guarded real-mode SMC sites",
+            ranges.len(),
+            self.smc_real_sites.len()
         );
         self.smc_writable16 = ranges;
     }
@@ -1152,12 +1179,6 @@ impl State {
         out_dir: &str,
     ) -> anyhow::Result<()> {
         self.module.check_mode(functions)?;
-        if self.module.segment_addressed() && codegen::ir_mode() {
-            anyhow::bail!(
-                "tc IR (TC_IR): this module is real-mode code, which IR mode doesn't lower, \
-                 and DOS code has no fallback"
-            );
-        }
         self.dump_blocks();
         self.detect_smc();
         if functions {

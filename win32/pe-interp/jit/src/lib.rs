@@ -211,6 +211,8 @@ mod tests_tcexec_products;
 #[cfg(test)]
 mod tests_tcexec_ranges;
 #[cfg(test)]
+mod tests_tcexec_real;
+#[cfg(test)]
 mod tests_tcexec_rebind;
 #[cfg(test)]
 mod tests_tcexec_refused;

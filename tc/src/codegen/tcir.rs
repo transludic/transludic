@@ -395,7 +395,7 @@ pub struct Ir {
 
 impl Ir {
     /// The log's first line for a module: how many functions were lowered, and why not the others.
-    fn summary(&self) -> String {
+    pub(super) fn summary(&self) -> String {
         let mut why: BTreeMap<&str, usize> = BTreeMap::new();
         for (_, w, _) in &self.unlowered {
             *why.entry(w).or_default() += 1;
@@ -1008,7 +1008,7 @@ pub(super) fn untested(i: &iced_x86::Instruction, dos: bool) -> Option<&'static 
 }
 
 /// In a crate with IR functions translated without --target wasm: a build for a browser stops.
-const NOT_FOR_WASM: &str = "#[cfg(target_arch = \"wasm32\")]\ncompile_error!(\"this crate's LLVM IR wasn't translated for a browser: translate it with tc --target wasm\");";
+pub(super) const NOT_FOR_WASM: &str = "#[cfg(target_arch = \"wasm32\")]\ncompile_error!(\"this crate's LLVM IR wasn't translated for a browser: translate it with tc --target wasm\");";
 
 /// While it lives, tc works on the function at this entry: a panic names it. An overflow's own
 /// message has only the place in tc.
@@ -1931,7 +1931,7 @@ pub(super) fn wrote(names: &HashSet<String>) -> String {
 }
 
 /// The generated crate's build.rs in IR mode (tcir_build.rs, written verbatim).
-const BUILD_RS: &str = include_str!("tcir_build.rs");
+pub(super) const BUILD_RS: &str = include_str!("tcir_build.rs");
 
 /// Removes what an earlier IR-mode run left in `outdir` (its `ir/` and the build.rs tc wrote),
 /// so a run with nothing lowered, or a Rust-mode run, doesn't link stale IR objects.
