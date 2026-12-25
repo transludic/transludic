@@ -209,8 +209,7 @@ pub fn CreatePenIndirect(ctx: &mut Context, plpen: u32) -> HPEN {
 
 /// Wine: dlls/gdi32/objects.c ExtCreatePen (a BS_DIBPATTERN brush's global memory locked
 /// around the call) and dlls/win32u/pen.c NtGdiExtCreatePen.
-#[win32_derive::dllexport]
-pub fn ExtCreatePen(
+pub(crate) fn ext_create_pen(
     ctx: &mut Context,
     iPenStyle: u32,
     cWidth: u32,
@@ -358,13 +357,6 @@ fn nt_ext_create_pen(
         }
         _ => return invalid(),
     };
-    if geometric || style & PS_STYLE_MASK != PS_SOLID || brush_style != BS_SOLID {
-        crate::faked::faked!(
-            kind: "flag",
-            "gdi32",
-            "ExtCreatePen geometric, styled or patterned pen: drawn solid, 1 pixel wide, in its colour"
-        );
-    }
     add_pen(PenLog {
         style,
         width: (cWidth as i32).unsigned_abs(),

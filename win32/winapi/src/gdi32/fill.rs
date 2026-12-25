@@ -2,7 +2,7 @@
 //! (PatBlt), at every DIB depth: Wine's dibdrv solid fill. A rop2 becomes AND and XOR masks of
 //! the brush's pixel (dlls/win32u/dibdrv/dibdrv.h calc_and_xor_masks), and each destination
 //! pixel becomes (pixel & and) ^ xor (dlls/win32u/dibdrv/primitives.c solid_rects_*).
-//! Pattern brushes tile their pattern (pattern.rs); hatched brushes aren't drawn (faked!).
+//! Pattern brushes tile their pattern (pattern.rs), hatched ones their hatch (hatch.rs).
 // provenance-default: wine-informed dlls/win32u/dibdrv/graphics.c dibdrv_PatBlt, dlls/win32u/dibdrv/objects.c get_pixel_color, make_rgb_colorref, solid_brush, dlls/win32u/dibdrv/primitives.c colorref_to_pixel_*, solid_rects_*
 
 use crate::{
@@ -16,6 +16,7 @@ pub(crate) const R2_NOP: u32 = 11;
 pub(crate) const R2_WHITE: u32 = 16;
 const BS_SOLID: u32 = 0;
 const BS_NULL: u32 = 1;
+const BS_HATCHED: u32 = 2;
 const BS_PATTERN: u32 = 3;
 const BS_DIBPATTERN: u32 = 5;
 
@@ -286,8 +287,16 @@ pub(crate) fn fill_rect(
                 );
                 return;
             }
+            Some(lb) if lb.style == BS_HATCHED => {
+                let ordered = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                super::hatch::fill_hatched(memory, hdc, &bmp, lb, ordered, rop2);
+                return;
+            }
             Some(_) => {
-                crate::faked::faked!("gdi32", "brush fill with a hatched brush: nothing drawn");
+                crate::faked::faked!(
+                    "gdi32",
+                    "brush fill with a brush of an unknown style: nothing drawn"
+                );
                 return;
             }
             None => {

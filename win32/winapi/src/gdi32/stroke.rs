@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Drawing with pens other than a solid one a pixel wide: which way a DC's pen draws, and lines,
+//! outlines and outlined shapes drawn that way (LineTo, Polyline, Rectangle, RoundRect, Arc).
+//!
+//! CreatePen's styles hold for widths up to one device unit; wider, all but PS_NULL and
+//! PS_INSIDEFRAME are solid, with round caps and joins. ExtCreatePen's geometric pens take
+//! their style, caps, joins and brush at any width (CreatePen, ExtCreatePen). A width is in
+//! logical units and goes through the DC's mapping; width 0 is always one pixel.
+//!
+//! The shapes come in device units as figures (wide_line.rs); scan_fill.rs finds their pixels,
+//! which are painted once whatever the overlaps, so every ROP2 mixes them once.
+// provenance-default: clean learn.microsoft.com CreatePen, ExtCreatePen, SetBkMode, SetROP2, SetMiterLimit, "Geometric Wide Lines"; Wine dlls/gdi32/tests/dib.c
+
+use crate::{
+    POINT, RECT,
+    region::{Region, RgnOp},
+};
+
+use super::{
+    Bitmap, HDC, HPEN,
+    draw_clip::DrawClip,
+    fill::{R2_BLACK, R2_NOP, R2_NOT, R2_WHITE, pixel_color, rop2_masks},
+    hatch::Hatch,
+    mapping::Mapping,
+    pen::{PS_ALTERNATE, PS_NULL, PS_SOLID, PS_STYLE_MASK, PenLog},
+    pen_dash::{DashPen, lengths},
+    scan_fill::{FillRule, Fix, Span, fill_polygons},
+    wide_line::{Cap, Figure, Join, Linear, P, WidePen, ellipse_points, widen},
+};
+
+const PS_INSIDEFRAME: u32 = 6;
+const PS_TYPE_MASK: u32 = 0x000f_0000;
+const PS_GEOMETRIC: u32 = 0x0001_0000;
+const PS_ENDCAP_MASK: u32 = 0x0000_0f00;
+const PS_ENDCAP_SQUARE: u32 = 0x0000_0100;
+const PS_ENDCAP_FLAT: u32 = 0x0000_0200;
+const PS_JOIN_MASK: u32 = 0x0000_f000;
+const PS_JOIN_BEVEL: u32 = 0x0000_1000;
+const PS_JOIN_MITER: u32 = 0x0000_2000;
+const BS_SOLID: u32 = 0;
+const BS_HATCHED: u32 = 2;
+const R2_COPYPEN: u32 = 13;
+
+/// How a pen draws under a mapping.
+#[derive(Clone, Debug)]
+pub(crate) enum PenKind {
+    Null,
+    /// Solid (or PS_ALTERNATE) and one pixel wide: the callers' own loops.
+    Hairline,
+    /// One pixel wide, in dashes and gaps of these lengths.
+    Dashed(Vec<u32>),
+    Wide(WidePen),
+}
+
+fn linear(mapping: &Mapping) -> Linear {
+    let m = mapping.world_to_vport();
+    Linear {
+        a: m.m11.into(),
+        b: m.m12.into(),
+        c: m.m21.into(),
+        d: m.m22.into(),
+    }
+}
+
+/// How pen `log` draws under `mapping`, with the DC's miter limit.
+pub(crate) fn pen_kind(log: &PenLog, mapping: &Mapping, miter_limit: f32) -> PenKind {
+    let style = log.style & PS_STYLE_MASK;
+    let solid = matches!(style, PS_SOLID | PS_INSIDEFRAME);
+    if style == PS_NULL {
+        return PenKind::Null;
+    }
+    let geometric = log.ext && log.style & PS_TYPE_MASK == PS_GEOMETRIC;
+    let to_device = linear(mapping);
+    let scale = to_device.scale();
+    // Up to one device unit after rounding.
+    let thin = log.width == 0 || f64::from(log.width) * scale < 1.5;
+    if !geometric && (log.ext || thin) || (solid && thin && log.brush_style == BS_SOLID) {
+        return if solid || style == PS_ALTERNATE {
+            PenKind::Hairline
+        } else {
+            PenKind::Dashed(lengths(style, &log.entries, None))
+        };
+    }
+    // A pen narrower than a pixel is drawn a pixel wide.
+    let width = f64::from(log.width).max(if scale > 0.0 { 1.0 / scale } else { 1.0 });
+    let (cap, join, dashes) = if geometric {
+        (
+            match log.style & PS_ENDCAP_MASK {
+                PS_ENDCAP_SQUARE => Cap::Square,
+                PS_ENDCAP_FLAT => Cap::Flat,
+                _ => Cap::Round,
+            },
+            match log.style & PS_JOIN_MASK {
+                PS_JOIN_BEVEL => Join::Bevel,
+                PS_JOIN_MITER => Join::Miter,
+                _ => Join::Round,
+            },
+            lengths(style, &log.entries, Some(log.width.max(1))),
+        )
+    } else {
+        (Cap::Round, Join::Round, Vec::new())
+    };
+    PenKind::Wide(WidePen {
+        half: width / 2.0,
+        cap,
+        join,
+        miter_limit: miter_limit.into(),
+        dashes: dashes.into_iter().map(f64::from).collect(),
+        to_device,
+    })
+}
+
+/// Whether `log` draws nothing, or a solid line a pixel wide, as most pens do.
+pub(crate) fn is_plain(log: &PenLog, mapping: &Mapping) -> bool {
+    let style = log.style & PS_STYLE_MASK;
+    (style == PS_SOLID && !log.ext && (log.width == 0 || log.width == 1 && mapping.is_identity()))
+        || matches!(
+            pen_kind(log, mapping, 1.0),
+            PenKind::Null | PenKind::Hairline
+        )
+}
+
+/// What a wide pen paints with.
+enum Paint {
+    Solid((u32, u32)),
+    Hatch(Hatch),
+    Pattern(std::sync::Arc<super::pattern::Pattern>),
+}
+
+/// A DC's pen and target, read once for a drawing call.
+struct Stroke {
+    hdc: HDC,
+    bmp: std::sync::Arc<Bitmap>,
+    pen: HPEN,
+    log: PenLog,
+    kind: PenKind,
+    rop2: u32,
+    text: u32,
+    bk: u32,
+    opaque: bool,
+    org: POINT,
+    clip: DrawClip,
+}
+
+impl Stroke {
+    fn of(hdc: HDC) -> Option<Stroke> {
+        let pen = super::lock().dcs.get(hdc).map(|dc| dc.pen.0)?;
+        let log = super::pen::logpen_of(pen)?;
+        let clip = DrawClip::of(hdc);
+        let gdi = super::lock();
+        let dc = gdi.dcs.get(hdc)?;
+        Some(Stroke {
+            hdc,
+            bmp: dc.bitmap.1.clone(),
+            pen,
+            kind: pen_kind(&log, &dc.mapping, dc.miter_limit),
+            log,
+            rop2: dc.rop2(),
+            text: dc.text_color,
+            bk: dc.bk_color,
+            opaque: dc.bk_mode == super::text::OPAQUE,
+            org: dc.brush_org,
+            clip,
+        })
+    }
+
+    /// The box of pixels that can be drawn on.
+    fn bounds(&self) -> Span {
+        let side = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        let (w, h) = (side(self.bmp.width), side(self.bmp.height));
+        match self.clip.extents() {
+            Some(c) => (c.left.max(0), c.top.max(0), c.right.min(w), c.bottom.min(h)),
+            None => (0, 0, w, h),
+        }
+    }
+
+    /// The masks `color` is mixed with; None when the bitmap has no pixel for it.
+    fn masks(&self, color: u32) -> Option<(u32, u32)> {
+        let pixel = if matches!(self.rop2, R2_BLACK | R2_NOT | R2_WHITE) {
+            0
+        } else {
+            let pixel = pixel_color(self.hdc, &self.bmp, color, self.bk, true);
+            if pixel.is_none() {
+                crate::faked::faked!(
+                    "gdi32",
+                    "pen or hatch into a bitmap of 8 bits or fewer without a colour table: nothing drawn"
+                );
+            }
+            pixel?
+        };
+        Some(rop2_masks(self.rop2, pixel))
+    }
+
+    /// The masks of a gap or of the space between hatch lines: None in TRANSPARENT mode.
+    fn gap(&self) -> Option<(u32, u32)> {
+        self.opaque.then(|| self.masks(self.bk)).flatten()
+    }
+
+    fn paint(&self) -> Option<Paint> {
+        match self.log.brush_style {
+            BS_SOLID => self.masks(self.log.color).map(Paint::Solid),
+            BS_HATCHED => {
+                let line = self.masks(self.log.color)?;
+                match Hatch::new(self.log.hatch, line, self.gap()) {
+                    Some(h) => Some(Paint::Hatch(h)),
+                    None => Some(Paint::Solid(line)),
+                }
+            }
+            _ => super::ext_pen::pen_pattern(self.pen).map(Paint::Pattern),
+        }
+    }
+
+    /// Paints `spans` with the pen's brush.
+    fn paint_spans(&self, memory: &mut runtime::Memory, spans: &[Span]) {
+        let Some(paint) = self.paint() else { return };
+        let rects: Vec<Span> = spans.iter().flat_map(|s| self.clip.rects(*s)).collect();
+        match paint {
+            Paint::Solid((and, xor)) => {
+                for r in rects {
+                    super::fill::solid_rect(memory, &self.bmp, r, and, xor);
+                }
+            }
+            Paint::Hatch(h) => h.paint(memory, &self.bmp, &rects, self.org),
+            Paint::Pattern(p) => super::pattern::pattern_fill(
+                memory,
+                self.hdc,
+                &self.bmp,
+                &p,
+                &rects,
+                self.rop2,
+                self.org,
+                (self.text, self.bk),
+            ),
+        }
+    }
+
+    /// The pixels a wide pen covers along `figures`.
+    fn cover(&self, pen: &WidePen, figures: &[Figure]) -> Vec<Span> {
+        let bounds = self.bounds();
+        let Some(outline) = widen(figures, pen, bounds) else {
+            crate::faked::faked!(
+                "gdi32",
+                "wide pen under a transform that can't be inverted: nothing drawn"
+            );
+            return Vec::new();
+        };
+        fill_polygons(&outline, FillRule::Winding, bounds)
+    }
+
+    /// Draws lines a pixel wide.
+    fn thin(&self, memory: &mut runtime::Memory, lengths: &[u32], figures: &[Figure]) {
+        let Some(dash) = self.masks(self.log.color) else {
+            return;
+        };
+        let gap = if self.log.style & PS_STYLE_MASK == PS_ALTERNATE {
+            None
+        } else {
+            self.gap()
+        };
+        let pen = DashPen::new(lengths, dash, gap);
+        for f in figures {
+            let points: Vec<POINT> = f
+                .points
+                .iter()
+                .map(|&(x, y)| POINT {
+                    x: x.round() as i32,
+                    y: y.round() as i32,
+                })
+                .collect();
+            pen.draw(memory, &self.bmp, &self.clip, &points, f.closed);
+        }
+    }
+
+    fn lines(&self, memory: &mut runtime::Memory, figures: &[Figure]) {
+        if self.rop2 == R2_NOP {
+            return;
+        }
+        match &self.kind {
+            PenKind::Null => {}
+            PenKind::Hairline => {
+                let style = self.log.style & PS_STYLE_MASK;
+                self.thin(memory, &lengths(style, &[], None), figures);
+            }
+            PenKind::Dashed(lengths) => self.thin(memory, lengths, figures),
+            PenKind::Wide(pen) => {
+                let spans = self.cover(pen, figures);
+                self.paint_spans(memory, &spans);
+            }
+        }
+    }
+
+    /// Fills the inside of closed `figures` with the DC's brush and draws them with the pen. A
+    /// wide pen's pixels aren't filled first unless its mix replaces them, so that every mix
+    /// reaches each pixel once.
+    fn shape(&self, memory: &mut runtime::Memory, figures: &[Figure], rule: FillRule) {
+        if self.rop2 == R2_NOP {
+            return;
+        }
+        let polygons: Vec<Vec<Fix>> = figures
+            .iter()
+            .map(|f| f.points.iter().map(|&(x, y)| Fix::new(x, y)).collect())
+            .collect();
+        let mut inside = fill_polygons(&polygons, rule, self.bounds());
+        let PenKind::Wide(pen) = &self.kind else {
+            self.brush(memory, &inside);
+            self.lines(memory, figures);
+            return;
+        };
+        let edge = self.cover(pen, figures);
+        if self.rop2 != R2_COPYPEN {
+            let left = region(&inside).combine(&region(&edge), RgnOp::Diff);
+            inside = left
+                .rects
+                .iter()
+                .map(|r| (r.left, r.top, r.right, r.bottom))
+                .collect();
+        }
+        self.brush(memory, &inside);
+        self.paint_spans(memory, &edge);
+    }
+
+    /// Fills `spans` with the DC's brush.
+    fn brush(&self, memory: &mut runtime::Memory, spans: &[Span]) {
+        for &span in spans {
+            super::fill::fill_rect(memory, self.hdc, span, self.rop2);
+        }
+    }
+}
+
+fn region(spans: &[Span]) -> Region {
+    let rects: Vec<RECT> = spans
+        .iter()
+        .map(|&(left, top, right, bottom)| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
+        .collect();
+    Region::from_rects(&rects)
+}
+
+/// Draws `figures` with `hdc`'s pen, whatever its kind.
+pub(crate) fn stroke_figures(memory: &mut runtime::Memory, hdc: HDC, figures: &[Figure]) {
+    if let Some(s) = Stroke::of(hdc) {
+        s.lines(memory, figures);
+    }
+}
+
+/// A figure through whole device points.
+pub(crate) fn figure(points: &[POINT], closed: bool) -> Figure {
+    Figure {
+        points: points
+            .iter()
+            .map(|p| (f64::from(p.x), f64::from(p.y)))
+            .collect(),
+        closed,
+    }
+}
+
+/// The box a shape given by the device rectangle `r` (right and bottom excluded) is drawn along
+/// with pen `kind`: its outermost pixels' centres, and for a wide PS_INSIDEFRAME pen half the
+/// pen further in, so that the line stays inside the rectangle (CreatePen). The pen may come
+/// back narrower, to fit.
+fn frame(style: u32, kind: &mut PenKind, r: RECT) -> (P, P) {
+    let (l, t) = (f64::from(r.left), f64::from(r.top));
+    let (right, bottom) = (f64::from(r.right), f64::from(r.bottom));
+    let PenKind::Wide(pen) = kind else {
+        return ((l, t), (right - 1.0, bottom - 1.0));
+    };
+    if style & PS_STYLE_MASK != PS_INSIDEFRAME {
+        return ((l, t), (right - 1.0, bottom - 1.0));
+    }
+    let (ux, uy) = pen.to_device.unit_extent();
+    let room = ((right - l) / 2.0 / ux.max(1e-9)).min((bottom - t) / 2.0 / uy.max(1e-9));
+    pen.half = pen.half.min(room);
+    // (Half a pixel further: the rectangle's sides lie between pixel centres.)
+    let (x, y) = (pen.half * ux - 0.5, pen.half * uy - 0.5);
+    ((l + x, t + y), (right - 1.0 - x, bottom - 1.0 - y))
+}
+
+/// Rectangle with a pen that isn't plain: `r` is its device rectangle, not empty; `corners` the
+/// four mapped corners when the transform turns or shears it. The outline runs from the top
+/// right by the top left all the way round, and a rectangle of one pixel has none with a pen
+/// that thin (dib.c "rectangles").
+pub(crate) fn rectangle(
+    memory: &mut runtime::Memory,
+    hdc: HDC,
+    r: RECT,
+    corners: Option<[POINT; 4]>,
+) {
+    let Some(mut s) = Stroke::of(hdc) else { return };
+    if let Some([a, b, c, d]) = corners {
+        s.shape(memory, &[figure(&[b, a, d, c], true)], FillRule::Alternate);
+        return;
+    }
+    let ((l, t), (right, b)) = frame(s.log.style, &mut s.kind, r);
+    let outline = Figure {
+        points: vec![(right, t), (l, t), (l, b), (right, b)],
+        closed: true,
+    };
+    if matches!(s.kind, PenKind::Wide(_)) {
+        s.shape(memory, &[outline], FillRule::Alternate);
+        return;
+    }
+    let (right, bottom) = (r.right.saturating_sub(1), r.bottom.saturating_sub(1));
+    let (left, top) = (r.left.saturating_add(1), r.top.saturating_add(1));
+    if left < right && top < bottom {
+        s.brush(memory, &[(left, top, right, bottom)]);
+    }
+    s.lines(memory, &[outline]);
+}
+
+/// RoundRect with a wide pen: `r` is its device rectangle, `corner` the width and height of the
+/// ellipse its corners are quarters of. False for another pen, which draws the caller's outline.
+pub(crate) fn wide_round_rect(
+    memory: &mut runtime::Memory,
+    hdc: HDC,
+    r: RECT,
+    corner: P,
+    clockwise: bool,
+) -> bool {
+    use std::f64::consts::FRAC_PI_2;
+    let Some(mut s) = Stroke::of(hdc).filter(|s| matches!(s.kind, PenKind::Wide(_))) else {
+        return false;
+    };
+    let ((l, t), (right, b)) = frame(s.log.style, &mut s.kind, r);
+    let inset = (l - f64::from(r.left), t - f64::from(r.top));
+    let rx = ((corner.0 - 1.0) / 2.0 - inset.0)
+        .min((right - l) / 2.0)
+        .max(0.0);
+    let ry = ((corner.1 - 1.0) / 2.0 - inset.1)
+        .min((b - t) / 2.0)
+        .max(0.0);
+    // Counterclockwise from the top right corner's end: each corner a quarter turn back.
+    let mut points = Vec::new();
+    for (c, start) in [
+        ((right - rx, t + ry), 0.0),
+        ((l + rx, t + ry), 3.0),
+        ((l + rx, b - ry), 2.0),
+        ((right - rx, b - ry), 1.0),
+    ] {
+        points.extend(ellipse_points(c, (rx, ry), start * FRAC_PI_2, -FRAC_PI_2));
+    }
+    if clockwise {
+        points.reverse();
+    }
+    let outline = Figure {
+        points,
+        closed: true,
+    };
+    s.shape(memory, &[outline], FillRule::Alternate);
+    true
+}
+
+/// Arc with a wide pen: the ellipse in device rectangle `r`, from the ray through `from` to the
+/// one through `to`. False for another pen, which draws the caller's points.
+pub(crate) fn wide_arc(
+    memory: &mut runtime::Memory,
+    hdc: HDC,
+    r: RECT,
+    (from, to): (POINT, POINT),
+    clockwise: bool,
+) -> bool {
+    use std::f64::consts::TAU;
+    let Some(mut s) = Stroke::of(hdc).filter(|s| matches!(s.kind, PenKind::Wide(_))) else {
+        return false;
+    };
+    let ((l, t), (right, b)) = frame(s.log.style, &mut s.kind, r);
+    let c = ((l + right) / 2.0, (t + b) / 2.0);
+    let radius = (((right - l) / 2.0).max(0.0), ((b - t) / 2.0).max(0.0));
+    // Where a ray meets the ellipse, as its parameter.
+    let angle = |p: POINT| {
+        let x = (f64::from(p.x) - c.0) * radius.1;
+        let y = (f64::from(p.y) - c.1) * radius.0;
+        y.atan2(x)
+    };
+    let start = angle(from);
+    // Down is positive, so clockwise is the way angles grow. The same ray twice is the whole
+    // ellipse (Arc).
+    let mut sweep = (angle(to) - start).rem_euclid(TAU);
+    if !clockwise {
+        sweep -= TAU;
+    }
+    let whole = sweep.abs() < 1e-9 || sweep.abs() > TAU - 1e-9;
+    if whole {
+        sweep = if clockwise { TAU } else { -TAU };
+    }
+    let mut points = ellipse_points(c, radius, start, sweep);
+    if whole {
+        points.pop();
+    }
+    let arc = Figure {
+        points,
+        closed: whole,
+    };
+    s.lines(memory, &[arc]);
+    true
+}
+
+/// Whether `hdc`'s pen isn't plain (is_plain): its lines come from this module.
+pub(crate) fn has_other_pen(hdc: HDC) -> bool {
+    let Some((pen, mapping)) = super::lock().dcs.get(hdc).map(|dc| (dc.pen.0, dc.mapping)) else {
+        return false;
+    };
+    super::pen::logpen_of(pen).is_some_and(|log| !is_plain(&log, &mapping))
+}
+
+/// The box a shape in device rectangle `r` marks: a pen that isn't plain reaches past it, unless
+/// it is a PS_INSIDEFRAME one.
+pub(crate) fn drawn_box(hdc: HDC, r: RECT, other_pen: bool) -> RECT {
+    if !other_pen {
+        return r;
+    }
+    let pen = super::lock().dcs.get(hdc).map(|dc| dc.pen.0);
+    let log = pen.and_then(super::pen::logpen_of);
+    let by = match &log {
+        Some(l) if l.style & PS_STYLE_MASK != PS_INSIDEFRAME => super::lock()
+            .dcs
+            .get(hdc)
+            .map_or(0, |dc| super::bounds::pen_bounds_inflate(dc, log.as_ref())),
+        _ => 0,
+    };
+    RECT {
+        left: r.left.saturating_sub(by),
+        top: r.top.saturating_sub(by),
+        right: r.right.saturating_add(by),
+        bottom: r.bottom.saturating_add(by),
+    }
+}

@@ -78,8 +78,10 @@ pub fn Rectangle(
     if rect.left == rect.right || rect.top == rect.bottom {
         return true;
     }
+    // A wide, dashed, hatched or patterned pen: stroke.rs draws with it.
+    let other_pen = super::stroke::has_other_pen(hdc);
     // Wine: dibdrv_Rectangle adds the rectangle to the DC's bounds (add_clipped_bounds).
-    super::bounds::add_clipped_bounds(hdc, rect);
+    super::bounds::add_clipped_bounds(hdc, super::stroke::drawn_box(hdc, rect, other_pen));
     if bmp.pixels == 0 {
         crate::faked::faked!(
             "gdi32",
@@ -93,19 +95,17 @@ pub fn Rectangle(
         let style = log.style & super::pen::PS_STYLE_MASK;
         let is_null = style == super::pen::PS_NULL;
         let alternate = style == super::pen::PS_ALTERNATE;
-        if !is_null
-            && !alternate
-            && (log.width > 1 || (style != super::pen::PS_SOLID && style != 6))
-        {
-            crate::faked::faked!(
-                "gdi32",
-                "Rectangle with wide or styled pen: drawn as 1-pixel solid outline"
-            );
-        }
         (is_null, alternate, log.color)
     } else {
         (false, false, pen_color)
     };
+    let one_pixel = rect.right.wrapping_sub(rect.left) == 1
+        && rect.bottom.wrapping_sub(rect.top) == 1
+        && !is_null_pen;
+    if other_pen || (rotated_corners.is_none() && (alternate || one_pixel)) {
+        super::stroke::rectangle(&mut ctx.memory, hdc, rect, rotated_corners);
+        return true;
+    }
     if let Some([c0, c1, c2, c3]) = rotated_corners {
         // Wine: dibdrv_Rectangle under rotated/sheared GM_ADVANCED draws the 4-sided polygon.
         let edges = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)];
@@ -178,12 +178,6 @@ pub fn Rectangle(
             );
         }
         return true;
-    }
-    if alternate {
-        crate::faked::faked!(
-            "gdi32",
-            "Rectangle with PS_ALTERNATE pen: drawn as solid outline"
-        );
     }
     let (x0, y0) = (rect.left, rect.top);
     let (x1, y1) = (rect.right.saturating_sub(1), rect.bottom.saturating_sub(1));

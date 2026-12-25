@@ -1384,6 +1384,16 @@ pub(super) fn def_window_proc_w_inner(
     0
 }
 
+/// Logs a class background brush with a hatch or pattern: an erase paints its one colour.
+fn plain_background(brush: gdi32::HGDIOBJ) {
+    if gdi32::logbrush_of(brush).is_some_and(|lb| lb.style != 0 && lb.style != 1) {
+        crate::faked::faked!(
+            "user32",
+            "class background with a hatched or pattern brush: erased in one colour"
+        );
+    }
+}
+
 /// The window's class background: the legacy class's brush, or a table window's class
 /// hbrBackground (a COLOR_* + 1 value, or a brush handle). Wine: dlls/win32u/defwnd.c
 /// default_window_proc WM_ERASEBKGND (GetClassLongPtr(GCLP_HBRBACKGROUND)).
@@ -1396,6 +1406,7 @@ fn class_background(ctx: &mut Context, hwnd: HWND) -> Option<COLORREF> {
             let c = super::GetSysColor(ctx, (hbr as i32).wrapping_sub(1));
             return Some(COLORREF::from_rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8));
         }
+        plain_background(gdi32::HGDIOBJ::from_raw(hbr));
         return match gdi32::lock().objects.get(gdi32::HGDIOBJ::from_raw(hbr)) {
             Some(gdi32::Object::Brush(brush)) => Some(brush.0.clone()),
             _ => None,
@@ -1532,6 +1543,7 @@ pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
     } else {
         // Wine keeps hbrBackground as given (win32u class.c): a handle that isn't a brush
         // erases nothing (NtGdiFillRgn with it fails), so no background here.
+        plain_background(wndclass.hbrBackground);
         match gdi32::lock().objects.get(wndclass.hbrBackground) {
             Some(gdi32::Object::Brush(brush)) => Some(brush.clone()),
             _ => {

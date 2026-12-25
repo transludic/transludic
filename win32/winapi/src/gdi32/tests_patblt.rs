@@ -182,11 +182,11 @@ fn null_and_hatched_brushes() {
             // ...but WHITENESS doesn't use the brush.
             assert!(gdi32::PatBlt(ctx, dc, 0, 0, 1, 1, WHITENESS));
             assert_eq!(ctx.memory.read::<[u32; 2]>(bits), [0xffff_ffff, 0]);
-            // A hatched brush isn't drawn here (faked).
+            // Row 0 of a horizontal hatch has no line: the background colour, white (hatch.rs).
             let hatch = gdi32::CreateHatchBrush(ctx, 0, COLORREF::from_rgb(1, 2, 3));
             gdi32::SelectObject(ctx, dc, hatch);
             assert!(gdi32::PatBlt(ctx, dc, 1, 0, 1, 1, PATCOPY));
-            assert_eq!(ctx.memory.read::<[u32; 2]>(bits), [0xffff_ffff, 0]);
+            assert_eq!(ctx.memory.read::<[u32; 2]>(bits), [0xffff_ffff, 0xff_ffff]);
         },
     );
 }

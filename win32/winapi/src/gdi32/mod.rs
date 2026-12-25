@@ -185,6 +185,12 @@ mod font_language_tests;
 mod pattern;
 mod pen;
 pub use pen::*;
+mod ext_pen;
+pub use ext_pen::*;
+mod hatch;
+mod pen_dash;
+mod scan_fill;
+mod stroke;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
@@ -220,6 +226,8 @@ mod tests_glyph_a_cp;
 #[cfg(test)]
 mod tests_glyph_cp;
 #[cfg(test)]
+mod tests_hatch;
+#[cfg(test)]
 mod tests_memory_dib;
 #[cfg(test)]
 mod tests_meta_random_rgn;
@@ -231,6 +239,8 @@ mod tests_pattern_brush;
 mod tests_pen;
 #[cfg(test)]
 mod tests_pen_alternate;
+#[cfg(test)]
+mod tests_pens;
 #[cfg(test)]
 mod tests_rectangle;
 #[cfg(test)]
@@ -255,3 +265,4 @@ mod tests_text_cp;
 mod tests_text_cp_bench;
 #[cfg(test)]
 mod tests_wmf_caps;
+mod wide_line;
