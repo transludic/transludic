@@ -1,0 +1,399 @@
+//! Unit tests for `ole32!RegisterDragDrop`, `RevokeDragDrop`, and `DoDragDrop`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::{
+    ole32::{
+        CoInitializeEx, CoUninitialize, DoDragDrop, OleInitialize, OleUninitialize,
+        RegisterDragDrop, RevokeDragDrop,
+    },
+    test_util::{
+        CALLBACK_1, CALLBACK_2, CALLBACK_3, CALLBACK_4, CALLBACK_5, CALLBACK_6, ON_CALLBACK,
+        context_with, in_own_process,
+    },
+    user32::{self, HWND},
+};
+
+const S_OK: u32 = 0;
+const E_OUTOFMEMORY: u32 = 0x8007_000e;
+const E_INVALIDARG: u32 = 0x8007_0057;
+const CO_E_NOTINITIALIZED: u32 = 0x8004_01f0;
+const DRAGDROP_S_DROP: u32 = 0x0004_0100;
+const DRAGDROP_S_CANCEL: u32 = 0x0004_0101;
+const DRAGDROP_S_USEDEFAULTCURSORS: u32 = 0x0004_0102;
+const DRAGDROP_E_NOTREGISTERED: u32 = 0x8004_0100;
+const DRAGDROP_E_ALREADYREGISTERED: u32 = 0x8004_0101;
+const DRAGDROP_E_INVALIDHWND: u32 = 0x8004_0102;
+const DROPEFFECT_COPY: u32 = 1;
+const DROPEFFECT_MOVE: u32 = 2;
+
+fn write_wstr(ctx: &mut runtime::Context, addr: u32, s: &str) {
+    let mut off = 0u32;
+    for unit in s.encode_utf16().chain(std::iter::once(0)) {
+        ctx.memory.write::<u16>(addr.wrapping_add(off), unit);
+        off = off.wrapping_add(2);
+    }
+}
+
+fn write_astr(ctx: &mut runtime::Context, addr: u32, s: &str) {
+    for (i, b) in s.bytes().chain(std::iter::once(0)).enumerate() {
+        ctx.memory.write::<u8>(addr.wrapping_add(i as u32), b);
+    }
+}
+
+fn make_test_window(
+    ctx: &mut runtime::Context,
+    scratch: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> HWND {
+    write_wstr(ctx, scratch, "STATIC");
+    write_wstr(ctx, scratch.wrapping_add(32), "DragTargetTest");
+    user32::create_window_ex(
+        ctx,
+        0,
+        scratch,
+        scratch.wrapping_add(32),
+        0,
+        [x, y, w, h],
+        0,
+        0,
+        0,
+        0,
+        true,
+    )
+    .expect("create_window_ex")
+}
+
+#[test]
+fn register_and_revoke_drag_drop_checks() {
+    in_own_process(
+        concat!(module_path!(), "::register_and_revoke_drag_drop_checks"),
+        || {
+            let mut ctx = context_with(0x40000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10000, 0x20000);
+
+            let hwnd = make_test_window(&mut ctx, 0x32000, 10, 10, 100, 100);
+            assert!(user32::IsWindow(&mut ctx, hwnd));
+
+            let refs = Rc::new(RefCell::new(0i32));
+            let qi_called = Rc::new(RefCell::new(false));
+            let refs_cb = Rc::clone(&refs);
+            let qi_cb = Rc::clone(&qi_called);
+
+            let target = 0x3000u32;
+            let vtbl = 0x3100u32;
+            ctx.memory.write::<u32>(target, vtbl);
+            ctx.memory.write::<u32>(vtbl, CALLBACK_3); // QueryInterface (must not be called)
+            ctx.memory.write::<u32>(vtbl.wrapping_add(4), CALLBACK_1); // AddRef
+            ctx.memory.write::<u32>(vtbl.wrapping_add(8), CALLBACK_2); // Release
+
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                    if addr == CALLBACK_3 {
+                        *qi_cb.borrow_mut() = true;
+                        ctx.cpu.regs.eax = 0x8000_4002;
+                    } else if addr == CALLBACK_1 {
+                        let mut r = refs_cb.borrow_mut();
+                        *r = r.wrapping_add(1);
+                        ctx.cpu.regs.eax = *r as u32;
+                    } else if addr == CALLBACK_2 {
+                        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(4);
+                        let mut r = refs_cb.borrow_mut();
+                        *r = r.wrapping_sub(1);
+                        ctx.cpu.regs.eax = *r as u32;
+                    }
+                }));
+            });
+
+            // Before OleInitialize -> E_OUTOFMEMORY.
+            assert_eq!(
+                RegisterDragDrop(&mut ctx, hwnd.to_raw(), target),
+                E_OUTOFMEMORY
+            );
+
+            assert_eq!(OleInitialize(&mut ctx, 0), S_OK);
+            assert_eq!(RegisterDragDrop(&mut ctx, hwnd.to_raw(), 0), E_INVALIDARG);
+            assert_eq!(
+                RegisterDragDrop(&mut ctx, 0, target),
+                DRAGDROP_E_INVALIDHWND
+            );
+            assert_eq!(
+                RegisterDragDrop(&mut ctx, 0xdead_beef, target),
+                DRAGDROP_E_INVALIDHWND
+            );
+
+            // Successful registration AddRefs target, does NOT call QueryInterface, sets prop.
+            assert_eq!(RegisterDragDrop(&mut ctx, hwnd.to_raw(), target), S_OK);
+            assert!(!*qi_called.borrow());
+            assert_eq!(*refs.borrow(), 1);
+
+            let prop_name = 0x32200u32;
+            write_astr(&mut ctx, prop_name, "OleDropTargetInterface");
+            assert_eq!(user32::GetPropA(&mut ctx, hwnd, prop_name), target);
+
+            // Duplicate registration -> DRAGDROP_E_ALREADYREGISTERED.
+            assert_eq!(
+                RegisterDragDrop(&mut ctx, hwnd.to_raw(), target),
+                DRAGDROP_E_ALREADYREGISTERED
+            );
+            assert_eq!(*refs.borrow(), 1);
+
+            // Revoke succeeds even after OleUninitialize, releasing the reference.
+            OleUninitialize(&mut ctx);
+            assert_eq!(RevokeDragDrop(&mut ctx, hwnd.to_raw()), S_OK);
+            assert_eq!(*refs.borrow(), 0);
+            assert_eq!(user32::GetPropA(&mut ctx, hwnd, prop_name), 0);
+
+            // Second revoke -> DRAGDROP_E_NOTREGISTERED; NULL -> DRAGDROP_E_INVALIDHWND.
+            assert_eq!(
+                RevokeDragDrop(&mut ctx, hwnd.to_raw()),
+                DRAGDROP_E_NOTREGISTERED
+            );
+            assert_eq!(RevokeDragDrop(&mut ctx, 0), DRAGDROP_E_INVALIDHWND);
+
+            // Destroyed window -> RevokeDragDrop returns DRAGDROP_E_INVALIDHWND.
+            assert_eq!(OleInitialize(&mut ctx, 0), S_OK);
+            assert_eq!(RegisterDragDrop(&mut ctx, hwnd.to_raw(), target), S_OK);
+            user32::DestroyWindow(&mut ctx, hwnd);
+            assert_eq!(
+                RevokeDragDrop(&mut ctx, hwnd.to_raw()),
+                DRAGDROP_E_INVALIDHWND
+            );
+            OleUninitialize(&mut ctx);
+        },
+    );
+}
+
+#[test]
+fn register_drag_drop_mismatched_cleanup_and_mta() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::register_drag_drop_mismatched_cleanup_and_mta"
+        ),
+        || {
+            let mut ctx = context_with(0x40000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10000, 0x20000);
+
+            let target = 0x33000u32;
+            let vtbl = 0x33100u32;
+            ctx.memory.write::<u32>(target, vtbl);
+            ctx.memory.write::<u32>(vtbl.wrapping_add(4), CALLBACK_1);
+            ctx.memory.write::<u32>(vtbl.wrapping_add(8), CALLBACK_1);
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(|ctx, _, _| {
+                    ctx.cpu.regs.eax = 1;
+                }));
+            });
+
+            // OleInitialize then mismatched CoUninitialize leaves ole_inits > 0 but no COM apt.
+            assert_eq!(OleInitialize(&mut ctx, 0), S_OK);
+            CoUninitialize(&mut ctx);
+
+            let hwnd = make_test_window(&mut ctx, 0x32000, 0, 0, 80, 80);
+            assert_eq!(
+                RegisterDragDrop(&mut ctx, hwnd.to_raw(), target),
+                CO_E_NOTINITIALIZED
+            );
+
+            // Entering MTA restores COM process initialization so RegisterDragDrop succeeds.
+            assert_eq!(CoInitializeEx(&mut ctx, 0, 0), S_OK);
+            assert_eq!(RegisterDragDrop(&mut ctx, hwnd.to_raw(), target), S_OK);
+            user32::DestroyWindow(&mut ctx, hwnd);
+            CoUninitialize(&mut ctx);
+        },
+    );
+}
+
+#[test]
+fn do_drag_drop_validation_and_cancel_drop_sequences() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::do_drag_drop_validation_and_cancel_drop_sequences"
+        ),
+        || {
+            let mut ctx = context_with(0x40000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10000, 0x20000);
+
+            // Before OleInitialize -> CO_E_NOTINITIALIZED.
+            assert_eq!(DoDragDrop(&mut ctx, 0, 0, 0, 0), CO_E_NOTINITIALIZED);
+
+            assert_eq!(OleInitialize(&mut ctx, 0), S_OK);
+            let effect_ptr = 0x32400u32;
+            let data_obj = 0x33200u32;
+            let data_vtbl = 0x33220u32;
+            let enum_obj = 0x33280u32;
+            let enum_vtbl = 0x332a0u32;
+            let drop_src = 0x33300u32;
+            let src_vtbl = 0x33400u32;
+            let target = 0x33500u32;
+            let tgt_vtbl = 0x33600u32;
+
+            // Missing arguments -> E_INVALIDARG.
+            assert_eq!(DoDragDrop(&mut ctx, 0, 0, 0, 0), E_INVALIDARG);
+            assert_eq!(
+                DoDragDrop(&mut ctx, 0, drop_src, 0, effect_ptr),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                DoDragDrop(&mut ctx, data_obj, 0, 0, effect_ptr),
+                E_INVALIDARG
+            );
+            assert_eq!(DoDragDrop(&mut ctx, data_obj, drop_src, 0, 0), E_INVALIDARG);
+
+            // Set up visible window under cursor and register target.
+            let hwnd = make_test_window(&mut ctx, 0x32000, 20, 20, 100, 100);
+            user32::ShowWindow(&mut ctx, hwnd, 5); // SW_SHOW
+            assert!(user32::SetCursorPos(&mut ctx, 70, 70));
+
+            // Wire callbacks (distinguished by `this` when sharing stdcall arg counts):
+            // CALLBACK_1 (1 arg): AddRef / Release / DragLeave / EnumFMT::Reset
+            // CALLBACK_2 (2 args): GiveFeedback (this=drop_src) / QueryGetData (this=data_obj)
+            // CALLBACK_3 (3 args): QueryContinueDrag (this=drop_src) / EnumFormatEtc (this=data_obj)
+            // CALLBACK_4 (4 args): EnumFMT::Next (this=enum_obj)
+            // CALLBACK_5 (5 args): DragOver
+            // CALLBACK_6 (6 args): DragEnter / Drop
+            ctx.memory.write::<u32>(data_obj, data_vtbl);
+            ctx.memory
+                .write::<u32>(data_vtbl.wrapping_add(20), CALLBACK_2); // QueryGetData
+            ctx.memory
+                .write::<u32>(data_vtbl.wrapping_add(32), CALLBACK_3); // EnumFormatEtc
+
+            ctx.memory.write::<u32>(enum_obj, enum_vtbl);
+            ctx.memory
+                .write::<u32>(enum_vtbl.wrapping_add(8), CALLBACK_1); // Release
+            ctx.memory
+                .write::<u32>(enum_vtbl.wrapping_add(12), CALLBACK_4); // Next
+            ctx.memory
+                .write::<u32>(enum_vtbl.wrapping_add(20), CALLBACK_1); // Reset
+
+            ctx.memory.write::<u32>(drop_src, src_vtbl);
+            ctx.memory
+                .write::<u32>(src_vtbl.wrapping_add(12), CALLBACK_3); // QueryContinueDrag
+            ctx.memory
+                .write::<u32>(src_vtbl.wrapping_add(16), CALLBACK_2); // GiveFeedback
+
+            ctx.memory.write::<u32>(target, tgt_vtbl);
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(4), CALLBACK_1); // AddRef
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(8), CALLBACK_1); // Release
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(12), CALLBACK_6); // DragEnter
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(16), CALLBACK_5); // DragOver
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(20), CALLBACK_1); // DragLeave
+            ctx.memory
+                .write::<u32>(tgt_vtbl.wrapping_add(24), CALLBACK_6); // Drop
+
+            let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+            let qcd_ret = Rc::new(RefCell::new(DRAGDROP_S_CANCEL));
+            let enum_pos = Rc::new(RefCell::new(0u32));
+            let log_cb = Rc::clone(&log);
+            let qcd_cb = Rc::clone(&qcd_ret);
+            let enum_pos_cb = Rc::clone(&enum_pos);
+
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                    let this = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(4));
+                    if addr == CALLBACK_3 && this == data_obj {
+                        let ppenum = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(12));
+                        *enum_pos_cb.borrow_mut() = 0;
+                        ctx.memory.write::<u32>(ppenum, enum_obj);
+                        log_cb.borrow_mut().push("EnumFormatEtc");
+                        ctx.cpu.regs.eax = S_OK;
+                    } else if addr == CALLBACK_4 && this == enum_obj {
+                        let mut pos = enum_pos_cb.borrow_mut();
+                        if *pos == 0 {
+                            *pos = 1;
+                            let rgelt = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(12));
+                            ctx.memory.write::<u16>(rgelt, 1); // CF_TEXT
+                            ctx.cpu.regs.eax = S_OK;
+                        } else {
+                            ctx.cpu.regs.eax = 1; // S_FALSE
+                        }
+                    } else if addr == CALLBACK_1 && this == enum_obj {
+                        *enum_pos_cb.borrow_mut() = 0;
+                        ctx.cpu.regs.eax = S_OK;
+                    } else if addr == CALLBACK_2 && this == data_obj {
+                        log_cb.borrow_mut().push("QueryGetData");
+                        ctx.cpu.regs.eax = S_OK;
+                    } else if addr == CALLBACK_3 {
+                        log_cb.borrow_mut().push("QueryContinueDrag");
+                        ctx.cpu.regs.eax = *qcd_cb.borrow();
+                    } else if addr == CALLBACK_2 {
+                        log_cb.borrow_mut().push("GiveFeedback");
+                        ctx.cpu.regs.eax = DRAGDROP_S_USEDEFAULTCURSORS;
+                    } else if addr == CALLBACK_5 {
+                        let pdw_eff = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(20));
+                        log_cb.borrow_mut().push("DragOver");
+                        ctx.memory.write::<u32>(pdw_eff, DROPEFFECT_COPY);
+                        ctx.cpu.regs.eax = S_OK;
+                    } else if addr == CALLBACK_6 {
+                        let pdw_eff = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(24));
+                        log_cb.borrow_mut().push("DragEnterOrDrop");
+                        ctx.memory.write::<u32>(pdw_eff, DROPEFFECT_COPY);
+                        ctx.cpu.regs.eax = S_OK;
+                    } else {
+                        ctx.cpu.regs.eax = 1;
+                    }
+                }));
+            });
+
+            assert_eq!(RegisterDragDrop(&mut ctx, hwnd.to_raw(), target), S_OK);
+
+            // Immediate cancel: EnumFormatEtc -> QueryGetData -> QueryContinueDrag(CANCEL).
+            ctx.memory.write::<u32>(effect_ptr, 0x1234);
+            let cursor_before = user32::GetCursor(&mut ctx);
+            assert_eq!(
+                DoDragDrop(&mut ctx, data_obj, drop_src, DROPEFFECT_COPY, effect_ptr),
+                DRAGDROP_S_CANCEL
+            );
+            assert_eq!(ctx.memory.read::<u32>(effect_ptr), 0);
+            assert_eq!(user32::GetCursor(&mut ctx), cursor_before);
+            assert_eq!(
+                *log.borrow(),
+                vec!["EnumFormatEtc", "QueryGetData", "QueryContinueDrag"]
+            );
+
+            // Immediate drop: EnumFormatEtc -> QueryGetData -> QueryContinueDrag -> DragEnter -> GiveFeedback -> Drop.
+            log.borrow_mut().clear();
+            *qcd_ret.borrow_mut() = DRAGDROP_S_DROP;
+            assert_eq!(
+                DoDragDrop(
+                    &mut ctx,
+                    data_obj,
+                    drop_src,
+                    DROPEFFECT_COPY | DROPEFFECT_MOVE,
+                    effect_ptr
+                ),
+                DRAGDROP_S_DROP
+            );
+            assert_eq!(ctx.memory.read::<u32>(effect_ptr), DROPEFFECT_COPY);
+            assert_eq!(
+                *log.borrow(),
+                vec![
+                    "EnumFormatEtc",
+                    "QueryGetData",
+                    "QueryContinueDrag",
+                    "DragEnterOrDrop",
+                    "GiveFeedback",
+                    "DragEnterOrDrop"
+                ]
+            );
+
+            assert_eq!(RevokeDragDrop(&mut ctx, hwnd.to_raw()), S_OK);
+            user32::DestroyWindow(&mut ctx, hwnd);
+            OleUninitialize(&mut ctx);
+        },
+    );
+}

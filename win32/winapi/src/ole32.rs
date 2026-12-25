@@ -1,6 +1,8 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
+mod dragdrop;
+pub use dragdrop::*;
 mod malloc;
 pub use malloc::*;
 mod propvariant;
@@ -13,6 +15,8 @@ mod tests_com_misc;
 mod tests_malloc;
 #[cfg(test)]
 mod tests_mmdevapi;
+#[cfg(test)]
+mod tests_ole32_dragdrop;
 #[cfg(test)]
 mod tests_propvariant;
 
@@ -315,6 +319,11 @@ pub fn OleUninitialize(ctx: &mut Context) {
 /// Whether this thread has called OleInitialize (Wine: COM_CurrentInfo()->ole_inits != 0).
 pub(crate) fn ole_initialized(ctx: &Context) -> bool {
     apartments(|a| a.ole_inits.get(&ctx.thread_id).is_some_and(|&n| n > 0))
+}
+
+/// Whether COM is initialized anywhere in the process (Wine: InternalIsProcessInitialized).
+pub(crate) fn com_process_initialized() -> bool {
+    apartments(|a| !a.threads.is_empty() || a.mta_usage > 0)
 }
 
 /// OleSetClipboard: puts `pDataObj`'s formats on the clipboard (NULL empties it). See
@@ -1693,6 +1702,7 @@ pub fn CoSetProxyBlanket(
 #[cfg(test)]
 #[path = "ole32_msgfilter_tests.rs"]
 mod msgfilter_tests;
+#[cfg(test)]
 #[path = "ole32_refusal_tests.rs"]
 mod refusal_tests;
 #[cfg(test)]
