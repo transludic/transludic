@@ -1643,11 +1643,16 @@ fn format_unsigned_radix(mut v: u64, base: u64, upper: bool) -> Vec<u16> {
     };
     let mut rev = Vec::with_capacity(24);
     while v != 0 {
-        let idx = (v % base) as usize;
-        if let Some(&d) = digits.get(idx) {
+        let Some(rem) = v.checked_rem(base) else {
+            break;
+        };
+        if let Some(&d) = digits.get(rem as usize) {
             rev.push(u16::from(d));
         }
-        v /= base;
+        let Some(q) = v.checked_div(base) else {
+            break;
+        };
+        v = q;
     }
     rev.reverse();
     rev

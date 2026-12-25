@@ -68,12 +68,9 @@ pub(super) fn alloc_token(impersonation_level: Option<u32>) -> u32 {
 /// Closes a dynamically allocated token handle (`CloseHandle`).
 pub(crate) fn close_token(raw: u32) -> bool {
     let mut t = tokens();
-    if let Some(pos) = t.handles.iter().position(|&(h, _)| h == raw) {
-        t.handles.swap_remove(pos);
-        true
-    } else {
-        false
-    }
+    let before = t.handles.len();
+    t.handles.retain(|&(h, _)| h != raw);
+    t.handles.len() != before
 }
 
 /// The impersonation level of the calling thread's token (ImpersonateSelf without

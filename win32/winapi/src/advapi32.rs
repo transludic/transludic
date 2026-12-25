@@ -2555,6 +2555,7 @@ fn sid_len(count: u32) -> u32 {
     8 + 4 * count
 }
 
+// Wine: dlls/kernelbase/security.c AllocateAndInitializeSid
 #[win32_derive::dllexport]
 pub fn AllocateAndInitializeSid(
     ctx: &mut Context,
@@ -2635,6 +2636,7 @@ pub fn FreeSid(ctx: &mut Context, pSid: u32) -> u32 {
     0
 }
 
+// Wine: dlls/kernelbase/security.c GetLengthSid
 #[win32_derive::dllexport]
 pub fn GetLengthSid(ctx: &mut Context, pSid: u32) -> u32 {
     let Some(cnt) = crate::guest::user_bytes(&ctx.memory, pSid.wrapping_add(1), 1)
@@ -2649,6 +2651,7 @@ pub fn GetLengthSid(ctx: &mut Context, pSid: u32) -> u32 {
 }
 
 /// InitializeAcl: an empty ACL header (revision, size, no ACEs).
+// Wine: dlls/kernelbase/security.c InitializeAcl
 #[win32_derive::dllexport]
 pub fn InitializeAcl(ctx: &mut Context, pAcl: u32, nAclLength: u32, dwAclRevision: u32) -> bool {
     let mut hdr = [0u8; 8];
@@ -2667,6 +2670,7 @@ pub fn InitializeAcl(ctx: &mut Context, pAcl: u32, nAclLength: u32, dwAclRevisio
 }
 
 /// AddAccessAllowedAce: counted, not stored (AccessCheck grants everything anyway).
+// Wine: dlls/kernelbase/security.c AddAccessAllowedAce
 #[win32_derive::dllexport]
 pub fn AddAccessAllowedAce(
     ctx: &mut Context,
@@ -2695,6 +2699,7 @@ pub fn AddAccessAllowedAce(
 }
 
 /// InitializeSecurityDescriptor: an absolute descriptor (SECURITY_DESCRIPTOR, 20 bytes), empty.
+// Wine: dlls/kernelbase/security.c InitializeSecurityDescriptor
 #[win32_derive::dllexport]
 pub fn InitializeSecurityDescriptor(
     ctx: &mut Context,
@@ -2713,6 +2718,7 @@ pub fn InitializeSecurityDescriptor(
     true
 }
 
+// Wine: dlls/kernelbase/security.c SetSecurityDescriptorDacl
 #[win32_derive::dllexport]
 pub fn SetSecurityDescriptorDacl(
     ctx: &mut Context,
@@ -2752,6 +2758,7 @@ pub fn SetSecurityDescriptorDacl(
     true
 }
 
+// Wine: dlls/kernelbase/security.c SetSecurityDescriptorOwner
 #[win32_derive::dllexport]
 pub fn SetSecurityDescriptorOwner(
     ctx: &mut Context,
@@ -2770,6 +2777,7 @@ pub fn SetSecurityDescriptorOwner(
     true
 }
 
+// Wine: dlls/kernelbase/security.c SetSecurityDescriptorGroup
 #[win32_derive::dllexport]
 pub fn SetSecurityDescriptorGroup(
     ctx: &mut Context,
@@ -2788,6 +2796,7 @@ pub fn SetSecurityDescriptorGroup(
     true
 }
 
+// Wine: dlls/kernelbase/security.c IsValidSecurityDescriptor
 #[win32_derive::dllexport]
 pub fn IsValidSecurityDescriptor(ctx: &mut Context, pSecurityDescriptor: u32) -> bool {
     let Some(rev) = crate::guest::user_bytes(&ctx.memory, pSecurityDescriptor, 1)

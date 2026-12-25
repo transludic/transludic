@@ -910,9 +910,9 @@ struct Weighing {
 /// Decode an ASCII or fullwidth decimal digit (`0..=9`).
 fn decimal_digit(c: u16) -> Option<u8> {
     if (0x0030..=0x0039).contains(&c) {
-        Some((c - 0x0030) as u8)
+        Some(c.saturating_sub(0x0030) as u8)
     } else if (0xff10..=0xff19).contains(&c) {
-        Some((c - 0xff10) as u8)
+        Some(c.saturating_sub(0xff10) as u8)
     } else {
         None
     }
@@ -983,8 +983,8 @@ pub fn get_windows_sort_key(source: &[u16], lcid: u32, flags: u32) -> Vec<u8> {
         {
             // Supplementary plane scalar (not in NT4 BMP table): sort after BMP scripts.
             let cp = 0x1_0000u32
-                .saturating_add((u32::from(c - 0xd800)) << 10)
-                .saturating_add(u32::from(lo - 0xdc00));
+                .saturating_add(u32::from(c.saturating_sub(0xd800)) << 10)
+                .saturating_add(u32::from(lo.saturating_sub(0xdc00)));
             const SUPP_SM: u8 = 250;
             key.unicode.push(UnicodeWeight {
                 script_member: SUPP_SM,
