@@ -270,7 +270,7 @@ fn a_function_a_pointer_can_reach() {
         let all = with_open(&regions, &[], open, &|_| None);
         [F, G].map(|pc| all[&pc].sites.last().unwrap().store)
     };
-    assert_eq!(stores(&|pc| pc == F), [3 << 32, x(0, 15)]);
+    assert_eq!(stores(&|pc| pc == F), [x(8, 3), x(0, 15)]);
     assert_eq!(stores(&|pc| pc == G), [0, x(0, 15)]);
     assert_eq!(stores(&|_| false), [0, 0]);
 }
