@@ -935,6 +935,19 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
             UNKNOWN,
         );
         #[cfg(feature = "x64")]
+        if !crate::exe::has_sse() {
+            return (
+                Flow::Jump(illegal(
+                    ctx,
+                    i,
+                    raises_ud(i).unwrap_or(
+                        "SSE in a program translated without tc --sse, whose cpuid shows none",
+                    ),
+                )),
+                UNKNOWN,
+            );
+        }
+        #[cfg(feature = "x64")]
         if let Some(flow) = sse(ctx, i) {
             return (flow, SSE);
         }
@@ -2082,8 +2095,10 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 set(ctx, i, 0, index);
             }
         }
-        // tzcnt (BMI1): trailing zeros, the operand's width for 0; CF for a 0 source, ZF for a 0
-        // result (as tc's codegen/misc.rs).
+        // tzcnt (BMI1, F3 0F BC): trailing zeros, the operand's width for 0; CF for a 0 source,
+        // ZF for a 0 result (as tc's codegen/misc.rs and jit front.rs). Deliberately kept as
+        // BMI1 TZCNT even though cpuid leaf 0 max leaf is 1 (BMI1 = 0): Wine's d3d9 tests emit
+        // tzcnt without a BMI1 CPUID check (commit 0f5c42ed9; tests::tzcnt, tc_bit_scans).
         Tzcnt => {
             let size = size_of(i, 0) * 8;
             let v = get(ctx, i, 1);

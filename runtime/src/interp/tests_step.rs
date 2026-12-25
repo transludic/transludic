@@ -234,6 +234,7 @@ fn sse_where_cpuid_shows_none_is_an_invalid_opcode() {
         &[0x0f, 0xae, 0x1d, 0, 0, 3, 0],    // stmxcsr [DATA]
         &[0xf3, 0x0f, 0x2c, 5, 0, 0, 3, 0], // cvttss2si eax, [DATA]
         &[0xf2, 0x0f, 0x2d, 5, 0, 0, 3, 0], // cvtsd2si eax, [DATA]
+        &[0xdb, 0x0d, 0, 0, 3, 0],          // fisttp dword ptr [DATA] (SSE3)
     ] {
         let mut ctx = context(code);
         ctx.cpu.regs.eax = 7;
