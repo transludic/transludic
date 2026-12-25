@@ -434,9 +434,16 @@ fn push_pop_texture_bit_restores_bound_texture_parameters_and_y8_validates() {
     assert_eq!(glGetError(&mut c), 0);
 
     // Y8: non-default unrendered params logged faked!, and unknown pname gives GL_INVALID_ENUM.
-    assert!(crate::faked::snapshot().iter().any(|(_, area, what, n)| {
+    // DD4: GL_TEXTURE_MAX_LEVEL is applied to sampler lodMax and must not log faked!.
+    let snap = crate::faked::snapshot();
+    assert!(snap.iter().any(|(_, area, what, n)| {
         *area == "gl" && what.contains("GL_GENERATE_MIPMAP") && *n > 0
     }));
+    assert!(
+        !snap
+            .iter()
+            .any(|(_, area, what, _)| { *area == "gl" && what.contains("GL_TEXTURE_MAX_LEVEL") })
+    );
     glTexParameteri(&mut c, e::TEXTURE_2D, 0x9999, 1);
     assert_eq!(glGetError(&mut c), 0x0500); // GL_INVALID_ENUM
 
