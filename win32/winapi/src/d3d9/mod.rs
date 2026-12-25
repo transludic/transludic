@@ -296,11 +296,6 @@ pub struct Object {
     /// storage (orphaning) rather than write into storage queued draws may still read, which
     /// would wait for the GPU.
     pub discarded: bool,
-    /// A D3DPOOL_DEFAULT buffer was locked since the last backend upload: writes outside the
-    /// requested `[offset, offset + size)` range still take effect on DEFAULT buffers
-    /// (Wine: dlls/d3d9/tests/visual.c test_map_partial_range). Kept separate from `locked` so
-    /// the command stream (`replica.rs`) still copies only the locked range.
-    pub locked_default: bool,
     /// Surfaces: LockRect calls not yet matched by UnlockRect (the program may be writing).
     pub locks: u32,
     /// Lock calls so far (wrapping): a new value is a new lock. The command stream sends a
@@ -2636,8 +2631,6 @@ fn unlock_buffer(this: u32) {
 /// Blood Money draws everything so, ~340 locks a frame): D3DLOCK_NOOVERWRITE appends, and
 /// D3DLOCK_DISCARD starts over, which declares the old contents dead.
 fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
-    const D3DLOCK_READONLY: u32 = 0x0010;
-    const D3DLOCK_NOOVERWRITE: u32 = 0x1000;
     const D3DLOCK_DISCARD: u32 = 0x2000;
     const D3DUSAGE_DYNAMIC: u32 = 0x200;
     if let Some(o) = lock().objects.get_mut(&this) {
@@ -2650,16 +2643,10 @@ fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
             o.discarded = true;
             o.locked.clear();
         }
-        // D3DPOOL_DEFAULT buffers locked without READONLY/DISCARD/NOOVERWRITE expose the full
-        // backing buffer so writes outside the locked range still take effect (Wine:
-        // dlls/d3d9/tests/visual.c test_map_partial_range). Dynamic ring-buffer locks using
-        // D3DLOCK_DISCARD or D3DLOCK_NOOVERWRITE must keep sub-range uploads so hot paths
-        // never re-upload entire vertex buffers.
-        if o.pool == D3DPOOL_DEFAULT
-            && flags & (D3DLOCK_READONLY | D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE) == 0
-        {
-            o.locked_default = true;
-        }
+        // Only the locked [offset, offset + size) range is uploaded on draw (matching main's
+        // upload budget; uploading whole buffers on partial locks causes extra GPU writes and
+        // WebGPU hazard submits). Writes outside the locked range (Wine:
+        // dlls/d3d9/tests/visual.c test_map_partial_range) are tracked as a separate ticket.
         let size = if size == 0 {
             o.size.saturating_sub(offset)
         } else {

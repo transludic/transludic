@@ -1565,9 +1565,10 @@ impl Gpu {
                         self.core.cur.ib = None;
                     }
                 }
-                if std::mem::take(&mut o.locked_default) {
-                    o.locked = vec![(0, o.size)];
-                }
+                // Only upload what this draw reads (`need`) of the ranges locked since. While
+                // the buffer stays mapped (`o.locks > 0`), keep `o.locked` intact so later draws
+                // under the same Lock see newly written vertices (Wine: dlls/d3d9/tests/visual.c
+                // test_draw_mapped_buffer).
                 let (lo, hi) = (
                     need.0.min(o.size),
                     need.0.saturating_add(need.1).min(o.size),
@@ -1610,9 +1611,6 @@ impl Gpu {
                 );
                 if o.locks == 0 {
                     o.locked.clear();
-                    o.locked_default = false;
-                } else if std::mem::take(&mut o.locked_default) {
-                    o.locked = vec![(0, o.size)];
                 }
                 o.discarded = false;
                 writes.push((0, o.size));
@@ -2916,6 +2914,66 @@ fn fog_param(st: &State) -> [f32; 4] {
     [fs, fe, fd, inv]
 }
 
+impl Gpu {
+    fn rotate_surfaces_inner(&mut self, ctx: &Context, st: &mut State, surfaces: &[u32]) {
+        if surfaces.len() < 2 {
+            return;
+        }
+        for &s in surfaces {
+            let _ = self.attachment(ctx, st, s);
+        }
+        if !surfaces.iter().all(|s| self.textures.contains_key(s)) {
+            return;
+        }
+        // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_gl_rotate
+        let Some(&first_id) = surfaces.first() else {
+            return;
+        };
+        let Some(first) = self.textures.remove(&first_id) else {
+            return;
+        };
+        let first_view = self.att_views.remove(&(first_id, 0, 0));
+        for pair in surfaces.windows(2) {
+            if let [dst, src] = *pair {
+                if let Some(next) = self.textures.remove(&src) {
+                    self.textures.insert(dst, next);
+                }
+                match self.att_views.remove(&(src, 0, 0)) {
+                    Some(v) => {
+                        self.att_views.insert((dst, 0, 0), v);
+                    }
+                    None => {
+                        self.att_views.remove(&(dst, 0, 0));
+                    }
+                }
+            }
+        }
+        if let Some(&last_id) = surfaces.last() {
+            self.textures.insert(last_id, first);
+            if let Some(v) = first_view {
+                self.att_views.insert((last_id, 0, 0), v);
+            } else {
+                self.att_views.remove(&(last_id, 0, 0));
+            }
+        }
+        self.core.cur.targets = None;
+    }
+
+    fn present_inner(&mut self, ctx: &Context, st: &mut State, backbuffer: u32) -> bool {
+        let Some((v, owner)) = self.attachment(ctx, st, backbuffer) else {
+            return false;
+        };
+        let t = &self.textures[&owner];
+        let (w, h) = (t.width, t.height);
+        self.core.flush_data();
+        self.core.emit(Op::Present, &[v, w, h]);
+        self.core.drawn.clear();
+        self.core.count_frame();
+        self.core.flush_run();
+        true
+    }
+}
+
 impl Backend for WebGpu {
     fn init(_thread: u32, width: u32, height: u32) {
         let mut g = GPU.lock().unwrap();
@@ -3246,18 +3304,11 @@ impl Backend for WebGpu {
         crate::user32::script::probe_present(|x, y| pixel_of(ctx, st, backbuffer, x, y));
         // Whether a frame went out: not with no GPU or no back buffer to show (issue 2557).
         let presented = with(|g| {
-            let Some((v, owner)) = g.attachment(ctx, st, backbuffer) else {
-                return false;
-            };
-            let t = &g.textures[&owner];
-            let (w, h) = (t.width, t.height);
-            g.core.flush_data();
-            g.core.emit(Op::Present, &[v, w, h]);
-            g.core.drawn.clear();
-            g.core.count_frame();
-            g.core.flush_run();
-            g.core.rec.send(true);
-            true
+            let ok = g.present_inner(ctx, st, backbuffer);
+            if ok {
+                g.core.rec.send(true);
+            }
+            ok
         })
         .unwrap_or(false);
         // In the browser the page shows the frame; natively `show` reads it back. A present
@@ -3273,46 +3324,7 @@ impl Backend for WebGpu {
         if surfaces.len() < 2 {
             return;
         }
-        with(|g| {
-            for &s in surfaces {
-                let _ = g.attachment(ctx, st, s);
-            }
-            if !surfaces.iter().all(|s| g.textures.contains_key(s)) {
-                return;
-            }
-            // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_rotate
-            let Some(&first_id) = surfaces.first() else {
-                return;
-            };
-            let Some(first) = g.textures.remove(&first_id) else {
-                return;
-            };
-            let first_view = g.att_views.remove(&(first_id, 0, 0));
-            for pair in surfaces.windows(2) {
-                if let [dst, src] = *pair {
-                    if let Some(next) = g.textures.remove(&src) {
-                        g.textures.insert(dst, next);
-                    }
-                    match g.att_views.remove(&(src, 0, 0)) {
-                        Some(v) => {
-                            g.att_views.insert((dst, 0, 0), v);
-                        }
-                        None => {
-                            g.att_views.remove(&(dst, 0, 0));
-                        }
-                    }
-                }
-            }
-            if let Some(&last_id) = surfaces.last() {
-                g.textures.insert(last_id, first);
-                if let Some(v) = first_view {
-                    g.att_views.insert((last_id, 0, 0), v);
-                } else {
-                    g.att_views.remove(&(last_id, 0, 0));
-                }
-            }
-            g.core.cur.targets = None;
-        });
+        with(|g| g.rotate_surfaces_inner(ctx, st, surfaces));
     }
 
     fn show(_ctx: &mut Context, frame: Frame) {
@@ -4182,5 +4194,121 @@ mod tests {
         let s5 = g.core.rec.recorded().len();
         g.texture(&ctx, &mut st, t1).expect("t1 unaffected");
         assert_eq!(count_writes(&g.core.rec.recorded()[s5..]), 0);
+    }
+
+    /// Z7 + Z22: Partial lock on a D3DPOOL_DEFAULT buffer uploads only the locked range,
+    /// not the entire buffer, and triggers no hazard submit when an earlier draw read a
+    /// disjoint range.
+    #[test]
+    fn partial_lock_default_buffer_uploads_only_locked_range() {
+        let mut ctx = crate::test_util::context_of(4 << 20);
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+
+        let vb = 0x9500_0200;
+        let addr = 0x10_2000u32;
+        ctx.memory.write::<[u8; 64]>(addr, [0x55u8; 64]);
+        st.objects.insert(
+            vb,
+            super::super::Object {
+                kind: Some(Kind::VertexBuffer),
+                pool: super::super::D3DPOOL_DEFAULT,
+                size: 64,
+                data: addr,
+                ..Default::default()
+            },
+        );
+
+        // First sync creates buffer and uploads 0..64; record draw reading 0..16.
+        let h = g
+            .sync_buffer(&ctx, &mut st, vb, false, (0, 16))
+            .expect("vb");
+        g.core.flush_data();
+        assert_eq!(
+            g.core.drawn.get(&h).map(Vec::as_slice),
+            Some(&[(0, 16)][..])
+        );
+
+        // Simulate a partial lock at offset 32, len 16 (flags = 0), then unlock.
+        {
+            let o = st.objects.get_mut(&vb).unwrap();
+            o.locked.push((32, 16));
+        }
+        let start = g.core.rec.recorded().len();
+        g.sync_buffer(&ctx, &mut st, vb, false, (0, 64))
+            .expect("vb partial");
+        g.core.flush_data();
+        let words = g.core.rec.recorded()[start..].to_vec();
+
+        // Expect exactly one Op::WriteBuffer (20) at offset 32, byte length 16, and no Submit (32).
+        let mut wb = Vec::new();
+        let mut submits = 0usize;
+        let mut i = 0usize;
+        while i < words.len() {
+            match words[i] {
+                20 => {
+                    // Op::WriteBuffer(buf, off, len, bytes...)
+                    let buf = words[i + 1];
+                    let off = words[i + 2];
+                    let blen = words[i + 3];
+                    wb.push((buf, off, blen));
+                    i = i.saturating_add(4 + (blen as usize).div_ceil(4));
+                }
+                32 => {
+                    submits += 1;
+                    i += 1;
+                }
+                other => panic!("unexpected opcode {other} in partial buffer upload"),
+            }
+        }
+        assert_eq!(wb, vec![(h, 32, 16)]);
+        assert_eq!(submits, 0);
+    }
+
+    /// Z22: Rotating swapchain surfaces swaps both texture storage and attachment views so
+    /// subsequent Present shows the rotated surface handle and invalidates cached targets.
+    #[test]
+    fn rotate_surfaces_presents_rotated_backbuffer_view() {
+        let ctx = crate::test_util::context_of(4 << 20);
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+
+        let (bb0, bb1) = (0x9500_0210, 0x9500_0211);
+        for h in [bb0, bb1] {
+            let mut s = super::super::surface(
+                64,
+                64,
+                fmt::A8R8G8B8,
+                super::super::D3DUSAGE_RENDERTARGET,
+                super::super::D3DPOOL_DEFAULT,
+                0,
+            );
+            s.kind = Some(Kind::Surface);
+            st.objects.insert(h, s);
+        }
+
+        let (v0_before, _) = g.attachment(&ctx, &mut st, bb0).expect("bb0");
+        let (v1_before, _) = g.attachment(&ctx, &mut st, bb1).expect("bb1");
+        assert_ne!(v0_before, v1_before);
+
+        // Present before rotate -> emits Op::Present with v0_before.
+        let s0 = g.core.rec.recorded().len();
+        assert!(g.present_inner(&ctx, &mut st, bb0));
+        let rec0 = g.core.rec.recorded()[s0..].to_vec();
+        assert_eq!(rec0, vec![Op::Present as u32, v0_before, 64, 64]);
+
+        // Rotate [bb0, bb1] -> bb0 now owns v1_before's texture/view, cur.targets cleared.
+        g.targets(&ctx, &mut st, [bb0, 0, 0, 0], 0);
+        assert!(g.core.cur.targets.is_some());
+        g.rotate_surfaces_inner(&ctx, &mut st, &[bb0, bb1]);
+        assert!(g.core.cur.targets.is_none());
+
+        // Present bb0 after rotate -> emits Op::Present with v1_before!
+        let s1 = g.core.rec.recorded().len();
+        assert!(g.present_inner(&ctx, &mut st, bb0));
+        let rec1 = g.core.rec.recorded()[s1..].to_vec();
+        assert_eq!(rec1, vec![Op::Present as u32, v1_before, 64, 64]);
     }
 }

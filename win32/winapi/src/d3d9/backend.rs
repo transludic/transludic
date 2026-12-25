@@ -2800,14 +2800,11 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 if std::mem::take(&mut o.discarded) {
                     unsafe { gl.buffer_data_size(target, o.size as i32, DYNAMIC_DRAW) };
                 }
-                if std::mem::take(&mut o.locked_default) {
-                    o.locked = vec![(0, o.size)];
-                }
                 // Only what this draw reads (`need`, offset and length) of the ranges locked
                 // since: a ring buffer is locked "to the end" (size 0) and filled a draw's
                 // worth at a time. While the buffer is still mapped (`o.locks > 0`), keep
                 // `o.locked` intact so subsequent draws under the same Lock upload newly written
-                // vertices (Wine: dlls/d3d9/tests/visual.c test_dynamic_vb).
+                // vertices (Wine: dlls/d3d9/tests/visual.c test_draw_mapped_buffer).
                 let (lo, hi) = (
                     need.0.min(o.size),
                     need.0.saturating_add(need.1).min(o.size),
@@ -2878,9 +2875,6 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 }
                 if o.locks == 0 {
                     o.locked.clear();
-                    o.locked_default = false;
-                } else if std::mem::take(&mut o.locked_default) {
-                    o.locked = vec![(0, o.size)];
                 }
                 o.discarded = false;
                 uploaded = bytes.len();

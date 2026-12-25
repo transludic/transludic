@@ -3,7 +3,7 @@
 use super::*;
 
 #[test]
-fn note_locked_sets_locked_default_only_for_unflagged_default_pool() {
+fn note_locked_records_only_locked_range_across_pools_and_flags() {
     const D3DLOCK_READONLY: u32 = 0x0010;
     const D3DLOCK_NOOVERWRITE: u32 = 0x1000;
     const D3DLOCK_DISCARD: u32 = 0x2000;
@@ -43,35 +43,26 @@ fn note_locked_sets_locked_default_only_for_unflagged_default_pool() {
     {
         let mut st = lock();
         let def = st.objects.get(&vb_def).unwrap();
-        assert!(def.locked_default);
+        assert!(!def.discarded);
         assert_eq!(def.locked, vec![(20, 4)]);
         assert_eq!(def.locks, 1);
 
         let man = st.objects.get(&vb_man).unwrap();
-        assert!(!man.locked_default);
+        assert!(!man.discarded);
         assert_eq!(man.locked, vec![(20, 4)]);
         assert_eq!(man.locks, 1);
 
         let disc = st.objects.get(&vb_dyn_discard).unwrap();
-        assert!(
-            !disc.locked_default,
-            "D3DLOCK_DISCARD must not set locked_default"
-        );
         assert!(disc.discarded);
         assert_eq!(disc.locked, vec![(0, 16)]);
 
         let noov = st.objects.get(&vb_dyn_nooverwrite).unwrap();
-        assert!(
-            !noov.locked_default,
-            "D3DLOCK_NOOVERWRITE must not set locked_default"
-        );
+        assert!(!noov.discarded);
         assert_eq!(noov.locked, vec![(16, 16)]);
 
         let ro = st.objects.get(&vb_def_readonly).unwrap();
-        assert!(
-            !ro.locked_default,
-            "D3DLOCK_READONLY must not set locked_default"
-        );
+        assert!(!ro.discarded);
+        assert_eq!(ro.locked, vec![(0, 16)]);
 
         for h in [
             vb_def,
