@@ -100,7 +100,8 @@ fn usage_and_type() {
     }
     for f in [D24S8, D24X8, D16, D32] {
         assert_eq!(check(DEPTHSTENCIL, SURFACE, f), S_OK, "{f}");
-        // Not sampled as Direct3D samples them (hardware shadow maps).
+        // Not sampled as Direct3D samples them (hardware shadow maps), and not plain surfaces.
+        assert_eq!(check(0, SURFACE, f), D3DERR_NOTAVAILABLE, "{f}");
         assert_eq!(check(DEPTHSTENCIL, TEXTURE, f), D3DERR_NOTAVAILABLE, "{f}");
         assert_eq!(check(0, TEXTURE, f), D3DERR_NOTAVAILABLE, "{f}");
         assert_eq!(check(RENDERTARGET, SURFACE, f), D3DERR_NOTAVAILABLE, "{f}");

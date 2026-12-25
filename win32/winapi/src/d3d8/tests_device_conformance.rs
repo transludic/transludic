@@ -226,6 +226,26 @@ fn image_surface_accepts_yuy2_and_unknown_format_preserves_out() {
                 D3DERR_INVALIDCALL
             );
             assert_eq!(ctx.memory.read::<u32>(OUT + 4), 0);
+            // Depth-stencil formats are rejected both by CheckDeviceFormat(SURFACE, 0) and
+            // CreateImageSurface (consistent with d3d8/tests/device.c test_resource_format).
+            assert_eq!(
+                IDirect3D8::CheckDeviceFormat(
+                    &mut ctx,
+                    0,
+                    0,
+                    1,
+                    D3DFMT_X8R8G8B8,
+                    0,
+                    1,
+                    75, // D3DFMT_D24S8
+                ),
+                crate::d3d9::D3DERR_NOTAVAILABLE
+            );
+            assert_eq!(
+                IDirect3DDevice8::CreateImageSurface(&mut ctx, dev, 16, 16, 75, OUT + 4),
+                D3DERR_INVALIDCALL
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT + 4), 0);
         },
     );
 }

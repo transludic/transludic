@@ -1987,7 +1987,9 @@ fn texture_format_valid(
         return false;
     }
     let webgpu = backend::webgpu();
-    if rtype != D3DRTYPE_SURFACE && format_caps(format, webgpu).is_some_and(|c| c.depth_stencil) {
+    if format_caps(format, webgpu).is_some_and(|c| c.depth_stencil)
+        && (rtype != D3DRTYPE_SURFACE || usage & D3DUSAGE_DEPTHSTENCIL == 0)
+    {
         return false;
     }
     if pool != D3DPOOL_SCRATCH {
@@ -4111,7 +4113,12 @@ fn check_format(
     let Some(c) = format_caps(format, webgpu) else {
         return D3DERR_NOTAVAILABLE;
     };
-    // A plain surface (no usage) only needs to be blittable: any known format.
+    // Depth-stencil formats are not supported as plain surfaces without D3DUSAGE_DEPTHSTENCIL
+    // (Wine: dlls/d3d9/tests/device.c & dlls/d3d8/tests/device.c test_resource_format).
+    if rtype == SURFACE && !ds && c.depth_stencil {
+        return D3DERR_NOTAVAILABLE;
+    }
+    // A plain surface (no usage) only needs to be blittable: any non-depth known format.
     let need = [
         (sampled, c.texture),
         (rt, c.render_target),
