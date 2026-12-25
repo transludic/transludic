@@ -426,6 +426,17 @@ pub fn GetDIBColorTable(
     n
 }
 
+/// Wine: dlls/gdi32/objects.c GetColorSpace (stub returning 0; ICM color spaces are not
+/// implemented here).
+#[win32_derive::dllexport]
+pub fn GetColorSpace(_ctx: &mut Context, _hdc: HDC) -> u32 {
+    crate::faked::faked!(
+        "gdi32",
+        "GetColorSpace: ICM color spaces are not implemented, returning NULL"
+    );
+    0
+}
+
 #[cfg(test)]
 #[path = "pixel_tests.rs"]
 mod pixel_tests;
