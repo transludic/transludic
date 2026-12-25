@@ -1823,28 +1823,38 @@ mod plock {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn wake_one() {
-        unsafe {
-            let _ = macos_ulock::__ulock_wake(
-                macos_ulock::UL_COMPARE_AND_WAIT | macos_ulock::ULF_NO_ERRNO,
-                WORD.as_ptr().cast::<std::ffi::c_void>(),
-                0,
-            );
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    pub(super) fn retry_eintr(mut f: impl FnMut() -> i32) -> i32 {
+        loop {
+            let r = f();
+            if r != -libc::EINTR {
+                return r;
+            }
         }
     }
 
     #[cfg(target_os = "macos")]
+    fn wake_one() {
+        let _ = retry_eintr(|| unsafe {
+            macos_ulock::__ulock_wake(
+                macos_ulock::UL_COMPARE_AND_WAIT | macos_ulock::ULF_NO_ERRNO,
+                WORD.as_ptr().cast::<std::ffi::c_void>(),
+                0,
+            )
+        });
+    }
+
+    #[cfg(target_os = "macos")]
     fn wake_all() {
-        unsafe {
-            let _ = macos_ulock::__ulock_wake(
+        let _ = retry_eintr(|| unsafe {
+            macos_ulock::__ulock_wake(
                 macos_ulock::UL_COMPARE_AND_WAIT
                     | macos_ulock::ULF_WAKE_ALL
                     | macos_ulock::ULF_NO_ERRNO,
                 WORD.as_ptr().cast::<std::ffi::c_void>(),
                 0,
-            );
-        }
+            )
+        });
     }
 
     #[cfg(target_family = "wasm")]
@@ -2600,6 +2610,27 @@ mod tests {
         assert_eq!(turn.serving, a);
         turn.retire(a);
         assert_eq!(turn.serving, b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ulock_wake_retries_on_eintr() {
+        let mut calls = 0;
+        let rc = super::plock::retry_eintr(|| {
+            calls += 1;
+            if calls < 3 { -libc::EINTR } else { 0 }
+        });
+        assert_eq!(rc, 0);
+        assert_eq!(calls, 3);
+
+        // Non-EINTR errors (e.g. -ENOENT when no waiter is parked) stop immediately.
+        let mut err_calls = 0;
+        let rc = super::plock::retry_eintr(|| {
+            err_calls += 1;
+            -libc::ENOENT
+        });
+        assert_eq!(rc, -libc::ENOENT);
+        assert_eq!(err_calls, 1);
     }
 }
 
