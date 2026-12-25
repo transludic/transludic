@@ -407,3 +407,176 @@ fn drawdib_update_uses_owned_frame_copy_and_failed_begin_ends_session() {
         },
     );
 }
+
+#[test]
+fn drawdib_rejects_huge_headers_and_reuses_or_frees_frame_buffer() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::drawdib_rejects_huge_headers_and_reuses_or_frees_frame_buffer"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+
+            let hdc = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
+            write_bmi32(ctx, BUF, 16, 12, 0, 0);
+            let dib =
+                gdi32::CreateDIBSection(ctx, hdc, Ptr::new(BUF), 0, Ptr::new(BUF + 0x100), 0, 0);
+            assert!(!dib.is_null());
+            gdi32::SelectObject(ctx, hdc, dib);
+            let dst_bits = ctx.memory.read::<u32>(BUF + 0x100);
+
+            let hdd = DrawDibOpen(ctx);
+            assert_ne!(hdd, 0);
+
+            // AA5: huge/damaged headers (>= 2 GiB or 32-bit overflow) must return FALSE cleanly
+            // without panicking or aborting in DrawDibBegin or DrawDibDraw.
+            for (w, h) in [
+                (20_000, 30_000), // 2.4 GB at 32bpp (> 2 GiB, < 4 GiB)
+                (16_384, 32_768), // 2.0 GiB exact
+                (65_536, 65_536), // 16 GiB (> 4 GiB)
+            ] {
+                write_bmi32(ctx, SRC_BMI, w, h, 0, 0);
+                assert!(
+                    !DrawDibBegin(ctx, hdd, hdc.to_raw(), 16, 12, SRC_BMI, w, h, 0),
+                    "DrawDibBegin should refuse {w}x{h} 32bpp"
+                );
+                assert!(
+                    !DrawDibDraw(
+                        ctx,
+                        hdd,
+                        hdc.to_raw(),
+                        0,
+                        0,
+                        16,
+                        12,
+                        SRC_BMI,
+                        SRC_BITS,
+                        0,
+                        0,
+                        w,
+                        h,
+                        0
+                    ),
+                    "DrawDibDraw should refuse {w}x{h} 32bpp"
+                );
+            }
+
+            // AA14: DrawDibBegin does not pre-allocate saved_bits; subsequent same-size frames
+            // reuse the existing buffer allocation; DrawDibEnd frees its capacity.
+            write_bmi32(ctx, SRC_BMI, 16, 6, 0, 0);
+            assert!(DrawDibBegin(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                16,
+                6,
+                SRC_BMI,
+                16,
+                6,
+                0
+            ));
+            assert_eq!(
+                drawdib_lock()
+                    .entries
+                    .get(&hdd)
+                    .map(|e| e.saved_bits.capacity()),
+                Some(0),
+                "DrawDibBegin must not eagerly allocate saved_bits"
+            );
+
+            let frame1 = vec![0x44u8; 16 * 6 * 4];
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                SRC_BITS,
+                &frame1
+            ));
+            assert!(DrawDibDraw(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                0,
+                0,
+                16,
+                6,
+                SRC_BMI,
+                SRC_BITS,
+                0,
+                0,
+                16,
+                6,
+                0
+            ));
+            let ptr1 = drawdib_lock()
+                .entries
+                .get(&hdd)
+                .map(|e| e.saved_bits.as_ptr() as usize);
+            let frame2 = vec![0x77u8; 16 * 6 * 4];
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                SRC_BITS,
+                &frame2
+            ));
+            assert!(DrawDibDraw(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                0,
+                0,
+                16,
+                6,
+                SRC_BMI,
+                SRC_BITS,
+                0,
+                0,
+                16,
+                6,
+                0
+            ));
+            let ptr2 = drawdib_lock()
+                .entries
+                .get(&hdd)
+                .map(|e| e.saved_bits.as_ptr() as usize);
+            assert_eq!(ptr1, ptr2, "same-size DrawDibDraw must reuse saved_bits");
+
+            // DDF_UPDATE stages directly into guest memory and paints frame2 (0x77).
+            let ff = vec![0xffu8; 16 * 12 * 4];
+            assert!(crate::guest::write_bytes(&mut ctx.memory, dst_bits, &ff));
+            assert!(DrawDibDraw(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                DDF_UPDATE
+            ));
+            let out = crate::guest::bytes(&ctx.memory, dst_bits, 16 * 12 * 4).unwrap();
+            assert!(
+                out.get(6 * 64..)
+                    .is_some_and(|s| s.iter().all(|&b| b == 0x77))
+            );
+
+            // DrawDibEnd frees the buffer capacity (Vec::new()).
+            assert!(DrawDibEnd(ctx, hdd));
+            assert_eq!(
+                drawdib_lock()
+                    .entries
+                    .get(&hdd)
+                    .map(|e| (e.saved_bmi.capacity(), e.saved_bits.capacity())),
+                Some((0, 0)),
+                "DrawDibEnd must release saved_bmi and saved_bits capacity"
+            );
+
+            assert!(DrawDibClose(ctx, hdd));
+        },
+    );
+}
