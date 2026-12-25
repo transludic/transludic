@@ -374,16 +374,13 @@ pub(super) fn num_from_parse_num(np: &NumParse, target_vt: u16) -> Result<u64, u
             let mut ul64: u64 = 0;
             for &d in np.digits.get(..whole_digits).unwrap_or(&[]) {
                 let d64 = u64::from(d);
-                if ul64 > u64::MAX / 10 || (ul64 == u64::MAX / 10 && d64 > u64::MAX % 10) {
-                    return Err(DISP_E_OVERFLOW);
-                }
-                ul64 = ul64.wrapping_mul(10).wrapping_add(d64);
+                ul64 = ul64
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(d64))
+                    .ok_or(DISP_E_OVERFLOW)?;
             }
             for _ in 0..multiplier10 {
-                if ul64 > u64::MAX / 10 {
-                    return Err(DISP_E_OVERFLOW);
-                }
-                ul64 = ul64.wrapping_mul(10);
+                ul64 = ul64.checked_mul(10).ok_or(DISP_E_OVERFLOW)?;
             }
             // Round fractional part with round-half-to-even (Dutch rounding, Wine variant.c:2218).
             // Only when divisor10 == frac_digits is digits[whole_digits] the tenths place;
