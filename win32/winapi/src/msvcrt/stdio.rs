@@ -486,6 +486,15 @@ pub(super) enum FileOut {
     File(u32),
 }
 
+/// Whether `out` is open in text mode (false for binary streams).
+pub(super) fn is_text_out(ctx: &mut Context, out: &FileOut) -> bool {
+    let file = match *out {
+        FileOut::Stdout => iob(ctx).wrapping_add(file_size(ctx)),
+        FileOut::File(f) => f,
+    };
+    text_stream(ctx, file)
+}
+
 pub(super) fn write_out(ctx: &mut Context, out: FileOut, data: &[u8]) -> Result<(), ()> {
     let file = match out {
         FileOut::Stdout => iob(ctx) + file_size(ctx),
@@ -1692,6 +1701,14 @@ pub fn _open(ctx: &mut Context, path: u32, oflag: i32, pmode: i32) -> i32 {
     sopen(ctx, &p, oflag, 0x40, pmode)
 }
 
+/// _creat(path, pmode): equivalent to _open(path, _O_CREAT | _O_TRUNC | _O_RDWR, pmode).
+// C / MSDN: _creat
+// Wine: dlls/msvcrt/file.c _creat
+#[win32_derive::dllexport(cdecl)]
+pub fn _creat(ctx: &mut Context, path: u32, pmode: i32) -> i32 {
+    _open(ctx, path, O_CREAT | O_TRUNC | O_RDWR, pmode)
+}
+
 // Wine: dlls/msvcrt/file.c _wopen (_wsopen_dispatch with _SH_DENYNO).
 #[win32_derive::dllexport(cdecl)]
 pub fn _wopen(ctx: &mut Context, path: u32, oflag: i32, pmode: i32) -> i32 {
@@ -1784,6 +1801,14 @@ pub fn _eof(_ctx: &mut Context, fd: i32) -> i32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn _tell(ctx: &mut Context, fd: i32) -> i32 {
     _lseek(ctx, fd, 0, 1)
+}
+
+/// _telli64: _lseeki64(fd, 0, SEEK_CUR).
+// C / MSDN: _telli64
+// Wine: dlls/msvcrt/file.c _telli64
+#[win32_derive::dllexport(cdecl)]
+pub fn _telli64(ctx: &mut Context, fd: i32) -> i64 {
+    _lseeki64(ctx, fd, 0, 0, 1)
 }
 
 /// _lseeki64: _lseek with a 64-bit offset and result.

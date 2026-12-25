@@ -80,6 +80,8 @@ struct Lb {
     captured: bool,
     caret_on: bool,
     redraw: bool,
+    /// Wine: LBS_DISPLAYCHANGED — display changed while WM_SETREDRAW(FALSE) was active.
+    dirty: bool,
     tabs: Vec<i32>,
     /// LB_INITSTORAGE's reserved item count (Wine: items_size, LB_ARRAY_GRANULARITY steps).
     reserved: i32,
@@ -88,12 +90,13 @@ struct Lb {
     combo: u32,
 }
 
-thread_local! {
-    static LISTBOXES: std::cell::RefCell<HashMap<u32, Lb>> = std::cell::RefCell::new(HashMap::new());
-}
+static LISTBOXES: std::sync::Mutex<Option<HashMap<u32, Lb>>> = std::sync::Mutex::new(None);
 
 fn with<R>(hwnd: u32, f: impl FnOnce(&mut Lb) -> R) -> Option<R> {
-    LISTBOXES.with(|m| m.borrow_mut().get_mut(&hwnd).map(f))
+    let mut guard = LISTBOXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.as_mut().and_then(|m| m.get_mut(&hwnd).map(f))
 }
 
 impl Lb {
@@ -270,6 +273,42 @@ impl Lb {
         self.count().saturating_sub(self.page_size(hwnd)).max(0)
     }
 
+    /// Sync the window's scroll bars with the list's count, page size and top index.
+    /// For `LBS_MULTICOLUMN`, update `SB_HORZ` in columns and reset `SB_VERT` to 0..0.
+    // Wine: dlls/user32/listbox.c LISTBOX_UpdateScroll
+    fn update_vscroll(&self, hwnd: u32) {
+        const WS_HSCROLL: u32 = 0x0010_0000;
+        const WS_VSCROLL: u32 = 0x0020_0000;
+        const SB_HORZ: i32 = 0;
+        const SB_VERT: i32 = 1;
+        if !self.redraw {
+            return;
+        }
+        if self.style & LBS_MULTICOLUMN != 0 {
+            let (per, cols) = self.columns(hwnd);
+            if self.style & WS_HSCROLL != 0 {
+                let max = self
+                    .count()
+                    .saturating_sub(1)
+                    .max(0)
+                    .checked_div(per)
+                    .unwrap_or(0);
+                let pos = self.top.max(0).checked_div(per).unwrap_or(0);
+                super::mfc::update_scroll_bar(hwnd, SB_HORZ, 0, max, cols.max(1) as u32, pos);
+            }
+            if self.style & WS_VSCROLL != 0 {
+                super::mfc::update_scroll_bar(hwnd, SB_VERT, 0, 0, 0, 0);
+            }
+            return;
+        }
+        if self.style & WS_VSCROLL == 0 {
+            return;
+        }
+        let max = self.count().saturating_sub(1).max(0);
+        let page = self.page_size(hwnd).max(0) as u32;
+        super::mfc::update_scroll_bar(hwnd, SB_VERT, 0, max, page, self.top);
+    }
+
     fn set_top(&mut self, hwnd: u32, i: i32) {
         let mut i = i.min(self.max_top(hwnd)).max(0);
         if self.style & LBS_MULTICOLUMN != 0 {
@@ -277,6 +316,7 @@ impl Lb {
             i = i.saturating_sub(i.rem_euclid(per));
         }
         self.top = i;
+        self.update_vscroll(hwnd);
     }
 
     /// Scroll so item `i` is visible. Wine: LISTBOX_MakeItemVisible.
@@ -624,7 +664,11 @@ fn create(ctx: &mut Context, hwnd: u32) {
         );
         lb.item_height = (mis[4] as i32).max(1);
     }
-    LISTBOXES.with(|m| m.borrow_mut().insert(hwnd, lb));
+    LISTBOXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(hwnd, lb);
 }
 
 /// Add an item at `at` (-1: the end; None: sorted), sending WM_MEASUREITEM for a variable
@@ -648,11 +692,20 @@ fn insert(ctx: &mut Context, hwnd: u32, at: Option<i32>, l: u32, wide: bool) -> 
         Some(-1) => None,
         Some(i) => Some(i),
         None if sorted => {
-            let Some(lb) = LISTBOXES.with(|m| m.borrow_mut().remove(&hwnd)) else {
+            let Some(lb) = LISTBOXES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+                .and_then(|m| m.remove(&hwnd))
+            else {
                 return LB_ERR;
             };
             let p = lb.sorted_pos(ctx, hwnd, &text, data);
-            LISTBOXES.with(|m| m.borrow_mut().insert(hwnd, lb));
+            LISTBOXES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(HashMap::new)
+                .insert(hwnd, lb);
             Some(p)
         }
         None => None,
@@ -680,6 +733,7 @@ fn insert(ctx: &mut Context, hwnd: u32, at: Option<i32>, l: u32, wide: bool) -> 
         if lb.focus >= index && lb.count() > 1 {
             lb.focus = lb.focus.saturating_add(1);
         }
+        lb.update_vscroll(hwnd);
         Some((index, lb.variable(), lb.item_height))
     })
     .flatten() else {
@@ -810,12 +864,22 @@ fn reset(ctx: &mut Context, hwnd: u32) {
         lb.selected = -1;
         lb.focus = 0;
         lb.anchor = -1;
+        lb.update_vscroll(hwnd);
     });
     invalidate(ctx, hwnd);
 }
 
 fn invalidate(ctx: &mut Context, hwnd: u32) {
-    if with(hwnd, |lb| lb.redraw).unwrap_or(false) {
+    let should_inv = with(hwnd, |lb| {
+        if lb.redraw {
+            true
+        } else {
+            lb.dirty = true;
+            false
+        }
+    })
+    .unwrap_or(false);
+    if should_inv {
         super::InvalidateRect(ctx, HWND::from_raw(hwnd), crate::Ptr::new(0), true);
     }
 }
@@ -1209,7 +1273,13 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
                 combo::list_gone(combo, hwnd);
             }
             reset(ctx, hwnd);
-            LISTBOXES.with(|m| m.borrow_mut().remove(&hwnd));
+            if let Some(m) = LISTBOXES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                m.remove(&hwnd);
+            }
             controls::def(ctx, hwnd, msg, w, l, wide)
         }
         0x180 => insert(ctx, hwnd, None, l, wide), // LB_ADDSTRING
@@ -1261,12 +1331,23 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             r
         }
         0x186 => {
-            // LB_SETCURSEL
+            // LB_SETCURSEL (Wine: dlls/user32/listbox.c LB_SETCURSEL; Windows also allows
+            // programmatic selection on LBS_NOSEL and returns the selected index).
             let r = with(hwnd, |lb| {
                 if lb.multi() {
                     return LB_ERR;
                 }
-                if lb.valid(ix) && lb.style & LBS_NOSEL == 0 {
+                if lb.style & LBS_NOSEL != 0 {
+                    if ix < -1 || ix >= lb.count() {
+                        return LB_ERR;
+                    }
+                    lb.selected = ix;
+                    if lb.valid(ix) {
+                        lb.make_visible(hwnd, ix);
+                    }
+                    return ix as u32;
+                }
+                if lb.valid(ix) {
                     lb.focus = ix;
                     lb.make_visible(hwnd, ix);
                 }
@@ -1398,7 +1479,10 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             0
         }
         0x195 => {
-            with(hwnd, |lb| lb.column_width = (w as i32).max(1));
+            with(hwnd, |lb| {
+                lb.column_width = (w as i32).max(1);
+                lb.update_vscroll(hwnd);
+            });
             LB_OKAY
         }
         0x197 => {
@@ -1619,10 +1703,29 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         }
         0x31 => with(hwnd, |lb| lb.font).unwrap_or(0), // WM_GETFONT
         0x0b => {
-            // WM_SETREDRAW
-            with(hwnd, |lb| lb.redraw = w != 0);
+            // WM_SETREDRAW (Wine: dlls/user32/listbox.c LISTBOX_SetRedraw)
             if w != 0 {
-                invalidate(ctx, hwnd);
+                let need_inv = with(hwnd, |lb| {
+                    if lb.redraw {
+                        return false;
+                    }
+                    lb.redraw = true;
+                    let dirty = std::mem::take(&mut lb.dirty);
+                    if dirty {
+                        let max_top = lb.max_top(hwnd);
+                        if lb.top > max_top {
+                            lb.top = max_top;
+                        }
+                    }
+                    lb.update_vscroll(hwnd);
+                    dirty
+                })
+                .unwrap_or(false);
+                if need_inv {
+                    super::InvalidateRect(ctx, HWND::from_raw(hwnd), crate::Ptr::new(0), true);
+                }
+            } else {
+                with(hwnd, |lb| lb.redraw = false);
             }
             0
         }

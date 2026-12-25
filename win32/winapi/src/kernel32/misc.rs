@@ -363,6 +363,17 @@ pub(crate) fn virtual_alloc_ex(
         kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
         return 0;
     }
+    // A commit inside an anonymous (paging-file) mapped view must use a protection compatible
+    // with the view's mapped protection and updates the committed pages' protection.
+    if commit_in_view
+        && _flAllocationType & super::vprot::MEM_COMMIT != 0
+        && super::vista::view_of(lpAddress.addr).is_some()
+        && let Err(e) =
+            super::system::commit_shared_view(&ctx.memory, lpAddress.addr, dwSize, flProtect)
+    {
+        kernel32::set_last_error(e);
+        return 0;
+    }
     let addr = if lpAddress.addr != 0 {
         // One lock from the check to the reservation: another thread's allocation can't land
         // between them.

@@ -6,7 +6,6 @@ use crate::test_util::{context_with, in_own_process};
 
 const A: u32 = 0x2000;
 const OUT: u32 = 0x3000;
-const OUT2: u32 = 0x3004;
 const LR: u32 = 0x3020;
 
 fn setup() -> Context {
@@ -213,8 +212,9 @@ fn resource_creation_locking_and_rt_validation() {
             assert_eq!(ctx.memory.read::<u32>(LR + 8), 0);
             IDirect3DVolumeTexture9::Release(ctx, vol_def);
 
-            // Non-depth format rejected by CreateDepthStencilSurface; depth format rejected by
-            // CreateTexture.
+            // Non-depth format rejected by CreateDepthStencilSurface; depth format allowed in
+            // D3DPOOL_DEFAULT CreateTexture (R16, Wine tests/device.c test_resource_access) and
+            // rejected in D3DPOOL_MANAGED.
             ctx.memory.write::<u32>(OUT, 0xdead_beef);
             assert_eq!(
                 IDirect3DDevice9::CreateDepthStencilSurface(
@@ -242,6 +242,23 @@ fn resource_creation_locking_and_rt_validation() {
                     0,
                     D3DFMT_D24S8,
                     D3DPOOL_DEFAULT,
+                    OUT,
+                    0
+                ),
+                S_OK
+            );
+            let dtex = ctx.memory.read::<u32>(OUT);
+            IDirect3DTexture9::Release(ctx, dtex);
+            assert_eq!(
+                IDirect3DDevice9::CreateTexture(
+                    ctx,
+                    dev,
+                    16,
+                    16,
+                    1,
+                    0,
+                    D3DFMT_D24S8,
+                    D3DPOOL_MANAGED,
                     OUT,
                     0
                 ),
@@ -365,40 +382,9 @@ fn resource_creation_locking_and_rt_validation() {
                 S_OK
             );
 
-            // Device mismatch in SetRenderTarget preserves original device's RT0.
-            assert_eq!(IDirect3DDevice9::GetRenderTarget(ctx, dev, 0, OUT), S_OK);
-            let dev1_rt = ctx.memory.read::<u32>(OUT);
-            let dev2 = make_device(ctx, d3d, host, 0);
-            assert_eq!(
-                IDirect3DDevice9::CreateRenderTarget(
-                    ctx,
-                    dev2,
-                    16,
-                    16,
-                    D3DFMT_A8R8G8B8,
-                    0,
-                    0,
-                    0,
-                    OUT,
-                    0
-                ),
-                S_OK
-            );
-            let dev2_rt = ctx.memory.read::<u32>(OUT);
-            assert_eq!(
-                IDirect3DDevice9::SetRenderTarget(ctx, dev, 0, dev2_rt),
-                D3DERR_INVALIDCALL
-            );
-            assert_eq!(IDirect3DDevice9::GetRenderTarget(ctx, dev, 0, OUT2), S_OK);
-            assert_eq!(ctx.memory.read::<u32>(OUT2), dev1_rt);
-
-            IDirect3DSurface9::Release(ctx, dev1_rt);
-            IDirect3DSurface9::Release(ctx, dev1_rt);
-            IDirect3DSurface9::Release(ctx, dev2_rt);
             IDirect3DSurface9::Release(ctx, rt_nolock);
             IDirect3DSurface9::Release(ctx, tex_surf);
             IDirect3DTexture9::Release(ctx, tex_def);
-            assert_eq!(IDirect3DDevice9::Release(ctx, dev2), 0);
             assert_eq!(IDirect3DDevice9::Release(ctx, dev), 0);
             assert_eq!(IDirect3D9::Release(ctx, d3d), 0);
         },

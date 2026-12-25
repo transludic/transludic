@@ -35,8 +35,8 @@ fn qi_ddraw_and_surface_versions() {
             let dd1 = ctx.memory.read::<u32>(OUT);
             assert_ne!(dd1, 0);
 
-            // QueryInterface for IDirectDraw2, IDirectDraw4, IDirectDraw7 gives distinct pointers
-            // each with refcount 1.
+            // QueryInterface for IDirectDraw2 and IDirectDraw4 gives distinct pointers each with
+            // refcount 1; IDirectDraw7 is refused because d3d6 has no IDirect3D7 (C25).
             write_iid(ctx, "IID_IDirectDraw2");
             assert_eq!(IDirectDraw::QueryInterface(ctx, dd1, IID_BUF, OUT), DD_OK);
             let dd2 = ctx.memory.read::<u32>(OUT);
@@ -50,11 +50,11 @@ fn qi_ddraw_and_surface_versions() {
             assert_ne!(dd4, dd2);
 
             write_iid(ctx, "IID_IDirectDraw7");
-            assert_eq!(IDirectDraw::QueryInterface(ctx, dd1, IID_BUF, OUT), DD_OK);
-            let dd7 = ctx.memory.read::<u32>(OUT);
-            assert_ne!(dd7, 0);
-            assert_ne!(dd7, dd4);
-            assert_ne!(dd7, dd2);
+            assert_eq!(
+                IDirectDraw::QueryInterface(ctx, dd1, IID_BUF, OUT),
+                E_NOINTERFACE
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0);
 
             // NULL riid returns DDERR_INVALIDPARAMS and clears out.
             ctx.memory.write::<u32>(OUT, 0xdead_beef);
@@ -99,7 +99,6 @@ fn qi_ddraw_and_surface_versions() {
 
             // Release all interfaces cleanly.
             assert_eq!(IDirectDrawSurface4::Release(ctx, s1), 0);
-            assert_eq!(IDirectDraw4::Release(ctx, dd7), 0);
             assert_eq!(IDirectDraw4::Release(ctx, dd4), 0);
             assert_eq!(IDirectDraw4::Release(ctx, dd2), 0);
             assert_eq!(IDirectDraw::Release(ctx, dd1), 0);

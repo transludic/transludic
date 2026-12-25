@@ -134,18 +134,9 @@ fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
             }
         }
         IID_IDIRECTDRAW4 => dd4,
-        IID_IDIRECTDRAW7 => {
-            let have = lock().ddraw7;
-            if have != 0 {
-                have
-            } else {
-                let p = IDirectDraw4::new(ctx);
-                let mut st = lock();
-                st.ddraw7 = p;
-                st.refs.insert(p, 0);
-                p
-            }
-        }
+        // d3d6 implements DirectX 6 (IDirect3D3) without IDirect3D7; refuse IDirectDraw7
+        // (via the fallback's faked::qi_refused) so callers probing from DirectDrawCreate fall
+        // back to DX6 instead of taking a DX7 path with no 3D device.
         IID_IDIRECT3D3 => {
             let have = lock().d3d3;
             if have != 0 {
@@ -214,10 +205,10 @@ fn set_display_mode(ctx: &mut Context, this: u32, w: u32, h: u32, bpp: u32) -> u
     DD_OK
 }
 
-/// The DirectDraw object an IDirectDraw/2/4/7 pointer belongs to: `ddraw1` for the first
+/// The DirectDraw object an IDirectDraw/2/4 pointer belongs to: `ddraw1` for the first
 /// object's interfaces, else the pointer (one of `more_ddraws`).
 fn object_of(st: &State, this: u32) -> u32 {
-    if this != 0 && (this == st.ddraw2 || this == st.ddraw4 || this == st.ddraw7) {
+    if this != 0 && (this == st.ddraw2 || this == st.ddraw4) {
         st.ddraw1
     } else {
         this
@@ -277,10 +268,7 @@ fn ddraw_release(ctx: &mut Context, this: u32) -> u32 {
         let obj = object_of(&st, this);
         let gone = left == 0
             && (obj != st.ddraw1
-                || (refs(st.ddraw1) == 0
-                    && refs(st.ddraw2) == 0
-                    && refs(st.ddraw4) == 0
-                    && refs(st.ddraw7) == 0));
+                || (refs(st.ddraw1) == 0 && refs(st.ddraw2) == 0 && refs(st.ddraw4) == 0));
         if !gone {
             return left;
         }
@@ -1432,9 +1420,9 @@ pub mod IDirectDrawSurface4 {
             if t.flip_next == a {
                 return DDERR_SURFACEALREADYATTACHED;
             }
-            let a_linked = x.flip_next != 0
-                || !x.attached.is_empty()
-                || lock().surfaces.values().any(|y| y.attached.contains(&a));
+            // Wine: dlls/ddraw/surface.c ddraw_surface_attach_surface: only reject if `a` is
+            // already linked in a flip chain, not for generic attachments like a Z-buffer.
+            let a_linked = x.flip_next != 0 || lock().surfaces.values().any(|y| y.flip_next == a);
             if a_linked || (x.width, x.height) != (t.width, t.height) || x.format != t.format {
                 return DDERR_CANNOTATTACHSURFACE;
             }

@@ -65,6 +65,22 @@ pub fn free(ctx: &mut Context, p: u32) {
     release(ctx, p);
 }
 
+/// _get_heap_handle: returns the CRT heap handle, distinct from GetProcessHeap()
+/// (MSDN: _get_heap_handle; msvcrt tests heap.c:512).
+// Wine: dlls/msvcrt/heap.c _get_heap_handle
+#[win32_derive::dllexport(cdecl)]
+pub fn _get_heap_handle(ctx: &mut Context) -> u32 {
+    if let Some(&h) = super::state().blocks.get("crt_heap") {
+        return h;
+    }
+    let mut h = kernel32::HeapCreate(ctx, 0, 0x1000, 0);
+    if h == 0 {
+        h = super::galloc(ctx, 16);
+    }
+    super::state().blocks.insert("crt_heap", h);
+    h
+}
+
 /// msvcrt: realloc(p, 0) frees p and returns NULL.
 #[win32_derive::dllexport(cdecl)]
 pub fn realloc(ctx: &mut Context, p: u32, size: u32) -> u32 {

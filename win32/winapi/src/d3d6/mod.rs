@@ -45,6 +45,8 @@ mod tests_batch_a;
 #[cfg(test)]
 mod tests_create_caps;
 #[cfg(test)]
+mod tests_ddraw7_refused;
+#[cfg(test)]
 mod tests_detach_implicit;
 #[cfg(test)]
 mod tests_device3_states;
@@ -61,6 +63,8 @@ mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_flip_chain;
 #[cfg(test)]
+mod tests_flip_chain_cleanup;
+#[cfg(test)]
 mod tests_flip_review;
 #[cfg(test)]
 mod tests_flip_rotate;
@@ -73,9 +77,13 @@ mod tests_legacy_lighting;
 #[cfg(test)]
 mod tests_manual_flip;
 #[cfg(test)]
+mod tests_manual_flip_zbuffer;
+#[cfg(test)]
 mod tests_mip_sublevel_caps;
 #[cfg(test)]
 mod tests_mipmap_clipper;
+#[cfg(test)]
+mod tests_nonsquare_mipcount;
 #[cfg(test)]
 mod tests_process_vertices;
 #[cfg(test)]
@@ -346,12 +354,11 @@ pub struct Vb {
 
 #[derive(Default)]
 pub struct State {
-    /// IDirectDraw, IDirectDraw2, IDirectDraw4, IDirectDraw7, IDirect3D3 and IDirect3DDevice3
+    /// IDirectDraw, IDirectDraw2, IDirectDraw4, IDirect3D3 and IDirect3DDevice3
     /// interface pointers (one DirectDraw object; 0 until made), and the references held on each.
     pub ddraw1: u32,
     pub ddraw2: u32,
     pub ddraw4: u32,
-    pub ddraw7: u32,
     pub d3d3: u32,
     pub device: u32,
     /// The surface interface the device renders to, holding a reference on it (Wine:
@@ -922,13 +929,18 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
         if caps & DDSCAPS_TEXTURE != 0 && caps & DDSCAPS_MIPMAP != 0 && caps & DDSCAPS_COMPLEX != 0
         {
             // Wine: dlls/ddraw/surface.c ddraw_surface_create: without DDSCAPS_COMPLEX a mipmap
-            // surface has 1 level; with DDSCAPS_COMPLEX the default mip count stops when either
-            // dimension reaches 1 (ddraw2.c:7687-7690: 128x32 -> 6 levels).
-            let full = 32u32.saturating_sub(w.min(h).max(1).leading_zeros()).max(1);
+            // surface has 1 level; with DDSCAPS_COMPLEX, an explicit DDSD_MIPMAPCOUNT is clamped
+            // by the larger side (w.max(h)), while the default stops when either side reaches 1
+            // (w.min(h); ddraw2.c:7687-7690: 128x32 -> 6 levels).
             if flags & DDSD_MIPMAPCOUNT != 0 {
-                mip_count.clamp(1, full)
+                // Wine: dlls/ddraw/surface.c ddraw_surface_create: explicit 0 mip count fails.
+                if mip_count == 0 {
+                    return Err(DDERR_INVALIDPARAMS);
+                }
+                let max_levels = 32u32.saturating_sub(w.max(h).max(1).leading_zeros()).max(1);
+                mip_count.max(1).min(max_levels)
             } else {
-                full
+                32u32.saturating_sub(w.min(h).max(1).leading_zeros()).max(1)
             }
         } else {
             1
@@ -1144,10 +1156,12 @@ pub(crate) fn update_backbuffer_count(start: u32, inc: bool) {
 /// Detach any manually-attached flip-chain members following `surface` before `surface` is freed.
 // Wine: dlls/ddraw/surface.c ddraw_surface_cleanup
 fn detach_flip_members(ctx: &mut Context, surface: u32) {
-    loop {
-        let next = {
+    let limit = lock().surfaces.len().saturating_add(1);
+    let mut cur = surface;
+    for _ in 0..limit {
+        let step = {
             let st = lock();
-            let Some(s) = st.surfaces.get(&surface) else {
+            let Some(s) = st.surfaces.get(&cur) else {
                 break;
             };
             let n = s.flip_next;
@@ -1157,15 +1171,27 @@ fn detach_flip_members(ctx: &mut Context, surface: u32) {
             let Some(ns) = st.surfaces.get(&n) else {
                 break;
             };
-            if ns.root != 0 || ns.flip_chain_start {
+            if ns.root == surface {
+                // Walk past implicit buffers owned by `surface` so manually-attached
+                // extra buffers chained after them are detached on release.
+                Err(n)
+            } else if ns.root != 0 || ns.flip_chain_start {
                 break;
+            } else {
+                Ok(n)
             }
-            n
         };
-        if detach_from_flip(ctx, surface, next) != DD_OK {
+        let next = match step {
+            Err(implicit_next) => {
+                cur = implicit_next;
+                continue;
+            }
+            Ok(n) => n,
+        };
+        if detach_from_flip(ctx, cur, next) != DD_OK {
             break;
         }
-        if surf(surface).is_some_and(|s| s.flip_next == next) {
+        if surf(cur).is_some_and(|s| s.flip_next == next) {
             break;
         }
     }
@@ -2357,11 +2383,7 @@ pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: 
 fn ddraw_alive() -> bool {
     let st = lock();
     let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
-    st.ddraw1 != 0
-        && (refs(st.ddraw1) != 0
-            || refs(st.ddraw2) != 0
-            || refs(st.ddraw4) != 0
-            || refs(st.ddraw7) != 0)
+    st.ddraw1 != 0 && (refs(st.ddraw1) != 0 || refs(st.ddraw2) != 0 || refs(st.ddraw4) != 0)
 }
 
 /// The DirectDraw object's IDirectDraw interface (made on first use, with its IDirectDraw4).

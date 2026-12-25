@@ -84,15 +84,47 @@ fn splitpath(ctx: &mut Context, wide: bool, path: u32, drv: u32, dir: u32, fname
         Some(&c) if c == b':' as u16 => p.split_at(2),
         _ => (&[], &p[..]),
     };
-    let slash = rest
-        .iter()
-        .rposition(|&c| c == b'/' as u16 || c == b'\\' as u16)
-        .map_or(0, |i| i.wrapping_add(1));
+    let slash = if wide {
+        rest.iter()
+            .rposition(|&c| c == b'/' as u16 || c == b'\\' as u16)
+            .map_or(0, |i| i.wrapping_add(1))
+    } else {
+        // Skip trail bytes of MBCS lead characters so a 0x5c trail byte isn't a '\\' separator
+        // (msvcrt tests dir.c test_splitpath 383-389).
+        let mut last = 0usize;
+        let mut i = 0usize;
+        while let Some(&c) = rest.get(i) {
+            if super::mbcp::is_lead_byte(c as u8) && i.saturating_add(1) < rest.len() {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if c == b'/' as u16 || c == b'\\' as u16 {
+                last = i.saturating_add(1);
+            }
+            i = i.saturating_add(1);
+        }
+        last
+    };
     let (d, name) = rest.split_at_checked(slash).unwrap_or((&[], rest));
-    let dot = name
-        .iter()
-        .rposition(|&c| c == b'.' as u16)
-        .unwrap_or(name.len());
+    let dot = if wide {
+        name.iter()
+            .rposition(|&c| c == b'.' as u16)
+            .unwrap_or(name.len())
+    } else {
+        let mut last = name.len();
+        let mut i = 0usize;
+        while let Some(&c) = name.get(i) {
+            if super::mbcp::is_lead_byte(c as u8) && i.saturating_add(1) < name.len() {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if c == b'.' as u16 {
+                last = i;
+            }
+            i = i.saturating_add(1);
+        }
+        last
+    };
     let (f, e) = name.split_at_checked(dot).unwrap_or((name, &[]));
     // (Only the parts asked for are checked against their sizes.)
     let fits = [
@@ -351,12 +383,21 @@ fn searchenv(ctx: &mut Context, wide: bool, file: u32, env: u32, buf: u32) {
     }
     let list = text(ctx, value, wide);
     let max = MAX_PATH as usize;
-    for entry in list.split(|&c| c == u16::from(b';')) {
-        let mut path: Vec<u16> = entry
-            .iter()
-            .copied()
-            .filter(|&c| c != u16::from(b'"'))
-            .collect();
+    // Split on ';' outside double quotes, stripping '"' characters (dir.c:578).
+    let mut entries: Vec<Vec<u16>> = Vec::new();
+    let mut cur: Vec<u16> = Vec::new();
+    let mut in_quotes = false;
+    for &c in &list {
+        if c == u16::from(b'"') {
+            in_quotes = !in_quotes;
+        } else if c == u16::from(b';') && !in_quotes {
+            entries.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    entries.push(cur);
+    for mut path in entries {
         if path.is_empty() || path.len() >= max {
             continue;
         }

@@ -138,6 +138,29 @@ pub(super) fn datafile_missing(name: &str) -> bool {
     !host::fs::exists(&super::resolve_path(&full))
 }
 
+/// Pre-load error for LOAD_LIBRARY_AS_DATAFILE: ERROR_FILE_NOT_FOUND for a missing explicit
+/// path, ERROR_SHARING_VIOLATION if locked, ERROR_FILE_INVALID for an empty file on disk
+/// (Wine: kernel32 tests module.c 405, 425, 466).
+pub(super) fn datafile_error(name: &str) -> Option<u32> {
+    if datafile_missing(name) {
+        return Some(2); // ERROR_FILE_NOT_FOUND
+    }
+    let trimmed = strip_long_prefix(super::dll::trim_trailing_spaces(name));
+    for full in candidates(trimmed) {
+        let real = super::resolve_path(&full);
+        if host::fs::exists(&real) {
+            if super::share::conflicts(&super::share::key_of(&real), 0x8000_0000, 5) {
+                return Some(32); // ERROR_SHARING_VIOLATION
+            }
+            if host::fs::read(&real).is_ok_and(|d| d.is_empty()) {
+                return Some(1006); // ERROR_FILE_INVALID
+            }
+            break;
+        }
+    }
+    None
+}
+
 /// `name` without a \\?\ (Win32 long path) or \??\ (NT) prefix before a drive letter: the
 /// same file (issue 1665). A \\?\UNC\ path keeps its prefix.
 // Wine: dlls/ntdll/path.c RtlDosPathNameToNtPathName_U (\\?\ becomes \??\, which names
@@ -287,7 +310,14 @@ pub(super) fn load(ctx: &mut runtime::Context, name: &str, dont_resolve: bool) -
                 return Some(0);
             }
         }
-        let Ok(data) = host::fs::read(super::resolve_path(&full)) else {
+        let real = super::resolve_path(&full);
+        if host::fs::exists(&real)
+            && super::share::conflicts(&super::share::key_of(&real), 0x8000_0000, 5)
+        {
+            super::set_last_error(32); // ERROR_SHARING_VIOLATION
+            return Some(0);
+        }
+        let Ok(data) = host::fs::read(&real) else {
             continue;
         };
         return Some(match map(ctx, &full, &data, dont_resolve) {

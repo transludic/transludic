@@ -427,3 +427,47 @@ fn locked_level_goes_again_after_a_relock() {
     assert_eq!(r.shadow.bytes(0x5201, 4), Some(&[3u8; 4][..]));
     RECORD.set(false);
 }
+
+/// R19: Mirror::diff must not clear Object::dirty / dirty_rect on D3DPOOL_SYSTEMMEM levels so
+/// UpdateTexture still copies them when THESEUS_D3D9_CS=1.
+#[test]
+fn diff_preserves_dirty_on_systemmem_levels() {
+    let mut st = state();
+    st.objects.insert(
+        0x301,
+        Object {
+            kind: Some(super::Kind::Surface),
+            pool: super::D3DPOOL_SYSTEMMEM,
+            data: 0x6000,
+            size: 16,
+            dirty: true,
+            dirty_rect: Some([0, 0, 2, 2]),
+            ..Default::default()
+        },
+    );
+    st.objects.insert(
+        0x302,
+        Object {
+            kind: Some(super::Kind::Surface),
+            pool: super::D3DPOOL_MANAGED,
+            data: 0x6100,
+            size: 16,
+            dirty: true,
+            dirty_rect: Some([0, 0, 2, 2]),
+            ..Default::default()
+        },
+    );
+    let mut m = Mirror::default();
+    let mut r = Replica::default();
+    r.apply(m.diff(&mut st, &|_, n| Some(vec![9; n])));
+    let sys = st.objects.get(&0x301).unwrap();
+    assert!(sys.dirty, "SYSTEMMEM dirty must survive Mirror::diff");
+    assert_eq!(sys.dirty_rect, Some([0, 0, 2, 2]));
+    let man = st.objects.get(&0x302).unwrap();
+    assert!(
+        !man.dirty,
+        "MANAGED dirty should be cleared by Mirror::diff"
+    );
+    assert_eq!(man.dirty_rect, None);
+    RECORD.set(false);
+}

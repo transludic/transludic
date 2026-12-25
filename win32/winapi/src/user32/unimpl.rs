@@ -8,29 +8,8 @@
 use runtime::Context;
 
 #[win32_derive::dllexport]
-pub fn CopyImage(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
-    crate::unimplemented_call!("user32!CopyImage", 0x0u32, a0, a1, a2, a3, a4)
-}
-
-#[win32_derive::dllexport]
 pub fn CreateIconFromResource(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     crate::unimplemented_call!("user32!CreateIconFromResource", 0x0u32, a0, a1, a2, a3)
-}
-
-/// Wine: dlls/win32u/menu.c NtUserDestroyAcceleratorTable: FALSE for a handle that isn't a
-/// table (NULL included), else the table is freed and TRUE. A table here is its module's
-/// RT_ACCELERATOR resource (LoadAcceleratorsA's handle is its address): nothing is freed, and
-/// any non-NULL handle is taken as one (faked).
-#[win32_derive::dllexport]
-pub fn DestroyAcceleratorTable(_ctx: &mut Context, hAccel: u32) -> u32 {
-    if hAccel == 0 {
-        return 0;
-    }
-    crate::faked::faked!(
-        "user32",
-        "DestroyAcceleratorTable: nothing is freed (a table is its module's resource), any non-NULL handle TRUE"
-    );
-    1
 }
 
 /// Wine: dlls/win32u/cursoricon.c NtUserDestroyCursor (DestroyCursor and DestroyIcon): FALSE for
@@ -81,11 +60,6 @@ pub fn DialogBoxIndirectParamW(
     crate::unimplemented_call!("user32!DialogBoxIndirectParamW", 0x0u32, a0, a1, a2, a3, a4)
 }
 
-#[win32_derive::dllexport]
-pub fn EnumThreadWindows(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!EnumThreadWindows", 0x0u32, a0, a1, a2)
-}
-
 /// Wine: dlls/win32u/window.c NtUserFlashWindowEx: a NULL FLASHWINFO is FALSE with
 /// ERROR_NOACCESS; no window, a cbSize that isn't sizeof(FLASHWINFO) (20) or a handle that
 /// isn't a window FALSE with ERROR_INVALID_PARAMETER. Otherwise (a minimized window TRUE) the
@@ -124,22 +98,51 @@ pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
     u32::from(active)
 }
 
-/// Wine: dlls/user32/clipboard.c GetClipboardSequenceNumber (the server's clipboard seqno,
-/// counted on every change). Changes aren't counted here: 0 (faked; issue 1411).
-#[win32_derive::dllexport]
-pub fn GetClipboardSequenceNumber(_ctx: &mut Context) -> u32 {
+static DOUBLE_CLICK_TIME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(500);
+static MOUSE_BUTTONS_SWAPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn double_click_time_get() -> u32 {
+    DOUBLE_CLICK_TIME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn double_click_time_set(ms: u32) {
     crate::faked::faked!(
         "user32",
-        "GetClipboardSequenceNumber: clipboard changes aren't counted (0)"
+        "SetDoubleClickTime/SPI_SETDOUBLECLICKTIME: stored value is not used to synthesize WM_*BUTTONDBLCLK messages"
     );
-    0x0
+    let val = if ms == 0 { 500 } else { ms.min(5000) };
+    DOUBLE_CLICK_TIME.store(val, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn mouse_buttons_swapped_get() -> bool {
+    MOUSE_BUTTONS_SWAPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn mouse_buttons_swapped_set(swap: bool) -> bool {
+    MOUSE_BUTTONS_SWAPPED.swap(swap, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Wine: dlls/win32u/sysparams.c NtUserGetDoubleClickTime: SPI_GETDOUBLECLICKTIME, whose
-/// default (DoubleClickSpeed, no registry value) is 500 ms. Nothing here changes it.
+/// default (DoubleClickSpeed, no registry value) is 500 ms.
 #[win32_derive::dllexport]
 pub fn GetDoubleClickTime(_ctx: &mut Context) -> u32 {
-    0x1f4
+    double_click_time_get()
+}
+
+/// Wine: dlls/win32u/sysparams.c NtUserSetDoubleClickTime: sets the double-click time (0 resets
+/// to 500 ms, values above 5000 ms clamp to 5000).
+#[win32_derive::dllexport]
+pub fn SetDoubleClickTime(_ctx: &mut Context, uInterval: u32) -> bool {
+    double_click_time_set(uInterval);
+    true
+}
+
+/// Wine: dlls/win32u/sysparams.c NtUserSwapMouseButton: swaps or restores left/right mouse
+/// buttons and returns the previous state.
+#[win32_derive::dllexport]
+pub fn SwapMouseButton(_ctx: &mut Context, fSwap: bool) -> bool {
+    mouse_buttons_swapped_set(fSwap)
 }
 
 /// Wine: dlls/win32u/input.c NtUserGetKeyboardLayout: the thread's layout, US English
@@ -188,9 +191,85 @@ pub fn GetRawInputDeviceList(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u
     crate::unimplemented_call!("user32!GetRawInputDeviceList", 0xffffffffu32, a0, a1, a2)
 }
 
+static DEV_NOTIFY_HANDLES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+static NEXT_DEV_NOTIFY: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x4d00_0001);
+
+fn register_device_notification(ctx: &Context, recipient: u32, filter: u32, flags: u32) -> u32 {
+    const DEVICE_NOTIFY_SERVICE_HANDLE: u32 = 0x1;
+    const DEVICE_NOTIFY_ALL_INTERFACE_CLASSES: u32 = 0x4;
+    const DBT_DEVTYP_DEVICEINTERFACE: u32 = 5;
+    const DBT_DEVTYP_HANDLE: u32 = 6;
+    const ERROR_INVALID_DATA: u32 = 13;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    if flags & !(DEVICE_NOTIFY_SERVICE_HANDLE | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES) != 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if flags & DEVICE_NOTIFY_SERVICE_HANDLE == 0 && !super::wnd::is_window(recipient) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if filter == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+        return 0;
+    }
+    let Some(hdr) = crate::guest::user_bytes(&ctx.memory, filter, 8) else {
+        crate::guest::bad_pointer("RegisterDeviceNotification", filter);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let (Some(size_b), Some(type_b)) = (hdr.get(0..4), hdr.get(4..8)) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+        return 0;
+    };
+    let (Ok(size_arr), Ok(type_arr)) = (<[u8; 4]>::try_from(size_b), <[u8; 4]>::try_from(type_b))
+    else {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+        return 0;
+    };
+    let dbch_size = u32::from_le_bytes(size_arr);
+    let dbch_devicetype = u32::from_le_bytes(type_arr);
+    if dbch_size < 12
+        || (dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE && dbch_devicetype != DBT_DEVTYP_HANDLE)
+    {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+        return 0;
+    }
+    let handle = NEXT_DEV_NOTIFY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DEV_NOTIFY_HANDLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(handle);
+    crate::faked::faked!(
+        "user32",
+        "RegisterDeviceNotification: registration handle tracked, WM_DEVICECHANGE broadcasts aren't delivered"
+    );
+    handle
+}
+
+/// Wine: dlls/user32/input.c RegisterDeviceNotificationA (forwards to RegisterDeviceNotificationW).
 #[win32_derive::dllexport]
-pub fn RegisterDeviceNotificationW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!RegisterDeviceNotificationW", 0x0u32, a0, a1, a2)
+pub fn RegisterDeviceNotificationA(
+    ctx: &mut Context,
+    hRecipient: u32,
+    NotificationFilter: u32,
+    Flags: u32,
+) -> u32 {
+    register_device_notification(ctx, hRecipient, NotificationFilter, Flags)
+}
+
+/// Wine: dlls/user32/input.c RegisterDeviceNotificationW: validates flags, window recipient,
+/// and DEV_BROADCAST_HDR type, returning a tracked HDEVNOTIFY handle.
+#[win32_derive::dllexport]
+pub fn RegisterDeviceNotificationW(
+    ctx: &mut Context,
+    hRecipient: u32,
+    NotificationFilter: u32,
+    Flags: u32,
+) -> u32 {
+    register_device_notification(ctx, hRecipient, NotificationFilter, Flags)
 }
 
 #[win32_derive::dllexport]
@@ -224,15 +303,19 @@ pub fn TrackMouseEvent(_ctx: &mut Context, _a0: u32) -> u32 {
     0x1
 }
 
-/// Wine: dlls/user32/input.c UnregisterDeviceNotification (sechost's
-/// I_ScUnregisterDeviceNotification: FALSE for a handle it didn't register). No notification
-/// is ever registered here (RegisterDeviceNotificationW fails), so nothing is unregistered:
-/// TRUE (faked).
+/// Wine: dlls/user32/input.c UnregisterDeviceNotification (I_ScUnregisterDeviceNotification:
+/// removes a registered HDEVNOTIFY and returns TRUE; FALSE with ERROR_INVALID_HANDLE otherwise).
 #[win32_derive::dllexport]
-pub fn UnregisterDeviceNotification(_ctx: &mut Context, _a0: u32) -> u32 {
-    crate::faked::faked!(
-        "user32",
-        "UnregisterDeviceNotification: nothing is registered, so nothing is unregistered (TRUE)"
-    );
-    0x1
+pub fn UnregisterDeviceNotification(_ctx: &mut Context, Handle: u32) -> u32 {
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    let mut handles = DEV_NOTIFY_HANDLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = handles.len();
+    handles.retain(|&h| h != Handle);
+    if handles.len() != before {
+        return 1;
+    }
+    crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    0
 }

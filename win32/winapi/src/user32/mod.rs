@@ -107,8 +107,12 @@ pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
 mod sent;
+mod stdctrl;
+mod sysparams;
 #[cfg(test)]
 mod tests_activate_owned;
+#[cfg(test)]
+mod tests_autoradio_c11;
 #[cfg(test)]
 mod tests_broadcast;
 #[cfg(test)]
@@ -136,6 +140,8 @@ mod tests_create_size;
 #[cfg(test)]
 mod tests_create_styles;
 #[cfg(test)]
+mod tests_ctlcolor_controls;
+#[cfg(test)]
 mod tests_cursor_info;
 #[cfg(test)]
 mod tests_cursor_thread;
@@ -143,6 +149,8 @@ mod tests_cursor_thread;
 mod tests_cursoricon;
 #[cfg(test)]
 mod tests_default_screen;
+#[cfg(test)]
+mod tests_device_notify;
 #[cfg(test)]
 mod tests_dialog_canvas;
 #[cfg(test)]
@@ -157,6 +165,10 @@ mod tests_dialog_modal;
 mod tests_dialog_proc;
 #[cfg(test)]
 mod tests_dialog_show;
+#[cfg(test)]
+mod tests_display_c17;
+#[cfg(test)]
+mod tests_display_fixes;
 #[cfg(test)]
 mod tests_enum_display_settings;
 #[cfg(test)]
@@ -175,6 +187,8 @@ mod tests_guest_ptrs;
 mod tests_host_focus_sent;
 #[cfg(test)]
 mod tests_key_state;
+#[cfg(test)]
+mod tests_layout_rtl;
 #[cfg(test)]
 mod tests_legacy_create_faked;
 #[cfg(test)]
@@ -204,11 +218,17 @@ mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_oem_wide;
 #[cfg(test)]
+mod tests_post_thread_hwnd;
+#[cfg(test)]
 mod tests_present_shown;
+#[cfg(test)]
+mod tests_quick_exports;
 #[cfg(test)]
 mod tests_raw_input_buffer;
 #[cfg(test)]
 mod tests_rawinput;
+#[cfg(test)]
+mod tests_resource_accel;
 #[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
@@ -232,7 +252,11 @@ mod tests_show_window_state;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
+mod tests_subtract_rect;
+#[cfg(test)]
 mod tests_sys_color_brush;
+#[cfg(test)]
+mod tests_sysparams;
 #[cfg(test)]
 mod tests_thread_input;
 #[cfg(test)]
@@ -291,8 +315,8 @@ pub use broadcast::*;
 pub use caret::*;
 pub use combo::*;
 pub use controls::{
-    COMBO_PROC, EDIT_PROC, LISTBOX_PROC, combo_proc_stdcall, edit_proc_stdcall,
-    listbox_proc_stdcall,
+    BUTTON_PROC, COMBO_PROC, EDIT_PROC, LISTBOX_PROC, STATIC_PROC, button_proc_stdcall,
+    combo_proc_stdcall, edit_proc_stdcall, listbox_proc_stdcall, static_proc_stdcall,
 };
 pub use cursor_clip::*;
 pub use cursor_file::*;
@@ -312,6 +336,7 @@ pub use oem::*;
 pub use rect::*;
 pub use resource::*;
 pub use sent::*;
+pub use sysparams::*;
 pub use text::*;
 pub use window::*;
 pub use window_rgn::*;
@@ -365,6 +390,46 @@ pub use wininfo::*;
 #[cfg(test)]
 mod tests_char_buff;
 #[cfg(test)]
+mod tests_clipboard_destroy_c18;
+#[cfg(test)]
+mod tests_clipboard_extra;
+#[cfg(test)]
+mod tests_copy_icon_c16;
+#[cfg(test)]
+mod tests_copy_image;
+#[cfg(test)]
+mod tests_copy_image_c15;
+#[cfg(test)]
+mod tests_dialog_extra;
+#[cfg(test)]
+mod tests_dlgdir;
+#[cfg(test)]
+mod tests_key_name;
+#[cfg(test)]
+mod tests_listbox_c37;
+#[cfg(test)]
+mod tests_listbox_fixes;
+#[cfg(test)]
 mod tests_load_accel_a;
+#[cfg(test)]
+mod tests_mouse_params_c35;
+#[cfg(test)]
+mod tests_post_dead_thread_c36;
+#[cfg(test)]
+mod tests_stdctrl;
+#[cfg(test)]
+mod tests_stdctrl_class_c13;
+#[cfg(test)]
+mod tests_stdctrl_paint_c12;
+#[cfg(test)]
+mod tests_sysparams_c34;
+#[cfg(test)]
+mod tests_user32_review;
+#[cfg(test)]
+mod tests_win_quickwins;
+#[cfg(test)]
+mod tests_window_icon_c14;
+#[cfg(test)]
+mod tests_window_icons;
 #[cfg(test)]
 mod tests_wininfo;

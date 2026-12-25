@@ -84,6 +84,25 @@ fn mipmap_complex_counts_detach_and_clippers() {
             assert_eq!(ctx.memory.read::<u32>(DESC + 24), 5);
             IDirectDrawSurface4::Release(ctx, mip1);
 
+            // 2b. R30: explicit DDSD_MIPMAPCOUNT with dwMipMapCount == 0 -> DDERR_INVALIDPARAMS.
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<u32>(DESC, 108);
+            ctx.memory.write::<u32>(
+                DESC + 4,
+                DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_MIPMAPCOUNT,
+            );
+            ctx.memory.write::<u32>(DESC + 8, 32);
+            ctx.memory.write::<u32>(DESC + 12, 32);
+            ctx.memory.write::<u32>(DESC + 24, 0);
+            ctx.memory.write::<u32>(
+                DESC + 104,
+                DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_COMPLEX,
+            );
+            assert_eq!(
+                IDirectDraw::CreateSurface(ctx, dd1, DESC, OUT, 0),
+                DDERR_INVALIDPARAMS
+            );
+
             // 3. DeleteAttachedSurface on a surface with no flip chain returns
             // DDERR_CANNOTDETACHSURFACE.
             assert_eq!(

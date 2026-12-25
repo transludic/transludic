@@ -87,3 +87,71 @@ pub fn IntersectRect(
     lprcDst.write(&mut ctx.memory, r);
     !empty
 }
+
+/// Wine: dlls/user32/uitools.c SubtractRect: subtracts `lprcSrc2` from `lprcSrc1` when the
+/// intersection completely spans `lprcSrc1` in either X or Y; returns FALSE (and empties
+/// `lprcDst`) if `lprcSrc1` is empty or completely covered by `lprcSrc2`.
+#[win32_derive::dllexport]
+pub fn SubtractRect(
+    ctx: &mut Context,
+    lprcDst: Ptr<RECT>,
+    lprcSrc1: Ptr<RECT>,
+    lprcSrc2: Ptr<RECT>,
+) -> bool {
+    if lprcDst.addr == 0 {
+        return false;
+    }
+    let is_empty = |r: RECT| r.left >= r.right || r.top >= r.bottom;
+    let Some(s1) = (lprcSrc1.addr != 0)
+        .then(|| lprcSrc1.read(&ctx.memory))
+        .flatten()
+    else {
+        let _ = lprcDst.write(&mut ctx.memory, RECT::default());
+        return false;
+    };
+    if is_empty(s1) {
+        let _ = lprcDst.write(&mut ctx.memory, RECT::default());
+        return false;
+    }
+    let Some(s2) = (lprcSrc2.addr != 0)
+        .then(|| lprcSrc2.read(&ctx.memory))
+        .flatten()
+    else {
+        return lprcDst.write(&mut ctx.memory, s1).is_some();
+    };
+    let tmp = RECT {
+        left: s1.left.max(s2.left),
+        top: s1.top.max(s2.top),
+        right: s1.right.min(s2.right),
+        bottom: s1.bottom.min(s2.bottom),
+    };
+    let mut out = s1;
+    if !is_empty(tmp) {
+        if tmp.left == s1.left
+            && tmp.top == s1.top
+            && tmp.right == s1.right
+            && tmp.bottom == s1.bottom
+        {
+            let _ = lprcDst.write(&mut ctx.memory, RECT::default());
+            return false;
+        }
+        if tmp.top == out.top && tmp.bottom == out.bottom {
+            if tmp.left == out.left {
+                out.left = tmp.right;
+            } else if tmp.right == out.right {
+                out.right = tmp.left;
+            }
+        } else if tmp.left == out.left && tmp.right == out.right {
+            if tmp.top == out.top {
+                out.top = tmp.bottom;
+            } else if tmp.bottom == out.bottom {
+                out.bottom = tmp.top;
+            }
+        }
+    }
+    if lprcDst.write(&mut ctx.memory, out).is_none() {
+        crate::guest::bad_pointer("SubtractRect", lprcDst.addr);
+        return false;
+    }
+    true
+}

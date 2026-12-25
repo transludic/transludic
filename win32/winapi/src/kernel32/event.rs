@@ -28,6 +28,8 @@ pub enum Object {
     Mailslot(crate::kernel32::mailslot::MailslotEnd),
     /// A CreateToolhelp32Snapshot snapshot (toolhelp.rs).
     Snapshot(crate::kernel32::toolhelp::Snapshot),
+    /// The NUL bit-bucket device (file.rs).
+    Nul(u32),
 }
 
 impl Object {
@@ -44,6 +46,7 @@ impl Object {
             Object::Pipe(p) => Some(&mut p.refs),
             Object::Process(p) => Some(&mut p.refs),
             Object::Mailslot(m) => Some(&mut m.refs),
+            Object::Nul(r) => Some(r),
             _ => None,
         }
     }
@@ -296,16 +299,17 @@ pub fn close(handle: HANDLE) -> bool {
                     return true;
                 }
             }
-            let shared = match k.objects.remove(handle) {
+            let (shared, released_file) = match k.objects.remove(handle) {
                 Some(Object::FileMapping(m)) => {
+                    super::k32file3::mapping_closed(handle.to_raw());
                     let (file, shared) = (m.file(), m.shared_memory());
-                    super::vista::release_mapped_file(&mut k.objects, file);
-                    shared
+                    let released = super::vista::release_mapped_file(&mut k.objects, file);
+                    (shared, released)
                 }
                 // A file a mapping was made of stays open for the mapping (issue 1084).
                 Some(file @ Object::File(_)) => {
                     drop(super::vista::keep_mapped_file(&mut k.objects, handle, file));
-                    None
+                    (None, None)
                 }
                 // A grant it holds goes with it: its thread is released by other events again
                 // (Wine: a wait holds its objects, end_wait releases them, so a satisfied wait
@@ -315,14 +319,17 @@ pub fn close(handle: HANDLE) -> bool {
                     for tid in &e.granted {
                         granted.remove(tid);
                     }
-                    None
+                    (None, None)
                 }
-                _ => None,
+                _ => (None, None),
             };
             // Its name goes with it (a later object of that name is a new one).
             k.names.retain(|_, h| *h != handle);
             drop(k);
             crate::kernel32::drop_file_locks(handle.to_raw());
+            if let Some(kept) = released_file {
+                super::file::finish_mapped_file_close(kept.to_raw());
+            }
             if let Some(addr) = shared {
                 crate::kernel32::shared_release(addr);
             }
@@ -994,6 +1001,13 @@ const GENERIC_EXECUTE: u32 = 0x2000_0000;
 /// An object type's generic mapping: what GENERIC_READ, _WRITE, _EXECUTE and _ALL grant.
 // Wine: server/mutex.c, semaphore.c, timer.c (each type's GENERIC_MAPPING)
 type GenericMapping = [u32; 4];
+const SECTION_MAPPING: GenericMapping = [
+    READ_CONTROL | 0x0001 | 0x0004, // SECTION_QUERY | SECTION_MAP_READ
+    READ_CONTROL | 0x0002,          // SECTION_MAP_WRITE
+    READ_CONTROL | 0x0008,          // SECTION_MAP_EXECUTE
+    0x000f_001f,                    // SECTION_ALL_ACCESS
+];
+
 const MUTANT_MAPPING: GenericMapping = [
     READ_CONTROL | 0x0001, // MUTANT_QUERY_STATE
     READ_CONTROL,
@@ -1227,6 +1241,8 @@ pub(super) fn duplicate_with_access(src: HANDLE, desired: u32) -> Option<HANDLE>
         &SEMAPHORE_MAPPING
     } else if is_timer(obj) {
         &TIMER_MAPPING
+    } else if matches!(obj, Object::FileMapping(_)) {
+        &SECTION_MAPPING
     } else {
         return None;
     };
@@ -1283,6 +1299,34 @@ fn new_event(manual_reset: bool, signaled: bool) -> Object {
     })
 }
 
+/// Log once when a named event could have been shared with another linked process.
+pub(super) fn note_xproc_named_event() {
+    crate::faked::faked!(
+        "kernel32",
+        "named events are local to each process (not shared across linked processes)"
+    );
+}
+
+/// Whether this process has created any named Event object (checked without taking `kernel32::lock()`
+/// when spawning a child, since `ResumeThread` starts suspended children while holding the lock).
+static HAS_NAMED_EVENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process currently holds any named Event object (checked when spawning a child).
+#[cfg(unix)]
+pub(super) fn has_named_event() -> bool {
+    HAS_NAMED_EVENT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn create_event(name: Option<String>, manual_reset: bool, initial_state: bool) -> HANDLE {
+    if name.is_some() {
+        HAS_NAMED_EVENT.store(true, std::sync::atomic::Ordering::Relaxed);
+        if super::xproc::linked() {
+            note_xproc_named_event();
+        }
+    }
+    named(name, is_event, || new_event(manual_reset, initial_state))
+}
+
 // Wine: dlls/kernelbase/sync.c CreateEventA (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateEventA(
@@ -1292,9 +1336,7 @@ pub fn CreateEventA(
     bInitialState: bool,
     lpName: Ptr<u8>,
 ) -> HANDLE {
-    named(name_a(ctx, lpName), is_event, || {
-        new_event(bManualReset, bInitialState)
-    })
+    create_event(name_a(ctx, lpName), bManualReset, bInitialState)
 }
 
 // Wine: dlls/kernelbase/sync.c CreateEventW (named(): a named object, as NtCreate* opens it)
@@ -1306,9 +1348,7 @@ pub fn CreateEventW(
     bInitialState: bool,
     lpName: Ptr<u16>,
 ) -> HANDLE {
-    named(name_w(ctx, lpName), is_event, || {
-        new_event(bManualReset, bInitialState)
-    })
+    create_event(name_w(ctx, lpName), bManualReset, bInitialState)
 }
 
 /// Change an event's state; false if `h` isn't one.

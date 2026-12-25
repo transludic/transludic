@@ -66,6 +66,10 @@ struct Watch {
     dir: PathBuf,
     subtree: bool,
     filter: u32,
+    /// Latched on the first ReadDirectoryChangesW on this handle (Wine: server/change.c
+    /// read_directory_changes): false when the first call passed no buffer (NULL or length 0),
+    /// so later calls on the same handle also complete with STATUS_NOTIFY_ENUM_DIR and 0 bytes.
+    want_data: bool,
     /// (FILE_ACTION_*, name relative to `dir` with backslashes).
     changes: Vec<(u32, String)>,
     overflowed: bool,
@@ -289,7 +293,11 @@ pub(crate) fn deliver(ctx: &mut Context) {
             continue;
         };
         let changes = std::mem::take(&mut w.changes);
-        let result = records(&changes, req.len, w.overflowed);
+        let result = if w.want_data {
+            records(&changes, req.len, w.overflowed)
+        } else {
+            (STATUS_NOTIFY_ENUM_DIR, 0, Vec::new())
+        };
         w.overflowed = false;
         done.push((w.handle, req, result));
     }
@@ -358,11 +366,13 @@ fn queue_request(handle: u32, subtree: bool, filter: u32, req: Request) -> bool 
             "ReadDirectoryChangesW: only the program's own file operations are seen"
         );
     }
+    let want_data = req.buffer != 0 && req.len != 0;
     ws.push(Watch {
         handle,
         dir,
         subtree,
         filter,
+        want_data,
         changes: Vec::new(),
         overflowed: false,
         requests: VecDeque::from([req]),

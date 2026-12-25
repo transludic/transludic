@@ -46,6 +46,8 @@ mod ifaces;
 #[cfg(test)]
 mod tests_copy_rects_raw;
 #[cfg(test)]
+mod tests_copy_rects_same;
+#[cfg(test)]
 mod tests_device_conformance;
 #[cfg(test)]
 mod tests_device_refcount;
@@ -237,15 +239,8 @@ fn write_words(ctx: &mut Context, addr: u32, words: &[u32]) {
 
 /// Copy `n` bytes between guest addresses (a word at a time, then the tail).
 fn copy_guest(ctx: &mut Context, dst: u32, src: u32, n: u32) {
-    let words = n >> 2;
-    for i in 0..words {
-        let at = i.wrapping_mul(4);
-        let w = ctx.memory.read::<u32>(src.wrapping_add(at));
-        ctx.memory.write::<u32>(dst.wrapping_add(at), w);
-    }
-    for i in (words << 2)..n {
-        let b = ctx.memory.read::<u8>(src.wrapping_add(i));
-        ctx.memory.write::<u8>(dst.wrapping_add(i), b);
+    if !crate::guest::copy(&mut ctx.memory, dst, src, n as usize) {
+        log::error!("d3d8: copy_guest: {src:#x} -> {dst:#x} (+{n:#x}) isn't guest memory");
     }
 }
 
@@ -945,17 +940,28 @@ fn copy_rects(
     }
     // The destination is in guest memory: the source's bytes (read back from GL if it is a
     // render target) copied row by row, in the format's blocks. CopyRects reads/writes
-    // regardless of whether the surfaces are CPU-lockable.
-    let (sp, sbits) = match d3d9::lock_bits_raw(ctx, src, 0, D3DLOCK_READONLY) {
-        Ok(v) => v,
-        Err(hr) => return hr,
-    };
-    let (dp, dbits) = match d3d9::lock_bits_raw(ctx, dst, 0, 0) {
-        Ok(v) => v,
-        Err(hr) => {
-            d3d9::unlock_rect_raw(src);
-            return hr;
-        }
+    // regardless of whether the surfaces are CPU-lockable; when src == dst,
+    // lock once and copy bottom-up if shifting downward so overlapping rows stay intact.
+    // Wine: dlls/d3d8/device.c d3d8_device_CopyRects
+    let (sp, sbits, dp, dbits) = if src == dst {
+        let (p, bits) = match d3d9::lock_bits_raw(ctx, src, 0, 0) {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
+        (p, bits, p, bits)
+    } else {
+        let (sp, sbits) = match d3d9::lock_bits_raw(ctx, src, 0, D3DLOCK_READONLY) {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
+        let (dp, dbits) = match d3d9::lock_bits_raw(ctx, dst, 0, 0) {
+            Ok(v) => v,
+            Err(hr) => {
+                d3d9::unlock_rect_raw(src);
+                return hr;
+            }
+        };
+        (sp, sbits, dp, dbits)
     };
     let (bw, bh, bytes) = d3d9::format_block_dim(sf);
     let (bw, bh) = (bw.max(1), bh.max(1));
@@ -964,7 +970,13 @@ fn copy_rects(
         let by = |v: u32| v.checked_div(bh).unwrap_or(0);
         let row_bytes = r[2].saturating_sub(r[0]).div_ceil(bw).saturating_mul(bytes);
         let rows = r[3].saturating_sub(r[1]).div_ceil(bh);
-        for y in 0..rows {
+        let reverse = src == dst && by(p[1]) > by(r[1]);
+        for i in 0..rows {
+            let y = if reverse {
+                rows.saturating_sub(1).saturating_sub(i)
+            } else {
+                i
+            };
             let s = sbits
                 .wrapping_add(by(r[1]).wrapping_add(y).wrapping_mul(sp))
                 .wrapping_add(bx(r[0]).wrapping_mul(bytes));
@@ -974,8 +986,12 @@ fn copy_rects(
             copy_guest(ctx, d, s, row_bytes);
         }
     }
-    d3d9::unlock_rect_raw(dst);
-    d3d9::unlock_rect_raw(src);
+    if src == dst {
+        d3d9::unlock_rect_raw(src);
+    } else {
+        d3d9::unlock_rect_raw(dst);
+        d3d9::unlock_rect_raw(src);
+    }
     S_OK
 }
 
@@ -1011,8 +1027,7 @@ fn set_render_target(ctx: &mut Context, this: u32, rt: u32, ds: u32) -> u32 {
         let Some((_, _, _, ru)) = surface_info(rt) else {
             return D3DERR_INVALIDCALL;
         };
-        let dev = d3d9::object_device(&d3d9::lock(), rt);
-        if ru & D3DUSAGE_RENDERTARGET == 0 || (this != 0 && dev != 0 && dev != this) {
+        if ru & D3DUSAGE_RENDERTARGET == 0 {
             return D3DERR_INVALIDCALL;
         }
     }
@@ -1020,14 +1035,7 @@ fn set_render_target(ctx: &mut Context, this: u32, rt: u32, ds: u32) -> u32 {
         let target = if rt != 0 {
             rt
         } else {
-            let st = d3d9::lock();
-            if this != 0 {
-                st.device_rts
-                    .get(&this)
-                    .map_or(st.render_targets[0], |r| r[0])
-            } else {
-                st.render_targets[0]
-            }
+            d3d9::lock().render_targets[0]
         };
         if target == 0 {
             return D3DERR_NOTFOUND;
@@ -1037,12 +1045,7 @@ fn set_render_target(ctx: &mut Context, this: u32, rt: u32, ds: u32) -> u32 {
         else {
             return D3DERR_INVALIDCALL;
         };
-        let dev = d3d9::object_device(&d3d9::lock(), ds);
-        if dw < rw
-            || dh < rh
-            || du & D3DUSAGE_DEPTHSTENCIL == 0
-            || (this != 0 && dev != 0 && dev != this)
-        {
+        if dw < rw || dh < rh || du & D3DUSAGE_DEPTHSTENCIL == 0 {
             return D3DERR_INVALIDCALL;
         }
     }
