@@ -26,7 +26,7 @@ pub(crate) use crate::webgpu::rec::wait_idle;
 use super::backend::{Backend, Draw, Element, Frame, decl_elements, fvf_elements, rs, ss, tss};
 use super::ffp_wgsl;
 use super::format::{self, fmt};
-use super::glbackend as gl;
+use super::glbackend::{self as gl, invert, transform4, transpose};
 use super::pipeline::{self, PipelineKey};
 use super::shader::{self, usage};
 use super::{Kind, Object, State, ffp, glsl, wgsl};
@@ -335,101 +335,6 @@ pub(super) fn overlay_defs(b: &mut [[u32; 4]], base: usize, n: usize, defs: &[(u
             *slot = bits;
         }
     }
-}
-
-/// The inverse of a 4x4 matrix (Direct3D's row-major layout, as `transforms` holds it), None
-/// when it is singular.
-fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
-    let m: [f64; 16] = m.map(|v| v as f64);
-    let mut inv = [0f64; 16];
-    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
-        + m[9] * m[7] * m[14]
-        + m[13] * m[6] * m[11]
-        - m[13] * m[7] * m[10];
-    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
-        - m[8] * m[7] * m[14]
-        - m[12] * m[6] * m[11]
-        + m[12] * m[7] * m[10];
-    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
-        + m[8] * m[7] * m[13]
-        + m[12] * m[5] * m[11]
-        - m[12] * m[7] * m[9];
-    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
-        - m[8] * m[6] * m[13]
-        - m[12] * m[5] * m[10]
-        + m[12] * m[6] * m[9];
-    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15]
-        - m[9] * m[3] * m[14]
-        - m[13] * m[2] * m[11]
-        + m[13] * m[3] * m[10];
-    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15]
-        + m[8] * m[3] * m[14]
-        + m[12] * m[2] * m[11]
-        - m[12] * m[3] * m[10];
-    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15]
-        - m[8] * m[3] * m[13]
-        - m[12] * m[1] * m[11]
-        + m[12] * m[3] * m[9];
-    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14]
-        + m[8] * m[2] * m[13]
-        + m[12] * m[1] * m[10]
-        - m[12] * m[2] * m[9];
-    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15]
-        + m[5] * m[3] * m[14]
-        + m[13] * m[2] * m[7]
-        - m[13] * m[3] * m[6];
-    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15]
-        - m[4] * m[3] * m[14]
-        - m[12] * m[2] * m[7]
-        + m[12] * m[3] * m[6];
-    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15]
-        + m[4] * m[3] * m[13]
-        + m[12] * m[1] * m[7]
-        - m[12] * m[3] * m[5];
-    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14]
-        - m[4] * m[2] * m[13]
-        - m[12] * m[1] * m[6]
-        + m[12] * m[2] * m[5];
-    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
-        - m[5] * m[3] * m[10]
-        - m[9] * m[2] * m[7]
-        + m[9] * m[3] * m[6];
-    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
-        + m[4] * m[3] * m[10]
-        + m[8] * m[2] * m[7]
-        - m[8] * m[3] * m[6];
-    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11]
-        - m[4] * m[3] * m[9]
-        - m[8] * m[1] * m[7]
-        + m[8] * m[3] * m[5];
-    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10]
-        + m[4] * m[2] * m[9]
-        + m[8] * m[1] * m[6]
-        - m[8] * m[2] * m[5];
-    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
-    if det.abs() < 1e-30 {
-        return None;
-    }
-    Some(inv.map(|v| (v / det) as f32))
-}
-
-fn transpose(m: &[f32; 16]) -> [f32; 16] {
-    let mut t = [0.0; 16];
-    for r in 0..4 {
-        for c in 0..4 {
-            t[c * 4 + r] = m[r * 4 + c];
-        }
-    }
-    t
-}
-
-/// Row vector `v` times matrix `m` (Direct3D's convention: v' = v M).
-fn transform4(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
-    let mut o = [0.0; 4];
-    for (c, oc) in o.iter_mut().enumerate() {
-        *oc = (0..4).map(|r| v[r] * m[r * 4 + c]).sum();
-    }
-    o
 }
 
 /// The pipeline's vertex buffers as the page takes them: per slot its stride, attributes

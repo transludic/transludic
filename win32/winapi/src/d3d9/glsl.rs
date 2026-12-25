@@ -189,6 +189,67 @@ vec4 d3d_lit(vec4 s) {
 }
 ";
 
+/// User clip planes: the vec4 interpolators the distances of the enabled planes (bit per plane,
+/// `D3DRS_CLIPPLANEENABLE`) take, planes 0-3 in `d3d_cd0`, 4-5 in `d3d_cd1`.
+pub fn clip_vec4s(mask: u8) -> u8 {
+    if mask & 0x30 != 0 {
+        2
+    } else if mask & 0x0f != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Vertex-stage clip distance output declarations for `n` (`clip_vec4s`) vec4 interpolators.
+pub fn clip_varyings_out(n: u8) -> String {
+    let mut s = String::new();
+    for k in 0..n.min(2) {
+        let _ = writeln!(s, "out vec4 d3d_cd{k};");
+    }
+    s
+}
+
+/// Fragment-stage clip distance input declarations for `n` (`clip_vec4s`) vec4 interpolators.
+pub fn clip_varyings_in(n: u8) -> String {
+    let mut s = String::new();
+    for k in 0..n.min(2) {
+        let _ = writeln!(s, "in vec4 d3d_cd{k};");
+    }
+    s
+}
+
+// Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue /
+// shader_glsl_generate_ffp_vertex_shader (gl_ClipDistance[i] = dot(pos, clip_planes[i])).
+/// Vertex-stage clip distance writes (`d3d_cd<k>`) from `pos` against `u_clip_planes[0..6]`.
+/// Disabled planes write `1.0` (never clipped).
+pub fn clip_distances(mask: u8, pos: &str) -> String {
+    let mut s = String::new();
+    for k in 0..clip_vec4s(mask) {
+        let mut parts = Vec::with_capacity(4);
+        for c in 0..4u8 {
+            let n = 4 * k + c;
+            if n < 6 && mask & (1 << n) != 0 {
+                parts.push(format!("dot(u_clip_planes[{n}], {pos})"));
+            } else {
+                parts.push("1.0".to_string());
+            }
+        }
+        let _ = writeln!(s, "    d3d_cd{k} = vec4({});", parts.join(", "));
+    }
+    s
+}
+
+/// Fragment-stage user clip test: discard any fragment with a negative interpolated distance
+/// (GLSL ES 3.00 / WebGL2 portable alternative to `gl_ClipDistance`).
+pub fn clip_discard(n: u8) -> String {
+    let mut s = String::new();
+    for k in 0..n.min(2) {
+        let _ = writeln!(s, "    if (any(lessThan(d3d_cd{k}, vec4(0.0)))) discard;");
+    }
+    s
+}
+
 /// What the draw's state adds to a vertex shader's translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VsKey {
@@ -197,6 +258,8 @@ pub struct VsKey {
     /// Table fog's coordinate from a shader before 3.0 (`fog_coord`): 0 none (`d3d_fog` is
     /// the vertex fog factor), 1 oPos.z (orthogonal projection), 2 oPos.w.
     pub fog_src: u8,
+    /// User clip planes enabled (bit per plane 0..6, `D3DRS_CLIPPLANEENABLE`).
+    pub clip: u8,
 }
 
 /// Table fog's coordinate source for a projection matrix (row-major _11.._44): 1, the clip z,
@@ -226,8 +289,8 @@ pub struct PsKey {
     /// Shader model 3 (WebGPU, wgsl.rs): the semantics the vertex shader passes in the extra
     /// interpolators (`wgsl::sm3_links`), for a ps_3_0 to find its inputs by.
     pub links: [u16; 3],
-    /// User clip planes (WebGPU, wgsl.rs): the clip distance interpolators the vertex stage
-    /// passes (`clip_vec4s`), whose negative components the pixel stage discards.
+    /// User clip planes: the clip distance interpolators the vertex stage passes
+    /// (`clip_vec4s`), whose negative components the pixel stage discards.
     pub clip: u8,
     /// Shader model 2+: samplers whose bound texture is 2D / a volume. A sampler declared as
     /// the other of the two samples the bound texture's type (wined3d find_ps_compile_args:
@@ -1148,7 +1211,13 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
     s.push_str(HELPERS);
     s.push_str(POSITION_FIXUP);
     s.push_str("uniform vec4 u_pointsize;\n");
+    if key.clip != 0 {
+        s.push_str("uniform vec4 u_clip_planes[6];\n");
+    }
     s.push_str(VARYINGS_OUT);
+    if key.clip != 0 {
+        s.push_str(&clip_varyings_out(clip_vec4s(key.clip)));
+    }
     for &(n, _, _) in &inputs {
         let _ = writeln!(s, "in vec4 vs_in{n};");
     }
@@ -1209,6 +1278,9 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
                 },
             }
         }
+        if key.clip != 0 {
+            s.push_str(&clip_distances(key.clip, "oPos"));
+        }
         s.push_str("    gl_Position = d3d_fixup(oPos);\n");
         // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (point size).
         match psize_reg {
@@ -1228,6 +1300,9 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
             "    if (u_pointsize.w != 0.0 && gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n}\n",
         );
     } else {
+        if key.clip != 0 {
+            s.push_str(&clip_distances(key.clip, "oPos"));
+        }
         s.push_str("    gl_Position = d3d_fixup(oPos);\n");
         s.push_str("    d3d_c0 = clamp(oD0, 0.0, 1.0);\n    d3d_c1 = clamp(oD1, 0.0, 1.0);\n");
         for n in 0..8 {
@@ -1290,6 +1365,9 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
     s.push_str(HELPERS);
     s.push_str(VARYINGS_IN);
+    if key.clip != 0 {
+        s.push_str(&clip_varyings_in(key.clip));
+    }
     s.push_str(FRAG_COMMON_UNIFORMS);
     s.push_str("uniform vec4 u_bumpenv[8];\nuniform vec2 u_bumplum[8];\n");
     for n in 0..16 {
@@ -1316,6 +1394,9 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
     if sm3 {
         // Inputs by their dcl semantics.
         s.push_str("void main() {\n");
+        if key.clip != 0 {
+            s.push_str(&clip_discard(key.clip));
+        }
         for (r, u, i) in dcls(sh, reg::INPUT) {
             if key.point_sprite && u == shader::usage::TEXCOORD {
                 let _ = writeln!(s, "    v{r} = {POINT_COORD_GLSL};");
@@ -1331,7 +1412,11 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
             }
         }
     } else {
-        s.push_str("void main() {\n    v0 = d3d_c0;\n    v1 = d3d_c1;\n");
+        s.push_str("void main() {\n");
+        if key.clip != 0 {
+            s.push_str(&clip_discard(key.clip));
+        }
+        s.push_str("    v0 = d3d_c0;\n    v1 = d3d_c1;\n");
     }
     s.push_str(&def_inits(&g, "pc"));
     if sh.version.num() >= 0x0200 {

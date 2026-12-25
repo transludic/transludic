@@ -970,8 +970,6 @@ fn ignored_render_state(state: u32) -> Option<(&'static str, u32)> {
         // Applied by the GL backend (flat varyings), not by WebGPU.
         9 if backend::webgpu() => ("D3DRS_SHADEMODE", 2),
         128..=135 | 198..=205 => ("D3DRS_WRAPn", 0),
-        // Applied by the WebGPU backend (clip distances; MRT write masks), not by GL.
-        152 if !backend::webgpu() => ("D3DRS_CLIPPLANEENABLE", 0),
         // Applied by the GL backend (gl_PointSize/gl_PointCoord), not by WebGPU (1px points).
         156 if backend::webgpu() => ("D3DRS_POINTSPRITEENABLE", 0),
         157 if backend::webgpu() => ("D3DRS_POINTSCALEENABLE", 0),
@@ -1136,17 +1134,12 @@ fn wait_page() {
     crate::opengl32::remote::wait_idle();
 }
 
-/// MaxUserClipPlanes in the caps (device_caps) on the WebGPU backend.
+/// MaxUserClipPlanes in the caps (device_caps) on both GL and WebGPU backends.
 const MAX_USER_CLIP_PLANES: u32 = 6;
 
-/// MaxUserClipPlanes as the caps report it: the WebGPU backend's (wgpu, wgsl.rs CLIP); the GL
-/// backend has none.
+/// MaxUserClipPlanes as the caps report it (6 on both GL and WebGPU backends).
 fn max_user_clip_planes() -> u32 {
-    if backend::webgpu() {
-        MAX_USER_CLIP_PLANES
-    } else {
-        0
-    }
+    MAX_USER_CLIP_PLANES
 }
 
 /// The slot Set/GetClipPlane use for `index`: Wine's d3d9 min(index, max_user_clip_planes - 1),
@@ -6786,12 +6779,6 @@ pub mod IDirect3DDevice9 {
                 }
             }
         }
-        if !backend::webgpu() {
-            crate::faked::faked!(
-                "d3d9",
-                "SetClipPlane: user clip planes not applied (GL backend)"
-            );
-        }
         S_OK
     }
 
@@ -10827,6 +10814,8 @@ mod fog_source_tests;
 mod stateblock_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_canvas_frames;
+#[cfg(test)]
+mod tests_clip_planes;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_d3d9_cs;
 #[cfg(all(test, not(target_family = "wasm")))]

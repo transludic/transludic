@@ -865,6 +865,101 @@ pub(super) fn mat_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     m
 }
 
+/// The inverse of a 4x4 matrix (Direct3D's row-major layout, as `transforms` holds it), None
+/// when it is singular.
+pub(super) fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
+    let m: [f64; 16] = m.map(|v| v as f64);
+    let mut inv = [0f64; 16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
+        + m[9] * m[7] * m[14]
+        + m[13] * m[6] * m[11]
+        - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
+        - m[8] * m[7] * m[14]
+        - m[12] * m[6] * m[11]
+        + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
+        + m[8] * m[7] * m[13]
+        + m[12] * m[5] * m[11]
+        - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
+        - m[8] * m[6] * m[13]
+        - m[12] * m[5] * m[10]
+        + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15]
+        - m[9] * m[3] * m[14]
+        - m[13] * m[2] * m[11]
+        + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15]
+        + m[8] * m[3] * m[14]
+        + m[12] * m[2] * m[11]
+        - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15]
+        - m[8] * m[3] * m[13]
+        - m[12] * m[1] * m[11]
+        + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14]
+        + m[8] * m[2] * m[13]
+        + m[12] * m[1] * m[10]
+        - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15]
+        + m[5] * m[3] * m[14]
+        + m[13] * m[2] * m[7]
+        - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15]
+        - m[4] * m[3] * m[14]
+        - m[12] * m[2] * m[7]
+        + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15]
+        + m[4] * m[3] * m[13]
+        + m[12] * m[1] * m[7]
+        - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14]
+        - m[4] * m[2] * m[13]
+        - m[12] * m[1] * m[6]
+        + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
+        - m[5] * m[3] * m[10]
+        - m[9] * m[2] * m[7]
+        + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
+        + m[4] * m[3] * m[10]
+        + m[8] * m[2] * m[7]
+        - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11]
+        - m[4] * m[3] * m[9]
+        - m[8] * m[1] * m[7]
+        + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10]
+        + m[4] * m[2] * m[9]
+        + m[8] * m[1] * m[6]
+        - m[8] * m[2] * m[5];
+    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if det.abs() < 1e-30 {
+        return None;
+    }
+    Some(inv.map(|v| (v / det) as f32))
+}
+
+pub(super) fn transpose(m: &[f32; 16]) -> [f32; 16] {
+    let mut t = [0.0; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            t[c * 4 + r] = m[r * 4 + c];
+        }
+    }
+    t
+}
+
+/// Row vector `v` times matrix `m` (Direct3D's convention: v' = v M).
+pub(super) fn transform4(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
+    let mut o = [0.0; 4];
+    for (c, oc) in o.iter_mut().enumerate() {
+        *oc = (0..4).map(|r| v[r] * m[r * 4 + c]).sum();
+    }
+    o
+}
+
 /// The inverse transpose of a matrix's upper 3x3, as GL's column-major mat3 of the row-vector
 /// convention (normals transform as n * (M^-1)^T, and the column-major upload transposes).
 pub(super) fn normal_matrix(m: &[f32; 16]) -> [f32; 9] {
@@ -2919,6 +3014,14 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             .get(&st.pixel_shader)
             .filter(|o| o.kind == Some(Kind::PixelShader) && !o.blob.is_empty())
             .map(|_| st.pixel_shader);
+        // User clip planes enabled (D3DRS_CLIPPING and D3DRS_CLIPPLANEENABLE).
+        // Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock (WINED3D_RS_CLIPPING)
+        let clip_mask = if st.render_states[rs::CLIPPING] != 0 {
+            (st.render_states[rs::CLIPPLANEENABLE] & 0x3f) as u8
+        } else {
+            0
+        };
+        let clip_v4 = glsl::clip_vec4s(clip_mask);
         let vs = match vs_obj {
             Some(obj) => {
                 // Inputs fed from D3DCOLOR elements are swizzled; which register reads which
@@ -2932,7 +3035,10 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                         .get(&obj)
                         .map_or(Vec::new(), |o| vs_input_dcls(&o.blob))
                 });
-                let mut key = glsl::VsKey::default();
+                let mut key = glsl::VsKey {
+                    clip: clip_mask,
+                    ..Default::default()
+                };
                 let r = &st.render_states;
                 if r.get(rs::FOGENABLE).is_some_and(|&v| v != 0)
                     && r.get(rs::FOGTABLEMODE).is_some_and(|&v| v != 0)
@@ -2950,7 +3056,11 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 }
                 VsHalf::Shader(obj, key)
             }
-            None => VsHalf::Ffp(Self::ffp_vs_key(st, &elems)),
+            None => {
+                let mut k = Self::ffp_vs_key(st, &elems);
+                k.clip = clip_mask;
+                VsHalf::Ffp(k)
+            }
         };
         let vertex_fog = matches!(vs, VsHalf::Shader(..))
             || matches!(vs, VsHalf::Ffp(k) if k.fog != 0 && k.fog != 5);
@@ -2960,6 +3070,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             Some(obj) => {
                 let mut key = glsl::PsKey {
                     common: Self::frag_common(st, vertex_fog),
+                    clip: clip_v4,
                     point_sprite,
                     ..Default::default()
                 };
@@ -2999,6 +3110,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             None => {
                 let mut k = Self::ffp_ps_key(st);
                 k.common = Self::frag_common(st, vertex_fog);
+                k.clip = clip_v4;
                 k.point_sprite = point_sprite;
                 PsHalf::Ffp(k)
             }
@@ -3302,6 +3414,16 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                     self.set(key, "u_wv_blend", 14, &wvb);
                 }
                 self.set(key, "u_proj", 14, &fw(&proj));
+                if k.clip != 0 {
+                    // User clip planes in eye space: (V⁻¹)ᵀ c, so dot(c', V M p) = dot(c, M p).
+                    // Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock (FFP clip planes).
+                    let it = transpose(&invert(&view).unwrap_or(ident));
+                    let mut cp = Vec::with_capacity(super::MAX_CLIP_PLANES * 4);
+                    for p in st.clip_planes.iter().take(super::MAX_CLIP_PLANES) {
+                        cp.extend(fw(&transform4(&it, p.map(f32::from_bits))));
+                    }
+                    self.set(key, "u_clip_planes", 3, &cp);
+                }
                 self.set(key, "u_normalmat", 13, &fw(&normal_matrix(&wv)));
                 let mut tm = Vec::new();
                 for i in 0..8 {
@@ -3389,7 +3511,16 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                     self.set(key, "u_light_spot", 3, &fw(&spot));
                 }
             }
-            VsHalf::Shader(..) => {
+            VsHalf::Shader(_, k) => {
+                if k.clip != 0 {
+                    // Programmable vertex shader clip planes are already in clip space.
+                    // Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock
+                    let mut cp = Vec::with_capacity(super::MAX_CLIP_PLANES * 4);
+                    for p in st.clip_planes.iter().take(super::MAX_CLIP_PLANES) {
+                        cp.extend_from_slice(p);
+                    }
+                    self.set(key, "u_clip_planes", 3, &cp);
+                }
                 let mut c: Vec<u32> = st.vs_const_f[..vs_consts.min(st.vs_const_f.len())]
                     .iter()
                     .flatten()

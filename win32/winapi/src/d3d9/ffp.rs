@@ -128,7 +128,7 @@ pub struct VsKey {
     /// D3DRS_VERTEXBLEND weight count (0 = disabled/0weights, 1..=3 = 1..=3 weights across
     /// WORLDMATRIX(0..=vertex_blends)).
     pub vertex_blends: u8,
-    /// User clip planes enabled (bit per plane; WebGPU only, ffp_wgsl.rs).
+    /// User clip planes enabled (bit per plane 0..6, `D3DRS_CLIPPLANEENABLE`).
     pub clip: u8,
 }
 
@@ -155,8 +155,7 @@ pub struct PsKey {
     pub count: u8,
     pub specular_add: bool,
     pub common: FragCommon,
-    /// User clip planes: the clip distance interpolators to test (wgsl::clip_vec4s; WebGPU
-    /// only).
+    /// User clip planes: the clip distance interpolators to test (`glsl::clip_vec4s`).
     pub clip: u8,
     /// Direct3D-immediate-mode colour keying (D3DRENDERSTATE_COLORKEYENABLE with a stage-0
     /// texture that has a source colour key): stage 0's texel is discarded when it lies in the
@@ -248,11 +247,17 @@ pub fn vertex(k: &VsKey) -> String {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
     s.push_str(glsl::POSITION_FIXUP);
     s.push_str(glsl::VARYINGS_OUT);
+    if k.clip != 0 {
+        s.push_str(&glsl::clip_varyings_out(glsl::clip_vec4s(k.clip)));
+    }
     s.push_str(
         "in vec4 a_pos;\nin vec4 a_blendweight;\nin vec3 a_normal;\nin vec4 a_diffuse;\nin vec4 a_specular;\nin float a_psize;\n",
     );
     for i in 0..k.tex_sets.min(8) {
         let _ = writeln!(s, "in vec4 a_tex{i};");
+    }
+    if k.clip != 0 {
+        s.push_str("uniform vec4 u_clip_planes[6];\n");
     }
     // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (lines 9268-9271) (LGPL-2.1-or-later)
     s.push_str(
@@ -294,6 +299,9 @@ void main() {
             s.push_str("    clip.z = max(min(clip.z, clip.w), 0.0);\n");
         }
         s.push_str("    gl_Position = d3d_fixup(clip);\n");
+        for idx in 0..glsl::clip_vec4s(k.clip) {
+            let _ = writeln!(s, "    d3d_cd{idx} = vec4(1.0);");
+        }
     } else if k.vertex_blends > 0 {
         // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (vertexblends).
         let n = k.vertex_blends.min(3) as usize;
@@ -310,21 +318,23 @@ void main() {
             let _ = writeln!(s, "    ec_pos += bw[{i}] * (u_wv_blend[{bi}] * pos4);");
         }
         s.push_str(
-            "    vec4 d3d_clip = u_proj * ec_pos;
-    gl_Position = d3d_fixup(d3d_clip);
-    float d3d_ez = ec_pos.z;
-    ec_pos /= ec_pos.w;
-",
+            "    vec4 d3d_clip = u_proj * ec_pos;\n    gl_Position = d3d_fixup(d3d_clip);\n",
         );
+        if k.clip != 0 {
+            s.push_str(&glsl::clip_distances(k.clip, "ec_pos"));
+        }
+        s.push_str("    float d3d_ez = ec_pos.z;\n    ec_pos /= ec_pos.w;\n");
     } else {
         s.push_str(
             "    vec4 ec_pos = u_wv * vec4(a_pos.xyz, 1.0);
     vec4 d3d_clip = u_proj * ec_pos;
     gl_Position = d3d_fixup(d3d_clip);
-    float d3d_ez = ec_pos.z;
-    ec_pos /= ec_pos.w;
 ",
         );
+        if k.clip != 0 {
+            s.push_str(&glsl::clip_distances(k.clip, "ec_pos"));
+        }
+        s.push_str("    float d3d_ez = ec_pos.z;\n    ec_pos /= ec_pos.w;\n");
     }
     s.push_str("    vec3 normal = vec3(0.0);\n");
     if k.normal && !k.rhw {
@@ -670,6 +680,9 @@ fn uses_texture(st: &Stage) -> bool {
 pub fn fragment(k: &PsKey) -> String {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
     s.push_str(glsl::VARYINGS_IN);
+    if k.clip != 0 {
+        s.push_str(&glsl::clip_varyings_in(k.clip));
+    }
     s.push_str(glsl::FRAG_COMMON_UNIFORMS);
     s.push_str("uniform vec4 u_tfactor;\nuniform vec4 u_tssconst[8];\nuniform vec4 u_bumpenv[8];\nuniform vec2 u_bumplum[8];\n");
     if k.color_key {
@@ -687,6 +700,9 @@ pub fn fragment(k: &PsKey) -> String {
         }
     }
     s.push_str("out vec4 o_color;\nvoid main() {\n");
+    if k.clip != 0 {
+        s.push_str(&glsl::clip_discard(k.clip));
+    }
     s.push_str(
         "    vec4 ret = d3d_c0;\n    vec4 temp_reg = vec4(0.0);\n    vec4 arg0, arg1, arg2;\n",
     );
