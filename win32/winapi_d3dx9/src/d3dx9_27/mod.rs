@@ -49,6 +49,8 @@ mod effect_misc_test_data;
 #[cfg(test)]
 mod effect_misc_tests;
 #[cfg(test)]
+mod effect_mixed_test_data;
+#[cfg(test)]
 mod effect_names_tests;
 #[cfg(test)]
 mod effect_pres_tests;

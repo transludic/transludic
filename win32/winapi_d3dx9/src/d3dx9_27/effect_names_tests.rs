@@ -1,49 +1,43 @@
-//! Element indices in parameter names (issue 989): "w[ 2]" is element 2, "w[-1]" is past the
-//! elements and no parameter, as C's atoi reads the index.
-//!
-//! ```hlsl
-//! float4 w[3]; float2 sm[3]; float4x4 cb[2]; row_major float4x4 rb[2];
-//! struct S { float4 a; float4 b; }; S st;
-//! ```
+//! Element indices in parameter names (issue 989), as Microsoft's d3dx9_27 answers them:
+//! tools/wineprobe/d3dx9_effect_raw_names.c and its .ms-d3dx9_27.txt ("GetParameterByName"
+//! lines) on `float3 v3[2]`. The index is decimal digits (wrapping in 32 bits) and a closing
+//! bracket; blanks, signs and letters make no parameter (Wine's atoi reads "v3[ 1]" as element
+//! 1, which Microsoft doesn't).
 
-use super::effect_consts_test_data::CONSTS_FX;
+use super::effect_mixed_test_data::MIXED_FX;
 use super::fx::Effect;
 
 #[test]
-fn element_index_is_read_as_atoi() {
-    let e = Effect::parse(CONSTS_FX).unwrap();
-    let w = e.get_parameter_by_name(None, "w").unwrap();
-    let elem = |k: usize| Some(e.params[w].members[k]);
+fn element_index_is_digits_in_brackets() {
+    let e = Effect::parse(MIXED_FX).unwrap();
+    let v3 = e.get_parameter_by_name(None, "v3").unwrap();
+    let (e0, e1) = (e.params[v3].members[0], e.params[v3].members[1]);
     for (name, want) in [
-        ("w[0]", elem(0)),
-        ("w[2]", elem(2)),
-        ("w[ 2]", elem(2)),
-        ("w[\t1]", elem(1)),
-        ("w[+1]", elem(1)),
-        ("w[1x]", elem(1)),
-        ("w[abc]", elem(0)),
-        ("w[3]", None),
-        ("w[-1]", None),
-        ("w[- 1]", elem(0)),
-        ("w[-0]", elem(0)),
-        // Past 32 bits the value wraps: 4294967297 is 1.
-        ("w[4294967297]", elem(1)),
-        ("w[4294967295]", None),
-        ("w[]", None),
-        ("w[1", None),
+        ("v3[0]", Some(e0)),
+        ("v3[1]", Some(e1)),
+        ("v3[ 1]", None),
+        ("v3[\t1]", None),
+        ("v3[-1]", None),
+        ("v3[abc]", None),
+        ("v3[1x]", None),
+        ("v3[+1]", None),
+        ("v3[- 1]", None),
+        ("v3[-0]", None),
+        ("v3[2]", None),
+        ("v3[4294967295]", None),
+        // 32-bit wrap: 4294967296 is 0, 4294967297 is 1.
+        ("v3[4294967296]", Some(e0)),
+        ("v3[4294967297]", Some(e1)),
+        ("v3[]", None),
+        ("v3[1", None),
+        ("v3[01]", Some(e1)),
+        ("v3[1].x", None),
+        ("v3[ 0]", None),
     ] {
         assert_eq!(e.get_parameter_by_name(None, name), want, "{name}");
     }
-    // The same through a parent handle and in the middle of a path.
-    let st = e.get_parameter_by_name(None, "st").unwrap();
-    assert_eq!(
-        e.get_parameter_by_name(Some(st), "a"),
-        e.get_parameter_by_name(None, "st.a")
-    );
-    let cb = e.get_parameter_by_name(None, "cb").unwrap();
-    assert_eq!(
-        e.get_parameter_by_name(None, "cb[ 1]"),
-        Some(e.params[cb].members[1])
-    );
-    assert_eq!(e.get_parameter_by_name(None, "cb[-1]"), None);
+    // Through the array's handle: neither its own name nor an index alone is a parameter.
+    assert_eq!(e.get_parameter_by_name(Some(v3), "v3"), None);
+    assert_eq!(e.get_parameter_by_name(Some(v3), "[0]"), None);
+    assert_eq!(e.get_parameter_by_name(Some(e0), "x"), None);
 }

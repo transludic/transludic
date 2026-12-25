@@ -1061,7 +1061,8 @@ impl Effect {
             return None;
         }
         // The name table has every full name as the effect spells it; a name it lacks may still
-        // reach a parameter through an element index spelled otherwise ("a[ 2]", issue 989).
+        // reach an element by an index spelled with leading zeros or wrapped ("a[01]",
+        // "a[4294967297]"; issue 989).
         let exact = match parent {
             None => self.names.get(name).copied(),
             Some(parent) => self.params[parent]
@@ -1069,7 +1070,9 @@ impl Effect {
                 .as_ref()
                 .and_then(|full| self.names.get(&format!("{full}.{name}")).copied()),
         };
-        if exact.is_some() {
+        // Below a parameter that has a full name only the table answers (an array's elements
+        // carry the array's own name, which isn't a parameter of it).
+        if exact.is_some() || parent.is_some_and(|q| self.params[q].full_name.is_some()) {
             return exact;
         }
         // Pass and technique annotations are not in the name table.
@@ -1096,11 +1099,20 @@ impl Effect {
     }
 
     fn get_parameter_element_by_name(&self, p: usize, name: &str) -> Option<usize> {
-        // The index as C's atoi reads it: blanks and a sign first, a negative or wrapped value
-        // is past the elements (issue 989).
-        let element = super::ctab::atoi(name.as_bytes());
-        let close = name.find(']')?;
-        if close == 0 || element >= self.params[p].element_count {
+        // Microsoft's d3dx9_27 (tools/wineprobe/d3dx9_effect_raw_names.ms-d3dx9_27.txt): the index
+        // is decimal digits, wrapping in 32 bits ("v3[4294967297]" is element 1), then ']';
+        // blanks, signs, letters or a missing ']' make no parameter. (Wine reads the index as C's
+        // atoi, so it accepts "v3[ 1]".)
+        let digits = name.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 || name.as_bytes().get(digits) != Some(&b']') {
+            return None;
+        }
+        let element = name.bytes().take(digits).fold(0u32, |v, c| {
+            v.wrapping_mul(10)
+                .wrapping_add(u32::from(c.wrapping_sub(b'0')))
+        });
+        let close = digits;
+        if element >= self.params[p].element_count {
             return None;
         }
         let m = *self.params[p].members.get(element as usize)?;
