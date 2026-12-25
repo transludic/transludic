@@ -32,6 +32,9 @@ fn setup_redirect(ctx: &mut runtime::Context) {
         ctx.memory.write::<u32>(DATA + off, at(2));
     }
     ctx.cpu.regs.esi = DATA;
+    // Cases 1, 2, and 5 execute MMX instructions; start with an empty x87 stack (st_top = 8)
+    // per Intel SDM Vol. 1 §9.6.
+    ctx.cpu.fpu = runtime::FPU::default();
 }
 
 #[test]
