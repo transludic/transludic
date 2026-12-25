@@ -264,21 +264,26 @@ fn round_rect_corner_continuity_and_small_corner_fallback() {
             let old_pen = SelectObject(&mut ctx, hdc, pen);
             let old_brush = SelectObject(&mut ctx, hdc, brush);
 
-            // 20x20 rounded corners on [0, 50) x [0, 50): row 0 starts at x=6, row 1 starts at
-            // x=4, so column 5 on row 1 MUST be a pen pixel (no corner gap).
+            // AA7: Wine dibdrv_RoundRect with 20x20 corners on [0, 50) x [0, 50) starts
+            // top-left rows 0, 1, 2, 3 at x = 7, 5, 4, 3 respectively (matching Wine's
+            // ellipse_first_quadrant(20, 20)).
             assert!(RoundRect(&mut ctx, hdc, 0, 0, 50, 50, 20, 20));
-            assert_eq!(GetPixel(&mut ctx, hdc, 6, 0), 0x0000_00ff, "row 0 start");
-            assert_eq!(GetPixel(&mut ctx, hdc, 4, 1), 0x0000_00ff, "row 1 start");
-            assert_eq!(
-                GetPixel(&mut ctx, hdc, 5, 1),
-                0x0000_00ff,
-                "row 1 col 5 bridges to row 0 col 6 without a gap"
-            );
-            assert_eq!(
-                GetPixel(&mut ctx, hdc, 44, 1),
-                0x0000_00ff,
-                "right corner mirror col 44 bridges without a gap"
-            );
+            for (y, want_start) in [(0, 7), (1, 5), (2, 4), (3, 3)] {
+                assert_eq!(
+                    GetPixel(&mut ctx, hdc, want_start - 1, y),
+                    0,
+                    "row {y} col {} outside corner must stay 0",
+                    want_start - 1
+                );
+                assert_eq!(
+                    GetPixel(&mut ctx, hdc, want_start, y),
+                    0x0000_00ff,
+                    "row {y} must start at col {want_start} (Wine)"
+                );
+            }
+            // Row 1 col 6 bridges to row 0 col 7 without a gap, and mirrored right corner too.
+            assert_eq!(GetPixel(&mut ctx, hdc, 6, 1), 0x0000_00ff);
+            assert_eq!(GetPixel(&mut ctx, hdc, 43, 1), 0x0000_00ff);
             // Every row 0..=24 must have its left outline 8-connected to the row below.
             for y in 0..24i32 {
                 let mut left_pen = |row: i32| -> Vec<i32> {
@@ -299,8 +304,32 @@ fn round_rect_corner_continuity_and_small_corner_fallback() {
                 );
             }
 
+            // AA7: 3x3, 4x4, and 5x5 corners each cut off the single corner pixel (matching Wine).
+            for (i, corner) in [3i32, 4, 5].into_iter().enumerate() {
+                let addr = 0x1_0000 + (i as u32) * 0x1000;
+                let hdc_c = dib_dc(&mut ctx, addr, 16, 16);
+                SelectObject(&mut ctx, hdc_c, pen);
+                SelectObject(&mut ctx, hdc_c, brush);
+                assert!(RoundRect(&mut ctx, hdc_c, 1, 1, 12, 12, corner, corner));
+                assert_eq!(
+                    GetPixel(&mut ctx, hdc_c, 1, 1),
+                    0,
+                    "{corner}x{corner} corner must cut off (1,1)"
+                );
+                assert_eq!(
+                    GetPixel(&mut ctx, hdc_c, 2, 1),
+                    0x0000_00ff,
+                    "{corner}x{corner} corner must light (2,1)"
+                );
+                assert_eq!(
+                    GetPixel(&mut ctx, hdc_c, 1, 2),
+                    0x0000_00ff,
+                    "{corner}x{corner} corner must light (1,2)"
+                );
+            }
+
             // Corner width or height <= 2 falls back to a plain Rectangle (corners lit!).
-            let hdc_fb = dib_dc(&mut ctx, 0x1_0000, 16, 16);
+            let hdc_fb = dib_dc(&mut ctx, 0x1_8000, 16, 16);
             SelectObject(&mut ctx, hdc_fb, pen);
             SelectObject(&mut ctx, hdc_fb, brush);
             assert!(RoundRect(&mut ctx, hdc_fb, 1, 1, 10, 10, 2, 8));
@@ -327,48 +356,137 @@ fn arc_non_circular_ellipse_and_full_turn_xor() {
             "::arc_non_circular_ellipse_and_full_turn_xor"
         ),
         || {
-            let mut ctx = crate::test_util::context_of(0x4_0000);
+            let mut ctx = crate::test_util::context_of(0x8_0000);
             let hdc = dib_dc(&mut ctx, 0x4000, 64, 32);
             let pen = gdi32::CreatePen(&mut ctx, 0, 1, COLORREF::from_rgb(0xff, 0, 0));
             let old_pen = SelectObject(&mut ctx, hdc, pen);
 
-            // Flat ellipse [2, 62) x [6, 26) -> rx=29.5, ry=9.5, center=(31.5, 15.5).
-            // Ray 1 at (61, 6) has dx=29.5, dy=9.5 -> parametric angle atan2(1, 1) = pi/4,
-            // so start point is near (31.5 + 29.5*0.707, 15.5 - 9.5*0.707) = (52, 9).
-            // Ray 2 at (2, 6) has dx=-29.5, dy=9.5 -> parametric angle 3*pi/4, end near (11, 9).
+            // Flat ellipse [2, 62) x [6, 26), ray 1 at (61, 6), ray 2 at (2, 6).
             assert!(Arc(&mut ctx, hdc, 2, 6, 62, 26, 61, 6, 2, 6));
-            // Top of the ellipse (x=31..32, y=6) must be lit.
             assert_eq!(GetPixel(&mut ctx, hdc, 31, 6), 0x0000_00ff);
-            // Right extremity (x=61, y=15) is outside [pi/4, 3*pi/4] so must stay unlit!
-            // (With the old non-parametric atan2 bug, start angle was ~18 deg, lighting near x=60.)
-            assert_eq!(GetPixel(&mut ctx, hdc, 60, 14), 0, "outside parametric arc");
+            assert_eq!(GetPixel(&mut ctx, hdc, 60, 14), 0, "outside arc");
             assert_eq!(
                 GetPixel(&mut ctx, hdc, 61, 15),
                 0,
                 "right extreme outside arc"
             );
-            // Check continuity: every column x in 12..=51 has at least one lit pixel in y=6..=11.
             for x in 12..=51i32 {
                 let any_lit = (6..=11).any(|y| GetPixel(&mut ctx, hdc, x, y) == 0x0000_00ff);
                 assert!(any_lit, "gap in flat ellipse arc at x={x}");
             }
 
-            // Full-turn XOR arc: start pixel must NOT be double-drawn (no hole!).
-            let hdc_xor = dib_dc(&mut ctx, 0x1_0000, 32, 32);
+            // AA3: Full 20x20 circle matches Wine's exact 52 pixels (4 symmetric reflections of
+            // Wine's ellipse_first_quadrant(20, 20) 13 points).
+            let hdc_20 = dib_dc(&mut ctx, 0x1_0000, 20, 20);
+            SelectObject(&mut ctx, hdc_20, pen);
+            assert!(Arc(&mut ctx, hdc_20, 0, 0, 20, 20, 20, 10, 20, 10));
+            let q0_wine: [(i32, i32); 13] = [
+                (19, 10),
+                (19, 11),
+                (19, 12),
+                (18, 13),
+                (18, 14),
+                (17, 15),
+                (16, 16),
+                (15, 17),
+                (14, 18),
+                (13, 18),
+                (12, 19),
+                (11, 19),
+                (10, 19),
+            ];
+            let mut expected_20 = std::collections::BTreeSet::new();
+            for (x, y) in q0_wine {
+                expected_20.insert((x, y));
+                expected_20.insert((19 - x, y));
+                expected_20.insert((x, 19 - y));
+                expected_20.insert((19 - x, 19 - y));
+            }
+            assert_eq!(expected_20.len(), 52);
+            let mut actual_20 = std::collections::BTreeSet::new();
+            for y in 0..20i32 {
+                for x in 0..20i32 {
+                    if GetPixel(&mut ctx, hdc_20, x, y) == 0x0000_00ff {
+                        actual_20.insert((x, y));
+                    }
+                }
+            }
+            assert_eq!(
+                actual_20, expected_20,
+                "20x20 Arc must match Wine's exact 52 pixels"
+            );
+
+            // AA3: Full 100x100 circle has exact 280 pixels, perfect 4-way symmetry, and no gaps.
+            let hdc_100 = dib_dc(&mut ctx, 0x2_0000, 100, 100);
+            SelectObject(&mut ctx, hdc_100, pen);
+            assert!(Arc(&mut ctx, hdc_100, 0, 0, 100, 100, 100, 50, 100, 50));
+            let mut actual_100 = std::collections::BTreeSet::new();
+            for y in 0..100i32 {
+                for x in 0..100i32 {
+                    if GetPixel(&mut ctx, hdc_100, x, y) == 0x0000_00ff {
+                        actual_100.insert((x, y));
+                    }
+                }
+            }
+            assert_eq!(actual_100.len(), 280, "100x100 circle pixel count");
+            for &(x, y) in &actual_100 {
+                assert!(actual_100.contains(&(99 - x, y)), "x symmetry at ({x},{y})");
+                assert!(actual_100.contains(&(x, 99 - y)), "y symmetry at ({x},{y})");
+                let has_neighbor = (-1..=1).any(|dx| {
+                    (-1..=1)
+                        .any(|dy| (dx != 0 || dy != 0) && actual_100.contains(&(x + dx, y + dy)))
+                });
+                assert!(has_neighbor, "isolated pixel at ({x},{y})");
+            }
+
+            // AA8: Open Arc excludes its final endpoint pixel so two meeting arcs drawn with
+            // R2_XORPEN cover the exact 52-pixel circle with zero cancelled/shared pixels.
+            let hdc_xor = dib_dc(&mut ctx, 0x4_0000, 20, 20);
             let white_pen =
                 gdi32::GetStockObject(&mut ctx, Ok(gdi32::GetStockObjectArg::WHITE_PEN));
             SelectObject(&mut ctx, hdc_xor, white_pen);
             gdi32::SetROP2(&mut ctx, hdc_xor, Ok(gdi32::R2::XORPEN));
-            // Circle [4, 29) x [4, 29), center (16, 16), radius 12; start == end == (28, 16).
-            assert!(Arc(&mut ctx, hdc_xor, 4, 4, 29, 29, 28, 16, 28, 16));
+            // Top half: (20, 10) -> (0, 10), then bottom half: (0, 10) -> (20, 10).
+            assert!(Arc(&mut ctx, hdc_xor, 0, 0, 20, 20, 20, 10, 0, 10));
+            // End pixel of top half is NOT drawn yet.
             assert_eq!(
-                GetPixel(&mut ctx, hdc_xor, 28, 16),
-                0x00ff_ffff,
-                "full-turn XOR start pixel must be drawn once, not cancelled out"
+                GetPixel(&mut ctx, hdc_xor, 0, 10),
+                0,
+                "open arc excludes end"
             );
-            assert_eq!(GetPixel(&mut ctx, hdc_xor, 16, 4), 0x00ff_ffff);
-            assert_eq!(GetPixel(&mut ctx, hdc_xor, 4, 16), 0x00ff_ffff);
-            assert_eq!(GetPixel(&mut ctx, hdc_xor, 16, 28), 0x00ff_ffff);
+            assert!(Arc(&mut ctx, hdc_xor, 0, 0, 20, 20, 0, 10, 20, 10));
+            let mut xor_20 = std::collections::BTreeSet::new();
+            for y in 0..20i32 {
+                for x in 0..20i32 {
+                    if GetPixel(&mut ctx, hdc_xor, x, y) == 0x00ff_ffff {
+                        xor_20.insert((x, y));
+                    }
+                }
+            }
+            assert_eq!(
+                xor_20, expected_20,
+                "two meeting XOR arcs must form the exact 52-pixel circle"
+            );
+
+            // AA8: Distinct rays that resolve to the same perimeter pixel draw the full ellipse
+            // (not a 1-pixel dot).
+            let hdc_same = dib_dc(&mut ctx, 0x5_0000, 20, 20);
+            SelectObject(&mut ctx, hdc_same, pen);
+            // Both (200, 9) and (100, 5) have different slopes (1/190 vs 5/90) that both
+            // resolve to perimeter pixel (19, 8) -> full 52-pixel circle.
+            assert!(Arc(&mut ctx, hdc_same, 0, 0, 20, 20, 200, 9, 100, 5));
+            let mut same_20 = std::collections::BTreeSet::new();
+            for y in 0..20i32 {
+                for x in 0..20i32 {
+                    if GetPixel(&mut ctx, hdc_same, x, y) == 0x0000_00ff {
+                        same_20.insert((x, y));
+                    }
+                }
+            }
+            assert_eq!(
+                same_20, expected_20,
+                "start and end hitting the same pixel must draw the full ellipse"
+            );
 
             SelectObject(&mut ctx, hdc, old_pen);
             DeleteObject(&mut ctx, pen);
