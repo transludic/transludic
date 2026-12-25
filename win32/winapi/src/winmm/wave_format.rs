@@ -143,10 +143,10 @@ fn sample_s16(sample: Sample, s: &[u8]) -> i16 {
 /// for a short cbSize). `direct` is WAVE_FORMAT_DIRECT: a container size no device takes is then
 /// MMSYSERR_INVALPARAM, as is an extensible format's wrong nAvgBytesPerSec.
 ///
-/// Windows' rules, as Wine's tests record them (dlls/winmm/tests/wave.c validate_fmt), with two
-/// leniencies for plain WAVEFORMATEX, where those tests take any of NOERROR, BADFORMAT and
-/// INVALPARAM: integer PCM's sample size is rounded up to whole bytes (as Wine's mapper does), and
-/// nBlockAlign isn't checked. A-law and mu-law have no decoder here: WAVERR_BADFORMAT (faked).
+/// Windows' rules, as Wine's tests record them (dlls/winmm/tests/wave.c validate_fmt): PCM and
+/// IEEE float require whole-byte sample widths and `nBlockAlign == nChannels * wBitsPerSample / 8`
+/// for both plain WAVEFORMATEX and WAVEFORMATEXTENSIBLE. A-law and mu-law have no decoder here:
+/// WAVERR_BADFORMAT (faked).
 // Wine: dlls/winmm/tests/wave.c validate_fmt (the expected results)
 pub fn classify(
     fmt: &super::WAVEFORMATEX,
@@ -171,13 +171,7 @@ pub fn classify(
         if fmt.nChannels > 2 {
             return Err(WAVERR_BADFORMAT);
         }
-        // Plain PCM of an odd size: rounded up to whole bytes.
-        let bits = if fmt.wFormatTag == WAVE_FORMAT_PCM {
-            fmt.wBitsPerSample.div_ceil(8).saturating_mul(8)
-        } else {
-            fmt.wBitsPerSample
-        };
-        (fmt.wFormatTag, bits, bits)
+        (fmt.wFormatTag, fmt.wBitsPerSample, fmt.wBitsPerSample)
     };
     if !matches!(tag, WAVE_FORMAT_PCM | WAVE_FORMAT_IEEE_FLOAT) {
         crate::faked::faked!(
@@ -189,20 +183,19 @@ pub fn classify(
     if fmt.nChannels == 0 || fmt.nSamplesPerSec == 0 {
         return Err(WAVERR_BADFORMAT);
     }
-    if extensible {
-        let align = u32::from(fmt.nChannels).saturating_mul(u32::from(bits)) >> 3;
-        if u32::from(fmt.nBlockAlign) != align {
-            return Err(WAVERR_BADFORMAT);
-        }
-        if u64::from(fmt.nAvgBytesPerSec)
+    let align = u32::from(fmt.nChannels).saturating_mul(u32::from(bits)) >> 3;
+    if u32::from(fmt.nBlockAlign) != align {
+        return Err(WAVERR_BADFORMAT);
+    }
+    if extensible
+        && u64::from(fmt.nAvgBytesPerSec)
             != u64::from(fmt.nBlockAlign).saturating_mul(u64::from(fmt.nSamplesPerSec))
-        {
-            return Err(if direct {
-                MMSYSERR_INVALPARAM
-            } else {
-                WAVERR_BADFORMAT
-            });
-        }
+    {
+        return Err(if direct {
+            MMSYSERR_INVALPARAM
+        } else {
+            WAVERR_BADFORMAT
+        });
     }
     let unsupported = if direct {
         MMSYSERR_INVALPARAM
