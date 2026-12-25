@@ -6985,6 +6985,17 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     let tail_jumps = f.pointer_tail_jumps();
     let live = liveness(f, &tail_jumps);
     let mode = x87_mode(f, x);
+    let writes_df = f.instrs.iter().any(|i| {
+        matches!(
+            i.mnemonic(),
+            Mnemonic::Cld
+                | Mnemonic::Std
+                | Mnemonic::Popf
+                | Mnemonic::Popfd
+                | Mnemonic::Iret
+                | Mnemonic::Iretd
+        )
+    });
     let mut r = Region {
         pc: f.pc,
         split: f.siblings.is_some(),
@@ -6999,6 +7010,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         entries: Vec::new(),
         x87: mode,
         dos: f.dos.is_some(),
+        writes_df,
     };
     let mut st = Stats::default();
     // The IR blocks within guest blocks (site versions, and the code after such a site), which

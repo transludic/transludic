@@ -890,6 +890,10 @@ pub struct Region {
     /// A flat DOS program's function (front_dos.rs): calls pass the flags both ways, and the
     /// back end leaves out the Windows-only call shapes.
     pub dos: bool,
+    /// True if any instruction in the region writes the direction flag (`cld`, `std`, `popf`,
+    /// `popfd`, `iret`, `iretd`). Used by flat-DOS lowering (H72) so only functions that change
+    /// `DF` force `writes_direction` on calls and exits.
+    pub writes_df: bool,
 }
 
 /// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,

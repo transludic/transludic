@@ -5313,6 +5313,7 @@ fn module_tc_linked_opt(
             tso::TsoMode::Off
         },
         vga_planar: plan.vga_planar,
+        writes_direction: plan.direction.contains(&r.pc) || (r.dos && r.writes_df),
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
         pointer_flag_calls: (!plan.pointer_flag_calls.is_empty())
@@ -5574,7 +5575,7 @@ pub fn module_tc_body(
             .then_some(&plan.pointer_returns_flags),
         words: plan.words.as_ref(),
         frames: plan.frames.as_ref(),
-        writes_direction: r.dos || plan.direction.contains(&r.pc),
+        writes_direction: plan.direction.contains(&r.pc) || (r.dos && r.writes_df),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
         ro_ranges: &plan.ro_ranges,
@@ -7247,8 +7248,7 @@ fn emit_with<'a>(
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             // A private register frame and a returned value are the caller's to interpret.
-            returns_flags: r.dos
-                || guarded_regs
+            returns_flags: guarded_regs
                 || values.is_some()
                 || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
             pointer_returns_flags: links
@@ -7257,7 +7257,7 @@ fn emit_with<'a>(
             pointer_flag_calls: links.pointer_flag_calls,
             row: links.row,
             reads_flags: links.reads_flags,
-            writes_direction: r.dos || links.writes_direction,
+            writes_direction: links.writes_direction || (r.dos && r.writes_df),
             flag_returns: links.returns_flags,
             mid: matches!(mode, EntryMode::OtherEntry),
             internal_mid: links.internal_mid,

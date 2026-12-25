@@ -324,3 +324,100 @@ fn flat_dos_ret_after_unknown_jump_and_taken_block() {
     let live = live_in_calls(&cfg, &mode).0;
     assert!(!kill_dead(&live, 0x3010).contains("flags.cf"), "{live:x?}");
 }
+
+#[test]
+fn flat_dos_flags_in_and_df_only_where_used() {
+    // H72: flat-DOS functions that do not read/write DF must not reload all flags at entry or
+    // after calls with dead arithmetic flags, while functions that read/write DF or read live
+    // arithmetic flags across calls still carry them.
+    //
+    // 0x1000: call 0x2000; xor eax, eax; ret         (plain: dead flags after call, no DF)
+    // 0x2000: mov eax, 1; ret                         (plain leaf: no flags read, no DF)
+    // 0x3000: call 0x4000; jc 0x3009; xor eax, eax; ret / 0x3009: ret (reads CF after call)
+    // 0x4000: stc; ret                                (returns CF to 0x3000, no DF)
+    // 0x5000: std; ret                                (writes DF, no arith flags returned)
+    // 0x6000: call 0x5000; movsb; ret                 (reads DF after call, dead arith flags)
+    let blocks = blocks32(&[
+        (0x1000, &[0xe8, 0xfb, 0x0f, 0x00, 0x00]),
+        (0x1005, &[0x31, 0xc0, 0xc3]),
+        (0x2000, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]),
+        (0x3000, &[0xe8, 0xfb, 0x0f, 0x00, 0x00]),
+        (0x3005, &[0x72, 0x02]),
+        (0x3007, &[0x31, 0xc0, 0xc3]),
+        (0x3009, &[0xc3]),
+        (0x4000, &[0xf9, 0xc3]),
+        (0x5000, &[0xfd, 0xc3]),
+        (0x6000, &[0xe8, 0xfb, 0xef, 0xff, 0xff]),
+        (0x6005, &[0xa4, 0xc3]),
+    ]);
+    let part = partition(&[
+        (0x1000, &[0x1000, 0x1005]),
+        (0x2000, &[0x2000]),
+        (0x3000, &[0x3000, 0x3005, 0x3007, 0x3009]),
+        (0x4000, &[0x4000]),
+        (0x5000, &[0x5000]),
+        (0x6000, &[0x6000, 0x6005]),
+    ]);
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (mut state, _) = instrs32(&[0x90]);
+    state.module = crate::Module::Windows(crate::WindowsModule {
+        bits: 32,
+        flat_dos: true,
+        ..Default::default()
+    });
+    super::func::find_flag_readers(&part, &blocks, &Default::default());
+    let ret_depths = Default::default();
+    let emit = |idx: usize| {
+        let mut cg = super::CodeGen::new(&state, false, false, false);
+        cg.gen_function(&part.funcs[idx], &part, &blocks, &ret_depths);
+        cg.buf
+    };
+    let plain_caller = emit(0);
+    let plain_leaf = emit(1);
+    let arith_caller = emit(2);
+    let arith_callee = emit(3);
+    let df_writer = emit(4);
+    let df_reader = emit(5);
+    // Restore global CALL_FLAGS so other tests are unaffected.
+    *super::flaglive::CALL_FLAGS
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = super::flaglive::CallFlags::Abi;
+
+    assert!(
+        plain_caller.contains(
+            "if entry == 0x1000 { LFlags::default() } else { LFlags::from_flags(ctx.cpu.flags) }"
+        ) && !plain_caller.contains("flags = LFlags::from_flags")
+            && !plain_caller.contains("flags.df")
+            && !plain_caller.contains("to_flags")
+            && !plain_caller.contains("spill_arith"),
+        "plain caller should not spill/reload flags or DF:\n{plain_caller}"
+    );
+    assert!(
+        plain_leaf.contains(
+            "if entry == 0x2000 { LFlags::default() } else { LFlags::from_flags(ctx.cpu.flags) }"
+        ) && !plain_leaf.contains("to_flags")
+            && !plain_leaf.contains("spill_arith"),
+        "plain leaf should neither load at entry nor spill flags:\n{plain_leaf}"
+    );
+    assert!(
+        arith_caller.contains("flags = LFlags::from_flags(ctx.cpu.flags);"),
+        "caller reading CF after call must reload flags:\n{arith_caller}"
+    );
+    assert!(
+        arith_callee.contains("flags.spill_arith(&mut ctx.cpu.flags);"),
+        "callee returning CF without touching DF must spill arith while preserving DF:\n{arith_callee}"
+    );
+    assert!(
+        df_writer.contains("ctx.cpu.flags.set(Flags::DF, flags.df);"),
+        "DF writer with dead arith return must spill DF without forcing arith flags:\n{df_writer}"
+    );
+    let call_line = df_reader
+        .lines()
+        .find(|l| l.contains("f_5000(ctx, 0x5000)"))
+        .expect("call to f_5000");
+    assert!(
+        call_line.contains("flags.df = ctx.cpu.flags.contains(Flags::DF);")
+            && !call_line.contains("flags = LFlags::from_flags(ctx.cpu.flags);"),
+        "DF reader after dead-arith call must reload only DF:\n{call_line}"
+    );
+}
