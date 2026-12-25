@@ -66,7 +66,7 @@ fn fog_state_errors_queries_and_wgsl_validate() {
         let fs = crate::gl::ffp::fragment(&crate::gl::ffp::PsKey::default());
         crate::gl::arb::tests::validate(&vs).unwrap_or_else(|e| panic!("{e}\n{vs}"));
         crate::gl::arb::tests::validate(&fs).unwrap_or_else(|e| panic!("{e}\n{fs}"));
-        assert!(vs.contains("o.fog = dot(v0, D[cb +"));
+        assert!(vs.contains("o.fog = eye.z;"));
         assert!(fs.contains("abs(vin.fog)"));
     }
 }
