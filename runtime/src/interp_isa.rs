@@ -1212,9 +1212,9 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         // Windows mode, and restores EFLAGS (plus DOS IF when installed).
         Iretd => {
             let esp = ctx.cpu.regs.esp;
-            let t = ctx.memory.read_low::<u32>(esp);
-            let sel = ctx.memory.read_low::<u32>(esp.wrapping_add(4)) as u16;
-            let eflags = ctx.memory.read_low::<u32>(esp.wrapping_add(8));
+            let t = ctx.memory.read::<u32>(esp);
+            let sel = ctx.memory.read::<u32>(esp.wrapping_add(4)) as u16;
+            let eflags = ctx.memory.read::<u32>(esp.wrapping_add(8));
             if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
                 far_transfer_err(ctx, i, "iretd", sel);
             }
@@ -1229,9 +1229,9 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         }
         Iret => {
             let esp = ctx.cpu.regs.esp;
-            let t = ctx.memory.read_low::<u16>(esp) as u32;
-            let sel = ctx.memory.read_low::<u16>(esp.wrapping_add(2));
-            let flags16 = ctx.memory.read_low::<u16>(esp.wrapping_add(4)) as u32;
+            let t = ctx.memory.read::<u16>(esp) as u32;
+            let sel = ctx.memory.read::<u16>(esp.wrapping_add(2));
+            let flags16 = ctx.memory.read::<u16>(esp.wrapping_add(4)) as u32;
             if !crate::dos::installed() && sel != ctx.cpu.regs.cs {
                 far_transfer_err(ctx, i, "iretw", sel);
             }
@@ -1265,9 +1265,9 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
                 retf_far(ctx, i, sel);
             }
             let t = if o16 {
-                ctx.memory.read_low::<u16>(esp) as u32
+                ctx.memory.read::<u16>(esp) as u32
             } else {
-                ctx.memory.read_low::<u32>(esp)
+                ctx.memory.read::<u32>(esp)
             };
             let n = if i.op_count() == 1 {
                 i.immediate16() as u32
@@ -1893,10 +1893,10 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             let old_esp = ctx.cpu.regs.esp;
             let (v, new_esp) = match size {
                 2 => (
-                    ctx.memory.read_low::<u16>(old_esp) as u32,
+                    ctx.memory.read::<u16>(old_esp) as u32,
                     old_esp.wrapping_add(2),
                 ),
-                _ => (ctx.memory.read_low::<u32>(old_esp), old_esp.wrapping_add(4)),
+                _ => (ctx.memory.read::<u32>(old_esp), old_esp.wrapping_add(4)),
             };
             if i.op_kind(0) == OpKind::Memory {
                 let a = ea_with_esp(ctx, i, new_esp);
