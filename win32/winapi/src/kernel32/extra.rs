@@ -1494,10 +1494,8 @@ fn open_event(name: Option<String>) -> u32 {
     let mut k = super::lock();
     let Some(&h) = k.names.get(&name) else {
         drop(k);
-        if super::xproc::linked()
-            && let Some((manual, signaled)) = super::xproc::query_event(&name)
-        {
-            return super::event::attach_remote_event(name, manual, signaled, false).to_raw();
+        if super::xproc::linked() {
+            super::event::note_xproc_named_event();
         }
         set_last_error(2); // ERROR_FILE_NOT_FOUND
         return 0;
@@ -1506,6 +1504,10 @@ fn open_event(name: Option<String>) -> u32 {
         Some(obj @ super::Object::Event(_)) => {
             if let Some(refs) = obj.refs() {
                 *refs = refs.wrapping_add(1);
+            }
+            drop(k);
+            if super::xproc::linked() {
+                super::event::note_xproc_named_event();
             }
             h.to_raw()
         }
@@ -1703,6 +1705,7 @@ pub fn ReadConsoleInputA(
     super::console_input::read_input_a(ctx, hConsoleInput, lpBuffer, nLength, lpNumberOfEventsRead)
 }
 
+// Wine: dlls/kernelbase/process.c FatalAppExitA
 /// The program ends with a message (logged, as a crash is reported).
 #[win32_derive::dllexport]
 pub fn FatalAppExitA(ctx: &mut Context, _uAction: u32, lpMessageText: u32) -> u32 {
@@ -1712,6 +1715,5 @@ pub fn FatalAppExitA(ctx: &mut Context, _uAction: u32, lpMessageText: u32) -> u3
         String::new()
     };
     log::error!("FatalAppExit: {msg}");
-    crate::crash::report_exit(1);
-    std::process::exit(1);
+    super::process::exit_process(1);
 }

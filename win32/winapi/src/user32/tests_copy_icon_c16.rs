@@ -179,6 +179,68 @@ fn copy_icon_resolves_resource_rejects_invalid_and_logs_oem() {
                 .any(|(_, _, what, n)| what.contains("stand-in") && *n > 0);
             assert!(logged, "copying an unresolved OEM stand-in must log faked!");
             DestroyIcon(ctx, oem_copy);
+
+            // 4. R4: IDC_ARROW (32512) and IDI_APPLICATION (32512) must not collide,
+            // nor may identical resource IDs from different modules collide.
+            const IMAGE_CURSOR: u32 = 2;
+            const IDC_ARROW: u32 = 32512;
+            let arrow = LoadCursorW(ctx, 0, Ptr::new(IDC_ARROW));
+            let app_icon = LoadIconW(ctx, 0, Ptr::new(IDI_APPLICATION));
+            assert_ne!(
+                arrow, app_icon,
+                "IDC_ARROW and IDI_APPLICATION share numeric ID 32512 but must get distinct handles"
+            );
+            let arrow_copy = CopyImage(ctx, arrow, IMAGE_CURSOR, 16, 16, 0);
+            assert_ne!(arrow_copy, 0);
+            assert!(GetIconInfo(ctx, arrow_copy, info_addr));
+            let [f_cur, _, _, cur_mask, cur_color]: [u32; 5] = ctx.memory.read(info_addr);
+            assert_eq!(f_cur, 0, "copying IDC_ARROW stand-in must remain a cursor");
+            if cur_mask != 0 {
+                gdi32::DeleteObject(ctx, HANDLE::from_raw(cur_mask));
+            }
+            if cur_color != 0 {
+                gdi32::DeleteObject(ctx, HANDLE::from_raw(cur_color));
+            }
+            DestroyCursor(ctx, arrow_copy);
+
+            let mod_a = LoadIconA(ctx, 0x40_0000, Ptr::new(1));
+            let mod_b = LoadIconA(ctx, 0x50_0000, Ptr::new(1));
+            assert_ne!(
+                mod_a, mod_b,
+                "same icon ID in two different modules must get distinct stand-in handles"
+            );
+
+            // 5. R24: LoadImage with explicit 16x16 size preserves that size on CopyImage(0, 0).
+            let small = LoadImageW(ctx, 0, Ptr::new(IDI_APPLICATION), IMAGE_ICON, 16, 16, 0);
+            assert_ne!(small.to_raw(), 0);
+            assert_ne!(small.to_raw(), app_icon);
+            let small_copy = CopyImage(ctx, small.to_raw(), IMAGE_ICON, 0, 0, 0);
+            assert_ne!(small_copy, 0);
+            assert!(GetIconInfo(ctx, small_copy, info_addr));
+            let [_, _, _, sm_mask, sm_color]: [u32; 5] = ctx.memory.read(info_addr);
+            let bm_out = 0x3f_0100;
+            assert_ne!(
+                gdi32::GetObjectW(ctx, HANDLE::from_raw(sm_mask), 24, bm_out),
+                0
+            );
+            let sm_w = ctx.memory.read::<i32>(bm_out + 4);
+            let sm_h = ctx.memory.read::<i32>(bm_out + 8);
+            assert_eq!(
+                sm_w, 16,
+                "CopyImage(0, 0) must keep 16px width from LoadImage"
+            );
+            assert_eq!(
+                if sm_color != 0 { sm_h } else { sm_h / 2 },
+                16,
+                "CopyImage(0, 0) must keep 16px height from LoadImage"
+            );
+            if sm_mask != 0 {
+                gdi32::DeleteObject(ctx, HANDLE::from_raw(sm_mask));
+            }
+            if sm_color != 0 {
+                gdi32::DeleteObject(ctx, HANDLE::from_raw(sm_color));
+            }
+            DestroyIcon(ctx, small_copy);
         },
     );
 }

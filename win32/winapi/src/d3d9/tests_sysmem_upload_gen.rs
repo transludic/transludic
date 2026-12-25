@@ -100,11 +100,14 @@ fn sysmem_texture_skips_redundant_uploads_and_keeps_dirty() {
             assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
 
             // Must have uploaded only once (not 3 times) and kept dirty=true for UpdateTexture.
-            let uploads = glbackend::test_tex_uploads(src);
-            if uploads > 0 {
+            // R34: only skip upload-count checks when there is no GL backend; with GL active,
+            // require exact counts (failing if uploads == 0).
+            let has_gl = glbackend::test_has_gl();
+            if has_gl {
                 assert_eq!(
-                    uploads, 1,
-                    "unchanged sysmem texture re-uploaded every draw"
+                    glbackend::test_tex_uploads(src),
+                    1,
+                    "unchanged sysmem texture must upload exactly once"
                 );
             }
             assert!(
@@ -121,7 +124,7 @@ fn sysmem_texture_skips_redundant_uploads_and_keeps_dirty() {
             assert_eq!(IDirect3DDevice9::BeginScene(ctx, dev), S_OK);
             draw_tri(ctx, dev);
             assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
-            if uploads > 0 {
+            if has_gl {
                 assert_eq!(glbackend::test_tex_uploads(src), 1);
             }
 
@@ -159,7 +162,7 @@ fn sysmem_texture_skips_redundant_uploads_and_keeps_dirty() {
             draw_tri(ctx, dev);
             draw_tri(ctx, dev);
             assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
-            if uploads > 0 {
+            if has_gl {
                 assert_eq!(glbackend::test_tex_uploads(src), 2);
             }
             assert!(!lock().objects.get(&surf).unwrap().dirty);
@@ -195,7 +198,7 @@ fn sysmem_texture_skips_redundant_uploads_and_keeps_dirty() {
             assert_eq!(IDirect3DDevice9::BeginScene(ctx, dev), S_OK);
             draw_tri(ctx, dev);
             assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
-            if uploads > 0 {
+            if has_gl {
                 assert_eq!(glbackend::test_tex_uploads(src), 3);
             }
         },
@@ -218,4 +221,180 @@ fn sysmem_needs_upload_tracks_generations_per_level() {
     };
     bump_data_gen(&mut o);
     assert_eq!(o.data_gen, 1);
+}
+
+#[test]
+fn get_render_target_data_then_update_texture_copies_each_round() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::get_render_target_data_then_update_texture_copies_each_round"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let (_d3d, dev) = device(ctx);
+            glbackend::test_enable_stats();
+            let has_gl = glbackend::test_has_gl();
+            assert_eq!(
+                IDirect3DDevice9::GetBackBuffer(ctx, dev, 0, 0, 0, OUT),
+                S_OK
+            );
+            let bb = ctx.memory.read::<u32>(OUT);
+
+            assert_eq!(
+                IDirect3DDevice9::CreateRenderTarget(
+                    ctx,
+                    dev,
+                    4,
+                    4,
+                    D3DFMT_A8R8G8B8,
+                    0,
+                    0,
+                    0,
+                    OUT,
+                    0
+                ),
+                S_OK
+            );
+            let rt = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirect3DDevice9::CreateTexture(
+                    ctx,
+                    dev,
+                    4,
+                    4,
+                    1,
+                    0,
+                    D3DFMT_A8R8G8B8,
+                    D3DPOOL_SYSTEMMEM,
+                    OUT,
+                    0
+                ),
+                S_OK
+            );
+            let src = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirect3DTexture9::GetSurfaceLevel(ctx, src, 0, OUT), S_OK);
+            let src_surf = ctx.memory.read::<u32>(OUT);
+
+            assert_eq!(
+                IDirect3DDevice9::CreateTexture(
+                    ctx,
+                    dev,
+                    4,
+                    4,
+                    1,
+                    0,
+                    D3DFMT_A8R8G8B8,
+                    D3DPOOL_DEFAULT,
+                    OUT,
+                    0
+                ),
+                S_OK
+            );
+            let dst = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirect3DTexture9::GetSurfaceLevel(ctx, dst, 0, OUT), S_OK);
+            let dst_surf = ctx.memory.read::<u32>(OUT);
+
+            // Also create a 64x64 sysmem readback surface to check what was drawn to `bb`.
+            assert_eq!(
+                IDirect3DDevice9::CreateOffscreenPlainSurface(
+                    ctx,
+                    dev,
+                    64,
+                    64,
+                    D3DFMT_X8R8G8B8,
+                    D3DPOOL_SYSTEMMEM,
+                    OUT,
+                    0
+                ),
+                S_OK
+            );
+            let bb_read = ctx.memory.read::<u32>(OUT);
+            // Sample texture colour directly onto bb (D3DTSS_COLOROP=SELECTARG1, COLORARG1=TEXTURE).
+            assert_eq!(
+                IDirect3DDevice9::SetTextureStageState(ctx, dev, 0, 1, 2),
+                S_OK
+            );
+            assert_eq!(
+                IDirect3DDevice9::SetTextureStageState(ctx, dev, 0, 2, 2),
+                S_OK
+            );
+
+            // Round 1: clear RT to color 1, GetRenderTargetData -> UpdateTexture -> draw to bb.
+            let c1 = 0xff11_2233u32;
+            let c2 = 0xffaa_bbccu32;
+            assert_eq!(IDirect3DDevice9::SetRenderTarget(ctx, dev, 0, rt), S_OK);
+            assert_eq!(IDirect3DDevice9::Clear(ctx, dev, 0, 0, 1, c1, 1.0, 0), S_OK);
+            assert_eq!(
+                IDirect3DDevice9::GetRenderTargetData(ctx, dev, rt, src_surf),
+                S_OK
+            );
+            assert!(
+                lock().objects.get(&src_surf).unwrap().dirty,
+                "GetRenderTargetData must mark dest surface dirty (round 1)"
+            );
+            assert_eq!(IDirect3DDevice9::UpdateTexture(ctx, dev, src, dst), S_OK);
+            assert!(!lock().objects.get(&src_surf).unwrap().dirty);
+            assert_eq!(IDirect3DDevice9::SetRenderTarget(ctx, dev, 0, bb), S_OK);
+            assert_eq!(IDirect3DDevice9::Clear(ctx, dev, 0, 0, 1, 0, 1.0, 0), S_OK);
+            assert_eq!(IDirect3DDevice9::SetTexture(ctx, dev, 0, dst), S_OK);
+            assert_eq!(IDirect3DDevice9::BeginScene(ctx, dev), S_OK);
+            draw_tri(ctx, dev);
+            assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
+            if has_gl {
+                let (dst_addr, _) = object_data(ctx, dst_surf).unwrap();
+                assert_eq!(ctx.memory.read::<u32>(dst_addr), c1);
+                assert_eq!(glbackend::test_tex_uploads(dst), 1);
+                assert_eq!(
+                    IDirect3DDevice9::GetRenderTargetData(ctx, dev, bb, bb_read),
+                    S_OK
+                );
+                let (bb_addr, _) = object_data(ctx, bb_read).unwrap();
+                assert_eq!(
+                    ctx.memory.read::<u32>(bb_addr + 4 * 64 * 4 + 4 * 4) & 0x00ff_ffff,
+                    c1 & 0x00ff_ffff
+                );
+            }
+
+            // Round 2: clear RT to color 2, GetRenderTargetData -> UpdateTexture -> draw to bb.
+            // Without S3 (`mark_dirty`), src_surf stays clean so UpdateTexture skips copying c2.
+            assert_eq!(IDirect3DDevice9::SetRenderTarget(ctx, dev, 0, rt), S_OK);
+            assert_eq!(IDirect3DDevice9::Clear(ctx, dev, 0, 0, 1, c2, 1.0, 0), S_OK);
+            assert_eq!(
+                IDirect3DDevice9::GetRenderTargetData(ctx, dev, rt, src_surf),
+                S_OK
+            );
+            assert!(
+                lock().objects.get(&src_surf).unwrap().dirty,
+                "GetRenderTargetData must mark dest surface dirty (round 2)"
+            );
+            assert_eq!(IDirect3DDevice9::UpdateTexture(ctx, dev, src, dst), S_OK);
+            assert!(!lock().objects.get(&src_surf).unwrap().dirty);
+            assert_eq!(IDirect3DDevice9::SetRenderTarget(ctx, dev, 0, bb), S_OK);
+            assert_eq!(IDirect3DDevice9::Clear(ctx, dev, 0, 0, 1, 0, 1.0, 0), S_OK);
+            assert_eq!(IDirect3DDevice9::BeginScene(ctx, dev), S_OK);
+            draw_tri(ctx, dev);
+            assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
+            if has_gl {
+                let (dst_addr, _) = object_data(ctx, dst_surf).unwrap();
+                assert_eq!(
+                    ctx.memory.read::<u32>(dst_addr),
+                    c2,
+                    "second GetRenderTargetData + UpdateTexture must copy the new colour"
+                );
+                assert_eq!(glbackend::test_tex_uploads(dst), 2);
+                assert_eq!(
+                    IDirect3DDevice9::GetRenderTargetData(ctx, dev, bb, bb_read),
+                    S_OK
+                );
+                let (bb_addr, _) = object_data(ctx, bb_read).unwrap();
+                assert_eq!(
+                    ctx.memory.read::<u32>(bb_addr + 4 * 64 * 4 + 4 * 4) & 0x00ff_ffff,
+                    c2 & 0x00ff_ffff,
+                    "second round draw must render the updated colour"
+                );
+            }
+        },
+    );
 }

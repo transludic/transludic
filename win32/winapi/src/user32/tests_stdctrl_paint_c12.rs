@@ -18,15 +18,30 @@ const WS_DISABLED: u32 = 0x0800_0000;
 const WS_POPUP: u32 = 0x8000_0000;
 
 const WM_DRAWITEM: u32 = 0x002b;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_PRINTCLIENT: u32 = 0x0318;
+const BM_SETCHECK: u32 = 0x00f1;
+const BM_GETSTATE: u32 = 0x00f2;
+const BM_SETSTATE: u32 = 0x00f3;
+const MK_LBUTTON: u32 = 0x0001;
 
 const ODT_BUTTON: u32 = 4;
 const ODT_STATIC: u32 = 5;
 const ODA_DRAWENTIRE: u32 = 1;
+const ODA_SELECT: u32 = 2;
+const ODA_FOCUS: u32 = 4;
+const ODS_SELECTED: u32 = 0x0001;
 const ODS_DISABLED: u32 = 0x0004;
+const ODS_FOCUS: u32 = 0x0010;
 
 const BS_PUSHBUTTON: u32 = 0x0;
+const BS_CHECKBOX: u32 = 0x2;
+const BS_RADIOBUTTON: u32 = 0x4;
 const BS_OWNERDRAW: u32 = 0xb;
+const BST_CHECKED: u32 = 0x0001;
+const BST_PUSHED: u32 = 0x0004;
 const SS_LEFT: u32 = 0x0;
 const SS_OWNERDRAW: u32 = 0xd;
 
@@ -100,6 +115,16 @@ fn make_mem_dc(
     FillRect(ctx, dc, Ptr::new(rc), brush.to_raw());
     gdi32::DeleteObject(ctx, brush);
     (dc, bmp)
+}
+
+fn read_pixels(ctx: &mut runtime::Context, dc: gdi32::HDC, w: i32, h: i32) -> Vec<u32> {
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push(gdi32::GetPixel(ctx, dc, x, y));
+        }
+    }
+    pixels
 }
 
 fn count_distinct_pixels(ctx: &mut runtime::Context, dc: gdi32::HDC, w: i32, h: i32) -> Vec<u32> {
@@ -212,6 +237,44 @@ fn ownerdraw_button_and_static_send_wm_drawitem() {
             assert_eq!(sdis[6], dc.to_raw());
             assert_eq!([sdis[7], sdis[8], sdis[9], sdis[10]], [0, 0, 60, 20]);
 
+            // R5: BM_SETSTATE(1) on a visible BS_OWNERDRAW button must deliver WM_DRAWITEM with
+            // ODA_SELECT and ODS_SELECTED, and WM_SETFOCUS must deliver ODA_FOCUS | ODS_FOCUS.
+            DRAWN.with(|d| d.borrow_mut().clear());
+            SendMessageA(ctx, btn, BM_SETSTATE, 1, 0);
+            let sel_items = DRAWN.with(|d| d.borrow().clone());
+            assert!(
+                sel_items
+                    .iter()
+                    .any(|(_, dis)| dis[3] == ODA_SELECT && (dis[4] & ODS_SELECTED) != 0),
+                "BM_SETSTATE(1) must send WM_DRAWITEM with ODA_SELECT | ODS_SELECTED: {sel_items:x?}"
+            );
+
+            DRAWN.with(|d| d.borrow_mut().clear());
+            SendMessageA(ctx, btn, WM_SETFOCUS, 0, 0);
+            let foc_items = DRAWN.with(|d| d.borrow().clone());
+            assert!(
+                foc_items
+                    .iter()
+                    .any(|(_, dis)| dis[3] == ODA_FOCUS && (dis[4] & ODS_FOCUS) != 0),
+                "WM_SETFOCUS must send WM_DRAWITEM with ODA_FOCUS | ODS_FOCUS: {foc_items:x?}"
+            );
+
+            // R5: WM_MOUSEMOVE while captured toggles BST_PUSHED when leaving/re-entering client.
+            SendMessageA(ctx, btn, WM_LBUTTONDOWN, MK_LBUTTON, 0x0005_0005);
+            assert_ne!(SendMessageA(ctx, btn, BM_GETSTATE, 0, 0) & BST_PUSHED, 0);
+            SendMessageA(ctx, btn, WM_MOUSEMOVE, MK_LBUTTON, 0x0200_0200);
+            assert_eq!(
+                SendMessageA(ctx, btn, BM_GETSTATE, 0, 0) & BST_PUSHED,
+                0,
+                "dragging pointer outside captured button must clear BST_PUSHED"
+            );
+            SendMessageA(ctx, btn, WM_MOUSEMOVE, MK_LBUTTON, 0x0005_0005);
+            assert_ne!(
+                SendMessageA(ctx, btn, BM_GETSTATE, 0, 0) & BST_PUSHED,
+                0,
+                "dragging pointer back inside captured button must restore BST_PUSHED"
+            );
+
             gdi32::DeleteDC(ctx, dc);
             gdi32::DeleteObject(ctx, bmp);
             DestroyWindow(ctx, parent);
@@ -307,8 +370,45 @@ fn standard_button_and_static_paint_face_and_text() {
                 bcolors.len() >= 3,
                 "button should draw face, border, and text pixels: {bcolors:x?}"
             );
+            // R33: compare pixels against an identical button with empty text so the test fails
+            // if DrawTextW is removed.
+            let btn_pixels = read_pixels(ctx, bdc, 80, 28);
+            let empty_btn = create_win(
+                ctx,
+                b"Button",
+                b"",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                80,
+                28,
+                parent,
+                3,
+            );
+            if hfont != 0 {
+                SendMessageA(ctx, empty_btn, 0x0030, hfont, 0);
+            }
+            let (ebdc, ebbmp) = make_mem_dc(ctx, 80, 28, magenta);
+            SendMessageA(ctx, empty_btn, WM_PRINTCLIENT, ebdc.to_raw(), 0);
+            let empty_btn_pixels = read_pixels(ctx, ebdc, 80, 28);
+            assert_ne!(
+                btn_pixels, empty_btn_pixels,
+                "button with text 'Play' must render differently from empty-text button"
+            );
 
-            // Static text: cleared to magenta, after WM_PRINTCLIENT must have background (+ glyphs if font loaded).
+            // R25: focused push button draws a focus rectangle distinct from unfocused.
+            SendMessageA(ctx, empty_btn, WM_SETFOCUS, 0, 0);
+            let (fbdc, fbbmp) = make_mem_dc(ctx, 80, 28, magenta);
+            SendMessageA(ctx, empty_btn, WM_PRINTCLIENT, fbdc.to_raw(), 0);
+            let focused_btn_pixels = read_pixels(ctx, fbdc, 80, 28);
+            assert_ne!(
+                empty_btn_pixels, focused_btn_pixels,
+                "focused button must draw a visible focus rectangle"
+            );
+            gdi32::DeleteDC(ctx, fbdc);
+            gdi32::DeleteObject(ctx, fbbmp);
+            gdi32::DeleteDC(ctx, ebdc);
+            gdi32::DeleteObject(ctx, ebbmp);
+
+            // Static text: cleared to magenta, after WM_PRINTCLIENT must differ from empty text.
             let (sdc, sbmp) = make_mem_dc(ctx, 80, 24, magenta);
             SendMessageA(ctx, st, WM_PRINTCLIENT, sdc.to_raw(), 0);
             let scolors = count_distinct_pixels(ctx, sdc, 80, 24);
@@ -316,12 +416,72 @@ fn standard_button_and_static_paint_face_and_text() {
                 !scolors.contains(&magenta),
                 "static background did not paint over client area: {scolors:x?}"
             );
+            let st_pixels = read_pixels(ctx, sdc, 80, 24);
+            let empty_st = create_win(
+                ctx,
+                b"Static",
+                b"",
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                80,
+                24,
+                parent,
+                4,
+            );
             if hfont != 0 {
-                assert!(
-                    scolors.len() >= 2,
-                    "static text should draw glyphs on top of background: {scolors:x?}"
-                );
+                SendMessageA(ctx, empty_st, 0x0030, hfont, 0);
             }
+            let (esdc, esbmp) = make_mem_dc(ctx, 80, 24, magenta);
+            SendMessageA(ctx, empty_st, WM_PRINTCLIENT, esdc.to_raw(), 0);
+            let empty_st_pixels = read_pixels(ctx, esdc, 80, 24);
+            assert_ne!(
+                st_pixels, empty_st_pixels,
+                "static with text 'Hello' must render differently from empty-text static"
+            );
+            gdi32::DeleteDC(ctx, esdc);
+            gdi32::DeleteObject(ctx, esbmp);
+
+            // R25 + R5: radio button indicator is visually distinct from checkbox, and BM_SETCHECK
+            // invalidates the control so repaint loops see the change.
+            let chk = create_win(
+                ctx,
+                b"Button",
+                b"Opt",
+                WS_CHILD | WS_VISIBLE | BS_CHECKBOX,
+                80,
+                24,
+                parent,
+                5,
+            );
+            let rad = create_win(
+                ctx,
+                b"Button",
+                b"Opt",
+                WS_CHILD | WS_VISIBLE | BS_RADIOBUTTON,
+                80,
+                24,
+                parent,
+                6,
+            );
+            ValidateRect(ctx, chk, Ptr::new(0));
+            SendMessageA(ctx, chk, BM_SETCHECK, BST_CHECKED, 0);
+            assert!(
+                GetUpdateRect(ctx, chk, Ptr::new(0), false),
+                "BM_SETCHECK must invalidate the checkbox"
+            );
+            SendMessageA(ctx, rad, BM_SETCHECK, BST_CHECKED, 0);
+            let (cdc, cbmp) = make_mem_dc(ctx, 80, 24, magenta);
+            let (rdc, rbmp) = make_mem_dc(ctx, 80, 24, magenta);
+            SendMessageA(ctx, chk, WM_PRINTCLIENT, cdc.to_raw(), 0);
+            SendMessageA(ctx, rad, WM_PRINTCLIENT, rdc.to_raw(), 0);
+            assert_ne!(
+                read_pixels(ctx, cdc, 80, 24),
+                read_pixels(ctx, rdc, 80, 24),
+                "radio button indicator must look distinct from square checkbox"
+            );
+            gdi32::DeleteDC(ctx, cdc);
+            gdi32::DeleteObject(ctx, cbmp);
+            gdi32::DeleteDC(ctx, rdc);
+            gdi32::DeleteObject(ctx, rbmp);
 
             if hfont != 0 {
                 gdi32::DeleteObject(ctx, HANDLE::from_raw(hfont));
@@ -332,6 +492,281 @@ fn standard_button_and_static_paint_face_and_text() {
             gdi32::DeleteDC(ctx, sdc);
             gdi32::DeleteObject(ctx, sbmp);
             DestroyWindow(ctx, parent);
+        },
+    );
+}
+
+#[test]
+fn dialog_canvas_checkbox_renders_stdctrl_check_state() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::dialog_canvas_checkbox_renders_stdctrl_check_state"
+        ),
+        || {
+            let mut ctx = context_of(0x40_0000);
+            let ctx = &mut ctx;
+            setup(ctx);
+
+            let parent = create_win(
+                ctx,
+                b"Static",
+                b"",
+                WS_POPUP | WS_VISIBLE,
+                160,
+                100,
+                HWND::null(),
+                0,
+            );
+            let chk = create_win(
+                ctx,
+                b"Button",
+                b"Check",
+                WS_CHILD | WS_VISIBLE | BS_CHECKBOX,
+                80,
+                24,
+                parent,
+                10,
+            );
+            let magenta = 0x00ff_00ff;
+            let (udc, ubmp) = make_mem_dc(ctx, 80, 24, magenta);
+            super::dialog_canvas::draw_control_for_test(ctx, udc, chk.to_raw(), 80, 24);
+            let unchecked_px = read_pixels(ctx, udc, 80, 24);
+
+            SendMessageA(ctx, chk, BM_SETCHECK, BST_CHECKED, 0);
+            let (cdc, cbmp) = make_mem_dc(ctx, 80, 24, magenta);
+            super::dialog_canvas::draw_control_for_test(ctx, cdc, chk.to_raw(), 80, 24);
+            let checked_px = read_pixels(ctx, cdc, 80, 24);
+
+            assert_ne!(
+                unchecked_px, checked_px,
+                "dialog_canvas checkbox must reflect stdctrl BM_SETCHECK state"
+            );
+            gdi32::DeleteDC(ctx, udc);
+            gdi32::DeleteObject(ctx, ubmp);
+            gdi32::DeleteDC(ctx, cdc);
+            gdi32::DeleteObject(ctx, cbmp);
+            DestroyWindow(ctx, parent);
+        },
+    );
+}
+
+#[test]
+fn canvas_dialog_controls_do_not_paint_into_host_window() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::canvas_dialog_controls_do_not_paint_into_host_window"
+        ),
+        || {
+            let mut ctx = context_of(0x40_0000);
+            let ctx = &mut ctx;
+            setup(ctx);
+
+            // Create the program's own top-level window so it owns the host pixel buffer,
+            // and fill its pixels with a known sentinel color.
+            let app = create_win(
+                ctx,
+                b"Static",
+                b"App",
+                WS_POPUP | WS_VISIBLE,
+                120,
+                80,
+                HWND::null(),
+                0,
+            );
+            let pixels_addr = super::state()
+                .window
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .borrow_mut()
+                .ensure_pixels(ctx);
+            let sentinel = 0x1122_3344u32;
+            let count = 120usize * 80usize;
+            for i in 0..count {
+                ctx.memory
+                    .write::<u32>(pixels_addr.wrapping_add((i * 4) as u32), sentinel);
+            }
+            let before =
+                ctx.memory.bytes[pixels_addr as usize..pixels_addr as usize + count * 4].to_vec();
+
+            let dlg = create_win(
+                ctx,
+                b"Static",
+                b"Dialog",
+                WS_POPUP | WS_VISIBLE,
+                100,
+                60,
+                app,
+                0,
+            );
+            let btn = create_win(
+                ctx,
+                b"Button",
+                b"OK",
+                WS_CHILD | WS_VISIBLE | BS_CHECKBOX,
+                80,
+                24,
+                dlg,
+                1,
+            );
+            let st = create_win(
+                ctx,
+                b"Static",
+                b"Label",
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                80,
+                20,
+                dlg,
+                2,
+            );
+
+            // Show the dialog via dialog_canvas, then trigger button/static state & paint msgs.
+            super::dialog_canvas::begin(ctx, dlg.to_raw());
+            assert_eq!(
+                super::state()
+                    .window
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .borrow()
+                    .pixels,
+                Some(pixels_addr),
+                "dialog_canvas::begin must keep the program's host pixel buffer intact"
+            );
+            assert!(
+                !super::dialog_canvas::is_dirty_for_test(),
+                "dialog_canvas::begin should have painted and cleared the dirty flag"
+            );
+            SendMessageA(ctx, btn, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageA(ctx, btn, BM_SETSTATE, 1, 0);
+            SendMessageA(ctx, btn, WM_SETFOCUS, 0, 0);
+            let txt = 0x1_2000;
+            write_cstr(ctx, txt, b"Updated");
+            SendMessageA(ctx, btn, 0x000c, 0, txt); // WM_SETTEXT
+            SendMessageA(ctx, btn, 0x000a, 0, 0); // WM_ENABLE
+            SendMessageA(ctx, btn, 0x000f, 0, 0); // WM_PAINT (wParam = 0)
+            SendMessageA(ctx, st, 0x000c, 0, txt); // WM_SETTEXT
+            SendMessageA(ctx, st, 0x000f, 0, 0); // WM_PAINT (wParam = 0)
+
+            let after = &ctx.memory.bytes[pixels_addr as usize..pixels_addr as usize + count * 4];
+            assert_eq!(
+                after,
+                before.as_slice(),
+                "controls in a dialog_canvas dialog must not paint into the program's host window pixels"
+            );
+            assert!(
+                super::dialog_canvas::is_dirty_for_test(),
+                "control state/paint updates in a dialog_canvas dialog must mark the canvas dirty"
+            );
+
+            super::dialog_canvas::end(ctx, dlg.to_raw());
+            DestroyWindow(ctx, dlg);
+            DestroyWindow(ctx, app);
+        },
+    );
+}
+
+#[test]
+fn shrunk_canvas_dialog_controls_clear_repaint_on_wm_paint() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::shrunk_canvas_dialog_controls_clear_repaint_on_wm_paint"
+        ),
+        || {
+            let mut ctx = context_of(0x40_0000);
+            let ctx = &mut ctx;
+            setup(ctx);
+
+            let app = create_win(
+                ctx,
+                b"Static",
+                b"App",
+                WS_POPUP | WS_VISIBLE,
+                120,
+                80,
+                HWND::null(),
+                0,
+            );
+            let dlg = create_win(
+                ctx,
+                b"Static",
+                b"Dialog",
+                WS_POPUP | WS_VISIBLE,
+                100,
+                60,
+                app,
+                0,
+            );
+            let btn = create_win(
+                ctx,
+                b"Button",
+                b"OK",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                80,
+                24,
+                dlg,
+                1,
+            );
+            let st = create_win(
+                ctx,
+                b"Static",
+                b"Label",
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                80,
+                20,
+                dlg,
+                2,
+            );
+
+            super::dialog_canvas::begin(ctx, dlg.to_raw());
+            super::paint::forget(app.to_raw());
+            super::paint::forget(dlg.to_raw());
+            super::paint::forget(btn.to_raw());
+            super::paint::forget(st.to_raw());
+            assert!(!super::paint::has_window_to_repaint());
+
+            // Invalidate while large, then shrink both controls before WM_PAINT arrives.
+            const SWP_NOMOVE: u32 = 0x0002;
+            const SWP_NOZORDER: u32 = 0x0004;
+            const SWP_NOACTIVATE: u32 = 0x0010;
+            InvalidateRect(ctx, btn, Ptr::new(0), true);
+            InvalidateRect(ctx, st, Ptr::new(0), true);
+            SetWindowPos(
+                ctx,
+                btn,
+                0,
+                0,
+                0,
+                40,
+                12,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            SetWindowPos(
+                ctx,
+                st,
+                0,
+                0,
+                0,
+                40,
+                10,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            assert!(super::paint::has_window_to_repaint());
+
+            // A single WM_PAINT must drop the entire update region so the modal loop does not spin.
+            SendMessageA(ctx, btn, 0x000f, 0, 0);
+            SendMessageA(ctx, st, 0x000f, 0, 0);
+            assert!(
+                !super::paint::has_window_to_repaint(),
+                "WM_PAINT on a shrunk canvas-dialog control must clear its entire update region"
+            );
+
+            super::dialog_canvas::end(ctx, dlg.to_raw());
+            DestroyWindow(ctx, dlg);
+            DestroyWindow(ctx, app);
         },
     );
 }

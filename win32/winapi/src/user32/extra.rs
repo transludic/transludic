@@ -825,8 +825,21 @@ pub fn GetOpenClipboardWindow(_ctx: &mut Context) -> HWND {
     HWND::from_raw(with_clipboard(|c| c.open.map_or(0, |(_, w)| w)))
 }
 
+/// If `hwnd` owns the clipboard and holds delayed-rendered formats (`h == 0`), ask it to render
+/// them via `WM_RENDERALLFORMATS` before `WM_DESTROY` tears the window down.
+// Wine: dlls/win32u/clipboard.c release_clipboard_owner
+pub(crate) fn render_clipboard_on_destroy(ctx: &mut Context, hwnd: u32) {
+    const WM_RENDERALLFORMATS: u32 = 0x0306;
+    let needs_render =
+        with_clipboard(|c| c.owner == hwnd && c.formats.iter().any(|&(_, h)| h == 0));
+    if needs_render {
+        super::wnd::send_message(ctx, hwnd, WM_RENDERALLFORMATS, 0, 0);
+    }
+}
+
 /// Clean up clipboard state when `hwnd` is destroyed: drop listener registration, clear viewer,
-/// clear owner (and delayed-rendered formats), and close the clipboard if `hwnd` holds it open.
+/// clear owner (and any still-unrendered delayed formats), and close the clipboard if `hwnd`
+/// holds it open.
 // Wine: server/clipboard.c cleanup_clipboard_window
 pub(crate) fn forget_clipboard_window(ctx: &mut Context, hwnd: u32) {
     const WM_DRAWCLIPBOARD: u32 = 0x0308;

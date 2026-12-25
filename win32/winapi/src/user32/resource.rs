@@ -19,31 +19,31 @@ fn standin_name(ctx: &Context, addr: u32, wide: bool) -> Option<super::cursorico
 // Wine: dlls/user32/cursoricon.c LoadCursorA
 #[win32_derive::dllexport]
 pub fn LoadCursorA(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u8>) -> HCURSOR {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
-    // we record its resource origin so CopyImage can resolve the PE resource if copied.
-    let h = 0xc_0000 | (lpCursorName.addr & 0xffff);
-    super::cursoricon::register_standin(
-        h,
+    // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
+    // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
+    super::cursoricon::intern_standin(
         hInstance,
         standin_name(ctx, lpCursorName.addr, false),
         false,
-    );
-    h
+        0,
+        0,
+        lpCursorName.addr,
+    )
 }
 
 // Wine: dlls/user32/cursoricon.c LoadIconA
 #[win32_derive::dllexport]
 pub fn LoadIconA(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u8>) -> HICON {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
-    // we record its resource origin so CopyImage can resolve the PE resource if copied.
-    let h = 0xc_0000 | (lpIconName.addr & 0xffff);
-    super::cursoricon::register_standin(
-        h,
+    // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
+    // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
+    super::cursoricon::intern_standin(
         hInstance,
         standin_name(ctx, lpIconName.addr, false),
         true,
-    );
-    h
+        0,
+        0,
+        lpIconName.addr,
+    )
 }
 
 const IMAGE_BITMAP: u32 = 0;
@@ -177,14 +177,15 @@ fn load_image(
     match typ {
         IMAGE_ICON | IMAGE_CURSOR => {
             // CURSORICON_Load's icon: no cursor or icon is drawn, so a stable non-null handle
-            // per resource, as LoadIconA/LoadCursorA give, with its resource origin recorded.
+            // per (module, type, name, size), with its resource origin recorded.
             crate::faked::faked!("user32", "LoadImage(IMAGE_ICON/CURSOR): an undrawn handle");
-            let h = 0xc_0000 | (name_addr & 0xffff);
-            super::cursoricon::register_standin(
-                h,
+            let h = super::cursoricon::intern_standin(
                 hInst,
                 standin_name(ctx, name_addr, wide),
                 typ == IMAGE_ICON,
+                cx as i32,
+                cy as i32,
+                name_addr,
             );
             return HANDLE::from_raw(h);
         }
@@ -593,31 +594,31 @@ pub fn LoadAcceleratorsW(
 // Wine: dlls/user32/cursoricon.c LoadCursorW
 #[win32_derive::dllexport]
 pub fn LoadCursorW(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u16>) -> HCURSOR {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
-    // we record its resource origin so CopyImage can resolve the PE resource if copied.
-    let h = 0xc_0000 | (lpCursorName.addr & 0xffff);
-    super::cursoricon::register_standin(
-        h,
+    // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
+    // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
+    super::cursoricon::intern_standin(
         hInstance,
         standin_name(ctx, lpCursorName.addr, true),
         false,
-    );
-    h
+        0,
+        0,
+        lpCursorName.addr,
+    )
 }
 
 // Wine: dlls/user32/cursoricon.c LoadIconW
 #[win32_derive::dllexport]
 pub fn LoadIconW(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u16>) -> HICON {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
-    // we record its resource origin so CopyImage can resolve the PE resource if copied.
-    let h = 0xc_0000 | (lpIconName.addr & 0xffff);
-    super::cursoricon::register_standin(
-        h,
+    // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
+    // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
+    super::cursoricon::intern_standin(
         hInstance,
         standin_name(ctx, lpIconName.addr, true),
         true,
-    );
-    h
+        0,
+        0,
+        lpIconName.addr,
+    )
 }
 
 /// String `uID` (UTF-16, not terminated) of the module at `hInstance` (0: the exe).

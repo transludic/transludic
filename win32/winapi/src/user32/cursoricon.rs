@@ -80,42 +80,72 @@ pub(super) fn set_next_cursor_id(id: u32) {
 
 /// Origin of a stand-in handle handed out by LoadIcon/LoadCursor/LoadImage so CopyImage can
 /// resolve its PE resource before copying (Wine: dlls/user32/cursoricon.c CURSORICON_Load).
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum StandInName {
     Id(u32),
     Name(widestring::U16String),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct StandIn {
     hinstance: u32,
     name: StandInName,
     is_icon: bool,
+    cx: i32,
+    cy: i32,
 }
 
-static STANDINS: Mutex<BTreeMap<u32, StandIn>> = Mutex::new(BTreeMap::new());
+struct StandIns {
+    by_handle: BTreeMap<u32, StandIn>,
+    by_key: BTreeMap<StandIn, u32>,
+    next_id: u32,
+}
 
-fn standins() -> MutexGuard<'static, BTreeMap<u32, StandIn>> {
+static STANDINS: Mutex<StandIns> = Mutex::new(StandIns {
+    by_handle: BTreeMap::new(),
+    by_key: BTreeMap::new(),
+    next_id: 1,
+});
+
+fn standins() -> MutexGuard<'static, StandIns> {
     STANDINS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Record the module and resource name behind a `0xc_xxxx` stand-in icon/cursor handle.
-pub(crate) fn register_standin(
-    handle: u32,
+/// Allocate or reuse a distinct `0xc_xxxx` stand-in handle keyed by `(hinstance, name, is_icon,
+/// cx, cy)` so icons, cursors, different modules, and distinct requested sizes never collide.
+pub(crate) fn intern_standin(
     hinstance: u32,
     name: Option<StandInName>,
     is_icon: bool,
-) {
-    if let Some(name) = name {
-        standins().insert(
-            handle,
-            StandIn {
-                hinstance,
-                name,
-                is_icon,
-            },
-        );
+    cx: i32,
+    cy: i32,
+    fallback_addr: u32,
+) -> u32 {
+    let Some(name) = name else {
+        return 0xc_0000 | (fallback_addr & 0xffff);
+    };
+    let key = StandIn {
+        hinstance,
+        name,
+        is_icon,
+        cx: cx.max(0),
+        cy: cy.max(0),
+    };
+    let mut table = standins();
+    if let Some(&h) = table.by_key.get(&key) {
+        return h;
     }
+    for _ in 0..0xffffu32 {
+        let id = table.next_id;
+        table.next_id = if id >= 0xffff { 1 } else { id.wrapping_add(1) };
+        let h = 0xc_0000 | id;
+        if !table.by_handle.contains_key(&h) {
+            table.by_handle.insert(h, key.clone());
+            table.by_key.insert(key, h);
+            return h;
+        }
+    }
+    0xc_0000 | (fallback_addr & 0xffff)
 }
 
 /// Size of an icon/cursor handle, if valid (Wine: dlls/user32/static.c get_icon_size).
@@ -131,10 +161,21 @@ pub(crate) fn icon_size(hicon: u32) -> Option<(i32, i32)> {
         let (w, h, _) = bitmap_size(icon.mask)?;
         return Some((w as i32, (h >> 1) as i32));
     }
-    if standins().contains_key(&hicon) {
+    if let Some(s) = standins().by_handle.get(&hicon) {
+        let (def_w, def_h) = if s.is_icon {
+            (
+                super::misc::system_metric(11),
+                super::misc::system_metric(12),
+            )
+        } else {
+            (
+                super::misc::system_metric(13),
+                super::misc::system_metric(14),
+            )
+        };
         return Some((
-            super::misc::system_metric(11),
-            super::misc::system_metric(12),
+            if s.cx > 0 { s.cx } else { def_w },
+            if s.cy > 0 { s.cy } else { def_h },
         ));
     }
     None
@@ -544,7 +585,12 @@ fn resolve_standin(
     if count == 0 {
         return None;
     }
-    let (want_w, want_h) = target_size.unwrap_or((32, 32));
+    let (want_w, want_h) = target_size.unwrap_or_else(|| {
+        (
+            if standin.cx > 0 { standin.cx } else { 32 },
+            if standin.cy > 0 { standin.cy } else { 32 },
+        )
+    });
     let mut best: Option<(i32, u16, u16)> = None; // (size_diff, bit_count, resource_id)
     for i in 0..count {
         let base = 6usize.checked_add(i.checked_mul(14)?)?;
@@ -727,7 +773,7 @@ fn copy_icon_or_cursor_sized(
         .map(|i| (i.is_icon, i.hotspot, i.mask, i.color));
     let (is_icon, hotspot, mask, color, owns_source) = if let Some(icon) = found {
         (icon.0, icon.1, icon.2, icon.3, false)
-    } else if let Some(standin) = standins().get(&h_icon).cloned() {
+    } else if let Some(standin) = standins().by_handle.get(&h_icon).cloned() {
         if let Some((is_icon, hotspot, mask, color)) = resolve_standin(ctx, &standin, target_size) {
             (is_icon, hotspot, mask, color, true)
         } else {
@@ -735,7 +781,12 @@ fn copy_icon_or_cursor_sized(
                 "user32",
                 "copy_icon_or_cursor_sized: stand-in icon/cursor has no decodable PE resource; creating blank placeholder"
             );
-            let (w, h) = target_size.unwrap_or((32, 32));
+            let (w, h) = target_size.unwrap_or_else(|| {
+                (
+                    if standin.cx > 0 { standin.cx } else { 32 },
+                    if standin.cy > 0 { standin.cy } else { 32 },
+                )
+            });
             return if standin.is_icon || fallback_is_icon {
                 create_icon(ctx, w, h, 1, 1, 0, 0)
             } else {

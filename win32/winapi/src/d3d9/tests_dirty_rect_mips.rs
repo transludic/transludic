@@ -297,6 +297,58 @@ fn add_dirty_rect_propagates_scaled_rect_to_lower_mips_and_cube_faces() {
             let dxt_d2 = ctx.memory.read::<u32>(OUT);
             let dxt_d2_data = lock().objects.get(&dxt_d2).unwrap().data;
             assert_eq!(ctx.memory.read::<u64>(dxt_d2_data), 0xdead_beef_cafe_babe);
+
+            // 4. R20: an ordinary write LockRect on level 0 (both full-surface and sub-rect)
+            // must mark lower mip levels dirty so UpdateTexture copies mips written earlier
+            // with D3DLOCK_NO_DIRTY_UPDATE.
+            for lvl in 1..3u32 {
+                let dim = 16 >> lvl;
+                fill_surface_u32(
+                    ctx,
+                    src_levels[lvl as usize],
+                    dim,
+                    dim,
+                    0x3333_0000 + lvl,
+                    D3DLOCK_NO_DIRTY_UPDATE,
+                );
+            }
+            // Sub-rect lock on level 0 [8, 8, 16, 16] -> level 1 [4..8, 4..8], level 2 [2..4, 2..4].
+            ctx.memory.write(RECT, [8i32, 8, 16, 16]);
+            assert_eq!(
+                IDirect3DSurface9::LockRect(ctx, src_levels[0], LOCKED, RECT, 0),
+                S_OK
+            );
+            assert_eq!(IDirect3DSurface9::UnlockRect(ctx, src_levels[0]), S_OK);
+            assert_eq!(IDirect3DDevice9::UpdateTexture(ctx, dev, src, dst), S_OK);
+            assert_eq!(read_surface_pixel(ctx, dst_levels[1], 4, 4), 0x3333_0001);
+            assert_eq!(read_surface_pixel(ctx, dst_levels[2], 2, 2), 0x3333_0002);
+            assert_ne!(read_surface_pixel(ctx, dst_levels[1], 0, 0), 0x3333_0001);
+
+            // Full-surface write lock on level 0 marks all of lower mips dirty.
+            fill_surface_u32(
+                ctx,
+                src_levels[1],
+                8,
+                8,
+                0x4444_0001,
+                D3DLOCK_NO_DIRTY_UPDATE,
+            );
+            fill_surface_u32(
+                ctx,
+                src_levels[2],
+                4,
+                4,
+                0x4444_0002,
+                D3DLOCK_NO_DIRTY_UPDATE,
+            );
+            assert_eq!(
+                IDirect3DSurface9::LockRect(ctx, src_levels[0], LOCKED, 0, 0),
+                S_OK
+            );
+            assert_eq!(IDirect3DSurface9::UnlockRect(ctx, src_levels[0]), S_OK);
+            assert_eq!(IDirect3DDevice9::UpdateTexture(ctx, dev, src, dst), S_OK);
+            assert_eq!(read_surface_pixel(ctx, dst_levels[1], 0, 0), 0x4444_0001);
+            assert_eq!(read_surface_pixel(ctx, dst_levels[2], 0, 0), 0x4444_0002);
         },
     );
 }

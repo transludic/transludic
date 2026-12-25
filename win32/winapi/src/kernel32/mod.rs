@@ -113,6 +113,7 @@ pub use misc::*;
 pub use mui::*;
 pub use nls::*;
 pub use pipe::*;
+pub(crate) use process::exit_process;
 pub use process::*;
 pub use procmem::*;
 pub use profile_wine::*;
@@ -459,8 +460,6 @@ mod tests_whiteout;
 mod tests_whiteout2;
 #[cfg(test)]
 mod tests_xproc;
-#[cfg(test)]
-mod tests_xproc_event_sync;
 #[cfg(test)]
 mod tests_xproc_events;
 #[cfg(test)]

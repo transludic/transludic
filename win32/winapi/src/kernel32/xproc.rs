@@ -36,22 +36,8 @@ pub(crate) const SEND: u32 = 4;
 /// A message sent to a window of the receiving process without waiting for its result
 /// (SendNotifyMessage): as POST; the reply is [1] once queued for the receiver's message loop.
 pub(crate) const NOTIFY: u32 = 5;
-/// Query whether a peer process owns a named Event: [byte_len, packed_utf8_words...];
-/// reply is [1, manual_reset, signaled] if owned here (and subscribes the caller), else [0].
-pub(crate) const EVENT_QUERY: u32 = 6;
-/// Client -> Owner one-way named Event op: [op (1=set, 2=reset, 3=pulse), byte_len,
-/// packed_utf8_words...].
-pub(crate) const EVENT_OP: u32 = 7;
-/// Owner -> Subscriber one-way named Event notification: [op (1=set, 2=reset, 3=pulse),
-/// byte_len, packed_utf8_words...].
-pub(crate) const EVENT_NOTIFY: u32 = 8;
-/// Client -> Owner atomic consume of a shared auto-reset Event: [byte_len, packed_utf8_words...];
-/// reply is [1] if this caller won the signal, else [0].
-pub(crate) const EVENT_CONSUME: u32 = 9;
 /// The REPLY bit of a frame's kind.
 const REPLY: u32 = 0x8000_0000;
-/// One-way frame bit: handler runs without sending a reply (no reply-table entry or wait).
-const ONEWAY: u32 = 0x4000_0000;
 /// Payloads are small: a longer frame is a broken stream.
 const MAX_WORDS: u32 = 0x4000;
 
@@ -103,22 +89,12 @@ pub(crate) fn prepare(_cmd: &mut std::process::Command) -> Option<Pending> {
 mod link {
     use std::collections::HashMap;
     use std::io::{Read, Write};
-    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
-
-    /// Fast-path flag: true once any parent or child link has been started in this process.
-    static HAS_LINKS: AtomicBool = AtomicBool::new(false);
-
-    pub(crate) fn has_links() -> bool {
-        HAS_LINKS.load(Ordering::Acquire)
-    }
 
     /// What a request is answered with: (kind, words) -> reply words.
     pub(crate) type Handler = Box<dyn Fn(u32, &[u32]) -> Vec<u32> + Send>;
-    /// What a peer-aware request is answered with: (peer_link, kind, words) -> reply words.
-    pub(crate) type PeerHandler = Box<dyn Fn(&Arc<Link>, u32, &[u32]) -> Vec<u32> + Send>;
 
     struct Replies {
         got: HashMap<u32, Vec<u32>>,
@@ -143,19 +119,6 @@ mod link {
             name: &str,
             handler: Handler,
         ) -> std::io::Result<Arc<Link>> {
-            Self::start_with_peer(
-                stream,
-                name,
-                Box::new(move |_, kind, words| handler(kind, words)),
-            )
-        }
-
-        /// Serve `stream` with a handler that also receives the receiving `Arc<Link>`.
-        pub(crate) fn start_with_peer(
-            stream: UnixStream,
-            name: &str,
-            handler: PeerHandler,
-        ) -> std::io::Result<Arc<Link>> {
             let reader = stream.try_clone()?;
             let link = Arc::new(Link {
                 out: Mutex::new(Some(stream)),
@@ -173,7 +136,7 @@ mod link {
             Ok(link)
         }
 
-        fn read_loop(self: &Arc<Self>, mut reader: UnixStream, handler: PeerHandler) {
+        fn read_loop(self: &Arc<Self>, mut reader: UnixStream, handler: Handler) {
             while let Some((kind, id, words)) = read_frame(&mut reader) {
                 if kind & super::REPLY != 0 {
                     let mut r = self.replies.lock().unwrap_or_else(|e| e.into_inner());
@@ -182,17 +145,12 @@ mod link {
                 } else if kind == super::SEND && super::accepts(&words) {
                     // Answered by the message loop that runs it (reply).
                     super::queue_send(self.clone(), id, &words);
-                } else if kind & super::ONEWAY != 0 {
-                    let req_kind = kind & !super::ONEWAY;
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        handler(self, req_kind, &words)
-                    }));
                 } else {
                     // A handler that panics still answers (STATUS_UNSUCCESSFUL): the caller
                     // would otherwise wait for good. (A lock it held is poisoned: kernel32's
                     // mappings() then panics in every later request, each answered so too.)
                     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        handler(self, kind, &words)
+                        handler(kind, &words)
                     }))
                     .unwrap_or_else(|_| {
                         log::warn!("xproc: request {kind} panicked");
@@ -239,42 +197,6 @@ mod link {
             match self.out.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 Some(out) => out.write_all(&buf),
                 None => Err(std::io::ErrorKind::NotConnected.into()),
-            }
-        }
-
-        /// Send a one-way notification frame without waiting for a reply or stalling on a
-        /// frozen peer whose socket buffer is full (C33).
-        pub(crate) fn send_oneway(&self, kind: u32, words: &[u32]) {
-            let n = u32::try_from(words.len()).unwrap_or(u32::MAX);
-            let mut buf = Vec::with_capacity(words.len().saturating_add(3).saturating_mul(4));
-            for w in [kind | super::ONEWAY, 0, n].iter().chain(words) {
-                buf.extend_from_slice(&w.to_le_bytes());
-            }
-            let mut guard = self.out.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(out) = guard.as_mut() else {
-                return;
-            };
-            #[cfg(target_os = "linux")]
-            let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
-            #[cfg(not(target_os = "linux"))]
-            let flags = libc::MSG_DONTWAIT;
-            // SAFETY: valid fd held under mutex, valid slice pointer and length.
-            let sent =
-                unsafe { libc::send(out.as_raw_fd(), buf.as_ptr().cast(), buf.len(), flags) };
-            if sent < 0 {
-                return;
-            }
-            let sent = sent as usize;
-            if sent > 0 && sent < buf.len() {
-                // Keep stream framing intact if a partial write occurred, with a short timeout.
-                let _ = out.set_write_timeout(Some(std::time::Duration::from_millis(5)));
-                let ok = buf
-                    .get(sent..)
-                    .is_some_and(|rest| out.write_all(rest).is_ok());
-                let _ = out.set_write_timeout(None);
-                if !ok {
-                    *guard = None;
-                }
             }
         }
 
@@ -387,67 +309,6 @@ mod link {
         v
     }
 
-    /// Subscribers to named events owned by this process: event name -> peer links that opened it.
-    static EVENT_SUBSCRIBERS: Mutex<Option<HashMap<String, Vec<Arc<Link>>>>> = Mutex::new(None);
-    /// Authoritative owner link for named events this process opened as a client.
-    static EVENT_OWNERS: Mutex<Option<HashMap<String, Arc<Link>>>> = Mutex::new(None);
-
-    pub(crate) fn add_event_subscriber(name: &str, peer: &Arc<Link>) {
-        let mut guard = EVENT_SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner());
-        let map = guard.get_or_insert_with(HashMap::new);
-        let list = map.entry(name.to_string()).or_default();
-        list.retain(|l| !l.is_closed());
-        if !list.iter().any(|l| Arc::ptr_eq(l, peer)) {
-            list.push(peer.clone());
-        }
-    }
-
-    pub(crate) fn event_subscribers(name: &str) -> Vec<Arc<Link>> {
-        let mut guard = EVENT_SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = guard.as_mut() else {
-            return Vec::new();
-        };
-        let Some(list) = map.get_mut(name) else {
-            return Vec::new();
-        };
-        list.retain(|l| !l.is_closed());
-        list.clone()
-    }
-
-    pub(crate) fn remove_event_subscribers(name: &str) {
-        let mut guard = EVENT_SUBSCRIBERS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(map) = guard.as_mut() {
-            map.remove(name);
-        }
-    }
-
-    pub(crate) fn set_event_owner(name: &str, owner: Arc<Link>) {
-        let mut guard = EVENT_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get_or_insert_with(HashMap::new)
-            .insert(name.to_string(), owner);
-    }
-
-    pub(crate) fn get_event_owner(name: &str) -> Option<Arc<Link>> {
-        let mut guard = EVENT_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-        let map = guard.as_mut()?;
-        match map.get(name) {
-            Some(l) if !l.is_closed() => Some(l.clone()),
-            Some(_) => {
-                map.remove(name);
-                None
-            }
-            None => None,
-        }
-    }
-
-    pub(crate) fn remove_event_owner(name: &str) {
-        let mut guard = EVENT_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(map) = guard.as_mut() {
-            map.remove(name);
-        }
-    }
-
     /// Messages other processes sent to this one's windows, with the link and request id to
     /// answer them on (None: SendNotifyMessage's, answered when queued).
     pub(crate) type Sent = ([u32; 4], Option<(Arc<Link>, u32)>);
@@ -499,13 +360,9 @@ mod link {
         pub(crate) fn spawned(self, pid: u32) {
             // The child's end is the child's alone now (its EOF tells us it is gone).
             drop(self.theirs);
-            let handler: PeerHandler = Box::new(|peer, kind, words| match kind {
+            let handler: Handler = Box::new(|kind, words| match kind {
                 super::POST => super::receive_post(words),
                 super::NOTIFY => super::receive_notify(words),
-                super::EVENT_QUERY => super::receive_event_query(peer, words),
-                super::EVENT_OP => super::receive_event_op(words),
-                super::EVENT_NOTIFY => super::receive_event_notify(words),
-                super::EVENT_CONSUME => super::receive_event_consume(words),
                 // Not this process's window (see read_loop).
                 super::SEND => vec![0],
                 _ => {
@@ -513,13 +370,16 @@ mod link {
                     vec![super::STATUS_NOT_SUPPORTED]
                 }
             });
-            match Link::start_with_peer(self.ours, &format!("xproc child {pid:#x}"), handler) {
+            match Link::start(self.ours, &format!("xproc child {pid:#x}"), handler) {
                 Ok(link) => {
                     let mut c = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
                     // Children that have exited go (their links closed at the end of stream).
                     c.retain(|(p, l)| *p != pid && !l.is_closed());
                     c.push((pid, link));
-                    HAS_LINKS.store(true, Ordering::Release);
+                    drop(c);
+                    if crate::kernel32::event::has_named_event() {
+                        crate::kernel32::event::note_xproc_named_event();
+                    }
                 }
                 Err(e) => log::warn!("xproc: child {pid:#x}: no reader: {e}"),
             }
@@ -559,14 +419,13 @@ mod link {
             &[],
             &[],
         )));
-        let handler: PeerHandler = Box::new(move |peer, kind, words| {
+        let handler: Handler = Box::new(move |kind, words| {
             let mut ctx = vm.lock().unwrap_or_else(|e| e.into_inner());
-            super::serve(&mut ctx, peer, kind, words)
+            super::serve(&mut ctx, kind, words)
         });
-        match Link::start_with_peer(stream, "xproc parent", handler) {
+        match Link::start(stream, "xproc parent", handler) {
             Ok(link) => {
                 let _ = PARENT.set(link);
-                HAS_LINKS.store(true, Ordering::Release);
             }
             Err(e) => log::warn!("xproc: no service for the parent: {e}"),
         }
@@ -590,18 +449,13 @@ pub(crate) fn serve_parent(ctx: &mut Context) {
 }
 
 /// A request from the parent, run in this process: the reply's words.
-#[cfg(unix)]
-fn serve(ctx: &mut Context, peer: &std::sync::Arc<Link>, kind: u32, words: &[u32]) -> Vec<u32> {
+fn serve(ctx: &mut Context, kind: u32, words: &[u32]) -> Vec<u32> {
     let w = |i: usize| words.get(i).copied().unwrap_or(0);
     match kind {
         VM_ALLOC => alloc_local(ctx, w(0), w(1), w(2), w(3), w(4)).to_vec(),
         VM_FREE => free_local(ctx, w(0), w(1), w(2)).to_vec(),
         POST => receive_post(words),
         NOTIFY => receive_notify(words),
-        EVENT_QUERY => receive_event_query(peer, words),
-        EVENT_OP => receive_event_op(words),
-        EVENT_NOTIFY => receive_event_notify(words),
-        EVENT_CONSUME => receive_event_consume(words),
         // Not this process's window (see read_loop).
         SEND => vec![0],
         _ => {
@@ -1165,7 +1019,7 @@ pub(crate) fn run_sends(call: &mut dyn FnMut([u32; 4]) -> u32) {
 pub(crate) fn linked() -> bool {
     #[cfg(unix)]
     {
-        link::has_links() && !link::all_links().is_empty()
+        !link::all_links().is_empty()
     }
     #[cfg(not(unix))]
     false
@@ -1254,196 +1108,4 @@ pub(crate) fn send_foreign(
 ) -> Option<u32> {
     let r = to_owner(SEND, [hwnd, msg, w, l], run)?;
     Some(r.get(1).copied().unwrap_or(0))
-}
-
-// ---- cross-process named events
-
-#[cfg(unix)]
-fn encode_event_name(prefix: &[u32], name: &str) -> Vec<u32> {
-    let bytes = name.as_bytes();
-    let cap = prefix
-        .len()
-        .saturating_add(1)
-        .saturating_add(bytes.len().div_ceil(4));
-    let mut out = Vec::with_capacity(cap);
-    out.extend_from_slice(prefix);
-    out.push(bytes.len() as u32);
-    for chunk in bytes.chunks(4) {
-        let mut b = [0u8; 4];
-        for (dst, &src) in b.iter_mut().zip(chunk) {
-            *dst = src;
-        }
-        out.push(u32::from_le_bytes(b));
-    }
-    out
-}
-
-fn decode_event_name(words: &[u32], offset: usize) -> Option<String> {
-    let len = *words.get(offset)? as usize;
-    if len > 4096 {
-        return None;
-    }
-    let rest = words.get(offset.checked_add(1)?..)?;
-    let mut bytes = Vec::with_capacity(len);
-    for &w in rest {
-        bytes.extend_from_slice(&w.to_le_bytes());
-    }
-    bytes.truncate(len);
-    String::from_utf8(bytes).ok()
-}
-
-#[cfg(unix)]
-fn receive_event_query(peer: &std::sync::Arc<Link>, words: &[u32]) -> Vec<u32> {
-    let Some(name) = decode_event_name(words, 0) else {
-        return vec![0];
-    };
-    match super::event::query_named_event(&name) {
-        Some((manual_reset, signaled)) => {
-            link::add_event_subscriber(&name, peer);
-            vec![1, u32::from(manual_reset), u32::from(signaled)]
-        }
-        None => vec![0],
-    }
-}
-
-#[cfg(unix)]
-fn receive_event_op(words: &[u32]) -> Vec<u32> {
-    let Some(&op) = words.first() else {
-        return vec![0];
-    };
-    let Some(name) = decode_event_name(words, 1) else {
-        return vec![0];
-    };
-    super::event::apply_owner_event_op(&name, op);
-    vec![1]
-}
-
-#[cfg(unix)]
-fn receive_event_notify(words: &[u32]) -> Vec<u32> {
-    let Some(&op) = words.first() else {
-        return vec![0];
-    };
-    let Some(name) = decode_event_name(words, 1) else {
-        return vec![0];
-    };
-    super::event::apply_client_event_notify(&name, op);
-    vec![1]
-}
-
-#[cfg(unix)]
-fn receive_event_consume(words: &[u32]) -> Vec<u32> {
-    let Some(name) = decode_event_name(words, 0) else {
-        return vec![0];
-    };
-    vec![u32::from(super::event::consume_owner_event(&name))]
-}
-
-/// Ask linked processes whether any owns a named event `name`: `(manual_reset, signaled)`.
-/// Records the owning link so later ops and auto-reset consumes talk only to the owner.
-pub(crate) fn query_event(name: &str) -> Option<(bool, bool)> {
-    #[cfg(unix)]
-    {
-        if !link::has_links() {
-            return None;
-        }
-        let links = link::all_links();
-        if links.is_empty() {
-            return None;
-        }
-        let words = encode_event_name(&[], name);
-        let limit = Some(std::time::Duration::from_millis(500));
-        for l in &links {
-            let Some(id) = l.request(EVENT_QUERY, &words) else {
-                continue;
-            };
-            if let link::Reply::Got(v) = crate::gil::blocking(|| l.wait_reply(id, limit))
-                && v.first() == Some(&1)
-            {
-                let manual = v.get(1).copied().unwrap_or(0) != 0;
-                let signaled = v.get(2).copied().unwrap_or(0) != 0;
-                link::set_event_owner(name, l.clone());
-                return Some((manual, signaled));
-            }
-        }
-        None
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = name;
-        None
-    }
-}
-
-/// One-way Owner -> Subscribers notification for a shared named event (never waits for a reply).
-pub(crate) fn notify_event_subscribers(name: &str, op: u32) {
-    #[cfg(unix)]
-    {
-        let subs = link::event_subscribers(name);
-        if subs.is_empty() {
-            return;
-        }
-        let words = encode_event_name(&[op], name);
-        for l in &subs {
-            l.send_oneway(EVENT_NOTIFY, &words);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (name, op);
-    }
-}
-
-/// One-way Client -> Owner forwarding of SetEvent (1), ResetEvent (2), or PulseEvent (3)
-/// (never waits for a reply; FIFO socket ordering serializes it before any following consume).
-pub(crate) fn send_event_op_to_owner(name: &str, op: u32) {
-    #[cfg(unix)]
-    {
-        if let Some(owner) = link::get_event_owner(name) {
-            let words = encode_event_name(&[op], name);
-            owner.send_oneway(EVENT_OP, &words);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (name, op);
-    }
-}
-
-/// Client -> Owner atomic consumption of a shared auto-reset event signal (C2): returns true iff
-/// this caller won the signal on the authoritative owner.
-pub(crate) fn consume_event_from_owner(name: &str) -> bool {
-    #[cfg(unix)]
-    {
-        let Some(owner) = link::get_event_owner(name) else {
-            return false;
-        };
-        let words = encode_event_name(&[], name);
-        let Some(id) = owner.request(EVENT_CONSUME, &words) else {
-            return false;
-        };
-        let limit = Some(std::time::Duration::from_millis(500));
-        matches!(
-            crate::gil::blocking(|| owner.wait_reply(id, limit)),
-            link::Reply::Got(v) if v.first() == Some(&1)
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = name;
-        false
-    }
-}
-
-pub(crate) fn forget_owner_event(name: &str) {
-    #[cfg(unix)]
-    link::remove_event_subscribers(name);
-    #[cfg(not(unix))]
-    let _ = name;
-}
-
-pub(crate) fn forget_client_event(name: &str) {
-    #[cfg(unix)]
-    link::remove_event_owner(name);
-    #[cfg(not(unix))]
-    let _ = name;
 }

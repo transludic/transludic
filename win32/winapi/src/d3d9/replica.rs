@@ -369,10 +369,6 @@ impl Mirror {
             (($($f:ident),*), ($($g:ident),*)) => {
                 let State {
                     objects: _,
-                    device_rts: _,
-                    device_ds: _,
-                    device_viewport: _,
-                    device_scissor: _,
                     queries: _,
                     cursor_visible: _,
                     cursor_set: _,
@@ -479,9 +475,11 @@ impl Mirror {
                 }
                 continue;
             }
-            o.dirty = false;
-            o.dirty_rows = None;
-            o.dirty_rect = None;
+            if o.pool != super::D3DPOOL_SYSTEMMEM {
+                o.dirty = false;
+                o.dirty_rows = None;
+                o.dirty_rect = None;
+            }
             o.locked.clear();
             o.discarded = false;
         }
@@ -571,9 +569,11 @@ impl Replica {
         synced!(each);
         let plain = |o: &Object| {
             let mut o = o.clone();
-            o.dirty = false;
-            o.dirty_rows = None;
-            o.dirty_rect = None;
+            if o.pool != super::D3DPOOL_SYSTEMMEM {
+                o.dirty = false;
+                o.dirty_rows = None;
+                o.dirty_rect = None;
+            }
             o.locked.clear();
             o.discarded = false;
             format!("{o:?}")

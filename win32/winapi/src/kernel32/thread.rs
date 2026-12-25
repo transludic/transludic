@@ -746,8 +746,7 @@ pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
     stop_if_terminated();
     if ctx.thread_id == 1 {
         log::warn!("ExitThread({code}) on the first thread: exiting the process");
-        crate::crash::report_exit(code);
-        std::process::exit(code as i32);
+        super::process::exit_process(code);
     }
     crate::ole32::thread_exiting(ctx);
     end_thread(ctx, code);
@@ -994,9 +993,41 @@ pub fn SetThreadPriority(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, priority);
-    let class = super::process::current_priority_class();
+    THREAD_NT_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "SetThreadPriority: the priority is kept for GetThreadPriority; the host thread's scheduling isn't changed"
+    );
+    true
+}
+
+/// Relative base priorities set by SetThreadPriority, by thread id (THREAD_PRIORITY_NORMAL = 0).
+static THREAD_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Explicit absolute NT priorities (1..=31) set by NtSetInformationThread(ThreadPriority),
+/// cleared whenever SetThreadPriority or SetPriorityClass recalculates from relative priority.
+// Wine: server/thread.c set_thread_priority / set_thread_base_priority, server/process.c:1627
+static THREAD_NT_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Called when SetPriorityClass changes the process priority class (Wine: server/process.c
+/// set_process_base_priority recalculates every thread's priority from its base_priority).
+pub(super) fn on_priority_class_changed() {
+    THREAD_NT_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Compute a thread's absolute NT priority from process priority class and relative base priority.
+fn compute_abs_priority(class: u32, rel: i32) -> i32 {
     let is_realtime = class == 0x100;
-    let abs_prio = match priority {
+    match rel {
         -15 => {
             if is_realtime {
                 16
@@ -1012,28 +1043,8 @@ pub fn SetThreadPriority(
             }
         }
         p => process_base_priority(class).saturating_add(p).clamp(1, 31),
-    };
-    THREAD_NT_PRIORITIES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, abs_prio);
-    crate::faked::faked!(
-        kind: "differs",
-        "kernel32",
-        "SetThreadPriority: the priority is kept for GetThreadPriority; the host thread's scheduling isn't changed"
-    );
-    true
+    }
 }
-
-/// Relative base priorities set by SetThreadPriority, by thread id (THREAD_PRIORITY_NORMAL = 0).
-static THREAD_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// Absolute NT priorities (1..=31) set by NtSetInformationThread(ThreadPriority) or derived from
-/// SetThreadPriority, by thread id.
-// Wine: server/thread.c set_thread_priority / set_thread_base_priority
-static THREAD_NT_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Base scheduling priority for a Win32 priority class (Wine: server/process.c).
 fn process_base_priority(class: u32) -> i32 {
@@ -1108,7 +1119,9 @@ pub(crate) fn thread_basic_info(ctx: &Context, h: HANDLE) -> Option<(u32, u32, u
         .unwrap_or_else(|e| e.into_inner())
         .get(&tid)
         .copied()
-        .unwrap_or_else(|| process_base_priority(super::process::current_priority_class()));
+        .unwrap_or_else(|| {
+            compute_abs_priority(super::process::current_priority_class(), base_priority)
+        });
     Some((exit_status, teb_addr, tid, priority, base_priority))
 }
 

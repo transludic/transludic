@@ -85,6 +85,53 @@ fn depth_stencil_2d_textures_allowed_and_invalid_combos_refused() {
                 IDirect3DTexture9::Release(ctx, tex);
             }
 
+            // R16: D3DPOOL_DEFAULT depth textures with usage 0 or D3DUSAGE_DYNAMIC, and cube
+            // depth textures, must succeed as on main (Wine: d3d9/tests/device.c
+            // test_resource_access).
+            for usage in [0u32, D3DUSAGE_DYNAMIC] {
+                ctx.memory.write::<u32>(OUT, 0);
+                assert_eq!(
+                    IDirect3DDevice9::CreateTexture(
+                        ctx,
+                        dev,
+                        16,
+                        16,
+                        1,
+                        usage,
+                        format::fmt::D24S8,
+                        D3DPOOL_DEFAULT,
+                        OUT,
+                        0,
+                    ),
+                    S_OK,
+                    "2D depth texture with usage {usage:#x}"
+                );
+                let tex = ctx.memory.read::<u32>(OUT);
+                assert_ne!(tex, 0);
+                IDirect3DTexture9::Release(ctx, tex);
+            }
+            for usage in [D3DUSAGE_DEPTHSTENCIL, 0u32, D3DUSAGE_DYNAMIC] {
+                ctx.memory.write::<u32>(OUT, 0);
+                assert_eq!(
+                    IDirect3DDevice9::CreateCubeTexture(
+                        ctx,
+                        dev,
+                        16,
+                        1,
+                        usage,
+                        format::fmt::D24S8,
+                        D3DPOOL_DEFAULT,
+                        OUT,
+                        0,
+                    ),
+                    S_OK,
+                    "cube depth texture with usage {usage:#x}"
+                );
+                let ctex = ctx.memory.read::<u32>(OUT);
+                assert_ne!(ctex, 0);
+                IDirect3DCubeTexture9::Release(ctx, ctex);
+            }
+
             // Near misses that must still be refused:
             // - non-DEFAULT pools (MANAGED, SYSTEMMEM, SCRATCH)
             for pool in [D3DPOOL_MANAGED, D3DPOOL_SYSTEMMEM, D3DPOOL_SCRATCH] {
@@ -105,11 +152,10 @@ fn depth_stencil_2d_textures_allowed_and_invalid_combos_refused() {
                     "depth texture in pool {pool}"
                 );
             }
-            // - invalid usages (RENDERTARGET, DYNAMIC | DEPTHSTENCIL, 0)
+            // - invalid usages (RENDERTARGET, DYNAMIC | DEPTHSTENCIL)
             for usage in [
                 D3DUSAGE_RENDERTARGET,
                 D3DUSAGE_DYNAMIC | D3DUSAGE_DEPTHSTENCIL,
-                0,
             ] {
                 assert_eq!(
                     IDirect3DDevice9::CreateTexture(
@@ -128,21 +174,7 @@ fn depth_stencil_2d_textures_allowed_and_invalid_combos_refused() {
                     "depth texture with usage {usage:#x}"
                 );
             }
-            // - cube and volume textures with depth formats
-            assert_eq!(
-                IDirect3DDevice9::CreateCubeTexture(
-                    ctx,
-                    dev,
-                    16,
-                    1,
-                    D3DUSAGE_DEPTHSTENCIL,
-                    format::fmt::D24S8,
-                    D3DPOOL_DEFAULT,
-                    OUT,
-                    0,
-                ),
-                D3DERR_INVALIDCALL
-            );
+            // - volume textures with depth formats
             assert_eq!(
                 IDirect3DDevice9::CreateVolumeTexture(
                     ctx,
