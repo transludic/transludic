@@ -343,6 +343,7 @@ pub(crate) fn begin(
     (at, e): (u32, u32),
     first: &Out,
     heads: &std::collections::BTreeSet<u32>,
+    frames: bool,
 ) -> Case {
     let Some(root) = root() else {
         return Case(None);
@@ -380,7 +381,7 @@ pub(crate) fn begin(
     let heads: Vec<String> = heads.iter().map(u32::to_string).collect();
     let (tsc_calls, tsc_last) = runtime::tsc_state();
     let head = format!(
-        "{{\"f\": {}, \"k\": {k}, \"sym\": \"t_{at:x}\", \"e\": {e}, \"leaves\": {}, \"sites\": [{}], \
+        "{{\"f\": {}, \"k\": {k}, \"sym\": \"t_{at:x}\", \"e\": {e}, \"leaves\": {}, \"frames\": {frames}, \"sites\": [{}], \
          \"spin\": {}, \"count\": {}, \"parallel\": {parallel}, \"pc_force\": {pc_force}, \
          \"limit\": {limit}, \"tsc\": [{tsc_calls}, \"{tsc_last}\"], \"div\": {}, \"s0\": {}, \"pages\": {}, \"first\": {}, \
          \"requests\": {requests}, \"heads\": [{}]",

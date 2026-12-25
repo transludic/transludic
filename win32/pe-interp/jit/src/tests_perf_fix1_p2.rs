@@ -9,7 +9,7 @@ use crate::llvm::{Addresses, BodyFacts};
 use crate::tests_exec::Asm;
 use crate::tests_facts::{Body, STRICT};
 use crate::tests_tcexec_body::{Linked, at, link_regions};
-use crate::tests_tcexec_fns::{CODE, DATA, DONE, diff, init, install_leaf, interp_until, out};
+use crate::tests_tcexec_fns::{CODE, DATA, DONE, check_linked_call, install_leaf};
 use iced_x86::code_asm::*;
 use runtime::{CPU, Context, Memory};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,18 +62,7 @@ fn link_promoted(name: &str, funs: &[Body]) -> Option<Linked> {
 }
 
 fn run_compare(l: &mut Linked, prep: impl Fn(&mut Context)) {
-    init(&mut l.ctx, 2);
-    prep(&mut l.ctx);
-    interp_until(&mut l.ctx, CODE, 10_000, Some(DONE)).unwrap();
-    let expected = out(&l.ctx, DONE);
-
-    init(&mut l.ctx, 2);
-    (l.ctx.depth, l.ctx.unwinding) = (2, false);
-    prep(&mut l.ctx);
-    let ret = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
-    assert_eq!(ret, DONE);
-    let bad = diff(&out(&l.ctx, DONE), &expected, crate::facts::ARITH);
-    assert!(bad.is_empty(), "{bad:?}");
+    assert!(!check_linked_call(&mut l.ctx, &l.m, CODE, DONE, prep));
 }
 
 /// Entry block (block 0) is the loop preheader: it allocates a promoted local slot `[ebp - 4]`

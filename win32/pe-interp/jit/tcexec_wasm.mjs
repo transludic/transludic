@@ -298,8 +298,10 @@ function firstApartSlots(got, want, base, fp) {
 /// widths of the NaNs that count as the same: in XMM registers, in memory) and `fp` (exact
 /// recorded FP store slots `[off, width]` in data+stack memory) as the tests' `compare`:
 /// the x87 registers in use only, any NaN there for a NaN; GPRs (`eax..ebp`) must match bit for
-/// bit, and memory allows NaN differences only at recorded `fp` slots. Without `nan`, every bit.
-function diff(got, want, mask, nan, fp) {
+/// bit, and memory allows NaN differences only at recorded `fp` slots. With `skipBelowEsp`
+/// (true only for the frame-promoted register form, P38), stack bytes strictly below ESP are
+/// skipped; portable and non-frame forms compare every stack byte. Without `nan`, every bit.
+function diff(got, want, mask, nan, fp, skipBelowEsp = false) {
   if (got.length !== OUT_LEN || want.length !== OUT_LEN) return [`an end of ${got.length} bytes, want ${want.length}`];
   const bad = [];
   for (const [name, at, len] of OUT) {
@@ -317,7 +319,7 @@ function diff(got, want, mask, nan, fp) {
         const esp = want.readUInt32LE(4 + 6 * 4);
         const STACK = 0xf0000;
         const STACK_LO = STACK - 0x200;
-        const skip = esp >= STACK_LO && esp <= STACK + 4 ? Math.min(esp, STACK) - STACK_LO : 0;
+        const skip = skipBelowEsp && esp >= STACK_LO && esp <= STACK + 4 ? Math.min(esp, STACK) - STACK_LO : 0;
         o = nan && nan[1] ? firstApartSlots(g.subarray(skip), w.subarray(skip), 0x200 + skip, fp) : firstApart(g.subarray(skip), w.subarray(skip), 0);
         if (o >= 0) o += skip;
       } else if (name === 'data window') {
@@ -447,7 +449,7 @@ const PLATFORM = [
 /// How `got` differs from `want`: { other: [fields that aren't x87 registers or memory],
 /// slots: [[where, got's 8 bytes, want's]] } for the x87 registers and the windows' 8-byte
 /// slots, without what `diff` lets pass by `nan`.
-function slots(got, want, mask, nan, fp) {
+function slots(got, want, mask, nan, fp, skipBelowEsp = false) {
   const r = { other: [], slots: [] };
   for (const [name, at, len] of OUT) {
     const [g, w] = [got.subarray(at, at + len), want.subarray(at, at + len)];
@@ -457,16 +459,22 @@ function slots(got, want, mask, nan, fp) {
       continue;
     } else if (name === 'st' || name === 'data window' || name === 'stack window') {
       const live = nan && name === 'st' ? 8 * Math.min(8, want.readUInt32LE(X87_TOP)) : 0;
+      const esp = want.readUInt32LE(4 + 6 * 4);
+      const STACK = 0xf0000;
+      const STACK_LO = STACK - 0x200;
+      const skip = name === 'stack window' && skipBelowEsp && esp >= STACK_LO && esp <= STACK + 4 ? Math.min(esp, STACK) - STACK_LO : 0;
       const base = name === 'stack window' ? 0x200 : 0;
       for (let o = live; o < len; o += 8) {
-        const [a, b] = [g.subarray(o, o + 8), w.subarray(o, o + 8)];
+        if (o + 8 <= skip) continue;
+        const from = Math.max(o, skip);
+        const [a, b] = [g.subarray(from, o + 8), w.subarray(from, o + 8)];
         const ap = name === 'st'
           ? firstApart(a, b, nan ? 8 : 0)
           : nan && nan[1]
-            ? firstApartSlots(a, b, base + o, fp)
+            ? firstApartSlots(a, b, base + from, fp)
             : firstApart(a, b, 0);
         if (ap < 0) continue;
-        if (a.length < 8) r.other.push(`${name} +${o}`);
+        if (a.length < 8) r.other.push(`${name} +${from}`);
         else r.slots.push([`${name === 'st' ? 'st' : name} +${o}`, a, b]);
       }
     } else {
@@ -479,8 +487,8 @@ function slots(got, want, mask, nan, fp) {
 /// The PLATFORM entry a run's difference is, or undefined: `ops` is what the runner's
 /// interpreter stepped for the same run (tcx_ops). The entry names every listed instruction
 /// the run stepped: with one it doesn't name, nothing says which made the difference.
-function platformOf(got, want, mask, ops, nan, fp) {
-  const d = slots(got, want, mask, nan, fp);
+function platformOf(got, want, mask, ops, nan, fp, skipBelowEsp = false) {
+  const d = slots(got, want, mask, nan, fp, skipBelowEsp);
   const did = stepped(ops);
   if (d.other.length || !d.slots.length || !did.length) return undefined;
   const p = PLATFORM.find((e) => did.every((o) => e.ops.includes(o)) && d.slots.every(([, a, b]) => e.slot(a, b)));
@@ -553,6 +561,18 @@ function selfTest() {
   assert.equal(apart([top, [ST + 8, snan]], [top, [ST + 8, qnan]], [0, 0]), 0);
   assert.equal(apart([top, [ST, one]], [top], [0, 0]), 0);
   assert.equal(apart([top, [ST + 8, one]], [top], [0, 0]), 1);
+  // Stack bytes strictly below ESP are skipped ONLY for frame-promoted runs (P38).
+  const espAt = eax + 6 * 4;
+  const withEsp = (vals) => {
+    const b = end(vals);
+    b.writeUInt32LE(0xf0000, espAt);
+    return b;
+  };
+  assert.equal(diff(withEsp([[STACK + 0x1f8, 1n]]), withEsp([]), 0xffffffff, [0, 0], [], false).length, 1);
+  assert.equal(diff(withEsp([[STACK + 0x1f8, 1n]]), withEsp([]), 0xffffffff, [0, 0], [], true).length, 0);
+  const atEspGot = withEsp([]);
+  atEspGot.writeUInt32LE(1, STACK + 0x200);
+  assert.equal(diff(atEspGot, withEsp([]), 0xffffffff, [0, 0], [], true).length, 1);
   // What passes by it doesn't keep a listed difference from being one.
   assert.equal(platformOf(end([[ST, one + 1n], [ST + 8, snan]]), end([[ST, one], [ST + 8, qnan]]), 0xffffffff, bit('fsin'), [0, 0])?.entry.name, 'libm');
   // Equal ends are no platform difference either (the caller passes them).
@@ -630,8 +650,9 @@ function runCase(m, c) {
     const wantFailure = c.failure ? [c.failure[0], String(c.failure[1])] : null;
     if (JSON.stringify(failure) !== JSON.stringify(wantFailure)) fail.push(`reported ${JSON.stringify(failure)}, want ${JSON.stringify(wantFailure)}`);
     const end = take(m, X.tcx_out(c.failure ? c.failure[1] : 0));
-    fail.push(...diff(end, want, c.mask, c.nan, c.fp).map((d) => `at the trap: ${d}`));
-    return { fail, apart: diff(end, host, 0xffffffff, c.nan, c.fp), trapped: true };
+    const skipBelowEsp = Boolean(c.frames);
+    fail.push(...diff(end, want, c.mask, c.nan, c.fp, skipBelowEsp).map((d) => `at the trap: ${d}`));
+    return { fail, apart: diff(end, host, 0xffffffff, c.nan, c.fp, skipBelowEsp), trapped: true };
   }
   if (c.trap !== undefined) return { fail: [`returned ${x.toString(16)}, the test's run trapped ("${c.trap}")`] };
   const fail = [];
@@ -660,14 +681,15 @@ function runCase(m, c) {
     }
   }
   const end = take(m, X.tcx_out(pc));
-  const apart = diff(end, host, 0xffffffff, c.nan, c.fp);
-  const state = diff(end, want, c.mask, c.nan, c.fp);
+  const skipBelowEsp = Boolean(c.frames);
+  const apart = diff(end, host, 0xffffffff, c.nan, c.fp, skipBelowEsp);
+  const state = diff(end, want, c.mask, c.nan, c.fp, skipBelowEsp);
   if (state.length && !fail.length) {
     const own = ownEnd(m, c, kind === EXIT.GAP || kind === EXIT.GUARD ? pc : null);
     if (own === null) return { fail: [...state, "this build's interpreter doesn't finish the run"], trapped: true };
     const ops = X.tcx_ops(0);
-    const same = !diff(end, own, c.mask, c.nan, c.fp).length;
-    const platform = same ? platformOf(end, want, c.mask, ops, c.nan, c.fp) : undefined;
+    const same = !diff(end, own, c.mask, c.nan, c.fp, skipBelowEsp).length;
+    const platform = same ? platformOf(end, want, c.mask, ops, c.nan, c.fp, skipBelowEsp) : undefined;
     if (platform) return { fail, platform: { ...platform, ops: stepped(ops) }, apart };
     state.push(`(this build's interpreter ${same ? 'ends the same way' : 'ends another way'}; of PLATFORM's instructions it stepped ${stepped(ops).join(', ') || 'none'}: not a difference PLATFORM lists)`);
   }

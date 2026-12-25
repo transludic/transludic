@@ -624,6 +624,7 @@ fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Ve
 pub(crate) struct Loaded {
     handle: *mut c_void,
     x87: bool,
+    frames: bool,
     pub(crate) fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
     pub(crate) spins: *mut u32,
@@ -879,6 +880,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     Some(Loaded {
         handle: h,
         x87: modules.iter().any(|ll| ll.contains("%vst =")),
+        frames: modules.iter().any(|ll| ll.contains("%fslot_")),
         parallel,
         requests,
         safepoint,
@@ -1360,7 +1362,7 @@ pub(crate) fn same_double(a: u64, b: u64) -> bool {
 /// What differs between the compiled run (`c`) and the interpreter's (`i`); a NaN in both of a
 /// width in `c.plain_fp` counts as the same (`Out::same`).
 pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
-    compare(c, i, flags_mask, c.plain_fp)
+    compare(c, i, flags_mask, c.plain_fp, false)
 }
 
 /// The widths (`first_apart`) of the NaNs a function that has results of `plain` widths, and x87
@@ -1370,7 +1372,10 @@ fn stored_fp(plain: u8, x87: bool) -> u8 {
 }
 
 /// `diff`, with the widths of the NaNs that count as the same in memory (`stored_fp`).
-fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
+/// `skip_below_esp`: skip stack bytes strictly below the interpreter's ESP only for the
+/// frame-promoted register form (`Form::frames` / `%fslot_`) that legitimately drops dead
+/// writes to promoted local slots (P38); portable and non-frame forms compare every stack byte.
+fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8, skip_below_esp: bool) -> Vec<String> {
     let mut bad = Vec::new();
     if c.ret != i.ret {
         bad.push(format!("returned to {:#x}, interp {:#x}", c.ret, i.ret));
@@ -1414,10 +1419,10 @@ fn compare(c: &Out, i: &Out, flags_mask: u32, stored: u8) -> Vec<String> {
             c.mem[o], i.mem[o]
         ));
     } else {
-        // Every byte of the stack from the interpreter's ESP up counts; freed slots strictly
-        // below ESP are unobservable leftover values (as `watch_apart`).
+        // Only the frame-promoted register form drops writes to promoted local slots strictly
+        // below ESP (`skip_below_esp`); portable and non-frame forms compare every stack byte.
         let stack_top = i.regs[6];
-        let skip = if (STACK_LO..=STACK + 4).contains(&stack_top) {
+        let skip = if skip_below_esp && (STACK_LO..=STACK + 4).contains(&stack_top) {
             stack_top.min(STACK).saturating_sub(STACK_LO) as usize
         } else {
             0
@@ -2005,7 +2010,8 @@ fn check_form(
             // Fun::barrier: every barrier calls the safepoint, which notes the guest's memory.
             unsafe { *m.requests = !heads.is_empty() as u32 };
             WATCH.set(watch(&mut ctx));
-            let mut wasm = crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first, &heads);
+            let mut wasm =
+                crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first, &heads, frames);
             STEPS.set(0);
             LEFT.set(None);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -2037,7 +2043,7 @@ fn check_form(
                     };
                     assert_eq!(got, want, "{}, run {k}: trap vs the interpreter", f.name);
                     let i = out(&ctx, at);
-                    let bad = diff(&c, &i, ARITH);
+                    let bad = compare(&c, &i, ARITH, c.plain_fp, frames);
                     assert!(
                         bad.is_empty(),
                         "{}, run {k}: at the trap: {}",
@@ -2142,7 +2148,7 @@ fn check_form(
                 i.mem[at..at + 4].copy_from_slice(&c.mem[at..at + 4]);
             }
             let stored = stored_fp(plain_fp, llvm::vec_mask(r) & llvm::TC_X87 != 0);
-            let bad = compare(&c, &i, ARITH, stored);
+            let bad = compare(&c, &i, ARITH, stored, frames);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
             // The by-hand expectations know nothing of a sweep's safepoint writes.
             let bad = if sweep {
@@ -9378,7 +9384,13 @@ pub(crate) fn check_linked_call(
     STEPS.set(0);
     let pc = runtime::tcir::enter(ctx, entry, CODE, m.fns[0]);
     assert_eq!((ctx.depth, ctx.unwinding), (2, target != DONE));
-    let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87));
+    let bad = compare(
+        &out(ctx, pc),
+        &expected,
+        ARITH,
+        stored_fp(0, m.x87),
+        m.frames,
+    );
     assert!(bad.is_empty(), "linked call to {target:#x}: {bad:?}");
     STEPS.get() != 0
 }
@@ -9415,7 +9427,13 @@ pub(crate) fn check_linked_rest(
         pc = interp_until(ctx, pc, budget, Some(DONE)).unwrap();
         budget = budget.saturating_sub((STEPS.get() - before) as usize);
     }
-    let bad = compare(&out(ctx, pc), &expected, ARITH, stored_fp(0, m.x87));
+    let bad = compare(
+        &out(ctx, pc),
+        &expected,
+        ARITH,
+        stored_fp(0, m.x87),
+        m.frames,
+    );
     assert!(bad.is_empty(), "left at {left:#x}: {bad:?}");
     left
 }
