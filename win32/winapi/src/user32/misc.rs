@@ -398,6 +398,26 @@ pub fn FindWindowW(ctx: &mut Context, lpClassName: u32, lpWindowName: u32) -> HW
     super::find_window(ctx, 0, 0, lpClassName, lpWindowName, true)
 }
 
+/// Wine: dlls/user32/message.c WaitForInputIdle -> dlls/win32u/message.c NtUserWaitForInputIdle:
+/// validates `hProcess` (returns WAIT_FAILED for invalid handles or already-exited processes)
+/// and returns 0 (idle) for a live process.
+#[win32_derive::dllexport]
+pub fn WaitForInputIdle(ctx: &mut Context, hProcess: crate::HANDLE, _dwMilliseconds: u32) -> u32 {
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_FAILED: u32 = 0xffff_ffff;
+    if !crate::kernel32::GetExitCodeProcess(ctx, hProcess.to_raw(), 0) {
+        return WAIT_FAILED;
+    }
+    if crate::kernel32::WaitForSingleObject(ctx, hProcess, 0) == WAIT_OBJECT_0 {
+        return WAIT_FAILED;
+    }
+    crate::faked::faked!(
+        "user32",
+        "WaitForInputIdle: returns 0 (idle) immediately without waiting for target process message queue"
+    );
+    0
+}
+
 /// Wine: dlls/win32u/input.c get_active_window (NtUserGetGUIThreadInfo hwndActive): the
 /// calling thread's active window (activate.rs; before any activation, the host window).
 #[win32_derive::dllexport]

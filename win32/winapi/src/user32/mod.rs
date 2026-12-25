@@ -172,6 +172,8 @@ mod tests_display_fixes;
 #[cfg(test)]
 mod tests_enum_display_settings;
 #[cfg(test)]
+mod tests_flash_invert_wait;
+#[cfg(test)]
 mod tests_foreground_lock;
 #[cfg(test)]
 mod tests_frame_control_rgn;
