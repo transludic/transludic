@@ -117,6 +117,8 @@ mod tests_tcexec_aam;
 #[cfg(test)]
 mod tests_tcexec_accumulators;
 #[cfg(test)]
+mod tests_tcexec_alloca;
+#[cfg(test)]
 mod tests_tcexec_asm;
 #[cfg(test)]
 mod tests_tcexec_barrier;

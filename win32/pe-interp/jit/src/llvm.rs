@@ -309,6 +309,11 @@ struct Links<'a> {
     writes_direction: bool,
     /// The body for the middle takes the function's start too.
     mid_start: bool,
+    /// On a target without external `tm_X` (wasm32), the primary body checks `%pc_in == r.pc`
+    /// and tail-calls an internal `@tm_X` for middle entries.
+    wasm_mid_dispatch: bool,
+    /// Emit `tm_X` with `internal` linkage (paired with `wasm_mid_dispatch`).
+    internal_mid: bool,
     facts: Option<&'a BodyFacts>,
     addresses: Addresses,
     /// The text is for wasm alone (`Indirect::wasm`).
@@ -439,6 +444,10 @@ struct Lx<'a> {
     flag_returns: Option<&'a std::collections::BTreeSet<u32>>,
     /// This is the body for the middle: %esp isn't what it was at the function's start.
     mid: bool,
+    /// Separate internal middle body paired with a promoted wasm primary body.
+    internal_mid: bool,
+    /// Shared cold materialization blocks for promoted local frame slots.
+    leave_spills: &'a mut body::SpillGroups,
     facts: Option<&'a BodyFacts>,
     guarded_return: bool,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
@@ -865,12 +874,20 @@ impl Lx<'_> {
                 return format!("{me}ce");
             }
             FSrc::Mem64(a) => {
-                let p = self.guest_ptr(a, me, true);
-                let tag = self.frame.of(self.at);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}y = load double, ptr {p}, align 1, !tbaa !4{tag}"
-                );
+                if let Some(slot) = self.frame.promoted(self.at) {
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}yw = load i64, ptr %fslot_{}, align 8\n  {me}y = bitcast i64 {me}yw to double",
+                        slot.id
+                    );
+                } else {
+                    let p = self.guest_ptr(a, me, true);
+                    let tag = self.frame.of(self.at);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}y = load double, ptr {p}, align 1, !tbaa !4{tag}"
+                    );
+                }
             }
             FSrc::F64(lo, hi) => {
                 self.join64(lo, hi, me);
@@ -1076,8 +1093,39 @@ impl Lx<'_> {
     fn x87(&mut self, x: &X87, me: &str) {
         match *x {
             X87::LoadF64(addr) | X87::StoreF64(addr) => {
-                let p = self.guest_ptr(addr, me, true);
                 let load = matches!(x, X87::LoadF64(_));
+                if let Some(slot) = self.frame.promoted(self.at) {
+                    if load {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}dw = load i64, ptr %fslot_{}, align 8\n  {me}d = bitcast i64 {me}dw to double",
+                            slot.id
+                        );
+                        if let Some(d) = self.depth {
+                            self.bad_depth |= d >= 8;
+                            let _ = writeln!(self.body, "  store double {me}d, ptr %f{d}, align 8");
+                            self.depth = Some(d + 1);
+                        } else {
+                            self.x87_push(&format!("{me}d"), &format!("{me}_"));
+                        }
+                    } else {
+                        self.st_ptr(0, &format!("{me}st"));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}d = load double, ptr {me}st, align 8\n  {me}dw = bitcast double {me}d to i64\n  store i64 {me}dw, ptr %fslot_{}, align 8",
+                            slot.id
+                        );
+                        if slot.needs_init_flag {
+                            let _ = writeln!(
+                                self.body,
+                                "  store i1 true, ptr %finit_{}, align 1",
+                                slot.id
+                            );
+                        }
+                    }
+                    return;
+                }
+                let p = self.guest_ptr(addr, me, true);
                 let vol = self.guest_volatile();
                 let tag = self.frame.of(self.at);
                 let src = if load { vol } else { "" };
@@ -2539,24 +2587,47 @@ impl Lx<'_> {
                     }
                 }
                 Op::Store64(addr, lanes) => {
-                    let p = self.wide_ptr(*addr, &me);
-                    let vol = self.guest_volatile();
-                    let tag = self.frame.of(v);
                     let values = lanes.map(|v| self.val(v));
                     let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
-                    let _ = writeln!(
-                        self.body,
-                        "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
-                    );
+                    if let Some(slot) = self.frame.promoted(v) {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}w = bitcast <2 x i32> {vec} to i64\n  store i64 {me}w, ptr %fslot_{}, align 8",
+                            slot.id
+                        );
+                        if slot.needs_init_flag {
+                            let _ = writeln!(
+                                self.body,
+                                "  store i1 true, ptr %finit_{}, align 1",
+                                slot.id
+                            );
+                        }
+                    } else {
+                        let p = self.wide_ptr(*addr, &me);
+                        let vol = self.guest_volatile();
+                        let tag = self.frame.of(v);
+                        let _ = writeln!(
+                            self.body,
+                            "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
+                        );
+                    }
                 }
                 Op::Load64(addr) => {
-                    let p = self.wide_ptr(*addr, &me);
-                    let vol = self.guest_volatile();
-                    let tag = self.frame.of(v);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4{tag}\n  {me} = extractelement <2 x i32> {me}v, i32 0"
-                    );
+                    if let Some(slot) = self.frame.promoted(v) {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}w = load i64, ptr %fslot_{}, align 8\n  {me}v = bitcast i64 {me}w to <2 x i32>\n  {me} = extractelement <2 x i32> {me}v, i32 0",
+                            slot.id
+                        );
+                    } else {
+                        let p = self.wide_ptr(*addr, &me);
+                        let vol = self.guest_volatile();
+                        let tag = self.frame.of(v);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4{tag}\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                        );
+                    }
                 }
                 Op::Load { size, signed, addr } => {
                     if let Some(sig) = self.values
@@ -2567,13 +2638,21 @@ impl Lx<'_> {
                         continue;
                     }
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
-                    let p = self.guest_ptr(*addr, &me, false);
-                    let vol = self.guest_volatile();
-                    let tag = self.frame.of(v);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{tag}"
-                    );
+                    if let Some(slot) = self.frame.promoted(v) {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}l = load {t}, ptr %fslot_{}, align {}",
+                            slot.id, slot.size
+                        );
+                    } else {
+                        let p = self.guest_ptr(*addr, &me, false);
+                        let vol = self.guest_volatile();
+                        let tag = self.frame.of(v);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{tag}"
+                        );
+                    }
                     if self
                         .exchange
                         .is_some_and(|p| p.head == self.bi && p.load == v)
@@ -2602,28 +2681,51 @@ impl Lx<'_> {
                 Op::Store { size, addr, val } => {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let x = self.val(*val);
-                    let p = self.guest_ptr(*addr, &me, false);
-                    let vol = self.guest_volatile();
-                    let tag = self.frame.of(v);
-                    if *size == 4 {
-                        let _ = writeln!(
-                            self.body,
-                            "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{tag}"
-                        );
-                        if self.fast.is_empty()
-                            && self.link.and_then(ranges::Link::store) == Some(v)
-                        {
+                    if let Some(slot) = self.frame.promoted(v) {
+                        if *size == 4 {
                             let _ = writeln!(
                                 self.body,
-                                "  store i32 {x}, ptr %b{}_link, align 4",
-                                self.bi
+                                "  store i32 {x}, ptr %fslot_{}, align 4",
+                                slot.id
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}t = trunc i32 {x} to {t}\n  store {t} {me}t, ptr %fslot_{}, align {}",
+                                slot.id, slot.size
+                            );
+                        }
+                        if slot.needs_init_flag {
+                            let _ = writeln!(
+                                self.body,
+                                "  store i1 true, ptr %finit_{}, align 1",
+                                slot.id
                             );
                         }
                     } else {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4{tag}"
-                        );
+                        let p = self.guest_ptr(*addr, &me, false);
+                        let vol = self.guest_volatile();
+                        let tag = self.frame.of(v);
+                        if *size == 4 {
+                            let _ = writeln!(
+                                self.body,
+                                "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{tag}"
+                            );
+                            if self.fast.is_empty()
+                                && self.link.and_then(ranges::Link::store) == Some(v)
+                            {
+                                let _ = writeln!(
+                                    self.body,
+                                    "  store i32 {x}, ptr %b{}_link, align 4",
+                                    self.bi
+                                );
+                            }
+                        } else {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4{tag}"
+                            );
+                        }
                     }
                 }
                 Op::Spin(true) => {
@@ -2640,7 +2742,11 @@ impl Lx<'_> {
                         "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = {load}\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
                     );
                     self.label(sp);
-                    let _ = writeln!(self.body, "  call void @tcir_safepoint()\n  br label %{go}");
+                    let bar_plan = self.frame.barrier_plan(v);
+                    self.materialize_slots(bar_plan.spill, &format!("{}bs", &me[1..]));
+                    let _ = writeln!(self.body, "  call void @tcir_safepoint()");
+                    self.reload_slots(bar_plan.reload, &format!("{}br", &me[1..]));
+                    let _ = writeln!(self.body, "  br label %{go}");
                     self.label(go);
                 }
                 Op::Rdtsc => {
@@ -2796,6 +2902,8 @@ impl Lx<'_> {
                     }
                     // A notice an fldcw before it owes goes first, as before a call.
                     let tag = &me[1..];
+                    let div_plan = self.frame.div_plan(v);
+                    self.materialize_slots(div_plan.spill, &format!("{tag}dfs"));
                     self.spill_fpu(&format!("{tag}do"));
                     self.vec_leave();
                     // Mark only the exceptional call site cold. This keeps
@@ -2820,6 +2928,7 @@ impl Lx<'_> {
                         self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
                     }
                     self.label(back);
+                    self.reload_slots(div_plan.reload, &format!("{tag}dfr"));
                     self.vec_back();
                     self.reload_fcc(&format!("{tag}rfcc"));
                     if let Some(d) = self.depth {
@@ -4445,6 +4554,28 @@ pub fn module_tc_registers(
     reads_flags: Option<&std::collections::BTreeSet<u32>>,
     predicted: Option<&HashMap<u32, Vec<u32>>>,
 ) -> String {
+    module_tc_registers_frames(
+        regions,
+        resolve,
+        row,
+        depths,
+        reads_flags,
+        predicted,
+        None,
+        Addresses::Wrapping,
+    )
+}
+
+pub fn module_tc_registers_frames(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    row: &'static crate::calls::Row,
+    depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
+    reads_flags: Option<&std::collections::BTreeSet<u32>>,
+    predicted: Option<&HashMap<u32, Vec<u32>>>,
+    frames: Option<&std::collections::BTreeMap<u32, crate::facts::frame::Frame>>,
+    addresses: Addresses,
+) -> String {
     let by_pc = regions.iter().map(|&r| (r.pc, r)).collect();
     check::module(module_tc_inner(
         regions,
@@ -4457,6 +4588,9 @@ pub fn module_tc_registers(
             row: Some(row),
             reads_flags,
             predicted,
+            frames,
+            addresses,
+            wasm: row.arch == "wasm32",
             ..Links::default()
         },
     ))
@@ -5668,7 +5802,9 @@ fn emit_with<'a>(
     let mut eargs = Vec::new();
     if bodies_form {
         if links.facts.is_some_and(|f| f.owner(r.pc)) {
-            if matches!(mode, EntryMode::OtherEntry) || !links.row.unwrap().mid_apart {
+            if matches!(mode, EntryMode::OtherEntry)
+                || (!links.row.unwrap().mid_apart && !links.wasm_mid_dispatch)
+            {
                 let _ = writeln!(
                     entry,
                     "  %activation = call i64 @frame_{:x}(i32 %pc_in, i32 %esp, i32 %ebp)",
@@ -5681,7 +5817,7 @@ fn emit_with<'a>(
         eargs.extend(crate::calls::REGS.map(|r| format!("%{r}")));
         let start = !matches!(mode, EntryMode::OtherEntry) && !r.split;
         let read = !start || links.reads_flags.is_none_or(|m| m.contains(&r.pc));
-        if read {
+        if read && !links.wasm_mid_dispatch {
             let _ = writeln!(
                 entry,
                 "  %eflags_p = getelementptr inbounds i8, ptr %st, i64 {S_FLAGS}\n  %eflags = load i32, ptr %eflags_p, align 4, !tbaa !2"
@@ -5803,13 +5939,53 @@ fn emit_with<'a>(
             .push(("entry".into(), eargs));
     } else if bodies_form && !matches!(mode, EntryMode::OtherEntry) {
         let b = body::start(r);
+        let pred = if links.wasm_mid_dispatch {
+            let row = links.row.unwrap();
+            let regs: [String; 8] = crate::calls::REGS.map(|r| format!("%{r}"));
+            let has_mid = r.entries.iter().any(|e| e.0 != r.pc);
+            let _ = writeln!(
+                entry,
+                "  %at_start = icmp eq i32 %pc_in, {}\n  br i1 %at_start, label %start, label %mid_tramp, !prof !5\nmid_tramp:",
+                r.pc as i32
+            );
+            if has_mid {
+                let name = body::mid_symbol(r.pc);
+                entry += &row.call(
+                    "mt",
+                    crate::calls::How::Jump,
+                    &format!("@{name}"),
+                    &crate::calls::Args {
+                        regs: regs.each_ref().map(String::as_str),
+                        st: "%st",
+                        mem: "%mem",
+                        pc: "%pc_in",
+                    },
+                );
+            } else {
+                let _ = writeln!(
+                    entry,
+                    "  %ne = call i64 @tcir_leave(ptr %st, i32 %pc_in, i32 {EXIT_ENTRY})\n  unreachable"
+                );
+            }
+            entry += "start:\n";
+            let read = !r.split && links.reads_flags.is_none_or(|m| m.contains(&r.pc));
+            if read {
+                let _ = writeln!(
+                    entry,
+                    "  %eflags_p = getelementptr inbounds i8, ptr %st, i64 {S_FLAGS}\n  %eflags = load i32, ptr %eflags_p, align 4, !tbaa !2"
+                );
+            }
+            "start"
+        } else {
+            "entry"
+        };
         exchange(&mut entry, depth_at(r.pc).unwrap_or(0), true, "take");
         entered.push((entry.len(), b as usize));
         let _ = writeln!(entry, "  br label %b{b}");
         incoming
             .entry(b as usize)
             .or_default()
-            .push(("entry".into(), eargs));
+            .push((pred.into(), eargs));
     } else if let EntryMode::Primary(b) = mode {
         entered.push((entry.len(), b));
         let _ = writeln!(
@@ -6080,14 +6256,49 @@ fn emit_with<'a>(
         }
     }
     let mut link_slots = Vec::new();
-    let frame = (links.frames.and_then(|f| f.get(&r.pc)))
-        .map(|f| frame::Words::new(f, r, matches!(mode, EntryMode::OtherEntry)));
     let predict = tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Normal);
     let live = if bodies_form {
         body::reachable(r, incoming.keys().copied().chain(copies..r.blocks.len()))
     } else {
         vec![true; r.blocks.len()]
     };
+    let preserve_blocks: Vec<bool> = (0..r.blocks.len())
+        .map(|bi| {
+            tc.is_some()
+                && (reduce::fill(&r.blocks[bi], bi as B).is_some()
+                    || reduce::descending(&r.blocks[bi], bi as B).is_some())
+        })
+        .collect();
+    let mut skip_ops: Vec<(usize, usize)> = Vec::new();
+    if let Some(p) = exchange {
+        skip_ops.push((p.head, p.load));
+    }
+    if predict {
+        for bi in 0..r.blocks.len() {
+            if live[bi]
+                && let Some(l) = ranges::link(r, bi)
+            {
+                skip_ops.push((bi, l.load));
+                if let Some(s) = l.store() {
+                    skip_ops.push((bi, s));
+                }
+            }
+        }
+    }
+    let caller_saved_abi = links.row.is_some_and(|row| row.arch != "wasm32");
+    let frame = (links.frames.and_then(|f| f.get(&r.pc))).map(|f| {
+        frame::Words::new(
+            f,
+            r,
+            matches!(mode, EntryMode::OtherEntry),
+            bodies_form,
+            caller_saved_abi,
+            &live,
+            &preserve_blocks,
+            &skip_ops,
+        )
+    });
+    let mut leave_spills: body::SpillGroups = Vec::new();
     for bi in 0..r.blocks.len() {
         if !live[bi] {
             bodies.push((String::new(), Vec::new()));
@@ -6166,6 +6377,8 @@ fn emit_with<'a>(
             writes_direction: links.writes_direction,
             flag_returns: links.returns_flags,
             mid: matches!(mode, EntryMode::OtherEntry),
+            internal_mid: links.internal_mid,
+            leave_spills: &mut leave_spills,
             facts: links.facts,
             guarded_return,
             forward_callbacks: private_callbacks.get(bi).is_some_and(Option::is_some)
@@ -6215,9 +6428,7 @@ fn emit_with<'a>(
             at: 0,
             fast: 0..0,
             fast_suffix: None,
-            preserve_accesses: tc.is_some()
-                && (reduce::fill(&r.blocks[bi], bi as B).is_some()
-                    || reduce::descending(&r.blocks[bi], bi as B).is_some()),
+            preserve_accesses: preserve_blocks[bi],
         };
         if byte_latch == Some(bi)
             || (matches!(mode, EntryMode::Primary(i) if i == bi)
@@ -6256,6 +6467,7 @@ fn emit_with<'a>(
                     lx.ops(0..first);
                     let name = lx.val((ops.len() - 1) as V);
                     lx.copy_flags = Some(first as V);
+                    lx.at = ops.len() - 1;
                     lx.call_tc(c, &name);
                 } else {
                     lx.ops(0..ops.len());
@@ -6312,6 +6524,9 @@ fn emit_with<'a>(
                 EntryMode::OtherEntry if row.mid_apart => {
                     (body::mid_symbol(r.pc), "dso_local ", row.mid_section)
                 }
+                EntryMode::OtherEntry if links.internal_mid => {
+                    (body::mid_symbol(r.pc), "internal ", "")
+                }
                 // Bodies are externally linked within the generated image.
                 // Direct calls need no indirection through the GOT.
                 _ => (body::symbol(r.pc), "dso_local ", ""),
@@ -6358,10 +6573,26 @@ fn emit_with<'a>(
             || head == format!("define dso_local i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
         "a chunk that jumps to its siblings isn't the plain function: {head}"
     );
-    let mut texts: Vec<&mut String> = bodies.iter_mut().map(|(body, _)| body).collect();
+    let mut extra_blocks = match (links.row, frame.as_ref().and_then(|f| f.promote.as_ref())) {
+        (Some(row), Some(p)) if !leave_spills.is_empty() => body::emit_spill_blocks(
+            row,
+            &p.slots,
+            links.addresses == Addresses::Flat,
+            &leave_spills,
+        ),
+        _ => Vec::new(),
+    };
+    let mut texts: Vec<&mut String> = bodies
+        .iter_mut()
+        .map(|(body, _)| body)
+        .chain(extra_blocks.iter_mut())
+        .collect();
     body::prepend_entry_ret(links.row, r.pc, &mut entry, &texts);
     body::thread_state(links.row, &mut entry, &mut texts);
     let _ = writeln!(out, "{head}\nentry:");
+    if let Some(p) = frame.as_ref().and_then(|f| f.promote.as_ref()) {
+        *out += &p.allocas();
+    }
     if f32_plan.as_ref().is_some_and(X87F32Plan::any_narrow) {
         for k in 0..8 {
             let _ = writeln!(out, "  %fs{k} = alloca float, align 4");
@@ -6433,6 +6664,9 @@ fn emit_with<'a>(
             }
         }
         out.push_str(&body[start..]);
+    }
+    for extra in &extra_blocks {
+        out.push_str(extra);
     }
     let _ = writeln!(out, "}}\n");
 }
