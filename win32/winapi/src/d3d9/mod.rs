@@ -289,6 +289,11 @@ pub struct Object {
     /// storage (orphaning) rather than write into storage queued draws may still read, which
     /// would wait for the GPU.
     pub discarded: bool,
+    /// A D3DPOOL_DEFAULT buffer was locked since the last backend upload: writes outside the
+    /// requested `[offset, offset + size)` range still take effect on DEFAULT buffers
+    /// (Wine: dlls/d3d9/tests/visual.c test_map_partial_range). Kept separate from `locked` so
+    /// the command stream (`replica.rs`) still copies only the locked range.
+    pub locked_default: bool,
     /// Surfaces: LockRect calls not yet matched by UnlockRect (the program may be writing).
     pub locks: u32,
     /// Lock calls so far (wrapping): a new value is a new lock. The command stream sends a
@@ -2507,6 +2512,11 @@ fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
             o.discarded = true;
             o.locked.clear();
         }
+        // D3DPOOL_DEFAULT buffers expose the full backing buffer on Lock, so writes outside the
+        // locked range still take effect (Wine: dlls/d3d9/tests/visual.c test_map_partial_range).
+        if o.pool == D3DPOOL_DEFAULT {
+            o.locked_default = true;
+        }
         let size = if size == 0 {
             o.size.saturating_sub(offset)
         } else {
@@ -2965,6 +2975,34 @@ fn flag_autogen_rts(st: &mut State) {
     for rt in st.render_targets {
         if rt != 0 {
             flag_autogen(st, rt);
+        }
+    }
+}
+
+/// Rotate a multi-backbuffer swapchain's backing surfaces on Present (bb[0] <- bb[1] <- ...
+/// <- bb[n-1] <- bb[0]) while keeping all COM surface handles intact
+/// (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_rotate; dlls/d3d9/tests/visual.c test_flip).
+fn rotate_swapchain(ctx: &Context, st: &mut State, chain: u32) {
+    let Some(bbs) = st.objects.get(&chain).map(|o| o.children.clone()) else {
+        return;
+    };
+    if bbs.len() > 1 {
+        backend::rotate_surfaces(ctx, st, &bbs);
+    }
+}
+
+/// Mark all guest-backed P8/A8P8 surfaces dirty so they re-upload with the new texture palette
+/// (Wine: dlls/d3d8/tests/visual.c test_p8_primary / palette_test).
+fn mark_paletted_dirty(st: &mut State) {
+    let keys: Vec<u32> = st
+        .objects
+        .iter()
+        .filter_map(|(&k, o)| (matches!(o.format, fmt::P8 | fmt::A8P8) && o.data != 0).then_some(k))
+        .collect();
+    for k in keys {
+        if let Some(o) = st.objects.get_mut(&k) {
+            mark_dirty(o);
+            o.dirty_rows = None;
         }
     }
 }
@@ -5511,7 +5549,9 @@ pub mod IDirect3DDevice9 {
         st.chain_presents = 0;
         if !chained {
             let bb = st.backbuffer;
+            let chain = st.swapchain;
             let frame = backend::present(ctx, &mut st, bb);
+            rotate_swapchain(ctx, &mut st, chain);
             let (device, interval, hz) = (st.device, st.present_params[13], st.present_params[12]);
             drop(st);
             pacing::before_show(ctx, device, interval, hz);
@@ -7449,6 +7489,7 @@ pub mod IDirect3DDevice9 {
         st.palettes.insert(palette_idx, e);
         if st.current_palette == palette_idx {
             backend::set_palette(&e);
+            mark_paletted_dirty(&mut st);
         }
         S_OK
     }
@@ -7485,6 +7526,7 @@ pub mod IDirect3DDevice9 {
         st.current_palette = PaletteNumber;
         if let Some(e) = st.palettes.get(&PaletteNumber) {
             backend::set_palette(e);
+            mark_paletted_dirty(&mut st);
         }
         S_OK
     }
@@ -8908,6 +8950,7 @@ pub mod IDirect3DSwapChain9 {
         };
         st.chain_presents = 1;
         let frame = backend::present(ctx, &mut st, bb);
+        rotate_swapchain(ctx, &mut st, this);
         let (device, interval, hz) = (st.device, st.present_params[13], st.present_params[12]);
         drop(st);
         pacing::before_show(ctx, device, interval, hz);
@@ -11444,6 +11487,8 @@ fn process_vertices(
     S_OK
 }
 
+#[cfg(test)]
+mod tests_buffer_present;
 #[cfg(test)]
 mod tests_clip_planes;
 #[cfg(all(test, not(target_family = "wasm")))]

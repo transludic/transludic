@@ -481,6 +481,7 @@ impl Mirror {
             o.dirty_rect = None;
             o.locked.clear();
             o.discarded = false;
+            o.locked_default = false;
         }
         d
     }
@@ -526,6 +527,7 @@ impl Replica {
                 };
                 o.dirty |= old.dirty;
                 o.discarded |= old.discarded;
+                o.locked_default |= old.locked_default;
                 let mut locked = old.locked.clone();
                 locked.extend_from_slice(&o.locked);
                 if locked.len() > 16 {
@@ -573,6 +575,7 @@ impl Replica {
             o.dirty_rect = None;
             o.locked.clear();
             o.discarded = false;
+            o.locked_default = false;
             format!("{o:?}")
         };
         for (k, o) in game.objects.iter() {

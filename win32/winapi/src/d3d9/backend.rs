@@ -2723,18 +2723,31 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 if std::mem::take(&mut o.discarded) {
                     unsafe { gl.buffer_data_size(target, o.size as i32, DYNAMIC_DRAW) };
                 }
+                if std::mem::take(&mut o.locked_default) {
+                    o.locked = vec![(0, o.size)];
+                }
                 // Only what this draw reads (`need`, offset and length) of the ranges locked
                 // since: a ring buffer is locked "to the end" (size 0) and filled a draw's
-                // worth at a time. The rest waits for the draws that read it.
+                // worth at a time. While the buffer is still mapped (`o.locks > 0`), keep
+                // `o.locked` intact so subsequent draws under the same Lock upload newly written
+                // vertices (Wine: dlls/d3d9/tests/visual.c test_dynamic_vb).
                 let (lo, hi) = (
                     need.0.min(o.size),
                     need.0.saturating_add(need.1).min(o.size),
                 );
+                let still_locked = o.locks > 0;
                 let mut rest = Vec::new();
-                for (offset, len) in o.locked.drain(..) {
+                let ranges: Vec<(u32, u32)> = if still_locked {
+                    o.locked.clone()
+                } else {
+                    std::mem::take(&mut o.locked)
+                };
+                for (offset, len) in ranges {
                     let (a, b) = (offset.max(lo), (offset + len).min(hi));
                     if a >= b {
-                        rest.push((offset, len));
+                        if !still_locked {
+                            rest.push((offset, len));
+                        }
                         continue;
                     }
                     // (a..b is inside the buffer's own heap block: a range outside the guest
@@ -2743,19 +2756,25 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                         log::error!(
                             "d3d9: buffer {obj:#x} range {a:#x}..{b:#x} isn't guest memory"
                         );
-                        rest.push((offset, len));
+                        if !still_locked {
+                            rest.push((offset, len));
+                        }
                         continue;
                     };
                     unsafe { gl.buffer_sub_data_u8_slice(target, a as i32, bytes) };
                     uploaded += (b - a) as usize;
-                    if offset < a {
-                        rest.push((offset, a - offset));
-                    }
-                    if offset + len > b {
-                        rest.push((b, offset + len - b));
+                    if !still_locked {
+                        if offset < a {
+                            rest.push((offset, a - offset));
+                        }
+                        if offset + len > b {
+                            rest.push((b, offset + len - b));
+                        }
                     }
                 }
-                o.locked = rest;
+                if !still_locked {
+                    o.locked = rest;
+                }
                 buf
             }
             None => {
@@ -2780,7 +2799,12 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 if target == ARRAY_BUFFER {
                     self.cache.array_buffer = Some(buf);
                 }
-                o.locked.clear();
+                if o.locks == 0 {
+                    o.locked.clear();
+                    o.locked_default = false;
+                } else if std::mem::take(&mut o.locked_default) {
+                    o.locked = vec![(0, o.size)];
+                }
                 o.discarded = false;
                 uploaded = bytes.len();
                 self.buffers.insert(obj, buf);
@@ -4123,6 +4147,57 @@ pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
     })
 }
 
+pub fn rotate_surfaces(ctx: &Context, st: &mut State, surfaces: &[u32]) {
+    let surfaces = surfaces.to_vec();
+    super::cs::defer(
+        ctx,
+        st,
+        |_| Vec::new(),
+        move |gx, st| rotate_surfaces_gx(gx, st, &surfaces),
+    );
+}
+
+fn rotate_surfaces_gx(gx: &Gx<'_>, st: &mut State, surfaces: &[u32]) {
+    if surfaces.len() < 2 {
+        return;
+    }
+    with(gx, |b| {
+        for &s in surfaces {
+            let _ = b.texture(gx, st, s);
+        }
+        if !surfaces.iter().all(|s| b.textures.contains_key(s)) {
+            return;
+        }
+        // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_rotate
+        let Some(&first_id) = surfaces.first() else {
+            return;
+        };
+        let Some(first) = b.textures.remove(&first_id) else {
+            return;
+        };
+        for pair in surfaces.windows(2) {
+            if let [dst, src] = *pair
+                && let Some(next) = b.textures.remove(&src)
+            {
+                b.textures.insert(dst, next);
+            }
+        }
+        if let Some(&last) = surfaces.last() {
+            b.textures.insert(last, first);
+        }
+        let gl = &b.r.gl;
+        b.fbos.retain(|k, &mut f| {
+            let hit = k.0.iter().flatten().any(|(o, _)| surfaces.contains(o))
+                || k.1.is_some_and(|(o, _)| surfaces.contains(&o));
+            if hit {
+                unsafe { gl.delete_framebuffer(f) };
+            }
+            !hit
+        });
+        b.cache.fbo = None;
+    });
+}
+
 /// An object was freed: its GL objects go after the commands already queued that use them.
 pub fn forget(this: u32) {
     super::cs::post(move || forget_here(this));
@@ -4150,7 +4225,16 @@ fn draw_gx(gx: &Gx<'_>, st: &mut State, d: &Draw) {
 /// IDirect3DDevice9::Clear: rects in render target pixels (empty: the whole viewport).
 fn clear_gx(gx: &Gx<'_>, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32, z: f32, s: u32) {
     with(gx, |b| {
-        if b.bind_targets(gx, st).is_none() {
+        // Attach only the targets being cleared so a smaller depth buffer never clips a
+        // color-only clear of a larger render target (Wine: dlls/d3d9/tests/visual.c
+        // autogenmipmap_test).
+        let colors = if flags & 1 != 0 {
+            st.render_targets
+        } else {
+            [0; 4]
+        };
+        let depth = if flags & 6 != 0 { st.depth_stencil } else { 0 };
+        if b.framebuffer(gx, st, colors, depth).is_none() {
             return;
         }
         let [x, y, w, h, _, _] = st.viewport;

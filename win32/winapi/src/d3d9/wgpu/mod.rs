@@ -1526,26 +1526,41 @@ impl Gpu {
                         self.core.cur.ib = None;
                     }
                 }
+                if std::mem::take(&mut o.locked_default) {
+                    o.locked = vec![(0, o.size)];
+                }
                 let (lo, hi) = (
                     need.0.min(o.size),
                     need.0.saturating_add(need.1).min(o.size),
                 );
+                let still_locked = o.locks > 0;
                 let mut rest = Vec::new();
-                for (offset, len) in o.locked.drain(..) {
+                let ranges: Vec<(u32, u32)> = if still_locked {
+                    o.locked.clone()
+                } else {
+                    std::mem::take(&mut o.locked)
+                };
+                for (offset, len) in ranges {
                     let (a, b) = (offset.max(lo), (offset + len).min(hi));
                     if a >= b {
-                        rest.push((offset, len));
+                        if !still_locked {
+                            rest.push((offset, len));
+                        }
                         continue;
                     }
                     writes.push((a, b));
-                    if offset < a {
-                        rest.push((offset, a - offset));
-                    }
-                    if offset + len > b {
-                        rest.push((b, offset + len - b));
+                    if !still_locked {
+                        if offset < a {
+                            rest.push((offset, a - offset));
+                        }
+                        if offset + len > b {
+                            rest.push((b, offset + len - b));
+                        }
                     }
                 }
-                o.locked = rest;
+                if !still_locked {
+                    o.locked = rest;
+                }
                 h
             }
             None => {
@@ -1554,7 +1569,12 @@ impl Gpu {
                     K::Buffer,
                     &format!(r#"{{"size":{size4},"usage":{usage},"label":"d3d9 {obj:#x}"}}"#),
                 );
-                o.locked.clear();
+                if o.locks == 0 {
+                    o.locked.clear();
+                    o.locked_default = false;
+                } else if std::mem::take(&mut o.locked_default) {
+                    o.locked = vec![(0, o.size)];
+                }
                 o.discarded = false;
                 writes.push((0, o.size));
                 self.buffers.insert(obj, (h, size4));
@@ -2811,9 +2831,13 @@ impl Backend for WebGpu {
         s: u32,
     ) {
         with(|g| {
-            let Some((size, _, dformat, _)) =
-                g.targets(ctx, st, st.render_targets, st.depth_stencil)
-            else {
+            let colors = if flags & 1 != 0 {
+                st.render_targets
+            } else {
+                [0; 4]
+            };
+            let depth = if flags & 6 != 0 { st.depth_stencil } else { 0 };
+            let Some((size, _, dformat, _)) = g.targets(ctx, st, colors, depth) else {
                 return;
             };
             let [x, y, w, h, _, _] = st.viewport;
@@ -3110,6 +3134,37 @@ impl Backend for WebGpu {
         } else {
             Frame::None
         }
+    }
+
+    fn rotate_surfaces(ctx: &Context, st: &mut State, surfaces: &[u32]) {
+        if surfaces.len() < 2 {
+            return;
+        }
+        with(|g| {
+            for &s in surfaces {
+                let _ = g.attachment(ctx, st, s);
+            }
+            if !surfaces.iter().all(|s| g.textures.contains_key(s)) {
+                return;
+            }
+            // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_rotate
+            let Some(&first_id) = surfaces.first() else {
+                return;
+            };
+            let Some(first) = g.textures.remove(&first_id) else {
+                return;
+            };
+            for pair in surfaces.windows(2) {
+                if let [dst, src] = *pair
+                    && let Some(next) = g.textures.remove(&src)
+                {
+                    g.textures.insert(dst, next);
+                }
+            }
+            if let Some(&last_id) = surfaces.last() {
+                g.textures.insert(last_id, first);
+            }
+        });
     }
 
     fn show(_ctx: &mut Context, frame: Frame) {

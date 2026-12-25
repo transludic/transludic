@@ -46,6 +46,8 @@ pub trait Backend {
     fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>>;
     fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32);
     fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame;
+    /// Rotate backing textures across a multi-backbuffer swapchain on Present.
+    fn rotate_surfaces(ctx: &Context, st: &mut State, surfaces: &[u32]);
     /// Show what `present` returned (no lock held).
     fn show(ctx: &mut Context, frame: Frame);
     /// The screen's palette (a P8 primary's, ddraw SetPalette on the primary) and the objects
@@ -118,6 +120,9 @@ impl Backend for Gl {
     fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
         gl::present(ctx, st, backbuffer)
     }
+    fn rotate_surfaces(ctx: &Context, st: &mut State, surfaces: &[u32]) {
+        gl::rotate_surfaces(ctx, st, surfaces)
+    }
     fn show(ctx: &mut Context, frame: Frame) {
         gl::show(ctx, frame)
     }
@@ -178,6 +183,7 @@ dispatch! {
     read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>>;
     read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32);
     present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame;
+    rotate_surfaces(ctx: &Context, st: &mut State, surfaces: &[u32]);
     show(ctx: &mut Context, frame: Frame);
     set_palette(entries: &[[u8; 4]; 256]);
     set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]);
