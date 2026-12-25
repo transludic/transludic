@@ -171,7 +171,7 @@ fn release_common(ctx: &mut Context, this: u32) -> u32 {
         (left, None)
     });
     if let Some(ptrs) = freed.1 {
-        let mut k = crate::kernel32::lock();
+        let k = crate::kernel32::lock();
         for p in ptrs {
             if p != 0 {
                 k.process_heap.free(&mut ctx.memory, p);
@@ -218,7 +218,7 @@ pub fn CreateErrorInfo(ctx: &mut Context, pperrinfo: u32) -> u32 {
         match com::try_new_object(ctx, "oleaut32", &mut support_vt, ISupportErrorInfo::EXPORTS) {
             Ok(p) => p,
             Err(hr) => {
-                let mut k = crate::kernel32::lock();
+                let k = crate::kernel32::lock();
                 k.process_heap.free(&mut ctx.memory, err_ptr);
                 k.process_heap.free(&mut ctx.memory, create_ptr);
                 drop(k);
@@ -230,7 +230,7 @@ pub fn CreateErrorInfo(ctx: &mut Context, pperrinfo: u32) -> u32 {
         return E_OUTOFMEMORY;
     }
     if !crate::guest::write_user(&mut ctx.memory, pperrinfo, &create_ptr.to_le_bytes()) {
-        let mut k = crate::kernel32::lock();
+        let k = crate::kernel32::lock();
         k.process_heap.free(&mut ctx.memory, err_ptr);
         k.process_heap.free(&mut ctx.memory, create_ptr);
         k.process_heap.free(&mut ctx.memory, support_ptr);
