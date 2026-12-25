@@ -297,6 +297,8 @@ struct Prog {
     ps_consts: usize,
     vs_defs: Vec<(u16, [u32; 4])>,
     ps_defs: Vec<(u16, [u32; 4])>,
+    /// True for ps_1_1..ps_1_4: clamp uploaded `ps_const_f` values once to [-1.0, 1.0].
+    ps_clamp_consts: bool,
     /// Samplers the pixel half reads (bit per stage).
     samplers: u16,
 }
@@ -1029,7 +1031,8 @@ pub(super) fn normal_matrix(m: &[f32; 16], legacy_lighting: bool) -> [f32; 9] {
             a(2, 2),
         ]
     };
-    if !legacy_lighting {
+    let affine = a(0, 3) == 0.0 && a(1, 3) == 0.0 && a(2, 3) == 0.0 && a(3, 3) == 1.0;
+    if !legacy_lighting && !affine {
         return match invert(m) {
             Some(inv) => [
                 inv[0], inv[4], inv[8], inv[1], inv[5], inv[9], inv[2], inv[6], inv[10],
@@ -2217,23 +2220,24 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 (t.glsl, attribs, t.inputs, t.consts, t.defs)
             }
         };
-        let (fs_src, ps_consts, ps_defs, samplers) = match ps {
+        let (fs_src, ps_consts, ps_defs, ps_clamp_consts, samplers) = match ps {
             PsHalf::Ffp(k) => {
                 let mut samplers = 0;
                 for i in 0..k.count as usize {
                     samplers |= 1 << i;
                 }
-                (ffp::fragment(&k), 0, Vec::new(), samplers)
+                (ffp::fragment(&k), 0, Vec::new(), false, samplers)
             }
             PsHalf::Shader(obj, k) => {
                 let blob = &st.objects.get(&obj)?.blob;
                 let sh = shader::parse(&shader::tokens(blob))
                     .map_err(|e| log::error!("d3d9: pixel shader {obj:#x}: {e}"))
                     .ok()?;
+                let clamp = sh.version.num() < 0x0200;
                 let t = glsl::pixel(&sh, k)
                     .map_err(|e| log::error!("d3d9: pixel shader {obj:#x}: {e}"))
                     .ok()?;
-                (t.glsl, t.consts, t.defs, t.samplers)
+                (t.glsl, t.consts, t.defs, clamp, t.samplers)
             }
         };
         let (vs_src, fs_src) = if Self::flat(ps) {
@@ -2264,6 +2268,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 ps_consts,
                 vs_defs,
                 ps_defs,
+                ps_clamp_consts,
                 samplers,
             },
         );
@@ -2564,6 +2569,20 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 1 => 1,
                 2 => 2,
                 3 => 3,
+                255 => {
+                    crate::faked::faked!(
+                        "d3d9",
+                        "D3DRS_VERTEXBLEND=D3DVBF_TWEENING (255) is not implemented; drawing without tweening"
+                    );
+                    0
+                }
+                256 => {
+                    crate::faked::faked!(
+                        "d3d9",
+                        "D3DRS_VERTEXBLEND=D3DVBF_0WEIGHTS (256) is not implemented; drawing with world matrix 0"
+                    );
+                    0
+                }
                 _ => 0,
             }
         } else {
@@ -2606,6 +2625,13 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 _ => 0,
             };
             k.texgen[i] = (mode << 4) | (tci & 7) as u8;
+            if !k.rhw {
+                let flags = t[tss::TEXTURETRANSFORMFLAGS];
+                let count = flags & !0x100;
+                if (2..=4).contains(&count) || (flags & 0x100 != 0) {
+                    k.texmat_mask |= 1 << i;
+                }
+            }
         }
         if r[rs::FOGENABLE] != 0 {
             k.fog_coord =
@@ -3141,6 +3167,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             0
         };
         let clip_v4 = glsl::clip_vec4s(clip_mask);
+        let is_points = d.prim == 1;
         let (vs, vs_links) = match vs_obj {
             Some(obj) => {
                 // Inputs fed from D3DCOLOR elements are swizzled; which register reads which
@@ -3156,6 +3183,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 });
                 let mut key = glsl::VsKey {
                     clip: clip_mask,
+                    draws_points: is_points,
                     ..Default::default()
                 };
                 let r = &st.render_states;
@@ -3178,12 +3206,12 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             None => {
                 let mut k = Self::ffp_vs_key(st, &elems);
                 k.clip = clip_mask;
+                k.draws_points = is_points;
                 (VsHalf::Ffp(k), [0; 3])
             }
         };
         let vertex_fog = matches!(vs, VsHalf::Shader(..))
             || matches!(vs, VsHalf::Ffp(k) if k.fog != 0 && k.fog != 5);
-        let is_points = d.prim == 1;
         let point_sprite = is_points
             && st
                 .render_states
@@ -3493,16 +3521,13 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             3,
             &fw(&[1.0 / vw.max(1) as f32, 1.0 / vh.max(1) as f32, 0.0, 0.0]),
         );
-        // Wine: dlls/wined3d/stateblock.c (point size & clamp constants; MaxPointSize = 64.0).
-        let ps_size = f32::from_bits(r[rs::POINTSIZE]);
-        let ps_min = f32::from_bits(r[rs::POINTSIZE_MIN]).max(0.0);
-        let ps_max = f32::from_bits(r[rs::POINTSIZE_MAX]).clamp(0.0, 64.0);
-        self.set(
-            key,
-            "u_pointsize",
-            3,
-            &fw(&[ps_size, ps_min, ps_max, if is_points { 1.0 } else { 0.0 }]),
-        );
+        if is_points {
+            // Wine: dlls/wined3d/stateblock.c (point size & clamp constants; MaxPointSize = 64.0).
+            let ps_size = f32::from_bits(r[rs::POINTSIZE]);
+            let ps_min = f32::from_bits(r[rs::POINTSIZE_MIN]).max(0.0);
+            let ps_max = f32::from_bits(r[rs::POINTSIZE_MAX]).max(0.0).min(64.0);
+            self.set(key, "u_pointsize", 3, &fw(&[ps_size, ps_min, ps_max, 1.0]));
+        }
         self.set(key, "u_alpharef", 0, &fw(&[(r[rs::ALPHAREF] & 255) as f32]));
         let (fs, fe, fd) = (
             f32::from_bits(r[rs::FOGSTART]),
@@ -3554,17 +3579,31 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                     }
                     self.set(key, "u_clip_planes", 3, &cp);
                 }
-                self.set(
-                    key,
-                    "u_normalmat",
-                    13,
-                    &fw(&normal_matrix(&wv, k.legacy_lighting)),
-                );
-                let mut tm = Vec::new();
-                for i in 0..8 {
-                    tm.extend(fw(&Self::stage_texture_matrix(st, &k, i)));
+                if k.uses_normal() && k.vertex_blends == 0 {
+                    self.set(
+                        key,
+                        "u_normalmat",
+                        13,
+                        &fw(&normal_matrix(&wv, k.legacy_lighting)),
+                    );
                 }
-                self.set(key, "u_texmat", 14, &tm);
+                if !k.rhw && k.texmat_mask != 0 {
+                    const TEXMAT_NAMES: [&str; 8] = [
+                        "u_texmat0",
+                        "u_texmat1",
+                        "u_texmat2",
+                        "u_texmat3",
+                        "u_texmat4",
+                        "u_texmat5",
+                        "u_texmat6",
+                        "u_texmat7",
+                    ];
+                    for (i, &name) in TEXMAT_NAMES.iter().enumerate() {
+                        if k.texmat_mask & (1 << i) != 0 {
+                            self.set(key, name, 14, &fw(&Self::stage_texture_matrix(st, &k, i)));
+                        }
+                    }
+                }
                 self.set(
                     key,
                     "u_screen",
@@ -3576,20 +3615,22 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                         -2.0 / vh.max(1) as f32,
                     ]),
                 );
-                // Wine: dlls/wined3d/stateblock.c (point scale attenuation divided by vh^2).
-                let point_scale = if r.get(rs::POINTSCALEENABLE).copied().unwrap_or(0) != 0 {
-                    let h = vh.max(1) as f32;
-                    let sf = h * h;
-                    [
-                        f32::from_bits(r.get(rs::POINTSCALE_A).copied().unwrap_or(0)) / sf,
-                        f32::from_bits(r.get(rs::POINTSCALE_B).copied().unwrap_or(0)) / sf,
-                        f32::from_bits(r.get(rs::POINTSCALE_C).copied().unwrap_or(0)) / sf,
-                        0.0,
-                    ]
-                } else {
-                    [1.0, 0.0, 0.0, 0.0]
-                };
-                self.set(key, "u_pointscale", 3, &fw(&point_scale));
+                if is_points {
+                    // Wine: dlls/wined3d/stateblock.c (point scale attenuation divided by vh^2).
+                    let point_scale = if r.get(rs::POINTSCALEENABLE).copied().unwrap_or(0) != 0 {
+                        let h = vh.max(1) as f32;
+                        let sf = h * h;
+                        [
+                            f32::from_bits(r.get(rs::POINTSCALE_A).copied().unwrap_or(0)) / sf,
+                            f32::from_bits(r.get(rs::POINTSCALE_B).copied().unwrap_or(0)) / sf,
+                            f32::from_bits(r.get(rs::POINTSCALE_C).copied().unwrap_or(0)) / sf,
+                            0.0,
+                        ]
+                    } else {
+                        [1.0, 0.0, 0.0, 0.0]
+                    };
+                    self.set(key, "u_pointscale", 3, &fw(&point_scale));
+                }
                 if k.lighting {
                     // D3DMATERIAL9: Diffuse, Ambient, Specular, Emissive (RGBA floats), Power.
                     let m = &st.material;
@@ -3692,10 +3733,14 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 self.set(key, "u_tssconst", 3, &fw(&tc));
             }
             PsHalf::Shader(..) => {
+                let clamp = self.programs.get(&key).is_some_and(|p| p.ps_clamp_consts);
                 let mut c: Vec<u32> = st.ps_const_f[..ps_consts.min(st.ps_const_f.len())]
                     .iter()
                     .flatten()
-                    .map(|v| v.to_bits())
+                    .map(|v| {
+                        let v = if clamp { v.max(-1.0).min(1.0) } else { *v };
+                        v.to_bits()
+                    })
                     .collect();
                 if let Some(p) = self.programs.get(&key) {
                     for &(idx, bits) in &p.ps_defs {

@@ -106,6 +106,8 @@ struct Module {
     inputs: Vec<(u8, u8, u8)>,
     /// Inline `def cN` constants for relative addressing.
     defs: Vec<(u16, [u32; 4])>,
+    /// True for ps_1_1..ps_1_4: clamp uploaded `ps_const_f` values once to [-1.0, 1.0].
+    clamp_consts: bool,
 }
 
 /// A vertex attribute as the pipeline sees it: (location, slot, WebGPU format, offset).
@@ -1262,6 +1264,7 @@ impl Gpu {
                         links: t.links,
                         inputs: t.inputs,
                         defs: t.defs,
+                        clamp_consts: false,
                     },
                 )
             }
@@ -1269,6 +1272,7 @@ impl Gpu {
                 let sh = shader::parse(&shader::tokens(&st.objects.get(&obj)?.blob))
                     .map_err(|e| log::error!("d3d9: pixel shader {obj:#x}: {e}"))
                     .ok()?;
+                let clamp_consts = sh.version.num() < 0x0200;
                 let t = wgsl::pixel(&sh, k).ok()?;
                 // Texture types as the translation saw them (shader model 2+: its dcls).
                 let mut tex_types = k.tex_types;
@@ -1288,6 +1292,7 @@ impl Gpu {
                         links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                         defs: t.defs,
+                        clamp_consts,
                     },
                 )
             }
@@ -1305,6 +1310,7 @@ impl Gpu {
                         links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                         defs: Vec::new(),
+                        clamp_consts: false,
                     },
                 )
             }
@@ -1325,6 +1331,7 @@ impl Gpu {
                         links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                         defs: Vec::new(),
+                        clamp_consts: false,
                     },
                 )
             }
@@ -2557,14 +2564,16 @@ impl Gpu {
                 };
                 mat(&mut b, vs::WV, &wv);
                 mat(&mut b, vs::PROJ, &proj);
-                let nm = gl::normal_matrix(&wv, k.legacy_lighting);
-                for c in 0..3 {
-                    b[(vs::NORMAL + c) as usize] = f4([
-                        nm[c as usize * 3],
-                        nm[c as usize * 3 + 1],
-                        nm[c as usize * 3 + 2],
-                        0.0,
-                    ]);
+                if k.uses_normal() && k.vertex_blends == 0 {
+                    let nm = gl::normal_matrix(&wv, k.legacy_lighting);
+                    for c in 0..3 {
+                        b[(vs::NORMAL + c) as usize] = f4([
+                            nm[c as usize * 3],
+                            nm[c as usize * 3 + 1],
+                            nm[c as usize * 3 + 2],
+                            0.0,
+                        ]);
+                    }
                 }
                 b[vs::SCREEN as usize] = f4([
                     vx as f32,
@@ -2617,9 +2626,13 @@ impl Gpu {
                     r[rs::POINTSIZE_MAX],
                     0,
                 ];
-                for i in 0..8u32 {
-                    let t = gl::Backend::stage_texture_matrix(st, &k, i as usize);
-                    mat(&mut b, vs::TEXMAT + 4 * i, &t);
+                if !k.rhw && k.texmat_mask != 0 {
+                    for i in 0..8u32 {
+                        if k.texmat_mask & (1 << i) != 0 {
+                            let t = gl::Backend::stage_texture_matrix(st, &k, i as usize);
+                            mat(&mut b, vs::TEXMAT + 4 * i, &t);
+                        }
+                    }
                 }
                 if size >= vs::LIT_SIZE && k.lighting {
                     let mut lights: Vec<_> = st.lights.iter().filter(|(_, l)| l.1).collect();
@@ -2695,9 +2708,14 @@ impl Gpu {
                 if let Some(k) = l.bump {
                     bump(&mut b, k as usize);
                 }
+                let clamp = self.modules.get(&key).is_some_and(|m| m.clamp_consts);
                 let n = (l.consts as usize).min(st.ps_const_f.len());
                 for (k, c) in st.ps_const_f[..n].iter().enumerate() {
-                    b[l.c as usize + k] = c.map(f32::to_bits);
+                    b[l.c as usize + k] = if clamp {
+                        c.map(|v| v.max(-1.0).min(1.0).to_bits())
+                    } else {
+                        c.map(f32::to_bits)
+                    };
                 }
                 if let Some(m) = self.modules.get(&key) {
                     overlay_defs(&mut b, l.c as usize, n, &m.defs);
@@ -4310,5 +4328,74 @@ mod tests {
         assert!(g.present_inner(&ctx, &mut st, bb0));
         let rec1 = g.core.rec.recorded()[s1..].to_vec();
         assert_eq!(rec1, vec![Op::Present as u32, v1_before, 64, 64]);
+    }
+
+    /// Z10: WebGPU `ps_block` clamps `st.ps_const_f` once at upload for `ps_1_x` modules
+    /// and leaves `ps_2_0+` modules unclamped.
+    #[test]
+    fn ps_block_clamps_uniform_constants_only_for_ps_1_x() {
+        use super::super::shader::{asm::*, op, reg};
+
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+        st.ps_const_f[0] = [2.5, -3.0, 0.25, 1.0];
+
+        let words_to_bytes =
+            |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let ps14_h = 0x9500_0301;
+        let ps20_h = 0x9500_0302;
+        st.objects.insert(
+            ps14_h,
+            super::super::Object {
+                kind: Some(Kind::PixelShader),
+                blob: words_to_bytes(&[
+                    ps(1, 4),
+                    ins(op::MOV),
+                    dst(reg::TEMP, 0, 0xf),
+                    src(reg::CONST, 0, "xyzw", 0),
+                    END,
+                ]),
+                ..Default::default()
+            },
+        );
+        st.objects.insert(
+            ps20_h,
+            super::super::Object {
+                kind: Some(Kind::PixelShader),
+                blob: words_to_bytes(&[
+                    ps(2, 0),
+                    ins(op::MOV) | (2 << 24),
+                    dst(reg::COLOROUT, 0, 0xf),
+                    src(reg::CONST, 0, "xyzw", 0),
+                    END,
+                ]),
+                ..Default::default()
+            },
+        );
+
+        let k14 = ModKey::Ps(ps14_h, glsl::PsKey::default());
+        let (size14, l14) = {
+            let m = g.module(&st, k14).expect("ps14 module");
+            assert!(m.clamp_consts);
+            (m.size, m.layout)
+        };
+        let b14 = g.ps_block(&st, k14, size14, &l14);
+        assert_eq!(
+            b14[l14.c as usize].map(f32::from_bits),
+            [1.0, -1.0, 0.25, 1.0]
+        );
+
+        let k20 = ModKey::Ps(ps20_h, glsl::PsKey::default());
+        let (size20, l20) = {
+            let m = g.module(&st, k20).expect("ps20 module");
+            assert!(!m.clamp_consts);
+            (m.size, m.layout)
+        };
+        let b20 = g.ps_block(&st, k20, size20, &l20);
+        assert_eq!(
+            b20[l20.c as usize].map(f32::from_bits),
+            [2.5, -3.0, 0.25, 1.0]
+        );
     }
 }

@@ -1,43 +1,88 @@
-// Wine: dlls/d3d9/tests/visual.c (texdepth_test, ps_const_clamping_test, texbem_test,
+// Wine: dlls/d3d9/tests/visual.c (texdepth_test, constant_clamp_ps_test, texbem_test,
 // test_position_index)
 use super::glsl::{self, PsKey, VsKey};
 use super::shader::{asm::*, op, parse, reg, usage};
 use super::wgsl;
 
-/// ps_1_1..ps_1_4 clamp constant reads (both uniform and inline `def`) to [-1.0, 1.0];
+/// ps_1_1..ps_1_4 clamp inline `def` constants once at shader build time (and uniform constants
+/// once at upload) instead of emitting per-pixel `clamp()` calls on every constant read;
 /// ps_2_0+ leaves constants unclamped.
 #[test]
-fn ps_1_x_clamps_constants_and_ps_2_0_does_not() {
-    let ps14 = [
+fn ps_1_x_clamps_defs_at_build_without_per_read_clamp() {
+    let ps14_uniform = [
         ps(1, 4),
         ins(op::MOV),
         dst(reg::TEMP, 0, 0xf),
         src(reg::CONST, 0, "xyzw", 0),
         END,
     ];
-    let sh14 = parse(&ps14).unwrap();
-    let g14 = glsl::pixel(&sh14, PsKey::default()).unwrap().glsl;
-    assert!(g14.contains("clamp(pc[0], -1.0, 1.0)"), "{g14}");
-    let w14 = wgsl::pixel(&sh14, PsKey::default()).unwrap().wgsl;
-    assert!(
-        w14.contains("clamp(D[cb + 0u], vec4f(-1.0), vec4f(1.0))"),
-        "{w14}"
-    );
+    let sh14u = parse(&ps14_uniform).unwrap();
+    let g14u = glsl::pixel(&sh14u, PsKey::default()).unwrap().glsl;
+    assert!(!g14u.contains("clamp(pc[0]"), "{g14u}");
+    let w14u = wgsl::pixel(&sh14u, PsKey::default()).unwrap().wgsl;
+    assert!(!w14u.contains("clamp(D[cb + 0u]"), "{w14u}");
 
-    let ps20 = [
+    // Inline `def c0, 2.5, -3.0, 0.5, 1.0`: ps_1_4 clamps to [1.0, -1.0, 0.5, 1.0] once.
+    let ps14_def = [
+        ps(1, 4),
+        ins(op::DEF),
+        dst(reg::CONST, 0, 0xf),
+        2.5f32.to_bits(),
+        (-3.0f32).to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        ins(op::MOV),
+        dst(reg::TEMP, 0, 0xf),
+        src(reg::CONST, 0, "xyzw", 0),
+        END,
+    ];
+    let sh14d = parse(&ps14_def).unwrap();
+    let tg14 = glsl::pixel(&sh14d, PsKey::default()).unwrap();
+    assert_eq!(
+        tg14.defs,
+        vec![(
+            0,
+            [
+                1.0f32.to_bits(),
+                (-1.0f32).to_bits(),
+                0.5f32.to_bits(),
+                1.0f32.to_bits()
+            ]
+        )]
+    );
+    assert!(!tg14.glsl.contains("clamp(pc_d0"), "{}", tg14.glsl);
+    let tw14 = wgsl::pixel(&sh14d, PsKey::default()).unwrap();
+    assert_eq!(tw14.defs, tg14.defs);
+    assert!(!tw14.wgsl.contains("clamp(pc_d0"), "{}", tw14.wgsl);
+
+    // ps_2_0 leaves inline `def` constants unclamped.
+    let ps20_def = [
         ps(2, 0),
+        ins(op::DEF) | (5 << 24),
+        dst(reg::CONST, 0, 0xf),
+        2.5f32.to_bits(),
+        (-3.0f32).to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
         ins(op::MOV) | (2 << 24),
         dst(reg::COLOROUT, 0, 0xf),
         src(reg::CONST, 0, "xyzw", 0),
         END,
     ];
-    let sh20 = parse(&ps20).unwrap();
-    let g20 = glsl::pixel(&sh20, PsKey::default()).unwrap().glsl;
-    assert!(g20.contains("oC0 = (pc[0]);"), "{g20}");
-    assert!(!g20.contains("clamp(pc[0]"), "{g20}");
-    let w20 = wgsl::pixel(&sh20, PsKey::default()).unwrap().wgsl;
-    assert!(w20.contains("oC0 = (D[cb + 0u]);"), "{w20}");
-    assert!(!w20.contains("clamp(D[cb + 0u]"), "{w20}");
+    let sh20 = parse(&ps20_def).unwrap();
+    let tg20 = glsl::pixel(&sh20, PsKey::default()).unwrap();
+    assert_eq!(
+        tg20.defs,
+        vec![(
+            0,
+            [
+                2.5f32.to_bits(),
+                (-3.0f32).to_bits(),
+                0.5f32.to_bits(),
+                1.0f32.to_bits()
+            ]
+        )]
+    );
 }
 
 /// Projected `texbem` divides only the static texture coordinate by `.w`, not the bump
