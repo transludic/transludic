@@ -5,13 +5,26 @@
 use runtime::Context;
 use std::sync::Mutex;
 
+const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NOACCESS: u32 = 998;
 const INVALID_FILE_ATTRIBUTES: u32 = !0;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_EXECUTE: u32 = 0x2000_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
+
+/// S-1-5-21-0-0-0-500 (local Administrator user SID, 28 bytes).
+const USER_ADMIN_SID: [u8; 28] = [
+    1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf4, 1, 0, 0,
+];
+/// S-1-5-32-544 (BUILTIN\Administrators, 16 bytes).
+const ADMINS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+/// S-1-1-0 (Everyone, 12 bytes).
+const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+/// S-1-16-12288 (High Mandatory Level, 12 bytes).
+const HIGH_INTEGRITY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x30, 0, 0];
 
 /// Threads (by id) impersonating themselves, with the impersonation level asked for.
 static IMPERSONATING: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
@@ -214,6 +227,158 @@ fn security_descriptor(info: u32) -> (Vec<u8>, [u32; 3]) {
     (block, [owner, group, dacl])
 }
 
+/// Whether `handle` is our process/impersonation token or one of the NT pseudo-token handles
+/// (GetCurrentProcessToken = -4, GetCurrentThreadToken = -5, GetCurrentThreadEffectiveToken = -6).
+fn is_valid_token(handle: u32) -> bool {
+    handle == crate::advapi32::TOKEN_HANDLE
+        || matches!(handle, 0xffff_fffa | 0xffff_fffb | 0xffff_fffc)
+}
+
+/// GetTokenInformation: returns information about the single administrator token model
+/// (TokenUser, TokenGroups, TokenPrivileges, TokenOwner, TokenPrimaryGroup, TokenDefaultDacl,
+/// TokenType, TokenImpersonationLevel, TokenSessionId, TokenElevationType, TokenElevation,
+/// TokenVirtualizationEnabled, TokenIntegrityLevel, TokenIsAppContainer).
+// provenance: wine-informed dlls/ntdll/unix/security.c NtQueryInformationToken
+// Wine: dlls/kernelbase/security.c GetTokenInformation -> dlls/ntdll/unix/security.c NtQueryInformationToken
+#[win32_derive::dllexport]
+pub fn GetTokenInformation(
+    ctx: &mut Context,
+    TokenHandle: u32,
+    TokenInformationClass: u32,
+    TokenInformation: u32,
+    TokenInformationLength: u32,
+    ReturnLength: u32,
+) -> bool {
+    if !is_valid_token(TokenHandle) {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    let write_ret_len = |ctx: &mut Context, len: u32| -> bool {
+        if ReturnLength == 0 {
+            return true;
+        }
+        if !crate::guest::write_user(&mut ctx.memory, ReturnLength, &len.to_le_bytes()) {
+            crate::guest::bad_pointer("GetTokenInformation", ReturnLength);
+            crate::kernel32::set_last_error(ERROR_NOACCESS);
+            return false;
+        }
+        true
+    };
+
+    const TOKEN_USER: u32 = 1;
+    const TOKEN_GROUPS: u32 = 2;
+    const TOKEN_PRIVILEGES: u32 = 3;
+    const TOKEN_OWNER: u32 = 4;
+    const TOKEN_PRIMARY_GROUP: u32 = 5;
+    const TOKEN_DEFAULT_DACL: u32 = 6;
+    const TOKEN_TYPE: u32 = 8;
+    const TOKEN_IMPERSONATION_LEVEL: u32 = 9;
+    const TOKEN_SESSION_ID: u32 = 12;
+    const TOKEN_ELEVATION_TYPE: u32 = 18;
+    const TOKEN_ELEVATION: u32 = 20;
+    const TOKEN_VIRTUALIZATION_ENABLED: u32 = 24;
+    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+    const TOKEN_IS_APP_CONTAINER: u32 = 29;
+
+    let imp_level = thread_token_level(ctx);
+    let is_impersonation = TokenHandle == 0xffff_fffb || imp_level.is_some();
+
+    let payload: Vec<u8> = match TokenInformationClass {
+        TOKEN_USER => {
+            let mut buf = Vec::with_capacity(8 + USER_ADMIN_SID.len());
+            buf.extend_from_slice(&TokenInformation.wrapping_add(8).to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&USER_ADMIN_SID);
+            buf
+        }
+        TOKEN_GROUPS => {
+            // TOKEN_GROUPS: GroupCount (4) + 2 * SID_AND_ATTRIBUTES (16) + ADMINS_SID (16) + EVERYONE_SID (12)
+            let admins_ptr = TokenInformation.wrapping_add(20);
+            let everyone_ptr = admins_ptr.wrapping_add(ADMINS_SID.len() as u32);
+            let mut buf = Vec::with_capacity(20 + ADMINS_SID.len() + EVERYONE_SID.len());
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(&admins_ptr.to_le_bytes());
+            buf.extend_from_slice(&0x0000_000fu32.to_le_bytes()); // SE_GROUP_MANDATORY|ENABLED_BY_DEFAULT|ENABLED|OWNER
+            buf.extend_from_slice(&everyone_ptr.to_le_bytes());
+            buf.extend_from_slice(&0x0000_0007u32.to_le_bytes()); // SE_GROUP_MANDATORY|ENABLED_BY_DEFAULT|ENABLED
+            buf.extend_from_slice(&ADMINS_SID);
+            buf.extend_from_slice(&EVERYONE_SID);
+            buf
+        }
+        TOKEN_PRIVILEGES => 0u32.to_le_bytes().to_vec(),
+        TOKEN_OWNER | TOKEN_PRIMARY_GROUP => {
+            let mut buf = Vec::with_capacity(4 + ADMINS_SID.len());
+            buf.extend_from_slice(&TokenInformation.wrapping_add(4).to_le_bytes());
+            buf.extend_from_slice(&ADMINS_SID);
+            buf
+        }
+        TOKEN_DEFAULT_DACL => {
+            let (sd_block, [_, _, dacl_off]) = security_descriptor(4);
+            let acl = sd_block.get(dacl_off as usize..).unwrap_or(&[]);
+            let mut buf = Vec::with_capacity(4 + acl.len());
+            buf.extend_from_slice(&TokenInformation.wrapping_add(4).to_le_bytes());
+            buf.extend_from_slice(acl);
+            buf
+        }
+        TOKEN_TYPE => {
+            let ty: u32 = if is_impersonation { 2 } else { 1 }; // TokenImpersonation : TokenPrimary
+            ty.to_le_bytes().to_vec()
+        }
+        TOKEN_IMPERSONATION_LEVEL => {
+            if !is_impersonation {
+                if !write_ret_len(ctx, 4) {
+                    return false;
+                }
+                crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+                return false;
+            }
+            let level = imp_level.unwrap_or(2); // SecurityImpersonation
+            level.to_le_bytes().to_vec()
+        }
+        TOKEN_SESSION_ID => 1u32.to_le_bytes().to_vec(),
+        TOKEN_ELEVATION_TYPE => 2u32.to_le_bytes().to_vec(), // TokenElevationTypeFull
+        TOKEN_ELEVATION => 1u32.to_le_bytes().to_vec(),      // TokenIsElevated = 1
+        TOKEN_VIRTUALIZATION_ENABLED => 0u32.to_le_bytes().to_vec(),
+        TOKEN_INTEGRITY_LEVEL => {
+            let mut buf = Vec::with_capacity(8 + HIGH_INTEGRITY_SID.len());
+            buf.extend_from_slice(&TokenInformation.wrapping_add(8).to_le_bytes());
+            buf.extend_from_slice(&0x0000_0060u32.to_le_bytes()); // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
+            buf.extend_from_slice(&HIGH_INTEGRITY_SID);
+            buf
+        }
+        TOKEN_IS_APP_CONTAINER => 0u32.to_le_bytes().to_vec(),
+        _ => {
+            crate::faked::faked!(
+                "advapi32",
+                "GetTokenInformation: unsupported TOKEN_INFORMATION_CLASS answered ERROR_INVALID_PARAMETER"
+            );
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+    };
+
+    let needed = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    if !write_ret_len(ctx, needed) {
+        return false;
+    }
+    if TokenInformationLength < needed {
+        crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    if TokenInformation == 0
+        || !crate::guest::write_user(&mut ctx.memory, TokenInformation, &payload)
+    {
+        crate::guest::bad_pointer("GetTokenInformation", TokenInformation);
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    crate::kernel32::set_last_error(0);
+    true
+}
+
 #[cfg(test)]
 #[path = "tests_token.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "tests_token_info.rs"]
+mod tests_info;
