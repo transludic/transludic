@@ -150,19 +150,50 @@ fn rep_multipage_and_straddling() {
     let mut ctx = context();
     const START: u32 = 0x4ffe; // straddles 0x5000 page boundary for word/dword
     const COUNT: u32 = 1500; // > 1 page for bytes, > 1.4 pages for dwords
-    for size in [1u32, 2, 4] {
-        for down in [false, true] {
-            for apart in [-0x1800i32, -5, -4, 0, 4, 5, 0x1800] {
+    for paged in [false, true] {
+        for size in [1u32, 2, 4] {
+            for down in [false, true] {
+                for apart in [-0x1800i32, -5, -4, 0, 4, 5, 0x1800] {
+                    pattern(&mut ctx);
+                    ctx.cpu.flags.set(Flags::DF, down);
+                    let si = if down { 0x9002 } else { START };
+                    let di = si.wrapping_add_signed(apart);
+                    let r = &mut ctx.cpu.regs;
+                    (r.esi, r.edi, r.ecx) = (si, di, COUNT);
+                    let mut want = bytes(&ctx);
+                    model(&mut want, size, COUNT, si, di, down, None);
+                    if paged {
+                        ctx.rep_movs32_base_interp(size, 0);
+                    } else {
+                        ctx.rep_movs32(size, ctx.cpu.regs.ds);
+                    }
+                    let what = format!("movs paged={paged} size={size} down={down} apart={apart}");
+                    assert!(bytes(&ctx) == want, "{what}: memory");
+                    let delta = if down {
+                        (COUNT * size).wrapping_neg()
+                    } else {
+                        COUNT * size
+                    };
+                    assert_eq!(
+                        (ctx.cpu.regs.esi, ctx.cpu.regs.edi, ctx.cpu.regs.ecx),
+                        (si.wrapping_add(delta), di.wrapping_add(delta), 0),
+                        "{what}: regs"
+                    );
+                }
+
                 pattern(&mut ctx);
                 ctx.cpu.flags.set(Flags::DF, down);
-                let si = if down { 0x9002 } else { START };
-                let di = si.wrapping_add_signed(apart);
+                let di = if down { 0x9002 } else { START };
                 let r = &mut ctx.cpu.regs;
-                (r.esi, r.edi, r.ecx) = (si, di, COUNT);
+                (r.edi, r.ecx, r.eax) = (di, COUNT, 0xdead_beef);
                 let mut want = bytes(&ctx);
-                model(&mut want, size, COUNT, si, di, down, None);
-                ctx.rep_movs32(size, ctx.cpu.regs.ds);
-                let what = format!("movs size={size} down={down} apart={apart}");
+                model(&mut want, size, COUNT, 0, di, down, Some(0xdead_beef));
+                if paged {
+                    ctx.rep_stos32_interp(size);
+                } else {
+                    ctx.rep_stos32(size);
+                }
+                let what = format!("stos paged={paged} size={size} down={down}");
                 assert!(bytes(&ctx) == want, "{what}: memory");
                 let delta = if down {
                     (COUNT * size).wrapping_neg()
@@ -170,32 +201,11 @@ fn rep_multipage_and_straddling() {
                     COUNT * size
                 };
                 assert_eq!(
-                    (ctx.cpu.regs.esi, ctx.cpu.regs.edi, ctx.cpu.regs.ecx),
-                    (si.wrapping_add(delta), di.wrapping_add(delta), 0),
+                    (ctx.cpu.regs.edi, ctx.cpu.regs.ecx),
+                    (di.wrapping_add(delta), 0),
                     "{what}: regs"
                 );
             }
-
-            pattern(&mut ctx);
-            ctx.cpu.flags.set(Flags::DF, down);
-            let di = if down { 0x9002 } else { START };
-            let r = &mut ctx.cpu.regs;
-            (r.edi, r.ecx, r.eax) = (di, COUNT, 0xdead_beef);
-            let mut want = bytes(&ctx);
-            model(&mut want, size, COUNT, 0, di, down, Some(0xdead_beef));
-            ctx.rep_stos32(size);
-            let what = format!("stos size={size} down={down}");
-            assert!(bytes(&ctx) == want, "{what}: memory");
-            let delta = if down {
-                (COUNT * size).wrapping_neg()
-            } else {
-                COUNT * size
-            };
-            assert_eq!(
-                (ctx.cpu.regs.edi, ctx.cpu.regs.ecx),
-                (di.wrapping_add(delta), 0),
-                "{what}: regs"
-            );
         }
     }
     ctx.cpu.flags.remove(Flags::DF);
@@ -356,7 +366,7 @@ fn rep_mid_transfer_fault_state() {
                 unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_READ) },
                 0
             );
-            ctx.rep_stos32(4);
+            ctx.rep_stos32_interp(4);
         }
         "stosd_down" => {
             ctx.cpu.flags.insert(Flags::DF);
@@ -368,7 +378,7 @@ fn rep_mid_transfer_fault_state() {
                 unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_READ) },
                 0
             );
-            ctx.rep_stos32(4);
+            ctx.rep_stos32_interp(4);
         }
         "stosd_up_straddle" => {
             ctx.cpu.flags.remove(Flags::DF);
@@ -378,7 +388,7 @@ fn rep_mid_transfer_fault_state() {
                 unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_READ) },
                 0
             );
-            ctx.rep_stos32(4);
+            ctx.rep_stos32_interp(4);
         }
         "stosd_down_straddle" => {
             ctx.cpu.flags.insert(Flags::DF);
@@ -389,7 +399,7 @@ fn rep_mid_transfer_fault_state() {
                 unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_READ) },
                 0
             );
-            ctx.rep_stos32(4);
+            ctx.rep_stos32_interp(4);
         }
         "movsd_up_src_fault" => {
             ctx.cpu.flags.remove(Flags::DF);
@@ -405,7 +415,7 @@ fn rep_mid_transfer_fault_state() {
                 unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_NONE) },
                 0
             );
-            ctx.rep_movs32(4, ctx.cpu.regs.ds);
+            ctx.rep_movs32_base_interp(4, 0);
         }
         "movsd_down_dst_fault" => {
             ctx.cpu.flags.insert(Flags::DF);
@@ -421,7 +431,7 @@ fn rep_mid_transfer_fault_state() {
                 unsafe { mprotect(host_page as *mut c_void, PAGE, PROT_READ) },
                 0
             );
-            ctx.rep_movs32(4, ctx.cpu.regs.ds);
+            ctx.rep_movs32_base_interp(4, 0);
         }
         other => panic!("unknown case {other}"),
     }

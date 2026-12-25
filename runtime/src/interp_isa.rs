@@ -1645,14 +1645,14 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
         Movsb | Movsw | Movsd => {
             let sb = seg_base(ctx, i.memory_segment());
             if rep {
-                ctx.rep_movs32_base(size, sb);
+                ctx.rep_movs32_base_interp(size, sb);
             } else {
                 ctx.movs32_base(size, sb);
             }
         }
         Stosb | Stosw | Stosd => {
             if rep {
-                ctx.rep_stos32(size);
+                ctx.rep_stos32_interp(size);
             } else {
                 match m {
                     Stosb => ctx.stosb(),
