@@ -10,15 +10,34 @@ use crate::{Import, Module};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic};
 use std::collections::{BTreeSet, HashMap};
 
+/// Whether the builtin (its hint, "dll::func_stdcall") never returns to its caller.
+pub(super) fn no_return(hint: &str) -> bool {
+    matches!(
+        func::builtin_base_name(hint),
+        "ExitProcess"
+            | "ExitThread"
+            | "FatalExit"
+            | "FatalAppExitA"
+            | "FatalAppExitW"
+            | "exit"
+            | "_exit"
+            | "_Exit"
+            | "quick_exit"
+            | "abort"
+            | "_amsg_exit"
+            | "_endthread"
+            | "_endthreadex"
+            | "longjmp"
+            | "_CxxThrowException"
+    )
+}
+
 /// The builtin (its hint, "dll::func_stdcall") takes these bytes, doesn't come back, or isn't
 /// known (0).
 pub(super) fn builtin(hint: &str) -> u32 {
     let key = hint.strip_suffix("_stdcall").unwrap_or(hint);
-    match func::builtin_base_name(hint) {
-        "ExitProcess" | "ExitThread" | "FatalExit" | "FatalAppExitA" | "exit" | "_exit"
-        | "abort" | "_amsg_exit" | "_endthread" | "_endthreadex" | "longjmp"
-        | "_CxxThrowException" => return OUT_NO_RETURN,
-        _ => {}
+    if no_return(hint) {
+        return OUT_NO_RETURN;
     }
     let table = winapi::EXPORT_POPS;
     match table.binary_search_by(|(k, _)| (*k).cmp(key)) {

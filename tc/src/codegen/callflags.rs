@@ -222,6 +222,8 @@ enum Callee {
     Code(u32),
     /// Through a pointer, or into Windows.
     Open,
+    /// A builtin call that never returns (`ExitProcess`, `exit`, ...).
+    NoReturn,
 }
 
 /// Who reads which flags: from the x86 instructions, over the whole module.
@@ -316,11 +318,16 @@ impl<'a> Reads<'a> {
     }
 
     fn callee(&self, call: &Instr) -> Callee {
-        if call.hint.is_some() {
-            return Callee::Open;
+        if let Some(hint) = &call.hint {
+            return if super::pops::no_return(hint) {
+                Callee::NoReturn
+            } else {
+                Callee::Open
+            };
         }
         match func::near_target(&call.iced).map(|t| func::resolve_call(self.blocks, t)) {
             Some(CallTarget::Code(t)) => Callee::Code(t),
+            Some(CallTarget::Builtin(name)) if super::pops::no_return(name) => Callee::NoReturn,
             Some(CallTarget::Builtin(_)) | None => Callee::Open,
         }
     }
@@ -338,9 +345,14 @@ impl<'a> Reads<'a> {
             match i.iced.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
                     let callee = self.callee(i);
+                    if matches!(callee, Callee::NoReturn) {
+                        now = Fate::default();
+                        continue;
+                    }
                     let first = match callee {
                         Callee::Code(t) => of(t),
                         Callee::Open => Fate::default(),
+                        Callee::NoReturn => unreachable!(),
                     };
                     call(i, callee, now);
                     now = Fate {
@@ -392,7 +404,7 @@ impl<'a> Reads<'a> {
                     {
                         has_pointer_call = true;
                     }
-                    Callee::Open => {}
+                    Callee::Open | Callee::NoReturn => {}
                 });
                 for t in self.successors(code) {
                     if !f.blocks.contains(&t) {
@@ -435,6 +447,7 @@ impl<'a> Reads<'a> {
                 let end = code.last().map(|i| (i, i.iced.flow_control()));
                 if let Some((i, FlowControl::IndirectBranch)) = end
                     && self.successors(code).is_empty()
+                    && !i.hint.as_deref().is_some_and(super::pops::no_return)
                 {
                     report(i, own, "jump through a pointer or into Windows");
                 }
@@ -448,6 +461,7 @@ impl<'a> Reads<'a> {
                     let bits = then.read | then.pass & own;
                     match callee {
                         Callee::Open => report(i, bits, "call through a pointer or into Windows"),
+                        Callee::NoReturn => {}
                         Callee::Code(t) => {
                             // Without an owner it is no code tc has: garbage, or a call that
                             // the interpreter takes.
@@ -498,6 +512,7 @@ pub(super) fn list(
                         let pass = reads.entry.get(&t).copied().unwrap_or_default().pass;
                         ("direct", format!("{t:x}"), joined(bits & pass, "+"))
                     }
+                    Callee::NoReturn => return,
                     Callee::Open => {
                         let builtin =
                             || match func::resolve_call(blocks, func::near_target(&i.iced)?) {
