@@ -17,6 +17,30 @@ use super::front::{CtxState, GL, Group};
 use super::list;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Process-wide HGLRC -> owning guest thread id (0 when not current on any thread) so cross-thread
+/// wglMakeCurrent / wglDeleteContext returns FALSE + ERROR_BUSY (Wine: dlls/opengl32/wgl.c).
+static OWNERS: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+/// Process-wide handle counter so contexts created on different threads get distinct HGLRC handles.
+static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
+fn with_owners<R>(f: impl FnOnce(&mut HashMap<u32, u32>) -> R) -> R {
+    let mut g = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(HashMap::new))
+}
+
+/// True when `h` is currently active on a thread other than `tid` (Wine: ERROR_BUSY).
+// provenance: wine-informed dlls/opengl32/wgl.c wglMakeContextCurrentARB wglDeleteContext
+pub fn owner_conflict(h: u32, tid: u32) -> bool {
+    with_owners(|m| m.get(&h).is_some_and(|&owner| owner != 0 && owner != tid))
+}
+
+/// Whether `h` is a live context anywhere in the process.
+pub fn exists_global(h: u32) -> bool {
+    with_owners(|m| m.contains_key(&h))
+}
 
 /// The first context's handle (mod.rs HGLRC); later ones count up from it.
 pub const FIRST: u32 = 0x6c_0001;
@@ -60,18 +84,21 @@ fn with<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 // provenance: wine-informed dlls/opengl32/wgl.c wglCreateContext
 pub fn create() -> u32 {
     with(|r| {
-        let Some(mut h) = FIRST.checked_add(r.next) else {
+        let alloc = || -> Option<u32> {
+            let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            FIRST.checked_add(n)
+        };
+        let Some(mut h) = alloc() else {
             return 0;
         };
-        r.next = r.next.saturating_add(1);
         if h == crate::opengl32_core::HGLRC_CORE {
             // The core context's handle (opengl32_core) is skipped.
-            let Some(next) = FIRST.checked_add(r.next) else {
+            let Some(next) = alloc() else {
                 return 0;
             };
             h = next;
-            r.next = r.next.saturating_add(1);
         }
+        r.next = r.next.saturating_add(1);
         r.ctxs.insert(
             h,
             Ctx {
@@ -87,6 +114,9 @@ pub fn create() -> u32 {
                 saved: Some(Box::new((Group::default(), list::Lists::default(), 1))),
             },
         );
+        with_owners(|m| {
+            m.insert(h, 0);
+        });
         h
     })
 }
@@ -105,22 +135,48 @@ pub fn any() -> bool {
     with(|r| r.next > 0)
 }
 
-/// wglMakeCurrent(hdc, h) for a context `h` of this registry: load its state.
+/// wglMakeCurrent(hdc, h) for a context `h` of this registry: load its state and record
+/// owning guest thread `tid`.
 // provenance: wine-informed dlls/opengl32/wgl.c wglMakeContextCurrentARB
-pub fn make_current(h: u32) -> bool {
+pub fn make_current_on(h: u32, tid: u32) -> bool {
     if !is_context(h) {
         return false;
     }
     load(h);
-    with(|r| r.current = Some(h));
+    let prev = with(|r| r.current.replace(h));
+    with_owners(|m| {
+        if let Some(p) = prev
+            && p != h
+            && let Some(owner) = m.get_mut(&p)
+        {
+            *owner = 0;
+        }
+        m.insert(h, tid);
+    });
     true
+}
+
+/// Convenience wrapper for tests using thread 1.
+#[cfg(test)]
+pub fn make_current(h: u32) -> bool {
+    make_current_on(h, 1)
 }
 
 /// wglMakeCurrent(hdc, NULL): no context is current; false when none was (Wine:
 /// wglMakeCurrent's ERROR_INVALID_HANDLE case, which the caller reports).
 // provenance: wine-informed dlls/opengl32/wgl.c wglMakeCurrent
 pub fn release() -> bool {
-    with(|r| r.current.take().is_some())
+    let prev = with(|r| r.current.take());
+    if let Some(p) = prev {
+        with_owners(|m| {
+            if let Some(owner) = m.get_mut(&p) {
+                *owner = 0;
+            }
+        });
+        true
+    } else {
+        false
+    }
 }
 
 /// Whether WGL contexts have been created on this thread, yet none is currently active
@@ -261,6 +317,9 @@ pub fn delete(h: u32) -> bool {
     }) else {
         return false;
     };
+    with_owners(|m| {
+        m.remove(&h);
+    });
     unref(group);
     true
 }

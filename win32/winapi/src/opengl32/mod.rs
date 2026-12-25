@@ -48,6 +48,8 @@ mod tests_canvas_frames;
 mod tests_clip_planes;
 #[cfg(test)]
 mod tests_no_context;
+#[cfg(test)]
+mod tests_wgl_busy;
 mod texenv;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod texfloat_tests;
@@ -782,9 +784,13 @@ fn create_renderer() -> Result<Renderer, String> {
 
 // provenance: wine-informed dlls/opengl32/wgl.c wglDeleteContext
 #[win32_derive::dllexport]
-pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
-    // Wine: wgl.c wglDeleteContext: ERROR_INVALID_HANDLE for a handle that isn't a context;
-    // the current context is released first.
+pub fn wglDeleteContext(ctx: &mut Context, hglrc: u32) -> bool {
+    // Wine: wgl.c wglDeleteContext: a context current on another thread is ERROR_BUSY (170);
+    // ERROR_INVALID_HANDLE for a handle that isn't a context; the current context is released first.
+    if hglrc != 0 && contexts::owner_conflict(hglrc, ctx.thread_id) {
+        crate::kernel32::set_last_error(170); // ERROR_BUSY
+        return false;
+    }
     if !gl1() && hglrc == HGLRC {
         // The compatibility front's contexts (gl/) share this one handle: once none is live
         // it isn't a context, and the next wglCreateContext is a new one.
@@ -823,11 +829,16 @@ pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
 
 // provenance: wine-informed dlls/opengl32/wgl.c wglMakeCurrent
 #[win32_derive::dllexport]
-pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
-    // Wine: wgl.c wglMakeCurrent / wglMakeContextCurrentARB: NULL, NULL with none current and
-    // a handle that isn't a context are ERROR_INVALID_HANDLE, a DC without a pixel format
-    // ERROR_INVALID_PIXEL_FORMAT (win32u/opengl.c); a refused call leaves the current context
-    // current (tests/opengl.c:4589-4600), so it's validated before anything is switched.
+pub fn wglMakeCurrent(ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
+    // Wine: wgl.c wglMakeCurrent / wglMakeContextCurrentARB: a context current on another thread
+    // is ERROR_BUSY (170); NULL, NULL with none current and a handle that isn't a context are
+    // ERROR_INVALID_HANDLE, a DC without a pixel format ERROR_INVALID_PIXEL_FORMAT
+    // (win32u/opengl.c); a refused call leaves the current context current
+    // (tests/opengl.c:4589-4600), so it's validated before anything is switched.
+    if hglrc != 0 && contexts::owner_conflict(hglrc, ctx.thread_id) {
+        crate::kernel32::set_last_error(170); // ERROR_BUSY
+        return false;
+    }
     if gl1() && hglrc != crate::opengl32_core::HGLRC_CORE {
         if hglrc == 0 {
             let was_current = crate::opengl32_core::active() || contexts::current() != 0;
@@ -860,7 +871,7 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
         if hglrc == 0 {
             contexts::release();
         } else {
-            contexts::make_current(hglrc);
+            contexts::make_current_on(hglrc, ctx.thread_id);
             front::reclaim_from_core();
         }
     } else if gl1() {
