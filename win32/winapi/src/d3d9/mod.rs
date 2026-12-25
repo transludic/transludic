@@ -2312,9 +2312,49 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32
     }
 }
 
+/// Internal lock_bits for d3d8::CopyRects, which reads/writes surfaces regardless of
+/// lockability (e.g., copying from a non-lockable backbuffer into a system-memory surface).
+pub(crate) fn lock_bits_raw(
+    ctx: &mut Context,
+    surface: u32,
+    rect: u32,
+    flags: u32,
+) -> Result<(u32, u32), u32> {
+    lock_bits_inner(ctx, surface, rect, flags, true)
+}
+
+/// Internal unlock_rect for d3d8::CopyRects.
+pub(crate) fn unlock_rect_raw(surface: u32) {
+    let _ = unlock_rect(surface);
+}
+
+/// Internal StretchRect for d3d8::CopyRects, bypassing D3D9 pool/type restrictions.
+pub(crate) fn stretch_rect_raw(
+    ctx: &Context,
+    src: u32,
+    sr: Option<[i32; 4]>,
+    dst: u32,
+    dr: Option<[i32; 4]>,
+    filter: u32,
+) {
+    let mut st = lock();
+    backend::stretch_rect(ctx, &mut st, src, sr, dst, dr, filter);
+    flag_autogen(&mut st, dst);
+}
+
 /// lock_rect's work: the surface's memory made current (read back from GL for a render target),
 /// its lock counted, and its pitch and the address of `rect`'s corner.
 fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(u32, u32), u32> {
+    lock_bits_inner(ctx, surface, rect, flags, false)
+}
+
+fn lock_bits_inner(
+    ctx: &mut Context,
+    surface: u32,
+    rect: u32,
+    flags: u32,
+    bypass_lockable: bool,
+) -> Result<(u32, u32), u32> {
     let read_only = flags & D3DLOCK_READONLY != 0;
     // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map: non-lockable resource or
     // already mapped -> WINED3DERR_INVALIDCALL, the D3DLOCKED_RECT left as it was (issue 1044);
@@ -2322,7 +2362,7 @@ fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(
     if lock()
         .objects
         .get(&surface)
-        .is_some_and(|o| o.unlockable || o.locks != 0)
+        .is_some_and(|o| (!bypass_lockable && o.unlockable) || o.locks != 0)
     {
         return Err(D3DERR_INVALIDCALL);
     }
@@ -7075,8 +7115,9 @@ pub mod IDirect3DDevice9 {
         if !version_ok {
             return false;
         }
+        let swvp = lock().creation[3] & (0x20 | 0x80) != 0;
         let (max_f, max_i, max_b): (u16, u16, u16) = match expected {
-            shader::Stage::Vertex => (256, 16, 16),
+            shader::Stage::Vertex => (if swvp { 8192 } else { 256 }, 16, 16),
             shader::Stage::Pixel => match (major, minor) {
                 (1, _) => (8, 0, 0),
                 (2, 0) => (32, 0, 0),

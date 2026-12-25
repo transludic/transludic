@@ -44,6 +44,8 @@ mod edge_tests_gdi_window;
 mod edge_tests_multisample;
 mod ifaces;
 #[cfg(test)]
+mod tests_copy_rects_raw;
+#[cfg(test)]
 mod tests_device_refcount;
 #[cfg(test)]
 mod tests_legacy_lighting_cleared;
@@ -730,47 +732,34 @@ fn copy_rects(
         r[2] <= sw && r[3] <= sh && p[0].saturating_add(w) <= dw && p[1].saturating_add(h) <= dh
     });
     if in_gl(du) {
-        // GL holds the destination: d3d9's StretchRect copies on the GPU (a guest source is
-        // uploaded first), point filtered at the same size.
-        let rects = Scratch::new(ctx, 32);
+        // GL holds the destination: d3d9's raw StretchRect copies on the GPU (a guest source is
+        // uploaded first), point filtered at the same size, without D3D9 pool restrictions.
         for &(r, p) in &copies {
-            let d = [
-                p[0],
-                p[1],
-                p[0].saturating_add(r[2].saturating_sub(r[0])),
-                p[1].saturating_add(r[3].saturating_sub(r[1])),
+            let sr = [r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32];
+            let dr = [
+                p[0] as i32,
+                p[1] as i32,
+                p[0].saturating_add(r[2].saturating_sub(r[0])) as i32,
+                p[1].saturating_add(r[3].saturating_sub(r[1])) as i32,
             ];
-            let dst_rect = rects.addr.wrapping_add(16);
-            ctx.memory.write::<[u32; 4]>(rects.addr, r);
-            ctx.memory.write::<[u32; 4]>(dst_rect, d);
-            d3d9::IDirect3DDevice9::StretchRect(
-                ctx,
-                0,
-                src,
-                rects.addr,
-                dst,
-                dst_rect,
-                D3DTEXF_POINT,
-            );
+            d3d9::stretch_rect_raw(ctx, src, Some(sr), dst, Some(dr), D3DTEXF_POINT);
         }
-        rects.free(ctx);
         return S_OK;
     }
     // The destination is in guest memory: the source's bytes (read back from GL if it is a
-    // render target) copied row by row, in the format's blocks.
-    let locked = Scratch::new(ctx, 16);
-    let hr = d3d9::IDirect3DSurface9::LockRect(ctx, src, locked.addr, 0, D3DLOCK_READONLY);
-    if hr != S_OK {
-        locked.free(ctx);
-        return hr;
-    }
-    let hr = d3d9::IDirect3DSurface9::LockRect(ctx, dst, locked.addr.wrapping_add(8), 0, 0);
-    if hr != S_OK {
-        d3d9::IDirect3DSurface9::UnlockRect(ctx, src);
-        locked.free(ctx);
-        return hr;
-    }
-    let [sp, sbits, dp, dbits]: [u32; 4] = ctx.memory.read(locked.addr);
+    // render target) copied row by row, in the format's blocks. CopyRects reads/writes
+    // regardless of whether the surfaces are CPU-lockable.
+    let (sp, sbits) = match d3d9::lock_bits_raw(ctx, src, 0, D3DLOCK_READONLY) {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    let (dp, dbits) = match d3d9::lock_bits_raw(ctx, dst, 0, 0) {
+        Ok(v) => v,
+        Err(hr) => {
+            d3d9::unlock_rect_raw(src);
+            return hr;
+        }
+    };
     let (block, bytes) = d3d9::format_block(sf);
     let block = block.max(1);
     for &(r, p) in &copies {
@@ -790,9 +779,8 @@ fn copy_rects(
             copy_guest(ctx, d, s, row_bytes);
         }
     }
-    d3d9::IDirect3DSurface9::UnlockRect(ctx, dst);
-    d3d9::IDirect3DSurface9::UnlockRect(ctx, src);
-    locked.free(ctx);
+    d3d9::unlock_rect_raw(dst);
+    d3d9::unlock_rect_raw(src);
     S_OK
 }
 

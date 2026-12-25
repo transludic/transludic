@@ -471,7 +471,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             samplers.push(gl.create_sampler()?);
         }
         let px = [0u8, 0, 0, 255];
-        let mut make_dummy = |target: u32| -> Result<Texture, String> {
+        let make_dummy = |target: u32| -> Result<Texture, String> {
             let t = gl.create_texture()?;
             gl.active_texture(TEXTURE0 + UPLOAD_UNIT);
             gl.bind_texture(target, Some(t));

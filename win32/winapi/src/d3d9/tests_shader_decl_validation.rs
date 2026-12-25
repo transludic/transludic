@@ -184,6 +184,16 @@ fn vdecl_alignment_shader_bounds_and_null_vdecl_draws() {
                     D3DERR_INVALIDCALL
                 );
             }
+            // Mixed / software vertex processing allows up to 8192 VS float constants.
+            write_words(ctx, &vs_1_256);
+            lock().creation[3] = 0x80; // D3DCREATE_MIXED_VERTEXPROCESSING
+            assert_eq!(
+                IDirect3DDevice9::CreateVertexShader(ctx, dev, CODE, OUT),
+                S_OK
+            );
+            let vs_sw = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirect3DVertexShader9::Release(ctx, vs_sw), 0);
+            lock().creation[3] = 0x40; // D3DCREATE_HARDWARE_VERTEXPROCESSING
             for bad_ps in [
                 &ps_1_8[..],
                 &ps_2_32[..],
