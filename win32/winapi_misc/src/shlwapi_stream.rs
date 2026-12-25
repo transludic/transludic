@@ -488,6 +488,11 @@ pub mod FileStream {
         else {
             return E_INVALIDARG;
         };
+        let copy_into = |dst: &mut [u8], src: &[u8]| {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s;
+            }
+        };
         let fi_ptr = kernel32::lock()
             .process_heap
             .try_alloc(&mut ctx.memory, 52)
@@ -497,7 +502,7 @@ pub mod FileStream {
             let _ = crate::guest::write_user(&mut ctx.memory, fi_ptr, &fi_bytes);
             if kernel32::GetFileInformationByHandle(ctx, handle, crate::Ptr::new(fi_ptr)) {
                 if let Some(src) = crate::guest::bytes(&ctx.memory, fi_ptr, 52) {
-                    fi_bytes.copy_from_slice(src);
+                    copy_into(&mut fi_bytes, src);
                 }
             }
             kernel32::lock().process_heap.free(&mut ctx.memory, fi_ptr);
@@ -518,7 +523,7 @@ pub mod FileStream {
             if p != 0 {
                 let _ = crate::guest::write_user(&mut ctx.memory, p, &w);
                 if let Some(dst) = stat.get_mut(0..4) {
-                    dst.copy_from_slice(&p.to_le_bytes());
+                    copy_into(dst, &p.to_le_bytes());
                 }
             }
         }
@@ -534,22 +539,22 @@ pub mod FileStream {
             .map_or(0, u32::from_le_bytes);
         let size = (u64::from(size_hi) << 32) | u64::from(size_lo);
         if let Some(dst) = stat.get_mut(8..16) {
-            dst.copy_from_slice(&size.to_le_bytes());
+            copy_into(dst, &size.to_le_bytes());
         }
         if let (Some(dst), Some(src)) = (stat.get_mut(16..24), fi_bytes.get(20..28)) {
-            dst.copy_from_slice(src);
+            copy_into(dst, src);
         }
         if let (Some(dst), Some(src)) = (stat.get_mut(24..32), fi_bytes.get(4..12)) {
-            dst.copy_from_slice(src);
+            copy_into(dst, src);
         }
         if let (Some(dst), Some(src)) = (stat.get_mut(32..40), fi_bytes.get(12..20)) {
-            dst.copy_from_slice(src);
+            copy_into(dst, src);
         }
         if let Some(dst) = stat.get_mut(40..44) {
-            dst.copy_from_slice(&mode.to_le_bytes());
+            copy_into(dst, &mode.to_le_bytes());
         }
         if let Some(dst) = stat.get_mut(48..64) {
-            dst.copy_from_slice(&IID_ISTREAM);
+            copy_into(dst, &IID_ISTREAM);
         }
         if !crate::guest::write_user(&mut ctx.memory, pstatstg, &stat) {
             crate::guest::bad_pointer("FileStream::Stat", pstatstg);

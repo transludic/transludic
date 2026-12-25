@@ -2456,6 +2456,7 @@ pub fn OpenThreadToken(
     true
 }
 
+// Wine: dlls/kernelbase/security.c OpenProcessToken
 #[win32_derive::dllexport]
 pub fn OpenProcessToken(
     ctx: &mut Context,

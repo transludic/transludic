@@ -953,6 +953,12 @@ fn read_u32_be(chunk: &[u8], off: usize) -> u32 {
     ])
 }
 
+fn copy_into(dst: &mut [u8], src: &[u8]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = s;
+    }
+}
+
 fn stream_blocks(
     mut data: &[u8],
     block: &mut [u8; 64],
@@ -967,7 +973,7 @@ fn stream_blocks(
             block.get_mut(*block_len..block_len.saturating_add(take)),
             data.get(..take),
         ) {
-            dst.copy_from_slice(src);
+            copy_into(dst, src);
         }
         *block_len = block_len.saturating_add(take);
         data = data.get(take..).unwrap_or(&[]);
@@ -983,7 +989,7 @@ fn stream_blocks(
     let rem = chunks.remainder();
     if !rem.is_empty() {
         if let Some(dst) = block.get_mut(..rem.len()) {
-            dst.copy_from_slice(rem);
+            copy_into(dst, rem);
         }
         *block_len = rem.len();
     }
@@ -1010,7 +1016,7 @@ fn finish_blocks(
         mid.fill(0);
     }
     if let Some(tail) = block.get_mut(56..64) {
-        tail.copy_from_slice(len_bytes);
+        copy_into(tail, len_bytes);
     }
     compress(block);
 }

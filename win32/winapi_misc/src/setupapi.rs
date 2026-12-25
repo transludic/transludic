@@ -120,7 +120,12 @@ pub fn SetupDiEnumDeviceInterfaces(
     }
     let mut cleared = [0u8; 28];
     if let Some(dst) = cleared.get_mut(0..4) {
-        dst.copy_from_slice(&SP_DEVICE_INTERFACE_DATA_SIZE.to_le_bytes());
+        for (d, b) in dst
+            .iter_mut()
+            .zip(SP_DEVICE_INTERFACE_DATA_SIZE.to_le_bytes())
+        {
+            *d = b;
+        }
     }
     if !crate::guest::write_user(&mut ctx.memory, iface_data, &cleared) {
         crate::guest::bad_pointer("SetupDiEnumDeviceInterfaces", iface_data);
@@ -153,16 +158,19 @@ pub fn SetupDiDestroyDeviceInfoList(_ctx: &mut Context, devinfo: u32) -> u32 {
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
+// Wine: dlls/setupapi/devinst.c CM_Get_Device_IDA
 #[win32_derive::dllexport]
 pub fn CM_Get_Device_IDA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     crate::unimplemented_call!("setupapi!CM_Get_Device_IDA", 0x0u32, a0, a1, a2, a3)
 }
 
+// Wine: dlls/setupapi/devinst.c CM_Get_Parent
 #[win32_derive::dllexport]
 pub fn CM_Get_Parent(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("setupapi!CM_Get_Parent", 0x0u32, a0, a1, a2)
 }
 
+// Wine: dlls/setupapi/devinst.c CM_Locate_DevNodeA
 #[win32_derive::dllexport]
 pub fn CM_Locate_DevNodeA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("setupapi!CM_Locate_DevNodeA", 0x0u32, a0, a1, a2)
