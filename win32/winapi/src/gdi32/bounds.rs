@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// pen_device_width, pen_bounds_inflate, and line_bounds follow Wine's DIB driver; the rest is
+// this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/dibdrv/graphics.c, dlls/win32u/dibdrv/objects.c:
+//   Copyright 2011 Huw Davies
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! A DC's bounding rectangle (SetBoundsRect, GetBoundsRect): the device-unit area drawing has
 //! touched while accumulation is enabled. Wine keeps it in the DC (dc->bounds,
 //! dc->bounds_enabled) and its DIB driver adds each primitive's extent (add_clipped_bounds);
@@ -47,6 +55,7 @@ const PS_JOIN_MITER: u32 = 0x0000_2000;
 const PS_JOIN_MASK: u32 = 0x0000_f000;
 
 /// Device-unit width of a pen (Wine: dlls/win32u/dibdrv/objects.c get_pen_device_width).
+// provenance: wine-port dlls/win32u/dibdrv/objects.c get_pen_device_width (LGPL-2.1-or-later)
 fn pen_device_width(dc: &DC, logical_width: u32) -> i32 {
     if logical_width == 0 {
         return 1;
@@ -66,6 +75,7 @@ fn pen_device_width(dc: &DC, logical_width: u32) -> i32 {
 
 /// Wide-pen bounds inflation heuristic in device units (Wine: dlls/win32u/dibdrv/graphics.c
 /// add_pen_lines_bounds, dlls/win32u/dibdrv/objects.c dibdrv_SelectPen).
+// provenance: wine-port dlls/win32u/dibdrv/graphics.c add_pen_lines_bounds (LGPL-2.1-or-later)
 pub(crate) fn pen_bounds_inflate(dc: &DC, pen: Option<&super::pen::PenLog>) -> i32 {
     let Some(log) = pen else {
         return 0;
@@ -99,6 +109,7 @@ pub(crate) fn pen_bounds_inflate(dc: &DC, pen: Option<&super::pen::PenLog>) -> i
 
 /// The device rectangle a line through `pts` (device units) with the DC's pen covers, using
 /// Wine's add_pen_lines_bounds wide-pen heuristic when the pen is geometric or wider than 1px.
+// provenance: wine-port dlls/win32u/dibdrv/graphics.c add_pen_lines_bounds (LGPL-2.1-or-later)
 pub(crate) fn line_bounds(pts: &[POINT], inflate: i32) -> RECT {
     let mut b = RESET_BOUNDS;
     for p in pts {

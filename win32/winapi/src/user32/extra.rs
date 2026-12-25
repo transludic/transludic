@@ -1,3 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// GrayStringW and DrawIconEx follow Wine's dlls/user32/text.c and dlls/win32u/cursoricon.c;
+// the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/text.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+//   Copyright 2002 Bill Medland
+// Wine 12.0-rc1 dlls/win32u/cursoricon.c:
+//   Copyright 1995 Alexandre Julliard
+//   Copyright 1996 Martin Von Loewis
+//   Copyright 1997 Alex Korobka
+//   Copyright 1998 Turchanov Sergey
+//   Copyright 2007 Henri Verbeet
+//   Copyright 2009 Vincent Povirk for CodeWeavers
+//   Copyright 2016 Dmitry Timoshkov
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The rest of the user32 surface Unreal's Window.dll and WinDrv.dll import: menus, text,
 //! class longs, clipboard and hotkeys. None of it is visible here (there's no window chrome
 //! or text rendering), so these keep the application's bookkeeping consistent and do
@@ -273,6 +290,7 @@ pub fn FrameRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 
 
 /// GrayStringW: draws grayed text (or custom output via `lpOutputFunc`) into `hDC` using an
 /// offscreen monochrome bitmap and `hBrush`.
+// provenance: wine-port dlls/user32/text.c GrayStringW, TEXT_GrayString (LGPL-2.1-or-later)
 // Wine: dlls/user32/text.c GrayStringW
 #[win32_derive::dllexport]
 pub fn GrayStringW(
@@ -445,6 +463,7 @@ pub fn DrawIcon(_ctx: &mut Context, _hDC: u32, _X: i32, _Y: i32, _hIcon: u32) ->
 /// DrawIconEx: draws an icon or cursor into `hdc`, optionally filling a background brush and
 /// scaling to `(cxWidth, cyWidth)`. Real icons from CreateIconIndirect are blitted via GDI
 /// StretchBlt; stand-in resource handles fill the background brush if given and return TRUE.
+// provenance: wine-port dlls/win32u/cursoricon.c NtUserDrawIconEx (LGPL-2.1-or-later)
 // Wine: dlls/win32u/cursoricon.c NtUserDrawIconEx
 #[win32_derive::dllexport]
 pub fn DrawIconEx(

@@ -1,10 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// find_registered_hwnd, DragSession (and its feedback/tracking methods), and DoDragDrop follow
+// Wine's dlls/ole32/ole2.c; the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/ole32/ole2.c:
+//   Copyright 1995 Martin von Loewis
+//   Copyright 1999 Francis Beaudet
+//   Copyright 1999 Noel Borthwick
+//   Copyright 1999, 2000 Marcus Meissner
+//   Copyright 1999-2000 Abey George
+//   Copyright 2005 Juan Lang
+//   Copyright 2011 Adam Martinson for CodeWeavers
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! OLE Drag and Drop: `RegisterDragDrop`, `RevokeDragDrop`, and `DoDragDrop`.
 //!
 //! Drop targets are stored on their registered window's `"OleDropTargetInterface"` property
 //! (matching Windows/Wine, so `GetPropA(hwnd, "OleDropTargetInterface")` returns the registered
 //! `IDropTarget*`). In-process `IDropTarget` pointers are invoked directly without cross-process
 //! marshalling.
-// provenance-default: wine-informed (dlls/ole32/ole2.c RegisterDragDrop, RevokeDragDrop, DoDragDrop; own structure)
+// provenance-default: wine-informed dlls/ole32/ole2.c RegisterDragDrop, RevokeDragDrop, DoDragDrop
 
 #![allow(non_snake_case)]
 
@@ -270,6 +284,7 @@ fn query_cursor_pos(ctx: &mut Context, pt_buf: u32) -> Option<(i32, i32)> {
 /// Walk `hwnd` and its ancestors for a window with a registered `IDropTarget` property,
 /// returning that registered window handle (so each callback re-looks up the live property,
 /// matching Wine `get_target_from_wrapper`).
+// provenance: wine-port dlls/ole32/ole2.c get_target_from_wrapper (LGPL-2.1-or-later)
 fn find_registered_hwnd(ctx: &mut Context, mut hwnd: u32) -> Option<u32> {
     for _ in 0..64 {
         if hwnd == 0 {
@@ -287,6 +302,7 @@ fn find_registered_hwnd(ctx: &mut Context, mut hwnd: u32) -> Option<u32> {
     None
 }
 
+// provenance: wine-port dlls/ole32/ole2.c TrackerWindowInfo (LGPL-2.1-or-later)
 struct DragSession {
     data_object: u32,
     drop_source: u32,
@@ -346,6 +362,7 @@ impl DragSession {
         Some(hr)
     }
 
+    // provenance: wine-port dlls/ole32/ole2.c give_feedback (LGPL-2.1-or-later)
     fn notify_feedback(&self, ctx: &mut Context) {
         if self.active_target_hwnd.is_none() {
             write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
@@ -361,6 +378,7 @@ impl DragSession {
         }
     }
 
+    // provenance: wine-port dlls/ole32/ole2.c drag_end (LGPL-2.1-or-later)
     fn leave_active_target(&mut self, ctx: &mut Context) {
         if let Some(target_hwnd) = self.active_target_hwnd.take() {
             self.invoke_target_leave(ctx, target_hwnd);
@@ -368,6 +386,7 @@ impl DragSession {
         self.hovered_hwnd = 0;
     }
 
+    // provenance: wine-port dlls/ole32/ole2.c drag_enter (LGPL-2.1-or-later)
     fn switch_target(&mut self, ctx: &mut Context, new_hwnd: u32, pos: (i32, i32), key_state: u32) {
         self.leave_active_target(ctx);
         self.hovered_hwnd = new_hwnd;
@@ -394,6 +413,7 @@ impl DragSession {
     }
 
     /// Process one input or timer event. Returns `Some(hresult)` once the drag concludes.
+    // provenance: wine-port dlls/ole32/ole2.c OLEDD_TrackStateChange (LGPL-2.1-or-later)
     fn step(&mut self, ctx: &mut Context, pos: (i32, i32), key_state: u32) -> Option<u32> {
         let hovered = hit_test_window(ctx, pos.0, pos.1, self.capture_hwnd);
         let status = guest_method(
@@ -428,6 +448,7 @@ impl DragSession {
         }
     }
 
+    // provenance: wine-port dlls/ole32/ole2.c drag_end (LGPL-2.1-or-later)
     fn finish(&mut self, ctx: &mut Context, status: u32, pos: (i32, i32), key_state: u32) -> u32 {
         user32::ReleaseCapture(ctx);
         let mut final_hr = status;
@@ -557,7 +578,7 @@ fn probe_data_object_formats(ctx: &mut Context, data_object: u32, scratch: u32) 
 
 /// DoDragDrop: runs an OLE drag-and-drop tracking loop, dispatching `IDropSource` and
 /// `IDropTarget` callbacks until the source drops, cancels, or returns an error.
-// provenance: wine-informed dlls/ole32/ole2.c DoDragDrop
+// provenance: wine-port dlls/ole32/ole2.c DoDragDrop (LGPL-2.1-or-later)
 // Wine: dlls/ole32/ole2.c DoDragDrop
 #[win32_derive::dllexport]
 pub fn DoDragDrop(

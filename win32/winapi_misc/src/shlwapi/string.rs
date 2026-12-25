@@ -1,4 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// parse_i64_ex follows Wine's dlls/kernelbase/string.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/string.c:
+//   Copyright 2019 Nikolay Sivov for CodeWeavers
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Shell string helpers (`wnsprintfA/W`, `StrChr*`, `StrRChr*`, `StrStr*`, `StrCmp*`,
 //! `StrCpy*`, `StrToInt*`, `StrDup*`, `ChrCmpI*`, `StrIsIntlEqual*`, `IntlStrEqWorker*`).
 // provenance-default: wine-informed
@@ -1302,6 +1309,7 @@ fn parse_str_to_int(chars: &[u16]) -> i32 {
     }
 }
 
+// provenance: wine-port dlls/kernelbase/string.c StrToInt64ExW (LGPL-2.1-or-later)
 fn parse_i64_ex(chars: &[u16], flags: u32) -> Option<i64> {
     let mut i = 0usize;
     while chars

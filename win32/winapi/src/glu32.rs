@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND SGI-B-2.0
+// `perspective_matrix`, `normalize3`, `cross3`, `look_at_rotation`, `gluPerspective`,
+// `gluLookAt`, and `gluSphere` follow SGI GLU (libutil/project.c and libutil/quad.c, as Wine
+// carries them in dlls/glu32/project.c and dlls/glu32/quad.c), under the SGI Free Software
+// License B, version 2.0; the rest is Apache-2.0. See NOTICE and doc/LICENSING.md.
+// SGI GLU libutil/project.c, libutil/quad.c:
+//   Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
+// The permission notice: LICENSES/SGI-B-2.0.txt (http://oss.sgi.com/projects/FreeB/).
 //! glu32.dll: OpenGL Utility Library projection matrices and quadric sphere tessellation.
 // provenance-default: wine-informed (dlls/glu32/project.c, dlls/glu32/quad.c, dlls/glu32/glu32.spec)
 
@@ -96,6 +104,7 @@ fn mult_matrix_d(ctx: &mut Context, m: &[f64; 16]) {
 }
 
 /// Compute the column-major perspective projection matrix defined by GLU's `gluPerspective`.
+// provenance: other-SGI-B-2.0 dlls/glu32/project.c gluPerspective (SGI-B-2.0)
 fn perspective_matrix(fovy: f64, aspect: f64, z_near: f64, z_far: f64) -> Option<[f64; 16]> {
     let delta_z = z_far - z_near;
     let radians = fovy * 0.5 * PI / 180.0;
@@ -113,6 +122,7 @@ fn perspective_matrix(fovy: f64, aspect: f64, z_near: f64, z_far: f64) -> Option
     Some(m)
 }
 
+// provenance: other-SGI-B-2.0 dlls/glu32/project.c normalize (SGI-B-2.0)
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     if len == 0.0 {
@@ -122,6 +132,7 @@ fn normalize3(v: [f64; 3]) -> [f64; 3] {
     }
 }
 
+// provenance: other-SGI-B-2.0 dlls/glu32/project.c cross (SGI-B-2.0)
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -131,6 +142,7 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 /// Compute the column-major viewing rotation matrix defined by GLU's `gluLookAt`.
+// provenance: other-SGI-B-2.0 dlls/glu32/project.c gluLookAt (SGI-B-2.0)
 fn look_at_rotation(eye: [f64; 3], center: [f64; 3], up_in: [f64; 3]) -> [f64; 16] {
     let forward = normalize3([center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]]);
     let side = normalize3(cross3(forward, up_in));
@@ -156,6 +168,7 @@ fn look_at_rotation(eye: [f64; 3], center: [f64; 3], up_in: [f64; 3]) -> [f64; 1
 }
 
 /// Set up a perspective projection matrix on the current OpenGL matrix stack.
+// provenance: other-SGI-B-2.0 dlls/glu32/project.c gluPerspective (SGI-B-2.0)
 // Wine: dlls/glu32/project.c gluPerspective
 #[win32_derive::dllexport]
 pub fn gluPerspective(ctx: &mut Context, fovy: f64, aspect: f64, zNear: f64, zFar: f64) {
@@ -165,6 +178,7 @@ pub fn gluPerspective(ctx: &mut Context, fovy: f64, aspect: f64, zNear: f64, zFa
 }
 
 /// Define a viewing transformation on the current OpenGL matrix stack.
+// provenance: other-SGI-B-2.0 dlls/glu32/project.c gluLookAt (SGI-B-2.0)
 // Wine: dlls/glu32/project.c gluLookAt
 #[win32_derive::dllexport]
 pub fn gluLookAt(
@@ -214,6 +228,7 @@ pub fn gluDeleteQuadric(_ctx: &mut Context, quad: u32) {
 
 /// Tessellate and draw a sphere of the given `radius`, `slices`, and `stacks` centered at the
 /// origin along the Z axis using the OpenGL immediate-mode pipeline.
+// provenance: other-SGI-B-2.0 dlls/glu32/quad.c gluSphere (SGI-B-2.0)
 // Wine: dlls/glu32/quad.c gluSphere
 #[win32_derive::dllexport]
 pub fn gluSphere(ctx: &mut Context, quad: u32, radius: f64, slices: i32, stacks: i32) {

@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// IsTextUnicode is a port of Wine's RtlIsTextUnicode; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/ntdll/rtlstr.c:
+//   Copyright (C) 1996-1998 Marcus Meissner
+//   Copyright (C) 2000      Alexandre Julliard
+//   Copyright (C) 2003      Thomas Mertes
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
@@ -2623,7 +2633,7 @@ pub fn RegSaveKeyW(ctx: &mut Context, hKey: HKEY, lpFile: u32, _lpSecurityAttrib
 }
 
 /// IsTextUnicode: heuristic test for UTF-16LE text matching RtlIsTextUnicode.
-// provenance: wine-informed dlls/advapi32/advapi.c IsTextUnicode; dlls/ntdll/rtlstr.c RtlIsTextUnicode
+// provenance: wine-port dlls/ntdll/rtlstr.c RtlIsTextUnicode (LGPL-2.1-or-later)
 // Wine: dlls/advapi32/advapi.c IsTextUnicode -> dlls/ntdll/rtlstr.c RtlIsTextUnicode
 #[win32_derive::dllexport]
 pub fn IsTextUnicode(ctx: &mut Context, lpv: u32, iSize: i32, lpiResult: u32) -> bool {

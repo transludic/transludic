@@ -1,9 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// TranslateMDISysAccel follows Wine's dlls/user32/mdi.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/mdi.c:
+//   Copyright 1994, Bob Amstadt
+//   Copyright 1995,1996 Alex Korobka
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! MDI, the multiple-document interface: the MDIClient class's window procedure,
 //! DefFrameProcA/W, DefMDIChildProcA/W, CreateMDIWindowA/W and CreateWindowEx's WS_EX_MDICHILD
 //! rules (issue 1472: DefFrameProc was missing, so an MDI frame's WM_NCCREATE got 0 from the soft
 //! stub and its CreateWindowEx returned NULL).
 //!
-//! Our own structure, written from Wine's behaviour (dlls/user32/mdi.c, cited per function).
+//! Mostly our own structure, written from Wine's behaviour (dlls/user32/mdi.c, cited per
+//! function; `TranslateMDISysAccel` is marked `wine-port`).
 //! Each client's state (Wine's MDICLIENTINFO) is host-side, keyed by the client window, made at
 //! its WM_NCCREATE and dropped at its WM_DESTROY.
 //!
@@ -1399,6 +1409,7 @@ pub fn CreateMDIWindowW(
 
 /// Wine: dlls/user32/mdi.c TranslateMDISysAccel: translates Ctrl+F6/Ctrl+Tab (with optional Shift)
 /// and Ctrl+F4/Ctrl+RButton into WM_SYSCOMMAND on the MDI client's active enabled child.
+// provenance: wine-port dlls/user32/mdi.c TranslateMDISysAccel (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn TranslateMDISysAccel(
     ctx: &mut Context,

@@ -1,6 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance-file: wine-port dlls/shcore/main.c SHCreateStreamOnFileEx, SHCreateStreamOnFileW, SHCreateStreamOnFileA (LGPL-2.1-or-later)
+// Wine 12.0-rc1 dlls/shcore/main.c:
+//   Copyright 2002 Jon Griffiths
+//   Copyright 2016 Sebastian Lackner
+// This file is under the GNU Lesser General Public License, version 2.1 or (at your option)
+// any later version, as Wine is (LICENSES/LGPL-2.1-or-later.txt).
 //! `SHCreateStreamOnFileA/W/Ex` entry points for `shlwapi`, backed by `shlwapi_stream::FileStream`.
-// provenance-default: wine-informed
 
 use runtime::Context;
 

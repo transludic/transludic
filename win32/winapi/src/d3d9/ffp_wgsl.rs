@@ -212,6 +212,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         let _ = writeln!(s, "    o.pos = d3d_fixup(clip, {pf});");
     } else {
         if k.vertex_blends > 0 {
+            // provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (LGPL-2.1-or-later)
             let n = k.vertex_blends.min(3) as usize;
             let _ = writeln!(s, "    var bw = a_blendweight{};", bgra(4));
             let mut last = String::from("1.0");
@@ -233,6 +234,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                 "    o.pos = d3d_fixup({} * ec_pos, {pf});",
                 mat4(vs::PROJ)
             );
+            // provenance-end
         } else {
             let _ = writeln!(
                 s,
@@ -252,6 +254,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     s.push_str("    var normal = vec3f(0.0);\n");
     if k.uses_normal() {
         if k.vertex_blends > 0 {
+            // provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (LGPL-2.1-or-later)
             let n = k.vertex_blends.min(3) as usize;
             let mat3_of = |at: u32| {
                 format!(
@@ -275,6 +278,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                     )
                 );
             }
+            // provenance-end
         } else {
             let _ = writeln!(
                 s,

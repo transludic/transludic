@@ -1,0 +1,12 @@
+# win32/winapi/src/gdi32/shapes_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/shapes_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["zingl_ellipse_quadrant", "round_rect_outline", "ellipse_ray_index", "arc_points"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/dibdrv/graphics.c ellipse_first_quadrant, find_intersection, get_arc_points, dibdrv_RoundRect"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "GDI ellipse, arc, and rounded-rectangle outline geometry helpers ported from Wine dibdrv/graphics.c, isolated in their own LGPL module"

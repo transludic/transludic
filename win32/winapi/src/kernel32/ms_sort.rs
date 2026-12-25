@@ -1,9 +1,22 @@
-// SPDX-License-Identifier: Apache-2.0
-// provenance-file: clean (plans/MS_SORT_SPEC.md; [MS-UCODEREF] 3.1.5.2; Microsoft Sorting Weight Table NT4-2003)
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// decimal_digit and append_digit_weights follow Wine's dlls/kernelbase/locale.c; the rest of
+// this file is clean (plans/MS_SORT_SPEC.md; [MS-UCODEREF] 3.1.5.2; Microsoft Sorting Weight
+// Table NT4-2003). See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/locale.c:
+//   Copyright 1995 Martin von Loewis
+//   Copyright 1998 David Lee Lambert
+//   Copyright 2000 Julio César Gázquez
+//   Copyright 2003 Jon Griffiths
+//   Copyright 2005 Dmitry Timoshkov
+//   Copyright 2002, 2019 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-file: clean (plans/MS_SORT_SPEC.md; [MS-UCODEREF] 3.1.5.2; Microsoft Sorting Weight Table NT4-2003; except decimal_digit and append_digit_weights)
 //! String collation from Microsoft's published sorting data: CompareString's comparison and
 //! LCMapString's LCMAP_SORTKEY, NT 4.0 through Server 2003 behaviour.
 //!
-//! Sources, and nothing else:
+//! Sources (except `decimal_digit` and `append_digit_weights`, marked `wine-port` below):
 //! - [MS-UCODEREF] "Windows Protocols Unicode Reference" v20240423, section 3.1.5.2 (pages
 //!   27-58) and Appendix A endnotes <4>-<14>: the sort-key pseudocode. The functions below are
 //!   named after its procedures, and take its "Windows NT 4.0 through Windows Server 2003"
@@ -908,6 +921,7 @@ struct Weighing {
 }
 
 /// Decode an ASCII or fullwidth decimal digit (`0..=9`).
+// provenance: wine-port dlls/kernelbase/locale.c append_digit_weights (LGPL-2.1-or-later)
 fn decimal_digit(c: u16) -> Option<u8> {
     if (0x0030..=0x0039).contains(&c) {
         Some(c.saturating_sub(0x0030) as u8)
@@ -916,6 +930,61 @@ fn decimal_digit(c: u16) -> Option<u8> {
     } else {
         None
     }
+}
+
+/// Group up to 19 consecutive decimal digits into one numeric chunk for `SORT_DIGITSASNUMBERS`,
+/// returning the index after the consumed chunk.
+// provenance: wine-port dlls/kernelbase/locale.c append_digit_weights (LGPL-2.1-or-later)
+fn append_digit_weights(
+    sorter: &Sorter,
+    source: &[u16],
+    start: usize,
+    key: &mut Weighing,
+) -> usize {
+    // Compare by significant digit count, then significant digits, then more leading zeros before
+    // fewer, while keeping each digit's diacritic/case/width weights for width tie-breaking
+    // (e.g. "123" < "１２３").
+    const DIGIT_SM: u8 = 12;
+    let mut end = start;
+    let mut digits: [u8; 19] = [0; 19];
+    let mut count = 0usize;
+    while count < 19 {
+        let Some(&u) = source.get(end) else {
+            break;
+        };
+        let Some(d) = decimal_digit(u) else {
+            break;
+        };
+        if let Some(slot) = digits.get_mut(count) {
+            *slot = d;
+        }
+        let dw_cw = sorter.get_character_weights(u);
+        key.diacritic.push(dw_cw.dw);
+        key.case.push(sorter.get_case_weight(dw_cw));
+        count = count.saturating_add(1);
+        end = end.saturating_add(1);
+    }
+    let chunk = digits.get(..count).unwrap_or(&[]);
+    let lz = chunk.iter().take_while(|&&d| d == 0).count();
+    let sig = chunk.get(lz..).unwrap_or(&[]);
+    key.unicode.push(sorter.make_unicode_weight(
+        DIGIT_SM,
+        10u8.saturating_add(sig.len() as u8),
+        sorter.is_korean_locale,
+    ));
+    for &d in sig {
+        key.unicode.push(sorter.make_unicode_weight(
+            DIGIT_SM,
+            10u8.saturating_add(d),
+            sorter.is_korean_locale,
+        ));
+    }
+    key.unicode.push(sorter.make_unicode_weight(
+        DIGIT_SM,
+        30u8.saturating_sub(lz as u8),
+        sorter.is_korean_locale,
+    ));
+    end
 }
 
 /// The sort key of `source` in `lcid`'s sort under `flags` (NORM_*, SORT_STRINGSORT,
@@ -928,52 +997,7 @@ pub fn get_windows_sort_key(source: &[u16], lcid: u32, flags: u32) -> Vec<u8> {
     let mut i = 0usize;
     while let Some(&c) = source.get(i) {
         if digits_as_numbers && decimal_digit(c).is_some() {
-            // Group up to 19 consecutive decimal digits into one numeric chunk (matching
-            // Windows/Wine SORT_DIGITSASNUMBERS / StrCmpLogicalW): compare by significant
-            // digit count, then significant digits, then more leading zeros before fewer,
-            // while keeping each digit's diacritic/case/width weights for width tie-breaking
-            // (e.g. "123" < "１２３").
-            const DIGIT_SM: u8 = 12;
-            let mut end = i;
-            let mut digits: [u8; 19] = [0; 19];
-            let mut count = 0usize;
-            while count < 19 {
-                let Some(&u) = source.get(end) else {
-                    break;
-                };
-                let Some(d) = decimal_digit(u) else {
-                    break;
-                };
-                if let Some(slot) = digits.get_mut(count) {
-                    *slot = d;
-                }
-                let dw_cw = sorter.get_character_weights(u);
-                key.diacritic.push(dw_cw.dw);
-                key.case.push(sorter.get_case_weight(dw_cw));
-                count = count.saturating_add(1);
-                end = end.saturating_add(1);
-            }
-            let chunk = digits.get(..count).unwrap_or(&[]);
-            let lz = chunk.iter().take_while(|&&d| d == 0).count();
-            let sig = chunk.get(lz..).unwrap_or(&[]);
-            key.unicode.push(sorter.make_unicode_weight(
-                DIGIT_SM,
-                10u8.saturating_add(sig.len() as u8),
-                sorter.is_korean_locale,
-            ));
-            for &d in sig {
-                key.unicode.push(sorter.make_unicode_weight(
-                    DIGIT_SM,
-                    10u8.saturating_add(d),
-                    sorter.is_korean_locale,
-                ));
-            }
-            key.unicode.push(sorter.make_unicode_weight(
-                DIGIT_SM,
-                30u8.saturating_sub(lz as u8),
-                sorter.is_korean_locale,
-            ));
-            i = end;
+            i = append_digit_weights(&sorter, source, i, &mut key);
             continue;
         }
         if digits_as_numbers

@@ -1,4 +1,13 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// utf8_seq_len and UrlUnescapeW follow Wine's dlls/kernelbase/path.c; the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/path.c:
+//   Copyright 2018 Nikolay Sivov
+//   Copyright 2018 Zhiyi Zhang
+//   Copyright 2021-2023 Zebediah Figura
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Shell association query and URL unescape helpers (`AssocQueryStringA`, `UrlUnescapeW`).
 // provenance-default: wine-informed
 
@@ -53,6 +62,7 @@ fn parse_pct_byte(s: &[u16], idx: usize) -> Option<u8> {
     Some((hi << 4) | lo)
 }
 
+// provenance: wine-port dlls/kernelbase/path.c get_utf8_len (LGPL-2.1-or-later)
 fn utf8_seq_len(lead: u8) -> usize {
     if lead < 0x80 {
         1
@@ -97,7 +107,7 @@ pub fn AssocQueryStringA(
 
 /// UrlUnescapeW: decodes `%XX` percent-escapes in a UTF-16 URL string, supporting
 /// `URL_UNESCAPE_INPLACE`, `URL_DONT_UNESCAPE_EXTRA_INFO`, and `URL_UNESCAPE_AS_UTF8`.
-// provenance: wine-informed dlls/kernelbase/path.c UrlUnescapeW
+// provenance: wine-port dlls/kernelbase/path.c UrlUnescapeW (LGPL-2.1-or-later)
 // Wine: dlls/kernelbase/path.c UrlUnescapeW (E_INVALIDARG on NULL args; E_POINTER when buffer too small; S_OK on success)
 #[win32_derive::dllexport]
 pub fn UrlUnescapeW(

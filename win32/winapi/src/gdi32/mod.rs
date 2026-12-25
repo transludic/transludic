@@ -149,6 +149,7 @@ pub(crate) mod draw_clip;
 mod refusals;
 mod shape_refusals;
 mod shapes;
+mod shapes_wine;
 #[cfg(test)]
 mod tests_bitmap_indirect;
 #[cfg(test)]

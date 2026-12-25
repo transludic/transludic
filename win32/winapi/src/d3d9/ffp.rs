@@ -344,6 +344,7 @@ void main() {
             let _ = writeln!(s, "    d3d_cd{idx} = vec4(1.0);");
         }
     } else if k.vertex_blends > 0 {
+        // provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (LGPL-2.1-or-later)
         // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (vertexblends).
         let n = k.vertex_blends.min(3) as usize;
         let _ = writeln!(s, "    vec4 bw = a_blendweight{};", bgra(4));
@@ -365,6 +366,7 @@ void main() {
             s.push_str(&glsl::clip_distances(k.clip, "ec_pos"));
         }
         s.push_str("    float d3d_ez = ec_pos.z;\n    ec_pos /= ec_pos.w;\n");
+        // provenance-end
     } else {
         s.push_str(
             "    vec4 ec_pos = u_wv * vec4(a_pos.xyz, 1.0);
@@ -380,6 +382,7 @@ void main() {
     s.push_str("    vec3 normal = vec3(0.0);\n");
     if k.uses_normal() {
         if k.vertex_blends > 0 {
+            // provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (LGPL-2.1-or-later)
             let n = k.vertex_blends.min(3) as usize;
             s.push_str("    normal = bw[0] * (mat3(u_wv) * a_normal);\n");
             for i in 1..=n {
@@ -389,6 +392,7 @@ void main() {
                     "    normal += bw[{i}] * (mat3(u_wv_blend[{bi}]) * a_normal);"
                 );
             }
+            // provenance-end
         } else {
             s.push_str("    normal = u_normalmat * a_normal;\n");
         }
@@ -608,6 +612,7 @@ void main() {
         _ => s.push_str("    d3d_fog = 1.0;\n"),
     }
     // provenance-end
+    // provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (LGPL-2.1-or-later)
     // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (point size
     // attenuation and [POINTSIZE_MIN, POINTSIZE_MAX] clamp, only for D3DPT_POINTLIST).
     if k.draws_points {
@@ -629,6 +634,7 @@ void main() {
         }
         s.push_str("    if (gl_PointSize <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n");
     }
+    // provenance-end
     s.push_str("}\n");
     s
 }

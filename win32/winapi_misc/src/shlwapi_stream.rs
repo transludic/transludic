@@ -1,8 +1,13 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance-file: wine-port dlls/shcore/main.c filestream_Read, filestream_Write, filestream_SetSize, filestream_CopyTo, filestream_Stat, SHCreateStreamOnFileEx (LGPL-2.1-or-later)
+// Wine 12.0-rc1 dlls/shcore/main.c:
+//   Copyright 2002 Jon Griffiths
+//   Copyright 2016 Sebastian Lackner
+// This file is under the GNU Lesser General Public License, version 2.1 or (at your option)
+// any later version, as Wine is (LICENSES/LGPL-2.1-or-later.txt).
 //! File-backed COM `IStream` for `shlwapi`'s `SHCreateStreamOnFileA/W/Ex`, under its own
 //! pseudo-DLL `"shlwapi_stream"` so existing `shlwapi` importers keep their builtin numbering
 //! (layouts opt in with `"dynamic shlwapi_stream"`, matching `ole32_stg`).
-// provenance-default: wine-informed
 
 use std::collections::HashMap;
 use std::sync::Mutex;

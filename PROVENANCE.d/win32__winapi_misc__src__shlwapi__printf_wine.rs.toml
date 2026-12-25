@@ -2,7 +2,7 @@
 path = "win32/winapi_misc/src/shlwapi/printf_wine.rs"
 class = "wine-port"
 scope = "file"
-functions = ["format_shlwapi"]
+functions = ["CheckedArgs::stack", "CheckedArgs::va_list", "CheckedArgs::take", "CheckedArgs::read_u32", "CheckedArgs::read_i32", "CheckedArgs::read_u64", "CheckedArgs::read_native", "FmtSpec::int_len", "FmtSpec::arg_is_wide", "read_user_a_prec", "read_user_w_prec", "format_unsigned_radix", "format_shlwapi"]
 licence = "LGPL-2.1-or-later"
 upstream = ["wine-12.0-rc1 dlls/ntdll/printf.h"]
 introduced_by = ["3893745a"]

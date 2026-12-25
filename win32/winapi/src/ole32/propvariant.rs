@@ -1,5 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// free_clipdata_payload and prop_variant_clear_inner follow Wine's dlls/combase/combase.c; the
+// rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/combase/combase.c:
+//   Copyright 2005 Juan Lang
+//   Copyright 2005-2006 Robert Shearman (for CodeWeavers)
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! PROPVARIANT helpers: `PropVariantClear`, `PropVariantCopy`, and `FreePropVariantArray`.
-// provenance-default: wine-informed (dlls/combase/combase.c PropVariantClear, PropVariantCopy, FreePropVariantArray; own structure)
+// provenance-default: wine-informed dlls/combase/combase.c PropVariantClear, PropVariantCopy, FreePropVariantArray
 
 #![allow(non_snake_case)]
 
@@ -153,6 +162,7 @@ fn call_oleaut32(ctx: &mut Context, name: &str, args: &[u32]) -> Option<u32> {
     Some(ctx.call_guest(f, args))
 }
 
+// provenance: wine-port dlls/combase/combase.c propvar_free_cf_array (LGPL-2.1-or-later)
 fn free_clipdata_payload(ctx: &mut Context, clip_addr: u32) {
     if let Some(data) = rd32(ctx, clip_addr.wrapping_add(8)) {
         CoTaskMemFree(ctx, data);
@@ -218,6 +228,7 @@ fn set_u32(buf: &mut [u8; 16], off: usize, val: u32) {
     }
 }
 
+// provenance: wine-port dlls/combase/combase.c PropVariantClear (LGPL-2.1-or-later)
 fn prop_variant_clear_inner(ctx: &mut Context, pvar: u32, depth: usize) -> u32 {
     if pvar == 0 {
         return S_OK;

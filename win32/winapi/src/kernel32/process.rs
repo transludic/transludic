@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// GetThreadSelectorEntry follows Wine's dlls/ntdll/unix/signal_i386.c; the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/ntdll/unix/signal_i386.c:
+//   Copyright 1999 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 use zerocopy::FromBytes;
@@ -331,7 +339,7 @@ fn encode_ldt_entry(base: u32, limit: u32, seg_type: u8, gran: u8) -> [u8; 8] {
 
 /// GetThreadSelectorEntry: fills an 8-byte `LDT_ENTRY` for the standard 32-bit Windows GDT
 /// selectors (null, CS=0x1b, DS/ES/SS=0x23, FS=0x3b -> thread TEB).
-// provenance: wine-informed dlls/kernel32/thread.c GetThreadSelectorEntry
+// provenance: wine-port dlls/ntdll/unix/signal_i386.c get_thread_ldt_entry (LGPL-2.1-or-later)
 // Wine: dlls/kernel32/thread.c GetThreadSelectorEntry (dlls/ntdll/unix/signal_i386.c get_thread_ldt_entry)
 #[win32_derive::dllexport]
 pub fn GetThreadSelectorEntry(

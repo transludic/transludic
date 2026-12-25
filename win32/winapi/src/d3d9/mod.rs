@@ -1,8 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
-// The function vdecl_convert_fvf is a port of Wine's FVF conversion; the rest is this
-// project's. See NOTICE and doc/LICENSING.md.
+// The functions vdecl_convert_fvf and clip_and_viewport_vertex (plus reset_states,
+// get_private_data, out_blob, Query::GetData) follow Wine; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/d3d9/vertexdeclaration.c:
 //   Copyright 2002-2003 Raphael Junqueira
+// Wine 12.0-rc1 dlls/wined3d/device.c:
+//   Copyright 2002 Lionel Ulmer
+//   Copyright 2002-2005 Jason Edmeades
+//   Copyright 2003-2004 Raphael Junqueira
+//   Copyright 2004 Christian Costa
+//   Copyright 2005 Oliver Stieber
+//   Copyright 2006-2008 Stefan Dösinger for CodeWeavers
+//   Copyright 2006-2008 Henri Verbeet
+//   Copyright 2007 Andrew Riedi
+//   Copyright 2009-2011 Henri Verbeet for CodeWeavers
+//   Copyright 2016, 2018 Józef Kucia for CodeWeavers
+//   Copyright 2020 Zebediah Figura
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -11696,6 +11709,42 @@ fn decl_elem_bytes(ty: u8) -> u32 {
     }
 }
 
+// provenance: wine-port dlls/wined3d/device.c process_vertices_strided (LGPL-2.1-or-later)
+/// Clip-space guard test and viewport transform for software `ProcessVertices`.
+#[allow(clippy::too_many_arguments)]
+fn clip_and_viewport_vertex(
+    clip: [f32; 4],
+    do_clip: bool,
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+    min_z: f32,
+    max_z: f32,
+) -> (f32, f32, f32, f32) {
+    const EPS: f32 = 1e-6;
+    let [x, y, z, w] = clip;
+    let unclipped = !do_clip
+        || (-w - EPS < x
+            && x <= w + EPS
+            && -w - EPS < y
+            && y <= w + EPS
+            && -EPS < z
+            && z <= w + EPS
+            && w > EPS);
+    if unclipped && w != 0.0 {
+        let inv_w = 1.0 / w;
+        (
+            (x * inv_w) * (vw * 0.5) + (vw * 0.5) + vx,
+            -(y * inv_w) * (vh * 0.5) + (vh * 0.5) + vy,
+            (z * inv_w) * (max_z - min_z) + min_z,
+            inv_w,
+        )
+    } else {
+        ((x + w) * 0.5, (y + w) * 0.5, z, w)
+    }
+}
+
 // provenance: wine-informed dlls/wined3d/device.c process_vertices_strided
 /// Software fixed-function vertex processing into a destination vertex buffer.
 // Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices, dlls/wined3d/device.c
@@ -11932,8 +11981,6 @@ fn process_vertices(
     let min_z = f32::from_bits(viewport[4]);
     let max_z = f32::from_bits(viewport[5]);
     let copy_data = flags & D3DPV_DONOTCOPYDATA == 0;
-    const EPS: f32 = 1e-6;
-
     for i in 0..vertex_count {
         let Some(src_v) = src_start.checked_add(i) else {
             return D3DERR_INVALIDCALL;
@@ -11993,26 +12040,7 @@ fn process_vertices(
             } else {
                 transform4(&mvp_mats[0], p)
             };
-            let [x, y, z, w] = clip;
-            let unclipped = !do_clip
-                || (-w - EPS < x
-                    && x <= w + EPS
-                    && -w - EPS < y
-                    && y <= w + EPS
-                    && -EPS < z
-                    && z <= w + EPS
-                    && w > EPS);
-            if unclipped && w != 0.0 {
-                let inv_w = 1.0 / w;
-                (
-                    (x * inv_w) * (vw * 0.5) + (vw * 0.5) + vx,
-                    -(y * inv_w) * (vh * 0.5) + (vh * 0.5) + vy,
-                    (z * inv_w) * (max_z - min_z) + min_z,
-                    inv_w,
-                )
-            } else {
-                ((x + w) * 0.5, (y + w) * 0.5, z, w)
-            }
+            clip_and_viewport_vertex(clip, do_clip, vx, vy, vw, vh, min_z, max_z)
         } else if let Some(pe) = src_post {
             let Some(pb) = read_elem(ctx, pe, src_v, 16) else {
                 return D3DERR_INVALIDCALL;

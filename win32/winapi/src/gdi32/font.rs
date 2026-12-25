@@ -1642,6 +1642,7 @@ fn vdmx_table(face: &Face) -> Option<Arc<Vec<u8>>> {
 /// Look up vertical device metrics (ppem, yMax, yMin) for `lf_height` in an OpenType VDMX table
 /// at 1:1 device aspect ratio. Returns `None` when the table is malformed, has no matching
 /// non-zero-charset ratio group, or has no entry for `lf_height`.
+// provenance: wine-port dlls/win32u/freetype.c load_VDMX (LGPL-2.1-or-later)
 // Wine: dlls/win32u/freetype.c load_VDMX
 pub(crate) fn load_vdmx(vdmx: &[u8], lf_height: i32) -> Option<(i64, i32, i32)> {
     let be16 = |at: usize| -> Option<u16> {

@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// HttpAddRequestHeadersW follows Wine's dlls/wininet/http.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wininet/http.c:
+//   Copyright 1999 Corel Corporation
+//   Copyright 2002 CodeWeavers Inc.
+//   Copyright 2002 TransGaming Technologies Inc.
+//   Copyright 2004 Mike McCormack for CodeWeavers
+//   Copyright 2005 Aric Stewart for CodeWeavers
+//   Copyright 2006 Robert Shearman for CodeWeavers
+//   Copyright 2011 Jacek Caban for CodeWeavers
+//   Ulrich Czekalla, David Hammerton
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Wide WinINet session/connection/HTTP/FTP/Gopher/cookie/option exports.
 //!
 //! Preserves real handle lifecycle (`InternetOpenW` -> `InternetConnectW` -> `HttpOpenRequestW`
@@ -1017,7 +1032,7 @@ pub fn HttpOpenRequestW(
 }
 
 /// HttpAddRequestHeadersW: attaches request headers to an HTTP request handle.
-// provenance: wine-informed dlls/wininet/http.c HttpAddRequestHeadersW, HTTP_ProcessHeader
+// provenance: wine-port dlls/wininet/http.c HTTP_HttpAddRequestHeadersW, HTTP_InterpretHttpHeader, HTTP_ProcessHeader (LGPL-2.1-or-later)
 // Wine: dlls/wininet/http.c:1254-1277 HttpAddRequestHeadersW (NULL headers -> TRUE; unknown or
 // non-WH_HHTTPREQ -> ERROR_INTERNET_INCORRECT_HANDLE_TYPE; HTTP_ADDREQ_FLAG_ADD_IF_NEW fails
 // with ERROR_HTTP_INVALID_HEADER when header already exists)

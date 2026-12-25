@@ -11,6 +11,8 @@ mod extra;
 pub use extra::*;
 mod url;
 pub use url::*;
+mod url_wine;
+pub use url_wine::*;
 
 /// INTERNET_OPTION_PROXY.
 pub(super) const INTERNET_OPTION_PROXY: u32 = 38;

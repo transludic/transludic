@@ -1,6 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// VariantCopyInd and VarBstrCmp follow Wine's dlls/oleaut32/variant.c and vartype.c; the rest
+// is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/oleaut32/variant.c:
+//   Copyright 1998 Jean-Claude Cote
+//   Copyright 2003 Jon Griffiths
+//   Copyright 2005 Daniel Remenak
+//   Copyright 2006 Google (Benjamin Arai)
+// Wine 12.0-rc1 dlls/oleaut32/vartype.c:
+//   Copyright 2003 Jon Griffiths
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Variant operations: `VariantCopyInd`, `VarBstrFromBool`, `VarBstrCat`, `VarBstrCmp`,
 //! `VarCat`, and `VarCmp`.
-// provenance-default: wine-informed (dlls/oleaut32/variant.c and vartype.c behaviour; own structure)
+// provenance-default: wine-informed dlls/oleaut32/variant.c, dlls/oleaut32/vartype.c
 
 #![allow(non_snake_case)]
 
@@ -109,7 +122,7 @@ fn scalar_byref_size(base_vt: u16) -> usize {
 /// VariantCopyInd (ordinal 11): copies `pvargSrc` into `pvargDest`, dereferencing one level of
 /// `VT_BYREF` (or `VT_VARIANT|VT_BYREF` to a non-variant-byref target). Supports in-place
 /// dereferencing when `pvargDest == pvargSrc`.
-// provenance: wine-informed dlls/oleaut32/variant.c VariantCopyInd
+// provenance: wine-port dlls/oleaut32/variant.c VariantCopyInd (LGPL-2.1-or-later)
 // Wine: dlls/oleaut32/variant.c VariantCopyInd, oleaut32.spec 11 VariantCopyInd
 #[win32_derive::dllexport]
 pub fn VariantCopyInd(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
@@ -369,7 +382,7 @@ pub fn ordinal313(ctx: &mut Context, pbstrLeft: u32, pbstrRight: u32, pbstrOut: 
 
 /// VarBstrCmp (ordinal 314): compares two BSTRs using raw byte order when `lcid == 0`, or
 /// `kernel32::CompareStringW` otherwise. Returns `VARCMP_LT`, `VARCMP_EQ`, or `VARCMP_GT`.
-// provenance: wine-informed dlls/oleaut32/vartype.c VarBstrCmp
+// provenance: wine-port dlls/oleaut32/vartype.c VarBstrCmp (LGPL-2.1-or-later)
 // Wine: dlls/oleaut32/vartype.c VarBstrCmp, oleaut32.spec 314 VarBstrCmp
 #[win32_derive::dllexport]
 pub fn VarBstrCmp(

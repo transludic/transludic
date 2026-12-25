@@ -29,6 +29,7 @@ Constants, ABI values, default tables and the expected values of tests taken fro
 facts, not licensed code; tests ported from Wine are not shipped and carry their attribution
 in their comments.
   win32/winapi/src/:
+    advapi32.rs
     bitmap_format.rs
     dplayx.rs
     dsound.rs
@@ -79,11 +80,13 @@ in their comments.
     tree_wine.rs
   win32/winapi/src/gdi32/:
     bitmap.rs
+    bounds.rs
     emf_play.rs
     font.rs
     palette.rs
     pen.rs
     polygon_rgn_wine.rs
+    shapes_wine.rs
     stretch_wine.rs
     text.rs
     wmf_play.rs
@@ -96,6 +99,8 @@ in their comments.
     format_msg.rs
     hlocal.rs
     memstatus_wine.rs
+    ms_sort.rs
+    process.rs
     profile_wine.rs
     sync.rs
     verify_version_wine.rs
@@ -110,6 +115,9 @@ in their comments.
     strftime.rs
     string.rs
     time.rs
+  win32/winapi/src/ole32/:
+    dragdrop.rs
+    propvariant.rs
   win32/winapi/src/opengl32/:
     pixelformat.rs (when present)
   win32/winapi/src/user32/:
@@ -119,7 +127,9 @@ in their comments.
     dialog.rs
     dialog_wine.rs
     edit.rs
+    extra.rs
     listbox.rs
+    mdi.rs
     text.rs
     wnd.rs
   win32/winapi/src/winmm/:
@@ -131,14 +141,22 @@ in their comments.
     netapi32.rs
     rpcrt4.rs
     shlwapi.rs
+    shlwapi_stream.rs
     urlmon.rs
     wintrust.rs
   win32/winapi_misc/src/oleaut32/:
     numparse_wine.rs
+    variant_ops.rs
   win32/winapi_misc/src/shlwapi/:
+    istream.rs
     path_wine.rs
     printf_wine.rs
+    string.rs
     tests_string_wine.rs
+    url_assoc.rs
+  win32/winapi_misc/src/wininet/:
+    extra.rs
+    url_wine.rs
 
 bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:
 MIT (LICENSES/MIT.txt), with Wine's tweak under the LGPL.
@@ -180,10 +198,12 @@ coi-serviceworker v0.1.7 (Guido Zuidhof and contributors): MIT
 (LICENSES/MIT.txt), unmodified and minified.
   web/public/coi-serviceworker.min.js
 
-SGI GLU's matrix inverse (__gluInvertMatrixd), as Wine carries it in
-dlls/glu32/project.c: SGI Free Software License B, version 2.0
-(LICENSES/SGI-B-2.0.txt; http://oss.sgi.com/projects/FreeB/).
-  win32/winapi_d3dx9/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (inverse)
+SGI GLU's matrix inverse (__gluInvertMatrixd), projection helpers, and sphere tessellation,
+as Wine carries them in dlls/glu32/project.c and dlls/glu32/quad.c: SGI Free Software
+License B, version 2.0 (LICENSES/SGI-B-2.0.txt; http://oss.sgi.com/projects/FreeB/).
+  win32/winapi_d3dx9/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (inverse),
+  win32/winapi/src/glu32.rs (perspective_matrix, normalize3, cross3, look_at_rotation,
+  gluPerspective, gluLookAt, gluSphere)
     Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
 
 OpenGL prototypes and enum values in win32/winapi/src/opengl32/compat.rs and

@@ -1,0 +1,12 @@
+# win32/winapi/src/user32/extra.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/extra.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["GrayStringW", "DrawIconEx"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/text.c GrayStringW, TEXT_GrayString", "wine-12.0-rc1 dlls/win32u/cursoricon.c NtUserDrawIconEx"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "GrayStringW and DrawIconEx follow Wine; the rest of the file is wine-informed"
