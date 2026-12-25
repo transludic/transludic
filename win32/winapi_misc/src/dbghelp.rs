@@ -545,7 +545,7 @@ pub fn ImageNtHeader(ctx: &mut Context, Base: u32) -> u32 {
 mod tests;
 
 #[cfg(test)]
-#[path = "tests_image_nt_header.rs"]
+#[path = "dbghelp_image_nt_header_tests.rs"]
 mod nt_header_tests;
 
 #[cfg(test)]
