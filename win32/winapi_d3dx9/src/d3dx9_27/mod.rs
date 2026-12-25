@@ -60,6 +60,8 @@ mod image;
 #[cfg(test)]
 mod image_huge_tests;
 #[cfg(test)]
+mod image_mips_tests;
+#[cfg(test)]
 mod image_test_data;
 #[cfg(test)]
 mod image_tests;

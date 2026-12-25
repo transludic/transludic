@@ -106,9 +106,15 @@ pub(super) fn layer_size(id: Id, size: [u32; 3], mips: u32) -> u32 {
     let d = pixel::desc(id);
     let mut dims = size;
     let mut total = 0u32;
-    for _ in 0..mips {
+    for left in (0..mips).rev() {
         let (_, slice) = d.pitch_size(dims[0], dims[1]);
-        total = total.wrapping_add(slice.wrapping_mul(dims[2]));
+        let level = slice.wrapping_mul(dims[2]);
+        total = total.wrapping_add(level);
+        if dims == [1, 1, 1] {
+            // Every level after 1x1x1 is the same size: the declared count may be billions.
+            total = total.wrapping_add(level.wrapping_mul(left));
+            break;
+        }
         dims = next_mip(dims);
     }
     total
@@ -123,9 +129,15 @@ fn layer_size_levels(id: Id, size: [u32; 3], mips: u32) -> u64 {
     let d = pixel::desc(id);
     let mut dims = size;
     let mut total = 0u64;
-    for _ in 0..mips {
+    for left in (0..mips).rev() {
         let (_, slice) = d.pitch_size(dims[0], dims[1]);
-        total = total.saturating_add(u64::from(slice.wrapping_mul(dims[2])));
+        let level = u64::from(slice.wrapping_mul(dims[2]));
+        total = total.saturating_add(level);
+        if dims == [1, 1, 1] {
+            // Every level after 1x1x1 is the same size: the declared count may be billions.
+            total = total.saturating_add(level.saturating_mul(u64::from(left)));
+            break;
+        }
         dims = next_mip(dims);
     }
     total
