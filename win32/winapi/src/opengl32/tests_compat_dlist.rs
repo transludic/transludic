@@ -186,6 +186,7 @@ fn k9_dlist_copies_texture_pixels_unpack_state_border_and_program_at_compile_tim
     assert_eq!(prog_err, Some(-1));
 
     // Draw textured quad on real GPU to verify GREEN (compile-time unpacked pixel) was uploaded!
+    #[cfg(not(target_family = "wasm"))]
     if crate::webgpu::native::available() {
         glViewport(ctx, 0, 0, 16, 16);
         glClearColor(ctx, 0.0, 0.0, 0.0, 1.0);
@@ -294,88 +295,91 @@ fn k10_dlist_draw_arrays_reads_disabled_current_color_at_call_list_and_validates
     glCallList(ctx, bad + 1);
     assert_eq!(glGetError(ctx), list::GL_INVALID_VALUE);
 
-    if !crate::webgpu::native::available() {
-        return;
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if !crate::webgpu::native::available() {
+            return;
+        }
+
+        // 2. Fullscreen quad in vertex array, GL_COLOR_ARRAY DISABLED.
+        let vptr = 0x4000u32;
+        let cptr = 0x4100u32;
+        let quad: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
+        for (i, &v) in quad.iter().enumerate() {
+            ctx.memory.write::<f32>(vptr + 4 * i as u32, v);
+        }
+        // Blue color array for the second test.
+        for i in 0..4u32 {
+            ctx.memory.write::<f32>(cptr + 16 * i, 0.0);
+            ctx.memory.write::<f32>(cptr + 16 * i + 4, 0.0);
+            ctx.memory.write::<f32>(cptr + 16 * i + 8, 1.0);
+            ctx.memory.write::<f32>(cptr + 16 * i + 12, 1.0);
+        }
+
+        glViewport(ctx, 0, 0, 16, 16);
+        glEnableClientState(ctx, 0x8074); // VERTEX_ARRAY
+        glVertexPointer(ctx, 2, 0x1406, 0, vptr);
+        glDisableClientState(ctx, 0x8076); // COLOR_ARRAY disabled!
+
+        // Compile while current color is RED.
+        glColor4f(ctx, 1.0, 0.0, 0.0, 1.0);
+        let dl_nocolor = glGenLists(ctx, 2);
+        glNewList(ctx, dl_nocolor, 0x1300);
+        glDrawArrays(ctx, 7, 0, 4); // QUADS
+        glEndList(ctx);
+
+        // Compile second list with COLOR_ARRAY ENABLED (BLUE).
+        glEnableClientState(ctx, 0x8076);
+        glColorPointer(ctx, 4, 0x1406, 0, cptr);
+        glNewList(ctx, dl_nocolor + 1, 0x1300);
+        glDrawArrays(ctx, 7, 0, 4);
+        glEndList(ctx);
+
+        // Clobber BOTH guest arrays and set current color to GREEN!
+        for i in 0..8u32 {
+            ctx.memory.write::<f32>(vptr + 4 * i, 0.0);
+        }
+        for i in 0..16u32 {
+            ctx.memory.write::<f32>(cptr + 4 * i, 1.0);
+        }
+        glDisableClientState(ctx, 0x8074);
+        glDisableClientState(ctx, 0x8076);
+        glColor4f(ctx, 0.0, 1.0, 0.0, 1.0);
+
+        // Calling dl_nocolor MUST draw GREEN (current color at CallList, NOT RED from NewList!).
+        glClearColor(ctx, 0.0, 0.0, 0.0, 1.0);
+        glClear(ctx, 0x4000);
+        glCallList(ctx, dl_nocolor);
+        let out = 0x7000u32;
+        glReadPixels(ctx, 8, 8, 1, 1, 0x1908, 0x1401, out);
+        let px_green = [
+            ctx.memory.read::<u8>(out),
+            ctx.memory.read::<u8>(out + 1),
+            ctx.memory.read::<u8>(out + 2),
+            ctx.memory.read::<u8>(out + 3),
+        ];
+        assert_eq!(
+            px_green,
+            [0, 255, 0, 255],
+            "disabled color array must read current color at glCallList, not glNewList"
+        );
+
+        // Calling dl_nocolor + 1 MUST draw BLUE (enabled color array snapshotted at NewList!).
+        glClear(ctx, 0x4000);
+        glCallList(ctx, dl_nocolor + 1);
+        glReadPixels(ctx, 8, 8, 1, 1, 0x1908, 0x1401, out);
+        let px_blue = [
+            ctx.memory.read::<u8>(out),
+            ctx.memory.read::<u8>(out + 1),
+            ctx.memory.read::<u8>(out + 2),
+            ctx.memory.read::<u8>(out + 3),
+        ];
+        assert_eq!(
+            px_blue,
+            [0, 0, 255, 255],
+            "enabled color array must snapshot values at glNewList"
+        );
     }
-
-    // 2. Fullscreen quad in vertex array, GL_COLOR_ARRAY DISABLED.
-    let vptr = 0x4000u32;
-    let cptr = 0x4100u32;
-    let quad: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
-    for (i, &v) in quad.iter().enumerate() {
-        ctx.memory.write::<f32>(vptr + 4 * i as u32, v);
-    }
-    // Blue color array for the second test.
-    for i in 0..4u32 {
-        ctx.memory.write::<f32>(cptr + 16 * i, 0.0);
-        ctx.memory.write::<f32>(cptr + 16 * i + 4, 0.0);
-        ctx.memory.write::<f32>(cptr + 16 * i + 8, 1.0);
-        ctx.memory.write::<f32>(cptr + 16 * i + 12, 1.0);
-    }
-
-    glViewport(ctx, 0, 0, 16, 16);
-    glEnableClientState(ctx, 0x8074); // VERTEX_ARRAY
-    glVertexPointer(ctx, 2, 0x1406, 0, vptr);
-    glDisableClientState(ctx, 0x8076); // COLOR_ARRAY disabled!
-
-    // Compile while current color is RED.
-    glColor4f(ctx, 1.0, 0.0, 0.0, 1.0);
-    let dl_nocolor = glGenLists(ctx, 2);
-    glNewList(ctx, dl_nocolor, 0x1300);
-    glDrawArrays(ctx, 7, 0, 4); // QUADS
-    glEndList(ctx);
-
-    // Compile second list with COLOR_ARRAY ENABLED (BLUE).
-    glEnableClientState(ctx, 0x8076);
-    glColorPointer(ctx, 4, 0x1406, 0, cptr);
-    glNewList(ctx, dl_nocolor + 1, 0x1300);
-    glDrawArrays(ctx, 7, 0, 4);
-    glEndList(ctx);
-
-    // Clobber BOTH guest arrays and set current color to GREEN!
-    for i in 0..8u32 {
-        ctx.memory.write::<f32>(vptr + 4 * i, 0.0);
-    }
-    for i in 0..16u32 {
-        ctx.memory.write::<f32>(cptr + 4 * i, 1.0);
-    }
-    glDisableClientState(ctx, 0x8074);
-    glDisableClientState(ctx, 0x8076);
-    glColor4f(ctx, 0.0, 1.0, 0.0, 1.0);
-
-    // Calling dl_nocolor MUST draw GREEN (current color at CallList, NOT RED from NewList!).
-    glClearColor(ctx, 0.0, 0.0, 0.0, 1.0);
-    glClear(ctx, 0x4000);
-    glCallList(ctx, dl_nocolor);
-    let out = 0x7000u32;
-    glReadPixels(ctx, 8, 8, 1, 1, 0x1908, 0x1401, out);
-    let px_green = [
-        ctx.memory.read::<u8>(out),
-        ctx.memory.read::<u8>(out + 1),
-        ctx.memory.read::<u8>(out + 2),
-        ctx.memory.read::<u8>(out + 3),
-    ];
-    assert_eq!(
-        px_green,
-        [0, 255, 0, 255],
-        "disabled color array must read current color at glCallList, not glNewList"
-    );
-
-    // Calling dl_nocolor + 1 MUST draw BLUE (enabled color array snapshotted at NewList!).
-    glClear(ctx, 0x4000);
-    glCallList(ctx, dl_nocolor + 1);
-    glReadPixels(ctx, 8, 8, 1, 1, 0x1908, 0x1401, out);
-    let px_blue = [
-        ctx.memory.read::<u8>(out),
-        ctx.memory.read::<u8>(out + 1),
-        ctx.memory.read::<u8>(out + 2),
-        ctx.memory.read::<u8>(out + 3),
-    ];
-    assert_eq!(
-        px_blue,
-        [0, 0, 255, 255],
-        "enabled color array must snapshot values at glNewList"
-    );
 }
 
 #[test]

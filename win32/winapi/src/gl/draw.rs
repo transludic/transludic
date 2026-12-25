@@ -1696,9 +1696,13 @@ impl Front {
                     let mut off = 0usize;
                     while off.saturating_add(overlap) < ix.len() {
                         let raw_end = off.saturating_add(cap).min(ix.len());
-                        let usable = overlap.saturating_add(align_step(
-                            raw_end.saturating_sub(off).saturating_sub(overlap),
-                        ));
+                        let usable = if topo == 4 && raw_end == ix.len() {
+                            raw_end.saturating_sub(off)
+                        } else {
+                            overlap.saturating_add(align_step(
+                                raw_end.saturating_sub(off).saturating_sub(overlap),
+                            ))
+                        };
                         if usable <= overlap {
                             break;
                         }
@@ -1747,9 +1751,13 @@ impl Front {
                     let mut off = 0usize;
                     while off.saturating_add(overlap) < ix.len() {
                         let raw_end = off.saturating_add(cap).min(ix.len());
-                        let usable = overlap.saturating_add(align_step(
-                            raw_end.saturating_sub(off).saturating_sub(overlap),
-                        ));
+                        let usable = if topo == 4 && raw_end == ix.len() {
+                            raw_end.saturating_sub(off)
+                        } else {
+                            overlap.saturating_add(align_step(
+                                raw_end.saturating_sub(off).saturating_sub(overlap),
+                            ))
+                        };
                         if usable <= overlap {
                             break;
                         }
@@ -1803,9 +1811,13 @@ impl Front {
                     let mut off = 0usize;
                     while off.saturating_add(overlap) < total {
                         let raw_end = off.saturating_add(cap).min(total);
-                        let usable = overlap.saturating_add(align_step(
-                            raw_end.saturating_sub(off).saturating_sub(overlap),
-                        ));
+                        let usable = if topo == 4 && raw_end == total {
+                            raw_end.saturating_sub(off)
+                        } else {
+                            overlap.saturating_add(align_step(
+                                raw_end.saturating_sub(off).saturating_sub(overlap),
+                            ))
+                        };
                         if usable <= overlap {
                             break;
                         }

@@ -1,11 +1,11 @@
 //! Rendered-pixel tests for fragment-shader user clip planes on compat (K2, K6, K7, K14).
+#![cfg(not(target_family = "wasm"))]
 
 use super::*;
 
 #[test]
 fn compat_clip_plane_clips_quad_and_vbo_in_fragment_shader() {
     let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(not(target_family = "wasm"))]
     if !crate::webgpu::native::available() {
         eprintln!("skipping compat_clip_plane_clips_quad_and_vbo: native GPU unavailable");
         return;

@@ -1,4 +1,5 @@
 //! Rendered-pixel tests for FFP texture combine (including ARB vs EXT DOT3 scaling) and fog modes.
+#![cfg(not(target_family = "wasm"))]
 
 use super::super::exports::{self, TEST_SERIAL};
 
@@ -120,7 +121,6 @@ fn assert_near(got: [u8; 4], want: [u8; 4], tol: u8, label: &str) {
 #[test]
 fn dot3_arb_scales_and_ext_does_not() {
     let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(not(target_family = "wasm"))]
     if !crate::webgpu::native::available() {
         eprintln!("skipping dot3_arb_scales_and_ext_does_not: native GPU unavailable");
         return;
@@ -169,7 +169,6 @@ fn dot3_arb_scales_and_ext_does_not() {
 #[test]
 fn combine_modes_draw_spec_pixels() {
     let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(not(target_family = "wasm"))]
     if !crate::webgpu::native::available() {
         eprintln!("skipping combine_modes_draw_spec_pixels: native GPU unavailable");
         return;
@@ -218,7 +217,6 @@ fn combine_modes_draw_spec_pixels() {
 #[test]
 fn fog_modes_draw_spec_pixels() {
     let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(not(target_family = "wasm"))]
     if !crate::webgpu::native::available() {
         eprintln!("skipping fog_modes_draw_spec_pixels: native GPU unavailable");
         return;

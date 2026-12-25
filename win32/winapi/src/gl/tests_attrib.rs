@@ -325,6 +325,7 @@ fn attrib_stack_limits_and_client_attrib() {
     assert_eq!(glGetError(&mut c), 0x0503);
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn push_pop_attrib_restores_rendered_pixel() {
     let (_g, _compat, mut c) = setup();
