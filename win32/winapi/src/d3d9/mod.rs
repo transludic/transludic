@@ -3023,15 +3023,22 @@ fn unlock_rect(surface: u32) -> bool {
     was
 }
 
-// provenance: wine-informed dlls/d3d9/surface.c d3d9_surface_UnlockRect
-/// UnlockRect's answer: D3D_OK, or for a surface that wasn't locked, D3D_OK if it is a 2D
-/// texture's level and D3DERR_INVALIDCALL otherwise (Wine: dlls/d3d9/surface.c
-/// d3d9_surface_UnlockRect, WINEDDERR_NOTLOCKED; d3d9 tests test_lockrect_invalid).
+// provenance: wine-informed dlls/d3d9/surface.c d3d9_surface_UnlockRect,
+// dlls/wined3d/texture.c texture_resource_sub_resource_unmap
+/// UnlockRect's answer: D3D_OK, or for a surface that wasn't locked:
+/// - D3D_OK if the surface's texture currently has a DC out (WINED3D_TEXTURE_DC_IN_USE:
+///   unmapping another face/level of the same texture succeeds without releasing the DC);
+/// - D3D_OK if it is a 2D texture's level;
+/// - D3DERR_INVALIDCALL otherwise (cube face, standalone surface; Wine: WINEDDERR_NOTLOCKED).
 fn unlock_rect_hr(surface: u32) -> u32 {
     if unlock_rect(surface) {
         return S_OK;
     }
-    let st = lock();
+    let mut st = lock();
+    if dc_out_on(&st, surface) {
+        flag_autogen(&mut st, surface);
+        return S_OK;
+    }
     let parent = st.objects.get(&surface).map_or(0, |o| o.parent);
     let texture = st
         .objects
@@ -3108,6 +3115,10 @@ pub(crate) fn dc_bitmap(
     bmp.masks = masks;
     bmp.bgrx = true;
     bmp.dib = true;
+    // Surface DC bits belong to the surface, not a standalone CreateDIBSection (Wine:
+    // dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory: biSizeImage == 0, all 16-bit formats
+    // report BI_BITFIELDS with their RGB masks, and DeleteObject does not free the bits).
+    bmp.foreign_bits = true;
     if bit_count == 8 {
         bmp.palette = palette
             .map(|p| {
@@ -11060,6 +11071,8 @@ mod tests_float_color_fill;
 mod tests_fog_caps;
 #[cfg(test)]
 mod tests_format_pitch;
+#[cfg(test)]
+mod tests_getdc_cube;
 #[cfg(test)]
 mod tests_l6v5u5;
 #[cfg(test)]
