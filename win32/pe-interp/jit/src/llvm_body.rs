@@ -794,14 +794,11 @@ impl Lx<'_> {
     }
 
     /// From a middle body or split chunk, jump to a non-split primary body `name`: translate
-    /// its normal return word `0` back into `EXIT_RET | [regs[ESP]]`.
+    /// its normal return word `0` back into `EXIT_RET | [regs[ESP]]`. Because this is a real
+    /// host call rather than a tail call, count call depth and unwind at the limit.
     fn call_tail_as_ret(&mut self, regs: &Regs, name: &str, pc: &str) {
-        let (stop, on) = (self.fresh("stop"), self.fresh("on"));
-        let limit = self.limit();
-        let _ = writeln!(
-            self.body,
-            "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
-        );
+        let me = format!("%{}_", self.fresh("tret"));
+        let (on, stop) = self.depth_guard(&me);
         self.label(stop);
         self.leave(regs, EXIT_UNWIND, pc);
         self.label(on);
@@ -811,7 +808,9 @@ impl Lx<'_> {
             "  %{tag}z = zext i32 {} to i64\n  %{tag}p = getelementptr i8, ptr %mem, i64 %{tag}z\n  %{tag}r = load i32, ptr %{tag}p, align 1, !tbaa !4\n  %{tag}r64 = zext i32 %{tag}r to i64",
             regs[ESP]
         );
+        self.count_call(1);
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(name, regs, pc);
+        self.count_on(&res_st, -1);
         let _ = writeln!(
             self.body,
             "  %{tag}norm = icmp eq i64 {w}, 0\n  %{tag}w = select i1 %{tag}norm, i64 %{tag}r64, i64 {w}"
@@ -923,17 +922,16 @@ impl Lx<'_> {
             let (regs, w) = self.runtime(regs, "i64", "tcir_jump", &[pc]);
             return self.leave_normalized(&regs, &w);
         };
-        // Middle entry or split chunk with ESP <= entry ESP.
-        let (stop, go) = (self.fresh("stop"), self.fresh("on"));
-        let limit = self.limit();
-        let _ = writeln!(
-            self.body,
-            "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{go}, !prof !19"
-        );
+        // Middle entry or split chunk with ESP <= entry ESP: non-tail call that normalizes the
+        // return word, so count call depth and unwind at the limit.
+        let me = format!("%{}_", self.fresh("jm"));
+        let (go, stop) = self.depth_guard(&me);
         self.label(stop);
         self.leave(regs, EXIT_UNWIND, pc);
         self.label(go);
+        self.count_call(1);
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(&name, regs, pc);
+        self.count_on(&res_st, -1);
         self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, "%entry_ret");
     }
 
@@ -1027,6 +1025,13 @@ impl Lx<'_> {
             self.body += &text;
             return;
         }
+        // Primary->middle bailout is a non-tail call that normalizes the return word, so count
+        // call depth and unwind at the limit.
+        let me = format!("%{}_", self.fresh("em"));
+        let (go, stop) = self.depth_guard(&me);
+        self.label(stop);
+        self.leave(&regs, EXIT_UNWIND, &pc);
+        self.label(go);
         // When the function is proved normal_ret, `[%esp]` is still the untouched entry return
         // address: load it here on the cold bailout path rather than on the hot entry path.
         let expected = if self.returns_normal() {
@@ -1039,7 +1044,9 @@ impl Lx<'_> {
         } else {
             "%entry_ret".into()
         };
+        self.count_call(1);
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(&name, &regs, &pc);
+        self.count_on(&res_st, -1);
         self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, &expected);
     }
 
