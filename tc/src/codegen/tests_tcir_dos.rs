@@ -23,6 +23,7 @@ fn module(flat_dos: bool) -> State {
 fn partition(funcs: &[(u32, &[u32])], split: &[(u32, u32)]) -> Partition {
     Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: funcs
             .iter()
             .map(|&(entry, b)| Func {

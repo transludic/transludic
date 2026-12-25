@@ -20,6 +20,7 @@ fn sel(all: bool, list: &[u32], skip: &[u32]) -> Selection {
 fn part(entries: &[u32], split: &[(u32, u32)]) -> Partition {
     Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: entries
             .iter()
             .map(|&entry| Func {

@@ -47,6 +47,7 @@ fn every_place_is_listed() {
         .collect();
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs,
         owner,
         emitted_blocks: 4,

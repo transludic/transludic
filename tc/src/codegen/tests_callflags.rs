@@ -49,6 +49,7 @@ fn module(code: Code, split: &[(u32, u32)], module: &Module) -> (HashMap<u32, Bl
     }
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         emitted_blocks: blocks.len(),
         funcs,
         owner,

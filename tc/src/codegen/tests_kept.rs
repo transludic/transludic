@@ -1518,6 +1518,14 @@ fn r9_adjacent_switch_tables_across_functions_pass_kept_entries_check() {
             Some(&[F2_C0, F2_C1][..]),
             "order {entries:x?}: F2's adjacent table T2 must not bleed backward into F1's cases"
         );
+        assert!(
+            state.incomplete_jumps.contains(&F2),
+            "order {entries:x?}: trimmed unbounded F2 must be marked incomplete"
+        );
+        assert!(
+            !state.incomplete_jumps.contains(&(F1 + 5)),
+            "order {entries:x?}: bounded F1 must remain complete"
+        );
 
         let part = func::partition(&state.blocks, &state.jump_targets, entries[0], &[]);
         let native = Kept::new(
@@ -1565,6 +1573,141 @@ fn r9_adjacent_switch_tables_across_functions_pass_kept_entries_check() {
                     "order {entries:x?}: {name} handed unkept pc {pc:#x}"
                 );
             }
+        }
+    }
+}
+
+/// R9 root-cause fix: when a switch jump table contains an edge into another function's unkept
+/// block, IR lowering omits that unkept cross-function arm and marks the fallback exit
+/// `incomplete` (with flags preserved) so the edge goes through the runtime dispatcher instead
+/// of failing `kept.need`.
+#[test]
+fn r9_cross_function_unkept_jump_table_arm_dispatches_cleanly() {
+    const F1: u32 = 0x401000;
+    const F1_DEF: u32 = 0x401018;
+    const F1_C0: u32 = 0x401020;
+    const F1_C1: u32 = 0x401028;
+    const F2: u32 = 0x401050;
+    const F2_C0: u32 = 0x401060;
+    const T1: u32 = 0x401100;
+    const T2: u32 = 0x401120;
+
+    let mut t1 = Vec::new();
+    for target in [F1_C0, F1_C1] {
+        t1.extend(target.to_le_bytes());
+    }
+    let mut t2 = Vec::new();
+    for target in [F2_C0, F1_C0] {
+        t2.extend(target.to_le_bytes());
+    }
+    let f1_code: &[u8] = &[
+        0x83, 0xf8, 0x01, 0x77, 0x13, 0xff, 0x24, 0x85, 0x00, 0x11, 0x40, 0x00,
+    ];
+    let f2_code: &[u8] = &[0xff, 0x24, 0x8d, 0x20, 0x11, 0x40, 0x00];
+    let case_body: &[u8] = &[0x40, 0xc3];
+
+    let mut state = State::default();
+    state.module = Module::Windows(WindowsModule {
+        bits: 32,
+        image_base: 0x400000,
+        entry_point: F1,
+        code_memory: 0x401000..0x402000,
+        reloc_code: vec![(T1, F1_C0), (T1 + 4, F1_C1), (T2, F2_C0), (T2 + 4, F1_C0)],
+        ..Default::default()
+    });
+    state.mem.reserve("code".into(), 0x401000, 0x1000);
+    state.mem.write_bytes(F1, f1_code);
+    state.mem.write_bytes(F1_DEF, &[0x31, 0xc0, 0xc3]);
+    state.mem.write_bytes(F1_C0, case_body);
+    state.mem.write_bytes(F1_C1, case_body);
+    state.mem.write_bytes(F2, f2_code);
+    state.mem.write_bytes(F2_C0, case_body);
+    state.mem.write_bytes(T1, &t1);
+    state.mem.write_bytes(T2, &t2);
+
+    state.gather(Gather {
+        entry_points: vec![
+            EntryPoint::Single(IP::Flat(F1)),
+            EntryPoint::Single(IP::Flat(F2)),
+        ],
+        ..Default::default()
+    });
+
+    // F2's jump table directly lists F1_C0 (owned by F1 and unkept in F1).
+    let part = func::partition(&state.blocks, &state.jump_targets, F1, &[F1, F2]);
+    assert_eq!(part.owner.get(&F1_C0), Some(&F1));
+    assert_eq!(part.owner.get(&F2_C0), Some(&F2));
+    assert!(
+        part.jump_targets
+            .get(&F2)
+            .is_some_and(|ts| ts.contains(&F1_C0)),
+        "setup: F2's jump table should include cross-function block F1_C0"
+    );
+
+    let native = Kept::new(
+        &part,
+        &state.blocks,
+        &state.taken,
+        &state.resolved_indirect,
+        false,
+        &|_, _| kept::Leaves::No,
+    );
+    let wasm = native.for_wasm(&part, &state.blocks);
+    assert!(
+        !native.keeps(F1_C0),
+        "setup: F1_C0 must be unkept in F1 so a direct handoff would fail kept.need"
+    );
+
+    let mut cg = super::CodeGen::new(&state, false, false, false);
+    cg.kept = Some(native.clone());
+    cg.wasm_kept = Some(wasm.clone());
+    let regions: Vec<_> = part
+        .funcs
+        .iter()
+        .map(|f| cg.try_ir(f, &part, &state.blocks).unwrap())
+        .collect();
+    let f2_region = regions.iter().find(|r| r.pc == F2).unwrap();
+    let fallback_exit = f2_region
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .find_map(|op| match op {
+            crate::ir::Op::Br(crate::ir::Target::Out(x)) if x.incomplete => Some(x),
+            _ => None,
+        })
+        .expect("F2 must have an incomplete fallback exit for the omitted cross-function arm");
+    assert_ne!(
+        fallback_exit.flags, 0,
+        "incomplete fallback exit must preserve flags"
+    );
+
+    let resolve = |t: u32| part.owner.get(&t).map(|o| format!("tcc_{o:x}"));
+    let mut plan = crate::llvm::Indirect::default();
+    plan.registers = Some(&crate::calls::X86_64);
+    plan.kept = Some(
+        part.funcs
+            .iter()
+            .map(|f| (f.entry, native.list(f.entry).iter().copied().collect()))
+            .collect(),
+    );
+    plan.kept_wasm = Some(
+        part.funcs
+            .iter()
+            .map(|f| (f.entry, wasm.list(f.entry).iter().copied().collect()))
+            .collect(),
+    );
+    for (name, ll) in super::tcir::modules_for(&regions, &resolve, plan, None) {
+        let target_kept = super::tcir::target_kept_for(&name, Some(&native), Some(&wasm)).unwrap();
+        for pc in crate::llvm::handed(&ll) {
+            assert_ne!(
+                pc, F1_C0,
+                "{name} must dispatch unkept F1_C0 instead of handing it directly"
+            );
+            assert_eq!(
+                target_kept.need(&part, pc),
+                Ok(()),
+                "{name} handed unkept pc {pc:#x}"
+            );
         }
     }
 }

@@ -263,13 +263,12 @@ impl Row {
     /// one). Native unchecked rows add `"probe-stack"="inline-asm"` so any frame larger than a
     /// page probes downward instead of jumping over the stack guard.
     pub fn define_as(&self, name: &str, linkage: &str, more: &str) -> String {
-        let linkage = if (linkage.is_empty() || linkage == "dso_local ")
-            && self.native_shared_entry()
-        {
-            "hidden "
-        } else {
-            linkage
-        };
+        let linkage =
+            if (linkage.is_empty() || linkage == "dso_local ") && self.native_shared_entry() {
+                "hidden "
+            } else {
+                linkage
+            };
         let regs = REGS.map(|r| format!(" %{r}"));
         let probe = if !self.depth_checked {
             " \"probe-stack\"=\"inline-asm\""

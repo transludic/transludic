@@ -29,6 +29,7 @@ fn only_valid_predictions_are_called_by_their_bodies() {
     owner.extend([(0x1002, 0x1000), (0x1600, 0x1600)]);
     let part = crate::codegen::func::Partition {
         jump_targets: Default::default(),
+        incomplete_jumps: Default::default(),
         funcs: Vec::new(),
         owner,
         emitted_blocks: 0,

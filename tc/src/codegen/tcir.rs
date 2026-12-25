@@ -1093,6 +1093,7 @@ impl CodeGen<'_> {
         }
         // Jump tables: the front end branches to their known targets (front::Formed::jumps).
         let mut jumps: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut incomplete_jumps: HashSet<u32> = HashSet::new();
         // Indirect jumps known to target non-context Windows imports (`jmp [iat]`).
         let mut import_jumps: HashSet<u32> = HashSet::new();
         // Direct branch targets leaving this function that aren't analyzed blocks or safe
@@ -1172,7 +1173,29 @@ impl CodeGen<'_> {
             }
             let Some(last) = is.last() else { continue };
             if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
-                jumps.insert(last.ip.to_addr(), ts.clone());
+                let at = last.ip.to_addr();
+                // R9: an indirect-jump edge into another function's unkept block must go through
+                // the runtime dispatcher instead of handing an unkept constant PC to `kept.need`
+                // (or duplicating another function's unkept block inside this function).
+                let whole = |e: u32| part.split.get(&e).copied().unwrap_or(e);
+                let my_whole = whole(f.entry);
+                let mut filtered = Vec::with_capacity(ts.len());
+                let mut dropped_unkept = false;
+                for &t in ts {
+                    let other_fn = part.owner.get(&t).is_some_and(|&o| whole(o) != my_whole);
+                    let unkept_other = other_fn
+                        && (self.kept.as_ref().is_some_and(|k| !k.keeps(t))
+                            || self.wasm_kept.as_ref().is_some_and(|k| !k.keeps(t)));
+                    if unkept_other {
+                        dropped_unkept = true;
+                    } else {
+                        filtered.push(t);
+                    }
+                }
+                if dropped_unkept || part.incomplete_jumps.contains(&at) {
+                    incomplete_jumps.insert(at);
+                }
+                jumps.insert(at, filtered);
             } else if !dos
                 && last.iced.flow_control() == FlowControl::IndirectBranch
                 && let Some(name) = last.hint.as_deref()
@@ -1250,6 +1273,7 @@ impl CodeGen<'_> {
         let formed = formed
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
+            .with_incomplete_jumps(incomplete_jumps)
             .with_spins(spins)
             .with_barriers(barriers.clone())
             .with_atomics(self.atomics_on())

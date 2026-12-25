@@ -558,6 +558,7 @@ fn a_chunk_enters_as_the_whole_function_and_leaves_for_its_siblings() {
     };
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: vec![func(0x1000), func(0x1010)],
         owner: BTreeMap::from([(0x1000, 0x1000), (0x1010, 0x1010)]),
         emitted_blocks: 2,

@@ -54,9 +54,11 @@ pub struct Gather {
 }
 
 impl Gather {
-    /// Returns the blocks, the report, the jump tables' targets, the addresses that must be
-    /// function entries (see Traverse::promote_immediates), the indirect calls/jumps
-    /// constflow resolved, and the blocks whose address is taken (taken.rs).
+    /// Returns the blocks, the report, the jump tables' targets, the jump-table dispatches whose
+    /// target list is incomplete (trimmed against a suspected neighbour), the addresses that must
+    /// be function entries (see Traverse::promote_immediates), the indirect calls/jumps constflow
+    /// resolved, and the blocks whose address is taken (taken.rs).
+    #[allow(clippy::type_complexity)]
     pub fn run(
         self,
         state: &mut State,
@@ -64,6 +66,7 @@ impl Gather {
         HashMap<u32, Block>,
         Report,
         HashMap<u32, Vec<u32>>,
+        HashSet<u32>,
         Vec<u32>,
         HashMap<u32, u32>,
         Vec<u32>,
@@ -99,10 +102,14 @@ impl Gather {
         let resolved = std::mem::take(&mut traverse.resolved_indirect);
         let report = traverse.generate_report();
         let mut jump_targets = HashMap::new();
+        let mut incomplete_jumps = HashSet::new();
         for (&jmp, &table) in &traverse.jump_table_of {
-            let raw = if let Some(&bound) = traverse.bounded_table_len.get(&jmp) {
-                Some(traverse.bounded_forward_targets(table, bound))
+            let raw = if let Some(&bj) = traverse.bounded_table_len.get(&jmp) {
+                Some(traverse.bounded_targets_for(table, bj))
             } else {
+                if traverse.trimmed_tables.contains(&table) {
+                    incomplete_jumps.insert(jmp);
+                }
                 traverse.table_targets.get(&table).cloned()
             };
             if let Some(targets) = raw {
@@ -116,7 +123,15 @@ impl Gather {
             }
         }
         let blocks = traverse.blocks.into_iter().collect();
-        (blocks, report, jump_targets, entries, resolved, taken)
+        (
+            blocks,
+            report,
+            jump_targets,
+            incomplete_jumps,
+            entries,
+            resolved,
+            taken,
+        )
     }
 }
 
@@ -231,8 +246,11 @@ struct Traverse<'a> {
     /// Dispatches where a cross-block bound arrived via `edge_states32`, keyed by dispatch
     /// instruction `ip` so a later re-decode after block splitting replaces it (H103/H120).
     cross_block_bounds: HashMap<u32, CrossBlockBound>,
-    /// Verified cross-block-bounded dispatch `ip` -> exact forward table entry count (H103).
-    bounded_table_len: HashMap<u32, usize>,
+    /// Per-jump proven unsigned bound (same-block, verified cross-block, or 64-bit, H103/H192).
+    bounded_table_len: HashMap<u32, jump_table::BoundedJump>,
+    /// Unbounded tables whose inline target list had entries dropped against a suspected
+    /// neighbour (any unbounded jump using one of these is marked in `incomplete_jumps`).
+    trimmed_tables: HashSet<u32>,
     /// 32-bit code: register facts carried along incoming branches (`scaled` multiples of 2/4
     /// and index bounds from `and` or `cmp` + branch).
     edge_states32: HashMap<u32, block::EdgeState32>,
@@ -280,6 +298,7 @@ impl<'a> Traverse<'a> {
             incomplete_jmp_tables: Default::default(),
             cross_block_bounds: HashMap::new(),
             bounded_table_len: HashMap::new(),
+            trimmed_tables: HashSet::new(),
             edge_states32: Default::default(),
             edge_states: Default::default(),
             imm_pointers: Vec::new(),
@@ -384,10 +403,12 @@ impl<'a> Traverse<'a> {
         if self.gather.scan_immediates && !self.module.segment_addressed() {
             self.promote_immediates();
         }
-        self.trim_adjacent_tables();
-        self.resolve_cross_block_bounds();
+        // Split blocks before resolving cross-block bounds (H162/H190/H193), and run suspected-
+        // neighbour trimming once at the very end when every table and bound is settled.
         self.split_at_continuations();
         self.split_after_steps();
+        self.resolve_cross_block_bounds();
+        self.trim_adjacent_tables();
     }
 
     /// Record an empty incoming edge state at an entry point so a later jump into it cannot
@@ -559,7 +580,7 @@ impl<'a> Traverse<'a> {
         };
 
         // If a verified table had a non-code hole before `cb.bound`, discover the remaining
-        // valid targets within `0..cb.bound` and re-drain before finalizing verification.
+        // valid targets within `0..cb.bound` and re-drain (plus re-split) before finalizing.
         let (unbounded, preds) = loop {
             let (unbounded, preds) = build_cfg(self);
             let mut new_targets = Vec::new();
@@ -575,21 +596,18 @@ impl<'a> Traverse<'a> {
             if new_targets.is_empty() {
                 break (unbounded, preds);
             }
-            let prev_tables = self.scanned_tables.len();
             for (table, slot, t) in new_targets {
                 self.table_targets.entry(table).or_default().push(t);
-                if let Some(st) = self.scanned_tables.get_mut(&table) {
-                    st.forward.push((slot, t));
-                    st.forward.sort_unstable_by_key(|&(s, _)| s);
-                    st.forward.dedup_by_key(|(s, _)| *s);
-                }
+                let st = self.scanned_tables.entry(table).or_default();
+                st.forward.push((slot, t));
+                st.forward.sort_unstable_by_key(|&(s, _)| s);
+                st.forward.dedup_by_key(|(s, _)| *s);
                 self.mark_entry_edge(t);
                 self.queue.enqueue(self.module.local_addr(t));
             }
             self.drain();
-            if self.scanned_tables.len() > prev_tables {
-                self.trim_adjacent_tables();
-            }
+            self.split_at_continuations();
+            self.split_after_steps();
         };
 
         let mut verified = 0usize;
@@ -597,9 +615,29 @@ impl<'a> Traverse<'a> {
         for cb in std::mem::take(&mut self.cross_block_bounds).into_values() {
             if is_verified(self, &unbounded, &preds, &cb) {
                 verified += 1;
-                self.bounded_table_len.insert(cb.ip, cb.bound);
-                let complete = cb.is_call || (cb.direct_scale4 && self.is_readonly_table(cb.table));
+                // Ensure `scanned_tables` and `table_ranges` reflect the full proven forward
+                // span (including tables starting with a non-code hole, H183/H193, and trailing
+                // non-code slots for writable-memory checks).
+                let slots = self.bounded_forward_slots(cb.table, cb.bound);
+                let (fwd_read, bwd_read) = {
+                    let st = self.scanned_tables.entry(cb.table).or_default();
+                    st.forward.extend(slots);
+                    st.forward.sort_unstable_by_key(|&(s, _)| s);
+                    st.forward.dedup_by_key(|(s, _)| *s);
+                    st.forward_read = st.forward_read.max(cb.bound);
+                    (st.forward_read, st.backward_read)
+                };
+                self.update_table_ranges(cb.table, fwd_read, bwd_read);
+                let complete =
+                    cb.is_call || (cb.direct_scale4 && self.is_readonly_range(cb.table, cb.bound));
                 if complete {
+                    self.bounded_table_len.insert(
+                        cb.ip,
+                        jump_table::BoundedJump {
+                            len: cb.bound,
+                            rel_base: None,
+                        },
+                    );
                     self.jump_table_of.insert(cb.ip, cb.table);
                 } else {
                     self.incomplete_jmp_tables.insert(cb.table);

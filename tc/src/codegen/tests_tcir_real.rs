@@ -64,6 +64,7 @@ fn lower_real(blocks_bytes: &[(u16, &[u8])]) -> ir::Region {
     let owner: BTreeMap<u32, u32> = addrs.iter().map(|&a| (a, entry)).collect();
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: vec![Func {
             entry,
             blocks: addrs,
@@ -188,6 +189,7 @@ fn real_mode_smc_aam_and_immediate() {
     let entry = BASE + 0x110;
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: vec![Func {
             entry,
             blocks: [entry].into_iter().collect(),
@@ -215,6 +217,7 @@ fn real_mode_refused_reports_every_instruction() {
     };
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: vec![Func {
             entry,
             blocks: [entry].into_iter().collect(),

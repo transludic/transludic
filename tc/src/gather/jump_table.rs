@@ -4,7 +4,7 @@
 //!   jmp [addr + eax*4]
 //! and this code scans the addresses found at addr to find the targets of the jmp.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::Traverse;
 use crate::Module;
@@ -20,6 +20,16 @@ pub(super) struct SeenTable {
     pub(super) slots_read: usize,
 }
 
+/// Per-jump proven unsigned index bound (same-block, verified cross-block, or 64-bit).
+/// Stored per dispatch instruction `ip` rather than per table so a bounded jump and an
+/// unbounded jump sharing a table never interfere in either discovery order (H192).
+#[derive(Clone, Copy)]
+pub(super) struct BoundedJump {
+    pub(super) len: usize,
+    /// `Some(base)` for 64-bit relative offset tables; `None` for 32-bit absolute tables.
+    pub(super) rel_base: Option<u32>,
+}
+
 /// Slots read during discovery for one jump/call table, kept separately by direction so
 /// adjacent back-to-back tables can be trimmed once every table in the module is known.
 #[derive(Default)]
@@ -28,8 +38,10 @@ pub(super) struct ScannedTable {
     pub(super) forward: Vec<(u32, u32)>,
     /// Backward `(slot_addr, target)` entries (`slot_addr < table`), descending by `slot_addr`.
     pub(super) backward: Vec<(u32, u32)>,
-    /// Same-block `known_len` that bounded the forward scan, if any.
-    pub(super) known_len: Option<usize>,
+    /// Total forward slots scanned (including leading/trailing non-code slots under `known_len`).
+    pub(super) forward_read: usize,
+    /// Total backward slots scanned.
+    pub(super) backward_read: usize,
 }
 
 impl<'a> Traverse<'a> {
@@ -38,18 +50,36 @@ impl<'a> Traverse<'a> {
     /// at run time, so a jump table there must not be trusted as a complete list of
     /// indirect-jump targets (H90).
     pub(super) fn is_readonly_table(&self, table: u32) -> bool {
+        self.is_readonly_span(table, None)
+    }
+
+    /// Like `is_readonly_table`, also requiring `[table, table + slots * 4)` to stay out of
+    /// writable sections (including leading/trailing non-code slots).
+    pub(super) fn is_readonly_range(&self, table: u32, slots: usize) -> bool {
+        let end = table.saturating_add((slots as u32).saturating_mul(4));
+        self.is_readonly_span(table, (slots > 0).then_some(table..end))
+    }
+
+    fn is_readonly_span(&self, table: u32, extra: Option<std::ops::Range<u32>>) -> bool {
         let Module::Windows(m) = self.module else {
             return false;
         };
         if m.writable.iter().any(|r| r.contains(&table)) {
             return false;
         }
+        let overlaps_writable = |range: &std::ops::Range<u32>| {
+            m.writable
+                .iter()
+                .any(|w| w.start < range.end && range.start < w.end)
+        };
+        if let Some(range) = extra
+            && overlaps_writable(&range)
+        {
+            return false;
+        }
         if let Some(ranges) = self.table_ranges.get(&table) {
             for range in ranges {
-                if m.writable
-                    .iter()
-                    .any(|w| w.start < range.end && range.start < w.end)
-                {
+                if overlaps_writable(range) {
                     return false;
                 }
             }
@@ -140,7 +170,7 @@ impl<'a> Traverse<'a> {
         // jmp [ecx*4 + table]` reaches table[-4..-1] — so look both ways when
         // no same-block unsigned bound proves the index is non-negative.
         let (forward, forward_read) = self.scan_jump_table_from(table, 1, known_len);
-        let (backward, _) = if known_len.is_none() {
+        let (backward, backward_read) = if known_len.is_none() {
             self.scan_jump_table_from(table, -1, None)
         } else {
             (Vec::new(), 0)
@@ -151,12 +181,12 @@ impl<'a> Traverse<'a> {
         }
         entry.slots_read = entry.slots_read.max(forward_read);
         let found = forward.len() + backward.len();
-        self.record_scanned_table(table, forward, backward, known_len);
+        self.record_scanned_table(table, forward, backward, forward_read, backward_read);
         found
     }
 
     /// Valid forward `(slot_addr, target)` pairs in the first `count` slots of `table`
-    /// (for a cross-block bound verified after all incoming branches are known, H103).
+    /// (for a proven same-block or verified cross-block bound, H103).
     pub(super) fn bounded_forward_slots(&self, table: u32, count: usize) -> Vec<(u32, u32)> {
         let code = self.module.code_memory();
         let mut out = Vec::new();
@@ -177,8 +207,7 @@ impl<'a> Traverse<'a> {
         out
     }
 
-    /// Valid forward targets in the first `count` slots of `table` (for a cross-block bound
-    /// verified after all incoming branches are known, H103).
+    /// Valid forward targets in the first `count` slots of `table`.
     pub(super) fn bounded_forward_targets(&self, table: u32, count: usize) -> Vec<u32> {
         self.bounded_forward_slots(table, count)
             .into_iter()
@@ -186,10 +215,44 @@ impl<'a> Traverse<'a> {
             .collect()
     }
 
+    /// Valid forward targets in the first `count` slots of a 64-bit relative offset table.
+    pub(super) fn bounded_rel_forward_targets(
+        &self,
+        table: u32,
+        base: u32,
+        count: usize,
+    ) -> Vec<u32> {
+        let code = self.module.code_memory();
+        let mut out = Vec::new();
+        let mut addr = table;
+        for _ in 0..count {
+            if addr as usize + 4 > self.mem.bytes.len() {
+                break;
+            }
+            let target = base.wrapping_add(self.mem.read::<u32>(addr));
+            if code.contains(&target) && self.is_case(target, true) {
+                out.push(target);
+            }
+            let Some(next) = addr.checked_add(4) else {
+                break;
+            };
+            addr = next;
+        }
+        out
+    }
+
+    /// Valid forward targets for a jump with proven bound `bj`.
+    pub(super) fn bounded_targets_for(&self, table: u32, bj: BoundedJump) -> Vec<u32> {
+        match bj.rel_base {
+            Some(base) => self.bounded_rel_forward_targets(table, base, bj.len),
+            None => self.bounded_forward_targets(table, bj.len),
+        }
+    }
+
     /// Read consecutive code pointers from `table`, stepping by `direction`
     /// entries. Without a known length, stops at the first value that isn't
     /// plausible code; with one, reads exactly that many and skips the rest.
-    /// Returns `(valid_targets_found, slots_read)`.
+    /// Returns `(valid_slots, slots_read)`, where each slot is `(slot_addr, target)`.
     fn scan_jump_table_from(
         &mut self,
         table: u32,
@@ -303,7 +366,7 @@ impl<'a> Traverse<'a> {
         entry.slots_read = entry.slots_read.max(read);
         self.log_skipped(table, &skipped);
         let found = forward.len();
-        self.record_scanned_table(table, forward, Vec::new(), known_len);
+        self.record_scanned_table(table, forward, Vec::new(), read, 0);
         found
     }
 
@@ -315,7 +378,8 @@ impl<'a> Traverse<'a> {
         table: u32,
         forward: Vec<(u32, u32)>,
         backward: Vec<(u32, u32)>,
-        known_len: Option<usize>,
+        forward_read: usize,
+        backward_read: usize,
     ) {
         let entry = self.scanned_tables.entry(table).or_default();
         if !forward.is_empty() {
@@ -330,22 +394,54 @@ impl<'a> Traverse<'a> {
                 .sort_unstable_by_key(|&(slot, _)| std::cmp::Reverse(slot));
             entry.backward.dedup_by_key(|(slot, _)| *slot);
         }
-        entry.known_len = match (entry.known_len, known_len) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        entry.forward_read = entry.forward_read.max(forward_read);
+        entry.backward_read = entry.backward_read.max(backward_read);
         let merged_fwd = entry.forward.clone();
         let merged_bwd = entry.backward.clone();
+        let fwd_read = entry.forward_read;
+        let bwd_read = entry.backward_read;
         self.apply_table_slots(table, &merged_fwd, &merged_bwd);
-        if let Some(ranges) = self.table_ranges.get(&table) {
-            // Mark the table as data so prologue scanning doesn't look inside it.
-            self.data_ranges.extend(ranges.iter().cloned());
+        self.update_table_ranges(table, fwd_read, bwd_read);
+        // Mark valid table slots as data so prologue scanning doesn't look inside them.
+        if let (Some(&(first, _)), Some(&(last, _))) = (merged_fwd.first(), merged_fwd.last()) {
+            self.data_ranges.push(first..last.saturating_add(4));
+        }
+        if let (Some(&(first, _)), Some(&(last, _))) = (merged_bwd.first(), merged_bwd.last()) {
+            self.data_ranges.push(last..first.saturating_add(4));
         }
     }
 
-    /// Populate `table_targets[table]` and `table_ranges[table]` from `forward` (ascending by
-    /// slot address) and `backward` (descending by slot address).
+    /// Record the full scanned byte spans of `table` (including leading and trailing non-code
+    /// slots read under a known length) so `is_readonly_table` checks every read slot against
+    /// writable sections.
+    pub(super) fn update_table_ranges(
+        &mut self,
+        table: u32,
+        forward_read: usize,
+        backward_read: usize,
+    ) {
+        let mut ranges = Vec::new();
+        if forward_read > 0 {
+            let end = table.saturating_add((forward_read as u32).saturating_mul(4));
+            if end > table {
+                ranges.push(table..end);
+            }
+        }
+        if backward_read > 0 {
+            let start = table.saturating_sub((backward_read as u32).saturating_mul(4));
+            if start < table {
+                ranges.push(start..table);
+            }
+        }
+        if ranges.is_empty() {
+            self.table_ranges.remove(&table);
+        } else {
+            self.table_ranges.insert(table, ranges);
+        }
+    }
+
+    /// Populate `table_targets[table]` from `forward` (ascending by slot address) and
+    /// `backward` (descending by slot address).
     fn apply_table_slots(&mut self, table: u32, forward: &[(u32, u32)], backward: &[(u32, u32)]) {
         let mut targets = Vec::with_capacity(forward.len() + backward.len());
         targets.extend(forward.iter().map(|&(_, target)| target));
@@ -355,108 +451,130 @@ impl<'a> Traverse<'a> {
         } else {
             self.table_targets.insert(table, targets);
         }
-
-        let mut ranges = Vec::new();
-        if let (Some(&(first, _)), Some(&(last, _))) = (forward.first(), forward.last()) {
-            ranges.push(first..last.saturating_add(4));
-        }
-        if let (Some(&(first, _)), Some(&(last, _))) = (backward.first(), backward.last()) {
-            ranges.push(last..first.saturating_add(4));
-        }
-        if ranges.is_empty() {
-            self.table_ranges.remove(&table);
-        } else {
-            self.table_ranges.insert(table, ranges);
-        }
     }
 
-    /// Trim entries where back-to-back jump tables bled into each other.
+    /// Trim entries where back-to-back unbounded jump tables are suspected to bleed into each
+    /// other, while NEVER claiming completeness for any jump whose target list was cut without
+    /// a proven bound (H181-H183, H190, H192, H193).
     ///
-    /// Compilers (notably VC 7.1) frequently emit switch tables immediately back-to-back
-    /// without padding. When a table is scanned unbounded (`known_len = None`), its forward
-    /// scan runs straight into the following table and the following table's backward scan
-    /// runs straight into the preceding table, inventing bogus CFG edges across switches.
-    ///
-    /// Once all tables in the module are discovered (independent of discovery order):
-    /// 1. Unbounded forward scans stop at the start of any other forward table.
-    /// 2. Forward tables stop scanning backward before entering any other forward table's
-    ///    trimmed forward range. Purely backward-indexed tables (e.g. MSVC `memcpy`
-    ///    `jmp [ecx*4 + table_end]` with no forward table at `table_end`) keep all of their
-    ///    backward entries.
+    /// Runs once after all discovery, block splitting, and cross-block bound resolution:
+    /// - Jumps with a proven bound (`bounded_table_len`) always use their exact `0..bound`
+    ///   forward slots and stay complete; they are never trimmed.
+    /// - For unbounded scans, forward slots stopping at another forward table (`other != table`,
+    ///   so a table with a leading non-code slot never trims itself, H183) and backward slots
+    ///   entering another forward table's range are split off as suspected bleed:
+    ///   1. The trimmed probable targets stay in `table_targets[table]` for fast intra-function
+    ///      dispatch (preventing cross-switch phantom loops and x87 depth mismatches).
+    ///   2. The table is marked in `trimmed_tables`, so every unbounded jump using it is marked
+    ///      in `incomplete_jumps` (preserving flags, registers, and x87 on the fallback exit to
+    ///      the runtime dispatcher, never treating it as unreachable `table_default`). Any real
+    ///      target split off (e.g. overlapping interior tables H181, biased bases H181, negative
+    ///      indices H182) is already discovered and dispatched cleanly at run time without
+    ///      polluting another function's `taken` set.
     pub(super) fn trim_adjacent_tables(&mut self) {
+        self.trimmed_tables.clear();
         if self.scanned_tables.len() < 2 {
             return;
         }
-        let is_forward_table = |st: &ScannedTable| {
-            st.forward.len() >= 2 || (st.known_len.is_some() && !st.forward.is_empty())
+        // Per-table maximum proven forward bound (from per-jump `bounded_table_len`).
+        let mut bounded_tables: HashMap<u32, usize> = HashMap::new();
+        for (&jmp, &table) in &self.jump_table_of {
+            if let Some(&bj) = self.bounded_table_len.get(&jmp) {
+                bounded_tables
+                    .entry(table)
+                    .and_modify(|m| *m = (*m).max(bj.len))
+                    .or_insert(bj.len);
+            }
+        }
+        let is_forward_table = |table: u32, st: &ScannedTable| {
+            st.forward.len() >= 2 || (bounded_tables.contains_key(&table) && !st.forward.is_empty())
         };
-        let forward_starts: HashSet<u32> = self
-            .scanned_tables
-            .values()
-            .filter(|st| is_forward_table(st))
-            .map(|st| st.forward[0].0)
-            .collect();
+        // Map each forward table's first valid slot -> owning table base(s), so a table with a
+        // leading non-code slot (first valid slot > table base) never trims against itself.
+        let mut forward_starts: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (&table, st) in &self.scanned_tables {
+            if is_forward_table(table, st) {
+                forward_starts
+                    .entry(st.forward[0].0)
+                    .or_default()
+                    .push(table);
+            }
+        }
 
-        // Step 1: truncate unbounded forward scans at the first slot that begins another
-        // forward table, and collect each forward table's trimmed forward byte range.
-        let mut trimmed_forwards: HashMap<u32, Vec<(u32, u32)>> =
+        // Step 1: truncate unbounded forward scans at the first slot > table that begins another
+        // forward table (`other != table`), and collect each forward table's forward byte range.
+        let mut trimmed_forwards: HashMap<u32, (Vec<(u32, u32)>, Vec<u32>)> =
             HashMap::with_capacity(self.scanned_tables.len());
         let mut forward_ranges: Vec<(u32, std::ops::Range<u32>)> = Vec::new();
         let mut trimmed_fwd = 0usize;
         for (&table, st) in &self.scanned_tables {
-            let fwd = if st.known_len.is_none() {
-                let mut out = Vec::with_capacity(st.forward.len());
-                for &(slot, target) in &st.forward {
-                    if slot > table && forward_starts.contains(&slot) {
-                        trimmed_fwd += st.forward.len() - out.len();
-                        break;
-                    }
-                    out.push((slot, target));
+            let mut out = Vec::with_capacity(st.forward.len());
+            let mut dropped = Vec::new();
+            for (idx, &(slot, target)) in st.forward.iter().enumerate() {
+                if slot > table
+                    && forward_starts
+                        .get(&slot)
+                        .is_some_and(|owners| owners.iter().any(|&o| o != table))
+                {
+                    dropped.extend(st.forward[idx..].iter().map(|&(_, t)| t));
+                    trimmed_fwd += st.forward.len() - idx;
+                    break;
                 }
-                out
-            } else {
-                st.forward.clone()
-            };
-            if is_forward_table(st)
-                && let (Some(&(first, _)), Some(&(last, _))) = (fwd.first(), fwd.last())
+                out.push((slot, target));
+            }
+            if let Some(&max_bound) = bounded_tables.get(&table) {
+                let end = table.saturating_add((max_bound as u32).saturating_mul(4));
+                if end > table {
+                    forward_ranges.push((table, table..end));
+                }
+            } else if is_forward_table(table, st)
+                && let (Some(&(first, _)), Some(&(last, _))) = (out.first(), out.last())
             {
                 forward_ranges.push((table, first..last.saturating_add(4)));
             }
-            trimmed_forwards.insert(table, fwd);
+            trimmed_forwards.insert(table, (out, dropped));
         }
 
         // Step 2: for every forward table, truncate backward entries before entering any
-        // other forward table's trimmed forward range.
+        // other forward table's forward range. Purely backward-indexed tables (e.g. MSVC
+        // `memcpy` `jmp [ecx*4 + table_end]` with no forward table at `table_end`) keep all
+        // of their backward entries.
         let mut trimmed_bwd = 0usize;
         let tables: Vec<u32> = self.scanned_tables.keys().copied().collect();
         for table in tables {
-            let fwd = trimmed_forwards.remove(&table).unwrap_or_default();
-            let bwd = {
+            let (fwd, fwd_dropped) = trimmed_forwards.remove(&table).unwrap_or_default();
+            let (bwd, bwd_dropped) = {
                 let st = &self.scanned_tables[&table];
-                if is_forward_table(st) {
+                if is_forward_table(table, st) {
                     let mut out = Vec::with_capacity(st.backward.len());
-                    for &(slot, target) in &st.backward {
+                    let mut dropped = Vec::new();
+                    for (idx, &(slot, target)) in st.backward.iter().enumerate() {
                         if forward_ranges
                             .iter()
                             .any(|(other, r)| *other != table && r.contains(&slot))
                         {
-                            trimmed_bwd += st.backward.len() - out.len();
+                            dropped.extend(st.backward[idx..].iter().map(|&(_, t)| t));
+                            trimmed_bwd += st.backward.len() - idx;
                             break;
                         }
                         out.push((slot, target));
                     }
-                    out
+                    (out, dropped)
                 } else {
-                    st.backward.clone()
+                    (st.backward.clone(), Vec::new())
                 }
             };
             self.apply_table_slots(table, &fwd, &bwd);
+            if !fwd_dropped.is_empty() || !bwd_dropped.is_empty() {
+                self.trimmed_tables.insert(table);
+            }
         }
 
         if trimmed_fwd > 0 || trimmed_bwd > 0 {
             log::debug!(
-                "jump tables: trimmed {trimmed_fwd} forward and {trimmed_bwd} backward bleed \
-                 entries across adjacent tables"
+                "jump tables: split {trimmed_fwd} forward and {trimmed_bwd} backward suspected \
+                 bleed entries across {} adjacent tables (marked incomplete for sound dispatch)",
+                self.trimmed_tables.len()
             );
         }
     }

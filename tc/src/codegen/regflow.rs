@@ -51,6 +51,7 @@ struct Summary {
 struct Module<'a> {
     blocks: &'a HashMap<u32, Block>,
     jump_targets: &'a HashMap<u32, Vec<u32>>,
+    incomplete_jumps: &'a std::collections::HashSet<u32>,
     sums: HashMap<u32, Summary>,
     abi: bool,
     /// Take an unknown callee's stack cleanup to be the arguments pushed for it (as the
@@ -144,7 +145,7 @@ impl<'a> Module<'a> {
     where
         'a: 'f,
     {
-        Cfg::new(f, self.blocks, self.jump_targets)
+        Cfg::new(f, self.blocks, self.jump_targets).with_incomplete(self.incomplete_jumps)
     }
 }
 
@@ -332,7 +333,8 @@ impl<'a> Stack<'_, 'a> {
             }
             let last = code.last().unwrap();
             if last.iced.flow_control() == FlowControl::IndirectBranch
-                && !cfg.jump_targets.contains_key(&last.ip.to_addr())
+                && (!cfg.jump_targets.contains_key(&last.ip.to_addr())
+                    || cfg.is_incomplete_jump(last.ip.to_addr()))
             {
                 clobbers |= ALL & !s.orig | self.m.unknown().clobbers;
                 exits.push(None);
@@ -450,7 +452,8 @@ impl Analysis for Live<'_, '_> {
             *live |= self.boundary;
         }
         if last.iced.flow_control() == FlowControl::IndirectBranch
-            && !cfg.jump_targets.contains_key(&last.ip.to_addr())
+            && (!cfg.jump_targets.contains_key(&last.ip.to_addr())
+                || cfg.is_incomplete_jump(last.ip.to_addr()))
         {
             *live |= self.boundary | self.m.unknown().inputs;
         }
@@ -520,6 +523,7 @@ pub fn summaries(
     let mut m = Module {
         blocks,
         jump_targets: &part.jump_targets,
+        incomplete_jumps: &part.incomplete_jumps,
         sums: HashMap::new(),
         abi: false,
         guess,
@@ -606,6 +610,7 @@ pub fn stats(part: &Partition, blocks: &HashMap<u32, Block>) {
         let mut m = Module {
             blocks,
             jump_targets: &part.jump_targets,
+            incomplete_jumps: &part.incomplete_jumps,
             sums: HashMap::new(),
             abi,
             guess: abi,

@@ -409,7 +409,9 @@ impl<'a> Reads<'a> {
                 CallTarget::Builtin(_) => Callee::Open,
             };
         }
-        if let Some(ts) = self.part.jump_targets.get(&call.ip.to_addr())
+        let at = call.ip.to_addr();
+        if !self.part.incomplete_jumps.contains(&at)
+            && let Some(ts) = self.part.jump_targets.get(&at)
             && !ts.is_empty()
         {
             let mut code = Vec::with_capacity(ts.len());

@@ -3167,7 +3167,7 @@ impl Walk<'_> {
                     out.siblings.push(t);
                 }
                 _ if Self::pops(x, ops) => out.flag_use(FlagUse::Pass, word, Why::FlagReturned),
-                _ if self.opt.table_side && Self::table_default(ops, x.pc) => {}
+                _ if self.opt.table_side && Self::table_default(x, ops) => {}
                 // An indirect jump, perhaps to a sibling.
                 _ => out.flag_use(FlagUse::Read, word, Why::IndirectJump),
             },
@@ -3187,7 +3187,7 @@ impl Walk<'_> {
                         out.flag_use(FlagUse::Read, word & said, Why::TailNotLowered(t))
                     }
                 },
-                _ if self.opt.table_side && Self::table_default(ops, x.pc) => {}
+                _ if self.opt.table_side && Self::table_default(x, ops) => {}
                 _ if self.opt.pointer_tails
                     && (self.outside)(x.at).is_none()
                     && vals.at(x.state[ESP]) == Av::Entry(ESP as u8, 0) =>
@@ -3282,7 +3282,7 @@ impl Walk<'_> {
             EXIT_JUMP | EXIT_NEXT => {
                 let target = match vals.at(x.pc) {
                     Av::Const(t) => Some(t),
-                    _ if self.opt.table_side && Self::table_default(ops, x.pc) => return,
+                    _ if self.opt.table_side && Self::table_default(x, ops) => return,
                     _ => None,
                 };
                 let st = self.x87_after(target, x.at, st, out);
@@ -3298,15 +3298,20 @@ impl Walk<'_> {
         }
     }
 
-    /// The exit is a jump table's arm for an address that isn't in the table: its block
-    /// branched on the same address being one of the table's (front.rs `End::JmpInd`).
-    fn table_default(ops: &[Op], pc: V) -> bool {
+    /// The exit is a complete jump table's arm for an address that isn't in the table: its block
+    /// branched on the same address being one of the table's (front.rs `End::JmpInd`). Returns
+    /// `false` when the table is marked incomplete (`x.incomplete`), because the default exit is
+    /// then a live runtime path to the dispatcher.
+    fn table_default(x: &Exit, ops: &[Op]) -> bool {
+        if x.incomplete {
+            return false;
+        }
         ops.iter().any(|op| {
             let Op::BrIf(c, Target::Block(_)) = op else {
                 return false;
             };
-            matches!(ops.get(*c as usize), Some(Op::Bin(Bin::Eq, x, k))
-                if *x == pc && matches!(ops.get(*k as usize), Some(Op::Const(_))))
+            matches!(ops.get(*c as usize), Some(Op::Bin(Bin::Eq, v, k))
+                if *v == x.pc && matches!(ops.get(*k as usize), Some(Op::Const(_))))
         })
     }
 
@@ -3331,7 +3336,7 @@ impl Walk<'_> {
             EXIT_JUMP | EXIT_NEXT => {
                 let target = match pc {
                     Av::Const(t) => Some(t),
-                    _ if self.opt.table_side && Self::table_default(ops, x.pc) => {
+                    _ if self.opt.table_side && Self::table_default(x, ops) => {
                         for l in srcs {
                             out.uses[SIDE].part(l, !0);
                         }
@@ -3412,7 +3417,7 @@ impl Walk<'_> {
                     Av::Const(_) if matches!(x.kind, EXIT_RET | EXIT_CHUNK) => return,
                     Av::Const(t) => Some(t),
                     _ if x.kind == EXIT_RET && Self::pops(x, ops) => return,
-                    _ if self.opt.table_side && Self::table_default(ops, x.pc) => return,
+                    _ if self.opt.table_side && Self::table_default(x, ops) => return,
                     _ => None,
                 };
                 out.sites.push(jump(target));
@@ -3457,7 +3462,7 @@ impl Walk<'_> {
             EXIT_JUMP | EXIT_NEXT => {
                 out.reads |= read_bit(pc);
                 let Av::Const(t) = pc else {
-                    if self.opt.table_side && Self::table_default(ops, x.pc) {
+                    if self.opt.table_side && Self::table_default(x, ops) {
                         out.counts.side_table += 1;
                     } else {
                         out.sites.push(jump(None));

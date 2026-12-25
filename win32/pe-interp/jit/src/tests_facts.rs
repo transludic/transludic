@@ -824,6 +824,45 @@ fn jump_table() {
     assert_eq!(facts(&r, lost).funcs[&F].lost(), Some(Why::IndirectJump));
 }
 
+/// H181/H182: an incomplete jump table (marked via `with_incomplete_jumps`) preserves flags on
+/// its fallback exit and is NOT treated as an unreachable `table_default` by `facts`.
+#[test]
+fn incomplete_jump_table_is_not_table_default() {
+    let body: Body = |a| {
+        a.cmp(eax, 1u32)?;
+        a.jmp(dword_ptr(eax * 4 + 0x5000))?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.mov(eax, 2u32)?;
+        a.ret()
+    };
+    let at = ips(F, body);
+    let arms = [at[2], at[4]];
+    let r = [region_with(F, body, &arms, |f| {
+        f.with_jumps(HashMap::from([(at[1], arms.to_vec())]))
+            .with_incomplete_jumps(HashSet::from([at[1]]))
+    })];
+    let fallback = r[0]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .find_map(|op| match op {
+            crate::ir::Op::Br(crate::ir::Target::Out(x)) if x.incomplete => Some(x),
+            _ => None,
+        })
+        .expect("incomplete jump must mark its fallback exit incomplete");
+    assert_ne!(
+        fallback.flags, 0,
+        "incomplete jump fallback must keep arithmetic flags live"
+    );
+    let f = &facts(&r, STRICT).funcs[&F];
+    assert_eq!(
+        f.counts.side_table, 0,
+        "incomplete jump fallback must not be treated as table_default"
+    );
+    assert_eq!(f.lost(), Some(Why::IndirectJump));
+}
+
 /// A table's target that is another function: the jump to it is a tail call of that function,
 /// not the way out the table never takes.
 #[test]

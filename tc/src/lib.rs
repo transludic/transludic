@@ -309,6 +309,9 @@ pub struct State {
     pub report: gather::Report,
     /// Switch dispatch: jmp instruction address -> the blocks its jump table targets.
     pub jump_targets: HashMap<u32, Vec<u32>>,
+    /// Jump-table dispatches in `jump_targets` whose target list is incomplete (trimmed against
+    /// a suspected neighbour): their fallback exit to the dispatcher is reachable (H181/H182).
+    pub incomplete_jumps: HashSet<u32>,
     /// tc --layout: the program this module is part of, and which module it is.
     pub layout: Option<(layout::Layout, usize)>,
     /// Blocks that must start functions, though code also falls or jumps into them (discovery's
@@ -378,6 +381,7 @@ impl Default for State {
             blocks: Default::default(),
             report: Default::default(),
             jump_targets: Default::default(),
+            incomplete_jumps: Default::default(),
             layout: None,
             entries: Default::default(),
             ir_steps: None,
@@ -703,13 +707,15 @@ impl State {
     }
 
     pub fn gather(&mut self, gather: Gather) {
-        let (blocks, report, jump_targets, entries, resolved, taken) = gather.run(self);
+        let (blocks, report, jump_targets, incomplete_jumps, entries, resolved, taken) =
+            gather.run(self);
         self.entries = entries;
         self.taken = taken;
         self.resolved_indirect = resolved;
         self.blocks = blocks;
         self.report = report;
         self.jump_targets = jump_targets;
+        self.incomplete_jumps = incomplete_jumps;
     }
 
     /// tc --report-indirect: write `<out>/indirect.txt`, the indirect calls and jumps whose

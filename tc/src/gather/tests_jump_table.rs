@@ -1072,10 +1072,9 @@ fn h157_split_block_clears_stale_table_on_plain_indirect_call() {
     for t in cases2 {
         table2.extend(t.to_le_bytes());
     }
-    // 1000: test edx, edx; jz 0x1010; jmp 0x1018
+    // 1000: test edx, edx; jz 0x1010; jmp 0x1020
     // 1010: mov eax, [ecx*4 + 0x1100] (8b 04 8d 00 11 00 00) -> 7 bytes, so L = 0x1017
     // 1017: call eax (ff d0); ret (c3)
-    // 1018: wait — put the arbitrary-eax path at 0x1020:
     // 1020: mov eax, [0x5000] (a1 00 50 00 00); jmp 0x1017 (eb f0)
     let chunks: Vec<(u32, &[u8])> = vec![
         (0x1000, &[0x85, 0xd2, 0x74, 0x0c, 0xeb, 0x1a]),
@@ -1552,5 +1551,327 @@ fn x64_adjacent_unbounded_rel_tables_do_not_bleed() {
             Some(&cases2[..]),
             "x64 order {entries:x?}: T2 targets"
         );
+        assert!(
+            state.incomplete_jumps.contains(&0x100e),
+            "x64 order {entries:x?}: unbounded trimmed T1 must be marked incomplete"
+        );
     }
+}
+
+/// H181 (overlapping interior table): `jmp [eax*4 + T]` (8 cases) beside `jmp [ecx*4 + T + 8]`.
+/// When bounded, `T` keeps all 8 cases and stays complete; when unbounded, suspected trimming at
+/// `T + 8` MUST mark the jump incomplete (never silently dropping cases 2..8 under a complete
+/// list) while still discovering all 8 case blocks, in both orders of discovery.
+#[test]
+fn h181_overlapping_interior_table_both_orders() {
+    let cases8: [u32; 8] = [
+        0x1040, 0x1048, 0x1050, 0x1058, 0x1060, 0x1068, 0x1070, 0x1078,
+    ];
+    let mut table8 = Vec::new();
+    for t in cases8 {
+        table8.extend(t.to_le_bytes());
+    }
+    let case_body: &[u8] = &[0x40, 0xc3];
+    let disp_inner: &[u8] = &[0xff, 0x24, 0x8d, 0x08, 0x11, 0, 0]; // jmp [ecx*4 + 0x1108]
+
+    // 1. Unbounded outer jump at 0x1000 beside interior jump at 0x1020.
+    let disp_outer_unb: &[u8] = &[0xff, 0x24, 0x85, 0x00, 0x11, 0, 0];
+    for entries in [[0x1000, 0x1020], [0x1020, 0x1000]] {
+        let mut chunks: Vec<(u32, &[u8])> = vec![
+            (0x1000, disp_outer_unb),
+            (0x1020, disp_inner),
+            (0x1100, &table8),
+        ];
+        for c in cases8 {
+            chunks.push((c, case_body));
+        }
+        let (state, _) = discover(module(0x1000..0x3000, &chunks), &entries, &[]);
+        for c in cases8 {
+            assert!(
+                state.blocks.contains_key(&c),
+                "H181a unbounded order {entries:x?}: case {c:#x} must be discovered"
+            );
+        }
+        assert!(
+            state.incomplete_jumps.contains(&0x1000),
+            "H181a unbounded order {entries:x?}: trimmed outer switch must be marked incomplete"
+        );
+        assert!(
+            state.incomplete_jumps.contains(&0x1020),
+            "H181a unbounded order {entries:x?}: trimmed interior switch must be marked incomplete"
+        );
+    }
+
+    // 2. Bounded outer jump (`and eax, 7; jmp [eax*4 + 0x1100]`) beside interior jump at 0x1020.
+    let disp_outer_bnd: &[u8] = &[0x83, 0xe0, 0x07, 0xff, 0x24, 0x85, 0x00, 0x11, 0, 0];
+    for entries in [[0x1000, 0x1020], [0x1020, 0x1000]] {
+        let mut chunks: Vec<(u32, &[u8])> = vec![
+            (0x1000, disp_outer_bnd),
+            (0x1020, disp_inner),
+            (0x1100, &table8),
+        ];
+        for c in cases8 {
+            chunks.push((c, case_body));
+        }
+        let (state, _) = discover(module(0x1000..0x3000, &chunks), &entries, &[]);
+        assert_eq!(
+            state.jump_targets.get(&0x1003).map(Vec::as_slice),
+            Some(&cases8[..]),
+            "H181a bounded order {entries:x?}: proven bound must keep all 8 cases"
+        );
+        assert!(
+            !state.incomplete_jumps.contains(&0x1003),
+            "H181a bounded order {entries:x?}: proven bound must remain complete"
+        );
+    }
+}
+
+/// H181 (biased base `T2 - 4` right behind `T1`): when a 1-based table `T2 - 4` starts at `T1`'s
+/// last slot, a bounded `T1` keeps all of its cases complete, while an unbounded `T1` trimmed at
+/// `T2 - 4` MUST be marked incomplete (so the last case dispatches safely) in both orders.
+#[test]
+fn h181_biased_base_behind_table_both_orders() {
+    let cases1: [u32; 4] = [0x1040, 0x1048, 0x1050, 0x1058];
+    let cases2: [u32; 3] = [0x1060, 0x1068, 0x1070];
+    let mut tables = Vec::new();
+    for t in cases1.into_iter().chain(cases2) {
+        tables.extend(t.to_le_bytes());
+    }
+    let case_body: &[u8] = &[0x40, 0xc3];
+    // T1 = 0x1100..0x1110, T2 = 0x1110..0x111c; biased base T2 - 4 = 0x110c (T1's last slot).
+    let disp_biased: &[u8] = &[0xff, 0x24, 0x8d, 0x0c, 0x11, 0, 0];
+
+    // 1. Unbounded T1.
+    let disp1_unb: &[u8] = &[0xff, 0x24, 0x85, 0x00, 0x11, 0, 0];
+    for entries in [[0x1000, 0x1020], [0x1020, 0x1000]] {
+        let mut chunks: Vec<(u32, &[u8])> = vec![
+            (0x1000, disp1_unb),
+            (0x1020, disp_biased),
+            (0x1100, &tables),
+        ];
+        for c in cases1.into_iter().chain(cases2) {
+            chunks.push((c, case_body));
+        }
+        let (state, _) = discover(module(0x1000..0x3000, &chunks), &entries, &[]);
+        assert!(
+            state.blocks.contains_key(&cases1[3]),
+            "H181b unbounded order {entries:x?}: T1's last case must be discovered"
+        );
+        assert!(
+            state.incomplete_jumps.contains(&0x1000),
+            "H181b unbounded order {entries:x?}: trimmed T1 must be marked incomplete"
+        );
+    }
+
+    // 2. Bounded T1 (`and eax, 3; jmp [eax*4 + 0x1100]`).
+    let disp1_bnd: &[u8] = &[0x83, 0xe0, 0x03, 0xff, 0x24, 0x85, 0x00, 0x11, 0, 0];
+    for entries in [[0x1000, 0x1020], [0x1020, 0x1000]] {
+        let mut chunks: Vec<(u32, &[u8])> = vec![
+            (0x1000, disp1_bnd),
+            (0x1020, disp_biased),
+            (0x1100, &tables),
+        ];
+        for c in cases1.into_iter().chain(cases2) {
+            chunks.push((c, case_body));
+        }
+        let (state, _) = discover(module(0x1000..0x3000, &chunks), &entries, &[]);
+        assert_eq!(
+            state.jump_targets.get(&0x1003).map(Vec::as_slice),
+            Some(&cases1[..]),
+            "H181b bounded order {entries:x?}: bounded T1 must keep all 4 cases"
+        );
+        assert!(
+            !state.incomplete_jumps.contains(&0x1003),
+            "H181b bounded order {entries:x?}: bounded T1 must remain complete"
+        );
+    }
+}
+
+/// H182 (negative index behind adjacent table): `sub ecx, 4; jmp [ecx*4 + T2]` with `T1` right
+/// before `T2` and valid forward cases at `T2`. All real targets in `T1` stay discovered, and
+/// `T2`'s jump is marked incomplete whenever its backward slots were trimmed against `T1`, in
+/// both orders of discovery.
+#[test]
+fn h182_negative_index_after_adjacent_table_both_orders() {
+    let cases1: [u32; 4] = [0x1040, 0x1048, 0x1050, 0x1058];
+    let cases2: [u32; 4] = [0x1060, 0x1068, 0x1070, 0x1078];
+    let mut tables = Vec::new();
+    for t in cases1.into_iter().chain(cases2) {
+        tables.extend(t.to_le_bytes());
+    }
+    let case_body: &[u8] = &[0x40, 0xc3];
+    // 0x1000: and eax, 3; jmp [eax*4 + 0x1100]  (T1 = 0x1100..0x1110)
+    let disp1: &[u8] = &[0x83, 0xe0, 0x03, 0xff, 0x24, 0x85, 0x00, 0x11, 0, 0];
+    // 0x1020: sub ecx, 4; jmp [ecx*4 + 0x1110]  (T2 = 0x1110..0x1120; negative index reads T1)
+    let disp2: &[u8] = &[0x83, 0xe9, 0x04, 0xff, 0x24, 0x8d, 0x10, 0x11, 0, 0];
+
+    for entries in [[0x1000, 0x1020], [0x1020, 0x1000]] {
+        let mut chunks: Vec<(u32, &[u8])> =
+            vec![(0x1000, disp1), (0x1020, disp2), (0x1100, &tables)];
+        for c in cases1.into_iter().chain(cases2) {
+            chunks.push((c, case_body));
+        }
+        let (state, _) = discover(module(0x1000..0x3000, &chunks), &entries, &[]);
+        for c in cases1.into_iter().chain(cases2) {
+            assert!(
+                state.blocks.contains_key(&c),
+                "H182 order {entries:x?}: case {c:#x} must be discovered"
+            );
+        }
+        assert!(
+            !state.incomplete_jumps.contains(&0x1003),
+            "H182 order {entries:x?}: bounded T1 stays complete"
+        );
+        assert!(
+            state.incomplete_jumps.contains(&0x1023),
+            "H182 order {entries:x?}: trimmed negative-index jump at T2 must be marked incomplete"
+        );
+    }
+}
+
+/// H183 + H193 (leading non-code slot `{0, C1..C4}` with verified cross-block bound):
+/// `T1 = {0, C1..C4}` must NEVER be emptied by trimming against its own first valid slot `T1+4`
+/// (H183), and after cross-block bound resolution runs before trimming, `T1` stops an adjacent
+/// unbounded `T2` from bleeding backward into `C1..C4` (H193), in both orders of discovery.
+#[test]
+fn h183_h193_leading_non_code_slot_table_both_orders() {
+    let cases1: [u32; 4] = [0x1050, 0x1058, 0x1060, 0x1068];
+    let cases2: [u32; 2] = [0x1070, 0x1078];
+    let mut tables = Vec::new();
+    tables.extend(0u32.to_le_bytes()); // slot 0: non-code hole at 0x1100
+    for t in cases1.into_iter().chain(cases2) {
+        tables.extend(t.to_le_bytes());
+    }
+    let case_body: &[u8] = &[0x40, 0xc3];
+    // 0x1000: cmp eax, 4; ja 0x1040 -> fallthrough 0x1005: jmp [eax*4 + 0x1100] (cross-block bound 5)
+    let disp1: &[u8] = &[
+        0x83, 0xf8, 0x04, 0x77, 0x3b, 0xff, 0x24, 0x85, 0x00, 0x11, 0, 0,
+    ];
+    // 0x1030: unbounded jmp [ecx*4 + 0x1114] immediately behind T1 (0x1100..0x1114)
+    let disp2: &[u8] = &[0xff, 0x24, 0x8d, 0x14, 0x11, 0, 0];
+
+    for entries in [[0x1000, 0x1030], [0x1030, 0x1000]] {
+        let mut chunks: Vec<(u32, &[u8])> = vec![
+            (0x1000, disp1),
+            (0x1030, disp2),
+            (0x1040, &[0xc3]),
+            (0x1100, &tables),
+        ];
+        for c in cases1.into_iter().chain(cases2) {
+            chunks.push((c, case_body));
+        }
+        let (state, _) = discover(module(0x1000..0x3000, &chunks), &entries, &[]);
+        assert_eq!(
+            state.jump_targets.get(&0x1005).map(Vec::as_slice),
+            Some(&cases1[..]),
+            "H183 order {entries:x?}: leading-hole table with verified bound must keep C1..C4"
+        );
+        assert!(
+            !state.incomplete_jumps.contains(&0x1005),
+            "H183 order {entries:x?}: verified cross-block bound must stay complete"
+        );
+        assert_eq!(
+            state.jump_targets.get(&0x1030).map(Vec::as_slice),
+            Some(&cases2[..]),
+            "H193 order {entries:x?}: T2 must not bleed backward into T1's C1..C4"
+        );
+        assert!(
+            state.incomplete_jumps.contains(&0x1030),
+            "H193 order {entries:x?}: trimmed unbounded T2 must be marked incomplete"
+        );
+    }
+}
+
+/// H192: when a bounded jump and an unbounded jump share `T1` immediately before `T2`, the
+/// bounded jump stays complete with its exact targets and the unbounded jump is trimmed and
+/// marked incomplete, identically in every discovery order.
+#[test]
+fn h192_shared_table_bounded_and_unbounded_order_independent() {
+    let cases1: [u32; 3] = [0x1050, 0x1058, 0x1060];
+    let cases2: [u32; 3] = [0x1070, 0x1078, 0x1080];
+    let mut tables = Vec::new();
+    for t in cases1.into_iter().chain(cases2) {
+        tables.extend(t.to_le_bytes());
+    }
+    let case_body: &[u8] = &[0x40, 0xc3];
+    // 0x1000: cmp eax, 2; ja 0x1040 -> 0x1005: jmp [eax*4 + 0x1100] (bounded 3)
+    let disp1_bnd: &[u8] = &[
+        0x83, 0xf8, 0x02, 0x77, 0x3b, 0xff, 0x24, 0x85, 0x00, 0x11, 0, 0,
+    ];
+    // 0x1018: jmp [ecx*4 + 0x1100] (unbounded on same T1)
+    let disp1_unb: &[u8] = &[0xff, 0x24, 0x8d, 0x00, 0x11, 0, 0];
+    // 0x1028: jmp [edx*4 + 0x110c] (T2)
+    let disp2: &[u8] = &[0xff, 0x24, 0x95, 0x0c, 0x11, 0, 0];
+
+    for entries in [
+        [0x1000, 0x1018, 0x1028],
+        [0x1018, 0x1000, 0x1028],
+        [0x1028, 0x1018, 0x1000],
+    ] {
+        let mut chunks: Vec<(u32, &[u8])> = vec![
+            (0x1000, disp1_bnd),
+            (0x1018, disp1_unb),
+            (0x1028, disp2),
+            (0x1040, &[0xc3]),
+            (0x1100, &tables),
+        ];
+        for c in cases1.into_iter().chain(cases2) {
+            chunks.push((c, case_body));
+        }
+        let (state, _) = discover(module(0x1000..0x3000, &chunks), &entries, &[]);
+        assert_eq!(
+            state.jump_targets.get(&0x1005).map(Vec::as_slice),
+            Some(&cases1[..]),
+            "H192 order {entries:x?}: bounded jump keeps exact T1"
+        );
+        assert!(
+            !state.incomplete_jumps.contains(&0x1005),
+            "H192 order {entries:x?}: bounded jump stays complete"
+        );
+        assert_eq!(
+            state.jump_targets.get(&0x1018).map(Vec::as_slice),
+            Some(&cases1[..]),
+            "H192 order {entries:x?}: unbounded jump on T1 stops at T2"
+        );
+        assert!(
+            state.incomplete_jumps.contains(&0x1018),
+            "H192 order {entries:x?}: unbounded jump on T1 is marked incomplete"
+        );
+    }
+}
+
+/// Trailing non-code slots read under a known length that extend into a writable section must
+/// disqualify the table from being treated as a complete read-only jump table (`jump_table.rs`).
+#[test]
+fn writable_trailing_non_code_slots_rejected_as_incomplete() {
+    let cases2: [u32; 2] = [0x1040, 0x1048];
+    let mut table4 = Vec::new();
+    for t in cases2 {
+        table4.extend(t.to_le_bytes());
+    }
+    table4.extend(0u32.to_le_bytes());
+    table4.extend(0u32.to_le_bytes());
+
+    // 0x1000: and eax, 3; jmp [eax*4 + 0x1ff8] -> slots 0..2 in RO 0x1ff8..0x2000,
+    // slots 2..4 (non-code 0s) in writable 0x2000..0x2008.
+    let disp: &[u8] = &[0x83, 0xe0, 0x03, 0xff, 0x24, 0x85, 0xf8, 0x1f, 0, 0];
+    let mut state = module(
+        0x1000..0x2000,
+        &[
+            (0x1000, disp),
+            (0x1040, &[0x40, 0xc3]),
+            (0x1048, &[0x40, 0xc3]),
+        ],
+    );
+    state.mem.reserve("data".into(), 0x2000, 0x1000);
+    state.mem.write_bytes(0x1ff8, &table4);
+    let crate::Module::Windows(m) = &mut state.module else {
+        unreachable!()
+    };
+    m.writable.push(0x2000..0x3000);
+    let (state, _) = discover(state, &[0x1000], &[]);
+    assert!(
+        !state.jump_targets.contains_key(&0x1003),
+        "table whose trailing non-code slots lie in writable memory must not count as complete"
+    );
 }

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 fn partition(funcs: &[(u32, &[u32])]) -> Partition {
     Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: funcs
             .iter()
             .map(|&(entry, b)| Func {

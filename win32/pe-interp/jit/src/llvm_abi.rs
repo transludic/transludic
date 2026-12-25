@@ -236,6 +236,7 @@ mod tests {
                 frame: 0,
                 next: 0,
                 flags: u32::MAX,
+                incomplete: false,
                 state,
             })),
         ]);
@@ -301,6 +302,7 @@ mod tests {
             frame: 0,
             next: 0,
             flags: u32::MAX,
+            incomplete: false,
             state,
         })));
         let mut r = Region {

@@ -39,7 +39,7 @@
 //!   the chunks of a split function (which share the whole function's plan). Functions
 //!   that don't analyze cleanly keep using ctx.cpu.fpu.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced_x86::{FlowControl, Mnemonic, OpKind};
 
@@ -59,6 +59,9 @@ pub struct Func {
 
 pub struct Partition {
     pub jump_targets: HashMap<u32, Vec<u32>>,
+    /// Jump-table dispatches in `jump_targets` whose target list is incomplete (trimmed against
+    /// a suspected neighbour): their fallback exit to the dispatcher is reachable (H181/H182).
+    pub incomplete_jumps: HashSet<u32>,
     pub funcs: Vec<Func>,
     /// block address -> entry of the function that dispatch uses for it
     pub owner: BTreeMap<u32, u32>,
@@ -390,6 +393,7 @@ pub(super) fn partition_selected(
     }
     Partition {
         jump_targets: jump_targets.clone(),
+        incomplete_jumps: HashSet::new(),
         funcs,
         owner,
         emitted_blocks,
@@ -1708,7 +1712,9 @@ impl Analysis for FpuDepth<'_> {
                     self.ret = Some(d.max(0) as usize);
                 }
                 FlowControl::IndirectBranch
-                    if d != 0 && !part.jump_targets.contains_key(&instr.ip.to_addr()) =>
+                    if d != 0
+                        && (!part.jump_targets.contains_key(&instr.ip.to_addr())
+                            || part.incomplete_jumps.contains(&instr.ip.to_addr())) =>
                 {
                     return Err(reject(
                         cfg,
@@ -1965,14 +1971,14 @@ pub fn flags_live_in_calls(
     if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
         return (HashMap::new(), Default::default(), false);
     }
-    super::flaglive::live_in_calls(&Cfg::new(f, blocks, &part.jump_targets), mode)
+    super::flaglive::live_in_calls(&Cfg::for_part(f, blocks, part), mode)
 }
 
 fn flags_live_in(f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, u32> {
     if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
         return HashMap::new();
     }
-    super::flaglive::live_in(&Cfg::new(f, blocks, &part.jump_targets))
+    super::flaglive::live_in(&Cfg::for_part(f, blocks, part))
 }
 
 struct FnMode {

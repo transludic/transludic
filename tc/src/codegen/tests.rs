@@ -364,6 +364,7 @@ fn funcs_map() {
     blocks.insert(0x1007, block(0x1007, &[0xc2, 0x08, 0x00]));
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: vec![super::func::Func {
             entry: 0x1000,
             blocks: BTreeSet::from([0x1000, 0x1007]),
@@ -557,6 +558,7 @@ fn cold_functions_closure() {
     let entries = [0x1000, 0x1010, 0x1020, 0x1030, 0x1040];
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: entries
             .iter()
             .map(|&e| super::func::Func {

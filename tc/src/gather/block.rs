@@ -1156,8 +1156,15 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     // regflow/func/kept). Indirect calls still record their table in
                     // `jump_table_of` so callflags + discovery see them.
                     let complete = ft.is_call
-                        || (ft.direct_scale4 && self.traverse.is_readonly_table(ft.table));
+                        || (ft.direct_scale4 && self.traverse.is_readonly_range(ft.table, count));
                     if complete {
+                        self.traverse.bounded_table_len.insert(
+                            ft.ip,
+                            super::jump_table::BoundedJump {
+                                len: count,
+                                rel_base: None,
+                            },
+                        );
                         self.traverse.jump_table_of.insert(ft.ip, ft.table);
                     } else {
                         self.traverse.incomplete_jmp_tables.insert(ft.table);
@@ -1198,6 +1205,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         }
         let case_state64 = self.is64().then(|| self.state.consts_only());
         for (jmp, table, base, count) in std::mem::take(&mut self.found_rel_tables) {
+            self.traverse.clear_jump_dispatch(jmp);
             let n = self.traverse.scan_rel_jump_table(
                 table,
                 base,
@@ -1205,7 +1213,20 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 case_state64.as_ref().unwrap(),
             );
             log::info!("jump table at {table:08x} (offsets from {base:08x}): {n} entries");
-            if self.traverse.is_readonly_table(table) {
+            let readonly = match count {
+                Some(k) => self.traverse.is_readonly_range(table, k),
+                None => self.traverse.is_readonly_table(table),
+            };
+            if readonly {
+                if let Some(k) = count {
+                    self.traverse.bounded_table_len.insert(
+                        jmp,
+                        super::jump_table::BoundedJump {
+                            len: k,
+                            rel_base: Some(base),
+                        },
+                    );
+                }
                 self.traverse.jump_table_of.insert(jmp, table);
             } else {
                 self.traverse.incomplete_jmp_tables.insert(table);

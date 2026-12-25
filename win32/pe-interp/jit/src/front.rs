@@ -149,6 +149,10 @@ pub struct Formed {
     /// tc: the known targets of a jump-table `jmp` (by its address); its block branches to
     /// those that are blocks of the function, and any other address leaves with `EXIT_JUMP`.
     jumps: HashMap<u32, Vec<u32>>,
+    /// tc: indirect jumps in `jumps` whose target list is incomplete (trimmed against a
+    /// suspected neighbour or with unkept cross-function targets routed to the dispatcher):
+    /// the fallback exit is reachable and must keep all flags/regs/x87 (`Exit::incomplete`).
+    incomplete_jumps: HashSet<u32>,
     /// tc: the loop heads with a spin check (`ir::Op::Spin`), true for every time round.
     spins: HashMap<u32, bool>,
     /// tc: the loop heads with a loop barrier (`ir::Op::Barrier`).
@@ -602,10 +606,11 @@ impl Formed {
             // targets). A target another chunk or function has still reads them. Also a tail
             // jump through a pointer at entry ESP or into a Windows import.
             End::JmpInd
-                if self
-                    .jumps
-                    .get(&l.ip32())
-                    .is_some_and(|ts| ts.iter().all(|&t| self.block_of(t, 0).is_some()))
+                if !self.incomplete_jumps.contains(&l.ip32())
+                    && self
+                        .jumps
+                        .get(&l.ip32())
+                        .is_some_and(|ts| ts.iter().all(|&t| self.block_of(t, 0).is_some()))
                     || tail_jumps.contains(&l.ip32()) =>
             {
                 0
@@ -732,6 +737,13 @@ impl Formed {
                 (at, v)
             })
             .collect();
+        self
+    }
+
+    /// Indirect jumps in `jumps` whose target list is not proven complete (tc): their fallback
+    /// exit stays live (preserving flags, registers, and x87 for the dispatcher).
+    pub fn with_incomplete_jumps(mut self, jumps: HashSet<u32>) -> Self {
+        self.incomplete_jumps = jumps;
         self
     }
 
@@ -869,6 +881,7 @@ pub fn form(
         tc: false,
         inner: HashSet::new(),
         jumps: HashMap::new(),
+        incomplete_jumps: HashSet::new(),
         spins: HashMap::new(),
         barriers: HashSet::new(),
         cpuid: None,
@@ -1762,6 +1775,7 @@ impl<'a> Fe<'a> {
             frame,
             next,
             flags: need,
+            incomplete: false,
             state,
         }
     }
@@ -2385,7 +2399,10 @@ impl<'a> Fe<'a> {
                 } else {
                     TRACKED
                 };
-                let x = self.exit_reading(need, kind, at, n, t, frame, 0);
+                let mut x = self.exit_reading(need, kind, at, n, t, frame, 0);
+                if frame == 0 && self.f.incomplete_jumps.contains(&i.ip32()) {
+                    x.incomplete = true;
+                }
                 self.emit(Op::Br(Target::Out(x)));
             }
             End::Rep => {
@@ -8837,6 +8854,7 @@ pub mod tcfn {
             tc: true,
             inner: HashSet::new(),
             jumps: HashMap::new(),
+            incomplete_jumps: HashSet::new(),
             spins: HashMap::new(),
             barriers: HashSet::new(),
             cpuid: None,

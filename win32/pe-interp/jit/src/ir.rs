@@ -101,6 +101,11 @@ pub struct Exit {
     pub next: u32,
     /// Tracked arithmetic flags (iced `RflagsBits`) this exit may observe; 0 when none.
     pub flags: u32,
+    /// True for the fallback exit of an incomplete jump table (e.g., an unbounded table whose
+    /// inline target list was trimmed against a suspected neighbour, or whose cross-function
+    /// unkept targets go through the dispatcher): `facts.rs::table_default` must treat this
+    /// exit as reachable, not dead.
+    pub incomplete: bool,
     pub state: [V; NP],
 }
 

@@ -710,7 +710,7 @@ impl Func<'_> {
             }
             EXIT_JUMP | EXIT_NEXT => {
                 let pc = vals[x.pc as usize];
-                if !matches!(pc, Val::Const(_)) && Walk::table_default(ops, x.pc) {
+                if !matches!(pc, Val::Const(_)) && Walk::table_default(x, ops) {
                     return;
                 }
                 let (known, moved, kept) = self.sum_of(x.at, pc);

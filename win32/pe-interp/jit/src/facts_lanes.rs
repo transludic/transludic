@@ -623,7 +623,7 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
                 // An indirect jump out of a chunk leaves so too: only a `ret` returns.
                 (EXIT_RET, _) if !r.split || pops(x, &b.ops) => Way::Return,
                 (EXIT_JUMP | EXIT_NEXT, Some(t)) => code(t),
-                (EXIT_RET | EXIT_JUMP | EXIT_NEXT, None) if Walk::table_default(&b.ops, x.pc) => {
+                (EXIT_RET | EXIT_JUMP | EXIT_NEXT, None) if Walk::table_default(x, &b.ops) => {
                     Way::Side
                 }
                 (EXIT_TRAP | EXIT_GUARD | EXIT_UNWIND | EXIT_ENTRY, _) => Way::Side,

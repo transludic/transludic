@@ -243,6 +243,7 @@ pub(super) fn partition_real(
     let emitted_blocks = funcs.iter().map(|f| f.blocks.len()).sum();
     let part = Partition {
         jump_targets: jump_targets.clone(),
+        incomplete_jumps: HashSet::new(),
         funcs,
         owner,
         emitted_blocks,

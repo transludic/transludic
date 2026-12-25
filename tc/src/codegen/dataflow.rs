@@ -5,15 +5,16 @@
 //! `func::edges` gives them; `backward` runs on the reversed graph from every block. Both
 //! stop at the first error an analysis returns, so a rejection is deterministic.
 
-use super::func::{Func, edges};
+use super::func::{Func, Partition, edges};
 use crate::{Block, BlockType, Instr};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// One function's control-flow graph.
 pub struct Cfg<'a> {
     pub f: &'a Func,
     pub blocks: &'a HashMap<u32, Block>,
     pub jump_targets: &'a HashMap<u32, Vec<u32>>,
+    pub incomplete_jumps: Option<&'a HashSet<u32>>,
 }
 
 impl<'a> Cfg<'a> {
@@ -26,7 +27,26 @@ impl<'a> Cfg<'a> {
             f,
             blocks,
             jump_targets,
+            incomplete_jumps: None,
         }
+    }
+
+    pub fn for_part(f: &'a Func, blocks: &'a HashMap<u32, Block>, part: &'a Partition) -> Self {
+        Cfg {
+            f,
+            blocks,
+            jump_targets: &part.jump_targets,
+            incomplete_jumps: Some(&part.incomplete_jumps),
+        }
+    }
+
+    pub fn with_incomplete(mut self, incomplete_jumps: &'a HashSet<u32>) -> Self {
+        self.incomplete_jumps = Some(incomplete_jumps);
+        self
+    }
+
+    pub fn is_incomplete_jump(&self, ip: u32) -> bool {
+        self.incomplete_jumps.is_some_and(|s| s.contains(&ip))
     }
 
     /// A block's instructions (none for a block that isn't code).

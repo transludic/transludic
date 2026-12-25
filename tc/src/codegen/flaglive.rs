@@ -151,11 +151,13 @@ pub(super) fn may_keep_flags(x: &iced_x86::Instruction) -> bool {
     }
 }
 
-/// An indirect jump with no known targets (pc goes to the dispatcher with the flags in ctx).
+/// An indirect jump with no complete known target list (pc goes to the dispatcher with the
+/// flags in ctx).
 fn ends_unknown(cfg: &Cfg, b: u32) -> bool {
     let code = cfg.code(b);
     code.last().is_some_and(|l| {
-        l.iced.flow_control() == iced_x86::FlowControl::IndirectBranch && cfg.succs(b).is_empty()
+        l.iced.flow_control() == iced_x86::FlowControl::IndirectBranch
+            && (cfg.succs(b).is_empty() || cfg.is_incomplete_jump(l.ip.to_addr()))
     })
 }
 
