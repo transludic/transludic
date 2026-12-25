@@ -1232,7 +1232,12 @@ impl Front {
             _ => {}
         }
         let mut pb = vec![[0u32; 4]; fs_size.max(wgsl::PS_HEADER) as usize];
-        pb[0] = bits4([(self.st.alpha_ref.clamp(0.0, 1.0) * 255.0), 0.0, 0.0, 0.0]);
+        pb[0] = bits4([
+            (self.st.alpha_ref.clamp(0.0, 1.0) * 255.0),
+            self.st.clip_mask as f32,
+            0.0,
+            0.0,
+        ]);
         if self.st.fog {
             let mode = match self.st.fog_mode {
                 0x2601 => 1.0f32, // GL_LINEAR
@@ -1257,6 +1262,13 @@ impl Front {
                     }
                     if let Some(r) = pb.get_mut((ffp::PB_UNIT_CFG as usize) + u) {
                         *r = bits4(ffp::pack_unit_cfg(&ffp_cfgs[u]));
+                    }
+                }
+                if self.st.clip_mask != 0 {
+                    for i in 0..6 {
+                        if let Some(r) = pb.get_mut((ffp::PB_CLIP_PLANES as usize) + i) {
+                            *r = bits4(self.st.clip_planes[i].map(|x| x as f32));
+                        }
                     }
                 }
             }

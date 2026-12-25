@@ -114,13 +114,14 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x84FF => vec![16.0],            // MAX_TEXTURE_MAX_ANISOTROPY
         0x84FD => vec![16.0],            // MAX_TEXTURE_LOD_BIAS
         0x80E8 | 0x80E9 => vec![65536.0], // MAX_ELEMENTS_VERTICES/INDICES
-        0x0D32 => vec![32.0],            // MAX_MODELVIEW_STACK_DEPTH (and others near)
-        0x0D36 | 0x0D38 | 0x0D39 => vec![16.0],
-        0x0D52..=0x0D55 => vec![8.0], // RED..ALPHA_BITS
-        0x0D56 => vec![24.0],         // DEPTH_BITS
-        0x0D57 => vec![8.0],          // STENCIL_BITS
-        0x0D50 => vec![8.0],          // SUBPIXEL_BITS
-        0x86A2 => vec![4.0],          // NUM_COMPRESSED_TEXTURE_FORMATS
+        0x0D32 => vec![6.0],             // MAX_CLIP_PLANES
+        0x0D36 => vec![32.0],            // MAX_MODELVIEW_STACK_DEPTH
+        0x0D38 | 0x0D39 => vec![16.0],   // MAX_PROJECTION/TEXTURE_STACK_DEPTH
+        0x0D52..=0x0D55 => vec![8.0],    // RED..ALPHA_BITS
+        0x0D56 => vec![24.0],            // DEPTH_BITS
+        0x0D57 => vec![8.0],             // STENCIL_BITS
+        0x0D50 => vec![8.0],             // SUBPIXEL_BITS
+        0x86A2 => vec![4.0],             // NUM_COMPRESSED_TEXTURE_FORMATS
         0x86A3 => vec![
             e::DXT1_RGB as f32,
             e::DXT1_RGBA as f32,
@@ -172,6 +173,7 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x0B64 => vec![st.fog_end],
         0x0B65 => vec![st.fog_mode as f32],
         0x0B66 => st.fog_color.to_vec(),
+        c @ 0x3000..=0x3005 => vec![b(st.clip_mask & (1u8 << (c - 0x3000)) != 0)],
         _ => return None,
     })
 }
@@ -234,6 +236,7 @@ fn is_cap(f: &mut Front, cap: u32) -> bool {
         e::TEXTURE_CUBE_MAP => st.units[u].enabled[1],
         e::TEXTURE_3D => st.units[u].enabled[2],
         0x0C60..=0x0C63 => st.units[u].texgen[(cap - 0x0C60) as usize].enabled,
+        0x3000..=0x3005 => st.clip_mask & (1u8 << (cap - 0x3000)) != 0,
         0x8074..=0x8078 => client_array(st, cap).is_some_and(|a| a.enabled),
         _ => st.other_caps.contains(&cap),
     }
@@ -261,8 +264,15 @@ fn set_cap(f: &mut Front, cap: u32, on: bool) {
         e::TEXTURE_CUBE_MAP => st.units[u].enabled[1] = on,
         e::TEXTURE_3D => st.units[u].enabled[2] = on,
         0x0C60..=0x0C63 => st.units[u].texgen[(cap - 0x0C60) as usize].enabled = on,
-        // Lighting, fog, dither, smoothing, clip planes, normalize...: not modelled, but kept
-        // for glIsEnabled.
+        0x3000..=0x3005 => {
+            let bit = 1u8 << (cap - 0x3000);
+            if on {
+                st.clip_mask |= bit;
+            } else {
+                st.clip_mask &= !bit;
+            }
+        }
+        // Lighting, dither, smoothing, normalize...: not modelled, but kept for glIsEnabled.
         _ => {
             if on {
                 st.other_caps.insert(cap);
@@ -387,6 +397,46 @@ pub fn fog_values(pname: u32, v: &[f32]) {
         _ => f.set_error(0x0500), // GL_INVALID_ENUM
     });
 }
+/// OpenGL 1.1 spec 2.11 / Mesa: main/clip.c _mesa_ClipPlane.
+pub fn clip_plane(plane: u32, eq: [f64; 4]) {
+    let i = plane.wrapping_sub(0x3000);
+    if i >= 6 {
+        return w(|f| f.set_error(0x0500)); // GL_INVALID_ENUM
+    }
+    w(|f| {
+        let inv = inverse(f.st.mv()).map(|x| x as f64);
+        let e: [f64; 4] = std::array::from_fn(|j| {
+            (0..4)
+                .map(|k| {
+                    eq[k]
+                        * inv
+                            .get(j.wrapping_mul(4).wrapping_add(k))
+                            .copied()
+                            .unwrap_or(0.0)
+                })
+                .sum()
+        });
+        if let Some(slot) = f.st.clip_planes.get_mut(i as usize) {
+            *slot = e;
+        }
+    });
+}
+
+/// OpenGL 1.1 spec 6.1.11 / Mesa: main/clip.c _mesa_GetClipPlane.
+pub fn get_clip_plane(ctx: &mut Context, plane: u32, equation: u32) {
+    let i = plane.wrapping_sub(0x3000);
+    if i >= 6 {
+        return w(|f| f.set_error(0x0500)); // GL_INVALID_ENUM
+    }
+    let e = with(|f| f.st.clip_planes.get(i as usize).copied())
+        .flatten()
+        .unwrap_or([0.0; 4]);
+    for (k, x) in e.iter().enumerate() {
+        ctx.memory
+            .write::<f64>(equation.wrapping_add((k as u32).wrapping_mul(8)), *x);
+    }
+}
+
 pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
     w(|f| f.st.offset = [factor, units])
 }

@@ -302,6 +302,9 @@ pub struct GlState {
     pub fog_start: f32,
     pub fog_end: f32,
     pub fog_color: [f32; 4],
+    /// Eye-space user clip planes (GL_CLIP_PLANE0..5) and enable bitmask (GL 1.1 spec 2.11).
+    pub clip_planes: [[f64; 4]; 6],
+    pub clip_mask: u8,
     pub offset: [f32; 2],
     /// Front, back.
     pub stencil: [StencilFace; 2],
@@ -373,6 +376,8 @@ impl GlState {
             fog_start: 0.0,
             fog_end: 1.0,
             fog_color: [0.0; 4],
+            clip_planes: [[0.0; 4]; 6],
+            clip_mask: 0,
             offset: [0.0, 0.0],
             stencil: [StencilFace::default(); 2],
             stencil_face: 0,

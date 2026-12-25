@@ -138,6 +138,11 @@ impl Legacy {
         self.zoom
     }
 
+    /// Eye-space user clip planes 0..5 as floats (for render.rs).
+    pub(super) fn clip_planes(&self) -> [[f32; 4]; 6] {
+        std::array::from_fn(|i| self.clip[i].map(|x| x as f32))
+    }
+
     pub(super) fn rasterizes(&self) -> bool {
         self.render_mode == GL_RENDER
     }
@@ -824,6 +829,10 @@ fn clip_plane(plane: u32, eq: [f64; 4]) {
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::clip_plane(plane, eq);
+        return;
+    }
     if other_front("glClipPlane") {
         return;
     }
@@ -831,19 +840,22 @@ fn clip_plane(plane: u32, eq: [f64; 4]) {
     if i >= MAX_CLIP_PLANES {
         return list::error(GL_INVALID_ENUM);
     }
+    front::flush_pending();
     let e = to_eye(eq);
     with(|l| l.clip.get_mut(i as usize).map(|c| *c = e));
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "user clip planes (glClipPlane): kept for glGetClipPlane, nothing is clipped (GL 1.1 spec 2.11)"
-    );
 }
 
 /// glGetClipPlane: the plane in eye coordinates (6.1.11; Mesa: main/clip.c _mesa_GetClipPlane).
 #[win32_derive::dllexport]
 pub fn glGetClipPlane(ctx: &mut Context, plane: u32, equation: u32) {
-    if !list::outside_begin_end() || other_front("glGetClipPlane") {
+    if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::get_clip_plane(ctx, plane, equation);
+        return;
+    }
+    if other_front("glGetClipPlane") {
         return;
     }
     let i = plane.wrapping_sub(GL_CLIP_PLANE0);

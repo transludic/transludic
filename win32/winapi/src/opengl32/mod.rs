@@ -44,6 +44,8 @@ pub(crate) mod render;
 mod switch_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_canvas_frames;
+#[cfg(test)]
+mod tests_clip_planes;
 mod texenv;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod texfloat_tests;

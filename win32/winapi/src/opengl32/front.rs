@@ -220,6 +220,11 @@ fn change(f: impl FnOnce(&mut Gl)) {
     })
 }
 
+/// Flush pending primitives before mutating legacy state that affects drawing (e.g. glClipPlane).
+pub(super) fn flush_pending() {
+    change(|_| {});
+}
+
 pub(crate) const IDENTITY: [f32; 16] = [
     1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
 ];
@@ -660,6 +665,23 @@ impl Gl {
                 mvp[i] = -mvp[i]; // row 2 (z) of the column-major matrix
             }
         }
+        let mut clip_mask = 0i32;
+        for i in 0..6u32 {
+            if self.shadow.caps.contains(&(0x3000 + i)) {
+                clip_mask |= 1 << i;
+            }
+        }
+        let mut clip0 = [0f32; 16];
+        let mut clip1 = [0f32; 16];
+        if clip_mask != 0 {
+            let planes = self.legacy.clip_planes();
+            for i in 0..4 {
+                clip0[i * 4..i * 4 + 4].copy_from_slice(&planes[i]);
+            }
+            for i in 0..2 {
+                clip1[i * 4..i * 4 + 4].copy_from_slice(&planes[4 + i]);
+            }
+        }
         let d = Draw {
             mvp,
             texture: self.texturing.then_some(self.bound),
@@ -671,6 +693,10 @@ impl Gl {
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
             alpha_ref: self.alpha_ref,
             fog: self.fog_uniform(),
+            mv: self.matrices.m[MODELVIEW],
+            clip_mask,
+            clip0,
+            clip1,
         };
         // Any matrix change flushes first, so the texture matrix applies to the whole batch.
         if let Some(t) = self.matrices.texture() {
@@ -1747,6 +1773,13 @@ fn set_cap(cap: u32, on: bool) {
                 g.shadow.caps.push(c);
             }
         }
+        // User clip planes (GL_CLIP_PLANE0..5): evaluated in the fragment shader (render.rs).
+        c @ 0x3000..=0x3005 => {
+            g.shadow.caps.retain(|&x| x != c);
+            if on {
+                g.shadow.caps.push(c);
+            }
+        }
         c if UNDRAWN_CAPS.iter().any(|r| r.contains(&c)) => {
             // Kept for glIsEnabled; drawing ignores it: registered, never silent.
             g.shadow.caps.retain(|&x| x != c);
@@ -1765,9 +1798,9 @@ fn set_cap(cap: u32, on: bool) {
 
 /// GL 1.1 capabilities (glEnable's table, GL 1.1 spec 6.2) the GL 1.x front keeps but doesn't
 /// draw: point/line/polygon smoothing and stipple, lighting and its lights, color material,
-/// normalize, clip planes, texture generation, logic ops, 1D textures, point and line polygon
+/// normalize, texture generation, logic ops, 1D textures, point and line polygon
 /// offset. (Evaluator maps and auto normals are legacy.rs's EVAL_CAPS.)
-const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 13] = [
+const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 12] = [
     0x0b10..=0x0b10, // GL_POINT_SMOOTH
     0x0b20..=0x0b20, // GL_LINE_SMOOTH
     0x0b24..=0x0b24, // GL_LINE_STIPPLE
@@ -1779,7 +1812,6 @@ const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 13] = [
     0x0c60..=0x0c63, // GL_TEXTURE_GEN_S..Q
     0x0de0..=0x0de0, // GL_TEXTURE_1D
     0x2a01..=0x2a02, // GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE
-    0x3000..=0x3005, // GL_CLIP_PLANE0..5
     0x4000..=0x4007, // GL_LIGHT0..7
 ];
 
@@ -2037,7 +2069,14 @@ pub fn raster_pos(x: f32, y: f32, z: f32, w: f32) {
         let clip = transform(&m.m[PROJECTION], eye);
         let [cx, cy, cz, cw] = clip;
         let inside = cw > 0. && [cx, cy, cz].iter().all(|c| -cw <= *c && *c <= cw);
-        if !inside {
+        let planes = g.legacy.clip_planes();
+        let user_clipped = (0..6u32).any(|i| {
+            g.shadow.caps.contains(&(0x3000 + i)) && {
+                let p = planes[i as usize];
+                eye[0] * p[0] + eye[1] * p[1] + eye[2] * p[2] + eye[3] * p[3] < 0.0
+            }
+        });
+        if !inside || user_clipped {
             g.raster.valid = false;
             return;
         }

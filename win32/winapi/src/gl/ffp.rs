@@ -99,24 +99,23 @@ pub fn vertex(k: &VsKey) -> String {
     } else {
         let _ = writeln!(s, "    o.c0 = saturate(D[cb + {VB_COLOR}u]);");
     }
-    s.push_str("    o.c1 = vec4f(0.0);\n");
+    // Eye-space position for user clip planes (carried in c1, unused by GL FFP) and texgen.
+    let _ = writeln!(
+        s,
+        "    let eye = vec4f(dot(v0, D[cb + {0}u]), dot(v0, D[cb + {1}u]), dot(v0, D[cb + {2}u]), dot(v0, D[cb + {3}u]));",
+        VB_MODELVIEW,
+        VB_MODELVIEW + 1,
+        VB_MODELVIEW + 2,
+        VB_MODELVIEW + 3
+    );
+    s.push_str("    o.c1 = eye;\n");
     // Signed eye-space z interpolated across primitives; abs(vin.fog) per fragment avoids
     // over-fogging primitives straddling the eye plane (GL 1.1 spec 3.9, Mesa #15407).
-    let _ = writeln!(s, "    o.fog = dot(v0, D[cb + {}u]);", VB_MODELVIEW + 2);
-    // Eye-space position and normal, when a texgen needs them.
+    s.push_str("    o.fog = eye.z;\n");
+    // Eye-space normal, when a texgen needs it.
     let needs = |m: &[u8]| {
         (0..UNITS).any(|u| k.units & (1 << u) != 0 && k.texgen[u].iter().any(|g| m.contains(g)))
     };
-    if needs(&[TG_EYE, TG_SPHERE, TG_REFLECTION, TG_NORMAL]) {
-        let _ = writeln!(
-            s,
-            "    let eye = vec4f(dot(v0, D[cb + {0}u]), dot(v0, D[cb + {1}u]), dot(v0, D[cb + {2}u]), dot(v0, D[cb + {3}u]));",
-            VB_MODELVIEW,
-            VB_MODELVIEW + 1,
-            VB_MODELVIEW + 2,
-            VB_MODELVIEW + 3
-        );
-    }
     if needs(&[TG_SPHERE, TG_REFLECTION, TG_NORMAL]) {
         if has(4) {
             s.push_str("    let nobj = vs_in2.xyz;\n");
@@ -236,12 +235,14 @@ pub struct PsKey {
     pub alpha_func: u8,
 }
 
-/// The pixel block: d3d9's PS_HEADER rows (row 0 x: the alpha reference, 0..255), then each
-/// unit's environment color (`PB_ENV + u`), then each unit's packed texenv/combine config
-/// (`PB_UNIT_CFG + u`).
+/// The pixel block: d3d9's PS_HEADER rows (row 0 x: alpha reference 0..255, y: clip plane
+/// enable mask; row 1: fog color; row 2: fog mode/end/inv_range/density), then each unit's
+/// environment color (`PB_ENV + u`), then each unit's packed texenv/combine config
+/// (`PB_UNIT_CFG + u`), then eye-space user clip planes 0..5 (`PB_CLIP_PLANES + i`).
 pub const PB_ENV: u32 = crate::d3d9::wgsl::PS_HEADER;
 pub const PB_UNIT_CFG: u32 = PB_ENV + UNITS as u32;
-pub const PB_SIZE: u32 = PB_UNIT_CFG + UNITS as u32;
+pub const PB_CLIP_PLANES: u32 = PB_UNIT_CFG + UNITS as u32;
+pub const PB_SIZE: u32 = PB_CLIP_PLANES + 6;
 
 /// Pack a unit's texenv/combine parameters into 4 exact small-integer floats for `PB_UNIT_CFG`.
 /// Every packed field fits well within 23-bit mantissa precision (< 2^18), avoiding bitcast or
@@ -408,6 +409,11 @@ pub fn fragment(k: &PsKey) -> String {
     }
     s.push_str(
         "@fragment\nfn main(vin: VOut) -> @location(0) vec4f {\n    let pb = HD[vin.did].y;\n",
+    );
+    // User clip planes (GL 1.1 spec 2.11): eye-space position in vin.c1, mask in D[pb].y.
+    let _ = writeln!(
+        s,
+        "    let cm = u32(D[pb].y);\n    if (cm != 0u) {{\n        for (var ci = 0u; ci < 6u; ci = ci + 1u) {{\n            if ((cm & (1u << ci)) != 0u && dot(vin.c1, D[pb + {PB_CLIP_PLANES}u + ci]) < 0.0) {{ discard; }}\n        }}\n    }}"
     );
     s.push_str("    let prim = vin.c0;\n    var prev = vin.c0;\n");
     if any_tex {
