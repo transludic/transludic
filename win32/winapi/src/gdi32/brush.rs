@@ -148,7 +148,7 @@ pub(crate) fn pattern_brush(mem: &runtime::Memory, hbm: HGDIOBJ) -> HGDIOBJ {
 /// uncompressed format, DIB_PAL_INDICES other than 1-bit BI_RGB); else a BS_DIBPATTERN brush,
 /// lbColor 0, lbHatch the caller's DIB (brush.c test_pattern_brush). The DIB is copied
 /// (copy_packed_dib); DIB_PAL_COLORS indices are resolved through the DC's palette at fill time.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateDIBPatternBrushPt(ctx: &mut Context, lpPackedDIB: u32, iUsage: u32) -> HGDIOBJ {
     const DIB_PAL_INDICES: u32 = 2;
     if lpPackedDIB == 0 || iUsage > DIB_PAL_INDICES {
@@ -177,7 +177,7 @@ pub fn CreateDIBPatternBrushPt(ctx: &mut Context, lpPackedDIB: u32, iUsage: u32)
 /// NtGdiCreateHatchBrushInternal and store_brush_pattern: a style past HS_DIAGCROSS is a solid
 /// brush (style BS_SOLID, hatch 0), one from HS_API_MAX on is refused (NULL, last error left
 /// alone). The hatch lines aren't drawn: the brush paints its colour (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateHatchBrush(_ctx: &mut Context, iHatch: u32, color: COLORREF) -> HGDIOBJ {
     if iHatch >= HS_API_MAX {
         return HGDIOBJ::null();
@@ -211,7 +211,7 @@ pub fn CreateHatchBrush(_ctx: &mut Context, iHatch: u32, color: COLORREF) -> HGD
 /// BS_PATTERN8X8 CreatePatternBrush, BS_DIBPATTERNPT CreateDIBPatternBrushPt (lbColor the
 /// usage), BS_DIBPATTERN the same with lbHatch's global memory locked; any other
 /// style NULL. A LOGBRUSH it can't read: NULL (Windows faults).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
     let Some(raw) = crate::guest::bytes(&ctx.memory, plbrush, LOGBRUSH_SIZE as usize) else {
         crate::guest::bad_pointer("CreateBrushIndirect", plbrush);
@@ -245,7 +245,7 @@ pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
 /// others have nothing to reset here: Wine's brush funcs have no pUnrealizeObject), FALSE for
 /// an unknown handle, NULL included, with the last error left alone. A palette's mapping is
 /// reset in Wine (PALETTE_UnrealizeObject); palettes here keep none.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn UnrealizeObject(_ctx: &mut Context, h: HGDIOBJ) -> bool {
     if h.is_null() {
         return false;
@@ -304,7 +304,7 @@ fn nearest_entry(table: &[COLORREF], [r, g, b]: [u8; 3]) -> COLORREF {
 /// - The pixel and back: 24 and 32 bits keep the colour; 16 bits and BI_BITFIELDS keep each
 ///   field's top bits, widened again (5-5-5: 0x08 stays, 0x07 is 0); 8 bits and fewer give
 ///   the nearest colour table entry (a device bitmap of 1 bit: black or white).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetNearestColor(_ctx: &mut Context, hdc: HDC, color: COLORREF) -> u32 {
     let bitmap = {
         let state = gdi32::lock();

@@ -50,6 +50,26 @@ impl<S> LockedState<S> {
             _audit: None,
         }
     }
+
+    pub fn from_or_init_ranked(
+        lock: &'static Mutex<Option<S>>,
+        rank: u8,
+        name: &'static str,
+        init: impl FnOnce() -> S,
+    ) -> Self {
+        let audit = lock_audit::push(rank, name);
+        let mut lock = lock.lock().unwrap();
+        let v = match lock.as_mut() {
+            Some(value) => value,
+            None => lock.get_or_insert_with(init),
+        };
+        let ptr = NonNull::from_mut(v);
+        Self {
+            _lock: lock,
+            ptr,
+            _audit: Some(audit),
+        }
+    }
 }
 
 impl<S> std::ops::Deref for LockedState<S> {

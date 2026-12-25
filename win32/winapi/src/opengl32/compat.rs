@@ -7,12 +7,12 @@
 
 use crate::Context;
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glAccum(_ctx: &mut Context, a0: u32, a1: f32) {
     crate::unimplemented_call!("opengl32!glAccum", 0u32, a0 as u32, a1.to_bits() as u32);
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCopyPixels(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) {
     crate::unimplemented_call!(
         "opengl32!glCopyPixels",
@@ -25,7 +25,7 @@ pub fn glCopyPixels(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: 
     );
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCopyTexImage1D(
     _ctx: &mut Context,
     a0: u32,
@@ -50,7 +50,7 @@ pub fn glCopyTexImage1D(
 }
 
 /// Mesa: main/teximage.c _mesa_CopyTexImage2D: the compat front (gl/), or the GL 1.x front (front.rs).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCopyTexImage2D(
     ctx: &mut Context,
     a0: u32,
@@ -77,7 +77,7 @@ pub fn glCopyTexImage2D(
     super::front::copy_tex_image_2d(a0, i(a1), i(a2), i(a3), i(a4), i(a5), i(a6), i(a7));
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCopyTexSubImage1D(
     _ctx: &mut Context,
     a0: u32,
@@ -100,7 +100,7 @@ pub fn glCopyTexSubImage1D(
 }
 
 /// Mesa: main/teximage.c _mesa_CopyTexSubImage2D: the compat front (gl/), or the GL 1.x front (front.rs).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCopyTexSubImage2D(
     ctx: &mut Context,
     a0: u32,
@@ -127,22 +127,22 @@ pub fn glCopyTexSubImage2D(
     super::front::copy_tex_sub_image_2d(a0, i(a1), i(a2), i(a3), i(a4), i(a5), i(a6), i(a7));
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEdgeFlagPointer(_ctx: &mut Context, a0: u32, a1: u32) {
     crate::unimplemented_call!("opengl32!glEdgeFlagPointer", 0u32, a0 as u32, a1 as u32);
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetPointerv(_ctx: &mut Context, a0: u32, a1: u32) {
     crate::unimplemented_call!("opengl32!glGetPointerv", 0u32, a0 as u32, a1 as u32);
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexImage(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) {
     crate::gl::exports::glGetTexImage(ctx, a0, a1, a2, a3, a4)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::unimplemented_call!(
         "opengl32!glGetTexParameterfv",
@@ -155,7 +155,7 @@ pub fn glGetTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
 
 // Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
 // reference to implement it from is Mesa: mesa/main/teximage.c _mesa_TexSubImage1D
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexSubImage1D(
     _ctx: &mut Context,
     a0: u32,

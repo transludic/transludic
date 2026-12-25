@@ -1,7 +1,111 @@
 //! COM objects implemented in winapi (DirectDraw, DirectSound) or by a crate built on it: their
 //! vtables.
 
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU32, Ordering},
+};
+
 use runtime::Context;
+
+static VTABLE_INIT: Mutex<()> = Mutex::new(());
+
+/// Read a COM `static mut VTABLE: u32` atomically without forming a reference across threads.
+#[inline]
+pub fn load_vtable(vtable: *const u32) -> u32 {
+    // SAFETY: `vtable` points to a 4-byte-aligned static `u32` written at startup or under
+    // `VTABLE_INIT` via `AtomicU32::from_ptr`.
+    unsafe { AtomicU32::from_ptr(vtable.cast_mut()).load(Ordering::Acquire) }
+}
+
+/// Initialize a COM `static mut VTABLE: u32` once (under `VTABLE_INIT`, rank 38) and return it.
+pub fn ensure_vtable_ptr(ctx: &mut Context, dll: &str, vtable: *mut u32, methods: &[&str]) -> u32 {
+    let vt = load_vtable(vtable);
+    if vt != 0 {
+        return vt;
+    }
+    let _audit =
+        crate::gil::lock_audit::push(crate::gil::lock_audit::COM_VTABLE, "com::VTABLE_INIT");
+    let _guard = VTABLE_INIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let vt = load_vtable(vtable);
+    if vt != 0 {
+        return vt;
+    }
+    let addr = crate::hooks::process_heap_alloc(&mut ctx.memory, 4 * methods.len() as u32);
+    for (i, name) in methods.iter().enumerate() {
+        let method = crate::hooks::lookup_export(dll, name).unwrap_or_else(|| {
+            panic!("{dll}: no address for {name}; add \"dynamic {dll}\" to the layout")
+        });
+        ctx.memory.write::<u32>(addr + 4 * i as u32, method);
+    }
+    // SAFETY: serialized by `VTABLE_INIT`; paired with `Acquire` loads in `load_vtable`.
+    unsafe { AtomicU32::from_ptr(vtable).store(addr, Ordering::Release) };
+    addr
+}
+
+/// Like `ensure_vtable_ptr`, writing `0` for any missing export (matching `dsdmo::vtable`).
+pub fn ensure_vtable_ptr_optional(
+    ctx: &mut Context,
+    dll: &str,
+    vtable: *mut u32,
+    methods: &[&str],
+) -> u32 {
+    let vt = load_vtable(vtable);
+    if vt != 0 {
+        return vt;
+    }
+    let _audit =
+        crate::gil::lock_audit::push(crate::gil::lock_audit::COM_VTABLE, "com::VTABLE_INIT");
+    let _guard = VTABLE_INIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let vt = load_vtable(vtable);
+    if vt != 0 {
+        return vt;
+    }
+    let addr = crate::hooks::process_heap_alloc(&mut ctx.memory, 4 * methods.len() as u32);
+    for (i, name) in methods.iter().enumerate() {
+        let method = crate::hooks::lookup_export(dll, name).unwrap_or(0);
+        ctx.memory.write::<u32>(addr + 4 * i as u32, method);
+    }
+    // SAFETY: serialized by `VTABLE_INIT`; paired with `Acquire` loads in `load_vtable`.
+    unsafe { AtomicU32::from_ptr(vtable).store(addr, Ordering::Release) };
+    addr
+}
+
+/// Thread-safe `new_object` for `#[dllexport(nolock)]` COM subsystems: never forms `&mut VTABLE`.
+pub fn new_object_ptr(ctx: &mut Context, dll: &str, vtable: *mut u32, methods: &[&str]) -> u32 {
+    let vt = ensure_vtable_ptr(ctx, dll, vtable, methods);
+    let addr = crate::hooks::process_heap_alloc(&mut ctx.memory, 4);
+    ctx.memory.write(addr, vt);
+    addr
+}
+
+/// Thread-safe `try_new_object` for `#[dllexport(nolock)]` COM subsystems.
+pub fn try_new_object_ptr(
+    ctx: &mut Context,
+    dll: &str,
+    vtable: *mut u32,
+    methods: &[&str],
+) -> Result<u32, u32> {
+    if !can_make(dll, load_vtable(vtable), methods) {
+        let iface = methods
+            .first()
+            .and_then(|m| m.split("::").next())
+            .unwrap_or("?");
+        crate::faked::hit_dyn(
+            "class",
+            "com",
+            &format!(
+                "{dll} {iface}: class's DLL not in this game's layout (add \"dynamic {dll}\")"
+            ),
+        );
+        return Err(REGDB_E_CLASSNOTREG);
+    }
+    Ok(new_object_ptr(ctx, dll, vtable, methods))
+}
 
 /// A COM interface's method names in vtable order (`VTABLE_ENTRIES`), and the same qualified
 /// with the interface (`EXPORTS`, "IDirectSound::QueryInterface"): the names the methods'

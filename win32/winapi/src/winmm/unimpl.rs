@@ -7,7 +7,7 @@
 
 use runtime::Context;
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutGetErrorTextW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("winmm!waveOutGetErrorTextW", 0x6u32, a0, a1, a2)
 }

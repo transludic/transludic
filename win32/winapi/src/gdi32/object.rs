@@ -23,7 +23,7 @@ pub struct Pen(pub COLORREF);
 // Wine: dlls/gdi32/objects.c CreatePen (a style outside PS_SOLID..PS_INSIDEFRAME is PS_SOLID),
 // dlls/win32u/pen.c NtGdiCreatePen (PS_NULL is the stock NULL_PEN). Any style and width make a
 // pen; LineTo draws every pen solid and one pixel wide (faked below).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePen(
     _ctx: &mut Context,
     iStyle: u32, /* PEN_STYLE */
@@ -208,13 +208,13 @@ fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bo
 }
 
 // Wine: dlls/gdi32/objects.c GetObjectA (as GetObjectW but for fonts' LOGFONTA)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetObjectA(ctx: &mut Context, handle: HGDIOBJ, c: i32, pv: u32) -> u32 {
     get_object(ctx, handle, c.max(0) as u32, pv, true)
 }
 
 // Wine: dlls/gdi32/objects.c GetObjectW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetObjectW(ctx: &mut Context, handle: HGDIOBJ, c: i32, pv: u32) -> u32 {
     get_object(ctx, handle, c.max(0) as u32, pv, false)
 }
@@ -321,7 +321,7 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
 /// Wine's client-side metafile DC takes no selcount; HMETAFILE/HENHMETAFILE answer TRUE and stay;
 /// a DIB section's bits are released (dib.c dib_DeleteObject's NtFreeVirtualMemory). A DC handle
 /// is deleted as DeleteDC deletes it.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     if ho.is_null() {
         return false;
@@ -386,7 +386,7 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetStockObject(ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
     // Wine: dlls/gdi32/objects.c GetStockObject: the system objects, which DeleteObject keeps
     // (win32u gdiobj.c make_gdi_object_system).
@@ -541,7 +541,7 @@ pub(crate) fn reap_deferred_deletes(ctx: &mut Context) {
 /// while selected are freed once deselected.
 // Wine: dlls/gdi32/objects.c SelectObject; dlls/win32u/gdiobj.c GDI_dec_ref_count (a pending
 // delete happens when the last selection goes)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     let prev = select_object(ctx, hdc, h);
     reap_deferred_deletes(ctx);
@@ -655,7 +655,7 @@ fn guest_entries(ctx: &Context, addr: u32, n: u32) -> Option<Vec<u32>> {
 /// LOGPALETTE: palVersion (0x300), palNumEntries, then the entries. Wine: dlls/gdi32/objects.c
 /// CreatePalette (NULL is NULL) and dlls/win32u/palette.c NtGdiCreatePaletteInternal. An
 /// unreadable LOGPALETTE fails (issue 1008: it was read unchecked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePalette(ctx: &mut Context, plpal: u32) -> HGDIOBJ {
     if plpal == 0 {
         return HGDIOBJ::null();
@@ -675,7 +675,7 @@ pub fn CreatePalette(ctx: &mut Context, plpal: u32) -> HGDIOBJ {
 /// Wine: dlls/win32u/palette.c get_palette_entries: a count of 0 is the palette's size
 /// (whatever the buffer); else the count clipped to the palette, copied when there's a buffer
 /// (none from a start past the end). Issue 1008: the arithmetic was unchecked.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetPaletteEntries(
     ctx: &mut Context,
     hpal: HGDIOBJ,
@@ -711,7 +711,7 @@ pub fn GetPaletteEntries(
 
 /// Wine: dlls/win32u/palette.c set_palette_entries: the default palette is 0, a start past the
 /// end 0, the count clipped to the palette.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetPaletteEntries(
     ctx: &mut Context,
     hpal: HGDIOBJ,
@@ -747,7 +747,7 @@ pub fn SetPaletteEntries(
 /// The DC's previous palette (the default palette at first), or null if `hpal` isn't one or
 /// `hdc` isn't a DC. Wine: dlls/win32u/palette.c NtUserSelectPalette (issue 1003: an unknown
 /// DC took an entry; the entries outlived their DCs).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SelectPalette(ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
     // A metafile DC records it; a WMF DC answers TRUE (metafile.rs).
     if let Some(r) = super::metafile::record_select_palette(hdc, hpal) {
@@ -821,7 +821,7 @@ pub(crate) fn forget_dc_palette(hdc: HDC) {
 /// How many entries of the selected palette changed the system palette: none (the screen's
 /// colors are DirectDraw's palette, or true color).
 // Wine: dlls/gdi32/objects.c RealizePalette (METADC_RealizePalette, EMFDC_RealizePalette)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RealizePalette(_ctx: &mut Context, hdc: HDC) -> u32 {
     // A metafile DC records it: WMF answers TRUE, EMF 0 (metafile.rs).
     super::metafile::record_realize_palette(hdc).unwrap_or(0)

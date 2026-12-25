@@ -125,7 +125,7 @@ fn count(pname: u32) -> u32 {
 }
 
 // Mesa: mesa/main/texenv.c _mesa_TexEnvf
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexEnvf(ctx: &mut Context, target: u32, pname: u32, param: f32) {
     if crate::gl::active() {
         // compat:
@@ -136,7 +136,7 @@ pub fn glTexEnvf(ctx: &mut Context, target: u32, pname: u32, param: f32) {
 }
 
 // Mesa: mesa/main/texenv.c _mesa_TexEnvi
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexEnvi(ctx: &mut Context, target: u32, pname: u32, param: i32) {
     if crate::gl::active() {
         // compat:
@@ -148,7 +148,7 @@ pub fn glTexEnvi(ctx: &mut Context, target: u32, pname: u32, param: i32) {
 }
 
 // Mesa: mesa/main/texenv.c _mesa_TexEnvfv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if crate::gl::active() {
         // compat:
@@ -165,7 +165,7 @@ pub fn glTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
 }
 
 // Mesa: mesa/main/texenv.c _mesa_TexEnviv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if crate::gl::active() {
         // compat:
@@ -210,7 +210,7 @@ fn get(target: u32, pname: u32) -> Option<Value> {
 }
 
 // Mesa: mesa/main/texenv.c _mesa_GetTexEnvfv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if crate::gl::active() {
         // compat:
@@ -230,7 +230,7 @@ pub fn glGetTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
 }
 
 // Mesa: mesa/main/texenv.c _mesa_GetTexEnviv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if crate::gl::active() {
         // compat:
@@ -250,7 +250,7 @@ pub fn glGetTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
 }
 
 // Mesa: mesa/main/texparam.c _mesa_GetTexLevelParameteriv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexLevelParameteriv(
     ctx: &mut Context,
     target: u32,
@@ -275,7 +275,7 @@ pub fn glGetTexLevelParameteriv(
 }
 
 // Mesa: mesa/main/texparam.c _mesa_GetTexLevelParameterfv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexLevelParameterfv(
     ctx: &mut Context,
     target: u32,

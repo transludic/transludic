@@ -7,7 +7,7 @@ use runtime::Context;
 /// PlaySound: PlaySoundA, so no sound plays here: stopping succeeds, an SND_ASYNC sound is
 /// TRUE unplayed and anything else FALSE, each reported as faked by PlaySoundA.
 // Wine: dlls/winmm/winmm.spec "@ stdcall PlaySound(ptr long long) PlaySoundA"
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PlaySound(ctx: &mut Context, pszSound: u32, hmod: HMODULE, fdwSound: u32) -> bool {
     super::PlaySoundA(ctx, pszSound, hmod, fdwSound)
 }

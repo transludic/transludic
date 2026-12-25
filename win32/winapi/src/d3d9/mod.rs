@@ -1156,7 +1156,12 @@ fn new_stateblock(ctx: &mut Context, mut b: StateBlock, ty: u32) -> u32 {
 }
 
 pub fn lock() -> Lock {
-    LockedState::from_or_init(&STATE, Default::default)
+    LockedState::from_or_init_ranked(
+        &STATE,
+        crate::gil::lock_audit::D3D_GDI_AUDIO,
+        "d3d9::STATE",
+        Default::default,
+    )
 }
 
 fn heap_alloc(ctx: &mut Context, size: u32) -> u32 {
@@ -1406,7 +1411,10 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
         if o.owner != 0 {
             release(ctx, o.owner);
         }
-        crate::user32::set_device_window(this, None);
+        {
+            let _gil = crate::gil::enter("d3d9 set_device_window");
+            crate::user32::set_device_window(this, None);
+        }
         let mut st = lock();
         if st.device == this {
             if holds_resources(&st) {
@@ -3513,7 +3521,7 @@ fn adapter_identifier(ctx: &mut Context, id: u32) -> bool {
     crate::guest::write_user(&mut ctx.memory, id, &b)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn Direct3DCreate9(ctx: &mut Context, SDKVersion: u32) -> u32 {
     note("Direct3DCreate9");
     log::info!("d3d9: Direct3DCreate9({SDKVersion:#x})");
@@ -3525,7 +3533,7 @@ pub fn Direct3DCreate9(ctx: &mut Context, SDKVersion: u32) -> u32 {
 /// DebugSetMute: silences the debug runtime's output; there is none, so nothing to do, as in
 /// Wine. (A no-op by design, not a stub: Wine's does exactly this.)
 // Wine: dlls/d3d9/d3d9_main.c DebugSetMute ("nothing to do")
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DebugSetMute(_ctx: &mut Context) {}
 
 /// Direct3DCreate9Ex: no IDirect3D9Ex (its device, swap chain and Ex methods aren't
@@ -3533,7 +3541,7 @@ pub fn DebugSetMute(_ctx: &mut Context) {}
 /// available: D3DERR_NOTAVAILABLE and no object. Programs (and Wine's d3d9ex tests) then fall
 /// back to Direct3DCreate9. A deliberate divergence from Wine, which implements it: faked.
 // Wine: dlls/d3d9/d3d9_main.c Direct3DCreate9Ex (D3DERR_NOTAVAILABLE when d3d9_init fails)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn Direct3DCreate9Ex(ctx: &mut Context, SDKVersion: u32, ppD3D: u32) -> u32 {
     const D3DERR_NOTAVAILABLE: u32 = 0x8876_086a;
     log::info!("d3d9: Direct3DCreate9Ex({SDKVersion:#x}): not available");
@@ -3554,7 +3562,7 @@ static PERF_EVENT_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomi
 /// nothing: BeginEvent returns the nesting level before the call, EndEvent the level after,
 /// GetStatus 0 and QueryRepeatFrame FALSE; SetMarker, SetRegion and SetOptions do nothing.
 // Wine: dlls/d3d9/d3d9_main.c D3DPERF_BeginEvent .. D3DPERF_SetRegion
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn D3DPERF_BeginEvent(_ctx: &mut Context, _col: u32, _wszName: u32) -> i32 {
     note("D3DPERF_BeginEvent");
     PERF_EVENT_LEVEL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -3562,7 +3570,7 @@ pub fn D3DPERF_BeginEvent(_ctx: &mut Context, _col: u32, _wszName: u32) -> i32 {
 
 /// See D3DPERF_BeginEvent.
 // Wine: dlls/d3d9/d3d9_main.c D3DPERF_EndEvent
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn D3DPERF_EndEvent(_ctx: &mut Context) -> i32 {
     note("D3DPERF_EndEvent");
     PERF_EVENT_LEVEL
@@ -3572,7 +3580,7 @@ pub fn D3DPERF_EndEvent(_ctx: &mut Context) -> i32 {
 
 /// See D3DPERF_BeginEvent.
 // Wine: dlls/d3d9/d3d9_main.c D3DPERF_GetStatus
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn D3DPERF_GetStatus(_ctx: &mut Context) -> u32 {
     note("D3DPERF_GetStatus");
     0
@@ -3580,7 +3588,7 @@ pub fn D3DPERF_GetStatus(_ctx: &mut Context) -> u32 {
 
 /// See D3DPERF_BeginEvent.
 // Wine: dlls/d3d9/d3d9_main.c D3DPERF_QueryRepeatFrame
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn D3DPERF_QueryRepeatFrame(_ctx: &mut Context) -> u32 {
     note("D3DPERF_QueryRepeatFrame");
     0
@@ -3588,21 +3596,21 @@ pub fn D3DPERF_QueryRepeatFrame(_ctx: &mut Context) -> u32 {
 
 /// See D3DPERF_BeginEvent.
 // Wine: dlls/d3d9/d3d9_main.c D3DPERF_SetMarker
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn D3DPERF_SetMarker(_ctx: &mut Context, _col: u32, _wszName: u32) {
     note("D3DPERF_SetMarker");
 }
 
 /// See D3DPERF_BeginEvent.
 // Wine: dlls/d3d9/d3d9_main.c D3DPERF_SetRegion
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn D3DPERF_SetRegion(_ctx: &mut Context, _col: u32, _wszName: u32) {
     note("D3DPERF_SetRegion");
 }
 
 /// See D3DPERF_BeginEvent.
 // Wine: dlls/d3d9/d3d9_main.c D3DPERF_SetOptions
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn D3DPERF_SetOptions(_ctx: &mut Context, _dwOptions: u32) {
     note("D3DPERF_SetOptions");
 }
@@ -3612,6 +3620,7 @@ pub fn D3DPERF_SetOptions(_ctx: &mut Context, _dwOptions: u32) {
 /// every interface, AddRef answers 2 and Release 1. A program translated whole has the methods
 /// only with "dynamic d3d9_validator" in its layout; without them, NULL (logged).
 // Wine: dlls/d3d9/d3d9_main.c Direct3DShaderValidatorCreate9, shader_validator_*
+// Stays on WINAPI_GIL: cold stub initializing d3d9_validator's VTABLE.
 #[win32_derive::dllexport]
 pub fn Direct3DShaderValidatorCreate9(ctx: &mut Context) -> u32 {
     crate::faked::faked!(
@@ -3671,37 +3680,32 @@ pub mod IDirect3D9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3D9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3D9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3D9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (void* pInitializeFunction)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn RegisterSoftwareDevice(
         _ctx: &mut Context,
         _this: u32,
@@ -3718,14 +3722,14 @@ pub mod IDirect3D9 {
     }
 
     /// UINT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAdapterCount(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3D9::GetAdapterCount");
         1
     }
 
     /// HRESULT (UINT Adapter; DWORD Flags; D3DADAPTER_IDENTIFIER9* pIdentifier)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAdapterIdentifier(
         ctx: &mut Context,
         _this: u32,
@@ -3747,7 +3751,7 @@ pub mod IDirect3D9 {
     }
 
     /// UINT (UINT Adapter; D3DFORMAT Format)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAdapterModeCount(_ctx: &mut Context, _this: u32, Adapter: u32, Format: u32) -> u32 {
         note("IDirect3D9::GetAdapterModeCount");
         mode_count(Adapter, Format)
@@ -3762,7 +3766,7 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DFORMAT Format; UINT Mode; D3DDISPLAYMODE* pMode)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn EnumAdapterModes(
         ctx: &mut Context,
         _this: u32,
@@ -3788,7 +3792,7 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDISPLAYMODE* pMode)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAdapterDisplayMode(ctx: &mut Context, _this: u32, _Adapter: u32, pMode: u32) -> u32 {
         note("IDirect3D9::GetAdapterDisplayMode");
         ctx.memory
@@ -3797,7 +3801,7 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT iAdapter; D3DDEVTYPE DevType; D3DFORMAT DisplayFormat; D3DFORMAT BackBufferFormat; BOOL bWindowed)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     // provenance: wine-informed dlls/d3d9/directx.c d3d9_CheckDeviceType, dlls/wined3d/directx.c wined3d_check_device_type
     pub fn CheckDeviceType(
         _ctx: &mut Context,
@@ -3867,7 +3871,7 @@ pub mod IDirect3D9 {
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT AdapterFormat; DWORD Usage; D3DRESOURCETYPE RType; D3DFORMAT CheckFormat)
     // provenance: wine-informed dlls/d3d9/directx.c d3d9_CheckDeviceFormat
     // Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormat
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CheckDeviceFormat(
         _ctx: &mut Context,
         _this: u32,
@@ -3894,7 +3898,7 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT SurfaceFormat; BOOL Windowed; D3DMULTISAMPLE_TYPE MultiSampleType; DWORD* pQualityLevels)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CheckDeviceMultiSampleType(
         ctx: &mut Context,
         _this: u32,
@@ -3934,7 +3938,7 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT AdapterFormat; D3DFORMAT RenderTargetFormat; D3DFORMAT DepthStencilFormat)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CheckDepthStencilMatch(
         _ctx: &mut Context,
         _this: u32,
@@ -3949,7 +3953,7 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT SourceFormat; D3DFORMAT TargetFormat)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CheckDeviceFormatConversion(
         _ctx: &mut Context,
         _this: u32,
@@ -3963,7 +3967,7 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DCAPS9* pCaps)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDeviceCaps(
         ctx: &mut Context,
         _this: u32,
@@ -3977,7 +3981,7 @@ pub mod IDirect3D9 {
     }
 
     /// HMONITOR (UINT Adapter)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAdapterMonitor(_ctx: &mut Context, _this: u32, _Adapter: u32) -> u32 {
         note("IDirect3D9::GetAdapterMonitor");
         1
@@ -3985,6 +3989,7 @@ pub mod IDirect3D9 {
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; HWND hFocusWindow; DWORD BehaviorFlags; D3DPRESENT_PARAMETERS* pPresentationParameters; struct IDirect3DDevice9** ppReturnedDeviceInterface)
     // Wine: dlls/d3d9/directx.c d3d9_CreateDevice
+    // Stays on WINAPI_GIL: reads host_window_size and updates user32::set_device_window.
     #[win32_derive::dllexport]
     pub fn CreateDevice(
         ctx: &mut Context,
@@ -4284,16 +4289,11 @@ pub mod IDirect3DDevice9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DDevice9::QueryInterface");
         if super::tracing() {
@@ -4307,7 +4307,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice9::AddRef");
         if super::tracing() {
@@ -4317,7 +4317,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice9::Release");
         if super::tracing() {
@@ -4327,7 +4327,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn TestCooperativeLevel(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::TestCooperativeLevel");
         if super::tracing() {
@@ -4345,7 +4345,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// UINT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAvailableTextureMem(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::GetAvailableTextureMem");
         if super::tracing() {
@@ -4356,7 +4356,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn EvictManagedResources(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::EvictManagedResources");
         if super::tracing() {
@@ -4366,7 +4366,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3D9** ppD3D9)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDirect3D(ctx: &mut Context, _this: u32, ppD3D9: u32) -> u32 {
         note("IDirect3DDevice9::GetDirect3D");
         if super::tracing() {
@@ -4377,7 +4377,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DCAPS9* pCaps)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDeviceCaps(ctx: &mut Context, _this: u32, pCaps: u32) -> u32 {
         note("IDirect3DDevice9::GetDeviceCaps");
         if super::tracing() {
@@ -4388,7 +4388,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT iSwapChain; D3DDISPLAYMODE* pMode)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDisplayMode(ctx: &mut Context, _this: u32, _iSwapChain: u32, pMode: u32) -> u32 {
         note("IDirect3DDevice9::GetDisplayMode");
         if super::tracing() {
@@ -4406,7 +4406,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DDEVICE_CREATION_PARAMETERS *pParameters)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetCreationParameters(ctx: &mut Context, _this: u32, pParameters: u32) -> u32 {
         note("IDirect3DDevice9::GetCreationParameters");
         if super::tracing() {
@@ -4423,7 +4423,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (UINT XHotSpot; UINT YHotSpot; IDirect3DSurface9* pCursorBitmap)
     // Wine: dlls/d3d9/device.c d3d9_device_SetCursorProperties (wined3d/device.c
     // wined3d_device_set_cursor_properties)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetCursorProperties(
         _ctx: &mut Context,
         _this: u32,
@@ -4455,7 +4455,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// void (int X; int Y; DWORD Flags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetCursorPosition(_ctx: &mut Context, _this: u32, _X: u32, _Y: u32, _Flags: u32) -> u32 {
         note("IDirect3DDevice9::SetCursorPosition");
         if super::tracing() {
@@ -4472,7 +4472,7 @@ pub mod IDirect3DDevice9 {
     // provenance: wine-informed dlls/wined3d/device.c wined3d_device_show_cursor
     /// BOOL (BOOL bShow)
     // Wine: dlls/d3d9/device.c d3d9_device_ShowCursor (wined3d/device.c wined3d_device_show_cursor)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn ShowCursor(_ctx: &mut Context, _this: u32, bShow: u32) -> u32 {
         note("IDirect3DDevice9::ShowCursor");
         if super::tracing() {
@@ -4494,7 +4494,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DPRESENT_PARAMETERS* pPresentationParameters; IDirect3DSwapChain9** pSwapChain)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateAdditionalSwapChain(
         ctx: &mut Context,
         _this: u32,
@@ -4575,7 +4575,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT iSwapChain; IDirect3DSwapChain9** pSwapChain)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetSwapChain(ctx: &mut Context, _this: u32, iSwapChain: u32, pSwapChain: u32) -> u32 {
         note("IDirect3DDevice9::GetSwapChain");
         if super::tracing() {
@@ -4593,7 +4593,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// UINT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetNumberOfSwapChains(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::GetNumberOfSwapChains");
         if super::tracing() {
@@ -4603,6 +4603,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DPRESENT_PARAMETERS* pPresentationParameters)
+    // Stays on WINAPI_GIL: reads host_window_size, recreates backend, updates user32::set_device_window.
     #[win32_derive::dllexport]
     pub fn Reset(ctx: &mut Context, this: u32, pPresentationParameters: u32) -> u32 {
         note("IDirect3DDevice9::Reset");
@@ -4746,6 +4747,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (const RECT *src_rect; const RECT *dst_rect; HWND dst_window_override; const RGNDATA *dirty_region)
+    // Stays on WINAPI_GIL: calls backend::present (present_rgba_bottom_up/present_unread) and pump_host_input.
     #[win32_derive::dllexport]
     pub fn Present(
         ctx: &mut Context,
@@ -4798,7 +4800,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT iSwapChain; UINT iBackBuffer; D3DBACKBUFFER_TYPE Type; IDirect3DSurface9** ppBackBuffer)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetBackBuffer(
         ctx: &mut Context,
         _this: u32,
@@ -4832,7 +4834,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT iSwapChain; D3DRASTER_STATUS* pRasterStatus)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetRasterStatus(
         ctx: &mut Context,
         _this: u32,
@@ -4852,7 +4854,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (BOOL bEnableDialogs)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetDialogBoxMode(_ctx: &mut Context, _this: u32, _bEnableDialogs: u32) -> u32 {
         note("IDirect3DDevice9::SetDialogBoxMode");
         if super::tracing() {
@@ -4865,7 +4867,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// void (UINT swapchain_idx; DWORD flags; const D3DGAMMARAMP *ramp)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetGammaRamp(
         _ctx: &mut Context,
         _this: u32,
@@ -4886,7 +4888,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// void (UINT iSwapChain; D3DGAMMARAMP* pRamp)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetGammaRamp(ctx: &mut Context, _this: u32, _iSwapChain: u32, pRamp: u32) -> u32 {
         note("IDirect3DDevice9::GetGammaRamp");
         if super::tracing() {
@@ -4909,7 +4911,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (UINT Width; UINT Height; UINT Levels; DWORD Usage; D3DFORMAT Format; D3DPOOL Pool; IDirect3DTexture9** ppTexture; HANDLE* pSharedHandle)
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
     // Wine: dlls/d3d9/texture.c d3d9_texture_init (AUTOGENMIPMAP checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateTexture(
         ctx: &mut Context,
         _this: u32,
@@ -4965,7 +4967,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (UINT Width; UINT Height; UINT Depth; UINT Levels; DWORD Usage; D3DFORMAT Format; D3DPOOL Pool; IDirect3DVolumeTexture9** ppVolumeTexture; HANDLE* pSharedHandle)
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
     // Wine: dlls/d3d9/texture.c d3d9_texture_init (no AUTOGENMIPMAP volumes)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateVolumeTexture(
         ctx: &mut Context,
         _this: u32,
@@ -5024,7 +5026,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (UINT EdgeLength; UINT Levels; DWORD Usage; D3DFORMAT Format; D3DPOOL Pool; IDirect3DCubeTexture9** ppCubeTexture; HANDLE* pSharedHandle)
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
     // Wine: dlls/d3d9/texture.c d3d9_texture_init (AUTOGENMIPMAP checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateCubeTexture(
         ctx: &mut Context,
         _this: u32,
@@ -5073,7 +5075,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT Length; DWORD Usage; DWORD FVF; D3DPOOL Pool; IDirect3DVertexBuffer9** ppVertexBuffer; HANDLE* pSharedHandle)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateVertexBuffer(
         ctx: &mut Context,
         _this: u32,
@@ -5117,7 +5119,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT Length; DWORD Usage; D3DFORMAT Format; D3DPOOL Pool; IDirect3DIndexBuffer9** ppIndexBuffer; HANDLE* pSharedHandle)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateIndexBuffer(
         ctx: &mut Context,
         _this: u32,
@@ -5160,7 +5162,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT Width; UINT Height; D3DFORMAT Format; D3DMULTISAMPLE_TYPE MultiSample; DWORD MultisampleQuality; BOOL Lockable; IDirect3DSurface9** ppSurface; HANDLE* pSharedHandle)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateRenderTarget(
         ctx: &mut Context,
         _this: u32,
@@ -5244,7 +5246,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT Width; UINT Height; D3DFORMAT Format; D3DMULTISAMPLE_TYPE MultiSample; DWORD MultisampleQuality; BOOL Discard; IDirect3DSurface9** ppSurface; HANDLE* pSharedHandle)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateDepthStencilSurface(
         ctx: &mut Context,
         _this: u32,
@@ -5305,7 +5307,7 @@ pub mod IDirect3DDevice9 {
 
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_UpdateSurface
     /// HRESULT (IDirect3DSurface9 *src_surface; const RECT *src_rect; IDirect3DSurface9 *dst_surface; const POINT *dst_point)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn UpdateSurface(
         ctx: &mut Context,
         _this: u32,
@@ -5362,7 +5364,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (IDirect3DBaseTexture9* pSourceTexture; IDirect3DBaseTexture9* pDestinationTexture)
     // Wine: dlls/d3d9/device.c d3d9_device_UpdateTexture (wined3d/device.c
     // wined3d_device_update_texture: source levels larger than the destination are skipped)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn UpdateTexture(
         ctx: &mut Context,
         _this: u32,
@@ -5469,7 +5471,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DSurface9* pRenderTarget; IDirect3DSurface9* pDestSurface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetRenderTargetData(
         ctx: &mut Context,
         _this: u32,
@@ -5486,7 +5488,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT iSwapChain; IDirect3DSurface9* pDestSurface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetFrontBufferData(
         _ctx: &mut Context,
         _this: u32,
@@ -5513,7 +5515,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (IDirect3DSurface9 *src_surface; const RECT *src_rect; IDirect3DSurface9 *dst_surface; const RECT *dst_rect; D3DTEXTUREFILTERTYPE filter)
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_StretchRect
     // Wine: dlls/d3d9/device.c d3d9_device_StretchRect (d3d9_texture_flag_auto_gen_mipmap)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn StretchRect(
         ctx: &mut Context,
         _this: u32,
@@ -5541,7 +5543,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (IDirect3DSurface9 *surface; const RECT *rect; D3DCOLOR color)
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_ColorFill
     // Wine: dlls/d3d9/device.c d3d9_device_ColorFill (d3d9_texture_flag_auto_gen_mipmap)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn ColorFill(ctx: &mut Context, _this: u32, surface: u32, rect: u32, color: u32) -> u32 {
         note("IDirect3DDevice9::ColorFill");
         let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
@@ -5624,7 +5626,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT Width; UINT Height; D3DFORMAT Format; D3DPOOL Pool; IDirect3DSurface9** ppSurface; HANDLE* pSharedHandle)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateOffscreenPlainSurface(
         ctx: &mut Context,
         _this: u32,
@@ -5666,7 +5668,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD RenderTargetIndex; IDirect3DSurface9* pRenderTarget)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetRenderTarget(
         ctx: &mut Context,
         _this: u32,
@@ -5706,7 +5708,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD RenderTargetIndex; IDirect3DSurface9** ppRenderTarget)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetRenderTarget(
         ctx: &mut Context,
         _this: u32,
@@ -5729,7 +5731,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DSurface9* pNewZStencil)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetDepthStencilSurface(ctx: &mut Context, _this: u32, pNewZStencil: u32) -> u32 {
         note("IDirect3DDevice9::SetDepthStencilSurface");
         if super::tracing() {
@@ -5744,7 +5746,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DSurface9** ppZStencilSurface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDepthStencilSurface(ctx: &mut Context, _this: u32, ppZStencilSurface: u32) -> u32 {
         note("IDirect3DDevice9::GetDepthStencilSurface");
         if super::tracing() {
@@ -5758,7 +5760,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     // Wine: dlls/wined3d/device.c wined3d_device_begin_scene: already in a scene is
     // D3DERR_INVALIDCALL (issue 0829).
     // provenance: wine-informed dlls/wined3d/device.c wined3d_device_begin_scene
@@ -5776,7 +5778,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     // Wine: dlls/wined3d/device.c wined3d_device_end_scene: not in a scene is
     // D3DERR_INVALIDCALL (issue 0829).
     // provenance: wine-informed dlls/wined3d/device.c wined3d_device_end_scene
@@ -5796,7 +5798,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (DWORD rect_count; const D3DRECT *rects; DWORD flags; D3DCOLOR color; float z; DWORD stencil)
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_Clear
     // Wine: dlls/d3d9/device.c d3d9_device_Clear (d3d9_rts_flag_auto_gen_mipmap)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Clear(
         ctx: &mut Context,
         _this: u32,
@@ -5842,7 +5844,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (D3DTRANSFORMSTATETYPE state; const D3DMATRIX *matrix)
     // Wine: dlls/d3d9/device.c d3d9_device_SetTransform
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetTransform(ctx: &mut Context, _this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice9::SetTransform");
         if super::tracing() {
@@ -5864,7 +5866,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DTRANSFORMSTATETYPE State; D3DMATRIX* pMatrix)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetTransform(ctx: &mut Context, _this: u32, State: u32, pMatrix: u32) -> u32 {
         note("IDirect3DDevice9::GetTransform");
         if super::tracing() {
@@ -5880,7 +5882,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DTRANSFORMSTATETYPE state; const D3DMATRIX *matrix)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     // Wine: dlls/d3d9/device.c d3d9_device_MultiplyTransform, dlls/wined3d/stateblock.c
     // wined3d_stateblock_multiply_transform (multiply_matrix(mat, mat, matrix): the argument
     // times the current matrix), on device->state: never recorded into a state block, even
@@ -5904,7 +5906,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (const D3DVIEWPORT9 *viewport)
     // Wine: dlls/d3d9/device.c d3d9_device_SetViewport
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetViewport(ctx: &mut Context, _this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice9::SetViewport");
         let v: [u32; 6] = ctx.memory.read(viewport);
@@ -5925,7 +5927,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DVIEWPORT9* pViewport)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetViewport(ctx: &mut Context, _this: u32, pViewport: u32) -> u32 {
         note("IDirect3DDevice9::GetViewport");
         if super::tracing() {
@@ -5941,7 +5943,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (const D3DMATERIAL9 *material)
     // Wine: dlls/d3d9/device.c d3d9_device_SetMaterial
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetMaterial(ctx: &mut Context, _this: u32, material: u32) -> u32 {
         note("IDirect3DDevice9::SetMaterial");
         let m: [f32; 17] = ctx.memory.read(material);
@@ -5954,7 +5956,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DMATERIAL9* pMaterial)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetMaterial(ctx: &mut Context, _this: u32, pMaterial: u32) -> u32 {
         note("IDirect3DDevice9::GetMaterial");
         let m = lock().material;
@@ -5964,7 +5966,7 @@ pub mod IDirect3DDevice9 {
     // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_light (lines 2090-2125) (borderline: see plans/PROVENANCE_INVENTORY.md)
 
     /// HRESULT (DWORD index; const D3DLIGHT9 *light)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetLight(ctx: &mut Context, _this: u32, index: u32, light: u32) -> u32 {
         note("IDirect3DDevice9::SetLight");
         if light == 0 {
@@ -5993,7 +5995,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD Index; D3DLIGHT9*)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLight(ctx: &mut Context, _this: u32, Index: u32, a1: u32) -> u32 {
         note("IDirect3DDevice9::GetLight");
         let Some(l) = lock().lights.get(&Index).map(|l| l.0) else {
@@ -6005,7 +6007,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (DWORD Index; BOOL Enable)
     // Wine: dlls/d3d9/device.c d3d9_device_LightEnable
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn LightEnable(_ctx: &mut Context, _this: u32, Index: u32, Enable: u32) -> u32 {
         note("IDirect3DDevice9::LightEnable");
         let mut st = lock();
@@ -6023,7 +6025,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD Index; BOOL* pEnable)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLightEnable(ctx: &mut Context, _this: u32, Index: u32, pEnable: u32) -> u32 {
         note("IDirect3DDevice9::GetLightEnable");
         let Some(on) = lock().lights.get(&Index).map(|l| l.1) else {
@@ -6036,7 +6038,7 @@ pub mod IDirect3DDevice9 {
 
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_SetClipPlane
     /// HRESULT (DWORD index; const float *plane)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetClipPlane(ctx: &mut Context, _this: u32, index: u32, plane: u32) -> u32 {
         note("IDirect3DDevice9::SetClipPlane");
         if super::tracing() {
@@ -6070,7 +6072,7 @@ pub mod IDirect3DDevice9 {
 
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_GetClipPlane
     /// HRESULT (DWORD Index; float* pPlane)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetClipPlane(ctx: &mut Context, _this: u32, Index: u32, pPlane: u32) -> u32 {
         note("IDirect3DDevice9::GetClipPlane");
         if super::tracing() {
@@ -6088,7 +6090,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (D3DRENDERSTATETYPE State; DWORD Value)
     // Wine: dlls/d3d9/device.c d3d9_device_SetRenderState
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetRenderState(_ctx: &mut Context, _this: u32, State: u32, Value: u32) -> u32 {
         note("IDirect3DDevice9::SetRenderState");
         if tracing() {
@@ -6108,7 +6110,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DRENDERSTATETYPE State; DWORD* pValue)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetRenderState(ctx: &mut Context, _this: u32, State: u32, pValue: u32) -> u32 {
         note("IDirect3DDevice9::GetRenderState");
         let v = lock()
@@ -6121,7 +6123,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DSTATEBLOCKTYPE Type; IDirect3DStateBlock9** ppSB)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateStateBlock(ctx: &mut Context, _this: u32, Type: u32, ppSB: u32) -> u32 {
         note("IDirect3DDevice9::CreateStateBlock");
         if super::tracing() {
@@ -6155,7 +6157,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn BeginStateBlock(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice9::BeginStateBlock");
         if super::tracing() {
@@ -6171,7 +6173,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DStateBlock9** ppSB)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn EndStateBlock(ctx: &mut Context, _this: u32, ppSB: u32) -> u32 {
         note("IDirect3DDevice9::EndStateBlock");
         if super::tracing() {
@@ -6187,7 +6189,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (const D3DCLIPSTATUS9 *clip_status)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetClipStatus(_ctx: &mut Context, _this: u32, clip_status: u32) -> u32 {
         note("IDirect3DDevice9::SetClipStatus");
         if super::tracing() {
@@ -6206,7 +6208,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DCLIPSTATUS9* pClipStatus)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetClipStatus(_ctx: &mut Context, _this: u32, pClipStatus: u32) -> u32 {
         note("IDirect3DDevice9::GetClipStatus");
         if super::tracing() {
@@ -6229,7 +6231,7 @@ pub mod IDirect3DDevice9 {
 
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_GetTexture
     /// HRESULT (DWORD Stage; IDirect3DBaseTexture9** ppTexture)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetTexture(ctx: &mut Context, _this: u32, Stage: u32, ppTexture: u32) -> u32 {
         note("IDirect3DDevice9::GetTexture");
         // Wine: dlls/d3d9/device.c d3d9_device_GetTexture (an invalid stage reads null)
@@ -6244,7 +6246,7 @@ pub mod IDirect3DDevice9 {
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_SetTexture
     /// HRESULT (DWORD Stage; IDirect3DBaseTexture9* pTexture)
     // Wine: dlls/d3d9/device.c d3d9_device_SetTexture
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetTexture(ctx: &mut Context, _this: u32, Stage: u32, pTexture: u32) -> u32 {
         note("IDirect3DDevice9::SetTexture");
         if tracing() {
@@ -6266,7 +6268,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD Stage; D3DTEXTURESTAGESTATETYPE Type; DWORD* pValue)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetTextureStageState(
         ctx: &mut Context,
         _this: u32,
@@ -6295,7 +6297,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (DWORD Stage; D3DTEXTURESTAGESTATETYPE Type; DWORD Value)
     // Wine: dlls/d3d9/device.c d3d9_device_SetTextureStageState
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetTextureStageState(
         _ctx: &mut Context,
         _this: u32,
@@ -6332,7 +6334,7 @@ pub mod IDirect3DDevice9 {
 
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_GetSamplerState
     /// HRESULT (DWORD Sampler; D3DSAMPLERSTATETYPE Type; DWORD* pValue)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetSamplerState(
         ctx: &mut Context,
         _this: u32,
@@ -6363,7 +6365,7 @@ pub mod IDirect3DDevice9 {
     // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_sampler_state
     /// HRESULT (DWORD Sampler; D3DSAMPLERSTATETYPE Type; DWORD Value)
     // Wine: dlls/d3d9/device.c d3d9_device_SetSamplerState
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetSamplerState(
         _ctx: &mut Context,
         _this: u32,
@@ -6408,7 +6410,7 @@ pub mod IDirect3DDevice9 {
     // provenance: wine-informed dlls/wined3d/device.c wined3d_device_validate_device
     // Wine: dlls/wined3d/device.c wined3d_device_validate_device (d3d9/device.c
     // d3d9_device_ValidateDevice); checks: dlls/d3d9/tests/device.c test_filter.
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn ValidateDevice(ctx: &mut Context, _this: u32, pNumPasses: u32) -> u32 {
         const D3DERR_UNSUPPORTEDTEXTUREFILTER: u32 = 0x8876_0822;
         const D3DERR_CONFLICTINGRENDERSTATE: u32 = 0x8876_0821;
@@ -6478,7 +6480,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT palette_idx; const PALETTEENTRY *entries)
     // Wine: dlls/d3d9/device.c d3d9_device_SetPaletteEntries
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPaletteEntries(ctx: &mut Context, _this: u32, palette_idx: u32, entries: u32) -> u32 {
         note("IDirect3DDevice9::SetPaletteEntries");
         let e: [[u8; 4]; 256] = ctx.memory.read(entries);
@@ -6502,7 +6504,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT PaletteNumber; PALETTEENTRY* pEntries)
     // Wine: dlls/d3d9/device.c d3d9_device_GetPaletteEntries (a FIXME stub: D3DERR_INVALIDCALL)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPaletteEntries(
         _ctx: &mut Context,
         _this: u32,
@@ -6525,7 +6527,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT PaletteNumber)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetCurrentTexturePalette(_ctx: &mut Context, _this: u32, PaletteNumber: u32) -> u32 {
         note("IDirect3DDevice9::SetCurrentTexturePalette");
         let mut st = lock();
@@ -6538,7 +6540,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT *PaletteNumber)
     // Wine: dlls/d3d9/device.c d3d9_device_GetCurrentTexturePalette (a FIXME stub: D3DERR_INVALIDCALL)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetCurrentTexturePalette(_ctx: &mut Context, _this: u32, _PaletteNumber: u32) -> u32 {
         note("IDirect3DDevice9::GetCurrentTexturePalette");
         if super::tracing() {
@@ -6556,7 +6558,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (const RECT *rect)
     // Wine: dlls/d3d9/device.c d3d9_device_SetScissorRect
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetScissorRect(ctx: &mut Context, _this: u32, rect: u32) -> u32 {
         note("IDirect3DDevice9::SetScissorRect");
         let r: [i32; 4] = ctx.memory.read(rect);
@@ -6569,7 +6571,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (RECT* pRect)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetScissorRect(ctx: &mut Context, _this: u32, pRect: u32) -> u32 {
         note("IDirect3DDevice9::GetScissorRect");
         let r = lock().scissor;
@@ -6578,7 +6580,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (BOOL bSoftware)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetSoftwareVertexProcessing(_ctx: &mut Context, _this: u32, bSoftware: u32) -> u32 {
         note("IDirect3DDevice9::SetSoftwareVertexProcessing");
         if super::tracing() {
@@ -6602,7 +6604,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// BOOL ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetSoftwareVertexProcessing(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::GetSoftwareVertexProcessing");
         if super::tracing() {
@@ -6613,7 +6615,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (float nSegments)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetNPatchMode(_ctx: &mut Context, _this: u32, nSegments: f32) -> u32 {
         note("IDirect3DDevice9::SetNPatchMode");
         if super::tracing() {
@@ -6633,7 +6635,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// float ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetNPatchMode(_ctx: &mut Context, _this: u32) -> f32 {
         note("IDirect3DDevice9::GetNPatchMode");
         if super::tracing() {
@@ -6647,7 +6649,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (D3DPRIMITIVETYPE PrimitiveType; UINT StartVertex; UINT PrimitiveCount)
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawPrimitive
     // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive (d3d9_generate_auto_mipmaps)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn DrawPrimitive(
         ctx: &mut Context,
         _this: u32,
@@ -6683,7 +6685,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (D3DPRIMITIVETYPE; INT BaseVertexIndex; UINT MinVertexIndex; UINT NumVertices; UINT startIndex; UINT primCount)
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive
     // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive (d3d9_generate_auto_mipmaps)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn DrawIndexedPrimitive(
         ctx: &mut Context,
         _this: u32,
@@ -6719,7 +6721,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (D3DPRIMITIVETYPE primitive_type; UINT primitive_count; const void *data; UINT stride)
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawPrimitiveUP
     // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitiveUP (d3d9_generate_auto_mipmaps)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn DrawPrimitiveUP(
         ctx: &mut Context,
         _this: u32,
@@ -6757,7 +6759,7 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (D3DPRIMITIVETYPE primitive_type; UINT min_vertex_idx; UINT vertex_count; UINT primitive_count; const void *index_data; D3DFORMAT index_format; const void *data; UINT stride)
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitiveUP
     // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitiveUP (d3d9_generate_auto_mipmaps)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn DrawIndexedPrimitiveUP(
         ctx: &mut Context,
         _this: u32,
@@ -6801,7 +6803,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT SrcStartIndex; UINT DestIndex; UINT VertexCount; IDirect3DVertexBuffer9* pDestBuffer; IDirect3DVertexDeclaration9* pVertexDecl; DWORD Flags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn ProcessVertices(
         _ctx: &mut Context,
         _this: u32,
@@ -6834,7 +6836,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (const D3DVERTEXELEMENT9 *elements; IDirect3DVertexDeclaration9 **declaration)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateVertexDeclaration(
         ctx: &mut Context,
         _this: u32,
@@ -6882,7 +6884,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (IDirect3DVertexDeclaration9* pDecl)
     // Wine: dlls/d3d9/device.c d3d9_device_SetVertexDeclaration
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetVertexDeclaration(ctx: &mut Context, _this: u32, pDecl: u32) -> u32 {
         note("IDirect3DDevice9::SetVertexDeclaration");
         let mut st = lock();
@@ -6900,7 +6902,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DVertexDeclaration9** ppDecl)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetVertexDeclaration(ctx: &mut Context, _this: u32, ppDecl: u32) -> u32 {
         note("IDirect3DDevice9::GetVertexDeclaration");
         if super::tracing() {
@@ -6919,7 +6921,7 @@ pub mod IDirect3DDevice9 {
     /// Binds the FVF's declaration as well (GetVertexDeclaration returns it), one shared per
     /// FVF; FVF 0 changes nothing. Draws still read the layout from the FVF (`use_decl`).
     // Wine: dlls/d3d9/device.c d3d9_device_SetFVF
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetFVF(ctx: &mut Context, _this: u32, FVF: u32) -> u32 {
         note("IDirect3DDevice9::SetFVF");
         if tracing() {
@@ -6933,7 +6935,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD* pFVF)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetFVF(ctx: &mut Context, _this: u32, pFVF: u32) -> u32 {
         note("IDirect3DDevice9::GetFVF");
         if super::tracing() {
@@ -6955,7 +6957,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (const DWORD *byte_code; IDirect3DVertexShader9 **shader)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateVertexShader(ctx: &mut Context, _this: u32, byte_code: u32, shader: u32) -> u32 {
         note("IDirect3DDevice9::CreateVertexShader");
         if super::tracing() {
@@ -6992,7 +6994,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (IDirect3DVertexShader9* pShader)
     // Wine: dlls/d3d9/device.c d3d9_device_SetVertexShader
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetVertexShader(ctx: &mut Context, _this: u32, pShader: u32) -> u32 {
         note("IDirect3DDevice9::SetVertexShader");
         if super::tracing() {
@@ -7012,7 +7014,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DVertexShader9** ppShader)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetVertexShader(ctx: &mut Context, _this: u32, ppShader: u32) -> u32 {
         note("IDirect3DDevice9::GetVertexShader");
         if super::tracing() {
@@ -7028,7 +7030,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT reg_idx; const float *data; UINT count)
     // Wine: dlls/d3d9/device.c d3d9_device_SetVertexShaderConstantF
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetVertexShaderConstantF(
         ctx: &mut Context,
         _this: u32,
@@ -7056,7 +7058,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT StartRegister; float* pConstantData; UINT Vector4fCount)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetVertexShaderConstantF(
         ctx: &mut Context,
         _this: u32,
@@ -7081,7 +7083,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT reg_idx; const int *data; UINT count)
     // Wine: dlls/d3d9/device.c d3d9_device_SetVertexShaderConstantI
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetVertexShaderConstantI(
         ctx: &mut Context,
         _this: u32,
@@ -7113,7 +7115,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT StartRegister; int* pConstantData; UINT Vector4iCount)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetVertexShaderConstantI(
         ctx: &mut Context,
         _this: u32,
@@ -7142,7 +7144,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT reg_idx; const BOOL *data; UINT count)
     // Wine: dlls/d3d9/device.c d3d9_device_SetVertexShaderConstantB
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetVertexShaderConstantB(
         ctx: &mut Context,
         _this: u32,
@@ -7174,7 +7176,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT StartRegister; BOOL* pConstantData; UINT BoolCount)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetVertexShaderConstantB(
         ctx: &mut Context,
         _this: u32,
@@ -7202,7 +7204,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT StreamNumber; IDirect3DVertexBuffer9* pStreamData; UINT OffsetInBytes; UINT Stride)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetStreamSource(
         ctx: &mut Context,
         _this: u32,
@@ -7250,7 +7252,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT StreamNumber; IDirect3DVertexBuffer9** ppStreamData; UINT* OffsetInBytes; UINT* pStride)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetStreamSource(
         ctx: &mut Context,
         _this: u32,
@@ -7281,7 +7283,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT StreamNumber; UINT Divider)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetStreamSourceFreq(
         _ctx: &mut Context,
         _this: u32,
@@ -7316,7 +7318,7 @@ pub mod IDirect3DDevice9 {
 
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_GetStreamSourceFreq
     /// HRESULT (UINT StreamNumber; UINT* Divider)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetStreamSourceFreq(
         ctx: &mut Context,
         _this: u32,
@@ -7344,7 +7346,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (IDirect3DIndexBuffer9* pIndexData)
     // Wine: dlls/d3d9/device.c d3d9_device_SetIndices
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetIndices(ctx: &mut Context, _this: u32, pIndexData: u32) -> u32 {
         note("IDirect3DDevice9::SetIndices");
         if super::tracing() {
@@ -7364,7 +7366,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DIndexBuffer9** ppIndexData)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetIndices(ctx: &mut Context, _this: u32, ppIndexData: u32) -> u32 {
         note("IDirect3DDevice9::GetIndices");
         if super::tracing() {
@@ -7379,7 +7381,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (const DWORD *byte_code; IDirect3DPixelShader9 **shader)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreatePixelShader(ctx: &mut Context, _this: u32, byte_code: u32, shader: u32) -> u32 {
         note("IDirect3DDevice9::CreatePixelShader");
         if super::tracing() {
@@ -7421,7 +7423,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (IDirect3DPixelShader9* pShader)
     // Wine: dlls/d3d9/device.c d3d9_device_SetPixelShader
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPixelShader(ctx: &mut Context, _this: u32, pShader: u32) -> u32 {
         note("IDirect3DDevice9::SetPixelShader");
         if super::tracing() {
@@ -7441,7 +7443,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DPixelShader9** ppShader)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPixelShader(ctx: &mut Context, _this: u32, ppShader: u32) -> u32 {
         note("IDirect3DDevice9::GetPixelShader");
         if super::tracing() {
@@ -7457,7 +7459,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT reg_idx; const float *data; UINT count)
     // Wine: dlls/d3d9/device.c d3d9_device_SetPixelShaderConstantF
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPixelShaderConstantF(
         ctx: &mut Context,
         _this: u32,
@@ -7485,7 +7487,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT StartRegister; float* pConstantData; UINT Vector4fCount)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPixelShaderConstantF(
         ctx: &mut Context,
         _this: u32,
@@ -7510,7 +7512,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT reg_idx; const int *data; UINT count)
     // Wine: dlls/d3d9/device.c d3d9_device_SetPixelShaderConstantI
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPixelShaderConstantI(
         ctx: &mut Context,
         _this: u32,
@@ -7542,7 +7544,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT StartRegister; int* pConstantData; UINT Vector4iCount)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPixelShaderConstantI(
         ctx: &mut Context,
         _this: u32,
@@ -7571,7 +7573,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT reg_idx; const BOOL *data; UINT count)
     // Wine: dlls/d3d9/device.c d3d9_device_SetPixelShaderConstantB
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPixelShaderConstantB(
         ctx: &mut Context,
         _this: u32,
@@ -7603,7 +7605,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT StartRegister; BOOL* pConstantData; UINT BoolCount)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPixelShaderConstantB(
         ctx: &mut Context,
         _this: u32,
@@ -7631,7 +7633,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT handle; const float *segment_count; const D3DRECTPATCH_INFO *patch_info)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn DrawRectPatch(
         _ctx: &mut Context,
         _this: u32,
@@ -7657,7 +7659,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT handle; const float *segment_count; const D3DTRIPATCH_INFO *patch_info)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn DrawTriPatch(
         _ctx: &mut Context,
         _this: u32,
@@ -7684,7 +7686,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (UINT Handle)
     // Wine: dlls/d3d9/device.c d3d9_device_DeletePatch (a FIXME stub: D3DERR_INVALIDCALL)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn DeletePatch(_ctx: &mut Context, _this: u32, _Handle: u32) -> u32 {
         note("IDirect3DDevice9::DeletePatch");
         if super::tracing() {
@@ -7698,7 +7700,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DQUERYTYPE Type; IDirect3DQuery9** ppQuery)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn CreateQuery(ctx: &mut Context, _this: u32, Type: u32, ppQuery: u32) -> u32 {
         note("IDirect3DDevice9::CreateQuery");
         if super::tracing() {
@@ -7747,16 +7749,11 @@ pub mod IDirect3DSwapChain9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void **ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DSwapChain9::QueryInterface");
         if super::tracing() {
@@ -7770,7 +7767,7 @@ pub mod IDirect3DSwapChain9 {
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSwapChain9::AddRef");
         if super::tracing() {
@@ -7780,7 +7777,7 @@ pub mod IDirect3DSwapChain9 {
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSwapChain9::Release");
         if super::tracing() {
@@ -7790,6 +7787,7 @@ pub mod IDirect3DSwapChain9 {
     }
 
     /// HRESULT (const RECT *src_rect; const RECT *dst_rect; HWND dst_window_override; const RGNDATA *dirty_region; DWORD flags)
+    // Stays on WINAPI_GIL: calls backend::present (present_rgba_bottom_up/present_unread) and pump_host_input.
     #[win32_derive::dllexport]
     pub fn Present(
         ctx: &mut Context,
@@ -7843,7 +7841,7 @@ pub mod IDirect3DSwapChain9 {
     }
 
     /// HRESULT (struct IDirect3DSurface9 *pDestSurface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetFrontBufferData(_ctx: &mut Context, _this: u32, _pDestSurface: u32) -> u32 {
         note("IDirect3DSwapChain9::GetFrontBufferData");
         if super::tracing() {
@@ -7863,7 +7861,7 @@ pub mod IDirect3DSwapChain9 {
     }
 
     /// HRESULT (UINT iBackBuffer; D3DBACKBUFFER_TYPE Type; struct IDirect3DSurface9 **ppBackBuffer)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetBackBuffer(
         ctx: &mut Context,
         this: u32,
@@ -7892,7 +7890,7 @@ pub mod IDirect3DSwapChain9 {
     }
 
     /// HRESULT (D3DRASTER_STATUS *pRasterStatus)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetRasterStatus(ctx: &mut Context, _this: u32, pRasterStatus: u32) -> u32 {
         note("IDirect3DSwapChain9::GetRasterStatus");
         if super::tracing() {
@@ -7906,7 +7904,7 @@ pub mod IDirect3DSwapChain9 {
     }
 
     /// HRESULT (D3DDISPLAYMODE *pMode)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDisplayMode(ctx: &mut Context, _this: u32, pMode: u32) -> u32 {
         note("IDirect3DSwapChain9::GetDisplayMode");
         if super::tracing() {
@@ -7920,7 +7918,7 @@ pub mod IDirect3DSwapChain9 {
     }
 
     /// HRESULT (struct IDirect3DDevice9 **ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DSwapChain9::GetDevice");
         if super::tracing() {
@@ -7934,7 +7932,7 @@ pub mod IDirect3DSwapChain9 {
     }
 
     /// HRESULT (D3DPRESENT_PARAMETERS *pPresentationParameters)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPresentParameters(ctx: &mut Context, this: u32, pPresentationParameters: u32) -> u32 {
         note("IDirect3DSwapChain9::GetPresentParameters");
         if super::tracing() {
@@ -7986,37 +7984,32 @@ pub mod IDirect3DSurface9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DSurface9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSurface9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSurface9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DSurface9::GetDevice");
         let device = lock().device;
@@ -8025,7 +8018,7 @@ pub mod IDirect3DSurface9 {
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -8040,7 +8033,7 @@ pub mod IDirect3DSurface9 {
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -8054,35 +8047,35 @@ pub mod IDirect3DSurface9 {
 
     /// HRESULT (REFGUID refguid)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DSurface9::FreePrivateData");
         free_private_data(ctx, this, refguid)
     }
 
     /// DWORD (DWORD PriorityNew)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
         note("IDirect3DSurface9::SetPriority");
         0
     }
 
     /// DWORD ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DSurface9::GetPriority");
         0
     }
 
     /// void ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn PreLoad(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DSurface9::PreLoad");
         0
     }
 
     /// D3DRESOURCETYPE ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetType(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSurface9::GetType");
         lock()
@@ -8094,7 +8087,7 @@ pub mod IDirect3DSurface9 {
 
     /// HRESULT (REFIID riid; void** ppContainer)
     // Wine: dlls/d3d9/surface.c d3d9_surface_GetContainer
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetContainer(ctx: &mut Context, this: u32, riid: u32, ppContainer: u32) -> u32 {
         note("IDirect3DSurface9::GetContainer");
         // The texture of a level, the swap chain of its back buffer (device.c
@@ -8122,14 +8115,14 @@ pub mod IDirect3DSurface9 {
     }
 
     /// HRESULT (D3DSURFACE_DESC* pDesc)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDesc(ctx: &mut Context, this: u32, pDesc: u32) -> u32 {
         note("IDirect3DSurface9::GetDesc");
         surface_desc(ctx, this, pDesc)
     }
 
     /// HRESULT (D3DLOCKED_RECT *locked_rect; const RECT *rect; DWORD flags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn LockRect(ctx: &mut Context, this: u32, locked_rect: u32, rect: u32, _flags: u32) -> u32 {
         note("IDirect3DSurface9::LockRect");
         lock_rect(ctx, this, locked_rect, rect, _flags)
@@ -8137,7 +8130,7 @@ pub mod IDirect3DSurface9 {
 
     /// HRESULT ()
     // Wine: dlls/d3d9/surface.c d3d9_surface_UnlockRect
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn UnlockRect(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSurface9::UnlockRect");
         super::unlock_rect_hr(this)
@@ -8145,7 +8138,7 @@ pub mod IDirect3DSurface9 {
 
     /// HRESULT (HDC* phdc)
     // Wine: dlls/d3d9/surface.c d3d9_surface_GetDC
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDC(ctx: &mut Context, this: u32, phdc: u32) -> u32 {
         note("IDirect3DSurface9::GetDC");
         super::surface_get_dc(ctx, this, phdc)
@@ -8153,7 +8146,7 @@ pub mod IDirect3DSurface9 {
 
     /// HRESULT (HDC hdc)
     // Wine: dlls/d3d9/surface.c d3d9_surface_ReleaseDC
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn ReleaseDC(_ctx: &mut Context, this: u32, hdc: u32) -> u32 {
         note("IDirect3DSurface9::ReleaseDC");
         super::surface_release_dc(this, hdc)
@@ -8184,37 +8177,32 @@ pub mod IDirect3DVolume9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DVolume9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolume9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolume9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DVolume9::GetDevice");
         let device = lock().device;
@@ -8223,7 +8211,7 @@ pub mod IDirect3DVolume9 {
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -8238,7 +8226,7 @@ pub mod IDirect3DVolume9 {
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -8252,14 +8240,14 @@ pub mod IDirect3DVolume9 {
 
     /// HRESULT (REFGUID refguid)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DVolume9::FreePrivateData");
         free_private_data(ctx, this, refguid)
     }
 
     /// HRESULT (REFIID riid; void** ppContainer)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetContainer(ctx: &mut Context, this: u32, riid: u32, ppContainer: u32) -> u32 {
         note("IDirect3DVolume9::GetContainer");
         // The texture of a level, else the device (a plain surface's container).
@@ -8272,21 +8260,21 @@ pub mod IDirect3DVolume9 {
     }
 
     /// HRESULT (D3DVOLUME_DESC* pDesc)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDesc(ctx: &mut Context, this: u32, pDesc: u32) -> u32 {
         note("IDirect3DVolume9::GetDesc");
         surface_desc(ctx, this, pDesc)
     }
 
     /// HRESULT (D3DLOCKED_BOX *locked_box; const D3DBOX *box; DWORD flags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn LockBox(ctx: &mut Context, this: u32, locked_box: u32, box_: u32, _flags: u32) -> u32 {
         note("IDirect3DVolume9::LockBox");
         lock_box(ctx, this, locked_box, box_)
     }
 
     /// HRESULT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn UnlockBox(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolume9::UnlockBox");
         // Wine: dlls/d3d9/volume.c d3d9_volume_UnlockBox
@@ -8321,37 +8309,32 @@ pub mod IDirect3DVertexBuffer9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DVertexBuffer9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexBuffer9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexBuffer9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DVertexBuffer9::GetDevice");
         let device = lock().device;
@@ -8360,7 +8343,7 @@ pub mod IDirect3DVertexBuffer9 {
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -8375,7 +8358,7 @@ pub mod IDirect3DVertexBuffer9 {
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -8389,7 +8372,7 @@ pub mod IDirect3DVertexBuffer9 {
 
     /// HRESULT (REFGUID refguid)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DVertexBuffer9::FreePrivateData");
         free_private_data(ctx, this, refguid)
@@ -8397,7 +8380,7 @@ pub mod IDirect3DVertexBuffer9 {
 
     /// DWORD (DWORD PriorityNew)
     // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DVertexBuffer9::SetPriority");
         set_priority(this, PriorityNew)
@@ -8405,21 +8388,21 @@ pub mod IDirect3DVertexBuffer9 {
 
     /// DWORD ()
     // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexBuffer9::GetPriority");
         get_priority(this)
     }
 
     /// void ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn PreLoad(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DVertexBuffer9::PreLoad");
         0
     }
 
     /// D3DRESOURCETYPE ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetType(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexBuffer9::GetType");
         lock()
@@ -8430,7 +8413,7 @@ pub mod IDirect3DVertexBuffer9 {
     }
 
     /// HRESULT (UINT OffsetToLock; UINT SizeToLock; void** ppbData; DWORD Flags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Lock(
         ctx: &mut Context,
         this: u32,
@@ -8455,7 +8438,7 @@ pub mod IDirect3DVertexBuffer9 {
 
     /// HRESULT ()
     // Wine: dlls/d3d9/buffer.c d3d9_vertexbuffer_Unlock (wined3d_resource_unmap, then D3D_OK)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Unlock(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexBuffer9::Unlock");
         unlock_buffer(this);
@@ -8463,7 +8446,7 @@ pub mod IDirect3DVertexBuffer9 {
     }
 
     /// HRESULT (D3DVERTEXBUFFER_DESC* pDesc)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDesc(ctx: &mut Context, this: u32, pDesc: u32) -> u32 {
         note("IDirect3DVertexBuffer9::GetDesc");
         // D3DVERTEXBUFFER_DESC { Format (D3DFMT_VERTEXDATA), Type, Usage, Pool, Size, FVF }
@@ -8512,37 +8495,32 @@ pub mod IDirect3DIndexBuffer9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DIndexBuffer9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DIndexBuffer9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DIndexBuffer9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DIndexBuffer9::GetDevice");
         let device = lock().device;
@@ -8551,7 +8529,7 @@ pub mod IDirect3DIndexBuffer9 {
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -8566,7 +8544,7 @@ pub mod IDirect3DIndexBuffer9 {
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -8580,7 +8558,7 @@ pub mod IDirect3DIndexBuffer9 {
 
     /// HRESULT (REFGUID refguid)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DIndexBuffer9::FreePrivateData");
         free_private_data(ctx, this, refguid)
@@ -8588,7 +8566,7 @@ pub mod IDirect3DIndexBuffer9 {
 
     /// DWORD (DWORD PriorityNew)
     // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DIndexBuffer9::SetPriority");
         set_priority(this, PriorityNew)
@@ -8596,21 +8574,21 @@ pub mod IDirect3DIndexBuffer9 {
 
     /// DWORD ()
     // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DIndexBuffer9::GetPriority");
         get_priority(this)
     }
 
     /// void ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn PreLoad(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DIndexBuffer9::PreLoad");
         0
     }
 
     /// D3DRESOURCETYPE ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetType(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DIndexBuffer9::GetType");
         lock()
@@ -8621,7 +8599,7 @@ pub mod IDirect3DIndexBuffer9 {
     }
 
     /// HRESULT (UINT OffsetToLock; UINT SizeToLock; void** ppbData; DWORD Flags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Lock(
         ctx: &mut Context,
         this: u32,
@@ -8646,7 +8624,7 @@ pub mod IDirect3DIndexBuffer9 {
 
     /// HRESULT ()
     // Wine: dlls/d3d9/buffer.c d3d9_indexbuffer_Unlock (wined3d_resource_unmap, then D3D_OK)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Unlock(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DIndexBuffer9::Unlock");
         unlock_buffer(this);
@@ -8654,7 +8632,7 @@ pub mod IDirect3DIndexBuffer9 {
     }
 
     /// HRESULT (D3DINDEXBUFFER_DESC* pDesc)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDesc(ctx: &mut Context, this: u32, pDesc: u32) -> u32 {
         note("IDirect3DIndexBuffer9::GetDesc");
         // D3DINDEXBUFFER_DESC { Format, Type, Usage, Pool, Size }
@@ -8704,37 +8682,32 @@ pub mod IDirect3DTexture9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DTexture9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DTexture9::GetDevice");
         let device = lock().device;
@@ -8743,7 +8716,7 @@ pub mod IDirect3DTexture9 {
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -8758,7 +8731,7 @@ pub mod IDirect3DTexture9 {
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -8772,7 +8745,7 @@ pub mod IDirect3DTexture9 {
 
     /// HRESULT (REFGUID refguid)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DTexture9::FreePrivateData");
         free_private_data(ctx, this, refguid)
@@ -8780,7 +8753,7 @@ pub mod IDirect3DTexture9 {
 
     /// DWORD (DWORD PriorityNew)
     // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DTexture9::SetPriority");
         set_priority(this, PriorityNew)
@@ -8788,21 +8761,21 @@ pub mod IDirect3DTexture9 {
 
     /// DWORD ()
     // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::GetPriority");
         get_priority(this)
     }
 
     /// void ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn PreLoad(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DTexture9::PreLoad");
         0
     }
 
     /// D3DRESOURCETYPE ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetType(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::GetType");
         lock()
@@ -8813,21 +8786,21 @@ pub mod IDirect3DTexture9 {
     }
 
     /// DWORD (DWORD LODNew)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetLOD(_ctx: &mut Context, _this: u32, _LODNew: u32) -> u32 {
         note("IDirect3DTexture9::SetLOD");
         0
     }
 
     /// DWORD ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLOD(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DTexture9::GetLOD");
         0
     }
 
     /// DWORD ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLevelCount(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::GetLevelCount");
         level_count(this)
@@ -8836,7 +8809,7 @@ pub mod IDirect3DTexture9 {
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
     // Wine: dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
         // Wine: dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
         note("IDirect3DTexture9::SetAutoGenFilterType");
@@ -8845,7 +8818,7 @@ pub mod IDirect3DTexture9 {
 
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_GetAutoGenFilterType
     /// D3DTEXTUREFILTERTYPE ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAutoGenFilterType(_ctx: &mut Context, this: u32) -> u32 {
         // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GetAutoGenFilterType
         note("IDirect3DTexture9::GetAutoGenFilterType");
@@ -8854,7 +8827,7 @@ pub mod IDirect3DTexture9 {
 
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_GenerateMipSubLevels
     /// void ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GenerateMipSubLevels(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::GenerateMipSubLevels");
         // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GenerateMipSubLevels
@@ -8863,7 +8836,7 @@ pub mod IDirect3DTexture9 {
     }
 
     /// HRESULT (UINT Level; D3DSURFACE_DESC* pDesc)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLevelDesc(ctx: &mut Context, this: u32, Level: u32, pDesc: u32) -> u32 {
         note("IDirect3DTexture9::GetLevelDesc");
         match level(this, 0, Level) {
@@ -8873,7 +8846,7 @@ pub mod IDirect3DTexture9 {
     }
 
     /// HRESULT (UINT Level; IDirect3DSurface9** ppSurfaceLevel)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetSurfaceLevel(ctx: &mut Context, this: u32, Level: u32, ppSurfaceLevel: u32) -> u32 {
         note("IDirect3DTexture9::GetSurfaceLevel");
         match level(this, 0, Level) {
@@ -8883,7 +8856,7 @@ pub mod IDirect3DTexture9 {
     }
 
     /// HRESULT (UINT level; D3DLOCKED_RECT *locked_rect; const RECT *rect; DWORD flags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn LockRect(
         ctx: &mut Context,
         this: u32,
@@ -8909,7 +8882,7 @@ pub mod IDirect3DTexture9 {
     }
 
     /// HRESULT (UINT Level)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn UnlockRect(ctx: &mut Context, this: u32, Level: u32) -> u32 {
         note("IDirect3DTexture9::UnlockRect");
         // Wine: dlls/d3d9/texture.c d3d9_texture_2d_UnlockRect (an invalid level:
@@ -8926,7 +8899,7 @@ pub mod IDirect3DTexture9 {
     }
 
     /// HRESULT (const RECT *dirty_rect)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddDirtyRect(_ctx: &mut Context, _this: u32, _dirty_rect: u32) -> u32 {
         note("IDirect3DTexture9::AddDirtyRect");
         S_OK
@@ -8968,37 +8941,32 @@ pub mod IDirect3DCubeTexture9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DCubeTexture9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DCubeTexture9::GetDevice");
         let device = lock().device;
@@ -9007,7 +8975,7 @@ pub mod IDirect3DCubeTexture9 {
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -9022,7 +8990,7 @@ pub mod IDirect3DCubeTexture9 {
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -9036,7 +9004,7 @@ pub mod IDirect3DCubeTexture9 {
 
     /// HRESULT (REFGUID refguid)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DCubeTexture9::FreePrivateData");
         free_private_data(ctx, this, refguid)
@@ -9044,7 +9012,7 @@ pub mod IDirect3DCubeTexture9 {
 
     /// DWORD (DWORD PriorityNew)
     // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DCubeTexture9::SetPriority");
         set_priority(this, PriorityNew)
@@ -9052,21 +9020,21 @@ pub mod IDirect3DCubeTexture9 {
 
     /// DWORD ()
     // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GetPriority");
         get_priority(this)
     }
 
     /// void ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn PreLoad(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DCubeTexture9::PreLoad");
         0
     }
 
     /// D3DRESOURCETYPE ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetType(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GetType");
         lock()
@@ -9077,21 +9045,21 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// DWORD (DWORD LODNew)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetLOD(_ctx: &mut Context, _this: u32, _LODNew: u32) -> u32 {
         note("IDirect3DCubeTexture9::SetLOD");
         0
     }
 
     /// DWORD ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLOD(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GetLOD");
         0
     }
 
     /// DWORD ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLevelCount(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GetLevelCount");
         level_count(this)
@@ -9100,7 +9068,7 @@ pub mod IDirect3DCubeTexture9 {
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_cube_SetAutoGenFilterType
     // Wine: dlls/d3d9/texture.c d3d9_texture_cube_SetAutoGenFilterType
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
         // Wine: dlls/d3d9/texture.c d3d9_texture_cube_SetAutoGenFilterType
         note("IDirect3DCubeTexture9::SetAutoGenFilterType");
@@ -9109,7 +9077,7 @@ pub mod IDirect3DCubeTexture9 {
 
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_GetAutoGenFilterType
     /// D3DTEXTUREFILTERTYPE ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAutoGenFilterType(_ctx: &mut Context, this: u32) -> u32 {
         // Wine: dlls/d3d9/texture.c d3d9_texture_cube_GetAutoGenFilterType
         note("IDirect3DCubeTexture9::GetAutoGenFilterType");
@@ -9118,7 +9086,7 @@ pub mod IDirect3DCubeTexture9 {
 
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_GenerateMipSubLevels
     /// void ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GenerateMipSubLevels(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GenerateMipSubLevels");
         // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GenerateMipSubLevels
@@ -9127,7 +9095,7 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// HRESULT (UINT Level; D3DSURFACE_DESC* pDesc)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLevelDesc(ctx: &mut Context, this: u32, Level: u32, pDesc: u32) -> u32 {
         note("IDirect3DCubeTexture9::GetLevelDesc");
         match level(this, 0, Level) {
@@ -9137,7 +9105,7 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// HRESULT (D3DCUBEMAP_FACES FaceType; UINT Level; IDirect3DSurface9** ppCubeMapSurface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetCubeMapSurface(
         ctx: &mut Context,
         this: u32,
@@ -9153,7 +9121,7 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// HRESULT (D3DCUBEMAP_FACES face; UINT level; D3DLOCKED_RECT *locked_rect; const RECT *rect; DWORD flags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn LockRect(
         ctx: &mut Context,
         this: u32,
@@ -9171,7 +9139,7 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// HRESULT (D3DCUBEMAP_FACES FaceType; UINT Level)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn UnlockRect(_ctx: &mut Context, this: u32, FaceType: u32, Level: u32) -> u32 {
         note("IDirect3DCubeTexture9::UnlockRect");
         // Wine: dlls/d3d9/texture.c d3d9_texture_cube_UnlockRect (an invalid face or level:
@@ -9183,7 +9151,7 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// HRESULT (D3DCUBEMAP_FACES face; const RECT *dirty_rect)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddDirtyRect(_ctx: &mut Context, _this: u32, _face: u32, _dirty_rect: u32) -> u32 {
         note("IDirect3DCubeTexture9::AddDirtyRect");
         S_OK
@@ -9225,37 +9193,32 @@ pub mod IDirect3DVolumeTexture9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DVolumeTexture9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetDevice");
         let device = lock().device;
@@ -9264,7 +9227,7 @@ pub mod IDirect3DVolumeTexture9 {
 
     /// HRESULT (REFGUID guid; const void *data; DWORD data_size; DWORD flags)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_set_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -9279,7 +9242,7 @@ pub mod IDirect3DVolumeTexture9 {
 
     /// HRESULT (REFGUID refguid; void* pData; DWORD* pSizeOfData)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPrivateData(
         ctx: &mut Context,
         this: u32,
@@ -9293,7 +9256,7 @@ pub mod IDirect3DVolumeTexture9 {
 
     /// HRESULT (REFGUID refguid)
     // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_free_private_data
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn FreePrivateData(ctx: &mut Context, this: u32, refguid: u32) -> u32 {
         note("IDirect3DVolumeTexture9::FreePrivateData");
         free_private_data(ctx, this, refguid)
@@ -9301,7 +9264,7 @@ pub mod IDirect3DVolumeTexture9 {
 
     /// DWORD (DWORD PriorityNew)
     // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DVolumeTexture9::SetPriority");
         set_priority(this, PriorityNew)
@@ -9309,21 +9272,21 @@ pub mod IDirect3DVolumeTexture9 {
 
     /// DWORD ()
     // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetPriority");
         get_priority(this)
     }
 
     /// void ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn PreLoad(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::PreLoad");
         0
     }
 
     /// D3DRESOURCETYPE ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetType(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetType");
         lock()
@@ -9334,21 +9297,21 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// DWORD (DWORD LODNew)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetLOD(_ctx: &mut Context, _this: u32, _LODNew: u32) -> u32 {
         note("IDirect3DVolumeTexture9::SetLOD");
         0
     }
 
     /// DWORD ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLOD(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetLOD");
         0
     }
 
     /// DWORD ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLevelCount(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetLevelCount");
         level_count(this)
@@ -9356,7 +9319,7 @@ pub mod IDirect3DVolumeTexture9 {
 
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_3d_SetAutoGenFilterType
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, _this: u32, _FilterType: u32) -> u32 {
         // Wine: dlls/d3d9/texture.c d3d9_texture_3d_SetAutoGenFilterType
         note("IDirect3DVolumeTexture9::SetAutoGenFilterType");
@@ -9365,7 +9328,7 @@ pub mod IDirect3DVolumeTexture9 {
 
     // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_3d_GetAutoGenFilterType
     /// D3DTEXTUREFILTERTYPE ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAutoGenFilterType(_ctx: &mut Context, _this: u32) -> u32 {
         // Wine: dlls/d3d9/texture.c d3d9_texture_3d_GetAutoGenFilterType
         note("IDirect3DVolumeTexture9::GetAutoGenFilterType");
@@ -9373,14 +9336,14 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// void ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GenerateMipSubLevels(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GenerateMipSubLevels");
         0
     }
 
     /// HRESULT (UINT Level; D3DVOLUME_DESC *pDesc)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLevelDesc(ctx: &mut Context, this: u32, Level: u32, pDesc: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetLevelDesc");
         match level(this, 0, Level) {
@@ -9390,7 +9353,7 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// HRESULT (UINT Level; IDirect3DVolume9** ppVolumeLevel)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetVolumeLevel(ctx: &mut Context, this: u32, Level: u32, ppVolumeLevel: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetVolumeLevel");
         match level(this, 0, Level) {
@@ -9400,7 +9363,7 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// HRESULT (UINT level; D3DLOCKED_BOX *locked_box; const D3DBOX *box; DWORD flags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn LockBox(
         ctx: &mut Context,
         this: u32,
@@ -9417,7 +9380,7 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// HRESULT (UINT Level)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn UnlockBox(_ctx: &mut Context, this: u32, Level: u32) -> u32 {
         note("IDirect3DVolumeTexture9::UnlockBox");
         // Wine: dlls/d3d9/texture.c d3d9_texture_3d_UnlockBox (an invalid level:
@@ -9429,7 +9392,7 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// HRESULT (const D3DBOX *dirty_box)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddDirtyBox(_ctx: &mut Context, _this: u32, _dirty_box: u32) -> u32 {
         note("IDirect3DVolumeTexture9::AddDirtyBox");
         S_OK
@@ -9454,37 +9417,32 @@ pub mod IDirect3DVertexDeclaration9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DVertexDeclaration9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexDeclaration9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexDeclaration9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DVertexDeclaration9::GetDevice");
         let device = lock().device;
@@ -9492,7 +9450,7 @@ pub mod IDirect3DVertexDeclaration9 {
     }
 
     /// HRESULT (D3DVERTEXELEMENT9*; UINT* pNumElements)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDeclaration(ctx: &mut Context, this: u32, a0: u32, pNumElements: u32) -> u32 {
         note("IDirect3DVertexDeclaration9::GetDeclaration");
         // provenance: wine-informed dlls/d3d9/vertexdeclaration.c d3d9_vertex_declaration_GetDeclaration
@@ -9524,37 +9482,32 @@ pub mod IDirect3DVertexShader9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DVertexShader9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexShader9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexShader9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DVertexShader9::GetDevice");
         let device = lock().device;
@@ -9562,7 +9515,7 @@ pub mod IDirect3DVertexShader9 {
     }
 
     /// HRESULT (void*; UINT* pSizeOfData)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetFunction(ctx: &mut Context, this: u32, a0: u32, pSizeOfData: u32) -> u32 {
         note("IDirect3DVertexShader9::GetFunction");
         // provenance: wine-informed dlls/d3d9/shader.c d3d9_vertexshader_GetFunction
@@ -9594,37 +9547,32 @@ pub mod IDirect3DPixelShader9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DPixelShader9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DPixelShader9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DPixelShader9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DPixelShader9::GetDevice");
         let device = lock().device;
@@ -9632,7 +9580,7 @@ pub mod IDirect3DPixelShader9 {
     }
 
     /// HRESULT (void*; UINT* pSizeOfData)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetFunction(ctx: &mut Context, this: u32, a0: u32, pSizeOfData: u32) -> u32 {
         note("IDirect3DPixelShader9::GetFunction");
         // provenance: wine-informed dlls/d3d9/shader.c d3d9_pixelshader_GetFunction
@@ -9665,37 +9613,32 @@ pub mod IDirect3DStateBlock9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DStateBlock9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DStateBlock9::AddRef");
         addref(this)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DStateBlock9::Release");
         release(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DStateBlock9::GetDevice");
         let device = lock().device;
@@ -9703,7 +9646,7 @@ pub mod IDirect3DStateBlock9 {
     }
 
     /// HRESULT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Capture(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DStateBlock9::Capture");
         if super::tracing() {
@@ -9729,7 +9672,7 @@ pub mod IDirect3DStateBlock9 {
     }
 
     /// HRESULT ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Apply(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DStateBlock9::Apply");
         if super::tracing() {
@@ -9778,23 +9721,18 @@ pub mod IDirect3DQuery9 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DQuery9::QueryInterface");
         query_interface(ctx, this, riid, ppvObject)
     }
 
     /// ULONG ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DQuery9::AddRef");
         addref(this)
@@ -9803,7 +9741,7 @@ pub mod IDirect3DQuery9 {
     /// ULONG ()
     // Wine: dlls/d3d9/query.c d3d9_query_Release (the last release destroys the query, its
     // issued state with it)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DQuery9::Release");
         let left = release(ctx, this);
@@ -9814,7 +9752,7 @@ pub mod IDirect3DQuery9 {
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDevice(ctx: &mut Context, _this: u32, ppDevice: u32) -> u32 {
         note("IDirect3DQuery9::GetDevice");
         let device = lock().device;
@@ -9822,14 +9760,14 @@ pub mod IDirect3DQuery9 {
     }
 
     /// D3DQUERYTYPE ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetType(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DQuery9::GetType");
         lock().objects.get(&this).map_or(0, |o| o.format)
     }
 
     /// DWORD ()
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetDataSize(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DQuery9::GetDataSize");
         // D3DQUERYTYPE_TIMESTAMP(FREQ) are 8 bytes, VCACHE 24; the rest (EVENT, OCCLUSION) 4.
@@ -9841,7 +9779,7 @@ pub mod IDirect3DQuery9 {
     }
 
     /// HRESULT (DWORD dwIssueFlags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     // An occlusion query counts the samples drawn between D3DISSUE_BEGIN and D3DISSUE_END:
     // none when nothing was drawn (Wine's test_occlusion_query), else a full screen of them (the
     // samples aren't counted: faked).
@@ -9878,7 +9816,7 @@ pub mod IDirect3DQuery9 {
     }
 
     /// HRESULT (void* pData; DWORD dwSize; DWORD dwGetDataFlags)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetData(
         ctx: &mut Context,
         this: u32,
@@ -10127,3 +10065,6 @@ mod guest_range_tests {
         assert_eq!(ctx.memory.read::<u32>(0x2000 + 1064), 0x10de);
     }
 }
+
+#[cfg(test)]
+mod nolock_d3d9_tests;

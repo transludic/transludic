@@ -73,20 +73,20 @@ fn time_period(uPeriod: u32) -> u32 {
 }
 
 // Wine: dlls/kernel32/sync.c timeBeginPeriod
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeBeginPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
     time_period(uPeriod)
 }
 
 // Wine: dlls/kernel32/sync.c timeEndPeriod
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeEndPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
     time_period(uPeriod)
 }
 
 // Wine: dlls/winmm/time.c timeSetEvent: a delay outside 1..=65535 or a 17th timer fails (0);
 // TIME_CALLBACK_EVENT_SET/PULSE make lpTimeProc an event to set or pulse (TIME_MMSysTimeCallback).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeSetEvent(
     ctx: &mut Context,
     uDelay: u32,
@@ -205,7 +205,7 @@ fn esp_on_stack(ctx: &mut Context) -> bool {
 }
 
 // Wine: dlls/winmm/time.c timeKillEvent: an id that isn't a live timer is TIMERR_NOCANDO.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeKillEvent(_ctx: &mut Context, uTimerID: u32) -> u32 {
     let mut state = state();
     let count = state.timers.len();
@@ -471,7 +471,7 @@ const THREAD_PRIORITY_ERROR_RETURN: u32 = 0x7fff_ffff;
 /// timeGetDevCaps: TIMECAPS {wPeriodMin, wPeriodMax} in ms.
 // Wine: dlls/kernel32/sync.c timeGetDevCaps: a NULL struct or one shorter than TIMECAPS is
 // TIMERR_NOCANDO; the periods are MMSYSTIME_MININTERVAL..MAXINTERVAL (1..65535).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
     if ptc == 0 || cbtc < 8 {
         return TIMERR_NOCANDO;

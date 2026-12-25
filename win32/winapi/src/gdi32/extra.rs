@@ -11,14 +11,14 @@ use crate::{
     kernel32,
 };
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateSolidBrush(_ctx: &mut Context, color: COLORREF) -> HGDIOBJ {
     gdi32::lock().objects.add(Object::Brush(Brush(color)))
 }
 
 // Wine: dlls/win32u/brush.c NtGdiCreatePatternBrushInternal -> create_brush (BS_PATTERN): NULL
 // for a handle that isn't a bitmap; else the bitmap's image is copied (gdi32::pattern_brush).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePatternBrush(ctx: &mut Context, hbm: HBITMAP) -> HGDIOBJ {
     gdi32::pattern_brush(&ctx.memory, hbm)
 }
@@ -90,7 +90,7 @@ pub(crate) fn new_bitmap_of(ctx: &mut Context, w: u32, h: u32, bpp: u8) -> HBITM
 /// Initial bits are set as SetBitmapBits sets them (ddb_bits.rs). Wine: dlls/gdi32/objects.c
 /// CreateBitmap and dlls/win32u/bitmap.c NtGdiCreateBitmap (issue 1483: every depth was made
 /// 32-bit, so GetObject described 1-bit bitmaps as 32-bit and bitmap.c aborted).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateBitmap(
     ctx: &mut Context,
     nWidth: i32,
@@ -139,7 +139,7 @@ pub fn CreateBitmap(
     hbm
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateDIBitmap(
     ctx: &mut Context,
     _hdc: HDC,
@@ -186,7 +186,7 @@ pub fn CreateDIBitmap(
 
 /// A DIB the application draws into directly: its pixels live in guest memory and are
 /// returned through ppvBits.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateDIBSection(
     ctx: &mut Context,
     hdc: HDC,
@@ -348,7 +348,7 @@ pub(crate) fn rop_uses_src(rop: u32) -> bool {
 /// get_bounding_rect of the device corners (dlls/win32u/ntgdi_private.h; get_vis_rectangles
 /// in bitblt.c): a negative device extent (a negative width or height, a mirrored mapping)
 /// covers x + w + 1 ..= x, so the corner the extent starts from is in it (issue 2076).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool {
     if rop_uses_src(rop) {
         return false;
@@ -389,7 +389,7 @@ const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
 /// section on that memory. winapi's DIB sections own their bits, so it is refused after Wine's
 /// argument checks (a known gap; Wine's opengl32 tests call it, no game seen does).
 /// Wine: dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn D3DKMTCreateDCFromMemory(ctx: &mut Context, desc: u32) -> u32 {
     // D3DKMT_CREATEDCFROMMEMORY: pMemory is its first field.
     if desc == 0 || ctx.memory.read::<u32>(desc) == 0 {
@@ -405,7 +405,7 @@ pub fn D3DKMTCreateDCFromMemory(ctx: &mut Context, desc: u32) -> u32 {
 /// D3DKMTDestroyDCFromMemory: nothing is ever made by D3DKMTCreateDCFromMemory, so every
 /// handle pair is one Wine would refuse too (it checks hDc is a memory DC holding hBitmap).
 /// Wine: dlls/win32u/dib.c NtGdiDdDDIDestroyDCFromMemory
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn D3DKMTDestroyDCFromMemory(_ctx: &mut Context, desc: u32) -> u32 {
     if desc != 0 {
         // Wine would delete a memory DC and bitmap made some other way; they stay.

@@ -132,7 +132,7 @@ pub(crate) fn select_region(hdc: HDC, r: &Region, rtl_width: Option<i32>) -> HGD
 /// when there is none); the result's type, or ERROR for a handle that isn't a region or an
 /// unknown mode, which leave the clip region as it was (the default one if there was none).
 /// Under LAYOUT_RTL the region is mirrored in the visible width first.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) -> i32 {
     if gdi32::lock().dcs.get(hdc).is_none() {
         return gdi32::RGN_ERROR;
@@ -188,7 +188,7 @@ pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) 
 }
 
 /// Wine: dlls/gdi32/dc.c SelectClipRgn: ExtSelectClipRgn with RGN_COPY.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SelectClipRgn(ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ) -> i32 {
     ExtSelectClipRgn(ctx, hdc, hrgn, RGN_COPY)
 }
@@ -227,7 +227,7 @@ fn clip_rect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> Option<R
 /// Wine: dlls/win32u/clipping.c NtGdiIntersectClipRect: ERROR for an unknown DC; the
 /// rectangle (logical units) becomes the clip region when there is none (SIMPLEREGION), else
 /// is intersected with it; the result's type.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn IntersectClipRect(
     _ctx: &mut Context,
     hdc: HDC,
@@ -265,7 +265,7 @@ pub fn IntersectClipRect(
 /// Wine: dlls/win32u/clipping.c NtGdiExcludeClipRect: ERROR for an unknown DC; the rectangle
 /// (logical units) taken out of the clip region (the DC's surface when there is none); the
 /// result's type.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ExcludeClipRect(
     _ctx: &mut Context,
     hdc: HDC,
@@ -299,7 +299,7 @@ pub fn ExcludeClipRect(
 /// Wine: dlls/win32u/clipping.c NtGdiOffsetClipRgn: ERROR for an unknown DC, NULLREGION when
 /// there is no clip region; else it moves by (x, y) logical units scaled to device ones
 /// (viewport / window extents), x negated under LAYOUT_RTL; its type.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OffsetClipRgn(_ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> i32 {
     // Wine: dlls/gdi32/dc.c OffsetClipRgn: a WMF DC records it (METADC_OffsetClipRgn).
     if let Some(r) = super::metafile::record_clip(
@@ -335,7 +335,7 @@ pub fn OffsetClipRgn(_ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> i32 {
 /// unknown DC or a handle that isn't a region, 0 when the DC has no clip region, else 1 with
 /// the clip region copied into `hrgn` (device units; mirrored back under LAYOUT_RTL: gdi32
 /// passes NTGDI_RGN_MIRROR_RTL).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ) -> i32 {
     if gdi32::lock().dcs.get(hdc).is_none() {
         return -1;
@@ -357,7 +357,7 @@ pub fn GetClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ) -> i32 {
 
 /// Wine: dlls/gdi32/objects.c CreateRectRgnIndirect: CreateRectRgn of the RECT. A RECT it
 /// can't read: NULL (Windows faults).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateRectRgnIndirect(ctx: &mut Context, lprect: Ptr<RECT>) -> HGDIOBJ {
     let Some(r) = lprect.read(&ctx.memory) else {
         crate::guest::bad_pointer("CreateRectRgnIndirect", lprect.addr);

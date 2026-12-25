@@ -436,7 +436,7 @@ fn create_font(raw: LogFontW) -> HGDIOBJ {
 }
 
 // Wine: dlls/gdi32/text.c CreateFontIndirectW, dlls/win32u/font.c NtGdiHfontCreate (NULL: 0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateFontIndirectW(ctx: &mut Context, lplf: u32) -> HGDIOBJ {
     let Some(b) = guest::bytes(&ctx.memory, lplf, LOGFONTW_SIZE).filter(|_| lplf != 0) else {
         return HGDIOBJ::null();
@@ -447,7 +447,7 @@ pub fn CreateFontIndirectW(ctx: &mut Context, lplf: u32) -> HGDIOBJ {
 }
 
 // Wine: dlls/gdi32/text.c CreateFontIndirectA (logfont_AtoW)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateFontIndirectA(ctx: &mut Context, lplf: u32) -> HGDIOBJ {
     let Some(b) = guest::bytes(&ctx.memory, lplf, LOGFONTA_SIZE).filter(|_| lplf != 0) else {
         return HGDIOBJ::null();
@@ -457,13 +457,13 @@ pub fn CreateFontIndirectA(ctx: &mut Context, lplf: u32) -> HGDIOBJ {
 
 // Wine: dlls/gdi32/text.c CreateFontIndirectExW (ENUMLOGFONTEXDVW: its LOGFONTW first; the
 // full name, style and script are ignored there too)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateFontIndirectExW(ctx: &mut Context, lpelfe: u32) -> HGDIOBJ {
     CreateFontIndirectW(ctx, lpelfe)
 }
 
 // Wine: dlls/gdi32/text.c CreateFontIndirectExA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateFontIndirectExA(ctx: &mut Context, lpelfe: u32) -> HGDIOBJ {
     CreateFontIndirectA(ctx, lpelfe)
 }
@@ -483,7 +483,7 @@ fn create_font_fields(
 }
 
 // Wine: dlls/gdi32/text.c CreateFontW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateFontW(
     ctx: &mut Context,
     cHeight: i32,
@@ -530,7 +530,7 @@ pub fn CreateFontW(
 }
 
 // Wine: dlls/gdi32/text.c CreateFontA (the name through the ANSI code page)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateFontA(
     ctx: &mut Context,
     cHeight: i32,
@@ -587,7 +587,7 @@ fn set_dc_value(hdc: HDC, invalid: u32, f: impl FnOnce(&mut gdi32::DC) -> u32) -
 }
 
 // Wine: dlls/gdi32/dc.c SetTextColor (CLR_INVALID for an invalid DC)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetTextColor(_ctx: &mut Context, hdc: HDC, color: u32) -> u32 {
     use super::metafile as mf;
     let w = mf::color_words(color);
@@ -604,13 +604,13 @@ pub fn SetTextColor(_ctx: &mut Context, hdc: HDC, color: u32) -> u32 {
 }
 
 // Wine: dlls/gdi32/dc.c GetTextColor (0 for an invalid DC)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextColor(_ctx: &mut Context, hdc: HDC) -> u32 {
     set_dc_value(hdc, 0, |dc| dc.text_color)
 }
 
 // Wine: dlls/gdi32/dc.c SetBkColor
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetBkColor(_ctx: &mut Context, hdc: HDC, color: u32) -> u32 {
     use super::metafile as mf;
     let w = mf::color_words(color);
@@ -627,13 +627,13 @@ pub fn SetBkColor(_ctx: &mut Context, hdc: HDC, color: u32) -> u32 {
 }
 
 // Wine: dlls/gdi32/dc.c GetBkColor
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetBkColor(_ctx: &mut Context, hdc: HDC) -> u32 {
     set_dc_value(hdc, CLR_INVALID, |dc| dc.bk_color)
 }
 
 // Wine: dlls/gdi32/dc.c SetBkMode (a mode not TRANSPARENT or OPAQUE: ERROR_INVALID_PARAMETER, 0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetBkMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
     if !(TRANSPARENT..=OPAQUE).contains(&mode) {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -652,13 +652,13 @@ pub fn SetBkMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
 }
 
 // Wine: dlls/gdi32/dc.c GetBkMode
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetBkMode(_ctx: &mut Context, hdc: HDC) -> i32 {
     set_dc_value(hdc, 0, |dc| dc.bk_mode as u32) as i32
 }
 
 // Wine: dlls/gdi32/dc.c SetTextAlign (GDI_ERROR for an invalid DC)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetTextAlign(_ctx: &mut Context, hdc: HDC, align: u32) -> u32 {
     use super::metafile as mf;
     // Wine: dlls/gdi32/metadc.c METADC_SetTextAlign: metadc_param2(HIWORD, LOWORD), a 5-word
@@ -677,7 +677,7 @@ pub fn SetTextAlign(_ctx: &mut Context, hdc: HDC, align: u32) -> u32 {
 }
 
 // Wine: dlls/gdi32/dc.c GetTextAlign
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextAlign(_ctx: &mut Context, hdc: HDC) -> u32 {
     set_dc_value(hdc, GDI_ERROR, |dc| dc.text_align)
 }
@@ -762,20 +762,20 @@ fn get_text_metrics(ctx: &mut Context, hdc: HDC, out: u32, ansi: bool) -> bool {
 }
 
 // Wine: dlls/win32u/font.c NtGdiGetTextMetricsW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextMetricsW(ctx: &mut Context, hdc: HDC, lptm: u32) -> bool {
     get_text_metrics(ctx, hdc, lptm, false)
 }
 
 // Wine: dlls/gdi32/text.c GetTextMetricsA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextMetricsA(ctx: &mut Context, hdc: HDC, lptm: u32) -> bool {
     get_text_metrics(ctx, hdc, lptm, true)
 }
 
 // Wine: dlls/win32u/font.c font_GetTextFace (the name and its NUL, cut to `count`; with no
 // buffer, the length with the NUL)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextFaceW(ctx: &mut Context, hdc: HDC, c: i32, lpName: u32) -> i32 {
     let Some(f) = realize(&mut gdi32::lock(), hdc) else {
         return 0;
@@ -807,7 +807,7 @@ pub fn GetTextFaceW(ctx: &mut Context, hdc: HDC, c: i32, lpName: u32) -> i32 {
 
 // provenance: wine-port dlls/gdi32/text.c GetTextFaceA (lines 1314-1337) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 // Wine: dlls/gdi32/text.c GetTextFaceA (the count without the NUL when a buffer is given)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextFaceA(ctx: &mut Context, hdc: HDC, c: i32, lpName: u32) -> i32 {
     let Some(f) = realize(&mut gdi32::lock(), hdc) else {
         return 0;
@@ -914,7 +914,7 @@ fn text_extent(
 }
 
 // Wine: dlls/gdi32/text.c GetTextExtentExPointW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextExtentExPointW(
     ctx: &mut Context,
     hdc: HDC,
@@ -964,7 +964,7 @@ fn justify(advances: &mut [i32], is_break: impl Fn(usize) -> bool, extra: i32, r
 }
 
 // Wine: dlls/gdi32/dc.c SetTextCharacterExtra (the previous value; 0x80000000 for a bad DC)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetTextCharacterExtra(_ctx: &mut Context, hdc: HDC, extra: i32) -> i32 {
     set_dc_value(hdc, 0x8000_0000, |dc| {
         std::mem::replace(&mut dc.char_extra, extra) as u32
@@ -972,7 +972,7 @@ pub fn SetTextCharacterExtra(_ctx: &mut Context, hdc: HDC, extra: i32) -> i32 {
 }
 
 // Wine: dlls/gdi32/dc.c GetTextCharacterExtra (0x80000000 for a bad DC)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextCharacterExtra(_ctx: &mut Context, hdc: HDC) -> i32 {
     set_dc_value(hdc, 0x8000_0000, |dc| dc.char_extra as u32) as i32
 }
@@ -980,7 +980,7 @@ pub fn GetTextCharacterExtra(_ctx: &mut Context, hdc: HDC) -> i32 {
 // Wine: dlls/win32u/font.c NtGdiSetTextJustification: the extra pixels (MM_TEXT: as given,
 // made positive) over `breaks` break characters, the remainder one pixel each over the first
 // ones; no extra, no breaks. FALSE for a bad DC.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetTextJustification(_ctx: &mut Context, hdc: HDC, extra: i32, count: i32) -> bool {
     set_dc_value(hdc, 0, |dc| {
         let extra = extra.saturating_abs();
@@ -1001,7 +1001,7 @@ pub fn SetTextJustification(_ctx: &mut Context, hdc: HDC, extra: i32, count: i32
 
 // Wine: dlls/gdi32/text.c GetTextExtentExPointI, dlls/win32u/font.c NtGdiGetTextExtentExW
 // (flags 1: glyph indices)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextExtentExPointI(
     ctx: &mut Context,
     hdc: HDC,
@@ -1020,13 +1020,13 @@ pub fn GetTextExtentExPointI(
 }
 
 // Wine: dlls/gdi32/text.c GetTextExtentPointI
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextExtentPointI(ctx: &mut Context, hdc: HDC, pgiIn: u32, cgi: i32, psize: u32) -> bool {
     GetTextExtentExPointI(ctx, hdc, pgiIn, cgi, 0, 0, 0, psize)
 }
 
 // Wine: dlls/gdi32/text.c GetTextExtentExPointA (count < 0 or max_ext < -1: FALSE)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextExtentExPointA(
     ctx: &mut Context,
     hdc: HDC,
@@ -1065,7 +1065,7 @@ pub fn GetTextExtentExPointA(
 }
 
 // Wine: dlls/gdi32/text.c GetTextExtentPoint32W
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextExtentPoint32W(
     ctx: &mut Context,
     hdc: HDC,
@@ -1077,7 +1077,7 @@ pub fn GetTextExtentPoint32W(
 }
 
 // Wine: dlls/gdi32/text.c GetTextExtentPoint32A
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextExtentPoint32A(
     ctx: &mut Context,
     hdc: HDC,
@@ -1089,13 +1089,13 @@ pub fn GetTextExtentPoint32A(
 }
 
 // Wine: dlls/gdi32/text.c GetTextExtentPointW (GetTextExtentPoint32W)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextExtentPointW(ctx: &mut Context, hdc: HDC, lpString: u32, c: i32, psizl: u32) -> bool {
     GetTextExtentPoint32W(ctx, hdc, lpString, c, psizl)
 }
 
 // Wine: dlls/gdi32/text.c GetTextExtentPointA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextExtentPointA(ctx: &mut Context, hdc: HDC, lpString: u32, c: i32, psizl: u32) -> bool {
     GetTextExtentPoint32A(ctx, hdc, lpString, c, psizl)
 }
@@ -1109,7 +1109,7 @@ fn char_widths(ctx: &mut Context, hdc: HDC, chars: &[u32], out: u32) -> bool {
 }
 
 // Wine: dlls/gdi32/text.c GetCharWidth32W
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharWidth32W(
     ctx: &mut Context,
     hdc: HDC,
@@ -1125,14 +1125,14 @@ pub fn GetCharWidth32W(
 }
 
 // Wine: dlls/gdi32/text.c GetCharWidthW (as GetCharWidth32W)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharWidthW(ctx: &mut Context, hdc: HDC, iFirst: u32, iLast: u32, lpBuffer: u32) -> bool {
     GetCharWidth32W(ctx, hdc, iFirst, iLast, lpBuffer)
 }
 
 // Wine: dlls/gdi32/text.c GetCharWidth32A (the bytes first..last through the DC font's code
 // page, get_chars_by_range)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharWidth32A(
     ctx: &mut Context,
     hdc: HDC,
@@ -1147,7 +1147,7 @@ pub fn GetCharWidth32A(
 }
 
 // Wine: dlls/gdi32/text.c GetCharWidthA (as GetCharWidth32A)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharWidthA(ctx: &mut Context, hdc: HDC, iFirst: u32, iLast: u32, lpBuffer: u32) -> bool {
     GetCharWidth32A(ctx, hdc, iFirst, iLast, lpBuffer)
 }
@@ -1197,7 +1197,7 @@ fn glyph_indices(ctx: &mut Context, hdc: HDC, text: &[u32], out: u32, flags: u32
 }
 
 // Wine: dlls/win32u/font.c NtGdiGetGlyphIndicesW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetGlyphIndicesW(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u32, fl: u32) -> u32 {
     let len = (c.max(0) as usize).saturating_mul(2);
     if unreadable_string(&ctx.memory, "GetGlyphIndicesW", lpstr, len) {
@@ -1208,7 +1208,7 @@ pub fn GetGlyphIndicesW(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u3
 }
 
 // Wine: dlls/gdi32/text.c GetGlyphIndicesA (the string through the ANSI code page)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetGlyphIndicesA(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u32, fl: u32) -> u32 {
     if unreadable_string(&ctx.memory, "GetGlyphIndicesA", lpstr, c.max(0) as usize) {
         return GDI_ERROR;
@@ -1311,7 +1311,7 @@ fn glyph_metrics_bytes(g: &font::GlyphInfo) -> Vec<u8> {
 
 // Wine: dlls/win32u/font.c NtGdiGetGlyphOutline, get_glyph_outline; freetype.c
 // freetype_get_glyph_outline, get_mono_glyph_bitmap, get_antialias_glyph_bitmap
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetGlyphOutlineW(
     ctx: &mut Context,
     hdc: HDC,
@@ -1412,7 +1412,7 @@ pub fn GetGlyphOutlineW(
 
 // Wine: dlls/gdi32/text.c GetGlyphOutlineA (a character, not an index, through the DC font's
 // code page, GdiGetCodePage)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetGlyphOutlineA(
     ctx: &mut Context,
     hdc: HDC,
@@ -1542,21 +1542,21 @@ fn get_abc(ctx: &mut Context, hdc: HDC, glyphs: Option<Glyphs>, out: u32, float:
 }
 
 // Wine: dlls/gdi32/text.c GetCharABCWidthsW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharABCWidthsW(ctx: &mut Context, hdc: HDC, wFirst: u32, wLast: u32, lpABC: u32) -> bool {
     let chars = char_range(wFirst, wLast);
     get_abc(ctx, hdc, chars.as_deref().map(Glyphs::Chars), lpABC, false)
 }
 
 // Wine: dlls/gdi32/text.c GetCharABCWidthsA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharABCWidthsA(ctx: &mut Context, hdc: HDC, wFirst: u32, wLast: u32, lpABC: u32) -> bool {
     let chars = chars_by_range(hdc, wFirst, wLast);
     get_abc(ctx, hdc, chars.as_deref().map(Glyphs::Chars), lpABC, false)
 }
 
 // Wine: dlls/gdi32/text.c GetCharABCWidthsFloatW (MM_TEXT: the integer widths as floats)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharABCWidthsFloatW(
     ctx: &mut Context,
     hdc: HDC,
@@ -1569,7 +1569,7 @@ pub fn GetCharABCWidthsFloatW(
 }
 
 // Wine: dlls/gdi32/text.c GetCharABCWidthsFloatA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharABCWidthsFloatA(
     ctx: &mut Context,
     hdc: HDC,
@@ -1596,7 +1596,7 @@ fn index_range(mem: &Memory, first: u32, count: u32, pgi: u32) -> Vec<u32> {
 }
 
 // Wine: dlls/gdi32/text.c GetCharABCWidthsI, dlls/win32u/font.c font_GetCharABCWidthsI
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharABCWidthsI(
     ctx: &mut Context,
     hdc: HDC,
@@ -1611,7 +1611,7 @@ pub fn GetCharABCWidthsI(
 
 // Wine: dlls/gdi32/text.c GetCharWidthI, dlls/win32u/font.c NtGdiGetCharWidthW
 // (NTGDI_GETCHARWIDTH_INDICES: each A + B + C)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharWidthI(
     ctx: &mut Context,
     hdc: HDC,
@@ -1651,7 +1651,7 @@ fn char_widths_float(ctx: &mut Context, hdc: HDC, chars: Option<Vec<u32>>, out: 
 }
 
 // Wine: dlls/gdi32/text.c GetCharWidthFloatW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharWidthFloatW(
     ctx: &mut Context,
     hdc: HDC,
@@ -1663,7 +1663,7 @@ pub fn GetCharWidthFloatW(
 }
 
 // Wine: dlls/gdi32/text.c GetCharWidthFloatA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharWidthFloatA(
     ctx: &mut Context,
     hdc: HDC,
@@ -1678,7 +1678,7 @@ pub fn GetCharWidthFloatA(
 /// size without a buffer (or with a size of 0); else up to that many bytes from `dwOffset`
 /// into it (a read past the file's end, or a missing table, GDI_ERROR). A bitmap face isn't
 /// an sfnt in Wine (a .fon): GDI_ERROR.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetFontData(
     ctx: &mut Context,
     hdc: HDC,
@@ -1754,7 +1754,7 @@ fn write_kerning_pairs(ctx: &mut Context, pairs: &[(u16, u16, i32)], count: u32,
 
 // Wine: dlls/win32u/font.c NtGdiGetKerningPairs, font_GetKerningPairs (a buffer with a count
 // of 0: ERROR_INVALID_PARAMETER and 0; a bad DC 0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetKerningPairsW(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u32) -> u32 {
     if nPairs == 0 && lpKernPair != 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -1768,7 +1768,7 @@ pub fn GetKerningPairsW(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u3
 
 // Wine: dlls/gdi32/text.c GetKerningPairsA: the pairs whose characters both have a byte in the
 // DC font's code page (kerning_pairs_a), as bytes.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetKerningPairsA(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u32) -> u32 {
     if nPairs == 0 && lpKernPair != 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -1974,7 +1974,7 @@ fn character_placement(
 }
 
 // Wine: dlls/gdi32/text.c GetCharacterPlacementW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharacterPlacementW(
     ctx: &mut Context,
     hdc: HDC,
@@ -1995,7 +1995,7 @@ pub fn GetCharacterPlacementW(
 
 // Wine: dlls/gdi32/text.c GetCharacterPlacementA (the string through the ANSI code page,
 // lpOutString back to it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCharacterPlacementA(
     ctx: &mut Context,
     hdc: HDC,
@@ -2128,7 +2128,7 @@ static MEM_FONTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 // Wine: dlls/win32u/font.c NtGdiAddFontMemResourceEx: the bytes copied and their faces added;
 // a NULL pointer, a size of 0 or a NULL count is ERROR_INVALID_PARAMETER; no font, NULL. The
 // handle is only something unique (Wine's is the copy's address scrambled).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AddFontMemResourceEx(
     ctx: &mut Context,
     pFileView: u32,
@@ -2158,7 +2158,7 @@ pub fn AddFontMemResourceEx(
 
 // Wine: dlls/win32u/font.c NtGdiRemoveFontMemResourceEx is a stub returning TRUE; its faces
 // stay, as Wine's do.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RemoveFontMemResourceEx(_ctx: &mut Context, h: u32) -> bool {
     let _ = h;
     crate::faked::faked!(
@@ -2240,7 +2240,7 @@ fn create_scalable_font_resource(
 }
 
 // Wine: dlls/gdi32/text.c CreateScalableFontResourceW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateScalableFontResourceW(
     ctx: &mut Context,
     fdwHidden: u32,
@@ -2258,7 +2258,7 @@ pub fn CreateScalableFontResourceW(
 }
 
 // Wine: dlls/gdi32/text.c CreateScalableFontResourceA (the strings through the ANSI code page)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateScalableFontResourceA(
     ctx: &mut Context,
     fdwHidden: u32,
@@ -2276,53 +2276,53 @@ pub fn CreateScalableFontResourceA(
 }
 
 // Wine: dlls/gdi32/text.c AddFontResourceExW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AddFontResourceExW(ctx: &mut Context, name: u32, fl: u32, res: u32) -> i32 {
     let _ = res;
     add_font_resource(read_str(&ctx.memory, name, true), fl)
 }
 
 // Wine: dlls/gdi32/text.c AddFontResourceExA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AddFontResourceExA(ctx: &mut Context, name: u32, fl: u32, res: u32) -> i32 {
     let _ = res;
     add_font_resource(read_str(&ctx.memory, name, false), fl)
 }
 
 // Wine: dlls/gdi32/text.c AddFontResourceW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AddFontResourceW(ctx: &mut Context, name: u32) -> i32 {
     add_font_resource(read_str(&ctx.memory, name, true), 0)
 }
 
 // Wine: dlls/gdi32/text.c AddFontResourceA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AddFontResourceA(ctx: &mut Context, name: u32) -> i32 {
     add_font_resource(read_str(&ctx.memory, name, false), 0)
 }
 
 // Wine: dlls/gdi32/text.c RemoveFontResourceExW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RemoveFontResourceExW(ctx: &mut Context, name: u32, fl: u32, pdv: u32) -> bool {
     let _ = pdv;
     remove_font_resource(read_str(&ctx.memory, name, true), fl)
 }
 
 // Wine: dlls/gdi32/text.c RemoveFontResourceExA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RemoveFontResourceExA(ctx: &mut Context, name: u32, fl: u32, pdv: u32) -> bool {
     let _ = pdv;
     remove_font_resource(read_str(&ctx.memory, name, false), fl)
 }
 
 // Wine: dlls/gdi32/text.c RemoveFontResourceW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RemoveFontResourceW(ctx: &mut Context, name: u32) -> bool {
     remove_font_resource(read_str(&ctx.memory, name, true), 0)
 }
 
 // Wine: dlls/gdi32/text.c RemoveFontResourceA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RemoveFontResourceA(ctx: &mut Context, name: u32) -> bool {
     remove_font_resource(read_str(&ctx.memory, name, false), 0)
 }
@@ -2352,7 +2352,7 @@ const CHARSET_INFO: [(u32, u32, u32); 17] = [
 
 // Wine: dlls/gdi32/text.c TranslateCharsetInfo (TCI_SRCCHARSET 1 and TCI_SRCCODEPAGE 2 take
 // the value itself in lpSrc; TCI_SRCFONTSIG 3 a pointer to fsCsb)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn TranslateCharsetInfo(ctx: &mut Context, lpSrc: u32, lpCs: u32, dwFlags: u32) -> bool {
     let found = match dwFlags {
         3 => {
@@ -2376,7 +2376,7 @@ pub fn TranslateCharsetInfo(ctx: &mut Context, lpSrc: u32, lpCs: u32, dwFlags: u
 
 // Wine: dlls/win32u/font.c NtGdiGetTextCharsetInfo, font_GetTextCharsetInfo (a bad DC:
 // DEFAULT_CHARSET; the font's FONTSIGNATURE when asked)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextCharsetInfo(ctx: &mut Context, hdc: HDC, lpSig: u32, dwFlags: u32) -> u32 {
     let _ = dwFlags;
     let Some(info) = with_face(hdc, |r, f| (charset_of(r), r.font_signature(f))) else {
@@ -2390,7 +2390,7 @@ pub fn GetTextCharsetInfo(ctx: &mut Context, hdc: HDC, lpSig: u32, dwFlags: u32)
 }
 
 // Wine: dlls/gdi32/text.c GetTextCharset (GetTextCharsetInfo without a signature)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTextCharset(ctx: &mut Context, hdc: HDC) -> u32 {
     GetTextCharsetInfo(ctx, hdc, 0, 0)
 }
@@ -2401,7 +2401,7 @@ pub fn GetTextCharset(ctx: &mut Context, hdc: HDC) -> u32 {
 /// (TA_RTLREADING), and GCP_USEKERNING when the font has kerning pairs. A bad DC is GCP_ERROR.
 // Wine: dlls/gdi32/text.c GetFontLanguageInfo (its DIACRITIC, GLYPHS, KASHIDA and LIGATE masks
 // are 0: never set). Microsoft's d3dx9_27 imports it.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetFontLanguageInfo(ctx: &mut Context, hdc: HDC) -> u32 {
     const GCP_DBCS: u32 = 0x0001;
     const GCP_GLYPHSHAPE: u32 = 0x0010;
@@ -2436,7 +2436,7 @@ pub fn GetFontLanguageInfo(ctx: &mut Context, hdc: HDC) -> u32 {
 
 // Wine: dlls/win32u/font.c NtGdiGetFontUnicodeRanges, font_GetFontUnicodeRanges: the
 // GLYPHSET's size (cbThis, flAccel, cGlyphsSupported, cRanges, then WCRANGEs); 0 for a bad DC
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetFontUnicodeRanges(ctx: &mut Context, hdc: HDC, lpgs: u32) -> u32 {
     let Some(ranges) = with_face(hdc, |r, f| {
         f.map(|f| r.unicode_ranges(f)).unwrap_or_default()
@@ -2863,7 +2863,7 @@ pub(crate) fn ext_text_out(
 }
 
 // Wine: dlls/gdi32/text.c ExtTextOutW (count > INT_MAX: FALSE)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ExtTextOutW(
     ctx: &mut Context,
     hdc: HDC,
@@ -2901,7 +2901,7 @@ pub fn ExtTextOutW(
 
 // Wine: dlls/gdi32/text.c ExtTextOutA (the bytes through the ANSI code page; single-byte, so
 // lpDx maps one to one)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ExtTextOutA(
     ctx: &mut Context,
     hdc: HDC,
@@ -2963,13 +2963,13 @@ pub(super) fn fold_dbcs_dx(cp: u32, bytes: &[u8], dx: &[i32], n: usize) -> Vec<i
 }
 
 // Wine: dlls/gdi32/text.c TextOutW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn TextOutW(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lpString: u32, c: i32) -> bool {
     ExtTextOutW(ctx, hdc, x, y, 0, 0, lpString, c as u32, 0)
 }
 
 // Wine: dlls/gdi32/text.c TextOutA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn TextOutA(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lpString: u32, c: i32) -> bool {
     ExtTextOutA(ctx, hdc, x, y, 0, 0, lpString, c as u32, 0)
 }
@@ -3156,13 +3156,13 @@ fn outline_metrics(ctx: &mut Context, hdc: HDC, size: u32, out: u32, ansi: bool)
 
 // Wine: dlls/win32u/font.c font_GetOutlineTextMetrics (the size needed; nothing written into a
 // smaller buffer)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetOutlineTextMetricsW(ctx: &mut Context, hdc: HDC, cjCopy: u32, potm: u32) -> u32 {
     outline_metrics(ctx, hdc, cjCopy, potm, false)
 }
 
 // Wine: dlls/gdi32/text.c GetOutlineTextMetricsA (a smaller buffer gets its first bytes)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetOutlineTextMetricsA(ctx: &mut Context, hdc: HDC, cjCopy: u32, potm: u32) -> u32 {
     outline_metrics(ctx, hdc, cjCopy, potm, true)
 }
@@ -3177,7 +3177,7 @@ const OBJ_MEMDC: u32 = 10;
 const OBJ_EXTPEN: u32 = 11;
 
 // Wine: dlls/gdi32/objects.c GetCurrentObject (an unknown DC or type: NULL)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
     // A WMF DC isn't a DC to win32u: NtGdiGetDCObject finds none behind its handle, so every
     // type is NULL (Wine: dlls/gdi32/objects.c GetCurrentObject; metafile.c 4531-4532).
@@ -3228,7 +3228,7 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
 }
 
 // Wine: dlls/gdi32/objects.c GetObjectType (an unknown handle: 0, ERROR_INVALID_HANDLE)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
     let state = gdi32::lock();
     if let Some(dc) = state.dcs.get(h) {
@@ -3668,7 +3668,7 @@ fn read_logfont(ctx: &Context, addr: u32, ansi: bool) -> Option<LogFont> {
 }
 
 // Wine: dlls/gdi32/text.c EnumFontFamiliesExW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumFontFamiliesExW(
     ctx: &mut Context,
     _hdc: HDC,
@@ -3682,7 +3682,7 @@ pub fn EnumFontFamiliesExW(
 }
 
 // Wine: dlls/gdi32/text.c EnumFontFamiliesExA (enum_proc_WtoA)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumFontFamiliesExA(
     ctx: &mut Context,
     _hdc: HDC,
@@ -3729,7 +3729,7 @@ fn read_cstr_a(ctx: &Context, addr: u32) -> Option<String> {
 }
 
 // Wine: dlls/gdi32/text.c EnumFontFamiliesW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumFontFamiliesW(
     ctx: &mut Context,
     _hdc: HDC,
@@ -3744,7 +3744,7 @@ pub fn EnumFontFamiliesW(
 }
 
 // Wine: dlls/gdi32/text.c EnumFontFamiliesA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumFontFamiliesA(
     ctx: &mut Context,
     _hdc: HDC,
@@ -3759,13 +3759,13 @@ pub fn EnumFontFamiliesA(
 }
 
 // Wine: dlls/gdi32/text.c EnumFontsW (EnumFontFamiliesW)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumFontsW(ctx: &mut Context, hdc: HDC, lpLogfont: u32, lpProc: u32, lParam: u32) -> i32 {
     EnumFontFamiliesW(ctx, hdc, lpLogfont, lpProc, lParam)
 }
 
 // Wine: dlls/gdi32/text.c EnumFontsA (EnumFontFamiliesA)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumFontsA(ctx: &mut Context, hdc: HDC, lpLogfont: u32, lpProc: u32, lParam: u32) -> i32 {
     EnumFontFamiliesA(ctx, hdc, lpLogfont, lpProc, lParam)
 }

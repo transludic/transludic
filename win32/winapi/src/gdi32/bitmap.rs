@@ -18,7 +18,7 @@ impl State {
     }
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn BitBlt(
     ctx: &mut Context,
     hdc: HDC,
@@ -45,7 +45,7 @@ const SRCCOPY: u32 = 0x00cc_0020;
 
 use super::stretch_wine::{fold_pixel, plan, run_rows};
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn StretchBlt(
     ctx: &mut Context,
     hdcDest: HDC,
@@ -403,7 +403,7 @@ fn draw_plan(
 
 pub type HBITMAP = HANDLE;
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) -> HBITMAP {
     // Wine: dlls/gdi32/objects.c CreateCompatibleBitmap: a 0 width or height is the default
     // bitmap; then dlls/win32u/bitmap.c NtGdiCreateCompatibleBitmap -> NtGdiCreateBitmap: past
@@ -430,7 +430,7 @@ pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) ->
 /// (dibdrv_PutImage). The answer is the lines (after the cuts). DIB_PAL_COLORS takes the DC
 /// palette's colours (none: 0) for an image of up to 8 bits (above: no table); DIB_PAL_INDICES's
 /// table is black/white whatever bmiColors holds. The unsigned arithmetic is C's (wrapping).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetDIBitsToDevice(
     ctx: &mut Context,
     hdc: HDC,
@@ -879,7 +879,7 @@ pub(crate) fn decode_rle(
 /// `cLines` scan lines from `StartScan` (a bottom-up image's cut to the lines above StartScan;
 /// a top-down image's not) land `biHeight - cLines - StartScan` rows down the bitmap, cut to it,
 /// unclipped. The answer is the lines after that cut. The bits aren't checked (Wine doesn't).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetDIBits(
     ctx: &mut Context,
     hdc: HDC,
@@ -1060,7 +1060,7 @@ const BI_BITFIELDS: u32 = 3;
 // stretch_wine.rs stretch_dibits_coords; the destination through lp_to_dp; the return value set
 // once the source rectangle meets the image, kept when nothing of the destination is visible) ->
 // dibdrv_PutImage (copy or stretch: stretch_wine.rs plan_put).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn StretchDIBits(
     ctx: &mut Context,
     hdc: HDC,
