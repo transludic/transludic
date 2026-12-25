@@ -359,3 +359,327 @@ fn concurrent_post_peek_and_window_queries_under_strict_locks() {
         },
     );
 }
+
+/// H87: `ensure_system_class` and `register_class_ex` must check and insert atomically under one
+/// `user32` lock so concurrent callers never get ERROR_CLASS_DOES_NOT_EXIST (1407) on a builtin
+/// class or duplicate registrations instead of ERROR_CLASS_ALREADY_EXISTS (1410).
+#[test]
+fn h87_concurrent_system_class_and_register_class_ex_are_atomic() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h87_concurrent_system_class_and_register_class_ex_are_atomic"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+            ("THESEUS_CLASS_WINDOWS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+
+            // Part 1: Concurrent first-use lookup of builtin system classes.
+            for (idx, cls) in ["STATIC", "EDIT", "BUTTON", "LISTBOX", "COMBOBOX"]
+                .iter()
+                .enumerate()
+            {
+                let name_ptr = 0x3_0000 + (idx as u32) * 0x100;
+                let mut bytes = cls.as_bytes().to_vec();
+                bytes.push(0);
+                crate::guest::write_bytes(&mut mem, name_ptr, &bytes);
+
+                let b = Arc::new(Barrier::new(2));
+                let b2 = b.clone();
+                let m2 = mem.unsafe_clone();
+                let t2 = std::thread::spawn(move || {
+                    let mut ctx = context();
+                    ctx.memory = m2;
+                    ctx.thread_id = 2;
+                    ctx.cpu.regs.fs_base = 0x2000;
+                    let wcx = 0x3_4000u32;
+                    ctx.memory.write::<u32>(wcx, 48);
+                    b2.wait();
+                    let ok = call_stdcall(
+                        &mut ctx,
+                        0x2_0000,
+                        super::GetClassInfoExA_stdcall,
+                        &[0, name_ptr, wcx],
+                    );
+                    let err = crate::kernel32::GetLastError(&mut ctx);
+                    (ok, err)
+                });
+
+                let mut ctx = context();
+                ctx.memory = mem.unsafe_clone();
+                ctx.thread_id = 1;
+                ctx.cpu.regs.fs_base = 0x1000;
+                let wcx = 0x3_2000u32;
+                ctx.memory.write::<u32>(wcx, 48);
+                b.wait();
+                let ok1 = call_stdcall(
+                    &mut ctx,
+                    0x1_8000,
+                    super::GetClassInfoExA_stdcall,
+                    &[0, name_ptr, wcx],
+                );
+                let err1 = crate::kernel32::GetLastError(&mut ctx);
+                let (ok2, err2) = t2.join().unwrap();
+                assert_ne!(
+                    ok1, 0,
+                    "H87: thread 1 failed on system class {cls} (err={err1})"
+                );
+                assert_ne!(
+                    ok2, 0,
+                    "H87: thread 2 failed on system class {cls} (err={err2})"
+                );
+
+                let lower = cls.to_ascii_lowercase();
+                let count = super::lock()
+                    .windows
+                    .classes
+                    .iter()
+                    .filter(|c| c.name == lower)
+                    .count();
+                assert_eq!(count, 1, "H87: system class {cls} inserted {count} times");
+            }
+
+            // Part 2: Concurrent RegisterClassExA for the same name must produce exactly one
+            // success and one ERROR_CLASS_ALREADY_EXISTS (1410).
+            for round in 0..16u32 {
+                let name = format!("H87RaceCls{round}\0");
+                let name_ptr = 0x3_6000 + round * 0x100;
+                crate::guest::write_bytes(&mut mem, name_ptr, name.as_bytes());
+                let wcx1 = 0x3_8000 + round * 0x80;
+                let wcx2 = 0x3_9000 + round * 0x80;
+                let raw: [u32; 12] = [48, 0, CALLBACK_4, 0, 0, 0x400000, 0, 0, 0, 0, name_ptr, 0];
+                mem.write(wcx1, raw);
+                mem.write(wcx2, raw);
+
+                let b = Arc::new(Barrier::new(2));
+                let b2 = b.clone();
+                let m2 = mem.unsafe_clone();
+                let t2 = std::thread::spawn(move || {
+                    let mut ctx = context();
+                    ctx.memory = m2;
+                    ctx.thread_id = 2;
+                    ctx.cpu.regs.fs_base = 0x2000;
+                    b2.wait();
+                    let atom = call_stdcall(&mut ctx, 0x2_0000, RegisterClassExA_stdcall, &[wcx2]);
+                    let err = crate::kernel32::GetLastError(&mut ctx);
+                    (atom, err)
+                });
+
+                let mut ctx = context();
+                ctx.memory = mem.unsafe_clone();
+                ctx.thread_id = 1;
+                ctx.cpu.regs.fs_base = 0x1000;
+                b.wait();
+                let atom1 = call_stdcall(&mut ctx, 0x1_8000, RegisterClassExA_stdcall, &[wcx1]);
+                let err1 = crate::kernel32::GetLastError(&mut ctx);
+                let (atom2, err2) = t2.join().unwrap();
+
+                match (atom1 != 0, atom2 != 0) {
+                    (true, false) => assert_eq!(err2, 1410, "H87: loser must get 1410"),
+                    (false, true) => assert_eq!(err1, 1410, "H87: loser must get 1410"),
+                    other => panic!(
+                        "H87: round {round} expected exactly one RegisterClassExA winner, got {other:?} (a1={atom1}, e1={err1}, a2={atom2}, e2={err2})"
+                    ),
+                }
+                let lower = format!("h87racecls{round}");
+                let count = super::lock()
+                    .windows
+                    .classes
+                    .iter()
+                    .filter(|c| c.name == lower)
+                    .count();
+                assert_eq!(count, 1, "H87: duplicate class registered for {lower}");
+            }
+        },
+    );
+}
+
+/// H88: `erase_background` must hold `user32::lock()` across pixel writes so a concurrent
+/// `Window::fit` cannot free or reallocate the host window's pixel buffer underneath.
+#[test]
+fn h88_erase_background_serializes_with_window_fit() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h88_erase_background_serializes_with_window_fit"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let mut ctx = context();
+            ctx.memory = mem.unsafe_clone();
+            ctx.thread_id = 1;
+            ctx.cpu.regs.fs_base = 0x1000;
+
+            const WM_ERASEBKGND: u32 = 0x0014;
+            let hwnd = super::create_host_window("h88", 64, 64).to_raw();
+            {
+                let mut st = super::lock();
+                st.wndclass = Some(super::WndClass {
+                    wndproc: ctx.indirect32(CALLBACK_4),
+                    background: Some(crate::gdi32::Brush(crate::gdi32::COLORREF::from_rgb(
+                        0x12, 0x34, 0x56,
+                    ))),
+                });
+                if let Some(win) = st.window.as_mut() {
+                    let _ = win.ensure_pixels(&mut ctx);
+                }
+            }
+
+            // Part 1: Forced-order check — while Thread 1 holds `user32::lock()` (as during
+            // `Window::fit`), Thread 2's `WM_ERASEBKGND` cannot proceed until released.
+            let b = Arc::new(Barrier::new(2));
+            let (done_tx, done_rx) = mpsc::channel();
+            let b_w = b.clone();
+            let m_w = mem.unsafe_clone();
+            let eraser = std::thread::spawn(move || {
+                let mut wctx = context();
+                wctx.memory = m_w;
+                wctx.thread_id = 2;
+                wctx.cpu.regs.fs_base = 0x2000;
+                b_w.wait();
+                let r = call_stdcall(
+                    &mut wctx,
+                    0x2_0000,
+                    super::DefWindowProcA_stdcall,
+                    &[hwnd, WM_ERASEBKGND, 0, 0],
+                );
+                done_tx.send(r).unwrap();
+            });
+
+            let st = super::lock();
+            b.wait();
+            assert!(
+                done_rx.try_recv().is_err(),
+                "H88: erase_background completed while user32::lock() was held"
+            );
+            drop(st);
+            assert_eq!(
+                done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                1,
+                "H88: WM_ERASEBKGND should return TRUE"
+            );
+            eraser.join().unwrap();
+
+            // Part 2: Concurrent `WM_ERASEBKGND` vs `Window::fit` resizes synchronized at a Barrier.
+            let b2 = Arc::new(Barrier::new(2));
+            let b2_w = b2.clone();
+            let m2 = mem.unsafe_clone();
+            let resizer = std::thread::spawn(move || {
+                let mut wctx = context();
+                wctx.memory = m2;
+                wctx.thread_id = 3;
+                wctx.cpu.regs.fs_base = 0x3000;
+                b2_w.wait();
+                for i in 0..40u32 {
+                    let dim = 32 + (i % 4) * 16;
+                    let mut st = super::lock();
+                    if let Some(win) = st.window.as_mut() {
+                        win.fit(&mut wctx, dim, dim);
+                    }
+                }
+            });
+
+            b2.wait();
+            for _ in 0..40 {
+                let r = call_stdcall(
+                    &mut ctx,
+                    0x1_8000,
+                    super::DefWindowProcA_stdcall,
+                    &[hwnd, WM_ERASEBKGND, 0, 0],
+                );
+                assert_eq!(r, 1);
+            }
+            resizer.join().unwrap();
+        },
+    );
+}
+
+/// H98: `poll_host` / `poll_host_all` must dequeue `SendInput` and scripted events under
+/// `user32::lock()` alongside enqueueing them so concurrent pollers cannot reorder events.
+#[test]
+fn h98_concurrent_poll_host_preserves_injected_input_order() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h98_concurrent_poll_host_preserves_injected_input_order"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let mut ctx = context();
+            ctx.memory = mem.unsafe_clone();
+            ctx.thread_id = 1;
+            ctx.cpu.regs.fs_base = 0x1000;
+            let hwnd = super::create_host_window("h98", 64, 64).to_raw();
+
+            let key_msg = |vk: u8| {
+                host::Message::KeyDown(host::KeyMessage {
+                    vkey: vk,
+                    scancode: vk,
+                    extended: false,
+                    repeat: false,
+                    time: None,
+                })
+            };
+
+            // Forced-order proof: while Thread 1 holds `user32::lock()`, Thread 2 calling
+            // `poll_host_all()` must NOT dequeue `INJECTED` before acquiring `user32::lock()`.
+            super::input::inject_host(key_msg(0x41)); // 'A'
+            let b = Arc::new(Barrier::new(2));
+            let (done_tx, done_rx) = mpsc::channel();
+            let b_w = b.clone();
+            let poller = std::thread::spawn(move || {
+                b_w.wait();
+                super::poll_host_all();
+                done_tx.send(()).unwrap();
+            });
+
+            let st = super::lock();
+            b.wait();
+            // Even after Thread 2 starts polling, `INJECTED` cannot have been drained yet because
+            // `poll_host_all` takes `user32::lock()` BEFORE `take_injected()`.
+            std::thread::yield_now();
+            assert!(
+                super::input::has_injected(),
+                "H98: poll_host_all drained INJECTED before acquiring user32::lock()"
+            );
+            super::input::inject_host(key_msg(0x42)); // 'B'
+            assert!(done_rx.try_recv().is_err());
+            drop(st);
+
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            poller.join().unwrap();
+
+            // Verify 'A' was enqueued before 'B' in the message queue.
+            let msg_buf = 0x3_0000u32;
+            let mut vks = Vec::new();
+            while call_stdcall(
+                &mut ctx,
+                0x1_8000,
+                PeekMessageA_stdcall,
+                &[
+                    msg_buf,
+                    hwnd,
+                    super::WM::KEYDOWN as u32,
+                    super::WM::KEYDOWN as u32,
+                    1,
+                ],
+            ) != 0
+            {
+                vks.push(ctx.memory.read::<u32>(msg_buf + 8));
+            }
+            assert_eq!(vks, vec![0x41, 0x42], "H98: injected keys reordered");
+        },
+    );
+}

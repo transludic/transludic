@@ -220,16 +220,9 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     let Err(name) = key else { return };
     let stand_in = STAND_IN_CLASSES.contains(&name.as_str());
     if !(stand_in || SYSTEM_CLASSES.contains(&name.as_str()))
-        || !lock().windows.system_classes_made.insert(name.clone())
+        || lock().windows.system_classes_made.contains(name)
     {
         return;
-    }
-    if stand_in {
-        crate::faked::faked!(
-            "user32",
-            "a builtin class user32 doesn't model (Message, IME, comctl32's statusbar, toolbar, updown, ...): a DefWindowProc stand-in, the control's messages do nothing"
-        );
-        log::warn!("CreateWindowEx: class {name:?} is a DefWindowProc stand-in");
     }
     // DefWindowProc, as the program has it: W, else A (a program importing only one has only
     // that one; Prey's engine imports DefWindowProcA); 0 (call_wndproc's DefWindowProc) with
@@ -251,27 +244,45 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     let Some(atom) = user_atom(name) else { return };
     // (A system class's module is user32's: Wine's builtin classes are registered for it.)
     let hinstance = user32_module().unwrap_or(0);
-    let mut st = lock();
-    let ws = &mut st.windows;
-    let id = next_class_id(ws);
-    ws.classes.push(ClassInfo {
-        id,
-        name: name.clone(),
-        atom,
-        local: false,
-        style: 0,
-        wndproc,
-        cls_extra: 0,
-        wnd_extra,
-        hinstance,
-        hicon: 0,
-        hcursor: 0,
-        hbr_background: 0,
-        menu_name: 0,
-        hicon_sm: 0,
-        extra: Vec::new(),
-        unicode: !dialog && ctx.try_proc_addr(super::DefWindowProcW_stdcall).is_some(),
-    });
+    let unicode = !dialog && ctx.try_proc_addr(super::DefWindowProcW_stdcall).is_some();
+    // H87: check `system_classes_made` and insert the `ClassInfo` atomically under one `user32`
+    // lock so a concurrent thread can never observe the class marked made before it exists in
+    // `ws.classes`.
+    let inserted = {
+        let mut st = lock();
+        let ws = &mut st.windows;
+        if !ws.system_classes_made.insert(name.clone()) {
+            false
+        } else {
+            let id = next_class_id(ws);
+            ws.classes.push(ClassInfo {
+                id,
+                name: name.clone(),
+                atom,
+                local: false,
+                style: 0,
+                wndproc,
+                cls_extra: 0,
+                wnd_extra,
+                hinstance,
+                hicon: 0,
+                hcursor: 0,
+                hbr_background: 0,
+                menu_name: 0,
+                hicon_sm: 0,
+                extra: Vec::new(),
+                unicode,
+            });
+            true
+        }
+    };
+    if inserted && stand_in {
+        crate::faked::faked!(
+            "user32",
+            "a builtin class user32 doesn't model (Message, IME, comctl32's statusbar, toolbar, updown, ...): a DefWindowProc stand-in, the control's messages do nothing"
+        );
+        log::warn!("CreateWindowEx: class {name:?} is a DefWindowProc stand-in");
+    }
 }
 
 /// DLGWINDOWEXTRA: a dialog's extra window bytes (DWLP_MSGRESULT, DWLP_DLGPROC, DWLP_USER...).
@@ -661,10 +672,15 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     };
     const CS_GLOBALCLASS: u32 = 0x4000;
     let local = r(4) & CS_GLOBALCLASS == 0;
-    if let Some(id) = find_class(ctx, &Err(name.clone()), Some(instance)) {
-        if class_by_id(&lock().windows, id).is_some_and(|c| c.local == local) {
-            crate::kernel32::set_last_error(1410); // ERROR_CLASS_ALREADY_EXISTS
-            return 0;
+    let lookup_key = Err(name.clone());
+    ensure_system_class(ctx, &lookup_key);
+    {
+        let st = lock();
+        if let Some(id) = find_class_registered_in(&st.windows, &lookup_key, Some(instance)) {
+            if class_by_id(&st.windows, id).is_some_and(|c| c.local == local) {
+                crate::kernel32::set_last_error(1410); // ERROR_CLASS_ALREADY_EXISTS
+                return 0;
+            }
         }
     }
     // The class's atom: its name's in the user atom table (Wine: dlls/win32u/class.c
@@ -674,7 +690,21 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     };
     let menu_name = copy_menu_name(ctx, r(36), wide);
     let wndproc = ctx.indirect32(r(8));
+    // H87: re-check for a conflicting class and insert atomically under one `user32` lock so two
+    // concurrent `RegisterClassEx` calls for the same name cannot both succeed.
     let mut st = lock();
+    if let Some(id) = find_class_registered_in(&st.windows, &lookup_key, Some(instance)) {
+        if class_by_id(&st.windows, id).is_some_and(|c| c.local == local) {
+            drop(st);
+            if menu_name >= 0x1_0000 {
+                crate::kernel32::lock()
+                    .process_heap
+                    .free(&mut ctx.memory, menu_name);
+            }
+            crate::kernel32::set_last_error(1410); // ERROR_CLASS_ALREADY_EXISTS
+            return 0;
+        }
+    }
     let class = ClassInfo {
         id: next_class_id(&mut st.windows),
         name,

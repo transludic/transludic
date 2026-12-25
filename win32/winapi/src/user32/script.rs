@@ -35,7 +35,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use host::{KeyMessage, Message, MouseButton, MouseMessage};
 
@@ -337,6 +337,13 @@ struct Script {
 const MAX_GAP_MS: u32 = 1000;
 
 static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
+/// True until `due_events` confirms `SCRIPT` is initialized with no remaining steps; set back to
+/// true by `push`. Lets `poll_host` skip locking `user32` when no scripted steps are pending.
+static HAS_SCRIPT: AtomicBool = AtomicBool::new(true);
+
+pub(super) fn may_have_due() -> bool {
+    HAS_SCRIPT.load(Ordering::Acquire)
+}
 
 /// (vkey, scancode, extended) for a key name.
 fn key(name: &str) -> Option<(u8, u8, bool)> {
@@ -506,6 +513,9 @@ pub fn push(text: &str) {
         script.next_at = now;
     }
     script.steps.extend(parse(text));
+    if !script.steps.is_empty() {
+        HAS_SCRIPT.store(true, Ordering::Release);
+    }
 }
 
 /// The scripted events due now.
@@ -514,6 +524,7 @@ pub fn due_events() -> Vec<Message> {
     // Called on every message poll: without steps left, don't read the clock (in a browser
     // that is a call out to JavaScript).
     if guard.as_ref().is_some_and(|s| s.steps.is_empty()) {
+        HAS_SCRIPT.store(false, Ordering::Release);
         return Vec::new();
     }
     let host_now = host::host().time();
@@ -699,8 +710,11 @@ pub fn due_events() -> Vec<Message> {
     }
     // The route clock ends with the route: steps pushed later (bot.rs) run on host time, and
     // presents stop reading the host clock (issue 2683).
-    if script.steps.is_empty() && PACE_CAP.swap(0, Ordering::Relaxed) != 0 {
-        log::info!("THESEUS_INPUT: steps done at {now} ms; clock: wall");
+    if script.steps.is_empty() {
+        HAS_SCRIPT.store(false, Ordering::Release);
+        if PACE_CAP.swap(0, Ordering::Relaxed) != 0 {
+            log::info!("THESEUS_INPUT: steps done at {now} ms; clock: wall");
+        }
     }
     out
 }
