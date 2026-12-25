@@ -99,6 +99,8 @@ pub struct Exit {
     pub pc: V,
     pub frame: u32,
     pub next: u32,
+    /// Tracked arithmetic flags (iced `RflagsBits`) this exit may observe; 0 when none.
+    pub flags: u32,
     pub state: [V; NP],
 }
 

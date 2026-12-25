@@ -969,6 +969,11 @@ impl CodeGen<'_> {
         }
         // Jump tables: the front end branches to their known targets (front::Formed::jumps).
         let mut jumps: HashMap<u32, Vec<u32>> = HashMap::new();
+        // Indirect jumps known to target non-context Windows imports (`jmp [iat]`).
+        let mut import_jumps: HashSet<u32> = HashSet::new();
+        // Direct branch targets leaving this function that aren't analyzed blocks or safe
+        // Windows imports: keep all flags live for them.
+        let mut unknown_jumps: HashSet<u32> = HashSet::new();
         // The spin checks, where Rust mode has them (gen_func_block_code): none in a flat DOS
         // module; a read-only self-loop's every time round, then func::spin_heads'.
         let dos = self.module.is_flat_dos();
@@ -1049,6 +1054,30 @@ impl CodeGen<'_> {
             let Some(last) = is.last() else { continue };
             if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
                 jumps.insert(last.ip.to_addr(), ts.clone());
+            } else if !dos
+                && last.iced.flow_control() == FlowControl::IndirectBranch
+                && let Some(name) = last.hint.as_deref()
+                && super::regmask::builtin_writes(name) != super::regmask::ALL
+                && !func::returns_twice(name)
+            {
+                import_jumps.insert(last.ip.to_addr());
+            }
+            if !dos {
+                let (succs, _) = func::edges(is, &part.jump_targets);
+                for t in succs {
+                    if !f.blocks.contains(&t) && !part.owner.contains_key(&t) {
+                        let safe_builtin = match func::resolve_call(blocks, t) {
+                            func::CallTarget::Builtin(name) => {
+                                super::regmask::builtin_writes(name) != super::regmask::ALL
+                                    && !func::returns_twice(name)
+                            }
+                            func::CallTarget::Code(_) => false,
+                        };
+                        if !safe_builtin {
+                            unknown_jumps.insert(t);
+                        }
+                    }
+                }
             }
             // Rust mode's spin_wait() self-loop (gen_func_block_code).
             if !dos
@@ -1111,7 +1140,11 @@ impl CodeGen<'_> {
             Some((entry, ret)) => {
                 let owner = part.split.get(&f.entry).copied().unwrap_or(f.entry);
                 let returns = ret.contains(&f.entry) || ret.contains(&owner);
-                formed.with_call_reads(entry.iter().copied().collect(), returns)
+                let mut reads: HashSet<u32> = entry.iter().copied().collect();
+                reads.extend(&unknown_jumps);
+                formed
+                    .with_call_reads(reads, returns)
+                    .with_tail_jumps(import_jumps)
             }
             None => formed,
         };

@@ -386,7 +386,7 @@ impl<'b> Told<'b> {
     }
 
     /// A call or jump through a pointer can take this function's address from somewhere.
-    fn open(&self, pc: u32) -> bool {
+    pub(super) fn open(&self, pc: u32) -> bool {
         self.taken.contains(&pc) || self.exported.contains(&pc)
     }
 
@@ -439,6 +439,32 @@ impl<'b> Told<'b> {
             skip: &twice,
         };
         facts.frames(opt, &around)
+    }
+
+    /// Populate register liveness masks (`ret_regs`, `call_regs`, `cont_regs`) on `bodies`
+    /// from the strict whole-module `facts`. Outside callers (exports, unlowered code, module
+    /// entry point) and Windows callbacks (returning `EAX:EDX` and preserving `SAVED`) are
+    /// accounted for conservatively.
+    pub(super) fn fill_body_regs(
+        &self,
+        facts: &Facts,
+        bodies: &mut crate::llvm::BodyFacts,
+        entry_point: Option<u32>,
+    ) {
+        let mut direct = self.unseen_direct.clone();
+        direct.extend(entry_point);
+        let callers = Callers {
+            open: &|pc| self.open(pc),
+            direct: &direct,
+            indirect: 0,
+            whole: &|pc| self.split.get(&pc).copied(),
+        };
+        let pointer = if self.unseen_indirect {
+            facts::ALL
+        } else {
+            facts::SAVED | 0b101
+        };
+        bodies.fill_regs(facts, &callers, pointer);
     }
 
     /// The registers something after a normal return of each function may use, and those the

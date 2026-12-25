@@ -1793,10 +1793,11 @@ pub fn flag_modes(
         .filter_map(|t| part.owner.get(t))
         .map(|&o| part.split.get(&o).copied().unwrap_or(o))
         .collect();
-    // Direct calls into the middle of a function (not to an entry): the callee is the block
-    // there, whose flags in are what the call hands; its function returns for it.
+    // Direct calls and out-of-function jumps into the middle of a function (not to an entry):
+    // the callee/target is the block there, whose flags in are what the edge hands; its function
+    // returns for it.
     let entries: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
-    let inner_calls: HashSet<u32> = part
+    let mut inner_calls: HashSet<u32> = part
         .funcs
         .iter()
         .flat_map(|f| f.blocks.iter())
@@ -1806,6 +1807,13 @@ pub fn flag_modes(
         .filter_map(|i| near_target(&i.iced))
         .filter(|t| !entries.contains(t))
         .collect();
+    for (targets, _) in exits.values() {
+        for &t in targets {
+            if !entries.contains(&t) && part.owner.contains_key(&t) {
+                inner_calls.insert(t);
+            }
+        }
+    }
     let mut readers = HashSet::new();
     let mut returners: HashSet<u32> = HashSet::new();
     loop {

@@ -91,6 +91,7 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         pc,
         frame: 0,
         next: 0,
+        flags: u32::MAX,
         state,
     })));
     Region {
@@ -363,6 +364,7 @@ fn op_brif_br_poll() {
         pc: out,
         frame: 0,
         next: 0,
+        flags: u32::MAX,
         state: p,
     })));
     let mut b1: Vec<Op> = (0..NP as u32).map(Op::Param).collect();
@@ -378,6 +380,7 @@ fn op_brif_br_poll() {
             pc: head,
             frame: 0,
             next: 0,
+            flags: u32::MAX,
             state: p,
         })),
     })));
@@ -422,6 +425,7 @@ fn op_call() {
                 pc: t,
                 frame: 0,
                 next: 0x1005,
+                flags: u32::MAX,
                 state: p,
             },
             cont,
@@ -443,6 +447,7 @@ fn op_call() {
                 pc,
                 frame: 0,
                 next: 0,
+                flags: u32::MAX,
                 state: p,
             })));
             blocks.push(Block {

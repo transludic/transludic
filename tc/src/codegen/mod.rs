@@ -2045,6 +2045,7 @@ regs.esp = {stack_pointer:#x};
                     blocks,
                     &self.mem.bytes,
                     exports,
+                    Some(self.module.entry_point().to_addr()),
                     &slots,
                     self.ir_call_flags.as_ref(),
                 )

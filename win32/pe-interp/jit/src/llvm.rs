@@ -1661,7 +1661,7 @@ impl Lx<'_> {
         }
         let flags = x.state[P_FLAGS as usize];
         let merged = self.late.get(&self.bi).is_some_and(|p| p.returning);
-        if x.kind == EXIT_RET && !self.returns_flags {
+        if (x.flags == 0 && !self.writes_direction) || (x.kind == EXIT_RET && !self.returns_flags) {
             self.commit_masked(&x.state, !(1 << P_FLAGS));
         } else if self.guarded_return
             && x.kind == EXIT_RET
@@ -2235,10 +2235,20 @@ impl Lx<'_> {
                             "  {me}x = sext i32 {x} to i64\n  {me}y = sext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = ashr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
                         );
                     } else if let Some(c) = cmp {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}c = icmp {c} i32 {x}, {y}\n  {me} = zext i1 {me}c to i32"
-                        );
+                        if x == y {
+                            let k = matches!(
+                                bo,
+                                Bin::Eq | Bin::LeU | Bin::GeU | Bin::LeS | Bin::GeS
+                            ) as u32;
+                            let _ = writeln!(self.body, "  {me} = add i32 {k}, 0");
+                        } else {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}c = icmp {c} i32 {x}, {y}\n  {me} = zext i1 {me}c to i32"
+                            );
+                        }
+                    } else if matches!(bo, Bin::Xor | Bin::Sub) && x == y {
+                        let _ = writeln!(self.body, "  {me} = add i32 0, 0");
                     } else {
                         let o = match bo {
                             Bin::Add => "add",
@@ -3161,6 +3171,8 @@ impl Lx<'_> {
             // `call_primary` sets the flags a primary entry gets. Only a
             // rejected call or dispatch fallback needs the guest flags at CALL.
             self.commit_masked(&c.exit.state, !(1 << P_FLAGS | overwritten));
+        } else if c.exit.flags == 0 && !self.writes_direction {
+            self.commit_masked(&c.exit.state, !(1 << P_FLAGS));
         } else {
             self.commit_state(&c.exit.state);
         }

@@ -70,6 +70,7 @@ pub(super) fn marks(
     blocks: &HashMap<u32, Block>,
     image: &[u8],
     exports: &[u32],
+    entry_point: Option<u32>,
     slots: &HashMap<u32, u32>,
     flags: Option<&CallReads>,
 ) -> Result<Marks, String> {
@@ -90,7 +91,7 @@ pub(super) fn marks(
     let stops = ir.steps.iter().filter(|s| s.kind == Kind::Stops);
     let stops: BTreeSet<u32> = stops.map(|s| s.func).collect();
     let (warned, undefined): (Vec<_>, Vec<_>) = reads
-        .undefined(&lowered)
+        .undefined(&lowered, &|pc| told.open(pc))
         .into_iter()
         .partition(|(f, _)| stops.contains(f));
     for (_, what) in warned {
@@ -150,6 +151,7 @@ pub(super) fn marks(
     let mut normal_ret = crate::llvm::prove_normal_returns(ir.regions.iter());
     normal_ret.retain(|pc| !skip_normal.contains(pc));
     bodies.normal_ret = Some(normal_ret);
+    told.fill_body_regs(&facts, &mut bodies, entry_point);
     for r in &ir.regions {
         let Some(f) = facts.funcs.get(&r.pc).filter(|f| !f.split) else {
             continue;
@@ -359,11 +361,58 @@ impl<'a> Reads<'a> {
     }
 
     /// The flags read where nothing defines them, by function. `lowered`: the functions in IR
-    /// mode.
-    fn undefined(&self, lowered: &dyn Fn(&u32) -> bool) -> Vec<(u32, String)> {
+    /// mode. `open`: functions whose address is taken or exported (may be called via a pointer).
+    fn undefined(
+        &self,
+        lowered: &dyn Fn(&u32) -> bool,
+        open: &dyn Fn(u32) -> bool,
+    ) -> Vec<(u32, String)> {
         let mut found = BTreeSet::new();
+        let mut direct_targets = BTreeSet::new();
+        let mut has_pointer_call = false;
+        for f in &self.part.funcs {
+            for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
+                self.walk(code, &mut |i, callee, _| match callee {
+                    Callee::Code(t) => {
+                        direct_targets.insert(t);
+                    }
+                    Callee::Open
+                        if lowered(&f.entry)
+                            && i.iced.flow_control() == FlowControl::IndirectCall
+                            && i.hint.is_none() =>
+                    {
+                        has_pointer_call = true;
+                    }
+                    Callee::Open => {}
+                });
+                for t in self.successors(code) {
+                    if !f.blocks.contains(&t) {
+                        direct_targets.insert(t);
+                    }
+                }
+            }
+        }
         for f in &self.part.funcs {
             let own = self.after(f.entry);
+            if has_pointer_call
+                && lowered(&f.entry)
+                && !self.part.split.contains_key(&f.entry)
+                && open(f.entry)
+                && !direct_targets.contains(&f.entry)
+            {
+                let bits = self.entry.get(&f.entry).copied().unwrap_or_default().read;
+                if bits != 0 {
+                    found.insert((
+                        f.entry,
+                        format!(
+                            "function {:#x}: {} read at entry of a pointer-called function, \
+                             where nothing defines them",
+                            f.entry,
+                            names(bits),
+                        ),
+                    ));
+                }
+            }
             let mut report = |i: &Instr, bits: u32, what: &str| {
                 if bits != 0 {
                     let what = format!(

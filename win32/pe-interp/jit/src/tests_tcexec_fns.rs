@@ -6100,6 +6100,7 @@ fn tc_simd_cvt_saturating_use() {
             pc: t + 7,
             frame: 0,
             next: 0,
+            flags: u32::MAX,
             state,
         })));
         let r = ir::Region {

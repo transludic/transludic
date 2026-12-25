@@ -193,6 +193,10 @@ pub struct Formed {
     /// func::flag_modes' `ret`), so its returns hand them back. Else a return reads none:
     /// llvm.rs stores no flags at one (callflags.rs' marks, which tc checks are among these).
     returns_flags: bool,
+    /// tc, a Windows image: indirect jumps (`End::JmpInd`) known to be tail calls into Windows
+    /// imports (not context-restoring ones), by instruction address. Combined with ESP-balanced
+    /// pointer tail jumps in `pointer_tail_jumps()`.
+    tail_jumps: HashSet<u32>,
     /// tc: the instructions left to an interpreter step (`tcfn::form_steps`), by address. Each
     /// block that reaches one leaves there with `EXIT_TRAP`, which comes back: whatever reads
     /// the region must take such an exit as reading and writing all the state (the registers,
@@ -293,6 +297,270 @@ impl Formed {
         self
     }
 
+    /// tc, a Windows image: indirect jumps (`End::JmpInd`) known to target non-context Windows
+    /// imports (`jmp [iat]`).
+    pub fn with_tail_jumps(mut self, jumps: HashSet<u32>) -> Self {
+        self.tail_jumps = jumps;
+        self
+    }
+
+    /// Indirect jumps (`End::JmpInd` with no jump table) that are tail calls to a callee rather
+    /// than intra-function computed jumps or `longjmp`: those explicitly marked as non-context
+    /// Windows imports (`tail_jumps`), plus in a non-split function any `jmp reg` / `jmp [base+d]`
+    /// (no scaled index) where every reachable path from entry arrives with `esp == entry_esp`.
+    fn pointer_tail_jumps(&self) -> HashSet<u32> {
+        let mut out = if self.call_reads.is_some() {
+            self.tail_jumps.clone()
+        } else {
+            return HashSet::new();
+        };
+        if self.siblings.is_some() {
+            return out;
+        }
+        let has_candidate = self.blocks.iter().any(|b| {
+            b.frame == 0
+                && b.end == End::JmpInd
+                && b.to > b.from
+                && self.instrs.get(b.to - 1).is_some_and(|l| {
+                    !self.jumps.contains_key(&l.ip32())
+                        && !out.contains(&l.ip32())
+                        && l.memory_index() == Register::None
+                })
+        });
+        if !has_candidate {
+            return out;
+        }
+        // Forward tracking of (esp - entry_esp, ebp - entry_esp) per block.
+        let n = self.blocks.len();
+        let mut state: Vec<Option<(Option<i32>, Option<i32>)>> = vec![None; n];
+        state[0] = Some((Some(0), None));
+        let mut work = vec![0usize];
+        let step_esp = |i: &Instruction, esp: &mut Option<i32>, ebp: &mut Option<i32>| {
+            use Mnemonic::*;
+            let imm_patched = self.imm_patched(i);
+            let disp_patched = self.patched.get(&i.ip32()).is_some_and(|p| p.disp.1 != 0);
+            match i.mnemonic() {
+                Push if i.op_count() == 1
+                    && !matches!(
+                        i.code(),
+                        Code::Push_r16 | Code::Push_rm16 | Code::Pushw_imm8 | Code::Push_imm16
+                    ) =>
+                {
+                    *esp = esp.map(|d| d.wrapping_sub(4));
+                }
+                Pusha | Pushad => *esp = esp.map(|d| d.wrapping_sub(32)),
+                Pushfd => *esp = esp.map(|d| d.wrapping_sub(4)),
+                Pushf => *esp = esp.map(|d| d.wrapping_sub(2)),
+                Pop if i.op_count() == 1
+                    && !matches!(i.code(), Code::Pop_r16 | Code::Pop_rm16)
+                    && !(i.op0_kind() == OpKind::Register
+                        && matches!(i.op0_register(), Register::ESP | Register::SP)) =>
+                {
+                    if i.op0_kind() == OpKind::Register && i.op0_register() == Register::EBP {
+                        *ebp = None;
+                    }
+                    *esp = esp.map(|d| d.wrapping_add(4));
+                }
+                Popa | Popad => {
+                    *esp = esp.map(|d| d.wrapping_add(32));
+                    *ebp = None;
+                }
+                Popfd => *esp = esp.map(|d| d.wrapping_add(4)),
+                Popf => *esp = esp.map(|d| d.wrapping_add(2)),
+                Add | Sub
+                    if !imm_patched
+                        && i.op0_kind() == OpKind::Register
+                        && i.op0_register() == Register::ESP
+                        && matches!(
+                            i.op1_kind(),
+                            OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate32
+                        ) =>
+                {
+                    let imm = i.immediate32() as i32;
+                    *esp = esp.map(|d| {
+                        if i.mnemonic() == Add {
+                            d.wrapping_add(imm)
+                        } else {
+                            d.wrapping_sub(imm)
+                        }
+                    });
+                }
+                Mov if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register => {
+                    match (i.op0_register(), i.op1_register()) {
+                        (Register::EBP, Register::ESP) => *ebp = *esp,
+                        (Register::ESP, Register::EBP) => *esp = *ebp,
+                        (Register::ESP | Register::SP, _) => *esp = None,
+                        (Register::EBP | Register::BP, _) => *ebp = None,
+                        _ => {}
+                    }
+                }
+                Lea if !disp_patched
+                    && i.op0_kind() == OpKind::Register
+                    && i.op0_register() == Register::ESP
+                    && i.memory_index() == Register::None =>
+                {
+                    let disp = i.memory_displacement32() as i32;
+                    *esp = match i.memory_base() {
+                        Register::ESP => esp.map(|d| d.wrapping_add(disp)),
+                        Register::EBP => ebp.map(|d| d.wrapping_add(disp)),
+                        _ => None,
+                    };
+                }
+                Leave => {
+                    *esp = ebp.map(|d| d.wrapping_add(4));
+                    *ebp = None;
+                }
+                _ => {
+                    let writes_reg = |r: Register| {
+                        (i.op0_kind() == OpKind::Register && i.op0_register() == r)
+                            || (matches!(i.mnemonic(), Xchg | Xadd | Cmpxchg)
+                                && i.op1_kind() == OpKind::Register
+                                && i.op1_register() == r)
+                    };
+                    if writes_reg(Register::ESP)
+                        || writes_reg(Register::SP)
+                        || matches!(i.mnemonic(), Enter | Push | Pop | Ret | Retf | Iretd)
+                    {
+                        *esp = None;
+                    }
+                    if writes_reg(Register::EBP)
+                        || writes_reg(Register::BP)
+                        || matches!(i.mnemonic(), Enter)
+                    {
+                        *ebp = None;
+                    }
+                }
+            }
+        };
+        let push_edge = |to: usize,
+                         next: (Option<i32>, Option<i32>),
+                         state: &mut [Option<(Option<i32>, Option<i32>)>],
+                         work: &mut Vec<usize>| {
+            match state[to] {
+                None => {
+                    state[to] = Some(next);
+                    work.push(to);
+                }
+                Some(old) => {
+                    let joined = (
+                        if old.0 == next.0 { old.0 } else { None },
+                        if old.1 == next.1 { old.1 } else { None },
+                    );
+                    if joined != old {
+                        state[to] = Some(joined);
+                        work.push(to);
+                    }
+                }
+            }
+        };
+        while let Some(bi) = work.pop() {
+            let Some((mut esp, mut ebp)) = state[bi] else {
+                continue;
+            };
+            let b = &self.blocks[bi];
+            let instrs = self.instrs.get(b.from..b.to).unwrap_or(&[]);
+            let ends = !matches!(b.end, End::Stop(_) | End::Gap(_));
+            let body = if ends {
+                instrs.split_last().map_or(&[][..], |(_, r)| r)
+            } else {
+                instrs
+            };
+            for i in body {
+                step_esp(i, &mut esp, &mut ebp);
+            }
+            let last = instrs.last();
+            match (b.end, last) {
+                (End::Jcc, Some(l)) => {
+                    if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
+                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                    }
+                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                    }
+                }
+                (End::Jmp, Some(l)) => {
+                    if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
+                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                    }
+                }
+                (End::Stop(pc), _)
+                    if self.tc && self.block_of(pc, b.frame).is_some_and(|s| s != bi) =>
+                {
+                    if let Some(s) = self.block_of(pc, b.frame) {
+                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                    }
+                }
+                (End::Call | End::CallInd, Some(l)) if self.tc => {
+                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                        // Conservative across calls: callee cleanup unknown here.
+                        push_edge(s, (None, None), &mut state, &mut work);
+                    }
+                }
+                (End::Rep, Some(l)) => {
+                    if let Some(s) = self.block_of(l.ip32(), b.frame) {
+                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                    }
+                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                    }
+                }
+                (End::RepBulk(lp), Some(l)) => {
+                    push_edge(lp, (esp, ebp), &mut state, &mut work);
+                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                    }
+                }
+                (End::RepLoop, Some(l)) => {
+                    push_edge(bi, (esp, ebp), &mut state, &mut work);
+                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                    }
+                }
+                (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&l.ip32()) => {
+                    for &t in &self.jumps[&l.ip32()] {
+                        if let Some(s) = self.block_of(t, 0) {
+                            push_edge(s, (esp, ebp), &mut state, &mut work);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (bi, b) in self.blocks.iter().enumerate() {
+            if b.frame != 0 || b.end != End::JmpInd || b.to <= b.from {
+                continue;
+            }
+            let Some((mut esp, mut ebp)) = state[bi] else {
+                continue;
+            };
+            let instrs = &self.instrs[b.from..b.to];
+            let Some((l, body)) = instrs.split_last() else {
+                continue;
+            };
+            if self.jumps.contains_key(&l.ip32()) || l.memory_index() != Register::None {
+                continue;
+            }
+            for i in body {
+                step_esp(i, &mut esp, &mut ebp);
+            }
+            if esp == Some(0) {
+                out.insert(l.ip32());
+            }
+        }
+        out
+    }
+
+    /// The arithmetic flags a direct jump or fall-through leaving the region to `pc` reads.
+    fn need_jump(&self, pc: u32, frame: u32) -> u32 {
+        if frame != 0 || self.sibling(pc).is_some() {
+            return TRACKED;
+        }
+        let Some(reads) = &self.call_reads else {
+            return TRACKED;
+        };
+        if reads.contains(&pc) { TRACKED } else { 0 }
+    }
+
     /// The arithmetic flags a divide error's handler gets (`liveness`).
     fn fault_need(&self) -> u32 {
         if self.call_reads.is_some() {
@@ -303,10 +571,10 @@ impl Formed {
     }
 
     /// The arithmetic flags the way out at the end of `l` (a block's last instruction, of
-    /// `end`) reads: a call's callee, or what a jump table's dispatch reaches when its address
-    /// isn't one the table names. Every other way out reads all of them. Liveness
-    /// (`liveness`) and the state the way out takes (`Fe::state`) both come from here.
-    fn need(&self, end: End, l: &Instruction) -> u32 {
+    /// `end`) reads: a call's callee, a jump table's other addresses, or a tail jump through a
+    /// pointer/import. Every other way out reads all of them. Liveness (`liveness`) and the
+    /// state the way out takes (`Fe::state`) both come from here.
+    fn need(&self, end: End, l: &Instruction, tail_jumps: &HashSet<u32>) -> u32 {
         let Some(reads) = &self.call_reads else {
             return TRACKED;
         };
@@ -321,12 +589,14 @@ impl Formed {
             End::Ret if !self.returns_flags && l.code() != Code::Iretd => 0,
             // A table's other addresses: none of its targets, so no code that reads what
             // the compare before the table left (Rust mode follows only the table's known
-            // targets). A target another chunk or function has still reads them.
+            // targets). A target another chunk or function has still reads them. Also a tail
+            // jump through a pointer at entry ESP or into a Windows import.
             End::JmpInd
                 if self
                     .jumps
                     .get(&l.ip32())
-                    .is_some_and(|ts| ts.iter().all(|&t| self.block_of(t, 0).is_some())) =>
+                    .is_some_and(|ts| ts.iter().all(|&t| self.block_of(t, 0).is_some()))
+                    || tail_jumps.contains(&l.ip32()) =>
             {
                 0
             }
@@ -554,6 +824,7 @@ pub fn form(
         dos: None,
         call_reads: None,
         returns_flags: true,
+        tail_jumps: HashSet::new(),
         stepped: HashSet::new(),
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
@@ -691,7 +962,7 @@ pub fn code_ranges(mut spans: Vec<(u32, u32)>) -> Option<Vec<(u32, u32)>> {
 // ---- Flag liveness.
 
 /// Per block: the tracked flags live on entry.
-fn liveness(f: &Formed) -> Vec<u32> {
+fn liveness(f: &Formed, tail_jumps: &HashSet<u32>) -> Vec<u32> {
     let n = f.blocks.len();
     // use: read before written in the block; def: written in it.
     let mut used = vec![0u32; n];
@@ -702,7 +973,7 @@ fn liveness(f: &Formed) -> Vec<u32> {
             (*x, *y) = flag_use(f, is);
         }
     }
-    let succs: Vec<(Vec<(usize, bool)>, u32)> = (0..n).map(|bi| f.succ(bi)).collect();
+    let succs: Vec<(Vec<(usize, bool)>, u32)> = (0..n).map(|bi| f.succ(bi, tail_jumps)).collect();
     let mut live = vec![0u32; n];
     loop {
         let mut changed = false;
@@ -731,10 +1002,10 @@ fn live_out(f: &Formed, (ss, need): &(Vec<(usize, bool)>, u32), live: &[u32]) ->
 }
 
 /// The tracked flags live before the `k`th instruction of block `bi`.
-fn live_within(f: &Formed, live: &[u32], bi: usize, k: usize) -> u32 {
+fn live_within(f: &Formed, tail_jumps: &HashSet<u32>, live: &[u32], bi: usize, k: usize) -> u32 {
     let b = &f.blocks[bi];
     let (u, d) = flag_use(f, f.instrs.get(b.from + k..b.to).unwrap_or(&[]));
-    u | (live_out(f, &f.succ(bi), live) & !d)
+    u | (live_out(f, &f.succ(bi, tail_jumps), live) & !d)
 }
 
 /// The tracked flags `is` reads before writing them, and those it writes.
@@ -777,7 +1048,7 @@ impl Formed {
 
     /// Block `bi`'s successors in the region (and whether that edge is a back edge, which
     /// polls), and whether it may also leave the region.
-    fn succ(&self, bi: usize) -> (Vec<(usize, bool)>, u32) {
+    fn succ(&self, bi: usize, tail_jumps: &HashSet<u32>) -> (Vec<(usize, bool)>, u32) {
         let Some(b) = self.blocks.get(bi) else {
             return (Vec::new(), TRACKED);
         };
@@ -787,7 +1058,7 @@ impl Formed {
             .filter(|_| b.to > b.from);
         let mut v = Vec::new();
         // The flags the ways out read: TRACKED where one leaves the region (`add(None)`), and
-        // what `need` says where a call, table jump or return does.
+        // what `need` / `need_jump` says where a call, jump, table jump or return does.
         let (mut out, mut need) = (0, 0);
         let mut add = |s: Option<usize>, polls: bool| match s {
             Some(s) => v.push((s, polls)),
@@ -796,15 +1067,24 @@ impl Formed {
         match (b.end, last) {
             (End::Jcc, Some(l)) => {
                 let t = l.near_branch32();
-                add(self.block_of(t, b.frame), is_back(t, l.ip32()));
-                add(self.block_of(l.next_ip32(), b.frame), false);
+                for (pc, polls) in [(t, is_back(t, l.ip32())), (l.next_ip32(), false)] {
+                    match self.block_of(pc, b.frame) {
+                        Some(s) => v.push((s, polls)),
+                        None if self.tc => need |= self.need_jump(pc, b.frame),
+                        None => out = TRACKED,
+                    }
+                }
             }
             (End::Jmp, Some(l)) => {
                 let t = l.near_branch32();
-                add(self.block_of(t, b.frame), is_back(t, l.ip32()));
+                match self.block_of(t, b.frame) {
+                    Some(s) => v.push((s, is_back(t, l.ip32()))),
+                    None if self.tc => need |= self.need_jump(t, b.frame),
+                    None => out = TRACKED,
+                }
             }
             (End::Call | End::CallInd, Some(l)) if self.tc => {
-                need |= self.need(b.end, l);
+                need |= self.need(b.end, l, tail_jumps);
                 if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
                     v.push((s, false));
                 }
@@ -815,32 +1095,50 @@ impl Formed {
             {
                 add(self.block_of(pc, b.frame), false);
             }
+            (End::Stop(pc), Some(_)) if self.tc => {
+                need |= self.need_jump(pc, b.frame);
+            }
             (End::Call, Some(l)) => add(self.callee(b.frame, l), false),
             (End::Rep, Some(l)) => {
                 add(self.block_of(l.ip32(), b.frame), true);
-                add(self.block_of(l.next_ip32(), b.frame), false);
+                match self.block_of(l.next_ip32(), b.frame) {
+                    Some(s) => v.push((s, false)),
+                    None if self.tc => need |= self.need_jump(l.next_ip32(), b.frame),
+                    None => out = TRACKED,
+                }
             }
             (End::RepBulk(lp), Some(l)) => {
                 add(Some(lp), false);
-                add(self.block_of(l.next_ip32(), b.frame), false);
+                match self.block_of(l.next_ip32(), b.frame) {
+                    Some(s) => v.push((s, false)),
+                    None if self.tc => need |= self.need_jump(l.next_ip32(), b.frame),
+                    None => out = TRACKED,
+                }
             }
             (End::RepLoop, Some(l)) => {
                 add(Some(bi), true);
-                add(self.block_of(l.next_ip32(), b.frame), false);
+                match self.block_of(l.next_ip32(), b.frame) {
+                    Some(s) => v.push((s, false)),
+                    None if self.tc => need |= self.need_jump(l.next_ip32(), b.frame),
+                    None => out = TRACKED,
+                }
             }
             (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&l.ip32()) => {
-                need |= self.need(b.end, l);
+                need |= self.need(b.end, l, tail_jumps);
                 for &t in &self.jumps[&l.ip32()] {
                     if let Some(s) = self.block_of(t, 0) {
                         v.push((s, is_back(t, l.ip32())));
                     }
                 }
             }
+            (End::JmpInd, Some(l)) if b.frame == 0 => {
+                need |= self.need(b.end, l, tail_jumps);
+            }
             (End::Ret, Some(l)) | (End::JmpInd, Some(l)) if b.end == End::Ret || b.frame != 0 => {
                 // A mismatched return address (or a declined Op::Ext) leaves; out of the
                 // function itself, a return reads what its callers do (`need`).
                 if b.frame == 0 {
-                    need |= self.need(b.end, l);
+                    need |= self.need(b.end, l, tail_jumps);
                 } else {
                     add(None, false);
                 }
@@ -997,6 +1295,7 @@ struct Fe<'a> {
     /// `Formed::patched`, or a site version's own.
     patched: &'a HashMap<u32, Patched>,
     live: &'a [u32],
+    tail_jumps: &'a HashSet<u32>,
     bi: usize,
     frame: u32,
     /// The instructions of the block run before the one being lowered (an exit's `count`).
@@ -1006,7 +1305,14 @@ struct Fe<'a> {
 impl<'a> Fe<'a> {
     /// At the start of guest block `bi` or of an IR block within it: the state is its
     /// parameters.
-    fn new(f: &'a Formed, live: &'a [u32], bi: usize, mode: X87Mode, unnoted: u8) -> Self {
+    fn new(
+        f: &'a Formed,
+        live: &'a [u32],
+        tail_jumps: &'a HashSet<u32>,
+        bi: usize,
+        mode: X87Mode,
+        unnoted: u8,
+    ) -> Self {
         Fe {
             ops: Vec::new(),
             regs: [None; 8],
@@ -1027,6 +1333,7 @@ impl<'a> Fe<'a> {
             f,
             patched: &f.patched,
             live,
+            tail_jumps,
             bi,
             frame: f.blocks[bi].frame,
             n: 0,
@@ -1296,12 +1603,16 @@ impl<'a> Fe<'a> {
             // A masked PHI can still carry the previous trip's entire
             // arithmetic chain. Forward the original word when possible.
             let base = self.untracked_source(flags);
-            // At a jump table the incoming comparison is observable on
-            // an unknown-target exit. Mask dead case edges so that a later
-            // PHI cannot keep that comparison live on every dispatch.
-            if matches!(self.ops[base as usize], Op::Param(P_FLAGS))
-                && self.f.blocks[self.bi].end != End::JmpInd
-            {
+            // At a jump table whose unknown-target exit observes flags,
+            // mask dead case edges so a later PHI cannot keep the incoming
+            // comparison live on every dispatch.
+            let jmp_ind_needs = self.f.blocks[self.bi].end == End::JmpInd
+                && self
+                    .f
+                    .instrs
+                    .get(self.f.blocks[self.bi].to.wrapping_sub(1))
+                    .is_none_or(|l| self.f.need(End::JmpInd, l, self.tail_jumps) != 0);
+            if matches!(self.ops[base as usize], Op::Param(P_FLAGS)) && !jmp_ind_needs {
                 base
             } else {
                 self.binc(Bin::And, base, !(CF | PF | ZF | SF | OF))
@@ -1353,6 +1664,7 @@ impl<'a> Fe<'a> {
             pc,
             frame,
             next,
+            flags: need,
             state,
         }
     }
@@ -1425,8 +1737,13 @@ impl<'a> Fe<'a> {
                     Some(to) if matches!(kind, EXIT_JUMP | EXIT_NEXT) => to,
                     _ => kind,
                 };
+                let need = if self.f.tc && matches!(kind, EXIT_JUMP | EXIT_NEXT) {
+                    self.f.need_jump(pc, frame)
+                } else {
+                    TRACKED
+                };
                 let t = self.c(pc);
-                Target::Out(self.exit(kind, at, count, t, frame, 0))
+                Target::Out(self.exit_reading(need, kind, at, count, t, frame, 0))
             }
         }
     }
@@ -1621,7 +1938,19 @@ impl<'a> Fe<'a> {
             Register::GS => 5,
             _ => 3,
         };
-        let state = self.state(TRACKED);
+        let next = i.next_ip32();
+        let need = self
+            .f
+            .block_of(next, self.frame)
+            .and_then(|b| self.live.get(b).copied())
+            .unwrap_or_else(|| {
+                if self.f.tc {
+                    self.f.need_jump(next, self.frame)
+                } else {
+                    TRACKED
+                }
+            });
+        let state = self.state(need);
         self.emit(Op::RepStr {
             movs,
             size: string_size(i),
@@ -1660,7 +1989,22 @@ impl<'a> Fe<'a> {
             let v = self.emit(Op::Select(bad, rt, cur));
             self.set_reg32(r, v);
         }
-        let f = self.cur_flags();
+        let after = if std::ptr::eq(self.patched, &self.f.patched) {
+            live_within(
+                self.f,
+                self.tail_jumps,
+                self.live,
+                self.bi,
+                self.n as usize + 1,
+            )
+        } else {
+            TRACKED
+        };
+        let f = if after == 0 {
+            self.old_flags()
+        } else {
+            self.cur_flags()
+        };
         let rt = self.emit(Op::LoadState(param_off(P_FLAGS)));
         let v = self.emit(Op::Select(bad, rt, f));
         self.flags = Some(v);
@@ -1710,8 +2054,13 @@ impl<'a> Fe<'a> {
             // No block of the region can start at `pc` either: always out (to the trampoline
             // when a sibling chunk's block starts there).
             let kind = self.f.sibling(pc).unwrap_or(EXIT_NEXT);
+            let need = if self.f.tc && last.is_some() && matches!(kind, EXIT_JUMP | EXIT_NEXT) {
+                self.f.need_jump(pc, frame)
+            } else {
+                TRACKED
+            };
             let t = self.c(pc);
-            let x = self.exit(kind, at, n, t, frame, 0);
+            let x = self.exit_reading(need, kind, at, n, t, frame, 0);
             self.emit(Op::Br(Target::Out(x)));
             return;
         };
@@ -1795,7 +2144,7 @@ impl<'a> Fe<'a> {
                 } else {
                     self.ind_target(i)
                 };
-                let need = self.f.need(end, i);
+                let need = self.f.need(end, i, self.tail_jumps);
                 let exit = self.exit_reading(need, EXIT_CALL, at, n, target, frame, next);
                 let cont = if self.f.tc {
                     self.f.block_of(next, frame).map(|b| b as B)
@@ -1868,7 +2217,7 @@ impl<'a> Fe<'a> {
                     self.emit(Op::BrIf(same, tg));
                 }
                 let need = if frame == 0 {
-                    self.f.need(end, i)
+                    self.f.need(end, i, self.tail_jumps)
                 } else {
                     TRACKED
                 };
@@ -1931,7 +2280,7 @@ impl<'a> Fe<'a> {
                     EXIT_JUMP
                 };
                 let need = if frame == 0 {
-                    self.f.need(end, i)
+                    self.f.need(end, i, self.tail_jumps)
                 } else {
                     TRACKED
                 };
@@ -6620,7 +6969,8 @@ fn step(
 /// (ir::X87Mode; deusex-web issue 2620), checked at the entry (wasm.rs) and after whatever may
 /// change it (`Fe::mode_guard`).
 pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
-    let live = liveness(f);
+    let tail_jumps = f.pointer_tail_jumps();
+    let live = liveness(f, &tail_jumps);
     let mode = x87_mode(f, x);
     let mut r = Region {
         pc: f.pc,
@@ -6642,7 +6992,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     // follow the guest blocks' own; none is an entry.
     let mut inner: Vec<Block> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
-        let mut fe = Fe::new(f, &live, bi, mode, x.unnoted);
+        let mut fe = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
         // A loop barrier is the head block's first op, as Rust mode's `runtime::loop_barrier()`
         // comes before its spin check and its code. `fe.mem` is empty here (a block's own).
         if f.barriers.contains(&b.pc) {
@@ -6681,7 +7031,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                     let after = first + v.other.len();
                     let to = |n: usize| f.blocks.len() + n;
                     let next = k + v.len;
-                    let live_after = live_within(f, &live, bi, next);
+                    let live_after = live_within(f, &tail_jumps, &live, bi, next);
                     let pc = |i: Option<&Instruction>| i.map_or(b.pc, Instruction::ip32);
                     inner.extend(v.other.iter().map(|_| Block {
                         pc: i.ip32(),
@@ -6698,7 +7048,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                     let t = fe.within(to(after), live_after, next as u32);
                     fe.emit(Op::Br(t));
                     for (n, o) in v.other.iter().enumerate() {
-                        let mut e = Fe::new(f, &live, bi, mode, x.unnoted);
+                        let mut e = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
                         (e.patched, e.dirty) = (&o.patched, fe.dirty);
                         if n + 1 < v.other.len() {
                             e.or_else(&o.checks, k as u32, to(first + n + 1));
@@ -6715,7 +7065,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                         st.xmm |= e.xmm_used;
                         inner[first + n].ops = e.ops;
                     }
-                    let mut e = Fe::new(f, &live, bi, mode, x.unnoted);
+                    let mut e = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
                     e.dirty = fe.dirty;
                     let done = std::mem::replace(&mut fe, e);
                     st.xmm |= done.xmm_used;
@@ -6747,7 +7097,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                     let to = |n: usize| f.blocks.len() + n;
                     fe.or_else(c, at_end, to(first));
                     for (n, o) in v.other.iter().enumerate() {
-                        let mut e = Fe::new(f, &live, bi, mode, x.unnoted);
+                        let mut e = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
                         if n + 1 < v.other.len() {
                             e.or_else(&o.checks, at_end, to(first + n + 1));
                         } else {
@@ -6785,7 +7135,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             // Its successors in the region start under the region's mode (a block starts clean);
             // leaving the region, the next entry checks it.
             if fe.dirty
-                && !f.succ(bi).0.is_empty()
+                && !f.succ(bi, &tail_jumps).0.is_empty()
                 && let Some(last) = instrs.last()
             {
                 fe.mode_guard(before(b, body, body.len()), at_end, last.ip32());
@@ -8244,6 +8594,7 @@ pub mod tcfn {
             dos: in_dos,
             call_reads: None,
             returns_flags: true,
+            tail_jumps: HashSet::new(),
             stepped,
         };
         let reject = |i: &Instruction, why| Reject {
