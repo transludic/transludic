@@ -120,6 +120,14 @@ pub const ROWS: &[Row] = &[
     pure("tcir_port_in"),
     pure("tcir_rcpss"),
     pure("tcir_rdtsc"),
+    // Real-mode DOS helpers (runtime tcir_real.rs).
+    guest("tcir_real_divide_error"),
+    guest("tcir_real_hlt"),
+    pure("tcir_real_in"),
+    guest("tcir_real_int"),
+    pure("tcir_real_out"),
+    guest("tcir_real_serve"),
+    guest("tcir_real_str_io"),
     // The call depth, which is no register.
     pure("tcir_recursion_room"),
     uses("tcir_rep_movs", COPY | FLAGS, COPY),

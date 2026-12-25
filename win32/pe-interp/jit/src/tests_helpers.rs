@@ -161,6 +161,12 @@ fn cases() -> Vec<(&'static str, Call)> {
     case!("tcir_maskmov", |st| t::tcir_maskmov(st, DATA, 7, !0));
     case!("tcir_recursion_room", |st| t::tcir_recursion_room(st));
     case!("tcir_left", |st| t::tcir_left(st, 1));
+    case!("tcir_real_in", |st| {
+        runtime::tcir_real::tcir_real_in(st, 0x3da, 8)
+    });
+    case!("tcir_real_out", |st| {
+        runtime::tcir_real::tcir_real_out(st, 0x80, 8, 0)
+    });
     case!("tcir_vga_read_1", |st| {
         runtime::tcir_dos::tcir_vga_read_1(st, DATA)
     });
