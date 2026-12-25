@@ -184,7 +184,20 @@ pub fn ordinal414(ctx: &mut Context, psa: u32, pbstr: u32) -> u32 {
 }
 
 /// Dereference a `VT_BYREF` variant into a by-value 16-byte snapshot (does not AddRef/copy).
-fn deref_byref(ctx: &Context, raw: [u8; 16]) -> Result<[u8; 16], u32> {
+/// Allows at most one `VT_VARIANT | VT_BYREF` indirection followed by one typed `VT_BYREF`
+/// indirection; chained `VT_VARIANT | VT_BYREF -> VT_VARIANT | VT_BYREF` returns `E_INVALIDARG`.
+fn deref_byref(ctx: &Context, mut raw: [u8; 16]) -> Result<[u8; 16], u32> {
+    if var_u16(&raw, 0) == (VT_VARIANT | VT_BYREF) {
+        let ptr = var_u32(&raw, 8);
+        if ptr == 0 {
+            return Err(DISP_E_TYPEMISMATCH);
+        }
+        let inner = rd_var(ctx, ptr).ok_or(E_INVALIDARG)?;
+        if var_u16(&inner, 0) == (VT_VARIANT | VT_BYREF) {
+            return Err(E_INVALIDARG);
+        }
+        raw = inner;
+    }
     let vt = var_u16(&raw, 0);
     if vt & VT_BYREF == 0 {
         return Ok(raw);
@@ -195,12 +208,7 @@ fn deref_byref(ctx: &Context, raw: [u8; 16]) -> Result<[u8; 16], u32> {
     }
     let base = vt & !VT_BYREF;
     if base == VT_VARIANT {
-        let inner = rd_var(ctx, ptr).ok_or(E_INVALIDARG)?;
-        let inner_vt = var_u16(&inner, 0);
-        if inner_vt & VT_BYREF != 0 {
-            return deref_byref(ctx, inner);
-        }
-        return Ok(inner);
+        return Err(E_INVALIDARG);
     }
     if base & VT_ARRAY != 0 {
         let psa = rd32(ctx, ptr).ok_or(E_INVALIDARG)?;
@@ -227,13 +235,12 @@ fn read_bstr_string(ctx: &Context, bstr: u32) -> Option<String> {
     if bstr == 0 {
         return Some(String::new());
     }
-    let bytes = rd32(ctx, bstr.wrapping_sub(4)).unwrap_or(0);
-    let chars = bytes >> 1;
-    let mut units = Vec::with_capacity(chars as usize);
-    for i in 0..chars {
-        let off = i.wrapping_mul(2);
-        units.push(rd16(ctx, bstr.wrapping_add(off))?);
-    }
+    let byte_len = rd32(ctx, bstr.checked_sub(4)?)?;
+    let slice = crate::guest::user_bytes(&ctx.memory, bstr, byte_len as usize)?;
+    let units: Vec<u16> = slice
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
     Some(String::from_utf16_lossy(&units))
 }
 
@@ -346,7 +353,9 @@ fn scalar_to_i64(s: &Scalar, min: i64, max: i64) -> Result<i64, u32> {
                 return Err(DISP_E_OVERFLOW);
             }
             let r = f.round_ties_even();
-            if r < (min as f64) || r > (max as f64) {
+            // 2^63 is not representable as i64; i64::MAX as f64 rounds up to 2^63.
+            const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+            if r < (min as f64) || r >= TWO_POW_63 || (max < i64::MAX && r > (max as f64)) {
                 return Err(DISP_E_OVERFLOW);
             }
             r as i64
@@ -375,7 +384,9 @@ fn scalar_to_u64(s: &Scalar, max: u64) -> Result<u64, u32> {
                 return Err(DISP_E_OVERFLOW);
             }
             let r = f.round_ties_even();
-            if r < 0.0 || r > (max as f64) {
+            // 2^64 is not representable as u64; u64::MAX as f64 rounds up to 2^64.
+            const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+            if r < 0.0 || r >= TWO_POW_64 || (max < u64::MAX && r > (max as f64)) {
                 return Err(DISP_E_OVERFLOW);
             }
             r as u64
@@ -421,12 +432,13 @@ fn format_scalar_bstr(
         VT_BOOL => {
             let is_true = (p as u16 as i16) != 0;
             if wFlags & (VARIANT_ALPHABOOL | VARIANT_LOCALBOOL) != 0 {
-                if is_true { "True" } else { "False" }.to_string()
+                if is_true { "True" } else { "False" }
             } else if is_true {
-                "True".to_string()
+                "-1"
             } else {
-                "False".to_string()
+                "0"
             }
+            .to_string()
         }
         VT_BSTR => {
             let bstr = p as u32;
@@ -504,11 +516,12 @@ pub fn VariantChangeTypeEx(
         crate::guest::bad_pointer("VariantChangeTypeEx", pvargDest);
         return DISP_E_BADVARTYPE;
     };
-    if vt == VT_CLSID || vt & 0x0fff == VT_CLSID {
-        return DISP_E_BADVARTYPE;
-    }
     let orig_src_vt = var_u16(&src_raw, 0);
-    if !valid_vartype(orig_src_vt) || !valid_vartype(vt) {
+    if (vt & 0x0fff) == VT_CLSID
+        || (orig_src_vt & 0x0fff) == VT_CLSID
+        || !valid_vartype(orig_src_vt)
+        || !valid_vartype(vt)
+    {
         return DISP_E_BADVARTYPE;
     }
     let dest_vt = var_u16(&dest_raw, 0);
@@ -524,6 +537,9 @@ pub fn VariantChangeTypeEx(
         Err(hr) => return hr,
     };
     let src_vt = var_u16(&deref, 0);
+    if (src_vt & 0x0fff) == VT_CLSID || !valid_vartype(src_vt) {
+        return DISP_E_BADVARTYPE;
+    }
 
     // Array coercions (Wine: VARIANT_CoerceArray).
     if (src_vt & VT_ARRAY != 0) || (vt & VT_ARRAY != 0) {
@@ -620,13 +636,41 @@ pub fn VariantChangeTypeEx(
         return hr;
     }
 
-    // Target is VT_EMPTY: clears destination to VT_EMPTY.
+    // Target is VT_EMPTY: allowed for standard scalar value types (rejects VT_NULL, VT_ERROR,
+    // VT_RECORD, VT_CLSID, interfaces, etc.).
     if vt == VT_EMPTY {
+        let ok = matches!(
+            src_vt,
+            VT_I2
+                | VT_I4
+                | VT_R4
+                | VT_R8
+                | VT_CY
+                | VT_DATE
+                | VT_BSTR
+                | VT_BOOL
+                | VT_DECIMAL
+                | VT_I1
+                | VT_UI1
+                | VT_UI2
+                | VT_UI4
+                | VT_I8
+                | VT_UI8
+                | VT_INT
+                | VT_UINT
+        );
+        if !ok {
+            return DISP_E_TYPEMISMATCH;
+        }
         return commit_dest(ctx, pvargDest, make_var(VT_EMPTY, 0), |_| {});
     }
-    // Target is VT_NULL: only VT_NULL converts to VT_NULL (handled above).
+    // Target is VT_NULL: allowed for standard scalar types (VT_EMPTY..=VT_UINT except 15/VT_ERROR).
     if vt == VT_NULL {
-        return DISP_E_TYPEMISMATCH;
+        let ok = src_vt <= VT_UINT && src_vt != 15 && src_vt != VT_ERROR;
+        if !ok {
+            return DISP_E_TYPEMISMATCH;
+        }
+        return commit_dest(ctx, pvargDest, make_var(VT_NULL, 0), |_| {});
     }
 
     // Target is VT_BSTR.
