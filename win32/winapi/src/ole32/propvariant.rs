@@ -212,7 +212,9 @@ fn vector_elem_size(base: u16) -> Option<u32> {
 
 fn set_u32(buf: &mut [u8; 16], off: usize, val: u32) {
     if let Some(slot) = buf.get_mut(off..off.saturating_add(4)) {
-        slot.copy_from_slice(&val.to_le_bytes());
+        for (dst, byte) in slot.iter_mut().zip(val.to_le_bytes()) {
+            *dst = byte;
+        }
     }
 }
 
@@ -556,7 +558,9 @@ fn prop_variant_copy_inner(ctx: &mut Context, pvarDest: u32, pvarSrc: u32, depth
                             let Some(b) = rd32(ctx, src_elems.wrapping_add(off)) else {
                                 err = E_INVALIDARG;
                                 for j in 0..i {
-                                    if let Some(prev) = rd32(ctx, dst_elems.wrapping_add(j * 4)) {
+                                    if let Some(prev) =
+                                        rd32(ctx, dst_elems.wrapping_add(j.wrapping_mul(4)))
+                                    {
                                         free_bstr(ctx, prev);
                                     }
                                 }
@@ -565,7 +569,9 @@ fn prop_variant_copy_inner(ctx: &mut Context, pvarDest: u32, pvarSrc: u32, depth
                             let Some(copy) = dup_bstr_nul(ctx, b) else {
                                 err = E_OUTOFMEMORY;
                                 for j in 0..i {
-                                    if let Some(prev) = rd32(ctx, dst_elems.wrapping_add(j * 4)) {
+                                    if let Some(prev) =
+                                        rd32(ctx, dst_elems.wrapping_add(j.wrapping_mul(4)))
+                                    {
                                         free_bstr(ctx, prev);
                                     }
                                 }
@@ -586,7 +592,9 @@ fn prop_variant_copy_inner(ctx: &mut Context, pvarDest: u32, pvarSrc: u32, depth
                             let Some(p) = rd32(ctx, src_elems.wrapping_add(off)) else {
                                 err = E_INVALIDARG;
                                 for j in 0..i {
-                                    if let Some(prev) = rd32(ctx, dst_elems.wrapping_add(j * 4)) {
+                                    if let Some(prev) =
+                                        rd32(ctx, dst_elems.wrapping_add(j.wrapping_mul(4)))
+                                    {
                                         CoTaskMemFree(ctx, prev);
                                     }
                                 }
@@ -600,7 +608,9 @@ fn prop_variant_copy_inner(ctx: &mut Context, pvarDest: u32, pvarSrc: u32, depth
                             let Some(copy) = dup else {
                                 err = E_OUTOFMEMORY;
                                 for j in 0..i {
-                                    if let Some(prev) = rd32(ctx, dst_elems.wrapping_add(j * 4)) {
+                                    if let Some(prev) =
+                                        rd32(ctx, dst_elems.wrapping_add(j.wrapping_mul(4)))
+                                    {
                                         CoTaskMemFree(ctx, prev);
                                     }
                                 }

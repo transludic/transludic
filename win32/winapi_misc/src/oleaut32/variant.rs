@@ -239,7 +239,8 @@ fn read_bstr_string(ctx: &Context, bstr: u32) -> Option<String> {
     let slice = crate::guest::user_bytes(&ctx.memory, bstr, byte_len as usize)?;
     let units: Vec<u16> = slice
         .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .filter_map(|c| <[u8; 2]>::try_from(c).ok())
+        .map(u16::from_le_bytes)
         .collect();
     Some(String::from_utf16_lossy(&units))
 }

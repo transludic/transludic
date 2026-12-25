@@ -47,26 +47,60 @@ fn civil_from_ole_days(ole_days: i32) -> (i32, u16, u16) {
         .wrapping_add(CIVIL_TO_UNIX_DAYS);
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
+    let yoe = doe
+        .wrapping_sub(doe.wrapping_div(1_460))
+        .wrapping_add(doe.wrapping_div(36_524))
+        .wrapping_sub(doe.wrapping_div(146_096))
+        .wrapping_div(365);
+    let y = yoe.wrapping_add(era.wrapping_mul(400));
+    let doy = doe.wrapping_sub(
+        yoe.wrapping_mul(365)
+            .wrapping_add(yoe.wrapping_div(4))
+            .wrapping_sub(yoe.wrapping_div(100)),
+    );
+    let mp = doy.wrapping_mul(5).wrapping_add(2).wrapping_div(153);
+    let d = doy
+        .wrapping_sub(mp.wrapping_mul(153).wrapping_add(2).wrapping_div(5))
+        .wrapping_add(1);
+    let m = if mp < 10 {
+        mp.wrapping_add(3)
+    } else {
+        mp.wrapping_sub(9)
+    };
+    let year = if m <= 2 { y.wrapping_add(1) } else { y };
     (year, m as u16, d as u16)
 }
 
 /// Convert proleptic Gregorian `(year, month, day)` to an OLE day count (days since 1899-12-30)
 /// using Howard Hinnant's civil calendar algorithm.
 fn ole_days_from_civil(year: i32, month: i32, day: i32) -> i32 {
-    let y = if month <= 2 { year - 1 } else { year };
+    let y = if month <= 2 {
+        year.wrapping_sub(1)
+    } else {
+        year
+    };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - CIVIL_TO_UNIX_DAYS + OLE_TO_UNIX_DAYS
+    let mp = if month > 2 {
+        month.wrapping_sub(3)
+    } else {
+        month.wrapping_add(9)
+    };
+    let doy = mp
+        .wrapping_mul(153)
+        .wrapping_add(2)
+        .wrapping_div(5)
+        .wrapping_add(day)
+        .wrapping_sub(1);
+    let doe = yoe
+        .wrapping_mul(365)
+        .wrapping_add(yoe.wrapping_div(4))
+        .wrapping_sub(yoe.wrapping_div(100))
+        .wrapping_add(doy);
+    era.wrapping_mul(146_097)
+        .wrapping_add(doe)
+        .wrapping_sub(CIVIL_TO_UNIX_DAYS)
+        .wrapping_add(OLE_TO_UNIX_DAYS)
 }
 
 /// Normalize out-of-range fields in `ud` using Euclidean integer division and civil calendar math,
@@ -77,22 +111,23 @@ fn normalize_udate(ud: &UDate) -> Result<(i32, u16, u16, u16), u32> {
         return Err(E_INVALIDARG);
     }
     let year = match raw_year {
-        0..=49 => raw_year + 2000,
-        50..=99 => raw_year + 1900,
+        0..=49 => raw_year.wrapping_add(2000),
+        50..=99 => raw_year.wrapping_add(1900),
         y => y,
     };
     let month = i32::from(ud.st.month as i16);
     let day = i32::from(ud.st.day as i16);
 
-    let total_secs = i64::from(ud.st.hour as i16) * 3_600
-        + i64::from(ud.st.minute as i16) * 60
-        + i64::from(ud.st.second as i16);
+    let total_secs = i64::from(ud.st.hour as i16)
+        .wrapping_mul(3_600)
+        .wrapping_add(i64::from(ud.st.minute as i16).wrapping_mul(60))
+        .wrapping_add(i64::from(ud.st.second as i16));
     let day_carry = total_secs.div_euclid(86_400) as i32;
     let sec_of_day = total_secs.rem_euclid(86_400) as u32;
 
-    let month0 = month - 1;
-    let adj_year = year + month0.div_euclid(12);
-    let adj_month = month0.rem_euclid(12) + 1;
+    let month0 = month.wrapping_sub(1);
+    let adj_year = year.wrapping_add(month0.div_euclid(12));
+    let adj_month = month0.rem_euclid(12).wrapping_add(1);
 
     let base_days = ole_days_from_civil(adj_year, adj_month, 1);
     let mut ole_days = base_days
@@ -103,13 +138,13 @@ fn normalize_udate(ud: &UDate) -> Result<(i32, u16, u16, u16), u32> {
 
     let (mut norm_year, norm_month, norm_day) = civil_from_ole_days(ole_days);
     if norm_year <= 0 {
-        norm_year += 2000;
+        norm_year = norm_year.wrapping_add(2000);
         ole_days = ole_days_from_civil(norm_year, i32::from(norm_month), i32::from(norm_day));
     }
 
-    let hour = (sec_of_day / 3_600) as u16;
-    let minute = ((sec_of_day % 3_600) / 60) as u16;
-    let second = (sec_of_day % 60) as u16;
+    let hour = sec_of_day.wrapping_div(3_600) as u16;
+    let minute = sec_of_day.wrapping_rem(3_600).wrapping_div(60) as u16;
+    let second = sec_of_day.wrapping_rem(60) as u16;
     Ok((ole_days, hour, minute, second))
 }
 
@@ -138,10 +173,10 @@ pub(super) fn udate_from_date(date_in: f64) -> Result<UDate, u32> {
     let mut whole_days = date_in.trunc() as i32;
     let frac_day = date_in.fract().abs();
     let millis = (frac_day * 86_400_000.0).round() as u64;
-    let mut secs = ((millis + 500) / 1_000) as u32;
+    let mut secs = millis.saturating_add(500).wrapping_div(1_000) as u32;
     if secs >= 86_400 {
         if whole_days < DATE_MAX_DAYS {
-            whole_days += 1;
+            whole_days = whole_days.wrapping_add(1);
             secs = 0;
         } else {
             secs = 86_399;
@@ -150,12 +185,14 @@ pub(super) fn udate_from_date(date_in: f64) -> Result<UDate, u32> {
 
     let (year_i, month, day) = civil_from_ole_days(whole_days);
     // OLE day 0 (1899-12-30) was Saturday (6), so (days + 6) mod 7 yields Sunday=0..Saturday=6.
-    let day_of_week = (whole_days + 6).rem_euclid(7) as u16;
-    let day_of_year = (whole_days - ole_days_from_civil(year_i, 1, 1) + 1) as u16;
+    let day_of_week = whole_days.wrapping_add(6).rem_euclid(7) as u16;
+    let day_of_year = whole_days
+        .wrapping_sub(ole_days_from_civil(year_i, 1, 1))
+        .wrapping_add(1) as u16;
 
-    let hour = (secs / 3_600) as u16;
-    let minute = ((secs % 3_600) / 60) as u16;
-    let second = (secs % 60) as u16;
+    let hour = secs.wrapping_div(3_600) as u16;
+    let minute = secs.wrapping_rem(3_600).wrapping_div(60) as u16;
+    let second = secs.wrapping_rem(60) as u16;
 
     Ok(UDate {
         st: SystemTime {
