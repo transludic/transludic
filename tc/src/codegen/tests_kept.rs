@@ -1213,3 +1213,244 @@ fn h104_executed_post_call_loop_steps_independent_of_n() {
         assert_eq!(ctx.cpu.regs.ecx, 0);
     }
 }
+
+/// Engine regression (qbench / qbench_asm): `enter_mid_with_spill` (range-guard bailout from
+/// `tr_X` to internal `@tm_X` at an unkept loop header) must not emit `EXIT_UNWIND | pc` handing
+/// that unkept block to dispatch, and `Kept::new` must keep resolved indirect call/jump targets.
+#[test]
+fn enter_mid_bailout_does_not_hand_unkept_pc_to_dispatch() {
+    use iced_x86::code_asm::*;
+
+    const FN: u32 = 0x401000;
+    // Descending byte-lookup loop (`ByteBases`: 2 byte loads, 1 byte store, count in 4..=16)
+    // that emits a preheader wrap guard calling `enter_mid` into `@tm_401000` at the unkept loop
+    // header.
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut lp = a.create_label();
+    a.mov(ecx, 8).unwrap();
+    a.set_label(&mut lp).unwrap();
+    a.movzx(eax, byte_ptr(edx + ecx)).unwrap();
+    a.movzx(eax, byte_ptr(ebx + eax)).unwrap();
+    a.mov(byte_ptr(edi + ecx), al).unwrap();
+    a.dec(ecx).unwrap();
+    a.jnz(lp).unwrap();
+    a.ret().unwrap();
+    let code = a.assemble(FN as u64).unwrap();
+
+    let mut state = State::default();
+    state.module = Module::Windows(WindowsModule {
+        bits: 32,
+        image_base: 0x400000,
+        entry_point: FN,
+        code_memory: 0x401000..0x402000,
+        ..Default::default()
+    });
+    state.mem.reserve("code".into(), 0x401000, 0x1000);
+    state.mem.write_bytes(FN, &code);
+    state.gather(Gather {
+        entry_points: vec![EntryPoint::Single(IP::Flat(FN))],
+        ..Default::default()
+    });
+
+    let part = func::partition(&state.blocks, &state.jump_targets, FN, &[]);
+    let native = Kept::new(
+        &part,
+        &state.blocks,
+        &[],
+        &std::collections::HashMap::new(),
+        false,
+        &|_, _| kept::Leaves::No,
+    );
+    // Single-entry native function: loop header is NOT in `native`.
+    assert_eq!(native.list(FN), [FN]);
+    let wasm = native.for_wasm(&part, &state.blocks);
+
+    let cg = super::CodeGen::new(&state, false, false, false);
+    let r = cg
+        .try_ir(&part.funcs[0], &part, &state.blocks)
+        .expect("lower range-guarded loop");
+    let regions = vec![r];
+    let resolve = |t: u32| part.owner.get(&t).map(|o| format!("tcc_{o:x}"));
+    let mut plan = crate::llvm::Indirect::default();
+    plan.registers = Some(&crate::calls::X86_64);
+    plan.kept = Some(
+        part.funcs
+            .iter()
+            .map(|f| (f.entry, native.list(f.entry).iter().copied().collect()))
+            .collect(),
+    );
+    plan.kept_wasm = Some(
+        part.funcs
+            .iter()
+            .map(|f| (f.entry, wasm.list(f.entry).iter().copied().collect()))
+            .collect(),
+    );
+
+    let mut saw_x64_mid = false;
+    let mut x64_ll = String::new();
+    for (name, ll) in super::tcir::modules_for(&regions, &resolve, plan, None) {
+        let target_kept = super::tcir::target_kept_for(&name, Some(&native), Some(&wasm)).unwrap();
+        if name.ends_with(".ll-x86_64") {
+            if ll.contains("@tm_401000(") {
+                saw_x64_mid = true;
+            }
+            x64_ll = ll.clone();
+        }
+        for pc in crate::llvm::handed(&ll) {
+            assert_eq!(
+                target_kept.need(&part, pc),
+                Ok(()),
+                "{name} handed unkept pc {pc:#x}"
+            );
+        }
+    }
+    assert!(
+        saw_x64_mid,
+        "test function should trigger a range-guard @tm_401000 bailout:\n{x64_ll}"
+    );
+
+    // Also verify `Kept::new` keeps a `constflow`-resolved intra-function indirect call target
+    // even when not in `taken`.
+    let mut a2 = CodeAssembler::new(32).unwrap();
+    let mut sub = a2.create_label();
+    a2.call(eax).unwrap();
+    a2.ret().unwrap();
+    a2.set_label(&mut sub).unwrap();
+    a2.inc(eax).unwrap();
+    a2.ret().unwrap();
+    let code2 = a2.assemble(FN as u64).unwrap();
+    let mut s2 = State::default();
+    s2.module = Module::Windows(WindowsModule {
+        bits: 32,
+        image_base: 0x400000,
+        entry_point: FN,
+        code_memory: 0x401000..0x402000,
+        ..Default::default()
+    });
+    s2.mem.reserve("code".into(), 0x401000, 0x1000);
+    s2.mem.write_bytes(FN, &code2);
+    // `call eax` is 2 bytes (ff d0), `ret` is 1 byte (c3), so `sub` is at FN + 3.
+    let sub_pc = FN + 3;
+    s2.gather(Gather {
+        entry_points: vec![
+            EntryPoint::Single(IP::Flat(FN)),
+            EntryPoint::Single(IP::Flat(sub_pc)),
+        ],
+        ..Default::default()
+    });
+    let part2 = func::partition(&s2.blocks, &s2.jump_targets, FN, &[]);
+    let resolved = std::collections::HashMap::from([(FN, sub_pc)]);
+    let kept2 = Kept::new(&part2, &s2.blocks, &[], &resolved, false, &|_, _| {
+        kept::Leaves::No
+    });
+    assert!(
+        kept2.keeps(sub_pc),
+        "resolved indirect call target {sub_pc:#x} must be kept"
+    );
+}
+
+/// Engine regression (q3b.exe under `--target native`): portable `.ll` is still emitted under
+/// `Target::Native` and folds self-recursion (`llvm_recurrence::leaf_redirect`), handing out the
+/// recursive call's return address via `EXIT_UNWIND`. `wasm_kept` must still be computed under
+/// `Target::Native` so portable `.ll` validates against `wasm_kept` while `.ll-x86_64` validates
+/// against native `kept`.
+#[test]
+fn target_native_portable_ll_validates_against_wasm_kept() {
+    use iced_x86::code_asm::*;
+
+    const REC: u32 = 0x401000;
+    const LEAF: u32 = 0x401040;
+
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut done = a.create_label();
+    a.test(ecx, ecx).unwrap();
+    a.jz(done).unwrap();
+    a.dec(ecx).unwrap();
+    a.call(REC as u64).unwrap();
+    a.call(LEAF as u64).unwrap();
+    a.set_label(&mut done).unwrap();
+    a.ret().unwrap();
+    let c_rec = a.assemble(REC as u64).unwrap();
+
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.inc(eax).unwrap();
+    a.ret().unwrap();
+    let c_leaf = a.assemble(LEAF as u64).unwrap();
+
+    let mut state = State::default();
+    state.module = Module::Windows(WindowsModule {
+        bits: 32,
+        image_base: 0x400000,
+        entry_point: REC,
+        code_memory: 0x401000..0x402000,
+        ..Default::default()
+    });
+    state.mem.reserve("code".into(), 0x401000, 0x1000);
+    state.mem.write_bytes(REC, &c_rec);
+    state.mem.write_bytes(LEAF, &c_leaf);
+    state.gather(Gather {
+        entry_points: vec![
+            EntryPoint::Single(IP::Flat(REC)),
+            EntryPoint::Single(IP::Flat(LEAF)),
+        ],
+        ..Default::default()
+    });
+
+    let part = func::partition(&state.blocks, &state.jump_targets, REC, &[]);
+    let native = Kept::new(
+        &part,
+        &state.blocks,
+        &[],
+        &std::collections::HashMap::new(),
+        false,
+        &|_, _| kept::Leaves::No,
+    );
+    let wasm = native.for_wasm(&part, &state.blocks);
+
+    let cg = super::CodeGen::new(&state, false, false, false);
+    let regions: Vec<_> = part
+        .funcs
+        .iter()
+        .map(|f| cg.try_ir(f, &part, &state.blocks).unwrap())
+        .collect();
+    let resolve = |t: u32| part.owner.get(&t).map(|o| format!("tcc_{o:x}"));
+    let mut plan = crate::llvm::Indirect::default();
+    plan.registers = Some(&crate::calls::X86_64);
+    plan.kept = Some(
+        part.funcs
+            .iter()
+            .map(|f| (f.entry, native.list(f.entry).iter().copied().collect()))
+            .collect(),
+    );
+    plan.kept_wasm = Some(
+        part.funcs
+            .iter()
+            .map(|f| (f.entry, wasm.list(f.entry).iter().copied().collect()))
+            .collect(),
+    );
+
+    let mut saw_portable_ret = false;
+    for (name, ll) in
+        super::tcir::modules_for(&regions, &resolve, plan, Some(crate::Target::Native))
+    {
+        let target_kept = super::tcir::target_kept_for(&name, Some(&native), Some(&wasm)).unwrap();
+        for pc in crate::llvm::handed(&ll) {
+            if name == "t_401000.ll" && pc != REC && pc != LEAF {
+                saw_portable_ret = true;
+                assert!(
+                    !native.keeps(pc),
+                    "recursive return {pc:#x} is absent from native kept"
+                );
+            }
+            assert_eq!(
+                target_kept.need(&part, pc),
+                Ok(()),
+                "{name} handed unkept pc {pc:#x}"
+            );
+        }
+    }
+    assert!(
+        saw_portable_ret,
+        "portable t_401000.ll should hand out recursive return address via leaf_redirect"
+    );
+}

@@ -166,6 +166,11 @@ impl Kept {
                 let at = last.ip.to_addr();
                 match last.iced.flow_control() {
                     FlowControl::Call | FlowControl::IndirectCall => {
+                        if let Some(&t) = resolved.get(&at)
+                            && t != 0
+                        {
+                            *why.entry(t).or_default() |= OUTSIDE;
+                        }
                         let next = last.next_ip().to_addr();
                         if returns {
                             *why.entry(next).or_default() |= RETURN;
@@ -187,6 +192,11 @@ impl Kept {
                         *why.entry(last.next_ip().to_addr()).or_default() |= RETURN;
                     }
                     FlowControl::IndirectBranch => {
+                        if let Some(&t) = resolved.get(&at)
+                            && t != 0
+                        {
+                            *why.entry(t).or_default() |= OUTSIDE;
+                        }
                         whole |= last.hint.is_none()
                             && !part.jump_targets.contains_key(&at)
                             && !resolved.contains_key(&at);

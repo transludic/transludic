@@ -57,6 +57,26 @@ try {
   assert.equal(r.rc, 0, r.out);
   assert.match(r.out, /1 barriers for 1 barred loops; loops without one: 0 left out by tc, 0 barred, 0 unseen/);
 
+  // Native unchecked rows fold Op::Barrier into the per-thread attention poll at ATTN_OFF (-8).
+  const ATTN_LOAD = "  %b1_aw = load atomic volatile i32, ptr %b1_ap monotonic, align 4, !tbaa !9\n";
+  const ATTN_BAR =
+    `  fence syncscope("singlethread") seq_cst\n  %b1_ap = getelementptr i8, ptr %st, i64 -8\n${ATTN_LOAD}` +
+    "  %b1_az = icmp eq i32 %b1_aw, 0\n  br i1 %b1_az, label %b1_ago, label %b1_aslow, !prof !5\n" +
+    "b1_aslow:\n  call void @tcir_attn_slow()\n  br label %b1_ago\nb1_ago:\n  br label %b2\n";
+  r = check({ 1000: loop(ATTN_BAR, undefined, "tr_1000") }, [row("bar-call")]);
+  assert.equal(r.rc, 0, r.out);
+  assert.match(r.out, /1 barriers for 1 barred loops; loops without one: 0 left out by tc, 0 barred, 0 unseen/);
+  // Control: GEP to -8 without the atomic load does not cover the loop.
+  r = check({ 1000: loop(ATTN_BAR.replace(ATTN_LOAD, ""), undefined, "tr_1000") }, [row("bar-call")]);
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /^FINDING barred: \S+ 1000 1010 bar-call blocks$/m);
+  // Control: an attention poll that one path around the loop skips does not cover it.
+  const attnSkipped =
+    `  br i1 %s, label %b1_on, label %b2\nb1_on:\n  %b1_ap = getelementptr i8, ptr %st, i64 -8\n${ATTN_LOAD}  br label %b2\n`;
+  r = check({ 1000: loop(attnSkipped, undefined, "tr_1000") }, [row("bar-call")]);
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /^FINDING barred: \S+ 1000 1010/m);
+
   // Control: the same with the barrier's load gone.
   r = check({ 1000: loop(BAR.replace(LOAD, "")) }, [row("bar-call")]);
   assert.equal(r.rc, 1, r.out);

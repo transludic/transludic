@@ -1324,8 +1324,13 @@ impl Lx<'_> {
             other_entries(self.row(), self.r.pc)
         };
         let pc = (pc as i32).to_string();
+        // Internal bailout from this function's specialized body to its own unspecialized middle
+        // body (`tm_X`) at `pc` (range guard, SMC guard, or dynamic-TSO OSR). `pc` is an internal
+        // block that is not in `Kept`, so this transition must never emit `EXIT_UNWIND | pc` to
+        // dispatch (qbench / qbench_asm). It cannot form an unbounded cross-form cycle: a primary
+        // body enters `tm_X` at most once per activation, and any cross-function tail jump out of
+        // `tm_X` is bounded by `begin_bounded_call` in `call_tail_as_ret` / `jump`.
         if self.r.split || self.is_separate_mid() {
-            self.unwind_if_depth_zero(&regs, &pc);
             self.use_body(&name);
             let tag = self.fresh("mid");
             let text =
@@ -1333,7 +1338,6 @@ impl Lx<'_> {
             self.body += &text;
             return;
         }
-        let saved_depth = self.begin_bounded_call(&regs, &pc);
         // When the function is proved normal_ret, `[%esp]` is still the untouched entry return
         // address: load it here on the cold bailout path rather than on the hot entry path.
         let expected = if self.returns_normal() {
@@ -1353,7 +1357,6 @@ impl Lx<'_> {
             "%entry_ret".into()
         };
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(&name, &regs, &pc);
-        self.end_bounded_call(&res_st, &saved_depth);
         self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, &expected);
     }
 

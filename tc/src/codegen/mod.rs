@@ -2100,13 +2100,16 @@ regs.esp = {stack_pointer:#x};
                             log::warn!("kept.map: {e}");
                         }
                     }
-                    self.wasm_kept = if target() == Some(Target::Native) {
-                        None
-                    } else if !self.module.segment_addressed() && self.module.bitness() != 64 {
-                        Some(kept.for_wasm(&part, blocks))
-                    } else {
-                        Some(kept.clone())
-                    };
+                    // Portable `.ll` and portable `FUNCS` are still emitted under `--target
+                    // native` and require depth-checked `wasm_kept` (recursive return sites and
+                    // loop headers), while native `.ll-x86_64` / `.ll-aarch64` / `ir_funcs_native`
+                    // continue to use native `kept`.
+                    self.wasm_kept =
+                        if !self.module.segment_addressed() && self.module.bitness() != 64 {
+                            Some(kept.for_wasm(&part, blocks))
+                        } else {
+                            Some(kept.clone())
+                        };
                 }
                 self.returns_flags = Some(marks);
             }

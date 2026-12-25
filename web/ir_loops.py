@@ -28,6 +28,8 @@ FOLDED = re.compile(r'(descend|looped|resume|quick|ancestor)\d+$')
 # Loops that the lowering puts on the jump to the game's loop they run for (llvm_scan.rs, llvm_reduce.rs).
 AHEAD = {"scan", "copy", "pair", "bytecmp", "reduce", "desc", "fill", "bounded"}
 ENDS = {"br", "switch", "ret", "unreachable", "resume"}
+# Native unchecked rows fold Op::Barrier into the per-thread attention poll at ATTN_OFF (-8 from %st).
+ATTN_PTR = re.compile(r'^  (%[-\w$.]+) = getelementptr i8, ptr %st, i64 -8\b')
 
 
 class Bad(Exception):
@@ -47,7 +49,7 @@ def functions(path):
                     if not m:
                         raise Bad(f"{path}:{n}: a define without a name")
                     name, graph, safe, pcs, folded = m[1], {}, set(), {}, False
-                    cur, ended, cases = "entry", None, False
+                    cur, ended, cases, attn_ptrs = "entry", None, False, set()
                 continue
             if cases:  # the lines of a switch
                 graph[cur].update(LABEL.findall(s))
@@ -57,6 +59,10 @@ def functions(path):
                 continue
             if s.startswith("  %"):
                 if "@tcir_safepoint_requests" in s:
+                    safe.add(cur)
+                elif m := ATTN_PTR.match(s):
+                    attn_ptrs.add(m[1])
+                elif attn_ptrs and "load atomic" in s and any(f"ptr {p}" in s for p in attn_ptrs):
                     safe.add(cur)
                 folded |= s.startswith("  %active = alloca i32")
                 if ended is None:
@@ -78,7 +84,7 @@ def functions(path):
                 l = t[0].rstrip(":").strip('"')
                 if not t[0].endswith(":") or ended is False or l in graph:
                     raise Bad(f"{path}:{n}: not a new block after a finished one: {t[0]}")
-                cur, ended = l, False
+                cur, ended, attn_ptrs = l, False, set()
                 graph[cur] = set()
                 continue
             if ended is None:
