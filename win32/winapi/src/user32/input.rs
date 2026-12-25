@@ -810,13 +810,15 @@ impl Input {
         } else if let Some(released) = self.dik_released.get_mut(dik as usize) {
             *released = now;
         }
-        let sequence = self.next_sequence();
-        self.keyboard_buffer.push(DeviceEvent {
-            ofs: dik as u32,
-            data: if down { KEY_DOWN as u32 } else { 0 },
-            time: now,
-            sequence,
-        });
+        if crate::dinput::event_mapped(true, dik as u32) {
+            let sequence = self.next_sequence();
+            self.keyboard_buffer.push(DeviceEvent {
+                ofs: dik as u32,
+                data: if down { KEY_DOWN as u32 } else { 0 },
+                time: now,
+                sequence,
+            });
+        }
     }
 
     pub fn on_mouse(&mut self, mouse: &host::MouseMessage) {
@@ -833,7 +835,7 @@ impl Input {
                 self.mouse.buttons_first();
             }
             for (ofs, delta) in [(MOUSE_AXIS_X, dx), (MOUSE_AXIS_Y, dy)] {
-                if delta == 0 {
+                if delta == 0 || !crate::dinput::event_mapped(false, ofs) {
                     continue;
                 }
                 let sequence = self.next_sequence();
@@ -867,7 +869,7 @@ impl Input {
             self.mouse.buttons_first();
         }
         for (ofs, delta) in [(MOUSE_AXIS_X, dx), (MOUSE_AXIS_Y, dy)] {
-            if delta == 0 {
+            if delta == 0 || !crate::dinput::event_mapped(false, ofs) {
                 continue;
             }
             let sequence = self.next_sequence();
@@ -900,13 +902,16 @@ impl Input {
             // GetAsyncKeyState(VK_LBUTTON): Red Alert holds a selection box while it says so.
             let now = time.unwrap_or_else(|| host::host().time());
             self.set_key(MOUSE_BUTTON_KEYS[index], down != 0, false, now);
-            let sequence = self.next_sequence();
-            self.mouse_buffer.push(DeviceEvent {
-                ofs: MOUSE_BUTTON_0 + index as u32,
-                data: down as u32,
-                time: now,
-                sequence,
-            });
+            let ofs = MOUSE_BUTTON_0 + index as u32;
+            if crate::dinput::event_mapped(false, ofs) {
+                let sequence = self.next_sequence();
+                self.mouse_buffer.push(DeviceEvent {
+                    ofs,
+                    data: down as u32,
+                    time: now,
+                    sequence,
+                });
+            }
         }
     }
 

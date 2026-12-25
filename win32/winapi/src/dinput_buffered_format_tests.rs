@@ -214,6 +214,84 @@ fn get_device_data_maps_custom_format_and_skips_unmapped_objects() {
             );
             assert_eq!(ctx.memory.read::<u32>(EVENTS), 2);
             assert_eq!(ctx.memory.read::<u32>(EVENTS + 4), 0);
+
+            // 4. R15: DIGDD_PEEK with count == 0 must write 0 bytes and report count 0.
+            {
+                let mut input = user32::state().input.borrow_mut();
+                input.on_key(
+                    &host::KeyMessage {
+                        scancode: 0x20,
+                        vkey: b'D',
+                        extended: false,
+                        repeat: false,
+                        time: Some(350),
+                    },
+                    true,
+                );
+            }
+            ctx.memory.write::<[u32; 4]>(EVENTS, [0xdead_beef; 4]);
+            ctx.memory.write::<u32>(COUNT, 0);
+            assert_eq!(
+                IDirectInputDevice::GetDeviceData(ctx, KBD, 16, EVENTS, COUNT, DIGDD_PEEK),
+                DI_OK
+            );
+            assert_eq!(ctx.memory.read::<u32>(COUNT), 0);
+            assert_eq!(
+                ctx.memory.read::<[u32; 4]>(EVENTS),
+                [0xdead_beef; 4],
+                "DIGDD_PEEK with count=0 must not write past the caller's 0-element array"
+            );
+
+            // 5. R14 + R22: mouse format with specific button instance 3 at ofs 0 and
+            // DIDFT_ANYINSTANCE button at ofs 1 (binds to button 1, omits axes). Moving the
+            // mouse 20 times must not overflow an 8-event buffer, and a right-click must arrive
+            // at ofs 1 with DI_OK.
+            assert_eq!(IDirectInputDevice::Unacquire(ctx, MOUSE), DI_OK);
+            ctx.memory
+                .write::<[u32; 4]>(OBJS, [GUID_BTN_AT, 0, DIDFT_BUTTON | (3 << 8), 0]);
+            ctx.memory.write::<[u32; 4]>(
+                OBJS + 16,
+                [GUID_BTN_AT, 1, DIDFT_BUTTON | DIDFT_ANYINSTANCE, 0],
+            );
+            ctx.memory.write::<[u32; 6]>(DF, [24, 16, 1, 4, 2, OBJS]);
+            assert_eq!(IDirectInputDevice::SetDataFormat(ctx, MOUSE, DF), DI_OK);
+            assert_eq!(IDirectInputDevice::Acquire(ctx, MOUSE), DI_OK);
+            {
+                let mut input = user32::state().input.borrow_mut();
+                input.set_buffer_size(false, 8);
+                // Clear previous button state, anchor, then generate 20 moves (40 axis deltas).
+                input.on_mouse(&host::MouseMessage {
+                    x: 0,
+                    y: 0,
+                    button: host::MouseButton::Left,
+                    buttons: host::MouseButton::empty(),
+                    time: Some(400),
+                });
+                input.set_buffer_size(false, 8);
+                for step in 1..=20 {
+                    input.move_to(step * 2, step * 3);
+                }
+                input.on_mouse(&host::MouseMessage {
+                    x: 40,
+                    y: 60,
+                    button: host::MouseButton::Right,
+                    buttons: host::MouseButton::Right,
+                    time: Some(450),
+                });
+            }
+            ctx.memory.write::<u32>(COUNT, 8);
+            assert_eq!(
+                IDirectInputDevice::GetDeviceData(ctx, MOUSE, 16, EVENTS, COUNT, 0),
+                DI_OK,
+                "unmapped axis moves must not overflow the button-only buffer"
+            );
+            assert_eq!(ctx.memory.read::<u32>(COUNT), 1);
+            assert_eq!(
+                ctx.memory.read::<u32>(EVENTS),
+                1,
+                "right-click (button 1) must map to ofs 1"
+            );
+            assert_eq!(ctx.memory.read::<u32>(EVENTS + 4), 0x80);
         },
     );
 }

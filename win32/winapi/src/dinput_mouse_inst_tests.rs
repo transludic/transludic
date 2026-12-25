@@ -90,6 +90,33 @@ fn mouse_button_specific_instances_offset_by_three() {
                 DI_OK
             );
             assert_eq!(ctx.memory.read::<[u8; 4]>(STATE), [0x80, 0x80, 0x00, 0x00]);
+
+            // R14: mixing specific button instance 3 (button 0) with DIDFT_ANYINSTANCE must
+            // bind the any-instance entry to the next unmatched button (button 1), not button 0.
+            assert_eq!(IDirectInputDevice::Unacquire(ctx, DEV), DI_OK);
+            ctx.memory
+                .write::<[u32; 4]>(OBJS, [GUID_BTN_AT, 0, DIDFT_BUTTON | (3 << 8), 0]);
+            ctx.memory.write::<[u32; 4]>(
+                OBJS + 16,
+                [GUID_BTN_AT, 1, DIDFT_BUTTON | DIDFT_ANYINSTANCE, 0],
+            );
+            ctx.memory.write::<[u32; 6]>(DF, [24, 16, 1, 4, 2, OBJS]);
+            assert_eq!(IDirectInputDevice::SetDataFormat(ctx, DEV, DF), DI_OK);
+            assert_eq!(IDirectInputDevice::Acquire(ctx, DEV), DI_OK);
+            {
+                let mut input = user32::state().input.borrow_mut();
+                input.mouse.buttons = [0, user32::KEY_DOWN, 0, 0];
+            }
+            ctx.memory.write::<[u8; 4]>(STATE, [0xff; 4]);
+            assert_eq!(
+                IDirectInputDevice::GetDeviceState(ctx, DEV, 4, STATE),
+                DI_OK
+            );
+            assert_eq!(
+                ctx.memory.read::<[u8; 4]>(STATE),
+                [0x00, 0x80, 0x00, 0x00],
+                "any-instance button after instance 3 must read mouse button 1"
+            );
         },
     );
 }

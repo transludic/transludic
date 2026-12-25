@@ -240,6 +240,9 @@ pub struct DataFormatObj {
     pub guid: Option<[u8; 16]>,
     pub ofs: usize,
     pub ty: u32,
+    /// Default-layout byte offset of the device object matched by SetDataFormat (DIK scan code for
+    /// keyboard; 0/4/8 for mouse axes, 12..=16 for mouse buttons), or None if optional & unmatched.
+    pub matched_ofs: Option<u32>,
 }
 
 fn guid_bytes(g: &GUID) -> [u8; 16] {
@@ -256,94 +259,36 @@ fn guid_bytes(g: &GUID) -> [u8; 16] {
 /// Map a default-layout buffered event offset (DIK scan code for keyboard; DIMOUSESTATE byte
 /// offset for mouse) to its `dwOfs` in a custom `DIDATAFORMAT`, or `None` if absent.
 // Wine: dlls/dinput/device.c queue_event / dinput_device_init_user_format
-fn map_event_ofs(
-    kind: DeviceKind,
-    fmt: &DataFormat,
-    legacy: bool,
-    default_ofs: u32,
-) -> Option<u32> {
-    const DIDFT_AXIS: u32 = 0x0000_0003;
-    const DIDFT_BUTTON: u32 = 0x0000_000c;
-    let is_any = |inst: usize| inst == 0xffff || (legacy && inst == 0xff);
-    match kind {
-        DeviceKind::Keyboard => {
-            let target_dik = default_ofs as usize;
-            let g_key = guid_bytes(&GUID_KEY);
-            let g_btn = guid_bytes(&GUID_BUTTON);
-            let mut next_key = 0usize;
-            for obj in &fmt.objs {
-                if obj.ty & DIDFT_BUTTON != 0 && obj.guid.is_none_or(|g| g == g_key || g == g_btn) {
-                    let inst = ((obj.ty >> 8) & 0xffff) as usize;
-                    let dik = if is_any(inst) {
-                        let k = next_key;
-                        next_key = next_key.saturating_add(1);
-                        k
-                    } else {
-                        inst
-                    };
-                    if dik == target_dik {
-                        return u32::try_from(obj.ofs).ok();
-                    }
-                }
+fn map_event_ofs(fmt: &DataFormat, default_ofs: u32) -> Option<u32> {
+    fmt.objs
+        .iter()
+        .find(|o| o.matched_ofs == Some(default_ofs))
+        .and_then(|o| u32::try_from(o.ofs).ok())
+}
+
+/// Whether buffered event `default_ofs` is mapped by at least one acquired device of this kind
+/// (or no device of this kind is currently acquired). Mirrors Wine's `queue_event` dropping
+/// unmapped objects before they consume buffer slots.
+// Wine: dlls/dinput/device.c queue_event
+pub(crate) fn event_mapped(keyboard: bool, default_ofs: u32) -> bool {
+    let kind = if keyboard {
+        DeviceKind::Keyboard
+    } else {
+        DeviceKind::Mouse
+    };
+    let state = lock();
+    let mut any_acquired = false;
+    for d in state.devices.values() {
+        if d.kind == kind && d.acquired {
+            any_acquired = true;
+            match &d.data_format {
+                None => return true,
+                Some(fmt) if map_event_ofs(fmt, default_ofs).is_some() => return true,
+                Some(_) => {}
             }
-            None
-        }
-        DeviceKind::Mouse => {
-            let target_axis = match default_ofs {
-                0 => Some(0usize),
-                4 => Some(1usize),
-                8 => Some(2usize),
-                _ => None,
-            };
-            let target_btn = default_ofs
-                .checked_sub(12)
-                .map(|b| b as usize)
-                .filter(|&b| b < 5);
-            let g_x = guid_bytes(&GUID_XAXIS);
-            let g_y = guid_bytes(&GUID_YAXIS);
-            let g_z = guid_bytes(&GUID_ZAXIS);
-            let g_btn = guid_bytes(&GUID_BUTTON);
-            let mut next_axis = 0usize;
-            let mut next_btn = 0usize;
-            for obj in &fmt.objs {
-                if obj.ty & DIDFT_AXIS != 0 {
-                    let axis = match obj.guid {
-                        Some(g) if g == g_x => Some(0),
-                        Some(g) if g == g_y => Some(1),
-                        Some(g) if g == g_z => Some(2),
-                        Some(_) => None,
-                        None => {
-                            let inst = ((obj.ty >> 8) & 0xffff) as usize;
-                            let a = if is_any(inst) {
-                                let a = next_axis;
-                                next_axis = next_axis.saturating_add(1);
-                                a
-                            } else {
-                                inst
-                            };
-                            (a < 3).then_some(a)
-                        }
-                    };
-                    if target_axis.is_some() && axis == target_axis {
-                        return u32::try_from(obj.ofs).ok();
-                    }
-                } else if obj.ty & DIDFT_BUTTON != 0 && obj.guid.is_none_or(|g| g == g_btn) {
-                    let inst = ((obj.ty >> 8) & 0xffff) as usize;
-                    let btn = if is_any(inst) {
-                        let b = next_btn;
-                        next_btn = next_btn.saturating_add(1);
-                        Some(b)
-                    } else {
-                        inst.checked_sub(3)
-                    };
-                    if target_btn.is_some() && btn == target_btn {
-                        return u32::try_from(obj.ofs).ok();
-                    }
-                }
-            }
-            None
         }
     }
+    !any_acquired
 }
 
 /// A parsed DIDATAFORMAT stored by IDirectInputDevice::SetDataFormat.
@@ -1147,8 +1092,6 @@ pub mod IDirectInputDevice {
         }
         user32::pump_host_input();
 
-        const DIDFT_AXIS: u32 = 0x0000_0003;
-        const DIDFT_BUTTON: u32 = 0x0000_000c;
         const DIDFT_POV: u32 = 0x0000_0010;
 
         let fmt = lock()
@@ -1180,98 +1123,59 @@ pub mod IDirectInputDevice {
         let mut input = user32::state().input.borrow_mut();
         if let Some(fmt) = fmt {
             // Wine: dlls/dinput/device.c dinput_device_GetDeviceState: zero-fill buffer, write
-            // matched device objects at their dwOfs, then write 0xffffffff for unmatched POVs.
+            // each SetDataFormat-matched device object at its dwOfs, then write 0xffffffff for
+            // unmatched optional POVs.
             match kind {
                 DeviceKind::Keyboard => {
                     let state = match lock().devices.get_mut(&this) {
                         Some(device) => device.latch.read(&input, host::host().time()),
                         None => *input.dik_state(),
                     };
-                    let g_key = guid_bytes(&GUID_KEY);
-                    let g_btn = guid_bytes(&GUID_BUTTON);
-                    let mut next_key = 0usize;
                     for obj in &fmt.objs {
-                        if obj.ty & DIDFT_BUTTON != 0
-                            && obj.guid.is_none_or(|g| g == g_key || g == g_btn)
+                        if let Some(dik) = obj.matched_ofs
+                            && let (Some(&val), Some(dst)) =
+                                (state.get(dik as usize), buf.get_mut(obj.ofs))
                         {
-                            let inst = ((obj.ty >> 8) & 0xffff) as usize;
-                            let dik = if inst == 0xffff {
-                                let k = next_key;
-                                next_key = next_key.saturating_add(1);
-                                k
-                            } else {
-                                inst
-                            };
-                            if let (Some(&val), Some(dst)) = (state.get(dik), buf.get_mut(obj.ofs))
-                            {
-                                *dst = val;
-                            }
+                            *dst = val;
                         }
                     }
                 }
                 DeviceKind::Mouse => {
-                    let legacy = is_legacy(this);
                     let ((dx, dy), buttons) = input.mouse.take_state();
                     let axes = [dx, dy, 0];
-                    let g_x = guid_bytes(&GUID_XAXIS);
-                    let g_y = guid_bytes(&GUID_YAXIS);
-                    let g_z = guid_bytes(&GUID_ZAXIS);
-                    let g_btn = guid_bytes(&GUID_BUTTON);
-                    let mut next_axis = 0usize;
-                    let mut next_btn = 0usize;
                     for obj in &fmt.objs {
-                        if obj.ty & DIDFT_AXIS != 0 {
-                            let axis = match obj.guid {
-                                Some(g) if g == g_x => Some(0),
-                                Some(g) if g == g_y => Some(1),
-                                Some(g) if g == g_z => Some(2),
-                                Some(_) => None,
-                                None => {
-                                    let inst = ((obj.ty >> 8) & 0xffff) as usize;
-                                    let a = if inst == 0xffff || (legacy && inst == 0xff) {
-                                        let a = next_axis;
-                                        next_axis = next_axis.saturating_add(1);
-                                        a
-                                    } else {
-                                        inst
-                                    };
-                                    (a < 3).then_some(a)
-                                }
-                            };
-                            if let Some(a) = axis
-                                && let Some(&val) = axes.get(a)
-                                && let Some(dst) = buf.get_mut(obj.ofs..obj.ofs.saturating_add(4))
-                            {
-                                for (d, s) in dst.iter_mut().zip(val.to_le_bytes()) {
-                                    *d = s;
+                        let Some(def_ofs) = obj.matched_ofs else {
+                            continue;
+                        };
+                        match def_ofs {
+                            0 | 4 | 8 => {
+                                let axis = (def_ofs >> 2) as usize;
+                                if let Some(&val) = axes.get(axis)
+                                    && let Some(dst) =
+                                        buf.get_mut(obj.ofs..obj.ofs.saturating_add(4))
+                                {
+                                    for (d, s) in dst.iter_mut().zip(val.to_le_bytes()) {
+                                        *d = s;
+                                    }
                                 }
                             }
-                        } else if obj.ty & DIDFT_BUTTON != 0 && obj.guid.is_none_or(|g| g == g_btn)
-                        {
-                            // Wine: dlls/dinput/mouse.c mouse_enum_objects assigns mouse buttons
-                            // instances 3..=7 (after axes 0..=2); device.c match_device_object
-                            // treats 0xff as DIDFT_ANYINSTANCE on pre-DX7 interfaces.
-                            let inst = ((obj.ty >> 8) & 0xffff) as usize;
-                            let btn = if inst == 0xffff || (legacy && inst == 0xff) {
-                                let b = next_btn;
-                                next_btn = next_btn.saturating_add(1);
-                                Some(b)
-                            } else {
-                                inst.checked_sub(3)
-                            };
-                            if let Some(btn) = btn
-                                && let (Some(&val), Some(dst)) =
+                            12..=16 => {
+                                let btn = def_ofs.saturating_sub(12) as usize;
+                                if let (Some(&val), Some(dst)) =
                                     (buttons.get(btn), buf.get_mut(obj.ofs))
-                            {
-                                *dst = val;
+                                {
+                                    *dst = val;
+                                }
                             }
+                            _ => {}
                         }
                     }
                 }
             }
             // Unmatched optional POVs default to 0xffffffff (Wine: device.c:1482-1484).
             for obj in &fmt.objs {
-                if obj.ty & DIDFT_POV != 0
+                if obj.matched_ofs.is_none()
+                    && obj.ty & DIDFT_POV != 0
                     && let Some(dst) = buf.get_mut(obj.ofs..obj.ofs.saturating_add(4))
                 {
                     dst.fill(0xff);
@@ -1354,7 +1258,6 @@ pub mod IDirectInputDevice {
             .devices
             .get(&this)
             .and_then(|d| d.data_format.clone());
-        let legacy = is_legacy(this);
         let is_kbd = kind == DeviceKind::Keyboard;
         // Wine: dlls/dinput/device.c dinput_device_GetDeviceData returns every queued event that
         // fits; a read into an array here ends before a tap's release (user32 tap_split), which
@@ -1374,7 +1277,7 @@ pub mod IDirectInputDevice {
                 let mut kept = 0usize;
                 for ev in &preview {
                     raw_take = raw_take.saturating_add(1);
-                    if map_event_ofs(kind, fmt, legacy, ev.ofs).is_some() {
+                    if map_event_ofs(fmt, ev.ofs).is_some() {
                         kept = kept.saturating_add(1);
                         if kept >= capacity {
                             break;
@@ -1385,12 +1288,12 @@ pub mod IDirectInputDevice {
             };
             let mut mapped = Vec::new();
             for mut ev in raw {
-                if let Some(ofs) = map_event_ofs(kind, fmt, legacy, ev.ofs) {
+                if mapped.len() >= capacity {
+                    break;
+                }
+                if let Some(ofs) = map_event_ofs(fmt, ev.ofs) {
                     ev.ofs = ofs;
                     mapped.push(ev);
-                    if mapped.len() >= capacity {
-                        break;
-                    }
                 }
             }
             (mapped, overflowed)
@@ -1519,17 +1422,21 @@ pub mod IDirectInputDevice {
                         && (inst == 0xffff || inst == ((dev_obj.ty >> 8) & 0xffff))
                         && (req_type & (dev_obj.ty & 0xff)) != 0
                 });
-                if let Some(idx) = found {
+                let matched_ofs = if let Some(idx) = found {
                     if let Some(m) = matched.get_mut(idx) {
                         *m = true;
                     }
+                    dev_objs.get(idx).map(|o| o.ofs)
                 } else if dw_type & DIDFT_OPTIONAL == 0 {
                     return DIERR_INVALIDPARAM;
-                }
+                } else {
+                    None
+                };
                 objs.push(DataFormatObj {
                     guid,
                     ofs: dw_ofs,
                     ty: dw_type,
+                    matched_ofs,
                 });
             }
         }
