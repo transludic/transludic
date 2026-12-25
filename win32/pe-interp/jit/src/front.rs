@@ -4093,7 +4093,18 @@ impl<'a> Fe<'a> {
                     put(self, &vec![z; n as usize]);
                     return;
                 }
-                let dl: Vec<V> = (0..n).map(|l| self.xget(d, l)).collect();
+                let dl: Vec<V> = if matches!(
+                    c,
+                    Pshufw_mm_mmm64_imm8
+                        | Pshuflw_xmm_xmmm128_imm8
+                        | Pshufhw_xmm_xmmm128_imm8
+                        | Pshufd_xmm_xmmm128_imm8
+                ) {
+                    let z = self.c(0);
+                    vec![z; n as usize]
+                } else {
+                    (0..n).map(|l| self.xget(d, l)).collect()
+                };
                 // punpckl*'s MMX memory form reads 32 bits (runtime interp_isa.rs mget_low).
                 let sn = match c {
                     Punpcklbw_mm_mmm32 | Punpcklwd_mm_mmm32 | Punpckldq_mm_mmm32 => 1,
@@ -4106,6 +4117,13 @@ impl<'a> Fe<'a> {
                     && i.memory_size().size() == 16
                 {
                     self.load128(addr.expect("memory operand"))
+                } else if self.f.tc
+                    && sn == 2
+                    && i.op1_kind() == OpKind::Memory
+                    && i.memory_size().size() == 8
+                    && let Some(lanes) = self.load64(addr.expect("memory operand"))
+                {
+                    lanes.to_vec()
                 } else {
                     (0..sn).map(|l| get(self, 1, l)).collect()
                 };
@@ -4755,6 +4773,22 @@ impl<'a> Fe<'a> {
                 .collect(),
             // irsimd: word k of the four from the source's word (imm >> 2k) & 3 of the same
             // half; the other half as it is in the source (runtime ops/mmx.rs shuffle_words).
+            Pshufw_mm_mmm64_imm8 | Pshuflw_xmm_xmmm128_imm8 | Pshufhw_xmm_xmmm128_imm8
+                if self.f.tc =>
+            {
+                let four = |x: &[V]| [x[0], x[1], x[n - 2], x[n - 1]];
+                let of = self.emit(Op::Packed {
+                    op: Packed::ShufW(c == Pshufhw_xmm_xmmm128_imm8, i.immediate8()),
+                    wide: n == 4,
+                    a: four(s),
+                    b: four(s),
+                });
+                let mut r = vec![of];
+                for lane in 1..n as u8 {
+                    r.push(self.emit(Op::PackedLane { of, lane }));
+                }
+                r
+            }
             Pshufw_mm_mmm64_imm8 | Pshuflw_xmm_xmmm128_imm8 | Pshufhw_xmm_xmmm128_imm8 => {
                 let imm = i.immediate8() as usize;
                 let at = if c == Pshufhw_xmm_xmmm128_imm8 { 2 } else { 0 };

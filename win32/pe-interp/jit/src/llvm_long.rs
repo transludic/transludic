@@ -196,9 +196,16 @@ impl<'a> Emit<'a> {
         for fl in Flag::ALL {
             self.line(format!("%f{} = alloca i1", fl.bit()));
         }
-        self.line("%mmx_off = load i64, ptr @tcir_mmx_off");
-        self.line("%mmx_stride = load i64, ptr @tcir_mmx_stride");
-        self.line("%mmx = getelementptr i8, ptr %st, i64 %mmx_off");
+        let uses_mmx = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, Op::Mm(_) | Op::SetMm(..)));
+        if uses_mmx {
+            self.line("%mmx_off = load i64, ptr @tcir_mmx_off");
+            self.line("%mmx_stride = load i64, ptr @tcir_mmx_stride");
+            self.line("%mmx = getelementptr i8, ptr %st, i64 %mmx_off");
+        }
         self.line("%fcw_off = load i64, ptr @tcir_fpu_cw_off");
         self.line("%fcw = getelementptr i8, ptr %st, i64 %fcw_off");
         for n in 0..8 {
