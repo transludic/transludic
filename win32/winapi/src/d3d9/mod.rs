@@ -372,9 +372,8 @@ pub struct State {
     pub depth_stencil: u32,
     /// Between BeginScene and EndScene (wined3d's device->inScene).
     pub in_scene: bool,
-    /// Issued queries: the draw count at their D3DISSUE_BEGIN, and (once D3DISSUE_END has been
-    /// issued) their result.
-    pub queries: HashMap<u32, (u64, Option<u32>)>,
+    /// Issued queries: (draw count at BEGIN, sample count at BEGIN, result once END is issued).
+    pub queries: HashMap<u32, (u64, u64, Option<u64>)>,
     pub render_targets: [u32; 4],
     /// Per-device render targets (so GetRenderTarget on a still-live earlier device returns its
     /// own RT0 even after a second device was created).
@@ -461,6 +460,8 @@ pub struct State {
     pub viewport: [u32; 6],
     pub frames: u64,
     pub draws: u64,
+    /// Cumulative viewport/RT pixel area drawn, used by D3DQUERYTYPE_OCCLUSION.
+    pub draw_samples: u64,
     /// Managed texture levels uploaded as they are (exactly readable back), with the frame of
     /// the upload: their guest copies are freed once they stay unlocked a while (`drop_copies`).
     pub uploaded: Vec<(u32, u64)>,
@@ -1525,9 +1526,14 @@ fn available_texture_mem(st: &State) -> u32 {
     let mut standalone_target = false;
     let used = st
         .objects
-        .values()
-        .filter(|o| {
-            standalone_target |= !o.implicit
+        .iter()
+        .filter(|(h, o)| {
+            // Only count resources belonging to the current device so objects left bound on a
+            // previously destroyed device don't permanently drain a new device's video memory
+            // (Wine: dlls/d3d9/tests/device.c test_vidmem_accounting).
+            let same_device = st.device == 0 || object_device(st, **h) == st.device;
+            standalone_target |= same_device
+                && !o.implicit
                 && !o.detached
                 && o.pool == D3DPOOL_DEFAULT
                 && o.kind == Some(Kind::Surface)
@@ -1536,7 +1542,8 @@ fn available_texture_mem(st: &State) -> u32 {
             // A device's own surfaces (back buffers, the automatic depth buffer: implicit) aren't
             // counted, as in Wine (dlls/wined3d/swapchain.c swapchain_create_texture makes them
             // with usage 0, no WINED3DUSAGE_VIDMEM_ACCOUNTING).
-            !o.implicit
+            same_device
+                && !o.implicit
                 && !o.detached
                 && o.pool == D3DPOOL_DEFAULT
                 && matches!(
@@ -1544,7 +1551,7 @@ fn available_texture_mem(st: &State) -> u32 {
                     Some(Kind::Surface | Kind::Volume | Kind::VertexBuffer | Kind::IndexBuffer)
                 )
         })
-        .fold(0u64, |n, o| n.saturating_add(u64::from(o.size)));
+        .fold(0u64, |n, (_, o)| n.saturating_add(u64::from(o.size)));
     if standalone_target {
         crate::faked::faked!(
             kind: "differs",
@@ -3131,11 +3138,17 @@ fn unlock_rect_hr(surface: u32) -> u32 {
         flag_autogen(&mut st, surface);
         return S_OK;
     }
-    let parent = st.objects.get(&surface).map_or(0, |o| o.parent);
-    let texture = st
+    let (parent, unlockable) = st
         .objects
-        .get(&parent)
-        .is_some_and(|p| p.kind == Some(Kind::Texture));
+        .get(&surface)
+        .map_or((0, true), |o| (o.parent, o.unlockable));
+    // Wine: dlls/d3d9/tests/device.c test_resource_access: UnlockRect on a non-lockable 2D
+    // texture surface (D3DPOOL_DEFAULT without D3DUSAGE_DYNAMIC) returns D3DERR_INVALIDCALL.
+    let texture = !unlockable
+        && st
+            .objects
+            .get(&parent)
+            .is_some_and(|p| p.kind == Some(Kind::Texture));
     if texture { S_OK } else { D3DERR_INVALIDCALL }
 }
 
@@ -4015,11 +4028,9 @@ fn check_format(
             (true, false)
         }
         VERTEXBUFFER | INDEXBUFFER => {
-            return if rt || ds || usage & !DYNAMIC != 0 {
-                D3DERR_NOTAVAILABLE
-            } else {
-                S_OK
-            };
+            // Wine: dlls/d3d9/tests/device.c test_check_device_format: Windows rejects
+            // D3DRTYPE_VERTEXBUFFER and D3DRTYPE_INDEXBUFFER with D3DERR_INVALIDCALL.
+            return D3DERR_INVALIDCALL;
         }
         _ => return D3DERR_INVALIDCALL,
     };
@@ -5286,14 +5297,9 @@ pub mod IDirect3DDevice9 {
         }
         let valid = {
             let st = lock();
-            let (mode_w, mode_h) = if st.present_params[8] == 0
-                && st.present_params[0] != 0
-                && st.present_params[1] != 0
-            {
-                (st.present_params[0], st.present_params[1])
-            } else {
-                DESKTOP
-            };
+            // Compare against GetAdapterDisplayMode's mode (DESKTOP, since fullscreen doesn't
+            // resize the adapter mode; Wine: dlls/d3d9/tests/device.c test_cursor).
+            let (mode_w, mode_h) = DESKTOP;
             st.objects.get(&_pCursorBitmap).is_some_and(|o| {
                 o.format == D3DFMT_A8R8G8B8
                     && o.width.is_power_of_two()
@@ -6261,7 +6267,7 @@ pub mod IDirect3DDevice9 {
         else {
             return D3DERR_INVALIDCALL;
         };
-        if so.format != dobj.format {
+        if so.format != dobj.format || so.locks != 0 || dobj.locks != 0 {
             return D3DERR_INVALIDCALL;
         }
         let rect = (src_rect != 0).then(|| ctx.memory.read::<[i32; 4]>(src_rect));
@@ -6719,7 +6725,9 @@ pub mod IDirect3DDevice9 {
         if pSharedHandle != 0 {
             return E_NOTIMPL;
         }
-        if Pool == D3DPOOL_MANAGED
+        if Width == 0
+            || Height == 0
+            || Pool == D3DPOOL_MANAGED
             || !texture_format_valid(D3DRTYPE_SURFACE, Width, Height, 0, Format, Pool)
         {
             return D3DERR_INVALIDCALL;
@@ -7788,15 +7796,35 @@ pub mod IDirect3DDevice9 {
 
     /// Unbind stream 0's vertex buffer and offset while preserving its stride (as Windows does
     /// on DrawPrimitiveUP/DrawIndexedPrimitiveUP; Wine: d3d9/tests/device.c:3176-3178).
-    fn clear_stream0_vb(st: &mut State) -> u32 {
+    /// Clear stream 0's vertex buffer and offset. On a succeeded UP draw, Direct3D also zeroes
+    /// stream 0's stride; on a failed UP draw (missing vdecl), stride is preserved
+    /// (Wine: dlls/d3d9/tests/device.c test_null_stream_source).
+    fn clear_stream0_vb(st: &mut State, clear_stride: bool) -> u32 {
         if let Some(s) = st.streams.get_mut(&0) {
             let old = s.0;
             s.0 = 0;
             s.1 = 0;
+            if clear_stride {
+                s.2 = 0;
+            }
             old
         } else {
             0
         }
+    }
+
+    fn record_draw(st: &mut State) {
+        st.draws = st.draws.saturating_add(1);
+        let (w, h) = if st.viewport[2] != 0 && st.viewport[3] != 0 {
+            (st.viewport[2], st.viewport[3])
+        } else if let Some(rt) = st.objects.get(&st.render_targets[0]) {
+            (rt.width, rt.height)
+        } else {
+            DESKTOP
+        };
+        st.draw_samples = st
+            .draw_samples
+            .saturating_add(u64::from(w).saturating_mul(u64::from(h)));
     }
 
     /// Validate shader stage, version, and constant register bounds for CreateVertexShader and
@@ -7888,7 +7916,7 @@ pub mod IDirect3DDevice9 {
         if missing_vdecl(&st) {
             return D3DERR_INVALIDCALL;
         }
-        st.draws += 1;
+        record_draw(&mut st);
         let d = backend::Draw {
             prim: PrimitiveType,
             count: PrimitiveCount,
@@ -7924,10 +7952,15 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         let mut st = lock();
-        if missing_vdecl(&st) || st.indices == 0 {
+        if missing_vdecl(&st) {
             return D3DERR_INVALIDCALL;
         }
-        st.draws += 1;
+        // Wine: dlls/d3d9/tests/device.c test_null_stream_source: with a valid vertex declaration
+        // and a NULL index buffer, DrawIndexedPrimitive succeeds as a no-op on Windows.
+        if st.indices == 0 {
+            return S_OK;
+        }
+        record_draw(&mut st);
         let d = backend::Draw {
             prim: PrimitiveType,
             count: primCount,
@@ -7962,12 +7995,12 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         if missing_vdecl(&st) {
-            let old = clear_stream0_vb(&mut st);
+            let old = clear_stream0_vb(&mut st, false);
             drop(st);
             rebind(ctx, old, 0);
             return D3DERR_INVALIDCALL;
         }
-        st.draws += 1;
+        record_draw(&mut st);
         let d = backend::Draw {
             prim: primitive_type,
             count: primitive_count,
@@ -7981,8 +8014,8 @@ pub mod IDirect3DDevice9 {
         flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
-        // As in Direct3D, the UP call unbinds stream 0's vertex buffer while preserving stride.
-        let old = clear_stream0_vb(&mut st);
+        // On a succeeded UP draw, Direct3D unbinds stream 0's VB and zeroes its offset & stride.
+        let old = clear_stream0_vb(&mut st, true);
         drop(st);
         rebind(ctx, old, 0);
         S_OK
@@ -8010,14 +8043,17 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         if missing_vdecl(&st) {
-            let old = [clear_stream0_vb(&mut st), std::mem::take(&mut st.indices)];
+            let old = [
+                clear_stream0_vb(&mut st, false),
+                std::mem::take(&mut st.indices),
+            ];
             drop(st);
             for o in old {
                 rebind(ctx, o, 0);
             }
             return D3DERR_INVALIDCALL;
         }
-        st.draws += 1;
+        record_draw(&mut st);
         let d = backend::Draw {
             prim: primitive_type,
             count: primitive_count,
@@ -8031,7 +8067,10 @@ pub mod IDirect3DDevice9 {
         flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
-        let old = [clear_stream0_vb(&mut st), std::mem::take(&mut st.indices)];
+        let old = [
+            clear_stream0_vb(&mut st, true),
+            std::mem::take(&mut st.indices),
+        ];
         drop(st);
         for o in old {
             rebind(ctx, o, 0);
@@ -10444,7 +10483,22 @@ pub mod IDirect3DCubeTexture9 {
         // Wine: dlls/d3d9/texture.c d3d9_texture_cube_UnlockRect (an invalid face or level:
         // D3DERR_INVALIDCALL; else the surface's UnlockRect)
         match super::level(this, FaceType, Level) {
-            Some(s) => super::unlock_rect_hr(s),
+            Some(s) => {
+                let hr = super::unlock_rect_hr(s);
+                if hr == S_OK {
+                    return S_OK;
+                }
+                // Wine: dlls/d3d9/tests/device.c test_lockrect_invalid: D3D9 returns D3D_OK when
+                // unlocking an already-unlocked lockable cube texture via IDirect3DCubeTexture9,
+                // whereas D3D8 (dlls/d3d8/tests/device.c:5954) returns D3DERR_INVALIDCALL.
+                let st = lock();
+                let lockable = st.objects.get(&s).is_some_and(|o| !o.unlockable);
+                if !st.d3d8 && lockable {
+                    S_OK
+                } else {
+                    D3DERR_INVALIDCALL
+                }
+            }
             None => D3DERR_INVALIDCALL,
         }
     }
@@ -11125,16 +11179,24 @@ pub mod IDirect3DQuery9 {
         const D3DISSUE_BEGIN: u32 = 2;
         let mut st = lock();
         let draws = st.draws;
+        let samples = st.draw_samples;
         let occlusion = st.objects.get(&this).is_some_and(|o| o.format == 9);
-        let q = st.queries.entry(this).or_insert((draws, None));
+        let q = st.queries.entry(this).or_insert((draws, samples, None));
         if dwIssueFlags & D3DISSUE_BEGIN != 0 {
             // Building until its END: the last result is gone (wined3d's QUERY_BUILDING).
             q.0 = draws;
-            q.1 = None;
+            q.1 = samples;
+            q.2 = None;
         }
         if dwIssueFlags & D3DISSUE_END != 0 {
             let value = if !occlusion {
                 1
+            } else if samples > q.1 {
+                crate::faked::faked!(
+                    "d3d9",
+                    "occlusion query: viewport area per draw instead of hardware sample count"
+                );
+                samples.saturating_sub(q.1)
             } else if draws > q.0 {
                 crate::faked::faked!(
                     "d3d9",
@@ -11144,7 +11206,7 @@ pub mod IDirect3DQuery9 {
             } else {
                 0
             };
-            q.1 = Some(value);
+            q.2 = Some(value);
         }
         S_OK
     }
@@ -11169,7 +11231,7 @@ pub mod IDirect3DQuery9 {
         // dwSize was); the memcpy into a buffer outside the memory faults (guest::bad_pointer,
         // D3DERR_INVALIDCALL).
         // Begun and not yet ended: building, S_FALSE (wined3d_query_get_data's QUERY_BUILDING).
-        let issued = lock().queries.get(&this).map(|q| q.1);
+        let issued = lock().queries.get(&this).map(|q| q.2);
         if issued == Some(None) {
             return S_FALSE;
         }
@@ -11190,7 +11252,7 @@ pub mod IDirect3DQuery9 {
         };
         if pData != 0 && dwSize != 0 {
             let mut out = [0u8; 24];
-            for (d, s) in out.iter_mut().zip(u32::to_le_bytes(value)) {
+            for (d, s) in out.iter_mut().zip(u64::to_le_bytes(value)) {
                 *d = s;
             }
             // wined3d keeps an occlusion count as 64 bits and copies min(size, 8) bytes of it
@@ -11636,6 +11698,8 @@ mod tests_d3d9_cs;
 mod tests_d3d9_replica;
 #[cfg(test)]
 mod tests_depth_bias;
+#[cfg(test)]
+mod tests_device_conformance;
 #[cfg(test)]
 mod tests_dirty_lod_stretch;
 #[cfg(test)]

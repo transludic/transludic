@@ -371,6 +371,7 @@ impl Mirror {
                     objects: _,
                     device_rts: _,
                     queries: _,
+                    draw_samples: _,
                     cursor_visible: _,
                     cursor_set: _,
                     stateblocks: _,
