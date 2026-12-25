@@ -1041,6 +1041,46 @@ impl Front {
                 Base::LuminanceAlpha => 4,
                 Base::Intensity => 5,
             };
+            let arity = |f: u8| match f {
+                ffp::C_REPLACE => 1usize,
+                ffp::C_INTERPOLATE => 3,
+                _ => 2,
+            };
+            let (rgb, alpha) = if mode == ffp::ENV_COMBINE {
+                let fr = func(env.combine_rgb);
+                let fa = func(env.combine_alpha);
+                let rn = arity(fr);
+                let ar: [(u8, u8); 3] = std::array::from_fn(|i| {
+                    if i < rn {
+                        (src(env.src_rgb[i]), opnd(env.op_rgb[i]))
+                    } else {
+                        (0, 0)
+                    }
+                });
+                let sr = if matches!(fr, ffp::C_DOT3_RGB_EXT | ffp::C_DOT3_RGBA_EXT) {
+                    0
+                } else {
+                    scale(env.scale_rgb)
+                };
+                let alpha = match fr {
+                    ffp::C_DOT3_RGBA_EXT => (0, [(0, 0); 3], 0),
+                    ffp::C_DOT3_RGBA => (0, [(0, 0); 3], scale(env.scale_alpha)),
+                    _ => {
+                        let an = arity(fa);
+                        let aa: [(u8, u8); 3] = std::array::from_fn(|i| {
+                            if i < an {
+                                (src(env.src_alpha[i]), opnd(env.op_alpha[i]))
+                            } else {
+                                (0, 0)
+                            }
+                        });
+                        (fa, aa, scale(env.scale_alpha))
+                    }
+                };
+                ((fr, ar, sr), alpha)
+            } else {
+                ((0, [(0, 0); 3], 0), (0, [(0, 0); 3], 0))
+            };
             if let Some(unit) = k.units.get_mut(u) {
                 *unit = ffp::Unit {
                     target: [1, 2, 3].get(slot).copied().unwrap_or(1),
@@ -1049,16 +1089,8 @@ impl Front {
                     has_alpha: base.has_alpha(),
                     intensity: base == Base::Intensity,
                     base: base_code,
-                    rgb: (
-                        func(env.combine_rgb),
-                        std::array::from_fn(|i| (src(env.src_rgb[i]), opnd(env.op_rgb[i]))),
-                        scale(env.scale_rgb),
-                    ),
-                    alpha: (
-                        func(env.combine_alpha),
-                        std::array::from_fn(|i| (src(env.src_alpha[i]), opnd(env.op_alpha[i]))),
-                        scale(env.scale_alpha),
-                    ),
+                    rgb,
+                    alpha,
                 };
             }
             texs.push((u as u8, slot as u8, view, samp, tex));
@@ -1288,7 +1320,8 @@ impl Front {
         }
         // glShadeModel(GL_FLAT): use @interpolate(flat) in the FFP shaders and reorder indices
         // so GL's Table 2.9 provoking vertex is first (no CPU vertex copying; works directly on
-        // GPU VBOs). Register if an ARB program is active (uses smooth VOUT_GL).
+        // GPU VBOs). Only enabled when per-vertex color varies (Y6); uniform current color gives
+        // the same result with smooth shading without building an index buffer or extra shaders.
         let flat = if self.st.shade_model == 0x1D00 && mode != e::POINTS {
             if vp.is_some() || fp.is_some() {
                 crate::faked::faked!(
@@ -1297,7 +1330,11 @@ impl Front {
                 );
                 false
             } else {
-                true
+                match source {
+                    DrawSource::Imm(_) => true,
+                    DrawSource::SavedList(s) => s.has_color,
+                    DrawSource::Arrays => self.st.color_array.enabled,
+                }
             }
         } else {
             false

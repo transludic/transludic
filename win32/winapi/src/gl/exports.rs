@@ -1558,7 +1558,49 @@ pub fn glAreTexturesResident(ctx: &mut Context, n: u32, _textures: u32, residenc
     }
     1
 }
-pub fn glPrioritizeTextures(_ctx: &mut Context, _n: u32, _textures: u32, _priorities: u32) {}
+/// Mesa: main/texobj.c _mesa_PrioritizeTextures.
+pub fn glPrioritizeTextures(ctx: &mut Context, n: u32, textures: u32, priorities: u32) {
+    if (n as i32) < 0 {
+        return w(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
+    }
+    if n == 0 {
+        return;
+    }
+    let count = (n as usize).min(1024);
+    let mut updates = Vec::with_capacity(count);
+    for i in 0..count as u32 {
+        let off = i.wrapping_mul(4);
+        let Some(tb) = crate::guest::user_bytes(&ctx.memory, textures.wrapping_add(off), 4) else {
+            break;
+        };
+        let Some(pb) = crate::guest::user_bytes(&ctx.memory, priorities.wrapping_add(off), 4)
+        else {
+            break;
+        };
+        let Ok(tb): Result<[u8; 4], _> = tb.try_into() else {
+            break;
+        };
+        let Ok(pb): Result<[u8; 4], _> = pb.try_into() else {
+            break;
+        };
+        let name = u32::from_le_bytes(tb);
+        let prio = f32::from_le_bytes(pb).clamp(0.0, 1.0);
+        if name != 0 {
+            updates.push((name, prio));
+        }
+    }
+    crate::faked::faked!(
+        "gl",
+        "glPrioritizeTextures: priorities stored for glGetTexParameter, residency hint ignored"
+    );
+    w(|f| {
+        for (name, prio) in updates {
+            if let Some(t) = f.textures.get_mut(&name) {
+                t.priority = prio;
+            }
+        }
+    });
+}
 pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
     w(|f| f.bind_texture(target, texture))
 }

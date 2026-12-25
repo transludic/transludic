@@ -107,12 +107,34 @@ fn choose_filters_support_gdi_swap_method_and_sorts_by_depth() {
     ));
     assert_eq!(ctx.memory.read::<u32>(count), 0);
 
-    // 6. K27: unknown attribute fails with FALSE and ERROR_INVALID_DATA (0xC007000D, Wine wgl.c).
+    // 6. Y11: truly unknown attribute returns FALSE and leaves last error unchanged
+    // (Wine dlls/opengl32/wgl.c:2106-2112; 0xC007000D is wglGetPixelFormatAttribivARB).
+    crate::kernel32::set_last_error(0x1234);
     write_i32s(&mut ctx, attribs, &[0x9999, 1, 0]);
     assert!(!wglChoosePixelFormatARB(
         &mut ctx, 0, attribs, 0, 8, formats, count
     ));
-    assert_eq!(crate::kernel32::last_error(), 0xC007_000D);
+    assert_eq!(crate::kernel32::last_error(), 0x1234);
+
+    // 7. Y11: Wine's known transparent-value (0x2037..=0x203b), rectangle-texture (0x20a0..=0x20a1),
+    // and float-component (0x20b0) attributes are accepted rather than failing the call.
+    write_i32s(
+        &mut ctx,
+        attribs,
+        &[
+            0x2037, 0, 0x2038, 0, 0x2039, 0, 0x203a, 0, 0x203b, 0, 0x20a0, 0, 0x20a1, 0, 0x20b0, 0,
+            0,
+        ],
+    );
+    assert!(wglChoosePixelFormatARB(
+        &mut ctx, 0, attribs, 0, 8, formats, count
+    ));
+    assert_eq!(ctx.memory.read::<u32>(count), 2);
+    write_i32s(&mut ctx, attribs, &[0x20b0, 1, 0]);
+    assert!(wglChoosePixelFormatARB(
+        &mut ctx, 0, attribs, 0, 8, formats, count
+    ));
+    assert_eq!(ctx.memory.read::<u32>(count), 0);
 }
 
 #[test]

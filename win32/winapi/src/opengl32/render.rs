@@ -224,6 +224,7 @@ pub struct Renderer {
     /// first use when a user clip plane is enabled).
     program: Program,
     clip_program: Option<ClipProgram>,
+    clip_program_failed: bool,
     using_clip: bool,
     vao: VertexArray,
     vbo: Buffer,
@@ -429,6 +430,7 @@ impl Renderer {
                 bound: None,
                 program,
                 clip_program: None,
+                clip_program_failed: false,
                 using_clip: false,
                 vao,
                 vbo,
@@ -456,6 +458,9 @@ impl Renderer {
         if self.clip_program.is_some() {
             return true;
         }
+        if self.clip_program_failed {
+            return false;
+        }
         let frag = format!("{FRAGMENT_CLIP_HEAD}{FRAGMENT_BODY}");
         match unsafe { link_program(&self.gl, VERTEX_CLIP, &frag) } {
             Ok(program) => {
@@ -475,6 +480,7 @@ impl Renderer {
                 true
             }
             Err(e) => {
+                self.clip_program_failed = true;
                 log::error!("OpenGL: clip shader failed: {e}");
                 false
             }
