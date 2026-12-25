@@ -965,10 +965,12 @@ pub(crate) fn fx_discontinuity(ctx: &mut Context, buffer: u32) {
     if let Some((pcm_addr, pcm_size)) = dsound::buffer_pcm(buffer) {
         let chunk_len = pcm_size.min(65536);
         let total = 24u32.saturating_add(chunk_len);
-        if let Some(scratch) = crate::kernel32::lock()
+        // Bind outside `if let` so `kernel32::STATE` is dropped before invoking guest DMO methods
+        // and before freeing `scratch` (H140).
+        let scratch = crate::kernel32::lock()
             .process_heap
-            .try_alloc(&mut ctx.memory, total)
-        {
+            .try_alloc(&mut ctx.memory, total);
+        if let Some(scratch) = scratch {
             let (iid, out, data_ptr) =
                 (scratch, scratch.wrapping_add(16), scratch.wrapping_add(24));
             ctx.memory.write(iid, IID_IMEDIAOBJECTINPLACE);
