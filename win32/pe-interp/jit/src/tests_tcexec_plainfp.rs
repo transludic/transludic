@@ -421,14 +421,36 @@ fn any_nan_for_a_nan_only() {
     assert_eq!(first_apart(&around(qnan, 9), &around(x, 9), 4), Some(5));
 }
 
-/// Pure `m32fp`-fed x87 chains with default rounding narrow to IEEE-754 `float` (`mulss`/`addss`)
-/// without `cvtss2sd`/`cvtsd2ss`, including loop-carried accumulators seeded with `fldz`.
+/// Single-op `m32fp`-fed x87 operations with default rounding narrow to IEEE-754 `float`
+/// (`mulss`/`sqrtss`) without `cvtss2sd`/`cvtsd2ss`, while multi-op chains and loop-carried
+/// accumulators stay `double` so intermediate rounding matches the CPU's `f64` x87 semantics.
 #[test]
 fn tc_x87_m32fp_narrowing() {
     use crate::tests_tcexec_fns::{DATA, Out};
     use std::collections::HashMap;
 
-    // Loop-carried f32 dot product: sum = 0.0f; for i in 0..4 { sum += a[i] * b[i]; }
+    // Single-op m32fp multiply -> m32fp store: narrows to `fmul float` / `mulss`.
+    let single_mul = || {
+        b(|a| {
+            a.fld(dword_ptr(esi))?;
+            a.fmul(dword_ptr(esi + 4))?;
+            a.fstp(dword_ptr(edi))?;
+            a.ret()
+        })
+    };
+    // Single-op m32fp sqrt with exact sign/abs pass-throughs -> m32fp store: narrows to `float`.
+    let single_sqrt = || {
+        b(|a| {
+            a.fld(dword_ptr(esi))?;
+            a.fchs()?;
+            a.fabs()?;
+            a.fsqrt()?;
+            a.fstp(dword_ptr(edi + 4))?;
+            a.ret()
+        })
+    };
+    // Loop-carried f32 dot product: sum = 0.0; for i in 0..4 { sum += a[i] * b[i]; }
+    // Multi-op + loop accumulator: must stay `double`!
     let loop_dot = || {
         b(|a| {
             let mut lp = a.create_label();
@@ -445,7 +467,7 @@ fn tc_x87_m32fp_narrowing() {
             a.ret()
         })
     };
-    // Straight-line m32fp unary + arith chain: sqrt(|-(a * b - c)|)
+    // Straight-line multi-op m32fp chain: sqrt(|-(a * b - c)|): must stay `double`!
     let unary_chain = || {
         b(|a| {
             a.fld(dword_ptr(esi))?;
@@ -459,7 +481,42 @@ fn tc_x87_m32fp_narrowing() {
         })
     };
 
-    // Verify IR and x86-64 asm contain f32 ops and zero fpext/fptrunc / cvtss2sd/cvtsd2ss.
+    // Single-op cases narrow to `float` with zero fpext/fptrunc / cvtss2sd/cvtsd2ss.
+    for (name, body, want_ir, want_asm) in [
+        ("single_mul", single_mul(), "fmul float", "mulss"),
+        ("single_sqrt", single_sqrt(), "llvm.sqrt.f32", "sqrtss"),
+    ] {
+        let mut region = lower_leaf(CODE, body);
+        region.entries.retain(|&(pc, _)| pc == region.pc);
+        let depths = HashMap::from([(region.pc, HashMap::from([(region.pc, 0usize)]))]);
+        let ll = llvm::module_tc_addressed(
+            &[&region],
+            &|_| None,
+            true,
+            Some(&depths),
+            Default::default(),
+        );
+        assert!(ll.contains(want_ir), "{name}: missing {want_ir} in\n{ll}");
+        assert!(
+            !ll.contains("fpext float"),
+            "{name}: unexpected fpext in\n{ll}"
+        );
+        assert!(
+            !ll.contains("fptrunc double"),
+            "{name}: unexpected fptrunc in\n{ll}"
+        );
+        if tools("tc_x87_m32fp_narrowing") {
+            let got = host(name, &ll);
+            assert!(
+                count(&got, want_asm) >= 1,
+                "{name}: missing {want_asm} in {got:?}"
+            );
+            assert_eq!(count(&got, "cvtss2sd"), 0, "{name}: cvtss2sd in {got:?}");
+            assert_eq!(count(&got, "cvtsd2ss"), 0, "{name}: cvtsd2ss in {got:?}");
+        }
+    }
+
+    // Multi-op chains and loop accumulators must remain `double` (no `fmul float`).
     for (name, body) in [("loop_dot", loop_dot()), ("unary_chain", unary_chain())] {
         let mut region = lower_leaf(CODE, body);
         region.entries.retain(|&(pc, _)| pc == region.pc);
@@ -476,29 +533,12 @@ fn tc_x87_m32fp_narrowing() {
             Default::default(),
         );
         assert!(
-            ll.contains("fmul float"),
-            "{name}: missing fmul float in\n{ll}"
+            ll.contains("fmul double") && !ll.contains("fmul float"),
+            "{name}: expected fmul double (not float) in\n{ll}"
         );
-        assert!(
-            !ll.contains("fpext float"),
-            "{name}: unexpected fpext in\n{ll}"
-        );
-        assert!(
-            !ll.contains("fptrunc double"),
-            "{name}: unexpected fptrunc in\n{ll}"
-        );
-        if tools("tc_x87_m32fp_narrowing") {
-            let got = host(name, &ll);
-            assert!(
-                count(&got, "mulss") >= 1,
-                "{name}: missing mulss in {got:?}"
-            );
-            assert_eq!(count(&got, "cvtss2sd"), 0, "{name}: cvtss2sd in {got:?}");
-            assert_eq!(count(&got, "cvtsd2ss"), 0, "{name}: cvtsd2ss in {got:?}");
-        }
     }
 
-    // Verify runtime execution matches IEEE-754 f32 semantics (Clang-equivalent float).
+    // Verify runtime execution matches x87 IEEE-754 f64 semantics rounded to f32 at store.
     let inputs: [([f32; 4], [f32; 4]); 3] = [
         ([1.5, -2.25, 0.75, 4.0], [2.0, 0.5, -4.0, 1.25]),
         ([1e-3, 3.0, -7.5, 0.125], [0.5, 1.5, 2.0, -8.0]),
@@ -519,7 +559,8 @@ fn tc_x87_m32fp_narrowing() {
             },
             oracle: &|_, k, c: &Out, _| {
                 let (xs, ys) = inputs[k];
-                let want = (0..4).fold(0.0f32, |acc, i| acc + xs[i] * ys[i]);
+                let want =
+                    (0..4).fold(0.0f64, |acc, i| acc + f64::from(xs[i]) * f64::from(ys[i])) as f32;
                 let got =
                     f32::from_bits(u32::from_le_bytes(c.mem[0x100..0x104].try_into().unwrap()));
                 if got.to_bits() == want.to_bits() {

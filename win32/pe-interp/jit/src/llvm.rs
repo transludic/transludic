@@ -4700,12 +4700,15 @@ fn exact_f32_const(ops: &[Op], lo: V, hi: V) -> Option<u64> {
 
 /// Def-use narrowing plan for static-depth x87 stack values (`%fs0..%fs7`).
 /// Each x87 value node (op def or block-entry slot phi) belongs to a union-find
-/// equivalence class. A class narrows to IEEE-754 `float` iff every definition
-/// in it is `m32fp` (`PushF32`), an exact finite `f32` constant, or an `f32`
-/// arithmetic/copy/compare op under default round-to-nearest (`rc == 0`), and
-/// every consumer in it is `St0F32` (under `rc == 0`), `Com`/`Comi`, or another
-/// `f32` op — never `m64fp`, `fild`, `fistp`, directed rounding, trig, or a CPU
-/// stack boundary (`exchange`).
+/// equivalence class. A class narrows to IEEE-754 `float` iff the result cannot
+/// differ from `double`: every definition is `m32fp` (`PushF32`), an exact
+/// finite `f32` constant, an exact pass-through (`PushSt`/`SetSt`/`Xch`/`Cmov`/
+/// `fchs`/`fabs`), or at most one `add`/`sub`/`mul`/`div`/`sqrt` under default
+/// round-to-nearest (`rc == 0`) fed only by loaded/exact-constant values and
+/// consumed only by `St0F32` (never another arithmetic/sqrt op, a compare, a
+/// loop-carried phi, `m64fp`, `fild`, `fistp`, directed rounding, trig, or a
+/// CPU stack boundary). Compares (`Com`/`Comi`) may use `float` only when both
+/// sides are loaded/exact-constant values.
 struct X87F32Plan {
     f32_ops: HashMap<(usize, usize), bool>,
     xch_ops: HashMap<(usize, usize), (bool, bool)>,
@@ -4733,12 +4736,14 @@ impl X87F32Plan {
         struct Uf {
             parent: Vec<usize>,
             wide: Vec<bool>,
+            computed: Vec<bool>,
         }
         impl Uf {
             fn new_node(&mut self, wide: bool) -> usize {
                 let id = self.parent.len();
                 self.parent.push(id);
                 self.wide.push(wide);
+                self.computed.push(false);
                 id
             }
             fn find(&mut self, mut x: usize) -> usize {
@@ -4770,6 +4775,7 @@ impl X87F32Plan {
         let mut uf = Uf {
             parent: Vec::new(),
             wide: Vec::new(),
+            computed: Vec::new(),
         };
         let mut phis: Vec<[usize; 8]> = Vec::with_capacity(nb);
         for b in &r.blocks {
@@ -4799,6 +4805,13 @@ impl X87F32Plan {
 
         let mut op_nodes: Vec<((usize, usize), usize)> = Vec::new();
         let mut xch_nodes: Vec<((usize, usize), (usize, usize))> = Vec::new();
+        // Directed dataflow edges along which "already produced by a rounding op"
+        // propagates without performing another rounding op.
+        let mut prop_edges: Vec<(usize, usize)> = Vec::new();
+        // `(input_node, class_node)`: if `input_node` can hold a computed value,
+        // `class_node`'s equivalence class must remain `double`.
+        let mut must_be_loaded: Vec<(usize, usize)> = Vec::new();
+        let mut cfg_succs: Vec<Vec<usize>> = vec![Vec::new(); nb];
 
         for (bi, b) in r.blocks.iter().enumerate() {
             let mut d = entry_d[bi];
@@ -4854,6 +4867,7 @@ impl X87F32Plan {
                             let src = cur[d - 1 - k as usize];
                             let n = uf.new_node(false);
                             uf.union(n, src);
+                            prop_edges.push((src, n));
                             cur[d] = n;
                             d += 1;
                             op_nodes.push(((bi, v), n));
@@ -4865,6 +4879,7 @@ impl X87F32Plan {
                             let src = cur[d - 1];
                             let n = uf.new_node(false);
                             uf.union(n, src);
+                            prop_edges.push((src, n));
                             cur[d - 1 - k as usize] = n;
                             op_nodes.push(((bi, v), n));
                         }
@@ -4911,13 +4926,17 @@ impl X87F32Plan {
                             let dst = d - 1 - k as usize;
                             let old = cur[dst];
                             let n = uf.new_node(!nearest);
+                            uf.computed[n] = true;
                             uf.union(n, old);
+                            must_be_loaded.push((old, n));
                             match src {
                                 FSrc::St(s) => {
                                     if s as usize >= d {
                                         return None;
                                     }
-                                    uf.union(n, cur[d - 1 - s as usize]);
+                                    let rhs = cur[d - 1 - s as usize];
+                                    uf.union(n, rhs);
+                                    must_be_loaded.push((rhs, n));
                                 }
                                 FSrc::F32(_) => {}
                                 FSrc::F64(lo, hi) => {
@@ -4942,6 +4961,14 @@ impl X87F32Plan {
                             let old = cur[d - 1];
                             let n = uf.new_node(!ok);
                             uf.union(n, old);
+                            match uop {
+                                FUn::Chs | FUn::Abs => prop_edges.push((old, n)),
+                                FUn::Sqrt => {
+                                    uf.computed[n] = true;
+                                    must_be_loaded.push((old, n));
+                                }
+                                _ => {}
+                            }
                             cur[d - 1] = n;
                             op_nodes.push(((bi, v), n));
                         }
@@ -4950,12 +4977,15 @@ impl X87F32Plan {
                                 return None;
                             }
                             let a = cur[d - 1];
+                            must_be_loaded.push((a, a));
                             match src {
                                 FSrc::St(s) => {
                                     if s as usize >= d {
                                         return None;
                                     }
-                                    uf.union(a, cur[d - 1 - s as usize]);
+                                    let rhs = cur[d - 1 - s as usize];
+                                    uf.union(a, rhs);
+                                    must_be_loaded.push((rhs, a));
                                 }
                                 FSrc::F32(_) => {}
                                 FSrc::F64(lo, hi) => {
@@ -4974,6 +5004,8 @@ impl X87F32Plan {
                             let a = cur[d - 1];
                             let b_node = cur[d - 1 - k as usize];
                             uf.union(a, b_node);
+                            must_be_loaded.push((a, a));
+                            must_be_loaded.push((b_node, a));
                             op_nodes.push(((bi, v), a));
                         }
                         X87::Cmov(_, k) => {
@@ -4985,6 +5017,8 @@ impl X87F32Plan {
                             let n = uf.new_node(false);
                             uf.union(n, old);
                             uf.union(n, src);
+                            prop_edges.push((old, n));
+                            prop_edges.push((src, n));
                             cur[d - 1] = n;
                             op_nodes.push(((bi, v), n));
                         }
@@ -5044,8 +5078,10 @@ impl X87F32Plan {
                             if entry_d[to] != d {
                                 return None;
                             }
+                            cfg_succs[bi].push(to);
                             for s in 0..d {
                                 uf.union(cur[s], phis[to][s]);
+                                prop_edges.push((cur[s], phis[to][s]));
                             }
                         }
                     },
@@ -5062,6 +5098,65 @@ impl X87F32Plan {
                     }
                     _ => {}
                 }
+            }
+        }
+
+        // Propagate `computed` forward along copy/sign/select/phi edges.
+        let n_nodes = uf.computed.len();
+        let mut prop_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        for &(src, dst) in &prop_edges {
+            prop_adj[src].push(dst);
+        }
+        let mut work: Vec<usize> = (0..n_nodes).filter(|&i| uf.computed[i]).collect();
+        while let Some(u) = work.pop() {
+            for &w in &prop_adj[u] {
+                if !uf.computed[w] {
+                    uf.computed[w] = true;
+                    work.push(w);
+                }
+            }
+        }
+
+        // Any block on a CFG cycle cannot carry a computed `f32` value in a slot phi
+        // (loop-invariant loaded `f32` values have `computed == false` and remain `f32`).
+        let mut seen = vec![false; nb];
+        let mut stack = Vec::new();
+        for start in 0..nb {
+            if entry_d[start] == 0 {
+                continue;
+            }
+            seen.fill(false);
+            stack.clear();
+            for &succ in &cfg_succs[start] {
+                if !seen[succ] {
+                    seen[succ] = true;
+                    stack.push(succ);
+                }
+            }
+            let mut in_cycle = false;
+            while let Some(u) = stack.pop() {
+                if u == start {
+                    in_cycle = true;
+                    break;
+                }
+                for &succ in &cfg_succs[u] {
+                    if !seen[succ] {
+                        seen[succ] = true;
+                        stack.push(succ);
+                    }
+                }
+            }
+            if in_cycle {
+                for s in 0..entry_d[start] {
+                    let phi = phis[start][s];
+                    must_be_loaded.push((phi, phi));
+                }
+            }
+        }
+
+        for (inp, cls) in must_be_loaded {
+            if uf.computed[inp] {
+                uf.taint(cls);
             }
         }
 
