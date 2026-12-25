@@ -1190,3 +1190,124 @@ fn h30_single_thread_wait_holds_gil_during_timer_callback() {
         },
     );
 }
+
+/// H31: `winmm::time::publish_locked` wakes at most ONE parked wait thread, and ONLY when the
+/// earliest timer due time actually moves earlier (or transitions from no timers to at least one),
+/// releasing `winmm::STATE` before calling `kernel32::wake_one_parked` (clean under
+/// `THESEUS_STRICT_LOCKS=1`).
+#[test]
+fn h31_publish_wakes_only_one_waiter_when_earliest_moves_earlier() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h31_publish_wakes_only_one_waiter_when_earliest_moves_earlier"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+            ("THESEUS_TIMER_INTERRUPTS", "0"),
+        ],
+        || {
+            let mut mem = setup_mem();
+            crate::gil::first_thread();
+
+            let mut main_ctx = context();
+            main_ctx.memory = mem.unsafe_clone();
+            main_ctx.thread_id = 1;
+
+            let (wake_tx, wake_rx) = mpsc::channel::<u32>();
+            *super::event::TEST_AFTER_WAIT_HOOK.lock().unwrap() = Some(Box::new(move |tid| {
+                let _ = wake_tx.send(tid);
+            }));
+
+            let mut events = Vec::new();
+            let mut workers = Vec::new();
+            for i in 0..3u32 {
+                let ev = call_stdcall(
+                    &mut main_ctx,
+                    STACK,
+                    super::CreateEventA_stdcall,
+                    &[0, 1, 0, 0],
+                );
+                assert_ne!(ev, 0);
+                events.push(ev);
+                let mut m = mem.unsafe_clone();
+                let tid = 101 + i;
+                workers.push(spawn_guest_worker(move || {
+                    let mut ctx = context();
+                    ctx.memory = m.unsafe_clone();
+                    ctx.thread_id = tid;
+                    let r = call_stdcall(
+                        &mut ctx,
+                        STACK + 0x1000 * (i + 1),
+                        super::WaitForSingleObject_stdcall,
+                        &[ev, INFINITE],
+                    );
+                    assert_eq!(r, WAIT_OBJECT_0);
+                }));
+            }
+
+            // Wait until all 3 workers are registered in `parked_waiters`.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while super::event::PARKED_WAITERS_COUNT.load(Ordering::SeqCst) < 3 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "workers did not park in time"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Brief settle so all 3 enter `notify.wait`.
+            std::thread::sleep(Duration::from_millis(10));
+
+            // 1. First timer (20s): None -> Some moves deadline earlier, must wake EXACTLY 1 waiter.
+            let id1 = crate::winmm::timeSetEvent(&mut main_ctx, 20_000, 0, CALLBACK_A, 0, 0);
+            assert_ne!(id1, 0);
+            let woken1 = wake_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("H31: first timer must wake one parked waiter");
+            assert!((101..=103).contains(&woken1));
+            assert!(
+                wake_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+                "H31: first timer must wake only ONE waiter, not all 3"
+            );
+
+            // 2. Later timer (40s > 20s): earliest does NOT move earlier -> 0 wakes.
+            let id2 = crate::winmm::timeSetEvent(&mut main_ctx, 40_000, 0, CALLBACK_A, 0, 0);
+            assert_ne!(id2, 0);
+            assert!(
+                wake_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+                "H31: later timer must not wake any parked waiter"
+            );
+
+            // 3. Earlier timer (10s < 20s): earliest moves earlier -> must wake EXACTLY 1 waiter.
+            let id3 = crate::winmm::timeSetEvent(&mut main_ctx, 10_000, 0, CALLBACK_A, 0, 0);
+            assert_ne!(id3, 0);
+            let woken3 = wake_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("H31: earlier timer must wake one parked waiter");
+            assert!((101..=103).contains(&woken3));
+            assert!(
+                wake_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+                "H31: earlier timer must wake only ONE waiter, not all 3"
+            );
+
+            // 4. Killing the earliest timer (10s -> 20s, moves later): 0 wakes.
+            assert_eq!(crate::winmm::timeKillEvent(&mut main_ctx, id3), 0);
+            assert!(
+                wake_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+                "H31: killing earliest timer (moving deadline later) must not wake parked waiters"
+            );
+
+            // Clean up.
+            assert_eq!(crate::winmm::timeKillEvent(&mut main_ctx, id1), 0);
+            assert_eq!(crate::winmm::timeKillEvent(&mut main_ctx, id2), 0);
+            *super::event::TEST_AFTER_WAIT_HOOK.lock().unwrap() = None;
+            for ev in events {
+                call_stdcall(&mut main_ctx, STACK, super::SetEvent_stdcall, &[ev]);
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+        },
+    );
+}

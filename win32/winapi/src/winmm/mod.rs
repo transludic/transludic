@@ -21,12 +21,14 @@ pub use mmio::*;
 pub struct State {
     timers: Vec<Timer>,
     next_timer_id: u32,
+    published_due: Option<u32>,
     wave: Option<wave::State>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     timers: Vec::new(),
     next_timer_id: 0,
+    published_due: None,
     wave: None,
 });
 

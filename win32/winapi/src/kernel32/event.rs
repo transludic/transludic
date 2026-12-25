@@ -257,28 +257,40 @@ pub(crate) fn wake_thread(tid: u32) {
 /// Lets external timer publishers (`winmm::time::publish`) skip acquiring `kernel32::lock()`
 /// when no parallel waiter is parked (including standalone unit tests that never initialize
 /// `kernel32::State`).
-static PARKED_WAITERS_COUNT: AtomicU32 = AtomicU32::new(0);
+pub(super) static PARKED_WAITERS_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(test)]
 pub(super) static TEST_AFTER_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnMut(u32) + Send>>> =
     std::sync::Mutex::new(None);
 
-/// Wake every thread currently parked in a parallel wait so they recompute external timer
-/// deadlines (e.g. a newly published winmm timer while a wait thread is blocked on `INFINITE`).
-pub(crate) fn wake_all_parked() {
+/// Wake one thread currently parked in a parallel wait so it recomputes its external timer
+/// deadline when an earlier winmm timer is published while wait threads are blocked (H31).
+/// Must be called with `winmm::STATE` dropped to preserve lock ordering.
+pub(crate) fn wake_one_parked() {
     std::sync::atomic::fence(Ordering::SeqCst);
     if PARKED_WAITERS_COUNT.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let wakes: Vec<Arc<WaitNotify>> = {
+    let wake = {
         let k = lock();
         k.parked_waiters
             .iter()
-            .filter_map(|(_, notify)| notify.bump_if_waiting())
-            .collect()
+            .find_map(|(_, notify)| {
+                (notify.waiter_count() != 0)
+                    .then(|| notify.bump_if_waiting())
+                    .flatten()
+            })
+            .or_else(|| {
+                // Waiter registered in `parked_waiters` but has not yet incremented `waiters`:
+                // bumping `seq` makes its upcoming `wait(seen, ...)` return immediately.
+                k.parked_waiters.first().map(|(_, notify)| {
+                    notify.seq.fetch_add(1, Ordering::SeqCst);
+                    Arc::clone(notify)
+                })
+            })
     };
-    for n in wakes {
-        n.wake_all_raw();
+    if let Some(n) = wake {
+        n.wake_one_raw();
     }
 }
 
