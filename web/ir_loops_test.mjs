@@ -7,6 +7,9 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = import.meta.dirname ?? fileURLToPath(new URL(".", import.meta.url));
 
 const tmp = mkdtempSync(join(tmpdir(), "theseus-irloops-"));
 const LOAD = "  %q = load atomic i32, ptr @tcir_safepoint_requests monotonic, align 4\n";
@@ -21,16 +24,22 @@ function fn(name, entries, blocks) {
     "}\n"
   );
 }
-/** Runs the check on one crate: its .ll files by function entry, and its loops.txt lines. */
+/** Runs the check on one crate: its .ll / .ll-x86_64 files, and its loops.txt lines. */
 let n = 0;
-function check(ll, lines, lowered = Object.keys(ll)) {
+function check(ll, lines, lowered) {
   const crate = join(tmp, `c${n++}`);
   mkdirSync(join(crate, "ir"), { recursive: true });
-  for (const [f, t] of Object.entries(ll)) writeFileSync(join(crate, "ir", `t_${f}.ll`), t);
-  writeFileSync(join(crate, "ir", "lowered.txt"), "# entry\n" + lowered.map((f) => `${f} 1 1\n`).join(""));
+  const stems = new Set();
+  for (const [f, t] of Object.entries(ll)) {
+    const file = f.includes(".") ? f : `t_${f}.ll`;
+    writeFileSync(join(crate, "ir", file), t);
+    stems.add(file.replace(/^t_/, "").replace(/\.ll(?:-x86_64)?$/, ""));
+  }
+  const entries = lowered ?? [...stems];
+  writeFileSync(join(crate, "ir", "lowered.txt"), "# entry\n" + entries.map((f) => `${f} 1 1\n`).join(""));
   writeFileSync(join(crate, "ir", "loops.txt"), lines.map((l) => l + "\n").join(""));
   const list = join(crate, "list");
-  const r = spawnSync("python3", ["-I", join(import.meta.dirname, "ir_loops.py"), "--jobs", "1", "--list", list, crate], {
+  const r = spawnSync("python3", ["-I", join(HERE, "ir_loops.py"), "--jobs", "1", "--list", list, crate], {
     encoding: "utf8",
   });
   const left = r.status === 2 ? "" : readFileSync(list, "utf8").replaceAll(/^c\d+ /gm, "");
@@ -76,6 +85,39 @@ try {
   r = check({ 1000: loop(attnSkipped, undefined, "tr_1000") }, [row("bar-call")]);
   assert.equal(r.rc, 1, r.out);
   assert.match(r.out, /^FINDING barred: \S+ 1000 1010/m);
+  // Control (H121): loaded pointer name must match whole-name (`%x1` must not match `%x10`).
+  const attnPrefixCollision =
+    `  %x1 = getelementptr i8, ptr %st.1_0, i64 -8\n` +
+    `  %w = load atomic volatile i32, ptr %x10 monotonic, align 4, !tbaa !9\n` +
+    `  br label %b2\n`;
+  r = check({ 1000: loop(attnPrefixCollision, undefined, "tr_1000") }, [row("bar-call")]);
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /^FINDING barred: \S+ 1000 1010 bar-call blocks$/m);
+
+  // Real tc-generated .ll-x86_64 for a function with a compiled call inside a loop
+  // (`bench/vcall.exe` 0x4011b0, emitted by `TC_IR=all TC_LOOP_BARRIER=1 tc --target native`):
+  // `thread_state` renames `%st` to `%st.1_0` / `%st.1_1` / `%st.3_0` around the compiled call
+  // `@tr_via`, so the loop-header attention poll uses `ptr %st.1_0, i64 -8` (H121).
+  const realX8664 = readFileSync(join(HERE, "ir_loops_test_vcall_4011b0.ll-x86_64"), "utf8");
+  const realLoops = "4011b0 0:4011b0 1:4011c0:bar-call:4011e5 2:4011e5 3:4011f0";
+  const realGeneric = fn("t_4011b0", [[4198832, "b0"]], [
+    ["b0", "  br label %b1\n"],
+    ["b1", BAR],
+    ["b2", "  br i1 %c, label %b1, label %b3\n"],
+    ["b3", "  ret i64 1\n"],
+  ]);
+  r = check({ "t_4011b0.ll": realGeneric, "t_4011b0.ll-x86_64": realX8664 }, [realLoops]);
+  assert.equal(r.rc, 0, r.out);
+  assert.match(r.out, /2 barriers for 1 barred loops; loops without one: 0 left out by tc, 0 barred, 0 unseen/);
+  // Control on the real tc-generated .ll-x86_64: deleting the atomic attention load must fail.
+  const realLoadLine = "  %b1_aw = load atomic volatile i32, ptr %b1_ap monotonic, align 4, !tbaa !9\n";
+  assert.ok(realX8664.includes(realLoadLine), "fixture must contain the real tc attention load");
+  r = check(
+    { "t_4011b0.ll": realGeneric, "t_4011b0.ll-x86_64": realX8664.replace(realLoadLine, "") },
+    [realLoops],
+  );
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /^FINDING barred: \S+ 4011b0 4011c0 bar-call blocks$/m);
 
   // Control: the same with the barrier's load gone.
   r = check({ 1000: loop(BAR.replace(LOAD, "")) }, [row("bar-call")]);
