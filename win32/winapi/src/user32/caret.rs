@@ -30,3 +30,35 @@ pub fn SetCaretBlinkTime(_ctx: &mut Context, uMSeconds: u32) -> bool {
     BLINK_TIME.store(uMSeconds, Ordering::Relaxed);
     true
 }
+
+static CARET_POS: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));
+
+/// Wine: dlls/win32u/input.c NtUserSetCaretPos: records the caret position.
+// provenance: wine-informed dlls/win32u/input.c NtUserSetCaretPos
+#[win32_derive::dllexport]
+pub fn SetCaretPos(_ctx: &mut Context, x: i32, y: i32) -> bool {
+    *CARET_POS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = (x, y);
+    true
+}
+
+/// Wine: dlls/win32u/input.c NtUserGetCaretPos: writes the current caret position to `lpPoint`.
+// provenance: wine-informed dlls/win32u/input.c NtUserGetCaretPos
+#[win32_derive::dllexport]
+pub fn GetCaretPos(ctx: &mut Context, lpPoint: crate::Ptr<crate::POINT>) -> bool {
+    if lpPoint.addr == 0 {
+        return false;
+    }
+    let (x, y) = *CARET_POS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if lpPoint
+        .write(&mut ctx.memory, crate::POINT { x, y })
+        .is_none()
+    {
+        crate::guest::bad_pointer("GetCaretPos", lpPoint.addr);
+        return false;
+    }
+    true
+}

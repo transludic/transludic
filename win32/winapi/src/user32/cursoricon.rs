@@ -14,7 +14,7 @@ use runtime::Context;
 use crate::HANDLE;
 use crate::gdi32::{
     self, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    HBITMAP, HDC, SelectObject, StretchBlt,
+    HDC, SelectObject, StretchBlt,
 };
 
 const SRCCOPY: u32 = 0x00cc_0020;
@@ -78,6 +78,28 @@ pub(super) fn set_next_cursor_id(id: u32) {
     NEXT_ID.store(id, Ordering::Relaxed);
 }
 
+/// Size of an icon/cursor handle, if valid (Wine: dlls/user32/static.c get_icon_size).
+pub(crate) fn icon_size(hicon: u32) -> Option<(i32, i32)> {
+    if hicon == 0 || is_freed(hicon) {
+        return None;
+    }
+    if let Some(icon) = icons().get(&hicon) {
+        if icon.color != 0 {
+            let (w, h, _) = bitmap_size(icon.color)?;
+            return Some((w as i32, h as i32));
+        }
+        let (w, h, _) = bitmap_size(icon.mask)?;
+        return Some((w as i32, (h >> 1) as i32));
+    }
+    if hicon & 0xffff_0000 == 0xc_0000 {
+        return Some((
+            super::misc::system_metric(11),
+            super::misc::system_metric(12),
+        ));
+    }
+    None
+}
+
 /// Bitmap `h`'s width, height and bits a pixel, if it is a bitmap.
 fn bitmap_size(h: u32) -> Option<(u32, u32, u8)> {
     match gdi32::lock().objects.get(HANDLE::from_raw(h)) {
@@ -113,6 +135,17 @@ fn stretch_blt_icon(ctx: &mut Context, hdc_dst: HDC, w: i32, h: i32, src: u32, s
 #[win32_derive::dllexport]
 pub fn CreateIconIndirect(ctx: &mut Context, piconinfo: u32) -> u32 {
     let [f_icon, x_hot, y_hot, hbm_mask, hbm_color]: [u32; 5] = ctx.memory.read(piconinfo);
+    create_icon_from_bitmaps(ctx, f_icon != 0, x_hot, y_hot, hbm_mask, hbm_color)
+}
+
+fn create_icon_from_bitmaps(
+    ctx: &mut Context,
+    is_icon: bool,
+    x_hot: u32,
+    y_hot: u32,
+    hbm_mask: u32,
+    hbm_color: u32,
+) -> u32 {
     if hbm_mask == 0 {
         return 0;
     }
@@ -160,7 +193,7 @@ pub fn CreateIconIndirect(ctx: &mut Context, piconinfo: u32) -> u32 {
     }
     DeleteDC(ctx, hdc);
 
-    let hotspot = if f_icon != 0 {
+    let hotspot = if is_icon {
         // Wine: dlls/user32/cursoricon.c CreateIconIndirect, xHotspot = width / 2 (C truncation).
         [w.checked_div(2).unwrap_or(0), h.checked_div(2).unwrap_or(0)]
     } else {
@@ -169,13 +202,468 @@ pub fn CreateIconIndirect(ctx: &mut Context, piconinfo: u32) -> u32 {
     icons().insert(
         handle,
         Icon {
-            is_icon: f_icon != 0,
+            is_icon,
             hotspot,
             mask,
             color,
         },
     );
     handle
+}
+
+/// Combined 1bpp (width x 2*height) mask bitmap holding AND plane above XOR plane.
+// Wine: dlls/user32/cursoricon.c create_masked_bitmap
+fn create_masked_bitmap(
+    ctx: &mut Context,
+    width: i32,
+    height: i32,
+    and_bits: u32,
+    xor_bits: u32,
+) -> u32 {
+    if width <= 0 || height <= 0 {
+        return 0;
+    }
+    let row = ((width as usize).saturating_add(15) >> 4).saturating_mul(2);
+    let plane = row.saturating_mul(height as usize);
+    let total = plane.saturating_mul(2);
+    if total == 0 || total > 0x40_0000 {
+        return 0;
+    }
+    let mut combined = vec![0u8; total];
+    if and_bits != 0
+        && let Some(src) = crate::guest::user_bytes(&ctx.memory, and_bits, plane)
+    {
+        for (d, &s) in combined.iter_mut().take(plane).zip(src.iter()) {
+            *d = s;
+        }
+    }
+    if xor_bits != 0
+        && let Some(src) = crate::guest::user_bytes(&ctx.memory, xor_bits, plane)
+    {
+        for (d, &s) in combined.iter_mut().skip(plane).take(plane).zip(src.iter()) {
+            *d = s;
+        }
+    }
+    let Some(buf) = u32::try_from(total).ok().and_then(|n| {
+        crate::kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, n)
+    }) else {
+        return CreateBitmap(ctx, width, height.saturating_mul(2), 1, 1, 0).to_raw();
+    };
+    crate::guest::write_bytes(&mut ctx.memory, buf, &combined);
+    let bmp = CreateBitmap(ctx, width, height.saturating_mul(2), 1, 1, buf).to_raw();
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, buf);
+    bmp
+}
+
+/// Wine: dlls/user32/cursoricon.c CreateCursor.
+pub(crate) fn create_cursor(
+    ctx: &mut Context,
+    x_hot: i32,
+    y_hot: i32,
+    width: i32,
+    height: i32,
+    and_bits: u32,
+    xor_bits: u32,
+) -> u32 {
+    if width <= 0 || height <= 0 {
+        return 0;
+    }
+    let mask = create_masked_bitmap(ctx, width, height, and_bits, xor_bits);
+    if mask == 0 {
+        return 0;
+    }
+    let res = create_icon_from_bitmaps(ctx, false, x_hot as u32, y_hot as u32, mask, 0);
+    DeleteObject(ctx, HANDLE::from_raw(mask));
+    res
+}
+
+/// Wine: dlls/user32/cursoricon.c CreateIcon.
+pub(crate) fn create_icon(
+    ctx: &mut Context,
+    width: i32,
+    height: i32,
+    planes: u32,
+    bpp: u32,
+    and_bits: u32,
+    xor_bits: u32,
+) -> u32 {
+    if width <= 0 || height <= 0 {
+        return 0;
+    }
+    if bpp == 1 {
+        let mask = create_masked_bitmap(ctx, width, height, and_bits, xor_bits);
+        if mask == 0 {
+            return 0;
+        }
+        let res = create_icon_from_bitmaps(
+            ctx,
+            true,
+            (width >> 1) as u32,
+            (height >> 1) as u32,
+            mask,
+            0,
+        );
+        DeleteObject(ctx, HANDLE::from_raw(mask));
+        res
+    } else {
+        let color = CreateBitmap(ctx, width, height, planes, bpp, xor_bits).to_raw();
+        let mask = CreateBitmap(ctx, width, height, 1, 1, and_bits).to_raw();
+        let res = create_icon_from_bitmaps(
+            ctx,
+            true,
+            (width >> 1) as u32,
+            (height >> 1) as u32,
+            mask,
+            color,
+        );
+        if mask != 0 {
+            DeleteObject(ctx, HANDLE::from_raw(mask));
+        }
+        if color != 0 {
+            DeleteObject(ctx, HANDLE::from_raw(color));
+        }
+        res
+    }
+}
+
+/// Copy `h_icon` into a new icon handle (optionally stretched to `target_size`). If `h_icon`
+/// has no bitmaps in `ICONS` (e.g. a LoadIcon stand-in or default), creates a fresh monochrome
+/// icon of `target_size.unwrap_or((32, 32))`.
+// Wine: dlls/user32/cursoricon.c CopyImage (IMAGE_ICON)
+pub(crate) fn copy_icon_sized(
+    ctx: &mut Context,
+    h_icon: u32,
+    target_size: Option<(i32, i32)>,
+) -> u32 {
+    copy_icon_or_cursor_sized(ctx, h_icon, target_size, true)
+}
+
+fn copy_icon_or_cursor_sized(
+    ctx: &mut Context,
+    h_icon: u32,
+    target_size: Option<(i32, i32)>,
+    fallback_is_icon: bool,
+) -> u32 {
+    let found = icons()
+        .get(&h_icon)
+        .map(|i| (i.is_icon, i.hotspot, i.mask, i.color));
+    let Some((is_icon, hotspot, mask, color)) = found else {
+        let (w, h) = target_size.unwrap_or((32, 32));
+        return if fallback_is_icon {
+            create_icon(ctx, w, h, 1, 1, 0, 0)
+        } else {
+            create_cursor(ctx, w >> 1, h >> 1, w, h, 0, 0)
+        };
+    };
+    let Some((tw, th)) = target_size else {
+        let new_mask = copy_bitmap(ctx, mask);
+        let new_color = copy_bitmap(ctx, color);
+        let handle = new_cursor_handle();
+        if handle == 0 {
+            for b in [new_mask, new_color] {
+                if b != 0 {
+                    DeleteObject(ctx, HANDLE::from_raw(b));
+                }
+            }
+            return 0;
+        }
+        icons().insert(
+            handle,
+            Icon {
+                is_icon,
+                hotspot,
+                mask: new_mask,
+                color: new_color,
+            },
+        );
+        return handle;
+    };
+    let Some((mw, mh, _)) = bitmap_size(mask) else {
+        return create_icon(ctx, tw, th, 1, 1, 0, 0);
+    };
+    let mask_h = if color != 0 { th } else { th.saturating_mul(2) };
+    let new_mask = CreateBitmap(ctx, tw, mask_h, 1, 1, 0).to_raw();
+    let new_color = if color != 0 {
+        CreateCompatibleBitmap(ctx, HDC::null(), tw, th).to_raw()
+    } else {
+        0
+    };
+    let hdc = CreateCompatibleDC(ctx, HDC::null());
+    SelectObject(ctx, hdc, HANDLE::from_raw(new_mask));
+    stretch_blt_icon(ctx, hdc, tw, mask_h, mask, mw as i32, mh as i32);
+    if new_color != 0 {
+        let (cw, ch) = bitmap_size(color).map_or((tw as u32, th as u32), |(w, h, _)| (w, h));
+        SelectObject(ctx, hdc, HANDLE::from_raw(new_color));
+        stretch_blt_icon(ctx, hdc, tw, th, color, cw as i32, ch as i32);
+    }
+    DeleteDC(ctx, hdc);
+    let handle = new_cursor_handle();
+    if handle == 0 {
+        for b in [new_mask, new_color] {
+            if b != 0 {
+                DeleteObject(ctx, HANDLE::from_raw(b));
+            }
+        }
+        return 0;
+    }
+    let hs = if is_icon {
+        [(tw >> 1) as u32, (th >> 1) as u32]
+    } else {
+        hotspot
+    };
+    icons().insert(
+        handle,
+        Icon {
+            is_icon,
+            hotspot: hs,
+            mask: new_mask,
+            color: new_color,
+        },
+    );
+    handle
+}
+
+/// Per-window icons `[ICON_SMALL, ICON_BIG, ICON_SMALL2]`.
+static WIN_ICONS: Mutex<BTreeMap<u32, [u32; 3]>> = Mutex::new(BTreeMap::new());
+
+fn win_icons() -> MutexGuard<'static, BTreeMap<u32, [u32; 3]>> {
+    WIN_ICONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn forget_window_icons(ctx: &mut Context, hwnd: u32) {
+    let old = win_icons().remove(&hwnd);
+    if let Some(slots) = old
+        && slots[2] != 0
+    {
+        let _ = destroy(ctx, slots[2]);
+    }
+}
+
+/// Wine: dlls/win32u/defwnd.c set_window_icon (WM_SETICON).
+pub(crate) fn set_window_icon(ctx: &mut Context, hwnd: u32, icon_type: u32, h_icon: u32) -> u32 {
+    if !super::wnd::is_window(hwnd) {
+        return 0;
+    }
+    let mut to_destroy = 0u32;
+    let prev = {
+        let mut map = win_icons();
+        let slots = map.entry(hwnd).or_insert([0; 3]);
+        match icon_type {
+            0 => std::mem::replace(&mut slots[0], h_icon),
+            1 => {
+                to_destroy = std::mem::replace(&mut slots[2], 0);
+                std::mem::replace(&mut slots[1], h_icon)
+            }
+            2 => std::mem::replace(&mut slots[2], h_icon),
+            _ => 0,
+        }
+    };
+    if to_destroy != 0 {
+        let _ = destroy(ctx, to_destroy);
+    }
+    prev
+}
+
+/// Wine: dlls/win32u/defwnd.c get_window_icon (WM_GETICON).
+pub(crate) fn get_window_icon(ctx: &mut Context, hwnd: u32, icon_type: u32) -> u32 {
+    if !super::wnd::is_window(hwnd) {
+        return 0;
+    }
+    let slots = win_icons().get(&hwnd).copied().unwrap_or([0; 3]);
+    match icon_type {
+        0 => slots[0],
+        1 => slots[1],
+        2 => {
+            if slots[0] != 0 {
+                return slots[0];
+            }
+            if slots[2] != 0 {
+                return slots[2];
+            }
+            let h = super::HWND::from_raw(hwnd);
+            let src = if slots[1] != 0 {
+                slots[1]
+            } else {
+                let csm = super::GetClassLongA(ctx, h, -34); // GCL_HICONSM
+                if csm != 0 {
+                    csm
+                } else {
+                    super::GetClassLongA(ctx, h, -14) // GCL_HICON
+                }
+            };
+            let sm_w = super::GetSystemMetrics(ctx, 49).max(1); // SM_CXSMICON
+            let sm_h = super::GetSystemMetrics(ctx, 50).max(1); // SM_CYSMICON
+            let small2 = copy_icon_sized(ctx, src, Some((sm_w, sm_h)));
+            win_icons().entry(hwnd).or_insert([0; 3])[2] = small2;
+            small2
+        }
+        _ => 0,
+    }
+}
+
+/// Wine: dlls/user32/cursoricon.c CopyImage.
+#[win32_derive::dllexport]
+pub fn CopyImage(
+    ctx: &mut Context,
+    hImage: u32,
+    uType: u32,
+    cxDesired: i32,
+    cyDesired: i32,
+    fuFlags: u32,
+) -> u32 {
+    const IMAGE_BITMAP: u32 = 0;
+    const IMAGE_ICON: u32 = 1;
+    const IMAGE_CURSOR: u32 = 2;
+    const LR_MONOCHROME: u32 = 0x0001;
+    const LR_COPYRETURNORG: u32 = 0x0004;
+    const LR_COPYDELETEORG: u32 = 0x0008;
+    const LR_DEFAULTSIZE: u32 = 0x0040;
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    match uType {
+        IMAGE_BITMAP => {
+            let Some((sw, sh, bpp)) = bitmap_size(hImage) else {
+                crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            };
+            let w = if cxDesired > 0 { cxDesired } else { sw as i32 };
+            let h = if cyDesired > 0 { cyDesired } else { sh as i32 };
+            if w <= 0 || h <= 0 {
+                return 0;
+            }
+            if fuFlags & LR_COPYRETURNORG != 0 && w == sw as i32 && h == sh as i32 {
+                return hImage;
+            }
+            let src_dc = CreateCompatibleDC(ctx, HDC::null());
+            let dst_dc = CreateCompatibleDC(ctx, HDC::null());
+            if src_dc.is_null() || dst_dc.is_null() {
+                if !src_dc.is_null() {
+                    DeleteDC(ctx, src_dc);
+                }
+                if !dst_dc.is_null() {
+                    DeleteDC(ctx, dst_dc);
+                }
+                return 0;
+            }
+            let old_src = SelectObject(ctx, src_dc, HANDLE::from_raw(hImage));
+            let dst = if fuFlags & LR_MONOCHROME != 0 || bpp == 1 {
+                CreateBitmap(ctx, w, h, 1, 1, 0)
+            } else {
+                CreateCompatibleBitmap(ctx, src_dc, w, h)
+            };
+            if !dst.is_null() {
+                let old_dst = SelectObject(ctx, dst_dc, dst);
+                if w == sw as i32 && h == sh as i32 {
+                    BitBlt(ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
+                } else {
+                    StretchBlt(
+                        ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, sw as i32, sh as i32, SRCCOPY,
+                    );
+                }
+                SelectObject(ctx, dst_dc, old_dst);
+            }
+            SelectObject(ctx, src_dc, old_src);
+            DeleteDC(ctx, src_dc);
+            DeleteDC(ctx, dst_dc);
+            if !dst.is_null() && fuFlags & LR_COPYDELETEORG != 0 {
+                DeleteObject(ctx, HANDLE::from_raw(hImage));
+            }
+            dst.to_raw()
+        }
+        IMAGE_ICON | IMAGE_CURSOR => {
+            let Some((orig_w, orig_h)) = icon_size(hImage) else {
+                crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
+                return 0;
+            };
+            let (def_w, def_h) = if uType == IMAGE_CURSOR {
+                (
+                    super::GetSystemMetrics(ctx, 13).max(1), // SM_CXCURSOR
+                    super::GetSystemMetrics(ctx, 14).max(1), // SM_CYCURSOR
+                )
+            } else {
+                (
+                    super::GetSystemMetrics(ctx, 11).max(1), // SM_CXICON
+                    super::GetSystemMetrics(ctx, 12).max(1), // SM_CYICON
+                )
+            };
+            let w = if cxDesired > 0 {
+                cxDesired
+            } else if fuFlags & LR_DEFAULTSIZE != 0 {
+                def_w
+            } else {
+                orig_w
+            };
+            let h = if cyDesired > 0 {
+                cyDesired
+            } else if fuFlags & LR_DEFAULTSIZE != 0 {
+                def_h
+            } else {
+                orig_h
+            };
+            if fuFlags & LR_COPYRETURNORG != 0 && w == orig_w && h == orig_h {
+                return hImage;
+            }
+            let out = copy_icon_or_cursor_sized(ctx, hImage, Some((w, h)), uType == IMAGE_ICON);
+            if out != 0 && fuFlags & LR_COPYDELETEORG != 0 {
+                super::DestroyIcon(ctx, hImage);
+            }
+            out
+        }
+        _ => {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+}
+
+/// Wine: dlls/win32u/window.c NtUserInternalGetWindowIcon.
+pub(crate) fn internal_get_window_icon(ctx: &mut Context, hwnd: u32, icon_type: u32) -> u32 {
+    let slots = win_icons().get(&hwnd).copied().unwrap_or([0; 3]);
+    let h = super::HWND::from_raw(hwnd);
+    let sm_w = super::GetSystemMetrics(ctx, 49).max(1);
+    let sm_h = super::GetSystemMetrics(ctx, 50).max(1);
+    let big_w = super::GetSystemMetrics(ctx, 11).max(1);
+    let big_h = super::GetSystemMetrics(ctx, 12).max(1);
+    match icon_type {
+        1 => {
+            // ICON_BIG
+            let src = if slots[1] != 0 {
+                slots[1]
+            } else {
+                super::GetClassLongA(ctx, h, -14)
+            };
+            if src != 0 {
+                copy_icon_sized(ctx, src, None)
+            } else {
+                copy_icon_sized(ctx, 0, Some((big_w, big_h)))
+            }
+        }
+        0 | 2 => {
+            // ICON_SMALL / ICON_SMALL2
+            if slots[0] != 0 {
+                return copy_icon_sized(ctx, slots[0], None);
+            }
+            if slots[2] != 0 {
+                return copy_icon_sized(ctx, slots[2], None);
+            }
+            let csm = super::GetClassLongA(ctx, h, -34);
+            if csm != 0 {
+                return copy_icon_sized(ctx, csm, None);
+            }
+            let src = if slots[1] != 0 {
+                slots[1]
+            } else {
+                super::GetClassLongA(ctx, h, -14)
+            };
+            copy_icon_sized(ctx, src, Some((sm_w, sm_h)))
+        }
+        _ => 0,
+    }
 }
 
 /// A new bitmap with `bitmap`'s size and contents: 1-bit for a 1-bit one, else

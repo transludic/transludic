@@ -1,7 +1,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::LazyLock};
 
-use runtime::{Cont, Context};
+use runtime::Context;
 
 use crate::{
     POINT, Ptr,
@@ -240,22 +240,32 @@ fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
     }
 }
 
-/// Post a message to the application's queue (e.g. synthetic activation
-/// messages from ShowWindow).
+/// Post a message to the target window's owning thread queue (or the main thread's queue
+/// when `hwnd` is null or belongs to the main thread).
+// Wine: dlls/win32u/message.c NtUserPostMessage, server/queue.c send_message
 pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
     let (time, pt) = message_stamp();
+    let msg = MSG {
+        hwnd,
+        message,
+        wParam,
+        lParam,
+        time,
+        pt,
+    };
+    if !hwnd.is_null()
+        && let Some(owner) = super::wnd::with_window(hwnd, |wi| wi.tid)
+        && owner != 0
+        && owner != MAIN_THREAD_ID
+    {
+        if crate::kernel32::thread_alive(owner) && !crate::kernel32::unstarted(owner) {
+            let depth = push_thread_message(owner, msg);
+            thread_stats(depth);
+        }
+        return;
+    }
     let mut queue = state().message_queue.borrow_mut();
-    queue.push_back(
-        MSG {
-            hwnd,
-            message,
-            wParam,
-            lParam,
-            time,
-            pt,
-        },
-        QS_POSTED,
-    );
+    queue.push_back(msg, QS_POSTED);
 }
 
 // provenance: wine-informed dlls/win32u/message.c peek_message (LGPL-2.1-or-later)
@@ -1221,19 +1231,32 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     // before pending input, so it arrives ahead of any keys pressed after this one.
     // (Posted: QS_POSTMESSAGE, as Wine's TranslateMessage posts it.)
     let (time, pt) = message_stamp();
-    state().message_queue.borrow_mut().push_front(
-        MSG {
-            hwnd: msg.hwnd,
-            message,
-            wParam: ch as u32,
-            lParam: msg.lParam,
-            // Posted now: its time and cursor position, as every posted message's (Wine:
-            // get_message_defaults; tests/input.c:624 requires a nonzero time).
-            time,
-            pt,
-        },
-        QS_POSTED,
-    );
+    let char_msg = MSG {
+        hwnd: msg.hwnd,
+        message,
+        wParam: ch as u32,
+        lParam: msg.lParam,
+        // Posted now: its time and cursor position, as every posted message's (Wine:
+        // get_message_defaults; tests/input.c:624 requires a nonzero time).
+        time,
+        pt,
+    };
+    if ctx.thread_id != MAIN_THREAD_ID {
+        let mut queue = thread_messages();
+        let pos = queue
+            .iter()
+            .position(|(id, _)| *id == ctx.thread_id)
+            .unwrap_or(queue.len());
+        queue.insert(pos, (ctx.thread_id, char_msg));
+        THREAD_MSG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+        drop(queue);
+        THREAD_MESSAGE_POSTED.notify_all();
+    } else {
+        state()
+            .message_queue
+            .borrow_mut()
+            .push_front(char_msg, QS_POSTED);
+    }
     true
 }
 
@@ -1307,13 +1330,19 @@ fn peek_message_w(
         return false;
     }
     if ctx.thread_id != MAIN_THREAD_ID {
+        if !filter_window_ok(hWnd) {
+            crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+            return false;
+        }
         // Another thread's own message loop (e.g. StarCraft's network provider, standard.snp,
         // pumps one): it sees only what was posted to it. The windows, input and timers are
         // the main thread's, and the host's event queue may only be read there (SDL).
         state().input.borrow_mut().thread_has_queue(ctx.thread_id);
         // Messages other threads sent it run first (sent.rs, issue 2213).
         super::sent::process(ctx);
-        let msg = peek_thread_message(ctx.thread_id, wMsgFilterMin, wMsgFilterMax, remove);
+        let msg =
+            peek_thread_message_with_seq(ctx.thread_id, hWnd, wMsgFilterMin, wMsgFilterMax, remove)
+                .ok();
         if msg.is_none() {
             crate::gil::yield_now();
         }
@@ -1409,13 +1438,20 @@ fn queue_due_timers(queue: &mut MessageQueue) {
         .messages
         .iter()
         .all(|q| q.msg.message == super::activate::WM_HOST_FOCUS);
-    let timers = super::misc::due_timers(none_posted, |hwnd, id| {
+    if none_posted {
+        queue_due_timers_matching(queue, |_| true);
+    }
+}
+
+fn queue_due_timers_matching(queue: &mut MessageQueue, want_hwnd: impl Fn(u32) -> bool) -> bool {
+    let timers = super::misc::due_timers_for(want_hwnd, |hwnd, id| {
         queue
             .messages
             .iter()
             .map(|q| q.msg)
             .any(|m| m.message == WM::TIMER as u32 && m.hwnd.to_raw() == hwnd && m.wParam == id)
     });
+    let any = !timers.is_empty();
     for (hwnd, id, proc_, time) in timers {
         queue.push_back(
             MSG {
@@ -1429,6 +1465,7 @@ fn queue_due_timers(queue: &mut MessageQueue) {
             QS_TIMER,
         );
     }
+    any
 }
 
 /// GetMessage's message on the main thread: the next one, waiting for one if there's none.
@@ -1607,19 +1644,37 @@ fn peek_message(
                 };
             }
             drop(queue);
-            if !in_range(WM::PAINT as u32) || hWnd.is_invalid() {
-                return None;
+            if in_range(WM::PAINT as u32) && !hWnd.is_invalid() {
+                let parent = (!hWnd.is_null()).then(|| hWnd.to_raw());
+                if let Some(hwnd) = super::paint::window_to_repaint_in(parent) {
+                    return Some(MSG {
+                        hwnd: HWND::from_raw(hwnd),
+                        message: WM::PAINT as u32,
+                        wParam: 0,
+                        lParam: 0,
+                        time: 0,
+                        pt: POINT::default(),
+                    });
+                }
             }
-            let parent = (!hWnd.is_null()).then(|| hWnd.to_raw());
-            let hwnd = super::paint::window_to_repaint_in(parent)?;
-            Some(MSG {
-                hwnd: HWND::from_raw(hwnd),
-                message: WM::PAINT as u32,
-                wParam: 0,
-                lParam: 0,
-                time: 0,
-                pt: POINT::default(),
-            })
+            // Wine: server/queue.c get_message: expired timers matching the filter fire when
+            // no posted message matched, even if unrelated messages sit in the queue.
+            if in_range(WM::TIMER as u32) {
+                let mut queue = state().message_queue.borrow_mut();
+                if queue_due_timers_matching(&mut queue, |h| for_hwnd(HWND::from_raw(h)))
+                    && let Some(i) = queue
+                        .messages
+                        .iter()
+                        .position(|q| in_range(q.msg.message) && for_hwnd(q.msg.hwnd))
+                {
+                    return if remove {
+                        queue.messages.remove(i).map(|q| q.msg)
+                    } else {
+                        queue.messages.get(i).map(|q| q.msg)
+                    };
+                }
+            }
+            None
         }
     }
 }
@@ -1747,7 +1802,10 @@ pub fn GetMessageW(
     }
     if ctx.thread_id != MAIN_THREAD_ID {
         state().input.borrow_mut().thread_has_queue(ctx.thread_id);
-        let msg = read_thread_message(ctx);
+        let Some(msg) = read_thread_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax) else {
+            crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+            return -1;
+        };
         note_consumed(&msg);
         let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return (msg.message != WM::QUIT as u32) as i32;
@@ -1805,32 +1863,50 @@ pub fn GetMessageW(
 /// The thread the program starts on, which owns the windows and their message queue.
 pub(crate) const MAIN_THREAD_ID: u32 = 1;
 
-/// Messages posted to the program's other threads (PostThreadMessage), which they read with
-/// GetMessage.
+/// Messages posted to the program's other threads (PostThreadMessage and PostMessage to
+/// windows owned by non-main threads), which they read with GetMessage/PeekMessage.
 static THREAD_MESSAGES: std::sync::Mutex<Vec<(u32, MSG)>> = std::sync::Mutex::new(Vec::new());
 static THREAD_MESSAGE_POSTED: std::sync::Condvar = std::sync::Condvar::new();
+static THREAD_MSG_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-fn read_thread_message(ctx: &mut Context) -> MSG {
+fn push_thread_message(owner: u32, msg: MSG) -> usize {
+    let depth = {
+        let mut queue = thread_messages();
+        queue.push((owner, msg));
+        THREAD_MSG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+        queue.len()
+    };
+    THREAD_MESSAGE_POSTED.notify_all();
+    depth
+}
+
+fn read_thread_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Option<MSG> {
     let thread_id = ctx.thread_id;
     loop {
+        if !filter_window_ok(hWnd) {
+            return None;
+        }
         // Messages other threads sent this one run first, and a send ends the wait (sent.rs,
         // issue 2213; Wine: peek_message's sent messages, then the wait for QS_SENDMESSAGE too).
         super::sent::process(ctx);
-        let take = || {
-            let mut queue = thread_messages();
-            match queue.iter().position(|(id, _)| *id == thread_id) {
-                Some(i) => Some(Some(queue.remove(i).1)),
-                None => take_thread_quit(&queue, thread_id, true).map(Some),
-            }
+        let seq = match peek_thread_message_with_seq(thread_id, hWnd, min, max, true) {
+            Ok(msg) => return Some(msg),
+            Err(seq) => seq,
         };
+        if super::sent::waiting(thread_id) {
+            continue;
+        }
         // Deterministic turns (the test bots, gil.rs): the wait looks again at each turn.
-        let got = if crate::gil::deterministic() {
-            crate::gil::wait_until(
+        if crate::gil::deterministic() {
+            let _ = crate::gil::wait_until(
                 None,
-                || take().or_else(|| super::sent::waiting(thread_id).then_some(None)),
+                || {
+                    (THREAD_MSG_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq
+                        || super::sent::waiting(thread_id))
+                    .then_some(())
+                },
                 || None,
-            )
-            .flatten()
+            );
         } else {
             // Other threads run while this one waits (crate::gil); the queue's lock is dropped
             // before this thread takes its turn back. The sent-message queue's lock is taken
@@ -1838,24 +1914,14 @@ fn read_thread_message(ctx: &mut Context) -> MSG {
             // push, under THREAD_MESSAGES: wake_thread_readers), so no send is missed.
             crate::gil::blocking(|| {
                 let mut queue = thread_messages();
-                loop {
-                    if let Some(i) = queue.iter().position(|(id, _)| *id == thread_id) {
-                        return Some(queue.remove(i).1);
-                    }
-                    if let Some(quit) = take_thread_quit(&queue, thread_id, true) {
-                        return Some(quit);
-                    }
-                    if super::sent::waiting(thread_id) {
-                        return None;
-                    }
+                while THREAD_MSG_SEQ.load(std::sync::atomic::Ordering::Acquire) == seq
+                    && !super::sent::waiting(thread_id)
+                {
                     queue = THREAD_MESSAGE_POSTED
                         .wait(queue)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-            })
-        };
-        if let Some(msg) = got {
-            return msg;
+            });
         }
     }
 }
@@ -1908,23 +1974,47 @@ pub fn thread_exited(thread_id: u32) {
         .retain(|(id, _)| *id != thread_id);
 }
 
-/// A message posted to `thread_id` in the range (0, 0 = any), taken if `remove`; None if none.
-fn peek_thread_message(thread_id: u32, min: u32, max: u32, remove: bool) -> Option<MSG> {
+fn thread_msg_matches(hWnd: HWND, min: u32, max: u32, msg: &MSG) -> bool {
+    let in_range = (min == 0 && max == 0) || (min..=max).contains(&msg.message);
+    if !in_range {
+        return false;
+    }
+    hWnd.is_null()
+        || (hWnd.is_invalid() && msg.hwnd.is_null())
+        || (!hWnd.is_invalid()
+            && !msg.hwnd.is_null()
+            && super::paint::is_self_or_descendant(hWnd.to_raw(), msg.hwnd.to_raw()))
+}
+
+/// A message posted to `thread_id` matching `hWnd` and `(min, max)`, taken if `remove`;
+/// returns `Err(seq)` (the sequence counter observed under the lock) if none matched.
+fn peek_thread_message_with_seq(
+    thread_id: u32,
+    hWnd: HWND,
+    min: u32,
+    max: u32,
+    remove: bool,
+) -> Result<MSG, u32> {
     let mut queue = thread_messages();
-    let in_range = |m: u32| (min == 0 && max == 0) || (min..=max).contains(&m);
-    let Some(i) = queue
+    let found = queue
         .iter()
-        .position(|(id, m)| *id == thread_id && in_range(m.message))
-    else {
-        // Wine: server/queue.c get_message: the quit message only once no posted message is
-        // waiting, whatever the range (get_quit_message doesn't check it).
-        return take_thread_quit(&queue, thread_id, remove);
-    };
-    Some(if remove {
-        queue.remove(i).1
-    } else {
-        queue[i].1
-    })
+        .position(|(id, m)| *id == thread_id && thread_msg_matches(hWnd, min, max, m));
+    if let Some(i) = found {
+        let msg = if remove {
+            queue.remove(i).1
+        } else if let Some(&(_, m)) = queue.get(i) {
+            m
+        } else {
+            return Err(THREAD_MSG_SEQ.load(std::sync::atomic::Ordering::Acquire));
+        };
+        return Ok(msg);
+    }
+    // Wine: server/queue.c get_message: the quit message only once no posted message is
+    // waiting, whatever the range (get_quit_message doesn't check it).
+    if let Some(quit) = take_thread_quit(&queue, thread_id, remove) {
+        return Ok(quit);
+    }
+    Err(THREAD_MSG_SEQ.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// PostQuitMessage's pending WM_QUIT for threads other than the main one: (thread, exit code).
@@ -2033,20 +2123,16 @@ fn post_thread_message(
         return false;
     }
     log::debug!("PostThreadMessage({idThread}, {Msg:#x}, {wParam:#x}, {lParam:#x})");
+    let (time, pt) = message_stamp();
     let msg = MSG {
         hwnd: HWND::null(),
         message: Msg,
         wParam,
         lParam,
-        time: 0,
-        pt: POINT::default(),
+        time,
+        pt,
     };
-    let depth = {
-        let mut queue = thread_messages();
-        queue.push((idThread, msg));
-        queue.len()
-    };
-    THREAD_MESSAGE_POSTED.notify_all();
+    let depth = push_thread_message(idThread, msg);
     thread_stats(depth);
     true
 }
@@ -2088,9 +2174,16 @@ pub fn PostThreadMessageW(
     post_thread_message(ctx, idThread, Msg, wParam, lParam)
 }
 
-/// One accelerator of a table (RT_ACCELERATOR's ACCELTABLEENTRY: fFlags, wAnsi, wId, padding;
-/// 0x80 in fFlags marks the last one).
+/// One accelerator of a table (CreateAcceleratorTableA/W handle first, else RT_ACCELERATOR's
+/// ACCELTABLEENTRY: fFlags, wAnsi, wId, padding; 0x80 in fFlags marks the last one).
 fn accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
+    if let Some(entries) = super::resource::lookup_accel_table(table) {
+        return entries;
+    }
+    read_resource_accelerators(ctx, table)
+}
+
+pub(super) fn read_resource_accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
     let mut out = Vec::new();
     let mut at = table;
     while table != 0 && out.len() < 0x1000 {
@@ -2234,6 +2327,7 @@ pub fn PostQuitMessage(ctx: &mut Context, nExitCode: i32) {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         quit.retain(|(id, _)| *id != ctx.thread_id);
         quit.push((ctx.thread_id, nExitCode as u32));
+        THREAD_MSG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
         drop(quit);
         drop(posted);
         THREAD_MESSAGE_POSTED.notify_all();
@@ -2263,15 +2357,7 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
         return post_thread_message(ctx, ctx.thread_id, msg, w, l);
     }
     if hwnd == HWND_BROADCAST {
-        let tops: Vec<u32> = state()
-            .windows
-            .borrow()
-            .windows
-            .iter()
-            .filter(|(_, wi)| wi.style & 0x4000_0000 == 0) // not WS_CHILD
-            .map(|(&h, _)| h)
-            .collect();
-        for h in tops {
+        for h in super::wnd::top_level_windows() {
             post_message(HWND::from_raw(h), msg, w, l);
         }
         return true;

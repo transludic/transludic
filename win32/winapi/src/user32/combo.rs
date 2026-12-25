@@ -73,7 +73,6 @@ const WS_BORDER: u32 = 0x0080_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
 const WS_HSCROLL: u32 = 0x0010_0000;
 const WS_EX_CLIENTEDGE: u32 = 0x200;
-const WS_EX_TOPMOST: u32 = 0x8;
 const WS_EX_TOOLWINDOW: u32 = 0x80;
 const WS_EX_NOPARENTNOTIFY: u32 = 0x4;
 
@@ -186,13 +185,14 @@ impl Combo {
     }
 }
 
-thread_local! {
-    static COMBOS: std::cell::RefCell<HashMap<u32, Combo>> = std::cell::RefCell::new(HashMap::new());
-}
+static COMBOS: std::sync::Mutex<Option<HashMap<u32, Combo>>> = std::sync::Mutex::new(None);
 
 /// Run `f` on the combo's state. Never held across a message: the parts call back in.
 fn with<R>(hwnd: u32, f: impl FnOnce(&mut Combo) -> R) -> Option<R> {
-    COMBOS.with(|m| m.borrow_mut().get_mut(&hwnd).map(f))
+    let mut guard = COMBOS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.as_mut().and_then(|m| m.get_mut(&hwnd).map(f))
 }
 
 fn get(hwnd: u32) -> Option<Combo> {
@@ -310,7 +310,11 @@ fn nc_create(hwnd: u32, style: u32) -> u32 {
     if ex & WS_EX_NOPARENTNOTIFY == 0 {
         c.state |= CBF_NOTIFY;
     }
-    COMBOS.with(|m| m.borrow_mut().insert(hwnd, c));
+    COMBOS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(hwnd, c);
     1
 }
 
@@ -543,7 +547,9 @@ fn create(ctx: &mut Context, hwnd: u32, parent: u32, style: u32, wide: bool) -> 
         lb_style = (lb_style | WS_VISIBLE) & !WS_BORDER;
         lb_ex |= WS_EX_CLIENTEDGE;
     } else {
-        lb_ex |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        // Wine: dlls/user32/combo.c COMBO_Create (WS_CHILD drops WS_EX_TOPMOST until
+        // CB_SHOWDROPDOWN's SetWindowPos(HWND_TOPMOST); tests/combo.c test_listbox_styles).
+        lb_ex |= WS_EX_TOOLWINDOW;
     }
     let d = c.dropped_rect;
     let list = controls::create_part(
@@ -1334,7 +1340,13 @@ pub(super) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             if c.kind() != CBS_SIMPLE && c.list != 0 && super::wnd::is_window(c.list) {
                 super::DestroyWindow(ctx, HWND::from_raw(c.list));
             }
-            COMBOS.with(|m| m.borrow_mut().remove(&hwnd));
+            if let Some(m) = COMBOS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                m.remove(&hwnd);
+            }
             controls::def(ctx, hwnd, msg, w, l, wide)
         }
         WM_CREATE => {

@@ -64,12 +64,13 @@ struct Edit {
     wordbreak: u32,
 }
 
-thread_local! {
-    static EDITS: std::cell::RefCell<HashMap<u32, Edit>> = std::cell::RefCell::new(HashMap::new());
-}
+static EDITS: std::sync::Mutex<Option<HashMap<u32, Edit>>> = std::sync::Mutex::new(None);
 
 fn with<R>(hwnd: u32, f: impl FnOnce(&mut Edit) -> R) -> Option<R> {
-    EDITS.with(|m| m.borrow_mut().get_mut(&hwnd).map(f))
+    let mut guard = EDITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.as_mut().and_then(|m| m.get_mut(&hwnd).map(f))
 }
 
 fn ex_style(hwnd: u32) -> u32 {
@@ -207,7 +208,11 @@ fn create(ctx: &mut Context, hwnd: u32, cs: u32, wide: bool) {
         .cloned()
         .unwrap_or_default();
     // (The format rectangle stays empty until WM_CREATE: Wine's test_edit_control_5.)
-    EDITS.with(|m| m.borrow_mut().insert(hwnd, e));
+    EDITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(hwnd, e);
 }
 
 fn set_font_metrics(ctx: &mut Context, hwnd: u32, e: &mut Edit, font: u32) {
@@ -636,7 +641,13 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
     }
     match msg {
         WM_NCDESTROY => {
-            EDITS.with(|m| m.borrow_mut().remove(&hwnd));
+            if let Some(m) = EDITS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                m.remove(&hwnd);
+            }
             controls::def(ctx, hwnd, msg, w, l, wide)
         }
         0x1 => {
@@ -960,14 +971,21 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         0x30 => {
             // WM_SETFONT
             let mut e = EDITS
-                .with(|m| m.borrow_mut().remove(&hwnd))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+                .and_then(|m| m.remove(&hwnd))
                 .unwrap_or_default();
             set_font_metrics(ctx, hwnd, &mut e, w);
             // (Wine: EDIT_WM_SetFont: the margins go back to EC_USEFONTINFO's, none here.)
             e.left_margin = 0;
             e.right_margin = 0;
             e.set_rect(hwnd, None);
-            EDITS.with(|m| m.borrow_mut().insert(hwnd, e));
+            EDITS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(HashMap::new)
+                .insert(hwnd, e);
             if l & 0xffff != 0 {
                 invalidate(ctx, hwnd);
             }
