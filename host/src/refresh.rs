@@ -11,17 +11,144 @@
 //! wakeup per refresh, never a spin, and no drift from relative sleeps adding up.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// The refresh period SDL's display mode gave (ns; 0: not known).
 static DISPLAY_NS: AtomicU64 = AtomicU64::new(0);
+/// SDL initialized with a non-display video driver (`dummy` or `offscreen`).
+static DUMMY_VIDEO: AtomicBool = AtomicBool::new(false);
 
 /// SDL's display mode says the display refreshes at `hz` (0 or less: it doesn't know).
 pub(crate) fn note_display_hz(hz: f32) {
     if hz.is_finite() && hz >= 20.0 && hz <= 500.0 {
         DISPLAY_NS.store((1e9 / hz as f64) as u64, Ordering::Relaxed);
     }
+}
+
+/// SDL's active video driver has no display (`dummy` or `offscreen`).
+pub(crate) fn note_dummy_video() {
+    DUMMY_VIDEO.store(true, Ordering::Relaxed);
+}
+
+/// Parsed value of `THESEUS_MAX_FPS` (with `THESEUS_FPS_CAP` as legacy fallback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaxFps {
+    /// Not configured: pace to the display refresh rate when native windowed and vsync is on.
+    Default,
+    /// Explicitly uncapped (`THESEUS_MAX_FPS=0`): never sleep between frames.
+    Uncapped,
+    /// Explicit inter-frame period in nanoseconds (`1_000_000_000 / fps`).
+    CapNs(u64),
+}
+
+/// Parse a `THESEUS_MAX_FPS` / `THESEUS_FPS_CAP` value. Returns `None` for empty or invalid text.
+pub fn parse_max_fps(val: &str) -> Option<MaxFps> {
+    const SEC: u64 = 1_000_000_000;
+    let s = val.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u32>() {
+        return Some(match n {
+            0 => MaxFps::Uncapped,
+            n => match SEC.checked_div(u64::from(n)) {
+                Some(ns) if ns > 0 => MaxFps::CapNs(ns),
+                _ => MaxFps::Uncapped,
+            },
+        });
+    }
+    let fps = s.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    if fps <= 0.0 {
+        return Some(MaxFps::Uncapped);
+    }
+    let ns = (1e9 / fps) as u64;
+    Some(if ns == 0 {
+        MaxFps::Uncapped
+    } else {
+        MaxFps::CapNs(ns)
+    })
+}
+
+/// Configured `THESEUS_MAX_FPS` (falling back to `THESEUS_FPS_CAP`), cached on first read.
+pub fn max_fps() -> MaxFps {
+    static CAP: OnceLock<MaxFps> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::env_var("THESEUS_MAX_FPS")
+            .and_then(|v| parse_max_fps(&v))
+            .or_else(|| crate::env_var("THESEUS_FPS_CAP").and_then(|v| parse_max_fps(&v)))
+            .unwrap_or(MaxFps::Default)
+    })
+}
+
+/// True when an explicit positive `THESEUS_MAX_FPS` / `THESEUS_FPS_CAP` cap is set.
+pub fn has_explicit_max_fps() -> bool {
+    matches!(max_fps(), MaxFps::CapNs(_))
+}
+
+/// True when running without a real display (`THESEUS_HEADLESS`, `SDL_VIDEODRIVER=dummy`,
+/// `SDL_VIDEO_DRIVER=dummy`, `offscreen`, or SDL initialized with a dummy video driver).
+pub fn is_headless() -> bool {
+    static ENV_HEADLESS: OnceLock<bool> = OnceLock::new();
+    let env = *ENV_HEADLESS.get_or_init(|| {
+        let is_dummy = |k: &str| {
+            crate::env_var(k).is_some_and(|v| {
+                v.eq_ignore_ascii_case("dummy") || v.eq_ignore_ascii_case("offscreen")
+            })
+        };
+        crate::env_var("THESEUS_HEADLESS").is_some_and(|v| !v.is_empty())
+            || is_dummy("SDL_VIDEODRIVER")
+            || is_dummy("SDL_VIDEO_DRIVER")
+    });
+    env || DUMMY_VIDEO.load(Ordering::Relaxed)
+}
+
+/// True when `THESEUS_VSYNC=0` is set.
+pub fn vsync_disabled() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| crate::env_var("THESEUS_VSYNC").as_deref() == Some("0"))
+}
+
+/// Resolve the inter-frame pacing period (ns; 0 = disabled / zero-cost no-op).
+///
+/// - Virtual clock (`vclock`): always 0 (never sleep in deterministic benchmarks).
+/// - `MaxFps::Uncapped` (`THESEUS_MAX_FPS=0`): always 0.
+/// - `MaxFps::CapNs(ns)` (explicit `THESEUS_MAX_FPS=<N>`): `ns`.
+/// - `MaxFps::Default`: 0 when headless/dummy or `THESEUS_VSYNC=0`, else `display_period_ns()`.
+pub fn resolve_frame_period_ns(
+    max_fps: MaxFps,
+    vclock: bool,
+    headless: bool,
+    vsync_off: bool,
+    display_period_ns: impl FnOnce() -> u64,
+) -> u64 {
+    if vclock {
+        return 0;
+    }
+    match max_fps {
+        MaxFps::Uncapped => 0,
+        MaxFps::CapNs(ns) => ns,
+        MaxFps::Default => {
+            if headless || vsync_off {
+                0
+            } else {
+                display_period_ns()
+            }
+        }
+    }
+}
+
+/// Active native inter-frame pacing period in ns (0 = disabled).
+/// Queries `period_ns()` only when native default pacing is active, so SDL window creation can
+/// record the display's real refresh rate before the first present.
+pub fn frame_cap_period_ns() -> u64 {
+    resolve_frame_period_ns(
+        max_fps(),
+        crate::vclock::on(),
+        is_headless(),
+        vsync_disabled(),
+        period_ns,
+    )
 }
 
 /// The refresh period (ns): THESEUS_REFRESH_HZ, else the display's, else 60 Hz. Fixed at the
@@ -242,5 +369,100 @@ mod tests {
             wait_word_until(&WORD, 0, now_ns() + 60_000_000_000);
         }
         t.join().unwrap();
+    }
+
+    #[test]
+    fn parse_max_fps_values() {
+        assert_eq!(parse_max_fps("0"), Some(MaxFps::Uncapped));
+        assert_eq!(parse_max_fps(" 0 "), Some(MaxFps::Uncapped));
+        assert_eq!(parse_max_fps("-10"), Some(MaxFps::Uncapped));
+        assert_eq!(parse_max_fps("40"), Some(MaxFps::CapNs(25_000_000)));
+        assert_eq!(parse_max_fps("45"), Some(MaxFps::CapNs(1_000_000_000 / 45)));
+        assert_eq!(parse_max_fps("60"), Some(MaxFps::CapNs(1_000_000_000 / 60)));
+        assert_eq!(parse_max_fps("90"), Some(MaxFps::CapNs(1_000_000_000 / 90)));
+        assert_eq!(parse_max_fps("100"), Some(MaxFps::CapNs(10_000_000)));
+        assert_eq!(
+            parse_max_fps("59.94"),
+            Some(MaxFps::CapNs((1e9 / 59.94) as u64))
+        );
+        assert_eq!(parse_max_fps(""), None);
+        assert_eq!(parse_max_fps("abc"), None);
+        assert_eq!(parse_max_fps("NaN"), None);
+        assert_eq!(parse_max_fps("inf"), None);
+    }
+
+    #[test]
+    fn resolve_frame_period_rules() {
+        let disp_90 = || 1_000_000_000 / 90;
+        let disp_60 = || 1_000_000_000 / 60;
+        // Native windowed (Steam Deck LCD / OLED): paces to display refresh by default.
+        assert_eq!(
+            resolve_frame_period_ns(MaxFps::Default, false, false, false, disp_90),
+            1_000_000_000 / 90
+        );
+        assert_eq!(
+            resolve_frame_period_ns(MaxFps::Default, false, false, false, disp_60),
+            1_000_000_000 / 60
+        );
+        // Headless / dummy / THESEUS_VSYNC=0 / vclock / THESEUS_MAX_FPS=0: zero-cost no-op (0).
+        assert_eq!(
+            resolve_frame_period_ns(MaxFps::Default, false, true, false, disp_60),
+            0
+        );
+        assert_eq!(
+            resolve_frame_period_ns(MaxFps::Default, false, false, true, disp_60),
+            0
+        );
+        assert_eq!(
+            resolve_frame_period_ns(MaxFps::Default, true, false, false, disp_60),
+            0
+        );
+        assert_eq!(
+            resolve_frame_period_ns(MaxFps::Uncapped, false, false, false, disp_60),
+            0
+        );
+        // Explicit cap: overrides display refresh and vsync, works headless, still disabled under vclock.
+        assert_eq!(
+            resolve_frame_period_ns(MaxFps::CapNs(25_000_000), false, false, false, disp_90),
+            25_000_000
+        );
+        assert_eq!(
+            resolve_frame_period_ns(MaxFps::CapNs(10_000_000), false, true, true, disp_90),
+            10_000_000
+        );
+        assert_eq!(
+            resolve_frame_period_ns(MaxFps::CapNs(10_000_000), true, false, false, disp_90),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inter_frame_sleep_at_100_fps_does_not_spin() {
+        let cpu_ns = || {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: valid timespec.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
+        };
+        let period = 10_000_000u64; // 100 FPS = 10 ms
+        let cpu_start = cpu_ns();
+        let wall_start = now_ns();
+        let mut deadline = wall_start;
+        for _ in 0..4 {
+            deadline += period;
+            sleep_until(deadline);
+            assert!(now_ns() >= deadline, "woke before absolute deadline");
+        }
+        let wall = now_ns() - wall_start;
+        let cpu = cpu_ns() - cpu_start;
+        assert!(wall >= 4 * period, "4 frames took only {wall} ns");
+        assert!(
+            cpu * 10 < wall,
+            "sleep spun: {cpu} ns CPU in {wall} ns wall"
+        );
     }
 }
