@@ -32,15 +32,18 @@ pub fn in_critical_section() -> bool {
 /// Threads waiting for a critical section or SRW lock: only then does letting one go wake them.
 static LOCK_WAITERS: AtomicU32 = AtomicU32::new(0);
 
+/// A section or lock was let go. SeqCst, against wait_for_lock's count: a lock-free
+/// LeaveCriticalSection or ReleaseSRWLock* (parallel mode) frees the lock word, then reads the
+/// count; a waiter counts itself, then reads the lock word. One of them sees the other.
 fn lock_freed() {
-    if LOCK_WAITERS.load(Ordering::Relaxed) != 0 {
+    if LOCK_WAITERS.load(Ordering::SeqCst) != 0 {
         crate::gil::signal();
     }
 }
 
 /// Wait (handing over the turn) until `take` succeeds.
 fn wait_for_lock(ctx: &mut Context, mut take: impl FnMut(&mut Context) -> bool) {
-    LOCK_WAITERS.fetch_add(1, Ordering::Relaxed);
+    LOCK_WAITERS.fetch_add(1, Ordering::SeqCst);
     crate::gil::wait_until(None, || take(ctx).then_some(()), || None);
     LOCK_WAITERS.fetch_sub(1, Ordering::Relaxed);
 }
@@ -55,16 +58,23 @@ const CS_OWNER: u32 = 12;
 
 /// Enter `cs` if it is free or ours; false if another thread owns it.
 fn cs_try(ctx: &mut Context, cs: u32) -> bool {
-    let owner = ctx.memory.read::<u32>(cs + CS_OWNER);
+    let owner_addr = cs.wrapping_add(CS_OWNER);
+    let recursion = cs.wrapping_add(CS_RECURSION);
+    let owner = ctx.memory.atomic_load::<u32>(owner_addr);
     let tid = ctx.thread_id;
     if owner == tid {
-        let n = ctx.memory.read::<u32>(cs + CS_RECURSION);
-        ctx.memory.write::<u32>(cs + CS_RECURSION, n + 1);
-    } else if owner == 0 || !crate::gil::threaded() {
+        let n = ctx.memory.read::<u32>(recursion);
+        ctx.memory.write::<u32>(recursion, n.wrapping_add(1));
+    } else if !crate::gil::threaded() {
         // (Alone, a section held by anyone else was left by a thread that ended, or never
         // initialized: before threads were real, entering always worked.)
-        ctx.memory.write::<u32>(cs + CS_OWNER, tid);
-        ctx.memory.write::<u32>(cs + CS_RECURSION, 1);
+        ctx.memory.atomic_store_relaxed::<u32>(owner_addr, tid);
+        ctx.memory.write::<u32>(recursion, 1);
+    } else if owner == 0 && ctx.memory.atomic_cas::<u32>(owner_addr, 0, tid).is_ok() {
+        // An interlocked take, as Wine's RtlEnterCriticalSection's InterlockedIncrement of
+        // LockCount: with threads in parallel another may take it in its lock-free
+        // EnterCriticalSection at the same moment (issue 2011).
+        ctx.memory.write::<u32>(recursion, 1);
     } else {
         return false;
     }
@@ -151,7 +161,7 @@ pub fn SetCriticalSectionSpinCount(
 #[win32_derive::dllexport]
 pub fn DeleteCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     let cs = lpCriticalSection;
-    if ctx.memory.read::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id {
+    if ctx.memory.atomic_load::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id {
         let n = ctx.memory.read::<u32>(cs.wrapping_add(CS_RECURSION));
         HELD.set(HELD.get().saturating_sub(n));
     }
@@ -166,7 +176,8 @@ pub fn DeleteCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     ctx.memory.write::<u32>(cs, 0); // DebugInfo
     ctx.memory.write::<u32>(cs.wrapping_add(4), u32::MAX); // LockCount
     ctx.memory.write::<u32>(cs.wrapping_add(CS_RECURSION), 0);
-    ctx.memory.write::<u32>(cs.wrapping_add(CS_OWNER), 0);
+    ctx.memory
+        .atomic_store_relaxed::<u32>(cs.wrapping_add(CS_OWNER), 0);
     ctx.memory.write::<u32>(cs.wrapping_add(16), 0); // LockSemaphore
 }
 
@@ -190,8 +201,12 @@ const EXCEPTION_NONCONTINUABLE: u32 = 1;
 // Wine: InterlockedIncrement(&crit->LockCount) nonzero, OwningThread not the caller ->
 // RtlpWaitForCriticalSection -> NtWaitForSingleObject(LockSemaphore) -> RtlRaiseStatus(status).
 fn cs_semaphore_failure(ctx: &mut Context, cs: u32) -> Option<u32> {
-    let count = ctx.memory.read::<u32>(cs.wrapping_add(CS_LOCK_COUNT));
-    if count == u32::MAX || ctx.memory.read::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id {
+    let count = ctx
+        .memory
+        .atomic_load_relaxed::<u32>(cs.wrapping_add(CS_LOCK_COUNT));
+    if count == u32::MAX
+        || ctx.memory.atomic_load::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id
+    {
         return None;
     }
     let sem = ctx.memory.read::<u32>(cs.wrapping_add(CS_SEMAPHORE));
@@ -219,9 +234,25 @@ fn cs_semaphore_failure(ctx: &mut Context, cs: u32) -> Option<u32> {
 
 /// EnterCriticalSection, which can raise (cs_semaphore_failure): the exception's dispatch starts
 /// through ctx.redirect, as longjmp's jump does.
+///
+/// Lock-free in parallel mode (issue 2011, threads/PARALLEL.md stage 2): a free section or the
+/// caller's own is taken with one interlocked instruction, as Wine's RtlEnterCriticalSection
+/// does (InterlockedIncrement of LockCount, then OwningThread and RecursionCount); only a wait,
+/// or a LockCount a program wrote, takes the winapi lock (at lock rank 0).
 // Wine: dlls/ntdll/sync.c RtlEnterCriticalSection
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
+    if crate::gil::parallel()
+        && !LOCK_YIELD.1
+        && ctx
+            .memory
+            .atomic_load_relaxed::<u32>(lpCriticalSection.wrapping_add(CS_LOCK_COUNT))
+            == u32::MAX
+        && cs_try(ctx, lpCriticalSection)
+    {
+        return;
+    }
+    let _winapi = crate::gil::parallel().then(|| crate::gil::enter("EnterCriticalSection"));
     if let Some(status) = cs_semaphore_failure(ctx, lpCriticalSection) {
         // esp is the wrapper's marker return address, the argument above it; the caller's own
         // return address is eip_context. RtlRaiseStatus: no parameters, noncontinuable.
@@ -254,37 +285,50 @@ pub fn enter_critical_section(ctx: &mut Context, lpCriticalSection: u32) {
     }
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/ntdll/sync.c RtlTryEnterCriticalSection
+// Lock-free in parallel mode (nolock, issue 2011): atomic CAS on OwningThread.
+#[win32_derive::dllexport(nolock)]
 pub fn TryEnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) -> bool {
     cs_try(ctx, lpCriticalSection)
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/ntdll/sync.c RtlLeaveCriticalSection
+// Lock-free in parallel mode (nolock, issue 2011): atomic release of OwningThread and
+// SeqCst check of LOCK_WAITERS.
+#[win32_derive::dllexport(nolock)]
 pub fn LeaveCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     let cs = lpCriticalSection;
-    if ctx.memory.read::<u32>(cs + CS_OWNER) != ctx.thread_id {
+    let owner_addr = cs.wrapping_add(CS_OWNER);
+    if ctx.memory.atomic_load::<u32>(owner_addr) != ctx.thread_id {
         // Not ours (a program bug, or a section memset after entering): as before threads were
         // real, leaving does nothing to it.
         lock_left();
         return;
     }
-    let n = ctx.memory.read::<u32>(cs + CS_RECURSION).saturating_sub(1);
-    ctx.memory.write::<u32>(cs + CS_RECURSION, n);
+    let recursion = cs.wrapping_add(CS_RECURSION);
+    let n = ctx.memory.read::<u32>(recursion).saturating_sub(1);
+    ctx.memory.write::<u32>(recursion, n);
     lock_left();
     if n == 0 {
-        ctx.memory.write::<u32>(cs + CS_OWNER, 0);
-        lock_freed();
+        if crate::gil::threaded() {
+            ctx.memory.atomic_swap::<u32>(owner_addr, 0);
+            lock_freed();
+        } else {
+            ctx.memory.atomic_store_relaxed::<u32>(owner_addr, 0);
+        }
     }
 }
 
 /// Leave `cs` completely (for a condition variable wait): its recursion count, to restore.
 fn cs_release_all(ctx: &mut Context, cs: u32) -> u32 {
-    if ctx.memory.read::<u32>(cs + CS_OWNER) != ctx.thread_id {
+    let owner_addr = cs.wrapping_add(CS_OWNER);
+    if ctx.memory.atomic_load::<u32>(owner_addr) != ctx.thread_id {
         return 0;
     }
-    let n = ctx.memory.read::<u32>(cs + CS_RECURSION);
-    ctx.memory.write::<u32>(cs + CS_RECURSION, 0);
-    ctx.memory.write::<u32>(cs + CS_OWNER, 0);
+    let recursion = cs.wrapping_add(CS_RECURSION);
+    let n = ctx.memory.read::<u32>(recursion);
+    ctx.memory.write::<u32>(recursion, 0);
+    ctx.memory.atomic_swap::<u32>(owner_addr, 0);
     HELD.set(HELD.get().saturating_sub(n));
     lock_freed();
     n
@@ -295,7 +339,7 @@ fn cs_reacquire(ctx: &mut Context, cs: u32, n: u32) {
         return;
     }
     enter_critical_section(ctx, cs);
-    ctx.memory.write::<u32>(cs + CS_RECURSION, n);
+    ctx.memory.write::<u32>(cs.wrapping_add(CS_RECURSION), n);
     HELD.set(HELD.get() + n - 1);
 }
 
@@ -303,18 +347,27 @@ fn cs_reacquire(ctx: &mut Context, cs: u32, n: u32) {
 // from bit 1.
 
 fn srw_try(ctx: &mut Context, srw: u32, exclusive: bool) -> bool {
-    let v = ctx.memory.read::<u32>(srw);
-    let ok = if exclusive {
-        v == 0
-    } else {
-        v & 1 == 0 && !srw_exclusive_waiting(srw)
-    };
-    if ok {
-        ctx.memory
-            .write::<u32>(srw, if exclusive { 1 } else { v + 2 });
-        lock_taken();
+    if exclusive {
+        if ctx.memory.atomic_cas::<u32>(srw, 0, 1).is_ok() {
+            lock_taken();
+            return true;
+        }
+        return false;
     }
-    ok
+    loop {
+        let v = ctx.memory.atomic_load::<u32>(srw);
+        if v & 1 != 0 || srw_exclusive_waiting(srw) {
+            return false;
+        }
+        let next = v.wrapping_add(2);
+        if next == 0 {
+            return false;
+        }
+        if ctx.memory.atomic_cas::<u32>(srw, v, next).is_ok() {
+            lock_taken();
+            return true;
+        }
+    }
 }
 
 /// THESEUS_LOCK_YIELD = comma list of "srw","cs","clock" (or "all"/"1" for every kind; "0"/unset =
@@ -332,6 +385,10 @@ pub(crate) static LOCK_YIELD: std::sync::LazyLock<(bool, bool, bool)> =
     });
 
 fn srw_acquire(ctx: &mut Context, srw: u32, exclusive: bool) {
+    if crate::gil::parallel() && !LOCK_YIELD.0 && srw_try(ctx, srw, exclusive) {
+        return;
+    }
+    let _winapi = crate::gil::parallel().then(|| crate::gil::enter("SRWLock"));
     if LOCK_YIELD.0 {
         crate::gil::yield_now();
     }
@@ -349,6 +406,9 @@ fn srw_acquire(ctx: &mut Context, srw: u32, exclusive: bool) {
 // provenance: wine-informed dlls/ntdll/sync.c RtlAcquireSRWLockShared (exclusive waiters block shared owners)
 static SRW_EXCLUSIVE_WAITERS: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Total queued exclusive SRW waiters process-wide: lets lock-free `srw_try` (shared) skip
+/// locking `SRW_EXCLUSIVE_WAITERS` on the uncontended fast path.
+static SRW_EXCLUSIVE_WAITING_TOTAL: AtomicU32 = AtomicU32::new(0);
 
 fn srw_exclusive_waiters() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u32, u32>> {
     SRW_EXCLUSIVE_WAITERS
@@ -356,7 +416,11 @@ fn srw_exclusive_waiters() -> std::sync::MutexGuard<'static, std::collections::B
         .unwrap_or_else(|e| e.into_inner())
 }
 
+#[inline]
 fn srw_exclusive_waiting(srw: u32) -> bool {
+    if SRW_EXCLUSIVE_WAITING_TOTAL.load(Ordering::SeqCst) == 0 {
+        return false;
+    }
     srw_exclusive_waiters().contains_key(&srw)
 }
 
@@ -368,6 +432,7 @@ impl SrwExclusiveWaiter {
         let mut w = srw_exclusive_waiters();
         let n = w.entry(srw).or_insert(0);
         *n = n.saturating_add(1);
+        SRW_EXCLUSIVE_WAITING_TOTAL.fetch_add(1, Ordering::SeqCst);
         SrwExclusiveWaiter(srw)
     }
 }
@@ -380,6 +445,7 @@ impl Drop for SrwExclusiveWaiter {
             if *n == 0 {
                 w.remove(&self.0);
             }
+            SRW_EXCLUSIVE_WAITING_TOTAL.fetch_sub(1, Ordering::SeqCst);
         }
         drop(w);
         // Shared waiters held back by it look again.
@@ -388,46 +454,70 @@ impl Drop for SrwExclusiveWaiter {
 }
 
 fn srw_release(ctx: &mut Context, srw: u32, exclusive: bool) {
-    let v = ctx.memory.read::<u32>(srw);
-    let v = if exclusive { 0 } else { v.saturating_sub(2) };
-    ctx.memory.write::<u32>(srw, v);
-    lock_left();
-    if v == 0 {
+    if exclusive {
+        ctx.memory.atomic_swap::<u32>(srw, 0);
+        lock_left();
         lock_freed();
+        return;
+    }
+    loop {
+        let v = ctx.memory.atomic_load::<u32>(srw);
+        let next = v.saturating_sub(2);
+        if ctx.memory.atomic_cas::<u32>(srw, v, next).is_ok() {
+            lock_left();
+            if next == 0 {
+                lock_freed();
+            }
+            return;
+        }
     }
 }
 
 #[win32_derive::dllexport]
 pub fn InitializeSRWLock(ctx: &mut Context, SRWLock: u32) {
-    ctx.memory.write::<u32>(SRWLock, 0);
+    ctx.memory.atomic_store_relaxed::<u32>(SRWLock, 0);
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/ntdll/sync.c RtlAcquireSRWLockExclusive
+// Lock-free uncontended fast path in parallel mode (nolock, issue 2011); escalates to WINAPI_GIL
+// at rank 0 only when waiting.
+#[win32_derive::dllexport(nolock)]
 pub fn AcquireSRWLockExclusive(ctx: &mut Context, SRWLock: u32) {
     srw_acquire(ctx, SRWLock, true);
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/ntdll/sync.c RtlAcquireSRWLockShared
+// Lock-free uncontended fast path in parallel mode (nolock, issue 2011); escalates to WINAPI_GIL
+// at rank 0 only when waiting.
+#[win32_derive::dllexport(nolock)]
 pub fn AcquireSRWLockShared(ctx: &mut Context, SRWLock: u32) {
     srw_acquire(ctx, SRWLock, false);
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/ntdll/sync.c RtlTryAcquireSRWLockExclusive
+// Lock-free in parallel mode (nolock, issue 2011): atomic CAS on guest lock word.
+#[win32_derive::dllexport(nolock)]
 pub fn TryAcquireSRWLockExclusive(ctx: &mut Context, SRWLock: u32) -> bool {
     srw_try(ctx, SRWLock, true)
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/ntdll/sync.c RtlTryAcquireSRWLockShared
+// Lock-free in parallel mode (nolock, issue 2011): atomic CAS on guest lock word.
+#[win32_derive::dllexport(nolock)]
 pub fn TryAcquireSRWLockShared(ctx: &mut Context, SRWLock: u32) -> bool {
     srw_try(ctx, SRWLock, false)
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/ntdll/sync.c RtlReleaseSRWLockExclusive
+// Lock-free in parallel mode (nolock, issue 2011): atomic release and SeqCst LOCK_WAITERS check.
+#[win32_derive::dllexport(nolock)]
 pub fn ReleaseSRWLockExclusive(ctx: &mut Context, SRWLock: u32) {
     srw_release(ctx, SRWLock, true);
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/ntdll/sync.c RtlReleaseSRWLockShared
+// Lock-free in parallel mode (nolock, issue 2011): atomic CAS release and SeqCst LOCK_WAITERS check.
+#[win32_derive::dllexport(nolock)]
 pub fn ReleaseSRWLockShared(ctx: &mut Context, SRWLock: u32) {
     srw_release(ctx, SRWLock, false);
 }
