@@ -16,6 +16,18 @@ pub fn set_lo64(x: u128, lane: u64) -> u128 {
     x & !0xffff_ffff_ffff_ffff | lane as u128
 }
 
+/// Round `v` to an integral `f64` per MXCSR's rounding-control field (bits 13..14:
+/// `0` = nearest-even, `1` = floor / -inf, `2` = ceil / +inf, `3` = trunc / toward zero).
+#[inline(always)]
+pub fn round_mxcsr(v: f64, mxcsr: u32) -> f64 {
+    match (mxcsr >> 13) & 3 {
+        0 => v.round_ties_even(),
+        1 => v.floor(),
+        2 => v.ceil(),
+        _ => v.trunc(),
+    }
+}
+
 /// cvt(t)ss2si/cvt(t)sd2si to 32 bits: truncated (`round` false) or rounded to nearest even
 /// (MXCSR's default); NaN and out-of-range values give the "integer indefinite" 0x80000000.
 #[inline(always)]
@@ -32,6 +44,18 @@ pub fn cvt_i32(v: f64, round: bool) -> u32 {
     }
 }
 
+/// `cvtss2si`/`cvtsd2si` to 32 bits honoring MXCSR rounding control (bits 13..14); NaN and
+/// out-of-range values give the integer indefinite `0x8000_0000`.
+#[inline(always)]
+pub fn cvt_i32_mxcsr(v: f64, mxcsr: u32) -> u32 {
+    let v = round_mxcsr(v, mxcsr);
+    if v >= -2147483648.0 && v < 2147483648.0 {
+        v as i32 as u32
+    } else {
+        0x8000_0000
+    }
+}
+
 /// `cvt_i32` to 64 bits: indefinite is 0x8000_0000_0000_0000.
 #[inline(always)]
 pub fn cvt_i64(v: f64, round: bool) -> u64 {
@@ -40,6 +64,17 @@ pub fn cvt_i64(v: f64, round: bool) -> u64 {
     } else {
         v.trunc()
     };
+    if v >= -9223372036854775808.0 && v < 9223372036854775808.0 {
+        v as i64 as u64
+    } else {
+        0x8000_0000_0000_0000
+    }
+}
+
+/// `cvtss2si`/`cvtsd2si` to 64 bits honoring MXCSR rounding control (bits 13..14).
+#[inline(always)]
+pub fn cvt_i64_mxcsr(v: f64, mxcsr: u32) -> u64 {
+    let v = round_mxcsr(v, mxcsr);
     if v >= -9223372036854775808.0 && v < 9223372036854775808.0 {
         v as i64 as u64
     } else {
@@ -453,12 +488,22 @@ pub fn cvttps2dq(x: u128) -> u128 {
 pub fn cvtps2dq(x: u128) -> u128 {
     from_d(ps(x).map(|a| cvt_i32(a as f64, true)))
 }
+#[inline]
+pub fn cvtps2dq_mxcsr(x: u128, mxcsr: u32) -> u128 {
+    from_d(ps(x).map(|a| cvt_i32_mxcsr(a as f64, mxcsr)))
+}
 /// cvt(t)ps2pi: the two low singles of `x` (an XMM register's low half, or 64 bits of
 /// memory) to two dwords for an MMX register, truncated or rounded as `cvt_i32`.
 #[inline]
 pub fn cvtps2pi(x: u64, round: bool) -> u64 {
     let lo = cvt_i32(f32::from_bits(x as u32) as f64, round);
     let hi = cvt_i32(f32::from_bits((x >> 32) as u32) as f64, round);
+    lo as u64 | (hi as u64) << 32
+}
+#[inline]
+pub fn cvtps2pi_mxcsr(x: u64, mxcsr: u32) -> u64 {
+    let lo = cvt_i32_mxcsr(f32::from_bits(x as u32) as f64, mxcsr);
+    let hi = cvt_i32_mxcsr(f32::from_bits((x >> 32) as u32) as f64, mxcsr);
     lo as u64 | (hi as u64) << 32
 }
 /// cvtpi2ps: two dwords (an MMX register or 64 bits of memory) to singles in the low half of
@@ -478,6 +523,11 @@ pub fn cvttpd2dq(x: u128) -> u128 {
 pub fn cvtpd2dq(x: u128) -> u128 {
     let a = pd(x);
     from_d([cvt_i32(a[0], true), cvt_i32(a[1], true), 0, 0])
+}
+#[inline]
+pub fn cvtpd2dq_mxcsr(x: u128, mxcsr: u32) -> u128 {
+    let a = pd(x);
+    from_d([cvt_i32_mxcsr(a[0], mxcsr), cvt_i32_mxcsr(a[1], mxcsr), 0, 0])
 }
 
 #[cfg(test)]
@@ -690,5 +740,48 @@ mod tests {
                 assert_eq!(local.to_flags(), keep | want, "{a} {b} from {start:?}");
             }
         }
+    }
+
+    #[test]
+    fn mxcsr_rounding_modes() {
+        // RC bits 13..14: 0 = nearest-even, 1 = floor, 2 = ceil, 3 = trunc.
+        const NEAR: u32 = 0x1f80;
+        const FLOOR: u32 = 0x3f80;
+        const CEIL: u32 = 0x5f80;
+        const TRUNC: u32 = 0x7f80;
+        assert_eq!(cvt_i32_mxcsr(1.9, NEAR), 2);
+        assert_eq!(cvt_i32_mxcsr(1.9, FLOOR), 1);
+        assert_eq!(cvt_i32_mxcsr(1.1, CEIL), 2);
+        assert_eq!(cvt_i32_mxcsr(1.9, TRUNC), 1);
+        assert_eq!(cvt_i32_mxcsr(-1.1, NEAR), -1i32 as u32);
+        assert_eq!(cvt_i32_mxcsr(-1.1, FLOOR), -2i32 as u32);
+        assert_eq!(cvt_i32_mxcsr(-1.9, CEIL), -1i32 as u32);
+        assert_eq!(cvt_i32_mxcsr(-1.9, TRUNC), -1i32 as u32);
+        assert_eq!(cvt_i32_mxcsr(2.5, NEAR), 2);
+        assert_eq!(cvt_i32_mxcsr(3.5, NEAR), 4);
+        assert_eq!(cvt_i32_mxcsr(f64::NAN, TRUNC), 0x8000_0000);
+        assert_eq!(cvt_i32_mxcsr(2147483647.5, NEAR), 0x8000_0000);
+        assert_eq!(cvt_i32_mxcsr(2147483647.5, FLOOR), 2147483647);
+        assert_eq!(cvt_i32_mxcsr(2147483647.5, TRUNC), 2147483647);
+        assert_eq!(cvt_i64_mxcsr(-1.1, FLOOR), -2i64 as u64);
+        assert_eq!(cvt_i64_mxcsr(1.1, CEIL), 2);
+        assert_eq!(cvt_i64_mxcsr(f64::NAN, CEIL), 0x8000_0000_0000_0000);
+        let p = from_ps([1.9, -1.1, 2.5, -2.5]);
+        assert_eq!(
+            d(cvtps2dq_mxcsr(p, FLOOR)),
+            [1, -2i32 as u32, 2, -3i32 as u32]
+        );
+        assert_eq!(
+            d(cvtps2dq_mxcsr(p, CEIL)),
+            [2, -1i32 as u32, 3, -2i32 as u32]
+        );
+        assert_eq!(
+            d(cvtps2dq_mxcsr(p, TRUNC)),
+            [1, -1i32 as u32, 2, -2i32 as u32]
+        );
+        let q = from_pd([1.9, -1.1]);
+        assert_eq!(d(cvtpd2dq_mxcsr(q, FLOOR)), [1, -2i32 as u32, 0, 0]);
+        assert_eq!(d(cvtpd2dq_mxcsr(q, CEIL)), [2, -1i32 as u32, 0, 0]);
+        assert_eq!(d(cvtpd2dq_mxcsr(q, TRUNC)), [1, -1i32 as u32, 0, 0]);
     }
 }

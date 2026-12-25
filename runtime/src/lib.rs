@@ -127,8 +127,8 @@ pub use exe::{
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
 pub use fault::{
-    DivideErrorHook, IllegalInstructionHook, default_divide_error, set_divide_error_hook,
-    set_illegal_instruction_hook,
+    DivideErrorHook, GeneralProtectionHook, IllegalInstructionHook, default_divide_error,
+    set_divide_error_hook, set_general_protection_hook, set_illegal_instruction_hook,
 };
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{

@@ -64,7 +64,7 @@ pub(super) fn dos_trap(ctx: &mut Context, pc: u32) -> TrapGo {
             isa::step(ctx, &i)
         } {
             Flow::Next => TrapGo::Jump(i.next_ip32()),
-            Flow::Jump(t) | Flow::Call(t) | Flow::Call16(t) => TrapGo::Jump(t),
+            Flow::Jump(t) | Flow::Fault(t) | Flow::Call(t) | Flow::Call16(t) => TrapGo::Jump(t),
             Flow::Ret(t) => TrapGo::Ret(t),
         },
     }
@@ -96,6 +96,7 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
             return match isa::step(ctx, i) {
                 Flow::Next => Did::On(next),
                 Flow::Jump(t) | Flow::Call(t) | Flow::Call16(t) => Did::On(t),
+                Flow::Fault(t) => Did::Left(TrapGo::Unwind(t)),
                 Flow::Ret(t) => Did::Left(TrapGo::Ret(t)),
             };
         }
@@ -104,6 +105,7 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
             return match isa::step(ctx, i) {
                 Flow::Next => Did::On(next),
                 Flow::Jump(t) | Flow::Call(t) | Flow::Call16(t) => Did::On(t),
+                Flow::Fault(t) => Did::Left(TrapGo::Unwind(t)),
                 Flow::Ret(t) => Did::Left(TrapGo::Ret(t)),
             };
         }
@@ -142,6 +144,7 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
     };
     match flow {
         Flow::Next => Did::On(next),
+        Flow::Fault(t) => Did::Left(TrapGo::Unwind(t)),
         // A divide error whose handler resumes elsewhere (isa `divide`, `bcd`): out to it, as
         // compiled code's own divide error leaves (tcir.rs tcir_divide_error).
         Flow::Jump(t) if is_divide(i) => Did::Left(TrapGo::Unwind(t)),

@@ -159,6 +159,8 @@ mod tests_tcexec_gate;
 #[cfg(test)]
 mod tests_tcexec_guardedregs;
 #[cfg(test)]
+mod tests_tcexec_handflags;
+#[cfg(test)]
 mod tests_tcexec_kept;
 #[cfg(test)]
 mod tests_tcexec_kinds;
@@ -194,8 +196,6 @@ mod tests_tcexec_patch_flags;
 mod tests_tcexec_plainfp;
 #[cfg(test)]
 mod tests_tcexec_predicted;
-#[cfg(test)]
-mod tests_tcexec_handflags;
 #[cfg(test)]
 mod tests_tcexec_products;
 #[cfg(test)]
@@ -3062,7 +3062,7 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
         if frame == 0 && STATS.load(Relaxed) != 0 {
             let (k, t) = match x.flow {
                 Flow::Next => (0, x.next),
-                Flow::Jump(t) => (1, t),
+                Flow::Jump(t) | Flow::Fault(t) => (1, t),
                 Flow::Call(t) | Flow::Call16(t) => (2, t),
                 Flow::Ret(t) => (3, t),
             };
@@ -3166,6 +3166,7 @@ fn flow_key(next: u32, f: &Flow) -> (u32, u32) {
     match f {
         Flow::Next => (0, next),
         Flow::Jump(t) => (1, *t),
+        Flow::Fault(t) => (6, *t),
         Flow::Call(t) => (3, *t),
         Flow::Call16(t) => (5, *t),
         Flow::Ret(t) => (4, *t),
@@ -3273,7 +3274,7 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
         let flow = step_instr(ctx, &ins);
         match flow {
             Flow::Next => pc = next,
-            Flow::Jump(t) => {
+            Flow::Jump(t) | Flow::Fault(t) => {
                 if t <= ins.ip32() && step + 1 < x.instrs {
                     back += 1;
                 }

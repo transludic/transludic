@@ -757,6 +757,9 @@ pub enum FpuImage {
     Xtract,
     Bld,
     Bstp,
+    /// Sync deferred MMX-mode transition and dirty-slot bitmask to `ctx.cpu.fpu` before a
+    /// state-image save (`fnsave`/`fnstenv`/`fxsave`): `0x100 | (mask << 16)`.
+    MmxSync(u8),
 }
 
 impl FpuImage {
@@ -773,6 +776,7 @@ impl FpuImage {
             FpuImage::Xtract => return 16,
             FpuImage::Bld => return 17,
             FpuImage::Bstp => return 18,
+            FpuImage::MmxSync(mask) => return 0x100 | ((mask as u32) << 16),
         };
         k | (wide as u32) << 2
     }

@@ -501,6 +501,10 @@ pub extern "C" fn tcir_ldmxcsr(v: u32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) {
     let ctx = unsafe { ctx_of(st) };
+    if op & 0x100 != 0 {
+        ctx.cpu.fpu.enter_mmx_mask(((op >> 16) & 0xff) as u8);
+        return;
+    }
     let wide = op & 4 != 0;
     // irsimd: fxsave, fxrstor (ir::FpuImage::FxSave, FxRstor).
     match op {

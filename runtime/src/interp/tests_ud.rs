@@ -22,6 +22,7 @@ const HANDLER: u32 = 0x2_0100;
 thread_local! {
     static UD_TO: Cell<Option<u32>> = const { Cell::new(None) };
     static DE_TO: Cell<Option<u32>> = const { Cell::new(None) };
+    static GP_TO: Cell<Option<u32>> = const { Cell::new(None) };
     /// The faults delivered on this thread: the address, and eax and esp at delivery.
     static SEEN: RefCell<Vec<(u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
 }
@@ -47,15 +48,22 @@ fn de_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
     Some(to)
 }
 
-/// A handler for faults raised on this thread until dropped: #UD's, or a divide error's.
-pub(super) struct Handler(bool);
+fn gp_hook(ctx: &mut Context, ip: u32, code: u32) -> Option<u32> {
+    let to = GP_TO.get()?;
+    assert_eq!(code, 0);
+    seen(ctx, ip);
+    Some(to)
+}
+
+/// A handler for faults raised on this thread until dropped: #UD, #DE, or #GP.
+pub(super) struct Handler(u8);
 
 impl Handler {
     pub(super) fn invalid_opcode(to: u32) -> Handler {
         crate::set_illegal_instruction_hook(ud_hook);
         SEEN.with(|s| s.borrow_mut().clear());
         UD_TO.set(Some(to));
-        Handler(true)
+        Handler(0)
     }
 
     // Only tests_step.rs raises one, which the DOS feature sets don't build.
@@ -64,7 +72,14 @@ impl Handler {
         crate::set_divide_error_hook(de_hook);
         SEEN.with(|s| s.borrow_mut().clear());
         DE_TO.set(Some(to));
-        Handler(false)
+        Handler(1)
+    }
+
+    pub(super) fn general_protection(to: u32) -> Handler {
+        crate::set_general_protection_hook(gp_hook);
+        SEEN.with(|s| s.borrow_mut().clear());
+        GP_TO.set(Some(to));
+        Handler(2)
     }
 
     /// The faults delivered so far: (address, eax, esp).
@@ -75,10 +90,10 @@ impl Handler {
 
 impl Drop for Handler {
     fn drop(&mut self) {
-        if self.0 {
-            UD_TO.set(None);
-        } else {
-            DE_TO.set(None);
+        match self.0 {
+            0 => UD_TO.set(None),
+            1 => DE_TO.set(None),
+            _ => GP_TO.set(None),
         }
     }
 }
@@ -168,7 +183,10 @@ fn an_extension_cpuid_does_not_report_is_an_invalid_opcode() {
     // PCLMULQDQ, SSSE3, FMA, SSE4.1, SSE4.2, AES, AVX, F16C.
     const BITS: u32 = 1 << 1 | 1 << 9 | 1 << 12 | 1 << 19 | 1 << 20 | 1 << 25 | 1 << 28 | 1 << 29;
     for sse in [false, true] {
-        assert_eq!(crate::cpuid_leaf(sse, 1)[2] & BITS, 0, "sse {sse}");
+        let ecx = crate::cpuid_leaf(sse, 1)[2];
+        assert_eq!(ecx & BITS, 0, "sse {sse}");
+        // SSE3 (ECX bit 0) matches whether SSE/SSE2/SSE3 is enabled (E7.3).
+        assert_eq!(ecx & 1, u32::from(sse), "sse3 bit for sse {sse}");
     }
     #[cfg(feature = "x64")]
     {
@@ -176,6 +194,7 @@ fn an_extension_cpuid_does_not_report_is_an_invalid_opcode() {
         ctx.cpu64.regs.rax = 1;
         ctx.cpuid64();
         assert_eq!(ctx.cpu64.regs.rcx as u32 & BITS, 0, "64-bit code");
+        assert_eq!(ctx.cpu64.regs.rcx as u32 & 1, 1, "64-bit SSE3");
     }
     // pshufb xmm0, xmm1 (SSSE3); palignr mm0, mm1, 8 (SSSE3); pminsd xmm0, xmm1 (SSE4.1);
     // crc32 eax, ecx (SSE4.2); aesenc xmm0, xmm1; pclmulqdq xmm0, xmm1, 0.
@@ -271,8 +290,12 @@ fn invalid_bytes_without_a_handler_stop_as_before() {
 #[test]
 fn sse_without_xmm_registers_is_an_invalid_opcode() {
     let _serial = serial();
-    // addps xmm0, xmm1; stmxcsr [0x30000]
-    for bytes in [&[0x0f, 0x58, 0xc1][..], &[0x0f, 0xae, 0x1d, 0, 0, 3, 0]] {
+    // addps xmm0, xmm1; stmxcsr [0x30000]; fisttp dword ptr [0x30000] (SSE3)
+    for bytes in [
+        &[0x0f, 0x58, 0xc1][..],
+        &[0x0f, 0xae, 0x1d, 0, 0, 3, 0],
+        &[0xdb, 0x0d, 0, 0, 3, 0],
+    ] {
         let mut ctx = context(bytes);
         ctx.cpu.regs.eax = 6;
         ctx.push32(DONE);
@@ -289,5 +312,47 @@ fn sse_without_xmm_registers_is_an_invalid_opcode() {
         });
         assert!(msg.contains("SSE needs the runtime's x64 feature"), "{msg}");
         assert_eq!(failure, Some(("interp-unimplemented", CODE)));
+    }
+}
+
+/// Unaligned 16-byte SSE/FXSAVE accesses deliver `#GP(0)` to the installed hook with the
+/// faulting instruction's IP and unchanged state, including on the second iteration of a
+/// cached loop (`step_hinted` checks `pre.align16`).
+#[test]
+fn unaligned_sse_and_fxsave_deliver_gp0_to_hook() {
+    let _serial = serial();
+    // Loop: fxsave [eax]; add eax, 4; jmp -8
+    // Iteration 1: eax = 0x30000 (aligned -> succeeds, caches FPU hint).
+    // Iteration 2: eax = 0x30004 (unaligned -> #GP(0) at CODE).
+    let code = &[
+        0x0f, 0xae, 0x00, // fxsave [eax]
+        0x83, 0xc0, 0x04, // add eax, 4
+        0xeb, 0xf8, // jmp CODE
+    ];
+    let mut ctx = context(code);
+    ctx.cpu.regs.eax = 0x30000;
+    ctx.push32(DONE);
+    let esp = ctx.cpu.regs.esp;
+    let h = Handler::general_protection(HANDLER);
+    let r = super::run(&mut ctx, CODE);
+    assert_eq!(h.seen(), [(CODE, 0x30004, esp)]);
+    assert_eq!((r, ctx.cpu.regs.edx), (DONE, 9));
+
+    #[cfg(feature = "x64")]
+    {
+        // Loop: movaps xmm0, [eax]; add eax, 4; jmp -8
+        let code = &[
+            0x0f, 0x28, 0x00, // movaps xmm0, [eax]
+            0x83, 0xc0, 0x04, // add eax, 4
+            0xeb, 0xf8, // jmp CODE
+        ];
+        let mut ctx = context(code);
+        ctx.cpu.regs.eax = 0x30000;
+        ctx.push32(DONE);
+        let esp = ctx.cpu.regs.esp;
+        let h = Handler::general_protection(HANDLER);
+        let r = super::run(&mut ctx, CODE);
+        assert_eq!(h.seen(), [(CODE, 0x30004, esp)]);
+        assert_eq!((r, ctx.cpu.regs.edx), (DONE, 9));
     }
 }

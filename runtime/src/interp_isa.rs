@@ -16,7 +16,9 @@ use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Registe
 
 use super::steppable::{has_xmm, sse_without_xmm};
 use crate::fault::{divide_truncated, set_quotient};
-use crate::fpu::{FPU, ldmxcsr};
+use crate::fpu::FPU;
+#[cfg(feature = "x64")]
+use crate::fpu::ldmxcsr;
 use crate::ops::*;
 #[allow(unused_imports)]
 use crate::sse::*;
@@ -26,6 +28,9 @@ use crate::{Context, Flags};
 pub enum Flow {
     Next,
     Jump(u32),
+    /// A fault delivered to a platform handler (e.g. `#GP(0)`): transfers control to the
+    /// handler and unwinds out of `step_one` (`TrapGo::Unwind`).
+    Fault(u32),
     Call(u32),
     /// 16-bit near/far call in 32-bit code (`66 E8`, `66 FF /2`, `66 9A`, `66 FF /3`):
     /// pushes 2-byte return IP (`next as u16`) instead of 4-byte EIP.
@@ -106,6 +111,48 @@ pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
         panic!("interp: invalid instruction at {ip:#x} ({bytes:02x?})");
     }
     unimplemented(ctx, i, why)
+}
+
+/// A general protection fault `#GP(code)` at `i` (e.g. unaligned 16-byte SSE/FXSAVE access or
+/// reserved MXCSR bits). Delivers via `Context::general_protection` when a hook is installed;
+/// otherwise reports failure and panics.
+#[cold]
+#[inline(never)]
+pub(super) fn gp_fault(ctx: &mut Context, i: &Instruction, code: u32, why: &str) -> u32 {
+    let ip = i.ip32();
+    if let Some(to) = ctx.general_protection(ip, code) {
+        return to;
+    }
+    ctx.dump();
+    crate::note_failure("interp-gp", ip);
+    panic!("#GP({code}): {why} ({:?} at {ip:#x})", i.mnemonic());
+}
+
+/// `#GP(0)` for a misaligned 16-byte SSE/SSE2/SSE3 or `FXSAVE`/`FXRSTOR` memory access.
+#[cold]
+#[inline(never)]
+fn gp_unaligned(ctx: &mut Context, i: &Instruction, addr: u32) -> u32 {
+    gp_fault(
+        ctx,
+        i,
+        0,
+        &format!("unaligned 16-byte memory access at {addr:#x}"),
+    )
+}
+
+/// Whether `i` has a memory operand requiring 16-byte alignment (Intel SDM Vol. 2A/2B: `#GP(0)`
+/// on misaligned 128-bit SSE/SSE2/SSE3 memory operands and `FXSAVE`/`FXRSTOR`; excludes
+/// unaligned `MOVUPS`, `MOVUPD`, `MOVDQU`, `LDDQU`, and `MASKMOVDQU`).
+fn needs_align16(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    match i.mnemonic() {
+        Fxsave | Fxsave64 | Fxrstor | Fxrstor64 => true,
+        Movups | Movupd | Movdqu | Lddqu | Maskmovdqu => false,
+        _ => {
+            i.memory_size().size() == 16
+                && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -548,6 +595,8 @@ pub struct Pre {
     mnemonic: Mnemonic,
     /// A lock prefix or xchg: `locked_step` may run it, with LOCKED set.
     lockish: bool,
+    /// Memory operand requires 16-byte alignment (`#GP(0)` when `ea & 15 != 0`, E7.2).
+    align16: bool,
 }
 
 impl Pre {
@@ -598,6 +647,7 @@ impl Pre {
             mem,
             mnemonic: i.mnemonic(),
             lockish: i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg,
+            align16: needs_align16(i),
         }
     }
 }
@@ -915,8 +965,32 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
             UNKNOWN,
         );
         #[cfg(feature = "x64")]
-        if sse(ctx, i) {
-            return (Flow::Next, SSE);
+        if !crate::exe::has_sse() {
+            return (
+                Flow::Jump(illegal(
+                    ctx,
+                    i,
+                    raises_ud(i).unwrap_or(
+                        "SSE in a program translated without tc --sse, whose cpuid shows none",
+                    ),
+                )),
+                UNKNOWN,
+            );
+        }
+        #[cfg(feature = "x64")]
+        if let Some(why) = raises_ud(i) {
+            return (Flow::Jump(illegal(ctx, i, why)), UNKNOWN);
+        }
+        #[cfg(feature = "x64")]
+        if i.pre.align16 {
+            let a = ea(ctx, i);
+            if a & 15 != 0 {
+                return (Flow::Fault(gp_unaligned(ctx, i, a)), UNKNOWN);
+            }
+        }
+        #[cfg(feature = "x64")]
+        if let Some(flow) = sse(ctx, i) {
+            return (flow, SSE);
         }
     }
     if math(ctx, i) {
@@ -928,8 +1002,17 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     if misc(ctx, i) {
         return (Flow::Next, MISC);
     }
-    if fpu(ctx, i) {
-        return (Flow::Next, FPU);
+    if i.pre.align16 {
+        if let Some(why) = raises_ud(i) {
+            return (Flow::Jump(illegal(ctx, i, why)), UNKNOWN);
+        }
+        let a = ea(ctx, i);
+        if a & 15 != 0 {
+            return (Flow::Fault(gp_unaligned(ctx, i, a)), UNKNOWN);
+        }
+    }
+    if let Some(flow) = fpu(ctx, i) {
+        return (flow, FPU);
     }
     if mmx(ctx, i) {
         return (Flow::Next, MMX);
@@ -954,14 +1037,20 @@ pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Fl
     // declined once (an operand in the VGA window, a shape it doesn't take) a MATH or MISC hint
     // was learned, and taking that hint at an ordinary address would skip the atomic path.
     if h != UNKNOWN && !(i.pre.lockish && crate::interrupt::atomic_locked()) {
+        if i.pre.align16 {
+            let a = ea(ctx, i);
+            if a & 15 != 0 {
+                return Flow::Fault(gp_unaligned(ctx, i, a));
+            }
+        }
         let done = match h {
             CONTROL => control_flow(ctx, i),
             DIVIDE => divide(ctx, i),
-            SSE => sse(ctx, i).then_some(Flow::Next),
+            SSE => sse(ctx, i),
             MATH => math(ctx, i).then_some(Flow::Next),
             STRING => string(ctx, i).then_some(Flow::Next),
             MISC => misc(ctx, i).then_some(Flow::Next),
-            FPU => fpu(ctx, i).then_some(Flow::Next),
+            FPU => fpu(ctx, i),
             MMX => mmx(ctx, i).then_some(Flow::Next),
             _ => None,
         };
@@ -2062,8 +2151,10 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 set(ctx, i, 0, index);
             }
         }
-        // tzcnt (BMI1): trailing zeros, the operand's width for 0; CF for a 0 source, ZF for a 0
-        // result (as tc's codegen/misc.rs).
+        // tzcnt (BMI1, F3 0F BC): trailing zeros, the operand's width for 0; CF for a 0 source,
+        // ZF for a 0 result (as tc's codegen/misc.rs and jit front.rs). Deliberately kept as
+        // BMI1 TZCNT even though cpuid leaf 0 max leaf is 1 (BMI1 = 0): Wine's d3d9 tests emit
+        // tzcnt without a BMI1 CPUID check (commit 0f5c42ed9; tests::tzcnt, tc_bit_scans).
         Tzcnt => {
             let size = size_of(i, 0) * 8;
             let v = get(ctx, i, 1);
@@ -2351,7 +2442,7 @@ fn fpu_store_int(ctx: &mut Context, i: &Dec, v: i64) {
     }
 }
 
-fn fpu(ctx: &mut Context, i: &Dec) -> bool {
+fn fpu(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     use Mnemonic::*;
     let m = i.mnemonic();
     let st0 = |ctx: &Context| ctx.cpu.fpu.get(0);
@@ -2635,6 +2726,15 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         }
         Fxrstor | Fxrstor64 => {
             let a = ea(ctx, i);
+            let mxcsr = ctx.memory.read::<u32>(a.wrapping_add(24));
+            if mxcsr & 0xffff_0000 != 0 {
+                return Some(Flow::Fault(gp_fault(
+                    ctx,
+                    i,
+                    0,
+                    &format!("reserved MXCSR bits {mxcsr:#x}"),
+                )));
+            }
             ctx.fxrstor(a);
         }
         Fnstcw => {
@@ -2651,9 +2751,9 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             let v = st0(ctx).atan2(t);
             ctx.cpu.fpu.set(0, v);
         }
-        _ => return false,
+        _ => return None,
     }
-    true
+    Some(Flow::Next)
 }
 
 // ---- MMX, and the SSE2 integer forms on XMM registers (tc mmx.rs).
@@ -2884,7 +2984,10 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
             mset(ctx, i, 0, v);
         }
         // femms (0f 0e, AMD 3DNow!): emms, but for leaving the registers' contents undefined.
-        Emms | Femms => {}
+        Emms | Femms => {
+            ctx.cpu.fpu.emms();
+            return true;
+        }
         Pshufw => {
             let v = pshufw(mget(ctx, i, 1), i.immediate8());
             mset(ctx, i, 0, v);
@@ -2912,6 +3015,7 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
                 xmm_reg(ctx, i.op_register(2)),
             );
             do_maskmov(ctx, i, v, mask, 16);
+            return true;
         }
         #[cfg(feature = "x64")]
         Movdq2q => {
@@ -2930,7 +3034,11 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
                 OpKind::Register => xmm_reg(ctx, i.op1_register()) as u64,
                 _ => get_mem64(ctx, i),
             };
-            let v = m64(cvtps2pi(src, m == Cvtps2pi));
+            let v = m64(if m == Cvtps2pi {
+                cvtps2pi_mxcsr(src, ctx.cpu.mxcsr)
+            } else {
+                cvtps2pi(src, false)
+            });
             mset(ctx, i, 0, v);
         }
         // The SSE2 forms between doubles and an MMX register (66 0f 2a, 66 0f 2d, 66 0f 2c):
@@ -2947,7 +3055,7 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
         Cvtpd2pi | Cvttpd2pi => {
             let src = xget(ctx, i, 1);
             let v = if m == Cvtpd2pi {
-                cvtpd2dq(src)
+                cvtpd2dq_mxcsr(src, ctx.cpu.mxcsr)
             } else {
                 cvttpd2dq(src)
             };
@@ -3004,6 +3112,16 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
             };
             mset(ctx, i, 0, v);
         }
+    }
+    // Intel SDM Vol. 1 §9.6: any MMX instruction referencing an MMX register transitions x87 to
+    // MMX state (TOP = 0, all 8 tags valid; written MMX slot gets 0xffff exponent in images).
+    let uses_mmx = (0..i.op_count())
+        .any(|n| i.op_kind(n) == OpKind::Register && mm_index(i.op_register(n)).is_some());
+    if uses_mmx {
+        let written = (i.op0_kind() == OpKind::Register)
+            .then(|| mm_index(i.op0_register()))
+            .flatten();
+        ctx.cpu.fpu.enter_mmx(written);
     }
     true
 }
@@ -3084,17 +3202,17 @@ fn xset_scalar(ctx: &mut Context, i: &Dec, double: bool, v: f64) {
 }
 
 #[cfg(not(feature = "x64"))]
-fn sse(ctx: &mut Context, i: &Dec) -> bool {
+fn sse(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     unimplemented(ctx, i, NO_SSE)
 }
 
 #[cfg(not(feature = "x64"))]
 fn xmm_int(ctx: &mut Context, i: &Dec) -> bool {
-    sse(ctx, i)
+    unimplemented(ctx, i, NO_SSE)
 }
 
 #[cfg(feature = "x64")]
-fn sse(ctx: &mut Context, i: &Dec) -> bool {
+fn sse(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     use Mnemonic::*;
     let m = i.mnemonic();
     let is_xmm = |n: u32| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm();
@@ -3272,9 +3390,13 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
             xset_scalar(ctx, i, double, v);
         }
         Cvttss2si | Cvttsd2si | Cvtss2si | Cvtsd2si => {
-            let round = matches!(m, Cvtss2si | Cvtsd2si);
             let v = xscalar(ctx, i, 1, double);
-            set(ctx, i, 0, cvt_i32(v, round));
+            let res = if matches!(m, Cvtss2si | Cvtsd2si) {
+                cvt_i32_mxcsr(v, ctx.cpu.mxcsr)
+            } else {
+                cvt_i32(v, false)
+            };
+            set(ctx, i, 0, res);
         }
         Cvtss2sd => {
             let v = xscalar(ctx, i, 1, false);
@@ -3336,23 +3458,23 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
         Sqrtps | Sqrtpd | Rcpps | Rsqrtps | Cvtps2pd | Cvtpd2ps | Cvtdq2ps | Cvttps2dq
         | Cvtps2dq | Cvtdq2pd | Cvttpd2dq | Cvtpd2dq | Movsldup | Movshdup => {
             let v = xget(ctx, i, 1);
-            let f: fn(u128) -> u128 = match m {
-                Sqrtps => sqrtps,
-                Sqrtpd => sqrtpd,
-                Rcpps => rcpps,
-                Rsqrtps => rsqrtps,
-                Cvtps2pd => cvtps2pd,
-                Cvtpd2ps => cvtpd2ps,
-                Cvtdq2ps => cvtdq2ps,
-                Cvttps2dq => cvttps2dq,
-                Cvtps2dq => cvtps2dq,
-                Cvtdq2pd => cvtdq2pd,
-                Cvttpd2dq => cvttpd2dq,
-                Cvtpd2dq => cvtpd2dq,
-                Movsldup => movsldup,
-                _ => movshdup,
+            let r = match m {
+                Sqrtps => sqrtps(v),
+                Sqrtpd => sqrtpd(v),
+                Rcpps => rcpps(v),
+                Rsqrtps => rsqrtps(v),
+                Cvtps2pd => cvtps2pd(v),
+                Cvtpd2ps => cvtpd2ps(v),
+                Cvtdq2ps => cvtdq2ps(v),
+                Cvttps2dq => cvttps2dq(v),
+                Cvtps2dq => cvtps2dq_mxcsr(v, ctx.cpu.mxcsr),
+                Cvtdq2pd => cvtdq2pd(v),
+                Cvttpd2dq => cvttpd2dq(v),
+                Cvtpd2dq => cvtpd2dq_mxcsr(v, ctx.cpu.mxcsr),
+                Movsldup => movsldup(v),
+                _ => movshdup(v),
             };
-            xmm_set_reg(ctx, i.op0_register(), f(v));
+            xmm_set_reg(ctx, i.op0_register(), r);
         }
         Shufps | Shufpd | Cmpps | Cmppd => {
             let (a, b) = (xget(ctx, i, 0), xget(ctx, i, 1));
@@ -3391,7 +3513,7 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                 let v = if high { (x >> 64) as u64 } else { x as u64 };
                 let a = ea(ctx, i);
                 ctx.memory.write::<u64>(a, v);
-                return true;
+                return Some(Flow::Next);
             }
             let d = xmm_reg(ctx, i.op0_register());
             let s = xget(ctx, i, 1);
@@ -3409,16 +3531,24 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
         }
         Stmxcsr => {
             let a = ea(ctx, i);
-            ctx.memory.write::<u32>(a, 0x1f80);
+            ctx.memory.write::<u32>(a, ctx.cpu.mxcsr);
         }
-        // Not modelled: a value other than 0x1f80 is reported (runtime fpu.rs ldmxcsr).
         Ldmxcsr => {
             let v = get(ctx, i, 0);
+            if v & 0xffff_0000 != 0 {
+                return Some(Flow::Fault(gp_fault(
+                    ctx,
+                    i,
+                    0,
+                    &format!("reserved MXCSR bits {v:#x}"),
+                )));
+            }
+            ctx.cpu.mxcsr = v;
             ldmxcsr(v);
         }
-        _ => return false,
+        _ => return None,
     }
-    true
+    Some(Flow::Next)
 }
 
 /// The SSE2 integer forms of the MMX instructions, on XMM registers (tc mmx.rs, wide).

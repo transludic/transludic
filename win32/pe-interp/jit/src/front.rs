@@ -987,6 +987,11 @@ struct Fe<'a> {
     xmm: [Option<V>; 64],
     /// The vector registers the lowered code used (bit r: register r, as `xmm`).
     xmm_used: u32,
+    /// Compile-time MMX-mode tracking within a block so cold `fnsave`/`fnstenv`/`fxsave`
+    /// images match the interpreter's x87/MMX tag and exponent transitions (E7.1) without
+    /// emitting any IR on hot MMX instructions.
+    mmx_mode: bool,
+    mmx_dirty: u8,
     /// The region's x87 mode (ir::X87Mode): not Generic, the block checks it (`mode_guard`).
     mode: X87Mode,
     /// The control word may have changed since the block's start or its last check (a fldcw, a
@@ -1022,6 +1027,8 @@ impl<'a> Fe<'a> {
             stores: Vec::new(),
             xmm: [None; 64],
             xmm_used: 0,
+            mmx_mode: false,
+            mmx_dirty: 0,
             mode,
             dirty: false,
             unnoted,
@@ -3521,6 +3528,8 @@ impl<'a> Fe<'a> {
                 self.emit(Op::StoreState(S_FCC, z));
                 let e = self.c(8);
                 self.emit(Op::StoreState(S_FTOP, e));
+                self.mmx_mode = false;
+                self.mmx_dirty = 0;
             }
             // `ffree st(i)` marks slot i empty without modifying TOP. `lower_fn` admits `fincstp`
             // only right after `ffree st(0)`, where the pair is a pop that also clears C1.
@@ -3613,7 +3622,18 @@ impl<'a> Fe<'a> {
                     _ => FpuImage::Rstor(wide),
                 };
                 let a0 = a(self, 0);
+                if self.mmx_mode && matches!(k, FpuImage::Save(_) | FpuImage::Stenv(_)) {
+                    let z = self.c(0);
+                    self.emit(Op::FpuImage(FpuImage::MmxSync(self.mmx_dirty), z));
+                }
                 self.emit(Op::FpuImage(k, a0));
+                if matches!(
+                    k,
+                    FpuImage::Save(_) | FpuImage::Rstor(_) | FpuImage::Ldenv(_)
+                ) {
+                    self.mmx_mode = false;
+                    self.mmx_dirty = 0;
+                }
                 self.mem.clear();
                 // frstor rewrites the eight MMX registers from the image's (runtime fpu.rs
                 // load_stack): what the front end holds of them (lanes 32-63) goes (issue 2881).
@@ -3629,12 +3649,18 @@ impl<'a> Fe<'a> {
             // xmm registers: what the front end holds of them goes.
             Fxsave_m512byte => {
                 let a0 = a(self, 0);
+                if self.mmx_mode {
+                    let z = self.c(0);
+                    self.emit(Op::FpuImage(FpuImage::MmxSync(self.mmx_dirty), z));
+                }
                 self.emit(Op::FpuImage(FpuImage::FxSave, a0));
                 self.mem.clear();
             }
             Fxrstor_m512byte => {
                 let a0 = a(self, 0);
                 self.emit(Op::FpuImage(FpuImage::FxRstor, a0));
+                self.mmx_mode = false;
+                self.mmx_dirty = 0;
                 self.mem.clear();
                 self.xmm = [None; 64];
             }
@@ -5109,6 +5135,14 @@ impl<'a> Fe<'a> {
                     self.ea(i)
                 }
             });
+        let uses_mmx =
+            (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_mm());
+        if uses_mmx {
+            self.mmx_mode = true;
+            if i.op0_kind() == OpKind::Register && i.op0_register().is_mm() {
+                self.mmx_dirty |= 1u8 << (i.op0_register() as u8 - Register::MM0 as u8);
+            }
+        }
         match m {
             // Before is_sse: the string movsd and cmpsd share the SSE mnemonics.
             _ if is_string(i) => self.string_step(i),
@@ -6145,7 +6179,11 @@ impl<'a> Fe<'a> {
             // leaving the registers' contents undefined); mfence a fence where Rust mode emits
             // one. Our cpuid reports no 3DNow!, so only code that doesn't ask reaches a femms
             // (tc codegen/mmx.rs).
-            Sfence | Lfence | Emms | Femms => {}
+            Sfence | Lfence => {}
+            Emms | Femms => {
+                self.mmx_mode = false;
+                self.mmx_dirty = 0;
+            }
             Mfence => {
                 if self.f.atomics {
                     // A load after the fence reads memory, not a store from before it: another
