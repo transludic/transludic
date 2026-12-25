@@ -366,27 +366,24 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
             2 => "ec_pos".to_string(),
             3 => "vec4f(reflect(ffp_normalize(ec_pos.xyz), normal), 1.0)".to_string(),
             4 => {
+                let expr = if k.rhw {
+                    "sm".to_string()
+                } else {
+                    format!("{} * sm", mat4(vs::TEXMAT + 4 * i as u32))
+                };
                 let _ = writeln!(
                     s,
-                    "    {{ let r = reflect(ffp_normalize(ec_pos.xyz), normal); let m = 2.0 * length(vec3f(r.xy, r.z + 1.0)); o.t{i} = vec4f(r.xy / m + 0.5, 0.0, 1.0); }}"
+                    "    {{ let r = reflect(ffp_normalize(ec_pos.xyz), normal); let m = 2.0 * length(vec3f(r.xy, r.z + 1.0)); let sm = vec4f(r.xy / m + 0.5, 0.0, 1.0); o.t{i} = {expr}; }}"
                 );
                 continue;
             }
-            _ if set < k.tex_sets as usize => {
-                if k.tex_transform[i] >= 2 && !k.rhw {
-                    match k.tex_dims[set] {
-                        1 => format!("vec4f(a_tex{set}.x, 1.0, 0.0, 0.0)"),
-                        2 => format!("vec4f(a_tex{set}.xy, 1.0, 0.0)"),
-                        3 => format!("vec4f(a_tex{set}.xyz, 1.0)"),
-                        _ => format!("a_tex{set}"),
-                    }
-                } else {
-                    format!("a_tex{set}")
-                }
+            _ if set < k.tex_sets as usize && k.tex_dims.get(set).copied().unwrap_or(0) > 0 => {
+                format!("a_tex{set}")
             }
-            _ => "vec4f(0.0, 0.0, 0.0, 1.0)".to_string(),
+            _ if k.rhw => "vec4f(0.0, 0.0, 0.0, 1.0)".to_string(),
+            _ => "vec4f(0.0)".to_string(),
         };
-        if k.tex_transform[i] >= 2 && !k.rhw {
+        if !k.rhw {
             let _ = writeln!(
                 s,
                 "    o.t{i} = {} * {coord};",
@@ -566,18 +563,25 @@ pub fn fragment(k: &PsKey) -> String {
             ) {
             let b = (i - 1) as u32;
             let m = p(ps::BUMPENV + b);
-            format!("vec4f({tc}.xy + mat2x2f({m}.xy, {m}.zw) * tex{b}.xy, {tc}.zw)")
+            if st.projected != 0 {
+                format!("vec4f({tc}.xy + (mat2x2f({m}.xy, {m}.zw) * tex{b}.xy) * {tc}.w, {tc}.zw)")
+            } else {
+                format!("vec4f({tc}.xy + mat2x2f({m}.xy, {m}.zw) * tex{b}.xy, {tc}.zw)")
+            }
         } else {
             tc
         };
         let (t, sm) = (format!("T{i}"), format!("S{i}"));
-        let uv = match (st.tex_type, st.projected) {
-            (0, 2) => format!("({coord}).xy / ({coord}).y"),
-            (0, 3) => format!("({coord}).xy / ({coord}).z"),
-            (0, 4) => format!("({coord}).xy / ({coord}).w"),
-            (0, _) => format!("({coord}).xy"),
-            (_, p) if p != 0 => format!("({coord}).xyz / ({coord}).w"),
-            _ => format!("({coord}).xyz"),
+        let uv = match (st.tex_type, st.projected != 0) {
+            (0, true) => {
+                format!("select(vec2f(0.0), ({coord}).xy / ({coord}).w, ({coord}).w != 0.0)")
+            }
+            (0, false) => format!("({coord}).xy"),
+            (1, _) => format!("({coord}).xyz"),
+            (_, true) => {
+                format!("select(vec3f(0.0), ({coord}).xyz / ({coord}).w, ({coord}).w != 0.0)")
+            }
+            (_, false) => format!("({coord}).xyz"),
         };
         let arr = if st.tex_type == 0 && st.fixup & wgsl::ARRAYED != 0 {
             format!(", {}", wgsl::layer(i as u16, ps::LAYERS))
@@ -687,7 +691,6 @@ mod tests {
         k.lights[0] = 3;
         k.lights[1] = 2;
         k.tex_dims[0] = 2;
-        k.tex_transform[0] = 2;
         let inp = Inputs {
             present: 1 << attr::POSITION
                 | 1 << attr::NORMAL

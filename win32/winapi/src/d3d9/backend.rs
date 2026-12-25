@@ -2147,7 +2147,7 @@ impl Backend {
             }
             let ttff = t[tss::TEXTURETRANSFORMFLAGS];
             if ttff & 0x100 != 0 {
-                s.projected = (ttff & 0xff).clamp(2, 4) as u8;
+                s.projected = 1;
             }
             k.stages[i] = s;
             n += 1;
@@ -2183,7 +2183,7 @@ impl Backend {
                     k.tex_dims[i as usize] = match e.ty {
                         0 => 1,
                         1 | 6 | 9 | 11 | 15 => 2,
-                        2 => 3,
+                        2 | 13 | 14 => 3,
                         _ => 4,
                     };
                 }
@@ -2233,7 +2233,6 @@ impl Backend {
                 _ => 0,
             };
             k.texgen[i] = (mode << 4) | (tci & 7) as u8;
-            k.tex_transform[i] = (t[tss::TEXTURETRANSFORMFLAGS] & 0xff) as u8;
         }
         if r[rs::FOGENABLE] != 0 {
             k.fog_coord =
@@ -2248,6 +2247,29 @@ impl Backend {
             k.range_fog = r[rs::RANGEFOGENABLE] != 0;
         }
         k
+    }
+
+    // Wine: dlls/wined3d/utils.c get_texture_matrix
+    pub(super) fn stage_texture_matrix(st: &State, k: &ffp::VsKey, stage: usize) -> [f32; 16] {
+        let ident = super::IDENTITY;
+        let raw = st
+            .transforms
+            .get(&(16u32.wrapping_add(stage as u32)))
+            .copied()
+            .unwrap_or(ident);
+        let Some(t) = st.stage_states.get(stage) else {
+            return ident;
+        };
+        let flags = t[tss::TEXTURETRANSFORMFLAGS];
+        let tci = t[tss::TEXCOORDINDEX];
+        let generated = (tci & 0xffff_0000) != 0;
+        let attrib_count = if generated {
+            3
+        } else {
+            let idx = (tci & 7) as usize;
+            k.tex_dims.get(idx).copied().unwrap_or(0)
+        };
+        ffp::compute_texture_matrix(&raw, flags, attrib_count)
     }
 
     /// Upload the vertex attributes a draw uses; returns false if it can't be drawn.
@@ -3068,7 +3090,7 @@ impl Backend {
                 self.set(key, "u_normalmat", 13, &fw(&normal_matrix(&wv)));
                 let mut tm = Vec::new();
                 for i in 0..8 {
-                    tm.extend(fw(&st.transforms.get(&(16 + i)).copied().unwrap_or(ident)));
+                    tm.extend(fw(&Self::stage_texture_matrix(st, &k, i)));
                 }
                 self.set(key, "u_texmat", 14, &tm);
                 self.set(

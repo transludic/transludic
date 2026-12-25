@@ -10760,6 +10760,8 @@ mod tests_shader_decl_validation;
 #[cfg(test)]
 mod tests_shader_fixes;
 #[cfg(test)]
+mod tests_texcoord_transform;
+#[cfg(test)]
 mod tests_trace_frames;
 
 #[cfg(test)]

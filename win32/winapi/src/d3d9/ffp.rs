@@ -117,9 +117,6 @@ pub struct VsKey {
     /// Per stage: D3DTSS_TEXCOORDINDEX (generation mode << 16 folded to bits 4-7, set index in
     /// bits 0-3).
     pub texgen: [u8; 8],
-    /// Per stage: D3DTSS_TEXTURETRANSFORMFLAGS count (0: no transform) | 0x100 projected... as
-    /// the count only (projection is the pixel side's).
-    pub tex_transform: [u8; 8],
     /// Vertex fog: 0 none, 1 linear, 2 exp, 3 exp2 (on eye depth), 4 the specular alpha (fog
     /// factor of pretransformed vertices, or FOGVERTEXMODE none), 5 the eye depth itself (for
     /// table fog, which the pixel side computes).
@@ -142,7 +139,7 @@ pub struct Stage {
     pub temp: bool,
     /// Texture type: 0 2D, 1 cube, 2 volume.
     pub tex_type: u8,
-    /// D3DTTFF_PROJECTED: the coordinate component to divide by (2, 3 or 4), 0 for none.
+    /// D3DTTFF_PROJECTED: non-zero when projected (the vertex stage places the divisor in W).
     pub projected: u8,
     /// How the shader completes the texture's channels (format::Fixup::code).
     pub fixup: u8,
@@ -163,6 +160,71 @@ pub struct PsKey {
     /// key's range (State::color_key). Wine: wined3d_ffp_get_fs_settings color_key_enabled,
     /// glsl_shader.c shader_glsl_generate_colour_key_test.
     pub color_key: bool,
+}
+
+// Wine: dlls/wined3d/utils.c compute_texture_matrix
+/// Effective 4x4 row-major texture matrix for FFP stage `flags` (`D3DTSS_TEXTURETRANSFORMFLAGS`)
+/// and input attribute component count `attrib_count` (0..=4; 3 for generated coordinates).
+pub fn compute_texture_matrix(raw: &[f32; 16], flags: u32, attrib_count: u8) -> [f32; 16] {
+    const D3DTTFF_PROJECTED: u32 = 0x100;
+    let count = flags & !D3DTTFF_PROJECTED;
+    let projected = flags & D3DTTFF_PROJECTED != 0;
+    if !(2..=4).contains(&count) {
+        let mut m = super::IDENTITY;
+        if attrib_count < 4 {
+            m[15] = 0.0;
+        }
+        if projected {
+            match attrib_count {
+                1 => m[3] = 1.0,
+                2 => m[7] = 1.0,
+                3 => m[11] = 1.0,
+                _ => {}
+            }
+        }
+        return m;
+    }
+    let mut m = *raw;
+    // GL/WGPU pads attributes with < 4 components as (..., 0, 0, 1), whereas D3D FFP texture
+    // transforms treat them as having 1.0 in the first unused component and 0.0 after.
+    if attrib_count == 1 {
+        m[12] = m[4];
+        m[13] = m[5];
+        m[14] = m[6];
+        m[15] = m[7];
+    } else if attrib_count == 2 {
+        m[12] = m[8];
+        m[13] = m[9];
+        m[14] = m[10];
+        m[15] = m[11];
+    }
+    if count < 4 {
+        m[3] = 0.0;
+        m[7] = 0.0;
+        m[11] = 0.0;
+        m[15] = 0.0;
+    }
+    if count < 3 {
+        m[2] = 0.0;
+        m[6] = 0.0;
+        m[10] = 0.0;
+        m[14] = 0.0;
+    }
+    // Projected sampling in the fragment stage always divides by W: copy the divisor column.
+    if projected {
+        if count == 2 {
+            m[3] = m[1];
+            m[7] = m[5];
+            m[11] = m[9];
+            m[15] = m[13];
+        } else if count == 3 {
+            m[3] = m[2];
+            m[7] = m[6];
+            m[11] = m[10];
+            m[15] = m[14];
+        }
+    }
+    m
 }
 
 // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_mcs (lines 9001-9015) (LGPL-2.1-or-later)
@@ -370,30 +432,24 @@ void main() {
             2 => "ec_pos".to_string(),
             3 => "vec4(reflect(ffp_normalize(ec_pos.xyz), normal), 1.0)".to_string(),
             4 => {
+                let expr = if k.rhw {
+                    "sm".to_string()
+                } else {
+                    format!("u_texmat[{i}] * sm")
+                };
                 let _ = writeln!(
                     s,
-                    "    {{ vec3 r = reflect(ffp_normalize(ec_pos.xyz), normal); float m = 2.0 * length(vec3(r.xy, r.z + 1.0)); d3d_t{i} = vec4(r.xy / m + 0.5, 0.0, 1.0); }}"
+                    "    {{ vec3 r = reflect(ffp_normalize(ec_pos.xyz), normal); float m = 2.0 * length(vec3(r.xy, r.z + 1.0)); vec4 sm = vec4(r.xy / m + 0.5, 0.0, 1.0); d3d_t{i} = {expr}; }}"
                 );
                 continue;
             }
-            _ if set < k.tex_sets as usize => {
-                // Direct3D pads a coordinate with 1 after its last component, then zeros,
-                // only when a texture matrix transform (COUNT2..=COUNT4, non-RHW) runs
-                // (Wine: dlls/d3d9/tests/visual.c:29055).
-                if k.tex_transform[i] >= 2 && !k.rhw {
-                    match k.tex_dims[set] {
-                        1 => format!("vec4(a_tex{set}.x, 1.0, 0.0, 0.0)"),
-                        2 => format!("vec4(a_tex{set}.xy, 1.0, 0.0)"),
-                        3 => format!("vec4(a_tex{set}.xyz, 1.0)"),
-                        _ => format!("a_tex{set}"),
-                    }
-                } else {
-                    format!("a_tex{set}")
-                }
+            _ if set < k.tex_sets as usize && k.tex_dims.get(set).copied().unwrap_or(0) > 0 => {
+                format!("a_tex{set}")
             }
-            _ => "vec4(0.0, 0.0, 0.0, 1.0)".to_string(),
+            _ if k.rhw => "vec4(0.0, 0.0, 0.0, 1.0)".to_string(),
+            _ => "vec4(0.0)".to_string(),
         };
-        if k.tex_transform[i] >= 2 && !k.rhw {
+        if !k.rhw {
             let _ = writeln!(s, "    d3d_t{i} = u_texmat[{i}] * {coord};");
         } else {
             let _ = writeln!(s, "    d3d_t{i} = {coord};");
@@ -591,19 +647,30 @@ pub fn fragment(k: &PsKey) -> String {
                 top::BUMPENVMAP | top::BUMPENVMAPLUMINANCE
             ) {
             let b = i - 1;
-            format!(
-                "vec4({tc}.xy + mat2(u_bumpenv[{b}].xy, u_bumpenv[{b}].zw) * tex{b}.xy, {tc}.zw)"
-            )
+            if st.projected != 0 {
+                format!(
+                    "vec4({tc}.xy + (mat2(u_bumpenv[{b}].xy, u_bumpenv[{b}].zw) * tex{b}.xy) * {tc}.w, {tc}.zw)"
+                )
+            } else {
+                format!(
+                    "vec4({tc}.xy + mat2(u_bumpenv[{b}].xy, u_bumpenv[{b}].zw) * tex{b}.xy, {tc}.zw)"
+                )
+            }
         } else {
             tc
         };
-        let lookup = match (st.tex_type, st.projected) {
-            (0, 2) => format!("texture(s{i}, ({coord}).xy / ({coord}).y)"),
-            (0, 3) => format!("textureProj(s{i}, ({coord}).xyz)"),
-            (0, 4) => format!("textureProj(s{i}, ({coord}).xyw)"),
-            (0, _) => format!("texture(s{i}, ({coord}).xy)"),
-            (_, p) if p != 0 => format!("texture(s{i}, ({coord}).xyz / ({coord}).w)"),
-            _ => format!("texture(s{i}, ({coord}).xyz)"),
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader:
+        // projected sampling divides by W (cube textures are never projected).
+        let lookup = match (st.tex_type, st.projected != 0) {
+            (0, true) => format!(
+                "texture(s{i}, (({coord}).w != 0.0 ? ({coord}).xy / ({coord}).w : vec2(0.0)))"
+            ),
+            (0, false) => format!("texture(s{i}, ({coord}).xy)"),
+            (1, _) => format!("texture(s{i}, ({coord}).xyz)"),
+            (_, true) => format!(
+                "texture(s{i}, (({coord}).w != 0.0 ? ({coord}).xyz / ({coord}).w : vec3(0.0)))"
+            ),
+            (_, false) => format!("texture(s{i}, ({coord}).xyz)"),
         };
         let lookup = super::format::fixup_glsl(st.fixup, &lookup);
         let _ = writeln!(s, "    vec4 tex{i} = {lookup};");

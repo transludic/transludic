@@ -631,9 +631,14 @@ impl Gen<'_> {
         let slot = n + self.slot_base;
         let (t, s) = (format!("T{slot}"), format!("S{slot}"));
         let uv = match (ty, project) {
-            (0, true) => format!("(({coord}).xy / ({coord}).w)"),
+            (0, true) => {
+                format!("select(vec2f(0.0), ({coord}).xy / ({coord}).w, ({coord}).w != 0.0)")
+            }
             (0, false) => format!("({coord}).xy"),
-            (_, true) => format!("(({coord}).xyz / ({coord}).w)"),
+            (1, _) => format!("({coord}).xyz"),
+            (_, true) => {
+                format!("select(vec3f(0.0), ({coord}).xyz / ({coord}).w, ({coord}).w != 0.0)")
+            }
             (_, false) => format!("({coord}).xyz"),
         };
         let arr = if ty == 0 && self.ps_key.fixups[n as usize & 15] & ARRAYED != 0 {

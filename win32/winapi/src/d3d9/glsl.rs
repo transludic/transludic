@@ -519,10 +519,16 @@ impl Gen<'_> {
         let ty = self.ps_key.tex_types[n as usize & 15];
         let s = format!("s{n}");
         let e = match (ty, project, bias) {
-            (0, true, _) => format!("textureProj({s}, ({coord}).xyw)"),
+            (0, true, _) => format!(
+                "texture({s}, (({coord}).w != 0.0 ? ({coord}).xy / ({coord}).w : vec2(0.0)))"
+            ),
             (0, false, Some(b)) => format!("texture({s}, ({coord}).xy, {b})"),
             (0, false, None) => format!("texture({s}, ({coord}).xy)"),
-            (_, true, _) => format!("texture({s}, ({coord}).xyz / ({coord}).w)"),
+            (1, _, Some(b)) => format!("texture({s}, ({coord}).xyz, {b})"),
+            (1, _, None) => format!("texture({s}, ({coord}).xyz)"),
+            (_, true, _) => format!(
+                "texture({s}, (({coord}).w != 0.0 ? ({coord}).xyz / ({coord}).w : vec3(0.0)))"
+            ),
             (_, false, Some(b)) => format!("texture({s}, ({coord}).xyz, {b})"),
             (_, false, None) => format!("texture({s}, ({coord}).xyz)"),
         };
@@ -1561,7 +1567,12 @@ pub(super) mod tests {
         let sh = parse(&t).unwrap();
         let g = pixel(&sh, PsKey::default()).unwrap().glsl;
         assert!(g.contains("r0.xyz = (d3d_t0).xyz;"), "{g}");
-        assert!(g.contains("r1 = (textureProj(s1, (d3d_t1).xyw));"), "{g}");
+        assert!(
+            g.contains(
+                "r1 = (texture(s1, ((d3d_t1).w != 0.0 ? (d3d_t1).xy / (d3d_t1).w : vec2(0.0))));"
+            ),
+            "{g}"
+        );
         assert!(g.contains("r2 = (texture(s2, (r0).xy));"), "{g}");
         assert!(g.contains("vec4(greaterThan(r1, vec4(0.5)))"), "{g}");
     }

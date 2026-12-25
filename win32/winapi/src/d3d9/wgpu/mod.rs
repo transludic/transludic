@@ -2641,7 +2641,7 @@ impl Gpu {
                     0,
                 ];
                 for i in 0..8u32 {
-                    let t = st.transforms.get(&(16 + i)).copied().unwrap_or(ident);
+                    let t = gl::Backend::stage_texture_matrix(st, &k, i as usize);
                     mat(&mut b, vs::TEXMAT + 4 * i, &t);
                 }
                 if size >= vs::LIT_SIZE && k.lighting {
