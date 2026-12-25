@@ -13,9 +13,12 @@ const E_INVALIDARG: u32 = 0x8007_0057;
 const VAR_TIMEVALUEONLY: u32 = 0x0001;
 const VAR_DATEVALUEONLY: u32 = 0x0002;
 
-const DATE_MIN_I32: i32 = -657_434;
 const DATE_MIN: f64 = -657_434.0;
 const DATE_MAX: f64 = 2_958_465.0;
+/// Days between OLE epoch (1899-12-30) and Unix epoch (1970-01-01).
+const OLE_TO_UNIX_DAYS: i32 = 25_569;
+/// Days between civil epoch 0000-03-01 and Unix epoch 1970-01-01 (Hinnant civil calendar).
+const CIVIL_TO_UNIX_DAYS: i32 = 719_468;
 
 const DAYS_IN_MONTH: [i32; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const CUMULATIVE_DAYS: [u16; 13] = [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
@@ -39,7 +42,7 @@ pub(super) struct UDate {
 }
 
 fn is_leap_year(y: i32) -> bool {
-    (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0))
+    (y.wrapping_rem(4) == 0) && ((y.wrapping_rem(100) != 0) || (y.wrapping_rem(400) == 0))
 }
 
 fn days_in_month(year: i32, month: i32) -> i32 {
@@ -53,38 +56,76 @@ fn days_in_month(year: i32, month: i32) -> i32 {
     }
 }
 
-fn julian_from_date(date_in: i32) -> i32 {
-    date_in.wrapping_sub(DATE_MIN_I32).wrapping_add(1_757_585)
+/// Convert an OLE day count (days since 1899-12-30) to Gregorian `(year, month, day)` using
+/// Howard Hinnant's proleptic Gregorian civil calendar conversion.
+fn civil_from_ole_days(ole_days: i32) -> (u16, u16, u16) {
+    let z = ole_days
+        .wrapping_sub(OLE_TO_UNIX_DAYS)
+        .wrapping_add(CIVIL_TO_UNIX_DAYS);
+    let era = if z >= 0 {
+        z.wrapping_div(146_097)
+    } else {
+        z.wrapping_sub(146_096).wrapping_div(146_097)
+    };
+    let doe = z.wrapping_sub(era.wrapping_mul(146_097));
+    let yoe = doe
+        .wrapping_sub(doe.wrapping_div(1_460))
+        .wrapping_add(doe.wrapping_div(36_524))
+        .wrapping_sub(doe.wrapping_div(146_096))
+        .wrapping_div(365);
+    let y = yoe.wrapping_add(era.wrapping_mul(400));
+    let doy = doe.wrapping_sub(
+        yoe.wrapping_mul(365)
+            .wrapping_add(yoe.wrapping_div(4))
+            .wrapping_sub(yoe.wrapping_div(100)),
+    );
+    let mp = doy.wrapping_mul(5).wrapping_add(2).wrapping_div(153);
+    let d = doy
+        .wrapping_sub(mp.wrapping_mul(153).wrapping_add(2).wrapping_div(5))
+        .wrapping_add(1);
+    let m = if mp < 10 {
+        mp.wrapping_add(3)
+    } else {
+        mp.wrapping_sub(9)
+    };
+    let year = if m <= 2 { y.wrapping_add(1) } else { y };
+    (year as u16, m as u16, d as u16)
 }
 
-fn date_from_julian(julian: i32) -> i32 {
-    julian.wrapping_sub(1_757_585).wrapping_add(DATE_MIN_I32)
-}
-
-/// Convert a Julian day number to Gregorian `(year, month, day)`.
-// Wine: dlls/oleaut32/variant.c VARIANT_DMYFromJulian
-fn dmy_from_julian(jd: i32) -> (u16, u16, u16) {
-    let mut l = jd + 68_569;
-    let n = (l * 4) / 146_097;
-    l -= (n * 146_097 + 3) / 4;
-    let i = (4000 * (l + 1)) / 1_461_001;
-    l += 31 - (i * 1461) / 4;
-    let j = (l * 80) / 2447;
-    let day = l - (j * 2447) / 80;
-    let l2 = j / 11;
-    let month = (j + 2) - (12 * l2);
-    let year = 100 * (n - 49) + i + l2;
-    (year as u16, month as u16, day as u16)
-}
-
-/// Convert Gregorian `(year, month, day)` to a Julian day number.
-// Wine: dlls/oleaut32/variant.c VARIANT_JulianFromDMY
-fn julian_from_dmy(year: i32, month: i32, day: i32) -> i32 {
-    let m12 = (month - 14) / 12;
-    (1461 * (year + 4800 + m12)) / 4 + (367 * (month - 2 - 12 * m12)) / 12
-        - (3 * ((year + 4900 + m12) / 100)) / 4
-        + day
-        - 32_075
+/// Convert Gregorian `(year, month, day)` to an OLE day count (days since 1899-12-30) using
+/// Howard Hinnant's proleptic Gregorian civil calendar conversion.
+fn ole_days_from_civil(year: i32, month: i32, day: i32) -> i32 {
+    let y = if month <= 2 {
+        year.wrapping_sub(1)
+    } else {
+        year
+    };
+    let era = if y >= 0 {
+        y.wrapping_div(400)
+    } else {
+        y.wrapping_sub(399).wrapping_div(400)
+    };
+    let yoe = y.wrapping_sub(era.wrapping_mul(400));
+    let mp = if month > 2 {
+        month.wrapping_sub(3)
+    } else {
+        month.wrapping_add(9)
+    };
+    let doy = mp
+        .wrapping_mul(153)
+        .wrapping_add(2)
+        .wrapping_div(5)
+        .wrapping_add(day)
+        .wrapping_sub(1);
+    let doe = yoe
+        .wrapping_mul(365)
+        .wrapping_add(yoe.wrapping_div(4))
+        .wrapping_sub(yoe.wrapping_div(100))
+        .wrapping_add(doy);
+    era.wrapping_mul(146_097)
+        .wrapping_add(doe)
+        .wrapping_sub(CIVIL_TO_UNIX_DAYS)
+        .wrapping_add(OLE_TO_UNIX_DAYS)
 }
 
 /// Normalize out-of-range fields in `ud` by rolling seconds/minutes/hours/days/months/years.
@@ -101,22 +142,22 @@ fn roll_udate(ud: &mut UDate) -> Result<(), u32> {
         return Err(E_INVALIDARG);
     }
     if (0..=49).contains(&year) {
-        year += 2000;
+        year = year.wrapping_add(2000);
     } else if (50..=99).contains(&year) {
-        year += 1900;
+        year = year.wrapping_add(1900);
     }
 
-    minute += second / 60;
-    second %= 60;
-    hour += minute / 60;
-    minute %= 60;
-    day += hour / 24;
-    hour %= 24;
-    year += month / 12;
-    month %= 12;
+    minute = minute.wrapping_add(second.wrapping_div(60));
+    second = second.wrapping_rem(60);
+    hour = hour.wrapping_add(minute.wrapping_div(60));
+    minute = minute.wrapping_rem(60);
+    day = day.wrapping_add(hour.wrapping_div(24));
+    hour = hour.wrapping_rem(24);
+    year = year.wrapping_add(month.wrapping_div(12));
+    month = month.wrapping_rem(12);
     if month <= 0 {
-        month += 12;
-        year -= 1;
+        month = month.wrapping_add(12);
+        year = year.wrapping_sub(1);
     }
 
     let mut guard = 0u32;
@@ -125,11 +166,11 @@ fn roll_udate(ud: &mut UDate) -> Result<(), u32> {
             return Err(E_INVALIDARG);
         }
         guard = guard.saturating_add(1);
-        day -= days_in_month(year, month);
-        month += 1;
+        day = day.wrapping_sub(days_in_month(year, month));
+        month = month.wrapping_add(1);
         if month > 12 {
             month = 1;
-            year += 1;
+            year = year.wrapping_add(1);
         }
     }
     while day <= 0 {
@@ -137,28 +178,28 @@ fn roll_udate(ud: &mut UDate) -> Result<(), u32> {
             return Err(E_INVALIDARG);
         }
         guard = guard.saturating_add(1);
-        month -= 1;
+        month = month.wrapping_sub(1);
         if month <= 0 {
-            month += 12;
-            year -= 1;
+            month = month.wrapping_add(12);
+            year = year.wrapping_sub(1);
         }
-        day += days_in_month(year, month);
+        day = day.wrapping_add(days_in_month(year, month));
     }
 
     if second < 0 {
-        second += 60;
-        minute -= 1;
+        second = second.wrapping_add(60);
+        minute = minute.wrapping_sub(1);
     }
     if minute < 0 {
-        minute += 60;
-        hour -= 1;
+        minute = minute.wrapping_add(60);
+        hour = hour.wrapping_sub(1);
     }
     if hour < 0 {
-        hour += 24;
-        day -= 1;
+        hour = hour.wrapping_add(24);
+        day = day.wrapping_sub(1);
     }
     if year <= 0 {
-        year += 2000;
+        year = year.wrapping_add(2000);
     }
 
     ud.st.year = year as u16;
@@ -176,12 +217,12 @@ pub(super) fn date_from_udate(ud_in: UDate, flags: u32) -> Result<f64, u32> {
 
     let mut date_val = 0.0f64;
     if flags & VAR_TIMEVALUEONLY == 0 {
-        let jd = julian_from_dmy(
+        let days = ole_days_from_civil(
             i32::from(ud.st.year as i16),
             i32::from(ud.st.month as i16),
             i32::from(ud.st.day as i16),
         );
-        date_val = f64::from(date_from_julian(jd));
+        date_val = f64::from(days);
     }
 
     if (flags & VAR_TIMEVALUEONLY != 0) || (flags & VAR_DATEVALUEONLY == 0) {
@@ -208,8 +249,7 @@ pub(super) fn udate_from_date(date_in: f64) -> Result<UDate, u32> {
         time_part -= 0.00000000001;
     }
 
-    let julian_days = julian_from_date(date_in as i32);
-    let (year, month, day) = dmy_from_julian(julian_days);
+    let (year, month, day) = civil_from_ole_days(date_in as i32);
 
     let week_f = (date_part + 1.5) / 7.0;
     let raw_dow = ((week_f - week_f.floor()) * 7.0) as u16;
@@ -301,23 +341,17 @@ fn read_systemtime(ctx: &Context, addr: u32) -> Option<SystemTime> {
 }
 
 fn write_systemtime(ctx: &mut Context, addr: u32, st: SystemTime) -> bool {
-    let mut buf = [0u8; 16];
-    let fields = [
-        st.year,
-        st.month,
-        st.day_of_week,
-        st.day,
-        st.hour,
-        st.minute,
-        st.second,
-        st.milliseconds,
+    let [y0, y1] = st.year.to_le_bytes();
+    let [m0, m1] = st.month.to_le_bytes();
+    let [w0, w1] = st.day_of_week.to_le_bytes();
+    let [d0, d1] = st.day.to_le_bytes();
+    let [h0, h1] = st.hour.to_le_bytes();
+    let [mn0, mn1] = st.minute.to_le_bytes();
+    let [s0, s1] = st.second.to_le_bytes();
+    let [ms0, ms1] = st.milliseconds.to_le_bytes();
+    let buf = [
+        y0, y1, m0, m1, w0, w1, d0, d1, h0, h1, mn0, mn1, s0, s1, ms0, ms1,
     ];
-    for (i, f) in fields.into_iter().enumerate() {
-        let off = i.saturating_mul(2);
-        if let Some(dst) = buf.get_mut(off..off.saturating_add(2)) {
-            dst.copy_from_slice(&f.to_le_bytes());
-        }
-    }
     crate::guest::write_user(&mut ctx.memory, addr, &buf)
 }
 
@@ -549,7 +583,7 @@ pub fn VariantTimeToDosDateTime(
     if !(1980..=2099).contains(&ud.st.year) {
         return 0;
     }
-    let dos_date = ud.st.day | (ud.st.month << 5) | ((ud.st.year - 1980) << 9);
+    let dos_date = ud.st.day | (ud.st.month << 5) | (ud.st.year.saturating_sub(1980) << 9);
     let dos_time = (ud.st.second >> 1) | (ud.st.minute << 5) | (ud.st.hour << 11);
     if !crate::guest::write_user(&mut ctx.memory, pwDosDate, &dos_date.to_le_bytes())
         || !crate::guest::write_user(&mut ctx.memory, pwDosTime, &dos_time.to_le_bytes())

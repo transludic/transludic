@@ -23,7 +23,6 @@ const VT_R8: u16 = 5;
 const VT_DATE: u16 = 7;
 const VT_BSTR: u16 = 8;
 const VT_ERROR: u16 = 10;
-const VT_BOOL: u16 = 11;
 const VT_VARIANT: u16 = 12;
 const VT_DECIMAL: u16 = 14;
 const VT_UI1: u16 = 17;
@@ -226,22 +225,22 @@ fn var_cmp_coercion_and_reserved_rules() {
             assert_eq!(VarCmp(&mut ctx, left, right, lcid, 0), VARCMP_LT);
 
             // DECIMAL 1 + 1e-20 vs R8 1.0 -> VARCMP_GT.
-            let mut dec = [0u8; 16];
-            dec[0..2].copy_from_slice(&VT_DECIMAL.to_le_bytes());
-            dec[2] = 20;
-            dec[3] = 0;
-            dec[4..8].copy_from_slice(&0x5u32.to_le_bytes());
-            dec[8..12].copy_from_slice(&0x6310_0001u32.to_le_bytes());
-            dec[12..16].copy_from_slice(&0x6BC7_5E2Du32.to_le_bytes());
-            crate::guest::write_user(&mut ctx.memory, left, &dec);
+            ctx.memory.write::<[u32; 4]>(left, [0; 4]);
+            ctx.memory.write::<u16>(left, VT_DECIMAL);
+            ctx.memory.write::<u8>(left.wrapping_add(2), 20);
+            ctx.memory.write::<u8>(left.wrapping_add(3), 0);
+            ctx.memory.write::<u32>(left.wrapping_add(4), 0x5);
+            ctx.memory.write::<u32>(left.wrapping_add(8), 0x6310_0001);
+            ctx.memory.write::<u32>(left.wrapping_add(12), 0x6BC7_5E2D);
             write_var_u64(&mut ctx, right, VT_R8, 1.0f64.to_bits());
             assert_eq!(VarCmp(&mut ctx, left, right, lcid, 0), VARCMP_GT);
 
             // DECIMAL max vs R8_MAX -> falls back to R8 -> VARCMP_LT.
-            let mut max_dec = [0u8; 16];
-            max_dec[0..2].copy_from_slice(&VT_DECIMAL.to_le_bytes());
-            max_dec[4..16].fill(0xff);
-            crate::guest::write_user(&mut ctx.memory, left, &max_dec);
+            ctx.memory.write::<[u32; 4]>(left, [0; 4]);
+            ctx.memory.write::<u16>(left, VT_DECIMAL);
+            ctx.memory.write::<u32>(left.wrapping_add(4), u32::MAX);
+            ctx.memory.write::<u32>(left.wrapping_add(8), u32::MAX);
+            ctx.memory.write::<u32>(left.wrapping_add(12), u32::MAX);
             write_var_u64(&mut ctx, right, VT_R8, f64::MAX.to_bits());
             assert_eq!(VarCmp(&mut ctx, left, right, lcid, 0), VARCMP_LT);
         },

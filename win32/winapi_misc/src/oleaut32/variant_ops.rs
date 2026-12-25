@@ -486,8 +486,8 @@ fn format_date_us(date_val: f64) -> Option<String> {
 fn format_cy(cy: i64) -> String {
     let neg = cy < 0;
     let mag = cy.unsigned_abs();
-    let int_part = mag / 10_000;
-    let frac = mag % 10_000;
+    let int_part = mag.wrapping_div(10_000);
+    let frac = mag.wrapping_rem(10_000);
     let sign = if neg && mag != 0 { "-" } else { "" };
     if frac == 0 {
         format!("{sign}{int_part}")
@@ -591,14 +591,14 @@ fn dec_from_f64(f: f64) -> Result<Dec, u32> {
     let trimmed = digits.trim_end_matches('0');
     let frac_digits = trimmed.len().saturating_sub(1) as i32;
     let mut mag: u128 = trimmed.parse().map_err(|_| DISP_E_OVERFLOW)?;
-    let mut scale_i = frac_digits - exp;
+    let mut scale_i = frac_digits.wrapping_sub(exp);
     while scale_i < 0 {
         mag = mag.checked_mul(10).ok_or(DISP_E_OVERFLOW)?;
-        scale_i += 1;
+        scale_i = scale_i.wrapping_add(1);
     }
     while scale_i > 28 {
-        mag /= 10;
-        scale_i -= 1;
+        mag = mag.wrapping_div(10);
+        scale_i = scale_i.wrapping_sub(1);
     }
     if mag > DEC_MAX_U128 {
         return Err(DISP_E_OVERFLOW);
@@ -619,21 +619,23 @@ fn cmp_dec(a: Dec, b: Dec) -> u32 {
     }
     let div_a = POW10.get(usize::from(a.scale)).copied().unwrap_or(1);
     let div_b = POW10.get(usize::from(b.scale)).copied().unwrap_or(1);
-    let int_a = a.mag / div_a;
-    let int_b = b.mag / div_b;
+    let int_a = a.mag.checked_div(div_a).unwrap_or(0);
+    let int_b = b.mag.checked_div(div_b).unwrap_or(0);
     let ord = match int_a.cmp(&int_b) {
         std::cmp::Ordering::Equal => {
             let max_scale = a.scale.max(b.scale);
-            let rem_a = (a.mag % div_a)
-                * POW10
-                    .get(usize::from(max_scale - a.scale))
+            let rem_a = a.mag.checked_rem(div_a).unwrap_or(0).wrapping_mul(
+                POW10
+                    .get(usize::from(max_scale.saturating_sub(a.scale)))
                     .copied()
-                    .unwrap_or(1);
-            let rem_b = (b.mag % div_b)
-                * POW10
-                    .get(usize::from(max_scale - b.scale))
+                    .unwrap_or(1),
+            );
+            let rem_b = b.mag.checked_rem(div_b).unwrap_or(0).wrapping_mul(
+                POW10
+                    .get(usize::from(max_scale.saturating_sub(b.scale)))
                     .copied()
-                    .unwrap_or(1);
+                    .unwrap_or(1),
+            );
             rem_a.cmp(&rem_b)
         }
         other => other,
@@ -648,8 +650,8 @@ fn cmp_dec(a: Dec, b: Dec) -> u32 {
 
 fn format_dec(d: Dec) -> String {
     let div = POW10.get(usize::from(d.scale)).copied().unwrap_or(1);
-    let int_part = d.mag / div;
-    let frac = d.mag % div;
+    let int_part = d.mag.checked_div(div).unwrap_or(0);
+    let frac = d.mag.checked_rem(div).unwrap_or(0);
     let sign = if d.neg && d.mag != 0 { "-" } else { "" };
     if d.scale == 0 || frac == 0 {
         format!("{sign}{int_part}")
@@ -757,7 +759,9 @@ fn var_to_bstr(
     let tmp_src = tmp;
     let tmp_dst = tmp.wrapping_add(16);
     let mut clean_src = *raw;
-    clean_src[0..2].copy_from_slice(&vt.to_le_bytes());
+    let [v0, v1] = vt.to_le_bytes();
+    clean_src[0] = v0;
+    clean_src[1] = v1;
     crate::guest::write_user(&mut ctx.memory, tmp_src, &clean_src);
     crate::guest::write_user(&mut ctx.memory, tmp_dst, &[0u8; 16]);
 

@@ -92,16 +92,9 @@ fn var_u64(raw: &[u8; 16], off: usize) -> u64 {
 }
 
 fn make_var(vt: u16, payload: u64) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    let vt_bytes = vt.to_le_bytes();
-    let val_bytes = payload.to_le_bytes();
-    if let Some(d) = out.get_mut(0..2) {
-        d.copy_from_slice(&vt_bytes);
-    }
-    if let Some(d) = out.get_mut(8..16) {
-        d.copy_from_slice(&val_bytes);
-    }
-    out
+    let [t0, t1] = vt.to_le_bytes();
+    let [p0, p1, p2, p3, p4, p5, p6, p7] = payload.to_le_bytes();
+    [t0, t1, 0, 0, 0, 0, 0, 0, p0, p1, p2, p3, p4, p5, p6, p7]
 }
 
 /// VectorFromBstr (ordinal 413): creates a 1D `VT_UI1` SAFEARRAY holding the raw bytes of `bstr`.
@@ -119,10 +112,8 @@ pub fn VectorFromBstr(ctx: &mut Context, bstr: u32, ppsa: u32) -> u32 {
     else {
         return E_OUTOFMEMORY;
     };
-    let mut sb = [0u8; 8];
-    if let Some(d) = sb.get_mut(0..4) {
-        d.copy_from_slice(&len.to_le_bytes());
-    }
+    let [b0, b1, b2, b3] = len.to_le_bytes();
+    let sb = [b0, b1, b2, b3, 0, 0, 0, 0];
     crate::guest::write_user(&mut ctx.memory, sab, &sb);
     let psa = SafeArrayCreate(ctx, VT_UI1, 1, sab);
     crate::kernel32::lock()
