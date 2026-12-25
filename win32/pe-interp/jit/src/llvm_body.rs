@@ -852,11 +852,11 @@ impl Lx<'_> {
         let has_mid = self.is_shared_mid() && self.r.entries.iter().any(|e| e.0 != self.r.pc);
         // Tail jump to a non-split primary body.
         if let Some((_, name)) = self.primary_target(to) {
+            self.hand_flags(flags, flags_need && self.flags_in(to));
             if has_mid {
                 let (js, jm) = (self.fresh("js"), self.fresh("jm"));
                 let _ = writeln!(self.body, "  br i1 %at_start, label %{js}, label %{jm}");
                 self.label(jm);
-                self.hand_flags(flags, flags_need && self.flags_in(to));
                 self.call_tail_as_ret(regs, &name, pc);
                 self.label(js);
             }
@@ -872,7 +872,6 @@ impl Lx<'_> {
                 self.leave(regs, EXIT_JUMP, pc);
                 self.label(on);
             }
-            self.hand_flags(flags, flags_need && self.flags_in(to));
             if let Some(site_at) = at {
                 let live = self.call_live(site_at);
                 if live != crate::facts::ALL {
@@ -902,9 +901,6 @@ impl Lx<'_> {
         );
         self.label(up);
         if to.is_none() {
-            if self.returns_flags {
-                self.store_state(S_FLAGS, flags);
-            }
             // A return by `pop reg; jmp reg` matches the return address from entry.
             let (back, away) = (self.fresh("back"), self.fresh("away"));
             let _ = writeln!(
@@ -912,9 +908,13 @@ impl Lx<'_> {
                 "  {t}r = icmp eq i32 {pc}, %entry_ret\n  br i1 {t}r, label %{back}, label %{away}"
             );
             self.label(back);
+            if self.returns_flags {
+                self.store_state(S_FLAGS, flags);
+            }
             self.leave_normal(regs);
             self.label(away);
         }
+        self.hand_flags(flags, flags_need && self.flags_in(to));
         self.leave(regs, EXIT_JUMP, pc);
         self.label(on);
         self.hand_flags(flags, flags_need && self.flags_in(to));
