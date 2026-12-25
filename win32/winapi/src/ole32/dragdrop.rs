@@ -12,7 +12,7 @@ use runtime::Context;
 
 use crate::{
     POINT, Ptr,
-    ole32::{com_process_initialized, guest_method, ole_initialized},
+    ole32::{CoTaskMemFree, com_process_initialized, guest_method, ole_initialized},
     user32::{self, HWND, MSG},
 };
 
@@ -183,27 +183,9 @@ pub fn RevokeDragDrop(ctx: &mut Context, hwnd: u32) -> u32 {
     S_OK
 }
 
-struct TrackerInfo {
-    data_object: u32,
-    drop_source: u32,
-    ok_effect: u32,
-    pdw_effect: u32,
-    tracking_done: bool,
-    in_track_call: bool,
-    return_value: u32,
-    esc_pressed: bool,
-    cur_target_hwnd: u32,
-    cur_drag_target: u32,
-    cur_mouse_x: i32,
-    cur_mouse_y: i32,
-    key_state: u32,
-    tracker_hwnd: u32,
-}
-
 /// Find the deepest visible window containing screen point `(x, y)` in z-order, skipping
-/// `skip_hwnd` (the hidden drag-tracker capture window).
-// Wine: dlls/win32u/window.c WindowFromPoint (used by OLEDD_TrackStateChange)
-fn window_from_point(ctx: &mut Context, x: i32, y: i32, skip_hwnd: u32) -> u32 {
+/// `skip_hwnd` (the hidden drag capture window).
+fn hit_test_window(ctx: &mut Context, x: i32, y: i32, skip_hwnd: u32) -> u32 {
     fn walk_children(ctx: &mut Context, parent: u32, x: i32, y: i32, skip: u32, depth: u32) -> u32 {
         if depth > 64 {
             return 0;
@@ -216,16 +198,16 @@ fn window_from_point(ctx: &mut Context, x: i32, y: i32, skip_hwnd: u32) -> u32 {
         let mut steps = 0u32;
         while child != 0 && steps < 1024 {
             steps = steps.saturating_add(1);
-            if child != skip && user32::IsWindowVisible(ctx, HWND::from_raw(child)) {
-                if let Some(r) = user32::fullscreen::window_rect(child)
-                    && x >= r.left
-                    && x < r.right
-                    && y >= r.top
-                    && y < r.bottom
-                {
-                    let inner = walk_children(ctx, child, x, y, skip, depth.saturating_add(1));
-                    return if inner != 0 { inner } else { child };
-                }
+            if child != skip
+                && user32::IsWindowVisible(ctx, HWND::from_raw(child))
+                && let Some(r) = user32::fullscreen::window_rect(child)
+                && x >= r.left
+                && x < r.right
+                && y >= r.top
+                && y < r.bottom
+            {
+                let inner = walk_children(ctx, child, x, y, skip, depth.saturating_add(1));
+                return if inner != 0 { inner } else { child };
             }
             child = user32::GetWindow(ctx, child, GW_HWNDNEXT);
         }
@@ -234,39 +216,32 @@ fn window_from_point(ctx: &mut Context, x: i32, y: i32, skip_hwnd: u32) -> u32 {
     walk_children(ctx, 0, x, y, skip_hwnd, 0)
 }
 
-/// Build the `MK_*` modifier/button mask from `GetKeyboardState`.
-// Wine: dlls/ole32/ole2.c OLEDD_GetButtonState
-fn get_button_state(ctx: &mut Context, key_buf: u32) -> u32 {
+/// Read the current mouse button and modifier mask (`MK_*`) from keyboard state.
+fn query_key_state(ctx: &mut Context, key_buf: u32) -> u32 {
     if !user32::GetKeyboardState(ctx, key_buf) {
         return 0;
     }
     let Some(keys) = crate::guest::bytes(&ctx.memory, key_buf, 256) else {
         return 0;
     };
-    let pressed = |vk: usize| keys.get(vk).is_some_and(|&b| b & 0x80 != 0);
+    const MAPPING: [(usize, u32); 6] = [
+        (VK_SHIFT, MK_SHIFT),
+        (VK_CONTROL, MK_CONTROL),
+        (VK_MENU, MK_ALT),
+        (VK_LBUTTON, MK_LBUTTON),
+        (VK_RBUTTON, MK_RBUTTON),
+        (VK_MBUTTON, MK_MBUTTON),
+    ];
     let mut mask = 0u32;
-    if pressed(VK_SHIFT) {
-        mask |= MK_SHIFT;
-    }
-    if pressed(VK_CONTROL) {
-        mask |= MK_CONTROL;
-    }
-    if pressed(VK_MENU) {
-        mask |= MK_ALT;
-    }
-    if pressed(VK_LBUTTON) {
-        mask |= MK_LBUTTON;
-    }
-    if pressed(VK_RBUTTON) {
-        mask |= MK_RBUTTON;
-    }
-    if pressed(VK_MBUTTON) {
-        mask |= MK_MBUTTON;
+    for (vk, bit) in MAPPING {
+        if keys.get(vk).is_some_and(|&b| b & 0x80 != 0) {
+            mask |= bit;
+        }
     }
     mask
 }
 
-fn get_cursor_pos(ctx: &mut Context, pt_buf: u32) -> Option<(i32, i32)> {
+fn query_cursor_pos(ctx: &mut Context, pt_buf: u32) -> Option<(i32, i32)> {
     if !user32::GetCursorPos(ctx, Ptr::<POINT>::new(pt_buf)) {
         return None;
     }
@@ -275,167 +250,172 @@ fn get_cursor_pos(ctx: &mut Context, pt_buf: u32) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
-/// Enter a new target window: walk ancestors for a registered `IDropTarget`, AddRef it, and
-/// invoke `IDropTarget::DragEnter`.
-// Wine: dlls/ole32/ole2.c drag_enter
-fn drag_enter(ctx: &mut Context, info: &mut TrackerInfo, new_target: u32) {
-    info.cur_target_hwnd = new_target;
-    let mut walk = new_target;
-    let mut target = 0u32;
-    let mut depth = 0u32;
-    while walk != 0 && depth < 64 {
-        depth = depth.saturating_add(1);
-        let prop = get_drop_target_prop(ctx, walk);
+/// Walk `hwnd` and its ancestors for a registered `IDropTarget` property.
+fn find_registered_target(ctx: &mut Context, mut hwnd: u32) -> Option<u32> {
+    for _ in 0..64 {
+        if hwnd == 0 {
+            break;
+        }
+        let prop = get_drop_target_prop(ctx, hwnd);
         if prop != 0 {
-            target = prop;
+            return Some(prop);
+        }
+        let parent = user32::GetParent(ctx, HWND::from_raw(hwnd)).to_raw();
+        if parent == hwnd {
             break;
         }
-        let parent = user32::GetParent(ctx, HWND::from_raw(walk)).to_raw();
-        if parent == walk {
-            break;
-        }
-        walk = parent;
+        hwnd = parent;
     }
-    if target != 0 {
-        guest_method(ctx, target, SLOT_ADDREF, &[]);
-        info.cur_drag_target = target;
-        write_u32(ctx, info.pdw_effect, info.ok_effect);
-        let hr = guest_method(
-            ctx,
-            target,
-            SLOT_DT_DRAGENTER,
-            &[
-                info.data_object,
-                info.key_state,
-                info.cur_mouse_x as u32,
-                info.cur_mouse_y as u32,
-                info.pdw_effect,
-            ],
-        )
-        .unwrap_or(E_FAIL);
-        let eff = read_u32(ctx, info.pdw_effect).unwrap_or(0) & info.ok_effect;
-        write_u32(ctx, info.pdw_effect, eff);
-        if hr != S_OK {
+    None
+}
+
+struct DragSession {
+    data_object: u32,
+    drop_source: u32,
+    allowed_effects: u32,
+    effect_out: u32,
+    capture_hwnd: u32,
+    hovered_hwnd: u32,
+    active_target: Option<u32>,
+    escape_pressed: bool,
+}
+
+impl DragSession {
+    fn invoke_effect_callback(
+        &self,
+        ctx: &mut Context,
+        target: u32,
+        slot: u32,
+        args: &[u32],
+    ) -> u32 {
+        write_u32(ctx, self.effect_out, self.allowed_effects);
+        let hr = guest_method(ctx, target, slot, args).unwrap_or(E_FAIL);
+        let clamped = read_u32(ctx, self.effect_out).unwrap_or(0) & self.allowed_effects;
+        write_u32(ctx, self.effect_out, clamped);
+        hr
+    }
+
+    fn notify_feedback(&self, ctx: &mut Context) {
+        if self.active_target.is_none() {
+            write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
+        }
+        let eff = read_u32(ctx, self.effect_out).unwrap_or(DROPEFFECT_NONE);
+        let hr =
+            guest_method(ctx, self.drop_source, SLOT_DS_GIVEFEEDBACK, &[eff]).unwrap_or(E_FAIL);
+        if hr == DRAGDROP_S_USEDEFAULTCURSORS {
+            crate::faked::faked!(
+                "ole32",
+                "DoDragDrop: DRAGDROP_S_USEDEFAULTCURSORS keeps the current cursor (no OLE drag cursor resources)"
+            );
+        }
+    }
+
+    fn leave_active_target(&mut self, ctx: &mut Context) {
+        if let Some(target) = self.active_target.take() {
+            guest_method(ctx, target, SLOT_DT_DRAGLEAVE, &[]);
             guest_method(ctx, target, SLOT_RELEASE, &[]);
-            info.cur_drag_target = 0;
-            info.cur_target_hwnd = 0;
         }
-    } else {
-        info.cur_drag_target = 0;
+        self.hovered_hwnd = 0;
     }
-}
 
-/// Notify `IDropSource::GiveFeedback` with the current drop effect.
-// Wine: dlls/ole32/ole2.c give_feedback
-fn give_feedback(ctx: &mut Context, info: &mut TrackerInfo) -> u32 {
-    if info.cur_drag_target == 0 {
-        write_u32(ctx, info.pdw_effect, DROPEFFECT_NONE);
-    }
-    let eff = read_u32(ctx, info.pdw_effect).unwrap_or(DROPEFFECT_NONE);
-    let hr = guest_method(ctx, info.drop_source, SLOT_DS_GIVEFEEDBACK, &[eff]).unwrap_or(E_FAIL);
-    if hr == DRAGDROP_S_USEDEFAULTCURSORS {
-        crate::faked::faked!(
-            "ole32",
-            "DoDragDrop: DRAGDROP_S_USEDEFAULTCURSORS keeps the current cursor (no OLE drag cursor resources)"
-        );
-    }
-    hr
-}
-
-/// End tracking: release mouse capture, invoke `Drop` or `DragLeave`, and release the target.
-// Wine: dlls/ole32/ole2.c drag_end
-fn drag_end(ctx: &mut Context, info: &mut TrackerInfo) {
-    info.tracking_done = true;
-    user32::ReleaseCapture(ctx);
-    if info.cur_drag_target != 0 {
-        let cur_eff = read_u32(ctx, info.pdw_effect).unwrap_or(DROPEFFECT_NONE);
-        if info.return_value == DRAGDROP_S_DROP && cur_eff != DROPEFFECT_NONE {
-            write_u32(ctx, info.pdw_effect, info.ok_effect);
-            let hr = guest_method(
+    fn switch_target(&mut self, ctx: &mut Context, new_hwnd: u32, pos: (i32, i32), key_state: u32) {
+        self.leave_active_target(ctx);
+        self.hovered_hwnd = new_hwnd;
+        if let Some(target) = find_registered_target(ctx, new_hwnd) {
+            guest_method(ctx, target, SLOT_ADDREF, &[]);
+            let hr = self.invoke_effect_callback(
                 ctx,
-                info.cur_drag_target,
-                SLOT_DT_DROP,
+                target,
+                SLOT_DT_DRAGENTER,
                 &[
-                    info.data_object,
-                    info.key_state,
-                    info.cur_mouse_x as u32,
-                    info.cur_mouse_y as u32,
-                    info.pdw_effect,
-                ],
-            )
-            .unwrap_or(E_FAIL);
-            let eff = read_u32(ctx, info.pdw_effect).unwrap_or(0) & info.ok_effect;
-            write_u32(ctx, info.pdw_effect, eff);
-            if hr & 0x8000_0000 != 0 {
-                info.return_value = hr;
-            }
-        } else {
-            guest_method(ctx, info.cur_drag_target, SLOT_DT_DRAGLEAVE, &[]);
-            write_u32(ctx, info.pdw_effect, DROPEFFECT_NONE);
-        }
-        guest_method(ctx, info.cur_drag_target, SLOT_RELEASE, &[]);
-        info.cur_drag_target = 0;
-    } else {
-        write_u32(ctx, info.pdw_effect, DROPEFFECT_NONE);
-    }
-}
-
-/// Advance the drag-and-drop state machine on a timer/mouse/keyboard event.
-// Wine: dlls/ole32/ole2.c OLEDD_TrackStateChange
-fn track_state_change(ctx: &mut Context, info: &mut TrackerInfo) {
-    if info.in_track_call {
-        return;
-    }
-    info.in_track_call = true;
-
-    let hwnd_new_target =
-        window_from_point(ctx, info.cur_mouse_x, info.cur_mouse_y, info.tracker_hwnd);
-    info.return_value = guest_method(
-        ctx,
-        info.drop_source,
-        SLOT_DS_QUERYCONTINUEDRAG,
-        &[u32::from(info.esc_pressed), info.key_state],
-    )
-    .unwrap_or(E_FAIL);
-
-    if info.cur_target_hwnd != hwnd_new_target
-        && (info.return_value == S_OK || info.return_value == DRAGDROP_S_DROP)
-    {
-        if info.cur_drag_target != 0 {
-            guest_method(ctx, info.cur_drag_target, SLOT_DT_DRAGLEAVE, &[]);
-            guest_method(ctx, info.cur_drag_target, SLOT_RELEASE, &[]);
-            info.cur_drag_target = 0;
-            info.cur_target_hwnd = 0;
-        }
-        if hwnd_new_target != 0 {
-            drag_enter(ctx, info, hwnd_new_target);
-        }
-        give_feedback(ctx, info);
-    }
-
-    if info.return_value == S_OK {
-        if info.cur_drag_target != 0 {
-            write_u32(ctx, info.pdw_effect, info.ok_effect);
-            guest_method(
-                ctx,
-                info.cur_drag_target,
-                SLOT_DT_DRAGOVER,
-                &[
-                    info.key_state,
-                    info.cur_mouse_x as u32,
-                    info.cur_mouse_y as u32,
-                    info.pdw_effect,
+                    self.data_object,
+                    key_state,
+                    pos.0 as u32,
+                    pos.1 as u32,
+                    self.effect_out,
                 ],
             );
-            let eff = read_u32(ctx, info.pdw_effect).unwrap_or(0) & info.ok_effect;
-            write_u32(ctx, info.pdw_effect, eff);
+            if hr == S_OK {
+                self.active_target = Some(target);
+            } else {
+                guest_method(ctx, target, SLOT_RELEASE, &[]);
+                self.hovered_hwnd = 0;
+            }
         }
-        give_feedback(ctx, info);
-    } else {
-        drag_end(ctx, info);
+        self.notify_feedback(ctx);
     }
 
-    info.in_track_call = false;
+    /// Process one input or timer event. Returns `Some(hresult)` once the drag concludes.
+    fn step(&mut self, ctx: &mut Context, pos: (i32, i32), key_state: u32) -> Option<u32> {
+        let hovered = hit_test_window(ctx, pos.0, pos.1, self.capture_hwnd);
+        let status = guest_method(
+            ctx,
+            self.drop_source,
+            SLOT_DS_QUERYCONTINUEDRAG,
+            &[u32::from(self.escape_pressed), key_state],
+        )
+        .unwrap_or(E_FAIL);
+
+        if hovered != self.hovered_hwnd && (status == S_OK || status == DRAGDROP_S_DROP) {
+            self.switch_target(ctx, hovered, pos, key_state);
+        }
+
+        if status == S_OK {
+            if let Some(target) = self.active_target {
+                self.invoke_effect_callback(
+                    ctx,
+                    target,
+                    SLOT_DT_DRAGOVER,
+                    &[key_state, pos.0 as u32, pos.1 as u32, self.effect_out],
+                );
+            }
+            self.notify_feedback(ctx);
+            None
+        } else {
+            Some(self.finish(ctx, status, pos, key_state))
+        }
+    }
+
+    fn finish(&mut self, ctx: &mut Context, status: u32, pos: (i32, i32), key_state: u32) -> u32 {
+        user32::ReleaseCapture(ctx);
+        let mut final_hr = status;
+        if let Some(target) = self.active_target.take() {
+            let cur_eff = read_u32(ctx, self.effect_out).unwrap_or(DROPEFFECT_NONE);
+            if status == DRAGDROP_S_DROP && cur_eff != DROPEFFECT_NONE {
+                let drop_hr = self.invoke_effect_callback(
+                    ctx,
+                    target,
+                    SLOT_DT_DROP,
+                    &[
+                        self.data_object,
+                        key_state,
+                        pos.0 as u32,
+                        pos.1 as u32,
+                        self.effect_out,
+                    ],
+                );
+                if drop_hr & 0x8000_0000 != 0 {
+                    final_hr = drop_hr;
+                }
+            } else {
+                guest_method(ctx, target, SLOT_DT_DRAGLEAVE, &[]);
+                write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
+            }
+            guest_method(ctx, target, SLOT_RELEASE, &[]);
+        } else {
+            write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
+        }
+        self.hovered_hwnd = 0;
+        final_hr
+    }
+}
+
+fn free_formatetc_ptd(ctx: &mut Context, fmt_addr: u32) {
+    if let Some(ptd) = read_u32(ctx, fmt_addr.wrapping_add(4))
+        && ptd != 0
+    {
+        CoTaskMemFree(ctx, ptd);
+    }
 }
 
 /// Enumerate `IDataObject` formats before entering the drag loop, matching Windows OLE's
@@ -468,10 +448,12 @@ fn probe_data_object_formats(ctx: &mut Context, data_object: u32, scratch: u32) 
     // Pass 1: count available formats.
     let mut count = 0u32;
     while count < MAX_ENUM_FORMATS {
+        crate::guest::fill(&mut ctx.memory, fmt_buf, SIZEOF_FORMATETC as usize, 0);
         let next_hr = guest_method(ctx, penum, SLOT_ENUMFMT_NEXT, &[1, fmt_buf, 0]).unwrap_or(1);
         if next_hr != S_OK {
             break;
         }
+        free_formatetc_ptd(ctx, fmt_buf);
         count = count.saturating_add(1);
     }
 
@@ -481,6 +463,7 @@ fn probe_data_object_formats(ctx: &mut Context, data_object: u32, scratch: u32) 
     if reset_hr == S_OK {
         let mut collected = 0u32;
         while collected < MAX_ENUM_FORMATS {
+            crate::guest::fill(&mut ctx.memory, fmt_buf, SIZEOF_FORMATETC as usize, 0);
             let next_hr =
                 guest_method(ctx, penum, SLOT_ENUMFMT_NEXT, &[1, fmt_buf, 0]).unwrap_or(1);
             if next_hr != S_OK {
@@ -493,6 +476,11 @@ fn probe_data_object_formats(ctx: &mut Context, data_object: u32, scratch: u32) 
                     fmt_buf,
                     SIZEOF_FORMATETC as usize,
                 );
+                if !have_first {
+                    free_formatetc_ptd(ctx, fmt_buf);
+                }
+            } else {
+                free_formatetc_ptd(ctx, fmt_buf);
             }
             collected = collected.saturating_add(1);
         }
@@ -502,6 +490,7 @@ fn probe_data_object_formats(ctx: &mut Context, data_object: u32, scratch: u32) 
 
     if have_first {
         guest_method(ctx, data_object, SLOT_DO_QUERYGETDATA, &[first_fmt_buf]);
+        free_formatetc_ptd(ctx, first_fmt_buf);
     }
 }
 
@@ -528,7 +517,7 @@ pub fn DoDragDrop(
         return E_INVALIDARG;
     }
 
-    // Scratch guest memory: [0..16] class "STATIC\0", [16..48] title "TrackerWindow\0",
+    // Scratch guest memory: [0..16] class "STATIC\0", [16..48] empty title,
     // [48..76] MSG (28B), [76..84] POINT (8B), [84..340] keyboardState (256B),
     // [340..344] penum, [344..364] FORMATETC, [364..384] first FORMATETC.
     const SCRATCH_SIZE: u32 = 416;
@@ -544,14 +533,14 @@ pub fn DoDragDrop(
     let pt_buf = scratch.wrapping_add(76);
     let key_buf = scratch.wrapping_add(84);
 
-    if !write_wstr(ctx, class_buf, "STATIC") || !write_wstr(ctx, title_buf, "TrackerWindow") {
+    if !write_wstr(ctx, class_buf, "STATIC") || !write_wstr(ctx, title_buf, "") {
         crate::kernel32::lock()
             .process_heap
             .free(&mut ctx.memory, scratch);
         return E_FAIL;
     }
 
-    let tracker_hwnd = user32::create_window_ex(
+    let capture_hwnd = user32::create_window_ex(
         ctx,
         0,
         class_buf,
@@ -566,7 +555,7 @@ pub fn DoDragDrop(
     )
     .unwrap_or_else(HWND::null);
 
-    if tracker_hwnd.is_null() {
+    if capture_hwnd.is_null() {
         crate::kernel32::lock()
             .process_heap
             .free(&mut ctx.memory, scratch);
@@ -575,28 +564,26 @@ pub fn DoDragDrop(
 
     probe_data_object_formats(ctx, pDataObject, scratch);
 
-    user32::SetTimer(ctx, tracker_hwnd, DRAG_TIMER_ID, DRAG_TIMER_MS, Ptr::new(0));
-    user32::SetCapture(ctx, tracker_hwnd);
+    user32::SetTimer(ctx, capture_hwnd, DRAG_TIMER_ID, DRAG_TIMER_MS, Ptr::new(0));
+    user32::SetCapture(ctx, capture_hwnd);
     let saved_cursor = user32::GetCursor(ctx);
 
-    let mut info = TrackerInfo {
+    let mut session = DragSession {
         data_object: pDataObject,
         drop_source: pDropSource,
-        ok_effect: dwOKEffect,
-        pdw_effect: pdwEffect,
-        tracking_done: false,
-        in_track_call: false,
-        return_value: DRAGDROP_S_CANCEL,
-        esc_pressed: false,
-        cur_target_hwnd: 0,
-        cur_drag_target: 0,
-        cur_mouse_x: 0,
-        cur_mouse_y: 0,
-        key_state: 0,
-        tracker_hwnd: tracker_hwnd.to_raw(),
+        allowed_effects: dwOKEffect,
+        effect_out: pdwEffect,
+        capture_hwnd: capture_hwnd.to_raw(),
+        hovered_hwnd: 0,
+        active_target: None,
+        escape_pressed: false,
     };
 
-    while !info.tracking_done {
+    let mut result = None;
+    let mut last_pos = (0, 0);
+    let mut last_keys = 0u32;
+
+    while result.is_none() {
         let ret = user32::GetMessageW(ctx, Ptr::<MSG>::new(msg_buf), HWND::null(), 0, 0);
         if ret <= 0 {
             if ret == 0 {
@@ -613,21 +600,19 @@ pub fn DoDragDrop(
 
         // user32's timer synthesis sets MSG.pt to (0, 0), so query GetCursorPos on WM_TIMER
         // (or zero point) to obtain the current screen cursor position.
-        let (mx, my) = if msg_id == WM_TIMER || (msg_pt_x == 0 && msg_pt_y == 0) {
-            get_cursor_pos(ctx, pt_buf).unwrap_or((msg_pt_x, msg_pt_y))
+        last_pos = if msg_id == WM_TIMER || (msg_pt_x == 0 && msg_pt_y == 0) {
+            query_cursor_pos(ctx, pt_buf).unwrap_or((msg_pt_x, msg_pt_y))
         } else {
             (msg_pt_x, msg_pt_y)
         };
-        info.cur_mouse_x = mx;
-        info.cur_mouse_y = my;
-        info.key_state = get_button_state(ctx, key_buf);
+        last_keys = query_key_state(ctx, key_buf);
 
         if (WM_KEYFIRST..=WM_KEYLAST).contains(&msg_id) {
             if msg_id == WM_KEYDOWN && msg_wparam == VK_ESCAPE {
-                info.esc_pressed = true;
+                session.escape_pressed = true;
             }
-            track_state_change(ctx, &mut info);
-        } else if msg_hwnd == info.tracker_hwnd
+            result = session.step(ctx, last_pos, last_keys);
+        } else if msg_hwnd == session.capture_hwnd
             && matches!(
                 msg_id,
                 WM_TIMER
@@ -640,18 +625,17 @@ pub fn DoDragDrop(
                     | WM_MBUTTONUP
             )
         {
-            track_state_change(ctx, &mut info);
+            result = session.step(ctx, last_pos, last_keys);
         } else {
             user32::DispatchMessageW(ctx, Ptr::<MSG>::new(msg_buf));
         }
     }
 
-    if !info.tracking_done {
-        drag_end(ctx, &mut info);
-    }
+    let final_hr =
+        result.unwrap_or_else(|| session.finish(ctx, DRAGDROP_S_CANCEL, last_pos, last_keys));
 
-    user32::KillTimer(ctx, tracker_hwnd, DRAG_TIMER_ID);
-    user32::DestroyWindow(ctx, tracker_hwnd);
+    user32::KillTimer(ctx, capture_hwnd, DRAG_TIMER_ID);
+    user32::DestroyWindow(ctx, capture_hwnd);
     if user32::GetCursor(ctx) != saved_cursor {
         user32::SetCursor(ctx, saved_cursor);
     }
@@ -659,5 +643,5 @@ pub fn DoDragDrop(
         .process_heap
         .free(&mut ctx.memory, scratch);
 
-    info.return_value
+    final_hr
 }

@@ -840,20 +840,9 @@ pub fn stg_create_storage_ex(
     ppObjectOpen: u32,
 ) -> u32 {
     const STGFMT_STORAGE: u32 = 0;
-    const STGFMT_FILE: u32 = 3;
     const STGFMT_DOCFILE: u32 = 5;
-    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
 
-    if stgfmt != STGFMT_FILE && grfAttrs != 0 {
-        return STG_E_INVALIDPARAMETER;
-    }
-    if stgfmt == STGFMT_FILE {
-        if grfAttrs != 0 && grfAttrs != FILE_FLAG_NO_BUFFERING {
-            return STG_E_INVALIDPARAMETER;
-        }
-        return STG_E_INVALIDPARAMETER;
-    }
-    if stgfmt != STGFMT_STORAGE && stgfmt != STGFMT_DOCFILE {
+    if (stgfmt != STGFMT_STORAGE && stgfmt != STGFMT_DOCFILE) || grfAttrs != 0 {
         return STG_E_INVALIDPARAMETER;
     }
     if ppObjectOpen == 0 {
@@ -925,14 +914,15 @@ pub fn stg_open_storage_ex(
     if reserved != 0 {
         return STG_E_INVALIDPARAMETER;
     }
-    if riid != 0 {
-        let Some(iid) = iid_at(ctx, riid) else {
-            return STG_E_INVALIDPOINTER;
-        };
-        if iid != IID_ISTORAGE && iid != IID_IUNKNOWN {
-            put32(ctx, ppObjectOpen, 0);
-            return E_NOINTERFACE;
-        }
+    if riid == 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    let Some(iid) = iid_at(ctx, riid) else {
+        return STG_E_INVALIDPOINTER;
+    };
+    if iid != IID_ISTORAGE && iid != IID_IUNKNOWN {
+        put32(ctx, ppObjectOpen, 0);
+        return E_NOINTERFACE;
     }
     stg_open_storage(ctx, pwcsName, 0, grfMode, 0, 0, ppObjectOpen)
 }

@@ -7,11 +7,13 @@ use crate::ole32::{CoTaskMemAlloc, FreePropVariantArray, PropVariantClear, PropV
 use crate::test_util::{CALLBACK_1, CALLBACK_4, ON_CALLBACK, context_with, in_own_process};
 
 const S_OK: u32 = 0;
+const E_INVALIDARG: u32 = 0x8007_0057;
 const DISP_E_BADVARTYPE: u32 = 0x8002_0008;
 const STG_E_INVALIDPARAMETER: u32 = 0x8003_0057;
 
 const VT_I4: u16 = 3;
 const VT_BSTR: u16 = 8;
+const VT_VARIANT: u16 = 12;
 const VT_UNKNOWN: u16 = 13;
 const VT_LPSTR: u16 = 30;
 const VT_LPWSTR: u16 = 31;
@@ -155,6 +157,64 @@ fn propvariant_copy_and_clear_types() {
             assert_eq!(*refs.borrow(), 2);
             assert_eq!(PropVariantClear(&mut ctx, dst), S_OK);
             assert_eq!(*refs.borrow(), 1);
+        },
+    );
+}
+
+#[test]
+fn propvariant_adversarial_bounds_cycles_and_rollback() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::propvariant_adversarial_bounds_cycles_and_rollback"
+        ),
+        || {
+            let mut ctx = context_with(0x40000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10000, 0x30000);
+
+            let src = 0x2000u32;
+            let dst = 0x2020u32;
+
+            // Cyclic VT_VECTOR | VT_VARIANT pointing directly to itself: bounded by MAX_DEPTH.
+            ctx.memory
+                .write::<[u32; 4]>(src, [u32::from(VT_VECTOR | VT_VARIANT), 0, 1, src]);
+            ctx.memory.write::<[u32; 4]>(dst, [0x5555_5555; 4]);
+            assert_eq!(PropVariantCopy(&mut ctx, dst, src), E_INVALIDARG);
+            assert_eq!(ctx.memory.read::<[u32; 4]>(dst), [0x5555_5555; 4]);
+            assert_eq!(PropVariantClear(&mut ctx, src), STG_E_INVALIDPARAMETER);
+
+            // Huge vector count (u32::MAX) must fail immediately without spinning.
+            ctx.memory
+                .write::<[u32; 4]>(src, [u32::from(VT_VECTOR | VT_LPSTR), 0, u32::MAX, 0x2100]);
+            assert_eq!(PropVariantClear(&mut ctx, src), STG_E_INVALIDPARAMETER);
+            assert_eq!(ctx.memory.read::<[u32; 4]>(src), [0; 4]);
+
+            // Huge FreePropVariantArray count must fail immediately without spinning.
+            assert_eq!(
+                FreePropVariantArray(&mut ctx, u32::MAX, 0x2100),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                FreePropVariantArray(&mut ctx, 0x0100_0000, 0x2100),
+                E_INVALIDARG
+            );
+
+            // Partial failure in VT_VECTOR | VT_VARIANT rolls back and leaves dst untouched.
+            let elems = 0x2200u32;
+            let cstr = 0x2300u32;
+            crate::guest::write_user(&mut ctx.memory, cstr, b"rollback\0");
+            ctx.memory
+                .write::<[u32; 4]>(elems, [u32::from(VT_LPSTR), 0, cstr, 0]);
+            ctx.memory.write::<[u32; 4]>(
+                elems.wrapping_add(16),
+                [u32::from(VT_I4 | VT_BYREF), 0, 0, 0],
+            );
+            ctx.memory
+                .write::<[u32; 4]>(src, [u32::from(VT_VECTOR | VT_VARIANT), 0, 2, elems]);
+            ctx.memory.write::<[u32; 4]>(dst, [0xAAAA_AAAA; 4]);
+            assert_eq!(PropVariantCopy(&mut ctx, dst, src), DISP_E_BADVARTYPE);
+            assert_eq!(ctx.memory.read::<[u32; 4]>(dst), [0xAAAA_AAAA; 4]);
         },
     );
 }

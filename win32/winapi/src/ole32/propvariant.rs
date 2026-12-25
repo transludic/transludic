@@ -7,6 +7,8 @@ use runtime::Context;
 
 use super::{CoTaskMemAlloc, CoTaskMemFree, guest_method};
 
+const MAX_DEPTH: usize = 64;
+
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
 const E_OUTOFMEMORY: u32 = 0x8007_000e;
@@ -208,16 +210,18 @@ fn vector_elem_size(base: u16) -> Option<u32> {
     }
 }
 
-/// PropVariantClear: validates the VARTYPE (STG_E_INVALIDPARAMETER for invalid types), frees
-/// owned payloads (strings, CLSIDs, blobs, BSTRs, CLIPDATA, interfaces via `IUnknown::Release`,
-/// `VT_VECTOR` arrays and their elements, and `VT_ARRAY` SAFEARRAYs), and zeroes the 16-byte
-/// PROPVARIANT to `VT_EMPTY`.
-// provenance: wine-informed dlls/combase/combase.c PropVariantClear
-// Wine: dlls/combase/combase.c PropVariantClear
-#[win32_derive::dllexport]
-pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
+fn set_u32(buf: &mut [u8; 16], off: usize, val: u32) {
+    if let Some(slot) = buf.get_mut(off..off.saturating_add(4)) {
+        slot.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn prop_variant_clear_inner(ctx: &mut Context, pvar: u32, depth: usize) -> u32 {
     if pvar == 0 {
         return S_OK;
+    }
+    if depth >= MAX_DEPTH {
+        return STG_E_INVALIDPARAMETER;
     }
     if pvar < crate::guest::NULL_PAGE_END || crate::guest::bytes(&ctx.memory, pvar, 16).is_none() {
         crate::guest::bad_pointer("PropVariantClear", pvar);
@@ -265,34 +269,53 @@ pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
             let elems = ctx.memory.read::<u32>(pvar.wrapping_add(12));
             let base = vt & !VT_VECTOR;
             if elems != 0 {
-                match base {
-                    VT_VARIANT => {
-                        for i in 0..count {
-                            PropVariantClear(ctx, elems.wrapping_add(i.wrapping_mul(16)));
-                        }
-                    }
-                    VT_CF => {
-                        for i in 0..count {
-                            free_clipdata_payload(ctx, elems.wrapping_add(i.wrapping_mul(12)));
-                        }
-                    }
-                    VT_BSTR => {
-                        for i in 0..count {
-                            if let Some(b) = rd32(ctx, elems.wrapping_add(i.wrapping_mul(4))) {
-                                free_bstr(ctx, b);
+                let valid_span = vector_elem_size(base)
+                    .and_then(|sz| count.checked_mul(sz))
+                    .is_some_and(|total| {
+                        count == 0
+                            || crate::guest::user_bytes(&ctx.memory, elems, total as usize)
+                                .is_some()
+                    });
+                if !valid_span {
+                    crate::guest::bad_pointer("PropVariantClear(VT_VECTOR)", elems);
+                    hr = STG_E_INVALIDPARAMETER;
+                } else {
+                    match base {
+                        VT_VARIANT => {
+                            for i in 0..count {
+                                let r = prop_variant_clear_inner(
+                                    ctx,
+                                    elems.wrapping_add(i.wrapping_mul(16)),
+                                    depth.saturating_add(1),
+                                );
+                                if hr == S_OK && r != S_OK {
+                                    hr = r;
+                                }
                             }
                         }
-                    }
-                    VT_LPSTR | VT_LPWSTR => {
-                        for i in 0..count {
-                            if let Some(p) = rd32(ctx, elems.wrapping_add(i.wrapping_mul(4))) {
-                                CoTaskMemFree(ctx, p);
+                        VT_CF => {
+                            for i in 0..count {
+                                free_clipdata_payload(ctx, elems.wrapping_add(i.wrapping_mul(12)));
                             }
                         }
+                        VT_BSTR => {
+                            for i in 0..count {
+                                if let Some(b) = rd32(ctx, elems.wrapping_add(i.wrapping_mul(4))) {
+                                    free_bstr(ctx, b);
+                                }
+                            }
+                        }
+                        VT_LPSTR | VT_LPWSTR => {
+                            for i in 0..count {
+                                if let Some(p) = rd32(ctx, elems.wrapping_add(i.wrapping_mul(4))) {
+                                    CoTaskMemFree(ctx, p);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                    CoTaskMemFree(ctx, elems);
                 }
-                CoTaskMemFree(ctx, elems);
             }
         }
         _ if vt & VT_ARRAY != 0 => {
@@ -316,6 +339,17 @@ pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
     hr
 }
 
+/// PropVariantClear: validates the VARTYPE (STG_E_INVALIDPARAMETER for invalid types), frees
+/// owned payloads (strings, CLSIDs, blobs, BSTRs, CLIPDATA, interfaces via `IUnknown::Release`,
+/// `VT_VECTOR` arrays and their elements, and `VT_ARRAY` SAFEARRAYs), and zeroes the 16-byte
+/// PROPVARIANT to `VT_EMPTY`.
+// provenance: wine-informed dlls/combase/combase.c PropVariantClear
+// Wine: dlls/combase/combase.c PropVariantClear
+#[win32_derive::dllexport]
+pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
+    prop_variant_clear_inner(ctx, pvar, 0)
+}
+
 /// FreePropVariantArray: clears `cVariants` PROPVARIANTs in `rgvars`.
 // provenance: wine-informed dlls/combase/combase.c FreePropVariantArray
 // Wine: dlls/combase/combase.c FreePropVariantArray
@@ -324,9 +358,19 @@ pub fn FreePropVariantArray(ctx: &mut Context, cVariants: u32, rgvars: u32) -> u
     if rgvars == 0 {
         return E_INVALIDARG;
     }
+    if cVariants == 0 {
+        return S_OK;
+    }
+    let Some(total_bytes) = cVariants.checked_mul(16) else {
+        return E_INVALIDARG;
+    };
+    if crate::guest::user_bytes(&ctx.memory, rgvars, total_bytes as usize).is_none() {
+        crate::guest::bad_pointer("FreePropVariantArray", rgvars);
+        return E_INVALIDARG;
+    }
     let mut hr = S_OK;
     for i in 0..cVariants {
-        let r = PropVariantClear(ctx, rgvars.wrapping_add(i.wrapping_mul(16)));
+        let r = prop_variant_clear_inner(ctx, rgvars.wrapping_add(i.wrapping_mul(16)), 0);
         if hr == S_OK && r != S_OK {
             hr = r;
         }
@@ -334,14 +378,8 @@ pub fn FreePropVariantArray(ctx: &mut Context, cVariants: u32, rgvars: u32) -> u
     hr
 }
 
-/// PropVariantCopy: validates `pvarSrc`'s VARTYPE (`DISP_E_BADVARTYPE` leaving `pvarDest`
-/// untouched), then deep-copies strings, BSTRs, CLSIDs, blobs, CLIPDATA, vectors, arrays,
-/// and AddRefs interface pointers into `pvarDest`.
-// provenance: wine-informed dlls/combase/combase.c PropVariantCopy
-// Wine: dlls/combase/combase.c PropVariantCopy
-#[win32_derive::dllexport]
-pub fn PropVariantCopy(ctx: &mut Context, pvarDest: u32, pvarSrc: u32) -> u32 {
-    if pvarDest == 0 || pvarSrc == 0 {
+fn prop_variant_copy_inner(ctx: &mut Context, pvarDest: u32, pvarSrc: u32, depth: usize) -> u32 {
+    if pvarDest == 0 || pvarSrc == 0 || depth >= MAX_DEPTH {
         return E_INVALIDARG;
     }
     let Some(src) = crate::guest::user_bytes(&ctx.memory, pvarSrc, 16)
@@ -367,63 +405,53 @@ pub fn PropVariantCopy(ctx: &mut Context, pvarDest: u32, pvarSrc: u32) -> u32 {
             .map_or(0, u32::from_le_bytes)
     };
 
-    // Shallow copy first, matching Wine's `*pvarDest = *pvarSrc`.
-    crate::guest::write_user(&mut ctx.memory, pvarDest, &src);
+    // Build the full deep copy into a staging buffer before committing to `pvarDest`, so any
+    // allocation or element-copy failure rolls back cleanly without leaving dangling or aliased
+    // pointers in `pvarDest`.
+    let mut staged = src;
 
     match vt {
-        0..=7 | 10 | 11 | 14 | 16..=23 | VT_FILETIME => S_OK,
+        0..=7 | 10 | 11 | 14 | 16..=23 | VT_FILETIME => {}
         VT_DISPATCH | VT_UNKNOWN | VT_STREAM | VT_STORAGE | VT_STREAMED_OBJECT
         | VT_STORED_OBJECT => {
             let p = w(8);
             if p != 0 {
                 guest_method(ctx, p, 1, &[]);
             }
-            S_OK
         }
         VT_CLSID => {
             let p = w(8);
             if p != 0 {
+                if crate::guest::user_bytes(&ctx.memory, p, 16).is_none() {
+                    return E_INVALIDARG;
+                }
                 let copy = CoTaskMemAlloc(ctx, 16);
                 if copy == 0 || !crate::guest::copy(&mut ctx.memory, copy, p, 16) {
                     CoTaskMemFree(ctx, copy);
                     return E_OUTOFMEMORY;
                 }
-                crate::guest::write_user(
-                    &mut ctx.memory,
-                    pvarDest.wrapping_add(8),
-                    &copy.to_le_bytes(),
-                );
+                set_u32(&mut staged, 8, copy);
             }
-            S_OK
         }
         VT_LPSTR => {
-            let p = w(8);
-            let Some(copy) = dup_cstr(ctx, p) else {
+            let Some(copy) = dup_cstr(ctx, w(8)) else {
                 return E_OUTOFMEMORY;
             };
-            crate::guest::write_user(
-                &mut ctx.memory,
-                pvarDest.wrapping_add(8),
-                &copy.to_le_bytes(),
-            );
-            S_OK
+            set_u32(&mut staged, 8, copy);
         }
         VT_LPWSTR => {
-            let p = w(8);
-            let Some(copy) = dup_wstr(ctx, p) else {
+            let Some(copy) = dup_wstr(ctx, w(8)) else {
                 return E_OUTOFMEMORY;
             };
-            crate::guest::write_user(
-                &mut ctx.memory,
-                pvarDest.wrapping_add(8),
-                &copy.to_le_bytes(),
-            );
-            S_OK
+            set_u32(&mut staged, 8, copy);
         }
         VT_BLOB | VT_BLOB_OBJECT => {
             let len = w(8);
             let p = w(12);
             if p != 0 {
+                if len > 0 && crate::guest::user_bytes(&ctx.memory, p, len as usize).is_none() {
+                    return E_INVALIDARG;
+                }
                 let copy = CoTaskMemAlloc(ctx, len);
                 if copy == 0
                     || (len > 0 && !crate::guest::copy(&mut ctx.memory, copy, p, len as usize))
@@ -431,25 +459,14 @@ pub fn PropVariantCopy(ctx: &mut Context, pvarDest: u32, pvarSrc: u32) -> u32 {
                     CoTaskMemFree(ctx, copy);
                     return E_OUTOFMEMORY;
                 }
-                crate::guest::write_user(
-                    &mut ctx.memory,
-                    pvarDest.wrapping_add(12),
-                    &copy.to_le_bytes(),
-                );
+                set_u32(&mut staged, 12, copy);
             }
-            S_OK
         }
         VT_BSTR => {
-            let p = w(8);
-            let Some(copy) = dup_bstr_nul(ctx, p) else {
+            let Some(copy) = dup_bstr_nul(ctx, w(8)) else {
                 return E_OUTOFMEMORY;
             };
-            crate::guest::write_user(
-                &mut ctx.memory,
-                pvarDest.wrapping_add(8),
-                &copy.to_le_bytes(),
-            );
-            S_OK
+            set_u32(&mut staged, 8, copy);
         }
         VT_CF => {
             let src_clip = w(8);
@@ -459,13 +476,8 @@ pub fn PropVariantCopy(ctx: &mut Context, pvarDest: u32, pvarSrc: u32) -> u32 {
                     CoTaskMemFree(ctx, dst_clip);
                     return E_OUTOFMEMORY;
                 }
-                crate::guest::write_user(
-                    &mut ctx.memory,
-                    pvarDest.wrapping_add(8),
-                    &dst_clip.to_le_bytes(),
-                );
+                set_u32(&mut staged, 8, dst_clip);
             }
-            S_OK
         }
         _ if vt & VT_VECTOR != 0 => {
             let base = vt & !VT_VECTOR;
@@ -475,114 +487,193 @@ pub fn PropVariantCopy(ctx: &mut Context, pvarDest: u32, pvarSrc: u32) -> u32 {
             let count = w(8);
             let src_elems = w(12);
             if count == 0 {
-                crate::guest::write_user(
-                    &mut ctx.memory,
-                    pvarDest.wrapping_add(12),
-                    &0u32.to_le_bytes(),
-                );
-                return S_OK;
-            }
-            let Some(total_bytes) = count.checked_mul(elem_size) else {
-                return E_OUTOFMEMORY;
-            };
-            let dst_elems = CoTaskMemAlloc(ctx, total_bytes);
-            if dst_elems == 0 {
-                return E_OUTOFMEMORY;
-            }
-            crate::guest::write_user(
-                &mut ctx.memory,
-                pvarDest.wrapping_add(12),
-                &dst_elems.to_le_bytes(),
-            );
-            match base {
-                VT_VARIANT => {
-                    for i in 0..count {
-                        let off = i.wrapping_mul(16);
-                        PropVariantCopy(
-                            ctx,
-                            dst_elems.wrapping_add(off),
-                            src_elems.wrapping_add(off),
-                        );
-                    }
+                set_u32(&mut staged, 12, 0);
+            } else {
+                let Some(total_bytes) = count.checked_mul(elem_size) else {
+                    return E_OUTOFMEMORY;
+                };
+                if src_elems == 0
+                    || crate::guest::user_bytes(&ctx.memory, src_elems, total_bytes as usize)
+                        .is_none()
+                {
+                    return E_INVALIDARG;
                 }
-                VT_CF => {
-                    for i in 0..count {
-                        let off = i.wrapping_mul(12);
-                        copy_clipdata_fields(
-                            ctx,
-                            dst_elems.wrapping_add(off),
-                            src_elems.wrapping_add(off),
-                        );
-                    }
+                let dst_elems = CoTaskMemAlloc(ctx, total_bytes);
+                if dst_elems == 0 {
+                    return E_OUTOFMEMORY;
                 }
-                VT_BSTR => {
-                    for i in 0..count {
-                        let off = i.wrapping_mul(4);
-                        let b = rd32(ctx, src_elems.wrapping_add(off)).unwrap_or(0);
-                        let copy = dup_bstr_nul(ctx, b).unwrap_or(0);
-                        crate::guest::write_user(
+                crate::guest::fill(&mut ctx.memory, dst_elems, total_bytes as usize, 0);
+                let copy_hr = match base {
+                    VT_VARIANT => {
+                        let mut err = S_OK;
+                        for i in 0..count {
+                            let off = i.wrapping_mul(16);
+                            let hr = prop_variant_copy_inner(
+                                ctx,
+                                dst_elems.wrapping_add(off),
+                                src_elems.wrapping_add(off),
+                                depth.saturating_add(1),
+                            );
+                            if hr != S_OK {
+                                for j in 0..i {
+                                    prop_variant_clear_inner(
+                                        ctx,
+                                        dst_elems.wrapping_add(j.wrapping_mul(16)),
+                                        depth.saturating_add(1),
+                                    );
+                                }
+                                err = hr;
+                                break;
+                            }
+                        }
+                        err
+                    }
+                    VT_CF => {
+                        let mut err = S_OK;
+                        for i in 0..count {
+                            let off = i.wrapping_mul(12);
+                            if !copy_clipdata_fields(
+                                ctx,
+                                dst_elems.wrapping_add(off),
+                                src_elems.wrapping_add(off),
+                            ) {
+                                for j in 0..i {
+                                    free_clipdata_payload(
+                                        ctx,
+                                        dst_elems.wrapping_add(j.wrapping_mul(12)),
+                                    );
+                                }
+                                err = E_OUTOFMEMORY;
+                                break;
+                            }
+                        }
+                        err
+                    }
+                    VT_BSTR => {
+                        let mut err = S_OK;
+                        for i in 0..count {
+                            let off = i.wrapping_mul(4);
+                            let Some(b) = rd32(ctx, src_elems.wrapping_add(off)) else {
+                                err = E_INVALIDARG;
+                                for j in 0..i {
+                                    if let Some(prev) = rd32(ctx, dst_elems.wrapping_add(j * 4)) {
+                                        free_bstr(ctx, prev);
+                                    }
+                                }
+                                break;
+                            };
+                            let Some(copy) = dup_bstr_nul(ctx, b) else {
+                                err = E_OUTOFMEMORY;
+                                for j in 0..i {
+                                    if let Some(prev) = rd32(ctx, dst_elems.wrapping_add(j * 4)) {
+                                        free_bstr(ctx, prev);
+                                    }
+                                }
+                                break;
+                            };
+                            crate::guest::write_user(
+                                &mut ctx.memory,
+                                dst_elems.wrapping_add(off),
+                                &copy.to_le_bytes(),
+                            );
+                        }
+                        err
+                    }
+                    VT_LPSTR | VT_LPWSTR => {
+                        let mut err = S_OK;
+                        for i in 0..count {
+                            let off = i.wrapping_mul(4);
+                            let Some(p) = rd32(ctx, src_elems.wrapping_add(off)) else {
+                                err = E_INVALIDARG;
+                                for j in 0..i {
+                                    if let Some(prev) = rd32(ctx, dst_elems.wrapping_add(j * 4)) {
+                                        CoTaskMemFree(ctx, prev);
+                                    }
+                                }
+                                break;
+                            };
+                            let dup = if base == VT_LPSTR {
+                                dup_cstr(ctx, p)
+                            } else {
+                                dup_wstr(ctx, p)
+                            };
+                            let Some(copy) = dup else {
+                                err = E_OUTOFMEMORY;
+                                for j in 0..i {
+                                    if let Some(prev) = rd32(ctx, dst_elems.wrapping_add(j * 4)) {
+                                        CoTaskMemFree(ctx, prev);
+                                    }
+                                }
+                                break;
+                            };
+                            crate::guest::write_user(
+                                &mut ctx.memory,
+                                dst_elems.wrapping_add(off),
+                                &copy.to_le_bytes(),
+                            );
+                        }
+                        err
+                    }
+                    _ => {
+                        if crate::guest::copy(
                             &mut ctx.memory,
-                            dst_elems.wrapping_add(off),
-                            &copy.to_le_bytes(),
-                        );
+                            dst_elems,
+                            src_elems,
+                            total_bytes as usize,
+                        ) {
+                            S_OK
+                        } else {
+                            E_INVALIDARG
+                        }
                     }
+                };
+                if copy_hr != S_OK {
+                    CoTaskMemFree(ctx, dst_elems);
+                    return copy_hr;
                 }
-                VT_LPSTR => {
-                    for i in 0..count {
-                        let off = i.wrapping_mul(4);
-                        let p = rd32(ctx, src_elems.wrapping_add(off)).unwrap_or(0);
-                        let copy = dup_cstr(ctx, p).unwrap_or(0);
-                        crate::guest::write_user(
-                            &mut ctx.memory,
-                            dst_elems.wrapping_add(off),
-                            &copy.to_le_bytes(),
-                        );
-                    }
-                }
-                VT_LPWSTR => {
-                    for i in 0..count {
-                        let off = i.wrapping_mul(4);
-                        let p = rd32(ctx, src_elems.wrapping_add(off)).unwrap_or(0);
-                        let copy = dup_wstr(ctx, p).unwrap_or(0);
-                        crate::guest::write_user(
-                            &mut ctx.memory,
-                            dst_elems.wrapping_add(off),
-                            &copy.to_le_bytes(),
-                        );
-                    }
-                }
-                _ => {
-                    if !crate::guest::copy(
-                        &mut ctx.memory,
-                        dst_elems,
-                        src_elems,
-                        total_bytes as usize,
-                    ) {
-                        CoTaskMemFree(ctx, dst_elems);
-                        return E_INVALIDARG;
-                    }
-                }
+                set_u32(&mut staged, 12, dst_elems);
             }
-            S_OK
         }
         _ if vt & VT_ARRAY != 0 => {
-            crate::guest::write_user(&mut ctx.memory, pvarDest.wrapping_add(8), &[0u8; 8]);
+            set_u32(&mut staged, 8, 0);
+            set_u32(&mut staged, 12, 0);
             let psa = w(8);
-            if psa == 0 {
-                return S_OK;
-            }
-            if let Some(hr) = call_oleaut32(ctx, "SafeArrayCopy", &[psa, pvarDest.wrapping_add(8)])
-            {
-                hr
-            } else {
-                crate::faked::faked!(
-                    kind: "refused",
-                    "ole32",
-                    "PropVariantCopy: SafeArrayCopy not loaded (VT_ARRAY not copied)"
-                );
-                E_NOTIMPL
+            if psa != 0 {
+                let tmp = CoTaskMemAlloc(ctx, 4);
+                if tmp == 0 {
+                    return E_OUTOFMEMORY;
+                }
+                crate::guest::write_user(&mut ctx.memory, tmp, &0u32.to_le_bytes());
+                let res = call_oleaut32(ctx, "SafeArrayCopy", &[psa, tmp]);
+                let copied_psa = rd32(ctx, tmp).unwrap_or(0);
+                CoTaskMemFree(ctx, tmp);
+                match res {
+                    Some(S_OK) => set_u32(&mut staged, 8, copied_psa),
+                    Some(hr) => return hr,
+                    None => {
+                        crate::faked::faked!(
+                            kind: "refused",
+                            "ole32",
+                            "PropVariantCopy: SafeArrayCopy not loaded (VT_ARRAY not copied)"
+                        );
+                        return E_NOTIMPL;
+                    }
+                }
             }
         }
-        _ => DISP_E_BADVARTYPE,
+        _ => return DISP_E_BADVARTYPE,
     }
+
+    crate::guest::write_user(&mut ctx.memory, pvarDest, &staged);
+    S_OK
+}
+
+/// PropVariantCopy: validates `pvarSrc`'s VARTYPE (`DISP_E_BADVARTYPE` leaving `pvarDest`
+/// untouched), then deep-copies strings, BSTRs, CLSIDs, blobs, CLIPDATA, vectors, arrays,
+/// and AddRefs interface pointers into `pvarDest`.
+// provenance: wine-informed dlls/combase/combase.c PropVariantCopy
+// Wine: dlls/combase/combase.c PropVariantCopy
+#[win32_derive::dllexport]
+pub fn PropVariantCopy(ctx: &mut Context, pvarDest: u32, pvarSrc: u32) -> u32 {
+    prop_variant_copy_inner(ctx, pvarDest, pvarSrc, 0)
 }

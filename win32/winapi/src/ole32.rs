@@ -205,6 +205,10 @@ fn revoke_ended(ctx: &mut Context) {
         if let Some(filter) = apartments(|a| a.filters.remove(&apartment)) {
             crate::ole32_inproc::call_method(ctx, filter, 2, &[]);
         }
+        let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = g.as_mut() {
+            map.remove(&apartment);
+        }
     }
 }
 
@@ -1213,11 +1217,16 @@ pub fn StringFromCLSID(ctx: &mut Context, rclsid: u32, lplpsz: u32) -> u32 {
     S_OK
 }
 
-static EXTERNAL_LOCKS: std::sync::Mutex<Option<crate::fxhash::FxHashMap<u32, u32>>> =
-    std::sync::Mutex::new(None);
+/// Per-apartment external strong lock counts: apartment_id -> (pUnk -> count).
+static EXTERNAL_LOCKS: std::sync::Mutex<
+    Option<crate::fxhash::FxHashMap<u64, crate::fxhash::FxHashMap<u32, u32>>>,
+> = std::sync::Mutex::new(None);
 
 /// CoLockObjectExternal: adds or removes an external strong reference on `pUnk` for the
 /// current COM apartment. Outside any apartment returns `CO_E_NOTINITIALIZED`.
+/// Note: `fLastUnlockReleases` controls stub-manager teardown on Windows when the final external
+/// lock is removed; winapi has no cross-apartment stub manager, so each unlock releases one
+/// strong reference held by this apartment.
 // provenance: wine-informed dlls/combase/combase.c CoLockObjectExternal
 // Wine: dlls/combase/combase.c CoLockObjectExternal (CO_E_NOTINITIALIZED outside apartment;
 // AddRef on lock, Release on unlock when locked)
@@ -1231,28 +1240,35 @@ pub fn CoLockObjectExternal(
     if pUnk == 0 {
         return E_INVALIDARG;
     }
-    if apartment_id(ctx.thread_id).is_none() {
+    let Some(apt) = apartment_id(ctx.thread_id) else {
         return CO_E_NOTINITIALIZED;
-    }
+    };
     if fLock != 0 {
         guest_method(ctx, pUnk, 1, &[]);
         let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
         let map = g.get_or_insert_with(Default::default);
-        let entry = map.entry(pUnk).or_insert(0);
+        let entry = map.entry(apt).or_default().entry(pUnk).or_insert(0);
         *entry = entry.saturating_add(1);
     } else {
         let should_release = {
             let mut g = EXTERNAL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
             let map = g.get_or_insert_with(Default::default);
-            match map.get_mut(&pUnk) {
-                Some(n) if *n > 0 => {
-                    *n = n.saturating_sub(1);
-                    if *n == 0 {
-                        map.remove(&pUnk);
+            if let Some(apt_locks) = map.get_mut(&apt) {
+                match apt_locks.get_mut(&pUnk) {
+                    Some(n) if *n > 0 => {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            apt_locks.remove(&pUnk);
+                        }
+                        if apt_locks.is_empty() {
+                            map.remove(&apt);
+                        }
+                        true
                     }
-                    true
+                    _ => false,
                 }
-                _ => false,
+            } else {
+                false
             }
         };
         if should_release {
@@ -1266,13 +1282,20 @@ pub fn CoLockObjectExternal(
 // provenance: wine-informed dlls/combase/combase.c CoFreeUnusedLibraries
 // Wine: dlls/combase/combase.c CoFreeUnusedLibraries -> CoFreeUnusedLibrariesEx(INFINITE, 0)
 #[win32_derive::dllexport]
-pub fn CoFreeUnusedLibraries(_ctx: &mut Context) {}
+pub fn CoFreeUnusedLibraries(ctx: &mut Context) {
+    CoFreeUnusedLibrariesEx(ctx, u32::MAX, 0);
+}
 
 /// CoFreeUnusedLibrariesEx: unloads idle in-process COM servers past `dwUnloadDelay`.
 // provenance: wine-informed dlls/combase/combase.c CoFreeUnusedLibrariesEx
 // Wine: dlls/combase/combase.c CoFreeUnusedLibrariesEx
 #[win32_derive::dllexport]
-pub fn CoFreeUnusedLibrariesEx(_ctx: &mut Context, _dwUnloadDelay: u32, _dwReserved: u32) {}
+pub fn CoFreeUnusedLibrariesEx(_ctx: &mut Context, _dwUnloadDelay: u32, _dwReserved: u32) {
+    crate::faked::faked!(
+        "ole32",
+        "CoFreeUnusedLibrariesEx: in-process COM server DLLs are not unloaded"
+    );
+}
 
 /// StringFromGUID2: "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" as UTF-16; its length with the NUL
 /// (39), or 0 if `cchMax` is too small.
