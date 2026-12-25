@@ -335,8 +335,15 @@ pub mod lock_audit {
     pub const WINAPI_GIL: u8 = 20;
     /// `user32::State` / `ddraw::State`.
     pub const USER32_DDRAW: u8 = 30;
-    /// `d3d*` / `opengl32` / `gdi32` / `dsound` / `winmm`.
+    /// `d3d*` / `opengl32` / `dsound` / `winmm`.
     pub const D3D_GDI_AUDIO: u8 = 35;
+    /// `gdi32::STATE` (acquired under `d3d9` `SURFACE_DCS`: 35 -> 36).
+    pub const GDI32: u8 = 36;
+    /// Auxiliary subsystem tables taken under rank-35 locks (`dsound::DEVICES`, `dsound8::*`,
+    /// `dsound_propset::OBJECTS`, `dsdmo::OBJS`).
+    pub const DSOUND_AUX: u8 = 37;
+    /// Lazy COM vtable initialization (`com::VTABLE_INIT`, calls `lookup_export` (40) / heap (50)).
+    pub const COM_VTABLE: u8 = 38;
     /// `kernel32::STATE`.
     pub const KERNEL32: u8 = 40;
     /// `kernel32::file` handle/open state.

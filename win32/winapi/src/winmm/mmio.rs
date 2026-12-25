@@ -173,7 +173,7 @@ fn mci_sysinfo(ctx: &mut Context, all: bool, flags: u32, parms: u32) -> u32 {
 // MCIERR_NULL_PARAMETER_BLOCK; MCI_Close: no such device MCIERR_INVALID_DEVICE_ID; other
 // commands to MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL, to a device MCI_SendCommandFrom32's
 // MCIERR_INVALID_DEVICE_ID); the answers recorded by deusex-web's tools/wineprobe/jksw_misc.c
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mciSendCommandA(
     ctx: &mut Context,
     mciId: u32,
@@ -222,7 +222,7 @@ pub fn mciSendCommandA(
 // MCIERR_NOTIFY_ON_AUTO_OPEN (mci.c, todo_wine). Not from Wine's implementation.
 // Wine: dlls/winmm/mci.c mciSendStringA (cited for its answers as the tests above check them;
 // its source wasn't read)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mciSendStringA(
     ctx: &mut Context,
     lpstrCommand: u32,

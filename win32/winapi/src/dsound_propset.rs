@@ -23,6 +23,10 @@ const E_PROP_ID_UNSUPPORTED: u32 = 0x8007_0490;
 static OBJECTS: std::sync::Mutex<Option<HashMap<u32, (u32, u32)>>> = std::sync::Mutex::new(None);
 
 fn objects<R>(f: impl FnOnce(&mut HashMap<u32, (u32, u32)>) -> R) -> R {
+    let _audit = crate::gil::lock_audit::push(
+        crate::gil::lock_audit::DSOUND_AUX,
+        "dsound_propset::OBJECTS",
+    );
     let mut g = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Default::default))
 }
@@ -51,7 +55,7 @@ pub fn for_buffer(ctx: &mut Context, buffer: u32) -> Option<u32> {
     if existing.is_some() {
         return existing;
     }
-    let built = unsafe { *std::ptr::addr_of!(IKsPropertySet::VTABLE) } != 0;
+    let built = com::load_vtable(std::ptr::addr_of!(IKsPropertySet::VTABLE)) != 0;
     let registered = built
         || IKsPropertySet::EXPORTS
             .iter()
@@ -82,19 +86,14 @@ pub mod IKsPropertySet {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// The buffer's QueryInterface, as the buffer's own vtable answers it: a DirectSoundCreate8
     /// buffer's grants IDirectSoundBuffer8 (issue 1984: the DS1 one refused it). A `this` that
     /// isn't a property set we handed out is refused (logged): Wine would read through it.
     // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_QueryInterface (IDirectSoundBuffer8_QueryInterface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
         let Some(buffer) = objects(|o| o.get(&this).map(|v| v.0)) else {
             crate::faked::qi_refused(&ctx.memory, "dsound", "IKsPropertySet", riid);
@@ -107,7 +106,7 @@ pub mod IKsPropertySet {
     }
 
     // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_AddRef
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         objects(|o| {
             o.get_mut(&this).map_or(0, |v| {
@@ -121,7 +120,7 @@ pub mod IKsPropertySet {
     /// 0 (Wine's numIfaces), the property set with it.
     // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_Release (refiks 0 and numIfaces 0:
     // secondarybuffer_destroy; the primary buffer's stays)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         let Some((buffer, refs)) = objects(|o| {
             o.get_mut(&this).map(|v| {
@@ -138,7 +137,7 @@ pub mod IKsPropertySet {
     }
 
     // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_Get
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Get(
         _ctx: &mut Context,
         _this: u32,
@@ -154,7 +153,7 @@ pub mod IKsPropertySet {
     }
 
     // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_Set
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Set(
         _ctx: &mut Context,
         _this: u32,
@@ -169,7 +168,7 @@ pub mod IKsPropertySet {
     }
 
     // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_QuerySupport
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QuerySupport(
         _ctx: &mut Context,
         _this: u32,

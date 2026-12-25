@@ -7,7 +7,7 @@ use crate::kernel32::HMODULE;
 /// (nothing plays), anything else fails as Wine's does for a sound it can't open (FALSE),
 /// reported.
 // provenance: wine-informed dlls/winmm/playsound.c PlaySoundW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PlaySoundW(
     _ctx: &mut Context,
     pszSound: u32, /* WSTR */
@@ -47,7 +47,7 @@ fn stops(sound: u32, flags: u32) -> bool {
 // set CD music volume; Wine's answers when it finds no device (each cited below).
 const MMSYSERR_BADDEVICEID: u32 = 2;
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn auxGetNumDevs(_ctx: &mut Context) -> u32 {
     0
 }
@@ -59,7 +59,7 @@ const MMSYSERR_INVALPARAM: u32 = 11;
 // Wine: dlls/winmm/winmm.c auxGetDevCapsA (no caps: MMSYSERR_INVALPARAM) -> auxGetDevCapsW (no
 // such device: MMSYSERR_BADDEVICEID)
 // provenance: wine-informed dlls/winmm/winmm.c auxGetDevCapsA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn auxGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pac: u32, _cbac: u32) -> u32 {
     if pac == 0 {
         return MMSYSERR_INVALPARAM;
@@ -69,7 +69,7 @@ pub fn auxGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pac: u32, _cbac: u32)
 
 // Wine: dlls/winmm/winmm.c auxSetVolume (no such device: MMSYSERR_INVALHANDLE)
 // provenance: wine-informed dlls/winmm/winmm.c auxSetVolume
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn auxSetVolume(_ctx: &mut Context, _uDeviceID: u32, _dwVolume: u32) -> u32 {
     MMSYSERR_INVALHANDLE
 }
@@ -77,7 +77,7 @@ pub fn auxSetVolume(_ctx: &mut Context, _uDeviceID: u32, _dwVolume: u32) -> u32 
 /// auxGetVolume: no auxiliary device, so MMSYSERR_INVALHANDLE for any id (the volume is left).
 // Wine: dlls/winmm/winmm.c auxGetVolume (MMDRV_Get finds no device: MMSYSERR_INVALHANDLE)
 // provenance: wine-informed dlls/winmm/winmm.c auxGetVolume
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn auxGetVolume(_ctx: &mut Context, _uDeviceID: u32, _lpdwVolume: u32) -> u32 {
     MMSYSERR_INVALHANDLE
 }
@@ -86,7 +86,7 @@ pub fn auxGetVolume(_ctx: &mut Context, _uDeviceID: u32, _lpdwVolume: u32) -> u3
 /// reported.
 // Wine: dlls/winmm/playsound.c PlaySoundA -> MULTIMEDIA_PlaySound
 // provenance: wine-informed dlls/winmm/playsound.c PlaySoundA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PlaySoundA(_ctx: &mut Context, pszSound: u32, _hmod: HMODULE, fdwSound: u32) -> bool {
     // As PlaySoundW (issue 0944: it reported success silently).
     if stops(pszSound, fdwSound) {

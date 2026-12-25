@@ -74,7 +74,7 @@ fn open_device(hwo: u32) -> bool {
     hwo == HWO && state().wave.is_some()
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutGetNumDevs(_ctx: &mut Context) -> u32 {
     1
 }
@@ -138,14 +138,14 @@ fn wave_out_caps(ctx: &mut Context, id: u32, caps: u32, size: u32, wide: bool) -
 
 // Wine: dlls/winmm/waveform.c waveOutGetDevCapsA (as waveOutGetDevCapsW, the name narrowed)
 // provenance: wine-informed dlls/winmm/waveform.c waveOutGetDevCapsA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutGetDevCapsA(ctx: &mut Context, uDeviceID: u32, pwoc: u32, cbwoc: u32) -> u32 {
     wave_out_caps(ctx, uDeviceID, pwoc, cbwoc, false)
 }
 
 // Wine: dlls/winmm/waveform.c waveOutGetDevCapsW
 // provenance: wine-informed dlls/winmm/waveform.c waveOutGetDevCapsW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutGetDevCapsW(ctx: &mut Context, uDeviceID: u32, pwoc: u32, cbwoc: u32) -> u32 {
     wave_out_caps(ctx, uDeviceID, pwoc, cbwoc, true)
 }
@@ -203,6 +203,8 @@ impl Notify {
                 ctx.call_guest(f, &[hwo, msg, instance, hdr, 0]);
             }
             Notify::Window(hwnd) => {
+                // Escalate at rank 0 (no subsystem lock held) before touching GIL-protected user32.
+                let _g = crate::gil::enter("winmm notify window");
                 crate::user32::PostMessageA(
                     ctx,
                     crate::user32::HWND::from_raw(hwnd),
@@ -212,6 +214,8 @@ impl Notify {
                 );
             }
             Notify::Thread(tid) => {
+                // Escalate at rank 0 (no subsystem lock held) before touching GIL-protected user32.
+                let _g = crate::gil::enter("winmm notify thread");
                 crate::user32::PostThreadMessageA(ctx, tid, msg, hwo, hdr);
             }
             Notify::Event(h) => {
@@ -665,7 +669,7 @@ pub fn waveOutOpen(
 /// order before this returns. MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutReset -> WINMM_Reset
 // provenance: wine-informed dlls/winmm/waveform.c waveOutReset
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
     if !open_device(hwo) {
         return MMSYSERR_INVALHANDLE;
@@ -717,7 +721,7 @@ pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
 /// waveOutBreakLoop: a no-op (faked!), returning MMSYSERR_NOERROR for the open device and
 /// MMSYSERR_INVALHANDLE otherwise; a loop playing keeps looping (until waveOutReset). Ending it
 /// is an open follow-up (see wave_loop).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutBreakLoop(_ctx: &mut Context, hwo: u32) -> u32 {
     if !open_device(hwo) {
         return MMSYSERR_INVALHANDLE;
@@ -733,7 +737,7 @@ pub fn waveOutBreakLoop(_ctx: &mut Context, hwo: u32) -> u32 {
 /// waveOutRestart; MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutPause -> WINMM_Pause (the stream stopped, device->stopped)
 // provenance: wine-informed dlls/winmm/waveform.c waveOutPause
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutPause(_ctx: &mut Context, hwo: u32) -> u32 {
     set_paused(hwo, true)
 }
@@ -764,7 +768,7 @@ fn drain_reset_blocks(ctx: &mut Context) {
 /// MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutRestart -> WINMM_Restart (the stream started if stopped)
 // provenance: wine-informed dlls/winmm/waveform.c waveOutRestart
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutRestart(_ctx: &mut Context, hwo: u32) -> u32 {
     set_paused(hwo, false)
 }
@@ -817,7 +821,7 @@ fn set_paused(hwo: u32, paused: bool) -> u32 {
 /// what is written from now on; MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutSetVolume (the stream's channel volumes, each word / 0xffff)
 // provenance: wine-informed dlls/winmm/waveform.c waveOutSetVolume
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutSetVolume(_ctx: &mut Context, hwo: u32, dwVolume: u32) -> u32 {
     if !open_device(hwo) {
         return MMSYSERR_INVALHANDLE;
@@ -834,7 +838,7 @@ pub fn waveOutSetVolume(_ctx: &mut Context, hwo: u32, dwVolume: u32) -> u32 {
 // Wine: dlls/winmm/waveform.c waveOutClose (WINMM_ValidateAndLock, WODM_CLOSE, then
 // WINMM_NotifyClient(WOM_CLOSE); blocks still queued don't stop it)
 // provenance: wine-informed dlls/winmm/waveform.c waveOutClose
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutClose(ctx: &mut Context, hwo: u32) -> u32 {
     if !open_device(hwo) {
         return MMSYSERR_INVALHANDLE;
@@ -857,7 +861,7 @@ pub fn waveOutClose(ctx: &mut Context, hwo: u32) -> u32 {
 // Wine: dlls/winmm/waveform.c waveOutGetID (NULL: MMSYSERR_INVALPARAM, before the handle is
 // checked; not an open device: MMSYSERR_INVALHANDLE; the mapper's index is WAVE_MAPPER)
 // provenance: wine-informed dlls/winmm/waveform.c waveOutGetID
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutGetID(ctx: &mut Context, hwo: u32, puDeviceID: u32) -> u32 {
     if puDeviceID == 0 {
         return MMSYSERR_INVALPARAM;
@@ -1026,7 +1030,7 @@ fn set_header_flags(ctx: &mut Context, pwh: u32, flags: u32) {
 // Wine: dlls/winmm/waveform.c waveOutPrepareHeader ("if(!header || uSize < sizeof(WAVEHDR))",
 // WHDR_PREPARED already: MMSYSERR_NOERROR) -> WINMM_PrepareHeader ("flags cleared since w2k")
 // provenance: wine-informed dlls/winmm/waveform.c waveOutPrepareHeader, WINMM_PrepareHeader
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutPrepareHeader(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) -> u32 {
     if pwh == 0 || cbwh < std::mem::size_of::<WAVEHDR>() as u32 {
         return MMSYSERR_INVALPARAM;
@@ -1050,7 +1054,7 @@ pub fn waveOutPrepareHeader(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) ->
 /// unprepared one left as it is (both before the handle is checked).
 // Wine: dlls/winmm/waveform.c waveOutUnprepareHeader -> WINMM_UnprepareHeader
 // provenance: wine-informed dlls/winmm/waveform.c waveOutUnprepareHeader, WINMM_UnprepareHeader
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutUnprepareHeader(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) -> u32 {
     const WAVERR_STILLPLAYING: u32 = 33;
     if pwh == 0 || cbwh < std::mem::size_of::<WAVEHDR>() as u32 {
@@ -1078,7 +1082,7 @@ pub fn waveOutUnprepareHeader(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) 
 // "!header->lpData || !(header->dwFlags & WHDR_PREPARED)": WAVERR_UNPREPARED; WHDR_INQUEUE:
 // WAVERR_STILLPLAYING; then lpNext = NULL, ~WHDR_DONE, |WHDR_INQUEUE)
 // provenance: wine-informed dlls/winmm/waveform.c waveOutWrite
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutWrite(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) -> u32 {
     const WAVERR_STILLPLAYING: u32 = 33;
     const WAVERR_UNPREPARED: u32 = 34;
@@ -1135,7 +1139,7 @@ pub fn waveOutWrite(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) -> u32 {
 // Wine: dlls/winmm/waveform.c waveOutGetPosition -> WINMM_GetPosition, WINMM_FramesToMMTime
 // (played_frames; TIME_BYTES: MulDiv(frames, nAvgBytesPerSec, nSamplesPerSec))
 // provenance: wine-informed dlls/winmm/waveform.c waveOutGetPosition, WINMM_FramesToMMTime
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutGetPosition(ctx: &mut Context, hwo: u32, pmmt: u32, cbmmt: u32) -> u32 {
     const MMSYSERR_ERROR: u32 = 1;
     const MMTIME_SIZE: u32 = 12;
@@ -1179,7 +1183,7 @@ pub fn waveOutGetPosition(ctx: &mut Context, hwo: u32, pmmt: u32, cbmmt: u32) ->
 /// MMSYSERR_INVALPARAM for no pointer (before the handle is checked).
 // Wine: dlls/winmm/waveform.c waveOutGetVolume (the stream's channel volumes, each * 0xffff)
 // provenance: wine-informed dlls/winmm/waveform.c waveOutGetVolume
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutGetVolume(ctx: &mut Context, hwo: u32, pdwVolume: u32) -> u32 {
     if pdwVolume == 0 {
         return MMSYSERR_INVALPARAM;
@@ -1210,7 +1214,7 @@ pub fn waveOutGetVolume(ctx: &mut Context, hwo: u32, pdwVolume: u32) -> u32 {
 /// them) MMSYSERR_NOTSUPPORTED.
 // Wine: dlls/winmm/waveform.c waveOutMessage (g_out_voicecom_id: the default device, 0 here)
 // provenance: wine-informed dlls/winmm/waveform.c waveOutMessage
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn waveOutMessage(ctx: &mut Context, _hwo: u32, uMsg: u32, dw1: u32, dw2: u32) -> u32 {
     const MMSYSERR_NOTSUPPORTED: u32 = 8;
     const DRV_QUERYMAPPABLE: u32 = 0x0800 + 5;

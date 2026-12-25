@@ -127,14 +127,14 @@ struct State {
     procs: Vec<IoProcEntry>,
     files: Vec<Mmio>,
     counter: u16,
-    /// A guest dword for kernel32's out-parameters.
-    scratch: u32,
     heap: Option<crate::heap::Heap>,
 }
 
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let _audit =
+        crate::gil::lock_audit::push(crate::gil::lock_audit::D3D_GDI_AUDIO, "winmm::mmio::STATE");
     let mut guard = STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -265,16 +265,6 @@ fn free(ctx: &mut Context, addr: u32) {
     }
 }
 
-fn scratch(ctx: &mut Context) -> u32 {
-    let have = with_state(|s| s.scratch);
-    if have != 0 {
-        return have;
-    }
-    let a = alloc(ctx, 8);
-    with_state(|s| s.scratch = a);
-    a
-}
-
 fn file_of(h: u32) -> Option<(u32, Proc, bool, u32)> {
     with_state(|s| {
         s.files
@@ -386,7 +376,9 @@ fn dos_proc(ctx: &mut Context, mi: u32, msg: u32, p1: u32, p2: u32) -> u32 {
         }
         MMIOM_READ | MMIOM_WRITE | MMIOM_WRITEFLUSH => {
             let h = crate::HANDLE::from_raw(iget(mi, info::ADW_INFO));
-            let done = scratch(ctx);
+            // Per-call out-parameter dword so concurrent nolock mmioRead/mmioWrite threads
+            // cannot clobber each other's transferred byte count.
+            let done = alloc(ctx, 4);
             wr(ctx, done, 0);
             let ok = if msg == MMIOM_READ {
                 kernel32::ReadFile(
@@ -407,10 +399,11 @@ fn dos_proc(ctx: &mut Context, mi: u32, msg: u32, p1: u32, p2: u32) -> u32 {
                     crate::Ptr::new(0),
                 ) != 0
             };
+            let n = if ok { rd(ctx, done) } else { 0 };
+            free(ctx, done);
             if !ok {
                 return u32::MAX; // -1
             }
-            let n = rd(ctx, done);
             let off = iget(mi, info::DISK_OFFSET).wrapping_add(n);
             iset(mi, info::DISK_OFFSET, off);
             n
@@ -864,7 +857,7 @@ fn fail_open(ctx: &mut Context, h: u32, proc_: Proc, mi: u32) -> u32 {
 /// an installed procedure; MMIO_PARSE/MMIO_EXIST only resolve the name. 0 on failure, the
 /// error in the MMIOINFO's wErrorRet.
 // Wine: dlls/winmm/mmio.c mmioOpenA -> MMIO_Open
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, dwOpenFlags: u32) -> u32 {
     open(ctx, szFilename, lpmmioinfo, dwOpenFlags)
 }
@@ -872,7 +865,7 @@ pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, dwOpenFlag
 /// mmioOpenW: mmioOpenA with the name converted (a MAX_PATH buffer at least, so MMIO_PARSE's
 /// result is converted back).
 // Wine: dlls/winmm/mmio.c mmioOpenW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioOpenW(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, dwOpenFlags: u32) -> u32 {
     if szFilename == 0 {
         return open(ctx, 0, lpmmioinfo, dwOpenFlags);
@@ -917,7 +910,7 @@ pub fn mmioOpenW(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, dwOpenFlag
 
 /// mmioClose: flush, the procedure's close, the buffer released.
 // Wine: dlls/winmm/mmio.c mmioClose
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioClose(ctx: &mut Context, hmmio: u32, wFlags: u32) -> u32 {
     let Some((mi, proc_, ..)) = file_of(hmmio) else {
         return MMSYSERR_INVALHANDLE;
@@ -941,7 +934,7 @@ pub fn mmioClose(ctx: &mut Context, hmmio: u32, wFlags: u32) -> u32 {
 /// mmioRead: from the buffer, refilled as needed (unbuffered: the procedure directly); the
 /// bytes read, -1 for a bad handle.
 // Wine: dlls/winmm/mmio.c mmioRead
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioRead(ctx: &mut Context, hmmio: u32, pch: u32, cch: u32) -> i32 {
     let Some((mi, proc_, ..)) = file_of(hmmio) else {
         return -1;
@@ -999,7 +992,7 @@ pub fn mmioRead(ctx: &mut Context, hmmio: u32, pch: u32, cch: u32) -> i32 {
 /// mmioWrite: into the buffer, flushed as it fills (a memory file can't grow); unbuffered, the
 /// procedure directly. The bytes written, -1 for a bad handle.
 // Wine: dlls/winmm/mmio.c mmioWrite
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioWrite(ctx: &mut Context, hmmio: u32, pch: u32, cch: u32) -> i32 {
     let Some((mi, proc_, ..)) = file_of(hmmio) else {
         return -1;
@@ -1046,7 +1039,7 @@ pub fn mmioWrite(ctx: &mut Context, hmmio: u32, pch: u32, cch: u32) -> i32 {
 /// mmioSeek: within the buffer, or the buffer moved (not for memory files); the new offset, -1
 /// for a bad origin or a failed move.
 // Wine: dlls/winmm/mmio.c mmioSeek
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioSeek(ctx: &mut Context, hmmio: u32, lOffset: i32, iOrigin: i32) -> i32 {
     let Some((mi, proc_, loaded, file_size)) = file_of(hmmio) else {
         return MMSYSERR_INVALHANDLE as i32;
@@ -1103,7 +1096,7 @@ pub fn mmioSeek(ctx: &mut Context, hmmio: u32, lOffset: i32, iOrigin: i32) -> i3
 
 /// mmioGetInfo: a copy of the file's MMIOINFO.
 // Wine: dlls/winmm/mmio.c mmioGetInfo
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioGetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Some((mi, ..)) = file_of(hmmio) else {
         return MMSYSERR_INVALHANDLE;
@@ -1118,7 +1111,7 @@ pub fn mmioGetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
 
 /// mmioSetInfo: the file's MMIOINFO replaced, if its buffer pointers lie within the buffer.
 // Wine: dlls/winmm/mmio.c mmioSetInfo
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioSetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Some((mi, ..)) = file_of(hmmio) else {
         return MMSYSERR_INVALHANDLE;
@@ -1138,7 +1131,7 @@ pub fn mmioSetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
 
 /// mmioSetBuffer: the file's buffer changed (MMIO_SetBuffer).
 // Wine: dlls/winmm/mmio.c mmioSetBuffer
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioSetBuffer(
     ctx: &mut Context,
     hmmio: u32,
@@ -1154,7 +1147,7 @@ pub fn mmioSetBuffer(
 
 /// mmioFlush: a dirty buffer written back (MMIO_Flush).
 // Wine: dlls/winmm/mmio.c mmioFlush
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioFlush(ctx: &mut Context, hmmio: u32, wFlags: u32) -> u32 {
     flush(ctx, hmmio, wFlags)
 }
@@ -1162,7 +1155,7 @@ pub fn mmioFlush(ctx: &mut Context, hmmio: u32, wFlags: u32) -> u32 {
 /// mmioAdvance: the program's direct-access buffer written back (MMIO_WRITE, if dirty) and the
 /// next buffer loaded; the caller's MMIOINFO updated.
 // Wine: dlls/winmm/mmio.c mmioAdvance
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioAdvance(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, wFlags: u32) -> u32 {
     let Some((mi, proc_, _, file_size)) = file_of(hmmio) else {
         return MMSYSERR_INVALHANDLE;
@@ -1218,7 +1211,7 @@ pub fn mmioAdvance(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, wFlags: u32) 
 /// mmioStringToFOURCCA: up to four characters as a FOURCC, space-padded (MMIO_TOUPPER: upper
 /// case).
 // Wine: dlls/winmm/mmio.c mmioStringToFOURCCA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioStringToFOURCCA(ctx: &mut Context, sz: u32, uFlags: u32) -> u32 {
     let bytes = crate::guest::bytes(&ctx.memory, sz, 4)
         .map(<[u8]>::to_vec)
@@ -1228,14 +1221,14 @@ pub fn mmioStringToFOURCCA(ctx: &mut Context, sz: u32, uFlags: u32) -> u32 {
 
 /// mmioInstallIOProcA: install, remove or find an I/O procedure; the procedure, or NULL.
 // Wine: dlls/winmm/mmio.c mmioInstallIOProcA -> MMIO_InstallIOProc
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioInstallIOProcA(_ctx: &mut Context, fccIOProc: u32, pIOProc: u32, dwFlags: u32) -> u32 {
     install_proc(fccIOProc, pIOProc, dwFlags)
 }
 
 /// mmioSendMessage: a user message (MMIOM_USER and up) to the file's procedure.
 // Wine: dlls/winmm/mmio.c mmioSendMessage -> MMIO_SendMessage
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioSendMessage(
     ctx: &mut Context,
     hmmio: u32,
@@ -1256,7 +1249,7 @@ pub fn mmioSendMessage(
 /// within the parent, its MMCKINFO filled and the position at its data (after the type for RIFF
 /// and LIST).
 // Wine: dlls/winmm/mmio.c mmioDescend
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioDescend(ctx: &mut Context, hmmio: u32, lpck: u32, lpckParent: u32, wFlags: u32) -> u32 {
     if lpck == 0 {
         return MMSYSERR_INVALPARAM;
@@ -1316,7 +1309,7 @@ pub fn mmioDescend(ctx: &mut Context, hmmio: u32, lpck: u32, lpckParent: u32, wF
 /// mmioAscend: a chunk written to (MMIO_DIRTY) gets its size fixed up (odd sizes padded); the
 /// position moves past the chunk.
 // Wine: dlls/winmm/mmio.c mmioAscend
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32 {
     if file_of(hmmio).is_none() || lpck == 0 {
         return MMSYSERR_INVALHANDLE;
@@ -1327,14 +1320,17 @@ pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32
         let new_size = old.wrapping_sub(data);
         if new_size != rd(ctx, lpck.wrapping_add(4)) {
             wr(ctx, lpck.wrapping_add(4), new_size);
-            let tmp = scratch(ctx);
-            if new_size & 1 != 0 {
-                wr(ctx, tmp, 0);
-                mmioWrite(ctx, hmmio, tmp, 1);
+            let tmp = alloc(ctx, 4);
+            if tmp != 0 {
+                if new_size & 1 != 0 {
+                    wr(ctx, tmp, 0);
+                    mmioWrite(ctx, hmmio, tmp, 1);
+                }
+                mmioSeek(ctx, hmmio, data.wrapping_sub(4) as i32, SEEK_SET);
+                wr(ctx, tmp, new_size);
+                mmioWrite(ctx, hmmio, tmp, 4);
+                free(ctx, tmp);
             }
-            mmioSeek(ctx, hmmio, data.wrapping_sub(4) as i32, SEEK_SET);
-            wr(ctx, tmp, new_size);
-            mmioWrite(ctx, hmmio, tmp, 4);
         }
         wr(ctx, lpck.wrapping_add(16), 0);
     }
@@ -1351,7 +1347,7 @@ pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32
 /// mmioCreateChunk: a chunk header written at the position (MMIO_CREATERIFF/LIST: those, with
 /// the type), the MMCKINFO marked dirty for mmioAscend.
 // Wine: dlls/winmm/mmio.c mmioCreateChunk
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioCreateChunk(ctx: &mut Context, hmmio: u32, lpck: u32, wFlags: u32) -> u32 {
     let old = mmioSeek(ctx, hmmio, 0, SEEK_CUR) as u32;
     if wFlags == MMIO_CREATELIST {
@@ -1379,7 +1375,7 @@ pub fn mmioCreateChunk(ctx: &mut Context, hmmio: u32, lpck: u32, wFlags: u32) ->
 /// mmioRenameA: the rename message to the procedure the MMIOINFO (or the name's extension)
 /// names; DOS by default.
 // Wine: dlls/winmm/mmio.c mmioRenameA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mmioRenameA(
     ctx: &mut Context,
     szFileName: u32,
