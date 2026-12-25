@@ -112,6 +112,8 @@ mod sysparams;
 #[cfg(test)]
 mod tests_activate_owned;
 #[cfg(test)]
+mod tests_autoradio_c11;
+#[cfg(test)]
 mod tests_broadcast;
 #[cfg(test)]
 mod tests_cbt_activate;

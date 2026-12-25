@@ -671,6 +671,34 @@ fn max_check_state(btn_type: u32) -> u32 {
     }
 }
 
+/// Check `hwnd` and uncheck every other radio button in its `WS_GROUP` group.
+// Wine: dlls/user32/button.c BUTTON_CheckAutoRadioButton
+fn check_auto_radio_button(ctx: &mut Context, hwnd: u32) {
+    let parent = super::GetParent(ctx, HWND::from_raw(hwnd));
+    let mut visited = std::collections::BTreeSet::new();
+    let mut sibling = hwnd;
+    for _ in 0..4096 {
+        if sibling == 0 || !visited.insert(sibling) {
+            break;
+        }
+        if super::wnd::send_message(ctx, sibling, WM_GETDLGCODE, 0, 0)
+            == (DLGC_BUTTON | DLGC_RADIOBUTTON)
+        {
+            super::wnd::send_message(
+                ctx,
+                sibling,
+                BM_SETCHECK,
+                if sibling == hwnd { BST_CHECKED } else { 0 },
+                0,
+            );
+        }
+        if parent.is_null() {
+            break;
+        }
+        sibling = super::GetNextDlgGroupItem(ctx, parent, HWND::from_raw(sibling), false).to_raw();
+    }
+}
+
 /// Wine: dlls/user32/button.c ButtonWndProc_common.
 pub(crate) fn button_proc(
     ctx: &mut Context,
@@ -851,7 +879,7 @@ pub(crate) fn button_proc(
                         );
                     }
                     BS_AUTORADIOBUTTON => {
-                        super::wnd::send_message(ctx, hwnd, BM_SETCHECK, BST_CHECKED, 0);
+                        check_auto_radio_button(ctx, hwnd);
                     }
                     BS_AUTO3STATE => {
                         let next = if st & BST_INDETERMINATE != 0 {
