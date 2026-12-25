@@ -266,6 +266,76 @@ impl Front {
         self.draw(mem, mode, None, 0, n, Some(&verts));
     }
 
+    /// Replay vertices snapshotted when glDrawArrays/glDrawElements was compiled into a display
+    /// list (GL 1.1 spec 5.4).
+    pub fn draw_saved_imm(&mut self, mem: &runtime::Memory, mode: u32, verts: &[ImmVertex]) {
+        if verts.is_empty() {
+            return;
+        }
+        self.draw(mem, mode, None, 0, verts.len() as u32, Some(verts));
+    }
+
+    /// Snapshot enabled client arrays for `indices` at display-list compile time (GL 1.1 spec 5.4).
+    pub fn snapshot_vertices(&self, mem: &runtime::Memory, indices: &[u32]) -> Vec<ImmVertex> {
+        if !self.st.vertex.enabled || indices.is_empty() {
+            return Vec::new();
+        }
+        let read_attr = |a: &Array, idx: u32, mut out: [f32; 4]| -> [f32; 4] {
+            if !a.enabled {
+                return out;
+            }
+            let bpc = match a.ty {
+                e::BYTE | e::UNSIGNED_BYTE => 1u32,
+                e::SHORT | e::UNSIGNED_SHORT => 2,
+                0x140A => 8,
+                _ => 4,
+            };
+            let stride = if a.stride == 0 {
+                a.size.saturating_mul(bpc)
+            } else {
+                a.stride
+            };
+            let off = a.ptr.wrapping_add(idx.wrapping_mul(stride));
+            let need = (a.size.min(4).saturating_mul(bpc)) as usize;
+            let bytes: Option<&[u8]> = if a.buffer != 0 {
+                self.buffers.get(&a.buffer).and_then(|b| {
+                    let s = off as usize;
+                    s.checked_add(need).and_then(|e| b.data.get(s..e))
+                })
+            } else {
+                crate::guest::user_bytes(mem, off, need)
+            };
+            if let Some(b) = bytes {
+                for k in 0..(a.size as usize).min(4) {
+                    if let Some(slot) = out.get_mut(k) {
+                        *slot = component(b, a, k);
+                    }
+                }
+            }
+            out
+        };
+        let mut verts = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let mut x: ImmVertex = [0.0; 4 + 4 + 4 + 4 * UNITS];
+            let pos = read_attr(&self.st.vertex, idx, [0.0, 0.0, 0.0, 1.0]);
+            let col = read_attr(&self.st.color_array, idx, self.st.color);
+            let nrm = read_attr(
+                &self.st.normal_array,
+                idx,
+                [self.st.normal[0], self.st.normal[1], self.st.normal[2], 1.0],
+            );
+            x[0..4].copy_from_slice(&pos);
+            x[4..8].copy_from_slice(&col);
+            x[8..12].copy_from_slice(&nrm);
+            for u in 0..UNITS {
+                let tc = read_attr(&self.st.texcoord[u], idx, self.st.units[u].texcoord);
+                x[12 + 4 * u..16 + 4 * u].copy_from_slice(&tc);
+            }
+            verts.push(x);
+        }
+        verts
+    }
+
     /// The texture of unit `u` for `target` slot (0 2D, 1 cube, 2 3D) if it can be sampled:
     /// its view and sampler.
     fn unit_texture(&mut self, u: usize, slot: usize) -> Option<(H, H, H)> {

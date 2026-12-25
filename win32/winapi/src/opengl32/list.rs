@@ -104,6 +104,11 @@ pub fn get_error() -> u32 {
     if !outside_begin_end() {
         return 0;
     }
+    take_error()
+}
+
+/// Take and clear the pending list error without re-checking Begin/End.
+pub fn take_error() -> u32 {
     with(|s| std::mem::take(&mut s.error))
 }
 

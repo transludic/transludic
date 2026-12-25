@@ -153,6 +153,10 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
             .units
             .get(st.active)
             .map_or_else(|| vec![0.0, 0.0, 0.0, 1.0], |u| u.texcoord.to_vec()), // CURRENT_TEXTURE_COORDS
+        0x0B30..=0x0B33 => {
+            return crate::opengl32::list::get(pname)
+                .map(|v| v.into_iter().map(|x| x as f32).collect());
+        }
         0x0BE2 => vec![b(st.blend)],
         0x0B71 => vec![b(st.depth_test)],
         0x0B44 => vec![b(st.cull)],
@@ -393,6 +397,17 @@ pub fn glActiveStencilFaceEXT(_ctx: &mut Context, face: u32) {
 
 pub fn glMatrixMode(_ctx: &mut Context, mode: u32) {
     w(|f| f.st.matrix_mode = mode)
+}
+/// Apply a pre-read column-major matrix (used by opengl32::front::matrix_cmd for display lists).
+/// Mesa: main/matrix.c _mesa_LoadMatrixf / _mesa_MultMatrixf.
+pub fn matrix_cmd(m: M4, load: bool) {
+    w(|f| {
+        if load {
+            *f.st.top() = m;
+        } else {
+            mult(f, &m);
+        }
+    })
 }
 pub fn glLoadIdentity(_ctx: &mut Context) {
     w(|f| *f.st.top() = IDENTITY)
@@ -943,6 +958,64 @@ pub fn glDisableVertexAttribArrayARB(_ctx: &mut Context, index: u32) {
 pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: u32, count: u32) {
     w(|f| f.draw_arrays(&ctx.memory, mode, first, count))
 }
+/// Snapshot glDrawArrays vertices for display-list compilation (Mesa: main/dlist.c).
+pub fn snapshot_draw_arrays(ctx: &Context, first: u32, count: u32) -> Vec<ImmVertex> {
+    if (count as i32) <= 0 || (first as i32) < 0 {
+        return Vec::new();
+    }
+    let idxs: Vec<u32> = (0..count).map(|i| first.wrapping_add(i)).collect();
+    with(|f| f.snapshot_vertices(&ctx.memory, &idxs)).unwrap_or_default()
+}
+/// Snapshot glDrawElements vertices for display-list compilation (Mesa: main/dlist.c).
+pub fn snapshot_draw_elements(ctx: &Context, count: u32, ty: u32, ptr: u32) -> Vec<ImmVertex> {
+    if (count as i32) <= 0 {
+        return Vec::new();
+    }
+    let size = match ty {
+        e::UNSIGNED_BYTE => 1u32,
+        e::UNSIGNED_SHORT => 2,
+        _ => 4,
+    };
+    let Some(n) = count.checked_mul(size).map(|x| x as usize) else {
+        return Vec::new();
+    };
+    with(|f| {
+        let bytes: Vec<u8> = if f.st.element_buffer != 0 {
+            match f.buffers.get(&f.st.element_buffer) {
+                Some(b) => match (ptr as usize)
+                    .checked_add(n)
+                    .and_then(|end| b.data.get(ptr as usize..end))
+                {
+                    Some(s) => s.to_vec(),
+                    None => return Vec::new(),
+                },
+                None => return Vec::new(),
+            }
+        } else {
+            match crate::guest::user_bytes(&ctx.memory, ptr, n) {
+                Some(b) => b.to_vec(),
+                None => return Vec::new(),
+            }
+        };
+        let idxs: Vec<u32> = match size {
+            1 => bytes.iter().map(|&b| b as u32).collect(),
+            2 => bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32)
+                .collect(),
+            _ => bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        };
+        f.snapshot_vertices(&ctx.memory, &idxs)
+    })
+    .unwrap_or_default()
+}
+/// Replay snapshotted vertices from a display list (Mesa: main/dlist.c).
+pub fn draw_saved_imm(ctx: &mut Context, mode: u32, verts: &[ImmVertex]) {
+    w(|f| f.draw_saved_imm(&ctx.memory, mode, verts))
+}
 pub fn glDrawElements(ctx: &mut Context, mode: u32, count: u32, ty: u32, indices: u32) {
     w(|f| f.draw_elements(&ctx.memory, mode, count, ty, indices))
 }
@@ -1296,6 +1369,81 @@ pub fn glTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     w(|f| tex_env(f, target, pname, &v))
 }
 
+/// Apply pre-read texenv values (used by opengl32/texenv.rs for display lists).
+/// Mesa: main/texenv.c _mesa_TexEnvfv.
+pub fn tex_env_values(target: u32, pname: u32, v: [f32; 4]) {
+    w(|f| tex_env(f, target, pname, &v))
+}
+
+/// Read current unit's texenv mode/color/combine state for glGetTexEnvfv/iv.
+/// Mesa: main/texenv.c _mesa_GetTexEnvfv.
+pub fn get_tex_env(target: u32, pname: u32) -> Option<(bool, [f32; 4])> {
+    if target != 0x2300 {
+        return None;
+    }
+    with(|f| {
+        let env = f.st.units.get(f.st.active)?.env;
+        Some(match pname {
+            0x2200 => (false, [env.mode as f32, 0.0, 0.0, 0.0]),
+            0x2201 => (true, env.color),
+            0x8571 => (false, [env.combine_rgb as f32, 0.0, 0.0, 0.0]),
+            0x8572 => (false, [env.combine_alpha as f32, 0.0, 0.0, 0.0]),
+            0x8580..=0x8582 => (
+                false,
+                [
+                    env.src_rgb
+                        .get((pname - 0x8580) as usize)
+                        .copied()
+                        .unwrap_or(0) as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+            ),
+            0x8588..=0x858A => (
+                false,
+                [
+                    env.src_alpha
+                        .get((pname - 0x8588) as usize)
+                        .copied()
+                        .unwrap_or(0) as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+            ),
+            0x8590..=0x8592 => (
+                false,
+                [
+                    env.op_rgb
+                        .get((pname - 0x8590) as usize)
+                        .copied()
+                        .unwrap_or(0) as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+            ),
+            0x8598..=0x859A => (
+                false,
+                [
+                    env.op_alpha
+                        .get((pname - 0x8598) as usize)
+                        .copied()
+                        .unwrap_or(0) as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+            ),
+            0x8573 => (false, [env.scale_rgb, 0.0, 0.0, 0.0]),
+            0x0D1C => (false, [env.scale_alpha, 0.0, 0.0, 0.0]),
+            _ => return None,
+        })
+    })
+    .flatten()
+}
+
 fn tex_env(f: &mut Front, target: u32, pname: u32, v: &[f32; 4]) {
     let u = f.st.active;
     let env = &mut f.st.units[u].env;
@@ -1351,6 +1499,12 @@ pub fn glTexGenfv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
 }
 pub fn glTexGeniv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
     let v: [f32; 4] = std::array::from_fn(|i| ctx.memory.read::<i32>(params + 4 * i as u32) as f32);
+    w(|f| tex_gen(f, coord, pname, v))
+}
+
+/// Apply pre-read texgen values (used by opengl32/legacy.rs for display lists).
+/// Mesa: main/texgen.c _mesa_TexGenfv.
+pub fn tex_gen_values(coord: u32, pname: u32, v: [f32; 4]) {
     w(|f| tex_gen(f, coord, pname, v))
 }
 
