@@ -41,6 +41,8 @@ pub mod tcir_dos;
 pub mod tcir_long;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests_fpu_native;
+#[cfg(all(test, feature = "interp"))]
+mod tests_perf_fix1_t4;
 #[cfg(test)]
 mod tests_seg_bases;
 pub mod vga_planar;

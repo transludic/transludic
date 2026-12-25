@@ -301,6 +301,65 @@ pub fn entry(ctx: &Context, pc: u32) -> Option<FuncFn> {
     accepts(ctx, pc).then_some(f)
 }
 
+/// Cold-path fallback before panicking with "jmp to unknown addr" (T4 / P13): when `pc` points
+/// into readable guest memory (e.g. a modified heap stub too short for `code_copy` to match a
+/// translated function) and the bytes decode cleanly as 32-bit x86 code (not zeroed memory or
+/// trap padding), register its 4 KiB page and interpret it.
+#[cold]
+#[inline(never)]
+pub fn try_accept_unregistered(ctx: &Context, pc: u32) -> Option<FuncFn> {
+    if !interp_enabled() || ctx.cpu.long_mode() || ctx.cpu.real_mode || pc < 0x1000 {
+        return None;
+    }
+    let start = crate::fold(pc) as usize;
+    let avail = ctx.memory.bytes.len().checked_sub(start)?;
+    if avail == 0 {
+        return None;
+    }
+    let slice = &ctx.memory.bytes[start..start + avail.min(64)];
+    if slice.len() >= 2 && slice[0] == 0 && slice[1] == 0 {
+        return None;
+    }
+    let mut dec = iced_x86::Decoder::with_ip(32, slice, pc as u64, iced_x86::DecoderOptions::NONE);
+    let mut count = 0u32;
+    let mut zero_run = 0u32;
+    let mut saw_flow = false;
+    while dec.can_decode() && count < 8 {
+        let ins = dec.decode();
+        if ins.is_invalid()
+            || matches!(
+                ins.mnemonic(),
+                iced_x86::Mnemonic::Int3
+                    | iced_x86::Mnemonic::Ud2
+                    | iced_x86::Mnemonic::Hlt
+                    | iced_x86::Mnemonic::Into
+            )
+        {
+            return None;
+        }
+        let off = ins.ip32().wrapping_sub(pc) as usize;
+        if off + 1 < slice.len() && slice[off] == 0 && slice[off + 1] == 0 {
+            zero_run += 1;
+            if zero_run >= 2 {
+                return None;
+            }
+        } else {
+            zero_run = 0;
+        }
+        count += 1;
+        if ins.flow_control() != iced_x86::FlowControl::Next {
+            saw_flow = true;
+            break;
+        }
+    }
+    if count == 0 || (!saw_flow && count < 2) {
+        return None;
+    }
+    let page = pc & !0xfff;
+    add_code_range(page, page.saturating_add(0x1000), false);
+    entry(ctx, pc)
+}
+
 /// `run` for an address the translation doesn't have, while THESEUS_IRCOUNT is set: its entries
 /// and the instructions interpreted from it are counted (smc_miss.rs).
 fn run_counted(ctx: &mut Context, pc: u32) -> u32 {

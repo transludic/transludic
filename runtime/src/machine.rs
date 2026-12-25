@@ -457,7 +457,9 @@ impl Context {
             Cont(b, 0)
         } else if self.find_func(addr).is_some() || self.copied_code(addr).is_some() {
             Cont(Context::enter_func, addr)
-        } else if crate::interp::accepts(self, addr) {
+        } else if crate::interp::accepts(self, addr)
+            || crate::interp::try_accept_unregistered(self, addr).is_some()
+        {
             // Not translated: enter_func dispatches it, and dispatch interprets it. Callbacks
             // into untranslated code, and returns into interpreted code resumed by the
             // trampoline (after a call refused at the depth bound, an unwind), come this way.
@@ -632,7 +634,9 @@ impl Context {
         }
         // Code the translation doesn't have: the interpreter, cached like a translated
         // function (it revalidates the guest bytes it decoded as it goes).
-        if let Some(f) = crate::interp::entry(self, pc) {
+        if let Some(f) = crate::interp::entry(self, pc)
+            .or_else(|| crate::interp::try_accept_unregistered(self, pc))
+        {
             self.func_cache[func_slot(pc)] =
                 FuncCacheSlot::from_pair(pc, Some(Target::Func(f, pc)));
             return f(self, pc);

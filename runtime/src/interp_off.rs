@@ -17,6 +17,10 @@ pub fn entry(_: &Context, _: u32) -> Option<FuncFn> {
     None
 }
 
+pub fn try_accept_unregistered(_: &Context, _: u32) -> Option<FuncFn> {
+    None
+}
+
 #[inline(always)]
 pub(crate) fn force_active() -> bool {
     false
