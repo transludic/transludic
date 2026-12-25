@@ -277,9 +277,24 @@ impl Context {
         self.cpu64.regs.rsp = rsp;
     }
 
+    /// True when a control transfer (`pc` with current `esp`) inside an in-place attention
+    /// callback has jumped to a frame at or above the callback's trampoline (`attention_esp`),
+    /// such as a `longjmp` out of a timer callback.
+    #[inline]
+    pub fn escaped_attention(&self, pc: u32) -> bool {
+        let Some(target_esp) = self.attention_esp else {
+            return false;
+        };
+        pc != RETURN_FROM_X86_ADDR32 && self.cpu.regs.esp.wrapping_sub(target_esp) < (4 << 20)
+    }
+
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
         let _guest = interrupt::guest_run();
         code_epoch::bump(code_epoch::Site::Enter);
+        let set_attention_esp = self.in_attention && self.attention_esp.is_none();
+        if set_attention_esp {
+            self.attention_esp = Some(target_esp);
+        }
         let mut i = 0;
         while self.cpu.regs.esp != target_esp {
             self.recent[i] = f.0;
@@ -289,6 +304,16 @@ impl Context {
             if self.terminating {
                 break;
             }
+            if self.in_attention && self.redirect != 0 {
+                break;
+            }
+            if self.escaped_attention(f.1)
+                && !std::ptr::fn_addr_eq(f.0, Context::return_from_x86 as ContFn)
+            {
+                self.redirect = f.1;
+                self.unwinding = true;
+                break;
+            }
             if self.in_attention && self.unwinding && {
                 let d = self.cpu.regs.esp.wrapping_sub(target_esp);
                 d > 0 && d < (4 << 20)
@@ -296,6 +321,9 @@ impl Context {
                 self.redirect = f.1;
                 break;
             }
+        }
+        if set_attention_esp {
+            self.attention_esp = None;
         }
     }
 
@@ -327,6 +355,11 @@ impl Context {
         self.depth = depth;
         if self.terminating {
             interrupt::on_terminated(self);
+            return Cont(Context::return_from_x86, ret);
+        }
+        if self.escaped_attention(ret) {
+            self.redirect = ret;
+            self.unwinding = true;
             return Cont(Context::return_from_x86, ret);
         }
         // A nested CRT call can temporarily change RC for another callee.

@@ -451,7 +451,16 @@ fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
         // A jump out of the function (a tail call, an indirect jmp), or on past a call whose
         // return address is no block of it: on there, as Rust mode's `goto` does. (Calls are
         // made by the compiled code itself: never EXIT_CALL.)
-        EXIT_JUMP | EXIT_NEXT => ctx.dispatch(pc),
+        // If inside an attention callback and the jump landed at or above the callback's
+        // trampoline (e.g. a compiled helper called longjmp), unwind to the trampoline instead
+        // of dispatching the outer program nested inside the callback.
+        EXIT_JUMP | EXIT_NEXT => {
+            if ctx.escaped_attention(pc) {
+                ctx.unwinding = true;
+                return pc;
+            }
+            ctx.dispatch(pc)
+        }
         // Entered at a pc that is no entry of the function: whoever handed it over is wrong (the
         // code map lists only entries, tc checks each constant pc). Dispatching the pc again
         // could only come back here.
@@ -856,6 +865,9 @@ pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u6
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
     let ctx = unsafe { ctx_of(st) };
+    if ctx.escaped_attention(target) {
+        return crate::exit_kind::pack(EXIT_JUMP, target);
+    }
     if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         let word = crate::interrupt::serve_attention(ctx, target);
         if word != 0 {
@@ -1014,4 +1026,152 @@ fn directed_rounding_matches_control_word_arithmetic() {
             }
         }
     }
+}
+
+#[test]
+fn compiled_longjmp_out_of_attention_callback_unwinds_trampoline() {
+    use crate::codemap::CodeMap;
+    use crate::exit_kind::{EXIT_JUMP, pack};
+    use crate::interrupt::{ATTN_TIMER, serve_attention_with};
+    use crate::{Cont, RETURN_FROM_X86_ADDR32};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const CB_ABOVE: u32 = 0x401000;
+    const CB_SAME_ESP: u32 = 0x401100;
+    const CB_INNER_TAIL: u32 = 0x401200;
+    const INNER_CALLEE: u32 = 0x401300;
+    const TARGET_PC: u32 = 0x402000;
+
+    static NESTED_DISPATCHES: AtomicU32 = AtomicU32::new(0);
+    static INNER_CALLS: AtomicU32 = AtomicU32::new(0);
+    NESTED_DISPATCHES.store(0, Ordering::Relaxed);
+    INNER_CALLS.store(0, Ordering::Relaxed);
+
+    fn longjmp_above(ctx: &mut Context) -> Cont {
+        let _ = ctx.pop32();
+        ctx.cpu.regs.esp = 0x2020; // frame above the interrupted esp (0x2000)
+        ctx.cpu.regs.eax = 0x1234;
+        ctx.redirect = TARGET_PC;
+        Cont(Context::return_from_x86, 0)
+    }
+
+    fn longjmp_same_esp(ctx: &mut Context) -> Cont {
+        let _ = ctx.pop32();
+        ctx.cpu.regs.esp = 0x2000; // exact esp of the interrupted frame
+        ctx.cpu.regs.eax = 0x5678;
+        ctx.redirect = TARGET_PC;
+        Cont(Context::return_from_x86, 0)
+    }
+
+    unsafe extern "C-unwind" fn cb_body_above(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        let ctx = unsafe { ctx_of(st) };
+        ctx.push32(CB_ABOVE + 5);
+        unsafe { tcir_builtin(st, longjmp_above as crate::ContFn as *const u8) }
+    }
+
+    unsafe extern "C-unwind" fn cb_body_same_esp(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        let ctx = unsafe { ctx_of(st) };
+        ctx.push32(CB_SAME_ESP + 5);
+        unsafe { tcir_builtin(st, longjmp_same_esp as crate::ContFn as *const u8) }
+    }
+
+    unsafe extern "C-unwind" fn cb_body_inner_tail(_st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        // Tail jump within the callback (esp is still below target_esp): must dispatch normally.
+        pack(EXIT_JUMP, INNER_CALLEE)
+    }
+
+    fn cb_above_fn(ctx: &mut Context, entry: u32) -> u32 {
+        enter(ctx, entry, CB_ABOVE, cb_body_above)
+    }
+    fn cb_same_esp_fn(ctx: &mut Context, entry: u32) -> u32 {
+        enter(ctx, entry, CB_SAME_ESP, cb_body_same_esp)
+    }
+    fn cb_inner_tail_fn(ctx: &mut Context, entry: u32) -> u32 {
+        enter(ctx, entry, CB_INNER_TAIL, cb_body_inner_tail)
+    }
+    fn inner_callee_fn(ctx: &mut Context, _entry: u32) -> u32 {
+        INNER_CALLS.fetch_add(1, Ordering::Relaxed);
+        ctx.cpu.regs.eax = 0x9999;
+        ctx.pop32()
+    }
+    fn target_fn(ctx: &mut Context, _entry: u32) -> u32 {
+        NESTED_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        ctx.pop32()
+    }
+
+    fn run_cb(ctx: &mut Context, cb_pc: u32) {
+        ctx.call32_x86(Cont(Context::enter_func, cb_pc), Vec::new());
+    }
+    fn on_timer_above(ctx: &mut Context) {
+        run_cb(ctx, CB_ABOVE);
+    }
+    fn on_timer_same_esp(ctx: &mut Context) {
+        run_cb(ctx, CB_SAME_ESP);
+    }
+    fn on_timer_inner_tail(ctx: &mut Context) {
+        run_cb(ctx, CB_INNER_TAIL);
+    }
+
+    let mut ctx = crate::test_context();
+    ctx.blocks = CodeMap::made(&[(
+        RETURN_FROM_X86_ADDR32,
+        Context::return_from_x86 as crate::ContFn,
+    )]);
+    ctx.funcs = CodeMap::made(&[
+        (CB_ABOVE, cb_above_fn as crate::FuncFn),
+        (CB_SAME_ESP, cb_same_esp_fn as crate::FuncFn),
+        (CB_INNER_TAIL, cb_inner_tail_fn as crate::FuncFn),
+        (INNER_CALLEE, inner_callee_fn as crate::FuncFn),
+        (TARGET_PC, target_fn as crate::FuncFn),
+    ]);
+
+    // Case 1: compiled helper calls longjmp to a frame above the interrupted frame.
+    ctx.cpu.regs.esp = 0x2000;
+    ctx.cpu.regs.eax = 0xaaaa;
+    ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let w = serve_attention_with(&mut ctx, 0x400500, Some(on_timer_above), None, None, None);
+    assert_eq!(w, pack(EXIT_JUMP, TARGET_PC));
+    assert_eq!(NESTED_DISPATCHES.load(Ordering::Relaxed), 0);
+    assert!(!ctx.in_attention);
+    assert_eq!(ctx.attention_esp, None);
+    assert_eq!(ctx.cpu.regs.esp, 0x2020);
+    assert_eq!(ctx.cpu.regs.eax, 0x1234);
+
+    // Case 2: compiled helper calls longjmp to the exact esp of the interrupted frame.
+    ctx.cpu.regs.esp = 0x2000;
+    ctx.cpu.regs.eax = 0xbbbb;
+    ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let w = serve_attention_with(
+        &mut ctx,
+        0x400500,
+        Some(on_timer_same_esp),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(w, pack(EXIT_JUMP, TARGET_PC));
+    assert_eq!(NESTED_DISPATCHES.load(Ordering::Relaxed), 0);
+    assert!(!ctx.in_attention);
+    assert_eq!(ctx.attention_esp, None);
+    assert_eq!(ctx.cpu.regs.esp, 0x2000);
+    assert_eq!(ctx.cpu.regs.eax, 0x5678);
+
+    // Case 3: EXIT_JUMP tail call staying inside the callback still dispatches normally.
+    ctx.cpu.regs.esp = 0x2000;
+    ctx.cpu.regs.eax = 0xcccc;
+    ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let w = serve_attention_with(
+        &mut ctx,
+        0x400500,
+        Some(on_timer_inner_tail),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(w, 0);
+    assert_eq!(INNER_CALLS.load(Ordering::Relaxed), 1);
+    assert!(!ctx.in_attention);
+    assert_eq!(ctx.attention_esp, None);
+    assert_eq!(ctx.cpu.regs.esp, 0x2000);
+    assert_eq!(ctx.cpu.regs.eax, 0xcccc);
 }

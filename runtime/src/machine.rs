@@ -218,6 +218,10 @@ pub struct Context {
     /// True while `interrupt::serve_attention` is running an interrupt handler or timer callback
     /// in place, so `cpu_loop` propagates a `longjmp` out of the callback back to the caller.
     pub in_attention: bool,
+    /// The `target_esp` of the active attention callback's trampoline (`cpu_loop`), used to
+    /// detect non-local jumps (`longjmp`) out of compiled code inside the callback back to a
+    /// frame at or above the interrupted code.
+    pub attention_esp: Option<u32>,
     /// 64-bit code's registers (unused by 32-bit code).
     #[cfg(feature = "x64")]
     pub cpu64: Cpu64,
@@ -743,6 +747,7 @@ impl Context {
             ir_enter: funcs.ir_enter(),
             terminating: false,
             in_attention: false,
+            attention_esp: None,
             _cpu_align: [],
             _attn_pad: [0; ATTN_PAD],
             attention: AtomicU32::new(0),

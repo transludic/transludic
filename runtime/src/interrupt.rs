@@ -329,6 +329,7 @@ pub fn serve_attention_with(
         let saved_redirect = std::mem::take(&mut ctx.redirect);
         let saved_unwinding = std::mem::take(&mut ctx.unwinding);
         let prev_in_attention = std::mem::replace(&mut ctx.in_attention, true);
+        let saved_attention_esp = ctx.attention_esp.take();
 
         if need_preempt && (bits & ATTN_PREEMPT != 0 || PREEMPT.swap(false, Ordering::Relaxed)) {
             PREEMPT.store(false, Ordering::Relaxed);
@@ -341,6 +342,7 @@ pub fn serve_attention_with(
                 f(ctx);
             }
         }
+        ctx.attention_esp = saved_attention_esp;
         ctx.in_attention = prev_in_attention;
         crate::code_epoch::bump(crate::code_epoch::Site::Turn);
 
