@@ -75,3 +75,22 @@ fn palette_switch_marks_only_paletted_surfaces_dirty() {
     assert!(st.objects.get(&p8).unwrap().dirty);
     assert!(!st.objects.get(&argb).unwrap().dirty);
 }
+
+#[test]
+fn chain_back_buffer_returns_distinct_handles_per_index() {
+    let sc = 0x9300_0020;
+    let bbs = vec![0x9300_0021, 0x9300_0022, 0x9300_0023];
+    lock().objects.insert(
+        sc,
+        Object {
+            kind: Some(Kind::SwapChain),
+            children: bbs.clone(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(chain_back_buffer(sc, 0), Some(bbs[0]));
+    assert_eq!(chain_back_buffer(sc, 1), Some(bbs[1]));
+    assert_eq!(chain_back_buffer(sc, 2), Some(bbs[2]));
+    assert_eq!(chain_back_buffer(sc, 3), None);
+    lock().objects.remove(&sc);
+}

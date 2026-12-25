@@ -2162,22 +2162,19 @@ pub(crate) fn ps3_position0_input(blob: &[u8]) -> bool {
     false
 }
 
-/// Back buffer `index` of swap chain `chain`: an additional chain's own, else the device's;
-/// None past the chain's BackBufferCount (at least 1). Every index below it is the one
-/// surface this device keeps per chain.
+/// Back buffer `index` of swap chain `chain`: each back buffer in the chain has its own surface
+/// handle so multi-backbuffer Present rotation (`test_flip`) preserves distinct contents per
+/// buffer (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_get_back_buffer).
 // provenance: wine-informed dlls/wined3d/swapchain.c wined3d_swapchain_get_back_buffer
 fn chain_back_buffer(chain: u32, index: u32) -> Option<u32> {
     let state = lock();
-    let o = state.objects.get(&chain);
-    let (bb, count) = match o.and_then(|o| o.children.first().map(|&c| (c, &o.blob))) {
-        Some((c, blob)) => (c, blob.get(12..16)),
-        None => (state.backbuffer, None),
-    };
-    let count = match count {
-        Some(b) => u32::from_le_bytes(b.try_into().unwrap_or_default()),
-        None => state.present_params[3],
-    };
-    (index < count.max(1)).then_some(bb)
+    if let Some(o) = state.objects.get(&chain)
+        && !o.children.is_empty()
+    {
+        return o.children.get(index as usize).copied();
+    }
+    let count = state.present_params[3];
+    (index < count.max(1)).then_some(state.backbuffer)
 }
 
 /// Allocate a 16-byte-aligned guest buffer of `size` bytes, zero-filled.
@@ -2669,6 +2666,7 @@ pub(crate) fn unlock_rect_raw(surface: u32) {
 /// Read a lockable depth surface (`D16_LOCKABLE`, `D32F_LOCKABLE`, `D32_LOCKABLE`) back from
 /// GL into its guest memory buffer (Wine: dlls/d3d9/tests/visual.c test_clear_different_size_surfaces).
 fn read_back_depth_surface(ctx: &mut Context, st: &mut State, surface: u32) {
+    const D3DFMT_D32_LOCKABLE: u32 = 84;
     let Some(o) = st.objects.get(&surface).cloned() else {
         return;
     };
@@ -5543,6 +5541,27 @@ pub mod IDirect3DDevice9 {
             let depth = create_implicit(ctx, Kind::Surface, ds);
             lock().auto_depth = depth;
         }
+        let need_bbs = {
+            let st = lock();
+            let have = st
+                .objects
+                .get(&st.swapchain)
+                .map_or(0, |o| o.children.len());
+            (pp[3] as usize).saturating_sub(have)
+        };
+        let mut added_bbs = Vec::with_capacity(need_bbs);
+        for _ in 0..need_bbs {
+            let mut bb = surface(
+                pp[0],
+                pp[1],
+                pp[2],
+                D3DUSAGE_RENDERTARGET,
+                D3DPOOL_DEFAULT,
+                0,
+            );
+            bb.unlockable = pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0;
+            added_bbs.push(create_implicit(ctx, Kind::Surface, bb));
+        }
         // The device window: the new hDeviceWindow, else the focus window (Wine:
         // dlls/wined3d/device.c wined3d_device_reset, device_window ? : focus_window).
         let focus = lock().creation[2];
@@ -5552,6 +5571,28 @@ pub mod IDirect3DDevice9 {
         }
         crate::user32::set_device_fullscreen(this, pp[8] == 0);
         let mut state = lock();
+        let dev = state.device;
+        for &bb in &added_bbs {
+            if let Some(o) = state.objects.get_mut(&bb) {
+                o.owner = dev;
+            }
+        }
+        let mut dropped_bbs = Vec::new();
+        let swapchain = state.swapchain;
+        if let Some(sc) = state.objects.get_mut(&swapchain) {
+            sc.children.extend_from_slice(&added_bbs);
+            while sc.children.len() > pp[3] as usize {
+                if let Some(extra) = sc.children.pop() {
+                    dropped_bbs.push(extra);
+                }
+            }
+        }
+        for &extra in &dropped_bbs {
+            if let Some(o) = state.objects.get_mut(&extra) {
+                o.implicit = false;
+                o.detached = true;
+            }
+        }
         state.present_params = pp;
         // Wine: device.c d3d9_device_reset: a block being recorded is dropped (state blocks the
         // program holds are kept, with what they hold; a lost device leaves them as they are:
@@ -5580,17 +5621,24 @@ pub mod IDirect3DDevice9 {
             o.detached = true;
         }
         let bound = bindings(&state);
-        // The back buffer and the automatic depth buffer take the new size: their GL storage
+        // All back buffers and the automatic depth buffer take the new size: their GL storage
         // is made again at next use, their guest memory at next lock.
         let mut old = Vec::new();
-        for (surface, format, unlockable) in [
-            (
-                state.backbuffer,
-                pp[2],
-                pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0,
-            ),
-            (state.auto_depth, pp[10], !depth_format_lockable(pp[10])),
-        ] {
+        let bbs: Vec<u32> = state
+            .objects
+            .get(&swapchain)
+            .map(|o| o.children.clone())
+            .unwrap_or_else(|| vec![state.backbuffer]);
+        let bb_unlockable = pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0;
+        for (surface, format, unlockable) in bbs
+            .into_iter()
+            .map(|bb| (bb, pp[2], bb_unlockable))
+            .chain(std::iter::once((
+                state.auto_depth,
+                pp[10],
+                !depth_format_lockable(pp[10]),
+            )))
+        {
             if let Some(o) = state.objects.get_mut(&surface) {
                 o.width = pp[0];
                 o.height = pp[1];
@@ -5618,12 +5666,17 @@ pub mod IDirect3DDevice9 {
         for o in recording.map(|b| b.held()).unwrap_or_default() {
             bind_unref(ctx, o);
         }
-        let unheld = lock()
-            .objects
-            .get(&dropped_depth)
-            .is_some_and(|o| o.refs == 0 && o.binds == 0);
-        if unheld {
-            free(ctx, dropped_depth);
+        for dropped in dropped_bbs
+            .into_iter()
+            .chain(std::iter::once(dropped_depth))
+        {
+            let unheld = lock()
+                .objects
+                .get(&dropped)
+                .is_some_and(|o| o.refs == 0 && o.binds == 0);
+            if unheld {
+                free(ctx, dropped);
+            }
         }
         S_OK
     }
