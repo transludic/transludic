@@ -22,6 +22,10 @@ mod tests_safearray_copy;
 #[path = "oleaut32/tests_named_exports.rs"]
 mod tests_named_exports;
 
+#[cfg(test)]
+#[path = "oleaut32/tests_var_i8.rs"]
+mod tests_var_i8;
+
 /// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
 /// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
 /// 1121: it was a no-op, so every BSTR leaked.
@@ -395,6 +399,31 @@ pub fn SysAllocStringByteLen(ctx: &mut Context, psz: u32, len: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn GetErrorInfo(ctx: &mut Context, dwReserved: u32, pperrinfo: u32) -> u32 {
     ordinal200(ctx, dwReserved, pperrinfo)
+}
+
+/// VarI8FromI1 (ordinal 342): sign-extends an 8-bit signed integer (`VT_I1`) into a 64-bit
+/// signed integer (`VT_I8`). Also enables Wine's `has_i8` feature probe in safearray/vartest.
+// provenance: wine-informed dlls/oleaut32/vartype.c VarI8FromI1
+// Wine: dlls/oleaut32/vartype.c VarI8FromI1, oleaut32.spec 342 VarI8FromI1
+#[win32_derive::dllexport]
+pub fn VarI8FromI1(ctx: &mut Context, cIn: u32, pi64Out: u32) -> u32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    if pi64Out == 0 {
+        return E_INVALIDARG;
+    }
+    let val = i64::from(cIn as i8);
+    if !crate::guest::write_user(&mut ctx.memory, pi64Out, &val.to_le_bytes()) {
+        crate::guest::bad_pointer("VarI8FromI1", pi64Out);
+        return E_INVALIDARG;
+    }
+    0 // S_OK
+}
+
+/// VarI8FromI1 by ordinal (342).
+// Wine: dlls/oleaut32/oleaut32.spec 342 VarI8FromI1
+#[win32_derive::dllexport]
+pub fn ordinal342(ctx: &mut Context, cIn: u32, pi64Out: u32) -> u32 {
+    VarI8FromI1(ctx, cIn, pi64Out)
 }
 
 /// Whether VariantClear and VariantCopy take a VARTYPE: no VT_VECTOR or VT_RESERVED, no
