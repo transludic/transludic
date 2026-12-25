@@ -5,6 +5,8 @@ use std::{
 
 // We want to lock a Mutex<Option<State>> and return a MutexGuard<State>,
 // but MutexGuard::map is not yet stable, so use this workaround for now.
+// (clippy::significant_drop_in_scrutinee then sees `if let ... = lock()....` holding the lock through its body.)
+#[clippy::has_significant_drop]
 pub struct LockedState<S: 'static> {
     _lock: MutexGuard<'static, Option<S>>,
     ptr: NonNull<S>,

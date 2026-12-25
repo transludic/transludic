@@ -2380,4 +2380,6 @@ mod draw;
 #[cfg(test)]
 mod tests_blend_canon;
 #[cfg(test)]
+mod tests_blend_pipelines;
+#[cfg(test)]
 mod tests_default_texture;
