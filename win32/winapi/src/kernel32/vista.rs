@@ -744,6 +744,59 @@ pub fn lstrcpynA(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: 
     lpString1
 }
 
+/// lstrcpynW: copies up to `iMaxLength - 1` UTF-16 code units from `lpString2` to `lpString1`
+/// and always writes a NUL terminator when `iMaxLength != 0`.
+// Wine: dlls/kernelbase/string.c KERNELBASE_lstrcpynW
+#[win32_derive::dllexport]
+pub fn lstrcpynW(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: i32) -> u32 {
+    let mut count = iMaxLength as u32;
+    if count == 0 {
+        return lpString1;
+    }
+    if lpString1 == 0 || (count > 1 && lpString2 == 0) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut i: u32 = 0;
+    while count > 1 {
+        let Some(src_off) = lpString2.checked_add(i.saturating_mul(2)) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(src_bytes) = crate::guest::user_bytes(&ctx.memory, src_off, 2) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Ok(pair) = <[u8; 2]>::try_from(src_bytes) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let unit = u16::from_le_bytes(pair);
+        if unit == 0 {
+            break;
+        }
+        let Some(dst_off) = lpString1.checked_add(i.saturating_mul(2)) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if !crate::guest::write_bytes(&mut ctx.memory, dst_off, &unit.to_le_bytes()) {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        i = i.saturating_add(1);
+        count -= 1;
+    }
+    let Some(nul_off) = lpString1.checked_add(i.saturating_mul(2)) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, nul_off, &0u16.to_le_bytes()) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    lpString1
+}
+
 // --- locales (by name) ----------------------------------------------------------------------
 
 #[win32_derive::dllexport]
@@ -2184,6 +2237,33 @@ pub fn MapViewOfFile(
         offset,
         dwNumberOfBytesToMap,
         None,
+    )
+    .0
+}
+
+// Wine: dlls/kernelbase/memory.c MapViewOfFileEx
+#[win32_derive::dllexport]
+pub fn MapViewOfFileEx(
+    ctx: &mut Context,
+    hFileMappingObject: HANDLE,
+    dwDesiredAccess: u32,
+    dwFileOffsetHigh: u32,
+    dwFileOffsetLow: u32,
+    dwNumberOfBytesToMap: u32,
+    lpBaseAddress: u32,
+) -> u32 {
+    if lpBaseAddress != 0 && lpBaseAddress & 0xffff != 0 {
+        set_last_error(1132); // ERROR_MAPPED_ALIGNMENT
+        return 0;
+    }
+    let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    map_view_internal(
+        ctx,
+        hFileMappingObject,
+        dwDesiredAccess,
+        offset,
+        dwNumberOfBytesToMap,
+        (lpBaseAddress != 0).then_some(lpBaseAddress),
     )
     .0
 }

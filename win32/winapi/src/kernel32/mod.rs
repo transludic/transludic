@@ -161,6 +161,8 @@ pub use namedpipe_call::*;
 mod ntquery_file;
 pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
+mod tests_civ4_k32;
+#[cfg(test)]
 mod tests_getfiletype;
 #[cfg(test)]
 mod tests_heap_user_info_realloc;
