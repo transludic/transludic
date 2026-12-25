@@ -320,12 +320,16 @@ impl Formed {
     /// True if any address-taken block inside this function reads arithmetic flags at its start.
     /// Such a function may be using an un-tabled `jmp reg` / `jmp [mem]` as an intra-function
     /// computed jump into flag-reading code (e.g. an unrolled `adc` chain) rather than a tail call.
+    ///
+    /// `pointer_tail_jumps` asks only when the function has such a jump, by register or through
+    /// memory. If the function also computes with one of its labels, the jump may go to any of
+    /// its instructions, back from the label too, and into the middle of a block: then a flag
+    /// reader anywhere counts.
     fn has_address_taken_flag_reader(&self) -> bool {
         let n = self.blocks.len();
         let mut has_pred = vec![false; n];
         let mut min_pc = u32::MAX;
         let mut max_end = 0u32;
-        let mut has_untabled_jmp_reg = false;
         for (bi, b) in self.blocks.iter().enumerate() {
             if b.frame == 0 && b.to > b.from {
                 min_pc = min_pc.min(b.pc);
@@ -375,8 +379,6 @@ impl Formed {
                         for &t in ts {
                             mark(t, &mut has_pred);
                         }
-                    } else if l.op0_kind() == OpKind::Register {
-                        has_untabled_jmp_reg = true;
                     }
                 }
                 _ => {}
@@ -387,7 +389,7 @@ impl Formed {
         let mut mark_indexed = |addr: u32| {
             min_indexed = Some(min_indexed.map_or(addr, |m| m.min(addr)));
         };
-        let mut label_for_arith_or_reg = false;
+        let mut any_instr_taken = false;
         if min_pc < max_end {
             for i in &self.instrs {
                 for op in 0..i.op_count() {
@@ -397,11 +399,11 @@ impl Formed {
                             taken_pcs.insert(imm);
                             if matches!(i.mnemonic(), Mnemonic::Add) {
                                 mark_indexed(imm);
-                                label_for_arith_or_reg = true;
+                                any_instr_taken = true;
                             } else if matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Sub)
                                 && i.op0_kind() == OpKind::Register
                             {
-                                label_for_arith_or_reg = true;
+                                any_instr_taken = true;
                             }
                         }
                     }
@@ -416,22 +418,21 @@ impl Formed {
                             i.memory_base() != Register::None || i.memory_index() != Register::None;
                         if indexed {
                             mark_indexed(disp);
-                            label_for_arith_or_reg = true;
+                            any_instr_taken = true;
                         } else if i.mnemonic() == Mnemonic::Lea {
-                            label_for_arith_or_reg = true;
+                            any_instr_taken = true;
                         }
                     }
                 }
             }
         }
-        let all_blocks_taken = has_untabled_jmp_reg && label_for_arith_or_reg;
         let mut taken = vec![false; n];
         let mut any_taken = false;
         for (bi, b) in self.blocks.iter().enumerate() {
             if b.frame == 0
                 && b.end != End::RepLoop
                 && !self.inner.contains(&b.pc)
-                && (all_blocks_taken
+                && (any_instr_taken
                     || (bi > 0 && !has_pred[bi])
                     || taken_pcs.contains(&b.pc)
                     || min_indexed.is_some_and(|m| b.pc >= m))
@@ -520,7 +521,21 @@ impl Formed {
                 break;
             }
         }
-        (0..n).any(|bi| taken[bi] && live[bi] != 0)
+        if (0..n).any(|bi| taken[bi] && live[bi] != 0) {
+            return true;
+        }
+        // A flag set earlier in a block hides its later readers from the block's start.
+        any_instr_taken
+            && self.blocks.iter().enumerate().any(|(bi, b)| {
+                let mut need = succs[bi].iter().fold(out_need[bi], |o, &s| o | live[s]);
+                let is = self.instrs.get(b.from..b.to).unwrap_or(&[]);
+                b.frame == 0
+                    && is.iter().rev().any(|i| {
+                        let (used, def) = flag_use(self, std::slice::from_ref(i));
+                        need = used | (need & !def);
+                        need != 0
+                    })
+            })
     }
 
     /// Indirect jumps (`End::JmpInd` with no jump table) that are tail calls to a callee rather

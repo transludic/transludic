@@ -149,6 +149,8 @@ mod tests_perf_fix1_t2;
 #[cfg(test)]
 mod tests_perf_fix1_t3;
 #[cfg(test)]
+mod tests_perf_fix1_u1;
+#[cfg(test)]
 mod tests_shld16;
 #[cfg(test)]
 mod tests_spin;
