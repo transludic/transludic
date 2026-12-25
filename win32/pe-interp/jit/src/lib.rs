@@ -244,6 +244,8 @@ mod tests_tcexec_tablebase;
 #[cfg(test)]
 mod tests_tcexec_trapcount;
 #[cfg(test)]
+mod tests_tcexec_versions;
+#[cfg(test)]
 mod tests_tcexec_whole;
 #[cfg(test)]
 mod tests_tcexec_wrapper;

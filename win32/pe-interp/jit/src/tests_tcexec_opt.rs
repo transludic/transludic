@@ -3,6 +3,8 @@
 #[path = "../../../../tc/src/codegen/tcir_build.rs"]
 pub(crate) mod build;
 
+use std::path::Path;
+
 pub(crate) fn opt_args(ll: &str) -> impl Iterator<Item = &'static str> {
     let (pipeline, extra) = if cfg!(target_arch = "x86_64") {
         (
@@ -22,6 +24,29 @@ pub(crate) fn llc_args(ll: &str) -> impl Iterator<Item = &'static str> {
         [None, None]
     };
     std::iter::once("-O2").chain(extra.into_iter().flatten())
+}
+
+/// Optimize the module `ll`, in the file `src`, as the build does: with a second run if it has
+/// loops for `separate_loops`. `extra` goes to the last run.
+pub(crate) fn optimize(opt: &Path, ll: &str, src: &Path, to: &Path, extra: &[&str]) {
+    let args: Vec<&str> = opt_args(ll).collect();
+    let run = |pipeline: &str, from: &Path| {
+        let mut cmd = std::process::Command::new(opt);
+        cmd.arg(pipeline).args(&args[1..]).args(extra);
+        let out = cmd.arg("-o").arg(to).arg(from).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "opt {pipeline}: {err}\n{ll}");
+        err
+    };
+    let Some(first) = build::printing(ll, args[0]) else {
+        run(args[0], src);
+        return;
+    };
+    if let Some((text, passes)) = build::second_run(&run(&first, src), args[0]) {
+        let from = to.with_extension("o2.ll");
+        std::fs::write(&from, text).unwrap();
+        run(&passes, &from);
+    }
 }
 
 #[test]
