@@ -262,6 +262,8 @@ mod tests_event_handoff;
 #[cfg(test)]
 mod tests_find_altname;
 #[cfg(test)]
+mod tests_find_file_times;
+#[cfg(test)]
 mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;

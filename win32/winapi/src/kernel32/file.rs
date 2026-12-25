@@ -2528,8 +2528,7 @@ pub struct FindEntry {
     pub name: String,
     pub size: u64,
     pub is_dir: bool,
-    /// Creation, last access and last write, as GetFileTime reports them (ftime.rs); 0 for a
-    /// directory.
+    /// Creation, last access and last write, as GetFileTime reports them (ftime.rs).
     pub times: [u64; 3],
     /// The 8.3 short name (cAlternateFileName, shortname.rs); empty for a name that is a legal
     /// 8.3 name already, and for "." and "..".
@@ -2893,12 +2892,9 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
         // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
         // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
-        // The times GetFileTime gives the same file (ftime.rs), so the two agree.
-        let times = if entry.is_dir {
-            [0; 3]
-        } else {
-            super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)))
-        };
+        // The times GetFileTime gives the same file or directory (ftime.rs), so FileTimeToDosDateTime
+        // succeeds on every FindFirstFile entry.
+        let times = super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)));
         entries.push(FindEntry {
             alt: short.get(&entry.name).cloned().unwrap_or_default(),
             name: entry.name.clone(),
@@ -2922,7 +2918,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
                         name: d.into(),
                         size: 0,
                         is_dir: true,
-                        times: [0; 3],
+                        times: super::ftime::get(&resolve_path(&format!("{dir_name}/{d}"))),
                         alt: String::new(),
                     },
                 );
