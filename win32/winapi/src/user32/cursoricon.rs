@@ -195,7 +195,11 @@ fn create_dib_for_copy(
             }
         }
     }
-    let mut bmi = Vec::with_capacity(40 + color_table.len().saturating_mul(4) + 12);
+    let mut bmi = Vec::with_capacity(
+        40usize
+            .saturating_add(color_table.len().saturating_mul(4))
+            .saturating_add(12),
+    );
     let put32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
     let put16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
     put32(&mut bmi, 40); // biSize
@@ -608,25 +612,31 @@ fn resolve_standin(
 
     // Build color bitmap from the DIB header (height halved) + palette + XOR pixels.
     let mut bmi = dib.get(..xor_off)?.to_vec();
-    bmi.get_mut(8..12)?
-        .copy_from_slice(&(h as u32).to_le_bytes());
+    for (d, &s) in bmi
+        .get_mut(8..12)?
+        .iter_mut()
+        .zip(&(h as u32).to_le_bytes())
+    {
+        *d = s;
+    }
     let mut bits_ptr = 0u32;
     let hbm_color = super::controls::with_guest_bytes(ctx, &bmi, |ctx, bmi_addr| {
-        let ppv_addr = bmi_addr.wrapping_sub(16) & !0xf;
-        let saved = ctx.cpu.regs.esp;
-        ctx.cpu.regs.esp = ppv_addr;
-        let bmp = gdi32::CreateDIBSection(
-            ctx,
-            HDC::null(),
-            crate::Ptr::new(bmi_addr),
-            0,
-            crate::Ptr::new(ppv_addr),
-            0,
-            0,
-        );
-        bits_ptr = ctx.memory.read::<u32>(ppv_addr);
-        ctx.cpu.regs.esp = saved;
-        bmp.to_raw()
+        super::controls::with_guest_bytes(ctx, &[0u8; 4], |ctx, ppv_addr| {
+            let bmp = gdi32::CreateDIBSection(
+                ctx,
+                HDC::null(),
+                crate::Ptr::new(bmi_addr),
+                0,
+                crate::Ptr::new(ppv_addr),
+                0,
+                0,
+            );
+            bits_ptr = crate::guest::bytes(&ctx.memory, ppv_addr, 4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map(u32::from_le_bytes)
+                .unwrap_or(0);
+            bmp.to_raw()
+        })
     });
     if hbm_color == 0 || bits_ptr == 0 {
         if hbm_color != 0 {
@@ -653,7 +663,9 @@ fn resolve_standin(
                 and_src.get(s_off..s_off.saturating_add(copy_len)),
                 mask_top_down.get_mut(d_off..d_off.saturating_add(copy_len)),
             ) {
-                dst.copy_from_slice(src);
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = s;
+                }
             }
         }
     }

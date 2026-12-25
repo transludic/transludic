@@ -16,6 +16,7 @@ fn standin_name(ctx: &Context, addr: u32, wide: bool) -> Option<super::cursorico
     })
 }
 
+// Wine: dlls/user32/cursoricon.c LoadCursorA
 #[win32_derive::dllexport]
 pub fn LoadCursorA(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u8>) -> HCURSOR {
     // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
@@ -30,6 +31,7 @@ pub fn LoadCursorA(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u8
     h
 }
 
+// Wine: dlls/user32/cursoricon.c LoadIconA
 #[win32_derive::dllexport]
 pub fn LoadIconA(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u8>) -> HICON {
     // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
@@ -582,6 +584,7 @@ pub fn LoadAcceleratorsW(
     stub!(0)
 }
 
+// Wine: dlls/user32/cursoricon.c LoadCursorW
 #[win32_derive::dllexport]
 pub fn LoadCursorW(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u16>) -> HCURSOR {
     // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
@@ -596,6 +599,7 @@ pub fn LoadCursorW(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u1
     h
 }
 
+// Wine: dlls/user32/cursoricon.c LoadIconW
 #[win32_derive::dllexport]
 pub fn LoadIconW(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u16>) -> HICON {
     // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and

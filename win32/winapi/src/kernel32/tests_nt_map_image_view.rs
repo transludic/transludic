@@ -18,7 +18,9 @@ fn put_a(ctx: &mut runtime::Context, addr: u32, s: &str) {
 
 fn put_bytes(img: &mut [u8], off: usize, src: &[u8]) {
     if let Some(slot) = img.get_mut(off..off.saturating_add(src.len())) {
-        slot.copy_from_slice(src);
+        for (d, &s) in slot.iter_mut().zip(src) {
+            *d = s;
+        }
     }
 }
 

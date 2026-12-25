@@ -934,7 +934,7 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
             // (w.min(h); ddraw2.c:7687-7690: 128x32 -> 6 levels).
             if flags & DDSD_MIPMAPCOUNT != 0 {
                 let max_levels = 32u32.saturating_sub(w.max(h).max(1).leading_zeros()).max(1);
-                mip_count.clamp(1, max_levels)
+                mip_count.max(1).min(max_levels)
             } else {
                 32u32.saturating_sub(w.min(h).max(1).leading_zeros()).max(1)
             }
