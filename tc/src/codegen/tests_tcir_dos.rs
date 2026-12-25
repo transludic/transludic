@@ -468,3 +468,32 @@ fn flat_dos_fincstp_smc_branch_and_steps() {
         assert!(has_trap, "flat-DOS {name} must emit EXIT_TRAP step");
     }
 }
+
+/// R15: flat-DOS modules use depth-checked `f_X` wrappers unwound on hardware timer ticks
+/// (`MAX_DEPTH = 0`), so `kept_entries` must keep ordinary call return addresses (`kept::RETURN`)
+/// while Win32 modules continue to drop them per `X86_64.resumes_at_returns`.
+#[test]
+fn flat_dos_keeps_call_return_entries() {
+    // 0x1000: call 0x1010 (5 bytes); 0x1005: inc eax; ret. 0x1010: dec eax; ret.
+    let code: [(u32, &[u8]); 3] = [
+        (0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00]),
+        (0x1005, &[0x40, 0xc3]),
+        (0x1010, &[0x48, 0xc3]),
+    ];
+    let blocks = super::tests::blocks32(&code);
+    let part = partition(&[(0x1000, &[0x1000, 0x1005]), (0x1010, &[0x1010])], &[]);
+
+    let dos_state = module(true);
+    let dos_kept = CodeGen::new(&dos_state, false, false, false).kept_entries(&part, &blocks);
+    assert!(
+        dos_kept.keeps(0x1005),
+        "flat DOS must keep call return address 0x1005 in Kept"
+    );
+
+    let win_state = module(false);
+    let win_kept = CodeGen::new(&win_state, false, false, false).kept_entries(&part, &blocks);
+    assert!(
+        !win_kept.keeps(0x1005),
+        "Win32 native must keep dropping ordinary call return address 0x1005"
+    );
+}

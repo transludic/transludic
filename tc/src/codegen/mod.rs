@@ -2365,9 +2365,12 @@ regs.esp = {stack_pointer:#x};
         // Native unchecked rows keep live outer frames across all 5 unwind paths (Step 7A), so
         // ordinary return addresses are dropped from K (`X86_64.resumes_at_returns == false`);
         // setjmp, stack-switch, taken/SEH/C++, whole, step, and Wasm outermost loop-header /
-        // recursive entries are kept explicitly.
-        let returns = crate::calls::X86_64.resumes_at_returns;
+        // recursive entries are kept explicitly. Flat DOS still uses depth-checked `f_X` wrappers
+        // (unwound to return addresses on hardware timer ticks via `MAX_DEPTH = 0` and on Wasm's
+        // call depth bound) and does not emit `X86_64` register-form calls, so it keeps return
+        // addresses.
         let dos = self.module.is_flat_dos();
+        let returns = dos || crate::calls::X86_64.resumes_at_returns;
         let steps = self.ir_steps.filter(|_| Steps::apply_to(self.module));
         let leaves = |ins: &[crate::Instr], k: usize| {
             let prev = k.checked_sub(1).map(|p| &ins[p].iced);
