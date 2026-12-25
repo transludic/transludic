@@ -56,28 +56,49 @@ fn nt_query_and_set_information_thread_and_veh() {
                 0xc000_0004
             );
 
+            // NtSetInformationThread(ThreadPriority = 2) validates pointer/len and persists priority.
+            let cur = crate::HANDLE::from_raw(0xffff_fffe);
+            let prio_ptr = 0x3080;
+            assert_eq!(
+                crate::ntdll::NtSetInformationThread(&mut ctx, cur, 2, prio_ptr, 2),
+                0xc000_000d // STATUS_INVALID_PARAMETER on bad length
+            );
+            assert_eq!(
+                crate::ntdll::NtSetInformationThread(&mut ctx, cur, 2, 0, 4),
+                0xc000_0005 // STATUS_ACCESS_VIOLATION on NULL pointer
+            );
+            ctx.memory.write::<i32>(prio_ptr, 2);
+            assert_eq!(
+                crate::ntdll::NtSetInformationThread(&mut ctx, cur, 2, prio_ptr, 4),
+                0
+            );
+            assert_eq!(GetThreadPriority(&mut ctx, cur) as i32, 2);
+            assert_eq!(
+                crate::ntdll::NtQueryInformationThread(&mut ctx, cur, 0, tbi, 28, ret_len),
+                0
+            );
+            assert_eq!(ctx.memory.read::<i32>(tbi + 20), 2);
+
+            // Bad length for ThreadBasePriority (3) and ThreadAffinityMask (4) -> STATUS_INVALID_PARAMETER.
+            assert_eq!(
+                crate::ntdll::NtSetInformationThread(&mut ctx, cur, 3, prio_ptr, 2),
+                0xc000_000d
+            );
+            assert_eq!(
+                crate::ntdll::NtSetInformationThread(&mut ctx, cur, 4, prio_ptr, 2),
+                0xc000_000d
+            );
+
             // NtSetInformationThread(ThreadAffinityMask = 4) accepts ~0 and rejects 0.
             let mask_ptr = 0x3080;
             ctx.memory.write::<u32>(mask_ptr, u32::MAX);
             assert_eq!(
-                crate::ntdll::NtSetInformationThread(
-                    &mut ctx,
-                    crate::HANDLE::from_raw(0xffff_fffe),
-                    4,
-                    mask_ptr,
-                    4,
-                ),
+                crate::ntdll::NtSetInformationThread(&mut ctx, cur, 4, mask_ptr, 4),
                 0
             );
             ctx.memory.write::<u32>(mask_ptr, 0);
             assert_eq!(
-                crate::ntdll::NtSetInformationThread(
-                    &mut ctx,
-                    crate::HANDLE::from_raw(0xffff_fffe),
-                    4,
-                    mask_ptr,
-                    4,
-                ),
+                crate::ntdll::NtSetInformationThread(&mut ctx, cur, 4, mask_ptr, 4),
                 0xc000_000d
             );
 

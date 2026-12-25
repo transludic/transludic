@@ -1006,6 +1006,18 @@ pub fn SetThreadPriority(
 static THREAD_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Persists a thread priority set via `ntdll!NtSetInformationThread(ThreadPriority)`.
+pub(crate) fn set_thread_priority_nt(ctx: &Context, h: HANDLE, priority: i32) -> bool {
+    let Some(id) = thread_id_of(ctx, h) else {
+        return false;
+    };
+    THREAD_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, priority);
+    true
+}
+
 /// Basic thread info for ntdll!NtQueryInformationThread(ThreadBasicInformation):
 /// `(exit_status, teb_addr, tid, priority)`.
 pub(crate) fn thread_basic_info(ctx: &Context, h: HANDLE) -> Option<(u32, u32, u32, i32)> {

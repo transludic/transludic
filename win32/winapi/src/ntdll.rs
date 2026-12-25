@@ -361,24 +361,70 @@ pub fn NtSetInformationThread(
     info: u32,
     len: u32,
 ) -> u32 {
+    const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
     if crate::kernel32::thread_basic_info(ctx, handle).is_none() {
         return STATUS_INVALID_HANDLE;
     }
     match info_class {
+        2 => {
+            // ThreadPriority
+            if len != 4 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if info == 0 {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let Some(prio) = crate::guest::bytes(&ctx.memory, info, 4)
+                .and_then(|b| b.try_into().ok())
+                .map(i32::from_le_bytes)
+            else {
+                return STATUS_ACCESS_VIOLATION;
+            };
+            if !crate::kernel32::set_thread_priority_nt(ctx, handle, prio) {
+                return STATUS_INVALID_HANDLE;
+            }
+            crate::faked::faked!(
+                kind: "differs",
+                "ntdll",
+                "NtSetInformationThread(ThreadPriority): priority is stored for GetThreadPriority/NtQueryInformationThread; host thread scheduling is unchanged"
+            );
+            STATUS_SUCCESS
+        }
+        3 => {
+            // ThreadBasePriority
+            if len != 4 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if info == 0 || crate::guest::bytes(&ctx.memory, info, 4).is_none() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            crate::faked::faked!(
+                "ntdll",
+                "NtSetInformationThread(ThreadBasePriority): accepted without changing host thread priority"
+            );
+            STATUS_SUCCESS
+        }
         4 => {
             // ThreadAffinityMask
             if len != 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
+                return STATUS_INVALID_PARAMETER;
+            }
+            if info == 0 {
+                return STATUS_ACCESS_VIOLATION;
             }
             let Some(mask) = crate::guest::bytes(&ctx.memory, info, 4)
                 .and_then(|b| b.try_into().ok())
                 .map(u32::from_le_bytes)
             else {
-                return 0xc000_0005;
+                return STATUS_ACCESS_VIOLATION;
             };
             if mask == 0 {
                 return STATUS_INVALID_PARAMETER;
             }
+            crate::faked::faked!(
+                "ntdll",
+                "NtSetInformationThread(ThreadAffinityMask): accepted without changing host thread affinity"
+            );
             STATUS_SUCCESS
         }
         13 => {
@@ -386,15 +432,22 @@ pub fn NtSetInformationThread(
             if len != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
+            if info == 0 {
+                return STATUS_ACCESS_VIOLATION;
+            }
             let Some(cpu) = crate::guest::bytes(&ctx.memory, info, 4)
                 .and_then(|b| b.try_into().ok())
                 .map(u32::from_le_bytes)
             else {
-                return 0xc000_0005;
+                return STATUS_ACCESS_VIOLATION;
             };
             if cpu > 32 {
                 return STATUS_INVALID_PARAMETER;
             }
+            crate::faked::faked!(
+                "ntdll",
+                "NtSetInformationThread(ThreadIdealProcessor): accepted without pinning to a host CPU"
+            );
             STATUS_SUCCESS
         }
         17 => {
@@ -402,13 +455,10 @@ pub fn NtSetInformationThread(
             if len != 0 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            STATUS_SUCCESS
-        }
-        2 | 3 => {
-            // ThreadPriority / ThreadBasePriority
-            if len != 4 {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            }
+            crate::faked::faked!(
+                "ntdll",
+                "NtSetInformationThread(ThreadHideFromDebugger): no debugger attached; accepted as no-op"
+            );
             STATUS_SUCCESS
         }
         _ => {
