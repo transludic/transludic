@@ -698,7 +698,7 @@ pub fn GetPhysicallyInstalledSystemMemory(ctx: &mut Context, TotalMemoryInKiloby
         return false;
     }
     let (_, vals) = memory_status();
-    let kb = vals[0] / 1024;
+    let kb = vals[0] >> 10;
     if !crate::guest::write_bytes(&mut ctx.memory, TotalMemoryInKilobytes, &kb.to_le_bytes()) {
         crate::guest::bad_pointer("GetPhysicallyInstalledSystemMemory", TotalMemoryInKilobytes);
         return false;
@@ -1042,6 +1042,7 @@ pub fn FreeResource(_ctx: &mut Context, hResData: u32) -> bool {
 
 // --- files ----------------------------------------------------------------------------------
 
+// Wine: dlls/kernelbase/file.c GetFileSizeEx
 #[win32_derive::dllexport]
 pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool {
     let mut k = lock();
@@ -2239,9 +2240,10 @@ pub(crate) fn nt_query_section(
                 };
                 (attrs, m.size)
             };
-            let mut buf = [0u8; 16];
-            buf[4..8].copy_from_slice(&attrs.to_le_bytes());
-            buf[8..16].copy_from_slice(&size.to_le_bytes());
+            let mut buf = Vec::with_capacity(16);
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&attrs.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
             if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
                 return STATUS_ACCESS_VIOLATION;
             }
@@ -2275,24 +2277,24 @@ pub(crate) fn nt_query_section(
                 return STATUS_SECTION_NOT_IMAGE;
             };
             let transfer = pe.image_base.wrapping_add(pe.entry_rva);
-            let mut buf = [0u8; 48];
-            buf[0..4].copy_from_slice(&transfer.to_le_bytes());
-            // 4..8: ZeroBits = 0
-            buf[8..12].copy_from_slice(&pe.stack_reserve.to_le_bytes());
-            buf[12..16].copy_from_slice(&pe.stack_commit.to_le_bytes());
-            buf[16..20].copy_from_slice(&pe.subsystem.to_le_bytes());
-            buf[20..22].copy_from_slice(&pe.minor_subsys.to_le_bytes());
-            buf[22..24].copy_from_slice(&pe.major_subsys.to_le_bytes());
-            buf[24..26].copy_from_slice(&pe.major_os.to_le_bytes());
-            buf[26..28].copy_from_slice(&pe.minor_os.to_le_bytes());
-            buf[28..30].copy_from_slice(&pe.characteristics.to_le_bytes());
-            buf[30..32].copy_from_slice(&pe.dll_characteristics.to_le_bytes());
-            buf[32..34].copy_from_slice(&pe.machine.to_le_bytes());
-            buf[34] = pe.contains_code;
-            buf[35] = pe.image_flags;
-            buf[36..40].copy_from_slice(&pe.loader_flags.to_le_bytes());
-            buf[40..44].copy_from_slice(&pe.size_of_image.to_le_bytes());
-            buf[44..48].copy_from_slice(&pe.checksum.to_le_bytes());
+            let mut buf = Vec::with_capacity(48);
+            buf.extend_from_slice(&transfer.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // ZeroBits
+            buf.extend_from_slice(&pe.stack_reserve.to_le_bytes());
+            buf.extend_from_slice(&pe.stack_commit.to_le_bytes());
+            buf.extend_from_slice(&pe.subsystem.to_le_bytes());
+            buf.extend_from_slice(&pe.minor_subsys.to_le_bytes());
+            buf.extend_from_slice(&pe.major_subsys.to_le_bytes());
+            buf.extend_from_slice(&pe.major_os.to_le_bytes());
+            buf.extend_from_slice(&pe.minor_os.to_le_bytes());
+            buf.extend_from_slice(&pe.characteristics.to_le_bytes());
+            buf.extend_from_slice(&pe.dll_characteristics.to_le_bytes());
+            buf.extend_from_slice(&pe.machine.to_le_bytes());
+            buf.push(pe.contains_code);
+            buf.push(pe.image_flags);
+            buf.extend_from_slice(&pe.loader_flags.to_le_bytes());
+            buf.extend_from_slice(&pe.size_of_image.to_le_bytes());
+            buf.extend_from_slice(&pe.checksum.to_le_bytes());
             if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
                 return STATUS_ACCESS_VIOLATION;
             }
@@ -2339,10 +2341,12 @@ pub(crate) fn nt_map_view_of_section(
     if zero_bits > 21 {
         return STATUS_INVALID_PARAMETER_4;
     }
-    let Some(size_bytes) = crate::guest::bytes(&ctx.memory, view_size_ptr, 4) else {
+    let Some(req_size) = crate::guest::bytes(&ctx.memory, view_size_ptr, 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
         return STATUS_ACCESS_VIOLATION;
     };
-    let req_size = u32::from_le_bytes([size_bytes[0], size_bytes[1], size_bytes[2], size_bytes[3]]);
     let offset = if offset_ptr != 0 {
         let Some(off_bytes) = crate::guest::bytes(&ctx.memory, offset_ptr, 8) else {
             return STATUS_ACCESS_VIOLATION;

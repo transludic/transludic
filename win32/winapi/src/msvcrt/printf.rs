@@ -416,7 +416,9 @@ pub fn format(
                         crate::guest::bytes(&ctx.memory, buf_ptr, take.saturating_mul(2))
                     {
                         for chunk in raw.chunks_exact(2) {
-                            v.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                            if let Ok(arr) = <[u8; 2]>::try_from(chunk) {
+                                v.push(u16::from_le_bytes(arr));
+                            }
                         }
                     }
                     if !wide_api && v.iter().any(|&u| u > 0xff) {

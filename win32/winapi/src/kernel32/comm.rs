@@ -293,12 +293,20 @@ fn build_old_dcb(mut s: &str, dcb: &mut [u8; DCB_SIZE]) -> bool {
         }
         _ => return false,
     }
-    dcb[4..8].copy_from_slice(&baud.to_le_bytes());
-    dcb[8..12].copy_from_slice(&flags.to_le_bytes());
+    put_u32(dcb, 4, baud);
+    put_u32(dcb, 8, flags);
     dcb[18] = byte_size;
     dcb[19] = parity;
     dcb[20] = stop_bits;
     true
+}
+
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    if let Some(slot) = buf.get_mut(off..off.saturating_add(4)) {
+        for (d, s) in slot.iter_mut().zip(v.to_le_bytes()) {
+            *d = s;
+        }
+    }
 }
 
 fn build_new_dcb(mut s: &str, dcb: &mut [u8; DCB_SIZE], timeouts: &mut [u32; 5]) -> bool {
@@ -398,8 +406,8 @@ fn build_new_dcb(mut s: &str, dcb: &mut [u8; DCB_SIZE], timeouts: &mut [u32; 5])
             ONESTOPBIT
         };
     }
-    dcb[4..8].copy_from_slice(&baud.to_le_bytes());
-    dcb[8..12].copy_from_slice(&flags.to_le_bytes());
+    put_u32(dcb, 4, baud);
+    put_u32(dcb, 8, flags);
     true
 }
 
@@ -408,7 +416,9 @@ fn build_comm_dcb_impl(ctx: &mut Context, def: &str, lpDCB: u32, lpCommTimeouts:
         return fail(ERROR_INVALID_PARAMETER);
     };
     let mut dcb = [0u8; DCB_SIZE];
-    dcb.copy_from_slice(raw_dcb);
+    for (d, &s) in dcb.iter_mut().zip(raw_dcb) {
+        *d = s;
+    }
     let mut timeouts = [0u32; 5];
     if lpCommTimeouts != 0 {
         let Some(raw_to) = crate::guest::bytes(&ctx.memory, lpCommTimeouts, COMMTIMEOUTS_SIZE)
@@ -417,8 +427,11 @@ fn build_comm_dcb_impl(ctx: &mut Context, def: &str, lpDCB: u32, lpCommTimeouts:
         };
         for (i, slot) in timeouts.iter_mut().enumerate() {
             let off = i.saturating_mul(4);
-            if let Some(b) = raw_to.get(off..off.saturating_add(4)) {
-                *slot = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if let Some(arr) = raw_to
+                .get(off..off.saturating_add(4))
+                .and_then(|b| b.try_into().ok())
+            {
+                *slot = u32::from_le_bytes(arr);
             }
         }
     }
@@ -434,10 +447,7 @@ fn build_comm_dcb_impl(ctx: &mut Context, def: &str, lpDCB: u32, lpCommTimeouts:
     if lpCommTimeouts != 0 {
         let mut out = [0u8; COMMTIMEOUTS_SIZE];
         for (i, &v) in timeouts.iter().enumerate() {
-            let off = i.saturating_mul(4);
-            if let Some(slot) = out.get_mut(off..off.saturating_add(4)) {
-                slot.copy_from_slice(&v.to_le_bytes());
-            }
+            put_u32(&mut out, i.saturating_mul(4), v);
         }
         let _ = crate::guest::write_bytes(&mut ctx.memory, lpCommTimeouts, &out);
     }

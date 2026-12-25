@@ -26,6 +26,7 @@ fn wlen(ctx: &Context, s: u32) -> usize {
 
 /// Length of wide string `s`, checking at most `max` UTF-16 code units.
 // C / MSDN: wcsnlen
+// Wine: dlls/msvcrt/wcs.c wcsnlen
 #[win32_derive::dllexport(cdecl)]
 pub fn wcsnlen(ctx: &mut Context, s: u32, max: u32) -> u32 {
     let start = runtime::fold(s) as usize;

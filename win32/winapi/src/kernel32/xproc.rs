@@ -1121,12 +1121,18 @@ pub(crate) fn send_foreign(
 #[cfg(unix)]
 fn encode_event_name(prefix: &[u32], name: &str) -> Vec<u32> {
     let bytes = name.as_bytes();
-    let mut out = Vec::with_capacity(prefix.len() + 1 + bytes.len().div_ceil(4));
+    let cap = prefix
+        .len()
+        .saturating_add(1)
+        .saturating_add(bytes.len().div_ceil(4));
+    let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(prefix);
     out.push(bytes.len() as u32);
     for chunk in bytes.chunks(4) {
         let mut b = [0u8; 4];
-        b[..chunk.len()].copy_from_slice(chunk);
+        for (dst, &src) in b.iter_mut().zip(chunk) {
+            *dst = src;
+        }
         out.push(u32::from_le_bytes(b));
     }
     out

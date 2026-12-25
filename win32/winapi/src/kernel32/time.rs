@@ -300,8 +300,15 @@ fn try_dos_date_time(filetime: u64) -> Option<(u16, u16)> {
         return None;
     }
     let rem = secs.rem_euclid(86400);
-    let date = ((y - 1980) << 9 | m << 5 | d) as u16;
-    let time = ((rem / 3600) << 11 | (rem / 60 % 60) << 5 | (rem % 60) / 2) as u16;
+    let date = ((y.saturating_sub(1980)) << 9 | m << 5 | d) as u16;
+    let hours = rem.checked_div(3600).unwrap_or(0);
+    let mins = rem
+        .checked_div(60)
+        .unwrap_or(0)
+        .checked_rem(60)
+        .unwrap_or(0);
+    let secs2 = rem.checked_rem(60).unwrap_or(0) >> 1;
+    let time = (hours << 11 | mins << 5 | secs2) as u16;
     Some((date, time))
 }
 
@@ -360,11 +367,13 @@ fn query_idle_cycle_time(ctx: &mut Context, group: u32, buf_len_ptr: u32, buf_pt
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
-    let Some(len_bytes) = crate::guest::bytes(&ctx.memory, buf_len_ptr, 4) else {
+    let Some(cur_len) = crate::guest::bytes(&ctx.memory, buf_len_ptr, 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
         crate::guest::bad_pointer("QueryIdleProcessorCycleTime", buf_len_ptr);
         return false;
     };
-    let cur_len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
     let count = super::extra::NUMBER_OF_PROCESSORS;
     let needed = count.saturating_mul(8);
     if buf_ptr == 0 {

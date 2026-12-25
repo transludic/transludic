@@ -491,6 +491,7 @@ pub fn CreateFileW(
     h
 }
 
+// Wine: dlls/kernelbase/file.c GetFileSize
 #[win32_derive::dllexport]
 pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<u32>) -> u32 {
     let mut kernel32 = lock();

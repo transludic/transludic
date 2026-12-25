@@ -489,7 +489,7 @@ pub(super) enum FileOut {
 /// Whether `out` is open in text mode (false for binary streams).
 pub(super) fn is_text_out(ctx: &mut Context, out: &FileOut) -> bool {
     let file = match *out {
-        FileOut::Stdout => iob(ctx) + file_size(ctx),
+        FileOut::Stdout => iob(ctx).wrapping_add(file_size(ctx)),
         FileOut::File(f) => f,
     };
     text_stream(ctx, file)
@@ -1703,6 +1703,7 @@ pub fn _open(ctx: &mut Context, path: u32, oflag: i32, pmode: i32) -> i32 {
 
 /// _creat(path, pmode): equivalent to _open(path, _O_CREAT | _O_TRUNC | _O_RDWR, pmode).
 // C / MSDN: _creat
+// Wine: dlls/msvcrt/file.c _creat
 #[win32_derive::dllexport(cdecl)]
 pub fn _creat(ctx: &mut Context, path: u32, pmode: i32) -> i32 {
     _open(ctx, path, O_CREAT | O_TRUNC | O_RDWR, pmode)
@@ -1804,6 +1805,7 @@ pub fn _tell(ctx: &mut Context, fd: i32) -> i32 {
 
 /// _telli64: _lseeki64(fd, 0, SEEK_CUR).
 // C / MSDN: _telli64
+// Wine: dlls/msvcrt/file.c _telli64
 #[win32_derive::dllexport(cdecl)]
 pub fn _telli64(ctx: &mut Context, fd: i32) -> i64 {
     _lseeki64(ctx, fd, 0, 0, 1)

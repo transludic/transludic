@@ -115,7 +115,7 @@ pub fn HeapUnlock(ctx: &mut Context, hHeap: HANDLE) -> bool {
                     LOCKED_HEAPS.fetch_sub(1, std::sync::atomic::Ordering::Release);
                     true
                 } else {
-                    *count -= 1;
+                    *count = count.saturating_sub(1);
                     false
                 }
             }

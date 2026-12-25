@@ -67,6 +67,7 @@ pub fn free(ctx: &mut Context, p: u32) {
 
 /// _get_heap_handle: returns the CRT heap handle, distinct from GetProcessHeap()
 /// (MSDN: _get_heap_handle; msvcrt tests heap.c:512).
+// Wine: dlls/msvcrt/heap.c _get_heap_handle
 #[win32_derive::dllexport(cdecl)]
 pub fn _get_heap_handle(ctx: &mut Context) -> u32 {
     if let Some(&h) = super::state().blocks.get("crt_heap") {

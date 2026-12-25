@@ -33,8 +33,16 @@ pub fn LdrLoadDll(
     let Some(hdr) = crate::guest::bytes(&ctx.memory, module_filename, 8) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let byte_len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
-    let buf = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let byte_len = hdr
+        .get(0..2)
+        .and_then(|b| b.try_into().ok())
+        .map(u16::from_le_bytes)
+        .unwrap_or(0) as usize;
+    let buf = hdr
+        .get(4..8)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0);
     if buf == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -43,7 +51,7 @@ pub fn LdrLoadDll(
     };
     let units: Vec<u16> = raw
         .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .filter_map(|c| c.try_into().ok().map(u16::from_le_bytes))
         .collect();
     let name = String::from_utf16_lossy(&units);
     let load_flags = if flags != 0 {
@@ -312,14 +320,18 @@ pub fn NtQueryInformationThread(
                 return STATUS_INVALID_HANDLE;
             };
             let pid = crate::kernel32::GetCurrentProcessId(ctx);
-            let mut out = [0u8; 28];
-            out[0..4].copy_from_slice(&exit_status.to_le_bytes());
-            out[4..8].copy_from_slice(&teb_addr.to_le_bytes());
-            out[8..12].copy_from_slice(&pid.to_le_bytes());
-            out[12..16].copy_from_slice(&tid.to_le_bytes());
-            out[16..20].copy_from_slice(&1u32.to_le_bytes()); // AffinityMask
-            out[20..24].copy_from_slice(&(priority as u32).to_le_bytes());
-            out[24..28].copy_from_slice(&0u32.to_le_bytes()); // BasePriority
+            let mut out = Vec::with_capacity(28);
+            for w in [
+                exit_status,
+                teb_addr,
+                pid,
+                tid,
+                1u32, // AffinityMask
+                priority as u32,
+                0u32, // BasePriority
+            ] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
             if !crate::guest::write_bytes(&mut ctx.memory, info, &out) {
                 return 0xc000_0005; // STATUS_ACCESS_VIOLATION
             }
@@ -525,10 +537,11 @@ pub fn NtQueryObject(
             } else {
                 0x001f_01ff
             };
-            let mut buf = [0u8; 56];
-            buf[4..8].copy_from_slice(&granted.to_le_bytes());
-            buf[8..12].copy_from_slice(&1u32.to_le_bytes()); // HandleCount
-            buf[12..16].copy_from_slice(&1u32.to_le_bytes()); // PointerCount
+            let mut buf = Vec::with_capacity(56);
+            for w in [0u32, granted, 1u32, 1u32] {
+                buf.extend_from_slice(&w.to_le_bytes());
+            }
+            buf.resize(56, 0);
             if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
                 return 0xc000_0005; // STATUS_ACCESS_VIOLATION
             }

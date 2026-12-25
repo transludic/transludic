@@ -1126,7 +1126,10 @@ pub fn SystemTimeToFileTime(ctx: &mut Context, lpSystemTime: u32, lpFileTime: u3
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
-    let f = |i: u32| ctx.memory.read::<u16>(lpSystemTime.wrapping_add(2 * i)) as i64;
+    let f = |i: u32| {
+        ctx.memory
+            .read::<u16>(lpSystemTime.wrapping_add(i.wrapping_mul(2))) as i64
+    };
     let (y, m, d) = (f(0), f(1), f(3));
     let (hh, mm, ss, ms) = (f(4), f(5), f(6), f(7));
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;

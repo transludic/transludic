@@ -16,23 +16,31 @@ fn put_a(ctx: &mut runtime::Context, addr: u32, s: &str) {
     }
 }
 
+fn put_bytes(img: &mut [u8], off: usize, src: &[u8]) {
+    if let Some(slot) = img.get_mut(off..off.saturating_add(src.len())) {
+        for (d, &s) in slot.iter_mut().zip(src) {
+            *d = s;
+        }
+    }
+}
+
 fn minimal_pe32(image_base: u32, dll_charact: u16) -> Vec<u8> {
     let mut img = vec![0u8; 0x400];
-    img[0..2].copy_from_slice(b"MZ");
-    img[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    put_bytes(&mut img, 0, b"MZ");
+    put_bytes(&mut img, 0x3c, &0x80u32.to_le_bytes());
     let nt = 0x80;
-    img[nt..nt + 4].copy_from_slice(b"PE\0\0");
+    put_bytes(&mut img, nt, b"PE\0\0");
     // FileHeader: Machine=i386(0x14c), NumberOfSections=0, SizeOfOptionalHeader=0xe0, Charact=0x2102
-    img[nt + 4..nt + 6].copy_from_slice(&0x014cu16.to_le_bytes());
-    img[nt + 20..nt + 22].copy_from_slice(&0x00e0u16.to_le_bytes());
-    img[nt + 22..nt + 24].copy_from_slice(&0x2102u16.to_le_bytes());
+    put_bytes(&mut img, nt.saturating_add(4), &0x014cu16.to_le_bytes());
+    put_bytes(&mut img, nt.saturating_add(20), &0x00e0u16.to_le_bytes());
+    put_bytes(&mut img, nt.saturating_add(22), &0x2102u16.to_le_bytes());
     // OptionalHeader32 at nt + 24
-    let oh = nt + 24;
-    img[oh..oh + 2].copy_from_slice(&0x010bu16.to_le_bytes());
-    img[oh + 28..oh + 32].copy_from_slice(&image_base.to_le_bytes());
-    img[oh + 56..oh + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
-    img[oh + 68..oh + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem CUI
-    img[oh + 70..oh + 72].copy_from_slice(&dll_charact.to_le_bytes());
+    let oh = nt.saturating_add(24);
+    put_bytes(&mut img, oh, &0x010bu16.to_le_bytes());
+    put_bytes(&mut img, oh.saturating_add(28), &image_base.to_le_bytes());
+    put_bytes(&mut img, oh.saturating_add(56), &0x2000u32.to_le_bytes()); // SizeOfImage
+    put_bytes(&mut img, oh.saturating_add(68), &3u16.to_le_bytes()); // Subsystem CUI
+    put_bytes(&mut img, oh.saturating_add(70), &dll_charact.to_le_bytes());
     img
 }
 

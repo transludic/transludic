@@ -31,12 +31,13 @@ fn parse_cmdline(cmd: &[u8]) -> Vec<(Vec<u8>, bool)> {
                 }
             }
             b'\\' => {
-                let run = 1 + rest.iter().take_while(|&&b| b == b'\\').count();
-                rest = rest.get(run - 1..).unwrap_or(&[]);
+                let extra = rest.iter().take_while(|&&b| b == b'\\').count();
+                let run = 1usize.saturating_add(extra);
+                rest = rest.get(extra..).unwrap_or(&[]);
                 let (a, _) = arg.get_or_insert_with(|| (Vec::new(), false));
                 if rest.first() == Some(&b'"') {
-                    a.extend(std::iter::repeat_n(b'\\', run / 2));
-                    if run % 2 == 1 {
+                    a.extend(std::iter::repeat_n(b'\\', run >> 1));
+                    if run & 1 == 1 {
                         a.push(b'"');
                         rest = rest.get(1..).unwrap_or(&[]);
                     }
@@ -625,6 +626,7 @@ pub fn __pxcptinfoptrs(ctx: &mut Context) -> u32 {
     super::tls(ctx).wrapping_add(super::Tls::XCPTINFO)
 }
 
+// Wine: dlls/msvcrt/except.c raise
 #[win32_derive::dllexport(cdecl)]
 pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
     if !valid_signal(sig) {

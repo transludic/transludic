@@ -128,12 +128,14 @@ fn write_cvt_result(
     buf
 }
 
+// Wine: dlls/msvcrt/wcs.c _ecvt
 #[win32_derive::dllexport(cdecl)]
 pub fn _ecvt(ctx: &mut Context, value: f64, count: i32, dec: u32, sign: u32) -> u32 {
     let (digits, d, s) = cvt_format(value, count, false);
     write_cvt_result(ctx, &digits, d, s, dec, sign)
 }
 
+// Wine: dlls/msvcrt/wcs.c _fcvt
 #[win32_derive::dllexport(cdecl)]
 pub fn _fcvt(ctx: &mut Context, value: f64, count: i32, dec: u32, sign: u32) -> u32 {
     let (digits, d, s) = cvt_format(value, count, true);
