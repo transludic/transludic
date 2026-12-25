@@ -345,6 +345,8 @@ pub(super) struct GuardedLoop {
 #[derive(Default)]
 pub(super) struct LoopBases {
     const_accesses: HashMap<(usize, V), (u32, u32, IdxExt, u64)>,
+    /// Inclusive `[min_ea, max_ea]` byte start addresses for each `const_accesses` entry.
+    const_extrema: HashMap<(usize, V), (u64, u64)>,
     guards: HashMap<(usize, B), GuardedLoop>,
     guarded_accesses: HashMap<(usize, V), (B, u32, Option<(u32, u32, IdxExt)>, i32)>,
     dom_u32: HashMap<(usize, u32), (u32, u32)>,
@@ -890,10 +892,14 @@ impl LoopBases {
                 };
                 let base_u = i128::from(u64::from(disp as u32));
                 let scale = 1i128 << shift;
-                let max_ea = base_u + i128::from(hi) * scale + i128::from(width) - 1;
-                if base_u + i128::from(lo) * scale >= 0 && max_ea <= i128::from(u32::MAX) {
+                let min_ea = base_u + i128::from(lo) * scale;
+                let max_start = base_u + i128::from(hi) * scale;
+                let max_ea = max_start + i128::from(width) - 1;
+                if min_ea >= 0 && max_ea <= i128::from(u32::MAX) {
                     plan.const_accesses
                         .insert((bi, addr), (ki, shift, IdxExt::Zext, u64::from(disp as u32)));
+                    plan.const_extrema
+                        .insert((bi, addr), (min_ea as u64, max_start as u64));
                     plan.zext_indices[bi] |= 1 << ki;
                 }
             }
@@ -1113,12 +1119,15 @@ impl LoopBases {
                         let base_u = i128::from(u64::from(disp as u32));
                         let scale = 1i128 << shift;
                         let min_ea = base_u + bound.lo * scale;
-                        let max_ea = base_u + bound.hi * scale + i128::from(width) - 1;
+                        let max_start = base_u + bound.hi * scale;
+                        let max_ea = max_start + i128::from(width) - 1;
                         if min_ea >= 0 && max_ea <= i128::from(u32::MAX) {
                             plan.const_accesses.insert(
                                 (bi, addr),
                                 (ki, shift, bound.ext, u64::from(disp as u32)),
                             );
+                            plan.const_extrema
+                                .insert((bi, addr), (min_ea as u64, max_start as u64));
                             if bound.ext == IdxExt::Zext {
                                 plan.zext_indices[bi] |= 1 << ki;
                             }
@@ -2783,6 +2792,67 @@ impl Lx<'_> {
         }
     }
 
+    /// Whether `[start, end_incl]` lies completely inside one provably immutable PE range.
+    fn in_ro_range(&self, start: u64, end_incl: u64) -> bool {
+        if self.ro_ranges.is_empty() || end_incl < start || end_incl > u64::from(u32::MAX) {
+            return false;
+        }
+        let (s, e_incl) = (start as u32, end_incl as u32);
+        self.ro_ranges
+            .iter()
+            .any(|r| s >= r.start && e_incl < r.end)
+    }
+
+    /// Return `, !invariant.load !{}` for a non-volatile guest load whose entire access
+    /// `[addr, addr + size)` is proved to stay strictly inside a single read-only PE range.
+    pub(super) fn ro_load_tag(&self, addr: V, size: u32) -> &'static str {
+        if self.ro_ranges.is_empty() || !self.guest_volatile().is_empty() || size == 0 {
+            return "";
+        }
+        let ops = &self.r.blocks[self.bi].ops;
+        let (root, disp) = root_offset(ops, addr);
+        if root.is_const() {
+            let start = u64::from(disp as u32);
+            if self.in_ro_range(start, start + u64::from(size - 1)) {
+                return ", !invariant.load !{}";
+            }
+            return "";
+        }
+        if let Some(&(min_ea, max_start)) = self.loop_bases.const_extrema.get(&(self.bi, addr))
+            && self.in_ro_range(min_ea, max_start + u64::from(size - 1))
+        {
+            return ", !invariant.load !{}";
+        }
+        match (root.base, root.index) {
+            (Some(x), None) => {
+                let (lo, hi) = local_u32_range(ops, x);
+                let base = u64::from(disp as u32);
+                if let Some(end_incl) = base
+                    .checked_add(u64::from(hi))
+                    .and_then(|v| v.checked_add(u64::from(size - 1)))
+                    && self.in_ro_range(base + u64::from(lo), end_incl)
+                {
+                    return ", !invariant.load !{}";
+                }
+            }
+            (None, Some((x, shift))) => {
+                let (lo, hi) = local_u32_range(ops, x);
+                let base = u64::from(disp as u32);
+                let lo_s = u64::from(lo) << shift;
+                let hi_s = u64::from(hi) << shift;
+                if let Some(end_incl) = base
+                    .checked_add(hi_s)
+                    .and_then(|v| v.checked_add(u64::from(size - 1)))
+                    && self.in_ro_range(base + lo_s, end_incl)
+                {
+                    return ", !invariant.load !{}";
+                }
+            }
+            _ => {}
+        }
+        ""
+    }
+
     /// Emit a K18-folded single-use 4-byte load directly as `float` at `{dst}`.
     pub(super) fn emit_folded_f32(&mut self, load_idx: usize, dst: &str) {
         let Op::Load { addr, .. } = self.r.blocks[self.bi].ops[load_idx] else {
@@ -2793,10 +2863,11 @@ impl Lx<'_> {
         let me = format!("%b{}_v{load_idx}", self.bi);
         let p = self.guest_ptr(addr, &me, false);
         let tag = self.frame.of(load_idx);
+        let ro = self.ro_load_tag(addr, 4);
         self.at = saved_at;
         let _ = writeln!(
             self.body,
-            "  {dst} = load float, ptr {p}, align 1, !tbaa !4{tag}"
+            "  {dst} = load float, ptr {p}, align 1, !tbaa !4{tag}{ro}"
         );
     }
 
@@ -2810,10 +2881,11 @@ impl Lx<'_> {
         let me = format!("%b{}_v{load_idx}", self.bi);
         let p = self.guest_ptr(addr, &me, false);
         let tag = self.frame.of(load_idx);
+        let ro = self.ro_load_tag(addr, 4);
         self.at = saved_at;
         let _ = writeln!(
             self.body,
-            "  {dst} = load i32, ptr {p}, align 1, !tbaa !4{tag}"
+            "  {dst} = load i32, ptr {p}, align 1, !tbaa !4{tag}{ro}"
         );
     }
 
@@ -2826,10 +2898,11 @@ impl Lx<'_> {
                 let me = format!("%b{}_v{load_idx}", self.bi);
                 let p = self.wide_ptr(addr, &me);
                 let tag = self.frame.of(load_idx);
+                let ro = self.ro_load_tag(addr, 8);
                 self.at = saved_at;
                 let _ = writeln!(
                     self.body,
-                    "  {dst} = load double, ptr {p}, align 1, !tbaa !4{tag}"
+                    "  {dst} = load double, ptr {p}, align 1, !tbaa !4{tag}{ro}"
                 );
             }
             FoldF64::Pair {
@@ -2841,6 +2914,7 @@ impl Lx<'_> {
                 let me = format!("%b{}_v{lo_idx}", self.bi);
                 let p = self.guest_ptr(addr_lo, &me, false);
                 let tag = self.frame.of(lo_idx);
+                let ro = self.ro_load_tag(addr_lo, 8);
                 if self.addresses == Addresses::Checked {
                     let lo_v = self.val(addr_lo);
                     let hi_v = self.val(addr_hi);
@@ -2852,7 +2926,7 @@ impl Lx<'_> {
                 self.at = saved_at;
                 let _ = writeln!(
                     self.body,
-                    "  {dst} = load double, ptr {p}, align 1, !tbaa !4{tag}"
+                    "  {dst} = load double, ptr {p}, align 1, !tbaa !4{tag}{ro}"
                 );
             }
         }

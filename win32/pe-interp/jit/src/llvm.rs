@@ -311,6 +311,8 @@ struct Links<'a> {
     mid_start: bool,
     facts: Option<&'a BodyFacts>,
     addresses: Addresses,
+    /// Provably immutable PE read-only section ranges (`Indirect::ro_ranges`).
+    ro_ranges: &'a [std::ops::Range<u32>],
     /// The text is for wasm alone (`Indirect::wasm`).
     wasm: bool,
     /// A chunk of a split function enters its siblings by tail calls (llvm_chunk.rs): only in
@@ -412,6 +414,7 @@ struct Lx<'a> {
     /// The form of a guest address with a small constant, and the block's
     /// addresses that keep the wrapping one.
     addresses: Addresses,
+    ro_ranges: &'a [std::ops::Range<u32>],
     apart: ranges::Apart,
     /// What the block's accesses are to the function's frame.
     frame: frame::Tags,
@@ -884,9 +887,10 @@ impl Lx<'_> {
             FSrc::Mem64(a) => {
                 let p = self.guest_ptr(a, me, true);
                 let tag = self.frame.of(self.at);
+                let ro = self.ro_load_tag(a, 8);
                 let _ = writeln!(
                     self.body,
-                    "  {me}y = load double, ptr {p}, align 1, !tbaa !4{tag}"
+                    "  {me}y = load double, ptr {p}, align 1, !tbaa !4{tag}{ro}"
                 );
             }
             FSrc::F64(lo, hi) => {
@@ -1119,8 +1123,9 @@ impl Lx<'_> {
                 let vol = self.guest_volatile();
                 let tag = self.frame.of(self.at);
                 let src = if load { vol } else { "" };
+                let ro = if load { self.ro_load_tag(addr, 8) } else { "" };
                 let from = if load {
-                    format!("{p}, align 1, !tbaa !4{tag}")
+                    format!("{p}, align 1, !tbaa !4{tag}{ro}")
                 } else {
                     self.st_ptr(0, &format!("{me}st"));
                     format!("{me}st, align 8")
@@ -2718,9 +2723,10 @@ impl Lx<'_> {
                             "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
                         );
                     } else {
+                        let ro = self.ro_load_tag(*addr, 16);
                         let _ = writeln!(
                             self.body,
-                            "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4{tag}\n  {me} = extractelement <4 x i32> {me}v, i32 0"
+                            "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <4 x i32> {me}v, i32 0"
                         );
                     }
                 }
@@ -2739,9 +2745,10 @@ impl Lx<'_> {
                     let p = self.wide_ptr(*addr, &me);
                     let vol = self.guest_volatile();
                     let tag = self.frame.of(v);
+                    let ro = self.ro_load_tag(*addr, 8);
                     let _ = writeln!(
                         self.body,
-                        "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4{tag}\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                        "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <2 x i32> {me}v, i32 0"
                     );
                 }
                 Op::Load { size, signed, addr } => {
@@ -2756,9 +2763,10 @@ impl Lx<'_> {
                     let p = self.guest_ptr(*addr, &me, false);
                     let vol = self.guest_volatile();
                     let tag = self.frame.of(v);
+                    let ro = self.ro_load_tag(*addr, u32::from(*size));
                     let _ = writeln!(
                         self.body,
-                        "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{tag}"
+                        "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{tag}{ro}"
                     );
                     if self
                         .exchange
@@ -4725,6 +4733,7 @@ pub fn module_tc_linked(
         by_pc: by_pc.filter(|_| !counted),
         dead_returns: (!counted).then_some(&plan.dead_returns),
         addresses: plan.addresses,
+        ro_ranges: &plan.ro_ranges,
         wasm: plan.wasm,
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
@@ -4925,6 +4934,7 @@ pub fn module_tc_body(
         writes_direction: plan.direction.contains(&r.pc),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
+        ro_ranges: &plan.ro_ranges,
         wasm: plan.wasm,
         ..Links::default()
     };
@@ -6482,6 +6492,7 @@ fn emit_with<'a>(
             div_merges: &mut div_merges,
             linear_bases: 0,
             addresses: links.addresses,
+            ro_ranges: links.ro_ranges,
             // In the body form the registers are in no struct.
             apart,
             frame: (frame.as_ref()).map_or_else(Default::default, |f| f.tags(r, bi)),

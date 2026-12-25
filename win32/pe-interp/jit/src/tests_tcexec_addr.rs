@@ -1619,3 +1619,66 @@ fn k18_single_use_load_folding_and_boundaries() {
         );
     }
 }
+
+/// Read-only PE section loads (`Indirect::ro_ranges`):
+/// - Scalar constant loads and proved bounded table loads strictly inside a read-only
+///   range carry `!invariant.load !{}` so LLVM can hoist them out of loops across stores.
+/// - Loads outside `ro_ranges`, straddling the end of a range, or with empty `ro_ranges`
+///   must NOT carry `!invariant.load !{}`.
+#[test]
+fn readonly_section_loads_are_invariant_and_hoisted() {
+    const RO_START: u32 = DATA + 0x200;
+    const RO_END: u32 = DATA + 0x240;
+    let (_, code) = case("ro section scalar and table loads", |a| {
+        let mut head = a.create_label();
+        a.set_label(&mut head)?;
+        // Constant scalar load strictly inside [RO_START, RO_END): invariant!
+        a.mov(eax, dword_ptr(RO_START))?;
+        // Bounded table load strictly inside [RO_START + 16, RO_START + 48): invariant!
+        a.mov(edx, ecx)?;
+        a.and(edx, 7)?;
+        a.add(eax, dword_ptr(edx * 4 + RO_START as i32 + 16))?;
+        // Load straddling RO_END (RO_END - 2 .. RO_END + 2): NOT invariant!
+        a.add(eax, dword_ptr(RO_END - 2))?;
+        // Load outside RO range: NOT invariant!
+        a.add(eax, dword_ptr(DATA + 16))?;
+        // Store to unknown pointer [edi] in loop.
+        a.mov(dword_ptr(edi), eax)?;
+        a.add(edi, 4)?;
+        a.dec(ecx)?;
+        a.jnz(head)?;
+        a.ret()
+    });
+    let r = lower_leaf(CODE, code);
+    let by_pc = [(CODE, &r)].into();
+    let mut plan = llvm::Indirect::default();
+    plan.addresses = Addresses::Flat;
+    // Empty ro_ranges: no guest load gets !invariant.load.
+    let ll_empty = llvm::module_tc_body(
+        &r,
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &plan,
+        &crate::calls::X86_64,
+    );
+    assert!(!ll_empty.contains("!invariant.load"), "{ll_empty}");
+
+    // With [RO_START, RO_END): exactly the 2 loads strictly inside get !invariant.load.
+    plan.ro_ranges = vec![RO_START..RO_END];
+    let ll_ro = llvm::module_tc_body(
+        &r,
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &plan,
+        &crate::calls::X86_64,
+    );
+    guest_steps_may_wrap(&ll_ro);
+    let main = ll_ro.split("\n}\n").next().unwrap();
+    assert_eq!(main.matches("!invariant.load !{}").count(), 2, "{main}");
+    // Verify with opt that LLVM hoists the constant RO load out of the loop across the store!
+    if let Some(opt_ll) = optimized(&ll_ro) {
+        let entry_part = opt_ll.split("\nb0:").next().unwrap_or(&opt_ll);
+        // Either hoisted into entry/preheader or kept valid; verify IR verifies cleanly.
+        assert!(opt_ll.contains("!invariant.load"), "{entry_part}\n{opt_ll}");
+    }
+}

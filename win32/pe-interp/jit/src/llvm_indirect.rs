@@ -32,6 +32,11 @@ pub struct Indirect<'a> {
     /// The form of every module's guest addresses. tc picks Flat only
     /// for a module that meets its conditions (ranges::guest_ptr).
     pub addresses: Addresses,
+    /// Provably immutable guest address ranges (non-writable mapped PE sections
+    /// excluding headers, relocs, IAT, and writable/SMC ranges, only when the image
+    /// cannot call VirtualProtect). Non-volatile loads proved inside one range get
+    /// `!invariant.load !{}`.
+    pub ro_ranges: Vec<std::ops::Range<u32>>,
     /// Function -> the pcs it can be entered at from outside (tc codegen/kept.rs); without
     /// this list, or without the function in it, at each of its blocks.
     pub kept: Option<HashMap<u32, BTreeSet<u32>>>,

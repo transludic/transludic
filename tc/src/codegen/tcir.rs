@@ -285,6 +285,97 @@ pub(super) fn flat_addresses(
     }
 }
 
+/// Whether the PE module imports an API that can change memory page protections or resolve
+/// one dynamically. Without any of these (in a standalone non-SMC 32-bit EXE), read-only PE
+/// sections cannot become writable at run time.
+fn may_virtual_protect(m: &crate::WindowsModule) -> bool {
+    m.imports.iter().any(|imp| {
+        let f = imp.func.as_str();
+        [
+            "VirtualProtect",
+            "VirtualProtectEx",
+            "NtProtectVirtualMemory",
+            "ZwProtectVirtualMemory",
+            "GetProcAddress",
+            "LoadLibraryA",
+            "LoadLibraryW",
+            "LoadLibraryExA",
+            "LoadLibraryExW",
+            "LdrGetProcedureAddress",
+            "LdrLoadDll",
+        ]
+        .iter()
+        .any(|api| f.eq_ignore_ascii_case(api))
+    })
+}
+
+/// Provably immutable guest address ranges of a 32-bit Windows EXE (non-writable mapped PE
+/// sections minus headers, relocations, writable/SMC ranges, and IAT slots). Empty for DOS,
+/// 64-bit, DLL, SMC, or images that import protection-changing / dynamic-lookup APIs.
+pub(super) fn readonly_ranges(
+    module: &crate::Module,
+    mappings: &[runtime::Mapping],
+    smc: bool,
+) -> Vec<std::ops::Range<u32>> {
+    let crate::Module::Windows(m) = module else {
+        return Vec::new();
+    };
+    if m.flat_dos || m.bits != 32 || m.is_dll || smc || may_virtual_protect(m) {
+        return Vec::new();
+    }
+    let img_end = m.image_base.saturating_add(m.image_size);
+    let mut ranges: Vec<std::ops::Range<u32>> = mappings
+        .iter()
+        .filter(|map| map.section && map.size > 0)
+        .filter_map(|map| {
+            let start = map.addr.max(m.image_base);
+            let end = map.addr.saturating_add(map.size).min(img_end);
+            (start < end).then_some(start..end)
+        })
+        .collect();
+    let mut excluded: Vec<std::ops::Range<u32>> = m.writable.clone();
+    if !m.headers.is_empty() {
+        excluded.push(m.headers.clone());
+    }
+    if !m.reloc_dir.is_empty() {
+        excluded.push(m.reloc_dir.clone());
+    }
+    for imp in &m.imports {
+        let end = imp.iat_addr.saturating_add(4);
+        if imp.iat_addr < end {
+            excluded.push(imp.iat_addr..end);
+        }
+    }
+    for ex in excluded {
+        let mut next = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            if ex.end <= r.start || ex.start >= r.end {
+                next.push(r);
+            } else {
+                if r.start < ex.start {
+                    next.push(r.start..ex.start);
+                }
+                if ex.end < r.end {
+                    next.push(ex.end..r.end);
+                }
+            }
+        }
+        ranges = next;
+    }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<std::ops::Range<u32>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
+}
+
 /// One module's IR functions and the report.
 #[derive(Default)]
 pub struct Ir {
@@ -1338,6 +1429,8 @@ impl CodeGen<'_> {
             self.mem.mappings.vec(),
             std::env::var("TC_IR_ADDR").ok().as_deref(),
         );
+        let smc = self.layout.as_ref().is_some_and(|(l, i)| l.modules[*i].smc);
+        plan.ro_ranges = readonly_ranges(self.module, self.mem.mappings.vec(), smc);
         plan.depths = Some(&ir.depths);
         plan.wasm = target == Some(super::Target::Wasm);
         // What the code itself says of an indirect call's target, and over it a profile of
@@ -1840,5 +1933,63 @@ mod tests {
         assert!(d.join("build.rs").exists(), "not tc's: kept");
         assert!(super::BUILD_RS.starts_with(super::BUILD_RS_MARK));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn readonly_ranges_excludes_writable_iat_smc_dll_and_virtual_protect() {
+        use super::readonly_ranges;
+        let map = |addr: u32, size: u32, section: bool| runtime::Mapping {
+            desc: String::new(),
+            addr,
+            size,
+            section,
+        };
+        let imp = |func: &str, iat_addr: u32| crate::Import {
+            dll: "kernel32.dll".into(),
+            func: func.into(),
+            iat_addr,
+            addr: 0,
+            data: false,
+            module: false,
+        };
+        let mappings = vec![
+            map(0, 0x1000, false),
+            map(0x40_0000, 0x1000, false), // headers
+            map(0x40_1000, 0x2000, true),  // .text (RO)
+            map(0x40_3000, 0x1000, true),  // .rdata (RO, contains IAT at 0x403100)
+            map(0x40_4000, 0x1000, true),  // .data (writable)
+        ];
+        let base_mod = || crate::WindowsModule {
+            image_base: 0x40_0000,
+            image_size: 0x5000,
+            headers: 0x40_0000..0x40_1000,
+            writable: vec![0x40_4000..0x40_5000],
+            imports: vec![imp("ExitProcess", 0x40_3100)],
+            bits: 32,
+            ..Default::default()
+        };
+        // Clean 32-bit EXE: .text + .rdata minus the 4-byte IAT slot at 0x403100.
+        let ro = readonly_ranges(&crate::Module::Windows(base_mod()), &mappings, false);
+        assert_eq!(ro, vec![0x40_1000..0x40_3100, 0x40_3104..0x40_4000]);
+
+        // SMC, DLL, flat DOS, 64-bit, or VirtualProtect/GetProcAddress imports all disable it.
+        assert!(readonly_ranges(&crate::Module::Windows(base_mod()), &mappings, true).is_empty());
+        let mut dll = base_mod();
+        dll.is_dll = true;
+        assert!(readonly_ranges(&crate::Module::Windows(dll), &mappings, false).is_empty());
+        let mut fdos = base_mod();
+        fdos.flat_dos = true;
+        assert!(readonly_ranges(&crate::Module::Windows(fdos), &mappings, false).is_empty());
+        let mut m64 = base_mod();
+        m64.bits = 64;
+        assert!(readonly_ranges(&crate::Module::Windows(m64), &mappings, false).is_empty());
+        for api in ["VirtualProtect", "GetProcAddress", "LoadLibraryA"] {
+            let mut m = base_mod();
+            m.imports.push(imp(api, 0x40_3104));
+            assert!(
+                readonly_ranges(&crate::Module::Windows(m), &mappings, false).is_empty(),
+                "{api} must disable readonly_ranges"
+            );
+        }
     }
 }
