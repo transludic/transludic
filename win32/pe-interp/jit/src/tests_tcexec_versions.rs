@@ -443,7 +443,14 @@ fn versioned_loops_match_the_plain_ones() {
     let _serial = crate::tests_exec::serial();
     let guest = Guest::new();
     // Only its registers are used.
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let forms = [
         (Shape::Sum, Some(4)),
         (Shape::Sum, Some(-8)),
