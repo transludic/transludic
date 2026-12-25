@@ -11481,6 +11481,8 @@ mod tests_replica_unit;
 #[cfg(test)]
 mod tests_resource_validation;
 #[cfg(test)]
+mod tests_shader_conformance;
+#[cfg(test)]
 mod tests_shader_decl_validation;
 #[cfg(test)]
 mod tests_shader_fixes;

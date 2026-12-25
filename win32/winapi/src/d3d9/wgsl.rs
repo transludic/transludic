@@ -71,7 +71,7 @@ pub const VOUT: &str = "struct VOut {
 pub const LINKS: usize = 3;
 
 /// A semantic as PsKey::links holds it (0: none).
-fn link_code(usage: u8, index: u8) -> u16 {
+pub(super) fn link_code(usage: u8, index: u8) -> u16 {
     0x100 | ((usage as u16 & 0xf) << 4) | (index as u16 & 0xf)
 }
 
@@ -413,7 +413,7 @@ impl Gen<'_> {
         } else {
             "pc"
         };
-        match r.rel {
+        let raw = match r.rel {
             Some(rel) => {
                 self.rel_consts = true;
                 let addr = if rel.ty == reg::LOOP {
@@ -436,6 +436,13 @@ impl Gen<'_> {
                     format!("D[cb + {}u]", r.num)
                 }
             }
+        };
+        // Direct3D 9 ps_1_1..ps_1_4 clamp constant registers to [-1.0, 1.0].
+        // Wine: dlls/d3d9/tests/visual.c texdepth_test, ps_const_clamping_test
+        if self.ps1() {
+            format!("clamp({raw}, vec4f(-1.0), vec4f(1.0))")
+        } else {
+            raw
         }
     }
 
@@ -868,11 +875,20 @@ impl Gen<'_> {
                 });
             }
             op::TEXBEM | op::TEXBEML => {
+                // Wine: dlls/wined3d/glsl_shader.c shader_glsl_texbem:
+                // With projected textures, divide only the static texture coordinate by .w,
+                // not the bump displacement.
                 self.uses_bump = true;
                 let s = self.src(i.src.first()?);
+                let proj = self.ps_key.projected & (1 << (dn & 15)) != 0;
+                let t = tc(dn);
+                let base = if proj {
+                    format!("select(vec3f(0.0), ({t}).xyz / ({t}).w, ({t}).w != 0.0)")
+                } else {
+                    format!("({t}).xyz")
+                };
                 let coord = format!(
-                    "vec4f({}.xy + mat2x2f(D[kb + {dn}u].xy, D[kb + {dn}u].zw) * ({s}).xy, 0.0, 1.0)",
-                    tc(dn)
+                    "vec4f({base} + vec3f(mat2x2f(D[kb + {dn}u].xy, D[kb + {dn}u].zw) * ({s}).xy, 0.0), 1.0)"
                 );
                 let e = self.sample(dn, &coord, false, None);
                 out.push(format!("t{dn} = {e};"));

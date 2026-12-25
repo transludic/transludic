@@ -348,7 +348,8 @@ pub struct Backend {
     /// then the ranges locked since).
     buffers: HashMap<u32, Buffer>,
     /// Vertex shaders' input registers: (register, usage, usage index), by object.
-    vs_dcls: HashMap<u32, Vec<(u8, u8, u8)>>,
+    /// Parsed vertex shader dcls and SM3 extra-interpolator links, cached per shader object.
+    vs_dcls: HashMap<u32, (Vec<(u8, u8, u8)>, [u16; 3])>,
     /// Vertex declarations' elements, by object.
     decls: HashMap<u32, Vec<Element>>,
     /// DXT textures are stored as S3TC blocks (the context has S3TC, and THESEUS_D3D9_DXT isn't
@@ -799,12 +800,13 @@ fn forget_here(this: u32) {
     }
 }
 
-/// A vertex shader's input registers: (register, usage, usage index) of its dcls.
-pub(super) fn vs_input_dcls(blob: &[u8]) -> Vec<(u8, u8, u8)> {
+/// A vertex shader's input registers and SM3 extra-interpolator semantics.
+pub(super) fn vs_dcl_info(blob: &[u8]) -> (Vec<(u8, u8, u8)>, [u16; 3]) {
     let Ok(sh) = shader::parse(&shader::tokens(blob)) else {
-        return Vec::new();
+        return (Vec::new(), [0; 3]);
     };
-    sh.ins
+    let inputs = sh
+        .ins
         .iter()
         .filter_map(|i| match (i.op, i.dst, i.decl) {
             (shader::op::DCL, Some(dst), Some(dc)) if dst.reg.ty == shader::reg::INPUT => {
@@ -812,7 +814,13 @@ pub(super) fn vs_input_dcls(blob: &[u8]) -> Vec<(u8, u8, u8)> {
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    (inputs, super::wgsl::sm3_links(&sh))
+}
+
+/// A vertex shader's input registers: (register, usage, usage index) of its dcls.
+pub(super) fn vs_input_dcls(blob: &[u8]) -> Vec<(u8, u8, u8)> {
+    vs_dcl_info(blob).0
 }
 
 /// Uniform kinds as remote.rs numbers them: 0-3 float vectors of 1-4, 4-7 int, 13 mat3,
@@ -3034,7 +3042,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             0
         };
         let clip_v4 = glsl::clip_vec4s(clip_mask);
-        let vs = match vs_obj {
+        let (vs, vs_links) = match vs_obj {
             Some(obj) => {
                 // Inputs fed from D3DCOLOR elements are swizzled; which register reads which
                 // usage is known after translation, so look it up from the dcls (parsed once
@@ -3042,10 +3050,10 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 if !self.caching {
                     self.vs_dcls.remove(&obj);
                 }
-                let dcls = self.vs_dcls.entry(obj).or_insert_with(|| {
+                let (dcls, links) = self.vs_dcls.entry(obj).or_insert_with(|| {
                     st.objects
                         .get(&obj)
-                        .map_or(Vec::new(), |o| vs_input_dcls(&o.blob))
+                        .map_or((Vec::new(), [0; 3]), |o| vs_dcl_info(&o.blob))
                 });
                 let mut key = glsl::VsKey {
                     clip: clip_mask,
@@ -3066,12 +3074,12 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                         key.color_inputs |= 1 << reg;
                     }
                 }
-                VsHalf::Shader(obj, key)
+                (VsHalf::Shader(obj, key), *links)
             }
             None => {
                 let mut k = Self::ffp_vs_key(st, &elems);
                 k.clip = clip_mask;
-                VsHalf::Ffp(k)
+                (VsHalf::Ffp(k), [0; 3])
             }
         };
         let vertex_fog = matches!(vs, VsHalf::Shader(..))
@@ -3094,6 +3102,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 // shaders before 3.0 (Direct3D 9; wined3d likewise).
                 if ver >= 0x0300 {
                     key.common.fog = 0;
+                    key.links = vs_links;
                 }
                 for i in 0..16 {
                     if let Some((ty, fix)) = Self::stage_texture(st, i) {
