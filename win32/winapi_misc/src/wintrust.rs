@@ -88,9 +88,10 @@ fn alloc_state_data(
     action_data: u32,
     cb: u32,
 ) -> Option<u32> {
-    if crate::kernel32::image_base().is_none() {
+    if cb < WTD_STATE_DATA_END || crate::kernel32::image_base().is_none() {
         return None;
     }
+    let state_field = action_data.checked_add(WTD_STATE_DATA)?;
     let ptr = crate::kernel32::lock()
         .process_heap
         .try_alloc(&mut ctx.memory, CRYPT_PROVIDER_DATA_SIZE)?;
@@ -133,10 +134,11 @@ fn alloc_state_data(
             sig_settings,
         );
     }
-    if cb >= WTD_STATE_DATA_END
-        && let Some(field) = action_data.checked_add(WTD_STATE_DATA)
-    {
-        let _ = write_u32(&mut ctx.memory, field, ptr);
+    if !write_u32(&mut ctx.memory, state_field, ptr) {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, ptr);
+        return None;
     }
     STATE_DATA
         .lock()

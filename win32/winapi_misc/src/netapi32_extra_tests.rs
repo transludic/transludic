@@ -49,6 +49,20 @@ fn run_netapi_tests() {
     );
     assert_eq!(ctx.memory.read::<u32>(out_ptr), 0);
 
+    // Reallocate(NULL, 0, &out) writes NULL and succeeds without allocating.
+    ctx.memory.write::<u32>(out_ptr, 0xdead_beef);
+    assert_eq!(
+        NetApiBufferReallocate(&mut ctx, 0, 0, out_ptr),
+        NERR_SUCCESS
+    );
+    assert_eq!(ctx.memory.read::<u32>(out_ptr), 0);
+
+    // Bad out pointer frees newly allocated buffer instead of leaking it.
+    assert_eq!(
+        NetApiBufferAllocate(&mut ctx, 64, 0xffff_fff0),
+        ERROR_INVALID_PARAMETER
+    );
+
     // 0-length buffer and NULL size check.
     assert_eq!(NetApiBufferAllocate(&mut ctx, 0, out_ptr), NERR_SUCCESS);
     let p0 = ctx.memory.read::<u32>(out_ptr);

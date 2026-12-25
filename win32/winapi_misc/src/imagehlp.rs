@@ -390,21 +390,27 @@ pub fn GetImageUnusedHeaderBytes(
     // Upper limit of the header area: SizeOfHeaders, clamped to the earliest non-empty raw
     // section payload if a section starts before SizeOfHeaders.
     let mut header_end = size_of_headers;
-    for i in 0..num_sections {
+    let max_sections = num_sections.min(u32::from(u16::MAX));
+    for i in 0..max_sections {
         let Some(sec_addr) = i
             .checked_mul(IMAGE_SECTION_HEADER_SIZE)
             .and_then(|off| sections.checked_add(off))
         else {
             break;
         };
-        let raw_size = sec_addr
-            .checked_add(SECTION_SIZE_OF_RAW_DATA)
-            .and_then(|a| read_u32(&ctx.memory, a))
-            .unwrap_or(0);
-        let raw_ptr = sec_addr
-            .checked_add(SECTION_POINTER_TO_RAW_DATA)
-            .and_then(|a| read_u32(&ctx.memory, a))
-            .unwrap_or(0);
+        let Some(sec) =
+            crate::guest::bytes(&ctx.memory, sec_addr, IMAGE_SECTION_HEADER_SIZE as usize)
+        else {
+            break;
+        };
+        let raw_size = sec
+            .get(SECTION_SIZE_OF_RAW_DATA as usize..SECTION_POINTER_TO_RAW_DATA as usize)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes);
+        let raw_ptr = sec
+            .get(SECTION_POINTER_TO_RAW_DATA as usize..24)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes);
         if raw_size != 0 && raw_ptr != 0 && raw_ptr < header_end {
             header_end = raw_ptr;
         }

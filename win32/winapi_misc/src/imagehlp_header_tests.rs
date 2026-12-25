@@ -97,4 +97,17 @@ fn unused_header_bytes_invalid_args() {
     crate::kernel32::set_last_error(0);
     assert_eq!(GetImageUnusedHeaderBytes(&mut ctx, 0x2000, 0x2100), 0);
     assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_PARAMETER);
+
+    // Blocker #6: huge guest-controlled NumberOfSections must not spin unboundedly.
+    let (loaded, mapped, out_size) = (0x2000, 0x3000, 0x2100);
+    let nt = mapped + 0x40;
+    let opt = nt + 24;
+    let sections = opt + 0xe0;
+    ctx.memory.write::<u16>(opt, 0x10b);
+    ctx.memory.write::<u32>(opt + 60, 0x200);
+    ctx.memory.write::<u32>(opt + 92, 0);
+    write_loaded_image(&mut ctx, loaded, mapped, nt, sections, 0x0500_0000);
+    let off = GetImageUnusedHeaderBytes(&mut ctx, loaded, out_size);
+    assert_ne!(off, 0);
+    assert_eq!(ctx.memory.read::<u32>(out_size), 0);
 }

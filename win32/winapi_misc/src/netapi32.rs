@@ -52,7 +52,7 @@ fn write_wstr_bytes(s: &str) -> Vec<u8> {
 }
 
 /// NetApiBufferAllocate: allocates a zeroed buffer from the process heap.
-// Wine: dlls/netapi32/apibuf.c NetApiBufferAllocate (!Buffer -> ERROR_INVALID_PARAMETER without
+// Wine: dlls/netutils/main.c NetApiBufferAllocate (!Buffer -> ERROR_INVALID_PARAMETER without
 // changing LastError; HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ByteCount)).
 #[win32_derive::dllexport]
 pub fn NetApiBufferAllocate(ctx: &mut Context, ByteCount: u32, Buffer: u32) -> u32 {
@@ -63,6 +63,7 @@ pub fn NetApiBufferAllocate(ctx: &mut Context, ByteCount: u32, Buffer: u32) -> u
         return ERROR_NOT_ENOUGH_MEMORY;
     };
     if !crate::guest::write_user(&mut ctx.memory, Buffer, &ptr.to_le_bytes()) {
+        let _ = NetApiBufferFree(ctx, ptr);
         crate::guest::bad_pointer("NetApiBufferAllocate", Buffer);
         return ERROR_INVALID_PARAMETER;
     }
@@ -71,7 +72,7 @@ pub fn NetApiBufferAllocate(ctx: &mut Context, ByteCount: u32, Buffer: u32) -> u
 
 /// NetApiBufferReallocate: resizes, allocates (OldBuffer == 0), or frees (NewByteCount == 0)
 /// a NetApiBuffer allocation.
-// Wine: dlls/netapi32/apibuf.c NetApiBufferReallocate
+// Wine: dlls/netutils/main.c NetApiBufferReallocate
 #[win32_derive::dllexport]
 pub fn NetApiBufferReallocate(
     ctx: &mut Context,
@@ -82,13 +83,18 @@ pub fn NetApiBufferReallocate(
     if NewBuffer == 0 {
         return ERROR_INVALID_PARAMETER;
     }
+    if NewByteCount == 0 {
+        if !crate::guest::write_user(&mut ctx.memory, NewBuffer, &0u32.to_le_bytes()) {
+            crate::guest::bad_pointer("NetApiBufferReallocate", NewBuffer);
+            return ERROR_INVALID_PARAMETER;
+        }
+        if OldBuffer != 0 {
+            let _ = NetApiBufferFree(ctx, OldBuffer);
+        }
+        return NERR_SUCCESS;
+    }
     if OldBuffer == 0 {
         return NetApiBufferAllocate(ctx, NewByteCount, NewBuffer);
-    }
-    if NewByteCount == 0 {
-        let _ = NetApiBufferFree(ctx, OldBuffer);
-        let _ = crate::guest::write_user(&mut ctx.memory, NewBuffer, &0u32.to_le_bytes());
-        return NERR_SUCCESS;
     }
     let Some(old_size) = with_apibufs(|m| m.get(&OldBuffer).copied()) else {
         return ERROR_INVALID_PARAMETER;
@@ -104,13 +110,17 @@ pub fn NetApiBufferReallocate(
             let _ = crate::guest::write_user(&mut ctx.memory, new_ptr, &old_bytes);
         }
     }
+    if !crate::guest::write_user(&mut ctx.memory, NewBuffer, &new_ptr.to_le_bytes()) {
+        let _ = NetApiBufferFree(ctx, new_ptr);
+        crate::guest::bad_pointer("NetApiBufferReallocate", NewBuffer);
+        return ERROR_INVALID_PARAMETER;
+    }
     let _ = NetApiBufferFree(ctx, OldBuffer);
-    let _ = crate::guest::write_user(&mut ctx.memory, NewBuffer, &new_ptr.to_le_bytes());
     NERR_SUCCESS
 }
 
 /// NetApiBufferSize: returns the byte size of an allocated NetApiBuffer.
-// Wine: dlls/netapi32/apibuf.c NetApiBufferSize (!Buffer || !ByteCount -> ERROR_INVALID_PARAMETER)
+// Wine: dlls/netutils/main.c NetApiBufferSize (!Buffer || !ByteCount -> ERROR_INVALID_PARAMETER)
 #[win32_derive::dllexport]
 pub fn NetApiBufferSize(ctx: &mut Context, Buffer: u32, ByteCount: u32) -> u32 {
     if Buffer == 0 || ByteCount == 0 {
@@ -124,7 +134,7 @@ pub fn NetApiBufferSize(ctx: &mut Context, Buffer: u32, ByteCount: u32) -> u32 {
 }
 
 /// NetApiBufferFree: frees a buffer allocated by NetApiBufferAllocate.
-// Wine: dlls/netapi32/apibuf.c NetApiBufferFree (NULL -> NERR_Success; HeapFree)
+// Wine: dlls/netutils/main.c NetApiBufferFree (NULL -> NERR_Success; HeapFree)
 #[win32_derive::dllexport]
 pub fn NetApiBufferFree(ctx: &mut Context, Buffer: u32) -> u32 {
     if Buffer == 0 {
@@ -138,7 +148,7 @@ pub fn NetApiBufferFree(ctx: &mut Context, Buffer: u32) -> u32 {
 }
 
 /// DsRoleGetPrimaryDomainInformation: reports a standalone workstation in WORKGROUP.
-// Wine: dlls/netapi32/ds.c DsRoleGetPrimaryDomainInformation (InfoLevel 1..=3, !Buffer ->
+// Wine: dlls/netapi32/netapi32.c DsRoleGetPrimaryDomainInformation (InfoLevel 1..=3, !Buffer ->
 // ERROR_INVALID_PARAMETER; DsRolePrimaryDomainInfoBasic returns standalone workstation).
 #[win32_derive::dllexport]
 pub fn DsRoleGetPrimaryDomainInformation(
@@ -147,9 +157,14 @@ pub fn DsRoleGetPrimaryDomainInformation(
     InfoLevel: u32,
     Buffer: u32,
 ) -> u32 {
-    let _ = lpServer;
     if Buffer == 0 || !(1..=3).contains(&InfoLevel) {
         return ERROR_INVALID_PARAMETER;
+    }
+    if lpServer != 0 {
+        crate::faked::faked!(
+            "netapi32",
+            "DsRoleGetPrimaryDomainInformation: remote server name ignored; reports local standalone workstation"
+        );
     }
     let ptr = match InfoLevel {
         1 => {
@@ -186,19 +201,23 @@ pub fn DsRoleGetPrimaryDomainInformation(
         }
         _ => return ERROR_INVALID_PARAMETER,
     };
-    let _ = crate::guest::write_user(&mut ctx.memory, Buffer, &ptr.to_le_bytes());
+    if !crate::guest::write_user(&mut ctx.memory, Buffer, &ptr.to_le_bytes()) {
+        let _ = NetApiBufferFree(ctx, ptr);
+        crate::guest::bad_pointer("DsRoleGetPrimaryDomainInformation", Buffer);
+        return ERROR_INVALID_PARAMETER;
+    }
     NERR_SUCCESS
 }
 
 /// DsRoleFreeMemory: frees memory allocated by DsRoleGetPrimaryDomainInformation.
-// Wine: dlls/netapi32/ds.c DsRoleFreeMemory (HeapFree / NetApiBufferFree)
+// Wine: dlls/netapi32/netapi32.c DsRoleFreeMemory (HeapFree / NetApiBufferFree)
 #[win32_derive::dllexport]
 pub fn DsRoleFreeMemory(ctx: &mut Context, Buffer: u32) {
     let _ = NetApiBufferFree(ctx, Buffer);
 }
 
 /// NetpGetComputerName: allocates and returns the local computer name ("THESEUS") in a NetApiBuffer.
-// Wine: dlls/netapi32/wksta.c NetpGetComputerName
+// Wine: dlls/wkscli/wkscli.c NetpGetComputerName
 #[win32_derive::dllexport]
 pub fn NetpGetComputerName(ctx: &mut Context, lpBuffer: u32) -> u32 {
     if lpBuffer == 0 {
@@ -209,12 +228,16 @@ pub fn NetpGetComputerName(ctx: &mut Context, lpBuffer: u32) -> u32 {
         return ERROR_NOT_ENOUGH_MEMORY;
     };
     let _ = crate::guest::write_user(&mut ctx.memory, p, &name);
-    let _ = crate::guest::write_user(&mut ctx.memory, lpBuffer, &p.to_le_bytes());
+    if !crate::guest::write_user(&mut ctx.memory, lpBuffer, &p.to_le_bytes()) {
+        let _ = NetApiBufferFree(ctx, p);
+        crate::guest::bad_pointer("NetpGetComputerName", lpBuffer);
+        return ERROR_INVALID_PARAMETER;
+    }
     NERR_SUCCESS
 }
 
 /// NetWkstaUserGetInfo: returns user/workstation info for levels 0, 1, and 1101 in a NetApiBuffer.
-// Wine: dlls/netapi32/wksta.c NetWkstaUserGetInfo
+// Wine: dlls/wkscli/wkscli.c NetWkstaUserGetInfo
 #[win32_derive::dllexport]
 pub fn NetWkstaUserGetInfo(ctx: &mut Context, reserved: u32, level: u32, bufptr: u32) -> u32 {
     if reserved != 0 || bufptr == 0 {
@@ -276,12 +299,16 @@ pub fn NetWkstaUserGetInfo(ctx: &mut Context, reserved: u32, level: u32, bufptr:
         }
         _ => return ERROR_INVALID_LEVEL,
     };
-    let _ = crate::guest::write_user(&mut ctx.memory, bufptr, &ptr.to_le_bytes());
+    if !crate::guest::write_user(&mut ctx.memory, bufptr, &ptr.to_le_bytes()) {
+        let _ = NetApiBufferFree(ctx, ptr);
+        crate::guest::bad_pointer("NetWkstaUserGetInfo", bufptr);
+        return ERROR_INVALID_PARAMETER;
+    }
     NERR_SUCCESS
 }
 
 /// NetWkstaTransportEnum: validates parameters and returns one synthetic loopback transport entry.
-// Wine: dlls/netapi32/wksta.c NetWkstaTransportEnum; dlls/netapi32/tests/wksta.c run_wkstatransportenum_tests
+// Wine: dlls/wkscli/wkscli.c NetWkstaTransportEnum; dlls/netapi32/tests/wksta.c run_wkstatransportenum_tests
 #[win32_derive::dllexport]
 pub fn NetWkstaTransportEnum(
     ctx: &mut Context,
@@ -323,14 +350,18 @@ pub fn NetWkstaTransportEnum(
     let _ = crate::guest::write_user(&mut ctx.memory, p.wrapping_add(12), &addr_ptr.to_le_bytes());
     let _ = crate::guest::write_user(&mut ctx.memory, name_ptr, &tname);
     let _ = crate::guest::write_user(&mut ctx.memory, addr_ptr, &taddr);
-    let _ = crate::guest::write_user(&mut ctx.memory, bufptr, &p.to_le_bytes());
+    if !crate::guest::write_user(&mut ctx.memory, bufptr, &p.to_le_bytes()) {
+        let _ = NetApiBufferFree(ctx, p);
+        crate::guest::bad_pointer("NetWkstaTransportEnum", bufptr);
+        return ERROR_INVALID_PARAMETER;
+    }
     let _ = crate::guest::write_user(&mut ctx.memory, entriesread, &1u32.to_le_bytes());
     let _ = crate::guest::write_user(&mut ctx.memory, totalentries, &1u32.to_le_bytes());
     NERR_SUCCESS
 }
 
 /// NetGetJoinInformation: reports workgroup membership ("WORKGROUP", NetSetupWorkgroupName = 2).
-// Wine: dlls/netapi32/wksta.c NetGetJoinInformation (!lpNameBuffer || !BufferType ->
+// Wine: dlls/wkscli/wkscli.c NetGetJoinInformation (!lpNameBuffer || !BufferType ->
 // ERROR_INVALID_PARAMETER; NetSetupWorkgroupName = 2).
 #[win32_derive::dllexport]
 pub fn NetGetJoinInformation(
@@ -348,7 +379,11 @@ pub fn NetGetJoinInformation(
         return ERROR_NOT_ENOUGH_MEMORY;
     };
     let _ = crate::guest::write_user(&mut ctx.memory, p, &wg);
-    let _ = crate::guest::write_user(&mut ctx.memory, lpNameBuffer, &p.to_le_bytes());
+    if !crate::guest::write_user(&mut ctx.memory, lpNameBuffer, &p.to_le_bytes()) {
+        let _ = NetApiBufferFree(ctx, p);
+        crate::guest::bad_pointer("NetGetJoinInformation", lpNameBuffer);
+        return ERROR_INVALID_PARAMETER;
+    }
     let _ = crate::guest::write_user(&mut ctx.memory, BufferType, &2u32.to_le_bytes()); // NetSetupWorkgroupName
     NERR_SUCCESS
 }
