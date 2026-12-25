@@ -411,10 +411,10 @@ fn model(guest: &Guest, c: &Case) -> [u32; 3] {
                 write(r, read(r).wrapping_sub(product));
             }
             Shape::Row => {
-                let float = |at: u32| f64::from(f32::from_bits(read(at)));
+                let float = |at: u32| f32::from_bits(read(at));
                 for k in [0, 4, 8, 12] {
                     let (x, y) = (x.wrapping_add(k), y.wrapping_add(k));
-                    write(x, ((float(r) * float(y) + float(x)) as f32).to_bits());
+                    write(x, (float(r) * float(y) + float(x)).to_bits());
                 }
             }
         }
@@ -500,7 +500,9 @@ fn versioned_loops_match_the_plain_ones() {
         let none = matches!(shape, Shape::Bound | Shape::Single);
         if cfg!(target_arch = "x86_64") {
             assert_eq!(copies, usize::from(!none), "{shape:?} {step:?}:\n{text}");
-            let pairs = text.contains("fmul <2 x double>") || text.contains("fmul <4 x double>");
+            let pairs = text.contains("fmul <4 x float>")
+                || text.contains("fmul <2 x double>")
+                || text.contains("fmul <4 x double>");
             assert_eq!(pairs, shape == Shape::Row, "{text}");
         }
         let Some(m) = load(&ll, &stubs(&BTreeSet::new()), NAME, &[CODE]) else {

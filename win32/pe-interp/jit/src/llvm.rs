@@ -1850,11 +1850,11 @@ impl Lx<'_> {
                     && self.values.is_none()
                     && self.self_loop.is_none()
                     && self.tail.is_none()
-                    && let Some(&live) = self.live_lo16.get(e.to as usize)
+                    && let Some(&hi_only) = self.live_lo16.get(e.to as usize)
                 {
                     let ops = &self.r.blocks[self.bi].ops;
                     for k in 0..8usize {
-                        if live & (1 << k) == 0 {
+                        if hi_only & (1 << k) != 0 {
                             if let Some(prev) = lo16_overwrite(ops, e.args[k]) {
                                 args[k] = self.val(prev);
                             } else if e.to as usize <= self.bi {
@@ -3734,12 +3734,13 @@ fn lo16_overwrite(ops: &[Op], v: V) -> Option<V> {
     }
 }
 
-/// Backward liveness of bits 0..15 for each incoming GPR parameter (bits 0..8).
-/// Bit `k` is 0 at block `b` only if every path from `b` never reads bits 0..15
-/// of `Param(k)` before overwriting or masking them off with `& ~0xffff`.
+/// Backward liveness returning, per block, the bitmask of GPR parameters (bits 0..8)
+/// whose upper 16 bits ARE read on some path while their low 16 bits are NEVER read
+/// before being overwritten or masked off with `& ~0xffff`.
 fn live_lo16(r: &Region) -> Vec<u8> {
     let nb = r.blocks.len();
-    let mut live = vec![0u8; nb];
+    let mut lo = vec![0u8; nb];
+    let mut hi = vec![0u8; nb];
     let mut edges: Vec<Vec<(usize, u8, u8)>> = vec![Vec::new(); nb];
     for (bi, b) in r.blocks.iter().enumerate() {
         let ops = &b.ops;
@@ -3753,21 +3754,29 @@ fn live_lo16(r: &Region) -> Vec<u8> {
                     let a_hi = matches!(ops.get(*a as usize), Some(Op::Const(c)) if c & 0xffff == 0);
                     let b_hi =
                         matches!(ops.get(*bb as usize), Some(Op::Const(c)) if c & 0xffff == 0);
-                    if !b_hi && let Some(k) = param_gpr(*a) {
-                        live[bi] |= 1 << k;
+                    if let Some(k) = param_gpr(*a) {
+                        if b_hi {
+                            hi[bi] |= 1 << k;
+                        } else {
+                            lo[bi] |= 1 << k;
+                        }
                     }
-                    if !a_hi && let Some(k) = param_gpr(*bb) {
-                        live[bi] |= 1 << k;
+                    if let Some(k) = param_gpr(*bb) {
+                        if a_hi {
+                            hi[bi] |= 1 << k;
+                        } else {
+                            lo[bi] |= 1 << k;
+                        }
                     }
                 }
                 Op::Br(Target::Block(e)) => {
                     if let Some(p) = &e.poll {
                         if let Some(k) = param_gpr(p.pc) {
-                            live[bi] |= 1 << k;
+                            lo[bi] |= 1 << k;
                         }
                         for &v in &p.state {
                             if let Some(k) = param_gpr(v) {
-                                live[bi] |= 1 << k;
+                                lo[bi] |= 1 << k;
                             }
                         }
                     }
@@ -3776,22 +3785,22 @@ fn live_lo16(r: &Region) -> Vec<u8> {
                             if j < 8 {
                                 edges[e.to as usize].push((bi, j as u8, k));
                             } else {
-                                live[bi] |= 1 << k;
+                                lo[bi] |= 1 << k;
                             }
                         }
                     }
                 }
                 Op::BrIf(c, Target::Block(e)) => {
                     if let Some(k) = param_gpr(*c) {
-                        live[bi] |= 1 << k;
+                        lo[bi] |= 1 << k;
                     }
                     if let Some(p) = &e.poll {
                         if let Some(k) = param_gpr(p.pc) {
-                            live[bi] |= 1 << k;
+                            lo[bi] |= 1 << k;
                         }
                         for &v in &p.state {
                             if let Some(k) = param_gpr(v) {
-                                live[bi] |= 1 << k;
+                                lo[bi] |= 1 << k;
                             }
                         }
                     }
@@ -3800,7 +3809,7 @@ fn live_lo16(r: &Region) -> Vec<u8> {
                             if j < 8 {
                                 edges[e.to as usize].push((bi, j as u8, k));
                             } else {
-                                live[bi] |= 1 << k;
+                                lo[bi] |= 1 << k;
                             }
                         }
                     }
@@ -3808,24 +3817,26 @@ fn live_lo16(r: &Region) -> Vec<u8> {
                 _ => {
                     inputs(op, |v| {
                         if let Some(k) = param_gpr(v) {
-                            live[bi] |= 1 << k;
+                            lo[bi] |= 1 << k;
                         }
                     });
                 }
             }
         }
     }
-    let mut work: Vec<usize> = (0..nb).filter(|&i| live[i] != 0).collect();
-    while let Some(to) = work.pop() {
-        let mask = live[to];
-        for &(pred, dst_reg, src_reg) in &edges[to] {
-            if mask & (1 << dst_reg) != 0 && live[pred] & (1 << src_reg) == 0 {
-                live[pred] |= 1 << src_reg;
-                work.push(pred);
+    for live in [&mut lo, &mut hi] {
+        let mut work: Vec<usize> = (0..nb).filter(|&i| live[i] != 0).collect();
+        while let Some(to) = work.pop() {
+            let mask = live[to];
+            for &(pred, dst_reg, src_reg) in &edges[to] {
+                if mask & (1 << dst_reg) != 0 && live[pred] & (1 << src_reg) == 0 {
+                    live[pred] |= 1 << src_reg;
+                    work.push(pred);
+                }
             }
         }
     }
-    live
+    (0..nb).map(|i| hi[i] & !lo[i]).collect()
 }
 
 /// Whether `(lo, hi)` are constant words forming a finite double that is
