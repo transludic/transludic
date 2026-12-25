@@ -284,6 +284,143 @@ pub fn RtlSetUserFlagsHeap(
     crate::kernel32::rtl_set_user_flags_heap(ctx, handle, flags, ptr, clear, set)
 }
 
+// --- thread info & VEH ----------------------------------------------------------------------
+
+/// NtQueryInformationThread: supports ThreadBasicInformation (0, 28 bytes).
+// Wine: dlls/ntdll/unix/thread.c NtQueryInformationThread
+#[win32_derive::dllexport]
+pub fn NtQueryInformationThread(
+    ctx: &mut Context,
+    handle: HANDLE,
+    info_class: u32,
+    info: u32,
+    len: u32,
+    ret_len: u32,
+) -> u32 {
+    if ret_len != 0 {
+        let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &0u32.to_le_bytes());
+    }
+    match info_class {
+        0 => {
+            // ThreadBasicInformation: 28 bytes on 32-bit
+            if len != 28 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let Some((exit_status, teb_addr, tid, priority)) =
+                crate::kernel32::thread_basic_info(ctx, handle)
+            else {
+                return STATUS_INVALID_HANDLE;
+            };
+            let pid = crate::kernel32::GetCurrentProcessId(ctx);
+            let mut out = [0u8; 28];
+            out[0..4].copy_from_slice(&exit_status.to_le_bytes());
+            out[4..8].copy_from_slice(&teb_addr.to_le_bytes());
+            out[8..12].copy_from_slice(&pid.to_le_bytes());
+            out[12..16].copy_from_slice(&tid.to_le_bytes());
+            out[16..20].copy_from_slice(&1u32.to_le_bytes()); // AffinityMask
+            out[20..24].copy_from_slice(&(priority as u32).to_le_bytes());
+            out[24..28].copy_from_slice(&0u32.to_le_bytes()); // BasePriority
+            if !crate::guest::write_bytes(&mut ctx.memory, info, &out) {
+                return 0xc000_0005; // STATUS_ACCESS_VIOLATION
+            }
+            if ret_len != 0 {
+                let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &28u32.to_le_bytes());
+            }
+            STATUS_SUCCESS
+        }
+        _ => {
+            crate::faked::faked!(
+                "ntdll",
+                "NtQueryInformationThread: info class not implemented: STATUS_NOT_IMPLEMENTED"
+            );
+            STATUS_NOT_IMPLEMENTED
+        }
+    }
+}
+
+/// NtSetInformationThread: supports ThreadAffinityMask (4), ThreadIdealProcessor (13),
+/// ThreadHideFromDebugger (17), ThreadPriority (2), ThreadBasePriority (3).
+// Wine: dlls/ntdll/unix/thread.c NtSetInformationThread
+#[win32_derive::dllexport]
+pub fn NtSetInformationThread(
+    ctx: &mut Context,
+    handle: HANDLE,
+    info_class: u32,
+    info: u32,
+    len: u32,
+) -> u32 {
+    if crate::kernel32::thread_basic_info(ctx, handle).is_none() {
+        return STATUS_INVALID_HANDLE;
+    }
+    match info_class {
+        4 => {
+            // ThreadAffinityMask
+            if len != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let Some(mask) = crate::guest::bytes(&ctx.memory, info, 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+            else {
+                return 0xc000_0005;
+            };
+            if mask == 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_SUCCESS
+        }
+        13 => {
+            // ThreadIdealProcessor
+            if len != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let Some(cpu) = crate::guest::bytes(&ctx.memory, info, 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+            else {
+                return 0xc000_0005;
+            };
+            if cpu > 32 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_SUCCESS
+        }
+        17 => {
+            // ThreadHideFromDebugger
+            if len != 0 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            STATUS_SUCCESS
+        }
+        2 | 3 => {
+            // ThreadPriority / ThreadBasePriority
+            if len != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            STATUS_SUCCESS
+        }
+        _ => {
+            crate::faked::faked!(
+                "ntdll",
+                "NtSetInformationThread: info class not implemented: STATUS_NOT_IMPLEMENTED"
+            );
+            STATUS_NOT_IMPLEMENTED
+        }
+    }
+}
+
+// Wine: dlls/ntdll/exception.c RtlAddVectoredExceptionHandler
+#[win32_derive::dllexport]
+pub fn RtlAddVectoredExceptionHandler(ctx: &mut Context, first: u32, handler: u32) -> u32 {
+    crate::kernel32::AddVectoredExceptionHandler(ctx, first, handler)
+}
+
+// Wine: dlls/ntdll/exception.c RtlRemoveVectoredExceptionHandler
+#[win32_derive::dllexport]
+pub fn RtlRemoveVectoredExceptionHandler(ctx: &mut Context, handle: u32) -> u32 {
+    crate::kernel32::RemoveVectoredExceptionHandler(ctx, handle)
+}
+
 /// NtQueueApcThread: `func(arg1, arg2, arg3)` queued to the thread, run in its next alertable
 /// wait as QueueUserAPC's (whose single argument is the one-argument case of this). A handle
 /// that is no thread is STATUS_INVALID_HANDLE, a thread that has ended STATUS_UNSUCCESSFUL (with

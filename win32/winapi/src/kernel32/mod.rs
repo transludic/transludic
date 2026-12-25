@@ -338,6 +338,8 @@ mod tests_mui;
 #[cfg(test)]
 mod tests_nt_section;
 #[cfg(test)]
+mod tests_nt_thread_info;
+#[cfg(test)]
 mod tests_nul_device;
 #[cfg(test)]
 mod tests_oem;

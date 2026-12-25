@@ -1006,6 +1006,39 @@ pub fn SetThreadPriority(
 static THREAD_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Basic thread info for ntdll!NtQueryInformationThread(ThreadBasicInformation):
+/// `(exit_status, teb_addr, tid, priority)`.
+pub(crate) fn thread_basic_info(ctx: &Context, h: HANDLE) -> Option<(u32, u32, u32, i32)> {
+    let tid = thread_id_of(ctx, h)?;
+    let k = kernel32::lock();
+    let exit_status = match k.objects.get(real_thread_handle(ctx, h)) {
+        Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
+        _ => STILL_ACTIVE,
+    };
+    let teb_addr = if tid == ctx.thread_id && ctx.cpu.regs.fs_base != 0 {
+        ctx.cpu.regs.fs_base
+    } else {
+        k.tebs
+            .iter()
+            .copied()
+            .find(|&addr| {
+                crate::guest::bytes(&ctx.memory, addr.wrapping_add(0x24), 4)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u32::from_le_bytes)
+                    == Some(tid)
+            })
+            .unwrap_or(0)
+    };
+    drop(k);
+    let priority = THREAD_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .copied()
+        .unwrap_or(0);
+    Some((exit_status, teb_addr, tid, priority))
+}
+
 /// The id of the thread a handle names: the calling thread's own handle (GetCurrentThread)
 /// or a thread object.
 pub(super) fn thread_id_of(ctx: &Context, h: HANDLE) -> Option<u32> {
