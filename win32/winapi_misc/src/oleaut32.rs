@@ -18,6 +18,10 @@ mod tests_safearray;
 #[path = "oleaut32/tests_safearray_copy.rs"]
 mod tests_safearray_copy;
 
+#[cfg(test)]
+#[path = "oleaut32/tests_named_exports.rs"]
+mod tests_named_exports;
+
 /// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
 /// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
 /// 1121: it was a no-op, so every BSTR leaked.
@@ -292,6 +296,105 @@ pub fn ordinal5(ctx: &mut Context, pbstr: u32, psz: u32, len: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn ordinal7(ctx: &mut Context, bstr: u32) -> u32 {
     ordinal149(ctx, bstr) >> 1
+}
+
+/// SysReAllocString (ordinal 3): replaces `*pbstr` with a new BSTR copied from `psz` (NULL
+/// frees `*pbstr` and sets it to NULL). Returns 1 on success, 0 if `pbstr` is NULL/unreadable
+/// or allocating a non-NULL `psz` fails. Allocates the new string before freeing the old so
+/// aliasing `psz` into `*pbstr` is safe.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysReAllocString
+// Wine: dlls/oleaut32/oleaut.c SysReAllocString (NULL pbstr -> 0; frees *pbstr, *pbstr = SysAllocString(str), returns 1)
+#[win32_derive::dllexport]
+pub fn ordinal3(ctx: &mut Context, pbstr: u32, psz: u32) -> u32 {
+    if pbstr == 0 {
+        return 0;
+    }
+    let Some(old) = crate::guest::user_bytes(&ctx.memory, pbstr, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    else {
+        crate::guest::bad_pointer("SysReAllocString", pbstr);
+        return 0;
+    };
+    let new = ordinal2(ctx, psz);
+    if psz != 0 && new == 0 {
+        return 0;
+    }
+    ordinal6(ctx, old);
+    if !crate::guest::write_user(&mut ctx.memory, pbstr, &new.to_le_bytes()) {
+        ordinal6(ctx, new);
+        return 0;
+    }
+    1
+}
+
+/// SysAllocString by name (ordinal 2).
+// Wine: dlls/oleaut32/oleaut32.spec 2 SysAllocString
+#[win32_derive::dllexport]
+pub fn SysAllocString(ctx: &mut Context, psz: u32) -> u32 {
+    ordinal2(ctx, psz)
+}
+
+/// SysReAllocString by name (ordinal 3).
+// Wine: dlls/oleaut32/oleaut32.spec 3 SysReAllocString
+#[win32_derive::dllexport]
+pub fn SysReAllocString(ctx: &mut Context, pbstr: u32, psz: u32) -> u32 {
+    ordinal3(ctx, pbstr, psz)
+}
+
+/// SysReAllocStringLen by name (ordinal 5).
+// Wine: dlls/oleaut32/oleaut32.spec 5 SysReAllocStringLen
+#[win32_derive::dllexport]
+pub fn SysReAllocStringLen(ctx: &mut Context, pbstr: u32, psz: u32, len: u32) -> u32 {
+    ordinal5(ctx, pbstr, psz, len)
+}
+
+/// SysFreeString by name (ordinal 6).
+// Wine: dlls/oleaut32/oleaut32.spec 6 SysFreeString
+#[win32_derive::dllexport]
+pub fn SysFreeString(ctx: &mut Context, bstrString: u32) {
+    ordinal6(ctx, bstrString);
+}
+
+/// SysStringLen by name (ordinal 7).
+// Wine: dlls/oleaut32/oleaut32.spec 7 SysStringLen
+#[win32_derive::dllexport]
+pub fn SysStringLen(ctx: &mut Context, bstr: u32) -> u32 {
+    ordinal7(ctx, bstr)
+}
+
+/// VariantChangeType by name (ordinal 12).
+// Wine: dlls/oleaut32/oleaut32.spec 12 VariantChangeType
+#[win32_derive::dllexport]
+pub fn VariantChangeType(
+    ctx: &mut Context,
+    pvargDest: u32,
+    pvarSrc: u32,
+    wFlags: u16,
+    vt: u16,
+) -> u32 {
+    ordinal12(ctx, pvargDest, pvarSrc, wFlags, vt)
+}
+
+/// SysStringByteLen by name (ordinal 149).
+// Wine: dlls/oleaut32/oleaut32.spec 149 SysStringByteLen
+#[win32_derive::dllexport]
+pub fn SysStringByteLen(ctx: &mut Context, bstr: u32) -> u32 {
+    ordinal149(ctx, bstr)
+}
+
+/// SysAllocStringByteLen by name (ordinal 150).
+// Wine: dlls/oleaut32/oleaut32.spec 150 SysAllocStringByteLen
+#[win32_derive::dllexport]
+pub fn SysAllocStringByteLen(ctx: &mut Context, psz: u32, len: u32) -> u32 {
+    ordinal150(ctx, psz, len)
+}
+
+/// GetErrorInfo by name (ordinal 200).
+// Wine: dlls/oleaut32/oleaut32.spec 200 GetErrorInfo
+#[win32_derive::dllexport]
+pub fn GetErrorInfo(ctx: &mut Context, dwReserved: u32, pperrinfo: u32) -> u32 {
+    ordinal200(ctx, dwReserved, pperrinfo)
 }
 
 /// Whether VariantClear and VariantCopy take a VARTYPE: no VT_VECTOR or VT_RESERVED, no
