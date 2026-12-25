@@ -238,17 +238,23 @@ pub fn PathIsUNCW(ctx: &mut Context, pszPath: u32) -> bool {
     read_w(ctx, pszPath).is_some_and(|s| s.get(..2) == Some(&[b'\\' as u16, b'\\' as u16]))
 }
 
-/// PathStripToRootW: cuts a UTF-16 path to its root ("C:\\"), FALSE if it has none.
+/// PathStripToRootW: cuts a UTF-16 path to its root ("C:\\" or "\\\\server\\share"), FALSE if it has none.
 // Wine: dlls/kernelbase/path.c PathStripToRootW
 #[win32_derive::dllexport]
 pub fn PathStripToRootW(ctx: &mut Context, pszPath: u32) -> bool {
     let Some(s) = read_w(ctx, pszPath) else {
         return false;
     };
-    let root = root_len_w(&s);
+    let mut root = root_len_w(&s);
     if root == 0 {
         let _ = crate::guest::write_user(&mut ctx.memory, pszPath, &[0u8, 0u8]);
         return false;
+    }
+    if s.get(..2) == Some(&[b'\\' as u16, b'\\' as u16])
+        && root > 2
+        && s.get(root.saturating_sub(1)) == Some(&(b'\\' as u16))
+    {
+        root = root.saturating_sub(1);
     }
     let at = pszPath.wrapping_add((root as u32).wrapping_mul(2));
     let _ = crate::guest::write_user(&mut ctx.memory, at, &[0u8, 0u8]);
@@ -487,9 +493,15 @@ pub fn PathAppendA(ctx: &mut Context, pszPath: u32, pszMore: u32) -> bool {
         return false;
     };
     let d_w: Vec<u16> = d_a.into_iter().map(kernel32::cp1252_to_unicode).collect();
-    let m_w: Vec<u16> = m_a
-        .into_iter()
-        .skip_while(|&b| b == b'\\')
+    let m_slice = if m_a.starts_with(b"\\\\") {
+        m_a.as_slice()
+    } else {
+        let skip = m_a.iter().take_while(|&&b| b == b'\\').count();
+        m_a.get(skip..).unwrap_or(&[])
+    };
+    let m_w: Vec<u16> = m_slice
+        .iter()
+        .copied()
         .map(kernel32::cp1252_to_unicode)
         .collect();
     let Some(out_w) = combine_w(Some(&d_w), Some(&m_w)) else {
@@ -516,7 +528,11 @@ pub fn PathAppendW(ctx: &mut Context, pszPath: u32, pszMore: u32) -> bool {
     let Some(m_w) = read_w(ctx, pszMore) else {
         return false;
     };
-    let m_trim: Vec<u16> = m_w.into_iter().skip_while(|&c| c == b'\\' as u16).collect();
+    let m_trim: Vec<u16> = if m_w.get(..2) == Some(&[b'\\' as u16, b'\\' as u16]) {
+        m_w
+    } else {
+        m_w.into_iter().skip_while(|&c| c == b'\\' as u16).collect()
+    };
     let Some(out_w) = combine_w(Some(&d_w), Some(&m_trim)) else {
         return false;
     };

@@ -94,6 +94,89 @@ fn run_string_tests() {
     let nw = wnsprintfW(&mut ctx);
     assert_eq!(ctx.memory.read_wstr(0x2600).to_string_lossy(), "n=42");
     assert_eq!(nw, 4);
+
+    // Blocker #1: huge format width/precision must not OOM; returns -1 and caps output.
+    put_a(&mut ctx, 0x2400, "%999999999d");
+    ctx.memory.write::<u32>(sp + 4, out_buf);
+    ctx.memory.write::<i32>(sp + 8, 8);
+    ctx.memory.write::<u32>(sp + 12, 0x2400);
+    ctx.memory.write::<i32>(sp + 16, 1);
+    assert_eq!(wnsprintfA(&mut ctx), -1);
+    assert_eq!(ctx.memory.read_str(out_buf), "       ");
+
+    put_a(&mut ctx, 0x2400, "%.999999999d");
+    ctx.memory.write::<u32>(sp + 4, out_buf);
+    ctx.memory.write::<i32>(sp + 8, 6);
+    ctx.memory.write::<u32>(sp + 12, 0x2400);
+    ctx.memory.write::<i32>(sp + 16, -1);
+    assert_eq!(wnsprintfA(&mut ctx), -1);
+    assert_eq!(ctx.memory.read_str(out_buf), "-0000");
+
+    // Negative limit writes leading NUL and returns -1.
+    crate::guest::write_bytes(&mut ctx.memory, out_buf, b"ABCD\0");
+    assert_eq!(wvnsprintfA(&mut ctx, out_buf, -1, 0x2400, sp + 16), -1);
+    assert_eq!(ctx.memory.read::<u8>(out_buf), 0);
+
+    // Blocker #2: bounded string ops stop at limit without scanning past guest memory end.
+    let mem_end = ctx.memory.bytes.len() as u32;
+    let tail_a = mem_end - 4;
+    crate::guest::write_bytes(&mut ctx.memory, tail_a, b"ABCD");
+    put_a(&mut ctx, 0x2700, "ABCE");
+    assert_eq!(StrCmpNA(&mut ctx, tail_a, 0x2700, 3), 0);
+    assert_eq!(StrCmpNIA(&mut ctx, tail_a, 0x2700, 4), -1);
+    assert_eq!(
+        StrRChrA(&mut ctx, tail_a, tail_a + 3, b'B' as u32),
+        tail_a + 1
+    );
+    put_a(&mut ctx, 0x2710, "bc");
+    assert_eq!(StrRStrIA(&mut ctx, tail_a, tail_a + 4, 0x2710), tail_a + 1);
+
+    let tail_w = mem_end - 8;
+    let abcd_w: Vec<u8> = "ABCD".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    crate::guest::write_bytes(&mut ctx.memory, tail_w, &abcd_w);
+    put_w(&mut ctx, 0x2720, "ABCE");
+    assert_eq!(StrCmpNW(&mut ctx, tail_w, 0x2720, 3), 0);
+    assert_eq!(StrCmpNIW(&mut ctx, tail_w, 0x2720, 4), -1);
+    put_w(&mut ctx, 0x2740, "bc");
+    assert_eq!(StrStrNIW(&mut ctx, tail_w, 0x2740, 4), tail_w + 2);
+    assert_eq!(
+        StrRChrW(&mut ctx, tail_w, tail_w + 6, b'C' as u32),
+        tail_w + 4
+    );
+    assert_eq!(StrRStrIW(&mut ctx, tail_w, tail_w + 8, 0x2740), tail_w + 2);
+    assert_eq!(StrCpyNW(&mut ctx, 0x2760, tail_w, 4), 0x2760);
+    assert_eq!(ctx.memory.read_wstr(0x2760).to_string_lossy(), "ABC");
+
+    // Arbitrary-length digit runs in StrCmpLogicalW (> u64::MAX).
+    put_w(&mut ctx, 0x2800, "v99999999999999999999999991");
+    put_w(&mut ctx, 0x2860, "v99999999999999999999999992");
+    assert_eq!(StrCmpLogicalW(&mut ctx, 0x2800, 0x2860), -1);
+
+    // Blocker #10: StrToInt* conformance (NULL out ptr, no whitespace/'+' in StrToInt, signed hex).
+    put_a(&mut ctx, 0x2900, " 42");
+    assert_eq!(StrToIntA(&mut ctx, 0x2900), 0);
+    put_a(&mut ctx, 0x2900, "+42");
+    assert_eq!(StrToIntA(&mut ctx, 0x2900), 0);
+    put_w(&mut ctx, 0x2920, " 42");
+    assert_eq!(StrToIntW(&mut ctx, 0x2920), 0);
+    put_w(&mut ctx, 0x2920, "+42");
+    assert_eq!(StrToIntW(&mut ctx, 0x2920), 0);
+
+    put_a(&mut ctx, 0x2900, "123");
+    assert!(!StrToIntExA(&mut ctx, 0x2900, 0, 0));
+    assert!(!StrToInt64ExA(&mut ctx, 0x2900, 0, 0));
+    put_w(&mut ctx, 0x2920, "123");
+    assert!(!StrToIntExW(&mut ctx, 0x2920, 0, 0));
+    assert!(!StrToInt64ExW(&mut ctx, 0x2920, 0, 0));
+
+    put_a(&mut ctx, 0x2900, "+0x10");
+    assert!(StrToIntExA(&mut ctx, 0x2900, 1, 0x2320));
+    assert_eq!(ctx.memory.read::<i32>(0x2320), 16);
+    put_a(&mut ctx, 0x2900, "-0x10");
+    assert!(StrToIntExA(&mut ctx, 0x2900, 1, 0x2320));
+    assert_eq!(ctx.memory.read::<i32>(0x2320), 16);
+    put_a(&mut ctx, 0x2900, "\x0b+4");
+    assert!(!StrToIntExA(&mut ctx, 0x2900, 0, 0x2320));
 }
 
 #[test]
@@ -140,5 +223,26 @@ fn shlwapi_path_helpers() {
     assert_eq!(
         ctx.memory.read_wstr(out).to_string_lossy(),
         "D:\\top\\sub\\a.dat"
+    );
+
+    // Blocker #10: UNC PathAppendA/W preserves UNC root; PathStripToRootW strips trailing '\\'.
+    put_a(&mut ctx, p1, "C:\\dir");
+    put_a(&mut ctx, p2, "\\\\server\\share");
+    assert!(PathAppendA(&mut ctx, p1, p2));
+    assert_eq!(ctx.memory.read_str(p1), "\\\\server\\share");
+
+    put_w(&mut ctx, p1, "C:\\dir");
+    put_w(&mut ctx, p2, "\\\\server\\share");
+    assert!(PathAppendW(&mut ctx, p1, p2));
+    assert_eq!(
+        ctx.memory.read_wstr(p1).to_string_lossy(),
+        "\\\\server\\share"
+    );
+
+    put_w(&mut ctx, p1, "\\\\server\\share\\sub\\file.txt");
+    assert!(PathStripToRootW(&mut ctx, p1));
+    assert_eq!(
+        ctx.memory.read_wstr(p1).to_string_lossy(),
+        "\\\\server\\share"
     );
 }
