@@ -2614,3 +2614,38 @@ pub(crate) fn gdi_hidden_now() -> bool {
     let host = state().window.borrow().clone();
     host.is_some_and(|h| h.borrow().gdi_hidden())
 }
+
+/// Wine: dlls/user32/win.c CloseWindow: minimizes a top-level window via ShowWindow(SW_MINIMIZE);
+/// refuses child windows and invalid window handles.
+#[win32_derive::dllexport]
+pub fn CloseWindow(ctx: &mut Context, hWnd: HWND) -> bool {
+    const WS_CHILD: u32 = 0x4000_0000;
+    const SW_MINIMIZE: u32 = 6;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    let Some(style) = super::wnd::with_window(hWnd, |w| w.style) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    };
+    if style & WS_CHILD != 0 {
+        return false;
+    }
+    ShowWindow(ctx, hWnd, SW_MINIMIZE);
+    true
+}
+
+/// Wine: dlls/user32/win.c OpenIcon: restores a minimized window via ShowWindow(SW_SHOWNORMAL);
+/// returns FALSE if the window is not minimized or invalid.
+#[win32_derive::dllexport]
+pub fn OpenIcon(ctx: &mut Context, hWnd: HWND) -> bool {
+    const SW_SHOWNORMAL: u32 = 1;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    if !super::wnd::is_window(hWnd.to_raw()) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    if !super::IsIconic(ctx, hWnd) {
+        return false;
+    }
+    ShowWindow(ctx, hWnd, SW_SHOWNORMAL);
+    true
+}

@@ -398,6 +398,8 @@ mod tests_clipboard_destroy_c18;
 #[cfg(test)]
 mod tests_clipboard_extra;
 #[cfg(test)]
+mod tests_close_window;
+#[cfg(test)]
 mod tests_copy_icon_c16;
 #[cfg(test)]
 mod tests_copy_image;
