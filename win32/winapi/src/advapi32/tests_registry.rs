@@ -158,6 +158,66 @@ fn aliased_query_volatile_delete_and_enum() {
     assert_eq!(ctx.memory.read::<u32>(ty_ptr), 1);
     assert_eq!(ctx.memory.read_str(buf), "default_val");
 
+    // Blocker #8: aliased pdwType == pcbData in RegGetValueA reads room before writing type.
+    ctx.memory.write::<u32>(len_ptr, 64);
+    assert_eq!(
+        RegGetValueA(&mut ctx, h, s1, 0, 0xffff, len_ptr, buf, len_ptr),
+        0
+    );
+    assert_eq!(ctx.memory.read::<u32>(len_ptr), 12);
+    assert_eq!(ctx.memory.read_str(buf), "default_val");
+
+    // Blocker #8: RegGetValueA guarantees NUL termination for non-NUL-terminated REG_SZ,
+    // rejects RRF_RT_REG_EXPAND_SZ without RRF_NOEXPAND, and honours RRF_ZEROONFAILURE.
+    put_a(&mut ctx, s2, "RawSz");
+    crate::guest::write_bytes(&mut ctx.memory, buf, b"abc"); // no NUL, followed by non-zero
+    ctx.memory.write::<u8>(buf + 3, b'Z');
+    assert_eq!(RegSetValueExA(&mut ctx, h, s2, 0, 1, buf, 3), 0);
+    ctx.memory.write::<u32>(len_ptr, 16);
+    assert_eq!(
+        RegGetValueA(&mut ctx, h, 0, s2, 0xffff, ty_ptr, 0x2600, len_ptr),
+        0
+    );
+    assert_eq!(ctx.memory.read::<u32>(len_ptr), 4);
+    assert_eq!(ctx.memory.read::<[u8; 4]>(0x2600), *b"abc\0");
+
+    // RRF_RT_REG_EXPAND_SZ (0x4) without RRF_NOEXPAND -> ERROR_INVALID_PARAMETER + zero buffer.
+    crate::guest::write_bytes(&mut ctx.memory, 0x2600, b"XXXX");
+    ctx.memory.write::<u32>(len_ptr, 4);
+    assert_eq!(
+        RegGetValueA(&mut ctx, h, 0, s2, 0x2000_0004, ty_ptr, 0x2600, len_ptr),
+        ERROR_INVALID_PARAMETER
+    );
+    assert_eq!(ctx.memory.read::<[u8; 4]>(0x2600), [0; 4]);
+    assert_eq!(RegDeleteValueA(&mut ctx, h, s2), 0);
+
+    // Blocker #8: repeated backslashes normalize consistently across create/open/enum/delete.
+    let h_dbl = 0x2010;
+    put_a(&mut ctx, s2, "SubA\\\\SubB");
+    assert_eq!(
+        RegCreateKeyExA(&mut ctx, h, s2, 0, 0, REG_OPTION_VOLATILE, 0, 0, h_dbl, 0),
+        0
+    );
+    let hd = ctx.memory.read::<u32>(h_dbl);
+    let h_sub = 0x2014;
+    put_a(&mut ctx, s2, "Leaf");
+    assert_eq!(
+        RegCreateKeyExA(&mut ctx, hd, s2, 0, 0, REG_OPTION_VOLATILE, 0, 0, h_sub, 0),
+        0
+    );
+    let hl = ctx.memory.read::<u32>(h_sub);
+    ctx.memory.write::<u32>(len_ptr, 32);
+    assert_eq!(RegEnumKeyExA(&mut ctx, hd, 0, buf, len_ptr, 0, 0, 0, 0), 0);
+    assert_eq!(ctx.memory.read_str(buf), "Leaf");
+    assert_eq!(RegCloseKey(&mut ctx, hl), 0);
+    assert_eq!(RegCloseKey(&mut ctx, hd), 0);
+    put_a(&mut ctx, s2, "SubA\\\\SubB\\\\Leaf");
+    assert_eq!(RegDeleteKeyA(&mut ctx, h, s2), 0);
+    put_a(&mut ctx, s2, "SubA\\\\SubB");
+    assert_eq!(RegDeleteKeyA(&mut ctx, h, s2), 0);
+    put_a(&mut ctx, s2, "SubA");
+    assert_eq!(RegDeleteKeyA(&mut ctx, h, s2), 0);
+
     // RegQueryInfoKeyA, RegEnumKeyExA, RegEnumValueA.
     let (sub_cnt, val_cnt) = (0x2400, 0x2404);
     assert_eq!(

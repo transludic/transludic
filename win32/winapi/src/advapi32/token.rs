@@ -9,6 +9,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NOACCESS: u32 = 998;
+const ERROR_NO_TOKEN: u32 = 1008;
 const INVALID_FILE_ATTRIBUTES: u32 = !0;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -28,6 +29,9 @@ const HIGH_INTEGRITY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x30, 0, 0]
 
 /// Threads (by id) impersonating themselves, with the impersonation level asked for.
 static IMPERSONATING: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// Impersonation level captured when `OpenThreadToken` / `DuplicateToken` handed out
+/// `THREAD_TOKEN_HANDLE`, keyed by thread id so it survives `RevertToSelf`.
+static IMPERSONATION_HANDLE_LEVEL: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
 /// SECURITY_IMPERSONATION_LEVEL's SecurityAnonymous.
 pub(super) const SECURITY_ANONYMOUS: u32 = 0;
@@ -36,6 +40,25 @@ fn impersonating() -> std::sync::MutexGuard<'static, Vec<(u32, u32)>> {
     IMPERSONATING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn set_impersonation_handle_level(thread_id: u32, level: u32) {
+    let mut levels = IMPERSONATION_HANDLE_LEVEL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    levels.retain(|&(t, _)| t != thread_id);
+    levels.push((thread_id, level));
+}
+
+fn impersonation_handle_level(ctx: &Context) -> u32 {
+    IMPERSONATION_HANDLE_LEVEL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|&&(t, _)| t == ctx.thread_id)
+        .map(|&(_, level)| level)
+        .or_else(|| thread_token_level(ctx))
+        .unwrap_or(2) // SecurityImpersonation
 }
 
 /// The impersonation level of the calling thread's token (ImpersonateSelf without
@@ -233,8 +256,9 @@ fn security_descriptor(info: u32) -> (Vec<u8>, [u32; 3]) {
 
 /// Whether `handle` is our process/impersonation token or one of the NT pseudo-token handles
 /// (GetCurrentProcessToken = -4, GetCurrentThreadToken = -5, GetCurrentThreadEffectiveToken = -6).
-fn is_valid_token(handle: u32) -> bool {
+pub(super) fn is_valid_token(handle: u32) -> bool {
     handle == crate::advapi32::TOKEN_HANDLE
+        || handle == crate::advapi32::THREAD_TOKEN_HANDLE
         || matches!(handle, 0xffff_fffa | 0xffff_fffb | 0xffff_fffc)
 }
 
@@ -284,8 +308,32 @@ pub fn GetTokenInformation(
     const TOKEN_INTEGRITY_LEVEL: u32 = 25;
     const TOKEN_IS_APP_CONTAINER: u32 = 29;
 
-    let imp_level = thread_token_level(ctx);
-    let is_impersonation = TokenHandle == 0xffff_fffb || imp_level.is_some();
+    let (is_impersonation, imp_level) = match TokenHandle {
+        // OpenProcessToken and GetCurrentProcessToken() (-4) are always primary tokens, even when
+        // the calling thread is impersonating.
+        h if h == crate::advapi32::TOKEN_HANDLE || h == 0xffff_fffc => (false, None),
+        // OpenThreadToken and DuplicateToken handles are always impersonation tokens.
+        h if h == crate::advapi32::THREAD_TOKEN_HANDLE => {
+            (true, Some(impersonation_handle_level(ctx)))
+        }
+        // GetCurrentThreadToken() (-5): fails with ERROR_NO_TOKEN unless impersonating.
+        0xffff_fffb => match thread_token_level(ctx) {
+            Some(level) => (true, Some(level)),
+            None => {
+                crate::kernel32::set_last_error(ERROR_NO_TOKEN);
+                return false;
+            }
+        },
+        // GetCurrentThreadEffectiveToken() (-6): thread token if impersonating, else process token.
+        0xffff_fffa => match thread_token_level(ctx) {
+            Some(level) => (true, Some(level)),
+            None => (false, None),
+        },
+        _ => {
+            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        }
+    };
 
     let payload: Vec<u8> = match TokenInformationClass {
         TOKEN_USER => {
@@ -502,6 +550,10 @@ pub fn AdjustTokenPrivileges(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
+    crate::faked::faked!(
+        "advapi32",
+        "AdjustTokenPrivileges: succeeds without validating or applying privilege changes (single administrator token model)"
+    );
     if PreviousState != 0 {
         if ReturnLength != 0 {
             let _ = crate::guest::write_user(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes());

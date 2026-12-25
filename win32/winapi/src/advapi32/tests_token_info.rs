@@ -40,13 +40,65 @@ fn get_token_information_classes_and_sizing() {
     assert!(!GetTokenInformation(&mut ctx, tok, 9, buf, 4, ret_len));
     assert_eq!(crate::kernel32::last_error(), 87);
 
-    // After ImpersonateSelf(SecurityImpersonation = 2), TokenType = 2 and level = 2.
+    // After ImpersonateSelf(SecurityImpersonation = 2):
+    // - OpenProcessToken (TOKEN_HANDLE) and GetCurrentProcessToken() (-4) MUST stay TokenPrimary (1).
+    // - OpenThreadToken returns THREAD_TOKEN_HANDLE (TokenImpersonation = 2, level = 2).
+    // - GetCurrentThreadToken() (-5) and GetCurrentThreadEffectiveToken() (-6) report impersonation.
     assert!(ImpersonateSelf(&mut ctx, 2));
-    assert!(GetTokenInformation(&mut ctx, tok, 8, buf, 4, ret_len));
-    assert_eq!(ctx.memory.read::<u32>(buf), 2);
-    assert!(GetTokenInformation(&mut ctx, tok, 9, buf, 4, ret_len));
-    assert_eq!(ctx.memory.read::<u32>(buf), 2);
+    for primary in [tok, 0xffff_fffc] {
+        assert!(GetTokenInformation(&mut ctx, primary, 8, buf, 4, ret_len));
+        assert_eq!(ctx.memory.read::<u32>(buf), 1);
+        assert!(!GetTokenInformation(&mut ctx, primary, 9, buf, 4, ret_len));
+        assert_eq!(crate::kernel32::last_error(), 87);
+    }
+
+    let th_out = 0x3100;
+    assert!(crate::advapi32::OpenThreadToken(
+        &mut ctx,
+        0xffff_fffe,
+        8,
+        true,
+        th_out
+    ));
+    let thread_tok = ctx.memory.read::<u32>(th_out);
+    assert_ne!(thread_tok, tok);
+    for imp in [thread_tok, 0xffff_fffb, 0xffff_fffa] {
+        assert!(GetTokenInformation(&mut ctx, imp, 8, buf, 4, ret_len));
+        assert_eq!(ctx.memory.read::<u32>(buf), 2);
+        assert!(GetTokenInformation(&mut ctx, imp, 9, buf, 4, ret_len));
+        assert_eq!(ctx.memory.read::<u32>(buf), 2);
+    }
+
     assert!(RevertToSelf(&mut ctx));
+    // Opened thread token handle remains an impersonation token and CloseHandle succeeds on it.
+    assert!(GetTokenInformation(
+        &mut ctx, thread_tok, 8, buf, 4, ret_len
+    ));
+    assert_eq!(ctx.memory.read::<u32>(buf), 2);
+    assert!(crate::kernel32::CloseHandle(
+        &mut ctx,
+        crate::HANDLE::from_raw(thread_tok)
+    ));
+    // After RevertToSelf, GetCurrentThreadToken (-5) fails with ERROR_NO_TOKEN (1008)
+    // and GetCurrentThreadEffectiveToken (-6) falls back to TokenPrimary (1).
+    assert!(!GetTokenInformation(
+        &mut ctx,
+        0xffff_fffb,
+        8,
+        buf,
+        4,
+        ret_len
+    ));
+    assert_eq!(crate::kernel32::last_error(), 1008);
+    assert!(GetTokenInformation(
+        &mut ctx,
+        0xffff_fffa,
+        8,
+        buf,
+        4,
+        ret_len
+    ));
+    assert_eq!(ctx.memory.read::<u32>(buf), 1);
 
     // TokenUser (1): 2-call sizing pattern (NULL, 0) -> ERROR_INSUFFICIENT_BUFFER (122).
     assert!(!GetTokenInformation(&mut ctx, tok, 1, 0, 0, ret_len));

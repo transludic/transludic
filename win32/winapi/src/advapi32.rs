@@ -120,6 +120,14 @@ mod registry {
         }
     }
 
+    /// Collapse repeated/leading/trailing backslashes in a registry subkey path.
+    fn normalize_subkey(sub: &str) -> String {
+        sub.split('\\')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("\\")
+    }
+
     impl Registry {
         /// Ensure `raw_path` and every ancestor above it exist in `self.keys`.
         fn ensure_path(&mut self, raw_path: &str, class: &str, volatile: bool) {
@@ -182,18 +190,15 @@ mod registry {
                     }
                 };
                 self.ensure_path(key, "", false);
-                self.keys
-                    .entry(super::fold(key))
-                    .or_default()
-                    .values
-                    .insert(
-                        super::fold(name),
-                        ValueEntry {
-                            name: name.to_string(),
-                            ty,
-                            data: bytes,
-                        },
-                    );
+                let norm_key = super::fold(&normalize_subkey(key));
+                self.keys.entry(norm_key).or_default().values.insert(
+                    super::fold(name),
+                    ValueEntry {
+                        name: name.to_string(),
+                        ty,
+                        data: bytes,
+                    },
+                );
             }
         }
 
@@ -290,14 +295,14 @@ mod registry {
     pub fn open(parent: HKEY, sub: &str) -> Option<HKEY> {
         with(|r| {
             let base = r.path(parent)?;
-            let trimmed = sub.trim_matches('\\');
-            let path = if trimmed.is_empty() {
+            let norm = normalize_subkey(sub);
+            let path = if norm.is_empty() {
                 base
             } else {
-                format!("{base}\\{}", super::fold(trimmed))
+                format!("{base}\\{}", super::fold(&norm))
             };
             let prefix = format!("{path}\\");
-            let found = root(parent).is_some() && trimmed.is_empty()
+            let found = root(parent).is_some() && norm.is_empty()
                 || r.keys.keys().any(|k| *k == path || k.starts_with(&prefix));
             log::debug!("registry: open {path}: {found}");
             if !found {
@@ -316,11 +321,11 @@ mod registry {
     ) -> Result<(HKEY, bool), u32> {
         with(|r| {
             let base = r.resolve(parent)?;
-            let trimmed = sub.trim_end_matches('\\');
-            let path = if trimmed.is_empty() {
+            let norm = normalize_subkey(sub);
+            let path = if norm.is_empty() {
                 base.clone()
             } else {
-                format!("{base}\\{}", super::fold(trimmed))
+                format!("{base}\\{}", super::fold(&norm))
             };
             let prefix = format!("{path}\\");
             let existed = r.keys.keys().any(|k| *k == path || k.starts_with(&prefix));
@@ -330,10 +335,10 @@ mod registry {
                 if parent_volatile && !volatile {
                     return Err(ERROR_CHILD_MUST_BE_VOLATILE);
                 }
-                let raw = if trimmed.is_empty() {
+                let raw = if norm.is_empty() {
                     base
                 } else {
-                    format!("{base}\\{trimmed}")
+                    format!("{base}\\{norm}")
                 };
                 r.ensure_path(&raw, class, volatile);
             }
@@ -353,14 +358,14 @@ mod registry {
                 Ok(p) => p,
                 Err(e) => return e,
             };
-            let trimmed = sub.trim_matches('\\');
-            let path = if trimmed.is_empty() {
+            let norm = normalize_subkey(sub);
+            let path = if norm.is_empty() {
                 if root(parent).is_some() {
                     return ERROR_ACCESS_DENIED;
                 }
                 base
             } else {
-                format!("{base}\\{}", super::fold(trimmed))
+                format!("{base}\\{}", super::fold(&norm))
             };
             let prefix = format!("{path}\\");
             if r.keys.keys().any(|k| k.starts_with(&prefix)) {
@@ -1618,9 +1623,11 @@ pub use crypt::*;
 #[path = "advapi32_crypt_tests.rs"]
 mod crypt_tests;
 
-// Security descriptor strings (SDDL): sddl.rs.
+// Security descriptor strings (SDDL) live in sddl.rs; SID/SD helpers live in sid.rs.
 mod sddl;
 pub use sddl::*;
+mod sid;
+pub use sid::*;
 
 /// RegOpenKeyExW: RegOpenKeyExA's lookup (see open_key) with the name in UTF-16.
 // Wine: dlls/kernelbase/registry.c RegOpenKeyExW
@@ -1829,21 +1836,61 @@ fn get_value(
     pcbData: u32,
     wide: bool,
 ) -> u32 {
+    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+    const RRF_RT_ANY: u32 = 0x0000_ffff;
+    const RRF_NOEXPAND: u32 = 0x1000_0000;
+    const RRF_ZEROONFAILURE: u32 = 0x2000_0000;
+
     if hKey == 0 {
         return ERROR_INVALID_HANDLE;
     }
     if pvData != 0 && pcbData == 0 {
         return ERROR_INVALID_PARAMETER;
     }
+    // Read caller's buffer size BEFORE writing *pdwType (safe when pdwType == pcbData).
+    let room = if pcbData != 0 {
+        let Some(b) = crate::guest::bytes(&ctx.memory, pcbData, 4) else {
+            crate::guest::bad_pointer("RegGetValue", pcbData);
+            return crate::guest::ERROR_NOACCESS;
+        };
+        u32::from_le_bytes([
+            b.first().copied().unwrap_or(0),
+            b.get(1).copied().unwrap_or(0),
+            b.get(2).copied().unwrap_or(0),
+            b.get(3).copied().unwrap_or(0),
+        ]) as usize
+    } else {
+        0
+    };
+    let zero_on_fail = |ctx: &mut Context| {
+        if dwFlags & RRF_ZEROONFAILURE != 0 && pvData != 0 && room > 0 {
+            if let Some(dst) = crate::guest::bytes_mut(&mut ctx.memory, pvData, room) {
+                dst.fill(0);
+            }
+        }
+    };
+
+    // Per Wine/Windows: asking specifically for RRF_RT_REG_EXPAND_SZ without RRF_NOEXPAND is invalid
+    // because RegGetValue expands REG_EXPAND_SZ into REG_SZ unless RRF_NOEXPAND is specified.
+    let mask = dwFlags & 0xffff;
+    if mask != RRF_RT_ANY && (mask & RRF_RT_REG_EXPAND_SZ) != 0 && (dwFlags & RRF_NOEXPAND) == 0 {
+        zero_on_fail(ctx);
+        return ERROR_INVALID_PARAMETER;
+    }
+
     let (target, owned) = if sub.is_empty() {
         if let Err(e) = registry::check_handle(hKey) {
+            zero_on_fail(ctx);
             return e;
         }
         (hKey, false)
     } else {
         match registry::open(hKey, sub) {
             Some(h) => (h, true),
-            None => return ERROR_FILE_NOT_FOUND,
+            None => {
+                zero_on_fail(ctx);
+                return ERROR_FILE_NOT_FOUND;
+            }
         }
     };
     let res = registry::value_checked(target, val);
@@ -1852,13 +1899,30 @@ fn get_value(
     }
     let (ty, raw) = match res {
         Ok(Some(v)) => v,
-        Ok(None) => return ERROR_FILE_NOT_FOUND,
-        Err(e) => return e,
+        Ok(None) => {
+            zero_on_fail(ctx);
+            return ERROR_FILE_NOT_FOUND;
+        }
+        Err(e) => {
+            zero_on_fail(ctx);
+            return e;
+        }
     };
+
+    // When REG_EXPAND_SZ is retrieved without RRF_NOEXPAND, Windows expands it to REG_SZ.
+    let out_ty = if ty == 2 && (dwFlags & RRF_NOEXPAND) == 0 {
+        crate::faked::faked!(
+            "advapi32",
+            "RegGetValue: REG_EXPAND_SZ environment variables are not expanded"
+        );
+        1
+    } else {
+        ty
+    };
+
     // RRF_RT_* type filter (low 16 bits; 0 or 0xffff = RRF_RT_ANY allows all).
-    let mask = dwFlags & 0xffff;
-    if mask != 0 && mask != 0xffff {
-        let allowed = match ty {
+    if mask != 0 && mask != RRF_RT_ANY {
+        let allowed = match out_ty {
             0 => mask & 0x0001 != 0,
             1 => mask & 0x0002 != 0,
             2 => mask & 0x0004 != 0,
@@ -1869,22 +1933,71 @@ fn get_value(
             _ => false,
         };
         if !allowed {
+            zero_on_fail(ctx);
             return ERROR_UNSUPPORTED_TYPE;
         }
     }
-    let data = if !wide && is_text(ty) {
+
+    let mut data = if !wide && is_text(ty) {
         wide_to_ansi(&raw)
     } else {
         raw
     };
-    if pdwType != 0 {
-        ctx.memory.write::<u32>(pdwType, ty);
+
+    // RegGetValue guarantees NUL-termination for REG_SZ, REG_EXPAND_SZ, and REG_MULTI_SZ.
+    if matches!(ty, 1 | 2) {
+        if wide {
+            if data.len() % 2 != 0 {
+                data.push(0);
+            }
+            if !data.ends_with(&[0, 0]) {
+                data.extend_from_slice(&[0, 0]);
+            }
+        } else if data.last() != Some(&0) {
+            data.push(0);
+        }
+    } else if ty == 7 {
+        if wide {
+            if data.len() % 2 != 0 {
+                data.push(0);
+            }
+            if data.is_empty() {
+                data.extend_from_slice(&[0, 0]);
+            } else if data.len() == 2 {
+                if data != [0, 0] {
+                    data.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            } else if !data.ends_with(&[0, 0]) {
+                data.extend_from_slice(&[0, 0, 0, 0]);
+            } else if !data.ends_with(&[0, 0, 0, 0]) {
+                data.extend_from_slice(&[0, 0]);
+            }
+        } else if data.is_empty() {
+            data.push(0);
+        } else if data.len() == 1 {
+            if data != [0] {
+                data.extend_from_slice(&[0, 0]);
+            }
+        } else if !data.ends_with(&[0]) {
+            data.extend_from_slice(&[0, 0]);
+        } else if !data.ends_with(&[0, 0]) {
+            data.push(0);
+        }
+    }
+
+    if pdwType != 0 && !crate::guest::write_user(&mut ctx.memory, pdwType, &out_ty.to_le_bytes()) {
+        crate::guest::bad_pointer("RegGetValue", pdwType);
+        return crate::guest::ERROR_NOACCESS;
     }
     if pcbData != 0 {
-        let room = ctx.memory.read::<u32>(pcbData) as usize;
-        ctx.memory.write::<u32>(pcbData, data.len() as u32);
+        let needed = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        if !crate::guest::write_user(&mut ctx.memory, pcbData, &needed.to_le_bytes()) {
+            crate::guest::bad_pointer("RegGetValue", pcbData);
+            return crate::guest::ERROR_NOACCESS;
+        }
         if pvData != 0 {
             if room < data.len() {
+                zero_on_fail(ctx);
                 return ERROR_MORE_DATA;
             }
             if !crate::guest::write_user(&mut ctx.memory, pvData, &data) {
@@ -1998,8 +2111,12 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
 // user is an administrator: AccessCheck grants what is asked. SIDs and ACLs are built in guest
 // memory with their real layouts, since programs size and copy them.
 
-/// The process token (OpenProcessToken) and its duplicates: one pseudo handle.
+/// The process token (OpenProcessToken): always a primary token (`TokenPrimary`).
 pub(crate) const TOKEN_HANDLE: u32 = 0x7ec0_0001;
+/// An impersonation token handle returned by `OpenThreadToken` / `DuplicateToken`.
+/// Uses `0xffff_fffd` (`-3`, accepted by `kernel32::CloseHandle` via `always_open`), distinct from
+/// `TOKEN_HANDLE` and the NT pseudo-tokens `-4`, `-5`, `-6`.
+pub(crate) const THREAD_TOKEN_HANDLE: u32 = 0xffff_fffd;
 
 // provenance: wine-informed dlls/kernelbase/security.c OpenThreadToken
 // Wine: dlls/kernelbase/security.c OpenThreadToken (NtOpenThreadToken: STATUS_NO_TOKEN without impersonation); server/token.c open_token (an anonymous impersonation token: STATUS_CANT_OPEN_ANONYMOUS); dlls/advapi32/tests/security.c test_AccessCheck, test_impersonation_level
@@ -2019,7 +2136,7 @@ pub fn OpenThreadToken(
         );
     }
     // A thread has a token of its own only while it impersonates (ImpersonateSelf, token.rs).
-    match token::thread_token_level(ctx) {
+    let level = match token::thread_token_level(ctx) {
         None => {
             crate::kernel32::set_last_error(1008); // ERROR_NO_TOKEN
             return false;
@@ -2028,9 +2145,14 @@ pub fn OpenThreadToken(
             crate::kernel32::set_last_error(1347); // ERROR_CANT_OPEN_ANONYMOUS
             return false;
         }
-        Some(_) => {}
-    }
-    if !crate::guest::write_user(&mut ctx.memory, TokenHandle, &TOKEN_HANDLE.to_le_bytes()) {
+        Some(level) => level,
+    };
+    token::set_impersonation_handle_level(ctx.thread_id, level);
+    if !crate::guest::write_user(
+        &mut ctx.memory,
+        TokenHandle,
+        &THREAD_TOKEN_HANDLE.to_le_bytes(),
+    ) {
         crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
@@ -2049,14 +2171,32 @@ pub fn OpenProcessToken(
     true
 }
 
+// Wine: dlls/kernelbase/security.c DuplicateToken
 #[win32_derive::dllexport]
 pub fn DuplicateToken(
     ctx: &mut Context,
-    _ExistingTokenHandle: u32,
-    _ImpersonationLevel: u32,
+    ExistingTokenHandle: u32,
+    ImpersonationLevel: u32,
     DuplicateTokenHandle: u32,
 ) -> bool {
-    ctx.memory.write::<u32>(DuplicateTokenHandle, TOKEN_HANDLE);
+    if !token::is_valid_token(ExistingTokenHandle) {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    if ImpersonationLevel > 3 || DuplicateTokenHandle == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    token::set_impersonation_handle_level(ctx.thread_id, ImpersonationLevel);
+    if !crate::guest::write_user(
+        &mut ctx.memory,
+        DuplicateTokenHandle,
+        &THREAD_TOKEN_HANDLE.to_le_bytes(),
+    ) {
+        crate::guest::bad_pointer("DuplicateToken", DuplicateTokenHandle);
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return false;
+    }
     true
 }
 
