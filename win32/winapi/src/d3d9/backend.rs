@@ -951,22 +951,56 @@ pub(super) fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
 }
 
 pub(super) fn transpose(m: &[f32; 16]) -> [f32; 16] {
-    let mut t = [0.0; 16];
-    for r in 0..4 {
-        for c in 0..4 {
-            t[c * 4 + r] = m[r * 4 + c];
-        }
-    }
-    t
+    let [
+        m00,
+        m01,
+        m02,
+        m03,
+        m10,
+        m11,
+        m12,
+        m13,
+        m20,
+        m21,
+        m22,
+        m23,
+        m30,
+        m31,
+        m32,
+        m33,
+    ] = *m;
+    [
+        m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32, m03, m13, m23, m33,
+    ]
 }
 
 /// Row vector `v` times matrix `m` (Direct3D's convention: v' = v M).
 pub(super) fn transform4(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
-    let mut o = [0.0; 4];
-    for (c, oc) in o.iter_mut().enumerate() {
-        *oc = (0..4).map(|r| v[r] * m[r * 4 + c]).sum();
-    }
-    o
+    let [x, y, z, w] = v;
+    let [
+        m00,
+        m01,
+        m02,
+        m03,
+        m10,
+        m11,
+        m12,
+        m13,
+        m20,
+        m21,
+        m22,
+        m23,
+        m30,
+        m31,
+        m32,
+        m33,
+    ] = *m;
+    [
+        x * m00 + y * m10 + z * m20 + w * m30,
+        x * m01 + y * m11 + z * m21 + w * m31,
+        x * m02 + y * m12 + z * m22 + w * m32,
+        x * m03 + y * m13 + z * m23 + w * m33,
+    ]
 }
 
 /// The inverse transpose of a matrix's upper 3x3, as GL's column-major mat3 of the row-vector
@@ -2484,7 +2518,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             k.rhw && (st.depth_stencil == 0 || r.get(rs::ZENABLE).is_none_or(|&z| z == 0));
         // Wine: dlls/wined3d/utils.c wined3d_ffp_get_vs_settings (vertexblends: 1..=3 weights).
         k.vertex_blends = if !k.rhw {
-            match r[rs::VERTEXBLEND] {
+            match r.get(rs::VERTEXBLEND).copied().unwrap_or(0) {
                 1 => 1,
                 2 => 2,
                 3 => 3,
@@ -3061,8 +3095,12 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
             .map(|_| st.pixel_shader);
         // User clip planes enabled (D3DRS_CLIPPING and D3DRS_CLIPPLANEENABLE).
         // Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock (WINED3D_RS_CLIPPING)
-        let clip_mask = if st.render_states[rs::CLIPPING] != 0 {
-            (st.render_states[rs::CLIPPLANEENABLE] & 0x3f) as u8
+        let clip_mask = if st.render_states.get(rs::CLIPPING).copied().unwrap_or(0) != 0 {
+            (st.render_states
+                .get(rs::CLIPPLANEENABLE)
+                .copied()
+                .unwrap_or(0)
+                & 0x3f) as u8
         } else {
             0
         };
@@ -3110,7 +3148,13 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
         let vertex_fog = matches!(vs, VsHalf::Shader(..))
             || matches!(vs, VsHalf::Ffp(k) if k.fog != 0 && k.fog != 5);
         let is_points = d.prim == 1;
-        let point_sprite = is_points && st.render_states[rs::POINTSPRITEENABLE] != 0;
+        let point_sprite = is_points
+            && st
+                .render_states
+                .get(rs::POINTSPRITEENABLE)
+                .copied()
+                .unwrap_or(0)
+                != 0;
         let ps = match ps_obj {
             Some(obj) => {
                 let mut key = glsl::PsKey {
@@ -3454,7 +3498,11 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 if k.vertex_blends > 0 {
                     let mut wvb = Vec::with_capacity(48);
                     for i in 1..=3u32 {
-                        let w = st.transforms.get(&(256 + i)).copied().unwrap_or(ident);
+                        let w = st
+                            .transforms
+                            .get(&256u32.wrapping_add(i))
+                            .copied()
+                            .unwrap_or(ident);
                         wvb.extend(fw(&mat_mul(&w, &view)));
                     }
                     self.set(key, "u_wv_blend", 14, &wvb);
@@ -3493,13 +3541,13 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                     ]),
                 );
                 // Wine: dlls/wined3d/stateblock.c (point scale attenuation divided by vh^2).
-                let point_scale = if r[rs::POINTSCALEENABLE] != 0 {
+                let point_scale = if r.get(rs::POINTSCALEENABLE).copied().unwrap_or(0) != 0 {
                     let h = vh.max(1) as f32;
                     let sf = h * h;
                     [
-                        f32::from_bits(r[rs::POINTSCALE_A]) / sf,
-                        f32::from_bits(r[rs::POINTSCALE_B]) / sf,
-                        f32::from_bits(r[rs::POINTSCALE_C]) / sf,
+                        f32::from_bits(r.get(rs::POINTSCALE_A).copied().unwrap_or(0)) / sf,
+                        f32::from_bits(r.get(rs::POINTSCALE_B).copied().unwrap_or(0)) / sf,
+                        f32::from_bits(r.get(rs::POINTSCALE_C).copied().unwrap_or(0)) / sf,
                         0.0,
                     ]
                 } else {

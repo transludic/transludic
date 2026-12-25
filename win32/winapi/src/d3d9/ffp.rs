@@ -314,7 +314,7 @@ void main() {
         s.push_str("    vec4 pos4 = vec4(a_pos.xyz, 1.0);\n");
         s.push_str("    vec4 ec_pos = bw[0] * (u_wv * pos4);\n");
         for i in 1..=n {
-            let bi = i - 1;
+            let bi = i.saturating_sub(1);
             let _ = writeln!(s, "    ec_pos += bw[{i}] * (u_wv_blend[{bi}] * pos4);");
         }
         s.push_str(
@@ -342,7 +342,7 @@ void main() {
             let n = k.vertex_blends.min(3) as usize;
             s.push_str("    normal = bw[0] * (mat3(u_wv) * a_normal);\n");
             for i in 1..=n {
-                let bi = i - 1;
+                let bi = i.saturating_sub(1);
                 let _ = writeln!(
                     s,
                     "    normal += bw[{i}] * (mat3(u_wv_blend[{bi}]) * a_normal);"

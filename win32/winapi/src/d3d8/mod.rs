@@ -554,9 +554,9 @@ pub fn ValidateVertexShader(
                     }
                 }
                 if result.0 == S_OK && caps != 0 {
-                    let max_const = ctx.memory.read::<u32>(
-                        caps.wrapping_add(4 * translate::caps::MAX_VERTEX_SHADER_CONST as u32),
-                    );
+                    let max_const = ctx.memory.read::<u32>(caps.wrapping_add(
+                        (translate::caps::MAX_VERTEX_SHADER_CONST as u32).wrapping_mul(4),
+                    ));
                     let oob = parsed.ins.iter().any(|ins| {
                         ins.src.iter().any(|s| {
                             s.reg.ty == d3d9::shader::reg::CONST

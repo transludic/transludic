@@ -229,7 +229,7 @@ pub fn clip_distances(mask: u8, pos: &str) -> String {
     for k in 0..clip_vec4s(mask) {
         let mut parts = Vec::with_capacity(4);
         for c in 0..4u8 {
-            let n = 4 * k + c;
+            let n = k.saturating_mul(4).saturating_add(c);
             if n < 6 && mask & (1 << n) != 0 {
                 parts.push(format!("dot(u_clip_planes[{n}], {pos})"));
             } else {

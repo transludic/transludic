@@ -225,7 +225,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                 let _ = writeln!(
                     s,
                     "    ec_pos += bw[{i}] * ({} * pos4);",
-                    mat4(vs::WV_BLEND + 4 * (i as u32 - 1))
+                    mat4(vs::WV_BLEND.wrapping_add((i as u32).saturating_sub(1).wrapping_mul(4)),)
                 );
             }
             let _ = writeln!(
@@ -257,8 +257,8 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                 format!(
                     "mat3x3f({}.xyz, {}.xyz, {}.xyz)",
                     c(at),
-                    c(at + 1),
-                    c(at + 2)
+                    c(at.wrapping_add(1)),
+                    c(at.wrapping_add(2))
                 )
             };
             let _ = writeln!(
@@ -270,7 +270,9 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                 let _ = writeln!(
                     s,
                     "    normal += bw[{i}] * ({} * a_normal.xyz);",
-                    mat3_of(vs::WV_BLEND + 4 * (i as u32 - 1))
+                    mat3_of(
+                        vs::WV_BLEND.wrapping_add((i as u32).saturating_sub(1).wrapping_mul(4)),
+                    )
                 );
             }
         } else {
@@ -427,7 +429,10 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                 let expr = if k.rhw {
                     "sm".to_string()
                 } else {
-                    format!("{} * sm", mat4(vs::TEXMAT + 4 * i as u32))
+                    format!(
+                        "{} * sm",
+                        mat4(vs::TEXMAT.wrapping_add((i as u32).wrapping_mul(4)))
+                    )
                 };
                 // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
                 // (WINED3DTSS_TCI_SPHEREMAP uses r.z - 1.0 in D3D's left-handed eye space).

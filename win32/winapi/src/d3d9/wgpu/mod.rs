@@ -2561,9 +2561,17 @@ impl Gpu {
                 }
                 if k.vertex_blends > 0 && size >= vs::BLEND_SIZE {
                     for i in 1..=3u32 {
-                        let w = st.transforms.get(&(256 + i)).copied().unwrap_or(ident);
+                        let w = st
+                            .transforms
+                            .get(&256u32.wrapping_add(i))
+                            .copied()
+                            .unwrap_or(ident);
                         let wv_i = gl::mat_mul(&w, &view);
-                        mat(&mut b, vs::WV_BLEND + 4 * (i - 1), &wv_i);
+                        mat(
+                            &mut b,
+                            vs::WV_BLEND.wrapping_add(i.saturating_sub(1).wrapping_mul(4)),
+                            &wv_i,
+                        );
                     }
                 }
                 b[vs::POINTSIZE as usize] = [
@@ -2866,7 +2874,13 @@ impl Backend for WebGpu {
             if flags == 0 {
                 return;
             }
-            let c = if st.render_states[rs::SRGBWRITEENABLE] != 0 {
+            let c = if st
+                .render_states
+                .get(rs::SRGBWRITEENABLE)
+                .copied()
+                .unwrap_or(0)
+                != 0
+            {
                 gl::srgb_d3dcolor(c)
             } else {
                 c

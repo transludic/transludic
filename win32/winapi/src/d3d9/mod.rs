@@ -1776,7 +1776,7 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
                 0
             };
     }
-    let unbiased = exp - 127;
+    let unbiased = exp.wrapping_sub(127);
     if unbiased > 15 {
         return sign | 0x7c00;
     }
@@ -1786,7 +1786,10 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
     if unbiased < -14 {
         // Subnormal f16.
         let mant = frac | 0x0080_0000;
-        let shift = (-14 - unbiased) as u32 + 13;
+        let shift = (-14i32)
+            .wrapping_sub(unbiased)
+            .cast_unsigned()
+            .wrapping_add(13);
         let half = 1u32.checked_shl(shift.saturating_sub(1)).unwrap_or(0);
         let mask = 1u32.checked_shl(shift).unwrap_or(0).wrapping_sub(1);
         let rem = mant & mask;
@@ -1796,7 +1799,7 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
         }
         return sign | (out as u16);
     }
-    let h_exp = (unbiased + 15) as u32;
+    let h_exp = unbiased.wrapping_add(15).cast_unsigned();
     let mut h_frac = frac >> 13;
     let rem = frac & 0x1fff;
     if rem > 0x1000 || (rem == 0x1000 && (h_frac & 1) != 0) {
@@ -1822,45 +1825,48 @@ pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, [u8; 16])> {
         color & 0xff,
         color >> 24,
     ];
-    let mut out = [0u8; 16];
-    let cf = c.map(|v| v as f32 / 255.0);
+    let [r, g, b, a] = c.map(|v| v as f32 / 255.0);
     match format {
         fmt::R16F => {
-            out[0..2].copy_from_slice(&f32_to_f16(cf[0]).to_le_bytes());
-            return Some((2, out));
+            let [r0, r1] = f32_to_f16(r).to_le_bytes();
+            return Some((2, [r0, r1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         }
         fmt::G16R16F => {
-            out[0..2].copy_from_slice(&f32_to_f16(cf[0]).to_le_bytes());
-            out[2..4].copy_from_slice(&f32_to_f16(cf[1]).to_le_bytes());
-            return Some((4, out));
+            let [r0, r1] = f32_to_f16(r).to_le_bytes();
+            let [g0, g1] = f32_to_f16(g).to_le_bytes();
+            return Some((4, [r0, r1, g0, g1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         }
         fmt::A16B16G16R16F => {
-            for (i, &v) in cf.iter().enumerate() {
-                if let Some(dst) = out.get_mut(i * 2..i * 2 + 2) {
-                    dst.copy_from_slice(&f32_to_f16(v).to_le_bytes());
-                }
-            }
-            return Some((8, out));
+            let [r0, r1] = f32_to_f16(r).to_le_bytes();
+            let [g0, g1] = f32_to_f16(g).to_le_bytes();
+            let [b0, b1] = f32_to_f16(b).to_le_bytes();
+            let [a0, a1] = f32_to_f16(a).to_le_bytes();
+            return Some((8, [r0, r1, g0, g1, b0, b1, a0, a1, 0, 0, 0, 0, 0, 0, 0, 0]));
         }
         fmt::R32F => {
-            out[0..4].copy_from_slice(&cf[0].to_le_bytes());
-            return Some((4, out));
+            let [r0, r1, r2, r3] = r.to_le_bytes();
+            return Some((4, [r0, r1, r2, r3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         }
         fmt::G32R32F => {
-            out[0..4].copy_from_slice(&cf[0].to_le_bytes());
-            out[4..8].copy_from_slice(&cf[1].to_le_bytes());
-            return Some((8, out));
+            let [r0, r1, r2, r3] = r.to_le_bytes();
+            let [g0, g1, g2, g3] = g.to_le_bytes();
+            return Some((8, [r0, r1, r2, r3, g0, g1, g2, g3, 0, 0, 0, 0, 0, 0, 0, 0]));
         }
         fmt::A32B32G32R32F => {
-            for (i, &v) in cf.iter().enumerate() {
-                if let Some(dst) = out.get_mut(i * 4..i * 4 + 4) {
-                    dst.copy_from_slice(&v.to_le_bytes());
-                }
-            }
-            return Some((16, out));
+            let [r0, r1, r2, r3] = r.to_le_bytes();
+            let [g0, g1, g2, g3] = g.to_le_bytes();
+            let [b0, b1, b2, b3] = b.to_le_bytes();
+            let [a0, a1, a2, a3] = a.to_le_bytes();
+            return Some((
+                16,
+                [
+                    r0, r1, r2, r3, g0, g1, g2, g3, b0, b1, b2, b3, a0, a1, a2, a3,
+                ],
+            ));
         }
         _ => {}
     }
+    let mut out = [0u8; 16];
     // (bytes, [(offset, bits) of red, green, blue, alpha]); bits 0: no such channel.
     let (bytes, ch): (u32, [(u32, u32); 4]) = match format {
         fmt::R8G8B8 => (3, [(16, 8), (8, 8), (0, 8), (0, 0)]),
@@ -2388,9 +2394,9 @@ fn drop_copies(ctx: &mut Context) {
                             crate::guest::bytes(&ctx.memory, co.data, co.size as usize)
                                 == Some(&b[..])
                         });
-                        st.copies_dropped.0 += 1;
+                        st.copies_dropped.0 = st.copies_dropped.0.saturating_add(1);
                         if !ok {
-                            st.copies_restored += 1;
+                            st.copies_restored = st.copies_restored.saturating_add(1);
                             log::error!(
                                 "d3d9: texture level {child:#x} ({}x{}, format {:#x}) reads back differently",
                                 co.width,
@@ -2417,8 +2423,8 @@ fn drop_copies(ctx: &mut Context) {
                         co.dropped = true;
                         co.uploaded_ok = false;
                         let size = co.size as u64;
-                        st.copies_dropped.0 += 1;
-                        st.copies_dropped.1 += size;
+                        st.copies_dropped.0 = st.copies_dropped.0.saturating_add(1);
+                        st.copies_dropped.1 = st.copies_dropped.1.saturating_add(size);
                     }
                 }
                 continue;
@@ -2706,7 +2712,10 @@ fn read_back_depth_surface(ctx: &mut Context, st: &mut State, surface: u32) {
             };
             match o.format {
                 format::fmt::D16_LOCKABLE => {
-                    let v = ((u64::from(z24) * 65_535 + 0x7f_ffff) / 0xff_ffff) as u16;
+                    let v = (u64::from(z24)
+                        .saturating_mul(65_535)
+                        .saturating_add(0x7f_ffff)
+                        / 0xff_ffff) as u16;
                     let at = row_at.wrapping_add((x as u32).wrapping_mul(2));
                     let _ = crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
                 }
@@ -6637,7 +6646,7 @@ pub mod IDirect3DDevice9 {
                 })
             };
             let rect_size = |r: Option<[i32; 4]>, w: u32, h: u32| match r {
-                Some([l, t, rr, b]) => (rr - l, b - t),
+                Some([l, t, rr, b]) => (rr.saturating_sub(l), b.saturating_sub(t)),
                 None => (w as i32, h as i32),
             };
             let classify = |o: &Object| -> u8 {
@@ -7739,6 +7748,7 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT PaletteNumber)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetCurrentTexturePalette
     #[win32_derive::dllexport]
     pub fn SetCurrentTexturePalette(_ctx: &mut Context, _this: u32, PaletteNumber: u32) -> u32 {
         note("IDirect3DDevice9::SetCurrentTexturePalette");
@@ -11474,13 +11484,13 @@ fn process_vertices(
         };
         let mut mvp_mats = [IDENTITY; 4];
         mvp_mats[0] = mat_mul(&world0, &vp_mat);
-        for i in 1..=blends {
+        for (i, slot) in mvp_mats.iter_mut().enumerate().skip(1).take(blends) {
             let w = st
                 .transforms
-                .get(&(256 + i as u32))
+                .get(&256u32.wrapping_add(i as u32))
                 .copied()
                 .unwrap_or(IDENTITY);
-            mvp_mats[i] = mat_mul(&w, &vp_mat);
+            *slot = mat_mul(&w, &vp_mat);
         }
         let do_clip = st.render_states.get(rs::CLIPPING).copied().unwrap_or(1) != 0;
         let lighting = st.render_states.get(rs::LIGHTING).copied().unwrap_or(0) != 0;
@@ -11608,27 +11618,35 @@ fn process_vertices(
             return D3DERR_INVALIDCALL;
         };
         let (sx, sy, sz, rhw) = if let Some(pe) = src_pos {
-            let comps = if pe.ty == 3 { 4u32 } else { 3u32 };
-            let Some(pb) = read_elem(ctx, pe, src_v, comps * 4) else {
+            let comps_bytes = if pe.ty == 3 { 16u32 } else { 12u32 };
+            let Some(pb) = read_elem(ctx, pe, src_v, comps_bytes) else {
                 return D3DERR_INVALIDCALL;
             };
             let p = [
                 read_f32(&pb, 0),
                 read_f32(&pb, 1),
                 read_f32(&pb, 2),
-                if comps == 4 { read_f32(&pb, 3) } else { 1.0 },
+                if comps_bytes == 16 {
+                    read_f32(&pb, 3)
+                } else {
+                    1.0
+                },
             ];
             let clip = if blends > 0 {
                 let mut bw = [0.0f32; 4];
                 if let Some(bwe) = src_bw {
                     let bw_len = decl_elem_bytes(bwe.ty);
                     if let Some(bb) = read_elem(ctx, bwe, src_v, bw_len) {
-                        if bwe.ty == 4 && bb.len() >= 4 {
+                        if bwe.ty == 4
+                            && let [b0, b1, b2, b3, ..] = bb.as_slice()
+                        {
                             // D3DCOLOR: B, G, R, A -> RGBA weights.
-                            bw[0] = bb[2] as f32 / 255.0;
-                            bw[1] = bb[1] as f32 / 255.0;
-                            bw[2] = bb[0] as f32 / 255.0;
-                            bw[3] = bb[3] as f32 / 255.0;
+                            bw = [
+                                *b2 as f32 / 255.0,
+                                *b1 as f32 / 255.0,
+                                *b0 as f32 / 255.0,
+                                *b3 as f32 / 255.0,
+                            ];
                         } else {
                             for (k, slot) in bw.iter_mut().take(blends).enumerate() {
                                 *slot = read_f32(&bb, k);
@@ -11640,12 +11658,14 @@ fn process_vertices(
                 for w in bw.iter().take(blends) {
                     sum += *w;
                 }
-                bw[blends] = 1.0 - sum;
+                if let Some(last) = bw.get_mut(blends) {
+                    *last = 1.0 - sum;
+                }
                 let mut acc = [0.0f32; 4];
-                for k in 0..=blends {
-                    let c = transform4(&mvp_mats[k], p);
-                    for d in 0..4 {
-                        acc[d] += bw[k] * c[d];
+                for (mat, &weight) in mvp_mats.iter().zip(&bw).take(blends.saturating_add(1)) {
+                    let c = transform4(mat, p);
+                    for (a, cv) in acc.iter_mut().zip(c) {
+                        *a += weight * cv;
                     }
                 }
                 acc
@@ -11698,23 +11718,21 @@ fn process_vertices(
             let Some(addr) = dst_v_off.checked_add(de.offset) else {
                 return D3DERR_INVALIDCALL;
             };
+            let [x0, x1, x2, x3] = sx.to_le_bytes();
+            let [y0, y1, y2, y3] = sy.to_le_bytes();
+            let [z0, z1, z2, z3] = sz.to_le_bytes();
+            let [w0, w1, w2, w3] = rhw.to_le_bytes();
+            let out16 = [
+                x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3, w0, w1, w2, w3,
+            ];
+            let out12 = [x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3];
             match (de.usage, de.index) {
                 (usage::POSITIONT, 0) => {
-                    let mut out = [0u8; 16];
-                    out[0..4].copy_from_slice(&sx.to_le_bytes());
-                    out[4..8].copy_from_slice(&sy.to_le_bytes());
-                    out[8..12].copy_from_slice(&sz.to_le_bytes());
-                    out[12..16].copy_from_slice(&rhw.to_le_bytes());
-                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &out);
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &out16);
                 }
                 (usage::POSITION, 0) => {
-                    let len = if de.ty == 3 { 16 } else { 12 };
-                    let mut out = [0u8; 16];
-                    out[0..4].copy_from_slice(&sx.to_le_bytes());
-                    out[4..8].copy_from_slice(&sy.to_le_bytes());
-                    out[8..12].copy_from_slice(&sz.to_le_bytes());
-                    out[12..16].copy_from_slice(&rhw.to_le_bytes());
-                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &out[..len]);
+                    let bytes: &[u8] = if de.ty == 3 { &out16 } else { &out12 };
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, addr, bytes);
                 }
                 (usage::PSIZE, 0) if copy_data => {
                     let bytes = find_src(usage::PSIZE, 0)
@@ -11744,9 +11762,10 @@ fn process_vertices(
                             let have = decl_elem_bytes(se.ty).min(want);
                             if have > 0
                                 && let Some(src_b) = read_elem(ctx, se, src_v, have)
-                                && let Some(dst_s) = buf.get_mut(..src_b.len())
                             {
-                                dst_s.copy_from_slice(&src_b);
+                                for (d, &s) in buf.iter_mut().zip(&src_b) {
+                                    *d = s;
+                                }
                             }
                         }
                         let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &buf);
