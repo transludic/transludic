@@ -132,8 +132,8 @@ pub use fault::{
 };
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
-    FPU, FakedFn, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
-    ldmxcsr, set_faked,
+    FPU, FakedFn, MXCSR_MASK, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow,
+    fpu_stack_underflow, ldmxcsr, set_faked,
 };
 pub use fpu_pc::{
     NoticeFn, X87PcScope, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw,
