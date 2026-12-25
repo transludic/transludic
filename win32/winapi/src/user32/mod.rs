@@ -416,6 +416,8 @@ mod tests_stdctrl_class_c13;
 #[cfg(test)]
 mod tests_stdctrl_paint_c12;
 #[cfg(test)]
+mod tests_sysparams_c34;
+#[cfg(test)]
 mod tests_user32_review;
 #[cfg(test)]
 mod tests_win_quickwins;

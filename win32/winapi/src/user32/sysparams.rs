@@ -347,7 +347,10 @@ fn write_i32(ctx: &mut Context, addr: u32, v: i32) -> bool {
 
 fn bool_flag_slot(action: u32) -> Option<(usize, bool)> {
     // (slot_index, is_set) for 0x1000..=0x1043 boolean SPI pairs (even = GET, odd = SET).
+    // Wine: dlls/win32u/sysparams.c NtUserSystemParametersInfo
     match action {
+        0x1000 => Some((20, false)), // SPI_GETACTIVEWINDOWTRACKING
+        0x1001 => Some((20, true)),  // SPI_SETACTIVEWINDOWTRACKING
         0x1002 => Some((0, false)),  // SPI_GETMENUANIMATION
         0x1003 => Some((0, true)),   // SPI_SETMENUANIMATION
         0x1004 => Some((1, false)),  // SPI_GETCOMBOBOXANIMATION
@@ -678,11 +681,12 @@ fn spi_impl(
             set_icon_metrics(ctx, pvParam, wide)
         }
         // SPI_SETWORKAREA / SPI_GETWORKAREA
+        // Wine: dlls/win32u/sysparams.c NtUserSystemParametersInfo (SPI_SETWORKAREA: !ptr -> FALSE)
         47 => {
             is_setter = true;
             if pvParam == 0 {
-                with_params(|sp| sp.work_area = None);
-                true
+                crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+                false
             } else if let Some(rc) = crate::Ptr::<RECT>::new(pvParam).read(&ctx.memory) {
                 let (w, h) = super::screen();
                 if rc.left < 0
@@ -977,11 +981,13 @@ fn spi_impl(
                     write_u32(ctx, pvParam, u32::from(v))
                 }
             } else {
-                crate::faked::faked!(
+                crate::faked::hit_dyn(
+                    "faked",
                     "user32",
-                    "SystemParametersInfo: unhandled action accepted as no-op"
+                    &format!("SystemParametersInfo: unhandled action {action:#x}"),
                 );
-                true
+                crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+                false
             }
         }
     };
