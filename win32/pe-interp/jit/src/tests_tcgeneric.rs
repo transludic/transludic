@@ -9,10 +9,10 @@
 //!   x86-64 one, also checks the generic text of the same functions (`check_generic`). A test
 //!   that loads modules itself may load either: the log counts its x86-64 ones;
 //! - no cycle of `tail call`s among the modules loaded together. `Config::wasm_bodies` (tc
-//!   tcir_build.rs) enables `+tail-call` for `@tr_` register-call bodies, while plain non-`@tr_`
-//!   modules still compile without it, and an ordinary `tail call` is only a hint rather than a
-//!   guaranteed `return_call`: a helper that resumes in the function's general body
-//!   (`@t_X_windows`) which can come back to the helper by tail calls alone is a loop on
+//!   tcir_build.rs) enables `+tail-call` for every module in a crate as soon as any `.ll-wasm32`
+//!   exists, so `musttail` emits `return_call` there, while an ordinary `tail call` is only a
+//!   hint rather than a guaranteed `return_call`: a helper that resumes in the function's general
+//!   body (`@t_X_windows`) which can come back to the helper by tail calls alone is a loop on
 //!   x86-64 and risks unbounded recursion on wasm;
 //! - each `declare` of a runtime entry (`tcir_*`) has the signature of the runtime's function,
 //!   and each function's entry, C entry and cache entry (`t_X`, `tcc_X`, `tcic_X`) the type
@@ -497,9 +497,7 @@ pub(crate) fn wasm_object(ll: &str, obj: &Path) -> Result<bool, String> {
         return Ok(false);
     };
     let mut cfg = build::Config::for_target("wasm32-unknown-unknown", "", String::new());
-    if ll.contains(" @tr_") {
-        cfg.wasm_bodies();
-    }
+    cfg.wasm_bodies();
     if obj.extension().is_some_and(|e| e == "s") {
         cfg.llc_args.push("-filetype=asm".into());
         cfg.llc_args.retain(|a| a != "-filetype=obj");

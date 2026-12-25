@@ -609,7 +609,8 @@ impl Context {
         #[cfg(not(feature = "null_page_check"))]
         {
             let enter = self.ir_enter.expect("Target::Ir without ir_enter");
-            // SAFETY: `body` and `enter` come from the same `tc`-emitted `CodeMap`.
+            // SAFETY: every `tc`-emitted `CodeMap` names the single `tcir_enter`
+            // (`tc/src/tables.rs`), so `self.ir_enter` always matches any cached `Target::Ir` body.
             unsafe { crate::tcir::enter_body(self, entry, body, flags, enter) }
         }
         #[cfg(feature = "null_page_check")]

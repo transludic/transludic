@@ -85,7 +85,17 @@ try {
 
   // Every kind of IR function counts: groups, calling-convention entries, outlined x87 paths
   // and the variants of one function.
-  for (const name of ["tg_1598a7b", "tcc_401050", "x87_slow_4288f0_b0_x871", "t_42a340_windows_145", "t_434800_fast", "t_418820"]) {
+  for (const name of [
+    "tg_1598a7b",
+    "tr_418820",
+    "tr_434800_fast",
+    "tm_401000",
+    "tcc_401050",
+    "x87_slow_4288f0_b0_x871",
+    "t_42a340_windows_145",
+    "t_434800_fast",
+    "t_418820",
+  ]) {
     r = check(module([[name, [I32], [[400, I32]]]], [200]));
     assert.equal(r.rc, 1, `${name}: ${r.out}`);
     assert.match(r.out, new RegExp(`largest translated frame 401 \\(${name}\\)`));

@@ -195,7 +195,8 @@ class Module:
         """Whether calling the function can't change memory, however it is inlined."""
         if index not in self.pure:
             self.pure[index] = index >= self.imports and not any(
-                kind in ("busy", "call") for kind, *_ in self.events(self.bodies[index - self.imports])
+                kind in ("busy", "call", "tail_call")
+                for kind, *_ in self.events(self.bodies[index - self.imports])
             )
         return self.pure[index]
 
@@ -233,12 +234,16 @@ class Module:
             elif op == 0x10:
                 kind = "call"
                 operand, at = leb(b, at)
-            elif op in (0x11, 0x13):
+            elif op == 0x11:
                 kind = "busy"
                 _, at = leb(b, at)
                 _, at = leb(b, at)
             elif op == 0x12:
-                kind = "busy"
+                kind = "tail_call"
+                _, at = leb(b, at)
+            elif op == 0x13:
+                kind = "tail_call"
+                _, at = leb(b, at)
                 _, at = leb(b, at)
             elif 0x36 <= op <= 0x3E:
                 kind = "busy"
@@ -370,7 +375,13 @@ def silent_loops(module, body, word):
                     blocks[e].next.append(after)
                 now = after
         else:
-            for depth in operand if kind == "br_table" else [operand] if kind != "leave" else []:
+            for depth in (
+                operand
+                if kind == "br_table"
+                else [operand]
+                if kind not in ("leave", "tail_call")
+                else []
+            ):
                 jump(depth)
             after = block()
             if kind == "br_if":
