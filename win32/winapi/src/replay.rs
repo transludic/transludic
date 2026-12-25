@@ -1554,7 +1554,7 @@ fn replay_child(
 mod e2e_tests;
 
 #[cfg(test)]
-#[path = "tests_replay_state.rs"]
+#[path = "replay_state_tests.rs"]
 mod tests_replay_state;
 
 #[cfg(test)]

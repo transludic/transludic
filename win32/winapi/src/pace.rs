@@ -334,5 +334,5 @@ mod tests_seen;
 mod tests_frame_cap;
 
 #[cfg(all(test, not(target_family = "wasm")))]
-#[path = "tests_perf_fix1_pace.rs"]
+#[path = "pace_perf_fix1_tests.rs"]
 mod tests_perf_fix1_pace;

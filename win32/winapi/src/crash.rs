@@ -739,7 +739,7 @@ mod null_tests;
 mod guard_tests;
 
 #[cfg(all(test, target_os = "linux"))]
-#[path = "tests_perf_fix1_crash.rs"]
+#[path = "crash_perf_fix1_tests.rs"]
 mod tests_perf_fix1_crash;
 
 #[cfg(test)]
