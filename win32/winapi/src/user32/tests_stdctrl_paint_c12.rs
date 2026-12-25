@@ -550,3 +550,120 @@ fn dialog_canvas_checkbox_renders_stdctrl_check_state() {
         },
     );
 }
+
+#[test]
+fn canvas_dialog_controls_do_not_paint_into_host_window() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::canvas_dialog_controls_do_not_paint_into_host_window"
+        ),
+        || {
+            let mut ctx = context_of(0x40_0000);
+            let ctx = &mut ctx;
+            setup(ctx);
+
+            // Create the program's own top-level window so it owns the host pixel buffer,
+            // and fill its pixels with a known sentinel color.
+            let app = create_win(
+                ctx,
+                b"Static",
+                b"App",
+                WS_POPUP | WS_VISIBLE,
+                120,
+                80,
+                HWND::null(),
+                0,
+            );
+            let pixels_addr = super::state()
+                .window
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .borrow_mut()
+                .ensure_pixels(ctx);
+            let sentinel = 0x1122_3344u32;
+            let count = 120usize * 80usize;
+            for i in 0..count {
+                ctx.memory
+                    .write::<u32>(pixels_addr.wrapping_add((i * 4) as u32), sentinel);
+            }
+            let before =
+                ctx.memory.bytes[pixels_addr as usize..pixels_addr as usize + count * 4].to_vec();
+
+            let dlg = create_win(
+                ctx,
+                b"Static",
+                b"Dialog",
+                WS_POPUP | WS_VISIBLE,
+                100,
+                60,
+                app,
+                0,
+            );
+            let btn = create_win(
+                ctx,
+                b"Button",
+                b"OK",
+                WS_CHILD | WS_VISIBLE | BS_CHECKBOX,
+                80,
+                24,
+                dlg,
+                1,
+            );
+            let st = create_win(
+                ctx,
+                b"Static",
+                b"Label",
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                80,
+                20,
+                dlg,
+                2,
+            );
+
+            // Show the dialog via dialog_canvas, then trigger button/static state & paint msgs.
+            super::dialog_canvas::begin(ctx, dlg.to_raw());
+            assert_eq!(
+                super::state()
+                    .window
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .borrow()
+                    .pixels,
+                Some(pixels_addr),
+                "dialog_canvas::begin must keep the program's host pixel buffer intact"
+            );
+            assert!(
+                !super::dialog_canvas::is_dirty_for_test(),
+                "dialog_canvas::begin should have painted and cleared the dirty flag"
+            );
+            SendMessageA(ctx, btn, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageA(ctx, btn, BM_SETSTATE, 1, 0);
+            SendMessageA(ctx, btn, WM_SETFOCUS, 0, 0);
+            let txt = 0x1_2000;
+            write_cstr(ctx, txt, b"Updated");
+            SendMessageA(ctx, btn, 0x000c, 0, txt); // WM_SETTEXT
+            SendMessageA(ctx, btn, 0x000a, 0, 0); // WM_ENABLE
+            SendMessageA(ctx, btn, 0x000f, 0, 0); // WM_PAINT (wParam = 0)
+            SendMessageA(ctx, st, 0x000c, 0, txt); // WM_SETTEXT
+            SendMessageA(ctx, st, 0x000f, 0, 0); // WM_PAINT (wParam = 0)
+
+            let after = &ctx.memory.bytes[pixels_addr as usize..pixels_addr as usize + count * 4];
+            assert_eq!(
+                after,
+                before.as_slice(),
+                "controls in a dialog_canvas dialog must not paint into the program's host window pixels"
+            );
+            assert!(
+                super::dialog_canvas::is_dirty_for_test(),
+                "control state/paint updates in a dialog_canvas dialog must mark the canvas dirty"
+            );
+
+            super::dialog_canvas::end(ctx, dlg.to_raw());
+            DestroyWindow(ctx, dlg);
+            DestroyWindow(ctx, app);
+        },
+    );
+}

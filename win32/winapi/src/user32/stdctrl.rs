@@ -681,6 +681,10 @@ fn static_try_paint(ctx: &mut Context, hwnd: u32, full_style: u32) {
     if !super::IsWindowVisible(ctx, HWND::from_raw(hwnd)) {
         return;
     }
+    if super::dialog_canvas::owns_control(hwnd) {
+        super::dialog_canvas::dirty();
+        return;
+    }
     let (cw, ch) = controls::client(hwnd);
     let hdc = super::GetDC(ctx, HWND::from_raw(hwnd));
     if hdc.is_null() {
@@ -865,6 +869,9 @@ pub(crate) fn static_proc(
                 if !old_rgn.is_null() {
                     crate::gdi32::DeleteObject(ctx, old_rgn);
                 }
+            } else if super::dialog_canvas::owns_control(hwnd) {
+                super::dialog_canvas::dirty();
+                super::ValidateRect(ctx, h, Ptr::new(0));
             } else {
                 controls::with_guest_bytes(ctx, &[0u8; 64], |ctx, ps| {
                     let hdc = super::BeginPaint(ctx, h, Ptr::new(ps));
@@ -1443,6 +1450,10 @@ fn button_paint_dc(ctx: &mut Context, hwnd: u32, hdc: crate::gdi32::HDC, style: 
 fn button_paint_now(ctx: &mut Context, hwnd: u32, style: u32, action: u32) {
     let h = HWND::from_raw(hwnd);
     if super::IsWindowVisible(ctx, h) {
+        if super::dialog_canvas::owns_control(hwnd) {
+            super::dialog_canvas::dirty();
+            return;
+        }
         let hdc = super::GetDC(ctx, h);
         if !hdc.is_null() {
             button_paint_dc(ctx, hwnd, hdc, style, action);
@@ -1528,6 +1539,9 @@ pub(crate) fn button_proc(
                     style,
                     ODA_DRAWENTIRE,
                 );
+            } else if super::dialog_canvas::owns_control(hwnd) {
+                super::dialog_canvas::dirty();
+                super::ValidateRect(ctx, h, Ptr::new(0));
             } else {
                 controls::with_guest_bytes(ctx, &[0u8; 64], |ctx, ps| {
                     let hdc = super::BeginPaint(ctx, h, Ptr::new(ps));

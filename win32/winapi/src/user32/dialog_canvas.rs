@@ -110,6 +110,37 @@ pub(crate) fn dirty() {
     }
 }
 
+/// Whether `hwnd` is a dialog currently shown by `dialog_canvas` or a descendant control of one,
+/// so standard control painting does not scribble into the program's own host window pixels.
+pub(crate) fn owns_control(hwnd: u32) -> bool {
+    let shown: Vec<u32> = {
+        let s = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if s.0.is_empty() {
+            return false;
+        }
+        s.0.clone()
+    };
+    let mut cur = hwnd;
+    for _ in 0..32 {
+        if shown.contains(&cur) {
+            return true;
+        }
+        let Some(parent) = super::wnd::with_window(HWND::from_raw(cur), |w| w.parent) else {
+            break;
+        };
+        if parent == 0 || parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    false
+}
+
+#[cfg(test)]
+pub(super) fn is_dirty_for_test() -> bool {
+    SHOWN.lock().unwrap_or_else(|e| e.into_inner()).1
+}
+
 /// Whether the dialogs are drawn in the canvas: THE SWITCH's real mode for a player, not its
 /// headless auto-answer-only mode (dialog_modal::drawn). Cheap: no rule parsing (DefWindowProc
 /// asks on every button click).
