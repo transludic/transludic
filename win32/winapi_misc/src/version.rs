@@ -59,10 +59,54 @@ const BUILTIN_VERSIONS: &[(&str, [u32; 4])] = &[
     ),
 ];
 
+fn pad4(v: &mut Vec<u8>) {
+    while v.len() & 3 != 0 {
+        v.push(0);
+    }
+}
+
+/// Build one 32-bit VS_VERSIONINFO tree node (wLength, wValueLength, wType, UTF-16 key + NUL,
+/// DWORD-aligned value, DWORD-aligned children).
+fn build_version_node(
+    key: &str,
+    value: &[u8],
+    value_len: u16,
+    is_text: bool,
+    children: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_le_bytes()); // wLength placeholder
+    out.extend_from_slice(&value_len.to_le_bytes());
+    out.extend_from_slice(&u16::from(is_text).to_le_bytes());
+    for u in key.encode_utf16().chain(std::iter::once(0)) {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    if !value.is_empty() || !children.is_empty() {
+        pad4(&mut out);
+    }
+    out.extend_from_slice(value);
+    for child in children {
+        pad4(&mut out);
+        out.extend_from_slice(child);
+    }
+    let w_len = u16::try_from(out.len()).unwrap_or(u16::MAX);
+    if let Some(hdr) = out.get_mut(0..2) {
+        hdr.copy_from_slice(&w_len.to_le_bytes());
+    }
+    out
+}
+
+fn build_string_node(key: &str, text: &str) -> Vec<u8> {
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let w_val_len = u16::try_from(units.len()).unwrap_or(u16::MAX);
+    build_version_node(key, &bytes, w_val_len, true, &[])
+}
+
 /// A builtin DLL's version resource, for a path in the system directory: a VS_VERSIONINFO
-/// holding Wine's VS_FIXEDFILEINFO (signature 0xfeef04bd, structure version 1.0, flags mask
-/// 0x3f, flags 0, VOS_NT_WINDOWS32, VFT_DLL). Wine's resource also has StringFileInfo and
-/// VarFileInfo blocks; these have the root block only (VerQueryValueA answers only "\\" anyway).
+/// holding Wine's VS_FIXEDFILEINFO plus StringFileInfo ("040904b0") and VarFileInfo\Translation
+/// ([0x0409, 0x04b0], US English + Unicode 1200).
+// Wine: include/common.ver, dlls/kernelbase/version.c
 fn builtin_version_resource(name: &str) -> Option<Vec<u8>> {
     let lower = name.to_ascii_lowercase();
     let dir = format!("{}\\", crate::kernel32::SYSTEM_DIR).to_ascii_lowercase();
@@ -80,18 +124,6 @@ fn builtin_version_resource(name: &str) -> Option<Vec<u8>> {
         }
         return None;
     };
-    crate::faked::faked!(
-        "version",
-        "GetFileVersionInfo: a builtin DLL's resource has only VS_FIXEDFILEINFO, not Wine's StringFileInfo/VarFileInfo"
-    );
-    let mut out: Vec<u8> = Vec::with_capacity(92);
-    out.extend(92u16.to_le_bytes()); // wLength
-    out.extend(52u16.to_le_bytes()); // wValueLength
-    out.extend(0u16.to_le_bytes()); // wType (binary)
-    for u in "VS_VERSION_INFO\0".encode_utf16() {
-        out.extend(u.to_le_bytes());
-    }
-    out.extend([0u8; 2]); // padding to 4 bytes
     let fixed = [
         0xfeef_04bd,
         0x0001_0000,
@@ -107,43 +139,89 @@ fn builtin_version_resource(name: &str) -> Option<Vec<u8>> {
         0,
         0,
     ];
+    let mut fixed_bytes = Vec::with_capacity(52);
     for f in fixed {
-        out.extend(u32::to_le_bytes(f));
+        fixed_bytes.extend_from_slice(&f.to_le_bytes());
     }
-    Some(out)
+    let ver_str = format!(
+        "{}.{}.{}.{}",
+        v[0] >> 16,
+        v[0] & 0xffff,
+        v[1] >> 16,
+        v[1] & 0xffff
+    );
+    let desc = format!("{stem}.dll");
+    let str_table = build_version_node(
+        "040904b0",
+        &[],
+        0,
+        true,
+        &[
+            build_string_node("CompanyName", "Theseus"),
+            build_string_node("FileDescription", &desc),
+            build_string_node("FileVersion", &ver_str),
+            build_string_node("InternalName", stem),
+            build_string_node("OriginalFilename", &desc),
+            build_string_node("ProductName", "Theseus"),
+            build_string_node("ProductVersion", &ver_str),
+        ],
+    );
+    let sfi = build_version_node("StringFileInfo", &[], 0, true, &[str_table]);
+    // VarFileInfo\Translation: LANG_ENGLISH/SUBLANG_DEFAULT (0x0409), Unicode codepage (0x04b0 = 1200).
+    let trans_bytes: [u8; 4] = [0x09, 0x04, 0xb0, 0x04];
+    let trans = build_version_node("Translation", &trans_bytes, 4, false, &[]);
+    let vfi = build_version_node("VarFileInfo", &[], 0, true, &[trans]);
+    Some(build_version_node(
+        "VS_VERSION_INFO",
+        &fixed_bytes,
+        52,
+        false,
+        &[sfi, vfi],
+    ))
 }
 
-/// The version resource for `path`: a module of the program's, else a builtin DLL's. Other
-/// files have none.
-fn version_resource(ctx: &Context, path: u32) -> Option<Vec<u8>> {
-    let name = ctx.memory.read_str(path);
-    module_version_resource(ctx, &name).or_else(|| builtin_version_resource(&name))
+fn read_wide_str(ctx: &Context, addr: u32) -> Option<String> {
+    let mut units = Vec::new();
+    let mut at = addr;
+    loop {
+        let b = crate::guest::bytes(&ctx.memory, at, 2)?;
+        let u = u16::from_le_bytes([*b.first()?, *b.get(1)?]);
+        if u == 0 {
+            return Some(String::from_utf16_lossy(&units));
+        }
+        units.push(u);
+        at = at.checked_add(2)?;
+    }
+}
+
+/// The version resource for `name`: a module of the program's, else a builtin DLL's.
+fn version_resource_by_name(ctx: &Context, name: &str) -> Option<Vec<u8>> {
+    module_version_resource(ctx, name).or_else(|| builtin_version_resource(name))
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_BAD_PATHNAME: u32 = 161;
 const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
 
-/// Wine: dlls/kernelbase/version.c GetFileVersionInfoSizeExW: *handle = 0; a NULL name is
-/// ERROR_INVALID_PARAMETER, an empty one ERROR_BAD_PATHNAME; a 32-bit resource's size is
-/// `len * 2 + 4` (room for the A calls' conversions and the "FE2X" signature) with the last
-/// error cleared; no resource is ERROR_RESOURCE_DATA_NOT_FOUND. Wine reads any file on disk;
-/// here only the program's modules and the builtins in BUILTIN_VERSIONS have one (faked there).
-#[win32_derive::dllexport]
-pub fn GetFileVersionInfoSizeA(ctx: &mut Context, lptstrFilename: u32, lpdwHandle: u32) -> u32 {
+fn get_file_version_info_size(
+    ctx: &mut Context,
+    call: &str,
+    name: Option<String>,
+    lpdwHandle: u32,
+) -> u32 {
     if lpdwHandle != 0 && !crate::guest::write_bytes(&mut ctx.memory, lpdwHandle, &[0; 4]) {
-        crate::guest::bad_pointer("GetFileVersionInfoSizeA", lpdwHandle);
+        crate::guest::bad_pointer(call, lpdwHandle);
         return 0;
     }
-    if lptstrFilename == 0 {
+    let Some(name) = name else {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
-    }
-    if ctx.memory.read::<u8>(lptstrFilename) == 0 {
+    };
+    if name.is_empty() {
         crate::kernel32::set_last_error(ERROR_BAD_PATHNAME);
         return 0;
     }
-    match version_resource(ctx, lptstrFilename) {
+    match version_resource_by_name(ctx, &name) {
         Some(r) => {
             crate::kernel32::set_last_error(0);
             (r.len() as u32).wrapping_mul(2).wrapping_add(4)
@@ -155,29 +233,21 @@ pub fn GetFileVersionInfoSizeA(ctx: &mut Context, lptstrFilename: u32, lpdwHandl
     }
 }
 
-/// Wine: dlls/kernelbase/version.c GetFileVersionInfoA (GetFileVersionInfoExW): copies
-/// min(resource size, datasize) bytes; when datasize reaches wLength + 4, "FE2X" goes right
-/// after the resource; the last error is cleared. No resource is ERROR_RESOURCE_DATA_NOT_FOUND.
-#[win32_derive::dllexport]
-pub fn GetFileVersionInfoA(
+fn get_file_version_info(
     ctx: &mut Context,
-    lptstrFilename: u32,
-    _dwHandle: u32,
+    call: &str,
+    name: Option<String>,
     dwLen: u32,
     lpData: u32,
 ) -> bool {
-    let res = if lptstrFilename == 0 {
-        None
-    } else {
-        version_resource(ctx, lptstrFilename)
-    };
+    let res = name.and_then(|n| version_resource_by_name(ctx, &n));
     let Some(r) = res else {
         crate::kernel32::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
         return false;
     };
     let n = r.len().min(dwLen as usize);
     if !crate::guest::write_bytes(&mut ctx.memory, lpData, r.get(..n).unwrap_or(&r)) {
-        crate::guest::bad_pointer("GetFileVersionInfoA", lpData);
+        crate::guest::bad_pointer(call, lpData);
         return false;
     }
     let w_length = u16::from_le_bytes([
@@ -187,11 +257,101 @@ pub fn GetFileVersionInfoA(
     if dwLen >= w_length.wrapping_add(4)
         && !crate::guest::write_bytes(&mut ctx.memory, lpData.wrapping_add(w_length), b"FE2X")
     {
-        crate::guest::bad_pointer("GetFileVersionInfoA", lpData);
+        crate::guest::bad_pointer(call, lpData);
         return false;
     }
     crate::kernel32::set_last_error(0);
     true
+}
+
+/// Wine: dlls/kernelbase/version.c GetFileVersionInfoSizeA
+#[win32_derive::dllexport]
+pub fn GetFileVersionInfoSizeA(ctx: &mut Context, lptstrFilename: u32, lpdwHandle: u32) -> u32 {
+    let name = (lptstrFilename != 0).then(|| ctx.memory.read_str(lptstrFilename));
+    get_file_version_info_size(ctx, "GetFileVersionInfoSizeA", name, lpdwHandle)
+}
+
+/// Wine: dlls/kernelbase/version.c GetFileVersionInfoSizeW
+#[win32_derive::dllexport]
+pub fn GetFileVersionInfoSizeW(ctx: &mut Context, lptstrFilename: u32, lpdwHandle: u32) -> u32 {
+    let name =
+        (lptstrFilename != 0).then(|| read_wide_str(ctx, lptstrFilename).unwrap_or_default());
+    get_file_version_info_size(ctx, "GetFileVersionInfoSizeW", name, lpdwHandle)
+}
+
+/// Wine: dlls/kernelbase/version.c GetFileVersionInfoSizeExA
+#[win32_derive::dllexport]
+pub fn GetFileVersionInfoSizeExA(
+    ctx: &mut Context,
+    _dwFlags: u32,
+    lpcstrFilename: u32,
+    lpdwHandle: u32,
+) -> u32 {
+    GetFileVersionInfoSizeA(ctx, lpcstrFilename, lpdwHandle)
+}
+
+/// Wine: dlls/kernelbase/version.c GetFileVersionInfoSizeExW
+#[win32_derive::dllexport]
+pub fn GetFileVersionInfoSizeExW(
+    ctx: &mut Context,
+    _dwFlags: u32,
+    lpcwstrFilename: u32,
+    lpdwHandle: u32,
+) -> u32 {
+    GetFileVersionInfoSizeW(ctx, lpcwstrFilename, lpdwHandle)
+}
+
+/// Wine: dlls/kernelbase/version.c GetFileVersionInfoA
+#[win32_derive::dllexport]
+pub fn GetFileVersionInfoA(
+    ctx: &mut Context,
+    lptstrFilename: u32,
+    _dwHandle: u32,
+    dwLen: u32,
+    lpData: u32,
+) -> bool {
+    let name = (lptstrFilename != 0).then(|| ctx.memory.read_str(lptstrFilename));
+    get_file_version_info(ctx, "GetFileVersionInfoA", name, dwLen, lpData)
+}
+
+/// Wine: dlls/kernelbase/version.c GetFileVersionInfoW
+#[win32_derive::dllexport]
+pub fn GetFileVersionInfoW(
+    ctx: &mut Context,
+    lptstrFilename: u32,
+    _dwHandle: u32,
+    dwLen: u32,
+    lpData: u32,
+) -> bool {
+    let name =
+        (lptstrFilename != 0).then(|| read_wide_str(ctx, lptstrFilename).unwrap_or_default());
+    get_file_version_info(ctx, "GetFileVersionInfoW", name, dwLen, lpData)
+}
+
+/// Wine: dlls/kernelbase/version.c GetFileVersionInfoExA
+#[win32_derive::dllexport]
+pub fn GetFileVersionInfoExA(
+    ctx: &mut Context,
+    _dwFlags: u32,
+    lpcstrFilename: u32,
+    dwHandle: u32,
+    dwLen: u32,
+    lpData: u32,
+) -> bool {
+    GetFileVersionInfoA(ctx, lpcstrFilename, dwHandle, dwLen, lpData)
+}
+
+/// Wine: dlls/kernelbase/version.c GetFileVersionInfoExW
+#[win32_derive::dllexport]
+pub fn GetFileVersionInfoExW(
+    ctx: &mut Context,
+    _dwFlags: u32,
+    lpcwstrFilename: u32,
+    dwHandle: u32,
+    dwLen: u32,
+    lpData: u32,
+) -> bool {
+    GetFileVersionInfoW(ctx, lpcwstrFilename, dwHandle, dwLen, lpData)
 }
 
 /// One node of a 32-bit version block, at `at` (an offset into `b`): wLength, wValueLength,
@@ -366,6 +526,86 @@ pub fn VerQueryValueA(
     }
     true
 }
+
+/// VerQueryValueW: Unicode variant of VerQueryValueA. Returns direct pointers into the 32-bit
+/// resource block (no ANSI conversion; text lengths are in WCHARs).
+// provenance: wine-informed dlls/kernelbase/version.c VerQueryValueW VersionInfo32_QueryValue
+// Wine: dlls/kernelbase/version.c VerQueryValueW, VersionInfo32_QueryValue
+#[win32_derive::dllexport]
+pub fn VerQueryValueW(
+    ctx: &mut Context,
+    pBlock: u32,
+    lpSubBlock: u32,
+    lplpBuffer: u32,
+    puLen: u32,
+) -> bool {
+    if pBlock == 0 {
+        return false;
+    }
+    let Some(head) = crate::guest::bytes(&ctx.memory, pBlock, 6) else {
+        crate::guest::bad_pointer("VerQueryValueW", pBlock);
+        return false;
+    };
+    if head.get(4).is_some_and(|&c| c >= b' ') {
+        crate::faked::faked!(
+            "version",
+            "VerQueryValueW: 16-bit (NE) version blocks refused"
+        );
+        return false;
+    }
+    let total = u16_at(head, 0).unwrap_or(0) as usize;
+    let Some(b) = crate::guest::bytes(&ctx.memory, pBlock, total).map(<[u8]>::to_vec) else {
+        crate::guest::bad_pointer("VerQueryValueW", pBlock);
+        return false;
+    };
+    let mut path_units = Vec::new();
+    if lpSubBlock != 0 {
+        let mut at = lpSubBlock;
+        while let Some(u) = crate::guest::bytes(&ctx.memory, at, 2)
+            .and_then(|s| Some(u16::from_le_bytes([*s.first()?, *s.get(1)?])))
+        {
+            if u == 0 {
+                break;
+            }
+            path_units.push(u);
+            at = at.wrapping_add(2);
+        }
+    }
+    let Some(mut info) = node(&b, 0) else {
+        return false;
+    };
+    for component in path_units
+        .split(|&c| c == b'\\' as u16)
+        .filter(|c| !c.is_empty())
+    {
+        match find_child(&b, &info, component) {
+            Some(child) => info = child,
+            None => {
+                if puLen != 0 {
+                    ctx.memory.write::<u32>(puLen, 0);
+                }
+                crate::kernel32::set_last_error(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND
+                return false;
+            }
+        }
+    }
+    let value = if info.value >= info.at.saturating_add(info.length) {
+        info.key_end
+    } else {
+        info.value
+    };
+    let ptr = pBlock.wrapping_add(value as u32);
+    let len = info.value_len as u32;
+    ctx.memory.write::<u32>(lplpBuffer, ptr);
+    if puLen != 0 {
+        ctx.memory.write::<u32>(puLen, len);
+    }
+    true
+}
+
+#[cfg(test)]
+#[path = "version_wide_tests.rs"]
+mod wide_tests;
 
 #[cfg(test)]
 mod tests {
