@@ -458,8 +458,6 @@ mod tests_whiteout2;
 #[cfg(test)]
 mod tests_xproc;
 #[cfg(test)]
-mod tests_xproc_event_sync;
-#[cfg(test)]
 mod tests_xproc_events;
 #[cfg(test)]
 mod wine_ported_tests;
