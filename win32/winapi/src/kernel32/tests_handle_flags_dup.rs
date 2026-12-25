@@ -34,6 +34,31 @@ fn handle_flags_persist_protect_close_and_dup_current_process() {
             assert_eq!(ctx.memory.read::<u32>(info), INHERIT);
             assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(dup)));
 
+            // DuplicateHandle(GetCurrentProcess()) with NULL lpTargetHandle succeeds without leaking a selfproc handle.
+            assert!(DuplicateHandle(
+                &mut ctx,
+                0xffff_ffff,
+                0xffff_ffff,
+                0xffff_ffff,
+                0,
+                0,
+                false,
+                2,
+            ));
+            assert!(DuplicateHandle(
+                &mut ctx,
+                0xffff_ffff,
+                0xffff_ffff,
+                0xffff_ffff,
+                out,
+                0,
+                false,
+                2,
+            ));
+            let dup2 = ctx.memory.read::<u32>(out);
+            assert_eq!(dup2, dup + 1);
+            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(dup2)));
+
             // SetHandleInformation persists flags and HANDLE_FLAG_PROTECT_FROM_CLOSE blocks CloseHandle.
             let ev = CreateEventA(
                 &mut ctx,

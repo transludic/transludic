@@ -29,7 +29,9 @@ fn thread_preferred_ui_languages_and_langid() {
     set_last_error(0);
     assert!(!SetThreadPreferredUILanguages(&mut ctx, 0x4 | 0x8, buf, 0));
     assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
-    // Reset with NULL buffer succeeds.
+    // Reset with NULL buffer succeeds and writes *pulNumLanguages = 0 when non-NULL.
+    assert!(SetThreadPreferredUILanguages(&mut ctx, 0x8, 0, count_ptr));
+    assert_eq!(ctx.memory.read::<u32>(count_ptr), 0);
     assert!(SetThreadPreferredUILanguages(&mut ctx, 0x8, 0, 0));
 
     // SetThreadUILanguage / GetThreadUILanguage

@@ -611,7 +611,13 @@ pub(super) fn heap_realloc(
         alloc_failed("HeapReAlloc", heap, flags, bytes);
         return 0;
     }
-    let Some(new_addr) = heap.try_alloc(mem, bytes) else {
+    let padded = heap.is_padded(addr);
+    let new_block = if padded {
+        heap.alloc_padded(mem, bytes)
+    } else {
+        heap.try_alloc(mem, bytes)
+    };
+    let Some(new_addr) = new_block else {
         alloc_failed("HeapReAlloc", heap, flags, bytes);
         return 0;
     };
@@ -639,6 +645,19 @@ pub(super) fn heap_realloc(
         heap.free(mem, new_addr);
         alloc_failed("HeapReAlloc", heap, flags, bytes);
         return 0;
+    }
+    if padded {
+        let old_val_addr = addr.wrapping_add(old_size).wrapping_add(4);
+        let new_val_addr = new_addr.wrapping_add(bytes).wrapping_add(4);
+        let _ = crate::guest::copy(mem, new_val_addr, old_val_addr, 4);
+        let mut map = USER_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = map.remove(&(heap.addr, addr)).unwrap_or(0);
+        let updated = if flags.bits() & HEAP_USER_FLAGS_MASK != 0 {
+            flags.bits() & HEAP_USER_FLAGS_MASK
+        } else {
+            saved
+        };
+        map.insert((heap.addr, new_addr), updated);
     }
     heap.free(mem, addr);
     new_addr

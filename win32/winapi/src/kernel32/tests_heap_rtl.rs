@@ -76,6 +76,25 @@ fn heap_realloc_null_lock_user_info_walk_and_phys_mem() {
             assert_eq!(ctx.memory.read::<u32>(val_out), 0xdead_bee0);
             assert_eq!(ctx.memory.read::<u32>(flags_out), 0x0a00);
 
+            // Moving HeapReAlloc on a HEAP_ADD_USER_INFO block preserves padding, user value, and user flags.
+            let p2 = HeapReAlloc(
+                &mut ctx,
+                heap,
+                HEAP_FLAGS::empty(),
+                crate::Ptr::new(p),
+                0x200,
+            );
+            assert_ne!(p2, 0);
+            assert_ne!(p2, p);
+            ctx.memory.write::<u32>(val_out, 0);
+            ctx.memory.write::<u32>(flags_out, 0);
+            assert!(crate::ntdll::RtlGetUserInfoHeap(
+                &mut ctx, heap, 0, p2, val_out, flags_out
+            ));
+            assert_eq!(ctx.memory.read::<u32>(val_out), 0xdead_bee0);
+            assert_eq!(ctx.memory.read::<u32>(flags_out), 0x0a00);
+            let p = p2;
+
             // RtlWalkHeap sees region + busy block with RTL_HEAP_ENTRY_COMMITTED|BLOCK|BUSY.
             let entry = 0x2100;
             ctx.memory.write::<u32>(entry, 0);

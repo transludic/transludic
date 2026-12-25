@@ -475,15 +475,16 @@ pub fn DuplicateHandle(
     let src = hSourceHandle;
     let (target, counted) = if src == CURRENT_PROCESS_HANDLE {
         // Wine: server/handle.c dup_handle turns GetCurrentProcess() into a real process handle.
+        if lpTargetHandle == 0 {
+            return true;
+        }
         let access = if dwOptions & DUPLICATE_SAME_ACCESS != 0 {
             super::selfproc::PROCESS_ALL_ACCESS
         } else {
             super::selfproc::map_access(dwDesiredAccess)
         };
         let dup = super::selfproc::open(access);
-        if lpTargetHandle != 0
-            && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes())
-        {
+        if !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes()) {
             super::selfproc::close(dup);
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;

@@ -227,7 +227,7 @@ pub fn SetThreadPreferredUILanguages(
             entry.langid = DEFAULT_UI_LANGID;
         }
     }
-    if count != 0 && pulNumLanguages != 0 {
+    if pulNumLanguages != 0 {
         if !crate::guest::write_bytes(&mut ctx.memory, pulNumLanguages, &count.to_le_bytes()) {
             crate::guest::bad_pointer("SetThreadPreferredUILanguages", pulNumLanguages);
             return false;
