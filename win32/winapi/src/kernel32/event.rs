@@ -754,7 +754,17 @@ pub fn close(handle: HANDLE) -> bool {
 /// Detach a last file reference for `CloseHandle`. The caller finishes removing the handle's
 /// metadata before dropping the host file outside `kernel32::STATE` and `WINAPI_GIL`.
 pub(super) fn close_deferred(handle: HANDLE, deferred: &mut Option<Object>) -> bool {
-    let mut k = lock();
+    close_deferred_with(lock(), handle, deferred)
+}
+
+/// Like `close_deferred`, reusing an already-held `kernel32::State` lock (e.g. from `lock_io`)
+/// so no concurrent `DuplicateHandle` can interleave between `take_duplicate` and object removal
+/// (H29).
+pub(super) fn close_deferred_with(
+    mut k: super::Lock,
+    handle: HANDLE,
+    deferred: &mut Option<Object>,
+) -> bool {
     // An alias (OpenMutex & co. with less than all access) goes, and its object loses a reference.
     let handle = k.objects.remove_alias(handle).unwrap_or(handle);
     match k.objects.get_mut(handle) {

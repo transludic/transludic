@@ -1747,9 +1747,35 @@ pub(super) fn finish_nolock_io() {
     }
 }
 
-fn wait_io_clear(h: u32) {
+#[cfg(test)]
+pub(super) static TEST_WAIT_IO_HOOK: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) static TEST_CLOSE_AFTER_DUP_HOOK: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
+    std::sync::Mutex::new(None);
+
+pub(super) fn wait_io_clear(h: u32) {
     let mut g = IO_WAITING.handles.lock().unwrap_or_else(|e| e.into_inner());
-    while g.iter().any(|&(x, _)| x == h) {
+    loop {
+        let mut found = false;
+        for (x, waiting) in g.iter_mut() {
+            if *x == h {
+                *waiting = true;
+                found = true;
+            }
+        }
+        if !found {
+            break;
+        }
+        #[cfg(test)]
+        if let Some(cb) = TEST_WAIT_IO_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            cb();
+        }
         g = IO_WAITING.cv.wait(g).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -2289,16 +2315,25 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     if super::console::close_buffer(raw) || super::selfproc::close(raw) {
         return true; // a CreateConsoleScreenBuffer handle, or OpenProcess of this process
     }
-    // Serialize with any in-flight I/O before testing the duplicate reference count so a close
-    // never races a read or duplicate on this handle (par4-astra d808b3f95).
-    drop(lock_io(raw));
+    // Serialize with any in-flight I/O and hold the `kernel32::State` lock across both the
+    // duplicate check and object detach so a concurrent `DuplicateHandle` cannot slip in between
+    // and lose a reference or leave a stale duplicate entry (H29).
+    let k = lock_io(raw);
     // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes
     // without closing the file until the last one (the MS CRT's _dup/_dup2 close both).
     if take_duplicate(raw) {
         return true;
     }
+    #[cfg(test)]
+    if let Some(cb) = TEST_CLOSE_AFTER_DUP_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        cb();
+    }
     let mut deferred = None;
-    if !super::event::close_deferred(hObject, &mut deferred) {
+    if !super::event::close_deferred_with(k, hObject, &mut deferred) {
         super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     }
