@@ -1072,7 +1072,7 @@ pub fn stack_trail(ctx: &Context) -> Vec<u32> {
 }
 
 #[cfg(test)]
-mod svc_tests;
+pub(crate) mod svc_tests;
 
 #[cfg(test)]
 mod tests_exit;

@@ -512,6 +512,7 @@ pub fn memory_spin(ctx: &mut Context, f: &mut runtime::Cont) {
     let head = Head::of(ctx, *f);
     let mut len = 0;
     for n in 1..=SPIN_CYCLE {
+        ctx.cont_pc = f.1;
         *f = f.0(ctx);
         if IO.get() != io {
             return;
@@ -531,6 +532,7 @@ pub fn memory_spin(ctx: &mut Context, f: &mut runtime::Cont) {
         snap.clear();
         snap.extend_from_slice(mem);
         for _ in 0..len {
+            ctx.cont_pc = f.1;
             *f = f.0(ctx);
             if IO.get() != io {
                 return false;
@@ -548,11 +550,14 @@ pub fn memory_spin(ctx: &mut Context, f: &mut runtime::Cont) {
     stats::count(Stat::Spins);
     WAITS.set(WAITS.get().saturating_add(1));
     // Where (once per loop): the head block's linear address, from the program's block table.
-    let at = ctx
-        .blocks
-        .iter()
-        .find(|(_, g)| *g as usize == f.0 as usize)
-        .map_or(0, |(a, _)| a);
+    let at = if f.1 != 0 {
+        f.1
+    } else {
+        ctx.blocks
+            .iter()
+            .find(|(_, g)| *g as usize == f.0 as usize)
+            .map_or(0, |(a, _)| a)
+    };
     super::info_once(format!(
         "dos idle: memory spin at {:05x} ({len} blocks, cs={:04x}): waits for interrupts",
         at, ctx.cpu.regs.cs

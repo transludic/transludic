@@ -21,6 +21,10 @@ macro_rules! ir_mode_check {
         $crate::ir_mode_check!($abi);
         $crate::ir_mode_check_dos!();
     };
+    // A real-mode DOS module's (includes inline VGA planar guards, so vga_planar is supported).
+    (real $abi:literal) => {
+        $crate::ir_mode_check!($abi);
+    };
     ($abi:literal) => {
         const _: () = assert!(
             $abi == $crate::exit_kind::ABI,
@@ -63,7 +67,7 @@ macro_rules! ir_mode_check_dos {
 ))]
 #[macro_export]
 macro_rules! ir_mode_check {
-    ($(dos)? $($abi:literal)?) => {
+    ($(dos)? $(real)? $($abi:literal)?) => {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR), which don't do what the \
              runtime features guest-fold, null_page_check and tso-atomic add to memory accesses; \

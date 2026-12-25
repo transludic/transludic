@@ -19,7 +19,7 @@
 // provenance: clean IBM VGA Technical Reference (PS/2 Hardware Interface Technical Reference, Video Subsystem)
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Whether guest memory accesses reach the planes (the `vga_planar` feature).
 pub const HOOKED: bool = cfg!(feature = "vga_planar");
@@ -29,7 +29,9 @@ pub const HOOKED: bool = cfg!(feature = "vga_planar");
 pub const WINDOW: u32 = 0xa0000;
 pub const PLANE_SIZE: usize = 0x10000;
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Non-zero while VGA planar mode is active (exported for IR-compiled real-mode DOS loads/stores).
+#[unsafe(export_name = "tcir_vga_planar_active")]
+pub static ACTIVE: AtomicU32 = AtomicU32::new(0);
 /// Byte reads and writes the planes took since `take_counts` (THESEUS_DOS_STATS: the cost).
 static READS: AtomicU64 = AtomicU64::new(0);
 static WRITES: AtomicU64 = AtomicU64::new(0);
@@ -157,7 +159,7 @@ impl Default for Planar {
 /// Whether CPU accesses to the window go to the planes now.
 #[inline(always)]
 pub fn active() -> bool {
-    HOOKED && ACTIVE.load(Ordering::Relaxed)
+    HOOKED && ACTIVE.load(Ordering::Relaxed) != 0
 }
 
 /// Whether `addr` is in the window while the planes are on.
@@ -256,7 +258,8 @@ pub fn set_gc(index: u8, v: u8) {
 /// A & !3, so a chained picture survives the switch both ways. `window` is the 64 KB of plain
 /// memory at A0000h.
 pub fn set_active(on: bool, window: &mut [u8]) {
-    if !HOOKED || on == ACTIVE.load(Ordering::Relaxed) {
+    let want = u32::from(on);
+    if !HOOKED || want == ACTIVE.load(Ordering::Relaxed) {
         return;
     }
     with(|st| {
@@ -271,7 +274,7 @@ pub fn set_active(on: bool, window: &mut [u8]) {
             }
         }
     });
-    ACTIVE.store(on, Ordering::Relaxed);
+    ACTIVE.store(want, Ordering::Relaxed);
 }
 
 /// A copy of the four planes (to compose the frame shown).

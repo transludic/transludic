@@ -98,3 +98,16 @@ pub fn run_real(
         "real-mode code at {cs:04x}:{ip:04x}: built without the interpreter (feature `interp`)"
     ))
 }
+
+pub fn run_real_miss(
+    _: &mut Context,
+    cs: u16,
+    ip: u16,
+    _: &dyn Fn(&Context, u16, u16) -> bool,
+    _: &mut dyn RealHost,
+    _: u64,
+) -> Result<(u16, u16), String> {
+    Err(format!(
+        "real-mode code at {cs:04x}:{ip:04x}: built without the interpreter (feature `interp`)"
+    ))
+}

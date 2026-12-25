@@ -463,6 +463,8 @@ impl Context {
         let mut cache = self.cache.borrow_mut();
         let cont = if let Some(b) = self.find_block(addr) {
             Cont(b, 0)
+        } else if self.cpu.real_mode && self.find_func(addr).is_some() {
+            Cont(Context::enter_real, addr)
         } else if self.find_func(addr).is_some() || self.copied_code(addr).is_some() {
             Cont(Context::enter_func, addr)
         } else if crate::interp::accepts(self, addr) {
@@ -610,6 +612,63 @@ impl Context {
             Some(Target::Builtin(b)) => self.run_builtin(b),
             None => self.dispatch_slow(pc),
         }
+    }
+
+    /// Real-mode IR dispatch: enter the translated real-mode function containing `pc`, without
+    /// 32-bit thunk following or stdcall builtin calling. If `pc` is not a compiled head (e.g.
+    /// jumped into dynamically written/modified 16-bit code), step in the real-mode interpreter
+    /// until a compiled head or BIOS block is reached.
+    #[inline(always)]
+    pub fn dispatch_real(&mut self, pc: u32) -> u32 {
+        let slot = self.func_cache[func_slot(pc)];
+        if slot.pc == pc
+            && let Some(Target::Func(f, entry)) = slot.target()
+        {
+            return f(self, entry);
+        }
+        self.dispatch_real_slow(pc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dispatch_real_slow(&mut self, pc: u32) -> u32 {
+        if let Some(FuncEntry::Rust(f)) = self.find_func(pc) {
+            self.func_cache[func_slot(pc)] =
+                FuncCacheSlot::from_pair(pc, Some(Target::Func(f, pc)));
+            return f(self, pc);
+        }
+        if self.find_block(pc).is_some() {
+            return pc;
+        }
+        if pc != 0 && cfg!(feature = "interp") {
+            return crate::tcir_real::miss_linear(self, pc);
+        }
+        self.dump();
+        crate::log_missing_addr(pc);
+        crate::note_failure("unknown-addr", pc);
+        panic!(
+            "real-mode jmp to unknown addr {pc:#x}; \
+            re-run tc with --entry-points-file (see THESEUS_MISSING_ADDRS)"
+        );
+    }
+
+    /// Resolve a linear real-mode target address to its next continuation (BIOS/return block,
+    /// real-mode IR function, or SMC/interpreter miss handback).
+    #[inline(always)]
+    pub fn indirect_real(&mut self, mut addr: u32) -> Cont {
+        if addr != 0
+            && let Some(cont) = self.cache.borrow_mut().get(addr)
+        {
+            return cont;
+        }
+        if addr != 0
+            && self.find_block(addr).is_none()
+            && self.find_func(addr).is_none()
+            && cfg!(feature = "interp")
+        {
+            addr = crate::tcir_real::miss_linear(self, addr);
+        }
+        self.indirect_miss(addr, move || format!("{addr:#x}"))
     }
 
     /// `dispatch` for exits translated code rarely takes (an entry point or jump target it
