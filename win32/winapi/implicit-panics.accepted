@@ -1362,7 +1362,6 @@ heap.rs::pool_stats::unwrap::POOL.lock().unwrap() 1
 heap.rs::pool_take::arith::r.end-r.start 2
 heap.rs::pool_take::index::pool[i] 3
 heap.rs::pool_take::unwrap::POOL.lock().unwrap() 1
-heap/owner.rs::Shell::lock::unwrap::self.slot.lock().expect("aheapwhoselockapanicpoisoned") 1 # fail-stop: a panic under a Heap* call may leave the heap half written; kernel32's state lock stops the same way (review heap-2977 M3)
 hookbench.rs::bench::arith::((k+1)*CHUNK) 1
 hookbench.rs::bench::arith::(v.len()-1)*q/100 1
 hookbench.rs::bench::arith::chunks.len()*CHUNK/1024 1
@@ -1489,10 +1488,6 @@ kernel32/apc.rs::overlapped_offset::arith::overlapped+12 1
 kernel32/apc.rs::overlapped_offset::arith::overlapped+8 1
 kernel32/apc.rs::queue::unwrap::QUEUE.lock().unwrap() 1
 kernel32/apc.rs::run_apcs::unwrap::QUEUE.lock().unwrap() 1
-kernel32/dll.rs::Exports::module::arith::self.modules.len()-1 1 # right after self.modules.push
-kernel32/dll.rs::Exports::module::index::self.modules[index] 1 # index from position() or just-pushed len()-1
-kernel32/dll.rs::Exports::module_handle::arith::MODULE_HANDLE_BASE+indexasu32 1
-kernel32/dll.rs::Exports::module_of_address::arith::MODULE_HANDLE_BASE+indexasu32 1 # index into loaded builtin DLL list (< 100 entries)
 kernel32/dll.rs::GetModuleFileNameA::arith::lpFilename.addr+iasu32 1
 kernel32/dll.rs::GetModuleFileNameW::arith::lpFilename.addr+2*iasu32 1
 kernel32/dll.rs::copy_module_path::arith::sizeasusize-1 1
@@ -1511,30 +1506,6 @@ kernel32/event.rs::named::arith::*refs+=1 1
 kernel32/event.rs::thread_ended::arith::t.refs-=1 1
 kernel32/event.rs::try_claim::arith::m.count+=1 1
 kernel32/event.rs::try_claim::arith::sem.count-=1 1
-kernel32/export_table.rs::ModuleExports::find::arith::(lo+hi)/2 1 # binary search over static compile-time export table (lo < hi <= ends.len())
-kernel32/export_table.rs::ModuleExports::find::arith::mid+1 1 # binary search over static compile-time export table (mid < hi)
-kernel32/export_table.rs::ModuleExports::find::index::self.ends[mid] 1 # binary search invariant lo <= mid < hi <= self.ends.len()
-kernel32/export_table.rs::ModuleExports::name::index::self.ends[before] 1 # i < ends.len(), before = i - 1
-kernel32/export_table.rs::ModuleExports::name::index::self.ends[i] 1 # called from find() with i = mid < ends.len()
-kernel32/export_table.rs::ModuleExports::name::str-slice::self.names[startasusize..self.ends[i].0asusize] 1 # offsets built at compile time by module_exports! from UTF-8 str lengths
-kernel32/export_table.rs::before::arith::i+=1 1 # compile-time const fn (module_exports!)
-kernel32/export_table.rs::before::index::a[i] 2 # compile-time const fn, guarded by i < a.len() && i < b.len()
-kernel32/export_table.rs::before::index::b[i] 2 # compile-time const fn, guarded by i < a.len() && i < b.len()
-kernel32/export_table.rs::ends::arith::at+=exports[i].0.len() 1 # compile-time const fn (module_exports!)
-kernel32/export_table.rs::ends::arith::i+=1 1 # compile-time const fn (module_exports!)
-kernel32/export_table.rs::ends::index::ends[i] 1 # compile-time const fn, guarded by i < N
-kernel32/export_table.rs::ends::index::exports[i] 2 # compile-time const fn, guarded by i < N == exports.len()
-kernel32/export_table.rs::names::arith::at+=1 1 # compile-time const fn (module_exports!)
-kernel32/export_table.rs::names::arith::i+=1 1 # compile-time const fn (module_exports!)
-kernel32/export_table.rs::names::arith::j+=1 1 # compile-time const fn (module_exports!)
-kernel32/export_table.rs::names::index::exports[i] 1 # compile-time const fn, guarded by i < exports.len()
-kernel32/export_table.rs::names::index::name[j] 1 # compile-time const fn, guarded by j < name.len()
-kernel32/export_table.rs::names::index::names[at] 1 # compile-time const fn, LEN == sum of name lengths
-kernel32/export_table.rs::names_len::arith::i+=1 1 # compile-time const fn (module_exports!)
-kernel32/export_table.rs::names_len::arith::i-1 1 # compile-time const fn, guarded by i != 0
-kernel32/export_table.rs::names_len::arith::len+=exports[i].0.len() 1 # compile-time const fn (module_exports!)
-kernel32/export_table.rs::names_len::index::exports[i-1] 1 # compile-time const fn, guarded by i != 0 && i < exports.len()
-kernel32/export_table.rs::names_len::index::exports[i] 2 # compile-time const fn, guarded by i < exports.len()
 kernel32/extra.rs::GetComputerNameW::arith::name.len()asu32+1 2
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::b'A'+i 1
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::out.len()asu32+1 2

@@ -495,11 +495,6 @@ flat/vga.rs::flush_log::unwrap::CONSOLE.lock().unwrap() 1  # a poisoned lock: a 
 flat/vga.rs::ppm::arith::pasusize*4 1  # baseline
 flat/vga.rs::ppm::slice::palette[pasusize*4..][..3] 1  # p is a u8 index into a 256-entry RGBA palette
 flat/vga.rs::vesa_available::arith::(LFB_BASE+VRAM)asu64+0x10_0000 1  # baseline
-lib.rs::-::arith::n+=1 1  # compile-time const BIOS table builder (0..256)
-lib.rs::-::arith::n/16 1  # compile-time const BIOS table builder (0..256)
-lib.rs::-::arith::segasu32*16+ofsasu32 1  # compile-time const BIOS table builder (u16 seg/ofs)
-lib.rs::-::index::BIOS_STUBS[n/16][n%16] 1  # compile-time const BIOS table builder (0..256 into [16][16])
-lib.rs::-::index::rows[n] 1  # compile-time const BIOS table builder (n < 256)
 lib.rs::PSP::set_args::index::self.args[args.len()] 1  # baseline
 lib.rs::PSP::set_args::slice::args.as_bytes()[..args.len().min(0x7e)] 1  # the command tail is cut to 126 (0x7e) bytes first; fixed PSP/ENV addresses in low memory
 lib.rs::PSP::set_args::slice::self.args[..args.len()] 1  # the command tail is cut to 126 (0x7e) bytes first; fixed PSP/ENV addresses in low memory

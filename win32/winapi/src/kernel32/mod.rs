@@ -32,6 +32,8 @@ mod env;
 mod event;
 mod expand_env_wine;
 pub mod export_table;
+#[cfg(test)]
+mod export_table_tests;
 mod extra;
 mod file;
 mod find_short_wine;

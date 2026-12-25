@@ -98,10 +98,9 @@ impl Shell {
         );
         // A panic under a Heap* call may leave the free list or a header half written: fail-stop,
         // as kernel32's state lock does, rather than let other threads allocate from it.
-        let slot = self
-            .slot
-            .lock()
-            .expect("a heap whose lock a panic poisoned");
+        let slot = self.slot.lock();
+        assert!(slot.is_ok(), "a heap whose lock a panic poisoned");
+        let slot = slot.unwrap_or_else(PoisonError::into_inner);
         #[cfg(debug_assertions)]
         self.holder.store(thread_mark(), Ordering::Relaxed);
         Guard {
