@@ -32,12 +32,16 @@ for a in "$@"; do [ "$p" = --manifest ] && cp "$a" '${tmp}/moved.txt'; p=$a; don
 exec '${binaryen}/wasm-split' "$@"
 `);
 chmodSync(tool, 0o755);
-symlinkSync(join(binaryen, "wasm-opt"), join(tmp, "wasm-opt"));
+const optTool = join(tmp, "wasm-opt"); // (the script takes the one beside wasm-split)
+symlinkSync(join(binaryen, "wasm-opt"), optTool);
 
-// A module of functions: a name (a function like no other), or [name, body, exported as].
-function wasm(functions, table = []) {
-  const id = (n) => `$"${n}"`;
-  const text = functions.map((f, i) => {
+// A module of functions: a name (a function like no other), or [name, body, exported as]; a name of null is a
+// function without one, and a number stands for the function at that index. Beside them (`calls`)
+// one of the program's own with a call, which every program has.
+const MAIN_LOOP = ["main_loop", '(if (result i32) (local.get 0) (then (call $"main_loop" (i32.load (local.get 0)))) (else (i32.const 7)))', "loop"];
+function wasm(functions, table = [], calls = true) {
+  const id = (n) => (n === null ? "" : typeof n === "number" ? n : `$"${n.replaceAll('"', "\\22")}"`);
+  const text = [...functions, ...(calls ? [MAIN_LOOP] : [])].map((f, i) => {
     const [name, body, out] = Array.isArray(f) ? f : [f];
     return `(func ${id(name)} ${out ? `(export "${out}")` : ""} (param i32) (result i32) ${body ?? `(i32.add (local.get 0) (i32.const ${1000 + i}))`})`;
   });
@@ -50,9 +54,9 @@ ${text.join("\n")})`);
 
 const PATTERN = patternOf("dxd_prog");
 const COLD = String.raw`(?:${PATTERN})|(?:dxd_\w+\[[0-9a-f]+\]::generated::(cold)_\d+::)`;
-function split(functions, { pattern = PATTERN, args = [], table = [], opt = null } = {}) {
+function split(functions, { pattern = PATTERN, args = [], table = [], opt = null, calls = true, ownOpt = null } = {}) {
   const path = join(tmp, "dxd_prog_bg.wasm");
-  wasm(functions, table);
+  wasm(functions, table, calls);
   if (opt !== null) sh('"$1/wasm-opt" -all -Oz -g $3 -o "$2" "$2"', binaryen, path, opt);
   rmSync(join(tmp, "moved.txt"), { force: true });
   rmSync(join(tmp, "dxd_prog.split.json"), { force: true });
@@ -139,6 +143,39 @@ try {
   assert.match(r.out, /ipdrv.*\(ipdrv\) -> x87_slow_10201000_b0_x871 \(softdrv\)/);
   r = split([[theirs, body(3)], [soft[0], twice(theirs)], [soft[1], twice(theirs)], core[0]]);
   assert.equal(r.rc, 0, r.out);
+
+  // A name with quotes in it, which newer versions of Binaryen print as they are.
+  const quoted = '<fn as extern "C">::call';
+  r = split([core[0], ...soft, [quoted, twice(soft[0])]]);
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /<fn as extern "C">::call \(the program\) -> dxd_softdrv/);
+  assert.ok(!r.json);
+  // A call the script can't read, and a graph without calls: nothing was checked, so the build fails.
+  rmSync(optTool);
+  writeFileSync(optTool, `#!/bin/bash\necho '  "a" -> "b"; // call'; echo '  "a -> b"; // call'\n`);
+  chmodSync(optTool, 0o755);
+  r = split([core[0], ...soft]);
+  rmSync(optTool);
+  symlinkSync(join(binaryen, "wasm-opt"), optTool);
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /can't read this call in Binaryen's call graph: "a -> b"; \/\/ call/);
+  assert.ok(!r.json);
+  r = split([core[0], ...soft], { calls: false });
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /no call in Binaryen's call graph/);
+  assert.ok(!r.json);
+
+  // A function without a name goes with its only callers, unless the program's table has it: then it stays
+  // where a call through the table finds it before the DLL's module is loaded.
+  const nameless = [[null, body(3)], [soft[0], "(call 0 (local.get 0))"], core[0]];
+  r = split(nameless);
+  assert.equal(r.rc, 0, r.out);
+  assert.deepEqual(r.moved, { softdrv: [soft[0], "0"] });
+  r = split(nameless, { table: [0, soft[0]] });
+  assert.equal(r.rc, 0, r.out);
+  assert.deepEqual(r.moved, { softdrv: [soft[0]] });
+  const alone = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(join(tmp, "dxd_prog_bg.wasm"))));
+  assert.equal(alone.exports.table.get(1)(9), f(9, 3));
 
   // The same through the table alone: the program's code-map entry of a function that no one calls directly.
   const leaves = [[soft[0], body(3)], [core[0], body(3)], [soft[1], body(4)], ...ip];

@@ -222,6 +222,10 @@ for package in $packages; do
     cold_dirs=$(python3 -I -c 'import os, sys, tomllib
 for m in tomllib.load(open(sys.argv[1], "rb"))["workspace"].get("members", []):
     print(os.path.join(os.path.dirname(sys.argv[1]), m))' "${found[0]:-Cargo.toml}")
+    if [[ -z $cold_dirs ]]; then
+        echo "build-wasm.sh: $file: no members found in ${found[0]:-Cargo.toml}" >&2
+        exit 1
+    fi
     for d in $cold_dirs; do
         if [[ -f $d/cold.funcs ]] && grep -qs "^name = \"${file%_prog}_" "$d/Cargo.toml"; then
             cold_list=$(realpath -m "$target_dir")/$file.cold.funcs

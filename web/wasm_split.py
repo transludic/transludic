@@ -21,7 +21,8 @@ the pattern's first group, e.g. 'hbm_(m\\d\\d|hideout)\\[[0-9a-f]+\\]::generated
 runs at startup). In tc's IR mode that function is only a wrapper, and the code is in LLVM's
 functions, whose names have no crate: t_10d1000, tcc_10d1000, x87_slow_10d1000_b0_x871. Those go
 where the wrapper at their address goes (ir_functions). A function without a name (LLVM's merging
-of identical functions puts the body they share in one) goes where all its callers go. A pattern
+of identical functions puts the body they share in one) goes where all its callers go, unless the
+program's table has it. A pattern
 that matches nothing fails the build: the page would then compile every DLL's code at start, which
 is what it's there to prevent.
 
@@ -168,20 +169,32 @@ def short_hash(data):
 
 def call_graph(path, opt):
     """The direct calls in a module, (caller, callee) by name, from Binaryen (wasm-opt
-    --print-call-graph). A function without a name is called by its index, as wasm-split does."""
+    --print-call-graph). A function without a name is called by its index, as wasm-split does.
+    Fails at a call it can't read, and where there is none: such a module would pass unchecked."""
     graph = subprocess.run([opt, *FEATURES, path, "--print-call-graph", "-o", os.devnull],
                            check=True, capture_output=True, text=True).stdout
     plain = lambda n: re.sub(r"\\([0-9a-f]{2})", lambda m: chr(int(m[1], 16)), n)
-    return [(plain(m[1]), plain(m[2]))
-            for m in re.finditer(r'^\s*"([^"]*)" -> "([^"]*)"; // call$', graph, re.M)]
+    calls = []
+    for line in graph.split("\n"):
+        if not line.rstrip().endswith("// call"):
+            continue
+        # (Newer versions print a name's quotes as they are: <fn as extern "C">::call.)
+        m = re.fullmatch(r'\s*"(.+)" -> "(.+)"; // call\s*', line)
+        if not m or line.count('" -> "') != 1:
+            sys.exit(f"{path}: can't read this call in Binaryen's call graph: {line.strip()}")
+        calls.append((plain(m[1]), plain(m[2])))
+    if not calls:
+        sys.exit(f"{path}: no call in Binaryen's call graph: the calls between the modules can't be checked")
+    return calls
 
 
-def place_unnamed(calls, group_of):
+def place_unnamed(calls, group_of, in_table):
     """Add the functions without a name to group_of that only one module's functions call (or other
-    such functions that go there)."""
+    such functions that go there). Not those in the program's table (in_table, by index): anything
+    can call them there, before that module is loaded too."""
     callers = {}
     for a, b in calls:
-        if b.isdigit() and a != b:
+        if b.isdigit() and a != b and int(b) not in in_table:
             callers.setdefault(b, set()).add(a)
     while True:
         new = {}
@@ -239,7 +252,7 @@ def main():
         print(f"{path}: {len(lost)} functions named by an address outside the translated code stay in "
               f"the program's module: {', '.join(lost[:5])}", file=sys.stderr)
     calls = call_graph(path, opt)
-    place_unnamed(calls, group_of)
+    place_unnamed(calls, group_of, set(table_functions(data)))
     check_calls(path, calls, group_of)
     groups = {}
     for n, mod in group_of.items():
