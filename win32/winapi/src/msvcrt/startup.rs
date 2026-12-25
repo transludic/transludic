@@ -16,21 +16,12 @@ use crate::kernel32;
 /// arguments; quotes group and aren't kept; 2n backslashes before a quote are n backslashes
 /// (and the quote groups), 2n+1 are n and a literal quote; other backslashes are literal;
 /// inside quotes a doubled quote is a literal quote.
-pub(super) fn args(ctx: &mut Context) -> (u32, u32) {
-    {
-        let st = state();
-        if let (Some(&argc), Some(&argv)) = (st.blocks.get("argc"), st.blocks.get("argv")) {
-            return (argc, argv);
-        }
-    }
-    let cmd = {
-        let addr = kernel32::lock().command_line.command_line_8;
-        ctx.memory.read_cstr(addr).to_vec()
-    };
-    let mut list: Vec<Vec<u8>> = Vec::new();
-    let mut arg: Option<Vec<u8>> = None; // the argument being built, if one has started
+/// Parse the command line into `(bytes, was_quoted)` entries per Microsoft's C runtime rules.
+fn parse_cmdline(cmd: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let mut list: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut arg: Option<(Vec<u8>, bool)> = None;
     let mut quoted = false;
-    let mut rest = cmd.as_slice();
+    let mut rest = cmd;
     while let Some((&c, tail)) = rest.split_first() {
         rest = tail;
         match c {
@@ -40,42 +31,130 @@ pub(super) fn args(ctx: &mut Context) -> (u32, u32) {
                 }
             }
             b'\\' => {
-                let run = 1 + rest.iter().take_while(|&&b| b == b'\\').count();
-                rest = &rest[run - 1..];
-                let a = arg.get_or_insert_with(Vec::new);
+                let extra = rest.iter().take_while(|&&b| b == b'\\').count();
+                let run = 1usize.saturating_add(extra);
+                rest = rest.get(extra..).unwrap_or(&[]);
+                let (a, _) = arg.get_or_insert_with(|| (Vec::new(), false));
                 if rest.first() == Some(&b'"') {
-                    a.extend(std::iter::repeat_n(b'\\', run / 2));
-                    if run % 2 == 1 {
+                    a.extend(std::iter::repeat_n(b'\\', run >> 1));
+                    if run & 1 == 1 {
                         a.push(b'"');
-                        rest = &rest[1..];
+                        rest = rest.get(1..).unwrap_or(&[]);
                     }
                 } else {
                     a.extend(std::iter::repeat_n(b'\\', run));
                 }
             }
             b'"' => {
-                let a = arg.get_or_insert_with(Vec::new);
+                let (a, had_quote) = arg.get_or_insert_with(|| (Vec::new(), false));
+                *had_quote = true;
                 if quoted && rest.first() == Some(&b'"') {
                     a.push(b'"');
-                    rest = &rest[1..];
+                    rest = rest.get(1..).unwrap_or(&[]);
                 } else {
                     quoted = !quoted;
                 }
             }
-            _ => arg.get_or_insert_with(Vec::new).push(c),
+            _ => arg.get_or_insert_with(|| (Vec::new(), false)).0.push(c),
         }
     }
     list.extend(arg);
+    list
+}
+
+/// Expand unquoted wildcard arguments (after argv[0]) against the guest filesystem when
+/// `doWildCard` is requested in __getmainargs/__wgetmainargs.
+// C / MSDN: Expanding Wildcard Arguments
+// Wine: dlls/msvcrt/data.c expand_argument
+fn expand_wildcard_arg(arg: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if !arg.iter().any(|&b| b == b'*' || b == b'?') {
+        return None;
+    }
+    let split = arg
+        .iter()
+        .rposition(|&b| b == b'\\' || b == b'/')
+        .map_or(0, |i| i.saturating_add(1));
+    let prefix = arg.get(..split).unwrap_or(&[]);
+    // Wildcards in directory components are not expanded (data.c:162 `%s*\*`).
+    if prefix.iter().any(|&b| b == b'*' || b == b'?') {
+        return None;
+    }
+    let pattern: String = arg
+        .iter()
+        .map(|&b| char::from_u32(u32::from(kernel32::cp1252_to_unicode(b))).unwrap_or('?'))
+        .collect();
+    let matches: Vec<Vec<u8>> = kernel32::find_entries(&pattern)
+        .into_iter()
+        .filter(|e| e.name != "." && e.name != "..")
+        .map(|e| {
+            let mut out = Vec::with_capacity(prefix.len().saturating_add(e.name.len()));
+            out.extend_from_slice(prefix);
+            out.extend(e.name.chars().map(|c| {
+                u16::try_from(c as u32)
+                    .ok()
+                    .and_then(kernel32::unicode_to_cp1252)
+                    .unwrap_or(b'?')
+            }));
+            out
+        })
+        .collect();
+    (!matches.is_empty()).then_some(matches)
+}
+
+fn build_args(ctx: &mut Context, expand_wildcards: bool) -> (u32, u32) {
+    let cmd = {
+        let addr = kernel32::lock().command_line.command_line_8;
+        ctx.memory.read_cstr(addr).to_vec()
+    };
+    let parsed = parse_cmdline(&cmd);
+    let mut list: Vec<Vec<u8>> = Vec::with_capacity(parsed.len());
+    for (idx, (a, had_quote)) in parsed.into_iter().enumerate() {
+        if expand_wildcards
+            && idx > 0
+            && !had_quote
+            && let Some(expanded) = expand_wildcard_arg(&a)
+        {
+            list.extend(expanded);
+        } else {
+            list.push(a);
+        }
+    }
     let ps = ptr_size(ctx);
-    let arr = galloc(ctx, ps * (list.len() as u32 + 1));
+    let arr = galloc(
+        ctx,
+        ps.saturating_mul((list.len() as u32).saturating_add(1)),
+    );
     for (k, a) in list.iter().enumerate() {
         let s = gstr(ctx, a);
-        write_ptr(ctx, arr + ps * k as u32, s);
+        write_ptr(ctx, arr.wrapping_add(ps.saturating_mul(k as u32)), s);
     }
-    let mut st = state();
-    st.blocks.insert("argv", arr);
-    st.blocks.insert("argc", list.len() as u32);
-    (list.len() as u32, arr)
+    let count = list.len() as u32;
+    let (argc_var, argv_var) = {
+        let mut st = state();
+        st.blocks.insert("argv", arr);
+        st.blocks.insert("argc", count);
+        (
+            st.blocks.get("__argc").copied(),
+            st.blocks.get("__argv").copied(),
+        )
+    };
+    if let Some(a) = argc_var {
+        ctx.memory.write::<u32>(a, count);
+    }
+    if let Some(a) = argv_var {
+        write_ptr(ctx, a, arr);
+    }
+    (count, arr)
+}
+
+pub(super) fn args(ctx: &mut Context) -> (u32, u32) {
+    {
+        let st = state();
+        if let (Some(&argc), Some(&argv)) = (st.blocks.get("argc"), st.blocks.get("argv")) {
+            return (argc, argv);
+        }
+    }
+    build_args(ctx, false)
 }
 
 /// MinGW's and MSVC's startup code: argc, argv and the environment for main().
@@ -86,10 +165,10 @@ pub fn __getmainargs(
     argc: u32,
     argv: u32,
     envp: u32,
-    _expand_wildcards: i32,
+    expand_wildcards: i32,
     _startupinfo: u32,
 ) -> i32 {
-    let (n, arr) = args(ctx);
+    let (n, arr) = build_args(ctx, expand_wildcards != 0);
     ctx.memory.write::<u32>(argc, n);
     write_ptr(ctx, argv, arr);
     // Wine: dlls/msvcrt/data.c __getmainargs: *envp = _environ (as it is now, not __initenv).
@@ -110,38 +189,33 @@ pub fn __wgetmainargs(
     argc: u32,
     wargv: u32,
     wenvp: u32,
-    _expand_wildcards: i32,
+    expand_wildcards: i32,
     _startupinfo: u32,
 ) -> i32 {
-    let (n, arr) = args(ctx);
+    let (n, arr) = build_args(ctx, expand_wildcards != 0);
     ctx.memory.write::<u32>(argc, n);
     let ps = ptr_size(ctx);
-    let wide = block(
-        ctx,
-        "__wargv",
-        ps.wrapping_mul(n.saturating_add(1)),
-        |ctx, list| {
-            for i in 0..n {
-                let a = read_ptr(ctx, arr.wrapping_add(ps.wrapping_mul(i)));
-                let units: Vec<u16> = ctx
-                    .memory
-                    .read_cstr(a)
-                    .iter()
-                    .map(|&b| kernel32::cp1252_to_unicode(b))
-                    .chain(std::iter::once(0))
-                    .collect();
-                let w = galloc(
-                    ctx,
-                    u32::try_from(units.len()).unwrap_or(0).saturating_mul(2),
-                );
-                for (k, &u) in units.iter().enumerate() {
-                    ctx.memory
-                        .write::<u16>(w.wrapping_add((k as u32).wrapping_mul(2)), u);
-                }
-                write_ptr(ctx, list.wrapping_add(ps.wrapping_mul(i)), w);
-            }
-        },
-    );
+    let wide = galloc(ctx, ps.saturating_mul(n.saturating_add(1)));
+    for i in 0..n {
+        let a = read_ptr(ctx, arr.wrapping_add(ps.saturating_mul(i)));
+        let units: Vec<u16> = ctx
+            .memory
+            .read_cstr(a)
+            .iter()
+            .map(|&b| kernel32::cp1252_to_unicode(b))
+            .chain(std::iter::once(0))
+            .collect();
+        let w = galloc(
+            ctx,
+            u32::try_from(units.len()).unwrap_or(0).saturating_mul(2),
+        );
+        for (k, &u) in units.iter().enumerate() {
+            ctx.memory
+                .write::<u16>(w.wrapping_add((k as u32).wrapping_mul(2)), u);
+        }
+        write_ptr(ctx, wide.wrapping_add(ps.saturating_mul(i)), w);
+    }
+    state().blocks.insert("__wargv", wide);
     write_ptr(ctx, wargv, wide);
     let env = super::environ::wenviron_now(ctx);
     write_ptr(ctx, wenvp, env);
@@ -519,9 +593,9 @@ pub fn signal(_ctx: &mut Context, sig: i32, handler: u32) -> u32 {
 /// The C runtime's exception filter (Wine: dlls/msvcrt/except.c msvcrt_exception_filter): an
 /// access violation, a floating-point exception or an illegal instruction goes to the
 /// program's SIGSEGV, SIGFPE or SIGILL handler, if it set one (reset to SIG_DFL first; SIGFPE's
-/// gets the _FPE_ code too), and execution continues (EXCEPTION_CONTINUE_EXECUTION, -1);
-/// SIG_IGN continues without a call; otherwise EXCEPTION_CONTINUE_SEARCH (0). (Wine also points
-/// _pxcptinfoptrs at the exception for the handler's duration; not here.)
+/// gets the _FPE_ code too), with *__pxcptinfoptrs() pointing at `ptrs` for the handler's
+/// duration (restored afterward), and execution continues (EXCEPTION_CONTINUE_EXECUTION, -1);
+/// SIG_IGN continues without a call; otherwise EXCEPTION_CONTINUE_SEARCH (0).
 // provenance: wine-port dlls/msvcrt/except.c msvcrt_exception_filter (LGPL-2.1-or-later)
 pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
     const CONTINUE_SEARCH: i32 = 0;
@@ -552,10 +626,14 @@ pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
         SIG_IGN => CONTINUE_EXECUTION,
         f => {
             state().signals.insert(sig, SIG_DFL);
+            let slot = super::tls(ctx).wrapping_add(super::Tls::XCPTINFO);
+            let prev = read_ptr(ctx, slot);
+            write_ptr(ctx, slot, ptrs);
             match fpe {
                 Some(fpe) => call_cdecl(ctx, f, &[sig as u32, fpe]),
                 None => call_cdecl(ctx, f, &[sig as u32]),
             };
+            write_ptr(ctx, slot, prev);
             CONTINUE_EXECUTION
         }
     }
@@ -565,6 +643,14 @@ pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
 /// action: _exit(3).
 // Wine: dlls/msvcrt/except.c raise: an unknown signal is -1; SIG_DFL is _exit(3); otherwise the
 // handler is reset to SIG_DFL (SIGFPE included) and called, SIGFPE's with _FPE_EXPLICITGEN.
+/// __pxcptinfoptrs: returns pointer to the thread's current EXCEPTION_POINTERS* slot.
+// C / MSDN: __pxcptinfoptrs (msvcrt tests signal.c:29-74)
+#[win32_derive::dllexport(cdecl)]
+pub fn __pxcptinfoptrs(ctx: &mut Context) -> u32 {
+    super::tls(ctx).wrapping_add(super::Tls::XCPTINFO)
+}
+
+// Wine: dlls/msvcrt/except.c raise
 #[win32_derive::dllexport(cdecl)]
 pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
     if !valid_signal(sig) {
@@ -576,10 +662,25 @@ pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
         SIG_DFL => _exit(ctx, 3),
         f => {
             state().signals.insert(sig, SIG_DFL);
+            // Exception-related signals (SIGFPE, SIGILL, SIGSEGV) temporarily clear
+            // *__pxcptinfoptrs() to NULL while running an explicit raise() handler and
+            // restore it afterward (msvcrt tests signal.c:34, 65).
+            let clear_xcpt = matches!(sig, SIGFPE | SIGILL | SIGSEGV);
+            let slot = super::tls(ctx).wrapping_add(super::Tls::XCPTINFO);
+            let saved = if clear_xcpt {
+                let prev = read_ptr(ctx, slot);
+                write_ptr(ctx, slot, 0);
+                Some(prev)
+            } else {
+                None
+            };
             if sig == SIGFPE {
                 call_cdecl(ctx, f, &[sig as u32, 0x8c]); // _FPE_EXPLICITGEN (issue 0916)
             } else {
                 call_cdecl(ctx, f, &[sig as u32]);
+            }
+            if let Some(prev) = saved {
+                write_ptr(ctx, slot, prev);
             }
         }
     }

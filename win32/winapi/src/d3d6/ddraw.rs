@@ -107,8 +107,13 @@ fn enum_modes(ctx: &mut Context, filter: u32, context: u32, cb: u32, size: u32) 
     heap_free(ctx, desc);
 }
 
-/// QueryInterface of the DirectDraw object (either interface).
+/// QueryInterface of the DirectDraw object (any IDirectDraw* interface).
+// Wine: dlls/ddraw/ddraw.c ddraw7_QueryInterface
 fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+    if riid == 0 {
+        out_ptr(ctx, ppv, 0);
+        return DDERR_INVALIDPARAMS;
+    }
     let want = iid(ctx, riid);
     let (dd1, dd4) = {
         let st = lock();
@@ -116,7 +121,22 @@ fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     };
     let out = match want {
         IID_IUNKNOWN | IID_IDIRECTDRAW => dd1,
+        IID_IDIRECTDRAW2 => {
+            let have = lock().ddraw2;
+            if have != 0 {
+                have
+            } else {
+                let p = IDirectDraw4::new(ctx);
+                let mut st = lock();
+                st.ddraw2 = p;
+                st.refs.insert(p, 0);
+                p
+            }
+        }
         IID_IDIRECTDRAW4 => dd4,
+        // d3d6 implements DirectX 6 (IDirect3D3) without IDirect3D7; refuse IDirectDraw7
+        // (via the fallback's faked::qi_refused) so callers probing from DirectDrawCreate fall
+        // back to DX6 instead of taking a DX7 path with no 3D device.
         IID_IDIRECT3D3 => {
             let have = lock().d3d3;
             if have != 0 {
@@ -185,10 +205,10 @@ fn set_display_mode(ctx: &mut Context, this: u32, w: u32, h: u32, bpp: u32) -> u
     DD_OK
 }
 
-/// The DirectDraw object an IDirectDraw or IDirectDraw4 pointer belongs to: `ddraw1` for the
-/// first object's two interfaces, else the pointer (one of `more_ddraws`).
+/// The DirectDraw object an IDirectDraw/2/4 pointer belongs to: `ddraw1` for the first
+/// object's interfaces, else the pointer (one of `more_ddraws`).
 fn object_of(st: &State, this: u32) -> u32 {
-    if this != 0 && this == st.ddraw4 {
+    if this != 0 && (this == st.ddraw2 || this == st.ddraw4) {
         st.ddraw1
     } else {
         this
@@ -246,8 +266,9 @@ fn ddraw_release(ctx: &mut Context, this: u32) -> u32 {
         let mut st = lock();
         let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
         let obj = object_of(&st, this);
-        let gone =
-            left == 0 && (obj != st.ddraw1 || (refs(st.ddraw1) == 0 && refs(st.ddraw4) == 0));
+        let gone = left == 0
+            && (obj != st.ddraw1
+                || (refs(st.ddraw1) == 0 && refs(st.ddraw2) == 0 && refs(st.ddraw4) == 0));
         if !gone {
             return left;
         }
@@ -556,7 +577,7 @@ pub mod IDirectDraw {
     #[win32_derive::dllexport]
     pub fn CreateSurface(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         surface_desc: u32,
         surface: u32,
         _outer: u32,
@@ -572,6 +593,7 @@ pub mod IDirectDraw {
                 for (k, x) in lock().surfaces.iter_mut() {
                     if *k == s || x.root == s {
                         x.v1 = true;
+                        x.creator_dd = this;
                     }
                 }
                 note_iface(s, IFACE_V1);
@@ -792,6 +814,8 @@ pub mod IDirectDraw4 {
             "RestoreAllSurfaces",
             "TestCooperativeLevel",
             "GetDeviceIdentifier",
+            "StartModeTest",
+            "EvaluateMode",
         ]
     );
 
@@ -866,18 +890,25 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (DDSURFACEDESC2 *surface_desc; struct IDirectDrawSurface4 **surface; IUnknown *outer)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_CreateSurface
     #[win32_derive::dllexport]
     pub fn CreateSurface(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         surface_desc: u32,
         surface: u32,
         _outer: u32,
     ) -> u32 {
         note("IDirectDraw4::CreateSurface");
+        let is_v2 = this != 0 && this == lock().ddraw2;
         match create_surface(ctx, surface_desc) {
             Ok(s) => {
-                note_iface(s, IFACE_V4);
+                for (k, x) in lock().surfaces.iter_mut() {
+                    if *k == s || x.root == s {
+                        x.creator_dd = this;
+                    }
+                }
+                note_iface(s, if is_v2 { IFACE_V1 } else { IFACE_V4 });
                 out_ptr(ctx, surface, s);
                 DD_OK
             }
@@ -898,17 +929,23 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (DWORD flags; DDSURFACEDESC2 *surface_desc; void *ctx; LPDDENUMMODESCALLBACK2 cb)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_EnumDisplayModes
     #[win32_derive::dllexport]
     pub fn EnumDisplayModes(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         _flags: u32,
         surface_desc: u32,
         context: u32,
         cb: u32,
     ) -> u32 {
         note("IDirectDraw4::EnumDisplayModes");
-        enum_modes(ctx, surface_desc, context, cb, 124);
+        let size = if this != 0 && this == lock().ddraw2 {
+            108
+        } else {
+            124
+        };
+        enum_modes(ctx, surface_desc, context, cb, size);
         DD_OK
     }
 
@@ -959,14 +996,18 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (struct IDirectDrawSurface4 **surface)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_GetGDISurface
     #[win32_derive::dllexport]
-    pub fn GetGDISurface(ctx: &mut Context, _this: u32, surface: u32) -> u32 {
+    pub fn GetGDISurface(ctx: &mut Context, this: u32, surface: u32) -> u32 {
         note("IDirectDraw4::GetGDISurface");
-        let p = lock().primary;
+        let (p, is_v2) = {
+            let st = lock();
+            (st.primary, this != 0 && this == st.ddraw2)
+        };
         if p == 0 {
             return DDERR_NOTFOUND;
         }
-        note_iface(p, IFACE_V4);
+        note_iface(p, if is_v2 { IFACE_V1 } else { IFACE_V4 });
         surface_addref(p);
         out_ptr(ctx, surface, p);
         DD_OK
@@ -1059,10 +1100,21 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (HDC dc; struct IDirectDrawSurface4 **surface)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_GetSurfaceFromDC
     #[win32_derive::dllexport]
-    pub fn GetSurfaceFromDC(_ctx: &mut Context, _this: u32, _dc: u32, _surface: u32) -> u32 {
+    pub fn GetSurfaceFromDC(ctx: &mut Context, _this: u32, dc: u32, surface: u32) -> u32 {
         note("IDirectDraw4::GetSurfaceFromDC");
-        DDERR_NOTFOUND
+        if surface == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        if let Some(s) = surface_with_dc(dc) {
+            surface_addref(s);
+            out_ptr(ctx, surface, s);
+            DD_OK
+        } else {
+            out_ptr(ctx, surface, 0);
+            DDERR_NOTFOUND
+        }
     }
 
     /// HRESULT ()
@@ -1099,17 +1151,51 @@ pub mod IDirectDraw4 {
             .write::<[u32; 4]>(identifier + 1048, [0x5448_4553, 0x5553, 0xd3d6, 0x1]);
         DD_OK
     }
+
+    /// HRESULT (SIZE *modes; DWORD count; DWORD flags) — IDirectDraw7 slot 28.
+    // Wine: dlls/ddraw/ddraw.c ddraw7_StartModeTest
+    #[win32_derive::dllexport]
+    pub fn StartModeTest(
+        _ctx: &mut Context,
+        _this: u32,
+        _modes: u32,
+        _count: u32,
+        _flags: u32,
+    ) -> u32 {
+        note("IDirectDraw4::StartModeTest");
+        DDERR_UNSUPPORTED
+    }
+
+    /// HRESULT (DWORD flags; DWORD *timeout) — IDirectDraw7 slot 29.
+    // Wine: dlls/ddraw/ddraw.c ddraw7_EvaluateMode
+    #[win32_derive::dllexport]
+    pub fn EvaluateMode(_ctx: &mut Context, _this: u32, _flags: u32, _timeout: u32) -> u32 {
+        note("IDirectDraw4::EvaluateMode");
+        DDERR_UNSUPPORTED
+    }
 }
 
-/// QueryInterface of a surface: itself (IDirectDrawSurface4 and the older surface interfaces,
-/// whose methods it shares), its IDirect3DTexture2, its IDirectDrawGammaControl.
+/// QueryInterface of a surface: itself (IDirectDrawSurface/2/3/4/7, whose methods it shares),
+/// its IDirect3DTexture2, its IDirectDrawGammaControl.
+// Wine: dlls/ddraw/surface.c ddraw_surface7_QueryInterface
 fn surface_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+    if riid == 0 {
+        out_ptr(ctx, ppv, 0);
+        return DDERR_INVALIDPARAMS;
+    }
     let want = iid(ctx, riid);
     let out = match want {
-        IID_IUNKNOWN | IID_IDIRECTDRAWSURFACE4 | IID_IDIRECTDRAWSURFACE => {
+        IID_IUNKNOWN
+        | IID_IDIRECTDRAWSURFACE
+        | IID_IDIRECTDRAWSURFACE2
+        | IID_IDIRECTDRAWSURFACE3
+        | IID_IDIRECTDRAWSURFACE4
+        | IID_IDIRECTDRAWSURFACE7 => {
             match want {
-                IID_IDIRECTDRAWSURFACE => note_iface(this, IFACE_V1),
-                IID_IDIRECTDRAWSURFACE4 => note_iface(this, IFACE_V4),
+                IID_IDIRECTDRAWSURFACE | IID_IDIRECTDRAWSURFACE2 | IID_IDIRECTDRAWSURFACE3 => {
+                    note_iface(this, IFACE_V1)
+                }
+                IID_IDIRECTDRAWSURFACE4 | IID_IDIRECTDRAWSURFACE7 => note_iface(this, IFACE_V4),
                 _ => {}
             }
             surface_addref(this);
@@ -1230,6 +1316,10 @@ pub mod IDirectDrawSurface4 {
             "FreePrivateData",
             "GetUniquenessValue",
             "ChangeUniquenessValue",
+            "SetPriority",
+            "GetPriority",
+            "SetLOD",
+            "GetLOD",
         ]
     );
 
@@ -1321,6 +1411,76 @@ pub mod IDirectDrawSurface4 {
             );
             return DDERR_CANNOTATTACHSURFACE;
         }
+        // DirectX 3's flipping chains built by hand (Wine: ddraw_surface_attach_surface's
+        // surface_attachable_for_flip branch).
+        if t.v1 && for_flip {
+            if t.caps & DDSCAPS_PRIMARYSURFACE != 0 && lock().exclusive_owner == 0 {
+                return DDERR_NOEXCLUSIVEMODE;
+            }
+            if t.flip_next == a {
+                return DDERR_SURFACEALREADYATTACHED;
+            }
+            // Wine: dlls/ddraw/surface.c ddraw_surface_attach_surface: only reject if `a` is
+            // already linked in a flip chain, not for generic attachments like a Z-buffer.
+            let a_linked = x.flip_next != 0 || lock().surfaces.values().any(|y| y.flip_next == a);
+            if a_linked || (x.width, x.height) != (t.width, t.height) || x.format != t.format {
+                return DDERR_CANNOTATTACHSURFACE;
+            }
+            {
+                let mut st = lock();
+                if let Some(xs) = st.surfaces.get_mut(&a) {
+                    xs.saved_caps = xs.caps & !DDSCAPS_FRONTBUFFER;
+                    xs.flip_chain_start = false;
+                    xs.caps |= DDSCAPS_FLIP;
+                }
+                let old_next = st.surfaces.get(&this).map_or(0, |ts| ts.flip_next);
+                if old_next == 0 {
+                    let mut t_has_back = false;
+                    if let Some(ts) = st.surfaces.get_mut(&this) {
+                        ts.flip_chain_start = true;
+                        ts.flip_next = a;
+                        if !ts.attached.contains(&a) {
+                            ts.attached.push(a);
+                        }
+                        ts.saved_caps = ts.caps & !DDSCAPS_FRONTBUFFER;
+                        ts.caps |= DDSCAPS_FLIP;
+                        if ts.caps & (DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER) == 0 {
+                            ts.caps |= DDSCAPS_FRONTBUFFER;
+                        }
+                        t_has_back = ts.caps & DDSCAPS_BACKBUFFER != 0;
+                    }
+                    if let Some(xs) = st.surfaces.get_mut(&a) {
+                        xs.flip_next = this;
+                        if !xs.attached.contains(&this) {
+                            xs.attached.push(this);
+                        }
+                        if t_has_back {
+                            xs.caps |= DDSCAPS_FRONTBUFFER;
+                        } else {
+                            xs.caps |= DDSCAPS_BACKBUFFER;
+                        }
+                    }
+                } else {
+                    if let Some(ts) = st.surfaces.get_mut(&this) {
+                        ts.attached.retain(|&y| y != old_next);
+                        if !ts.attached.contains(&a) {
+                            ts.attached.push(a);
+                        }
+                        ts.flip_next = a;
+                    }
+                    if let Some(xs) = st.surfaces.get_mut(&a) {
+                        xs.flip_next = old_next;
+                        if !xs.attached.contains(&old_next) {
+                            xs.attached.push(old_next);
+                        }
+                    }
+                }
+            }
+            update_backbuffer_count(this, true);
+            surface_addref(a);
+            refresh_screen_objects();
+            return DD_OK;
+        }
         // Already attached somewhere (Wine: ddraw_surface_attach_surface's next_attached /
         // first_attached check): attached to a surface, holding attachments of its own, or
         // made with another surface (a chain's buffers, mip levels).
@@ -1331,17 +1491,6 @@ pub mod IDirectDrawSurface4 {
             || lock().surfaces.values().any(|y| y.attached.contains(&a));
         if attached_somewhere {
             return DDERR_SURFACEALREADYATTACHED;
-        }
-        // DirectX 3's flipping chains built by hand (Wine: ddraw_surface_attach_surface's
-        // surface_attachable_for_flip branch, which makes both flippable and links them in a
-        // ring): not built here. Less than Wine, said loudly; v4 surfaces attach plainly, as in
-        // Wine.
-        if for_flip {
-            crate::faked::faked!(
-                "d3d6",
-                "IDirectDrawSurface::AddAttachedSurface of a plain surface (a flipping chain built by hand): refused (DDERR_CANNOTATTACHSURFACE)"
-            );
-            return DDERR_CANNOTATTACHSURFACE;
         }
         if let Some(s) = lock().surfaces.get_mut(&this) {
             s.attached.push(a);
@@ -1454,6 +1603,10 @@ pub mod IDirectDrawSurface4 {
         let Some(x) = surf(a) else {
             return DDERR_CANNOTDETACHSURFACE;
         };
+        const NOT_FLIP: u32 = DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_OVERLAY;
+        if x.v1 && x.root == 0 && x.caps & NOT_FLIP == 0 {
+            return detach_from_flip(ctx, this, a);
+        }
         if !surf(this).is_some_and(|t| t.attached.contains(&a)) {
             return DDERR_CANNOTDETACHSURFACE;
         }
@@ -1606,11 +1759,23 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (IDirectDrawClipper **clipper)
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetClipper
     #[win32_derive::dllexport]
-    pub fn GetClipper(ctx: &mut Context, _this: u32, clipper: u32) -> u32 {
+    pub fn GetClipper(ctx: &mut Context, this: u32, clipper: u32) -> u32 {
         note("IDirectDrawSurface4::GetClipper");
-        out_ptr(ctx, clipper, 0);
-        DDERR_NOTFOUND
+        const DDERR_NOCLIPPERATTACHED: u32 = 0x8876_0238;
+        if clipper == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let c = surf(this).map_or(0, |s| s.clipper);
+        out_ptr(ctx, clipper, c);
+        if c == 0 {
+            return DDERR_NOCLIPPERATTACHED;
+        }
+        if lock().clippers.contains_key(&c) {
+            obj_addref(c);
+        }
+        DD_OK
     }
 
     /// HRESULT (DWORD flags; DDCOLORKEY *color_key)
@@ -1724,9 +1889,30 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (IDirectDrawClipper *clipper)
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_SetClipper
     #[win32_derive::dllexport]
-    pub fn SetClipper(_ctx: &mut Context, _this: u32, _clipper: u32) -> u32 {
+    pub fn SetClipper(_ctx: &mut Context, this: u32, clipper: u32) -> u32 {
         note("IDirectDrawSurface4::SetClipper");
+        let mut st = lock();
+        let Some(s) = st.surfaces.get_mut(&this) else {
+            return DDERR_INVALIDOBJECT;
+        };
+        if s.clipper == clipper {
+            return DD_OK;
+        }
+        let old = s.clipper;
+        s.clipper = clipper;
+        if clipper != 0 && st.clippers.contains_key(&clipper) {
+            let r = st.refs.entry(clipper).or_insert(1);
+            *r = r.saturating_add(1);
+        }
+        if old != 0 && st.clippers.contains_key(&old) {
+            let r = st.refs.entry(old).or_insert(1);
+            *r = r.saturating_sub(1);
+            if *r == 0 {
+                st.clippers.remove(&old);
+            }
+        }
         DD_OK
     }
 
@@ -1842,10 +2028,17 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (void **ddraw)
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetDDInterface
     #[win32_derive::dllexport]
-    pub fn GetDDInterface(ctx: &mut Context, _this: u32, ddraw: u32) -> u32 {
+    pub fn GetDDInterface(ctx: &mut Context, this: u32, ddraw: u32) -> u32 {
         note("IDirectDrawSurface4::GetDDInterface");
-        let dd = lock().ddraw4;
+        if ddraw == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let dd = surf(this)
+            .map(|s| s.creator_dd)
+            .filter(|&d| d != 0)
+            .unwrap_or_else(|| lock().ddraw4);
         obj_addref(dd);
         out_ptr(ctx, ddraw, dd);
         DD_OK
@@ -1918,6 +2111,68 @@ pub mod IDirectDrawSurface4 {
     #[win32_derive::dllexport]
     pub fn ChangeUniquenessValue(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirectDrawSurface4::ChangeUniquenessValue");
+        DD_OK
+    }
+
+    /// HRESULT (DWORD dwPriority) — IDirectDrawSurface7 slot 45.
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_SetPriority
+    #[win32_derive::dllexport]
+    pub fn SetPriority(_ctx: &mut Context, this: u32, priority: u32) -> u32 {
+        note("IDirectDrawSurface4::SetPriority");
+        if let Some(s) = lock().surfaces.get_mut(&this) {
+            s.priority = priority;
+        }
+        if priority != 0 {
+            crate::faked::faked!(
+                kind: "ignores",
+                "d3d6",
+                "IDirectDrawSurface7::SetPriority: priority stored but unused for eviction"
+            );
+        }
+        DD_OK
+    }
+
+    /// HRESULT (LPDWORD lpdwPriority) — IDirectDrawSurface7 slot 46.
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetPriority
+    #[win32_derive::dllexport]
+    pub fn GetPriority(ctx: &mut Context, this: u32, priority: u32) -> u32 {
+        note("IDirectDrawSurface4::GetPriority");
+        if priority == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let v = surf(this).map_or(0, |s| s.priority);
+        out_ptr(ctx, priority, v);
+        DD_OK
+    }
+
+    /// HRESULT (DWORD dwMaxLOD) — IDirectDrawSurface7 slot 47.
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_SetLOD
+    #[win32_derive::dllexport]
+    pub fn SetLOD(_ctx: &mut Context, this: u32, lod: u32) -> u32 {
+        note("IDirectDrawSurface4::SetLOD");
+        if let Some(s) = lock().surfaces.get_mut(&this) {
+            s.lod = lod;
+        }
+        if lod != 0 {
+            crate::faked::faked!(
+                kind: "ignores",
+                "d3d6",
+                "IDirectDrawSurface7::SetLOD: max LOD stored but not applied to d3d6 sampling"
+            );
+        }
+        DD_OK
+    }
+
+    /// HRESULT (LPDWORD lpdwMaxLOD) — IDirectDrawSurface7 slot 48.
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_GetLOD
+    #[win32_derive::dllexport]
+    pub fn GetLOD(ctx: &mut Context, this: u32, lod: u32) -> u32 {
+        note("IDirectDrawSurface4::GetLOD");
+        if lod == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let v = surf(this).map_or(0, |s| s.lod);
+        out_ptr(ctx, lod, v);
         DD_OK
     }
 }
@@ -2127,12 +2382,16 @@ pub mod IDirectDrawClipper {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
+        let obj = com::new_object(
             ctx,
             DLL,
             unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
             EXPORTS,
-        )
+        );
+        let mut st = lock();
+        st.clippers.insert(obj, 0);
+        st.refs.insert(obj, 1);
+        obj
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
@@ -2145,17 +2404,35 @@ pub mod IDirectDrawClipper {
     }
 
     /// ULONG ()
+    // Wine: dlls/ddraw/clipper.c ddraw_clipper_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDrawClipper::AddRef");
-        obj_addref(this)
+        let mut st = lock();
+        if !st.clippers.contains_key(&this) {
+            return 0;
+        }
+        let r = st.refs.entry(this).or_insert(1);
+        *r = r.saturating_add(1);
+        *r
     }
 
     /// ULONG ()
+    // Wine: dlls/ddraw/clipper.c ddraw_clipper_Release
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDrawClipper::Release");
-        obj_release(this)
+        let mut st = lock();
+        if !st.clippers.contains_key(&this) {
+            return 0;
+        }
+        let r = st.refs.entry(this).or_insert(1);
+        *r = r.saturating_sub(1);
+        let left = *r;
+        if left == 0 {
+            st.clippers.remove(&this);
+        }
+        left
     }
 
     /// HRESULT (LPRECT lpRect; LPRGNDATA lpClipList; LPDWORD lpdwSize)
@@ -2181,16 +2458,24 @@ pub mod IDirectDrawClipper {
     }
 
     /// HRESULT (struct IDirectDraw *ddraw; DWORD flags)
+    // Wine: dlls/ddraw/clipper.c ddraw_clipper_Initialize
     #[win32_derive::dllexport]
-    pub fn Initialize(_ctx: &mut Context, _this: u32, _ddraw: u32, _flags: u32) -> u32 {
+    pub fn Initialize(_ctx: &mut Context, this: u32, _ddraw: u32, _flags: u32) -> u32 {
         note("IDirectDrawClipper::Initialize");
+        if !lock().clippers.contains_key(&this) {
+            return DDERR_INVALIDPARAMS;
+        }
         DD_OK
     }
 
     /// HRESULT (BOOL *lpbChanged)
+    // Wine: dlls/ddraw/clipper.c ddraw_clipper_IsClipListChanged
     #[win32_derive::dllexport]
-    pub fn IsClipListChanged(ctx: &mut Context, _this: u32, lpbChanged: u32) -> u32 {
+    pub fn IsClipListChanged(ctx: &mut Context, this: u32, lpbChanged: u32) -> u32 {
         note("IDirectDrawClipper::IsClipListChanged");
+        if !lock().clippers.contains_key(&this) {
+            return DDERR_INVALIDPARAMS;
+        }
         out_ptr(ctx, lpbChanged, 0);
         DD_OK
     }

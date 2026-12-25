@@ -162,3 +162,111 @@ pub fn GetFileMUIInfo(
     }
     true
 }
+
+const MUI_LANGUAGE_ID: u32 = 0x4;
+const MUI_LANGUAGE_NAME: u32 = 0x8;
+const DEFAULT_UI_LANGID: u16 = 0x0409; // en-US
+
+struct ThreadUiState {
+    langid: u16,
+    preferred: Vec<String>,
+}
+
+static THREAD_UI: std::sync::Mutex<Option<std::collections::HashMap<u32, ThreadUiState>>> =
+    std::sync::Mutex::new(None);
+
+fn read_multi_sz_w(ctx: &Context, mut addr: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    for _ in 0..64 {
+        let s = ctx.memory.read_wstr(addr);
+        if s.is_empty() {
+            break;
+        }
+        let len = s.len();
+        out.push(s.to_string_lossy());
+        let step = u32::try_from(len.saturating_add(1))
+            .unwrap_or(0)
+            .saturating_mul(2);
+        addr = addr.wrapping_add(step);
+    }
+    out
+}
+
+/// SetThreadPreferredUILanguages: stores or clears the calling thread's preferred UI language list.
+// Wine: dlls/kernelbase/locale.c SetThreadPreferredUILanguages -> dlls/ntdll/locale.c
+// RtlSetThreadPreferredUILanguages
+#[win32_derive::dllexport]
+pub fn SetThreadPreferredUILanguages(
+    ctx: &mut Context,
+    dwFlags: u32,
+    pwszLanguagesBuffer: u32,
+    pulNumLanguages: u32,
+) -> bool {
+    if dwFlags & (MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME) == (MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME) {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let tid = ctx.thread_id;
+    let langs = if pwszLanguagesBuffer == 0 {
+        Vec::new()
+    } else {
+        read_multi_sz_w(ctx, pwszLanguagesBuffer)
+    };
+    let count = langs.len() as u32;
+    {
+        let mut map = THREAD_UI.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .get_or_insert_with(std::collections::HashMap::new)
+            .entry(tid)
+            .or_insert_with(|| ThreadUiState {
+                langid: DEFAULT_UI_LANGID,
+                preferred: Vec::new(),
+            });
+        entry.preferred = langs;
+        if pwszLanguagesBuffer == 0 {
+            entry.langid = DEFAULT_UI_LANGID;
+        }
+    }
+    if pulNumLanguages != 0 {
+        if !crate::guest::write_bytes(&mut ctx.memory, pulNumLanguages, &count.to_le_bytes()) {
+            crate::guest::bad_pointer("SetThreadPreferredUILanguages", pulNumLanguages);
+            return false;
+        }
+    }
+    true
+}
+
+/// GetThreadUILanguage: returns the calling thread's UI language identifier (default en-US).
+// Wine: dlls/kernelbase/locale.c GetThreadUILanguage
+#[win32_derive::dllexport]
+pub fn GetThreadUILanguage(ctx: &mut Context) -> u32 {
+    let tid = ctx.thread_id;
+    let map = THREAD_UI.lock().unwrap_or_else(|e| e.into_inner());
+    u32::from(
+        map.as_ref()
+            .and_then(|m| m.get(&tid))
+            .map_or(DEFAULT_UI_LANGID, |s| s.langid),
+    )
+}
+
+/// SetThreadUILanguage: sets the calling thread's UI language identifier, or returns the current
+/// one when `langid` is 0.
+// Wine: dlls/kernelbase/locale.c SetThreadUILanguage
+#[win32_derive::dllexport]
+pub fn SetThreadUILanguage(ctx: &mut Context, langid: u32) -> u32 {
+    let id = (langid & 0xffff) as u16;
+    if id == 0 {
+        return GetThreadUILanguage(ctx);
+    }
+    let tid = ctx.thread_id;
+    let mut map = THREAD_UI.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map
+        .get_or_insert_with(std::collections::HashMap::new)
+        .entry(tid)
+        .or_insert_with(|| ThreadUiState {
+            langid: DEFAULT_UI_LANGID,
+            preferred: Vec::new(),
+        });
+    entry.langid = id;
+    u32::from(id)
+}

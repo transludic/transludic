@@ -164,6 +164,15 @@ fn held(name: &str, which: impl Fn(&Open) -> bool) -> bool {
         .any(|&h| k.objects.get(crate::HANDLE::from_raw(h)).is_some())
 }
 
+/// The key `handle` was recorded under (None: not a CreateFile handle share.rs records).
+pub(super) fn key_for(handle: u32) -> Option<String> {
+    let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+    opens
+        .iter()
+        .find(|o| o.handle == handle)
+        .map(|o| o.key.clone())
+}
+
 /// Whether `handle` is a CreateFile handle share.rs records.
 pub(super) fn recorded(handle: u32) -> bool {
     let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());

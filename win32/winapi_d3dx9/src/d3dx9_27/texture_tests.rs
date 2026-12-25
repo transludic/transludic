@@ -87,6 +87,26 @@ fn level_bytes(ctx: &mut Context, level: u32, bytes: usize) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+/// Read `rows` rows of `row_bytes` bytes each from a surface using its LockRect pitch.
+fn level_row_bytes(ctx: &mut Context, surface: u32, row_bytes: usize, rows: u32) -> Vec<u8> {
+    let sc = super::surface::Scratch::new(ctx);
+    let (bits, pitch) = super::surface::lock_rect(ctx, &sc, surface, None, 0x10).unwrap();
+    sc.done(ctx);
+    let mut out = Vec::new();
+    for row in 0..rows {
+        out.extend_from_slice(
+            crate::guest::bytes(
+                &ctx.memory,
+                bits.wrapping_add(row.wrapping_mul(pitch)),
+                row_bytes,
+            )
+            .unwrap_or_default(),
+        );
+    }
+    super::surface::unlock(ctx, surface);
+    out
+}
+
 fn words(b: &[u8]) -> Vec<u32> {
     b.chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -394,10 +414,10 @@ fn texture_from_file() {
             [[2, 2, 1, D3DFMT_R8G8B8], [1, 1, 1, D3DFMT_R8G8B8]]
         );
         assert_eq!(obj(t).pool, MANAGED);
-        // Level 0's pixels are the file's.
+        // Level 0's pixels are the file's (read row-by-row using the 4-byte aligned LockRect pitch).
         let kids = obj(t).children;
         assert_eq!(
-            level_bytes(c, kids[0], 12),
+            level_row_bytes(c, kids[0], 6, 2),
             DDS_24BIT.get(128..140).unwrap_or_default()
         );
         assert_eq!(
@@ -541,7 +561,7 @@ fn texture_from_file() {
         let t = out(c);
         assert_eq!(obj(t).pool, 0);
         assert_eq!(
-            level_bytes(c, obj(t).children[0], 12),
+            level_row_bytes(c, obj(t).children[0], 6, 2),
             DDS_24BIT.get(128..140).unwrap_or_default()
         );
     });

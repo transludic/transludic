@@ -217,6 +217,60 @@ pub fn query(addr: u32) -> Option<Info> {
     })
 }
 
+/// Whether the program may read (or, `write`, write) all of [addr, addr + len) as VirtualAlloc
+/// and VirtualProtect left it: every page of a reservation in the range committed with a
+/// protection that allows it. Memory VirtualAlloc didn't hand out is read/write here (see the
+/// module comment); an empty range is allowed, a NULL buffer with bytes in it isn't.
+// Wine: dlls/ntdll/unix/virtual.c virtual_check_buffer_for_read/_write (each page touched; a
+// fault is FALSE; NULL is FALSE, size 0 TRUE); on x86 PAGE_EXECUTE (0x10) is readable.
+pub fn range_allows(addr: u32, len: u32, write: bool) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if addr == 0 {
+        return false;
+    }
+    let end = u64::from(addr).saturating_add(u64::from(len));
+    let allows = |p: u16| {
+        let base = p & 0xff;
+        let ok = if write {
+            matches!(base, 0x04 | 0x08 | 0x40 | 0x80)
+        } else {
+            matches!(base, 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x80)
+        };
+        if ok && p & 0x100 != 0 {
+            crate::faked::faked!(
+                "kernel32",
+                "ReadFile/WriteFile: PAGE_GUARD on a buffer is ignored (Windows faults or clears the guard page)"
+            );
+        }
+        ok
+    };
+    let r = regions();
+    let from = region_of(&r, addr).unwrap_or(addr);
+    for (&base, region) in r.range(from..) {
+        if u64::from(base) >= end {
+            break;
+        }
+        let first = (addr.max(base).saturating_sub(base) >> 12) as usize;
+        let last = usize::try_from(
+            end.saturating_sub(u64::from(base))
+                .saturating_add(u64::from(PAGE - 1))
+                >> 12,
+        )
+        .unwrap_or(usize::MAX)
+        .min(region.pages.len());
+        if region
+            .pages
+            .get(first..last)
+            .is_some_and(|pages| !pages.iter().all(|&p| allows(p)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

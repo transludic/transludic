@@ -234,6 +234,70 @@ pub enum DeviceKind {
     Mouse,
 }
 
+/// A parsed DIOBJECTDATAFORMAT entry from IDirectInputDevice::SetDataFormat.
+#[derive(Debug, Clone)]
+pub struct DataFormatObj {
+    pub guid: Option<[u8; 16]>,
+    pub ofs: usize,
+    pub ty: u32,
+    /// Default-layout byte offset of the device object matched by SetDataFormat (DIK scan code for
+    /// keyboard; 0/4/8 for mouse axes, 12..=16 for mouse buttons), or None if optional & unmatched.
+    pub matched_ofs: Option<u32>,
+}
+
+fn guid_bytes(g: &GUID) -> [u8; 16] {
+    let (d1, d2, d3, d4) = g.0;
+    let [a0, a1, a2, a3] = d1.to_le_bytes();
+    let [b0, b1] = d2.to_le_bytes();
+    let [c0, c1] = d3.to_le_bytes();
+    let [e0, e1, e2, e3, e4, e5, e6, e7] = d4;
+    [
+        a0, a1, a2, a3, b0, b1, c0, c1, e0, e1, e2, e3, e4, e5, e6, e7,
+    ]
+}
+
+/// Map a default-layout buffered event offset (DIK scan code for keyboard; DIMOUSESTATE byte
+/// offset for mouse) to its `dwOfs` in a custom `DIDATAFORMAT`, or `None` if absent.
+// Wine: dlls/dinput/device.c queue_event / dinput_device_init_user_format
+fn map_event_ofs(fmt: &DataFormat, default_ofs: u32) -> Option<u32> {
+    fmt.objs
+        .iter()
+        .find(|o| o.matched_ofs == Some(default_ofs))
+        .and_then(|o| u32::try_from(o.ofs).ok())
+}
+
+/// Whether buffered event `default_ofs` is mapped by at least one acquired device of this kind
+/// (or no device of this kind is currently acquired). Mirrors Wine's `queue_event` dropping
+/// unmapped objects before they consume buffer slots.
+// Wine: dlls/dinput/device.c queue_event
+pub(crate) fn event_mapped(keyboard: bool, default_ofs: u32) -> bool {
+    let kind = if keyboard {
+        DeviceKind::Keyboard
+    } else {
+        DeviceKind::Mouse
+    };
+    let state = lock();
+    let mut any_acquired = false;
+    for d in state.devices.values() {
+        if d.kind == kind && d.acquired {
+            any_acquired = true;
+            match &d.data_format {
+                None => return true,
+                Some(fmt) if map_event_ofs(fmt, default_ofs).is_some() => return true,
+                Some(_) => {}
+            }
+        }
+    }
+    !any_acquired
+}
+
+/// A parsed DIDATAFORMAT stored by IDirectInputDevice::SetDataFormat.
+#[derive(Debug, Clone)]
+pub struct DataFormat {
+    pub data_size: usize,
+    pub objs: Vec<DataFormatObj>,
+}
+
 pub struct Device {
     pub kind: DeviceKind,
     pub acquired: bool,
@@ -244,6 +308,8 @@ pub struct Device {
     pub latch: user32::KeyLatch,
     /// SetEventNotification's event (0: none), set when the acquired device's state changes.
     pub event: u32,
+    /// Custom data format set by SetDataFormat (None = default keyboard/mouse layout).
+    pub data_format: Option<DataFormat>,
 }
 
 #[derive(Default)]
@@ -300,6 +366,7 @@ pub fn register_device(this: u32, kind: DeviceKind, legacy: bool) {
             legacy,
             latch: Default::default(),
             event: 0,
+            data_format: None,
         },
     );
 }
@@ -361,6 +428,33 @@ pub fn DirectInputCreateA(
             ppDI,
             punkOuter,
         );
+    }
+    let ptr = IDirectInput::new(ctx);
+    ctx.memory.write::<u32>(ppDI, ptr);
+    DI_OK
+}
+
+// Wine: dlls/dinput/dinput.c DirectInputCreateW
+#[win32_derive::dllexport]
+pub fn DirectInputCreateW(
+    ctx: &mut Context,
+    hinst: u32,
+    dwVersion: u32,
+    ppDI: u32,
+    punkOuter: u32,
+) -> u32 {
+    if crate::dinput7::opted_in() {
+        return crate::dinput7::create_ex_named(
+            ctx,
+            hinst,
+            dwVersion,
+            Some("IID_IDirectInput7W"),
+            ppDI,
+            punkOuter,
+        );
+    }
+    if ppDI == 0 {
+        return E_POINTER;
     }
     let ptr = IDirectInput::new(ctx);
     ctx.memory.write::<u32>(ppDI, ptr);
@@ -554,6 +648,7 @@ pub mod IDirectInput {
                 legacy: true,
                 latch: Default::default(),
                 event: 0,
+                data_format: None,
             },
         );
         ctx.memory.write::<u32>(lplpDirectInputDevice, device);
@@ -947,6 +1042,7 @@ pub mod IDirectInputDevice {
                                 legacy: true,
                                 latch: Default::default(),
                                 event: 0,
+                                data_format: None,
                             },
                         );
                         assert_eq!(
@@ -996,13 +1092,23 @@ pub mod IDirectInputDevice {
         }
         user32::pump_host_input();
 
+        const DIDFT_POV: u32 = 0x0000_0010;
+
+        let fmt = lock()
+            .devices
+            .get(&this)
+            .and_then(|d| d.data_format.clone());
+
         // cbData comes straight from the app; a garbage value would otherwise
         // ask for a multi-gigabyte allocation.
-        let len = match kind {
-            DeviceKind::Keyboard => 256,
-            // DIMOUSESTATE: lX, lY, lZ, then four buttons (DIMOUSESTATE2: eight).
-            DeviceKind::Mouse if cbData as usize == DIMOUSESTATE2_SIZE => DIMOUSESTATE2_SIZE,
-            DeviceKind::Mouse => DIMOUSESTATE_SIZE,
+        let len = match &fmt {
+            Some(f) => f.data_size,
+            None => match kind {
+                DeviceKind::Keyboard => 256,
+                // DIMOUSESTATE: lX, lY, lZ, then four buttons (DIMOUSESTATE2: eight).
+                DeviceKind::Mouse if cbData as usize == DIMOUSESTATE2_SIZE => DIMOUSESTATE2_SIZE,
+                DeviceKind::Mouse => DIMOUSESTATE_SIZE,
+            },
         };
         if cbData as usize != len {
             log::warn!("GetDeviceState: cbData {cbData} does not match {kind:?}");
@@ -1015,27 +1121,91 @@ pub mod IDirectInputDevice {
         }
         let mut buf = vec![0u8; len];
         let mut input = user32::state().input.borrow_mut();
-        match kind {
-            DeviceKind::Keyboard => {
-                let state = match lock().devices.get_mut(&this) {
-                    Some(device) => device.latch.read(&input, host::host().time()),
-                    None => *input.dik_state(),
-                };
-                for (byte, key) in buf.iter_mut().zip(state.iter()) {
-                    *byte = *key;
-                }
-            }
-            DeviceKind::Mouse => {
-                let ((dx, dy), buttons) = input.mouse.take_state();
-                // DIMOUSESTATE: lX, lY, lZ, then rgbButtons.
-                for (ofs, value) in [(0, dx), (4, dy), (8, 0)] {
-                    if ofs + 4 <= len {
-                        buf[ofs..ofs + 4].copy_from_slice(&value.to_le_bytes());
+        if let Some(fmt) = fmt {
+            // Wine: dlls/dinput/device.c dinput_device_GetDeviceState: zero-fill buffer, write
+            // each SetDataFormat-matched device object at its dwOfs, then write 0xffffffff for
+            // unmatched optional POVs.
+            match kind {
+                DeviceKind::Keyboard => {
+                    let state = match lock().devices.get_mut(&this) {
+                        Some(device) => device.latch.read(&input, host::host().time()),
+                        None => *input.dik_state(),
+                    };
+                    for obj in &fmt.objs {
+                        if let Some(dik) = obj.matched_ofs
+                            && let (Some(&val), Some(dst)) =
+                                (state.get(dik as usize), buf.get_mut(obj.ofs))
+                        {
+                            *dst = val;
+                        }
                     }
                 }
-                for (index, &button) in buttons.iter().enumerate() {
-                    if 12 + index < len {
-                        buf[12 + index] = button;
+                DeviceKind::Mouse => {
+                    let ((dx, dy), buttons) = input.mouse.take_state();
+                    let axes = [dx, dy, 0];
+                    for obj in &fmt.objs {
+                        let Some(def_ofs) = obj.matched_ofs else {
+                            continue;
+                        };
+                        match def_ofs {
+                            0 | 4 | 8 => {
+                                let axis = (def_ofs >> 2) as usize;
+                                if let Some(&val) = axes.get(axis)
+                                    && let Some(dst) =
+                                        buf.get_mut(obj.ofs..obj.ofs.saturating_add(4))
+                                {
+                                    for (d, s) in dst.iter_mut().zip(val.to_le_bytes()) {
+                                        *d = s;
+                                    }
+                                }
+                            }
+                            12..=16 => {
+                                let btn = def_ofs.saturating_sub(12) as usize;
+                                if let (Some(&val), Some(dst)) =
+                                    (buttons.get(btn), buf.get_mut(obj.ofs))
+                                {
+                                    *dst = val;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // Unmatched optional POVs default to 0xffffffff (Wine: device.c:1482-1484).
+            for obj in &fmt.objs {
+                if obj.matched_ofs.is_none()
+                    && obj.ty & DIDFT_POV != 0
+                    && let Some(dst) = buf.get_mut(obj.ofs..obj.ofs.saturating_add(4))
+                {
+                    dst.fill(0xff);
+                }
+            }
+        } else {
+            match kind {
+                DeviceKind::Keyboard => {
+                    let state = match lock().devices.get_mut(&this) {
+                        Some(device) => device.latch.read(&input, host::host().time()),
+                        None => *input.dik_state(),
+                    };
+                    for (byte, key) in buf.iter_mut().zip(state.iter()) {
+                        *byte = *key;
+                    }
+                }
+                DeviceKind::Mouse => {
+                    let ((dx, dy), buttons) = input.mouse.take_state();
+                    // DIMOUSESTATE: lX, lY, lZ, then rgbButtons.
+                    for (ofs, value) in [(0usize, dx), (4, dy), (8, 0)] {
+                        if let Some(dst) = buf.get_mut(ofs..ofs.saturating_add(4)) {
+                            for (d, s) in dst.iter_mut().zip(value.to_le_bytes()) {
+                                *d = s;
+                            }
+                        }
+                    }
+                    for (index, &button) in buttons.iter().enumerate() {
+                        if let Some(dst) = buf.get_mut(12 + index) {
+                            *dst = button;
+                        }
                     }
                 }
             }
@@ -1069,12 +1239,14 @@ pub mod IDirectInputDevice {
         }
         user32::pump_host_input();
 
-        // A null array means the caller wants the pending events discarded,
-        // or, with DIGDD_PEEK, just counted.
-        let capacity = if rgdod == 0 {
+        // Wine: dlls/dinput/device.c dinput_device_GetDeviceData honors *pdwInOut unless it is
+        // INFINITE (u32::MAX), even when rgdod is NULL (e.g. *pdwInOut = 0 checks overflow
+        // without draining; *pdwInOut = INFINITE flushes or counts every queued event).
+        let raw_cap = ctx.memory.read::<u32>(pdwInOut);
+        let capacity = if raw_cap == u32::MAX {
             usize::MAX
         } else {
-            ctx.memory.read::<u32>(pdwInOut) as usize
+            raw_cap as usize
         };
         let peek = dwFlags & DIGDD_PEEK != 0;
         static SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -1082,21 +1254,61 @@ pub mod IDirectInputDevice {
         if SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
             log::info!("dinput: the program reads the {kind:?} with GetDeviceData");
         }
+        let fmt = lock()
+            .devices
+            .get(&this)
+            .and_then(|d| d.data_format.clone());
+        let is_kbd = kind == DeviceKind::Keyboard;
         // Wine: dlls/dinput/device.c dinput_device_GetDeviceData returns every queued event that
         // fits; a read into an array here ends before a tap's release (user32 tap_split), which
         // the next read returns. A flush (null array) takes them all.
-        let (events, overflowed) = user32::state().input.borrow_mut().take_events(
-            kind == DeviceKind::Keyboard,
-            capacity,
-            peek,
-            rgdod != 0,
-        );
+        let (events, overflowed) = if let Some(ref fmt) = fmt {
+            let mut input = user32::state().input.borrow_mut();
+            let split = rgdod != 0;
+            let (raw, overflowed) = if peek {
+                input.take_events(is_kbd, usize::MAX, true, split)
+            } else if capacity == 0 {
+                input.take_events(is_kbd, 0, false, false)
+            } else if rgdod == 0 && capacity >= u32::MAX as usize {
+                input.take_events(is_kbd, usize::MAX, false, false)
+            } else {
+                let (preview, _) = input.take_events(is_kbd, usize::MAX, true, split);
+                let mut raw_take = 0usize;
+                let mut kept = 0usize;
+                for ev in &preview {
+                    raw_take = raw_take.saturating_add(1);
+                    if map_event_ofs(fmt, ev.ofs).is_some() {
+                        kept = kept.saturating_add(1);
+                        if kept >= capacity {
+                            break;
+                        }
+                    }
+                }
+                input.take_events(is_kbd, raw_take, false, false)
+            };
+            let mut mapped = Vec::new();
+            for mut ev in raw {
+                if mapped.len() >= capacity {
+                    break;
+                }
+                if let Some(ofs) = map_event_ofs(fmt, ev.ofs) {
+                    ev.ofs = ofs;
+                    mapped.push(ev);
+                }
+            }
+            (mapped, overflowed)
+        } else {
+            user32::state()
+                .input
+                .borrow_mut()
+                .take_events(is_kbd, capacity, peek, rgdod != 0)
+        };
 
         if rgdod != 0 {
             for (i, event) in events.iter().enumerate() {
                 // The stride comes from the caller rather than from the struct,
                 // in case it passes the larger DirectInput 8 version.
-                let addr = rgdod + i as u32 * cbObjectData;
+                let addr = rgdod.wrapping_add((i as u32).wrapping_mul(cbObjectData));
                 ctx.memory.write(
                     addr,
                     DIDEVICEOBJECTDATA {
@@ -1138,8 +1350,108 @@ pub mod IDirectInputDevice {
         }
     }
 
+    // Wine: dlls/dinput/device.c dinput_device_SetDataFormat / dinput_device_init_user_format
     #[win32_derive::dllexport]
-    pub fn SetDataFormat(_ctx: &mut Context, _this: u32, _lpdf: u32) -> u32 {
+    pub fn SetDataFormat(ctx: &mut Context, this: u32, lpdf: u32) -> u32 {
+        const DIERR_ACQUIRED: u32 = 0x8007_00aa;
+        const DIDF_ABSAXIS: u32 = 0x0000_0001;
+        const DIDFT_OPTIONAL: u32 = 0x8000_0000;
+        if lpdf == 0 {
+            return E_POINTER;
+        }
+        let Some(raw) = crate::guest::bytes(&ctx.memory, lpdf, 24) else {
+            return E_POINTER;
+        };
+        let u32_at = |b: &[u8], off: usize| -> u32 {
+            b.get(off..off.saturating_add(4))
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, u32::from_le_bytes)
+        };
+        let dw_size = u32_at(raw, 0);
+        let dw_obj_size = u32_at(raw, 4);
+        let dw_flags = u32_at(raw, 8);
+        let dw_data_size = u32_at(raw, 12);
+        let dw_num_objs = u32_at(raw, 16);
+        let rgodf = u32_at(raw, 20);
+        if dw_size != 24
+            || dw_obj_size != 16
+            || dw_data_size > 65536
+            || (dw_data_size == 0 && dw_num_objs != 0)
+        {
+            return DIERR_INVALIDPARAM;
+        }
+        let (kind, acquired) = device(this);
+        if acquired {
+            return DIERR_ACQUIRED;
+        }
+        let dev_objs = objects(kind);
+        let mut matched = vec![false; dev_objs.len()];
+        let legacy = is_legacy(this);
+        let mut objs = Vec::new();
+        let count = dw_num_objs.min(1024);
+        if count > 0 {
+            if rgodf == 0 {
+                return DIERR_INVALIDPARAM;
+            }
+            for i in 0..count {
+                let entry_addr = rgodf.wrapping_add(i.wrapping_mul(16));
+                let Some(eb) = crate::guest::bytes(&ctx.memory, entry_addr, 16) else {
+                    return E_POINTER;
+                };
+                let pguid = u32_at(eb, 0);
+                let dw_ofs = u32_at(eb, 4) as usize;
+                let dw_type = u32_at(eb, 8);
+                let guid = if pguid != 0 {
+                    let Some(gb) = crate::guest::bytes(&ctx.memory, pguid, 16) else {
+                        return E_POINTER;
+                    };
+                    <[u8; 16]>::try_from(gb).ok()
+                } else {
+                    None
+                };
+                // Wine: dlls/dinput/device.c match_device_object — match each entry to a distinct
+                // device object; reject required objects that the device lacks.
+                let mut inst = (dw_type >> 8) & 0xffff;
+                if legacy && inst == 0xff {
+                    inst = 0xffff;
+                }
+                let req_type = dw_type & 0xff;
+                let found = dev_objs.iter().enumerate().position(|(idx, dev_obj)| {
+                    !matched.get(idx).copied().unwrap_or(true)
+                        && guid.is_none_or(|g| g == guid_bytes(&dev_obj.guid))
+                        && (inst == 0xffff || inst == ((dev_obj.ty >> 8) & 0xffff))
+                        && (req_type & (dev_obj.ty & 0xff)) != 0
+                });
+                let matched_ofs = if let Some(idx) = found {
+                    if let Some(m) = matched.get_mut(idx) {
+                        *m = true;
+                    }
+                    dev_objs.get(idx).map(|o| o.ofs)
+                } else if dw_type & DIDFT_OPTIONAL == 0 {
+                    return DIERR_INVALIDPARAM;
+                } else {
+                    None
+                };
+                objs.push(DataFormatObj {
+                    guid,
+                    ofs: dw_ofs,
+                    ty: dw_type,
+                    matched_ofs,
+                });
+            }
+        }
+        if kind == DeviceKind::Mouse && dw_flags & DIDF_ABSAXIS != 0 {
+            crate::faked::faked!(
+                "dinput",
+                "IDirectInputDevice::SetDataFormat: DIDF_ABSAXIS on mouse ignored (relative deltas reported)"
+            );
+        }
+        if let Some(d) = lock().devices.get_mut(&this) {
+            d.data_format = Some(DataFormat {
+                data_size: dw_data_size as usize,
+                objs,
+            });
+        }
         DI_OK
     }
 
@@ -1499,6 +1811,7 @@ mod tests {
             legacy: false,
             latch: Default::default(),
             event: 0,
+            data_format: None,
         };
         assert_eq!(device.acquire(&input), DI_OK);
         let key = host::KeyMessage {
@@ -1616,3 +1929,23 @@ mod tests {
 #[cfg(test)]
 #[path = "dinput_qi_tests.rs"]
 mod qi_tests;
+
+#[cfg(test)]
+#[path = "dinput_createw_tests.rs"]
+mod createw_tests;
+
+#[cfg(test)]
+#[path = "dinput_dataformat_tests.rs"]
+mod dataformat_tests;
+
+#[cfg(test)]
+#[path = "dinput_mouse_inst_tests.rs"]
+mod mouse_inst_tests;
+
+#[cfg(test)]
+#[path = "dinput_buffered_format_tests.rs"]
+mod buffered_format_tests;
+
+#[cfg(test)]
+#[path = "dinput_set_data_format_tests.rs"]
+mod set_data_format_tests;

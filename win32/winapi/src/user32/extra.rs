@@ -35,18 +35,12 @@ pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWN
     }
     let parent = match parent {
         0 => super::DESKTOP_HWND,
-        // Wine: dlls/win32u/window.c NtUserSetParent maps HWND_MESSAGE to the message-only
-        // parent; there's none here, so the window becomes top-level (as CreateWindowEx's).
-        HWND_MESSAGE => {
-            crate::faked::faked!(
-                "user32",
-                "SetParent(HWND_MESSAGE): a message-only window is a top-level window here"
-            );
-            super::DESKTOP_HWND
-        }
+        HWND_MESSAGE => super::wnd::ensure_message_parent(),
         p => p,
     };
-    if parent != super::DESKTOP_HWND && !super::wnd::is_window(parent) {
+    if parent != super::DESKTOP_HWND
+        && (!super::wnd::is_window(parent) || super::wnd::is_destroying(parent))
+    {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return HWND::null();
     }
@@ -54,7 +48,7 @@ pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWN
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return HWND::null();
     }
-    if !super::wnd::is_window(child) {
+    if !super::wnd::is_window(child) || super::wnd::is_destroying(child) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return HWND::null();
     }
@@ -145,15 +139,33 @@ pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
     enum_windows(ctx, top_level_windows(), lpEnumFunc, lParam, false)
 }
 
+/// Wine: dlls/user32/win.c EnumThreadWindows: top-level windows belonging to `dwThreadId`.
+#[win32_derive::dllexport]
+pub fn EnumThreadWindows(ctx: &mut Context, dwThreadId: u32, lpfn: u32, lParam: u32) -> bool {
+    let list: Vec<u32> = top_level_windows()
+        .into_iter()
+        .filter(|&h| {
+            super::wnd::with_window(HWND::from_raw(h), |w| w.tid)
+                .unwrap_or(super::message::MAIN_THREAD_ID)
+                == dwThreadId
+        })
+        .collect();
+    enum_windows(ctx, list, lpfn, lParam, false)
+}
+
 /// The top-level windows, top first, the legacy host window among them (EnumWindows's, and
-/// BroadcastSystemMessage's recipients).
+/// BroadcastSystemMessage's recipients), excluding the hidden Message parent window.
 pub(crate) fn top_level_windows() -> Vec<u32> {
     let mut list = Vec::new();
     let host = super::wnd::LEGACY_HOST_HWND;
     if super::wnd::is_window(host) && !state().windows.borrow().windows.contains_key(&host) {
         list.push(host);
     }
-    list.extend(super::wnd::children(0));
+    list.extend(
+        super::wnd::children(0)
+            .into_iter()
+            .filter(|&h| h != super::wnd::MESSAGE_HWND),
+    );
     list
 }
 
@@ -253,12 +265,20 @@ struct Clipboard {
     open: Option<(u32, u32)>,
     owner: u32,
     formats: Vec<(u32, u32)>,
+    seq: u32,
+    changed: bool,
+    viewer: u32,
+    listeners: Vec<u32>,
 }
 
 static CLIPBOARD: std::sync::Mutex<Clipboard> = std::sync::Mutex::new(Clipboard {
     open: None,
     owner: 0,
     formats: Vec::new(),
+    seq: 0,
+    changed: false,
+    viewer: 0,
+    listeners: Vec::new(),
 });
 
 fn with_clipboard<R>(f: impl FnOnce(&mut Clipboard) -> R) -> R {
@@ -315,20 +335,51 @@ pub fn OpenClipboard(ctx: &mut Context, hWndNewOwner: HWND) -> bool {
 /// Wine: server/clipboard.c close_clipboard: not open is FALSE with ERROR_CLIPBOARD_NOT_OPEN.
 #[win32_derive::dllexport]
 pub fn CloseClipboard(ctx: &mut Context) -> bool {
-    with_clipboard(|c| {
+    const WM_DRAWCLIPBOARD: u32 = 0x0308;
+    const WM_CLIPBOARDUPDATE: u32 = 0x031d;
+    let notify = with_clipboard(|c| {
         if c.open_here(ctx.thread_id).is_none() {
             crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
-            return false;
+            return None;
         }
         c.open = None;
-        true
-    })
+        if c.changed {
+            c.changed = false;
+            Some((c.viewer, c.owner, c.listeners.clone()))
+        } else {
+            Some((0, 0, Vec::new()))
+        }
+    });
+    let Some((viewer, owner, listeners)) = notify else {
+        return false;
+    };
+    if viewer != 0 {
+        super::wnd::send_message(ctx, viewer, WM_DRAWCLIPBOARD, owner, 0);
+    }
+    for listener in listeners {
+        super::PostMessageW(ctx, HWND::from_raw(listener), WM_CLIPBOARDUPDATE, 0, 0);
+    }
+    true
 }
 
 /// Wine: server/clipboard.c empty_clipboard: not open is FALSE with ERROR_CLIPBOARD_NOT_OPEN;
 /// else the formats go and the window it was opened with owns it.
 #[win32_derive::dllexport]
 pub fn EmptyClipboard(ctx: &mut Context) -> bool {
+    const WM_DESTROYCLIPBOARD: u32 = 0x0307;
+    let prev_owner = with_clipboard(|c| {
+        if c.open_here(ctx.thread_id).is_none() {
+            crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+            return None;
+        }
+        Some(c.owner)
+    });
+    let Some(prev_owner) = prev_owner else {
+        return false;
+    };
+    if prev_owner != 0 {
+        super::wnd::send_message(ctx, prev_owner, WM_DESTROYCLIPBOARD, 0, 0);
+    }
     with_clipboard(|c| {
         let Some(open) = c.open_here(ctx.thread_id) else {
             crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
@@ -336,6 +387,8 @@ pub fn EmptyClipboard(ctx: &mut Context) -> bool {
         };
         c.formats.clear();
         c.owner = open;
+        c.seq = c.seq.wrapping_add(1);
+        c.changed = true;
         true
     })
 }
@@ -387,6 +440,8 @@ pub fn SetClipboardData(_ctx: &mut Context, uFormat: u32, hMem: u32) -> u32 {
             Some(slot) => slot.1 = hMem,
             None => c.formats.push((uFormat, hMem)),
         }
+        c.seq = c.seq.wrapping_add(1);
+        c.changed = true;
         // (A null handle is a delayed-rendering promise: SetClipboardData returns it, 0.)
         hMem
     })
@@ -429,6 +484,322 @@ pub fn EnumClipboardFormats(ctx: &mut Context, format: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn GetClipboardOwner(_ctx: &mut Context) -> HWND {
     HWND::from_raw(with_clipboard(|c| c.owner))
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserGetClipboardSequenceNumber.
+#[win32_derive::dllexport]
+pub fn GetClipboardSequenceNumber(_ctx: &mut Context) -> u32 {
+    with_clipboard(|c| c.seq)
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserCountClipboardFormats.
+#[win32_derive::dllexport]
+pub fn CountClipboardFormats(_ctx: &mut Context) -> i32 {
+    with_clipboard(|c| i32::try_from(c.formats.len()).unwrap_or(i32::MAX))
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserGetOpenClipboardWindow.
+#[win32_derive::dllexport]
+pub fn GetOpenClipboardWindow(_ctx: &mut Context) -> HWND {
+    HWND::from_raw(with_clipboard(|c| c.open.map_or(0, |(_, w)| w)))
+}
+
+/// If `hwnd` owns the clipboard and holds delayed-rendered formats (`h == 0`), ask it to render
+/// them via `WM_RENDERALLFORMATS` before `WM_DESTROY` tears the window down.
+// Wine: dlls/win32u/clipboard.c release_clipboard_owner
+pub(crate) fn render_clipboard_on_destroy(ctx: &mut Context, hwnd: u32) {
+    const WM_RENDERALLFORMATS: u32 = 0x0306;
+    let needs_render =
+        with_clipboard(|c| c.owner == hwnd && c.formats.iter().any(|&(_, h)| h == 0));
+    if needs_render {
+        super::wnd::send_message(ctx, hwnd, WM_RENDERALLFORMATS, 0, 0);
+    }
+}
+
+/// Clean up clipboard state when `hwnd` is destroyed: drop listener registration, clear viewer,
+/// clear owner (and any still-unrendered delayed formats), and close the clipboard if `hwnd`
+/// holds it open.
+// Wine: server/clipboard.c cleanup_clipboard_window
+pub(crate) fn forget_clipboard_window(ctx: &mut Context, hwnd: u32) {
+    const WM_DRAWCLIPBOARD: u32 = 0x0308;
+    const WM_CLIPBOARDUPDATE: u32 = 0x031d;
+    let notify = with_clipboard(|c| {
+        c.listeners.retain(|&h| h != hwnd);
+        if c.viewer == hwnd {
+            c.viewer = 0;
+        }
+        if c.owner == hwnd {
+            c.owner = 0;
+            let before = c.formats.len();
+            c.formats.retain(|&(_, h)| h != 0);
+            if c.formats.len() != before {
+                c.seq = c.seq.wrapping_add(1);
+                c.changed = true;
+            }
+        }
+        if c.open.is_some_and(|(_, w)| w == hwnd) {
+            c.open = None;
+            if c.changed {
+                c.changed = false;
+                return Some((c.viewer, c.owner, c.listeners.clone()));
+            }
+        }
+        None
+    });
+    if let Some((viewer, owner, listeners)) = notify {
+        if viewer != 0 {
+            super::wnd::send_message(ctx, viewer, WM_DRAWCLIPBOARD, owner, 0);
+        }
+        for listener in listeners {
+            super::PostMessageW(ctx, HWND::from_raw(listener), WM_CLIPBOARDUPDATE, 0, 0);
+        }
+    }
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserGetUpdatedClipboardFormats.
+#[win32_derive::dllexport]
+pub fn GetUpdatedClipboardFormats(
+    ctx: &mut Context,
+    lpuiFormats: u32,
+    cFormats: u32,
+    pcFormatsOut: u32,
+) -> bool {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_NOACCESS: u32 = 998;
+    if pcFormatsOut == 0 {
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    let fmts: Vec<u32> = with_clipboard(|c| c.formats.iter().map(|&(f, _)| f).collect());
+    let count = fmts.len() as u32;
+    if !crate::guest::write_user(&mut ctx.memory, pcFormatsOut, &count.to_le_bytes()) {
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    if count == 0 {
+        return true;
+    }
+    if lpuiFormats == 0 {
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    if cFormats < count {
+        crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    let mut out = Vec::with_capacity((count as usize).saturating_mul(4));
+    for f in &fmts {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    if !crate::guest::write_user(&mut ctx.memory, lpuiFormats, &out) {
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    true
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserGetPriorityClipboardFormat.
+#[win32_derive::dllexport]
+pub fn GetPriorityClipboardFormat(
+    ctx: &mut Context,
+    paFormatPriorityList: u32,
+    cFormats: i32,
+) -> i32 {
+    if with_clipboard(|c| c.formats.is_empty()) {
+        return 0;
+    }
+    if cFormats <= 0 || paFormatPriorityList == 0 {
+        return -1;
+    }
+    let n = (cFormats as u32).min(4096);
+    for i in 0..n {
+        let at = paFormatPriorityList.wrapping_add(i.wrapping_mul(4));
+        let Some(raw) =
+            crate::guest::user_bytes(&ctx.memory, at, 4).and_then(|b| <[u8; 4]>::try_from(b).ok())
+        else {
+            break;
+        };
+        let fmt = u32::from_le_bytes(raw);
+        if fmt != 0 && with_clipboard(|c| c.formats.iter().any(|(f, _)| *f == fmt)) {
+            return fmt as i32;
+        }
+    }
+    -1
+}
+
+/// Wine: dlls/user32/clipboard.c RegisterClipboardFormatW.
+#[win32_derive::dllexport]
+pub fn RegisterClipboardFormatW(ctx: &mut Context, lpszFormat: u32) -> u32 {
+    let name = if lpszFormat == 0 {
+        String::new()
+    } else {
+        let Some(name) = super::guestmem::str_w(&ctx.memory, lpszFormat) else {
+            crate::guest::bad_pointer("RegisterClipboardFormatW", lpszFormat);
+            return 0;
+        };
+        name
+    };
+    super::user_atom(&name).map_or(0, u32::from)
+}
+
+/// Wine: dlls/user32/clipboard.c GetClipboardFormatNameA.
+#[win32_derive::dllexport]
+pub fn GetClipboardFormatNameA(
+    ctx: &mut Context,
+    format: u32,
+    lpszFormatName: u32,
+    cchMaxCount: i32,
+) -> i32 {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    if cchMaxCount <= 0 || lpszFormatName == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(name) = super::wnd::user_atom_name(format) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let bytes: Vec<u8> = name
+        .encode_utf16()
+        .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .collect();
+    let cap = (cchMaxCount as usize).saturating_sub(1);
+    let n = bytes.len().min(cap);
+    let mut out = Vec::with_capacity(n.saturating_add(1));
+    out.extend_from_slice(bytes.get(..n).unwrap_or(&[]));
+    out.push(0);
+    if !crate::guest::write_user(&mut ctx.memory, lpszFormatName, &out) {
+        return 0;
+    }
+    n as i32
+}
+
+/// Wine: dlls/user32/clipboard.c GetClipboardFormatNameW.
+#[win32_derive::dllexport]
+pub fn GetClipboardFormatNameW(
+    ctx: &mut Context,
+    format: u32,
+    lpszFormatName: u32,
+    cchMaxCount: i32,
+) -> i32 {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    if cchMaxCount <= 0 || lpszFormatName == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(name) = super::wnd::user_atom_name(format) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let cap = (cchMaxCount as usize).saturating_sub(1);
+    let n = units.len().min(cap);
+    let mut out = Vec::with_capacity(n.saturating_add(1).saturating_mul(2));
+    for u in units.get(..n).unwrap_or(&[]) {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out.extend_from_slice(&[0, 0]);
+    if !crate::guest::write_user(&mut ctx.memory, lpszFormatName, &out) {
+        return 0;
+    }
+    n as i32
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserSetClipboardViewer.
+#[win32_derive::dllexport]
+pub fn SetClipboardViewer(ctx: &mut Context, hWndNewViewer: HWND) -> HWND {
+    const WM_DRAWCLIPBOARD: u32 = 0x0308;
+    let win = hWndNewViewer.to_raw();
+    if win != 0 && !valid_window(ctx, hWndNewViewer) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return HWND::null();
+    }
+    let (prev, owner) = with_clipboard(|c| {
+        let prev = std::mem::replace(&mut c.viewer, win);
+        (prev, c.owner)
+    });
+    if win != 0 {
+        super::wnd::send_message(ctx, win, WM_DRAWCLIPBOARD, owner, 0);
+    }
+    HWND::from_raw(prev)
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserGetClipboardViewer.
+#[win32_derive::dllexport]
+pub fn GetClipboardViewer(_ctx: &mut Context) -> HWND {
+    HWND::from_raw(with_clipboard(|c| c.viewer))
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserChangeClipboardChain.
+#[win32_derive::dllexport]
+pub fn ChangeClipboardChain(ctx: &mut Context, hWndRemove: HWND, hWndNext: HWND) -> bool {
+    const WM_CHANGECBCHAIN: u32 = 0x030d;
+    let rem = hWndRemove.to_raw();
+    let next = hWndNext.to_raw();
+    if rem == 0 {
+        return false;
+    }
+    enum Action {
+        Done,
+        Forward(u32),
+        None,
+    }
+    let act = with_clipboard(|c| {
+        if c.viewer == rem {
+            c.viewer = next;
+            Action::Done
+        } else if c.viewer != 0 {
+            Action::Forward(c.viewer)
+        } else {
+            Action::None
+        }
+    });
+    match act {
+        Action::Done => true,
+        Action::Forward(viewer) => {
+            super::wnd::send_message(ctx, viewer, WM_CHANGECBCHAIN, rem, next) == 0
+        }
+        Action::None => false,
+    }
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserAddClipboardFormatListener.
+#[win32_derive::dllexport]
+pub fn AddClipboardFormatListener(ctx: &mut Context, hwnd: HWND) -> bool {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    let win = hwnd.to_raw();
+    if win == 0 || !valid_window(ctx, hwnd) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    with_clipboard(|c| {
+        if c.listeners.contains(&win) {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        c.listeners.push(win);
+        true
+    })
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserRemoveClipboardFormatListener.
+#[win32_derive::dllexport]
+pub fn RemoveClipboardFormatListener(ctx: &mut Context, hwnd: HWND) -> bool {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    let win = hwnd.to_raw();
+    if win == 0 || !valid_window(ctx, hwnd) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    with_clipboard(|c| {
+        if let Some(pos) = c.listeners.iter().position(|&h| h == win) {
+            c.listeners.remove(pos);
+            true
+        } else {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            false
+        }
+    })
 }
 
 /// A registered hotkey: (window, id, modifiers, virtual key).

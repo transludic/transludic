@@ -9,8 +9,480 @@ const STATUS_SUCCESS: u32 = 0;
 const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
 const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
 const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
+const STATUS_DLL_NOT_FOUND: u32 = 0xc000_0135;
+const STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xc000_0139;
 const STATUS_INVALID_BUFFER_SIZE: u32 = 0xc000_0206;
 const STATUS_INVALID_INFO_CLASS: u32 = 0xc000_0003;
+
+/// LdrLoadDll: loads the DLL named by UNICODE_STRING `module_filename` and writes its handle to
+/// `*module_handle`. Delegates to kernel32::dll::load_library_ex.
+// Wine: dlls/ntdll/loader.c LdrLoadDll
+#[win32_derive::dllexport]
+pub fn LdrLoadDll(
+    ctx: &mut Context,
+    _path: u32,
+    flags: u32,
+    module_filename: u32,
+    module_handle: u32,
+) -> u32 {
+    if module_filename == 0 || module_handle == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(hdr) = crate::guest::bytes(&ctx.memory, module_filename, 8) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let byte_len = hdr
+        .get(0..2)
+        .and_then(|b| b.try_into().ok())
+        .map(u16::from_le_bytes)
+        .unwrap_or(0) as usize;
+    let buf = hdr
+        .get(4..8)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0);
+    if buf == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(raw) = crate::guest::bytes(&ctx.memory, buf, byte_len) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let units: Vec<u16> = raw
+        .chunks_exact(2)
+        .filter_map(|c| c.try_into().ok().map(u16::from_le_bytes))
+        .collect();
+    let name = String::from_utf16_lossy(&units);
+    let load_flags = if flags != 0 {
+        crate::guest::bytes(&ctx.memory, flags, 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let dont_resolve = load_flags & 1 != 0;
+    let prev_err = crate::kernel32::last_error();
+    let h = crate::kernel32::load_library_ex(
+        ctx,
+        crate::kernel32::trim_trailing_spaces(&name),
+        dont_resolve,
+    );
+    if h != 0 {
+        crate::kernel32::set_last_error(prev_err);
+        if !crate::guest::write_bytes(&mut ctx.memory, module_handle, &h.to_le_bytes()) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        return STATUS_SUCCESS;
+    }
+    let err = crate::kernel32::last_error();
+    crate::kernel32::set_last_error(prev_err);
+    match err {
+        2 | 3 | 126 => STATUS_DLL_NOT_FOUND,
+        127 => STATUS_ENTRYPOINT_NOT_FOUND,
+        193 => STATUS_INVALID_IMAGE_FORMAT,
+        87 => STATUS_INVALID_PARAMETER,
+        _ => STATUS_UNSUCCESSFUL,
+    }
+}
+
+/// NtQuerySection: queries SectionBasicInformation (0) or SectionImageInformation (1) on a
+/// file-mapping section handle.
+// Wine: dlls/ntdll/unix/virtual.c NtQuerySection
+#[win32_derive::dllexport]
+pub fn NtQuerySection(
+    ctx: &mut Context,
+    handle: HANDLE,
+    info_class: u32,
+    info: u32,
+    len: u32,
+    ret_len: u32,
+) -> u32 {
+    crate::kernel32::nt_query_section(ctx, handle, info_class, info, len, ret_len)
+}
+
+/// NtMapViewOfSection: maps a view of a section into the current process.
+// Wine: dlls/ntdll/unix/virtual.c NtMapViewOfSection
+#[allow(clippy::too_many_arguments)]
+#[win32_derive::dllexport]
+pub fn NtMapViewOfSection(
+    ctx: &mut Context,
+    section: HANDLE,
+    process: HANDLE,
+    base_addr: u32,
+    zero_bits: u32,
+    commit_size: u32,
+    offset: u32,
+    view_size: u32,
+    inherit: u32,
+    alloc_type: u32,
+    protect: u32,
+) -> u32 {
+    crate::kernel32::nt_map_view_of_section(
+        ctx,
+        section,
+        process,
+        base_addr,
+        zero_bits,
+        commit_size,
+        offset,
+        view_size,
+        inherit,
+        alloc_type,
+        protect,
+    )
+}
+
+// --- SList & RtlRunOnce ---------------------------------------------------------------------
+
+// Wine: dlls/ntdll/sync.c RtlInitializeSListHead
+#[win32_derive::dllexport]
+pub fn RtlInitializeSListHead(ctx: &mut Context, list_head: u32) {
+    crate::kernel32::InitializeSListHead(ctx, list_head);
+}
+
+// Wine: dlls/ntdll/sync.c RtlInterlockedPushEntrySList
+#[win32_derive::dllexport]
+pub fn RtlInterlockedPushEntrySList(ctx: &mut Context, list_head: u32, list_entry: u32) -> u32 {
+    crate::kernel32::InterlockedPushEntrySList(ctx, list_head, list_entry)
+}
+
+// Wine: dlls/ntdll/sync.c RtlInterlockedPopEntrySList
+#[win32_derive::dllexport]
+pub fn RtlInterlockedPopEntrySList(ctx: &mut Context, list_head: u32) -> u32 {
+    crate::kernel32::InterlockedPopEntrySList(ctx, list_head)
+}
+
+// Wine: dlls/ntdll/sync.c RtlInterlockedFlushSList
+#[win32_derive::dllexport]
+pub fn RtlInterlockedFlushSList(ctx: &mut Context, list_head: u32) -> u32 {
+    crate::kernel32::InterlockedFlushSList(ctx, list_head)
+}
+
+// Wine: dlls/ntdll/sync.c RtlQueryDepthSList
+#[win32_derive::dllexport]
+pub fn RtlQueryDepthSList(ctx: &mut Context, list_head: u32) -> u16 {
+    crate::kernel32::QueryDepthSList(ctx, list_head)
+}
+
+// Wine: dlls/ntdll/sync.c RtlFirstEntrySList
+#[win32_derive::dllexport]
+pub fn RtlFirstEntrySList(ctx: &mut Context, list_head: u32) -> u32 {
+    ctx.memory.atomic_load::<u64>(list_head) as u32
+}
+
+// Wine: dlls/ntdll/sync.c RtlInterlockedPushListSListEx
+#[win32_derive::dllexport]
+pub fn RtlInterlockedPushListSListEx(
+    ctx: &mut Context,
+    list_head: u32,
+    first: u32,
+    last: u32,
+    count: u32,
+) -> u32 {
+    crate::kernel32::slist_push_list(ctx, list_head, first, last, count)
+}
+
+/// RtlInterlockedPushListSList (x86 fastcall: ecx=ListHead, edx=List, [esp+4]=ListEnd, [esp+8]=Count).
+// Wine: dlls/ntdll/sync.c RtlInterlockedPushListSList
+#[win32_derive::dllexport]
+pub fn RtlInterlockedPushListSList(ctx: &mut Context, last: u32, count: u32) -> u32 {
+    let list_head = ctx.cpu.regs.ecx;
+    let first = ctx.cpu.regs.edx;
+    crate::kernel32::slist_push_list(ctx, list_head, first, last, count)
+}
+
+// Wine: dlls/ntdll/sync.c RtlRunOnceInitialize
+#[win32_derive::dllexport]
+pub fn RtlRunOnceInitialize(ctx: &mut Context, once: u32) {
+    ctx.memory.write::<u32>(once, 0);
+}
+
+// Wine: dlls/ntdll/sync.c RtlRunOnceBeginInitialize
+#[win32_derive::dllexport]
+pub fn RtlRunOnceBeginInitialize(
+    ctx: &mut Context,
+    once: u32,
+    flags: u32,
+    context_ptr: u32,
+) -> u32 {
+    crate::kernel32::rtl_run_once_begin(ctx, once, flags, context_ptr)
+}
+
+// Wine: dlls/ntdll/sync.c RtlRunOnceComplete
+#[win32_derive::dllexport]
+pub fn RtlRunOnceComplete(ctx: &mut Context, once: u32, flags: u32, context: u32) -> u32 {
+    crate::kernel32::rtl_run_once_complete(ctx, once, flags, context)
+}
+
+// Wine: dlls/ntdll/sync.c RtlRunOnceExecuteOnce
+#[win32_derive::dllexport]
+pub fn RtlRunOnceExecuteOnce(
+    ctx: &mut Context,
+    once: u32,
+    func: u32,
+    param: u32,
+    context_ptr: u32,
+) -> u32 {
+    crate::kernel32::rtl_run_once_execute(ctx, once, func, param, context_ptr)
+}
+
+// --- heap helpers ---------------------------------------------------------------------------
+
+// Wine: dlls/ntdll/rtl.c RtlGetNtGlobalFlags
+#[win32_derive::dllexport]
+pub fn RtlGetNtGlobalFlags(_ctx: &mut Context) -> u32 {
+    0
+}
+
+// Wine: dlls/ntdll/heap.c RtlLockHeap
+#[win32_derive::dllexport]
+pub fn RtlLockHeap(ctx: &mut Context, handle: u32) -> bool {
+    crate::kernel32::HeapLock(ctx, handle)
+}
+
+// Wine: dlls/ntdll/heap.c RtlUnlockHeap
+#[win32_derive::dllexport]
+pub fn RtlUnlockHeap(ctx: &mut Context, handle: u32) -> bool {
+    crate::kernel32::HeapUnlock(ctx, handle)
+}
+
+// Wine: dlls/ntdll/heap.c RtlWalkHeap
+#[win32_derive::dllexport]
+pub fn RtlWalkHeap(ctx: &mut Context, handle: u32, entry: u32) -> u32 {
+    crate::kernel32::rtl_walk_heap(ctx, handle, entry)
+}
+
+// Wine: dlls/ntdll/heap.c RtlGetUserInfoHeap
+#[win32_derive::dllexport]
+pub fn RtlGetUserInfoHeap(
+    ctx: &mut Context,
+    handle: u32,
+    flags: u32,
+    ptr: u32,
+    user_value: u32,
+    user_flags: u32,
+) -> bool {
+    crate::kernel32::rtl_get_user_info_heap(ctx, handle, flags, ptr, user_value, user_flags)
+}
+
+// Wine: dlls/ntdll/heap.c RtlSetUserValueHeap
+#[win32_derive::dllexport]
+pub fn RtlSetUserValueHeap(
+    ctx: &mut Context,
+    handle: u32,
+    flags: u32,
+    ptr: u32,
+    user_value: u32,
+) -> bool {
+    crate::kernel32::rtl_set_user_value_heap(ctx, handle, flags, ptr, user_value)
+}
+
+// Wine: dlls/ntdll/heap.c RtlSetUserFlagsHeap
+#[win32_derive::dllexport]
+pub fn RtlSetUserFlagsHeap(
+    ctx: &mut Context,
+    handle: u32,
+    flags: u32,
+    ptr: u32,
+    clear: u32,
+    set: u32,
+) -> bool {
+    crate::kernel32::rtl_set_user_flags_heap(ctx, handle, flags, ptr, clear, set)
+}
+
+// --- thread info & VEH ----------------------------------------------------------------------
+
+/// NtQueryInformationThread: supports ThreadBasicInformation (0, 28 bytes).
+// Wine: dlls/ntdll/unix/thread.c NtQueryInformationThread
+#[win32_derive::dllexport]
+pub fn NtQueryInformationThread(
+    ctx: &mut Context,
+    handle: HANDLE,
+    info_class: u32,
+    info: u32,
+    len: u32,
+    ret_len: u32,
+) -> u32 {
+    if ret_len != 0 {
+        let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &0u32.to_le_bytes());
+    }
+    match info_class {
+        0 => {
+            // ThreadBasicInformation: 28 bytes on 32-bit
+            if len != 28 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let Some((exit_status, teb_addr, tid, priority, base_priority)) =
+                crate::kernel32::thread_basic_info(ctx, handle)
+            else {
+                return STATUS_INVALID_HANDLE;
+            };
+            let pid = crate::kernel32::GetCurrentProcessId(ctx);
+            let mut out = Vec::with_capacity(28);
+            for w in [
+                exit_status,
+                teb_addr,
+                pid,
+                tid,
+                1u32, // AffinityMask
+                priority as u32,
+                base_priority as u32,
+            ] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            if !crate::guest::write_bytes(&mut ctx.memory, info, &out) {
+                return 0xc000_0005; // STATUS_ACCESS_VIOLATION
+            }
+            if ret_len != 0 {
+                let _ = crate::guest::write_bytes(&mut ctx.memory, ret_len, &28u32.to_le_bytes());
+            }
+            STATUS_SUCCESS
+        }
+        _ => {
+            crate::faked::faked!(
+                "ntdll",
+                "NtQueryInformationThread: info class not implemented: STATUS_NOT_IMPLEMENTED"
+            );
+            STATUS_NOT_IMPLEMENTED
+        }
+    }
+}
+
+/// NtSetInformationThread: supports ThreadAffinityMask (4), ThreadIdealProcessor (13),
+/// ThreadHideFromDebugger (17), ThreadPriority (2), ThreadBasePriority (3).
+// Wine: dlls/ntdll/unix/thread.c NtSetInformationThread
+#[win32_derive::dllexport]
+pub fn NtSetInformationThread(
+    ctx: &mut Context,
+    handle: HANDLE,
+    info_class: u32,
+    info: u32,
+    len: u32,
+) -> u32 {
+    const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+    if crate::kernel32::thread_basic_info(ctx, handle).is_none() {
+        return STATUS_INVALID_HANDLE;
+    }
+    match info_class {
+        2 => {
+            // ThreadPriority
+            if len != 4 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if info == 0 {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let Some(prio) = crate::guest::bytes(&ctx.memory, info, 4)
+                .and_then(|b| b.try_into().ok())
+                .map(i32::from_le_bytes)
+            else {
+                return STATUS_ACCESS_VIOLATION;
+            };
+            let status = crate::kernel32::set_thread_priority_nt(ctx, handle, prio);
+            if status != STATUS_SUCCESS {
+                return status;
+            }
+            crate::faked::faked!(
+                kind: "differs",
+                "ntdll",
+                "NtSetInformationThread(ThreadPriority): priority is stored for NtQueryInformationThread; host thread scheduling is unchanged"
+            );
+            STATUS_SUCCESS
+        }
+        3 => {
+            // ThreadBasePriority
+            if len != 4 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if info == 0 || crate::guest::bytes(&ctx.memory, info, 4).is_none() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            crate::faked::faked!(
+                "ntdll",
+                "NtSetInformationThread(ThreadBasePriority): accepted without changing host thread priority"
+            );
+            STATUS_SUCCESS
+        }
+        4 => {
+            // ThreadAffinityMask
+            if len != 4 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if info == 0 {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let Some(mask) = crate::guest::bytes(&ctx.memory, info, 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+            else {
+                return STATUS_ACCESS_VIOLATION;
+            };
+            if mask == 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            crate::faked::faked!(
+                "ntdll",
+                "NtSetInformationThread(ThreadAffinityMask): accepted without changing host thread affinity"
+            );
+            STATUS_SUCCESS
+        }
+        13 => {
+            // ThreadIdealProcessor
+            if len != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if info == 0 {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let Some(cpu) = crate::guest::bytes(&ctx.memory, info, 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+            else {
+                return STATUS_ACCESS_VIOLATION;
+            };
+            if cpu > 32 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            crate::faked::faked!(
+                "ntdll",
+                "NtSetInformationThread(ThreadIdealProcessor): accepted without pinning to a host CPU"
+            );
+            STATUS_SUCCESS
+        }
+        17 => {
+            // ThreadHideFromDebugger
+            if len != 0 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            crate::faked::faked!(
+                "ntdll",
+                "NtSetInformationThread(ThreadHideFromDebugger): no debugger attached; accepted as no-op"
+            );
+            STATUS_SUCCESS
+        }
+        _ => {
+            crate::faked::faked!(
+                "ntdll",
+                "NtSetInformationThread: info class not implemented: STATUS_NOT_IMPLEMENTED"
+            );
+            STATUS_NOT_IMPLEMENTED
+        }
+    }
+}
+
+// Wine: dlls/ntdll/exception.c RtlAddVectoredExceptionHandler
+#[win32_derive::dllexport]
+pub fn RtlAddVectoredExceptionHandler(ctx: &mut Context, first: u32, handler: u32) -> u32 {
+    crate::kernel32::AddVectoredExceptionHandler(ctx, first, handler)
+}
+
+// Wine: dlls/ntdll/exception.c RtlRemoveVectoredExceptionHandler
+#[win32_derive::dllexport]
+pub fn RtlRemoveVectoredExceptionHandler(ctx: &mut Context, handle: u32) -> u32 {
+    crate::kernel32::RemoveVectoredExceptionHandler(ctx, handle)
+}
 
 /// NtQueueApcThread: `func(arg1, arg2, arg3)` queued to the thread, run in its next alertable
 /// wait as QueueUserAPC's (whose single argument is the one-argument case of this). A handle
@@ -61,15 +533,31 @@ pub(crate) fn handle_is_open(ctx: &Context, handle: HANDLE) -> bool {
         return true;
     }
     raw == ctx.thread_handle
+        || (raw != 0 && raw == crate::kernel32::cwd_handle())
         || crate::kernel32::lock().objects.get(handle).is_some()
         || crate::kernel32::selfproc::is_open(raw)
 }
 
-/// NtQueryObject. ObjectHandleFlagInformation (4) as Wine's: handles here are never inheritable
-/// or protected from closing (SetHandleInformation keeps no flags), so both are FALSE. The
-/// classes that need the object's granted access, name or type (Basic 0, Name 1, Type 2,
-/// Types 3) aren't tracked by this handle table: STATUS_NOT_IMPLEMENTED, as Wine's answer for
-/// a class it lacks, and logged.
+/// Map generic file rights to specific rights for ObjectBasicInformation::GrantedAccess.
+fn map_granted_access(access: u32) -> u32 {
+    let mut a = access;
+    if a & 0x8000_0000 != 0 {
+        a |= 0x0012_0089; // FILE_GENERIC_READ
+    }
+    if a & 0x4000_0000 != 0 {
+        a |= 0x0012_0116; // FILE_GENERIC_WRITE
+    }
+    if a & 0x2000_0000 != 0 {
+        a |= 0x0012_00a0; // FILE_GENERIC_EXECUTE
+    }
+    if a & 0x1000_0000 != 0 {
+        a |= 0x001f_01ff; // FILE_ALL_ACCESS
+    }
+    a & 0x01ff_ffff
+}
+
+/// NtQueryObject. Supports ObjectBasicInformation (0) and ObjectHandleFlagInformation (4).
+/// Name (1), Type (2), and Types (3) remain STATUS_NOT_IMPLEMENTED.
 // Wine: dlls/ntdll/unix/file.c NtQueryObject
 #[win32_derive::dllexport]
 pub fn NtQueryObject(
@@ -84,6 +572,35 @@ pub fn NtQueryObject(
         ctx.memory.write::<u32>(used_len, 0);
     }
     match info_class {
+        0 => {
+            // ObjectBasicInformation (56 bytes: Attributes, GrantedAccess, HandleCount, PointerCount, ...)
+            if len < 56 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let raw = handle.to_raw();
+            if !handle_is_open(ctx, handle) {
+                return STATUS_INVALID_HANDLE;
+            }
+            let granted = if raw != 0 && raw == crate::kernel32::cwd_handle() {
+                0x0010_0020 // FILE_TRAVERSE | SYNCHRONIZE
+            } else if let Some(acc) = crate::kernel32::file_handle_access(raw) {
+                map_granted_access(acc)
+            } else {
+                0x001f_01ff
+            };
+            let mut buf = Vec::with_capacity(56);
+            for w in [0u32, granted, 1u32, 1u32] {
+                buf.extend_from_slice(&w.to_le_bytes());
+            }
+            buf.resize(56, 0);
+            if !crate::guest::write_bytes(&mut ctx.memory, ptr, &buf) {
+                return 0xc000_0005; // STATUS_ACCESS_VIOLATION
+            }
+            if used_len != 0 {
+                ctx.memory.write::<u32>(used_len, 56);
+            }
+            STATUS_SUCCESS
+        }
         4 => {
             if len < 2 {
                 return STATUS_INVALID_BUFFER_SIZE;
@@ -91,7 +608,9 @@ pub fn NtQueryObject(
             if !handle_is_open(ctx, handle) {
                 return STATUS_INVALID_HANDLE;
             }
-            ctx.memory.write::<[u8; 2]>(ptr, [0, 0]); // Inherit, ProtectFromClose
+            let flags = crate::kernel32::get_flags(handle.to_raw());
+            ctx.memory
+                .write::<[u8; 2]>(ptr, [u8::from(flags & 1 != 0), u8::from(flags & 2 != 0)]);
             if used_len != 0 {
                 ctx.memory.write::<u32>(used_len, 2);
             }
@@ -100,7 +619,7 @@ pub fn NtQueryObject(
         _ => {
             crate::faked::faked!(
                 "ntdll",
-                "NtQueryObject: basic/name/type information not tracked: STATUS_NOT_IMPLEMENTED"
+                "NtQueryObject: name/type information not tracked: STATUS_NOT_IMPLEMENTED"
             );
             STATUS_NOT_IMPLEMENTED
         }
@@ -152,6 +671,11 @@ mod tests {
         );
         assert_eq!(
             NtQueryObject(&mut ctx, me, 0, out, 56, used),
+            STATUS_SUCCESS
+        );
+        assert_eq!(ctx.memory.read::<u32>(used), 56);
+        assert_eq!(
+            NtQueryObject(&mut ctx, me, 1, out, 56, used),
             STATUS_NOT_IMPLEMENTED
         );
         assert_eq!(ctx.memory.read::<u32>(used), 0);

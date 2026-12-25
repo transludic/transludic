@@ -34,6 +34,7 @@ mod expand_env_wine;
 pub mod export_table;
 mod extra;
 mod file;
+mod find_short_wine;
 mod fls;
 mod format_msg;
 mod ftime;
@@ -42,6 +43,7 @@ mod hlocal;
 mod image_file;
 mod iocb;
 mod iocp;
+mod k32file3;
 mod ldr;
 mod legacy;
 mod lfile;
@@ -113,6 +115,7 @@ pub use misc::*;
 pub use mui::*;
 pub use nls::*;
 pub use pipe::*;
+pub(crate) use process::exit_process;
 pub use process::*;
 pub use procmem::*;
 pub use profile_wine::*;
@@ -163,6 +166,8 @@ pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
 mod tests_getfiletype;
 #[cfg(test)]
+mod tests_heap_user_info_realloc;
+#[cfg(test)]
 mod tests_k32c;
 #[cfg(test)]
 mod tests_k32d;
@@ -194,6 +199,8 @@ mod tests_cmdline_peb;
 #[cfg(test)]
 mod tests_cname;
 #[cfg(test)]
+mod tests_comm_dcb;
+#[cfg(test)]
 mod tests_console_child;
 #[cfg(test)]
 mod tests_console_cp;
@@ -209,6 +216,8 @@ mod tests_console_fixes;
 mod tests_console_inherit;
 #[cfg(test)]
 mod tests_console_peb;
+#[cfg(test)]
+mod tests_copyfile_checks;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
@@ -228,6 +237,14 @@ mod tests_datafile;
 #[cfg(test)]
 mod tests_debug_events;
 #[cfg(test)]
+mod tests_delete_on_close_map;
+#[cfg(test)]
+mod tests_delete_on_close_overlay;
+#[cfg(test)]
+mod tests_dir_handle;
+#[cfg(test)]
+mod tests_dirchanges_latch;
+#[cfg(test)]
 mod tests_dont_resolve;
 #[cfg(test)]
 mod tests_dosdev;
@@ -238,6 +255,8 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_dup_mapping_access;
+#[cfg(test)]
 mod tests_env_a;
 #[cfg(test)]
 mod tests_env_defaults;
@@ -246,6 +265,8 @@ mod tests_event_handoff;
 #[cfg(test)]
 mod tests_find_altname;
 #[cfg(test)]
+mod tests_find_file_times;
+#[cfg(test)]
 mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
@@ -253,6 +274,8 @@ mod tests_format_sysmsg;
 mod tests_gsize;
 #[cfg(test)]
 mod tests_handle_flags;
+#[cfg(test)]
+mod tests_handle_flags_dup;
 #[cfg(test)]
 mod tests_handle_info;
 #[cfg(test)]
@@ -269,6 +292,8 @@ mod tests_heap_inplace;
 mod tests_heap_own_lock;
 #[cfg(test)]
 mod tests_heap_ranges;
+#[cfg(test)]
+mod tests_heap_rtl;
 #[cfg(test)]
 mod tests_heap_validate;
 #[cfg(test)]
@@ -294,6 +319,10 @@ mod tests_k32e_r1;
 #[cfg(test)]
 mod tests_k32e_refused;
 #[cfg(test)]
+mod tests_k32file3;
+#[cfg(test)]
+mod tests_k32file3_r1;
+#[cfg(test)]
 mod tests_k32ntquery;
 #[cfg(test)]
 mod tests_k32ntquery2;
@@ -303,6 +332,8 @@ mod tests_k32proc3;
 mod tests_load_file;
 #[cfg(test)]
 mod tests_load_imports;
+#[cfg(test)]
+mod tests_locale_enum;
 #[cfg(test)]
 mod tests_mailslot;
 #[cfg(test)]
@@ -316,9 +347,25 @@ mod tests_minor_review2;
 #[cfg(test)]
 mod tests_module_file_name;
 #[cfg(test)]
+mod tests_module_ldr;
+#[cfg(test)]
 mod tests_mui;
 #[cfg(test)]
+mod tests_nt_map_fixed_base;
+#[cfg(test)]
+mod tests_nt_map_image_view;
+#[cfg(test)]
+mod tests_nt_section;
+#[cfg(test)]
+mod tests_nt_thread_info;
+#[cfg(test)]
+mod tests_nt_thread_priority;
+#[cfg(test)]
+mod tests_nul_device;
+#[cfg(test)]
 mod tests_oem;
+#[cfg(test)]
+mod tests_path_long;
 #[cfg(test)]
 mod tests_profile_wine;
 #[cfg(test)]
@@ -346,6 +393,8 @@ mod tests_shortname;
 #[cfg(test)]
 mod tests_shortname_overlay;
 #[cfg(test)]
+mod tests_slist_initonce;
+#[cfg(test)]
 mod tests_stack_guarantee;
 #[cfg(test)]
 mod tests_startinfo_reserved2;
@@ -368,6 +417,8 @@ mod tests_sync_open;
 #[cfg(test)]
 mod tests_sysproc;
 #[cfg(test)]
+mod tests_teb_openthread;
+#[cfg(test)]
 mod tests_teblocale;
 #[cfg(test)]
 mod tests_terminate;
@@ -375,6 +426,8 @@ mod tests_terminate;
 mod tests_threadcp;
 #[cfg(test)]
 mod tests_thunkconnect;
+#[cfg(test)]
+mod tests_time_conv;
 #[cfg(test)]
 mod tests_tlj3;
 #[cfg(test)]
@@ -396,6 +449,8 @@ mod tests_valloc_fileview;
 #[cfg(test)]
 mod tests_veh;
 #[cfg(test)]
+mod tests_virtual_views;
+#[cfg(test)]
 mod tests_volguid;
 #[cfg(test)]
 mod tests_volpath;
@@ -409,5 +464,7 @@ mod tests_whiteout;
 mod tests_whiteout2;
 #[cfg(test)]
 mod tests_xproc;
+#[cfg(test)]
+mod tests_xproc_events;
 #[cfg(test)]
 mod wine_ported_tests;

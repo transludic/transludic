@@ -45,7 +45,7 @@ fn device(ctx: &mut Context) -> u32 {
     let d3d = Direct3DCreate9(ctx, 32);
     let host = crate::user32::create_host_window("t", 64, 64).to_raw();
     let mut pp = [0u32; 14];
-    (pp[0], pp[1], pp[2], pp[3], pp[6], pp[8]) = (64, 64, D3DFMT_X8R8G8B8, 1, 1, 1);
+    (pp[0], pp[1], pp[2], pp[3], pp[6], pp[8], pp[11]) = (64, 64, D3DFMT_X8R8G8B8, 1, 1, 1, 1);
     ctx.memory.write(A, pp);
     assert_eq!(
         IDirect3D9::CreateDevice(ctx, d3d, 0, 1, host, 0x40, A, OUT),

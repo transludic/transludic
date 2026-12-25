@@ -23,6 +23,8 @@ const FILTER_NONE: u32 = 1;
 
 fn setup() -> Context {
     let ctx = big_context();
+    // render_tests does not use FILE (0x40_0000); give the 1024x1024 staging copy enough heap.
+    crate::kernel32::lock().process_heap = crate::Heap::new(0x10_0000, 0xe0_0000);
     unsafe {
         ID3DXRenderToSurface::VTABLE = crate::test_util::RET;
     }

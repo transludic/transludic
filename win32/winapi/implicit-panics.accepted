@@ -118,11 +118,6 @@ crash.rs::coverage_json::index::bits[k/8] 1
 crash.rs::fail_test::arith::runtime::guest_size()asu32+(16<<20) 1
 crash.rs::fail_test::explicit::panic!("THESEUS_FAIL_TEST:{kind}") 1
 crash.rs::fail_test::unwrap::FAIL_TEST.lock().unwrap() 1
-crash.rs::guard_guest::arith::(base+(1usize<<32)) 1
-crash.rs::guard_guest::arith::(base+mem.bytes.len()+(64<<10)+page-1) 1
-crash.rs::guard_guest::arith::from-base 1
-crash.rs::guard_guest::arith::to-base 1
-crash.rs::guard_guest::arith::to-from 1
 crash.rs::guard_guest::unwrap::GUARD.lock().unwrap() 1
 crash.rs::install::arith::now_ms()+(secs*1000.0)asu64 1
 crash.rs::install::unwrap::FAIL_TEST.lock().unwrap() 1
@@ -204,7 +199,6 @@ d3d6/ddraw.rs::fill_ddcaps::arith::sizeasusize-4 1
 d3d6/ddraw.rs::fill_ddcaps::slice::ctx.memory[caps+4..][..sizeasusize-4] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d6/ddraw.rs::vid_mem_used::arith::s.width*s.height*bpp 1
 d3d6/mod.rs::blt::arith::fx+80 2
-d3d6/mod.rs::create_surface::arith::32-w.max(h).leading_zeros() 1
 d3d6/mod.rs::create_surface::arith::desc+104 1
 d3d6/mod.rs::create_surface::arith::desc+108 1
 d3d6/mod.rs::create_surface::arith::desc+12 1
@@ -214,7 +208,6 @@ d3d6/mod.rs::create_surface::arith::desc+4 1
 d3d6/mod.rs::create_surface::arith::desc+64 1
 d3d6/mod.rs::create_surface::arith::desc+72 1
 d3d6/mod.rs::create_surface::arith::desc+8 1
-d3d6/mod.rs::create_surface::clamp::.clamp(1,full) 1
 d3d6/mod.rs::create_surface::unwrap::d3d9::lock().objects.get_mut(&top).unwrap() 1
 d3d6/mod.rs::create_surface::unwrap::lock().surfaces.get_mut(&prev).unwrap() 1
 d3d6/mod.rs::create_surface::unwrap::lock().surfaces.get_mut(&top).unwrap() 2
@@ -583,7 +576,6 @@ d3d9/mod.rs::IDirect3DDevice9::GetPixelShaderConstantF::index::st.ps_const_f[(St
 d3d9/mod.rs::IDirect3DDevice9::GetPixelShaderConstantI::arith::(StartRegister+i) 1
 d3d9/mod.rs::IDirect3DDevice9::GetPixelShaderConstantI::arith::pConstantData+16*i 1
 d3d9/mod.rs::IDirect3DDevice9::GetPixelShaderConstantI::index::st.ps_const_i[(StartRegister+i)asusize] 1
-d3d9/mod.rs::IDirect3DDevice9::GetRenderTarget::index::lock().render_targets[RenderTargetIndexasusize] 1
 d3d9/mod.rs::IDirect3DDevice9::GetVertexShaderConstantB::arith::(StartRegister+i) 1
 d3d9/mod.rs::IDirect3DDevice9::GetVertexShaderConstantB::arith::pConstantData+4*i 1
 d3d9/mod.rs::IDirect3DDevice9::GetVertexShaderConstantB::index::st.vs_const_b[(StartRegister+i)asusize] 1
@@ -602,7 +594,6 @@ d3d9/mod.rs::IDirect3DDevice9::SetPixelShaderConstantF::index::st.ps_const_f[(re
 d3d9/mod.rs::IDirect3DDevice9::SetPixelShaderConstantI::arith::(reg_idx+i) 1
 d3d9/mod.rs::IDirect3DDevice9::SetPixelShaderConstantI::arith::data+16*i 1
 d3d9/mod.rs::IDirect3DDevice9::SetPixelShaderConstantI::index::st.ps_const_i[(reg_idx+i)asusize] 1
-d3d9/mod.rs::IDirect3DDevice9::SetRenderTarget::index::st.render_targets[RenderTargetIndexasusize] 1
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantB::arith::(reg_idx+i) 1
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantB::arith::data+4*i 1
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantB::index::st.vs_const_b[(reg_idx+i)asusize] 1
@@ -639,17 +630,6 @@ d3d9/mod.rs::note_locked::arith::(last.0+last.1).max(off+len)-last.0 1
 d3d9/mod.rs::note_locked::arith::last.0+last.1 1
 d3d9/mod.rs::object_data::unwrap::st.objects.get_mut(&this).unwrap() 1
 d3d9/mod.rs::read_decl::arith::addr+8*i 1
-d3d9/mod.rs::read_level::arith::(o.width*o.height) 1
-d3d9/mod.rs::read_level::arith::n*4 2
-d3d9/mod.rs::read_level::index::s[0] 3
-d3d9/mod.rs::read_level::index::s[1] 2
-d3d9/mod.rs::read_level::index::s[2] 1
-d3d9/mod.rs::read_level::index::s[3] 1
-d3d9/mod.rs::read_level::slice-api::.copy_from_slice(&[s[0],s[1]]) 1
-d3d9/mod.rs::read_level::slice-api::.copy_from_slice(&[s[2],s[1],s[0],s[3]]) 1
-d3d9/mod.rs::read_level::slice-api::.copy_from_slice(&px[..n*4]) 1
-d3d9/mod.rs::read_level::slice::out[..n*4] 1
-d3d9/mod.rs::read_level::slice::px[..n*4] 1
 d3d9/mod.rs::read_shader::arith::4*nasusize 1
 d3d9/mod.rs::reset_states::index::r[k] 1
 d3d9/mod.rs::restore_copy::arith::st.copies_restored+=1 1
@@ -774,7 +754,6 @@ d3d9/wgpu/mod.rs::Gpu::ps_block::index::r[rs::ALPHAREF] 1
 d3d9/wgpu/mod.rs::Gpu::ps_block::index::r[rs::FOGCOLOR] 1
 d3d9/wgpu/mod.rs::Gpu::ps_block::index::r[rs::TEXTUREFACTOR] 1
 d3d9/wgpu/mod.rs::Gpu::ps_block::slice::st.ps_const_f[..n] 1
-d3d9/wgpu/mod.rs::Gpu::sampler::arith::s[ss::MAXMIPLEVEL]+1 1
 d3d9/wgpu/mod.rs::Gpu::sync_buffer::arith::(b.div_ceil(4)*4) 1
 d3d9/wgpu/mod.rs::Gpu::sync_buffer::arith::(b4-a4) 1
 d3d9/wgpu/mod.rs::Gpu::sync_buffer::arith::(offset+len) 1
@@ -931,12 +910,7 @@ d3d9/wgsl.rs::vertex_conv::arith::1+missing.len()asu32 1 # OpenGL front end / We
 d3d9/wgsl.rs::vertex_conv::index::key.kinds[nasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 ddraw/ddraw.rs::Frame::send::arith::width*4 1
 ddraw/mod.rs::GUID::fmt::unwrap::self.0.3[..2].try_into().unwrap() 1
-dinput.rs::IDirectInputDevice::GetDeviceData::arith::rgdod+iasu32*cbObjectData 1
-dinput.rs::IDirectInputDevice::GetDeviceState::arith::12+index 2
-dinput.rs::IDirectInputDevice::GetDeviceState::arith::ofs+4 2
-dinput.rs::IDirectInputDevice::GetDeviceState::index::buf[12+index] 1
-dinput.rs::IDirectInputDevice::GetDeviceState::slice-api::.copy_from_slice(&value.to_le_bytes()) 1
-dinput.rs::IDirectInputDevice::GetDeviceState::slice::buf[ofs..ofs+4] 1
+dinput.rs::IDirectInputDevice::GetDeviceState::arith::12+index 1
 dinput.rs::IDirectInputDevice::GetProperty::arith::pdiph+DIPROPDWORD_DWDATA 1
 dinput.rs::IDirectInputDevice::SetProperty::arith::pdiph+DIPROPDWORD_DWDATA 1
 dinput.rs::IDirectInputDevice::key_property::arith::at+=2 1
@@ -1368,38 +1342,15 @@ gl/state.rs::transpose::index::m[(i%4)*4+i/4] 1 # OpenGL front end / WebGPU laye
 handle.rs::V::reserve::arith::self.next.to_raw()+1 1
 heap.rs::Core::alloc::explicit::panic!("heap{:#x}({})outofmemoryfor{size:#x}bytes",self.addr,self.desc) 1 # winapi's own allocations (dsound, winmm, hlocal, the CRT's malloc) abort with the heap's name when guest memory runs out; a program's HeapAlloc takes try_alloc and returns NULL (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::alloc_big::arith::(block-4-requested) 1 # block is requested + 4 rounded up to 8 (a checked add, two lines above) (heap.rs::Heap:: until ticket 2977 renamed the type)
-heap.rs::Core::alloc_big::arith::header+4 2 # header is 28 bytes into a range the pool or the mappings just gave, which is at least a page (heap.rs::Heap:: until ticket 2977 renamed the type)
-heap.rs::Core::alloc_big::arith::start+range_size 2 # the end of a range the pool or the mappings just gave: inside guest address space (heap.rs::Heap:: until ticket 2977 renamed the type)
+heap.rs::Core::alloc_big::arith::start+range_size 1 # the end of a range the pool or the mappings just gave: inside guest address space (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::big_blocks::arith::r.end-r.start 1 # a big block's range: made as start..start + size, and shrink only moves its end down to a page boundary past the block's header (heap.rs::Heap:: until ticket 2977 renamed the type)
-heap.rs::Core::new::arith::addr+size 1 # a fixed heap over a range its creator already mapped (winapi's own callers and tests, no guest value) (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::shrink::arith::(new_block-4-size) 1 # new_block is size + 4 rounded up to 8 (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::shrink::arith::(size+4+SLACK) 1 # HeapReAlloc calls shrink only with a size no larger than the live block's own, which is below the block's size (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::shrink::arith::addr-4 1 # HeapReAlloc checked the block live first: its header is the 4 bytes before it, inside the heap (heap.rs::Heap:: until ticket 2977 renamed the type)
-heap.rs::Core::shrink::arith::at+new_block 2 # inside the old block: new_block <= old_block is asserted above (heap.rs::Heap:: until ticket 2977 renamed the type)
-heap.rs::Core::shrink::arith::old_block-new_block 1 # guarded by new_block < old_block on the line above (heap.rs::Heap:: until ticket 2977 renamed the type)
-heap.rs::Core::shrink::arith::tail+4 1 # tail is the freed end of the old block, at least 8 bytes before the block's end (heap.rs::Heap:: until ticket 2977 renamed the type)
-heap.rs::Core::size::arith::(header&!SLACK)-4-(header&SLACK) 1 # a live block's header (callers check is_live first): its size is at least 4 plus its slack (heap.rs::Heap:: until ticket 2977 renamed the type)
-heap.rs::Core::size::arith::addr-4 1 # callers check the block live first: its header is the 4 bytes before it, inside the heap (heap.rs::Heap:: until ticket 2977 renamed the type)
+heap.rs::Core::shrink::arith::at+new_block 1 # inside the old block: new_block <= old_block is asserted above (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::Core::stats::arith::f.size+self.big_blocks().1 1 # bytes of the heap's segments plus its big blocks' ranges: disjoint parts of a 4 GiB address space (heap.rs::Heap:: until ticket 2977 renamed the type)
-heap.rs::FreeList::add_segment::arith::(size-(start-addr)) 1
-heap.rs::FreeList::add_segment::arith::addr+(4u32.wrapping_sub(addr)&SLACK) 1
-heap.rs::FreeList::add_segment::arith::self.size+=size 1
-heap.rs::FreeList::alloc::arith::(size-4-requested) 1
-heap.rs::FreeList::alloc::arith::addr+4 1
-heap.rs::FreeList::free::arith::addr-4 1
-heap.rs::FreeList::new::arith::(size-(start-addr)) 1
-heap.rs::FreeList::new::arith::addr+(4u32.wrapping_sub(addr)&SLACK) 1
 heap.rs::FreeList::release::arith::addr+size 1
-heap.rs::FreeList::release::arith::insert_index-1 3
-heap.rs::FreeList::release::arith::next.addr-=size 1
-heap.rs::FreeList::release::arith::next.size+=size 1
 heap.rs::FreeList::release::arith::prev.addr+prev.size 1
-heap.rs::FreeList::release::arith::prev.size+=next_size 1
-heap.rs::FreeList::release::arith::prev.size+=size 1
-heap.rs::FreeList::release::index::self.nodes[insert_index-1] 2
-heap.rs::FreeList::release::index::self.nodes[insert_index] 1
-heap.rs::FreeList::release::index::self.nodes[prev_i] 1
-heap.rs::FreeNode::range::arith::self.addr+self.size 1
 heap.rs::pool_give::arith::i+1 4
 heap.rs::pool_give::arith::i-1 2
 heap.rs::pool_give::index::pool[i+1] 2
@@ -1538,7 +1489,10 @@ kernel32/apc.rs::overlapped_offset::arith::overlapped+12 1
 kernel32/apc.rs::overlapped_offset::arith::overlapped+8 1
 kernel32/apc.rs::queue::unwrap::QUEUE.lock().unwrap() 1
 kernel32/apc.rs::run_apcs::unwrap::QUEUE.lock().unwrap() 1
+kernel32/dll.rs::Exports::module::arith::self.modules.len()-1 1 # right after self.modules.push
+kernel32/dll.rs::Exports::module::index::self.modules[index] 1 # index from position() or just-pushed len()-1
 kernel32/dll.rs::Exports::module_handle::arith::MODULE_HANDLE_BASE+indexasu32 1
+kernel32/dll.rs::Exports::module_of_address::arith::MODULE_HANDLE_BASE+indexasu32 1 # index into loaded builtin DLL list (< 100 entries)
 kernel32/dll.rs::GetModuleFileNameA::arith::lpFilename.addr+iasu32 1
 kernel32/dll.rs::GetModuleFileNameW::arith::lpFilename.addr+2*iasu32 1
 kernel32/dll.rs::copy_module_path::arith::sizeasusize-1 1
@@ -1557,6 +1511,30 @@ kernel32/event.rs::named::arith::*refs+=1 1
 kernel32/event.rs::thread_ended::arith::t.refs-=1 1
 kernel32/event.rs::try_claim::arith::m.count+=1 1
 kernel32/event.rs::try_claim::arith::sem.count-=1 1
+kernel32/export_table.rs::ModuleExports::find::arith::(lo+hi)/2 1 # binary search over static compile-time export table (lo < hi <= ends.len())
+kernel32/export_table.rs::ModuleExports::find::arith::mid+1 1 # binary search over static compile-time export table (mid < hi)
+kernel32/export_table.rs::ModuleExports::find::index::self.ends[mid] 1 # binary search invariant lo <= mid < hi <= self.ends.len()
+kernel32/export_table.rs::ModuleExports::name::index::self.ends[before] 1 # i < ends.len(), before = i - 1
+kernel32/export_table.rs::ModuleExports::name::index::self.ends[i] 1 # called from find() with i = mid < ends.len()
+kernel32/export_table.rs::ModuleExports::name::str-slice::self.names[startasusize..self.ends[i].0asusize] 1 # offsets built at compile time by module_exports! from UTF-8 str lengths
+kernel32/export_table.rs::before::arith::i+=1 1 # compile-time const fn (module_exports!)
+kernel32/export_table.rs::before::index::a[i] 2 # compile-time const fn, guarded by i < a.len() && i < b.len()
+kernel32/export_table.rs::before::index::b[i] 2 # compile-time const fn, guarded by i < a.len() && i < b.len()
+kernel32/export_table.rs::ends::arith::at+=exports[i].0.len() 1 # compile-time const fn (module_exports!)
+kernel32/export_table.rs::ends::arith::i+=1 1 # compile-time const fn (module_exports!)
+kernel32/export_table.rs::ends::index::ends[i] 1 # compile-time const fn, guarded by i < N
+kernel32/export_table.rs::ends::index::exports[i] 2 # compile-time const fn, guarded by i < N == exports.len()
+kernel32/export_table.rs::names::arith::at+=1 1 # compile-time const fn (module_exports!)
+kernel32/export_table.rs::names::arith::i+=1 1 # compile-time const fn (module_exports!)
+kernel32/export_table.rs::names::arith::j+=1 1 # compile-time const fn (module_exports!)
+kernel32/export_table.rs::names::index::exports[i] 1 # compile-time const fn, guarded by i < exports.len()
+kernel32/export_table.rs::names::index::name[j] 1 # compile-time const fn, guarded by j < name.len()
+kernel32/export_table.rs::names::index::names[at] 1 # compile-time const fn, LEN == sum of name lengths
+kernel32/export_table.rs::names_len::arith::i+=1 1 # compile-time const fn (module_exports!)
+kernel32/export_table.rs::names_len::arith::i-1 1 # compile-time const fn, guarded by i != 0
+kernel32/export_table.rs::names_len::arith::len+=exports[i].0.len() 1 # compile-time const fn (module_exports!)
+kernel32/export_table.rs::names_len::index::exports[i-1] 1 # compile-time const fn, guarded by i != 0 && i < exports.len()
+kernel32/export_table.rs::names_len::index::exports[i] 2 # compile-time const fn, guarded by i < exports.len()
 kernel32/extra.rs::GetComputerNameW::arith::name.len()asu32+1 2
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::b'A'+i 1
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::out.len()asu32+1 2
@@ -1582,8 +1560,6 @@ kernel32/extra.rs::SystemTimeToFileTime::arith::(153*mp+2)/5+d-1 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::(m+9)%12 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::(ms_total*10_000+116_444_736_000_000_000) 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::era*146_097+doe-719_468 1
-kernel32/extra.rs::SystemTimeToFileTime::arith::lpFileTime+4 1
-kernel32/extra.rs::SystemTimeToFileTime::arith::lpSystemTime+2*i 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::y-1 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::y2-era*400 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::yoe*365+yoe/4-yoe/100+doy 1
@@ -1761,9 +1737,6 @@ kernel32/time.rs::vbench_after_sleep::unwrap::VB_STARTED.lock().unwrap() 1
 kernel32/vista.rs::GetProcessTimes::arith::host::host().time()asu64*10_000 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()+1 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()asu32+1 1
-kernel32/vista.rs::MapViewOfFile::arith::addr+offsetasu32 1
-kernel32/vista.rs::MapViewOfFile::arith::total+=n 1
-kernel32/vista.rs::MapViewOfFile::slice::buf[total..] 1
 kernel32/vista.rs::SizeofResource::unwrap::RESOURCE_SIZES.lock().unwrap() 1
 kernel32/vista.rs::find_resource_addr::unwrap::RESOURCE_SIZES.lock().unwrap() 1
 kernel32/vista.rs::lstrcpynA::arith::i+=1 1
@@ -1977,13 +1950,6 @@ msvcrt/setjmp.rs::save::arith::buf+x86::REGISTRATION 1
 msvcrt/setjmp.rs::save::arith::buf+x86::TRYLEVEL 1
 msvcrt/startup.rs::_initterm::arith::p+=ps 1
 msvcrt/startup.rs::_initterm_e::arith::p+=ps 1
-msvcrt/startup.rs::args::arith::1+rest.iter().take_while(|&&b|b==b'\\').count() 1
-msvcrt/startup.rs::args::arith::arr+ps*kasu32 1
-msvcrt/startup.rs::args::arith::ps*(list.len()asu32+1) 1
-msvcrt/startup.rs::args::arith::run-1 1
-msvcrt/startup.rs::args::arith::run/2 1
-msvcrt/startup.rs::args::slice::rest[1..] 2
-msvcrt/startup.rs::args::slice::rest[run-1..] 1
 msvcrt/stdio.rs::_findnext64::arith::find.index+=1 1
 msvcrt/stdio.rs::_getcwd::arith::(bytes.len()asi32+1) 1
 msvcrt/stdio.rs::_getcwd::arith::buf+bytes.len()asu32 1
@@ -2026,16 +1992,10 @@ msvcrt/stdio.rs::write_find::slice::name[..n] 1
 msvcrt/stdio.rs::write_out::arith::iob(ctx)+file_size(ctx) 1
 msvcrt/string.rs::atoi::arith::(c-b'0') 1
 msvcrt/string.rs::atoi::arith::i+=1 2
-msvcrt/string.rs::copy::arith::(src+n) 1
 msvcrt/string.rs::icmp::arith::c1-c2 1
 msvcrt/string.rs::mbstowcs::arith::dst+2*count 1
 msvcrt/string.rs::mbstowcs::arith::dst+2*i 1
 msvcrt/string.rs::mbstowcs::index::s[iasusize] 1
-msvcrt/string.rs::memchr::arith::s+iasu32 1
-msvcrt/string.rs::memchr::slice::ctx.memory[s..][..nasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-msvcrt/string.rs::memcmp::slice::ctx.memory[a..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-msvcrt/string.rs::memcmp::slice::ctx.memory[b..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-msvcrt/string.rs::memset::slice::ctx.memory[dst..][..nasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/string.rs::parse_float::arith::(exp*10+(at(j)-b'0')asi64) 1
 msvcrt/string.rs::parse_float::arith::-exp 1
 msvcrt/string.rs::parse_float::arith::i+1 2
@@ -2053,20 +2013,12 @@ msvcrt/string.rs::parse_int::arith::i+=2 1
 msvcrt/string.rs::parse_int::div::limit%baseasu64 1
 msvcrt/string.rs::parse_int::div::limit/baseasu64 1
 msvcrt/string.rs::store_end::arith::s+usedasu32 1
-msvcrt/string.rs::strcat::arith::dst+strlen_at(ctx,dst) 1
 msvcrt/string.rs::strchr::arith::s+bytes.len()asu32 1
 msvcrt/string.rs::strchr::arith::s+iasu32 1
-msvcrt/string.rs::strcpy::arith::strlen_at(ctx,src)+1 1
 msvcrt/string.rs::strerror::arith::buf+msg.len()asu32 1
 msvcrt/string.rs::strerror::arith::tls(ctx)+Tls::STRERROR 1
 msvcrt/string.rs::strerror::slice::ctx.memory[buf..][..msg.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/string.rs::strerror::index::ERRLIST[i] 1
-msvcrt/string.rs::strncat::arith::dst+strlen_at(ctx,dst) 1
-msvcrt/string.rs::strncat::arith::end+len 1
-msvcrt/string.rs::strncpy::arith::(n-len) 1
-msvcrt/string.rs::strncpy::arith::dst+len 1
-msvcrt/string.rs::strncpy::slice::ctx.memory[dst+len..][..(n-len)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-msvcrt/string.rs::strnlen::arith::s+i 1
 msvcrt/string.rs::strpbrk::arith::s+iasu32 1
 msvcrt/string.rs::strrchr::arith::s+bytes.len()asu32 1
 msvcrt/string.rs::strrchr::arith::s+iasu32 1
@@ -2078,9 +2030,6 @@ msvcrt/string.rs::strtok::arith::p+=1 4
 msvcrt/string.rs::strtoul::arith::-(u32::MAXasi64) 1
 msvcrt/string.rs::tolower::arith::c+32 1
 msvcrt/string.rs::toupper::arith::c-32 1
-msvcrt/string.rs::wcscat::arith::dst+2*wstr(ctx,dst).len()asu32 1
-msvcrt/string.rs::wcscpy::arith::2*n 1
-msvcrt/string.rs::wcscpy::arith::wstr(ctx,src).len()asu32+1 1
 msvcrt/string.rs::wcstombs::arith::dst+count 1
 msvcrt/string.rs::wcstombs::arith::dst+i 1
 msvcrt/string.rs::wcstombs::index::s[iasusize] 1
@@ -2653,7 +2602,6 @@ trace.rs::note_message::arith::3+3*n 1
 trace.rs::note_message::index::LAST_MESSAGES[1+3*n] 1
 trace.rs::note_message::index::LAST_MESSAGES[2+3*n] 1
 trace.rs::note_message::index::LAST_MESSAGES[3+3*n] 1
-user32/display.rs::EnumDisplayMonitors::arith::rect+4*iasu32 1
 user32/input.rs::EventBuffer::take::slice-api::.drain(..count) 1
 user32/input.rs::GetKeyboardState::arith::lpKeyState+vkey 1
 user32/input.rs::Input::key_down::index::self.keys[vkeyasusize] 1
@@ -2706,13 +2654,11 @@ user32/message.rs::dinput_reads::arith::v+1 1 # cursor warp and tap ordering (Ha
 user32/message.rs::dinput_reads::arith::v+=1 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::peek_message::index::queue.messages[i] 1
 user32/message.rs::peek_message::unwrap::queue.messages.remove(i).unwrap() 1
-user32/message.rs::peek_thread_message::index::queue[i] 1
 user32/message.rs::run_pump_hooks::index::PUMP_HOOKS.lock().unwrap()[i] 1
 user32/message.rs::take_view_scroll::unwrap::VIEW_SCROLL.lock().unwrap() 1
 user32/misc.rs::KillTimer::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::SetTimer::unwrap::(1..).find(|i|!timers.iter().any(|t|t.hwnd==0&&t.id==*i)).unwrap() 1
 user32/misc.rs::SetTimer::unwrap::TIMERS.lock().unwrap() 1
-user32/misc.rs::due_timers::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::now_ms::arith::(crate::idle::clock_ns()/1_000_000) 1
 user32/rect.rs::OffsetRect::arith::rect.bottom+=dy 1
 user32/rect.rs::OffsetRect::arith::rect.left+=dx 1
@@ -2758,21 +2704,11 @@ user32/window.rs::present_rgba_bottom_up::arith::pixels+y*4*window.width 1
 user32/window.rs::present_rgba_bottom_up::slice::ctx.memory[dst..][..stride] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 user32/window.rs::present_rgba_bottom_up::slice-api::.copy_from_slice(src) 1
 user32/window.rs::present_rgba_bottom_up::slice::rgba[(height-1-y)asusize*4*widthasusize..][..stride] 1
-user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*i 1
-user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*iasu32 1
-user32/wnd.rs::get_window_long::arith::(iasusize+4) 1
-user32/wnd.rs::get_window_long::arith::iasusize+4 1
-user32/wnd.rs::get_window_long::slice::w.extra[iasusize..iasusize+4] 1
 user32/wnd.rs::register_class::arith::ex+4 1
 user32/wnd.rs::register_class::arith::ex+44 1
 user32/wnd.rs::register_class_ex::arith::oasusize/4 1
 user32/wnd.rs::register_class_ex::arith::p+4*i 1
 user32/wnd.rs::register_class_ex::index::f[oasusize/4] 1
-user32/wnd.rs::set_window_long::arith::(iasusize+4) 1
-user32/wnd.rs::set_window_long::arith::iasusize+4 1
-user32/wnd.rs::set_window_long::slice-api::.copy_from_slice(&value.to_le_bytes()) 1
-user32/wnd.rs::set_window_long::slice::w.extra[iasusize..iasusize+4] 1
-user32/wnd.rs::set_window_long::unwrap::r.try_into().unwrap() 1
 webgpu/native.rs::J::value::arith::*i+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/native.rs::J::value::arith::*i+=1 11 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/native.rs::J::value::arith::*i+=4 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2924,12 +2860,6 @@ wsock32.rs::localhost_hostent::guest-mem::ctx.memory[h..][..64] 1
 d3d9/backend.rs::Backend::texture::arith::TEXTURE_CUBE_MAP_POSITIVE_X+face 1 # constant-bounded: face < 6 (TEXTURE_CUBE_MAP_POSITIVE_X + face), and a child count / 6 (division by the constant 6)
 d3d9/backend.rs::Backend::texture::arith::parts.len()asu32/6 1 # constant-bounded: face < 6 (TEXTURE_CUBE_MAP_POSITIVE_X + face), and a child count / 6 (division by the constant 6)
 d3d9/ffp_wgsl.rs::vertex::arith::vs::CLIP+n 1 # constant-bounded: vs::CLIP (109) + a plane number < 6
-d3d9/mod.rs::lock_extent::div::l/block*block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a division by it)
-d3d9/mod.rs::lock_extent::div::t/block*block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a division by it)
-d3d9/mod.rs::surface_copy::div::b%block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a remainder by it); the offsets are checked
-d3d9/mod.rs::surface_copy::div::l%block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a remainder by it); the offsets are checked
-d3d9/mod.rs::surface_copy::div::r%block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a remainder by it); the offsets are checked
-d3d9/mod.rs::surface_copy::div::t%block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a remainder by it); the offsets are checked
 d3d9/pipeline.rs::pipeline_key::arith::(4*i) 1 # constant-bounded: i < 4 (COLORWRITEENABLE..3): shift <= 12; r has 256 render states, indexed by those constants
 d3d9/pipeline.rs::pipeline_key::index::r[k] 1 # constant-bounded: i < 4 (COLORWRITEENABLE..3): shift <= 12; r has 256 render states, indexed by those constants
 d3d9/wgpu/mod.rs::Gpu::draw::arith::(addrasu64+firstasu64*strideasu64) 1 # u64 of guest u32 values: (2^32-1) + (2^32-1)^2 < 2^64
@@ -2958,8 +2888,6 @@ d3d9/wgpu/mod.rs::restride::arith::out.len()+(toasusize-v.len()) 1 # bounded: ca
 d3d9/wgpu/mod.rs::restride::div::bytes.len()/fromasusize*toasusize+toasusize 1 # bounded: callers pass at most SCRATCH_BYTES (4 MB; they check) and from >= 1, to = from padded <= from + 3: capacity and length <= 4 * 4 MB + to, inside 32 bits; to >= each chunk's length
 d3d9/wgpu/mod.rs::restride::slice-api::.chunks(fromasusize) 1 # bounded: callers pass at most SCRATCH_BYTES (4 MB; they check) and from >= 1, to = from padded <= from + 3: capacity and length <= 4 * 4 MB + to, inside 32 bits; to >= each chunk's length
 d3d9/wgpu/mod.rs::sampler_types::index::tex_types[d.reg.numasusize&15] 1 # constant-bounded: the register number & 15; tex_types is [u8; 16]
-d3d9/wgpu/mod.rs::sub_rect::div::l/block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a division by it); the offsets are checked
-d3d9/wgpu/mod.rs::sub_rect::div::t/block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a division by it); the offsets are checked
 d3d9/wgpu/mod.rs::target_state::arith::(4*i) 1 # constant-bounded: i < 4 color targets: shift <= 12
 d3d9/wgpu/mod.rs::transform4::arith::r*4+c 1 # constant-bounded: [f32; 16] matrix and [f32; 4] vector, r and c < 4
 d3d9/wgpu/mod.rs::transform4::index::m[r*4+c] 1 # constant-bounded: [f32; 16] matrix and [f32; 4] vector, r and c < 4

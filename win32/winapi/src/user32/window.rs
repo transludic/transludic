@@ -77,6 +77,18 @@ impl Window {
         })
     }
 
+    pub fn try_ensure_pixels(&mut self, ctx: &mut Context) -> Option<u32> {
+        if let Some(p) = self.pixels {
+            return Some(p);
+        }
+        let len = self.width.checked_mul(self.height)?.checked_mul(4)?;
+        let addr = kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, len)?;
+        self.pixels = Some(addr);
+        Some(addr)
+    }
+
     pub fn flush(&mut self, ctx: &mut Context) {
         if self.width == 0 || self.height == 0 {
             return;
@@ -482,7 +494,7 @@ pub(crate) fn dump_frame<'a>(
             "THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting",
             n.saturating_add(1)
         );
-        std::process::exit(0);
+        crate::kernel32::exit_process(0);
     }
     crate::interp::cold_report();
     // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil, or a bot step's
@@ -972,8 +984,35 @@ pub fn UpdateWindow(ctx: &mut Context, hWnd: HWND) -> bool {
 
 /// Wine: dlls/user32/defwnd.c DefWindowProcA (win32u default_window_proc with ansi): the
 /// text messages in ANSI, the rest as DefWindowProcW.
-#[win32_derive::dllexport]
-pub fn DefWindowProcA(
+fn raw_wm(msg: &Result<WM, u32>) -> u32 {
+    match msg {
+        Ok(WM::ACTIVATE) => 0x6,
+        Ok(WM::SETFOCUS) => 0x7,
+        Ok(WM::PAINT) => 0xf,
+        Ok(WM::QUIT) => 0x12,
+        Ok(WM::SHOWWINDOW) => 0x18,
+        Ok(WM::ACTIVATEAPP) => 0x1c,
+        Ok(WM::KEYDOWN) => 0x100,
+        Ok(WM::KEYUP) => 0x101,
+        Ok(WM::CHAR) => 0x102,
+        Ok(WM::SYSKEYDOWN) => 0x104,
+        Ok(WM::SYSKEYUP) => 0x105,
+        Ok(WM::TIMER) => 0x113,
+        Ok(WM::MOUSEMOVE) => 0x200,
+        Ok(WM::LBUTTONDOWN) => 0x201,
+        Ok(WM::LBUTTONUP) => 0x202,
+        Ok(WM::RBUTTONDOWN) => 0x204,
+        Ok(WM::RBUTTONUP) => 0x205,
+        Ok(WM::MBUTTONDOWN) => 0x207,
+        Ok(WM::MBUTTONUP) => 0x208,
+        Ok(WM::MOUSEWHEEL) => 0x20a,
+        Err(r) => *r,
+    }
+}
+
+/// Default ANSI window procedure without dispatching builtin Static/Button control procs.
+// Wine: dlls/user32/defwnd.c DefWindowProcA
+pub(super) fn def_window_proc_a_inner(
     ctx: &mut Context,
     hWnd: HWND,
     msg: Result<WM, u32>,
@@ -986,7 +1025,19 @@ pub fn DefWindowProcA(
             return r;
         }
     }
-    DefWindowProcW(ctx, hWnd, msg, wParam, lParam)
+    def_window_proc_w_inner(ctx, hWnd, msg, wParam, lParam)
+}
+
+// Wine: dlls/user32/defwnd.c DefWindowProcA
+#[win32_derive::dllexport]
+pub fn DefWindowProcA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    msg: Result<WM, u32>,
+    wParam: u32,
+    lParam: u32,
+) -> u32 {
+    def_window_proc_a_inner(ctx, hWnd, msg, wParam, lParam)
 }
 
 /// A string argument of a text message: ANSI (cp1252) or UTF-16, up to its NUL; None when
@@ -1170,6 +1221,38 @@ fn text_message(ctx: &mut Context, hwnd: HWND, msg: u32, w: u32, l: u32, ansi: b
     }
 }
 
+/// Wine: dlls/win32u/defwnd.c handle_control_color: sets text and background colors on `hdc`
+/// for the control type (`CTLCOLOR_*`) and returns the corresponding system color brush.
+fn handle_control_color(ctx: &mut Context, hdc_raw: u32, ctl_type: u32) -> u32 {
+    const CTLCOLOR_EDIT: u32 = 1;
+    const CTLCOLOR_LISTBOX: u32 = 2;
+    const CTLCOLOR_SCROLLBAR: u32 = 5;
+    const COLOR_SCROLLBAR: i32 = 0;
+    const COLOR_WINDOW: i32 = 5;
+    const COLOR_WINDOWTEXT: i32 = 8;
+    const COLOR_3DFACE: i32 = 15;
+    const COLOR_3DHILIGHT: i32 = 20;
+    let hdc = crate::gdi32::HDC::from_raw(hdc_raw);
+    if ctl_type == CTLCOLOR_SCROLLBAR {
+        let fg = super::GetSysColor(ctx, COLOR_3DFACE);
+        let bk = super::GetSysColor(ctx, COLOR_3DHILIGHT);
+        crate::gdi32::SetTextColor(ctx, hdc, fg);
+        crate::gdi32::SetBkColor(ctx, hdc, bk);
+        return super::GetSysColorBrush(ctx, COLOR_SCROLLBAR);
+    }
+    let fg = super::GetSysColor(ctx, COLOR_WINDOWTEXT);
+    crate::gdi32::SetTextColor(ctx, hdc, fg);
+    let bg_index = if ctl_type == CTLCOLOR_EDIT || ctl_type == CTLCOLOR_LISTBOX {
+        COLOR_WINDOW
+    } else {
+        COLOR_3DFACE
+    };
+    let bk = super::GetSysColor(ctx, bg_index);
+    crate::gdi32::SetBkColor(ctx, hdc, bk);
+    super::GetSysColorBrush(ctx, bg_index)
+}
+
+// Wine: dlls/user32/defwnd.c DefWindowProcW
 #[win32_derive::dllexport]
 pub fn DefWindowProcW(
     _ctx: &mut Context,
@@ -1178,6 +1261,19 @@ pub fn DefWindowProcW(
     _wParam: u32,
     _lParam: u32,
 ) -> u32 {
+    def_window_proc_w_inner(_ctx, _hWnd, msg, _wParam, _lParam)
+}
+
+/// Default Unicode window procedure without dispatching builtin Static/Button control procs.
+// Wine: dlls/win32u/defwnd.c default_window_proc
+pub(super) fn def_window_proc_w_inner(
+    _ctx: &mut Context,
+    _hWnd: HWND,
+    msg: Result<WM, u32>,
+    _wParam: u32,
+    _lParam: u32,
+) -> u32 {
+    let raw = raw_wm(&msg);
     if let Err(raw) = msg {
         if let Some(r) = default_text_message(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam, false) {
             return r;
@@ -1185,14 +1281,6 @@ pub fn DefWindowProcW(
     }
     // A dialog's push button under THE SWITCH's real mode clicks (dialog_canvas::button_proc;
     // switched off, None: the stand-in as before).
-    let raw = match &msg {
-        Ok(WM::LBUTTONDOWN) => 0x0201,
-        Ok(WM::LBUTTONUP) => 0x0202,
-        Ok(WM::KEYDOWN) => 0x0100,
-        Ok(WM::KEYUP) => 0x0101,
-        Ok(_) => 0,
-        Err(r) => *r,
-    };
     if let Some(r) = super::dialog_canvas::button_proc(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam)
     {
         return r;
@@ -1202,6 +1290,12 @@ pub fn DefWindowProcW(
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
         // the class background brush, TRUE if there is one.
         Err(0x14) => return erase_background(_ctx, _hWnd) as u32,
+        // WM_CTLCOLOR (0x19) and WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC (0x132..=0x138):
+        // Wine: dlls/win32u/defwnd.c handle_control_color.
+        Err(0x19) => return handle_control_color(_ctx, _wParam, _lParam >> 16),
+        Err(m @ 0x132..=0x138) => {
+            return handle_control_color(_ctx, _wParam, m.wrapping_sub(0x132));
+        }
         // WM_WINDOWPOSCHANGING: the new size held to the track sizes (Wine:
         // dlls/win32u/defwnd.c handle_window_pos_changing; issue 1664); 0.
         Err(0x46) => {
@@ -1213,6 +1307,11 @@ pub fn DefWindowProcW(
         Err(0x47) => {
             super::fullscreen::window_pos_changed(_ctx, _hWnd.to_raw(), _lParam);
             return 0;
+        }
+        // WM_GETICON / WM_SETICON: Wine: dlls/win32u/defwnd.c get_window_icon / set_window_icon.
+        Err(0x7f) => return super::cursoricon::get_window_icon(_ctx, _hWnd.to_raw(), _wParam),
+        Err(0x80) => {
+            return super::cursoricon::set_window_icon(_ctx, _hWnd.to_raw(), _wParam, _lParam);
         }
         // WM_NCCALCSIZE: the window rect at lParam (NCCALCSIZE_PARAMS' rgrc[0] with wParam TRUE)
         // becomes the client rect; 0 (Wine: dlls/win32u/defwnd.c default_window_proc ->
@@ -1549,7 +1648,14 @@ pub(crate) fn new_window_dc(ctx: &mut Context, hwnd: u32) -> HDC {
         return hdc;
     };
     let mut window = window.borrow_mut();
-    let pixels = window.ensure_pixels(ctx);
+    let Some(pixels) = window.try_ensure_pixels(ctx) else {
+        drop(window);
+        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+        if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+            dc.hwnd = hwnd;
+        }
+        return hdc;
+    };
     let bitmap = gdi32::Bitmap::new_simple(window.width, window.height, pixels);
     let mut lock = gdi32::lock();
     let (hbitmap, bitmap) = lock.new_bitmap_handle(bitmap);
@@ -1589,7 +1695,9 @@ pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
     let Some((display, w, h, px)) = current else {
         return;
     };
-    let pixels = window.ensure_pixels(ctx);
+    let Some(pixels) = window.try_ensure_pixels(ctx) else {
+        return;
+    };
     if !display && w == window.width && h == window.height && px == pixels {
         return;
     }
@@ -1702,9 +1810,15 @@ pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
     HWND::from_raw(DESKTOP_HWND)
 }
 
-/// Wine: dlls/win32u/window.c get_client_rect (client_rect_of's rectangle).
+/// Wine: dlls/win32u/window.c get_client_rect (client_rect_of's rectangle; invalid window is
+/// FALSE with ERROR_INVALID_WINDOW_HANDLE).
 #[win32_derive::dllexport]
 pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
+    let raw = hWnd.to_raw();
+    if raw != DESKTOP_HWND && !super::wnd::is_window(raw) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return false;
+    }
     let rect = client_rect_of(hWnd);
     lpRect.write(&mut ctx.memory, rect).is_some()
 }
@@ -2074,7 +2188,14 @@ pub fn SetCursor(_ctx: &mut Context, hCursor: u32) -> u32 {
 pub fn GetCursor(_ctx: &mut Context) -> u32 {
     const IDC_WAIT: u32 = 32514;
     if !HAS_SET_CURSOR.load(std::sync::atomic::Ordering::Relaxed) {
-        return 0xc_0000 | IDC_WAIT; // (resource.rs LoadCursorA's handle for it)
+        return super::cursoricon::intern_standin(
+            0,
+            Some(super::cursoricon::StandInName::Id(IDC_WAIT)),
+            false,
+            0,
+            0,
+            IDC_WAIT,
+        );
     }
     CURSOR.load(std::sync::atomic::Ordering::Relaxed)
 }

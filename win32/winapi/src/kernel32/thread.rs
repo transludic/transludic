@@ -360,12 +360,13 @@ impl kernel32::State {
 
     // shared between the process initial thread and create_thread
     pub fn init_thread(&mut self, ctx: &mut Context, peb_addr: u32) {
-        let teb_addr = kernel32::mappings().alloc(
-            format!("thread {} TEB", ctx.thread_id),
-            std::mem::size_of::<TEB>() as u32,
-        );
+        const TEB_PAGE_SIZE: u32 = 0x1000;
+        let teb_addr =
+            kernel32::mappings().alloc(format!("thread {} TEB", ctx.thread_id), TEB_PAGE_SIZE);
+        // Zero the full 4 KiB TEB page (including GuaranteedStackBytes at 0xf78 and
+        // ReservedForOle at 0xf80) so a reused page never leaks an ended thread's state.
+        let _ = crate::guest::fill(&mut ctx.memory, teb_addr, TEB_PAGE_SIZE as usize, 0);
         let teb = Ptr::<TEB>::new(teb_addr).aligned_mut(&mut ctx.memory);
-        // The mapping may be one an ended thread had.
         *teb = zerocopy::FromZeros::new_zeroed();
         teb.Peb = peb_addr;
         teb.Tib._Self = teb_addr;
@@ -733,8 +734,7 @@ pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
     stop_if_terminated();
     if ctx.thread_id == 1 {
         log::warn!("ExitThread({code}) on the first thread: exiting the process");
-        crate::crash::report_exit(code);
-        std::process::exit(code as i32);
+        super::process::exit_process(code);
     }
     crate::ole32::thread_exiting(ctx);
     end_thread(ctx, code);
@@ -914,6 +914,48 @@ pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: u32) -> bool 
     true
 }
 
+// Wine: dlls/kernelbase/thread.c OpenThread -> NtOpenThread
+#[win32_derive::dllexport]
+pub fn OpenThread(
+    ctx: &mut Context,
+    dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    dwThreadId: u32,
+) -> HANDLE {
+    if dwThreadId == 0 {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return HANDLE::null();
+    }
+    if dwDesiredAccess == 0 {
+        kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+        return HANDLE::null();
+    }
+    let mut k = kernel32::lock();
+    let found = if dwThreadId == ctx.thread_id && ctx.thread_handle != 0 {
+        Some(HANDLE::from_raw(ctx.thread_handle))
+    } else {
+        k.objects.iter().find_map(|(h, o)| match o {
+            Object::Thread(t) if t.id == dwThreadId => Some(h),
+            Object::Process(p)
+                if p.thread
+                    && p.state.lock().unwrap_or_else(|e| e.into_inner()).tid == dwThreadId =>
+            {
+                Some(h)
+            }
+            _ => None,
+        })
+    };
+    let Some(h) = found else {
+        drop(k);
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return HANDLE::null();
+    };
+    if let Some(refs) = k.objects.get_mut(h).and_then(Object::refs) {
+        *refs = refs.saturating_add(1);
+    }
+    h
+}
+
 // Wine: dlls/kernelbase/thread.c SetThreadPriority
 #[win32_derive::dllexport]
 pub fn SetThreadPriority(
@@ -939,6 +981,10 @@ pub fn SetThreadPriority(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, priority);
+    THREAD_NT_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
     crate::faked::faked!(
         kind: "differs",
         "kernel32",
@@ -947,9 +993,125 @@ pub fn SetThreadPriority(
     true
 }
 
-/// The priorities SetThreadPriority set, by thread id (THREAD_PRIORITY_NORMAL otherwise).
+/// Relative base priorities set by SetThreadPriority, by thread id (THREAD_PRIORITY_NORMAL = 0).
 static THREAD_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Explicit absolute NT priorities (1..=31) set by NtSetInformationThread(ThreadPriority),
+/// cleared whenever SetThreadPriority or SetPriorityClass recalculates from relative priority.
+// Wine: server/thread.c set_thread_priority / set_thread_base_priority, server/process.c:1627
+static THREAD_NT_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Called when SetPriorityClass changes the process priority class (Wine: server/process.c
+/// set_process_base_priority recalculates every thread's priority from its base_priority).
+pub(super) fn on_priority_class_changed() {
+    THREAD_NT_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Compute a thread's absolute NT priority from process priority class and relative base priority.
+fn compute_abs_priority(class: u32, rel: i32) -> i32 {
+    let is_realtime = class == 0x100;
+    match rel {
+        -15 => {
+            if is_realtime {
+                16
+            } else {
+                1
+            }
+        }
+        15 => {
+            if is_realtime {
+                31
+            } else {
+                15
+            }
+        }
+        p => process_base_priority(class).saturating_add(p).clamp(1, 31),
+    }
+}
+
+/// Base scheduling priority for a Win32 priority class (Wine: server/process.c).
+fn process_base_priority(class: u32) -> i32 {
+    match class {
+        0x40 => 4,    // IDLE_PRIORITY_CLASS
+        0x4000 => 6,  // BELOW_NORMAL_PRIORITY_CLASS
+        0x20 => 8,    // NORMAL_PRIORITY_CLASS
+        0x8000 => 10, // ABOVE_NORMAL_PRIORITY_CLASS
+        0x80 => 13,   // HIGH_PRIORITY_CLASS
+        0x100 => 24,  // REALTIME_PRIORITY_CLASS
+        _ => 8,
+    }
+}
+
+/// Persists an absolute thread priority (1..=31) set via `ntdll!NtSetInformationThread(ThreadPriority)`.
+/// Returns an NTSTATUS (`STATUS_SUCCESS`, `STATUS_INVALID_HANDLE`, `STATUS_INVALID_PARAMETER`, or
+/// `STATUS_PRIVILEGE_NOT_HELD`).
+// Wine: server/thread.c set_thread_priority
+pub(crate) fn set_thread_priority_nt(ctx: &Context, h: HANDLE, priority: i32) -> u32 {
+    const STATUS_SUCCESS: u32 = 0;
+    const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+    const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xc000_0061;
+    let Some(id) = thread_id_of(ctx, h) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if !(1..=31).contains(&priority) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if super::process::current_priority_class() != 0x100 && priority >= 16 {
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
+    THREAD_NT_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, priority);
+    STATUS_SUCCESS
+}
+
+/// Basic thread info for ntdll!NtQueryInformationThread(ThreadBasicInformation):
+/// `(exit_status, teb_addr, tid, priority, base_priority)`.
+pub(crate) fn thread_basic_info(ctx: &Context, h: HANDLE) -> Option<(u32, u32, u32, i32, i32)> {
+    let tid = thread_id_of(ctx, h)?;
+    let k = kernel32::lock();
+    let exit_status = match k.objects.get(real_thread_handle(ctx, h)) {
+        Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
+        _ => STILL_ACTIVE,
+    };
+    let teb_addr = if tid == ctx.thread_id && ctx.cpu.regs.fs_base != 0 {
+        ctx.cpu.regs.fs_base
+    } else {
+        k.tebs
+            .iter()
+            .copied()
+            .find(|&addr| {
+                crate::guest::bytes(&ctx.memory, addr.wrapping_add(0x24), 4)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u32::from_le_bytes)
+                    == Some(tid)
+            })
+            .unwrap_or(0)
+    };
+    drop(k);
+    let base_priority = THREAD_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .copied()
+        .unwrap_or(0);
+    let priority = THREAD_NT_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .copied()
+        .unwrap_or_else(|| {
+            compute_abs_priority(super::process::current_priority_class(), base_priority)
+        });
+    Some((exit_status, teb_addr, tid, priority, base_priority))
+}
 
 /// The id of the thread a handle names: the calling thread's own handle (GetCurrentThread)
 /// or a thread object.

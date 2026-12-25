@@ -171,6 +171,36 @@ pub mod IDirect3D8 {
         Windowed: u32,
     ) -> u32 {
         note("IDirect3D8::CheckDeviceType");
+        // Wine: dlls/d3d8/directx.c d3d8_CheckDeviceType: unlike D3D9, D3D8 does not allow
+        // arbitrary format conversion in windowed mode; BackBufferFormat must match DisplayFormat
+        // (or its alpha sibling, or UNKNOWN when windowed).
+        if Adapter != 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        const D3DFMT_A8R8G8B8: u32 = 21;
+        const D3DFMT_X8R8G8B8: u32 = 22;
+        const D3DFMT_R5G6B5: u32 = 23;
+        const D3DFMT_X1R5G5B5: u32 = 24;
+        const D3DFMT_A1R5G5B5: u32 = 25;
+        let allowed = match DisplayFormat {
+            D3DFMT_X8R8G8B8 => {
+                BackBufferFormat == D3DFMT_X8R8G8B8
+                    || BackBufferFormat == D3DFMT_A8R8G8B8
+                    || (Windowed != 0 && BackBufferFormat == 0)
+            }
+            D3DFMT_R5G6B5 => {
+                BackBufferFormat == D3DFMT_R5G6B5 || (Windowed != 0 && BackBufferFormat == 0)
+            }
+            D3DFMT_X1R5G5B5 => {
+                BackBufferFormat == D3DFMT_X1R5G5B5
+                    || BackBufferFormat == D3DFMT_A1R5G5B5
+                    || (Windowed != 0 && BackBufferFormat == 0)
+            }
+            _ => false,
+        };
+        if !allowed {
+            return d3d9::D3DERR_NOTAVAILABLE;
+        }
         d3d9::IDirect3D9::CheckDeviceType(
             ctx,
             this,
@@ -694,7 +724,10 @@ pub mod IDirect3DDevice8 {
     ) -> u32 {
         note("IDirect3DDevice8::CreateTexture");
         // Wine: d3d8_device_CreateTexture, d3d8_texture_2d_init: no format, or D3DUSAGE_WRITEONLY,
-        // is D3DERR_INVALIDCALL.
+        // is D3DERR_INVALIDCALL (clearing *ppTexture first).
+        if ppTexture != 0 {
+            ctx.memory.write::<u32>(ppTexture, 0);
+        }
         if Format == 0 || Usage & D3DUSAGE_WRITEONLY != 0 {
             return D3DERR_INVALIDCALL;
         }
@@ -720,6 +753,9 @@ pub mod IDirect3DDevice8 {
         note("IDirect3DDevice8::CreateVolumeTexture");
         // Wine: d3d8_device_CreateVolumeTexture, d3d8_texture_3d_init: no format, WRITEONLY, or a
         // render target or depth stencil usage is D3DERR_INVALIDCALL.
+        if ppVolumeTexture != 0 {
+            ctx.memory.write::<u32>(ppVolumeTexture, 0);
+        }
         if Format == 0
             || Usage & (D3DUSAGE_WRITEONLY | D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0
         {
@@ -754,6 +790,9 @@ pub mod IDirect3DDevice8 {
     ) -> u32 {
         note("IDirect3DDevice8::CreateCubeTexture");
         // Wine: d3d8_device_CreateCubeTexture, d3d8_texture_cube_init.
+        if ppCubeTexture != 0 {
+            ctx.memory.write::<u32>(ppCubeTexture, 0);
+        }
         if Format == 0 || Usage & D3DUSAGE_WRITEONLY != 0 {
             return D3DERR_INVALIDCALL;
         }
@@ -841,6 +880,9 @@ pub mod IDirect3DDevice8 {
     ) -> u32 {
         note("IDirect3DDevice8::CreateRenderTarget");
         // Wine: d3d8_device_CreateRenderTarget: no format is D3DERR_INVALIDCALL; no quality levels.
+        if ppSurface != 0 {
+            ctx.memory.write::<u32>(ppSurface, 0);
+        }
         if Format == 0 {
             return D3DERR_INVALIDCALL;
         }
@@ -885,6 +927,9 @@ pub mod IDirect3DDevice8 {
     ) -> u32 {
         note("IDirect3DDevice8::CreateDepthStencilSurface");
         // Wine: d3d8_device_CreateDepthStencilSurface (no discard flag in d3d8).
+        if ppSurface != 0 {
+            ctx.memory.write::<u32>(ppSurface, 0);
+        }
         if Format == 0 {
             return D3DERR_INVALIDCALL;
         }
@@ -1328,11 +1373,20 @@ pub mod IDirect3DDevice8 {
     }
 
     /// HRESULT (DWORD * pNumPasses)
-    // Wine: dlls/d3d8/device.c d3d8_device_ValidateDevice
+    // Wine: dlls/d3d8/device.c d3d8_device_ValidateDevice: in d3d8, texture filters are not
+    // validated, so D3DERR_UNSUPPORTEDTEXTUREFILTER is ignored and *pNumPasses is set to 1.
     #[win32_derive::dllexport]
     pub fn ValidateDevice(ctx: &mut Context, this: u32, pNumPasses: u32) -> u32 {
+        const D3DERR_UNSUPPORTEDTEXTUREFILTER: u32 = 0x8876_0822;
         note("IDirect3DDevice8::ValidateDevice");
-        d3d9::IDirect3DDevice9::ValidateDevice(ctx, this, pNumPasses)
+        let hr = d3d9::IDirect3DDevice9::ValidateDevice(ctx, this, pNumPasses);
+        if hr == D3DERR_UNSUPPORTEDTEXTUREFILTER {
+            if pNumPasses != 0 {
+                ctx.memory.write::<u32>(pNumPasses, 1);
+            }
+            return S_OK;
+        }
+        hr
     }
 
     /// HRESULT (DWORD  DevInfoID; void * pDevInfoStruct; DWORD  DevInfoStructSize)

@@ -459,7 +459,7 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
 
 /// LoadLibrary, or with `dont_resolve` LoadLibraryEx(DONT_RESOLVE_DLL_REFERENCES): a DLL file
 /// on disk is mapped although it has code, and none of it runs (image_file::load).
-pub(super) fn load_library_ex(ctx: &mut Context, filename: &str, dont_resolve: bool) -> HMODULE {
+pub(crate) fn load_library_ex(ctx: &mut Context, filename: &str, dont_resolve: bool) -> HMODULE {
     // A translated module of the program: run its DllMain (with no lock held).
     match crate::program::load(ctx, filename) {
         Some(Ok(base)) => {
@@ -518,7 +518,7 @@ pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
 // provenance: wine-informed dlls/kernelbase/loader.c LoadLibraryExW (lines 573-583) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A library name without its trailing spaces (all but the first character's).
 // Wine: dlls/kernelbase/loader.c LoadLibraryExW ("library name has trailing spaces")
-pub(super) fn trim_trailing_spaces(name: &str) -> &str {
+pub(crate) fn trim_trailing_spaces(name: &str) -> &str {
     let t = name.trim_end_matches(' ');
     if t.is_empty() {
         name.get(..1).unwrap_or(name)
@@ -561,6 +561,12 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
 
 #[win32_derive::dllexport]
 pub fn FreeLibrary(ctx: &mut Context, hLibModule: HMODULE) -> bool {
+    // Wine: dlls/kernelbase/loader.c FreeLibrary (NULL -> ERROR_INVALID_HANDLE; invalid offset
+    // in module range / datafile bit -> ERROR_BAD_EXE_FORMAT; unloaded/unknown -> ERROR_MOD_NOT_FOUND).
+    if hLibModule == 0 {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
     // A DLL file loaded from disk counts its references and is unmapped at the last one
     // (issue 1570; Wine: dlls/ntdll/loader.c LdrUnloadDll). Our other modules are always resident;
     // a builtin LoadLibrary counted is unloaded as far as GetModuleHandle sees (builtin_refs).
@@ -572,13 +578,28 @@ pub fn FreeLibrary(ctx: &mut Context, hLibModule: HMODULE) -> bool {
             let k = lock();
             (k.dlls.module_name(hLibModule), k.image_base)
         };
-        if let Some(name) = name {
-            super::builtin_refs::freed(&name, || {
-                super::builtin_refs::program_imports(&ctx.memory, base, &name)
-            });
+        let Some(name) = name else {
+            super::set_last_error(193); // ERROR_BAD_EXE_FORMAT
+            return false;
+        };
+        if super::builtin_refs::is_unloaded(&name) {
+            super::set_last_error(ERROR_MOD_NOT_FOUND);
+            return false;
         }
+        super::builtin_refs::freed(&name, || {
+            super::builtin_refs::program_imports(&ctx.memory, base, &name)
+        });
+        return true;
     }
-    true
+    if crate::program::find_by_base(hLibModule).is_some() || hLibModule == lock().image_base {
+        return true;
+    }
+    super::set_last_error(if hLibModule & 3 != 0 {
+        193 // ERROR_BAD_EXE_FORMAT
+    } else {
+        ERROR_MOD_NOT_FOUND
+    });
+    false
 }
 
 /// GetModuleHandleEx's reference on module `h` (LdrAddRefDll): a builtin's or a file image's

@@ -174,11 +174,11 @@ flat/dpmi.rs::int31::arith::at+0x18 1  # baseline
 flat/dpmi.rs::int31::arith::at+0x1c 1  # baseline
 flat/dpmi.rs::int31::arith::at+0x20 1  # baseline
 flat/dpmi.rs::int31::arith::at+0xc 1  # baseline
-flat/dpmi.rs::int31::arith::at+2 2  # baseline
-flat/dpmi.rs::int31::arith::at+4 3  # baseline
+flat/dpmi.rs::int31::arith::at+2 1  # baseline
+flat/dpmi.rs::int31::arith::at+4 2  # baseline
 flat/dpmi.rs::int31::arith::at+5 1  # baseline
 flat/dpmi.rs::int31::arith::at+6 1  # baseline
-flat/dpmi.rs::int31::arith::at+7 2  # baseline
+flat/dpmi.rs::int31::arith::at+7 1  # baseline
 flat/dpmi.rs::int31::arith::at+8 1  # baseline
 flat/dpmi.rs::int31::arith::at+i*4 1  # baseline
 flat/dpmi.rs::int31::arith::ctx.cpu.regs.get_bx()asu32*16 1  # baseline
@@ -495,6 +495,11 @@ flat/vga.rs::flush_log::unwrap::CONSOLE.lock().unwrap() 1  # a poisoned lock: a 
 flat/vga.rs::ppm::arith::pasusize*4 1  # baseline
 flat/vga.rs::ppm::slice::palette[pasusize*4..][..3] 1  # p is a u8 index into a 256-entry RGBA palette
 flat/vga.rs::vesa_available::arith::(LFB_BASE+VRAM)asu64+0x10_0000 1  # baseline
+lib.rs::-::arith::n+=1 1  # compile-time const BIOS table builder (0..256)
+lib.rs::-::arith::n/16 1  # compile-time const BIOS table builder (0..256)
+lib.rs::-::arith::segasu32*16+ofsasu32 1  # compile-time const BIOS table builder (u16 seg/ofs)
+lib.rs::-::index::BIOS_STUBS[n/16][n%16] 1  # compile-time const BIOS table builder (0..256 into [16][16])
+lib.rs::-::index::rows[n] 1  # compile-time const BIOS table builder (n < 256)
 lib.rs::PSP::set_args::index::self.args[args.len()] 1  # baseline
 lib.rs::PSP::set_args::slice::args.as_bytes()[..args.len().min(0x7e)] 1  # the command tail is cut to 126 (0x7e) bytes first; fixed PSP/ENV addresses in low memory
 lib.rs::PSP::set_args::slice::self.args[..args.len()] 1  # the command tail is cut to 126 (0x7e) bytes first; fixed PSP/ENV addresses in low memory
@@ -504,7 +509,6 @@ lib.rs::int::index::ivt(&mutctx.memory)[interruptasusize] 1  # baseline
 lib.rs::irq16::index::ivt(&mutctx.memory)[vectorasusize] 1  # baseline
 lib.rs::ivt::unwrap::<[SegOfs]>::mut_from_prefix_with_elems(&mutmem.bytes,0x400).unwrap() 1  # memory is at least 1 MB, the IVT 1 KB
 lib.rs::run_loop::arith::i+=1 1  # baseline
-lib.rs::with_bios::arith::segasu32*16+ofsasu32 1  # baseline
 services.rs::mem_name::arith::addr-0x400 1  # baseline
 services.rs::note::arith::*n+=1 1  # baseline
 services.rs::port_name::arith::port-SB_BASE 1  # baseline

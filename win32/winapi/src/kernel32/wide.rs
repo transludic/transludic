@@ -163,6 +163,26 @@ pub(crate) fn rename_read_only(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
+/// Remove a resolved file: when shadowed by THESEUS_OVERLAY, leave the shared overlay untouched,
+/// remove any underlying real copy, add a whiteout, and clear read-only on both; otherwise unlink
+/// `opened_path` and clear read-only.
+pub(super) fn unlink_resolved(
+    real: &std::path::Path,
+    overlay_path: Option<&std::path::Path>,
+    opened_path: &std::path::Path,
+) -> std::io::Result<()> {
+    if let Some(ov) = overlay_path {
+        remove_if_there(real)?;
+        super::whiteout::add(super::file::c_root(), real);
+        set_read_only(ov, false);
+        set_read_only(real, false);
+        return Ok(());
+    }
+    host::fs::remove_file(opened_path)?;
+    set_read_only(opened_path, false);
+    Ok(())
+}
+
 /// DeleteFile of `path`: ERROR_ACCESS_DENIED for a read-only file (Wine: the server refuses
 /// to unlink a file whose Unix mode has no write bit, STATUS_CANNOT_DELETE; kernel32 tests
 /// file.c 342-348), else the host's answer; a deleted file is no longer read-only. msvcrt's
@@ -195,18 +215,14 @@ pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
         if read_only_attr(&ov) != 0 || read_only_attr(&site.real) != 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
-        remove_if_there(&site.real)?;
-        super::whiteout::add(super::file::c_root(), &site.real);
-        set_read_only(&ov, false);
-        set_read_only(&site.real, false);
+        unlink_resolved(&site.real, Some(&ov), &ov)?;
         return Ok(ov);
     }
     let path = resolve_path(name);
     if read_only_attr(&path) != 0 {
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     }
-    host::fs::remove_file(&path)?;
-    set_read_only(&path, false);
+    unlink_resolved(&site.real, None, &path)?;
     Ok(path)
 }
 
@@ -512,9 +528,17 @@ pub fn CreateFileW(
     h
 }
 
+// Wine: dlls/kernelbase/file.c GetFileSize
 #[win32_derive::dllexport]
 pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<u32>) -> u32 {
     let mut kernel32 = lock();
+    if matches!(kernel32.objects.get(hFile), Some(Object::Nul(_))) {
+        drop(kernel32);
+        if lpFileSizeHigh.addr != 0 {
+            ctx.memory.write::<u32>(lpFileSizeHigh.addr, 0);
+        }
+        return 0;
+    }
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("GetFileSize({hFile:?}): unknown handle");
         return 0xffff_ffff;
@@ -945,8 +969,29 @@ fn delete_file_w(name: &str, call: &str) -> bool {
     }
 }
 
+/// Whether `name` holds a character no NT file name may (INVALID_NT_CHARS: '*', '?', '<', '>',
+/// '|', '"'), a \\?\ or \\.\ prefix aside: ntdll refuses such a name,
+/// STATUS_OBJECT_NAME_INVALID (ERROR_INVALID_NAME).
+// Wine: dlls/ntdll/unix/file.c INVALID_NT_CHARS, nt_to_unix_file_name_no_root and
+// lookup_unix_name
+fn invalid_nt_name(name: &str) -> bool {
+    let bare = ["\\\\?\\", "\\\\.\\"]
+        .iter()
+        .find_map(|p| name.strip_prefix(*p))
+        .unwrap_or(name);
+    bare.contains(['*', '?', '<', '>', '|', '"'])
+}
+
 /// MoveFile/MoveFileEx: rename, replacing an existing target only when asked to.
 fn move_file(from: &str, to: &str, replace: bool) -> bool {
+    // Wine: dlls/kernelbase/file.c MoveFileWithProgressW opens the source (a wildcard in its
+    // name: STATUS_OBJECT_NAME_INVALID), then renames it to the target, whose name ntdll
+    // refuses the same way: ERROR_INVALID_NAME, nothing moved or made (kernel32 tests file.c
+    // test_MoveFileA 2148-2152, "wild?.*"). A missing source is reported first (move_guest).
+    if invalid_nt_name(from) || (invalid_nt_name(to) && host::fs::exists(&resolve_path(from))) {
+        set_last_error(123); // ERROR_INVALID_NAME
+        return false;
+    }
     // Windows refuses to rename a file an open handle doesn't share FILE_SHARE_DELETE with
     // (ERROR_SHARING_VIOLATION); the host renames it anyway (share.rs, issue 1387).
     if super::share::delete_unshared(from) {
@@ -1223,6 +1268,10 @@ pub fn CopyFileW(
     lpNewFileName: Ptr<u16>,
     bFailIfExists: bool,
 ) -> bool {
+    if lpExistingFileName.addr == 0 || lpNewFileName.addr == 0 {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
     let r = copy_file("CopyFileW", &from, &to, bFailIfExists);
     super::dirchanges::deliver(ctx);
@@ -1304,6 +1353,15 @@ pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
 /// ERROR_SHARING_VIOLATION; with it an existing destination is ERROR_FILE_EXISTS (CREATE_NEW);
 /// success sets the last error to 0.
 fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
+    if from.is_empty() || to.is_empty() {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
     let (src, dst) = (resolve_path(from), resolve_path(to));
     // Wine's copy_file opens the source with CreateFileW(GENERIC_READ, OPEN_EXISTING), no
     // FILE_FLAG_BACKUP_SEMANTICS: a directory, also one only the overlay has (issue 1273), is
@@ -1316,6 +1374,17 @@ fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
         set_last_error(if host::fs::is_dir(&src) { 5 } else { 2 }); // ACCESS_DENIED, FILE_NOT_FOUND
         return false;
     }
+    // Wine: kernelbase/file.c copy_file opens source with GENERIC_READ and
+    // FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE (kernel32 tests file.c 740-765).
+    let src_key = super::share::key(from);
+    if super::share::conflicts(
+        &src_key,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    ) {
+        set_last_error(32); // ERROR_SHARING_VIOLATION
+        return false;
+    }
     if fail_if_exists && host::fs::exists(&dst) {
         set_last_error(80); // ERROR_FILE_EXISTS
         return false;
@@ -1324,8 +1393,21 @@ fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
         set_last_error(32); // ERROR_SHARING_VIOLATION
         return false;
     }
-    // Wine's copy_file creates the destination with GENERIC_WRITE (CREATE_ALWAYS): a
-    // read-only one refuses it, ERROR_ACCESS_DENIED; the copy gets the source's attributes.
+    // Wine's copy_file creates the destination with GENERIC_WRITE and
+    // FILE_SHARE_READ|FILE_SHARE_WRITE (no FILE_SHARE_DELETE) (kernel32 tests file.c 767-845):
+    // share conflict -> ERROR_SHARING_VIOLATION, active mapping on existing dest ->
+    // ERROR_USER_MAPPED_FILE, read-only dest -> ERROR_ACCESS_DENIED.
+    if host::fs::exists(&dst) {
+        let dst_key = super::share::key(to);
+        if super::share::conflicts(&dst_key, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE) {
+            set_last_error(32); // ERROR_SHARING_VIOLATION
+            return false;
+        }
+        if super::k32file3::is_mapped_key(&dst_key) {
+            set_last_error(1224); // ERROR_USER_MAPPED_FILE
+            return false;
+        }
+    }
     if read_only_attr(&dst) != 0 {
         set_last_error(5); // ERROR_ACCESS_DENIED
         return false;
@@ -1359,6 +1441,10 @@ pub fn CopyFileA(
     lpNewFileName: Ptr<u8>,
     bFailIfExists: bool,
 ) -> bool {
+    if lpExistingFileName.addr == 0 || lpNewFileName.addr == 0 {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
     let from = ctx.memory.read_str(lpExistingFileName.addr);
     let to = ctx.memory.read_str(lpNewFileName.addr);
     let r = copy_file("CopyFileA", &from, &to, bFailIfExists);

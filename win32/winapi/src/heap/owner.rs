@@ -304,6 +304,8 @@ macro_rules! locked {
 
 locked! {
     pub fn growable(&self) -> bool;
+    pub fn no_serialize(&self) -> bool;
+    pub fn is_padded(&self, addr: u32) -> bool;
     pub fn alloc(&self, mem: &mut Memory, size: u32) -> u32;
     pub fn alloc_padded(&self, mem: &mut Memory, size: u32) -> Option<u32>;
     pub fn try_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32>;
