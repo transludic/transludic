@@ -380,9 +380,146 @@ pub fn GetTokenInformation(
     true
 }
 
+const ERROR_NO_SUCH_PRIVILEGE: u32 = 1313;
+
+/// Standard Windows privilege names -> LUID LowPart (Wine: dlls/sechost/security.c WellKnownPrivs).
+fn privilege_luid(name: &str) -> Option<u32> {
+    const PRIVS: &[(&str, u32)] = &[
+        ("SeCreateTokenPrivilege", 2),
+        ("SeAssignPrimaryTokenPrivilege", 3),
+        ("SeLockMemoryPrivilege", 4),
+        ("SeIncreaseQuotaPrivilege", 5),
+        ("SeMachineAccountPrivilege", 6),
+        ("SeTcbPrivilege", 7),
+        ("SeSecurityPrivilege", 8),
+        ("SeTakeOwnershipPrivilege", 9),
+        ("SeLoadDriverPrivilege", 10),
+        ("SeSystemProfilePrivilege", 11),
+        ("SeSystemtimePrivilege", 12),
+        ("SeProfileSingleProcessPrivilege", 13),
+        ("SeIncreaseBasePriorityPrivilege", 14),
+        ("SeCreatePagefilePrivilege", 15),
+        ("SeCreatePermanentPrivilege", 16),
+        ("SeBackupPrivilege", 17),
+        ("SeRestorePrivilege", 18),
+        ("SeShutdownPrivilege", 19),
+        ("SeDebugPrivilege", 20),
+        ("SeAuditPrivilege", 21),
+        ("SeSystemEnvironmentPrivilege", 22),
+        ("SeChangeNotifyPrivilege", 23),
+        ("SeRemoteShutdownPrivilege", 24),
+        ("SeUndockPrivilege", 25),
+        ("SeSyncAgentPrivilege", 26),
+        ("SeEnableDelegationPrivilege", 27),
+        ("SeManageVolumePrivilege", 28),
+        ("SeImpersonatePrivilege", 29),
+        ("SeCreateGlobalPrivilege", 30),
+        ("SeTrustedCredManAccessPrivilege", 31),
+        ("SeRelabelPrivilege", 32),
+        ("SeIncreaseWorkingSetPrivilege", 33),
+        ("SeTimeZonePrivilege", 34),
+        ("SeCreateSymbolicLinkPrivilege", 35),
+    ];
+    PRIVS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|&(_, id)| id)
+}
+
+fn lookup_privilege(ctx: &mut Context, name: Option<String>, lpLuid: u32) -> bool {
+    let Some(name) = name else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if lpLuid == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(id) = privilege_luid(&name) else {
+        crate::kernel32::set_last_error(ERROR_NO_SUCH_PRIVILEGE);
+        return false;
+    };
+    let mut luid = [0u8; 8];
+    luid[..4].copy_from_slice(&id.to_le_bytes());
+    if !crate::guest::write_user(&mut ctx.memory, lpLuid, &luid) {
+        crate::guest::bad_pointer("LookupPrivilegeValue", lpLuid);
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    crate::kernel32::set_last_error(0);
+    true
+}
+
+/// LookupPrivilegeValueA: maps a well-known Windows privilege name to its local LUID.
+// Wine: dlls/sechost/security.c LookupPrivilegeValueW / dlls/advapi32/security.c LookupPrivilegeValueA
+#[win32_derive::dllexport]
+pub fn LookupPrivilegeValueA(
+    ctx: &mut Context,
+    lpSystemName: u32,
+    lpName: u32,
+    lpLuid: u32,
+) -> bool {
+    let _ = lpSystemName;
+    let name = (lpName != 0).then(|| super::ansi_arg(ctx, lpName));
+    lookup_privilege(ctx, name, lpLuid)
+}
+
+/// LookupPrivilegeValueW: wide variant of LookupPrivilegeValueA.
+// Wine: dlls/sechost/security.c LookupPrivilegeValueW
+#[win32_derive::dllexport]
+pub fn LookupPrivilegeValueW(
+    ctx: &mut Context,
+    lpSystemName: u32,
+    lpName: u32,
+    lpLuid: u32,
+) -> bool {
+    let _ = lpSystemName;
+    let name = (lpName != 0).then(|| super::wide_arg(ctx, lpName));
+    lookup_privilege(ctx, name, lpLuid)
+}
+
+/// AdjustTokenPrivileges: succeeds for valid token handles (single administrator model).
+// Wine: dlls/kernelbase/security.c AdjustTokenPrivileges -> NtAdjustPrivilegesToken
+#[win32_derive::dllexport]
+pub fn AdjustTokenPrivileges(
+    ctx: &mut Context,
+    TokenHandle: u32,
+    DisableAllPrivileges: bool,
+    NewState: u32,
+    BufferLength: u32,
+    PreviousState: u32,
+    ReturnLength: u32,
+) -> bool {
+    if !is_valid_token(TokenHandle) {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    if !DisableAllPrivileges && NewState == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if PreviousState != 0 {
+        if ReturnLength != 0 {
+            let _ = crate::guest::write_user(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes());
+        }
+        if BufferLength < 4 {
+            crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return false;
+        }
+        let _ = crate::guest::write_user(&mut ctx.memory, PreviousState, &0u32.to_le_bytes());
+    } else if ReturnLength != 0 {
+        let _ = crate::guest::write_user(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes());
+    }
+    crate::kernel32::set_last_error(0);
+    true
+}
+
 #[cfg(test)]
 #[path = "tests_token.rs"]
 mod tests;
 #[cfg(test)]
 #[path = "tests_token_info.rs"]
 mod tests_info;
+#[cfg(test)]
+#[path = "tests_sec_priv.rs"]
+mod tests_sec_priv;

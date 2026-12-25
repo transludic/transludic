@@ -75,7 +75,7 @@ fn access_check_as_wine_tests() {
     assert!(!crate::advapi32::AccessCheck(
         &mut ctx, 0x2100, tok, !0, 0x2010, 0x2200, 0x2300, granted, status
     ));
-    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 1798);
+    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 1360);
 }
 
 /// test_GetNamedSecurityInfoA: OWNER_SECURITY_INFORMATION with only a DACL pointer is

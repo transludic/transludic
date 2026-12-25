@@ -1581,21 +1581,31 @@ pub fn RegSetValueExW(
     registry::set_value(hKey, &name, dwType, data)
 }
 
+/// GetUserNameW: the user's name ("user") and its size in WCHARs (with NUL) in *pcbBuffer;
+/// NULL pcbBuffer -> ERROR_INVALID_PARAMETER; NULL lpBuffer or too small -> ERROR_INSUFFICIENT_BUFFER.
+// Wine: dlls/advapi32/advapi.c GetUserNameW
 #[win32_derive::dllexport]
 pub fn GetUserNameW(
     ctx: &mut Context,
     lpBuffer: crate::Ptr<u16>,
     pcbBuffer: crate::Ptr<u32>,
 ) -> bool {
-    let name: Vec<u16> = "user".encode_utf16().collect();
-    let size = ctx.memory.read::<u32>(pcbBuffer.addr);
-    ctx.memory
-        .write::<u32>(pcbBuffer.addr, name.len() as u32 + 1);
-    if size < name.len() as u32 + 1 {
+    if pcbBuffer.addr == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    for (i, u) in name.iter().chain(std::iter::once(&0)).enumerate() {
-        ctx.memory.write::<u16>(lpBuffer.addr + 2 * i as u32, *u);
+    const NAME: [u16; 5] = [b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, 0];
+    let length = NAME.len() as u32;
+    let size = pcbBuffer.read(&ctx.memory).unwrap_or(0);
+    pcbBuffer.write(&mut ctx.memory, length);
+    if lpBuffer.addr == 0 || size < length {
+        crate::kernel32::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return false;
+    }
+    let bytes: Vec<u8> = NAME.iter().flat_map(|u| u.to_le_bytes()).collect();
+    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer.addr, &bytes) {
+        crate::guest::bad_pointer("GetUserNameW", lpBuffer.addr);
+        return false;
     }
     true
 }
@@ -2194,31 +2204,74 @@ pub fn IsValidSecurityDescriptor(ctx: &mut Context, pSecurityDescriptor: u32) ->
 }
 
 /// AccessCheck: everything asked for is granted (the user is an administrator). An access
-/// mask with generic rights still in it is ERROR_GENERIC_NOT_MAPPED, as on Windows.
+/// mask with generic rights still in it is ERROR_GENERIC_NOT_MAPPED (1360); DesiredAccess == 0
+/// and ACCESS_SYSTEM_SECURITY set AccessStatus = 0 and GrantedAccess = 0; MAXIMUM_ALLOWED
+/// grants GenericMapping->GenericAll.
 // provenance: wine-informed dlls/ntdll/sec.c NtAccessCheck
-// Wine: dlls/kernelbase/security.c AccessCheck; dlls/advapi32/tests/security.c test_AccessCheck (0xffffffff: ERROR_GENERIC_NOT_MAPPED)
+// Wine: dlls/kernelbase/security.c AccessCheck; dlls/advapi32/tests/security.c test_AccessCheck
 #[win32_derive::dllexport]
 pub fn AccessCheck(
     ctx: &mut Context,
     _pSecurityDescriptor: u32,
     _ClientToken: u32,
     DesiredAccess: u32,
-    _GenericMapping: u32,
+    GenericMapping: u32,
     _PrivilegeSet: u32,
     _PrivilegeSetLength: u32,
     GrantedAccess: u32,
     AccessStatus: u32,
 ) -> bool {
+    const ERROR_GENERIC_NOT_MAPPED: u32 = 1360;
+    const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+
     if DesiredAccess & 0xf000_0000 != 0 {
-        crate::kernel32::set_last_error(1798); // ERROR_GENERIC_NOT_MAPPED
+        crate::kernel32::set_last_error(ERROR_GENERIC_NOT_MAPPED);
         return false;
+    }
+    if DesiredAccess == 0 {
+        if GrantedAccess != 0 {
+            ctx.memory.write::<u32>(GrantedAccess, 0);
+        }
+        if AccessStatus != 0 {
+            ctx.memory.write::<u32>(AccessStatus, 0);
+        }
+        return true;
+    }
+    if DesiredAccess & ACCESS_SYSTEM_SECURITY != 0 {
+        if GrantedAccess != 0 {
+            ctx.memory.write::<u32>(GrantedAccess, 0);
+        }
+        if AccessStatus != 0 {
+            ctx.memory.write::<u32>(AccessStatus, 0);
+        }
+        crate::kernel32::set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+        return true;
     }
     crate::faked::faked!(
         "advapi32",
         "AccessCheck: grants every access asked for without reading the DACL (the user is an administrator)"
     );
-    ctx.memory.write::<u32>(GrantedAccess, DesiredAccess);
-    ctx.memory.write::<u32>(AccessStatus, 1);
+    let granted = if DesiredAccess & MAXIMUM_ALLOWED != 0 {
+        let all = if GenericMapping != 0 {
+            crate::guest::user_bytes(&ctx.memory, GenericMapping.wrapping_add(12), 4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map(u32::from_le_bytes)
+                .unwrap_or(0x001f_01ff)
+        } else {
+            0x001f_01ff
+        };
+        all | (DesiredAccess & !MAXIMUM_ALLOWED)
+    } else {
+        DesiredAccess
+    };
+    if GrantedAccess != 0 {
+        ctx.memory.write::<u32>(GrantedAccess, granted);
+    }
+    if AccessStatus != 0 {
+        ctx.memory.write::<u32>(AccessStatus, 1);
+    }
     true
 }
 
