@@ -5177,32 +5177,31 @@ pub mod IDirect3DDevice9 {
         if _pCursorBitmap == 0 {
             return D3DERR_INVALIDCALL;
         }
-        let valid = {
-            let st = lock();
-            let (mode_w, mode_h) = if st.present_params[8] == 0
-                && st.present_params[0] != 0
-                && st.present_params[1] != 0
-            {
-                (st.present_params[0], st.present_params[1])
-            } else {
-                DESKTOP
-            };
-            st.objects.get(&_pCursorBitmap).is_some_and(|o| {
-                o.format == D3DFMT_A8R8G8B8
-                    && o.width.is_power_of_two()
-                    && o.height.is_power_of_two()
-                    && o.width <= mode_w
-                    && o.height <= mode_h
-            })
+        let mut st = lock();
+        let (mode_w, mode_h) = if st.present_params[8] == 0
+            && st.present_params[0] != 0
+            && st.present_params[1] != 0
+        {
+            (st.present_params[0], st.present_params[1])
+        } else {
+            DESKTOP
         };
+        let valid = st.objects.get(&_pCursorBitmap).is_some_and(|o| {
+            o.format == D3DFMT_A8R8G8B8
+                && o.width.is_power_of_two()
+                && o.height.is_power_of_two()
+                && o.width <= mode_w
+                && o.height <= mode_h
+        });
         if !valid {
             return D3DERR_INVALIDCALL;
         }
+        st.cursor_set = true;
+        drop(st);
         crate::faked::faked!(
             "d3d9",
             "SetCursorProperties: the cursor bitmap isn't drawn; the host's cursor stays"
         );
-        lock().cursor_set = true;
         S_OK
     }
 

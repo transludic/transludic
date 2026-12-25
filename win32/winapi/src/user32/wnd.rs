@@ -1754,44 +1754,48 @@ fn wndproc_out(ctx: &Context, is_proc: bool, value: u32, wide: bool) -> u32 {
 }
 
 fn get_window_long(hwnd: HWND, index: i32) -> u32 {
-    let priv_extra = lock()
+    let st = lock();
+    let priv_extra = st
         .windows
         .private_extra
         .get(&hwnd.to_raw())
         .copied()
         .unwrap_or(0);
-    with_window(hwnd, |w| match index {
-        GWL_WNDPROC => w.wndproc,
-        GWL_HINSTANCE => w.hinstance,
-        // Wine: dlls/win32u/window.c get_window_long_size: the parent, or a top-level
-        // window's owner.
-        GWL_HWNDPARENT if w.parent == 0 => w.owner,
-        GWL_HWNDPARENT => w.parent,
-        GWL_ID => w.id,
-        // WS_VISIBLE is whether the window is shown (ShowWindow, SWP_SHOWWINDOW/HIDEWINDOW keep
-        // `visible`), as Windows' style bit (Wine: dlls/win32u/window.c, show_window and
-        // set_window_pos update WS_VISIBLE in the style).
-        GWL_STYLE => (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 },
-        GWL_EXSTYLE => w.ex_style,
-        GWL_USERDATA => w.userdata,
-        i if i >= 0
-            && (i as usize) >= priv_extra
-            && (i as usize).saturating_add(4) <= w.extra.len() =>
-        {
-            w.extra
-                .get(i as usize..(i as usize).saturating_add(4))
-                .and_then(|s| <[u8; 4]>::try_from(s).ok())
-                .map_or(0, u32::from_le_bytes)
-        }
-        // Wine: dlls/win32u/window.c get_window_long: an offset outside the extra bytes (or
-        // an unknown index) is 0 with ERROR_INVALID_INDEX.
-        i => {
-            log::warn!("GetWindowLong({hwnd:?}, {i}): invalid index");
-            crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
-            0
-        }
-    })
-    .unwrap_or(0)
+    st.windows
+        .windows
+        .get(&hwnd.to_raw())
+        .map(|w| match index {
+            GWL_WNDPROC => w.wndproc,
+            GWL_HINSTANCE => w.hinstance,
+            // Wine: dlls/win32u/window.c get_window_long_size: the parent, or a top-level
+            // window's owner.
+            GWL_HWNDPARENT if w.parent == 0 => w.owner,
+            GWL_HWNDPARENT => w.parent,
+            GWL_ID => w.id,
+            // WS_VISIBLE is whether the window is shown (ShowWindow, SWP_SHOWWINDOW/HIDEWINDOW keep
+            // `visible`), as Windows' style bit (Wine: dlls/win32u/window.c, show_window and
+            // set_window_pos update WS_VISIBLE in the style).
+            GWL_STYLE => (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 },
+            GWL_EXSTYLE => w.ex_style,
+            GWL_USERDATA => w.userdata,
+            i if i >= 0
+                && (i as usize) >= priv_extra
+                && (i as usize).saturating_add(4) <= w.extra.len() =>
+            {
+                w.extra
+                    .get(i as usize..(i as usize).saturating_add(4))
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map_or(0, u32::from_le_bytes)
+            }
+            // Wine: dlls/win32u/window.c get_window_long: an offset outside the extra bytes (or
+            // an unknown index) is 0 with ERROR_INVALID_INDEX.
+            i => {
+                log::warn!("GetWindowLong({hwnd:?}, {i}): invalid index");
+                crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
+                0
+            }
+        })
+        .unwrap_or(0)
 }
 
 /// SetWindowLong(GWL_HWNDPARENT). Wine: dlls/win32u/window.c set_window_long: a top-level
@@ -1837,79 +1841,84 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
     if index == GWL_HWNDPARENT {
         return set_hwnd_parent(hwnd, value);
     }
-    let priv_extra = lock()
+    let mut st = lock();
+    let priv_extra = st
         .windows
         .private_extra
         .get(&hwnd.to_raw())
         .copied()
         .unwrap_or(0);
-    with_window(hwnd, |w| {
-        if index == GWL_WNDPROC {
-            // Wine: dlls/win32u/window.c set_window_long (WINPROC_AllocProc(newval, ansi)):
-            // the new procedure is A or W as the function that set it.
-            w.unicode = wide;
+    let Some(w) = st.windows.windows.get_mut(&hwnd.to_raw()) else {
+        return 0;
+    };
+    if index == GWL_WNDPROC {
+        // Wine: dlls/win32u/window.c set_window_long (WINPROC_AllocProc(newval, ansi)):
+        // the new procedure is A or W as the function that set it.
+        w.unicode = wide;
+    }
+    if index == GWL_STYLE {
+        // WS_VISIBLE is the window's shown state (see get_window_long): setting the style
+        // sets it, and the old style returned has it (Wine: dlls/win32u/window.c
+        // set_window_long, GWL_STYLE: the new style, WS_VISIBLE included, replaces the old).
+        let old = (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 };
+        if w.visible && value & WS_VISIBLE == 0 {
+            crate::faked::faked!(
+                kind: "differs",
+                "user32",
+                "SetWindowLong(GWL_STYLE) hiding a window: no WM_STYLECHANGING/WM_STYLECHANGED, and the host window stays with it"
+            );
         }
-        if index == GWL_STYLE {
-            // WS_VISIBLE is the window's shown state (see get_window_long): setting the style
-            // sets it, and the old style returned has it (Wine: dlls/win32u/window.c
-            // set_window_long, GWL_STYLE: the new style, WS_VISIBLE included, replaces the old).
-            let old = (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 };
-            if w.visible && value & WS_VISIBLE == 0 {
-                crate::faked::faked!(
-                    kind: "differs",
-                    "user32",
-                    "SetWindowLong(GWL_STYLE) hiding a window: no WM_STYLECHANGING/WM_STYLECHANGED, and the host window stays with it"
-                );
-            }
-            w.style_hidden = (w.visible || w.style_hidden) && value & WS_VISIBLE == 0;
-            w.visible = value & WS_VISIBLE != 0;
-            // Wine: set_window_long GWL_STYLE: a top-level window keeps WS_CLIPSIBLINGS, and the
-            // ex style's WS_EX_WINDOWEDGE follows the new style (fix_exstyle).
-            w.style = if w.parent == 0 { value | WS_CLIPSIBLINGS } else { value };
-            w.ex_style = fix_exstyle(w.style, w.ex_style);
-            return old;
-        }
-        if index == GWL_EXSTYLE {
-            // Wine: set_window_long GWL_EXSTYLE: WS_EX_TOPMOST only changes through SetWindowPos,
-            // and WS_EX_WINDOWEDGE follows the style (fix_exstyle).
-            const WS_EX_TOPMOST: u32 = 0x8;
-            let value = (value & !WS_EX_TOPMOST) | (w.ex_style & WS_EX_TOPMOST);
-            return std::mem::replace(&mut w.ex_style, fix_exstyle(w.style, value));
-        }
-        let slot = match index {
-            GWL_WNDPROC => &mut w.wndproc,
-            GWL_HINSTANCE => &mut w.hinstance,
-            GWL_ID => &mut w.id,
-            GWL_STYLE => &mut w.style,
-            GWL_EXSTYLE => &mut w.ex_style,
-            GWL_USERDATA => &mut w.userdata,
-            i if i >= 0
-                && (i as usize) >= priv_extra
-                && (i as usize).saturating_add(4) <= w.extra.len() =>
-            {
-                let start = i as usize;
-                let end = start.saturating_add(4);
-                let Some(r) = w.extra.get_mut(start..end) else {
-                    crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
-                    return 0;
-                };
-                let old = <[u8; 4]>::try_from(&*r).map_or(0, u32::from_le_bytes);
-                for (dst, b) in r.iter_mut().zip(value.to_le_bytes()) {
-                    *dst = b;
-                }
-                return old;
-            }
-            // Wine: server/window.c set_window_info: an offset < 0 or past the extra bytes is
-            // ERROR_INVALID_INDEX (0, nothing set).
-            i => {
-                log::warn!("SetWindowLong({hwnd:?}, {i}): invalid index");
+        w.style_hidden = (w.visible || w.style_hidden) && value & WS_VISIBLE == 0;
+        w.visible = value & WS_VISIBLE != 0;
+        // Wine: set_window_long GWL_STYLE: a top-level window keeps WS_CLIPSIBLINGS, and the
+        // ex style's WS_EX_WINDOWEDGE follows the new style (fix_exstyle).
+        w.style = if w.parent == 0 {
+            value | WS_CLIPSIBLINGS
+        } else {
+            value
+        };
+        w.ex_style = fix_exstyle(w.style, w.ex_style);
+        return old;
+    }
+    if index == GWL_EXSTYLE {
+        // Wine: set_window_long GWL_EXSTYLE: WS_EX_TOPMOST only changes through SetWindowPos,
+        // and WS_EX_WINDOWEDGE follows the style (fix_exstyle).
+        const WS_EX_TOPMOST: u32 = 0x8;
+        let value = (value & !WS_EX_TOPMOST) | (w.ex_style & WS_EX_TOPMOST);
+        return std::mem::replace(&mut w.ex_style, fix_exstyle(w.style, value));
+    }
+    let slot = match index {
+        GWL_WNDPROC => &mut w.wndproc,
+        GWL_HINSTANCE => &mut w.hinstance,
+        GWL_ID => &mut w.id,
+        GWL_STYLE => &mut w.style,
+        GWL_EXSTYLE => &mut w.ex_style,
+        GWL_USERDATA => &mut w.userdata,
+        i if i >= 0
+            && (i as usize) >= priv_extra
+            && (i as usize).saturating_add(4) <= w.extra.len() =>
+        {
+            let start = i as usize;
+            let end = start.saturating_add(4);
+            let Some(r) = w.extra.get_mut(start..end) else {
                 crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
                 return 0;
+            };
+            let old = <[u8; 4]>::try_from(&*r).map_or(0, u32::from_le_bytes);
+            for (dst, b) in r.iter_mut().zip(value.to_le_bytes()) {
+                *dst = b;
             }
-        };
-        std::mem::replace(slot, value)
-    })
-    .unwrap_or(0)
+            return old;
+        }
+        // Wine: server/window.c set_window_info: an offset < 0 or past the extra bytes is
+        // ERROR_INVALID_INDEX (0, nothing set).
+        i => {
+            log::warn!("SetWindowLong({hwnd:?}, {i}): invalid index");
+            crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
+            return 0;
+        }
+    };
+    std::mem::replace(slot, value)
 }
 
 // Wine: dlls/user32/win.c GetWindowLongW (win32u get_window_long, get_winproc)

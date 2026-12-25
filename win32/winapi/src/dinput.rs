@@ -266,29 +266,112 @@ fn map_event_ofs(fmt: &DataFormat, default_ofs: u32) -> Option<u32> {
         .and_then(|o| u32::try_from(o.ofs).ok())
 }
 
-/// Whether buffered event `default_ofs` is mapped by at least one acquired device of this kind
-/// (or no device of this kind is currently acquired). Mirrors Wine's `queue_event` dropping
-/// unmapped objects before they consume buffer slots.
-// Wine: dlls/dinput/device.c queue_event
-pub(crate) fn event_mapped(keyboard: bool, default_ofs: u32) -> bool {
-    let kind = if keyboard {
-        DeviceKind::Keyboard
-    } else {
-        DeviceKind::Mouse
-    };
-    let state = lock();
-    let mut any_acquired = false;
+/// Lock-free filter caches mirrored from `STATE.devices` on every `Acquire`, `Unacquire`,
+/// `Release`, and `SetDataFormat` so `user32::input` (which holds `user32::STATE`, rank 35) can
+/// query `event_mapped` without acquiring `dinput::STATE` (rank 34, preventing 35 -> 34 inversion).
+static KBD_EVENTS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static MOUSE_EVENTS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static KBD_MAPPED_MASK: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+];
+static MOUSE_MAPPED_MASK: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+fn sync_event_masks(state: &State) {
+    let mut any_kbd = false;
+    let mut kbd_unfiltered = false;
+    let mut kbd_mask = [0u64; 4];
+    let mut any_mouse = false;
+    let mut mouse_unfiltered = false;
+    let mut mouse_mask = 0u32;
+
     for d in state.devices.values() {
-        if d.kind == kind && d.acquired {
-            any_acquired = true;
-            match &d.data_format {
-                None => return true,
-                Some(fmt) if map_event_ofs(fmt, default_ofs).is_some() => return true,
-                Some(_) => {}
+        if !d.acquired {
+            continue;
+        }
+        match d.kind {
+            DeviceKind::Keyboard => {
+                any_kbd = true;
+                match &d.data_format {
+                    None => kbd_unfiltered = true,
+                    Some(fmt) => {
+                        for obj in &fmt.objs {
+                            if let Some(ofs) = obj.matched_ofs
+                                && ofs < 256
+                                && let Some(word) = kbd_mask.get_mut((ofs >> 6) as usize)
+                            {
+                                *word |= 1u64.wrapping_shl(ofs & 63);
+                            }
+                        }
+                    }
+                }
+            }
+            DeviceKind::Mouse => {
+                any_mouse = true;
+                match &d.data_format {
+                    None => mouse_unfiltered = true,
+                    Some(fmt) => {
+                        for obj in &fmt.objs {
+                            if let Some(ofs) = obj.matched_ofs
+                                && ofs < 32
+                            {
+                                mouse_mask |= 1u32.wrapping_shl(ofs);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    !any_acquired
+
+    let kbd_open = !any_kbd || kbd_unfiltered;
+    if kbd_open {
+        kbd_mask = [u64::MAX; 4];
+    }
+    for (dst, &bits) in KBD_MAPPED_MASK.iter().zip(kbd_mask.iter()) {
+        dst.store(bits, std::sync::atomic::Ordering::Release);
+    }
+    KBD_EVENTS_OPEN.store(kbd_open, std::sync::atomic::Ordering::Release);
+
+    let mouse_open = !any_mouse || mouse_unfiltered;
+    if mouse_open {
+        mouse_mask = u32::MAX;
+    }
+    MOUSE_MAPPED_MASK.store(mouse_mask, std::sync::atomic::Ordering::Release);
+    MOUSE_EVENTS_OPEN.store(mouse_open, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether buffered event `default_ofs` is mapped by at least one acquired device of this kind
+/// (or no device of this kind is currently acquired). Mirrors Wine's `queue_event` dropping
+/// unmapped objects before they consume buffer slots. Lock-free so `user32::input` can call it
+/// while holding `user32::STATE` (rank 35) without inverting against `dinput::STATE` (rank 34).
+// Wine: dlls/dinput/device.c queue_event
+pub(crate) fn event_mapped(keyboard: bool, default_ofs: u32) -> bool {
+    if keyboard {
+        if KBD_EVENTS_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        if default_ofs >= 256 {
+            return false;
+        }
+        let Some(word) = KBD_MAPPED_MASK.get((default_ofs >> 6) as usize) else {
+            return false;
+        };
+        word.load(std::sync::atomic::Ordering::Acquire) & 1u64.wrapping_shl(default_ofs & 63) != 0
+    } else {
+        if MOUSE_EVENTS_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        if default_ofs >= 32 {
+            return false;
+        }
+        MOUSE_MAPPED_MASK.load(std::sync::atomic::Ordering::Acquire)
+            & 1u32.wrapping_shl(default_ofs)
+            != 0
+    }
 }
 
 /// A parsed DIDATAFORMAT stored by IDirectInputDevice::SetDataFormat.
@@ -796,9 +879,11 @@ pub mod IDirectInputDevice {
     }
 
     fn set_acquired(this: u32, acquired: bool) {
-        if let Some(device) = lock().devices.get_mut(&this) {
+        let mut st = lock();
+        if let Some(device) = st.devices.get_mut(&this) {
             device.acquired = acquired;
         }
+        sync_event_masks(&st);
     }
 
     /// IDirectInputDevice(2/7)A: this object (its vtable has IDirectInputDevice2's methods).
@@ -839,7 +924,9 @@ pub mod IDirectInputDevice {
 
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
-        lock().devices.remove(&this);
+        let mut st = lock();
+        st.devices.remove(&this);
+        sync_event_masks(&st);
         0
     }
 
@@ -989,11 +1076,18 @@ pub mod IDirectInputDevice {
     // Acquire, which some programs make before every read; that repeat is DI_NOEFFECT, as
     // Wine's (device.c:483-484).
     pub fn Acquire(_ctx: &mut Context, this: u32) -> u32 {
-        let hr = match lock().devices.get_mut(&this) {
+        let mut st = lock();
+        let hr = match st.devices.get_mut(&this) {
             Some(device) => device.acquire(&user32::lock().input),
             None => DI_OK,
         };
-        if device(this).0 == DeviceKind::Mouse {
+        sync_event_masks(&st);
+        let is_mouse = st
+            .devices
+            .get(&this)
+            .is_some_and(|d| d.kind == DeviceKind::Mouse);
+        drop(st);
+        if is_mouse {
             user32::lock().input.mouse.dinput = true;
         }
         hr
@@ -1458,12 +1552,14 @@ pub mod IDirectInputDevice {
                 "IDirectInputDevice::SetDataFormat: DIDF_ABSAXIS on mouse ignored (relative deltas reported)"
             );
         }
-        if let Some(d) = lock().devices.get_mut(&this) {
+        let mut st = lock();
+        if let Some(d) = st.devices.get_mut(&this) {
             d.data_format = Some(DataFormat {
                 data_size: dw_data_size as usize,
                 objs,
             });
         }
+        sync_event_masks(&st);
         DI_OK
     }
 
@@ -1935,6 +2031,110 @@ mod tests {
         ctx.memory.write::<u32>(end - 8, 580);
         assert_eq!(GetDeviceInfo(&mut ctx, this, end - 8), E_POINTER);
         assert_eq!(GetCapabilities(&mut ctx, this, end + 0x100), E_POINTER);
+    }
+
+    /// Regression test for the lock-rank inversion (`user32::STATE` 35 -> `dinput::STATE` 34)
+    /// when `user32::input` calls `dinput::event_mapped` while holding `user32::lock()`.
+    #[test]
+    fn nolock_dinput_event_mapped_under_user32_lock() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::nolock_dinput_event_mapped_under_user32_lock"
+            ),
+            || {
+                let mut ctx = crate::test_util::context_with(0x2_0000);
+                let dev = 0xD1_4000;
+                lock().devices.insert(
+                    dev,
+                    Device {
+                        kind: DeviceKind::Keyboard,
+                        acquired: false,
+                        legacy: false,
+                        latch: user32::KeyLatch::default(),
+                        event: 0,
+                        data_format: None,
+                    },
+                );
+                // Custom format mapping only DIK_D (0x20) at ofs 2.
+                const GUID_KEY_AT: u32 = 0x1000;
+                const OBJS: u32 = 0x1100;
+                const DF: u32 = 0x1200;
+                const DIDFT_BUTTON: u32 = 0x0c;
+                ctx.memory
+                    .write::<[u8; 16]>(GUID_KEY_AT, guid_bytes(&GUID_KEY));
+                ctx.memory
+                    .write::<[u32; 4]>(OBJS, [GUID_KEY_AT, 2, DIDFT_BUTTON | (0x20 << 8), 0]);
+                ctx.memory.write::<[u32; 6]>(DF, [24, 16, 1, 4, 1, OBJS]);
+                assert_eq!(IDirectInputDevice::SetDataFormat(&mut ctx, dev, DF), DI_OK);
+                assert_eq!(IDirectInputDevice::Acquire(&mut ctx, dev), DI_OK);
+
+                // Calling user32::input::on_key while holding user32::lock() (rank 35) must not
+                // trip lock_audit (rank 35 -> 34) and must filter unmapped keys.
+                {
+                    let mut u32_st = user32::lock();
+                    u32_st.input.set_buffer_size(true, 16);
+                    u32_st.input.on_key(
+                        &host::KeyMessage {
+                            scancode: 0x1e, // DIK_A (unmapped)
+                            vkey: b'A',
+                            extended: false,
+                            repeat: false,
+                            time: Some(10),
+                        },
+                        true,
+                    );
+                    u32_st.input.on_key(
+                        &host::KeyMessage {
+                            scancode: 0x20, // DIK_D (mapped)
+                            vkey: b'D',
+                            extended: false,
+                            repeat: false,
+                            time: Some(11),
+                        },
+                        true,
+                    );
+                    assert!(!event_mapped(true, 0x1e));
+                    assert!(event_mapped(true, 0x20));
+                    let (ev, _) = u32_st.input.take_events(true, 8, false, false);
+                    assert_eq!(ev.len(), 1);
+                    assert_eq!(ev[0].ofs, 0x20);
+                }
+
+                // Parallel stress: GetDeviceState (rank 34 -> 35) concurrent with user32::lock()
+                // -> input.on_key (rank 35 -> lock-free event_mapped) must never deadlock.
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let stop2 = stop.clone();
+                let t = std::thread::spawn(move || {
+                    while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                        let mut u32_st = user32::lock();
+                        u32_st.input.on_key(
+                            &host::KeyMessage {
+                                scancode: 0x20,
+                                vkey: b'D',
+                                extended: false,
+                                repeat: false,
+                                time: Some(12),
+                            },
+                            true,
+                        );
+                    }
+                });
+                const STATE: u32 = 0x1300;
+                for _ in 0..200 {
+                    assert_eq!(
+                        IDirectInputDevice::GetDeviceState(&mut ctx, dev, 4, STATE),
+                        DI_OK
+                    );
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                t.join().unwrap();
+
+                // Releasing the device restores open event mapping.
+                assert_eq!(IDirectInputDevice::Release(&mut ctx, dev), 0);
+                assert!(event_mapped(true, 0x1e));
+            },
+        );
     }
 }
 
