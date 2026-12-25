@@ -188,10 +188,12 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
         if is_detach {
             return DISP_CHANGE_SUCCESSFUL;
         }
-        if (dm_fields & DM_BITSPERPEL != 0 && bpp == 0)
-            || (dm_fields & DM_PELSWIDTH != 0 && w == 0)
+        // Wine: dlls/win32u/sysparams.c find_display_mode / source_get_full_mode:
+        // DM_BITSPERPEL with 0 matches any depth (keep current depth);
+        // DM_DISPLAYFREQUENCY with 0 or 1 is the hardware default (compare only when > 1).
+        if (dm_fields & DM_PELSWIDTH != 0 && w == 0)
             || (dm_fields & DM_PELSHEIGHT != 0 && h == 0)
-            || (dm_fields & DM_DISPLAYFREQUENCY != 0 && freq != 0 && freq != 60)
+            || (dm_fields & DM_DISPLAYFREQUENCY != 0 && freq > 1 && freq != 60)
         {
             return DISP_CHANGE_BADMODE;
         }
