@@ -1131,23 +1131,17 @@ impl CodeGen<'_> {
                 let Some(mut v) = self.smc_versions(site, i, n, |to| f.blocks.contains(&to)) else {
                     continue;
                 };
-                if dos {
-                    for i in v.other.iter().flat_map(|o| &o.instrs) {
-                        let why = if front::dos_lowers(i) {
-                            untested(i, dos)
-                        } else {
-                            Some("unsupported")
-                        };
-                        if let Some(why) = why {
-                            return Err((why, Some((i.ip32(), i.mnemonic()))));
-                        }
-                    }
-                } else if n != 0 {
+                if n != 0 {
                     // A version the IR can't take is interpreted, as other bytes are.
                     v.other.retain(|o| {
                         let mut prev = None;
                         let ok = o.instrs.iter().all(|i| {
-                            front::supported(i) && super::tcir_steps::lowered(i, prev.replace(i))
+                            if dos {
+                                front::dos_lowers(i) && untested(i, dos).is_none()
+                            } else {
+                                front::supported(i)
+                                    && super::tcir_steps::lowered(i, prev.replace(i))
+                            }
                         });
                         if !ok {
                             log::info!("smc: a version of {:x} is interpreted", site.start);
