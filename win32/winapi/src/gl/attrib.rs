@@ -228,7 +228,9 @@ impl SavedAttrib {
                 .map(|u| SavedUnitTex {
                     enabled: u.enabled,
                     bound: u.bound,
-                    params: std::array::from_fn(|s| get_tex(s, u.bound[s])),
+                    params: std::array::from_fn(|s| {
+                        get_tex(s, u.bound.get(s).copied().unwrap_or(0))
+                    }),
                     env: u.env,
                     texgen: u.texgen,
                 })
