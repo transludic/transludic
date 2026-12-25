@@ -87,13 +87,14 @@ pub fn wglGetExtensionsStringEXT(ctx: &mut Context) -> u32 {
     wglGetExtensionsStringARB(ctx, 0)
 }
 
-// Wine: dlls/win32u/opengl.c win32u_wglSwapIntervalEXT / win32u_wglGetSwapIntervalEXT;
+// Wine: dlls/win32u/opengl.c win32u_wglSwapIntervalEXT;
 // dlls/win32u/window.c (win->swap_interval starts at 1; negative intervals are stored as-is).
 pub fn wglSwapIntervalEXT(_ctx: &mut Context, interval: u32) -> u32 {
     crate::pace::set_wgl_swap_interval(interval as i32);
     1
 }
 
+// Wine: dlls/win32u/opengl.c win32u_wglGetSwapIntervalEXT.
 pub fn wglGetSwapIntervalEXT(_ctx: &mut Context) -> u32 {
     crate::pace::wgl_swap_interval() as u32
 }

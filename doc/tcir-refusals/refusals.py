@@ -214,9 +214,9 @@ def bless(a):
     out = translate(os.path.realpath(a.facts_tc), a.work, ("own", "cases", exe, None, None), True)
     path = os.path.join(HERE, "cases.tsv")
     old = open(path).read().splitlines()
-    keep = [line for line in old if line.startswith("#") or line.split("\t")[2] not in FACTS_ROWS]
-    head = [line for line in keep if line.startswith("#")]
-    rows = {tuple(line.split("\t")) for line in keep if not line.startswith("#")}
+    keep = [row for row in old if row.startswith("#") or row.split("\t")[2] not in FACTS_ROWS]
+    head = [row for row in keep if row.startswith("#")]
+    rows = {tuple(row.split("\t")) for row in keep if not row.startswith("#")}
     rows |= {(*of[pc], analysis, why) for pc, analysis, why in facts(out) if pc in of}
     with open(path, "w") as f:
         f.writelines(line + "\n" for line in head + ["\t".join(r) for r in sorted(rows)])

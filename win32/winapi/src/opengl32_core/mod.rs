@@ -493,7 +493,7 @@ pub fn wglGetPixelFormatAttribivARB(
     true
 }
 
-// Wine: dlls/win32u/opengl.c win32u_wglSwapIntervalEXT / win32u_wglGetSwapIntervalEXT;
+// Wine: dlls/win32u/opengl.c win32u_wglSwapIntervalEXT;
 // dlls/win32u/window.c (win->swap_interval starts at 1; negative intervals are stored as-is).
 #[win32_derive::dllexport]
 pub fn wglSwapIntervalEXT(_ctx: &mut Context, interval: i32) -> bool {
@@ -503,6 +503,7 @@ pub fn wglSwapIntervalEXT(_ctx: &mut Context, interval: i32) -> bool {
     true
 }
 
+// Wine: dlls/win32u/opengl.c win32u_wglGetSwapIntervalEXT.
 #[win32_derive::dllexport]
 pub fn wglGetSwapIntervalEXT(_ctx: &mut Context) -> i32 {
     crate::pace::wgl_swap_interval()
