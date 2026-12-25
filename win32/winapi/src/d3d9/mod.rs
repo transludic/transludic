@@ -2316,9 +2316,9 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32
     }
 }
 
-/// Internal lock_bits for d3d8::CopyRects, which reads/writes surfaces regardless of
-/// lockability (e.g., copying from a non-lockable backbuffer into a system-memory surface).
-pub(crate) fn lock_bits_raw(
+/// Internal lock_bits for d3d8::CopyRects and d3dx9::lock_surface, which read/write surfaces
+/// regardless of lockability (e.g., non-lockable backbuffers or D3DPOOL_DEFAULT textures).
+pub fn lock_bits_raw(
     ctx: &mut Context,
     surface: u32,
     rect: u32,
@@ -2410,8 +2410,9 @@ fn lock_bits_inner(
                 o.locks = o.locks.saturating_add(1);
                 o.lock_gen = o.lock_gen.wrapping_add(1);
                 // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map:
-                // CPU writes to a lockable render target must be uploaded before StretchRect/use.
-                if !read_only && !bypass_lockable {
+                // CPU writes to a lockable render target (or d3dx9 staging write) must be uploaded
+                // before StretchRect/use.
+                if !read_only {
                     let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
                     let was = o.dirty;
                     o.dirty = true;

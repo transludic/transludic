@@ -77,6 +77,9 @@ pub(super) fn get_desc(ctx: &mut Context, scratch: &Scratch, surface: u32) -> Op
 }
 
 /// LockRect of `rect` (None: the whole surface): (pBits, Pitch).
+// Wine: dlls/d3dx9_36/surface.c lock_surface: when LockRect fails on a non-lockable
+// D3DPOOL_DEFAULT surface (render target or static default texture), d3dx9 accesses its pixels
+// via a staging surface (here d3d9::lock_bits_raw reads back GL targets and marks writes dirty).
 pub(super) fn lock_rect(
     ctx: &mut Context,
     scratch: &Scratch,
@@ -94,11 +97,19 @@ pub(super) fn lock_rect(
         None => 0,
     };
     let hr = crate::d3d9::IDirect3DSurface9::LockRect(ctx, surface, locked, rect_ptr, flags);
-    if hr != S_OK {
-        return Err(hr);
+    if hr == S_OK {
+        let [pitch, bits]: [u32; 2] = ctx.memory.read(locked);
+        return Ok((bits, pitch));
     }
-    let [pitch, bits]: [u32; 2] = ctx.memory.read(locked);
-    Ok((bits, pitch))
+    let can_raw = crate::d3d9::lock()
+        .objects
+        .get(&surface)
+        .is_some_and(|o| o.pool == 0 && o.unlockable && o.locks == 0);
+    if can_raw {
+        let (pitch, bits) = crate::d3d9::lock_bits_raw(ctx, surface, rect_ptr, flags)?;
+        return Ok((bits, pitch));
+    }
+    Err(hr)
 }
 
 pub(super) fn unlock(ctx: &mut Context, surface: u32) -> u32 {
