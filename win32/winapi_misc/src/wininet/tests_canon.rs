@@ -253,8 +253,8 @@ fn canonicalize_default_flags_escape_by_scheme() {
 
 #[test]
 fn canonicalize_decode_stops_at_an_escaped_nul() {
-    // Wine kernelbase/path.c UrlCanonicalizeW: after the in-place unescape the string length is taken with
-    // wcslen, so text after an escaped NUL is gone and the length does not count it.
+    // Ticket 3251: an escaped NUL ends the text, so what follows it is gone and the length does not
+    // count it.
     let mut ctx = crate::test_util::context();
     write_w(&mut ctx, URL_PTR, "http://a/b%00c");
     ctx.memory.write::<u32>(LEN_PTR, 64);
