@@ -13,7 +13,7 @@ pub(crate) fn palettized() -> bool {
 /// The current DirectDraw object's newest primary surface's palette, as the 256 colours it
 /// shows (ddraw Palette::color), if it has one.
 fn primary_palette_colours() -> Option<Vec<u32>> {
-    crate::ddraw::lock().primary_palette_colours()
+    crate::ddraw::primary_palette_colours()
 }
 
 // provenance: wine-informed dlls/gdi32/objects.c GetSystemPaletteEntries, dlls/win32u/palette.c nulldrv_GetSystemPaletteEntries

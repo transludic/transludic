@@ -286,7 +286,12 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 type Lock = LockedState<State>;
 
 pub(crate) fn lock() -> Lock {
-    LockedState::from_or_init(&STATE, Default::default)
+    LockedState::from_or_init_ranked(
+        &STATE,
+        crate::gil::lock_audit::DINPUT,
+        "dinput::STATE",
+        Default::default,
+    )
 }
 
 /// Make the interface pointer `this` (another DirectInput version's device, dinput8.rs) a

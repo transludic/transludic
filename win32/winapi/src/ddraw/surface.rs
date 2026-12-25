@@ -396,6 +396,12 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, flags: u32) -> DD
     crate::d3dim::bridge::before_cpu_read(ctx, this);
     let (base, mut desc) = {
         let mut st = dd_lock();
+        if st.surface_is_lost(s) {
+            return DD::ERR_SURFACELOST;
+        }
+        if st.surface_dcs.iter().any(|&(a, _)| a == s) {
+            return DD::ERR_SURFACEBUSY;
+        }
         let Some(sb) = st.surface_mut(s) else {
             return DD::ERR_INVALIDOBJECT;
         };
@@ -893,7 +899,9 @@ fn com_call(ctx: &mut Context, obj: u32, release: bool) {
         return;
     };
     let f = ctx.indirect32(method);
-    ctx.call_guest(f, &[obj]);
+    crate::ddraw::without_api_lock(|| {
+        ctx.call_guest(f, &[obj]);
+    });
 }
 
 /// Wine: dlls/ddraw/surface.c ddraw_surface7_SetPrivateData and
@@ -1130,10 +1138,12 @@ pub fn enum_attached_surfaces(ctx: &mut Context, this: u32, context: u32, callba
             .process_heap
             .alloc(&mut ctx.memory, bytes.len() as u32);
         crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
-        let ret = ctx.call_guest(
-            runtime::Cont(Context::enter_func, callback),
-            &[addr, at, context],
-        );
+        let ret = crate::ddraw::without_api_lock(|| {
+            ctx.call_guest(
+                runtime::Cont(Context::enter_func, callback),
+                &[addr, at, context],
+            )
+        });
         crate::kernel32::lock()
             .process_heap
             .free(&mut ctx.memory, at);

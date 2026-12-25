@@ -541,7 +541,7 @@ fn present_lost(ctx: &mut Context) -> Option<u32> {
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         log::warn!("d3d9: the device is lost: Present answers D3DERR_DEVICELOST until Reset");
     }
-    kernel32::Sleep(ctx, 10);
+    crate::ddraw::without_api_lock(|| kernel32::Sleep(ctx, 10));
     Some(D3DERR_DEVICELOST)
 }
 
@@ -3015,7 +3015,9 @@ fn com_call(ctx: &mut Context, obj: u32, release: bool) {
     let slot = if release { 8 } else { 4 };
     let method: u32 = ctx.memory.read(vtable.wrapping_add(slot));
     let f = ctx.indirect32(method);
-    ctx.call_guest(f, &[obj]);
+    crate::ddraw::without_api_lock(|| {
+        ctx.call_guest(f, &[obj]);
+    });
 }
 
 fn com_addref(ctx: &mut Context, obj: u32) {

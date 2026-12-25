@@ -1828,6 +1828,7 @@ pub fn flush_held_presents(mem: &mut Memory, due_only: bool) {
     if !HELD.load(Relaxed) || (due_only && !present_due()) {
         return;
     }
+    let _api = crate::ddraw::api_lock();
     let held: Vec<u32> = {
         let st = lock();
         if !HELD.load(Relaxed) || (due_only && !present_due()) {
@@ -1994,8 +1995,12 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
         let pal = pal_addr.and_then(|p| st.palettes.get(&p));
         surface_bitmap(s, pixels, pal)
     };
+    if crate::guest::bytes_mut(&mut ctx.memory, lphdc, 4).is_none() {
+        crate::guest::bad_pointer("IDirectDrawSurface::GetDC", lphdc);
+        return DD::ERR_INVALIDPARAMS;
+    }
     let hdc = gdi32::lock().new_memory_dc(bmp);
-    ctx.memory.write(lphdc, hdc.to_raw());
+    crate::guest::write_bytes(&mut ctx.memory, lphdc, &hdc.to_raw().to_le_bytes());
     st.surface_dcs.push((surf_addr, hdc));
     DD::OK
 }
@@ -2094,10 +2099,12 @@ pub fn DirectDrawEnumerateExA(
         return DD::ERR_INVALIDPARAMS;
     }
     let (desc, name) = enum_strings(ctx);
-    ctx.call_guest(
-        Cont(Context::enter_func, lpCallback),
-        &[0, desc, name, lpContext, 0],
-    );
+    crate::ddraw::without_api_lock(|| {
+        ctx.call_guest(
+            Cont(Context::enter_func, lpCallback),
+            &[0, desc, name, lpContext, 0],
+        );
+    });
     DD::OK
 }
 
@@ -2128,10 +2135,12 @@ pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) 
         return DD::ERR_INVALIDPARAMS;
     }
     let (desc, name) = enum_strings(ctx);
-    ctx.call_guest(
-        Cont(Context::enter_func, lpCallback),
-        &[0, desc, name, lpContext],
-    );
+    crate::ddraw::without_api_lock(|| {
+        ctx.call_guest(
+            Cont(Context::enter_func, lpCallback),
+            &[0, desc, name, lpContext],
+        );
+    });
     DD::OK
 }
 
@@ -2471,7 +2480,7 @@ pub fn release_notify(ctx: &mut Context, this: u32) -> u32 {
 /// palette Releases whose holder reference was the object's last.
 pub fn send_pending_display_change(ctx: &mut Context) {
     if DISPLAY_CHANGE_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        user32::broadcast_display_change(ctx);
+        crate::ddraw::without_api_lock(|| user32::broadcast_display_change(ctx));
     }
 }
 
@@ -2499,6 +2508,7 @@ pub fn release_by_holder(iface: u32) -> u32 {
 /// (NULL driver GUID; the object is made, queried for `iid`, and its IDirectDraw7 reference
 /// released); the flag DDRAW_INITIALIZED is set only by ddraw7_Initialize.
 pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) -> u32 {
+    let _api = crate::ddraw::api_lock();
     // A layout without "dynamic ddraw" can't make the object: REGDB_E_CLASSNOTREG, as for any
     // class the program's layout leaves out (com::try_new_object_ptr logs it as faked).
     let vtable = crate::com::load_vtable(std::ptr::addr_of!(ddraw7::IDirectDraw7::VTABLE));
@@ -2533,6 +2543,7 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
 /// CoCreateInstance(CLSID_DirectDrawClipper). Wine: dlls/ddraw/main.c CF_CreateDirectDrawClipper
 /// (DirectDrawCreateClipper, then QueryInterface for `riid`).
 pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) -> u32 {
+    let _api = crate::ddraw::api_lock();
     let vtable =
         crate::com::load_vtable(std::ptr::addr_of!(crate::ddraw::IDirectDrawClipper::VTABLE));
     let methods = crate::ddraw::IDirectDrawClipper::EXPORTS;

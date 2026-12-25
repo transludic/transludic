@@ -368,7 +368,7 @@ pub struct Surface {
     texture: *mut sdl::render::SDL_Texture,
 }
 
-// SAFETY: `Surface` is only accessed while holding the subsystem mutex (`ddraw::STATE` or
+// SAFETY: `Surface` is only accessed while holding the subsystem mutex (`ddraw::API_LOCK` or
 // `user32::STATE`); renderer operations are serialized through `user32`.
 unsafe impl Send for Surface {}
 
