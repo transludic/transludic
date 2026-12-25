@@ -577,19 +577,22 @@ fn handed(c: &FuncFacts, s: &Site) -> i32 {
 }
 
 impl Facts {
+    /// True when `pc` is a lowered prologue/epilogue helper (such as `__SEH_prolog` or
+    /// `__EH_prolog`) that links or unlinks an exception handler frame in `fs:[0]` on its
+    /// caller's stack, leaving the caller's `esp` or `ebp` elsewhere.
+    pub fn links_handler(&self, pc: u32) -> bool {
+        self.func_of(pc)
+            .and_then(|pc| self.funcs.get(&pc))
+            .is_some_and(|f| {
+                f.live.fs_stores != 0
+                    && (f.sum.ret_stack & (1 << EBP) != 0
+                        || !matches!(f.sum.cleanup, Cleanup::Known(0..) | Cleanup::NoReturn))
+            })
+    }
+
     /// The functions with hidden words. `opt`: the options these facts were found with.
     pub fn frames(&self, opt: Options, around: &Around) -> BTreeMap<u32, Frame> {
-        // A helper that links or unlinks a handler for its caller: it leaves the caller's esp
-        // or ebp elsewhere.
-        let links = |pc: u32| {
-            self.func_of(pc)
-                .and_then(|pc| self.funcs.get(&pc))
-                .is_some_and(|f| {
-                    f.live.fs_stores != 0
-                        && (f.sum.ret_stack & (1 << EBP) != 0
-                            || !matches!(f.sum.cleanup, Cleanup::Known(0..) | Cleanup::NoReturn))
-                })
-        };
+        let links = |pc: u32| self.links_handler(pc);
         // Per function, the least offset from its first argument that a caller may have the
         // address of; for a call through a pointer, by the bytes the callee takes off (None:
         // not known). A function hands on by a jump what it was handed.

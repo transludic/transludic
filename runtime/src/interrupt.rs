@@ -328,7 +328,14 @@ pub fn serve_attention_with(
         let saved_cpu64 = ctx.cpu64.clone();
         let saved_redirect = std::mem::take(&mut ctx.redirect);
         let saved_unwinding = std::mem::take(&mut ctx.unwinding);
+        struct InAttentionGuard(*mut bool, bool);
+        impl Drop for InAttentionGuard {
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
         let prev_in_attention = std::mem::replace(&mut ctx.in_attention, true);
+        let _attn_guard = InAttentionGuard(&raw mut ctx.in_attention, prev_in_attention);
 
         if need_preempt && (bits & ATTN_PREEMPT != 0 || PREEMPT.swap(false, Ordering::Relaxed)) {
             PREEMPT.store(false, Ordering::Relaxed);
@@ -341,7 +348,7 @@ pub fn serve_attention_with(
                 f(ctx);
             }
         }
-        ctx.in_attention = prev_in_attention;
+        drop(_attn_guard);
         crate::code_epoch::bump(crate::code_epoch::Site::Turn);
 
         if ctx.redirect != 0 {

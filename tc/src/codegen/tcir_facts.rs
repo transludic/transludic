@@ -419,16 +419,23 @@ impl<'b> Told<'b> {
     }
 
     /// The words of each function's frame that no pointer reaches (`facts::frame`). `opt`: the
-    /// options `facts` were found with.
-    pub(super) fn frames(&self, facts: &Facts, opt: Options) -> BTreeMap<u32, facts::frame::Frame> {
-        // A second return from setjmp finds the frame as the longjmp's callers left it.
-        let twice = |pc: u32| {
-            let of = |s: &facts::Site| self.windows.get(&s.at).copied();
-            facts.funcs[&pc]
-                .sites
-                .iter()
-                .filter_map(of)
-                .any(super::func::returns_twice)
+    /// options `facts` were found with. `setjmp`: lowered functions proved to store their own
+    /// return address through a pointer (linked-in `setjmp` and wrappers around it).
+    pub(super) fn frames(
+        &self,
+        facts: &Facts,
+        opt: Options,
+        setjmp: &BTreeSet<u32>,
+    ) -> BTreeMap<u32, facts::frame::Frame> {
+        // A second return from setjmp finds the frame as the longjmp's callers left it, and a
+        // function that links an EH frame through an external prologue helper owns catch
+        // continuations on its stack.
+        let skip = |pc: u32| {
+            facts.funcs[&pc].sites.iter().any(|s| {
+                self.windows.get(&s.at).is_some_and(|n| {
+                    super::func::returns_twice(n) || super::func::links_eh_frame(n)
+                }) || s.target.is_some_and(|t| setjmp.contains(&t))
+            })
         };
         let around = facts::frame::Around {
             open: &|pc| self.open(pc),
@@ -436,7 +443,7 @@ impl<'b> Told<'b> {
                 self.unseen_direct.contains(&pc) && !self.exported.contains(&pc)
                     || self.unseen_indirect && self.open(pc)
             },
-            skip: &twice,
+            skip: &skip,
         };
         facts.frames(opt, &around)
     }

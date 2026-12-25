@@ -27,7 +27,7 @@
 
 use super::func::{self, CallTarget, Partition};
 use super::tcir::Ir;
-use super::tcir_facts::facts::{self, Facts};
+use super::tcir_facts::facts;
 use super::tcir_facts::{RULE, Told};
 use super::tcir_steps::Kind;
 use crate::{Block, Instr};
@@ -44,6 +44,8 @@ pub(super) struct Marks {
     /// They have an instruction that writes the direction flag.
     pub direction: BTreeSet<u32>,
     pub bodies: crate::llvm::BodyFacts,
+    /// Lowered `setjmp`-like functions and tail-call wrappers around them (dataflow-proved).
+    pub setjmp: BTreeSet<u32>,
     /// What each hands over of the vector registers at its calls and ways out.
     pub words: BTreeMap<u32, facts::words::Words>,
     /// The words of each one's frame that no pointer reaches.
@@ -136,6 +138,35 @@ pub(super) fn marks(
     // Reuse the module analysis. Only a known frame can take an exceptional
     // continuation locally. Everything else unwinds to the trampoline.
     let mut bodies = crate::llvm::BodyFacts::default();
+    let setjmp_imports: BTreeSet<u32> = part
+        .funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .filter_map(|b| blocks.get(b).and_then(func::instrs))
+        .filter_map(|ins| {
+            let last = ins.last()?;
+            let name = last.hint.as_deref()?;
+            func::returns_twice(name).then(|| last.ip.to_addr())
+        })
+        .collect();
+    let is_setjmp_import = |pc: u32| {
+        setjmp_imports.contains(&pc)
+            || matches!(
+                func::resolve_call(blocks, pc),
+                CallTarget::Builtin(name) if func::returns_twice(name)
+            )
+    };
+    let setjmp = crate::llvm::prove_setjmp(ir.regions.iter(), &is_setjmp_import);
+    let links_eh = |f: &facts::FuncFacts| {
+        f.live.fs_stores != 0
+            || f.sites.iter().any(|s| {
+                s.target.is_some_and(|t| facts.links_handler(t))
+                    || told
+                        .windows
+                        .get(&s.at)
+                        .is_some_and(|n| func::links_eh_frame(n))
+            })
+    };
     let skip_normal: BTreeSet<u32> = facts
         .shared
         .iter()
@@ -144,7 +175,7 @@ pub(super) fn marks(
             facts
                 .funcs
                 .iter()
-                .filter(|(_, f)| f.live.fs_stores != 0)
+                .filter(|(_, f)| links_eh(f))
                 .map(|(&pc, _)| pc),
         )
         .collect();
@@ -162,23 +193,43 @@ pub(super) fn marks(
         let mut entries = BTreeMap::new();
         for site in &f.sites {
             if let Some(pc) = site.cont
-                && told
+                && (told
                     .windows
                     .get(&site.at)
                     .is_some_and(|name| func::returns_twice(name))
-                && let Some(offset) = site.esp
+                    || site.target.is_some_and(|t| setjmp.contains(&t)))
             {
-                // The setjmp family is cdecl, arguments still on the stack.
-                entries.insert(pc, (false, offset));
+                let offset = r
+                    .entries
+                    .iter()
+                    .find(|&&(epc, _)| epc == pc)
+                    .and_then(|&(_, b)| f.blocks[b as usize].esp)
+                    .or(site.esp);
+                if let Some(offset) = offset {
+                    entries.insert(pc, (false, offset));
+                }
             }
         }
-        if f.live.fs_stores != 0 {
+        if links_eh(f) {
+            // For external `_EH_prolog` imports where `facts` has no body for the helper,
+            // `_EH_prolog` sets `ebp = call_esp - 4`.
+            let prolog_ebp = f
+                .sites
+                .iter()
+                .find(|s| {
+                    told.windows
+                        .get(&s.at)
+                        .is_some_and(|n| func::links_eh_frame(n))
+                })
+                .and_then(|s| s.esp.map(|e| e.wrapping_sub(4)));
             for &(pc, b) in &r.entries {
                 let block = &f.blocks[b as usize];
-                if pc != r.pc
-                    && let Some(offset) = block.esp.or(block.ebp)
-                {
-                    entries.insert(pc, (block.esp.is_none(), offset));
+                if pc != r.pc {
+                    if let Some(offset) = block.esp {
+                        entries.insert(pc, (false, offset));
+                    } else if let Some(offset) = block.ebp.or(prolog_ebp) {
+                        entries.insert(pc, (true, offset));
+                    }
                 }
             }
         }
@@ -186,12 +237,14 @@ pub(super) fn marks(
             bodies.owners.insert(r.pc, entries);
         }
     }
+    let frames = told.frames(&facts, options, &setjmp);
     Ok(Marks {
         returned,
         read,
         direction,
         bodies,
-        frames: told.frames(&facts, options),
+        setjmp,
+        frames,
         words: (told.lanes(ir, &facts).into_iter())
             .map(|(pc, f)| (pc, f.words))
             .collect(),

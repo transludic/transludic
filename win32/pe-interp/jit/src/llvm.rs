@@ -25,7 +25,7 @@ use crate::ir::*;
 #[path = "llvm_indirect.rs"]
 mod indirect;
 pub use body::{
-    BodyFacts, compute_cycle_cuts, prove_closed_callees, prove_normal_returns,
+    BodyFacts, compute_cycle_cuts, prove_closed_callees, prove_normal_returns, prove_setjmp,
     prove_unread_ret_addr,
 };
 pub use indirect::{Callbacks, Indirect};
@@ -468,6 +468,7 @@ struct Lx<'a> {
     /// Shared cold materialization blocks for promoted local frame slots.
     leave_spills: &'a mut body::SpillGroups,
     facts: Option<&'a BodyFacts>,
+    narrow: Option<&'a entries::Narrow<'a>>,
     guarded_return: bool,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
@@ -6763,6 +6764,7 @@ fn emit_with<'a>(
             internal_mid: links.internal_mid,
             leave_spills: &mut leave_spills,
             facts: links.facts,
+            narrow: links.narrow,
             guarded_return,
             forward_callbacks: private_callbacks.get(bi).is_some_and(Option::is_some)
                 || guarded_sites.get(bi) == Some(&true),

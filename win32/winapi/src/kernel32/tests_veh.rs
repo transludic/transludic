@@ -12,7 +12,10 @@
 //! loops on RtlRaiseException and never returns).
 
 use super::*;
-use crate::test_util::{CALLBACK_1, CALLBACK_2, CALLBACK_3, CALLBACK_C, context, in_own_process};
+use crate::test_util::{
+    CALLBACK_1, CALLBACK_2, CALLBACK_3, CALLBACK_C, ON_CALLBACK, context, in_own_process,
+};
+use std::{cell::RefCell, rc::Rc};
 
 const CS: u32 = 0x2000;
 const FS: u32 = 0x5000;
@@ -73,38 +76,46 @@ fn enter_with_a_bad_lock_semaphore_raises() {
             ctx.memory.write::<u32>(CS + 16, 0xdead_beef); // LockSemaphore
             ctx.memory.write::<u32>(CS + 4, 0); // LockCount
             let veh = AddVectoredExceptionHandler(&mut ctx, 1, VEH);
-            assert_eq!(enter(&mut ctx), VEH, "the vectored handler runs first");
-            assert_ne!(ctx.memory.read::<u32>(CS + 4), 0, "LockCount (sync.c 3016)");
-            let sp = ctx.cpu.regs.esp;
-            let m = &ctx.memory;
-            assert_eq!(m.read::<u32>(sp), VEH_AFTER_HANDLER);
-            let ptrs = m.read::<u32>(sp + 4);
-            let (rec, cx) = (m.read::<u32>(ptrs), m.read::<u32>(ptrs + 4));
-            assert_eq!(
-                m.read::<u32>(rec),
-                0xc000_0008,
-                "STATUS_INVALID_HANDLE (3017)"
-            );
-            assert_eq!(m.read::<u32>(rec + 16), 0, "no parameters (3018)");
-            assert_eq!(m.read::<u32>(rec + 4), 1, "EXCEPTION_NONCONTINUABLE (3019)");
-            // (ExceptionAddress and the context's Esp: on Windows and Wine, inside
-            // RtlRaiseStatus's frame; no test pins them, so none is checked here.)
-            assert_ne!(cx, 0);
-
-            // The handler searches on (returns 0, popping its argument): the fs:[0] chain is next.
-            ctx.cpu.regs.esp = sp + 8;
-            ctx.cpu.regs.eax = 0;
-            veh_after_handler(&mut ctx);
-            let sp = ctx.cpu.regs.esp;
-            assert_eq!(ctx.memory.read::<u32>(sp), SEH_AFTER_HANDLER);
-            assert_eq!(ctx.memory.read::<u32>(sp + 4), rec);
-            assert_eq!(ctx.memory.read::<u32>(sp + 8), FRAME);
+            let order = Rc::new(RefCell::new(Vec::<u32>::new()));
+            let rec_seen = Rc::new(RefCell::new(0u32));
+            let ord = order.clone();
+            let rec_s = rec_seen.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, a| {
+                    ord.borrow_mut().push(addr);
+                    if addr == VEH {
+                        assert_ne!(ctx.memory.read::<u32>(CS + 4), 0, "LockCount (sync.c 3016)");
+                        let ptrs = a[0];
+                        let m = &ctx.memory;
+                        let (rec, cx) = (m.read::<u32>(ptrs), m.read::<u32>(ptrs + 4));
+                        assert_eq!(
+                            m.read::<u32>(rec),
+                            0xc000_0008,
+                            "STATUS_INVALID_HANDLE (3017)"
+                        );
+                        assert_eq!(m.read::<u32>(rec + 16), 0, "no parameters (3018)");
+                        assert_eq!(m.read::<u32>(rec + 4), 1, "EXCEPTION_NONCONTINUABLE (3019)");
+                        assert_ne!(cx, 0);
+                        *rec_s.borrow_mut() = rec;
+                        // Search on (returns 0): the fs:[0] chain runs next.
+                        ctx.cpu.regs.eax = 0;
+                    } else if addr == CALLBACK_C {
+                        assert_eq!(a[0], *rec_s.borrow(), "SEH gets same record");
+                        assert_eq!(a[1], FRAME, "SEH gets head frame");
+                        ctx.redirect = CALLBACK_C;
+                    }
+                }))
+            });
+            assert_eq!(enter(&mut ctx), CALLBACK_C, "final SEH transfer redirected");
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+            assert_eq!(*order.borrow(), vec![VEH, CALLBACK_C]);
             assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, veh), 1);
         },
     );
 }
 
-/// EXCEPTION_CONTINUE_EXECUTION from a vectored handler resumes with the context.
+/// EXCEPTION_CONTINUE_EXECUTION from a vectored handler resumes with the context in place
+/// (no redirect / unwind when Eip and Esp match the caller).
 #[test]
 fn vectored_handler_continues_execution() {
     in_own_process(
@@ -114,14 +125,16 @@ fn vectored_handler_continues_execution() {
             AddVectoredExceptionHandler(&mut ctx, 0, VEH);
             ctx.cpu.regs.ebx = 0x1234;
             let esp = ctx.cpu.regs.esp;
-            // (Eip: an address with a block, which the test's dispatch can resolve.)
-            let to = raise(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp);
-            assert_eq!(to, VEH);
-            let sp = ctx.cpu.regs.esp;
-            ctx.cpu.regs.esp = sp + 8;
-            ctx.cpu.regs.eax = 0xffff_ffff;
-            ctx.cpu.regs.ebx = 0;
-            veh_after_handler(&mut ctx);
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                    assert_eq!(addr, VEH);
+                    ctx.cpu.regs.ebx = 0;
+                    ctx.cpu.regs.eax = 0xffff_ffff; // EXCEPTION_CONTINUE_EXECUTION
+                }))
+            });
+            let res = dispatch_exception(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp);
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+            assert_eq!(res, DispatchResult::ContinueHere);
             assert_eq!(ctx.cpu.regs.esp, esp);
             assert_eq!(ctx.cpu.regs.ebx, 0x1234);
         },
@@ -252,30 +265,37 @@ fn continued_enter_raises_again() {
             ctx.memory.write::<u32>(CS + 16, 0xdead_beef); // LockSemaphore
             ctx.memory.write::<u32>(CS + 4, 0); // LockCount
             ctx.memory.write::<u32>(CS + 12, 7); // OwningThread: another thread
-            let a = AddVectoredExceptionHandler(&mut ctx, 1, VEH);
-            assert_eq!(enter(&mut ctx), VEH);
-            let rec = ctx
-                .memory
-                .read::<u32>(ctx.memory.read::<u32>(ctx.cpu.regs.esp + 4));
-            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
-            ctx.cpu.regs.eax = 0xffff_ffff;
-            veh_after_handler(&mut ctx);
-            let sp = ctx.cpu.regs.esp;
-            assert_eq!(
-                ctx.memory.read::<u32>(sp),
-                VEH_AFTER_HANDLER,
-                "called again"
-            );
-            assert_eq!(running(&ctx), a);
-            let again = ctx.memory.read::<u32>(ctx.memory.read::<u32>(sp + 4));
-            assert_eq!(again, rec, "the same record");
-            assert_eq!(ctx.memory.read::<u32>(again), 0xc000_0008);
-            assert_eq!(ctx.memory.read::<u32>(CS + 12), 7, "OwningThread unchanged");
-            assert_eq!(
-                ctx.memory.read::<u32>(CS + 8),
-                0,
-                "RecursionCount unchanged"
-            );
+            let _a = AddVectoredExceptionHandler(&mut ctx, 1, VEH);
+            let calls = Rc::new(RefCell::new(Vec::<u32>::new()));
+            let cs = calls.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, a| {
+                    assert_eq!(addr, VEH);
+                    let rec = ctx.memory.read::<u32>(a[0]);
+                    assert_eq!(ctx.memory.read::<u32>(rec), 0xc000_0008);
+                    assert_eq!(ctx.memory.read::<u32>(CS + 12), 7, "OwningThread unchanged");
+                    assert_eq!(
+                        ctx.memory.read::<u32>(CS + 8),
+                        0,
+                        "RecursionCount unchanged"
+                    );
+                    let mut list = cs.borrow_mut();
+                    list.push(rec);
+                    if list.len() == 1 {
+                        // First time: answer EXCEPTION_CONTINUE_EXECUTION -> RtlRaiseStatus
+                        // must raise the exact same record again!
+                        ctx.cpu.regs.eax = 0xffff_ffff;
+                    } else {
+                        // Second time: stop the loop via non-local transfer.
+                        ctx.redirect = CALLBACK_C;
+                    }
+                }))
+            });
+            assert_eq!(enter(&mut ctx), CALLBACK_C);
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+            let list = calls.borrow();
+            assert_eq!(list.len(), 2, "VEH called twice on RtlRaiseStatus continue");
+            assert_eq!(list[0], list[1], "the same record raised again");
         },
     );
 }

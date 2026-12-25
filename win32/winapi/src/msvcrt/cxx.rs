@@ -261,14 +261,16 @@ pub fn _CxxThrowException_stdcall(ctx: &mut Context) -> Cont {
     let ty = ctx.memory.read::<u32>(esp.wrapping_add(8));
     let args = [CXX_FRAME_MAGIC_VC6, object, ty];
     // stdcall: on return the marker address and both arguments are gone.
-    let handler = crate::kernel32::raise(
+    match crate::kernel32::dispatch_exception(
         ctx,
         CXX_EXCEPTION,
         EXCEPTION_NONCONTINUABLE,
         &args,
         ret,
         esp.wrapping_add(12),
-    );
-    ctx.redirect = handler;
+    ) {
+        crate::kernel32::DispatchResult::ContinueHere => {}
+        crate::kernel32::DispatchResult::Transfer(target) => ctx.redirect = target,
+    }
     Cont(Context::return_from_x86, 0)
 }

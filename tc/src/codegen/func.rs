@@ -1357,6 +1357,22 @@ pub fn returns_twice(hint: &str) -> bool {
     )
 }
 
+/// Builtin prologue helpers (msvcrt `_EH_prolog` / `__SEH_prolog` family) that link an
+/// exception-handler frame onto `fs:[0]` for their caller.
+pub fn links_eh_frame(hint: &str) -> bool {
+    matches!(
+        builtin_base_name(hint),
+        "_EH_prolog"
+            | "_EH_prolog3"
+            | "_EH_prolog3_catch"
+            | "_EH_prolog3_GS"
+            | "__EH_prolog"
+            | "__SEH_prolog"
+            | "__SEH_prolog4"
+            | "__SEH_prolog4_GS"
+    )
+}
+
 /// Known x87 stack effect of a builtin (msvcrt helper) call.
 fn builtin_fpu_effect(hint: &str) -> Option<i32> {
     let name = builtin_base_name(hint);

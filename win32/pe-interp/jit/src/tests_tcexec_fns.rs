@@ -214,7 +214,7 @@ fn interp_served(
 }
 
 /// The C entry every `tcc_X` and `tcir_dispatch` forwards to: the callee in the interpreter.
-unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
+unsafe extern "C-unwind" fn callee(st: *mut u8, target: u32) -> u32 {
     let ctx = unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) };
     // A case with the program's functions (tests_tcexec_rep.rs): the runtime's dispatch.
     if !ctx.funcs.is_empty() {
@@ -787,8 +787,13 @@ thread_local! {
     static LEFT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
 }
 
-/// `tcir_call` for these tests: what is called runs as a `tcc_X` does (`callee`).
+/// `tcir_call` for these tests: what is called runs as a `tcc_X` does (`callee`), or through
+/// the real `runtime::tcir::tcir_call` when the test installed a `CodeMap` of functions.
 extern "C-unwind" fn call_out(st: *mut u8, target: u32) -> u64 {
+    let ctx = unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) };
+    if !ctx.funcs.is_empty() {
+        return unsafe { runtime::tcir::tcir_call(st, target) };
+    }
     unsafe { runtime::tcir::tcir_left(st, callee(st, target)) }
 }
 

@@ -228,17 +228,21 @@ pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
         let esp = ctx.cpu.regs.esp;
         let ret = ctx.cpu.regs.eip_context;
         // RtlRaiseStatus never returns: a vectored handler continuing it gets it again.
-        let handler = super::seh::raise_status(
+        match super::seh::dispatch_status(
             ctx,
             status,
             EXCEPTION_NONCONTINUABLE,
             &[],
             ret,
             esp.wrapping_add(8),
-        );
-        // The wrapper pops 8 bytes (its return address and the argument) when this returns.
-        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(8);
-        ctx.redirect = handler;
+        ) {
+            super::seh::DispatchResult::ContinueHere => {}
+            super::seh::DispatchResult::Transfer(target) => {
+                // The wrapper pops 8 bytes (its return address and the argument) when this returns.
+                ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(8);
+                ctx.redirect = target;
+            }
+        }
         return;
     }
     enter_critical_section(ctx, lpCriticalSection);

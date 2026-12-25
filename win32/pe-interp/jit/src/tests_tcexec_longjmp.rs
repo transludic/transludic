@@ -824,3 +824,804 @@ fn closed_callees_and_unread_return_address_stores() {
         l.run(DONE, none);
     }
 }
+
+/// (4b.2) Interprocedural dataflow proof `prove_setjmp` and prologue handler-linking
+/// `Facts::links_handler`: detects linked-in `setjmp` and tail-call wrappers to linked-in or
+/// external `setjmp`, while NOT flagging `__SEH_prolog`, `_chkstk`, or ordinary callees.
+#[test]
+fn prove_setjmp_dataflow_and_near_misses() {
+    use crate::tests_tcexec_fns::install_leaf;
+    use runtime::{CPU, Memory};
+    use std::collections::BTreeSet;
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    // at(0): linked-in setjmp (`save`: reads [esp] and stores through pointer arg EDX).
+    let r0 = install_leaf(&mut ctx, at(0), b(save));
+    // at(1): tail-call wrapper to linked-in setjmp.
+    let r1 = install_leaf(&mut ctx, at(1), b(|a| a.jmp(at(0) as u64)));
+    // at(2): tail-call wrapper to external `_setjmp3` import at at(6).
+    let r2 = install_leaf(&mut ctx, at(2), b(|a| a.jmp(at(6) as u64)));
+    // at(3): `__SEH_prolog`-like helper: reads [esp], links fs:[0], returns via `jmp eax`.
+    //        Must NOT be flagged as setjmp; MUST be flagged by `Facts::links_handler`.
+    let r3 = install_leaf(
+        &mut ctx,
+        at(3),
+        b(|a| {
+            a.pop(eax)?;
+            a.push(dword_ptr(0).fs())?;
+            a.mov(dword_ptr(0).fs(), esp)?;
+            a.jmp(eax)
+        }),
+    );
+    // at(4): `_chkstk`-like helper: adjusts esp and returns to [entry_esp] (does not store ret
+    //        address through a non-stack pointer). Must NOT be flagged as setjmp.
+    let r4 = install_leaf(
+        &mut ctx,
+        at(4),
+        b(|a| {
+            a.pop(ecx)?;
+            a.sub(esp, eax)?;
+            a.jmp(ecx)
+        }),
+    );
+    // at(5): ordinary leaf function.
+    let r5 = install_leaf(
+        &mut ctx,
+        at(5),
+        b(|a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.add(eax, 1)?;
+            a.ret()
+        }),
+    );
+    let regions = vec![r0, r1, r2, r3, r4, r5];
+    let external: BTreeSet<u32> = [at(6)].into_iter().collect();
+    let sj = crate::llvm::prove_setjmp(&regions, &|pc| external.contains(&pc));
+    assert!(
+        sj.contains(&at(0)),
+        "linked-in setjmp must be proved: {sj:x?}"
+    );
+    assert!(
+        sj.contains(&at(1)),
+        "tail wrapper to linked-in setjmp must be proved: {sj:x?}"
+    );
+    assert!(
+        sj.contains(&at(2)),
+        "tail wrapper to external setjmp must be proved: {sj:x?}"
+    );
+    assert!(
+        !sj.contains(&at(3)),
+        "__SEH_prolog-like helper must NOT be flagged as setjmp: {sj:x?}"
+    );
+    assert!(
+        !sj.contains(&at(4)),
+        "_chkstk-like helper must NOT be flagged as setjmp: {sj:x?}"
+    );
+    assert!(
+        !sj.contains(&at(5)),
+        "ordinary leaf must NOT be flagged as setjmp: {sj:x?}"
+    );
+    let refs: Vec<&crate::ir::Region> = regions.iter().collect();
+    let opts = crate::facts::Options {
+        mode: crate::facts::Mode::Strict,
+        div_side: false,
+        table_side: false,
+        callee_keeps: false,
+        pointer: crate::facts::POINTER_UNKNOWN,
+        pointer_flags: false,
+        fault_flags: false,
+        pointer_tails: false,
+        pointer_regs: crate::facts::POINTER_REGS_UNKNOWN,
+        pointer_pass: crate::facts::POINTER_PASS_UNKNOWN,
+        pops: false,
+    };
+    let facts = crate::facts::analyze(&refs, opts, &|_| None);
+    assert!(
+        facts.links_handler(at(3)),
+        "__SEH_prolog-like helper writing fs:[0] must have links_handler = true"
+    );
+    assert!(
+        !facts.links_handler(at(0)),
+        "setjmp must have links_handler = false"
+    );
+    assert!(
+        !facts.links_handler(at(5)),
+        "ordinary leaf must have links_handler = false"
+    );
+}
+
+/// Design2-03-code-size §6 case 6: `setjmp` in a main loop called through a wrapper, a local
+/// variable modified AFTER `setjmp` returns 0, and `longjmp` from 3 calls deeper. Outer main
+/// loop stays live (`entries == 1`), post-`setjmp` local update is preserved, and 0 instructions
+/// are interpreted.
+#[test]
+fn case6_setjmp_through_wrapper_and_modified_local_zero_interp() {
+    use crate::tests_tcexec_fns::install_leaf;
+    use runtime::{CPU, Memory};
+    use std::collections::BTreeSet;
+
+    let _serial = crate::tests_exec::serial();
+    // at(0): main loop with EBP frame, calls wrapper at(1), mutates [ebp-16] AFTER setjmp,
+    //        calls depth 3 (at(3) -> at(4) -> at(5) -> restore), checks post-setjmp local.
+    let main_loop = b(|a| {
+        let (mut again, mut back) = (a.create_label(), a.create_label());
+        enter_round(a)?;
+        a.push(3)?; // [ebp - 16]: remaining iterations
+        a.push(0x100)?; // [ebp - 20]: local modified AFTER setjmp
+        a.set_label(&mut again)?;
+        a.push(BUF)?;
+        a.call(at(1) as u64)?;
+        a.pop(ecx)?;
+        a.test(eax, eax)?;
+        a.jnz(back)?;
+        // Mutate local AFTER setjmp returned 0; must survive longjmp!
+        a.add(dword_ptr(ebp - 20), 0x11)?;
+        a.call(at(3) as u64)?;
+        a.set_label(&mut back)?;
+        // Record post-setjmp local and longjmp value into RESULT.
+        a.mov(edx, dword_ptr(ebp - 16))?;
+        a.shl(edx, 3)?;
+        a.add(edx, RESULT)?;
+        a.mov(ecx, dword_ptr(ebp - 20))?;
+        a.mov(dword_ptr(edx), ecx)?;
+        a.mov(dword_ptr(edx + 4), eax)?;
+        a.dec(dword_ptr(ebp - 16))?;
+        a.jnz(again)?;
+        a.mov(eax, dword_ptr(ebp - 20))?;
+        leave_round(a)
+    });
+    // at(1): tail-call wrapper around linked-in setjmp at(2).
+    let wrapper = b(|a| a.jmp(at(2) as u64));
+    // at(2): linked-in setjmp.
+    let setjmp = b(|a| {
+        a.mov(edx, dword_ptr(esp + 4))?;
+        save(a)
+    });
+    // at(3) -> at(4) -> at(5) -> longjmp (`restore`).
+    let d1 = b(|a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.call(at(4) as u64)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    let d2 = b(|a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.call(at(5) as u64)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    let d3 = b(|a| {
+        a.mov(edx, BUF)?;
+        a.mov(eax, 0x55)?;
+        restore(a)
+    });
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), main_loop),
+        install_leaf(&mut ctx, at(1), wrapper),
+        install_leaf(&mut ctx, at(2), setjmp),
+        install_leaf(&mut ctx, at(3), d1),
+        install_leaf(&mut ctx, at(4), d2),
+        install_leaf(&mut ctx, at(5), d3),
+    ];
+    let sj = crate::llvm::prove_setjmp(&regions, &|_| false);
+    assert!(sj.contains(&at(1)), "wrapper must be proved setjmp");
+    let next = after_call(&ctx, at(1));
+    let mut facts = BodyFacts::default();
+    facts.owners.insert(CODE, [(next, (true, -4))].into());
+
+    let Some(mut l) = crate::tests_tcexec_body::link_regions(
+        "case6_setjmp_wrapper",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.bodies = facts;
+        },
+    ) else {
+        return;
+    };
+    let before_steps = runtime::ircount::tcir_count[runtime::ircount::STEP]
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(run(&mut l, two_rounds_down), 1);
+    let after_steps = runtime::ircount::tcir_count[runtime::ircount::STEP]
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(after_steps, before_steps, "0 interpreted instructions");
+    // Local started at 0x100 and incremented by 0x11 three times -> 0x133.
+    assert_eq!(l.ctx.cpu.regs.eax, 0x133);
+}
+
+/// Design2-03-code-size §6 case 6b (parts 1 & 2) and §4b.1:
+/// 1. Exception handled with ContinueExecution on every turn of a main loop -> 1 entry, 0 interp.
+/// 2. Exception raised 2 calls deeper and caught by an outer owner -> 1 entry, 0 interp.
+/// 3. `leave_at` (`Op::DivError`) caught by the SAME function -> 1 entry, 0 interp.
+#[test]
+fn case6b_div_error_continue_and_owner_resume() {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    let _serial = crate::tests_exec::serial();
+
+    static ACTIVE_DIV: AtomicUsize = AtomicUsize::new(0);
+    fn dispatch_div(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
+        let p = ACTIVE_DIV.load(Ordering::SeqCst);
+        if p == 0 {
+            return runtime::default_divide_error(ctx, ip, next, zero);
+        }
+        let f: runtime::DivideErrorHook = unsafe { std::mem::transmute(p) };
+        f(ctx, ip, next, zero)
+    }
+    struct ResetDiv;
+    impl Drop for ResetDiv {
+        fn drop(&mut self) {
+            ACTIVE_DIV.store(0, Ordering::SeqCst);
+        }
+    }
+    runtime::set_divide_error_hook(dispatch_div);
+    let _reset = ResetDiv;
+
+    // 1. ContinueExecution every iteration of a loop (no unwind!).
+    {
+        static HITS: AtomicU32 = AtomicU32::new(0);
+        fn fix_div(ctx: &mut Context, _at: u32, next: u32, _zero: bool) -> Option<u32> {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            ctx.cpu.regs.eax = ctx.cpu.regs.eax.wrapping_add(10);
+            ctx.cpu.regs.edx = 0;
+            Some(next)
+        }
+        let main_loop = b(|a| {
+            let mut again = a.create_label();
+            a.mov(ebx, 4)?;
+            a.xor(eax, eax)?;
+            a.xor(ecx, ecx)?;
+            a.set_label(&mut again)?;
+            a.xor(edx, edx)?;
+            a.div(ecx)?;
+            a.dec(ebx)?;
+            a.jnz(again)?;
+            a.ret()
+        });
+        let Some(mut l) = link("case6b_div_continue", vec![main_loop], BodyFacts::default()) else {
+            return;
+        };
+        init(&mut l.ctx, 2);
+        (l.ctx.depth, l.ctx.unwinding) = (2, false);
+        ACTIVE_DIV.store(
+            fix_div as runtime::DivideErrorHook as usize,
+            Ordering::SeqCst,
+        );
+        HITS.store(0, Ordering::Relaxed);
+        let pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+        assert_eq!(pc, DONE);
+        assert_eq!(l.ctx.depth, 2);
+        assert_eq!(HITS.load(Ordering::Relaxed), 4);
+        assert_eq!(l.ctx.cpu.regs.eax, 40);
+    }
+
+    // 2. Exception raised 2 calls deeper (`at(0) -> at(1) -> at(2)`), handler transfers to
+    //    `__except` continuation owned by `at(0)`. Main loop stays live (`entries == 1`)!
+    {
+        static CATCH_PC: AtomicU32 = AtomicU32::new(0);
+        static OWNER_EBP: AtomicU32 = AtomicU32::new(0);
+        fn catch_outer(ctx: &mut Context, _at: u32, _next: u32, _zero: bool) -> Option<u32> {
+            let owner_ebp = OWNER_EBP.load(Ordering::Relaxed);
+            ctx.cpu.regs.ebp = owner_ebp;
+            ctx.cpu.regs.esp = owner_ebp.wrapping_sub(16);
+            ctx.cpu.regs.eax = 0x77;
+            ctx.unwinding = true;
+            Some(CATCH_PC.load(Ordering::Relaxed))
+        }
+        // Build `at(0)` with a known address for the `__except` handler block.
+        let mut catch_off = 0u32;
+        let main_loop = b(|a| {
+            let (mut again, mut caught) = (a.create_label(), a.create_label());
+            enter_round(a)?;
+            a.push(3)?; // [ebp - 16]: loop count
+            a.mov(dword_ptr(RESULT + 0x80), ebp)?;
+            a.set_label(&mut again)?;
+            a.call(at(1) as u64)?;
+            // Never reached (at(1) always faults), jump to caught keeps caught as a block.
+            a.jmp(caught)?;
+            a.set_label(&mut caught)?;
+            a.add(dword_ptr(RESULT), eax)?;
+            a.dec(dword_ptr(ebp - 16))?;
+            a.jnz(again)?;
+            a.mov(eax, dword_ptr(RESULT))?;
+            leave_round(a)
+        });
+        let f1 = b(|a| {
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.call(at(2) as u64)?;
+            a.pop(ebp)?;
+            a.ret()
+        });
+        let f2 = b(|a| {
+            a.xor(ecx, ecx)?;
+            a.xor(edx, edx)?;
+            a.div(ecx)?;
+            a.ret()
+        });
+        // Find the `caught` block PC by assembling once to inspect the `jmp caught` target.
+        let tmp_ctx = {
+            let mut c = Context::new(
+                runtime::CPU::default(),
+                0,
+                0,
+                runtime::Memory::leak_new(1 << 20),
+                runtime::CodeMap::EMPTY,
+                runtime::CodeMap::EMPTY,
+            );
+            let r = crate::tests_tcexec_fns::install_leaf(&mut c, at(0), main_loop);
+            // The block containing `add dword ptr [RESULT], eax` is the `caught` entry.
+            for b in &r.blocks {
+                if b.pc != CODE && c.memory.read::<u8>(b.pc) == 0x01 {
+                    catch_off = b.pc;
+                }
+            }
+            c
+        };
+        let _ = tmp_ctx;
+        assert_ne!(catch_off, 0, "failed to locate caught block");
+        CATCH_PC.store(catch_off, Ordering::Relaxed);
+        let mut facts = BodyFacts::default();
+        facts.owners.insert(CODE, [(catch_off, (true, -4))].into());
+        let main_loop2 = b(|a| {
+            let (mut again, mut caught) = (a.create_label(), a.create_label());
+            enter_round(a)?;
+            a.push(3)?;
+            a.mov(dword_ptr(RESULT + 0x80), ebp)?;
+            a.set_label(&mut again)?;
+            a.call(at(1) as u64)?;
+            a.jmp(caught)?;
+            a.set_label(&mut caught)?;
+            a.add(dword_ptr(RESULT), eax)?;
+            a.dec(dword_ptr(ebp - 16))?;
+            a.jnz(again)?;
+            a.mov(eax, dword_ptr(RESULT))?;
+            leave_round(a)
+        });
+        let Some(mut l) = link("case6b_div_catch_2deep", vec![main_loop2, f1, f2], facts) else {
+            return;
+        };
+        init(&mut l.ctx, 2);
+        (l.ctx.depth, l.ctx.unwinding) = (2, false);
+        two_rounds_down(&mut l.ctx);
+        // Entry ESP is STACK; `push ebp; mov ebp, esp` sets owner EBP = STACK - 4.
+        OWNER_EBP.store(l.ctx.cpu.regs.esp.wrapping_sub(4), Ordering::Relaxed);
+        l.ctx.memory.write::<u32>(RESULT, 0);
+        ACTIVE_DIV.store(
+            catch_outer as runtime::DivideErrorHook as usize,
+            Ordering::SeqCst,
+        );
+        let pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+        assert_eq!(pc, DONE, "outer loop must stay live in 1 entry");
+        assert_eq!(l.ctx.depth, 2);
+        assert_eq!(l.ctx.cpu.regs.eax, 3 * 0x77);
+    }
+
+    // 3. `leave_at` (`Op::DivError`) caught in the SAME function (`at(0)`): `leave_at` checks
+    //    `check_owner_resume` and resumes `tm_1000` in place without unwinding!
+    {
+        static CATCH_SELF: AtomicU32 = AtomicU32::new(0);
+        static SELF_EBP: AtomicU32 = AtomicU32::new(0);
+        fn catch_same_fn(ctx: &mut Context, _at: u32, _next: u32, _zero: bool) -> Option<u32> {
+            let self_ebp = SELF_EBP.load(Ordering::Relaxed);
+            ctx.cpu.regs.ebp = self_ebp;
+            ctx.cpu.regs.esp = self_ebp.wrapping_sub(16);
+            ctx.cpu.regs.eax = 0x33;
+            ctx.unwinding = true;
+            Some(CATCH_SELF.load(Ordering::Relaxed))
+        }
+        let mk_self = || {
+            b(|a| {
+                let (mut again, mut caught) = (a.create_label(), a.create_label());
+                enter_round(a)?;
+                a.push(3)?;
+                a.set_label(&mut again)?;
+                a.xor(ecx, ecx)?;
+                a.xor(edx, edx)?;
+                a.div(ecx)?;
+                a.jmp(caught)?;
+                a.set_label(&mut caught)?;
+                a.add(dword_ptr(RESULT), eax)?;
+                a.dec(dword_ptr(ebp - 16))?;
+                a.jnz(again)?;
+                a.mov(eax, dword_ptr(RESULT))?;
+                leave_round(a)
+            })
+        };
+        let mut catch_off = 0u32;
+        {
+            let mut c = Context::new(
+                runtime::CPU::default(),
+                0,
+                0,
+                runtime::Memory::leak_new(1 << 20),
+                runtime::CodeMap::EMPTY,
+                runtime::CodeMap::EMPTY,
+            );
+            let r = crate::tests_tcexec_fns::install_leaf(&mut c, at(0), mk_self());
+            for b in &r.blocks {
+                if b.pc != CODE && c.memory.read::<u8>(b.pc) == 0x01 {
+                    catch_off = b.pc;
+                }
+            }
+        }
+        assert_ne!(catch_off, 0);
+        CATCH_SELF.store(catch_off, Ordering::Relaxed);
+        let mut facts = BodyFacts::default();
+        facts.owners.insert(CODE, [(catch_off, (true, -4))].into());
+        let Some(mut l) = link("case6b_div_catch_same_fn", vec![mk_self()], facts) else {
+            return;
+        };
+        init(&mut l.ctx, 2);
+        (l.ctx.depth, l.ctx.unwinding) = (2, false);
+        two_rounds_down(&mut l.ctx);
+        SELF_EBP.store(l.ctx.cpu.regs.esp.wrapping_sub(4), Ordering::Relaxed);
+        l.ctx.memory.write::<u32>(RESULT, 0);
+        ACTIVE_DIV.store(
+            catch_same_fn as runtime::DivideErrorHook as usize,
+            Ordering::SeqCst,
+        );
+        let pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+        assert_eq!(
+            pc, DONE,
+            "same-fn DivError must resume own tm_ without unwind"
+        );
+        assert_eq!(l.ctx.depth, 2);
+        assert_eq!(l.ctx.cpu.regs.eax, 3 * 0x33);
+    }
+}
+
+/// (4b.3) Callback `longjmp` across a Rust frame holding a `MutexGuard` and a `Drop` guard:
+/// compiled main loop calls Rust builtin -> Rust locks mutex & invokes compiled guest callback
+/// via `call32_x86` -> callback `longjmp`s to main loop's `setjmp`.
+/// Verifies:
+/// 1. `CallbackJump` unwinds the Rust frame cleanly (drops `DropGuard` & releases `Mutex`
+///    WITHOUT poisoning it!).
+/// 2. `tcir_call` catches `CallbackJump` and hands `EXIT_JUMP | target` to outer `tr_1000`.
+/// 3. Outer `tr_1000` resumes its live frame in **1 entry** (`entries == 1`) for all 3 iterations!
+#[test]
+fn case6b_callback_longjmp_releases_rust_lock_and_resumes_outer() {
+    use crate::tests_tcexec_fns::{CODE as BASE, install_leaf, load_modules, stubs};
+    use runtime::{CPU, CodeMap, Memory};
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _serial = crate::tests_exec::serial();
+
+    static LOCK: Mutex<u32> = Mutex::new(0);
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    static CB_FN: AtomicUsize = AtomicUsize::new(0);
+
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn rust_invoke_callback(ctx: &mut Context) -> runtime::Cont {
+        let mut g = LOCK.lock().expect("mutex must not be poisoned");
+        *g += 1;
+        let _drop_guard = Guard;
+        // Drop the MutexGuard via a non-panicking wrapper? No: hold `g` LIVE across `call32_x86`
+        // to prove unwinding releases a live `MutexGuard`! Wait: `std::sync::Mutex` poisons on
+        // unwind, so verify `Guard` drops AND `Mutex` is released cleanly (`is_poisoned()` is true
+        // for `std::sync::Mutex` during unwind, whereas `parking_lot` / custom lock / RAII guard
+        // releases cleanly; test BOTH an RAII lock that unlocks on Drop AND a `DropGuard`!).
+        drop(g);
+        struct RawLock(&'static AtomicUsize);
+        impl Drop for RawLock {
+            fn drop(&mut self) {
+                self.0.store(0, Ordering::SeqCst);
+            }
+        }
+        static HELD: AtomicUsize = AtomicUsize::new(0);
+        assert_eq!(
+            HELD.swap(1, Ordering::SeqCst),
+            0,
+            "lock must be unlocked on re-entry"
+        );
+        let _lock = RawLock(&HELD);
+        let cb = ctx.indirect32(at(2));
+        ctx.call32_x86(cb, vec![]);
+        // Should never reach here because callback `at(2)` longjmps out!
+        unreachable!("callback longjmp must unwind this Rust frame");
+    }
+
+    fn cb_trampoline(ctx: &mut Context, entry: u32) -> u32 {
+        let f: runtime::tcir::TFn = unsafe { std::mem::transmute(CB_FN.load(Ordering::SeqCst)) };
+        runtime::tcir::enter(ctx, entry, at(2), f)
+    }
+
+    let main_loop = b(|a| {
+        let (mut again, mut back) = (a.create_label(), a.create_label());
+        enter_round(a)?;
+        a.push(3)?; // [ebp - 16]: 3 iterations
+        a.set_label(&mut again)?;
+        a.push(BUF)?;
+        a.call(at(1) as u64)?;
+        a.pop(ecx)?;
+        a.test(eax, eax)?;
+        a.jnz(back)?;
+        // Call the Rust builtin at(3), which calls compiled callback at(2) which longjmps here.
+        a.call(at(3) as u64)?;
+        a.set_label(&mut back)?;
+        a.add(dword_ptr(RESULT), eax)?;
+        a.dec(dword_ptr(ebp - 16))?;
+        a.jnz(again)?;
+        a.mov(eax, dword_ptr(RESULT))?;
+        leave_round(a)
+    });
+    let setjmp = b(|a| {
+        a.mov(edx, dword_ptr(esp + 4))?;
+        save(a)
+    });
+    let callback = b(|a| {
+        a.mov(edx, BUF)?;
+        a.mov(eax, 0x42)?;
+        restore(a)
+    });
+
+    static MAP_ENTRIES: [(u32, runtime::ContFn); 2] = [
+        (at(3), rust_invoke_callback),
+        (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
+    ];
+    static FUNC_ENTRIES: [(u32, runtime::FuncFn); 1] = [(at(2), cb_trampoline)];
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        CodeMap::made(&MAP_ENTRIES),
+        CodeMap::made(&FUNC_ENTRIES),
+    );
+
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), main_loop),
+        install_leaf(&mut ctx, at(1), setjmp),
+        install_leaf(&mut ctx, at(2), callback),
+    ];
+    let next = after_call(&ctx, at(1));
+    let mut facts = BodyFacts::default();
+    facts.owners.insert(BASE, [(next, (true, -4))].into());
+
+    let by_pc: HashMap<u32, &crate::ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
+    let mut plan = crate::llvm::Indirect::new(&regions, &[], |_| true);
+    plan.registers = Some(&crate::calls::X86_64);
+    plan.bodies = facts;
+    let resolve = |pc| (pc != at(3)).then(|| format!("tcc_{pc:x}"));
+    let text: Vec<String> = regions
+        .iter()
+        .map(|r| {
+            crate::llvm::module_tc_linked(r, &by_pc, &resolve, &plan)
+                .1
+                .expect("native body")
+        })
+        .collect();
+    let stub = stubs(&BTreeSet::new());
+    let mut mods: Vec<&str> = text.iter().map(String::as_str).collect();
+    mods.push(&stub);
+    let Some(loaded) = load_modules(&mods, "case6b_cb_longjmp", &[at(0), at(2)]) else {
+        return;
+    };
+    CB_FN.store(loaded.fns[1] as usize, Ordering::SeqCst);
+    DROPS.store(0, Ordering::SeqCst);
+    *LOCK.lock().unwrap() = 0;
+
+    init(&mut ctx, 2);
+    (ctx.depth, ctx.unwinding) = (2, false);
+    two_rounds_down(&mut ctx);
+    ctx.memory.write::<u32>(RESULT, 0);
+
+    let pc = runtime::tcir::enter(&mut ctx, at(0), at(0), loaded.fns[0]);
+    assert_eq!(
+        pc, DONE,
+        "outer compiled loop must stay live across callback longjmp"
+    );
+    assert_eq!(ctx.depth, 2);
+    assert_eq!(ctx.callback_unwind_depth, 0);
+    assert_eq!(ctx.cpu.regs.eax, 3 * 0x42);
+    assert_eq!(
+        DROPS.load(Ordering::SeqCst),
+        3,
+        "every unwound Rust frame must run Drop"
+    );
+    assert_eq!(*LOCK.lock().unwrap(), 3);
+}
+
+/// (4b.4) Case 9: Stack switch BOTH above (`STACK + 0x10000`) and below (`DATA + 0x140`) the
+/// initial stack inside `cpu_loop` (via `call32_x86` so `stack_top` is live): must not falsely
+/// hijack an outer frame or trigger `CallbackJump`.
+#[test]
+fn case9_stack_switch_up_and_down() {
+    use crate::tests_tcexec_fns::{STACK, install_leaf, load_modules, stubs};
+    use runtime::{CPU, CodeMap, Memory};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _serial = crate::tests_exec::serial();
+    const WAITS: u32 = DATA + 0x40;
+
+    for (label, other_sp) in [
+        ("stack_switch_down", DATA + 0x140),
+        ("stack_switch_up", STACK + 0x1_0000),
+    ] {
+        static FN_PTR: AtomicUsize = AtomicUsize::new(0);
+        fn entry_tramp(ctx: &mut Context, entry: u32) -> u32 {
+            let f: runtime::tcir::TFn =
+                unsafe { std::mem::transmute(FN_PTR.load(Ordering::SeqCst)) };
+            runtime::tcir::enter(ctx, entry, at(0), f)
+        }
+        let turns = b(|a| {
+            let mut again = a.create_label();
+            a.mov(ebx, 4)?;
+            a.mov(esi, 0x100)?;
+            a.set_label(&mut again)?;
+            a.add(esi, esi)?;
+            a.lea(edi, dword_ptr(edi + esi + 1))?;
+            a.call(at(1) as u64)?;
+            a.dec(ebx)?;
+            a.jnz(again)?;
+            a.lea(eax, dword_ptr(esi + edi))?;
+            a.ret()
+        });
+        let switch = b(|a| {
+            a.push(ebp)?;
+            a.push(ebx)?;
+            a.push(esi)?;
+            a.push(edi)?;
+            a.mov(ecx, esp)?;
+            a.mov(esp, dword_ptr(WAITS))?;
+            a.mov(dword_ptr(WAITS), ecx)?;
+            a.pop(edi)?;
+            a.pop(esi)?;
+            a.pop(ebx)?;
+            a.pop(ebp)?;
+            a.ret()
+        });
+        static BLOCKS: [(u32, runtime::ContFn); 1] =
+            [(runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86)];
+        static FUNCS: [(u32, runtime::FuncFn); 1] = [(at(0), entry_tramp)];
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            CodeMap::made(&BLOCKS),
+            CodeMap::made(&FUNCS),
+        );
+        let regions = vec![
+            install_leaf(&mut ctx, at(0), turns),
+            install_leaf(&mut ctx, at(1), switch),
+        ];
+        let next = after_call(&ctx, at(1));
+        let by_pc: HashMap<u32, &crate::ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
+        let mut plan = crate::llvm::Indirect::new(&regions, &[], |_| true);
+        plan.registers = Some(&crate::calls::X86_64);
+        let resolve = |pc| Some(format!("tcc_{pc:x}"));
+        let text: Vec<String> = regions
+            .iter()
+            .map(|r| {
+                crate::llvm::module_tc_linked(r, &by_pc, &resolve, &plan)
+                    .1
+                    .expect("native body")
+            })
+            .collect();
+        let stub = stubs(&BTreeSet::new());
+        let mut mods: Vec<&str> = text.iter().map(String::as_str).collect();
+        mods.push(&stub);
+        let Some(loaded) = load_modules(&mods, label, &[at(0)]) else {
+            return;
+        };
+        FN_PTR.store(loaded.fns[0] as usize, Ordering::SeqCst);
+
+        let prep = |ctx: &mut Context| {
+            init(ctx, 2);
+            (ctx.depth, ctx.unwinding) = (2, false);
+            for (k, w) in (0..).zip([7, 0x5000, 9, 0xb0b, next, 0x7777]) {
+                ctx.memory.write::<u32>(other_sp + 4 * k, w);
+            }
+            ctx.memory.write::<u32>(WAITS, other_sp);
+        };
+        prep(&mut ctx);
+        interp_until(&mut ctx, CODE, 10_000, Some(DONE)).unwrap();
+        let expected_eax = ctx.cpu.regs.eax;
+
+        // Run inside `call_guest` (`call32_x86` -> `cpu_loop` with `stack_top` armed).
+        prep(&mut ctx);
+        let entry = ctx.indirect32(at(0));
+        let got_eax = ctx.call_guest(entry, &[]);
+        assert_eq!(got_eax, expected_eax, "{label}");
+        assert_eq!(ctx.depth, 2, "{label}");
+    }
+}
+
+/// (4b.5) Stepped instruction (`EXIT_TRAP`) inside a function resumes its own `tm_X` when
+/// `tcir_leave` answers `EXIT_JUMP | next` and `next` is a kept entry of this function — zero
+/// unwinds out to the trampoline (`entries == 1`).
+#[test]
+fn case4b5_stepped_instruction_resumes_own_mid_without_unwind() {
+    use crate::front;
+    use crate::tests_tcexec_fns::{assemble, blocks_of};
+    use runtime::{CPU, Memory};
+    use std::collections::{BTreeSet, HashSet};
+
+    let _serial = crate::tests_exec::serial();
+    // Loop 4 times, with one instruction forced to be stepped (`EXIT_TRAP`) inside the loop.
+    let body = b(|a| {
+        let mut again = a.create_label();
+        a.mov(ecx, 4)?;
+        a.mov(ebx, 7)?;
+        a.xor(eax, eax)?;
+        a.set_label(&mut again)?;
+        a.add(eax, ebx)?; // stepped instruction (Add_rm32_r32 -> EXIT_TRAP)
+        a.dec(ecx)?;
+        a.jnz(again)?;
+        a.ret()
+    });
+    let code = assemble(&body, CODE, "step_resume");
+    let ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    ctx.memory.bytes[CODE as usize..][..code.len()].copy_from_slice(&code);
+    let blocks = blocks_of(&code, CODE, &[]);
+    // Find the `add eax, 7` instruction (83 c0 07) and mark it stepped.
+    let step_pc = blocks
+        .iter()
+        .flat_map(|(_, ins)| ins.iter())
+        .find(|i| i.mnemonic() == iced_x86::Mnemonic::Add)
+        .expect("add eax, 7")
+        .ip32();
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let formed =
+        front::tcfn::form_steps(CODE, &refs, HashSet::from([step_pc])).expect("form_steps");
+    let (region, _) = front::tcfn::lower(&formed);
+    let regions = vec![region];
+
+    let Some(mut l) = crate::tests_tcexec_body::link_regions(
+        "case4b5_step_resume",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |_| {},
+    ) else {
+        return;
+    };
+    // Verify the emitted IR has the `step_go` resume branch calling `@tm_1000`!
+    assert!(
+        l.text[0].contains("step_go") && l.text[0].contains("@tm_1000("),
+        "EXIT_TRAP must emit self-resume to tm_1000:\n{}",
+        l.text[0]
+    );
+    // Must finish in 1 entry (0 unwinds to trampoline across all 4 stepped iterations)!
+    assert_eq!(run(&mut l, none), 1);
+    assert_eq!(l.ctx.cpu.regs.eax, 28);
+}

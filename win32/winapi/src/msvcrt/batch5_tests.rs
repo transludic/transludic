@@ -163,12 +163,13 @@ fn cxx_throw_exception_record() {
         concat!(module_path!(), "::cxx_throw_exception_record"),
         || {
             let mut ctx = ctx();
-            // An SEH chain of one frame { next = end, handler = 0x1234 } at fs:[0].
+            // An SEH chain of one frame { next = end, handler = CALLBACK_C } at fs:[0].
             let (fs, frame) = (0x6000u32, 0x6100u32);
             ctx.cpu.regs.fs_base = fs;
             ctx.memory.write::<u32>(fs, frame);
             ctx.memory.write::<u32>(frame, 0xffff_ffff);
-            ctx.memory.write::<u32>(frame + 4, 0x1234);
+            ctx.memory
+                .write::<u32>(frame + 4, crate::test_util::CALLBACK_C);
             let (object, ty) = (0x5000u32, 0x5100u32);
             let esp = 0x7000;
             ctx.cpu.regs.esp = esp;
@@ -180,20 +181,29 @@ fn cxx_throw_exception_record() {
             // builtin must be listed there, as RaiseException is.
             assert!(crate::export_kind("msvcrt::_CxxThrowException").is_some());
             assert!(crate::export_kind("kernel32::RaiseException").is_some());
+            let got = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let g = got.clone();
+            crate::test_util::ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, a| {
+                    assert_eq!(addr, crate::test_util::CALLBACK_C);
+                    let rec = a[0];
+                    let r = |o: u32| ctx.memory.read::<u32>(rec + o);
+                    *g.borrow_mut() = Some(format!(
+                        "_CxxThrowException code={:#x} flags={} nparams={} magic={:#x} object==&object {} type==&type {}",
+                        r(0),
+                        r(4),
+                        r(16),
+                        r(20),
+                        (r(24) == object) as i32,
+                        (r(28) == ty) as i32
+                    ));
+                    ctx.redirect = 0x1234;
+                }))
+            });
             _CxxThrowException_stdcall(&mut ctx);
-            assert_eq!(ctx.redirect, 0x1234, "the first frame's handler runs next");
-            // The handler's cdecl call: [esp] return address, [esp + 4] the exception record.
-            let rec = ctx.memory.read::<u32>(ctx.cpu.regs.esp + 4);
-            let r = |o: u32| ctx.memory.read::<u32>(rec + o);
-            wine(&format!(
-                "_CxxThrowException code={:#x} flags={} nparams={} magic={:#x} object==&object {} type==&type {}",
-                r(0),
-                r(4),
-                r(16),
-                r(20),
-                (r(24) == object) as i32,
-                (r(28) == ty) as i32
-            ));
+            crate::test_util::ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+            assert_eq!(ctx.redirect, 0x1234, "final handler transfer redirected");
+            wine(got.borrow().as_deref().expect("handler ran"));
         },
     );
 }

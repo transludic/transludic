@@ -1085,18 +1085,128 @@ impl Lx<'_> {
             kind => {
                 self.store_state(S_FLAGS, &flags);
                 // The interpreter's step in place, or its report and panic; a gap's run.
-                let kind = kind.to_string();
-                let (regs, w) = self.runtime(&regs, "i64", "tcir_leave", &[&pc, &kind]);
+                let kind_s = kind.to_string();
+                let (regs, w) = self.runtime(&regs, "i64", "tcir_leave", &[&pc, &kind_s]);
+                // (4b.5) Stepped instruction (`EXIT_TRAP`): if `tcir_leave` answers
+                // `EXIT_JUMP | x.next` and `x.next` is a kept entry of THIS function, resume in
+                // this function's own body instead of unwinding out to the trampoline.
+                if kind == EXIT_TRAP
+                    && x.next != 0
+                    && self.r.entries.iter().any(|&(e, _)| e == x.next)
+                    && self
+                        .narrow
+                        .is_none_or(|n| n.pc != self.r.pc || n.enter.contains(&x.next))
+                {
+                    let (go_step, pass_step) = (self.fresh("step_go"), self.fresh("step_pass"));
+                    let want = (u64::from(EXIT_JUMP) << 32) | u64::from(x.next);
+                    let _ = writeln!(
+                        self.body,
+                        "  %{go_step}ok = icmp eq i64 {w}, {want}\n  br i1 %{go_step}ok, label %{go_step}, label %{pass_step}, !prof !5"
+                    );
+                    self.label(go_step);
+                    let row = self.row();
+                    let name = if x.next == self.r.pc {
+                        symbol(self.r.pc)
+                    } else if self.frame.has_promoted() || self.internal_mid {
+                        mid_symbol(self.r.pc)
+                    } else {
+                        other_entries(row, self.r.pc)
+                    };
+                    self.resume_in_self(&regs, &(x.next as i32).to_string(), &name);
+                    self.label(pass_step);
+                }
+                if self.facts.is_some_and(|f| f.owner(self.r.pc)) {
+                    self.check_owner_resume(&regs, &w);
+                }
                 self.leave_normalized(&regs, &w);
             }
         }
     }
 
+    /// Resume execution inside this function's own body (`name`, typically `tm_X` or `tr_X`) at
+    /// `pc_val` without unwinding this activation or any outer host frames.
+    fn resume_in_self(&mut self, regs: &Regs, pc_val: &str, name: &str) {
+        let tag = self.fresh("res");
+        let row = self.row();
+        self.use_body(name);
+        if self.r.split || self.is_separate_mid() {
+            self.body += &row.call(
+                &tag,
+                How::Jump,
+                &format!("@{name}"),
+                &call_args(regs, pc_val),
+            );
+        } else {
+            let expected = if self.returns_normal() {
+                let mtag = self.fresh("res_er");
+                let _ = writeln!(
+                    self.body,
+                    "  %{mtag}z = zext i32 %esp to i64\n  %{mtag}p = getelementptr i8, ptr %mem, i64 %{mtag}z\n  %{mtag} = load i32, ptr %{mtag}p, align 1, !tbaa !4"
+                );
+                format!("%{mtag}")
+            } else {
+                "%entry_ret".into()
+            };
+            if self.is_shared_mid() {
+                let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
+                let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
+                self.label(rm);
+                self.body += &row.call(
+                    &format!("{tag}m"),
+                    How::Jump,
+                    &format!("@{name}"),
+                    &call_args(regs, pc_val),
+                );
+                self.label(rs);
+                let (res_regs, res_st, res_mem, res_w) = self.call_body_dyn(name, regs, pc_val);
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, &expected);
+            } else {
+                let (res_regs, res_st, res_mem, res_w) = self.call_body_dyn(name, regs, pc_val);
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, &expected);
+            }
+        }
+    }
+
+    /// Check whether `word` (`EXIT_RET` or `EXIT_JUMP` with target `pc`) belongs to this live
+    /// activation via `@frame_{self.r.pc:x}`. On match, resumes in this function's middle body;
+    /// otherwise leaves the `pass` label current for the caller to propagate upward.
+    fn check_owner_resume(&mut self, regs: &Regs, word: &str) {
+        let tag = self.fresh("own");
+        let pc = self.r.pc;
+        let row = self.row();
+        let name = if self.frame.has_promoted() || self.internal_mid {
+            mid_symbol(pc)
+        } else {
+            other_entries(row, pc)
+        };
+        let _ = writeln!(
+            self.body,
+            "  %{tag}kind = lshr i64 {word}, 32
+  %{tag}pc = trunc i64 {word} to i32
+  %{tag}jump = icmp ule i64 %{tag}kind, {EXIT_JUMP}
+  br i1 %{tag}jump, label %{tag}check, label %{tag}pass
+{tag}check:
+  %{tag}entry = call i64 @frame_{pc:x}(i32 %{tag}pc, i32 {}, i32 {})
+  %{tag}same = icmp eq i64 %{tag}entry, %activation
+  %{tag}known = icmp ne i64 %{tag}entry, -1
+  %{tag}ok = and i1 %{tag}same, %{tag}known
+  br i1 %{tag}ok, label %{tag}resume, label %{tag}pass
+{tag}resume:",
+            regs[ESP], regs[7]
+        );
+        self.resume_in_self(regs, &format!("%{tag}pc"), &name);
+        self.label(format!("{tag}pass"));
+    }
+
     /// Out after a divide error whose handler goes on elsewhere, at `pc`: the state is as the
-    /// handler left it.
+    /// handler left it. If this activation owns `pc` (e.g., `__try/__except` in the same
+    /// function), resume directly in our own middle body instead of unwinding.
     pub(super) fn leave_at(&mut self, pc: &str) {
         let regs = self.load_regs();
         let w = self.ask("i64", "tcir_left", &[pc]);
+        if self.facts.is_some_and(|f| f.owner(self.r.pc)) {
+            self.check_owner_resume(&regs, &w);
+        }
         self.leave_normalized(&regs, &w);
     }
 
@@ -1276,53 +1386,7 @@ impl Lx<'_> {
         }
         self.materialize_slots(call_plan.cold_spill, &format!("{tag}fs"));
         if is_owner {
-            let name = if self.frame.has_promoted() || self.internal_mid {
-                mid_symbol(pc)
-            } else {
-                other_entries(row, pc)
-            };
-            let _ = writeln!(
-                self.body,
-                "  %{tag}kind = lshr i64 {word}, 32
-  %{tag}pc = trunc i64 {word} to i32
-  %{tag}jump = icmp ule i64 %{tag}kind, {EXIT_JUMP}
-  br i1 %{tag}jump, label %{tag}check, label %{tag}pass
-{tag}check:
-  %{tag}entry = call i64 @frame_{pc:x}(i32 %{tag}pc, i32 {}, i32 {})
-  %{tag}same = icmp eq i64 %{tag}entry, %activation
-  %{tag}known = icmp ne i64 %{tag}entry, -1
-  %{tag}ok = and i1 %{tag}same, %{tag}known
-  br i1 %{tag}ok, label %{tag}resume, label %{tag}pass
-{tag}resume:",
-                regs[ESP], regs[7]
-            );
-            if self.is_separate_mid() {
-                self.body += &row.call(
-                    &tag,
-                    How::Jump,
-                    &format!("@{name}"),
-                    &call_args(regs, &format!("%{tag}pc")),
-                );
-            } else if self.is_shared_mid() {
-                let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
-                let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
-                self.label(rm);
-                self.body += &row.call(
-                    &format!("{tag}m"),
-                    How::Jump,
-                    &format!("@{name}"),
-                    &call_args(regs, &format!("%{tag}pc")),
-                );
-                self.label(rs);
-                let (res_regs, res_st, res_mem, res_w) =
-                    self.call_body_dyn(&name, regs, &format!("%{tag}pc"));
-                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
-            } else {
-                let (res_regs, res_st, res_mem, res_w) =
-                    self.call_body_dyn(&name, regs, &format!("%{tag}pc"));
-                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
-            }
-            self.label(format!("{tag}pass"));
+            self.check_owner_resume(regs, &word);
         }
         // A return elsewhere is a jump from here on: no caller further up may take the
         // address for the return of its own callee. EXIT_UNWIND and EXIT_TERMINATE keep bit 0
@@ -3636,6 +3700,254 @@ pub fn prove_unread_ret_addr<'a>(
     sums.into_iter()
         .filter_map(|(pc, s)| (!s.reads_ret).then_some(pc))
         .collect()
+}
+
+/// Interprocedural dataflow proof identifying lowered `setjmp`-like functions and tail-call
+/// wrappers around them (design2-03-code-size §3 & §4b.2):
+///
+/// - A function is directly `setjmp`-like iff along some path from its primary entry it loads
+///   its own return address `[entry_esp]` (`Av::Entry(ESP, 0)`) and stores that value through
+///   a non-stack pointer (neither `Av::Entry(ESP, _)` nor `Av::Stack`). This detects linked-in
+///   `setjmp` / `_setjmp` / `_setjmp3` and custom inline-asm context savers while NOT firing on
+///   `__SEH_prolog`, `__EH_prolog`, or `_chkstk` (which only move `[entry_esp]` on the stack or
+///   return/jump through it).
+/// - Least fixed point: any function that tail-jumps (`EXIT_JUMP`/`EXIT_NEXT` with
+///   `esp == entry_esp`) to a proved `setjmp` function or an external `imports_setjmp` target is
+///   also in the set (handling user wrappers around `setjmp`).
+pub fn prove_setjmp<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+    imports_setjmp: &dyn Fn(u32) -> bool,
+) -> BTreeSet<u32> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Av {
+        Const(u32),
+        Entry(u8, i32),
+        Stack,
+        Other,
+    }
+    impl Av {
+        fn join(self, other: Self) -> Self {
+            if self == other {
+                self
+            } else if self.stacky() && other.stacky() {
+                Av::Stack
+            } else {
+                Av::Other
+            }
+        }
+        fn stacky(self) -> bool {
+            matches!(self, Av::Entry(r, _) if r as usize == ESP) || matches!(self, Av::Stack)
+        }
+    }
+    #[derive(Clone, PartialEq, Eq)]
+    struct St {
+        regs: [Av; 8],
+        taint: [bool; 8],
+        slots: BTreeMap<i32, bool>,
+    }
+
+    let regions: Vec<&Region> = regions.into_iter().collect();
+    let mut found: BTreeSet<u32> = BTreeSet::new();
+    let mut tail_edges: Vec<(u32, u32)> = Vec::new();
+
+    for &r in &regions {
+        if r.split {
+            continue;
+        }
+        let entry_b = start(r) as usize;
+        let mut states: Vec<Option<St>> = vec![None; r.blocks.len()];
+        states[entry_b] = Some(St {
+            regs: std::array::from_fn(|k| Av::Entry(k as u8, 0)),
+            taint: [false; 8],
+            slots: BTreeMap::new(),
+        });
+        let mut todo = vec![entry_b];
+        let mut stores_ret = false;
+
+        while let Some(bi) = todo.pop() {
+            let mut st = states[bi].clone().unwrap();
+            let ops = &r.blocks[bi].ops;
+            let mut vals: Vec<Av> = Vec::with_capacity(ops.len());
+            let mut tv: Vec<bool> = Vec::with_capacity(ops.len());
+
+            let push_edge =
+                |to: usize, next_st: St, states: &mut [Option<St>], todo: &mut Vec<usize>| {
+                    match &mut states[to] {
+                        None => {
+                            states[to] = Some(next_st);
+                            todo.push(to);
+                        }
+                        Some(old) => {
+                            let mut slots = old.slots.clone();
+                            for (&k, &v) in &next_st.slots {
+                                if v {
+                                    slots.insert(k, true);
+                                }
+                            }
+                            let joined = St {
+                                regs: std::array::from_fn(|k| old.regs[k].join(next_st.regs[k])),
+                                taint: std::array::from_fn(|k| old.taint[k] || next_st.taint[k]),
+                                slots,
+                            };
+                            if joined != *old {
+                                *old = joined;
+                                todo.push(to);
+                            }
+                        }
+                    }
+                };
+
+            for op in ops {
+                let (v, t) = match op {
+                    Op::Param(k) if (*k as usize) < 8 => {
+                        (st.regs[*k as usize], st.taint[*k as usize])
+                    }
+                    Op::Const(c) => (Av::Const(*c), false),
+                    Op::Bin(Bin::Add, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let (ta, tb) = (tv[*a as usize], tv[*b as usize]);
+                        let v = match (va, vb) {
+                            (Av::Entry(reg, d), Av::Const(c))
+                            | (Av::Const(c), Av::Entry(reg, d)) => {
+                                Av::Entry(reg, d.wrapping_add(c as i32))
+                            }
+                            (Av::Const(x), Av::Const(y)) => Av::Const(x.wrapping_add(y)),
+                            (Av::Stack, Av::Const(_)) | (Av::Const(_), Av::Stack) => Av::Stack,
+                            _ => Av::Other,
+                        };
+                        let t = (ta && matches!(vb, Av::Const(0)))
+                            || (tb && matches!(va, Av::Const(0)));
+                        (v, t)
+                    }
+                    Op::Bin(Bin::Sub, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let ta = tv[*a as usize];
+                        let v = match (va, vb) {
+                            (Av::Entry(reg, d), Av::Const(c)) => {
+                                Av::Entry(reg, d.wrapping_sub(c as i32))
+                            }
+                            (Av::Const(x), Av::Const(y)) => Av::Const(x.wrapping_sub(y)),
+                            (Av::Stack, Av::Const(_)) => Av::Stack,
+                            _ => Av::Other,
+                        };
+                        (v, ta && matches!(vb, Av::Const(0)))
+                    }
+                    Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let (ta, tb) = (tv[*a as usize], tv[*b as usize]);
+                        let t = (ta && matches!(vb, Av::Const(0)))
+                            || (tb && matches!(va, Av::Const(0)));
+                        (Av::Other, t)
+                    }
+                    Op::Bin(Bin::And, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let (ta, tb) = (tv[*a as usize], tv[*b as usize]);
+                        let v = match (va, vb) {
+                            (Av::Entry(reg, _), Av::Const(_))
+                            | (Av::Const(_), Av::Entry(reg, _))
+                                if reg as usize == ESP =>
+                            {
+                                Av::Stack
+                            }
+                            (Av::Stack, Av::Const(_)) | (Av::Const(_), Av::Stack) => Av::Stack,
+                            _ => Av::Other,
+                        };
+                        let t = (ta && matches!(vb, Av::Const(u32::MAX)))
+                            || (tb && matches!(va, Av::Const(u32::MAX)));
+                        (v, t)
+                    }
+                    Op::Select(_, a, b) => (
+                        vals[*a as usize].join(vals[*b as usize]),
+                        tv[*a as usize] || tv[*b as usize],
+                    ),
+                    Op::Load { size, addr, .. } => {
+                        let a = vals[*addr as usize];
+                        let t = if *size == 4 {
+                            match a {
+                                Av::Entry(reg, 0) if reg as usize == ESP => true,
+                                Av::Entry(reg, d) if reg as usize == ESP => {
+                                    st.slots.get(&d).copied().unwrap_or(false)
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        (Av::Other, t)
+                    }
+                    Op::Store { size, addr, val } => {
+                        let a = vals[*addr as usize];
+                        let vt = tv[*val as usize];
+                        if vt {
+                            if let Av::Entry(reg, d) = a
+                                && reg as usize == ESP
+                                && *size == 4
+                            {
+                                st.slots.insert(d, true);
+                            } else if !a.stacky() {
+                                stores_ret = true;
+                            }
+                        } else if let Av::Entry(reg, d) = a
+                            && reg as usize == ESP
+                        {
+                            st.slots.remove(&d);
+                        }
+                        (Av::Other, false)
+                    }
+                    Op::Store64(addr, [lo, hi]) => {
+                        let a = vals[*addr as usize];
+                        if (tv[*lo as usize] || tv[*hi as usize]) && !a.stacky() {
+                            stores_ret = true;
+                        }
+                        (Av::Other, false)
+                    }
+                    Op::Br(target) | Op::BrIf(_, target) => {
+                        match target {
+                            Target::Block(e) => {
+                                let next_st = St {
+                                    regs: std::array::from_fn(|k| vals[e.args[k] as usize]),
+                                    taint: std::array::from_fn(|k| tv[e.args[k] as usize]),
+                                    slots: st.slots.clone(),
+                                };
+                                push_edge(e.to as usize, next_st, &mut states, &mut todo);
+                            }
+                            Target::Out(x) => {
+                                if matches!(x.kind, EXIT_JUMP | EXIT_NEXT)
+                                    && let Av::Const(t) = vals[x.pc as usize]
+                                    && vals[x.state[ESP] as usize] == Av::Entry(ESP as u8, 0)
+                                {
+                                    tail_edges.push((r.pc, t));
+                                }
+                            }
+                        }
+                        (Av::Other, false)
+                    }
+                    _ => (Av::Other, false),
+                };
+                vals.push(v);
+                tv.push(t);
+            }
+        }
+        if stores_ret {
+            found.insert(r.pc);
+        }
+    }
+
+    // Least fixed point: any function that tail-jumps at entry ESP to a setjmp import or a
+    // proved setjmp function is itself a setjmp wrapper.
+    loop {
+        let mut added = false;
+        for &(from, to) in &tail_edges {
+            if !found.contains(&from) && (found.contains(&to) || imports_setjmp(to)) {
+                found.insert(from);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    found
 }
 
 /// Compute the inter-procedural call / tail-jump / predicted-call cycle cut set over `regions`:

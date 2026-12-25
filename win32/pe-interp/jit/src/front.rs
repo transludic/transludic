@@ -110,9 +110,9 @@ enum End {
     /// and only from its head, so it is in no index and is no entry of the function; it has
     /// the instruction's pc and comes after every block an address names.
     RepLoop,
-    /// tc: a block stopped before the trap at `pc` (its own start, or after its instructions):
-    /// leaves with EXIT_TRAP there.
-    Gap(u32),
+    /// tc: a block stopped before the trap at `.0` (its own start, or after its instructions),
+    /// with the next instruction at `.1`: leaves with EXIT_TRAP there.
+    Gap(u32, u32),
 }
 
 struct SBlock {
@@ -459,7 +459,7 @@ impl Formed {
             };
             let b = &self.blocks[bi];
             let instrs = self.instrs.get(b.from..b.to).unwrap_or(&[]);
-            let ends = !matches!(b.end, End::Stop(_) | End::Gap(_));
+            let ends = !matches!(b.end, End::Stop(_) | End::Gap(_, _));
             let body = if ends {
                 instrs.split_last().map_or(&[][..], |(_, r)| r)
             } else {
@@ -2031,9 +2031,9 @@ impl<'a> Fe<'a> {
     /// The block's control-flow instruction (its last), `n` instructions into the block.
     fn terminate(&mut self, end: End, last: Option<&Instruction>, n: u32) {
         let frame = self.frame;
-        if let End::Gap(pc) = end {
+        if let End::Gap(pc, next) = end {
             let t = self.c(pc);
-            let x = self.exit(EXIT_TRAP, pc, n, t, frame, 0);
+            let x = self.exit(EXIT_TRAP, pc, n, t, frame, next);
             self.emit(Op::Br(Target::Out(x)));
             return;
         }
@@ -2382,7 +2382,7 @@ impl<'a> Fe<'a> {
                 let again = self.edge(self.bi, n);
                 self.emit(Op::Br(again));
             }
-            End::Stop(_) | End::Gap(_) => {}
+            End::Stop(_) | End::Gap(_, _) => {}
         }
     }
 
@@ -7005,7 +7005,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             fe.emit(Op::Spin(every));
         }
         let instrs = f.instrs.get(b.from..b.to).unwrap_or(&[]);
-        let ends = !matches!(b.end, End::Stop(_) | End::Gap(_));
+        let ends = !matches!(b.end, End::Stop(_) | End::Gap(_, _));
         let body = if ends {
             instrs.split_last().map_or(&[][..], |(_, rest)| rest)
         } else {
@@ -8628,7 +8628,8 @@ pub mod tcfn {
                     // resume, starts a block. (An EXIT_NEXT at the trap would have the
                     // interpreter step it, or, at the start of one of tc's blocks, a dispatch
                     // entry of this function, come straight back.)
-                    piece(&mut f, at, from, End::Gap(i.ip32())).map_err(|()| reject(i, TWICE))?;
+                    piece(&mut f, at, from, End::Gap(i.ip32(), i.next_ip32()))
+                        .map_err(|()| reject(i, TWICE))?;
                     at = i.next_ip32();
                     from = f.instrs.len();
                     named.insert(at);
